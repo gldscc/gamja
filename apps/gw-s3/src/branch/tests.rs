@@ -5,8 +5,8 @@ use auth::sigv4::{SigV4Credentials, sha256_hex, sign_v4};
 use contracts::branch::BRANCH_ENVELOPE_PREFIX;
 use contracts::headers::{AS_OF, BRANCH, amz};
 use contracts::{
-    ObjectPublication, ObjectService, StateCondition, StateMutation, StatePage, StateStore,
-    StateValue, branch::BranchSelector,
+    ObjectPublication, ObjectService, branch::BranchSelector, table::PlatformTableClient,
+    test_support::MemTable,
 };
 use model::{
     ChunkId, DatasetId, Error, FileReference, ObjectCondition, ObjectInfo, ObjectPage,
@@ -172,71 +172,6 @@ impl ObjectPublication for TestObjects {
             (request.signature, info.clone()),
         );
         Ok(info)
-    }
-}
-
-#[derive(Default)]
-struct TestStateStore(Mutex<BTreeMap<String, Vec<u8>>>);
-
-impl StateStore for TestStateStore {
-    fn load(&self, key: &str) -> Result<Option<StateValue>> {
-        Ok(self
-            .0
-            .lock()
-            .unwrap()
-            .get(key)
-            .cloned()
-            .map(StateValue::from))
-    }
-
-    fn save(&self, key: &str, bytes: &[u8]) -> Result<()> {
-        self.0.lock().unwrap().insert(key.into(), bytes.to_vec());
-        Ok(())
-    }
-
-    fn remove(&self, key: &str) -> Result<()> {
-        self.0.lock().unwrap().remove(key);
-        Ok(())
-    }
-
-    fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<StatePage> {
-        let map = self.0.lock().unwrap();
-        let mut keys: Vec<String> = map
-            .keys()
-            .filter(|k| k.starts_with(prefix) && after.is_none_or(|a| k.as_str() > a))
-            .take(limit + 1)
-            .cloned()
-            .collect();
-        let more = keys.len() > limit;
-        keys.truncate(limit);
-        let next_cursor = more.then(|| keys.last().cloned()).flatten();
-        Ok(StatePage { keys, next_cursor })
-    }
-
-    fn apply(&self, changes: &[StateMutation]) -> Result<()> {
-        let mut map = self.0.lock().unwrap();
-        for c in changes {
-            match &c.condition {
-                StateCondition::Any => {}
-                StateCondition::Missing if map.contains_key(&c.key) => {
-                    return Err(Error::Conflict("exists".into()));
-                }
-                StateCondition::Missing => {}
-                StateCondition::Revision(rev)
-                    if map.get(&c.key).map(|v| ChunkId::from_bytes(v)) != Some(*rev) =>
-                {
-                    return Err(Error::Conflict("revision".into()));
-                }
-                StateCondition::Revision(_) => {}
-            }
-        }
-        for c in changes {
-            match &c.value {
-                Some(v) => _ = map.insert(c.key.clone(), v.clone()),
-                None => _ = map.remove(&c.key),
-            }
-        }
-        Ok(())
     }
 }
 
@@ -539,7 +474,7 @@ async fn inprocess_s3_middleware_pipelined_branch_isolation_range_list_and_rbac(
     let mut cfg = s3::Config::new(
         dir.path().to_path_buf(),
         s3::PersistentState {
-            records: Arc::new(TestStateStore::default()),
+            tables: PlatformTableClient::from_unified(Arc::new(MemTable::new())),
             parts: Arc::new(TestObjects::default()),
         },
     );
@@ -705,11 +640,11 @@ async fn inprocess_s3_middleware_pipelined_branch_isolation_range_list_and_rbac(
 fn build_gateway_for_branch_mpu(
     dir: &std::path::Path,
     raw: Arc<TestObjects>,
-    records: Arc<TestStateStore>,
+    tables: PlatformTableClient,
     parts: Arc<TestObjects>,
 ) -> s3::Gateway {
     let objects: Arc<dyn ObjectService> = Arc::new(BranchingObjectService::new(raw));
-    let mut cfg = s3::Config::new(dir.to_path_buf(), s3::PersistentState { records, parts });
+    let mut cfg = s3::Config::new(dir.to_path_buf(), s3::PersistentState { tables, parts });
     cfg.security.buckets.insert("demo".into(), DatasetId(1));
     cfg.security.credential_provider = Some(Arc::new(BranchTestProvider));
     s3::Gateway::new(objects, cfg).unwrap()
@@ -728,12 +663,11 @@ async fn multipart_upload_persists_initiating_branch_across_stateless_replicas()
     let dir1 = tempfile::tempdir().unwrap();
     let dir2 = tempfile::tempdir().unwrap();
     let raw = Arc::new(TestObjects::default());
-    let records = Arc::new(TestStateStore::default());
+    let tables = PlatformTableClient::from_unified(Arc::new(MemTable::new()));
     let parts = Arc::new(TestObjects::default());
 
     // Replica 1 initiates multipart upload on branch `exp`.
-    let gw1 =
-        build_gateway_for_branch_mpu(dir1.path(), raw.clone(), records.clone(), parts.clone());
+    let gw1 = build_gateway_for_branch_mpu(dir1.path(), raw.clone(), tables.clone(), parts.clone());
     let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr1 = l1.local_addr().unwrap();
     let (stop1, mut sr1) = watch::channel(false);
@@ -768,13 +702,12 @@ async fn multipart_upload_persists_initiating_branch_across_stateless_replicas()
     assert!(ih.starts_with("HTTP/1.1 200 OK"), "{ih}");
     let upload_id = xml_tag(&String::from_utf8_lossy(&ib), "UploadId").to_owned();
 
-    // Replica 1 shuts down; Replica 2 starts with only the shared StateStore & ObjectService.
+    // Replica 1 shuts down; Replica 2 starts with only the shared PlatformTableClient & ObjectService.
     let _ = stop1.send(true);
     s1.await.unwrap().unwrap();
     gw1.quiesce(Duration::from_secs(2)).await.unwrap();
 
-    let gw2 =
-        build_gateway_for_branch_mpu(dir2.path(), raw.clone(), records.clone(), parts.clone());
+    let gw2 = build_gateway_for_branch_mpu(dir2.path(), raw.clone(), tables.clone(), parts.clone());
     let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr2 = l2.local_addr().unwrap();
     let (stop2, mut sr2) = watch::channel(false);

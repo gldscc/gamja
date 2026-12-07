@@ -4,29 +4,34 @@
 
 use super::{base_cfg, free_addrs, j};
 use contracts::{
-    ObjectService, StateStore,
+    ObjectService,
     agent::{AgentAdmin, MaintenanceKind},
-    auto_rag::CreateAutoRagPolicyReq,
+    auto_rag::{
+        CreateAutoRagPolicyReq,
+        rpc::{AutoRagRpcReq, AutoRagRpcResp},
+    },
     block::{Access, Attachment, BlockAdmin, BlockOwner, SECTOR_BYTES, VolumeId},
     branch::{BranchId, BranchScope, BranchSelector, CreateBranchReq},
+    branch_rpc::{BranchRpcReq, BranchRpcResp},
     controller::ClusterMapEpoch,
     events::{CloudEvent, EventSeverity},
+    projection_rpc::{ProjectionRpcReq, ProjectionRpcResp},
     replication::{AuthorityTerm, ReplicaGroupId, ReplicaId, ReplicaRole},
     routing::{OwnerEpoch, ShardId},
     security_shield::{
-        QUARANTINED_MSG, RANSOMWARE_EVENT, RansomwareAlertPayload, ShieldStatusReply,
+        QUARANTINED_MSG, QuarantinedPrincipal, RANSOMWARE_EVENT, RansomwareAlertPayload,
     },
     table::{
-        AttributeValue, FusionStrategy, HybridQueryReq, KeyScalar, PutItemReq, ReturnValues,
-        TableBranchContext, TableId, VectorSearchPort,
+        AttributeValue, BranchTableRpcReq, BranchTableRpcResp, FusionStrategy, HybridQueryReq,
+        KeyScalar, PutItemReq, ReturnValues, ScanReq, TableBranchContext, TableId,
+        VectorSearchPort,
     },
 };
 use gamja_agent::{
     AgentConfig, AgentNode,
     config::{BlockConfig, MemoryLimits, MicroStoreDiskSettings, resolve_zero_knob_limits_from},
     lifecycle::{AsyncPromotionReporter, promote_groups_parallel},
-    runtime::{SHIELD_STATE_NS, ShieldEventSink, with_shield_principal},
-    table_runtime::AUTO_RAG_STATE_NS,
+    runtime::{ShieldEventSink, with_shield_principal},
 };
 use model::cdc::FastCdcParams;
 use model::{DatasetId, Error, ObjectCondition, Result};
@@ -48,7 +53,10 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use transport::{AgentClient, BlockClient, ClientConfig, ObjectClient, StateClient, TableClient};
+use transport::{
+    AgentClient, BlockClient, ClientConfig, DirectPeerPool, ObjectClient, ShieldRpcReq,
+    ShieldRpcResp, TableClient,
+};
 use volume::Limits;
 
 const TOK: &str = "gamja-agent-runtime-features-tok-32b";
@@ -447,27 +455,55 @@ fn agent_branch_runtime_objects_tables_and_block_cow() -> Result<()> {
         as_of: None,
     })?;
 
-    let rpc = StateClient::with_config(
-        ClientConfig::new(node.rpc_addr(), TOK),
-        "__gamja_table_branch",
-    )?;
+    let peer_pool = DirectPeerPool::new_plaintext_with_token(TOK);
+    let rpc = peer_pool.branch_table_client(node.rpc_addr(), Duration::from_secs(5))?;
     let bctx = TableBranchContext {
         branch_name: Some("feat-tbl".into()),
         as_of_ms: None,
     };
-    rpc.load(
-        &json!({"PutItem": {"req": mk_put(2, "branch consensus rust", [1.0, 0.0]), "ctx": bctx}})
-            .to_string(),
-    )?
-    .unwrap();
-    rpc.load(r#"{"DeleteItem":{"req":{"table_id":55,"key":{"pk":{"String":"p1"},"sk":{"Number":"1"}},"condition":null,"return_values":"None"},"ctx":{"branch_name":"feat-tbl","as_of_ms":null}}}"#)?.unwrap();
-    let sv: Value = serde_json::from_slice(&rpc.load(r#"{"Scan":{"req":{"table_id":55,"index_name":null,"filter":null,"projection_expr":null,"consistent_read":false,"segment":0,"total_segments":1,"limit":16,"exclusive_start_key":null},"ctx":{"branch_name":"feat-tbl","as_of_ms":null}}}"#)?.unwrap()).unwrap();
+    let BranchTableRpcResp::PutItem(_) = rpc.call(&BranchTableRpcReq::PutItem {
+        req: mk_put(2, "branch consensus rust", [1.0, 0.0]),
+        ctx: bctx.clone(),
+    })?
+    else {
+        panic!("expected PutItem reply");
+    };
+    let BranchTableRpcResp::DeleteItem(_) = rpc.call(&BranchTableRpcReq::DeleteItem {
+        req: contracts::table::DeleteItemReq {
+            table_id: TableId(55),
+            key: contracts::table::TableKey {
+                pk: KeyScalar::String("p1".into()),
+                sk: Some(KeyScalar::Number("1".into())),
+            },
+            condition: None,
+            return_values: ReturnValues::None,
+        },
+        ctx: bctx.clone(),
+    })?
+    else {
+        panic!("expected DeleteItem reply");
+    };
+    let BranchTableRpcResp::Scan(scan_resp) = rpc.call(&BranchTableRpcReq::Scan {
+        req: ScanReq {
+            table_id: TableId(55),
+            index_name: None,
+            filter: None,
+            projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
+            consistent_read: false,
+            segment: 0,
+            total_segments: 1,
+            limit: 16,
+            exclusive_start_key: None,
+        },
+        ctx: bctx.clone(),
+    })?
+    else {
+        panic!("expected Scan reply");
+    };
     assert_eq!(
-        (
-            sv["Scan"]["items"].as_array().unwrap().len(),
-            &sv["Scan"]["items"][0]["body"]["S"]
-        ),
-        (1, &json!("branch consensus rust"))
+        (scan_resp.items.len(), scan_resp.items[0].get("body")),
+        (1, Some(&AttributeValue::S("branch consensus rust".into())))
     );
     let hist = tr.get_item_branch(&j(r#"{"table_id":55,"key":{"pk":{"String":"p1"},"sk":{"Number":"1"}},"consistent_read":false,"projection_expr":null,"expr_attr_names":{}}"#), Some(&TableBranchContext { branch_name: None, as_of_ms: Some(10_000) }))?;
     assert_eq!(
@@ -541,7 +577,8 @@ fn agent_shield_detector_zero_fp_boundaries_cloudevent_and_quarantine() -> Resul
 
     let objs = ObjectClient::with_config(ClientConfig::new(node.rpc_addr(), TOK), 1)?
         .with_scope("user")?;
-    let sh_st = StateClient::with_config(ClientConfig::new(node.rpc_addr(), TOK), SHIELD_STATE_NS)?;
+    let peer_pool = DirectPeerPool::new_plaintext_with_token(TOK);
+    let sh_rpc = peer_pool.shield_client(node.rpc_addr(), Duration::from_secs(5))?;
     let put = |k: &str, d: &[u8], ct: &[u8]| {
         objs.put_object(
             DatasetId(10),
@@ -615,20 +652,21 @@ fn agent_shield_detector_zero_fp_boundaries_cloudevent_and_quarantine() -> Resul
             && alert.extension_mutated_ops == 6
             && alert.has_ransomware_signal()
     );
+    let status_reply = match sh_rpc.call(&ShieldRpcReq::Status)? {
+        ShieldRpcResp::Status(s) => s,
+        other => panic!("unexpected shield reply: {other:?}"),
+    };
     assert!(
         rx.try_recv().unwrap().event_type == RANSOMWARE_EVENT
-            && serde_json::from_slice::<ShieldStatusReply>(&sh_st.load("status")?.unwrap())
-                .unwrap()
-                .suspected_alerts_total
-                >= 1
+            && status_reply.suspected_alerts_total >= 1
     );
 
-    let qjson = |id: &str| {
-        format!(
+    let qrec = |id: &str| -> QuarantinedPrincipal {
+        j(&format!(
             r#"{{"principal_id":"{id}","reason":"burst","incident_id":"inc-1","quarantined_at_ms":1700000500,"quarantined_by":"engine"}}"#
-        )
+        ))
     };
-    sh_st.save("quarantine", qjson("user:mallory").as_bytes())?;
+    sh_rpc.call(&ShieldRpcReq::Quarantine(qrec("user:mallory")))?;
     assert!(node.is_quarantined("user:mallory"));
     assert!(
         matches!(with_shield_principal("user:mallory", || node.shield_runtime().check_write_allowed("user:mallory")), Err(Error::Conflict(ref m)) if m == QUARANTINED_MSG)
@@ -638,15 +676,19 @@ fn agent_shield_detector_zero_fp_boundaries_cloudevent_and_quarantine() -> Resul
         matches!(node.shield_runtime().check_read_allowed("user:mallory"), Err(Error::Conflict(ref m)) if m == QUARANTINED_MSG)
     );
     node.shield_runtime().quarantine().set_block_reads(false);
-    sh_st.save("quarantine", qjson("agent:data-plane").as_bytes())?;
+    sh_rpc.call(&ShieldRpcReq::Quarantine(qrec("agent:data-plane")))?;
     assert!(
         matches!(objs.put_object(DatasetId(10), "docs/blk.csv", &mut Cursor::new(b"no"), ObjectCondition::Any, b"text/csv"), Err(Error::Conflict(ref m)) if m == QUARANTINED_MSG)
     );
-    sh_st.remove("quarantine/agent:data-plane")?;
+    sh_rpc.call(&ShieldRpcReq::Unquarantine {
+        principal_id: "agent:data-plane".into(),
+    })?;
     put("docs/ok.csv", b"ok", b"text/csv")?;
-    sh_st.remove("quarantine/user:mallory")?;
+    sh_rpc.call(&ShieldRpcReq::Unquarantine {
+        principal_id: "user:mallory".into(),
+    })?;
     assert!(!node.is_quarantined("user:mallory"));
-    drop((objs, sh_st));
+    drop((objs, sh_rpc));
     thread::sleep(Duration::from_millis(20));
     node.shutdown()
 }
@@ -659,9 +701,10 @@ fn agent_p2_auto_rag_mode1_bm25_mode2_incremental_and_dlq_replay() -> Result<()>
     rt.auto_rag()
         .set_fastcdc_params(FastCdcParams::new(2048, 4096, 8192));
     let cc = ClientConfig::new(node.rpc_addr(), TOK);
-    let (objs, rag_st, tbl) = (
+    let peer_pool = DirectPeerPool::new_plaintext_with_token(TOK);
+    let (objs, rag_rpc, tbl) = (
         ObjectClient::with_config(cc.clone(), 1)?.with_scope("user")?,
-        StateClient::with_config(cc.clone(), AUTO_RAG_STATE_NS)?,
+        peer_pool.autorag_client(node.rpc_addr(), Duration::from_secs(5))?,
         TableClient::with_config(cc)?,
     );
     let push_evt = |id: &str, kind: &str, key: &str, etag: Option<&str>| -> Result<()> {
@@ -669,20 +712,20 @@ fn agent_p2_auto_rag_mode1_bm25_mode2_incremental_and_dlq_replay() -> Result<()>
         if let Some(e) = etag {
             (d["etag"], d["content_type"]) = (json!(e), json!("text/markdown"));
         }
-        rag_st.save(
-            &format!("event/{id}"),
-            &CloudEvent::new(
-                id,
-                "gamja/gw-s3",
-                kind,
-                1_700_000_001_000,
-                format!("kb/{key}"),
-                EventSeverity::Info,
-                d,
-            )
-            .to_json()?
-            .into_bytes(),
-        )
+        let event = CloudEvent::new(
+            id,
+            "gamja/gw-s3",
+            kind,
+            1_700_000_001_000,
+            format!("kb/{key}"),
+            EventSeverity::Info,
+            d,
+        );
+        rag_rpc.call(&AutoRagRpcReq::EnqueueEvent {
+            event,
+            dataset_hint_id: Some(10),
+        })?;
+        Ok(())
     };
 
     // Mode 1: BM25 put, search, and atomic delete.
@@ -923,16 +966,10 @@ fn agent_p2_auto_rag_mode1_bm25_mode2_incremental_and_dlq_replay() -> Result<()>
 #[test]
 fn agent_console_ssot_auto_rag_and_projection_state_handlers_e2e() -> Result<()> {
     use contracts::{
-        auto_rag::{
-            AUTO_RAG_KEY_LIST_DLQ_PREFIX, AUTO_RAG_KEY_LIST_POLICIES, AUTO_RAG_KEY_POLICY_PREFIX,
-            AUTO_RAG_KEY_REPLAY_DLQ_PREFIX, AUTO_RAG_KEY_STATUS_PREFIX, AutoRagDlqEntry,
-            AutoRagPolicy, AutoRagStatusReply,
-        },
+        auto_rag::AutoRagPolicy,
         projection::{
-            CreateProjectionReq, MountProjectionSpec, PROJECTION_KEY_CREATE,
-            PROJECTION_KEY_DELETE_ID_PREFIX, PROJECTION_KEY_GET_PREFIX, PROJECTION_KEY_LIST,
-            PROJECTION_STATE_NS, ProjectionId, ProjectionMode, ProjectionRbacScope, ProjectionRef,
-            ProjectionSource,
+            CreateProjectionReq, MountProjectionSpec, ProjectionId, ProjectionMode,
+            ProjectionRbacScope, ProjectionRef, ProjectionSource,
         },
     };
 
@@ -940,22 +977,17 @@ fn agent_console_ssot_auto_rag_and_projection_state_handlers_e2e() -> Result<()>
     let node = open_agent(dir.path(), "ssot-e2e", Some(("kb", 10)), false)?;
     let rt = node.table_runtime().unwrap();
     let cc = ClientConfig::new(node.rpc_addr(), TOK);
-    let objs = ObjectClient::with_config(cc.clone(), 1)?.with_scope("user")?;
-    let rag_st = StateClient::with_config(cc.clone(), AUTO_RAG_STATE_NS)?;
-    let proj_st = StateClient::with_config(cc, PROJECTION_STATE_NS)?;
+    let objs = ObjectClient::with_config(cc, 1)?.with_scope("user")?;
+    let peer_pool = DirectPeerPool::new_plaintext_with_token(TOK);
+    let rag_rpc = peer_pool.autorag_client(node.rpc_addr(), Duration::from_secs(5))?;
+    let proj_rpc = peer_pool.projection_client(node.rpc_addr(), Duration::from_secs(5))?;
 
-    // 1. Auto-RAG policy upsert via Console's real `__gamja_auto_rag` `policy/<id>` key
-    //    immediately registers in live `AutoRagRuntime`, masks secret on readback,
-    //    preserves secret on update, and executes real DLQ replay via `replay_dlq/<id>`.
     let raw_secret = "sk-console-e2e-secret-4321";
     let pol_with_secret = j::<CreateAutoRagPolicyReq>(&format!(
         r#"{{"policy_id":"console-rag-1","source_bucket":"kb","prefix_filter":"docs/","target_table":"rag_console_tbl","chunk_tokens":64,"chunk_overlap":12,"sparse_bm25":true,"dense_embed":{{"endpoint_url":"https://api.example.com/v1/embeddings","model":"text-embedding-3-small","api_key":"{raw_secret}","dimensions":1536}},"max_object_bytes":8388608,"enabled":true}}"#
     ))
     .into_policy(1_700_000_000_000)?;
-    rag_st.save(
-        &format!("{AUTO_RAG_KEY_POLICY_PREFIX}console-rag-1"),
-        &serde_json::to_vec(&pol_with_secret).unwrap(),
-    )?;
+    rag_rpc.call(&AutoRagRpcReq::UpsertPolicy(pol_with_secret))?;
 
     // Live agent runtime has the real unmasked secret; RPC readback MUST mask it.
     let live_pol = rt.auto_rag().get_policy("console-rag-1")?.unwrap();
@@ -967,10 +999,12 @@ fn agent_console_ssot_auto_rag_and_projection_state_handlers_e2e() -> Result<()>
             .map(|k| k.expose_secret()),
         Some(raw_secret)
     );
-    let list_raw = rag_st.load(AUTO_RAG_KEY_LIST_POLICIES)?.unwrap();
-    let listed_pols: Vec<AutoRagPolicy> = serde_json::from_slice(&list_raw).unwrap();
+    let listed_pols: Vec<AutoRagPolicy> = match rag_rpc.call(&AutoRagRpcReq::ListPolicies)? {
+        AutoRagRpcResp::Policies(p) => p,
+        other => panic!("unexpected autorag reply: {other:?}"),
+    };
     assert_eq!(listed_pols.len(), 1);
-    assert!(!String::from_utf8_lossy(&list_raw).contains(raw_secret));
+    assert!(!format!("{listed_pols:?}").contains(raw_secret));
     assert_eq!(
         listed_pols[0]
             .dense_embed
@@ -985,10 +1019,7 @@ fn agent_console_ssot_auto_rag_and_projection_state_handlers_e2e() -> Result<()>
         r#"{"policy_id":"console-rag-1","source_bucket":"kb","prefix_filter":"docs/","target_table":"rag_console_tbl","chunk_tokens":128,"chunk_overlap":16,"sparse_bm25":true,"dense_embed":{"endpoint_url":"https://api.example.com/v1/embeddings","model":"text-embedding-3-small","dimensions":1536},"max_object_bytes":8388608,"enabled":true}"#,
     )
     .into_policy(1_700_000_005_000)?;
-    rag_st.save(
-        &format!("{AUTO_RAG_KEY_POLICY_PREFIX}console-rag-1"),
-        &serde_json::to_vec(&pol_update).unwrap(),
-    )?;
+    rag_rpc.call(&AutoRagRpcReq::UpsertPolicy(pol_update))?;
     assert_eq!(
         rt.auto_rag()
             .get_policy("console-rag-1")?
@@ -1005,10 +1036,7 @@ fn agent_console_ssot_auto_rag_and_projection_state_handlers_e2e() -> Result<()>
         r#"{"policy_id":"console-dlq-1","source_bucket":"kb","prefix_filter":"notes/","target_table":"rag_dlq_tbl","sparse_index_name":"rag_bm25_idx","chunk_tokens":64,"chunk_overlap":12,"sparse_bm25":true,"max_object_bytes":8388608,"enabled":true}"#,
     )
     .into_policy(1_700_000_000_000)?;
-    rag_st.save(
-        &format!("{AUTO_RAG_KEY_POLICY_PREFIX}console-dlq-1"),
-        &serde_json::to_vec(&bm25_pol).unwrap(),
-    )?;
+    rag_rpc.call(&AutoRagRpcReq::UpsertPolicy(bm25_pol.clone()))?;
     objs.put_object_bytes(
         DatasetId(10),
         "notes/replay.md",
@@ -1025,47 +1053,56 @@ fn agent_console_ssot_auto_rag_and_projection_state_handlers_e2e() -> Result<()>
         EventSeverity::Info,
         json!({"bucket": "kb", "key": "notes/replay.md", "dataset_id": 10, "etag": "et-dlq"}),
     );
-    rag_st.save("event/evt-dlq-1", evt.to_json()?.as_bytes())?;
+    rag_rpc.call(&AutoRagRpcReq::EnqueueEvent {
+        event: evt,
+        dataset_hint_id: Some(10),
+    })?;
     assert!(wait_for(5, || rt
         .list_auto_rag_dlq(Some("console-dlq-1"))
         .is_ok_and(|d| d.len() == 1)));
-    let dlq_via_rpc: Vec<AutoRagDlqEntry> = serde_json::from_slice(
-        &rag_st
-            .load(&format!("{AUTO_RAG_KEY_LIST_DLQ_PREFIX}console-dlq-1"))?
-            .unwrap(),
-    )
-    .unwrap();
+    let dlq_via_rpc = match rag_rpc.call(&AutoRagRpcReq::ListDlq {
+        policy_id: Some("console-dlq-1".into()),
+    })? {
+        AutoRagRpcResp::Dlq(d) => d,
+        other => panic!("unexpected autorag reply: {other:?}"),
+    };
     assert_eq!(dlq_via_rpc.len(), 1);
     let entry_id = dlq_via_rpc[0].entry_id.clone();
 
-    // Now create the missing target table and replay via Console's `replay_dlq/<id>` write key!
+    // Now create the missing target table and replay via `/v1/autorag/admin`!
     let _ = rt.ensure_auto_rag_table(TableId(975), &bm25_pol)?;
-    rag_st.save(
-        &format!("{AUTO_RAG_KEY_REPLAY_DLQ_PREFIX}console-dlq-1"),
-        &serde_json::to_vec(&json!({"entry_id": entry_id, "limit": 64})).unwrap(),
-    )?;
-    let after_status: AutoRagStatusReply = serde_json::from_slice(
-        &rag_st
-            .load(&format!("{AUTO_RAG_KEY_STATUS_PREFIX}console-dlq-1"))?
-            .unwrap(),
-    )
-    .unwrap();
+    rag_rpc.call(&AutoRagRpcReq::ReplayDlq {
+        policy_id: Some("console-dlq-1".into()),
+        entry_id: Some(entry_id),
+        limit: 64,
+    })?;
+    let after_status = match rag_rpc.call(&AutoRagRpcReq::GetStatus {
+        policy_id: "console-dlq-1".into(),
+    })? {
+        AutoRagRpcResp::Status(Some(s)) => s,
+        other => panic!("unexpected autorag status reply: {other:?}"),
+    };
     assert!(after_status.dlq_entries.is_empty());
     assert_eq!(after_status.stats.indexed_objects, 1);
 
-    // Delete via `policy/<id>` removes from live runtime and fails closed with NotFound on retry.
-    rag_st.remove(&format!("{AUTO_RAG_KEY_POLICY_PREFIX}console-rag-1"))?;
-    assert!(
-        rag_st
-            .load(&format!("{AUTO_RAG_KEY_STATUS_PREFIX}console-rag-1"))?
-            .is_none()
-    );
+    // Delete via `/v1/autorag/admin` removes from live runtime and fails closed with NotFound on retry.
+    rag_rpc.call(&AutoRagRpcReq::DeletePolicy {
+        policy_id: "console-rag-1".into(),
+    })?;
     assert!(matches!(
-        rag_st.remove(&format!("{AUTO_RAG_KEY_POLICY_PREFIX}console-rag-1")),
+        rag_rpc.call(&AutoRagRpcReq::GetStatus {
+            policy_id: "console-rag-1".into(),
+        })?,
+        AutoRagRpcResp::Status(None)
+    ));
+    assert!(matches!(
+        rag_rpc.call(&AutoRagRpcReq::DeletePolicy {
+            policy_id: "console-rag-1".into(),
+        }),
         Err(model::Error::NotFound)
     ));
 
-    // 2. Projection create/list/get/delete via `__gamja_projection` persists in live ProjectionStore.
+    // 2. Projection create/list/get/delete via `/v1/projection/*` persists in live ProjectionStore.
     let proj_req = CreateProjectionReq::new(MountProjectionSpec {
         projection_id: ProjectionId::parse("proj-console-e2e")?,
         export_path: "/s3/kb".into(),
@@ -1083,38 +1120,39 @@ fn agent_console_ssot_auto_rag_and_projection_state_handlers_e2e() -> Result<()>
         },
         entries: Vec::new(),
     });
-    proj_st.save(
-        PROJECTION_KEY_CREATE,
-        &serde_json::to_vec(&proj_req).unwrap(),
-    )?;
+    proj_rpc.call(&ProjectionRpcReq::Create(Box::new(proj_req.clone())))?;
     assert!(matches!(
-        proj_st.save(
-            PROJECTION_KEY_CREATE,
-            &serde_json::to_vec(&proj_req).unwrap()
-        ),
+        proj_rpc.call(&ProjectionRpcReq::Create(Box::new(proj_req))),
         Err(model::Error::Conflict(_))
     ));
-    let fetched: ProjectionRef = serde_json::from_slice(
-        &proj_st
-            .load(&format!("{PROJECTION_KEY_GET_PREFIX}proj-console-e2e"))?
-            .unwrap(),
-    )
-    .unwrap();
+    let fetched: ProjectionRef = match proj_rpc.call(&ProjectionRpcReq::Get(
+        ProjectionId::parse("proj-console-e2e")?,
+    ))? {
+        ProjectionRpcResp::Get(Some(p)) => p,
+        other => panic!("unexpected projection reply: {other:?}"),
+    };
     assert_eq!(fetched.projection_id.as_str(), "proj-console-e2e");
     assert_eq!(fetched.copied_bytes, 0);
-    let listed: Vec<ProjectionRef> =
-        serde_json::from_slice(&proj_st.load(PROJECTION_KEY_LIST)?.unwrap()).unwrap();
+    let listed = match proj_rpc.call(&ProjectionRpcReq::List)? {
+        ProjectionRpcResp::List(l) => l,
+        other => panic!("unexpected projection reply: {other:?}"),
+    };
     assert_eq!(listed, vec![fetched]);
-    proj_st.remove(&format!(
-        "{PROJECTION_KEY_DELETE_ID_PREFIX}proj-console-e2e"
+    proj_rpc.call(&ProjectionRpcReq::Delete(
+        contracts::projection::DeleteProjectionReq {
+            projection_id: ProjectionId::parse("proj-console-e2e")?,
+        },
     ))?;
-    assert!(
-        proj_st
-            .load(&format!("{PROJECTION_KEY_GET_PREFIX}proj-console-e2e"))?
-            .is_none()
-    );
-    let after_del: Vec<ProjectionRef> =
-        serde_json::from_slice(&proj_st.load(PROJECTION_KEY_LIST)?.unwrap()).unwrap();
+    assert!(matches!(
+        proj_rpc.call(&ProjectionRpcReq::Get(ProjectionId::parse(
+            "proj-console-e2e"
+        )?))?,
+        ProjectionRpcResp::Get(None)
+    ));
+    let after_del = match proj_rpc.call(&ProjectionRpcReq::List)? {
+        ProjectionRpcResp::List(l) => l,
+        other => panic!("unexpected projection reply: {other:?}"),
+    };
     assert!(after_del.is_empty());
 
     node.shutdown()
@@ -1124,20 +1162,14 @@ fn agent_console_ssot_auto_rag_and_projection_state_handlers_e2e() -> Result<()>
 fn agent_controller_console_gateway_3way_ssot_mtls_e2e() -> Result<()> {
     use super::sign_leaf;
     use contracts::{
-        auto_rag::{
-            AUTO_RAG_KEY_LIST_POLICIES, AUTO_RAG_KEY_POLICY_PREFIX, AUTO_RAG_KEY_STATUS_PREFIX,
-            AutoRagPolicy, AutoRagStatusReply,
-        },
+        auto_rag::AutoRagPolicy,
         branch::{
-            BRANCH_KEY_CREATE_PREFIX, BRANCH_KEY_DELETE_ID_PREFIX, BRANCH_KEY_DIFF_PREFIX,
-            BRANCH_KEY_GET_PREFIX, BRANCH_KEY_LIST, BRANCH_KEY_MERGE_PREFIX, BRANCH_STATE_NS,
             BranchDiffEntry, BranchDiffKind, BranchRef, DiffBranchReq, MergeBranchReq, MergeReport,
             MergeStrategy,
         },
         projection::{
-            CreateProjectionReq, MountProjectionSpec, PROJECTION_KEY_CREATE,
-            PROJECTION_KEY_DELETE_ID_PREFIX, PROJECTION_KEY_LIST, PROJECTION_STATE_NS,
-            ProjectionId, ProjectionMode, ProjectionRbacScope, ProjectionRef, ProjectionSource,
+            CreateProjectionReq, DeleteProjectionReq, MountProjectionSpec, ProjectionId,
+            ProjectionMode, ProjectionRbacScope, ProjectionRef, ProjectionSource,
         },
     };
     use pki::{CaAuthority, PeerRole, now_secs};
@@ -1197,7 +1229,7 @@ fn agent_controller_console_gateway_3way_ssot_mtls_e2e() -> Result<()> {
                 "/v1/ctrl/ops/quotas/list" => ControllerHttpResponse::json(200, b"[]".to_vec()),
                 "/v1/ctrl/ops/shield/status" => ControllerHttpResponse::json(
                     200,
-                    serde_json::to_vec(&ShieldStatusReply {
+                    serde_json::to_vec(&contracts::security_shield::ShieldStatusReply {
                         policy: Default::default(),
                         active_worm_locks: vec![],
                         quarantined_principals: vec![],
@@ -1229,34 +1261,30 @@ fn agent_controller_console_gateway_3way_ssot_mtls_e2e() -> Result<()> {
     cfg.datasets.buckets = BTreeMap::from([("kb".into(), 10)]);
     let node = AgentNode::start(cfg)?;
 
-    let mk_state = |ns: &str, cert: &[u8], key: &[u8]| -> Result<StateClient> {
-        StateClient::with_tls(ClientConfig::mtls(node.rpc_addr()), ns, &ca_pem, cert, key)
-    };
+    let ctrl_pool = DirectPeerPool::new_mtls(&ca_pem, &ctrl_cert, &ctrl_key)?;
+    let con_pool = DirectPeerPool::new_mtls(&ca_pem, &con_cert, &con_key)?;
+    let nfs_pool = DirectPeerPool::new_mtls(&ca_pem, &nfs_cert, &nfs_key)?;
+    let s3_pool = DirectPeerPool::new_mtls(&ca_pem, &s3_cert, &s3_key)?;
+    let t = Duration::from_secs(5);
 
     // 1. Real Branch SSOT across Controller mTLS <-> Console mTLS <-> live BranchStore!
-    let ctrl_br = mk_state(BRANCH_STATE_NS, &ctrl_cert, &ctrl_key)?;
-    let con_br = mk_state(BRANCH_STATE_NS, &con_cert, &con_key)?;
+    let ctrl_br = ctrl_pool.branch_client(node.rpc_addr(), t)?;
+    let con_br = con_pool.branch_client(node.rpc_addr(), t)?;
     let create_req = CreateBranchReq {
         branch_id: BranchId::parse("exp/ctrl-3way")?,
         parent_branch: None,
         scope: BranchScope::Table("orders".into()),
         as_of: None,
     };
-    let created: BranchRef = serde_json::from_slice(
-        &ctrl_br
-            .load(&format!(
-                "{BRANCH_KEY_CREATE_PREFIX}{}",
-                serde_json::to_string(&create_req).unwrap()
-            ))?
-            .unwrap(),
-    )
-    .unwrap();
-    let con_fetched: BranchRef = serde_json::from_slice(
-        &con_br
-            .load(&format!("{BRANCH_KEY_GET_PREFIX}exp/ctrl-3way"))?
-            .unwrap(),
-    )
-    .unwrap();
+    let created: BranchRef = match ctrl_br.call(&BranchRpcReq::CreateBranch(create_req))? {
+        BranchRpcResp::CreatedBranch(b) => b,
+        other => panic!("unexpected branch reply: {other:?}"),
+    };
+    let con_fetched: BranchRef =
+        match con_br.call(&BranchRpcReq::GetBranch(BranchId::parse("exp/ctrl-3way")?))? {
+            BranchRpcResp::Branch(Some(b)) => b,
+            other => panic!("unexpected branch reply: {other:?}"),
+        };
     assert_eq!(con_fetched, created);
 
     // Mutate a real key on the branch overlay and verify Controller sees real non-empty diff & merge!
@@ -1271,15 +1299,10 @@ fn agent_controller_console_gateway_3way_ssot_mtls_e2e() -> Result<()> {
         prefix_hex: None,
         limit: Some(64),
     };
-    let diff: Vec<BranchDiffEntry> = serde_json::from_slice(
-        &ctrl_br
-            .load(&format!(
-                "{BRANCH_KEY_DIFF_PREFIX}{}",
-                serde_json::to_string(&diff_req).unwrap()
-            ))?
-            .unwrap(),
-    )
-    .unwrap();
+    let diff: Vec<BranchDiffEntry> = match ctrl_br.call(&BranchRpcReq::DiffBranches(diff_req))? {
+        BranchRpcResp::Diff(d) => d,
+        other => panic!("unexpected branch diff reply: {other:?}"),
+    };
     assert_eq!(diff.len(), 1);
     assert_eq!(diff[0].kind, BranchDiffKind::Added);
 
@@ -1288,29 +1311,30 @@ fn agent_controller_console_gateway_3way_ssot_mtls_e2e() -> Result<()> {
         target_branch: BranchId::main(),
         strategy: MergeStrategy::FailOnConflict,
     };
-    let report: MergeReport = serde_json::from_slice(
-        &ctrl_br
-            .load(&format!(
-                "{BRANCH_KEY_MERGE_PREFIX}{}",
-                serde_json::to_string(&merge_req).unwrap()
-            ))?
-            .unwrap(),
-    )
-    .unwrap();
+    let report: MergeReport = match ctrl_br.call(&BranchRpcReq::MergeBranch(merge_req))? {
+        BranchRpcResp::Merge(r) => r,
+        other => panic!("unexpected branch merge reply: {other:?}"),
+    };
     assert_eq!(report.merged_keys, 1);
     assert_eq!(
         raw_store.snapshot()?.get(b"order/100")?.as_deref(),
         Some(b"branch-value-100".as_slice())
     );
-    ctrl_br.remove(&format!("{BRANCH_KEY_DELETE_ID_PREFIX}exp/ctrl-3way"))?;
-    let con_list_after: Vec<BranchRef> =
-        serde_json::from_slice(&con_br.load(BRANCH_KEY_LIST)?.unwrap()).unwrap();
+    ctrl_br.call(&BranchRpcReq::DeleteBranch(
+        contracts::branch::DeleteBranchReq {
+            branch_id: BranchId::parse("exp/ctrl-3way")?,
+        },
+    ))?;
+    let con_list_after = match con_br.call(&BranchRpcReq::ListBranches { scope: None })? {
+        BranchRpcResp::Branches(b) => b,
+        other => panic!("unexpected branch list reply: {other:?}"),
+    };
     assert!(con_list_after.is_empty());
 
     // 2. Real Auto-RAG SSOT across Controller mTLS <-> Console mTLS <-> live AutoRagRuntime!
-    let ctrl_rag = mk_state(AUTO_RAG_STATE_NS, &ctrl_cert, &ctrl_key)?;
-    let con_rag = mk_state(AUTO_RAG_STATE_NS, &con_cert, &con_key)?;
-    let s3_rag = mk_state(AUTO_RAG_STATE_NS, &s3_cert, &s3_key)?;
+    let ctrl_rag = ctrl_pool.autorag_client(node.rpc_addr(), t)?;
+    let con_rag = con_pool.autorag_client(node.rpc_addr(), t)?;
+    let s3_rag = s3_pool.autorag_client(node.rpc_addr(), t)?;
     let s3_objs = ObjectClient::with_tls(
         ClientConfig::mtls(node.rpc_addr()),
         1,
@@ -1326,12 +1350,11 @@ fn agent_controller_console_gateway_3way_ssot_mtls_e2e() -> Result<()> {
     )
     .into_policy(1_700_000_000_000)?;
     let _ = rt.ensure_auto_rag_table(TableId(976), &rag_pol)?;
-    ctrl_rag.save(
-        &format!("{AUTO_RAG_KEY_POLICY_PREFIX}ctrl-rag-3way"),
-        &serde_json::to_vec(&rag_pol).unwrap(),
-    )?;
-    let con_pols: Vec<AutoRagPolicy> =
-        serde_json::from_slice(&con_rag.load(AUTO_RAG_KEY_LIST_POLICIES)?.unwrap()).unwrap();
+    ctrl_rag.call(&AutoRagRpcReq::UpsertPolicy(rag_pol))?;
+    let con_pols: Vec<AutoRagPolicy> = match con_rag.call(&AutoRagRpcReq::ListPolicies)? {
+        AutoRagRpcResp::Policies(p) => p,
+        other => panic!("unexpected autorag reply: {other:?}"),
+    };
     assert_eq!(con_pols.len(), 1);
     assert_eq!(con_pols[0].policy_id, "ctrl-rag-3way");
 
@@ -1351,27 +1374,34 @@ fn agent_controller_console_gateway_3way_ssot_mtls_e2e() -> Result<()> {
         EventSeverity::Info,
         json!({"bucket": "kb", "key": "docs/hello.md", "dataset_id": 10, "etag": "et-3way"}),
     );
-    s3_rag.save("event/evt-3way-1", evt.to_json()?.as_bytes())?;
+    s3_rag.call(&AutoRagRpcReq::EnqueueEvent {
+        event: evt,
+        dataset_hint_id: Some(10),
+    })?;
     assert!(wait_for(5, || {
         con_rag
-            .load(&format!("{AUTO_RAG_KEY_STATUS_PREFIX}ctrl-rag-3way"))
+            .call(&AutoRagRpcReq::GetStatus {
+                policy_id: "ctrl-rag-3way".into(),
+            })
             .ok()
-            .flatten()
-            .and_then(|raw| serde_json::from_slice::<AutoRagStatusReply>(&raw).ok())
+            .and_then(|r| match r {
+                AutoRagRpcResp::Status(s) => s,
+                _ => None,
+            })
             .is_some_and(|st| st.stats.indexed_objects == 1)
     }));
-    let ctrl_status: AutoRagStatusReply = serde_json::from_slice(
-        &ctrl_rag
-            .load(&format!("{AUTO_RAG_KEY_STATUS_PREFIX}ctrl-rag-3way"))?
-            .unwrap(),
-    )
-    .unwrap();
+    let ctrl_status = match ctrl_rag.call(&AutoRagRpcReq::GetStatus {
+        policy_id: "ctrl-rag-3way".into(),
+    })? {
+        AutoRagRpcResp::Status(Some(s)) => s,
+        other => panic!("unexpected autorag status: {other:?}"),
+    };
     assert_eq!(ctrl_status.stats.indexed_objects, 1);
 
     // 3. Real Projection SSOT across Controller mTLS <-> Console mTLS <-> GatewayNfs mTLS!
-    let ctrl_proj = mk_state(PROJECTION_STATE_NS, &ctrl_cert, &ctrl_key)?;
-    let con_proj = mk_state(PROJECTION_STATE_NS, &con_cert, &con_key)?;
-    let nfs_proj = mk_state(PROJECTION_STATE_NS, &nfs_cert, &nfs_key)?;
+    let ctrl_proj = ctrl_pool.projection_client(node.rpc_addr(), t)?;
+    let con_proj = con_pool.projection_client(node.rpc_addr(), t)?;
+    let nfs_proj = nfs_pool.projection_client(node.rpc_addr(), t)?;
     let proj_req = CreateProjectionReq::new(MountProjectionSpec {
         projection_id: ProjectionId::parse("proj-3way")?,
         export_path: "/s3/kb-3way".into(),
@@ -1389,23 +1419,30 @@ fn agent_controller_console_gateway_3way_ssot_mtls_e2e() -> Result<()> {
         },
         entries: Vec::new(),
     });
-    ctrl_proj.save(
-        PROJECTION_KEY_CREATE,
-        &serde_json::to_vec(&proj_req).unwrap(),
-    )?;
-    let con_projs: Vec<ProjectionRef> =
-        serde_json::from_slice(&con_proj.load(PROJECTION_KEY_LIST)?.unwrap()).unwrap();
-    let nfs_projs: Vec<ProjectionRef> =
-        serde_json::from_slice(&nfs_proj.load(PROJECTION_KEY_LIST)?.unwrap()).unwrap();
+    ctrl_proj.call(&ProjectionRpcReq::Create(Box::new(proj_req)))?;
+    let con_projs: Vec<ProjectionRef> = match con_proj.call(&ProjectionRpcReq::List)? {
+        ProjectionRpcResp::List(l) => l,
+        other => panic!("unexpected projection reply: {other:?}"),
+    };
+    let nfs_projs: Vec<ProjectionRef> = match nfs_proj.call(&ProjectionRpcReq::List)? {
+        ProjectionRpcResp::List(l) => l,
+        other => panic!("unexpected projection reply: {other:?}"),
+    };
     assert_eq!(con_projs.len(), 1);
     assert_eq!(con_projs, nfs_projs);
     assert!(matches!(
-        nfs_proj.remove(&format!("{PROJECTION_KEY_DELETE_ID_PREFIX}proj-3way")),
+        nfs_proj.call(&ProjectionRpcReq::Delete(DeleteProjectionReq {
+            projection_id: ProjectionId::parse("proj-3way")?,
+        })),
         Err(Error::Unauthorized)
     ));
-    ctrl_proj.remove(&format!("{PROJECTION_KEY_DELETE_ID_PREFIX}proj-3way"))?;
-    let nfs_after: Vec<ProjectionRef> =
-        serde_json::from_slice(&nfs_proj.load(PROJECTION_KEY_LIST)?.unwrap()).unwrap();
+    ctrl_proj.call(&ProjectionRpcReq::Delete(DeleteProjectionReq {
+        projection_id: ProjectionId::parse("proj-3way")?,
+    }))?;
+    let nfs_after = match nfs_proj.call(&ProjectionRpcReq::List)? {
+        ProjectionRpcResp::List(l) => l,
+        other => panic!("unexpected projection reply: {other:?}"),
+    };
     assert!(nfs_after.is_empty());
 
     node.shutdown()?;

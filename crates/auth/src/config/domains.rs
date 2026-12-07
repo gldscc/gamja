@@ -194,8 +194,6 @@ pub struct AuthBackendPorts {
     pub webdav: Option<Arc<dyn webdav::Service>>,
     pub containers: Option<Arc<dyn contracts::containers::Directory>>,
     pub memory_reserve: Option<Arc<MemoryReserve>>,
-    pub authz_state: Option<Arc<dyn contracts::StateStore>>,
-    pub authz_resource_state: Option<Arc<dyn contracts::StateStore>>,
     pub authz_denial_sink: Option<authz::DenialEventSink>,
 }
 

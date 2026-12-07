@@ -1,10 +1,11 @@
 //! Remote OCI registry browser adapter over `PooledObjectClient("protocol:registry")`
-//! and `PooledStateClient("registry")` (zero local storage state).
+//! and `PlatformTableClient` (`_gamja.registry.*`) (zero local storage state).
 
 use auth::{identity::Identity, user::registry::Grants};
 use contracts::{
-    ObjectService, StateStore,
+    ObjectService,
     registry::{Image, Manifest, Page, Registry},
+    table::PlatformTableClient,
     usage::{MAX_USAGE_SPACES, StorageSpaceKind, StorageSpaceUsage},
 };
 use model::{DatasetId, Result, exec::global_fanout_pool};
@@ -20,12 +21,12 @@ pub struct RemoteRegistryView {
 impl RemoteRegistryView {
     pub fn new(
         objects: Arc<dyn ObjectService>,
-        records: Arc<dyn StateStore>,
+        tables: PlatformTableClient,
         endpoint: String,
     ) -> Result<Arc<Self>> {
         let mut cfg = registry::Config::stateless(DatasetId::SYSTEM);
         cfg.storage_workers = REGISTRY_FANOUT_CONCURRENCY;
-        let console = registry::console::Console::new(objects, records, cfg)?;
+        let console = registry::console::Console::new(objects, tables, cfg)?;
         Ok(Arc::new(Self {
             console,
             endpoint: endpoint.trim_end_matches('/').to_owned(),
@@ -271,11 +272,21 @@ impl auth::user::registry::Registry for RemoteRegistryView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use contracts::{StateCondition, StateMutation, StatePage, StateStore, StateValue};
+    use contracts::{
+        table::{
+            AbortTransactReq, AttributeValue, BatchGetReq, BatchGetResp, BatchWriteReq,
+            BatchWriteResp, CommitTransactReq, DeleteItemReq, DeleteItemResp,
+            EnsurePlatformTablesReply, EnsurePlatformTablesRequest, GetItemReq, GetItemResp,
+            PlatformTableEnsurePort, PrepareTransactReq, PrepareTransactResp, PutItemReq,
+            PutItemResp, QueryReq, QueryResp, ScanReq, ScanResp, TableId, TableMetricsSnapshot,
+            TablePort, TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
+        },
+        test_support::MemTable,
+    };
     use model::{Error, ObjectCondition, ObjectInfo, ObjectPage};
     use parking_lot::{Condvar, Mutex};
     use std::{
-        collections::BTreeMap,
+        collections::BTreeSet,
         io::{Read, Write},
         time::Duration,
     };
@@ -318,105 +329,108 @@ mod tests {
         }
     }
 
-    struct StubRecords {
-        data: Mutex<BTreeMap<String, Vec<u8>>>,
-        fail_prefixes: BTreeSet<String>,
-        barrier_prefixes: BTreeSet<String>,
+    struct StubTables {
+        inner: MemTable,
+        fail_repos: BTreeSet<String>,
+        barrier_repos: BTreeSet<String>,
         arrived: Mutex<usize>,
         cv: Condvar,
     }
 
-    impl StubRecords {
-        fn new(fail_prefixes: BTreeSet<String>, barrier_prefixes: BTreeSet<String>) -> Self {
+    impl StubTables {
+        fn new(fail_repos: BTreeSet<String>, barrier_repos: BTreeSet<String>) -> Self {
             Self {
-                data: Mutex::new(BTreeMap::new()),
-                fail_prefixes,
-                barrier_prefixes,
+                inner: MemTable::new(),
+                fail_repos,
+                barrier_repos,
                 arrived: Mutex::new(0),
                 cv: Condvar::new(),
             }
         }
     }
 
-    impl StateStore for StubRecords {
-        fn load(&self, key: &str) -> Result<Option<StateValue>> {
-            Ok(self.data.lock().get(key).cloned().map(StateValue::from))
+    impl PlatformTableEnsurePort for StubTables {
+        fn ensure_platform_tables(
+            &self,
+            req: &EnsurePlatformTablesRequest,
+        ) -> Result<EnsurePlatformTablesReply> {
+            self.inner.ensure_platform_tables(req)
         }
-        fn save(&self, key: &str, value: &[u8]) -> Result<()> {
-            self.data.lock().insert(key.to_owned(), value.to_vec());
-            Ok(())
+    }
+
+    impl TablePort for StubTables {
+        fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
+            self.inner.put_item(req)
         }
-        fn remove(&self, key: &str) -> Result<()> {
-            self.data.lock().remove(key);
-            Ok(())
+        fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
+            self.inner.get_item(req)
         }
-        fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<StatePage> {
-            if self.barrier_prefixes.contains(prefix) {
-                let mut guard = self.arrived.lock();
-                *guard += 1;
-                self.cv.notify_all();
-                while *guard < self.barrier_prefixes.len() {
-                    let res = self.cv.wait_for(&mut guard, Duration::from_secs(5));
-                    assert!(
-                        !res.timed_out(),
-                        "expected {} parallel registry tasks, got {}",
-                        self.barrier_prefixes.len(),
-                        *guard
-                    );
-                }
-            }
-            if self.fail_prefixes.contains(prefix) {
-                return Err(Error::Io(std::io::Error::other("injected list failure")));
-            }
-            let guard = self.data.lock();
-            let mut keys = Vec::new();
-            for key in guard.keys() {
-                if key.starts_with(prefix) && after.is_none_or(|c| key.as_str() > c) {
-                    keys.push(key.clone());
-                    if keys.len() == limit {
-                        break;
+        fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
+            self.inner.update_item(req)
+        }
+        fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
+            self.inner.delete_item(req)
+        }
+        fn query(&self, req: &QueryReq) -> Result<QueryResp> {
+            if req.index_name.is_none()
+                && let Some(AttributeValue::S(repo)) = req.key_condition.expr_attr_values.get(":r")
+            {
+                if self.barrier_repos.contains(repo.as_str()) {
+                    let mut guard = self.arrived.lock();
+                    *guard += 1;
+                    self.cv.notify_all();
+                    while *guard < self.barrier_repos.len() {
+                        let res = self.cv.wait_for(&mut guard, Duration::from_secs(5));
+                        assert!(
+                            !res.timed_out(),
+                            "expected {} parallel registry tasks, got {}",
+                            self.barrier_repos.len(),
+                            *guard
+                        );
                     }
                 }
+                if self.fail_repos.contains(repo.as_str()) {
+                    return Err(Error::Io(std::io::Error::other("injected query failure")));
+                }
             }
-            let next_cursor = if keys.len() == limit {
-                keys.last().cloned()
-            } else {
-                None
-            };
-            Ok(StatePage { keys, next_cursor })
+            self.inner.query(req)
         }
-        fn apply(&self, mutations: &[StateMutation]) -> Result<()> {
-            let mut guard = self.data.lock();
-            for m in mutations {
-                let exists = guard.contains_key(&m.key);
-                if matches!(m.condition, StateCondition::Missing) && exists {
-                    return Err(Error::Conflict("exists".into()));
-                }
-                match &m.value {
-                    Some(v) => {
-                        guard.insert(m.key.clone(), v.clone());
-                    }
-                    None => {
-                        guard.remove(&m.key);
-                    }
-                }
-            }
-            Ok(())
+        fn scan(&self, req: &ScanReq) -> Result<ScanResp> {
+            self.inner.scan(req)
+        }
+        fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
+            self.inner.batch_get(req)
+        }
+        fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
+            self.inner.batch_write(req)
+        }
+        fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
+            self.inner.transact_write(req)
+        }
+        fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
+            self.inner.prepare_transact_item(req)
+        }
+        fn commit_transact(&self, req: &CommitTransactReq) -> Result<()> {
+            self.inner.commit_transact(req)
+        }
+        fn abort_transact(&self, req: &AbortTransactReq) -> Result<()> {
+            self.inner.abort_transact(req)
+        }
+        fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
+            self.inner.table_metrics(table_id)
         }
     }
 
     #[test]
     fn collect_usage_parallel_preserves_order_and_partial_errors() -> Result<()> {
-        let bad_prefix = format!("m/{}/", model::hex::encode(b"repo-bad"));
-        let pfx_a = format!("m/{}/", model::hex::encode(b"repo-a"));
-        let pfx_c = format!("m/{}/", model::hex::encode(b"repo-c"));
-        let records = Arc::new(StubRecords::new(
-            BTreeSet::from([bad_prefix]),
-            BTreeSet::from([pfx_a, pfx_c]),
+        let tables = Arc::new(StubTables::new(
+            BTreeSet::from(["repo-bad".to_owned()]),
+            BTreeSet::from(["repo-a".to_owned(), "repo-c".to_owned()]),
         ));
+        let client = PlatformTableClient::new(tables.clone(), tables);
         let view = RemoteRegistryView::new(
             Arc::new(EmptyObjects),
-            records,
+            client,
             "https://registry.local".into(),
         )?;
 

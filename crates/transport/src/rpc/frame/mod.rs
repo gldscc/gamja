@@ -85,7 +85,6 @@ pub mod opcode {
     pub const FILES: u8 = 0x28;
     pub const FILES_READ: u8 = 0x29;
     pub const FILES_WRITE: u8 = 0x2A;
-    pub const STATE: u8 = 0x2B;
     pub const CATALOG: u8 = 0x2C;
     pub const METADATA: u8 = 0x2D;
     pub const BLOB_PREPARE: u8 = 0x2E;

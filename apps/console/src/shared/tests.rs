@@ -8,14 +8,22 @@ use super::{
     validate_segment_id,
 };
 use bytes::Bytes;
-use contracts::{StateCondition, StateMutation, StatePage, StateStore, StateValue};
+use contracts::{
+    table::{
+        AbortTransactReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
+        CommitTransactReq, DeleteItemReq, DeleteItemResp, EnsurePlatformTablesReply,
+        EnsurePlatformTablesRequest, GetItemReq, GetItemResp, PlatformTableClient,
+        PlatformTableEnsurePort, PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp,
+        QueryReq, QueryResp, ScanReq, ScanResp, TableId, TableMetricsSnapshot, TablePort,
+        TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
+    },
+    test_support::MemTable,
+};
 use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode as S};
 use http_body_util::{BodyExt, Full};
-use model::{ChunkId, Error, Result};
-use parking_lot::Mutex;
+use model::{Error, Result};
 use serde::Deserialize;
 use std::{
-    collections::BTreeMap,
     net::SocketAddr,
     sync::{
         Arc,
@@ -28,95 +36,66 @@ use tokio::{
     net::TcpListener,
 };
 
-pub(crate) struct TestStateStore {
-    allow_saves: Option<usize>,
-    saves: AtomicUsize,
-    fail_removes: bool,
-    data: Mutex<BTreeMap<String, Vec<u8>>>,
+pub(crate) fn test_tables() -> PlatformTableClient {
+    PlatformTableClient::from_unified(Arc::new(MemTable::new()))
 }
-impl TestStateStore {
-    pub(crate) fn mem() -> Self {
-        Self {
-            allow_saves: None,
-            saves: 0.into(),
-            fail_removes: false,
-            data: Default::default(),
-        }
-    }
-    pub(crate) fn failing() -> Self {
-        Self::fail_after_saves(0)
-    }
-    pub(crate) fn fail_after_saves(n: usize) -> Self {
-        Self {
-            allow_saves: Some(n),
-            saves: 0.into(),
-            fail_removes: true,
-            data: Default::default(),
-        }
+
+struct FailingWriteTable(MemTable);
+
+impl PlatformTableEnsurePort for FailingWriteTable {
+    fn ensure_platform_tables(
+        &self,
+        req: &EnsurePlatformTablesRequest,
+    ) -> Result<EnsurePlatformTablesReply> {
+        self.0.ensure_platform_tables(req)
     }
 }
-impl StateStore for TestStateStore {
-    fn load(&self, k: &str) -> Result<Option<StateValue>> {
-        Ok(self.data.lock().get(k).cloned().map(Bytes::from))
+
+impl TablePort for FailingWriteTable {
+    fn put_item(&self, _req: &PutItemReq) -> Result<PutItemResp> {
+        Err(Error::Io(std::io::Error::other("injected write failure")))
     }
-    fn save(&self, k: &str, b: &[u8]) -> Result<()> {
-        if self
-            .allow_saves
-            .is_some_and(|l| self.saves.fetch_add(1, Ordering::SeqCst) >= l)
-        {
-            return Err(Error::Io(std::io::Error::other("injected save failure")));
-        }
-        self.data.lock().insert(k.into(), b.to_vec());
-        Ok(())
+    fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
+        self.0.get_item(req)
     }
-    fn remove(&self, k: &str) -> Result<()> {
-        if self.fail_removes {
-            return Err(Error::Io(std::io::Error::other("injected remove failure")));
-        }
-        self.data.lock().remove(k);
-        Ok(())
+    fn update_item(&self, _req: &UpdateItemReq) -> Result<UpdateItemResp> {
+        Err(Error::Io(std::io::Error::other("injected write failure")))
     }
-    fn list(&self, pfx: &str, after: Option<&str>, lim: usize) -> Result<StatePage> {
-        let g = self.data.lock();
-        let mut keys: Vec<_> = g
-            .keys()
-            .filter(|k| k.starts_with(pfx) && after.is_none_or(|a| k.as_str() > a))
-            .take(lim.saturating_add(1))
-            .cloned()
-            .collect();
-        let next_cursor = (keys.len() > lim)
-            .then(|| {
-                keys.pop();
-                keys.last().cloned()
-            })
-            .flatten();
-        Ok(StatePage { keys, next_cursor })
+    fn delete_item(&self, _req: &DeleteItemReq) -> Result<DeleteItemResp> {
+        Err(Error::Io(std::io::Error::other("injected write failure")))
     }
-    fn apply(&self, changes: &[StateMutation]) -> Result<()> {
-        if self.allow_saves.is_some() {
-            return Err(Error::Io(std::io::Error::other("injected apply failure")));
-        }
-        let mut g = self.data.lock();
-        for c in changes {
-            let cur = g.get(&c.key);
-            let ok = match c.condition {
-                StateCondition::Any => true,
-                StateCondition::Missing => cur.is_none(),
-                StateCondition::Revision(r) => cur.is_some_and(|v| ChunkId::from_bytes(v) == r),
-            };
-            if !ok {
-                return Err(Error::Conflict("CAS".into()));
-            }
-        }
-        for c in changes {
-            if let Some(v) = &c.value {
-                g.insert(c.key.clone(), v.clone());
-            } else {
-                g.remove(&c.key);
-            }
-        }
-        Ok(())
+    fn query(&self, req: &QueryReq) -> Result<QueryResp> {
+        self.0.query(req)
     }
+    fn scan(&self, req: &ScanReq) -> Result<ScanResp> {
+        self.0.scan(req)
+    }
+    fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
+        self.0.batch_get(req)
+    }
+    fn batch_write(&self, _req: &BatchWriteReq) -> Result<BatchWriteResp> {
+        Err(Error::Io(std::io::Error::other("injected write failure")))
+    }
+    fn transact_write(&self, _req: &TransactWriteReq) -> Result<TransactWriteResp> {
+        Err(Error::Io(std::io::Error::other("injected write failure")))
+    }
+    fn prepare_transact_item(&self, _req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
+        Err(Error::Io(std::io::Error::other("injected write failure")))
+    }
+    fn commit_transact(&self, _req: &CommitTransactReq) -> Result<()> {
+        Err(Error::Io(std::io::Error::other("injected write failure")))
+    }
+    fn abort_transact(&self, _req: &AbortTransactReq) -> Result<()> {
+        Err(Error::Io(std::io::Error::other("injected write failure")))
+    }
+    fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
+        self.0.table_metrics(table_id)
+    }
+}
+
+pub(crate) fn test_failing_write_tables() -> PlatformTableClient {
+    let inner = Arc::new(FailingWriteTable(MemTable::new()));
+    PlatformTableClient::new(inner.clone(), inner)
 }
 
 async fn send_buf(

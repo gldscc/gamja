@@ -1,6 +1,6 @@
 //! Stateless remote resumable web uploads over `s3::multipart::web::Uploads` backed by
 //! `PooledObjectClient("user")`, `PooledObjectClient("tenant:web-multipart-parts")`,
-//! `PooledStateClient("web-multipart")`, and `PooledCatalogClient`.
+//! `PlatformTableClient` (`_gamja.s3.*`), and `PooledCatalogClient`.
 
 use auth::user::uploads::{Body, Command, Uploads, Work};
 use contracts::{

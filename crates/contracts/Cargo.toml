@@ -15,7 +15,7 @@ sqs = ["table"]
 control = ["dep:arc-swap"]
 replication = ["control"]
 async-admission = ["dep:tokio"]
-test-support = ["object", "files"]
+test-support = ["object", "files", "table"]
 
 [dependencies]
 arc-swap = { workspace = true, optional = true }

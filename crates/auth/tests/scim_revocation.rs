@@ -7,7 +7,9 @@ use auth::{
     sts::{IssueUserStsRequest, UserStsScope},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use common::{Http, Memory, NullConsole, TestSaml, form_body, free_addr, loopback_cfg, seed_role};
+use common::{
+    Http, NullConsole, TestSaml, form_body, free_addr, loopback_cfg, mem_tables, seed_role,
+};
 use contracts::iam_actions::s3 as s3_actions;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -146,9 +148,7 @@ async fn scim_deactivation_and_deletion_immediately_revoke_cached_sts_and_servic
         max_groups: 32,
         max_tokens: 8,
     };
-    let auth = Authority::new(Arc::new(Memory::default()), cfg)
-        .await
-        .unwrap();
+    let auth = Authority::new(mem_tables(), cfg).await.unwrap();
     seed_role(
         &auth,
         "root",

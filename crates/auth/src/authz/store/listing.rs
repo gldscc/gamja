@@ -1,61 +1,31 @@
-//! Cursor-paginated listing (`<= 1000` per page) for namespaces, policies, roles, and resource policies.
+//! Cursor-paginated listing (`<= 1000` per page) and `by_epoch` GSI incremental sync.
 
 use super::{AuthzStore, NS_PREFIX, RESOURCE_S3_PREFIX, decode_json};
-use crate::authz::types::{
-    ManagedPolicyRecord, NamespaceRecord, PageResult, ResourcePolicyRecord, RoleRecord,
+use crate::{
+    authz::types::{
+        ManagedPolicyRecord, NamespaceRecord, PageResult, ResourcePolicyRecord, RoleRecord,
+    },
+    table_store::AuthTable,
 };
-use contracts::{StateStore, authz::validate_namespace, state::MAX_STATE_BATCH};
+use contracts::{authz::validate_namespace, table::MAX_QUERY_LIMIT};
 use model::Result;
 use serde::de::DeserializeOwned;
-use std::sync::Arc;
 
 impl AuthzStore {
-    /// Cursor-paginated namespace listing skipping sub-keys (`policy/`, `role/`, `meta/`) in O(1) seeks.
+    /// Cursor-paginated namespace listing via `pk = "namespaces"` in `_gamja.auth.policies`.
     pub fn list_namespaces(
         &self,
         cursor: Option<&str>,
         limit: usize,
     ) -> Result<PageResult<NamespaceRecord>> {
-        let cap = self.effective_page_limit(limit);
-        let mut items = Vec::with_capacity(cap + 1);
-        let mut after = cursor.map(super::ns_key);
-
-        while items.len() <= cap {
-            let batch_limit = (cap + 1 - items.len()).min(MAX_STATE_BATCH);
-            let page = self.authz.list(NS_PREFIX, after.as_deref(), batch_limit)?;
-            if page.keys.is_empty() {
-                break;
-            }
-            let mut jumped = false;
-            for key in &page.keys {
-                let Some(tail) = key.strip_prefix(NS_PREFIX) else {
-                    continue;
-                };
-                if let Some((sub_ns, _)) = tail.split_once('/') {
-                    after = Some(format!("{NS_PREFIX}{sub_ns}/~"));
-                    jumped = true;
-                    break;
-                }
-                if let Some(rec) = self.load_json::<NamespaceRecord>(key)? {
-                    items.push(rec);
-                    if items.len() > cap {
-                        break;
-                    }
-                }
-                after = Some(key.clone());
-            }
-            if !jumped && page.next_cursor.is_none() {
-                break;
-            }
-        }
-
-        let next_cursor = if items.len() > cap {
-            items.pop();
-            items.last().map(|r| r.namespace.clone())
-        } else {
-            None
-        };
-        Ok(PageResult { items, next_cursor })
+        let after = cursor.map(super::ns_key);
+        self.list_prefixed(
+            &self.authz,
+            NS_PREFIX,
+            after,
+            limit,
+            |rec: &NamespaceRecord| rec.namespace.clone(),
+        )
     }
 
     /// Cursor-paginated managed policy listing inside `ns`.
@@ -92,7 +62,7 @@ impl AuthzStore {
         })
     }
 
-    /// Cursor-paginated bucket resource policy listing (`authz-resource/v1/s3/`).
+    /// Cursor-paginated bucket resource policy listing (`_gamja.auth.resource_policies`).
     pub fn list_resource_policies(
         &self,
         cursor: Option<&str>,
@@ -108,9 +78,19 @@ impl AuthzStore {
         )
     }
 
+    /// Incremental sync of policies/namespaces mutated after `after_epoch` via `by_epoch` GSI.
+    pub fn list_policy_changes_since_epoch(
+        &self,
+        after_epoch: u64,
+        limit: usize,
+    ) -> Result<Vec<(String, u64)>> {
+        let rows = self.authz.list_since_epoch(after_epoch, limit)?;
+        Ok(rows.into_iter().map(|r| (r.key, r.epoch)).collect())
+    }
+
     fn list_prefixed<T: DeserializeOwned>(
         &self,
-        store: &Arc<dyn StateStore>,
+        store: &AuthTable,
         prefix: &str,
         mut after: Option<String>,
         limit: usize,
@@ -119,7 +99,7 @@ impl AuthzStore {
         let cap = self.effective_page_limit(limit);
         let mut items = Vec::with_capacity(cap + 1);
         while items.len() <= cap {
-            let batch_limit = (cap + 1 - items.len()).min(MAX_STATE_BATCH);
+            let batch_limit = (cap + 1 - items.len()).min(MAX_QUERY_LIMIT);
             let page = store.list(prefix, after.as_deref(), batch_limit)?;
             if page.keys.is_empty() {
                 break;

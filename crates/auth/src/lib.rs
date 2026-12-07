@@ -19,6 +19,7 @@ pub mod service_account;
 pub mod session;
 pub mod sigv4;
 pub mod sts;
+mod table_store;
 #[cfg(test)]
 pub(crate) mod test_support;
 pub mod user;
@@ -30,6 +31,7 @@ pub use config::{
     AuthBackendPorts, AuthIdentityProviders, AuthNetworkConfig, AuthSessionLimits, Config,
     MemoryReserve,
 };
+pub use contracts::table::PlatformTableClient;
 pub use external::{
     ExternalAuthState, RedactedOidcSnapshot, RedactedSamlSnapshot, RedactedScimSnapshot,
     RedactedSnapshot, RedactedWorkloadOidcSnapshot, parse_saml_idp_metadata_xml,

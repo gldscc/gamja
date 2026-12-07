@@ -55,7 +55,7 @@ async fn fastcdc_dedup_range_lazy_pull_and_zero_copy_oci_projection() {
             a.store(0, Ordering::Relaxed);
         }
     };
-    let recs = p.protocol_records("cdc-registry-state").unwrap();
+    let recs = mem_tables();
     let srv = Running::with_stores(Arc::new(spy), recs, |_| {}).await;
 
     // 1. Storage-native 1-pass FastCDC dedup across modified prefix and cross-repo identical upload

@@ -472,7 +472,7 @@ async fn receive_part_and_stage_range_avoid_disk_spill_and_support_prepared_inge
     let mut part_cfg = Config::new(
         dir2.path().to_owned(),
         crate::PersistentState {
-            records: Arc::new(crate::test_support::MemStateStore::default()),
+            tables: crate::test_support::mem_tables(),
             parts: parts_stub.clone(),
         },
     );

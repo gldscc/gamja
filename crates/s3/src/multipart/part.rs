@@ -260,11 +260,23 @@ pub(super) fn reserve_part_intent(
         .checked_add(1)
         .ok_or_else(|| s3s::s3_error!(InternalError))?;
     state.quota.reserve(PART_CHARGE)?;
-    let reserved = [
-        replacement(upload_key(id), &upload.bytes, Some(encode(&upload.value)?)),
-        missing(intent_key(id, &intent_id), encode(&intent)?),
+    let (intent_item, _) =
+        build_bucket_item(BUCKET_INTENT, &intent_sk(id, &intent_id), &encode(&intent)?)?;
+    let ttl = upload_ttl_secs(&upload.value, state);
+    let (upload_item, _) = build_upload_item(&upload.value, ttl)?;
+    let reserved = vec![
+        contracts::table::TransactWriteAction::Put {
+            table_id: state.s3_tables.uploads,
+            item: upload_item,
+            condition: Some(rev_cond(upload.rev)),
+        },
+        contracts::table::TransactWriteAction::Put {
+            table_id: state.s3_tables.buckets,
+            item: intent_item,
+            condition: Some(missing_cond("bucket")),
+        },
     ];
-    if let Err(failure) = quota::update(state, 0, charge as i128, &reserved) {
+    if let Err(failure) = quota::update(state, 0, charge as i128, reserved) {
         state.quota.release(PART_CHARGE);
         return Err(failure);
     }
@@ -368,15 +380,16 @@ pub(super) fn finalize_part_commit(
     previous: &Option<Loaded<PartRecord>>,
     meta: PartCommitMeta,
 ) -> S3Result<()> {
-    let mut reserved_upload = load::<Upload>(state, &upload_key(&meta.id))?
-        .ok_or_else(|| s3s::s3_error!(InternalError))?;
+    let mut reserved_upload =
+        load_upload_raw(state, &meta.id)?.ok_or_else(|| s3s::s3_error!(InternalError))?;
     if reserved_upload.value.inflight.as_deref() != Some(intent_id)
         || !matches!(reserved_upload.value.phase, Phase::Open)
     {
         return Err(s3s::s3_error!(OperationAborted));
     }
-    let persisted_intent = load::<Intent>(state, &intent_key(&meta.id, intent_id))?
-        .ok_or_else(|| s3s::s3_error!(InternalError))?;
+    let intent_key = intent_sk(&meta.id, intent_id);
+    let persisted_intent =
+        load_intent(state, &intent_key)?.ok_or_else(|| s3s::s3_error!(InternalError))?;
     let mut intent = persisted_intent.value;
     intent.published = true;
     let record = PartRecord {
@@ -391,25 +404,33 @@ pub(super) fn finalize_part_commit(
             checksums: meta.checksums,
         },
     };
-    let key = part_key(&meta.id, meta.part_number);
-    let part_change = match previous {
-        Some(old) => replacement(key, &old.bytes, Some(encode(&record)?)),
-        None => missing(key, encode(&record)?),
-    };
+    let old_ttl = ttl_sk(&reserved_upload.value);
     reserved_upload.value.inflight = None;
     reserved_upload.value.session.touched = now();
+    let ttl = upload_ttl_secs(&reserved_upload.value, state);
+    let (part_item, _) = build_part_item(&meta.id, &record, ttl)?;
+    let (intent_item, _) = build_bucket_item(BUCKET_INTENT, &intent_key, &encode(&intent)?)?;
+    let part_cond = match previous {
+        Some(old) => rev_cond(old.rev),
+        None => missing_cond("upload_id"),
+    };
     save_upload(
         state,
         &mut reserved_upload,
-        &[
-            part_change,
-            replacement(
-                intent_key(&meta.id, intent_id),
-                &persisted_intent.bytes,
-                Some(encode(&intent)?),
-            ),
+        &old_ttl,
+        vec![
+            contracts::table::TransactWriteAction::Put {
+                table_id: state.s3_tables.parts,
+                item: part_item,
+                condition: Some(part_cond),
+            },
+            contracts::table::TransactWriteAction::Put {
+                table_id: state.s3_tables.buckets,
+                item: intent_item,
+                condition: Some(rev_cond(persisted_intent.rev)),
+            },
         ],
     )?;
-    let _ = quota::recover_intent(state, &intent_key(&meta.id, intent_id));
+    let _ = quota::recover_intent(state, &intent_key);
     Ok(())
 }

@@ -3,10 +3,10 @@ mod runtime;
 pub(crate) mod spool;
 use crate::{
     Authorizer,
-    storage::{self, Counters},
+    storage::{self, RegistryTables},
     wire::{self, Error, Reply, Result},
 };
-use contracts::{ObjectService, StateCondition, StateMutation, StateStore};
+use contracts::{ObjectService, table::PlatformTableClient};
 use http_body_util::BodyExt;
 use hyper::{Request, body::Incoming, service::service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
@@ -24,7 +24,7 @@ mod config;
 pub use config::{Config, MemoryReserve, PersistentState};
 pub(crate) struct State {
     pub objects: Arc<dyn ObjectService>,
-    pub records: Arc<dyn StateStore>,
+    pub tables: RegistryTables,
     pub config: Config,
     pub auth: Option<Arc<dyn Authorizer>>,
     pub workers: Arc<Semaphore>,
@@ -89,20 +89,24 @@ impl State {
         }
         let desired_batch = self.spool_lease_batch_bytes().max(bytes);
         let _counter = self.lock_counter();
+        if storage::reserve_spool_bytes(&self.tables, desired_batch, self.config.max_spool_bytes)
+            .is_ok()
+        {
+            let remainder = desired_batch - bytes;
+            if remainder > 0 {
+                self.leased_spool_bytes
+                    .fetch_add(remainder, Ordering::AcqRel);
+            }
+            return Ok(());
+        }
         for _ in 0..8 {
-            let (mut counters, raw) = storage::counters(self)?;
+            let counters = storage::counters(self)?;
             let avail = self.config.max_spool_bytes.saturating_sub(counters.bytes);
             if avail < bytes {
                 return Err(Error::busy());
             }
             let grant = desired_batch.min(avail).max(bytes);
-            counters.bytes = counters.bytes.checked_add(grant).ok_or_else(Error::busy)?;
-            let changes = [storage::change(
-                "control".into(),
-                Some(&raw),
-                Some(storage::encoded(&counters)?),
-            )];
-            match self.records.apply(&changes) {
+            match storage::reserve_spool_bytes(&self.tables, grant, self.config.max_spool_bytes) {
                 Ok(()) => {
                     let remainder = grant - bytes;
                     if remainder > 0 {
@@ -150,44 +154,20 @@ impl State {
             return Ok(());
         }
         let _counter = self.lock_counter();
-        for _ in 0..8 {
-            let (mut counters, raw) = match storage::counters(self) {
-                Ok(loaded) => loaded,
-                Err(err) => {
-                    self.leased_spool_bytes
-                        .fetch_add(returned, Ordering::AcqRel);
-                    return Err(err);
-                }
-            };
-            let Some(next_bytes) = counters.bytes.checked_sub(returned) else {
+        match storage::release_spool_bytes(&self.tables, returned) {
+            Ok(()) => Ok(()),
+            Err(model::Error::Conflict(_)) => {
                 self.leased_spool_bytes
                     .fetch_add(returned, Ordering::AcqRel);
-                return Err(Error::new(500, "UNKNOWN", "spool lease quota underflow"));
-            };
-            counters.bytes = next_bytes;
-            let encoded = match storage::encoded(&counters) {
-                Ok(bytes) => bytes,
-                Err(err) => {
-                    self.leased_spool_bytes
-                        .fetch_add(returned, Ordering::AcqRel);
-                    return Err(err);
-                }
-            };
-            let changes = [storage::change("control".into(), Some(&raw), Some(encoded))];
-            match self.records.apply(&changes) {
-                Ok(()) => return Ok(()),
-                Err(model::Error::Conflict(_)) => continue,
-                Err(error @ model::Error::OutcomeUnknown(_)) => return Err(error.into()),
-                Err(error) => {
-                    self.leased_spool_bytes
-                        .fetch_add(returned, Ordering::AcqRel);
-                    return Err(error.into());
-                }
+                Err(Error::new(500, "UNKNOWN", "spool lease quota underflow"))
+            }
+            Err(error @ model::Error::OutcomeUnknown(_)) => Err(error.into()),
+            Err(error) => {
+                self.leased_spool_bytes
+                    .fetch_add(returned, Ordering::AcqRel);
+                Err(error.into())
             }
         }
-        self.leased_spool_bytes
-            .fetch_add(returned, Ordering::AcqRel);
-        Err(Error::busy())
     }
 
     pub(crate) fn try_reserve_inflight(&self, size: u64, limit: u64) -> Result<()> {
@@ -244,46 +224,28 @@ pub(crate) fn init_state(
     persistent_state: PersistentState,
     config: Config,
     auth: Option<Arc<dyn Authorizer>>,
+    eager: bool,
 ) -> DomainResult<Arc<State>> {
-    let PersistentState { objects, records } = persistent_state;
+    let PersistentState { objects, tables } = persistent_state;
     config.validate()?;
-    if records.load("control")?.is_none() {
-        let bytes = serde_json::to_vec(&Counters::default()).map_err(model::Error::backend)?;
-        match records.apply(&[StateMutation {
-            key: "control".into(),
-            condition: StateCondition::Missing,
-            value: Some(bytes),
-        }]) {
-            Ok(()) | Err(model::Error::Conflict(_)) => {}
-            Err(error) => return Err(error),
+    let tables = if eager {
+        let ensured = RegistryTables::ensure(tables)?;
+        let counters = storage::load_counters(&ensured)?;
+        if counters.uploads > config.max_uploads || counters.bytes > config.max_spool_bytes {
+            return Err(model::Error::ResourceExhausted(
+                "registry persisted quota exceeds configured limits".into(),
+            ));
         }
-    }
-    let raw = records
-        .load("control")?
-        .ok_or_else(|| model::Error::Corruption("registry control missing".into()))?;
-    if raw.len() > 1024 {
-        return Err(model::Error::Corruption(
-            "oversized registry control".into(),
-        ));
-    }
-    let counters: Counters = serde_json::from_slice(&raw)
-        .map_err(|_| model::Error::Corruption("registry control invalid".into()))?;
-    if counters.version != 1 {
-        return Err(model::Error::Corruption(
-            "unsupported registry control schema".into(),
-        ));
-    }
-    if counters.uploads > config.max_uploads || counters.bytes > config.max_spool_bytes {
-        return Err(model::Error::ResourceExhausted(
-            "registry persisted quota exceeds configured limits".into(),
-        ));
-    }
+        ensured
+    } else {
+        RegistryTables::lazy(tables)
+    };
     Ok(Arc::new(State {
         workers: Arc::new(Semaphore::new(config.storage_workers)),
         requests: Arc::new(Semaphore::new(config.max_active_requests)),
         memory: Arc::new(Semaphore::new(config.manifest_memory_bytes)),
         objects,
-        records,
+        tables,
         config,
         auth,
         inflight_bytes: AtomicU64::new(0),
@@ -306,17 +268,17 @@ impl Gateway {
         auth: Arc<dyn Authorizer>,
     ) -> DomainResult<Self> {
         Ok(Self {
-            state: init_state(persistent_state, config, Some(auth))?,
+            state: init_state(persistent_state, config, Some(auth), true)?,
         })
     }
 
     pub fn new(
         objects: Arc<dyn ObjectService>,
-        records: Arc<dyn StateStore>,
+        tables: PlatformTableClient,
         config: Config,
         auth: Arc<dyn Authorizer>,
     ) -> DomainResult<Self> {
-        Self::with_persistent_state(PersistentState::new(objects, records), config, auth)
+        Self::with_persistent_state(PersistentState::new(objects, tables), config, auth)
     }
 
     pub(crate) async fn work<T: Send + 'static>(
@@ -432,36 +394,17 @@ mod tests {
         }
     }
 
-    struct NoopRecords;
-    impl StateStore for NoopRecords {
-        fn load(&self, _: &str) -> DomainResult<Option<contracts::StateValue>> {
-            Ok(None)
-        }
-        fn save(&self, _: &str, _: &[u8]) -> DomainResult<()> {
-            Ok(())
-        }
-        fn remove(&self, _: &str) -> DomainResult<()> {
-            Ok(())
-        }
-        fn list(&self, _: &str, _: Option<&str>, _: usize) -> DomainResult<contracts::StatePage> {
-            Ok(contracts::StatePage {
-                keys: Vec::new(),
-                next_cursor: None,
-            })
-        }
-        fn apply(&self, _: &[StateMutation]) -> DomainResult<()> {
-            Ok(())
-        }
-    }
-
     fn test_state() -> State {
         let config = Config::stateless(DatasetId(1));
+        let client =
+            PlatformTableClient::from_unified(Arc::new(contracts::test_support::MemTable::new()));
+        let tables = RegistryTables::ensure(client).unwrap();
         State {
             workers: Arc::new(Semaphore::new(config.storage_workers)),
             requests: Arc::new(Semaphore::new(config.max_active_requests)),
             memory: Arc::new(Semaphore::new(config.manifest_memory_bytes)),
             objects: Arc::new(NoopObjects),
-            records: Arc::new(NoopRecords),
+            tables,
             config,
             auth: None,
             inflight_bytes: AtomicU64::new(0),

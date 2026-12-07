@@ -226,21 +226,25 @@ pub(crate) fn volume_arn(rec: &ResolvedVolume) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{shared::tests::TestStateStore, user_volumes_hooks::VolumeOwnerMeta};
+    use crate::{
+        branch_ops::BranchCatalogService,
+        shared::tests::test_tables,
+        user_volumes_hooks::{VolumeOwnerMeta, block_client::BlockVolumePort},
+    };
     use auth::{
         Authority,
         authz::{ActorAuthority, UpsertNamespaceInput, UpsertRoleInput},
     };
     use contracts::{
-        StateMutation, StatePage, StateStore, StateValue,
-        block::{BlockBranchCloneResp, BlockVolumeInfo, BlockVolumeRestoreResp, BlockVolumeStatus},
+        block::{
+            BlockBranchCloneReq, BlockBranchCloneResp, BlockVolumeInfo, BlockVolumeRestoreReq,
+            BlockVolumeRestoreResp, BlockVolumeStatus,
+        },
         branch::{
-            BRANCH_KEY_BLOCK_SNAPSHOT_CREATE_PREFIX, BRANCH_KEY_BLOCK_SNAPSHOT_RESTORE_PREFIX,
-            BRANCH_KEY_BLOCK_VOLUME_GET_PREFIX, BRANCH_KEY_BLOCK_VOLUMES_LIST,
-            BRANCH_KEY_LIST_PREFIX, BranchRef,
+            AsOfPoint, BranchDiffEntry, BranchId, BranchPort, BranchRef, BranchScope, BranchStatus,
+            CreateBranchReq, DeleteBranchReq, DiffBranchReq, MergeBranchReq, MergeReport,
         },
         routing::{OwnerEpoch, ShardId},
-        state::RecordVisit,
     };
     use parking_lot::Mutex;
     use std::{
@@ -324,8 +328,7 @@ mod tests {
         let rec_alice = sample_resolved(vol_id, Some("alice"), Some("alice"));
         let rec_bob = sample_resolved("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", Some("bob"), Some("bob"));
 
-        let svc_ro =
-            crate::user_ops::tests::test_user_ops(Some(Arc::new(TestStateStore::mem()))).await;
+        let svc_ro = crate::user_ops::tests::test_user_ops(Some(test_tables())).await;
         let ro_auth = setup_test_auth(
             &svc_ro.authority,
             r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"volumes:Get","Resource":"arn:gamja:volumes::alice:volume/*"}]}"#,
@@ -356,8 +359,7 @@ mod tests {
                 .unwrap()
         );
 
-        let svc_rw =
-            crate::user_ops::tests::test_user_ops(Some(Arc::new(TestStateStore::mem()))).await;
+        let svc_rw = crate::user_ops::tests::test_user_ops(Some(test_tables())).await;
         let rw_auth = setup_test_auth(
             &svc_rw.authority,
             &format!(
@@ -392,117 +394,108 @@ mod tests {
         fail_next: Mutex<bool>,
     }
 
-    impl StateStore for MockBlockBranchStore {
-        fn load(&self, key: &str) -> Result<Option<StateValue>> {
+    impl BlockVolumePort for MockBlockBranchStore {
+        fn list_volumes(&self) -> Result<Vec<BlockVolumeInfo>> {
             if *self.fail_next.lock() {
                 return Err(Error::backend_message("agent block backend down"));
             }
-            if key == BRANCH_KEY_BLOCK_VOLUMES_LIST {
-                let list: Vec<BlockVolumeInfo> = self.volumes.lock().values().cloned().collect();
-                return Ok(Some(StateValue::from(
-                    serde_json::to_vec(&list).map_err(Error::backend)?,
-                )));
-            }
-            if let Some(vid) = key.strip_prefix(BRANCH_KEY_BLOCK_VOLUME_GET_PREFIX) {
-                return match self.volumes.lock().get(vid).cloned() {
-                    Some(v) => Ok(Some(StateValue::from(
-                        serde_json::to_vec(&v).map_err(Error::backend)?,
-                    ))),
-                    None => Ok(None),
-                };
-            }
-            if let Some(rest) = key.strip_prefix(BRANCH_KEY_LIST_PREFIX) {
-                let scope: BranchScope = serde_json::from_str(rest).map_err(Error::backend)?;
-                let list: Vec<BranchRef> = self
-                    .branches
-                    .lock()
-                    .iter()
-                    .filter(|b| b.scope == scope)
-                    .cloned()
-                    .collect();
-                return Ok(Some(StateValue::from(
-                    serde_json::to_vec(&list).map_err(Error::backend)?,
-                )));
-            }
-            if let Some(rest) = key.strip_prefix(BRANCH_KEY_BLOCK_SNAPSHOT_CREATE_PREFIX) {
-                let req: BlockBranchCloneReq =
-                    serde_json::from_str(rest).map_err(Error::backend)?;
-                let vid = req.source_volume.to_hex();
-                let vol = self
-                    .volumes
-                    .lock()
-                    .get(&vid)
-                    .cloned()
-                    .ok_or(Error::NotFound)?;
-                let bid = req.branch_name.clone().unwrap_or_else(|| "snap-1".into());
-                self.branches.lock().push(BranchRef {
-                    branch_id: BranchId::parse(&bid)?,
-                    parent_branch: None,
-                    scope: BranchScope::Volume(vid),
-                    base_generation: 7,
-                    base_timestamp_ms: 1_700_000_000_000,
-                    created_at_ms: 1_700_000_000_000,
-                    overlay_key_count: 0,
-                    status: BranchStatus::Active,
-                });
-                let resp = BlockBranchCloneResp {
-                    branch_id: bid,
-                    base_generation: 7,
-                    bytes: vol.capacity_bytes,
-                    branch_name: req.branch_name,
-                    as_of_ms: req.as_of_ms,
-                };
-                return Ok(Some(StateValue::from(
-                    serde_json::to_vec(&resp).map_err(Error::backend)?,
-                )));
-            }
-            if let Some(rest) = key.strip_prefix(BRANCH_KEY_BLOCK_SNAPSHOT_RESTORE_PREFIX) {
-                let req: BlockVolumeRestoreReq =
-                    serde_json::from_str(rest).map_err(Error::backend)?;
-                let vol = self
-                    .volumes
-                    .lock()
-                    .get(&req.volume_id)
-                    .cloned()
-                    .ok_or(Error::NotFound)?;
-                if vol.status != BlockVolumeStatus::Detached {
-                    return Err(Error::Conflict(
-                        "cannot restore snapshot onto an attached block volume".into(),
-                    ));
-                }
-                let resp = BlockVolumeRestoreResp {
-                    volume_id: req.volume_id,
-                    branch_id: req.branch_id,
-                    shard: vol.shard,
-                    restored_sectors: 2,
-                    deleted_sectors: 1,
-                    committed_generation: 11,
-                    restored_at_ms: 1_700_000_001_000,
-                };
-                return Ok(Some(StateValue::from(
-                    serde_json::to_vec(&resp).map_err(Error::backend)?,
-                )));
-            }
-            Err(Error::InvalidArgument("unsupported key".into()))
+            Ok(self.volumes.lock().values().cloned().collect())
         }
 
-        fn read_inline(&self, _visit: &mut RecordVisit<'_>) -> Result<()> {
-            Ok(())
+        fn get_volume(&self, volume_id: &str) -> Result<Option<BlockVolumeInfo>> {
+            if *self.fail_next.lock() {
+                return Err(Error::backend_message("agent block backend down"));
+            }
+            Ok(self.volumes.lock().get(volume_id).cloned())
         }
-        fn save(&self, _key: &str, _bytes: &[u8]) -> Result<()> {
-            Ok(())
-        }
-        fn remove(&self, _key: &str) -> Result<()> {
-            Ok(())
-        }
-        fn list(&self, _prefix: &str, _after: Option<&str>, _limit: usize) -> Result<StatePage> {
-            Ok(StatePage {
-                keys: Vec::new(),
-                next_cursor: None,
+
+        fn create_snapshot(&self, req: &BlockBranchCloneReq) -> Result<BlockBranchCloneResp> {
+            if *self.fail_next.lock() {
+                return Err(Error::backend_message("agent block backend down"));
+            }
+            let vid = req.source_volume.to_hex();
+            let vol = self
+                .volumes
+                .lock()
+                .get(&vid)
+                .cloned()
+                .ok_or(Error::NotFound)?;
+            let bid = req.branch_name.clone().unwrap_or_else(|| "snap-1".into());
+            self.branches.lock().push(BranchRef {
+                branch_id: BranchId::parse(&bid)?,
+                parent_branch: None,
+                scope: BranchScope::Volume(vid),
+                base_generation: 7,
+                base_timestamp_ms: 1_700_000_000_000,
+                created_at_ms: 1_700_000_000_000,
+                overlay_key_count: 0,
+                status: BranchStatus::Active,
+            });
+            Ok(BlockBranchCloneResp {
+                branch_id: bid,
+                base_generation: 7,
+                bytes: vol.capacity_bytes,
+                branch_name: req.branch_name.clone(),
+                as_of_ms: req.as_of_ms,
             })
         }
-        fn apply(&self, _changes: &[StateMutation]) -> Result<()> {
+
+        fn restore_snapshot(&self, req: &BlockVolumeRestoreReq) -> Result<BlockVolumeRestoreResp> {
+            if *self.fail_next.lock() {
+                return Err(Error::backend_message("agent block backend down"));
+            }
+            let vol = self
+                .volumes
+                .lock()
+                .get(&req.volume_id)
+                .cloned()
+                .ok_or(Error::NotFound)?;
+            if vol.status != BlockVolumeStatus::Detached {
+                return Err(Error::Conflict(
+                    "cannot restore snapshot onto an attached block volume".into(),
+                ));
+            }
+            Ok(BlockVolumeRestoreResp {
+                volume_id: req.volume_id.clone(),
+                branch_id: req.branch_id.clone(),
+                shard: vol.shard,
+                restored_sectors: 2,
+                deleted_sectors: 1,
+                committed_generation: 11,
+                restored_at_ms: 1_700_000_001_000,
+            })
+        }
+    }
+
+    impl BranchPort for MockBlockBranchStore {
+        fn create_branch(&self, _req: &CreateBranchReq) -> Result<BranchRef> {
+            Err(Error::InvalidArgument("unsupported".into()))
+        }
+        fn get_branch(&self, _branch_id: &BranchId) -> Result<BranchRef> {
+            Err(Error::NotFound)
+        }
+        fn list_branches(&self, scope: Option<&BranchScope>) -> Result<Vec<BranchRef>> {
+            if *self.fail_next.lock() {
+                return Err(Error::backend_message("agent block backend down"));
+            }
+            let guard = self.branches.lock();
+            Ok(guard
+                .iter()
+                .filter(|b| scope.is_none_or(|s| &b.scope == s))
+                .cloned()
+                .collect())
+        }
+        fn delete_branch(&self, _req: &DeleteBranchReq) -> Result<()> {
             Ok(())
+        }
+        fn diff_branches(&self, _req: &DiffBranchReq) -> Result<Vec<BranchDiffEntry>> {
+            Ok(Vec::new())
+        }
+        fn merge_branch(&self, _req: &MergeBranchReq) -> Result<MergeReport> {
+            Err(Error::InvalidArgument("unsupported".into()))
+        }
+        fn resolve_as_of(&self, _as_of: AsOfPoint) -> Result<u64> {
+            Ok(0)
         }
     }
 
@@ -515,9 +508,10 @@ mod tests {
             branches: Mutex::new(Vec::new()),
             fail_next: Mutex::new(false),
         });
-        let svc = crate::user_ops::tests::test_user_ops(Some(Arc::new(TestStateStore::mem())))
+        let mut svc = crate::user_ops::tests::test_user_ops(Some(test_tables()))
             .await
-            .with_branch_store(Some(backend.clone()));
+            .with_branch_backend(Some(backend.clone()));
+        svc.branches = BranchCatalogService::with_backend(backend.clone());
 
         // Seeding ownership metadata alone MUST NOT fabricate a fake volume when storage has none.
         svc.user_state.save_volume_meta(
@@ -617,7 +611,7 @@ mod tests {
     async fn volumes_fail_closed_503_when_branch_and_state_backends_unavailable() {
         let svc = crate::user_ops::tests::test_user_ops(None)
             .await
-            .with_branch_store(None);
+            .with_branch_backend(None);
         let auth = setup_test_auth(
             &svc.authority,
             r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"volumes:*","Resource":"*"}]}"#,

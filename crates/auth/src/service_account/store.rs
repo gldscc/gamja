@@ -10,9 +10,9 @@ use crate::{
     Authority,
     identity::{Identity, IdentityProvider},
     records,
+    table_store::{AuthRecordMutation, RecordCondition},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use contracts::{StateCondition, StateMutation};
 use model::{ChunkId, Error, Result};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
@@ -57,9 +57,9 @@ impl Authority {
             let (count, condition) = match self.json::<SaCounter>(SA_COUNTER_KEY.into()).await? {
                 Some((counter, raw)) => (
                     counter.count,
-                    StateCondition::Revision(ChunkId::from_bytes(&raw)),
+                    RecordCondition::Revision(ChunkId::from_bytes(&raw)),
                 ),
-                None => (0, StateCondition::Missing),
+                None => (0, RecordCondition::Missing),
             };
             if count >= self.config.limits.max_service_accounts {
                 return Err(Error::ResourceExhausted(
@@ -70,16 +70,12 @@ impl Authority {
                 .checked_add(1)
                 .ok_or_else(|| Error::Corruption("service account count overflow".into()))?;
             let changes = vec![
-                StateMutation {
-                    key: SA_COUNTER_KEY.into(),
+                AuthRecordMutation::put(
+                    SA_COUNTER_KEY,
                     condition,
-                    value: Some(records::encode(&SaCounter { count: next })?),
-                },
-                StateMutation {
-                    key: key.clone(),
-                    condition: StateCondition::Missing,
-                    value: Some(bytes.clone()),
-                },
+                    records::encode(&SaCounter { count: next })?,
+                ),
+                AuthRecordMutation::put(key.clone(), RecordCondition::Missing, bytes.clone()),
             ];
             match self.apply(changes).await {
                 Ok(()) => return Ok(()),
@@ -318,11 +314,11 @@ impl Authority {
             record.disabled = disabled;
         }
 
-        self.apply(vec![StateMutation {
+        self.apply(vec![AuthRecordMutation::put(
             key,
-            condition: StateCondition::Revision(ChunkId::from_bytes(&raw)),
-            value: Some(records::encode(&record)?),
-        }])
+            RecordCondition::Revision(ChunkId::from_bytes(&raw)),
+            records::encode(&record)?,
+        )])
         .await?;
         self.bump_revocation_epoch_for_access(access_key).await?;
         Ok(record.to_summary())
@@ -351,11 +347,11 @@ impl Authority {
 
         if !record.revoked {
             record.revoked = true;
-            self.apply(vec![StateMutation {
+            self.apply(vec![AuthRecordMutation::put(
                 key,
-                condition: StateCondition::Revision(ChunkId::from_bytes(&raw)),
-                value: Some(records::encode(&record)?),
-            }])
+                RecordCondition::Revision(ChunkId::from_bytes(&raw)),
+                records::encode(&record)?,
+            )])
             .await?;
         }
         self.bump_revocation_epoch_for_access(access_key).await?;

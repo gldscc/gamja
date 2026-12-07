@@ -2,7 +2,7 @@
 mod common;
 use auth::{Authority, OidcConfig, oidc::JwtAlgorithm};
 use common::{
-    Http, Memory, MockIdp, NullConsole, StubFiles, TestSaml, free_addr, loopback_cfg, node,
+    Http, MockIdp, NullConsole, StubFiles, TestSaml, free_addr, loopback_cfg, mem_tables, node,
     oidc_session, secret, seed_role, share,
 };
 use contracts::{
@@ -305,9 +305,7 @@ async fn user_usage_enforces_rbac_prefix_filtering_layer_dedup_iam_wildcards_and
             true,
         ),
     ])));
-    let auth = Authority::new(Arc::new(Memory::default()), cfg)
-        .await
-        .unwrap();
+    let auth = Authority::new(mem_tables(), cfg).await.unwrap();
     seed_role(
         &auth,
         "root",
@@ -445,9 +443,7 @@ async fn user_usage_enforces_rbac_prefix_filtering_layer_dedup_iam_wildcards_and
             ],
         )]),
     )));
-    let auth = Authority::new(Arc::new(Memory::default()), cfg)
-        .await
-        .unwrap();
+    let auth = Authority::new(mem_tables(), cfg).await.unwrap();
     seed_role(
         &auth,
         "root",
@@ -520,9 +516,7 @@ async fn user_usage_enforces_rbac_prefix_filtering_layer_dedup_iam_wildcards_and
         2,
         false,
     )])));
-    let auth = Authority::new(Arc::new(Memory::default()), cfg)
-        .await
-        .unwrap();
+    let auth = Authority::new(mem_tables(), cfg).await.unwrap();
     seed_role(
         &auth,
         "123456789012",

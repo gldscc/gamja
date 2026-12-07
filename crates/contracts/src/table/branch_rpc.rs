@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
-//! Shared `StateStore`-tunneled RPC wire contract for branch-qualified table & vector operations
-//! exchanged between `gamja-gw-table` and `gamja-agent`.
+//! Binary `:7000` RPC wire contract for branch-qualified table & vector operations
+//! exchanged between `gamja-gw-table` / `gamja-console` / `gamja-controller` and `gamja-agent`.
 
 use super::{
     DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp, HybridQueryReq, HybridQueryResp,
@@ -8,16 +8,14 @@ use super::{
     ScanReq, ScanResp, TableBranchContext, UpdateItemReq, UpdateItemResp, VectorQueryReq,
     VectorQueryResp,
 };
-use model::{Error, ErrorKind};
+use crate::rpc_wire::{decode_rpc_wire, encode_rpc_wire};
+use model::{Error, ErrorKind, Result, binary::Magic};
 use serde::{Deserialize, Serialize};
 
-/// State namespace registered on `gamja-agent` for branch-qualified table & vector operations.
-pub const BRANCH_TABLE_STATE_NS: &str = "__gamja_table_branch";
+/// Canonical `:7000` multiplexed RPC path for branch-qualified Table & Vector operations.
+pub const PATH_BRANCH_TABLE_CALL: &str = "/v1/branch/table";
 
-/// State key prefix used when staging payloads exceeding `MAX_STATE_KEY_BYTES`.
-pub const BRANCH_STAGING_PREFIX: &str = "__br_stage/";
-
-/// Wire request tunneled over [`BRANCH_TABLE_STATE_NS`].
+/// Wire request routed to [`PATH_BRANCH_TABLE_CALL`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum BranchTableRpcReq {
     PutItem {
@@ -84,7 +82,7 @@ impl BranchRpcError {
     }
 }
 
-/// Wire response tunneled over [`BRANCH_TABLE_STATE_NS`].
+/// Wire response tunneled over `/v1/branch/table`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum BranchTableRpcResp {
     PutItem(PutItemResp),
@@ -97,6 +95,22 @@ pub enum BranchTableRpcResp {
     HybridQuery(HybridQueryResp),
     MultiVectorQuery(MultiVectorQueryResp),
     Err(BranchRpcError),
+}
+
+pub fn encode_branch_table_rpc_req(req: &BranchTableRpcReq) -> Result<Vec<u8>> {
+    encode_rpc_wire(Magic::BranchTableRpcWire, req)
+}
+
+pub fn decode_branch_table_rpc_req(bytes: &[u8]) -> Result<BranchTableRpcReq> {
+    decode_rpc_wire(Magic::BranchTableRpcWire, bytes)
+}
+
+pub fn encode_branch_table_rpc_resp(resp: &BranchTableRpcResp) -> Result<Vec<u8>> {
+    encode_rpc_wire(Magic::BranchTableRpcWire, resp)
+}
+
+pub fn decode_branch_table_rpc_resp(bytes: &[u8]) -> Result<BranchTableRpcResp> {
+    decode_rpc_wire(Magic::BranchTableRpcWire, bytes)
 }
 
 #[cfg(test)]

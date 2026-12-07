@@ -1,32 +1,32 @@
 //! Pool-owned container catalog (`Directory` + `UploadActivity`) and admitted object/files routing.
-//!
-//! Strictly independent of `s3` and `nfs` crates while maintaining 100% on-disk record parity
-//! with `containers`, `s3-state`, and `web-multipart` protocol namespaces.
 
+mod active;
 mod branch;
-mod branch_state;
+mod branch_rpc;
 mod directory;
+mod kv_store;
 mod routing;
-mod state;
 
+pub use active::{AdmissionLease, LOCAL_INODE_MAX};
 pub use branch::BranchObjectRouter;
-pub use branch_state::BranchStateHandler;
+pub use branch_rpc::AgentBranchRpc;
+pub use kv_store::TableUploadActivity;
 pub use routing::{AdmittedObjects, UserObjectRouter};
-pub use state::{AdmissionLease, LOCAL_INODE_MAX, StateUploadActivity};
 
 use crate::config::AgentConfig;
+use active::{
+    ActiveSet, ContainerRecord, ControlRecord, FileEntry, Gate, MAX_ACTIVE, RetiredRecord,
+    capacity_error, container_key, decode, encode,
+};
 use arc_swap::ArcSwap;
 use contracts::{
-    ObjectService, StateCondition, StateMutation, StateStore,
+    ObjectService,
     containers::{Container, Kind, UploadActivity},
     files::{FilesError, FilesMetaPort, FilesPort},
 };
+use kv_store::{CatalogKv, KvCondition, KvMutation};
 use model::{CachePadded, DatasetId, Error, Result};
 use parking_lot::{Mutex, RwLock};
-use state::{
-    ActiveSet, ContainerRecord, ControlRecord, FileEntry, Gate, MAX_ACTIVE, RetiredRecord,
-    capacity_error, container_key, decode, encode, put_state,
-};
 use std::{
     collections::BTreeMap,
     sync::{
@@ -43,7 +43,7 @@ fn files_shard_index(dataset: u64) -> usize {
 }
 
 fn load_or_init_control(
-    records: &dyn StateStore,
+    records: &CatalogKv,
     config: &AgentConfig,
     is_follower: bool,
 ) -> Result<ControlRecord> {
@@ -57,9 +57,9 @@ fn load_or_init_control(
             epoch: 0,
         };
         if !is_follower {
-            records.apply(&[StateMutation {
+            records.apply(&[KvMutation {
                 key: "control".into(),
-                condition: StateCondition::Missing,
+                condition: KvCondition::Missing,
                 value: Some(encode(&initial)?),
             }])?;
         }
@@ -81,7 +81,7 @@ fn load_or_init_control(
     Ok(control)
 }
 
-fn load_active_index_primary(records: &dyn StateStore, key: &str) -> Result<String> {
+fn load_active_index_primary(records: &CatalogKv, key: &str) -> Result<String> {
     let bytes = records
         .load(key)?
         .ok_or_else(|| Error::Corruption("missing container index".into()))?;
@@ -96,7 +96,7 @@ fn load_active_index_primary(records: &dyn StateStore, key: &str) -> Result<Stri
 /// Pool-owned container directory, share filesystem cache, and admission gate coordinator.
 pub struct Catalog {
     pub(in crate::catalog) pool: Arc<pool::approval::Owner>,
-    pub(in crate::catalog) records: Arc<dyn StateStore>,
+    pub(in crate::catalog) records: CatalogKv,
     pub(in crate::catalog) objects: Arc<dyn ObjectService>,
     pub(in crate::catalog) uploads: Arc<dyn UploadActivity>,
     pub(in crate::catalog) active: ArcSwap<ActiveSet>,
@@ -118,9 +118,9 @@ impl Catalog {
         root_nfs_files: Option<Arc<pool::Files>>,
         uploads: Arc<dyn UploadActivity>,
     ) -> Result<Arc<Self>> {
-        let records = pool.protocol_records("containers")?;
+        let records = CatalogKv::new(pool.raw_store());
         let is_follower = pool.runtime().is_follower();
-        let control = load_or_init_control(records.as_ref(), config, is_follower)?;
+        let control = load_or_init_control(&records, config, is_follower)?;
         let objects = pool.user_objects();
         let this = Arc::new(Self {
             pool,
@@ -191,11 +191,11 @@ impl Catalog {
         for phase in ["active", "creating"] {
             let mut after = None;
             loop {
-                let page = self.records.list("active/", after.as_deref(), 128)?;
-                for key in page.keys {
+                let (keys, next_cursor) = self.records.list("active/", after.as_deref(), 128)?;
+                for key in keys {
                     self.recover_container_entry(&key, phase, is_follower)?;
                 }
-                after = page.next_cursor;
+                after = next_cursor;
                 if after.is_none() {
                     break;
                 }
@@ -205,7 +205,7 @@ impl Catalog {
     }
 
     fn recover_container_entry(&self, key: &str, phase: &str, is_follower: bool) -> Result<()> {
-        let primary = load_active_index_primary(self.records.as_ref(), key)?;
+        let primary = load_active_index_primary(&self.records, key)?;
         if key != format!("active/{primary}") {
             return Err(Error::Corruption(
                 "container active index key disagrees with record".into(),
@@ -264,9 +264,9 @@ impl Catalog {
         let k = container_key(c.kind, &c.name);
         if self.records.load(&k)?.is_none() {
             self.records.apply(&[
-                StateMutation {
+                KvMutation {
                     key: k.clone(),
-                    condition: StateCondition::Missing,
+                    condition: KvCondition::Missing,
                     value: Some(encode(&ContainerRecord {
                         container: c,
                         phase: "active".into(),
@@ -275,7 +275,7 @@ impl Catalog {
                         mode: 0o755,
                     })?),
                 },
-                put_state(format!("active/{k}"), k.into_bytes()),
+                kv_store::put_kv(format!("active/{k}"), k.into_bytes()),
             ])?;
         }
         Ok(())
@@ -437,8 +437,8 @@ impl Catalog {
     }
 
     pub fn retire_step(&self) -> Result<()> {
-        let page = self.records.list("retire/", None, 1)?;
-        let Some(key) = page.keys.first() else {
+        let (keys, _) = self.records.list("retire/", None, 1)?;
+        let Some(key) = keys.first() else {
             return Ok(());
         };
         let Some(bytes) = self.records.load(key)? else {
@@ -500,7 +500,13 @@ mod tests {
             None,
             volume::Limits::default(),
         )?);
-        let uploads = StateUploadActivity::open(owner.as_ref())?;
+        struct NoUploads;
+        impl UploadActivity for NoUploads {
+            fn has_pending(&self, _: DatasetId) -> Result<bool> {
+                Ok(false)
+            }
+        }
+        let uploads: Arc<dyn UploadActivity> = Arc::new(NoUploads);
         let catalog = Catalog::open(
             owner,
             &toml::from_str("devices = []").unwrap(),

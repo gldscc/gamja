@@ -46,16 +46,6 @@ pub(super) fn dataset_shard(dataset: DatasetId) -> usize {
     ((dataset.0 as usize) ^ ((dataset.0 >> 16) as usize)) & REGISTRY_SHARD_MASK
 }
 
-#[inline]
-pub(super) fn scope_shard(scope: &str) -> usize {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in scope.as_bytes() {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    (hash as usize) & REGISTRY_SHARD_MASK
-}
-
 struct SlotReservation<'a> {
     count: &'a AtomicUsize,
     committed: bool,
@@ -189,7 +179,6 @@ pub struct Pool {
     pub(super) protocol_service: Arc<dyn contracts::ObjectService>,
     pub(super) files: ShardedWeakRegistry<DatasetId, Files>,
     pub(super) files_approval: CachePadded<ArcSwapOption<FilesApprovalFactory>>,
-    pub(super) records: ShardedWeakRegistry<String, crate::protocol::Records>,
     pub(super) explicit_approval_dir: Option<PathBuf>,
 }
 
@@ -200,7 +189,7 @@ mod tests {
     use volume::Limits;
 
     #[test]
-    fn concurrent_filesystem_and_protocol_records_reads_share_cached_instances() -> Result<()> {
+    fn concurrent_filesystem_reads_share_cached_instances() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let pool = Arc::new(Pool::create_image(
             dir.path().join("owner.img"),
@@ -209,7 +198,6 @@ mod tests {
         )?);
         let ds = DatasetId(11);
         let initial_files = pool.filesystem(ds, true)?;
-        let initial_records = pool.protocol_records("nfs")?;
 
         let barrier = std::sync::Barrier::new(8);
         thread::scope(|scope| -> Result<()> {
@@ -217,7 +205,6 @@ mod tests {
             for _ in 0..8 {
                 let pool = Arc::clone(&pool);
                 let initial_files = Arc::clone(&initial_files);
-                let initial_records = Arc::clone(&initial_records);
                 let barrier = &barrier;
                 handles.push(scope.spawn(move || -> Result<()> {
                     barrier.wait();
@@ -226,8 +213,6 @@ mod tests {
                         assert!(Arc::ptr_eq(&fs, &initial_files));
                         let cp = pool.filesystem_for_checkpoint(ds)?;
                         assert!(Arc::ptr_eq(&cp, &initial_files));
-                        let rec = pool.protocol_records("nfs")?;
-                        assert!(Arc::ptr_eq(&rec, &initial_records));
                     }
                     Ok(())
                 }));
@@ -244,10 +229,6 @@ mod tests {
     fn sharded_weak_registry_aligns_shards_enforces_cap_and_sweeps_dropped_entries() -> Result<()> {
         assert_eq!(
             std::mem::align_of::<RegistryShard<DatasetId, Files>>(),
-            model::CACHE_LINE_ALIGN
-        );
-        assert_eq!(
-            std::mem::align_of::<RegistryShard<String, crate::protocol::Records>>(),
             model::CACHE_LINE_ALIGN
         );
 

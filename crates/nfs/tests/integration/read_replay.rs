@@ -53,7 +53,7 @@ fn fixture() -> Fix {
     };
     let inode = fs.create(1, "file", FileKind::File, &sa, None).unwrap();
     fs.write(inode, 0, b"first!!").unwrap();
-    let mut cfg = Config::with_state_store(Arc::new(MemoryStateStore::default()));
+    let mut cfg = Config::with_tables(Arc::new(MemoryTableStore::default()).client());
     cfg.max_reply_bytes = cfg.max_io_bytes as usize + 4096;
     cfg.max_record_bytes = cfg.max_reply_bytes;
     let srv = start_srv(fs.clone(), cfg);

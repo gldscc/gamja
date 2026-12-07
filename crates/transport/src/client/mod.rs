@@ -9,7 +9,6 @@ mod pool;
 mod pool_wrappers;
 pub(crate) mod slab;
 pub mod sqs;
-mod state;
 mod table;
 mod table_pooled;
 
@@ -22,11 +21,10 @@ pub use metadata::MetadataClient;
 pub use objects::{CloneCapabilities, ObjectClient};
 pub use pool::{
     AgentEndpoint, AgentPool, AgentPoolConfig, DirectPeerPool, PooledAgentClient,
-    PooledCatalogClient, PooledFilesClient, PooledObjectClient, PooledStateClient,
+    PooledCatalogClient, PooledFilesClient, PooledObjectClient,
 };
 pub use slab::{SlabAppendItem, SlabClient};
 pub use sqs::SqsRpcClient;
-pub use state::StateClient;
 pub use table::TableClient;
 pub use table_pooled::{DirectoryFetcher, PooledTableClient};
 
@@ -94,10 +92,8 @@ pub(crate) struct Connection {
     max_stream_bytes: u64,
     authorization: Option<HeaderValue>,
     rpc: RpcClient,
-    request_timeout: Option<Duration>,
     object_owner_epoch: Option<HeaderValue>,
     object_scope: Option<HeaderValue>,
-    state_namespace: Option<HeaderValue>,
     files_dataset: Option<HeaderValue>,
 }
 
@@ -174,17 +170,10 @@ impl Connection {
             max_stream_bytes: config.max_stream_bytes,
             authorization,
             rpc,
-            request_timeout: None,
             object_owner_epoch: None,
             object_scope: None,
-            state_namespace: None,
             files_dataset: None,
         })
-    }
-
-    pub(crate) fn with_request_timeout(mut self, timeout: Duration) -> Self {
-        self.request_timeout = Some(timeout);
-        self
     }
 
     pub(crate) fn close_transport(&self) {
@@ -218,7 +207,7 @@ impl Connection {
             &headers,
             RpcRequestBody::Bytes(body),
             declared,
-            self.request_timeout,
+            None,
         )?;
         if response.status == 401 || response.status == 403 {
             return Err(Error::Unauthorized);
@@ -239,7 +228,7 @@ impl Connection {
             &headers,
             RpcRequestBody::Reader(body),
             declared,
-            self.request_timeout,
+            None,
         )?;
         if response.status == 401 || response.status == 403 {
             return Err(Error::Unauthorized);
@@ -261,9 +250,6 @@ impl Connection {
         }
         if let Some(scope) = &self.object_scope {
             headers.insert(contracts::headers::OBJECT_SCOPE, scope.clone());
-        }
-        if let Some(ns) = &self.state_namespace {
-            headers.insert(contracts::headers::STATE_NS, ns.clone());
         }
         if let Some(ds) = &self.files_dataset {
             headers.insert(contracts::headers::DATASET, ds.clone());
@@ -391,12 +377,7 @@ impl Connection {
         let headers = self.build_headers()?;
         let response = self
             .rpc
-            .send_bytes_async(
-                path,
-                &headers,
-                bytes::Bytes::from(body),
-                self.request_timeout,
-            )
+            .send_bytes_async(path, &headers, bytes::Bytes::from(body), None)
             .await?;
         if response.status == 401 || response.status == 403 {
             return Err(Error::Unauthorized);

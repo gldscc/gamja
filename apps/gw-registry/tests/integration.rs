@@ -1,10 +1,14 @@
 #![allow(clippy::unwrap_used)]
 #![allow(clippy::disallowed_types)]
 use auth::sigv4::sha256_hex;
-use bytes::Bytes;
 use contracts::{
-    ObjectCloning, ObjectService, StateCondition, StateMutation, StatePage, StateStore, StateValue,
-    state::RecordVisit,
+    ObjectCloning, ObjectService,
+    table::{
+        AttributeValue, DeleteItemReq, KeyScalar, PartitionDirectoryPort, PlatformTableClient,
+        PlatformTableEnsurePort, PutItemReq, ReturnValues, ScanReq, TableKey, TablePort,
+        platform_specs::{registry_uploads_spec, shield_quarantine_spec},
+    },
+    test_support::MemTable,
 };
 use gamja_gw_registry::{RegistryGatewayConfig, RegistryGatewayNode, config::BootstrapSettings};
 use http::HeaderMap;
@@ -17,7 +21,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use transport::{MultiplexServices, ObjectServices, ServerConfig, StateServices, start_multiplex};
+use transport::{MultiplexServices, ObjectServices, ServerConfig, TableServices, start_multiplex};
 
 const TOKEN: &str = "gamja-gw-registry-test-token-32bytes";
 
@@ -178,62 +182,11 @@ impl ObjectService for MemObjects {
     }
 }
 
-#[derive(Default)]
-struct MemState(Mutex<BTreeMap<String, Vec<u8>>>);
-
-impl StateStore for MemState {
-    fn load(&self, key: &str) -> Result<Option<StateValue>> {
-        Ok(self.0.lock().unwrap().get(key).cloned().map(Bytes::from))
-    }
-    fn read_inline(&self, visit: &mut RecordVisit<'_>) -> Result<()> {
-        visit(&|k| self.load(k))
-    }
-    fn save(&self, key: &str, bytes: &[u8]) -> Result<()> {
-        self.0.lock().unwrap().insert(key.into(), bytes.to_vec());
-        Ok(())
-    }
-    fn remove(&self, key: &str) -> Result<()> {
-        self.0.lock().unwrap().remove(key);
-        Ok(())
-    }
-    fn list(&self, pfx: &str, after: Option<&str>, lim: usize) -> Result<StatePage> {
-        let keys = self
-            .0
-            .lock()
-            .unwrap()
-            .keys()
-            .filter(|k| k.starts_with(pfx) && after.is_none_or(|a| k.as_str() > a))
-            .take(lim)
-            .cloned()
-            .collect();
-        Ok(StatePage {
-            keys,
-            next_cursor: None,
-        })
-    }
-    fn apply(&self, changes: &[StateMutation]) -> Result<()> {
-        let mut map = self.0.lock().unwrap();
-        for c in changes {
-            match &c.condition {
-                StateCondition::Missing if map.contains_key(&c.key) => {
-                    return Err(Error::Conflict("exists".into()));
-                }
-                StateCondition::Revision(rev)
-                    if map.get(&c.key).map(|v| model::ChunkId::from_bytes(v)) != Some(*rev) =>
-                {
-                    return Err(Error::Conflict("rev".into()));
-                }
-                _ => {}
-            }
-        }
-        for c in changes {
-            match &c.value {
-                Some(v) => _ = map.insert(c.key.clone(), v.clone()),
-                None => _ = map.remove(&c.key),
-            }
-        }
-        Ok(())
-    }
+fn mount_tables(mem: &Arc<MemTable>) -> TableServices {
+    let mut svc = TableServices::new(Arc::clone(mem) as Arc<dyn TablePort>);
+    svc.directory = Some(Arc::clone(mem) as Arc<dyn PartitionDirectoryPort>);
+    svc.platform_ensure = Some(Arc::clone(mem) as Arc<dyn PlatformTableEnsurePort>);
+    svc
 }
 
 struct AllowAll;
@@ -257,25 +210,10 @@ impl Authorizer for AllowAll {
 #[tokio::test]
 async fn registry_gateway_readyz_v2_single_pass_object_storage_and_range_lazy_pull() -> Result<()> {
     let objs = Arc::new(MemObjects::default());
-    let reg_state = Arc::new(MemState::default());
+    let mem_tables = Arc::new(MemTable::new());
     let services = MultiplexServices::default()
         .with_objects(ObjectServices::scoped().with_scope("protocol:registry", objs.clone()))
-        .with_state(
-            StateServices::new()
-                .with_namespace("registry", reg_state.clone())
-                .with_namespace(
-                    contracts::state::IDENTITY_STATE_NS,
-                    Arc::new(MemState::default()),
-                )
-                .with_namespace(
-                    contracts::state::AUTHZ_STATE_NS,
-                    Arc::new(MemState::default()),
-                )
-                .with_namespace(
-                    contracts::state::AUTHZ_RESOURCE_STATE_NS,
-                    Arc::new(MemState::default()),
-                ),
-        );
+        .with_table(mount_tables(&mem_tables));
     let agent = start_multiplex(ServerConfig::loopback(0, TOKEN), services)?;
     let make_cfg = || {
         let mut cfg = RegistryGatewayConfig::default();
@@ -465,9 +403,33 @@ async fn registry_gateway_readyz_v2_single_pass_object_storage_and_range_lazy_pu
         416
     );
 
+    let uploads_tid = PlatformTableClient::from_unified(Arc::clone(&mem_tables))
+        .ensure_table(&registry_uploads_spec())?;
+    let leaked_intents: Vec<_> = mem_tables
+        .scan(&ScanReq {
+            table_id: uploads_tid,
+            index_name: None,
+            filter: None,
+            projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
+            consistent_read: true,
+            limit: 128,
+            segment: 0,
+            total_segments: 1,
+            exclusive_start_key: None,
+        })?
+        .items
+        .into_iter()
+        .filter(|it| {
+            matches!(
+                it.get("upload_key"),
+                Some(contracts::table::AttributeValue::S(k)) if k.starts_with("intent/")
+            )
+        })
+        .collect();
     assert!(
-        reg_state.list("intent/", None, 128)?.keys.is_empty(),
-        "no leaked upload intents"
+        leaked_intents.is_empty(),
+        "no leaked upload intents: {leaked_intents:?}"
     );
     gw_b.shutdown().await?;
     gw.shutdown().await?;
@@ -572,7 +534,7 @@ mod test_rs256 {
 #[tokio::test]
 async fn registry_gateway_syncs_quarantine_from_agent_and_rejects_pushes_with_403() -> Result<()> {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
-    use contracts::security_shield::{QuarantineTarget, QuarantinedPrincipal, SHIELD_STATE_NS};
+    use contracts::security_shield::{QuarantineTarget, QuarantinedPrincipal};
     use serde_json::json;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -633,27 +595,12 @@ async fn registry_gateway_syncs_quarantine_from_agent_and_rejects_pushes_with_40
     });
 
     let objs = Arc::new(MemObjects::default());
-    let reg_state = Arc::new(MemState::default());
-    let shield_state = Arc::new(MemState::default());
+    let mem_tables = Arc::new(MemTable::new());
+    let platform = PlatformTableClient::from_unified(Arc::clone(&mem_tables));
+    let quarantine_tid = platform.ensure_table(&shield_quarantine_spec())?;
     let services = MultiplexServices::default()
         .with_objects(ObjectServices::scoped().with_scope("protocol:registry", objs))
-        .with_state(
-            StateServices::new()
-                .with_namespace("registry", reg_state)
-                .with_namespace(
-                    contracts::state::IDENTITY_STATE_NS,
-                    Arc::new(MemState::default()),
-                )
-                .with_namespace(
-                    contracts::state::AUTHZ_STATE_NS,
-                    Arc::new(MemState::default()),
-                )
-                .with_namespace(
-                    contracts::state::AUTHZ_RESOURCE_STATE_NS,
-                    Arc::new(MemState::default()),
-                )
-                .with_namespace(SHIELD_STATE_NS, shield_state.clone()),
-        );
+        .with_table(mount_tables(&mem_tables));
     let agent = start_multiplex(ServerConfig::loopback(0, TOKEN), services)?;
 
     let mut cfg = RegistryGatewayConfig::default();
@@ -748,8 +695,8 @@ async fn registry_gateway_syncs_quarantine_from_agent_and_rejects_pushes_with_40
         .unwrap();
     assert_eq!(pre.status, 201);
 
-    // 2. Quarantine `mallory` in Agent `__gamja_shield/quarantine_list` -> sync into gw-registry!
-    let q = vec![QuarantinedPrincipal {
+    // 2. Quarantine `mallory` in `_gamja.shield.quarantine` -> sync into gw-registry!
+    let q = QuarantinedPrincipal {
         target: QuarantineTarget {
             principal_id: "mallory".into(),
             reason: "ransomware suspected".into(),
@@ -758,8 +705,19 @@ async fn registry_gateway_syncs_quarantine_from_agent_and_rejects_pushes_with_40
         incident_id: "inc-reg-1".into(),
         quarantined_at_ms: now * 1000,
         quarantined_by: "controller".into(),
-    }];
-    shield_state.save("quarantine_list", &serde_json::to_vec(&q).unwrap())?;
+    };
+    mem_tables.put_item(&PutItemReq {
+        table_id: quarantine_tid,
+        item: BTreeMap::from([
+            ("principal_id".into(), AttributeValue::S("mallory".into())),
+            (
+                "record".into(),
+                AttributeValue::B(serde_json::to_vec(&q).unwrap()),
+            ),
+        ]),
+        condition: None,
+        return_values: ReturnValues::None,
+    })?;
     gw.sync_quarantine_now()?;
     assert!(gw.authority().unwrap().is_quarantined("mallory"));
 
@@ -806,7 +764,15 @@ async fn registry_gateway_syncs_quarantine_from_agent_and_rejects_pushes_with_40
     assert_eq!(blocked_pull.status, 403);
 
     // 3. Clearing quarantine restores pushes cleanly.
-    shield_state.save("quarantine_list", b"[]")?;
+    mem_tables.delete_item(&DeleteItemReq {
+        table_id: quarantine_tid,
+        key: TableKey {
+            pk: KeyScalar::String("mallory".into()),
+            sk: None,
+        },
+        condition: None,
+        return_values: ReturnValues::None,
+    })?;
     gw.sync_quarantine_now()?;
     assert!(!gw.authority().unwrap().is_quarantined("mallory"));
     let restored_push = client

@@ -236,7 +236,7 @@ async fn multi_pod_stateless_chunked_upload_handoff_cancel_and_stream_disconnect
     let dir = tempfile::tempdir().unwrap();
     let p = pool(&dir.path().join("multipod.img"));
     let objs = p.tenant_protocol_objects("multipod-blobs").unwrap();
-    let recs = p.protocol_records("multipod-state").unwrap();
+    let recs = mem_tables();
 
     // Start two independent gateway pods sharing the exact same PersistentState with zero local disk.
     let pod_a = Running::with_stores(objs.clone(), recs.clone(), |c| {
@@ -289,8 +289,8 @@ async fn multi_pod_stateless_chunked_upload_handoff_cancel_and_stream_disconnect
     assert_eq!((rng.status, rng.body.as_slice()), (206, &full[4096..8192]));
     assert_eq!(
         (
-            ctl(recs.as_ref()).0,
-            ctl(recs.as_ref()).1
+            ctl(&recs).0,
+            ctl(&recs).1
                 - (pod_a.gateway.leased_spool_bytes() + pod_b.gateway.leased_spool_bytes())
         ),
         (0, 0)
@@ -302,7 +302,7 @@ async fn multi_pod_stateless_chunked_upload_handoff_cancel_and_stream_disconnect
             .is_empty()
     );
     for pfx in ["gc/", "part/", "intent/"] {
-        assert!(recs.list(pfx, None, 128).unwrap().keys.is_empty());
+        assert!(list_upload_keys(&recs, pfx).is_empty());
     }
 
     // 2. Cross-pod cancel: Pod A starts & streams part -> Pod B deletes upload cleanly without underflow.
@@ -312,8 +312,8 @@ async fn multi_pod_stateless_chunked_upload_handoff_cancel_and_stream_disconnect
     assert_eq!(pod_b.del(&path(&cancel_loc)).await.status, 204);
     assert_eq!(
         (
-            ctl(recs.as_ref()).0,
-            ctl(recs.as_ref()).1
+            ctl(&recs).0,
+            ctl(&recs).1
                 - (pod_a.gateway.leased_spool_bytes() + pod_b.gateway.leased_spool_bytes())
         ),
         (0, 0)
@@ -356,7 +356,7 @@ async fn multi_pod_stateless_chunked_upload_handoff_cancel_and_stream_disconnect
         .await;
     assert_eq!((st.status, st.hdr("range")), (204, "0-0"));
     assert_eq!(p.blob().stats().unwrap().pending_operations, 0);
-    assert!(recs.list("intent/", None, 128).unwrap().keys.is_empty());
+    assert!(list_upload_keys(&recs, "intent/").is_empty());
     assert!(
         objs.list_objects(DATASET, "upload-data/", None, 128)
             .unwrap()
@@ -366,8 +366,8 @@ async fn multi_pod_stateless_chunked_upload_handoff_cancel_and_stream_disconnect
     assert_eq!(pod_a.del(&path(&disc)).await.status, 204);
     assert_eq!(
         (
-            ctl(recs.as_ref()).0,
-            ctl(recs.as_ref()).1
+            ctl(&recs).0,
+            ctl(&recs).1
                 - (pod_a.gateway.leased_spool_bytes() + pod_b.gateway.leased_spool_bytes())
         ),
         (0, 0)
@@ -375,5 +375,5 @@ async fn multi_pod_stateless_chunked_upload_handoff_cancel_and_stream_disconnect
 
     pod_a.stop().await;
     pod_b.stop().await;
-    assert_eq!(ctl(recs.as_ref()), (0, 0));
+    assert_eq!(ctl(&recs), (0, 0));
 }

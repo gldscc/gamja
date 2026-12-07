@@ -1,8 +1,8 @@
 use contracts::{
-    ObjectService, StateCondition, StateMutation, StateStore,
-    containers::{Container, Create, Kind, UploadActivity},
+    ObjectService,
+    containers::{Container, Create, Kind},
 };
-use model::{DatasetId, Error, Result};
+use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -216,34 +216,6 @@ impl ActiveSet {
     }
 }
 
-/// Checks native multipart dataset index keys (`d/{dataset:020}/`) in `s3-state` and `web-multipart`
-/// protocol records without depending on the `s3` crate.
-pub struct StateUploadActivity {
-    stores: Vec<Arc<dyn StateStore>>,
-}
-
-impl StateUploadActivity {
-    pub fn open(pool: &pool::approval::Owner) -> Result<Arc<Self>> {
-        let mut stores = Vec::with_capacity(2);
-        for ns in ["s3-state", "web-multipart"] {
-            stores.push(pool.protocol_records(ns)?);
-        }
-        Ok(Arc::new(Self { stores }))
-    }
-}
-
-impl UploadActivity for StateUploadActivity {
-    fn has_pending(&self, dataset: DatasetId) -> Result<bool> {
-        let prefix = format!("d/{:020}/", dataset.0);
-        for store in &self.stores {
-            if !store.list(&prefix, None, 1)?.keys.is_empty() {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-}
-
 pub(super) fn container_key(kind: Kind, name: &str) -> String {
     format!("{}/{name}", kind.prefix())
 }
@@ -257,14 +229,6 @@ pub(super) fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> 
         return Err(Error::Corruption("oversized container record".into()));
     }
     serde_json::from_slice(bytes).map_err(|_| Error::Corruption("invalid container record".into()))
-}
-
-pub(super) fn put_state(key: String, value: Vec<u8>) -> StateMutation {
-    StateMutation {
-        key,
-        condition: StateCondition::Any,
-        value: Some(value),
-    }
 }
 
 pub(super) fn validate_create(r: &Create) -> Result<()> {

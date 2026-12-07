@@ -3,7 +3,7 @@
 
 use crate::shield::ShieldOutboxHook;
 use contracts::{
-    StateStore,
+    auto_rag::rpc::AutoRagRpcReq,
     branch::BRANCH_ENVELOPE_PREFIX,
     containers::{Directory, Kind as ContainerKind},
     events::{CloudEvent, EventSeverity, MAX_EVENT_FIELD_BYTES},
@@ -26,13 +26,11 @@ use tokio::{
     sync::{broadcast, mpsc, watch},
     task::JoinHandle,
 };
+use transport::AutoRagClient;
 
 #[path = "outbox_service.rs"]
 mod outbox_service;
 pub use outbox_service::OutboxObjectService;
-
-/// State namespace on `gamja-agent` receiving async Auto-RAG object `CloudEvent`s.
-pub use contracts::auto_rag::AUTO_RAG_STATE_NS;
 
 /// Canonical CloudEvent `type` emitted on `PutObject`, `CopyObject`, and `CompleteMultipartUpload`.
 pub const EVENT_OBJECT_PUT: &str = "io.gamja.storage.object.put";
@@ -59,24 +57,26 @@ pub trait OutboxSink: Send + Sync {
     async fn emit(&self, event: &CloudEvent) -> Result<()>;
 }
 
-/// `StateStore` sink pushing lightweight `CloudEvent` envelopes to `gamja-agent`'s `__gamja_auto_rag`.
-pub struct StateStoreOutboxSink {
-    store: Arc<dyn StateStore>,
+/// `:7000` extension RPC sink pushing lightweight `CloudEvent` envelopes to `gamja-agent` `/v1/autorag/event`.
+pub struct AutoRagRpcOutboxSink {
+    client: AutoRagClient,
 }
 
-impl StateStoreOutboxSink {
-    pub fn new(store: Arc<dyn StateStore>) -> Self {
-        Self { store }
+impl AutoRagRpcOutboxSink {
+    pub fn new(client: AutoRagClient) -> Self {
+        Self { client }
     }
 }
 
 #[async_trait::async_trait]
-impl OutboxSink for StateStoreOutboxSink {
+impl OutboxSink for AutoRagRpcOutboxSink {
     async fn emit(&self, event: &CloudEvent) -> Result<()> {
-        let payload = event.to_json()?.into_bytes();
-        let key = format!("event/{}", event.id);
-        let store = Arc::clone(&self.store);
-        tokio::task::spawn_blocking(move || store.save(&key, &payload))
+        let client = self.client.clone();
+        let req = AutoRagRpcReq::EnqueueEvent {
+            event: event.clone(),
+            dataset_hint_id: None,
+        };
+        tokio::task::spawn_blocking(move || client.call(&req).map(|_| ()))
             .await
             .map_err(|_| model::Error::ResourceExhausted("outbox sink task failed".into()))?
     }

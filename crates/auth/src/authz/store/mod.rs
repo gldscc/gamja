@@ -12,16 +12,18 @@ use super::types::{
     ActorAuthority, MAX_AUTHZ_RECORD_BYTES, NamespaceCounts, NamespaceRecord, UpsertNamespaceInput,
     validate_optional_text,
 };
-use crate::cas::{CasStep, DEFAULT_CAS_RETRIES, cas_mutate};
+use crate::{
+    cas::{CasStep, DEFAULT_CAS_RETRIES, cas_mutate},
+    table_store::{AuthRecordMutation, AuthTable, AuthTableKind, RecordCondition},
+};
 use contracts::{
-    StateCondition, StateMutation, StateStore, StateValue,
     authz::{
         AuthzQuotas, MAX_AUTHZ_LIST_PAGE_SIZE, PolicyKind, compile_policy, validate_namespace,
     },
+    table::PlatformTableClient,
 };
 use model::{ChunkId, Error, Result, time::now_secs};
 use serde::{Serialize, de::DeserializeOwned};
-use std::sync::Arc;
 
 /// Canonical `authz` state key storing the monotonic 8-byte big-endian `u64` authz epoch.
 pub const AUTHZ_EPOCH_KEY: &str = "authz/v1/epoch";
@@ -77,55 +79,56 @@ pub(super) fn decode_json<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     serde_json::from_slice(bytes).map_err(|_| Error::Corruption("corrupt authz JSON record".into()))
 }
 
-pub(super) fn load_u64_counter(
-    store: &dyn StateStore,
-    key: &str,
-) -> Result<(u64, Option<StateValue>)> {
+pub(super) fn load_u64_counter(store: &AuthTable, key: &str) -> Result<(u64, Option<Vec<u8>>)> {
     match store.load(key)? {
         Some(raw) => Ok((decode_authz_epoch(&raw)?, Some(raw))),
         None => Ok((0, None)),
     }
 }
 
-pub(super) fn condition_for(raw: Option<&StateValue>) -> StateCondition {
+pub(super) fn condition_for(raw: Option<&Vec<u8>>) -> RecordCondition {
     match raw {
-        Some(bytes) => StateCondition::Revision(ChunkId::from_bytes(bytes)),
-        None => StateCondition::Missing,
+        Some(bytes) => RecordCondition::Revision(ChunkId::from_bytes(bytes)),
+        None => RecordCondition::Missing,
     }
 }
 
 /// Fail-closed startup guard refusing legacy `auth/v1/rbac/policy` or `auth/v1/mapping/*` keys.
-pub fn verify_no_legacy_rbac_keys(store: &dyn StateStore) -> Result<()> {
-    if store.load(LEGACY_RBAC_POLICY_KEY)?.is_some() {
-        return Err(Error::InvalidArgument(
-            "legacy auth/v1/rbac/policy key detected; pure role-only authz refuses startup".into(),
-        ));
-    }
-    if !store.list(LEGACY_MAPPING_PREFIX, None, 1)?.keys.is_empty() {
-        return Err(Error::InvalidArgument(
-            "legacy auth/v1/mapping/* key detected; pure role-only authz refuses startup".into(),
-        ));
+pub fn verify_no_legacy_rbac_keys(tables: &PlatformTableClient) -> Result<()> {
+    let policies = AuthTable::new(tables.clone(), AuthTableKind::Policies);
+    let sessions = AuthTable::new(tables.clone(), AuthTableKind::Sessions);
+    for store in [&policies, &sessions] {
+        if store.load(LEGACY_RBAC_POLICY_KEY)?.is_some() {
+            return Err(Error::InvalidArgument(
+                "legacy auth/v1/rbac/policy key detected; pure role-only authz refuses startup"
+                    .into(),
+            ));
+        }
+        if !store.list(LEGACY_MAPPING_PREFIX, None, 1)?.keys.is_empty() {
+            return Err(Error::InvalidArgument(
+                "legacy auth/v1/mapping/* key detected; pure role-only authz refuses startup"
+                    .into(),
+            ));
+        }
     }
     Ok(())
 }
 
-/// Indexed pure role-only authorization store backed by `StateStore`.
+/// Indexed pure role-only authorization store backed by `_gamja.auth.{policies, resource_policies}`.
 pub struct AuthzStore {
-    pub(super) authz: Arc<dyn StateStore>,
-    pub(super) resources: Arc<dyn StateStore>,
+    pub(super) tables: PlatformTableClient,
+    pub(super) authz: AuthTable,
+    pub(super) resources: AuthTable,
     pub(super) quotas: AuthzQuotas,
 }
 
 impl AuthzStore {
-    pub fn new(
-        authz: Arc<dyn StateStore>,
-        resources: Arc<dyn StateStore>,
-        quotas: AuthzQuotas,
-    ) -> Result<Self> {
+    pub fn new(tables: PlatformTableClient, quotas: AuthzQuotas) -> Result<Self> {
         quotas.validate()?;
         Ok(Self {
-            authz,
-            resources,
+            authz: AuthTable::new(tables.clone(), AuthTableKind::Policies),
+            resources: AuthTable::new(tables.clone(), AuthTableKind::ResourcePolicies),
+            tables,
             quotas,
         })
     }
@@ -135,16 +138,16 @@ impl AuthzStore {
     }
 
     pub fn verify_no_legacy_rbac_keys(&self) -> Result<()> {
-        verify_no_legacy_rbac_keys(self.authz.as_ref())
+        verify_no_legacy_rbac_keys(&self.tables)
     }
 
     pub fn epoch(&self) -> Result<u64> {
-        Ok(load_u64_counter(self.authz.as_ref(), AUTHZ_EPOCH_KEY)?.0)
+        Ok(load_u64_counter(&self.authz, AUTHZ_EPOCH_KEY)?.0)
     }
 
     #[cfg(test)]
     pub fn namespace_count(&self) -> Result<u64> {
-        Ok(load_u64_counter(self.authz.as_ref(), AUTHZ_NS_COUNT_KEY)?.0)
+        Ok(load_u64_counter(&self.authz, AUTHZ_NS_COUNT_KEY)?.0)
     }
 
     #[cfg(test)]
@@ -162,31 +165,32 @@ impl AuthzStore {
 
     pub(super) fn load_json_with_raw<T: DeserializeOwned>(
         &self,
-        store: &dyn StateStore,
+        store: &AuthTable,
         key: &str,
-    ) -> Result<Option<(T, StateValue)>> {
+    ) -> Result<Option<(T, Vec<u8>)>> {
         store
             .load(key)?
             .map(|raw| decode_json(&raw).map(|v| (v, raw)))
             .transpose()
     }
 
-    pub(super) fn bump_epoch_mutation(&self) -> Result<(u64, StateMutation)> {
-        let (cur, raw) = load_u64_counter(self.authz.as_ref(), AUTHZ_EPOCH_KEY)?;
+    pub(super) fn bump_epoch_mutation(&self) -> Result<(u64, AuthRecordMutation)> {
+        let (cur, raw) = load_u64_counter(&self.authz, AUTHZ_EPOCH_KEY)?;
         let next = cur.saturating_add(1);
         Ok((
             next,
-            StateMutation {
-                key: AUTHZ_EPOCH_KEY.to_owned(),
-                condition: condition_for(raw.as_ref()),
-                value: Some(next.to_be_bytes().to_vec()),
-            },
+            AuthRecordMutation::put(
+                AUTHZ_EPOCH_KEY,
+                condition_for(raw.as_ref()),
+                next.to_be_bytes().to_vec(),
+            )
+            .with_epoch(next),
         ))
     }
 
     pub(super) fn bump_epoch_alone(&self) -> Result<u64> {
         cas_mutate(
-            self.authz.as_ref(),
+            &self.authz,
             DEFAULT_CAS_RETRIES,
             "authz epoch CAS contention",
             || {
@@ -229,12 +233,11 @@ impl AuthzStore {
         let now = now_secs();
 
         cas_mutate(
-            self.authz.as_ref(),
+            &self.authz,
             DEFAULT_CAS_RETRIES,
             "authz namespace CAS contention",
             || {
-                let existing =
-                    self.load_json_with_raw::<NamespaceRecord>(self.authz.as_ref(), &nkey)?;
+                let existing = self.load_json_with_raw::<NamespaceRecord>(&self.authz, &nkey)?;
                 let (next_epoch, epoch_mut) = self.bump_epoch_mutation()?;
 
                 if let Some((mut prev, prev_raw)) = existing {
@@ -249,19 +252,19 @@ impl AuthzStore {
                     prev.updated_at = now;
                     return Ok(CasStep::Apply {
                         changes: vec![
-                            StateMutation {
-                                key: nkey.clone(),
-                                condition: StateCondition::Revision(ChunkId::from_bytes(&prev_raw)),
-                                value: Some(encode_json(&prev)?),
-                            },
+                            AuthRecordMutation::put(
+                                nkey.clone(),
+                                RecordCondition::Revision(ChunkId::from_bytes(&prev_raw)),
+                                encode_json(&prev)?,
+                            )
+                            .with_epoch(next_epoch),
                             epoch_mut,
                         ],
                         output: (prev, next_epoch),
                     });
                 }
 
-                let (ns_count, count_raw) =
-                    load_u64_counter(self.authz.as_ref(), AUTHZ_NS_COUNT_KEY)?;
+                let (ns_count, count_raw) = load_u64_counter(&self.authz, AUTHZ_NS_COUNT_KEY)?;
                 if self.quotas.max_namespaces > 0 && ns_count >= self.quotas.max_namespaces {
                     return Err(Error::ResourceExhausted(
                         "authz namespace quota exceeded".into(),
@@ -280,21 +283,22 @@ impl AuthzStore {
                 };
                 Ok(CasStep::Apply {
                     changes: vec![
-                        StateMutation {
-                            key: AUTHZ_NS_COUNT_KEY.to_owned(),
-                            condition: condition_for(count_raw.as_ref()),
-                            value: Some(next_count.to_be_bytes().to_vec()),
-                        },
-                        StateMutation {
-                            key: nkey.clone(),
-                            condition: StateCondition::Missing,
-                            value: Some(encode_json(&record)?),
-                        },
-                        StateMutation {
-                            key: ckey.clone(),
-                            condition: StateCondition::Missing,
-                            value: Some(encode_json(&NamespaceCounts::default())?),
-                        },
+                        AuthRecordMutation::put(
+                            AUTHZ_NS_COUNT_KEY,
+                            condition_for(count_raw.as_ref()),
+                            next_count.to_be_bytes().to_vec(),
+                        ),
+                        AuthRecordMutation::put(
+                            nkey.clone(),
+                            RecordCondition::Missing,
+                            encode_json(&record)?,
+                        )
+                        .with_epoch(next_epoch),
+                        AuthRecordMutation::put(
+                            ckey.clone(),
+                            RecordCondition::Missing,
+                            encode_json(&NamespaceCounts::default())?,
+                        ),
                         epoch_mut,
                     ],
                     output: (record, next_epoch),
@@ -320,12 +324,12 @@ impl AuthzStore {
         let nkey = ns_key(namespace);
         let now = now_secs();
         cas_mutate(
-            self.authz.as_ref(),
+            &self.authz,
             DEFAULT_CAS_RETRIES,
             "authz boundary CAS contention",
             || {
                 let Some((mut record, raw)) =
-                    self.load_json_with_raw::<NamespaceRecord>(self.authz.as_ref(), &nkey)?
+                    self.load_json_with_raw::<NamespaceRecord>(&self.authz, &nkey)?
                 else {
                     return Err(Error::NotFound);
                 };
@@ -334,11 +338,12 @@ impl AuthzStore {
                 let (next_epoch, epoch_mut) = self.bump_epoch_mutation()?;
                 Ok(CasStep::Apply {
                     changes: vec![
-                        StateMutation {
-                            key: nkey.clone(),
-                            condition: StateCondition::Revision(ChunkId::from_bytes(&raw)),
-                            value: Some(encode_json(&record)?),
-                        },
+                        AuthRecordMutation::put(
+                            nkey.clone(),
+                            RecordCondition::Revision(ChunkId::from_bytes(&raw)),
+                            encode_json(&record)?,
+                        )
+                        .with_epoch(next_epoch),
                         epoch_mut,
                     ],
                     output: (record, next_epoch),
@@ -367,46 +372,43 @@ impl AuthzStore {
         let ckey = ns_counts_key(ns);
 
         cas_mutate(
-            self.authz.as_ref(),
+            &self.authz,
             DEFAULT_CAS_RETRIES,
             "authz namespace delete contention",
             || {
                 let Some((_, ns_raw)) =
-                    self.load_json_with_raw::<NamespaceRecord>(self.authz.as_ref(), &nkey)?
+                    self.load_json_with_raw::<NamespaceRecord>(&self.authz, &nkey)?
                 else {
                     return Err(Error::NotFound);
                 };
                 let (counts, counts_raw) = self
-                    .load_json_with_raw::<NamespaceCounts>(self.authz.as_ref(), &ckey)?
+                    .load_json_with_raw::<NamespaceCounts>(&self.authz, &ckey)?
                     .ok_or_else(|| Error::Corruption("missing namespace counts".into()))?;
                 if counts.policies > 0 || counts.roles > 0 {
                     return Err(Error::Conflict(
                         "namespace still contains policies or roles".into(),
                     ));
                 }
-                let (ns_count, ns_count_raw) =
-                    load_u64_counter(self.authz.as_ref(), AUTHZ_NS_COUNT_KEY)?;
+                let (ns_count, ns_count_raw) = load_u64_counter(&self.authz, AUTHZ_NS_COUNT_KEY)?;
                 let next_count = ns_count
                     .checked_sub(1)
                     .ok_or_else(|| Error::Corruption("namespace counter underflow".into()))?;
                 let (next_epoch, epoch_mut) = self.bump_epoch_mutation()?;
                 Ok(CasStep::Apply {
                     changes: vec![
-                        StateMutation {
-                            key: AUTHZ_NS_COUNT_KEY.to_owned(),
-                            condition: condition_for(ns_count_raw.as_ref()),
-                            value: Some(next_count.to_be_bytes().to_vec()),
-                        },
-                        StateMutation {
-                            key: nkey.clone(),
-                            condition: StateCondition::Revision(ChunkId::from_bytes(&ns_raw)),
-                            value: None,
-                        },
-                        StateMutation {
-                            key: ckey.clone(),
-                            condition: StateCondition::Revision(ChunkId::from_bytes(&counts_raw)),
-                            value: None,
-                        },
+                        AuthRecordMutation::put(
+                            AUTHZ_NS_COUNT_KEY,
+                            condition_for(ns_count_raw.as_ref()),
+                            next_count.to_be_bytes().to_vec(),
+                        ),
+                        AuthRecordMutation::delete(
+                            nkey.clone(),
+                            RecordCondition::Revision(ChunkId::from_bytes(&ns_raw)),
+                        ),
+                        AuthRecordMutation::delete(
+                            ckey.clone(),
+                            RecordCondition::Revision(ChunkId::from_bytes(&counts_raw)),
+                        ),
                         epoch_mut,
                     ],
                     output: next_epoch,

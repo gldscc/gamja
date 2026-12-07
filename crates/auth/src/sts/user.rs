@@ -236,10 +236,9 @@ mod tests {
         authz::{ActorAuthority, UpsertNamespaceInput, UpsertRoleInput},
         session::Principal,
         sigv4::SigV4Request,
-        test_support::{MemState, MockOidcIdp, loopback_cfg, signed_sts_headers},
+        test_support::{MockOidcIdp, loopback_cfg, mem_tables, signed_sts_headers},
     };
     use contracts::security_shield::QuarantinedPrincipal;
-    use std::sync::Arc;
 
     #[tokio::test]
     async fn user_sts_validates_enforces_scopes_role_quarantine_and_revoke() -> Result<()> {
@@ -248,7 +247,7 @@ mod tests {
         cfg.providers.oidc = Some(idp.oidc_config());
         cfg.providers.bootstrap_admin_password =
             Some(zeroize::Zeroizing::new("Admin-Test-Pass-1234!".into()));
-        let auth = Authority::new(Arc::new(MemState::default()), cfg).await?;
+        let auth = Authority::new(mem_tables(), cfg).await?;
 
         let actor = ActorAuthority::root();
         auth.authz_store().upsert_namespace(
@@ -475,7 +474,7 @@ mod tests {
             "https://idp.example.test",
             "console",
         ));
-        let auth = Authority::new(Arc::new(MemState::default()), cfg).await?;
+        let auth = Authority::new(mem_tables(), cfg).await?;
         let actor = ActorAuthority::root();
         auth.authz_store().upsert_namespace(
             &actor,

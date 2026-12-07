@@ -151,13 +151,10 @@ pub struct ConsoleNode {
 }
 
 struct StorageBackends {
-    identity_state: Arc<dyn contracts::StateStore>,
-    authz_state: Arc<dyn contracts::StateStore>,
-    authz_resource_state: Arc<dyn contracts::StateStore>,
+    tables: contracts::table::PlatformTableClient,
     catalog: Arc<dyn contracts::containers::Directory>,
     user_objects: Arc<dyn ObjectService>,
     web_parts: Arc<dyn ObjectService>,
-    web_state: Arc<dyn contracts::StateStore>,
     bucket_storage: Arc<RemoteBucketStorage>,
     file_share_storage: Arc<RemoteFileShareStorage>,
     registry_view: Option<Arc<RemoteRegistryView>>,
@@ -168,17 +165,11 @@ fn build_storage_backends(
     pool: &transport::AgentPool,
     config: &ConsoleConfig,
 ) -> Result<StorageBackends> {
-    let identity_state: Arc<dyn contracts::StateStore> =
-        Arc::new(pool.pooled_state(contracts::state::IDENTITY_STATE_NS)?);
-    let authz_state: Arc<dyn contracts::StateStore> =
-        Arc::new(pool.pooled_state(contracts::state::AUTHZ_STATE_NS)?);
-    let authz_resource_state: Arc<dyn contracts::StateStore> =
-        Arc::new(pool.pooled_state(contracts::state::AUTHZ_RESOURCE_STATE_NS)?);
+    let tables = pool.platform_tables();
     let catalog: Arc<dyn contracts::containers::Directory> = Arc::new(pool.pooled_catalog());
     let user_objects: Arc<dyn ObjectService> = Arc::new(pool.pooled_objects(None, Some("user"))?);
     let web_parts: Arc<dyn ObjectService> =
         Arc::new(pool.pooled_objects(None, Some("tenant:web-multipart-parts"))?);
-    let web_state: Arc<dyn contracts::StateStore> = Arc::new(pool.pooled_state("web-multipart")?);
 
     let bucket_storage = Arc::new(RemoteBucketStorage::new(
         Arc::clone(&catalog) as _,
@@ -197,10 +188,9 @@ fn build_storage_backends(
     let registry_view = if let Some(ref reg_endpoint) = config.registry_endpoint {
         let reg_objects: Arc<dyn ObjectService> =
             Arc::new(pool.pooled_objects(None, Some("protocol:registry"))?);
-        let reg_records = Arc::new(pool.pooled_state("registry")?);
         Some(RemoteRegistryView::new(
             reg_objects,
-            reg_records,
+            tables.clone(),
             reg_endpoint.clone(),
         )?)
     } else {
@@ -212,13 +202,10 @@ fn build_storage_backends(
         registry_view.as_ref().map(Arc::clone),
     ));
     Ok(StorageBackends {
-        identity_state,
-        authz_state,
-        authz_resource_state,
+        tables,
         catalog,
         user_objects,
         web_parts,
-        web_state,
         bucket_storage,
         file_share_storage,
         registry_view,
@@ -288,7 +275,7 @@ fn build_uploads(
     let mut upload_cfg = s3::Config::new(
         config.upload_work_directory.clone(),
         s3::PersistentState {
-            records: Arc::clone(&backends.web_state),
+            tables: backends.tables.clone(),
             parts: Arc::clone(&backends.web_parts),
         },
     );
@@ -314,8 +301,6 @@ fn wire_auth_config(
     remote_uploads: Arc<RemoteUploads>,
 ) {
     auth_cfg.ports.console = Some(console_ui);
-    auth_cfg.ports.authz_state = Some(Arc::clone(&backends.authz_state));
-    auth_cfg.ports.authz_resource_state = Some(Arc::clone(&backends.authz_resource_state));
     auth_cfg.ports.containers = Some(Arc::clone(&backends.catalog));
     auth_cfg.ports.user_catalog = Some(Arc::clone(&backends.bucket_storage) as _);
     auth_cfg.ports.user_objects = Some(Arc::clone(&backends.bucket_storage) as _);
@@ -447,8 +432,7 @@ impl ConsoleNode {
             remote_uploads,
         );
 
-        let authority =
-            auth::Authority::new(Arc::clone(&backends.identity_state), auth_cfg).await?;
+        let authority = auth::Authority::new(backends.tables.clone(), auth_cfg).await?;
         crate::shared::auth_gate::ensure_root_admin_role(&authority).await?;
         let drain_timeout = Duration::from_secs(config.drain_timeout_seconds);
         let (router, auth_sync) = start_console_http_server(

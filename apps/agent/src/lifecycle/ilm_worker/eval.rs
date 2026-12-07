@@ -183,9 +183,9 @@ impl AgentIlmRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::catalog::{Catalog, StateUploadActivity};
+    use crate::catalog::Catalog;
     use contracts::{
-        containers::{Create, Directory, Kind},
+        containers::{Create, Directory, Kind, UploadActivity},
         ops::{IlmAction as WireIlmAction, IlmRule as WireIlmRule},
     };
     use model::{DatasetId, ObjectCondition};
@@ -220,7 +220,13 @@ mod tests {
             None,
             volume::Limits::default(),
         )?);
-        let uploads = StateUploadActivity::open(owner.as_ref())?;
+        struct NoUploads;
+        impl UploadActivity for NoUploads {
+            fn has_pending(&self, _: DatasetId) -> model::Result<bool> {
+                Ok(false)
+            }
+        }
+        let uploads = Arc::new(NoUploads);
         let catalog = Catalog::open(
             owner.clone(),
             &toml::from_str("devices = []").unwrap(),

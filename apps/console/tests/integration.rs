@@ -11,12 +11,15 @@ use common::{
     start_mock_webhook_server,
 };
 use contracts::{
-    ObjectService, StateStore,
+    ObjectService,
     controller::{AuditListReply, verify_audit_chain},
     events::HookDlqEntry,
     files::FilesMetaPort,
     security_shield::{ShieldPolicy, ShieldStatusReply},
-    table::TableTelemetrySummary,
+    table::{
+        AttributeValue, Item, PutItemReq, ReturnValues, TableTelemetrySummary,
+        platform_specs::s3_buckets_spec,
+    },
 };
 use model::{DatasetId, Result};
 use pki::now_secs;
@@ -266,12 +269,33 @@ POST /auth/v1/authz/roles | 200 | {}
                     status: contracts::block::BlockVolumeStatus::Attached,
                     attachment_generation: 1,
                 });
-            h.web_state.save(
-                &format!("cu/volume-owner/{id}"),
-                format!(
-                    r#"{{"namespace":"{own}","tier":"nvme","storage_class":"gamja-nvme","owner":"{own}"}}"#
-                )
-                .as_bytes(),
+            let tbl_id = contracts::table::PlatformTableEnsurePort::ensure_platform_tables(
+                h.platform_tables.as_ref(),
+                &contracts::table::EnsurePlatformTablesRequest {
+                    tables: vec![s3_buckets_spec()],
+                },
+            )?
+            .tables[0]
+                .table_id;
+            let meta_bytes = format!(
+                r#"{{"namespace":"{own}","tier":"nvme","storage_class":"gamja-nvme","owner":"{own}"}}"#
+            )
+            .into_bytes();
+            let mut item = Item::new();
+            item.insert(
+                "bucket".into(),
+                AttributeValue::S("__cu_volume_owner".into()),
+            );
+            item.insert("record_key".into(), AttributeValue::S(id.to_owned()));
+            item.insert("val".into(), AttributeValue::B(meta_bytes));
+            contracts::table::TablePort::put_item(
+                h.platform_tables.as_ref(),
+                &PutItemReq {
+                    table_id: tbl_id,
+                    item,
+                    condition: None,
+                    return_values: ReturnValues::None,
+                },
             )?;
         }
         for (eid, hid, p) in [

@@ -17,10 +17,9 @@ use auth::{
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use common::{
-    Http, Memory, MockIdp, NullConsole, form_body, loopback_cfg, now_secs, oidc_session, secret,
-    seed_role, sign_eddsa, start_oidc,
+    Http, MockIdp, NullConsole, form_body, loopback_cfg, mem_tables, now_secs, oidc_session,
+    secret, seed_role, sign_eddsa, start_oidc,
 };
-use contracts::StateStore;
 use ed25519_dalek::SigningKey;
 use model::{Error, Result};
 use serde_json::{Value, json};
@@ -63,7 +62,7 @@ async fn sts_web(h: &Http, role: &str, tok: &str) -> transport::http_client::Htt
 #[tokio::test]
 async fn cryptographic_oidc_pkce_sts_persistence_revocation_jwt_and_http() {
     let idp = MockIdp::start().await;
-    let state = Arc::new(Memory::default());
+    let state = mem_tables();
     let auth = Authority::new(state.clone(), idp.config()).await.unwrap();
     idp.seed_role(&auth);
     let role = "arn:aws:iam::123456789012:role/storage";
@@ -138,9 +137,7 @@ async fn cryptographic_oidc_pkce_sts_persistence_revocation_jwt_and_http() {
     srv.shutdown().await.unwrap();
 
     // JWT claim / key / HS256 / unmapped group / unknown kid spam rejections.
-    let auth2 = Authority::new(Arc::new(Memory::default()), idp.config())
-        .await
-        .unwrap();
+    let auth2 = Authority::new(mem_tables(), idp.config()).await.unwrap();
     auth2.verify_identity(&idp.token()).await.unwrap();
     for (k, v) in [
         ("iss", json!("https://wrong")),
@@ -206,7 +203,7 @@ async fn cryptographic_oidc_pkce_sts_persistence_revocation_jwt_and_http() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn admin_argon_reserve_rate_limit_origin_csrf_and_oidc_replay_revocation() {
-    let state = Arc::new(Memory::default());
+    let state = mem_tables();
     let live = Arc::new(AtomicUsize::new(0));
     struct Lease(Arc<AtomicUsize>);
     impl Drop for Lease {
@@ -222,7 +219,28 @@ async fn admin_argon_reserve_rate_limit_origin_csrf_and_oidc_replay_revocation()
     }));
     let boot = Authority::new(state.clone(), cfg).await.unwrap();
     assert_eq!(live.load(Ordering::SeqCst), 0);
-    let enc = String::from_utf8(state.load("auth/v1/admin").unwrap().unwrap().to_vec()).unwrap();
+    let tid = state
+        .ensure_table(&contracts::table::platform_specs::auth_sessions_spec())
+        .unwrap();
+    let item = state
+        .tables()
+        .get_item(&contracts::table::GetItemReq {
+            table_id: tid,
+            key: contracts::table::TableKey {
+                pk: contracts::table::KeyScalar::String("meta".to_string()),
+                sk: Some(contracts::table::KeyScalar::String("v1/admin".to_string())),
+            },
+            consistent_read: true,
+            projection_expr: None,
+            expr_attr_names: Default::default(),
+        })
+        .unwrap()
+        .item
+        .unwrap();
+    let enc = match item.get("val") {
+        Some(contracts::table::AttributeValue::B(b)) => String::from_utf8(b.clone()).unwrap(),
+        other => panic!("unexpected val attr: {other:?}"),
+    };
     assert!(enc.contains("argon2id") && !enc.contains("a-strong-bootstrap-password"));
     drop(boot);
 
@@ -305,7 +323,7 @@ async fn admin_argon_reserve_rate_limit_origin_csrf_and_oidc_replay_revocation()
 
     // OIDC nonce mismatch, concurrent one-use callback, credential expiry prune, mapping disable revokes grants.
     let idp = MockIdp::start().await;
-    let st = Arc::new(Memory::default());
+    let st = mem_tables();
     let auth = Authority::new(st.clone(), idp.config()).await.unwrap();
     idp.seed_role(&auth);
     let (s0, f0) = start_oidc(&auth).await;
@@ -315,12 +333,32 @@ async fn admin_argon_reserve_rate_limit_origin_csrf_and_oidc_replay_revocation()
             .await
             .is_err()
     );
-    assert!(
-        st.list("auth/v1/session/", None, 128)
-            .unwrap()
-            .keys
-            .is_empty()
-    );
+    let session_tid = st
+        .ensure_table(&contracts::table::platform_specs::auth_sessions_spec())
+        .unwrap();
+    let sess_resp = st
+        .tables()
+        .query(&contracts::table::QueryReq {
+            table_id: session_tid,
+            index_name: None,
+            key_condition: contracts::table::KeyCondition {
+                expression: "pk = :pk".into(),
+                expr_attr_names: Default::default(),
+                expr_attr_values: std::collections::BTreeMap::from([(
+                    ":pk".into(),
+                    contracts::table::AttributeValue::S("session".into()),
+                )]),
+            },
+            filter: None,
+            projection_expr: None,
+            expr_attr_names: Default::default(),
+            consistent_read: true,
+            scan_index_forward: true,
+            limit: 128,
+            exclusive_start_key: None,
+        })
+        .unwrap();
+    assert!(sess_resp.items.is_empty());
 
     let (s1, f1) = start_oidc(&auth).await;
     *idp.st.flow.lock() = Some((f1["nonce"].clone(), f1["code_challenge"].clone()));
@@ -337,12 +375,69 @@ async fn admin_argon_reserve_rate_limit_origin_csrf_and_oidc_replay_revocation()
         .await
         .unwrap();
     let k = format!("auth/v1/credential/{}", exp.access_key_id);
-    let mut rec: Value = serde_json::from_slice(&st.load(&k).unwrap().unwrap()).unwrap();
-    rec["expires"] = json!(now_secs() - 1);
-    st.save(&k, &serde_json::to_vec(&rec).unwrap()).unwrap();
+    let tid = st
+        .ensure_table(&contracts::table::platform_specs::auth_sessions_spec())
+        .unwrap();
+    let key = contracts::table::TableKey {
+        pk: contracts::table::KeyScalar::String("credential".to_string()),
+        sk: Some(contracts::table::KeyScalar::String(
+            exp.access_key_id.clone(),
+        )),
+    };
+    let mut item = st
+        .tables()
+        .get_item(&contracts::table::GetItemReq {
+            table_id: tid,
+            key: key.clone(),
+            consistent_read: true,
+            projection_expr: None,
+            expr_attr_names: Default::default(),
+        })
+        .unwrap()
+        .item
+        .unwrap();
+    let raw = match item.get("val") {
+        Some(contracts::table::AttributeValue::B(b)) => b.clone(),
+        other => panic!("unexpected val attr: {other:?}"),
+    };
+    let mut rec: Value = serde_json::from_slice(&raw).unwrap();
+    let expired = now_secs() - 1;
+    rec["expires"] = json!(expired);
+    let bytes = serde_json::to_vec(&rec).unwrap();
+    let rev = model::ChunkId::from_bytes(&bytes).0.to_vec();
+    item.insert(
+        "val".to_string(),
+        contracts::table::AttributeValue::B(bytes),
+    );
+    item.insert("rev".to_string(), contracts::table::AttributeValue::B(rev));
+    item.insert(
+        "ttl_secs".to_string(),
+        contracts::table::AttributeValue::N(expired.to_string()),
+    );
+    st.tables()
+        .put_item(&contracts::table::PutItemReq {
+            table_id: tid,
+            item,
+            condition: None,
+            return_values: contracts::table::ReturnValues::None,
+        })
+        .unwrap();
     assert!(auth.lookup(&exp.access_key_id).await.unwrap().is_none());
     auth.prune_expired("credential", None, 1).await.unwrap();
-    assert!(st.load(&k).unwrap().is_none());
+    assert!(
+        st.tables()
+            .get_item(&contracts::table::GetItemReq {
+                table_id: tid,
+                key,
+                consistent_read: true,
+                projection_expr: None,
+                expr_attr_names: Default::default(),
+            })
+            .unwrap()
+            .item
+            .is_none(),
+        "expected {k} to be pruned"
+    );
 
     let cred = auth
         .assume_role_with_web_identity(&idp.token(), role, "client", 900)
@@ -382,25 +477,16 @@ async fn jwks_bounds_outage_503_recovery_and_nonblocking_cached_kid() {
     let idp = MockIdp::start().await;
     let orig = idp.st.jwks.lock().clone();
     assert!(
-        Authority::new(
-            Arc::new(Memory::default()),
-            Config::new("http://example.com").unwrap()
-        )
-        .await
-        .is_err()
-    );
-    let mut bad_ttl = idp.config();
-    bad_ttl.providers.oidc.as_mut().unwrap().cache_ttl = Duration::from_secs(7200);
-    assert!(
-        Authority::new(Arc::new(Memory::default()), bad_ttl)
+        Authority::new(mem_tables(), Config::new("http://example.com").unwrap())
             .await
             .is_err()
     );
+    let mut bad_ttl = idp.config();
+    bad_ttl.providers.oidc.as_mut().unwrap().cache_ttl = Duration::from_secs(7200);
+    assert!(Authority::new(mem_tables(), bad_ttl).await.is_err());
 
     *idp.st.jwks.lock() = json!({"keys": vec![orig["keys"][0].clone(); 17]});
-    let auth = Authority::new(Arc::new(Memory::default()), idp.config())
-        .await
-        .unwrap();
+    let auth = Authority::new(mem_tables(), idp.config()).await.unwrap();
     assert!(
         auth.verify_identity(&idp.token()).await.is_err()
             && auth.jwks_cache_stats().await == (0, 0)
@@ -409,9 +495,7 @@ async fn jwks_bounds_outage_503_recovery_and_nonblocking_cached_kid() {
     *idp.st.jwks.lock() = json!({"keys": []});
     let mut cfg = idp.config();
     cfg.providers.oidc.as_mut().unwrap().refresh_cooldown = Duration::from_millis(30);
-    let auth = Authority::new(Arc::new(Memory::default()), cfg)
-        .await
-        .unwrap();
+    let auth = Authority::new(mem_tables(), cfg).await.unwrap();
     assert!(matches!(
         auth.verify_identity(&idp.token()).await,
         Err(Error::Backend(_))
@@ -423,9 +507,7 @@ async fn jwks_bounds_outage_503_recovery_and_nonblocking_cached_kid() {
     idp.st.fail.store(1, Ordering::SeqCst);
     let mut cfg = idp.config();
     cfg.providers.oidc.as_mut().unwrap().refresh_cooldown = Duration::from_millis(120);
-    let auth = Authority::new(Arc::new(Memory::default()), cfg)
-        .await
-        .unwrap();
+    let auth = Authority::new(mem_tables(), cfg).await.unwrap();
     idp.seed_role(&auth);
     let (srv, h) = serve(&auth).await;
     let role = "arn:aws:iam::123456789012:role/storage";
@@ -451,9 +533,7 @@ async fn jwks_bounds_outage_503_recovery_and_nonblocking_cached_kid() {
     *idp.st.jwks.lock() = json!({"keys":[{"kty":"OKP","crv":"Ed25519","kid":"kid-known","alg":"EdDSA","use":"sig","x":URL_SAFE_NO_PAD.encode(idp.key.verifying_key().to_bytes())}]});
     let mut cfg = idp.config();
     cfg.providers.oidc.as_mut().unwrap().refresh_cooldown = Duration::from_millis(10);
-    let auth = Authority::new(Arc::new(Memory::default()), cfg)
-        .await
-        .unwrap();
+    let auth = Authority::new(mem_tables(), cfg).await.unwrap();
     let (known, unknown) = (
         sign_eddsa(&idp.key, "kid-known", &idp.claims()),
         sign_eddsa(&idp.key, "kid-unknown", &idp.claims()),
@@ -565,9 +645,7 @@ async fn oidc_catalog_rbac_cursor_sealing_folder_pagination_and_dynamic_admin_re
     cfg.providers.bootstrap_admin_password = Some(secret("local-admin-only-test-password"));
     cfg.ports.console = Some(Arc::new(NullConsole));
     cfg.ports.user_catalog = Some(Arc::new(TestCatalog(Arc::new(AtomicUsize::new(0)), false)));
-    let auth = Authority::new(Arc::new(Memory::default()), cfg)
-        .await
-        .unwrap();
+    let auth = Authority::new(mem_tables(), cfg).await.unwrap();
     seed_role(
         &auth,
         "123456789012",
@@ -669,7 +747,7 @@ async fn oidc_catalog_rbac_cursor_sealing_folder_pagination_and_dynamic_admin_re
 
     // 2. Policy resource filtering, sealed cursors, folder mode binding, and restart policy re-eval.
     let (state, calls, cmds) = (
-        Arc::new(Memory::default()),
+        mem_tables(),
         Arc::new(AtomicUsize::new(0)),
         Arc::new(AtomicUsize::new(0)),
     );

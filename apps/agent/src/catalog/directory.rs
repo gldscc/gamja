@@ -1,12 +1,12 @@
 use super::{
     Catalog,
-    state::{
+    active::{
         ContainerRecord, ControlRecord, MAX_ACTIVE, RetiredRecord, container_key, decode, encode,
-        put_state, validate_create,
+        validate_create,
     },
+    kv_store::{KvCondition, KvMutation, put_kv},
 };
 use contracts::{
-    StateCondition, StateMutation,
     containers::{Container, Create, Directory, Kind},
     files::{FilesError, FilesMetaPort},
 };
@@ -32,7 +32,7 @@ impl Catalog {
         Ok(())
     }
 
-    fn close_root_nfs_gate(&self, kind: Kind) -> Result<Option<super::state::ClosedGate>> {
+    fn close_root_nfs_gate(&self, kind: Kind) -> Result<Option<super::active::ClosedGate>> {
         if kind == Kind::Share {
             self.root_nfs_dataset
                 .map(|d| self.gates[d as usize % 64].close())
@@ -221,9 +221,9 @@ impl Directory for Catalog {
             mode: r.mode.unwrap_or(0o755),
         };
         self.records.apply(&[
-            put_state("control".into(), encode(&control)?),
-            put_state(k.clone(), encode(&record)?),
-            put_state(format!("active/{k}"), k.clone().into_bytes()),
+            put_kv("control".into(), encode(&control)?),
+            put_kv(k.clone(), encode(&record)?),
+            put_kv(format!("active/{k}"), k.clone().into_bytes()),
         ])?;
         self.initialize(&record)?;
         record.phase = "active".into();
@@ -294,16 +294,16 @@ impl Directory for Catalog {
             .checked_add(1)
             .ok_or_else(|| Error::ResourceExhausted("catalog revisions exhausted".into()))?;
         let mut changes = vec![
-            put_state(k.clone(), encode(&r)?),
-            put_state("control".into(), encode(&control)?),
-            StateMutation {
+            put_kv(k.clone(), encode(&r)?),
+            put_kv("control".into(), encode(&control)?),
+            KvMutation {
                 key: format!("active/{k}"),
-                condition: StateCondition::Any,
+                condition: KvCondition::Any,
                 value: None,
             },
         ];
         if kind == Kind::Share && c.slot != 0 {
-            changes.push(put_state(
+            changes.push(put_kv(
                 format!("retire/{}", c.dataset),
                 encode(&RetiredRecord {
                     dataset: c.dataset,

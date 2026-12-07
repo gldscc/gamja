@@ -72,7 +72,7 @@ pub struct NfsGatewayConfig {
     pub bind: SocketAddr,
     #[serde(default = "default_metrics_bind")]
     pub metrics_bind: Option<SocketAddr>,
-    /// Dataset ID used for NFS persistent lease/client state (`nfs-<dataset>`).
+    /// Dataset ID used for NFS export ID derivation and persistent `_gamja.nfs.leases` scoping.
     #[serde(default = "default_dataset")]
     pub state_dataset: u64,
     /// Optional root export dataset served at `/` alongside catalog shares.

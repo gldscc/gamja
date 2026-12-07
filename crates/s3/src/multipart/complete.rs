@@ -276,6 +276,7 @@ fn commit_and_publish(
             "Durable publication receiver required"
         ));
     }
+    let old_ttl = ttl_sk(&upload.value);
     upload.value.session.metadata.etag = etag;
     upload.value.session.metadata.modified = now();
     upload.value.phase = Phase::Completing {
@@ -284,7 +285,7 @@ fn commit_and_publish(
         publication_signature,
     };
     upload.value.session.touched = now();
-    save_upload(state, upload, &[])?;
+    save_upload(state, upload, &old_ttl, Vec::new())?;
     let request = publication_request(&upload.value, publication_signature, &condition)?;
     let receiver = state
         .storage
@@ -388,6 +389,7 @@ fn finish(
     signature: String,
     generation: u64,
 ) -> S3Result<()> {
+    let old_ttl = ttl_sk(&upload.value);
     upload.value.session.completed = Some(Completion {
         signature,
         etag: upload.value.session.metadata.etag.clone(),
@@ -395,14 +397,13 @@ fn finish(
     });
     upload.value.phase = Phase::Done;
     upload.value.session.touched = now();
-    let index = index_key(&upload.value);
-    let dataset_index = dataset_key(&upload.value);
-    let work = contracts::StateMutation {
-        key: format!("g/{}", upload.value.id),
-        condition: contracts::StateCondition::Any,
-        value: Some(upload.value.id.as_bytes().to_vec()),
+    let (gc_item, _) = build_bucket_item(BUCKET_GC, &upload.value.id, upload.value.id.as_bytes())?;
+    let work = contracts::table::TransactWriteAction::Put {
+        table_id: state.s3_tables.buckets,
+        item: gc_item,
+        condition: None,
     };
-    save_upload(state, upload, &[remove(index), remove(dataset_index), work])?;
+    save_upload(state, upload, &old_ttl, vec![work])?;
     let _ = quota::reap_upload(state, &upload.value.id, &mut 32);
     Ok(())
 }
@@ -483,7 +484,7 @@ mod tests {
     use crate::{
         Config, Gateway, PersistentState, multipart,
         object::read_meta,
-        test_support::{AllowAllTestProvider, MemStateStore},
+        test_support::{AllowAllTestProvider, mem_tables},
     };
 
     type ObjectMap = BTreeMap<(u64, String), (ObjectInfo, Vec<u8>)>;
@@ -777,7 +778,7 @@ mod tests {
         parts: Arc<CountingObjectStore>,
     ) -> Gateway {
         let persistent = PersistentState {
-            records: Arc::new(MemStateStore::default()),
+            tables: mem_tables(),
             parts,
         };
         let mut cfg = Config::new(dir.join("spool"), persistent);

@@ -26,11 +26,15 @@ mod sqs_rpc;
 mod table_vector_runtime;
 
 use contracts::{
-    ObjectService, StateStore,
+    ObjectService,
     agent::{AgentAdmin, DeviceOpRequest, NodeState, NodeStateRequest, OnlineGcRequest},
     containers::{Create, Directory, Kind as ContainerKind, UploadActivity},
     files::{FileKind, FileSetAttributes, FilesIoPort, FilesMetaPort},
     replication::{ReplicaGroupId, ReplicaId},
+    table::{
+        AttributeValue, GetItemReq, KeyScalar, PlatformTableClient, PutItemReq, ReturnValues,
+        TableKey, platform_specs::s3_buckets_spec,
+    },
 };
 use gamja_agent::{AgentConfig, AgentNode};
 use model::{DatasetId, Error, ObjectCondition, Result};
@@ -51,7 +55,7 @@ use std::{
     time::{Duration, Instant},
 };
 use transport::{
-    AgentClient, CatalogClient, ClientConfig, FilesClient, ObjectClient, StateClient,
+    AgentClient, CatalogClient, ClientConfig, FilesClient, ObjectClient, TableClient,
     bootstrap::write_pki_files_atomic,
 };
 
@@ -318,9 +322,38 @@ fn standalone_agent_multiplexes_owner_services_admin_and_prometheus_metrics() ->
     objs.get_range(&put, 0, put.size, &mut got)?;
     assert_eq!(got, b"gamja-agent-payload");
 
-    let st = StateClient::with_config(cc.clone(), "identity")?;
-    st.save("k1", b"v1")?;
-    assert_eq!(st.load("k1")?.as_deref(), Some(&b"v1"[..]));
+    let pt = PlatformTableClient::from_unified(std::sync::Arc::new(
+        TableClient::platform_with_config(cc.clone())?,
+    ));
+    let tid = pt.ensure_table(&s3_buckets_spec())?;
+    pt.tables().put_item(&PutItemReq {
+        table_id: tid,
+        item: BTreeMap::from([
+            ("bucket".into(), AttributeValue::S("identity-test".into())),
+            ("record_key".into(), AttributeValue::S("k1".into())),
+            ("val".into(), AttributeValue::B(b"v1".to_vec())),
+        ]),
+        condition: None,
+        return_values: ReturnValues::None,
+    })?;
+    let got_item = pt
+        .tables()
+        .get_item(&GetItemReq {
+            table_id: tid,
+            key: TableKey {
+                pk: KeyScalar::String("identity-test".into()),
+                sk: Some(KeyScalar::String("k1".into())),
+            },
+            consistent_read: true,
+            projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
+        })?
+        .item
+        .unwrap();
+    assert_eq!(
+        got_item.get("val"),
+        Some(&AttributeValue::B(b"v1".to_vec()))
+    );
 
     let files = FilesClient::with_config(cc.clone(), Some(DatasetId(20)))?;
     let attr = FileSetAttributes {

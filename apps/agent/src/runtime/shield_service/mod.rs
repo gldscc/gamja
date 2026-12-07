@@ -1,12 +1,12 @@
 #![forbid(unsafe_code)]
-//! `ObjectService` wrapper and `__gamja_shield` `StateStore` adapter for `gamja-agent`.
+//! `ObjectService` wrapper and `/v1/shield/*` RPC handler for `gamja-agent`.
 
 mod object_service;
-mod state;
+mod rpc;
 mod worm;
 
 #[cfg(test)]
 mod tests;
 
 pub use object_service::ShieldObjectService;
-pub use state::ShieldStateHandler;
+pub use rpc::AgentShieldRpc;

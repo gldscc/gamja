@@ -9,9 +9,9 @@ use super::{
 use crate::{
     Authority,
     records::{self, Kind},
+    table_store::{AuthRecordMutation, RecordCondition},
 };
 use bytes::Bytes;
-use contracts::{StateCondition, StateMutation};
 use http_body_util::Full;
 use hyper::Response;
 use model::{ChunkId, Error, Result};
@@ -98,11 +98,11 @@ impl Authority {
             .map_err(|_| Error::InvalidArgument("invalid SCIM User JSON".into()))?;
         validate_scim_text(&input.user_name, 256)?;
         let record = input_to_user_record(id.to_owned(), input, crate::now()?)?;
-        self.apply(vec![StateMutation {
+        self.apply(vec![AuthRecordMutation::put(
             key,
-            condition: StateCondition::Revision(ChunkId::from_bytes(&raw)),
-            value: Some(records::encode(&record)?),
-        }])
+            RecordCondition::Revision(ChunkId::from_bytes(&raw)),
+            records::encode(&record)?,
+        )])
         .await?;
         self.invalidate_scim_cache();
         self.bump_revocation_epoch_async().await?;
@@ -203,11 +203,11 @@ impl Authority {
             }
         }
         record.updated_at = crate::now()?;
-        self.apply(vec![StateMutation {
+        self.apply(vec![AuthRecordMutation::put(
             key,
-            condition: StateCondition::Revision(ChunkId::from_bytes(&raw)),
-            value: Some(records::encode(&record)?),
-        }])
+            RecordCondition::Revision(ChunkId::from_bytes(&raw)),
+            records::encode(&record)?,
+        )])
         .await?;
         self.invalidate_scim_cache();
         self.bump_revocation_epoch_async().await?;

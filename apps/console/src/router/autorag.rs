@@ -256,7 +256,7 @@ mod tests {
     use super::*;
     use crate::{
         autorag_ops::{AutoRagCatalogService, InMemoryAutoRagBackend},
-        shared::tests::TestStateStore,
+        shared::tests::{test_failing_write_tables, test_tables},
         user_ops::tests::test_user_ops,
     };
     use std::sync::Arc;
@@ -267,7 +267,7 @@ mod tests {
     #[tokio::test]
     async fn admin_autorag_owner_persistence_failure_fails_closed_and_delete_tolerates_owner_error()
     {
-        let mut failing_ops = test_user_ops(Some(Arc::new(TestStateStore::failing()))).await;
+        let mut failing_ops = test_user_ops(Some(test_failing_write_tables())).await;
         failing_ops.autorag =
             AutoRagCatalogService::with_backend(Arc::new(InMemoryAutoRagBackend::default()));
 
@@ -296,7 +296,7 @@ mod tests {
         ));
 
         // Healthy user_state persists and cleans up owner metadata cleanly.
-        let mut ok_ops = test_user_ops(Some(Arc::new(TestStateStore::mem()))).await;
+        let mut ok_ops = test_user_ops(Some(test_tables())).await;
         ok_ops.autorag =
             AutoRagCatalogService::with_backend(Arc::new(InMemoryAutoRagBackend::default()));
         let created = upsert_admin_autorag(&ok_ops, SAMPLE_UPSERT_BODY, "admin").unwrap();

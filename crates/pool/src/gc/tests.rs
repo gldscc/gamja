@@ -46,7 +46,6 @@ fn gc_fault_recovery_repack_and_shared_manifest_lifecycle_and_corruption_guards(
             pattern_bytes(160_000, 2),
             pattern_bytes(2_500_000, 3),
         );
-        let state_bytes = vec![7; 80_000];
         let (prepared, shared);
         {
             let pool = Pool::create_image(&image, 384 << 20, volume::Limits::default())?;
@@ -97,15 +96,6 @@ fn gc_fault_recovery_repack_and_shared_manifest_lifecycle_and_corruption_guards(
                     )
                     .is_err()
             );
-            pool.protocol_records("gc-fault")?
-                .save("large", &state_bytes)?;
-            let backing = pool.protocol_objects("records-gc-fault")?;
-            for obj in backing
-                .list_objects(crate::SYSTEM_DATASET, "", None, 128)?
-                .objects
-            {
-                backing.delete_object(crate::SYSTEM_DATASET, &obj.key, ObjectCondition::Any)?;
-            }
             pool.raw_store()
                 .transaction(|tx| tx.put(b"opaque proof", b"keep"))?;
             pool.drain(Duration::from_secs(2))?;
@@ -135,10 +125,6 @@ fn gc_fault_recovery_repack_and_shared_manifest_lifecycle_and_corruption_guards(
         pool.blob()
             .read_range(&resumed, 0, resumed.logical_bytes, &mut bytes)?;
         assert_eq!(bytes, pending_bytes);
-        assert_eq!(
-            pool.protocol_records("gc-fault")?.load("large")?,
-            Some(contracts::StateValue::from(state_bytes))
-        );
         if matches!(fault.action, FaultAction::FailBefore) {
             pool.drain(Duration::from_secs(2))?;
             let before = pool.raw_store().generation()?;

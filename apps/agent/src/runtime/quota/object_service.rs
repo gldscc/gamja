@@ -389,12 +389,9 @@ impl VerifiedFrameSource for QuotaObjectService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        catalog::{Catalog, StateUploadActivity},
-        runtime::with_shield_principal,
-    };
+    use crate::{catalog::Catalog, runtime::with_shield_principal};
     use contracts::{
-        containers::{Create, Directory, Kind as ContainerKind},
+        containers::{Create, Directory, Kind as ContainerKind, UploadActivity},
         ops::{QuotaRule, TenantQuota},
         puts::{PutWork, VerifiedPut},
     };
@@ -432,7 +429,13 @@ mod tests {
             volume::Limits::default(),
         )?);
         let _approval = crate::lifecycle::ApprovalWorkers::start(&[(owner.as_ref(), 2)])?;
-        let uploads = StateUploadActivity::open(owner.as_ref())?;
+        struct NoUploads;
+        impl UploadActivity for NoUploads {
+            fn has_pending(&self, _: DatasetId) -> model::Result<bool> {
+                Ok(false)
+            }
+        }
+        let uploads = Arc::new(NoUploads);
         let mut cfg: crate::AgentConfig = toml::from_str("devices = []").unwrap();
         cfg.datasets.buckets_enabled = true;
         let catalog = Catalog::open(owner.clone(), &cfg, None, uploads)?;

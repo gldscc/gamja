@@ -1,11 +1,12 @@
 use crate::{
-    manifest::{self, Record, Tag},
+    manifest,
     server::Gateway,
     storage,
     wire::{self, Error, Reply, Result},
 };
 use serde_json::json;
 use std::collections::BTreeMap;
+
 fn page(fields: &BTreeMap<String, String>) -> Result<usize> {
     fields
         .get("n")
@@ -16,6 +17,7 @@ fn page(fields: &BTreeMap<String, String>) -> Result<usize> {
         })
         .unwrap_or(Ok(1000))
 }
+
 fn link(path: &str, n: usize, last: &str, extra: Option<(&str, &str)>) -> String {
     let mut query = url::form_urlencoded::Serializer::new(String::new());
     query
@@ -26,6 +28,7 @@ fn link(path: &str, n: usize, last: &str, extra: Option<(&str, &str)>) -> String
     }
     format!("<{path}?{}>; rel=\"next\"", query.finish())
 }
+
 pub(crate) async fn tags(
     gateway: &Gateway,
     repo: String,
@@ -44,37 +47,35 @@ pub(crate) async fn tags(
             if !storage::repo_exists(&state, &repo)? {
                 return Err(Error::new(404, "NAME_UNKNOWN", "repository unknown"));
             }
-            let prefix = manifest::tprefix(&repo);
-            let mut cursor = last.as_ref().map(|tag| manifest::tkey(&repo, tag));
+            let mut cursor = last;
             let mut tags = Vec::new();
             let mut next = None;
             let mut scanned = 0;
             while tags.len() < n && scanned < 4096 {
-                let batch = state.records.list(
-                    &prefix,
+                let (batch, more) = storage::list_tags(
+                    &state,
+                    &repo,
                     cursor.as_deref(),
                     (n - tags.len()).clamp(1, 128),
                 )?;
-                if batch.keys.is_empty() {
+                if batch.is_empty() {
+                    next = None;
                     break;
                 }
-                for key in &batch.keys {
-                    cursor = Some(key.clone());
+                for (tag, _) in &batch {
+                    cursor = Some(tag.name.clone());
                     scanned += 1;
-                    let Some((tag, _)) = storage::load::<Tag>(&state, key)? else {
-                        continue;
-                    };
                     next = Some(tag.name.clone());
                     if let Ok(record) = manifest::by_digest(&state, &repo, &tag.digest)
                         && record.incarnation == tag.incarnation
                     {
-                        tags.push(tag.name);
+                        tags.push(tag.name.clone());
                     }
                     if tags.len() >= n {
                         break;
                     }
                 }
-                if batch.next_cursor.is_none() {
+                if !more {
                     next = None;
                     break;
                 }
@@ -82,10 +83,8 @@ pub(crate) async fn tags(
             if n == 0 {
                 next = None;
             } else if let Some(cursor) = &cursor
-                && state
-                    .records
-                    .list(&prefix, Some(cursor), 1)?
-                    .keys
+                && storage::list_tags(&state, &repo, Some(cursor), 1)?
+                    .0
                     .is_empty()
             {
                 next = None;
@@ -105,6 +104,7 @@ pub(crate) async fn tags(
     }
     Ok(wire::hold(response, memory))
 }
+
 pub(crate) async fn referrers(
     gateway: &Gateway,
     repo: String,
@@ -127,28 +127,25 @@ pub(crate) async fn referrers(
     let (descriptors, next, memory) = gateway
         .work(move |state| {
             let _memory = memory;
-            let prefix = manifest::fprefix(&repo, &digest);
-            let mut cursor = last
-                .as_ref()
-                .map(|last| format!("{prefix}{}", wire::digest_hex(last)));
+            let mut cursor = last;
             let mut descriptors = Vec::new();
             let mut next = None;
             let mut scanned = 0;
             while descriptors.len() < n && scanned < 4096 {
-                let batch = state.records.list(
-                    &prefix,
+                let (batch, more) = storage::list_referrers(
+                    &state,
+                    &repo,
+                    &digest,
                     cursor.as_deref(),
                     (n - descriptors.len()).clamp(1, 128),
                 )?;
-                if batch.keys.is_empty() {
+                if batch.is_empty() {
+                    next = None;
                     break;
                 }
-                for key in &batch.keys {
-                    cursor = Some(key.clone());
+                for record in batch {
+                    cursor = Some(record.digest.clone());
                     scanned += 1;
-                    let Some((record, _)) = storage::load::<Record>(&state, key)? else {
-                        continue;
-                    };
                     next = Some(record.digest.clone());
                     if manifest::by_digest(&state, &repo, &record.digest).is_err()
                         || filter
@@ -173,16 +170,14 @@ pub(crate) async fn referrers(
                         break;
                     }
                 }
-                if batch.next_cursor.is_none() {
+                if !more {
                     next = None;
                     break;
                 }
             }
             if let Some(cursor) = &cursor
-                && state
-                    .records
-                    .list(&prefix, Some(cursor), 1)?
-                    .keys
+                && storage::list_referrers(&state, &repo, &digest, Some(cursor), 1)?
+                    .0
                     .is_empty()
             {
                 next = None;
@@ -217,6 +212,7 @@ pub(crate) async fn referrers(
     }
     Ok(wire::hold(response, memory))
 }
+
 pub(crate) async fn catalog(gateway: &Gateway, fields: BTreeMap<String, String>) -> Result<Reply> {
     let n = page(&fields)?;
     let last = fields.get("last").cloned();
@@ -227,32 +223,30 @@ pub(crate) async fn catalog(gateway: &Gateway, fields: BTreeMap<String, String>)
     let (repositories, next, memory) = gateway
         .work(move |state| {
             let _memory = memory;
-            let mut cursor =
-                last.map(|last| format!("repo/{}", model::hex::encode(last.as_bytes())));
+            let mut cursor = last;
             let mut names = Vec::new();
             let mut next = None;
             while names.len() < n {
-                let batch = state.records.list(
-                    "repo/",
+                let (batch, more) = storage::list_repos(
+                    &state,
+                    "",
                     cursor.as_deref(),
                     (n - names.len()).clamp(1, 128),
                 )?;
-                if batch.keys.is_empty() {
+                if batch.is_empty() {
+                    next = None;
                     break;
                 }
-                for key in batch.keys {
-                    cursor = Some(key.clone());
-                    let bytes = state
-                        .records
-                        .load(&key)?
-                        .ok_or_else(|| Error::new(500, "UNKNOWN", "repository marker missing"))?;
-                    let repo = std::str::from_utf8(&bytes)
-                        .map_err(|_| Error::new(500, "UNKNOWN", "invalid repository marker"))?;
-                    wire::repository(repo)?;
-                    names.push(repo.to_owned());
-                    next = Some(repo.to_owned());
+                for repo in batch {
+                    wire::repository(&repo)?;
+                    cursor = Some(repo.clone());
+                    next = Some(repo.clone());
+                    names.push(repo);
+                    if names.len() >= n {
+                        break;
+                    }
                 }
-                if batch.next_cursor.is_none() {
+                if !more {
                     next = None;
                     break;
                 }

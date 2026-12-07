@@ -108,20 +108,33 @@ impl Uploads {
             }
             meta.completion = Some(sha256);
             meta.failure = None;
+            let old_ttl = ttl_sk(&upload.value);
+            let (web_item, _) = build_bucket_item(BUCKET_WEB, &id, id.as_bytes())?;
             save_upload(
                 &state,
                 &mut upload,
-                &[missing(format!("w/{id}"), id.as_bytes().to_vec())],
+                &old_ttl,
+                vec![contracts::table::TransactWriteAction::Put {
+                    table_id: state.s3_tables.buckets,
+                    item: web_item,
+                    condition: Some(missing_cond("bucket")),
+                }],
             )
             .or_else(|failure| {
                 // A retry observes the same durable checksum. Do not rewrite it with another value.
                 if state
-                    .config
-                    .multipart
-                    .persistent_state
-                    .records
-                    .load(&format!("w/{id}"))
+                    .s3_tables
+                    .client
+                    .tables()
+                    .get_item(&contracts::table::GetItemReq {
+                        table_id: state.s3_tables.buckets,
+                        key: bucket_key(BUCKET_WEB, &id),
+                        consistent_read: true,
+                        projection_expr: None,
+                        expr_attr_names: BTreeMap::new(),
+                    })
                     .map_err(error)?
+                    .item
                     .is_some()
                 {
                     Ok(())
@@ -141,25 +154,20 @@ impl Uploads {
         let state = g.state.clone();
         let next = g
             .blocking(move || {
-                let records = &state.config.multipart.persistent_state.records;
-                let page = records.list("w/", None, 1).map_err(error)?;
-                let Some(key) = page.keys.first() else {
+                let (keys, _) = query_bucket_keys(&state, BUCKET_WEB, None, None, 1)?;
+                let Some(id) = keys.into_iter().next() else {
                     return Ok(None);
                 };
-                let id = key
-                    .strip_prefix("w/")
-                    .ok_or_else(|| s3s::s3_error!(InternalError))?
-                    .to_owned();
-                let Some(u) = load::<Upload>(&state, &upload_key(&id))? else {
-                    records.remove(key).map_err(error)?;
+                let Some(u) = load_upload_raw(&state, &id)? else {
+                    delete_bucket_item(&state, BUCKET_WEB, &id)?;
                     return Ok(None);
                 };
                 let Some(checksum) = u.value.web.as_ref().and_then(|w| w.completion.clone()) else {
-                    records.remove(key).map_err(error)?;
+                    delete_bucket_item(&state, BUCKET_WEB, &id)?;
                     return Ok(None);
                 };
                 if matches!(u.value.phase, Phase::Done | Phase::Aborting) {
-                    records.remove(key).map_err(error)?;
+                    delete_bucket_item(&state, BUCKET_WEB, &id)?;
                     return Ok(None);
                 }
                 let target = Target {
@@ -189,21 +197,25 @@ impl Uploads {
                 let state = g.state.clone();
                 let _result = g
                     .blocking(move || {
-                        let Some(mut upload) = load::<Upload>(&state, &upload_key(&id))? else {
-                            state
-                                .config
-                                .multipart
-                                .persistent_state
-                                .records
-                                .remove(&format!("w/{id}"))
-                                .map_err(error)?;
+                        let Some(mut upload) = load_upload_raw(&state, &id)? else {
+                            delete_bucket_item(&state, BUCKET_WEB, &id)?;
                             return Ok(());
                         };
+                        let old_ttl = ttl_sk(&upload.value);
                         if let Some(web) = &mut upload.value.web {
                             web.completion = None;
                             web.failure = outcome.err().map(|e| e.code().as_str().to_owned());
                         }
-                        save_upload(&state, &mut upload, &[remove(format!("w/{id}"))])
+                        save_upload(
+                            &state,
+                            &mut upload,
+                            &old_ttl,
+                            vec![contracts::table::TransactWriteAction::Delete {
+                                table_id: state.s3_tables.buckets,
+                                key: bucket_key(BUCKET_WEB, &id),
+                                condition: None,
+                            }],
+                        )
                     })
                     .await;
                 // Shutdown leaves the durable request for the next owner if metadata admission closed.

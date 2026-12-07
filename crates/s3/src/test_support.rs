@@ -6,8 +6,21 @@ use std::{
     sync::Arc,
 };
 
-use bytes::Bytes;
-use contracts::{ObjectService, StateCondition, StateMutation, StatePage, StateStore, StateValue};
+use contracts::{
+    ObjectService,
+    table::{
+        AbortTransactReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
+        CommitTransactReq, DeleteItemReq, DeleteItemResp, EnsurePlatformTablesReply,
+        EnsurePlatformTablesRequest, GetItemReq, GetItemResp, MAX_QUERY_LIMIT,
+        PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionRange, PlatformTableClient,
+        PlatformTableEnsurePort, PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp,
+        QueryReq, QueryResp, ReturnValues, ScanReq, ScanResp, TableId, TableMetricsSnapshot,
+        TableName, TablePort, TableSchema, TransactWriteReq, TransactWriteResp, UpdateItemReq,
+        UpdateItemResp,
+        platform_specs::{s3_buckets_spec, s3_parts_spec, s3_uploads_spec},
+    },
+    test_support::MemTable,
+};
 use model::{
     ChunkId, CommittedObject, DatasetId, Error, ObjectCondition, ObjectInfo, ObjectPage,
     OperationId, PreparedReceipt, Result,
@@ -16,67 +29,225 @@ use parking_lot::Mutex;
 
 use crate::PersistentState;
 
-#[derive(Default)]
-pub(crate) struct MemStateStore(Mutex<BTreeMap<String, Vec<u8>>>);
+pub(crate) fn mem_tables() -> PlatformTableClient {
+    PlatformTableClient::from_unified(Arc::new(MemTable::new()))
+}
 
-impl StateStore for MemStateStore {
-    fn load(&self, key: &str) -> Result<Option<StateValue>> {
-        Ok(self.0.lock().get(key).cloned().map(Bytes::from))
+struct PoolTables {
+    inner: parking_lot::RwLock<MemTable>,
+    objects: Arc<dyn ObjectService>,
+    disk_version: Mutex<Option<model::ObjectVersion>>,
+    flush_lock: Mutex<()>,
+}
+
+impl PoolTables {
+    fn open(p: &pool::Pool) -> Arc<Self> {
+        let objects = p.tenant_protocol_objects("s3-test-tables").unwrap();
+        let inner = MemTable::new();
+        let specs = [s3_buckets_spec(), s3_uploads_spec(), s3_parts_spec()];
+        inner
+            .ensure_platform_tables(&EnsurePlatformTablesRequest {
+                tables: specs.to_vec(),
+            })
+            .unwrap();
+        let tables = Arc::new(Self {
+            inner: parking_lot::RwLock::new(inner),
+            objects,
+            disk_version: Mutex::new(None),
+            flush_lock: Mutex::new(()),
+        });
+        tables.sync_from_disk();
+        tables
     }
 
-    fn save(&self, key: &str, value: &[u8]) -> Result<()> {
-        self.0.lock().insert(key.to_owned(), value.to_vec());
-        Ok(())
-    }
-
-    fn remove(&self, key: &str) -> Result<()> {
-        self.0.lock().remove(key);
-        Ok(())
-    }
-
-    fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<StatePage> {
-        let map = self.0.lock();
-        let mut keys: Vec<String> = map
-            .keys()
-            .filter(|k| k.starts_with(prefix) && after.is_none_or(|a| k.as_str() > a))
-            .take(limit + 1)
-            .cloned()
-            .collect();
-        let has_more = keys.len() > limit;
-        keys.truncate(limit);
-        let next_cursor = has_more.then(|| keys.last().cloned()).flatten();
-        Ok(StatePage { keys, next_cursor })
-    }
-
-    fn apply(&self, changes: &[StateMutation]) -> Result<()> {
-        let mut map = self.0.lock();
-        for change in changes {
-            match &change.condition {
-                StateCondition::Any => {}
-                StateCondition::Missing if map.contains_key(&change.key) => {
-                    return Err(Error::Conflict("key exists".into()));
-                }
-                StateCondition::Missing => {}
-                StateCondition::Revision(rev)
-                    if map.get(&change.key).map(|v| ChunkId::from_bytes(v)) != Some(*rev) =>
-                {
-                    return Err(Error::Conflict("revision mismatch".into()));
-                }
-                StateCondition::Revision(_) => {}
+    fn sync_from_disk(&self) {
+        let Ok(info) = self.objects.head_object(DatasetId(1), "snapshot.json") else {
+            return;
+        };
+        let mut ver = self.disk_version.lock();
+        if *ver == Some(info.version) {
+            return;
+        }
+        let mut raw = Vec::new();
+        self.objects
+            .get_range(&info, 0, info.size, &mut raw)
+            .unwrap();
+        let dump: Vec<(String, Vec<contracts::table::Item>)> =
+            serde_json::from_slice(&raw).unwrap();
+        let fresh = MemTable::new();
+        let specs = [s3_buckets_spec(), s3_uploads_spec(), s3_parts_spec()];
+        fresh
+            .ensure_platform_tables(&EnsurePlatformTablesRequest {
+                tables: specs.to_vec(),
+            })
+            .unwrap();
+        for (name, items) in dump {
+            let tid = fresh
+                .get_table_schema_by_name(&TableName::parse(&name).unwrap())
+                .unwrap()
+                .id;
+            for item in items {
+                fresh
+                    .put_item(&PutItemReq {
+                        table_id: tid,
+                        item,
+                        condition: None,
+                        return_values: ReturnValues::None,
+                    })
+                    .unwrap();
             }
         }
-        for change in changes {
-            match &change.value {
-                Some(v) => {
-                    map.insert(change.key.clone(), v.clone());
-                }
-                None => {
-                    map.remove(&change.key);
-                }
-            }
-        }
-        Ok(())
+        *self.inner.write() = fresh;
+        *ver = Some(info.version);
     }
+
+    fn flush(&self) {
+        let guard = self.inner.read();
+        let mut dump = Vec::new();
+        for spec in [s3_buckets_spec(), s3_uploads_spec(), s3_parts_spec()] {
+            let Ok(schema) = guard.get_table_schema_by_name(&TableName::parse(&spec.name).unwrap())
+            else {
+                continue;
+            };
+            let mut items = Vec::new();
+            let mut start = None;
+            loop {
+                let page = guard
+                    .scan(&ScanReq {
+                        table_id: schema.id,
+                        index_name: None,
+                        filter: None,
+                        projection_expr: None,
+                        expr_attr_names: BTreeMap::new(),
+                        consistent_read: true,
+                        segment: 0,
+                        total_segments: 1,
+                        limit: MAX_QUERY_LIMIT,
+                        exclusive_start_key: start,
+                    })
+                    .unwrap();
+                items.extend(page.items);
+                if page.last_evaluated_key.is_none() {
+                    break;
+                }
+                start = page.last_evaluated_key;
+            }
+            dump.push((spec.name, items));
+        }
+        let bytes = serde_json::to_vec(&dump).unwrap();
+        let info = self
+            .objects
+            .put_object_bytes(
+                DatasetId(1),
+                "snapshot.json",
+                &bytes,
+                ObjectCondition::Any,
+                &[],
+            )
+            .unwrap();
+        *self.disk_version.lock() = Some(info.version);
+    }
+}
+
+impl TablePort for PoolTables {
+    fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
+        let _g = self.flush_lock.lock();
+        self.sync_from_disk();
+        let res = self.inner.read().put_item(req)?;
+        self.flush();
+        Ok(res)
+    }
+    fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
+        let _g = self.flush_lock.lock();
+        self.sync_from_disk();
+        self.inner.read().get_item(req)
+    }
+    fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
+        let _g = self.flush_lock.lock();
+        self.sync_from_disk();
+        let res = self.inner.read().update_item(req)?;
+        self.flush();
+        Ok(res)
+    }
+    fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
+        let _g = self.flush_lock.lock();
+        self.sync_from_disk();
+        let res = self.inner.read().delete_item(req)?;
+        self.flush();
+        Ok(res)
+    }
+    fn query(&self, req: &QueryReq) -> Result<QueryResp> {
+        let _g = self.flush_lock.lock();
+        self.sync_from_disk();
+        self.inner.read().query(req)
+    }
+    fn scan(&self, req: &ScanReq) -> Result<ScanResp> {
+        let _g = self.flush_lock.lock();
+        self.sync_from_disk();
+        self.inner.read().scan(req)
+    }
+    fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
+        let _g = self.flush_lock.lock();
+        self.sync_from_disk();
+        self.inner.read().batch_get(req)
+    }
+    fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
+        let _g = self.flush_lock.lock();
+        self.sync_from_disk();
+        let res = self.inner.read().batch_write(req)?;
+        self.flush();
+        Ok(res)
+    }
+    fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
+        let _g = self.flush_lock.lock();
+        self.sync_from_disk();
+        let res = self.inner.read().transact_write(req)?;
+        self.flush();
+        Ok(res)
+    }
+    fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
+        self.inner.read().prepare_transact_item(req)
+    }
+    fn commit_transact(&self, req: &CommitTransactReq) -> Result<()> {
+        self.inner.read().commit_transact(req)
+    }
+    fn abort_transact(&self, req: &AbortTransactReq) -> Result<()> {
+        self.inner.read().abort_transact(req)
+    }
+    fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
+        self.inner.read().table_metrics(table_id)
+    }
+}
+
+impl PartitionDirectoryPort for PoolTables {
+    fn get_table_schema(&self, table_id: TableId) -> Result<TableSchema> {
+        self.inner.read().get_table_schema(table_id)
+    }
+    fn get_table_schema_by_name(&self, name: &TableName) -> Result<TableSchema> {
+        self.inner.read().get_table_schema_by_name(name)
+    }
+    fn get_directory(&self, table_id: TableId) -> Result<PartitionDirectorySnapshot> {
+        self.inner.read().get_directory(table_id)
+    }
+    fn route_key(&self, table_id: TableId, pk_bytes: &[u8]) -> Result<PartitionRange> {
+        self.inner.read().route_key(table_id, pk_bytes)
+    }
+    fn is_platform_managed_table(&self, table_id: TableId) -> Option<bool> {
+        self.inner.read().is_platform_managed_table(table_id)
+    }
+}
+
+impl PlatformTableEnsurePort for PoolTables {
+    fn ensure_platform_tables(
+        &self,
+        req: &EnsurePlatformTablesRequest,
+    ) -> Result<EnsurePlatformTablesReply> {
+        self.inner.read().ensure_platform_tables(req)
+    }
+}
+
+pub(crate) fn pool_tables(p: &pool::Pool) -> PlatformTableClient {
+    PlatformTableClient::from_unified(PoolTables::open(p))
 }
 
 type ObjectMap = BTreeMap<(u64, String), (ObjectInfo, Vec<u8>)>;
@@ -222,7 +393,7 @@ impl ObjectService for MemPartStore {
 
 pub(crate) fn in_memory_persistent_state() -> PersistentState {
     PersistentState {
-        records: Arc::new(MemStateStore::default()),
+        tables: mem_tables(),
         parts: Arc::new(MemPartStore::default()),
     }
 }

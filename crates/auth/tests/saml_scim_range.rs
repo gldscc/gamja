@@ -3,8 +3,8 @@ mod common;
 use auth::{Authority, ScimConfig};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use common::{
-    Http, Memory, NullConsole, StubFiles, TestSaml, form_body, free_addr, iso_offset, loopback_cfg,
-    seed_role, share,
+    Http, NullConsole, StubFiles, TestSaml, form_body, free_addr, iso_offset, loopback_cfg,
+    mem_tables, seed_role, share,
 };
 use model::{Error, Result};
 use serde_json::{Value, json};
@@ -47,9 +47,7 @@ async fn saml_sso_scim_enrichment_runtime_rbac_and_viewer_range() {
         max_tokens: 8,
     };
 
-    let auth = Authority::new(Arc::new(Memory::default()), cfg)
-        .await
-        .unwrap();
+    let auth = Authority::new(mem_tables(), cfg).await.unwrap();
     seed_role(
         &auth,
         "root",
@@ -296,9 +294,7 @@ async fn saml_xsw_and_mandatory_subject_confirmation_hardening() {
     let mut cfg = loopback_cfg(origin, Some("super-secret-admin-pass"));
     cfg.ports.console = Some(Arc::new(NullConsole));
     cfg.providers.saml = Some(saml.saml_config(iss, None));
-    let auth = Authority::new(Arc::new(Memory::default()), cfg)
-        .await
-        .unwrap();
+    let auth = Authority::new(mem_tables(), cfg).await.unwrap();
     seed_role(
         &auth,
         "root",

@@ -45,8 +45,11 @@ async fn native_owned_read_and_canceled_worker_keep_exact_admission_across_quies
 
     let mut cfg = crate::Config::stateless(ds);
     cfg.storage_workers = 1;
+    let tables = contracts::table::PlatformTableClient::from_unified(Arc::new(
+        contracts::test_support::MemTable::new(),
+    ));
     let gw = Gateway::with_persistent_state(
-        crate::PersistentState::new(objs, p.protocol_records("owned-reads").unwrap()),
+        crate::PersistentState::new(objs, tables),
         cfg,
         Arc::new(Allow),
     )
@@ -125,7 +128,9 @@ async fn native_owned_read_and_canceled_worker_keep_exact_admission_across_quies
     let drain = Gateway::with_persistent_state(
         crate::PersistentState::new(
             p.tenant_protocol_objects("drain-test").unwrap(),
-            p.protocol_records("drain-test").unwrap(),
+            contracts::table::PlatformTableClient::from_unified(Arc::new(
+                contracts::test_support::MemTable::new(),
+            )),
         ),
         dcfg,
         Arc::new(Allow),

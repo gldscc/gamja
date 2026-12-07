@@ -5,9 +5,9 @@ use crate::{
     identity::{Identity, IdentityProvider},
     session::Principal,
     sigv4::{SigV4Credentials, SigV4Request, SigV4Verifier, sha256_hex, sign_v4},
-    test_support::{MemState, loopback_cfg, xml_tag},
+    test_support::{CountingMemTable, loopback_cfg, mem_tables, xml_tag},
 };
-use contracts::security_shield::QuarantinedPrincipal;
+use contracts::{security_shield::QuarantinedPrincipal, table::PlatformTableClient};
 use model::{Error, Result};
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
@@ -60,7 +60,7 @@ fn seed_role(auth: &Authority, ns: &str, name: &str, trust_json: &str, policy_js
         .unwrap();
 }
 
-async fn test_auth(store: Arc<MemState>, max_sa: u64) -> Result<Arc<Authority>> {
+async fn test_auth(store: PlatformTableClient, max_sa: u64) -> Result<Arc<Authority>> {
     let mut cfg = loopback_cfg();
     cfg.network.public_origin = url::Url::parse(ORIGIN).unwrap();
     cfg.providers.oidc = Some(OidcConfig::new(ISS, "console"));
@@ -216,7 +216,7 @@ fn key_format_secret_redaction_and_config_bounds() -> Result<()> {
 
 #[tokio::test]
 async fn crud_http_lifecycle_secret_omission_owner_isolation_and_bounds() -> Result<()> {
-    let auth = test_auth(Arc::new(MemState::default()), 2).await?;
+    let auth = test_auth(mem_tables(), 2).await?;
     let allow_all_trust = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity"}]}"#;
     seed_role(
         &auth,
@@ -437,8 +437,8 @@ async fn crud_http_lifecycle_secret_omission_owner_isolation_and_bounds() -> Res
 
 #[tokio::test]
 async fn sigv4_intersection_cache_invalidation_quarantine_expiry_and_sts() -> Result<()> {
-    let store = Arc::new(MemState::default());
-    let auth = test_auth(store.clone(), 64).await?;
+    let store = Arc::new(CountingMemTable::default());
+    let auth = test_auth(store.into_client(), 64).await?;
     seed_role(
         &auth,
         "root",
@@ -563,8 +563,11 @@ async fn sigv4_intersection_cache_invalidation_quarantine_expiry_and_sts() -> Re
     }
 
     // 3. PATCH & DELETE immediately invalidate StsSessionCache; revoked SA rejects PATCH.
-    let r0 = store.inline_calls();
-    assert!(auth.signing_session(&multi.access_key).await?.is_some() && store.inline_calls() == r0);
+    let r0 = auth.records.inline_calls();
+    assert!(
+        auth.signing_session(&multi.access_key).await?.is_some()
+            && auth.records.inline_calls() == r0
+    );
     for (dis, live) in [(true, false), (false, true)] {
         auth.update_service_account(
             &admin.cookie,
@@ -606,7 +609,7 @@ async fn sigv4_intersection_cache_invalidation_quarantine_expiry_and_sts() -> Re
             .unwrap()
             .allows(s3_actions::PUT_OBJECT, "arn:aws:s3:::finance/f")?
     );
-    let r1 = store.inline_calls();
+    let r1 = auth.records.inline_calls();
     for pid in [eph.access_key.clone(), "alice".into()] {
         auth.quarantine_principal(QuarantinedPrincipal {
             target: contracts::security_shield::QuarantineTarget {
@@ -619,10 +622,18 @@ async fn sigv4_intersection_cache_invalidation_quarantine_expiry_and_sts() -> Re
             quarantined_by: "s".into(),
         })?;
         let q = auth.signing_session(&eph.access_key).await?.unwrap();
+        assert_eq!(
+            auth.records.inline_calls(),
+            r1,
+            "expected cache hit for pid={pid}"
+        );
         assert!(
-            store.inline_calls() == r1
-                && !q.allows(s3_actions::PUT_OBJECT, "arn:aws:s3:::finance/f")?
-                && q.allows(s3_actions::GET_OBJECT, "arn:aws:s3:::finance/f")?
+            !q.allows(s3_actions::PUT_OBJECT, "arn:aws:s3:::finance/f")?,
+            "expected PUT denied under quarantine for pid={pid}"
+        );
+        assert!(
+            q.allows(s3_actions::GET_OBJECT, "arn:aws:s3:::finance/f")?,
+            "expected GET allowed under quarantine for pid={pid}"
         );
         auth.set_quarantine_block_reads(true);
         assert!(
@@ -696,8 +707,10 @@ async fn sigv4_intersection_cache_invalidation_quarantine_expiry_and_sts() -> Re
     );
     srv.shutdown().await?;
 
-    let r2 = store.inline_calls();
+    let r2 = auth.records.inline_calls();
     tokio::time::sleep(Duration::from_millis(2100)).await;
-    assert!(auth.signing_session(&eph.access_key).await?.is_none() && store.inline_calls() == r2);
+    assert!(
+        auth.signing_session(&eph.access_key).await?.is_none() && auth.records.inline_calls() == r2
+    );
     Ok(())
 }

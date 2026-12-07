@@ -9,24 +9,6 @@ use std::{fmt, str::FromStr};
 /// Reserved canonical name for the default trunk branch.
 pub const MAIN_BRANCH: &str = "main";
 
-/// State namespace registered on `gamja-agent` exposing the live `pool::BranchStore`.
-pub const BRANCH_STATE_NS: &str = "__gamja_branch";
-
-/// State key literals and prefixes used over [`BRANCH_STATE_NS`].
-pub const BRANCH_KEY_LIST: &str = "list";
-pub const BRANCH_KEY_LIST_PREFIX: &str = "list:";
-pub const BRANCH_KEY_GET_PREFIX: &str = "get/";
-pub const BRANCH_KEY_RESOLVE_AS_OF_PREFIX: &str = "resolve_as_of:";
-pub const BRANCH_KEY_CREATE_PREFIX: &str = "create:";
-pub const BRANCH_KEY_DIFF_PREFIX: &str = "diff:";
-pub const BRANCH_KEY_MERGE_PREFIX: &str = "merge:";
-pub const BRANCH_KEY_DELETE_PREFIX: &str = "delete:";
-pub const BRANCH_KEY_DELETE_ID_PREFIX: &str = "delete/";
-pub const BRANCH_KEY_BLOCK_VOLUMES_LIST: &str = "block/volumes/list";
-pub const BRANCH_KEY_BLOCK_VOLUME_GET_PREFIX: &str = "block/volumes/get/";
-pub const BRANCH_KEY_BLOCK_SNAPSHOT_CREATE_PREFIX: &str = "block/snapshot/create:";
-pub const BRANCH_KEY_BLOCK_SNAPSHOT_RESTORE_PREFIX: &str = "block/snapshot/restore:";
-
 /// Envelope sentinel prefix used to carry `(branch_name, as_of_ms)` across `ObjectService`.
 pub const BRANCH_ENVELOPE_PREFIX: &str = "\x1ebr\x1e";
 

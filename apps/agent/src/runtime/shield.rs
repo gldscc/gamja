@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
-//! Zero-ms write-path ransomware detector (`pool::shield::ShieldDetector`), principal
-//! quarantine enforcement, and `__gamja_shield` `StateStore` adapter for `gamja-agent`.
+//! Zero-ms write-path ransomware detector (`pool::shield::ShieldDetector`) and principal
+//! quarantine enforcement for `gamja-agent`.
 
 use super::shield_service::ShieldObjectService;
 use crate::catalog::Catalog;
@@ -24,9 +24,6 @@ use std::{
     },
 };
 use tokio::sync::broadcast;
-
-/// State namespace exposing security shield status, policy, events, and quarantine list over `:7000`.
-pub use contracts::security_shield::SHIELD_STATE_NS;
 
 const MAX_RECENT_SHIELD_EVENTS: usize = 256;
 pub(super) const DEFAULT_AGENT_PRINCIPAL: &str = "agent:data-plane";

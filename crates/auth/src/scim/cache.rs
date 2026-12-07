@@ -269,18 +269,29 @@ mod tests {
     use crate::{
         Config, ScimConfig,
         identity::{Identity, IdentityProvider},
-        scim::{SCIM_GROUPS, SCIM_TOKENS, SCIM_USERS, types::ScimGroupMember},
+        scim::types::ScimGroupMember,
         session::Principal,
-        test_support::MemState,
     };
-    use contracts::{StateMutation, StatePage, StateStore, StateValue};
+    use contracts::{
+        table::{
+            AbortTransactReq, AttributeValue, BatchGetReq, BatchGetResp, BatchWriteReq,
+            BatchWriteResp, CommitTransactReq, DeleteItemReq, DeleteItemResp,
+            EnsurePlatformTablesReply, EnsurePlatformTablesRequest, GetItemReq, GetItemResp,
+            KeyScalar, PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionRange,
+            PlatformTableClient, PlatformTableEnsurePort, PrepareTransactReq, PrepareTransactResp,
+            PutItemReq, PutItemResp, QueryReq, QueryResp, ScanReq, ScanResp, TableId,
+            TableMetricsSnapshot, TableName, TablePort, TableSchema, TransactWriteReq,
+            TransactWriteResp, UpdateItemReq, UpdateItemResp,
+        },
+        test_support::MemTable,
+    };
     use http::Method;
     use http_body_util::BodyExt;
     use std::sync::atomic::AtomicUsize;
 
     #[derive(Default)]
     struct CountingStore {
-        inner: MemState,
+        inner: MemTable,
         scim_list_calls: AtomicUsize,
         scim_load_calls: AtomicUsize,
     }
@@ -300,38 +311,87 @@ mod tests {
         }
     }
 
-    impl StateStore for CountingStore {
-        fn load(&self, key: &str) -> Result<Option<StateValue>> {
-            if key.starts_with(SCIM_USERS)
-                || key.starts_with(SCIM_GROUPS)
-                || key.starts_with(SCIM_TOKENS)
+    fn is_scim_pk(pk: &str) -> bool {
+        matches!(pk, "scim/user" | "scim/group" | "scim/token")
+    }
+
+    impl TablePort for CountingStore {
+        fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
+            self.inner.put_item(req)
+        }
+        fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
+            if let KeyScalar::String(pk) = &req.key.pk
+                && is_scim_pk(pk)
             {
                 self.scim_load_calls.fetch_add(1, Ordering::AcqRel);
             }
-            self.inner.load(key)
+            self.inner.get_item(req)
         }
-
-        fn save(&self, key: &str, bytes: &[u8]) -> Result<()> {
-            self.inner.save(key, bytes)
+        fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
+            self.inner.update_item(req)
         }
-
-        fn remove(&self, key: &str) -> Result<()> {
-            self.inner.remove(key)
+        fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
+            self.inner.delete_item(req)
         }
-
-        fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<StatePage> {
-            if prefix == SCIM_USERS || prefix == SCIM_GROUPS || prefix == SCIM_TOKENS {
+        fn query(&self, req: &QueryReq) -> Result<QueryResp> {
+            if let Some(AttributeValue::S(pk)) = req.key_condition.expr_attr_values.get(":pk")
+                && is_scim_pk(pk)
+            {
                 self.scim_list_calls.fetch_add(1, Ordering::AcqRel);
             }
-            self.inner.list(prefix, after, limit)
+            self.inner.query(req)
         }
-
-        fn apply(&self, changes: &[StateMutation]) -> Result<()> {
-            self.inner.apply(changes)
+        fn scan(&self, req: &ScanReq) -> Result<ScanResp> {
+            self.inner.scan(req)
+        }
+        fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
+            self.inner.batch_get(req)
+        }
+        fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
+            self.inner.batch_write(req)
+        }
+        fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
+            self.inner.transact_write(req)
+        }
+        fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
+            self.inner.prepare_transact_item(req)
+        }
+        fn commit_transact(&self, req: &CommitTransactReq) -> Result<()> {
+            self.inner.commit_transact(req)
+        }
+        fn abort_transact(&self, req: &AbortTransactReq) -> Result<()> {
+            self.inner.abort_transact(req)
+        }
+        fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
+            self.inner.table_metrics(table_id)
         }
     }
 
-    async fn build_authority(store: Arc<dyn StateStore>) -> Arc<Authority> {
+    impl PartitionDirectoryPort for CountingStore {
+        fn get_table_schema(&self, table_id: TableId) -> Result<TableSchema> {
+            self.inner.get_table_schema(table_id)
+        }
+        fn get_table_schema_by_name(&self, name: &TableName) -> Result<TableSchema> {
+            self.inner.get_table_schema_by_name(name)
+        }
+        fn get_directory(&self, table_id: TableId) -> Result<PartitionDirectorySnapshot> {
+            self.inner.get_directory(table_id)
+        }
+        fn route_key(&self, table_id: TableId, pk_bytes: &[u8]) -> Result<PartitionRange> {
+            self.inner.route_key(table_id, pk_bytes)
+        }
+    }
+
+    impl PlatformTableEnsurePort for CountingStore {
+        fn ensure_platform_tables(
+            &self,
+            req: &EnsurePlatformTablesRequest,
+        ) -> Result<EnsurePlatformTablesReply> {
+            self.inner.ensure_platform_tables(req)
+        }
+    }
+
+    async fn build_authority(store: PlatformTableClient) -> Arc<Authority> {
         let mut cfg = Config::new("https://auth.example.test").unwrap();
         cfg.network.allow_insecure_loopback = true;
         cfg.providers.bootstrap_admin_password =
@@ -383,8 +443,9 @@ mod tests {
     async fn fifty_enrichment_and_bearer_calls_issue_one_directory_load_and_invalidate_immediately()
     -> Result<()> {
         let store = Arc::new(CountingStore::default());
-        let console = build_authority(Arc::clone(&store) as Arc<dyn StateStore>).await;
-        let gateway = build_authority(Arc::clone(&store) as Arc<dyn StateStore>).await;
+        let client = PlatformTableClient::from_unified(Arc::clone(&store));
+        let console = build_authority(client.clone()).await;
+        let gateway = build_authority(client).await;
 
         let admin = console.create_session(Principal::LocalAdmin).await?;
         let token = console
@@ -567,7 +628,7 @@ mod tests {
     #[tokio::test]
     async fn single_flight_coalesces_concurrent_cold_cache_misses() -> Result<()> {
         let store = Arc::new(CountingStore::default());
-        let auth = build_authority(Arc::clone(&store) as Arc<dyn StateStore>).await;
+        let auth = build_authority(PlatformTableClient::from_unified(Arc::clone(&store))).await;
         let admin = auth.create_session(Principal::LocalAdmin).await?;
         let token = auth
             .issue_scim_token(&admin.cookie, &admin.csrf_token, "concurrent-test")

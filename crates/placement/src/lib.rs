@@ -10,7 +10,7 @@ mod scope;
 pub use hierarchy::{ClusterMap, HierarchicalTree, MAX_TREE_RETRIES};
 use model::{ChunkId, Error, Result};
 pub use policy::{MediaClass, PlacementPolicy, TierRole, default_primary_affinity};
-pub use publication::{PublishedOwner, publish_owner, read_publication};
+pub use publication::PublishedOwner;
 pub use rank::{MAX_WEIGHT, block_key, score};
 use serde::{Deserialize, Serialize};
 use std::{

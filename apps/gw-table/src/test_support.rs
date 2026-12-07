@@ -513,84 +513,14 @@ pub fn make_verifier(_auth_enabled: bool, _policy_json: Option<&str>) -> Arc<Sig
 }
 
 pub async fn make_auth_verifier(policy_json: Option<&str>) -> (Arc<SigV4Verifier>, String, String) {
-    #[derive(Default)]
-    struct TestState(Mutex<BTreeMap<String, Vec<u8>>>);
-    impl contracts::StateStore for TestState {
-        fn load(&self, key: &str) -> ModelResult<Option<contracts::StateValue>> {
-            Ok(self
-                .0
-                .lock()
-                .unwrap()
-                .get(key)
-                .cloned()
-                .map(bytes::Bytes::from))
-        }
-        fn save(&self, key: &str, value: &[u8]) -> ModelResult<()> {
-            self.0
-                .lock()
-                .unwrap()
-                .insert(key.to_owned(), value.to_vec());
-            Ok(())
-        }
-        fn remove(&self, key: &str) -> ModelResult<()> {
-            self.0.lock().unwrap().remove(key);
-            Ok(())
-        }
-        fn list(
-            &self,
-            prefix: &str,
-            after: Option<&str>,
-            limit: usize,
-        ) -> ModelResult<contracts::StatePage> {
-            let map = self.0.lock().unwrap();
-            let mut keys: Vec<String> = map
-                .keys()
-                .filter(|k| k.starts_with(prefix) && after.is_none_or(|a| k.as_str() > a))
-                .take(limit + 1)
-                .cloned()
-                .collect();
-            let more = keys.len() > limit;
-            keys.truncate(limit);
-            let next_cursor = more.then(|| keys.last().cloned()).flatten();
-            Ok(contracts::StatePage { keys, next_cursor })
-        }
-        fn apply(&self, changes: &[contracts::StateMutation]) -> ModelResult<()> {
-            let mut map = self.0.lock().unwrap();
-            for c in changes {
-                match &c.condition {
-                    contracts::StateCondition::Any => {}
-                    contracts::StateCondition::Missing if map.contains_key(&c.key) => {
-                        return Err(Error::Conflict("exists".into()));
-                    }
-                    contracts::StateCondition::Missing => {}
-                    contracts::StateCondition::Revision(rev)
-                        if map.get(&c.key).map(|v| model::ChunkId::from_bytes(v)) != Some(*rev) =>
-                    {
-                        return Err(Error::Conflict("revision".into()));
-                    }
-                    contracts::StateCondition::Revision(_) => {}
-                }
-            }
-            for c in changes {
-                match &c.value {
-                    Some(v) => _ = map.insert(c.key.clone(), v.clone()),
-                    None => _ = map.remove(&c.key),
-                }
-            }
-            Ok(())
-        }
-    }
-
-    let identity_state = Arc::new(TestState::default());
-    let authz_state = Arc::new(TestState::default());
-    let authz_resource_state = Arc::new(TestState::default());
+    let tables = contracts::table::PlatformTableClient::from_unified(Arc::new(
+        contracts::test_support::MemTable::new(),
+    ));
     let mut cfg = auth::Config::new("http://127.0.0.1:8080").unwrap();
     cfg.network.allow_insecure_loopback = true;
     cfg.providers.bootstrap_admin_password =
         Some(zeroize::Zeroizing::new("GwTable-Test-Admin-1234!".into()));
-    cfg.ports.authz_state = Some(authz_state);
-    cfg.ports.authz_resource_state = Some(authz_resource_state);
-    let authority = auth::Authority::new(identity_state, cfg).await.unwrap();
+    let authority = auth::Authority::new(tables, cfg).await.unwrap();
     let sess = authority
         .local_login(
             std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),

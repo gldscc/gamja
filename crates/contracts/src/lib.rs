@@ -19,6 +19,8 @@ pub mod auto_rag;
 pub mod block;
 #[cfg(feature = "object")]
 pub mod branch;
+#[cfg(all(feature = "object", feature = "block"))]
+pub mod branch_rpc;
 pub mod containers;
 #[cfg(feature = "control")]
 pub mod controller;
@@ -41,6 +43,8 @@ pub mod object_meta;
 pub mod ops;
 #[cfg(feature = "files")]
 pub mod projection;
+#[cfg(feature = "files")]
+pub mod projection_rpc;
 #[cfg(feature = "object")]
 pub mod puts;
 #[cfg(feature = "control")]
@@ -52,6 +56,7 @@ pub mod registry;
 pub mod replication;
 #[cfg(any(feature = "block", feature = "control"))]
 pub mod routing;
+pub mod rpc_wire;
 pub mod secret;
 pub mod serde_defaults;
 #[cfg(feature = "object")]
@@ -66,7 +71,6 @@ pub mod slab;
 #[cfg(feature = "sqs")]
 pub mod sqs;
 pub mod ssrf;
-pub mod state;
 #[cfg(feature = "table")]
 pub mod table;
 #[cfg(any(test, feature = "test-support"))]
@@ -80,19 +84,17 @@ pub mod validation;
 
 #[cfg(feature = "table")]
 pub use auto_rag::{
-    AUTO_RAG_DLQ_PREFIX, AUTO_RAG_STATE_NS, AutoRagDlqEntry, AutoRagEventKind, AutoRagObjectEvent,
-    AutoRagPolicy, AutoRagStats, AutoRagStatusReply, CreateAutoRagPolicyReq, DocChunkIndexRecord,
+    AUTO_RAG_DLQ_PREFIX, AutoRagDlqEntry, AutoRagEventKind, AutoRagObjectEvent, AutoRagPolicy,
+    AutoRagStats, AutoRagStatusReply, CreateAutoRagPolicyReq, DocChunkIndexRecord,
     EmbedEndpointConfig, MAX_AUTO_RAG_CHUNK_TOKENS, MAX_AUTO_RAG_OBJECT_BYTES,
     MIN_AUTO_RAG_CHUNK_TOKENS, validate_embed_url,
 };
 #[cfg(feature = "object")]
 pub use branch::{
-    AsOfPoint, BRANCH_STATE_NS, BranchDiffEntry, BranchDiffKind, BranchId, BranchPort, BranchRef,
-    BranchScope, BranchSelector, BranchStatus, CreateBranchReq, DeleteBranchReq, DiffBranchReq,
-    MAIN_BRANCH, MergeBranchReq, MergeConflict, MergeReport, MergeStrategy,
+    AsOfPoint, BranchDiffEntry, BranchDiffKind, BranchId, BranchPort, BranchRef, BranchScope,
+    BranchSelector, BranchStatus, CreateBranchReq, DeleteBranchReq, DiffBranchReq, MAIN_BRANCH,
+    MergeBranchReq, MergeConflict, MergeReport, MergeStrategy,
 };
-#[cfg(feature = "files")]
-pub use projection::PROJECTION_STATE_NS;
 #[cfg(feature = "control")]
 pub use quarantine::QuarantineSet;
 pub use secret::{REDACTED, SecretString};
@@ -106,7 +108,6 @@ pub use security_shield::{
 pub use shield::{
     ShieldDetector, is_precompressed_format, is_ransom_note_key, is_ransomware_extension,
 };
-pub use state::{StateCondition, StateMutation, StatePage, StateStore, StateValue};
 #[cfg(feature = "files")]
 pub use unified_view::{
     CreateProjectionReq, DeleteProjectionReq, MountProjectionSpec, ProjectedChunkSpan,

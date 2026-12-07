@@ -16,7 +16,7 @@ fn concurrent_multipart_publish_and_cross_repo_mounts_stay_on_bounded_blocking_p
         // Verify multi-part compose_objects and cross-repo clone_object mounts stay on Tokio's
         // bounded blocking thread pool without spawning raw OS threads.
         let hooked = HookObjects::new(p.tenant_protocol_objects("bounded-reg").unwrap());
-        let recs = p.protocol_records("bounded-reg-state").unwrap();
+        let recs = mem_tables();
         let srv = Running::with_stores(Arc::new(hooked), recs.clone(), |c| {
             c.storage_workers = 2;
             c.max_active_requests = 8;
@@ -68,7 +68,7 @@ fn concurrent_multipart_publish_and_cross_repo_mounts_stay_on_bounded_blocking_p
         }
 
         srv.stop().await;
-        assert_eq!(ctl(recs.as_ref()), (0, 0));
+        assert_eq!(ctl(&recs), (0, 0));
         assert_eq!(p.blob().stats().unwrap().pending_operations, 0);
     });
 }

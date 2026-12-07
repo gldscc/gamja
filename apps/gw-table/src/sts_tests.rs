@@ -16,18 +16,19 @@ use auth::{
     sigv4::{SigV4Credentials, sha256_hex, sign_v4 as auth_sign_v4},
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use bytes::Bytes;
 use contracts::{
-    StateCondition, StateMutation, StatePage, StateStore, StateValue,
     security_shield::QuarantinedPrincipal,
     table::{
-        CompactVectorsReq, CompactVectorsResp, DeleteItemReq, DeleteItemResp, DistanceMetric,
-        GetItemReq, GetItemResp, Item, PartitionId, PutItemReq, PutItemResp, QuantizationKind,
-        TableId, VectorIndexSpec, VectorQueryReq, VectorQueryResp, VectorSearchHit,
-        VectorSearchPort,
+        AttributeValue, CompactVectorsReq, CompactVectorsResp, DeleteItemReq, DeleteItemResp,
+        DistanceMetric, GetItemReq, GetItemResp, Item, KeyScalar, PartitionDirectoryPort,
+        PartitionId, PlatformTableClient, PlatformTableEnsurePort, PutItemReq, PutItemResp,
+        QuantizationKind, ReturnValues, TableId, TableKey, TablePort, VectorIndexSpec,
+        VectorQueryReq, VectorQueryResp, VectorSearchHit, VectorSearchPort,
+        platform_specs::shield_quarantine_spec,
     },
+    test_support::MemTable,
 };
-use model::{Error, Result};
+use model::Result;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -42,65 +43,6 @@ use tokio::{
     net::{TcpListener, TcpStream},
     sync::watch,
 };
-
-#[derive(Default)]
-struct MemState(Mutex<BTreeMap<String, Vec<u8>>>);
-impl StateStore for MemState {
-    fn load(&self, k: &str) -> Result<Option<StateValue>> {
-        Ok(self.0.lock().unwrap().get(k).cloned().map(Bytes::from))
-    }
-    fn save(&self, k: &str, v: &[u8]) -> Result<()> {
-        self.0.lock().unwrap().insert(k.into(), v.to_vec());
-        Ok(())
-    }
-    fn remove(&self, k: &str) -> Result<()> {
-        self.0.lock().unwrap().remove(k);
-        Ok(())
-    }
-    fn list(&self, pfx: &str, after: Option<&str>, lim: usize) -> Result<StatePage> {
-        let keys = self
-            .0
-            .lock()
-            .unwrap()
-            .keys()
-            .filter(|k| k.starts_with(pfx) && after.is_none_or(|a| k.as_str() > a))
-            .take(lim)
-            .cloned()
-            .collect();
-        Ok(StatePage {
-            keys,
-            next_cursor: None,
-        })
-    }
-    fn apply(&self, changes: &[StateMutation]) -> Result<()> {
-        let mut g = self.0.lock().unwrap();
-        for c in changes {
-            match &c.condition {
-                StateCondition::Missing if g.contains_key(&c.key) => {
-                    return Err(Error::Conflict("exists".into()));
-                }
-                StateCondition::Revision(r)
-                    if g.get(&c.key)
-                        .is_none_or(|v| model::ChunkId::from_bytes(v) != *r) =>
-                {
-                    return Err(Error::Conflict("rev".into()));
-                }
-                _ => {}
-            }
-        }
-        for c in changes {
-            match &c.value {
-                Some(v) => {
-                    g.insert(c.key.clone(), v.clone());
-                }
-                None => {
-                    g.remove(&c.key);
-                }
-            }
-        }
-        Ok(())
-    }
-}
 
 #[derive(Default)]
 struct MockPart(Mutex<BTreeMap<(TableId, Vec<u8>), Item>>);
@@ -455,18 +397,17 @@ async fn gw_table_k8s_irsa_sts_chaining_and_managed_service_account_e2e() -> Res
         "arn:aws:iam::123456789012:role/k8s-table-hop1",
         "arn:aws:iam::123456789012:role/k8s-table-hop2",
     );
+    let tables = PlatformTableClient::from_unified(Arc::new(MemTable::new()));
     let mut cfg = Config::new("http://127.0.0.1:8080")?;
     cfg.network.allow_insecure_loopback = true;
     cfg.providers.bootstrap_admin_password =
         Some(zeroize::Zeroizing::new("GwTable-Admin-Pass-1234!".into()));
-    cfg.ports.authz_state = Some(Arc::new(MemState::default()));
-    cfg.ports.authz_resource_state = Some(Arc::new(MemState::default()));
     cfg.providers.workload_oidc = vec![WorkloadOidcConfig::new(
         "k8s-table",
         &iss,
         vec!["gamja-sts".into()],
     )];
-    let auth = Authority::new(Arc::new(MemState::default()), cfg).await?;
+    let auth = Authority::new(tables, cfg).await?;
     let root = ActorAuthority::root();
     auth.authz_store().upsert_namespace(
         &root,
@@ -913,19 +854,16 @@ async fn gw_table_k8s_irsa_sts_chaining_and_managed_service_account_e2e() -> Res
 #[tokio::test]
 async fn table_gateway_syncs_quarantine_from_agent_and_rejects_requests() -> Result<()> {
     let token = "gamja-gw-table-quarantine-sync-32b";
-    let identity_state = Arc::new(MemState::default());
-    let authz_state = Arc::new(MemState::default());
-    let authz_resource_state = Arc::new(MemState::default());
-    let shield_state = Arc::new(MemState::default());
+    let mem_tables = Arc::new(MemTable::new());
+    let platform = PlatformTableClient::from_unified(Arc::clone(&mem_tables));
+    let quarantine_tid = platform.ensure_table(&shield_quarantine_spec())?;
 
-    // Pre-seed a managed Service Account in the shared `identity` StateStore.
+    // Pre-seed a managed Service Account in the shared `_gamja.auth.sessions` table.
     let mut seed_cfg = Config::new("http://127.0.0.1:8080")?;
     seed_cfg.network.allow_insecure_loopback = true;
     seed_cfg.providers.bootstrap_admin_password =
         Some(zeroize::Zeroizing::new("GwTable-Admin-Pass-1234!".into()));
-    seed_cfg.ports.authz_state = Some(authz_state.clone());
-    seed_cfg.ports.authz_resource_state = Some(authz_resource_state.clone());
-    let seed_auth = Authority::new(identity_state.clone(), seed_cfg).await?;
+    let seed_auth = Authority::new(platform, seed_cfg).await?;
     let seed_srv = Arc::clone(&seed_auth)
         .serve("127.0.0.1:0".parse().unwrap())
         .await?;
@@ -984,20 +922,12 @@ async fn table_gateway_syncs_quarantine_from_agent_and_rejects_requests() -> Res
     seed_srv.shutdown().await?;
     seed_auth.quiesce(Duration::from_secs(2)).await?;
 
-    // Start a mock Agent exposing `identity`, `authz`, `authz-resource`, and `__gamja_shield`.
-    let svcs = transport::MultiplexServices::default().with_state(
-        transport::StateServices::new()
-            .with_namespace("identity", identity_state)
-            .with_namespace(contracts::state::AUTHZ_STATE_NS, authz_state)
-            .with_namespace(
-                contracts::state::AUTHZ_RESOURCE_STATE_NS,
-                authz_resource_state,
-            )
-            .with_namespace(
-                contracts::security_shield::SHIELD_STATE_NS,
-                shield_state.clone(),
-            ),
-    );
+    // Start a mock Agent exposing `/v1/platform-table/{rpc,ensure}`.
+    let mut table_svc =
+        transport::TableServices::new(Arc::clone(&mem_tables) as Arc<dyn TablePort>);
+    table_svc.directory = Some(Arc::clone(&mem_tables) as Arc<dyn PartitionDirectoryPort>);
+    table_svc.platform_ensure = Some(Arc::clone(&mem_tables) as Arc<dyn PlatformTableEnsurePort>);
+    let svcs = transport::MultiplexServices::default().with_table(table_svc);
     let agent = transport::start_multiplex(transport::ServerConfig::loopback(0, token), svcs)?;
 
     let mut cfg = TableGatewayConfig {
@@ -1031,8 +961,8 @@ async fn table_gateway_syncs_quarantine_from_agent_and_rejects_requests() -> Res
     let (_, pre_body) = ddb(addr, "PutItem", &sa_creds, &put_body).await;
     assert_ne!(pre_body["__type"].as_str(), deny.as_deref());
 
-    // 2. Agent publishes principal in `__gamja_shield/quarantine_list` -> gw-table syncs & denies!
-    let q = vec![QuarantinedPrincipal {
+    // 2. Agent publishes principal in `_gamja.shield.quarantine` -> gw-table syncs & denies!
+    let q = QuarantinedPrincipal {
         target: contracts::security_shield::QuarantineTarget {
             principal_id: sa_creds.0.clone(),
             reason: "ransomware suspected".into(),
@@ -1041,8 +971,19 @@ async fn table_gateway_syncs_quarantine_from_agent_and_rejects_requests() -> Res
         incident_id: "inc-tbl-1".into(),
         quarantined_at_ms: now_secs() * 1000,
         quarantined_by: "controller".into(),
-    }];
-    shield_state.save("quarantine_list", &serde_json::to_vec(&q).unwrap())?;
+    };
+    mem_tables.put_item(&PutItemReq {
+        table_id: quarantine_tid,
+        item: BTreeMap::from([
+            ("principal_id".into(), AttributeValue::S(sa_creds.0.clone())),
+            (
+                "record".into(),
+                AttributeValue::B(serde_json::to_vec(&q).unwrap()),
+            ),
+        ]),
+        condition: None,
+        return_values: ReturnValues::None,
+    })?;
     gw.sync_quarantine_now()?;
     assert!(gw.authority().unwrap().is_quarantined(&sa_creds.0));
 
@@ -1050,8 +991,16 @@ async fn table_gateway_syncs_quarantine_from_agent_and_rejects_requests() -> Res
     assert_eq!(q_st, 400);
     assert_eq!(q_body["__type"].as_str(), deny.as_deref());
 
-    // 3. Clearing quarantine list on agent and re-syncing restores access immediately.
-    shield_state.save("quarantine_list", b"[]")?;
+    // 3. Clearing quarantine entry on agent and re-syncing restores access immediately.
+    mem_tables.delete_item(&DeleteItemReq {
+        table_id: quarantine_tid,
+        key: TableKey {
+            pk: KeyScalar::String(sa_creds.0.clone()),
+            sk: None,
+        },
+        condition: None,
+        return_values: ReturnValues::None,
+    })?;
     gw.sync_quarantine_now()?;
     assert!(!gw.authority().unwrap().is_quarantined(&sa_creds.0));
     let (_, post_body) = ddb(addr, "PutItem", &sa_creds, &put_body).await;

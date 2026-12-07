@@ -44,7 +44,7 @@ pub(super) fn try_compose(
     let mut sources = Vec::with_capacity(value.parts as usize);
     let mut versions_match = true;
     for idx in 0..value.parts {
-        let (part, _) = storage::load::<Part>(state, &part_key(&value.id, idx))?
+        let (part, _) = storage::load_upload_kv::<Part>(state, &part_key(&value.id, idx))?
             .ok_or_else(|| Error::new(500, "UNKNOWN", "upload part metadata missing"))?;
         let object = state.objects.head_object(state.config.dataset, &part.key)?;
         if object.size != part.bytes {

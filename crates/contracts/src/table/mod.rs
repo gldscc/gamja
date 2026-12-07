@@ -14,6 +14,8 @@ pub mod item;
 pub mod merge;
 mod number;
 mod partition;
+pub mod platform_client;
+pub mod platform_specs;
 pub mod ports;
 pub mod schema;
 pub mod telemetry;
@@ -29,8 +31,9 @@ pub const TABLE_KEY_PREFIX: &[u8] = b"\x82tbl/";
 mod tests;
 
 pub use branch_rpc::{
-    BRANCH_STAGING_PREFIX, BRANCH_TABLE_STATE_NS, BranchRpcError, BranchTableRpcReq,
-    BranchTableRpcResp,
+    BranchRpcError, BranchTableRpcReq, BranchTableRpcResp, PATH_BRANCH_TABLE_CALL,
+    decode_branch_table_rpc_req, decode_branch_table_rpc_resp, encode_branch_table_rpc_req,
+    encode_branch_table_rpc_resp,
 };
 pub use codec::{
     MAX_PLATFORM_WIRE_FRAME_BYTES, MAX_WIRE_FRAME_BYTES, TABLE_WIRE_MAGIC, TableRpcRequest,
@@ -79,6 +82,7 @@ pub use item::{
     validate_item, validate_item_with_limit,
 };
 pub use partition::{PartitionDirectorySnapshot, PartitionId, PartitionRange, ReplicaGroupId};
+pub use platform_client::PlatformTableClient;
 pub use ports::{
     PartitionDirectoryPort, PlatformTableEnsurePort, StreamConsumerPort, TablePort,
     VectorSearchPort,

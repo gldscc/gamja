@@ -1,5 +1,5 @@
 //! A persistent NFS handle is qualified by the mounted namespace, not the endpoint.
-use crate::support::{Client, MemoryFs, MemoryStateStore, op_write, open_existing, start_srv};
+use crate::support::{Client, MemoryFs, MemoryTableStore, op_write, open_existing, start_srv};
 use contracts::files::FileKind;
 use contracts::routing::ShardId;
 use nfs::{
@@ -105,10 +105,10 @@ fn routed_owners_isolate_handles_pagination_batches_and_tcp_dispatch_across_rest
             2
         );
     }
-    let store = Arc::new(MemoryStateStore::default());
+    let store = Arc::new(MemoryTableStore::default());
     let srv = start_srv(
         Arc::new(mounted(1, east.clone(), west.clone(), false)),
-        Config::with_state_store(store.clone()),
+        Config::with_tables(store.client()),
     );
     let mut c = Client::connect(srv.local_addr());
     let (cid, root) = (c.identity(b"routed-client"), c.root());
@@ -136,7 +136,7 @@ fn routed_owners_isolate_handles_pagination_batches_and_tcp_dispatch_across_rest
 
     let srv = start_srv(
         Arc::new(mounted(2, east, west, false)),
-        Config::with_state_store(store),
+        Config::with_tables(store.client()),
     );
     let mut c = Client::connect(srv.local_addr());
     for fh in handles {

@@ -1,9 +1,11 @@
 use super::*;
+use model::ChunkId;
+
 pub(crate) fn cleanup_intent(
     state: &State,
     intent_key: &str,
     intent: &Intent,
-    raw: &[u8],
+    intent_rev: ChunkId,
 ) -> Result<()> {
     match state
         .objects
@@ -12,79 +14,57 @@ pub(crate) fn cleanup_intent(
         Ok(()) | Err(model::Error::NotFound) => {}
         Err(error) => return Err(error.into()),
     }
-    match state
-        .records
-        .apply(&[change(intent_key.into(), Some(raw), None)])
-    {
+    match storage::delete_intent(state, intent_key, intent_rev) {
         Ok(()) => state.release_spool_quota(intent.bytes),
-        Err(model::Error::Conflict(_)) => {
-            if state.records.load(intent_key)?.is_none() {
+        Err(error) => {
+            if storage::load_upload_kv::<Intent>(state, intent_key)?.is_none() {
                 return Ok(());
             }
-            Err(Error::busy())
-        }
-        Err(error @ model::Error::OutcomeUnknown(_)) => {
-            if state.records.load(intent_key)?.is_none() {
-                return Ok(());
+            if matches!(error.status, 409) {
+                return Err(Error::busy());
             }
-            Err(error.into())
+            Err(error)
         }
-        Err(error) => Err(error.into()),
     }
 }
 
-pub(super) fn terminal(state: &State, value: &Upload, raw: &[u8]) -> Result<()> {
+pub(super) fn terminal(state: &State, value: &Upload, mut rev: ChunkId) -> Result<()> {
     let _counter = state.lock_counter();
     for _ in 0..8 {
-        let (mut counters, counter) = storage::counters(state)?;
-        counters.uploads = counters
-            .uploads
-            .checked_sub(1)
-            .ok_or_else(|| Error::new(500, "UNKNOWN", "upload count underflow"))?;
-        match state.records.apply(&[
-            change(key(&value.id), Some(raw), Some(encoded(value)?)),
-            change("control".into(), Some(&counter), Some(encoded(&counters)?)),
-            storage::mark_repo(&value.repo),
-            storage::any(
-                format!("gc/{}", value.id),
-                (value.cleanup < value.parts).then(|| vec![1]),
-            ),
-        ]) {
-            Ok(()) => {
-                return Ok(());
-            }
-            Err(model::Error::Conflict(_)) => {
-                if storage::load::<Upload>(state, &key(&value.id))?
-                    .is_some_and(|(stored, _)| stored.phase == value.phase)
+        match storage::terminal_upload_tx(state, &key(&value.id), rev, value) {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                if let Some((stored, fresh_rev)) =
+                    storage::load_upload_kv::<Upload>(state, &key(&value.id))?
                 {
-                    return Ok(());
+                    if stored.phase == value.phase {
+                        return Ok(());
+                    }
+                    if matches!(error.status, 409) {
+                        rev = fresh_rev;
+                        continue;
+                    }
                 }
+                return Err(error);
             }
-            Err(error @ model::Error::OutcomeUnknown(_)) => {
-                if storage::load::<Upload>(state, &key(&value.id))?
-                    .is_some_and(|(stored, _)| stored.phase == value.phase)
-                {
-                    return Ok(());
-                }
-                return Err(error.into());
-            }
-            Err(error) => return Err(error.into()),
         }
     }
     Err(Error::busy())
 }
+
 pub(crate) fn cancel(state: &Arc<State>, repo: &str, id: &str, owner: &str) -> Result<()> {
-    let (mut value, raw) = get(state, repo, id, owner)?;
+    let (mut value, rev) = get(state, repo, id, owner)?;
     if value.phase == "complete" {
         return Err(Error::unknown());
     }
     if value.phase != "canceled" {
         value.phase = "canceled".into();
-        terminal(state, &value, &raw)?;
+        terminal(state, &value, rev)?;
     }
     let _ = cleanup_parts(state, &mut value, 32);
     Ok(())
 }
+
 pub(super) fn cleanup_parts(state: &State, value: &mut Upload, limit: u32) -> Result<()> {
     if !matches!(value.phase.as_str(), "complete" | "canceled") {
         return Err(Error::new(
@@ -99,8 +79,8 @@ pub(super) fn cleanup_parts(state: &State, value: &mut Upload, limit: u32) -> Re
             continue;
         }
         let pkey = part_key(&value.id, index);
-        let Some((part, part_raw)) = storage::load::<Part>(state, &pkey)? else {
-            if let Some((stored, _)) = storage::load::<Upload>(state, &key(&value.id))?
+        let Some((part, part_rev)) = storage::load_upload_kv::<Part>(state, &pkey)? else {
+            if let Some((stored, _)) = storage::load_upload_kv::<Upload>(state, &key(&value.id))?
                 && stored.cleanup > index
             {
                 *value = stored;
@@ -115,53 +95,52 @@ pub(super) fn cleanup_parts(state: &State, value: &mut Upload, limit: u32) -> Re
             Ok(()) | Err(model::Error::NotFound) => {}
             Err(error) => return Err(error.into()),
         }
-        let old = encoded(value)?;
-        let mut next = value.clone();
+        let mut cur = value.clone();
+        let mut cur_rev = storage::load_upload_kv::<Upload>(state, &key(&value.id))?
+            .map(|(_, r)| r)
+            .unwrap_or_else(|| ChunkId::from_bytes(&encoded(&cur).unwrap_or_default()));
+        let mut next = cur.clone();
         next.cleanup = index + 1;
         let mut done = false;
         let mut released_here = false;
         for _ in 0..8 {
             let last = next.cleanup == next.parts;
-            let changes = [
-                change(key(&value.id), Some(&old), Some(encoded(&next)?)),
-                change(pkey.clone(), Some(&part_raw), None),
-                storage::any(
-                    if last {
-                        format!("gc/{}", value.id)
-                    } else {
-                        String::new()
-                    },
-                    None,
-                ),
-            ];
-            match state.records.apply(&changes[..if last { 3 } else { 2 }]) {
+            match storage::cleanup_part_tx(
+                state,
+                &key(&value.id),
+                cur_rev,
+                &next,
+                &pkey,
+                part_rev,
+                last,
+            ) {
                 Ok(()) => {
                     done = true;
                     released_here = true;
                     break;
                 }
-                Err(model::Error::Conflict(_)) => {
-                    if let Some((stored, _)) = storage::load::<Upload>(state, &key(&value.id))?
-                        && stored.cleanup >= next.cleanup
+                Err(error) => {
+                    if let Some((stored, fresh_rev)) =
+                        storage::load_upload_kv::<Upload>(state, &key(&value.id))?
                     {
-                        next = stored;
-                        done = true;
-                        break;
+                        if stored.cleanup >= next.cleanup {
+                            next = stored;
+                            done = true;
+                            if !matches!(error.status, 409) {
+                                released_here = true;
+                            }
+                            break;
+                        }
+                        if matches!(error.status, 409) {
+                            cur = stored;
+                            cur_rev = fresh_rev;
+                            next = cur.clone();
+                            next.cleanup = index + 1;
+                            continue;
+                        }
                     }
-                    continue;
+                    return Err(error);
                 }
-                Err(error @ model::Error::OutcomeUnknown(_)) => {
-                    if let Some((stored, _)) = storage::load::<Upload>(state, &key(&value.id))?
-                        && stored.cleanup >= next.cleanup
-                    {
-                        next = stored;
-                        done = true;
-                        released_here = true;
-                        break;
-                    }
-                    return Err(error.into());
-                }
-                Err(error) => return Err(error.into()),
             }
         }
         if !done {
@@ -172,43 +151,40 @@ pub(super) fn cleanup_parts(state: &State, value: &mut Upload, limit: u32) -> Re
         }
         *value = next;
     }
-    // Old complete records can retain a marker from before the combined cleanup CAS.
     if complete_at_entry {
-        let key = format!("gc/{}", value.id);
-        if state.records.load(&key)?.is_some() {
-            state.records.remove(&key)?;
-        }
+        let gc_key = format!("gc/{}", value.id);
+        let _ = storage::clear_gc_marker(state, &gc_key);
     }
     Ok(())
 }
+
 pub(crate) fn cleanup(state: &Arc<State>, limit: usize) -> Result<()> {
-    for entry in state.records.list("intent/", None, limit)?.keys {
+    for entry in storage::list_uploads_prefix(state, "intent/", limit)? {
         let expiry = entry
             .split('/')
             .nth(1)
             .and_then(|value| value.parse::<u64>().ok())
             .ok_or_else(|| Error::new(500, "UNKNOWN", "invalid intent expiry"))?;
         if expiry > storage::now() {
-            break;
+            continue;
         }
-        if let Some((intent, raw)) = storage::load::<Intent>(state, &entry)? {
+        if let Some((intent, rev)) = storage::load_upload_kv::<Intent>(state, &entry)? {
             let _guard = state.lock_upload(&intent.id);
-            cleanup_intent(state, &entry, &intent, &raw)?;
+            cleanup_intent(state, &entry, &intent, rev)?;
         }
     }
 
-    for entry in state.records.list("gc/", None, limit)?.keys {
+    for entry in storage::list_uploads_prefix(state, "gc/", limit)? {
         let id = entry.strip_prefix("gc/").ok_or_else(Error::unknown)?;
         let _guard = state.lock_upload(id);
-        if let Some((mut value, _)) = storage::load::<Upload>(state, &key(id))? {
+        if let Some((mut value, _)) = storage::load_upload_kv::<Upload>(state, &key(id))? {
             cleanup_parts(state, &mut value, 32)?;
         } else {
-            state.records.remove(&entry)?;
+            storage::clear_gc_marker(state, &entry)?;
         }
     }
     state.flush_spool_lease()?;
-    let page = state.records.list("expiry/", None, limit)?;
-    for entry in page.keys {
+    for entry in storage::list_uploads_prefix(state, "expiry/", limit)? {
         let Some((_, tail)) = entry.split_once('/') else {
             continue;
         };
@@ -219,22 +195,20 @@ pub(crate) fn cleanup(state: &Arc<State>, limit: usize) -> Result<()> {
             .parse::<u64>()
             .map_err(|_| Error::new(500, "UNKNOWN", "invalid upload expiry index"))?;
         if expiry > storage::now() {
-            break;
+            continue;
         }
         let _guard = state.lock_upload(id);
-        let Some((mut value, raw)) = storage::load::<Upload>(state, &key(id))? else {
-            state.records.remove(&entry)?;
+        let Some((mut value, rev)) = storage::load_upload_kv::<Upload>(state, &key(id))? else {
+            storage::clear_gc_marker(state, &entry)?;
             continue;
         };
         if matches!(value.phase.as_str(), "active" | "finalizing") {
             value.phase = "canceled".into();
-            terminal(state, &value, &raw)?;
+            terminal(state, &value, rev)?;
         }
         cleanup_parts(state, &mut value, 32)?;
         if value.cleanup == value.parts {
-            state
-                .records
-                .apply(&[storage::any(key(id), None), storage::any(entry, None)])?;
+            storage::remove_upload_expired(state, &key(id), &entry)?;
         }
     }
     state.flush_spool_lease()?;

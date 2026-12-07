@@ -2,7 +2,7 @@
 
 use super::planes::{
     BlockServices, CatalogServices, ControlPlaneServices, DataPlaneServices, FilesServices,
-    ObjectServices, ReplicationPlaneServices, StateServices,
+    ObjectServices, ReplicationPlaneServices,
 };
 use crate::server::{
     BlockAdminPeer, ControllerHandler, ExtensionRoute, MultiplexRouter, RpcServiceExtension,
@@ -51,11 +51,6 @@ impl MultiplexServices {
 
     pub fn with_objects(mut self, objects: ObjectServices) -> Self {
         self.data.objects = Some(objects);
-        self
-    }
-
-    pub fn with_state(mut self, state: StateServices) -> Self {
-        self.data.state = Some(state);
         self
     }
 
@@ -174,11 +169,6 @@ impl MultiplexServicesBuilder {
         self
     }
 
-    pub fn with_state(mut self, state: StateServices) -> Self {
-        self.services = self.services.with_state(state);
-        self
-    }
-
     pub fn with_files(mut self, files: FilesServices) -> Self {
         self.services = self.services.with_files(files);
         self
@@ -282,7 +272,6 @@ mod tests {
 
         let data = DataPlaneServices::default()
             .with_objects(ObjectServices::scoped())
-            .with_state(StateServices::new())
             .with_files(FilesServices::new());
         assert!(!data.is_empty());
         assert!(data.wants_keep_alive());
@@ -300,7 +289,6 @@ mod tests {
         assert!(!built.is_empty());
         assert!(built.replication.is_empty());
         assert!(built.data.objects.is_some());
-        assert!(built.data.state.is_some());
         assert!(built.data.files.is_some());
         assert!(built.control.controller_api.is_some());
         assert!(built.wants_keep_alive());

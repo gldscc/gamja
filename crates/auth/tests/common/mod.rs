@@ -8,7 +8,7 @@
     clippy::type_complexity
 )]
 use auth::{
-    Authority, Config, OidcConfig, SamlConfig,
+    Authority, Config, OidcConfig, PlatformTableClient, SamlConfig,
     authz::{ActorAuthority, UpsertNamespaceInput, UpsertRoleInput},
     oidc::JwtAlgorithm,
 };
@@ -17,13 +17,13 @@ use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
 use bytes::Bytes;
-use contracts::{StateCondition, StateMutation, StatePage, StateStore};
+use contracts::test_support::MemTable;
 use ed25519_dalek::{SigningKey, pkcs8::EncodePrivateKey};
 use http_body_util::{BodyExt, Full};
 use hyper::{Request, Response, body::Incoming, service::service_fn};
 use hyper_util::rt::TokioIo;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
-use model::{ChunkId, Error, Result};
+use model::{Error, Result};
 use parking_lot::Mutex;
 use ring::{
     rand::SystemRandom,
@@ -44,61 +44,8 @@ use std::{
     time::Duration,
 };
 
-#[derive(Default)]
-pub struct Memory(pub Mutex<BTreeMap<String, Vec<u8>>>);
-impl StateStore for Memory {
-    fn load(&self, k: &str) -> Result<Option<contracts::StateValue>> {
-        Ok(self.0.lock().get(k).cloned().map(Into::into))
-    }
-    fn save(&self, k: &str, v: &[u8]) -> Result<()> {
-        self.0.lock().insert(k.into(), v.into());
-        Ok(())
-    }
-    fn remove(&self, k: &str) -> Result<()> {
-        self.0.lock().remove(k);
-        Ok(())
-    }
-    fn list(&self, pfx: &str, after: Option<&str>, lim: usize) -> Result<StatePage> {
-        let g = self.0.lock();
-        let mut keys: Vec<_> = g
-            .keys()
-            .filter(|k| k.starts_with(pfx) && after.is_none_or(|a| k.as_str() > a))
-            .take(lim + 1)
-            .cloned()
-            .collect();
-        let next_cursor = (keys.len() > lim)
-            .then(|| {
-                keys.pop();
-                keys.last().cloned()
-            })
-            .flatten();
-        Ok(StatePage { keys, next_cursor })
-    }
-    fn apply(&self, changes: &[StateMutation]) -> Result<()> {
-        let mut g = self.0.lock();
-        for c in changes {
-            let cur = g.get(&c.key);
-            let ok = match c.condition {
-                StateCondition::Any => true,
-                StateCondition::Missing => cur.is_none(),
-                StateCondition::Revision(r) => cur.is_some_and(|v| ChunkId::from_bytes(v) == r),
-            };
-            if !ok {
-                return Err(Error::Conflict("CAS".into()));
-            }
-        }
-        for c in changes {
-            match &c.value {
-                Some(v) => {
-                    g.insert(c.key.clone(), v.clone());
-                }
-                None => {
-                    g.remove(&c.key);
-                }
-            }
-        }
-        Ok(())
-    }
+pub fn mem_tables() -> PlatformTableClient {
+    PlatformTableClient::from_unified(Arc::new(MemTable::new()))
 }
 
 pub struct NullConsole;

@@ -2,24 +2,20 @@
 //! Admin & tenant-scoped Auto-RAG policy catalog, stats, and DLQ service for `gamja-console`.
 //!
 //! Forwards all Auto-RAG operations directly to `gamja-agent`'s live `AutoRagRuntime`
-//! over [`contracts::auto_rag::AUTO_RAG_STATE_NS`] (`__gamja_auto_rag`), or fails closed
-//! via [`UnavailableAutoRagBackend`] when no agent state store is configured.
+//! over typed binary `:7000` `/v1/autorag/*` RPCs, or fails closed
+//! via [`UnavailableAutoRagBackend`] when no agent client is configured.
 //! All read/status replies ALWAYS return `.masked()` policies so `api_key` never leaks.
 
 use crate::shared::{controller_unavailable, now_ms};
-use contracts::{
-    StateStore,
-    auto_rag::{
-        AUTO_RAG_KEY_LIST_DLQ, AUTO_RAG_KEY_LIST_DLQ_PREFIX, AUTO_RAG_KEY_LIST_POLICIES,
-        AUTO_RAG_KEY_POLICY_PREFIX, AUTO_RAG_KEY_REPLAY_DLQ_PREFIX, AUTO_RAG_KEY_STATUS_PREFIX,
-        AutoRagDlqEntry, AutoRagPolicy, AutoRagStatusReply, CreateAutoRagPolicyReq,
-        validate_policy_id,
-    },
+use contracts::auto_rag::{
+    AutoRagDlqEntry, AutoRagPolicy, AutoRagStatusReply, CreateAutoRagPolicyReq,
+    rpc::{AutoRagRpcReq, AutoRagRpcResp},
+    validate_policy_id,
 };
 use model::{Error, Result};
 use serde::Serialize;
-use std::{collections::BTreeSet, sync::Arc};
-use transport::PooledStateClient;
+use std::sync::Arc;
+use transport::{AutoRagClient, unexpected_rpc_reply};
 
 const MAX_AUTORAG_POLICIES: usize = 1024;
 const DEFAULT_REPLAY_LIMIT: usize = 64;
@@ -51,73 +47,72 @@ pub(crate) trait AutoRagBackend: Send + Sync {
     fn replay_dlq(&self, policy_id: &str, entry_id: Option<&str>) -> Result<AutoRagReplayReply>;
 }
 
-/// Durable `StateStore`-backed client forwarding to `gamja-agent`'s `__gamja_auto_rag`.
-pub(crate) struct StateStoreAutoRagBackend {
-    state: Arc<dyn StateStore>,
+/// Typed `:7000` `/v1/autorag/*` RPC backend forwarding to `gamja-agent`.
+pub(crate) struct RpcAutoRagBackend {
+    client: AutoRagClient,
 }
 
-impl StateStoreAutoRagBackend {
-    pub(crate) fn new(state: Arc<dyn StateStore>) -> Self {
-        Self { state }
-    }
-
-    fn load_json_vec<T: serde::de::DeserializeOwned>(
-        &self,
-        key: &str,
-        label: &str,
-    ) -> Result<Vec<T>> {
-        let raw = self.state.load(key)?.ok_or_else(|| {
-            Error::backend_message(format!("empty response from __gamja_auto_rag {label}"))
-        })?;
-        serde_json::from_slice(&raw)
-            .map_err(|_| Error::Corruption(format!("invalid __gamja_auto_rag {label} JSON").into()))
+impl RpcAutoRagBackend {
+    pub(crate) fn new(client: AutoRagClient) -> Self {
+        Self { client }
     }
 }
 
-impl AutoRagBackend for StateStoreAutoRagBackend {
+impl AutoRagBackend for RpcAutoRagBackend {
     fn list_policies(&self) -> Result<Vec<AutoRagPolicy>> {
-        let policies: Vec<AutoRagPolicy> =
-            self.load_json_vec(AUTO_RAG_KEY_LIST_POLICIES, "list_policies")?;
-        Ok(policies.into_iter().map(|p| p.masked()).collect())
+        match self.client.call(&AutoRagRpcReq::ListPolicies)? {
+            AutoRagRpcResp::Policies(policies) => {
+                Ok(policies.into_iter().map(|p| p.masked()).collect())
+            }
+            _ => Err(unexpected_rpc_reply("AutoRagRpcResp::Policies")),
+        }
     }
 
     fn get_status(&self, policy_id: &str) -> Result<AutoRagStatusReply> {
         validate_policy_id(policy_id)?;
-        let key = format!("{AUTO_RAG_KEY_STATUS_PREFIX}{policy_id}");
-        let Some(raw) = self.state.load(&key)? else {
-            return Err(Error::NotFound);
-        };
-        let mut status: AutoRagStatusReply = serde_json::from_slice(&raw)
-            .map_err(|_| Error::Corruption("invalid __gamja_auto_rag status JSON".into()))?;
-        status.policy = status.policy.masked();
-        Ok(status)
+        match self.client.call(&AutoRagRpcReq::GetStatus {
+            policy_id: policy_id.to_owned(),
+        })? {
+            AutoRagRpcResp::Status(Some(mut status)) => {
+                status.policy = status.policy.masked();
+                Ok(*status)
+            }
+            AutoRagRpcResp::Status(None) => Err(Error::NotFound),
+            _ => Err(unexpected_rpc_reply("AutoRagRpcResp::Status")),
+        }
     }
 
     fn list_dlq(&self, policy_id: Option<&str>) -> Result<Vec<AutoRagDlqEntry>> {
-        let key = match policy_id {
-            Some(pid) => {
-                validate_policy_id(pid)?;
-                format!("{AUTO_RAG_KEY_LIST_DLQ_PREFIX}{pid}")
-            }
-            None => AUTO_RAG_KEY_LIST_DLQ.to_owned(),
-        };
-        self.load_json_vec(&key, "list_dlq")
+        if let Some(pid) = policy_id {
+            validate_policy_id(pid)?;
+        }
+        match self.client.call(&AutoRagRpcReq::ListDlq {
+            policy_id: policy_id.map(str::to_owned),
+        })? {
+            AutoRagRpcResp::Dlq(entries) => Ok(entries),
+            _ => Err(unexpected_rpc_reply("AutoRagRpcResp::Dlq")),
+        }
     }
 
     fn upsert_policy(&self, policy: &AutoRagPolicy) -> Result<AutoRagStatusReply> {
         policy.validate()?;
-        let encoded = serde_json::to_vec(policy).map_err(Error::backend)?;
-        self.state.save(
-            &format!("{AUTO_RAG_KEY_POLICY_PREFIX}{}", policy.policy_id),
-            &encoded,
-        )?;
-        self.get_status(&policy.policy_id)
+        match self
+            .client
+            .call(&AutoRagRpcReq::UpsertPolicy(policy.clone()))?
+        {
+            AutoRagRpcResp::Unit => self.get_status(&policy.policy_id),
+            _ => Err(unexpected_rpc_reply("AutoRagRpcResp::Unit")),
+        }
     }
 
     fn delete_policy(&self, policy_id: &str) -> Result<()> {
         validate_policy_id(policy_id)?;
-        self.state
-            .remove(&format!("{AUTO_RAG_KEY_POLICY_PREFIX}{policy_id}"))
+        match self.client.call(&AutoRagRpcReq::DeletePolicy {
+            policy_id: policy_id.to_owned(),
+        })? {
+            AutoRagRpcResp::Unit => Ok(()),
+            _ => Err(unexpected_rpc_reply("AutoRagRpcResp::Unit")),
+        }
     }
 
     fn replay_dlq(&self, policy_id: &str, entry_id: Option<&str>) -> Result<AutoRagReplayReply> {
@@ -131,51 +126,27 @@ impl AutoRagBackend for StateStoreAutoRagBackend {
         {
             return Err(Error::NotFound);
         }
-        let target_ids: Vec<String> = before
-            .dlq_entries
-            .iter()
-            .filter(|e| entry_id.is_none_or(|eid| e.entry_id == eid))
-            .take(DEFAULT_REPLAY_LIMIT)
-            .map(|e| e.entry_id.clone())
-            .collect();
-
-        let payload = serde_json::to_vec(&serde_json::json!({
-            "entry_id": entry_id,
-            "limit": DEFAULT_REPLAY_LIMIT,
-        }))
-        .map_err(Error::backend)?;
-        self.state.save(
-            &format!("{AUTO_RAG_KEY_REPLAY_DLQ_PREFIX}{policy_id}"),
-            &payload,
-        )?;
-
-        let after = self.get_status(policy_id)?;
-        let remaining: BTreeSet<&str> = after
-            .dlq_entries
-            .iter()
-            .map(|e| e.entry_id.as_str())
-            .collect();
-        let replayed_ids: Vec<String> = target_ids
-            .iter()
-            .filter(|id| !remaining.contains(id.as_str()))
-            .cloned()
-            .collect();
-        let attempted = target_ids.len();
-        let recovered = replayed_ids.len();
-        let still_failing = attempted.saturating_sub(recovered);
-
+        let report = match self.client.call(&AutoRagRpcReq::ReplayDlq {
+            policy_id: Some(policy_id.to_owned()),
+            entry_id: entry_id.map(str::to_owned),
+            limit: DEFAULT_REPLAY_LIMIT,
+        })? {
+            AutoRagRpcResp::ReplayReport(report) => report,
+            _ => return Err(unexpected_rpc_reply("AutoRagRpcResp::ReplayReport")),
+        };
+        let status = self.get_status(policy_id)?;
         Ok(AutoRagReplayReply {
             policy_id: policy_id.to_owned(),
-            attempted,
-            recovered,
-            still_failing,
-            replayed_ids,
-            status: after,
+            attempted: report.attempted,
+            recovered: report.recovered,
+            still_failing: report.still_failing,
+            replayed_ids: report.replayed_ids,
+            status,
         })
     }
 }
 
-/// Fail-closed Auto-RAG backend used when no durable `StateStore` is configured.
+/// Fail-closed Auto-RAG backend used when no agent RPC client is configured.
 #[derive(Default)]
 pub(crate) struct UnavailableAutoRagBackend;
 
@@ -335,13 +306,9 @@ pub struct AutoRagCatalogService {
 }
 
 impl AutoRagCatalogService {
-    pub fn new(state: Option<PooledStateClient>) -> Self {
-        Self::with_store(state.map(|s| Arc::new(s) as Arc<dyn StateStore>))
-    }
-
-    pub fn with_store(state: Option<Arc<dyn StateStore>>) -> Self {
-        let backend: Arc<dyn AutoRagBackend> = match state {
-            Some(store) => Arc::new(StateStoreAutoRagBackend::new(store)),
+    pub fn new(client: Option<AutoRagClient>) -> Self {
+        let backend: Arc<dyn AutoRagBackend> = match client {
+            Some(c) => Arc::new(RpcAutoRagBackend::new(c)),
             None => Arc::new(UnavailableAutoRagBackend),
         };
         Self::with_backend(backend)
@@ -425,85 +392,19 @@ impl AutoRagCatalogService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shared::{error_mapper::ConsoleErrorMapper, tests::TestStateStore};
-    use contracts::{StateMutation, StatePage, StateValue, state::RecordVisit};
+    use crate::shared::error_mapper::ConsoleErrorMapper;
     use http::StatusCode;
-
-    struct RpcMockAutoRagState {
-        inner: InMemoryAutoRagBackend,
-    }
-
-    impl StateStore for RpcMockAutoRagState {
-        fn load(&self, key: &str) -> Result<Option<StateValue>> {
-            fn enc<T: Serialize>(v: &T) -> Result<Option<StateValue>> {
-                Ok(Some(StateValue::from(
-                    serde_json::to_vec(v).map_err(Error::backend)?,
-                )))
-            }
-            if key == AUTO_RAG_KEY_LIST_POLICIES {
-                return enc(&self.inner.list_policies()?);
-            }
-            if let Some(pid) = key.strip_prefix(AUTO_RAG_KEY_STATUS_PREFIX) {
-                return match self.inner.get_status(pid) {
-                    Ok(s) => enc(&s),
-                    Err(Error::NotFound) => Ok(None),
-                    Err(e) => Err(e),
-                };
-            }
-            if key == AUTO_RAG_KEY_LIST_DLQ {
-                return enc(&self.inner.list_dlq(None)?);
-            }
-            if let Some(pid) = key.strip_prefix(AUTO_RAG_KEY_LIST_DLQ_PREFIX) {
-                return enc(&self.inner.list_dlq(Some(pid))?);
-            }
-            Ok(None)
-        }
-
-        fn read_inline(&self, _visit: &mut RecordVisit<'_>) -> Result<()> {
-            Ok(())
-        }
-
-        fn save(&self, key: &str, bytes: &[u8]) -> Result<()> {
-            if let Some(pid) = key.strip_prefix(AUTO_RAG_KEY_POLICY_PREFIX) {
-                let pol: AutoRagPolicy = serde_json::from_slice(bytes).map_err(Error::backend)?;
-                assert_eq!(pol.policy_id, pid);
-                let _ = self.inner.upsert_policy(&pol)?;
-                return Ok(());
-            }
-            if let Some(pid) = key.strip_prefix(AUTO_RAG_KEY_REPLAY_DLQ_PREFIX) {
-                let body: serde_json::Value =
-                    serde_json::from_slice(bytes).map_err(Error::backend)?;
-                let eid = body.get("entry_id").and_then(|v| v.as_str());
-                let _ = self.inner.replay_dlq(pid, eid)?;
-                return Ok(());
-            }
-            Err(Error::InvalidArgument(
-                "unsupported mock autorag key".into(),
-            ))
-        }
-
-        fn remove(&self, key: &str) -> Result<()> {
-            let pid = key
-                .strip_prefix(AUTO_RAG_KEY_POLICY_PREFIX)
-                .ok_or(Error::InvalidArgument("bad remove key".into()))?;
-            self.inner.delete_policy(pid)
-        }
-
-        fn list(&self, _prefix: &str, _after: Option<&str>, _limit: usize) -> Result<StatePage> {
-            Ok(StatePage {
-                keys: Vec::new(),
-                next_cursor: None,
-            })
-        }
-
-        fn apply(&self, _changes: &[StateMutation]) -> Result<()> {
-            Err(Error::InvalidArgument("apply unsupported".into()))
-        }
-    }
+    use std::net::{Ipv4Addr, SocketAddr};
+    use transport::{AgentEndpoint, AgentPool, AgentPoolConfig};
 
     #[test]
-    fn autorag_catalog_forwards_over_state_store_masks_secrets_and_fails_closed() -> Result<()> {
-        let failing = AutoRagCatalogService::with_store(Some(Arc::new(TestStateStore::failing())));
+    fn autorag_catalog_masks_secrets_and_fails_closed() -> Result<()> {
+        let dead = SocketAddr::from((Ipv4Addr::LOCALHOST, 1));
+        let pool = AgentPool::direct(
+            AgentEndpoint::direct(dead),
+            AgentPoolConfig::loopback("tok"),
+        )?;
+        let failing = AutoRagCatalogService::new(pool.autorag_client().ok());
         assert!(failing.list_statuses(None, None).is_err());
         assert!(failing.delete_policy("rag-fail-1").is_err());
 
@@ -512,29 +413,23 @@ mod tests {
         )
         .unwrap();
 
-        for svc in [
-            AutoRagCatalogService::with_store(Some(Arc::new(RpcMockAutoRagState {
-                inner: InMemoryAutoRagBackend::default(),
-            }))),
-            AutoRagCatalogService::with_backend(Arc::new(InMemoryAutoRagBackend::default())),
-        ] {
-            let created = svc.upsert_policy(&create_req)?;
-            assert_eq!(
-                created
-                    .policy
-                    .dense_embed
-                    .as_ref()
-                    .and_then(|d| d.api_key.as_ref())
-                    .map(|k| k.expose_secret()),
-                Some("****9988")
-            );
-            let listed = svc.list_statuses(Some("bucket-a"), None)?;
-            assert_eq!(listed.len(), 1);
-            let replay = svc.replay_dlq("rag-1", None)?;
-            assert_eq!(replay.attempted, 0);
-            svc.delete_policy("rag-1")?;
-            assert!(svc.list_statuses(None, None)?.is_empty());
-        }
+        let svc = AutoRagCatalogService::with_backend(Arc::new(InMemoryAutoRagBackend::default()));
+        let created = svc.upsert_policy(&create_req)?;
+        assert_eq!(
+            created
+                .policy
+                .dense_embed
+                .as_ref()
+                .and_then(|d| d.api_key.as_ref())
+                .map(|k| k.expose_secret()),
+            Some("****9988")
+        );
+        let listed = svc.list_statuses(Some("bucket-a"), None)?;
+        assert_eq!(listed.len(), 1);
+        let replay = svc.replay_dlq("rag-1", None)?;
+        assert_eq!(replay.attempted, 0);
+        svc.delete_policy("rag-1")?;
+        assert!(svc.list_statuses(None, None)?.is_empty());
 
         let unavail = AutoRagCatalogService::new(None);
         let is_503 = |e: Error| {

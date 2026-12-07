@@ -164,10 +164,6 @@ fn typed_collection_prunes_history_relocates_sparse_payload_and_preserves_all_ro
                 &mut Cursor::new(&prepared_bytes),
             )
             .unwrap();
-        pool.protocol_records("gc-state")
-            .unwrap()
-            .save("large", &vec![9; 80_000])
-            .unwrap();
         drop((fs, db, objects));
         pool.drain(Duration::from_secs(2)).unwrap();
         let stats = collect(&pool, Options::default()).unwrap();
@@ -227,16 +223,7 @@ fn typed_collection_prunes_history_relocates_sparse_payload_and_preserves_all_ro
         fs.read(inode, 0, &mut fs_out).unwrap();
         let mut expected = base_bytes.clone();
         expected[10..15].copy_from_slice(b"dirty");
-        assert_eq!(
-            (
-                fs_out,
-                pool.protocol_records("gc-state")
-                    .unwrap()
-                    .load("large")
-                    .unwrap()
-            ),
-            (expected, Some(contracts::StateValue::from(vec![9; 80_000])))
-        );
+        assert_eq!(fs_out, expected);
         let unique = pool.blob().stats().unwrap().unique_chunks;
         objects
             .put_object(

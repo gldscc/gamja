@@ -11,8 +11,8 @@ use crate::authz::types::{
     validate_optional_text,
 };
 use crate::cas::{CasStep, DEFAULT_CAS_RETRIES, cas_mutate};
+use crate::table_store::{AuthRecordMutation, RecordCondition};
 use contracts::{
-    StateCondition, StateMutation,
     authz::{
         PolicyKind, canonical_role_key, compile_policy, validate_namespace, validate_policy_name,
         validate_role_name,
@@ -42,12 +42,12 @@ impl AuthzStore {
         let now = now_secs();
 
         cas_mutate(
-            self.authz.as_ref(),
+            &self.authz,
             DEFAULT_CAS_RETRIES,
             "authz policy CAS contention",
             || {
                 let existing =
-                    self.load_json_with_raw::<ManagedPolicyRecord>(self.authz.as_ref(), &pkey)?;
+                    self.load_json_with_raw::<ManagedPolicyRecord>(&self.authz, &pkey)?;
                 let (next_epoch, epoch_mut) = self.bump_epoch_mutation()?;
 
                 if let Some((mut prev, prev_raw)) = existing {
@@ -57,11 +57,12 @@ impl AuthzStore {
                     prev.updated_at = now;
                     return Ok(CasStep::Apply {
                         changes: vec![
-                            StateMutation {
-                                key: pkey.clone(),
-                                condition: StateCondition::Revision(ChunkId::from_bytes(&prev_raw)),
-                                value: Some(encode_json(&prev)?),
-                            },
+                            AuthRecordMutation::put(
+                                pkey.clone(),
+                                RecordCondition::Revision(ChunkId::from_bytes(&prev_raw)),
+                                encode_json(&prev)?,
+                            )
+                            .with_epoch(next_epoch),
                             epoch_mut,
                         ],
                         output: (prev, next_epoch),
@@ -69,7 +70,7 @@ impl AuthzStore {
                 }
 
                 let Some((mut counts, counts_raw)) =
-                    self.load_json_with_raw::<NamespaceCounts>(self.authz.as_ref(), &ckey)?
+                    self.load_json_with_raw::<NamespaceCounts>(&self.authz, &ckey)?
                 else {
                     return Err(Error::NotFound);
                 };
@@ -95,16 +96,17 @@ impl AuthzStore {
                 };
                 Ok(CasStep::Apply {
                     changes: vec![
-                        StateMutation {
-                            key: ckey.clone(),
-                            condition: StateCondition::Revision(ChunkId::from_bytes(&counts_raw)),
-                            value: Some(encode_json(&counts)?),
-                        },
-                        StateMutation {
-                            key: pkey.clone(),
-                            condition: StateCondition::Missing,
-                            value: Some(encode_json(&record)?),
-                        },
+                        AuthRecordMutation::put(
+                            ckey.clone(),
+                            RecordCondition::Revision(ChunkId::from_bytes(&counts_raw)),
+                            encode_json(&counts)?,
+                        ),
+                        AuthRecordMutation::put(
+                            pkey.clone(),
+                            RecordCondition::Missing,
+                            encode_json(&record)?,
+                        )
+                        .with_epoch(next_epoch),
                         epoch_mut,
                     ],
                     output: (record, next_epoch),
@@ -129,17 +131,17 @@ impl AuthzStore {
         let ckey = ns_counts_key(ns);
 
         cas_mutate(
-            self.authz.as_ref(),
+            &self.authz,
             DEFAULT_CAS_RETRIES,
             "authz policy delete contention",
             || {
                 let Some((_, raw)) =
-                    self.load_json_with_raw::<ManagedPolicyRecord>(self.authz.as_ref(), &pkey)?
+                    self.load_json_with_raw::<ManagedPolicyRecord>(&self.authz, &pkey)?
                 else {
                     return Err(Error::NotFound);
                 };
                 let (mut counts, counts_raw) = self
-                    .load_json_with_raw::<NamespaceCounts>(self.authz.as_ref(), &ckey)?
+                    .load_json_with_raw::<NamespaceCounts>(&self.authz, &ckey)?
                     .ok_or_else(|| Error::Corruption("missing namespace counts".into()))?;
                 counts.policies = counts
                     .policies
@@ -148,16 +150,15 @@ impl AuthzStore {
                 let (next_epoch, epoch_mut) = self.bump_epoch_mutation()?;
                 Ok(CasStep::Apply {
                     changes: vec![
-                        StateMutation {
-                            key: ckey.clone(),
-                            condition: StateCondition::Revision(ChunkId::from_bytes(&counts_raw)),
-                            value: Some(encode_json(&counts)?),
-                        },
-                        StateMutation {
-                            key: pkey.clone(),
-                            condition: StateCondition::Revision(ChunkId::from_bytes(&raw)),
-                            value: None,
-                        },
+                        AuthRecordMutation::put(
+                            ckey.clone(),
+                            RecordCondition::Revision(ChunkId::from_bytes(&counts_raw)),
+                            encode_json(&counts)?,
+                        ),
+                        AuthRecordMutation::delete(
+                            pkey.clone(),
+                            RecordCondition::Revision(ChunkId::from_bytes(&raw)),
+                        ),
                         epoch_mut,
                     ],
                     output: next_epoch,
@@ -254,11 +255,11 @@ impl AuthzStore {
         let now = now_secs();
 
         cas_mutate(
-            self.authz.as_ref(),
+            &self.authz,
             DEFAULT_CAS_RETRIES,
             "authz role CAS contention",
             || {
-                let existing = self.load_json_with_raw::<RoleRecord>(self.authz.as_ref(), &rkey)?;
+                let existing = self.load_json_with_raw::<RoleRecord>(&self.authz, &rkey)?;
                 let (next_epoch, epoch_mut) = self.bump_epoch_mutation()?;
 
                 if let Some((mut prev, prev_raw)) = existing {
@@ -273,11 +274,12 @@ impl AuthzStore {
                     prev.updated_at = now;
                     return Ok(CasStep::Apply {
                         changes: vec![
-                            StateMutation {
-                                key: rkey.clone(),
-                                condition: StateCondition::Revision(ChunkId::from_bytes(&prev_raw)),
-                                value: Some(encode_json(&prev)?),
-                            },
+                            AuthRecordMutation::put(
+                                rkey.clone(),
+                                RecordCondition::Revision(ChunkId::from_bytes(&prev_raw)),
+                                encode_json(&prev)?,
+                            )
+                            .with_epoch(next_epoch),
                             epoch_mut,
                         ],
                         output: (prev, next_epoch),
@@ -285,7 +287,7 @@ impl AuthzStore {
                 }
 
                 let Some((mut counts, counts_raw)) =
-                    self.load_json_with_raw::<NamespaceCounts>(self.authz.as_ref(), &ckey)?
+                    self.load_json_with_raw::<NamespaceCounts>(&self.authz, &ckey)?
                 else {
                     return Err(Error::NotFound);
                 };
@@ -316,16 +318,17 @@ impl AuthzStore {
                 };
                 Ok(CasStep::Apply {
                     changes: vec![
-                        StateMutation {
-                            key: ckey.clone(),
-                            condition: StateCondition::Revision(ChunkId::from_bytes(&counts_raw)),
-                            value: Some(encode_json(&counts)?),
-                        },
-                        StateMutation {
-                            key: rkey.clone(),
-                            condition: StateCondition::Missing,
-                            value: Some(encode_json(&record)?),
-                        },
+                        AuthRecordMutation::put(
+                            ckey.clone(),
+                            RecordCondition::Revision(ChunkId::from_bytes(&counts_raw)),
+                            encode_json(&counts)?,
+                        ),
+                        AuthRecordMutation::put(
+                            rkey.clone(),
+                            RecordCondition::Missing,
+                            encode_json(&record)?,
+                        )
+                        .with_epoch(next_epoch),
                         epoch_mut,
                     ],
                     output: (record, next_epoch),
@@ -356,17 +359,16 @@ impl AuthzStore {
         let ckey = ns_counts_key(ns);
 
         cas_mutate(
-            self.authz.as_ref(),
+            &self.authz,
             DEFAULT_CAS_RETRIES,
             "authz role delete contention",
             || {
-                let Some((_, raw)) =
-                    self.load_json_with_raw::<RoleRecord>(self.authz.as_ref(), &rkey)?
+                let Some((_, raw)) = self.load_json_with_raw::<RoleRecord>(&self.authz, &rkey)?
                 else {
                     return Err(Error::NotFound);
                 };
                 let (mut counts, counts_raw) = self
-                    .load_json_with_raw::<NamespaceCounts>(self.authz.as_ref(), &ckey)?
+                    .load_json_with_raw::<NamespaceCounts>(&self.authz, &ckey)?
                     .ok_or_else(|| Error::Corruption("missing namespace counts".into()))?;
                 counts.roles = counts
                     .roles
@@ -375,16 +377,15 @@ impl AuthzStore {
                 let (next_epoch, epoch_mut) = self.bump_epoch_mutation()?;
                 Ok(CasStep::Apply {
                     changes: vec![
-                        StateMutation {
-                            key: ckey.clone(),
-                            condition: StateCondition::Revision(ChunkId::from_bytes(&counts_raw)),
-                            value: Some(encode_json(&counts)?),
-                        },
-                        StateMutation {
-                            key: rkey.clone(),
-                            condition: StateCondition::Revision(ChunkId::from_bytes(&raw)),
-                            value: None,
-                        },
+                        AuthRecordMutation::put(
+                            ckey.clone(),
+                            RecordCondition::Revision(ChunkId::from_bytes(&counts_raw)),
+                            encode_json(&counts)?,
+                        ),
+                        AuthRecordMutation::delete(
+                            rkey.clone(),
+                            RecordCondition::Revision(ChunkId::from_bytes(&raw)),
+                        ),
                         epoch_mut,
                     ],
                     output: next_epoch,
@@ -413,25 +414,24 @@ impl AuthzStore {
             updated_at: now_secs(),
         };
         let encoded = encode_json(&record)?;
+        let epoch = self.bump_epoch_alone()?;
         cas_mutate(
-            self.resources.as_ref(),
+            &self.resources,
             DEFAULT_CAS_RETRIES,
             "authz resource policy CAS contention",
             || {
-                let existing = self
-                    .load_json_with_raw::<ResourcePolicyRecord>(self.resources.as_ref(), &rkey)?;
+                let existing =
+                    self.load_json_with_raw::<ResourcePolicyRecord>(&self.resources, &rkey)?;
                 let condition = condition_for(existing.as_ref().map(|(_, r)| r));
                 Ok(CasStep::Apply {
-                    changes: vec![StateMutation {
-                        key: rkey.clone(),
-                        condition,
-                        value: Some(encoded.clone()),
-                    }],
+                    changes: vec![
+                        AuthRecordMutation::put(rkey.clone(), condition, encoded.clone())
+                            .with_epoch(epoch),
+                    ],
                     output: (),
                 })
             },
         )?;
-        let epoch = self.bump_epoch_alone()?;
         Ok((record, epoch))
     }
 
@@ -447,12 +447,12 @@ impl AuthzStore {
         validate_bucket_name(bucket)?;
         let rkey = resource_s3_key(bucket);
         cas_mutate(
-            self.resources.as_ref(),
+            &self.resources,
             DEFAULT_CAS_RETRIES,
             "authz resource policy delete contention",
             || {
-                let Some((existing, raw)) = self
-                    .load_json_with_raw::<ResourcePolicyRecord>(self.resources.as_ref(), &rkey)?
+                let Some((existing, raw)) =
+                    self.load_json_with_raw::<ResourcePolicyRecord>(&self.resources, &rkey)?
                 else {
                     return Err(Error::NotFound);
                 };
@@ -460,11 +460,10 @@ impl AuthzStore {
                     return Err(Error::Unauthorized);
                 }
                 Ok(CasStep::Apply {
-                    changes: vec![StateMutation {
-                        key: rkey.clone(),
-                        condition: StateCondition::Revision(ChunkId::from_bytes(&raw)),
-                        value: None,
-                    }],
+                    changes: vec![AuthRecordMutation::delete(
+                        rkey.clone(),
+                        RecordCondition::Revision(ChunkId::from_bytes(&raw)),
+                    )],
                     output: (),
                 })
             },

@@ -2,7 +2,7 @@
 mod common;
 use auth::{Authority, OidcConfig, oidc::JwtAlgorithm};
 use common::{
-    Http, Memory, MockIdp, NullConsole, StubFiles, form_body, free_addr, loopback_cfg,
+    Http, MockIdp, NullConsole, StubFiles, form_body, free_addr, loopback_cfg, mem_tables,
     oidc_session, seed_role, share,
 };
 use contracts::{
@@ -54,7 +54,7 @@ async fn wait_free_arcswap_quarantine_blocks_writes_and_sts_with_403_and_allows_
     )])));
     cfg.ports.containers = Some(Arc::new(MockContainers));
 
-    let auth = Authority::new(Arc::new(Memory::default()), cfg).await?;
+    let auth = Authority::new(mem_tables(), cfg).await?;
     seed_role(
         &auth,
         "gamja",

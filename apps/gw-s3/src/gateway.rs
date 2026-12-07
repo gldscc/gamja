@@ -5,15 +5,15 @@ use crate::outbox::S3OutboxStatsSnapshot;
 use crate::{
     config::S3GatewayConfig,
     outbox::{
-        AUTO_RAG_STATE_NS, DEFAULT_OUTBOX_CAPACITY, OutboxObjectService, OutboxSink,
-        S3OutboxEmitter, StateStoreOutboxSink,
+        AutoRagRpcOutboxSink, DEFAULT_OUTBOX_CAPACITY, OutboxObjectService, OutboxSink,
+        S3OutboxEmitter,
     },
     shield::{GatewayShieldDetector, RecentWriterTracker},
     shield_auth::GatewayCredentialProvider,
 };
 #[cfg(test)]
 use contracts::events::CloudEvent;
-use contracts::{ObjectService, security_shield::QuarantinedPrincipal};
+use contracts::{ObjectService, security_shield::QuarantinedPrincipal, table::PlatformTableClient};
 use gateway_kit::{
     GatewayDrainSpec, bootstrap_gateway_async, bounded_memory_reserve, capture_error,
     drain_async_gateway, open_gateway_authority, remaining_drain, start_gateway_metrics,
@@ -56,7 +56,7 @@ pub struct S3GatewayNode {
 struct S3ObjectPipeline {
     objects: Arc<dyn ObjectService>,
     s3_parts: Arc<dyn ObjectService>,
-    s3_state: Arc<dyn contracts::StateStore>,
+    tables: PlatformTableClient,
     catalog: Arc<dyn contracts::containers::Directory>,
     outbox: Arc<S3OutboxEmitter>,
     shield: Arc<GatewayShieldDetector>,
@@ -71,9 +71,7 @@ fn build_object_pipeline(
     let raw_objects: Arc<dyn ObjectService> = Arc::new(pool.pooled_objects(None, Some("user"))?);
     let s3_parts: Arc<dyn ObjectService> =
         Arc::new(pool.pooled_objects(None, Some("tenant:s3-parts"))?);
-    let s3_state: Arc<dyn contracts::StateStore> = Arc::new(pool.pooled_state("s3-state")?);
-    let outbox_state: Arc<dyn contracts::StateStore> =
-        Arc::new(pool.pooled_state(AUTO_RAG_STATE_NS)?);
+    let tables = pool.platform_tables();
     let catalog: Arc<dyn contracts::containers::Directory> = Arc::new(pool.pooled_catalog());
 
     let initial_buckets: BTreeMap<String, DatasetId> = config
@@ -82,7 +80,8 @@ fn build_object_pipeline(
         .iter()
         .map(|(k, &v)| (k.clone(), DatasetId(v)))
         .collect();
-    let outbox_sink: Arc<dyn OutboxSink> = Arc::new(StateStoreOutboxSink::new(outbox_state));
+    let outbox_sink: Arc<dyn OutboxSink> =
+        Arc::new(AutoRagRpcOutboxSink::new(pool.autorag_client()?));
     let outbox = S3OutboxEmitter::start(
         DEFAULT_OUTBOX_CAPACITY,
         &initial_buckets,
@@ -102,7 +101,7 @@ fn build_object_pipeline(
     Ok(S3ObjectPipeline {
         objects,
         s3_parts,
-        s3_state,
+        tables,
         catalog,
         outbox,
         shield,
@@ -123,7 +122,7 @@ async fn build_s3_config(
     let mut s3_cfg = s3::Config::new(
         config.work_directory.clone(),
         s3::PersistentState {
-            records: Arc::clone(&pipeline.s3_state),
+            tables: pipeline.tables.clone(),
             parts: Arc::clone(&pipeline.s3_parts),
         },
     );
@@ -196,7 +195,7 @@ fn spawn_s3_listener_task(
 }
 
 impl S3GatewayNode {
-    /// Bootstrap via `GAMJA_CONTROLLER` or `GAMJA_AGENT`, wire remote `ObjectClient`/`StateClient`/
+    /// Bootstrap via `GAMJA_CONTROLLER` or `GAMJA_AGENT`, wire remote `ObjectClient`/`PlatformTableClient`/
     /// `CatalogClient` + `auth::Authority`, and start `:9000` S3 HTTP + optional `:9090` probes.
     pub async fn start(config: S3GatewayConfig) -> Result<Self> {
         config.validate()?;
@@ -214,11 +213,7 @@ impl S3GatewayNode {
         let (authority, sync_tracker) = open_gateway_authority(
             &pool,
             config.authz.security_max_staleness_secs,
-            |states| async move {
-                auth_cfg.ports.authz_state = Some(states.authz_state);
-                auth_cfg.ports.authz_resource_state = Some(states.authz_resource_state);
-                auth::Authority::new(states.identity_state, auth_cfg).await
-            },
+            |auth_tables| async move { auth::Authority::new(auth_tables, auth_cfg).await },
         )
         .await?;
         let mut s3_cfg = build_s3_config(

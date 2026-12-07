@@ -86,9 +86,7 @@ async fn registry_sessions_enforce_native_grants_and_rbac_intersection() {
     let del = json!({"operation":"delete","repository":"team/app","reference":"latest","revision":"b".repeat(64)});
 
     // Native grants + opaque cursor + delete toggle + disable revokes user_session.
-    let auth = Authority::new(Arc::new(Memory::default()), base_cfg())
-        .await
-        .unwrap();
+    let auth = Authority::new(mem_tables(), base_cfg()).await.unwrap();
     let sess = oidc_session(&idp, &auth).await;
     let sc = Some((sess.cookie.as_str(), sess.csrf_token.as_str()));
     assert!(
@@ -129,9 +127,7 @@ async fn registry_sessions_enforce_native_grants_and_rbac_intersection() {
 
     // Role policy intersects native permissions: denies create/delete even when native allows.
     cat.enabled.store(true, Ordering::SeqCst);
-    let auth = Authority::new(Arc::new(Memory::default()), base_cfg())
-        .await
-        .unwrap();
+    let auth = Authority::new(mem_tables(), base_cfg()).await.unwrap();
     seed_role(
         &auth,
         "root",

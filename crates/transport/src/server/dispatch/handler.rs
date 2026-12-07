@@ -5,7 +5,7 @@ use super::super::{
         self, AgentRoute, BlobRoute, BlockRoute, FilesRoute, ObjectRoute, ReplicationRoute,
         RouteId, TableRoute,
     },
-    state as state_handler, table, work,
+    table, work,
 };
 use super::framing::{
     RpcRequest, dispatch_controller_json, extract_peer_identity, is_controller_json_path,
@@ -149,7 +149,6 @@ async fn dispatch_authorized_route(
         RouteId::ObjectsClone => {
             dispatch_objects(ObjectRoute::Clone, request, authorized, state).await
         }
-        RouteId::State => dispatch_state(request, authorized, state).await,
         RouteId::FilesCall => dispatch_files(FilesRoute::Call, request, authorized, state).await,
         RouteId::FilesRead => dispatch_files(FilesRoute::Read, request, authorized, state).await,
         RouteId::FilesWrite => dispatch_files(FilesRoute::Write, request, authorized, state).await,
@@ -219,32 +218,6 @@ async fn dispatch_blob(
         BlobRoute::Read => blob::read(request, service, state).await,
         BlobRoute::Apply => blob::apply(request, service, state).await,
     }
-}
-
-async fn dispatch_state(
-    request: RpcRequest,
-    authorized: rbac::AuthorizedScope,
-    state: &ServerState,
-) -> Response<ResponseBody> {
-    let Some(state_cfg) = &state.services.data.state else {
-        return reject_pre_body(
-            request.into_body(),
-            reply_error(Error::InvalidArgument("unknown RPC service path".into())),
-        )
-        .await;
-    };
-    let rbac::AuthorizedScope::State {
-        namespace,
-        read_only,
-    } = authorized
-    else {
-        return reject_pre_body(request.into_body(), reply_error(Error::Unauthorized)).await;
-    };
-    let store = match state_cfg.resolve(&namespace) {
-        Ok(store) => store,
-        Err(error) => return reject_pre_body(request.into_body(), reply_error(error)).await,
-    };
-    state_handler::handle(request, store, read_only, state).await
 }
 
 async fn dispatch_catalog(

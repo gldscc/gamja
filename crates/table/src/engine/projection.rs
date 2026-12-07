@@ -154,6 +154,9 @@ pub fn apply_item_transition(tx: &mut TableWriteTx, transition: ItemTransition<'
 
     project_lsis(tx, schema, key, old_item, new_item)?;
     validate_gsi_key_types(schema, new_item)?;
+    if schema.is_platform_managed() {
+        crate::engine::platform::project_gsis_sync(tx, schema, key, old_item, new_item)?;
+    }
     project_ttl(tx, schema, key, old_item, new_item)?;
     project_vec_deltas(tx, schema, key, new_item)?;
     crate::engine::hybrid::proj::project_hybrid_indexes_tx(tx, schema, key, new_item)?;

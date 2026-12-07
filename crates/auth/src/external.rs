@@ -406,12 +406,12 @@ fn find_descendant_local<'a>(root: &'a xml::Element, local: &str) -> Option<&'a 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{MemState, loopback_cfg};
+    use crate::test_support::{loopback_cfg, mem_tables};
     use std::sync::atomic::{AtomicBool, Ordering};
 
     #[tokio::test]
     async fn waitfree_external_auth_concurrent_swap_consistency() -> Result<()> {
-        let authority = Authority::new(Arc::new(MemState::default()), loopback_cfg()).await?;
+        let authority = Authority::new(mem_tables(), loopback_cfg()).await?;
 
         let stop = Arc::new(AtomicBool::new(false));
         let (auth_ref, stop_ref) = (authority.clone(), stop.clone());

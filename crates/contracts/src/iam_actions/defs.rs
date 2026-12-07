@@ -94,8 +94,6 @@ pub mod peer {
     pub const AGENT_ADMIN: &str = "peer:AgentAdmin";
     pub const BLOCK_ADMIN: &str = "peer:BlockAdmin";
     pub const OBJECT_SCOPE: &str = "peer:ObjectScope";
-    pub const STATE_READ: &str = "peer:StateRead";
-    pub const STATE_WRITE: &str = "peer:StateWrite";
     pub const CATALOG_CREATE: &str = "peer:CatalogCreate";
     pub const CATALOG_DELETE: &str = "peer:CatalogDelete";
     pub const COMPACT_VECTORS: &str = "peer:CompactVectors";

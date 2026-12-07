@@ -1,13 +1,15 @@
 #![allow(clippy::unwrap_used)]
 #![allow(clippy::disallowed_types)]
 use auth::user::storage::{PropertyStorage, Storage};
-use bytes::Bytes;
 use contracts::{
-    StateCondition, StateMutation, StatePage, StateStore, StateValue,
     containers::{Container, Create, Directory, Kind as ContainerKind},
     files::{FileProperty, FilesPort},
-    state::RecordVisit,
-    test_support::MemFiles,
+    table::{
+        AttributeValue, DeleteItemReq, KeyScalar, PartitionDirectoryPort, PlatformTableClient,
+        PlatformTableEnsurePort, PutItemReq, ReturnValues, TableKey, TablePort,
+        platform_specs::shield_quarantine_spec,
+    },
+    test_support::{MemFiles, MemTable},
 };
 use gamja_gw_webdav::{
     RemoteFilesStorage, WebdavGatewayConfig, WebdavGatewayNode, config::BootstrapSettings,
@@ -17,12 +19,12 @@ use std::{
     collections::BTreeMap,
     io::{Cursor, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpStream},
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::Duration,
 };
 use transport::{
     AgentEndpoint, AgentPool, AgentPoolConfig, CatalogServices, FilesServices, MultiplexServices,
-    ServerConfig, StateServices, start_multiplex,
+    ServerConfig, TableServices, start_multiplex,
 };
 
 const AGENT_TOKEN: &str = "gamja-gw-webdav-test-token-32bytes";
@@ -33,45 +35,11 @@ macro_rules! stubs {
     };
 }
 
-#[derive(Default)]
-struct MemState(Mutex<BTreeMap<String, Vec<u8>>>);
-impl StateStore for MemState {
-    fn load(&self, k: &str) -> Result<Option<StateValue>> {
-        Ok(self.0.lock().unwrap().get(k).cloned().map(Bytes::from))
-    }
-    fn read_inline(&self, v: &mut RecordVisit<'_>) -> Result<()> {
-        v(&|k| self.load(k))
-    }
-    fn save(&self, k: &str, b: &[u8]) -> Result<()> {
-        self.0.lock().unwrap().insert(k.into(), b.into());
-        Ok(())
-    }
-    fn remove(&self, k: &str) -> Result<()> {
-        self.0.lock().unwrap().remove(k);
-        Ok(())
-    }
-    fn list(&self, _: &str, _: Option<&str>, _: usize) -> Result<StatePage> {
-        Ok(StatePage {
-            keys: vec![],
-            next_cursor: None,
-        })
-    }
-    fn apply(&self, changes: &[StateMutation]) -> Result<()> {
-        let mut m = self.0.lock().unwrap();
-        if changes
-            .iter()
-            .any(|c| matches!(c.condition, StateCondition::Missing) && m.contains_key(&c.key))
-        {
-            return Err(Error::Conflict("exists".into()));
-        }
-        for c in changes {
-            match &c.value {
-                Some(v) => m.insert(c.key.clone(), v.clone()),
-                None => m.remove(&c.key),
-            };
-        }
-        Ok(())
-    }
+fn mount_tables(mem: &Arc<MemTable>) -> TableServices {
+    let mut svc = TableServices::new(Arc::clone(mem) as Arc<dyn TablePort>);
+    svc.directory = Some(Arc::clone(mem) as Arc<dyn PartitionDirectoryPort>);
+    svc.platform_ensure = Some(Arc::clone(mem) as Arc<dyn PlatformTableEnsurePort>);
+    svc
 }
 
 struct MemCatalog(Vec<Container>);
@@ -102,24 +70,10 @@ async fn webdav_remote_storage_and_gateway_serve_over_remote_agent() -> Result<(
             .with_export_id([0x33; 16])
             .with_write_batch_limit(None),
     );
+    let mem_tables = Arc::new(MemTable::new());
     let svcs = MultiplexServices::default()
         .with_files(FilesServices::new().with_dataset(DatasetId(30), files))
-        .with_state(
-            StateServices::new()
-                .with_namespace("webdav-locks", Arc::new(MemState::default()))
-                .with_namespace(
-                    contracts::state::IDENTITY_STATE_NS,
-                    Arc::new(MemState::default()),
-                )
-                .with_namespace(
-                    contracts::state::AUTHZ_STATE_NS,
-                    Arc::new(MemState::default()),
-                )
-                .with_namespace(
-                    contracts::state::AUTHZ_RESOURCE_STATE_NS,
-                    Arc::new(MemState::default()),
-                ),
-        )
+        .with_table(mount_tables(&mem_tables))
         .with_catalog(CatalogServices::new(Arc::new(MemCatalog(vec![share]))));
     let agent = start_multiplex(ServerConfig::loopback(0, AGENT_TOKEN), svcs)?;
 
@@ -278,6 +232,7 @@ async fn webdav_gateway_role_first_jwt_isolates_tenant_shares_via_principal_tag(
         slot: 1,
         read_only: false,
     };
+    let mem_tables = Arc::new(MemTable::new());
     let svcs = MultiplexServices::default()
         .with_files(
             FilesServices::new()
@@ -290,22 +245,7 @@ async fn webdav_gateway_role_first_jwt_isolates_tenant_shares_via_principal_tag(
                     Arc::new(MemFiles::new(41).with_export_id([0x52; 16])),
                 ),
         )
-        .with_state(
-            StateServices::new()
-                .with_namespace("webdav-locks", Arc::new(MemState::default()))
-                .with_namespace(
-                    contracts::state::IDENTITY_STATE_NS,
-                    Arc::new(MemState::default()),
-                )
-                .with_namespace(
-                    contracts::state::AUTHZ_STATE_NS,
-                    Arc::new(MemState::default()),
-                )
-                .with_namespace(
-                    contracts::state::AUTHZ_RESOURCE_STATE_NS,
-                    Arc::new(MemState::default()),
-                ),
-        )
+        .with_table(mount_tables(&mem_tables))
         .with_catalog(CatalogServices::new(Arc::new(MemCatalog(vec![
             acme_share, beta_share,
         ]))));
@@ -434,7 +374,7 @@ async fn webdav_gateway_role_first_jwt_isolates_tenant_shares_via_principal_tag(
 async fn webdav_gateway_syncs_quarantine_from_agent_and_rejects_writes_with_403() -> Result<()> {
     use contracts::{
         QUARANTINED_MSG,
-        security_shield::{QuarantineTarget, QuarantinedPrincipal, SHIELD_STATE_NS},
+        security_shield::{QuarantineTarget, QuarantinedPrincipal},
     };
 
     let share = Container {
@@ -451,33 +391,21 @@ async fn webdav_gateway_syncs_quarantine_from_agent_and_rejects_writes_with_403(
             .with_export_id([0x44; 16])
             .with_write_batch_limit(None),
     );
-    let identity_state = Arc::new(MemState::default());
-    let shield_state = Arc::new(MemState::default());
+    let mem_tables = Arc::new(MemTable::new());
+    let platform = PlatformTableClient::from_unified(Arc::clone(&mem_tables));
+    let quarantine_tid = platform.ensure_table(&shield_quarantine_spec())?;
 
-    // Pre-seed local admin credentials in the shared `identity` StateStore.
+    // Pre-seed local admin credentials in the shared `_gamja.auth.sessions` table.
     let origin = "http://127.0.0.1:8081";
     let mut seed_cfg = auth::Config::new(origin)?;
     seed_cfg.network.allow_insecure_loopback = true;
     seed_cfg.providers.bootstrap_admin_password = Some("Webdav-Admin-Pass-1234!".to_owned().into());
-    let seed_auth = auth::Authority::new(identity_state.clone(), seed_cfg).await?;
+    let seed_auth = auth::Authority::new(platform.clone(), seed_cfg).await?;
     seed_auth.quiesce(Duration::from_secs(2)).await?;
 
     let svcs = MultiplexServices::default()
         .with_files(FilesServices::new().with_dataset(DatasetId(31), files))
-        .with_state(
-            StateServices::new()
-                .with_namespace("webdav-locks", Arc::new(MemState::default()))
-                .with_namespace(contracts::state::IDENTITY_STATE_NS, identity_state.clone())
-                .with_namespace(
-                    contracts::state::AUTHZ_STATE_NS,
-                    Arc::new(MemState::default()),
-                )
-                .with_namespace(
-                    contracts::state::AUTHZ_RESOURCE_STATE_NS,
-                    Arc::new(MemState::default()),
-                )
-                .with_namespace(SHIELD_STATE_NS, shield_state.clone()),
-        )
+        .with_table(mount_tables(&mem_tables))
         .with_catalog(CatalogServices::new(Arc::new(MemCatalog(vec![share]))));
     let agent = start_multiplex(ServerConfig::loopback(0, AGENT_TOKEN), svcs)?;
 
@@ -553,8 +481,8 @@ async fn webdav_gateway_syncs_quarantine_from_agent_and_rejects_writes_with_403(
         201
     );
 
-    // 2. Agent publishes `admin` in `__gamja_shield/quarantine_list` -> gw-webdav syncs & rejects!
-    let q = vec![QuarantinedPrincipal {
+    // 2. Agent publishes `admin` in `_gamja.shield.quarantine` -> gw-webdav syncs & rejects!
+    let q = QuarantinedPrincipal {
         target: QuarantineTarget {
             principal_id: "admin".into(),
             reason: "ransomware suspected".into(),
@@ -563,8 +491,19 @@ async fn webdav_gateway_syncs_quarantine_from_agent_and_rejects_writes_with_403(
         incident_id: "inc-dav-1".into(),
         quarantined_at_ms: model::time::now_ms(),
         quarantined_by: "controller".into(),
-    }];
-    shield_state.save("quarantine_list", &serde_json::to_vec(&q).unwrap())?;
+    };
+    mem_tables.put_item(&PutItemReq {
+        table_id: quarantine_tid,
+        item: BTreeMap::from([
+            ("principal_id".into(), AttributeValue::S("admin".into())),
+            (
+                "record".into(),
+                AttributeValue::B(serde_json::to_vec(&q).unwrap()),
+            ),
+        ]),
+        condition: None,
+        return_values: ReturnValues::None,
+    })?;
     gw.sync_quarantine_now()?;
     assert!(gw.authority().unwrap().is_quarantined("admin"));
 
@@ -573,7 +512,15 @@ async fn webdav_gateway_syncs_quarantine_from_agent_and_rejects_writes_with_403(
     assert_eq!(blocked.text().unwrap(), QUARANTINED_MSG);
 
     // 3. Clearing quarantine list restores WebDAV writes cleanly.
-    shield_state.save("quarantine_list", b"[]")?;
+    mem_tables.delete_item(&DeleteItemReq {
+        table_id: quarantine_tid,
+        key: TableKey {
+            pk: KeyScalar::String("admin".into()),
+            sk: None,
+        },
+        condition: None,
+        return_values: ReturnValues::None,
+    })?;
     gw.sync_quarantine_now()?;
     assert!(!gw.authority().unwrap().is_quarantined("admin"));
     assert_eq!(
@@ -582,8 +529,7 @@ async fn webdav_gateway_syncs_quarantine_from_agent_and_rejects_writes_with_403(
     );
 
     // 4. Live periodic background security sync propagates cross-gateway revocation epoch bumps.
-    let target_epoch = gw.authority().unwrap().local_revocation_epoch() + 1;
-    identity_state.save(auth::AUTH_REVOCATION_EPOCH_KEY, &target_epoch.to_be_bytes())?;
+    let target_epoch = seed_auth.bump_revocation_epoch()?;
     let deadline = std::time::Instant::now() + Duration::from_secs(4);
     while std::time::Instant::now() < deadline
         && gw.authority().unwrap().local_revocation_epoch() < target_epoch

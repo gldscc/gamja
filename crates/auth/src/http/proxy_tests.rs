@@ -2,10 +2,7 @@ use crate::{Authority, Config};
 use bytes::Bytes;
 use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
-use std::{
-    net::{IpAddr, Ipv4Addr},
-    sync::Arc,
-};
+use std::net::{IpAddr, Ipv4Addr};
 
 #[test]
 fn proxy_networks_are_explicit_and_still_require_forwarded_https() {
@@ -36,7 +33,7 @@ fn proxy_networks_are_explicit_and_still_require_forwarded_https() {
 async fn in_process_buffered_http_request_preserves_transport_origin_and_status() {
     let mut cfg = Config::new("http://127.0.0.1:8080").unwrap();
     cfg.network.allow_insecure_loopback = true;
-    let authority = Authority::new(Arc::new(crate::test_support::MemState::default()), cfg)
+    let authority = Authority::new(crate::test_support::mem_tables(), cfg)
         .await
         .unwrap();
 

@@ -1,8 +1,9 @@
-use crate::Authority;
-use contracts::{StateCondition, StateMutation, StateStore};
+use crate::{
+    Authority,
+    table_store::{AuthRecordMutation, AuthTable, RecordCondition},
+};
 use model::{ChunkId, Error, Result};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::sync::Arc;
 
 pub(crate) const PREFIX: &str = "auth/v1/";
 pub(crate) const MASTER: &str = "auth/v1/master";
@@ -59,7 +60,7 @@ impl Counters {
     }
 }
 
-pub(crate) async fn initialize(store: Arc<dyn StateStore>) -> Result<[u8; 32]> {
+pub(crate) async fn initialize(store: AuthTable) -> Result<[u8; 32]> {
     tokio::task::spawn_blocking(move || {
         if store.load(MASTER)?.is_none() {
             if !store.list(PREFIX, None, 1)?.keys.is_empty() && store.load(MASTER)?.is_none() {
@@ -72,16 +73,12 @@ pub(crate) async fn initialize(store: Arc<dyn StateStore>) -> Result<[u8; 32]> {
             let mut record = model::binary::Magic::AuthMasterKey.as_bytes().to_vec();
             record.extend_from_slice(&key);
             let changes = [
-                StateMutation {
-                    key: MASTER.into(),
-                    condition: StateCondition::Missing,
-                    value: Some(record),
-                },
-                StateMutation {
-                    key: COUNTERS.into(),
-                    condition: StateCondition::Missing,
-                    value: Some(serde_json::to_vec(&Counters::default()).map_err(Error::backend)?),
-                },
+                AuthRecordMutation::put(MASTER, RecordCondition::Missing, record),
+                AuthRecordMutation::put(
+                    COUNTERS,
+                    RecordCondition::Missing,
+                    serde_json::to_vec(&Counters::default()).map_err(Error::backend)?,
+                ),
             ];
             if let Err(error) = store.apply(&changes)
                 && !matches!(error, Error::Conflict(_))
@@ -124,13 +121,13 @@ impl Authority {
     pub(crate) async fn json<T: DeserializeOwned>(
         &self,
         key: String,
-    ) -> Result<Option<(T, contracts::StateValue)>> {
+    ) -> Result<Option<(T, Vec<u8>)>> {
         self.load(key, MAX_RECORD)
             .await?
             .map(|raw| decode(&raw).map(|value| (value, raw)))
             .transpose()
     }
-    pub(crate) async fn apply(&self, changes: Vec<StateMutation>) -> Result<()> {
+    pub(crate) async fn apply(&self, changes: Vec<AuthRecordMutation>) -> Result<()> {
         let permit = self
             .state_slots
             .clone()
@@ -175,16 +172,12 @@ impl Authority {
                 .checked_add(1)
                 .ok_or_else(|| Error::Corruption("authority count overflow".into()))?;
             let changes = vec![
-                StateMutation {
-                    key: COUNTERS.into(),
-                    condition: StateCondition::Revision(ChunkId::from_bytes(&raw)),
-                    value: Some(encode(&counts)?),
-                },
-                StateMutation {
-                    key: key.clone(),
-                    condition: StateCondition::Missing,
-                    value: Some(bytes.clone()),
-                },
+                AuthRecordMutation::put(
+                    COUNTERS,
+                    RecordCondition::Revision(ChunkId::from_bytes(&raw)),
+                    encode(&counts)?,
+                ),
+                AuthRecordMutation::put(key.clone(), RecordCondition::Missing, bytes.clone()),
             ];
             match self.apply(changes).await {
                 Ok(()) => return Ok(()),
@@ -220,16 +213,15 @@ impl Authority {
                 .ok_or_else(|| Error::Corruption("authority count underflow".into()))?;
             match self
                 .apply(vec![
-                    StateMutation {
-                        key: COUNTERS.into(),
-                        condition: StateCondition::Revision(ChunkId::from_bytes(&counter)),
-                        value: Some(encode(&counts)?),
-                    },
-                    StateMutation {
-                        key: key.into(),
-                        condition: StateCondition::Revision(ChunkId::from_bytes(raw)),
-                        value: None,
-                    },
+                    AuthRecordMutation::put(
+                        COUNTERS,
+                        RecordCondition::Revision(ChunkId::from_bytes(&counter)),
+                        encode(&counts)?,
+                    ),
+                    AuthRecordMutation::delete(
+                        key,
+                        RecordCondition::Revision(ChunkId::from_bytes(raw)),
+                    ),
                 ])
                 .await
             {
@@ -251,7 +243,7 @@ impl Authority {
         prefix: &str,
         after: Option<String>,
         limit: usize,
-    ) -> Result<contracts::StatePage> {
+    ) -> Result<crate::table_store::AuthKeyPage> {
         let permit = self
             .state_slots
             .clone()

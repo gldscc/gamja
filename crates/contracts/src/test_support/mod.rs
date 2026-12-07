@@ -8,12 +8,16 @@
 mod mem_files;
 #[cfg(feature = "object")]
 mod mem_objects;
+#[cfg(feature = "table")]
+mod mem_table;
 pub mod prop;
 
 #[cfg(feature = "files")]
 pub use mem_files::MemFiles;
 #[cfg(feature = "object")]
 pub use mem_objects::MemObjects;
+#[cfg(feature = "table")]
+pub use mem_table::MemTable;
 pub use prop::{
     DEFAULT_PROP_SEED, PropRng, assert_no_panic, prop_cases, prop_seed, run_prop, splitmix64,
 };

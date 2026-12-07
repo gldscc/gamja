@@ -9,8 +9,10 @@ use crate::{
 };
 use bytes::Bytes;
 use contracts::{
-    ObjectService, StateCondition, StateMutation, StatePage, StateStore, StateValue,
+    ObjectService,
     shard::{ReadBody, ReadReply},
+    table::PlatformTableClient,
+    test_support::MemTable,
 };
 use futures_util::StreamExt;
 use model::{
@@ -24,7 +26,7 @@ use s3s::{
     dto::{GetObjectInput, PutObjectInput, StreamingBlob},
 };
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::HashMap,
     fs,
     io::{Read, Write},
     sync::{
@@ -214,63 +216,6 @@ impl ObjectService for BenchMemObjects {
     }
 }
 
-#[derive(Default)]
-struct BenchMemState(RwLock<BTreeMap<String, Vec<u8>>>);
-
-impl StateStore for BenchMemState {
-    fn load(&self, key: &str) -> model::Result<Option<StateValue>> {
-        Ok(self.0.read().get(key).cloned().map(Bytes::from))
-    }
-    fn save(&self, key: &str, value: &[u8]) -> model::Result<()> {
-        self.0.write().insert(key.to_owned(), value.to_vec());
-        Ok(())
-    }
-    fn remove(&self, key: &str) -> model::Result<()> {
-        self.0.write().remove(key);
-        Ok(())
-    }
-    fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> model::Result<StatePage> {
-        let g = self.0.read();
-        let mut keys: Vec<String> = g
-            .keys()
-            .filter(|k| k.starts_with(prefix) && after.is_none_or(|a| k.as_str() > a))
-            .take(limit + 1)
-            .cloned()
-            .collect();
-        let has_more = keys.len() > limit;
-        keys.truncate(limit);
-        let next_cursor = has_more.then(|| keys.last().cloned()).flatten();
-        Ok(StatePage { keys, next_cursor })
-    }
-    fn apply(&self, changes: &[StateMutation]) -> model::Result<()> {
-        let mut g = self.0.write();
-        for change in changes {
-            match &change.condition {
-                StateCondition::Any => {}
-                StateCondition::Missing if g.contains_key(&change.key) => {
-                    return Err(Error::Conflict("key exists".into()));
-                }
-                StateCondition::Missing => {}
-                StateCondition::Revision(rev)
-                    if g.get(&change.key).map(|v| ChunkId::from_bytes(v)) != Some(*rev) =>
-                {
-                    return Err(Error::Conflict("revision mismatch".into()));
-                }
-                StateCondition::Revision(_) => {}
-            }
-            match &change.value {
-                Some(val) => {
-                    g.insert(change.key.clone(), val.to_vec());
-                }
-                None => {
-                    g.remove(&change.key);
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
 fn fill_payload(seed: u64, len: usize) -> Bytes {
     let mut rng = Rng::new(seed);
     let mut buf = vec![0u8; len];
@@ -446,9 +391,9 @@ pub(super) fn run(args: &Args) -> Result<Vec<BenchMetric>> {
 
     let objects = Arc::new(BenchMemObjects::default());
     let parts = Arc::new(BenchMemObjects::default());
-    let records = Arc::new(BenchMemState::default());
+    let tables = PlatformTableClient::from_unified(Arc::new(MemTable::new()));
 
-    let mut cfg = s3::Config::new(dir.join("spool"), s3::PersistentState { records, parts });
+    let mut cfg = s3::Config::new(dir.join("spool"), s3::PersistentState { tables, parts });
     cfg.security.buckets.insert(BUCKET.into(), DATASET);
     cfg.security.credential_provider = Some(Arc::new(BenchAllowAllProvider));
     cfg.limits.storage_workers = 16;

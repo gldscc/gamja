@@ -4,16 +4,15 @@ mod control;
 pub(crate) mod handoff;
 mod lease;
 mod locks;
-pub(crate) mod persistence;
+pub mod persistence;
 mod types;
 
 use crate::wire::*;
-use contracts::StateStore;
+use contracts::table::PlatformTableClient;
 use control::{Control, random, validate_limits};
 pub use handoff::HandoffToken;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    sync::Arc,
     time::{Duration, Instant},
 };
 pub(crate) use types::WritePins;
@@ -67,15 +66,15 @@ pub struct State {
 }
 
 impl State {
-    pub fn load_store(
-        store: Arc<dyn StateStore>,
+    pub fn load_tables(
+        tables: PlatformTableClient,
         export: [u8; 16],
         max_clients: usize,
         max_states: usize,
         lease: Duration,
     ) -> Result<Self> {
         Self::boot(
-            persistence::Persistence::native(store, export),
+            persistence::Persistence::native(tables, export),
             export,
             max_clients,
             max_states,

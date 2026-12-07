@@ -1,21 +1,19 @@
-use super::{super::shield::AgentShieldRuntime, ShieldStateHandler};
-use crate::catalog::{Catalog, StateUploadActivity};
+use super::{super::shield::AgentShieldRuntime, AgentShieldRpc};
+use crate::catalog::Catalog;
 use contracts::{
-    BranchId, BranchScope, CreateBranchReq, DeleteBranchReq, StateStore,
-    containers::{Create, Directory, Kind as ContainerKind},
-    security_shield::{
-        SHIELD_STATE_NS, WORM_DELETE_PREFIX, WORM_RESTORE_KEY, WORM_SEAL_KEY, WormLockTarget,
-    },
+    BranchId, BranchScope, CreateBranchReq, DeleteBranchReq,
+    containers::{Create, Directory, Kind as ContainerKind, UploadActivity},
+    security_shield::WormLockTarget,
 };
 use model::{DatasetId, Error, ObjectCondition, Result};
 use pool::{
     backup::{is_branch_worm_locked, max_worm_pin_generation, visit_worm_live_receipts},
     branch::BranchStore,
 };
-use std::{io::Cursor, sync::Arc};
+use std::{io::Cursor, sync::Arc, time::Duration};
 use transport::{
-    ClientConfig, MultiplexServices, RestoreWormRequest, SealWormRequest, ServerConfig,
-    StateClient, StateServices, start_multiplex,
+    DirectPeerPool, MultiplexServices, RestoreWormRequest, SealWormRequest, ServerConfig,
+    ShieldRpcExtension, ShieldRpcReq, start_multiplex,
 };
 
 #[test]
@@ -33,7 +31,13 @@ fn shield_state_worm_e2e_pins_gc_and_branch_blocks_early_delete_and_restores_byt
         volume::Limits::default(),
     )?);
     let _approval = crate::lifecycle::ApprovalWorkers::start(&[(owner.as_ref(), 2)])?;
-    let uploads = StateUploadActivity::open(owner.as_ref())?;
+    struct NoUploads;
+    impl UploadActivity for NoUploads {
+        fn has_pending(&self, _: DatasetId) -> Result<bool> {
+            Ok(false)
+        }
+    }
+    let uploads: Arc<dyn UploadActivity> = Arc::new(NoUploads);
     let mut cfg: crate::AgentConfig = toml::from_str("devices = []").unwrap();
     cfg.datasets.buckets_enabled = true;
     let catalog = Catalog::open(owner.clone(), &cfg, None, uploads)?;
@@ -71,7 +75,17 @@ fn shield_state_worm_e2e_pins_gc_and_branch_blocks_early_delete_and_restores_byt
         ObjectCondition::Missing,
         b"application/json",
     )?;
-    owner.runtime().checkpoint(64)?;
+    for _ in 0..20 {
+        match owner.runtime().checkpoint(64) {
+            Ok(_) => break,
+            Err(Error::ResourceExhausted(_)) => {
+                // Synchronous unit test retry backoff for checkpoint slot.
+                #[allow(clippy::disallowed_methods)]
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => return Err(err),
+        }
+    }
 
     let branches = BranchStore::new(owner.raw_store());
     let branch_id = BranchId::parse("exp/protected")?;
@@ -83,17 +97,16 @@ fn shield_state_worm_e2e_pins_gc_and_branch_blocks_early_delete_and_restores_byt
     })?;
 
     let pre_gen = owner.raw_store().snapshot()?.generation();
-    let handler: Arc<dyn StateStore> = Arc::new(ShieldStateHandler::new(shield));
+    let handler = Arc::new(AgentShieldRpc::new(shield));
     let token = "worm-test-token-0123456789abcdef0123456789abcdef";
     let srv = start_multiplex(
         ServerConfig::loopback(0, token),
-        MultiplexServices::default()
-            .with_state(StateServices::new().with_namespace(SHIELD_STATE_NS, handler)),
+        MultiplexServices::default().with_extension(&ShieldRpcExtension::new(handler))?,
     )?;
-    let client =
-        StateClient::with_config(ClientConfig::new(srv.address(), token), SHIELD_STATE_NS)?;
+    let pool_client = DirectPeerPool::new_plaintext_with_token(token);
+    let client = pool_client.shield_client(srv.address(), Duration::from_secs(5))?;
 
-    // 1. Seal active WORM snapshot via __gamja_shield over RPC.
+    // 1. Seal active WORM snapshot via /v1/shield/* over RPC.
     let seal_req = SealWormRequest {
         lock_id: Some("worm-finance-1".into()),
         target: WormLockTarget {
@@ -109,11 +122,11 @@ fn shield_state_worm_e2e_pins_gc_and_branch_blocks_early_delete_and_restores_byt
         retain_until_ms: None,
         sealed_by: Some("controller".into()),
     };
-    client.save(WORM_SEAL_KEY, &serde_json::to_vec(&seal_req).unwrap())?;
+    client.call(&ShieldRpcReq::WormSeal(seal_req.clone()))?;
 
     // Duplicate seal must fail closed with Conflict.
     assert!(matches!(
-        client.save(WORM_SEAL_KEY, &serde_json::to_vec(&seal_req).unwrap()),
+        client.call(&ShieldRpcReq::WormSeal(seal_req)),
         Err(Error::Conflict(_))
     ));
 
@@ -157,18 +170,20 @@ fn shield_state_worm_e2e_pins_gc_and_branch_blocks_early_delete_and_restores_byt
 
     // 3. Early delete before retain_until_ms must fail closed with Unauthorized.
     assert!(matches!(
-        client.remove(&format!("{WORM_DELETE_PREFIX}worm-finance-1")),
+        client.call(&ShieldRpcReq::WormDelete {
+            lock_id: "worm-finance-1".into()
+        }),
         Err(Error::Unauthorized)
     ));
 
-    // 4. Restore via __gamja_shield must verify checksums and recover original bytes.
+    // 4. Restore via /v1/shield/* must verify checksums and recover original bytes.
     let restore_req = RestoreWormRequest {
         lock_id: "worm-finance-1".into(),
         target_scope: Some("bucket:finance".into()),
         target_generation: Some(pre_gen),
         reason: Some("incident recovery".into()),
     };
-    client.save(WORM_RESTORE_KEY, &serde_json::to_vec(&restore_req).unwrap())?;
+    client.call(&ShieldRpcReq::WormRestore(restore_req.clone()))?;
 
     for (key, expected, expected_meta) in [
         ("ledger.csv", &clean_ledger, b"text/csv".as_slice()),
@@ -207,7 +222,7 @@ fn shield_state_worm_e2e_pins_gc_and_branch_blocks_early_delete_and_restores_byt
             tx.put(&obj_key, &obj_val)
         })?;
     assert!(matches!(
-        client.save(WORM_RESTORE_KEY, &serde_json::to_vec(&restore_req).unwrap()),
+        client.call(&ShieldRpcReq::WormRestore(restore_req)),
         Err(Error::Corruption(_))
     ));
 
@@ -227,10 +242,14 @@ fn shield_state_worm_e2e_pins_gc_and_branch_blocks_early_delete_and_restores_byt
         retain_until_ms: Some(2_000),
         sealed_by: Some("controller".into()),
     };
-    client.save(WORM_SEAL_KEY, &serde_json::to_vec(&expired_req).unwrap())?;
-    client.remove(&format!("{WORM_DELETE_PREFIX}worm-expired-1"))?;
+    client.call(&ShieldRpcReq::WormSeal(expired_req))?;
+    client.call(&ShieldRpcReq::WormDelete {
+        lock_id: "worm-expired-1".into(),
+    })?;
     assert!(matches!(
-        client.remove(&format!("{WORM_DELETE_PREFIX}worm-expired-1")),
+        client.call(&ShieldRpcReq::WormDelete {
+            lock_id: "worm-expired-1".into()
+        }),
         Err(Error::NotFound)
     ));
 

@@ -1,86 +1,79 @@
-use contracts::{StateCondition, StateMutation};
+use std::collections::BTreeMap;
+
+use contracts::table::{
+    AttributeValue, ConditionExpr, DeleteItemReq, GetItemReq, Item, KeyCondition, KeyScalar,
+    MAX_QUERY_LIMIT, PlatformTableClient, QueryReq, ReturnValues, TableId, TableKey,
+    TransactWriteAction, TransactWriteReq,
+    platform_specs::{s3_buckets_spec, s3_parts_spec, s3_uploads_spec},
+};
+use model::ChunkId;
 use s3s::S3Result;
 use serde::{Serialize, de::DeserializeOwned};
 
 use super::*;
 
-pub(crate) fn initialize(persistent: &crate::PersistentState) -> model::Result<u64> {
-    if persistent.records.load("control")?.is_none() {
-        if !persistent.records.list("", None, 1)?.keys.is_empty() {
-            return Err(model::Error::Corruption(
-                "native multipart control is missing".into(),
+pub(crate) const BUCKET_QUOTA: &str = "__quota__";
+pub(crate) const QUOTA_COUNTERS_KEY: &str = "counters";
+pub(crate) const BUCKET_INTENT: &str = "__intent__";
+pub(crate) const BUCKET_GC: &str = "__gc__";
+pub(crate) const BUCKET_WEB: &str = "__web__";
+pub(crate) const BUCKET_TTL: &str = "__ttl__";
+const MAX_RECORD_BYTES: usize = 60 * 1024;
+
+#[derive(Clone)]
+pub(crate) struct S3Tables {
+    pub(crate) client: PlatformTableClient,
+    pub(crate) buckets: TableId,
+    pub(crate) uploads: TableId,
+    pub(crate) parts: TableId,
+}
+
+impl S3Tables {
+    pub(crate) fn ensure(client: &PlatformTableClient) -> model::Result<Self> {
+        let ids = client.ensure_tables(&[s3_buckets_spec(), s3_uploads_spec(), s3_parts_spec()])?;
+        if ids.len() != 3 {
+            return Err(model::Error::backend_message(
+                "incomplete S3 platform tables bootstrap",
             ));
         }
-        let bytes = serde_json::to_vec(&Control::default()).map_err(model::Error::backend)?;
-        match persistent.records.apply(&[StateMutation {
-            key: "control".to_owned(),
-            condition: StateCondition::Missing,
-            value: Some(bytes),
-        }]) {
-            Ok(()) | Err(model::Error::Conflict(_)) => {}
-            Err(error) => return Err(error),
+        Ok(Self {
+            client: client.clone(),
+            buckets: ids[0],
+            uploads: ids[1],
+            parts: ids[2],
+        })
+    }
+}
+
+pub(crate) fn initialize(persistent: &crate::PersistentState) -> model::Result<(S3Tables, u64)> {
+    let tables = S3Tables::ensure(&persistent.tables)?;
+    let (_, bytes) = read_quota(&tables)?;
+    Ok((tables, bytes))
+}
+
+pub(super) fn read_quota(tables: &S3Tables) -> model::Result<(u64, u64)> {
+    let resp = tables.client.tables().get_item(&GetItemReq {
+        table_id: tables.buckets,
+        key: bucket_key(BUCKET_QUOTA, QUOTA_COUNTERS_KEY),
+        consistent_read: true,
+        projection_expr: None,
+        expr_attr_names: BTreeMap::new(),
+    })?;
+    let Some(item) = resp.item else {
+        return Ok((0, 0));
+    };
+    let read_u64 = |attr: &str| -> model::Result<u64> {
+        match item.get(attr) {
+            None => Ok(0),
+            Some(AttributeValue::N(raw)) => raw
+                .parse::<u64>()
+                .map_err(|_| model::Error::Corruption(format!("invalid S3 quota {attr}").into())),
+            Some(_) => Err(model::Error::Corruption(
+                format!("corrupt S3 quota {attr}").into(),
+            )),
         }
-    }
-    let bytes = persistent
-        .records
-        .load("control")?
-        .ok_or_else(|| model::Error::Corruption("missing multipart control".into()))?;
-    if bytes.len() > 1024 {
-        return Err(model::Error::Corruption(
-            "oversized multipart control".into(),
-        ));
-    }
-    let mut control: Control = serde_json::from_slice(&bytes)
-        .map_err(|_| model::Error::Corruption("invalid multipart control".into()))?;
-    if control.version != 1 {
-        return Err(model::Error::Corruption(
-            "unsupported multipart control".into(),
-        ));
-    }
-    if !control.dataset_indexed {
-        let mut after = None;
-        loop {
-            let page = persistent.records.list("u/", after.as_deref(), 32)?;
-            let mut changes = Vec::new();
-            for key in &page.keys {
-                let bytes = persistent.records.load(key)?.ok_or_else(|| {
-                    model::Error::Corruption(
-                        "missing multipart upload during index migration".into(),
-                    )
-                })?;
-                if bytes.len() > 60 * 1024 {
-                    return Err(model::Error::Corruption(
-                        "oversized multipart upload during index migration".into(),
-                    ));
-                }
-                let upload: Upload = serde_json::from_slice(&bytes).map_err(|_| {
-                    model::Error::Corruption(
-                        "invalid multipart upload during index migration".into(),
-                    )
-                })?;
-                if matches!(upload.phase, Phase::Open | Phase::Completing { .. }) {
-                    changes.push(StateMutation {
-                        key: dataset_key(&upload),
-                        condition: StateCondition::Any,
-                        value: Some(upload.id.into_bytes()),
-                    });
-                }
-            }
-            if !changes.is_empty() {
-                persistent.records.apply(&changes)?;
-            }
-            after = page.next_cursor;
-            if after.is_none() {
-                break;
-            }
-        }
-        control.dataset_indexed = true;
-        let value = serde_json::to_vec(&control).map_err(model::Error::backend)?;
-        persistent
-            .records
-            .apply(&[replacement("control".into(), &bytes, Some(value))])?;
-    }
-    Ok(control.bytes)
+    };
+    Ok((read_u64("slots")?, read_u64("bytes")?))
 }
 
 pub(super) fn encode(value: &impl Serialize) -> S3Result<Vec<u8>> {
@@ -93,79 +86,297 @@ pub(super) fn encode(value: &impl Serialize) -> S3Result<Vec<u8>> {
     }
     Ok(bytes)
 }
-pub(super) fn load<T: DeserializeOwned>(
-    state: &crate::server::State,
-    key: &str,
-) -> S3Result<Option<Loaded<T>>> {
-    let Some(bytes) = state
-        .config
-        .multipart
-        .persistent_state
-        .records
-        .load(key)
-        .map_err(error)?
-    else {
-        return Ok(None);
+
+pub(super) fn bucket_key(bucket: &str, record_key: &str) -> TableKey {
+    TableKey {
+        pk: KeyScalar::String(bucket.to_owned()),
+        sk: Some(KeyScalar::String(record_key.to_owned())),
+    }
+}
+
+pub(super) fn upload_table_key(id: &str) -> TableKey {
+    TableKey {
+        pk: KeyScalar::String(id.to_owned()),
+        sk: None,
+    }
+}
+
+pub(super) fn part_table_key(id: &str, number: i32) -> TableKey {
+    TableKey {
+        pk: KeyScalar::String(id.to_owned()),
+        sk: Some(KeyScalar::Number(number.to_string())),
+    }
+}
+
+pub(super) fn intent_sk(upload_id: &str, intent_id: &str) -> String {
+    format!("{upload_id}/{intent_id}")
+}
+
+pub(super) fn rev_cond(rev: ChunkId) -> ConditionExpr {
+    ConditionExpr {
+        expression: "rev = :rev".to_owned(),
+        expr_attr_names: BTreeMap::new(),
+        expr_attr_values: BTreeMap::from([(":rev".to_owned(), AttributeValue::B(rev.0.to_vec()))]),
+    }
+}
+
+pub(super) fn missing_cond(attr: &str) -> ConditionExpr {
+    ConditionExpr {
+        expression: format!("attribute_not_exists({attr})"),
+        expr_attr_names: BTreeMap::new(),
+        expr_attr_values: BTreeMap::new(),
+    }
+}
+
+pub(super) fn upload_ttl_secs(upload: &Upload, state: &crate::server::State) -> u64 {
+    upload
+        .session
+        .touched
+        .saturating_add(state.config.multipart.multipart_ttl.as_secs())
+}
+
+pub(super) fn build_upload_item(upload: &Upload, ttl_secs: u64) -> S3Result<(Item, ChunkId)> {
+    let bytes = encode(upload)?;
+    let rev = ChunkId::from_bytes(&bytes);
+    let mut item = BTreeMap::from([
+        ("upload_id".to_owned(), AttributeValue::S(upload.id.clone())),
+        ("val".to_owned(), AttributeValue::B(bytes)),
+        ("rev".to_owned(), AttributeValue::B(rev.0.to_vec())),
+        (
+            "ttl_secs".to_owned(),
+            AttributeValue::N(ttl_secs.to_string()),
+        ),
+    ]);
+    if matches!(upload.phase, Phase::Open | Phase::Completing { .. }) {
+        item.insert(
+            "dataset_key".to_owned(),
+            AttributeValue::S(dataset_key_val(upload.dataset)),
+        );
+        item.insert(
+            "object_sort".to_owned(),
+            AttributeValue::S(object_sort_key(upload)),
+        );
+    }
+    Ok((item, rev))
+}
+
+pub(super) fn build_part_item(
+    upload_id: &str,
+    record: &PartRecord,
+    ttl_secs: u64,
+) -> S3Result<(Item, ChunkId)> {
+    let bytes = encode(record)?;
+    let rev = ChunkId::from_bytes(&bytes);
+    let item = BTreeMap::from([
+        (
+            "upload_id".to_owned(),
+            AttributeValue::S(upload_id.to_owned()),
+        ),
+        (
+            "part_number".to_owned(),
+            AttributeValue::N(record.part.number.to_string()),
+        ),
+        ("val".to_owned(), AttributeValue::B(bytes)),
+        ("rev".to_owned(), AttributeValue::B(rev.0.to_vec())),
+        (
+            "ttl_secs".to_owned(),
+            AttributeValue::N(ttl_secs.to_string()),
+        ),
+    ]);
+    Ok((item, rev))
+}
+
+pub(super) fn build_bucket_item(
+    bucket: &str,
+    record_key: &str,
+    bytes: &[u8],
+) -> S3Result<(Item, ChunkId)> {
+    if bytes.len() > MAX_RECORD_BYTES {
+        return Err(s3s::s3_error!(
+            InvalidRequest,
+            "Native multipart record exceeds bound"
+        ));
+    }
+    let rev = ChunkId::from_bytes(bytes);
+    let item = BTreeMap::from([
+        ("bucket".to_owned(), AttributeValue::S(bucket.to_owned())),
+        (
+            "record_key".to_owned(),
+            AttributeValue::S(record_key.to_owned()),
+        ),
+        ("val".to_owned(), AttributeValue::B(bytes.to_vec())),
+        ("rev".to_owned(), AttributeValue::B(rev.0.to_vec())),
+    ]);
+    Ok((item, rev))
+}
+
+pub(super) fn decode_item<T: DeserializeOwned>(item: &Item) -> S3Result<Loaded<T>> {
+    let bytes = match item.get("val") {
+        Some(AttributeValue::B(b)) => b,
+        _ => {
+            return Err(s3s::s3_error!(
+                InternalError,
+                "Missing native multipart record value"
+            ));
+        }
     };
-    if bytes.len() > 60 * 1024 {
+    if bytes.len() > MAX_RECORD_BYTES {
         return Err(s3s::s3_error!(
             InternalError,
             "Oversized native multipart record"
         ));
     }
-    let value = serde_json::from_slice(&bytes).map_err(crate::server::internal)?;
-    Ok(Some(Loaded { value, bytes }))
+    let rev = match item.get("rev") {
+        Some(AttributeValue::B(b)) if b.len() == 32 => {
+            let mut raw = [0u8; 32];
+            raw.copy_from_slice(b);
+            ChunkId(raw)
+        }
+        _ => ChunkId::from_bytes(bytes),
+    };
+    let value = serde_json::from_slice(bytes).map_err(crate::server::internal)?;
+    Ok(Loaded { value, rev })
 }
-pub(super) fn replacement(key: String, old: &[u8], value: Option<Vec<u8>>) -> StateMutation {
-    StateMutation {
-        key,
-        condition: StateCondition::Revision(model::ChunkId::from_bytes(old)),
-        value,
-    }
-}
-pub(super) fn missing(key: String, value: Vec<u8>) -> StateMutation {
-    StateMutation {
-        key,
-        condition: StateCondition::Missing,
-        value: Some(value),
-    }
-}
-pub(super) fn remove(key: String) -> StateMutation {
-    StateMutation {
-        key,
-        condition: StateCondition::Any,
-        value: None,
-    }
-}
-pub(super) fn apply(state: &crate::server::State, changes: &[StateMutation]) -> model::Result<()> {
-    if changes.is_empty()
-        || changes.len() > contracts::state::MAX_STATE_MUTATIONS
-        || changes.iter().any(|change| {
-            change.key.is_empty()
-                || change.key.len() > contracts::state::MAX_STATE_KEY_BYTES
-                || change
-                    .value
-                    .as_ref()
-                    .is_some_and(|bytes| bytes.len() > contracts::state::MAX_ATOMIC_STATE_BYTES)
+
+pub(super) fn load_upload_raw(
+    state: &crate::server::State,
+    id: &str,
+) -> S3Result<Option<Loaded<Upload>>> {
+    let resp = state
+        .s3_tables
+        .client
+        .tables()
+        .get_item(&GetItemReq {
+            table_id: state.s3_tables.uploads,
+            key: upload_table_key(id),
+            consistent_read: true,
+            projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
         })
-    {
-        return Err(model::Error::InvalidArgument(
-            "invalid native multipart batch".into(),
-        ));
+        .map_err(error)?;
+    resp.item.as_ref().map(decode_item::<Upload>).transpose()
+}
+
+pub(super) fn load_intent(
+    state: &crate::server::State,
+    record_key: &str,
+) -> S3Result<Option<Loaded<Intent>>> {
+    let resp = state
+        .s3_tables
+        .client
+        .tables()
+        .get_item(&GetItemReq {
+            table_id: state.s3_tables.buckets,
+            key: bucket_key(BUCKET_INTENT, record_key),
+            consistent_read: true,
+            projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
+        })
+        .map_err(error)?;
+    resp.item.as_ref().map(decode_item::<Intent>).transpose()
+}
+
+pub(super) fn query_bucket_keys(
+    state: &crate::server::State,
+    bucket: &str,
+    sk_prefix: Option<&str>,
+    after: Option<&str>,
+    limit: usize,
+) -> S3Result<(Vec<String>, Option<String>)> {
+    let mut vals = BTreeMap::from([(":b".to_owned(), AttributeValue::S(bucket.to_owned()))]);
+    let expr = if let Some(a) = after {
+        vals.insert(":a".to_owned(), AttributeValue::S(a.to_owned()));
+        "bucket = :b AND record_key > :a".to_owned()
+    } else if let Some(p) = sk_prefix {
+        vals.insert(":p".to_owned(), AttributeValue::S(p.to_owned()));
+        "bucket = :b AND begins_with(record_key, :p)".to_owned()
+    } else {
+        "bucket = :b".to_owned()
+    };
+    let req_limit = limit.clamp(1, MAX_QUERY_LIMIT);
+    let resp = state
+        .s3_tables
+        .client
+        .tables()
+        .query(&QueryReq {
+            table_id: state.s3_tables.buckets,
+            index_name: None,
+            key_condition: KeyCondition {
+                expression: expr,
+                expr_attr_names: BTreeMap::new(),
+                expr_attr_values: vals,
+            },
+            filter: None,
+            projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
+            scan_index_forward: true,
+            consistent_read: true,
+            limit: req_limit,
+            exclusive_start_key: None,
+        })
+        .map_err(error)?;
+    let mut keys = Vec::with_capacity(resp.items.len());
+    for item in resp.items {
+        let Some(AttributeValue::S(rk)) = item.get("record_key") else {
+            return Err(s3s::s3_error!(InternalError));
+        };
+        if let Some(p) = sk_prefix
+            && !rk.starts_with(p)
+        {
+            break;
+        }
+        keys.push(rk.clone());
+    }
+    let next_cursor = (resp.last_evaluated_key.is_some() && keys.len() == req_limit)
+        .then(|| keys.last().cloned())
+        .flatten();
+    Ok((keys, next_cursor))
+}
+
+pub(super) fn delete_bucket_item(
+    state: &crate::server::State,
+    bucket: &str,
+    record_key: &str,
+) -> S3Result<()> {
+    state
+        .s3_tables
+        .client
+        .tables()
+        .delete_item(&DeleteItemReq {
+            table_id: state.s3_tables.buckets,
+            key: bucket_key(bucket, record_key),
+            condition: None,
+            return_values: ReturnValues::None,
+        })
+        .map_err(error)?;
+    Ok(())
+}
+
+pub(super) fn transact(
+    state: &crate::server::State,
+    items: Vec<TransactWriteAction>,
+) -> model::Result<()> {
+    if items.is_empty() {
+        return Ok(());
     }
     state
-        .config
-        .multipart
-        .persistent_state
-        .records
-        .apply(changes)
+        .s3_tables
+        .client
+        .tables()
+        .transact_write(&TransactWriteReq {
+            client_request_token: None,
+            items,
+        })?;
+    Ok(())
 }
+
 pub(super) fn error(error: model::Error) -> s3s::S3Error {
     match error {
         model::Error::Conflict(_) => s3s::s3_error!(OperationAborted),
         other => crate::object::storage_error(other),
     }
 }
+
 pub(super) fn request_branch_scope() -> S3Result<Option<contracts::branch::BranchSelector>> {
     let Some(sel) = crate::server::current_request_scope::<contracts::branch::BranchSelector>()
     else {
@@ -203,8 +414,7 @@ pub(super) fn load_upload(
 ) -> S3Result<Loaded<Upload>> {
     crate::server::safe_id(id)?;
     let req_branch = request_branch_scope()?;
-    let upload =
-        load::<Upload>(state, &upload_key(id))?.ok_or_else(|| s3s::s3_error!(NoSuchUpload))?;
+    let upload = load_upload_raw(state, id)?.ok_or_else(|| s3s::s3_error!(NoSuchUpload))?;
     if upload.value.id != id
         || upload.value.session.version != 1
         || upload.value.session.bucket != bucket
@@ -221,42 +431,77 @@ pub(super) fn load_upload(
     }
     Ok(upload)
 }
-pub(super) fn control(state: &crate::server::State) -> S3Result<Loaded<Control>> {
-    let control =
-        load::<Control>(state, "control")?.ok_or_else(|| s3s::s3_error!(InternalError))?;
-    if control.value.version != 1 {
-        return Err(s3s::s3_error!(InternalError));
+
+pub(super) fn touch_actions(
+    state: &crate::server::State,
+    upload: &Upload,
+    old_ttl_sk: &str,
+    actions: &mut Vec<TransactWriteAction>,
+) -> S3Result<()> {
+    let ttl = ttl_sk(upload);
+    if ttl != old_ttl_sk {
+        actions.push(TransactWriteAction::Delete {
+            table_id: state.s3_tables.buckets,
+            key: bucket_key(BUCKET_TTL, old_ttl_sk),
+            condition: None,
+        });
+        let (item, _) = build_bucket_item(BUCKET_TTL, &ttl, upload.id.as_bytes())?;
+        actions.push(TransactWriteAction::Put {
+            table_id: state.s3_tables.buckets,
+            item,
+            condition: None,
+        });
     }
-    Ok(control)
+    Ok(())
 }
-pub(super) fn touch_changes(upload: &Upload, old_ttl: &str, changes: &mut Vec<StateMutation>) {
-    let ttl = ttl_key(upload);
-    if ttl != old_ttl {
-        changes.push(remove(old_ttl.to_owned()));
-        changes.push(missing(ttl, upload.id.as_bytes().to_vec()));
-    }
-}
+
 pub(super) fn save_upload(
     state: &crate::server::State,
     upload: &mut Loaded<Upload>,
-    extra: &[StateMutation],
+    old_ttl_sk: &str,
+    extra: Vec<TransactWriteAction>,
 ) -> S3Result<()> {
-    let old: Upload = serde_json::from_slice(&upload.bytes).map_err(crate::server::internal)?;
-    upload.value.sequence = old
+    upload.value.sequence = upload
+        .value
         .sequence
         .checked_add(1)
         .ok_or_else(|| s3s::s3_error!(InternalError))?;
-    let bytes = encode(&upload.value)?;
-    let mut changes = vec![replacement(
-        upload_key(&upload.value.id),
-        &upload.bytes,
-        Some(bytes.clone()),
-    )];
-    touch_changes(&upload.value, &ttl_key(&old), &mut changes);
-    changes.extend_from_slice(extra);
-    apply(state, &changes).map_err(error)?;
-    upload.bytes = bytes.into();
+    let ttl = upload_ttl_secs(&upload.value, state);
+    let (item, new_rev) = build_upload_item(&upload.value, ttl)?;
+    let mut actions = Vec::with_capacity(extra.len() + 3);
+    actions.push(TransactWriteAction::Put {
+        table_id: state.s3_tables.uploads,
+        item,
+        condition: Some(rev_cond(upload.rev)),
+    });
+    touch_actions(state, &upload.value, old_ttl_sk, &mut actions)?;
+    actions.extend(extra);
+    transact(state, actions).map_err(error)?;
+    upload.rev = new_rev;
     Ok(())
+}
+
+pub(super) fn load_part_by_number(
+    state: &crate::server::State,
+    upload_id: &str,
+    number: i32,
+) -> S3Result<Option<Loaded<PartRecord>>> {
+    let resp = state
+        .s3_tables
+        .client
+        .tables()
+        .get_item(&GetItemReq {
+            table_id: state.s3_tables.parts,
+            key: part_table_key(upload_id, number),
+            consistent_read: true,
+            projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
+        })
+        .map_err(error)?;
+    resp.item
+        .as_ref()
+        .map(decode_item::<PartRecord>)
+        .transpose()
 }
 
 pub(super) fn load_part(
@@ -264,24 +509,33 @@ pub(super) fn load_part(
     upload: &Upload,
     number: i32,
 ) -> S3Result<Option<Loaded<PartRecord>>> {
-    let Some(part) = load::<PartRecord>(state, &part_key(&upload.id, number))? else {
+    let Some(part) = load_part_by_number(state, &upload.id, number)? else {
         return Ok(None);
     };
-    if part.value.dataset != upload.dataset
-        || part.value.part.version != 1
-        || part.value.part.number != number
-        || part.value.part.bytes > state.config.limits.max_object_bytes
-        || part.value.part.etag.len() != 32
-        || !part
-            .value
+    validate_part_record(state, upload, number, &part.value)?;
+    Ok(Some(part))
+}
+
+pub(super) fn validate_part_record(
+    state: &crate::server::State,
+    upload: &Upload,
+    expected_number: i32,
+    record: &PartRecord,
+) -> S3Result<()> {
+    if record.dataset != upload.dataset
+        || record.part.version != 1
+        || record.part.number != expected_number
+        || record.part.bytes > state.config.limits.max_object_bytes
+        || record.part.etag.len() != 32
+        || !record
             .part
             .etag
             .bytes()
             .all(|byte| byte.is_ascii_hexdigit())
-        || part.value.part.checksums.len() > 5
+        || record.part.checksums.len() > 5
     {
         return Err(s3s::s3_error!(InternalError));
     }
-    crate::server::safe_id(&part.value.part.data)?;
-    Ok(Some(part))
+    crate::server::safe_id(&record.part.data)?;
+    Ok(())
 }

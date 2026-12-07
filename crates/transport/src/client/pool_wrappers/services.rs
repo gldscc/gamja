@@ -1,10 +1,9 @@
 use crate::client::{
-    AgentClient, AgentPool, CatalogClient, StateClient,
+    AgentClient, AgentPool, CatalogClient,
     catalog::{RemoteCatalogLease, SharedDatasetLease},
     pool::{CachedClient, resolve_cached},
 };
 use contracts::{
-    StateMutation, StatePage, StateStore, StateValue,
     agent::{
         AgentAdmin, AgentStatus, AgentTelemetry, CapacityAnalysisDto, DeviceOpOutcome,
         DeviceOpRequest, NodeState, NodeStateRequest, OnlineGcReport, OnlineGcRequest,
@@ -13,42 +12,9 @@ use contracts::{
     },
     containers::{Container, Create, Directory, Kind as ContainerKind, UploadActivity},
     replication::{ReconcileReport, ReplicationStatus},
-    state::RecordVisit,
 };
 use model::{DatasetId, Result};
 use std::sync::Arc;
-
-/// Live hot-swapping [`StateStore`] backed by [`AgentPool`].
-#[derive(Clone)]
-pub struct PooledStateClient {
-    pub(in crate::client) pool: AgentPool,
-    pub(in crate::client) namespace: String,
-    pub(in crate::client) cached: CachedClient<StateClient>,
-}
-
-impl PooledStateClient {
-    fn current(&self) -> Result<Arc<StateClient>> {
-        resolve_cached(&self.pool, &self.cached, || {
-            self.pool.state_client(&self.namespace)
-        })
-    }
-
-    delegate_pooled! {
-        pub fn read_inline_batch(&self, keys: &[&str]) -> Result<Vec<Option<StateValue>>>;
-    }
-}
-
-impl StateStore for PooledStateClient {
-    delegate_pooled! {
-        fn load(&self, key: &str) -> Result<Option<StateValue>>;
-        fn load_batch(&self, keys: &[&str]) -> Result<Vec<Option<StateValue>>>;
-        fn read_inline(&self, visit: &mut RecordVisit<'_>) -> Result<()>;
-        fn save(&self, key: &str, bytes: &[u8]) -> Result<()>;
-        fn remove(&self, key: &str) -> Result<()>;
-        fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<StatePage>;
-        fn apply(&self, changes: &[StateMutation]) -> Result<()>;
-    }
-}
 
 /// Live hot-swapping [`Directory`] + [`UploadActivity`] backed by [`AgentPool`].
 #[derive(Clone)]

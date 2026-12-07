@@ -1,6 +1,6 @@
-//! WORM snapshot seal, restore, delete, and scope object collection for [`ShieldStateHandler`].
+//! WORM snapshot seal, restore, delete, and scope object collection for [`AgentShieldRpc`].
 
-use super::{super::shield::DEFAULT_AGENT_PRINCIPAL, ShieldStateHandler};
+use super::{super::shield::DEFAULT_AGENT_PRINCIPAL, AgentShieldRpc};
 use crate::lifecycle::resolve_target_datasets;
 use contracts::{
     MAX_OBJECT_BATCH,
@@ -12,7 +12,7 @@ use pool::{
 };
 use transport::{RestoreWormRequest, SealWormRequest};
 
-impl ShieldStateHandler {
+impl AgentShieldRpc {
     fn worm_store(&self) -> WormLockStore {
         WormLockStore::with_slab(
             self.runtime.blob().store().clone(),
@@ -20,9 +20,7 @@ impl ShieldStateHandler {
         )
     }
 
-    pub(super) fn handle_worm_seal(&self, bytes: &[u8]) -> Result<()> {
-        let req: SealWormRequest = serde_json::from_slice(bytes)
-            .map_err(|_| Error::InvalidArgument("invalid SealWormRequest JSON".into()))?;
+    pub(super) fn handle_worm_seal(&self, req: &SealWormRequest) -> Result<()> {
         req.validate()?;
         let sealed_at_ms = req.sealed_at_ms.unwrap_or_else(now_ms);
         let retain_secs = match req.retain_until_ms {
@@ -49,7 +47,7 @@ impl ShieldStateHandler {
             self.collect_scope_objects(&self.worm_store(), &req.target.scope)?;
         let seal_req = SealWormSnapshotReq {
             lock_id,
-            target: req.target,
+            target: req.target.clone(),
             sealed_at_ms,
             retain_secs,
             sealed_by,
@@ -60,9 +58,7 @@ impl ShieldStateHandler {
         Ok(())
     }
 
-    pub(super) fn handle_worm_restore(&self, bytes: &[u8]) -> Result<()> {
-        let req: RestoreWormRequest = serde_json::from_slice(bytes)
-            .map_err(|_| Error::InvalidArgument("invalid RestoreWormRequest JSON".into()))?;
+    pub(super) fn handle_worm_restore(&self, req: &RestoreWormRequest) -> Result<()> {
         req.validate()?;
         let worm = self.worm_store();
         if let Some(objects) = self.runtime.objects() {

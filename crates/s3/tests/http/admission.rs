@@ -41,34 +41,82 @@ fn reserve_tracker() -> (Arc<AtomicU64>, Arc<streaming::MemoryReserve>) {
     (used, reserve)
 }
 
-struct PausedCleanup(
-    Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
-    Mutex<std::sync::mpsc::Receiver<()>>,
-);
+struct PausedCleanup {
+    inner: MemTable,
+    tx: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    rx: Mutex<std::sync::mpsc::Receiver<()>>,
+}
 
-impl StateStore for PausedCleanup {
-    fn load(&self, key: &str) -> Result<Option<StateValue>> {
-        let v = b"{\"version\":1,\"dataset_indexed\":true,\"slots\":0,\"bytes\":0}";
-        Ok((key == "control").then(|| StateValue::from_static(v)))
+impl TablePort for PausedCleanup {
+    fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
+        self.inner.put_item(req)
     }
-    fn save(&self, _: &str, _: &[u8]) -> Result<()> {
-        unreachable!()
+    fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
+        self.inner.get_item(req)
     }
-    fn remove(&self, _: &str) -> Result<()> {
-        unreachable!()
+    fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
+        self.inner.update_item(req)
     }
-    fn apply(&self, _: &[StateMutation]) -> Result<()> {
-        unreachable!()
+    fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
+        self.inner.delete_item(req)
     }
-    fn list(&self, _: &str, _: Option<&str>, _: usize) -> Result<StatePage> {
-        if let Some(tx) = self.0.lock().unwrap().take() {
+    fn query(&self, req: &QueryReq) -> Result<QueryResp> {
+        if let Some(tx) = self.tx.lock().unwrap().take() {
             let _ = tx.send(());
-            self.1.lock().unwrap().recv().unwrap();
+            self.rx.lock().unwrap().recv().unwrap();
         }
-        Ok(StatePage {
-            keys: Vec::new(),
-            next_cursor: None,
-        })
+        self.inner.query(req)
+    }
+    fn scan(&self, req: &ScanReq) -> Result<ScanResp> {
+        self.inner.scan(req)
+    }
+    fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
+        self.inner.batch_get(req)
+    }
+    fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
+        self.inner.batch_write(req)
+    }
+    fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
+        self.inner.transact_write(req)
+    }
+    fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
+        self.inner.prepare_transact_item(req)
+    }
+    fn commit_transact(&self, req: &CommitTransactReq) -> Result<()> {
+        self.inner.commit_transact(req)
+    }
+    fn abort_transact(&self, req: &AbortTransactReq) -> Result<()> {
+        self.inner.abort_transact(req)
+    }
+    fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
+        self.inner.table_metrics(table_id)
+    }
+}
+
+impl PartitionDirectoryPort for PausedCleanup {
+    fn get_table_schema(&self, table_id: TableId) -> Result<TableSchema> {
+        self.inner.get_table_schema(table_id)
+    }
+    fn get_table_schema_by_name(&self, name: &TableName) -> Result<TableSchema> {
+        self.inner.get_table_schema_by_name(name)
+    }
+    fn get_directory(&self, table_id: TableId) -> Result<PartitionDirectorySnapshot> {
+        self.inner.get_directory(table_id)
+    }
+    fn route_key(&self, table_id: TableId, pk_bytes: &[u8]) -> Result<PartitionRange> {
+        self.inner.route_key(table_id, pk_bytes)
+    }
+    fn is_platform_managed_table(&self, table_id: TableId) -> Option<bool> {
+        self.inner.is_platform_managed_table(table_id)
+    }
+}
+
+impl PlatformTableEnsurePort for PausedCleanup {
+    fn ensure_platform_tables(
+        &self,
+        req: &EnsurePlatformTablesRequest,
+    ) -> Result<EnsurePlatformTablesReply> {
+        self.inner.ensure_platform_tables(req)
     }
 }
 
@@ -146,10 +194,11 @@ async fn bounded_admission_queues_timeouts_paused_cleanup_and_keepalive_rotation
     let (started, ready) = tokio::sync::oneshot::channel();
     let (release, blocked) = std::sync::mpsc::channel();
     let st = PersistentState {
-        records: Arc::new(PausedCleanup(
-            Mutex::new(Some(started)),
-            Mutex::new(blocked),
-        )),
+        tables: PlatformTableClient::from_unified(Arc::new(PausedCleanup {
+            inner: MemTable::new(),
+            tx: Mutex::new(Some(started)),
+            rx: Mutex::new(blocked),
+        })),
         parts: store.clone(),
     };
     let srv = Running::start_cfg(store, dir.path(), |c| c.multipart.persistent_state = st).await;

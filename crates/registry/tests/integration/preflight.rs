@@ -1,5 +1,5 @@
 use crate::support::*;
-use contracts::StateStore;
+use contracts::table::PlatformTableClient;
 use std::{net::SocketAddr, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -33,8 +33,8 @@ async fn paused(
     (sock, head)
 }
 
-fn no_staging(recs: &dyn StateStore) {
-    assert!(recs.list("intent/", None, 128).unwrap().keys.is_empty());
+fn no_staging(recs: &PlatformTableClient) {
+    assert!(list_upload_keys(recs, "intent/").is_empty());
 }
 
 #[tokio::test]
@@ -45,9 +45,9 @@ async fn preflight_rejects_invalid_headers_without_staging_and_rechecks_concurre
         (c.max_blob_bytes, c.max_patch_bytes, c.max_spool_bytes) = (1024, 64, 1024);
     })
     .await;
-    let recs = p.protocol_records("registry-state").unwrap();
+    let recs = &srv.tables;
 
-    // 1. Invalid uploads reject paused Expect: 100-continue bodies without staging or mutating control.
+    // 1. Invalid uploads reject paused Expect: 100-continue bodies without staging or mutating quota.
     let loc = srv.begin("preflight").await;
     assert_eq!(
         srv.req("PATCH", &path(&loc), b"abc", &[], Some("writer"))
@@ -55,7 +55,7 @@ async fn preflight_rejects_invalid_headers_without_staging_and_rechecks_concurre
             .status,
         202
     );
-    let c0 = recs.load("control").unwrap();
+    let c0 = ctl(recs);
     let unknown = "/v2/preflight/blobs/uploads/00000000-0000-0000-0000-000000000000";
     let lp = path(&loc);
     let wrong_repo = lp.replace("/preflight/", "/other/");
@@ -89,9 +89,9 @@ async fn preflight_rejects_invalid_headers_without_staging_and_rechecks_concurre
         if let Some(sub) = sub {
             assert!(h.to_lowercase().contains(sub));
         }
-        no_staging(recs.as_ref());
+        no_staging(recs);
     }
-    assert_eq!(recs.load("control").unwrap(), c0);
+    assert_eq!(ctl(recs), c0);
 
     for (field, val, want) in [
         ("expires", serde_json::json!(0), 404),
@@ -104,16 +104,16 @@ async fn preflight_rejects_invalid_headers_without_staging_and_rechecks_concurre
         let loc = srv.begin("preflight").await;
         let key = format!("upload/{}", path(&loc).rsplit('/').next().unwrap());
         let mut row: serde_json::Value =
-            serde_json::from_slice(&recs.load(&key).unwrap().unwrap()).unwrap();
+            serde_json::from_slice(&load_upload_val(recs, &key).unwrap()).unwrap();
         row[field] = val;
-        recs.save(&key, &serde_json::to_vec(&row).unwrap()).unwrap();
-        let c0 = recs.load("control").unwrap();
+        save_upload_val(recs, &key, &serde_json::to_vec(&row).unwrap());
+        let c0 = ctl(recs);
         let (_s, h) = paused(srv.address, "PATCH", &path(&loc), "writer", 1, "").await;
         assert!(h.starts_with(&format!("HTTP/1.1 {want} ")) && !h.contains("100 Continue"));
-        no_staging(recs.as_ref());
-        assert_eq!(recs.load("control").unwrap(), c0);
+        no_staging(recs);
+        assert_eq!(ctl(recs), c0);
     }
-    let c0 = recs.load("control").unwrap();
+    let c0 = ctl(recs);
     let (_s, h) = paused(
         srv.address,
         "POST",
@@ -124,12 +124,9 @@ async fn preflight_rejects_invalid_headers_without_staging_and_rechecks_concurre
     )
     .await;
     assert!(h.starts_with("HTTP/1.1 413 "));
-    no_staging(recs.as_ref());
+    no_staging(recs);
     assert_eq!(
-        (
-            recs.load("control").unwrap(),
-            p.blob().stats().unwrap().pending_operations
-        ),
+        (ctl(recs), p.blob().stats().unwrap().pending_operations),
         (c0, 0)
     );
 
@@ -145,13 +142,13 @@ async fn preflight_rejects_invalid_headers_without_staging_and_rechecks_concurre
     )
     .await;
     assert!(h.starts_with("HTTP/1.1 100 "));
-    no_staging(recs.as_ref());
+    no_staging(recs);
     assert_eq!(srv.patch(&loc, b"b", Some("0-0")).await.status, 202);
     sock.write_all(b"a").await.unwrap();
     let rej = read_head(&mut sock).await;
     assert!(rej.starts_with("HTTP/1.1 416 ") && rej.to_lowercase().contains("range: 0-0\r\n"));
     drop(sock);
-    no_staging(recs.as_ref());
+    no_staging(recs);
     let done = srv.put(&param(&loc, "digest", &digest(b"b")), &[]).await;
     assert_eq!(done.status, 201);
     assert_eq!(srv.get(&path(&done.location())).await.body, b"b");
@@ -175,12 +172,12 @@ async fn preflight_rejects_invalid_headers_without_staging_and_rechecks_concurre
     sock.write_all(b"0\r\n\r\n").await.unwrap();
     assert!(read_head(&mut sock).await.starts_with("HTTP/1.1 404 "));
     drop(sock);
-    no_staging(recs.as_ref());
+    no_staging(recs);
     srv.stop().await;
 
     // 3. Streamed (> inline buffer) concurrent range conflict cleans up staged object and intent.
     let objs = p.tenant_protocol_objects("stream-conflict-blobs").unwrap();
-    let srecs = p.protocol_records("stream-conflict-state").unwrap();
+    let srecs = mem_tables();
     let ssrv = Running::with_stores(objs.clone(), srecs.clone(), |c| {
         c.stream_buffer_bytes = 4096;
         c.stream_buffer_count = 1;
@@ -209,7 +206,7 @@ async fn preflight_rejects_invalid_headers_without_staging_and_rechecks_concurre
     let rej = read_head(&mut sock).await;
     assert!(rej.starts_with("HTTP/1.1 416 "));
     drop(sock);
-    no_staging(srecs.as_ref());
+    no_staging(&srecs);
     assert_eq!(
         objs.list_objects(DATASET, "upload-data/", None, 128)
             .unwrap()
@@ -224,8 +221,8 @@ async fn preflight_rejects_invalid_headers_without_staging_and_rechecks_concurre
     assert_eq!(ssrv.get(&path(&done.location())).await.body, winner);
     assert_eq!(
         (
-            ctl(srecs.as_ref()).0,
-            ctl(srecs.as_ref()).1 - ssrv.gateway.leased_spool_bytes()
+            ctl(&srecs).0,
+            ctl(&srecs).1 - ssrv.gateway.leased_spool_bytes()
         ),
         (0, 0)
     );
@@ -236,5 +233,5 @@ async fn preflight_rejects_invalid_headers_without_staging_and_rechecks_concurre
             .is_empty()
     );
     ssrv.stop().await;
-    assert_eq!(ctl(srecs.as_ref()), (0, 0));
+    assert_eq!(ctl(&srecs), (0, 0));
 }

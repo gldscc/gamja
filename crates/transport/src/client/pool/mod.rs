@@ -5,7 +5,7 @@
 //! - Dynamic topology/TLS updates pushed by the Slice 5B `gamja-controller` discovery watcher
 //!   and background certificate renewal loop without restarting gateways or `gamja-console`.
 //!
-//! Also provides [`PooledObjectClient`], [`PooledStateClient`], [`PooledFilesClient`],
+//! Also provides [`PooledObjectClient`], [`PooledFilesClient`],
 //! [`PooledCatalogClient`], [`PooledAgentClient`], and [`PooledTableClient`] wrappers that
 //! cache active HTTP/1.1 keep-alive clients per pool generation and transparently rebuild on
 //! endpoint failover, partition split, or live mTLS certificate renewal.
@@ -34,7 +34,6 @@ use std::{
 
 pub use super::pool_wrappers::{
     PooledAgentClient, PooledCatalogClient, PooledFilesClient, PooledObjectClient,
-    PooledStateClient,
 };
 pub(super) use cache::{CachedClient, resolve_cached};
 pub use direct::DirectPeerPool;
@@ -128,7 +127,6 @@ struct PoolInner {
     changed_lock: Mutex<u64>,
     changed: Condvar,
     primary_connection: CachedClient<super::Connection>,
-    shield_state: CachedClient<crate::client::StateClient>,
     peer_connections: ShardedCache<SocketAddr, (u64, Arc<super::Connection>)>,
     peer_connect_lock: parking_lot::Mutex<()>,
 }
@@ -162,7 +160,6 @@ impl AgentPool {
                 changed_lock: Mutex::new(1),
                 changed: Condvar::new(),
                 primary_connection: Arc::new(ArcSwapOption::empty()),
-                shield_state: Arc::new(ArcSwapOption::empty()),
                 peer_connections: ShardedCache::new(DEFAULT_PEER_CONNECTION_CACHE_CAPACITY),
                 peer_connect_lock: parking_lot::Mutex::new(()),
             }),
@@ -291,12 +288,6 @@ impl AgentPool {
                 .filter(|entry| entry.0 >= generation)
                 .cloned()
         });
-        self.inner.shield_state.rcu(|current| {
-            current
-                .as_ref()
-                .filter(|entry| entry.0 >= generation)
-                .cloned()
-        });
         {
             let _peer_guard = self.inner.peer_connect_lock.lock();
             self.inner.peer_connections.clear();
@@ -378,10 +369,6 @@ impl AgentPool {
             return Ok(ep.clone());
         }
         select_primary(&state.endpoints).cloned()
-    }
-
-    pub(super) fn pool_config(&self) -> AgentPoolConfig {
-        self.inner.state.load().config.clone()
     }
 
     pub(super) fn primary_connection(&self) -> Result<super::Connection> {

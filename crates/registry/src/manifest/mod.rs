@@ -5,9 +5,10 @@ mod put;
 
 use crate::{
     server::{Gateway, State},
-    storage::load,
+    storage,
     wire::{self, Error, Reply, Result},
 };
+use model::ChunkId;
 use serde::{Deserialize, Serialize};
 
 pub(crate) use delete::{cleanup, remove};
@@ -31,40 +32,12 @@ pub(crate) struct Tag {
     pub name: String,
 }
 
-pub(crate) fn mkey(repo: &str, digest: &str) -> String {
-    format!(
-        "m/{}/{}",
-        model::hex::encode(repo.as_bytes()),
-        wire::digest_hex(digest)
-    )
-}
-
-pub(crate) fn tprefix(repo: &str) -> String {
-    format!("t/{}/", model::hex::encode(repo.as_bytes()))
-}
-
-pub(crate) fn tkey(repo: &str, tag: &str) -> String {
-    format!("{}{}!{}", tprefix(repo), tag.to_ascii_lowercase(), tag)
-}
-
-pub(crate) fn fprefix(repo: &str, subject: &str) -> String {
-    format!(
-        "f/{}/{}/",
-        model::hex::encode(repo.as_bytes()),
-        wire::digest_hex(subject)
-    )
-}
-
-pub(super) fn fkey(repo: &str, subject: &str, digest: &str) -> String {
-    format!("{}{}", fprefix(repo, subject), wire::digest_hex(digest))
-}
-
-pub(crate) fn revision(raw: &[u8]) -> String {
-    model::hex::encode(&model::ChunkId::from_bytes(raw).0)
+pub(crate) fn revision(rev: ChunkId) -> String {
+    model::hex::encode(&rev.0)
 }
 
 pub(crate) fn by_digest(state: &State, repo: &str, digest: &str) -> Result<Record> {
-    load::<Record>(state, &mkey(repo, digest))?
+    storage::load_manifest(state, repo, digest)?
         .map(|(record, _)| record)
         .ok_or_else(|| Error::new(404, "MANIFEST_UNKNOWN", "manifest unknown in repository"))
 }
@@ -73,7 +46,7 @@ pub(crate) fn resolve(state: &State, repo: &str, reference: &str) -> Result<Reco
     if reference.starts_with("sha256:") {
         return by_digest(state, repo, reference);
     }
-    let (tag, _) = load::<Tag>(state, &tkey(repo, reference))?
+    let (tag, _) = storage::load_tag(state, repo, reference)?
         .ok_or_else(|| Error::new(404, "MANIFEST_UNKNOWN", "manifest tag unknown"))?;
     let record = by_digest(state, repo, &tag.digest)?;
     if record.incarnation != tag.incarnation {

@@ -1,6 +1,17 @@
 #![allow(clippy::disallowed_types)]
 use crate::support::*;
-use contracts::{StateMutation, StatePage, StateStore};
+use contracts::{
+    table::{
+        AbortTransactReq, AttributeValue, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
+        CommitTransactReq, DeleteItemReq, DeleteItemResp, EnsurePlatformTablesReply,
+        EnsurePlatformTablesRequest, GetItemReq, GetItemResp, PartitionDirectoryPort,
+        PartitionDirectorySnapshot, PartitionRange, PlatformTableClient, PlatformTableEnsurePort,
+        PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp, QueryReq, QueryResp,
+        ScanReq, ScanResp, TableId, TableMetricsSnapshot, TableName, TablePort, TableSchema,
+        TransactWriteAction, TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
+    },
+    test_support::MemTable,
+};
 use model::{Error, Result};
 use std::{
     sync::{
@@ -29,52 +40,117 @@ impl Drop for ReleaseOnDrop {
     }
 }
 
+#[derive(Default)]
 struct LostReplies {
-    inner: Arc<dyn StateStore>,
+    inner: MemTable,
     remaining: AtomicUsize,
 }
-impl StateStore for LostReplies {
-    fn load(&self, k: &str) -> Result<Option<contracts::StateValue>> {
-        self.inner.load(k)
+impl LostReplies {
+    fn client(self: &Arc<Self>) -> PlatformTableClient {
+        PlatformTableClient::from_unified(Arc::clone(self))
     }
-    fn save(&self, k: &str, v: &[u8]) -> Result<()> {
-        self.inner.save(k, v)
+}
+impl TablePort for LostReplies {
+    fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
+        self.inner.put_item(req)
     }
-    fn remove(&self, k: &str) -> Result<()> {
-        self.inner.remove(k)
+    fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
+        self.inner.get_item(req)
     }
-    fn list(&self, p: &str, a: Option<&str>, l: usize) -> Result<StatePage> {
-        self.inner.list(p, a, l)
+    fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
+        self.inner.update_item(req)
     }
-    fn apply(&self, ch: &[StateMutation]) -> Result<()> {
-        let part_add = ch
-            .iter()
-            .any(|c| c.key.starts_with("part/") && c.value.is_some());
-        let frozen = ch.iter().any(|c| {
-            c.key.starts_with("upload/")
-                && c.value.as_ref().is_some_and(|b| {
-                    serde_json::from_slice::<serde_json::Value>(b)
-                        .is_ok_and(|v| v["phase"] == "finalizing")
-                })
+    fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
+        self.inner.delete_item(req)
+    }
+    fn query(&self, req: &QueryReq) -> Result<QueryResp> {
+        self.inner.query(req)
+    }
+    fn scan(&self, req: &ScanReq) -> Result<ScanResp> {
+        self.inner.scan(req)
+    }
+    fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
+        self.inner.batch_get(req)
+    }
+    fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
+        self.inner.batch_write(req)
+    }
+    fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
+        let part_add = req.items.iter().any(|a| match a {
+            TransactWriteAction::Put { item, .. } => matches!(
+                item.get("upload_key"),
+                Some(AttributeValue::S(k)) if k.starts_with("part/")
+            ),
+            _ => false,
         });
-        let cleaned = ch
-            .iter()
-            .any(|c| c.key.starts_with("part/") && c.value.is_none())
-            && ch
-                .iter()
-                .any(|c| c.key.starts_with("gc/") && c.value.is_none());
+        let frozen = req.items.iter().any(|a| match a {
+            TransactWriteAction::Put { item, .. } => {
+                matches!(item.get("upload_key"), Some(AttributeValue::S(k)) if k.starts_with("upload/"))
+                    && matches!(item.get("val"), Some(AttributeValue::B(b)) if serde_json::from_slice::<serde_json::Value>(b).is_ok_and(|v| v["phase"] == "finalizing"))
+            }
+            _ => false,
+        });
+        let part_del = req.items.iter().any(|a| match a {
+            TransactWriteAction::Delete { key, .. } => {
+                matches!(&key.pk, contracts::table::KeyScalar::String(k) if k.starts_with("part/"))
+            }
+            _ => false,
+        });
+        let gc_del = req.items.iter().any(|a| match a {
+            TransactWriteAction::Delete { key, .. } => {
+                matches!(&key.pk, contracts::table::KeyScalar::String(k) if k.starts_with("gc/"))
+            }
+            _ => false,
+        });
         let flag = if part_add && frozen {
             1
-        } else if cleaned {
+        } else if part_del && gc_del {
             2
         } else {
             0
         };
-        self.inner.apply(ch)?;
+        let resp = self.inner.transact_write(req)?;
         if flag != 0 && self.remaining.fetch_and(!flag, Ordering::AcqRel) & flag != 0 {
             return Err(Error::OutcomeUnknown("injected state reply loss".into()));
         }
-        Ok(())
+        Ok(resp)
+    }
+    fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
+        self.inner.prepare_transact_item(req)
+    }
+    fn commit_transact(&self, req: &CommitTransactReq) -> Result<()> {
+        self.inner.commit_transact(req)
+    }
+    fn abort_transact(&self, req: &AbortTransactReq) -> Result<()> {
+        self.inner.abort_transact(req)
+    }
+    fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
+        self.inner.table_metrics(table_id)
+    }
+}
+impl PartitionDirectoryPort for LostReplies {
+    fn get_table_schema(&self, table_id: TableId) -> Result<TableSchema> {
+        self.inner.get_table_schema(table_id)
+    }
+    fn get_table_schema_by_name(&self, name: &TableName) -> Result<TableSchema> {
+        self.inner.get_table_schema_by_name(name)
+    }
+    fn get_directory(&self, table_id: TableId) -> Result<PartitionDirectorySnapshot> {
+        self.inner.get_directory(table_id)
+    }
+    fn route_key(&self, table_id: TableId, pk_bytes: &[u8]) -> Result<PartitionRange> {
+        self.inner.route_key(table_id, pk_bytes)
+    }
+    fn is_platform_managed_table(&self, table_id: TableId) -> Option<bool> {
+        self.inner.is_platform_managed_table(table_id)
+    }
+}
+impl PlatformTableEnsurePort for LostReplies {
+    fn ensure_platform_tables(
+        &self,
+        req: &EnsurePlatformTablesRequest,
+    ) -> Result<EnsurePlatformTablesReply> {
+        self.inner.ensure_platform_tables(req)
     }
 }
 
@@ -86,10 +162,15 @@ async fn durable_terminal_cleanup_gc_and_lost_replies_survive_reopen_without_ret
     let (d1, d2) = (digest(body), digest(b"second durable layer"));
     let fault_body = vec![7u8; 65536];
     let first_target;
+    let recs = mem_tables();
+    let frec = Arc::new(LostReplies {
+        inner: MemTable::new(),
+        remaining: AtomicUsize::new(3),
+    });
+    let fclient = frec.client();
     {
         let p = pool(&img);
         // 1. Terminal commit releases repo lock before cleanup; failed cleanup leaves GC marker.
-        let recs = p.protocol_records("registry-state").unwrap();
         let gate = Arc::new(CleanupGate {
             armed: AtomicUsize::new(1),
             entered: tokio::sync::Notify::new(),
@@ -123,12 +204,13 @@ async fn durable_terminal_cleanup_gc_and_lost_replies_survive_reopen_without_ret
 
         let id = path(&first).rsplit('/').next().unwrap().to_owned();
         let up: serde_json::Value =
-            serde_json::from_slice(&recs.load(&format!("upload/{id}")).unwrap().unwrap()).unwrap();
+            serde_json::from_slice(&load_upload_val(&recs, &format!("upload/{id}")).unwrap())
+                .unwrap();
         assert_eq!(
             (up["phase"].as_str(), up["digest"].as_str()),
             (Some("complete"), Some(d1.as_str()))
         );
-        assert!(recs.load(&format!("gc/{id}")).unwrap().is_some());
+        assert!(load_upload_val(&recs, &format!("gc/{id}")).is_some());
 
         tokio::time::timeout(Duration::from_secs(3), async {
             assert_eq!(srv.blob("shared", b"second durable layer").await, d2);
@@ -145,21 +227,17 @@ async fn durable_terminal_cleanup_gc_and_lost_replies_survive_reopen_without_ret
         assert_eq!(srv.put(&first_target, &[]).await.status, 201);
         assert_eq!(
             (
-                ctl(recs.as_ref()).0,
-                ctl(recs.as_ref()).1 - srv.gateway.leased_spool_bytes()
+                ctl(&recs).0,
+                ctl(&recs).1 - srv.gateway.leased_spool_bytes()
             ),
             (0, body.len() as u64)
         );
-        assert!(recs.load(&format!("gc/{id}")).unwrap().is_some());
+        assert!(load_upload_val(&recs, &format!("gc/{id}")).is_some());
         srv.stop().await;
 
         // 2. Lost committed replies during freeze & cleanup resolve once without quota drift.
-        let frec = Arc::new(LostReplies {
-            inner: p.protocol_records("fault-state").unwrap(),
-            remaining: AtomicUsize::new(3),
-        });
         let fobj = p.tenant_protocol_objects("fault-blobs").unwrap();
-        let fsrv = Running::with_stores(fobj, frec.clone(), |_| {}).await;
+        let fsrv = Running::with_stores(fobj, fclient.clone(), |_| {}).await;
         let tgt = param(&fsrv.begin("faults").await, "digest", &digest(&fault_body));
         assert_eq!(fsrv.put(&tgt, &fault_body).await.status, 201);
         assert_eq!(frec.remaining.load(Ordering::Acquire), 0);
@@ -168,24 +246,21 @@ async fn durable_terminal_cleanup_gc_and_lost_replies_survive_reopen_without_ret
         assert_eq!(p.raw_store().generation().unwrap(), gen0);
         assert_eq!(
             (
-                ctl(frec.as_ref()).0,
-                ctl(frec.as_ref()).1 - fsrv.gateway.leased_spool_bytes()
+                ctl(&fclient).0,
+                ctl(&fclient).1 - fsrv.gateway.leased_spool_bytes()
             ),
             (0, 0)
         );
         for pfx in ["gc/", "part/", "intent/"] {
-            assert!(frec.list(pfx, None, 128).unwrap().keys.is_empty());
+            assert!(list_upload_keys(&fclient, pfx).is_empty());
         }
         fsrv.stop().await;
-        assert_eq!(ctl(frec.as_ref()), (0, 0));
+        assert_eq!(ctl(&fclient), (0, 0));
     }
 
     // 3. Reopen verifies lost-reply durability, recovers failed GC cleanup, and zero-commit retry.
     let p = pool::Pool::open(&[img], volume::Limits::default()).unwrap();
-    assert_eq!(
-        ctl(p.protocol_records("fault-state").unwrap().as_ref()).1,
-        0
-    );
+    assert_eq!(ctl(&fclient).1, 0);
     let fobj = p.tenant_protocol_objects("fault-blobs").unwrap();
     let fk = format!(
         "r/{}/blobs/{}",
@@ -197,17 +272,16 @@ async fn durable_terminal_cleanup_gc_and_lost_replies_survive_reopen_without_ret
     fobj.get_range(&obj, 0, obj.size, &mut got).unwrap();
     assert_eq!(got, fault_body);
 
-    let srv = Running::start(&p).await;
-    let recs = p.protocol_records("registry-state").unwrap();
+    let o = p.tenant_protocol_objects("registry-blobs").unwrap();
+    let srv = Running::with_stores(o, recs.clone(), |_| {}).await;
     tokio::time::timeout(Duration::from_secs(3), async {
-        while !recs.list("gc/", None, 128).unwrap().keys.is_empty() || ctl(recs.as_ref()) != (0, 0)
-        {
+        while !list_upload_keys(&recs, "gc/").is_empty() || ctl(&recs) != (0, 0) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
     .expect("restart cleanup must recover gc marker and flush spool lease");
-    assert_eq!(ctl(recs.as_ref()), (0, 0));
+    assert_eq!(ctl(&recs), (0, 0));
     let gen0 = p.raw_store().generation().unwrap();
     assert_eq!(srv.put(&first_target, &[]).await.status, 201);
     assert_eq!(p.raw_store().generation().unwrap(), gen0);

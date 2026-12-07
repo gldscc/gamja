@@ -744,52 +744,26 @@ fn builtin_peer_policies_match_all_roles_routes_and_state_namespaces() {
         })
         .unwrap();
 
-        // Check state namespace parity against STATE_NAMESPACES SSOT.
-        for ns in [
-            "authz",
-            "authz-resource",
-            "identity",
-            "s3-state",
-            "nfs-ds1",
-            "nfs-",
-            "registry",
-            "webdav-locks",
-            "web-multipart",
-            "__gamja_shield",
-            "__gamja_branch",
-            "__gamja_table_branch",
-            "__gamja_auto_rag",
-            "__gamja_projection",
-            "branches",
-            "projections",
-            "autorag",
-            "unknown-ns",
-        ] {
-            let expected = crate::state::state_namespace_access_by_role_name(role, ns);
-            let res = format!("arn:gamja:state:::{ns}");
-            let can_read = evaluate(
+        // Legacy /v1/state route and peer:State{Read,Write} actions are purged for all roles.
+        assert!(
+            !evaluate(
                 &set,
-                &RequestContext::new(&peer, "peer:StateRead", &res, 100),
+                &RequestContext::new(&peer, "peer:RpcInvoke", "arn:gamja:rpc:::/v1/state", 100),
                 &mut NoTrace,
             )
-            .is_allow();
-            let can_write = evaluate(
-                &set,
-                &RequestContext::new(&peer, "peer:StateWrite", &res, 100),
-                &mut NoTrace,
-            )
-            .is_allow();
-            match expected {
-                None => {
-                    assert!(!can_read && !can_write, "role={role} ns={ns} must deny");
-                }
-                Some(true) => {
-                    assert!(can_read && !can_write, "role={role} ns={ns} must be ro");
-                }
-                Some(false) => {
-                    assert!(can_read && can_write, "role={role} ns={ns} must be rw");
-                }
-            }
+            .is_allow(),
+            "role={role} must deny purged /v1/state"
+        );
+        for action in ["peer:StateRead", "peer:StateWrite"] {
+            assert!(
+                !evaluate(
+                    &set,
+                    &RequestContext::new(&peer, action, "arn:gamja:state:::identity", 100),
+                    &mut NoTrace,
+                )
+                .is_allow(),
+                "role={role} must deny purged {action}"
+            );
         }
 
         // Check Console AgentAdmin conditional opt-in.

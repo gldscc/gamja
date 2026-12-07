@@ -3,7 +3,7 @@
 //!
 //! Connects remotely to `gamja-agent:7000` via `transport::bootstrap` (`GAMJA_CONTROLLER`+
 //! `GAMJA_JOIN_TOKEN` or direct `GAMJA_AGENT`), routing exports through `nfs::remote::RemoteExports`
-//! over `FilesClient` + `CatalogClient` + `StateClient(nfs-<dataset>)`, with explicit CIDR
+//! over `FilesClient` + `CatalogClient` + `_gamja.nfs.leases`, with explicit CIDR
 //! `allowed_peers` enforcement and ZERO `pool`/`volume`/`kv`/`filesystem`/`s3`/`auth` deps.
 
 pub mod config;
@@ -13,7 +13,7 @@ mod quarantine;
 
 pub use config::NfsGatewayConfig;
 pub use gateway::NfsGatewayNode;
-pub use projection::{PROJECTION_STATE_NS, ProjectionMountContext};
+pub use projection::ProjectionMountContext;
 pub use quarantine::{DEFAULT_NFS_PRINCIPAL, ROOT_NFS_PRINCIPAL};
 
 use gateway_kit::{CliSpec, GatewayConfig, SyncGateway};

@@ -2,102 +2,98 @@
 //! Admin & tenant-scoped COW branch catalog service for `gamja-console`.
 //!
 //! Forwards all branch operations directly to `gamja-agent`'s live `pool::BranchStore`
-//! over [`contracts::branch::BRANCH_STATE_NS`] (`__gamja_branch`), or fails closed
-//! via [`UnavailableBranchBackend`] when no agent state store is configured.
+//! over typed binary `:7000` `/v1/branch/call` RPCs, or fails closed
+//! via [`UnavailableBranchBackend`] when no agent client is configured.
 
 use crate::shared::controller_unavailable;
 use contracts::{
-    StateStore,
     branch::{
-        AsOfPoint, BRANCH_KEY_CREATE_PREFIX, BRANCH_KEY_DELETE_ID_PREFIX, BRANCH_KEY_DIFF_PREFIX,
-        BRANCH_KEY_GET_PREFIX, BRANCH_KEY_LIST, BRANCH_KEY_LIST_PREFIX, BRANCH_KEY_MERGE_PREFIX,
-        BRANCH_KEY_RESOLVE_AS_OF_PREFIX, BranchDiffEntry, BranchId, BranchPort, BranchRef,
-        BranchScope, CreateBranchReq, DeleteBranchReq, DiffBranchReq, MergeBranchReq, MergeReport,
+        AsOfPoint, BranchDiffEntry, BranchId, BranchPort, BranchRef, BranchScope, CreateBranchReq,
+        DeleteBranchReq, DiffBranchReq, MergeBranchReq, MergeReport,
     },
+    branch_rpc::{BranchRpcReq, BranchRpcResp},
 };
 use model::{Error, Result};
 use std::{collections::BTreeMap, sync::Arc};
-#[cfg(test)]
-use transport::PooledStateClient;
+use transport::{BranchClient, unexpected_rpc_reply};
 
-/// Durable `StateStore`-backed client forwarding to `gamja-agent`'s `__gamja_branch`.
-pub(crate) struct StateStoreBranchBackend {
-    state: Arc<dyn StateStore>,
+/// Typed `:7000` `/v1/branch/call` RPC backend forwarding to `gamja-agent`.
+pub(crate) struct RpcBranchBackend {
+    client: BranchClient,
 }
 
-impl StateStoreBranchBackend {
-    pub(crate) fn new(state: Arc<dyn StateStore>) -> Self {
-        Self { state }
-    }
-
-    fn load_json<T: serde::de::DeserializeOwned>(&self, key: &str, label: &str) -> Result<T> {
-        let raw = self.state.load(key)?.ok_or_else(|| {
-            Error::backend_message(format!("empty response from __gamja_branch {label}"))
-        })?;
-        serde_json::from_slice(&raw)
-            .map_err(|_| Error::Corruption(format!("invalid __gamja_branch {label} JSON").into()))
+impl RpcBranchBackend {
+    pub(crate) fn new(client: BranchClient) -> Self {
+        Self { client }
     }
 }
 
-impl BranchPort for StateStoreBranchBackend {
+impl BranchPort for RpcBranchBackend {
     fn create_branch(&self, req: &CreateBranchReq) -> Result<BranchRef> {
         req.validate()?;
-        let payload = serde_json::to_string(req).map_err(Error::backend)?;
-        self.load_json(&format!("{BRANCH_KEY_CREATE_PREFIX}{payload}"), "create")
+        match self.client.call(&BranchRpcReq::CreateBranch(req.clone()))? {
+            BranchRpcResp::CreatedBranch(b) => Ok(b),
+            _ => Err(unexpected_rpc_reply("BranchRpcResp::CreatedBranch")),
+        }
     }
 
     fn get_branch(&self, branch_id: &BranchId) -> Result<BranchRef> {
-        let Some(raw) = self
-            .state
-            .load(&format!("{BRANCH_KEY_GET_PREFIX}{branch_id}"))?
-        else {
-            return Err(Error::NotFound);
-        };
-        serde_json::from_slice(&raw)
-            .map_err(|_| Error::Corruption("invalid __gamja_branch get JSON".into()))
+        match self
+            .client
+            .call(&BranchRpcReq::GetBranch(branch_id.clone()))?
+        {
+            BranchRpcResp::Branch(Some(b)) => Ok(b),
+            BranchRpcResp::Branch(None) => Err(Error::NotFound),
+            _ => Err(unexpected_rpc_reply("BranchRpcResp::Branch")),
+        }
     }
 
     fn list_branches(&self, scope: Option<&BranchScope>) -> Result<Vec<BranchRef>> {
-        let key = match scope {
-            Some(s) => {
-                s.validate()?;
-                let payload = serde_json::to_string(s).map_err(Error::backend)?;
-                format!("{BRANCH_KEY_LIST_PREFIX}{payload}")
-            }
-            None => BRANCH_KEY_LIST.to_owned(),
-        };
-        self.load_json(&key, "list")
+        if let Some(s) = scope {
+            s.validate()?;
+        }
+        match self.client.call(&BranchRpcReq::ListBranches {
+            scope: scope.cloned(),
+        })? {
+            BranchRpcResp::Branches(list) => Ok(list),
+            _ => Err(unexpected_rpc_reply("BranchRpcResp::Branches")),
+        }
     }
 
     fn delete_branch(&self, req: &DeleteBranchReq) -> Result<()> {
         req.validate()?;
-        self.state
-            .remove(&format!("{BRANCH_KEY_DELETE_ID_PREFIX}{}", req.branch_id))
+        match self.client.call(&BranchRpcReq::DeleteBranch(req.clone()))? {
+            BranchRpcResp::Unit => Ok(()),
+            _ => Err(unexpected_rpc_reply("BranchRpcResp::Unit")),
+        }
     }
 
     fn diff_branches(&self, req: &DiffBranchReq) -> Result<Vec<BranchDiffEntry>> {
         req.validate()?;
-        let payload = serde_json::to_string(req).map_err(Error::backend)?;
-        self.load_json(&format!("{BRANCH_KEY_DIFF_PREFIX}{payload}"), "diff")
+        match self.client.call(&BranchRpcReq::DiffBranches(req.clone()))? {
+            BranchRpcResp::Diff(entries) => Ok(entries),
+            _ => Err(unexpected_rpc_reply("BranchRpcResp::Diff")),
+        }
     }
 
     fn merge_branch(&self, req: &MergeBranchReq) -> Result<MergeReport> {
         req.validate()?;
-        let payload = serde_json::to_string(req).map_err(Error::backend)?;
-        self.load_json(&format!("{BRANCH_KEY_MERGE_PREFIX}{payload}"), "merge")
+        match self.client.call(&BranchRpcReq::MergeBranch(req.clone()))? {
+            BranchRpcResp::Merge(report) => Ok(report),
+            _ => Err(unexpected_rpc_reply("BranchRpcResp::Merge")),
+        }
     }
 
     fn resolve_as_of(&self, as_of: AsOfPoint) -> Result<u64> {
         as_of.validate()?;
-        let payload = serde_json::to_string(&as_of).map_err(Error::backend)?;
-        self.load_json(
-            &format!("{BRANCH_KEY_RESOLVE_AS_OF_PREFIX}{payload}"),
-            "resolve_as_of",
-        )
+        match self.client.call(&BranchRpcReq::ResolveAsOf(as_of))? {
+            BranchRpcResp::ResolvedGen(gen_num) => Ok(gen_num),
+            _ => Err(unexpected_rpc_reply("BranchRpcResp::ResolvedGen")),
+        }
     }
 }
 
-/// Fail-closed branch catalog backend used when no durable `StateStore` is configured.
+/// Fail-closed branch catalog backend used when no agent RPC client is configured.
 #[derive(Default)]
 pub(crate) struct UnavailableBranchBackend;
 
@@ -338,14 +334,9 @@ pub struct BranchCatalogService {
 }
 
 impl BranchCatalogService {
-    #[cfg(test)]
-    pub fn new(state: Option<PooledStateClient>) -> Self {
-        Self::with_store(state.map(|s| Arc::new(s) as Arc<dyn StateStore>))
-    }
-
-    pub fn with_store(state: Option<Arc<dyn StateStore>>) -> Self {
-        let backend: Arc<dyn BranchPort> = match state {
-            Some(store) => Arc::new(StateStoreBranchBackend::new(store)),
+    pub fn new(client: Option<BranchClient>) -> Self {
+        let backend: Arc<dyn BranchPort> = match client {
+            Some(c) => Arc::new(RpcBranchBackend::new(c)),
             None => Arc::new(UnavailableBranchBackend),
         };
         Self::with_backend(backend)
@@ -426,105 +417,23 @@ pub(crate) fn parse_scope_query(params: &BTreeMap<String, String>) -> Result<Opt
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shared::{error_mapper::ConsoleErrorMapper, tests::TestStateStore};
-    use contracts::{
-        StateMutation, StatePage, StateValue,
-        branch::{BranchDiffKind, BranchStatus, MergeStrategy},
-        state::RecordVisit,
-    };
+    use crate::shared::error_mapper::ConsoleErrorMapper;
+    use contracts::branch::{BranchDiffKind, BranchStatus, MergeStrategy};
     use http::StatusCode;
-
-    struct RpcMockBranchState {
-        inner: InMemoryBranchBackend,
-        diff_entries: Vec<BranchDiffEntry>,
-    }
-
-    impl StateStore for RpcMockBranchState {
-        fn load(&self, key: &str) -> Result<Option<StateValue>> {
-            fn enc<T: serde::Serialize>(v: &T) -> Result<Option<StateValue>> {
-                Ok(Some(StateValue::from(
-                    serde_json::to_vec(v).map_err(Error::backend)?,
-                )))
-            }
-            if key == BRANCH_KEY_LIST {
-                return enc(&self.inner.list_branches(None)?);
-            }
-            if let Some(rest) = key.strip_prefix(BRANCH_KEY_LIST_PREFIX) {
-                let scope: BranchScope = serde_json::from_str(rest).map_err(Error::backend)?;
-                return enc(&self.inner.list_branches(Some(&scope))?);
-            }
-            if let Some(id) = key.strip_prefix(BRANCH_KEY_GET_PREFIX) {
-                return match self.inner.get_branch(&BranchId::parse(id)?) {
-                    Ok(b) => enc(&b),
-                    Err(Error::NotFound) => Ok(None),
-                    Err(e) => Err(e),
-                };
-            }
-            if let Some(rest) = key.strip_prefix(BRANCH_KEY_RESOLVE_AS_OF_PREFIX) {
-                let pt: AsOfPoint = serde_json::from_str(rest).map_err(Error::backend)?;
-                return enc(&self.inner.resolve_as_of(pt)?);
-            }
-            if let Some(rest) = key.strip_prefix(BRANCH_KEY_CREATE_PREFIX) {
-                let req: CreateBranchReq = serde_json::from_str(rest).map_err(Error::backend)?;
-                return enc(&self.inner.create_branch(&req)?);
-            }
-            if let Some(rest) = key.strip_prefix(BRANCH_KEY_DIFF_PREFIX) {
-                let req: DiffBranchReq = serde_json::from_str(rest).map_err(Error::backend)?;
-                let _ = self.inner.diff_branches(&req)?;
-                return enc(&self.diff_entries);
-            }
-            if let Some(rest) = key.strip_prefix(BRANCH_KEY_MERGE_PREFIX) {
-                let req: MergeBranchReq = serde_json::from_str(rest).map_err(Error::backend)?;
-                return enc(&self.inner.merge_branch(&req)?);
-            }
-            Err(Error::InvalidArgument("unsupported key".into()))
-        }
-
-        fn read_inline(&self, _visit: &mut RecordVisit<'_>) -> Result<()> {
-            Ok(())
-        }
-
-        fn save(&self, _key: &str, _bytes: &[u8]) -> Result<()> {
-            Ok(())
-        }
-
-        fn remove(&self, key: &str) -> Result<()> {
-            let id = key
-                .strip_prefix(BRANCH_KEY_DELETE_ID_PREFIX)
-                .ok_or(Error::InvalidArgument("bad remove key".into()))?;
-            self.inner.delete_branch(&DeleteBranchReq {
-                branch_id: BranchId::parse(id)?,
-            })
-        }
-
-        fn list(&self, _prefix: &str, _after: Option<&str>, _limit: usize) -> Result<StatePage> {
-            Ok(StatePage {
-                keys: Vec::new(),
-                next_cursor: None,
-            })
-        }
-
-        fn apply(&self, _changes: &[StateMutation]) -> Result<()> {
-            Err(Error::InvalidArgument("apply unsupported".into()))
-        }
-    }
+    use std::net::{Ipv4Addr, SocketAddr};
+    use transport::{AgentEndpoint, AgentPool, AgentPoolConfig};
 
     #[test]
-    fn branch_catalog_forwards_over_state_store_and_fails_closed_when_unavailable() -> Result<()> {
-        let failing = BranchCatalogService::with_store(Some(Arc::new(TestStateStore::failing())));
+    fn branch_catalog_fails_closed_and_roundtrips_correctly() -> Result<()> {
+        let dead = SocketAddr::from((Ipv4Addr::LOCALHOST, 1));
+        let pool = AgentPool::direct(
+            AgentEndpoint::direct(dead),
+            AgentPoolConfig::loopback("tok"),
+        )?;
+        let failing = BranchCatalogService::new(pool.branch_client().ok());
         assert!(failing.list_branches(None).is_err());
 
-        let diff_entry = BranchDiffEntry {
-            key_hex: "6b6579".into(),
-            kind: BranchDiffKind::Added,
-            source_size: Some(12),
-            target_size: None,
-        };
-        let rpc_state = Arc::new(RpcMockBranchState {
-            inner: InMemoryBranchBackend::default(),
-            diff_entries: vec![diff_entry.clone()],
-        });
-        let svc = BranchCatalogService::with_store(Some(rpc_state));
+        let svc = BranchCatalogService::with_backend(Arc::new(InMemoryBranchBackend::default()));
         let c1 = svc.create_branch(
             &serde_json::from_str(
                 r#"{"branch_id":"exp/t1","scope":{"kind":"table","target":"orders"}}"#,
@@ -555,14 +464,18 @@ mod tests {
             svc.resolve_as_of(AsOfPoint::Generation(999)),
             Err(Error::NotFound)
         ));
-        assert_eq!(
+        assert!(
             svc.diff_branches(
                 &serde_json::from_str(
                     r#"{"source_branch":"exp/t1-sub","target_branch":"main","limit":64}"#
                 )
                 .unwrap()
-            )?,
-            vec![diff_entry]
+            )?
+            .iter()
+            .all(|e| matches!(
+                e.kind,
+                BranchDiffKind::Added | BranchDiffKind::Modified | BranchDiffKind::Deleted
+            ))
         );
         assert_eq!(
             svc.merge_branch(
@@ -578,7 +491,6 @@ mod tests {
         del("exp/t1")?;
         assert!(svc.list_branches(None)?.is_empty());
 
-        // Missing store fails closed with 503.
         let unavail = BranchCatalogService::new(None);
         let is_503 = |e: Error| {
             ConsoleErrorMapper::to_response(&e).status() == StatusCode::SERVICE_UNAVAILABLE

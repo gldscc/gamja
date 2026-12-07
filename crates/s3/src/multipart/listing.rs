@@ -1,3 +1,6 @@
+use std::collections::BTreeMap;
+
+use contracts::table::{AttributeValue, KeyCondition, MAX_QUERY_LIMIT, QueryReq};
 use s3s::{S3Request, S3Response, S3Result, dto::*};
 
 use super::common::{
@@ -34,34 +37,41 @@ pub(crate) async fn parts(
             if max == 0 {
                 return Ok((Vec::new(), false, None));
             }
-            let page_limit = MAX_LIST_PAGE as usize;
+            let page_limit = (MAX_LIST_PAGE as usize).min(MAX_QUERY_LIMIT);
+            let req_limit = (max + 1).min(page_limit);
             let page = state
-                .config
-                .multipart
-                .persistent_state
-                .records
-                .list(
-                    &format!("p/{id}/"),
-                    Some(&part_key(&id, marker)),
-                    (max + 1).min(page_limit),
-                )
+                .s3_tables
+                .client
+                .tables()
+                .query(&QueryReq {
+                    table_id: state.s3_tables.parts,
+                    index_name: None,
+                    key_condition: KeyCondition {
+                        expression: "upload_id = :id AND part_number > :m".to_owned(),
+                        expr_attr_names: BTreeMap::new(),
+                        expr_attr_values: BTreeMap::from([
+                            (":id".to_owned(), AttributeValue::S(id.clone())),
+                            (":m".to_owned(), AttributeValue::N(marker.to_string())),
+                        ]),
+                    },
+                    filter: None,
+                    projection_expr: None,
+                    expr_attr_names: BTreeMap::new(),
+                    scan_index_forward: true,
+                    consistent_read: true,
+                    limit: req_limit,
+                    exclusive_start_key: None,
+                })
                 .map_err(error)?;
-            if page.keys.len() > page_limit {
+            if page.items.len() > page_limit {
                 return Err(s3s::s3_error!(InternalError));
             }
-            let more = page.keys.len() > max || page.next_cursor.is_some();
+            let more = page.items.len() > max || page.last_evaluated_key.is_some();
             let mut parts = Vec::with_capacity(max);
-            for key in page.keys.into_iter().take(max) {
-                let number = key
-                    .rsplit('/')
-                    .next()
-                    .and_then(|number| number.parse::<i32>().ok())
-                    .ok_or_else(|| s3s::s3_error!(InternalError))?;
-                let record = load_part(&state, &upload.value, number)?
-                    .ok_or_else(|| s3s::s3_error!(InternalError))?;
-                if key != part_key(&id, number) {
-                    return Err(s3s::s3_error!(InternalError));
-                }
+            for item in page.items.into_iter().take(max) {
+                let record = decode_item::<PartRecord>(&item)?;
+                let number = record.value.part.number;
+                validate_part_record(&state, &upload.value, number, &record.value)?;
                 parts.push(part_dto(record.value.part));
             }
             let next = parts.last().and_then(|part| part.part_number);
@@ -85,7 +95,7 @@ pub(crate) async fn uploads(
     req: S3Request<ListMultipartUploadsInput>,
 ) -> S3Result<S3Response<ListMultipartUploadsOutput>> {
     let principal = crate::authentication::owner(&gateway.state, &req)?;
-    authorize(&gateway.state, &req, &req.input.bucket, false)?;
+    let dataset = authorize(&gateway.state, &req, &req.input.bucket, false)?;
     let max_uploads = validate_list_uploads_request(&req)?;
     let max = max_uploads as usize;
     let bucket = req.input.bucket;
@@ -115,27 +125,64 @@ pub(crate) async fn uploads(
             if max == 0 {
                 return Ok((Vec::new(), None));
             }
-            let page_limit = MAX_LIST_PAGE as usize;
+            let page_limit = (MAX_LIST_PAGE as usize).min(MAX_QUERY_LIMIT);
+            let req_limit = (max + 1).min(page_limit);
+            let mut expr_vals = BTreeMap::from([(
+                ":ds".to_owned(),
+                AttributeValue::S(dataset_key_val(dataset.0)),
+            )]);
+            let key_expr = if let Some(after) = after.as_deref() {
+                expr_vals.insert(":a".to_owned(), AttributeValue::S(after.to_owned()));
+                "dataset_key = :ds AND object_sort > :a".to_owned()
+            } else {
+                expr_vals.insert(":s".to_owned(), AttributeValue::S(search.clone()));
+                "dataset_key = :ds AND begins_with(object_sort, :s)".to_owned()
+            };
             let page = state
-                .config
-                .multipart
-                .persistent_state
-                .records
-                .list(&search, after.as_deref(), (max + 1).min(page_limit))
+                .s3_tables
+                .client
+                .tables()
+                .query(&QueryReq {
+                    table_id: state.s3_tables.uploads,
+                    index_name: Some("by_dataset".to_owned()),
+                    key_condition: KeyCondition {
+                        expression: key_expr,
+                        expr_attr_names: BTreeMap::new(),
+                        expr_attr_values: expr_vals,
+                    },
+                    filter: None,
+                    projection_expr: None,
+                    expr_attr_names: BTreeMap::new(),
+                    scan_index_forward: true,
+                    consistent_read: false,
+                    limit: req_limit,
+                    exclusive_start_key: None,
+                })
                 .map_err(error)?;
-            if page.keys.len() > page_limit {
+            if page.items.len() > page_limit {
                 return Err(s3s::s3_error!(InternalError));
             }
-            let more = page.keys.len() > max || page.next_cursor.is_some();
+            let mut matched = Vec::new();
+            let mut hit_prefix_end = false;
+            for item in page.items {
+                let Some(AttributeValue::S(sort_k)) = item.get("object_sort") else {
+                    return Err(s3s::s3_error!(InternalError));
+                };
+                if !sort_k.starts_with(&search) {
+                    hit_prefix_end = true;
+                    break;
+                }
+                matched.push((sort_k.clone(), item));
+            }
+            let more =
+                !hit_prefix_end && (matched.len() > max || page.last_evaluated_key.is_some());
             let mut values = Vec::with_capacity(max);
             let mut last = None;
-            for key in page.keys.into_iter().take(max) {
+            for (key, item) in matched.into_iter().take(max) {
                 let (object_key, id) = decode_index(&base, &key)?;
                 last = Some((object_key.clone(), id.clone()));
-                let Some(upload) = load::<Upload>(&state, &upload_key(&id))? else {
-                    continue;
-                };
-                if index_key(&upload.value) != key
+                let upload = decode_item::<Upload>(&item)?;
+                if object_sort_key(&upload.value) != key
                     || upload.value.session.bucket != bucket
                     || upload.value.session.owner != owner
                     || !object_key.starts_with(&prefix)

@@ -1,10 +1,12 @@
 //! Exactly one recovery administrator. No local user/group/role CRUD.
-use crate::{Authority, records};
+use crate::{
+    Authority, records,
+    table_store::{AuthRecordMutation, RecordCondition},
+};
 use argon2::{
     Algorithm, Argon2, Params, Version,
     password_hash::{PasswordHasher, PasswordVerifier, phc::PasswordHash},
 };
-use contracts::{StateCondition, StateMutation};
 use model::{ChunkId, Error, Result};
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
@@ -36,11 +38,11 @@ impl Authority {
             disabled: false,
         })?;
         match self
-            .apply(vec![StateMutation {
-                key: KEY.into(),
-                condition: StateCondition::Missing,
-                value: Some(record),
-            }])
+            .apply(vec![AuthRecordMutation::put(
+                KEY,
+                RecordCondition::Missing,
+                record,
+            )])
             .await
         {
             Ok(()) | Err(Error::Conflict(_)) => Ok(()),
@@ -121,11 +123,11 @@ impl Authority {
             .await?
             .ok_or(Error::Unauthorized)?;
         admin.disabled = disabled;
-        self.apply(vec![StateMutation {
-            key: KEY.into(),
-            condition: StateCondition::Revision(ChunkId::from_bytes(&raw)),
-            value: Some(records::encode(&admin)?),
-        }])
+        self.apply(vec![AuthRecordMutation::put(
+            KEY,
+            RecordCondition::Revision(ChunkId::from_bytes(&raw)),
+            records::encode(&admin)?,
+        )])
         .await?;
         self.bump_revocation_epoch_async().await?;
         Ok(())

@@ -3,7 +3,7 @@ use crate::{
         State,
         spool::{StagedBody, StagedObject, StagedPayload},
     },
-    storage::{self, change, encoded},
+    storage::{self, encoded},
     wire::{self, Error, Result},
 };
 use model::ObjectCondition;
@@ -87,7 +87,7 @@ fn key(id: &str) -> String {
 fn part_key(id: &str, part: u32) -> String {
     format!("part/{id}/{part:08}")
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Intent {
     pub key: String,
     pub bytes: u64,

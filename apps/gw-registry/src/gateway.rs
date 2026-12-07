@@ -39,7 +39,7 @@ pub struct RegistryGatewayNode {
 
 impl RegistryGatewayNode {
     /// Bootstrap via `GAMJA_CONTROLLER` or `GAMJA_AGENT`, wire `ObjectClient(protocol:registry)`,
-    /// `StateClient(registry)`, `auth::Authority(StateClient(identity))`, and start `:5000` + `:9090`.
+    /// `_gamja.registry.*` / `_gamja.auth.*` platform tables, and start `:5000` + `:9090`.
     pub async fn start(config: RegistryGatewayConfig) -> Result<Self> {
         Self::start_with_authorizer(config, None).await
     }
@@ -58,18 +58,14 @@ impl RegistryGatewayNode {
         let pool = bootstrap_handle.agent_pool().clone();
         let objects: Arc<dyn ObjectService> =
             Arc::new(pool.pooled_objects(None, Some("protocol:registry"))?);
-        let records = Arc::new(pool.pooled_state("registry")?);
+        let tables = pool.platform_tables();
         let mut auth_cfg = config.build_auth_config()?;
         auth_cfg.authz.bootstrap_file = config.authz.bootstrap_file.clone();
         auth_cfg.authz.security_max_staleness_secs = config.authz.security_max_staleness_secs;
         let (authority, sync_tracker) = open_gateway_authority(
             &pool,
             config.authz.security_max_staleness_secs,
-            |states| async move {
-                auth_cfg.ports.authz_state = Some(states.authz_state);
-                auth_cfg.ports.authz_resource_state = Some(states.authz_resource_state);
-                auth::Authority::new(states.identity_state, auth_cfg).await
-            },
+            |auth_tables| async move { auth::Authority::new(auth_tables, auth_cfg).await },
         )
         .await?;
         let authorizer: Arc<dyn registry::Authorizer> = match custom_authorizer {
@@ -82,7 +78,7 @@ impl RegistryGatewayNode {
         };
 
         let reg_cfg = config.build_registry_config();
-        let persistent_state = registry::PersistentState::new(objects, records);
+        let persistent_state = registry::PersistentState::new(objects, tables);
         let gateway =
             registry::Gateway::with_persistent_state(persistent_state, reg_cfg, authorizer)?;
 

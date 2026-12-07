@@ -1,11 +1,20 @@
 //! Independent NFSWolf v4 client codecs exercise the TCP server, not its own request parser.
 #![allow(clippy::disallowed_types)]
 use contracts::{
-    StateCondition, StateMutation, StatePage, StateStore, StateValue,
     files::{
         DirEntry, DirPage, FileAttributes, FileKind, FileSetAttributes, FileTime, WriteGroupError,
     },
-    state::{MAX_ATOMIC_STATE_BYTES, MAX_STATE_BYTES, MAX_STATE_MUTATIONS},
+    table::{
+        AbortTransactReq, AttributeValue, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
+        CommitTransactReq, DeleteItemReq, DeleteItemResp, EnsurePlatformTablesReply,
+        EnsurePlatformTablesRequest, GetItemReq, GetItemResp, MAX_QUERY_LIMIT,
+        PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionRange, PlatformTableClient,
+        PlatformTableEnsurePort, PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp,
+        QueryReq, QueryResp, ReturnValues, ScanReq, ScanResp, TableId, TableMetricsSnapshot,
+        TableName, TablePort, TableSchema, TransactWriteReq, TransactWriteResp, UpdateItemReq,
+        UpdateItemResp, platform_specs::nfs_leases_spec,
+    },
+    test_support::MemTable,
 };
 use nfs::{
     Config, RunningServer, Server,
@@ -30,84 +39,155 @@ use std::{
 };
 
 #[derive(Default)]
-pub struct MemoryStateStore {
-    pub values: Mutex<BTreeMap<String, Vec<u8>>>,
+pub struct MemoryTableStore {
+    pub inner: MemTable,
     pub fail_after_apply: AtomicBool,
 }
-impl StateStore for MemoryStateStore {
-    fn load(&self, key: &str) -> model::Result<Option<StateValue>> {
-        Ok(self
-            .values
-            .lock()
-            .unwrap()
-            .get(key)
-            .cloned()
-            .map(Into::into))
+
+impl MemoryTableStore {
+    pub fn client(self: &Arc<Self>) -> PlatformTableClient {
+        PlatformTableClient::from_unified(Arc::clone(self))
     }
-    fn save(&self, key: &str, bytes: &[u8]) -> model::Result<()> {
-        if bytes.len() > MAX_STATE_BYTES {
-            return Err(model::Error::ResourceExhausted("large".into()));
-        }
-        self.values.lock().unwrap().insert(key.into(), bytes.into());
-        Ok(())
-    }
-    fn remove(&self, key: &str) -> model::Result<()> {
-        self.values.lock().unwrap().remove(key);
-        Ok(())
-    }
-    fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> model::Result<StatePage> {
-        if limit == 0 || limit > 128 {
-            return Err(model::Error::InvalidArgument("limit".into()));
-        }
-        let mut keys: Vec<_> = self
-            .values
-            .lock()
-            .unwrap()
-            .keys()
-            .filter(|k| k.starts_with(prefix) && after.is_none_or(|a| k.as_str() > a))
-            .take(limit + 1)
-            .cloned()
-            .collect();
-        let next_cursor = (keys.len() > limit).then(|| {
-            keys.pop();
-            keys.last().unwrap().clone()
-        });
-        Ok(StatePage { keys, next_cursor })
-    }
-    fn apply(&self, changes: &[StateMutation]) -> model::Result<()> {
-        if changes.is_empty()
-            || changes.len() > MAX_STATE_MUTATIONS
-            || changes.iter().any(|c| {
-                c.value
-                    .as_ref()
-                    .is_some_and(|v| v.len() > MAX_ATOMIC_STATE_BYTES)
+
+    pub fn is_empty(self: &Arc<Self>) -> bool {
+        let Ok(tid) = self.client().resolve_readonly(&nfs_leases_spec().name) else {
+            return true;
+        };
+        let Some(tid) = tid else {
+            return true;
+        };
+        self.inner
+            .scan(&ScanReq {
+                table_id: tid,
+                index_name: None,
+                filter: None,
+                projection_expr: None,
+                expr_attr_names: BTreeMap::new(),
+                consistent_read: true,
+                limit: MAX_QUERY_LIMIT,
+                segment: 0,
+                total_segments: 1,
+                exclusive_start_key: None,
             })
-        {
-            return Err(model::Error::InvalidArgument("bad batch".into()));
-        }
-        let mut vals = self.values.lock().unwrap();
-        for c in changes {
-            let ok = match c.condition {
-                StateCondition::Any => true,
-                StateCondition::Missing => !vals.contains_key(&c.key),
-                StateCondition::Revision(r) => vals
-                    .get(&c.key)
-                    .is_some_and(|v| model::ChunkId::from_bytes(v) == r),
-            };
-            if !ok {
-                return Err(model::Error::Conflict("changed".into()));
+            .map(|r| r.items.is_empty())
+            .unwrap_or(true)
+    }
+
+    pub fn corrupt_handoff(self: &Arc<Self>) {
+        let tid = self.client().ensure_table(&nfs_leases_spec()).unwrap();
+        let scan = self
+            .inner
+            .scan(&ScanReq {
+                table_id: tid,
+                index_name: None,
+                filter: None,
+                projection_expr: None,
+                expr_attr_names: BTreeMap::new(),
+                consistent_read: true,
+                limit: MAX_QUERY_LIMIT,
+                segment: 0,
+                total_segments: 1,
+                exclusive_start_key: None,
+            })
+            .unwrap();
+        for mut item in scan.items {
+            if matches!(
+                item.get("record_key"),
+                Some(AttributeValue::S(k)) if k.starts_with("handoff/") && !k.contains("/part/")
+            ) {
+                if let Some(AttributeValue::B(val)) = item.get_mut("val") {
+                    *val.last_mut().unwrap() ^= 1;
+                }
+                self.inner
+                    .put_item(&PutItemReq {
+                        table_id: tid,
+                        item,
+                        condition: None,
+                        return_values: ReturnValues::None,
+                    })
+                    .unwrap();
             }
         }
-        for c in changes {
-            match &c.value {
-                Some(v) => vals.insert(c.key.clone(), v.clone()),
-                None => vals.remove(&c.key),
-            };
-        }
+    }
+}
+
+impl TablePort for MemoryTableStore {
+    fn put_item(&self, req: &PutItemReq) -> model::Result<PutItemResp> {
+        let resp = self.inner.put_item(req)?;
         if self.fail_after_apply.swap(false, Ordering::SeqCst) {
             return Err(model::Error::OutcomeUnknown("lost reply".into()));
         }
-        Ok(())
+        Ok(resp)
+    }
+    fn get_item(&self, req: &GetItemReq) -> model::Result<GetItemResp> {
+        self.inner.get_item(req)
+    }
+    fn update_item(&self, req: &UpdateItemReq) -> model::Result<UpdateItemResp> {
+        self.inner.update_item(req)
+    }
+    fn delete_item(&self, req: &DeleteItemReq) -> model::Result<DeleteItemResp> {
+        self.inner.delete_item(req)
+    }
+    fn query(&self, req: &QueryReq) -> model::Result<QueryResp> {
+        self.inner.query(req)
+    }
+    fn scan(&self, req: &ScanReq) -> model::Result<ScanResp> {
+        self.inner.scan(req)
+    }
+    fn batch_get(&self, req: &BatchGetReq) -> model::Result<BatchGetResp> {
+        self.inner.batch_get(req)
+    }
+    fn batch_write(&self, req: &BatchWriteReq) -> model::Result<BatchWriteResp> {
+        self.inner.batch_write(req)
+    }
+    fn transact_write(&self, req: &TransactWriteReq) -> model::Result<TransactWriteResp> {
+        let resp = self.inner.transact_write(req)?;
+        if self.fail_after_apply.swap(false, Ordering::SeqCst) {
+            return Err(model::Error::OutcomeUnknown("lost reply".into()));
+        }
+        Ok(resp)
+    }
+    fn prepare_transact_item(
+        &self,
+        req: &PrepareTransactReq,
+    ) -> model::Result<PrepareTransactResp> {
+        self.inner.prepare_transact_item(req)
+    }
+    fn commit_transact(&self, req: &CommitTransactReq) -> model::Result<()> {
+        self.inner.commit_transact(req)
+    }
+    fn abort_transact(&self, req: &AbortTransactReq) -> model::Result<()> {
+        self.inner.abort_transact(req)
+    }
+    fn table_metrics(&self, table_id: TableId) -> model::Result<TableMetricsSnapshot> {
+        self.inner.table_metrics(table_id)
+    }
+}
+
+impl PartitionDirectoryPort for MemoryTableStore {
+    fn get_table_schema(&self, table_id: TableId) -> model::Result<TableSchema> {
+        self.inner.get_table_schema(table_id)
+    }
+    fn get_table_schema_by_name(&self, name: &TableName) -> model::Result<TableSchema> {
+        self.inner.get_table_schema_by_name(name)
+    }
+    fn get_directory(&self, table_id: TableId) -> model::Result<PartitionDirectorySnapshot> {
+        self.inner.get_directory(table_id)
+    }
+    fn route_key(&self, table_id: TableId, pk_bytes: &[u8]) -> model::Result<PartitionRange> {
+        self.inner.route_key(table_id, pk_bytes)
+    }
+    fn is_platform_managed_table(&self, table_id: TableId) -> Option<bool> {
+        self.inner.is_platform_managed_table(table_id)
+    }
+}
+
+impl PlatformTableEnsurePort for MemoryTableStore {
+    fn ensure_platform_tables(
+        &self,
+        req: &EnsurePlatformTablesRequest,
+    ) -> model::Result<EnsurePlatformTablesReply> {
+        self.inner.ensure_platform_tables(req)
     }
 }
 

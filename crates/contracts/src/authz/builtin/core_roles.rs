@@ -22,7 +22,17 @@ pub(super) const AGENT_POLICY_JSON: &str = r#"{
         "arn:gamja:rpc:::/v1/objects/read",
         "arn:gamja:rpc:::/v1/objects/write",
         "arn:gamja:rpc:::/v1/objects/activation",
-        "arn:gamja:rpc:::/v1/objects/clone"
+        "arn:gamja:rpc:::/v1/objects/clone",
+        "arn:gamja:rpc:::/v1/branch/call",
+        "arn:gamja:rpc:::/v1/branch/table",
+        "arn:gamja:rpc:::/v1/projection/read",
+        "arn:gamja:rpc:::/v1/projection/write",
+        "arn:gamja:rpc:::/v1/autorag/read",
+        "arn:gamja:rpc:::/v1/autorag/event",
+        "arn:gamja:rpc:::/v1/autorag/admin",
+        "arn:gamja:rpc:::/v1/shield/read",
+        "arn:gamja:rpc:::/v1/shield/event",
+        "arn:gamja:rpc:::/v1/shield/admin"
       ]
     },
     {
@@ -54,16 +64,6 @@ pub(super) const CONTROLLER_POLICY_JSON: &str = r#"{
   "Version": "2012-10-17",
   "Statement": [
     {
-      "Sid": "DenyLegacyDummyNamespaces",
-      "Effect": "Deny",
-      "Action": ["peer:StateRead", "peer:StateWrite"],
-      "Resource": [
-        "arn:gamja:state:::branches",
-        "arn:gamja:state:::projections",
-        "arn:gamja:state:::autorag"
-      ]
-    },
-    {
       "Sid": "ControllerRpcRoutes",
       "Effect": "Allow",
       "Action": "peer:RpcInvoke",
@@ -81,7 +81,16 @@ pub(super) const CONTROLLER_POLICY_JSON: &str = r#"{
         "arn:gamja:rpc:::/v1/agent/status",
         "arn:gamja:rpc:::/v1/agent/telemetry",
         "arn:gamja:rpc:::/v1/catalog",
-        "arn:gamja:rpc:::/v1/state"
+        "arn:gamja:rpc:::/v1/branch/call",
+        "arn:gamja:rpc:::/v1/branch/table",
+        "arn:gamja:rpc:::/v1/projection/read",
+        "arn:gamja:rpc:::/v1/projection/write",
+        "arn:gamja:rpc:::/v1/autorag/read",
+        "arn:gamja:rpc:::/v1/autorag/event",
+        "arn:gamja:rpc:::/v1/autorag/admin",
+        "arn:gamja:rpc:::/v1/shield/read",
+        "arn:gamja:rpc:::/v1/shield/event",
+        "arn:gamja:rpc:::/v1/shield/admin"
       ]
     },
     {
@@ -105,26 +114,6 @@ pub(super) const CONTROLLER_POLICY_JSON: &str = r#"{
       "Effect": "Allow",
       "Action": ["peer:CatalogCreate", "peer:CatalogDelete"],
       "Resource": "arn:gamja:catalog:::*"
-    },
-    {
-      "Sid": "ControllerStateReadWrite",
-      "Effect": "Allow",
-      "Action": ["peer:StateRead", "peer:StateWrite"],
-      "Resource": [
-        "arn:gamja:state:::authz",
-        "arn:gamja:state:::authz-resource",
-        "arn:gamja:state:::identity",
-        "arn:gamja:state:::s3-state",
-        "arn:gamja:state:::nfs-?*",
-        "arn:gamja:state:::registry",
-        "arn:gamja:state:::webdav-locks",
-        "arn:gamja:state:::web-multipart",
-        "arn:gamja:state:::__gamja_shield",
-        "arn:gamja:state:::__gamja_branch",
-        "arn:gamja:state:::__gamja_table_branch",
-        "arn:gamja:state:::__gamja_auto_rag",
-        "arn:gamja:state:::__gamja_projection"
-      ]
     },
     {
       "Sid": "ControllerPlatformTables",
@@ -162,7 +151,16 @@ pub(super) const CONSOLE_POLICY_JSON: &str = r#"{
         "arn:gamja:rpc:::/v1/objects/write",
         "arn:gamja:rpc:::/v1/objects/activation",
         "arn:gamja:rpc:::/v1/objects/clone",
-        "arn:gamja:rpc:::/v1/state"
+        "arn:gamja:rpc:::/v1/branch/call",
+        "arn:gamja:rpc:::/v1/branch/table",
+        "arn:gamja:rpc:::/v1/projection/read",
+        "arn:gamja:rpc:::/v1/projection/write",
+        "arn:gamja:rpc:::/v1/autorag/read",
+        "arn:gamja:rpc:::/v1/autorag/event",
+        "arn:gamja:rpc:::/v1/autorag/admin",
+        "arn:gamja:rpc:::/v1/shield/read",
+        "arn:gamja:rpc:::/v1/shield/event",
+        "arn:gamja:rpc:::/v1/shield/admin"
       ]
     },
     {
@@ -195,30 +193,6 @@ pub(super) const CONSOLE_POLICY_JSON: &str = r#"{
       "Effect": "Allow",
       "Action": ["peer:CatalogCreate", "peer:CatalogDelete"],
       "Resource": "arn:gamja:catalog:::*"
-    },
-    {
-      "Sid": "ConsoleStateReadWrite",
-      "Effect": "Allow",
-      "Action": ["peer:StateRead", "peer:StateWrite"],
-      "Resource": [
-        "arn:gamja:state:::identity",
-        "arn:gamja:state:::web-multipart",
-        "arn:gamja:state:::authz",
-        "arn:gamja:state:::authz-resource",
-        "arn:gamja:state:::__gamja_branch",
-        "arn:gamja:state:::__gamja_table_branch",
-        "arn:gamja:state:::__gamja_auto_rag",
-        "arn:gamja:state:::__gamja_projection"
-      ]
-    },
-    {
-      "Sid": "ConsoleStateReadOnly",
-      "Effect": "Allow",
-      "Action": "peer:StateRead",
-      "Resource": [
-        "arn:gamja:state:::registry",
-        "arn:gamja:state:::__gamja_shield"
-      ]
     },
     {
       "Sid": "ConsolePlatformTableReadWrite",

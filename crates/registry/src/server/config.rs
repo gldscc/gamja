@@ -5,12 +5,15 @@ pub type MemoryReserve = dyn Fn(usize) -> DomainResult<Box<dyn Send>> + Send + S
 #[derive(Clone)]
 pub struct PersistentState {
     pub objects: Arc<dyn ObjectService>,
-    pub records: Arc<dyn StateStore>,
+    pub tables: contracts::table::PlatformTableClient,
 }
 
 impl PersistentState {
-    pub fn new(objects: Arc<dyn ObjectService>, records: Arc<dyn StateStore>) -> Self {
-        Self { objects, records }
+    pub fn new(
+        objects: Arc<dyn ObjectService>,
+        tables: contracts::table::PlatformTableClient,
+    ) -> Self {
+        Self { objects, tables }
     }
 }
 

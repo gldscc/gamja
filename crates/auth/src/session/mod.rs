@@ -85,10 +85,7 @@ impl Authority {
             expires_at: expires,
         })
     }
-    pub(super) async fn session(
-        &self,
-        cookie: &str,
-    ) -> Result<(String, Session, contracts::StateValue)> {
+    pub(super) async fn session(&self, cookie: &str) -> Result<(String, Session, Vec<u8>)> {
         if cookie.len() > 256 {
             return Err(Error::Unauthorized);
         }
@@ -341,14 +338,12 @@ impl Authority {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{MemState, loopback_cfg};
-    use contracts::StateStore;
-    use std::sync::Arc;
+    use crate::test_support::{loopback_cfg, mem_tables};
 
     #[tokio::test]
     async fn expired_sessions_flows_and_sts_are_deterministically_pruned_at_capacity() -> Result<()>
     {
-        let store = Arc::new(MemState::default());
+        let store = mem_tables();
         let mut cfg = loopback_cfg();
         cfg.providers.bootstrap_admin_password =
             Some(zeroize::Zeroizing::new("Admin-Test-Pass-1234!".into()));
@@ -394,7 +389,7 @@ mod tests {
         let fresh = auth.create_session(Principal::LocalAdmin).await?;
         assert!(fresh.expires_at > crate::now()?);
         assert!(
-            store
+            auth.records
                 .load(&format!(
                     "{SESSIONS}expired_sess_000000000000000000000000000000"
                 ))?
@@ -415,7 +410,7 @@ mod tests {
         )
         .await?;
         assert!(
-            store
+            auth.records
                 .load(&format!(
                     "{FLOWS}expired_flow_000000000000000000000000000000"
                 ))?
@@ -430,7 +425,11 @@ mod tests {
             1,
         )
         .await?;
-        assert!(store.load("auth/v1/credential/expired_sts")?.is_none());
+        assert!(
+            auth.records
+                .load("auth/v1/credential/expired_sts")?
+                .is_none()
+        );
 
         Ok(())
     }

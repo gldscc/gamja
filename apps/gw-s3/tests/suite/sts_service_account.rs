@@ -3,7 +3,13 @@ use auth::{
     Authority, Config, WorkloadOidcConfig,
     authz::{ActorAuthority, UpsertNamespaceInput, UpsertPolicyInput, UpsertRoleInput},
 };
-use contracts::security_shield::QuarantinedPrincipal;
+use contracts::{
+    security_shield::QuarantinedPrincipal,
+    table::{
+        AttributeValue, DeleteItemReq, KeyScalar, PutItemReq, ReturnValues, TableKey,
+        platform_specs::shield_quarantine_spec,
+    },
+};
 use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -222,22 +228,11 @@ fn sts_creds(xml: &str) -> (String, String, String) {
 #[tokio::test]
 async fn gw_s3_k8s_irsa_sts_chaining_and_managed_service_account_e2e() -> Result<()> {
     let (k8s_issuer, k8s_task) = start_mock_oidc().await;
-    let (id_st, authz_st, authz_res_st, outbox_st, shield_st) = (
-        Arc::new(MemState::default()),
-        Arc::new(MemState::default()),
-        Arc::new(MemState::default()),
-        Arc::new(MemState::default()),
-        Arc::new(MemState::default()),
-    );
+    let tables = Arc::new(MemTable::new());
+    let platform = PlatformTableClient::from_unified(Arc::clone(&tables));
+    let outbox = Arc::new(MemAutoRag::default());
     let dir = tempfile::tempdir()?;
-    let agent = start_agent_with_authz(
-        &["prod", "restricted"],
-        id_st.clone(),
-        authz_st.clone(),
-        authz_res_st.clone(),
-        outbox_st,
-        shield_st.clone(),
-    )?;
+    let agent = start_agent_with_tables(&["prod", "restricted"], tables, outbox)?;
 
     let (r_entry, r_hop1, r_hop2) = (
         "arn:aws:iam::123456789012:role/k8s-entry",
@@ -248,14 +243,12 @@ async fn gw_s3_k8s_irsa_sts_chaining_and_managed_service_account_e2e() -> Result
     auth_cfg.network.allow_insecure_loopback = true;
     auth_cfg.providers.bootstrap_admin_password =
         Some(zeroize::Zeroizing::new("GwS3-Admin-Pass-1234!".into()));
-    auth_cfg.ports.authz_state = Some(authz_st);
-    auth_cfg.ports.authz_resource_state = Some(authz_res_st);
     auth_cfg.providers.workload_oidc = vec![WorkloadOidcConfig::new(
         "k8s-prod",
         &k8s_issuer,
         vec!["gamja-sts".into()],
     )];
-    let authority = Authority::new(id_st, auth_cfg).await?;
+    let authority = Authority::new(platform.clone(), auth_cfg).await?;
     let root = ActorAuthority::root();
     authority.authz_store().upsert_namespace(
         &root,
@@ -617,7 +610,7 @@ async fn gw_s3_k8s_irsa_sts_chaining_and_managed_service_account_e2e() -> Result
         403
     );
 
-    let q = vec![QuarantinedPrincipal {
+    let q = QuarantinedPrincipal {
         target: contracts::security_shield::QuarantineTarget {
             principal_id: p_ak.clone(),
             reason: "e2e".into(),
@@ -626,11 +619,31 @@ async fn gw_s3_k8s_irsa_sts_chaining_and_managed_service_account_e2e() -> Result
         incident_id: "inc-1".into(),
         quarantined_at_ms: now * 1000,
         quarantined_by: "admin".into(),
-    }];
-    shield_st.save("quarantine_list", &serde_json::to_vec(&q).unwrap())?;
+    };
+    let q_tid = platform.ensure_table(&shield_quarantine_spec())?;
+    platform.tables().put_item(&PutItemReq {
+        table_id: q_tid,
+        item: std::collections::BTreeMap::from([
+            ("principal_id".into(), AttributeValue::S(p_ak.clone())),
+            (
+                "record".into(),
+                AttributeValue::B(serde_json::to_vec(&q).unwrap()),
+            ),
+        ]),
+        condition: None,
+        return_values: ReturnValues::None,
+    })?;
     tokio::time::sleep(Duration::from_millis(2300)).await;
     assert_eq!(s3("PUT", "/prod/sa/quar.txt", b"q", cp).await.status, 403);
-    shield_st.save("quarantine_list", b"[]")?;
+    platform.tables().delete_item(&DeleteItemReq {
+        table_id: q_tid,
+        key: TableKey {
+            pk: KeyScalar::String(p_ak.clone()),
+            sk: None,
+        },
+        condition: None,
+        return_values: ReturnValues::None,
+    })?;
     tokio::time::sleep(Duration::from_millis(2300)).await;
     assert_eq!(
         s3("PUT", "/prod/sa/unquar.txt", b"ok", cp).await.status,

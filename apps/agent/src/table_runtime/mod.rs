@@ -2,7 +2,7 @@
 //! and Phase 7C `TaskSupervisor` background workers.
 
 mod auto_rag;
-mod branch;
+mod branch_ops;
 mod bridge;
 mod embedder;
 mod metrics;
@@ -10,10 +10,9 @@ mod platform;
 mod workers;
 
 pub use auto_rag::{
-    AUTO_RAG_STATE_NS, AutoRagObjectReader, AutoRagQueueStats, AutoRagRuntime, AutoRagStateHandler,
+    AgentAutoRagRpc, AutoRagObjectReader, AutoRagQueueStats, AutoRagRuntime,
     CatalogAutoRagObjectReader, DEFAULT_AUTO_RAG_BATCH_LIMIT, DEFAULT_AUTO_RAG_QUEUE_CAPACITY,
 };
-pub use branch::{BRANCH_TABLE_STATE_NS, BranchTableStateHandler};
 pub use bridge::PoolDurabilityBridge;
 pub use embedder::HttpChunkEmbedder;
 pub use metrics::{TableRuntimeMetrics, TableRuntimeMetricsSnapshot};

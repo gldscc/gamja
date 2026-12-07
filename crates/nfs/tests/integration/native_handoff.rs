@@ -1,6 +1,6 @@
 use crate::support::*;
 use contracts::files::FileKind;
-use contracts::state::MAX_STATE_BYTES;
+use nfs::state::persistence::MAX_STATE_BYTES;
 use nfs::{Config, HandoffToken, Server, filesystem::FileSystem, wire};
 use nfs_v4::{ArgOp, CompoundArgs, CreateType4, Fattr4, LockType4, ResOpData};
 use onc_xdr::Pack;
@@ -24,11 +24,11 @@ fn bind_handoff(fs: Arc<MemoryFs>, cfg: Config, tok: HandoffToken) -> nfs::Runni
 
 #[test]
 fn native_planned_handoff_preserves_identity_locks_verifier_and_exactly_once_reply() {
-    let store = Arc::new(MemoryStateStore::default());
+    let store = Arc::new(MemoryTableStore::default());
     let fs = fs_with_file();
     fs.create(1, "victim", FileKind::File, &Default::default(), None)
         .unwrap();
-    let cfg = Config::with_state_store(store);
+    let cfg = Config::with_tables(store.client());
     let old = start_srv(fs.clone(), cfg.clone());
     let mut a = Client::connect(old.local_addr());
     let (rh, aid) = (a.root(), a.identity(b"persistent-a"));
@@ -115,7 +115,7 @@ fn native_planned_handoff_preserves_identity_locks_verifier_and_exactly_once_rep
 #[test]
 fn successor_cas_consumption_prevents_old_owner_from_resuming() {
     let fs = fs_with_file();
-    let cfg = Config::with_state_store(Arc::new(MemoryStateStore::default()));
+    let cfg = Config::with_tables(Arc::new(MemoryTableStore::default()).client());
     let old = start_srv(fs.clone(), cfg.clone());
     let mut c = Client::connect(old.local_addr());
     let (root, id) = (c.root(), c.identity(b"same-process-control-test"));
@@ -144,7 +144,7 @@ fn successor_cas_consumption_prevents_old_owner_from_resuming() {
 #[test]
 fn crash_restart_invalidates_stateids_and_handoff_respects_expired_leases() {
     let fs = fs_with_file();
-    let cfg = Config::with_state_store(Arc::new(MemoryStateStore::default()));
+    let cfg = Config::with_tables(Arc::new(MemoryTableStore::default()).client());
     let old = start_srv(fs.clone(), cfg.clone());
     let mut c = Client::connect(old.local_addr());
     let (root, id) = (c.root(), c.identity(b"crash-client"));
@@ -171,7 +171,7 @@ fn crash_restart_invalidates_stateids_and_handoff_respects_expired_leases() {
 
     // Planned restore does not extend an already expired lease.
     let fs = fs_with_file();
-    let mut cfg = Config::with_state_store(Arc::new(MemoryStateStore::default()));
+    let mut cfg = Config::with_tables(Arc::new(MemoryTableStore::default()).client());
     cfg.lease = Duration::from_millis(80);
     let old = start_srv(fs.clone(), cfg.clone());
     let mut c = Client::connect(old.local_addr());
@@ -195,12 +195,9 @@ fn crash_restart_invalidates_stateids_and_handoff_respects_expired_leases() {
 
 #[test]
 fn freeze_drain_rollback_and_corrupt_snapshot_fail_closed() {
-    let store = Arc::new(MemoryStateStore::default());
+    let store = Arc::new(MemoryTableStore::default());
     let fs = fs_with_file();
-    let srv = Arc::new(start_srv(
-        fs.clone(),
-        Config::with_state_store(store.clone()),
-    ));
+    let srv = Arc::new(start_srv(fs.clone(), Config::with_tables(store.client())));
     let mut c = Client::connect(srv.local_addr());
     let (root, id) = (c.root(), c.identity(b"client"));
     let (file, st) = open_existing(&mut c, &root, id, "file", b"owner-one");
@@ -236,15 +233,7 @@ fn freeze_drain_rollback_and_corrupt_snapshot_fail_closed() {
     let snap = srv.export_handoff(&tok).unwrap();
 
     // Corrupt persisted snapshot fails closed; resume recovers serving.
-    {
-        let mut vals = store.values.lock().unwrap();
-        let k = vals
-            .keys()
-            .find(|k| k.contains("/handoff/"))
-            .unwrap()
-            .clone();
-        *vals.get_mut(&k).unwrap().last_mut().unwrap() ^= 1;
-    }
+    store.corrupt_handoff();
     assert!(
         srv.freeze(Duration::from_secs(2)).is_err()
             && srv.is_paused()
@@ -257,8 +246,8 @@ fn freeze_drain_rollback_and_corrupt_snapshot_fail_closed() {
     assert_eq!(fs.opens(2), 0);
 
     // Import rejects corrupt digest, malformed count, truncated snapshot, and incompatible config.
-    let target = Arc::new(MemoryStateStore::default());
-    let cfg = Config::with_state_store(target.clone());
+    let target = Arc::new(MemoryTableStore::default());
+    let cfg = Config::with_tables(target.client());
     let mut bad = snap.to_vec();
     *bad.last_mut().unwrap() ^= 1;
     assert!(Server::import_handoff(&cfg, &tok, &bad).is_err());
@@ -284,10 +273,7 @@ fn freeze_drain_rollback_and_corrupt_snapshot_fail_closed() {
     part.extend_from_slice(blake3::hash(&part).as_bytes());
     let mut pt = tok.clone();
     pt.digest = *blake3::hash(&part).as_bytes();
-    assert!(
-        Server::import_handoff(&cfg, &pt, &part).is_err()
-            && target.values.lock().unwrap().is_empty()
-    );
+    assert!(Server::import_handoff(&cfg, &pt, &part).is_err() && target.is_empty());
 
     Server::import_handoff(&cfg, &tok, &snap).unwrap();
     Server::import_handoff(&cfg, &tok, &snap).unwrap();

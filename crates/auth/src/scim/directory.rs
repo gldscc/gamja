@@ -7,9 +7,9 @@ use crate::{
     Authority,
     identity::Identity,
     records::{self, Kind},
+    table_store::{AuthRecordMutation, RecordCondition},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use contracts::{StateCondition, StateMutation};
 use model::{ChunkId, Error, Result};
 
 pub(crate) fn matches_scim_user(user: &ScimUserRecord, identity: &Identity) -> bool {
@@ -157,11 +157,11 @@ impl Authority {
             .await?
             .ok_or(Error::NotFound)?;
         record.revoked = true;
-        self.apply(vec![StateMutation {
+        self.apply(vec![AuthRecordMutation::put(
             key,
-            condition: StateCondition::Revision(ChunkId::from_bytes(&raw)),
-            value: Some(records::encode(&record)?),
-        }])
+            RecordCondition::Revision(ChunkId::from_bytes(&raw)),
+            records::encode(&record)?,
+        )])
         .await?;
         self.invalidate_scim_cache();
         self.bump_revocation_epoch_async().await?;
@@ -186,11 +186,11 @@ impl Authority {
             .ok_or(Error::NotFound)?;
         record.active = active;
         record.updated_at = crate::now()?;
-        self.apply(vec![StateMutation {
+        self.apply(vec![AuthRecordMutation::put(
             key,
-            condition: StateCondition::Revision(ChunkId::from_bytes(&raw)),
-            value: Some(records::encode(&record)?),
-        }])
+            RecordCondition::Revision(ChunkId::from_bytes(&raw)),
+            records::encode(&record)?,
+        )])
         .await?;
         self.invalidate_scim_cache();
         self.bump_revocation_epoch_async().await?;

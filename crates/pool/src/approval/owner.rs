@@ -1,7 +1,7 @@
 //! Unified live serving owner facade wrapping `Arc<Runtime>`.
 use super::{DrainedShared, Runtime};
 use crate::{Files, Pool};
-use contracts::{ObjectService, StateStore, block::BlockOwner, routing::ShardId};
+use contracts::{ObjectService, block::BlockOwner, routing::ShardId};
 use model::{DatasetId, Error, Result};
 use std::{
     path::{Path, PathBuf},
@@ -91,10 +91,6 @@ impl Owner {
 
     pub fn tenant_protocol_objects(&self, scope: &str) -> Result<Arc<dyn ObjectService>> {
         self.pool().tenant_protocol_objects(scope)
-    }
-
-    pub fn protocol_records(&self, scope: &str) -> Result<Arc<dyn StateStore>> {
-        self.pool().protocol_records(scope)
     }
 
     pub fn block_owner(&self, shard: ShardId) -> Arc<dyn BlockOwner> {

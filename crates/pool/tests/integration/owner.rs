@@ -1,12 +1,11 @@
 use contracts::files::{FileKind, FileSetAttributes};
-use contracts::{StateCondition, StateMutation};
 
-use model::{ChunkId, DatasetId, ObjectCondition};
+use model::{DatasetId, ObjectCondition};
 use pool::{Pool, SYSTEM_DATASET};
 use std::{io::Cursor, time::Duration};
 
 #[test]
-fn one_raw_image_owns_objects_inode_blocks_and_protocol_records() {
+fn one_raw_image_owns_objects_and_inode_blocks() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("volume.img");
     {
@@ -51,44 +50,6 @@ fn one_raw_image_owns_objects_inode_blocks_and_protocol_records() {
         )
         .unwrap();
 
-        let records = pool.protocol_records("nfs").unwrap();
-        records.save("owner", b"old").unwrap();
-        records
-            .apply(&[
-                StateMutation {
-                    key: "owner".into(),
-                    condition: StateCondition::Revision(ChunkId::from_bytes(b"old")),
-                    value: Some(b"new".to_vec()),
-                },
-                StateMutation {
-                    key: "marker".into(),
-                    condition: StateCondition::Missing,
-                    value: Some(b"ready".to_vec()),
-                },
-            ])
-            .unwrap();
-        assert!(
-            records
-                .apply(&[
-                    StateMutation {
-                        key: "owner".into(),
-                        condition: StateCondition::Revision(ChunkId::from_bytes(b"old")),
-                        value: Some(b"wrong".to_vec())
-                    },
-                    StateMutation {
-                        key: "marker".into(),
-                        condition: StateCondition::Any,
-                        value: None
-                    },
-                ])
-                .is_err()
-        );
-        assert_eq!(
-            records.load("marker").unwrap().as_deref(),
-            Some(b"ready".as_slice())
-        );
-        records.save("snapshot", &vec![7; 80_000]).unwrap();
-
         let mut entries: Vec<_> = std::fs::read_dir(dir.path())
             .unwrap()
             .map(|e| e.unwrap().file_name())
@@ -110,14 +71,6 @@ fn one_raw_image_owns_objects_inode_blocks_and_protocol_records() {
     fs.read(fs.lookup(1, "file").unwrap(), 65530, &mut bytes)
         .unwrap();
     assert!(&bytes[..3] == b"abc" && bytes[3..].iter().all(|v| *v == 0));
-    let records = pool.protocol_records("nfs").unwrap();
-    assert_eq!(
-        (
-            records.load("owner").unwrap().as_deref(),
-            records.load("snapshot").unwrap().unwrap().as_ref()
-        ),
-        (Some(b"new".as_slice()), vec![7; 80_000].as_slice())
-    );
 }
 
 #[test]
