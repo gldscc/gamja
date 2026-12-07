@@ -190,7 +190,7 @@ fn open_harness(
             .unwrap(),
         )
     };
-    let table = Arc::new(TableEngine::new(Arc::clone(&store)).with_slab_port(slab.clone()));
+    let table = Arc::new(TableEngine::new(Arc::clone(&store), slab.clone()));
     let ensure: Arc<dyn PlatformTableEnsurePort> = Arc::new(LocalEnsure(Arc::clone(&table)));
     let table_port: Arc<dyn TablePort> = table;
     let engine = SqsEngine::open(

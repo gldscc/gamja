@@ -77,14 +77,14 @@ impl BlockHandle {
         branch_id: contracts::branch::BranchId,
         as_of: Option<contracts::branch::AsOfPoint>,
     ) -> Result<pool::block::BlockBranchVolume> {
-        Ok(pool::block::clone_volume_cow_branch(
+        pool::block::clone_volume_cow_branch(
             store,
             self.shard(),
             source_volume,
             branch_id,
             as_of,
-        )?
-        .with_slab_port(Arc::clone(self.0.slab_port())))
+            Arc::clone(self.0.slab_port()),
+        )
     }
 
     /// Open an existing zero-copy COW branch clone over `volume`.
@@ -95,9 +95,13 @@ impl BlockHandle {
         branch_id: contracts::branch::BranchId,
         as_of: Option<contracts::branch::AsOfPoint>,
     ) -> Result<pool::block::BlockBranchVolume> {
-        Ok(
-            pool::block::open_volume_cow_branch(store, self.shard(), volume, branch_id, as_of)?
-                .with_slab_port(Arc::clone(self.0.slab_port())),
+        pool::block::open_volume_cow_branch(
+            store,
+            self.shard(),
+            volume,
+            branch_id,
+            as_of,
+            Arc::clone(self.0.slab_port()),
         )
     }
 }

@@ -41,6 +41,7 @@ pub fn clone_volume_cow_branch(
     source_volume: VolumeId,
     branch_id: BranchId,
     as_of: Option<AsOfPoint>,
+    slab: Arc<dyn contracts::slab::SlabPort>,
 ) -> Result<BlockBranchVolume> {
     let volume_locks = crate::block::volume_locks_for_store(store.id());
     let _volume_guard = volume_locks.write(source_volume);
@@ -62,7 +63,6 @@ pub fn clone_volume_cow_branch(
         as_of,
     })?;
     let overlay = BranchOverlayView::open(Arc::clone(&store), &branch_id, as_of)?;
-    let slab = tier::default_slab_port(&store);
     Ok(BlockBranchVolume {
         store,
         slab,
@@ -82,6 +82,7 @@ pub fn open_volume_cow_branch(
     volume: VolumeId,
     branch_id: BranchId,
     as_of: Option<AsOfPoint>,
+    slab: Arc<dyn contracts::slab::SlabPort>,
 ) -> Result<BlockBranchVolume> {
     let scope = Scope::new(shard, volume)?;
     let snap = store.snapshot()?;
@@ -90,7 +91,6 @@ pub fn open_volume_cow_branch(
     let branch_store = BranchStore::new(Arc::clone(&store));
     let branch_ref = branch_store.get_branch(&branch_id)?;
     let overlay = BranchOverlayView::open(Arc::clone(&store), &branch_id, as_of)?;
-    let slab = tier::default_slab_port(&store);
     Ok(BlockBranchVolume {
         store,
         slab,
@@ -117,8 +117,8 @@ impl NativeBlockShard {
             source_volume,
             branch_id,
             as_of,
+            Arc::clone(&self.slab),
         )
-        .map(|v| v.with_slab_port(Arc::clone(&self.slab)))
     }
 
     /// Open an existing COW branch for `volume` on this shard.
@@ -134,8 +134,8 @@ impl NativeBlockShard {
             volume,
             branch_id,
             as_of,
+            Arc::clone(&self.slab),
         )
-        .map(|v| v.with_slab_port(Arc::clone(&self.slab)))
     }
 }
 

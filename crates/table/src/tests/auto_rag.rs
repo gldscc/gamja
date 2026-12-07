@@ -404,7 +404,7 @@ fn auto_rag_delete_policy_commits_via_kv_ops_and_survives_reopen() -> Result<()>
     let pid = "del-pol-wal";
     {
         let store = crate::test_support::open_store(&img);
-        let engine = crate::engine::TableEngine::new(Arc::clone(&store));
+        let engine = crate::engine::TableEngine::new_for_test(Arc::clone(&store));
         let worker = AutoRagWorker::zero_egress(engine);
         worker.upsert_policy(&mk_pol(pid, "kb", "docs/", "rag_del", 64, 8, None))?;
         assert!(worker.get_policy(pid)?.is_some());
@@ -413,7 +413,7 @@ fn auto_rag_delete_policy_commits_via_kv_ops_and_survives_reopen() -> Result<()>
         assert!(store.overlay_pending_ops() > 0);
         assert!(worker.get_policy(pid)?.is_none());
     }
-    let reopened = crate::engine::TableEngine::new(crate::test_support::open_store(&img));
+    let reopened = crate::engine::TableEngine::new_for_test(crate::test_support::open_store(&img));
     let worker = AutoRagWorker::zero_egress(reopened);
     assert!(worker.get_policy(pid)?.is_none());
     Ok(())
@@ -443,7 +443,7 @@ fn auto_rag_worker_mutations_commit_via_wal_zero_cow_gen_bump_and_recover() -> R
     let gen_after_replay;
     {
         let store = crate::test_support::open_store(&img);
-        let engine = crate::engine::TableEngine::new(Arc::clone(&store));
+        let engine = crate::engine::TableEngine::new_for_test(Arc::clone(&store));
         ensure_rag_table(&engine, TableId(810), &pol)?;
         store.flush_delta_overlay()?;
         gen_before_worker_ops = store.generation()?;
@@ -483,7 +483,7 @@ fn auto_rag_worker_mutations_commit_via_wal_zero_cow_gen_bump_and_recover() -> R
     {
         let store = crate::test_support::open_store(&img);
         assert_eq!(store.generation()?, gen_before_worker_ops);
-        let engine = crate::engine::TableEngine::new(Arc::clone(&store));
+        let engine = crate::engine::TableEngine::new_for_test(Arc::clone(&store));
         let healthy = AutoRagWorker::new(engine, Arc::new(MockEmbedder::new(4, false)));
         let dlq = healthy.list_dlq(Some(pid))?;
         assert_eq!(dlq.len(), 1);
@@ -504,7 +504,7 @@ fn auto_rag_worker_mutations_commit_via_wal_zero_cow_gen_bump_and_recover() -> R
     // Reopen again after healthy replay: cleared DLQ and recovered stats survive WAL replay.
     let store = crate::test_support::open_store(&img);
     assert_eq!(store.generation()?, gen_after_replay);
-    let worker = AutoRagWorker::zero_egress(crate::engine::TableEngine::new(store));
+    let worker = AutoRagWorker::zero_egress(crate::engine::TableEngine::new_for_test(store));
     assert!(worker.list_dlq(Some(pid))?.is_empty());
     let st_after = worker.stats(pid)?;
     assert_eq!(
@@ -609,7 +609,7 @@ fn auto_rag_metadata_mutations_invoke_bridge_and_fail_closed_when_fenced() -> Re
     let dir = tempfile::tempdir()?;
     let store = crate::test_support::open_store(&dir.path().join("rag-bridge.img"));
     let bridge = Arc::new(FencingRagBridge::new(Arc::clone(&store)));
-    let engine = TableEngine::with_bridge(Arc::clone(&store), bridge.clone());
+    let engine = TableEngine::with_bridge_for_test(Arc::clone(&store), bridge.clone());
     let pol = mk_pol(
         "rag-bridge-1",
         "corpus",

@@ -120,7 +120,7 @@ fn atomic_primary_lsi_ttl_vector_crash_reopen_and_ttl_reaper() -> Result<()> {
     let img = dir.path().join("durable.img");
     let tid = TableId(101);
     {
-        let e = TableEngine::new(open_store(&img));
+        let e = TableEngine::new_for_test(open_store(&img));
         e.create_table(&full_schema(
             tid,
             "durable",
@@ -164,7 +164,7 @@ fn atomic_primary_lsi_ttl_vector_crash_reopen_and_ttl_reaper() -> Result<()> {
             return_values: ReturnValues::None,
         })?;
     }
-    let e = TableEngine::new(open_store(&img));
+    let e = TableEngine::new_for_test(open_store(&img));
     assert_eq!(
         get(&e, tid, tkey("t1", Some(1)), true)?
             .unwrap()
@@ -258,7 +258,7 @@ fn recall_at_10_across_quantizers_and_pk_pruned_rabitq4() -> Result<()> {
     .into_iter()
     .enumerate()
     {
-        let e = TableEngine::new(open_store(&dir.path().join(format!("r-{idx}.img"))));
+        let e = TableEngine::new_for_test(open_store(&dir.path().join(format!("r-{idx}.img"))));
         let tid = TableId(200 + idx as u64);
         e.create_table(&full_schema(tid, &format!("r-{idx}"), quant, dim as u16, 8))?;
         for (i, v) in ds.iter().enumerate() {
@@ -281,7 +281,7 @@ fn recall_at_10_across_quantizers_and_pk_pruned_rabitq4() -> Result<()> {
     }
 
     // PK-pruned RaBitQ4 across Cosine + L2 & SPFresh cache invalidation on compaction.
-    let e = TableEngine::new(open_store(&dir.path().join("pk-rq4.img")));
+    let e = TableEngine::new_for_test(open_store(&dir.path().join("pk-rq4.img")));
     let vid = keys::deterministic_index_id("vec-idx");
     for (ti, metric) in [DistanceMetric::Cosine, DistanceMetric::L2]
         .into_iter()
@@ -442,7 +442,8 @@ impl DurabilityBridge for CountingBridge {
 fn split_fencing_2pc_atomicity_parallel_scan_cdc_and_bridge() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let bridge = Arc::new(CountingBridge::default());
-    let src = TableEngine::with_bridge(open_store(&dir.path().join("src.img")), bridge.clone());
+    let src =
+        TableEngine::with_bridge_for_test(open_store(&dir.path().join("src.img")), bridge.clone());
     let tid = TableId(501);
     src.create_table(&full_schema(tid, "ops", QuantizationKind::Float32, 4, 2))?;
 
@@ -457,7 +458,7 @@ fn split_fencing_2pc_atomicity_parallel_scan_cdc_and_bridge() -> Result<()> {
         )?;
     }
     let med = src.find_median_split_key(tid, &[], None)?.unwrap();
-    let dst = TableEngine::new(open_store(&dir.path().join("dst.img")));
+    let dst = TableEngine::new_for_test(open_store(&dir.path().join("dst.img")));
     assert_eq!(
         dst.import_range_snapshot(&src.export_range_snapshot(tid, &med, None)?)?,
         3
@@ -708,7 +709,7 @@ fn split_fencing_2pc_atomicity_parallel_scan_cdc_and_bridge() -> Result<()> {
 fn spfresh_lire_split_merge_spill_and_cold_lrc_range_tiering() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let store = open_store(&dir.path().join("spfresh.img"));
-    let e = TableEngine::new(store.clone()).with_cold_cache_bytes(20 * 1024);
+    let e = TableEngine::new_for_test(store.clone()).with_cold_cache_bytes(20 * 1024);
     let slab = e.slab_port();
 
     // 1. LIRE split, incremental update, lazy load, TTL delete + merge, and >64 KiB spill.
@@ -1434,7 +1435,7 @@ fn sf75_sf76_sf88_streaming_median_paginated_export_zero_copy_pin_and_post_flip_
 
     // 1. SF-88: Stride-doubling streaming quantile median across 2,400 PKs (> 1,024 reservoir).
     let tid_med = TableId(981);
-    let eng_med = TableEngine::new(open_store(&dir.path().join("med.img")));
+    let eng_med = TableEngine::new_for_test(open_store(&dir.path().join("med.img")));
     eng_med.create_table(&simple_schema(tid_med, "med-tbl", "pk", false))?;
     let mut batch = Vec::with_capacity(2400);
     for i in 0..2400usize {
@@ -1499,10 +1500,10 @@ fn sf75_sf76_sf88_streaming_median_paginated_export_zero_copy_pin_and_post_flip_
     };
     let src_slab = make_fabric("src-meta")?;
     let dst_slab = make_fabric("dst-meta")?;
-    let src = TableEngine::new(open_store(&dir.path().join("split-src.img")))
+    let src = TableEngine::new_for_test(open_store(&dir.path().join("split-src.img")))
         .with_clock(Arc::new(|| 1_700_000_000_000))
         .with_slab_port(Arc::clone(&src_slab) as Arc<dyn contracts::slab::SlabPort>);
-    let dst = TableEngine::new(open_store(&dir.path().join("split-dst.img")))
+    let dst = TableEngine::new_for_test(open_store(&dir.path().join("split-dst.img")))
         .with_slab_port(Arc::clone(&dst_slab) as Arc<dyn contracts::slab::SlabPort>);
 
     let tid = TableId(982);

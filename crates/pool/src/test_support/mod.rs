@@ -179,7 +179,7 @@ pub(crate) fn setup_block_vol(
             writer: [writer; 16],
         },
     };
-    let owner = NativeBlockShard::new(pool.raw_store(), shard);
+    let owner = NativeBlockShard::new_for_test(pool.raw_store(), shard);
     owner.create_volume(access.volume, access.owner_epoch, bytes)?;
     owner.attach(access.volume, access.owner_epoch, access.attachment)?;
     Ok((owner, access))

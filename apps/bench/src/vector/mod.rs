@@ -563,7 +563,7 @@ pub fn run(args: &Args) -> Result<VectorBenchReport> {
         args.directory.join("slabs"),
         Some(Arc::clone(&store)),
     )?);
-    let engine = Arc::new(TableEngine::new(store).with_slab_port(slab));
+    let engine = Arc::new(TableEngine::new(store, slab));
 
     let tid_hybrid = TableId(101);
     let tid_mv = TableId(102);

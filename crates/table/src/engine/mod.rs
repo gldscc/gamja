@@ -86,19 +86,42 @@ pub struct TableEngine {
 
 impl TableEngine {
     /// Opens a standalone local `TableEngine` atop `store` without a [`DurabilityBridge`].
-    pub fn new(store: Arc<Store>) -> Self {
-        Self::with_bridge_slot(store, BridgeSlot::none())
+    pub fn new(store: Arc<Store>, slab_port: Arc<dyn SlabPort>) -> Self {
+        Self::with_bridge_slot(store, BridgeSlot::none(), slab_port)
     }
 
     /// Opens a `TableEngine` atop `store` with a custom [`DurabilityBridge`].
-    pub fn with_bridge(store: Arc<Store>, bridge: Arc<dyn DurabilityBridge>) -> Self {
-        Self::with_bridge_slot(store, BridgeSlot::some(bridge))
+    pub fn with_bridge(
+        store: Arc<Store>,
+        bridge: Arc<dyn DurabilityBridge>,
+        slab_port: Arc<dyn SlabPort>,
+    ) -> Self {
+        Self::with_bridge_slot(store, BridgeSlot::some(bridge), slab_port)
     }
 
-    fn with_bridge_slot(store: Arc<Store>, bridge: BridgeSlot) -> Self {
+    #[cfg(test)]
+    pub(crate) fn new_for_test(store: Arc<Store>) -> Self {
+        let slab_port = cold_runtime::test_slab_port_for_store(&store);
+        Self::new(store, slab_port)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_bridge_for_test(
+        store: Arc<Store>,
+        bridge: Arc<dyn DurabilityBridge>,
+    ) -> Self {
+        let slab_port = cold_runtime::test_slab_port_for_store(&store);
+        Self::with_bridge(store, bridge, slab_port)
+    }
+
+    fn with_bridge_slot(
+        store: Arc<Store>,
+        bridge: BridgeSlot,
+        slab_port: Arc<dyn SlabPort>,
+    ) -> Self {
         let schema_catalog = SchemaCatalog::new();
         let vector_registry = VectorIndexRegistry::new();
-        let cold_runtime = ColdTierRuntime::with_store(&store);
+        let cold_runtime = ColdTierRuntime::new(slab_port);
         let vector_maint_lock = Arc::clone(vector_registry.maint_lock_arc());
         let vector_perf = Arc::clone(cold_runtime.perf());
         #[cfg(test)]
@@ -373,7 +396,7 @@ mod tests {
             &engine.get_table_schema_from_snap(&snap_v2, tid)?
         ));
 
-        let reopened = TableEngine::new(Arc::clone(&store));
+        let reopened = TableEngine::new_for_test(Arc::clone(&store));
         let (re1, re2) = (
             reopened.get_table_schema_from_snap(&snap_v2, tid)?,
             reopened.get_table_schema_from_snap(&snap_v2, tid)?,
@@ -444,7 +467,7 @@ mod tests {
             StdMutex::new((0, 0)),
             Condvar::new(),
         ));
-        let engine = TableEngine::with_bridge(Arc::clone(&store), bridge.clone());
+        let engine = TableEngine::with_bridge_for_test(Arc::clone(&store), bridge.clone());
         for i in 0..4u64 {
             engine.create_table(&simple_schema(
                 TableId(100 + i),
@@ -602,7 +625,7 @@ mod tests {
     -> Result<()> {
         let (_dir, store) = crate::test_support::temp_store("plat-slab", 64 << 20)?;
         let slab = crate::engine::cold_runtime::test_slab_port_for_store(&store);
-        let engine = TableEngine::new(store.clone()).with_slab_port(slab);
+        let engine = TableEngine::new(store.clone(), slab);
 
         let user_tid = TableId(501);
         let user_schema = simple_schema(user_tid, "tenant_orders", "pk", false);

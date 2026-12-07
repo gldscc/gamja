@@ -2,11 +2,15 @@
 //! Typed `:7000` `BranchRpcHandler` exposing `pool::BranchStore`, `pool::block`, and
 //! `TableRuntime` branch operations over `/v1/branch/call` and `/v1/branch/table`.
 
-use crate::table_runtime::TableRuntime;
+use crate::{
+    runtime::microstore_routing::{MicroStoreBlockRouter, MicroStoreTableRouter},
+    table_runtime::TableRuntime,
+};
 use contracts::{
     block::{BlockBranchCloneResp, VolumeId},
     branch::{AsOfPoint, BranchId},
     branch_rpc::{BranchRpcReq, BranchRpcResp},
+    slab::SlabPort,
     table::{BranchRpcError, BranchTableRpcReq, BranchTableRpcResp},
 };
 use model::{Error, Result};
@@ -18,14 +22,41 @@ use volume::Store;
 /// Typed `:7000` handler replacing `__gamja_branch` and `__gamja_table_branch` `StateStore` tunnels.
 pub struct AgentBranchRpc {
     branches: BranchStore,
+    slab: Arc<dyn SlabPort>,
     table_runtime: Arc<TableRuntime>,
+    table_router: Option<Arc<MicroStoreTableRouter>>,
+    block_router: Option<Arc<MicroStoreBlockRouter>>,
 }
 
 impl AgentBranchRpc {
-    pub fn new(store: Arc<Store>, table_runtime: Arc<TableRuntime>) -> Self {
+    pub fn new(
+        store: Arc<Store>,
+        slab: Arc<dyn SlabPort>,
+        table_runtime: Arc<TableRuntime>,
+    ) -> Self {
         Self {
             branches: BranchStore::new(store),
+            slab,
             table_runtime,
+            table_router: None,
+            block_router: None,
+        }
+    }
+
+    pub fn with_microstore_routers(
+        mut self,
+        table_router: Option<Arc<MicroStoreTableRouter>>,
+        block_router: Option<Arc<MicroStoreBlockRouter>>,
+    ) -> Self {
+        self.table_router = table_router;
+        self.block_router = block_router;
+        self
+    }
+
+    fn table_runtime_for(&self, table_id: contracts::table::TableId) -> Result<Arc<TableRuntime>> {
+        match &self.table_router {
+            Some(router) => router.engine_for_table(table_id),
+            None => Ok(Arc::clone(&self.table_runtime)),
         }
     }
 }
@@ -57,12 +88,20 @@ impl BranchRpcHandler for AgentBranchRpc {
                 self.branches.delete_branch(&req)?;
                 Ok(BranchRpcResp::Unit)
             }
-            BranchRpcReq::ListBlockVolumes => Ok(BranchRpcResp::BlockVolumes(
-                pool::block::list_block_volumes(self.branches.store(), None, 1024)?,
-            )),
-            BranchRpcReq::GetBlockVolume(vol_id) => Ok(BranchRpcResp::BlockVolume(
-                pool::block::get_block_volume(self.branches.store(), None, vol_id)?,
-            )),
+            BranchRpcReq::ListBlockVolumes => {
+                let vols = match &self.block_router {
+                    Some(router) => router.list_volumes(None, 1024)?,
+                    None => pool::block::list_block_volumes(self.branches.store(), None, 1024)?,
+                };
+                Ok(BranchRpcResp::BlockVolumes(vols))
+            }
+            BranchRpcReq::GetBlockVolume(vol_id) => {
+                let vol = match &self.block_router {
+                    Some(router) => router.get_volume(None, vol_id)?,
+                    None => pool::block::get_block_volume(self.branches.store(), None, vol_id)?,
+                };
+                Ok(BranchRpcResp::BlockVolume(vol))
+            }
             BranchRpcReq::CreateBlockSnapshot(req) => {
                 req.source_volume.validate()?;
                 let branch_name = req
@@ -71,12 +110,17 @@ impl BranchRpcHandler for AgentBranchRpc {
                     .ok_or_else(|| Error::InvalidArgument("missing snapshot branch_name".into()))?;
                 let branch_id = BranchId::parse(branch_name)?;
                 let as_of = req.as_of_ms.map(AsOfPoint::TimestampMs);
+                let store = match &self.block_router {
+                    Some(router) => router.store_for_volume(req.source_volume)?,
+                    None => Arc::clone(self.branches.store()),
+                };
                 let cloned = pool::block::clone_volume_cow_branch(
-                    Arc::clone(self.branches.store()),
+                    store,
                     req.shard,
                     req.source_volume,
                     branch_id,
                     as_of,
+                    Arc::clone(&self.slab),
                 )?;
                 Ok(BranchRpcResp::BlockSnapshot(BlockBranchCloneResp {
                     branch_id: cloned.branch_id().as_str().to_owned(),
@@ -89,12 +133,12 @@ impl BranchRpcHandler for AgentBranchRpc {
             BranchRpcReq::RestoreBlockSnapshot(req) => {
                 let volume = VolumeId::from_hex(&req.volume_id)?;
                 let branch_id = BranchId::parse(&req.branch_id)?;
-                let resp = pool::block::restore_volume_cow_branch(
-                    Arc::clone(self.branches.store()),
-                    req.shard,
-                    volume,
-                    &branch_id,
-                )?;
+                let store = match &self.block_router {
+                    Some(router) => router.store_for_volume(volume)?,
+                    None => Arc::clone(self.branches.store()),
+                };
+                let resp =
+                    pool::block::restore_volume_cow_branch(store, req.shard, volume, &branch_id)?;
                 Ok(BranchRpcResp::BlockRestore(resp))
             }
         }
@@ -103,57 +147,81 @@ impl BranchRpcHandler for AgentBranchRpc {
     fn handle_table_branch(&self, req: BranchTableRpcReq) -> Result<BranchTableRpcResp> {
         Ok(match req {
             BranchTableRpcReq::PutItem { req, ctx } => {
-                match self.table_runtime.put_item_branch(&req, Some(&ctx)) {
+                match self
+                    .table_runtime_for(req.table_id)
+                    .and_then(|rt| rt.put_item_branch(&req, Some(&ctx)))
+                {
                     Ok(r) => BranchTableRpcResp::PutItem(r),
                     Err(e) => BranchTableRpcResp::Err(BranchRpcError::from_model(&e)),
                 }
             }
             BranchTableRpcReq::GetItem { req, ctx } => {
-                match self.table_runtime.get_item_branch(&req, Some(&ctx)) {
+                match self
+                    .table_runtime_for(req.table_id)
+                    .and_then(|rt| rt.get_item_branch(&req, Some(&ctx)))
+                {
                     Ok(r) => BranchTableRpcResp::GetItem(r),
                     Err(e) => BranchTableRpcResp::Err(BranchRpcError::from_model(&e)),
                 }
             }
             BranchTableRpcReq::UpdateItem { req, ctx } => {
-                match self.table_runtime.update_item_branch(&req, Some(&ctx)) {
+                match self
+                    .table_runtime_for(req.table_id)
+                    .and_then(|rt| rt.update_item_branch(&req, Some(&ctx)))
+                {
                     Ok(r) => BranchTableRpcResp::UpdateItem(r),
                     Err(e) => BranchTableRpcResp::Err(BranchRpcError::from_model(&e)),
                 }
             }
             BranchTableRpcReq::DeleteItem { req, ctx } => {
-                match self.table_runtime.delete_item_branch(&req, Some(&ctx)) {
+                match self
+                    .table_runtime_for(req.table_id)
+                    .and_then(|rt| rt.delete_item_branch(&req, Some(&ctx)))
+                {
                     Ok(r) => BranchTableRpcResp::DeleteItem(r),
                     Err(e) => BranchTableRpcResp::Err(BranchRpcError::from_model(&e)),
                 }
             }
             BranchTableRpcReq::Query { req, ctx } => {
-                match self.table_runtime.query_branch(&req, Some(&ctx)) {
+                match self
+                    .table_runtime_for(req.table_id)
+                    .and_then(|rt| rt.query_branch(&req, Some(&ctx)))
+                {
                     Ok(r) => BranchTableRpcResp::Query(r),
                     Err(e) => BranchTableRpcResp::Err(BranchRpcError::from_model(&e)),
                 }
             }
             BranchTableRpcReq::Scan { req, ctx } => {
-                match self.table_runtime.scan_branch(&req, Some(&ctx)) {
+                match self
+                    .table_runtime_for(req.table_id)
+                    .and_then(|rt| rt.scan_branch(&req, Some(&ctx)))
+                {
                     Ok(r) => BranchTableRpcResp::Scan(r),
                     Err(e) => BranchTableRpcResp::Err(BranchRpcError::from_model(&e)),
                 }
             }
             BranchTableRpcReq::VectorQuery { req, ctx } => {
-                match self.table_runtime.vector_query_branch(&req, Some(&ctx)) {
+                match self
+                    .table_runtime_for(req.table_id)
+                    .and_then(|rt| rt.vector_query_branch(&req, Some(&ctx)))
+                {
                     Ok(r) => BranchTableRpcResp::VectorQuery(r),
                     Err(e) => BranchTableRpcResp::Err(BranchRpcError::from_model(&e)),
                 }
             }
             BranchTableRpcReq::HybridQuery { req, ctx } => {
-                match self.table_runtime.hybrid_query_branch(&req, Some(&ctx)) {
+                match self
+                    .table_runtime_for(req.table_id)
+                    .and_then(|rt| rt.hybrid_query_branch(&req, Some(&ctx)))
+                {
                     Ok(r) => BranchTableRpcResp::HybridQuery(r),
                     Err(e) => BranchTableRpcResp::Err(BranchRpcError::from_model(&e)),
                 }
             }
             BranchTableRpcReq::MultiVectorQuery { req, ctx } => {
                 match self
-                    .table_runtime
-                    .multi_vector_query_branch(&req, Some(&ctx))
+                    .table_runtime_for(req.table_id)
+                    .and_then(|rt| rt.multi_vector_query_branch(&req, Some(&ctx)))
                 {
                     Ok(r) => BranchTableRpcResp::MultiVectorQuery(r),
                     Err(e) => BranchTableRpcResp::Err(BranchRpcError::from_model(&e)),

@@ -10,7 +10,7 @@ fn index_object_request_indexes_and_skips_unchanged_payload() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let group = Group::create_image(dir.path().join("idx-req.img"), 16 << 20)?;
     let store = Arc::new(Store::new(group, Limits::default())?);
-    let engine = TableEngine::new(store);
+    let engine = TableEngine::new_for_test(store);
     let policy = CreateAutoRagPolicyReq {
         policy_id: "idx-req-policy".into(),
         source_bucket: "docs".into(),

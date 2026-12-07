@@ -171,8 +171,11 @@ pub struct NativeBlockShard {
 }
 
 impl NativeBlockShard {
-    pub fn new(store: Arc<Store>, shard: ShardId) -> Self {
-        let slab = tier::default_slab_port(&store);
+    pub fn new(
+        store: Arc<Store>,
+        shard: ShardId,
+        slab: Arc<dyn contracts::slab::SlabPort>,
+    ) -> Self {
         let pin_cache = crate::branch::pin_cache_for_store(store.id());
         let volume_locks = volume_locks_for_store(store.id());
         Self {
@@ -186,6 +189,12 @@ impl NativeBlockShard {
             cold: None,
             standalone_attachment_recovery: CachePadded::new(AtomicBool::new(false)),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test(store: Arc<Store>, shard: ShardId) -> Self {
+        let slab = tier::test_slab_port_for_store(&store);
+        Self::new(store, shard, slab)
     }
 
     pub fn with_slab_port(mut self, slab: Arc<dyn contracts::slab::SlabPort>) -> Self {

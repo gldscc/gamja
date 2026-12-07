@@ -4,7 +4,7 @@ mod storage;
 
 pub(in crate::runtime) use ops::TableTelemetryAgentAdmin;
 
-use super::maintenance::ActiveMaintenanceTracker;
+use super::{housekeeping::NodeHousekeeping, maintenance::ActiveMaintenanceTracker};
 use crate::lifecycle::ReplicationCluster;
 use arc_swap::{ArcSwap, ArcSwapOption};
 use contracts::{
@@ -42,7 +42,7 @@ pub struct AgentAdminService {
     pub(in crate::runtime) primary_affinity: Option<u8>,
     pub(in crate::runtime) pool: Arc<pool::approval::Owner>,
     pub(in crate::runtime) store: Arc<volume::Store>,
-    pub(in crate::runtime) online_gc: Arc<pool::gc::OnlineGcEngine>,
+    pub(in crate::runtime) housekeeping: Arc<NodeHousekeeping>,
     pub(in crate::runtime) replication: Option<Arc<ReplicationCluster>>,
     pub(in crate::runtime) maintenance: Arc<ActiveMaintenanceTracker>,
     pub(in crate::runtime) join_candidates: Vec<PathBuf>,
@@ -137,7 +137,7 @@ impl AgentAdminService {
     }
 
     pub fn online_gc_snapshot(&self) -> pool::gc::OnlineGcSnapshot {
-        self.online_gc.snapshot()
+        self.housekeeping.online_gc_snapshot()
     }
 
     pub(in crate::runtime) fn build_heartbeat_request(

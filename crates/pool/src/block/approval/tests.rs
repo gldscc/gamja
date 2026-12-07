@@ -62,7 +62,7 @@ fn approve_block_writes(dir: &Path, acknowledged: impl FnOnce() -> Result<()>) -
         Group::create_image(dir.join("pool"), 64 << 20)?,
         Limits::default(),
     )?);
-    let owner = NativeBlockShard::new(store.clone(), SHARD);
+    let owner = NativeBlockShard::new_for_test(store.clone(), SHARD);
     owner.create_volume(VOLUME, EPOCH, (4 * SECTOR_BYTES) as u64)?;
     owner.attach(VOLUME, EPOCH, GRANT)?;
     owner.write(access, 0, &[3; 3 * SECTOR_BYTES])?;
@@ -205,7 +205,7 @@ fn block_range_recovers_acknowledged_discard_after_sigkill() -> Result<()> {
         Group::open(&[dir.path().join("pool")])?,
         Limits::default(),
     )?);
-    let owner = NativeBlockShard::new(store.clone(), SHARD);
+    let owner = NativeBlockShard::new_for_test(store.clone(), SHARD);
     let view = View::new(store.clone())?;
     let [a, b] = [dir.path().join("a"), dir.path().join("b")];
     let journal = ApprovalJournal::recover(

@@ -254,7 +254,7 @@ mod tests {
     #[test]
     fn delete_table_fails_closed_on_corrupt_extent_ref() -> Result<()> {
         let (_dir, store) = temp_store("ddl.img", 16 << 20)?;
-        let engine = TableEngine::new(Arc::clone(&store));
+        let engine = TableEngine::new_for_test(Arc::clone(&store));
         let tid = TableId(77);
         let schema = simple_schema(tid, "corrupt_ext_tbl", "id", false);
         engine.create_table(&schema)?;

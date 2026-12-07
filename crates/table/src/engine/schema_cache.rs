@@ -487,7 +487,7 @@ mod tests {
 
         // Cold reopened engine warms up on a single B-tree lookup via `batch_write`
         // (which skips `prepare_*`), then hits the lock-free cache on every subsequent write.
-        let reopened = TableEngine::new(Arc::clone(&store));
+        let reopened = TableEngine::new_for_test(Arc::clone(&store));
         reopened.batch_write(&batch_put_req(tid, "pk", &[("warm", "1")]))?;
         assert_eq!(reopened.schema_catalog.write_lookups(), 1);
         assert_eq!(reopened.schema_catalog.write_hits(), 0);
@@ -515,7 +515,7 @@ mod tests {
         assert_eq!(engine.schema_catalog.write_hits(), 1);
 
         // Warm a second independent engine on the same store to verify cross-engine staleness fencing.
-        let peer = TableEngine::new(Arc::clone(&store));
+        let peer = TableEngine::new_for_test(Arc::clone(&store));
         peer.batch_write(&batch_put_req(tid, "pk_v1", &[("k2", "v1")]))?;
         assert_eq!(peer.schema_catalog.write_lookups(), 1);
         peer.batch_write(&batch_put_req(tid, "pk_v1", &[("k3", "v1")]))?;
@@ -621,7 +621,7 @@ mod tests {
         assert!(store.snapshot()?.get(&ttl_v3_key)?.is_some());
 
         // A freshly reopened engine after the external DDL warms once and caches `schema_v3` across writes.
-        let fresh = TableEngine::new(Arc::clone(&store));
+        let fresh = TableEngine::new_for_test(Arc::clone(&store));
         fresh.batch_write(&batch_put_req(tid, "pk_v2", &[("k-v3b", "warm")]))?;
         assert_eq!(fresh.schema_catalog.write_lookups(), 1);
         assert_eq!(fresh.schema_catalog.write_hits(), 0);

@@ -58,7 +58,7 @@ pub(super) fn run(args: &Args) -> Result<Vec<BenchMetric>> {
         dir.join("slabs"),
         Some(Arc::clone(&store)),
     )?);
-    let engine = Arc::new(TableEngine::new(store).with_slab_port(slab));
+    let engine = Arc::new(TableEngine::new(store, slab));
 
     let tid_kv = TableId(301);
     let tid_vec = TableId(302);

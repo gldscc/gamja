@@ -29,7 +29,7 @@ use std::{
     },
 };
 use tonic::Request;
-use volume::{Limits, Store, device::Group};
+use volume::Limits;
 
 struct BlockRoute {
     owner_epoch: OwnerEpoch,
@@ -206,11 +206,8 @@ fn open_owner(
     shard: u32,
     size: u64,
 ) -> model::Result<Arc<NativeBlockShard>> {
-    let grp = Group::create_image(dir.path().join(name), size)?;
-    Ok(Arc::new(NativeBlockShard::new(
-        Arc::new(Store::new(grp, Limits::default())?),
-        ShardId(shard),
-    )))
+    let pool = pool::Pool::create_image(dir.path().join(name), size, Limits::default())?;
+    Ok(Arc::new(pool.block_owner(ShardId(shard))))
 }
 
 fn mk_route(owner: &NativeBlockShard, epoch: u64, port: u16) -> Route {

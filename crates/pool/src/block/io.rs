@@ -368,7 +368,7 @@ mod batch_read_tests {
         };
         let total_sectors = 160usize;
         let capacity = (total_sectors * SECTOR_BYTES) as u64;
-        let owner = NativeBlockShard::new(pool.raw_store(), shard)
+        let owner = NativeBlockShard::new_for_test(pool.raw_store(), shard)
             .with_cold_storage(ColdConfig::new(4 * SECTOR_BYTES, 0)?)?;
         owner.create_volume(volume, epoch, capacity)?;
         owner.attach(volume, epoch, attachment)?;

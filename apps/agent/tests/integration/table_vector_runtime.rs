@@ -778,8 +778,7 @@ fn pool_cold_tier_lrc_12_2_2_dense_and_sparse_range_reads_and_local_xor_recovery
         Arc::clone(&local_slab) as Arc<dyn ShardTransport>,
     )?);
 
-    let engine =
-        TableEngine::new(store.clone()).with_slab_port(Arc::clone(&fabric) as Arc<dyn SlabPort>);
+    let engine = TableEngine::new(store.clone(), Arc::clone(&fabric) as Arc<dyn SlabPort>);
     let (t_dense, t_sp) = (TableId(950), TableId(961));
     engine.create_table(&hybrid_schema(950, "cold-dense", 16))?;
     let mut ds0 = Vec::new();
@@ -900,16 +899,9 @@ fn pool_cold_tier_lrc_12_2_2_dense_and_sparse_range_reads_and_local_xor_recovery
         );
     }
     let repairs_before_sparse = fabric.stats().reads.hedged_ec_repairs;
-    let q = TableEngine::new(store)
-        .with_slab_port(Arc::clone(&fabric) as Arc<dyn SlabPort>)
-        .hybrid_query(&hyb_req(
-            t_sp,
-            None,
-            "bm25_idx",
-            Some("quantum 서울역"),
-            None,
-            false,
-        ))?;
+    let q = TableEngine::new(store, Arc::clone(&fabric) as Arc<dyn SlabPort>).hybrid_query(
+        &hyb_req(t_sp, None, "bm25_idx", Some("quantum 서울역"), None, false),
+    )?;
     assert_eq!(q.items[0].key.sk, Some(KeyScalar::Number("17".into())));
     assert!(fabric.stats().reads.hedged_ec_repairs > repairs_before_sparse);
     Ok(())

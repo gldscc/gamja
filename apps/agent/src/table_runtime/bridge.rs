@@ -12,6 +12,7 @@ use table::engine::{DurabilityBridge, WriteContext};
 /// Bridges `TableEngine` read-fences and durable mutations onto the agent's Tier 1 `Runtime`.
 pub struct PoolDurabilityBridge {
     runtime: Arc<Runtime>,
+    routes_kv_to_runtime: bool,
     read_fences_total: AtomicU64,
     writes_admitted_total: AtomicU64,
     writes_committed_total: AtomicU64,
@@ -21,8 +22,21 @@ pub struct PoolDurabilityBridge {
 impl PoolDurabilityBridge {
     /// Creates a durability bridge bound to the agent's shared `pool::approval::Runtime`.
     pub fn new(runtime: Arc<Runtime>) -> Self {
+        Self::with_kv_routing(runtime, true)
+    }
+
+    /// Creates a durability bridge that routes KV batches through `runtime` only when `store`
+    /// matches `runtime`'s backing `Store`; independent [`pool::MicroStoreShard`] stores commit
+    /// directly onto their own shard WAL/Store so multi-disk writes never leak onto Disk 0.
+    pub fn for_store(runtime: Arc<Runtime>, store: &volume::Store) -> Self {
+        let same_store = runtime.pool().raw_store().id() == store.id();
+        Self::with_kv_routing(runtime, same_store)
+    }
+
+    fn with_kv_routing(runtime: Arc<Runtime>, routes_kv_to_runtime: bool) -> Self {
         Self {
             runtime,
+            routes_kv_to_runtime,
             read_fences_total: AtomicU64::new(0),
             writes_admitted_total: AtomicU64::new(0),
             writes_committed_total: AtomicU64::new(0),
@@ -68,6 +82,9 @@ impl DurabilityBridge for PoolDurabilityBridge {
     }
 
     fn commit_kv_ops(&self, table_id: TableId, encoded_ops: &[u8]) -> Result<bool> {
+        if !self.routes_kv_to_runtime {
+            return Ok(false);
+        }
         self.runtime
             .commit_table_kv_batch(table_id.0, Bytes::copy_from_slice(encoded_ops))?;
         Ok(true)

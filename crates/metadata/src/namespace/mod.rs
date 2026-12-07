@@ -151,17 +151,20 @@ impl NamespacePort for MetadataStore {
                     binary::read_u128_be(raw)?
                 }
                 None => {
-                    // One-time upgrade fallback for datasets initialized before OP_COUNTERS existed.
                     let operations = tx.open_table(OPERATIONS)?;
                     let first = operation_key(dataset, OperationId(0));
                     let last = operation_key(dataset, OperationId(u128::MAX));
-                    operations
+                    if operations
                         .range(first.as_slice()..=last.as_slice())?
-                        .next_back()
+                        .next()
                         .transpose()?
-                        .map(|(key, _)| decode_operation_key(key.value()).map(|(_, op)| op.0))
-                        .transpose()?
-                        .unwrap_or(0)
+                        .is_some()
+                    {
+                        return Err(Error::corruption(
+                            "missing OP_COUNTERS entry for dataset with existing operations",
+                        ));
+                    }
+                    0
                 }
             };
             batch_start = current

@@ -79,7 +79,7 @@ mod tests {
             Limits::default(),
         )?;
         let shard = ShardId(3);
-        let owner = Arc::new(NativeBlockShard::new(pool.raw_store(), shard));
+        let owner = Arc::new(NativeBlockShard::new_for_test(pool.raw_store(), shard));
         let epoch = OwnerEpoch(1);
         let vol_a = VolumeId([1; 16]);
         let vol_b = VolumeId([2; 16]);

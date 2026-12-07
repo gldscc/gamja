@@ -213,7 +213,7 @@ pub(super) fn table_concurrent_put_get(args: &Args, parent_dir: &Path) -> Result
         work_dir.join("slabs"),
         Some(Arc::clone(&store)),
     )?);
-    let engine = Arc::new(TableEngine::new(store).with_slab_port(slab));
+    let engine = Arc::new(TableEngine::new(store, slab));
 
     let tid_seq = TableId(401);
     let tid_hot = TableId(402);

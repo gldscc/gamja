@@ -6,7 +6,6 @@ mod storage;
 
 use super::node::{AgentIdentity, AgentNode, DataPlaneHandles, RuntimeSupervision};
 use crate::config::AgentConfig;
-use arc_swap::ArcSwapOption;
 use model::Result;
 use parking_lot::Mutex;
 use std::time::Duration;
@@ -39,12 +38,14 @@ impl AgentNode {
             data: DataPlaneHandles {
                 pool: Some(storage.owner),
                 microstore_config: storage.microstore_config,
-                microstore: ArcSwapOption::new(storage.microstore_router),
+                microstore: storage.microstore_slot,
                 microstore_init: Mutex::new(()),
                 catalog: Some(data.catalog),
                 root_files: storage.root_files,
                 block_handle: data.block_handle,
+                block_router: data.block_router,
                 table_runtime: Some(data.table_runtime),
+                table_router: data.table_router,
                 quota: data.quota,
                 ilm: data.ilm,
                 snapshot_scheduler: data.snapshot_scheduler,
@@ -54,7 +55,7 @@ impl AgentNode {
             },
             runtime: RuntimeSupervision {
                 drain_timeout: Duration::from_secs(config.network.drain_timeout_seconds),
-                scrubber: data.scrubber,
+                housekeeping: data.housekeeping,
                 maintenance: storage.maintenance,
                 tree_state: storage.tree_state,
                 telemetry_engine: Some(data.telemetry_engine),

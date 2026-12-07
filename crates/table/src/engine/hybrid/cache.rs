@@ -585,7 +585,7 @@ mod tests {
             }
             tx.put(&pkey, &enc)
         })?;
-        let engine = TableEngine::new(store.clone());
+        let engine = TableEngine::new_for_test(store.clone());
         let snap = store.snapshot()?;
         let opened = engine.get_or_open_sparse_index(&snap, tid, &spec)?;
         assert_eq!(
@@ -615,7 +615,7 @@ mod tests {
             local_slab,
             std::sync::atomic::AtomicUsize::new(0),
         ));
-        let ceng = TableEngine::new(store).with_slab_port(tier.clone());
+        let ceng = TableEngine::new(store, tier.clone());
         let cc = mk_sparse(Some(cm));
         let c1 = cc
             .get_or_load_posting_list(&ceng, &snap, TableId(20), sidx_id, term_id)?

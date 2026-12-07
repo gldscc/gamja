@@ -11,8 +11,13 @@ use objects::{
     BranchedObjectService, ObjectBranchStore, ObjectBranchView, SyncBlobPort, SyncNamespacePort,
     decode_branch_object_key, encode_branch_object_key,
 };
-use pool::branch::{BranchOverlayView, BranchStore};
+use parking_lot::Mutex;
+use pool::{
+    MicroStoreRouter,
+    branch::{BranchOverlayView, BranchStore},
+};
 use std::{
+    collections::HashMap,
     io::{Read, Write},
     sync::Arc,
 };
@@ -85,11 +90,49 @@ impl ObjectBranchStore for PoolObjectBranchStore {
     }
 }
 
+enum BranchBackend {
+    Single(Arc<BranchedObjectService>),
+    Sharded {
+        router: Arc<MicroStoreRouter>,
+        inner: Arc<dyn ObjectService>,
+        shards: Mutex<HashMap<u32, Arc<BranchedObjectService>>>,
+    },
+}
+
+impl BranchBackend {
+    fn resolve(&self, dataset: DatasetId) -> Result<Arc<BranchedObjectService>> {
+        match self {
+            Self::Single(svc) => Ok(Arc::clone(svc)),
+            Self::Sharded {
+                router,
+                inner,
+                shards,
+            } => {
+                let shard = router.shard_for_dataset_healthy(dataset)?;
+                let mut guard = shards.lock();
+                if let Some(existing) = guard.get(&shard.shard_id) {
+                    return Ok(Arc::clone(existing));
+                }
+                let branch_store: Arc<dyn ObjectBranchStore> =
+                    Arc::new(PoolObjectBranchStore::new(Arc::clone(&shard.store)));
+                let svc = Arc::new(BranchedObjectService::new(
+                    Arc::clone(inner),
+                    branch_store,
+                    shard.pool.blob(),
+                    shard.pool.metadata(),
+                ));
+                guard.insert(shard.shard_id, Arc::clone(&svc));
+                Ok(svc)
+            }
+        }
+    }
+}
+
 /// Zero-overhead `ObjectService` router: `main` requests bypass at `0ns`; `\x1ebr\x1e`
 /// branch-qualified requests route through [`BranchedObjectService`] + [`PoolObjectBranchStore`].
 pub struct BranchObjectRouter {
     inner: Arc<dyn ObjectService>,
-    branched: Arc<BranchedObjectService>,
+    backend: BranchBackend,
 }
 
 impl BranchObjectRouter {
@@ -106,7 +149,22 @@ impl BranchObjectRouter {
             blob,
             namespace,
         ));
-        Self { inner, branched }
+        Self {
+            inner,
+            backend: BranchBackend::Single(branched),
+        }
+    }
+
+    /// Multi-disk constructor resolving `(store, blob, metadata)` per [`DatasetId`] from `router`.
+    pub fn with_microstore(inner: Arc<dyn ObjectService>, router: Arc<MicroStoreRouter>) -> Self {
+        Self {
+            inner: Arc::clone(&inner),
+            backend: BranchBackend::Sharded {
+                router,
+                inner,
+                shards: Mutex::new(HashMap::new()),
+            },
+        }
     }
 
     fn split_key(key: &str) -> Result<Option<(BranchSelector, &str)>> {
@@ -130,15 +188,20 @@ impl ObjectService for BranchObjectRouter {
             return self.inner.open_read(dataset, key);
         }
         match decode_branch_object_key(key) {
-            Ok(Some((sel, inner_key))) => self
-                .branched
-                .open_read_branch(dataset, inner_key, Some(&sel))
-                .map(|res| {
-                    res.map(|mut reply| {
-                        reply.object.key = key.to_owned();
-                        reply
+            Ok(Some((sel, inner_key))) => {
+                let branched = match self.backend.resolve(dataset) {
+                    Ok(b) => b,
+                    Err(e) => return Some(Err(e)),
+                };
+                branched
+                    .open_read_branch(dataset, inner_key, Some(&sel))
+                    .map(|res| {
+                        res.map(|mut reply| {
+                            reply.object.key = key.to_owned();
+                            reply
+                        })
                     })
-                }),
+            }
             Ok(None) => self.inner.open_read(dataset, key),
             Err(e) => Some(Err(e)),
         }
@@ -147,9 +210,11 @@ impl ObjectService for BranchObjectRouter {
     fn head_object(&self, dataset: DatasetId, key: &str) -> Result<ObjectInfo> {
         match Self::split_key(key)? {
             Some((sel, inner_key)) => {
-                let mut info = self
-                    .branched
-                    .head_object_branch(dataset, inner_key, Some(&sel))?;
+                let mut info = self.backend.resolve(dataset)?.head_object_branch(
+                    dataset,
+                    inner_key,
+                    Some(&sel),
+                )?;
                 info.key = key.to_owned();
                 Ok(info)
             }
@@ -167,7 +232,7 @@ impl ObjectService for BranchObjectRouter {
     ) -> Result<ObjectInfo> {
         match Self::split_key(key)? {
             Some((sel, inner_key)) => {
-                let mut info = self.branched.put_object_branch(
+                let mut info = self.backend.resolve(dataset)?.put_object_branch(
                     dataset,
                     inner_key,
                     input,
@@ -229,8 +294,13 @@ impl ObjectService for BranchObjectRouter {
             Some((sel, inner_key)) => {
                 let mut clean = object.clone();
                 clean.key = inner_key.to_owned();
-                self.branched
-                    .get_range_branch(&clean, offset, length, output, Some(&sel))
+                self.backend.resolve(object.dataset_id)?.get_range_branch(
+                    &clean,
+                    offset,
+                    length,
+                    output,
+                    Some(&sel),
+                )
             }
             None => self.inner.get_range(object, offset, length, output),
         }
@@ -243,10 +313,12 @@ impl ObjectService for BranchObjectRouter {
         condition: ObjectCondition,
     ) -> Result<()> {
         match Self::split_key(key)? {
-            Some((sel, inner_key)) => {
-                self.branched
-                    .delete_object_branch(dataset, inner_key, condition, Some(&sel))
-            }
+            Some((sel, inner_key)) => self.backend.resolve(dataset)?.delete_object_branch(
+                dataset,
+                inner_key,
+                condition,
+                Some(&sel),
+            ),
             None => self.inner.delete_object(dataset, key, condition),
         }
     }
@@ -268,7 +340,7 @@ impl ObjectService for BranchObjectRouter {
             },
             None => None,
         };
-        let mut page = self.branched.list_objects_branch(
+        let mut page = self.backend.resolve(dataset)?.list_objects_branch(
             dataset,
             inner_prefix,
             inner_after.as_deref(),
@@ -287,9 +359,12 @@ impl ObjectService for BranchObjectRouter {
     fn rename_object(&self, dataset: DatasetId, source: &str, destination: &str) -> Result<()> {
         if let Some((sel, inner_src)) = Self::split_key(source)? {
             let inner_dst = Self::split_key(destination)?.map_or(destination, |(_, d)| d);
-            return self
-                .branched
-                .rename_object_branch(dataset, inner_src, inner_dst, Some(&sel));
+            return self.backend.resolve(dataset)?.rename_object_branch(
+                dataset,
+                inner_src,
+                inner_dst,
+                Some(&sel),
+            );
         }
         self.inner.rename_object(dataset, source, destination)
     }
