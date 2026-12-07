@@ -544,6 +544,18 @@ impl<K: Eq + Hash, V> ShardedCache<K, V> {
             .map(|prev| prev.value)
     }
 
+    /// Retains only entries matching `keep`, returning the number of removed entries across all shards.
+    pub fn retain<F>(&self, mut keep: F) -> usize
+    where
+        F: FnMut(&K, &V) -> bool,
+    {
+        let mut removed = 0;
+        for shard in &self.shards {
+            removed += shard.write().retain(|k, entry| keep(k, &entry.value));
+        }
+        removed
+    }
+
     /// Clears all entries from every shard.
     pub fn clear(&self) {
         for shard in &self.shards {

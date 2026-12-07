@@ -485,3 +485,15 @@ pub fn vault_kms_audit_spec() -> EnsurePlatformTableSpec {
         None,
     )
 }
+
+/// Canonical Console User Space resource ownership metadata table (`_gamja.console.owners`).
+pub fn console_owners_spec() -> EnsurePlatformTableSpec {
+    spec(
+        PlatformService::Console,
+        "_gamja.console.owners",
+        ("resource_kind", AttributeType::String),
+        Some(("resource_id", AttributeType::String)),
+        Vec::new(),
+        None,
+    )
+}

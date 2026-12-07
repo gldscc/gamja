@@ -10,43 +10,41 @@ use std::{
     sync::Arc,
 };
 
-impl RemoteFileShareStorage {
-    /// Collect bounded logical usage telemetry across POSIX/NFS/WebDAV file shares.
-    /// Hardlinked inodes within the same share are deduplicated; unmeasurable shares remain `None`.
-    pub fn collect_usage(
-        &self,
-        filter: Option<&[String]>,
-        max_items_per_share: usize,
-        max_dirs_per_share: usize,
-    ) -> Result<(Vec<StorageSpaceUsage>, bool)> {
-        let mut containers = self.inner.catalog().containers(ContainerKind::Share)?;
-        if let Some(allowed) = filter {
-            containers.retain(|c| allowed.iter().any(|a| a == &c.id || a == &c.name));
-        }
-        let mut list_truncated = false;
-        if containers.len() > MAX_USAGE_SPACES {
-            containers.truncate(MAX_USAGE_SPACES);
-            list_truncated = true;
-        }
-        let catalog = Arc::clone(self.inner.catalog());
-        let targets: Vec<(Container, Arc<dyn FilesPort>)> = containers
-            .into_iter()
-            .map(|c| {
-                let files = self.inner.open_files(DatasetId(c.dataset));
-                (c, files)
-            })
-            .collect();
-        let spaces = global_fanout_pool().map(targets, move |(c, files)| {
-            measure_share_container(
-                catalog.as_ref(),
-                files.as_ref(),
-                &c,
-                max_items_per_share,
-                max_dirs_per_share,
-            )
-        })?;
-        Ok((spaces, list_truncated))
+/// Collect bounded logical usage telemetry across POSIX/NFS/WebDAV file shares.
+/// Hardlinked inodes within the same share are deduplicated; unmeasurable shares remain `None`.
+pub fn collect_share_usage(
+    storage: &RemoteFileShareStorage,
+    filter: Option<&[String]>,
+    max_items_per_share: usize,
+    max_dirs_per_share: usize,
+) -> Result<(Vec<StorageSpaceUsage>, bool)> {
+    let mut containers = storage.catalog().containers(ContainerKind::Share)?;
+    if let Some(allowed) = filter {
+        containers.retain(|c| allowed.iter().any(|a| a == &c.id || a == &c.name));
     }
+    let mut list_truncated = false;
+    if containers.len() > MAX_USAGE_SPACES {
+        containers.truncate(MAX_USAGE_SPACES);
+        list_truncated = true;
+    }
+    let catalog = Arc::clone(storage.catalog());
+    let targets: Vec<(Container, Arc<dyn FilesPort>)> = containers
+        .into_iter()
+        .map(|c| {
+            let files = storage.open_files(DatasetId(c.dataset));
+            (c, files)
+        })
+        .collect();
+    let spaces = global_fanout_pool().map(targets, move |(c, files)| {
+        measure_share_container(
+            catalog.as_ref(),
+            files.as_ref(),
+            &c,
+            max_items_per_share,
+            max_dirs_per_share,
+        )
+    })?;
+    Ok((spaces, list_truncated))
 }
 
 fn measure_share_container(
@@ -440,13 +438,13 @@ mod tests {
                 entries: vec![],
             })
         });
-        let empty_storage = RemoteFileShareStorage::new(
+        let empty_storage = crate::user_storage::new_file_share_storage(
             empty_cat,
             Arc::clone(&noop_factory),
             "127.0.0.1".into(),
             2049,
         );
-        let (spaces, trunc) = empty_storage.collect_usage(None, 64, 16).unwrap();
+        let (spaces, trunc) = collect_share_usage(&empty_storage, None, 64, 16).unwrap();
         assert!(spaces.is_empty() && !trunc);
 
         let barrier = ShareBarrier::new(2);
@@ -512,16 +510,16 @@ mod tests {
                 }),
             }
         });
-        let st = RemoteFileShareStorage::new(cat, factory, "127.0.0.1".into(), 2049);
+        let st =
+            crate::user_storage::new_file_share_storage(cat, factory, "127.0.0.1".into(), 2049);
 
-        let (single, _) = st
-            .collect_usage(Some(&["share-down-export".into()]), 64, 16)
-            .unwrap();
+        let (single, _) =
+            collect_share_usage(&st, Some(&["share-down-export".into()]), 64, 16).unwrap();
         assert_eq!(single.len(), 1);
         assert_eq!(single[0].name, "down-export");
         assert!(single[0].logical_bytes.is_none() && single[0].truncated);
 
-        let (all, trunc_all) = st.collect_usage(None, 64, 16).unwrap();
+        let (all, trunc_all) = collect_share_usage(&st, None, 64, 16).unwrap();
         assert!(!trunc_all);
         let names: Vec<&str> = all.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, vec!["first", "down-enter", "down-export", "last"]);

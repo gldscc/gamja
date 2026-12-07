@@ -147,15 +147,15 @@ pub(super) fn parse_query_opts(query: &str) -> Result<QueryOpts> {
         limit: 100,
         ..Default::default()
     };
-    for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
-        match k.as_ref() {
+    for (k, v) in model::encoding::parse_urlencoded_map(query.as_bytes(), 64) {
+        match k.as_str() {
             "limit" => {
                 opts.limit = v
                     .parse::<usize>()
                     .map_err(|_| Error::InvalidArgument("invalid limit query parameter".into()))?;
             }
-            "cursor" if !v.is_empty() => opts.cursor = Some(v.into_owned()),
-            "namespace" if !v.is_empty() => opts.namespace = Some(v.into_owned()),
+            "cursor" if !v.is_empty() => opts.cursor = Some(v),
+            "namespace" if !v.is_empty() => opts.namespace = Some(v),
             "validate" => opts.validate = v == "true" || v == "1",
             "dry_run" => opts.dry_run = v == "true" || v == "1",
             _ => {}

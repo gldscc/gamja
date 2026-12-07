@@ -326,7 +326,7 @@ fn handle_oauth_authorize(svc: &IdVaultService, v: &Value) -> Result<String> {
             .get("totp_code")
             .and_then(Value::as_str)
             .ok_or(Error::Unauthorized)?;
-        let dek = svc.keys.tenant_dek("__system__")?;
+        let dek = svc.keys.tenant_dek(crate::tables::SYSTEM_TENANT)?;
         let env = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, sealed_totp)
             .map_err(|_| Error::corruption("corrupt TOTP base64"))?;
         let aad = format!("totp\0{tenant}\0{user_id}");

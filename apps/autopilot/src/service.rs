@@ -11,17 +11,13 @@ use crate::{
 };
 use arc_swap::ArcSwap;
 use autopilot::{
-    AlertEvent, ApprovalCardStatus, AutopilotConfig, AutopilotDurabilityPort, AutopilotEngine,
-    HumanApprovalCard, OperatorAnswer, PlatformTableAutopilotStore, PreparedAsk, PreparedDecide,
-    PreparedTicket, TicketOutcome, Tier2ApprovalMode, now_ms, scrub_outbound,
+    AlertEvent, AutopilotConfig, AutopilotDurabilityPort, AutopilotEngine, HumanApprovalCard,
+    OperatorAnswer, PlatformTableAutopilotStore, PreparedAsk, PreparedDecide, PreparedTicket,
+    TicketOutcome, Tier2ApprovalMode, now_ms, scrub_outbound,
 };
 use contracts::events::EventSeverity;
 use model::{Error, Result};
-use std::{
-    collections::HashMap,
-    sync::{Arc, atomic::Ordering},
-    time::Instant,
-};
+use std::sync::{Arc, atomic::Ordering};
 use tokio::sync::Mutex;
 
 pub use crate::dto::{
@@ -36,7 +32,6 @@ pub struct AutopilotService {
     backend: Arc<dyn AutopilotRuntimeBackend>,
     engine: Mutex<AutopilotEngine>,
     read_snapshot: ArcSwap<AutopilotReadSnapshot>,
-    card_windows: parking_lot::Mutex<HashMap<String, Instant>>,
     metrics: Arc<AutopilotMetrics>,
 }
 
@@ -60,7 +55,6 @@ impl AutopilotService {
             backend,
             engine: Mutex::new(engine),
             read_snapshot: ArcSwap::new(initial_snapshot),
-            card_windows: parking_lot::Mutex::new(HashMap::new()),
             metrics: AutopilotMetrics::new(llm_enabled),
         })
     }
@@ -77,7 +71,6 @@ impl AutopilotService {
             backend,
             engine: Mutex::new(engine),
             read_snapshot: ArcSwap::new(initial_snapshot),
-            card_windows: parking_lot::Mutex::new(HashMap::new()),
             metrics: AutopilotMetrics::new(llm_enabled),
         })
     }
@@ -85,7 +78,6 @@ impl AutopilotService {
     pub(crate) async fn reload_state_snapshot(&self) -> Result<()> {
         let mut engine = self.engine.lock().await;
         engine.reload_from_durability().map_err(Error::backend)?;
-        self.record_card_windows(&engine);
         self.sync_after_card_decision(&engine);
         Ok(())
     }
@@ -102,33 +94,7 @@ impl AutopilotService {
         self.metrics.ask_total.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn record_card_windows(&self, engine: &AutopilotEngine) {
-        let mut windows = self.card_windows.lock();
-        let now = Instant::now();
-        let now_ms = now_ms();
-        let window_ms = u128::from(CONVERSATIONAL_CONFIRM_WINDOW_MS);
-        for card in engine.pending_cards() {
-            if now_ms.saturating_sub(card.created_at_ms) <= CONVERSATIONAL_CONFIRM_WINDOW_MS {
-                windows.entry(card.card_id.clone()).or_insert(now);
-            }
-        }
-        windows.retain(|card_id, issued_at| {
-            now.saturating_duration_since(*issued_at).as_millis() <= window_ms
-                && engine
-                    .approval_cards()
-                    .iter()
-                    .any(|c| c.card_id == *card_id && c.status == ApprovalCardStatus::Pending)
-        });
-    }
-
-    pub(crate) fn remove_card_window(&self, card_id: &str) {
-        self.card_windows.lock().remove(card_id);
-    }
-
     pub(crate) fn is_card_window_valid(&self, card: &HumanApprovalCard, now_ms: u64) -> bool {
-        if let Some(issued_at) = self.card_windows.lock().get(&card.card_id) {
-            return issued_at.elapsed().as_millis() <= u128::from(CONVERSATIONAL_CONFIRM_WINDOW_MS);
-        }
         now_ms.saturating_sub(card.created_at_ms) <= CONVERSATIONAL_CONFIRM_WINDOW_MS
     }
 
@@ -192,7 +158,6 @@ impl AutopilotService {
                     return Ok(self.finish_ticket_response(&engine, *outcome));
                 }
                 PreparedTicket::NeedsTier2Review(pending) => {
-                    self.record_card_windows(&engine);
                     self.sync_after_card_decision(&engine);
                     pending
                 }
@@ -219,7 +184,6 @@ impl AutopilotService {
                 .incidents_coalesced_total
                 .fetch_add(1, Ordering::Relaxed);
         }
-        self.record_card_windows(engine);
         let chain_valid = self.sync_after_card_decision(engine);
         let pending_count = engine.pending_cards().len();
         let prescriptions_count = engine.prescriptions().len();
@@ -258,7 +222,6 @@ impl AutopilotService {
                     return self.finish_decide_response(&engine, *eval);
                 }
                 PreparedDecide::NeedsTier2Review(pending) => {
-                    self.record_card_windows(&engine);
                     self.sync_after_card_decision(&engine);
                     pending
                 }
@@ -279,7 +242,6 @@ impl AutopilotService {
         engine: &AutopilotEngine,
         eval: autopilot::DecisionEvalResult,
     ) -> Result<serde_json::Value> {
-        self.record_card_windows(engine);
         self.sync_after_card_decision(engine);
         let mut out = serde_json::to_value(eval).map_err(Error::backend)?;
         if let Some(obj) = out.as_object_mut() {
@@ -419,7 +381,7 @@ impl AutopilotService {
         // Phase 2 (Unlocked Async I/O): run chat_completion & read-only tools completely lock-free.
         let completed = plan.execute().await?;
 
-        // Phase 3 (Short Lock): commit audit entries/cards, update card_windows, publish snapshot.
+        // Phase 3 (Short Lock): commit audit entries/cards and publish snapshot.
         let mut engine = self.engine.lock().await;
         let ans = engine.commit_ask(completed);
         self.finish_ask_response(&engine, question, ans)
@@ -431,7 +393,6 @@ impl AutopilotService {
         question: &str,
         ans: OperatorAnswer,
     ) -> Result<serde_json::Value> {
-        self.record_card_windows(engine);
         let audit_seq = self.publish_snapshot_and_metrics(engine).audit_head_seq();
         let llm_enabled = engine.is_llm_enabled();
         let pending = engine.pending_cards();
@@ -494,14 +455,10 @@ impl AutopilotService {
         let exec = match engine.approve_card(card_id, actor, now_ms()).await {
             Ok(exec) => exec,
             Err(err) => {
-                if !engine.pending_cards().iter().any(|c| c.card_id == card_id) {
-                    self.remove_card_window(card_id);
-                }
                 self.sync_after_card_decision(&engine);
                 return Err(err.into());
             }
         };
-        self.remove_card_window(card_id);
         let chain_valid = self.sync_after_card_decision(&engine);
         Ok(serde_json::json!({
             "card": exec.card,
@@ -518,7 +475,6 @@ impl AutopilotService {
     ) -> Result<serde_json::Value> {
         let mut engine = self.engine.lock().await;
         let card = engine.reject_card(card_id, actor, reason, now_ms())?;
-        self.remove_card_window(card_id);
         let chain_valid = self.sync_after_card_decision(&engine);
         Ok(serde_json::json!({
             "card": card,
@@ -543,7 +499,6 @@ fn merge_details(live: serde_json::Value, extra: Option<serde_json::Value>) -> s
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     fn alert(s: &str) -> AlertEvent {
         AlertEvent {
@@ -560,72 +515,55 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn card_windows_prune_expired_and_remove_decided_cards() {
+    async fn confirmation_window_evaluates_strictly_from_persisted_created_at_ms() {
         let svc = AutopilotService::new_in_memory_for_test(
             AutopilotConfig::default(),
             Arc::new(crate::backend::MockDisconnectedBackend),
         )
         .unwrap();
-        for n in ["node-01", "node-02", "node-03"] {
-            svc.ingest_alert(alert(n)).await.unwrap();
-        }
-        let ids: Vec<String> = svc
+        let fresh_alert = alert("node-01");
+        let mut expired_alert = alert("node-02");
+        expired_alert.timestamp_ms =
+            now_ms().saturating_sub(CONVERSATIONAL_CONFIRM_WINDOW_MS + 5_000);
+        svc.ingest_alert(fresh_alert).await.unwrap();
+        svc.ingest_alert(expired_alert).await.unwrap();
+
+        let pending: Vec<HumanApprovalCard> = svc
             .engine_lock()
             .await
             .pending_cards()
-            .iter()
-            .map(|c| c.card_id.clone())
+            .into_iter()
+            .cloned()
             .collect();
-        assert_eq!((ids.len(), svc.card_windows.lock().len()), (3, 3));
+        assert_eq!(pending.len(), 2);
+        let now = now_ms();
+        assert!(svc.is_card_window_valid(&pending[0], now));
+        assert!(!svc.is_card_window_valid(&pending[1], now));
 
-        // Approving without a configured controller fails closed and keeps the card window pending.
-        let approve_err = svc.approve_card(&ids[0], "alice").await.unwrap_err();
+        // Approving fresh card without controller fails closed while remaining pending.
+        let approve_err = svc
+            .approve_card(&pending[0].card_id, "alice")
+            .await
+            .unwrap_err();
         assert!(
             approve_err
                 .to_string()
                 .contains("controller endpoint not configured"),
             "unexpected approve_card error: {approve_err}"
         );
-        assert!(svc.card_windows.lock().contains_key(&ids[0]));
+        svc.reject_card(&pending[0].card_id, "alice", "no-ctrl")
+            .await
+            .unwrap();
 
-        svc.reject_card(&ids[0], "alice", "no-ctrl").await.unwrap();
-        assert!(!svc.card_windows.lock().contains_key(&ids[0]));
-        svc.reject_card(&ids[1], "bob", "fp").await.unwrap();
-        assert_eq!(svc.card_windows.lock().len(), 1);
-
-        if let Some(expired_at) = Instant::now().checked_sub(Duration::from_secs(65)) {
-            let mut windows = svc.card_windows.lock();
-            windows.insert(ids[2].clone(), expired_at);
-            windows.insert("stale-orphan".to_owned(), expired_at);
-        }
+        // Conversational confirm on expired card rejects strictly from persisted `created_at_ms`.
         let expired_reply = svc
             .ask(AskRequest {
-                question: format!("confirm {}", ids[2]),
+                question: format!("confirm {}", pending[1].card_id),
                 context: None,
             })
             .await
             .unwrap();
         assert_eq!(expired_reply["decision_status"], "expired");
-
-        svc.ingest_alert(alert("node-04")).await.unwrap();
-        let c4 = svc
-            .engine_lock()
-            .await
-            .pending_cards()
-            .last()
-            .unwrap()
-            .card_id
-            .clone();
-        {
-            let w = svc.card_windows.lock();
-            assert!(
-                !w.contains_key(&ids[2])
-                    && !w.contains_key("stale-orphan")
-                    && w.contains_key(&c4)
-                    && w.len() == 1
-            );
-        }
-        svc.reject_card(&c4, "bob", "cleanup").await.unwrap();
-        assert!(svc.card_windows.lock().is_empty());
+        assert!(svc.engine_lock().await.pending_cards().is_empty());
     }
 }

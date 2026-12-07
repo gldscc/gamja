@@ -2,7 +2,7 @@
 
 use crate::{
     registry_view::RemoteRegistryView,
-    user_storage::{RemoteBucketStorage, RemoteFileShareStorage},
+    user_storage::{RemoteBucketStorage, RemoteFileShareStorage, collect_share_usage},
 };
 use contracts::usage::{
     MAX_USAGE_SPACES, StorageUsageProvider, StorageUsageReport, StorageUsageSummary, UsageScope,
@@ -68,7 +68,8 @@ impl StorageUsageProvider for ConsoleUsageProvider {
         }
 
         if scope.shares.as_deref() != Some(&[]) {
-            match self.shares.collect_usage(
+            match collect_share_usage(
+                &self.shares,
                 scope.shares.as_deref(),
                 self.max_share_items,
                 self.max_share_dirs,

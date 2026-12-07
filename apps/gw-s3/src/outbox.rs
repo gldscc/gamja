@@ -500,6 +500,7 @@ mod tests {
             etag: "etag-1".into(),
             metadata: BTreeMap::new(),
             modified: 1_700_000_000,
+            sse_kms: None,
             version: object_meta::S3_METADATA_VERSION,
         })?;
         let f = model::FileReference {

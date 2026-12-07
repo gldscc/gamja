@@ -27,7 +27,7 @@ const PK_GROUP_PREFIX: &str = "GROUP#";
 const PK_MEMBER_PREFIX: &str = "MEMBER#";
 const PK_CLIENT_PREFIX: &str = "CLIENT#";
 const SK_META: &str = "META";
-const SYSTEM_TENANT: &str = "__system__";
+use crate::tables::SYSTEM_TENANT;
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct CreateUserReq {

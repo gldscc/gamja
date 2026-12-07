@@ -13,13 +13,18 @@ use contracts::sqs::{
 };
 use std::collections::{BTreeMap, HashMap};
 
+const MAX_SQS_FORM_PARAMS: usize = 512;
+
 pub(super) fn parse_form_params(query: &str, body: &[u8]) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
-        map.insert(k.into_owned(), v.into_owned());
-    }
-    for (k, v) in url::form_urlencoded::parse(body) {
-        map.insert(k.into_owned(), v.into_owned());
+    let mut map: HashMap<String, String> =
+        model::encoding::parse_urlencoded_map(query.as_bytes(), MAX_SQS_FORM_PARAMS)
+            .into_iter()
+            .collect();
+    for (k, v) in model::encoding::parse_urlencoded_map(body, MAX_SQS_FORM_PARAMS) {
+        if map.len() >= MAX_SQS_FORM_PARAMS && !map.contains_key(&k) {
+            break;
+        }
+        map.insert(k, v);
     }
     map
 }

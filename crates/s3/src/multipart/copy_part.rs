@@ -188,6 +188,12 @@ pub(crate) async fn copy_part(
         return Err(s3s::s3_error!(AccessDenied));
     }
     let (object, meta) = gateway.head_with_meta(source, validated.source_key).await?;
+    if meta.sse_kms.is_some() {
+        return Err(s3s::s3_error!(
+            NotImplemented,
+            "UploadPartCopy from SSE-KMS object is not supported"
+        ));
+    }
     validated.source_condition.evaluate_source(&meta.etag)?;
     let (start, length) = resolve_copy_range(
         validated.byte_range,
@@ -762,6 +768,7 @@ mod tests {
             content_type: "application/octet-stream".into(),
             content_encoding: None,
             metadata: Default::default(),
+            sse_kms: None,
             checksums: BTreeMap::from([(
                 "sha256".into(),
                 base64::engine::general_purpose::STANDARD.encode(Sha256::digest(&payload)),

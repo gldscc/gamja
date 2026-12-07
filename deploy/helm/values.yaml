@@ -515,7 +515,10 @@ rdb:
     targetMemoryUtilizationPercentage: null
     behavior: {}
 
-# Opt-in IdP + Vault Secrets/KMS/STS Service (`gamja-id`, :8084 HTTP + :9090 probes/metrics)
+# Opt-in IdP + Vault Secrets/KMS/STS Service (`gamja-id`, :8084 HTTP + :9090 probes/metrics).
+# Multi-replica deployments (`replicaCount > 1`) MUST configure envelope auto-unseal via `unsealKeySecret`;
+# manual Shamir unseal keeps shares/root KEK in pod-local RAM (requires `replicaCount: 1` or pod-targeted unseal,
+# while `/readyz` fails closed with HTTP 503 on sealed pods so Services never route traffic to sealed replicas).
 idVault:
   enabled: false
   replicaCount: 1

@@ -325,6 +325,7 @@ fn sample_meta(body: &[u8]) -> ObjectMeta {
         content_encoding: Some("gzip".into()),
         metadata: BTreeMap::from([("orig".into(), "value".into())]),
         modified: 1_700_000_000,
+        sse_kms: None,
         checksums: BTreeMap::new(),
     }
 }

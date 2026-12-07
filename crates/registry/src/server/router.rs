@@ -51,21 +51,8 @@ fn query(value: Option<&str>) -> Result<BTreeMap<String, String>> {
     if value.len() > 8192 {
         return Err(Error::new(400, "UNKNOWN", "registry query too large"));
     }
-    let mut fields = BTreeMap::new();
-    for (key, value) in url::form_urlencoded::parse(value.as_bytes()) {
-        if fields.len() >= 16
-            || fields
-                .insert(key.into_owned(), value.into_owned())
-                .is_some()
-        {
-            return Err(Error::new(
-                400,
-                "UNKNOWN",
-                "duplicate registry query parameter",
-            ));
-        }
-    }
-    Ok(fields)
+    model::encoding::parse_urlencoded_map_strict(value.as_bytes(), 16, None)
+        .map_err(|_| Error::new(400, "UNKNOWN", "duplicate registry query parameter"))
 }
 pub(super) async fn route(
     gateway: &Gateway,

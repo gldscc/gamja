@@ -39,20 +39,8 @@ where
         .map_err(|_| Error::InvalidArgument("invalid JSON body".into()))
 }
 pub fn form(bytes: &[u8]) -> Result<std::collections::BTreeMap<String, String>> {
-    let mut fields = std::collections::BTreeMap::new();
-    for (key, value) in url::form_urlencoded::parse(bytes) {
-        if fields.len() >= 160
-            || key.len() > 128
-            || fields
-                .insert(key.into_owned(), value.into_owned())
-                .is_some()
-        {
-            return Err(Error::InvalidArgument(
-                "duplicate or excessive form fields".into(),
-            ));
-        }
-    }
-    Ok(fields)
+    model::encoding::parse_urlencoded_map_strict(bytes, 160, Some(128))
+        .map_err(|_| Error::InvalidArgument("duplicate or excessive form fields".into()))
 }
 pub fn field<'a>(
     fields: &'a std::collections::BTreeMap<String, String>,

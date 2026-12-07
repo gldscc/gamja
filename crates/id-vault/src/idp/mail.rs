@@ -23,7 +23,7 @@ use zeroize::Zeroizing;
 
 const PK_MAIL_SETTINGS_PREFIX: &str = "IDP#MAIL#";
 const SK_META: &str = "META";
-const SYSTEM_TENANT: &str = "__system__";
+use crate::tables::SYSTEM_TENANT;
 const SMTP_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug, PartialEq, Eq)]

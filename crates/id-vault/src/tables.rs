@@ -24,6 +24,8 @@ pub const TABLE_IDP_TOKENS: &str = "_gamja.idp.tokens";
 pub const TABLE_VAULT_SECRETS: &str = "_gamja.vault.secrets";
 pub const TABLE_VAULT_KMS_AUDIT: &str = "_gamja.vault.kms_audit";
 pub const TTL_ATTR: &str = "expires_at_sec";
+/// Canonical internal system tenant identifier for IdP/PKI/SSH/JWKS/mail envelope DEKs.
+pub(crate) const SYSTEM_TENANT: &str = "__system__";
 
 /// Resolved `TableId` handles for all 5 `gamja-id` platform-managed tables.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
