@@ -4,7 +4,7 @@
 //! - Soft-quota warning counters/logs when crossing `soft_bytes`
 //! - Live `gamja-controller` mTLS quota sync (startup, rule update, rule lift, and fail-safe preservation on transient outage)
 
-use super::{base_cfg, sign_leaf};
+use super::{base_cfg, sign_leaf, test_pki};
 use contracts::{
     ObjectPublication, ObjectService,
     containers::{Create, Directory, Kind as ContainerKind},
@@ -33,13 +33,10 @@ use std::{
     time::{Duration, Instant},
 };
 use transport::{
-    CatalogClient, ClientConfig, ControllerHttpRequest, ControllerHttpResponse, FilesClient,
-    MultiplexServices, ObjectClient, ServerConfig, bootstrap::write_pki_files_atomic,
-    start_controller_tls,
+    CatalogClient, ClientConfig, ControllerHttpRequest, ControllerHttpResponse, MultiplexServices,
+    ObjectClient, ServerConfig, bootstrap::write_pki_files_atomic, start_controller_tls,
 };
 use volume::Limits;
-
-const TOK: &str = "gamja-agent-quota-enforcement-tok-32b";
 
 fn quota(tenant_id: &str, soft_bytes: u64, hard_bytes: u64) -> TenantQuota {
     TenantQuota {
@@ -71,7 +68,7 @@ fn object_quota_enforces_hard_limit_soft_warn_overwrite_delete_and_put_once() ->
     let img = dir.path().join("quota-objects.img");
     drop(Pool::create_image(&img, 32 << 20, Limits::default())?);
 
-    let mut cfg = base_cfg(&img, TOK, false);
+    let mut cfg = base_cfg(&img, false);
     cfg.datasets.buckets_enabled = true;
     let node = AgentNode::start(cfg)?;
 
@@ -79,9 +76,9 @@ fn object_quota_enforces_hard_limit_soft_warn_overwrite_delete_and_put_once() ->
     node.quota_runtime()
         .sync_from_quotas(&[quota("analytics", 500, 1_000)])?;
 
-    let cc = ClientConfig::new(node.rpc_addr(), TOK);
     let ds = DatasetId(
-        CatalogClient::with_config(cc.clone())?
+        test_pki()
+            .catalog(node.rpc_addr())?
             .create(Create {
                 kind: ContainerKind::Bucket,
                 name: "analytics".into(),
@@ -92,7 +89,7 @@ fn object_quota_enforces_hard_limit_soft_warn_overwrite_delete_and_put_once() ->
             })?
             .dataset,
     );
-    let objs = ObjectClient::with_config(cc, 1)?.with_scope("user")?;
+    let objs = test_pki().objects(node.rpc_addr(), 1, "user")?;
     let scope = QuotaScope::tenant("analytics");
 
     // (a) Under-quota writes succeed (300 bytes via put_object_bytes, 300 bytes via streaming put_object).
@@ -207,12 +204,12 @@ fn file_quota_enforces_hard_limit_truncate_replace_write_group_and_unlink() -> R
     let img = dir.path().join("quota-files.img");
     drop(Pool::create_image(&img, 32 << 20, Limits::default())?);
 
-    let mut cfg = base_cfg(&img, TOK, false);
+    let mut cfg = base_cfg(&img, false);
     cfg.datasets.shares_enabled = true;
     let node = AgentNode::start(cfg)?;
 
-    let cc = ClientConfig::new(node.rpc_addr(), TOK);
-    let cat = CatalogClient::with_config(cc.clone())?;
+    let pki = test_pki();
+    let cat = pki.catalog(node.rpc_addr())?;
     let share = cat.create(Create {
         kind: ContainerKind::Share,
         name: "docs".into(),
@@ -228,7 +225,7 @@ fn file_quota_enforces_hard_limit_truncate_replace_write_group_and_unlink() -> R
         .sync_from_quotas(&[quota("share:docs", 400, 800)])?;
     let scope = QuotaScope::volume("docs");
 
-    let files = FilesClient::with_config(cc, Some(ds))?;
+    let files = pki.files(node.rpc_addr(), Some(ds))?;
     let root = files.export_info().unwrap().root;
     let attr = FileSetAttributes {
         mode: Some(0o644),

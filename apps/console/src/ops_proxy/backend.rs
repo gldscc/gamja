@@ -435,12 +435,15 @@ mod tests {
     use crate::{ops_proxy::OpsProxyService, shared::error_mapper::ConsoleErrorMapper};
     use http::StatusCode;
     use std::net::{Ipv4Addr, SocketAddr};
-    use transport::{AgentEndpoint, AgentPool, AgentPoolConfig};
+    use transport::{AgentEndpoint, AgentPool};
 
     fn test_provider() -> Arc<ClusterProvider> {
         let lo = SocketAddr::from((Ipv4Addr::LOCALHOST, 7000));
-        let pool =
-            AgentPool::direct(AgentEndpoint::direct(lo), AgentPoolConfig::loopback("tok")).unwrap();
+        let pool = AgentPool::direct(
+            AgentEndpoint::direct(lo),
+            crate::test_mtls::get().pool_cfg(),
+        )
+        .unwrap();
         Arc::new(ClusterProvider::new(pool, None))
     }
 

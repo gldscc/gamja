@@ -25,6 +25,7 @@ zeroize.workspace = true
 [dev-dependencies]
 bytes.workspace = true
 contracts = { path = "../../crates/contracts", features = ["table", "test-support"] }
+pki = { path = "../../crates/pki" }
 sha2.workspace = true
 streaming = { path = "../../crates/streaming" }
 tempfile.workspace = true

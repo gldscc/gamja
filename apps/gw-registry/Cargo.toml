@@ -25,6 +25,8 @@ zeroize.workspace = true
 
 [dev-dependencies]
 bytes.workspace = true
+contracts = { path = "../../crates/contracts", features = ["test-support"] }
+pki = { path = "../../crates/pki" }
 tempfile.workspace = true
 
 [lints]

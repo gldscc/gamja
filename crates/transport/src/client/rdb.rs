@@ -8,19 +8,26 @@ use contracts::rdb::{
     RdbPort, RdbQueryResult, RdbRequest, RdbResponse, RdbResult, RdbRoleAuthInfo,
     RdbSessionContext, RdbTxId, RdbValue, decode_rdb_response, encode_rdb_request,
 };
-use model::Result;
+use model::{Result, cache::ShardedCache};
 use pki::tls::ClientTlsConfig;
+use std::{net::SocketAddr, sync::Arc};
+
+const TX_AFFINITY_CACHE_CAPACITY: usize = 4096;
 
 #[derive(Clone)]
 enum RdbRpcTarget {
     Direct(Connection),
-    Pooled(crate::AgentPool),
+    Pooled {
+        pool: crate::AgentPool,
+        tx_affinity: Arc<ShardedCache<RdbTxId, SocketAddr>>,
+    },
 }
 
 /// Keep-alive `:7000` `/v1/rdb/*` RPC client implementing [`RdbPort`].
 ///
-/// Pooled handles resolve `AgentPool::primary_connection()` dynamically on every call so
-/// leader failover never pins a stale connection.
+/// Pooled handles deterministically route `(cluster, database)` operations across healthy
+/// `ReplicaGroup` leaders via BLAKE3 rendezvous hashing while preserving transaction affinity
+/// across `BeginTx`/`Execute`/`CommitTx`/`RollbackTx`.
 #[derive(Clone)]
 pub struct RdbPeerClient {
     target: RdbRpcTarget,
@@ -46,15 +53,32 @@ impl RdbPeerClient {
 
     pub(crate) fn from_pool(pool: crate::AgentPool) -> Self {
         Self {
-            target: RdbRpcTarget::Pooled(pool),
+            target: RdbRpcTarget::Pooled {
+                pool,
+                tx_affinity: Arc::new(ShardedCache::new(TX_AFFINITY_CACHE_CAPACITY)),
+            },
         }
     }
 
     fn connection(&self) -> Result<Connection> {
         match &self.target {
             RdbRpcTarget::Direct(conn) => Ok(conn.clone()),
-            RdbRpcTarget::Pooled(pool) => pool.primary_connection(),
+            RdbRpcTarget::Pooled { pool, .. } => pool.primary_connection(),
         }
+    }
+
+    fn route_request(&self, req: &RdbRequest) -> Result<(Option<SocketAddr>, Connection)> {
+        let RdbRpcTarget::Pooled { pool, tx_affinity } = &self.target else {
+            return Ok((None, self.connection()?));
+        };
+        if let Some(tx_id) = request_tx_id(req)
+            && let Some(addr) = tx_affinity.get(&tx_id)
+        {
+            return Ok((Some(addr), pool.peer_connection(addr)?));
+        }
+        let key = rdb_shard_key(req);
+        let (addr, conn) = pool.connection_and_addr_for_key(&key)?;
+        Ok((Some(addr), conn))
     }
 
     /// Returns `true` when `self` and `other` share the same underlying keep-alive transport.
@@ -67,17 +91,74 @@ impl RdbPeerClient {
 
     async fn call_raw(&self, path: &str, req: &RdbRequest) -> RdbResult<RdbResponse> {
         let payload = encode_rdb_request(req).map_err(RdbError::from_model_error)?;
-        let connection = self.connection().map_err(RdbError::from_model_error)?;
+        let (target_addr, connection) = self
+            .route_request(req)
+            .map_err(RdbError::from_model_error)?;
         let raw = connection
             .raw_binary_async(path, payload, MAX_RDB_WIRE_FRAME_BYTES)
             .await
             .map_err(RdbError::from_model_error)?;
         let resp = decode_rdb_response(&raw).map_err(RdbError::from_model_error)?;
+        if let RdbRpcTarget::Pooled { tx_affinity, .. } = &self.target {
+            match (req, &resp) {
+                (RdbRequest::BeginTx { .. }, RdbResponse::BeginTx(beg)) => {
+                    if let Some(addr) = target_addr {
+                        tx_affinity.insert(beg.tx_id, addr);
+                    }
+                }
+                (RdbRequest::CommitTx { tx_id, .. } | RdbRequest::RollbackTx { tx_id, .. }, _) => {
+                    tx_affinity.remove(tx_id);
+                }
+                _ => {}
+            }
+        }
         if let RdbResponse::RdbErr(err) = resp {
             return Err(err);
         }
         Ok(resp)
     }
+}
+
+fn request_tx_id(req: &RdbRequest) -> Option<RdbTxId> {
+    match req {
+        RdbRequest::ExecuteStatement { session, .. }
+        | RdbRequest::BatchExecute { session, .. }
+        | RdbRequest::CopyIn { session, .. }
+        | RdbRequest::CopyOut { session, .. } => session.tx_id,
+        RdbRequest::CommitTx { tx_id, .. } | RdbRequest::RollbackTx { tx_id, .. } => Some(*tx_id),
+        RdbRequest::BeginTx { .. } | RdbRequest::GetRoleAuthInfo { .. } => None,
+    }
+}
+
+fn rdb_shard_key(req: &RdbRequest) -> Vec<u8> {
+    let (cluster, database) = match req {
+        RdbRequest::ExecuteStatement { session, .. }
+        | RdbRequest::BatchExecute { session, .. }
+        | RdbRequest::BeginTx { session, .. }
+        | RdbRequest::CommitTx { session, .. }
+        | RdbRequest::RollbackTx { session, .. }
+        | RdbRequest::CopyIn { session, .. }
+        | RdbRequest::CopyOut { session, .. } => {
+            (session.cluster.as_str(), session.database.as_str())
+        }
+        RdbRequest::GetRoleAuthInfo { cluster, .. } => (cluster.as_str(), "postgres"),
+    };
+    let cluster = if cluster.is_empty() {
+        "default"
+    } else {
+        cluster
+    };
+    let database = if database.is_empty() {
+        "postgres"
+    } else {
+        database
+    };
+    let mut key = Vec::with_capacity(6 + cluster.len() + database.len());
+    key.extend_from_slice(b"rdb\0");
+    key.extend_from_slice(cluster.as_bytes());
+    key.push(0);
+    key.extend_from_slice(database.as_bytes());
+    key
 }
 
 fn unexpected_resp() -> RdbError {

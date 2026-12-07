@@ -5,7 +5,7 @@ This directory holds container Dockerfiles, Docker Compose stacks, Kubernetes He
 ## 2-Zone / 4-Port Network Topology
 
 - **Zone 1 (`gamja-public`)**: External client ingress network
-  - **`:443` (HTTPS)** via TLS edge proxy/Ingress to `gamja-gw-s3:9000`, `gamja-gw-registry:5000` (`/v2/*`), `gamja-gw-webdav:8081` (`/dav/*`), `gamja-gw-table:8000` (`X-Amz-Target` / `/v1/*`), and `gamja-console:8080` (`/console/*`, `/auth/*`, `/sts`; stateless internal UI with zero LLM keys or external egress, optionally proxying to `gamja-autopilot:8082` via `GAMJA_AUTOPILOT_URL`)
+  - **`:443` (HTTPS)** via TLS edge proxy/Ingress to `gamja-gw-s3:9000`, `gamja-gw-registry:5000` (`/v2/*`), `gamja-gw-webdav:8081` (`/dav/*`), `gamja-gw-table:8000` (`X-Amz-Target` / `/v1/*`), `gamja-id:8084` (`/sts`, KMS, Secrets Manager, Vault/PKI/SSH), and `gamja-console:8080` (`/console/*`, `/auth/*`; stateless internal UI with zero LLM keys or external egress, optionally proxying to `gamja-autopilot:8082` via `GAMJA_AUTOPILOT_URL`)
   - **`:2049` (TCP, optional)** to `gamja-gw-nfs` (explicitly restricted by `allowed_peers` IP/CIDR allowlist)
 - **Zone 2 (`gamja-internal`)**: Internal-only network (`internal: true` in Compose, `NetworkPolicy` in Kubernetes; never expose externally)
   - **`:7000` (`GJRPC01` QUIC TLS 1.3 + TCP mTLS)** to `gamja-agent` (per-disk storage owner with SPIFFE peer IAM policies)
@@ -44,4 +44,4 @@ mise run build docker
 
 - **Control/Gateway config (`deploy/helm`)**: Configure `auth.workloadOidcIssuers` in `deploy/helm/values.yaml` (validated by `deploy/helm/values.schema.json` and rendered to `[[auth.workload_oidc_issuers]]` in `console.toml`, `gw-s3.toml`, and `gw-table.toml`) or hot-reload at runtime via `PUT /console/api/admin/auth/config`.
 - **Workload Pod standard**: See [`helm/examples/k8s-irsa-workload.yaml`](helm/examples/k8s-irsa-workload.yaml) — disable default token automounting (`automountServiceAccountToken: false`), project a `serviceAccountToken` (`audience: gamja-sts`, `expirationSeconds: 3600`, `path: token`), and set `AWS_ROLE_ARN` + `AWS_WEB_IDENTITY_TOKEN_FILE=/var/run/secrets/gamja.io/serviceaccount/token`.
-- **Managed Service Accounts**: For non-OIDC automation or CI clients, create scoped `GJSA...` keys via `/auth/service-accounts` (`POST`/`GET`/`PATCH`/`DELETE`), enforced identically across `gamja-gw-s3` and `gamja-gw-table` with real-time quarantine and revocation.
+- **Static Access Keys**: For non-OIDC automation or CI clients, create scoped AWS-standard `AKIA...` static keys via `/auth/v1/static-keys` (`POST`/`GET`/`PATCH`/`DELETE`), enforced identically across `gamja-gw-s3` and `gamja-gw-table` with real-time quarantine and revocation (short-lived STS `ASIA...` sessions are issued by `gamja-id` on `:8084 /sts`).

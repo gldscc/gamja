@@ -395,14 +395,14 @@ mod tests {
     use crate::shared::error_mapper::ConsoleErrorMapper;
     use http::StatusCode;
     use std::net::{Ipv4Addr, SocketAddr};
-    use transport::{AgentEndpoint, AgentPool, AgentPoolConfig};
+    use transport::{AgentEndpoint, AgentPool};
 
     #[test]
     fn autorag_catalog_masks_secrets_and_fails_closed() -> Result<()> {
         let dead = SocketAddr::from((Ipv4Addr::LOCALHOST, 1));
         let pool = AgentPool::direct(
             AgentEndpoint::direct(dead),
-            AgentPoolConfig::loopback("tok"),
+            crate::test_mtls::get().pool_cfg(),
         )?;
         let failing = AutoRagCatalogService::new(pool.autorag_client().ok());
         assert!(failing.list_statuses(None, None).is_err());

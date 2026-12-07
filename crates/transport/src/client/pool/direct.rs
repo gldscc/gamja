@@ -55,7 +55,6 @@ struct EndpointIndex {
 struct DirectPeerPoolInner {
     capacity: usize,
     plaintext_token: String,
-    mtls_token: Option<String>,
     tls: ArcSwap<TlsGeneration>,
     reload_lock: Mutex<()>,
     agent_cache: ShardedCache<PeerCacheKey, AgentClient>,
@@ -81,23 +80,6 @@ impl DirectPeerPool {
             DEFAULT_PEER_CACHE_CAPACITY,
             Some(config),
             PLAINTEXT_LOOPBACK_TOKEN.to_owned(),
-            None,
-        ))
-    }
-
-    /// Construct an mTLS peer pool paired with an explicit bearer token for `AuthMode::MtlsAndBearer`.
-    pub fn new_mtls_with_token(
-        ca_pem: &[u8],
-        cert_pem: &[u8],
-        key_pem: &[u8],
-        token: impl Into<String>,
-    ) -> Result<Self> {
-        let config = pki::tls::client(ca_pem, cert_pem, key_pem)?;
-        Ok(Self::with_capacity(
-            DEFAULT_PEER_CACHE_CAPACITY,
-            Some(config),
-            PLAINTEXT_LOOPBACK_TOKEN.to_owned(),
-            Some(token.into()),
         ))
     }
 
@@ -107,27 +89,24 @@ impl DirectPeerPool {
             DEFAULT_PEER_CACHE_CAPACITY,
             None,
             PLAINTEXT_LOOPBACK_TOKEN.to_owned(),
-            None,
         )
     }
 
     /// Construct a loopback-only plaintext peer pool authenticated with a caller-chosen bearer token.
     pub fn new_plaintext_with_token(token: impl Into<String>) -> Self {
-        Self::with_capacity(DEFAULT_PEER_CACHE_CAPACITY, None, token.into(), None)
+        Self::with_capacity(DEFAULT_PEER_CACHE_CAPACITY, None, token.into())
     }
 
     fn with_capacity(
         capacity: usize,
         config: Option<ClientTlsConfig>,
         plaintext_token: String,
-        mtls_token: Option<String>,
     ) -> Self {
         let cap = capacity.max(1);
         Self {
             inner: Arc::new(DirectPeerPoolInner {
                 capacity: cap,
                 plaintext_token,
-                mtls_token,
                 tls: ArcSwap::from_pointee(TlsGeneration {
                     generation: 1,
                     config,
@@ -310,7 +289,6 @@ impl DirectPeerPool {
                 timeout,
                 tls_gen.config.is_some(),
                 &self.inner.plaintext_token,
-                self.inner.mtls_token.as_deref(),
             );
             let client = build(cfg, tls_gen.config.clone())?;
             inserted = true;
@@ -400,14 +378,9 @@ fn client_config_for(
     timeout: Duration,
     has_tls: bool,
     plaintext_token: &str,
-    mtls_token: Option<&str>,
 ) -> ClientConfig {
     let mut cfg = if has_tls {
-        let mut c = ClientConfig::mtls(addr);
-        if let Some(tok) = mtls_token {
-            c.token = tok.to_owned();
-        }
-        c
+        ClientConfig::mtls(addr)
     } else {
         ClientConfig::new(addr, plaintext_token)
     };
@@ -488,8 +461,7 @@ mod tests {
 
     #[test]
     fn bounded_eviction_respects_clock_cache_capacity() -> Result<()> {
-        let small =
-            DirectPeerPool::with_capacity(2, None, PLAINTEXT_LOOPBACK_TOKEN.to_owned(), None);
+        let small = DirectPeerPool::with_capacity(2, None, PLAINTEXT_LOOPBACK_TOKEN.to_owned());
         let timeout = Duration::from_secs(5);
         let a1 = loopback(17_201);
         let a2 = loopback(17_202);

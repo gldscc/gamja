@@ -256,13 +256,7 @@ fn cli_dx_context_output_completions_diag_backup_ask_and_sse() {
 }
 
 #[test]
-fn cli_branch_mount_rag_and_shield_local_and_console_modes() {
-    let dir = tempfile::tempdir().unwrap();
-    let (img, cfg) = (dir.path().join("ops.img"), dir.path().join("storage.toml"));
-    let (is, cs) = (img.to_str().unwrap(), cfg.to_str().unwrap());
-    cli(&format!("storage create-image {is} 134217728"), None);
-    std::fs::write(&cfg, format!("devices = [{is:?}]\n")).unwrap();
-
+fn cli_branch_mount_rag_and_shield_remote_only_and_console_modes() {
     for (sub, need) in [
         (
             "branch",
@@ -280,138 +274,30 @@ fn cli_branch_mount_rag_and_shield_local_and_console_modes() {
     ] {
         let h = cli(&format!("{sub} --help"), None);
         assert!(need.split('|').all(|k| h.contains(k)));
+        assert!(
+            !h.contains("--image") && !h.contains("--config"),
+            "offline flags must not be advertised for {sub}"
+        );
     }
 
-    // Local CRUD across branch, mount, rag (+ secret redaction), and shield.
-    let local_cases: [(&str, &str, Value); 14] = [
-        (
-            &format!("branch create exp/l1 --scope table:orders --as-of gen:0 --image {is} --json"),
-            "/branch_id",
-            json!("exp/l1"),
-        ),
-        (
-            &format!("branch list --scope table:orders --config {cs} --json"),
-            "/branches/0/scope/target",
-            json!("orders"),
-        ),
-        (
-            &format!("branch diff --source exp/l1 --target main --image {is} --json"),
-            "/entries",
-            json!([]),
-        ),
-        (
-            &format!(
-                "branch merge --source exp/l1 --target main --strategy source-wins --image {is} --json"
-            ),
-            "/strategy",
-            json!("source_wins"),
-        ),
-        (
-            &format!("branch delete exp/l1 --image {is} --json"),
-            "/deleted",
-            json!(true),
-        ),
-        (
-            &format!(
-                "mount create --id s3-lake --source s3://ml-data/parquet/ --export /lake/parquet --mode ro --image {is} --json"
-            ),
-            "/source/bucket",
-            json!("ml-data"),
-        ),
-        (
-            &format!(
-                "mount create --id oci-m --source oci://team-a/llama3:latest --export /models/l3 --mode cow --branch exp/l --config {cs} --json"
-            ),
-            "/mode/branch_id",
-            json!("exp/l"),
-        ),
-        (
-            &format!("mount delete s3-lake --image {is} --json"),
-            "/deleted",
-            json!(true),
-        ),
-        (
-            &format!(
-                "rag create --id docs-bm25 --bucket kb --table rag_c --prefix docs/ --chunk-tokens 512 --overlap 64 --image {is} --json"
-            ),
-            "/policy/sparse_bm25",
-            json!(true),
-        ),
-        (
-            &format!("rag delete docs-bm25 --image {is} --json"),
-            "/deleted",
-            json!(true),
-        ),
-        (
-            &format!(
-                "shield worm-seal --lock-id worm-1 --scope bucket:finance --snapshot-id snap-1 --generation 42 --retain-secs 3600 --principal user:mallory --reason burst --image {is} --json"
-            ),
-            "/base_generation",
-            json!(42),
-        ),
-        (
-            &format!(
-                "shield quarantine --principal user:mallory --reason burst --incident inc-1 --worm-lock-id worm-1 --image {is} --json"
-            ),
-            "/principal_id",
-            json!("user:mallory"),
-        ),
-        (
-            &format!("shield worm-restore worm-1 --image {is} --json"),
-            "/restored",
-            json!(true),
-        ),
-        (
-            &format!("shield unquarantine user:mallory --image {is} --json"),
-            "/unquarantined",
-            json!(true),
-        ),
-    ];
-    for (cmd, ptr, exp) in local_cases {
-        assert_eq!(clij(cmd, None).pointer(ptr), Some(&exp), "cmd: {cmd}");
+    // Domain commands reject offline direct-disk flags (must go through remote RPC/HTTP).
+    for rejected in [
+        "branch list --image /tmp/does-not-exist.img",
+        "branch list --config /tmp/does-not-exist.toml",
+        "mount list --image /tmp/does-not-exist.img",
+        "rag list --image /tmp/does-not-exist.img",
+        "shield status --image /tmp/does-not-exist.img",
+        "shield policy --config /tmp/does-not-exist.toml",
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_gamja"))
+            .args(rejected.split_whitespace())
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "expected offline direct-disk flag rejection for: {rejected}"
+        );
     }
-    let r2 = cli(
-        &format!(
-            "rag create --id docs-hyb --bucket kb --table rag_h --embed-url https://api.example.com/v1/embeddings --embed-model text-embedding-3-small --embed-dims 1536 --embed-key sk-super-secret-9876 --config {cs} --json"
-        ),
-        None,
-    );
-    let rl = cli(&format!("rag list --config {cs} --json"), None);
-    let rs = cli(&format!("rag status docs-hyb --image {is} --json"), None);
-    assert!(
-        !r2.contains("sk-super-secret-9876")
-            && !rl.contains("sk-super-secret-9876")
-            && !rs.contains("sk-super-secret-9876")
-    );
-    assert_eq!(
-        serde_json::from_str::<Value>(&r2)
-            .unwrap()
-            .pointer("/policy/dense_embed/api_key"),
-        Some(&json!("****9876"))
-    );
-
-    let p1 = clij(
-        &format!(
-            "shield policy --add-exempt-principal svc:backup --add-exempt-bucket cold-archive --image {is} --json"
-        ),
-        None,
-    );
-    assert!(
-        p1["exempt_principals"] == json!(["svc:backup"])
-            && p1["exempt_buckets"] == json!(["cold-archive"])
-    );
-    assert!(cli(&format!("shield status --image {is}"), None).contains("svc:backup"));
-    let p2 = clij(
-        &format!(
-            "shield policy --add-exempt-principal user:etl --remove-exempt-principal svc:backup --exempt-buckets staging,archive-2 --image {is} --json"
-        ),
-        None,
-    );
-    assert!(
-        p2["exempt_principals"] == json!(["user:etl"])
-            && p2["exempt_buckets"] == json!(["staging", "archive-2"])
-    );
-    assert!(cli(&format!("shield policy --image {is}"), None).contains("staging, archive-2"));
 
     // Remote Console HTTP API modes across branch / mount / rag / shield.
     let (addr, srv) = mock_http(14, |req, body| {

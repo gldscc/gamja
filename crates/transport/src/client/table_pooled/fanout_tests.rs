@@ -1,7 +1,6 @@
 use super::*;
 use crate::{
     AgentEndpoint, AgentPoolConfig, MultiplexServices, ServerConfig, ServerHandle, TableServices,
-    start_multiplex,
 };
 use contracts::{
     controller::ReplicaGroupRecord,
@@ -27,7 +26,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-const FANOUT_TEST_TOKEN: &str = "table-pooled-fanout-test-token-32b!";
 const BARRIER_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct ConcurrencyProbe {
@@ -443,6 +441,11 @@ impl FourPartCluster {
         let mut endpoints = Vec::with_capacity(4);
         let mut groups = Vec::with_capacity(4);
 
+        let pair = crate::tests::mtls_pair(
+            "fanout-test",
+            pki::PeerRole::Agent,
+            pki::PeerRole::GatewayTable,
+        )?;
         for (idx, spec) in specs.into_iter().enumerate() {
             let mut rows = BTreeMap::new();
             for &pk in spec.pks {
@@ -471,12 +474,15 @@ impl FourPartCluster {
                 hybrid_calls: AtomicUsize::new(0),
                 multivec_calls: AtomicUsize::new(0),
             });
-            let srv = start_multiplex(
-                ServerConfig::loopback(0, FANOUT_TEST_TOKEN),
+            let srv = crate::start_multiplex_tls(
+                ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
                 MultiplexServices::default().with_table(
                     TableServices::from_ports(agent.clone(), agent.clone(), agent.clone())
                         .with_directory(agent.clone()),
                 ),
+                &pair.srv_cert,
+                &pair.srv_key,
+                &pair.ca_pem,
             )?;
             let rep = ReplicaId([(idx + 11) as u8; 16]);
             endpoints.push(AgentEndpoint {
@@ -501,7 +507,7 @@ impl FourPartCluster {
 
         let pool = AgentPool::new(
             endpoints.clone(),
-            AgentPoolConfig::loopback(FANOUT_TEST_TOKEN),
+            AgentPoolConfig::mtls(&pair.ca_pem, &pair.cli_cert, &pair.cli_key)?,
         )?;
         pool.replace_topology(1, endpoints, &groups)?;
 

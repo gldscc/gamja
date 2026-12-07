@@ -48,7 +48,6 @@ impl SlabPlane {
         store: &Arc<Store>,
         pool_id: [u8; 16],
         tls: Option<(&[u8], &[u8], &[u8])>,
-        bearer: Option<&str>,
         placement_policy: Arc<arc_swap::ArcSwap<placement::PlacementPolicy>>,
     ) -> Result<Self> {
         let local_replica = config
@@ -105,13 +104,9 @@ impl SlabPlane {
                 )
             }
         };
-        let peer_pool = Arc::new(match (tls, bearer) {
-            (Some((ca, cert, key)), Some(tok)) => {
-                DirectPeerPool::new_mtls_with_token(ca, cert, key, tok)?
-            }
-            (Some((ca, cert, key)), None) => DirectPeerPool::new_mtls(ca, cert, key)?,
-            (None, Some(tok)) => DirectPeerPool::new_plaintext_with_token(tok),
-            (None, None) => DirectPeerPool::new_plaintext(),
+        let peer_pool = Arc::new(match tls {
+            Some((ca, cert, key)) => DirectPeerPool::new_mtls(ca, cert, key)?,
+            None => DirectPeerPool::new_plaintext(),
         });
 
         let store_stats = store.stats()?;

@@ -13,6 +13,7 @@ use contracts::sqs::{
     SendMessageBatchResp, SendMessageReq, SendMessageResp, SetQueueAttributesReq, SqsError,
     SqsFuture, SqsPort, SqsResult, SqsRpcRequest, SqsRpcResponse, StartMessageMoveTaskReq,
     StartMessageMoveTaskResp, TagQueueReq, UntagQueueReq, decode_rpc_response, encode_rpc_request,
+    parse_queue_arn, parse_queue_url_parts,
 };
 use model::Result;
 use pki::tls::ClientTlsConfig;
@@ -78,24 +79,40 @@ impl SqsRpcClient {
         }
     }
 
-    fn connection(&self) -> Result<Connection> {
+    fn connection_for_request(&self, req: &SqsRpcRequest) -> Result<Connection> {
         match &self.target {
             SqsRpcTarget::Direct(conn) => Ok(conn.clone()),
-            SqsRpcTarget::Pooled(pool) => pool.primary_connection(),
+            SqsRpcTarget::Pooled(pool) => match sqs_shard_key(req) {
+                Some(key) => pool.connection_for_key(&key),
+                None => pool.primary_connection(),
+            },
+        }
+    }
+
+    fn all_connections(&self) -> Result<Vec<Connection>> {
+        match &self.target {
+            SqsRpcTarget::Direct(conn) => Ok(vec![conn.clone()]),
+            SqsRpcTarget::Pooled(pool) => pool.all_group_leader_connections(),
         }
     }
 
     /// Returns `true` when `self` and `other` share the same underlying keep-alive transport.
     pub fn shares_connection(&self, other: &Self) -> bool {
-        match (self.connection(), other.connection()) {
+        let conn = |c: &Self| match &c.target {
+            SqsRpcTarget::Direct(conn) => Ok(conn.clone()),
+            SqsRpcTarget::Pooled(pool) => pool.primary_connection(),
+        };
+        match (conn(self), conn(other)) {
             (Ok(a), Ok(b)) => a.shares_transport(&b),
             _ => false,
         }
     }
 
-    async fn call_raw(&self, path: &str, req: &SqsRpcRequest) -> SqsResult<SqsRpcResponse> {
-        let payload = encode_rpc_request(req).map_err(SqsError::from_model_error)?;
-        let connection = self.connection().map_err(SqsError::from_model_error)?;
+    async fn call_on(
+        connection: Connection,
+        path: &str,
+        payload: Vec<u8>,
+    ) -> SqsResult<SqsRpcResponse> {
         let raw = connection
             .raw_binary_async(path, payload, MAX_SQS_WIRE_FRAME_BYTES)
             .await
@@ -106,387 +123,304 @@ impl SqsRpcClient {
         }
         Ok(resp)
     }
+
+    async fn call_raw(&self, path: &str, req: &SqsRpcRequest) -> SqsResult<SqsRpcResponse> {
+        let payload = encode_rpc_request(req).map_err(SqsError::from_model_error)?;
+        let connection = self
+            .connection_for_request(req)
+            .map_err(SqsError::from_model_error)?;
+        Self::call_on(connection, path, payload).await
+    }
+}
+
+fn format_sqs_shard_key(ns: &str, name: &str) -> Vec<u8> {
+    let ns = if ns.is_empty() { "root" } else { ns };
+    let mut key = Vec::with_capacity(6 + ns.len() + name.len());
+    key.extend_from_slice(b"sqs\0");
+    key.extend_from_slice(ns.as_bytes());
+    key.push(0);
+    key.extend_from_slice(name.as_bytes());
+    key
+}
+
+fn sqs_url_shard_key(queue_url: &str) -> Vec<u8> {
+    match parse_queue_url_parts(queue_url, "root") {
+        Ok((ns, name)) => format_sqs_shard_key(&ns, &name),
+        Err(_) => queue_url.as_bytes().to_vec(),
+    }
+}
+
+fn sqs_shard_key(req: &SqsRpcRequest) -> Option<Vec<u8>> {
+    match req {
+        SqsRpcRequest::CreateQueue(r) => Some(format_sqs_shard_key(&r.namespace, &r.queue_name)),
+        SqsRpcRequest::GetQueueUrl(r) => {
+            let ns = r
+                .queue_owner_aws_account_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&r.namespace);
+            Some(format_sqs_shard_key(ns, &r.queue_name))
+        }
+        SqsRpcRequest::StartMessageMoveTask(r) => Some(sqs_arn_shard_key(&r.source_arn)),
+        SqsRpcRequest::ListMessageMoveTasks(r) => Some(sqs_arn_shard_key(&r.source_arn)),
+        SqsRpcRequest::CancelMessageMoveTask(r) => Some(r.task_handle.as_bytes().to_vec()),
+        SqsRpcRequest::ListQueues(_) => None,
+        other => request_queue_url(other).map(sqs_url_shard_key),
+    }
+}
+
+fn sqs_arn_shard_key(arn: &str) -> Vec<u8> {
+    parse_queue_arn(arn)
+        .map(|(_, ns, name)| format_sqs_shard_key(&ns, &name))
+        .unwrap_or_else(|_| arn.as_bytes().to_vec())
+}
+
+fn request_queue_url(req: &SqsRpcRequest) -> Option<&str> {
+    match req {
+        SqsRpcRequest::DeleteQueue(r) => Some(&r.queue_url),
+        SqsRpcRequest::GetQueueAttributes(r) => Some(&r.queue_url),
+        SqsRpcRequest::SetQueueAttributes(r) => Some(&r.queue_url),
+        SqsRpcRequest::PurgeQueue(r) => Some(&r.queue_url),
+        SqsRpcRequest::SendMessage(r) => Some(&r.queue_url),
+        SqsRpcRequest::SendMessageBatch(r) => Some(&r.queue_url),
+        SqsRpcRequest::ReceiveMessage(r) => Some(&r.queue_url),
+        SqsRpcRequest::DeleteMessage(r) => Some(&r.queue_url),
+        SqsRpcRequest::DeleteMessageBatch(r) => Some(&r.queue_url),
+        SqsRpcRequest::ChangeMessageVisibility(r) => Some(&r.queue_url),
+        SqsRpcRequest::ChangeMessageVisibilityBatch(r) => Some(&r.queue_url),
+        SqsRpcRequest::AddPermission(r) => Some(&r.queue_url),
+        SqsRpcRequest::RemovePermission(r) => Some(&r.queue_url),
+        SqsRpcRequest::TagQueue(r) => Some(&r.queue_url),
+        SqsRpcRequest::UntagQueue(r) => Some(&r.queue_url),
+        SqsRpcRequest::ListQueueTags(r) => Some(&r.queue_url),
+        SqsRpcRequest::ListDeadLetterSourceQueues(r) => Some(&r.queue_url),
+        SqsRpcRequest::GetQueueAuthzInfo { queue_url } => Some(queue_url),
+        _ => None,
+    }
 }
 
 fn unexpected_resp() -> SqsError {
     SqsError::internal("unexpected SQS RPC response variant")
 }
 
+macro_rules! sqs_unary {
+    ($fn_name:ident, $req_ty:ty, $resp_ty:ty, $path:ident, $variant:ident) => {
+        fn $fn_name<'a>(&'a self, req: &'a $req_ty) -> SqsFuture<'a, $resp_ty> {
+            Box::pin(async move {
+                match self
+                    .call_raw($path, &SqsRpcRequest::$variant(req.clone()))
+                    .await?
+                {
+                    SqsRpcResponse::$variant(r) => Ok(r),
+                    _ => Err(unexpected_resp()),
+                }
+            })
+        }
+    };
+}
+
+macro_rules! sqs_ack {
+    ($fn_name:ident, $req_ty:ty, $path:ident, $variant:ident) => {
+        fn $fn_name<'a>(&'a self, req: &'a $req_ty) -> SqsFuture<'a, ()> {
+            Box::pin(async move {
+                match self
+                    .call_raw($path, &SqsRpcRequest::$variant(req.clone()))
+                    .await?
+                {
+                    SqsRpcResponse::Ack => Ok(()),
+                    _ => Err(unexpected_resp()),
+                }
+            })
+        }
+    };
+}
+
 impl SqsPort for SqsRpcClient {
-    fn create_queue<'a>(&'a self, req: &'a CreateQueueReq) -> SqsFuture<'a, CreateQueueResp> {
-        Box::pin(async move {
-            match self
-                .call_raw(
-                    PATH_SQS_CREATE_QUEUE,
-                    &SqsRpcRequest::CreateQueue(req.clone()),
-                )
-                .await?
-            {
-                SqsRpcResponse::CreateQueue(r) => Ok(r),
-                _ => Err(unexpected_resp()),
-            }
-        })
-    }
-
-    fn delete_queue<'a>(&'a self, req: &'a DeleteQueueReq) -> SqsFuture<'a, ()> {
-        Box::pin(async move {
-            match self
-                .call_raw(
-                    PATH_SQS_DELETE_QUEUE,
-                    &SqsRpcRequest::DeleteQueue(req.clone()),
-                )
-                .await?
-            {
-                SqsRpcResponse::Ack => Ok(()),
-                _ => Err(unexpected_resp()),
-            }
-        })
-    }
-
-    fn get_queue_url<'a>(&'a self, req: &'a GetQueueUrlReq) -> SqsFuture<'a, GetQueueUrlResp> {
-        Box::pin(async move {
-            match self
-                .call_raw(
-                    PATH_SQS_GET_QUEUE_URL,
-                    &SqsRpcRequest::GetQueueUrl(req.clone()),
-                )
-                .await?
-            {
-                SqsRpcResponse::GetQueueUrl(r) => Ok(r),
-                _ => Err(unexpected_resp()),
-            }
-        })
-    }
-
-    fn get_queue_attributes<'a>(
-        &'a self,
-        req: &'a GetQueueAttributesReq,
-    ) -> SqsFuture<'a, GetQueueAttributesResp> {
-        Box::pin(async move {
-            match self
-                .call_raw(
-                    PATH_SQS_GET_QUEUE_ATTRIBUTES,
-                    &SqsRpcRequest::GetQueueAttributes(req.clone()),
-                )
-                .await?
-            {
-                SqsRpcResponse::GetQueueAttributes(r) => Ok(r),
-                _ => Err(unexpected_resp()),
-            }
-        })
-    }
-
-    fn set_queue_attributes<'a>(&'a self, req: &'a SetQueueAttributesReq) -> SqsFuture<'a, ()> {
-        Box::pin(async move {
-            match self
-                .call_raw(
-                    PATH_SQS_SET_QUEUE_ATTRIBUTES,
-                    &SqsRpcRequest::SetQueueAttributes(req.clone()),
-                )
-                .await?
-            {
-                SqsRpcResponse::Ack => Ok(()),
-                _ => Err(unexpected_resp()),
-            }
-        })
-    }
+    sqs_unary!(
+        create_queue,
+        CreateQueueReq,
+        CreateQueueResp,
+        PATH_SQS_CREATE_QUEUE,
+        CreateQueue
+    );
+    sqs_ack!(
+        delete_queue,
+        DeleteQueueReq,
+        PATH_SQS_DELETE_QUEUE,
+        DeleteQueue
+    );
+    sqs_unary!(
+        get_queue_url,
+        GetQueueUrlReq,
+        GetQueueUrlResp,
+        PATH_SQS_GET_QUEUE_URL,
+        GetQueueUrl
+    );
+    sqs_unary!(
+        get_queue_attributes,
+        GetQueueAttributesReq,
+        GetQueueAttributesResp,
+        PATH_SQS_GET_QUEUE_ATTRIBUTES,
+        GetQueueAttributes
+    );
+    sqs_ack!(
+        set_queue_attributes,
+        SetQueueAttributesReq,
+        PATH_SQS_SET_QUEUE_ATTRIBUTES,
+        SetQueueAttributes
+    );
 
     fn list_queues<'a>(&'a self, req: &'a ListQueuesReq) -> SqsFuture<'a, ListQueuesResp> {
         Box::pin(async move {
-            match self
-                .call_raw(
-                    PATH_SQS_LIST_QUEUES,
-                    &SqsRpcRequest::ListQueues(req.clone()),
-                )
-                .await?
-            {
-                SqsRpcResponse::ListQueues(r) => Ok(r),
-                _ => Err(unexpected_resp()),
+            let conns = self.all_connections().map_err(SqsError::from_model_error)?;
+            if conns.len() <= 1 {
+                return match self
+                    .call_raw(
+                        PATH_SQS_LIST_QUEUES,
+                        &SqsRpcRequest::ListQueues(req.clone()),
+                    )
+                    .await?
+                {
+                    SqsRpcResponse::ListQueues(r) => Ok(r),
+                    _ => Err(unexpected_resp()),
+                };
             }
+            let payload = encode_rpc_request(&SqsRpcRequest::ListQueues(ListQueuesReq {
+                namespace: req.namespace.clone(),
+                queue_name_prefix: req.queue_name_prefix.clone(),
+                next_token: None,
+                max_results: None,
+            }))
+            .map_err(SqsError::from_model_error)?;
+            let mut set = tokio::task::JoinSet::new();
+            for conn in conns {
+                let body = payload.clone();
+                set.spawn(async move { Self::call_on(conn, PATH_SQS_LIST_QUEUES, body).await });
+            }
+            let mut merged = std::collections::BTreeSet::new();
+            while let Some(res) = set.join_next().await {
+                let resp =
+                    res.map_err(|_| SqsError::internal("sqs list_queues fan-out panicked"))??;
+                match resp {
+                    SqsRpcResponse::ListQueues(page) => merged.extend(page.queue_urls),
+                    _ => return Err(unexpected_resp()),
+                }
+            }
+            let mut urls: Vec<String> = merged.into_iter().collect();
+            if let Some(after) = req.next_token.as_deref() {
+                urls.retain(|u| u.as_str() > after);
+            }
+            let limit = req.max_results.unwrap_or(1000).clamp(1, 1000) as usize;
+            let next_token = if urls.len() > limit {
+                urls.truncate(limit);
+                urls.last().cloned()
+            } else {
+                None
+            };
+            Ok(ListQueuesResp {
+                queue_urls: urls,
+                next_token,
+            })
         })
     }
 
-    fn purge_queue<'a>(&'a self, req: &'a PurgeQueueReq) -> SqsFuture<'a, ()> {
-        Box::pin(async move {
-            match self
-                .call_raw(
-                    PATH_SQS_PURGE_QUEUE,
-                    &SqsRpcRequest::PurgeQueue(req.clone()),
-                )
-                .await?
-            {
-                SqsRpcResponse::Ack => Ok(()),
-                _ => Err(unexpected_resp()),
-            }
-        })
-    }
-
-    fn send_message<'a>(&'a self, req: &'a SendMessageReq) -> SqsFuture<'a, SendMessageResp> {
-        Box::pin(async move {
-            match self
-                .call_raw(
-                    PATH_SQS_SEND_MESSAGE,
-                    &SqsRpcRequest::SendMessage(req.clone()),
-                )
-                .await?
-            {
-                SqsRpcResponse::SendMessage(r) => Ok(r),
-                _ => Err(unexpected_resp()),
-            }
-        })
-    }
-
-    fn send_message_batch<'a>(
-        &'a self,
-        req: &'a SendMessageBatchReq,
-    ) -> SqsFuture<'a, SendMessageBatchResp> {
-        Box::pin(async move {
-            match self
-                .call_raw(
-                    PATH_SQS_SEND_MESSAGE_BATCH,
-                    &SqsRpcRequest::SendMessageBatch(req.clone()),
-                )
-                .await?
-            {
-                SqsRpcResponse::SendMessageBatch(r) => Ok(r),
-                _ => Err(unexpected_resp()),
-            }
-        })
-    }
-
-    fn receive_message<'a>(
-        &'a self,
-        req: &'a ReceiveMessageReq,
-    ) -> SqsFuture<'a, ReceiveMessageResp> {
-        Box::pin(async move {
-            match self
-                .call_raw(
-                    PATH_SQS_RECEIVE_MESSAGE,
-                    &SqsRpcRequest::ReceiveMessage(req.clone()),
-                )
-                .await?
-            {
-                SqsRpcResponse::ReceiveMessage(r) => Ok(r),
-                _ => Err(unexpected_resp()),
-            }
-        })
-    }
-
-    fn delete_message<'a>(&'a self, req: &'a DeleteMessageReq) -> SqsFuture<'a, ()> {
-        Box::pin(async move {
-            match self
-                .call_raw(
-                    PATH_SQS_DELETE_MESSAGE,
-                    &SqsRpcRequest::DeleteMessage(req.clone()),
-                )
-                .await?
-            {
-                SqsRpcResponse::Ack => Ok(()),
-                _ => Err(unexpected_resp()),
-            }
-        })
-    }
-
-    fn delete_message_batch<'a>(
-        &'a self,
-        req: &'a DeleteMessageBatchReq,
-    ) -> SqsFuture<'a, DeleteMessageBatchResp> {
-        Box::pin(async move {
-            match self
-                .call_raw(
-                    PATH_SQS_DELETE_MESSAGE_BATCH,
-                    &SqsRpcRequest::DeleteMessageBatch(req.clone()),
-                )
-                .await?
-            {
-                SqsRpcResponse::DeleteMessageBatch(r) => Ok(r),
-                _ => Err(unexpected_resp()),
-            }
-        })
-    }
-
-    fn change_message_visibility<'a>(
-        &'a self,
-        req: &'a ChangeMessageVisibilityReq,
-    ) -> SqsFuture<'a, ()> {
-        Box::pin(async move {
-            match self
-                .call_raw(
-                    PATH_SQS_CHANGE_VISIBILITY,
-                    &SqsRpcRequest::ChangeMessageVisibility(req.clone()),
-                )
-                .await?
-            {
-                SqsRpcResponse::Ack => Ok(()),
-                _ => Err(unexpected_resp()),
-            }
-        })
-    }
-
-    fn change_message_visibility_batch<'a>(
-        &'a self,
-        req: &'a ChangeMessageVisibilityBatchReq,
-    ) -> SqsFuture<'a, ChangeMessageVisibilityBatchResp> {
-        Box::pin(async move {
-            match self
-                .call_raw(
-                    PATH_SQS_CHANGE_VISIBILITY_BATCH,
-                    &SqsRpcRequest::ChangeMessageVisibilityBatch(req.clone()),
-                )
-                .await?
-            {
-                SqsRpcResponse::ChangeMessageVisibilityBatch(r) => Ok(r),
-                _ => Err(unexpected_resp()),
-            }
-        })
-    }
-
-    fn add_permission<'a>(&'a self, req: &'a AddPermissionReq) -> SqsFuture<'a, ()> {
-        Box::pin(async move {
-            match self
-                .call_raw(
-                    PATH_SQS_ADD_PERMISSION,
-                    &SqsRpcRequest::AddPermission(req.clone()),
-                )
-                .await?
-            {
-                SqsRpcResponse::Ack => Ok(()),
-                _ => Err(unexpected_resp()),
-            }
-        })
-    }
-
-    fn remove_permission<'a>(&'a self, req: &'a RemovePermissionReq) -> SqsFuture<'a, ()> {
-        Box::pin(async move {
-            match self
-                .call_raw(
-                    PATH_SQS_REMOVE_PERMISSION,
-                    &SqsRpcRequest::RemovePermission(req.clone()),
-                )
-                .await?
-            {
-                SqsRpcResponse::Ack => Ok(()),
-                _ => Err(unexpected_resp()),
-            }
-        })
-    }
-
-    fn tag_queue<'a>(&'a self, req: &'a TagQueueReq) -> SqsFuture<'a, ()> {
-        Box::pin(async move {
-            match self
-                .call_raw(PATH_SQS_TAG_QUEUE, &SqsRpcRequest::TagQueue(req.clone()))
-                .await?
-            {
-                SqsRpcResponse::Ack => Ok(()),
-                _ => Err(unexpected_resp()),
-            }
-        })
-    }
-
-    fn untag_queue<'a>(&'a self, req: &'a UntagQueueReq) -> SqsFuture<'a, ()> {
-        Box::pin(async move {
-            match self
-                .call_raw(
-                    PATH_SQS_UNTAG_QUEUE,
-                    &SqsRpcRequest::UntagQueue(req.clone()),
-                )
-                .await?
-            {
-                SqsRpcResponse::Ack => Ok(()),
-                _ => Err(unexpected_resp()),
-            }
-        })
-    }
-
-    fn list_queue_tags<'a>(
-        &'a self,
-        req: &'a ListQueueTagsReq,
-    ) -> SqsFuture<'a, ListQueueTagsResp> {
-        Box::pin(async move {
-            match self
-                .call_raw(
-                    PATH_SQS_LIST_QUEUE_TAGS,
-                    &SqsRpcRequest::ListQueueTags(req.clone()),
-                )
-                .await?
-            {
-                SqsRpcResponse::ListQueueTags(r) => Ok(r),
-                _ => Err(unexpected_resp()),
-            }
-        })
-    }
-
-    fn list_dead_letter_source_queues<'a>(
-        &'a self,
-        req: &'a ListDeadLetterSourceQueuesReq,
-    ) -> SqsFuture<'a, ListDeadLetterSourceQueuesResp> {
-        Box::pin(async move {
-            match self
-                .call_raw(
-                    PATH_SQS_LIST_DLQ_SOURCES,
-                    &SqsRpcRequest::ListDeadLetterSourceQueues(req.clone()),
-                )
-                .await?
-            {
-                SqsRpcResponse::ListDeadLetterSourceQueues(r) => Ok(r),
-                _ => Err(unexpected_resp()),
-            }
-        })
-    }
-
-    fn start_message_move_task<'a>(
-        &'a self,
-        req: &'a StartMessageMoveTaskReq,
-    ) -> SqsFuture<'a, StartMessageMoveTaskResp> {
-        Box::pin(async move {
-            match self
-                .call_raw(
-                    PATH_SQS_START_MOVE_TASK,
-                    &SqsRpcRequest::StartMessageMoveTask(req.clone()),
-                )
-                .await?
-            {
-                SqsRpcResponse::StartMessageMoveTask(r) => Ok(r),
-                _ => Err(unexpected_resp()),
-            }
-        })
-    }
-
-    fn cancel_message_move_task<'a>(
-        &'a self,
-        req: &'a CancelMessageMoveTaskReq,
-    ) -> SqsFuture<'a, CancelMessageMoveTaskResp> {
-        Box::pin(async move {
-            match self
-                .call_raw(
-                    PATH_SQS_CANCEL_MOVE_TASK,
-                    &SqsRpcRequest::CancelMessageMoveTask(req.clone()),
-                )
-                .await?
-            {
-                SqsRpcResponse::CancelMessageMoveTask(r) => Ok(r),
-                _ => Err(unexpected_resp()),
-            }
-        })
-    }
-
-    fn list_message_move_tasks<'a>(
-        &'a self,
-        req: &'a ListMessageMoveTasksReq,
-    ) -> SqsFuture<'a, ListMessageMoveTasksResp> {
-        Box::pin(async move {
-            match self
-                .call_raw(
-                    PATH_SQS_LIST_MOVE_TASKS,
-                    &SqsRpcRequest::ListMessageMoveTasks(req.clone()),
-                )
-                .await?
-            {
-                SqsRpcResponse::ListMessageMoveTasks(r) => Ok(r),
-                _ => Err(unexpected_resp()),
-            }
-        })
-    }
+    sqs_ack!(purge_queue, PurgeQueueReq, PATH_SQS_PURGE_QUEUE, PurgeQueue);
+    sqs_unary!(
+        send_message,
+        SendMessageReq,
+        SendMessageResp,
+        PATH_SQS_SEND_MESSAGE,
+        SendMessage
+    );
+    sqs_unary!(
+        send_message_batch,
+        SendMessageBatchReq,
+        SendMessageBatchResp,
+        PATH_SQS_SEND_MESSAGE_BATCH,
+        SendMessageBatch
+    );
+    sqs_unary!(
+        receive_message,
+        ReceiveMessageReq,
+        ReceiveMessageResp,
+        PATH_SQS_RECEIVE_MESSAGE,
+        ReceiveMessage
+    );
+    sqs_ack!(
+        delete_message,
+        DeleteMessageReq,
+        PATH_SQS_DELETE_MESSAGE,
+        DeleteMessage
+    );
+    sqs_unary!(
+        delete_message_batch,
+        DeleteMessageBatchReq,
+        DeleteMessageBatchResp,
+        PATH_SQS_DELETE_MESSAGE_BATCH,
+        DeleteMessageBatch
+    );
+    sqs_ack!(
+        change_message_visibility,
+        ChangeMessageVisibilityReq,
+        PATH_SQS_CHANGE_VISIBILITY,
+        ChangeMessageVisibility
+    );
+    sqs_unary!(
+        change_message_visibility_batch,
+        ChangeMessageVisibilityBatchReq,
+        ChangeMessageVisibilityBatchResp,
+        PATH_SQS_CHANGE_VISIBILITY_BATCH,
+        ChangeMessageVisibilityBatch
+    );
+    sqs_ack!(
+        add_permission,
+        AddPermissionReq,
+        PATH_SQS_ADD_PERMISSION,
+        AddPermission
+    );
+    sqs_ack!(
+        remove_permission,
+        RemovePermissionReq,
+        PATH_SQS_REMOVE_PERMISSION,
+        RemovePermission
+    );
+    sqs_ack!(tag_queue, TagQueueReq, PATH_SQS_TAG_QUEUE, TagQueue);
+    sqs_ack!(untag_queue, UntagQueueReq, PATH_SQS_UNTAG_QUEUE, UntagQueue);
+    sqs_unary!(
+        list_queue_tags,
+        ListQueueTagsReq,
+        ListQueueTagsResp,
+        PATH_SQS_LIST_QUEUE_TAGS,
+        ListQueueTags
+    );
+    sqs_unary!(
+        list_dead_letter_source_queues,
+        ListDeadLetterSourceQueuesReq,
+        ListDeadLetterSourceQueuesResp,
+        PATH_SQS_LIST_DLQ_SOURCES,
+        ListDeadLetterSourceQueues
+    );
+    sqs_unary!(
+        start_message_move_task,
+        StartMessageMoveTaskReq,
+        StartMessageMoveTaskResp,
+        PATH_SQS_START_MOVE_TASK,
+        StartMessageMoveTask
+    );
+    sqs_unary!(
+        cancel_message_move_task,
+        CancelMessageMoveTaskReq,
+        CancelMessageMoveTaskResp,
+        PATH_SQS_CANCEL_MOVE_TASK,
+        CancelMessageMoveTask
+    );
+    sqs_unary!(
+        list_message_move_tasks,
+        ListMessageMoveTasksReq,
+        ListMessageMoveTasksResp,
+        PATH_SQS_LIST_MOVE_TASKS,
+        ListMessageMoveTasks
+    );
 
     fn get_queue_authz_info<'a>(&'a self, queue_url: &'a str) -> SqsFuture<'a, QueueAuthzInfo> {
         Box::pin(async move {

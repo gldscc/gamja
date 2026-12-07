@@ -3469,3 +3469,143 @@ fn wave10a_agent_microstore_guards() {
     let hits = scan_wave10a_agent_microstore_tokens("apps/agent/src/demo.rs", sample);
     assert_eq!(hits.len(), 4, "unexpected Wave 10A guard hits: {hits:?}");
 }
+
+const WAVE10C_PURGED_PATHS: &[&str] = &["apps/cli/src/shield_cmd/local.rs"];
+
+const WAVE10C_RUST_FORBIDDEN_TOKENS: &[&str] = &[
+    "MtlsAndBearer",
+    "GAMJA_AGENT_TOKEN",
+    "/auth/service-accounts",
+];
+
+const WAVE10C_DOC_FORBIDDEN_TOKENS: &[&str] = &[
+    "GJSA",
+    "GJAS",
+    "/auth/service-accounts",
+    "GAMJA_AGENT_TOKEN",
+    "MtlsAndBearer",
+];
+
+fn scan_wave10c_rust_source(rel: &str, content: &str) -> Vec<String> {
+    let lines: Vec<(usize, &str)> = content
+        .lines()
+        .enumerate()
+        .map(|(i, l)| (i + 1, l))
+        .collect();
+    let cleaned = strip_rust_comments(&lines);
+    let mut violations = Vec::new();
+    let check_offline_pool =
+        rel.starts_with("apps/cli/src/") && !rel.starts_with("apps/cli/src/storage/");
+    for (line_no, code) in cleaned {
+        for token in WAVE10C_RUST_FORBIDDEN_TOKENS {
+            if code.contains(token) {
+                violations.push(format!(
+                    "{rel}:{line_no}: forbidden Wave 10C purged token `{token}`"
+                ));
+            }
+        }
+        if check_offline_pool && code.contains("OfflinePool") {
+            violations.push(format!(
+                "{rel}:{line_no}: `OfflinePool` is restricted strictly to `apps/cli/src/storage/` (domain commands must use remote RPC/HTTP)"
+            ));
+        }
+    }
+    violations
+}
+
+fn scan_wave10c_doc_text(rel: &str, content: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+    for (idx, line) in content.lines().enumerate() {
+        for token in WAVE10C_DOC_FORBIDDEN_TOKENS {
+            if line.contains(token) {
+                violations.push(format!(
+                    "{rel}:{}: forbidden Wave 10C legacy doc/deploy token `{token}`",
+                    idx + 1
+                ));
+            }
+        }
+    }
+    violations
+}
+
+#[test]
+fn wave10c_cluster_mtls_cli_guards() {
+    let root = workspace_root();
+    for removed in WAVE10C_PURGED_PATHS {
+        assert!(
+            !root.join(removed).exists(),
+            "{removed}: purged Wave 10C offline CLI path must not be reintroduced"
+        );
+    }
+
+    let mut rs_paths = Vec::new();
+    for dir in ["crates", "apps"] {
+        collect_rs_files(&root.join(dir), &mut rs_paths);
+    }
+    let mut violations = Vec::new();
+    for path in &rs_paths {
+        let rel = path
+            .strip_prefix(&root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel == SSOT_GUARDS_REL || rel.starts_with("crates/dashboard/web/") {
+            continue;
+        }
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        violations.extend(scan_wave10c_rust_source(&rel, &content));
+    }
+
+    let mut doc_files = Vec::new();
+    collect_deploy_files(&root.join("deploy"), &root, &mut doc_files);
+    collect_deploy_files(
+        &root.join("apps/website/content/docs"),
+        &root,
+        &mut doc_files,
+    );
+    assert!(
+        doc_files.len() > 25,
+        "expected >25 files under deploy/ and apps/website/content/docs/, found {}",
+        doc_files.len()
+    );
+    for (rel, path) in &doc_files {
+        let Ok(content) = model::fs::read_text(path, MAX_SOURCE_BYTES) else {
+            continue;
+        };
+        violations.extend(scan_wave10c_doc_text(rel, &content));
+    }
+
+    assert!(
+        violations.is_empty(),
+        "Wave 10C cluster/mTLS/CLI/doc regression guard violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+}
+
+#[test]
+fn wave10c_guard_detector_catches_violations_and_allows_cli_storage() {
+    let bad_rust = r#"
+        // MtlsAndBearer GAMJA_AGENT_TOKEN OfflinePool /auth/service-accounts
+        fn bad() {
+            let _ = ("MtlsAndBearer", "GAMJA_AGENT_TOKEN", "/auth/service-accounts");
+            let _ = OfflinePool::open();
+        }
+    "#;
+    assert_eq!(
+        scan_wave10c_rust_source("apps/cli/src/branch/http.rs", bad_rust).len(),
+        4
+    );
+    assert_eq!(
+        scan_wave10c_rust_source(
+            "apps/cli/src/storage/ops.rs",
+            "let _ = OfflinePool::open();"
+        )
+        .len(),
+        0
+    );
+    let bad_doc =
+        "Use GJSA or GJAS via /auth/service-accounts with GAMJA_AGENT_TOKEN (MtlsAndBearer)";
+    assert_eq!(scan_wave10c_doc_text("deploy/README.md", bad_doc).len(), 5);
+}

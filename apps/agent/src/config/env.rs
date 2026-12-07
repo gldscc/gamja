@@ -95,8 +95,6 @@ impl AgentConfig {
             |s| Ok(PathBuf::from(s)),
         )?;
         env.set_opt_path(env::TLS_DIR, &mut self.security.tls_dir);
-        env.set_opt_str(env::AGENT_TOKEN, &mut self.security.token);
-        env.set_opt_path(env::AGENT_TOKEN_FILE, &mut self.security.token_file);
         env.set_bool(
             "GAMJA_AGENT_ALLOW_CONSOLE_ADMIN",
             &mut self.security.allow_console_admin,

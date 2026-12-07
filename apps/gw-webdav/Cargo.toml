@@ -30,6 +30,8 @@ zeroize.workspace = true
 [dev-dependencies]
 contracts = { path = "../../crates/contracts", features = ["test-support"] }
 ed25519-dalek.workspace = true
+pki = { path = "../../crates/pki" }
+tempfile.workspace = true
 
 [lints]
 workspace = true

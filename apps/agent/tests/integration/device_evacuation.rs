@@ -3,7 +3,7 @@
 //! real `pool::evacuation` to relocate extents off retiring members.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use super::base_cfg;
+use super::{base_cfg, test_pki};
 use contracts::{
     ObjectService,
     agent::{AgentAdmin, DeviceOpRequest, NodeState},
@@ -12,9 +12,6 @@ use contracts::{
 use gamja_agent::AgentNode;
 use model::{DatasetId, Error, ObjectCondition, Result};
 use std::path::PathBuf;
-use transport::{AgentClient, CatalogClient, ClientConfig, ObjectClient};
-
-const TOK: &str = "gamja-agent-device-evacuation-token-32bytes";
 
 fn incompressible_payload(len: usize, seed: u64) -> Vec<u8> {
     let mut out = vec![0u8; len];
@@ -37,7 +34,7 @@ fn read_all(objs: &dyn ObjectService, head: &model::ObjectInfo) -> Result<Vec<u8
 }
 
 fn start_agent(devices: Vec<PathBuf>, join_candidates: Vec<PathBuf>) -> Result<AgentNode> {
-    let mut cfg = base_cfg(&devices[0], TOK, false);
+    let mut cfg = base_cfg(&devices[0], false);
     cfg.identity.node_id = "agent-evacuation-1".into();
     cfg.datasets.devices = devices;
     cfg.datasets.join_candidates = join_candidates;
@@ -57,8 +54,8 @@ fn device_drain_and_remove_validate_device_and_evacuate_extents() -> Result<()> 
     )?);
 
     let node1 = start_agent(vec![a.clone()], vec![b.clone(), c.clone()])?;
-    let cc1 = ClientConfig::new(node1.rpc_addr(), TOK);
-    let adm1 = AgentClient::with_config(cc1.clone())?;
+    let pki = test_pki();
+    let adm1 = pki.admin(node1.rpc_addr())?;
 
     // 1. Validation checks fail closed without flipping node state to Draining.
     assert!(matches!(
@@ -116,7 +113,7 @@ fn device_drain_and_remove_validate_device_and_evacuate_extents() -> Result<()> 
         })
         .collect();
     let archive_ds = DatasetId(
-        CatalogClient::with_config(cc1.clone())?
+        pki.catalog(node1.rpc_addr())?
             .create(Create {
                 kind: ContainerKind::Bucket,
                 name: "archive".into(),
@@ -127,7 +124,7 @@ fn device_drain_and_remove_validate_device_and_evacuate_extents() -> Result<()> 
             })?
             .dataset,
     );
-    let objs1 = ObjectClient::with_config(cc1, 1)?.with_scope("user")?;
+    let objs1 = pki.objects(node1.rpc_addr(), 1, "user")?;
     for (key, payload) in &objects {
         let written = objs1
             .put_object(
@@ -199,14 +196,13 @@ fn device_drain_and_remove_validate_device_and_evacuate_extents() -> Result<()> 
     // 4. Reopen agent WITHOUT member 1 ([a, c]), verify full object integrity,
     //    join member 3 (d.img), and evacuate member 2 via DeviceOpRequest::Remove { device: 2 }.
     let node2 = start_agent(vec![a.clone(), c.clone()], vec![d.clone()]).expect("start node2");
-    let cc2 = ClientConfig::new(node2.rpc_addr(), TOK);
-    let objs2 = ObjectClient::with_config(cc2.clone(), 1)?.with_scope("user")?;
+    let objs2 = pki.objects(node2.rpc_addr(), 1, "user")?;
     for (key, payload) in &objects {
         let head = objs2.head_object(archive_ds, key).expect("head2");
         assert_eq!(read_all(&objs2, &head).expect("read2"), *payload);
     }
 
-    let adm2 = AgentClient::with_config(cc2)?;
+    let adm2 = pki.admin(node2.rpc_addr())?;
     let join3 = adm2
         .device_op(DeviceOpRequest::Join {
             candidate: 0,
@@ -238,8 +234,7 @@ fn device_drain_and_remove_validate_device_and_evacuate_extents() -> Result<()> 
 
     // 5. Reopen agent WITHOUT members 1 or 2 ([a, d]) and verify byte-for-byte integrity.
     let node3 = start_agent(vec![a, d], vec![]).expect("start node3");
-    let cc3 = ClientConfig::new(node3.rpc_addr(), TOK);
-    let objs3 = ObjectClient::with_config(cc3, 1)?.with_scope("user")?;
+    let objs3 = pki.objects(node3.rpc_addr(), 1, "user")?;
     for (key, payload) in &objects {
         let head = objs3.head_object(archive_ds, key).expect("head3");
         assert_eq!(read_all(&objs3, &head).expect("read3"), *payload);

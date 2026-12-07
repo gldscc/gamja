@@ -1,7 +1,5 @@
 use super::*;
-use crate::{
-    AgentEndpoint, AgentPoolConfig, MultiplexServices, ServerConfig, TableServices, start_multiplex,
-};
+use crate::{AgentEndpoint, AgentPoolConfig, MultiplexServices, ServerConfig, TableServices};
 use contracts::{
     replication::ReplicaGroupId,
     table::{
@@ -21,8 +19,6 @@ use std::{
     net::{Ipv4Addr, SocketAddr},
     sync::atomic::{AtomicU64, AtomicUsize, Ordering},
 };
-
-const TEST_TOKEN: &str = "table-pooled-lru-test-token-32bytes!";
 
 fn sample_dir(tid: u64, epoch: u64) -> PartitionDirectorySnapshot {
     PartitionDirectorySnapshot {
@@ -186,19 +182,27 @@ fn bounded_lru_and_pooled_table_cache_eviction_and_epoch_mismatch_retry() -> Res
         epoch: AtomicU64::new(1),
         schema_calls: AtomicUsize::new(0),
     });
-    let srv = start_multiplex(
-        ServerConfig::loopback(0, TEST_TOKEN),
+    let pair = crate::tests::mtls_pair(
+        "table-pooled-1",
+        pki::PeerRole::Agent,
+        pki::PeerRole::GatewayTable,
+    )?;
+    let srv = crate::start_multiplex_tls(
+        ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
         MultiplexServices::default().with_table(
             TableServices::from_ports(port.clone(), port.clone(), port.clone())
                 .with_directory(port.clone()),
         ),
+        &pair.srv_cert,
+        &pair.srv_key,
+        &pair.ca_pem,
     )?;
     let pool = AgentPool::direct(
         AgentEndpoint::direct(SocketAddr::from((
             Ipv4Addr::LOCALHOST,
             srv.address().port(),
         ))),
-        AgentPoolConfig::loopback(TEST_TOKEN),
+        AgentPoolConfig::mtls(&pair.ca_pem, &pair.cli_cert, &pair.cli_key)?,
     )?;
     let (fetches, epoch) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicU64::new(1)));
     let (fc, ec, pc) = (fetches.clone(), epoch.clone(), port.clone());
@@ -624,19 +628,30 @@ fn pooled_table_client_routes_all_ops_across_split_partitions() -> Result<()> {
         vec![scored_hit("zeta", 0.95), scored_hit("mango", 0.7)],
     ));
 
-    let srv_a = start_multiplex(
-        ServerConfig::loopback(0, TEST_TOKEN),
+    let pair = crate::tests::mtls_pair(
+        "table-pooled-2",
+        pki::PeerRole::Agent,
+        pki::PeerRole::GatewayTable,
+    )?;
+    let srv_a = crate::start_multiplex_tls(
+        ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
         MultiplexServices::default().with_table(
             TableServices::from_ports(agent_a.clone(), agent_a.clone(), agent_a.clone())
                 .with_directory(agent_a.clone()),
         ),
+        &pair.srv_cert,
+        &pair.srv_key,
+        &pair.ca_pem,
     )?;
-    let srv_b = start_multiplex(
-        ServerConfig::loopback(0, TEST_TOKEN),
+    let srv_b = crate::start_multiplex_tls(
+        ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
         MultiplexServices::default().with_table(
             TableServices::from_ports(agent_b.clone(), agent_b.clone(), agent_b.clone())
                 .with_directory(agent_b.clone()),
         ),
+        &pair.srv_cert,
+        &pair.srv_key,
+        &pair.ca_pem,
     )?;
 
     let ep_a = AgentEndpoint {
@@ -675,7 +690,7 @@ fn pooled_table_client_routes_all_ops_across_split_partitions() -> Result<()> {
     ];
     let pool = AgentPool::new(
         vec![ep_a.clone(), ep_b.clone()],
-        AgentPoolConfig::loopback(TEST_TOKEN),
+        AgentPoolConfig::mtls(&pair.ca_pem, &pair.cli_cert, &pair.cli_key)?,
     )?;
     pool.replace_topology(1, vec![ep_a, ep_b], &groups)?;
 
@@ -1103,16 +1118,24 @@ fn pooled_table_client_caches_schema_by_name_zero_rpc_and_invalidates_both_maps(
         by_id_calls: AtomicUsize::new(0),
         by_name_calls: AtomicUsize::new(0),
     });
-    let srv = start_multiplex(
-        ServerConfig::loopback(0, TEST_TOKEN),
+    let pair = crate::tests::mtls_pair(
+        "table-pooled-3",
+        pki::PeerRole::Agent,
+        pki::PeerRole::GatewayTable,
+    )?;
+    let srv = crate::start_multiplex_tls(
+        ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
         MultiplexServices::default().with_table(
             TableServices::from_ports(port.clone(), port.clone(), port.clone())
                 .with_directory(port.clone()),
         ),
+        &pair.srv_cert,
+        &pair.srv_key,
+        &pair.ca_pem,
     )?;
     let pool = AgentPool::direct(
         AgentEndpoint::direct(srv.address()),
-        AgentPoolConfig::loopback(TEST_TOKEN),
+        AgentPoolConfig::mtls(&pair.ca_pem, &pair.cli_cert, &pair.cli_key)?,
     )?;
     let cli = pool.pooled_table();
     let orders = TableName::parse("orders")?;
@@ -1182,18 +1205,26 @@ fn pooled_table_client_evicts_broken_peer_connection_on_rpc_failure() -> Result<
         epoch: AtomicU64::new(1),
         schema_calls: AtomicUsize::new(0),
     });
-    let srv = start_multiplex(
-        ServerConfig::loopback(0, TEST_TOKEN),
+    let pair = crate::tests::mtls_pair(
+        "table-pooled-4",
+        pki::PeerRole::Agent,
+        pki::PeerRole::GatewayTable,
+    )?;
+    let srv = crate::start_multiplex_tls(
+        ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
         MultiplexServices::default().with_table(
             TableServices::from_ports(port.clone(), port.clone(), port.clone())
                 .with_directory(port),
         ),
+        &pair.srv_cert,
+        &pair.srv_key,
+        &pair.ca_pem,
     )?;
     let addr = srv.address();
     let tid = TableId(7);
     let pool = AgentPool::direct(
         AgentEndpoint::direct(addr),
-        AgentPoolConfig::loopback(TEST_TOKEN),
+        AgentPoolConfig::mtls(&pair.ca_pem, &pair.cli_cert, &pair.cli_key)?,
     )?;
     let cli = pool.pooled_table();
     cli.put_cached_schema(sample_schema(tid.0))?;

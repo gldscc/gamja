@@ -4,21 +4,14 @@ use super::{
     parse::PolicyUpdates, present_policy, present_status, print_policy_table, print_status_table,
 };
 use crate::{
-    branch::http::{BackendFlags, CliTarget, ConsoleEndpoint},
+    branch::http::{BackendFlags, ConsoleEndpoint},
     output::OutputFormat,
     remote::ConnectionFlags,
 };
 use contracts::security_shield::{ShieldPolicy, ShieldStatusReply};
 use model::{Error, Result};
-use pool::OfflinePool;
 use serde_json::json;
-use std::sync::Arc;
 use transport::{QuarantineRequest, RestoreWormRequest, SealWormRequest, UnquarantineRequest};
-
-pub(super) enum ShieldTarget<'a> {
-    Remote(RemoteTarget<'a>),
-    Local(Arc<OfflinePool>),
-}
 
 pub(super) enum RemoteTarget<'a> {
     Controller(&'a ConnectionFlags),
@@ -28,18 +21,11 @@ pub(super) enum RemoteTarget<'a> {
 pub(super) fn resolve_target<'a>(
     conn: &'a ConnectionFlags,
     bf: &BackendFlags,
-) -> Result<ShieldTarget<'a>> {
-    if bf.image_path.is_none()
-        && bf.config_path.is_none()
-        && bf.console_url.is_none()
-        && conn.has_controller()
-    {
-        return Ok(ShieldTarget::Remote(RemoteTarget::Controller(conn)));
+) -> Result<RemoteTarget<'a>> {
+    if bf.console_url.is_none() && conn.has_controller() {
+        return Ok(RemoteTarget::Controller(conn));
     }
-    match bf.open_shield_backend()? {
-        CliTarget::Local(store) => Ok(ShieldTarget::Local(store)),
-        CliTarget::Console(ep) => Ok(ShieldTarget::Remote(RemoteTarget::Console(ep))),
-    }
+    Ok(RemoteTarget::Console(bf.open_shield_backend()?))
 }
 
 pub(super) fn status(target: RemoteTarget<'_>, out_fmt: OutputFormat) -> Result<()> {

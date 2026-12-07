@@ -10,7 +10,6 @@ use model::{DatasetId, Error, Result};
 use parking_lot::Mutex;
 use std::{sync::Arc, time::Duration};
 use transport::{BootstrapHandle, PkiMaterial, ServerHandle, TlsReloadCallback, bootstrap};
-use zeroize::Zeroizing;
 
 pub(super) struct StoragePlane {
     pub(super) zero_knob: ZeroKnobRuntimeTuning,
@@ -19,7 +18,6 @@ pub(super) struct StoragePlane {
     pub(super) bootstrap_handle: Option<BootstrapHandle>,
     pub(super) pki_material: Option<PkiMaterial>,
     pub(super) static_tls: Option<StaticTlsPem>,
-    pub(super) bearer_token: Option<Zeroizing<String>>,
     pub(super) owner: Arc<pool::approval::Owner>,
     pub(super) slab_plane: Arc<SlabPlane>,
     pub(super) placement_policy: Arc<ArcSwap<placement::PlacementPolicy>>,
@@ -92,7 +90,6 @@ pub(super) fn open_storage_plane(config: &AgentConfig) -> Result<StoragePlane> {
     };
     let pki_material = bootstrap_handle.as_ref().and_then(BootstrapHandle::pki);
     let static_tls = config.read_static_tls()?;
-    let bearer_token = config.read_bearer_token()?;
 
     let raw_store = pool::Pool::open_store(
         volume::device::Group::open(&config.datasets.devices)?,
@@ -132,7 +129,6 @@ pub(super) fn open_storage_plane(config: &AgentConfig) -> Result<StoragePlane> {
         &raw_store,
         pool_id,
         tls_pem,
-        bearer_token.as_deref().map(String::as_str),
         Arc::clone(&placement_policy),
     )?);
     *slab_slot.lock() = Some(Arc::clone(&slab_plane));
@@ -192,7 +188,6 @@ pub(super) fn open_storage_plane(config: &AgentConfig) -> Result<StoragePlane> {
         bootstrap_handle,
         pki_material,
         static_tls,
-        bearer_token,
         owner,
         slab_plane,
         placement_policy,

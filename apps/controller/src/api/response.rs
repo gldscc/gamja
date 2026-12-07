@@ -147,14 +147,14 @@ pub(crate) fn ok_json_arcs<T: Serialize>(items: &[Arc<T>]) -> ControllerHttpResp
 
 /// Error reply for a route that chooses its status directly.
 ///
-/// The body is the typed envelope: `error` keeps `msg` verbatim for legacy
-/// peers and `code` is the kind implied by `status`.
+/// The body is the typed envelope: `error` carries `msg` verbatim and `code`
+/// carries the kind implied by `status`.
 pub(crate) fn error_json(status: u16, msg: &str) -> ControllerHttpResponse {
     ControllerHttpResponse::json(status, http_json::encode_status_error_body(status, msg))
 }
 
-/// `500` whose typed code tells new clients the request may have been
-/// applied; legacy clients never replay a `500`.
+/// `500` whose typed code tells clients the request may have been applied and
+/// must not be replayed.
 fn outcome_unknown_response(msg: &str) -> ControllerHttpResponse {
     ControllerHttpResponse::json(
         500,
@@ -177,7 +177,7 @@ pub(crate) fn error_response(error: Error) -> ControllerHttpResponse {
 ///   may safely try another seed. The text stays verbatim in `error`.
 ///
 /// `Other` follows the domain status table; `OutcomeUnknown` is a typed `503`
-/// that new clients never replay (legacy clients see the same `503`).
+/// that clients never replay.
 pub(crate) fn propose_error_response(err: ProposeError) -> ControllerHttpResponse {
     match err {
         ProposeError::NotLeader(redirect) if redirect.leader_addr.is_some() => {
@@ -251,13 +251,13 @@ mod tests {
     }
 
     #[test]
-    fn pre_append_refusals_are_typed_and_keep_legacy_text() {
+    fn pre_append_refusals_are_typed_and_preserve_error_text() {
         let resp = propose_error_response(ProposeError::NoQuorum(
             "controller quorum unavailable".into(),
         ));
         assert_eq!(resp.status, 503);
-        let legacy: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
-        assert_eq!(legacy["error"], "controller quorum unavailable");
+        let payload: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(payload["error"], "controller quorum unavailable");
         let reply = decoded(&resp);
         assert!(reply.typed);
         assert!(
@@ -285,7 +285,7 @@ mod tests {
     }
 
     #[test]
-    fn post_append_failures_are_typed_outcome_unknown_on_legacy_status() {
+    fn post_append_failures_are_typed_outcome_unknown_with_503() {
         for err in [
             ProposeError::NoQuorum(
                 "controller quorum unavailable (1/2 replicas acknowledged)".into(),
@@ -296,7 +296,6 @@ mod tests {
             )),
         ] {
             let resp = propose_error_response(err.after_local_append());
-            // Legacy clients keep seeing the same 503 they already handled.
             assert_eq!(resp.status, 503);
             let reply = decoded(&resp);
             assert!(reply.typed);
@@ -317,8 +316,8 @@ mod tests {
         assert!(matches!(reply.error, Error::OutcomeUnknown(m) if m == "doctor worker failed"));
 
         let resp = error_json(403, "SPIFFE peer role not permitted for route");
-        let legacy: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
-        assert_eq!(legacy["error"], "SPIFFE peer role not permitted for route");
+        let payload: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(payload["error"], "SPIFFE peer role not permitted for route");
         assert!(matches!(decoded(&resp).error, Error::Unauthorized));
     }
 }

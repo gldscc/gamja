@@ -413,7 +413,7 @@ pub(super) fn init_replication_and_shield(
                 ec: &config.ec,
                 owner: storage.owner.as_ref(),
                 tls: tls_tuple,
-                bearer: storage.bearer_token.as_deref().map(String::as_str),
+                bearer: None,
                 heartbeat_wake: storage.heartbeat_wake.clone(),
                 rebalance_throttle_mbps: Arc::clone(&rebalance_throttle_mbps),
                 slab_fabric: Arc::clone(&storage.slab_plane.fabric),

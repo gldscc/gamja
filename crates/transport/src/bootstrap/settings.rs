@@ -1,5 +1,4 @@
 use super::{BootstrapConfig, BootstrapMode, DEFAULT_PKI_DIR, parse_direct_agent_endpoint};
-use crate::control::read_token;
 use contracts::secret::REDACTED;
 use model::{Error, Result};
 use pki::DEFAULT_RENEW_BEFORE_SECS;
@@ -27,10 +26,6 @@ pub struct BootstrapSettings {
     pub agent_addr: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_dir: Option<PathBuf>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent_token: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent_token_file: Option<PathBuf>,
 }
 
 impl fmt::Debug for BootstrapSettings {
@@ -42,8 +37,6 @@ impl fmt::Debug for BootstrapSettings {
             .field("node_id", &self.node_id)
             .field("agent_addr", &self.agent_addr)
             .field("tls_dir", &self.tls_dir)
-            .field("agent_token", &self.agent_token.as_ref().map(|_| REDACTED))
-            .field("agent_token_file", &self.agent_token_file)
             .finish()
     }
 }
@@ -94,18 +87,18 @@ impl BootstrapSettings {
             }),
             (false, Some(agent_addr)) => {
                 let _ = parse_direct_agent_endpoint(agent_addr)?;
-                let bearer_token = if let Some(tok) = &self.agent_token {
-                    Some(Zeroizing::new(tok.clone()))
-                } else if let Some(file) = &self.agent_token_file {
-                    Some(Zeroizing::new(read_token(file)?))
-                } else {
-                    None
-                };
+                let tls_dir = self.tls_dir.clone().ok_or(Error::InvalidArgument(
+                    "direct agent_addr requires tls_dir (mTLS certificates)".into(),
+                ))?;
+                if !tls_dir.is_absolute() {
+                    return Err(Error::InvalidArgument(
+                        "tls_dir must be an absolute path".into(),
+                    ));
+                }
                 Ok(BootstrapConfig {
                     mode: BootstrapMode::DirectAgent {
                         agent_addr: agent_addr.to_owned(),
-                        tls_dir: self.tls_dir.clone(),
-                        bearer_token,
+                        tls_dir,
                     },
                 })
             }
@@ -128,8 +121,6 @@ impl BootstrapSettings {
                 node_id: Some(node_id),
                 agent_addr: None,
                 tls_dir: None,
-                agent_token: None,
-                agent_token_file: None,
             },
             BootstrapMode::ClusterK8s {
                 controller_seeds,
@@ -143,22 +134,17 @@ impl BootstrapSettings {
                 node_id: Some(node_id),
                 agent_addr: None,
                 tls_dir: None,
-                agent_token: None,
-                agent_token_file: None,
             },
             BootstrapMode::DirectAgent {
                 agent_addr,
                 tls_dir,
-                bearer_token,
             } => Self {
                 controller_seeds: Vec::new(),
                 join_token: None,
                 pki_dir: None,
                 node_id: None,
                 agent_addr: Some(agent_addr),
-                tls_dir,
-                agent_token: bearer_token.map(|t| t.to_string()),
-                agent_token_file: None,
+                tls_dir: Some(tls_dir),
             },
         }
     }
@@ -231,32 +217,38 @@ mod tests {
         assert_eq!(roundtrip.node_id.as_deref(), Some("gamja-gw-s3"));
         assert_eq!(roundtrip.pki_dir, Some(PathBuf::from(DEFAULT_PKI_DIR)));
 
-        // Direct agent mode + roundtrip.
+        // Direct agent mode requires absolute tls_dir + roundtrip.
+        assert!(
+            BootstrapSettings {
+                agent_addr: Some("127.0.0.1:7000".into()),
+                ..Default::default()
+            }
+            .to_bootstrap_config("gamja-gw-s3")
+            .is_err()
+        );
         let direct = BootstrapSettings {
             agent_addr: Some("127.0.0.1:7000".into()),
-            agent_token: Some("secret".into()),
+            tls_dir: Some(PathBuf::from("/etc/gamja/tls")),
             ..Default::default()
         };
         let cfg = direct.to_bootstrap_config("gamja-gw-s3")?;
         assert!(matches!(cfg.mode, BootstrapMode::DirectAgent { .. }));
         let roundtrip = BootstrapSettings::from(cfg);
         assert_eq!(roundtrip.agent_addr.as_deref(), Some("127.0.0.1:7000"));
-        assert_eq!(roundtrip.agent_token.as_deref(), Some("secret"));
+        assert_eq!(roundtrip.tls_dir, Some(PathBuf::from("/etc/gamja/tls")));
 
         Ok(())
     }
 
     #[test]
-    fn debug_redacts_join_token_and_agent_token() {
+    fn debug_redacts_join_token() {
         let settings = BootstrapSettings {
             controller_seeds: vec!["https://127.0.0.1:7443".into()],
             join_token: Some("gjt1.secret.join.token.value".into()),
-            agent_token: Some("agent-bearer-secret-9999".into()),
             ..Default::default()
         };
         let dbg = format!("{settings:?}");
         assert!(dbg.contains(REDACTED));
         assert!(!dbg.contains("gjt1.secret.join.token.value"));
-        assert!(!dbg.contains("agent-bearer-secret-9999"));
     }
 }

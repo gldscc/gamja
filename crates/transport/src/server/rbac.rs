@@ -19,18 +19,16 @@ use std::{collections::BTreeMap, sync::OnceLock};
 /// Authentication mode for an mTLS transport server listener (`:7000` / `:7443`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AuthMode {
-    /// Cluster default: require verified mTLS peer certificate carrying a valid SPIFFE
-    /// `PeerPrincipal` and enforce the full path + role + scope policy. No Bearer token required.
+    /// Universal `:7000` / `:7443` mTLS mode: require verified mTLS peer certificate carrying
+    /// a valid SPIFFE `PeerPrincipal` and enforce the full path + role + scope policy.
     #[default]
     MtlsPrincipal,
-    /// Defense-in-depth: require BOTH a valid `Authorization: Bearer` token AND a valid
-    /// SPIFFE `PeerPrincipal` + full path/role/scope policy.
-    MtlsAndBearer,
 }
 
 impl AuthMode {
     pub const fn requires_bearer(self) -> bool {
-        matches!(self, Self::MtlsAndBearer)
+        let _ = self;
+        false
     }
 
     pub const fn enforces_role_rbac(self) -> bool {

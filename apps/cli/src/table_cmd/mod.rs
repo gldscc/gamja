@@ -325,20 +325,15 @@ pub(super) fn build_direct_pool(conn: &ConnectionFlags) -> Result<AgentPool> {
     let addr = conn.agent_addr.ok_or(Error::InvalidArgument(
         "direct agent mode requires GAMJA_AGENT or --agent <host:port>".into(),
     ))?;
-    let tls_dir = conn.tls_dir.as_deref().or(conn.pki_dir.as_deref());
-    let cfg = if let Some(dir) = tls_dir {
-        let (ca, cert, key) = read_tls_dir(dir)?;
-        let mut mtls = AgentPoolConfig::mtls(&ca, &cert, &key)?;
-        if let Some(tok) = &conn.token {
-            mtls = mtls.with_token(tok.clone());
-        }
-        mtls
-    } else {
-        let tok = conn.token.as_deref().ok_or(Error::InvalidArgument(
-            "plaintext loopback --agent requires GAMJA_AGENT_TOKEN or --token".into(),
+    let dir = conn
+        .tls_dir
+        .as_deref()
+        .or(conn.pki_dir.as_deref())
+        .ok_or(Error::InvalidArgument(
+            "direct --agent requires GAMJA_TLS_DIR (--tls-dir) or GAMJA_PKI_DIR (--pki-dir) mTLS certificates".into(),
         ))?;
-        AgentPoolConfig::loopback(tok)
-    };
+    let (ca, cert, key) = read_tls_dir(dir)?;
+    let cfg = AgentPoolConfig::mtls(&ca, &cert, &key)?;
     AgentPool::direct(AgentEndpoint::direct(addr), cfg)
 }
 

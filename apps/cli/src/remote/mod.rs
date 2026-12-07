@@ -3,8 +3,8 @@
 //! Connects to either:
 //! - `gamja-controller:7443` via `GAMJA_CONTROLLER` (or `--controller <url,...>`) + mTLS PKI
 //!   directory (`GAMJA_PKI_DIR` or `--pki-dir <dir>`), OR
-//! - Direct `gamja-agent:7000` via `GAMJA_AGENT` (or `--agent <host:port>`) + optional
-//!   `GAMJA_TLS_DIR` (`--tls-dir`) / `GAMJA_AGENT_TOKEN` (`--token`).
+//! - Direct `gamja-agent:7000` via `GAMJA_AGENT` (or `--agent <host:port>`) + mTLS
+//!   `GAMJA_TLS_DIR` (`--tls-dir`) or `GAMJA_PKI_DIR` (`--pki-dir`).
 
 mod cluster_ops;
 
@@ -124,9 +124,6 @@ impl ConnectionFlags {
         if self.tls_dir.is_none() {
             self.tls_dir = env_non_empty(env::TLS_DIR).map(PathBuf::from);
         }
-        if self.token.is_none() {
-            self.token = env_non_empty(env::AGENT_TOKEN);
-        }
         if self.console_url.is_none() {
             self.console_url = env_non_empty(env::CONSOLE);
         }
@@ -217,21 +214,15 @@ impl ConnectionFlags {
         let addr = self.agent_addr.ok_or(Error::InvalidArgument(
             "direct agent mode requires GAMJA_AGENT or --agent <host:port>".into(),
         ))?;
-        let tls_dir = self.tls_dir.as_deref().or(self.pki_dir.as_deref());
-        if let Some(dir) = tls_dir {
-            let (ca, cert, key) = read_tls_dir(dir)?;
-            let cfg = if let Some(tok) = &self.token {
-                ClientConfig::new(addr, tok)
-            } else {
-                ClientConfig::mtls(addr)
-            };
-            AgentClient::with_tls(cfg, &ca, &cert, &key)
-        } else {
-            let tok = self.token.as_deref().ok_or(Error::InvalidArgument(
-                "plaintext loopback --agent requires GAMJA_AGENT_TOKEN or --token".into(),
+        let dir = self
+            .tls_dir
+            .as_deref()
+            .or(self.pki_dir.as_deref())
+            .ok_or(Error::InvalidArgument(
+                "direct --agent requires GAMJA_TLS_DIR (--tls-dir) or GAMJA_PKI_DIR (--pki-dir) mTLS certificates".into(),
             ))?;
-            AgentClient::with_config(ClientConfig::new(addr, tok))
-        }
+        let (ca, cert, key) = read_tls_dir(dir)?;
+        AgentClient::with_tls(ClientConfig::mtls(addr), &ca, &cert, &key)
     }
 }
 

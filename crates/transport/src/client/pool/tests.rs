@@ -1,6 +1,7 @@
 use super::*;
 use arc_swap::ArcSwapOption;
 use model::DatasetId;
+use pki::PeerRole;
 use std::{
     net::Ipv4Addr,
     sync::{
@@ -10,8 +11,6 @@ use std::{
     },
     thread,
 };
-
-const TEST_TOKEN: &str = "agent-pool-arcswap-test-token-32b";
 
 fn ep(name: &str, r: u8, port: u16, pri: bool) -> AgentEndpoint {
     AgentEndpoint {
@@ -25,9 +24,10 @@ fn ep(name: &str, r: u8, port: u16, pri: bool) -> AgentEndpoint {
 
 #[test]
 fn agent_pool_arcswap_topology_and_cached_client_convergence() -> Result<()> {
+    let pair = crate::tests::mtls_pair("pool-test", PeerRole::Agent, PeerRole::Console)?;
     let pool = AgentPool::direct(
         ep("agent-0", 1, 17100, true),
-        AgentPoolConfig::loopback(TEST_TOKEN),
+        AgentPoolConfig::mtls(&pair.ca_pem, &pair.cli_cert, &pair.cli_key)?,
     )?;
     let group = ReplicaGroupId([7; 16]);
     let bar = Arc::new(Barrier::new(5));
@@ -82,7 +82,7 @@ fn agent_pool_arcswap_topology_and_cached_client_convergence() -> Result<()> {
 
     let p2 = AgentPool::direct(
         ep("agent-1", 1, 17200, true),
-        AgentPoolConfig::loopback(TEST_TOKEN),
+        AgentPoolConfig::mtls(&pair.ca_pem, &pair.cli_cert, &pair.cli_key)?,
     )?;
     assert!(
         p2.pooled_objects(None, Some("user"))?

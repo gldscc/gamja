@@ -18,13 +18,11 @@ pub const RAG_USAGE: &str = "Usage:
   gamja rag status <id> [--json]
   gamja rag delete <id> [--json]
 
-Target Flags (either Console HTTP or Local Offline Store):
+Target Flags (Console HTTP):
   --console <http://host:8080>   Use gamja-console HTTP API (or GAMJA_CONSOLE)
   --user-space                   Use /console/api/user/autorag instead of /console/api/admin/autorag
   --username <u> --password <p>  Console session credentials (or GAMJA_CONSOLE_USER / GAMJA_CONSOLE_PASSWORD)
-  --cookie <val> --csrf <tok>    Existing Console session cookie & CSRF token
-  --config <storage.toml>        Operate directly on local volume::Store devices
-  --image <pool.img>             Operate directly on a single local volume image";
+  --cookie <val> --csrf <tok>    Existing Console session cookie & CSRF token";
 
 pub(super) enum RagAction {
     Create(Box<CreateAutoRagPolicyReq>),

@@ -1,11 +1,7 @@
 //! Unified View Projection CLI subcommands: `gamja mount {create, list, delete}`.
 
 use crate::{
-    ArgCursor,
-    branch::http::{BackendFlags, CliTarget},
-    output::OutputFormat,
-    remote::ConnectionFlags,
-    text,
+    ArgCursor, branch::http::BackendFlags, output::OutputFormat, remote::ConnectionFlags, text,
 };
 use contracts::{
     branch::BranchId,
@@ -23,13 +19,11 @@ pub const MOUNT_USAGE: &str = "Usage:
   gamja mount list [--source-kind s3_bucket|oci_repository_tag] [--json]
   gamja mount delete <id> [--json]
 
-Target Flags (either Console HTTP or Local Offline Store):
+Target Flags (Console HTTP):
   --console <http://host:8080>   Use gamja-console HTTP API (or GAMJA_CONSOLE)
   --user-space                   Use /console/api/user/projections instead of /console/api/admin/projections
   --username <u> --password <p>  Console session credentials (or GAMJA_CONSOLE_USER / GAMJA_CONSOLE_PASSWORD)
-  --cookie <val> --csrf <tok>    Existing Console session cookie & CSRF token
-  --config <storage.toml>        Operate directly on local pool::ProjectionStore devices
-  --image <pool.img>             Operate directly on a single local volume image";
+  --cookie <val> --csrf <tok>    Existing Console session cookie & CSRF token";
 
 pub fn run(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
     let mut sub_os: Option<&OsString> = None;
@@ -139,10 +133,8 @@ fn cmd_create(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -
     } else {
         format
     };
-    match bf.open_projection_backend()? {
-        CliTarget::Local(store) => out_fmt.present(&store.create_projection(&req)?),
-        CliTarget::Console(ep) => out_fmt.present(&ep.post("/create", &req)?),
-    }
+    let ep = bf.open_projection_backend()?;
+    out_fmt.present(&ep.post("/create", &req)?)
 }
 
 fn cmd_list(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
@@ -169,25 +161,15 @@ fn cmd_list(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> 
     } else {
         format
     };
-    match bf.open_projection_backend()? {
-        CliTarget::Local(store) => {
-            let mut list = store.list_projections()?;
-            if let Some(kind) = source_kind.as_deref() {
-                list.retain(|p| p.source.kind_str() == kind);
-            }
-            out_fmt.present(&json!({ "projections": list }))
-        }
-        CliTarget::Console(ep) => {
-            let suffix = match &source_kind {
-                Some(kind) => format!(
-                    "?source_kind={}",
-                    model::encoding::uri_encode(kind.as_bytes())
-                ),
-                None => String::new(),
-            };
-            out_fmt.present(&ep.get(&suffix)?)
-        }
-    }
+    let ep = bf.open_projection_backend()?;
+    let suffix = match &source_kind {
+        Some(kind) => format!(
+            "?source_kind={}",
+            model::encoding::uri_encode(kind.as_bytes())
+        ),
+        None => String::new(),
+    };
+    out_fmt.present(&ep.get(&suffix)?)
 }
 
 fn cmd_delete(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
@@ -221,18 +203,8 @@ fn cmd_delete(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -
     } else {
         format
     };
-    match bf.open_projection_backend()? {
-        CliTarget::Local(store) => {
-            store.delete_projection(&req)?;
-            out_fmt.present(&json!({
-                "deleted": true,
-                "projection_id": projection_id,
-            }))
-        }
-        CliTarget::Console(ep) => {
-            out_fmt.present(&ep.post(&format!("/{}/delete", projection_id.as_str()), &json!({}))?)
-        }
-    }
+    let ep = bf.open_projection_backend()?;
+    out_fmt.present(&ep.post(&format!("/{}/delete", projection_id.as_str()), &json!({}))?)
 }
 
 fn parse_projection_source(raw: &str) -> Result<ProjectionSource> {

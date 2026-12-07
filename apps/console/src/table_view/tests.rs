@@ -358,12 +358,7 @@ fn console_hybrid_and_multivec_search_fan_out_across_partitions_via_pooled_table
             atomic::{AtomicUsize, Ordering},
         },
     };
-    use transport::{
-        AgentEndpoint, AgentPool, AgentPoolConfig, MultiplexServices, ServerConfig, TableServices,
-        start_multiplex,
-    };
-
-    const TOKEN: &str = "console-table-view-fanout-token!";
+    use transport::{AgentEndpoint, AgentPool, MultiplexServices, TableServices};
 
     struct SearchPart {
         tid: TableId,
@@ -562,22 +557,23 @@ fn console_hybrid_and_multivec_search_fan_out_across_partitions_via_pooled_table
         multivec_calls: AtomicUsize::new(0),
     });
 
-    let srv_a = start_multiplex(
-        ServerConfig::loopback(0, TOKEN),
-        MultiplexServices::default().with_table(
-            TableServices::from_ports(part_a.clone(), part_a.clone(), part_a.clone())
-                .with_directory(part_a.clone()),
-        ),
-    )
-    .unwrap();
-    let srv_b = start_multiplex(
-        ServerConfig::loopback(0, TOKEN),
-        MultiplexServices::default().with_table(
-            TableServices::from_ports(part_b.clone(), part_b.clone(), part_b.clone())
-                .with_directory(part_b.clone()),
-        ),
-    )
-    .unwrap();
+    let mtls = crate::test_mtls::get();
+    let srv_a = mtls
+        .serve(
+            MultiplexServices::default().with_table(
+                TableServices::from_ports(part_a.clone(), part_a.clone(), part_a.clone())
+                    .with_directory(part_a.clone()),
+            ),
+        )
+        .unwrap();
+    let srv_b = mtls
+        .serve(
+            MultiplexServices::default().with_table(
+                TableServices::from_ports(part_b.clone(), part_b.clone(), part_b.clone())
+                    .with_directory(part_b.clone()),
+            ),
+        )
+        .unwrap();
 
     let ep = |node_id: &str, replica_id: ReplicaId, address: SocketAddr, is_primary: bool| {
         AgentEndpoint {
@@ -610,11 +606,7 @@ fn console_hybrid_and_multivec_search_fan_out_across_partitions_via_pooled_table
             sub_quorum_fail_closed: false,
         },
     ];
-    let pool = AgentPool::new(
-        vec![ep_a.clone(), ep_b.clone()],
-        AgentPoolConfig::loopback(TOKEN),
-    )
-    .unwrap();
+    let pool = AgentPool::new(vec![ep_a.clone(), ep_b.clone()], mtls.pool_cfg()).unwrap();
     pool.replace_topology(1, vec![ep_a, ep_b], &groups).unwrap();
 
     let hreq: HybridSearchReq = serde_json::from_str(

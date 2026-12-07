@@ -2,7 +2,7 @@ use super::{
     DEFAULT_K8S_SA_TOKEN_FILE, DEFAULT_PKI_DIR, ENV_CA_CERT_FILE, ENV_CA_SHA256_PIN,
     ENV_K8S_SA_TOKEN_FILE, parse_direct_agent_endpoint, parse_https_origin,
 };
-use crate::control::{read_file, read_token};
+use crate::control::read_file;
 use contracts::{controller::MAX_DISCOVER_WAIT_MS, validation::MAX_PEM_BYTES};
 use model::{Error, Result, env, hex::decode_array_lower};
 use pki::{DEFAULT_RENEW_BEFORE_SECS, cert_pem_sha256_pin};
@@ -46,12 +46,11 @@ pub enum BootstrapMode {
         discover_wait_ms: u64,
         background_poll_interval: Duration,
     },
-    /// Mode B (Direct Single-Node Bypass): connect directly to a single `gamja-agent:7000`
-    /// without any `gamja-controller` dependency.
+    /// Mode B (Direct Single-Node mTLS Bypass): connect directly to a single `gamja-agent:7000`
+    /// over verified SPIFFE mTLS (`GAMJA_TLS_DIR`) without any `gamja-controller` dependency.
     DirectAgent {
         agent_addr: String,
-        tls_dir: Option<PathBuf>,
-        bearer_token: Option<Zeroizing<String>>,
+        tls_dir: PathBuf,
     },
 }
 
@@ -272,30 +271,17 @@ fn direct_agent_mode_from_env(
     get: &impl Fn(&str) -> Option<String>,
 ) -> Result<BootstrapMode> {
     let (host, port) = parse_direct_agent_endpoint(agent_str.trim())?;
-    let is_loopback =
-        host == "localhost" || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
     let tls_dir = get(env::TLS_DIR)
         .filter(|v| !v.trim().is_empty())
-        .map(PathBuf::from);
-    if let Some(dir) = &tls_dir
-        && !dir.is_absolute()
-    {
+        .map(PathBuf::from)
+        .ok_or(Error::InvalidArgument(
+            "GAMJA_AGENT direct mode requires GAMJA_TLS_DIR (mTLS certificates)".into(),
+        ))?;
+    if !tls_dir.is_absolute() {
         return Err(Error::InvalidArgument(
             "GAMJA_TLS_DIR must be an absolute path".into(),
         ));
     }
-    if tls_dir.is_none() && !is_loopback {
-        return Err(Error::InvalidArgument(
-            "non-loopback GAMJA_AGENT requires GAMJA_TLS_DIR".into(),
-        ));
-    }
-    let bearer_token = if let Some(tok) = get(env::AGENT_TOKEN).filter(|v| !v.trim().is_empty()) {
-        Some(Zeroizing::new(tok.trim().to_owned()))
-    } else if let Some(file) = get(env::AGENT_TOKEN_FILE).filter(|v| !v.trim().is_empty()) {
-        Some(Zeroizing::new(read_token(Path::new(file.trim()))?))
-    } else {
-        None
-    };
     let normalized = if host.contains(':') {
         format!("[{host}]:{port}")
     } else {
@@ -304,7 +290,6 @@ fn direct_agent_mode_from_env(
     Ok(BootstrapMode::DirectAgent {
         agent_addr: normalized,
         tls_dir,
-        bearer_token,
     })
 }
 

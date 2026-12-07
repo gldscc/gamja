@@ -3,7 +3,7 @@
 
 use super::{
     asymmetric_replication::{QuorumTcpCluster, flip_shard_byte},
-    base_cfg, gid, http_get, j, make_target, rid,
+    base_cfg, gid, http_get, j, make_target, rid, test_pki,
 };
 use contracts::{
     agent::AgentAdmin,
@@ -44,10 +44,8 @@ use table::{
     },
     workers::SpfreshMaintainer,
 };
-use transport::{AgentClient, ClientConfig, TableClient, TableSplitPort};
+use transport::TableSplitPort;
 use volume::Limits;
-
-const TOK: &str = "gamja-agent-table-vector-runtime-32b";
 
 fn tkey(pk: &str, sk: i64) -> TableKey {
     TableKey {
@@ -198,12 +196,12 @@ fn durable_table_hybrid_vector_rpcs_restart_and_metrics() -> Result<()> {
     let (tid, hid) = (TableId(901), TableId(960));
 
     {
-        let mut cfg = base_cfg(&img, TOK, true);
+        let mut cfg = base_cfg(&img, true);
         cfg.network.max_blocking_workers = 8;
         let node = AgentNode::start(cfg)?;
         let tr = node.table_runtime().unwrap();
         tr.create_table(&base_schema(901, "docs-vector", false))?;
-        let cli = TableClient::with_config(ClientConfig::new(node.rpc_addr(), TOK))?;
+        let cli = test_pki().table(node.rpc_addr())?;
 
         cli.put_item(&put_req(
             tid,
@@ -376,8 +374,7 @@ fn durable_table_hybrid_vector_rpcs_restart_and_metrics() -> Result<()> {
         });
         let ms = tr.metrics_snapshot();
         assert!(ms.vector_queries_total >= 18 && ms.vector_rabitq4_fastscan_queries_total > 0);
-        let rpc_tel =
-            AgentClient::with_config(ClientConfig::new(node.rpc_addr(), TOK))?.telemetry()?;
+        let rpc_tel = test_pki().admin(node.rpc_addr())?.telemetry()?;
         let rpc_table = rpc_tel
             .table
             .expect("authenticated /v1/agent/telemetry must include TableTelemetrySummary");
@@ -389,8 +386,8 @@ fn durable_table_hybrid_vector_rpcs_restart_and_metrics() -> Result<()> {
         node.shutdown()?;
     }
 
-    let node = AgentNode::start(base_cfg(&img, TOK, false))?;
-    let cli = TableClient::with_config(ClientConfig::new(node.rpc_addr(), TOK))?;
+    let node = AgentNode::start(base_cfg(&img, false))?;
+    let cli = test_pki().table(node.rpc_addr())?;
     assert_eq!(
         cli.get_item(&get_req(tid, "u1", 1, true))?
             .item
@@ -511,7 +508,14 @@ fn task_supervisor_runs_table_workers_and_tears_down_lifo() -> Result<()> {
 fn tier1_durability_bridge_tkv1_fencing_crash_replay_and_failover() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let grp = gid(88);
-    let mut c = QuorumTcpCluster::start(dir.path(), grp, AuthorityTerm(1), TOK, 64 << 20, true)?;
+    let mut c = QuorumTcpCluster::start(
+        dir.path(),
+        grp,
+        AuthorityTerm(1),
+        "gamja-table-quorum-cluster-tok-32",
+        64 << 20,
+        true,
+    )?;
     let cluster_slab: Arc<dyn SlabPort> = Arc::new(SlabFabric::new(
         SlabConfig::new(vec![make_target(1, 0)]),
         Arc::new(LocalTransport::open(dir.path().join("cluster-slabs"))?),
@@ -691,12 +695,12 @@ fn partition_split_range_transfer_and_epoch_fencing_over_rpc() -> Result<()> {
         drop(pool::Pool::create_image(p, 32 << 20, Limits::default())?);
     }
     let (src, dst) = (
-        AgentNode::start(base_cfg(&s_img, TOK, true))?,
-        AgentNode::start(base_cfg(&d_img, TOK, true))?,
+        AgentNode::start(base_cfg(&s_img, true))?,
+        AgentNode::start(base_cfg(&d_img, true))?,
     );
     let (sc, dc) = (
-        TableClient::with_config(ClientConfig::new(src.rpc_addr(), TOK))?,
-        TableClient::with_config(ClientConfig::new(dst.rpc_addr(), TOK))?,
+        test_pki().table(src.rpc_addr())?,
+        test_pki().table(dst.rpc_addr())?,
     );
     let tid = TableId(904);
     src.table_runtime()

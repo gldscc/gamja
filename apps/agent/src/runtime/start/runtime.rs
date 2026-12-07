@@ -15,8 +15,8 @@ use gateway_kit::{SupervisedWorker, TaskSupervisor};
 use model::{Error, Result};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use transport::{
-    AuthMode, MetricsServerHandle, MetricsSnapshot, MultiplexServices, RpcMetrics, ServerConfig,
-    start_metrics_server, start_multiplex, start_multiplex_tls,
+    MetricsServerHandle, MetricsSnapshot, MultiplexServices, RpcMetrics, ServerConfig,
+    start_metrics_server, start_multiplex_tls,
 };
 
 const ONLINE_GC_WORKER_STATE_BYTES: usize = 4096;
@@ -35,24 +35,11 @@ pub(super) fn start_rpc_and_metrics(
     services: MultiplexServices,
 ) -> Result<RpcAndMetrics> {
     let credits = storage.credits.take();
-    let tls_tuple = storage.tls_tuple();
+    let (ca, cert, key) = storage.tls_tuple().ok_or(Error::InvalidArgument(
+        "gamja-agent requires mTLS (GAMJA_CONTROLLER or GAMJA_TLS_DIR)".into(),
+    ))?;
     let store_for_mem = storage.owner.raw_store();
-    let mut server_cfg =
-        if tls_tuple.is_some() {
-            let mut cfg = ServerConfig::mtls(config.network.rpc_bind);
-            if let Some(ref tok) = storage.bearer_token {
-                cfg.auth_mode = AuthMode::MtlsAndBearer;
-                cfg.token = tok.to_string();
-            }
-            cfg
-        } else {
-            let tok = storage.bearer_token.as_deref().map(String::as_str).ok_or(
-                Error::InvalidArgument("loopback gamja-agent requires bearer token".into()),
-            )?;
-            let mut cfg = ServerConfig::loopback(config.network.rpc_bind.port(), tok);
-            cfg.bind = config.network.rpc_bind;
-            cfg
-        };
+    let mut server_cfg = ServerConfig::mtls(config.network.rpc_bind);
     server_cfg.allow_console_admin = config.security.allow_console_admin;
     server_cfg.max_workers = (config.network.max_blocking_workers * 2)
         .max(storage.zero_knob.background_worker_threads)
@@ -86,11 +73,7 @@ pub(super) fn start_rpc_and_metrics(
     ));
     let services = services.with_agent_admin(rpc_agent_admin.clone());
 
-    let server = if let Some((ca, cert, key)) = tls_tuple {
-        start_multiplex_tls(server_cfg, services, cert, key, ca)?
-    } else {
-        start_multiplex(server_cfg, services)?
-    };
+    let server = start_multiplex_tls(server_cfg, services, cert, key, ca)?;
     data.table_router
         .attach_auto_rag_runtime(server.runtime_handle().clone());
     let rpc_addr = server.address();

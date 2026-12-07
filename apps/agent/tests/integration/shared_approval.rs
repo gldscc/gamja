@@ -1,7 +1,7 @@
 //! Real-process `SIGKILL` crash recovery and shared-approval linearizability tests.
 #![allow(clippy::disallowed_methods)]
 
-use super::{ProcessGuard, base_cfg, free_addrs};
+use super::{ProcessGuard, base_cfg, free_addrs, test_pki};
 use contracts::{
     ObjectService,
     block::{Access, Attachment, BlockAdmin, BlockOwner, SECTOR_BYTES, VolumeId},
@@ -23,12 +23,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use transport::{BlockClient, CatalogClient, ClientConfig, FilesClient, ObjectClient, TableClient};
 
-const TOK: &str = "gamja-agent-shared-approval-sigkill-token-32b";
-const WRITER_ID: [u8; 16] = [
-    0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
-];
 const VOL_ID: VolumeId = VolumeId([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
 
 /// Wait until the kernel finishes releasing the killed process's exclusive
@@ -62,9 +57,10 @@ fn wait_for_device_lock_release(path: &Path) {
 fn sigkill_recovery_across_block_files_objects_and_state_on_one_agent() {
     let dir = tempfile::tempdir().unwrap();
     let img = dir.path().join("shared.img");
+    let pki = test_pki();
     let att = Attachment {
         generation: 1,
-        writer: WRITER_ID,
+        writer: pki.csi_writer_id(),
     };
     {
         let p = pool::Pool::create_image(&img, 64 << 20, volume::Limits::default()).unwrap();
@@ -74,7 +70,7 @@ fn sigkill_recovery_across_block_files_objects_and_state_on_one_agent() {
         blk.grant(VOL_ID, OwnerEpoch(1), att).unwrap();
     }
     let addr = free_addrs(1)[0];
-    let mut cfg = base_cfg(&img, TOK, false);
+    let mut cfg = base_cfg(&img, false);
     cfg.identity.node_id = "sigkill-agent-1".into();
     cfg.network.rpc_bind = addr;
     cfg.network.max_blocking_workers = 4;
@@ -90,7 +86,7 @@ fn sigkill_recovery_across_block_files_objects_and_state_on_one_agent() {
     });
     cfg.block = Some(BlockConfig {
         shard: 1,
-        local_writer: Some("11223344556677889900aabbccddeeff".into()),
+        local_writer: None,
         admin_identity: None,
         cold: None,
         standalone_attachment_recovery: false,
@@ -111,14 +107,14 @@ fn sigkill_recovery_across_block_files_objects_and_state_on_one_agent() {
         b"ack-before-sigkill-obj",
         b"durable-posix-file-before-sigkill",
     );
-    let cc = ClientConfig::new(addr, TOK);
 
     let mut p1 = ProcessGuard::spawn(&cfg_p);
-    p1.wait_ready(addr, TOK, None);
-    let blk = BlockClient::with_config(cc.clone()).unwrap();
+    p1.wait_ready(addr, pki.ctrl_tls());
+    let blk = pki.block(addr).unwrap();
     blk.write(acc, 0, &blk_d).unwrap();
     blk.flush(acc).unwrap();
-    let dyn_b = CatalogClient::with_config(cc.clone())
+    let dyn_b = pki
+        .catalog(addr)
         .unwrap()
         .create(Create {
             kind: ContainerKind::Bucket,
@@ -129,9 +125,8 @@ fn sigkill_recovery_across_block_files_objects_and_state_on_one_agent() {
             mode: None,
         })
         .unwrap();
-    let oinfo = ObjectClient::with_config(cc.clone(), 1)
-        .unwrap()
-        .with_scope("user")
+    let oinfo = pki
+        .objects(addr, 1, "user")
         .unwrap()
         .put_object_bytes(
             DatasetId(dyn_b.dataset),
@@ -141,9 +136,7 @@ fn sigkill_recovery_across_block_files_objects_and_state_on_one_agent() {
             b"",
         )
         .unwrap();
-    let pt1 = PlatformTableClient::from_unified(Arc::new(
-        TableClient::platform_with_config(cc.clone()).unwrap(),
-    ));
+    let pt1 = PlatformTableClient::from_unified(Arc::new(pki.platform_table(addr).unwrap()));
     let tid1 = pt1.ensure_table(&s3_buckets_spec()).unwrap();
     pt1.tables()
         .put_item(&PutItemReq {
@@ -157,7 +150,7 @@ fn sigkill_recovery_across_block_files_objects_and_state_on_one_agent() {
             return_values: ReturnValues::None,
         })
         .unwrap();
-    let fs1 = FilesClient::with_config(cc.clone(), Some(DatasetId(20))).unwrap();
+    let fs1 = pki.files(addr, Some(DatasetId(20))).unwrap();
     let ino = fs1
         .create(
             fs1.export_info().unwrap().root,
@@ -176,34 +169,26 @@ fn sigkill_recovery_across_block_files_objects_and_state_on_one_agent() {
     wait_for_device_lock_release(&img);
 
     let mut p2 = ProcessGuard::spawn(&cfg_p);
-    p2.wait_ready(addr, TOK, None);
+    p2.wait_ready(addr, pki.ctrl_tls());
     let mut got_b = vec![0u8; blk_d.len()];
-    BlockClient::with_config(cc.clone())
-        .unwrap()
-        .read(acc, 0, &mut got_b)
-        .unwrap();
+    pki.block(addr).unwrap().read(acc, 0, &mut got_b).unwrap();
     assert_eq!(got_b, blk_d);
     assert!(
-        CatalogClient::with_config(cc.clone())
+        pki.catalog(addr)
             .unwrap()
             .containers(ContainerKind::Bucket)
             .unwrap()
             .iter()
             .any(|b| b.name == "durable-logs" && b.dataset == dyn_b.dataset)
     );
-    let objs2 = ObjectClient::with_config(cc.clone(), 1)
-        .unwrap()
-        .with_scope("user")
-        .unwrap();
+    let objs2 = pki.objects(addr, 1, "user").unwrap();
     let hd = objs2
         .head_object(DatasetId(dyn_b.dataset), "logs/e1.txt")
         .unwrap();
     let mut got_o = Vec::new();
     objs2.get_range(&hd, 0, hd.size, &mut got_o).unwrap();
     assert!(hd.size == oinfo.size && got_o == obj_d);
-    let pt2 = PlatformTableClient::from_unified(Arc::new(
-        TableClient::platform_with_config(cc.clone()).unwrap(),
-    ));
+    let pt2 = PlatformTableClient::from_unified(Arc::new(pki.platform_table(addr).unwrap()));
     let tid2 = pt2.ensure_table(&s3_buckets_spec()).unwrap();
     let got_item = pt2
         .tables()
@@ -225,7 +210,7 @@ fn sigkill_recovery_across_block_files_objects_and_state_on_one_agent() {
         Some(&AttributeValue::B(b"v1".to_vec()))
     );
 
-    let fs2 = FilesClient::with_config(cc, Some(DatasetId(20))).unwrap();
+    let fs2 = pki.files(addr, Some(DatasetId(20))).unwrap();
     let r2 = fs2.export_info().unwrap().root;
     let i2 = fs2.lookup(r2, "report.dat").unwrap();
     let mut got_f = vec![0u8; file_d.len()];

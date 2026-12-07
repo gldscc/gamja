@@ -21,7 +21,7 @@ Identity policies apply live without gateway restarts, while write-path compress
 
 ### 1. Connect live SSO and manage webhooks with DLQ replay
 
-1. **Configure SSO live:** Open the Admin Console (`:8080`, `/console/`) -> *Security -> External Auth* to register OIDC, SAML 2.0, or SCIM 2.0 sync and issue short-lived STS credentials (`/sts`) without restarting gateways.
+1. **Configure SSO live:** Open the Admin Console (`:8080`, `/console/`) -> *Security -> External Auth* to register OIDC, SAML 2.0, or SCIM 2.0 sync and issue short-lived AWS-standard STS credentials (`ASIA...`) via `gamja-id` (`:8084 /sts`) without restarting gateways.
 2. **Route signed webhooks:** Register Slack, Discord, Teams, PagerDuty, Opsgenie, or HMAC-SHA256 (`X-Gamja-Signature-256`) webhook targets and watch or replay CloudEvents:
 
 ```sh

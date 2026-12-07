@@ -5,7 +5,7 @@ use super::{
     default_rpc_bind, default_workers,
     helpers::{parse_hex16, valid_domain_id},
 };
-use contracts::{replication::ReplicaId, secret::REDACTED};
+use contracts::replication::ReplicaId;
 use gateway_kit::{check_distinct_port, default_true};
 use model::{Error, Result};
 use placement::{MediaClass, TierRole};
@@ -101,18 +101,12 @@ impl AgentNetworkConfig {
     }
 }
 
-/// Static mTLS directory, loopback bearer token, and console admin permission settings.
+/// Static mTLS directory and console admin permission settings.
 #[derive(Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct AgentSecurityConfig {
     /// Optional standalone static mTLS directory (`ca.crt`, `tls.crt`, `tls.key`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_dir: Option<PathBuf>,
-    /// Optional loopback bearer token (standalone single-node dev / direct mode).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub token: Option<String>,
-    /// Optional path to a file holding the loopback bearer token.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub token_file: Option<PathBuf>,
     /// Allow `PeerRole::Console` to invoke `/v1/agent/admin` in direct standalone mode.
     #[serde(default)]
     pub allow_console_admin: bool,
@@ -122,22 +116,14 @@ impl fmt::Debug for AgentSecurityConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AgentSecurityConfig")
             .field("tls_dir", &self.tls_dir)
-            .field("token", &self.token.as_ref().map(|_| REDACTED))
-            .field("token_file", &self.token_file)
             .field("allow_console_admin", &self.allow_console_admin)
             .finish()
     }
 }
 
 impl AgentSecurityConfig {
-    pub fn validate(&self, rpc_bind: SocketAddr, has_cluster: bool) -> Result<()> {
-        validate_agent_security(
-            rpc_bind,
-            has_cluster,
-            self.tls_dir.as_deref(),
-            self.token.is_some(),
-            self.token_file.is_some(),
-        )
+    pub fn validate(&self, _rpc_bind: SocketAddr, has_cluster: bool) -> Result<()> {
+        validate_agent_security(has_cluster, self.tls_dir.as_deref())
     }
 }
 
@@ -313,31 +299,16 @@ pub(super) fn validate_agent_network(
     )
 }
 
-pub(super) fn validate_agent_security(
-    rpc_bind: SocketAddr,
-    has_cluster: bool,
-    tls_dir: Option<&Path>,
-    has_token: bool,
-    has_token_file: bool,
-) -> Result<()> {
+pub(super) fn validate_agent_security(has_cluster: bool, tls_dir: Option<&Path>) -> Result<()> {
     if has_cluster && tls_dir.is_some() {
         return Err(Error::InvalidArgument(
             "cluster mode (GAMJA_CONTROLLER) and static tls_dir are mutually exclusive".into(),
         ));
     }
-    let has_tls = has_cluster || tls_dir.is_some();
-    if !has_tls {
-        if !rpc_bind.ip().is_loopback() {
-            return Err(Error::InvalidArgument(
-                "non-loopback gamja-agent rpc_bind requires mTLS (GAMJA_CONTROLLER or GAMJA_TLS_DIR)".into(),
-            ));
-        }
-        if !has_token && !has_token_file {
-            return Err(Error::InvalidArgument(
-                "loopback plaintext gamja-agent requires token or token_file (GAMJA_AGENT_TOKEN)"
-                    .into(),
-            ));
-        }
+    if !has_cluster && tls_dir.is_none() {
+        return Err(Error::InvalidArgument(
+            "gamja-agent requires mTLS (GAMJA_CONTROLLER or GAMJA_TLS_DIR)".into(),
+        ));
     }
     if let Some(dir) = tls_dir
         && !dir.is_absolute()
@@ -419,7 +390,7 @@ mod tests {
         );
 
         let sec = AgentSecurityConfig {
-            token: Some("tok".into()),
+            tls_dir: Some(PathBuf::from("/var/run/gamja/tls")),
             ..AgentSecurityConfig::default()
         };
         sec.validate(net.rpc_bind, false).unwrap();

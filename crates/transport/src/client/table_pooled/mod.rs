@@ -509,9 +509,14 @@ mod sharded_cache_tests {
     -> Result<()> {
         let addr1 = SocketAddr::from((Ipv4Addr::LOCALHOST, 17001));
         let addr2 = SocketAddr::from((Ipv4Addr::LOCALHOST, 17002));
+        let pair = crate::tests::mtls_pair(
+            "table-pooled-cache",
+            pki::PeerRole::Agent,
+            pki::PeerRole::GatewayTable,
+        )?;
         let pool = AgentPool::direct(
             AgentEndpoint::direct(addr1),
-            AgentPoolConfig::loopback("table-pooled-arcswap-test-token-32b!"),
+            AgentPoolConfig::mtls(&pair.ca_pem, &pair.cli_cert, &pair.cli_key)?,
         )?;
         let table = pool.pooled_table();
 

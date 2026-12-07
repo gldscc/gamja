@@ -219,10 +219,47 @@ mod tests {
     };
     use transport::{
         AgentEndpoint, AgentPoolConfig, MultiplexServices, ServerConfig, TableServices,
-        start_multiplex,
+        start_multiplex_tls,
     };
 
-    const TEST_TOKEN: &str = "gamja-gateway-kit-sec-unit-tok-32";
+    struct TestMtls {
+        ca: Vec<u8>,
+        srv_cert: Vec<u8>,
+        srv_key: Vec<u8>,
+        cli_cert: Vec<u8>,
+        cli_key: Vec<u8>,
+    }
+
+    fn test_mtls() -> Result<TestMtls> {
+        let now = pki::now_secs();
+        let (mat, ca) = pki::CaAuthority::generate("gateway-kit-sec-test", now)?;
+        let dns = ["localhost".to_owned()];
+        let ips = [std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)];
+        let issue =
+            |serial: u64, role: pki::PeerRole, node_id: &str| -> Result<(Vec<u8>, Vec<u8>)> {
+                let kp = pki::generate_keypair_and_pop(|_| b"pop".to_vec())?;
+                let signed = ca.sign_leaf(&pki::LeafCertSpec {
+                    serial,
+                    role,
+                    node_id,
+                    dns_names: &dns,
+                    ip_addrs: &ips,
+                    pubkey_sec1: &kp.pubkey_sec1,
+                    now_unix_secs: now,
+                    ttl_secs: 3600,
+                })?;
+                Ok((signed.cert_pem.into_bytes(), kp.key_pem.as_bytes().to_vec()))
+            };
+        let (srv_cert, srv_key) = issue(10, pki::PeerRole::Agent, "agent-1")?;
+        let (cli_cert, cli_key) = issue(11, pki::PeerRole::GatewayS3, "gw-s3-1")?;
+        Ok(TestMtls {
+            ca: mat.cert_pem.into_bytes(),
+            srv_cert,
+            srv_key,
+            cli_cert,
+            cli_key,
+        })
+    }
 
     #[derive(Default)]
     struct ToggleShieldTable {
@@ -364,13 +401,20 @@ mod tests {
     #[test]
     fn sync_security_state_updates_and_preserves_state_resiliently() -> Result<()> {
         let shield_table = Arc::new(ToggleShieldTable::default());
-        let agent = start_multiplex(
-            ServerConfig::loopback(0, TEST_TOKEN),
+        let mtls = test_mtls()?;
+        let agent = start_multiplex_tls(
+            ServerConfig::mtls(std::net::SocketAddr::from((
+                std::net::Ipv4Addr::LOCALHOST,
+                0,
+            ))),
             MultiplexServices::default().with_table(mount_shield_table(Arc::clone(&shield_table))),
+            &mtls.srv_cert,
+            &mtls.srv_key,
+            &mtls.ca,
         )?;
         let pool = AgentPool::direct(
             AgentEndpoint::direct(agent.address()),
-            AgentPoolConfig::loopback(TEST_TOKEN),
+            AgentPoolConfig::mtls(&mtls.ca, &mtls.cli_cert, &mtls.cli_key)?,
         )?;
         let quarantine = QuarantineSet::new();
 
@@ -443,13 +487,20 @@ mod tests {
         assert!(tracker.is_stale(130_001, DEFAULT_SECURITY_MAX_STALENESS_MS));
 
         let shield_table = Arc::new(ToggleShieldTable::default());
-        let agent = start_multiplex(
-            ServerConfig::loopback(0, TEST_TOKEN),
+        let mtls = test_mtls()?;
+        let agent = start_multiplex_tls(
+            ServerConfig::mtls(std::net::SocketAddr::from((
+                std::net::Ipv4Addr::LOCALHOST,
+                0,
+            ))),
             MultiplexServices::default().with_table(mount_shield_table(Arc::clone(&shield_table))),
+            &mtls.srv_cert,
+            &mtls.srv_key,
+            &mtls.ca,
         )?;
         let pool = AgentPool::direct(
             AgentEndpoint::direct(agent.address()),
-            AgentPoolConfig::loopback(TEST_TOKEN),
+            AgentPoolConfig::mtls(&mtls.ca, &mtls.cli_cert, &mtls.cli_key)?,
         )?;
         let payload = br#"[{"principal_id":"bob","reason":"anomaly","worm_lock_id":null,"incident_id":"inc-gk-2","quarantined_at_ms":1,"quarantined_by":"controller"}]"#;
         shield_table.set_quarantine_list(serde_json::from_slice(payload).unwrap())?;

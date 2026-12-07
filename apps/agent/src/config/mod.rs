@@ -23,7 +23,7 @@ pub use zero_knob::{
 
 use contracts::validation::{MAX_CONFIG_BYTES, RejectUnknownFields};
 use gateway_kit::{default_drain_secs, default_metrics_bind, default_workers, loopback_addr};
-use helpers::{read_pem_file, read_token_file, resolve};
+use helpers::{read_pem_file, resolve};
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{net::SocketAddr, path::Path, time::Duration};
@@ -151,9 +151,6 @@ impl AgentConfig {
         if let Some(dir) = &mut self.security.tls_dir {
             *dir = resolve(base, dir);
         }
-        if let Some(tok) = &mut self.security.token_file {
-            *tok = resolve(base, tok);
-        }
         if let Some(cluster) = &mut self.cluster {
             cluster.pki_dir = resolve(base, &cluster.pki_dir);
         }
@@ -168,16 +165,6 @@ impl AgentConfig {
 
     pub fn expected_group(&self) -> Result<Option<[u8; 16]>> {
         self.identity.expected_group()
-    }
-
-    pub fn read_bearer_token(&self) -> Result<Option<Zeroizing<String>>> {
-        if let Some(token) = &self.security.token {
-            return Ok(Some(Zeroizing::new(token.clone())));
-        }
-        if let Some(path) = &self.security.token_file {
-            return Ok(Some(read_token_file(path)?));
-        }
-        Ok(None)
     }
 
     pub fn read_static_tls(&self) -> Result<Option<StaticTlsPem>> {
@@ -268,9 +255,8 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
-    fn agent_config_debug_redacts_token_and_cluster_join_token() {
+    fn agent_config_debug_redacts_cluster_join_token() {
         let mut cfg: AgentConfig = toml::from_str("devices = [\"/tmp/dev0.img\"]\n").unwrap();
-        cfg.security.token = Some("agent-loopback-bearer-secret-7777".into());
         cfg.cluster = Some(ClusterConfig {
             controller_seeds: vec!["https://127.0.0.1:7443".into()],
             join_token: Some("gjt1.agent.join.secret.8888".into()),
@@ -281,7 +267,6 @@ mod tests {
         });
         let dbg = format!("{cfg:?}");
         assert!(dbg.contains(REDACTED));
-        assert!(!dbg.contains("agent-loopback-bearer-secret-7777"));
         assert!(!dbg.contains("gjt1.agent.join.secret.8888"));
     }
 

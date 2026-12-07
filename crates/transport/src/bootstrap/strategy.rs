@@ -35,11 +35,10 @@ pub(super) trait BootstrapStrategy {
     fn execute(self, on_tls_reload: Option<TlsReloadCallback>) -> Result<BootstrapHandle>;
 }
 
-/// Strategy for direct single-node `GAMJA_AGENT` mode without a controller dependency.
+/// Strategy for direct single-node mTLS `GAMJA_AGENT` mode without a controller dependency.
 pub(super) struct DirectAgentStrategy {
     agent_addr: String,
-    tls_dir: Option<PathBuf>,
-    bearer_token: Option<Zeroizing<String>>,
+    tls_dir: PathBuf,
 }
 
 /// Strategy for controller-managed `GAMJA_CONTROLLER` cluster mode with PKI enrollment,
@@ -66,11 +65,9 @@ pub(super) fn execute_mode(
         BootstrapMode::DirectAgent {
             agent_addr,
             tls_dir,
-            bearer_token,
         } => DirectAgentStrategy {
             agent_addr,
             tls_dir,
-            bearer_token,
         }
         .execute(on_tls_reload),
         BootstrapMode::Cluster {
@@ -154,21 +151,11 @@ impl DirectAgentStrategy {
     }
 
     fn build_pool_config(&self) -> Result<AgentPoolConfig> {
-        let Some(dir) = &self.tls_dir else {
-            let token = self.bearer_token.as_ref().ok_or(Error::InvalidArgument(
-                "loopback GAMJA_AGENT without GAMJA_TLS_DIR requires GAMJA_AGENT_TOKEN".into(),
-            ))?;
-            return Ok(AgentPoolConfig::loopback(token.as_str()));
-        };
         use contracts::validation::MAX_PEM_BYTES;
-        let ca = read_file(&dir.join("ca.crt"), MAX_PEM_BYTES)?;
-        let cert = read_file(&dir.join("tls.crt"), MAX_PEM_BYTES)?;
-        let key = read_file(&dir.join("tls.key"), MAX_PEM_BYTES)?;
-        let mut cfg = AgentPoolConfig::mtls(&ca, &cert, &key)?;
-        if let Some(tok) = &self.bearer_token {
-            cfg = cfg.with_token(tok.as_str());
-        }
-        Ok(cfg)
+        let ca = read_file(&self.tls_dir.join("ca.crt"), MAX_PEM_BYTES)?;
+        let cert = read_file(&self.tls_dir.join("tls.crt"), MAX_PEM_BYTES)?;
+        let key = read_file(&self.tls_dir.join("tls.key"), MAX_PEM_BYTES)?;
+        AgentPoolConfig::mtls(&ca, &cert, &key)
     }
 }
 

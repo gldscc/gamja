@@ -108,6 +108,9 @@ impl AuthTableKind {
                 if let Some(bucket) = key.strip_prefix("authz-resource/v1/s3/") {
                     return ("s3".to_owned(), bucket.to_owned());
                 }
+                if key == "authz-resource/v1/epoch" {
+                    return ("meta".to_owned(), "epoch".to_owned());
+                }
                 ("other".to_owned(), key.to_owned())
             }
             Self::Sessions => {

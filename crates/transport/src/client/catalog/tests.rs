@@ -153,7 +153,7 @@ fn setup(t: CatalogTimings) -> Result<(Arc<CountingCatalog>, crate::ServerHandle
 #[test]
 fn shared_lease_coalescing_renewal_cache_invalidation_and_nonblocking_drop() -> Result<()> {
     // 1. 16-way coalescing, grace reuse, AgentPool pooled catalog, and background renewal.
-    let (cat, srv, cli) = setup(CatalogTimings {
+    let (cat, _srv, cli) = setup(CatalogTimings {
         resolve_ttl: Duration::from_secs(2),
         lease_ttl_ms: 500,
         grace_period: Duration::from_millis(60),
@@ -190,9 +190,20 @@ fn shared_lease_coalescing_renewal_cache_invalidation_and_nonblocking_drop() -> 
     drop(reused);
     assert!(wait_until(|| cat.active.load(Ordering::SeqCst) == 0));
 
+    let pair = crate::tests::mtls_pair("cat-pool", pki::PeerRole::Agent, pki::PeerRole::GatewayS3)?;
+    let msrv = crate::start_multiplex_tls(
+        ServerConfig::mtls(std::net::SocketAddr::from((
+            std::net::Ipv4Addr::LOCALHOST,
+            0,
+        ))),
+        MultiplexServices::default().with_catalog(CatalogServices::new(cat.clone())),
+        &pair.srv_cert,
+        &pair.srv_key,
+        &pair.ca_pem,
+    )?;
     let pooled = AgentPool::direct(
-        AgentEndpoint::direct(srv.address()),
-        AgentPoolConfig::loopback(TEST_TOKEN),
+        AgentEndpoint::direct(msrv.address()),
+        AgentPoolConfig::mtls(&pair.ca_pem, &pair.cli_cert, &pair.cli_key)?,
     )?
     .pooled_catalog();
     let before = cat.enters.load(Ordering::SeqCst);
@@ -206,6 +217,7 @@ fn shared_lease_coalescing_renewal_cache_invalidation_and_nonblocking_drop() -> 
     );
     drop((g1, g2, pooled));
     assert!(wait_until(|| cat.active.load(Ordering::SeqCst) == 0));
+    msrv.shutdown()?;
 
     let (cat2, _s2, cli2) = setup(CatalogTimings {
         resolve_ttl: Duration::from_secs(2),

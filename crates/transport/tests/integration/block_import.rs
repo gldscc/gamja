@@ -19,8 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 use transport::{
-    AuthMode, BlockAdminClient, BlockAdminPeer, BlockClient, ClientConfig, ServerConfig,
-    start_block_tls,
+    BlockAdminClient, BlockAdminPeer, BlockClient, ClientConfig, ServerConfig, start_block_tls,
 };
 
 const TOKEN: &str = "authorization-token-for-block-import-tests";
@@ -236,8 +235,6 @@ fn block_import_target() -> Result<()> {
     let pool = Pool::open(&[path.join("target")], volume::Limits::default())?;
     let owner = Arc::new(pool.block_owner(SHARD));
     let mut cfg = ServerConfig::mtls(mtls_addr());
-    cfg.auth_mode = AuthMode::MtlsAndBearer;
-    cfg.token = TOKEN.into();
     cfg.block_admin = Some(BlockAdminPeer {
         input_reserved: false,
         identity: peer_writer_identity(&fs::read(path.join("admin.crt"))?)?,

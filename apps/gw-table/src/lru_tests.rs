@@ -29,10 +29,34 @@ use std::{
 };
 use transport::{
     AgentEndpoint, AgentPool, AgentPoolConfig, MultiplexServices, ServerConfig, TableServices,
-    start_multiplex,
+    start_multiplex_tls,
 };
 
-const TEST_TOKEN: &str = "gw-table-lru-test-token-32bytes!!";
+type TestMtlsPems = (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>);
+
+fn test_mtls_pems() -> Result<TestMtlsPems> {
+    let now = pki::now_secs();
+    let (mat, ca) = pki::CaAuthority::generate("gw-table-lru-test", now)?;
+    let dns = ["localhost".to_owned()];
+    let ips = [std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)];
+    let issue = |serial: u64, role: pki::PeerRole, node_id: &str| -> Result<(Vec<u8>, Vec<u8>)> {
+        let kp = pki::generate_keypair_and_pop(|_| b"pop".to_vec())?;
+        let signed = ca.sign_leaf(&pki::LeafCertSpec {
+            serial,
+            role,
+            node_id,
+            dns_names: &dns,
+            ip_addrs: &ips,
+            pubkey_sec1: &kp.pubkey_sec1,
+            now_unix_secs: now,
+            ttl_secs: 3600,
+        })?;
+        Ok((signed.cert_pem.into_bytes(), kp.key_pem.as_bytes().to_vec()))
+    };
+    let (sc, sk) = issue(10, pki::PeerRole::Agent, "agent-1")?;
+    let (cc, ck) = issue(11, pki::PeerRole::GatewayTable, "gw-table-1")?;
+    Ok((mat.cert_pem.into_bytes(), sc, sk, cc, ck))
+}
 
 struct SplitAgent {
     group: u8,
@@ -128,12 +152,19 @@ async fn live_backend_lru_bounded_eviction_steady_state_hits_and_split_retry() -
     let (split_pk, epoch) = (encode_pk("m"), Arc::new(AtomicU64::new(1)));
     let p1 = Arc::new(SplitAgent::new(1, epoch.clone(), split_pk.clone()));
     let p2 = Arc::new(SplitAgent::new(2, epoch.clone(), split_pk));
+    let (ca, sc, sk, cc, ck) = test_mtls_pems()?;
     let start = |p: Arc<SplitAgent>| {
-        start_multiplex(
-            ServerConfig::loopback(0, TEST_TOKEN),
+        start_multiplex_tls(
+            ServerConfig::mtls(std::net::SocketAddr::from((
+                std::net::Ipv4Addr::LOCALHOST,
+                0,
+            ))),
             MultiplexServices::default().with_table(
                 TableServices::from_ports(p.clone(), p.clone(), p.clone()).with_directory(p),
             ),
+            &sc,
+            &sk,
+            &ca,
         )
     };
     let (srv1, srv2) = (start(p1)?, start(p2.clone())?);
@@ -155,7 +186,7 @@ async fn live_backend_lru_bounded_eviction_steady_state_hits_and_split_retry() -
                 ready: true,
             },
         ],
-        AgentPoolConfig::loopback(TEST_TOKEN),
+        AgentPoolConfig::mtls(&ca, &cc, &ck)?,
     )?;
     let grec = |id, r| ReplicaGroupRecord {
         group_id: ReplicaGroupId([id; 16]),

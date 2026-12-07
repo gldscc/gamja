@@ -12,8 +12,6 @@ pub const CERT_DNS: &str = "GAMJA_CERT_DNS";
 pub const CERT_IPS: &str = "GAMJA_CERT_IPS";
 pub const RENEW_BEFORE_SECS: &str = "GAMJA_RENEW_BEFORE_SECS";
 pub const DISCOVER_WAIT_MS: &str = "GAMJA_DISCOVER_WAIT_MS";
-pub const AGENT_TOKEN: &str = "GAMJA_AGENT_TOKEN";
-pub const AGENT_TOKEN_FILE: &str = "GAMJA_AGENT_TOKEN_FILE";
 
 // Shared daemon runtime, metrics & reverse-proxy origin security
 pub const METRICS_BIND: &str = "GAMJA_METRICS_BIND";

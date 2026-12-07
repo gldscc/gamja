@@ -27,6 +27,12 @@ use serde::{Serialize, de::DeserializeOwned};
 
 /// Canonical `authz` state key storing the monotonic 8-byte big-endian `u64` authz epoch.
 pub const AUTHZ_EPOCH_KEY: &str = "authz/v1/epoch";
+/// Monotonic 8-byte big-endian `u64` resource-policy epoch stored in `_gamja.auth.resource_policies`.
+///
+/// Kept in the resource-policy table so least-privilege S3 gateways (read-only on
+/// `_gamja.auth.policies`, read-write on `_gamja.auth.resource_policies`) can mutate bucket
+/// policies and bump the global authz epoch atomically in a single CAS transaction.
+pub const AUTHZ_RESOURCE_EPOCH_KEY: &str = "authz-resource/v1/epoch";
 /// Atomic `O(1)` cluster namespace count key (`u64` big-endian).
 pub const AUTHZ_NS_COUNT_KEY: &str = "authz/v1/meta/ns_count";
 pub(super) const NS_PREFIX: &str = "authz/v1/ns/";
@@ -142,7 +148,9 @@ impl AuthzStore {
     }
 
     pub fn epoch(&self) -> Result<u64> {
-        Ok(load_u64_counter(&self.authz, AUTHZ_EPOCH_KEY)?.0)
+        let policy_epoch = load_u64_counter(&self.authz, AUTHZ_EPOCH_KEY)?.0;
+        let resource_epoch = load_u64_counter(&self.resources, AUTHZ_RESOURCE_EPOCH_KEY)?.0;
+        Ok(policy_epoch.saturating_add(resource_epoch))
     }
 
     #[cfg(test)]
@@ -188,19 +196,20 @@ impl AuthzStore {
         ))
     }
 
-    pub(super) fn bump_epoch_alone(&self) -> Result<u64> {
-        cas_mutate(
-            &self.authz,
-            DEFAULT_CAS_RETRIES,
-            "authz epoch CAS contention",
-            || {
-                let (next, mutn) = self.bump_epoch_mutation()?;
-                Ok(CasStep::Apply {
-                    changes: vec![mutn],
-                    output: next,
-                })
-            },
-        )
+    pub(super) fn bump_resource_epoch_mutation(&self) -> Result<(u64, AuthRecordMutation)> {
+        let policy_epoch = load_u64_counter(&self.authz, AUTHZ_EPOCH_KEY)?.0;
+        let (cur_res, raw_res) = load_u64_counter(&self.resources, AUTHZ_RESOURCE_EPOCH_KEY)?;
+        let next_res = cur_res.saturating_add(1);
+        let combined = policy_epoch.saturating_add(next_res);
+        Ok((
+            combined,
+            AuthRecordMutation::put(
+                AUTHZ_RESOURCE_EPOCH_KEY,
+                condition_for(raw_res.as_ref()),
+                next_res.to_be_bytes().to_vec(),
+            )
+            .with_epoch(combined),
+        ))
     }
 
     pub(super) fn effective_page_limit(&self, limit: usize) -> usize {

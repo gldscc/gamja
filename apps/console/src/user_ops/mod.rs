@@ -177,7 +177,7 @@ pub(crate) mod tests {
     use http::StatusCode;
     use model::Error;
     use std::net::{Ipv4Addr, SocketAddr};
-    use transport::{AgentEndpoint, AgentPool, AgentPoolConfig};
+    use transport::{AgentEndpoint, AgentPool};
 
     pub(crate) async fn test_user_ops(tables: Option<PlatformTableClient>) -> UserOpsService {
         let mut cfg = auth::Config::new("http://127.0.0.1:8080").unwrap();
@@ -186,8 +186,11 @@ pub(crate) mod tests {
             Some(zeroize::Zeroizing::new("Admin-Test-Pass-1234!".into()));
         let authority = Authority::new(test_tables(), cfg).await.unwrap();
         let lo = SocketAddr::from((Ipv4Addr::LOCALHOST, 7000));
-        let pool =
-            AgentPool::direct(AgentEndpoint::direct(lo), AgentPoolConfig::loopback("tok")).unwrap();
+        let pool = AgentPool::direct(
+            AgentEndpoint::direct(lo),
+            crate::test_mtls::get().pool_cfg(),
+        )
+        .unwrap();
         let cat = Arc::new(pool.pooled_catalog());
         let p2 = pool.clone();
         UserOpsService::new(UserOpsParams {

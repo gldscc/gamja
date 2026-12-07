@@ -32,10 +32,51 @@ use std::{
     time::Duration,
 };
 use transport::{
-    CatalogServices, FilesServices, MultiplexServices, ServerConfig, TableServices, start_multiplex,
+    CatalogServices, FilesServices, MultiplexServices, ServerConfig, TableServices,
+    bootstrap::write_pki_files_atomic, start_multiplex_tls,
 };
 
-const AGENT_TOKEN: &str = "gamja-gw-nfs-integration-token-32bytes";
+struct TestMtls {
+    _dir: tempfile::TempDir,
+    ca: Vec<u8>,
+    srv_cert: Vec<u8>,
+    srv_key: Vec<u8>,
+    client_tls_dir: std::path::PathBuf,
+}
+
+fn test_mtls() -> Result<TestMtls> {
+    let dir = tempfile::tempdir().map_err(Error::backend)?;
+    let now = pki::now_secs();
+    let (mat, ca_auth) = pki::CaAuthority::generate("gw-nfs-int-test", now)?;
+    let ca = mat.cert_pem.into_bytes();
+    let dns = ["localhost".to_owned()];
+    let ips = [std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)];
+    let issue = |serial: u64, role: pki::PeerRole, node_id: &str| -> Result<(Vec<u8>, Vec<u8>)> {
+        let kp = pki::generate_keypair_and_pop(|_| b"pop".to_vec())?;
+        let signed = ca_auth.sign_leaf(&pki::LeafCertSpec {
+            serial,
+            role,
+            node_id,
+            dns_names: &dns,
+            ip_addrs: &ips,
+            pubkey_sec1: &kp.pubkey_sec1,
+            now_unix_secs: now,
+            ttl_secs: 3600,
+        })?;
+        Ok((signed.cert_pem.into_bytes(), kp.key_pem.as_bytes().to_vec()))
+    };
+    let (srv_cert, srv_key) = issue(10, pki::PeerRole::Agent, "agent-1")?;
+    let (cli_cert, cli_key) = issue(11, pki::PeerRole::GatewayNfs, "gw-nfs-1")?;
+    let client_tls_dir = dir.path().join("client-tls");
+    write_pki_files_atomic(&client_tls_dir, &ca, &cli_cert, &cli_key)?;
+    Ok(TestMtls {
+        _dir: dir,
+        ca,
+        srv_cert,
+        srv_key,
+        client_tls_dir,
+    })
+}
 
 macro_rules! stubs {
     ($(fn $n:ident($($a:ty),*) -> $r:ty = $e:expr;)*) => {
@@ -411,6 +452,7 @@ impl Rpc {
 
 fn gw_cfg(
     addr: SocketAddr,
+    tls_dir: &std::path::Path,
     ds: u64,
     root: Option<u64>,
     peer: &str,
@@ -430,9 +472,7 @@ fn gw_cfg(
             pki_dir: None,
             node_id: None,
             agent_addr: Some(addr.to_string()),
-            tls_dir: None,
-            agent_token: Some(AGENT_TOKEN.into()),
-            agent_token_file: None,
+            tls_dir: Some(tls_dir.to_path_buf()),
         }),
         ..NfsGatewayConfig::default()
     }
@@ -454,9 +494,23 @@ fn nfs_gateway_enforces_cidr_allowlist_and_serves_nfsv4_over_remote_agent() -> R
         .with_files(FilesServices::new().with_dataset(DatasetId(20), mem_files(20)))
         .with_table(mount_tables(&mem_tables))
         .with_catalog(CatalogServices::new(Arc::new(MemCatalog(vec![share]))));
-    let agent = start_multiplex(ServerConfig::loopback(0, AGENT_TOKEN), svcs)?;
+    let mtls = test_mtls()?;
+    let agent = start_multiplex_tls(
+        ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+        svcs,
+        &mtls.srv_cert,
+        &mtls.srv_key,
+        &mtls.ca,
+    )?;
     let gw = NfsGatewayNode::start(
-        gw_cfg(agent.address(), 20, Some(20), "127.0.0.0/8", true),
+        gw_cfg(
+            agent.address(),
+            &mtls.client_tls_dir,
+            20,
+            Some(20),
+            "127.0.0.0/8",
+            true,
+        ),
         None,
     )?;
 
@@ -497,7 +551,14 @@ fn nfs_gateway_enforces_cidr_allowlist_and_serves_nfsv4_over_remote_agent() -> R
     let _handoff = gw.freeze_and_shutdown()?;
 
     let denied = NfsGatewayNode::start(
-        gw_cfg(agent.address(), 20, Some(20), "10.250.0.0/16", false),
+        gw_cfg(
+            agent.address(),
+            &mtls.client_tls_dir,
+            20,
+            Some(20),
+            "10.250.0.0/16",
+            false,
+        ),
         None,
     )?;
     let mut blk = TcpStream::connect(denied.nfs_addr())?;
@@ -517,7 +578,14 @@ fn nfs_gateway_serves_proj_exports_with_chunk_range_cow_rbac_and_quarantine() ->
         .with_files(FilesServices::new().with_default(mem_files(30)))
         .with_table(mount_tables(&mem_tables))
         .with_catalog(CatalogServices::new(Arc::new(MemCatalog(vec![]))));
-    let agent = start_multiplex(ServerConfig::loopback(0, AGENT_TOKEN), svcs)?;
+    let mtls = test_mtls()?;
+    let agent = start_multiplex_tls(
+        ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+        svcs,
+        &mtls.srv_cert,
+        &mtls.srv_key,
+        &mtls.ca,
+    )?;
 
     let proj = Arc::new(MemProjectionPort::default());
     let c0: Vec<u8> = (0..4096).map(|i| (i % 251) as u8).collect();
@@ -567,7 +635,14 @@ fn nfs_gateway_serves_proj_exports_with_chunk_range_cow_rbac_and_quarantine() ->
 
     let ctx = ProjectionMountContext::new(proj.clone(), "alice", vec![]);
     let gw = NfsGatewayNode::start_with_projections(
-        gw_cfg(agent.address(), 30, None, "127.0.0.1/32", false),
+        gw_cfg(
+            agent.address(),
+            &mtls.client_tls_dir,
+            30,
+            None,
+            "127.0.0.1/32",
+            false,
+        ),
         None,
         Some(ctx),
     )?;
@@ -750,9 +825,23 @@ fn nfs_gateway_enforces_quarantine_on_standard_shares_and_root_export() -> Resul
         )
         .with_table(mount_tables(&mem_tables))
         .with_catalog(CatalogServices::new(Arc::new(MemCatalog(vec![team_share]))));
-    let agent = start_multiplex(ServerConfig::loopback(0, AGENT_TOKEN), svcs)?;
+    let mtls = test_mtls()?;
+    let agent = start_multiplex_tls(
+        ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+        svcs,
+        &mtls.srv_cert,
+        &mtls.srv_key,
+        &mtls.ca,
+    )?;
     let gw = NfsGatewayNode::start(
-        gw_cfg(agent.address(), 40, Some(40), "127.0.0.0/8", false),
+        gw_cfg(
+            agent.address(),
+            &mtls.client_tls_dir,
+            40,
+            Some(40),
+            "127.0.0.0/8",
+            false,
+        ),
         None,
     )?;
 
