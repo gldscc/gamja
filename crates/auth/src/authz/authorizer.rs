@@ -362,7 +362,12 @@ impl Authorizer {
         let authz_epoch = self.store.epoch()?;
         let bucket = extract_s3_bucket_from_resource(req.resource).map(str::to_owned);
         let principal_or_role_id = cache_identity_key(principal);
-        let sess_digest = session_digest(req.inline_policy_json, req.session_policy_json);
+        let sess_digest = session_digest(
+            req.inline_policy_json,
+            req.session_policy_json,
+            req.resource_policy_json,
+            req.resource_policy_namespace,
+        );
         let cache_key = EffectiveCacheKey {
             principal_or_role_id,
             authz_epoch,
@@ -495,6 +500,18 @@ impl Authorizer {
                 policy: self
                     .cache
                     .compile_cached(&res_pol.policy_json, PolicyKind::Resource)?,
+            });
+        } else if let Some(res_json) = req.resource_policy_json {
+            let res_ns = req.resource_policy_namespace.unwrap_or("root").to_owned();
+            self.store
+                .load_ns_boundary_cached(&res_ns, &mut ns_boundaries)?;
+            let doc_id = format!("resource:{}", req.resource);
+            doc_ids.push(doc_id.clone());
+            input.resource_policy = Some(AuthzDoc {
+                doc_id,
+                authoring_namespace: res_ns,
+                kind: PolicyKind::Resource,
+                policy: self.cache.compile_cached(res_json, PolicyKind::Resource)?,
             });
         }
 

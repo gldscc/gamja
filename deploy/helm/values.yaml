@@ -32,6 +32,10 @@ images:
     repository: ghcr.io/gldscc/gamja-gw-table
     tag: "0.2.0"
     pullPolicy: IfNotPresent
+  gwSqs:
+    repository: ghcr.io/gldscc/gamja-gw-sqs
+    tag: "0.2.0"
+    pullPolicy: IfNotPresent
   cli:
     repository: ghcr.io/gldscc/gamja-cli
     tag: "0.2.0"
@@ -65,6 +69,7 @@ connection:
     gwRegistry: ""
     gwWebdav: ""
     gwTable: ""
+    gwSqs: ""
   # Required in `mode: direct`: existing Secret holding static ca.crt, tls.crt, tls.key.
   directTlsSecret: ""
 
@@ -443,6 +448,43 @@ table:
     targetMemoryUtilizationPercentage: null
     behavior: {}
 
+# Opt-in AWS SQS Dual-Wire Queue Gateway (`gamja-gw-sqs`, :8085 HTTP + :9090 probes/metrics)
+sqs:
+  enabled: false
+  replicaCount: 1
+  port: 8085
+  metricsPort: 9090
+  region: us-east-1
+  maxConnections: 64
+  maxActiveRequests: 64
+  maxBlockingWorkers: 32
+  maxBodyBytes: 20971520
+  requestTimeoutSeconds: 30
+  drainTimeoutSeconds: 30
+  resources:
+    requests:
+      cpu: 50m
+      memory: 48Mi
+      ephemeral-storage: 256Mi
+    limits:
+      cpu: "2"
+      memory: 192Mi
+      ephemeral-storage: 2Gi
+  affinity: {}
+  topologySpreadConstraints: []
+  podDisruptionBudget:
+    enabled: false
+    minAvailable: null
+    maxUnavailable: null
+    unhealthyPodEvictionPolicy: ""
+  autoscaling:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 8
+    targetCPUUtilizationPercentage: 75
+    targetMemoryUtilizationPercentage: null
+    behavior: {}
+
 # Existing Secret references only (never renders Secret manifests or plaintext values).
 secrets:
   environment: [] # [{name: GAMJA_OIDC_CLIENT_SECRET, secretName: gamja-oidc, key: client-secret}]
@@ -495,6 +537,7 @@ ingress:
   registryHost: registry.example.invalid
   webdavHost: "" # Optional separate host for WebDAV; defaults to consoleHost `/dav` when empty.
   tableHost: "" # Optional separate host for Table & Vector API.
+  sqsHost: "" # Optional separate host for SQS HTTP gateway.
   tlsSecretName: ""
 
 # One-off explicit storage initialization Job (keep enabled=false in normal releases; no Helm hooks).

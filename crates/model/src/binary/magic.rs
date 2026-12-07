@@ -227,6 +227,12 @@ define_magics! {
     /// Transport table split wire payload header (`crates/transport/src/wire/table.rs`).
     TransportTableSplitWire => b"GJTBS1",
 
+    // --- SQS message queue engine & RPC wire (crates/contracts, crates/sqs) ---
+    /// SQS internal `:7000` RPC binary wire framing header (`crates/contracts/src/sqs/codec.rs`).
+    SqsWire => b"GJSQ01",
+    /// SQS cell WAL/overlay message record header (`crates/sqs/src/cell/codec.rs`).
+    SqsCellRecord => b"GJSQC1",
+
     // --- MSA binaries (apps/controller, apps/csi) ---
     /// Controller catchup log frame header (`apps/controller/src/store/catchup.rs`).
     ControllerCatchupFrame => b"GJCC0001",

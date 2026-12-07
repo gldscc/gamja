@@ -1,0 +1,392 @@
+//! Core `SqsEngine` holding catalog, sharded queue cell runtimes, background timing-wheel driver,
+//! and DLQ automatic redrive + `StartMessageMoveTask` orchestration.
+
+pub mod dlq;
+pub mod ops;
+
+use crate::{
+    catalog::{QueueRecord, SqsCatalog},
+    cell::{QueueRuntime, store::CellDurableStore, wheel::TimingWheel},
+};
+use contracts::{
+    slab::SlabPort,
+    sqs::{
+        DEFAULT_MAX_MESSAGE_SIZE, EXTENDED_MAX_MESSAGE_SIZE, ReceiveMessageReq, SendMessageReq,
+        SqsError, SqsMessage, SqsResult, parse_queue_arn,
+    },
+    table::{PlatformTableEnsurePort, TablePort},
+};
+use model::time::now_ms;
+use parking_lot::Mutex;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, atomic::AtomicBool},
+    time::Duration,
+};
+use tokio::{
+    sync::{Notify, watch},
+    task::JoinHandle,
+};
+use volume::Store;
+
+/// Runtime configuration for [`SqsEngine`].
+#[derive(Clone, Debug)]
+pub struct SqsConfig {
+    pub region: String,
+    pub endpoint_base: String,
+    pub max_message_size_cap: usize,
+    pub purge_cooldown_secs: u64,
+}
+
+impl Default for SqsConfig {
+    fn default() -> Self {
+        Self {
+            region: "us-east-1".to_owned(),
+            endpoint_base: "https://sqs.us-east-1.gamja.local".to_owned(),
+            max_message_size_cap: EXTENDED_MAX_MESSAGE_SIZE,
+            purge_cooldown_secs: 60,
+        }
+    }
+}
+
+/// Complete Gamja SQS storage-side engine.
+pub struct SqsEngine {
+    pub(crate) config: SqsConfig,
+    pub(crate) catalog: Arc<SqsCatalog>,
+    pub(crate) durable: CellDurableStore,
+    pub(crate) wheel: Arc<Mutex<TimingWheel>>,
+    pub(crate) wheel_wake: Arc<Notify>,
+    pub(crate) runtimes: Mutex<HashMap<String, Arc<QueueRuntime>>>,
+    pub(crate) active_move_cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    pub(crate) self_weak: Mutex<std::sync::Weak<Self>>,
+    pub(crate) stop_tx: watch::Sender<bool>,
+    timer_task: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl SqsEngine {
+    /// Construct a new [`SqsEngine`] backed by `volume::Store`, mandatory `Arc<dyn SlabPort>`,
+    /// and `_gamja.sqs.*` over `Arc<dyn TablePort>` + `Arc<dyn PlatformTableEnsurePort>`.
+    pub fn open(
+        store: Arc<Store>,
+        slab: Arc<dyn SlabPort>,
+        table: Arc<dyn TablePort>,
+        ensure: Arc<dyn PlatformTableEnsurePort>,
+        config: SqsConfig,
+    ) -> Arc<Self> {
+        let catalog = Arc::new(SqsCatalog::new(
+            table,
+            ensure,
+            config.region.clone(),
+            config.endpoint_base.clone(),
+        ));
+        let durable = CellDurableStore::new(store, slab);
+        let wheel = Arc::new(Mutex::new(TimingWheel::new(now_ms())));
+        let wheel_wake = Arc::new(Notify::new());
+        let (stop_tx, stop_rx) = watch::channel(false);
+
+        let engine = Arc::new(Self {
+            config,
+            catalog,
+            durable,
+            wheel,
+            wheel_wake,
+            runtimes: Mutex::new(HashMap::new()),
+            active_move_cancels: Mutex::new(HashMap::new()),
+            self_weak: Mutex::new(std::sync::Weak::new()),
+            stop_tx,
+            timer_task: Mutex::new(None),
+        });
+
+        *engine.self_weak.lock() = Arc::downgrade(&engine);
+
+        // Start reactive timing-wheel driver if inside a Tokio runtime.
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let weak = Arc::downgrade(&engine);
+            let task = handle.spawn(run_wheel_driver(weak, stop_rx));
+            *engine.timer_task.lock() = Some(task);
+        }
+        engine
+    }
+
+    /// Gracefully stop the background timing-wheel driver and any move tasks.
+    pub async fn shutdown(&self) {
+        let _ = self.stop_tx.send(true);
+        self.wheel_wake.notify_waiters();
+        let handle = self.timer_task.lock().take();
+        if let Some(h) = handle {
+            let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
+        }
+    }
+
+    pub(crate) fn get_or_open_runtime(&self, queue: &QueueRecord) -> SqsResult<Arc<QueueRuntime>> {
+        {
+            let guard = self.runtimes.lock();
+            if let Some(rt) = guard.get(&queue.pk) {
+                return Ok(Arc::clone(rt));
+            }
+        }
+        let rt = Arc::new(QueueRuntime::open(
+            queue,
+            self.durable.clone(),
+            Arc::clone(&self.wheel),
+            Arc::clone(&self.wheel_wake),
+        )?);
+        let mut guard = self.runtimes.lock();
+        let entry = guard
+            .entry(queue.pk.clone())
+            .or_insert_with(|| Arc::clone(&rt));
+        Ok(Arc::clone(entry))
+    }
+
+    pub(crate) fn resolve_queue(
+        &self,
+        queue_url: &str,
+    ) -> SqsResult<(QueueRecord, Arc<QueueRuntime>)> {
+        let queue = self.catalog.get_queue_by_url(queue_url, "root")?;
+        let rt = self.get_or_open_runtime(&queue)?;
+        Ok((queue, rt))
+    }
+
+    pub(crate) fn resolve_queue_by_arn(
+        &self,
+        arn: &str,
+    ) -> SqsResult<(QueueRecord, Arc<QueueRuntime>)> {
+        let queue = self.catalog.get_queue_by_arn(arn)?;
+        let rt = self.get_or_open_runtime(&queue)?;
+        Ok((queue, rt))
+    }
+
+    pub(crate) fn drive_wheel_once(&self) {
+        let due = self.wheel.lock().advance(now_ms());
+        if due.is_empty() {
+            return;
+        }
+        let mut touched_queues: HashSet<String> = HashSet::new();
+        for entry in due {
+            let Ok(queue) = self.catalog.get_queue_by_pk(&entry.queue_pk) else {
+                continue;
+            };
+            let Ok(rt) = self.get_or_open_runtime(&queue) else {
+                continue;
+            };
+            if let Ok(Some(dlq_cand)) = rt.handle_timer_event(&queue, &entry)
+                && let Some(rp) = queue.parsed_redrive_policy()
+            {
+                let _ = self.redrive_to_dlq(&queue, &rt, &rp.dead_letter_target_arn, dlq_cand);
+            }
+            touched_queues.insert(entry.queue_pk);
+        }
+        let _ = touched_queues;
+    }
+
+    fn redrive_to_dlq(
+        &self,
+        source: &QueueRecord,
+        source_rt: &QueueRuntime,
+        dlq_arn: &str,
+        cand: crate::cell::ExpiredDlqCandidate,
+    ) -> SqsResult<()> {
+        let (dlq, dlq_rt) = self.resolve_queue_by_arn(dlq_arn)?;
+        if !dlq.allows_redrive_from(&source.queue_arn) {
+            return Err(SqsError::access_denied(
+                "DLQ RedriveAllowPolicy denies source",
+            ));
+        }
+        let body = source_rt.load_payload(&cand.record.payload)?;
+        let mut sys_attrs = cand.record.message_system_attributes.clone();
+        sys_attrs.insert(
+            "DeadLetterSourceArn".to_owned(),
+            contracts::sqs::SqsMessageAttributeValue {
+                data_type: "String".to_owned(),
+                string_value: Some(source.queue_arn.clone()),
+                ..Default::default()
+            },
+        );
+        let send_req = SendMessageReq {
+            queue_url: dlq.queue_url.clone(),
+            message_body: body,
+            delay_seconds: Some(0),
+            message_attributes: cand.record.message_attributes.clone(),
+            message_system_attributes: sys_attrs,
+            message_deduplication_id: cand.record.dedup_id.clone(),
+            message_group_id: cand.record.group_id.clone(),
+        };
+        dlq_rt.send_message(&dlq, &send_req)?;
+        source_rt.remove_after_dlq_move(cand.cell, cand.seq, &cand.record.payload)?;
+        Ok(())
+    }
+
+    pub(crate) async fn receive_with_long_poll(
+        &self,
+        req: &ReceiveMessageReq,
+    ) -> SqsResult<Vec<SqsMessage>> {
+        self.drive_wheel_once();
+        let (queue, rt) = self.resolve_queue(&req.queue_url)?;
+        let wait_secs = req
+            .wait_time_seconds
+            .unwrap_or(queue.receive_wait_time_seconds);
+        if wait_secs > contracts::sqs::MAX_WAIT_TIME_SECS {
+            return Err(SqsError::invalid_param("WaitTimeSeconds must be 0..=20"));
+        }
+
+        let msgs = rt.try_receive(&queue, req)?;
+        if !msgs.is_empty() || wait_secs == 0 {
+            return Ok(msgs);
+        }
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(u64::from(wait_secs));
+        loop {
+            let notified = rt.waiters.notified();
+            // Re-check after registering `notified` so no wakeup is ever missed.
+            self.drive_wheel_once();
+            let msgs = rt.try_receive(&queue, req)?;
+            if !msgs.is_empty() {
+                return Ok(msgs);
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Ok(Vec::new());
+            }
+            tokio::select! {
+                _ = notified => {}
+                _ = tokio::time::sleep_until(deadline) => {
+                    self.drive_wheel_once();
+                    return rt.try_receive(&queue, req);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn validate_redrive_target(
+        &self,
+        attrs: &std::collections::BTreeMap<String, String>,
+    ) -> SqsResult<()> {
+        if let Some(rp_json) = attrs.get("RedrivePolicy")
+            && !rp_json.trim().is_empty()
+        {
+            let rp: crate::catalog::RedrivePolicy = serde_json::from_str(rp_json)
+                .map_err(|_| SqsError::invalid_attr_val("Invalid RedrivePolicy JSON"))?;
+            let _ = parse_queue_arn(&rp.dead_letter_target_arn)?;
+            let dlq = self.catalog.get_queue_by_arn(&rp.dead_letter_target_arn)?;
+            let _ = dlq;
+        }
+        if let Some(max_sz) = attrs.get("MaximumMessageSize")
+            && let Ok(n) = max_sz.parse::<usize>()
+            && n > self
+                .config
+                .max_message_size_cap
+                .max(DEFAULT_MAX_MESSAGE_SIZE)
+        {
+            return Err(SqsError::invalid_attr_val(
+                "MaximumMessageSize exceeds configured extended limit",
+            ));
+        }
+        let _ = EXTENDED_MAX_MESSAGE_SIZE;
+        Ok(())
+    }
+
+    pub(crate) fn queue_attributes_map(
+        &self,
+        queue: &QueueRecord,
+        rt: &QueueRuntime,
+        wanted: &[String],
+    ) -> std::collections::BTreeMap<String, String> {
+        let (ready, inflight, delayed) = rt.approximate_counts();
+        let mut all = std::collections::BTreeMap::new();
+        all.insert("QueueArn".into(), queue.queue_arn.clone());
+        all.insert("ApproximateNumberOfMessages".into(), ready.to_string());
+        all.insert(
+            "ApproximateNumberOfMessagesNotVisible".into(),
+            inflight.to_string(),
+        );
+        all.insert(
+            "ApproximateNumberOfMessagesDelayed".into(),
+            delayed.to_string(),
+        );
+        all.insert("CreatedTimestamp".into(), queue.created_ts.to_string());
+        all.insert(
+            "LastModifiedTimestamp".into(),
+            queue.last_modified_ts.to_string(),
+        );
+        all.insert(
+            "VisibilityTimeout".into(),
+            queue.visibility_timeout.to_string(),
+        );
+        all.insert(
+            "MaximumMessageSize".into(),
+            queue.max_message_size.to_string(),
+        );
+        all.insert(
+            "MessageRetentionPeriod".into(),
+            queue.message_retention_period.to_string(),
+        );
+        all.insert("DelaySeconds".into(), queue.delay_seconds.to_string());
+        all.insert(
+            "ReceiveMessageWaitTimeSeconds".into(),
+            queue.receive_wait_time_seconds.to_string(),
+        );
+        all.insert("SqsManagedSseEnabled".into(), "true".into());
+        if let Some(ref p) = queue.policy {
+            all.insert("Policy".into(), p.clone());
+        }
+        if let Some(ref rp) = queue.redrive_policy {
+            all.insert("RedrivePolicy".into(), rp.clone());
+        }
+        if let Some(ref rap) = queue.redrive_allow_policy {
+            all.insert("RedriveAllowPolicy".into(), rap.clone());
+        }
+        if queue.fifo {
+            all.insert("FifoQueue".into(), "true".into());
+            all.insert(
+                "ContentBasedDeduplication".into(),
+                queue.content_based_dedup.to_string(),
+            );
+            all.insert("DeduplicationScope".into(), queue.dedup_scope.clone());
+            all.insert(
+                "FifoThroughputLimit".into(),
+                queue.fifo_throughput_limit.clone(),
+            );
+        }
+        if wanted.is_empty() || wanted.iter().any(|w| w == "All") {
+            return all;
+        }
+        all.retain(|k, _| wanted.iter().any(|w| w == k));
+        all
+    }
+}
+
+impl Drop for SqsEngine {
+    fn drop(&mut self) {
+        let _ = self.stop_tx.send(true);
+        self.wheel_wake.notify_waiters();
+    }
+}
+
+async fn run_wheel_driver(weak: std::sync::Weak<SqsEngine>, mut stop_rx: watch::Receiver<bool>) {
+    loop {
+        let Some(engine) = weak.upgrade() else {
+            return;
+        };
+        engine.drive_wheel_once();
+        let next_ms = engine.wheel.lock().next_deadline_ms();
+        let wake = Arc::clone(&engine.wheel_wake);
+        drop(engine);
+
+        let now = now_ms();
+        let sleep_dur = match next_ms {
+            Some(dl) if dl > now => Duration::from_millis((dl - now).min(5_000)),
+            Some(_) => Duration::from_millis(5),
+            None => Duration::from_secs(60),
+        };
+        tokio::select! {
+            biased;
+            _ = stop_rx.changed() => {
+                if *stop_rx.borrow() {
+                    return;
+                }
+            }
+            _ = wake.notified() => {}
+            _ = tokio::time::sleep(sleep_dur) => {}
+        }
+    }
+}

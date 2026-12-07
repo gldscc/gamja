@@ -41,6 +41,7 @@ MSA Short Aliases (<component> -> Cargo package; any workspace crate name also w
   gw-registry  -> gamja-gw-registry  (OCI registry gateway)
   gw-webdav    -> gamja-gw-webdav    (WebDAV gateway)
   gw-table     -> gamja-gw-table     (DynamoDB-compatible Table & Vector gateway)
+  gw-sqs       -> gamja-gw-sqs       (AWS SQS dual-wire queue gateway)
   csi          -> gamja-csi          (Block CSI controller & node)
   cli          -> gamja              (slim operator CLI & MSA E2E)
 
@@ -73,6 +74,7 @@ resolve_pkg() {
     gw-registry) echo "gamja-gw-registry" ;;
     gw-webdav)   echo "gamja-gw-webdav" ;;
     gw-table)    echo "gamja-gw-table" ;;
+    gw-sqs)      echo "gamja-gw-sqs" ;;
     csi)         echo "gamja-csi" ;;
     cli)         echo "gamja" ;;
     *)           echo "$1" ;;

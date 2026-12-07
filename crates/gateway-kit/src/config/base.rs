@@ -120,6 +120,19 @@ impl BaseSpec {
             "NFS bind and metrics_bind cannot share a port",
         ],
     );
+
+    pub const SQS: Self = Self::standard(
+        "gamja-gw-sqs",
+        env::SQS_BIND,
+        [
+            "invalid GAMJA_SQS_BIND",
+            "gamja-gw-sqs config exceeds 128 KiB",
+            "gamja-gw-sqs config must be UTF-8",
+            "invalid gamja-gw-sqs TOML config",
+            "invalid gamja-gw-sqs resource limits",
+            "SQS bind and metrics_bind cannot share a port",
+        ],
+    );
 }
 
 /// Deserialization helper for gateways composing [`BaseConfig`] with a service-specific

@@ -30,6 +30,7 @@ MSA_BIN_PACKAGES = (
     "gamja-gw-registry",
     "gamja-gw-webdav",
     "gamja-gw-table",
+    "gamja-gw-sqs",
     "gamja-csi",
     "gamja",
 )

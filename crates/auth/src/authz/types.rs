@@ -332,6 +332,8 @@ pub struct AuthzRequest<'a> {
     pub leading_keys: &'a [String],
     pub inline_policy_json: Option<&'a str>,
     pub session_policy_json: Option<&'a str>,
+    pub resource_policy_json: Option<&'a str>,
+    pub resource_policy_namespace: Option<&'a str>,
     pub allow_console_admin: Option<bool>,
     pub tag_loader: Option<LazyTagLoader<'a>>,
 }
@@ -354,6 +356,8 @@ impl<'a> AuthzRequest<'a> {
             leading_keys: &[],
             inline_policy_json: None,
             session_policy_json: None,
+            resource_policy_json: None,
+            resource_policy_namespace: None,
             allow_console_admin: None,
             tag_loader: None,
         }

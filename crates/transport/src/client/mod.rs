@@ -8,6 +8,7 @@ mod objects;
 mod pool;
 mod pool_wrappers;
 pub(crate) mod slab;
+pub mod sqs;
 mod state;
 mod table;
 mod table_pooled;
@@ -24,6 +25,7 @@ pub use pool::{
     PooledCatalogClient, PooledFilesClient, PooledObjectClient, PooledStateClient,
 };
 pub use slab::{SlabAppendItem, SlabClient};
+pub use sqs::SqsRpcClient;
 pub use state::StateClient;
 pub use table::TableClient;
 pub use table_pooled::{DirectoryFetcher, PooledTableClient};
@@ -371,6 +373,36 @@ impl Connection {
         if bytes.len() > limit {
             return Err(Error::Corruption("RPC reply exceeds limit".into()));
         }
+        if !success_status {
+            let _ = Decoder::response(&bytes)?;
+            return Err(Error::Corruption(
+                "non-success HTTP status carried a successful RPC result".into(),
+            ));
+        }
+        Ok(bytes)
+    }
+
+    pub(crate) async fn raw_binary_async(
+        &self,
+        path: &str,
+        body: Vec<u8>,
+        limit: usize,
+    ) -> Result<Vec<u8>> {
+        let headers = self.build_headers()?;
+        let response = self
+            .rpc
+            .send_bytes_async(
+                path,
+                &headers,
+                bytes::Bytes::from(body),
+                self.request_timeout,
+            )
+            .await?;
+        if response.status == 401 || response.status == 403 {
+            return Err(Error::Unauthorized);
+        }
+        let success_status = response.is_success();
+        let bytes = response.into_reader().read_all_limited(limit).await?;
         if !success_status {
             let _ = Decoder::response(&bytes)?;
             return Err(Error::Corruption(

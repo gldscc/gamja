@@ -73,6 +73,21 @@ where
     }
 }
 
+/// Spawn an async RPC future onto the dedicated `RPC_RUNTIME` and await it without blocking caller threads.
+pub(crate) async fn spawn_on_rpc<F, T>(fut: F) -> Result<T>
+where
+    F: Future<Output = Result<T>> + Send + 'static,
+    T: Send + 'static,
+{
+    let rt = rpc_runtime()?;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    rt.spawn(async move {
+        let _ = tx.send(fut.await);
+    });
+    rx.await
+        .map_err(|_| Error::OutcomeUnknown("GJRPC01 runtime task dropped".into()))?
+}
+
 pub(crate) enum RpcRequestBody<'a> {
     Bytes(&'a [u8]),
     #[cfg(test)]
@@ -130,6 +145,40 @@ impl RpcResponseBody {
             current: Bytes::new(),
             pos: 0,
             ended: false,
+        }
+    }
+
+    pub(crate) async fn read_all_limited(self, limit: usize) -> Result<Vec<u8>> {
+        match self {
+            Self::Buffered { bytes, pos } => {
+                let slice = bytes.get(pos..).unwrap_or(&[]);
+                if slice.len() > limit {
+                    return Err(Error::Corruption("RPC reply exceeds limit".into()));
+                }
+                Ok(slice.to_vec())
+            }
+            Self::Stream {
+                rx: Some(mut rx),
+                current,
+                pos,
+                ..
+            } => {
+                let mut out = Vec::new();
+                let head = current.get(pos..).unwrap_or(&[]);
+                if head.len() > limit {
+                    return Err(Error::Corruption("RPC reply exceeds limit".into()));
+                }
+                out.extend_from_slice(head);
+                while let Some(chunk_res) = rx.recv().await {
+                    let chunk = chunk_res?;
+                    if out.len().saturating_add(chunk.len()) > limit {
+                        return Err(Error::Corruption("RPC reply exceeds limit".into()));
+                    }
+                    out.extend_from_slice(&chunk);
+                }
+                Ok(out)
+            }
+            Self::Stream { rx: None, .. } => Ok(Vec::new()),
         }
     }
 }

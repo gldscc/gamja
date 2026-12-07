@@ -6,6 +6,7 @@
   (dict "name" "autopilot" "enabled" .Values.autopilot.enabled "pdb" .Values.autopilot.podDisruptionBudget)
   (dict "name" "gw-s3" "enabled" .Values.s3.enabled "pdb" .Values.s3.podDisruptionBudget)
   (dict "name" "gw-table" "enabled" .Values.table.enabled "pdb" .Values.table.podDisruptionBudget)
+  (dict "name" "gw-sqs" "enabled" .Values.sqs.enabled "pdb" .Values.sqs.podDisruptionBudget)
   (dict "name" "gw-nfs" "enabled" .Values.nfs.enabled "pdb" .Values.nfs.podDisruptionBudget)
   (dict "name" "gw-registry" "enabled" .Values.registry.enabled "pdb" .Values.registry.podDisruptionBudget)
   (dict "name" "gw-webdav" "enabled" .Values.webdav.enabled "pdb" .Values.webdav.podDisruptionBudget)

@@ -1,0 +1,446 @@
+//! ReceiveMessage, DeleteMessage, and ChangeMessageVisibility operations over sharded queue cells.
+
+use super::{
+    CellShard, MsgState, NUM_CELLS, QueueRuntime, codec::StoredMessageRecord,
+    enqueue_ready_in_shard, wheel::TimerKind,
+};
+use crate::catalog::QueueRecord;
+use contracts::sqs::{
+    ReceiveMessageReq, SqsError, SqsErrorCode, SqsMessage, SqsMessageAttributeValue, SqsResult,
+};
+use model::time::now_ms;
+use std::{
+    collections::{BTreeMap, HashSet},
+    sync::atomic::Ordering,
+};
+
+impl QueueRuntime {
+    /// Pop up to `max_messages` ready messages immediately across sharded cells.
+    pub fn try_receive(
+        &self,
+        queue: &QueueRecord,
+        req: &ReceiveMessageReq,
+    ) -> SqsResult<Vec<SqsMessage>> {
+        let max = req.max_number_of_messages.unwrap_or(1).clamp(1, 10) as usize;
+        let vis_timeout = req.visibility_timeout.unwrap_or(queue.visibility_timeout);
+        if vis_timeout > contracts::sqs::MAX_VISIBILITY_TIMEOUT_SECS {
+            return Err(SqsError::invalid_param(
+                "VisibilityTimeout must be 0..=43200",
+            ));
+        }
+
+        let now = now_ms();
+        let vis_deadline = now.saturating_add(u64::from(vis_timeout) * 1000);
+        let start_cell = self.rr_cell.fetch_add(1, Ordering::Relaxed) % NUM_CELLS;
+        let mut out = Vec::with_capacity(max);
+
+        for offset in 0..NUM_CELLS {
+            if out.len() >= max {
+                break;
+            }
+            let cell_idx = (start_cell + offset) % NUM_CELLS;
+            let popped: Vec<(u64, u64, Option<String>)> = {
+                let mut shard = self.cells[cell_idx].lock();
+                let items = pop_from_shard(&mut shard, queue.fifo, max - out.len());
+                if !items.is_empty() {
+                    self.ready_count.fetch_sub(items.len(), Ordering::Relaxed);
+                    self.inflight_count
+                        .fetch_add(items.len(), Ordering::Relaxed);
+                }
+                items
+            };
+            for (seq, mut receipt_gen, group_id) in popped {
+                let Some(mut stored) =
+                    self.durable
+                        .get_message(&self.qhash, cell_idx as u16, seq)?
+                else {
+                    self.inflight_count.fetch_sub(1, Ordering::Relaxed);
+                    continue;
+                };
+                stored.receive_count = stored.receive_count.saturating_add(1);
+                if stored.first_receive_ts_ms.is_none() {
+                    stored.first_receive_ts_ms = Some(now);
+                }
+                stored.visible_at_ms = vis_deadline;
+                self.durable.update_message(&self.qhash, &stored)?;
+
+                let body = self.durable.load_payload(&stored.payload)?;
+                let mut attrs = build_system_attributes(&stored, queue.fifo);
+                filter_requested_attrs(&mut attrs, req);
+                let mut msg_attrs = stored.message_attributes.clone();
+                filter_requested_msg_attrs(&mut msg_attrs, &req.message_attribute_names);
+
+                if vis_timeout == 0 {
+                    let mut shard = self.cells[cell_idx].lock();
+                    if let Some(idx) = shard.msgs.get_mut(&seq) {
+                        idx.receipt_gen = idx.receipt_gen.saturating_add(1);
+                        receipt_gen = idx.receipt_gen;
+                        idx.state = MsgState::Ready;
+                        if queue.fifo
+                            && let Some(ref g) = group_id
+                            && let Some(lane) = shard.fifo_groups.get_mut(g)
+                        {
+                            lane.inflight_count = lane.inflight_count.saturating_sub(1);
+                        }
+                    }
+                    enqueue_ready_in_shard(&mut shard, queue.fifo, seq, group_id.as_deref());
+                    self.inflight_count.fetch_sub(1, Ordering::Relaxed);
+                    self.ready_count.fetch_add(1, Ordering::Relaxed);
+                    self.waiters.notify_waiters();
+                } else {
+                    let mut w = self.wheel.lock();
+                    let tid = w.schedule(
+                        vis_deadline,
+                        self.pk.clone(),
+                        cell_idx as u16,
+                        seq,
+                        receipt_gen,
+                        TimerKind::VisibilityExpire,
+                    );
+                    drop(w);
+                    let mut shard = self.cells[cell_idx].lock();
+                    if let Some(idx) = shard.msgs.get_mut(&seq) {
+                        idx.visibility_timer_id = Some(tid);
+                    }
+                    self.wheel_wake.notify_one();
+                }
+
+                out.push(SqsMessage {
+                    message_id: stored.message_id,
+                    receipt_handle: encode_receipt_handle(
+                        &self.pk,
+                        cell_idx as u16,
+                        seq,
+                        receipt_gen,
+                    ),
+                    md5_of_body: stored.md5_of_body,
+                    body,
+                    attributes: attrs,
+                    md5_of_message_attributes: stored.md5_of_attributes,
+                    message_attributes: msg_attrs,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn delete_message(&self, queue: &QueueRecord, receipt_handle: &str) -> SqsResult<()> {
+        let (pk, cell, seq, receipt_gen) = decode_receipt_handle(receipt_handle)?;
+        if pk != self.pk {
+            return Err(SqsError::receipt_invalid(
+                "ReceiptHandle does not belong to this queue",
+            ));
+        }
+        let cell_idx = (cell as usize) % NUM_CELLS;
+        let removed_timer = {
+            let mut shard = self.cells[cell_idx].lock();
+            let Some(idx) = shard.msgs.get(&seq) else {
+                return Ok(());
+            };
+            if idx.receipt_gen != receipt_gen {
+                return Err(SqsError::receipt_invalid(
+                    "The input receipt handle is invalid.",
+                ));
+            }
+            let idx = shard
+                .msgs
+                .remove(&seq)
+                .ok_or_else(|| SqsError::receipt_invalid("Invalid receipt"))?;
+            match idx.state {
+                MsgState::Ready => {
+                    self.ready_count.fetch_sub(1, Ordering::Relaxed);
+                }
+                MsgState::Inflight => {
+                    self.inflight_count.fetch_sub(1, Ordering::Relaxed);
+                    if queue.fifo
+                        && let Some(ref g) = idx.group_id
+                        && let Some(lane) = shard.fifo_groups.get_mut(g)
+                    {
+                        lane.inflight_count = lane.inflight_count.saturating_sub(1);
+                        if lane.inflight_count == 0 && !lane.ready.is_empty() {
+                            self.waiters.notify_waiters();
+                        }
+                    }
+                }
+                MsgState::Delayed => {
+                    self.delayed_count.fetch_sub(1, Ordering::Relaxed);
+                }
+            }
+            (idx.visibility_timer_id, idx.retention_timer_id)
+        };
+        {
+            let mut w = self.wheel.lock();
+            if let Some(tid) = removed_timer.0 {
+                w.cancel(tid);
+            }
+            if let Some(tid) = removed_timer.1 {
+                w.cancel(tid);
+            }
+        }
+        if let Some(stored) = self.durable.get_message(&self.qhash, cell, seq)? {
+            self.durable.delete_message(&self.qhash, cell, seq)?;
+            self.durable.release_payload(&stored.payload);
+        }
+        Ok(())
+    }
+
+    pub fn change_visibility(
+        &self,
+        queue: &QueueRecord,
+        receipt_handle: &str,
+        visibility_timeout: u32,
+    ) -> SqsResult<()> {
+        if visibility_timeout > contracts::sqs::MAX_VISIBILITY_TIMEOUT_SECS {
+            return Err(SqsError::invalid_param(
+                "VisibilityTimeout must be 0..=43200",
+            ));
+        }
+        let (pk, cell, seq, receipt_gen) = decode_receipt_handle(receipt_handle)?;
+        if pk != self.pk {
+            return Err(SqsError::receipt_invalid(
+                "ReceiptHandle does not belong to this queue",
+            ));
+        }
+        let cell_idx = (cell as usize) % NUM_CELLS;
+        let now = now_ms();
+        let new_deadline = now.saturating_add(u64::from(visibility_timeout) * 1000);
+
+        let old_timer = {
+            let shard = self.cells[cell_idx].lock();
+            let Some(idx) = shard.msgs.get(&seq) else {
+                return Err(SqsError::new(
+                    SqsErrorCode::MessageNotInflight,
+                    "Message does not exist or is not inflight",
+                ));
+            };
+            if idx.state != MsgState::Inflight || idx.receipt_gen != receipt_gen {
+                return Err(SqsError::new(
+                    SqsErrorCode::MessageNotInflight,
+                    "The message referred to is not in flight",
+                ));
+            }
+            idx.visibility_timer_id
+        };
+        if let Some(tid) = old_timer {
+            self.wheel.lock().cancel(tid);
+        }
+
+        if let Some(mut stored) = self.durable.get_message(&self.qhash, cell, seq)? {
+            stored.visible_at_ms = new_deadline;
+            self.durable.update_message(&self.qhash, &stored)?;
+        }
+
+        if visibility_timeout == 0 {
+            let mut shard = self.cells[cell_idx].lock();
+            if let Some(mut idx) = shard.msgs.get(&seq).cloned() {
+                idx.state = MsgState::Ready;
+                idx.visibility_timer_id = None;
+                idx.receipt_gen = idx.receipt_gen.saturating_add(1);
+                if queue.fifo
+                    && let Some(ref g) = idx.group_id
+                    && let Some(lane) = shard.fifo_groups.get_mut(g)
+                {
+                    lane.inflight_count = lane.inflight_count.saturating_sub(1);
+                }
+                let group_clone = idx.group_id.clone();
+                shard.msgs.insert(seq, idx);
+                enqueue_ready_in_shard(&mut shard, queue.fifo, seq, group_clone.as_deref());
+                self.inflight_count.fetch_sub(1, Ordering::Relaxed);
+                self.ready_count.fetch_add(1, Ordering::Relaxed);
+                self.waiters.notify_waiters();
+            }
+        } else {
+            let new_tid = self.wheel.lock().schedule(
+                new_deadline,
+                self.pk.clone(),
+                cell,
+                seq,
+                receipt_gen,
+                TimerKind::VisibilityExpire,
+            );
+            let mut shard = self.cells[cell_idx].lock();
+            if let Some(idx) = shard.msgs.get_mut(&seq) {
+                idx.visibility_timer_id = Some(new_tid);
+            }
+            self.wheel_wake.notify_one();
+        }
+        Ok(())
+    }
+}
+
+fn pop_from_shard(
+    shard: &mut CellShard,
+    fifo: bool,
+    max: usize,
+) -> Vec<(u64, u64, Option<String>)> {
+    let mut out = Vec::with_capacity(max);
+    if !fifo {
+        while out.len() < max {
+            let Some(seq) = shard.standard_ready.pop_front() else {
+                break;
+            };
+            if let Some(idx) = shard.msgs.get_mut(&seq)
+                && idx.state == MsgState::Ready
+            {
+                idx.state = MsgState::Inflight;
+                out.push((seq, idx.receipt_gen, idx.group_id.clone()));
+            }
+        }
+        return out;
+    }
+
+    // FIFO: round-robin across eligible (non-inflight) MessageGroupIds, allowing multiple messages
+    // from an eligible group within the same ReceiveMessage batch while blocking concurrent receivers.
+    let mut batch_groups: HashSet<String> = HashSet::new();
+    let mut idle_rotations = 0usize;
+    while out.len() < max {
+        let group_count = shard.fifo_group_order.len();
+        if group_count == 0 || idle_rotations >= group_count {
+            break;
+        }
+        let Some(g) = shard.fifo_group_order.pop_front() else {
+            break;
+        };
+        let mut popped_any = false;
+        let mut keep_group = true;
+        if let Some(lane) = shard.fifo_groups.get_mut(&g) {
+            let eligible = lane.inflight_count == 0 || batch_groups.contains(&g);
+            if eligible
+                && let Some(seq) = lane.ready.pop_front()
+                && let Some(idx) = shard.msgs.get_mut(&seq)
+                && idx.state == MsgState::Ready
+            {
+                idx.state = MsgState::Inflight;
+                lane.inflight_count += 1;
+                batch_groups.insert(g.clone());
+                out.push((seq, idx.receipt_gen, Some(g.clone())));
+                popped_any = true;
+            }
+            if lane.ready.is_empty() && lane.inflight_count == 0 {
+                keep_group = false;
+            }
+        } else {
+            keep_group = false;
+        }
+        if keep_group {
+            shard.fifo_group_order.push_back(g);
+        } else {
+            shard.fifo_groups.remove(&g);
+        }
+        if popped_any {
+            idle_rotations = 0;
+        } else {
+            idle_rotations += 1;
+        }
+    }
+    out
+}
+
+fn encode_receipt_handle(pk: &str, cell: u16, seq: u64, receipt_gen: u64) -> String {
+    format!(
+        "{}:{}:{}:{}",
+        model::hex::encode(pk.as_bytes()),
+        cell,
+        seq,
+        receipt_gen
+    )
+}
+
+fn decode_receipt_handle(handle: &str) -> SqsResult<(String, u16, u64, u64)> {
+    let mut parts = handle.split(':');
+    let (Some(pk_hex), Some(cell_s), Some(seq_s), Some(gen_s), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return Err(SqsError::receipt_invalid(
+            "The input receipt handle is invalid.",
+        ));
+    };
+    let pk_bytes = model::hex::decode_vec(pk_hex)
+        .map_err(|_| SqsError::receipt_invalid("The input receipt handle is invalid."))?;
+    let pk = String::from_utf8(pk_bytes)
+        .map_err(|_| SqsError::receipt_invalid("The input receipt handle is invalid."))?;
+    let cell = cell_s
+        .parse::<u16>()
+        .map_err(|_| SqsError::receipt_invalid("The input receipt handle is invalid."))?;
+    let seq = seq_s
+        .parse::<u64>()
+        .map_err(|_| SqsError::receipt_invalid("The input receipt handle is invalid."))?;
+    let receipt_gen = gen_s
+        .parse::<u64>()
+        .map_err(|_| SqsError::receipt_invalid("The input receipt handle is invalid."))?;
+    Ok((pk, cell, seq, receipt_gen))
+}
+
+fn build_system_attributes(msg: &StoredMessageRecord, fifo: bool) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    map.insert("SenderId".into(), "000000000000".into());
+    map.insert("SentTimestamp".into(), msg.sent_ts_ms.to_string());
+    map.insert(
+        "ApproximateReceiveCount".into(),
+        msg.receive_count.to_string(),
+    );
+    if let Some(first) = msg.first_receive_ts_ms {
+        map.insert("ApproximateFirstReceiveTimestamp".into(), first.to_string());
+    }
+    if fifo {
+        if let Some(ref g) = msg.group_id {
+            map.insert("MessageGroupId".into(), g.clone());
+        }
+        if let Some(ref d) = msg.dedup_id {
+            map.insert("MessageDeduplicationId".into(), d.clone());
+        }
+        if let Some(ref s) = msg.sequence_number {
+            map.insert("SequenceNumber".into(), s.clone());
+        }
+    }
+    for (k, v) in &msg.message_system_attributes {
+        if let Some(ref s) = v.string_value {
+            map.insert(k.clone(), s.clone());
+        }
+    }
+    map
+}
+
+fn filter_requested_attrs(attrs: &mut BTreeMap<String, String>, req: &ReceiveMessageReq) {
+    let mut wanted: Vec<&str> = req
+        .attribute_names
+        .iter()
+        .chain(req.message_system_attribute_names.iter())
+        .map(String::as_str)
+        .collect();
+    if wanted.is_empty() {
+        attrs.clear();
+        return;
+    }
+    if wanted.contains(&"All") {
+        return;
+    }
+    wanted.sort_unstable();
+    attrs.retain(|k, _| wanted.contains(&k.as_str()));
+}
+
+fn filter_requested_msg_attrs(
+    attrs: &mut BTreeMap<String, SqsMessageAttributeValue>,
+    wanted: &[String],
+) {
+    if wanted.is_empty() {
+        attrs.clear();
+        return;
+    }
+    if wanted.iter().any(|w| w == "All" || w == ".*") {
+        return;
+    }
+    attrs.retain(|k, _| {
+        wanted.iter().any(|pat| {
+            if let Some(prefix) = pat.strip_suffix(".*") {
+                k.starts_with(prefix)
+            } else {
+                k == pat
+            }
+        })
+    });
+}

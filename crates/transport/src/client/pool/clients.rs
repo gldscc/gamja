@@ -4,8 +4,8 @@ use super::{
 };
 use crate::{
     client::{
-        AgentClient, CatalogClient, FilesClient, ObjectClient, PooledTableClient, StateClient,
-        TableClient,
+        AgentClient, CatalogClient, FilesClient, ObjectClient, PooledTableClient, SqsRpcClient,
+        StateClient, TableClient,
     },
     control::ControllerClient,
     server::rbac,
@@ -73,6 +73,16 @@ impl AgentPool {
 
     pub fn platform_table_client_at(&self, address: SocketAddr) -> Result<TableClient> {
         Ok(self.table_client_at(address)?.with_platform())
+    }
+
+    pub fn sqs_client(&self) -> Result<SqsRpcClient> {
+        Ok(SqsRpcClient::from_connection(self.primary_connection()?))
+    }
+
+    pub fn sqs_client_at(&self, address: SocketAddr) -> Result<SqsRpcClient> {
+        Ok(SqsRpcClient::from_connection(
+            self.peer_connection(address)?,
+        ))
     }
 
     /// Build a live hot-swapping [`PooledObjectClient`] bound to this pool.

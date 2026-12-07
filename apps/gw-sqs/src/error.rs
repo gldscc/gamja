@@ -1,0 +1,105 @@
+//! Dual SQS wire error serialization (`application/x-amz-json-1.0` + Legacy Query XML).
+
+use bytes::Bytes;
+use contracts::sqs::{SqsError, SqsErrorCode};
+use http::{Response, StatusCode, header};
+use http_body_util::Full;
+use model::encoding::xml_escape;
+use serde_json::json;
+
+/// Content-Type for AWS SQS `awsJson1_0` protocol.
+pub const SQS_JSON_CONTENT_TYPE: &str = "application/x-amz-json-1.0";
+/// Content-Type for AWS SQS Legacy Query (`2012-11-05`) XML protocol.
+pub const SQS_XML_CONTENT_TYPE: &str = "text/xml; charset=utf-8";
+
+/// Negotiated wire protocol per HTTP request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SqsWireFormat {
+    Json10,
+    QueryXml,
+}
+
+impl SqsWireFormat {
+    pub const fn content_type(self) -> &'static str {
+        match self {
+            Self::Json10 => SQS_JSON_CONTENT_TYPE,
+            Self::QueryXml => SQS_XML_CONTENT_TYPE,
+        }
+    }
+}
+
+/// Convert [`SqsError`] into either an `awsJson1_0` error response (with `x-amzn-query-error`)
+/// or a `2012-11-05` XML `<ErrorResponse>`.
+pub fn to_http_error(err: &SqsError, fmt: SqsWireFormat, req_id: &str) -> Response<Full<Bytes>> {
+    let status = StatusCode::from_u16(err.code.http_status()).unwrap_or(StatusCode::BAD_REQUEST);
+    let aws_code = err.code.aws_code();
+    let fault = err.code.fault_type();
+
+    let body_bytes = match fmt {
+        SqsWireFormat::Json10 => serde_json::to_vec(&json!({
+            "__type": short_type_name(err.code),
+            "message": err.message,
+        }))
+        .unwrap_or_else(|_| b"{}".to_vec()),
+        SqsWireFormat::QueryXml => format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+<ErrorResponse xmlns=\"http://queue.amazonaws.com/doc/2012-11-05/\">\
+<Error>\
+<Type>{fault}</Type>\
+<Code>{}</Code>\
+<Message>{}</Message>\
+<Detail/>\
+</Error>\
+<RequestId>{}</RequestId>\
+</ErrorResponse>",
+            xml_escape(aws_code),
+            xml_escape(&err.message),
+            xml_escape(req_id),
+        )
+        .into_bytes(),
+    };
+
+    let mut resp = Response::new(Full::new(Bytes::from(body_bytes)));
+    *resp.status_mut() = status;
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static(fmt.content_type()),
+    );
+    if fmt == SqsWireFormat::Json10
+        && let Ok(v) = header::HeaderValue::from_str(&format!("{aws_code};{fault}"))
+    {
+        resp.headers_mut().insert("x-amzn-query-error", v);
+    }
+    if let Ok(v) = header::HeaderValue::from_str(req_id) {
+        resp.headers_mut().insert("x-amzn-requestid", v);
+    }
+    resp
+}
+
+const fn short_type_name(code: SqsErrorCode) -> &'static str {
+    match code {
+        SqsErrorCode::NonExistentQueue => "QueueDoesNotExist",
+        SqsErrorCode::QueueNameExists => "QueueNameExists",
+        SqsErrorCode::QueueDeletedRecently => "QueueDeletedRecently",
+        SqsErrorCode::PurgeQueueInProgress => "PurgeQueueInProgress",
+        SqsErrorCode::ReceiptHandleIsInvalid => "ReceiptHandleIsInvalid",
+        SqsErrorCode::MessageNotInflight => "MessageNotInflight",
+        SqsErrorCode::InvalidMessageContents => "InvalidMessageContents",
+        SqsErrorCode::InvalidAttributeName => "InvalidAttributeName",
+        SqsErrorCode::InvalidAttributeValue => "InvalidAttributeValue",
+        SqsErrorCode::InvalidParameterValue => "InvalidParameterValue",
+        SqsErrorCode::MissingParameter => "MissingParameter",
+        SqsErrorCode::InvalidBatchEntryId => "InvalidBatchEntryId",
+        SqsErrorCode::EmptyBatchRequest => "EmptyBatchRequest",
+        SqsErrorCode::TooManyEntriesInBatchRequest => "TooManyEntriesInBatchRequest",
+        SqsErrorCode::BatchEntryIdsNotDistinct => "BatchEntryIdsNotDistinct",
+        SqsErrorCode::BatchRequestTooLong => "BatchRequestTooLong",
+        SqsErrorCode::OverLimit => "OverLimit",
+        SqsErrorCode::UnsupportedOperation => "UnsupportedOperation",
+        SqsErrorCode::InvalidAction => "InvalidAction",
+        SqsErrorCode::InvalidIdFormat => "InvalidIdFormat",
+        SqsErrorCode::ResourceNotFoundException => "ResourceNotFoundException",
+        SqsErrorCode::AccessDenied => "AccessDeniedException",
+        SqsErrorCode::InternalError => "InternalError",
+    }
+}

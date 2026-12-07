@@ -332,6 +332,7 @@ security_max_staleness_secs = {{ int64 .Values.auth.authz.securityMaxStalenessSe
   (dict "name" "registry" "pdb" .Values.registry.podDisruptionBudget)
   (dict "name" "webdav" "pdb" .Values.webdav.podDisruptionBudget)
   (dict "name" "table" "pdb" .Values.table.podDisruptionBudget)
+  (dict "name" "sqs" "pdb" .Values.sqs.podDisruptionBudget)
 -}}
 {{- range $item := $pdbChecks -}}
   {{- if and $item.pdb (ne $item.pdb.minAvailable nil) (ne $item.pdb.maxUnavailable nil) -}}
@@ -345,6 +346,7 @@ security_max_staleness_secs = {{ int64 .Values.auth.authz.securityMaxStalenessSe
   (dict "name" "registry" "hpa" .Values.registry.autoscaling)
   (dict "name" "webdav" "hpa" .Values.webdav.autoscaling)
   (dict "name" "table" "hpa" .Values.table.autoscaling)
+  (dict "name" "sqs" "hpa" .Values.sqs.autoscaling)
 -}}
 {{- range $item := $hpaChecks -}}
   {{- if and $item.hpa $item.hpa.enabled -}}

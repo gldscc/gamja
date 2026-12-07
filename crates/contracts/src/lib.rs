@@ -63,6 +63,8 @@ pub mod shield;
 #[cfg(feature = "control")]
 pub use shield::types as security_shield;
 pub mod slab;
+#[cfg(feature = "sqs")]
+pub mod sqs;
 pub mod ssrf;
 pub mod state;
 #[cfg(feature = "table")]
