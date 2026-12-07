@@ -1,4 +1,4 @@
-//! PKI enrollment/renewal, join tokens, audit listing, and placement authority handlers
+//! PKI enrollment/renewal, join tokens, and audit listing handlers
 //! separated from `api.rs` to keep every module compact.
 
 use crate::{
@@ -18,7 +18,7 @@ use contracts::controller::{
 };
 use model::Error;
 use pki::{JoinToken, LEAF_CERT_TTL_SECS, LeafCertSpec, PeerPrincipal, now_secs};
-use transport::{ControllerHttpResponse, control::Owner, control::Placement};
+use transport::ControllerHttpResponse;
 
 fn enroll_reply_from_record(ca_root: &CaRootRecord, cert: &IssuedCertRecord) -> EnrollReply {
     EnrollReply {
@@ -360,83 +360,6 @@ pub(crate) fn handle_list_audit(state: &ApiState, req: AuditListRequest) -> Cont
             head_hash,
             has_more,
         }),
-        Err(err) => error_response(err),
-    }
-}
-
-pub(crate) fn handle_register_owner(
-    state: &ApiState,
-    peer: PeerPrincipal,
-    owner: Owner,
-    request_id: Option<String>,
-) -> ControllerHttpResponse {
-    run_guarded_op_dedup(
-        GuardedOpInput {
-            consensus: &state.consensus,
-            peer: &peer,
-            req: owner,
-            request_id,
-        },
-        |o| o.validate(),
-        |ctx, o| {
-            let audit = ctx.audit(
-                "owner_register",
-                o.address.to_string(),
-                format!("dataset={} epoch={}", o.dataset, o.epoch),
-            );
-            Ok(GuardedMutation::new(
-                ControllerCommand::RegisterOwner {
-                    owner: Box::new(o),
-                    audit: Box::new(audit),
-                },
-                serde_json::json!({ "ok": true }),
-            ))
-        },
-        |_, _| {},
-    )
-}
-
-pub(crate) fn handle_create_placement(
-    state: &ApiState,
-    peer: PeerPrincipal,
-    placement: Placement,
-    request_id: Option<String>,
-) -> ControllerHttpResponse {
-    run_guarded_op_dedup(
-        GuardedOpInput {
-            consensus: &state.consensus,
-            peer: &peer,
-            req: placement,
-            request_id,
-        },
-        |p| p.validate(),
-        |ctx, p| {
-            let audit = ctx.audit(
-                "placement_create",
-                format!("dataset={}/shard={}", p.owner.dataset, p.shard),
-                p.owner.address.to_string(),
-            );
-            Ok(GuardedMutation::new(
-                ControllerCommand::CreatePlacement {
-                    placement: Box::new(p),
-                    audit: Box::new(audit),
-                },
-                serde_json::json!({ "ok": true }),
-            ))
-        },
-        |_, _| {},
-    )
-}
-
-pub(crate) fn handle_authorize_placement(
-    state: &ApiState,
-    placement: Placement,
-) -> ControllerHttpResponse {
-    if let Err(err) = state.consensus.require_readable_quorum() {
-        return propose_error_response(err);
-    }
-    match state.consensus.store().authorize_placement(&placement) {
-        Ok(()) => ok_json(&serde_json::json!({ "authorized": true })),
         Err(err) => error_response(err),
     }
 }

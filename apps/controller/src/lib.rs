@@ -261,27 +261,9 @@ pub fn run(args: &[OsString]) -> Result<()> {
                 Client::load(Path::new(target))?.call(&Request::Probe)
             }
         }
-        [op, config, record, admin] if op == "register" || op == "place" => {
-            let client = Client::load(Path::new(config))?;
-            let admin = control::read_token(Path::new(admin))?;
-            let record = control::read_file(Path::new(record), 16 * 1024)?;
-            let invalid = |_| Error::InvalidArgument("invalid control topology record".into());
-            let request = if op == "register" {
-                Request::Register {
-                    owner: serde_json::from_slice(&record).map_err(invalid)?,
-                    admin,
-                }
-            } else {
-                Request::Place {
-                    placement: serde_json::from_slice(&record).map_err(invalid)?,
-                    admin,
-                }
-            };
-            client.call(&request)
-        }
         [op, sub, rest @ ..] if op == "join-token" => run_join_token_cli(sub, rest),
         _ => Err(Error::InvalidArgument(
-            "gamja-controller plan|plan-quorum|plan-stripe <inventory.json> | init <config.json> | check-config <config.json> | serve <config.json> | probe <http://127.0.0.1:9090/readyz|client.json> | register|place <client.json> <record.json> <admin-token-file> | join-token issue|list|revoke ...".into(),
+            "gamja-controller plan|plan-quorum|plan-stripe <inventory.json> | init <config.json> | check-config <config.json> | serve <config.json> | probe <http://127.0.0.1:9090/readyz|client.json> | join-token issue|list|revoke ...".into(),
         )),
     }
 }

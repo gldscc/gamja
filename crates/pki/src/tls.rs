@@ -52,6 +52,24 @@ pub fn server(
     Ok(tokio_rustls::TlsAcceptor::from(config))
 }
 
+/// Build a strict mTLS [`tokio_rustls::TlsAcceptor`] advertising `http/1.1` ALPN
+/// (mandatory client certificate verification against `client_ca`).
+pub fn server_http11_mtls(
+    certificate: &[u8],
+    key: &[u8],
+    client_ca: &[u8],
+) -> Result<tokio_rustls::TlsAcceptor> {
+    let config = server_config(
+        certificate,
+        key,
+        client_ca,
+        false,
+        vec![ALPN_HTTP11.to_vec()],
+        false,
+    )?;
+    Ok(tokio_rustls::TlsAcceptor::from(config))
+}
+
 /// Build a [`tokio_rustls::TlsAcceptor`] with required or optional client certificate authentication.
 pub fn server_with_client_auth(
     certificate: &[u8],

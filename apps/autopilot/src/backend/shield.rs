@@ -5,7 +5,7 @@ use contracts::security_shield::{QuarantineTarget, WormLockTarget};
 use transport::{ControllerClient, QuarantineRequest, RestoreWormRequest, SealWormRequest};
 
 pub(crate) fn seal_worm_snapshot_blocking(
-    controller: Option<&ControllerClient>,
+    ctrl: &ControllerClient,
     action: &Tier1Action,
     exec_ctx: &ExecutionContext,
 ) -> Result<serde_json::Value, String> {
@@ -19,11 +19,6 @@ pub(crate) fn seal_worm_snapshot_blocking(
     } = action
     else {
         return Err("expected Tier1Action::SealWormSnapshot".to_owned());
-    };
-    let Some(ctrl) = controller else {
-        return Err(
-            "controller endpoint not configured: cannot execute SealWormSnapshot".to_owned(),
-        );
     };
     let req = SealWormRequest {
         lock_id: None,
@@ -49,7 +44,7 @@ pub(crate) fn seal_worm_snapshot_blocking(
 }
 
 pub(crate) fn quarantine_principal_blocking(
-    controller: Option<&ControllerClient>,
+    ctrl: &ControllerClient,
     action: &Tier1Action,
     exec_ctx: &ExecutionContext,
 ) -> Result<serde_json::Value, String> {
@@ -61,11 +56,6 @@ pub(crate) fn quarantine_principal_blocking(
     } = action
     else {
         return Err("expected Tier1Action::QuarantinePrincipal".to_owned());
-    };
-    let Some(ctrl) = controller else {
-        return Err(
-            "controller endpoint not configured: cannot execute QuarantinePrincipal".to_owned(),
-        );
     };
     let req = QuarantineRequest {
         target: QuarantineTarget {
@@ -85,7 +75,7 @@ pub(crate) fn quarantine_principal_blocking(
 }
 
 pub(crate) fn restore_worm_snapshot_blocking(
-    controller: Option<&ControllerClient>,
+    ctrl: &ControllerClient,
     action: &Tier2Action,
     _exec_ctx: &ExecutionContext,
 ) -> Result<serde_json::Value, String> {
@@ -97,11 +87,6 @@ pub(crate) fn restore_worm_snapshot_blocking(
     } = action
     else {
         return Err("expected Tier2Action::RestoreWormSnapshot".to_owned());
-    };
-    let Some(ctrl) = controller else {
-        return Err(
-            "controller endpoint not configured: cannot execute RestoreWormSnapshot".to_owned(),
-        );
     };
     let req = RestoreWormRequest {
         lock_id: lock_id.clone(),

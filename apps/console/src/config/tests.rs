@@ -25,27 +25,21 @@ fn parses_and_validates_saml_scim_autopilot_and_workload_oidc_config() {
 
     let def = ConsoleConfig::default();
     let env = ConsoleConfig::from_env_with(|k| match k {
-        gamja_env::AUTOPILOT_URL => Some("http://127.0.0.1:8082/".into()),
-        gamja_env::AUTOPILOT_OPERATOR_TOKEN => Some("ap-ops-123".into()),
-        gamja_env::AUTOPILOT_INGEST_TOKEN => Some("ap-ing-456".into()),
+        gamja_env::AUTOPILOT_URL => Some("https://127.0.0.1:8082/".into()),
         _ => None,
     })
     .unwrap();
     assert!(
         def.autopilot_url.is_none()
-            && def.autopilot_operator_token.is_none()
-            && def.autopilot_ingest_token.is_none()
-            && env.autopilot_url.as_deref() == Some("http://127.0.0.1:8082/")
-            && env.autopilot_operator_token.as_deref() == Some("ap-ops-123")
-            && env.autopilot_ingest_token.as_deref() == Some("ap-ing-456")
+            && env.autopilot_url.as_deref() == Some("https://127.0.0.1:8082/")
     );
     for u in [
         "not-a-url",
         "ftp://127.0.0.1:8082",
-        "https://127.0.0.1:8082",
-        "http://user:pass@127.0.0.1:8082",
-        "http://127.0.0.1:8082?foo=bar",
-        "http://127.0.0.1:8082#frag",
+        "http://127.0.0.1:8082",
+        "https://user:pass@127.0.0.1:8082",
+        "https://127.0.0.1:8082?foo=bar",
+        "https://127.0.0.1:8082#frag",
     ] {
         assert!(
             ConsoleConfig {

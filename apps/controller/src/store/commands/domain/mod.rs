@@ -7,7 +7,7 @@ pub use metadata::{CommandAuditMode, CommandMetadata};
 
 use super::types::{
     AdvanceClusterEpochCmd, AgentRoleUpdate, DeduplicatedCommand, RecordPromotionAuditCmd,
-    ReplayAutoRagDlqCmd, RestoreWormSnapshotCmd, RotateScimTokenCmd, StoredExternalAuthConfig,
+    RestoreWormSnapshotCmd, RotateScimTokenCmd, StoredExternalAuthConfig,
 };
 use crate::{
     audit::AuditInput,
@@ -15,22 +15,19 @@ use crate::{
 };
 use contracts::{
     agent::NodeState,
-    auto_rag::{AutoRagDlqEntry, AutoRagStats, CreateAutoRagPolicyReq},
-    branch::{CreateBranchReq, DeleteBranchReq, MergeBranchReq},
     controller::{PlacementPolicyRecord, ReplicaGroupRecord},
     events::{CloudEvent, HookDlqEntry, HookUpsertRequest},
     ops::{IlmPolicy, SnapshotSchedule, TenantQuota},
     security_shield::{QuarantinedPrincipal, ShieldPolicy, WormLockRecord},
     table::{PartitionDirectorySnapshot, TableId, TableSchema},
-    unified_view::{CreateProjectionReq, DeleteProjectionReq},
 };
 use serde::{Deserialize, Serialize};
 use std::fmt;
-use transport::control::{Owner, Placement, RebalanceThrottleRecord, ScrubIopsLimitRecord};
+use transport::control::{RebalanceThrottleRecord, ScrubIopsLimitRecord};
 
 /// Logical ownership domain of a [`ControllerCommand`].
 ///
-/// Groups the 49 state-machine variants by subsystem so dispatch, pre-execution
+/// Groups the state-machine variants by subsystem so dispatch, pre-execution
 /// validation, and metadata queries stay cohesive without altering the on-disk
 /// Raft JSON wire representation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -39,33 +36,24 @@ pub enum CommandDomain {
     Control,
     /// Cluster Root CA, join tokens, certificate lifecycle, and expired PKI GC.
     Pki,
-    /// Agent heartbeats, replica groups, owners, placements, failover, and cluster epoch.
+    /// Agent heartbeats, replica groups, placement policies, failover, and cluster epoch.
     Topology,
     /// Table schemas and partition directory epochs.
     Tables,
     /// Outbox events, webhooks/DLQ, quotas, ILM, snapshots, feature gates, external auth, throttles.
     Ops,
-    /// Copy-on-Write cluster branches.
-    Branches,
-    /// Unified zero-copy view projections.
-    Projections,
-    /// Auto-RAG indexing policies, status updates, and DLQ replay.
-    AutoRag,
     /// Ransomware Shield policy, immutable WORM locks, and principal quarantine.
     Shield,
 }
 
 impl CommandDomain {
     /// All controller command domains in canonical order.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 6] = [
         Self::Control,
         Self::Pki,
         Self::Topology,
         Self::Tables,
         Self::Ops,
-        Self::Branches,
-        Self::Projections,
-        Self::AutoRag,
         Self::Shield,
     ];
 
@@ -77,9 +65,6 @@ impl CommandDomain {
             Self::Topology => "topology",
             Self::Tables => "tables",
             Self::Ops => "ops",
-            Self::Branches => "branches",
-            Self::Projections => "projections",
-            Self::AutoRag => "autorag",
             Self::Shield => "shield",
         }
     }
@@ -134,16 +119,6 @@ pub enum ControllerCommand {
     },
     /// Upsert a Tier 1 replica group record and bump discovery revision.
     UpsertReplicaGroup { record: Box<ReplicaGroupRecord> },
-    /// Owner registration with immutable audit entry.
-    RegisterOwner {
-        owner: Box<Owner>,
-        audit: Box<AuditInput>,
-    },
-    /// Placement binding with immutable audit entry.
-    CreatePlacement {
-        placement: Box<Placement>,
-        audit: Box<AuditInput>,
-    },
     /// Record an audited administrative action plus optional agent state / group updates.
     AdminAuditAndState {
         audit: Box<AuditInput>,
@@ -255,56 +230,6 @@ pub enum ControllerCommand {
     },
     /// Persist rotated hashed SCIM 2.0 bearer token (`OPS_STATE`) with masked preview and audit trail.
     RotateScimToken(Box<RotateScimTokenCmd>),
-    /// Atomically create a COW branch metadata entry in `OPS_STATE`.
-    CreateBranch {
-        req: Box<CreateBranchReq>,
-        now_ms: u64,
-        audit: Box<AuditInput>,
-    },
-    /// Atomically mark a COW branch merged in `OPS_STATE`.
-    MergeBranch {
-        req: Box<MergeBranchReq>,
-        now_ms: u64,
-        audit: Box<AuditInput>,
-    },
-    /// Atomically remove a COW branch entry from `OPS_STATE`.
-    DeleteBranch {
-        req: DeleteBranchReq,
-        audit: Box<AuditInput>,
-    },
-    /// Atomically create a zero-copy unified projection catalog entry in `OPS_STATE`.
-    CreateProjection {
-        req: Box<CreateProjectionReq>,
-        now_ms: u64,
-        audit: Box<AuditInput>,
-    },
-    /// Atomically remove a zero-copy unified projection catalog entry from `OPS_STATE`.
-    DeleteProjection {
-        req: DeleteProjectionReq,
-        audit: Box<AuditInput>,
-    },
-    /// Atomically upsert an Auto-RAG indexing policy (and initialize stats) in `OPS_STATE`.
-    UpsertAutoRagPolicy {
-        req: Box<CreateAutoRagPolicyReq>,
-        now_ms: u64,
-        audit: Box<AuditInput>,
-    },
-    /// Atomically remove an Auto-RAG indexing policy, its stats, and its DLQ entries from `OPS_STATE`.
-    DeleteAutoRagPolicy {
-        policy_id: String,
-        audit: Box<AuditInput>,
-    },
-    /// Atomically record Auto-RAG cumulative stats and/or pending DLQ entries in `OPS_STATE`.
-    RecordAutoRagStatus {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        stats: Option<Box<AutoRagStats>>,
-        #[serde(default)]
-        upsert_dlq: Vec<AutoRagDlqEntry>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        audit: Option<Box<AuditInput>>,
-    },
-    /// Atomically replay/clear pending Auto-RAG DLQ entries in `OPS_STATE`.
-    ReplayAutoRagDlq(Box<ReplayAutoRagDlqCmd>),
     /// Persist or update the cluster Ransomware Shield policy in `OPS_STATE`.
     UpsertShieldPolicy {
         policy: Box<ShieldPolicy>,

@@ -5,22 +5,15 @@ use super::{
 use crate::{
     ca::JoinTokenRecord,
     store::{
-        AGENTS_TABLE, AUTORAG_DLQ_CODEC, AUTORAG_POLICY_CODEC, AUTORAG_STATS_CODEC,
-        BRANCH_REF_CODEC, CA_ROOT_KEY, CA_STATE_TABLE, EXTERNAL_AUTH_CODEC, FEATURE_GATE_CODEC,
+        AGENTS_TABLE, CA_ROOT_KEY, CA_STATE_TABLE, EXTERNAL_AUTH_CODEC, FEATURE_GATE_CODEC,
         HOOK_CONFIGS_TABLE, HOOK_DLQ_TABLE, ILM_POLICIES_TABLE, ISSUED_CERTS_TABLE,
         JOIN_TOKENS_TABLE, MAX_OUTBOX_EVENTS, OPS_EXTERNAL_AUTH_KEY, OPS_FEATURE_GATE_KEY,
         OPS_STATE, OUTBOX_EVENTS_TABLE, PARTITION_DIRECTORIES_TABLE, PLACEMENT_POLICIES_TABLE,
-        PLACEMENTS_TABLE, PROJECTION_REF_CODEC, QUARANTINE_CODEC, REBALANCE_THROTTLE_CODEC,
-        REPLICA_GROUPS_TABLE, SCRUB_IOPS_CODEC, SHIELD_ALERTS_TOTAL_CODEC, SHIELD_POLICY_CODEC,
-        SNAPSHOT_SCHEDULES_TABLE, TABLE_CATALOG_TABLE, TENANT_QUOTAS_TABLE, WORM_LOCK_CODEC,
+        QUARANTINE_CODEC, REBALANCE_THROTTLE_CODEC, REPLICA_GROUPS_TABLE, SCRUB_IOPS_CODEC,
+        SHIELD_ALERTS_TOTAL_CODEC, SHIELD_POLICY_CODEC, SNAPSHOT_SCHEDULES_TABLE,
+        TABLE_CATALOG_TABLE, TENANT_QUOTAS_TABLE, WORM_LOCK_CODEC,
         apply::{
-            autorag::{
-                OPS_AUTORAG_DLQ_PREFIX, OPS_AUTORAG_POLICY_PREFIX, OPS_AUTORAG_STATS_PREFIX,
-                autorag_dlq_storage_id,
-            },
-            branches::{OPS_BRANCH_PREFIX, decode_branch_ts_ops_key},
             ops::{OPS_REBALANCE_THROTTLE_PREFIX, OPS_SCRUB_IOPS_PREFIX},
-            projections::OPS_PROJECTION_PREFIX,
             shield::{
                 OPS_QUARANTINE_PREFIX, OPS_SHIELD_ALERTS_TOTAL_KEY, OPS_SHIELD_POLICY_KEY,
                 OPS_WORM_LOCK_PREFIX,
@@ -31,15 +24,12 @@ use crate::{
     },
 };
 use contracts::{
-    auto_rag::{AutoRagDlqEntry, AutoRagPolicy, AutoRagStats},
-    branch::BranchRef,
     controller::{AgentRecord, PlacementPolicyRecord, ReplicaGroupRecord},
     events::{HookDlqEntry, HookUpsertRequest},
     ops::{ClusterFeatureGate, IlmPolicy, SnapshotSchedule, TenantQuota},
-    unified_view::ProjectionRef,
 };
 use kv::{Database, ReadTransaction};
-use model::{Error, Result};
+use model::Result;
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::Arc,
@@ -47,12 +37,6 @@ use std::{
 use transport::control::{RebalanceThrottleRecord, ScrubIopsLimitRecord};
 
 struct OpsStateEntries {
-    branches: BTreeMap<Arc<str>, Arc<BranchRef>>,
-    branch_timestamps: BTreeMap<u64, u64>,
-    projections: BTreeMap<Arc<str>, Arc<ProjectionRef>>,
-    autorag_policies: BTreeMap<Arc<str>, Arc<AutoRagPolicy>>,
-    autorag_stats: BTreeMap<Arc<str>, Arc<AutoRagStats>>,
-    autorag_dlq: BTreeMap<Arc<str>, Arc<AutoRagDlqEntry>>,
     scrub_iops_limits: BTreeMap<Arc<str>, Arc<ScrubIopsLimitRecord>>,
     rebalance_throttles: BTreeMap<Arc<str>, Arc<RebalanceThrottleRecord>>,
 }
@@ -95,18 +79,6 @@ fn load_topology_snapshot(
     let replica_groups =
         REPLICA_GROUPS_TABLE.load_btree_map(tx, |rec: &ReplicaGroupRecord| rec.group_id)?;
 
-    let plc_tbl = tx.open_table(PLACEMENTS_TABLE.def())?;
-    let mut placements = BTreeMap::new();
-    for row in plc_tbl.iter()? {
-        let (k, val) = row?;
-        let key: [u8; 28] = k
-            .value()
-            .try_into()
-            .map_err(|_| Error::Corruption("corrupt placements key length".into()))?;
-        let rec = PLACEMENTS_TABLE.codec().decode(val.value())?;
-        placements.insert(key, Arc::new(rec));
-    }
-
     let certs_tbl = tx.open_table(ISSUED_CERTS_TABLE.def())?;
     let issued_certs_count = certs_tbl.len()? as usize;
 
@@ -124,7 +96,6 @@ fn load_topology_snapshot(
         agents_by_node: Arc::new(BTreeMap::new()),
         agents_sorted: Arc::new(Vec::new()),
         replica_groups: Arc::new(replica_groups),
-        placements: Arc::new(placements),
         placement_policies: Arc::new(placement_policies),
         issued_certs_count,
         feature_gate: Arc::new(feature_gate),
@@ -178,12 +149,6 @@ fn load_ops_snapshot(tx: &ReadTransaction, entries: OpsStateEntries) -> Result<O
         quotas: Arc::new(quotas),
         ilm_policies: Arc::new(ilm_policies),
         snapshot_schedules: Arc::new(snapshot_schedules),
-        branches: Arc::new(entries.branches),
-        branch_timestamps: Arc::new(entries.branch_timestamps),
-        projections: Arc::new(entries.projections),
-        autorag_policies: Arc::new(entries.autorag_policies),
-        autorag_stats: Arc::new(entries.autorag_stats),
-        autorag_dlq: Arc::new(entries.autorag_dlq),
         scrub_iops_limits: Arc::new(entries.scrub_iops_limits),
         rebalance_throttles: Arc::new(entries.rebalance_throttles),
     })
@@ -204,12 +169,6 @@ fn load_ops_state(tx: &ReadTransaction) -> Result<LoadedOpsState> {
         .get_from_read(&ops_tbl, OPS_SHIELD_ALERTS_TOTAL_KEY)?
         .unwrap_or(0);
 
-    let mut branches = BTreeMap::new();
-    let mut branch_timestamps = BTreeMap::new();
-    let mut projections = BTreeMap::new();
-    let mut autorag_policies = BTreeMap::new();
-    let mut autorag_stats = BTreeMap::new();
-    let mut autorag_dlq = BTreeMap::new();
     let mut worm_locks = BTreeMap::new();
     let mut quarantined_principals = BTreeMap::new();
     let mut scrub_iops_limits = BTreeMap::new();
@@ -219,26 +178,7 @@ fn load_ops_state(tx: &ReadTransaction) -> Result<LoadedOpsState> {
         let (k, v) = row?;
         let key_bytes = k.value();
         let val_bytes = v.value();
-        if key_bytes.starts_with(OPS_BRANCH_PREFIX) {
-            BRANCH_REF_CODEC.insert_arc_entry(&mut branches, val_bytes, |rec| {
-                rec.branch_id.as_str().to_owned()
-            })?;
-        } else if key_bytes.starts_with(OPS_PROJECTION_PREFIX) {
-            PROJECTION_REF_CODEC.insert_arc_entry(&mut projections, val_bytes, |rec| {
-                rec.projection_id.as_str().to_owned()
-            })?;
-        } else if key_bytes.starts_with(OPS_AUTORAG_POLICY_PREFIX) {
-            AUTORAG_POLICY_CODEC.insert_arc_entry(&mut autorag_policies, val_bytes, |rec| {
-                rec.policy_id.clone()
-            })?;
-        } else if key_bytes.starts_with(OPS_AUTORAG_STATS_PREFIX) {
-            AUTORAG_STATS_CODEC
-                .insert_arc_entry(&mut autorag_stats, val_bytes, |rec| rec.policy_id.clone())?;
-        } else if key_bytes.starts_with(OPS_AUTORAG_DLQ_PREFIX) {
-            AUTORAG_DLQ_CODEC.insert_arc_entry(&mut autorag_dlq, val_bytes, |rec| {
-                autorag_dlq_storage_id(&rec.policy_id, &rec.entry_id)
-            })?;
-        } else if key_bytes.starts_with(OPS_WORM_LOCK_PREFIX) {
+        if key_bytes.starts_with(OPS_WORM_LOCK_PREFIX) {
             WORM_LOCK_CODEC
                 .insert_arc_entry(&mut worm_locks, val_bytes, |rec| rec.lock_id.clone())?;
         } else if key_bytes.starts_with(OPS_QUARANTINE_PREFIX) {
@@ -255,26 +195,12 @@ fn load_ops_state(tx: &ReadTransaction) -> Result<LoadedOpsState> {
                 val_bytes,
                 |rec| rec.target.clone(),
             )?;
-        } else if let Some((ts, _)) = decode_branch_ts_ops_key(key_bytes)
-            && let Ok(gen_bytes) = <[u8; 8]>::try_from(val_bytes)
-        {
-            let gen_num = u64::from_be_bytes(gen_bytes);
-            branch_timestamps
-                .entry(ts)
-                .and_modify(|cur: &mut u64| *cur = (*cur).max(gen_num))
-                .or_insert(gen_num);
         }
     }
 
     Ok(LoadedOpsState {
         feature_gate,
         entries: OpsStateEntries {
-            branches,
-            branch_timestamps,
-            projections,
-            autorag_policies,
-            autorag_stats,
-            autorag_dlq,
             scrub_iops_limits,
             rebalance_throttles,
         },

@@ -74,7 +74,7 @@ impl ActionCommand for AdjustScrubIopsCommand<'_> {
     }
 
     fn execute(&self, ctx: &CommandContext<'_>) -> Result<serde_json::Value, String> {
-        let ctrl = ctx.require_controller(self.action_name())?;
+        let ctrl = ctx.controller();
         let fields = serde_json::json!({
             "node_id": self.node_id,
             "iops_limit": self.iops_limit,
@@ -107,7 +107,7 @@ impl ActionCommand for SetRebalanceThrottleCommand<'_> {
     }
 
     fn execute(&self, ctx: &CommandContext<'_>) -> Result<serde_json::Value, String> {
-        let ctrl = ctx.require_controller(self.action_name())?;
+        let ctrl = ctx.controller();
         let fields = serde_json::json!({
             "target": self.target,
             "mbps": self.mbps,
@@ -133,7 +133,7 @@ impl ActionCommand for PromoteHealthyStandbyCommand<'_> {
     }
 
     fn execute(&self, ctx: &CommandContext<'_>) -> Result<serde_json::Value, String> {
-        let ctrl = ctx.require_controller(self.action_name())?;
+        let ctrl = ctx.controller();
         let snap = ctrl.cluster_snapshot()?;
         let (target_node_id, request) =
             resolve_promote_term_request(&snap, self.group_id, self.standby_replica_id, false)?;
@@ -165,8 +165,7 @@ impl ActionCommand for AcknowledgeResolvedAlertCommand<'_> {
         descriptor(ActionId::AcknowledgeResolvedAlert)
     }
 
-    fn execute(&self, ctx: &CommandContext<'_>) -> Result<serde_json::Value, String> {
-        let _ctrl = ctx.require_controller(self.action_name())?;
+    fn execute(&self, _ctx: &CommandContext<'_>) -> Result<serde_json::Value, String> {
         Ok(serde_json::json!({
             "acknowledged": true,
             "incident_id": self.incident_id,
@@ -185,7 +184,7 @@ impl ActionCommand for SealWormSnapshotCommand<'_> {
     }
 
     fn execute(&self, ctx: &CommandContext<'_>) -> Result<serde_json::Value, String> {
-        let ctrl = ctx.require_controller(self.action_name())?;
+        let ctrl = ctx.controller();
         ctrl.seal_worm_snapshot(self.action, ctx.exec_ctx())
     }
 }
@@ -200,7 +199,7 @@ impl ActionCommand for QuarantinePrincipalCommand<'_> {
     }
 
     fn execute(&self, ctx: &CommandContext<'_>) -> Result<serde_json::Value, String> {
-        let ctrl = ctx.require_controller(self.action_name())?;
+        let ctrl = ctx.controller();
         ctrl.quarantine_principal(self.action, ctx.exec_ctx())
     }
 }

@@ -464,12 +464,6 @@ impl EnrolledMockAgent {
         Self::start_with_extensions(admin, seeds, mock, &[])
     }
 
-    pub fn rpc_addr(&self) -> SocketAddr {
-        self.server
-            .as_ref()
-            .expect("mock agent server running")
-            .address()
-    }
     pub fn heartbeat(&self) -> Result<()> {
         self.ctrl
             .heartbeat(&sample_heartbeat(self.mock.status()?))?;

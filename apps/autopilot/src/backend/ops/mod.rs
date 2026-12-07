@@ -22,23 +22,21 @@ pub(crate) use promote::find_maintenance_conflict;
 
 /// Execute a Tier-1 autonomous action via its registered [`ActionCommand`] handler.
 pub(crate) fn execute_tier1_blocking(
-    controller: Option<&ControllerClient>,
+    controller: &ControllerClient,
     action: &Tier1Action,
     exec_ctx: &ExecutionContext,
 ) -> Result<serde_json::Value, String> {
-    let port = controller.map(|c| c as &dyn ControllerOpsPort);
-    let ctx = CommandContext::new(port, exec_ctx);
+    let ctx = CommandContext::new(controller, exec_ctx);
     tier1_commands::dispatch_tier1_action(action, &ctx)
 }
 
 /// Execute an approved Tier-2 action via its registered [`ActionCommand`] handler.
 pub(crate) fn execute_tier2_blocking(
-    controller: Option<&ControllerClient>,
+    controller: &ControllerClient,
     action: &Tier2Action,
     exec_ctx: &ExecutionContext,
 ) -> Result<serde_json::Value, String> {
-    let port = controller.map(|c| c as &dyn ControllerOpsPort);
-    let ctx = CommandContext::new(port, exec_ctx);
+    let ctx = CommandContext::new(controller, exec_ctx);
     tier2_commands::dispatch_tier2_action(action, &ctx)
 }
 
@@ -88,7 +86,7 @@ impl ControllerOpsPort for ControllerClient {
         action: &Tier1Action,
         exec_ctx: &ExecutionContext,
     ) -> Result<serde_json::Value, String> {
-        seal_worm_snapshot_blocking(Some(self), action, exec_ctx)
+        seal_worm_snapshot_blocking(self, action, exec_ctx)
     }
 
     fn quarantine_principal(
@@ -96,7 +94,7 @@ impl ControllerOpsPort for ControllerClient {
         action: &Tier1Action,
         exec_ctx: &ExecutionContext,
     ) -> Result<serde_json::Value, String> {
-        quarantine_principal_blocking(Some(self), action, exec_ctx)
+        quarantine_principal_blocking(self, action, exec_ctx)
     }
 
     fn restore_worm_snapshot(
@@ -104,7 +102,7 @@ impl ControllerOpsPort for ControllerClient {
         action: &Tier2Action,
         exec_ctx: &ExecutionContext,
     ) -> Result<serde_json::Value, String> {
-        restore_worm_snapshot_blocking(Some(self), action, exec_ctx)
+        restore_worm_snapshot_blocking(self, action, exec_ctx)
     }
 }
 
@@ -118,13 +116,13 @@ pub(super) enum MaintenanceCheck<'a> {
 
 /// Shared execution context passed to every [`ActionCommand`] handler.
 pub(super) struct CommandContext<'a> {
-    controller: Option<&'a dyn ControllerOpsPort>,
+    controller: &'a dyn ControllerOpsPort,
     exec_ctx: &'a ExecutionContext,
 }
 
 impl<'a> CommandContext<'a> {
     pub(super) const fn new(
-        controller: Option<&'a dyn ControllerOpsPort>,
+        controller: &'a dyn ControllerOpsPort,
         exec_ctx: &'a ExecutionContext,
     ) -> Self {
         Self {
@@ -133,17 +131,8 @@ impl<'a> CommandContext<'a> {
         }
     }
 
-    pub(super) const fn controller(&self) -> Option<&'a dyn ControllerOpsPort> {
+    pub(super) const fn controller(&self) -> &'a dyn ControllerOpsPort {
         self.controller
-    }
-
-    pub(super) fn require_controller(
-        &self,
-        action_name: &str,
-    ) -> Result<&'a dyn ControllerOpsPort, String> {
-        self.controller.ok_or_else(|| {
-            format!("controller endpoint not configured: cannot execute {action_name}")
-        })
     }
 
     pub(super) const fn exec_ctx(&self) -> &'a ExecutionContext {
@@ -236,10 +225,8 @@ fn check_maintenance_conflict(
         MaintenanceCheck::ClusterWide => None,
         MaintenanceCheck::Node(node_id) => Some(node_id),
     };
-    let Some(ctrl) = ctx.controller() else {
-        return Ok(());
-    };
-    let snap = ctrl
+    let snap = ctx
+        .controller()
         .cluster_snapshot()
         .map_err(|e| format!("maintenance conflict check failed (fail-closed): {e}"))?;
     if let Some(conflict) = find_maintenance_conflict(&snap, target_node) {

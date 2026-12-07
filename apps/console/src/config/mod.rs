@@ -72,15 +72,9 @@ pub struct ConsoleConfig {
     pub drain_timeout_seconds: u64,
     #[serde(default = "default_agent_wait_secs")]
     pub agent_wait_seconds: u64,
-    /// Optional base URL of standalone `gamja-autopilot` (`http://127.0.0.1:8082`).
+    /// Optional base URL of standalone `gamja-autopilot` (`https://gamja-autopilot:8082`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub autopilot_url: Option<String>,
-    /// Optional operator bearer token forwarded to standalone `gamja-autopilot` operator routes.
-    #[serde(default, skip_serializing)]
-    pub autopilot_operator_token: Option<String>,
-    /// Optional ingest bearer token forwarded to standalone `gamja-autopilot` ticket ingestion.
-    #[serde(default, skip_serializing)]
-    pub autopilot_ingest_token: Option<String>,
     #[serde(default)]
     pub auth: AuthSettings,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -116,8 +110,6 @@ impl Default for ConsoleConfig {
             drain_timeout_seconds: base.drain_timeout_seconds,
             agent_wait_seconds: base.agent_wait_seconds,
             autopilot_url: endpoints.autopilot_url,
-            autopilot_operator_token: endpoints.autopilot_operator_token,
-            autopilot_ingest_token: endpoints.autopilot_ingest_token,
             auth: AuthSettings::default(),
             bootstrap: base.bootstrap,
         }
@@ -194,8 +186,6 @@ impl ConsoleConfig {
             nfs_public_port: self.nfs_public_port,
             registry_endpoint: self.registry_endpoint.clone(),
             autopilot_url: self.autopilot_url.clone(),
-            autopilot_operator_token: self.autopilot_operator_token.clone(),
-            autopilot_ingest_token: self.autopilot_ingest_token.clone(),
         }
     }
 
@@ -208,8 +198,6 @@ impl ConsoleConfig {
         self.nfs_public_port = endpoints.nfs_public_port;
         self.registry_endpoint = endpoints.registry_endpoint;
         self.autopilot_url = endpoints.autopilot_url;
-        self.autopilot_operator_token = endpoints.autopilot_operator_token;
-        self.autopilot_ingest_token = endpoints.autopilot_ingest_token;
         self
     }
 
@@ -283,10 +271,6 @@ impl ConsoleConfig {
             self.upload_ttl_seconds,
         )?;
         self.base().validate(&BaseSpec::CONSOLE)?;
-        validate_autopilot_settings(
-            self.autopilot_url.as_deref(),
-            self.autopilot_operator_token.as_deref(),
-            self.autopilot_ingest_token.as_deref(),
-        )
+        validate_autopilot_settings(self.autopilot_url.as_deref())
     }
 }

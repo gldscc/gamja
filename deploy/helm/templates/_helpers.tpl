@@ -308,9 +308,7 @@ security_max_staleness_secs = {{ int64 .Values.auth.authz.securityMaxStalenessSe
 {{- if or (eq (int .Values.rdb.port) (int .Values.rdb.dataApiPort)) (eq (int .Values.rdb.port) (int .Values.rdb.metricsPort)) (eq (int .Values.rdb.dataApiPort) (int .Values.rdb.metricsPort)) }}{{ fail "rdb.port, rdb.dataApiPort, and rdb.metricsPort must all differ" }}{{ end -}}
 {{- if ne (empty .Values.idVault.unsealKeySecret.name) (empty .Values.idVault.unsealKeySecret.key) }}{{ fail "idVault.unsealKeySecret requires both name and key when set" }}{{ end -}}
 {{- if ne (empty .Values.autopilot.aiApiKeySecret.name) (empty .Values.autopilot.aiApiKeySecret.key) }}{{ fail "autopilot.aiApiKeySecret requires both name and key when set" }}{{ end -}}
-{{- if ne (empty .Values.autopilot.ingestTokenSecret.name) (empty .Values.autopilot.ingestTokenSecret.key) }}{{ fail "autopilot.ingestTokenSecret requires both name and key when set" }}{{ end -}}
-{{- if ne (empty .Values.autopilot.operatorTokenSecret.name) (empty .Values.autopilot.operatorTokenSecret.key) }}{{ fail "autopilot.operatorTokenSecret requires both name and key when set" }}{{ end -}}
-{{- if and .Values.daemon.enabled .Values.autopilot.enabled (or (empty .Values.autopilot.ingestTokenSecret.name) (empty .Values.autopilot.operatorTokenSecret.name)) }}{{ fail "autopilot.enabled requires both autopilot.ingestTokenSecret and autopilot.operatorTokenSecret (name and key) because gamja-autopilot binds non-loopback 0.0.0.0" }}{{ end -}}
+{{- if and .Values.daemon.enabled .Values.autopilot.enabled (ne .Values.connection.mode "cluster") }}{{ fail "autopilot.enabled requires connection.mode=cluster (controller mTLS PKI + durable platform tables)" }}{{ end -}}
 {{- $seen := dict -}}
 {{- range concat .Values.extraEnv .Values.agent.extraEnv -}}
   {{- $name := upper .name -}}

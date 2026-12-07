@@ -4291,3 +4291,203 @@ fn wave12c_crypto_codec_config_guards() {
         0
     );
 }
+
+const WAVE12A_PURGED_PATHS: &[&str] = &[
+    "apps/controller/src/store/apply/branches.rs",
+    "apps/controller/src/store/apply/projections.rs",
+    "apps/controller/src/store/apply/autorag.rs",
+    "apps/controller/src/ops_api/branches.rs",
+    "apps/controller/src/ops_api/projections.rs",
+    "apps/controller/src/ops_api/autorag.rs",
+    "apps/controller/src/svc/branch.rs",
+    "apps/controller/src/svc/projection.rs",
+    "apps/controller/src/svc/autorag.rs",
+];
+
+const WAVE12A_FORBIDDEN_RUST_IDENTS: &[&str] = &[
+    "OWNERS_TABLE",
+    "PLACEMENTS_TABLE",
+    "AutopilotTokenConfig",
+    "AUTOPILOT_INGEST_TOKEN",
+    "AUTOPILOT_OPERATOR_TOKEN",
+    "ingest_token",
+    "operator_token",
+    "RegisterOwner",
+    "CreatePlacement",
+    "handle_register_owner",
+    "handle_create_placement",
+    "handle_authorize_placement",
+    "register_owner",
+    "create_placement",
+    "authorize_placement",
+];
+
+const WAVE12A_FORBIDDEN_TRANSPORT_CONTROL_PAIRS: &[(&str, &str)] = &[
+    ("struct", "Owner"),
+    ("struct", "Placement"),
+    ("fn", "owner_proof"),
+];
+
+const WAVE12A_FORBIDDEN_CONTROLLER_ROUTES: &[&str] = &[
+    "/v1/ctrl/ops/branches",
+    "/v1/ctrl/ops/projections",
+    "/v1/ctrl/ops/autorag",
+    "/v1/ctrl/owners/register",
+    "/v1/ctrl/placements/create",
+    "/v1/ctrl/placements/authorize",
+];
+
+const WAVE12A_FORBIDDEN_DEPLOY_TOKENS: &[&str] = &[
+    "ingestTokenSecret",
+    "operatorTokenSecret",
+    "GAMJA_AUTOPILOT_INGEST_TOKEN",
+    "GAMJA_AUTOPILOT_OPERATOR_TOKEN",
+];
+
+fn scan_wave12a_rust_source(rel: &str, content: &str) -> Vec<String> {
+    let prod_lines = extract_production_lines(content);
+    let cleaned = strip_rust_comments(&prod_lines);
+    let in_transport_control = rel.starts_with("crates/transport/src/control/");
+    let in_controller_src = rel.starts_with("apps/controller/src/");
+    let mut violations = Vec::new();
+    for (line_no, code) in cleaned {
+        let masked = mask_rust_string_literals(&code);
+        let idents = rust_identifiers(&masked);
+        for &ident in &idents {
+            if WAVE12A_FORBIDDEN_RUST_IDENTS.contains(&ident) {
+                violations.push(format!(
+                    "{rel}:{line_no}: forbidden Wave 12A purged identifier `{ident}`"
+                ));
+            }
+        }
+        if masked.contains("transport::control::Owner")
+            || masked.contains("transport::control::Placement")
+        {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden Wave 12A purged `transport::control::{{Owner,Placement}}` reference"
+            ));
+        }
+        if in_transport_control {
+            for pair in idents.windows(2) {
+                if let [a, b] = pair
+                    && WAVE12A_FORBIDDEN_TRANSPORT_CONTROL_PAIRS.contains(&(*a, *b))
+                {
+                    violations.push(format!(
+                        "{rel}:{line_no}: forbidden Wave 12A purged transport control symbol `{a} {b}`"
+                    ));
+                }
+            }
+        }
+        if in_controller_src {
+            for route in WAVE12A_FORBIDDEN_CONTROLLER_ROUTES {
+                if code.contains(route) {
+                    violations.push(format!(
+                        "{rel}:{line_no}: forbidden Wave 12A purged controller route `{route}`"
+                    ));
+                }
+            }
+        }
+    }
+    violations
+}
+
+fn scan_wave12a_deploy_text(rel: &str, content: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+    for (idx, line) in content.lines().enumerate() {
+        for token in WAVE12A_FORBIDDEN_DEPLOY_TOKENS {
+            if line.contains(token) {
+                violations.push(format!(
+                    "{rel}:{}: forbidden Wave 12A legacy autopilot token setting `{token}`",
+                    idx + 1
+                ));
+            }
+        }
+    }
+    violations
+}
+
+#[test]
+fn wave12a_controller_autopilot_guards() {
+    let root = workspace_root();
+    for removed in WAVE12A_PURGED_PATHS {
+        assert!(
+            !root.join(removed).exists(),
+            "{removed}: purged Wave 12A controller zombie Raft/ops_api/svc file must not be reintroduced"
+        );
+    }
+
+    let mut rs_paths = Vec::new();
+    for dir in ["crates", "apps"] {
+        collect_rs_files(&root.join(dir), &mut rs_paths);
+    }
+    let mut violations = Vec::new();
+    for path in &rs_paths {
+        let rel = path
+            .strip_prefix(&root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel == SSOT_GUARDS_REL || rel.starts_with("crates/dashboard/web/") {
+            continue;
+        }
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        violations.extend(scan_wave12a_rust_source(&rel, &content));
+    }
+
+    let mut deploy_files = Vec::new();
+    collect_deploy_files(&root.join("deploy"), &root, &mut deploy_files);
+    assert!(
+        deploy_files.len() >= 15,
+        "expected >=15 files under deploy/, found {}",
+        deploy_files.len()
+    );
+    for (rel, path) in &deploy_files {
+        let Ok(content) = model::fs::read_text(path, MAX_SOURCE_BYTES) else {
+            continue;
+        };
+        violations.extend(scan_wave12a_deploy_text(rel, &content));
+    }
+
+    assert!(
+        violations.is_empty(),
+        "Wave 12A controller/autopilot SSOT guard violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+
+    // Self-check: detector catches all banned Wave 12A symbols/routes/deploy keys and ignores comments.
+    let bad_rust = r#"
+        // OWNERS_TABLE PLACEMENTS_TABLE AutopilotTokenConfig ingest_token operator_token
+        use transport::control::Owner;
+        use transport::control::Placement;
+        struct Bad {
+            ingest_token: Option<AutopilotTokenConfig>,
+            operator_token: Option<String>,
+        }
+        fn bad_tables() {
+            let _ = (OWNERS_TABLE, PLACEMENTS_TABLE);
+            let _ = "ingest_token in negative test string is allowed";
+        }
+    "#;
+    assert_eq!(
+        scan_wave12a_rust_source("apps/autopilot/src/config.rs", bad_rust).len(),
+        7
+    );
+    let bad_transport = "pub struct Owner {}\npub struct Placement {}\n";
+    assert_eq!(
+        scan_wave12a_rust_source("crates/transport/src/control/types.rs", bad_transport).len(),
+        2
+    );
+    let bad_ctrl =
+        "fn route() { let _ = \"/v1/ctrl/ops/branches\"; let _ = \"/v1/ctrl/owners/register\"; }";
+    assert_eq!(
+        scan_wave12a_rust_source("apps/controller/src/api/mod.rs", bad_ctrl).len(),
+        2
+    );
+    let bad_deploy = "ingestTokenSecret:\n  name: x\nGAMJA_AUTOPILOT_OPERATOR_TOKEN: y\n";
+    assert_eq!(
+        scan_wave12a_deploy_text("deploy/helm/values.yaml", bad_deploy).len(),
+        2
+    );
+}

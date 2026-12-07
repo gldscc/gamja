@@ -958,12 +958,11 @@ dependencies = [
  "pki",
  "serde",
  "serde_json",
- "streaming",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "toml",
  "transport",
- "url",
  "zeroize",
 ]
 
@@ -1001,6 +1000,7 @@ dependencies = [
  "streaming",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "toml",
  "transport",
  "url",
@@ -1298,6 +1298,7 @@ dependencies = [
 name = "gateway-kit"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "auth",
  "bytes",
  "contracts",
@@ -1313,6 +1314,7 @@ dependencies = [
  "streaming",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "transport",
  "url",
 ]

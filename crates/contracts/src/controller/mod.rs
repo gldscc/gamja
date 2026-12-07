@@ -194,7 +194,7 @@ impl PeerRole {
 
     /// Whether certificates issued for this role include `serverAuth` EKU in addition to `clientAuth`.
     pub const fn needs_server_auth(self) -> bool {
-        matches!(self, Self::Agent | Self::Controller)
+        matches!(self, Self::Agent | Self::Controller | Self::Autopilot)
     }
 }
 

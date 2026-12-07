@@ -9,8 +9,10 @@ publish.workspace = true
 default = []
 sigv4 = ["dep:auth", "dep:http"]
 http-server = ["dep:bytes", "dep:http", "dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:streaming"]
+http-mtls = ["http-server", "dep:arc-swap", "dep:pki", "dep:tokio-rustls"]
 
 [dependencies]
+arc-swap = { workspace = true, optional = true }
 auth = { path = "../auth", optional = true }
 bytes = { workspace = true, optional = true }
 contracts = { path = "../contracts", features = ["control", "table"] }
@@ -19,7 +21,9 @@ http-body-util = { workspace = true, optional = true }
 hyper = { workspace = true, features = ["http1", "server"], optional = true }
 hyper-util = { workspace = true, features = ["tokio"], optional = true }
 model = { path = "../model" }
+pki = { path = "../pki", optional = true }
 streaming = { path = "../streaming", optional = true }
+tokio-rustls = { workspace = true, optional = true }
 transport = { path = "../transport" }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true

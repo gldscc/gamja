@@ -1459,50 +1459,104 @@ pub async fn start_mock_webhook_server(
     .await
 }
 
-pub async fn start_mock_autopilot_server(
-    token: &'static str,
+pub async fn start_mock_autopilot_mtls_server(
+    ca_pem: &[u8],
+    cert_pem: &[u8],
+    key_pem: &[u8],
     cap: CapturedApRequests,
 ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
-    spawn_http(false, move |req| {
-        let cap = cap.clone();
-        async move {
-            let (m, path) = (req.method().clone(), req.uri().path().to_owned());
-            let expected_bearer = if path == "/v1/autopilot/tickets" {
-                format!("Bearer {token}-ingest")
-            } else {
-                format!("Bearer {token}")
+    let acceptor = pki::tls::server_http11_mtls(cert_pem, key_pem, ca_pem).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
             };
-            if req.headers().get(http::header::AUTHORIZATION).and_then(|v| v.to_str().ok()) != Some(expected_bearer.as_str()) {
-                return json_http(401, r#"{"error":"unauthorized"}"#.into());
-            }
-            let actor = req
-                .headers()
-                .get("x-gamja-actor")
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_owned);
-            if actor.is_some() {
-                return json_http(400, r#"{"error":"forbidden_actor_header"}"#.into());
-            }
-            let body = String::from_utf8_lossy(&req.into_body().collect().await.unwrap().to_bytes()).into_owned();
-            cap.lock().unwrap().push((m.to_string(), path.clone(), actor.clone(), body.clone()));
-            let act = "admin";
-            let (st, out): (u16, String) = match (m, path.as_str()) {
-                (Method::GET, "/v1/autopilot/status") => (200, r#"{"configured":true,"enabled":true,"native_decision_enabled":true,"llm_enabled":true,"mode":"assisted","tier2_approval_mode":"auto_approve","circuit_breaker":{"count":0,"limit":12,"remaining":12,"tripped":false},"provider":"openai_compat","fast_model":"qwen2.5-7b","deep_model":"qwen2.5-32b","coalesce_window_secs":60,"incidents":[],"cards":[],"prescriptions":[{"prescription_id":"rx-000001","incident_id":"inc-1","rule_id":"r1","title":"Throttle","root_cause":"IO","confidence_pct":85,"tier":"tier1","recommended_action":"adjust_scrub_iops","rollback_hint":"Restore","status":"executed","audit_seq":1,"created_at_ms":1700000000000}],"prescriptions_count":1,"pending_count":0,"audit_entries":[],"audit_head_hash":"0123456789abcdef","chain_valid":true}"#.into()),
-                (Method::GET, "/v1/autopilot/prescriptions") => (200, r#"{"prescriptions":[{"prescription_id":"rx-000001","incident_id":"inc-1","rule_id":"r1","title":"Throttle","root_cause":"IO","confidence_pct":85,"tier":"tier1","recommended_action":"adjust_scrub_iops","rollback_hint":"Restore","status":"executed","audit_seq":1,"created_at_ms":1700000000000}],"total":1}"#.into()),
-                (Method::POST, "/v1/autopilot/decide") => (200, r#"{"prescription":{"prescription_id":"rx-000002","incident_id":"d1","rule_id":"r2","title":"Sub-quorum","root_cause":"Quorum","confidence_pct":94,"tier":"tier2","recommended_action":"force_failover","rollback_hint":"Step","status":"pending_approval","approval_card_id":"card-000001","audit_seq":2,"created_at_ms":1700000001000},"executed_tier1":[],"blocked_cards":[{"card_id":"card-000001"}],"suppressed_by_maintenance":false}"#.into()),
-                (Method::POST, "/v1/autopilot/tickets") => (200, r#"{"configured":true,"outcome":{"Completed":{"blocked_cards":[{"card_id":"card-000001"}]}},"pending_count":1,"chain_valid":true}"#.into()),
-                (Method::POST, "/v1/autopilot/ask") => (200, r#"{"configured":true,"mode":"enabled","model_used":"qwen2.5-7b","escalated_to_deep":false,"steps_taken":2,"step_cap_reached":false,"answer":"Standalone gamja-autopilot diagnosed NVMe queue depth.","rejected_forbidden_tools":[],"blocked_cards":[],"scrub_report":{"total_redactions":1}}"#.into()),
-                (Method::POST, "/v1/autopilot/approvals/card-000001/approve") => (200, format!(r#"{{"card":{{"card_id":"card-000001","status":"approved","decided_by":"{act}"}},"execution_result":"approved","chain_valid":true}}"#)),
-                (Method::POST, "/v1/autopilot/approvals/card-000002/reject") => (200, format!(r#"{{"card":{{"card_id":"card-000002","status":"rejected","decided_by":"{act}"}},"chain_valid":true}}"#)),
-                (Method::POST, "/v1/autopilot/mode") => match serde_json::from_str::<Value>(&body).unwrap_or_default()["mode"].as_str().unwrap_or("auto_approve") {
-                    m @ ("auto_approve" | "advisory" | "manual_only") => (200, format!(r#"{{"tier2_approval_mode":"{m}","circuit_breaker":{{"count":1,"limit":12,"remaining":11,"tripped":false}}}}"#)),
-                    _ => (400, r#"{"error":"invalid"}"#.into()),
-                },
-                _ => (404, r#"{"error":"not_found"}"#.into()),
-            };
-            json_http(st, out)
+            let acceptor = acceptor.clone();
+            let cap = cap.clone();
+            tokio::spawn(async move {
+                let Ok(tls_stream) = acceptor.accept(stream).await else {
+                    return;
+                };
+                let peer = tls_stream
+                    .get_ref()
+                    .1
+                    .peer_certificates()
+                    .and_then(|c| c.first())
+                    .and_then(|cert| pki::extract_peer_principal(cert.as_ref()).ok());
+                let Some(peer) = peer else {
+                    return;
+                };
+                let svc = hyper::service::service_fn(
+                    move |req: hyper::Request<hyper::body::Incoming>| {
+                        let cap = cap.clone();
+                        let peer = peer.clone();
+                        async move {
+                            let (m, path) = (req.method().clone(), req.uri().path().to_owned());
+                            if !matches!(
+                                peer.role,
+                                PeerRole::Console | PeerRole::Controller | PeerRole::CliAdmin
+                            ) {
+                                return Ok::<_, std::convert::Infallible>(json_http(
+                                    403,
+                                    r#"{"error":"forbidden"}"#.into(),
+                                ));
+                            }
+                            if req.headers().contains_key(http::header::AUTHORIZATION) {
+                                return Ok(json_http(
+                                    400,
+                                    r#"{"error":"legacy_bearer_header_forbidden"}"#.into(),
+                                ));
+                            }
+                            let actor = req
+                                .headers()
+                                .get("x-gamja-actor")
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_owned);
+                            if actor.is_some() {
+                                return Ok(json_http(
+                                    400,
+                                    r#"{"error":"forbidden_actor_header"}"#.into(),
+                                ));
+                            }
+                            let body = String::from_utf8_lossy(
+                                &req.into_body().collect().await.unwrap().to_bytes(),
+                            )
+                            .into_owned();
+                            cap.lock().unwrap().push((
+                                m.to_string(),
+                                path.clone(),
+                                actor.clone(),
+                                body.clone(),
+                            ));
+                            let act = "admin";
+                            let (st, out): (u16, String) = match (m, path.as_str()) {
+                            (Method::GET, "/v1/autopilot/status") => (200, r#"{"configured":true,"enabled":true,"native_decision_enabled":true,"llm_enabled":true,"mode":"assisted","tier2_approval_mode":"auto_approve","circuit_breaker":{"count":0,"limit":12,"remaining":12,"tripped":false},"provider":"openai_compat","fast_model":"qwen2.5-7b","deep_model":"qwen2.5-32b","coalesce_window_secs":60,"incidents":[],"cards":[],"prescriptions":[{"prescription_id":"rx-000001","incident_id":"inc-1","rule_id":"r1","title":"Throttle","root_cause":"IO","confidence_pct":85,"tier":"tier1","recommended_action":"adjust_scrub_iops","rollback_hint":"Restore","status":"executed","audit_seq":1,"created_at_ms":1700000000000}],"prescriptions_count":1,"pending_count":0,"audit_entries":[],"audit_head_hash":"0123456789abcdef","chain_valid":true}"#.into()),
+                            (Method::GET, "/v1/autopilot/prescriptions") => (200, r#"{"prescriptions":[{"prescription_id":"rx-000001","incident_id":"inc-1","rule_id":"r1","title":"Throttle","root_cause":"IO","confidence_pct":85,"tier":"tier1","recommended_action":"adjust_scrub_iops","rollback_hint":"Restore","status":"executed","audit_seq":1,"created_at_ms":1700000000000}],"total":1}"#.into()),
+                            (Method::POST, "/v1/autopilot/decide") => (200, r#"{"prescription":{"prescription_id":"rx-000002","incident_id":"d1","rule_id":"r2","title":"Sub-quorum","root_cause":"Quorum","confidence_pct":94,"tier":"tier2","recommended_action":"force_failover","rollback_hint":"Step","status":"pending_approval","approval_card_id":"card-000001","audit_seq":2,"created_at_ms":1700000001000},"executed_tier1":[],"blocked_cards":[{"card_id":"card-000001"}],"suppressed_by_maintenance":false}"#.into()),
+                            (Method::POST, "/v1/autopilot/tickets") => (200, r#"{"configured":true,"outcome":{"Completed":{"blocked_cards":[{"card_id":"card-000001"}]}},"pending_count":1,"chain_valid":true}"#.into()),
+                            (Method::POST, "/v1/autopilot/ask") => (200, r#"{"configured":true,"mode":"enabled","model_used":"qwen2.5-7b","escalated_to_deep":false,"steps_taken":2,"step_cap_reached":false,"answer":"Standalone gamja-autopilot diagnosed NVMe queue depth.","rejected_forbidden_tools":[],"blocked_cards":[],"scrub_report":{"total_redactions":1}}"#.into()),
+                            (Method::POST, "/v1/autopilot/approvals/card-000001/approve") => (200, format!(r#"{{"card":{{"card_id":"card-000001","status":"approved","decided_by":"{act}"}},"execution_result":"approved","chain_valid":true}}"#)),
+                            (Method::POST, "/v1/autopilot/approvals/card-000002/reject") => (200, format!(r#"{{"card":{{"card_id":"card-000002","status":"rejected","decided_by":"{act}"}},"chain_valid":true}}"#)),
+                            (Method::POST, "/v1/autopilot/mode") => match serde_json::from_str::<Value>(&body).unwrap_or_default()["mode"].as_str().unwrap_or("auto_approve") {
+                                m @ ("auto_approve" | "advisory" | "manual_only") => (200, format!(r#"{{"tier2_approval_mode":"{m}","circuit_breaker":{{"count":1,"limit":12,"remaining":11,"tripped":false}}}}"#)),
+                                _ => (400, r#"{"error":"invalid"}"#.into()),
+                            },
+                            _ => (404, r#"{"error":"not_found"}"#.into()),
+                        };
+                            Ok(json_http(st, out))
+                        }
+                    },
+                );
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .keep_alive(false)
+                    .serve_connection(hyper_util::rt::TokioIo::new(tls_stream), svc)
+                    .await;
+            });
         }
-    }).await
+    });
+    (addr, handle)
 }
 
 pub struct MockOidcMode {
@@ -1782,7 +1836,7 @@ async fn start_console(
     pw: &str,
     metrics_bind: Option<SocketAddr>,
     with_ep: bool,
-    ap: Option<(SocketAddr, &str)>,
+    ap_addr: Option<SocketAddr>,
     bootstrap: BootstrapSettings,
 ) -> (ConsoleNode, String) {
     let bind = free_addr();
@@ -1798,9 +1852,7 @@ async fn start_console(
         table_endpoint: ep("table"),
         registry_endpoint: ep("registry"),
         webdav_endpoint: ep("webdav"),
-        autopilot_url: ap.map(|(a, _)| format!("http://{a}")),
-        autopilot_operator_token: ap.map(|(_, t)| t.into()),
-        autopilot_ingest_token: ap.map(|(_, t)| format!("{t}-ingest")),
+        autopilot_url: ap_addr.map(|a| format!("https://{a}")),
         auth: AuthSettings {
             bootstrap_admin_password: Some(pw.into()),
             ..Default::default()
@@ -1817,6 +1869,7 @@ pub struct DirectHarness {
     pub rpc_server: ServerHandle,
     pub agent: Arc<MockAgent>,
     pub origin: String,
+    pub ap_handle: Option<tokio::task::JoinHandle<()>>,
 }
 impl DirectHarness {
     pub async fn start(
@@ -1824,7 +1877,7 @@ impl DirectHarness {
         metrics_bind: Option<SocketAddr>,
         table_telemetry: Option<TableTelemetrySummary>,
         table_svc: Option<Arc<MockTableService>>,
-        ap: Option<(SocketAddr, &str)>,
+        ap_cap: Option<CapturedApRequests>,
     ) -> Result<Self> {
         let (dir, agent) = (
             tempfile::tempdir()?,
@@ -1882,16 +1935,29 @@ impl DirectHarness {
             tls_dir: Some(tls_dir),
             ..Default::default()
         };
-        let (node, origin) = start_console(dir.path(), pw, metrics_bind, false, ap, boot).await;
+        let (ap_addr, ap_handle) = if let Some(cap) = ap_cap {
+            let (apc, apk) = issue(12, pki::PeerRole::Autopilot, "autopilot-direct-test")?;
+            let (addr, h) = start_mock_autopilot_mtls_server(&ca_pem, &apc, &apk, cap).await;
+            (Some(addr), Some(h))
+        } else {
+            (None, None)
+        };
+        let (node, origin) =
+            start_console(dir.path(), pw, metrics_bind, false, ap_addr, boot).await;
         Ok(Self {
             _dir: dir,
             node,
             rpc_server,
             agent,
             origin,
+            ap_handle,
         })
     }
-    pub async fn shutdown(self) -> Result<()> {
+    pub async fn shutdown(mut self) -> Result<()> {
+        if let Some(h) = self.ap_handle.take() {
+            h.abort();
+            let _ = h.await;
+        }
         self.node.shutdown().await?;
         self.rpc_server.shutdown()
     }
@@ -1908,6 +1974,7 @@ pub struct TlsClusterHarness {
     pub branch_state: Arc<MockBranchStateHandler>,
     pub files: Arc<MemFiles>,
     pub dlq: Arc<Mutex<Vec<HookDlqEntry>>>,
+    pub ap_handle: Option<tokio::task::JoinHandle<()>>,
 }
 impl TlsClusterHarness {
     pub async fn start(pw: &str, webhook_url: Option<String>, with_ep: bool) -> Result<Self> {
@@ -1918,7 +1985,7 @@ impl TlsClusterHarness {
         pw: &str,
         webhook_url: Option<String>,
         with_ep: bool,
-        ap: Option<(SocketAddr, &str)>,
+        ap_cap: Option<CapturedApRequests>,
     ) -> Result<Self> {
         let dir = tempfile::tempdir().unwrap();
         let (ca_mat, ca) = CaAuthority::generate("test-ca", now_secs())?;
@@ -2180,7 +2247,14 @@ impl TlsClusterHarness {
             node_id: Some("console-tls".into()),
             ..Default::default()
         };
-        let (node, origin) = start_console(dir.path(), pw, None, with_ep, ap, boot).await;
+        let (ap_addr, ap_handle) = if let Some(cap) = ap_cap {
+            let (apc, apk) = sign(PeerRole::Autopilot, "autopilot-tls")?;
+            let (addr, h) = start_mock_autopilot_mtls_server(&ca_pem, &apc, &apk, cap).await;
+            (Some(addr), Some(h))
+        } else {
+            (None, None)
+        };
+        let (node, origin) = start_console(dir.path(), pw, None, with_ep, ap_addr, boot).await;
         Ok(Self {
             _dir: dir,
             node,
@@ -2192,9 +2266,14 @@ impl TlsClusterHarness {
             branch_state,
             files,
             dlq,
+            ap_handle,
         })
     }
-    pub async fn shutdown(self) -> Result<()> {
+    pub async fn shutdown(mut self) -> Result<()> {
+        if let Some(h) = self.ap_handle.take() {
+            h.abort();
+            let _ = h.await;
+        }
         self.node.shutdown().await?;
         self.agent_srv.shutdown()?;
         self.ctrl_srv.shutdown()

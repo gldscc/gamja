@@ -22,7 +22,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
-use transport::control::Placement;
 
 /// Ephemeral in-memory `TopologyDelta` ring buffer.
 ///
@@ -62,7 +61,6 @@ pub(in crate::store) struct TopologySnapshot {
     pub(in crate::store) agents_by_node: Arc<BTreeMap<Arc<str>, ReplicaId>>,
     pub(in crate::store) agents_sorted: Arc<Vec<Arc<AgentRecord>>>,
     pub(in crate::store) replica_groups: Arc<BTreeMap<ReplicaGroupId, Arc<ReplicaGroupRecord>>>,
-    pub(in crate::store) placements: Arc<BTreeMap<[u8; 28], Arc<Placement>>>,
     pub(in crate::store) placement_policies: Arc<BTreeMap<Arc<str>, Arc<PlacementPolicyRecord>>>,
     pub(in crate::store) issued_certs_count: usize,
     pub(in crate::store) feature_gate: Arc<ClusterFeatureGate>,
@@ -82,7 +80,6 @@ impl Default for TopologySnapshot {
             agents_by_node: Arc::new(BTreeMap::new()),
             agents_sorted: Arc::new(Vec::new()),
             replica_groups: Arc::new(BTreeMap::new()),
-            placements: Arc::new(BTreeMap::new()),
             placement_policies: Arc::new(BTreeMap::new()),
             issued_certs_count: 0,
             feature_gate: Arc::new(default_cluster_feature_gate()),
@@ -102,7 +99,6 @@ pub(in crate::store) struct TopologySnapshotDelta {
     pub(in crate::store) replica_groups: Vec<ReplicaGroupRecord>,
     pub(in crate::store) removed_groups: Vec<ReplicaGroupId>,
     pub(in crate::store) unavailable_replicas: Vec<ReplicaId>,
-    pub(in crate::store) placements: Vec<([u8; 28], Placement)>,
     pub(in crate::store) upsert_policies: Vec<PlacementPolicyRecord>,
     pub(in crate::store) issued_certs_count: Option<usize>,
     pub(in crate::store) feature_gate: Option<ClusterFeatureGate>,
@@ -120,7 +116,6 @@ impl TopologySnapshotDelta {
         self.replica_groups.extend(other.replica_groups);
         self.removed_groups.extend(other.removed_groups);
         self.unavailable_replicas.extend(other.unavailable_replicas);
-        self.placements.extend(other.placements);
         self.upsert_policies.extend(other.upsert_policies);
         if let Some(cnt) = other.issued_certs_count {
             self.issued_certs_count = Some(cnt);
@@ -152,12 +147,6 @@ impl TopologySnapshot {
             record_ring,
         );
 
-        if !delta.placements.is_empty() {
-            let placements = Arc::make_mut(&mut self.placements);
-            for (key, placement) in delta.placements {
-                placements.insert(key, Arc::new(placement));
-            }
-        }
         if let Some(count) = delta.issued_certs_count {
             self.issued_certs_count = count;
         }

@@ -1,4 +1,4 @@
-//! Read-only + bounded operational `ClusterBackend` over `transport::ControllerClient`.
+//! Read-only + bounded operational `ClusterBackend` over a live `transport::ControllerClient`.
 
 mod ops;
 mod shield;
@@ -17,34 +17,47 @@ use autopilot::{
 };
 use transport::ControllerClient;
 
-/// Narrow metadata-only + gated operational backend adapter over `ControllerClient`.
+/// Runtime backend facade combining [`ClusterBackend`] with cluster metadata snapshot &
+/// maintenance synchronization for [`crate::service::AutopilotService`].
+pub(crate) trait AutopilotRuntimeBackend: ClusterBackend {
+    fn snapshot_metadata(&self) -> Result<serde_json::Value, String>;
+    fn live_decision_snapshot(&self) -> (String, serde_json::Value);
+    fn sync_maintenance_markers(
+        &self,
+        guard: &mut MaintenanceConflictGuard,
+        cluster: &str,
+        now_ms: u64,
+    );
+}
+
+/// Narrow metadata-only + gated operational backend adapter over a live [`ControllerClient`].
 ///
 /// - Zero object/table/block data-body read methods exist.
 /// - Checks `in_flight_maintenance` before suggesting or applying autonomous remediations.
 /// - Propagates explicit immutable [`ExecutionContext`] per call with zero ambient mutable actor state.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct ControllerBackend {
-    controller: Option<ControllerClient>,
+    controller: ControllerClient,
 }
 
 impl ControllerBackend {
-    pub fn new(controller: Option<ControllerClient>) -> Self {
+    pub fn new(controller: ControllerClient) -> Self {
         Self { controller }
     }
 
-    pub fn controller(&self) -> Option<&ControllerClient> {
-        self.controller.as_ref()
+    pub fn controller(&self) -> &ControllerClient {
+        &self.controller
     }
 
     /// Capture scrubbed-ready cluster metadata snapshot (plus active `in_flight_maintenance` summary).
     pub fn snapshot_metadata(&self) -> Result<serde_json::Value, String> {
-        snapshot::snapshot_metadata(self.controller.as_ref())
+        snapshot::snapshot_metadata(&self.controller)
     }
 
     /// Capture a live `ClusterFeatureVector` & `Tier2EvidenceDossier`-compatible snapshot
     /// from `ControllerClient` (`cluster_snapshot`, `list_outbox_events(0, 16)`, `preflight_report`).
     pub fn live_decision_snapshot(&self) -> (String, serde_json::Value) {
-        snapshot::live_decision_snapshot(self.controller.as_ref())
+        snapshot::live_decision_snapshot(&self.controller)
     }
 
     /// Synchronize live `in_flight_maintenance` flags from controller snapshot into
@@ -55,7 +68,7 @@ impl ControllerBackend {
         cluster: &str,
         now_ms: u64,
     ) {
-        snapshot::sync_maintenance_markers(self.controller.as_ref(), guard, cluster, now_ms);
+        snapshot::sync_maintenance_markers(&self.controller, guard, cluster, now_ms);
     }
 
     fn run_blocking<'a, F>(
@@ -64,20 +77,39 @@ impl ControllerBackend {
         op: F,
     ) -> BoxFuture<'a, Result<serde_json::Value, String>>
     where
-        F: FnOnce(Option<&ControllerClient>) -> Result<serde_json::Value, String> + Send + 'static,
+        F: FnOnce(&ControllerClient) -> Result<serde_json::Value, String> + Send + 'static,
     {
         let controller = self.controller.clone();
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || op(controller.as_ref()))
+            tokio::task::spawn_blocking(move || op(&controller))
                 .await
                 .map_err(|_| format!("autopilot {worker_label} worker failed"))?
         })
     }
 }
 
+impl AutopilotRuntimeBackend for ControllerBackend {
+    fn snapshot_metadata(&self) -> Result<serde_json::Value, String> {
+        ControllerBackend::snapshot_metadata(self)
+    }
+
+    fn live_decision_snapshot(&self) -> (String, serde_json::Value) {
+        ControllerBackend::live_decision_snapshot(self)
+    }
+
+    fn sync_maintenance_markers(
+        &self,
+        guard: &mut MaintenanceConflictGuard,
+        cluster: &str,
+        now_ms: u64,
+    ) {
+        ControllerBackend::sync_maintenance_markers(self, guard, cluster, now_ms);
+    }
+}
+
 impl ClusterBackend for ControllerBackend {
     fn is_configured(&self) -> bool {
-        self.controller.is_some()
+        true
     }
 
     fn execute_tier0<'a>(
@@ -148,5 +180,92 @@ impl ClusterBackend for ControllerBackend {
         self.run_blocking("restore_worm_snapshot", move |ctrl| {
             restore_worm_snapshot_blocking(ctrl, &action, &exec_ctx)
         })
+    }
+}
+
+/// Test-only disconnected mock backend for pure unit tests without a live controller.
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(crate) struct MockDisconnectedBackend;
+
+#[cfg(test)]
+impl AutopilotRuntimeBackend for MockDisconnectedBackend {
+    fn snapshot_metadata(&self) -> Result<serde_json::Value, String> {
+        Err("controller endpoint not configured (test mock)".to_owned())
+    }
+
+    fn live_decision_snapshot(&self) -> (String, serde_json::Value) {
+        ("default".to_owned(), serde_json::Value::Null)
+    }
+
+    fn sync_maintenance_markers(&self, _: &mut MaintenanceConflictGuard, _: &str, _: u64) {}
+}
+
+#[cfg(test)]
+impl ClusterBackend for MockDisconnectedBackend {
+    fn is_configured(&self) -> bool {
+        false
+    }
+
+    fn execute_tier0<'a>(
+        &'a self,
+        tool: &'a Tier0Tool,
+    ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
+        let name = tool.name().to_owned();
+        Box::pin(async move {
+            Err(format!(
+                "controller endpoint not configured (test mock): {name}"
+            ))
+        })
+    }
+
+    fn execute_tier1<'a>(
+        &'a self,
+        action: &'a Tier1Action,
+        _: &'a ExecutionContext,
+    ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
+        let name = action.name().to_owned();
+        Box::pin(async move {
+            Err(format!(
+                "controller endpoint not configured (test mock): {name}"
+            ))
+        })
+    }
+
+    fn execute_tier2_approved<'a>(
+        &'a self,
+        action: &'a Tier2Action,
+        _: &'a ExecutionContext,
+    ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
+        let name = action.name().to_owned();
+        Box::pin(async move {
+            Err(format!(
+                "controller endpoint not configured (test mock): {name}"
+            ))
+        })
+    }
+
+    fn seal_worm_snapshot<'a>(
+        &'a self,
+        _: &'a Tier1Action,
+        _: &'a ExecutionContext,
+    ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
+        Box::pin(async { Err("controller endpoint not configured (test mock)".to_owned()) })
+    }
+
+    fn quarantine_principal<'a>(
+        &'a self,
+        _: &'a Tier1Action,
+        _: &'a ExecutionContext,
+    ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
+        Box::pin(async { Err("controller endpoint not configured (test mock)".to_owned()) })
+    }
+
+    fn restore_worm_snapshot<'a>(
+        &'a self,
+        _: &'a Tier2Action,
+        _: &'a ExecutionContext,
+    ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
+        Box::pin(async { Err("controller endpoint not configured (test mock)".to_owned()) })
     }
 }

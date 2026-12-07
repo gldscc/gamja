@@ -10,24 +10,23 @@ arc-swap.workspace = true
 autopilot = { path = "../../crates/autopilot" }
 bytes.workspace = true
 contracts = { path = "../../crates/contracts", features = ["control"] }
-gateway-kit = { path = "../../crates/gateway-kit" }
+gateway-kit = { path = "../../crates/gateway-kit", features = ["http-mtls"] }
 http.workspace = true
 hyper = { workspace = true, features = ["http1", "server", "client"] }
-hyper-util = { workspace = true, features = ["tokio"] }
 parking_lot.workspace = true
 model = { path = "../../crates/model" }
 pki = { path = "../../crates/pki" }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
-streaming = { path = "../../crates/streaming", features = ["http"] }
 tokio = { workspace = true, features = ["rt", "net", "time", "signal", "sync", "macros"] }
+tokio-rustls.workspace = true
 toml.workspace = true
 transport = { path = "../../crates/transport" }
-url.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
 http-body-util.workspace = true
+hyper-util = { workspace = true, features = ["tokio"] }
 tempfile.workspace = true
 
 [lints]

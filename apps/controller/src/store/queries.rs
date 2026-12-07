@@ -1,8 +1,6 @@
-#[cfg(test)]
-use super::placement_key_parts;
 use super::{
     AUDIT_LOG, CLIENT_DEDUP_TABLE, ControllerStore, ISSUED_CERTS_TABLE, PartitionDirectory,
-    TableCatalog, commands::ClientDedupRecord, placement_key, read_raft_meta_in_read,
+    TableCatalog, commands::ClientDedupRecord, read_raft_meta_in_read,
 };
 use crate::{
     audit::{list_audit_entries, verify_stored_audit_chain},
@@ -22,7 +20,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
-use transport::control::Placement;
 
 impl ControllerStore {
     pub fn get_ca_root(&self) -> Result<Option<Arc<CaRootRecord>>> {
@@ -140,48 +137,6 @@ impl ControllerStore {
             .values()
             .cloned()
             .collect())
-    }
-
-    #[cfg(test)]
-    pub fn get_placement(
-        &self,
-        gateway_pool: [u8; 16],
-        dataset: u64,
-        shard: u32,
-    ) -> Result<Option<Arc<Placement>>> {
-        let key = placement_key_parts(gateway_pool, dataset, shard);
-        Ok(self.snapshot.load().topology.placements.get(&key).cloned())
-    }
-
-    #[cfg(test)]
-    pub fn list_placements(&self) -> Result<Vec<Arc<Placement>>> {
-        Ok(self
-            .snapshot
-            .load()
-            .topology
-            .placements
-            .values()
-            .cloned()
-            .collect())
-    }
-
-    pub fn authorize_placement(&self, placement: &Placement) -> Result<()> {
-        placement.validate()?;
-        let key = placement_key(placement);
-        if self
-            .snapshot
-            .load()
-            .topology
-            .placements
-            .get(&key)
-            .map(Arc::as_ref)
-            != Some(placement)
-        {
-            return Err(Error::Conflict(
-                "controller has no matching approved placement".into(),
-            ));
-        }
-        Ok(())
     }
 
     pub fn list_audit(

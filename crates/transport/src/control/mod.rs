@@ -22,9 +22,9 @@ pub use tables::{
     SplitPartitionRequest, TableDirectoryRequest,
 };
 pub use types::{
-    ClientSettings, ErasureStatusReply, GroupPromotionResult, LivenessDeltaReply, Owner, Placement,
+    ClientSettings, ErasureStatusReply, GroupPromotionResult, LivenessDeltaReply,
     PlacementPolicyGetRequest, PromotionAuditReply, PromotionAuditRequest, Request, TlsFiles,
-    TreePositionReply, TreePositionRequest, owner_proof, read_file, read_token,
+    TreePositionReply, TreePositionRequest, read_file, read_token,
 };
 
 use crate::{

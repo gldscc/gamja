@@ -159,6 +159,19 @@ impl BaseSpec {
             "id-vault bind and metrics_bind cannot share a port",
         ],
     );
+
+    pub const AUTOPILOT: Self = Self::standard(
+        "gamja-autopilot",
+        env::AUTOPILOT_BIND,
+        [
+            "invalid GAMJA_AUTOPILOT_BIND",
+            "gamja-autopilot config exceeds 128 KiB",
+            "gamja-autopilot config must be UTF-8",
+            "invalid gamja-autopilot TOML config",
+            "invalid gamja-autopilot resource limits",
+            "autopilot bind and metrics_bind cannot share a port",
+        ],
+    );
 }
 
 /// Deserialization helper for gateways composing [`BaseConfig`] with a service-specific

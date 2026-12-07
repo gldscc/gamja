@@ -7,8 +7,8 @@ mod rpc;
 pub use rpc::ConsensusPeerClient;
 
 use super::types::{
-    ErasureStatusReply, LivenessDeltaReply, Owner, Placement, PlacementPolicyGetRequest,
-    PromotionAuditReply, PromotionAuditRequest, TreePositionReply, TreePositionRequest,
+    ErasureStatusReply, LivenessDeltaReply, PlacementPolicyGetRequest, PromotionAuditReply,
+    PromotionAuditRequest, TreePositionReply, TreePositionRequest,
 };
 use crate::rpc::http_ctrl::HttpCtrlClient;
 use contracts::{
@@ -109,24 +109,6 @@ impl ControllerClient {
             request,
             Some(Duration::from_secs(30)),
         )
-    }
-
-    pub fn register_owner(&self, owner: &Owner) -> Result<()> {
-        owner.validate()?;
-        let _: serde_json::Value = self.post_json("/v1/owners", owner, None)?;
-        Ok(())
-    }
-
-    pub fn create_placement(&self, placement: &Placement) -> Result<()> {
-        placement.validate()?;
-        let _: serde_json::Value = self.post_json("/v1/placements", placement, None)?;
-        Ok(())
-    }
-
-    pub fn authorize_placement(&self, placement: &Placement) -> Result<()> {
-        placement.validate()?;
-        let _: serde_json::Value = self.query_json("/v1/authorize", placement, None)?;
-        Ok(())
     }
 
     pub fn watch_topology_delta(

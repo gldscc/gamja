@@ -1,13 +1,11 @@
 use super::{ControllerStore, commands::StoredExternalAuthConfig};
 use contracts::{
-    branch::{BranchId, BranchRef, BranchScope, BranchStatus},
     events::{HookConfig, HookDlqEntry, HookUpsertRequest, OutboxEventRecord},
     ops::{
         ClusterFeatureGate, ExternalAuthConfig, ExternalAuthRuntimeConfig, IlmPolicy,
         SnapshotSchedule, TenantQuota,
     },
     security_shield::{QuarantinedPrincipal, ShieldPolicy, ShieldStatusReply, WormLockRecord},
-    unified_view::{ProjectionId, ProjectionRef},
 };
 use model::{Error, Result};
 use std::sync::Arc;
@@ -145,70 +143,6 @@ impl ControllerStore {
             .security
             .external_auth
             .to_runtime_config()
-    }
-
-    pub fn get_branch_arc(&self, branch_id: &BranchId) -> Result<Arc<BranchRef>> {
-        let snap = self.snapshot.load();
-        if branch_id.is_main() {
-            return Ok(Arc::new(BranchRef {
-                branch_id: BranchId::main(),
-                parent_branch: None,
-                scope: BranchScope::Namespace("main".into()),
-                base_generation: snap.topology.meta.revision,
-                base_timestamp_ms: 0,
-                created_at_ms: 0,
-                overlay_key_count: 0,
-                status: BranchStatus::Active,
-            }));
-        }
-        snap.ops
-            .branches
-            .get(branch_id.as_str())
-            .cloned()
-            .ok_or(Error::NotFound)
-    }
-
-    pub fn get_branch(&self, branch_id: &BranchId) -> Result<BranchRef> {
-        self.get_branch_arc(branch_id).map(|b| (*b).clone())
-    }
-
-    pub fn list_branches(&self, scope: Option<&BranchScope>) -> Result<Vec<BranchRef>> {
-        if let Some(s) = scope {
-            s.validate()?;
-        }
-        let snap = self.snapshot.load();
-        Ok(snap
-            .ops
-            .branches
-            .values()
-            .filter(|b| scope.is_none_or(|wanted| &b.scope == wanted))
-            .map(|b| (**b).clone())
-            .collect())
-    }
-
-    pub fn get_projection_arc(&self, projection_id: &ProjectionId) -> Result<Arc<ProjectionRef>> {
-        self.snapshot
-            .load()
-            .ops
-            .projections
-            .get(projection_id.as_str())
-            .cloned()
-            .ok_or(Error::NotFound)
-    }
-
-    pub fn get_projection(&self, projection_id: &ProjectionId) -> Result<ProjectionRef> {
-        self.get_projection_arc(projection_id).map(|p| (*p).clone())
-    }
-
-    pub fn list_projections(&self) -> Result<Vec<ProjectionRef>> {
-        Ok(self
-            .snapshot
-            .load()
-            .ops
-            .projections
-            .values()
-            .map(|p| (**p).clone())
-            .collect())
     }
 
     pub fn shield_policy(&self) -> Arc<ShieldPolicy> {

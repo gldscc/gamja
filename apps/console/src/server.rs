@@ -224,6 +224,7 @@ async fn build_control_services(
     pool: &transport::AgentPool,
     controller: Option<transport::ControllerClient>,
     telemetry_peers: Option<DirectPeerPool>,
+    autopilot: Arc<AutopilotProxy>,
     usage_provider: Arc<ConsoleUsageProvider>,
     config: &ConsoleConfig,
 ) -> Result<ControlServices> {
@@ -242,11 +243,6 @@ async fn build_control_services(
     )
     .await?;
     let admin = Arc::new(AdminGuard::new(pool.clone(), controller.clone())?);
-    let autopilot = Arc::new(AutopilotProxy::new(
-        config.autopilot_url.as_deref(),
-        config.autopilot_operator_token.as_deref(),
-        config.autopilot_ingest_token.as_deref(),
-    )?);
     let ops_proxy = Arc::new(OpsProxyService::new(
         Arc::clone(&provider),
         controller,
@@ -381,16 +377,31 @@ async fn start_console_http_server(
 async fn bootstrap_console_async(
     boot_cfg: BootstrapConfig,
     wait_timeout: Duration,
-) -> Result<(BootstrapHandle, Option<DirectPeerPool>)> {
+    autopilot_url: Option<String>,
+) -> Result<(BootstrapHandle, Option<DirectPeerPool>, Arc<AutopilotProxy>)> {
     tokio::task::spawn_blocking(move || {
         let reloader = TelemetryPeerReloader::new();
-        let on_tls_reload = reloader.reload_callback();
+        let telemetry_cb = reloader.reload_callback();
+        let ap_slot: Arc<parking_lot::RwLock<Option<Arc<AutopilotProxy>>>> =
+            Arc::new(parking_lot::RwLock::new(None));
+        let ap_cb = Arc::clone(&ap_slot);
+        let on_tls_reload: transport::bootstrap::TlsReloadCallback =
+            Arc::new(move |cert_pem, key_pem, ca_pem| {
+                telemetry_cb(cert_pem, key_pem, ca_pem)?;
+                if let Some(proxy) = ap_cb.read().as_ref() {
+                    proxy.reload_mtls(ca_pem, cert_pem, key_pem)?;
+                }
+                Ok(())
+            });
         let handle = transport::bootstrap(boot_cfg, Some(on_tls_reload))?;
         if handle.mode() == ActiveBootstrapMode::Cluster {
             handle.agent_pool().wait_ready(wait_timeout)?;
         }
-        let telemetry_peers = reloader.bind_from_pki(handle.pki().as_ref())?;
-        Ok((handle, telemetry_peers))
+        let pki = handle.pki();
+        let telemetry_peers = reloader.bind_from_pki(pki.as_ref())?;
+        let autopilot = Arc::new(AutopilotProxy::new(autopilot_url.as_deref(), pki.as_ref())?);
+        *ap_slot.write() = Some(Arc::clone(&autopilot));
+        Ok((handle, telemetry_peers, autopilot))
     })
     .await
     .map_err(|_| Error::ResourceExhausted("bootstrap worker failed".into()))?
@@ -407,8 +418,8 @@ impl ConsoleNode {
         let router_cfg = RouterConfig::from_console(&config)?;
 
         let wait_timeout = Duration::from_secs(config.agent_wait_seconds);
-        let (bootstrap_handle, telemetry_peers) =
-            bootstrap_console_async(boot_cfg, wait_timeout).await?;
+        let (bootstrap_handle, telemetry_peers, autopilot) =
+            bootstrap_console_async(boot_cfg, wait_timeout, config.autopilot_url.clone()).await?;
 
         let pool = bootstrap_handle.agent_pool().clone();
         let controller = bootstrap_handle.controller().cloned();
@@ -423,6 +434,7 @@ impl ConsoleNode {
             &pool,
             controller.clone(),
             telemetry_peers,
+            autopilot,
             Arc::clone(&backends.usage_provider),
             &config,
         )
