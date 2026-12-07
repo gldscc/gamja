@@ -11,6 +11,7 @@ streaming = { path = "../streaming", features = ["http"] }
 futures-util.workspace = true
 contracts = { path = "../contracts", features = ["object", "files", "control", "table"] }
 model = { path = "../model" }
+pki = { path = "../pki" }
 transport = { path = "../transport" }
 jsonwebtoken = { workspace = true, features = ["rust_crypto"] }
 argon2 = { workspace = true, features = ["zeroize"] }

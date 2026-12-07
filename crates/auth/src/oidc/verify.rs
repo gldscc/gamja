@@ -3,6 +3,7 @@ use crate::{Authority, identity::Identity};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use jsonwebtoken::{Algorithm, Validation};
 use model::{Error, Result};
+use pki::jwks::AudClaim;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -16,7 +17,7 @@ pub(super) struct Claims {
     pub(super) extra: BTreeMap<String, Value>,
     pub(super) iss: String,
     pub(super) sub: String,
-    pub(super) aud: Audience,
+    pub(super) aud: AudClaim,
     exp: u64,
     iat: u64,
     #[serde(default)]
@@ -29,22 +30,6 @@ pub(super) struct Claims {
     pub(super) groups: Vec<String>,
     #[serde(default)]
     pub(super) roles: Vec<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-pub(super) enum Audience {
-    One(String),
-    Many(Vec<String>),
-}
-
-impl Audience {
-    pub(super) fn values(&self) -> &[String] {
-        match self {
-            Self::One(value) => std::slice::from_ref(value),
-            Self::Many(values) => values,
-        }
-    }
 }
 
 enum ProviderMatch<'a> {

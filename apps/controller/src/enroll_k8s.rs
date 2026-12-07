@@ -14,9 +14,12 @@ use crate::{
     store::ControllerCommand,
 };
 use contracts::controller::{EnrollK8sRequest, EnrollReply, PeerRole};
-use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
 use model::{Error, Result, fs::read_text};
-use pki::{LEAF_CERT_TTL_SECS, LeafCertSpec, enroll_k8s_pop_message, now_secs, verify_pop};
+use pki::{
+    LEAF_CERT_TTL_SECS, LeafCertSpec, enroll_k8s_pop_message,
+    jwks::{AudClaim, JwksDoc, verify_jwt_with_jwks},
+    now_secs, verify_pop,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -131,46 +134,6 @@ struct K8sNameRef {
     name: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(untagged)]
-enum AudClaim {
-    #[default]
-    None,
-    One(String),
-    Many(Vec<String>),
-}
-
-impl AudClaim {
-    fn contains(&self, target: &str) -> bool {
-        match self {
-            Self::None => false,
-            Self::One(s) => s == target,
-            Self::Many(v) => v.iter().any(|s| s == target),
-        }
-    }
-}
-
-#[derive(Clone, Debug, Deserialize)]
-struct JwkEntry {
-    kid: Option<String>,
-    kty: String,
-    #[serde(default)]
-    crv: Option<String>,
-    #[serde(default)]
-    x: Option<String>,
-    #[serde(default)]
-    y: Option<String>,
-    #[serde(default)]
-    n: Option<String>,
-    #[serde(default)]
-    e: Option<String>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-struct JwksDoc {
-    keys: Vec<JwkEntry>,
-}
-
 pub(crate) fn handle_enroll_k8s(state: &ApiState, req: EnrollK8sRequest) -> ControllerHttpResponse {
     if let Err(err) = state.consensus.require_leader() {
         return propose_error_response(err);
@@ -257,19 +220,10 @@ pub fn verify_k8s_jwt_and_pop(
     verify_pop(&req.pubkey_sec1, &pop_msg, &req.pop_signature)?;
 
     let jwks = load_jwks(cfg)?;
-    let hdr = decode_header(&req.jwt).map_err(|_| Error::Unauthorized)?;
-    let kid = hdr.kid.ok_or(Error::Unauthorized)?;
-    let jwk = jwks
-        .keys
-        .iter()
-        .find(|k| k.kid.as_deref() == Some(kid.as_str()))
-        .ok_or(Error::Unauthorized)?;
-    let dec_key = jwk_to_decoding_key(jwk, hdr.alg)?;
-    let mut val = Validation::new(hdr.alg);
-    val.validate_aud = false;
-    val.set_issuer(&cfg.issuers);
-    let data = decode::<K8sSaClaims>(&req.jwt, &dec_key, &val).map_err(|_| Error::Unauthorized)?;
-    let claims = data.claims;
+    let claims: K8sSaClaims = verify_jwt_with_jwks(&req.jwt, &jwks, |val| {
+        val.validate_aud = false;
+        val.set_issuer(&cfg.issuers);
+    })?;
     if !cfg.issuers.is_empty() && !cfg.issuers.iter().any(|iss| iss == &claims.iss) {
         return Err(Error::Unauthorized);
     }
@@ -351,44 +305,10 @@ fn load_jwks(cfg: &K8sEnrollConfig) -> Result<JwksDoc> {
     serde_json::from_str(&raw).map_err(|_| Error::Unauthorized)
 }
 
-fn jwk_to_decoding_key(jwk: &JwkEntry, alg: Algorithm) -> Result<DecodingKey> {
-    match (jwk.kty.as_str(), alg) {
-        ("RSA", Algorithm::RS256 | Algorithm::RS384 | Algorithm::RS512) => {
-            let (n, e) = (
-                jwk.n.as_deref().ok_or(Error::Unauthorized)?,
-                jwk.e.as_deref().ok_or(Error::Unauthorized)?,
-            );
-            DecodingKey::from_rsa_components(n, e).map_err(|_| Error::Unauthorized)
-        }
-        ("EC", Algorithm::ES256 | Algorithm::ES384) => {
-            if jwk
-                .crv
-                .as_deref()
-                .is_some_and(|c| !matches!(c, "P-256" | "P-384"))
-            {
-                return Err(Error::Unauthorized);
-            }
-            let (x, y) = (
-                jwk.x.as_deref().ok_or(Error::Unauthorized)?,
-                jwk.y.as_deref().ok_or(Error::Unauthorized)?,
-            );
-            DecodingKey::from_ec_components(x, y).map_err(|_| Error::Unauthorized)
-        }
-        ("OKP", Algorithm::EdDSA) => {
-            if jwk.crv.as_deref().is_some_and(|c| c != "Ed25519") {
-                return Err(Error::Unauthorized);
-            }
-            let x = jwk.x.as_deref().ok_or(Error::Unauthorized)?;
-            DecodingKey::from_ed_components(x).map_err(|_| Error::Unauthorized)
-        }
-        _ => Err(Error::Unauthorized),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jsonwebtoken::{EncodingKey, Header, encode};
+    use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
     use pki::generate_keypair_and_pop;
 
     fn b64url(bytes: &[u8]) -> String {

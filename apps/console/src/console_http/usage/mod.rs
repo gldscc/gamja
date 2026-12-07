@@ -5,7 +5,7 @@
 mod collect;
 mod scan;
 
-use super::{Authority, Bytes, Error, Full, Response, Result, catalog_json};
+use super::{Bytes, ConsoleHttpHandler, Error, Full, Response, Result, catalog_json};
 use collect::{UsageCollectContext, collect_usage_report, unavailable_usage_report};
 use contracts::usage::UsageScope;
 use model::time::now_ms;
@@ -13,21 +13,19 @@ use std::collections::BTreeMap;
 
 pub(super) const PAGE_LIMIT: usize = 64;
 
-impl Authority {
+impl ConsoleHttpHandler {
     pub(super) async fn user_usage(&self, cookie: &str) -> Result<Response<Full<Bytes>>> {
-        if self.config.ports.console.is_none() {
-            return Err(Error::NotFound);
-        }
-        let _permit = self.enter()?;
-        let (access, identity) = self.session_access_with_context(cookie, None).await?;
+        let _permit = self.authority.enter_http_request()?;
+        let (access, identity) = self
+            .authority
+            .resolve_session_access_with_identity(cookie, None)
+            .await?;
 
-        let Some(usage_provider) = self.config.ports.user_usage.clone() else {
+        let Some(usage_provider) = self.user_usage.clone() else {
             return catalog_json(&unavailable_usage_report(now_ms()));
         };
 
         let bucket_read_only: BTreeMap<String, bool> = self
-            .config
-            .ports
             .user_catalog
             .as_ref()
             .map(|cat| {
@@ -49,8 +47,6 @@ impl Authority {
             })
             .unwrap_or_default();
         let share_read_only: BTreeMap<String, bool> = self
-            .config
-            .ports
             .user_files
             .as_ref()
             .map(|files| {
@@ -68,7 +64,7 @@ impl Authority {
             })
             .unwrap_or_default();
 
-        let can_catalog_registry = if let Some(reg) = &self.config.ports.user_registry {
+        let can_catalog_registry = if let Some(reg) = &self.user_registry {
             let role_allows = access.registry_only || access.allows_registry("catalog", "*");
             let grants_allow = identity
                 .as_ref()
@@ -82,14 +78,10 @@ impl Authority {
         // unauthorized buckets/shares when catalog/files ports are wired.
         let scope = UsageScope {
             buckets: self
-                .config
-                .ports
                 .user_catalog
                 .as_ref()
                 .map(|_| bucket_read_only.keys().cloned().collect()),
             shares: self
-                .config
-                .ports
                 .user_files
                 .as_ref()
                 .map(|_| share_read_only.keys().cloned().collect()),
@@ -101,14 +93,13 @@ impl Authority {
         };
 
         let permit = self
-            .catalog_slots
-            .clone()
-            .try_acquire_owned()
+            .authority
+            .try_acquire_catalog_slot()
             .map_err(|_| Error::ResourceExhausted("usage workers busy".into()))?;
 
-        let user_catalog = self.config.ports.user_catalog.clone();
-        let user_files = self.config.ports.user_files.clone();
-        let user_registry = self.config.ports.user_registry.clone();
+        let user_catalog = self.user_catalog.clone();
+        let user_files = self.user_files.clone();
+        let user_registry = self.user_registry.clone();
 
         let report = tokio::task::spawn_blocking(move || -> Result<_> {
             let _permit = permit;

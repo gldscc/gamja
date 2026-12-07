@@ -3844,3 +3844,146 @@ fn wave11c_guard_detector_catches_synthetic_violations_and_allows_ssot_owners() 
         .is_empty()
     );
 }
+
+const WAVE11B_MODEL_CRYPTO_REL: &str = "crates/model/src/crypto.rs";
+const WAVE11B_PKI_JWKS_REL: &str = "crates/pki/src/jwks.rs";
+const WAVE11B_PURGED_PATHS: &[&str] = &[
+    "crates/auth/src/http/console.rs",
+    "crates/auth/src/http/containers.rs",
+    "crates/auth/src/http/registry.rs",
+    "crates/auth/src/http/user.rs",
+    "crates/auth/src/http/storage/mod.rs",
+    "crates/auth/src/http/usage/mod.rs",
+    "crates/auth/src/user/listing.rs",
+    "crates/auth/src/user/registry.rs",
+    "crates/auth/src/user/uploads.rs",
+    "crates/auth/src/user/remote_buckets/mod.rs",
+    "apps/gw-rdb/src/auth/scram.rs",
+];
+
+fn scan_wave11b_auth_gateway_crypto_source(rel: &str, content: &str) -> Vec<String> {
+    let prod_lines = extract_production_lines(content);
+    let cleaned = strip_rust_comments(&prod_lines);
+    let mut violations = Vec::new();
+    for (line_no, code) in cleaned {
+        let masked = mask_rust_string_literals(&code);
+        let trimmed = masked.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if rel != WAVE11B_MODEL_CRYPTO_REL {
+            if trimmed.contains("fn pbkdf2_hmac_sha256") {
+                violations.push(format!(
+                    "{rel}:{line_no}: duplicate `fn pbkdf2_hmac_sha256` (use `model::crypto::pbkdf2_hmac_sha256`)"
+                ));
+            }
+            if trimmed.contains("fn hmac_sha256(") || trimmed.contains("fn hmac_sha256_parts(") {
+                violations.push(format!(
+                    "{rel}:{line_no}: duplicate `fn hmac_sha256*` (use `model::crypto::hmac_sha256*`)"
+                ));
+            }
+        }
+        if rel != WAVE11B_PKI_JWKS_REL {
+            if trimmed.contains("struct JwksDoc") {
+                violations.push(format!(
+                    "{rel}:{line_no}: duplicate `struct JwksDoc` (use `pki::jwks::JwksDoc`)"
+                ));
+            }
+            if trimmed.contains("fn jwk_to_decoding_key") {
+                violations.push(format!(
+                    "{rel}:{line_no}: duplicate `fn jwk_to_decoding_key` (use `pki::jwks::jwk_to_decoding_key`)"
+                ));
+            }
+        }
+        if rel.starts_with("crates/auth/src/") && trimmed.contains("trait ConsoleUi") {
+            violations.push(format!(
+                "{rel}:{line_no}: `trait ConsoleUi` must not live in `crates/auth` (canonical owner: `contracts::console` + `apps/console`)"
+            ));
+        }
+        if rel.starts_with("apps/gw-table/src/")
+            && trimmed.contains("secure_transport: Some(false)")
+        {
+            violations.push(format!(
+                "{rel}:{line_no}: hardcoded `secure_transport: Some(false)` in `gw-table` (resolve via `gateway_kit::security::TrustedProxy::resolve_transport`)"
+            ));
+        }
+    }
+    violations
+}
+
+#[test]
+fn wave11b_auth_gateway_crypto_guards() {
+    let root = workspace_root();
+    for removed in WAVE11B_PURGED_PATHS {
+        assert!(
+            !root.join(removed).exists(),
+            "{removed}: purged Wave 11B duplicate/Console-in-auth path must not be reintroduced"
+        );
+    }
+    for canonical in [
+        WAVE11B_MODEL_CRYPTO_REL,
+        "crates/contracts/src/rdb/scram.rs",
+        WAVE11B_PKI_JWKS_REL,
+        "crates/gateway-kit/src/sigv4.rs",
+        "crates/gateway-kit/src/http.rs",
+        "apps/console/src/console_http/mod.rs",
+    ] {
+        assert!(
+            root.join(canonical).exists(),
+            "{canonical}: canonical Wave 11B SSOT owner missing"
+        );
+    }
+
+    let mut violations = Vec::new();
+    for (rel, path) in &collect_production_rs_files(&root) {
+        if rel == SSOT_GUARDS_REL {
+            continue;
+        }
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        violations.extend(scan_wave11b_auth_gateway_crypto_source(rel, &content));
+    }
+    assert!(
+        violations.is_empty(),
+        "Wave 11B auth/gateway/crypto SSOT guard violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+
+    // Self-check: detector catches all banned patterns and ignores comments/strings/tests.
+    let bad_crypto_jwks = r#"
+        // fn pbkdf2_hmac_sha256 fn hmac_sha256( struct JwksDoc fn jwk_to_decoding_key
+        fn pbkdf2_hmac_sha256(_: &[u8]) {}
+        fn hmac_sha256(_: &[u8]) {}
+        struct JwksDoc { keys: Vec<()> }
+        fn jwk_to_decoding_key() {}
+        fn ok_strings() {
+            let _ = "fn pbkdf2_hmac_sha256 fn hmac_sha256( struct JwksDoc fn jwk_to_decoding_key";
+        }
+        #[cfg(test)]
+        mod tests {
+            fn hmac_sha256(_: &[u8]) {}
+        }
+    "#;
+    assert_eq!(
+        scan_wave11b_auth_gateway_crypto_source("apps/controller/src/demo.rs", bad_crypto_jwks)
+            .len(),
+        4
+    );
+    assert_eq!(
+        scan_wave11b_auth_gateway_crypto_source(
+            "crates/auth/src/http/bad.rs",
+            "pub trait ConsoleUi {}\n"
+        )
+        .len(),
+        1
+    );
+    assert_eq!(
+        scan_wave11b_auth_gateway_crypto_source(
+            "apps/gw-table/src/gateway/router.rs",
+            "let x = Authz { secure_transport: Some(false) };\n"
+        )
+        .len(),
+        1
+    );
+}

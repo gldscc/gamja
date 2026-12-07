@@ -3,8 +3,11 @@
 
 use crate::shield::{GatewayShieldDetector, RecentWriterTracker};
 use contracts::iam_actions::is_read_only_s3_action;
-use gateway_kit::security::SecuritySyncTracker;
-use model::{Error, Result, crypto::ct_eq, time::now_ms};
+use gateway_kit::{
+    security::SecuritySyncTracker,
+    sigv4::{eval_authorizer_in_place, is_session_quarantined, verify_session_token},
+};
+use model::{Error, Result, time::now_ms};
 use std::sync::Arc;
 
 pub(crate) struct GatewayCredentialProvider {
@@ -39,25 +42,17 @@ impl GatewayCredentialProvider {
         action: &str,
         resource: &str,
     ) -> bool {
-        let read_only = is_read_only_s3_action(action);
-        let check_local = !read_only || self.quarantine.block_reads();
-        let check_auth = !read_only || self.authority.quarantine_blocks_reads();
-        if !check_local && !check_auth {
-            return false;
-        }
         let bucket = parse_s3_resource(resource).0.unwrap_or("");
         if self.shield.is_exempt(principal, bucket) || self.shield.is_exempt(access_key, bucket) {
             return false;
         }
-        if check_local
-            && (self.quarantine.is_quarantined(principal)
-                || self.quarantine.is_quarantined(access_key))
-        {
-            return true;
-        }
-        check_auth
-            && (self.authority.is_quarantined(principal)
-                || self.authority.is_quarantined(access_key))
+        is_session_quarantined(
+            &self.authority,
+            Some(&self.quarantine),
+            principal,
+            access_key,
+            !is_read_only_s3_action(action),
+        )
     }
 
     fn record_writer_if_mutating(&self, principal: &str, action: &str, resource: &str) {
@@ -103,26 +98,19 @@ impl s3::CredentialProvider for GatewayCredentialProvider {
                 }
                 let read_only = is_read_only_s3_action(ctx.action);
                 let (parsed_bucket, parsed_key) = parse_s3_resource(ctx.resource);
-                let check_local = !read_only || quarantine.block_reads();
-                let check_auth = !read_only || authority.quarantine_blocks_reads();
-                if check_local || check_auth {
-                    let bucket = parsed_bucket.unwrap_or("");
-                    let exempt = shield.is_exempt(&principal_for_policy, bucket)
-                        || shield.is_exempt(&access_owned, bucket);
-                    if !exempt {
-                        if check_local
-                            && (quarantine.is_quarantined(&principal_for_policy)
-                                || quarantine.is_quarantined(&access_owned))
-                        {
-                            return Ok(false);
-                        }
-                        if check_auth
-                            && (authority.is_quarantined(&principal_for_policy)
-                                || authority.is_quarantined(&access_owned))
-                        {
-                            return Ok(false);
-                        }
-                    }
+                let bucket = parsed_bucket.unwrap_or("");
+                let exempt = shield.is_exempt(&principal_for_policy, bucket)
+                    || shield.is_exempt(&access_owned, bucket);
+                if !exempt
+                    && is_session_quarantined(
+                        &authority,
+                        Some(&quarantine),
+                        &principal_for_policy,
+                        &access_owned,
+                        !read_only,
+                    )
+                {
+                    return Ok(false);
                 }
                 let allowed = if let Some(authz_principal) = session.authz_principal() {
                     eval_authorizer_with_policies(
@@ -182,12 +170,7 @@ impl s3::CredentialProvider for GatewayCredentialProvider {
         let Some(session) = self.authority.signing_session(access).await? else {
             return Ok(false);
         };
-        let token_ok = match (session.credential.session_token.as_deref(), token) {
-            (Some(expected), Some(supplied)) => ct_eq(expected.as_bytes(), supplied.as_bytes()),
-            (None, None) => true,
-            _ => false,
-        };
-        if !token_ok {
+        if !verify_session_token(session.credential.session_token.as_deref(), token) {
             return Ok(false);
         }
         let principal_str = session.credential.principal.as_str();
@@ -219,12 +202,7 @@ impl s3::CredentialProvider for GatewayCredentialProvider {
         let Some(session) = self.authority.signing_session(access).await? else {
             return Ok(None);
         };
-        let token_ok = match (session.credential.session_token.as_deref(), token) {
-            (Some(expected), Some(supplied)) => ct_eq(expected.as_bytes(), supplied.as_bytes()),
-            (None, None) => true,
-            _ => false,
-        };
-        if !token_ok {
+        if !verify_session_token(session.credential.session_token.as_deref(), token) {
             return Ok(None);
         }
         Ok(session.authz_principal().cloned())
@@ -255,7 +233,7 @@ fn eval_authorizer_blocking(
     inline_policy_json: Option<&str>,
     session_policy_json: Option<&str>,
 ) -> Result<bool> {
-    let run = || {
+    eval_authorizer_in_place(|| {
         eval_authorizer_with_policies(
             authorizer,
             principal,
@@ -263,13 +241,7 @@ fn eval_authorizer_blocking(
             inline_policy_json,
             session_policy_json,
         )
-    };
-    match tokio::runtime::Handle::try_current() {
-        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-            tokio::task::block_in_place(run)
-        }
-        _ => run(),
-    }
+    })
 }
 
 pub(crate) fn parse_s3_resource(resource: &str) -> (Option<&str>, Option<&str>) {

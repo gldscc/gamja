@@ -8,13 +8,18 @@ publish.workspace = true
 [dependencies]
 model = { path = "../model" }
 contracts = { path = "../contracts", features = ["control"] }
+base64.workspace = true
 blake3.workspace = true
 constant_time_eq.workspace = true
 der = { workspace = true, features = ["oid"] }
+ed25519-dalek.workspace = true
 getrandom.workspace = true
+jsonwebtoken = { workspace = true, features = ["rust_crypto"] }
 pem-rfc7468 = { workspace = true, features = ["alloc"] }
 ring.workspace = true
 rustls = { workspace = true, features = ["std", "ring"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
 tokio-rustls = { workspace = true, features = ["ring"] }
 webpki-roots.workspace = true
 zeroize.workspace = true

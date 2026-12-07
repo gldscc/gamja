@@ -22,6 +22,7 @@ pub mod block;
 pub mod branch;
 #[cfg(all(feature = "object", feature = "block"))]
 pub mod branch_rpc;
+pub mod console;
 pub mod containers;
 #[cfg(feature = "control")]
 pub mod controller;

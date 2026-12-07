@@ -493,13 +493,11 @@ mod tests {
             jwks_uri: format!("{issuer}/jwks"),
             via_override: false,
             entries: key
-                .map(|k| {
-                    crate::oidc::CachedKey::new(
-                        "kid-1".into(),
-                        crate::oidc::KeyKind::Rsa,
-                        Some(Algorithm::RS256),
-                        k,
-                    )
+                .map(|k| pki::jwks::DecodedJwk {
+                    kid: "kid-1".into(),
+                    kind: pki::jwks::JwkKeyKind::Rsa,
+                    pinned_alg: Some(Algorithm::RS256),
+                    key: k,
                 })
                 .into_iter()
                 .collect(),

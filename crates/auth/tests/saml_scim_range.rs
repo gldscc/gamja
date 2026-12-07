@@ -3,41 +3,16 @@ mod common;
 use auth::{Authority, ScimConfig};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use common::{
-    Http, NullConsole, StubFiles, TestSaml, form_body, free_addr, iso_offset, loopback_cfg,
-    mem_tables, seed_role, share,
+    Http, TestSaml, form_body, free_addr, iso_offset, loopback_cfg, mem_tables, seed_role,
 };
-use model::{Error, Result};
+use model::Error;
 use serde_json::{Value, json};
-use std::sync::Arc;
-
-struct StubCatalog(Vec<String>);
-impl auth::user::Catalog for StubCatalog {
-    fn buckets(&self) -> Vec<String> {
-        self.0.clone()
-    }
-    fn list(&self, _: &str, _: &str, _: Option<&str>, _: usize) -> Result<auth::user::Page> {
-        Ok(auth::user::Page {
-            objects: vec![],
-            next_cursor: None,
-        })
-    }
-}
 
 #[tokio::test]
 async fn saml_sso_scim_enrichment_runtime_rbac_and_viewer_range() {
     let (saml, issuer) = (TestSaml::new(), "https://idp.corp.local/saml");
     let (addr, origin) = free_addr();
     let mut cfg = loopback_cfg(&origin, Some("super-secret-admin-pass"));
-    cfg.ports.console = Some(Arc::new(NullConsole));
-    cfg.ports.user_catalog = Some(Arc::new(StubCatalog(vec![
-        "finance-ledger".into(),
-        "documents".into(),
-        "secrets".into(),
-    ])));
-    cfg.ports.user_files = Some(Arc::new(StubFiles::shares_only(vec![
-        share("dataset-team", "Team", false, "/"),
-        share("dataset-priv", "Priv", true, "/"),
-    ])));
     cfg.providers.saml = Some(saml.saml_config(issuer, None));
     cfg.providers.scim = ScimConfig {
         enabled: true,
@@ -221,21 +196,15 @@ async fn saml_sso_scim_enrichment_runtime_rbac_and_viewer_range() {
         .unwrap();
     let alice_ck = alice["cookie"].as_str().unwrap();
     assert!(alice["provider"] == "saml" && alice["viewer_range"].is_null());
-    assert_eq!(
-        h.get_json("/console/api/user/catalog", Some(alice_ck))
-            .await["buckets"],
-        json!(["finance-ledger"])
-    );
-    assert_eq!(
-        h.get_st("/console/api/user/catalog?bucket=secrets", Some(alice_ck))
-            .await,
-        401
-    );
-    assert_eq!(
-        h.get_json("/console/api/user/files/shares", Some(alice_ck))
-            .await["shares"],
-        json!([])
-    );
+    let alice_access = auth.resolve_session_access(alice_ck, None).await.unwrap();
+    assert!(alice_access.allows("s3:ListBucket", "arn:aws:s3:::finance-ledger"));
+    assert!(alice_access.allows("s3:GetObject", "arn:aws:s3:::finance-ledger/2026/q1.csv"));
+    assert!(!alice_access.allows(
+        "s3:GetObject",
+        "arn:aws:s3:::finance-ledger/2026/payroll/a.csv"
+    ));
+    assert!(!alice_access.allows("s3:ListBucket", "arn:aws:s3:::secrets"));
+    assert!(!alice_access.allows_share("share", "dataset-team", ""));
 
     // Purged legacy RBAC/range routes fail closed (404).
     assert_eq!(
@@ -256,10 +225,7 @@ async fn saml_sso_scim_enrichment_runtime_rbac_and_viewer_range() {
         .status,
         200
     );
-    assert_eq!(
-        h.get_st("/console/api/user/catalog", Some(alice_ck)).await,
-        401
-    );
+    assert!(auth.resolve_session_access(alice_ck, None).await.is_err());
     assert_eq!(h.get_st("/auth/range", Some(alice_ck)).await, 404);
     assert_eq!(
         h.post_st("/auth/scim/tokens/revoke", asess, json!({"id":tid}))
@@ -292,7 +258,6 @@ async fn saml_xsw_and_mandatory_subject_confirmation_hardening() {
         format!("{origin}/auth/saml/metadata"),
     );
     let mut cfg = loopback_cfg(origin, Some("super-secret-admin-pass"));
-    cfg.ports.console = Some(Arc::new(NullConsole));
     cfg.providers.saml = Some(saml.saml_config(iss, None));
     let auth = Authority::new(mem_tables(), cfg).await.unwrap();
     seed_role(

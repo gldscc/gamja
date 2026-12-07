@@ -7,12 +7,9 @@ use auth::{
     sts::{IssueUserStsRequest, UserStsScope},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use common::{
-    Http, NullConsole, TestSaml, form_body, free_addr, loopback_cfg, mem_tables, seed_role,
-};
+use common::{Http, TestSaml, form_body, free_addr, loopback_cfg, mem_tables, seed_role};
 use contracts::iam_actions::s3 as s3_actions;
 use serde_json::{Value, json};
-use std::sync::Arc;
 use transport::http_client::{HttpClient, HttpRequest};
 
 async fn saml_login(
@@ -137,7 +134,6 @@ async fn scim_deactivation_and_deletion_immediately_revoke_cached_sts_and_servic
     let (saml, issuer) = (TestSaml::new(), "https://idp.corp.local/saml");
     let (addr, origin) = free_addr();
     let mut cfg = loopback_cfg(&origin, Some("super-secret-admin-pass"));
-    cfg.ports.console = Some(Arc::new(NullConsole));
     cfg.providers.saml = Some(saml.saml_config(issuer, None));
     cfg.providers.scim = ScimConfig {
         enabled: true,

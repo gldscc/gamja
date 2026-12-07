@@ -7,6 +7,7 @@ use crate::{
     auth_ops::{ConsoleAuthService, DEFAULT_AUTH_SYNC_INTERVAL, ExternalAuthSyncHandle},
     autopilot_proxy::AutopilotProxy,
     config::ConsoleConfig,
+    console_http::{ConsoleAsset, ConsoleHttpHandler, ConsoleUi},
     ops_proxy::OpsProxyService,
     provider::{ClusterProvider, ConsoleUsageProvider, TelemetryPeerReloader},
     registry_view::RemoteRegistryView,
@@ -15,7 +16,6 @@ use crate::{
     user_ops::{UserEndpointsResponse, UserOpsService},
     user_storage::{RemoteBucketStorage, RemoteFileShareStorage},
 };
-use auth::http::console::{ConsoleAsset, ConsoleUi};
 use contracts::{ObjectService, files::FilesPort};
 use dashboard::{Dashboard, Settings as DashboardSettings};
 use gateway_kit::{capture_error, remaining_drain, shutdown_runtime_async, start_gateway_metrics};
@@ -144,6 +144,7 @@ pub struct ConsoleNode {
     ready: Arc<AtomicBool>,
     auth_sync: Option<ExternalAuthSyncHandle>,
     router: Option<ConsoleHttpServer>,
+    console_ui: Option<Arc<dyn ConsoleUi>>,
     authority: Option<Arc<auth::Authority>>,
     uploads_engine: Option<s3::Gateway>,
     metrics: Option<MetricsServerHandle>,
@@ -286,33 +287,35 @@ fn build_uploads(
     Ok((uploads_engine, remote_uploads))
 }
 
-fn wire_auth_config(
-    auth_cfg: &mut auth::Config,
+fn build_console_http_handler(
+    authority: Arc<auth::Authority>,
     console_ui: Arc<dyn ConsoleUi>,
     backends: &StorageBackends,
     remote_uploads: Arc<RemoteUploads>,
-) {
-    auth_cfg.ports.console = Some(console_ui);
-    auth_cfg.ports.containers = Some(Arc::clone(&backends.catalog));
-    auth_cfg.ports.user_catalog = Some(Arc::clone(&backends.bucket_storage) as _);
-    auth_cfg.ports.user_objects = Some(Arc::clone(&backends.bucket_storage) as _);
-    auth_cfg.ports.user_files = Some(Arc::clone(&backends.file_share_storage) as _);
-    auth_cfg.ports.user_usage = Some(Arc::clone(&backends.usage_provider) as _);
-    auth_cfg.ports.uploads = Some(remote_uploads);
-    if let Some(ref view) = backends.registry_view {
-        auth_cfg.ports.user_registry = Some(Arc::clone(view) as _);
-    }
+) -> Arc<ConsoleHttpHandler> {
+    Arc::new(ConsoleHttpHandler {
+        authority,
+        console_ui,
+        containers: Some(Arc::clone(&backends.catalog)),
+        user_catalog: Some(Arc::clone(&backends.bucket_storage) as _),
+        user_objects: Some(Arc::clone(&backends.bucket_storage) as _),
+        user_files: Some(Arc::clone(&backends.file_share_storage) as _),
+        user_usage: Some(Arc::clone(&backends.usage_provider) as _),
+        uploads: Some(remote_uploads),
+        user_registry: backends.registry_view.as_ref().map(|v| Arc::clone(v) as _),
+    })
 }
 
 async fn start_console_http_server(
     config: &ConsoleConfig,
     router_cfg: RouterConfig,
-    authority: Arc<auth::Authority>,
     controller: Option<transport::ControllerClient>,
     services: ControlServices,
+    console_http: Arc<ConsoleHttpHandler>,
     backends: &StorageBackends,
     drain_timeout: Duration,
 ) -> Result<(ConsoleHttpServer, Option<ExternalAuthSyncHandle>)> {
+    let authority = Arc::clone(&console_http.authority);
     let has_controller = controller.is_some();
     let auth_ops = Arc::new(ConsoleAuthService::new(
         Arc::clone(&authority),
@@ -344,20 +347,24 @@ async fn start_console_http_server(
             config.nfs_public_host, config.nfs_public_port
         )),
     };
-    let user_ops = Arc::new(UserOpsService::new(crate::user_ops::UserOpsParams {
-        authority: Arc::clone(&authority),
-        ops: Arc::clone(&services.ops_proxy),
-        bucket_storage: Arc::clone(&backends.bucket_storage),
-        file_share_storage: Arc::clone(&backends.file_share_storage),
-        public_origin: router_cfg.public_origin.clone(),
-        endpoints,
-    })?);
+    let user_ops = Arc::new(
+        UserOpsService::new(crate::user_ops::UserOpsParams {
+            authority: Arc::clone(&authority),
+            ops: Arc::clone(&services.ops_proxy),
+            bucket_storage: Arc::clone(&backends.bucket_storage),
+            file_share_storage: Arc::clone(&backends.file_share_storage),
+            public_origin: router_cfg.public_origin.clone(),
+            endpoints,
+        })?
+        .with_registry(backends.registry_view.as_ref().map(|v| Arc::clone(v) as _)),
+    );
     let auth_ops_sync = Arc::clone(&auth_ops);
     let router = start_router(crate::router::ConsoleRouterParams {
         bind: config.bind,
         authority,
         auth_ops,
         console_ui: services.console_ui,
+        console_http,
         autopilot: services.autopilot,
         ops: services.ops_proxy,
         shield,
@@ -421,22 +428,24 @@ impl ConsoleNode {
         )
         .await?;
         let (uploads_engine, remote_uploads) = build_uploads(&config, &backends)?;
-        wire_auth_config(
-            &mut auth_cfg,
+        auth_cfg.network.console_redirect_enabled = true;
+
+        let authority = auth::Authority::new(backends.tables.clone(), auth_cfg).await?;
+        crate::shared::auth_gate::ensure_root_admin_role(&authority).await?;
+        let console_ui_for_shutdown = Arc::clone(&services.console_ui);
+        let console_http = build_console_http_handler(
+            Arc::clone(&authority),
             Arc::clone(&services.console_ui),
             &backends,
             remote_uploads,
         );
-
-        let authority = auth::Authority::new(backends.tables.clone(), auth_cfg).await?;
-        crate::shared::auth_gate::ensure_root_admin_role(&authority).await?;
         let drain_timeout = Duration::from_secs(config.drain_timeout_seconds);
         let (router, auth_sync) = start_console_http_server(
             &config,
             router_cfg,
-            Arc::clone(&authority),
             controller,
             services,
+            console_http,
             &backends,
             drain_timeout,
         )
@@ -454,6 +463,7 @@ impl ConsoleNode {
             ready,
             auth_sync,
             router: Some(router),
+            console_ui: Some(console_ui_for_shutdown),
             authority: Some(authority),
             uploads_engine: Some(uploads_engine),
             metrics,
@@ -486,6 +496,13 @@ impl ConsoleNode {
         }
         if let Some(router) = self.router.take() {
             capture_error(&mut failure, router.shutdown().await);
+        }
+        if let Some(console_ui) = self.console_ui.take() {
+            capture_error(
+                &mut failure,
+                console_ui.quiesce(remaining_drain(deadline)).await,
+            );
+            drop(console_ui);
         }
         if let Some(authority) = self.authority.take() {
             capture_error(

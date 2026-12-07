@@ -4,8 +4,8 @@ mod command;
 pub(super) mod transfer;
 mod uploads;
 use super::*;
-use crate::user::storage::{Storage, validate_path};
 use access::Space;
+use auth::user::storage::{Storage, validate_path};
 pub(super) const MAX_UPLOAD: u64 = 16 * 1024 * 1024 * 1024;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -20,7 +20,7 @@ struct Query {
 fn limit() -> usize {
     20
 }
-impl Authority {
+impl ConsoleHttpHandler {
     pub(super) async fn file_response<B>(
         &self,
         request: Request<B>,
@@ -32,10 +32,7 @@ impl Authority {
         B: BodyExt<Data = Bytes> + Unpin,
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
-        if self.config.ports.console.is_none() {
-            return Err(Error::NotFound);
-        }
-        let _request = self.enter()?;
+        let _request = self.authority.enter_http_request()?;
         if path == "/console/api/user/files/shares" && request.method() == http::Method::GET {
             return self.file_shares_response(cookie).await;
         }
@@ -82,10 +79,8 @@ impl Authority {
     }
 
     async fn file_shares_response(&self, cookie: &str) -> Result<Response<Full<Bytes>>> {
-        let access = self.session_access(cookie, None).await?;
+        let access = self.authority.resolve_session_access(cookie, None).await?;
         let mut shares = self
-            .config
-            .ports
             .user_files
             .as_ref()
             .map_or_else(Vec::new, |f| f.shares());
@@ -99,7 +94,7 @@ impl Authority {
             ));
         }
         shares.retain(|s| access.allows_share("share", &s.id, ""));
-        let webdav_shares: Vec<_> = if self.config.ports.webdav.is_some() {
+        let webdav_shares: Vec<_> = if self.authority.webdav_enabled() {
             shares
                 .iter()
                 .filter(|s| access.allows_share("list", &s.id, ""))
@@ -110,9 +105,9 @@ impl Authority {
         };
         json(&serde_json::json!({
             "shares": shares,
-            "max_upload_bytes": self.config.ports.uploads.as_ref().map_or(MAX_UPLOAD, |p| p.max_bytes()),
-            "resumable": self.config.ports.uploads.is_some(),
-            "webdav_endpoint": self.config.ports.webdav.as_ref().map(|_| format!("{}/dav/", self.config.network.public_origin.origin().ascii_serialization())),
+            "max_upload_bytes": self.uploads.as_ref().map_or(MAX_UPLOAD, |p| p.max_bytes()),
+            "resumable": self.uploads.is_some(),
+            "webdav_endpoint": self.authority.webdav_enabled().then(|| format!("{}/dav/", self.authority.public_origin().origin().ascii_serialization())),
             "webdav_shares": webdav_shares,
         }))
     }
@@ -143,7 +138,7 @@ impl Authority {
         space: Space,
         q: Query,
         cookie: &str,
-        access: &crate::user::Access,
+        access: &auth::user::Access,
         read_only: bool,
     ) -> Result<Response<Full<Bytes>>> {
         let (share, path) = (q.share.clone(), q.path.clone());
@@ -162,7 +157,10 @@ impl Authority {
         let after = q
             .after
             .as_ref()
-            .map(|t| self.open_cursor(cookie, &scope, &q.path, &revision, t))
+            .map(|t| {
+                self.authority
+                    .open_cursor(cookie, &scope, &q.path, &revision, t)
+            })
             .transpose()?;
         if after
             .as_ref()
@@ -180,7 +178,10 @@ impl Authority {
         let entries = encode_file_entries(access, &q, read_only, &mut page.entries)?;
         let next_cursor = page
             .next_cursor
-            .map(|after| self.seal_cursor(cookie, &scope, &q.path, &revision, &after))
+            .map(|after| {
+                self.authority
+                    .seal_cursor(cookie, &scope, &q.path, &revision, &after)
+            })
             .transpose()?;
         let directory_object = if q.path.is_empty() {
             String::new()
@@ -199,7 +200,7 @@ impl Authority {
 }
 
 fn validate_file_page(
-    page: &crate::user::storage::Directory,
+    page: &auth::user::storage::Directory,
     limit: usize,
     dir_version: &str,
 ) -> Result<()> {
@@ -224,10 +225,10 @@ fn validate_file_page(
 }
 
 fn encode_file_entries(
-    access: &crate::user::Access,
+    access: &auth::user::Access,
     q: &Query,
     read_only: bool,
-    entries: &mut Vec<crate::user::storage::Node>,
+    entries: &mut Vec<auth::user::storage::Node>,
 ) -> Result<Vec<serde_json::Value>> {
     entries.retain(|e| {
         let path = entry_rel_path(&q.path, &e.name);

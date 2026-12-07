@@ -48,5 +48,5 @@ pub use session::{ConsoleSession, LoginStart};
 pub use sigv4::{SigV4Credentials, SigV4Error, SigV4Request, SigV4Verifier};
 pub use sts::{SigningCredential, TemporaryCredentials};
 
-pub(crate) use authority::{digest, hmac_sha256_parts, now, random};
+pub(crate) use authority::{digest, now, random};
 pub(crate) use config::secure_url;

@@ -15,10 +15,10 @@ use contracts::{
         format_queue_arn, parse_queue_url_parts,
     },
 };
+use gateway_kit::http::{Http1ServerConfig, serve_http1};
 use http::{Request, Response, StatusCode, header};
-use http_body_util::{BodyExt, Full};
-use hyper::{body::Incoming, service::service_fn};
-use hyper_util::rt::TokioIo;
+use http_body_util::Full;
+use hyper::body::Incoming;
 use model::Result;
 use std::{
     net::SocketAddr,
@@ -116,9 +116,13 @@ impl SqsGatewayApp {
 
         let (action, is_write, queue_url_opt, fallback_arn) =
             classify_op(&op_name, &parsed, self.verifier.region());
+        let transport = self
+            .verifier
+            .resolve_transport(peer_ip, &parts.headers, false);
         let mut auth_ctx = SqsAuthContext {
             resource_arn: fallback_arn,
-            source_ip: peer_ip,
+            source_ip: transport.source_ip,
+            secure_transport: transport.secure_transport,
             ..Default::default()
         };
         if let Some(ref url) = queue_url_opt
@@ -365,22 +369,15 @@ async fn execute_sqs(backend: &dyn SqsPort, req: SqsRpcRequest) -> SqsResult<Sqs
     })
 }
 
-async fn collect_limited_body(mut body: Incoming, max_bytes: usize) -> SqsResult<Bytes> {
-    let mut out = Vec::new();
-    while let Some(frame_res) = body.frame().await {
-        let frame =
-            frame_res.map_err(|_| SqsError::invalid_param("Failed to read request body"))?;
-        if let Ok(chunk) = frame.into_data() {
-            if out.len().saturating_add(chunk.len()) > max_bytes {
-                return Err(SqsError::new(
-                    SqsErrorCode::OverLimit,
-                    "Request body exceeds maximum gateway limit",
-                ));
-            }
-            out.extend_from_slice(&chunk);
-        }
-    }
-    Ok(Bytes::from(out))
+async fn collect_limited_body(body: Incoming, max_bytes: usize) -> SqsResult<Bytes> {
+    gateway_kit::http::collect_limited_body(body, max_bytes)
+        .await
+        .map_err(|_| {
+            SqsError::new(
+                SqsErrorCode::OverLimit,
+                "Request body exceeds maximum gateway limit",
+            )
+        })
 }
 
 /// Serve HTTP/1.1 connections until `stopping` fires, bounding shutdown drain by `drain_timeout`.
@@ -390,63 +387,20 @@ pub async fn serve_http(
     max_connections: usize,
     header_timeout: Duration,
     drain_timeout: Duration,
-    mut stopping: watch::Receiver<bool>,
+    stopping: watch::Receiver<bool>,
 ) -> Result<()> {
-    if *stopping.borrow() {
-        return Ok(());
-    }
-    let max_conns = max_connections.max(1);
-    let conn_limit = Arc::new(Semaphore::new(max_conns));
-    let mut conns = tokio::task::JoinSet::new();
-
-    loop {
-        tokio::select! {
-            biased;
-            res = stopping.changed() => {
-                if res.is_err() || *stopping.borrow() {
-                    break;
-                }
-            }
-            Some(_) = conns.join_next(), if !conns.is_empty() => {}
-            (stream, _) = streaming::net::accept_resilient(&listener), if conns.len() < max_conns => {
-                if *stopping.borrow() {
-                    drop(stream);
-                    break;
-                }
-                let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
-                    drop(stream);
-                    continue;
-                };
-                let app_clone = Arc::clone(&app);
-                let mut conn_stop = stopping.clone();
-                let peer_addr = stream.peer_addr().ok();
-                conns.spawn(async move {
-                    let _permit = permit;
-                    let io = TokioIo::new(stream);
-                    let mut builder = transport::hardened_http1_builder();
-                    builder
-                        .keep_alive(true)
-                        .header_read_timeout(header_timeout);
-                    let svc = service_fn(move |mut req: Request<Incoming>| {
-                        if let Some(addr) = peer_addr {
-                            req.extensions_mut().insert(addr);
-                        }
-                        let app = Arc::clone(&app_clone);
-                        async move { Ok::<_, std::convert::Infallible>(app.handle_http(req).await) }
-                    });
-                    let conn = builder.serve_connection(io, svc);
-                    tokio::pin!(conn);
-                    tokio::select! {
-                        _ = conn.as_mut() => {}
-                        _ = transport::wait_for_shutdown_signal(&mut conn_stop) => {
-                            conn.as_mut().graceful_shutdown();
-                            let _ = tokio::time::timeout(drain_timeout, conn.as_mut()).await;
-                        }
-                    }
-                });
-            }
-        }
-    }
-    while conns.join_next().await.is_some() {}
-    Ok(())
+    serve_http1(
+        listener,
+        Http1ServerConfig {
+            max_connections,
+            header_timeout,
+            drain_timeout,
+        },
+        stopping,
+        move |req, _peer| {
+            let app = Arc::clone(&app);
+            async move { app.handle_http(req).await }
+        },
+    )
+    .await
 }

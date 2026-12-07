@@ -10,7 +10,6 @@ use contracts::table::PlatformTableClient;
 use model::{CachePadded, Error, Result};
 use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
     net::IpAddr,
@@ -212,9 +211,6 @@ impl Authority {
             if let Some(dav) = &self.config.ports.webdav {
                 dav.quiesce(timeout).await?;
             }
-            if let Some(console) = &self.config.ports.console {
-                console.quiesce(timeout).await?;
-            }
             let _requests = self.requests.clone().acquire_many_owned(8).await;
             let _catalog = self.catalog_slots.clone().acquire_many_owned(2).await;
             let _files = self.file_slots.clone().acquire_many_owned(2).await;
@@ -230,7 +226,7 @@ impl Authority {
     }
 
     pub(crate) fn signature(&self, domain: &str, message: &[u8]) -> [u8; 32] {
-        hmac_sha256_parts(self.master.as_ref(), &[domain.as_bytes(), &[0], message])
+        model::crypto::hmac_sha256_parts(self.master.as_ref(), &[domain.as_bytes(), &[0], message])
     }
 
     pub(crate) fn verify_signature(&self, domain: &str, message: &[u8], tag: &[u8]) -> bool {
@@ -297,6 +293,121 @@ impl Authority {
     /// Return the unified 4-stage [`authz::Authorizer`].
     pub fn authorizer(&self) -> &Arc<authz::Authorizer> {
         &self.authorizer
+    }
+
+    /// Return the configured [`crate::http::front_door::TrustedProxy`] set for resolving
+    /// `X-Forwarded-For` (`aws:SourceIp`) and `X-Forwarded-Proto` (`aws:SecureTransport`).
+    pub fn trusted_proxy(&self) -> crate::http::front_door::TrustedProxy {
+        crate::http::front_door::TrustedProxy::from_slices(
+            &self.config.network.trusted_proxy_ips,
+            &self.config.network.trusted_proxy_cidrs,
+        )
+    }
+
+    /// Acquire a top-level request admission permit while the authority is open.
+    pub fn enter_http_request(&self) -> Result<tokio::sync::OwnedSemaphorePermit> {
+        self.enter()
+    }
+
+    /// Try to acquire a bounded HTTP concurrency slot.
+    pub fn try_acquire_http_slot(&self) -> Result<tokio::sync::OwnedSemaphorePermit> {
+        self.http_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Error::ResourceExhausted("busy".into()))
+    }
+
+    /// Try to acquire a bounded catalog/metadata worker slot.
+    pub fn try_acquire_catalog_slot(&self) -> Result<tokio::sync::OwnedSemaphorePermit> {
+        self.catalog_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Error::ResourceExhausted("catalog workers busy".into()))
+    }
+
+    /// Try to acquire a bounded file-transfer worker slot.
+    pub fn try_acquire_file_slot(&self) -> Result<tokio::sync::OwnedSemaphorePermit> {
+        self.file_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Error::ResourceExhausted("file transfers busy".into()))
+    }
+
+    /// Configured public origin URL.
+    pub fn public_origin(&self) -> &url::Url {
+        &self.config.network.public_origin
+    }
+
+    /// Optional configured public S3 endpoint advertised to console users.
+    pub fn s3_endpoint(&self) -> Option<&str> {
+        self.config.network.s3_endpoint.as_deref()
+    }
+
+    /// Check whether `peer` and optional `X-Forwarded-Proto` satisfy configured transport trust.
+    pub fn accepts_transport(&self, peer: IpAddr, forwarded_proto: Option<&str>) -> bool {
+        self.config.accepts_transport(peer, forwarded_proto)
+    }
+
+    /// Return `true` when an embedded WebDAV service port is mounted on this authority.
+    pub fn webdav_enabled(&self) -> bool {
+        self.config.ports.webdav.is_some()
+    }
+
+    /// Optional shared memory reservation callback for bounded streaming transfers.
+    pub fn memory_reserve(&self) -> Option<&Arc<crate::MemoryReserve>> {
+        self.config.ports.memory_reserve.as_ref()
+    }
+
+    /// Resolve effective IAM [`crate::user::Access`] for a browser session cookie and optional CSRF token.
+    pub async fn resolve_session_access(
+        &self,
+        cookie: &str,
+        csrf: Option<&str>,
+    ) -> Result<crate::user::Access> {
+        self.session_access(cookie, csrf).await
+    }
+
+    /// Resolve effective IAM [`crate::user::Access`] and optional external [`crate::identity::Identity`].
+    pub async fn resolve_session_access_with_identity(
+        &self,
+        cookie: &str,
+        csrf: Option<&str>,
+    ) -> Result<(crate::user::Access, Option<crate::identity::Identity>)> {
+        self.session_access_with_context(cookie, csrf).await
+    }
+
+    /// Resolve optional external [`crate::identity::Identity`] attached to a session cookie.
+    pub async fn resolve_session_identity(
+        &self,
+        cookie: &str,
+    ) -> Result<Option<crate::identity::Identity>> {
+        self.session_identity(cookie).await
+    }
+
+    /// Authenticate a session and require `(action, resource)` permission via `Authorizer`.
+    pub async fn require_session_action(
+        &self,
+        cookie: &str,
+        csrf: Option<&str>,
+        action: &str,
+        resource: &str,
+    ) -> Result<(String, crate::user::Access)> {
+        self.authorize_privileged_action(cookie, csrf, action, resource)
+            .await
+    }
+
+    /// Fail closed if `principal` (or `owner`) is quarantined against writes.
+    pub fn check_principal_write_allowed(
+        &self,
+        principal: &str,
+        owner: Option<&str>,
+    ) -> Result<()> {
+        self.check_write_allowed(principal, owner)
+    }
+
+    /// Fail closed if `principal` (or `owner`) is quarantined against reads.
+    pub fn check_principal_read_allowed(&self, principal: &str, owner: Option<&str>) -> Result<()> {
+        self.check_read_allowed(principal, owner)
     }
 
     /// Register a trusted local issuer (such as `gamja-id`'s OIDC 1.0 IdP issuer URL)
@@ -422,32 +533,7 @@ pub(crate) fn random(bytes: usize) -> Result<String> {
 }
 
 pub(crate) fn digest(bytes: &[u8]) -> [u8; 32] {
-    Sha256::digest(bytes).into()
-}
-
-pub(crate) fn hmac_sha256_parts(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
-    let mut k_pad = Zeroizing::new([0u8; 64]);
-    if key.len() > 64 {
-        k_pad[..32].copy_from_slice(&Sha256::digest(key));
-    } else {
-        k_pad[..key.len()].copy_from_slice(key);
-    }
-    let mut ipad = Zeroizing::new([0x36u8; 64]);
-    let mut opad = Zeroizing::new([0x5cu8; 64]);
-    for i in 0..64 {
-        ipad[i] ^= k_pad[i];
-        opad[i] ^= k_pad[i];
-    }
-    let mut inner = Sha256::new();
-    inner.update(*ipad);
-    for part in parts {
-        inner.update(part);
-    }
-    let inner_hash = inner.finalize();
-    let mut outer = Sha256::new();
-    outer.update(*opad);
-    outer.update(inner_hash);
-    outer.finalize().into()
+    model::crypto::sha256(bytes)
 }
 
 #[cfg(test)]

@@ -1,7 +1,8 @@
 //! Bounded permission-filtered scanning for partial-prefix bucket and file share usage.
 
 use super::PAGE_LIMIT;
-use crate::user::{Access, Catalog as UserCatalog, storage::Storage as UserStorage};
+use crate::user_storage::Catalog as UserCatalog;
+use auth::user::{Access, storage::Storage as UserStorage};
 use std::collections::VecDeque;
 
 const MAX_BUCKET_SCAN_ITEMS: usize = 2048;

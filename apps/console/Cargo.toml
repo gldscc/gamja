@@ -24,6 +24,7 @@ streaming = { path = "../../crates/streaming", features = ["http"] }
 transport = { path = "../../crates/transport" }
 async-trait.workspace = true
 base64.workspace = true
+futures-util.workspace = true
 getrandom.workspace = true
 hmac.workspace = true
 ipnet.workspace = true
@@ -38,6 +39,8 @@ zeroize.workspace = true
 
 [dev-dependencies]
 contracts = { path = "../../crates/contracts", features = ["test-support"] }
+ed25519-dalek = { workspace = true, default-features = true, features = ["pkcs8", "alloc"] }
+jsonwebtoken = { workspace = true, features = ["rust_crypto"] }
 pki = { path = "../../crates/pki" }
 tempfile.workspace = true
 

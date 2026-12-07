@@ -1,15 +1,14 @@
 use super::*;
-use http_body_util::{StreamBody, combinators::UnsyncBoxBody};
+use auth::http::{HttpReply, boxed_reply, quarantine_denial, wire::checked_security_headers};
+use bytes::Buf;
+use http_body_util::StreamBody;
 use hyper::body::Frame;
 use std::io::{self, Read};
-pub(crate) type Reply = Response<UnsyncBoxBody<Bytes, io::Error>>;
-pub(crate) fn boxed(response: Response<Full<Bytes>>) -> Reply {
-    response.map(|b| b.map_err(|never| match never {}).boxed_unsync())
-}
-fn denied(error: Error) -> Reply {
-    let (status, message) = crate::http::quarantine_denial(&error)
-        .unwrap_or_else(|| (error.http_status(), "file request denied"));
-    boxed(text(status, message))
+
+fn denied(error: Error) -> HttpReply {
+    let (status, message) =
+        quarantine_denial(&error).unwrap_or_else(|| (error.http_status(), "file request denied"));
+    boxed_reply(text(status, message))
 }
 pub(super) fn spawn_sync<T: Send + 'static>(
     job: impl FnOnce() -> Result<T> + Send + 'static,
@@ -44,32 +43,28 @@ impl Read for UploadReader {
         Ok(count)
     }
 }
-use bytes::Buf;
-impl Authority {
-    pub(in crate::http) async fn handle_file_download(
+impl ConsoleHttpHandler {
+    pub(in crate::console_http) async fn handle_file_download(
         &self,
         request: Request<Incoming>,
         peer: IpAddr,
-    ) -> Reply {
-        let Ok(_http) = self.http_slots.clone().try_acquire_owned() else {
-            return boxed(text(503, "busy"));
+    ) -> HttpReply {
+        let Ok(_http) = self.authority.try_acquire_http_slot() else {
+            return boxed_reply(text(503, "busy"));
         };
-        if !self.config.accepts_transport(
+        if !self.authority.accepts_transport(
             peer,
-            crate::http::front_door::single_header(request.headers(), "x-forwarded-proto"),
+            front_door::single_header(request.headers(), "x-forwarded-proto"),
         ) {
-            return boxed(text(403, "untrusted transport"));
+            return boxed_reply(text(403, "untrusted transport"));
         }
         match self.file_download(request).await {
             Ok(r) => r,
             Err(e) => denied(e),
         }
     }
-    async fn file_download(&self, request: Request<Incoming>) -> Result<Reply> {
-        if self.config.ports.console.is_none() {
-            return Err(Error::NotFound);
-        }
-        let _request = self.enter()?;
+    async fn file_download(&self, request: Request<Incoming>) -> Result<HttpReply> {
+        let _request = self.authority.enter_http_request()?;
         let query = request.uri().query().unwrap_or("");
         if query.len() > 14 * 1024 {
             return Err(Error::InvalidArgument("query too long".into()));
@@ -118,22 +113,18 @@ impl Authority {
             http::header::CACHE_CONTROL,
             http::HeaderValue::from_static("no-store"),
         );
-        super::super::wire::checked_security_headers(&mut response);
+        checked_security_headers(&mut response);
         if request.method() == http::Method::HEAD || node.size == 0 {
             return Ok(response);
         }
-        let permit = self
-            .file_slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Error::ResourceExhausted("file transfers busy".into()))?;
+        let permit = self.authority.try_acquire_file_slot()?;
         let (mut writer, rx) = streaming::channel(
             streaming::Config {
                 buffer_bytes: 64 * 1024,
                 buffer_count: 2,
             },
             node.size,
-            self.config.ports.memory_reserve.as_ref(),
+            self.authority.memory_reserve(),
         )?;
         let files = self.storage_port(space)?;
         let _completion = spawn_sync(move || {
@@ -203,16 +194,10 @@ impl Authority {
         if length > MAX_UPLOAD {
             return Ok(text(413, "file exceeds upload limit"));
         }
-        let permit = self
-            .file_slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Error::ResourceExhausted("file transfers busy".into()))?;
+        let permit = self.authority.try_acquire_file_slot()?;
         let lease = self
-            .config
-            .ports
-            .memory_reserve
-            .as_ref()
+            .authority
+            .memory_reserve()
             .map(|r| r(4 * (length.min(64 * 1024) as usize + 256) + 4096))
             .transpose()?;
         let (tx, rx) = tokio::sync::mpsc::channel(2);

@@ -1,58 +1,21 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 mod common;
 use auth::{Authority, OidcConfig, oidc::JwtAlgorithm};
-use common::{
-    Http, MockIdp, NullConsole, StubFiles, free_addr, loopback_cfg, mem_tables, oidc_session,
-    seed_role, share,
-};
-use contracts::{
-    QUARANTINED_MSG,
-    containers::{Container, Create, Directory as ContainerDirectory, Kind},
-    security_shield::QuarantinedPrincipal,
-};
-use model::{DatasetId, Result};
+use common::{MockIdp, free_addr, loopback_cfg, mem_tables, seed_role};
+use contracts::{QUARANTINED_MSG, security_shield::QuarantinedPrincipal};
+use model::Result;
 use serde_json::json;
-use std::sync::Arc;
-
-struct MockContainers;
-impl ContainerDirectory for MockContainers {
-    fn containers(&self, _: Kind) -> Result<Vec<Container>> {
-        Ok(vec![])
-    }
-    fn create(&self, r: Create) -> Result<Container> {
-        Ok(Container {
-            id: r.name.clone(),
-            name: r.name,
-            kind: r.kind,
-            dataset: 1,
-            revision: 1,
-            slot: 0,
-            read_only: r.read_only,
-        })
-    }
-    fn delete(&self, _: Kind, _: &str, _: u64) -> Result<()> {
-        Ok(())
-    }
-    fn enter(&self, _: DatasetId) -> Result<Box<dyn Send + Sync>> {
-        Ok(Box::new(()))
-    }
-}
 
 #[tokio::test]
-async fn wait_free_arcswap_quarantine_blocks_writes_and_sts_with_403_and_allows_unquarantine()
--> Result<()> {
+async fn wait_free_arcswap_quarantine_blocks_writes_and_sts_and_allows_unquarantine() -> Result<()>
+{
     let idp = MockIdp::start_with("mallory", &["devs"], "gamja-console", None, None).await;
-    let (addr, origin) = free_addr();
+    let (_, origin) = free_addr();
     let role_arn = "arn:aws:iam::gamja:role/dev-rw";
     let mut cfg = loopback_cfg(&origin, None);
     let mut oidc = OidcConfig::new(&idp.issuer, "gamja-console");
     oidc.allowed_algorithms = vec![JwtAlgorithm::EdDSA];
     cfg.providers.oidc = Some(oidc);
-    cfg.ports.console = Some(Arc::new(NullConsole));
-    cfg.ports.user_files = Some(Arc::new(StubFiles::shares_only(vec![share(
-        "share-a", "share-a", false, "/",
-    )])));
-    cfg.ports.containers = Some(Arc::new(MockContainers));
 
     let auth = Authority::new(mem_tables(), cfg).await?;
     seed_role(
@@ -77,12 +40,8 @@ async fn wait_free_arcswap_quarantine_blocks_writes_and_sts_with_403_and_allows_
         r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:*","webdav:*"],"Resource":"*"}]}"#,
         false,
     );
-    let server = auth.clone().serve(addr).await?;
-    let h = Http::new(addr, &origin);
-    let sess = oidc_session(&idp, &auth).await;
-    let sc = Some((sess.cookie.as_str(), sess.csrf_token.as_str()));
 
-    // Before quarantine: STS + SigV4 + mkdir succeed.
+    // Before quarantine: STS + SigV4 succeed.
     let jwt = idp.token_for("mallory", "gamja-console", &["devs"]);
     let creds = auth
         .assume_role_with_web_identity(&jwt, role_arn, "s1", 3600)
@@ -90,17 +49,8 @@ async fn wait_free_arcswap_quarantine_blocks_writes_and_sts_with_403_and_allows_
     assert!(auth::sts::is_sts_access_key(&creds.access_key_id));
     let sig = auth.signing_session(&creds.access_key_id).await?.unwrap();
     assert!(sig.allows("s3:PutObject", "arn:aws:s3:::finance/doc.csv")?);
-    assert_eq!(
-        h.post_st(
-            "/console/api/user/files/mkdir",
-            sc,
-            json!({"share":"share-a","path":"pre"})
-        )
-        .await,
-        200
-    );
 
-    // Quarantine `mallory` -> SigV4 writes, STS, file/container mutations all 403; reads allowed until block_reads=true.
+    // Quarantine `mallory` -> SigV4 writes and STS blocked; reads allowed until block_reads=true.
     auth.quarantine_principal(QuarantinedPrincipal {
         target: contracts::security_shield::QuarantineTarget {
             principal_id: "mallory".into(),
@@ -138,53 +88,12 @@ async fn wait_free_arcswap_quarantine_blocks_writes_and_sts_with_403_and_allows_
             .is_err_and(|err| err.to_string().contains(QUARANTINED_MSG)),
         "expected quarantine error on STS, got {sts_blk:?}"
     );
-    for (p, body) in [
-        (
-            "/console/api/user/files/mkdir",
-            json!({"share":"share-a","path":"evil"}),
-        ),
-        (
-            "/console/api/user/containers",
-            json!({"operation":"create","kind":"bucket","name":"evil-bkt"}),
-        ),
-    ] {
-        let r = h.send(h.post(p, sc, body)).await;
-        assert!(r.status == 403 && r.text().unwrap() == QUARANTINED_MSG);
-    }
-    assert_eq!(
-        h.post_st(
-            "/console/api/user/files/list",
-            sc,
-            json!({"share":"share-a","path":""})
-        )
-        .await,
-        200
-    );
 
     auth.set_quarantine_block_reads(true);
     assert!(!sig.allows("s3:GetObject", "arn:aws:s3:::finance/doc.csv")?);
-    assert_eq!(
-        h.post_st(
-            "/console/api/user/files/list",
-            sc,
-            json!({"share":"share-a","path":""})
-        )
-        .await,
-        403
-    );
 
     // Unquarantine immediately restores writes.
     assert!(auth.unquarantine_principal("mallory").is_some() && !auth.is_quarantined("mallory"));
     assert!(sig.allows("s3:PutObject", "arn:aws:s3:::finance/doc.csv")?);
-    assert_eq!(
-        h.post_st(
-            "/console/api/user/files/mkdir",
-            sc,
-            json!({"share":"share-a","path":"clean"})
-        )
-        .await,
-        200
-    );
-    server.shutdown().await?;
     Ok(())
 }

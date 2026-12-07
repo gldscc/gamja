@@ -15,7 +15,7 @@ struct Query {
 fn page_limit() -> usize {
     64
 }
-impl Authority {
+impl ConsoleHttpHandler {
     pub(super) async fn user_catalog<B>(
         &self,
         request: Request<B>,
@@ -27,23 +27,22 @@ impl Authority {
         B: BodyExt<Data = Bytes>,
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
-        if self.config.ports.console.is_none() {
-            return Err(Error::NotFound);
-        }
-        let _permit = self.enter()?;
+        let _permit = self.authority.enter_http_request()?;
         let post = request.method() == http::Method::POST;
         let access = self
-            .session_access(cookie, if post { Some(csrf) } else { None })
+            .authority
+            .resolve_session_access(cookie, if post { Some(csrf) } else { None })
             .await?;
-        self.check_read_allowed(&access.principal, Some(&access.upload_owner))?;
+        self.authority
+            .check_principal_read_allowed(&access.principal, Some(&access.upload_owner))?;
         let q = parse_catalog_query(request, post, query).await?;
-        let Some(catalog) = self.config.ports.user_catalog.clone() else {
+        let Some(catalog) = self.user_catalog.clone() else {
             return json(&serde_json::json!({"buckets":[],"objects":[],"next_cursor":null}));
         };
         let visible = visible_catalog_buckets(catalog.as_ref(), &access)?;
         let Some(bucket) = q.bucket.clone() else {
             return json(
-                &serde_json::json!({"buckets":visible,"endpoint":self.config.network.s3_endpoint}),
+                &serde_json::json!({"buckets":visible,"endpoint":self.authority.s3_endpoint()}),
             );
         };
         if !visible.contains(&bucket) {
@@ -61,7 +60,10 @@ impl Authority {
             .await?;
         page.next_cursor = page
             .next_cursor
-            .map(|after| self.seal_cursor(cookie, &bucket, &q.prefix, &revision, &after))
+            .map(|after| {
+                self.authority
+                    .seal_cursor(cookie, &bucket, &q.prefix, &revision, &after)
+            })
             .transpose()?;
         self.build_catalog_response(&bucket, &q.prefix, page, &access)
     }
@@ -75,9 +77,11 @@ impl Authority {
         after: Option<String>,
     ) -> Result<Option<String>> {
         match after {
-            Some(token) if token.starts_with("c1.") => {
-                Some(self.open_cursor(cookie, bucket, prefix, revision, &token)).transpose()
-            }
+            Some(token) if token.starts_with("c1.") => Some(
+                self.authority
+                    .open_cursor(cookie, bucket, prefix, revision, &token),
+            )
+            .transpose(),
             Some(_) => Err(Error::InvalidArgument(
                 "opaque catalog cursor required".into(),
             )),
@@ -87,23 +91,19 @@ impl Authority {
 
     async fn fetch_catalog_page(
         &self,
-        catalog: Arc<dyn crate::user::Catalog>,
-        access: crate::user::Access,
+        catalog: Arc<dyn crate::user_storage::Catalog>,
+        access: auth::user::Access,
         bucket: &str,
         q: &Query,
         after: Option<String>,
-    ) -> Result<(crate::user::listing::Listing, crate::user::Access)> {
-        let permit = self
-            .catalog_slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Error::ResourceExhausted("catalog workers busy".into()))?;
+    ) -> Result<(crate::user_storage::listing::Listing, auth::user::Access)> {
+        let permit = self.authority.try_acquire_catalog_slot()?;
         let requested = bucket.to_owned();
         let prefix = q.prefix.clone();
         let limit = q.limit;
         let folders = q.folders;
         tokio::task::spawn_blocking(move || {
-            let result = crate::user::listing::list(
+            let result = crate::user_storage::listing::list(
                 catalog.as_ref(),
                 &access,
                 &requested,
@@ -125,10 +125,10 @@ impl Authority {
         &self,
         bucket: &str,
         prefix: &str,
-        page: crate::user::listing::Listing,
-        access: &crate::user::Access,
+        page: crate::user_storage::listing::Listing,
+        access: &auth::user::Access,
     ) -> Result<Response<Full<Bytes>>> {
-        let enabled = self.config.ports.user_objects.is_some();
+        let enabled = self.user_objects.is_some();
         let directory = format!("arn:aws:s3:::{bucket}/{prefix}");
         let can_upload =
             enabled && access.allows(contracts::iam_actions::s3::PUT_OBJECT, &directory);
@@ -151,7 +151,7 @@ impl Authority {
             })
             .collect::<Result<Vec<_>>>()?;
         catalog_json(
-            &serde_json::json!({"objects":objects,"prefixes":page.prefixes,"next_cursor":page.next_cursor,"can_upload":can_upload,"can_mkdir":can_upload&&self.config.ports.user_objects.as_ref().is_some_and(|p|p.supports_mkdir(bucket)),"max_upload_bytes":self.config.ports.uploads.as_ref().map_or(super::storage::MAX_UPLOAD,|p|p.max_bytes()),"resumable":self.config.ports.uploads.is_some()}),
+            &serde_json::json!({"objects":objects,"prefixes":page.prefixes,"next_cursor":page.next_cursor,"can_upload":can_upload,"can_mkdir":can_upload&&self.user_objects.as_ref().is_some_and(|p|p.supports_mkdir(bucket)),"max_upload_bytes":self.uploads.as_ref().map_or(super::storage::MAX_UPLOAD,|p|p.max_bytes()),"resumable":self.uploads.is_some()}),
         )
     }
 }
@@ -194,8 +194,8 @@ where
 }
 
 fn visible_catalog_buckets(
-    catalog: &dyn crate::user::Catalog,
-    access: &crate::user::Access,
+    catalog: &dyn crate::user_storage::Catalog,
+    access: &auth::user::Access,
 ) -> Result<Vec<String>> {
     let names = catalog.buckets();
     if names.len() > 128

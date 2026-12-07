@@ -1,14 +1,19 @@
-//! Stateless remote S3 bucket & POSIX file-share adapters for `gamja-console`
-//! over `PooledObjectClient`, `PooledFilesClient`, and `PooledCatalogClient`
+//! Stateless remote S3 bucket & POSIX file-share adapters and user-browsing ports
+//! for `gamja-console` over `PooledObjectClient`, `PooledFilesClient`, and `PooledCatalogClient`
 //! (zero local `pool`, `volume`, `kv`, or `filesystem` dependencies).
 
-mod buckets;
+pub mod catalog;
+pub mod listing;
+pub mod registry;
+pub mod remote_buckets;
 mod share_usage;
 mod shares;
 #[cfg(test)]
 mod tests;
+pub mod uploads;
 
-pub use buckets::RemoteBucketStorage;
+pub use catalog::{Catalog, Entry, Page};
+pub use remote_buckets::RemoteBucketStorage;
 pub use shares::RemoteFileShareStorage;
 
 use contracts::{

@@ -1,10 +1,9 @@
-use crate::Authority;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::{Request, Response};
 use model::{Error, Result};
 
-pub(super) fn request_cookie<B>(request: &Request<B>, name: &str) -> Option<String> {
+pub fn request_cookie<B>(request: &Request<B>, name: &str) -> Option<String> {
     let value = request.headers().get("cookie")?.to_str().ok()?;
     if value.len() > 2048 {
         return None;
@@ -22,7 +21,7 @@ pub(super) fn request_cookie<B>(request: &Request<B>, name: &str) -> Option<Stri
     }
     found
 }
-pub(super) async fn body<B>(request: Request<B>) -> Result<Bytes>
+pub async fn body<B>(request: Request<B>) -> Result<Bytes>
 where
     B: BodyExt<Data = Bytes>,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
@@ -31,7 +30,7 @@ where
         .await
         .map_err(Error::from)
 }
-pub(super) async fn body_json<T: serde::de::DeserializeOwned, B>(request: Request<B>) -> Result<T>
+pub async fn body_json<T: serde::de::DeserializeOwned, B>(request: Request<B>) -> Result<T>
 where
     B: BodyExt<Data = Bytes>,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
@@ -39,7 +38,7 @@ where
     serde_json::from_slice(&body(request).await?)
         .map_err(|_| Error::InvalidArgument("invalid JSON body".into()))
 }
-pub(crate) fn form(bytes: &[u8]) -> Result<std::collections::BTreeMap<String, String>> {
+pub fn form(bytes: &[u8]) -> Result<std::collections::BTreeMap<String, String>> {
     let mut fields = std::collections::BTreeMap::new();
     for (key, value) in url::form_urlencoded::parse(bytes) {
         if fields.len() >= 160
@@ -55,7 +54,7 @@ pub(crate) fn form(bytes: &[u8]) -> Result<std::collections::BTreeMap<String, St
     }
     Ok(fields)
 }
-pub(super) fn field<'a>(
+pub fn field<'a>(
     fields: &'a std::collections::BTreeMap<String, String>,
     key: &str,
 ) -> Result<&'a str> {
@@ -64,7 +63,7 @@ pub(super) fn field<'a>(
         .map(String::as_str)
         .ok_or(Error::InvalidArgument("missing required form field".into()))
 }
-pub(crate) fn bytes_response(
+pub fn bytes_response(
     status: u16,
     content_type: Option<&'static str>,
     body: Bytes,
@@ -89,7 +88,7 @@ pub(crate) fn bytes_response(
     response
 }
 
-pub(crate) fn text(status: u16, value: &str) -> Response<Full<Bytes>> {
+pub fn text(status: u16, value: &str) -> Response<Full<Bytes>> {
     bytes_response(status, None, Bytes::copy_from_slice(value.as_bytes()))
 }
 
@@ -113,11 +112,11 @@ pub(crate) fn json_status(
     ))
 }
 
-pub(crate) fn json(value: &impl serde::Serialize) -> Result<Response<Full<Bytes>>> {
+pub fn json(value: &impl serde::Serialize) -> Result<Response<Full<Bytes>>> {
     json_status(http::StatusCode::OK, value)
 }
 
-pub(super) fn checked_security_headers<B>(response: &mut Response<B>) {
+pub fn checked_security_headers<B>(response: &mut Response<B>) {
     for (name, value) in [
         (
             http::header::CONTENT_SECURITY_POLICY,
@@ -142,7 +141,7 @@ pub(super) fn checked_security_headers<B>(response: &mut Response<B>) {
     }
 }
 
-pub(super) fn json_no_store_response(
+pub fn json_no_store_response(
     bytes: Vec<u8>,
     max_bytes: usize,
     err_msg: &'static str,
@@ -159,7 +158,7 @@ pub(super) fn json_no_store_response(
     Ok(response)
 }
 
-pub(super) fn catalog_json(value: &impl serde::Serialize) -> Result<Response<Full<Bytes>>> {
+pub fn catalog_json(value: &impl serde::Serialize) -> Result<Response<Full<Bytes>>> {
     struct Buffer(Vec<u8>);
     impl std::io::Write for Buffer {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -179,18 +178,6 @@ pub(super) fn catalog_json(value: &impl serde::Serialize) -> Result<Response<Ful
     json_no_store_response(buffer.0, usize::MAX, "catalog response exceeds512KiB")
 }
 
-impl Authority {
-    pub(super) async fn require_console_action(
-        &self,
-        cookie: &str,
-        csrf: Option<&str>,
-        action: &str,
-        resource: &str,
-    ) -> Result<(String, crate::user::Access)> {
-        self.authorize_privileged_action(cookie, csrf, action, resource)
-            .await
-    }
-}
 pub(super) fn set_cookie(
     response: &mut Response<Full<Bytes>>,
     name: &str,

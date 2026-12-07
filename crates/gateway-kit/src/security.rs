@@ -24,6 +24,9 @@ use std::{
 };
 use transport::AgentPool;
 
+#[cfg(feature = "sigv4")]
+pub use auth::http::front_door::{FrontDoorTransport, TrustedProxy};
+
 /// Default interval between stateless gateway security sync ticks (`1s`).
 pub const DEFAULT_SECURITY_SYNC_INTERVAL: Duration = Duration::from_secs(1);
 

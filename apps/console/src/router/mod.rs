@@ -24,6 +24,7 @@ use crate::{
     auth_ops::ConsoleAuthService,
     autopilot_proxy::AutopilotProxy,
     config::ConsoleConfig,
+    console_http::{ConsoleHttpHandler, ConsoleUi},
     ops_proxy::{OpsProxyService, ports::OpsEventsBackend},
     shared::{
         auth_gate::{ConsoleHttpAuth, authorize_http_caller, require_authorized},
@@ -31,10 +32,7 @@ use crate::{
     },
     user_ops::UserOpsService,
 };
-use auth::{
-    Authority,
-    http::{HttpReply, console::ConsoleUi},
-};
+use auth::{Authority, http::HttpReply};
 use bytes::Bytes;
 use console_ui::is_console_ui_api_route;
 use http::{Method, Request, Response};
@@ -121,6 +119,7 @@ pub struct ConsoleRouterParams {
     pub authority: Arc<Authority>,
     pub auth_ops: Arc<ConsoleAuthService>,
     pub console_ui: Arc<dyn ConsoleUi>,
+    pub console_http: Arc<ConsoleHttpHandler>,
     pub autopilot: Arc<AutopilotProxy>,
     pub ops: Arc<OpsProxyService>,
     pub shield: Arc<ConsoleShieldService>,
@@ -135,6 +134,7 @@ pub async fn start_router(params: ConsoleRouterParams) -> Result<ConsoleHttpServ
         authority,
         auth_ops,
         console_ui,
+        console_http,
         autopilot,
         ops,
         shield,
@@ -154,6 +154,7 @@ pub async fn start_router(params: ConsoleRouterParams) -> Result<ConsoleHttpServ
         authority,
         auth_ops,
         console_ui,
+        console_http,
         autopilot,
         ops,
         sse_hub,
@@ -210,6 +211,7 @@ pub(super) struct RouterState {
     pub(super) authority: Arc<Authority>,
     pub(super) auth_ops: Arc<ConsoleAuthService>,
     console_ui: Arc<dyn ConsoleUi>,
+    console_http: Arc<ConsoleHttpHandler>,
     pub(super) autopilot: Arc<AutopilotProxy>,
     pub(super) ops: Arc<OpsProxyService>,
     sse_hub: Arc<sse_hub::OutboxSseHub>,
@@ -273,8 +275,10 @@ impl RouterState {
                 Ok(resp) => resp,
                 Err(err) => user::map_user_error_response(&err),
             })
+        } else if ConsoleHttpHandler::handles_path(path) {
+            self.dispatch_with_gate(req, peer, true).await
         } else {
-            self.delegate_to_authority(req, peer).await
+            self.dispatch_with_gate(req, peer, false).await
         }
     }
 
@@ -304,7 +308,12 @@ impl RouterState {
         Ok(())
     }
 
-    async fn delegate_to_authority(&self, req: Request<Incoming>, peer: IpAddr) -> HttpReply {
+    async fn dispatch_with_gate(
+        &self,
+        req: Request<Incoming>,
+        peer: IpAddr,
+        to_console_http: bool,
+    ) -> HttpReply {
         let branch_hdr = match parse_branch_header(req.headers()) {
             Ok(v) => v,
             Err(err) => return into_http_reply(map_error_response(&err)),
@@ -357,7 +366,11 @@ impl RouterState {
                 return into_http_reply(user::map_user_error_response(&err));
             }
         }
-        self.authority.handle_http_request(req, peer).await
+        if to_console_http {
+            self.console_http.handle_http_request(req, peer).await
+        } else {
+            self.authority.handle_http_request(req, peer).await
+        }
     }
 
     async fn handle_admin_console_route(

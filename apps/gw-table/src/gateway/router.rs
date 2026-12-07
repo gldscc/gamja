@@ -10,10 +10,13 @@ use crate::{
     vector::VectorGatewayBackend,
 };
 use bytes::Bytes;
+use gateway_kit::{
+    http::{Http1ServerConfig, serve_http1},
+    security::FrontDoorTransport,
+};
 use http::{Request, Response, StatusCode, header};
 use http_body_util::Full;
-use hyper::{body::Incoming, service::service_fn};
-use hyper_util::rt::TokioIo;
+use hyper::body::Incoming;
 use model::{Error, Result};
 use serde_json::Value;
 use std::{
@@ -23,10 +26,7 @@ use std::{
     },
     time::Duration,
 };
-use tokio::{
-    net::TcpListener,
-    sync::{Semaphore, watch},
-};
+use tokio::{net::TcpListener, sync::watch};
 
 /// Shared gateway request context used by the HTTP/1.1 listener and tests.
 pub struct GatewayApp {
@@ -82,10 +82,13 @@ impl GatewayApp {
         let path = parts.uri.path();
         let query = parts.uri.query().unwrap_or("");
         let method = parts.method.as_str();
-        let source_ip = parts
+        let peer_ip = parts
             .extensions
             .get::<std::net::SocketAddr>()
-            .map(|addr| addr.ip());
+            .map(std::net::SocketAddr::ip);
+        let transport = self
+            .verifier
+            .resolve_transport(peer_ip, &parts.headers, false);
 
         let route = match parse_route(&parts.method, path) {
             Ok(r) => r,
@@ -101,7 +104,7 @@ impl GatewayApp {
                     headers: &parts.headers,
                     body: &body_bytes,
                 };
-                self.handle_dynamo_post(request, source_ip, &req_id).await
+                self.handle_dynamo_post(request, transport, &req_id).await
             }
         }
     }
@@ -109,7 +112,7 @@ impl GatewayApp {
     async fn handle_dynamo_post(
         self: &Arc<Self>,
         request: SigV4Request<'_>,
-        source_ip: Option<std::net::IpAddr>,
+        transport: FrontDoorTransport,
         req_id: &str,
     ) -> Response<Full<Bytes>> {
         let target = match extract_amz_target(request.headers) {
@@ -133,8 +136,8 @@ impl GatewayApp {
             op: Some(auth_meta.op),
             body: Some(&json_body),
             executor: Some(&self.executor),
-            source_ip,
-            secure_transport: Some(false),
+            source_ip: transport.source_ip,
+            secure_transport: transport.secure_transport,
         };
         if let Err(err) = self
             .authorize_tables(
@@ -296,72 +299,22 @@ pub async fn serve_http_with_drain_timeout(
     max_connections: usize,
     header_timeout: Duration,
     drain_timeout: Duration,
-    mut stopping: watch::Receiver<bool>,
+    stopping: watch::Receiver<bool>,
 ) -> Result<()> {
-    if *stopping.borrow() {
-        return Ok(());
-    }
-    let max_conns = max_connections.max(1);
-    let conn_limit = Arc::new(Semaphore::new(max_conns));
-    let mut conns = tokio::task::JoinSet::new();
-
-    loop {
-        tokio::select! {
-            biased;
-            res = stopping.changed() => {
-                if res.is_err() || *stopping.borrow() {
-                    break;
-                }
-            }
-            Some(_) = conns.join_next(), if !conns.is_empty() => {}
-            (stream, _) = streaming::net::accept_resilient(&listener), if conns.len() < max_conns => {
-                if *stopping.borrow() {
-                    drop(stream);
-                    break;
-                }
-                let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
-                    drop(stream);
-                    continue;
-                };
-                let app_clone = Arc::clone(&app);
-                let mut conn_stop = stopping.clone();
-                let peer_addr = stream.peer_addr().ok();
-                conns.spawn(async move {
-                    let _permit = permit;
-                    let io = TokioIo::new(stream);
-                    let mut builder = transport::hardened_http1_builder();
-                    builder
-                        .keep_alive(true)
-                        .header_read_timeout(header_timeout);
-                    let svc = service_fn(move |mut req: Request<Incoming>| {
-                        if let Some(addr) = peer_addr {
-                            req.extensions_mut().insert(addr);
-                        }
-                        let app = Arc::clone(&app_clone);
-                        async move { Ok::<_, std::convert::Infallible>(app.handle_http(req).await) }
-                    });
-                    let conn = builder.serve_connection(io, svc);
-                    tokio::pin!(conn);
-                    tokio::select! {
-                        _ = conn.as_mut() => {}
-                        _ = transport::wait_for_shutdown_signal(&mut conn_stop) => {
-                            conn.as_mut().graceful_shutdown();
-                            let _ = tokio::time::timeout(drain_timeout, conn.as_mut()).await;
-                        }
-                    }
-                });
-            }
-        }
-        while conns.try_join_next().is_some() {}
-    }
-
-    let _ = tokio::time::timeout(drain_timeout, async {
-        while conns.join_next().await.is_some() {}
-    })
-    .await;
-    conns.abort_all();
-    while conns.join_next().await.is_some() {}
-    Ok(())
+    serve_http1(
+        listener,
+        Http1ServerConfig {
+            max_connections,
+            header_timeout,
+            drain_timeout,
+        },
+        stopping,
+        move |req, _peer| {
+            let app = Arc::clone(&app);
+            async move { app.handle_http(req).await }
+        },
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -466,5 +419,149 @@ mod tests {
             .expect("server did not shut down cleanly")
             .unwrap();
         assert!(res.is_ok());
+    }
+
+    #[tokio::test]
+    async fn trusted_proxy_headers_populate_aws_secure_transport_and_source_ip() {
+        use crate::auth_sigv4::{SigV4Credentials, sign_v4};
+        use contracts::{table::PlatformTableClient, test_support::MemTable};
+        use gateway_kit::security::TrustedProxy;
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let tables = PlatformTableClient::from_unified(Arc::new(MemTable::new()));
+        let mut auth_cfg = auth::Config::new("http://127.0.0.1:8080").unwrap();
+        auth_cfg.network.allow_insecure_loopback = true;
+        auth_cfg.network.trusted_proxy_ips = vec![IpAddr::V4(Ipv4Addr::LOCALHOST)];
+        auth_cfg.providers.bootstrap_admin_password =
+            Some(zeroize::Zeroizing::new("GwTable-Proxy-Test-1234!".into()));
+        let authority = auth::Authority::new(tables, auth_cfg).await.unwrap();
+        let sess = authority
+            .local_login(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                "admin",
+                zeroize::Zeroizing::new("GwTable-Proxy-Test-1234!".into()),
+            )
+            .await
+            .unwrap();
+        let created = authority
+            .create_static_key(
+                &sess.cookie,
+                &sess.csrf_token,
+                auth::static_key::CreateStaticKeyRequest {
+                    name: "https-ip-key".into(),
+                    description: "requires SecureTransport + SourceIp".into(),
+                    namespace: None,
+                    role_arn: None,
+                    policy_json: Some(
+                        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"dynamodb:ListTables","Resource":"*","Condition":{"Bool":{"aws:SecureTransport":"true"},"IpAddress":{"aws:SourceIp":"203.0.113.0/24"}}}]}"#
+                            .into(),
+                    ),
+                    expires_at: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let verifier = Arc::new(
+            SigV4Verifier::new("us-east-1", 300, Some(authority))
+                .unwrap()
+                .with_trusted_proxy(TrustedProxy::new(
+                    vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+                    Vec::new(),
+                )),
+        );
+        let body = b"{}";
+        let amz_date = "20260410T120000Z";
+        let now_secs = auth::sigv4::parse_amz_date(amz_date, &amz_date[..8]).unwrap();
+        let authz_hdr = sign_v4(
+            SigV4Credentials {
+                access_key: &created.access_key,
+                secret_key: created.secret_access_key.expose_secret(),
+                region: "us-east-1",
+                service: "dynamodb",
+            },
+            "POST",
+            "/",
+            "localhost",
+            amz_date,
+            Some("DynamoDB_20120810.ListTables"),
+            body,
+        );
+        let payload_hash = crate::auth_sigv4::sha256_hex(body);
+        let mut headers = http::HeaderMap::new();
+        headers.insert("host", "localhost".parse().unwrap());
+        headers.insert(
+            contracts::headers::amz::CONTENT_SHA256,
+            payload_hash.parse().unwrap(),
+        );
+        headers.insert(contracts::headers::amz::DATE, amz_date.parse().unwrap());
+        headers.insert(
+            contracts::headers::amz::TARGET,
+            "DynamoDB_20120810.ListTables".parse().unwrap(),
+        );
+        headers.insert(http::header::AUTHORIZATION, authz_hdr.parse().unwrap());
+        headers.insert("x-forwarded-proto", "https".parse().unwrap());
+        headers.insert("x-forwarded-for", "203.0.113.44".parse().unwrap());
+
+        let sig_req = SigV4Request {
+            method: "POST",
+            path: "/",
+            query: "",
+            headers: &headers,
+            body,
+        };
+
+        // 1. Trusted proxy peer: resolves aws:SecureTransport=true and aws:SourceIp=203.0.113.44 -> ALLOW.
+        let ok_transport =
+            verifier.resolve_transport(Some(IpAddr::V4(Ipv4Addr::LOCALHOST)), &headers, false);
+        assert_eq!(ok_transport.secure_transport, Some(true));
+        assert_eq!(
+            ok_transport.source_ip,
+            Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 44)))
+        );
+        verifier
+            .verify_and_authorize_ctx_at(
+                sig_req,
+                "dynamodb:ListTables",
+                None,
+                false,
+                &TableAuthContext {
+                    source_ip: ok_transport.source_ip,
+                    secure_transport: ok_transport.secure_transport,
+                    ..Default::default()
+                },
+                now_secs,
+            )
+            .await
+            .expect("trusted HTTPS proxy + matching source IP must allow");
+
+        // 2. Untrusted peer spoofing X-Forwarded-Proto & X-Forwarded-For -> DENY.
+        let untrusted = verifier.resolve_transport(
+            Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9))),
+            &headers,
+            false,
+        );
+        assert_eq!(untrusted.secure_transport, Some(false));
+        assert_eq!(
+            untrusted.source_ip,
+            Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9)))
+        );
+        assert!(
+            verifier
+                .verify_and_authorize_ctx_at(
+                    sig_req,
+                    "dynamodb:ListTables",
+                    None,
+                    false,
+                    &TableAuthContext {
+                        source_ip: untrusted.source_ip,
+                        secure_transport: untrusted.secure_transport,
+                        ..Default::default()
+                    },
+                    now_secs,
+                )
+                .await
+                .is_err()
+        );
     }
 }

@@ -5,13 +5,14 @@ use crate::config::IdVaultAppConfig;
 use bytes::Bytes;
 use contracts::{agent::NodeState, table::TablePort};
 use gateway_kit::{
-    DEFAULT_SECURITY_SYNC_INTERVAL, GatewayDrainSpec, drain_async_gateway, listener_exit_future,
+    DEFAULT_SECURITY_SYNC_INTERVAL, GatewayDrainSpec, drain_async_gateway,
+    http::{Http1ServerConfig, serve_http1},
+    listener_exit_future,
     security::{open_gateway_authority, sync_security_state_tracked},
 };
 use http::{Request, Response, StatusCode, header};
 use http_body_util::Full;
-use hyper::{body::Incoming, service::service_fn};
-use hyper_util::rt::TokioIo;
+use hyper::body::Incoming;
 use id_vault::{
     IdVaultConfig, IdVaultService,
     crypto::{ShamirUnsealProvider, StaticAutoUnseal, UnsealProvider},
@@ -31,7 +32,7 @@ use std::{
 };
 use tokio::{
     net::TcpListener,
-    sync::{Semaphore, oneshot, watch},
+    sync::{oneshot, watch},
     task::JoinHandle,
 };
 use transport::{
@@ -157,10 +158,11 @@ impl IdVaultNode {
         let (exited_tx, exited_rx) = oneshot::channel();
         let l_slot = Arc::clone(&slot);
         let l_ready = Arc::clone(&ready);
-        let mut l_stop = stop_rx.clone();
+        let l_stop = stop_rx.clone();
         let max_conns = config.max_connections.max(1);
+        let drain_timeout = Duration::from_secs(config.drain_timeout_seconds);
         let listener_task = tokio::spawn(async move {
-            let res = serve_http(listener, l_slot, l_ready, max_conns, &mut l_stop).await;
+            let res = serve_http(listener, l_slot, l_ready, max_conns, drain_timeout, l_stop).await;
             let _ = exited_tx.send(());
             res
         });
@@ -385,39 +387,27 @@ async fn serve_http(
     slot: Arc<RuntimeSlot>,
     ready_gate: Arc<AtomicBool>,
     max_conns: usize,
-    stop: &mut watch::Receiver<bool>,
+    drain_timeout: Duration,
+    stop: watch::Receiver<bool>,
 ) -> Result<()> {
-    let permits = Arc::new(Semaphore::new(max_conns));
-    loop {
-        tokio::select! {
-            biased;
-            _ = stop.changed() => break,
-            (stream, peer) = streaming::net::accept_resilient(&listener) => {
-                let Ok(permit) = permits.clone().try_acquire_owned() else {
-                    drop(stream);
-                    continue;
-                };
-                let slot = Arc::clone(&slot);
-                let gate = Arc::clone(&ready_gate);
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    let io = TokioIo::new(stream);
-                    let service = service_fn(move |req: Request<Incoming>| {
-                        let slot = Arc::clone(&slot);
-                        let gate = Arc::clone(&gate);
-                        async move {
-                            let resp = route_node_request(slot, gate, req, peer.ip()).await;
-                            Ok::<_, hyper::Error>(resp)
-                        }
-                    });
-                    let _ = hyper::server::conn::http1::Builder::new()
-                        .serve_connection(io, service)
-                        .await;
-                });
-            }
-        }
-    }
-    Ok(())
+    serve_http1(
+        listener,
+        Http1ServerConfig {
+            max_connections: max_conns,
+            header_timeout: Duration::from_secs(15),
+            drain_timeout,
+        },
+        stop,
+        move |req, peer| {
+            let slot = Arc::clone(&slot);
+            let gate = Arc::clone(&ready_gate);
+            let remote_ip = peer
+                .map(|addr| addr.ip())
+                .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+            async move { route_node_request(slot, gate, req, remote_ip).await }
+        },
+    )
+    .await
 }
 
 async fn route_node_request(

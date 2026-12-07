@@ -1,5 +1,6 @@
 //! Bounded, permission-filtered prefix pages. No data-sized folder set or cursor history.
-use super::{Access, Catalog, Entry, Page};
+use super::catalog::{Catalog, Entry, Page};
+use auth::user::Access;
 use model::{Error, Result};
 use serde::Serialize;
 
@@ -156,15 +157,16 @@ mod tests {
         }
     }
     fn access() -> Access {
-        let authz_store = std::sync::Arc::new(
-            crate::authz::AuthzStore::new(crate::test_support::mem_tables(), Default::default())
-                .unwrap(),
-        );
-        let actor = crate::authz::ActorAuthority::root();
+        let tables = contracts::table::PlatformTableClient::from_unified(std::sync::Arc::new(
+            contracts::test_support::MemTable::new(),
+        ));
+        let authz_store =
+            std::sync::Arc::new(auth::authz::AuthzStore::new(tables, Default::default()).unwrap());
+        let actor = auth::authz::ActorAuthority::root();
         authz_store
             .upsert_namespace(
                 &actor,
-                crate::authz::UpsertNamespaceInput {
+                auth::authz::UpsertNamespaceInput {
                     namespace: "root".into(),
                     display_name: None,
                     description: None,
@@ -175,7 +177,7 @@ mod tests {
         authz_store
             .upsert_role(
                 &actor,
-                crate::authz::UpsertRoleInput {
+                auth::authz::UpsertRoleInput {
                     namespace: "root".into(),
                     name: "reader".into(),
                     description: None,
@@ -189,25 +191,39 @@ mod tests {
                 },
             )
             .unwrap();
-        let authorizer = std::sync::Arc::new(crate::authz::Authorizer::new(
+        let authorizer = std::sync::Arc::new(auth::authz::Authorizer::new(
             authz_store,
             std::sync::Arc::new(contracts::QuarantineSet::new()),
-            std::sync::Arc::new(crate::authz::DenialEmitter::new(
+            std::sync::Arc::new(auth::authz::DenialEmitter::new(
                 std::time::Duration::from_secs(60),
                 None,
             )),
             0,
             64 * 1024,
         ));
-        let principal = crate::authz::build_session_principal(
-            &crate::identity::Identity {
-                issuer: "https://idp".into(),
-                subject: "reader".into(),
-                ..Default::default()
+        let principal = contracts::authz::Principal::authenticated(
+            contracts::authz::AuthenticatedPrincipalSpec {
+                kind: contracts::authz::PrincipalKind::RoleSession,
+                arn: "arn:gamja:iam::root:role/reader".into(),
+                namespace: "root".into(),
+                userid: "reader".into(),
+                role_name: Some("reader".into()),
+                role_session_name: Some("reader".into()),
+                source_identity: None,
+                issuer: Some("https://idp".into()),
+                sub: Some("reader".into()),
+                aud: Vec::new(),
+                tags: std::collections::BTreeMap::new(),
+                transitive_tag_keys: Vec::new(),
+                claims: std::collections::BTreeMap::new(),
+                auth_method: contracts::authz::AuthMethod::OidcCookie,
+                expires_at: None,
+                revocation_epoch: None,
+                scim_active: true,
+                access_key_id: None,
+                service_account_id: None,
+                peer_node_id: None,
             },
-            "arn:gamja:iam::root:role/reader",
-            "root",
-            "reader",
         )
         .unwrap();
         Access {

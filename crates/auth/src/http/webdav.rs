@@ -32,7 +32,7 @@ impl Authority {
             Ok(response) => response,
             Err(error) => {
                 if let Some((status, message)) = super::quarantine_denial(&error) {
-                    return storage::transfer::boxed(text(status, message));
+                    return super::boxed_reply(text(status, message));
                 }
                 let status = match error {
                     Error::Conflict(_) | Error::ResourceExhausted(_) => 503,
@@ -47,7 +47,7 @@ impl Authority {
                         ),
                     );
                 }
-                storage::transfer::boxed(r)
+                super::boxed_reply(r)
             }
         }
     }

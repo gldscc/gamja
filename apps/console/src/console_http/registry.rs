@@ -1,6 +1,6 @@
 //! Registry metadata stays behind the signed console session and repository authorization boundary.
 use super::*;
-use crate::user::registry::{Grants, Registry};
+use crate::user_storage::registry::{Grants, Registry};
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Query {
@@ -21,8 +21,8 @@ struct Command {
     revision: Option<String>,
 }
 struct Access {
-    policy: crate::user::Access,
-    identity: Option<crate::identity::Identity>,
+    policy: auth::user::Access,
+    identity: Option<auth::identity::Identity>,
     port: Arc<dyn Registry>,
 }
 impl Access {
@@ -48,17 +48,13 @@ impl Access {
                 || self.policy.allows_registry(action, repo))
     }
 }
-impl Authority {
+impl ConsoleHttpHandler {
     async fn registry_work<T: Send + 'static>(
         &self,
         port: Arc<dyn Registry>,
         f: impl FnOnce(&dyn Registry) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        let permit = self
-            .catalog_slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Error::ResourceExhausted("registry metadata workers busy".into()))?;
+        let permit = self.authority.try_acquire_catalog_slot()?;
         tokio::task::spawn_blocking(move || {
             let result = f(port.as_ref());
             drop(port);
@@ -78,15 +74,15 @@ impl Authority {
         B: BodyExt<Data = Bytes>,
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
-        if self.config.ports.console.is_none() {
-            return Err(Error::NotFound);
-        }
-        let _permit = self.enter()?;
-        let policy = self.session_access(cookie, Some(csrf)).await?;
-        let Some(port) = self.config.ports.user_registry.clone() else {
+        let _permit = self.authority.enter_http_request()?;
+        let policy = self
+            .authority
+            .resolve_session_access(cookie, Some(csrf))
+            .await?;
+        let Some(port) = self.user_registry.clone() else {
             return json(&serde_json::json!({"configured":false,"items":[],"next_cursor":null}));
         };
-        let identity = self.session_identity(cookie).await?;
+        let identity = self.authority.resolve_session_identity(cookie).await?;
         let access = Access {
             policy,
             identity,
@@ -98,42 +94,6 @@ impl Authority {
         self.registry_query_response(request, cookie, &access).await
     }
 
-    /// Create an OCI registry repository directly in-process via `user_registry` without HTTP hop.
-    pub async fn create_user_registry_repository(
-        &self,
-        cookie: &str,
-        csrf: &str,
-        repository: &str,
-    ) -> Result<bool> {
-        let _permit = self.enter()?;
-        if repository.len() > 255 {
-            return Err(Error::InvalidArgument("repository too long".into()));
-        }
-        let Some(port) = self.config.ports.user_registry.clone() else {
-            return Ok(false);
-        };
-        if !cookie.is_empty() {
-            let policy = self.session_access(cookie, Some(csrf)).await?;
-            self.check_write_allowed(&policy.principal, Some(&policy.upload_owner))?;
-            let identity = self.session_identity(cookie).await?;
-            let access = Access {
-                policy,
-                identity,
-                port: port.clone(),
-            };
-            let grants = access.grants(Some(repository));
-            if !access.allows("push", repository, grants.push) {
-                return Err(Error::Unauthorized);
-            }
-        } else {
-            self.check_write_allowed("sts-caller", None)?;
-        }
-        let repo = repository.to_owned();
-        self.registry_work(port, move |p| p.create_repository(&repo))
-            .await?;
-        Ok(true)
-    }
-
     async fn registry_command_response<B>(
         &self,
         request: Request<B>,
@@ -143,7 +103,10 @@ impl Authority {
         B: BodyExt<Data = Bytes>,
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
-        self.check_write_allowed(&access.policy.principal, Some(&access.policy.upload_owner))?;
+        self.authority.check_principal_write_allowed(
+            &access.policy.principal,
+            Some(&access.policy.upload_owner),
+        )?;
         let c: Command = body_json(request).await?;
         if c.repository.len() > 255 {
             return Err(Error::InvalidArgument("repository too long".into()));
@@ -192,7 +155,10 @@ impl Authority {
         B: BodyExt<Data = Bytes>,
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
-        self.check_read_allowed(&access.policy.principal, Some(&access.policy.upload_owner))?;
+        self.authority.check_principal_read_allowed(
+            &access.policy.principal,
+            Some(&access.policy.upload_owner),
+        )?;
         let q: Query = body_json(request).await?;
         validate_registry_query(&q)?;
         let grants = access.grants(q.repository.as_deref());
@@ -214,7 +180,10 @@ impl Authority {
         let after = q
             .after
             .as_deref()
-            .map(|c| self.open_cursor(cookie, scope, &cursor_scope, &revision, c))
+            .map(|c| {
+                self.authority
+                    .open_cursor(cookie, scope, &cursor_scope, &revision, c)
+            })
             .transpose()?;
         let cursor = RegistryCursor {
             cookie,
@@ -304,7 +273,15 @@ impl Authority {
         }
         page.next_cursor = page
             .next_cursor
-            .map(|c| self.seal_cursor(cursor.cookie, cursor.scope, &caps.repo, cursor.revision, &c))
+            .map(|c| {
+                self.authority.seal_cursor(
+                    cursor.cookie,
+                    cursor.scope,
+                    &caps.repo,
+                    cursor.revision,
+                    &c,
+                )
+            })
             .transpose()?;
         catalog_json(&serde_json::json!({
             "configured": true,
@@ -353,7 +330,7 @@ impl Authority {
         page.next_cursor = page
             .next_cursor
             .map(|c| {
-                self.seal_cursor(
+                self.authority.seal_cursor(
                     cursor.cookie,
                     cursor.scope,
                     cursor.cursor_scope,

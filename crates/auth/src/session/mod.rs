@@ -243,20 +243,6 @@ impl Authority {
                 })
                 .await;
         }
-        if self
-            .config
-            .ports
-            .user_registry
-            .as_ref()
-            .is_some_and(|p| p.has_native_grants() && p.grants(&identity, None).any_access)
-        {
-            return self
-                .create_session(Principal::External {
-                    identity: Box::new(identity),
-                    role_arn: "oidc:registry".into(),
-                })
-                .await;
-        }
         Err(Error::Unauthorized)
     }
     /// Bounded maintenance; callers retain the returned cursor between passes.

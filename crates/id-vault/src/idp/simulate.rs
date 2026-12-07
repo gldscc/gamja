@@ -117,6 +117,8 @@ pub fn simulate_token(
                     expires_at_sec: None,
                     access_key_id: None,
                     signing_session: None,
+                    source_ip: None,
+                    secure_transport: None,
                 };
                 action_allowed = Some(
                     iam.authorize_caller(&caller, action, resource, &req.session_tags)

@@ -339,8 +339,10 @@ fn presign_v4_matches_aws_official_s3_vector_and_handles_sts_sorting_and_encodin
         sha256_hex(expected_canon.as_bytes())
     );
     let k_signing = derive_signing_key(SK, "20231114", "us-east-1", "s3");
-    let expected_sig =
-        model::hex::encode(&crypto::hmac_sha256(&*k_signing, expected_sts.as_bytes()));
+    let expected_sig = model::hex::encode(&model::crypto::hmac_sha256(
+        &*k_signing,
+        expected_sts.as_bytes(),
+    ));
     assert_eq!(sig_hex, expected_sig);
 
     // IPv6 host + endpoint path prefix.

@@ -41,7 +41,7 @@ pub async fn handle_aws_and_vault_route(
                 query,
                 headers,
                 body,
-                _remote_ip: remote_ip,
+                remote_ip,
             };
             let caller = match verify_sigv4(svc, ctx, &["secretsmanager"]).await {
                 Ok(c) => c,
@@ -64,7 +64,7 @@ pub async fn handle_aws_and_vault_route(
                 query,
                 headers,
                 body,
-                _remote_ip: remote_ip,
+                remote_ip,
             };
             let caller = match verify_sigv4(svc, ctx, &["kms"]).await {
                 Ok(c) => c,
@@ -95,7 +95,7 @@ pub async fn handle_aws_and_vault_route(
                 query,
                 headers,
                 body,
-                _remote_ip: remote_ip,
+                remote_ip,
             };
             match verify_sigv4(svc, ctx, &["sts"]).await {
                 Ok(c) => Some(c),
@@ -116,7 +116,7 @@ pub async fn handle_aws_and_vault_route(
             query,
             headers,
             body,
-            _remote_ip: remote_ip,
+            remote_ip,
         };
         let caller = match authenticate_sigv4_or_bearer(svc, ctx, &["secretsmanager"]).await {
             Ok(c) => c,
@@ -160,7 +160,7 @@ pub async fn handle_aws_and_vault_route(
             query,
             headers,
             body,
-            _remote_ip: remote_ip,
+            remote_ip,
         };
         let caller = match authenticate_sigv4_or_bearer(svc, ctx, &["pki"]).await {
             Ok(c) => c,
@@ -187,7 +187,7 @@ pub async fn handle_aws_and_vault_route(
             query,
             headers,
             body,
-            _remote_ip: remote_ip,
+            remote_ip,
         };
         let caller = match authenticate_sigv4_or_bearer(svc, ctx, &["ssh"]).await {
             Ok(c) => c,
@@ -236,7 +236,7 @@ struct HttpReqCtx<'a> {
     query: &'a str,
     headers: &'a HeaderMap,
     body: &'a Bytes,
-    _remote_ip: Option<IpAddr>,
+    remote_ip: Option<IpAddr>,
 }
 
 async fn verify_sigv4(
@@ -245,7 +245,7 @@ async fn verify_sigv4(
     services: &[&str],
 ) -> Result<VerifiedCaller> {
     svc.iam
-        .verify_sigv4(
+        .verify_sigv4_with_peer(
             SigV4Request {
                 method: ctx.method.as_str(),
                 path: ctx.path,
@@ -254,6 +254,7 @@ async fn verify_sigv4(
                 body: ctx.body.as_ref(),
             },
             services,
+            ctx.remote_ip,
         )
         .await
 }
@@ -306,6 +307,7 @@ async fn authenticate_sigv4_or_bearer(
         service_account_id: None,
         peer_node_id: None,
     })?;
+    let transport = svc.iam.resolve_transport(ctx.remote_ip, ctx.headers, false);
     Ok(VerifiedCaller {
         account_id: account_for_ns(&claims.tenant),
         principal,
@@ -317,6 +319,8 @@ async fn authenticate_sigv4_or_bearer(
         expires_at_sec: Some(claims.exp),
         access_key_id: None,
         signing_session: None,
+        source_ip: transport.source_ip,
+        secure_transport: transport.secure_transport,
     })
 }
 
