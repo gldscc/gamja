@@ -8,5 +8,5 @@ mod internal_bridge;
 mod v8_runtime;
 
 pub use credentials::{AuthorityRoleAssumer, ExecutionCredentialCache, RoleAssumer};
-pub use internal_bridge::HttpInternalPlatformBridge;
+pub use internal_bridge::{HttpInternalPlatformBridge, parse_internal_endpoint};
 pub use v8_runtime::V8FunctionRuntime;

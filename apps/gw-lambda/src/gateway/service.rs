@@ -1,0 +1,48 @@
+use auth::Authority;
+use contracts::ObjectService;
+use function::{
+    LambdaError, LambdaService,
+    runtime::{AuthorityRoleAssumer, HttpInternalPlatformBridge, V8FunctionRuntime},
+    store::{ObjectCodeBundleStore, PlatformFunctionMetadataStore},
+};
+use model::{DatasetId, Error, Result};
+use std::sync::Arc;
+use transport::http_client::{HttpClient, HttpClientConfig};
+
+use crate::LambdaGatewayConfig;
+
+pub type GatewayService =
+    LambdaService<PlatformFunctionMetadataStore, ObjectCodeBundleStore, V8FunctionRuntime>;
+
+pub fn build_service(
+    config: &LambdaGatewayConfig,
+    metadata: PlatformFunctionMetadataStore,
+    objects: Arc<dyn ObjectService>,
+    authority: Arc<Authority>,
+) -> Result<Arc<GatewayService>> {
+    let policy = config.runtime_policy();
+    let bundles = ObjectCodeBundleStore::new(objects, DatasetId::SYSTEM, policy.code_cache_bytes);
+    let endpoints = &config.internal_gateways;
+    let bridge = HttpInternalPlatformBridge::new(
+        config.region.clone(),
+        endpoints.s3_endpoint.clone(),
+        endpoints.sqs_endpoint.clone(),
+        endpoints.table_endpoint.clone(),
+        HttpClient::new(HttpClientConfig::default())?,
+        config.max_payload_bytes,
+    )
+    .map_err(startup_error)?;
+    let runtime = V8FunctionRuntime::with_egress_policy(
+        config.region.clone(),
+        policy.clone(),
+        Arc::new(AuthorityRoleAssumer::new(authority)),
+        Arc::new(bridge),
+        config.egress.policy(),
+    )
+    .map_err(startup_error)?;
+    LambdaService::new(&config.region, policy, metadata, bundles, runtime).map(Arc::new)
+}
+
+pub(super) fn startup_error(error: LambdaError) -> Error {
+    Error::backend(error)
+}

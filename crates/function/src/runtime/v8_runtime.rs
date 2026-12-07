@@ -94,15 +94,24 @@ impl V8FunctionRuntime {
         assumer: Arc<dyn RoleAssumer>,
         bridge: Arc<dyn InternalPlatformBridge>,
     ) -> LambdaResult<Self> {
+        let egress = EgressPolicy {
+            max_response_bytes: policy.max_payload_bytes,
+            ..EgressPolicy::default()
+        };
+        Self::with_egress_policy(region, policy, assumer, bridge, egress)
+    }
+
+    pub fn with_egress_policy(
+        region: String,
+        policy: RuntimePolicyConfig,
+        assumer: Arc<dyn RoleAssumer>,
+        bridge: Arc<dyn InternalPlatformBridge>,
+        egress: EgressPolicy,
+    ) -> LambdaResult<Self> {
         policy.validate().map_err(LambdaError::from)?;
         let egress = policy
             .egress_enabled
-            .then(|| {
-                SafeEgressClient::new(EgressPolicy {
-                    max_response_bytes: policy.max_payload_bytes,
-                    ..EgressPolicy::default()
-                })
-            })
+            .then(|| SafeEgressClient::new(egress))
             .transpose()
             .map_err(LambdaError::from)?;
         Ok(Self {

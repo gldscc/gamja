@@ -19,7 +19,7 @@ Every workspace member is explicitly classified in `crates/contracts/tests/archi
 | `L3StorageFabric` | `branch`, `replication`, `filesystem`, `objects`, `table` | Copy-on-write branching, quorum replication, POSIX filesystem, object engine, and table/Auto-RAG engine |
 | `L4PoolAndControl` | `pool`, `auth`, `autopilot`, `gateway-kit`, `dashboard`, `hooks` | Multi-device storage pool orchestration, RBAC/OIDC/SigV4 auth, autopilot advisor, shared gateway harness, console dashboard assets, webhook/alert engine |
 | `L5Protocols` | `s3`, `nfs`, `registry`, `webdav`, `function` | Protocol wire adapters over `contracts` ports (zero storage-engine dependencies) |
-| `L6Binaries` | `gamja`, `gamja-agent`, `gamja-autopilot`, `gamja-console`, `gamja-controller`, `gamja-csi`, `gamja-gw-nfs`, `gamja-gw-registry`, `gamja-gw-s3`, `gamja-gw-table`, `gamja-gw-webdav`, `bench` | MSA binary composition, configuration loading, and process entrypoints |
+| `L6Binaries` | `gamja`, `gamja-agent`, `gamja-autopilot`, `gamja-console`, `gamja-controller`, `gamja-csi`, `gamja-gw-lambda`, `gamja-gw-nfs`, `gamja-gw-registry`, `gamja-gw-s3`, `gamja-gw-table`, `gamja-gw-webdav`, `bench` | MSA binary composition, configuration loading, and process entrypoints |
 
 ### Domain Isolation Invariants
 

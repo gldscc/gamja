@@ -10,6 +10,8 @@ pub mod store;
 pub mod types;
 
 #[cfg(test)]
+mod passed_to_service_tests;
+#[cfg(test)]
 mod tests;
 
 pub use authorizer::{ActiveIssuerCheck, Authorizer, CredentialRevokedCheck};

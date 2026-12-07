@@ -261,7 +261,7 @@ jobs:
           name: gamja-test-archive
           path: ${{ runner.temp }}/archive
 
-      - name: Extract 11 MSA binaries from test archive
+      - name: Extract MSA binaries from test archive
         run: |
           mkdir -p "$RUNNER_TEMP/msa-bins"
           tar --zstd -xf "$RUNNER_TEMP/archive/gamja-tests.tar.zst" -C "$RUNNER_TEMP/msa-bins" \
@@ -276,6 +276,7 @@ jobs:
             target/debug/gamja-gw-webdav \
             target/debug/gamja-gw-table \
             target/debug/gamja-gw-sqs \
+            target/debug/gamja-gw-lambda \
             target/debug/gamja-gw-rdb \
             target/debug/gamja-id \
             target/debug/gamja-csi

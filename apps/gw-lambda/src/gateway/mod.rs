@@ -1,0 +1,195 @@
+//! Live stateless `gamja-gw-lambda` runtime (`:8087` HTTP/1.1 + `:9090` probes).
+
+mod handler;
+mod service;
+pub use handler::{LambdaGatewayApp, serve_http};
+pub use service::build_service;
+
+use crate::config::LambdaGatewayConfig;
+use function::store::PlatformFunctionMetadataStore;
+use gateway_kit::sigv4::GatewaySigV4Authorizer;
+use gateway_kit::{
+    GatewayDrainSpec, bootstrap_gateway_async, drain_async_gateway, open_gateway_authority,
+    remaining_drain, start_gateway_metrics,
+};
+use model::Result;
+use std::{
+    net::SocketAddr,
+    pin::Pin,
+    sync::{Arc, atomic::AtomicBool},
+    time::Duration,
+};
+use tokio::{
+    net::TcpListener,
+    sync::{oneshot, watch},
+    task::JoinHandle,
+};
+use transport::{BootstrapHandle, MetricsServerHandle};
+
+const COMPONENT: &str = "gamja-gw-lambda";
+
+/// Running stateless `gamja-gw-lambda` server handle.
+pub struct LambdaGatewayNode {
+    app: Arc<LambdaGatewayApp>,
+    http_addr: SocketAddr,
+    metrics_addr: Option<SocketAddr>,
+    drain_timeout: Duration,
+    ready: Arc<AtomicBool>,
+    stop: watch::Sender<bool>,
+    exited: Option<oneshot::Receiver<()>>,
+    task: Option<JoinHandle<Result<()>>>,
+    sync_task: Option<JoinHandle<()>>,
+    authority: Option<Arc<auth::Authority>>,
+    metrics: Option<MetricsServerHandle>,
+    bootstrap: Option<BootstrapHandle>,
+}
+
+impl LambdaGatewayNode {
+    /// Bootstrap against `gamja-controller` / `gamja-agent` and start `:8087` + `:9090`.
+    pub async fn start(config: LambdaGatewayConfig) -> Result<Self> {
+        config.validate()?;
+
+        let boot_cfg = config.build_bootstrap_config()?;
+        let wait_timeout = Duration::from_secs(config.agent_wait_seconds());
+        let bootstrap_handle = bootstrap_gateway_async(boot_cfg, wait_timeout).await?;
+
+        let pool = bootstrap_handle.agent_pool().clone();
+
+        let mut auth_cfg = config.auth.to_auth_config()?;
+        auth_cfg.authz.bootstrap_file = config.authz.bootstrap_file.clone();
+        auth_cfg.authz.security_max_staleness_secs = config.authz.security_max_staleness_secs;
+        let (authority, sync_tracker) = open_gateway_authority(
+            &pool,
+            config.authz.security_max_staleness_secs,
+            |tables| async move { auth::Authority::new(tables, auth_cfg).await },
+        )
+        .await?;
+
+        let tables = pool.platform_tables();
+        let metadata =
+            tokio::task::spawn_blocking(move || PlatformFunctionMetadataStore::new(tables))
+                .await
+                .map_err(model::Error::backend)?
+                .map_err(service::startup_error)?;
+        let objects = Arc::new(pool.pooled_objects(None, Some("protocol:lambda"))?);
+        let service = build_service(&config, metadata, objects, Arc::clone(&authority))?;
+        let verifier = GatewaySigV4Authorizer::new(
+            config.region.clone(),
+            &["lambda"],
+            300,
+            Some(Arc::clone(&authority)),
+        )
+        .with_sync_tracker(Arc::clone(&sync_tracker));
+        let app = LambdaGatewayApp::new(service, verifier, &config);
+
+        let listener = TcpListener::bind(config.bind).await?;
+        let http_addr = listener.local_addr()?;
+
+        let (stop, stopping) = watch::channel(false);
+        let (exited_tx, exited) = oneshot::channel();
+        let sync_task = {
+            let sync_pool = pool.clone();
+            let sync_auth = Arc::clone(&authority);
+            let sync_tracker = Arc::clone(&sync_tracker);
+            Some(gateway_kit::runtime::spawn_periodic_blocking_task(
+                COMPONENT,
+                "security-sync",
+                gateway_kit::DEFAULT_SECURITY_SYNC_INTERVAL,
+                stop.subscribe(),
+                move || {
+                    let (_status, res) = gateway_kit::security::sync_security_state_tracked(
+                        &sync_tracker,
+                        &sync_pool,
+                        |records| sync_auth.replace_quarantine_list(records),
+                        || sync_auth.sync_revocation_epoch().map(|_| ()),
+                        || {
+                            sync_auth.sync_authz_epoch()?;
+                            sync_auth.authorizer().record_security_sync();
+                            Ok(())
+                        },
+                    );
+                    res
+                },
+            ))
+        };
+
+        let max_conns = config.max_connections;
+        let req_timeout = Duration::from_secs(config.request_timeout_seconds);
+        let drain = Duration::from_secs(config.drain_timeout_seconds);
+        let ready = Arc::new(AtomicBool::new(true));
+        let (metrics, metrics_addr) =
+            start_gateway_metrics(config.metrics_bind, Arc::clone(&ready), pool)?;
+        let listener_app = Arc::clone(&app);
+        let task = tokio::spawn(async move {
+            let res = serve_http(
+                listener,
+                listener_app,
+                max_conns,
+                req_timeout,
+                drain,
+                stopping,
+            )
+            .await;
+            let _ = exited_tx.send(());
+            res
+        });
+
+        Ok(Self {
+            app,
+            http_addr,
+            metrics_addr,
+            drain_timeout: drain,
+            ready,
+            stop,
+            exited: Some(exited),
+            task: Some(task),
+            sync_task,
+            authority: Some(authority),
+            metrics,
+            bootstrap: Some(bootstrap_handle),
+        })
+    }
+
+    pub fn http_addr(&self) -> SocketAddr {
+        self.http_addr
+    }
+
+    pub fn metrics_addr(&self) -> Option<SocketAddr> {
+        self.metrics_addr
+    }
+
+    pub(crate) fn exit_future(
+        &mut self,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>> {
+        gateway_kit::listener_exit_future(
+            self.exited.take(),
+            "Lambda HTTP listener stopped unexpectedly",
+        )
+    }
+
+    /// Graceful SIGTERM shutdown: fail `/readyz`, stop listener, quiesce Authority, stop probes.
+    pub async fn shutdown(mut self) -> Result<()> {
+        let auth = self.authority.take();
+        let app = self.app;
+        drain_async_gateway(
+            GatewayDrainSpec {
+                drain_timeout: self.drain_timeout,
+                ready: self.ready,
+                metrics: self.metrics.take(),
+                stop: self.stop,
+                sync_task: self.sync_task.take(),
+                listener_task: self.task.take(),
+                listener_label: "Lambda HTTP listener",
+                bootstrap: self.bootstrap.take(),
+            },
+            |deadline| async move {
+                app.drain(remaining_drain(deadline)).await?;
+                if let Some(auth) = auth {
+                    auth.quiesce(remaining_drain(deadline)).await?;
+                }
+                Ok(())
+            },
+        )
+        .await
+    }
+}

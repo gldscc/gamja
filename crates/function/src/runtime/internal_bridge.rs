@@ -61,16 +61,17 @@ impl HttpInternalPlatformBridge {
 }
 
 fn endpoint(raw: Option<String>) -> LambdaResult<Option<ParsedUrl>> {
-    raw.map(|url| {
-        let endpoint = parse_http_url(&url).map_err(|e| LambdaError::invalid(e.to_string()))?;
-        if endpoint.path_and_query != "/" {
-            return Err(LambdaError::invalid(
-                "internal gateway endpoint must be an HTTP origin",
-            ));
-        }
-        Ok(endpoint)
-    })
-    .transpose()
+    raw.as_deref().map(parse_internal_endpoint).transpose()
+}
+
+pub fn parse_internal_endpoint(url: &str) -> LambdaResult<ParsedUrl> {
+    let endpoint = parse_http_url(url).map_err(|e| LambdaError::invalid(e.to_string()))?;
+    if endpoint.path_and_query != "/" {
+        return Err(LambdaError::invalid(
+            "internal gateway endpoint must be an HTTP origin",
+        ));
+    }
+    Ok(endpoint)
 }
 
 /// The caller supplies only an HTTP origin-form target. Validate both in the V8 host

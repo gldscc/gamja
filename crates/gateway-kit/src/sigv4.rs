@@ -60,6 +60,8 @@ impl VerifiedSigV4Session {
 pub struct SigV4AuthzInput {
     pub action: String,
     pub resource_arn: String,
+    /// Service principal supplied by the gateway when authorizing role delegation.
+    pub passed_to_service: Option<String>,
     pub resource_policy_json: Option<String>,
     pub resource_policy_namespace: Option<String>,
     pub transport: FrontDoorTransport,
@@ -318,6 +320,7 @@ where
         let mut req = AuthzRequest::new(&input.action, &input.resource_arn);
         req.source_ip = input.transport.source_ip;
         req.secure_transport = input.transport.secure_transport;
+        req.passed_to_service = input.passed_to_service.as_deref();
         req.inline_policy_json = policies.0.as_deref();
         req.session_policy_json = policies.1.as_deref();
         req.resource_policy_json = input.resource_policy_json.as_deref();

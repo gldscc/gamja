@@ -43,7 +43,7 @@ impl RoleAssumer for AuthorityRoleAssumer {
     ) -> LambdaResult<AssumedRoleCredentials> {
         self.authority
             .assume_role_as_service(
-                "lambda.amazonaws.com",
+                crate::aws::router::LAMBDA_SERVICE_PRINCIPAL,
                 AssumeRoleRequest {
                     role_arn,
                     role_session_name: session_name,

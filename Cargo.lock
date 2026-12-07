@@ -1211,6 +1211,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "gamja-gw-lambda"
+version = "0.1.0"
+dependencies = [
+ "auth",
+ "base64 0.22.1",
+ "bytes",
+ "contracts",
+ "function",
+ "gateway-kit",
+ "http",
+ "http-body-util",
+ "hyper",
+ "model",
+ "rawzip",
+ "serde",
+ "serde_json",
+ "streaming",
+ "tempfile",
+ "tokio",
+ "toml",
+ "transport",
+]
+
+[[package]]
 name = "gamja-gw-nfs"
 version = "0.1.0"
 dependencies = [

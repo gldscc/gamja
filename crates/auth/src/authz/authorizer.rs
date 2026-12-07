@@ -568,6 +568,7 @@ fn build_request_context<'a>(
     RequestContext::new(principal, req.action, req.resource, now_secs)
         .with_source_ip(req.source_ip)
         .with_secure_transport(req.secure_transport)
+        .with_passed_to_service(req.passed_to_service)
         .with_request_tags(req.request_tags)
         .with_resource_tags(resource_tags)
         .with_existing_object_tags(existing_object_tags)
