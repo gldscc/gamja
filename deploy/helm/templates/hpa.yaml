@@ -5,6 +5,7 @@
   (dict "name" "gw-s3" "enabled" .Values.s3.enabled "hpa" .Values.s3.autoscaling)
   (dict "name" "gw-table" "enabled" .Values.table.enabled "hpa" .Values.table.autoscaling)
   (dict "name" "gw-sqs" "enabled" .Values.sqs.enabled "hpa" .Values.sqs.autoscaling)
+  (dict "name" "gw-lambda" "enabled" .Values.lambda.enabled "hpa" .Values.lambda.autoscaling)
   (dict "name" "gw-rdb" "enabled" .Values.rdb.enabled "hpa" .Values.rdb.autoscaling)
   (dict "name" "gw-nfs" "enabled" .Values.nfs.enabled "hpa" .Values.nfs.autoscaling)
   (dict "name" "gw-registry" "enabled" .Values.registry.enabled "hpa" .Values.registry.autoscaling)

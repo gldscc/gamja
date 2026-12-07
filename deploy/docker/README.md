@@ -126,10 +126,18 @@ docker compose --env-file .env --profile id-vault up -d gamja-id
 
 `gamja-proxy` forwards `X-Amz-Target: TrentService.*` (KMS), `X-Amz-Target: secretsmanager.*` (Secrets Manager), SigV4 `kms`/`secretsmanager`/`sts`, `POST /sts`, `/.well-known/*`, `/oauth/*`, and `/v1/{secret,auth,pki,ssh}/*` to `gamja-id:8084` before `@table_target`.
 
-### 4.6 Start All Profiles Together
+### 4.6 Lambda-Compatible Functions (`--profile lambda`)
 
 ```sh
-docker compose --env-file .env --profile nfs --profile registry --profile webdav --profile table --profile sqs --profile id-vault up -d
+docker compose --env-file .env --profile lambda up -d gamja-gw-lambda
+```
+
+`gamja-proxy` forwards requests signed for the `lambda` SigV4 service to `gamja-gw-lambda:8087`. Compose has no `NetworkPolicy`, so function egress is confined only by the gateway's in-process HTTPS/SSRF guard; run untrusted functions on Kubernetes with `networkPolicy.enabled=true`.
+
+### 4.7 Start All Profiles Together
+
+```sh
+docker compose --env-file .env --profile nfs --profile registry --profile webdav --profile table --profile sqs --profile lambda --profile id-vault up -d
 ```
 
 ## 5. Console Login and S3 Client Access

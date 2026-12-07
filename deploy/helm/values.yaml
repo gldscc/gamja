@@ -36,6 +36,10 @@ images:
     repository: ghcr.io/gldscc/gamja-gw-sqs
     tag: "0.2.0"
     pullPolicy: IfNotPresent
+  gwLambda:
+    repository: ghcr.io/gldscc/gamja-gw-lambda
+    tag: "0.2.0"
+    pullPolicy: IfNotPresent
   gwRdb:
     repository: ghcr.io/gldscc/gamja-gw-rdb
     tag: "0.2.0"
@@ -476,6 +480,65 @@ sqs:
     targetMemoryUtilizationPercentage: null
     behavior: {}
 
+# Opt-in AWS Lambda-compatible V8 Function Gateway (`gamja-gw-lambda`, :8087 HTTP + :9090 probes/metrics).
+# Runs tenant JavaScript: requires networkPolicy.enabled=true so `<fullname>-gw-lambda-egress` confines the Pod.
+# List the controller namespace in networkPolicy.internalPeers when the controller runs in another namespace.
+lambda:
+  enabled: false
+  replicaCount: 1
+  port: 8087
+  metricsPort: 9090
+  region: us-east-1
+  maxConnections: 64
+  maxActiveRequests: 32
+  maxBlockingWorkers: 16
+  maxBodyBytes: 73400320 # Fits a 50 MiB ZIP bundle base64-encoded in a CreateFunction JSON body.
+  maxPayloadBytes: 6291456 # Invoke request/response payload cap (AWS synchronous limit).
+  requestTimeoutSeconds: 65 # Must be >= runtime.maxTimeoutSeconds.
+  drainTimeoutSeconds: 70 # Must be >= requestTimeoutSeconds + 2.
+  runtime:
+    maxIsolates: 4 # Concurrent V8 isolates; size resources.limits.memory for maxIsolates * maxMemoryMb plus overhead.
+    maxMemoryMb: 256 # Largest function MemorySize accepted.
+    maxTimeoutSeconds: 60 # Largest function Timeout accepted.
+    codeCacheBytes: 67108864
+  egress: # Per-request bounds for function fetch(); always HTTPS on port 443 only.
+    connectTimeoutSeconds: 5
+    requestTimeoutSeconds: 30
+    maxResponseBytes: 4194304
+  # true: allow 0.0.0.0/0:443 minus every private, cluster, and cloud-metadata range.
+  allowPublicHttpsEgress: true
+  # Public-only CIDR allowlist for :443. When set, it replaces the broad public egress above.
+  externalEgressCIDRs: []
+  # Extra ranges to exclude from public egress, e.g. publicly addressed node, Pod, or Service CIDRs.
+  egressBlockedCIDRs: []
+  enableIpv6Egress: false
+  # Let functions call the enabled gw-s3 / gw-sqs / gw-table Services with their STS execution-role credentials.
+  internalGatewayAccess:
+    enabled: false
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+      ephemeral-storage: 256Mi
+    limits:
+      cpu: "2"
+      memory: 1536Mi
+      ephemeral-storage: 2Gi
+  affinity: {}
+  topologySpreadConstraints: []
+  podDisruptionBudget:
+    enabled: false
+    minAvailable: null
+    maxUnavailable: null
+    unhealthyPodEvictionPolicy: ""
+  autoscaling:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 8
+    targetCPUUtilizationPercentage: 75
+    targetMemoryUtilizationPercentage: null
+    behavior: {}
+
 # Opt-in Aurora PostgreSQL v3 + RDS IAM + RDS Data API Gateway (`gamja-gw-rdb`, :5432 pgwire + :8086 Data API + :9090 probes/metrics)
 rdb:
   enabled: false
@@ -577,7 +640,7 @@ topologySpreadConstraints: []
 tolerations: []
 
 # 2-Zone NetworkPolicy:
-# - Zone 1 (public ingress -> console / gw-s3 / gw-registry / gw-webdav / gw-table / gw-sqs / gw-rdb / id-vault; nfsCIDRs -> gw-nfs)
+# - Zone 1 (public ingress -> console / gw-s3 / gw-registry / gw-webdav / gw-table / gw-sqs / gw-lambda / gw-rdb / id-vault; nfsCIDRs -> gw-nfs)
 # - Zone 2 (gamja-agent:7000 ONLY from internal gateways/console/CSI/controller — NEVER from external ingress)
 networkPolicy:
   enabled: false
@@ -591,7 +654,7 @@ networkPolicy:
   metricsPodSelector: null
   internalPeers: [] # Additional NetworkPolicyPeer entries allowed to reach gamja-agent:7000 (e.g. controller/CSI ns)
 
-# Standard v1 HTTP Ingress (routes to console, gw-s3, optional gw-registry, gw-webdav, gw-table, gw-sqs, gw-rdb Data API, id-vault).
+# Standard v1 HTTP Ingress (routes to console, gw-s3, optional gw-registry, gw-webdav, gw-table, gw-sqs, gw-lambda, gw-rdb Data API, id-vault).
 # Never exposes gamja-agent:7000, gamja-controller:7443, or gamja-gw-nfs:2049.
 ingress:
   enabled: false
@@ -603,6 +666,7 @@ ingress:
   webdavHost: "" # Optional separate host for WebDAV; defaults to consoleHost `/dav` when empty.
   tableHost: "" # Optional separate host for Table & Vector API.
   sqsHost: "" # Optional separate host for SQS HTTP gateway.
+  lambdaHost: "" # Optional separate host for the Lambda API (`gamja-gw-lambda:8087`).
   rdbDataHost: "" # Optional separate host for RDS Data API HTTP gateway (`gamja-gw-rdb:8086`).
   idVaultHost: "" # Optional separate host for IdP + Vault KMS/Secrets/STS (`gamja-id:8084`).
   tlsSecretName: ""

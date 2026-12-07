@@ -298,6 +298,58 @@ data:
     {{- include "gamja.bootstrapToml" (list . (printf "%s-gw-sqs" $fullname)) | nindent 4 }}
   {{- end }}
 
+  {{- if and .Values.daemon.enabled .Values.lambda.enabled }}
+  gw-lambda.toml: |
+    bind = {{ printf "0.0.0.0:%d" (int .Values.lambda.port) | quote }}
+    metrics_bind = {{ printf "0.0.0.0:%d" (int .Values.lambda.metricsPort) | quote }}
+    region = {{ .Values.lambda.region | quote }}
+    max_connections = {{ int .Values.lambda.maxConnections }}
+    max_active_requests = {{ int .Values.lambda.maxActiveRequests }}
+    max_blocking_workers = {{ int .Values.lambda.maxBlockingWorkers }}
+    max_body_bytes = {{ int64 .Values.lambda.maxBodyBytes }}
+    max_payload_bytes = {{ int64 .Values.lambda.maxPayloadBytes }}
+    request_timeout_seconds = {{ int64 .Values.lambda.requestTimeoutSeconds }}
+    drain_timeout_seconds = {{ int64 .Values.lambda.drainTimeoutSeconds }}
+
+    [runtime]
+    max_isolates = {{ int .Values.lambda.runtime.maxIsolates }}
+    max_memory_mb = {{ int .Values.lambda.runtime.maxMemoryMb }}
+    max_timeout_seconds = {{ int64 .Values.lambda.runtime.maxTimeoutSeconds }}
+    code_cache_bytes = {{ int64 .Values.lambda.runtime.codeCacheBytes }}
+
+    [egress]
+    enabled = {{ or .Values.lambda.allowPublicHttpsEgress (not (empty .Values.lambda.externalEgressCIDRs)) }}
+    connect_timeout_seconds = {{ int64 .Values.lambda.egress.connectTimeoutSeconds }}
+    request_timeout_seconds = {{ int64 .Values.lambda.egress.requestTimeoutSeconds }}
+    max_response_bytes = {{ int64 .Values.lambda.egress.maxResponseBytes }}
+
+    [internal_gateways]
+    {{- if .Values.lambda.internalGatewayAccess.enabled }}
+    {{- if .Values.s3.enabled }}
+    s3_endpoint = {{ printf "http://%s-gw-s3:%d" $fullname (int .Values.s3.port) | quote }}
+    {{- end }}
+    {{- if .Values.sqs.enabled }}
+    sqs_endpoint = {{ printf "http://%s-gw-sqs:%d" $fullname (int .Values.sqs.port) | quote }}
+    {{- end }}
+    {{- if .Values.table.enabled }}
+    table_endpoint = {{ printf "http://%s-gw-table:%d" $fullname (int .Values.table.port) | quote }}
+    {{- end }}
+    {{- end }}
+
+    [auth]
+    public_origin = {{ .Values.auth.publicOrigin | quote }}
+    allow_insecure_loopback = {{ .Values.console.loopbackOnly }}
+    trusted_proxy_ips = {{ .Values.auth.trustedProxyIPs | toJson }}
+    trusted_proxy_cidrs = {{ .Values.auth.trustedProxyCIDRs | toJson }}
+    {{- if .Values.auth.workloadOidcIssuers }}
+    {{- include "gamja.workloadOidcIssuersToml" . | nindent 4 }}
+    {{- end }}
+
+    {{- include "gamja.authzToml" . | nindent 4 }}
+
+    {{- include "gamja.bootstrapToml" (list . (printf "%s-gw-lambda" $fullname)) | nindent 4 }}
+  {{- end }}
+
   {{- if and .Values.daemon.enabled .Values.rdb.enabled }}
   gw-rdb.toml: |
     bind = {{ printf "0.0.0.0:%d" (int .Values.rdb.port) | quote }}

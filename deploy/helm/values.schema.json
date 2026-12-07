@@ -21,6 +21,7 @@
         "gwWebdav": { "$ref": "#/definitions/image" },
         "gwTable": { "$ref": "#/definitions/image" },
         "gwSqs": { "$ref": "#/definitions/image" },
+        "gwLambda": { "$ref": "#/definitions/image" },
         "gwRdb": { "$ref": "#/definitions/image" },
         "idVault": { "$ref": "#/definitions/image" },
         "cli": { "$ref": "#/definitions/image" }
@@ -434,6 +435,57 @@
         "autoscaling": { "$ref": "#/definitions/autoscaling" }
       }
     },
+    "lambda": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "replicaCount": { "type": "integer", "minimum": 1, "maximum": 32 },
+        "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "metricsPort": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "region": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "maxConnections": { "type": "integer", "minimum": 1, "maximum": 512 },
+        "maxActiveRequests": { "type": "integer", "minimum": 1, "maximum": 512 },
+        "maxBlockingWorkers": { "type": "integer", "minimum": 1, "maximum": 128 },
+        "maxBodyBytes": { "type": "integer", "minimum": 4096, "maximum": 134217728 },
+        "maxPayloadBytes": { "type": "integer", "minimum": 1024, "maximum": 67108864 },
+        "requestTimeoutSeconds": { "type": "integer", "minimum": 1, "maximum": 598 },
+        "drainTimeoutSeconds": { "type": "integer", "minimum": 5, "maximum": 600 },
+        "runtime": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "maxIsolates": { "type": "integer", "minimum": 1, "maximum": 256 },
+            "maxMemoryMb": { "type": "integer", "minimum": 128, "maximum": 10240 },
+            "maxTimeoutSeconds": { "type": "integer", "minimum": 1, "maximum": 598 },
+            "codeCacheBytes": { "type": "integer", "minimum": 1048576, "maximum": 17179869184 }
+          }
+        },
+        "egress": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "connectTimeoutSeconds": { "type": "integer", "minimum": 1, "maximum": 60 },
+            "requestTimeoutSeconds": { "type": "integer", "minimum": 1, "maximum": 598 },
+            "maxResponseBytes": { "type": "integer", "minimum": 1024, "maximum": 67108864 }
+          }
+        },
+        "allowPublicHttpsEgress": { "type": "boolean" },
+        "externalEgressCIDRs": { "type": "array", "maxItems": 64, "items": { "$ref": "#/definitions/cidr" } },
+        "egressBlockedCIDRs": { "type": "array", "maxItems": 64, "items": { "$ref": "#/definitions/cidr" } },
+        "enableIpv6Egress": { "type": "boolean" },
+        "internalGatewayAccess": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": { "enabled": { "type": "boolean" } }
+        },
+        "resources": { "type": "object" },
+        "affinity": { "type": "object" },
+        "topologySpreadConstraints": { "$ref": "#/definitions/topologySpreadConstraints" },
+        "podDisruptionBudget": { "$ref": "#/definitions/podDisruptionBudget" },
+        "autoscaling": { "$ref": "#/definitions/autoscaling" }
+      }
+    },
     "rdb": {
       "type": "object",
       "additionalProperties": false,
@@ -537,6 +589,7 @@
         "webdavHost": { "type": "string" },
         "tableHost": { "type": "string" },
         "sqsHost": { "type": "string" },
+        "lambdaHost": { "type": "string", "maxLength": 253 },
         "rdbDataHost": { "type": "string" },
         "idVaultHost": { "type": "string", "maxLength": 253 },
         "tlsSecretName": { "type": "string" }
@@ -615,6 +668,13 @@
         "tag": { "type": "string", "minLength": 1 },
         "pullPolicy": { "enum": ["Always", "IfNotPresent", "Never"] }
       }
+    },
+    "cidr": {
+      "type": "string",
+      "anyOf": [
+        { "pattern": "^((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])[.]){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])/([1-9]|[12][0-9]|3[0-2])$" },
+        { "pattern": "^[0-9a-fA-F]{1,4}:[0-9a-fA-F:]+/([1-9]|[1-9][0-9]|1[01][0-9]|12[0-8])$" }
+      ]
     },
     "secretKeyRef": {
       "type": "object",

@@ -236,7 +236,7 @@ services:
     restart: unless-stopped
 
   # ---------------------------------------------------------------------------
-  # Optional Protocol Gateways & IdP/Vault (`--profile nfs|registry|webdav|table|sqs|rdb|id-vault`)
+  # Optional Protocol Gateways & IdP/Vault (`--profile nfs|registry|webdav|table|sqs|lambda|rdb|id-vault`)
   # ---------------------------------------------------------------------------
   gamja-gw-nfs:
     <<: *security
@@ -437,6 +437,51 @@ services:
     stop_grace_period: 45s
     restart: unless-stopped
 
+  # Compose has no NetworkPolicy: function egress here is confined only by the in-process HTTPS/SSRF guard.
+  gamja-gw-lambda:
+    <<: *security
+    image: ${GAMJA_GW_LAMBDA_IMAGE:-gamja-gw-lambda:local}
+    build:
+      context: ../..
+      dockerfile: deploy/docker/gw-lambda/Dockerfile
+    profiles: [lambda]
+    mem_limit: ${GAMJA_LAMBDA_MEMORY:-1536m}
+    pids_limit: ${GAMJA_LAMBDA_PIDS_LIMIT:-128}
+    environment:
+      GAMJA_NODE_ID: ${GAMJA_GW_LAMBDA_NODE_ID:-gamja-gw-lambda-1}
+      GAMJA_LAMBDA_BIND: 0.0.0.0:8087
+      GAMJA_METRICS_BIND: 0.0.0.0:9090
+      GAMJA_LAMBDA_REGION: ${GAMJA_LAMBDA_REGION:-us-east-1}
+      GAMJA_PUBLIC_ORIGIN: ${GAMJA_PUBLIC_ORIGIN:-https://localhost}
+      GAMJA_TRUSTED_PROXY_IPS: ${GAMJA_PROXY_IP:-172.30.94.2}
+      GAMJA_LAMBDA_MAX_CONNECTIONS: ${GAMJA_LAMBDA_MAX_CONNECTIONS:-64}
+      GAMJA_LAMBDA_S3_ENDPOINT: ${GAMJA_LAMBDA_S3_ENDPOINT:-http://gamja-gw-s3:9000}
+      GAMJA_LAMBDA_SQS_ENDPOINT: ${GAMJA_LAMBDA_SQS_ENDPOINT:-http://gamja-gw-sqs:8085}
+      GAMJA_LAMBDA_TABLE_ENDPOINT: ${GAMJA_LAMBDA_TABLE_ENDPOINT:-http://gamja-gw-table:8000}
+      GAMJA_CONTROLLER: ${GAMJA_CONTROLLER:-https://gamja-controller:7443}
+      GAMJA_JOIN_TOKEN: ${GAMJA_GW_LAMBDA_JOIN_TOKEN:-}
+      GAMJA_PKI_DIR: /run/gamja/pki
+      GAMJA_DRAIN_TIMEOUT_SECS: ${GAMJA_LAMBDA_DRAIN_TIMEOUT_SECS:-70}
+      GAMJA_SECURITY_MAX_STALENESS_SECS: ${GAMJA_SECURITY_MAX_STALENESS_SECS:-120}
+      GAMJA_AUTHZ_BOOTSTRAP_FILE: ${GAMJA_AUTHZ_BOOTSTRAP_FILE:-}
+    volumes:
+      - gw-lambda-pki:/run/gamja/pki
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m,uid=10001,gid=10001,mode=0700
+    networks:
+      gamja-public:
+        ipv4_address: ${GAMJA_GW_LAMBDA_PUBLIC_IP:-172.30.94.19}
+      gamja-internal:
+        ipv4_address: ${GAMJA_GW_LAMBDA_INTERNAL_IP:-172.30.95.49}
+    healthcheck:
+      test: [CMD, /usr/local/bin/gamja-gw-lambda, probe, "http://127.0.0.1:9090/readyz"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 20s
+    stop_grace_period: 85s
+    restart: unless-stopped
+
   gamja-id:
     <<: *security
     image: ${GAMJA_ID_VAULT_IMAGE:-gamja-id:local}
@@ -542,6 +587,7 @@ volumes:
   gw-webdav-pki:
   gw-table-pki:
   gw-sqs-pki:
+  gw-lambda-pki:
   gw-rdb-pki:
   id-vault-pki:
   caddy-data:
