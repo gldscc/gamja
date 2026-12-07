@@ -538,3 +538,369 @@ fn tier1_planned_step_down_and_promote_to_term_handoff() -> Result<()> {
     coord_f1.shutdown();
     Ok(())
 }
+
+#[test]
+fn tier1_multishard_k4_uniform_replication_fencing_restart_and_failover() -> Result<()> {
+    use contracts::{
+        block::{Access, Attachment, BlockAdmin, BlockOwner, SECTOR_BYTES, VolumeId},
+        replication::ReplicaGroupId,
+        routing::{OwnerEpoch, ShardId},
+        storage::{KvBatchOp, KvDurabilityPort, encode_tkv1_ops},
+    };
+    use pool::{DiskSpec, MicroStoreConfig, MicroStoreRouter};
+
+    fn pref_key(prefix: &[u8], suffix: &str) -> Vec<u8> {
+        let mut out = prefix.to_vec();
+        out.extend_from_slice(suffix.as_bytes());
+        out
+    }
+
+    struct MultiShardReplica {
+        router: Arc<MicroStoreRouter>,
+        state: Arc<ReplState>,
+        applier: Arc<ReplicaApplier>,
+        peer: Arc<FaultyQuorumPeer>,
+    }
+
+    fn open_k4_node(
+        dir: &std::path::Path,
+        tag: &str,
+        group: ReplicaGroupId,
+        idx: u8,
+        fabric: Arc<replication::slab::SlabFabric>,
+    ) -> Result<MultiShardReplica> {
+        let disks: Vec<DiskSpec> = (0..4u32)
+            .map(|s| DiskSpec {
+                disk_id: format!("{tag}-disk-{s}"),
+                control_path: dir.join(format!("{tag}-shard-{s}.img")),
+                devices: Vec::new(),
+                media_class: placement::MediaClass::Nvme,
+                shards_override: Some(1),
+            })
+            .collect();
+        let router = Arc::new(MicroStoreRouter::open_with_fabric(
+            MicroStoreConfig::default(),
+            disks,
+            32 << 20,
+            Some(fabric),
+        )?);
+        assert_eq!(router.shards().len(), 4);
+        router.project_secondary_tails()?;
+        router.install_shard_replication_router();
+        let primary_shard = router.primary_shard();
+        let rt0 = primary_shard.owner.runtime().clone();
+        let store0 = primary_shard.store.clone();
+        let state = Arc::new(ReplState::new(store0.clone()));
+        let archive = Arc::new(CatchupLog::open(
+            dir.join(format!("clog-{tag}")),
+            store0,
+            DEFAULT_MAX_CATCHUP_BYTES,
+        )?);
+        let applier = Arc::new(ReplicaApplier::new(
+            group,
+            rep_id(idx),
+            rt0,
+            state.clone(),
+            archive,
+        )?);
+        let peer = FaultyQuorumPeer::new(applier.clone());
+        Ok(MultiShardReplica {
+            router,
+            state,
+            applier,
+            peer,
+        })
+    }
+
+    fn start_all_workers(router: &MicroStoreRouter) -> Vec<DispatchWorkers> {
+        router
+            .shards()
+            .iter()
+            .map(|s| DispatchWorkers::start(s.owner.runtime(), 1))
+            .collect()
+    }
+
+    fn start_k4_quorum(
+        group: ReplicaGroupId,
+        primary_idx: u8,
+        term: u64,
+        primary: &MultiShardReplica,
+        followers: &[&MultiShardReplica],
+    ) -> Result<Arc<QuorumCoordinator>> {
+        let peers = followers
+            .iter()
+            .map(|f| QuorumPeer {
+                replica: f.peer.replica,
+                node: format!("node-{}", f.peer.replica.0[15]),
+                client: f.peer.clone(),
+            })
+            .collect();
+        let cfg = QuorumConfig::new(group, rep_id(primary_idx), AuthorityTerm(term));
+        let coord = QuorumCoordinator::new(
+            cfg,
+            peers,
+            primary.state.clone(),
+            primary.applier.replicated_log().clone(),
+        )?;
+        primary.applier.attach_coordinator(&coord);
+        primary.router.attach_quorum_all(&coord)?;
+        for f in followers {
+            f.router.set_all_follower_mode();
+        }
+        Ok(coord)
+    }
+
+    let dir = tempfile::tempdir()?;
+    let group = grp_id(14);
+    let cluster_slab = make_cluster_slab(&dir.path().join("cluster-k4-slab"))?;
+
+    let kv_namespaces: [&[u8]; 7] = [
+        b"\x82tbl/k4/",
+        b"\x82br/k4/",
+        b"\x82rag/k4/",
+        b"\x82rdb/k4/",
+        b"\x82sqs/k4/",
+        b"\x82proj/k4/",
+        b"\x82cat/k4/",
+    ];
+
+    // Phase 1: Provision Block volumes on all 4 shards of both replicas (control-plane setup),
+    // then boot K=4 Primary + Follower, replicate Objects + Block + all 7 TKV1 namespaces
+    // across EVERY shard (0..4), and verify uniform Follower fencing on all 4 shards.
+    let final_order_phase1 = {
+        let p = open_k4_node(dir.path(), "p", group, 1, Arc::clone(&cluster_slab))?;
+        let f = open_k4_node(dir.path(), "f", group, 2, Arc::clone(&cluster_slab))?;
+        for node in [&p, &f] {
+            let setup_workers = start_all_workers(&node.router);
+            for s in 0..4u32 {
+                let shard = node.router.shard_by_id(s).expect("shard");
+                let blk_shard = ShardId(10 + s);
+                let vol = VolumeId([s as u8 + 1; 16]);
+                let epoch = OwnerEpoch(1);
+                let att = Attachment {
+                    generation: 1,
+                    writer: [0x55; 16],
+                };
+                let blk = shard.block_owner(blk_shard);
+                BlockAdmin::create(&blk, vol, epoch, (2 * SECTOR_BYTES) as u64)?;
+                BlockAdmin::grant(&blk, vol, epoch, att)?;
+            }
+            for w in setup_workers {
+                w.shutdown()?;
+            }
+        }
+        drop((p, f));
+
+        let p = open_k4_node(dir.path(), "p", group, 1, Arc::clone(&cluster_slab))?;
+        let f = open_k4_node(dir.path(), "f", group, 2, Arc::clone(&cluster_slab))?;
+        let coord = start_k4_quorum(group, 1, 1, &p, &[&f])?;
+        let workers = start_all_workers(&p.router);
+
+        for s in 0..4u32 {
+            let p_shard = p.router.shard_by_id(s).expect("primary shard");
+            let f_shard = f.router.shard_by_id(s).expect("follower shard");
+
+            // Follower must fence local Object and TKV1 writes on EVERY shard (0..3).
+            let f_objs = f_shard.owner.user_objects();
+            assert!(
+                matches!(
+                    f_objs.put_object_bytes(
+                        DatasetId(100 + u64::from(s)),
+                        "fenced-obj",
+                        b"denied",
+                        ObjectCondition::Missing,
+                        &[],
+                    ),
+                    Err(Error::Conflict(_))
+                ),
+                "follower shard {s} must fence direct Object writes"
+            );
+            let denied_key = pref_key(b"\x82tbl/fenced/", &s.to_string());
+            let denied_tkv1 = encode_tkv1_ops([KvBatchOp::Put(&denied_key, b"denied")], 64)?;
+            assert!(
+                matches!(
+                    f_shard
+                        .owner
+                        .runtime()
+                        .commit_kv_ops(u64::from(s), &denied_tkv1),
+                    Err(Error::Conflict(_))
+                ),
+                "follower shard {s} must fence direct TKV1 writes"
+            );
+
+            // Primary writes Object + Block + TKV1 across all 7 engine namespaces on shard `s`.
+            let ds = DatasetId(100 + u64::from(s));
+            let obj_payload = format!("k4-obj-shard-{s}").into_bytes();
+            p_shard.owner.user_objects().put_object_bytes(
+                ds,
+                "item",
+                &obj_payload,
+                ObjectCondition::Missing,
+                b"meta",
+            )?;
+
+            let blk_shard = ShardId(10 + s);
+            let vol = VolumeId([s as u8 + 1; 16]);
+            let epoch = OwnerEpoch(1);
+            let att = Attachment {
+                generation: 1,
+                writer: [0x55; 16],
+            };
+            let blk_access = Access {
+                volume: vol,
+                shard: blk_shard,
+                owner_epoch: epoch,
+                attachment: att,
+            };
+            let blk = p_shard.block_owner(blk_shard);
+            let sector = vec![0xA0 + s as u8; SECTOR_BYTES];
+            BlockOwner::write_and_flush(&blk, blk_access, 0, &sector)?;
+
+            let mut kv_keys = Vec::with_capacity(kv_namespaces.len());
+            let mut kv_vals = Vec::with_capacity(kv_namespaces.len());
+            for (ns_idx, prefix) in kv_namespaces.iter().enumerate() {
+                kv_keys.push(pref_key(prefix, &format!("s{s}-{ns_idx}")));
+                kv_vals.push(format!("val-s{s}-ns{ns_idx}").into_bytes());
+            }
+            let ops = kv_keys
+                .iter()
+                .zip(kv_vals.iter())
+                .map(|(k, v)| KvBatchOp::Put(k, v));
+            let encoded = encode_tkv1_ops(ops, 512)?;
+            assert!(
+                p_shard
+                    .owner
+                    .runtime()
+                    .commit_kv_ops(u64::from(s), &encoded)?
+            );
+            // Advance leader_commit on Follower via linearizable read_fence on shard `s`.
+            p_shard.owner.runtime().read_fence()?;
+
+            // Verify Follower immediately has projected Object, Block, and all 7 TKV1 keys on shard `s`.
+            let mut got_obj = Vec::new();
+            f_shard
+                .owner
+                .runtime()
+                .copy_object(ds, "item", &mut got_obj)?;
+            assert_eq!(got_obj, obj_payload, "follower shard {s} object mismatch");
+
+            let mut got_blk = vec![0u8; SECTOR_BYTES];
+            let f_blk = f_shard.block_owner(blk_shard);
+            BlockOwner::read(&f_blk, blk_access, 0, &mut got_blk)?;
+            assert_eq!(got_blk, sector, "follower shard {s} block mismatch");
+
+            for (k, v) in kv_keys.iter().zip(kv_vals.iter()) {
+                let actual = f_shard
+                    .store
+                    .get(k)?
+                    .expect("follower shard missing replicated TKV1 key");
+                assert_eq!(actual.as_slice(), v.as_slice());
+            }
+        }
+
+        let (_, final_order) = coord.planned_step_down(AuthorityTerm(1), Duration::from_secs(5))?;
+        assert_eq!(final_order, 12);
+        for w in workers {
+            w.shutdown()?;
+        }
+        coord.shutdown();
+        final_order
+    };
+
+    // Verify ZERO legacy sidecar files exist (100% 4-region BlockContainer format).
+    for entry in std::fs::read_dir(dir.path())? {
+        let name = entry?.file_name().to_string_lossy().into_owned();
+        assert!(
+            !name.ends_with(".overlay.wal")
+                && !name.ends_with(".slab")
+                && !name.ends_with(".store-approval"),
+            "unexpected legacy sidecar {name}"
+        );
+    }
+
+    // Phase 2 & 3: Restart BOTH 4-shard nodes, verify full persistence across all 4 shards,
+    // promote Follower -> Primary (Term 2) and demote old Primary -> Follower, then verify
+    // bidirectional replication and fencing across all 4 shards!
+    {
+        let old_p = open_k4_node(dir.path(), "p", group, 1, Arc::clone(&cluster_slab))?;
+        let new_p = open_k4_node(dir.path(), "f", group, 2, Arc::clone(&cluster_slab))?;
+
+        for (label, node) in [("restarted-p", &old_p), ("restarted-f", &new_p)] {
+            for s in 0..4u32 {
+                let shard = node.router.shard_by_id(s).expect("restarted shard");
+                let ds = DatasetId(100 + u64::from(s));
+                let mut got_obj = Vec::new();
+                shard
+                    .owner
+                    .runtime()
+                    .copy_object(ds, "item", &mut got_obj)?;
+                assert_eq!(
+                    got_obj,
+                    format!("k4-obj-shard-{s}").as_bytes(),
+                    "{label} shard {s} object lost across restart"
+                );
+                for (ns_idx, prefix) in kv_namespaces.iter().enumerate() {
+                    let mut k = prefix.to_vec();
+                    k.extend_from_slice(format!("s{s}-{ns_idx}").as_bytes());
+                    let actual = shard
+                        .store
+                        .get(&k)?
+                        .unwrap_or_else(|| panic!("{label} shard {s} missing key ns={ns_idx}"));
+                    assert_eq!(actual.as_slice(), format!("val-s{s}-ns{ns_idx}").as_bytes());
+                }
+            }
+        }
+
+        // Failover: Promote Follower (replica 2) to Term 2 Primary; fence old Primary (replica 1).
+        let promoted_order = new_p
+            .applier
+            .promote_to_term(AuthorityTerm(2), final_order_phase1)?;
+        assert_eq!(promoted_order, final_order_phase1);
+        let coord2 = start_k4_quorum(group, 2, 2, &new_p, &[&old_p])?;
+        let workers2 = start_all_workers(&new_p.router);
+
+        for s in 0..4u32 {
+            let new_shard = new_p.router.shard_by_id(s).expect("new primary shard");
+            let old_shard = old_p.router.shard_by_id(s).expect("old primary shard");
+
+            // Old Primary is now fenced across ALL 4 shards.
+            let stale_key = pref_key(b"\x82rdb/stale/", &s.to_string());
+            let stale_tkv1 = encode_tkv1_ops([KvBatchOp::Put(&stale_key, b"stale")], 64)?;
+            assert!(
+                matches!(
+                    old_shard
+                        .owner
+                        .runtime()
+                        .commit_kv_ops(u64::from(s), &stale_tkv1),
+                    Err(Error::Conflict(_))
+                ),
+                "old primary shard {s} must be fenced after failover"
+            );
+
+            // New Primary writes to ALL 4 shards and replicates back to old Primary!
+            let post_key = pref_key(b"\x82cat/failover/s", &s.to_string());
+            let post_val = format!("term2-shard-{s}").into_bytes();
+            let encoded = encode_tkv1_ops([KvBatchOp::Put(&post_key, &post_val)], 64)?;
+            assert!(
+                new_shard
+                    .owner
+                    .runtime()
+                    .commit_kv_ops(u64::from(s), &encoded)?
+            );
+            new_shard.owner.runtime().read_fence()?;
+
+            let replicated = old_shard
+                .store
+                .get(&post_key)?
+                .expect("old primary must receive term-2 writes on every shard");
+            assert_eq!(replicated.as_slice(), post_val.as_slice());
+        }
+
+        for w in workers2 {
+            w.shutdown()?;
+        }
+        coord2.shutdown();
+    }
+
+    Ok(())
+}

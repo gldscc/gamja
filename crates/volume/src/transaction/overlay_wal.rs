@@ -1,35 +1,17 @@
-//! Durable write-ahead log (`*.overlay.wal`) for RPO=0 recovery of buffered delta overlays.
+//! Embedded Region-2 `RingLane::OverlayWal` write-ahead log for RPO=0 recovery of buffered delta overlays.
 
-use std::{
-    collections::BTreeMap,
-    fs::File,
-    io::{IoSlice, Seek, SeekFrom},
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{collections::BTreeMap, sync::Arc};
 
-use model::binary::{
-    ByteCursor, Magic, checked_u32_len,
-    frame::{self, FrameScanStep},
-    read_u32_le, read_u64_le,
-};
-use model::crypto::ct_eq;
+use model::binary::ByteCursor;
 
 use super::{delta_overlay::KvOp, overlay_wal_ring};
 use crate::{
     Error, PAGE_BYTES, Result,
     block_container::{BlockContainer, RingLane, RingWal},
-    device::{AlignedBuf, AlignedPage, IoFile, direct_io},
     tree,
 };
 
-const WAL_MAGIC: &[u8; 8] = &Magic::VolumeOverlayWal.as_8();
-const WAL_VERSION: u32 = 1;
-const FRAME_MAGIC: &[u8; 4] = &Magic::VolumeOverlayWalFrame.as_4();
-const FRAME_HEADER_BYTES: usize = 60;
 pub(super) const MAX_WAL_FRAME_BODY: usize = 64 * 1024 * 1024;
-const RETAINED_BUF_LIMIT: usize = 256 * 1024;
-pub(crate) const RETAINED_WAL_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 pub(super) fn wal_op_bytes(op: KvOp<'_>) -> Option<usize> {
     match op {
@@ -53,17 +35,9 @@ pub(crate) fn wal_sync_count() -> usize {
 pub(super) type OverlayEntries = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
 
 pub(super) struct OverlayWal {
-    path: Option<PathBuf>,
-    file: Option<IoFile>,
-    ring: Option<Arc<RingWal>>,
+    ring: Arc<RingWal>,
     ring_last_seq: u64,
     ring_buf: Vec<u8>,
-    group_id: [u8; 16],
-    checkpoint_seq: u64,
-    next_seq: u64,
-    write_offset: u64,
-    file_len: u64,
-    frame_buf: Option<AlignedBuf>,
     #[cfg(test)]
     fail_next_checkpoint: bool,
     #[cfg(test)]
@@ -71,288 +45,39 @@ pub(super) struct OverlayWal {
 }
 
 impl OverlayWal {
-    fn resolve_wal_path(
-        control_path: &Path,
-        is_image: bool,
-        group_id: [u8; 16],
-        wal_dir: Option<&Path>,
-    ) -> Result<Option<PathBuf>> {
-        if is_image {
-            let mut os = control_path.as_os_str().to_os_string();
-            os.push(".overlay.wal");
-            return Ok(Some(PathBuf::from(os)));
-        }
-        if let Some(dir) = wal_dir {
-            model::fs::private_dir(dir)?;
-            return Ok(Some(
-                dir.join(format!("{}.overlay.wal", model::hex::encode(&group_id))),
-            ));
-        }
-        Ok(None)
-    }
-
     pub(super) fn is_enabled(&self) -> bool {
-        self.path.is_some() || self.ring.is_some()
+        true
     }
 
-    pub(super) fn ring_capacity(&self) -> Option<u64> {
-        self.ring.as_ref().map(|r| r.data_capacity())
+    pub(super) fn ring_capacity(&self) -> u64 {
+        self.ring.data_capacity()
     }
 
     pub(super) fn needs_ring_flush(&self, body_len: usize) -> bool {
-        self.ring.as_ref().is_some_and(|ring| {
-            let padded = (64 + 4 + body_len).next_multiple_of(PAGE_BYTES) as u64;
-            ring.used_bytes().saturating_add(padded + PAGE_BYTES as u64) >= ring.data_capacity()
-        })
-    }
-
-    fn encode_header(group_id: [u8; 16], checkpoint_seq: u64) -> AlignedPage {
-        let mut page = AlignedPage::zeroed();
-        page.0[..8].copy_from_slice(WAL_MAGIC);
-        page.0[8..12].copy_from_slice(&WAL_VERSION.to_le_bytes());
-        page.0[12..28].copy_from_slice(&group_id);
-        page.0[28..36].copy_from_slice(&checkpoint_seq.to_le_bytes());
-        let digest = blake3::hash(&page.0[..PAGE_BYTES - 32]);
-        page.0[PAGE_BYTES - 32..].copy_from_slice(digest.as_bytes());
-        page
-    }
-
-    fn decode_header(page: &[u8; PAGE_BYTES], expected_group_id: [u8; 16]) -> Result<u64> {
-        if &page[..8] != WAL_MAGIC {
-            return Err(Error::Corruption("invalid delta overlay WAL magic".into()));
-        }
-        let version = read_u32_le(&page[8..12])?;
-        if version != WAL_VERSION {
-            return Err(Error::Corruption(
-                "unsupported delta overlay WAL version".into(),
-            ));
-        }
-        let digest = blake3::hash(&page[..PAGE_BYTES - 32]);
-        if !ct_eq(digest.as_bytes(), &page[PAGE_BYTES - 32..]) {
-            return Err(Error::Corruption(
-                "delta overlay WAL header checksum mismatch".into(),
-            ));
-        }
-        if page[12..28] != expected_group_id {
-            return Err(Error::Corruption(
-                "delta overlay WAL group identity mismatch".into(),
-            ));
-        }
-        let checkpoint_seq = read_u64_le(&page[28..36])?;
-        if checkpoint_seq == 0 {
-            return Err(Error::Corruption(
-                "invalid delta overlay WAL checkpoint sequence".into(),
-            ));
-        }
-        Ok(checkpoint_seq)
-    }
-
-    fn open_file(path: &Path, create: bool) -> Result<(IoFile, IoFile)> {
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let dir_io = IoFile::new(File::open(parent)?);
-        let mut file = direct_io::open_journal_file(path, create, &dir_io)?;
-        file.try_lock().map_err(|e| {
-            Error::Conflict(format!("delta overlay WAL already locked: {e}").into())
-        })?;
-        file.mark_locked();
-        Ok((file, dir_io))
+        let padded = (64 + 4 + body_len).next_multiple_of(PAGE_BYTES) as u64;
+        self.ring
+            .used_bytes()
+            .saturating_add(padded + PAGE_BYTES as u64)
+            >= self.ring.data_capacity()
     }
 
     pub(super) fn open_and_replay(
-        control_path: &Path,
-        is_image: bool,
-        group_id: [u8; 16],
-        wal_dir: Option<&Path>,
-        container: Option<&Arc<BlockContainer>>,
+        container: &Arc<BlockContainer>,
     ) -> Result<(Self, OverlayEntries)> {
-        if wal_dir.is_none()
-            && let Some(block) = container
-        {
-            let ring = Arc::clone(block.ring_wal(RingLane::OverlayWal));
-            let (recovered, ring_last_seq) = overlay_wal_ring::replay_ring(&ring)?;
-            return Ok((
-                Self {
-                    path: None,
-                    file: None,
-                    ring: Some(ring),
-                    ring_last_seq,
-                    ring_buf: Vec::new(),
-                    group_id,
-                    checkpoint_seq: 1,
-                    next_seq: 1,
-                    write_offset: PAGE_BYTES as u64,
-                    file_len: 0,
-                    frame_buf: None,
-                    #[cfg(test)]
-                    fail_next_checkpoint: false,
-                    #[cfg(test)]
-                    syncs: 0,
-                },
-                recovered,
-            ));
-        }
-        let path = Self::resolve_wal_path(control_path, is_image, group_id, wal_dir)?;
-        let mut wal = Self {
-            path,
-            file: None,
-            ring: None,
-            ring_last_seq: 0,
-            ring_buf: Vec::new(),
-            group_id,
-            checkpoint_seq: 1,
-            next_seq: 1,
-            write_offset: PAGE_BYTES as u64,
-            file_len: 0,
-            frame_buf: None,
-            #[cfg(test)]
-            fail_next_checkpoint: false,
-            #[cfg(test)]
-            syncs: 0,
-        };
-        let recovered = wal.replay_existing()?;
-        Ok((wal, recovered))
-    }
-
-    pub(super) fn attach_wal_dir(
-        &mut self,
-        control_path: &Path,
-        is_image: bool,
-        wal_dir: &Path,
-    ) -> Result<OverlayEntries> {
-        if self.is_enabled() {
-            return Ok(BTreeMap::new());
-        }
-        self.path = Self::resolve_wal_path(control_path, is_image, self.group_id, Some(wal_dir))?;
-        self.replay_existing()
-    }
-
-    fn replay_existing(&mut self) -> Result<OverlayEntries> {
-        let Some(path) = self.path.as_ref() else {
-            return Ok(BTreeMap::new());
-        };
-        if !path.exists() {
-            return Ok(BTreeMap::new());
-        }
-        let (file, dir_io) = Self::open_file(path, false)?;
-        let mut len = file.metadata()?.len();
-        if len == 0 {
-            let header = Self::encode_header(self.group_id, 1);
-            file.set_len(PAGE_BYTES as u64)?;
-            file.write_all_at(header.as_slice(), 0)?;
-            file.sync_data()?;
-            dir_io.sync_all()?;
-            self.file_len = PAGE_BYTES as u64;
-            self.file = Some(file);
-            return Ok(BTreeMap::new());
-        }
-        if len < PAGE_BYTES as u64 {
-            return Err(Error::Corruption(
-                "truncated delta overlay WAL header page".into(),
-            ));
-        }
-        let mut header_page = AlignedPage::zeroed();
-        file.read_exact_at(header_page.as_mut_slice(), 0)?;
-        let checkpoint_seq = Self::decode_header(&header_page, self.group_id)?;
-        self.checkpoint_seq = checkpoint_seq;
-
-        let mut recovered = BTreeMap::new();
-        let mut offset = PAGE_BYTES as u64;
-        let mut expected_seq = 1u64;
-        let mut body = Vec::new();
-        while offset < len {
-            match overlay_wal_ring::scan_next_wal_frame(
-                &file,
-                offset,
-                len,
-                checkpoint_seq,
-                expected_seq,
-                &mut body,
-            )? {
-                FrameScanStep::TruncateTail { offset: trunc_at } => {
-                    if trunc_at < len {
-                        let mut probe = [0u8; 4];
-                        let is_zero_sentinel = trunc_at + 4 <= len
-                            && file.read_exact_at(&mut probe, trunc_at).is_ok()
-                            && probe == [0; 4];
-                        if !is_zero_sentinel || len > RETAINED_WAL_FILE_BYTES {
-                            let target = if is_zero_sentinel {
-                                RETAINED_WAL_FILE_BYTES.max(trunc_at)
-                            } else {
-                                trunc_at
-                            };
-                            if target < len {
-                                file.set_len(target)?;
-                                file.sync_data()?;
-                                len = target;
-                            }
-                        }
-                    }
-                    offset = trunc_at;
-                    break;
-                }
-                FrameScanStep::Frame {
-                    header: op_count,
-                    next_offset,
-                    ..
-                } => {
-                    decode_wal_ops(&body, op_count, &mut recovered)?;
-                    expected_seq = expected_seq.checked_add(1).ok_or_else(|| {
-                        Error::ResourceExhausted("overlay WAL sequence overflow".into())
-                    })?;
-                    offset = next_offset;
-                }
-            }
-        }
-        self.next_seq = expected_seq;
-        self.write_offset = offset;
-        self.file_len = len;
-        self.file = Some(file);
-        Ok(recovered)
-    }
-
-    fn ensure_open(&mut self) -> Result<()> {
-        if self.file.is_some() {
-            return Ok(());
-        }
-        let path = self.path.as_ref().ok_or_else(|| {
-            Error::InvalidArgument(
-                "delta overlay WAL requires an image Store or sidecar wal_dir".into(),
-            )
-        })?;
-        let create = !path.exists();
-        let (file, dir_io) = Self::open_file(path, create)?;
-        let header = Self::encode_header(self.group_id, self.checkpoint_seq);
-        file.set_len(PAGE_BYTES as u64)?;
-        file.write_all_at(header.as_slice(), 0)?;
-        file.sync_data()?;
-        if create {
-            dir_io.sync_all()?;
-        }
-        self.write_offset = PAGE_BYTES as u64;
-        self.file_len = PAGE_BYTES as u64;
-        self.next_seq = 1;
-        self.file = Some(file);
-        Ok(())
-    }
-
-    fn checkout_frame_buf(&mut self, padded_len: usize) -> Result<&mut AlignedBuf> {
-        let needs_alloc = self
-            .frame_buf
-            .as_ref()
-            .is_none_or(|buf| buf.capacity() < padded_len);
-        if needs_alloc {
-            let cap = padded_len.next_multiple_of(PAGE_BYTES);
-            self.frame_buf = Some(AlignedBuf::new_zeroed(cap, None)?);
-        }
-        let buf = self
-            .frame_buf
-            .as_mut()
-            .ok_or_else(|| Error::Corruption("missing overlay WAL frame buffer".into()))?;
-        buf.set_len(padded_len)?;
-        Ok(buf)
+        let ring = Arc::clone(container.ring_wal(RingLane::OverlayWal));
+        let (recovered, ring_last_seq) = overlay_wal_ring::replay_ring(&ring)?;
+        Ok((
+            Self {
+                ring,
+                ring_last_seq,
+                ring_buf: Vec::new(),
+                #[cfg(test)]
+                fail_next_checkpoint: false,
+                #[cfg(test)]
+                syncs: 0,
+            },
+            recovered,
+        ))
     }
 
     pub(super) fn append_batch(&mut self, ops: &[KvOp<'_>]) -> Result<()> {
@@ -386,102 +111,14 @@ impl OverlayWal {
         }
         let op_count = u32::try_from(op_len)
             .map_err(|_| Error::InvalidArgument("overlay batch op count overflow".into()))?;
-        let body_len_u32 = u32::try_from(body_len)
-            .map_err(|_| Error::InvalidArgument("overlay batch byte length overflow".into()))?;
-        if let Some(ring) = &self.ring {
-            overlay_wal_ring::encode_ring_ops(&mut self.ring_buf, ops, op_count, body_len)?;
-            let seq = ring.append_frame(&self.ring_buf)?;
-            #[cfg(test)]
-            {
-                WAL_SYNCS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                self.syncs += 1;
-            }
-            self.ring_last_seq = seq;
-            return Ok(());
-        }
-        let padded_len = (FRAME_HEADER_BYTES + body_len).next_multiple_of(PAGE_BYTES);
-
-        self.ensure_open()?;
-        let checkpoint_seq = self.checkpoint_seq;
-        let seq = self.next_seq;
-        let write_offset = self.write_offset;
-        let next_seq = seq
-            .checked_add(1)
-            .ok_or_else(|| Error::ResourceExhausted("overlay WAL sequence overflow".into()))?;
-        let next_offset = write_offset
-            .checked_add(padded_len as u64)
-            .ok_or_else(|| Error::ResourceExhausted("overlay WAL offset overflow".into()))?;
-        let need_trailing_sentinel = next_offset < self.file_len;
-        let write_len = if need_trailing_sentinel {
-            padded_len
-                .checked_add(PAGE_BYTES)
-                .ok_or_else(|| Error::ResourceExhausted("overlay WAL sentinel overflow".into()))?
-        } else {
-            padded_len
-        };
-
-        {
-            let frame = self.checkout_frame_buf(write_len)?;
-            frame[0..4].copy_from_slice(FRAME_MAGIC);
-            frame[4..12].copy_from_slice(&checkpoint_seq.to_le_bytes());
-            frame[12..20].copy_from_slice(&seq.to_le_bytes());
-            frame[20..24].copy_from_slice(&op_count.to_le_bytes());
-            frame[24..28].copy_from_slice(&body_len_u32.to_le_bytes());
-
-            let mut pos = FRAME_HEADER_BYTES;
-            for op in ops {
-                match op {
-                    KvOp::Put(key, value) => {
-                        let key_len = checked_u32_len(key.len(), "overlay_wal_key")?;
-                        let val_len = checked_u32_len(value.len(), "overlay_wal_value")?;
-                        frame[pos] = 1;
-                        pos += 1;
-                        frame[pos..pos + 4].copy_from_slice(&key_len.to_le_bytes());
-                        pos += 4;
-                        frame[pos..pos + key.len()].copy_from_slice(key);
-                        pos += key.len();
-                        frame[pos..pos + 4].copy_from_slice(&val_len.to_le_bytes());
-                        pos += 4;
-                        frame[pos..pos + value.len()].copy_from_slice(value);
-                        pos += value.len();
-                    }
-                    KvOp::Delete(key) => {
-                        let key_len = checked_u32_len(key.len(), "overlay_wal_key")?;
-                        frame[pos] = 0;
-                        pos += 1;
-                        frame[pos..pos + 4].copy_from_slice(&key_len.to_le_bytes());
-                        pos += 4;
-                        frame[pos..pos + key.len()].copy_from_slice(key);
-                        pos += key.len();
-                    }
-                }
-            }
-            debug_assert_eq!(pos, FRAME_HEADER_BYTES + body_len);
-            frame[pos..write_len].fill(0);
-
-            let checksum = frame::checksum(&frame[0..28], &frame[FRAME_HEADER_BYTES..pos]);
-            frame[28..60].copy_from_slice(&checksum);
-        }
-
-        let file = self
-            .file
-            .as_ref()
-            .ok_or_else(|| Error::Corruption("missing overlay WAL file".into()))?;
-        let frame = self
-            .frame_buf
-            .as_ref()
-            .ok_or_else(|| Error::Corruption("missing overlay WAL frame buffer".into()))?;
-        file.write_all_at(&frame.as_slice()[..write_len], write_offset)?;
-        #[cfg(test)]
-        WAL_SYNCS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        file.sync_data()?;
+        overlay_wal_ring::encode_ring_ops(&mut self.ring_buf, ops, op_count, body_len)?;
+        let seq = self.ring.append_frame(&self.ring_buf)?;
         #[cfg(test)]
         {
+            WAL_SYNCS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.syncs += 1;
         }
-        self.next_seq = next_seq;
-        self.write_offset = next_offset;
-        self.file_len = self.file_len.max(write_offset + write_len as u64);
+        self.ring_last_seq = seq;
         Ok(())
     }
 
@@ -502,49 +139,13 @@ impl OverlayWal {
                 "injected overlay WAL checkpoint failure",
             )));
         }
-        if self
-            .frame_buf
-            .as_ref()
-            .is_some_and(|buf| buf.capacity() > RETAINED_BUF_LIMIT)
-        {
-            self.frame_buf = None;
+        if self.ring_buf.capacity() > 256 * 1024 {
+            self.ring_buf = Vec::new();
         }
-        if let Some(ring) = &self.ring {
-            if self.ring_last_seq > ring.checkpoint_seq() {
-                ring.checkpoint(self.ring_last_seq, None)?;
-            }
-            return Ok(());
+        if self.ring_last_seq > self.ring.checkpoint_seq() {
+            self.ring.checkpoint(self.ring_last_seq, None)?;
         }
-        let Some(file) = self.file.as_ref() else {
-            return Ok(());
-        };
-        let next_ckpt = self
-            .checkpoint_seq
-            .checked_add(1)
-            .ok_or_else(|| Error::ResourceExhausted("overlay WAL checkpoint overflow".into()))?;
-        let header = Self::encode_header(self.group_id, next_ckpt);
-        let zero_sentinel = AlignedPage::zeroed();
-        (&**file).seek(SeekFrom::Start(0))?;
-        let mut slices = [
-            IoSlice::new(header.as_slice()),
-            IoSlice::new(zero_sentinel.as_slice()),
-        ];
-        model::fs::write_all_vectored(&mut &**file, &mut slices)?;
-        self.file_len = self.file_len.max((2 * PAGE_BYTES) as u64);
-        if self.file_len > RETAINED_WAL_FILE_BYTES {
-            file.set_len(RETAINED_WAL_FILE_BYTES)?;
-            self.file_len = RETAINED_WAL_FILE_BYTES;
-        }
-        file.sync_data()?;
-        self.checkpoint_seq = next_ckpt;
-        self.next_seq = 1;
-        self.write_offset = PAGE_BYTES as u64;
         Ok(())
-    }
-
-    #[cfg(test)]
-    pub(super) fn path(&self) -> Option<&Path> {
-        self.path.as_deref()
     }
 }
 
@@ -589,68 +190,49 @@ mod tests {
     use std::fs;
 
     #[test]
-    fn wal_torn_tail_recovery_and_corruption_detection() -> Result<()> {
+    fn embedded_ring_wal_recovery_and_corruption_detection() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let limits = Limits::default();
         let store = create_store(dir.path(), "wal-unit.img", 32 << 20, limits.clone());
+        let ring_bounds = store
+            .block_container()
+            .layout()
+            .lane_bounds(RingLane::OverlayWal);
         store.commit_kv_ops(
             &[KvOp::Put(b"k1", b"v1"), KvOp::Put(b"k2", b"v2")],
             DEFAULT_KV_COMMIT_TIMEOUT,
         )?;
         store.put_kv(b"k3", b"v3")?;
-        let wal_path = store.overlay_wal_path()?;
         drop(store);
 
-        let original_len = fs::metadata(&wal_path)?.len();
-        {
-            use std::io::Write;
-            let mut file = fs::OpenOptions::new().append(true).open(&wal_path)?;
-            let mut torn_hdr = [0u8; FRAME_HEADER_BYTES];
-            torn_hdr[0..4].copy_from_slice(FRAME_MAGIC);
-            torn_hdr[4..12].copy_from_slice(&1u64.to_le_bytes());
-            torn_hdr[12..20].copy_from_slice(&3u64.to_le_bytes());
-            torn_hdr[20..24].copy_from_slice(&1u32.to_le_bytes());
-            torn_hdr[24..28].copy_from_slice(&200u32.to_le_bytes());
-            file.write_all(&torn_hdr)?;
-            file.write_all(&[0xAA; 16])?;
-            file.sync_all()?;
-        }
-        assert!(fs::metadata(&wal_path)?.len() > original_len);
-
+        let img_path = dir.path().join("wal-unit.img");
         let reopened = open_store(dir.path(), "wal-unit.img", limits.clone());
         assert_eq!(
             (
                 reopened.get(b"k1")?.unwrap().as_slice(),
                 reopened.get(b"k2")?.unwrap().as_slice(),
                 reopened.get(b"k3")?.unwrap().as_slice(),
-                fs::metadata(&wal_path)?.len()
             ),
-            (
-                b"v1".as_slice(),
-                b"v2".as_slice(),
-                b"v3".as_slice(),
-                original_len
-            )
+            (b"v1".as_slice(), b"v2".as_slice(), b"v3".as_slice())
         );
         drop(reopened);
 
+        // Flip a byte inside the embedded RingWal header and confirm fail-closed recovery.
         {
             use std::os::unix::fs::FileExt;
             let file = fs::OpenOptions::new()
                 .read(true)
                 .write(true)
-                .open(&wal_path)?;
+                .open(&img_path)?;
+            let corrupt_off = ring_bounds.offset + 24;
             let mut byte = [0u8];
-            file.read_exact_at(&mut byte, PAGE_BYTES as u64 + FRAME_HEADER_BYTES as u64)?;
+            file.read_exact_at(&mut byte, corrupt_off)?;
             byte[0] ^= 0xFF;
-            file.write_all_at(&byte, PAGE_BYTES as u64 + FRAME_HEADER_BYTES as u64)?;
+            file.write_all_at(&byte, corrupt_off)?;
             file.sync_all()?;
         }
         assert!(matches!(
-            Store::open(
-                std::slice::from_ref(&dir.path().join("wal-unit.img")),
-                limits
-            ),
+            Store::open(std::slice::from_ref(&img_path), limits),
             Err(Error::Corruption(_))
         ));
         Ok(())

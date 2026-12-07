@@ -12,7 +12,7 @@ use crate::{
     catalog::{DatabaseMeta, IndexMeta, RdbCatalog, TableMeta},
     mvcc::{
         BeginTxParams, DEFAULT_IDLE_IN_TX_TIMEOUT_MS, MAX_ACTIVE_TXS, TxManager,
-        drain_outbox_for_store,
+        drain_outbox_for_store_durable,
     },
     sql::{Statement, parse_sql},
     storage::{
@@ -116,12 +116,13 @@ impl RdbEngine {
             platform_tables,
             config.bootstrap_scram_verifier.clone(),
         ));
+        let vector_indexes = Arc::new(VectorIndexRegistry::with_router(Arc::clone(&store_router)));
         Arc::new(Self {
             store_router,
             slab,
             catalog,
             tx_manager,
-            vector_indexes: Arc::new(VectorIndexRegistry::new()),
+            vector_indexes,
             sqs,
             config,
         })
@@ -170,7 +171,12 @@ impl RdbEngine {
         };
         let mut total = 0usize;
         for store in self.store_router.all_stores() {
-            total += drain_outbox_for_store(&store, sqs.as_ref()).await?;
+            let durability = self
+                .store_router
+                .durability_for_store(&store)
+                .map_err(RdbError::from_model_error)?;
+            total +=
+                drain_outbox_for_store_durable(&store, durability.as_ref(), sqs.as_ref()).await?;
         }
         Ok(total)
     }
@@ -451,6 +457,10 @@ impl RdbEngine {
             .require_database(&session.cluster, &session.database)?;
         let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
         let store = self.store_for_table(root_db_id, 0)?;
+        let durability = self
+            .store_router
+            .durability_for_store(&store)
+            .map_err(RdbError::from_model_error)?;
         let tx_id = self.tx_manager.begin(BeginTxParams {
             database: db.name,
             branch: db.branch_id,
@@ -458,6 +468,7 @@ impl RdbEngine {
             read_only,
             store,
             slab: Arc::clone(&self.slab),
+            durability,
         })?;
         Ok(RdbBeginTxResp { tx_id })
     }

@@ -75,6 +75,7 @@ pub mod slab;
 #[cfg(feature = "sqs")]
 pub mod sqs;
 pub mod ssrf;
+pub mod storage;
 #[cfg(feature = "table")]
 pub mod table;
 #[cfg(any(test, feature = "test-support"))]

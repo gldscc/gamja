@@ -3,8 +3,8 @@ use super::super::{
     admin::AgentAdminService,
     housekeeping::{NodeHousekeeping, NodeHousekeepingParams},
     microstore_routing::{
-        ApprovalBlockBinding, MicroStoreBlockRouter, MicroStoreBlockRouterConfig,
-        MicroStoreObjectRouter, MicroStoreTableRouter,
+        MicroStoreBlockRouter, MicroStoreBlockRouterConfig, MicroStoreObjectRouter,
+        MicroStoreTableRouter,
     },
     quota::AgentQuotaRuntime,
     shield::AgentShieldRuntime,
@@ -69,9 +69,9 @@ pub(super) fn init_data_services(
     config: &AgentConfig,
     storage: &StoragePlane,
 ) -> Result<(DataServices, MultiplexServices)> {
-    let owner = &storage.owner;
+    let owner = storage.primary_owner();
     let router = &storage.microstore_router;
-    let opened_tables = open_table_services(owner.as_ref(), config, storage)?;
+    let opened_tables = open_table_services(config, storage)?;
     let table_router = opened_tables.table_router;
     let uploads: Arc<dyn UploadActivity> = Arc::new(TableUploadActivity::new(
         Arc::clone(&opened_tables.table_port),
@@ -156,6 +156,7 @@ pub(super) fn init_data_services(
         attach_block_services(config, owner.as_ref(), router, has_tls, services)?;
     let branch_rpc = Arc::new(AgentBranchRpc::new(
         owner.raw_store(),
+        Arc::clone(owner.runtime()) as Arc<dyn contracts::storage::KvDurabilityPort>,
         Arc::clone(&storage.slab_plane.fabric) as Arc<dyn contracts::slab::SlabPort>,
         Arc::clone(&table_router),
         block_router.clone(),
@@ -226,7 +227,6 @@ struct OpenedTableServices {
 }
 
 fn open_table_services(
-    owner: &pool::approval::Owner,
     config: &AgentConfig,
     storage: &StoragePlane,
 ) -> Result<OpenedTableServices> {
@@ -239,7 +239,6 @@ fn open_table_services(
     };
     let routed = Arc::new(MicroStoreTableRouter::new(
         Arc::clone(&storage.microstore_router),
-        owner.runtime().clone(),
         table_cfg,
         Arc::clone(&storage.slab_plane.fabric) as Arc<dyn contracts::slab::SlabPort>,
         Some(storage.maintenance.clone()),
@@ -360,22 +359,15 @@ fn attach_block_services(
         .as_deref()
         .map(parse_hex16)
         .transpose()?;
-    let routed = Arc::new(
-        MicroStoreBlockRouter::new(
-            Arc::clone(microstore_router),
-            MicroStoreBlockRouterConfig {
-                shard_id: ShardId(block_cfg.shard),
-                pool_id: owner.raw_store().id(),
-                cold,
-                standalone_attachment_recovery: block_cfg.standalone_attachment_recovery,
-            },
-        )
-        .with_approval_binding(ApprovalBlockBinding {
-            store_id: owner.raw_store().id(),
-            owner: handle.block_owner(),
-            admin: handle.block_admin(),
-        }),
-    );
+    let routed = Arc::new(MicroStoreBlockRouter::new(
+        Arc::clone(microstore_router),
+        MicroStoreBlockRouterConfig {
+            shard_id: ShardId(block_cfg.shard),
+            pool_id: owner.raw_store().id(),
+            cold,
+            standalone_attachment_recovery: block_cfg.standalone_attachment_recovery,
+        },
+    ));
     let block_owner: Arc<dyn contracts::block::BlockOwner> = routed.clone();
     let block_admin: Arc<dyn contracts::block::BlockAdmin> = routed.clone();
     services = services.with_block(BlockServices {
@@ -414,7 +406,7 @@ pub(super) fn init_replication_and_shield(
                 node_id: &config.identity.node_id,
                 config: repl_cfg,
                 ec: &config.ec,
-                owner: storage.owner.as_ref(),
+                microstore_router: Arc::clone(&storage.microstore_router),
                 tls: tls_tuple,
                 bearer: None,
                 heartbeat_wake: storage.heartbeat_wake.clone(),
@@ -458,8 +450,8 @@ pub(super) fn init_replication_and_shield(
         tier_role: config.storage.tier_role_str().map(str::to_owned),
         labels: config.storage.labels.clone(),
         primary_affinity: config.storage.primary_affinity,
-        pool: storage.owner.clone(),
-        store: storage.owner.raw_store(),
+        pool: storage.primary_owner(),
+        store: storage.primary_owner().raw_store(),
         microstore_router: Arc::clone(&storage.microstore_router),
         housekeeping: data.housekeeping.clone(),
         replication: replication.clone(),

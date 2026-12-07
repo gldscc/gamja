@@ -225,6 +225,17 @@ impl Lane<'_> {
         self.journal.lanes[self.index].operation_id_at(offset, part)
     }
 
+    pub(in crate::journal::approval) fn origin_identity(&self) -> Result<([u8; 16], u64)> {
+        let shard = &self.journal.lanes[self.index];
+        let next_seq = shard
+            .state()?
+            .committed
+            .sequence
+            .checked_add(1)
+            .ok_or_else(|| Error::ResourceExhausted("shard sequence exhausted".into()))?;
+        Ok((shard.identity.incarnation, next_seq))
+    }
+
     pub(in crate::journal::approval) fn approve_batch(
         &self,
         records: &mut [BatchRecord<'_>],

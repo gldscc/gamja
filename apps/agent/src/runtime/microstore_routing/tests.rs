@@ -35,10 +35,17 @@ use tempfile::TempDir;
 use transport::TableSplitPort;
 
 struct MultiDiskFixture {
-    _dir: TempDir,
-    owner: Arc<pool::approval::Owner>,
-    slab: Arc<dyn SlabPort>,
+    workers: crate::lifecycle::ApprovalWorkers,
     router: Arc<MicroStoreRouter>,
+    slab: Arc<dyn SlabPort>,
+    owner: Arc<pool::approval::Owner>,
+    _dir: TempDir,
+}
+
+impl Drop for MultiDiskFixture {
+    fn drop(&mut self) {
+        let _ = self.workers.shutdown();
+    }
 }
 
 impl MultiDiskFixture {
@@ -81,11 +88,21 @@ impl MultiDiskFixture {
             Some(fabric),
         )?);
         assert_eq!(router.shards().len(), shard_count);
+        let shards_guard = router.shards();
+        let mut owner_specs: Vec<(&pool::approval::Owner, usize)> =
+            Vec::with_capacity(shards_guard.len() + 1);
+        owner_specs.push((owner.as_ref(), 1));
+        for shard in shards_guard.iter() {
+            owner_specs.push((shard.owner.as_ref(), 1));
+        }
+        let workers = crate::lifecycle::ApprovalWorkers::start(&owner_specs)?;
+        drop(shards_guard);
         Ok(Self {
-            _dir: dir,
-            owner,
-            slab,
+            workers,
             router,
+            slab,
+            owner,
+            _dir: dir,
         })
     }
 
@@ -176,7 +193,6 @@ fn multidisk_tables_route_ddl_crud_directory_split_and_platform_ensure_without_p
     let fx = MultiDiskFixture::open(3)?;
     let router = MicroStoreTableRouter::new(
         Arc::clone(&fx.router),
-        fx.owner.runtime().clone(),
         TableRuntimeConfig::default(),
         Arc::clone(&fx.slab),
         None,
@@ -319,7 +335,6 @@ fn multidisk_batch_and_transact_write_span_shards_atomically() -> Result<()> {
     let fx = MultiDiskFixture::open(2)?;
     let router = MicroStoreTableRouter::new(
         Arc::clone(&fx.router),
-        fx.owner.runtime().clone(),
         TableRuntimeConfig::default(),
         Arc::clone(&fx.slab),
         None,
@@ -617,7 +632,7 @@ fn multidisk_s3_cow_branch_object_router_resolves_per_dataset_shard() -> Result<
     // Shard 0 must have zero objects for ds1.
     assert!(
         shards[0]
-            .pool
+            .owner
             .user_objects()
             .head_object(ds1, "doc.txt")
             .is_err()
@@ -889,7 +904,7 @@ fn multidisk_catalog_delete_bucket_checks_non_primary_shard_and_routes_shares() 
     }
     let (share, shard) = non_primary_share.expect("expected share on non-primary shard");
     let ds_share = DatasetId(share.dataset);
-    assert!(shard.pool.contains_filesystem(ds_share)?);
+    assert!(shard.pool().contains_filesystem(ds_share)?);
     assert!(!fx.owner.contains_filesystem(ds_share)?);
     let port = catalog.files_port(ds_share)?;
     assert_eq!(
@@ -909,7 +924,6 @@ fn multidisk_sqs_store_router_shards_queue_cells_across_disks() -> Result<()> {
     let fx = MultiDiskFixture::open(3)?;
     let table_router = Arc::new(MicroStoreTableRouter::new(
         Arc::clone(&fx.router),
-        fx.owner.runtime().clone(),
         TableRuntimeConfig::default(),
         Arc::clone(&fx.slab),
         None,
@@ -1031,7 +1045,6 @@ fn multidisk_autorag_and_telemetry_aggregate_across_all_shards() -> Result<()> {
         Arc::new(MicroStoreObjectRouter::new(Arc::clone(&fx.router)));
     let table_router = Arc::new(MicroStoreTableRouter::new(
         Arc::clone(&fx.router),
-        fx.owner.runtime().clone(),
         TableRuntimeConfig::default(),
         Arc::clone(&fx.slab),
         None,

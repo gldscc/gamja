@@ -35,7 +35,6 @@ impl AgentNode {
                 metrics_addr: rpc_metrics.metrics_addr,
             },
             data: DataPlaneHandles {
-                pool: Some(storage.owner),
                 microstore: storage.microstore_router,
                 catalog: Some(data.catalog),
                 root_files: storage.root_files,
@@ -61,6 +60,7 @@ impl AgentNode {
                 metrics: rpc_metrics.metrics,
                 bootstrap: storage.bootstrap_handle,
                 workers,
+                shut_down: false,
             },
         })
     }

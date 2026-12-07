@@ -76,6 +76,19 @@ impl OfflinePool {
         &self.0.pool
     }
 
+    /// Offline settled user object service (stopped/maintenance Pool only).
+    pub fn user_objects(&self) -> std::sync::Arc<dyn contracts::ObjectService> {
+        self.pool().user_objects()
+    }
+
+    /// Offline settled block owner (stopped/maintenance Pool only).
+    pub fn block_owner(
+        &self,
+        shard: contracts::routing::ShardId,
+    ) -> crate::block::NativeBlockShard {
+        self.pool().block_owner(shard)
+    }
+
     pub(super) fn require_settled(&self) -> Result<()> {
         self.0.shared.executor.require_healthy()?;
         if !self.0.shared.executor.pending_status()?.is_empty() {

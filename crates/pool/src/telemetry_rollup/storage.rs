@@ -42,12 +42,12 @@ impl TelemetryRollupStore {
             return Ok(report);
         }
 
-        if self.storage.is_fenced() || self.storage.is_draining() {
+        if self.store.is_fenced() || self.store.is_draining() {
             report.spilled_to_ring = self.spill_buckets_to_ring(&buckets)?;
             return Ok(report);
         }
 
-        let batch_limit = self.storage.checkpoint_batch_limit();
+        let batch_limit = self.checkpoint_batch_limit();
         for chunk in buckets.chunks(batch_limit) {
             match self.write_buckets_nonblocking(chunk, true) {
                 Ok(n) => report.flushed_to_store += n,
@@ -80,7 +80,7 @@ impl TelemetryRollupStore {
 
     fn append_replayed_ring_buckets(&self, buckets: &mut Vec<RollupBucket>) -> usize {
         // Also drain any previously spilled rollups from `telemetry.ring` when store is writable.
-        if self.storage.is_fenced() || self.storage.is_draining() {
+        if self.store.is_fenced() || self.store.is_draining() {
             return 0;
         }
         let last_seq = self.replayed_ring_seq.load(Ordering::Acquire);
@@ -110,11 +110,11 @@ impl TelemetryRollupStore {
         report.dropped_indeterminate = flush.dropped_indeterminate;
         report.corrupt_ring_envelopes = flush.corrupt_ring_envelopes;
 
-        if self.storage.is_fenced() || self.storage.is_draining() {
+        if self.store.is_fenced() || self.store.is_draining() {
             return Ok(report);
         }
 
-        let batch_limit = self.storage.checkpoint_batch_limit();
+        let batch_limit = self.checkpoint_batch_limit();
         let Some(w5) = self.aggregate_resolution(
             RollupResolution::OneMinute,
             RollupResolution::FiveMinutes,
@@ -232,7 +232,7 @@ impl TelemetryRollupStore {
         cursor: Option<&[u8]>,
         mut on_row: impl FnMut(u64, &str, &[u8]) -> Result<bool>,
     ) -> Result<()> {
-        let snap = self.storage.snapshot()?;
+        let snap = self.store.snapshot()?;
         let mut rows = snap.export(cursor.or(Some(resolution.prefix())))?;
         while let Some(row) = rows.next_row()? {
             if !row.key().starts_with(resolution.prefix()) {
@@ -248,13 +248,41 @@ impl TelemetryRollupStore {
         Ok(())
     }
 
+    fn write_rollup_tx(
+        &self,
+        op: impl FnMut(&mut volume::Transaction<'_>) -> Result<()>,
+    ) -> Result<()> {
+        #[cfg(test)]
+        {
+            match self.test_fault.swap(0, Ordering::SeqCst) {
+                3 => {
+                    return Err(model::Error::ResourceExhausted("writer busy".into()));
+                }
+                1 => {
+                    self.store.transaction(op)?;
+                    return Err(model::Error::OutcomeUnknown(
+                        "root durable, publish failed".into(),
+                    ));
+                }
+                2 => {
+                    self.store.transaction(op)?;
+                    return Err(model::Error::Io(std::io::Error::other(
+                        "post-commit device fault",
+                    )));
+                }
+                _ => {}
+            }
+        }
+        self.store.transaction(op)
+    }
+
     fn write_buckets_nonblocking(
         &self,
         buckets: &[RollupBucket],
         merge_existing: bool,
     ) -> Result<usize> {
         let mut count = 0usize;
-        self.storage.write_tx(&mut |tx| {
+        self.write_rollup_tx(|tx| {
             count = 0;
             for bucket in buckets {
                 let key =
@@ -297,7 +325,7 @@ impl TelemetryRollupStore {
         })?;
         let mut deleted = 0usize;
         for chunk in expired_keys.chunks(batch_limit) {
-            match self.storage.write_tx(&mut |tx| {
+            match self.store.transaction(|tx| {
                 for key in chunk {
                     tx.delete(key)?;
                 }
@@ -334,20 +362,11 @@ impl TelemetryRollupStore {
 mod tests {
     use super::{FlushFailureAction, flush_failure_action};
     use crate::{
-        Pool, PoolStorageAccess, RollupResolution, TelemetryRingBuffer, TelemetryRollupStore,
-        TelemetrySample,
+        Pool, RollupResolution, TelemetryRingBuffer, TelemetryRollupStore, TelemetrySample,
     };
     use model::{Error, Result};
-    use std::{
-        sync::{
-            Arc,
-            atomic::{AtomicU8, Ordering},
-        },
-        time::Duration,
-    };
+    use std::sync::{Arc, atomic::Ordering};
 
-    /// How the next `write_tx` misbehaves.
-    const PASS: u8 = 0;
     /// Commit the transaction, then report an unknown outcome.
     const COMMIT_THEN_UNKNOWN: u8 = 1;
     /// Commit the transaction, then report a device fault.
@@ -355,81 +374,22 @@ mod tests {
     /// Refuse before running the transaction (admission backpressure).
     const REFUSE: u8 = 3;
 
-    struct FaultPort {
-        store: Arc<volume::Store>,
-        next: AtomicU8,
-    }
-
-    impl PoolStorageAccess for FaultPort {
-        fn is_fenced(&self) -> bool {
-            self.store.is_fenced()
-        }
-        fn is_draining(&self) -> bool {
-            self.store.is_draining()
-        }
-        fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-            PoolStorageAccess::get(&self.store, key)
-        }
-        fn snapshot(&self) -> Result<volume::Snapshot> {
-            self.store.snapshot()
-        }
-        fn limits(&self) -> volume::Limits {
-            PoolStorageAccess::limits(&self.store)
-        }
-        fn storage_stats(&self) -> Result<volume::device::Stats> {
-            PoolStorageAccess::storage_stats(&self.store)
-        }
-        fn reserve_memory(&self, bytes: usize) -> Result<volume::budget::MemoryLease> {
-            self.store.reserve_memory(bytes)
-        }
-        fn write_tx(
-            &self,
-            op: &mut dyn FnMut(&mut volume::Transaction<'_>) -> Result<()>,
-        ) -> Result<()> {
-            match self.next.swap(PASS, Ordering::SeqCst) {
-                REFUSE => Err(Error::ResourceExhausted("writer busy".into())),
-                COMMIT_THEN_UNKNOWN => {
-                    PoolStorageAccess::write_tx(&self.store, op)?;
-                    Err(Error::OutcomeUnknown("root durable, publish failed".into()))
-                }
-                COMMIT_THEN_IO => {
-                    PoolStorageAccess::write_tx(&self.store, op)?;
-                    Err(Error::Io(std::io::Error::other("post-commit device fault")))
-                }
-                _ => PoolStorageAccess::write_tx(&self.store, op),
-            }
-        }
-        fn write_tx_wait(
-            &self,
-            timeout: Duration,
-            op: &mut dyn FnMut(&mut volume::Transaction<'_>) -> Result<()>,
-        ) -> Result<()> {
-            PoolStorageAccess::write_tx_wait(&self.store, timeout, op)
-        }
-        fn raw_volume_store(&self) -> Arc<volume::Store> {
-            Arc::clone(&self.store)
-        }
-    }
-
     fn rollup_count(rollups: &TelemetryRollupStore) -> Result<u64> {
         let rows = rollups.query(RollupResolution::OneMinute, Some("m"), 0, 120_000, 10)?;
         Ok(rows.iter().map(|b| b.count).sum())
     }
 
-    fn harness(fault: u8) -> Result<(tempfile::TempDir, Arc<FaultPort>, TelemetryRollupStore)> {
+    fn harness(fault: u8) -> Result<(tempfile::TempDir, TelemetryRollupStore)> {
         let dir = tempfile::tempdir()?;
         let pool = Pool::create_image(
             dir.path().join("rollup.img"),
             64 << 20,
             volume::Limits::default(),
         )?;
-        let port = Arc::new(FaultPort {
-            store: pool.raw_store(),
-            next: AtomicU8::new(fault),
-        });
         let ring = Arc::new(TelemetryRingBuffer::open(dir.path().join("ring"))?);
-        let rollups = TelemetryRollupStore::new(Arc::clone(&port), ring);
-        Ok((dir, port, rollups))
+        let rollups = TelemetryRollupStore::new(pool.raw_store(), ring);
+        rollups.test_fault.store(fault, Ordering::SeqCst);
+        Ok((dir, rollups))
     }
 
     #[test]
@@ -455,7 +415,7 @@ mod tests {
     #[test]
     fn ambiguous_flush_is_never_merged_twice() -> Result<()> {
         for fault in [COMMIT_THEN_UNKNOWN, COMMIT_THEN_IO] {
-            let (_dir, _port, rollups) = harness(fault)?;
+            let (_dir, rollups) = harness(fault)?;
             rollups.record_sample(TelemetrySample::point("m", 60_000, 10))?;
             let first = rollups.flush_pending()?;
             assert_eq!(
@@ -476,7 +436,7 @@ mod tests {
 
     #[test]
     fn refused_flush_is_spilled_and_replayed_exactly_once() -> Result<()> {
-        let (_dir, _port, rollups) = harness(REFUSE)?;
+        let (_dir, rollups) = harness(REFUSE)?;
         rollups.record_sample(TelemetrySample::point("m", 60_000, 10))?;
         let first = rollups.flush_pending()?;
         assert_eq!((first.flushed_to_store, first.spilled_to_ring), (0, 1));
@@ -490,7 +450,7 @@ mod tests {
 
     #[test]
     fn corrupt_ring_envelopes_are_counted_without_dropping_valid_spilled_buckets() -> Result<()> {
-        let (_dir, _port, rollups) = harness(REFUSE)?;
+        let (_dir, rollups) = harness(REFUSE)?;
         rollups.record_sample(TelemetrySample::point("m", 60_000, 10))?;
         let spilled = rollups.flush_pending()?;
         assert_eq!(spilled.spilled_to_ring, 1);

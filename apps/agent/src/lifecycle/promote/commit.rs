@@ -51,7 +51,10 @@ impl ReplicationCluster {
         coordinator: Arc<QuorumCoordinator>,
         quorum_endpoints: Option<Vec<PeerEndpoint>>,
     ) {
-        let prev_rt_coord = self.engines.runtime.replace_quorum(coordinator.clone());
+        let prev_rt_coord = self
+            .engines
+            .microstore_router
+            .replace_quorum_all(&coordinator);
         let prev_role_coord = {
             let _write = self.role.role_state_lock.lock();
             let mut next = (**self.role.role_state.load()).clone();
@@ -101,7 +104,7 @@ impl ReplicationCluster {
     /// Demote any local Primary role and durably adopt `term` on the replica.
     pub(super) fn fence_local_at_term(&self, term: AuthorityTerm) -> Result<()> {
         self.demote_to_follower_on_higher_term(term);
-        self.engines.runtime.set_follower_mode();
+        self.engines.microstore_router.set_all_follower_mode();
         self.engines.applier.observe_term(term)?;
         Ok(())
     }

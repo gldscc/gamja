@@ -1,8 +1,8 @@
-use contracts::table::TableId;
+use contracts::{storage::KvDurabilityPort, table::TableId};
 use model::Result;
 use std::sync::Arc;
 
-/// Classification of write operations passed to [`DurabilityBridge`].
+/// Classification of write operations passed to [`BridgeSlot`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WriteOpKind {
     CreateTable,
@@ -32,53 +32,23 @@ pub struct WriteContext {
     pub kind: WriteOpKind,
 }
 
-/// Extension hook allowing `gamja-agent` (Slice 9C) to wire quorum `ReadFence` and
-/// Tier 1 `ApprovalJournal` replication without introducing a `pool` dependency here.
-pub trait DurabilityBridge: Send + Sync {
-    /// Enforces linearizability (e.g., quorum `ReadFence`) before serving `ConsistentRead: true`.
-    fn read_fence(&self, table_id: TableId, pk_bytes: Option<&[u8]>) -> Result<()> {
-        let _ = (table_id, pk_bytes);
-        Ok(())
-    }
-
-    /// Gates a mutation before acquiring a local `volume::Store` write transaction.
-    fn before_write(&self, ctx: &WriteContext) -> Result<()> {
-        let _ = ctx;
-        Ok(())
-    }
-
-    /// Commits a `TKV1` raw-KV batch through Tier 1 quorum replication.
-    ///
-    /// Returns `Ok(true)` when the bridge replicated and projected the batch onto `store`,
-    /// or `Ok(false)` to fall back to local `store.transaction_wait`.
-    fn commit_kv_ops(&self, _table_id: TableId, _encoded_ops: &[u8]) -> Result<bool> {
-        Ok(false)
-    }
-
-    /// Invoked after a `volume::Store` transaction commits at `generation`.
-    fn after_commit(&self, ctx: &WriteContext, generation: u64) -> Result<()> {
-        let _ = (ctx, generation);
-        Ok(())
-    }
-}
-
-/// Optional [`DurabilityBridge`] wrapper defaulting to standalone local execution (`None`).
+/// Optional [`KvDurabilityPort`] wrapper defaulting to standalone local execution (`None`).
 #[derive(Clone)]
-pub(crate) struct BridgeSlot(Option<Arc<dyn DurabilityBridge>>);
+pub(crate) struct BridgeSlot(Option<Arc<dyn KvDurabilityPort>>);
 
 impl BridgeSlot {
     pub(crate) const fn none() -> Self {
         Self(None)
     }
 
-    pub(crate) fn some(bridge: Arc<dyn DurabilityBridge>) -> Self {
+    pub(crate) fn some(bridge: Arc<dyn KvDurabilityPort>) -> Self {
         Self(Some(bridge))
     }
 
     #[inline]
     pub(crate) fn read_fence(&self, table_id: TableId, pk_bytes: Option<&[u8]>) -> Result<()> {
         match &self.0 {
-            Some(bridge) => bridge.read_fence(table_id, pk_bytes),
+            Some(bridge) => bridge.read_fence(table_id.0, pk_bytes),
             None => Ok(()),
         }
     }
@@ -86,7 +56,7 @@ impl BridgeSlot {
     #[inline]
     pub(crate) fn before_write(&self, ctx: &WriteContext) -> Result<()> {
         match &self.0 {
-            Some(bridge) => bridge.before_write(ctx),
+            Some(bridge) => bridge.before_write(ctx.table_id.0),
             None => Ok(()),
         }
     }
@@ -94,7 +64,7 @@ impl BridgeSlot {
     #[inline]
     pub(crate) fn commit_kv_ops(&self, table_id: TableId, encoded_ops: &[u8]) -> Result<bool> {
         match &self.0 {
-            Some(bridge) => bridge.commit_kv_ops(table_id, encoded_ops),
+            Some(bridge) => bridge.commit_kv_ops(table_id.0, encoded_ops),
             None => Ok(false),
         }
     }
@@ -102,7 +72,7 @@ impl BridgeSlot {
     #[inline]
     pub(crate) fn after_commit(&self, ctx: &WriteContext, generation: u64) -> Result<()> {
         match &self.0 {
-            Some(bridge) => bridge.after_commit(ctx, generation),
+            Some(bridge) => bridge.after_commit(ctx.table_id.0, generation),
             None => Ok(()),
         }
     }

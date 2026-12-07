@@ -1,8 +1,9 @@
 //! Tier 1 Approval Journal projection, validation, and checkpointing for `b"TKV1"` table KV batches.
 
 use bytes::Bytes;
-use contracts::table::{
-    TABLE_KEY_PREFIX, TKV1_MAGIC, TableKvOp, Tkv1Limits, decode_tkv1_with, is_auto_rag_kv_key,
+use contracts::{
+    storage::is_authoritative_kv_key,
+    table::{TABLE_KEY_PREFIX, TKV1_MAGIC, TableKvOp, Tkv1Limits, decode_tkv1_with},
 };
 use model::{Error, Result};
 use std::{sync::Arc, time::Duration};
@@ -18,7 +19,6 @@ use volume::{
 
 pub(crate) const TABLE_KV_MUTATION_BYTES: usize = 4 + 8 + 4 + 4;
 const GLOBAL_SCHEMA_TABLES_PREFIX: &[u8] = b"\x82tbl/\x00\x00\x00\x00\x00\x00\x00\x00/meta/tables/";
-const CATALOG_KV_PREFIX: &[u8] = b"\x81pool/protocol/v1/\x0acontainers\0";
 const LOCAL_SCHEMA_KEY_LEN: usize = TABLE_KEY_PREFIX.len() + 8 + b"/meta/schema".len();
 
 fn is_ddl_schema_key(key: &[u8]) -> bool {
@@ -29,10 +29,7 @@ fn is_ddl_schema_key(key: &[u8]) -> bool {
 }
 
 pub(crate) fn is_allowed_tkv1_kv_key(key: &[u8]) -> bool {
-    key.starts_with(TABLE_KEY_PREFIX)
-        || branch::keys::is_internal_branch_key(key)
-        || is_auto_rag_kv_key(key)
-        || key.starts_with(CATALOG_KV_PREFIX)
+    is_authoritative_kv_key(key) || branch::keys::is_internal_branch_key(key)
 }
 
 fn is_cow_gen_key(key: &[u8]) -> bool {

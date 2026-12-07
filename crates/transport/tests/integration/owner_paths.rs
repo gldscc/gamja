@@ -153,7 +153,7 @@ fn multi_owner_block_routing_fencing_and_flush_uncertainty() {
     let geom = layout();
     let (mut owners, mut listeners) = (vec![], vec![]);
     for (i, &id) in ids.iter().enumerate() {
-        let owner = Arc::new(mk_pool(&paths[i]).block_owner(id));
+        let owner = Arc::new(mk_pool(&paths[i]).offline_block_owner(id));
         owner
             .create_volume(vol, epoch, geom.shard_bytes(id).unwrap())
             .unwrap();
@@ -198,7 +198,7 @@ fn multi_owner_block_routing_fencing_and_flush_uncertainty() {
         let mut local = vec![0; SECTOR_BYTES * 2];
         Pool::open(&[paths[i].clone()], volume::Limits::default())
             .unwrap()
-            .block_owner(id)
+            .offline_block_owner(id)
             .read(
                 Access {
                     volume: vol,
@@ -325,7 +325,7 @@ fn object_owner_enforces_epoch_payload_budget_and_activation_auth() -> Result<()
     let work = tempfile::tempdir()?;
     let path = work.path().join("owner");
     let pool = mk_pool(&path);
-    let (owner, epoch, digest, ds) = (pool.user_objects(), 7, [42; 32], DatasetId(7));
+    let (owner, epoch, digest, ds) = (pool.offline_user_objects(), 7, [42; 32], DatasetId(7));
     assert!(matches!(
         start_objects(ServerConfig::loopback(0, TOKEN), owner.clone(), 0),
         Err(Error::InvalidArgument(_))
@@ -400,7 +400,7 @@ fn object_owner_enforces_epoch_payload_budget_and_activation_auth() -> Result<()
 
     let mut out = vec![];
     Pool::open(&[path], volume::Limits::default())?
-        .user_objects()
+        .offline_user_objects()
         .get_range(&exact, 0, exact.size, &mut out)?;
     assert_eq!(out, b"1234");
     Ok(())

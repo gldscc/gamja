@@ -28,7 +28,8 @@ impl Group {
     ) -> Result<ReplacementStats> {
         let path = path.as_ref();
         let (index, mut record) = self.prepare_replacement_record(id, path)?;
-        let target = self.open_and_verify_target(path, image_capacity, &mut record)?;
+        let (target, target_container) =
+            self.open_and_verify_target(path, image_capacity, &mut record)?;
         self.stage_pending_target(&target, &record)?;
         let source = self.devices[index].physical.file.clone();
         let member = self.committed.members[index].clone();
@@ -44,7 +45,8 @@ impl Group {
         if target.image {
             io::parent_sync(&target.path)?;
         }
-        let (old_path, generation) = self.fence_source_and_activate(index, target, &mut record)?;
+        let (old_path, generation) =
+            self.fence_source_and_activate(index, target, target_container, &mut record)?;
         Ok(ReplacementStats {
             copied_bytes: copied,
             generation,
@@ -103,8 +105,11 @@ impl Group {
         path: &Path,
         image_capacity: Option<u64>,
         record: &mut Record,
-    ) -> Result<Physical> {
-        let (target, fresh) = if let Some(capacity) = image_capacity {
+    ) -> Result<(
+        Physical,
+        Option<Arc<crate::block_container::BlockContainer>>,
+    )> {
+        let (mut target, fresh) = if let Some(capacity) = image_capacity {
             if path.exists() {
                 (Physical::open(path)?, false)
             } else {
@@ -113,21 +118,77 @@ impl Group {
         } else {
             (Physical::open(path)?, false)
         };
-        if target.capacity < record.capacity || target.image != image_capacity.is_some() {
+        if target.image != image_capacity.is_some() {
             return Err(Error::InvalidArgument(
                 "replacement target type/capacity mismatch".into(),
             ));
         }
         self.configure_new_io_file(&target.file)?;
-        if !fresh {
-            verify_existing_target(&target, record)?;
-        }
+        let target_container = if record.header.control {
+            let existing_sb = if !fresh {
+                let mut sb_page = [0u8; PAGE_BYTES];
+                io::read(&target.file, 0, &mut sb_page)?;
+                &sb_page[..8] == model::binary::Magic::VolumeBlockSuperblock.as_bytes()
+            } else {
+                false
+            };
+            let container = if existing_sb {
+                let c = Arc::new(crate::block_container::BlockContainer::open_with_file(
+                    Arc::clone(&target.file),
+                    target.capacity,
+                )?);
+                let (base, len) = c.btree_window();
+                target.file = Arc::new(target.file.with_window(base, len)?);
+                target.capacity = len;
+                if target.capacity < record.capacity {
+                    return Err(Error::InvalidArgument(
+                        "replacement target type/capacity mismatch".into(),
+                    ));
+                }
+                verify_existing_target(&target, record)?;
+                c
+            } else {
+                if !fresh {
+                    verify_existing_target(&target, record)?;
+                }
+                let src_sb = self.block_container.superblock();
+                let c = Arc::new(crate::block_container::BlockContainer::format_physical(
+                    &target,
+                    crate::block_container::BlockContainerFormat {
+                        pool_id: src_sb.pool_id,
+                        replica_id: src_sb.replica_id,
+                        disk_id: src_sb.disk_id.clone(),
+                        slab_slot_bytes: Some(src_sb.slab_slot_bytes),
+                    },
+                )?);
+                let (base, len) = c.btree_window();
+                target.file = Arc::new(target.file.with_window(base, len)?);
+                target.capacity = len;
+                if target.capacity < record.capacity {
+                    return Err(Error::InvalidArgument(
+                        "replacement target type/capacity mismatch".into(),
+                    ));
+                }
+                c
+            };
+            Some(container)
+        } else {
+            if target.capacity < record.capacity {
+                return Err(Error::InvalidArgument(
+                    "replacement target type/capacity mismatch".into(),
+                ));
+            }
+            if !fresh {
+                verify_existing_target(&target, record)?;
+            }
+            None
+        };
         if !target.same(path)? {
             return Err(Error::Conflict(
                 "replacement destination changed after verification".into(),
             ));
         }
-        Ok(target)
+        Ok((target, target_container))
     }
 
     fn stage_pending_target(&mut self, target: &Physical, record: &Record) -> Result<()> {
@@ -141,6 +202,7 @@ impl Group {
         &mut self,
         index: usize,
         target: Physical,
+        target_container: Option<Arc<crate::block_container::BlockContainer>>,
         record: &mut Record,
     ) -> Result<(PathBuf, u64)> {
         // No callback/cancellation point is allowed between durable source fencing and activation.
@@ -156,6 +218,9 @@ impl Group {
         self.external_sync(&target.file)?;
         let old = std::mem::replace(&mut self.devices[index].physical, target);
         self.devices[index].header = target_header;
+        if let Some(container) = target_container {
+            self.block_container = container;
+        }
         self.devices[index].cache.clear();
         let inventory = Arc::new(crate::space::BankCache::default());
         for device in &mut self.devices {
@@ -237,8 +302,10 @@ impl Group {
         target: impl AsRef<Path>,
         root: &Root,
     ) -> Result<bool> {
-        let source = Physical::open(source.as_ref())?;
-        let target = Physical::open(target.as_ref())?;
+        let mut source = Physical::open(source.as_ref())?;
+        let mut target = Physical::open(target.as_ref())?;
+        window_if_block_container(&mut source)?;
+        window_if_block_container(&mut target)?;
         let mut header = [0; PAGE_BYTES];
         io::read(&target.file, 0, &mut header)?;
         if DeviceHeader::decode(&header).is_ok() {
@@ -283,6 +350,21 @@ impl Group {
         target.file.sync_all()?;
         Ok(true)
     }
+}
+
+fn window_if_block_container(physical: &mut Physical) -> Result<()> {
+    let mut sb_page = [0u8; PAGE_BYTES];
+    io::read(&physical.file, 0, &mut sb_page)?;
+    if &sb_page[..8] == model::binary::Magic::VolumeBlockSuperblock.as_bytes() {
+        let sb = crate::block_container::BlockSuperblock::decode(&sb_page)?;
+        physical.file = Arc::new(
+            physical
+                .file
+                .with_window(sb.btree_region.offset, sb.btree_region.len)?,
+        );
+        physical.capacity = sb.btree_region.len;
+    }
+    Ok(())
 }
 
 fn verify_existing_target(target: &Physical, record: &mut Record) -> Result<()> {
@@ -455,6 +537,7 @@ mod tests {
         let target = dir.path().join("target");
         let capacity = 64 << 20;
         let mut group = Group::create_image(&source, capacity)?;
+        let btree_base = group.block_container().btree_window().0;
         group.append_page(&[11; PAGE_BYTES])?;
         group.commit_app_data(None)?;
         group.collect_segments(|_, _| Ok(()))?;
@@ -462,7 +545,7 @@ mod tests {
         let member = &group.committed.members[0];
         let older = crate::space::blank(member.id, member.bank, 1, 0);
         let file = std::fs::OpenOptions::new().write(true).open(&source)?;
-        file.write_all_at(&older, crate::space::offset(member.bank, 0)?)?;
+        file.write_all_at(&older, btree_base + crate::space::offset(member.bank, 0)?)?;
         direct_io::sync_raw_file(&file)?;
 
         let result = group.replace_device(0, &target, Some(capacity), |_, _| {
@@ -474,7 +557,8 @@ mod tests {
         let mut page = [0; PAGE_BYTES];
         io::read(&group.devices[0].physical.file, 0, &mut page)?;
         assert_eq!(DeviceHeader::decode(&page)?, group.devices[0].header);
-        let pending = Physical::open(&target)?;
+        let mut pending = Physical::open(&target)?;
+        window_if_block_container(&mut pending)?;
         io::read(&pending.file, TARGET_OFFSET, &mut page)?;
         assert_eq!(Record::decode(&page)?.phase, Phase::PendingTarget);
         Ok(())

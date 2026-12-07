@@ -180,76 +180,11 @@ fn ilm_evaluator_skips_internal_prefixes_and_orders_deterministically() {
 }
 
 #[test]
-fn quota_and_ilm_decouple_cleanly_behind_pool_storage_access_port() -> Result<()> {
-    use crate::{Pool, PoolStorageAccess};
-    use std::{sync::Arc, time::Duration};
-
-    struct FencedPort {
-        fenced: bool,
-        draining: bool,
-        capacity: u64,
-        committed: u64,
-    }
-
-    impl PoolStorageAccess for FencedPort {
-        fn is_fenced(&self) -> bool {
-            self.fenced
-        }
-        fn is_draining(&self) -> bool {
-            self.draining
-        }
-        fn get(&self, _: &[u8]) -> Result<Option<Vec<u8>>> {
-            Ok(None)
-        }
-        fn snapshot(&self) -> Result<volume::Snapshot> {
-            Err(model::Error::ResourceExhausted("unused".into()))
-        }
-        fn limits(&self) -> volume::Limits {
-            volume::Limits::default()
-        }
-        fn storage_stats(&self) -> Result<volume::device::Stats> {
-            Ok(volume::device::Stats {
-                id: [1u8; 16],
-                generation: 1,
-                app_root: None,
-                devices: vec![volume::device::DeviceStats {
-                    path: std::path::PathBuf::from("fake.img"),
-                    probe_error: None,
-                    id: 0,
-                    uuid: [2u8; 16],
-                    capacity: self.capacity,
-                    observed_capacity: self.capacity,
-                    committed_tail: self.committed,
-                    append_tail: self.committed,
-                    logical_sector: 4096,
-                    physical_sector: 4096,
-                    image: true,
-                }],
-                append_only: true,
-                buffered_io: false,
-                fenced: self.fenced,
-            })
-        }
-        fn reserve_memory(&self, _: usize) -> Result<volume::budget::MemoryLease> {
-            Err(model::Error::ResourceExhausted("unused".into()))
-        }
-        fn write_tx(
-            &self,
-            _: &mut dyn FnMut(&mut volume::Transaction<'_>) -> Result<()>,
-        ) -> Result<()> {
-            Err(model::Error::ResourceExhausted("unused".into()))
-        }
-        fn write_tx_wait(
-            &self,
-            _: Duration,
-            _: &mut dyn FnMut(&mut volume::Transaction<'_>) -> Result<()>,
-        ) -> Result<()> {
-            Err(model::Error::ResourceExhausted("unused".into()))
-        }
-        fn raw_volume_store(&self) -> Arc<volume::Store> {
-            unreachable!("not used by quota_ilm")
-        }
-    }
+fn quota_and_ilm_operate_natively_over_microstore_router_and_shard_stores() -> Result<()> {
+    use crate::{
+        DiskSpec, MicroStoreConfig, MicroStoreRouter, PrimaryMicroStoreSpec, approval::Owner,
+    };
+    use std::sync::Arc;
 
     let enforcer = QuotaEnforcer::new();
     let scope = QuotaScope::volume("vol-1");
@@ -265,21 +200,6 @@ fn quota_and_ilm_decouple_cleanly_behind_pool_storage_access_port() -> Result<()
         0,
     )?;
 
-    let fenced = FencedPort {
-        fenced: true,
-        draining: false,
-        capacity: 64 << 20,
-        committed: 1 << 20,
-    };
-    assert_eq!(
-        QuotaEnforcer::storage_capacity(&fenced)?,
-        (1 << 20, 64 << 20)
-    );
-    assert!(matches!(
-        enforcer.admit_write_for_storage(&fenced, &scope, 512, 512, 512, 10),
-        Err(model::Error::ResourceExhausted(_))
-    ));
-
     let rules = vec![IlmRule {
         id: "r1".into(),
         prefix: "logs/".into(),
@@ -293,31 +213,66 @@ fn quota_and_ilm_decouple_cleanly_behind_pool_storage_access_port() -> Result<()
         size_bytes: 128,
         storage_class: IlmStorageClass::Hot,
     }];
-    assert!(
-        IlmEvaluator::evaluate_for_storage(&fenced, &rules, &objects, 10 * MS_PER_DAY)?
-            .to_expire
-            .is_empty()
-    );
 
-    // Real Pool implements PoolStorageAccess cleanly too.
+    // Build a 2-disk MicroStoreRouter and verify multi-shard capacity aggregation,
+    // healthy write admission, ILM evaluation, and fail-closed behavior while draining.
     let dir = tempfile::tempdir()?;
-    let pool = Pool::create_image(
-        dir.path().join("quota-port.img"),
+    let img0 = dir.path().join("shard-0.img");
+    let img1 = dir.path().join("shard-1.img");
+    drop(crate::Pool::create_image(
+        &img0,
         64 << 20,
         volume::Limits::default(),
-    )?;
-    let (_, cap) = QuotaEnforcer::storage_capacity(&pool)?;
-    assert!(cap >= 64 << 20);
+    )?);
+    let owner0 = Arc::new(Owner::open_for_serving(
+        &[img0],
+        None,
+        volume::Limits::default(),
+    )?);
+    let router = MicroStoreRouter::open_with_primary_and_fabric(PrimaryMicroStoreSpec {
+        config: MicroStoreConfig::default(),
+        primary_owner: Arc::clone(&owner0),
+        primary_disk_id: "disk-0".into(),
+        primary_media_class: placement::MediaClass::Nvme,
+        extra_disks: vec![DiskSpec {
+            disk_id: "disk-1".into(),
+            control_path: img1,
+            devices: Vec::new(),
+            media_class: placement::MediaClass::Nvme,
+            shards_override: Some(1),
+        }],
+        image_capacity: 64 << 20,
+        fabric: None,
+    })?;
+
+    let shard0_cap = QuotaEnforcer::storage_capacity(&router.primary_shard().store)?.1;
+    let (_, total_cap) = QuotaEnforcer::router_capacity(&router)?;
+    assert!(shard0_cap > 0);
+    assert_eq!(total_cap, shard0_cap * 2);
+
+    let shard0 = router.primary_shard();
     assert!(
         enforcer
-            .admit_write_for_storage(&pool, &scope, 512, 512, 512, 10)?
+            .admit_write_for_store(&shard0.store, &scope, 512, 512, 512, 10)?
             .is_allowed()
     );
     assert_eq!(
-        IlmEvaluator::evaluate_for_storage(&pool, &rules, &objects, 10 * MS_PER_DAY)?
+        IlmEvaluator::evaluate_for_store(&shard0.store, &rules, &objects, 10 * MS_PER_DAY)?
             .to_expire
             .len(),
         1
+    );
+
+    // Draining a shard store fails closed for quota admission and skips ILM planning.
+    shard0.store.drain(std::time::Duration::from_secs(5))?;
+    assert!(matches!(
+        enforcer.admit_write_for_store(&shard0.store, &scope, 512, 512, 512, 10),
+        Err(model::Error::ResourceExhausted(_))
+    ));
+    assert!(
+        IlmEvaluator::evaluate_for_store(&shard0.store, &rules, &objects, 10 * MS_PER_DAY)?
+            .to_expire
+            .is_empty()
     );
     Ok(())
 }

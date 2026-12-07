@@ -19,7 +19,6 @@ pub(crate) use catalog::{
 };
 #[cfg(test)]
 pub(crate) use catalog::{STATE_ABSENT, STATE_PRESENT, STATE_UNKNOWN};
-pub use commit::{BranchDurabilityBridge, NoopBranchBridge, PoolApprovalBranchBridge};
 pub(crate) use gc_roots::visit_pinned_base_stages;
 pub use gc_roots::{
     active_pin_count, max_active_pin_generation, overlay_entry_count,

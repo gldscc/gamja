@@ -305,7 +305,7 @@ impl AgentShieldRuntime {
         }
         let magic = &sample[..sample.len().min(16)];
         let compressed_bytes = match self.router.shard_for_dataset_healthy(dataset) {
-            Ok(shard) => committed_stored_bytes(shard.pool.blob().as_ref(), info, sample),
+            Ok(shard) => committed_stored_bytes(shard.pool().blob().as_ref(), info, sample),
             Err(_) => estimate_compressed_bytes(info.size, sample),
         };
         let bucket = self.resolve_bucket(dataset);

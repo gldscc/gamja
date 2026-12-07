@@ -75,7 +75,7 @@ impl CheckpointSignal {
 }
 
 pub struct ApprovalWorkers {
-    workers: Vec<RuntimeWorkers>,
+    workers: Mutex<Vec<RuntimeWorkers>>,
     failed: Arc<AtomicBool>,
 }
 
@@ -126,57 +126,63 @@ impl Drop for PanicGuard<'_> {
 impl ApprovalWorkers {
     pub fn start(owners: &[(&Owner, usize)]) -> Result<Self> {
         let failed = Arc::new(AtomicBool::new(false));
-        let mut set = Self {
-            workers: Vec::new(),
-            failed: failed.clone(),
+        let set = Self {
+            workers: Mutex::new(Vec::new()),
+            failed,
         };
-        for (index, (owner, requested_dispatch)) in owners.iter().enumerate() {
-            let runtime = owner.runtime();
-            let dispatch_count = (*requested_dispatch).clamp(1, 2);
-            let memory = runtime
-                .pool()
-                .raw_store()
-                .reserve_memory(WORKER_STATE_BYTES * (dispatch_count + 1))?;
-            let checkpoint_signal = Arc::new(CheckpointSignal::new());
-            let mut entry = RuntimeWorkers {
-                runtime: runtime.clone(),
-                checkpoint_signal: checkpoint_signal.clone(),
-                dispatch: Vec::with_capacity(dispatch_count),
-                checkpoint: None,
-                _memory: memory,
-            };
-            for slot in 0..dispatch_count {
-                let worker_runtime = runtime.clone();
-                let worker_signal = checkpoint_signal.clone();
-                let worker_failed = failed.clone();
-                let handle = match thread::Builder::new()
-                    .name(format!("gamja-apv-d-{index}-{slot}"))
-                    .spawn(move || dispatch_loop(worker_runtime, worker_signal, worker_failed))
-                {
-                    Ok(handle) => handle,
-                    Err(error) => {
-                        set.workers.push(entry);
-                        return Err(error.into());
-                    }
-                };
-                entry.dispatch.push(handle);
-            }
+        for &(owner, requested_dispatch) in owners {
+            set.attach_owner(owner, requested_dispatch)?;
+        }
+        Ok(set)
+    }
+
+    pub fn attach_owner(&self, owner: &Owner, requested_dispatch: usize) -> Result<()> {
+        let index = self.workers.lock().len();
+        let runtime = owner.runtime();
+        let dispatch_count = requested_dispatch.clamp(1, 2);
+        let memory = runtime
+            .pool()
+            .raw_store()
+            .reserve_memory(WORKER_STATE_BYTES * (dispatch_count + 1))?;
+        let checkpoint_signal = Arc::new(CheckpointSignal::new());
+        let mut entry = RuntimeWorkers {
+            runtime: runtime.clone(),
+            checkpoint_signal: checkpoint_signal.clone(),
+            dispatch: Vec::with_capacity(dispatch_count),
+            checkpoint: None,
+            _memory: memory,
+        };
+        for slot in 0..dispatch_count {
             let worker_runtime = runtime.clone();
-            let worker_failed = failed.clone();
+            let worker_signal = checkpoint_signal.clone();
+            let worker_failed = self.failed.clone();
             let handle = match thread::Builder::new()
-                .name(format!("gamja-apv-c-{index}"))
-                .spawn(move || checkpoint_loop(worker_runtime, checkpoint_signal, worker_failed))
+                .name(format!("gamja-apv-d-{index}-{slot}"))
+                .spawn(move || dispatch_loop(worker_runtime, worker_signal, worker_failed))
             {
                 Ok(handle) => handle,
                 Err(error) => {
-                    set.workers.push(entry);
+                    self.workers.lock().push(entry);
                     return Err(error.into());
                 }
             };
-            entry.checkpoint = Some(handle);
-            set.workers.push(entry);
+            entry.dispatch.push(handle);
         }
-        Ok(set)
+        let worker_runtime = runtime.clone();
+        let worker_failed = self.failed.clone();
+        let handle = match thread::Builder::new()
+            .name(format!("gamja-apv-c-{index}"))
+            .spawn(move || checkpoint_loop(worker_runtime, checkpoint_signal, worker_failed))
+        {
+            Ok(handle) => handle,
+            Err(error) => {
+                self.workers.lock().push(entry);
+                return Err(error.into());
+            }
+        };
+        entry.checkpoint = Some(handle);
+        self.workers.lock().push(entry);
+        Ok(())
     }
 
     pub fn has_failed(&self) -> bool {
@@ -184,7 +190,7 @@ impl ApprovalWorkers {
     }
 
     pub fn shutdown(&mut self) -> Result<()> {
-        let workers = std::mem::take(&mut self.workers);
+        let workers = std::mem::take(&mut *self.workers.lock());
         if workers.is_empty() {
             return if self.has_failed() {
                 Err(Error::OutcomeUnknown(
@@ -238,7 +244,7 @@ impl ApprovalWorkers {
 
 impl Drop for ApprovalWorkers {
     fn drop(&mut self) {
-        if !self.workers.is_empty() {
+        if !self.workers.get_mut().is_empty() {
             let _ = self.shutdown();
         }
     }

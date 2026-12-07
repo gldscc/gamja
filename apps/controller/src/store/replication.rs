@@ -37,6 +37,7 @@ impl ControllerStore {
             entry_term: term,
             leader_commit: guard.meta.committed_order,
             entries: vec![ReplicatedEntry {
+                shard_id: 0,
                 order,
                 epoch: term.0,
                 origin_incarnation: self.replica_id.0,

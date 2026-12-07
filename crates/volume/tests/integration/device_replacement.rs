@@ -15,9 +15,17 @@ use volume::{
     },
 };
 
+fn btree_base(path: &Path) -> u64 {
+    volume::block_container::BlockContainer::probe_superblock(path)
+        .ok()
+        .flatten()
+        .map_or(0, |sb| sb.btree_region.offset)
+}
+
 fn page(path: &Path, at: u64) -> [u8; 4096] {
+    let base = btree_base(path);
     let mut file = File::open(path).unwrap();
-    file.seek(SeekFrom::Start(at)).unwrap();
+    file.seek(SeekFrom::Start(base + at)).unwrap();
     let mut b = [0; 4096];
     file.read_exact(&mut b).unwrap();
     b
@@ -41,8 +49,10 @@ fn interrupted_data_member_recovery_and_active_target_protection() -> volume::Re
             dir.path().join("source"),
             dir.path().join("target"),
         );
-        let mut group = Group::create_image(&control, format::minimum_capacity())?;
-        group.append_page(&[1; PAGE_BYTES])?;
+        let mut group = Group::create_image(&control, 16 << 20)?;
+        let cap0 = group.stats().devices[0].capacity;
+        let fill = (cap0 - format::DATA_START - PAGE_BYTES as u64) as usize;
+        group.append_bytes(&vec![1; fill])?;
         group.commit(None)?;
         assert_eq!(group.join_image(&source, 1 << 20)?, 1);
         let store = Store::new(group, Limits::default())?;
@@ -125,8 +135,9 @@ fn interrupted_data_member_recovery_and_active_target_protection() -> volume::Re
     active.transaction(|tx| tx.put(b"key", b"acknowledged on the active target"))?;
     drop(active);
     let active_header = page(&other, 0);
+    let other_base = btree_base(&other);
     let f = OpenOptions::new().write(true).open(&other)?;
-    f.write_all_at(&proof, TARGET_OFFSET)?;
+    f.write_all_at(&proof, other_base + TARGET_OFFSET)?;
     f.sync_all()?;
     drop(f);
     assert!(
@@ -200,7 +211,7 @@ fn execute(fault: Option<FaultInjection>) -> usize {
 fn control_replacement_fences_source_skips_free_extents_and_rejects_target_revival() {
     let d = tempfile::tempdir().unwrap();
     let (a, b) = (d.path().join("a"), d.path().join("b"));
-    let store = create_store(&a, 256 << 20, Limits::default());
+    let store = create_store(&a, 1024 << 20, Limits::default());
     let (payload, mut last) = (vec![7u8; 512 * 1024], None);
     for _ in 0..140 {
         last = Some(
@@ -223,7 +234,7 @@ fn control_replacement_fences_source_skips_free_extents_and_rejects_target_reviv
     let copied = store
         .maintenance(|m| {
             m.group()
-                .replace_device(0, &b, Some(256 << 20), |done, total| {
+                .replace_device(0, &b, Some(1024 << 20), |done, total| {
                     if let Some(p) = planned {
                         assert!(total == p && done > verified && done <= total);
                     } else {

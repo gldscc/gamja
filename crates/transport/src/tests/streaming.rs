@@ -109,7 +109,7 @@ fn streaming_uploads_enforce_wire_frames_limits_and_safe_retries() -> Result<()>
 
     // Lost reply, truncated upload, and stalled upload release slots cleanly.
     let (_d2, pool) = mk_pool();
-    let be2 = pool.user_objects();
+    let be2 = pool.offline_user_objects();
     let mut cfg = config();
     cfg.request_timeout = Duration::from_millis(300);
     let srv2 = start_objects(cfg, be2, 1)?;

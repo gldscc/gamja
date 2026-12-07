@@ -12,8 +12,8 @@ impl Pool {
         Arc::clone(&self.objects)
     }
 
-    /// Open the block view on the same storage engine used by Objects and Files.
-    pub fn block_owner(
+    /// Open the unapproved block view (internal/offline only; live serving MUST use `approval::Owner`).
+    pub(crate) fn block_owner(
         &self,
         shard: contracts::routing::ShardId,
     ) -> crate::block::NativeBlockShard {
@@ -24,9 +24,26 @@ impl Pool {
         )
     }
 
-    /// Ordinary user PUTs up to 1 MiB are eligible for atomic publication.
-    pub fn user_objects(&self) -> Arc<dyn contracts::ObjectService> {
+    /// Offline/test-only unapproved block view bypassing `ApprovalJournal` and Tier-1 replication.
+    /// Live serving MUST flow exclusively through [`crate::approval::Owner`] / [`crate::MicroStoreShard`].
+    #[doc(hidden)]
+    pub fn offline_block_owner(
+        &self,
+        shard: contracts::routing::ShardId,
+    ) -> crate::block::NativeBlockShard {
+        self.block_owner(shard)
+    }
+
+    /// Unapproved user object service (internal/offline only; live serving MUST use `approval::Owner`).
+    pub(crate) fn user_objects(&self) -> Arc<dyn contracts::ObjectService> {
         Arc::clone(&self.default_user_objects)
+    }
+
+    /// Offline/test-only unapproved user object service bypassing `ApprovalJournal` and Tier-1 replication.
+    /// Live serving MUST flow exclusively through [`crate::approval::Owner`] / [`crate::MicroStoreShard`].
+    #[doc(hidden)]
+    pub fn offline_user_objects(&self) -> Arc<dyn contracts::ObjectService> {
+        self.user_objects()
     }
 
     pub(super) fn build_user_service(

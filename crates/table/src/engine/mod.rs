@@ -51,7 +51,8 @@ use std::{sync::Arc, time::Duration};
 use volume::Store;
 
 pub(crate) use bridge::BridgeSlot;
-pub use bridge::{DurabilityBridge, WriteContext, WriteOpKind};
+pub use bridge::{WriteContext, WriteOpKind};
+pub use contracts::storage::KvDurabilityPort;
 pub use gc_roots::{TableExtentRootVisitor, visit_table_snapshot_extents};
 pub(crate) use metrics::AtomicTableOps;
 pub(crate) use registry::CowMap;
@@ -87,15 +88,15 @@ pub struct TableEngine {
 }
 
 impl TableEngine {
-    /// Opens a standalone local `TableEngine` atop `store` without a [`DurabilityBridge`].
+    /// Opens a standalone local `TableEngine` atop `store` without a [`KvDurabilityPort`].
     pub fn new(store: Arc<Store>, slab_port: Arc<dyn SlabPort>) -> Self {
         Self::with_bridge_slot(store, BridgeSlot::none(), slab_port)
     }
 
-    /// Opens a `TableEngine` atop `store` with a custom [`DurabilityBridge`].
+    /// Opens a `TableEngine` atop `store` with a custom [`KvDurabilityPort`].
     pub fn with_bridge(
         store: Arc<Store>,
-        bridge: Arc<dyn DurabilityBridge>,
+        bridge: Arc<dyn KvDurabilityPort>,
         slab_port: Arc<dyn SlabPort>,
     ) -> Self {
         Self::with_bridge_slot(store, BridgeSlot::some(bridge), slab_port)
@@ -110,7 +111,7 @@ impl TableEngine {
     #[cfg(test)]
     pub(crate) fn with_bridge_for_test(
         store: Arc<Store>,
-        bridge: Arc<dyn DurabilityBridge>,
+        bridge: Arc<dyn KvDurabilityPort>,
     ) -> Self {
         let slab_port = cold_runtime::test_slab_port_for_store(&store);
         Self::with_bridge(store, bridge, slab_port)
@@ -422,8 +423,8 @@ mod tests {
     }
 
     struct RendezvousBridge(usize, AtomicBool, StdMutex<(usize, usize)>, Condvar);
-    impl DurabilityBridge for RendezvousBridge {
-        fn commit_kv_ops(&self, _: TableId, _: &[u8]) -> Result<bool> {
+    impl KvDurabilityPort for RendezvousBridge {
+        fn commit_kv_ops(&self, _: u64, _: &[u8]) -> Result<bool> {
             if self.1.load(Ordering::Acquire) {
                 let mut g = self.2.lock().unwrap();
                 g.0 += 1;

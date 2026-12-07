@@ -440,6 +440,7 @@ impl Segments {
             }
             if end_lap == start_lap && !keep(self.address(start_lap, HEADER as u32))? {
                 next_reclaimed = tail;
+                count += 1;
             }
             if next_reclaimed > reclaimed {
                 emb.reclaimed_tail.store(next_reclaimed, Ordering::Release);

@@ -12,9 +12,12 @@ mod provision;
 #[cfg(test)]
 mod tests;
 
-use crate::Pool;
+use crate::{
+    Pool,
+    approval::{Owner, Runtime},
+};
 use arc_swap::ArcSwap;
-use contracts::replication::ReplicaId;
+use contracts::{replication::ReplicaId, storage::KvDurabilityPort};
 use model::{CachePadded, DatasetId, Error, Result};
 use placement::MediaClass;
 use provision::open_disk_shards;
@@ -126,22 +129,33 @@ pub struct MicroStoreShard {
     pub disk_id: String,
     pub media_class: MediaClass,
     pub replica_id: ReplicaId,
-    pub slab_region: Option<Arc<BlockSlabRegion>>,
+    pub slab_region: Arc<BlockSlabRegion>,
     pub store: Arc<Store>,
-    pub pool: Arc<Pool>,
-    /// Primary shared-approval serving [`crate::approval::Owner`] when this shard is bound
-    /// directly to Disk 0's already-open `Owner` (zero double-opening).
-    pub primary_owner: Option<Arc<crate::approval::Owner>>,
+    /// First-class shared-approval serving [`Owner`] backed by this shard's embedded
+    /// `BlockContainer` approval lanes (`ApprovalLane0` / `ApprovalLane1`).
+    pub owner: Arc<Owner>,
     pub(crate) health: health::ShardHealthState,
 }
 
 impl MicroStoreShard {
-    /// Return the shard's user object service (routing through [`crate::approval::Owner`] on the
-    /// primary bound shard so `ApprovalWorkers` and replication share the exact same path).
+    /// Borrow the underlying [`Pool`] owned by this shard's [`Owner`].
+    pub fn pool(&self) -> &Pool {
+        self.owner.pool()
+    }
+
+    /// Borrow this shard's Tier-1 [`Runtime`].
+    pub fn runtime(&self) -> &Arc<Runtime> {
+        self.owner.runtime()
+    }
+
+    /// Return this shard's canonical [`KvDurabilityPort`] backed by its [`Runtime`].
+    pub fn kv_durability(&self) -> Arc<dyn KvDurabilityPort> {
+        Arc::clone(self.owner.runtime()) as Arc<dyn KvDurabilityPort>
+    }
+
+    /// Return this shard's approved user object service.
     pub fn user_objects(&self) -> Arc<dyn contracts::ObjectService> {
-        self.primary_owner
-            .as_ref()
-            .map_or_else(|| self.pool.user_objects(), |o| o.user_objects())
+        self.owner.user_objects()
     }
 
     /// Return a tenant-scoped protocol object service (`tenant:s3-parts`, `tenant:web-multipart-parts`).
@@ -149,35 +163,47 @@ impl MicroStoreShard {
         &self,
         scope: &str,
     ) -> Result<Arc<dyn contracts::ObjectService>> {
-        self.primary_owner.as_ref().map_or_else(
-            || self.pool.tenant_protocol_objects(scope),
-            |o| o.tenant_protocol_objects(scope),
-        )
+        self.owner.tenant_protocol_objects(scope)
     }
 
     /// Return a system-scoped protocol object service (`protocol:registry`).
     pub fn protocol_objects(&self, scope: &str) -> Result<Arc<dyn contracts::ObjectService>> {
-        self.primary_owner.as_ref().map_or_else(
-            || self.pool.protocol_objects(scope),
-            |o| o.protocol_objects(scope),
-        )
+        self.owner.protocol_objects(scope)
     }
 
-    /// Open or create a POSIX filesystem on this shard.
+    /// Open or create a POSIX filesystem on this shard through its [`Owner`].
     pub fn filesystem(&self, dataset: DatasetId, create: bool) -> Result<Arc<crate::Files>> {
-        self.primary_owner.as_ref().map_or_else(
-            || self.pool.filesystem(dataset, create),
-            |o| o.filesystem(dataset, create),
-        )
+        self.owner.filesystem(dataset, create)
     }
 
-    /// Open or create a `FilesPort` on this shard.
+    /// Open or create a `FilesPort` on this shard through its [`Owner`].
     pub fn files_port(
         &self,
         dataset: DatasetId,
         create: bool,
     ) -> Result<Arc<dyn contracts::files::FilesPort>> {
         Ok(self.filesystem(dataset, create)?)
+    }
+
+    /// Open an approved [`crate::approval::Block`] handle on this shard.
+    pub fn block_owner(&self, shard: contracts::routing::ShardId) -> crate::approval::Block {
+        self.owner.runtime().block_owner(shard)
+    }
+
+    /// Open a shard-scoped [`crate::projection::ProjectionStore`] wired to this shard's [`KvDurabilityPort`].
+    pub fn projection_store(&self) -> crate::projection::ProjectionStore {
+        self.owner
+            .pool()
+            .projection_store()
+            .with_durability(self.kv_durability())
+    }
+
+    /// Open a shard-scoped [`crate::branch::BranchStore`] wired to this shard's [`Runtime`].
+    pub fn branch_store(&self) -> crate::branch::BranchStore {
+        crate::branch::BranchStore::with_runtime(
+            Arc::clone(&self.store),
+            Arc::clone(self.owner.runtime()),
+        )
     }
 }
 
@@ -286,16 +312,10 @@ impl MicroStoreRouter {
         config.validate()?;
         validate_disk_id(&primary_disk_id)?;
         let store = primary_owner.raw_store();
-        let pool = Arc::new(Pool::from_open_store_with_slab(
-            Arc::clone(&store),
-            config.approval_root.as_deref(),
-            fabric.clone(),
-        )?);
+        primary_owner.runtime().set_shard_id(0);
         let container = store.block_container();
-        let replica_id = container
-            .as_ref()
-            .map_or_else(|| ReplicaId(store.id()), |c| ReplicaId(c.replica_id()));
-        let slab_region = container.map(|c| Arc::clone(c.slab_region()));
+        let replica_id = ReplicaId(container.replica_id());
+        let slab_region = Arc::clone(container.slab_region());
 
         let mut seen_disks = BTreeSet::new();
         seen_disks.insert(primary_disk_id.clone());
@@ -306,8 +326,7 @@ impl MicroStoreRouter {
             replica_id,
             slab_region,
             store,
-            pool,
-            primary_owner: Some(primary_owner),
+            owner: primary_owner,
             health: health::ShardHealthState::new(),
         })];
         let mut next_id = 1u32;
@@ -363,6 +382,109 @@ impl MicroStoreRouter {
         ShardSliceGuard(self.shards.load())
     }
 
+    /// Return Shard `0` (the primary Raft-anchor shard of this node).
+    pub fn primary_shard(&self) -> Arc<MicroStoreShard> {
+        let shards = self.shards.load();
+        debug_assert!(!shards.is_empty());
+        Arc::clone(&shards[0])
+    }
+
+    /// Return Shard `0`'s serving [`Owner`].
+    pub fn primary_owner(&self) -> Arc<Owner> {
+        Arc::clone(&self.primary_shard().owner)
+    }
+
+    /// Lookup a mounted shard by its numeric `shard_id`.
+    pub fn shard_by_id(&self, shard_id: u32) -> Option<Arc<MicroStoreShard>> {
+        self.shards
+            .load()
+            .iter()
+            .find(|s| s.shard_id == shard_id)
+            .cloned()
+    }
+
+    /// Install the multi-shard `GJS1` projection hook on Shard `0`'s [`Runtime`] using a `Weak`
+    /// back-reference (zero `Arc` cycle) so committed secondary-shard Raft entries project
+    /// deterministically onto `shard_by_id(shard_id)`.
+    pub fn install_shard_replication_router(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        let hook: crate::approval::ShardProjectHook = Arc::new(move |shard_id, entry| {
+            let router = weak.upgrade().ok_or_else(|| {
+                Error::OutcomeUnknown("MicroStoreRouter closed during shard projection".into())
+            })?;
+            let shard = router.shard_by_id(shard_id).ok_or_else(|| {
+                Error::Conflict(
+                    format!("routed Tier-1 entry targets unknown MicroStoreShard {shard_id}")
+                        .into(),
+                )
+            })?;
+            shard.owner.runtime().apply_routed_entry(entry)
+        });
+        self.primary_shard()
+            .owner
+            .runtime()
+            .set_shard_project_hook(hook);
+    }
+
+    /// Project any committed unprojected local tail on secondary shards (`shard_id > 0`) after
+    /// restart (secondary shards only ever persist entries already committed by Raft).
+    pub fn project_secondary_tails(&self) -> Result<()> {
+        for shard in self.shards.load().iter() {
+            if shard.shard_id > 0 {
+                let rt = shard.owner.runtime();
+                let last = rt.last_order();
+                if last > rt.projected_order() {
+                    rt.project_through(last)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Fence all shards (`0..K-1`) into Tier-1 Follower mode.
+    pub fn set_all_follower_mode(&self) {
+        for shard in self.shards.load().iter() {
+            shard.owner.runtime().set_follower_mode();
+        }
+    }
+
+    /// Attach a Tier-1 Primary [`replication::QuorumCoordinator`] to every shard (`0..K-1`).
+    pub fn attach_quorum_all(&self, coord: &Arc<replication::QuorumCoordinator>) -> Result<()> {
+        for shard in self.shards.load().iter() {
+            shard.owner.runtime().attach_quorum(Arc::clone(coord))?;
+        }
+        Ok(())
+    }
+
+    /// Atomically install/hot-swap `coord` across all shards (`0..K-1`), returning Shard `0`'s
+    /// previous coordinator if any.
+    pub fn replace_quorum_all(
+        &self,
+        coord: &Arc<replication::QuorumCoordinator>,
+    ) -> Option<Arc<replication::QuorumCoordinator>> {
+        let mut prev_primary = None;
+        for shard in self.shards.load().iter() {
+            let old = shard.owner.runtime().replace_quorum(Arc::clone(coord));
+            if shard.shard_id == 0 {
+                prev_primary = old;
+            }
+        }
+        prev_primary
+    }
+
+    /// Demote all shards (`0..K-1`) to Tier-1 Follower mode, returning Shard `0`'s previous
+    /// coordinator if any.
+    pub fn demote_all_to_follower(&self) -> Option<Arc<replication::QuorumCoordinator>> {
+        let mut prev_primary = None;
+        for shard in self.shards.load().iter() {
+            let old = shard.owner.runtime().demote_to_follower();
+            if shard.shard_id == 0 {
+                prev_primary = old;
+            }
+        }
+        prev_primary
+    }
+
     /// Deterministically route an arbitrary byte `key` via BLAKE3 rendezvous hashing.
     pub fn shard_for_key(&self, key: &[u8]) -> Arc<MicroStoreShard> {
         self.route_with_domain(b"gamja/microstore/key/v1", key)
@@ -407,6 +529,16 @@ impl MicroStoreRouter {
             &mut candidate_next_id,
         )?;
         let added_ids: Vec<u32> = new_shards.iter().map(|s| s.shard_id).collect();
+        let primary_rt = self.primary_shard().owner.runtime().clone();
+        if let Some(coord) = primary_rt.quorum() {
+            for shard in &new_shards {
+                shard.owner.runtime().attach_quorum(Arc::clone(&coord))?;
+            }
+        } else if primary_rt.is_follower() {
+            for shard in &new_shards {
+                shard.owner.runtime().set_follower_mode();
+            }
+        }
         self.lock_disks()?.insert(disk_id);
 
         // Swap the live Arc<Vec<...>> atomically after all disk I/O has completed.

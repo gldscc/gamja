@@ -640,7 +640,7 @@ fn online_gc_rpc_prometheus_metrics_and_env_overrides() -> Result<()> {
     let img = dir.path().join("online-gc.img");
     drop(pool::Pool::create_image(
         &img,
-        384 << 20,
+        768 << 20,
         volume::Limits::default(),
     )?);
     let (pki, is) = (test_pki(), img.to_str().unwrap());

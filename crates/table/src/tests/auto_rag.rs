@@ -520,7 +520,7 @@ fn auto_rag_worker_mutations_commit_via_wal_zero_cow_gen_bump_and_recover() -> R
 
 #[test]
 fn auto_rag_metadata_mutations_invoke_bridge_and_fail_closed_when_fenced() -> Result<()> {
-    use crate::engine::{DurabilityBridge, TableEngine, WriteContext};
+    use crate::engine::{KvDurabilityPort, TableEngine};
     use contracts::auto_rag::{AUTO_RAG_DLQ_PREFIX, AUTO_RAG_POLICY_PREFIX, AUTO_RAG_STATS_PREFIX};
     use parking_lot::Mutex;
     use std::time::Duration;
@@ -553,8 +553,8 @@ fn auto_rag_metadata_mutations_invoke_bridge_and_fail_closed_when_fenced() -> Re
         }
     }
 
-    impl DurabilityBridge for FencingRagBridge {
-        fn before_write(&self, _ctx: &WriteContext) -> Result<()> {
+    impl KvDurabilityPort for FencingRagBridge {
+        fn before_write(&self, _scope_id: u64) -> Result<()> {
             self.before_writes.fetch_add(1, Ordering::Relaxed);
             if self.fenced.load(Ordering::Acquire) {
                 return Err(Error::OutcomeUnknown("rag bridge fenced".into()));
@@ -562,7 +562,8 @@ fn auto_rag_metadata_mutations_invoke_bridge_and_fail_closed_when_fenced() -> Re
             Ok(())
         }
 
-        fn commit_kv_ops(&self, table_id: TableId, buf: &[u8]) -> Result<bool> {
+        fn commit_kv_ops(&self, scope_id: u64, buf: &[u8]) -> Result<bool> {
+            let table_id = TableId(scope_id);
             if self.fenced.load(Ordering::Acquire) || self.fail_commit.load(Ordering::Acquire) {
                 return Err(Error::OutcomeUnknown("rag quorum lost".into()));
             }
@@ -600,7 +601,7 @@ fn auto_rag_metadata_mutations_invoke_bridge_and_fail_closed_when_fenced() -> Re
             Ok(true)
         }
 
-        fn after_commit(&self, _ctx: &WriteContext, _gen: u64) -> Result<()> {
+        fn after_commit(&self, _scope_id: u64, _gen: u64) -> Result<()> {
             self.after_commits.fetch_add(1, Ordering::Relaxed);
             Ok(())
         }

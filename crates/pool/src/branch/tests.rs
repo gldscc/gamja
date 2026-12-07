@@ -264,7 +264,7 @@ fn active_branch_pins_protect_receipts_and_segments_from_online_gc_until_deleted
     let branch_id = BranchId::parse("gc-pin-branch")?;
     let (base_receipt, branch_receipt);
     {
-        let pool = Pool::create_image(&img, 384 << 20, Limits::default())?;
+        let pool = Pool::create_image(&img, 768 << 20, Limits::default())?;
         let objects = pool.user_objects();
         let ObjectReference::Blob(rcpt) = objects
             .put_object(
@@ -1086,10 +1086,9 @@ fn pool_branch_catalog_overlay_and_merge_route_through_bridge_and_tier1_quorum()
 {
     use crate::{
         approval::Runtime,
-        branch::BranchDurabilityBridge,
         test_support::{DispatchWorkers, create_image, grp_id, rep_id},
     };
-    use contracts::replication::AuthorityTerm;
+    use contracts::{replication::AuthorityTerm, storage::KvDurabilityPort};
     use parking_lot::Mutex;
     use replication::{
         ApprovalApplyPort, CatchupLog, DEFAULT_MAX_CATCHUP_BYTES, QuorumConfig, QuorumCoordinator,
@@ -1121,8 +1120,8 @@ fn pool_branch_catalog_overlay_and_merge_route_through_bridge_and_tier1_quorum()
         }
     }
 
-    impl BranchDurabilityBridge for FencingPoolBranchBridge {
-        fn before_write(&self) -> model::Result<()> {
+    impl KvDurabilityPort for FencingPoolBranchBridge {
+        fn before_write(&self, _scope_id: u64) -> model::Result<()> {
             self.before_writes.fetch_add(1, Ordering::Relaxed);
             if self.fenced.load(Ordering::Acquire) {
                 return Err(model::Error::OutcomeUnknown("branch bridge fenced".into()));
@@ -1130,13 +1129,13 @@ fn pool_branch_catalog_overlay_and_merge_route_through_bridge_and_tier1_quorum()
             Ok(())
         }
 
-        fn commit_kv_ops(&self, encoded_ops: &[u8]) -> model::Result<bool> {
+        fn commit_kv_ops(&self, _scope_id: u64, encoded_ops: &[u8]) -> model::Result<bool> {
             assert_eq!(&encoded_ops[..4], b"TKV1");
             self.kv_commits.lock().push(encoded_ops.to_vec());
             Ok(false)
         }
 
-        fn after_commit(&self, _generation: u64) -> model::Result<()> {
+        fn after_commit(&self, _scope_id: u64, _generation: u64) -> model::Result<()> {
             self.after_commits.fetch_add(1, Ordering::Relaxed);
             Ok(())
         }

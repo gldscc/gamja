@@ -5,6 +5,7 @@ use contracts::{
     branch::{AsOfPoint, BRANCH_ENVELOPE_PREFIX, BranchId, BranchSelector},
     puts::VerifiedBufferedPut,
     shard::ReadReply,
+    storage::KvDurabilityPort,
 };
 use model::{DatasetId, ObjectCondition, ObjectInfo, ObjectPage, PreparedReceipt, Result};
 use objects::{
@@ -64,14 +65,13 @@ impl ObjectBranchView for PoolObjectBranchView {
 /// [`ObjectBranchStore`] backed by Wave 1's [`pool::branch::BranchStore`].
 #[derive(Clone)]
 pub struct PoolObjectBranchStore {
-    store: Arc<Store>,
     catalog: BranchStore,
 }
 
 impl PoolObjectBranchStore {
-    pub fn new(store: Arc<Store>) -> Self {
-        let catalog = BranchStore::new(Arc::clone(&store));
-        Self { store, catalog }
+    pub fn new(store: Arc<Store>, durability: Arc<dyn KvDurabilityPort>) -> Self {
+        let catalog = BranchStore::new(store).with_durability(durability);
+        Self { catalog }
     }
 }
 
@@ -81,7 +81,7 @@ impl ObjectBranchStore for PoolObjectBranchStore {
         branch_id: &BranchId,
         as_of: Option<AsOfPoint>,
     ) -> Result<Arc<dyn ObjectBranchView>> {
-        let view = BranchOverlayView::open(Arc::clone(&self.store), branch_id, as_of)?;
+        let view = self.catalog.open_view(branch_id, as_of)?;
         Ok(Arc::new(PoolObjectBranchView(view)))
     }
 
@@ -103,13 +103,15 @@ impl ShardedBranchBackend {
         if let Some(existing) = guard.get(&shard.shard_id) {
             return Ok(Arc::clone(existing));
         }
-        let branch_store: Arc<dyn ObjectBranchStore> =
-            Arc::new(PoolObjectBranchStore::new(Arc::clone(&shard.store)));
+        let branch_store: Arc<dyn ObjectBranchStore> = Arc::new(PoolObjectBranchStore::new(
+            Arc::clone(&shard.store),
+            Arc::clone(shard.runtime()) as Arc<dyn KvDurabilityPort>,
+        ));
         let svc = Arc::new(BranchedObjectService::new(
             Arc::clone(&self.inner),
             branch_store,
-            shard.pool.blob(),
-            shard.pool.metadata(),
+            shard.pool().blob(),
+            shard.pool().metadata(),
         ));
         guard.insert(shard.shard_id, Arc::clone(&svc));
         Ok(svc)

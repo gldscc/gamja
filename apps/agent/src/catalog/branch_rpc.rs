@@ -11,6 +11,7 @@ use contracts::{
     branch::{AsOfPoint, BranchId},
     branch_rpc::{BranchRpcReq, BranchRpcResp},
     slab::SlabPort,
+    storage::KvDurabilityPort,
     table::{BranchRpcError, BranchTableRpcReq, BranchTableRpcResp},
 };
 use model::{Error, Result};
@@ -30,12 +31,13 @@ pub struct AgentBranchRpc {
 impl AgentBranchRpc {
     pub fn new(
         store: Arc<Store>,
+        durability: Arc<dyn KvDurabilityPort>,
         slab: Arc<dyn SlabPort>,
         table_router: Arc<MicroStoreTableRouter>,
         block_router: Option<Arc<MicroStoreBlockRouter>>,
     ) -> Self {
         Self {
-            branches: BranchStore::new(store),
+            branches: BranchStore::new(store).with_durability(durability),
             slab,
             table_router,
             block_router,

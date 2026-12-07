@@ -1,5 +1,5 @@
 use crate::{
-    engine::{DurabilityBridge, TableEngine, WriteContext, store_io},
+    engine::{KvDurabilityPort, TableEngine, store_io},
     keys,
     test_support::{del, open_store, put, simple_schema, tkey},
     workers::GsiApplier,
@@ -41,18 +41,18 @@ impl TxCountBridge {
     }
 }
 
-impl DurabilityBridge for TxCountBridge {
-    fn before_write(&self, _ctx: &WriteContext) -> Result<()> {
+impl KvDurabilityPort for TxCountBridge {
+    fn before_write(&self, _scope_id: u64) -> Result<()> {
         self.before_writes.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
-    fn commit_kv_ops(&self, _table_id: TableId, _encoded_ops: &[u8]) -> Result<bool> {
+    fn commit_kv_ops(&self, _scope_id: u64, _encoded_ops: &[u8]) -> Result<bool> {
         self.commits.fetch_add(1, Ordering::Relaxed);
         Ok(false)
     }
 
-    fn after_commit(&self, _ctx: &WriteContext, _generation: u64) -> Result<()> {
+    fn after_commit(&self, _scope_id: u64, _generation: u64) -> Result<()> {
         self.after_commits.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }

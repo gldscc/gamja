@@ -328,7 +328,7 @@ async fn temp_creds_presign_actions_dynamic_buckets_and_multipart_renewal() {
     let img = tmp.path().join("raw.img");
     let pool = pool::Pool::create_image(img, 128 << 20, volume::Limits::default()).unwrap();
     let srv = start(
-        pool.user_objects(),
+        pool.offline_user_objects(),
         &tmp.path().join("tr"),
         Arc::new(Provider::default()),
         native_state(&pool),

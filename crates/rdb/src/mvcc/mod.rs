@@ -7,19 +7,19 @@
 pub mod outbox;
 
 pub use outbox::{
-    RDB_OUTBOX_PREFIX, delete_outbox_key, dispatch_outbox_message, drain_outbox_for_store,
-    list_persisted_outbox,
+    RDB_OUTBOX_PREFIX, delete_outbox_key, delete_outbox_key_durable, dispatch_outbox_message,
+    drain_outbox_for_store, drain_outbox_for_store_durable, list_persisted_outbox,
 };
 
-use crate::storage::{
-    branch_io::{LogicalMutation, commit_branch_mutations, read_persisted_commit_seq},
-    keys::is_rdb_row_key,
-    tuple::collect_toast_ptrs_raw,
+use crate::storage::branch_io::{
+    LogicalMutation, commit_branch_mutations_durable, read_persisted_commit_seq,
+    superseded_intra_tx_toast,
 };
 use contracts::{
     rdb::{RdbError, RdbIsolationLevel, RdbOutboxMessage, RdbResult, RdbTxId},
-    slab::{ExtentPtr, SlabPort, StagedExtents},
+    slab::{SlabPort, StagedExtents},
     sqs::SqsPort,
+    storage::KvDurabilityPort,
 };
 use model::{
     cache::ShardedCache,
@@ -28,7 +28,7 @@ use model::{
 use outbox::{encode_outbox_key, encode_outbox_record};
 use parking_lot::Mutex;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -58,6 +58,7 @@ pub struct BeginTxParams {
     pub read_only: bool,
     pub store: Arc<Store>,
     pub slab: Arc<dyn SlabPort>,
+    pub durability: Arc<dyn KvDurabilityPort>,
 }
 
 /// Snapshot of a transaction's staged state for `SAVEPOINT <name>` / `ROLLBACK TO SAVEPOINT`.
@@ -82,6 +83,7 @@ pub struct TxState {
     pub start_seq: u64,
     pub last_activity_ms: u64,
     pub store: Arc<Store>,
+    pub durability: Arc<dyn KvDurabilityPort>,
     /// Buffered KV writes (`Some(v)` = Put, `None` = Delete).
     pub writes: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     /// Point keys read by this transaction (for SSI rw-antidependency detection).
@@ -314,6 +316,7 @@ impl TxManager {
                     start_seq,
                     last_activity_ms: now,
                     store: params.store,
+                    durability: params.durability,
                     writes: BTreeMap::new(),
                     read_keys: BTreeSet::new(),
                     read_prefixes: BTreeSet::new(),
@@ -456,8 +459,10 @@ impl TxManager {
             outbox_kv.push((key, encoded));
         }
 
-        let outcome = commit_branch_mutations(
+        let outcome = commit_branch_mutations_durable(
             &tx.store,
+            tx.durability.as_ref(),
+            tx.tx_id.0,
             tx.branch.as_deref(),
             new_seq,
             &mutations,
@@ -470,7 +475,10 @@ impl TxManager {
         let committed_allocs = tx.allocated_toast.disarm_after_kv_commit();
         let mut to_release = outcome.retired_toast_to_release;
         if !committed_allocs.is_empty() {
-            to_release.extend(superseded_intra_tx_toast(&tx.writes, &committed_allocs)?);
+            to_release.extend(
+                superseded_intra_tx_toast(&tx.writes, &committed_allocs)
+                    .map_err(RdbError::from_model_error)?,
+            );
         }
         if !to_release.is_empty() {
             let _ = slab.release_batch(&to_release);
@@ -483,7 +491,8 @@ impl TxManager {
                     .await
                     .is_ok()
                 {
-                    let _ = delete_outbox_key(&tx.store, outbox_key);
+                    let _ =
+                        delete_outbox_key_durable(&tx.store, tx.durability.as_ref(), outbox_key);
                 }
             }
         }
@@ -501,35 +510,6 @@ impl TxManager {
         drop(tx);
         Ok(())
     }
-}
-
-/// Multiset difference `committed_allocs \ live_in_writes`: releases any TOAST extent allocated
-/// earlier in the transaction that was subsequently overwritten or deleted before `COMMIT`.
-fn superseded_intra_tx_toast(
-    writes: &BTreeMap<Vec<u8>, Option<Vec<u8>>>,
-    committed_allocs: &[ExtentPtr],
-) -> RdbResult<Vec<ExtentPtr>> {
-    let mut live_counts: HashMap<ExtentPtr, usize> = HashMap::new();
-    for (k, v) in writes {
-        if is_rdb_row_key(k)
-            && let Some(raw) = v.as_deref()
-        {
-            for ptr in collect_toast_ptrs_raw(raw).map_err(RdbError::from_model_error)? {
-                *live_counts.entry(ptr).or_insert(0) += 1;
-            }
-        }
-    }
-    let mut superseded = Vec::new();
-    for &ptr in committed_allocs {
-        if let Some(cnt) = live_counts.get_mut(&ptr)
-            && *cnt > 0
-        {
-            *cnt -= 1;
-        } else {
-            superseded.push(ptr);
-        }
-    }
-    Ok(superseded)
 }
 
 fn reap_idle_locked(guard: &mut TxManagerInner, now_ms: u64, idle_timeout_ms: u64) -> Vec<TxState> {

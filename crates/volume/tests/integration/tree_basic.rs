@@ -83,6 +83,7 @@ fn packed_pages_overflow_keys_values_and_root_collapse_preserve_snapshots() -> R
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("packed");
         let mut group = Group::create_image(&path, 64 << 20)?;
+        let btree_base = group.block_container().btree_window().0;
         let value = [9; PAGE_BYTES];
         let tree = Tree::empty().insert(&mut group, b"key", &value)?;
         group.commit(tree.root())?;
@@ -109,7 +110,7 @@ fn packed_pages_overflow_keys_values_and_root_collapse_preserve_snapshots() -> R
         let file = std::fs::OpenOptions::new().write(true).open(&path)?;
         file.write_all_at(
             &[1],
-            DATA_START + payload.segment * SEGMENT_BYTES + u64::from(payload.offset),
+            btree_base + DATA_START + payload.segment * SEGMENT_BYTES + u64::from(payload.offset),
         )?;
         file.sync_all()?;
         let group = Group::open(&[path])?;

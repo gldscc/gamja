@@ -22,7 +22,7 @@ use std::{
 fn observability_hooks_track_snapshot_age_free_segments_and_memory_telemetry() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let limits = Limits::for_memory_budget(8 * 1024 * 1024)?;
-    let store = create_store(dir.path(), "obs.img", 256 * 1024 * 1024, limits.clone());
+    let store = create_store(dir.path(), "obs.img", 768 * 1024 * 1024, limits.clone());
 
     assert_eq!(store.oldest_pinned_snapshot_age_secs(), 0);
     assert_eq!(store.pending_free_segments(), 0);

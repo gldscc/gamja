@@ -162,19 +162,20 @@ impl AgentSnapshotRuntime {
         dataset: model::DatasetId,
         schedule_key: &str,
     ) -> Result<Option<ScheduleRunState>> {
-        let storage = self.storage_for_dataset(dataset)?;
+        let store = self.store_for_dataset(dataset)?;
         let key = snap_sched_state_key(schedule_key);
-        let Some(raw) = storage.get(&key)? else {
+        let Some(raw) = store.get(&key)? else {
             return Ok(None);
         };
-        if raw.len() != SNAP_SCHED_STATE_LEN {
+        let bytes = raw.as_slice();
+        if bytes.len() != SNAP_SCHED_STATE_LEN {
             return Err(Error::Corruption(
                 "corrupt snapshot schedule run state".into(),
             ));
         }
         Ok(Some(ScheduleRunState {
-            last_run_ms: read_u64_be(&raw[..8])?,
-            last_window_id: read_u64_be(&raw[8..16])?,
+            last_run_ms: read_u64_be(&bytes[..8])?,
+            last_window_id: read_u64_be(&bytes[8..16])?,
         }))
     }
 
@@ -184,11 +185,11 @@ impl AgentSnapshotRuntime {
         schedule_key: &str,
         state: ScheduleRunState,
     ) -> Result<()> {
-        let storage = self.storage_for_dataset(dataset)?;
+        let store = self.store_for_dataset(dataset)?;
         let key = snap_sched_state_key(schedule_key);
         let mut buf = [0u8; SNAP_SCHED_STATE_LEN];
         buf[..8].copy_from_slice(&state.last_run_ms.to_be_bytes());
         buf[8..16].copy_from_slice(&state.last_window_id.to_be_bytes());
-        storage.write_tx_wait(LIFECYCLE_WRITE_WAIT, &mut |tx| tx.put(&key, &buf))
+        store.transaction_wait(LIFECYCLE_WRITE_WAIT, |tx| tx.put(&key, &buf))
     }
 }

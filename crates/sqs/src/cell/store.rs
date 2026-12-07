@@ -12,6 +12,7 @@ use contracts::{
         TracedExtentRoot,
     },
     sqs::{SqsError, SqsResult},
+    storage::{KvBatchOp, KvDurabilityPort, NoopKvDurabilityPort, encode_tkv1_ops},
 };
 use std::{sync::Arc, time::Duration};
 use volume::{KvOp, Snapshot, Store, tree::MAX_SCAN};
@@ -72,6 +73,11 @@ pub fn dedup_key(qhash: &[u8; 8], scope_key: &str, dedup_id: &str) -> Vec<u8> {
 pub trait SqsStoreRouter: Send + Sync {
     /// Resolve the durable [`volume::Store`] owning the SQS queue identified by `shard_key`.
     fn store_for_queue(&self, shard_key: &[u8]) -> model::Result<Arc<Store>>;
+
+    /// Resolve the shard-scoped [`KvDurabilityPort`] for `shard_key` (defaults to standalone no-op).
+    fn durability_for_queue(&self, _shard_key: &[u8]) -> model::Result<Arc<dyn KvDurabilityPort>> {
+        Ok(Arc::new(NoopKvDurabilityPort))
+    }
 }
 
 /// Single-store [`SqsStoreRouter`] adapter for standalone tests and single-store callers.
@@ -96,11 +102,57 @@ impl SqsStoreRouter for SingleSqsStoreRouter {
 pub struct CellDurableStore {
     store: Arc<Store>,
     slab: Arc<dyn SlabPort>,
+    durability: Arc<dyn KvDurabilityPort>,
 }
 
 impl CellDurableStore {
     pub fn new(store: Arc<Store>, slab: Arc<dyn SlabPort>) -> Self {
-        Self { store, slab }
+        Self::with_durability(store, slab, Arc::new(NoopKvDurabilityPort))
+    }
+
+    pub fn with_durability(
+        store: Arc<Store>,
+        slab: Arc<dyn SlabPort>,
+        durability: Arc<dyn KvDurabilityPort>,
+    ) -> Self {
+        Self {
+            store,
+            slab,
+            durability,
+        }
+    }
+
+    fn commit_durable_kv_ops(&self, scope_id: u64, ops: &[KvOp<'_>]) -> SqsResult<()> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        self.durability
+            .before_write(scope_id)
+            .map_err(SqsError::from_model_error)?;
+        let encoded = encode_tkv1_ops(
+            ops.iter().map(|op| match *op {
+                KvOp::Put(k, v) => KvBatchOp::Put(k, v),
+                KvOp::Delete(k) => KvBatchOp::Delete(k),
+            }),
+            ops.len() * 64,
+        )
+        .map_err(SqsError::from_model_error)?;
+        let replicated = self
+            .durability
+            .commit_kv_ops(scope_id, &encoded)
+            .map_err(SqsError::from_model_error)?;
+        if !replicated {
+            self.store
+                .commit_kv_ops(ops, KV_COMMIT_TIMEOUT)
+                .map_err(SqsError::from_model_error)?;
+        }
+        let gen_num = self
+            .store
+            .generation()
+            .map_err(SqsError::from_model_error)?;
+        self.durability
+            .after_commit(scope_id, gen_num)
+            .map_err(SqsError::from_model_error)
     }
 
     /// Store `body` inline or spilled to `SlabPort` wrapped in a [`ScopedSlabWrite`] RAII
@@ -149,19 +201,13 @@ impl CellDurableStore {
         let mkey = msg_key(qhash, msg.cell, msg.seq);
         let mval = encode_cell_record(&CellKvRecord::Message(Box::new(msg.clone())))
             .map_err(SqsError::from_model_error)?;
+        let scope_id = u64::from_be_bytes(*qhash);
         if let Some((dkey, drec)) = dedup {
             let dval = encode_cell_record(&CellKvRecord::Dedup(drec.clone()))
                 .map_err(SqsError::from_model_error)?;
-            self.store
-                .commit_kv_ops(
-                    &[KvOp::Put(&mkey, &mval), KvOp::Put(dkey, &dval)],
-                    KV_COMMIT_TIMEOUT,
-                )
-                .map_err(SqsError::from_model_error)
+            self.commit_durable_kv_ops(scope_id, &[KvOp::Put(&mkey, &mval), KvOp::Put(dkey, &dval)])
         } else {
-            self.store
-                .commit_kv_ops(&[KvOp::Put(&mkey, &mval)], KV_COMMIT_TIMEOUT)
-                .map_err(SqsError::from_model_error)
+            self.commit_durable_kv_ops(scope_id, &[KvOp::Put(&mkey, &mval)])
         }
     }
 
@@ -171,9 +217,7 @@ impl CellDurableStore {
 
     pub fn delete_message(&self, qhash: &[u8; 8], cell: u16, seq: u64) -> SqsResult<()> {
         let mkey = msg_key(qhash, cell, seq);
-        self.store
-            .commit_kv_ops(&[KvOp::Delete(&mkey)], KV_COMMIT_TIMEOUT)
-            .map_err(SqsError::from_model_error)
+        self.commit_durable_kv_ops(u64::from_be_bytes(*qhash), &[KvOp::Delete(&mkey)])
     }
 
     pub fn get_message(
@@ -214,9 +258,7 @@ impl CellDurableStore {
         }
         for chunk in keys.chunks(256) {
             let ops: Vec<KvOp<'_>> = chunk.iter().map(|k| KvOp::Delete(k.as_slice())).collect();
-            self.store
-                .commit_kv_ops(&ops, KV_COMMIT_TIMEOUT)
-                .map_err(SqsError::from_model_error)?;
+            self.commit_durable_kv_ops(0, &ops)?;
         }
         Ok(())
     }

@@ -151,7 +151,11 @@ impl SqsEngine {
             .store_router
             .store_for_queue(queue.pk.as_bytes())
             .map_err(SqsError::from_model_error)?;
-        let durable = CellDurableStore::new(store, Arc::clone(&self.slab));
+        let durability = self
+            .store_router
+            .durability_for_queue(queue.pk.as_bytes())
+            .map_err(SqsError::from_model_error)?;
+        let durable = CellDurableStore::with_durability(store, Arc::clone(&self.slab), durability);
         let rt = Arc::new(QueueRuntime::open(
             queue,
             durable,

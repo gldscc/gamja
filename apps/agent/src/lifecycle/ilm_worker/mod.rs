@@ -15,7 +15,7 @@ use arc_swap::ArcSwap;
 use contracts::{ObjectService, ops::IlmPolicy};
 use gateway_kit::ShutdownSignal;
 use model::{DatasetId, ObjectVersion, Result, cache::ShardedCache, time::now_ms};
-use pool::{IntoPoolStorageAccess, MicroStoreRouter, PoolStorageAccess};
+use pool::MicroStoreRouter;
 use std::{
     collections::BTreeSet,
     sync::{
@@ -156,12 +156,9 @@ impl AgentIlmRuntime {
         }
     }
 
-    pub(super) fn storage_for_dataset(
-        &self,
-        dataset: DatasetId,
-    ) -> Result<Arc<dyn PoolStorageAccess>> {
+    pub(super) fn store_for_dataset(&self, dataset: DatasetId) -> Result<Arc<volume::Store>> {
         let shard = self.router.shard_for_dataset_healthy(dataset)?;
-        Ok(Arc::clone(&shard.store).into_storage_access())
+        Ok(Arc::clone(&shard.store))
     }
 
     pub fn stats(&self) -> IlmStats {
@@ -229,11 +226,12 @@ impl AgentIlmRuntime {
         key: &str,
         version: ObjectVersion,
     ) -> Result<bool> {
-        let storage = self.storage_for_dataset(dataset)?;
-        let Some(raw) = storage.get(&ilm_cold_marker_key(dataset, key))? else {
+        let store = self.store_for_dataset(dataset)?;
+        let Some(raw) = store.get(&ilm_cold_marker_key(dataset, key))? else {
             return Ok(false);
         };
-        Ok(raw.len() == COLD_MARKER_LEN && raw[..32] == version.0)
+        let bytes = raw.as_slice();
+        Ok(bytes.len() == COLD_MARKER_LEN && bytes[..32] == version.0)
     }
 
     /// Execute one bounded ILM sweep at current wall-clock time (`model::time::now_ms()`).

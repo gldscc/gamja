@@ -46,7 +46,7 @@ pub use catchup::{CatchupLog, DEFAULT_MAX_CATCHUP_BYTES, FetchSlice};
 pub use contracts::replication::{AutoSealStats, OrphanShardGcStats};
 pub use election::{ElectionOutcome, election_rank, run_election};
 pub use healer::{Clock, REBALANCE_BYTES_PER_MBPS, RebalanceThrottle, SelfHealer, SystemClock};
-pub use log::{ApprovalApplyPort, ReplicatedLog};
+pub use log::{ApprovalApplyPort, ReplicatedLog, RoutedShardItem};
 pub use orphan_gc::{
     DEFAULT_ORPHAN_DELETE_GRACE_MS, DEFAULT_ORPHAN_GRACE_WINDOW_MS, OrphanShardGc,
     OrphanShardGcConfig, RetireSlabReport, ReverseScrubReport, SweepPendingDeletesReport,

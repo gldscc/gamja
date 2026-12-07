@@ -447,7 +447,7 @@ impl Running {
     }
     async fn start_native(pool: &pool::Pool, path: &Path) -> Self {
         let st = native_state(pool);
-        Self::start_cfg(pool.user_objects(), path, |c| {
+        Self::start_cfg(pool.offline_user_objects(), path, |c| {
             c.multipart.persistent_state = st;
         })
         .await
@@ -861,7 +861,7 @@ async fn native_multipart_reopen_ledger_replay_quota_recovery_and_cleanup() {
         tables: fail_tables,
         parts,
     };
-    let srv = Running::start_cfg(pool.user_objects(), &tr, |c| {
+    let srv = Running::start_cfg(pool.offline_user_objects(), &tr, |c| {
         c.multipart.persistent_state = st
     })
     .await;
@@ -1145,7 +1145,7 @@ async fn native_multipart_reopen_ledger_replay_quota_recovery_and_cleanup() {
                 let fs = p.filesystem(DatasetId(1), init).unwrap();
                 Arc::new(objects::FileObjects::new(fs).unwrap())
             } else {
-                p.user_objects()
+                p.offline_user_objects()
             }
         };
         let be = open_be(&pool, true);

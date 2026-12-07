@@ -27,6 +27,7 @@ fn grp(n: u8) -> ReplicaGroupId {
 fn mk_entry(order: u64, payload: Vec<u8>) -> ReplicatedEntry {
     let payload_hash = ChunkId::from_bytes(&payload);
     ReplicatedEntry {
+        shard_id: 0,
         order,
         epoch: 7,
         origin_incarnation: [0x11; 16],

@@ -5,7 +5,7 @@ mod gsi_batch;
 mod hybrid;
 
 use crate::{
-    engine::{DurabilityBridge, TableEngine, WriteContext},
+    engine::{KvDurabilityPort, TableEngine, WriteContext},
     keys,
     test_support::{
         del, full_schema, get, hybrid_schema, make_hybrid_item, make_item, mixed_unit_vec,
@@ -424,16 +424,16 @@ fn filtered_vector_delta_sealed_include_item_false_and_2pc_codec() -> Result<()>
 
 #[derive(Default)]
 struct CountingBridge(AtomicU64, AtomicU64, AtomicU64);
-impl DurabilityBridge for CountingBridge {
-    fn read_fence(&self, _: TableId, _: Option<&[u8]>) -> Result<()> {
+impl KvDurabilityPort for CountingBridge {
+    fn read_fence(&self, _: u64, _: Option<&[u8]>) -> Result<()> {
         self.0.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
-    fn before_write(&self, _: &WriteContext) -> Result<()> {
+    fn before_write(&self, _: u64) -> Result<()> {
         self.1.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
-    fn after_commit(&self, _: &WriteContext, _: u64) -> Result<()> {
+    fn after_commit(&self, _: u64, _: u64) -> Result<()> {
         self.2.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }

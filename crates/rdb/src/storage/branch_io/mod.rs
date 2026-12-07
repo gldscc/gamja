@@ -4,7 +4,11 @@
 
 mod ops;
 
-pub use ops::{CommitOutcome, LogicalMutation, commit_branch_mutations, read_key, scan_prefix_all};
+pub(crate) use ops::superseded_intra_tx_toast;
+pub use ops::{
+    CommitOutcome, LogicalMutation, commit_branch_mutations, commit_branch_mutations_durable,
+    read_key, scan_prefix_all,
+};
 
 use super::{
     keys::{RDB_NS_PREFIX, is_rdb_row_key},

@@ -206,12 +206,12 @@ pub struct Group {
     readers: ReaderState,
     mode: GroupMode,
     bank_history: BankSwapHistory,
-    block_container: Option<Arc<crate::block_container::BlockContainer>>,
+    block_container: Arc<crate::block_container::BlockContainer>,
 }
 
 impl Group {
-    pub fn block_container(&self) -> Option<Arc<crate::block_container::BlockContainer>> {
-        self.block_container.clone()
+    pub fn block_container(&self) -> &Arc<crate::block_container::BlockContainer> {
+        &self.block_container
     }
 
     pub(crate) fn set_commit_metrics(&mut self, metrics: Arc<crate::telemetry::CommitMetrics>) {

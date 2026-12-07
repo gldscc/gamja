@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    engine::{DurabilityBridge, WriteContext, WriteOpKind},
+    engine::{KvDurabilityPort, WriteContext, WriteOpKind},
     keys,
     test_support::{get, put, simple_schema, temp_engine, temp_store, tkey, vec_req},
 };
@@ -19,8 +19,9 @@ use std::{
 };
 
 struct CapturingBridge(Arc<Store>, Mutex<Vec<(TableId, Vec<u8>)>>);
-impl DurabilityBridge for CapturingBridge {
-    fn commit_kv_ops(&self, table_id: TableId, buf: &[u8]) -> Result<bool> {
+impl KvDurabilityPort for CapturingBridge {
+    fn commit_kv_ops(&self, scope_id: u64, buf: &[u8]) -> Result<bool> {
+        let table_id = TableId(scope_id);
         assert_eq!(&buf[..4], b"TKV1");
         let u32_at = |p: usize| u32::from_be_bytes(buf[p..p + 4].try_into().unwrap());
         let (count, mut pos, mut ops) = (u32_at(4) as usize, 8usize, Vec::new());
@@ -343,8 +344,8 @@ impl CommitCountingBridge {
     }
 }
 
-impl DurabilityBridge for CommitCountingBridge {
-    fn commit_kv_ops(&self, _table_id: TableId, _encoded_ops: &[u8]) -> Result<bool> {
+impl KvDurabilityPort for CommitCountingBridge {
+    fn commit_kv_ops(&self, _scope_id: u64, _encoded_ops: &[u8]) -> Result<bool> {
         self.commits.fetch_add(1, Ordering::Relaxed);
         Ok(false)
     }
@@ -477,8 +478,8 @@ impl GateBridge {
     }
 }
 
-impl DurabilityBridge for GateBridge {
-    fn commit_kv_ops(&self, _table_id: TableId, _encoded_ops: &[u8]) -> Result<bool> {
+impl KvDurabilityPort for GateBridge {
+    fn commit_kv_ops(&self, _scope_id: u64, _encoded_ops: &[u8]) -> Result<bool> {
         {
             let mut armed = self.gate_armed.lock();
             if *armed {

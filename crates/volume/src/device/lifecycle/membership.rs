@@ -184,6 +184,11 @@ impl Group {
                 "grow_image requires an image".into(),
             ));
         }
+        if self.devices[index].physical.file.window().is_some() {
+            return Err(Error::InvalidArgument(
+                "cannot resize fixed B+Tree region of 4-region BlockContainer control device; join or grow a data member".into(),
+            ));
+        }
         if capacity < self.devices[index].capacity
             || capacity < self.devices[index].physical.capacity
         {
@@ -213,6 +218,11 @@ impl Group {
             .iter()
             .position(|d| d.header.id == id)
             .ok_or(Error::NotFound)?;
+        if self.devices[index].physical.file.window().is_some() {
+            return Err(Error::InvalidArgument(
+                "cannot grow fixed B+Tree region of 4-region BlockContainer control device; join or grow a data member".into(),
+            ));
+        }
         let capacity = match self.devices[index].physical.refresh() {
             Ok(capacity) => capacity,
             Err(error) => {

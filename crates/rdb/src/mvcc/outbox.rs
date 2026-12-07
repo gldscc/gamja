@@ -127,6 +127,15 @@ pub fn delete_outbox_key(store: &Store, key: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Delete a confirmed-delivered outbox key through shard-scoped [`contracts::storage::KvDurabilityPort`].
+pub fn delete_outbox_key_durable(
+    store: &Store,
+    durability: &dyn contracts::storage::KvDurabilityPort,
+    key: &[u8],
+) -> Result<()> {
+    crate::storage::commit_rdb_kv_ops_durable(store, durability, 0, &[KvOp::Delete(key)])
+}
+
 /// Dispatch one staged [`RdbOutboxMessage`] through [`SqsPort`].
 pub async fn dispatch_outbox_message(
     sqs: &dyn SqsPort,
@@ -151,11 +160,22 @@ pub async fn dispatch_outbox_message(
 /// Deliver all persisted committed outbox records in `store` via `sqs`, deleting each key only
 /// upon confirmed delivery. Returns the number of records delivered and deleted.
 pub async fn drain_outbox_for_store(store: &Store, sqs: &dyn SqsPort) -> RdbResult<usize> {
+    drain_outbox_for_store_durable(store, &contracts::storage::NoopKvDurabilityPort, sqs).await
+}
+
+/// Deliver all persisted committed outbox records in `store` via `sqs`, deleting each confirmed
+/// key through shard-scoped [`contracts::storage::KvDurabilityPort`].
+pub async fn drain_outbox_for_store_durable(
+    store: &Store,
+    durability: &dyn contracts::storage::KvDurabilityPort,
+    sqs: &dyn SqsPort,
+) -> RdbResult<usize> {
     let pending = list_persisted_outbox(store).map_err(RdbError::from_model_error)?;
     let mut delivered = 0usize;
     for (key, msg) in &pending {
         if dispatch_outbox_message(sqs, msg).await.is_ok() {
-            delete_outbox_key(store, key).map_err(RdbError::from_model_error)?;
+            delete_outbox_key_durable(store, durability, key)
+                .map_err(RdbError::from_model_error)?;
             delivered += 1;
         }
     }

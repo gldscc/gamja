@@ -2122,7 +2122,7 @@ fn a13_ssot_guard_detectors_catch_synthetic_violations_and_ignore_comments_and_t
 
     let overlay_sample = r#"
         // overlay_guard.commit_kv_ops(&kv_ops, WRITE_WAIT) in comments is ignored.
-        fn write_overlay(store: &Store, bridge: &dyn BranchDurabilityBridge) {
+        fn write_overlay(store: &Store, bridge: &dyn KvDurabilityPort) {
             let _ = "overlay_guard.commit_kv_ops(";
             let g = store.begin_overlay_write_wait(W).unwrap();
             let _ = g.commit_kv_ops(&ops, W);
@@ -5292,5 +5292,117 @@ fn wave14b_rdb_branch_slab_gc_guards() {
     assert_eq!(
         scan_wave14b_rust_source("crates/table/src/engine/vector_tiering/mod.rs", bad_table).len(),
         1
+    );
+}
+
+const WAVE14A_FORBIDDEN_PROD_IDENTS: &[&str] = &[
+    "BranchDurabilityBridge",
+    "PoolStorageAccess",
+    "IntoPoolStorageAccess",
+    "create_segmented_pair_with_binding",
+    "ApprovalBlockBinding",
+];
+
+fn scan_wave14a_source(rel: &str, content: &str) -> Vec<String> {
+    let prod_lines = extract_production_lines(content);
+    let cleaned = strip_rust_comments(&prod_lines);
+    let mut violations = Vec::new();
+    for (line_no, code) in cleaned {
+        let masked = mask_rust_string_literals(&code);
+        let trimmed = masked.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let idents = rust_identifiers(trimmed);
+        for &forbidden in WAVE14A_FORBIDDEN_PROD_IDENTS {
+            if idents.contains(&forbidden) {
+                violations.push(format!(
+                    "{rel}:{line_no}: forbidden Wave 14A purged symbol `{forbidden}`"
+                ));
+            }
+        }
+        if idents.contains(&"encode_tkv1_from_kv_ops") && !rel.starts_with("crates/contracts/") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden duplicate `encode_tkv1_from_kv_ops` outside `crates/contracts` (use `contracts::storage::encode_tkv1_ops`)"
+            ));
+        }
+        let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+        if compact.contains("Option<Arc<BlockContainer>>")
+            || compact.contains("Option<Arc<volume::BlockContainer>>")
+            || compact.contains("Option<Arc<volume::block_container::BlockContainer>>")
+        {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden optional `Option<Arc<BlockContainer>>` (4-region BlockContainer is mandatory)"
+            ));
+        }
+        if compact.contains("PoolDurabilityBridge::for_store") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden un-replicated fallback `PoolDurabilityBridge::for_store`"
+            ));
+        }
+        if (rel.starts_with("apps/agent/src/") || rel.starts_with("crates/pool/src/microstore/"))
+            && (idents.contains(&"offline_user_objects") || idents.contains(&"offline_block_owner"))
+        {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden offline Pool bypass in live serving path (route through `approval::Owner`)"
+            ));
+        }
+    }
+    violations
+}
+
+#[test]
+fn wave14a_owner_repl_container_guards() {
+    let root = workspace_root();
+    let files = collect_production_rs_files(&root);
+    let mut violations = Vec::new();
+    for (rel, path) in &files {
+        if rel == SSOT_GUARDS_REL {
+            continue;
+        }
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        violations.extend(scan_wave14a_source(rel, &content));
+    }
+    assert!(
+        violations.is_empty(),
+        "Wave 14A Owner / KvDurabilityPort / BlockContainer SSOT guard violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+
+    // Self-check: detector catches all forbidden regressions in prod code and ignores comments/tests.
+    let bad_sample = r#"
+        // BranchDurabilityBridge PoolStorageAccess Option<Arc<BlockContainer>> ignored in comments
+        struct Bad {
+            c: Option<Arc<BlockContainer>>,
+            b: Box<dyn BranchDurabilityBridge>,
+            s: Box<dyn PoolStorageAccess>,
+            a: ApprovalBlockBinding,
+        }
+        fn bad() {
+            let _ = encode_tkv1_from_kv_ops();
+            let _ = create_segmented_pair_with_binding();
+            let _ = PoolDurabilityBridge::for_store();
+            let _ = pool.offline_user_objects();
+        }
+        #[cfg(test)]
+        mod tests {
+            fn ok_in_test() {
+                let _ = pool.offline_user_objects();
+            }
+        }
+    "#;
+    assert_eq!(
+        scan_wave14a_source("apps/agent/src/runtime/bad.rs", bad_sample).len(),
+        8
+    );
+    assert_eq!(
+        scan_wave14a_source(
+            "crates/contracts/src/storage.rs",
+            "pub fn encode_tkv1_ops() {}"
+        )
+        .len(),
+        0
     );
 }

@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 use volume::{
-    Limits, PAGE_BYTES, SEGMENT_BYTES,
+    Limits, PAGE_BYTES,
     device::{FaultAction, FaultInjection, Group},
 };
 
@@ -19,7 +19,11 @@ const BUCKET: DatasetId = DatasetId(41);
 
 fn is_space_exhausted(err: &Error) -> bool {
     err.is_reserve_exhausted()
-        || matches!(err, Error::ResourceExhausted(msg) if msg.contains("capacity limit exceeded"))
+        || matches!(
+            err,
+            Error::ResourceExhausted(msg)
+                if msg.contains("capacity limit exceeded") || msg.contains("no free slots")
+        )
         || matches!(err, Error::Io(io_err) if io_err.kind() == ErrorKind::StorageFull)
 }
 
@@ -28,8 +32,8 @@ fn enospc_storage_full_fails_closed_preserves_data_and_recovers_after_grow() -> 
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("enospc.img");
     let limits = Limits::default();
-    let pool = Pool::create_image(&path, 4 << 20, limits.clone())?;
-    let objects = pool.user_objects();
+    let pool = Pool::create_image(&path, 16 << 20, limits.clone())?;
+    let objects = pool.offline_user_objects();
 
     let mut expected: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     for (idx, key) in ["anchor/a", "anchor/b"].into_iter().enumerate() {
@@ -43,7 +47,7 @@ fn enospc_storage_full_fails_closed_preserves_data_and_recovers_after_grow() -> 
     let mut rejected_key = None;
     let mut rejected_payload = Vec::new();
     let mut gen_before_enospc = pool.raw_store().generation()?;
-    for seq in 0u64..256 {
+    for seq in 0u64..512 {
         let key = format!("fill/{seq:03}");
         let payload = pattern_bytes(64 * 1024, 1000 + seq);
         gen_before_enospc = pool.raw_store().generation()?;
@@ -89,7 +93,7 @@ fn enospc_storage_full_fails_closed_preserves_data_and_recovers_after_grow() -> 
     drop(objects);
     drop(pool);
     let pool = Pool::open(std::slice::from_ref(&path), limits.clone())?;
-    let objects = pool.user_objects();
+    let objects = pool.offline_user_objects();
     assert!(matches!(
         objects.head_object(FILL_BUCKET, &rejected_key),
         Err(Error::NotFound)
@@ -99,14 +103,29 @@ fn enospc_storage_full_fails_closed_preserves_data_and_recovers_after_grow() -> 
         assert_eq!(read_object(objects.as_ref(), &info), *payload);
     }
 
-    // Restore space by draining and growing the backing image, then retry the rejected write.
+    // Restore space by deleting temporary fill objects and running GC + slab compaction,
+    // then retry the previously rejected write.
+    let mut cursor = None;
+    loop {
+        let page = objects.list_objects(FILL_BUCKET, "", cursor.as_deref(), 128)?;
+        for obj in &page.objects {
+            objects.delete_object(FILL_BUCKET, &obj.key, ObjectCondition::Any)?;
+        }
+        if page.next_cursor.is_none() {
+            break;
+        }
+        cursor = page.next_cursor;
+    }
     drop(objects);
+    let extra = dir.path().join("enospc-grow.img");
+    pool.raw_store().join_online_image(&extra, 256 << 20)?;
     pool.drain(Duration::from_secs(2))?;
-    pool.grow_image(0, 12 << 20)?;
+    let _ = pool::gc::collect(&pool, pool::gc::Options::default())?;
+    let _ = pool.blob().slab().compact()?;
     drop(pool);
 
-    let pool = Pool::open(std::slice::from_ref(&path), limits.clone())?;
-    let objects = pool.user_objects();
+    let pool = Pool::open(&[path.clone(), extra.clone()], limits.clone())?;
+    let objects = pool.offline_user_objects();
     objects.put_object_bytes(
         BUCKET,
         &rejected_key,
@@ -129,8 +148,8 @@ fn enospc_storage_full_fails_closed_preserves_data_and_recovers_after_grow() -> 
     drop(pool);
 
     // Final reopen proves both pre-ENOSPC and post-recovery objects are durably intact.
-    let pool = Pool::open(&[path], limits)?;
-    let objects = pool.user_objects();
+    let pool = Pool::open(&[path, extra], limits)?;
+    let objects = pool.offline_user_objects();
     for (key, payload) in &expected {
         let info = objects.head_object(BUCKET, key)?;
         assert_eq!(read_object(objects.as_ref(), &info), *payload);
@@ -144,13 +163,13 @@ fn segment_reserve_exhaustion_fails_closed_and_recovers_after_gc_reclaim() -> Re
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("reserve.img");
     let limits = Limits::default();
-    let capacity = (512 << 10) + 4 * SEGMENT_BYTES;
+    let capacity = 768 << 20;
 
     let live_a = pattern_bytes(64 * 1024, 11);
     let live_b = pattern_bytes(64 * 1024, 22);
     {
         let pool = Pool::create_image(&path, capacity, limits.clone())?;
-        let objects = pool.user_objects();
+        let objects = pool.offline_user_objects();
         objects.put_object_bytes(BUCKET, "live/a", &live_a, ObjectCondition::Missing, b"a")?;
         objects.put_object_bytes(BUCKET, "live/b", &live_b, ObjectCondition::Missing, b"b")?;
         drop(objects);
@@ -174,7 +193,7 @@ fn segment_reserve_exhaustion_fails_closed_and_recovers_after_gc_reclaim() -> Re
 
     // Reopen pool at the reserve floor: ordinary writes MUST fail closed with segment reserve error.
     let pool = Pool::open(std::slice::from_ref(&path), limits.clone())?;
-    let objects = pool.user_objects();
+    let objects = pool.offline_user_objects();
     let gen_before = pool.raw_store().generation()?;
     let blocked_payload = pattern_bytes(48 * 1024, 33);
     let err = objects
@@ -216,7 +235,7 @@ fn segment_reserve_exhaustion_fails_closed_and_recovers_after_gc_reclaim() -> Re
 
     // After GC reclaim, writes succeed cleanly and all live objects survive reopen.
     let pool = Pool::open(std::slice::from_ref(&path), limits.clone())?;
-    let objects = pool.user_objects();
+    let objects = pool.offline_user_objects();
     let recovered = objects.put_object_bytes(
         BUCKET,
         "blocked/by-reserve",
@@ -248,7 +267,7 @@ fn memory_budget_and_write_limit_exhaustion_fails_closed_and_recovers_on_release
     {
         let pool = Pool::open(std::slice::from_ref(&mem_path), tight_limits.clone())
             .expect("open mem-cap pool");
-        let objects = pool.user_objects();
+        let objects = pool.offline_user_objects();
         let store = pool.raw_store();
         let seed_payload = pattern_bytes(16 * 1024, 51);
         objects
@@ -367,7 +386,7 @@ fn memory_budget_and_write_limit_exhaustion_fails_closed_and_recovers_on_release
     let quota_path = create_image(dir.path(), "quota-cap.img", 16 << 20, Limits::default())?;
     {
         let pool = Pool::open(&[quota_path], Limits::default())?;
-        let objects = pool.user_objects();
+        let objects = pool.offline_user_objects();
         let enforcer = QuotaEnforcer::new();
         let scope = QuotaScope::bucket("strict-cap");
         enforcer.set_rule(
@@ -431,7 +450,7 @@ fn injected_io_faults_during_object_publication_fence_and_recover_atomically() -
         let path = dir.path().join(format!("io-fault-{label}.img"));
         {
             let pool = Pool::create_image(&path, 16 << 20, limits.clone())?;
-            let objects = pool.user_objects();
+            let objects = pool.offline_user_objects();
             objects.put_object_bytes(BUCKET, "alpha", &v1, ObjectCondition::Missing, b"v1")?;
 
             // Arm deterministic device I/O fault on the next write transaction.
@@ -462,7 +481,7 @@ fn injected_io_faults_during_object_publication_fence_and_recover_atomically() -
         // Reopen pool cleanly: "alpha" is atomically either v1 or v2 (never torn/corrupted),
         // "beta" does not exist, and new writes resume cleanly!
         let pool = Pool::open(std::slice::from_ref(&path), limits.clone())?;
-        let objects = pool.user_objects();
+        let objects = pool.offline_user_objects();
         let alpha = objects.head_object(BUCKET, "alpha")?;
         let actual = read_object(objects.as_ref(), &alpha);
         assert!(

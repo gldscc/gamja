@@ -101,7 +101,7 @@ mod tests {
     fn gc_bank2_bitmap_mark_flush_across_page_boundaries() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("gc-bank2-pages.img");
-        let capacity = format::DATA_START + (space::BITS_PER_PAGE + 4) * SEGMENT_BYTES;
+        let capacity = (format::DATA_START + (space::BITS_PER_PAGE + 4) * SEGMENT_BYTES) * 8;
         let mut group = Group::create_image(&path, capacity)?;
 
         let seg_p0_live = 0;
@@ -157,7 +157,7 @@ mod tests {
     fn online_reclaim_bank_page_cache_across_page_boundaries() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("gc-online-cache.img");
-        let capacity = format::DATA_START + (space::BITS_PER_PAGE + 4) * SEGMENT_BYTES;
+        let capacity = (format::DATA_START + (space::BITS_PER_PAGE + 4) * SEGMENT_BYTES) * 8;
         let mut group = Group::create_image(&path, capacity)?;
 
         let s0 = seed_segment(&mut group, 0, 2, 1)?;
@@ -204,9 +204,12 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path0 = dir.path().join("gc-online-dev0.img");
         let path1 = dir.path().join("gc-online-dev1.img");
-        let capacity = format::DATA_START + (space::BITS_PER_PAGE + 4) * SEGMENT_BYTES;
+        let capacity = (format::DATA_START + (space::BITS_PER_PAGE + 4) * SEGMENT_BYTES) * 8;
         let mut group = Group::create_image(&path0, capacity)?;
-        group.join_image(&path1, capacity)?;
+        group.join_image(
+            &path1,
+            format::DATA_START + (space::BITS_PER_PAGE + 4) * SEGMENT_BYTES,
+        )?;
 
         let d0_p0_a = seed_segment_on(&mut group, 0, 0, 2, 0x10)?;
         let d0_p0_free = seed_segment_on(&mut group, 0, 1, 2, 0x11)?;
@@ -301,7 +304,7 @@ mod tests {
     fn online_reclaim_unsorted_stale_generation_does_not_block_valid_ref() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("gc-online-stale-gen.img");
-        let capacity = format::DATA_START + 8 * SEGMENT_BYTES;
+        let capacity = (format::DATA_START + 8 * SEGMENT_BYTES) * 8;
         let mut group = Group::create_image(&path, capacity)?;
 
         let s0 = seed_segment_on(&mut group, 0, 0, 2, 0x31)?;
@@ -340,7 +343,7 @@ mod tests {
     fn gc_free_bitmap_write_is_batched_across_all_bank_pages() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("gc-free-batch.img");
-        let capacity = format::DATA_START + (space::BITS_PER_PAGE + 4) * SEGMENT_BYTES;
+        let capacity = (format::DATA_START + (space::BITS_PER_PAGE + 4) * SEGMENT_BYTES) * 8;
         let mut group = Group::create_image(&path, capacity)?;
 
         let live0 = seed_segment(&mut group, 0, 2, 0x51)?;

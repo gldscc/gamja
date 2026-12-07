@@ -67,7 +67,7 @@ async fn web_multipart_reopen_checksum_activity_migration_and_durable_queue() {
     );
     let full_ck = ck(&data);
     let p = pool::Pool::create_image(&path, 64 << 20, volume::Limits::default()).unwrap();
-    let g = Gateway::native_uploads(p.user_objects(), cfg(&p, &work)).unwrap();
+    let g = Gateway::native_uploads(p.offline_user_objects(), cfg(&p, &work)).unwrap();
     let web = g.uploads();
     let s = web
         .begin(
@@ -111,7 +111,7 @@ async fn web_multipart_reopen_checksum_activity_migration_and_durable_queue() {
     drop((web, g, p));
 
     let p = pool::Pool::open(std::slice::from_ref(&path), volume::Limits::default()).unwrap();
-    let g = Gateway::native_uploads(p.user_objects(), cfg(&p, &work)).unwrap();
+    let g = Gateway::native_uploads(p.offline_user_objects(), cfg(&p, &work)).unwrap();
     let web = g.uploads();
     let saved = web
         .status(tgt("issuer:one", "large.bin"), &s.id, 0)
@@ -132,7 +132,7 @@ async fn web_multipart_reopen_checksum_activity_migration_and_durable_queue() {
             .is_err()
     );
     assert!(
-        p.user_objects()
+        p.offline_user_objects()
             .head_object(model::DatasetId(1), "large.bin")
             .is_err()
     );
@@ -140,7 +140,7 @@ async fn web_multipart_reopen_checksum_activity_migration_and_durable_queue() {
         .await
         .unwrap();
     {
-        let objs = p.user_objects();
+        let objs = p.offline_user_objects();
         let o = objs.head_object(model::DatasetId(1), "large.bin").unwrap();
         let mut actual = Vec::new();
         objs.get_range(&o, 0, o.size, &mut actual).unwrap();
@@ -173,10 +173,10 @@ async fn web_multipart_reopen_checksum_activity_migration_and_durable_queue() {
 
     let mut c = cfg(&p, &work);
     c.multipart.multipart_ttl = std::time::Duration::from_secs(1);
-    let g = Gateway::native_uploads(p.user_objects(), c).unwrap();
+    let g = Gateway::native_uploads(p.offline_user_objects(), c).unwrap();
     let web = g.uploads();
     let prior = p
-        .user_objects()
+        .offline_user_objects()
         .put_object(
             model::DatasetId(1),
             "cond.bin",
@@ -191,7 +191,7 @@ async fn web_multipart_reopen_checksum_activity_migration_and_durable_queue() {
             .is_err()
     );
     assert_eq!(
-        p.user_objects()
+        p.offline_user_objects()
             .head_object(model::DatasetId(1), "cond.bin")
             .unwrap()
             .version,
@@ -242,7 +242,7 @@ async fn web_multipart_reopen_checksum_activity_migration_and_durable_queue() {
     drop((act, web, g, p));
 
     let p = pool::Pool::open(&[path], volume::Limits::default()).unwrap();
-    let g = Gateway::native_uploads(p.user_objects(), cfg(&p, &work)).unwrap();
+    let g = Gateway::native_uploads(p.offline_user_objects(), cfg(&p, &work)).unwrap();
     let web = g.uploads();
     web.kick().await.unwrap();
     let dl = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -260,7 +260,7 @@ async fn web_multipart_reopen_checksum_activity_migration_and_durable_queue() {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     assert_eq!(
-        p.user_objects()
+        p.offline_user_objects()
             .head_object(model::DatasetId(1), "durable.bin")
             .unwrap()
             .size,

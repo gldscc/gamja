@@ -83,24 +83,28 @@ fn overwrite_overlay_and_prepared_write_groups_preserve_atomicity_checks_and_pin
         drop(blob);
 
         let ptr = ptrs[0];
-        let mut slab_root = image.as_os_str().to_os_string();
-        slab_root.push(".slab");
-        let replica_hex = model::hex::encode(&pool.raw_store().id());
-        let shard_path = std::path::PathBuf::from(slab_root)
-            .join(format!("{replica_hex}/slab-{:016x}-00.slab", ptr.slab_id.0));
+        let slot_offset = pool
+            .raw_store()
+            .block_container()
+            .slab_region()
+            .slot_physical_offset(ptr.slab_id.0, 0)
+            .expect("slab slot present in BlockContainer Region 4");
         let mut file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
-            .open(&shard_path)
+            .open(&image)
             .unwrap();
         let mut prefix_len_buf = [0u8; 4];
+        file.seek(SeekFrom::Start(slot_offset)).unwrap();
         file.read_exact(&mut prefix_len_buf).unwrap();
         let seg_len = u64::from(u32::from_be_bytes(prefix_len_buf));
-        file.seek(SeekFrom::Start(4 + seg_len)).unwrap();
+        file.seek(SeekFrom::Start(slot_offset + 4 + seg_len))
+            .unwrap();
         file.read_exact(&mut prefix_len_buf).unwrap();
         let stripe_len = u64::from(u32::from_be_bytes(prefix_len_buf));
         let header_len = 8 + seg_len + stripe_len;
-        let offset = header_len + u64::from(ptr.byte_offset) + u64::from(ptr.stored_len) - 1;
+        let offset =
+            slot_offset + header_len + u64::from(ptr.byte_offset) + u64::from(ptr.stored_len) - 1;
         let mut byte = [0];
         file.seek(SeekFrom::Start(offset)).unwrap();
         file.read_exact(&mut byte).unwrap();
@@ -130,7 +134,7 @@ fn overwrite_overlay_and_prepared_write_groups_preserve_atomicity_checks_and_pin
     }
 
     {
-        let image = create_image(dir.path(), "groups.img", 320 << 20, limits.clone()).unwrap();
+        let image = create_image(dir.path(), "groups.img", 768 << 20, limits.clone()).unwrap();
         let pool = Pool::open(std::slice::from_ref(&image), limits.clone()).unwrap();
         let store = pool.raw_store();
         let fs = pool.filesystem(DatasetId(7), true).unwrap();

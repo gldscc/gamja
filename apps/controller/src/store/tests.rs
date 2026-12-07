@@ -43,6 +43,7 @@ fn batch(order: u64, term: u64, len: usize) -> ReplicatedBatch {
         entry_term: AuthorityTerm(term),
         leader_commit: prev,
         entries: vec![ReplicatedEntry {
+            shard_id: 0,
             order,
             epoch: term,
             origin_incarnation: [1; 16],

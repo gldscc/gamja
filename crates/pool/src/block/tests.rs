@@ -448,9 +448,9 @@ fn stripes_survive_reopen_and_the_expired_writer_cannot_overwrite_them() -> Resu
 }
 
 fn fill_block_metadata(path: &Path) -> Result<()> {
-    use volume::{PAGE_BYTES, SEGMENT_BYTES, device::Group};
+    use volume::{PAGE_BYTES, device::Group};
     let shard = ShardId(3);
-    let pool = Pool::create_image(path, (512 << 10) + 4 * SEGMENT_BYTES, Limits::default())?;
+    let pool = Pool::create_image(path, 768 << 20, Limits::default())?;
     let owner = NativeBlockShard::new_for_test(pool.raw_store(), shard);
     owner.create_volume(VOLUME, EPOCH, (2 * SECTOR_BYTES) as u64)?;
     owner.create_volume(VolumeId([6; 16]), EPOCH, SECTOR_BYTES as u64)?;
@@ -543,7 +543,9 @@ fn block_revoke_reserve_headroom_collection_extent_and_failed_write_safety() -> 
                 Ok(true)
             });
         assert!(
-            matches!(failure, Err(Error::Io(_) | Error::OutcomeUnknown(_))) && store.is_fenced()
+            matches!(failure, Err(Error::Io(_) | Error::OutcomeUnknown(_))) && store.is_fenced(),
+            "unexpected failure={failure:?} fenced={}",
+            store.is_fenced()
         );
         drop((owner, store, pool));
 

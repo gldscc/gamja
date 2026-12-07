@@ -21,7 +21,7 @@ impl Repair {
 
 impl Group {
     pub fn create_image(path: impl AsRef<Path>, capacity: u64) -> Result<Self> {
-        Self::initialize(Physical::create_image(path.as_ref(), capacity)?)
+        Self::create_self_contained_image(path, capacity)
     }
     pub fn create_self_contained_image(path: impl AsRef<Path>, capacity: u64) -> Result<Self> {
         let replica_id = uuid()?;
@@ -41,13 +41,7 @@ impl Group {
     }
     /// Destructive, explicit formatting of an existing Linux block device, never called by open.
     pub fn format_raw(path: impl AsRef<Path>) -> Result<Self> {
-        let physical = Physical::open(path.as_ref())?;
-        if physical.image {
-            return Err(Error::InvalidArgument(
-                "format_raw requires a Linux block device; use create_image for images".into(),
-            ));
-        }
-        Self::initialize(physical)
+        Self::format_self_contained_raw(path)
     }
     /// Destructive, explicit self-contained 4-region formatting of an existing Linux block device.
     pub fn format_self_contained_raw(path: impl AsRef<Path>) -> Result<Self> {
@@ -70,13 +64,7 @@ impl Group {
     }
     /// Deployment initialization guard, checked while exclusive ownership is held.
     pub fn format_raw_if_blank(path: impl AsRef<Path>) -> Result<Self> {
-        let physical = Physical::open(path.as_ref())?;
-        if physical.image {
-            return Err(Error::InvalidArgument(
-                "blank raw formatting requires a Linux block device".into(),
-            ));
-        }
-        Self::initialize_if_blank(physical)
+        Self::format_self_contained_raw_if_blank(path)
     }
     pub fn format_self_contained_raw_if_blank(path: impl AsRef<Path>) -> Result<Self> {
         let replica_id = uuid()?;
@@ -97,9 +85,12 @@ impl Group {
         physical.require_blank()?;
         Self::initialize_self_contained(physical, replica_id, disk_id.into())
     }
+    #[cfg(test)]
     fn initialize_if_blank(physical: Physical) -> Result<Self> {
         physical.require_blank()?;
-        Self::initialize(physical)
+        let replica_id = uuid()?;
+        let disk_id = default_disk_id(&physical.path);
+        Self::initialize_self_contained(physical, replica_id, disk_id)
     }
     fn initialize_self_contained(
         physical: Physical,
@@ -126,20 +117,13 @@ impl Group {
             physical_sector: physical.physical_sector,
             image: physical.image,
         };
-        Self::initialize_with_container(btree_physical, Some(pool_id), Some(container))
-    }
-    fn initialize(physical: Physical) -> Result<Self> {
-        Self::initialize_with_container(physical, None, None)
+        Self::initialize_with_container(btree_physical, pool_id, container)
     }
     fn initialize_with_container(
         physical: Physical,
-        fixed_group: Option<[u8; 16]>,
-        block_container: Option<Arc<crate::block_container::BlockContainer>>,
+        group: [u8; 16],
+        block_container: Arc<crate::block_container::BlockContainer>,
     ) -> Result<Self> {
-        let group = match fixed_group {
-            Some(id) => id,
-            None => uuid()?,
-        };
         let control = uuid()?;
         let header = DeviceHeader {
             group,
@@ -240,11 +224,8 @@ impl Group {
         )?);
         let mut page = AlignedPage::zeroed();
         io::read(&file, 0, page.as_mut_slice())?;
-        let target_file = if let Ok(sb) = crate::block_container::BlockSuperblock::decode(&*page) {
-            file.with_window(sb.btree_region.offset, sb.btree_region.len)?
-        } else {
-            file
-        };
+        let sb = crate::block_container::BlockSuperblock::decode(&*page)?;
+        let target_file = file.with_window(sb.btree_region.offset, sb.btree_region.len)?;
         RootSelection::read(&target_file, header).map(|selection| selection.committed)
     }
 
@@ -273,7 +254,7 @@ impl Group {
         devices: Vec<Device>,
         committed: Root,
         root_slot: usize,
-        block_container: Option<Arc<crate::block_container::BlockContainer>>,
+        block_container: Arc<crate::block_container::BlockContainer>,
     ) -> Self {
         let initial_gen = committed.generation;
         Self {
@@ -388,10 +369,7 @@ fn default_disk_id(path: &Path) -> String {
 fn open_member_devices(
     paths: &[PathBuf],
     repair: Repair,
-) -> Result<(
-    Vec<Device>,
-    Option<Arc<crate::block_container::BlockContainer>>,
-)> {
+) -> Result<(Vec<Device>, Arc<crate::block_container::BlockContainer>)> {
     if paths.is_empty() || paths.len() > format::MAX_DEVICES {
         return Err(Error::InvalidArgument(
             "open requires 1..=32 local devices".into(),
@@ -409,9 +387,9 @@ fn open_member_devices(
         let mut bytes = AlignedPage::zeroed();
         io::read(&physical.file, 0, bytes.as_mut_slice())?;
         if &bytes[..8] == model::binary::Magic::VolumeBlockSuperblock.as_bytes() {
-            if paths.len() != 1 {
-                return Err(Error::InvalidArgument(
-                    "self-contained block container requires a single device path".into(),
+            if block_container.is_some() {
+                return Err(Error::Conflict(
+                    "multiple block container control devices in device group".into(),
                 ));
             }
             let container = Arc::new(crate::block_container::BlockContainer::open_with_file(
@@ -425,6 +403,11 @@ fn open_member_devices(
             block_container = Some(container);
         }
         let header = DeviceHeader::decode(&bytes)?;
+        if header.control && block_container.is_none() {
+            return Err(Error::Corruption(
+                "control device is missing mandatory 4-region BlockContainer superblock".into(),
+            ));
+        }
         if physical.capacity < header.initial_capacity {
             return Err(Error::Corruption(
                 "device shrank below formatted capacity".into(),
@@ -464,6 +447,9 @@ fn open_member_devices(
     if devices.iter().any(|d| d.header.group != group) {
         return Err(Error::Conflict("devices belong to different groups".into()));
     }
+    let block_container = block_container.ok_or_else(|| {
+        Error::Corruption("missing mandatory 4-region BlockContainer on control device".into())
+    })?;
     Ok((devices, block_container))
 }
 
@@ -506,6 +492,7 @@ mod tests {
         let original = group.append_page(&[3; PAGE_BYTES])?;
         group.commit_app_data(Some(original))?;
         group.mode.maintenance = true;
+        let btree_base = group.block_container().btree_window().0;
         group.replace_device(0, &target, Some(capacity), |_, _| Ok(()))?;
         drop(group);
 
@@ -514,9 +501,9 @@ mod tests {
             .read(true)
             .write(true)
             .open(&target)?;
-        let read_page = |offset| -> Result<[u8; PAGE_BYTES]> {
+        let read_page = |offset: u64| -> Result<[u8; PAGE_BYTES]> {
             let mut b = [0; PAGE_BYTES];
-            file.read_exact_at(&mut b, offset)?;
+            file.read_exact_at(&mut b, btree_base + offset)?;
             Ok(b)
         };
 
@@ -525,7 +512,7 @@ mod tests {
         let mut pending = activated.clone();
         pending.phase = Phase::PendingTarget;
         let matching = pending.encode()?;
-        file.write_all_at(&matching, TARGET_OFFSET)?;
+        file.write_all_at(&matching, btree_base + TARGET_OFFSET)?;
         direct_io::sync_raw_file(&file)?;
         assert!(matches!(
             Group::open_without_repair(paths),
@@ -558,7 +545,7 @@ mod tests {
         pending_future.phase = Phase::PendingTarget;
         for invalid in [wrong_header, future, pending_future] {
             let encoded = invalid.encode()?;
-            file.write_all_at(&encoded, TARGET_OFFSET)?;
+            file.write_all_at(&encoded, btree_base + TARGET_OFFSET)?;
             direct_io::sync_raw_file(&file)?;
             for result in [
                 Group::open(paths),
@@ -571,7 +558,7 @@ mod tests {
             }
             assert_eq!(read_page(TARGET_OFFSET)?, encoded);
         }
-        file.write_all_at(&activated.encode()?, TARGET_OFFSET)?;
+        file.write_all_at(&activated.encode()?, btree_base + TARGET_OFFSET)?;
         direct_io::sync_raw_file(&file)?;
 
         let untouched = [
@@ -586,7 +573,7 @@ mod tests {
             .map(|&o| read_page(o))
             .collect::<Result<_>>()?;
         let expected_page = read_page(damaged)?;
-        file.write_all_at(&[0; 777], damaged)?;
+        file.write_all_at(&[0; 777], btree_base + damaged)?;
         direct_io::sync_raw_file(&file)?;
 
         assert_eq!(
@@ -617,7 +604,8 @@ mod tests {
         for commits in 1..=2u8 {
             let dir = tempfile::tempdir()?;
             let path = dir.path().join("banked.img");
-            let mut group = Group::create_image(&path, 1 << 20)?;
+            let mut group = Group::create_image(&path, 16 << 20)?;
+            let btree_base = group.block_container().btree_window().0;
             for value in 1..=commits {
                 let root = group.append_page(&[value; PAGE_BYTES])?;
                 group.commit_app_data(Some(root))?;
@@ -632,9 +620,9 @@ mod tests {
                 .write(true)
                 .open(&path)?;
             let (mut witness, mut saved) = ([0; PAGE_BYTES], [0; PAGE_BYTES]);
-            file.read_exact_at(&mut witness, latest)?;
-            file.read_exact_at(&mut saved, opposite)?;
-            file.write_all_at(&witness, opposite)?;
+            file.read_exact_at(&mut witness, btree_base + latest)?;
+            file.read_exact_at(&mut saved, btree_base + opposite)?;
+            file.write_all_at(&witness, btree_base + opposite)?;
             direct_io::sync_raw_file(&file)?;
             let paths = std::slice::from_ref(&path);
             for result in [
@@ -647,7 +635,7 @@ mod tests {
                     matches!(result, Err(Error::Corruption(m)) if m == "conflicting commit witnesses")
                 );
             }
-            file.write_all_at(&saved, opposite)?;
+            file.write_all_at(&saved, btree_base + opposite)?;
             direct_io::sync_raw_file(&file)?;
             drop(Group::open_without_repair(paths)?);
         }
@@ -678,6 +666,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("pool.img");
         let mut group = Group::create_image(&path, 64 << 20)?;
+        let btree_base = group.block_container().btree_window().0;
         let root = group.append_page(&[7; PAGE_BYTES])?;
         group.commit_app_data(Some(root))?;
         drop(group);
@@ -690,7 +679,7 @@ mod tests {
         let mut page = zero;
         let [first, second] = format::WITNESS_BANKS[1];
         for offset in [first, second, format::ACTIVATION_OFFSET] {
-            file.write_all_at(&zero, offset)?;
+            file.write_all_at(&zero, btree_base + offset)?;
             direct_io::sync_raw_file(&file)?;
             assert!(matches!(
                 Group::open_without_repair(paths),
@@ -699,7 +688,7 @@ mod tests {
             let inspected = Group::open_image_for_inspection(&path)?;
             assert_eq!((inspected.root(), inspected.io_events()), (Some(root), 0));
             drop(inspected);
-            file.read_exact_at(&mut page, offset)?;
+            file.read_exact_at(&mut page, btree_base + offset)?;
             assert_eq!(page, zero);
             let repaired = Group::open(paths)?;
             assert_eq!((repaired.root(), repaired.health.events), (Some(root), 2));

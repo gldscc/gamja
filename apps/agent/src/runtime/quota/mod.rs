@@ -29,7 +29,7 @@ use contracts::{
 };
 use model::{DatasetId, Result};
 use parking_lot::Mutex;
-use pool::{IntoPoolStorageAccess, MicroStoreRouter, PoolStorageAccess, QuotaEnforcer};
+use pool::{MicroStoreRouter, QuotaEnforcer};
 use std::{
     collections::BTreeMap,
     sync::{
@@ -85,12 +85,9 @@ impl AgentQuotaRuntime {
         }
     }
 
-    pub(super) fn storage_for_dataset(
-        &self,
-        dataset: DatasetId,
-    ) -> Result<Arc<dyn PoolStorageAccess>> {
+    pub(super) fn store_for_dataset(&self, dataset: DatasetId) -> Result<Arc<volume::Store>> {
         let shard = self.router.shard_for_dataset_healthy(dataset)?;
-        Ok(Arc::clone(&shard.store).into_storage_access())
+        Ok(Arc::clone(&shard.store))
     }
 
     pub fn enforcer(&self) -> &Arc<QuotaEnforcer> {

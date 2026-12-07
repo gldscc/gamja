@@ -7,7 +7,10 @@ pub(crate) mod slot_window;
 mod table_kv;
 pub use bytes::Bytes;
 pub use owner::Owner;
-pub use runtime::{Block, BlockWrite, Completion, DrainedShared, FileWrite, Outcome, Put, Runtime};
+pub use runtime::{
+    Block, BlockWrite, Completion, DrainedShared, FileWrite, Outcome, Put, RoutedShardEntry,
+    Runtime, ShardProjectHook,
+};
 pub(crate) use table_kv::is_allowed_tkv1_kv_key;
 pub use volume::journal::approval::PendingStatus;
 
@@ -132,6 +135,8 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
                 payload,
                 record,
                 decision,
+                None,
+                u64::MAX,
             )
         })?;
         if !journal.belongs_to(&pool.store) {
@@ -147,13 +152,16 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
         })
     }
 
-    /// Project one committed decision into the view that owns it.
-    pub(crate) fn project(
+    /// Project one committed decision, routing `GJS1` secondary-shard entries through `router`
+    /// unless `decision.order >= skip_routed_from` (already projected locally on Primary).
+    pub(crate) fn project_with_router(
         &self,
         store: &Store,
         payload: Payload<'_>,
         record: &Record,
         decision: Decision<'_>,
+        router: Option<&ShardProjectHook>,
+        skip_routed_from: u64,
     ) -> Result<()> {
         project_decision(
             (&self.block, &self.files, &self.objects),
@@ -161,6 +169,8 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
             payload,
             record,
             decision,
+            router,
+            skip_routed_from,
         )
     }
 
@@ -210,6 +220,10 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
                     object_approval::checkpoint(tx, pool, payload, record, decision)
                 } else if table_kv::matches(&decision) {
                     table_kv::checkpoint(tx, &pool.store, payload, record, decision)
+                } else if contracts::replication::is_shard_route(decision.mutation) {
+                    // Secondary-shard GJS1 entries are persisted and checkpointed in their own
+                    // shard's BlockContainer; Shard 0 retires them from the Raft ring WAL cleanly.
+                    Ok((tx, true))
                 } else {
                     Err(unknown_decision())
                 }
@@ -234,7 +248,50 @@ fn project_decision(
     payload: Payload<'_>,
     record: &Record,
     decision: Decision<'_>,
+    router: Option<&ShardProjectHook>,
+    skip_routed_from: u64,
 ) -> Result<()> {
+    if let Some((shard_id, inner_mutation)) =
+        contracts::replication::decode_shard_route(decision.mutation)
+    {
+        if decision.order >= skip_routed_from {
+            return Ok(());
+        }
+        let Some(hook) = router else {
+            return Err(Error::Conflict(
+                format!(
+                    "received routed Tier-1 entry for MicroStoreShard {shard_id} without an attached shard router"
+                )
+                .into(),
+            ));
+        };
+        let (origin_incarnation, origin_sequence) = decision
+            .origin
+            .ok_or_else(|| Error::Corruption("routed shard decision missing origin".into()))?;
+        let payload_len = usize::try_from(record.payload_bytes())
+            .map_err(|_| Error::Corruption("routed shard payload exceeds usize".into()))?;
+        if payload_len > store.limits().max_transfer_bytes {
+            return Err(Error::Corruption(
+                "routed shard payload length exceeds max_transfer_bytes".into(),
+            ));
+        }
+        let _mem = store.reserve_memory(payload_len.saturating_add(256))?;
+        let mut raw = vec![0u8; payload_len];
+        if payload_len > 0 {
+            payload.read(&mut raw)?;
+        }
+        return hook(
+            shard_id,
+            RoutedShardEntry {
+                epoch: decision.epoch,
+                term: decision.term,
+                origin_incarnation,
+                origin_sequence,
+                mutation: inner_mutation,
+                payload: &raw,
+            },
+        );
+    }
     if block::approval::matches(&decision) {
         block.project(payload, record, decision)
     } else if files_approval::matches(&decision) {
