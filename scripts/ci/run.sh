@@ -119,6 +119,7 @@ build_msa_bins() {
     -p gamja-gw-registry \
     -p gamja-gw-webdav \
     -p gamja-gw-table \
+    -p gamja-gw-sqs \
     -p gamja-csi \
     -p gamja \
     ${1+"$@"}
@@ -135,6 +136,7 @@ docker_image_tag() {
     gw-registry) echo "${GAMJA_GW_REGISTRY_IMAGE:-gamja-gw-registry:local}" ;;
     gw-webdav)   echo "${GAMJA_GW_WEBDAV_IMAGE:-gamja-gw-webdav:local}" ;;
     gw-table)    echo "${GAMJA_GW_TABLE_IMAGE:-gamja-gw-table:local}" ;;
+    gw-sqs)      echo "${GAMJA_GW_SQS_IMAGE:-gamja-gw-sqs:local}" ;;
     csi)         echo "${GAMJA_CSI_IMAGE:-gamja-csi:local}" ;;
     cli)         echo "${GAMJA_CLI_IMAGE:-gamja-cli:local}" ;;
     *)           return 1 ;;
@@ -142,7 +144,7 @@ docker_image_tag() {
 }
 
 build_docker() {
-  local components=(controller agent console autopilot gw-s3 gw-nfs gw-registry gw-webdav gw-table csi cli)
+  local components=(controller agent console autopilot gw-s3 gw-nfs gw-registry gw-webdav gw-table gw-sqs csi cli)
   if [[ $# -gt 0 && "$1" != -* ]]; then
     if docker_image_tag "$1" >/dev/null 2>&1; then
       components=("$1")
