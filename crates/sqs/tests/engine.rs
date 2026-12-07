@@ -15,8 +15,9 @@ use contracts::{
         StartMessageMoveTaskReq, TagQueueReq, UntagQueueReq,
     },
     table::{
-        EnsurePlatformTablesReply, EnsurePlatformTablesRequest, EnsuredPlatformTable,
-        PlatformTableEnsurePort, TableId, TableName, TablePort,
+        AttributeType, AttributeValue, EnsurePlatformTableSpec, GlobalSecondaryIndex, KeyAttribute,
+        KeySchema, PlatformService, PlatformTableEnsurePort, Projection, PutItemReq, ReturnValues,
+        TableId, TablePort,
     },
 };
 use model::{Error, Result, cdc::Sketch};
@@ -136,43 +137,6 @@ impl SlabPort for TestSlab {
     }
 }
 
-struct LocalEnsure(Arc<TableEngine>);
-
-impl PlatformTableEnsurePort for LocalEnsure {
-    fn ensure_platform_tables(
-        &self,
-        req: &EnsurePlatformTablesRequest,
-    ) -> Result<EnsurePlatformTablesReply> {
-        let mut tables = Vec::with_capacity(req.tables.len());
-        let mut next_id = 100u64;
-        for spec in &req.tables {
-            let name = TableName::parse(&spec.name)?;
-            match self.0.get_table_schema_by_name(&name) {
-                Ok(existing) => tables.push(EnsuredPlatformTable {
-                    table_id: existing.id,
-                    name: existing.name.to_string(),
-                    service: spec.service,
-                    created: false,
-                }),
-                Err(Error::NotFound) => {
-                    let schema = spec.to_table_schema(TableId(next_id), 1)?;
-                    next_id += 1;
-                    let _ = self.0.create_table(&schema);
-                    let existing = self.0.get_table_schema_by_name(&name)?;
-                    tables.push(EnsuredPlatformTable {
-                        table_id: existing.id,
-                        name: existing.name.to_string(),
-                        service: spec.service,
-                        created: true,
-                    });
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(EnsurePlatformTablesReply { tables })
-    }
-}
-
 fn open_harness(
     dir: &tempfile::TempDir,
     slab: Arc<TestSlab>,
@@ -191,7 +155,7 @@ fn open_harness(
         )
     };
     let table = Arc::new(TableEngine::new(Arc::clone(&store), slab.clone()));
-    let ensure: Arc<dyn PlatformTableEnsurePort> = Arc::new(LocalEnsure(Arc::clone(&table)));
+    let ensure: Arc<dyn PlatformTableEnsurePort> = table.clone();
     let table_port: Arc<dyn TablePort> = table;
     let engine = SqsEngine::open(
         Arc::clone(&store),
@@ -819,4 +783,319 @@ async fn list_queues_composite_key_prefix_pagination_and_tenant_isolation() {
     assert!(tb.queue_urls[0].ends_with("/tenant-b/alpha-9"));
 
     engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upgrade_from_pre_pr460_sqs_tables_preserves_queues_dlq_and_move_tasks() {
+    let dir = tempfile::tempdir().unwrap();
+    let slab = TestSlab::new();
+    let dlq_arn = "arn:aws:sqs:us-east-1:root:orders-dlq";
+    let dlq_url = "http://sqs.local/000000000000/orders-dlq";
+    let src_url = "http://sqs.local/000000000000/orders-src";
+    let t2_url = "http://sqs.local/tenant-b/events.fifo";
+
+    // Seed pre-PR #460 schemas (`_gamja.sqs.queues` keyed by `pk`; `_gamja.sqs.move_tasks`
+    // keyed by `(source_arn, task_id)`) and persisted records on disk.
+    {
+        let img = dir.path().join("sqs-test.img");
+        let store = Arc::new(
+            Store::new(
+                Group::create_image(img, 64 << 20).unwrap(),
+                Limits::default(),
+            )
+            .unwrap(),
+        );
+        let table = TableEngine::new(Arc::clone(&store), slab.clone());
+
+        let legacy_queues = EnsurePlatformTableSpec {
+            name: contracts::sqs::SQS_QUEUES_TABLE.to_owned(),
+            service: PlatformService::Sqs,
+            key_schema: KeySchema {
+                partition_key: KeyAttribute {
+                    name: "pk".to_owned(),
+                    kind: AttributeType::String,
+                },
+                sort_key: None,
+            },
+            lsis: Vec::new(),
+            gsis: vec![
+                GlobalSecondaryIndex {
+                    name: "by_arn".to_owned(),
+                    key_schema: KeySchema {
+                        partition_key: KeyAttribute {
+                            name: "queue_arn".to_owned(),
+                            kind: AttributeType::String,
+                        },
+                        sort_key: None,
+                    },
+                    projection: Projection::All,
+                },
+                GlobalSecondaryIndex {
+                    name: "by_dlq_target".to_owned(),
+                    key_schema: KeySchema {
+                        partition_key: KeyAttribute {
+                            name: "dlq_target_arn".to_owned(),
+                            kind: AttributeType::String,
+                        },
+                        sort_key: Some(KeyAttribute {
+                            name: "pk".to_owned(),
+                            kind: AttributeType::String,
+                        }),
+                    },
+                    projection: Projection::All,
+                },
+            ],
+            ttl: None,
+        }
+        .to_table_schema(TableId(1), 100)
+        .unwrap();
+
+        let legacy_move_tasks = EnsurePlatformTableSpec {
+            name: contracts::sqs::SQS_MOVE_TASKS_TABLE.to_owned(),
+            service: PlatformService::Sqs,
+            key_schema: KeySchema {
+                partition_key: KeyAttribute {
+                    name: "source_arn".to_owned(),
+                    kind: AttributeType::String,
+                },
+                sort_key: Some(KeyAttribute {
+                    name: "task_id".to_owned(),
+                    kind: AttributeType::String,
+                }),
+            },
+            lsis: Vec::new(),
+            gsis: vec![GlobalSecondaryIndex {
+                name: "by_handle".to_owned(),
+                key_schema: KeySchema {
+                    partition_key: KeyAttribute {
+                        name: "task_handle".to_owned(),
+                        kind: AttributeType::String,
+                    },
+                    sort_key: None,
+                },
+                projection: Projection::All,
+            }],
+            ttl: None,
+        }
+        .to_table_schema(TableId(2), 101)
+        .unwrap();
+
+        table.create_table(&legacy_queues).unwrap();
+        table.create_table(&legacy_move_tasks).unwrap();
+
+        let redrive_json =
+            format!("{{\"deadLetterTargetArn\":\"{dlq_arn}\",\"maxReceiveCount\":3}}");
+        for item in [
+            BTreeMap::from([
+                ("pk".into(), AttributeValue::S("root/orders-dlq".into())),
+                ("namespace".into(), AttributeValue::S("root".into())),
+                ("queue_name".into(), AttributeValue::S("orders-dlq".into())),
+                ("queue_arn".into(), AttributeValue::S(dlq_arn.into())),
+                ("queue_url".into(), AttributeValue::S(dlq_url.into())),
+                ("fifo".into(), AttributeValue::Bool(false)),
+                ("content_based_dedup".into(), AttributeValue::Bool(false)),
+                (
+                    "tags_json".into(),
+                    AttributeValue::S("{\"role\":\"dlq\"}".into()),
+                ),
+                ("created_ts".into(), AttributeValue::N("1700000000".into())),
+                (
+                    "last_modified_ts".into(),
+                    AttributeValue::N("1700000000".into()),
+                ),
+                ("last_purge_ms".into(), AttributeValue::N("0".into())),
+            ]),
+            BTreeMap::from([
+                ("pk".into(), AttributeValue::S("root/orders-src".into())),
+                ("namespace".into(), AttributeValue::S("root".into())),
+                ("queue_name".into(), AttributeValue::S("orders-src".into())),
+                (
+                    "queue_arn".into(),
+                    AttributeValue::S("arn:aws:sqs:us-east-1:root:orders-src".into()),
+                ),
+                ("queue_url".into(), AttributeValue::S(src_url.into())),
+                ("fifo".into(), AttributeValue::Bool(false)),
+                ("content_based_dedup".into(), AttributeValue::Bool(false)),
+                ("redrive_policy".into(), AttributeValue::S(redrive_json)),
+                ("dlq_target_arn".into(), AttributeValue::S(dlq_arn.into())),
+                ("tags_json".into(), AttributeValue::S("{}".into())),
+                ("created_ts".into(), AttributeValue::N("1700000001".into())),
+                (
+                    "last_modified_ts".into(),
+                    AttributeValue::N("1700000001".into()),
+                ),
+                ("last_purge_ms".into(), AttributeValue::N("0".into())),
+            ]),
+            BTreeMap::from([
+                (
+                    "pk".into(),
+                    AttributeValue::S("tenant-b/events.fifo".into()),
+                ),
+                ("namespace".into(), AttributeValue::S("tenant-b".into())),
+                ("queue_name".into(), AttributeValue::S("events.fifo".into())),
+                (
+                    "queue_arn".into(),
+                    AttributeValue::S("arn:aws:sqs:us-east-1:tenant-b:events.fifo".into()),
+                ),
+                ("queue_url".into(), AttributeValue::S(t2_url.into())),
+                ("fifo".into(), AttributeValue::Bool(true)),
+                ("content_based_dedup".into(), AttributeValue::Bool(true)),
+                (
+                    "tags_json".into(),
+                    AttributeValue::S("{\"tier\":\"gold\"}".into()),
+                ),
+                ("created_ts".into(), AttributeValue::N("1700000002".into())),
+                (
+                    "last_modified_ts".into(),
+                    AttributeValue::N("1700000002".into()),
+                ),
+                ("last_purge_ms".into(), AttributeValue::N("0".into())),
+            ]),
+        ] {
+            table
+                .put_item(&PutItemReq {
+                    table_id: TableId(1),
+                    item,
+                    condition: None,
+                    return_values: ReturnValues::None,
+                })
+                .unwrap();
+        }
+
+        for item in [
+            BTreeMap::from([
+                ("source_arn".into(), AttributeValue::S(dlq_arn.into())),
+                ("task_id".into(), AttributeValue::S("move-1".into())),
+                (
+                    "task_handle".into(),
+                    AttributeValue::S("handle-move-1".into()),
+                ),
+                ("status".into(), AttributeValue::S("COMPLETED".into())),
+                ("approx_moved".into(), AttributeValue::N("42".into())),
+                ("started_ts".into(), AttributeValue::N("1700000100".into())),
+            ]),
+            BTreeMap::from([
+                ("source_arn".into(), AttributeValue::S(dlq_arn.into())),
+                (
+                    "task_id".into(),
+                    AttributeValue::S("move-2-no-handle".into()),
+                ),
+                ("status".into(), AttributeValue::S("COMPLETED".into())),
+                ("approx_moved".into(), AttributeValue::N("7".into())),
+                ("started_ts".into(), AttributeValue::N("1700000200".into())),
+            ]),
+        ] {
+            table
+                .put_item(&PutItemReq {
+                    table_id: TableId(2),
+                    item,
+                    condition: None,
+                    return_values: ReturnValues::None,
+                })
+                .unwrap();
+        }
+    }
+
+    // Reopen with upgraded SqsEngine -> SqsCatalog::ensure_tables() migrates both tables.
+    {
+        let (_store, engine) = open_harness(&dir, Arc::clone(&slab), 60);
+
+        let root_queues = engine
+            .list_queues(&ListQueuesReq {
+                namespace: "root".into(),
+                queue_name_prefix: Some("orders-".into()),
+                max_results: None,
+                next_token: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            root_queues.queue_urls,
+            vec![dlq_url.to_owned(), src_url.to_owned()]
+        );
+
+        let tenant_b = engine
+            .list_queues(&ListQueuesReq {
+                namespace: "tenant-b".into(),
+                queue_name_prefix: None,
+                max_results: None,
+                next_token: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(tenant_b.queue_urls, vec![t2_url.to_owned()]);
+
+        let got_url = engine
+            .get_queue_url(&GetQueueUrlReq {
+                namespace: "tenant-b".into(),
+                queue_name: "events.fifo".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(got_url.queue_url, t2_url);
+
+        let tags = engine
+            .list_queue_tags(&ListQueueTagsReq {
+                queue_url: dlq_url.into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(tags.tags.get("role").map(String::as_str), Some("dlq"));
+
+        let dlq_sources = engine
+            .list_dead_letter_source_queues(&ListDeadLetterSourceQueuesReq {
+                queue_url: dlq_url.into(),
+                max_results: None,
+                next_token: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(dlq_sources.queue_urls, vec![src_url.to_owned()]);
+
+        let moves = engine
+            .list_message_move_tasks(&ListMessageMoveTasksReq {
+                source_arn: dlq_arn.into(),
+                max_results: Some(10),
+            })
+            .await
+            .unwrap();
+        assert_eq!(moves.results.len(), 2);
+        let moved_counts: Vec<u64> = moves
+            .results
+            .iter()
+            .map(|r| r.approximate_number_of_messages_moved)
+            .collect();
+        assert!(moved_counts.contains(&42));
+        assert!(moved_counts.contains(&7));
+
+        engine.shutdown().await;
+    }
+
+    // Second restart is completely idempotent and serves both migrated and new queues.
+    {
+        let (_store, engine) = open_harness(&dir, slab, 60);
+        let created = engine
+            .create_queue(&CreateQueueReq {
+                namespace: "root".into(),
+                queue_name: "orders-new".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let listed = engine
+            .list_queues(&ListQueuesReq {
+                namespace: "root".into(),
+                queue_name_prefix: Some("orders-".into()),
+                max_results: None,
+                next_token: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            listed.queue_urls,
+            vec![dlq_url.to_owned(), created.queue_url, src_url.to_owned()]
+        );
+        engine.shutdown().await;
+    }
 }

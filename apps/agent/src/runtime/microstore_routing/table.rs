@@ -393,18 +393,11 @@ impl PlatformTableEnsurePort for MicroStoreTableRouter {
                 let table_name = TableName::parse(&spec.name)?;
                 match self.lookup_schema_by_name_inner(&table_name) {
                     Ok(existing) => {
-                        if !spec.matches_existing(&existing) {
-                            return Err(Error::Conflict(
-                                format!(
-                                    "platform table '{}' exists with conflicting schema",
-                                    spec.name
-                                )
-                                .into(),
-                            ));
-                        }
+                        let eng = self.engine_for_table(existing.id)?;
+                        let migrated = eng.ensure_platform_table_migrated(&existing, spec)?;
                         ensured.push(EnsuredPlatformTable {
-                            table_id: existing.id,
-                            name: existing.name,
+                            table_id: migrated.id,
+                            name: migrated.name,
                             service: spec.service,
                             created: false,
                         });

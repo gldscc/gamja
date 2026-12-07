@@ -1,0 +1,589 @@
+use super::*;
+use contracts::{
+    slab::{Codec, CompactReport, ContentId, ExtentPtr, SlabId, SlabPort},
+    table::{
+        AttributeType, AttributeValue, EnsurePlatformTablesRequest, GetItemReq,
+        GlobalSecondaryIndex, KeyAttribute, KeyCondition, KeyScalar, KeySchema, PlatformService,
+        PlatformTableEnsurePort, Projection, PutItemReq, QueryReq, ReturnValues, TableName,
+        TablePort, platform_specs::sqs_platform_table_specs,
+    },
+};
+
+const SQS_QUEUES_TABLE: &str = "_gamja.sqs.queues";
+const SQS_MOVE_TASKS_TABLE: &str = "_gamja.sqs.move_tasks";
+
+fn platform_table_specs() -> EnsurePlatformTablesRequest {
+    EnsurePlatformTablesRequest {
+        tables: sqs_platform_table_specs(),
+    }
+}
+use model::{
+    binary::{
+        Magic,
+        contract::{assert_rejects_legacy_json, assert_sealed_codec_contract},
+    },
+    cdc::Sketch,
+};
+use parking_lot::Mutex;
+use std::{
+    collections::{BTreeMap, HashMap},
+    io::Read,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+use volume::{Limits, Store, device::Group};
+
+#[derive(Default)]
+struct TrackingSlab {
+    next_id: AtomicU64,
+    blobs: Mutex<HashMap<[u8; 32], (usize, bytes::Bytes)>>,
+}
+
+impl TrackingSlab {
+    fn live_blob_count(&self) -> usize {
+        self.blobs.lock().len()
+    }
+
+    fn total_refcount(&self) -> usize {
+        self.blobs.lock().values().map(|(rc, _)| *rc).sum()
+    }
+}
+
+impl SlabPort for TrackingSlab {
+    fn put(&self, raw: &[u8]) -> Result<ExtentPtr> {
+        let cid = ContentId::from_bytes(raw);
+        let mut g = self.blobs.lock();
+        g.entry(cid.0)
+            .and_modify(|(rc, _)| *rc += 1)
+            .or_insert_with(|| (1, bytes::Bytes::copy_from_slice(raw)));
+        Ok(ExtentPtr {
+            content_id: cid,
+            slab_id: SlabId(self.next_id.fetch_add(1, Ordering::Relaxed) + 1),
+            byte_offset: 0,
+            stored_len: raw.len() as u32,
+            raw_len: raw.len() as u32,
+            codec: Codec::Raw,
+            delta_base: None,
+        })
+    }
+
+    fn put_batch(&self, chunks: &[(&[u8], Sketch)]) -> Result<Vec<ExtentPtr>> {
+        chunks.iter().map(|(raw, _)| self.put(raw)).collect()
+    }
+
+    fn put_stream(&self, input: &mut dyn Read) -> Result<Vec<ExtentPtr>> {
+        let mut buf = Vec::new();
+        input.read_to_end(&mut buf)?;
+        Ok(vec![self.put(&buf)?])
+    }
+
+    fn put_aligned(&self, raw: &[u8], _frame_bytes: usize) -> Result<Vec<ExtentPtr>> {
+        Ok(vec![self.put(raw)?])
+    }
+
+    fn pin(&self, ptr: &ExtentPtr) -> Result<ExtentPtr> {
+        let mut g = self.blobs.lock();
+        if let Some((rc, _)) = g.get_mut(&ptr.content_id.0) {
+            *rc += 1;
+            Ok(*ptr)
+        } else {
+            Err(Error::NotFound)
+        }
+    }
+
+    fn get(&self, ptr: &ExtentPtr) -> Result<bytes::Bytes> {
+        self.blobs
+            .lock()
+            .get(&ptr.content_id.0)
+            .map(|(_, b)| b.clone())
+            .ok_or(Error::NotFound)
+    }
+
+    fn get_batch(&self, ptrs: &[ExtentPtr]) -> Result<Vec<bytes::Bytes>> {
+        ptrs.iter().map(|p| self.get(p)).collect()
+    }
+
+    fn release(&self, ptr: &ExtentPtr) -> Result<()> {
+        let mut g = self.blobs.lock();
+        if let Some((rc, _)) = g.get_mut(&ptr.content_id.0) {
+            if *rc <= 1 {
+                g.remove(&ptr.content_id.0);
+            } else {
+                *rc -= 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn compact(&self) -> Result<CompactReport> {
+        Ok(CompactReport::default())
+    }
+}
+
+fn legacy_sqs_queues_schema(id: TableId) -> TableSchema {
+    EnsurePlatformTableSpec {
+        name: SQS_QUEUES_TABLE.to_owned(),
+        service: PlatformService::Sqs,
+        key_schema: KeySchema {
+            partition_key: KeyAttribute {
+                name: "pk".to_owned(),
+                kind: AttributeType::String,
+            },
+            sort_key: None,
+        },
+        lsis: Vec::new(),
+        gsis: vec![
+            GlobalSecondaryIndex {
+                name: "by_arn".to_owned(),
+                key_schema: KeySchema {
+                    partition_key: KeyAttribute {
+                        name: "queue_arn".to_owned(),
+                        kind: AttributeType::String,
+                    },
+                    sort_key: None,
+                },
+                projection: Projection::All,
+            },
+            GlobalSecondaryIndex {
+                name: "by_dlq_target".to_owned(),
+                key_schema: KeySchema {
+                    partition_key: KeyAttribute {
+                        name: "dlq_target_arn".to_owned(),
+                        kind: AttributeType::String,
+                    },
+                    sort_key: Some(KeyAttribute {
+                        name: "pk".to_owned(),
+                        kind: AttributeType::String,
+                    }),
+                },
+                projection: Projection::All,
+            },
+        ],
+        ttl: None,
+    }
+    .to_table_schema(id, 1_700_000_000_000)
+    .unwrap()
+}
+
+fn legacy_sqs_move_tasks_schema(id: TableId) -> TableSchema {
+    EnsurePlatformTableSpec {
+        name: SQS_MOVE_TASKS_TABLE.to_owned(),
+        service: PlatformService::Sqs,
+        key_schema: KeySchema {
+            partition_key: KeyAttribute {
+                name: "source_arn".to_owned(),
+                kind: AttributeType::String,
+            },
+            sort_key: Some(KeyAttribute {
+                name: "task_id".to_owned(),
+                kind: AttributeType::String,
+            }),
+        },
+        lsis: Vec::new(),
+        gsis: vec![GlobalSecondaryIndex {
+            name: "by_handle".to_owned(),
+            key_schema: KeySchema {
+                partition_key: KeyAttribute {
+                    name: "task_handle".to_owned(),
+                    kind: AttributeType::String,
+                },
+                sort_key: None,
+            },
+            projection: Projection::All,
+        }],
+        ttl: None,
+    }
+    .to_table_schema(id, 1_700_000_000_001)
+    .unwrap()
+}
+
+fn open_disk_engine(dir: &tempfile::TempDir, slab: Arc<TrackingSlab>) -> TableEngine {
+    let img = dir.path().join("mig-test.img");
+    let store = if img.exists() {
+        Arc::new(Store::new(Group::open(&[img]).unwrap(), Limits::default()).unwrap())
+    } else {
+        Arc::new(
+            Store::new(
+                Group::create_image(img, 32 << 20).unwrap(),
+                Limits::default(),
+            )
+            .unwrap(),
+        )
+    };
+    TableEngine::new(store, slab)
+}
+
+fn seed_legacy_sqs_tables(engine: &TableEngine) -> (TableId, TableId) {
+    let queues_id = TableId(10);
+    let move_id = TableId(11);
+    engine
+        .create_table(&legacy_sqs_queues_schema(queues_id))
+        .unwrap();
+    engine
+        .create_table(&legacy_sqs_move_tasks_schema(move_id))
+        .unwrap();
+
+    let big_policy = format!("{{\"Statement\":\"{}\"}}", "x".repeat(6144));
+    let dlq_arn = "arn:aws:sqs:us-east-1:root:orders-dlq";
+    let q1: Item = BTreeMap::from([
+        ("pk".into(), AttributeValue::S("root/orders".into())),
+        ("namespace".into(), AttributeValue::S("root".into())),
+        ("queue_name".into(), AttributeValue::S("orders".into())),
+        (
+            "queue_arn".into(),
+            AttributeValue::S("arn:aws:sqs:us-east-1:root:orders".into()),
+        ),
+        (
+            "queue_url".into(),
+            AttributeValue::S("http://sqs.local/000000000000/orders".into()),
+        ),
+        ("dlq_target_arn".into(), AttributeValue::S(dlq_arn.into())),
+        ("policy".into(), AttributeValue::S(big_policy)),
+    ]);
+    // Legacy row with only `pk` (verifies defensive split of `namespace`/`queue_name`).
+    let q2: Item = BTreeMap::from([
+        ("pk".into(), AttributeValue::S("tenant-a/alerts".into())),
+        (
+            "queue_arn".into(),
+            AttributeValue::S("arn:aws:sqs:us-east-1:tenant-a:alerts".into()),
+        ),
+        (
+            "queue_url".into(),
+            AttributeValue::S("http://sqs.local/tenant-a/alerts".into()),
+        ),
+    ]);
+    for item in [q1, q2] {
+        engine
+            .put_item(&PutItemReq {
+                table_id: queues_id,
+                item,
+                condition: None,
+                return_values: ReturnValues::None,
+            })
+            .unwrap();
+    }
+
+    let m1: Item = BTreeMap::from([
+        ("source_arn".into(), AttributeValue::S(dlq_arn.into())),
+        ("task_id".into(), AttributeValue::S("task-1".into())),
+        ("task_handle".into(), AttributeValue::S("handle-1".into())),
+        ("status".into(), AttributeValue::S("RUNNING".into())),
+    ]);
+    // Pre-PR #460 move task without `task_handle` attribute.
+    let m2: Item = BTreeMap::from([
+        ("source_arn".into(), AttributeValue::S(dlq_arn.into())),
+        ("task_id".into(), AttributeValue::S("task-legacy".into())),
+        ("status".into(), AttributeValue::S("COMPLETED".into())),
+    ]);
+    for item in [m1, m2] {
+        engine
+            .put_item(&PutItemReq {
+                table_id: move_id,
+                item,
+                condition: None,
+                return_values: ReturnValues::None,
+            })
+            .unwrap();
+    }
+    (queues_id, move_id)
+}
+
+fn assert_migrated_state(
+    engine: &TableEngine,
+    queues_id: TableId,
+    move_id: TableId,
+    slab: &TrackingSlab,
+) {
+    let dlq_arn = "arn:aws:sqs:us-east-1:root:orders-dlq";
+    // Composite key reads on `_gamja.sqs.queues`.
+    let got_q1 = engine
+        .get_item(&GetItemReq {
+            table_id: queues_id,
+            key: TableKey {
+                pk: KeyScalar::String("root".into()),
+                sk: Some(KeyScalar::String("orders".into())),
+            },
+            consistent_read: true,
+            projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
+        })
+        .unwrap()
+        .item
+        .expect("migrated root/orders queue");
+    assert_eq!(
+        got_q1.get("queue_arn"),
+        Some(&AttributeValue::S(
+            "arn:aws:sqs:us-east-1:root:orders".into()
+        ))
+    );
+    let got_q2 = engine
+        .get_item(&GetItemReq {
+            table_id: queues_id,
+            key: TableKey {
+                pk: KeyScalar::String("tenant-a".into()),
+                sk: Some(KeyScalar::String("alerts".into())),
+            },
+            consistent_read: true,
+            projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
+        })
+        .unwrap()
+        .item
+        .expect("migrated tenant-a/alerts queue");
+    assert_eq!(
+        got_q2.get("namespace"),
+        Some(&AttributeValue::S("tenant-a".into()))
+    );
+    assert_eq!(
+        got_q2.get("queue_name"),
+        Some(&AttributeValue::S("alerts".into()))
+    );
+
+    // Synchronous GSI reads on `_gamja.sqs.queues`.
+    let by_arn = engine
+        .query(&QueryReq {
+            table_id: queues_id,
+            index_name: Some("by_arn".into()),
+            key_condition: KeyCondition {
+                expression: "queue_arn = :a".into(),
+                expr_attr_names: BTreeMap::new(),
+                expr_attr_values: BTreeMap::from([(
+                    ":a".into(),
+                    AttributeValue::S("arn:aws:sqs:us-east-1:tenant-a:alerts".into()),
+                )]),
+            },
+            filter: None,
+            projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
+            consistent_read: false,
+            scan_index_forward: true,
+            limit: 10,
+            exclusive_start_key: None,
+        })
+        .unwrap();
+    assert_eq!(by_arn.items.len(), 1);
+
+    let by_dlq = engine
+        .query(&QueryReq {
+            table_id: queues_id,
+            index_name: Some("by_dlq_target".into()),
+            key_condition: KeyCondition {
+                expression: "dlq_target_arn = :d".into(),
+                expr_attr_names: BTreeMap::new(),
+                expr_attr_values: BTreeMap::from([(
+                    ":d".into(),
+                    AttributeValue::S(dlq_arn.into()),
+                )]),
+            },
+            filter: None,
+            projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
+            consistent_read: false,
+            scan_index_forward: true,
+            limit: 10,
+            exclusive_start_key: None,
+        })
+        .unwrap();
+    assert_eq!(by_dlq.items.len(), 1);
+
+    // Composite key & GSI reads on `_gamja.sqs.move_tasks`.
+    let got_m1 = engine
+        .get_item(&GetItemReq {
+            table_id: move_id,
+            key: TableKey {
+                pk: KeyScalar::String(dlq_arn.into()),
+                sk: Some(KeyScalar::String("handle-1".into())),
+            },
+            consistent_read: true,
+            projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
+        })
+        .unwrap()
+        .item
+        .expect("migrated move task with handle");
+    assert_eq!(
+        got_m1.get("task_id"),
+        Some(&AttributeValue::S("task-1".into()))
+    );
+
+    let got_m2 = engine
+        .get_item(&GetItemReq {
+            table_id: move_id,
+            key: TableKey {
+                pk: KeyScalar::String(dlq_arn.into()),
+                sk: Some(KeyScalar::String("task-legacy".into())),
+            },
+            consistent_read: true,
+            projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
+        })
+        .unwrap()
+        .item
+        .expect("migrated legacy move task without handle");
+    assert_eq!(
+        got_m2.get("task_handle"),
+        Some(&AttributeValue::S("task-legacy".into()))
+    );
+
+    let by_handle = engine
+        .query(&QueryReq {
+            table_id: move_id,
+            index_name: Some("by_handle".into()),
+            key_condition: KeyCondition {
+                expression: "task_handle = :h".into(),
+                expr_attr_names: BTreeMap::new(),
+                expr_attr_values: BTreeMap::from([(
+                    ":h".into(),
+                    AttributeValue::S("handle-1".into()),
+                )]),
+            },
+            filter: None,
+            projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
+            consistent_read: false,
+            scan_index_forward: true,
+            limit: 10,
+            exclusive_start_key: None,
+        })
+        .unwrap();
+    assert_eq!(by_handle.items.len(), 1);
+
+    // Exact zero residual keys under `/mig/` and `meta/platform_migration`.
+    let snap = engine.store.snapshot().unwrap();
+    for tid in [queues_id, move_id] {
+        let mut mig_keys = 0usize;
+        store_io::scan_snapshot_prefix(
+            &snap,
+            &keys::mig_prefix(tid).unwrap(),
+            None,
+            true,
+            |_, _| {
+                mig_keys += 1;
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert_eq!(mig_keys, 0, "expected zero residual /mig/ keys for {tid:?}");
+        let meta_k = keys::meta_key(tid, MIGRATION_META_SUFFIX).unwrap();
+        assert!(
+            snap.get(&meta_k).unwrap().is_none(),
+            "expected zero residual meta/platform_migration key for {tid:?}"
+        );
+    }
+    // Only the 1 live >4KiB policy queue row should remain pinned in SlabPort.
+    assert_eq!(slab.live_blob_count(), 1);
+    assert_eq!(slab.total_refcount(), 1);
+}
+
+#[test]
+fn migration_state_codec_contract() {
+    for kind in [
+        MigrationKind::SqsQueuesV1ToV2,
+        MigrationKind::SqsMoveTasksV1ToV2,
+    ] {
+        for phase in [
+            MigrationPhase::Staging,
+            MigrationPhase::Switching,
+            MigrationPhase::Applying,
+            MigrationPhase::Cleanup,
+        ] {
+            let sample = MigrationState { kind, phase };
+            assert_sealed_codec_contract(
+                &sample,
+                Magic::TablePlatformMigration,
+                |s| s.encode_bytes(),
+                MigrationState::decode_bytes,
+            );
+        }
+    }
+    assert_rejects_legacy_json(MigrationState::decode_bytes);
+}
+
+#[test]
+fn sqs_tables_migration_preserves_rows_gsis_and_leaves_zero_residuals() {
+    let dir = tempfile::tempdir().unwrap();
+    let slab = Arc::new(TrackingSlab::default());
+    let engine = open_disk_engine(&dir, Arc::clone(&slab));
+    let (queues_id, move_id) = seed_legacy_sqs_tables(&engine);
+
+    let reply = engine
+        .ensure_platform_tables(&platform_table_specs())
+        .unwrap();
+    assert_eq!(reply.tables.len(), 2);
+    assert_eq!(reply.tables[0].table_id, queues_id);
+    assert_eq!(reply.tables[1].table_id, move_id);
+    assert!(!reply.tables[0].created);
+    assert!(!reply.tables[1].created);
+
+    assert_migrated_state(&engine, queues_id, move_id, &slab);
+
+    // Idempotent re-run.
+    let reply2 = engine
+        .ensure_platform_tables(&platform_table_specs())
+        .unwrap();
+    assert_eq!(reply2, reply);
+
+    // Unrelated schema conflict still fails closed with Error::Conflict.
+    let bad_req = EnsurePlatformTablesRequest {
+        tables: vec![EnsurePlatformTableSpec {
+            name: SQS_QUEUES_TABLE.to_owned(),
+            service: PlatformService::Sqs,
+            key_schema: KeySchema {
+                partition_key: KeyAttribute {
+                    name: "bogus_pk".to_owned(),
+                    kind: AttributeType::String,
+                },
+                sort_key: None,
+            },
+            lsis: Vec::new(),
+            gsis: Vec::new(),
+            ttl: None,
+        }],
+    };
+    assert!(matches!(
+        engine.ensure_platform_tables(&bad_req),
+        Err(Error::Conflict(_))
+    ));
+}
+
+#[test]
+fn sqs_tables_migration_recovers_from_crash_at_every_phase() {
+    for stop_after in [
+        MigrationPhase::Staging,
+        MigrationPhase::Switching,
+        MigrationPhase::Applying,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let slab = Arc::new(TrackingSlab::default());
+        let (queues_id, move_id) = {
+            let engine = open_disk_engine(&dir, Arc::clone(&slab));
+            let (q_id, m_id) = seed_legacy_sqs_tables(&engine);
+            let req = platform_table_specs();
+            for spec in &req.tables {
+                let name = TableName::parse(&spec.name).unwrap();
+                let existing = engine.get_table_schema_by_name(&name).unwrap();
+                engine
+                    .ensure_platform_table_migrated_until(&existing, spec, Some(stop_after))
+                    .unwrap();
+            }
+            (q_id, m_id)
+        };
+
+        // Simulate process restart by reopening the disk image from scratch.
+        let reopened = open_disk_engine(&dir, Arc::clone(&slab));
+        let reply = reopened
+            .ensure_platform_tables(&platform_table_specs())
+            .unwrap();
+        assert_eq!(reply.tables[0].table_id, queues_id);
+        assert_eq!(reply.tables[1].table_id, move_id);
+        assert_migrated_state(&reopened, queues_id, move_id, &slab);
+
+        // Second ensure after recovery is idempotent.
+        let reply2 = reopened
+            .ensure_platform_tables(&platform_table_specs())
+            .unwrap();
+        assert_eq!(reply2, reply);
+    }
+}

@@ -7,6 +7,7 @@ use std::sync::Arc;
 pub enum WriteOpKind {
     CreateTable,
     DeleteTable,
+    MigrateTable,
     PutItem,
     UpdateItem,
     DeleteItem,
