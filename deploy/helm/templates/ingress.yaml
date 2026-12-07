@@ -33,6 +33,9 @@ spec:
         {{- if and .Values.sqs.enabled .Values.ingress.sqsHost (ne .Values.ingress.sqsHost .Values.ingress.consoleHost) }}
         - {{ .Values.ingress.sqsHost | quote }}
         {{- end }}
+        {{- if and .Values.idVault.enabled .Values.ingress.idVaultHost (ne .Values.ingress.idVaultHost .Values.ingress.consoleHost) }}
+        - {{ .Values.ingress.idVaultHost | quote }}
+        {{- end }}
   rules:
     {{- if .Values.console.enabled }}
     - host: {{ .Values.ingress.consoleHost | quote }}
@@ -107,5 +110,16 @@ spec:
               service:
                 name: {{ $fullname }}-gw-sqs
                 port: {name: sqs}
+    {{- end }}
+    {{- if and .Values.idVault.enabled .Values.ingress.idVaultHost (ne .Values.ingress.idVaultHost .Values.ingress.consoleHost) }}
+    - host: {{ .Values.ingress.idVaultHost | quote }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ $fullname }}-id-vault
+                port: {name: http}
     {{- end }}
 {{- end }}

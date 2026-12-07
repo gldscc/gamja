@@ -56,15 +56,6 @@ app.kubernetes.io/component: {{ $comp }}
 {{- else -}}{{- printf "%s-data" (include "gamja.fullname" .) -}}{{- end -}}
 {{- end -}}
 
-{{- define "gamja.useApprovalPvc" -}}
-{{- if and (eq .Values.storage.volumeMode "Block") (or .Values.storage.existingApprovalClaim .Values.storage.legacyApprovalPvc) -}}true{{- end -}}
-{{- end -}}
-
-{{- define "gamja.approvalClaim" -}}
-{{- if .Values.storage.existingApprovalClaim -}}{{- .Values.storage.existingApprovalClaim -}}
-{{- else -}}{{- printf "%s-approval" (include "gamja.fullname" .) -}}{{- end -}}
-{{- end -}}
-
 {{- define "gamja.primaryPath" -}}
 {{- if eq .Values.storage.volumeMode "Filesystem" -}}/var/lib/gamja/data/pool.img{{- else -}}/dev/gamja0{{- end -}}
 {{- end -}}
@@ -196,6 +187,38 @@ security_max_staleness_secs = {{ int64 .Values.auth.authz.securityMaxStalenessSe
 {{- end }}
 {{- end -}}
 
+{{- define "gamja.k8sEnrollEnv" -}}
+{{- if eq .Values.connection.mode "cluster" }}
+- name: GAMJA_K8S_SA_TOKEN_FILE
+  value: /var/run/secrets/gamja.io/serviceaccount/token
+{{- if .Values.connection.controllerCaPin }}
+- name: GAMJA_CA_SHA256_PIN
+  value: {{ .Values.connection.controllerCaPin | quote }}
+{{- end }}
+{{- end }}
+{{- end -}}
+
+{{- define "gamja.k8sEnrollVolumeMount" -}}
+{{- if eq .Values.connection.mode "cluster" }}
+- name: k8s-enroll-token
+  mountPath: /var/run/secrets/gamja.io/serviceaccount
+  readOnly: true
+{{- end }}
+{{- end -}}
+
+{{- define "gamja.k8sEnrollVolume" -}}
+{{- if eq .Values.connection.mode "cluster" }}
+- name: k8s-enroll-token
+  projected:
+    defaultMode: 288
+    sources:
+      - serviceAccountToken:
+          audience: {{ .Values.connection.k8sEnroll.audience | quote }}
+          expirationSeconds: {{ int .Values.connection.k8sEnroll.expirationSeconds }}
+          path: token
+{{- end }}
+{{- end -}}
+
 {{- define "gamja.authzVolume" -}}
 {{- if .Values.auth.authz.bootstrapConfigMap }}
 - name: authz-bootstrap
@@ -223,11 +246,6 @@ security_max_staleness_secs = {{ int64 .Values.auth.authz.securityMaxStalenessSe
 {{- if and (not (empty .Values.auth.authz.bootstrapFile)) (empty .Values.auth.authz.bootstrapConfigMap) }}{{ fail "auth.authz.bootstrapFile requires auth.authz.bootstrapConfigMap" }}{{ end -}}
 {{- $paths := dict "/dev/gamja0" true -}}
 {{- $claims := dict (include "gamja.claim" .) true -}}
-{{- if include "gamja.useApprovalPvc" . -}}
-  {{- $approvalClaim := include "gamja.approvalClaim" . -}}
-  {{- if hasKey $claims $approvalClaim }}{{ fail "storage.existingApprovalClaim must name a distinct Filesystem PVC" }}{{ end -}}
-  {{- $_ := set $claims $approvalClaim true -}}
-{{- end -}}
 {{- if gt (add (len .Values.storage.additionalDevices) (len .Values.storage.candidateDevices)) 31 }}{{ fail "total members and candidates cannot exceed 32 devices including the primary" }}{{ end -}}
 {{- range concat .Values.storage.additionalDevices .Values.storage.candidateDevices -}}
   {{- if or (hasKey $paths .devicePath) (hasKey $claims .claimName) }}{{ fail "additionalDevices and candidateDevices must use distinct PVC names and device paths, including the primary member" }}{{ end -}}

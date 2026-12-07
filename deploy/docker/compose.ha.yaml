@@ -278,6 +278,9 @@ services:
   gamja-gw-sqs:
     environment:
       <<: *ha-seeds
+  gamja-id:
+    environment:
+      <<: *ha-seeds
 
 volumes:
   controller-state-1:

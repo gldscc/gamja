@@ -18,6 +18,9 @@ spec:
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
     spec:
+      {{- if eq .Values.connection.mode "cluster" }}
+      serviceAccountName: {{ $fullname }}-autopilot
+      {{- end }}
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: {{ add (int .Values.autopilot.drainTimeoutSeconds) 15 }}
       securityContext:
@@ -62,14 +65,7 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
-            {{- if and (eq .Values.connection.mode "cluster") .Values.connection.joinTokenSecrets.autopilot }}
-            - name: GAMJA_JOIN_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.connection.joinTokenSecrets.autopilot | quote }}
-                  key: join-token
-                  optional: true
-            {{- end }}
+            {{- include "gamja.k8sEnrollEnv" . | nindent 12 }}
             {{- if and .Values.autopilot.aiApiKeySecret.name .Values.autopilot.aiApiKeySecret.key }}
             - name: GAMJA_AI_API_KEY
               valueFrom:
@@ -120,6 +116,7 @@ spec:
               mountPath: /run/gamja/pki
             - name: tmp
               mountPath: /tmp
+            {{- include "gamja.k8sEnrollVolumeMount" . | nindent 12 }}
       volumes:
         - name: config
           configMap:
@@ -131,4 +128,5 @@ spec:
           emptyDir: {sizeLimit: 16Mi}
         - name: tmp
           emptyDir: {sizeLimit: 16Mi}
+        {{- include "gamja.k8sEnrollVolume" . | nindent 8 }}
 {{- end }}

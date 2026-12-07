@@ -265,7 +265,9 @@ pub(super) async fn dispatch_controller_json(
     }
 
     let (peer, fingerprint) = extract_peer_identity(peer);
-    if state.config.enforces_role_rbac() && path != "/v1/ctrl/enroll" {
+    if state.config.enforces_role_rbac()
+        && !matches!(path.as_str(), "/v1/ctrl/enroll" | "/v1/ctrl/enroll-k8s")
+    {
         let Some(ref principal) = peer else {
             return reject_pre_body(
                 body,

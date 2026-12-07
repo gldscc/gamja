@@ -569,3 +569,222 @@ fn b8_enroll_retry_with_same_pubkey_is_idempotent_while_different_pubkey_fails_4
 
     restarted.shutdown()
 }
+
+#[test]
+fn k8s_sa_jwt_zero_touch_bootstrap_e2e_over_live_controller_tls() -> Result<()> {
+    use gamja_controller::enroll_k8s::{DEFAULT_K8S_ENROLL_AUDIENCE, K8sEnrollConfig};
+    use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
+    use pki::{generate_keypair_and_pop, now_secs};
+
+    fn b64url(bytes: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+            let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[(n & 0x3f) as usize] as char);
+            }
+        }
+        out
+    }
+
+    let dir = tempfile::tempdir()?;
+    let (cfg, init) = build_single_node_cluster(dir.path(), "k8s-e2e-cluster")?;
+    let seeds = vec![cfg.advertise_addr.clone()];
+
+    // Configure real K8s OIDC JWKS in the controller state_dir before starting `start_controller_tls`.
+    let issuer_kp = generate_keypair_and_pop(|pk| pk.to_vec())?;
+    let jwks = serde_json::json!({
+        "keys": [{
+            "kty": "EC",
+            "crv": "P-256",
+            "kid": "k8s-e2e-1",
+            "x": b64url(&issuer_kp.pubkey_sec1[1..33]),
+            "y": b64url(&issuer_kp.pubkey_sec1[33..65]),
+        }]
+    })
+    .to_string();
+    let k8s_cfg = K8sEnrollConfig {
+        enabled: true,
+        namespace: "storage".into(),
+        fullname_prefix: "gamja".into(),
+        audience: DEFAULT_K8S_ENROLL_AUDIENCE.into(),
+        issuers: vec!["https://kubernetes.default.svc.cluster.local".into()],
+        jwks_json: Some(jwks),
+        jwks_file: None,
+        jwks_url: None,
+        allow_loopback_jwks: false,
+    };
+    fs::write(
+        cfg.state_dir.join("k8s-enroll.json"),
+        serde_json::to_vec(&k8s_cfg).unwrap(),
+    )?;
+
+    let node = ControllerNode::start(cfg)?;
+    let admin = mk_admin(seeds.clone(), &init)?;
+
+    let enc = EncodingKey::from_ec_der(&issuer_kp.key_pkcs8_der);
+    let sign_sa = |sub: &str, aud: &str, pod: &str| {
+        let mut hdr = Header::new(Algorithm::ES256);
+        hdr.kid = Some("k8s-e2e-1".into());
+        encode(
+            &hdr,
+            &serde_json::json!({
+                "iss": "https://kubernetes.default.svc.cluster.local",
+                "sub": sub,
+                "aud": [aud],
+                "exp": now_secs() + 600,
+                "kubernetes.io": {
+                    "namespace": "storage",
+                    "pod": { "name": pod }
+                }
+            }),
+            &enc,
+        )
+        .unwrap()
+    };
+
+    // 1. Negative checks over live pinned-CA TLS: wrong pin, wrong audience, unauthorized SA.
+    let valid_jwt = sign_sa(
+        "system:serviceaccount:storage:gamja-gw-s3",
+        DEFAULT_K8S_ENROLL_AUDIENCE,
+        "gamja-gw-s3-pod-0",
+    );
+    let mut bad_pin = init.ca_sha256_pin;
+    bad_pin[0] ^= 0xff;
+    assert!(matches!(
+        ControllerClient::enroll_with_k8s_sa(
+            &seeds,
+            bad_pin,
+            &valid_jwt,
+            "fallback",
+            vec!["localhost".into()],
+            vec!["127.0.0.1".into()],
+        ),
+        Err(Error::Unauthorized)
+    ));
+    let wrong_aud_jwt = sign_sa(
+        "system:serviceaccount:storage:gamja-gw-s3",
+        "wrong-aud",
+        "gamja-gw-s3-pod-0",
+    );
+    assert!(matches!(
+        ControllerClient::enroll_with_k8s_sa(
+            &seeds,
+            init.ca_sha256_pin,
+            &wrong_aud_jwt,
+            "fallback",
+            vec!["localhost".into()],
+            vec!["127.0.0.1".into()],
+        ),
+        Err(Error::Unauthorized)
+    ));
+    let evil_sa_jwt = sign_sa(
+        "system:serviceaccount:storage:evil-gw-s3",
+        DEFAULT_K8S_ENROLL_AUDIENCE,
+        "evil-pod-0",
+    );
+    assert!(matches!(
+        ControllerClient::enroll_with_k8s_sa(
+            &seeds,
+            init.ca_sha256_pin,
+            &evil_sa_jwt,
+            "fallback",
+            vec!["localhost".into()],
+            vec!["127.0.0.1".into()],
+        ),
+        Err(Error::Unauthorized)
+    ));
+
+    // 2. Full zero-touch K8s SA bootstrap without any prior client cert or join token.
+    let token_file = dir.path().join("sa-token");
+    fs::write(&token_file, &valid_jwt)?;
+    let pki_dir = dir.path().join("k8s-gw-s3-pki");
+    let reloads = Arc::new(AtomicUsize::new(0));
+    let rcb = reloads.clone();
+
+    let handle = bootstrap(
+        BootstrapConfig {
+            mode: BootstrapMode::ClusterK8s {
+                controller_seeds: seeds.clone(),
+                k8s_sa_token_file: token_file.clone(),
+                ca_sha256_pin: init.ca_sha256_pin,
+                pki_dir: pki_dir.clone(),
+                node_id: "fallback-node".into(),
+                dns_names: vec!["localhost".into()],
+                ip_addrs: vec!["127.0.0.1".into()],
+                renew_before_secs: 60,
+                discover_wait_ms: 400,
+                background_poll_interval: Duration::from_millis(200),
+            },
+        },
+        Some(Arc::new(move |_, _, _| {
+            rcb.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        })),
+    )?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(pki_dir.join("tls.key"))?.permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    let pki_mat = handle.pki().expect("enrolled PKI loaded");
+    let principal = peer_principal(&pki_mat.cert_pem)?;
+    assert_eq!(principal.role, PeerRole::GatewayS3);
+    assert_eq!(principal.node_id, "gamja-gw-s3-pod-0");
+
+    // 3. Authenticate subsequent mTLS RPCs (discovery + live cert renewal) using the issued cert.
+    handle.sync_discovery_now()?;
+    let renewed = handle.renew_now()?;
+    assert_ne!(renewed.cert_pem, pki_mat.cert_pem);
+    assert_eq!(reloads.load(Ordering::Relaxed), 1);
+    let renewed_principal = peer_principal(&renewed.cert_pem)?;
+    assert_eq!(renewed_principal.role, PeerRole::GatewayS3);
+    assert_eq!(renewed_principal.node_id, "gamja-gw-s3-pod-0");
+
+    // 4. Verify controller BLAKE3 audit chain records `cert_enroll_k8s`.
+    let audit = audit_verified(&admin)?;
+    assert!(
+        audit
+            .entries
+            .iter()
+            .any(|e| e.action == "cert_enroll_k8s" && e.actor == "gamja-gw-s3-pod-0")
+    );
+
+    // 5. Restart reloads persisted PKI without needing to re-enroll.
+    handle.shutdown();
+    fs::remove_file(&token_file)?;
+    let restarted_handle = bootstrap(
+        BootstrapConfig {
+            mode: BootstrapMode::ClusterK8s {
+                controller_seeds: seeds,
+                k8s_sa_token_file: token_file,
+                ca_sha256_pin: init.ca_sha256_pin,
+                pki_dir,
+                node_id: "fallback-node".into(),
+                dns_names: vec!["localhost".into()],
+                ip_addrs: vec!["127.0.0.1".into()],
+                renew_before_secs: 60,
+                discover_wait_ms: 400,
+                background_poll_interval: Duration::from_millis(200),
+            },
+        },
+        None,
+    )?;
+    restarted_handle.sync_discovery_now()?;
+    restarted_handle.shutdown();
+    node.shutdown()
+}

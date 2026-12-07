@@ -1,7 +1,7 @@
 //! Zero-Touch Kubernetes Projected ServiceAccount JWT Auto-Enrollment (`POST /v1/ctrl/enroll-k8s`).
 //!
 //! Verifies:
-//! 1. K8s Projected SA JWT (`aud = "gamja-ctrl-enroll"` or configured audience, valid issuer,
+//! 1. K8s Projected SA JWT (`aud = "gamja-enroll"` or configured audience, valid issuer,
 //!    and `sub = "system:serviceaccount:<ns>:<fullname>-<component>"` allowlist).
 //! 2. ECDSA P-256 Proof-of-Possession (`pubkey_sec1` + `pop_signature` over `enroll_k8s_pop_message`).
 //! 3. Signs leaf cert with SPIFFE SAN `spiffe://gamja.local/role/<role>/id/<node_id>` and commits
@@ -27,7 +27,7 @@ use transport::{
     http_client::{HttpClient, HttpClientConfig, HttpRequest, Method, TlsMode},
 };
 
-pub const DEFAULT_K8S_ENROLL_AUDIENCE: &str = "gamja-ctrl-enroll";
+pub const DEFAULT_K8S_ENROLL_AUDIENCE: &str = "gamja-enroll";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct K8sEnrollConfig {

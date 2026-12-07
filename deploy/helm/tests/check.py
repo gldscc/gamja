@@ -143,6 +143,46 @@ def check_controller_chart(bin_dir: Path) -> int:
             p.write_text(content)
             run([str(bin_dir / "gamja-controller"), "check-config", str(p)])
 
+    # 2b. K8s Projected SA JWT auto-enrollment (`k8sEnroll.enabled=true`)
+    k8s_cm_docs = render(
+        {
+            **base_values,
+            "k8sEnroll": {
+                "enabled": True,
+                "namespace": "storage",
+                "fullnamePrefix": "test-gamja",
+                "audience": "gamja-enroll",
+                "jwksConfigMap": "k8s-oidc-jwks",
+            },
+        },
+        chart=CTRL_CHART,
+        namespace="gamja-control",
+    )
+    k8s_sts = one(k8s_cm_docs, "StatefulSet")["spec"]["template"]["spec"]
+    k8s_env = {e["name"]: e["value"] for e in k8s_sts["containers"][0]["env"]}
+    assert k8s_env["GAMJA_K8S_ENROLL_ENABLED"] == "true"
+    assert k8s_env["GAMJA_K8S_ENROLL_NAMESPACE"] == "storage"
+    assert k8s_env["GAMJA_K8S_ENROLL_FULLNAME"] == "test-gamja"
+    assert k8s_env["GAMJA_K8S_ENROLL_AUDIENCE"] == "gamja-enroll"
+    assert k8s_env["GAMJA_K8S_ENROLL_JWKS_FILE"] == "/etc/gamja-controller/k8s-enroll/jwks.json"
+    assert any(v["name"] == "k8s-enroll-jwks" for v in k8s_sts["volumes"])
+
+    k8s_url_docs = render(
+        {
+            **base_values,
+            "k8sEnroll": {
+                "enabled": True,
+                "jwksUrl": "https://kubernetes.default.svc.cluster.local/openid/v1/jwks",
+                "jwksEgressCIDRs": ["10.96.0.1/32"],
+            },
+        },
+        chart=CTRL_CHART,
+        namespace="gamja-control",
+    )
+    k8s_np = one(k8s_url_docs, "NetworkPolicy")["spec"]
+    egress_ports = {p["port"] for rule in k8s_np["egress"] for p in rule.get("ports", [])}
+    assert {53, 443}.issubset(egress_ports)
+
     # 3. Controller rejection matrix
     ctrl_invalid = [
         {**base_values, "replicas": 2},
@@ -153,6 +193,8 @@ def check_controller_chart(bin_dir: Path) -> int:
         {**base_values, "groupId": "00000000000000000000000000000000"},
         {**base_values, "ports": {"rpc": 9090, "metrics": 9090}},
         {**base_values, "consensus": {"heartbeatIntervalMs": 2000, "electionTimeoutMinMs": 1200, "electionTimeoutMaxMs": 2400}},
+        {**base_values, "k8sEnroll": {"enabled": True}},  # missing jwksUrl or jwksConfigMap
+        {**base_values, "k8sEnroll": {"enabled": True, "issuers": [], "jwksConfigMap": "jwks"}},
     ]
     for bad in ctrl_invalid:
         render(bad, chart=CTRL_CHART, namespace="gamja-control", ok=False)
@@ -237,9 +279,31 @@ def check_agent_pod_security(docs):
     assert {p["containerPort"] for p in c["ports"]} == {7000, 9090}
     for probe, path in [("startupProbe", "/readyz"), ("readinessProbe", "/readyz"), ("livenessProbe", "/livez")]:
         assert c[probe]["httpGet"] == {"path": path, "port": "metrics"}
-    assert not any(d["kind"] in {"Secret", "Role", "RoleBinding", "ClusterRole", "ServiceAccount", "HorizontalPodAutoscaler"} for d in docs)
+    assert not any(d["kind"] in {"Secret", "Role", "RoleBinding", "ClusterRole", "HorizontalPodAutoscaler"} for d in docs)
     assert not any("helm.sh/hook" in d.get("metadata", {}).get("annotations", {}) for d in docs)
+    for sa in all_of(docs, "ServiceAccount"):
+        assert sa.get("automountServiceAccountToken") is False, sa
     return tomllib.loads(config_map(docs)["agent.toml"])
+
+
+def assert_projected_k8s_sa_token(pod_spec, expected_sa: str, *, expected_pin: str | None = None):
+    assert pod_spec["automountServiceAccountToken"] is False
+    assert pod_spec.get("serviceAccountName") == expected_sa
+    vol = next(v for v in pod_spec["volumes"] if v["name"] == "k8s-enroll-token")
+    sa_tok = vol["projected"]["sources"][0]["serviceAccountToken"]
+    assert sa_tok == {"audience": "gamja-enroll", "expirationSeconds": 600, "path": "token"}
+    c = pod_spec["containers"][0]
+    mount = next(m for m in c["volumeMounts"] if m["name"] == "k8s-enroll-token")
+    assert mount == {
+        "name": "k8s-enroll-token",
+        "mountPath": "/var/run/secrets/gamja.io/serviceaccount",
+        "readOnly": True,
+    }
+    env = {e["name"]: e.get("value") for e in c.get("env", [])}
+    assert env.get("GAMJA_K8S_SA_TOKEN_FILE") == "/var/run/secrets/gamja.io/serviceaccount/token"
+    assert "GAMJA_JOIN_TOKEN" not in env
+    if expected_pin is not None:
+        assert env.get("GAMJA_CA_SHA256_PIN") == expected_pin
 
 
 def main():
@@ -252,6 +316,7 @@ def main():
     ctrl_rejections = check_controller_chart(bin_dir)
 
     # 1. Default MSA release: self-contained raw Block (single PVC) + Pod cgroup auto-sizing + agent/console/gw-s3
+    #    with zero-touch projected K8s SA enrollment (`audience: gamja-enroll`, `expirationSeconds: 600`).
     default = render()
     agent_cfg = check_agent_pod_security(default)
     assert "limits" not in agent_cfg, "default agent.limits: {} must omit [limits] for Pod cgroup auto-sizing"
@@ -261,24 +326,42 @@ def main():
     assert set(claims) == {"test-gamja-data"}
     assert claims["test-gamja-data"]["spec"]["volumeMode"] == "Block"
     assert claims["test-gamja-data"]["metadata"]["annotations"]["helm.sh/resource-policy"] == "keep"
-    # Verify stateless Deployments exist and run non-root 10001
+    sa_names = {sa["metadata"]["name"] for sa in all_of(default, "ServiceAccount")}
+    assert sa_names == {"test-gamja-agent", "test-gamja-console", "test-gamja-gw-s3"}
+    assert_projected_k8s_sa_token(
+        one(default, "StatefulSet", suffix="-agent")["spec"]["template"]["spec"],
+        "test-gamja-agent",
+    )
+    # Verify stateless Deployments exist, run non-root 10001, and mount projected SA enrollment token
     for comp in ("console", "gw-s3"):
         dep = one(default, "Deployment", suffix=f"-{comp}")["spec"]["template"]["spec"]
         assert dep["securityContext"]["runAsNonRoot"] is True
         assert dep["securityContext"]["runAsUser"] == 10001
-        assert dep["automountServiceAccountToken"] is False
+        assert_projected_k8s_sa_token(dep, f"test-gamja-{comp}")
     validate_all_msa_configs(bin_dir, default)
 
-    # 2. Explicit elastic memory override
-    explicit_limits = render({"agent": {"limits": {"memory_bytes": 20971520, "cache_bytes": 12582912}}})
+    # 2. Explicit elastic memory override + controllerCaPin propagation
+    test_pin = "cd" * 32
+    explicit_limits = render({
+        "connection": {"controllerCaPin": test_pin},
+        "agent": {"limits": {"memory_bytes": 20971520, "cache_bytes": 12582912}},
+    })
     assert check_agent_pod_security(explicit_limits)["limits"] == {
         "memory_bytes": 20971520, "cache_bytes": 12582912,
     }
+    assert_projected_k8s_sa_token(
+        one(explicit_limits, "StatefulSet", suffix="-agent")["spec"]["template"]["spec"],
+        "test-gamja-agent",
+        expected_pin=test_pin,
+    )
     validate_all_msa_configs(bin_dir, explicit_limits)
 
-    # 3. Direct single-node bypass mode (zero controller!)
+    # 3. Direct single-node bypass mode (zero controller, zero ServiceAccount / projected SA token!)
     direct = render({"connection": {"mode": "direct", "directTlsSecret": "gamja-direct-tls"}})
     direct_agent = check_agent_pod_security(direct)
+    assert not all_of(direct, "ServiceAccount")
+    direct_agent_spec = one(direct, "StatefulSet", suffix="-agent")["spec"]["template"]["spec"]
+    assert all(v["name"] != "k8s-enroll-token" for v in direct_agent_spec["volumes"])
     assert direct_agent["tls_dir"] == "/etc/gamja/tls"
     assert "cluster" not in direct_agent
     direct_s3 = tomllib.loads(config_map(direct)["gw-s3.toml"])
@@ -292,11 +375,10 @@ def main():
     assert len(sts_ha["volumeClaimTemplates"]) == 1  # single self-contained data VCT
     validate_all_msa_configs(bin_dir, ha_agents)
 
-    # 5. Additional + candidate raw devices + expectedPoolId
+    # 5. Additional + candidate raw devices + expectedPoolId (zero legacy approval PVC!)
     members = render({
         "storage": {
             "existingClaim": "primary-pvc",
-            "existingApprovalClaim": "approval-pvc",
             "expectedPoolId": "ab" * 16,
             "additionalDevices": [{"claimName": "member-1", "devicePath": "/dev/gamja1"}],
             "candidateDevices": [{"claimName": "spare-1", "devicePath": "/dev/gamja-spare"}],
@@ -306,7 +388,7 @@ def main():
     assert mem_cfg["devices"] == ["/dev/gamja0", "/dev/gamja1"]
     assert mem_cfg["join_candidates"] == ["/dev/gamja-spare"]
     assert mem_cfg["expected_pool_id"] == "ab" * 16
-    assert mem_cfg["approval_directory"] == "/var/lib/gamja/approval"
+    assert "approval_directory" not in mem_cfg
     assert not all_of(members, "PersistentVolumeClaim")
     validate_all_msa_configs(bin_dir, members)
 
@@ -336,6 +418,7 @@ def main():
         "webdav": {"enabled": True},
         "table": {"enabled": True},
         "sqs": {"enabled": True},
+        "idVault": {"enabled": True, "externalEgressCIDRs": ["198.51.100.0/24"]},
         "ingress": {
             "enabled": True,
             "className": "nginx",
@@ -344,6 +427,7 @@ def main():
             "registryHost": "registry.example.com",
             "tableHost": "table.gamja.example.com",
             "sqsHost": "sqs.gamja.example.com",
+            "idVaultHost": "id.gamja.example.com",
             "tlsSecretName": "gamja-tls",
         },
         "networkPolicy": {
@@ -356,12 +440,13 @@ def main():
     })
     check_agent_pod_security(production)
     assert set(config_map(production)) == {
-        "agent.toml", "console.toml", "gw-s3.toml", "gw-nfs.toml", "gw-registry.toml", "gw-webdav.toml", "gw-table.toml", "gw-sqs.toml",
+        "agent.toml", "console.toml", "gw-s3.toml", "gw-nfs.toml", "gw-registry.toml", "gw-webdav.toml", "gw-table.toml", "gw-sqs.toml", "id-vault.toml",
     }
-    for comp in ("console", "gw-s3", "gw-nfs", "gw-registry", "gw-webdav", "gw-table", "gw-sqs"):
-        one(production, "Deployment", suffix=f"-{comp}")
+    for comp in ("console", "gw-s3", "gw-nfs", "gw-registry", "gw-webdav", "gw-table", "gw-sqs", "id-vault"):
+        dep = one(production, "Deployment", suffix=f"-{comp}")["spec"]["template"]["spec"]
+        assert_projected_k8s_sa_token(dep, f"test-gamja-{comp}")
         one(production, "Service", suffix=f"-{comp}")
-    # Verify Ingress exposes ONLY HTTP gateways/console — NEVER agent:7000, controller:7443, or nfs:2049
+    # Verify Ingress exposes ONLY HTTP gateways/console/id-vault — NEVER agent:7000, controller:7443, or nfs:2049
     ing = one(production, "Ingress")["spec"]
     backend_services = {
         path["backend"]["service"]["name"]
@@ -369,7 +454,7 @@ def main():
         for path in rule["http"]["paths"]
     }
     assert backend_services == {
-        "test-gamja-console", "test-gamja-gw-s3", "test-gamja-gw-registry", "test-gamja-gw-webdav", "test-gamja-gw-table", "test-gamja-gw-sqs",
+        "test-gamja-console", "test-gamja-gw-s3", "test-gamja-gw-registry", "test-gamja-gw-webdav", "test-gamja-gw-table", "test-gamja-gw-sqs", "test-gamja-id-vault",
     }
     # Verify 2-Zone NetworkPolicy: agent-internal NEVER allows ingress-system!
     agent_np = one(production, "NetworkPolicy", suffix="-agent-internal")["spec"]
@@ -379,7 +464,11 @@ def main():
     ), "Zone 2 agent NetworkPolicy must NEVER allow external HTTP ingress"
     assert agent_np["ingress"][0]["ports"] == [{"port": 7000, "protocol": "TCP"}]
     public_np = one(production, "NetworkPolicy", suffix="-public-http")["spec"]
-    assert {p["port"] for p in public_np["ingress"][0]["ports"]} == {8080, 9000, 5000, 8081, 8000, 8085}
+    assert "id-vault" in public_np["podSelector"]["matchExpressions"][0]["values"]
+    assert {p["port"] for p in public_np["ingress"][0]["ports"]} == {8080, 9000, 5000, 8081, 8000, 8085, 8084}
+    id_np = one(production, "NetworkPolicy", suffix="-id-vault")["spec"]
+    id_egress_ports = {p["port"] for rule in id_np["egress"] for p in rule.get("ports", [])}
+    assert {53, 443, 587, 465}.issubset(id_egress_ports)
     nfs_np = one(production, "NetworkPolicy", suffix="-gw-nfs")["spec"]
     assert nfs_np["ingress"][0]["ports"] == [{"port": 2049, "protocol": "TCP"}]
     validate_all_msa_configs(bin_dir, production)
@@ -407,21 +496,6 @@ def main():
     assert job_blk["command"] == ["/usr/local/bin/gamja"]
     assert job_blk["args"] == [
         "storage", "format-device", "/dev/gamja0",
-        "--destroy-existing-data", "--require-blank-device",
-    ]
-
-    legacy_block = render({
-        "daemon": {"enabled": False},
-        "storage": {"legacyApprovalPvc": True},
-        "formatJob": {"enabled": True, "acknowledgeDataDestruction": True, "operationId": "init01leg"},
-    })
-    assert "test-gamja-approval" in {
-        doc["metadata"]["name"] for doc in all_of(legacy_block, "PersistentVolumeClaim")
-    }
-    legacy_job = one(legacy_block, "Job")["spec"]["template"]["spec"]["containers"][0]
-    assert legacy_job["args"] == [
-        "storage", "format-device", "/dev/gamja0",
-        "--approval-directory", "/var/lib/gamja/approval",
         "--destroy-existing-data", "--require-blank-device",
     ]
 
@@ -477,7 +551,10 @@ def main():
         {"daemon": {"enabled": False}, "formatJob": {"enabled": True, "acknowledgeDataDestruction": True, "operationId": "x3"}, "storage": {"expectedPoolId": "ab" * 16}},
         {"inspectionJob": {"enabled": True, "operationId": "check1"}},
         {"storage": {"expectedPoolId": "00" * 16}},
-        {"storage": {"existingClaim": "same", "existingApprovalClaim": "same"}},
+        {"storage": {"legacyApprovalPvc": True}},
+        {"storage": {"existingApprovalClaim": "approval-pvc"}},
+        {"connection": {"joinTokenSecrets": {"agent": "manual-secret"}}},
+        {"connection": {"controllerCaPin": "not-a-valid-64-hex-pin"}},
         {"storage": {"additionalDevices": [{"claimName": "other", "devicePath": "/dev/gamja0"}]}},
         {"storage": {"additionalDevices": [{"claimName": "dup", "devicePath": "/dev/a"}], "candidateDevices": [{"claimName": "dup", "devicePath": "/dev/b"}]}},
         {"extraEnv": [{"name": "GAMJA_OIDC_CLIENT_SECRET", "value": "never-plaintext"}]},

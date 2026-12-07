@@ -47,6 +47,8 @@ spec:
           protocol: TCP
     {{- end }}
   egress:
+    {{- $needsJwksEgress := and .Values.k8sEnroll.enabled (not (empty .Values.k8sEnroll.jwksUrl)) }}
+    {{- if or (gt (int .Values.replicas) 1) $needsJwksEgress }}
     {{- if gt (int .Values.replicas) 1 }}
     - to:
         - podSelector:
@@ -55,6 +57,7 @@ spec:
       ports:
         - port: {{ int .Values.ports.rpc }}
           protocol: TCP
+    {{- end }}
     - to:
         {{- if ne .Values.networkPolicy.dnsNamespaceSelector nil }}
         - namespaceSelector:
@@ -67,6 +70,18 @@ spec:
           protocol: UDP
         - port: 53
           protocol: TCP
+    {{- if $needsJwksEgress }}
+    - ports:
+        - port: 443
+          protocol: TCP
+      {{- with .Values.k8sEnroll.jwksEgressCIDRs }}
+      to:
+        {{- range . }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+      {{- end }}
+    {{- end }}
     {{- else }}
     []
     {{- end }}

@@ -20,6 +20,9 @@ spec:
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
     spec:
+      {{- if eq .Values.connection.mode "cluster" }}
+      serviceAccountName: {{ $fullname }}-console
+      {{- end }}
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: {{ add (int .Values.console.drainTimeoutSeconds) 15 }}
       securityContext:
@@ -64,14 +67,7 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
-            {{- if and (eq .Values.connection.mode "cluster") .Values.connection.joinTokenSecrets.console }}
-            - name: GAMJA_JOIN_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.connection.joinTokenSecrets.console | quote }}
-                  key: join-token
-                  optional: true
-            {{- end }}
+            {{- include "gamja.k8sEnrollEnv" . | nindent 12 }}
             {{- if .Values.autopilot.enabled }}
             - name: GAMJA_AUTOPILOT_URL
               value: {{ printf "http://%s-autopilot:%d" $fullname (int .Values.autopilot.port) | quote }}
@@ -136,6 +132,7 @@ spec:
               mountPath: /var/spool/gamja/console
             - name: tmp
               mountPath: /tmp
+            {{- include "gamja.k8sEnrollVolumeMount" . | nindent 12 }}
             {{- include "gamja.authzVolumeMount" . | nindent 12 }}
             {{- if eq .Values.connection.mode "direct" }}
             - name: direct-tls
@@ -155,6 +152,7 @@ spec:
           emptyDir: {sizeLimit: {{ .Values.console.uploadSpoolSizeLimit | quote }}}
         - name: tmp
           emptyDir: {sizeLimit: 16Mi}
+        {{- include "gamja.k8sEnrollVolume" . | nindent 8 }}
         {{- include "gamja.authzVolume" . | nindent 8 }}
         {{- if eq .Values.connection.mode "direct" }}
         - name: direct-tls

@@ -1,6 +1,7 @@
-//! Unified node bootstrap (`GAMJA_CONTROLLER` + `GAMJA_JOIN_TOKEN` Cluster Mode vs
-//! `GAMJA_AGENT` Direct Single-Node Mode), [`PinnedCaVerifier`] anti-MITM TLS verifier,
-//! atomic `0600` PKI persistence, background cert renewal, and dynamic [`AgentPool`] discovery.
+//! Unified node bootstrap (`GAMJA_CONTROLLER` + K8s Projected SA JWT / `GAMJA_JOIN_TOKEN`
+//! Cluster Mode vs `GAMJA_AGENT` Direct Single-Node Mode), [`PinnedCaVerifier`] anti-MITM TLS
+//! verifier, atomic `0600` PKI persistence, background cert renewal, and dynamic [`AgentPool`]
+//! discovery.
 
 mod config;
 mod pinned_tls;
@@ -38,6 +39,18 @@ use zeroize::Zeroizing;
 
 /// Default PKI directory for cluster-enrolled mTLS materials.
 pub const DEFAULT_PKI_DIR: &str = "/run/gamja/pki";
+
+/// Default path for the read-only projected Kubernetes ServiceAccount enrollment JWT.
+pub const DEFAULT_K8S_SA_TOKEN_FILE: &str = "/var/run/secrets/gamja.io/serviceaccount/token";
+
+/// Environment variable overriding the projected Kubernetes ServiceAccount enrollment JWT path.
+pub const ENV_K8S_SA_TOKEN_FILE: &str = "GAMJA_K8S_SA_TOKEN_FILE";
+
+/// Environment variable supplying the 64-hex controller Root CA SHA-256 pin for K8s enrollment.
+pub const ENV_CA_SHA256_PIN: &str = "GAMJA_CA_SHA256_PIN";
+
+/// Environment variable pointing to a PEM file containing the controller Root CA for K8s enrollment.
+pub const ENV_CA_CERT_FILE: &str = "GAMJA_CA_CERT_FILE";
 
 /// Optional callback invoked whenever background mTLS renewal writes fresh certificates,
 /// allowing servers (`gamja-agent`, `gamja-controller`) to call `ServerHandle::reload_tls`.

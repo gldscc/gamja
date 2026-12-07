@@ -2965,3 +2965,109 @@ fn wave7e_state_store_purge_detector_catches_violations_and_ignores_comments_and
     let hits = scan_wave7e_purged_state_symbols("crates/transport/src/lib.rs", sample);
     assert_eq!(hits.len(), 8, "unexpected Wave 7e hits: {hits:?}");
 }
+
+fn collect_deploy_files(
+    dir: &std::path::Path,
+    root: &std::path::Path,
+    out: &mut Vec<(String, std::path::PathBuf)>,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_deploy_files(&path, root, out);
+        } else if path.is_file() {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.push((rel, path));
+        }
+    }
+}
+
+#[test]
+fn wave7f_track2_k8s_enroll_and_deploy_guards() {
+    let root = workspace_root();
+
+    // 1. `/v1/ctrl/enroll-k8s` must be allowlisted alongside `/v1/ctrl/enroll` in framing.rs.
+    let framing_rel = "crates/transport/src/server/dispatch/framing.rs";
+    let framing_src = model::fs::read_text(&root.join(framing_rel), MAX_SOURCE_BYTES)
+        .unwrap_or_else(|e| panic!("failed to read {framing_rel}: {e}"));
+    let framing_prod = strip_rust_comments(&extract_production_lines(&framing_src));
+    let has_k8s_enroll_allow = framing_prod
+        .iter()
+        .any(|(_, line)| line.contains("\"/v1/ctrl/enroll-k8s\""));
+    assert!(
+        has_k8s_enroll_allow,
+        "{framing_rel} must allowlist `\"/v1/ctrl/enroll-k8s\"` for unauthenticated first-boot K8s enrollment"
+    );
+
+    // 2. Ban purged `legacyApprovalPvc`, `existingApprovalClaim`, and `joinTokenSecrets` across `deploy/`.
+    let mut deploy_files = Vec::new();
+    collect_deploy_files(&root.join("deploy"), &root, &mut deploy_files);
+    assert!(
+        deploy_files.len() > 20,
+        "expected >20 files under deploy/, found {}",
+        deploy_files.len()
+    );
+    let forbidden_deploy_tokens = [
+        "legacyApprovalPvc",
+        "existingApprovalClaim",
+        "joinTokenSecrets",
+    ];
+    let mut violations = Vec::new();
+    for (rel, path) in &deploy_files {
+        // `deploy/helm/tests/check.py` explicitly tests that schema validation rejects these keys.
+        if rel == "deploy/helm/tests/check.py" {
+            continue;
+        }
+        let Ok(content) = model::fs::read_text(path, MAX_SOURCE_BYTES) else {
+            continue;
+        };
+        for (idx, line) in content.lines().enumerate() {
+            for token in forbidden_deploy_tokens {
+                if line.contains(token) {
+                    violations.push(format!(
+                        "{rel}:{}: forbidden purged Wave 7f deploy symbol `{token}`",
+                        idx + 1
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "Wave 7f Track 2 deploy hard-cut violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+
+    // 3. Caddyfile routes `gamja-id:8084` before `@table_target`, narrows `@table_target`, and drops `@table_vec`.
+    let caddy_rel = "deploy/docker/proxy/Caddyfile";
+    let caddy = model::fs::read_text(&root.join(caddy_rel), MAX_SOURCE_BYTES)
+        .unwrap_or_else(|e| panic!("failed to read {caddy_rel}: {e}"));
+    assert!(
+        caddy.contains("gamja-id:8084"),
+        "{caddy_rel} must route to gamja-id:8084"
+    );
+    assert!(
+        !caddy.contains("header X-Amz-Target *")
+            && !caddy.contains("@table_vec")
+            && !caddy.contains("/v1/tables/*"),
+        "{caddy_rel} must not contain wildcard @table_target or purged @table_vec routes"
+    );
+    let id_pos = caddy
+        .find("@id_vault_target")
+        .expect("Caddyfile missing @id_vault_target");
+    let tbl_pos = caddy
+        .find("@table_target")
+        .expect("Caddyfile missing @table_target");
+    assert!(
+        id_pos < tbl_pos,
+        "{caddy_rel} must evaluate @id_vault_target before @table_target"
+    );
+}

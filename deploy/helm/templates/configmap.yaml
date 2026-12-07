@@ -13,9 +13,6 @@ data:
     rack = {{ .Values.agent.rack | quote }}
     {{- end }}
     devices = {{ include "gamja.devices" . }}
-    {{- if include "gamja.useApprovalPvc" . }}
-    approval_directory = "/var/lib/gamja/approval"
-    {{- end }}
     {{- if .Values.storage.expectedPoolId }}
     expected_pool_id = {{ .Values.storage.expectedPoolId | lower | quote }}
     {{- end }}

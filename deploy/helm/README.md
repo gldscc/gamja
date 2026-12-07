@@ -14,13 +14,15 @@ This chart deploys Gamja's **2-Zone / 4-Port MSA topology** on Kubernetes. State
 | `gamja-gw-registry` | Deployment (optional, `registry.enabled=true`) | `:5000` HTTP, `:9090` | **Zone 1** (Ingress proxy only) |
 | `gamja-gw-webdav` | Deployment (optional, `webdav.enabled=true`) | `:8081` HTTP, `:9090` | **Zone 1** (Ingress proxy only) |
 | `gamja-gw-table` | Deployment (optional, `table.enabled=true`) | `:8000` HTTP, `:9090` | **Zone 1** (Ingress proxy only) |
+| `gamja-gw-sqs` | Deployment (optional, `sqs.enabled=true`) | `:8085` HTTP, `:9090` | **Zone 1** (Ingress proxy only) |
+| `gamja-id` | Deployment (optional, `idVault.enabled=true`) | `:8084` HTTP, `:9090` | **Zone 1** (Ingress proxy + internal peers; opt-in `idVault.externalEgressCIDRs` on `443`/`587`/`465`) |
 | `csi` (`charts/csi`) | Optional subchart (`csi.enabled=true`) | Unix socket, `:9090` | Connects to `gamja-agent:7000` via SPIFFE mTLS + Linux kTLS |
 
-Install the control plane (`gamja-controller`, `:7443` mTLS) in a separate namespace using [`deploy/controller`](../controller/README.md). For a small single-node release without a controller, set `connection.mode: direct` and provide `connection.directTlsSecret`. Outbound LLM network egress (`443`/`11434`) and `GAMJA_AI_API_KEY` are isolated exclusively to `gamja-autopilot` when `autopilot.enabled=true`.
+Install the control plane (`gamja-controller`, `:7443` mTLS) in a separate namespace using [`deploy/controller`](../controller/README.md). In `connection.mode: cluster`, all Pods enroll automatically via `POST /v1/ctrl/enroll-k8s` using read-only projected `serviceAccountToken`s (`audience: gamja-enroll`, `expirationSeconds: 600`, mounted at `/var/run/secrets/gamja.io/serviceaccount/token` with `automountServiceAccountToken: false`) and optional `connection.controllerCaPin`. For a small single-node release without a controller, set `connection.mode: direct` and provide `connection.directTlsSecret`. Outbound LLM network egress (`443`/`11434`) and `GAMJA_AI_API_KEY` are isolated exclusively to `gamja-autopilot` when `autopilot.enabled=true`.
 
-## 2. Storage Retention, Approval PVC, and Elastic Memory Sizing
+## 2. Storage Retention and Elastic Memory Sizing
 
-- **Raw Block default**: When `storage.volumeMode: Block`, the chart provisions a single self-contained raw-block PVC (`ReadWriteOncePod`, `helm.sh/resource-policy: keep`) with embedded approval journal, overlay WAL, and slab shard regions (set `storage.legacyApprovalPvc: true` or `storage.existingApprovalClaim` only if you want the legacy sidecar Filesystem **approval PVC** mounted at `/var/lib/gamja/approval`). For regular filesystem PVCs, use [`profiles/filesystem.yaml`](profiles/filesystem.yaml).
+- **Raw Block default**: When `storage.volumeMode: Block`, the chart provisions a single self-contained raw-block PVC (`ReadWriteOncePod`, `helm.sh/resource-policy: keep`) with embedded approval journal, overlay WAL, and slab shard regions. For regular filesystem PVCs, use [`profiles/filesystem.yaml`](profiles/filesystem.yaml).
 - **Cgroup elastic memory sizing**: `agent.limits` defaults to `{}`, omitting `[limits]` from the rendered `agent.toml`. `gamja-agent` reads the Pod's cgroup `memory.max` and automatically sizes the Store budget (65% of effective limit, 20 MiB floor) and ~60% elastic S3-FIFO page cache.
 - **Explicit one-off initialization and inspection Jobs**: There are no auto-format hooks or initContainers. Set `daemon.enabled=false` and run `formatJob` (`gamja storage format-device` or `create-image`) or `inspectionJob` (`gamja storage inspect-devices /etc/gamja/agent.toml`) explicitly.
 

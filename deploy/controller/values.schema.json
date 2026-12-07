@@ -66,6 +66,39 @@
         "accessMode": { "enum": ["ReadWriteOnce", "ReadWriteOncePod"] }
       }
     },
+    "k8sEnroll": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "namespace": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 63,
+          "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+        },
+        "fullnamePrefix": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 63,
+          "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+        },
+        "audience": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "issuers": {
+          "type": "array",
+          "maxItems": 16,
+          "items": { "type": "string", "pattern": "^https://[^ ]+$" }
+        },
+        "jwksUrl": { "type": "string", "maxLength": 2048, "pattern": "^$|^https://[^ ]+$" },
+        "jwksConfigMap": { "type": "string", "maxLength": 253 },
+        "jwksKey": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "jwksEgressCIDRs": {
+          "type": "array",
+          "maxItems": 64,
+          "items": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
     "networkPolicy": {
       "type": "object",
       "additionalProperties": false,

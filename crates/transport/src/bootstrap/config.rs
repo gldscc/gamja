@@ -1,8 +1,11 @@
-use super::{DEFAULT_PKI_DIR, parse_direct_agent_endpoint, parse_https_origin};
-use crate::control::read_token;
-use contracts::controller::MAX_DISCOVER_WAIT_MS;
-use model::{Error, Result, env};
-use pki::DEFAULT_RENEW_BEFORE_SECS;
+use super::{
+    DEFAULT_K8S_SA_TOKEN_FILE, DEFAULT_PKI_DIR, ENV_CA_CERT_FILE, ENV_CA_SHA256_PIN,
+    ENV_K8S_SA_TOKEN_FILE, parse_direct_agent_endpoint, parse_https_origin,
+};
+use crate::control::{read_file, read_token};
+use contracts::{controller::MAX_DISCOVER_WAIT_MS, validation::MAX_PEM_BYTES};
+use model::{Error, Result, env, hex::decode_array_lower};
+use pki::{DEFAULT_RENEW_BEFORE_SECS, cert_pem_sha256_pin};
 use std::{
     net::IpAddr,
     path::{Path, PathBuf},
@@ -13,11 +16,28 @@ use zeroize::Zeroizing;
 /// Operating mode selected exclusively by `GAMJA_CONTROLLER` (Cluster) or `GAMJA_AGENT` (Direct).
 #[derive(Clone)]
 pub enum BootstrapMode {
-    /// Mode A (Cluster): auto-enroll with `GAMJA_JOIN_TOKEN` + pinned CA, renew certs in background,
-    /// and dynamically watch controller discovery to hot-update [`crate::AgentPool`].
+    /// Mode A (Cluster): auto-enroll with `GAMJA_JOIN_TOKEN` (bare-metal/Compose) or detected
+    /// Kubernetes Projected ServiceAccount JWT + pinned CA, renew certs in background, and
+    /// dynamically watch controller discovery to hot-update [`crate::AgentPool`].
     Cluster {
         controller_seeds: Vec<String>,
         join_token: Option<Zeroizing<String>>,
+        pki_dir: PathBuf,
+        node_id: String,
+        dns_names: Vec<String>,
+        ip_addrs: Vec<String>,
+        renew_before_secs: u64,
+        discover_wait_ms: u64,
+        background_poll_interval: Duration,
+    },
+    /// Mode A-K8s (Zero-Touch Kubernetes Cluster): auto-enroll over pinned-CA TLS via
+    /// `POST /v1/ctrl/enroll-k8s` using a projected ServiceAccount JWT file (`k8s_sa_token_file`)
+    /// and controller Root CA SHA-256 pin (`ca_sha256_pin`), then renew and discover identically
+    /// to [`Self::Cluster`].
+    ClusterK8s {
+        controller_seeds: Vec<String>,
+        k8s_sa_token_file: PathBuf,
+        ca_sha256_pin: [u8; 32],
         pki_dir: PathBuf,
         node_id: String,
         dns_names: Vec<String>,
@@ -46,6 +66,19 @@ impl std::fmt::Debug for BootstrapMode {
             } => f
                 .debug_struct("Cluster")
                 .field("controller_seeds", controller_seeds)
+                .field("pki_dir", pki_dir)
+                .field("node_id", node_id)
+                .finish_non_exhaustive(),
+            Self::ClusterK8s {
+                controller_seeds,
+                k8s_sa_token_file,
+                pki_dir,
+                node_id,
+                ..
+            } => f
+                .debug_struct("ClusterK8s")
+                .field("controller_seeds", controller_seeds)
+                .field("k8s_sa_token_file", k8s_sa_token_file)
                 .field("pki_dir", pki_dir)
                 .field("node_id", node_id)
                 .finish_non_exhaustive(),
@@ -144,6 +177,45 @@ fn cluster_mode_from_env(
             "invalid GAMJA_DISCOVER_WAIT_MS".into(),
         ));
     }
+    let explicit_k8s_token = get(ENV_K8S_SA_TOKEN_FILE)
+        .or_else(|| get(env::K8S_ENROLL_TOKEN_FILE))
+        .filter(|v| !v.trim().is_empty())
+        .map(|v| PathBuf::from(v.trim()));
+    if let Some(path) = &explicit_k8s_token {
+        if !path.is_absolute() {
+            return Err(Error::InvalidArgument(
+                "GAMJA_K8S_SA_TOKEN_FILE must be an absolute path".into(),
+            ));
+        }
+        if join_token.is_some() {
+            return Err(Error::InvalidArgument(
+                "GAMJA_JOIN_TOKEN and GAMJA_K8S_SA_TOKEN_FILE are mutually exclusive".into(),
+            ));
+        }
+    }
+    let ca_pin = resolve_ca_pin_with(&pki_dir, get)?;
+    if join_token.is_none()
+        && let Some(ca_sha256_pin) = ca_pin
+    {
+        let token_file = explicit_k8s_token.or_else(|| {
+            let default_path = Path::new(DEFAULT_K8S_SA_TOKEN_FILE);
+            default_path.is_file().then(|| default_path.to_path_buf())
+        });
+        if let Some(k8s_sa_token_file) = token_file {
+            return Ok(BootstrapMode::ClusterK8s {
+                controller_seeds,
+                k8s_sa_token_file,
+                ca_sha256_pin,
+                pki_dir,
+                node_id,
+                dns_names,
+                ip_addrs,
+                renew_before_secs,
+                discover_wait_ms,
+                background_poll_interval: Duration::from_secs(5),
+            });
+        }
+    }
     Ok(BootstrapMode::Cluster {
         controller_seeds,
         join_token,
@@ -155,6 +227,44 @@ fn cluster_mode_from_env(
         discover_wait_ms,
         background_poll_interval: Duration::from_secs(5),
     })
+}
+
+pub(super) fn parse_ca_sha256_pin_hex(raw: &str) -> Result<[u8; 32]> {
+    let pin = decode_array_lower::<32>(
+        raw.trim(),
+        "GAMJA_CA_SHA256_PIN must be 64 lowercase hex digits",
+    )?;
+    if pin == [0; 32] {
+        return Err(Error::InvalidArgument(
+            "GAMJA_CA_SHA256_PIN must be nonzero".into(),
+        ));
+    }
+    Ok(pin)
+}
+
+pub(super) fn resolve_ca_pin_with(
+    pki_dir: &Path,
+    get: &impl Fn(&str) -> Option<String>,
+) -> Result<Option<[u8; 32]>> {
+    if let Some(raw) = get(ENV_CA_SHA256_PIN).filter(|v| !v.trim().is_empty()) {
+        return Ok(Some(parse_ca_sha256_pin_hex(&raw)?));
+    }
+    if let Some(raw) = get(ENV_CA_CERT_FILE).filter(|v| !v.trim().is_empty()) {
+        let path = PathBuf::from(raw.trim());
+        if !path.is_absolute() {
+            return Err(Error::InvalidArgument(
+                "GAMJA_CA_CERT_FILE must be an absolute path".into(),
+            ));
+        }
+        let pem = read_file(&path, MAX_PEM_BYTES)?;
+        return Ok(Some(cert_pem_sha256_pin(&pem)?));
+    }
+    let persisted_ca = pki_dir.join("ca.crt");
+    if persisted_ca.is_file() {
+        let pem = read_file(&persisted_ca, MAX_PEM_BYTES)?;
+        return Ok(Some(cert_pem_sha256_pin(&pem)?));
+    }
+    Ok(None)
 }
 
 fn direct_agent_mode_from_env(

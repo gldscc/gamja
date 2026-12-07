@@ -17,6 +17,14 @@
 	}
 }
 
+(id_vault) {
+	reverse_proxy gamja-id:8084 {
+		header_up Host {http.request.hostport}
+		header_up X-Forwarded-Proto https
+		header_up X-Forwarded-Host {http.request.hostport}
+	}
+}
+
 https://{$GAMJA_PUBLIC_HOST:localhost}:8443 {
 	tls internal
 	# Literal ordering matters: signed S3 bucket names may overlap console/auth/dav/v2 paths.
@@ -62,21 +70,33 @@ https://{$GAMJA_PUBLIC_HOST:localhost}:8443 {
 				header_up X-Forwarded-Proto https
 			}
 		}
-		@table_target header X-Amz-Target *
+		@id_vault_target header_regexp id_target X-Amz-Target ^(TrentService\.|secretsmanager\.)
+		handle @id_vault_target {
+			import id_vault
+		}
+		@id_vault_signed header_regexp id_auth Authorization "Credential=[^ ,]+/(kms|secretsmanager|sts)/aws4_request[, ]"
+		handle @id_vault_signed {
+			import id_vault
+		}
+		@id_vault_sts {
+			method POST
+			path /sts
+		}
+		handle @id_vault_sts {
+			import id_vault
+		}
+		@id_vault_paths path /.well-known/* /oauth/* /v1/secret/* /v1/auth/* /v1/pki/* /v1/ssh/*
+		handle @id_vault_paths {
+			import id_vault
+		}
+		@table_target header_regexp table_target X-Amz-Target ^(DynamoDB_|GamjaVector_)
 		handle @table_target {
 			reverse_proxy gamja-gw-table:8000 {
 				header_up Host {http.request.hostport}
 				header_up X-Forwarded-Proto https
 			}
 		}
-		@table_vec path /v1/tables/*
-		handle @table_vec {
-			reverse_proxy gamja-gw-table:8000 {
-				header_up Host {http.request.hostport}
-				header_up X-Forwarded-Proto https
-			}
-		}
-		@console path /console /console/* /auth/* /sts
+		@console path /console /console/* /auth/*
 		handle @console {
 			reverse_proxy gamja-console:8080 {
 				header_up Host {http.request.hostport}

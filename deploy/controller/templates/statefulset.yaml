@@ -75,6 +75,27 @@ spec:
             - name: metrics
               containerPort: {{ int .Values.ports.metrics }}
               protocol: TCP
+          {{- if .Values.k8sEnroll.enabled }}
+          env:
+            - name: GAMJA_K8S_ENROLL_ENABLED
+              value: "true"
+            - name: GAMJA_K8S_ENROLL_NAMESPACE
+              value: {{ .Values.k8sEnroll.namespace | quote }}
+            - name: GAMJA_K8S_ENROLL_FULLNAME
+              value: {{ .Values.k8sEnroll.fullnamePrefix | quote }}
+            - name: GAMJA_K8S_ENROLL_AUDIENCE
+              value: {{ .Values.k8sEnroll.audience | quote }}
+            - name: GAMJA_K8S_ENROLL_ISSUERS
+              value: {{ join "," .Values.k8sEnroll.issuers | quote }}
+            {{- if .Values.k8sEnroll.jwksUrl }}
+            - name: GAMJA_K8S_ENROLL_JWKS_URL
+              value: {{ .Values.k8sEnroll.jwksUrl | quote }}
+            {{- end }}
+            {{- if .Values.k8sEnroll.jwksConfigMap }}
+            - name: GAMJA_K8S_ENROLL_JWKS_FILE
+              value: /etc/gamja-controller/k8s-enroll/jwks.json
+            {{- end }}
+          {{- end }}
           startupProbe:
             httpGet:
               path: /livez
@@ -106,6 +127,11 @@ spec:
               readOnly: true
             - name: tmp
               mountPath: /tmp
+            {{- if and .Values.k8sEnroll.enabled .Values.k8sEnroll.jwksConfigMap }}
+            - name: k8s-enroll-jwks
+              mountPath: /etc/gamja-controller/k8s-enroll
+              readOnly: true
+            {{- end }}
       volumes:
         - name: config
           configMap:
@@ -113,6 +139,14 @@ spec:
         - name: tmp
           emptyDir:
             sizeLimit: 16Mi
+        {{- if and .Values.k8sEnroll.enabled .Values.k8sEnroll.jwksConfigMap }}
+        - name: k8s-enroll-jwks
+          configMap:
+            name: {{ .Values.k8sEnroll.jwksConfigMap | quote }}
+            items:
+              - key: {{ .Values.k8sEnroll.jwksKey | quote }}
+                path: jwks.json
+        {{- end }}
   volumeClaimTemplates:
     - metadata:
         name: state

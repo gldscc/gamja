@@ -149,9 +149,17 @@ def check_docker(bin_dir: Path):
     check_controller_configs(bin_dir)
 
     caddy = (DOCKER_DIR / "proxy" / "Caddyfile").read_text()
-    for upstream in ("gamja-gw-s3:9000", "gamja-gw-registry:5000", "gamja-gw-webdav:8081", "gamja-gw-table:8000", "gamja-gw-sqs:8085", "gamja-console:8080"):
+    for upstream in ("gamja-gw-s3:9000", "gamja-gw-registry:5000", "gamja-gw-webdav:8081", "gamja-gw-table:8000", "gamja-gw-sqs:8085", "gamja-id:8084", "gamja-console:8080"):
         if upstream not in caddy:
             raise SystemExit(f"Caddyfile missing required MSA upstream: {upstream}")
+    for forbidden in ("@table_vec", "/v1/tables/*", "header X-Amz-Target *"):
+        if forbidden in caddy:
+            raise SystemExit(f"Caddyfile must NOT contain purged legacy route rule: {forbidden}")
+    if caddy.index("@id_vault_target") >= caddy.index("@table_target"):
+        raise SystemExit("Caddyfile must route @id_vault_target (KMS/SecretsManager) BEFORE @table_target")
+    for line in caddy.splitlines():
+        if line.strip().startswith("@console ") and "/sts" in line:
+            raise SystemExit(f"Caddyfile @console must NOT route /sts (gamja-id owns POST /sts): {line}")
 
     compose = compose_command()
     profiles = [
@@ -164,10 +172,10 @@ def check_docker(bin_dir: Path):
         ("table", ["-f", "compose.yaml", "--profile", "table"], set(), {"gamja-gw-table"}),
         ("sqs", ["-f", "compose.yaml", "--profile", "sqs"], set(), {"gamja-gw-sqs"}),
         ("id-vault", ["-f", "compose.yaml", "--profile", "id-vault"], set(), {"gamja-id"}),
-        ("direct", ["-f", "compose.yaml", "-f", "compose.direct.yaml", "--profile", "nfs", "--profile", "registry", "--profile", "webdav", "--profile", "table", "--profile", "sqs"],
-         {"gamja-gw-nfs"}, {"gamja-agent", "gamja-console", "gamja-gw-s3", "gamja-gw-nfs", "gamja-gw-registry", "gamja-gw-webdav", "gamja-gw-table", "gamja-gw-sqs", "gamja-proxy"}),
-        ("ha", ["-f", "compose.yaml", "-f", "compose.ha.yaml", "--profile", "init", "--profile", "nfs", "--profile", "registry", "--profile", "webdav", "--profile", "table", "--profile", "sqs"],
-         {"gamja-gw-nfs"}, {"gamja-controller-1", "gamja-controller-2", "gamja-controller-3", "gamja-agent-1", "gamja-agent-2", "gamja-agent-3", "gamja-gw-table", "gamja-gw-sqs", "init-ha-controllers"}),
+        ("direct", ["-f", "compose.yaml", "-f", "compose.direct.yaml", "--profile", "nfs", "--profile", "registry", "--profile", "webdav", "--profile", "table", "--profile", "sqs", "--profile", "id-vault"],
+         {"gamja-gw-nfs"}, {"gamja-agent", "gamja-console", "gamja-gw-s3", "gamja-gw-nfs", "gamja-gw-registry", "gamja-gw-webdav", "gamja-gw-table", "gamja-gw-sqs", "gamja-id", "gamja-proxy"}),
+        ("ha", ["-f", "compose.yaml", "-f", "compose.ha.yaml", "--profile", "init", "--profile", "nfs", "--profile", "registry", "--profile", "webdav", "--profile", "table", "--profile", "sqs", "--profile", "id-vault"],
+         {"gamja-gw-nfs"}, {"gamja-controller-1", "gamja-controller-2", "gamja-controller-3", "gamja-agent-1", "gamja-agent-2", "gamja-agent-3", "gamja-gw-table", "gamja-gw-sqs", "gamja-id", "init-ha-controllers"}),
     ]
 
     for label, extra_args, nfs_enabled, expected_services in profiles:
@@ -341,16 +349,42 @@ def check_helm_id_vault(bin_dir: Path):
     if "id-vault.toml" in default_cm:
         raise SystemExit("Helm default render must omit id-vault.toml when idVault.enabled=false")
 
-    enabled_docs = render_helm_docs("--set", "idVault.enabled=true", "--set", "networkPolicy.enabled=true")
+    enabled_docs = render_helm_docs(
+        "--set", "idVault.enabled=true",
+        "--set", "idVault.externalEgressCIDRs[0]=198.51.100.0/24",
+        "--set", "networkPolicy.enabled=true",
+        "--set", "networkPolicy.httpCIDRs[0]=10.240.10.0/24",
+        "--set", "ingress.enabled=true",
+        "--set", "ingress.className=nginx",
+        "--set", "ingress.tlsSecretName=gamja-tls",
+        "--set", "ingress.idVaultHost=id.gamja.example.invalid",
+        "--set", "auth.publicOrigin=https://gamja.example.invalid",
+        "--set", "auth.trustedProxyCIDRs[0]=10.240.10.0/24",
+    )
     enabled_by_id = {(d["kind"], d["metadata"]["name"]): d for d in enabled_docs}
     if ("Deployment", "test-gamja-id-vault") not in enabled_by_id or ("Service", "test-gamja-id-vault") not in enabled_by_id:
         raise SystemExit("Helm --set idVault.enabled=true must render Deployment & Service for gamja-id")
+    public_np = enabled_by_id[("NetworkPolicy", "test-gamja-public-http")]["spec"]
+    if "id-vault" not in public_np["podSelector"]["matchExpressions"][0]["values"]:
+        raise SystemExit("Helm public-http NetworkPolicy must include id-vault")
+    public_ports = {p["port"] for p in public_np["ingress"][0]["ports"]}
+    if 8084 not in public_ports:
+        raise SystemExit(f"Helm public-http NetworkPolicy must allow TCP 8084 when idVault.enabled=true, got {public_ports}")
+    id_np = enabled_by_id[("NetworkPolicy", "test-gamja-id-vault")]["spec"]
+    id_egress_ports = {p["port"] for rule in id_np["egress"] for p in rule.get("ports", [])}
+    if not {443, 587, 465}.issubset(id_egress_ports):
+        raise SystemExit(f"Helm id-vault NetworkPolicy must allow 443/587/465 when externalEgressCIDRs set, got {id_egress_ports}")
+    ing = enabled_by_id[("Ingress", "test-gamja")]["spec"]
+    if "test-gamja-id-vault" not in json.dumps(ing):
+        raise SystemExit("Helm Ingress must route ingress.idVaultHost to test-gamja-id-vault")
     enabled_cm = next(d["data"] for d in enabled_docs if d["kind"] == "ConfigMap" and d["metadata"]["name"].endswith("-config"))
+    if "data_dir" in enabled_cm["id-vault.toml"]:
+        raise SystemExit("Helm id-vault.toml must use cluster BootstrapConfig, never standalone data_dir")
     with tempfile.TemporaryDirectory(prefix="gamja-helm-id-") as d:
         cfg_path = Path(d) / "id-vault.toml"
         cfg_path.write_text(enabled_cm["id-vault.toml"])
         run([str(bin_dir / "gamja-id"), "check-config", str(cfg_path)], environment=clean_gamja_env())
-    print("Helm idVault opt-in (default=false, enabled=true, check-config, NetworkPolicy) verified.")
+    print("Helm idVault opt-in (default=false, enabled=true, check-config, Ingress, NetworkPolicy 443/587/465) verified.")
 
 
 def check_helm(bin_dir: Path):

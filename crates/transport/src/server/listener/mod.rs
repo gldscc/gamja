@@ -121,7 +121,8 @@ pub fn start_multiplex_tls(
 }
 
 /// Start a `:7443` `gamja-controller` mTLS listener supporting optional client certs strictly for
-/// `POST /v1/ctrl/enroll` while enforcing verified SPIFFE mTLS on every other route.
+/// `POST /v1/ctrl/enroll` and `POST /v1/ctrl/enroll-k8s` while enforcing verified SPIFFE mTLS on
+/// every other route.
 pub fn start_controller_tls(
     config: ServerConfig,
     services: MultiplexServices,

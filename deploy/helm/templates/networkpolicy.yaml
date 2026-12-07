@@ -46,7 +46,7 @@ spec:
           protocol: TCP
     {{- end }}
 ---
-# Zone 1 (gamja-public edge): HTTP ingress allowed ONLY to stateless console / gw-s3 / gw-registry / gw-webdav.
+# Zone 1 (gamja-public edge): HTTP ingress allowed ONLY to stateless console / gw-s3 / gw-registry / gw-webdav / gw-table / gw-sqs / id-vault.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -61,7 +61,7 @@ spec:
     matchExpressions:
       - key: app.kubernetes.io/component
         operator: In
-        values: [console, gw-s3, gw-registry, gw-webdav, gw-table, gw-sqs]
+        values: [console, gw-s3, gw-registry, gw-webdav, gw-table, gw-sqs, id-vault]
   policyTypes: [Ingress]
   ingress:
     {{- if $hasHttp }}
@@ -97,6 +97,9 @@ spec:
         {{- end }}
         {{- if .Values.sqs.enabled }}
         - {port: {{ int .Values.sqs.port }}, protocol: TCP}
+        {{- end }}
+        {{- if .Values.idVault.enabled }}
+        - {port: {{ int .Values.idVault.port }}, protocol: TCP}
         {{- end }}
     {{- end }}
     {{- if $hasMetrics }}
@@ -150,6 +153,16 @@ spec:
       ports:
         - {port: 53, protocol: UDP}
         - {port: 53, protocol: TCP}
+    {{- with .Values.idVault.externalEgressCIDRs }}
+    - to:
+        {{- range . }}
+        - ipBlock: {cidr: {{ . | quote }}}
+        {{- end }}
+      ports:
+        - {port: 443, protocol: TCP}
+        - {port: 587, protocol: TCP}
+        - {port: 465, protocol: TCP}
+    {{- end }}
 {{- end }}
 {{- if .Values.autopilot.enabled }}
 ---
@@ -222,7 +235,7 @@ spec:
 {{- end }}
 {{- if .Values.idVault.enabled }}
 ---
-# Internal IdP + Vault Secrets/KMS/STS (`gamja-id`): cluster-internal peer ingress/egress only.
+# IdP + Vault Secrets/KMS/STS (`gamja-id`): internal peer ingress + public-http Ingress, plus opt-in external egress (443/587/465).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -279,6 +292,16 @@ spec:
       ports:
         - {port: 53, protocol: UDP}
         - {port: 53, protocol: TCP}
+    {{- with .Values.idVault.externalEgressCIDRs }}
+    - to:
+        {{- range . }}
+        - ipBlock: {cidr: {{ . | quote }}}
+        {{- end }}
+      ports:
+        - {port: 443, protocol: TCP}
+        - {port: 587, protocol: TCP}
+        - {port: 465, protocol: TCP}
+    {{- end }}
 {{- end }}
 {{- if .Values.nfs.enabled }}
 ---

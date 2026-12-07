@@ -20,6 +20,9 @@ spec:
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
     spec:
+      {{- if eq .Values.connection.mode "cluster" }}
+      serviceAccountName: {{ $fullname }}-gw-table
+      {{- end }}
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: {{ add (int .Values.table.drainTimeoutSeconds) 15 }}
       securityContext:
@@ -64,14 +67,7 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
-            {{- if and (eq .Values.connection.mode "cluster") .Values.connection.joinTokenSecrets.gwTable }}
-            - name: GAMJA_JOIN_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.connection.joinTokenSecrets.gwTable | quote }}
-                  key: join-token
-                  optional: true
-            {{- end }}
+            {{- include "gamja.k8sEnrollEnv" . | nindent 12 }}
             {{- range .Values.extraEnv }}
             - name: {{ .name }}
               value: {{ .value | quote }}
@@ -102,6 +98,7 @@ spec:
               mountPath: /run/gamja/pki
             - name: tmp
               mountPath: /tmp
+            {{- include "gamja.k8sEnrollVolumeMount" . | nindent 12 }}
             {{- include "gamja.authzVolumeMount" . | nindent 12 }}
             {{- if eq .Values.connection.mode "direct" }}
             - name: direct-tls
@@ -119,6 +116,7 @@ spec:
           emptyDir: {sizeLimit: 16Mi}
         - name: tmp
           emptyDir: {sizeLimit: 16Mi}
+        {{- include "gamja.k8sEnrollVolume" . | nindent 8 }}
         {{- include "gamja.authzVolume" . | nindent 8 }}
         {{- if eq .Values.connection.mode "direct" }}
         - name: direct-tls

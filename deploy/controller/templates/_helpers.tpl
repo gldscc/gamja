@@ -76,6 +76,14 @@ app.kubernetes.io/component: controller
 {{- if and .Values.podDisruptionBudget (ne .Values.podDisruptionBudget.minAvailable nil) (ne .Values.podDisruptionBudget.maxUnavailable nil) -}}
 {{- fail "podDisruptionBudget cannot set both minAvailable and maxUnavailable" -}}
 {{- end -}}
+{{- if .Values.k8sEnroll.enabled -}}
+  {{- if empty .Values.k8sEnroll.issuers -}}
+  {{- fail "k8sEnroll.enabled requires at least one https:// issuer in k8sEnroll.issuers" -}}
+  {{- end -}}
+  {{- if and (empty .Values.k8sEnroll.jwksUrl) (empty .Values.k8sEnroll.jwksConfigMap) -}}
+  {{- fail "k8sEnroll.enabled requires either k8sEnroll.jwksUrl or k8sEnroll.jwksConfigMap" -}}
+  {{- end -}}
+{{- end -}}
 {{- end -}}
 
 {{- define "controller.nodeConfigJson" -}}
