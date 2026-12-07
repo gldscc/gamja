@@ -14,7 +14,7 @@ use std::{
     sync::Arc,
 };
 
-/// Streams file data framed with a leading `[0u8]` (Ok) or `[1u8][u32 len][json(FilesError)]`
+/// Streams file data framed with a leading `[0u8]` (Ok) or `[1u8][u32 len][GJFE01(FilesError)]`
 /// so exact [`FilesError`] variants survive over `/v1/files/read` with O(64 KiB) server RAM.
 struct FilesReadStreamWriter<'a> {
     inner: &'a mut dyn Write,
@@ -41,11 +41,11 @@ impl<'a> FilesReadStreamWriter<'a> {
         if self.started_data {
             return Err(error.into());
         }
-        let json = serde_json::to_vec(&error).map_err(Error::backend)?;
-        let json_len = model::binary::checked_u32_len(json.len(), "files stream error JSON")?;
+        let frame = files_wire::encode_files_stream_error(&error)?;
+        let frame_len = model::binary::checked_u32_len(frame.len(), "files stream error frame")?;
         self.inner.write_all(&[1u8])?;
-        self.inner.write_all(&json_len.to_le_bytes())?;
-        self.inner.write_all(&json)?;
+        self.inner.write_all(&frame_len.to_le_bytes())?;
+        self.inner.write_all(&frame)?;
         Ok(())
     }
 }
@@ -110,7 +110,7 @@ pub(in crate::server) async fn read(
     };
     let max_stream_bytes = req
         .length
-        .saturating_add(wire::MAX_ERROR as u64 + 64)
+        .saturating_add(files_wire::MAX_FILES_STREAM_ERROR_FRAME as u64 + 16)
         .min(u64::MAX - 64);
     work::stream_bounded(permit, max_stream_bytes, move |output| {
         contracts::shield::with_optional_caller_principal(principal.as_deref(), || {

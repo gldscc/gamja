@@ -79,17 +79,14 @@ impl BranchOverlayView {
         for &(user_key, value_opt) in ops {
             let okey = keys::branch_overlay_key(&branch_id, user_key)?;
             let existing = if has_children && recorded_hist.insert(user_key) {
-                let prev = snap.get(&okey)?;
+                let prev = snap.get_with(&okey, |raw| {
+                    let _ = keys::decode_overlay_value(raw)?;
+                    Ok(raw.to_vec())
+                })?;
                 if prev.is_none() && seen_new_keys.insert(okey.clone()) {
                     added_keys = added_keys.saturating_add(1);
                 }
-                let hist_val = match prev {
-                    Some(raw) => {
-                        let _ = keys::decode_overlay_value(&raw)?;
-                        raw.to_vec()
-                    }
-                    None => keys::encode_absent().to_vec(),
-                };
+                let hist_val = prev.unwrap_or_else(|| keys::encode_absent().to_vec());
                 encoded_entries.push((
                     keys::branch_ohist_key(&branch_id, user_key, write_gen)?,
                     hist_val,

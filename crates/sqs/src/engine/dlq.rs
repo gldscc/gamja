@@ -61,7 +61,10 @@ impl SqsEngine {
         let mut h = Sha256::new();
         h.update(req.source_arn.as_bytes());
         h.update(task_id.as_bytes());
-        let handle = format!("gmj-move-{}", model::hex::encode(&h.finalize()[..16]));
+        let handle = format!(
+            "gmj-move-{task_id}-{}",
+            model::hex::encode(&h.finalize()[..16])
+        );
 
         let (ready, _, _) = source_rt.approximate_counts();
         let mut info = MessageMoveTaskInfo {

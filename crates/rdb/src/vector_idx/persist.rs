@@ -263,23 +263,9 @@ pub(super) fn decode_record(bytes: &[u8]) -> RdbResult<RecordMapping> {
 }
 
 fn scan_prefix_entries(snap: &Snapshot, prefix: &[u8]) -> RdbResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    let mut out = Vec::new();
-    let mut cursor: Option<Vec<u8>> = None;
-    loop {
-        let page = snap
-            .scan_prefix(prefix, cursor.as_deref(), volume::tree::MAX_SCAN)
-            .map_err(RdbError::from_model_error)?;
-        if page.entries.is_empty() {
-            break;
-        }
-        let len = page.entries.len();
-        cursor = page.entries.last().map(|(k, _)| k.clone());
-        out.extend(page.entries.iter().cloned());
-        if len < volume::tree::MAX_SCAN {
-            break;
-        }
-    }
-    Ok(out)
+    snap.scan_prefix_iter(prefix, volume::SCAN_PAGE)
+        .collect::<model::Result<Vec<_>>>()
+        .map_err(RdbError::from_model_error)
 }
 
 pub(super) fn read_manifest(
@@ -288,10 +274,10 @@ pub(super) fn read_manifest(
 ) -> RdbResult<Option<VectorIndexManifest>> {
     let snap = store.snapshot().map_err(RdbError::from_model_error)?;
     let mkey = manifest_key(key);
-    let raw = snap
-        .get_with(&mkey, |v| Ok(v.to_vec()))
+    let decoded = snap
+        .get_with(&mkey, |v| Ok(decode_manifest(v)))
         .map_err(RdbError::from_model_error)?;
-    raw.as_deref().map(decode_manifest).transpose()
+    decoded.transpose()
 }
 
 /// Atomically persist a freshly built vector index (KV manifest + postings + records + `SlabFabric`

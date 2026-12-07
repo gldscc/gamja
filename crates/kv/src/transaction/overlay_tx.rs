@@ -85,12 +85,6 @@ impl<'db> OverlayWriter<'db> {
         self.snapshot_generation
     }
 
-    /// Drop the pinned `Snapshot` read view before committing WAL operations or refreshing
-    /// registry metadata under `registry_commit_lock` so single-view stores never double-count.
-    pub fn release_snapshot(&mut self) {
-        self.snapshot.take();
-    }
-
     fn snapshot_ref(&self) -> Result<&Snapshot> {
         self.snapshot
             .as_ref()
@@ -124,6 +118,50 @@ impl<'db> OverlayWriter<'db> {
                 None => snap.get(key),
             }
         })
+    }
+
+    pub fn get_with<R>(
+        &mut self,
+        key: &[u8],
+        f: impl FnOnce(&[u8]) -> Result<R>,
+    ) -> Result<Option<R>> {
+        self.run(key.len(), |writer| {
+            if key.len() > tree::MAX_KEY_BYTES {
+                return Err(Error::InvalidArgument("raw key exceeds tree limit".into()));
+            }
+            match writer.staged.get(key) {
+                Some(Some(value)) => f(value).map(Some),
+                Some(None) => Ok(None),
+                None => writer.snapshot_ref()?.get_with(key, f),
+            }
+        })
+    }
+
+    pub fn load_shard_deltas(&mut self, delta_prefix: &[u8]) -> Result<(i128, Vec<Vec<u8>>)> {
+        let mut sum = 0i128;
+        let mut keys = Vec::new();
+        {
+            let snap = self.snapshot_ref()?;
+            snap.scan_prefix_iter(delta_prefix, crate::database::WRITE_SHARDS)
+                .visit(|key, val| {
+                    if !self.staged.contains_key(key) {
+                        sum += crate::encoding::decode_shard_delta(val)? as i128;
+                        keys.push(key.to_vec());
+                    }
+                    Ok(())
+                })?;
+        }
+        let end = crate::encoding::successor(delta_prefix)?;
+        for (key, value) in self.staged.range::<[u8], _>((
+            Bound::Included(delta_prefix),
+            Bound::Excluded(end.as_slice()),
+        )) {
+            if let Some(bytes) = value {
+                sum += crate::encoding::decode_shard_delta(bytes)? as i128;
+                keys.push(key.clone());
+            }
+        }
+        Ok((sum, keys))
     }
 
     pub fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {

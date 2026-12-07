@@ -41,8 +41,11 @@ impl MetadataStore {
         let tx = self.database.begin_read_at(snapshot)?;
         let (object, metadata) = {
             let table = tx.open_table(OBJECTS)?;
-            let value = table.get(encoded.as_slice())?.ok_or(Error::NotFound)?;
-            decode_description(value.value(), dataset, key)?
+            table
+                .get_with(encoded.as_slice(), |raw| {
+                    decode_description(raw, dataset, key)
+                })?
+                .ok_or(Error::NotFound)?
         };
         Ok((object, metadata, tx.into_snapshot()?))
     }
@@ -96,8 +99,11 @@ impl NamespacePort for MetadataStore {
         let encoded = object_key(dataset, key)?;
         let tx = self.database.begin_read()?;
         let table = tx.open_table(OBJECTS)?;
-        let value = table.get(encoded.as_slice())?.ok_or(Error::NotFound)?;
-        decode_description(value.value(), dataset, key)
+        table
+            .get_with(encoded.as_slice(), |raw| {
+                decode_description(raw, dataset, key)
+            })?
+            .ok_or(Error::NotFound)
     }
     fn publication_metadata(&self) -> &dyn contracts::NamespacePublication {
         self
@@ -115,8 +121,11 @@ impl NamespacePort for MetadataStore {
         let tx = self.database.begin_read()?;
         let table = tx.open_table(OPERATIONS)?;
         let key = operation_key(dataset, operation);
-        let value = table.get(key.as_slice())?.ok_or(Error::NotFound)?;
-        let record = decode_operation(value.value(), dataset, operation)?;
+        let record = table
+            .get_with(key.as_slice(), |raw| {
+                decode_operation(raw, dataset, operation)
+            })?
+            .ok_or(Error::NotFound)?;
         record.committed_object()?;
         Ok(record.application_metadata)
     }

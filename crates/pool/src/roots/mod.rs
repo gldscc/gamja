@@ -25,7 +25,12 @@ pub fn visit_live_receipts(
     source: &volume::Snapshot,
     emit: &mut dyn FnMut(RootReference) -> Result<()>,
 ) -> Result<()> {
-    format::check(source.get(FORMAT_KEY)?.as_deref())?;
+    if source
+        .get_with(FORMAT_KEY, |raw| format::check(Some(raw)))?
+        .is_none()
+    {
+        format::check(None)?;
+    }
     crate::branch::visit_branch_live_receipts(source, emit)?;
     crate::backup::visit_worm_live_receipts(source, emit)?;
     visit_projection_live_receipts(source, emit)?;
@@ -44,7 +49,7 @@ pub fn visit_live_receipts(
             })
         })?;
     }
-    if source.get(CATALOGUE)?.is_some() {
+    if source.get_with(CATALOGUE, |_| Ok(()))?.is_some() {
         return Err(Error::Corruption(
             "filesystem catalogue key lacks dataset identity".into(),
         ));

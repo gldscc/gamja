@@ -12,8 +12,9 @@ use crate::{
 };
 use contracts::{slab::SlabPort, table::TableId};
 use model::Result;
+use std::ops::ControlFlow;
 use vector::spfresh::{CentroidDirectory, DIRECTORY_MAGIC, PostingList, PostingListId};
-use volume::{Snapshot, Transaction, tree::MAX_SCAN};
+use volume::{PageCursorIter, Snapshot, Transaction, tree::MAX_SCAN};
 
 /// Scans keys in `[start_inclusive, end_exclusive)` (forward or reverse) across `volume::Snapshot`
 /// pages bounded by `volume::tree::MAX_SCAN` (`128`), invoking `visit(key, value) -> Ok(true_to_continue)`.
@@ -31,9 +32,10 @@ pub fn scan_snapshot_range(
         match after_exclusive {
             Some(a) if a >= start_inclusive => cursor_buf.extend_from_slice(a),
             _ => {
-                if let Some(val) = snap.get(start_inclusive)?
-                    && !visit(start_inclusive, &val)?
-                {
+                if matches!(
+                    snap.get_with(start_inclusive, |val| visit(start_inclusive, val))?,
+                    Some(false)
+                ) {
                     return Ok(());
                 }
                 cursor_buf.extend_from_slice(start_inclusive);
@@ -113,31 +115,31 @@ pub fn scan_snapshot_prefix(
         {
             return Ok(());
         }
-        let mut cursor_buf = Vec::new();
-        let mut use_owned_cursor = false;
-        loop {
-            let cursor = if use_owned_cursor {
-                Some(cursor_buf.as_slice())
-            } else {
-                after_exclusive
-            };
-            let page = snap.scan_prefix(prefix, cursor, MAX_SCAN)?;
-            if page.entries.is_empty() {
-                break;
-            }
-            for (k, v) in &page.entries {
-                if !visit(k, v)? {
-                    return Ok(());
+        if let Some(initial_after) = after_exclusive {
+            let _ = PageCursorIter::from_fetcher(
+                prefix,
+                MAX_SCAN,
+                |after: Option<&[u8]>, limit: usize| {
+                    snap.scan_prefix(prefix, after.or(Some(initial_after)), limit)
+                },
+            )
+            .visit_until(|k, v| {
+                if visit(k, v)? {
+                    Ok(ControlFlow::Continue(()))
+                } else {
+                    Ok(ControlFlow::Break(()))
                 }
-            }
-            match page.next_cursor.as_deref() {
-                Some(next) => {
-                    cursor_buf.clear();
-                    cursor_buf.extend_from_slice(next);
-                    use_owned_cursor = true;
-                }
-                None => break,
-            }
+            })?;
+        } else {
+            let _ = snap
+                .scan_prefix_iter(prefix, MAX_SCAN)
+                .visit_until(|k, v| {
+                    if visit(k, v)? {
+                        Ok(ControlFlow::Continue(()))
+                    } else {
+                        Ok(ControlFlow::Break(()))
+                    }
+                })?;
         }
         return Ok(());
     }
@@ -262,9 +264,11 @@ pub fn load_posting_list(
     list_id: PostingListId,
 ) -> Result<PostingList> {
     let key = keys::vec_list_extent_key(table_id, vidx_id, list_id)?;
-    let raw = snap.get(&key)?.ok_or(model::Error::NotFound)?;
-    let bytes = decode_raw_or_slab(slab, &raw)?;
-    PostingList::decode(&bytes)
+    snap.get_with(&key, |raw| {
+        let bytes = decode_raw_or_slab(slab, raw)?;
+        PostingList::decode(&bytes)
+    })?
+    .ok_or(model::Error::NotFound)
 }
 
 /// Loads a `PostingList` for search, stripping `raw_vecs` from RAM and returning the companion
@@ -280,7 +284,7 @@ pub fn load_posting_list_codes_only(
     list.raw_vecs.clear();
     list.raw_vecs.shrink_to_fit();
     let raw_key = keys::vec_raw_extent_key(table_id, vidx_id, list_id)?;
-    let raw_stored = snap.get(&raw_key)?.map(|v| v.as_slice().to_vec());
+    let raw_stored = snap.get_with(&raw_key, |v| Ok(v.to_vec()))?;
     Ok(LoadedPostingListCodes { list, raw_stored })
 }
 
@@ -335,11 +339,10 @@ pub fn load_centroid_directory(
     vidx_id: u32,
 ) -> Result<Option<CentroidDirectory>> {
     let key = keys::spfresh_dir_key(table_id, vidx_id)?;
-    let Some(raw) = snap.get(&key)? else {
-        return Ok(None);
-    };
-    let bytes = decode_raw_or_slab(slab, &raw)?;
-    CentroidDirectory::decode(&bytes).map(Some)
+    snap.get_with(&key, |raw| {
+        let bytes = decode_raw_or_slab(slab, raw)?;
+        CentroidDirectory::decode(&bytes)
+    })
 }
 
 /// Reads `CentroidDirectory::global_version` from `snap` without decoding centroids when inline.
@@ -350,18 +353,17 @@ pub fn peek_centroid_directory_version(
     vidx_id: u32,
 ) -> Result<Option<u64>> {
     let key = keys::spfresh_dir_key(table_id, vidx_id)?;
-    let Some(raw) = snap.get(&key)? else {
-        return Ok(None);
-    };
-    if !matches!(
-        raw.first().copied(),
-        Some(ROW_TAG_SLAB | ROW_TAG_SLAB_MULTI)
-    ) && raw.len() >= 56
-        && raw[..8] == DIRECTORY_MAGIC
-    {
-        return Ok(Some(model::binary::read_u64_le(&raw[44..52])?));
-    }
-    let bytes = decode_raw_or_slab(slab, &raw)?;
-    let dir = CentroidDirectory::decode(&bytes)?;
-    Ok(Some(dir.global_version))
+    snap.get_with(&key, |raw| {
+        if !matches!(
+            raw.first().copied(),
+            Some(ROW_TAG_SLAB | ROW_TAG_SLAB_MULTI)
+        ) && raw.len() >= 56
+            && raw[..8] == DIRECTORY_MAGIC
+        {
+            return model::binary::read_u64_le(&raw[44..52]);
+        }
+        let bytes = decode_raw_or_slab(slab, raw)?;
+        let dir = CentroidDirectory::decode(&bytes)?;
+        Ok(dir.global_version)
+    })
 }

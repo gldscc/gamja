@@ -168,9 +168,10 @@ impl CachedSparseIndex {
         }
 
         let ext_key = keys::sparse_extent_key(table_id, sidx_id, bucket_id)?;
-        if let Some(raw) = snap.get(&ext_key)? {
-            let bytes = decode_raw_or_slab(engine.slab_port().as_ref(), &raw)?;
-            let decoded = decode_sparse_bucket(&bytes)?;
+        if let Some(decoded) = snap.get_with(&ext_key, |raw| {
+            let bytes = decode_raw_or_slab(engine.slab_port().as_ref(), raw)?;
+            decode_sparse_bucket(&bytes)
+        })? {
             let wrapped: BTreeMap<u32, Arc<PostingList>> = decoded
                 .into_iter()
                 .map(|(tid, list)| (tid, Arc::new(list)))
@@ -217,11 +218,15 @@ impl TableEngine {
         schema: &TableSchema,
     ) -> Result<Arc<CachedPayloadIndex>> {
         let ver_key = keys::payload_ver_key(schema.id)?;
-        let disk_ver = match snap.get(&ver_key)? {
-            Some(raw) if raw.len() == 8 => model::binary::read_u64_be(&raw)?,
-            Some(_) => return Err(Error::corruption("invalid payload_ver length")),
-            None => 0,
-        };
+        let disk_ver = snap
+            .get_with(&ver_key, |raw| {
+                if raw.len() == 8 {
+                    model::binary::read_u64_be(raw)
+                } else {
+                    Err(Error::corruption("invalid payload_ver length"))
+                }
+            })?
+            .unwrap_or(0);
         if let Some(cached) = self
             .vector_registry
             .payload_indexes()
@@ -286,10 +291,9 @@ impl TableEngine {
     ) -> Result<Arc<CachedSparseIndex>> {
         let sidx_id = keys::deterministic_index_id(&spec.name);
         let meta_key = keys::sparse_meta_key(table_id, sidx_id)?;
-        let meta = match snap.get(&meta_key)? {
-            Some(raw) => SparseIndexMeta::decode(&raw)?,
-            None => SparseIndexMeta::default(),
-        };
+        let meta = snap
+            .get_with(&meta_key, SparseIndexMeta::decode)?
+            .unwrap_or_default();
         if let Some(cached) = self
             .vector_registry
             .sparse_indexes()
@@ -338,11 +342,15 @@ impl TableEngine {
     ) -> Result<Arc<CachedMultiVectorIndex>> {
         let mv_id = keys::deterministic_index_id(&spec.name);
         let ver_key = keys::mv_ver_key(table_id, mv_id)?;
-        let disk_ver = match snap.get(&ver_key)? {
-            Some(raw) if raw.len() == 8 => model::binary::read_u64_be(&raw)?,
-            Some(_) => return Err(Error::corruption("invalid mv_ver length")),
-            None => 0,
-        };
+        let disk_ver = snap
+            .get_with(&ver_key, |raw| {
+                if raw.len() == 8 {
+                    model::binary::read_u64_be(raw)
+                } else {
+                    Err(Error::corruption("invalid mv_ver length"))
+                }
+            })?
+            .unwrap_or(0);
         if let Some(cached) = self
             .vector_registry
             .multivec_indexes()
@@ -389,10 +397,7 @@ pub(crate) fn resolve_doc_key_from_snap(
     doc_id: u32,
 ) -> Result<Option<TableKey>> {
     let k = keys::doc_key_by_id(table_id, doc_id)?;
-    let Some(raw) = snap.get(&k)? else {
-        return Ok(None);
-    };
-    keys::decode_composite_table_key(&raw).map(Some)
+    snap.get_with(&k, keys::decode_composite_table_key)
 }
 
 pub(crate) fn resolve_doc_id_from_snap(
@@ -402,13 +407,12 @@ pub(crate) fn resolve_doc_id_from_snap(
 ) -> Result<Option<u32>> {
     let comp = key.encode_composite_key()?;
     let k = keys::doc_map_key(table_id, &comp)?;
-    let Some(raw) = snap.get(&k)? else {
-        return Ok(None);
-    };
-    if raw.len() != 4 {
-        return Err(Error::corruption("invalid doc_map length"));
-    }
-    Ok(Some(u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]])))
+    snap.get_with(&k, |raw| {
+        if raw.len() != 4 {
+            return Err(Error::corruption("invalid doc_map length"));
+        }
+        Ok(u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]))
+    })
 }
 
 #[cfg(test)]

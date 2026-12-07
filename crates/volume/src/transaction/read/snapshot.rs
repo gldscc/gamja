@@ -422,6 +422,16 @@ impl Snapshot {
         collect_scan_prefix(self, prefix, after, limit)
     }
 
+    /// Construct a bounded cursor-paginated prefix-scan iterator over this snapshot,
+    /// short-circuiting in `O(1)` when `may_contain_prefix(prefix)` is `false`.
+    pub fn scan_prefix_iter<'a>(
+        &'a self,
+        prefix: &'a [u8],
+        page_size: usize,
+    ) -> crate::scan::PageCursorIter<'a, Scan, crate::scan::SnapshotPageFetcher<'a>> {
+        crate::scan::PageCursorIter::snapshot(self, prefix, page_size)
+    }
+
     pub fn scan(&self, after: Option<&[u8]>, limit: usize) -> Result<Scan> {
         self.check_pin()?;
         let _working = reserve_cursor(&self.inner)?;

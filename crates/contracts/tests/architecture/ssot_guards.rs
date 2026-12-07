@@ -5033,3 +5033,125 @@ fn wave13c_cli_mtls_guards() {
         5
     );
 }
+
+fn scan_wave14c_source(rel: &str, content: &str) -> Vec<String> {
+    let prod_lines = extract_production_lines(content);
+    let cleaned = strip_rust_comments(&prod_lines);
+    let mut violations = Vec::new();
+    for (line_no, code) in cleaned {
+        let masked = mask_rust_string_literals(&code);
+        let trimmed = masked.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let idents = rust_identifiers(trimmed);
+        if rel.starts_with("crates/sqs/src/") && idents.contains(&"ScanReq") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden `ScanReq` in `crates/sqs/src/` (use composite-key `QueryReq` on `_gamja.sqs.*`): {trimmed}"
+            ));
+        }
+        if rel.starts_with("crates/kv/src/") && idents.contains(&"registry_commit_lock") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden global `registry_commit_lock` in `crates/kv/src/` (use lock-free per-shard row-count deltas): {trimmed}"
+            ));
+        }
+        if (rel.starts_with("crates/transport/src/server/files/")
+            || rel.starts_with("crates/transport/src/client/files/"))
+            && (trimmed.contains("serde_json::to_vec")
+                || trimmed.contains("serde_json::from_slice"))
+        {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden JSON `FilesError` stream framing in `:7000` files transport (use `GJFE01` binary codec): {trimmed}"
+            ));
+        }
+        if rel == "crates/pool/src/scan.rs" && trimmed.contains("struct PageCursorIter") {
+            violations.push(format!(
+                "{rel}:{line_no}: duplicate `struct PageCursorIter` in `crates/pool` (must re-export canonical `volume::PageCursorIter`): {trimmed}"
+            ));
+        }
+    }
+    violations
+}
+
+#[test]
+fn wave14c_kv_sqs_scan_rpc_guards() {
+    let root = workspace_root();
+    let files = collect_production_rs_files(&root);
+    let mut violations = Vec::new();
+    let mut saw_sqs = false;
+    let mut saw_kv = false;
+    let mut saw_transport_files = false;
+    let mut saw_volume_scan = false;
+
+    for (rel, path) in &files {
+        if rel.starts_with("crates/sqs/src/") {
+            saw_sqs = true;
+        } else if rel.starts_with("crates/kv/src/") {
+            saw_kv = true;
+        } else if rel.starts_with("crates/transport/src/server/files/")
+            || rel.starts_with("crates/transport/src/client/files/")
+        {
+            saw_transport_files = true;
+        } else if rel == "crates/volume/src/scan.rs" {
+            saw_volume_scan = true;
+            let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+                .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+            assert!(
+                content.contains("pub struct PageCursorIter"),
+                "{rel}: canonical `pub struct PageCursorIter` must live in `crates/volume`"
+            );
+            continue;
+        } else if rel != "crates/pool/src/scan.rs" {
+            continue;
+        }
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        violations.extend(scan_wave14c_source(rel, &content));
+    }
+
+    assert!(saw_sqs && saw_kv && saw_transport_files && saw_volume_scan);
+    assert!(
+        violations.is_empty(),
+        "Wave 14C KV/SQS/Scan/Binary-RPC SSOT guard violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+
+    // Self-check: synthetic regressions fire and comments are ignored.
+    assert_eq!(
+        scan_wave14c_source(
+            "crates/sqs/src/catalog/mod.rs",
+            "// ScanReq\nlet _ = ScanReq { limit: 1 };"
+        )
+        .len(),
+        1
+    );
+    assert_eq!(
+        scan_wave14c_source(
+            "crates/kv/src/transaction/mod.rs",
+            "// registry_commit_lock\nlet registry_commit_lock = 1;"
+        )
+        .len(),
+        1
+    );
+    assert_eq!(
+        scan_wave14c_source(
+            "crates/transport/src/server/files/io.rs",
+            "// serde_json::to_vec\nlet _ = serde_json::to_vec(&err);"
+        )
+        .len(),
+        1
+    );
+    assert_eq!(
+        scan_wave14c_source(
+            "crates/transport/src/client/files/stream.rs",
+            "let _: FilesError = serde_json::from_slice(&buf)?;"
+        )
+        .len(),
+        1
+    );
+    assert_eq!(
+        scan_wave14c_source("crates/pool/src/scan.rs", "pub struct PageCursorIter {}").len(),
+        1
+    );
+}

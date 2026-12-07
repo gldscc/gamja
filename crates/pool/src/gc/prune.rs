@@ -52,14 +52,19 @@ pub(super) fn manifest_block_is_live(
     operation: OperationId,
 ) -> Result<bool> {
     let body = native::ManifestId(operation.0);
-    if let Some(header) = source.get(&native::shared_manifest(dataset, body))? {
-        native::SharedManifest::decode(&header)?;
+    if source
+        .get_with(&native::shared_manifest(dataset, body), |header| {
+            native::SharedManifest::decode(header)?;
+            Ok(())
+        })?
+        .is_some()
+    {
         return shared_manifest_is_live(marks, dataset, body);
     }
     let stage = source
-        .get(&native::stage(dataset, operation))?
+        .get_with(&native::stage(dataset, operation), native::Stage::decode)?
         .ok_or_else(|| Error::corruption("native Manifest has no stage identity"))?;
-    if native::Stage::decode(&stage)?.shared.is_some() {
+    if stage.shared.is_some() {
         return Err(Error::corruption(
             "canonical Manifest has no independent header",
         ));

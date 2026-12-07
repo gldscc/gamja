@@ -363,15 +363,16 @@ impl TableEngine {
         let expected_lock_holder = encode_lock_holder(req.tx_id, req.partition_id);
 
         let snap = self.store.snapshot()?;
-        if let Some(done) = snap.get(&done_key)? {
-            return if decode_done_marker(&done)? {
+        if let Some(committed) = snap.get_with(&done_key, decode_done_marker)? {
+            return if committed {
                 Ok(())
             } else {
                 Err(TableConflict::TransactionAborted.into())
             };
         }
-        let pre_rec_raw = snap.get(&rec_key)?.ok_or(Error::NotFound)?;
-        let pre_rec = PreparedTxRecord::decode(&pre_rec_raw)?;
+        let pre_rec = snap
+            .get_with(&rec_key, PreparedTxRecord::decode)?
+            .ok_or(Error::NotFound)?;
         drop(snap);
 
         let write_ctx = WriteContext {
@@ -449,18 +450,16 @@ impl TableEngine {
         let expected_lock_holder = encode_lock_holder(req.tx_id, req.partition_id);
 
         let snap = self.store.snapshot()?;
-        if let Some(done) = snap.get(&done_key)? {
-            return if decode_done_marker(&done)? {
+        if let Some(committed) = snap.get_with(&done_key, decode_done_marker)? {
+            return if committed {
                 Err(TableConflict::TransactionCommitted.into())
             } else {
                 Ok(())
             };
         }
-        let table_id = if let Some(raw) = snap.get(&rec_key)? {
-            PreparedTxRecord::decode(&raw)?.table_id
-        } else {
-            TableId(1)
-        };
+        let table_id = snap
+            .get_with(&rec_key, |raw| Ok(PreparedTxRecord::decode(raw)?.table_id))?
+            .unwrap_or(TableId(1));
         drop(snap);
 
         let ctx = WriteContext {

@@ -5,12 +5,18 @@
 //! Data transfers stream over `/v1/files/read` (`GJRPCSTM`) and `/v1/files/write`
 //! (length-prefixed header + raw payload bytes) with O(64 KiB) server memory.
 
-use super::{Decoder, Encoder, MAX_MESSAGE, MAX_METADATA};
+use super::{Decoder, Encoder, MAX_ERROR, MAX_MESSAGE, MAX_METADATA};
 use contracts::files::{
     EntryCondition, FileAttributes, FileKind, FileProperty, FileSetAttributes, FilesError,
     FilesResult, PropertyChange, TreeEditRequest, WriteGroupError, WritePrecondition,
 };
-use model::{Error, Result};
+use model::{
+    Error, Result,
+    binary::{
+        BLAKE3_TRAILER_LEN, ByteCursor, Magic, checked_u32_len, seal_blake3_frame_with,
+        verify_blake3_frame,
+    },
+};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 pub(crate) const PATH: &str = "/v1/files";
@@ -323,6 +329,157 @@ pub(crate) fn encode_bytes_into(enc: &mut Encoder, bytes: &[u8]) {
     enc.raw_slice(bytes);
 }
 
+/// Maximum byte length of a sealed `:7000` binary `FilesError` stream trailer frame.
+pub(crate) const MAX_FILES_STREAM_ERROR_FRAME: usize =
+    Magic::FilesStreamError.len() + 1 + 4 + MAX_ERROR + BLAKE3_TRAILER_LEN;
+
+const ERR_TAG_NOT_FOUND: u8 = 1;
+const ERR_TAG_EXISTS: u8 = 2;
+const ERR_TAG_NOT_DIRECTORY: u8 = 3;
+const ERR_TAG_IS_DIRECTORY: u8 = 4;
+const ERR_TAG_NOT_EMPTY: u8 = 5;
+const ERR_TAG_INVALID: u8 = 6;
+const ERR_TAG_STALE: u8 = 7;
+const ERR_TAG_PERMISSION: u8 = 8;
+const ERR_TAG_ACCESS: u8 = 9;
+const ERR_TAG_READ_ONLY: u8 = 10;
+const ERR_TAG_NO_SPACE: u8 = 11;
+const ERR_TAG_RESOURCE: u8 = 12;
+const ERR_TAG_CONFLICT: u8 = 13;
+const ERR_TAG_IO: u8 = 14;
+
+/// Encode a [`FilesError`] into a compact BLAKE3-sealed `GJFE01` binary trailer frame
+/// (`magic(6) || tag(1) || [msg_len(4) || utf8_msg] || blake3(32)`) for `:7000` streaming.
+pub(crate) fn encode_files_stream_error(error: &FilesError) -> Result<Vec<u8>> {
+    let (tag, message): (u8, Option<&str>) = match error {
+        FilesError::NotFound => (ERR_TAG_NOT_FOUND, None),
+        FilesError::Exists => (ERR_TAG_EXISTS, None),
+        FilesError::NotDirectory => (ERR_TAG_NOT_DIRECTORY, None),
+        FilesError::IsDirectory => (ERR_TAG_IS_DIRECTORY, None),
+        FilesError::NotEmpty => (ERR_TAG_NOT_EMPTY, None),
+        FilesError::Invalid { message } => (ERR_TAG_INVALID, Some(message.as_str())),
+        FilesError::Stale => (ERR_TAG_STALE, None),
+        FilesError::Permission => (ERR_TAG_PERMISSION, None),
+        FilesError::Access => (ERR_TAG_ACCESS, None),
+        FilesError::ReadOnly => (ERR_TAG_READ_ONLY, None),
+        FilesError::NoSpace => (ERR_TAG_NO_SPACE, None),
+        FilesError::Resource { message } => (ERR_TAG_RESOURCE, Some(message.as_str())),
+        FilesError::Conflict { message } => (ERR_TAG_CONFLICT, Some(message.as_str())),
+        FilesError::Io { message } => (ERR_TAG_IO, Some(message.as_str())),
+    };
+    let bounded_msg = message.map(|m| model::text::truncate_utf8(m, MAX_ERROR));
+    let body_hint = 1 + bounded_msg.map_or(0, |m| 4 + m.len());
+    seal_blake3_frame_with(Magic::FilesStreamError.as_bytes(), body_hint, |out| {
+        out.push(tag);
+        if let Some(msg) = bounded_msg {
+            let msg_len = checked_u32_len(msg.len(), "files stream error message")?;
+            out.extend_from_slice(&msg_len.to_le_bytes());
+            out.extend_from_slice(msg.as_bytes());
+        }
+        Ok(())
+    })
+}
+
+/// Decode and BLAKE3-verify a compact `GJFE01` binary [`FilesError`] stream trailer frame.
+pub(crate) fn decode_files_stream_error(frame: &[u8]) -> Result<FilesError> {
+    if frame.len() > MAX_FILES_STREAM_ERROR_FRAME {
+        return Err(Error::corruption("files stream error frame exceeds bound"));
+    }
+    let body = verify_blake3_frame(frame, Magic::FilesStreamError.as_bytes(), 1)?;
+    let mut cursor = ByteCursor::new(body);
+    let tag = cursor.read_u8()?;
+    let read_msg = |c: &mut ByteCursor<'_>| -> Result<String> {
+        let len = c
+            .read_u32_le()
+            .map_err(|_| Error::corruption("truncated files stream error message length"))?
+            as usize;
+        if len > MAX_ERROR {
+            return Err(Error::corruption(
+                "files stream error message exceeds bound",
+            ));
+        }
+        let raw = c
+            .read_slice(len)
+            .map_err(|_| Error::corruption("truncated files stream error message"))?;
+        let text = std::str::from_utf8(raw)
+            .map_err(|_| Error::corruption("invalid UTF-8 in files stream error message"))?;
+        Ok(text.to_owned())
+    };
+    let error = match tag {
+        ERR_TAG_NOT_FOUND => FilesError::NotFound,
+        ERR_TAG_EXISTS => FilesError::Exists,
+        ERR_TAG_NOT_DIRECTORY => FilesError::NotDirectory,
+        ERR_TAG_IS_DIRECTORY => FilesError::IsDirectory,
+        ERR_TAG_NOT_EMPTY => FilesError::NotEmpty,
+        ERR_TAG_INVALID => FilesError::Invalid {
+            message: read_msg(&mut cursor)?,
+        },
+        ERR_TAG_STALE => FilesError::Stale,
+        ERR_TAG_PERMISSION => FilesError::Permission,
+        ERR_TAG_ACCESS => FilesError::Access,
+        ERR_TAG_READ_ONLY => FilesError::ReadOnly,
+        ERR_TAG_NO_SPACE => FilesError::NoSpace,
+        ERR_TAG_RESOURCE => FilesError::Resource {
+            message: read_msg(&mut cursor)?,
+        },
+        ERR_TAG_CONFLICT => FilesError::Conflict {
+            message: read_msg(&mut cursor)?,
+        },
+        ERR_TAG_IO => FilesError::Io {
+            message: read_msg(&mut cursor)?,
+        },
+        _ => {
+            return Err(Error::corruption("unknown files stream error discriminant"));
+        }
+    };
+    if !cursor.is_empty() {
+        return Err(Error::corruption(
+            "trailing bytes in files stream error frame",
+        ));
+    }
+    Ok(error)
+}
+
 pub(crate) fn write_result_from_attributes(res: FilesResult<FileAttributes>) -> Result<Vec<u8>> {
     encode_files_result(res)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use model::binary::contract::{assert_codec_contract, assert_rejects_legacy_json};
+
+    #[test]
+    fn files_stream_error_binary_codec_contract() {
+        let samples = [
+            FilesError::NotFound,
+            FilesError::Exists,
+            FilesError::NotDirectory,
+            FilesError::IsDirectory,
+            FilesError::NotEmpty,
+            FilesError::invalid("bad range"),
+            FilesError::Stale,
+            FilesError::Permission,
+            FilesError::Access,
+            FilesError::ReadOnly,
+            FilesError::NoSpace,
+            FilesError::resource("quota exceeded"),
+            FilesError::conflict("etag mismatch"),
+            FilesError::io("disk read failed"),
+            FilesError::io(""),
+        ];
+        for sample in &samples {
+            assert_codec_contract(sample, encode_files_stream_error, decode_files_stream_error);
+        }
+        assert_rejects_legacy_json(decode_files_stream_error);
+        // Oversized messages are truncated on UTF-8 boundary and still decode cleanly.
+        let huge = FilesError::io("가".repeat(MAX_ERROR));
+        let encoded = encode_files_stream_error(&huge).unwrap();
+        assert!(encoded.len() <= MAX_FILES_STREAM_ERROR_FRAME);
+        let decoded = decode_files_stream_error(&encoded).unwrap();
+        match decoded {
+            FilesError::Io { message } => assert!(message.len() <= MAX_ERROR),
+            other => panic!("unexpected decoded variant: {other:?}"),
+        }
+    }
 }

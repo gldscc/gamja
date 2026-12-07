@@ -31,8 +31,11 @@ impl<'a> GsiApplier<'a> {
         req.validate()?;
         let schema = self.engine.get_table_schema(req.table_id)?;
         let snap = self.engine.store.snapshot()?;
-        let raw_seq = snap.get(&keys::meta_key(req.table_id, b"cdc_seq")?)?;
-        let high_watermark = decode_u64_meta(raw_seq.as_deref(), "invalid cdc_seq metadata")?;
+        let high_watermark = snap
+            .get_with(&keys::meta_key(req.table_id, b"cdc_seq")?, |raw| {
+                decode_u64_meta(Some(raw), "invalid cdc_seq metadata")
+            })?
+            .unwrap_or(0);
         let records = scan_cdc_after_snap(
             &snap,
             self.engine.slab_port().as_ref(),
@@ -59,8 +62,11 @@ impl<'a> GsiApplier<'a> {
 
         let snap = self.engine.store.snapshot()?;
         let ack_key = keys::meta_key(req.table_id, b"cdc_ack")?;
-        let raw_ack = snap.get(&ack_key)?;
-        let cur_ack = decode_u64_meta(raw_ack.as_deref(), "invalid cdc_ack metadata")?;
+        let cur_ack = snap
+            .get_with(&ack_key, |raw| {
+                decode_u64_meta(Some(raw), "invalid cdc_ack metadata")
+            })?
+            .unwrap_or(0);
         if req.up_to_sequence <= cur_ack {
             return Ok(());
         }
@@ -113,8 +119,11 @@ impl<'a> GsiApplier<'a> {
         }
         let snap = self.engine.store.snapshot()?;
         let ack_key = keys::meta_key(table_id, b"cdc_ack")?;
-        let raw_ack = snap.get(&ack_key)?;
-        let cur_ack = decode_u64_meta(raw_ack.as_deref(), "invalid cdc_ack metadata")?;
+        let cur_ack = snap
+            .get_with(&ack_key, |raw| {
+                decode_u64_meta(Some(raw), "invalid cdc_ack metadata")
+            })?
+            .unwrap_or(0);
         drop(snap);
 
         let polled = self.poll_cdc(&PollCdcReq {
@@ -178,8 +187,11 @@ impl<'a> GsiApplier<'a> {
         }
         let snap = self.engine.store.snapshot()?;
         let ack_key = keys::meta_key(table_id, b"cdc_ack")?;
-        let raw_ack = snap.get(&ack_key)?;
-        let cur_ack = decode_u64_meta(raw_ack.as_deref(), "invalid cdc_ack metadata")?;
+        let cur_ack = snap
+            .get_with(&ack_key, |raw| {
+                decode_u64_meta(Some(raw), "invalid cdc_ack metadata")
+            })?
+            .unwrap_or(0);
         let effective_limit = limit.min(contracts::table::MAX_CDC_POLL_LIMIT);
         let mut cdc_keys = Vec::new();
         let records = scan_cdc_after_snap(

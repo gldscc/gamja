@@ -15,8 +15,7 @@ use contracts::{
     },
     table::{
         AttributeValue, DeleteItemReq, GetItemReq, KeyCondition, KeyScalar,
-        PlatformTableEnsurePort, PutItemReq, QueryReq, ReturnValues, ScanReq, TableId, TableKey,
-        TablePort,
+        PlatformTableEnsurePort, PutItemReq, QueryReq, ReturnValues, TableId, TableKey, TablePort,
     },
 };
 use model::{cache::ShardedTtlClockCache, time::now_secs};
@@ -63,6 +62,16 @@ impl SqsCatalog {
 
     pub fn queue_pk(namespace: &str, queue_name: &str) -> String {
         format!("{namespace}/{queue_name}")
+    }
+
+    fn split_queue_pk(pk: &str) -> SqsResult<(&str, &str)> {
+        let Some((namespace, queue_name)) = pk.split_once('/') else {
+            return Err(SqsError::non_existent_queue());
+        };
+        if namespace.is_empty() || queue_name.is_empty() {
+            return Err(SqsError::non_existent_queue());
+        }
+        Ok((namespace, queue_name))
     }
 
     pub fn format_url(&self, namespace: &str, queue_name: &str) -> String {
@@ -197,14 +206,15 @@ impl SqsCatalog {
     }
 
     fn get_queue_by_pk_uncached(&self, pk: &str) -> SqsResult<Option<QueueRecord>> {
+        let (namespace, queue_name) = Self::split_queue_pk(pk)?;
         let tables = self.ensure_tables()?;
         let resp = self
             .table
             .get_item(&GetItemReq {
                 table_id: tables.queues_id,
                 key: TableKey {
-                    pk: KeyScalar::String(pk.to_owned()),
-                    sk: None,
+                    pk: KeyScalar::String(namespace.to_owned()),
+                    sk: Some(KeyScalar::String(queue_name.to_owned())),
                 },
                 consistent_read: true,
                 projection_expr: None,
@@ -261,13 +271,14 @@ impl SqsCatalog {
     }
 
     pub fn delete_queue(&self, pk: &str) -> SqsResult<()> {
+        let (namespace, queue_name) = Self::split_queue_pk(pk)?;
         let tables = self.ensure_tables()?;
         self.table
             .delete_item(&DeleteItemReq {
                 table_id: tables.queues_id,
                 key: TableKey {
-                    pk: KeyScalar::String(pk.to_owned()),
-                    sk: None,
+                    pk: KeyScalar::String(namespace.to_owned()),
+                    sk: Some(KeyScalar::String(queue_name.to_owned())),
                 },
                 condition: None,
                 return_values: ReturnValues::None,
@@ -413,47 +424,55 @@ impl SqsCatalog {
     ) -> SqsResult<(Vec<String>, Option<String>)> {
         let tables = self.ensure_tables()?;
         let limit = max_results.unwrap_or(1000).clamp(1, 1000) as usize;
-        let ns_prefix = format!("{namespace}/");
-        let name_prefix = prefix.unwrap_or("");
-        let mut urls = Vec::new();
-        let mut cursor = next_token.map(|pk| TableKey {
-            pk: KeyScalar::String(pk.to_owned()),
-            sk: None,
+        let name_prefix = prefix.filter(|p| !p.is_empty());
+        let (expression, expr_attr_values) = if let Some(pfx) = name_prefix {
+            (
+                "namespace = :ns AND begins_with(queue_name, :pfx)".to_owned(),
+                BTreeMap::from([
+                    (":ns".to_owned(), AttributeValue::S(namespace.to_owned())),
+                    (":pfx".to_owned(), AttributeValue::S(pfx.to_owned())),
+                ]),
+            )
+        } else {
+            (
+                "namespace = :ns".to_owned(),
+                BTreeMap::from([(":ns".to_owned(), AttributeValue::S(namespace.to_owned()))]),
+            )
+        };
+        let start_key = next_token.map(|sk| TableKey {
+            pk: KeyScalar::String(namespace.to_owned()),
+            sk: Some(KeyScalar::String(sk.to_owned())),
         });
-        loop {
-            let page = self
-                .table
-                .scan(&ScanReq {
-                    table_id: tables.queues_id,
-                    index_name: None,
-                    filter: None,
-                    projection_expr: None,
+        let resp = self
+            .table
+            .query(&QueryReq {
+                table_id: tables.queues_id,
+                index_name: None,
+                key_condition: KeyCondition {
+                    expression,
                     expr_attr_names: BTreeMap::new(),
-                    consistent_read: false,
-                    segment: 0,
-                    total_segments: 1,
-                    limit: 256,
-                    exclusive_start_key: cursor.take(),
-                })
-                .map_err(SqsError::from_model_error)?;
-            for item in &page.items {
-                if let Ok(rec) = QueueRecord::from_item(item)
-                    && rec.pk.starts_with(&ns_prefix)
-                    && rec.queue_name.starts_with(name_prefix)
-                {
-                    urls.push(rec.queue_url.clone());
-                    if urls.len() >= limit {
-                        let next = page.last_evaluated_key.map(|_| rec.pk);
-                        return Ok((urls, next));
-                    }
-                }
-            }
-            match page.last_evaluated_key {
-                Some(k) => cursor = Some(k),
-                None => break,
+                    expr_attr_values,
+                },
+                filter: None,
+                projection_expr: None,
+                expr_attr_names: BTreeMap::new(),
+                consistent_read: true,
+                scan_index_forward: true,
+                limit,
+                exclusive_start_key: start_key,
+            })
+            .map_err(SqsError::from_model_error)?;
+        let mut urls = Vec::with_capacity(resp.items.len());
+        for item in &resp.items {
+            if let Ok(rec) = QueueRecord::from_item(item) {
+                urls.push(rec.queue_url);
             }
         }
-        Ok((urls, None))
+        let next = resp.last_evaluated_key.and_then(|k| match k.sk {
+            Some(KeyScalar::String(s)) => Some(s),
+            _ => None,
+        });
+        Ok((urls, next))
     }
 
     pub fn list_dlq_source_queues(
@@ -500,44 +519,7 @@ impl SqsCatalog {
             Some(KeyScalar::String(s)) => Some(s),
             _ => None,
         });
-        if !urls.is_empty() || next_token.is_some() {
-            return Ok((urls, next));
-        }
-
-        // Fallback to a consistent primary scan in case async GSI propagation has not caught up.
-        let mut cursor: Option<TableKey> = None;
-        loop {
-            let page = self
-                .table
-                .scan(&ScanReq {
-                    table_id: tables.queues_id,
-                    index_name: None,
-                    filter: None,
-                    projection_expr: None,
-                    expr_attr_names: BTreeMap::new(),
-                    consistent_read: true,
-                    segment: 0,
-                    total_segments: 1,
-                    limit: 256,
-                    exclusive_start_key: cursor.take(),
-                })
-                .map_err(SqsError::from_model_error)?;
-            for item in &page.items {
-                if let Ok(rec) = QueueRecord::from_item(item)
-                    && rec.dlq_target_arn.as_deref() == Some(dlq_arn)
-                {
-                    urls.push(rec.queue_url);
-                    if urls.len() >= limit {
-                        return Ok((urls, page.last_evaluated_key.map(|_| rec.pk)));
-                    }
-                }
-            }
-            match page.last_evaluated_key {
-                Some(k) => cursor = Some(k),
-                None => break,
-            }
-        }
-        Ok((urls, None))
+        Ok((urls, next))
     }
 
     fn save_queue(&self, rec: &QueueRecord) -> SqsResult<()> {

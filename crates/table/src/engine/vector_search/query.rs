@@ -180,10 +180,12 @@ impl TableEngine {
             }
             let r_key = keys::row_key(req.table_id, &key)?;
             self.cold_runtime.perf().record_item_hydration_read();
-            let Some(raw_row) = snap.get(&r_key)? else {
+            let Some(mut item) = snap.get_with(&r_key, |raw_row| {
+                decode_row_from_snapshot(snap, self.slab_port().as_ref(), raw_row)
+            })?
+            else {
                 continue;
             };
-            let mut item = decode_row_from_snapshot(snap, self.slab_port().as_ref(), &raw_row)?;
             if let Some(f) = &filter
                 && !f.eval(&item)?
             {
