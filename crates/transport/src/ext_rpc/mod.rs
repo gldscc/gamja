@@ -2,6 +2,7 @@
 //! for branch, table-branch, projection, AutoRAG, and Shield services.
 
 pub mod handlers;
+pub mod rdb;
 
 use crate::{
     client::Connection,

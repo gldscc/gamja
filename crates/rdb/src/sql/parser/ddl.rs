@@ -1,0 +1,575 @@
+//! Recursive-descent parser for SQL DDL statements (`DATABASE`, `SCHEMA`, `TABLE`,
+//! `INDEX`, `EXTENSION`, `ROLE`, `GRANT`, `REVOKE`).
+
+use super::Parser;
+use crate::{
+    catalog::{ColumnDef, IndexMethod, TableConstraint, VectorOpClass},
+    sql::{
+        ast::{AlterTableAction, Statement},
+        token::Token,
+    },
+};
+use contracts::rdb::{RdbError, RdbResult};
+
+impl Parser {
+    pub(super) fn parse_create(&mut self) -> RdbResult<Statement> {
+        if self.consume_kw("DATABASE") {
+            return self.parse_create_database();
+        }
+        if self.consume_kw("SCHEMA") {
+            let if_not_exists = self.parse_if_not_exists()?;
+            let name = self.expect_ident()?;
+            return Ok(Statement::CreateSchema {
+                name,
+                if_not_exists,
+            });
+        }
+        if self.consume_kw("TABLE") {
+            return self.parse_create_table();
+        }
+        let unique = self.consume_kw("UNIQUE");
+        if self.consume_kw("INDEX") {
+            return self.parse_create_index(unique);
+        }
+        if unique {
+            return Err(RdbError::syntax("expected INDEX after CREATE UNIQUE"));
+        }
+        if self.consume_kw("EXTENSION") {
+            let if_not_exists = self.parse_if_not_exists()?;
+            let name = self.expect_ident()?;
+            // Optional WITH SCHEMA ...
+            if self.consume_kw("WITH") && self.consume_kw("SCHEMA") {
+                let _ = self.expect_ident()?;
+            }
+            return Ok(Statement::CreateExtension {
+                name,
+                if_not_exists,
+            });
+        }
+        if self.consume_kw("ROLE") || self.consume_kw("USER") {
+            let default_login = matches!(
+                self.tokens.get(self.pos.saturating_sub(1)),
+                Some(Token::Ident(s)) if s.eq_ignore_ascii_case("USER")
+            );
+            return self.parse_create_role(default_login);
+        }
+        Err(RdbError::syntax(format!(
+            "unsupported CREATE target {:?}",
+            self.peek()
+        )))
+    }
+
+    pub(super) fn parse_alter(&mut self) -> RdbResult<Statement> {
+        if self.consume_kw("TABLE") {
+            let (schema, name) = self.parse_qualified_name()?;
+            let action = if self.consume_kw("ADD") {
+                if self.consume_kw("CONSTRAINT") {
+                    AlterTableAction::AddConstraint(self.parse_table_constraint(true)?)
+                } else {
+                    let _ = self.consume_kw("COLUMN");
+                    let _ = self.parse_if_not_exists()?;
+                    AlterTableAction::AddColumn(self.parse_column_def()?.0)
+                }
+            } else if self.consume_kw("DROP") {
+                let _ = self.consume_kw("COLUMN");
+                let if_exists = self.parse_if_exists()?;
+                AlterTableAction::DropColumn {
+                    name: self.expect_ident()?,
+                    if_exists,
+                }
+            } else if self.consume_kw("RENAME") {
+                if self.consume_kw("TO") {
+                    AlterTableAction::RenameTable(self.expect_ident()?)
+                } else {
+                    let _ = self.consume_kw("COLUMN");
+                    let old = self.expect_ident()?;
+                    self.expect_kw("TO")?;
+                    let new = self.expect_ident()?;
+                    AlterTableAction::RenameColumn { old, new }
+                }
+            } else {
+                return Err(RdbError::syntax("unsupported ALTER TABLE action"));
+            };
+            return Ok(Statement::AlterTable {
+                schema,
+                name,
+                action,
+            });
+        }
+        if self.consume_kw("ROLE") || self.consume_kw("USER") {
+            let name = self.expect_ident()?;
+            let _ = self.consume_kw("WITH");
+            let mut can_login = None;
+            let mut is_superuser = None;
+            let mut password = None;
+            loop {
+                if self.consume_kw("LOGIN") {
+                    can_login = Some(true);
+                } else if self.consume_kw("NOLOGIN") {
+                    can_login = Some(false);
+                } else if self.consume_kw("SUPERUSER") {
+                    is_superuser = Some(true);
+                } else if self.consume_kw("NOSUPERUSER") {
+                    is_superuser = Some(false);
+                } else if self.consume_kw("PASSWORD") {
+                    if let Token::StringLit(pw) = self.advance() {
+                        password = Some(pw);
+                    } else {
+                        return Err(RdbError::syntax("expected string literal after PASSWORD"));
+                    }
+                } else {
+                    break;
+                }
+            }
+            return Ok(Statement::AlterRole {
+                name,
+                can_login,
+                is_superuser,
+                password,
+            });
+        }
+        Err(RdbError::syntax("unsupported ALTER statement"))
+    }
+
+    pub(super) fn parse_drop(&mut self) -> RdbResult<Statement> {
+        if self.consume_kw("DATABASE") {
+            let if_exists = self.parse_if_exists()?;
+            let name = self.expect_ident()?;
+            return Ok(Statement::DropDatabase { name, if_exists });
+        }
+        if self.consume_kw("SCHEMA") {
+            let if_exists = self.parse_if_exists()?;
+            let name = self.expect_ident()?;
+            let cascade = self.consume_kw("CASCADE");
+            let _ = self.consume_kw("RESTRICT");
+            return Ok(Statement::DropSchema {
+                name,
+                if_exists,
+                cascade,
+            });
+        }
+        if self.consume_kw("TABLE") {
+            let if_exists = self.parse_if_exists()?;
+            let (schema, name) = self.parse_qualified_name()?;
+            let _ = self.consume_kw("CASCADE") || self.consume_kw("RESTRICT");
+            return Ok(Statement::DropTable {
+                schema,
+                name,
+                if_exists,
+            });
+        }
+        if self.consume_kw("INDEX") {
+            let _ = self.consume_kw("CONCURRENTLY");
+            let if_exists = self.parse_if_exists()?;
+            let (schema, name) = self.parse_qualified_name()?;
+            let _ = self.consume_kw("CASCADE") || self.consume_kw("RESTRICT");
+            return Ok(Statement::DropIndex {
+                schema,
+                name,
+                if_exists,
+            });
+        }
+        if self.consume_kw("EXTENSION") {
+            let if_exists = self.parse_if_exists()?;
+            let name = self.expect_ident()?;
+            let _ = self.consume_kw("CASCADE") || self.consume_kw("RESTRICT");
+            return Ok(Statement::DropExtension { name, if_exists });
+        }
+        if self.consume_kw("ROLE") || self.consume_kw("USER") {
+            let if_exists = self.parse_if_exists()?;
+            let name = self.expect_ident()?;
+            return Ok(Statement::DropRole { name, if_exists });
+        }
+        Err(RdbError::syntax("unsupported DROP target"))
+    }
+
+    pub(super) fn parse_grant_or_revoke(&mut self, is_grant: bool) -> RdbResult<Statement> {
+        let role = self.expect_ident()?;
+        if is_grant {
+            self.expect_kw("TO")?;
+        } else {
+            self.expect_kw("FROM")?;
+        }
+        let member = self.expect_ident()?;
+        if is_grant {
+            Ok(Statement::GrantRole { role, member })
+        } else {
+            Ok(Statement::RevokeRole { role, member })
+        }
+    }
+
+    fn parse_create_database(&mut self) -> RdbResult<Statement> {
+        let if_not_exists = self.parse_if_not_exists()?;
+        let name = self.expect_ident()?;
+        let mut template = None;
+        let _ = self.consume_kw("WITH");
+        loop {
+            if self.consume_kw("TEMPLATE") {
+                let _ = self.consume_if(&Token::Eq);
+                template = Some(self.expect_ident()?);
+            } else if self.consume_kw("OWNER") || self.consume_kw("ENCODING") {
+                let _ = self.consume_if(&Token::Eq);
+                let _ = self.advance();
+            } else {
+                break;
+            }
+        }
+        Ok(Statement::CreateDatabase {
+            name,
+            if_not_exists,
+            template,
+        })
+    }
+
+    fn parse_create_table(&mut self) -> RdbResult<Statement> {
+        let if_not_exists = self.parse_if_not_exists()?;
+        let (schema, name) = self.parse_qualified_name()?;
+        self.expect(&Token::LParen)?;
+        let mut columns = Vec::new();
+        let mut constraints = Vec::new();
+        if self.peek() != &Token::RParen {
+            loop {
+                if self.peek().is_kw("CONSTRAINT")
+                    || self.peek().is_kw("PRIMARY")
+                    || self.peek().is_kw("UNIQUE")
+                    || self.peek().is_kw("CHECK")
+                    || self.peek().is_kw("FOREIGN")
+                {
+                    let has_name = self.consume_kw("CONSTRAINT");
+                    constraints.push(self.parse_table_constraint(has_name)?);
+                } else {
+                    let (col, extra_constraints) = self.parse_column_def()?;
+                    columns.push(col);
+                    constraints.extend(extra_constraints);
+                }
+                if !self.consume_if(&Token::Comma) {
+                    break;
+                }
+                if self.peek() == &Token::RParen {
+                    break;
+                }
+            }
+        }
+        self.expect(&Token::RParen)?;
+        Ok(Statement::CreateTable {
+            schema,
+            name,
+            if_not_exists,
+            columns,
+            constraints,
+        })
+    }
+
+    fn parse_column_def(&mut self) -> RdbResult<(ColumnDef, Vec<TableConstraint>)> {
+        let name = self.expect_ident()?;
+        let is_serial = self.peek().is_kw("SERIAL")
+            || self.peek().is_kw("BIGSERIAL")
+            || self.peek().is_kw("SMALLSERIAL");
+        let col_type = self.parse_column_type()?;
+        let mut nullable = !is_serial;
+        let mut default_sql = None;
+        let mut is_identity = false;
+        let mut is_primary_key = false;
+        let mut is_unique = false;
+        let mut extra = Vec::new();
+
+        loop {
+            if self.consume_kw("NOT") {
+                self.expect_kw("NULL")?;
+                nullable = false;
+            } else if self.consume_kw("NULL") {
+                nullable = true;
+            } else if self.consume_kw("PRIMARY") {
+                self.expect_kw("KEY")?;
+                is_primary_key = true;
+                nullable = false;
+            } else if self.consume_kw("UNIQUE") {
+                is_unique = true;
+            } else if self.consume_kw("DEFAULT") {
+                let raw = self.capture_expr_sql()?;
+                default_sql = Some(raw);
+            } else if self.consume_kw("GENERATED") {
+                let _ = self.consume_kw("ALWAYS") || self.consume_kw("BY");
+                let _ = self.consume_kw("DEFAULT");
+                self.expect_kw("AS")?;
+                self.expect_kw("IDENTITY")?;
+                is_identity = true;
+                nullable = false;
+            } else if self.consume_kw("CHECK") {
+                self.expect(&Token::LParen)?;
+                let expr_sql = self.capture_balanced_parens_sql()?;
+                extra.push(TableConstraint::Check {
+                    name: format!("{name}_check"),
+                    expr_sql,
+                });
+            } else if self.consume_kw("REFERENCES") {
+                let (ref_schema, ref_table) = self.parse_qualified_name()?;
+                let ref_cols = if self.peek() == &Token::LParen {
+                    self.parse_ident_list_parens()?
+                } else {
+                    Vec::new()
+                };
+                extra.push(TableConstraint::ForeignKey {
+                    name: format!("{name}_fkey"),
+                    columns: vec![name.clone()],
+                    ref_schema: ref_schema.unwrap_or_else(|| "public".into()),
+                    ref_table,
+                    ref_columns: ref_cols,
+                });
+            } else {
+                break;
+            }
+        }
+
+        Ok((
+            ColumnDef {
+                name,
+                col_type,
+                nullable,
+                default_sql,
+                is_serial,
+                is_identity,
+                is_primary_key,
+                is_unique,
+            },
+            extra,
+        ))
+    }
+
+    fn parse_table_constraint(&mut self, has_name: bool) -> RdbResult<TableConstraint> {
+        let name = if has_name {
+            self.expect_ident()?
+        } else {
+            String::new()
+        };
+        if self.consume_kw("PRIMARY") {
+            self.expect_kw("KEY")?;
+            let columns = self.parse_ident_list_parens()?;
+            Ok(TableConstraint::PrimaryKey { name, columns })
+        } else if self.consume_kw("UNIQUE") {
+            let columns = self.parse_ident_list_parens()?;
+            Ok(TableConstraint::Unique { name, columns })
+        } else if self.consume_kw("CHECK") {
+            self.expect(&Token::LParen)?;
+            let expr_sql = self.capture_balanced_parens_sql()?;
+            Ok(TableConstraint::Check { name, expr_sql })
+        } else if self.consume_kw("FOREIGN") {
+            self.expect_kw("KEY")?;
+            let columns = self.parse_ident_list_parens()?;
+            self.expect_kw("REFERENCES")?;
+            let (ref_schema, ref_table) = self.parse_qualified_name()?;
+            let ref_columns = if self.peek() == &Token::LParen {
+                self.parse_ident_list_parens()?
+            } else {
+                Vec::new()
+            };
+            Ok(TableConstraint::ForeignKey {
+                name,
+                columns,
+                ref_schema: ref_schema.unwrap_or_else(|| "public".into()),
+                ref_table,
+                ref_columns,
+            })
+        } else {
+            Err(RdbError::syntax("unsupported table constraint"))
+        }
+    }
+
+    fn parse_create_index(&mut self, unique: bool) -> RdbResult<Statement> {
+        let concurrently = self.consume_kw("CONCURRENTLY");
+        let if_not_exists = self.parse_if_not_exists()?;
+        let name = self.expect_ident()?;
+        self.expect_kw("ON")?;
+        let (schema, table) = self.parse_qualified_name()?;
+        let mut method = IndexMethod::BTree;
+        if self.consume_kw("USING") {
+            let m = self.expect_ident()?;
+            method = match m.as_str() {
+                "btree" => IndexMethod::BTree,
+                "hnsw" => IndexMethod::Hnsw,
+                "spfresh" => IndexMethod::Spfresh,
+                other => {
+                    return Err(RdbError::feature_not_supported(format!(
+                        "unsupported index method '{other}'"
+                    )));
+                }
+            };
+        }
+        self.expect(&Token::LParen)?;
+        let mut columns = Vec::new();
+        let mut vector_op_class = None;
+        loop {
+            let col = self.expect_ident()?;
+            columns.push(col);
+            // Optional operator class (e.g. vector_l2_ops / vector_cosine_ops / vector_ip_ops) or ASC/DESC
+            if let Some(op_ident) = self.peek().as_ident().map(str::to_ascii_lowercase) {
+                match op_ident.as_str() {
+                    "vector_l2_ops" => {
+                        self.advance();
+                        vector_op_class = Some(VectorOpClass::L2);
+                    }
+                    "vector_cosine_ops" => {
+                        self.advance();
+                        vector_op_class = Some(VectorOpClass::Cosine);
+                    }
+                    "vector_ip_ops" => {
+                        self.advance();
+                        vector_op_class = Some(VectorOpClass::InnerProduct);
+                    }
+                    "asc" | "desc" => {
+                        self.advance();
+                    }
+                    _ => {}
+                }
+            }
+            if !self.consume_if(&Token::Comma) {
+                break;
+            }
+        }
+        self.expect(&Token::RParen)?;
+        // Optional WITH (m = 16, ef_construction = 64)
+        if self.consume_kw("WITH") && self.consume_if(&Token::LParen) {
+            let _ = self.capture_balanced_parens_sql()?;
+        }
+        if matches!(method, IndexMethod::Hnsw | IndexMethod::Spfresh) && vector_op_class.is_none() {
+            vector_op_class = Some(VectorOpClass::L2);
+        }
+        Ok(Statement::CreateIndex {
+            name,
+            if_not_exists,
+            unique,
+            concurrently,
+            schema,
+            table,
+            method,
+            columns,
+            vector_op_class,
+        })
+    }
+
+    fn parse_create_role(&mut self, default_login: bool) -> RdbResult<Statement> {
+        let name = self.expect_ident()?;
+        let _ = self.consume_kw("WITH");
+        let mut can_login = default_login;
+        let mut is_superuser = false;
+        let mut password = None;
+        loop {
+            if self.consume_kw("LOGIN") {
+                can_login = true;
+            } else if self.consume_kw("NOLOGIN") {
+                can_login = false;
+            } else if self.consume_kw("SUPERUSER") {
+                is_superuser = true;
+            } else if self.consume_kw("NOSUPERUSER") {
+                is_superuser = false;
+            } else if self.consume_kw("PASSWORD") {
+                if let Token::StringLit(pw) = self.advance() {
+                    password = Some(pw);
+                } else {
+                    return Err(RdbError::syntax("expected string literal after PASSWORD"));
+                }
+            } else {
+                break;
+            }
+        }
+        Ok(Statement::CreateRole {
+            name,
+            can_login,
+            is_superuser,
+            password,
+        })
+    }
+
+    pub(super) fn parse_if_not_exists(&mut self) -> RdbResult<bool> {
+        if self.consume_kw("IF") {
+            self.expect_kw("NOT")?;
+            self.expect_kw("EXISTS")?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    pub(super) fn parse_if_exists(&mut self) -> RdbResult<bool> {
+        if self.consume_kw("IF") {
+            self.expect_kw("EXISTS")?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    pub(super) fn parse_ident_list_parens(&mut self) -> RdbResult<Vec<String>> {
+        self.expect(&Token::LParen)?;
+        let mut cols = Vec::new();
+        if self.peek() != &Token::RParen {
+            loop {
+                cols.push(self.expect_ident()?);
+                if !self.consume_if(&Token::Comma) {
+                    break;
+                }
+            }
+        }
+        self.expect(&Token::RParen)?;
+        Ok(cols)
+    }
+
+    /// Capture raw SQL tokens for a column `DEFAULT` expression up to the next constraint/comma/`)`.
+    fn capture_expr_sql(&mut self) -> RdbResult<String> {
+        let mut depth = 0usize;
+        let mut parts = Vec::new();
+        loop {
+            let tok = self.peek();
+            if depth == 0
+                && (matches!(tok, Token::Comma | Token::RParen | Token::Eof)
+                    || tok.is_kw("NOT")
+                    || tok.is_kw("NULL")
+                    || tok.is_kw("PRIMARY")
+                    || tok.is_kw("UNIQUE")
+                    || tok.is_kw("CHECK")
+                    || tok.is_kw("REFERENCES")
+                    || tok.is_kw("GENERATED"))
+            {
+                break;
+            }
+            match self.advance() {
+                Token::LParen => {
+                    depth += 1;
+                    parts.push("(".into());
+                }
+                Token::RParen => {
+                    depth = depth.saturating_sub(1);
+                    parts.push(")".into());
+                }
+                other => parts.push(other.to_sql()),
+            }
+        }
+        if parts.is_empty() {
+            return Err(RdbError::syntax("expected expression after DEFAULT"));
+        }
+        Ok(parts.join(" "))
+    }
+
+    /// Capture raw SQL inside an already-opened `(` until its matching `)`.
+    fn capture_balanced_parens_sql(&mut self) -> RdbResult<String> {
+        let mut depth = 1usize;
+        let mut parts = Vec::new();
+        while depth > 0 {
+            match self.advance() {
+                Token::LParen => {
+                    depth += 1;
+                    parts.push("(".into());
+                }
+                Token::RParen => {
+                    depth -= 1;
+                    if depth > 0 {
+                        parts.push(")".into());
+                    }
+                }
+                Token::Eof => return Err(RdbError::syntax("unterminated '(' in DDL")),
+                other => parts.push(other.to_sql()),
+            }
+        }
+        Ok(parts.join(" "))
+    }
+}

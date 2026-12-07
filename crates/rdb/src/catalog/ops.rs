@@ -1,0 +1,326 @@
+//! CRUD operations on `_gamja.rdb.{databases,schemas,tables,indexes,roles,snapshots}`.
+
+use super::{
+    DatabaseMeta, IndexMeta, RdbCatalog, RoleMeta, SchemaMeta, SnapshotMeta, TableMeta,
+    codec::{CatalogRecord, encode_catalog_record},
+    decode_item_record, normalize_ident,
+};
+use contracts::{
+    rdb::{RdbError, RdbResult},
+    table::AttributeValue,
+};
+use std::collections::BTreeMap;
+
+impl RdbCatalog {
+    pub fn get_database(&self, cluster_id: &str, db_name: &str) -> RdbResult<Option<DatabaseMeta>> {
+        let cid = normalize_ident(cluster_id, "default");
+        let name = db_name.to_ascii_lowercase();
+        let key = (cid.clone(), name.clone());
+        if let Some(hit) = self.db_cache.get(&key) {
+            return Ok(Some(hit));
+        }
+        let tables = self.ensure_tables()?;
+        let Some(item) = self.get_raw(tables.databases, &cid, Some(&name))? else {
+            return Ok(None);
+        };
+        match decode_item_record(&item)? {
+            CatalogRecord::Database(d) => {
+                self.db_cache.insert(key, d.clone());
+                Ok(Some(d))
+            }
+            _ => Err(RdbError::internal("corrupt database catalog record")),
+        }
+    }
+
+    pub fn put_database(&self, db: &DatabaseMeta) -> RdbResult<()> {
+        let tables = self.ensure_tables()?;
+        let payload = encode_catalog_record(&CatalogRecord::Database(db.clone()))
+            .map_err(RdbError::from_model_error)?;
+        let mut item = BTreeMap::new();
+        item.insert(
+            "cluster_id".into(),
+            AttributeValue::S(db.cluster_id.clone()),
+        );
+        item.insert(
+            "db_name".into(),
+            AttributeValue::S(db.name.to_ascii_lowercase()),
+        );
+        item.insert("payload".into(), AttributeValue::B(payload));
+        self.put_raw(tables.databases, item)?;
+        self.db_cache.insert(
+            (db.cluster_id.clone(), db.name.to_ascii_lowercase()),
+            db.clone(),
+        );
+        let _ = self.bump_epoch(&db.cluster_id)?;
+        Ok(())
+    }
+
+    pub fn delete_database(&self, cluster_id: &str, db_name: &str) -> RdbResult<()> {
+        let cid = normalize_ident(cluster_id, "default");
+        let name = db_name.to_ascii_lowercase();
+        let tables = self.ensure_tables()?;
+        self.delete_raw(tables.databases, &cid, Some(&name))?;
+        self.db_cache.remove(&(cid.clone(), name));
+        let _ = self.bump_epoch(&cid)?;
+        Ok(())
+    }
+
+    pub fn list_databases(&self, cluster_id: &str) -> RdbResult<Vec<DatabaseMeta>> {
+        let cid = normalize_ident(cluster_id, "default");
+        let tables = self.ensure_tables()?;
+        let items = self.query_pk(tables.databases, "cluster_id", &cid)?;
+        let mut out = Vec::with_capacity(items.len());
+        for item in &items {
+            if let CatalogRecord::Database(d) = decode_item_record(item)? {
+                out.push(d);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn get_schema(&self, db_id: u32, schema_name: &str) -> RdbResult<Option<SchemaMeta>> {
+        let tables = self.ensure_tables()?;
+        let Some(item) = self.get_raw(
+            tables.schemas,
+            &db_id.to_string(),
+            Some(&schema_name.to_ascii_lowercase()),
+        )?
+        else {
+            return Ok(None);
+        };
+        match decode_item_record(&item)? {
+            CatalogRecord::Schema(s) => Ok(Some(s)),
+            _ => Err(RdbError::internal("corrupt schema catalog record")),
+        }
+    }
+
+    pub fn put_schema(&self, schema: &SchemaMeta) -> RdbResult<()> {
+        let tables = self.ensure_tables()?;
+        let payload = encode_catalog_record(&CatalogRecord::Schema(schema.clone()))
+            .map_err(RdbError::from_model_error)?;
+        let mut item = BTreeMap::new();
+        item.insert("db_id".into(), AttributeValue::S(schema.db_id.to_string()));
+        item.insert(
+            "schema_name".into(),
+            AttributeValue::S(schema.name.to_ascii_lowercase()),
+        );
+        item.insert("payload".into(), AttributeValue::B(payload));
+        self.put_raw(tables.schemas, item)
+    }
+
+    pub fn delete_schema(&self, db_id: u32, schema_name: &str) -> RdbResult<()> {
+        let tables = self.ensure_tables()?;
+        self.delete_raw(
+            tables.schemas,
+            &db_id.to_string(),
+            Some(&schema_name.to_ascii_lowercase()),
+        )
+    }
+
+    pub fn list_schemas(&self, db_id: u32) -> RdbResult<Vec<SchemaMeta>> {
+        let tables = self.ensure_tables()?;
+        let items = self.query_pk(tables.schemas, "db_id", &db_id.to_string())?;
+        let mut out = Vec::with_capacity(items.len());
+        for item in &items {
+            if let CatalogRecord::Schema(s) = decode_item_record(item)? {
+                out.push(s);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn get_table(
+        &self,
+        db_id: u32,
+        schema_name: &str,
+        table_name: &str,
+    ) -> RdbResult<Option<TableMeta>> {
+        let s = schema_name.to_ascii_lowercase();
+        let t = table_name.to_ascii_lowercase();
+        let cache_key = (db_id, s.clone(), t.clone());
+        if let Some(hit) = self.table_cache.get(&cache_key) {
+            return Ok(Some(hit));
+        }
+        let tables = self.ensure_tables()?;
+        let sk = format!("{s}.{t}");
+        let Some(item) = self.get_raw(tables.tables, &db_id.to_string(), Some(&sk))? else {
+            return Ok(None);
+        };
+        match decode_item_record(&item)? {
+            CatalogRecord::Table(meta) => {
+                self.table_cache.insert(cache_key, meta.clone());
+                Ok(Some(meta))
+            }
+            _ => Err(RdbError::internal("corrupt table catalog record")),
+        }
+    }
+
+    pub fn put_table(&self, cluster_id: &str, table: &TableMeta) -> RdbResult<()> {
+        let tables = self.ensure_tables()?;
+        let s = table.schema_name.to_ascii_lowercase();
+        let t = table.name.to_ascii_lowercase();
+        let payload = encode_catalog_record(&CatalogRecord::Table(table.clone()))
+            .map_err(RdbError::from_model_error)?;
+        let mut item = BTreeMap::new();
+        item.insert("db_id".into(), AttributeValue::S(table.db_id.to_string()));
+        item.insert("table_key".into(), AttributeValue::S(format!("{s}.{t}")));
+        item.insert("payload".into(), AttributeValue::B(payload));
+        self.put_raw(tables.tables, item)?;
+        self.table_cache.insert((table.db_id, s, t), table.clone());
+        let _ = self.bump_epoch(cluster_id)?;
+        Ok(())
+    }
+
+    pub fn delete_table(
+        &self,
+        cluster_id: &str,
+        db_id: u32,
+        schema_name: &str,
+        table_name: &str,
+    ) -> RdbResult<()> {
+        let tables = self.ensure_tables()?;
+        let s = schema_name.to_ascii_lowercase();
+        let t = table_name.to_ascii_lowercase();
+        self.delete_raw(tables.tables, &db_id.to_string(), Some(&format!("{s}.{t}")))?;
+        self.table_cache.remove(&(db_id, s, t));
+        let _ = self.bump_epoch(cluster_id)?;
+        Ok(())
+    }
+
+    pub fn list_tables(&self, db_id: u32) -> RdbResult<Vec<TableMeta>> {
+        let tables = self.ensure_tables()?;
+        let items = self.query_pk(tables.tables, "db_id", &db_id.to_string())?;
+        let mut out = Vec::with_capacity(items.len());
+        for item in &items {
+            if let CatalogRecord::Table(t) = decode_item_record(item)? {
+                out.push(t);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn put_index(&self, cluster_id: &str, index: &IndexMeta) -> RdbResult<()> {
+        let tables = self.ensure_tables()?;
+        let sk = format!(
+            "{}.{}",
+            index.schema_name.to_ascii_lowercase(),
+            index.name.to_ascii_lowercase()
+        );
+        let payload = encode_catalog_record(&CatalogRecord::Index(index.clone()))
+            .map_err(RdbError::from_model_error)?;
+        let mut item = BTreeMap::new();
+        item.insert("db_id".into(), AttributeValue::S(index.db_id.to_string()));
+        item.insert("index_key".into(), AttributeValue::S(sk));
+        item.insert("payload".into(), AttributeValue::B(payload));
+        self.put_raw(tables.indexes, item)?;
+        self.index_cache.write().remove(&index.db_id);
+        let _ = self.bump_epoch(cluster_id)?;
+        Ok(())
+    }
+
+    pub fn delete_index(
+        &self,
+        cluster_id: &str,
+        db_id: u32,
+        schema_name: &str,
+        index_name: &str,
+    ) -> RdbResult<()> {
+        let tables = self.ensure_tables()?;
+        let sk = format!(
+            "{}.{}",
+            schema_name.to_ascii_lowercase(),
+            index_name.to_ascii_lowercase()
+        );
+        self.delete_raw(tables.indexes, &db_id.to_string(), Some(&sk))?;
+        self.index_cache.write().remove(&db_id);
+        let _ = self.bump_epoch(cluster_id)?;
+        Ok(())
+    }
+
+    pub fn list_indexes(&self, db_id: u32) -> RdbResult<Vec<IndexMeta>> {
+        if let Some(cached) = self.index_cache.read().get(&db_id) {
+            return Ok(cached.clone());
+        }
+        let tables = self.ensure_tables()?;
+        let items = self.query_pk(tables.indexes, "db_id", &db_id.to_string())?;
+        let mut out = Vec::with_capacity(items.len());
+        for item in &items {
+            if let CatalogRecord::Index(ix) = decode_item_record(item)? {
+                out.push(ix);
+            }
+        }
+        self.index_cache.write().insert(db_id, out.clone());
+        Ok(out)
+    }
+
+    pub fn list_indexes_for_table(&self, db_id: u32, table_oid: u32) -> RdbResult<Vec<IndexMeta>> {
+        Ok(self
+            .list_indexes(db_id)?
+            .into_iter()
+            .filter(|ix| ix.table_oid == table_oid)
+            .collect())
+    }
+
+    pub fn get_role(&self, cluster_id: &str, role_name: &str) -> RdbResult<Option<RoleMeta>> {
+        let cid = normalize_ident(cluster_id, "default");
+        let tables = self.ensure_tables()?;
+        let Some(item) = self.get_raw(tables.roles, &cid, Some(&role_name.to_ascii_lowercase()))?
+        else {
+            return Ok(None);
+        };
+        match decode_item_record(&item)? {
+            CatalogRecord::Role(role) => Ok(Some(role)),
+            _ => Err(RdbError::internal("corrupt role catalog record")),
+        }
+    }
+
+    pub fn put_role(&self, role: &RoleMeta) -> RdbResult<()> {
+        let tables = self.ensure_tables()?;
+        let payload = encode_catalog_record(&CatalogRecord::Role(role.clone()))
+            .map_err(RdbError::from_model_error)?;
+        let mut item = BTreeMap::new();
+        item.insert(
+            "cluster_id".into(),
+            AttributeValue::S(role.cluster_id.clone()),
+        );
+        item.insert(
+            "role_name".into(),
+            AttributeValue::S(role.name.to_ascii_lowercase()),
+        );
+        item.insert("payload".into(), AttributeValue::B(payload));
+        self.put_raw(tables.roles, item)
+    }
+
+    pub fn delete_role(&self, cluster_id: &str, role_name: &str) -> RdbResult<()> {
+        let cid = normalize_ident(cluster_id, "default");
+        let tables = self.ensure_tables()?;
+        self.delete_raw(tables.roles, &cid, Some(&role_name.to_ascii_lowercase()))
+    }
+
+    pub fn list_roles(&self, cluster_id: &str) -> RdbResult<Vec<RoleMeta>> {
+        let cid = normalize_ident(cluster_id, "default");
+        let tables = self.ensure_tables()?;
+        let items = self.query_pk(tables.roles, "cluster_id", &cid)?;
+        let mut out = Vec::with_capacity(items.len());
+        for item in &items {
+            if let CatalogRecord::Role(r) = decode_item_record(item)? {
+                out.push(r);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn put_snapshot(&self, snap: &SnapshotMeta) -> RdbResult<()> {
+        let tables = self.ensure_tables()?;
+        let payload = encode_catalog_record(&CatalogRecord::Snapshot(snap.clone()))
+            .map_err(RdbError::from_model_error)?;
+        let mut item = BTreeMap::new();
+        item.insert("db_id".into(), AttributeValue::S(snap.db_id.to_string()));
+        item.insert(
+            "snapshot_id".into(),
+            AttributeValue::S(snap.snapshot_id.clone()),
+        );
+        item.insert("payload".into(), AttributeValue::B(payload));
+        self.put_raw(tables.snapshots, item)
+    }
+}

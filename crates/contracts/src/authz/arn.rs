@@ -233,6 +233,35 @@ fn validate_resource_by_service(service: &str, namespace: &str, resource: &str) 
                 return Err(Error::InvalidArgument("invalid PKI/SSH role ARN".into()));
             }
         }
+        "rds-db" => {
+            let Some(tail) = resource.strip_prefix("dbuser:") else {
+                return Err(Error::InvalidArgument(
+                    "RDS IAM DB ARN requires dbuser:<cluster>/<dbuser>".into(),
+                ));
+            };
+            let Some((cluster, dbuser)) = tail.split_once('/') else {
+                return Err(Error::InvalidArgument(
+                    "RDS IAM DB ARN requires dbuser:<cluster>/<dbuser>".into(),
+                ));
+            };
+            if cluster.is_empty()
+                || dbuser.is_empty()
+                || dbuser.contains('/')
+                || has_unsafe_path_segments(tail)
+            {
+                return Err(Error::InvalidArgument("invalid RDS IAM DB ARN".into()));
+            }
+        }
+        "rds" => {
+            let Some(cluster) = resource.strip_prefix("cluster:") else {
+                return Err(Error::InvalidArgument(
+                    "RDS ARN requires cluster:<cluster>".into(),
+                ));
+            };
+            if cluster.is_empty() || has_unsafe_path_segments(cluster) {
+                return Err(Error::InvalidArgument("invalid RDS cluster ARN".into()));
+            }
+        }
         _ => {
             if resource.split('/').any(|seg| seg == "..") {
                 return Err(Error::InvalidArgument(

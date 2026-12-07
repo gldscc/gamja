@@ -1,0 +1,491 @@
+//! SQL DDL statement execution: databases (`0ms` COW `TEMPLATE`), schemas, tables,
+//! secondary & `pgvector` indexes, extensions (`vector`, `aws_commons`, `aws_sqs`), and roles.
+
+mod index;
+
+use super::{RdbEngine, empty_result};
+use crate::{
+    catalog::{
+        ColumnDef, DatabaseMeta, RoleMeta, SchemaMeta, TableConstraint, TableMeta,
+        scram::hash_scram_sha256,
+    },
+    sql::ast::{AlterTableAction, Statement},
+    storage::branch_io::create_cow_branch,
+};
+use contracts::rdb::{
+    RdbCommandTag, RdbError, RdbErrorCode, RdbQueryResult, RdbResult, RdbSessionContext,
+};
+use index::CreateIndexParams;
+use model::time::now_ms;
+
+impl RdbEngine {
+    pub(super) fn exec_ddl(
+        &self,
+        session: &RdbSessionContext,
+        stmt: Statement,
+    ) -> RdbResult<RdbQueryResult> {
+        let cluster = &session.cluster;
+        self.catalog.ensure_bootstrap(cluster)?;
+        match stmt {
+            Statement::CreateDatabase {
+                name,
+                if_not_exists,
+                template,
+            } => self.exec_create_database(session, &name, if_not_exists, template.as_deref()),
+            Statement::DropDatabase { name, if_exists } => {
+                if self.catalog.get_database(cluster, &name)?.is_none() {
+                    if if_exists {
+                        return Ok(empty_result(RdbCommandTag::DropDatabase, session.tx_id));
+                    }
+                    return Err(RdbError::new(
+                        RdbErrorCode::InvalidCatalogName,
+                        format!("database \"{name}\" does not exist"),
+                    ));
+                }
+                self.catalog.delete_database(cluster, &name)?;
+                Ok(empty_result(RdbCommandTag::DropDatabase, session.tx_id))
+            }
+            Statement::CreateSchema {
+                name,
+                if_not_exists,
+            } => {
+                let db = self.catalog.require_database(cluster, &session.database)?;
+                if self.catalog.get_schema(db.db_id, &name)?.is_some() {
+                    if if_not_exists {
+                        return Ok(empty_result(RdbCommandTag::CreateSchema, session.tx_id));
+                    }
+                    return Err(RdbError::new(
+                        RdbErrorCode::DuplicateSchema,
+                        format!("schema \"{name}\" already exists"),
+                    ));
+                }
+                let oid = self.catalog.alloc_oid(cluster)?;
+                self.catalog.put_schema(&SchemaMeta {
+                    schema_oid: oid,
+                    db_id: db.db_id,
+                    name,
+                    owner: session.user.clone(),
+                })?;
+                Ok(empty_result(RdbCommandTag::CreateSchema, session.tx_id))
+            }
+            Statement::DropSchema {
+                name,
+                if_exists,
+                cascade,
+            } => {
+                let db = self.catalog.require_database(cluster, &session.database)?;
+                if self.catalog.get_schema(db.db_id, &name)?.is_none() {
+                    if if_exists {
+                        return Ok(empty_result(RdbCommandTag::DropSchema, session.tx_id));
+                    }
+                    return Err(RdbError::new(
+                        RdbErrorCode::InvalidSchemaName,
+                        format!("schema \"{name}\" does not exist"),
+                    ));
+                }
+                if cascade {
+                    for t in self.catalog.list_tables(db.db_id)? {
+                        if t.schema_name.eq_ignore_ascii_case(&name) {
+                            self.catalog.delete_table(
+                                cluster,
+                                db.db_id,
+                                &t.schema_name,
+                                &t.name,
+                            )?;
+                        }
+                    }
+                }
+                self.catalog.delete_schema(db.db_id, &name)?;
+                Ok(empty_result(RdbCommandTag::DropSchema, session.tx_id))
+            }
+            Statement::CreateTable {
+                schema,
+                name,
+                if_not_exists,
+                columns,
+                constraints,
+            } => self.exec_create_table(session, schema, name, if_not_exists, columns, constraints),
+            Statement::AlterTable {
+                schema,
+                name,
+                action,
+            } => self.exec_alter_table(session, schema, name, action),
+            Statement::DropTable {
+                schema,
+                name,
+                if_exists,
+            } => {
+                let db = self.catalog.require_database(cluster, &session.database)?;
+                let s = schema.unwrap_or_else(|| session.schema.clone());
+                let Some(tbl) = self.catalog.get_table(db.db_id, &s, &name)? else {
+                    if if_exists {
+                        return Ok(empty_result(RdbCommandTag::DropTable, session.tx_id));
+                    }
+                    return Err(RdbError::undefined_table(format!(
+                        "table \"{s}.{name}\" does not exist"
+                    )));
+                };
+                for ix in self
+                    .catalog
+                    .list_indexes_for_table(db.db_id, tbl.table_oid)?
+                {
+                    self.vector_indexes
+                        .drop_index((db.db_id, ix.index_oid), self.slab.as_ref());
+                    self.catalog
+                        .delete_index(cluster, db.db_id, &ix.schema_name, &ix.name)?;
+                }
+                self.catalog.delete_table(cluster, db.db_id, &s, &name)?;
+                Ok(empty_result(RdbCommandTag::DropTable, session.tx_id))
+            }
+            Statement::CreateIndex {
+                name,
+                if_not_exists,
+                unique,
+                schema,
+                table,
+                method,
+                columns,
+                vector_op_class,
+                ..
+            } => self.exec_create_index(
+                session,
+                CreateIndexParams {
+                    name,
+                    if_not_exists,
+                    unique,
+                    schema,
+                    table,
+                    method,
+                    columns,
+                    vector_op_class,
+                },
+            ),
+            Statement::DropIndex {
+                schema,
+                name,
+                if_exists,
+            } => {
+                let db = self.catalog.require_database(cluster, &session.database)?;
+                let s = schema.unwrap_or_else(|| session.schema.clone());
+                let existing = self.catalog.list_indexes(db.db_id)?.into_iter().find(|ix| {
+                    ix.schema_name.eq_ignore_ascii_case(&s) && ix.name.eq_ignore_ascii_case(&name)
+                });
+                match existing {
+                    Some(ix) => {
+                        self.vector_indexes
+                            .drop_index((db.db_id, ix.index_oid), self.slab.as_ref());
+                        self.catalog.delete_index(cluster, db.db_id, &s, &name)?;
+                        Ok(empty_result(RdbCommandTag::DropIndex, session.tx_id))
+                    }
+                    None if if_exists => Ok(empty_result(RdbCommandTag::DropIndex, session.tx_id)),
+                    None => Err(RdbError::undefined_object(format!(
+                        "index \"{name}\" does not exist"
+                    ))),
+                }
+            }
+            Statement::CreateExtension {
+                name,
+                if_not_exists,
+            } => self.exec_create_extension(session, &name, if_not_exists),
+            Statement::DropExtension { name, if_exists } => {
+                let mut db = self.catalog.require_database(cluster, &session.database)?;
+                let before = db.extensions.len();
+                db.extensions
+                    .retain(|e| !e.name.eq_ignore_ascii_case(&name));
+                if db.extensions.len() == before && !if_exists {
+                    return Err(RdbError::undefined_object(format!(
+                        "extension \"{name}\" does not exist"
+                    )));
+                }
+                self.catalog.put_database(&db)?;
+                Ok(empty_result(RdbCommandTag::DropExtension, session.tx_id))
+            }
+            Statement::CreateRole {
+                name,
+                can_login,
+                is_superuser,
+                password,
+            } => {
+                if self.catalog.get_role(cluster, &name)?.is_some() {
+                    return Err(RdbError::duplicate_object(format!(
+                        "role \"{name}\" already exists"
+                    )));
+                }
+                let verifier = password.as_deref().map(hash_scram_sha256).transpose()?;
+                let oid = self.catalog.alloc_oid(cluster)?;
+                self.catalog.put_role(&RoleMeta {
+                    role_oid: oid,
+                    cluster_id: cluster.clone(),
+                    name,
+                    can_login,
+                    is_superuser,
+                    scram_verifier: verifier,
+                    member_of: Vec::new(),
+                    created_at_ms: now_ms(),
+                })?;
+                Ok(empty_result(RdbCommandTag::CreateRole, session.tx_id))
+            }
+            Statement::AlterRole {
+                name,
+                can_login,
+                is_superuser,
+                password,
+            } => {
+                let mut role = self.catalog.get_role(cluster, &name)?.ok_or_else(|| {
+                    RdbError::undefined_object(format!("role \"{name}\" does not exist"))
+                })?;
+                if let Some(v) = can_login {
+                    role.can_login = v;
+                }
+                if let Some(v) = is_superuser {
+                    role.is_superuser = v;
+                }
+                if let Some(pw) = password {
+                    role.scram_verifier = Some(hash_scram_sha256(&pw)?);
+                }
+                self.catalog.put_role(&role)?;
+                Ok(empty_result(RdbCommandTag::AlterRole, session.tx_id))
+            }
+            Statement::DropRole { name, if_exists } => {
+                if self.catalog.get_role(cluster, &name)?.is_none() {
+                    if if_exists {
+                        return Ok(empty_result(RdbCommandTag::DropRole, session.tx_id));
+                    }
+                    return Err(RdbError::undefined_object(format!(
+                        "role \"{name}\" does not exist"
+                    )));
+                }
+                self.catalog.delete_role(cluster, &name)?;
+                Ok(empty_result(RdbCommandTag::DropRole, session.tx_id))
+            }
+            Statement::GrantRole { role, member } => {
+                if self.catalog.get_role(cluster, &role)?.is_none() {
+                    return Err(RdbError::undefined_object(format!(
+                        "role \"{role}\" does not exist"
+                    )));
+                }
+                let mut target = self.catalog.get_role(cluster, &member)?.ok_or_else(|| {
+                    RdbError::undefined_object(format!("role \"{member}\" does not exist"))
+                })?;
+                if !target
+                    .member_of
+                    .iter()
+                    .any(|r| r.eq_ignore_ascii_case(&role))
+                {
+                    target.member_of.push(role.to_ascii_lowercase());
+                    self.catalog.put_role(&target)?;
+                }
+                Ok(empty_result(RdbCommandTag::GrantRole, session.tx_id))
+            }
+            Statement::RevokeRole { role, member } => {
+                let mut target = self.catalog.get_role(cluster, &member)?.ok_or_else(|| {
+                    RdbError::undefined_object(format!("role \"{member}\" does not exist"))
+                })?;
+                target.member_of.retain(|r| !r.eq_ignore_ascii_case(&role));
+                self.catalog.put_role(&target)?;
+                Ok(empty_result(RdbCommandTag::RevokeRole, session.tx_id))
+            }
+            _ => Err(RdbError::internal("non-DDL statement passed to exec_ddl")),
+        }
+    }
+
+    fn exec_create_database(
+        &self,
+        session: &RdbSessionContext,
+        name: &str,
+        if_not_exists: bool,
+        template: Option<&str>,
+    ) -> RdbResult<RdbQueryResult> {
+        let cluster = &session.cluster;
+        if self.catalog.get_database(cluster, name)?.is_some() {
+            if if_not_exists {
+                return Ok(empty_result(RdbCommandTag::CreateDatabase, session.tx_id));
+            }
+            return Err(RdbError::new(
+                RdbErrorCode::DuplicateDatabase,
+                format!("database \"{name}\" already exists"),
+            ));
+        }
+
+        let db_id = self.catalog.alloc_oid(cluster)?;
+        if let Some(src_name) = template {
+            let src = self.catalog.require_database(cluster, src_name)?;
+            let root_db_id = src.parent_db_id.unwrap_or(src.db_id);
+            let branch_name = format!("rdb/{name}");
+            let mut stores = vec![self.store_for_table(root_db_id, 0)?];
+            for tbl in self.catalog.list_tables(src.db_id)? {
+                let st = self.store_for_table(root_db_id, tbl.table_oid)?;
+                if !stores.iter().any(|s| std::sync::Arc::ptr_eq(s, &st)) {
+                    stores.push(st);
+                }
+            }
+            let base_seq = self.tx_manager.current_commit_seq();
+            for st in &stores {
+                let _ =
+                    create_cow_branch(st, &branch_name, src.branch_id.as_deref(), name, base_seq)
+                        .map_err(RdbError::from_model_error)?;
+            }
+            let dst = DatabaseMeta {
+                db_id,
+                cluster_id: cluster.clone(),
+                name: name.to_owned(),
+                owner: session.user.clone(),
+                parent_db_id: Some(root_db_id),
+                branch_id: Some(branch_name),
+                base_snapshot_seq: base_seq,
+                extensions: src.extensions.clone(),
+                created_at_ms: now_ms(),
+            };
+            self.catalog.put_database(&dst)?;
+            self.catalog.clone_database_metadata(cluster, &src, &dst)?;
+        } else {
+            let db = DatabaseMeta {
+                db_id,
+                cluster_id: cluster.clone(),
+                name: name.to_owned(),
+                owner: session.user.clone(),
+                parent_db_id: None,
+                branch_id: None,
+                base_snapshot_seq: 0,
+                extensions: Vec::new(),
+                created_at_ms: now_ms(),
+            };
+            self.catalog.put_database(&db)?;
+            let schema_oid = self.catalog.alloc_oid(cluster)?;
+            self.catalog.put_schema(&SchemaMeta {
+                schema_oid,
+                db_id,
+                name: "public".into(),
+                owner: session.user.clone(),
+            })?;
+        }
+        Ok(empty_result(RdbCommandTag::CreateDatabase, session.tx_id))
+    }
+
+    fn exec_create_table(
+        &self,
+        session: &RdbSessionContext,
+        schema: Option<String>,
+        name: String,
+        if_not_exists: bool,
+        mut columns: Vec<ColumnDef>,
+        constraints: Vec<TableConstraint>,
+    ) -> RdbResult<RdbQueryResult> {
+        let cluster = &session.cluster;
+        let db = self.catalog.require_database(cluster, &session.database)?;
+        let s = schema.unwrap_or_else(|| session.schema.clone());
+        if self.catalog.get_table(db.db_id, &s, &name)?.is_some() {
+            if if_not_exists {
+                return Ok(empty_result(RdbCommandTag::CreateTable, session.tx_id));
+            }
+            return Err(RdbError::new(
+                RdbErrorCode::DuplicateTable,
+                format!("relation \"{s}.{name}\" already exists"),
+            ));
+        }
+
+        let mut pk_cols = Vec::new();
+        for (idx, c) in columns.iter().enumerate() {
+            if c.is_primary_key {
+                pk_cols.push(idx);
+            }
+        }
+        for con in &constraints {
+            if let TableConstraint::PrimaryKey {
+                columns: pk_names, ..
+            } = con
+            {
+                pk_cols.clear();
+                for col_name in pk_names {
+                    let idx = columns
+                        .iter()
+                        .position(|c| c.name.eq_ignore_ascii_case(col_name))
+                        .ok_or_else(|| {
+                            RdbError::undefined_column(format!(
+                                "PRIMARY KEY column \"{col_name}\" does not exist"
+                            ))
+                        })?;
+                    columns[idx].nullable = false;
+                    columns[idx].is_primary_key = true;
+                    pk_cols.push(idx);
+                }
+            }
+        }
+        let table_oid = self.catalog.alloc_oid(cluster)?;
+        let meta = TableMeta {
+            table_oid,
+            db_id: db.db_id,
+            schema_name: s,
+            name,
+            owner: session.user.clone(),
+            columns,
+            constraints,
+            primary_key_cols: pk_cols,
+            schema_version: 1,
+            created_at_ms: now_ms(),
+        };
+        self.catalog.put_table(cluster, &meta)?;
+        Ok(empty_result(RdbCommandTag::CreateTable, session.tx_id))
+    }
+
+    fn exec_alter_table(
+        &self,
+        session: &RdbSessionContext,
+        schema: Option<String>,
+        name: String,
+        action: AlterTableAction,
+    ) -> RdbResult<RdbQueryResult> {
+        let cluster = &session.cluster;
+        let db = self.catalog.require_database(cluster, &session.database)?;
+        let s = schema.unwrap_or_else(|| session.schema.clone());
+        let mut tbl = self
+            .catalog
+            .get_table(db.db_id, &s, &name)?
+            .ok_or_else(|| {
+                RdbError::undefined_table(format!("table \"{s}.{name}\" does not exist"))
+            })?;
+        let old_name = tbl.name.clone();
+        match action {
+            AlterTableAction::AddColumn(col) => {
+                if tbl.column_index(&col.name).is_some() {
+                    return Err(RdbError::duplicate_object(format!(
+                        "column \"{}\" already exists",
+                        col.name
+                    )));
+                }
+                tbl.columns.push(col);
+            }
+            AlterTableAction::DropColumn {
+                name: col_name,
+                if_exists,
+            } => {
+                if let Some(pos) = tbl.column_index(&col_name) {
+                    tbl.columns.remove(pos);
+                } else if !if_exists {
+                    return Err(RdbError::undefined_column(format!(
+                        "column \"{col_name}\" does not exist"
+                    )));
+                }
+            }
+            AlterTableAction::RenameColumn { old, new } => {
+                let pos = tbl.column_index(&old).ok_or_else(|| {
+                    RdbError::undefined_column(format!("column \"{old}\" does not exist"))
+                })?;
+                tbl.columns[pos].name = new;
+            }
+            AlterTableAction::RenameTable(new_name) => {
+                tbl.name = new_name;
+            }
+            AlterTableAction::AddConstraint(con) => {
+                tbl.constraints.push(con);
+            }
+        }
+        tbl.schema_version = tbl.schema_version.saturating_add(1);
+        if tbl.name != old_name {
+            self.catalog
+                .delete_table(cluster, db.db_id, &s, &old_name)?;
+        }
+        self.catalog.put_table(cluster, &tbl)?;
+        Ok(empty_result(RdbCommandTag::AlterTable, session.tx_id))
+    }
+}

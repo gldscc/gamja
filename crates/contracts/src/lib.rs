@@ -49,6 +49,8 @@ pub mod projection_rpc;
 pub mod puts;
 #[cfg(feature = "control")]
 pub mod quarantine;
+#[cfg(feature = "rdb")]
+pub mod rdb;
 pub mod redact;
 #[cfg(feature = "object")]
 pub mod registry;

@@ -7,6 +7,7 @@ mod metadata;
 mod objects;
 mod pool;
 mod pool_wrappers;
+pub mod rdb;
 pub(crate) mod slab;
 pub mod sqs;
 mod table;
@@ -23,6 +24,7 @@ pub use pool::{
     AgentEndpoint, AgentPool, AgentPoolConfig, DirectPeerPool, PooledAgentClient,
     PooledCatalogClient, PooledFilesClient, PooledObjectClient,
 };
+pub use rdb::RdbPeerClient;
 pub use slab::{SlabAppendItem, SlabClient};
 pub use sqs::SqsRpcClient;
 pub use table::TableClient;

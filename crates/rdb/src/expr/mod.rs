@@ -1,0 +1,501 @@
+//! SQL expression evaluator supporting arithmetic, 3-valued boolean logic, `IN`/`BETWEEN`/`LIKE`,
+//! `CASE WHEN`, JSONB `->`/`->>`, `pgvector` `<->`/`<=>`/`<#>`, `COALESCE`, `NOW()`,
+//! `aws_commons.create_sqs_queue_arn`, and `aws_sqs.send_message` transactional outbox staging.
+
+pub mod cast;
+pub mod jsonb;
+
+use crate::sql::ast::{BinaryOp, Expr, UnaryOp};
+use cast::{cast_value, compare_values, like_match, to_f64, to_i64, to_vector};
+use contracts::rdb::{
+    RdbError, RdbErrorCode, RdbOutboxMessage, RdbResult, RdbSessionContext, RdbValue,
+};
+use jsonb::eval_jsonb_arrow;
+use std::cmp::Ordering;
+
+/// Bound column metadata + values for evaluating expressions against a row (or joined row).
+pub struct EvalRow<'a> {
+    pub columns: &'a [(Option<String>, String)],
+    pub values: &'a [RdbValue],
+}
+
+impl<'a> EvalRow<'a> {
+    pub fn empty() -> Self {
+        Self {
+            columns: &[],
+            values: &[],
+        }
+    }
+
+    pub fn lookup(&self, table: Option<&str>, col: &str) -> RdbResult<RdbValue> {
+        for ((tbl, name), val) in self.columns.iter().zip(self.values.iter()) {
+            if !name.eq_ignore_ascii_case(col) {
+                continue;
+            }
+            match (table, tbl) {
+                (Some(req), Some(actual)) if req.eq_ignore_ascii_case(actual) => {
+                    return Ok(val.clone());
+                }
+                (None, _) => return Ok(val.clone()),
+                _ => {}
+            }
+        }
+        Err(RdbError::undefined_column(format!(
+            "column \"{}\" does not exist",
+            match table {
+                Some(t) => format!("{t}.{col}"),
+                None => col.to_owned(),
+            }
+        )))
+    }
+}
+
+/// Evaluation context carrying bound `$N` parameters, session metadata, region, and outbox collector.
+pub struct EvalContext<'a> {
+    pub session: &'a RdbSessionContext,
+    pub params: &'a [RdbValue],
+    pub region: &'a str,
+    pub outbox: &'a mut Vec<RdbOutboxMessage>,
+}
+
+/// Evaluate `expr` against `row` and `ctx`.
+pub fn eval_expr(expr: &Expr, row: &EvalRow<'_>, ctx: &mut EvalContext<'_>) -> RdbResult<RdbValue> {
+    match expr {
+        Expr::Literal(v) => Ok(v.clone()),
+        Expr::Param(idx) => ctx
+            .params
+            .get(idx.saturating_sub(1))
+            .cloned()
+            .ok_or_else(|| RdbError::invalid_text_rep(format!("missing bind parameter ${idx}"))),
+        Expr::Column { table, name } => row.lookup(table.as_deref(), name),
+        Expr::Unary { op, expr } => {
+            let v = eval_expr(expr, row, ctx)?;
+            if v.is_null() {
+                return Ok(RdbValue::Null);
+            }
+            match op {
+                UnaryOp::Not => Ok(RdbValue::Bool(!as_bool(&v)?)),
+                UnaryOp::Pos => Ok(v),
+                UnaryOp::Neg => match v {
+                    RdbValue::Int2(n) => Ok(RdbValue::Int2(n.wrapping_neg())),
+                    RdbValue::Int4(n) => Ok(RdbValue::Int4(n.wrapping_neg())),
+                    RdbValue::Int8(n) => Ok(RdbValue::Int8(n.wrapping_neg())),
+                    RdbValue::Float4(f) => Ok(RdbValue::Float4(-f)),
+                    RdbValue::Float8(f) => Ok(RdbValue::Float8(-f)),
+                    _ => Err(RdbError::datatype_mismatch(
+                        "cannot negate non-numeric value",
+                    )),
+                },
+            }
+        }
+        Expr::IsNull { expr, negated } => {
+            let v = eval_expr(expr, row, ctx)?;
+            Ok(RdbValue::Bool(if *negated {
+                !v.is_null()
+            } else {
+                v.is_null()
+            }))
+        }
+        Expr::Cast { expr, target } => {
+            let v = eval_expr(expr, row, ctx)?;
+            cast_value(&v, target)
+        }
+        Expr::InList {
+            expr,
+            list,
+            negated,
+        } => {
+            let lhs = eval_expr(expr, row, ctx)?;
+            if lhs.is_null() {
+                return Ok(RdbValue::Null);
+            }
+            let mut saw_null = false;
+            for item in list {
+                let rhs = eval_expr(item, row, ctx)?;
+                if rhs.is_null() {
+                    saw_null = true;
+                    continue;
+                }
+                if compare_values(&lhs, &rhs) == Ordering::Equal {
+                    return Ok(RdbValue::Bool(!*negated));
+                }
+            }
+            if saw_null {
+                Ok(RdbValue::Null)
+            } else {
+                Ok(RdbValue::Bool(*negated))
+            }
+        }
+        Expr::Between {
+            expr,
+            low,
+            high,
+            negated,
+        } => {
+            let v = eval_expr(expr, row, ctx)?;
+            let lo = eval_expr(low, row, ctx)?;
+            let hi = eval_expr(high, row, ctx)?;
+            if v.is_null() || lo.is_null() || hi.is_null() {
+                return Ok(RdbValue::Null);
+            }
+            let inside = compare_values(&v, &lo) != Ordering::Less
+                && compare_values(&v, &hi) != Ordering::Greater;
+            Ok(RdbValue::Bool(if *negated { !inside } else { inside }))
+        }
+        Expr::Case {
+            operand,
+            when_then,
+            else_expr,
+        } => {
+            let op_val = match operand {
+                Some(e) => Some(eval_expr(e, row, ctx)?),
+                None => None,
+            };
+            for (cond, result) in when_then {
+                let matched = match &op_val {
+                    Some(ov) => {
+                        let cv = eval_expr(cond, row, ctx)?;
+                        !ov.is_null() && !cv.is_null() && compare_values(ov, &cv) == Ordering::Equal
+                    }
+                    None => is_truthy(&eval_expr(cond, row, ctx)?),
+                };
+                if matched {
+                    return eval_expr(result, row, ctx);
+                }
+            }
+            match else_expr {
+                Some(e) => eval_expr(e, row, ctx),
+                None => Ok(RdbValue::Null),
+            }
+        }
+        Expr::Array(elems) => {
+            let mut out = Vec::with_capacity(elems.len());
+            for e in elems {
+                out.push(eval_expr(e, row, ctx)?);
+            }
+            Ok(RdbValue::Array(out))
+        }
+        Expr::Binary { left, op, right } => eval_binary(*op, left, right, row, ctx),
+        Expr::Function {
+            schema, name, args, ..
+        } => eval_function(schema.as_deref(), name, args, row, ctx),
+    }
+}
+
+fn eval_binary(
+    op: BinaryOp,
+    left: &Expr,
+    right: &Expr,
+    row: &EvalRow<'_>,
+    ctx: &mut EvalContext<'_>,
+) -> RdbResult<RdbValue> {
+    if matches!(op, BinaryOp::And | BinaryOp::Or) {
+        let lv = eval_expr(left, row, ctx)?;
+        let rv = eval_expr(right, row, ctx)?;
+        let lb = if lv.is_null() {
+            None
+        } else {
+            Some(as_bool(&lv)?)
+        };
+        let rb = if rv.is_null() {
+            None
+        } else {
+            Some(as_bool(&rv)?)
+        };
+        let res = match op {
+            BinaryOp::And => match (lb, rb) {
+                (Some(false), _) | (_, Some(false)) => Some(false),
+                (Some(true), Some(true)) => Some(true),
+                _ => None,
+            },
+            BinaryOp::Or => match (lb, rb) {
+                (Some(true), _) | (_, Some(true)) => Some(true),
+                (Some(false), Some(false)) => Some(false),
+                _ => None,
+            },
+            _ => unreachable!(),
+        };
+        return Ok(res.map_or(RdbValue::Null, RdbValue::Bool));
+    }
+
+    let lv = eval_expr(left, row, ctx)?;
+    let rv = eval_expr(right, row, ctx)?;
+    if matches!(op, BinaryOp::JsonArrow | BinaryOp::JsonArrowText) {
+        return eval_jsonb_arrow(&lv, &rv, op == BinaryOp::JsonArrowText);
+    }
+    if lv.is_null() || rv.is_null() {
+        return Ok(RdbValue::Null);
+    }
+
+    match op {
+        BinaryOp::Eq => Ok(RdbValue::Bool(compare_values(&lv, &rv) == Ordering::Equal)),
+        BinaryOp::NotEq => Ok(RdbValue::Bool(compare_values(&lv, &rv) != Ordering::Equal)),
+        BinaryOp::Lt => Ok(RdbValue::Bool(compare_values(&lv, &rv) == Ordering::Less)),
+        BinaryOp::LtEq => Ok(RdbValue::Bool(
+            compare_values(&lv, &rv) != Ordering::Greater,
+        )),
+        BinaryOp::Gt => Ok(RdbValue::Bool(
+            compare_values(&lv, &rv) == Ordering::Greater,
+        )),
+        BinaryOp::GtEq => Ok(RdbValue::Bool(compare_values(&lv, &rv) != Ordering::Less)),
+        BinaryOp::Concat => Ok(RdbValue::Text(format!(
+            "{}{}",
+            lv.to_pg_text().unwrap_or_default(),
+            rv.to_pg_text().unwrap_or_default()
+        ))),
+        BinaryOp::Like | BinaryOp::ILike => {
+            let s = lv.to_pg_text().unwrap_or_default();
+            let pat = rv.to_pg_text().unwrap_or_default();
+            Ok(RdbValue::Bool(like_match(&s, &pat, op == BinaryOp::ILike)))
+        }
+        BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
+            eval_arithmetic(op, &lv, &rv)
+        }
+        BinaryOp::VecL2 | BinaryOp::VecCosine | BinaryOp::VecInner => {
+            let a = to_vector(&lv)?;
+            let b = to_vector(&rv)?;
+            if a.len() != b.len() {
+                return Err(RdbError::invalid_text_rep(format!(
+                    "different vector dimensions {} and {}",
+                    a.len(),
+                    b.len()
+                )));
+            }
+            let dist = match op {
+                // pgvector `<->` returns Euclidean (L2) distance = sqrt(sum((a-b)^2)).
+                BinaryOp::VecL2 => vector::simd::l2_squared_f32(&a, &b).sqrt(),
+                // pgvector `<=>` returns cosine distance = 1 - cosine_similarity.
+                BinaryOp::VecCosine => vector::simd::cosine_distance_f32(&a, &b),
+                // pgvector `<#>` returns negative inner product = -dot(a, b).
+                BinaryOp::VecInner => -vector::simd::dot_f32(&a, &b),
+                _ => unreachable!(),
+            };
+            Ok(RdbValue::Float8(dist as f64))
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn eval_arithmetic(op: BinaryOp, lv: &RdbValue, rv: &RdbValue) -> RdbResult<RdbValue> {
+    let both_int = matches!(
+        (lv, rv),
+        (
+            RdbValue::Int2(_) | RdbValue::Int4(_) | RdbValue::Int8(_),
+            RdbValue::Int2(_) | RdbValue::Int4(_) | RdbValue::Int8(_)
+        )
+    );
+    if both_int {
+        let a = to_i64(lv)?;
+        let b = to_i64(rv)?;
+        let res = match op {
+            BinaryOp::Add => a
+                .checked_add(b)
+                .ok_or_else(|| RdbError::invalid_text_rep("integer overflow"))?,
+            BinaryOp::Sub => a
+                .checked_sub(b)
+                .ok_or_else(|| RdbError::invalid_text_rep("integer overflow"))?,
+            BinaryOp::Mul => a
+                .checked_mul(b)
+                .ok_or_else(|| RdbError::invalid_text_rep("integer overflow"))?,
+            BinaryOp::Div => {
+                if b == 0 {
+                    return Err(RdbError::new(
+                        RdbErrorCode::DivisionByZero,
+                        "division by zero",
+                    ));
+                }
+                a / b
+            }
+            BinaryOp::Mod => {
+                if b == 0 {
+                    return Err(RdbError::new(
+                        RdbErrorCode::DivisionByZero,
+                        "division by zero",
+                    ));
+                }
+                a % b
+            }
+            _ => unreachable!(),
+        };
+        return Ok(RdbValue::Int8(res));
+    }
+    let a = to_f64(lv)?;
+    let b = to_f64(rv)?;
+    let res = match op {
+        BinaryOp::Add => a + b,
+        BinaryOp::Sub => a - b,
+        BinaryOp::Mul => a * b,
+        BinaryOp::Div => {
+            if b == 0.0 {
+                return Err(RdbError::new(
+                    RdbErrorCode::DivisionByZero,
+                    "division by zero",
+                ));
+            }
+            a / b
+        }
+        BinaryOp::Mod => {
+            if b == 0.0 {
+                return Err(RdbError::new(
+                    RdbErrorCode::DivisionByZero,
+                    "division by zero",
+                ));
+            }
+            a % b
+        }
+        _ => unreachable!(),
+    };
+    Ok(RdbValue::Float8(res))
+}
+
+fn eval_function(
+    schema: Option<&str>,
+    name: &str,
+    args: &[Expr],
+    row: &EvalRow<'_>,
+    ctx: &mut EvalContext<'_>,
+) -> RdbResult<RdbValue> {
+    let lname = name.to_ascii_lowercase();
+    if let Some(s) = schema {
+        let lschema = s.to_ascii_lowercase();
+        if lschema == "aws_commons" && lname == "create_sqs_queue_arn" {
+            let mut vals = Vec::with_capacity(args.len());
+            for a in args {
+                vals.push(eval_expr(a, row, ctx)?);
+            }
+            let queue_name = vals.first().and_then(RdbValue::to_pg_text).ok_or_else(|| {
+                RdbError::invalid_text_rep("create_sqs_queue_arn requires queue_name")
+            })?;
+            let region = vals
+                .get(1)
+                .and_then(RdbValue::to_pg_text)
+                .unwrap_or_else(|| ctx.region.to_owned());
+            let account = vals
+                .get(2)
+                .and_then(RdbValue::to_pg_text)
+                .unwrap_or_else(|| "000000000000".to_owned());
+            return Ok(RdbValue::Text(format!(
+                "arn:aws:sqs:{region}:{account}:{queue_name}"
+            )));
+        }
+        if lschema == "aws_sqs" && lname == "send_message" {
+            let mut vals = Vec::with_capacity(args.len());
+            for a in args {
+                vals.push(eval_expr(a, row, ctx)?);
+            }
+            let queue = vals.first().and_then(RdbValue::to_pg_text).ok_or_else(|| {
+                RdbError::invalid_text_rep("aws_sqs.send_message requires queue_url_or_arn")
+            })?;
+            let body = vals.get(1).and_then(RdbValue::to_pg_text).ok_or_else(|| {
+                RdbError::invalid_text_rep("aws_sqs.send_message requires message_body")
+            })?;
+            let group_id = vals.get(2).and_then(RdbValue::to_pg_text);
+            let dedup_id = vals.get(3).and_then(RdbValue::to_pg_text);
+            ctx.outbox.push(RdbOutboxMessage {
+                queue_url_or_arn: queue,
+                body,
+                message_group_id: group_id,
+                message_deduplication_id: dedup_id,
+            });
+            return Ok(RdbValue::Text("staged".into()));
+        }
+    }
+
+    match lname.as_str() {
+        "coalesce" => {
+            for a in args {
+                let v = eval_expr(a, row, ctx)?;
+                if !v.is_null() {
+                    return Ok(v);
+                }
+            }
+            Ok(RdbValue::Null)
+        }
+        "nullif" => {
+            if args.len() != 2 {
+                return Err(RdbError::syntax("NULLIF requires 2 arguments"));
+            }
+            let a = eval_expr(&args[0], row, ctx)?;
+            let b = eval_expr(&args[1], row, ctx)?;
+            if !a.is_null() && !b.is_null() && compare_values(&a, &b) == Ordering::Equal {
+                Ok(RdbValue::Null)
+            } else {
+                Ok(a)
+            }
+        }
+        "now" | "clock_timestamp" | "statement_timestamp" | "transaction_timestamp" => Ok(
+            RdbValue::Timestamptz((model::time::now_ms() as i64).saturating_mul(1000)),
+        ),
+        "current_database" => Ok(RdbValue::Text(ctx.session.database.clone())),
+        "current_schema" => Ok(RdbValue::Text(ctx.session.schema.clone())),
+        "current_user" | "session_user" => Ok(RdbValue::Text(ctx.session.user.clone())),
+        "version" => Ok(RdbValue::Text(
+            "PostgreSQL 16.4 (Gamja Aurora-Compatible Distributed MVCC RDB)".into(),
+        )),
+        "lower" => eval_unary_text(args, row, ctx, |s| RdbValue::Text(s.to_lowercase())),
+        "upper" => eval_unary_text(args, row, ctx, |s| RdbValue::Text(s.to_uppercase())),
+        "length" | "char_length" | "character_length" => {
+            eval_unary_text(args, row, ctx, |s| RdbValue::Int4(s.chars().count() as i32))
+        }
+        "octet_length" => {
+            if args.len() != 1 {
+                return Err(RdbError::syntax("octet_length requires 1 argument"));
+            }
+            let v = eval_expr(&args[0], row, ctx)?;
+            Ok(match v {
+                RdbValue::Null => RdbValue::Null,
+                RdbValue::Bytea(b) => RdbValue::Int4(b.len() as i32),
+                other => RdbValue::Int4(other.to_pg_text().unwrap_or_default().len() as i32),
+            })
+        }
+        "trim" | "btrim" => {
+            eval_unary_text(args, row, ctx, |s| RdbValue::Text(s.trim().to_owned()))
+        }
+        "abs" => {
+            if args.len() != 1 {
+                return Err(RdbError::syntax("abs requires 1 argument"));
+            }
+            let v = eval_expr(&args[0], row, ctx)?;
+            Ok(match v {
+                RdbValue::Null => RdbValue::Null,
+                RdbValue::Int2(n) => RdbValue::Int2(n.abs()),
+                RdbValue::Int4(n) => RdbValue::Int4(n.abs()),
+                RdbValue::Int8(n) => RdbValue::Int8(n.abs()),
+                RdbValue::Float4(f) => RdbValue::Float4(f.abs()),
+                RdbValue::Float8(f) => RdbValue::Float8(f.abs()),
+                _ => return Err(RdbError::datatype_mismatch("abs requires numeric argument")),
+            })
+        }
+        _ => Err(RdbError::new(
+            RdbErrorCode::UndefinedFunction,
+            format!("function {name}() does not exist"),
+        )),
+    }
+}
+
+fn eval_unary_text(
+    args: &[Expr],
+    row: &EvalRow<'_>,
+    ctx: &mut EvalContext<'_>,
+    f: impl FnOnce(&str) -> RdbValue,
+) -> RdbResult<RdbValue> {
+    if args.len() != 1 {
+        return Err(RdbError::syntax("function requires 1 argument"));
+    }
+    let v = eval_expr(&args[0], row, ctx)?;
+    match v.to_pg_text() {
+        Some(s) => Ok(f(&s)),
+        None => Ok(RdbValue::Null),
+    }
+}
+
+pub fn as_bool(v: &RdbValue) -> RdbResult<bool> {
+    match v {
+        RdbValue::Bool(b) => Ok(*b),
+        _ => Err(RdbError::datatype_mismatch("expected boolean expression")),
+    }
+}
+
+pub fn is_truthy(v: &RdbValue) -> bool {
+    matches!(v, RdbValue::Bool(true))
+}

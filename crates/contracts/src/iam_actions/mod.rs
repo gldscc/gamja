@@ -5,7 +5,8 @@
 
 mod defs;
 pub use defs::{
-    dynamodb, gamja, gamjavector, kms, peer, pki, s3, secretsmanager, sqs, ssh, sts, vector,
+    dynamodb, gamja, gamjavector, kms, peer, pki, rds_data, rds_db, s3, secretsmanager, sqs, ssh,
+    sts, vector,
 };
 
 /// Typed metadata describing one canonical IAM action in [`ACTION_CATALOG`].
@@ -121,6 +122,8 @@ pub const KNOWN_SERVICES: &[&str] = &[
     "kms",
     "pki",
     "ssh",
+    "rds-db",
+    "rds-data",
 ];
 
 /// Complete typed catalog of every non-wildcard action recognized by Gamja Authz.
@@ -461,6 +464,13 @@ pub const ACTION_CATALOG: &[ActionSpec] = &[
     // pki & ssh
     spec(pki::ISSUE_CERTIFICATE, "role", false, &[]),
     spec(ssh::SIGN_KEY, "role", false, &[]),
+    // rds-db & rds-data
+    spec(rds_db::CONNECT, "dbuser", false, &[]),
+    spec(rds_data::EXECUTE_STATEMENT, "cluster", false, &[]),
+    spec(rds_data::BATCH_EXECUTE_STATEMENT, "cluster", false, &[]),
+    spec(rds_data::BEGIN_TRANSACTION, "cluster", false, &[]),
+    spec(rds_data::COMMIT_TRANSACTION, "cluster", false, &[]),
+    spec(rds_data::ROLLBACK_TRANSACTION, "cluster", false, &[]),
 ];
 
 /// Look up a canonical [`ActionSpec`] case-insensitively by full `"service:Action"` name.
@@ -564,6 +574,8 @@ mod tests {
             "shield",
             "peer",
             "gamja",
+            "rds-db",
+            "rds-data",
         ] {
             let prefix = format!("{svc}:");
             assert!(

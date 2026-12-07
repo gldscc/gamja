@@ -126,9 +126,18 @@ pub(super) fn init_data_services(
     let sqs_extension = crate::runtime::sqs::build_sqs_extension(
         owner.raw_store(),
         Arc::clone(&storage.slab_plane.fabric) as Arc<dyn contracts::slab::SlabPort>,
-        opened_tables.table_port,
-        opened_tables.ensure_port,
+        Arc::clone(&opened_tables.table_port),
+        Arc::clone(&opened_tables.ensure_port),
     );
+    let rdb_extension =
+        crate::runtime::rdb::build_rdb_extension(crate::runtime::rdb::RdbExtensionDeps {
+            single_store: owner.raw_store(),
+            microstore_router: storage.microstore_router.clone(),
+            slab: Arc::clone(&storage.slab_plane.fabric) as Arc<dyn contracts::slab::SlabPort>,
+            table: opened_tables.table_port,
+            ensure: opened_tables.ensure_port,
+            sqs: Arc::clone(sqs_extension.engine()) as Arc<dyn contracts::sqs::SqsPort>,
+        });
     let projection_rpc = Arc::new(AgentProjectionRpc::new(owner.pool().projection_store()));
 
     let services = MultiplexServices::default()
@@ -137,6 +146,7 @@ pub(super) fn init_data_services(
         .with_table(opened_tables.services)
         .with_extension(&storage.slab_plane.rpc_extension())?
         .with_extension(&sqs_extension)?
+        .with_extension(&rdb_extension)?
         .with_extension(&ProjectionRpcExtension::new(projection_rpc))?;
     let has_tls = storage.tls_tuple().is_some();
     let (block_handle, block_router, services) = attach_block_services(

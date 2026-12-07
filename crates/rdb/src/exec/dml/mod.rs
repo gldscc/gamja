@@ -1,0 +1,563 @@
+//! SQL DML execution: `INSERT` (defaults, `SERIAL`/`IDENTITY`, constraints, `ON CONFLICT`,
+//! `RETURNING`), `UPDATE`, `DELETE`, and `COPY FROM STDIN` / `COPY TO STDOUT`.
+
+mod constraints;
+
+use super::{RdbEngine, eval_projection_row, table_eval_columns};
+use crate::{
+    catalog::{DatabaseMeta, IndexMeta, TableMeta},
+    expr::{EvalContext, EvalRow, cast::cast_value, eval_expr, is_truthy},
+    sql::{
+        ast::{DeleteStmt, InsertStmt, OnConflictAction, UpdateStmt},
+        parse_expr_str,
+    },
+    storage::{
+        keys::{table_row_key, table_row_prefix},
+        tuple::{collect_toast_ptrs, encode_tuple},
+    },
+};
+use contracts::rdb::{
+    RdbColumnMeta, RdbColumnType, RdbCommandTag, RdbCopyOutResp, RdbError, RdbErrorCode,
+    RdbQueryResult, RdbResult, RdbRow, RdbSessionContext, RdbTxId, RdbValue,
+};
+
+pub(super) struct DmlTableCtx<'a> {
+    pub(super) tx_id: RdbTxId,
+    pub(super) db: &'a DatabaseMeta,
+    pub(super) root_db_id: u32,
+    pub(super) tbl: &'a TableMeta,
+    pub(super) col_types: &'a [RdbColumnType],
+    pub(super) indexes: &'a [IndexMeta],
+}
+
+pub(super) struct ReplaceRowInput<'a> {
+    pub(super) old_row_key: &'a [u8],
+    pub(super) old_pk: &'a [u8],
+    pub(super) old_bytes: &'a [u8],
+    pub(super) old_vals: &'a [RdbValue],
+    pub(super) new_vals: &'a [RdbValue],
+}
+
+impl RdbEngine {
+    pub(super) async fn exec_insert(
+        &self,
+        session: &RdbSessionContext,
+        stmt: InsertStmt,
+        params: &[RdbValue],
+    ) -> RdbResult<RdbQueryResult> {
+        let (db, tbl, indexes) =
+            self.resolve_table_and_indexes(session, stmt.schema.as_deref(), &stmt.table)?;
+        let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
+        let col_types: Vec<RdbColumnType> =
+            tbl.columns.iter().map(|c| c.col_type.clone()).collect();
+        let (tx_id, autocommit) = self.ensure_write_tx(session, &db, tbl.table_oid)?;
+        let dctx = DmlTableCtx {
+            tx_id,
+            db: &db,
+            root_db_id,
+            tbl: &tbl,
+            col_types: &col_types,
+            indexes: &indexes,
+        };
+        let res = self.exec_insert_in_tx(session, &dctx, &stmt, params);
+        self.finalize_write_tx(tx_id, autocommit, res).await
+    }
+
+    fn exec_insert_in_tx(
+        &self,
+        session: &RdbSessionContext,
+        dctx: &DmlTableCtx<'_>,
+        stmt: &InsertStmt,
+        params: &[RdbValue],
+    ) -> RdbResult<RdbQueryResult> {
+        let target_cols: Vec<usize> = match &stmt.columns {
+            Some(names) => names
+                .iter()
+                .map(|n| {
+                    dctx.tbl.column_index(n).ok_or_else(|| {
+                        RdbError::undefined_column(format!("column \"{n}\" does not exist"))
+                    })
+                })
+                .collect::<RdbResult<Vec<_>>>()?,
+            None => (0..dctx.tbl.columns.len()).collect(),
+        };
+
+        let mut affected = 0u64;
+        let mut ret_cols: Vec<RdbColumnMeta> = Vec::new();
+        let mut ret_rows: Vec<RdbRow> = Vec::new();
+        let eval_cols = table_eval_columns(dctx.tbl, None);
+
+        for raw_row in &stmt.rows {
+            if raw_row.len() != target_cols.len() {
+                return Err(RdbError::syntax(
+                    "INSERT has more or fewer expressions than target columns",
+                ));
+            }
+            let mut values = vec![RdbValue::Null; dctx.tbl.columns.len()];
+            let mut provided = vec![false; dctx.tbl.columns.len()];
+            let mut staged_outbox = Vec::new();
+            for (&col_idx, expr) in target_cols.iter().zip(raw_row.iter()) {
+                let mut ctx = EvalContext {
+                    session,
+                    params,
+                    region: &self.config.region,
+                    outbox: &mut staged_outbox,
+                };
+                let val = eval_expr(expr, &EvalRow::empty(), &mut ctx)?;
+                values[col_idx] = cast_value(&val, &dctx.tbl.columns[col_idx].col_type)?;
+                provided[col_idx] = true;
+            }
+            for (idx, col) in dctx.tbl.columns.iter().enumerate() {
+                if !provided[idx] || (values[idx].is_null() && (col.is_serial || col.is_identity)) {
+                    if col.is_serial || col.is_identity {
+                        let seq = self.next_sequence_value(dctx, idx as u16)?;
+                        values[idx] = cast_value(&RdbValue::Int8(seq), &col.col_type)?;
+                    } else if let Some(def_sql) = &col.default_sql {
+                        let def_expr = parse_expr_str(def_sql)?;
+                        let mut ctx = EvalContext {
+                            session,
+                            params,
+                            region: &self.config.region,
+                            outbox: &mut staged_outbox,
+                        };
+                        let val = eval_expr(&def_expr, &EvalRow::empty(), &mut ctx)?;
+                        values[idx] = cast_value(&val, &col.col_type)?;
+                    }
+                }
+            }
+            self.stage_outbox_in_tx(dctx.tx_id, staged_outbox)?;
+            self.validate_row_constraints(session, dctx, &values, params)?;
+
+            let pk_bytes = self.compute_pk_bytes(dctx, &values)?;
+            let row_key = table_row_key(dctx.root_db_id, dctx.tbl.table_oid, &pk_bytes);
+
+            let existing = self.find_conflict_row(dctx, &row_key, &values)?;
+            if let Some((conflict_key, conflict_pk, conflict_bytes, conflict_vals)) = existing {
+                let Some(on_conflict) = &stmt.on_conflict else {
+                    return Err(RdbError::unique_violation(format!(
+                        "duplicate key value violates unique constraint on table \"{}\"",
+                        dctx.tbl.name
+                    )));
+                };
+                match &on_conflict.action {
+                    OnConflictAction::DoNothing => continue,
+                    OnConflictAction::DoUpdate(assignments) => {
+                        let mut updated = conflict_vals.clone();
+                        let mut merged_cols = eval_cols.clone();
+                        let mut merged_vals = conflict_vals.clone();
+                        for (c, v) in dctx.tbl.columns.iter().zip(values.iter()) {
+                            merged_cols.push((Some("excluded".into()), c.name.clone()));
+                            merged_vals.push(v.clone());
+                        }
+                        let mut outbox = Vec::new();
+                        for (col_name, expr) in assignments {
+                            let cidx = dctx.tbl.column_index(col_name).ok_or_else(|| {
+                                RdbError::undefined_column(format!(
+                                    "column \"{col_name}\" does not exist"
+                                ))
+                            })?;
+                            let erow = EvalRow {
+                                columns: &merged_cols,
+                                values: &merged_vals,
+                            };
+                            let mut ctx = EvalContext {
+                                session,
+                                params,
+                                region: &self.config.region,
+                                outbox: &mut outbox,
+                            };
+                            let v = eval_expr(expr, &erow, &mut ctx)?;
+                            updated[cidx] = cast_value(&v, &dctx.tbl.columns[cidx].col_type)?;
+                        }
+                        self.stage_outbox_in_tx(dctx.tx_id, outbox)?;
+                        self.validate_row_constraints(session, dctx, &updated, params)?;
+                        self.replace_row_in_tx(
+                            dctx,
+                            ReplaceRowInput {
+                                old_row_key: &conflict_key,
+                                old_pk: &conflict_pk,
+                                old_bytes: &conflict_bytes,
+                                old_vals: &conflict_vals,
+                                new_vals: &updated,
+                            },
+                        )?;
+                        affected += 1;
+                        if !stmt.returning.is_empty() {
+                            let (cols, row) = eval_projection_row(
+                                &stmt.returning,
+                                &eval_cols,
+                                &updated,
+                                session,
+                                params,
+                                &self.config.region,
+                            )?;
+                            ret_cols = cols;
+                            ret_rows.push(row);
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            let enc = encode_tuple(
+                dctx.tbl.schema_version,
+                dctx.col_types,
+                &values,
+                self.slab.as_ref(),
+            )
+            .map_err(RdbError::from_model_error)?;
+            self.tx_manager.with_tx_mut(dctx.tx_id, |tx| {
+                tx.stage_put(row_key.clone(), enc.bytes.clone());
+                tx.allocated_toast.extend(enc.allocated_toast_ptrs);
+                Ok(())
+            })?;
+            self.write_index_entries_in_tx(dctx, &pk_bytes, &values)?;
+            affected += 1;
+            if !stmt.returning.is_empty() {
+                let (cols, row) = eval_projection_row(
+                    &stmt.returning,
+                    &eval_cols,
+                    &values,
+                    session,
+                    params,
+                    &self.config.region,
+                )?;
+                ret_cols = cols;
+                ret_rows.push(row);
+            }
+        }
+
+        Ok(RdbQueryResult {
+            columns: ret_cols,
+            rows: ret_rows,
+            command_tag: RdbCommandTag::Insert(affected),
+            rows_affected: affected,
+            tx_id: session.tx_id,
+        })
+    }
+
+    pub(super) async fn exec_update(
+        &self,
+        session: &RdbSessionContext,
+        stmt: UpdateStmt,
+        params: &[RdbValue],
+    ) -> RdbResult<RdbQueryResult> {
+        let (db, tbl, indexes) =
+            self.resolve_table_and_indexes(session, stmt.schema.as_deref(), &stmt.table)?;
+        let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
+        let col_types: Vec<RdbColumnType> =
+            tbl.columns.iter().map(|c| c.col_type.clone()).collect();
+        let (tx_id, autocommit) = self.ensure_write_tx(session, &db, tbl.table_oid)?;
+        let dctx = DmlTableCtx {
+            tx_id,
+            db: &db,
+            root_db_id,
+            tbl: &tbl,
+            col_types: &col_types,
+            indexes: &indexes,
+        };
+
+        let res = (|| {
+            let prefix = table_row_prefix(root_db_id, tbl.table_oid);
+            let rows = self.scan_table_rows_in_tx(Some(tx_id), &db, root_db_id, &tbl, None)?;
+            let eval_cols = table_eval_columns(&tbl, stmt.alias.as_deref());
+            let mut affected = 0u64;
+            let mut ret_cols = Vec::new();
+            let mut ret_rows = Vec::new();
+
+            for (row_key, raw_bytes, old_vals) in rows {
+                let erow = EvalRow {
+                    columns: &eval_cols,
+                    values: &old_vals,
+                };
+                if let Some(pred) = &stmt.selection {
+                    let mut outbox = Vec::new();
+                    let mut ctx = EvalContext {
+                        session,
+                        params,
+                        region: &self.config.region,
+                        outbox: &mut outbox,
+                    };
+                    let matched = is_truthy(&eval_expr(pred, &erow, &mut ctx)?);
+                    self.stage_outbox_in_tx(tx_id, outbox)?;
+                    if !matched {
+                        continue;
+                    }
+                }
+                let mut new_vals = old_vals.clone();
+                let mut outbox = Vec::new();
+                for (col_name, expr) in &stmt.assignments {
+                    let cidx = tbl.column_index(col_name).ok_or_else(|| {
+                        RdbError::undefined_column(format!("column \"{col_name}\" does not exist"))
+                    })?;
+                    let mut ctx = EvalContext {
+                        session,
+                        params,
+                        region: &self.config.region,
+                        outbox: &mut outbox,
+                    };
+                    let val = eval_expr(expr, &erow, &mut ctx)?;
+                    new_vals[cidx] = cast_value(&val, &tbl.columns[cidx].col_type)?;
+                }
+                self.stage_outbox_in_tx(tx_id, outbox)?;
+                self.validate_row_constraints(session, &dctx, &new_vals, params)?;
+
+                let old_pk = row_key[prefix.len()..].to_vec();
+                self.replace_row_in_tx(
+                    &dctx,
+                    ReplaceRowInput {
+                        old_row_key: &row_key,
+                        old_pk: &old_pk,
+                        old_bytes: &raw_bytes,
+                        old_vals: &old_vals,
+                        new_vals: &new_vals,
+                    },
+                )?;
+                affected += 1;
+                if !stmt.returning.is_empty() {
+                    let (cols, row) = eval_projection_row(
+                        &stmt.returning,
+                        &eval_cols,
+                        &new_vals,
+                        session,
+                        params,
+                        &self.config.region,
+                    )?;
+                    ret_cols = cols;
+                    ret_rows.push(row);
+                }
+            }
+
+            Ok(RdbQueryResult {
+                columns: ret_cols,
+                rows: ret_rows,
+                command_tag: RdbCommandTag::Update(affected),
+                rows_affected: affected,
+                tx_id: session.tx_id,
+            })
+        })();
+        self.finalize_write_tx(tx_id, autocommit, res).await
+    }
+
+    pub(super) async fn exec_delete(
+        &self,
+        session: &RdbSessionContext,
+        stmt: DeleteStmt,
+        params: &[RdbValue],
+    ) -> RdbResult<RdbQueryResult> {
+        let (db, tbl, indexes) =
+            self.resolve_table_and_indexes(session, stmt.schema.as_deref(), &stmt.table)?;
+        let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
+        let col_types: Vec<RdbColumnType> =
+            tbl.columns.iter().map(|c| c.col_type.clone()).collect();
+        let (tx_id, autocommit) = self.ensure_write_tx(session, &db, tbl.table_oid)?;
+        let dctx = DmlTableCtx {
+            tx_id,
+            db: &db,
+            root_db_id,
+            tbl: &tbl,
+            col_types: &col_types,
+            indexes: &indexes,
+        };
+
+        let res = (|| {
+            let prefix = table_row_prefix(root_db_id, tbl.table_oid);
+            let rows = self.scan_table_rows_in_tx(Some(tx_id), &db, root_db_id, &tbl, None)?;
+            let eval_cols = table_eval_columns(&tbl, stmt.alias.as_deref());
+            let mut affected = 0u64;
+            let mut ret_cols = Vec::new();
+            let mut ret_rows = Vec::new();
+
+            for (row_key, raw_bytes, old_vals) in rows {
+                let erow = EvalRow {
+                    columns: &eval_cols,
+                    values: &old_vals,
+                };
+                if let Some(pred) = &stmt.selection {
+                    let mut outbox = Vec::new();
+                    let mut ctx = EvalContext {
+                        session,
+                        params,
+                        region: &self.config.region,
+                        outbox: &mut outbox,
+                    };
+                    let matched = is_truthy(&eval_expr(pred, &erow, &mut ctx)?);
+                    self.stage_outbox_in_tx(tx_id, outbox)?;
+                    if !matched {
+                        continue;
+                    }
+                }
+                let pk_bytes = row_key[prefix.len()..].to_vec();
+                let old_ptrs = collect_toast_ptrs(&raw_bytes, &col_types)
+                    .map_err(RdbError::from_model_error)?;
+                self.tx_manager.with_tx_mut(tx_id, |tx| {
+                    tx.stage_delete(row_key.clone());
+                    tx.retired_toast.extend(old_ptrs);
+                    Ok(())
+                })?;
+                self.delete_index_entries_in_tx(&dctx, &pk_bytes, &old_vals)?;
+                affected += 1;
+                if !stmt.returning.is_empty() {
+                    let (cols, row) = eval_projection_row(
+                        &stmt.returning,
+                        &eval_cols,
+                        &old_vals,
+                        session,
+                        params,
+                        &self.config.region,
+                    )?;
+                    ret_cols = cols;
+                    ret_rows.push(row);
+                }
+            }
+            Ok(RdbQueryResult {
+                columns: ret_cols,
+                rows: ret_rows,
+                command_tag: RdbCommandTag::Delete(affected),
+                rows_affected: affected,
+                tx_id: session.tx_id,
+            })
+        })();
+        self.finalize_write_tx(tx_id, autocommit, res).await
+    }
+
+    pub(super) async fn exec_copy_in(
+        &self,
+        session: &RdbSessionContext,
+        schema: Option<String>,
+        table: String,
+        columns: Option<Vec<String>>,
+        delimiter: char,
+        payload: &[u8],
+    ) -> RdbResult<RdbQueryResult> {
+        let text = std::str::from_utf8(payload)
+            .map_err(|_| RdbError::invalid_text_rep("COPY payload must be valid UTF-8"))?;
+        let mut rows = Vec::new();
+        for line in text.lines() {
+            if line.is_empty() || line == "\\." {
+                continue;
+            }
+            let fields: Vec<crate::sql::ast::Expr> = line
+                .split(delimiter)
+                .map(|field| {
+                    if field == "\\N" {
+                        crate::sql::ast::Expr::Literal(RdbValue::Null)
+                    } else {
+                        crate::sql::ast::Expr::Literal(RdbValue::Text(field.to_owned()))
+                    }
+                })
+                .collect();
+            rows.push(fields);
+        }
+        let insert = InsertStmt {
+            schema,
+            table,
+            columns,
+            rows,
+            on_conflict: None,
+            returning: Vec::new(),
+        };
+        let mut res = self.exec_insert(session, insert, &[]).await?;
+        res.command_tag = RdbCommandTag::Copy(res.rows_affected);
+        Ok(res)
+    }
+
+    pub(super) fn exec_copy_out(
+        &self,
+        session: &RdbSessionContext,
+        schema: Option<String>,
+        table: String,
+        columns: Option<Vec<String>>,
+        delimiter: char,
+    ) -> RdbResult<RdbCopyOutResp> {
+        let (db, tbl, _) = self.resolve_table_and_indexes(session, schema.as_deref(), &table)?;
+        let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
+        let col_indices: Vec<usize> = match columns {
+            Some(names) => names
+                .iter()
+                .map(|n| {
+                    tbl.column_index(n).ok_or_else(|| {
+                        RdbError::undefined_column(format!("column \"{n}\" does not exist"))
+                    })
+                })
+                .collect::<RdbResult<Vec<_>>>()?,
+            None => (0..tbl.columns.len()).collect(),
+        };
+        let rows =
+            self.scan_table_rows_in_tx(session.tx_id, &db, root_db_id, &tbl, session.as_of)?;
+        let mut out = String::new();
+        for (_, _, vals) in &rows {
+            let line: Vec<String> = col_indices
+                .iter()
+                .map(|&i| vals[i].to_pg_text().unwrap_or_else(|| "\\N".into()))
+                .collect();
+            out.push_str(&line.join(&delimiter.to_string()));
+            out.push('\n');
+        }
+        Ok(RdbCopyOutResp {
+            payload: out.into_bytes(),
+            rows_exported: rows.len() as u64,
+        })
+    }
+
+    fn ensure_write_tx(
+        &self,
+        session: &RdbSessionContext,
+        db: &DatabaseMeta,
+        table_oid: u32,
+    ) -> RdbResult<(RdbTxId, bool)> {
+        if session.read_only {
+            return Err(RdbError::new(
+                RdbErrorCode::ReadOnlySqlTransaction,
+                "cannot execute write statement in a read-only transaction",
+            ));
+        }
+        if let Some(tx_id) = session.tx_id {
+            self.tx_manager.with_tx_mut(tx_id, |tx| {
+                if tx.read_only {
+                    return Err(RdbError::new(
+                        RdbErrorCode::ReadOnlySqlTransaction,
+                        "cannot execute write statement in a read-only transaction",
+                    ));
+                }
+                Ok(())
+            })?;
+            Ok((tx_id, false))
+        } else {
+            let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
+            let store = self.store_for_table(root_db_id, table_oid)?;
+            let tx_id = self.tx_manager.begin(
+                db.name.clone(),
+                db.branch_id.clone(),
+                session.isolation,
+                false,
+                store,
+            );
+            Ok((tx_id, true))
+        }
+    }
+
+    async fn finalize_write_tx(
+        &self,
+        tx_id: RdbTxId,
+        autocommit: bool,
+        result: RdbResult<RdbQueryResult>,
+    ) -> RdbResult<RdbQueryResult> {
+        match result {
+            Ok(res) => {
+                if autocommit {
+                    self.tx_manager
+                        .commit(tx_id, self.slab.as_ref(), self.sqs.as_ref())
+                        .await?;
+                }
+                Ok(res)
+            }
+            Err(err) => {
+                if autocommit {
+                    let _ = self.tx_manager.rollback(tx_id, self.slab.as_ref());
+                }
+                Err(err)
+            }
+        }
+    }
+}

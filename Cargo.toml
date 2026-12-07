@@ -20,6 +20,7 @@ members = [
     "crates/metadata",
     "crates/s3",
     "crates/sqs",
+    "crates/rdb",
     "crates/nfs",
     "crates/filesystem",
     "crates/pki",

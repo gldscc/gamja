@@ -14,6 +14,8 @@ mod lifecycle_workers;
 mod platform_tables;
 #[path = "integration/quota_enforcement.rs"]
 mod quota_enforcement;
+#[path = "integration/rdb_rpc.rs"]
+mod rdb_rpc;
 #[path = "integration/runtime_features.rs"]
 mod runtime_features;
 #[path = "integration/shared_approval.rs"]

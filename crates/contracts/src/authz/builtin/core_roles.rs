@@ -32,7 +32,8 @@ pub(super) const AGENT_POLICY_JSON: &str = r#"{
         "arn:gamja:rpc:::/v1/autorag/admin",
         "arn:gamja:rpc:::/v1/shield/read",
         "arn:gamja:rpc:::/v1/shield/event",
-        "arn:gamja:rpc:::/v1/shield/admin"
+        "arn:gamja:rpc:::/v1/shield/admin",
+        "arn:gamja:rpc:::/v1/rdb/*"
       ]
     },
     {
@@ -90,7 +91,8 @@ pub(super) const CONTROLLER_POLICY_JSON: &str = r#"{
         "arn:gamja:rpc:::/v1/autorag/admin",
         "arn:gamja:rpc:::/v1/shield/read",
         "arn:gamja:rpc:::/v1/shield/event",
-        "arn:gamja:rpc:::/v1/shield/admin"
+        "arn:gamja:rpc:::/v1/shield/admin",
+        "arn:gamja:rpc:::/v1/rdb/*"
       ]
     },
     {
@@ -160,7 +162,8 @@ pub(super) const CONSOLE_POLICY_JSON: &str = r#"{
         "arn:gamja:rpc:::/v1/autorag/admin",
         "arn:gamja:rpc:::/v1/shield/read",
         "arn:gamja:rpc:::/v1/shield/event",
-        "arn:gamja:rpc:::/v1/shield/admin"
+        "arn:gamja:rpc:::/v1/shield/admin",
+        "arn:gamja:rpc:::/v1/rdb/*"
       ]
     },
     {

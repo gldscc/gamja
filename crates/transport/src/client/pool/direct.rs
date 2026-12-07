@@ -7,7 +7,9 @@
 //! cache-line-padded [`model::cache::ShardedCache`] tables keyed by TLS
 //! generation, endpoint, and timeout.
 
-use crate::client::{AgentClient, ClientConfig, SlabClient, SqsRpcClient, TableClient};
+use crate::client::{
+    AgentClient, ClientConfig, RdbPeerClient, SlabClient, SqsRpcClient, TableClient,
+};
 use arc_swap::ArcSwap;
 use model::{Error, Result, cache::ShardedCache};
 use parking_lot::Mutex;
@@ -38,6 +40,7 @@ enum PeerClientKind {
     Table,
     Slab,
     Sqs,
+    Rdb,
 }
 
 #[derive(Default)]
@@ -46,6 +49,7 @@ struct EndpointIndex {
     table_keys: HashSet<PeerCacheKey>,
     slab_keys: HashSet<PeerCacheKey>,
     sqs_keys: HashSet<PeerCacheKey>,
+    rdb_keys: HashSet<PeerCacheKey>,
 }
 
 struct DirectPeerPoolInner {
@@ -58,6 +62,7 @@ struct DirectPeerPoolInner {
     table_cache: ShardedCache<PeerCacheKey, TableClient>,
     slab_cache: ShardedCache<PeerCacheKey, SlabClient>,
     sqs_cache: ShardedCache<PeerCacheKey, SqsRpcClient>,
+    rdb_cache: ShardedCache<PeerCacheKey, RdbPeerClient>,
     endpoint_keys: ShardedCache<SocketAddr, Arc<Mutex<EndpointIndex>>>,
 }
 
@@ -132,6 +137,7 @@ impl DirectPeerPool {
                 table_cache: ShardedCache::new(cap),
                 slab_cache: ShardedCache::new(cap),
                 sqs_cache: ShardedCache::new(cap),
+                rdb_cache: ShardedCache::new(cap),
                 endpoint_keys: ShardedCache::new(cap),
             }),
         }
@@ -158,6 +164,7 @@ impl DirectPeerPool {
         self.inner.table_cache.clear();
         self.inner.slab_cache.clear();
         self.inner.sqs_cache.clear();
+        self.inner.rdb_cache.clear();
         self.inner.endpoint_keys.clear();
         Ok(())
     }
@@ -209,6 +216,17 @@ impl DirectPeerPool {
             addr,
             timeout,
             SqsRpcClient::with_tls_config,
+        )
+    }
+
+    /// Return a pooled keep-alive [`RdbPeerClient`] for `:7000` `/v1/rdb/*` operations.
+    pub fn rdb_client(&self, addr: SocketAddr, timeout: Duration) -> Result<RdbPeerClient> {
+        self.cached_peer_client(
+            PeerClientKind::Rdb,
+            &self.inner.rdb_cache,
+            addr,
+            timeout,
+            RdbPeerClient::with_tls_config,
         )
     }
 
@@ -311,13 +329,14 @@ impl DirectPeerPool {
         let Some(entry) = self.inner.endpoint_keys.remove(&addr) else {
             return;
         };
-        let (agent_keys, table_keys, slab_keys, sqs_keys) = {
+        let (agent_keys, table_keys, slab_keys, sqs_keys, rdb_keys) = {
             let mut guard = entry.lock();
             (
                 std::mem::take(&mut guard.agent_keys),
                 std::mem::take(&mut guard.table_keys),
                 std::mem::take(&mut guard.slab_keys),
                 std::mem::take(&mut guard.sqs_keys),
+                std::mem::take(&mut guard.rdb_keys),
             )
         };
         for key in agent_keys {
@@ -332,6 +351,9 @@ impl DirectPeerPool {
         for key in sqs_keys {
             self.inner.sqs_cache.remove(&key);
         }
+        for key in rdb_keys {
+            self.inner.rdb_cache.remove(&key);
+        }
     }
 
     fn record_peer_key(&self, kind: PeerClientKind, key: PeerCacheKey) {
@@ -345,6 +367,7 @@ impl DirectPeerPool {
             PeerClientKind::Table => &mut guard.table_keys,
             PeerClientKind::Slab => &mut guard.slab_keys,
             PeerClientKind::Sqs => &mut guard.sqs_keys,
+            PeerClientKind::Rdb => &mut guard.rdb_keys,
         };
         if set.len() >= self.inner.capacity {
             set.clear();
