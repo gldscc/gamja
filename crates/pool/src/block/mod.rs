@@ -9,7 +9,7 @@ mod lifecycle;
 mod migration;
 mod pair;
 mod scope;
-mod tier;
+pub(crate) mod tier;
 
 pub use branch::{
     BlockBranchVolume, clone_volume_cow_branch, get_block_volume, list_block_volumes,

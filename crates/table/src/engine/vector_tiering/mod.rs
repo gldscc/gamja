@@ -20,7 +20,7 @@ use crate::{
     keys,
 };
 use contracts::{
-    slab::{ExtentPtr, SlabPort},
+    slab::{ScopedSlabWrite, SlabPort},
     table::TableId,
 };
 use model::{
@@ -172,54 +172,6 @@ impl AtomicVectorPerfMetrics {
     }
 }
 
-pub(crate) struct SlabCommitGuard<'a> {
-    slab: &'a dyn SlabPort,
-    pub(crate) committed_ptrs: Vec<ExtentPtr>,
-    active: bool,
-}
-
-impl<'a> SlabCommitGuard<'a> {
-    pub(crate) fn new(slab: &'a dyn SlabPort) -> Self {
-        Self {
-            slab,
-            committed_ptrs: Vec::new(),
-            active: true,
-        }
-    }
-
-    pub(crate) fn put_chunk(&mut self, bytes: &[u8]) -> Result<ExtentPtr> {
-        let ptr = self.slab.put(bytes)?;
-        self.committed_ptrs.push(ptr);
-        Ok(ptr)
-    }
-
-    pub(crate) fn put_chunks(&mut self, slices: &[&[u8]]) -> Result<Vec<ExtentPtr>> {
-        if slices.is_empty() {
-            return Ok(Vec::new());
-        }
-        let batch: Vec<(&[u8], Sketch)> = slices
-            .iter()
-            .map(|&slice| (slice, GearTable::DEFAULT.sketch(slice)))
-            .collect();
-        let ptrs = self.slab.put_batch(&batch)?;
-        self.committed_ptrs.extend_from_slice(&ptrs);
-        Ok(ptrs)
-    }
-
-    pub(crate) fn disarm(mut self) {
-        self.active = false;
-    }
-}
-
-impl Drop for SlabCommitGuard<'_> {
-    fn drop(&mut self) {
-        if self.active && !self.committed_ptrs.is_empty() {
-            let _ = self.slab.release_batch(&self.committed_ptrs);
-            self.committed_ptrs.clear();
-        }
-    }
-}
-
 pub(crate) fn load_cold_manifest_snap(
     snap: &Snapshot,
     slab: &dyn SlabPort,
@@ -328,7 +280,7 @@ impl TableEngine {
         let mut lists = existing_cold
             .as_ref()
             .map_or_else(BTreeMap::new, |c| c.lists.clone());
-        let mut slab_guard = SlabCommitGuard::new(slab);
+        let mut slab_guard = ScopedSlabWrite::new(slab);
         let mut sealed_bytes = 0u64;
         let mut replaced_ptrs = Vec::new();
 
@@ -366,8 +318,11 @@ impl TableEngine {
             });
         }
 
-        let slice_refs: Vec<&[u8]> = pending_payloads.iter().map(Vec::as_slice).collect();
-        let all_ptrs = slab_guard.put_chunks(&slice_refs)?;
+        let batch: Vec<(&[u8], Sketch)> = pending_payloads
+            .iter()
+            .map(|buf| (buf.as_slice(), GearTable::DEFAULT.sketch(buf)))
+            .collect();
+        let all_ptrs = slab_guard.put_batch(&batch)?;
         let mut ptr_iter = all_ptrs.into_iter();
         for pending in pending_lists {
             let mut raw_ptrs = Vec::with_capacity(pending.raw_count);
@@ -419,7 +374,7 @@ impl TableEngine {
             Ok(())
         })?;
 
-        slab_guard.disarm();
+        let _ = slab_guard.disarm_after_kv_commit();
         let post_gen = self.store.generation()?;
         self.invalidate_spfresh_index(table_id, vidx_id);
         let perf = self.cold_runtime.perf();

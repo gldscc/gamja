@@ -27,7 +27,7 @@ impl SavepointUndo {
             touched_vec_deltas_len: tx.touched_vec_deltas.len(),
             payload_deltas_len: tx.payload_deltas.len(),
             multivec_deltas_len: tx.multivec_deltas.len(),
-            pending_slab_commits_len: tx.pending_slab_commits.len(),
+            pending_slab_commits_len: tx.staged_extents.len(),
             pending_slab_releases_len: tx.pending_slab_releases.len(),
         }
     }
@@ -87,14 +87,9 @@ impl Drop for SavepointGuard<'_> {
             .truncate(sp.touched_vec_deltas_len);
         self.tx.payload_deltas.truncate(sp.payload_deltas_len);
         self.tx.multivec_deltas.truncate(sp.multivec_deltas_len);
-        let drained: Vec<_> = self
-            .tx
-            .pending_slab_commits
-            .drain(sp.pending_slab_commits_len..)
-            .collect();
-        if !drained.is_empty() {
-            let _ = self.tx.slab_port.release_batch(&drained);
-        }
+        self.tx
+            .staged_extents
+            .truncate_and_release(sp.pending_slab_commits_len);
         self.tx
             .pending_slab_releases
             .truncate(sp.pending_slab_releases_len);

@@ -1,7 +1,7 @@
 use crate::native_blob_support::*;
 use contracts::BlobPort;
 use model::{ChunkId, DatasetId, Error, OperationId, Result};
-use pool::blob::{NativeBlob, StageKind};
+use pool::blob::StageKind;
 use std::{
     io::{self, Read},
     sync::Arc,
@@ -137,7 +137,7 @@ fn every_combined_final_batch_write_flush_and_torn_publication_recovers_intact_c
                 Group::open(std::slice::from_ref(&path))?,
                 Limits::default(),
             )?);
-            let blob = NativeBlob::open(store.clone())?;
+            let blob = super::native_blob_support::open_test_blob(store.clone(), &path)?;
             let stage = blob.scan_stages(None, 1)?;
             assert!(stage.stages.is_empty() || stage.stages[0].kind == StageKind::Prepared);
             drop(stage);

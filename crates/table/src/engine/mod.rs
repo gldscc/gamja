@@ -8,6 +8,7 @@ pub mod bridge;
 pub mod codec;
 mod cold_runtime;
 mod ddl;
+pub mod gc_roots;
 pub mod hybrid;
 pub mod hybrid_search;
 mod metrics;
@@ -51,6 +52,7 @@ use volume::Store;
 
 pub(crate) use bridge::BridgeSlot;
 pub use bridge::{DurabilityBridge, WriteContext, WriteOpKind};
+pub use gc_roots::{TableExtentRootVisitor, visit_table_snapshot_extents};
 pub(crate) use metrics::AtomicTableOps;
 pub(crate) use registry::CowMap;
 #[cfg(test)]

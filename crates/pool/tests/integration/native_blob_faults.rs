@@ -173,7 +173,7 @@ fn atomic_data_and_metadata_flush_failure_reopens_only_the_old_root() -> Result<
         Group::open(std::slice::from_ref(&path))?,
         Limits::default(),
     )?);
-    let blob = NativeBlob::open(store.clone())?;
+    let blob = super::native_blob_support::open_test_blob(store.clone(), &path)?;
     assert!(
         read(&blob, &old)? == b"old"
             && store.get(b"\x01namespace/new")?.is_none()

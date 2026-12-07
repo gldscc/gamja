@@ -1,9 +1,10 @@
 //! Compact schema-positional binary tuple codec (`GJRDT1`) with automatic `>= 4 KiB`
-//! `SlabFabric` TOAST offloading (`ExtentPtr`) and zero column-name strings per row.
+//! `SlabFabric` TOAST offloading (`ExtentPtr`), `ScopedSlabWrite` RAII rollback safety,
+//! and a self-describing header TOAST table for O(1) schema-independent GC & DDL reclamation.
 
 use contracts::{
     rdb::{RdbColumnType, RdbValue},
-    slab::{ExtentPtr, MAX_CHUNK_BYTES, SlabPort},
+    slab::{ExtentPtr, MAX_CHUNK_BYTES, ScopedSlabWrite, SlabPort},
 };
 use model::{
     Error, Result,
@@ -20,6 +21,8 @@ pub const TOAST_THRESHOLD_BYTES: usize = 4096;
 
 /// Maximum inline tuple bytes before rejecting corruption (`16 MiB`).
 const MAX_TUPLE_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum TOAST chunk pointers allowed in a single row tuple.
+const MAX_ROW_TOAST_PTRS: usize = 4096;
 
 const FIELD_INLINE: u8 = 0;
 const FIELD_TOAST_MULTI: u8 = 1;
@@ -32,7 +35,7 @@ pub struct EncodedTuple {
 }
 
 /// Encode positional row `values` according to `col_types` (`0` column-name strings per row),
-/// automatically TOASTing any column `>= 4 KiB` into `slab`.
+/// automatically TOASTing any column `>= 4 KiB` into `slab` under a [`ScopedSlabWrite`] guard.
 pub fn encode_tuple(
     schema_version: u64,
     col_types: &[RdbColumnType],
@@ -44,15 +47,35 @@ pub fn encode_tuple(
             "tuple value count does not match table schema column count".into(),
         ));
     }
-    let mut allocated = Vec::new();
-    let encoded_res = seal_versioned_frame(
+    let mut guard = ScopedSlabWrite::new(slab);
+    let mut fields_writer = BinaryWriter::with_capacity(64 + values.len() * 16);
+    for (col_ty, val) in col_types.iter().zip(values.iter()) {
+        if val.is_null() {
+            continue;
+        }
+        write_typed_field(&mut fields_writer, col_ty, val, &mut guard)?;
+    }
+    let field_bytes = fields_writer.into_bytes();
+    let toast_ptrs = guard.extents();
+    if toast_ptrs.len() > MAX_ROW_TOAST_PTRS {
+        return Err(Error::InvalidArgument(
+            "row exceeds maximum TOAST chunk pointer count".into(),
+        ));
+    }
+
+    let bytes = seal_versioned_frame(
         RDB_TUPLE_MAGIC,
         RDB_TUPLE_VERSION,
         Endian::Big,
-        64 + values.len() * 16,
+        32 + field_bytes.len() + toast_ptrs.len() * 64,
         |w| {
             w.write_u64_be(schema_version);
             w.write_u16_be(values.len() as u16);
+            w.write_u16_be(toast_ptrs.len() as u16);
+            for ptr in toast_ptrs {
+                let encoded = ptr.encode()?;
+                w.write_bytes_u16(&encoded, 256, "rdb_toast_ptr", Endian::Big)?;
+            }
             // Positional NULL bitmap (1 bit per column, LSB-first).
             let bitmap_len = values.len().div_ceil(8);
             let mut bitmap = vec![0u8; bitmap_len];
@@ -62,27 +85,16 @@ pub fn encode_tuple(
                 }
             }
             w.write_bytes(&bitmap);
-            for (col_ty, val) in col_types.iter().zip(values.iter()) {
-                if val.is_null() {
-                    continue;
-                }
-                write_typed_field(w, col_ty, val, slab, &mut allocated)?;
-            }
+            w.write_bytes(&field_bytes);
             Ok(())
         },
-    );
-    match encoded_res {
-        Ok(bytes) => Ok(EncodedTuple {
-            bytes,
-            allocated_toast_ptrs: allocated,
-        }),
-        Err(err) => {
-            if !allocated.is_empty() {
-                let _ = slab.release_batch(&allocated);
-            }
-            Err(err)
-        }
-    }
+    )?;
+
+    let allocated_toast_ptrs = guard.disarm_after_kv_commit();
+    Ok(EncodedTuple {
+        bytes,
+        allocated_toast_ptrs,
+    })
 }
 
 /// Decode a positional `GJRDT1` tuple, rehydrating any `SlabFabric` TOAST pointers via `slab`.
@@ -105,6 +117,7 @@ pub fn decode_tuple(
             "rdb tuple column count exceeds table schema",
         ));
     }
+    let toast_table = read_toast_table(&mut r)?;
     let bitmap_len = stored_cols.div_ceil(8);
     let bitmap = r.read_slice(bitmap_len)?.to_vec();
     let mut out = Vec::with_capacity(col_types.len());
@@ -113,7 +126,7 @@ pub fn decode_tuple(
         if is_null {
             out.push(RdbValue::Null);
         } else {
-            out.push(read_typed_field(&mut r, col_ty, slab)?);
+            out.push(read_typed_field(&mut r, col_ty, &toast_table, slab)?);
         }
     }
     // Support online ADD COLUMN by padding trailing schema columns with NULL.
@@ -124,9 +137,9 @@ pub fn decode_tuple(
     Ok(out)
 }
 
-/// Extract all `SlabFabric` TOAST [`ExtentPtr`]s referenced by an encoded `GJRDT1` tuple
-/// without reading or decompressing any slab payload (for O(1) DELETE/UPDATE ref release).
-pub fn collect_toast_ptrs(bytes: &[u8], col_types: &[RdbColumnType]) -> Result<Vec<ExtentPtr>> {
+/// Extract all `SlabFabric` TOAST [`ExtentPtr`]s from an encoded `GJRDT1` tuple without
+/// requiring table schema metadata or reading any slab payload (O(toast_count)).
+pub fn collect_toast_ptrs_raw(bytes: &[u8]) -> Result<Vec<ExtentPtr>> {
     let mut r = open_sealed_frame(
         bytes,
         RDB_TUPLE_MAGIC,
@@ -135,53 +148,63 @@ pub fn collect_toast_ptrs(bytes: &[u8], col_types: &[RdbColumnType]) -> Result<V
         "rdb_tuple",
     )?;
     let _schema_version = r.read_u64_be()?;
-    let stored_cols = r.read_u16_be()? as usize;
-    if stored_cols > col_types.len() {
+    let _stored_cols = r.read_u16_be()?;
+    read_toast_table(&mut r)
+}
+
+/// Extract all `SlabFabric` TOAST [`ExtentPtr`]s referenced by an encoded `GJRDT1` tuple.
+pub fn collect_toast_ptrs(bytes: &[u8], _col_types: &[RdbColumnType]) -> Result<Vec<ExtentPtr>> {
+    collect_toast_ptrs_raw(bytes)
+}
+
+fn read_toast_table(r: &mut BinaryReader<'_>) -> Result<Vec<ExtentPtr>> {
+    let toast_count = r.read_u16_be()? as usize;
+    if toast_count > MAX_ROW_TOAST_PTRS {
         return Err(Error::corruption(
-            "rdb tuple column count exceeds table schema",
+            "rdb tuple toast pointer count exceeds bound",
         ));
     }
-    let bitmap_len = stored_cols.div_ceil(8);
-    let bitmap = r.read_slice(bitmap_len)?.to_vec();
-    let mut ptrs = Vec::new();
-    for (idx, col_ty) in col_types.iter().enumerate().take(stored_cols) {
-        let is_null = (bitmap[idx / 8] & (1u8 << (idx % 8))) != 0;
-        if !is_null {
-            skip_and_collect_field(&mut r, col_ty, &mut ptrs)?;
-        }
+    let mut ptrs = Vec::with_capacity(toast_count);
+    for _ in 0..toast_count {
+        let raw_ptr = r.read_bytes_u16(256, "rdb_toast_ptr", Endian::Big)?;
+        ptrs.push(ExtentPtr::decode(raw_ptr)?);
     }
-    r.finish()?;
     Ok(ptrs)
 }
 
 fn write_maybe_toasted(
     w: &mut BinaryWriter,
     raw: &[u8],
-    slab: &dyn SlabPort,
-    allocated: &mut Vec<ExtentPtr>,
+    guard: &mut ScopedSlabWrite<'_>,
 ) -> Result<()> {
     if raw.len() < TOAST_THRESHOLD_BYTES {
         w.write_u8(FIELD_INLINE);
         return w.write_bytes_u32(raw, MAX_TUPLE_BYTES, "rdb_inline_col", Endian::Big);
     }
     let chunk_cap = MAX_CHUNK_BYTES as usize;
-    let mut chunk_ptrs = Vec::with_capacity(raw.len().div_ceil(chunk_cap));
+    let start_idx = guard.len();
+    let mut count = 0usize;
     for chunk in raw.chunks(chunk_cap) {
-        let ptr = slab.put(chunk)?;
-        allocated.push(ptr);
-        chunk_ptrs.push(ptr);
+        let _ = guard.put(chunk)?;
+        count += 1;
+    }
+    if start_idx + count > MAX_ROW_TOAST_PTRS {
+        return Err(Error::InvalidArgument(
+            "row exceeds maximum TOAST chunk pointer count".into(),
+        ));
     }
     w.write_u8(FIELD_TOAST_MULTI);
     w.write_u32_be(raw.len() as u32);
-    w.write_u32_be(chunk_ptrs.len() as u32);
-    for ptr in &chunk_ptrs {
-        let encoded = ptr.encode()?;
-        w.write_bytes_u16(&encoded, 256, "rdb_toast_ptr", Endian::Big)?;
-    }
+    w.write_u16_be(start_idx as u16);
+    w.write_u16_be(count as u16);
     Ok(())
 }
 
-fn read_maybe_toasted(r: &mut BinaryReader<'_>, slab: &dyn SlabPort) -> Result<Vec<u8>> {
+fn read_maybe_toasted(
+    r: &mut BinaryReader<'_>,
+    toast_table: &[ExtentPtr],
+    slab: &dyn SlabPort,
+) -> Result<Vec<u8>> {
     match r.read_u8()? {
         FIELD_INLINE => {
             let bytes = r.read_bytes_u32(MAX_TUPLE_BYTES, "rdb_inline_col", Endian::Big)?;
@@ -192,16 +215,17 @@ fn read_maybe_toasted(r: &mut BinaryReader<'_>, slab: &dyn SlabPort) -> Result<V
             if total_len > MAX_TUPLE_BYTES {
                 return Err(Error::corruption("toasted column exceeds max tuple bound"));
             }
-            let count = r.read_u32_be()? as usize;
-            if count == 0 || count > 256 {
-                return Err(Error::corruption("invalid toast chunk pointer count"));
+            let start = r.read_u16_be()? as usize;
+            let count = r.read_u16_be()? as usize;
+            if count == 0
+                || start
+                    .checked_add(count)
+                    .is_none_or(|end| end > toast_table.len())
+            {
+                return Err(Error::corruption("invalid toast table slice bounds"));
             }
-            let mut ptrs = Vec::with_capacity(count);
-            for _ in 0..count {
-                let raw_ptr = r.read_bytes_u16(256, "rdb_toast_ptr", Endian::Big)?;
-                ptrs.push(ExtentPtr::decode(raw_ptr)?);
-            }
-            let chunks = slab.get_batch(&ptrs)?;
+            let ptrs = &toast_table[start..start + count];
+            let chunks = slab.get_batch(ptrs)?;
             let mut assembled = Vec::with_capacity(total_len);
             for chunk in chunks {
                 assembled.extend_from_slice(&chunk);
@@ -217,34 +241,11 @@ fn read_maybe_toasted(r: &mut BinaryReader<'_>, slab: &dyn SlabPort) -> Result<V
     }
 }
 
-fn skip_maybe_toasted(r: &mut BinaryReader<'_>, ptrs: &mut Vec<ExtentPtr>) -> Result<()> {
-    match r.read_u8()? {
-        FIELD_INLINE => {
-            let _ = r.read_bytes_u32(MAX_TUPLE_BYTES, "rdb_inline_col", Endian::Big)?;
-            Ok(())
-        }
-        FIELD_TOAST_MULTI => {
-            let _total_len = r.read_u32_be()?;
-            let count = r.read_u32_be()? as usize;
-            if count == 0 || count > 256 {
-                return Err(Error::corruption("invalid toast chunk pointer count"));
-            }
-            for _ in 0..count {
-                let raw_ptr = r.read_bytes_u16(256, "rdb_toast_ptr", Endian::Big)?;
-                ptrs.push(ExtentPtr::decode(raw_ptr)?);
-            }
-            Ok(())
-        }
-        _ => Err(Error::corruption("unknown rdb field storage tag")),
-    }
-}
-
 fn write_typed_field(
     w: &mut BinaryWriter,
     ty: &RdbColumnType,
     val: &RdbValue,
-    slab: &dyn SlabPort,
-    allocated: &mut Vec<ExtentPtr>,
+    guard: &mut ScopedSlabWrite<'_>,
 ) -> Result<()> {
     match (ty, val) {
         (RdbColumnType::Bool, RdbValue::Bool(b)) => w.write_u8(u8::from(*b)),
@@ -256,10 +257,10 @@ fn write_typed_field(
         (RdbColumnType::Numeric, RdbValue::Numeric(s))
         | (RdbColumnType::Text, RdbValue::Text(s))
         | (RdbColumnType::Jsonb, RdbValue::Jsonb(s)) => {
-            write_maybe_toasted(w, s.as_bytes(), slab, allocated)?;
+            write_maybe_toasted(w, s.as_bytes(), guard)?;
         }
         (RdbColumnType::Bytea, RdbValue::Bytea(b)) => {
-            write_maybe_toasted(w, b, slab, allocated)?;
+            write_maybe_toasted(w, b, guard)?;
         }
         (RdbColumnType::Uuid, RdbValue::Uuid(u)) => w.write_bytes(u),
         (RdbColumnType::Timestamp, RdbValue::Timestamp(us))
@@ -272,7 +273,7 @@ fn write_typed_field(
             for &x in vec {
                 raw.extend_from_slice(&x.to_bits().to_be_bytes());
             }
-            write_maybe_toasted(w, &raw, slab, allocated)?;
+            write_maybe_toasted(w, &raw, guard)?;
         }
         (RdbColumnType::Array(inner), RdbValue::Array(elems)) => {
             w.write_u32_be(elems.len() as u32);
@@ -281,7 +282,7 @@ fn write_typed_field(
                     w.write_u8(0);
                 } else {
                     w.write_u8(1);
-                    write_typed_field(w, inner, elem, slab, allocated)?;
+                    write_typed_field(w, inner, elem, guard)?;
                 }
             }
         }
@@ -297,6 +298,7 @@ fn write_typed_field(
 fn read_typed_field(
     r: &mut BinaryReader<'_>,
     ty: &RdbColumnType,
+    toast_table: &[ExtentPtr],
     slab: &dyn SlabPort,
 ) -> Result<RdbValue> {
     match ty {
@@ -307,24 +309,24 @@ fn read_typed_field(
         RdbColumnType::Float4 => Ok(RdbValue::Float4(f32::from_bits(r.read_u32_be()?))),
         RdbColumnType::Float8 => Ok(RdbValue::Float8(f64::from_bits(r.read_u64_be()?))),
         RdbColumnType::Numeric => {
-            let raw = read_maybe_toasted(r, slab)?;
+            let raw = read_maybe_toasted(r, toast_table, slab)?;
             let s = String::from_utf8(raw)
                 .map_err(|_| Error::corruption("invalid UTF-8 in numeric field"))?;
             Ok(RdbValue::Numeric(s))
         }
         RdbColumnType::Text => {
-            let raw = read_maybe_toasted(r, slab)?;
+            let raw = read_maybe_toasted(r, toast_table, slab)?;
             let s = String::from_utf8(raw)
                 .map_err(|_| Error::corruption("invalid UTF-8 in text field"))?;
             Ok(RdbValue::Text(s))
         }
         RdbColumnType::Jsonb => {
-            let raw = read_maybe_toasted(r, slab)?;
+            let raw = read_maybe_toasted(r, toast_table, slab)?;
             let s = String::from_utf8(raw)
                 .map_err(|_| Error::corruption("invalid UTF-8 in jsonb field"))?;
             Ok(RdbValue::Jsonb(s))
         }
-        RdbColumnType::Bytea => Ok(RdbValue::Bytea(read_maybe_toasted(r, slab)?)),
+        RdbColumnType::Bytea => Ok(RdbValue::Bytea(read_maybe_toasted(r, toast_table, slab)?)),
         RdbColumnType::Uuid => Ok(RdbValue::Uuid(r.read_bytes::<16>()?)),
         RdbColumnType::Timestamp => Ok(RdbValue::Timestamp(i64::from_be_bytes(
             r.read_bytes::<8>()?,
@@ -333,7 +335,7 @@ fn read_typed_field(
             r.read_bytes::<8>()?,
         ))),
         RdbColumnType::Vector(_) => {
-            let raw = read_maybe_toasted(r, slab)?;
+            let raw = read_maybe_toasted(r, toast_table, slab)?;
             if raw.len() < 4 {
                 return Err(Error::corruption("truncated vector field"));
             }
@@ -356,61 +358,13 @@ fn read_typed_field(
             for _ in 0..len {
                 match r.read_u8()? {
                     0 => elems.push(RdbValue::Null),
-                    1 => elems.push(read_typed_field(r, inner, slab)?),
+                    1 => elems.push(read_typed_field(r, inner, toast_table, slab)?),
                     _ => return Err(Error::corruption("invalid array null tag")),
                 }
             }
             Ok(RdbValue::Array(elems))
         }
     }
-}
-
-fn skip_and_collect_field(
-    r: &mut BinaryReader<'_>,
-    ty: &RdbColumnType,
-    ptrs: &mut Vec<ExtentPtr>,
-) -> Result<()> {
-    match ty {
-        RdbColumnType::Bool => {
-            let _ = r.read_u8()?;
-        }
-        RdbColumnType::Int2 => {
-            let _ = r.read_bytes::<2>()?;
-        }
-        RdbColumnType::Int4 | RdbColumnType::Float4 => {
-            let _ = r.read_bytes::<4>()?;
-        }
-        RdbColumnType::Int8
-        | RdbColumnType::Float8
-        | RdbColumnType::Timestamp
-        | RdbColumnType::Timestamptz => {
-            let _ = r.read_bytes::<8>()?;
-        }
-        RdbColumnType::Uuid => {
-            let _ = r.read_bytes::<16>()?;
-        }
-        RdbColumnType::Numeric
-        | RdbColumnType::Text
-        | RdbColumnType::Jsonb
-        | RdbColumnType::Bytea
-        | RdbColumnType::Vector(_) => {
-            skip_maybe_toasted(r, ptrs)?;
-        }
-        RdbColumnType::Array(inner) => {
-            let len = r.read_u32_be()? as usize;
-            if len > 65_536 {
-                return Err(Error::corruption("array field exceeds element bound"));
-            }
-            for _ in 0..len {
-                match r.read_u8()? {
-                    0 => {}
-                    1 => skip_and_collect_field(r, inner, ptrs)?,
-                    _ => return Err(Error::corruption("invalid array null tag")),
-                }
-            }
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -519,7 +473,6 @@ mod tests {
         assert_rejects_legacy_json(|bytes| decode_tuple(bytes, &schema, &slab));
         assert_eq!(slab.live_refs(), 0);
 
-        // >= 4 KiB TEXT + BYTEA columns automatically TOAST into SlabPort.
         let big_text = "A".repeat(8192);
         let big_bytes = vec![0xABu8; 6144];
         let big_row = vec![
@@ -531,15 +484,29 @@ mod tests {
         let enc = encode_tuple(1, &schema, &big_row, &slab).unwrap();
         assert_eq!(enc.allocated_toast_ptrs.len(), 2);
         assert_eq!(slab.live_refs(), 2);
-        // Encoded KV row stays tiny (no inline 14 KiB payload!).
         assert!(enc.bytes.len() < 512);
 
         let dec = decode_tuple(&enc.bytes, &schema, &slab).unwrap();
         assert_eq!(dec, big_row);
 
-        let ptrs = collect_toast_ptrs(&enc.bytes, &schema).unwrap();
-        assert_eq!(ptrs.len(), 2);
+        // Schema-independent raw TOAST extraction matches schema-aware extraction.
+        let ptrs = collect_toast_ptrs_raw(&enc.bytes).unwrap();
+        assert_eq!(ptrs, enc.allocated_toast_ptrs);
         slab.release_batch(&ptrs).unwrap();
         assert_eq!(slab.live_refs(), 0);
+
+        // Encoding error midway through TOASTed columns automatically rolls back via ScopedSlabWrite.
+        let mismatched_row = vec![
+            RdbValue::Int8(100),
+            RdbValue::Text(big_text),
+            RdbValue::Text("wrong-type-for-vector".into()),
+            RdbValue::Bytea(big_bytes),
+        ];
+        assert!(encode_tuple(1, &schema, &mismatched_row, &slab).is_err());
+        assert_eq!(
+            slab.live_refs(),
+            0,
+            "ScopedSlabWrite must roll back TOAST extents on mid-row encode error"
+        );
     }
 }

@@ -133,7 +133,34 @@ impl RdbEngine {
 
     /// Reap idle-in-transaction abandoned sessions, releasing row locks and TOAST extents.
     pub fn reap_idle_transactions(&self) -> usize {
-        self.tx_manager.reap_idle_transactions(self.slab.as_ref())
+        self.tx_manager.reap_idle_transactions()
+    }
+
+    /// Pin an explicit `AS OF SYSTEM TIME` generation across all mounted shard stores via
+    /// canonical `\x82branch_pin/` so subsequent mutations retain pre-image history until unpinned.
+    pub fn pin_time_travel(&self, pin_name: &str) -> RdbResult<u64> {
+        let seq = self.current_commit_seq();
+        for store in self.store_router.all_stores() {
+            crate::storage::branch_io::pin_time_travel_point(&store, pin_name, seq)
+                .map_err(RdbError::from_model_error)?;
+        }
+        Ok(seq)
+    }
+
+    /// Release an explicit time-travel pin created by [`Self::pin_time_travel`] and prune any
+    /// unreferenced RDB history entries and their retained TOAST extents.
+    pub fn unpin_time_travel(&self, pin_name: &str, commit_seq: u64) -> RdbResult<usize> {
+        let mut pruned = 0usize;
+        for store in self.store_router.all_stores() {
+            pruned += crate::storage::branch_io::unpin_time_travel_point(
+                &store,
+                pin_name,
+                commit_seq,
+                self.slab.as_ref(),
+            )
+            .map_err(RdbError::from_model_error)?;
+        }
+        Ok(pruned)
     }
 
     /// Drain committed but undelivered SQS outbox records across all mounted shard stores.
@@ -251,8 +278,7 @@ impl RdbEngine {
         }
         let store = self.store_for_table(root_db_id, table_oid)?;
         let snap = store.snapshot().map_err(RdbError::from_model_error)?;
-        let base_seq = db.branch_id.as_ref().map(|_| db.base_snapshot_seq);
-        read_key(&store, &snap, db.branch_id.as_deref(), base_seq, as_of, key)
+        read_key(&store, &snap, db.branch_id.as_deref(), as_of, key)
             .map_err(RdbError::from_model_error)
     }
 
@@ -269,16 +295,8 @@ impl RdbEngine {
         let prefix = table_row_prefix(root_db_id, tbl.table_oid);
         let store = self.store_for_table(root_db_id, tbl.table_oid)?;
         let snap = store.snapshot().map_err(RdbError::from_model_error)?;
-        let base_seq = db.branch_id.as_ref().map(|_| db.base_snapshot_seq);
-        let base_entries = scan_prefix_all(
-            &store,
-            &snap,
-            db.branch_id.as_deref(),
-            base_seq,
-            as_of,
-            &prefix,
-        )
-        .map_err(RdbError::from_model_error)?;
+        let base_entries = scan_prefix_all(&store, &snap, db.branch_id.as_deref(), as_of, &prefix)
+            .map_err(RdbError::from_model_error)?;
 
         let mut merged: BTreeMap<Vec<u8>, Vec<u8>> = base_entries.into_iter().collect();
         if let Some(tid) = tx_id {
@@ -339,7 +357,7 @@ impl RdbEngine {
             }
             Statement::Rollback => {
                 if let Some(tx_id) = session.tx_id {
-                    self.tx_manager.rollback(tx_id, self.slab.as_ref())?;
+                    self.tx_manager.rollback(tx_id)?;
                 }
                 Ok(empty_result(RdbCommandTag::Rollback, None))
             }
@@ -365,12 +383,8 @@ impl RdbEngine {
                 let tx_id = session.tx_id.ok_or_else(|| {
                     RdbError::syntax("ROLLBACK TO SAVEPOINT can only be used in transaction blocks")
                 })?;
-                let excess = self
-                    .tx_manager
+                self.tx_manager
                     .with_tx_mut(tx_id, |tx| tx.rollback_to_savepoint(&name))?;
-                if !excess.is_empty() {
-                    let _ = self.slab.release_batch(&excess);
-                }
                 Ok(empty_result(RdbCommandTag::Rollback, Some(tx_id)))
             }
             Statement::Insert(ins) => self.exec_insert(session, ins, params).await,
@@ -437,16 +451,14 @@ impl RdbEngine {
             .require_database(&session.cluster, &session.database)?;
         let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
         let store = self.store_for_table(root_db_id, 0)?;
-        let tx_id = self.tx_manager.begin(
-            BeginTxParams {
-                database: db.name,
-                branch: db.branch_id,
-                isolation,
-                read_only,
-                store,
-            },
-            self.slab.as_ref(),
-        )?;
+        let tx_id = self.tx_manager.begin(BeginTxParams {
+            database: db.name,
+            branch: db.branch_id,
+            isolation,
+            read_only,
+            store,
+            slab: Arc::clone(&self.slab),
+        })?;
         Ok(RdbBeginTxResp { tx_id })
     }
 }
@@ -507,7 +519,7 @@ impl RdbPort for RdbEngine {
     ) -> RdbFuture<'a, ()> {
         Box::pin(async move {
             let _ = self.reap_idle_transactions();
-            self.tx_manager.rollback(tx_id, self.slab.as_ref())
+            self.tx_manager.rollback(tx_id)
         })
     }
 

@@ -9,7 +9,7 @@ use branch::{
 };
 use contracts::branch::{AsOfPoint, BranchId, BranchRef, BranchScope, BranchStatus};
 use model::{Error, Result};
-use volume::{Snapshot, Transaction};
+use volume::Snapshot;
 
 impl BranchStore {
     /// Fetch branch metadata (`"main"` synthesizes a live trunk descriptor).
@@ -73,22 +73,6 @@ pub(in crate::branch) fn read_main_last_write_gen_snap(snap: &Snapshot) -> Resul
             }
         })?
         .unwrap_or(0))
-}
-
-pub(super) fn has_any_branch_pins_tx(tx: &mut Transaction<'_>) -> Result<bool> {
-    let scan = tx.scan(Some(keys::PIN), 1)?;
-    Ok(scan
-        .entries
-        .first()
-        .is_some_and(|(k, _)| k.starts_with(keys::PIN)))
-}
-
-pub(super) fn has_any_branch_pins_snap(snap: &Snapshot) -> Result<bool> {
-    if !snap.may_contain_prefix(keys::PIN) {
-        return Ok(false);
-    }
-    let page = snap.scan_prefix(keys::PIN, None, 1)?;
-    Ok(!page.entries.is_empty())
 }
 
 pub(in crate::branch) fn has_active_child_branch_snap(

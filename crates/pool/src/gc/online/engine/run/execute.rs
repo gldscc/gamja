@@ -72,12 +72,14 @@ impl OnlineGcEngine {
             scratch_pages: pages,
             ..Default::default()
         };
+        let extra_visitors = self.extent_visitors.snapshot();
         let _trace_outcome = trace::live_set(
             snap_mark,
             &mut marks,
             TracePolicy {
                 has_block_references: survey.block_references != 0,
                 verify_manifests: false,
+                extent_visitors: &extra_visitors,
                 check,
             },
             &mut mark_stats,

@@ -1,11 +1,56 @@
-use contracts::BlobPort;
+use contracts::{BlobPort, replication::ReplicaId};
 use model::{
     CommittedObject, DatasetId, OperationDecision, OperationId, PreparedReceipt, Result,
     UploadRequest,
 };
 use pool::blob::{NativeBlob, PREFIX};
-use std::{path::PathBuf, sync::Arc};
+use replication::slab::{LocalTransport, SlabConfig, SlabFabric};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use volume::{Limits, Store, device::Group};
+
+pub fn open_test_slab_fabric(store: &Arc<Store>, image_path: &Path) -> Result<Arc<SlabFabric>> {
+    let mut root = image_path.as_os_str().to_os_string();
+    root.push(".slab");
+    let root = PathBuf::from(root);
+    let transport = Arc::new(LocalTransport::open(&root)?);
+    let replica = ReplicaId(store.id());
+    let target = placement::replication::ReplicaTarget {
+        replica,
+        pool: model::hex::encode(&store.id()),
+        node: "local".into(),
+        zone: None,
+        rack: None,
+        backing_devices: Vec::new(),
+        capacity_bytes: 32 << 20,
+        unavailable_bytes: 0,
+        weight: 1,
+        media_class: placement::MediaClass::Nvme,
+        tier_role: placement::TierRole::Hot,
+        labels: Default::default(),
+        primary_affinity: placement::default_primary_affinity(),
+        draining: false,
+        unhealthy: false,
+    };
+    let mut cfg = SlabConfig::new(vec![target]);
+    cfg.fault_tolerance = 0;
+    cfg.cache_budget_bytes = store.limits().cache_bytes;
+    cfg.volume_store = Some(Arc::clone(store));
+    cfg.meta_root = Some(root);
+    Ok(Arc::new(SlabFabric::new(cfg, transport)?))
+}
+
+pub fn init_test_blob(store: Arc<Store>, image_path: &Path) -> Result<NativeBlob> {
+    let fabric = open_test_slab_fabric(&store, image_path)?;
+    NativeBlob::initialize_with_fabric(store, fabric)
+}
+
+pub fn open_test_blob(store: Arc<Store>, image_path: &Path) -> Result<NativeBlob> {
+    let fabric = open_test_slab_fabric(&store, image_path)?;
+    NativeBlob::open_with_fabric(store, fabric)
+}
 
 pub struct Fixture {
     pub _directory: tempfile::TempDir,
@@ -19,7 +64,7 @@ impl Fixture {
         let path = directory.path().join("pool.img");
         let group = Group::create_image(&path, 32 << 20)?;
         let store = Arc::new(Store::new(group, Limits::default())?);
-        let blob = NativeBlob::initialize(store.clone())?;
+        let blob = init_test_blob(store.clone(), &path)?;
         Ok(Self {
             _directory: directory,
             path,

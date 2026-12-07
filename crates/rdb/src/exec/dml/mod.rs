@@ -13,7 +13,7 @@ use crate::{
     },
     storage::{
         keys::{table_row_key, table_row_prefix},
-        tuple::{collect_toast_ptrs, encode_tuple},
+        tuple::encode_tuple,
     },
 };
 use contracts::rdb::{
@@ -208,7 +208,7 @@ impl RdbEngine {
             .map_err(RdbError::from_model_error)?;
             self.tx_manager.with_tx_mut(dctx.tx_id, |tx| {
                 tx.stage_put(row_key.clone(), enc.bytes.clone());
-                tx.allocated_toast.extend(enc.allocated_toast_ptrs);
+                tx.allocated_toast.track_batch(&enc.allocated_toast_ptrs);
                 Ok(())
             })?;
             self.write_index_entries_in_tx(dctx, &pk_bytes, &values)?;
@@ -388,11 +388,9 @@ impl RdbEngine {
                     }
                 }
                 let pk_bytes = row_key[prefix.len()..].to_vec();
-                let old_ptrs = collect_toast_ptrs(&raw_bytes, &col_types)
-                    .map_err(RdbError::from_model_error)?;
+                let _ = raw_bytes;
                 self.tx_manager.with_tx_mut(tx_id, |tx| {
                     tx.stage_delete(row_key.clone());
-                    tx.retired_toast.extend(old_ptrs);
                     Ok(())
                 })?;
                 self.delete_index_entries_in_tx(&dctx, &pk_bytes, &old_vals)?;
@@ -526,16 +524,14 @@ impl RdbEngine {
         } else {
             let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
             let store = self.store_for_table(root_db_id, table_oid)?;
-            let tx_id = self.tx_manager.begin(
-                crate::mvcc::BeginTxParams {
-                    database: db.name.clone(),
-                    branch: db.branch_id.clone(),
-                    isolation: session.isolation,
-                    read_only: false,
-                    store,
-                },
-                self.slab.as_ref(),
-            )?;
+            let tx_id = self.tx_manager.begin(crate::mvcc::BeginTxParams {
+                database: db.name.clone(),
+                branch: db.branch_id.clone(),
+                isolation: session.isolation,
+                read_only: false,
+                store,
+                slab: std::sync::Arc::clone(&self.slab),
+            })?;
             Ok((tx_id, true))
         }
     }
@@ -557,7 +553,7 @@ impl RdbEngine {
             }
             Err(err) => {
                 if autocommit {
-                    let _ = self.tx_manager.rollback(tx_id, self.slab.as_ref());
+                    let _ = self.tx_manager.rollback(tx_id);
                 }
                 Err(err)
             }

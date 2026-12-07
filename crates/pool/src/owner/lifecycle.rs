@@ -2,8 +2,10 @@
 
 use crate::blob::NativeBlob;
 use arc_swap::ArcSwapOption;
+use contracts::replication::ReplicaId;
 use metadata::MetadataStore;
 use model::{CachePadded, Error, Result};
+use replication::slab::{BlockTransport, LocalTransport, ShardTransport, SlabConfig, SlabFabric};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -82,13 +84,14 @@ impl Pool {
             ));
         }
         let store = Arc::new(Store::new(group, limits)?);
-        let blob = match fabric {
-            Some(f) => Arc::new(NativeBlob::initialize_with_fabric(Arc::clone(&store), f)?),
-            None => Arc::new(NativeBlob::initialize_with_approval_dir(
-                Arc::clone(&store),
-                explicit_approval_dir.as_deref(),
-            )?),
+        let fabric = match fabric {
+            Some(f) => f,
+            None => open_pool_slab_fabric(&store, explicit_approval_dir.as_deref())?,
         };
+        let blob = Arc::new(NativeBlob::initialize_with_fabric(
+            Arc::clone(&store),
+            fabric,
+        )?);
         let allocator = Arc::clone(&blob) as Arc<dyn contracts::OperationAllocator>;
         let metadata = Arc::new(
             MetadataStore::initialize(kv::Database::raw(Arc::clone(&store), b"metadata")?)?
@@ -162,13 +165,11 @@ impl Pool {
         let explicit_approval_dir = approval_dir
             .map(|dir| shared_approval::validate_explicit_approval_dir(dir, true))
             .transpose()?;
-        let blob = match fabric {
-            Some(f) => Arc::new(NativeBlob::open_with_fabric(Arc::clone(&store), f)?),
-            None => Arc::new(NativeBlob::open_with_approval_dir(
-                Arc::clone(&store),
-                explicit_approval_dir.as_deref(),
-            )?),
+        let fabric = match fabric {
+            Some(f) => f,
+            None => open_pool_slab_fabric(&store, explicit_approval_dir.as_deref())?,
         };
+        let blob = Arc::new(NativeBlob::open_with_fabric(Arc::clone(&store), fabric)?);
         let allocator = Arc::clone(&blob) as Arc<dyn contracts::OperationAllocator>;
         let metadata = Arc::new(
             MetadataStore::open_database(kv::Database::raw(Arc::clone(&store), b"metadata")?)?
@@ -364,6 +365,88 @@ impl Pool {
         }
         self.blob.refresh_slab_capacity();
         Ok(stats)
+    }
+}
+
+fn open_pool_slab_fabric(
+    store: &Arc<Store>,
+    approval_dir: Option<&Path>,
+) -> Result<Arc<SlabFabric>> {
+    if approval_dir.is_none()
+        && let Some(container) = store.block_container()
+    {
+        let replica = ReplicaId(container.replica_id());
+        let transport = Arc::new(BlockTransport::new());
+        transport.register_disk(
+            replica,
+            Arc::clone(container.slab_region()),
+            container.disk_id(),
+        );
+        let capacity_bytes = container.superblock().capacity.max(1);
+        let target = local_pool_replica_target(replica, &container.pool_id(), capacity_bytes);
+        let mut cfg = SlabConfig::new(vec![target]);
+        cfg.fault_tolerance = 0;
+        cfg.primary_hint = Some(replica);
+        cfg.cache_budget_bytes = store.limits().cache_bytes;
+        cfg.volume_store = Some(Arc::clone(store));
+        cfg.meta_ring = Some(Arc::clone(
+            container.ring_wal(volume::block_container::RingLane::MetaWal),
+        ));
+        return Ok(Arc::new(SlabFabric::new(
+            cfg,
+            transport as Arc<dyn ShardTransport>,
+        )?));
+    }
+
+    let root = resolve_explicit_slab_root(store, approval_dir)?;
+    let transport = Arc::new(LocalTransport::open(&root)?);
+    let capacity_bytes = crate::blob::sum_backing_capacity(store).max(1);
+    let target = local_pool_replica_target(ReplicaId(store.id()), &store.id(), capacity_bytes);
+    let mut cfg = SlabConfig::new(vec![target]);
+    cfg.fault_tolerance = 0;
+    cfg.cache_budget_bytes = store.limits().cache_bytes;
+    cfg.volume_store = Some(Arc::clone(store));
+    cfg.meta_root = Some(root);
+    Ok(Arc::new(SlabFabric::new(cfg, transport)?))
+}
+
+fn resolve_explicit_slab_root(store: &Store, approval_dir: Option<&Path>) -> Result<PathBuf> {
+    if let Some(control) = store.stats()?.devices.into_iter().find(|d| d.id == 0)
+        && control.image
+    {
+        let mut directory = control.path.canonicalize()?.into_os_string();
+        directory.push(".slab");
+        return Ok(PathBuf::from(directory));
+    }
+    if let Some(dir) = approval_dir {
+        return Ok(dir.join("slabs"));
+    }
+    Err(Error::InvalidArgument(
+        "Pool requires an explicit SlabFabric, a BlockContainer device, a file-backed image, or an explicit metadata directory".into(),
+    ))
+}
+
+fn local_pool_replica_target(
+    replica: ReplicaId,
+    pool_id: &[u8; 16],
+    capacity_bytes: u64,
+) -> placement::replication::ReplicaTarget {
+    placement::replication::ReplicaTarget {
+        replica,
+        pool: model::hex::encode(pool_id),
+        node: "local".into(),
+        zone: None,
+        rack: None,
+        backing_devices: Vec::new(),
+        capacity_bytes,
+        unavailable_bytes: 0,
+        weight: 1,
+        media_class: placement::MediaClass::Nvme,
+        tier_role: placement::TierRole::Hot,
+        labels: Default::default(),
+        primary_affinity: placement::default_primary_affinity(),
+        draining: false,
+        unhealthy: false,
     }
 }
 
