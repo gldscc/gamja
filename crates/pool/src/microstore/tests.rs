@@ -209,3 +209,117 @@ fn four_parallel_disk_microstores_scale_writes_and_support_live_hot_disk_add() -
         b"live-capacity-added",
     )
 }
+
+#[test]
+fn self_contained_microstores_have_zero_sidecars_and_share_fabric_and_fence_isolation() -> Result<()>
+{
+    use replication::slab::{BlockTransport, ShardTransport, SlabConfig, SlabFabric};
+
+    let dir = tempfile::tempdir()?;
+    let p = dir.path();
+    let img0 = p.join("sc-0.img");
+    let img1 = p.join("sc-1.img");
+
+    let transport = Arc::new(BlockTransport::new());
+    let tmp_targets = vec![
+        placement::replication::ReplicaTarget {
+            replica: ReplicaId([0x11; 16]),
+            pool: format!("{:032x}", 1u128),
+            node: "node-local".into(),
+            zone: None,
+            rack: None,
+            backing_devices: vec![],
+            capacity_bytes: 64 << 20,
+            unavailable_bytes: 0,
+            weight: 1,
+            media_class: MediaClass::Nvme,
+            tier_role: placement::TierRole::Hot,
+            labels: Default::default(),
+            primary_affinity: 100,
+            draining: false,
+            unhealthy: false,
+        },
+        placement::replication::ReplicaTarget {
+            replica: ReplicaId([0x22; 16]),
+            pool: format!("{:032x}", 2u128),
+            node: "node-remote".into(),
+            zone: None,
+            rack: None,
+            backing_devices: vec![],
+            capacity_bytes: 64 << 20,
+            unavailable_bytes: 0,
+            weight: 1,
+            media_class: MediaClass::Nvme,
+            tier_role: placement::TierRole::Hot,
+            labels: Default::default(),
+            primary_affinity: 50,
+            draining: false,
+            unhealthy: false,
+        },
+    ];
+    let mut cfg = SlabConfig::new(tmp_targets);
+    cfg.fault_tolerance = 0;
+    let shared_fabric = Arc::new(SlabFabric::new(
+        cfg,
+        Arc::clone(&transport) as Arc<dyn ShardTransport>,
+    )?);
+
+    let router = MicroStoreRouter::open_with_fabric(
+        MicroStoreConfig::default(),
+        vec![
+            spec("disk-0", img0.clone(), MediaClass::Nvme, Some(1)),
+            spec("disk-1", img1.clone(), MediaClass::Nvme, Some(1)),
+        ],
+        DEFAULT_SHARD_IMAGE_CAPACITY,
+        Some(Arc::clone(&shared_fabric)),
+    )?;
+    assert_eq!(router.shards().len(), 2);
+    for shard in router.shards().iter() {
+        assert!(shard.store.block_container().is_some());
+        assert!(shard.slab_region.is_some());
+        assert!(Arc::ptr_eq(
+            shard.pool.blob().inner.fabric.as_ref().unwrap(),
+            &shared_fabric
+        ));
+    }
+
+    // Zero sidecar files anywhere under tempdir.
+    for entry in fs::read_dir(p)? {
+        let name = entry?.file_name().to_string_lossy().into_owned();
+        assert!(
+            name == "sc-0.img" || name == "sc-1.img",
+            "unexpected sidecar {name}"
+        );
+    }
+
+    let r0 = router.shards()[0].replica_id;
+    let r1 = router.shards()[1].replica_id;
+    assert_eq!(router.shard_by_replica(r0).unwrap().disk_id, "disk-0");
+
+    // Per-disk fencing isolates disk-0 while disk-1 stays healthy & routable.
+    let fenced = router.fence_disk("disk-0", "simulated EIO");
+    assert_eq!(fenced, vec![r0]);
+    assert!(router.shards()[0].is_fenced());
+    assert!(router.shards()[0].check_healthy().is_err());
+    assert!(!router.shards()[1].is_fenced());
+    assert_eq!(router.healthy_shards().len(), 1);
+    assert_eq!(
+        router.shard_for_dataset_healthy(DatasetId(99))?.replica_id,
+        r1
+    );
+
+    assert!(router.fence_replica(r1, "disk-1 fault"));
+    assert!(router.shard_for_dataset_healthy(DatasetId(99)).is_err());
+    drop(router);
+
+    // Reopen self-contained images cleanly with approval_root == None.
+    let reopened = MicroStoreRouter::open(
+        MicroStoreConfig::default(),
+        vec![
+            spec("disk-0", img0, MediaClass::Nvme, Some(1)),
+            spec("disk-1", img1, MediaClass::Nvme, Some(1)),
+        ],
+    )?;
+    assert_eq!(reopened.shards().len(), 2);
+    Ok(())
+}

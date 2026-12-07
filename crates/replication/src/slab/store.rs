@@ -32,7 +32,7 @@ use std::{
         atomic::{AtomicU32, AtomicU64, Ordering},
     },
 };
-use volume::Store;
+use volume::{Store, block_container::RingWal};
 
 const SLAB_PLAN_CACHE_CAPACITY: usize = 64;
 pub(super) const SLAB_STREAM_WINDOW_CHUNKS: usize = 16;
@@ -51,6 +51,7 @@ pub struct SlabConfig {
     pub max_slab_bytes: Option<u64>,
     pub fastcdc_params: FastCdcParams,
     pub meta_root: Option<PathBuf>,
+    pub meta_ring: Option<Arc<RingWal>>,
     pub placement_policy: Arc<ArcSwap<PlacementPolicy>>,
 }
 
@@ -67,6 +68,7 @@ impl SlabConfig {
             max_slab_bytes: None,
             fastcdc_params: FastCdcParams::DEFAULT,
             meta_root: None,
+            meta_ring: None,
             placement_policy: Arc::new(ArcSwap::from_pointee(PlacementPolicy::default())),
         }
     }
@@ -122,12 +124,14 @@ impl SlabFabric {
         }
         let directory = Arc::new(StripeDir::new());
         let cas = Arc::new(CasIndex::new());
-        let (wal, max_slab_id) = match config.meta_root.as_deref() {
-            Some(root) => {
-                let (log, max_id) = MetaWal::open_and_replay(root, &directory, &cas)?;
-                (Some(log), max_id)
-            }
-            None => (None, 0),
+        let (wal, max_slab_id) = if let Some(ring) = &config.meta_ring {
+            let (log, max_id) = MetaWal::open_and_replay_ring(Arc::clone(ring), &directory, &cas)?;
+            (Some(log), max_id)
+        } else if let Some(root) = config.meta_root.as_deref() {
+            let (log, max_id) = MetaWal::open_and_replay(root, &directory, &cas)?;
+            (Some(log), max_id)
+        } else {
+            (None, 0)
         };
         let local_replica = config.primary_hint.unwrap_or(config.targets[0].replica);
         let replica_prefix = replica_slab_prefix(local_replica);
@@ -582,15 +586,12 @@ impl SlabFabric {
 }
 
 fn query_volume_capacity(store: Option<&Arc<Store>>) -> u64 {
-    store
-        .and_then(|s| s.stats().ok())
-        .map(|st| {
-            st.devices
-                .into_iter()
-                .map(|d| d.capacity)
-                .fold(0u64, u64::saturating_add)
-        })
-        .unwrap_or(0)
+    store.and_then(|s| s.stats().ok()).map_or(0, |st| {
+        st.devices
+            .into_iter()
+            .map(|d| d.capacity)
+            .fold(0u64, u64::saturating_add)
+    })
 }
 
 struct StripeCommitAcc<'a> {

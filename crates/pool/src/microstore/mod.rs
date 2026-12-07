@@ -1,16 +1,22 @@
-//! Physical disk-to-Micro-Store linear scaling and consistent routing.
+//! Physical disk-to-Micro-Store linear scaling, shared-fabric composition, and consistent routing.
 //!
 //! Each physical disk maps to one or more independent [`MicroStoreShard`] instances:
 //! - [`MediaClass::Hdd`] ALWAYS maps to strictly `1` Micro-Store per disk.
 //! - [`MediaClass::Ssd`] and [`MediaClass::Nvme`] map to `shards_override.unwrap_or(...)`
-//!   independent Micro-Stores, each backed by its own directory/image, COW root,
-//!   `OverlayWal`/approval journal, and physical I/O with zero cross-shard mutex contention.
+//!   independent Micro-Stores, each backed by a self-contained 4-region block container
+//!   (when `approval_root` is `None`) or legacy approval directories with zero cross-shard lock contention.
 #![forbid(unsafe_code)]
+
+mod health;
+#[cfg(test)]
+mod tests;
 
 use crate::Pool;
 use arc_swap::ArcSwap;
+use contracts::replication::ReplicaId;
 use model::{CachePadded, DatasetId, Error, Result};
 use placement::MediaClass;
+use replication::slab::SlabFabric;
 #[allow(clippy::disallowed_types)]
 // Deliberate fail-closed panic fence for MicroStoreRouter disk mutation.
 use std::{
@@ -23,7 +29,7 @@ use std::{
         atomic::{AtomicU32, Ordering},
     },
 };
-use volume::{Limits, Store};
+use volume::{Limits, Store, block_container::BlockSlabRegion, device::Group};
 
 /// Default image capacity (64 MiB sparse) when provisioning new Micro-Store shard images.
 pub const DEFAULT_SHARD_IMAGE_CAPACITY: u64 = 64 << 20;
@@ -106,8 +112,11 @@ pub struct MicroStoreShard {
     pub shard_id: u32,
     pub disk_id: String,
     pub media_class: MediaClass,
+    pub replica_id: ReplicaId,
+    pub slab_region: Option<Arc<BlockSlabRegion>>,
     pub store: Arc<Store>,
     pub pool: Arc<Pool>,
+    pub(crate) health: health::ShardHealthState,
 }
 
 /// Borrowed guard exposing the currently mounted [`MicroStoreShard`] slice without incrementing `Arc` refcounts.
@@ -123,11 +132,12 @@ impl Deref for ShardSliceGuard {
 }
 
 /// Consistent BLAKE3 router across physical-disk-backed [`MicroStoreShard`] instances with
-/// live hot-disk addition.
+/// live hot-disk addition and per-shard health isolation.
 pub struct MicroStoreRouter {
     shards: CachePadded<ArcSwap<Vec<Arc<MicroStoreShard>>>>,
     config: MicroStoreConfig,
     image_capacity: u64,
+    shared_fabric: Option<Arc<SlabFabric>>,
     next_shard_id: CachePadded<AtomicU32>,
     #[allow(clippy::disallowed_types)]
     // Deliberate fail-closed panic fence for MicroStoreRouter disk mutation.
@@ -148,6 +158,16 @@ impl MicroStoreRouter {
         config: MicroStoreConfig,
         disks: Vec<DiskSpec>,
         image_capacity: u64,
+    ) -> Result<Self> {
+        Self::open_with_fabric(config, disks, image_capacity, None)
+    }
+
+    /// Open or provision Micro-Store shards sharing one node-wide [`SlabFabric`] across all shards.
+    pub fn open_with_fabric(
+        config: MicroStoreConfig,
+        disks: Vec<DiskSpec>,
+        image_capacity: u64,
+        fabric: Option<Arc<SlabFabric>>,
     ) -> Result<Self> {
         config.validate()?;
         if disks.is_empty() {
@@ -170,6 +190,7 @@ impl MicroStoreRouter {
                 &config,
                 disk,
                 image_capacity,
+                fabric.as_ref(),
                 &mut next_id,
             )?);
         }
@@ -178,6 +199,7 @@ impl MicroStoreRouter {
             shards: CachePadded::new(ArcSwap::from_pointee(initial_shards)),
             config,
             image_capacity,
+            shared_fabric: fabric,
             next_shard_id: CachePadded::new(AtomicU32::new(next_id)),
             #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for MicroStoreRouter disk mutation.
             registered_disks: Mutex::new(seen_disks),
@@ -235,6 +257,7 @@ impl MicroStoreRouter {
             &self.config,
             disk,
             self.image_capacity,
+            self.shared_fabric.as_ref(),
             &mut candidate_next_id,
         )?;
         let added_ids: Vec<u32> = new_shards.iter().map(|s| s.shard_id).collect();
@@ -255,27 +278,30 @@ impl MicroStoreRouter {
     fn route_with_domain(&self, domain: &[u8], key: &[u8]) -> Arc<MicroStoreShard> {
         let shards = self.shards.load();
         debug_assert!(!shards.is_empty());
-        if shards.len() == 1 {
-            return Arc::clone(&shards[0]);
-        }
-        let mut best_idx = 0usize;
-        let mut best_score = (0u64, 0u32);
-        for (idx, shard) in shards.iter().enumerate() {
-            let mut hasher = blake3::Hasher::new();
-            hasher.update(domain);
-            hasher.update(&shard.shard_id.to_be_bytes());
-            hasher.update(key);
-            let digest = hasher.finalize();
-            let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = *digest.as_bytes();
-            let score = u64::from_be_bytes([b0, b1, b2, b3, b4, b5, b6, b7]);
-            let rank = (score, shard.shard_id);
-            if idx == 0 || rank > best_score {
-                best_score = rank;
-                best_idx = idx;
-            }
-        }
-        Arc::clone(&shards[best_idx])
+        rendezvous_select(shards.iter(), domain, key).unwrap_or_else(|| Arc::clone(&shards[0]))
     }
+}
+
+pub(crate) fn rendezvous_select<'a>(
+    shards: impl Iterator<Item = &'a Arc<MicroStoreShard>>,
+    domain: &[u8],
+    key: &[u8],
+) -> Option<Arc<MicroStoreShard>> {
+    let mut best: Option<(u64, u32, &'a Arc<MicroStoreShard>)> = None;
+    for shard in shards {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(domain);
+        hasher.update(&shard.shard_id.to_be_bytes());
+        hasher.update(key);
+        let digest = hasher.finalize();
+        let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = *digest.as_bytes();
+        let score = u64::from_be_bytes([b0, b1, b2, b3, b4, b5, b6, b7]);
+        let rank = (score, shard.shard_id);
+        if best.is_none_or(|(bs, bi, _)| rank > (bs, bi)) {
+            best = Some((score, shard.shard_id, shard));
+        }
+    }
+    best.map(|(_, _, shard)| Arc::clone(shard))
 }
 
 fn validate_disk_spec(disk: &DiskSpec) -> Result<()> {
@@ -304,6 +330,7 @@ fn open_disk_shards(
     config: &MicroStoreConfig,
     disk: DiskSpec,
     image_capacity: u64,
+    fabric: Option<&Arc<SlabFabric>>,
     next_shard_id: &mut u32,
 ) -> Result<Vec<Arc<MicroStoreShard>>> {
     let count = config.shard_count_for(&disk)?;
@@ -340,8 +367,14 @@ fn open_disk_shards(
             approval_dir.as_deref(),
             image_capacity,
             config.limits.clone(),
+            fabric.cloned(),
         )?);
         let store = pool.raw_store();
+        let container = store.block_container();
+        let replica_id = container
+            .as_ref()
+            .map_or_else(|| ReplicaId(store.id()), |c| ReplicaId(c.replica_id()));
+        let slab_region = container.map(|c| Arc::clone(c.slab_region()));
         let shard_disk_id = if local_idx + 1 == count {
             std::mem::take(&mut disk_id)
         } else {
@@ -351,8 +384,11 @@ fn open_disk_shards(
             shard_id,
             disk_id: shard_disk_id,
             media_class,
+            replica_id,
+            slab_region,
             store,
             pool,
+            health: health::ShardHealthState::new(),
         }));
     }
 
@@ -377,8 +413,6 @@ fn resolve_shard_targets(
         };
     }
 
-    // Multi-shard disk (NVMe / SSD with K > 1):
-    // 1. If caller supplied K distinct backing device paths in `disk.devices`, bind 1:1.
     if devices.len() == count {
         let unique: BTreeSet<&PathBuf> = devices.iter().collect();
         if unique.len() == count {
@@ -386,8 +420,6 @@ fn resolve_shard_targets(
         }
     }
 
-    // 2. Otherwise provision K independent shard directories/images under `control_path`
-    // (or `<control_path>.shards` when `control_path` is an existing regular file).
     let base_dir = match fs::symlink_metadata(&control_path) {
         Ok(m) if m.is_dir() => control_path,
         Ok(m) if m.is_file() => {
@@ -419,6 +451,7 @@ fn open_or_create_pool(
     approval_dir: Option<&Path>,
     image_capacity: u64,
     limits: Limits,
+    fabric: Option<Arc<SlabFabric>>,
 ) -> Result<Pool> {
     let Some(primary) = paths.first() else {
         return Err(Error::InvalidArgument(
@@ -426,15 +459,25 @@ fn open_or_create_pool(
         ));
     };
     match fs::metadata(primary) {
-        Ok(meta) if meta.is_file() => Pool::open_with_approval(paths, approval_dir, limits),
-        Ok(_) => match Pool::open_with_approval(paths, approval_dir, limits.clone()) {
-            // Raw block device: try opening existing Pool first, else format only if blank.
+        Ok(meta) if meta.is_file() => {
+            Pool::open_with_approval_and_fabric(paths, approval_dir, limits, fabric)
+        }
+        Ok(_) => match Pool::open_with_approval_and_fabric(
+            paths,
+            approval_dir,
+            limits.clone(),
+            fabric.clone(),
+        ) {
             Ok(pool) => Ok(pool),
             Err(_) if paths.len() == 1 => {
-                let dir = approval_dir.ok_or(Error::InvalidArgument(
-                    "raw block device requires approval_root in MicroStoreConfig".into(),
-                ))?;
-                Pool::format_device_if_blank(primary, dir, limits)
+                let (group, explicit) = match approval_dir {
+                    Some(dir) => (
+                        Group::format_raw_if_blank(primary)?,
+                        Some(dir.to_path_buf()),
+                    ),
+                    None => (Group::format_self_contained_raw_if_blank(primary)?, None),
+                };
+                Pool::initialize_with_fabric(group, explicit, limits, fabric)
             }
             Err(err) => Err(err),
         },
@@ -447,11 +490,18 @@ fn open_or_create_pool(
             if let Some(parent) = primary.parent().filter(|p| !p.as_os_str().is_empty()) {
                 fs::create_dir_all(parent)?;
             }
-            Pool::create_image_with_approval(primary, image_capacity, approval_dir, limits)
+            let (group, explicit) = match approval_dir {
+                Some(dir) => (
+                    Group::create_image(primary, image_capacity)?,
+                    Some(dir.to_path_buf()),
+                ),
+                None => (
+                    Group::create_self_contained_image(primary, image_capacity)?,
+                    None,
+                ),
+            };
+            Pool::initialize_with_fabric(group, explicit, limits, fabric)
         }
         Err(err) => Err(err.into()),
     }
 }
-
-#[cfg(test)]
-mod tests;

@@ -27,7 +27,7 @@ use model::{
 };
 use parking_lot::Mutex;
 pub use read::{ManifestChunk, ManifestCursor, NativeFrameStats};
-use replication::slab::{LocalTransport, SlabConfig, SlabFabric};
+use replication::slab::{BlockTransport, LocalTransport, ShardTransport, SlabConfig, SlabFabric};
 pub use stage::Cleanup;
 pub use stats::{NativeBlobStats, StageInfo, StagePage, StagePageData};
 use std::{
@@ -128,6 +128,32 @@ fn default_slab_root(store: &Store, approval_dir: Option<&Path>) -> Result<PathB
 }
 
 fn default_local_slab(store: &Arc<Store>, approval_dir: Option<&Path>) -> Result<Arc<SlabFabric>> {
+    if approval_dir.is_none()
+        && let Some(container) = store.block_container()
+    {
+        let replica = ReplicaId(container.replica_id());
+        let transport = Arc::new(BlockTransport::new());
+        transport.register_disk(
+            replica,
+            Arc::clone(container.slab_region()),
+            container.disk_id(),
+        );
+        let capacity_bytes = container.superblock().capacity.max(1);
+        let target = local_replica_target(replica, &container.pool_id(), capacity_bytes);
+        let mut cfg = SlabConfig::new(vec![target]);
+        cfg.fault_tolerance = 0;
+        cfg.primary_hint = Some(replica);
+        cfg.cache_budget_bytes = store.limits().cache_bytes;
+        cfg.volume_store = Some(Arc::clone(store));
+        cfg.meta_ring = Some(Arc::clone(
+            container.ring_wal(volume::block_container::RingLane::MetaWal),
+        ));
+        return Ok(Arc::new(SlabFabric::new(
+            cfg,
+            transport as Arc<dyn ShardTransport>,
+        )?));
+    }
+
     let root = default_slab_root(store, approval_dir)?;
     let transport = Arc::new(LocalTransport::open(&root)?);
     let capacity_bytes = store
@@ -137,9 +163,23 @@ fn default_local_slab(store: &Arc<Store>, approval_dir: Option<&Path>) -> Result
         .map(|d| d.capacity)
         .fold(0u64, u64::saturating_add)
         .max(1);
-    let target = placement::replication::ReplicaTarget {
-        replica: ReplicaId(store.id()),
-        pool: model::hex::encode(&store.id()),
+    let target = local_replica_target(ReplicaId(store.id()), &store.id(), capacity_bytes);
+    let mut cfg = SlabConfig::new(vec![target]);
+    cfg.fault_tolerance = 0;
+    cfg.cache_budget_bytes = store.limits().cache_bytes;
+    cfg.volume_store = Some(Arc::clone(store));
+    cfg.meta_root = Some(root);
+    Ok(Arc::new(SlabFabric::new(cfg, transport)?))
+}
+
+fn local_replica_target(
+    replica: ReplicaId,
+    pool_id: &[u8; 16],
+    capacity_bytes: u64,
+) -> placement::replication::ReplicaTarget {
+    placement::replication::ReplicaTarget {
+        replica,
+        pool: model::hex::encode(pool_id),
         node: "local".into(),
         zone: None,
         rack: None,
@@ -153,13 +193,7 @@ fn default_local_slab(store: &Arc<Store>, approval_dir: Option<&Path>) -> Result
         primary_affinity: placement::default_primary_affinity(),
         draining: false,
         unhealthy: false,
-    };
-    let mut cfg = SlabConfig::new(vec![target]);
-    cfg.fault_tolerance = 0;
-    cfg.cache_budget_bytes = store.limits().cache_bytes;
-    cfg.volume_store = Some(Arc::clone(store));
-    cfg.meta_root = Some(root);
-    Ok(Arc::new(SlabFabric::new(cfg, transport)?))
+    }
 }
 
 impl NativeBlob {

@@ -128,6 +128,7 @@ storage:
   approvalSize: 1Gi
   approvalStorageClass: null # null: cluster default; "": no dynamic provisioner
   existingApprovalClaim: ""
+  legacyApprovalPvc: false
 
 # Shared authentication / OIDC / proxy trust settings consumed by Console & HTTP gateways.
 auth:

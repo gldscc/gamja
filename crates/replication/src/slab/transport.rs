@@ -117,6 +117,22 @@ pub trait ShardTransport: Send + Sync {
         let _ = replica;
         true
     }
+
+    /// Enumerate local physical slab shards for scrubbing and status telemetry.
+    fn list_local_shards(&self) -> Result<Vec<LocalSlabShard>> {
+        Ok(Vec::new())
+    }
+
+    /// Read and decode the leading [`SegmentHeader`] from a local shard.
+    fn read_local_segment_header(
+        &self,
+        replica: ReplicaId,
+        slab_id: SlabId,
+        shard_index: u8,
+    ) -> Result<SegmentHeader> {
+        let _ = (replica, slab_id, shard_index);
+        Err(Error::NotFound)
+    }
 }
 
 struct ShardFile {
@@ -155,34 +171,30 @@ impl LocalTransport {
     /// Scan `root/<replica>/slab-<id>-<shard>.slab` for reverse-scrubbing and inspection.
     pub fn list_local_shards(&self) -> Result<Vec<LocalSlabShard>> {
         let mut out = Vec::new();
-        let rep_dirs = match fs::read_dir(&self.root) {
-            Ok(d) => d,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(out),
-            Err(err) => return Err(Error::Io(err)),
+        let Some(rep_dirs) = read_dir_opt(&self.root)? else {
+            return Ok(out);
         };
         for rep_entry in rep_dirs {
             let rep_entry = rep_entry?;
-            if !rep_entry.file_type()?.is_dir() {
-                continue;
-            }
             let Some(rep_hex) = rep_entry.file_name().to_str().map(str::to_owned) else {
                 continue;
             };
             let Ok(replica) = ReplicaId::from_hex(&rep_hex) else {
                 continue;
             };
-            let entries = match fs::read_dir(rep_entry.path()) {
-                Ok(e) => e,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(err) => return Err(Error::Io(err)),
+            if !rep_entry.file_type()?.is_dir() {
+                continue;
+            }
+            let Some(entries) = read_dir_opt(&rep_entry.path())? else {
+                continue;
             };
             for file_entry in entries {
                 let file_entry = file_entry?;
-                let name = file_entry.file_name();
-                let Some(name_str) = name.to_str() else {
-                    continue;
-                };
-                let Some((slab_id, shard_index)) = parse_slab_filename(name_str) else {
+                let Some((slab_id, shard_index)) = file_entry
+                    .file_name()
+                    .to_str()
+                    .and_then(parse_slab_filename)
+                else {
                     continue;
                 };
                 let meta = match file_entry.metadata() {
@@ -219,21 +231,9 @@ impl LocalTransport {
     ) -> Result<SegmentHeader> {
         let shard = self.open_existing(replica, slab_id, shard_index)?;
         let file_len = shard.file.metadata()?.len();
-        if file_len < 4 {
-            return Err(Error::Corruption(
-                "truncated local slab segment header".into(),
-            ));
-        }
-        let mut len_buf = [0u8; 4];
-        shard.file.read_exact_at(&mut len_buf, 0)?;
-        let seg_len = u32::from_be_bytes(len_buf) as usize;
-        if seg_len == 0 || seg_len > 4096 || 4 + (seg_len as u64) > file_len {
-            return Err(Error::Corruption(
-                "invalid local slab segment header length".into(),
-            ));
-        }
-        let mut seg_buf = vec![0u8; seg_len];
-        shard.file.read_exact_at(&mut seg_buf, 4)?;
+        let seg_buf = read_length_prefixed(&shard.file, 0, file_len).ok_or_else(|| {
+            Error::Corruption("invalid or truncated local slab segment header".into())
+        })?;
         SegmentHeader::decode(&seg_buf)
     }
 
@@ -516,29 +516,21 @@ impl ShardTransport for LocalTransport {
         replica: ReplicaId,
         slab_id: SlabId,
     ) -> Result<Option<SlabDescribePayload>> {
-        let replica_dir = self.root.join(replica.to_hex());
-        let entries = match fs::read_dir(&replica_dir) {
-            Ok(e) => e,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(Error::Io(err)),
+        let Some(entries) = read_dir_opt(&self.root.join(replica.to_hex()))? else {
+            return Ok(None);
         };
         let mut shard_files: Vec<(u8, PathBuf)> = Vec::new();
         for entry in entries {
             let entry = entry?;
-            let name = entry.file_name();
-            if let Some((parsed_id, shard_idx)) = name.to_str().and_then(parse_slab_filename)
+            if let Some((parsed_id, shard_idx)) =
+                entry.file_name().to_str().and_then(parse_slab_filename)
                 && parsed_id == slab_id
             {
                 shard_files.push((shard_idx, entry.path()));
             }
         }
-        if shard_files.is_empty() {
-            return Ok(None);
-        }
         shard_files.sort_unstable_by_key(|(idx, _)| *idx);
-
-        let mut location = None;
-        let mut stripes = Vec::new();
+        let (mut location, mut stripes) = (None, Vec::new());
         for (shard_idx, path) in shard_files {
             let file = match File::open(&path) {
                 Ok(f) => f,
@@ -546,20 +538,14 @@ impl ShardTransport for LocalTransport {
                 Err(err) => return Err(Error::Io(err)),
             };
             let file_len = file.metadata()?.len();
-            let Some(seg_buf) = read_length_prefixed(&file, 0, file_len) else {
+            let Some((seg_hdr, seg_len)) = read_length_prefixed(&file, 0, file_len)
+                .and_then(|b| SegmentHeader::decode(&b).ok().map(|h| (h, b.len() as u64)))
+                .filter(|(h, _)| h.slab_id == slab_id && h.shard_index == shard_idx)
+            else {
                 continue;
             };
-            let Ok(seg_hdr) = SegmentHeader::decode(&seg_buf) else {
-                continue;
-            };
-            if seg_hdr.slab_id != slab_id || seg_hdr.shard_index != shard_idx {
-                continue;
-            }
-            if location.is_none() {
-                location = Some(seg_hdr.location);
-            }
-
-            let mut pos = 4 + (seg_buf.len() as u64);
+            location.get_or_insert(seg_hdr.location);
+            let mut pos = 4 + seg_len;
             while let Some(frame_buf) = read_length_prefixed(&file, pos, file_len) {
                 let Ok(frame) = SlabShardStripeFrame::decode(&frame_buf) else {
                     break;
@@ -577,38 +563,50 @@ impl ShardTransport for LocalTransport {
                 pos = next_pos;
             }
         }
-        let Some(loc) = location else {
-            return Ok(None);
-        };
-        Ok(Some(SlabDescribePayload {
+        Ok(location.map(|loc| SlabDescribePayload {
             location: loc,
             stripes,
         }))
     }
+
+    fn list_local_shards(&self) -> Result<Vec<LocalSlabShard>> {
+        Self::list_local_shards(self)
+    }
+
+    fn read_local_segment_header(
+        &self,
+        replica: ReplicaId,
+        slab_id: SlabId,
+        shard_index: u8,
+    ) -> Result<SegmentHeader> {
+        Self::read_local_segment_header(self, replica, slab_id, shard_index)
+    }
+}
+
+fn read_dir_opt(path: &Path) -> Result<Option<fs::ReadDir>> {
+    match fs::read_dir(path) {
+        Ok(d) => Ok(Some(d)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(Error::Io(err)),
+    }
 }
 
 fn read_length_prefixed(file: &File, pos: u64, file_len: u64) -> Option<Vec<u8>> {
-    if pos + 4 > file_len {
-        return None;
-    }
-    let mut len_buf = [0u8; 4];
-    file.read_exact_at(&mut len_buf, pos).ok()?;
-    let len = u32::from_be_bytes(len_buf) as usize;
-    if len == 0 || len > 4096 || pos + 4 + (len as u64) > file_len {
-        return None;
-    }
-    let mut buf = vec![0u8; len];
-    file.read_exact_at(&mut buf, pos + 4).ok()?;
-    Some(buf)
+    let mut lb = [0u8; 4];
+    (pos + 4 <= file_len).then(|| file.read_exact_at(&mut lb, pos).ok())??;
+    let len = u32::from_be_bytes(lb) as usize;
+    let mut buf =
+        (len > 0 && len <= 4096 && pos + 4 + (len as u64) <= file_len).then(|| vec![0u8; len])?;
+    file.read_exact_at(&mut buf, pos + 4).ok().map(|()| buf)
 }
 
 fn parse_slab_filename(name: &str) -> Option<(SlabId, u8)> {
     let body = name.strip_prefix("slab-")?.strip_suffix(".slab")?;
-    let (slab_hex, shard_hex) = body.split_once('-')?;
-    if slab_hex.len() != 16 || shard_hex.len() != 2 {
-        return None;
-    }
-    let slab_id = u64::from_str_radix(slab_hex, 16).ok()?;
-    let shard_index = u8::from_str_radix(shard_hex, 16).ok()?;
-    Some((SlabId(slab_id), shard_index))
+    let (s, idx) = body
+        .split_once('-')
+        .filter(|(a, b)| a.len() == 16 && b.len() == 2)?;
+    Some((
+        SlabId(u64::from_str_radix(s, 16).ok()?),
+        u8::from_str_radix(idx, 16).ok()?,
+    ))
 }

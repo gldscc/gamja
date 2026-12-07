@@ -17,7 +17,7 @@ spec:
     requests:
       storage: {{ .Values.storage.capacity | quote }}
 {{- end }}
-{{- if and (eq .Values.storage.volumeMode "Block") (empty .Values.storage.existingApprovalClaim) (eq .Values.storage.claimMode "standalone") }}
+{{- if and (include "gamja.useApprovalPvc" .) (empty .Values.storage.existingApprovalClaim) (eq .Values.storage.claimMode "standalone") }}
 ---
 apiVersion: v1
 kind: PersistentVolumeClaim
@@ -37,7 +37,7 @@ spec:
     requests:
       storage: {{ .Values.storage.approvalSize | quote }}
 {{- end }}
-{{- if and (eq .Values.storage.volumeMode "Block") (empty .Values.storage.existingApprovalClaim) (eq .Values.storage.claimMode "template") (eq (int .Values.agent.replicaCount) 1) }}
+{{- if and (include "gamja.useApprovalPvc" .) (empty .Values.storage.existingApprovalClaim) (eq .Values.storage.claimMode "template") (eq (int .Values.agent.replicaCount) 1) }}
 ---
 apiVersion: v1
 kind: PersistentVolumeClaim

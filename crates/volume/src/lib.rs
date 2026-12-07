@@ -3,6 +3,8 @@
 
 #[forbid(unsafe_code)]
 pub mod address;
+#[forbid(unsafe_code)]
+pub mod block_container;
 #[cfg_attr(target_os = "linux", forbid(unsafe_code))]
 pub mod budget;
 pub mod device;

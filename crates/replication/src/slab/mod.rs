@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 
 mod batch;
+pub mod block_transport;
 pub mod cache;
 pub mod cas;
 pub mod codec;
@@ -36,6 +37,7 @@ pub mod writer;
 #[cfg(test)]
 mod tests;
 
+pub use block_transport::{BlockDiskEntry, BlockTransport, DiskFencedHook};
 pub use cache::{CacheStats, ReadCache};
 pub use cas::{CasIndex, CasState};
 pub use codec::{

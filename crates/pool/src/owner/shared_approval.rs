@@ -129,6 +129,22 @@ impl Pool {
                 "Pool already has existing approval shard bindings".into(),
             ));
         }
+        if self.explicit_approval_dir.is_none()
+            && let Some(container) = self.store.block_container()
+        {
+            return Shard::create_embedded_pair_with_binding(
+                &container,
+                self.store.clone(),
+                SHARDS,
+                |tx, instance| {
+                    format::check(tx.get(FORMAT_KEY)?.as_deref())?;
+                    if tx.get(BINDING)?.is_some() {
+                        return Err(Error::Conflict("shared approval binding changed".into()));
+                    }
+                    tx.put(BINDING, &instance.to_be_bytes())
+                },
+            );
+        }
         let anchor = self.shared_anchor()?;
         Shard::create_segmented_pair_with_binding(
             &anchor,
@@ -226,6 +242,14 @@ impl Pool {
     }
 
     fn open_shared_lanes(&self, instance: u128) -> Result<[Shard; 2]> {
+        if self.explicit_approval_dir.is_none()
+            && let Some(container) = self.store.block_container()
+        {
+            return Ok([
+                Shard::open_embedded(&container, self.store.clone(), SHARDS[0], true)?,
+                Shard::open_embedded(&container, self.store.clone(), SHARDS[1], true)?,
+            ]);
+        }
         let directory = Shard::instance_directory(&self.shared_anchor()?, instance);
         Ok([
             Shard::open(&directory.join("0"), self.store.clone(), SHARDS[0])?,
@@ -234,6 +258,14 @@ impl Pool {
     }
 
     pub(crate) fn open_settled_lanes(&self, instance: u128) -> Result<[Shard; 2]> {
+        if self.explicit_approval_dir.is_none()
+            && let Some(container) = self.store.block_container()
+        {
+            return Ok([
+                Shard::open_embedded(&container, self.store.clone(), SHARDS[0], false)?,
+                Shard::open_embedded(&container, self.store.clone(), SHARDS[1], false)?,
+            ]);
+        }
         let directory = Shard::instance_directory(&self.shared_anchor()?, instance);
         Ok([
             Shard::open_settled(&directory.join("0"), self.store.clone(), SHARDS[0])?,

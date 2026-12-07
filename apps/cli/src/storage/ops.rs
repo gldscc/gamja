@@ -51,7 +51,7 @@ pub(super) fn dispatch_live_device_op(request: DeviceOpRequest) -> Result<()> {
     ))
 }
 
-pub(super) fn parse_format_device(rest: &[OsString]) -> Result<(&Path, bool)> {
+pub(super) fn parse_format_device(rest: &[OsString]) -> Result<(Option<&Path>, bool)> {
     let mut approval_dir: Option<&Path> = None;
     let mut destroy = false;
     let mut require_blank = false;
@@ -82,9 +82,6 @@ pub(super) fn parse_format_device(rest: &[OsString]) -> Result<(&Path, bool)> {
             _ => return Err(Error::InvalidArgument(USAGE.into())),
         }
     }
-    let approval_dir = approval_dir.ok_or(Error::InvalidArgument(
-        "format-device requires --approval-directory <DIR>".into(),
-    ))?;
     if !destroy {
         return Err(Error::InvalidArgument(USAGE.into()));
     }

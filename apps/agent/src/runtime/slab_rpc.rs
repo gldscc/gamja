@@ -2,17 +2,17 @@
 
 use contracts::{replication::ReplicaId, slab::SlabId};
 use model::Result;
-use replication::slab::{LocalTransport, ShardAppendItem, ShardTransport};
+use replication::slab::{ShardAppendItem, ShardTransport};
 use std::sync::Arc;
 use transport::{SlabAppendItem, SlabRpcHandler};
 
-/// Server-side `/v1/slab/*` handler backed by [`LocalTransport`].
+/// Server-side `/v1/slab/*` handler backed by local shard transports.
 pub struct SlabRpcService {
-    local: Arc<LocalTransport>,
+    local: Arc<dyn ShardTransport>,
 }
 
 impl SlabRpcService {
-    pub fn new(local: Arc<LocalTransport>) -> Self {
+    pub fn new(local: Arc<dyn ShardTransport>) -> Self {
         Self { local }
     }
 }

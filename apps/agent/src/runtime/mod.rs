@@ -3,17 +3,21 @@
 
 mod admin;
 mod maintenance;
+pub mod microstore_routing;
 mod node;
 mod projection_state;
 pub mod quota;
 pub mod shield;
 mod shield_service;
 mod slab;
+mod slab_backend;
 mod slab_rpc;
 mod start;
 mod telemetry;
 mod tree;
 mod workers;
+
+pub use slab_backend::LocalSlabBackend;
 
 pub use admin::AgentAdminService;
 pub use contracts::QuarantineSet;

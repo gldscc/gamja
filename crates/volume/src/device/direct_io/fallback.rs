@@ -112,7 +112,7 @@ fn pwrite_full(raw: &File, offset: u64, buf: &[u8]) -> io::Result<usize> {
     }
 }
 
-fn execute_coalesced_read_run(run: &mut [DirectOp<'_>], codes: &mut [i32]) {
+fn execute_coalesced_read_run(run: &mut [DirectOp<'_>], codes: &mut [i32]) -> io::Result<()> {
     #[derive(Clone, Copy)]
     struct ReadEntry {
         run_idx: usize,
@@ -128,10 +128,11 @@ fn execute_coalesced_read_run(run: &mut [DirectOp<'_>], codes: &mut [i32]) {
             file, offset, buf, ..
         } = op
         {
+            let phys_offset = file.translate_range(*offset, buf.len())?;
             entries.push(ReadEntry {
                 run_idx,
                 fd: file.as_raw_fd(),
-                offset: *offset,
+                offset: phys_offset,
                 len: buf.len(),
                 max_transfer: file.max_transfer().min(MAX_COALESCED_READ_BYTES),
             });
@@ -166,11 +167,8 @@ fn execute_coalesced_read_run(run: &mut [DirectOp<'_>], codes: &mut [i32]) {
         FALLBACK_READ_OPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
         if group.len() == 1 {
-            if let DirectOp::Read {
-                file, offset, buf, ..
-            } = &mut run[group[0].run_idx]
-            {
-                match pread_full(file, *offset, buf) {
+            if let DirectOp::Read { file, buf, .. } = &mut run[group[0].run_idx] {
+                match pread_full(file, group[0].offset, buf) {
                     Ok(n) => codes[group[0].run_idx] = i32::try_from(n).unwrap_or(i32::MAX),
                     Err(err) => codes[group[0].run_idx] = errno_code(&err),
                 }
@@ -203,6 +201,7 @@ fn execute_coalesced_read_run(run: &mut [DirectOp<'_>], codes: &mut [i32]) {
         }
         pos = end_idx;
     }
+    Ok(())
 }
 
 pub(super) fn submit_batch(ops: &mut [DirectOp<'_>]) -> io::Result<BatchResults> {
@@ -220,7 +219,7 @@ pub(super) fn submit_batch(ops: &mut [DirectOp<'_>]) -> io::Result<BatchResults>
                 run_end += 1;
             }
             if run_end - idx > 1 {
-                execute_coalesced_read_run(&mut ops[idx..run_end], &mut codes[idx..run_end]);
+                execute_coalesced_read_run(&mut ops[idx..run_end], &mut codes[idx..run_end])?;
                 idx = run_end;
                 continue;
             }
@@ -243,10 +242,16 @@ pub(super) fn submit_batch(ops: &mut [DirectOp<'_>]) -> io::Result<BatchResults>
         let res: io::Result<usize> = match op {
             DirectOp::Read {
                 file, offset, buf, ..
-            } => pread_full(file, *offset, buf),
+            } => {
+                let phys = file.translate_range(*offset, buf.len())?;
+                pread_full(file, phys, buf)
+            }
             DirectOp::Write {
                 file, offset, buf, ..
-            } => pwrite_full(file, *offset, buf),
+            } => {
+                let phys = file.translate_range(*offset, buf.len())?;
+                pwrite_full(file, phys, buf)
+            }
             DirectOp::Fsync { file, datasync, .. } => super::sync_file(file, *datasync).map(|()| 0),
         };
         match res {
@@ -271,13 +276,15 @@ pub(super) fn submit_batch(ops: &mut [DirectOp<'_>]) -> io::Result<BatchResults>
 pub(super) fn read_at(file: &IoFile, offset: u64, output: &mut [u8]) -> io::Result<usize> {
     let raw: &File = file;
     let len = output.len().min(file.max_transfer());
-    raw.read_at(&mut output[..len], offset)
+    let phys = file.translate_range(offset, len)?;
+    raw.read_at(&mut output[..len], phys)
 }
 
 pub(super) fn write_at(file: &IoFile, offset: u64, input: &[u8]) -> io::Result<usize> {
     let raw: &File = file;
     let len = input.len().min(file.max_transfer());
-    raw.write_at(&input[..len], offset)
+    let phys = file.translate_range(offset, len)?;
+    raw.write_at(&input[..len], phys)
 }
 
 pub(super) fn sync_file(file: &IoFile, datasync: bool) -> io::Result<()> {

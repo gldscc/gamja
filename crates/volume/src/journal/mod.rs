@@ -1,6 +1,7 @@
 //! Shard-local append and durability. Namespace materialization is a separate COW transaction.
 pub mod approval;
 mod batch;
+mod embedded;
 mod format;
 mod fs_ops;
 mod proof;
@@ -445,7 +446,7 @@ impl Shard {
     }
 
     fn advance(&self, mut before: Cursor, extent: Extent) -> Result<Cursor> {
-        let expected = Segments::position(before.tail, extent.bytes)?;
+        let expected = self.io.segments.next_position(before.tail, extent.bytes)?;
         if extent.offset != expected {
             return Err(Error::corruption("shard payload sequence has a hole"));
         }

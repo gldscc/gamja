@@ -11,6 +11,8 @@ mod lifecycle;
 mod maintenance;
 #[forbid(unsafe_code)]
 mod overlay_wal;
+#[forbid(unsafe_code)]
+mod overlay_wal_ring;
 mod pins;
 mod queue;
 mod read;

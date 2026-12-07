@@ -28,7 +28,7 @@ pub(super) fn record_write_syscall() {
     WRITE_SYSCALLS.with(|calls| calls.set(calls.get() + 1));
 }
 
-pub(super) struct Physical {
+pub(crate) struct Physical {
     pub file: Arc<IoFile>,
     pub path: PathBuf,
     pub capacity: u64,
@@ -38,7 +38,7 @@ pub(super) struct Physical {
 }
 
 impl Physical {
-    pub(super) fn require_blank(&self) -> Result<()> {
+    pub(crate) fn require_blank(&self) -> Result<()> {
         self.require_blank_except(None)
     }
 
@@ -69,7 +69,16 @@ impl Physical {
         Ok(())
     }
     pub(super) fn observed_capacity(&self) -> Result<u64> {
-        Ok(geometry(&self.file)?.1)
+        let raw = geometry(&self.file)?.1;
+        if let Some((base, window_len)) = self.file.window() {
+            if base.saturating_add(window_len) > raw {
+                return Err(Error::Corruption(
+                    "backing device shrank below container window".into(),
+                ));
+            }
+            return Ok(window_len);
+        }
+        Ok(raw)
     }
     pub fn create_image(path: &Path, capacity: u64) -> Result<Self> {
         direct_io::verify_io_backend()?;
@@ -136,13 +145,23 @@ impl Physical {
         })
     }
     pub fn refresh(&mut self) -> Result<u64> {
-        let (image, capacity, logical, physical) = geometry(&self.file)?;
+        let (image, raw_capacity, logical, physical) = geometry(&self.file)?;
         if image != self.image || logical != self.logical_sector || physical != self.physical_sector
         {
             return Err(Error::Corruption(
                 "device geometry changed incompatibly".into(),
             ));
         }
+        let capacity = if let Some((base, window_len)) = self.file.window() {
+            if base.saturating_add(window_len) > raw_capacity {
+                return Err(Error::Corruption(
+                    "backing device shrank below container window".into(),
+                ));
+            }
+            window_len
+        } else {
+            raw_capacity
+        };
         self.capacity = capacity;
         Ok(capacity)
     }
@@ -296,7 +315,7 @@ pub(super) fn tear_write(file: &IoFile, offset: u64, partial: &[u8]) -> Result<(
     })?;
     Ok(())
 }
-pub(super) fn parent_sync(path: &Path) -> Result<()> {
+pub(crate) fn parent_sync(path: &Path) -> Result<()> {
     IoFile::new(File::open(
         path.parent()
             .filter(|p| !p.as_os_str().is_empty())

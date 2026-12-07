@@ -122,7 +122,7 @@ spec:
             {{- if eq .Values.storage.volumeMode "Filesystem" }}
             - name: data
               mountPath: /var/lib/gamja/data
-            {{- else }}
+            {{- else if include "gamja.useApprovalPvc" . }}
             - name: approval
               mountPath: /var/lib/gamja/approval
             {{- end }}
@@ -149,7 +149,7 @@ spec:
           persistentVolumeClaim:
             claimName: {{ include "gamja.claim" . }}
         {{- end }}
-        {{- if and (eq .Values.storage.volumeMode "Block") (or .Values.storage.existingApprovalClaim (eq .Values.storage.claimMode "standalone") (eq (int .Values.agent.replicaCount) 1)) }}
+        {{- if and (include "gamja.useApprovalPvc" .) (or .Values.storage.existingApprovalClaim (eq .Values.storage.claimMode "standalone") (eq (int .Values.agent.replicaCount) 1)) }}
         - name: approval
           persistentVolumeClaim:
             claimName: {{ include "gamja.approvalClaim" . }}
@@ -174,7 +174,7 @@ spec:
         resources:
           requests:
             storage: {{ .Values.storage.capacity | quote }}
-    {{- if and (eq .Values.storage.volumeMode "Block") (gt (int .Values.agent.replicaCount) 1) (empty .Values.storage.existingApprovalClaim) }}
+    {{- if and (include "gamja.useApprovalPvc" .) (gt (int .Values.agent.replicaCount) 1) (empty .Values.storage.existingApprovalClaim) }}
     - metadata:
         name: approval
       spec:

@@ -970,16 +970,21 @@ fn tier2_auto_seal_orphan_gc_real_tcp_and_prometheus_metrics() {
     let oframe = SlabFabric::encode_stripe_frame(&stripes1[0]).unwrap();
     primary
         .local_transport()
+        .unwrap()
         .append_stripe(rid(1), orphan_slab, 0, &oseg_hdr, &oframe, &obytes)
         .unwrap();
 
     let fidx = (vp.replica[15] - 2) as usize;
-    let v_path = fols[fidx].as_ref().unwrap().local_transport().shard_path(
-        ReplicaId(vp.replica),
-        slab_id,
-        vp.index,
-    );
-    let o_path = primary.local_transport().shard_path(rid(1), orphan_slab, 0);
+    let v_path = fols[fidx]
+        .as_ref()
+        .unwrap()
+        .local_transport()
+        .unwrap()
+        .shard_path(ReplicaId(vp.replica), slab_id, vp.index);
+    let o_path = primary
+        .local_transport()
+        .unwrap()
+        .shard_path(rid(1), orphan_slab, 0);
     let o_bytes = fs::metadata(&o_path).unwrap().len();
     let expected_reclaimed = u64::from(stripes1[0].header.shard_bytes) + o_bytes;
 

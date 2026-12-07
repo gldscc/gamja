@@ -1,0 +1,464 @@
+//! Preallocated circular ring WAL (`RingWal`) for self-contained raw-block containers.
+#![forbid(unsafe_code)]
+
+use super::layout::RegionBounds;
+pub use super::ring_wal_codec::RingWalHeader;
+use super::ring_wal_codec::{
+    FRAME_HEADER_BYTES, FrameSpan, RING_DATA_OFFSET, RingState, WRAP_LEN_SENTINEL, encode_frame,
+    encode_wrap_sentinel, frame_padded_len, validate_lane_bounds, verify_frame_digest,
+};
+use crate::{Error, PAGE_BYTES, Result, device::IoFile};
+use model::binary::{BLAKE3_TRAILER_LEN, Magic, read_u32_be, read_u64_be};
+use parking_lot::Mutex;
+use std::{collections::VecDeque, sync::Arc};
+
+/// Circular preallocated WAL lane inside Region 2 of a [`super::BlockContainer`].
+pub struct RingWal {
+    file: Arc<IoFile>,
+    bounds: RegionBounds,
+    data_len: u64,
+    state: Mutex<RingState>,
+}
+
+impl RingWal {
+    /// Initialize a fresh ring WAL lane on disk (dual-slot header slot 0 + cleared slot 1).
+    pub(crate) fn format_lane(file: Arc<IoFile>, bounds: RegionBounds) -> Result<Self> {
+        let data_len = validate_lane_bounds(bounds)?;
+        let header = RingWalHeader {
+            generation: 1,
+            epoch: 1,
+            checkpoint_seq: 0,
+            head_offset: 0,
+            tail_offset: 0,
+        };
+        let encoded = header.encode()?;
+        let zero = [0u8; PAGE_BYTES];
+        file.write_all_at(&encoded, bounds.offset)?;
+        file.write_all_at(&zero, bounds.offset + PAGE_BYTES as u64)?;
+        file.write_all_at(&zero, bounds.offset + RING_DATA_OFFSET)?;
+        file.sync_data()?;
+        Ok(Self {
+            file,
+            bounds,
+            data_len,
+            state: Mutex::new(RingState::new_empty(header, false)),
+        })
+    }
+
+    /// Open an existing ring WAL lane; if `allow_journal_delegated` is true and page 0 carries
+    /// `Magic::VolumeJournalLog`, returns a delegated handle owned by `journal::Shard`.
+    pub(crate) fn open_lane(
+        file: Arc<IoFile>,
+        bounds: RegionBounds,
+        allow_journal_delegated: bool,
+    ) -> Result<Self> {
+        let data_len = validate_lane_bounds(bounds)?;
+        let mut slot0 = [0u8; PAGE_BYTES];
+        let mut slot1 = [0u8; PAGE_BYTES];
+        file.read_exact_at(&mut slot0, bounds.offset)?;
+        if allow_journal_delegated && &slot0[..8] == Magic::VolumeJournalLog.as_bytes() {
+            return Ok(Self {
+                file,
+                bounds,
+                data_len,
+                state: Mutex::new(RingState::new_empty(
+                    RingWalHeader {
+                        generation: 1,
+                        epoch: 1,
+                        checkpoint_seq: 0,
+                        head_offset: 0,
+                        tail_offset: 0,
+                    },
+                    true,
+                )),
+            });
+        }
+        file.read_exact_at(&mut slot1, bounds.offset + PAGE_BYTES as u64)?;
+        let best = [RingWalHeader::decode(&slot0), RingWalHeader::decode(&slot1)]
+            .into_iter()
+            .flatten()
+            .filter(|h| h.head_offset < data_len && h.tail_offset <= data_len)
+            .max_by_key(|h| h.generation)
+            .ok_or_else(|| Error::Corruption("no valid ring WAL header slot found".into()))?;
+        let wal = Self {
+            file,
+            bounds,
+            data_len,
+            state: Mutex::new(RingState::new_empty(best, false)),
+        };
+        let _ = wal.replay()?;
+        Ok(wal)
+    }
+
+    pub fn bounds(&self) -> RegionBounds {
+        self.bounds
+    }
+
+    pub fn data_capacity(&self) -> u64 {
+        self.data_len
+    }
+
+    pub fn checkpoint_seq(&self) -> u64 {
+        self.state.lock().header.checkpoint_seq
+    }
+
+    pub fn last_seq(&self) -> u64 {
+        self.state.lock().last_seq
+    }
+
+    pub fn used_bytes(&self) -> u64 {
+        self.state.lock().used_bytes
+    }
+
+    /// Append one frame to the circular ring (`write_all_at` + `sync_data()`), returning its sequence.
+    pub fn append_frame(&self, payload: &[u8]) -> Result<u64> {
+        let mut st = self.state.lock();
+        if st.delegated {
+            return Err(Error::Conflict(
+                "ring lane is delegated to journal::Shard".into(),
+            ));
+        }
+        let padded = frame_padded_len(payload.len())? as u64;
+        if padded >= self.data_len {
+            return Err(Error::InvalidArgument(
+                "ring WAL frame exceeds lane data capacity".into(),
+            ));
+        }
+        let seq = st
+            .last_seq
+            .checked_add(1)
+            .ok_or_else(|| Error::ResourceExhausted("ring WAL sequence overflow".into()))?;
+        let epoch = st.header.epoch;
+        let head = st.header.head_offset;
+        let write_pos = st.write_pos;
+        let has_live = !st.frames.is_empty();
+
+        let (target_rel, wrapped) = if !has_live || write_pos > head {
+            if padded <= self.data_len - write_pos {
+                (write_pos, false)
+            } else if has_live && head >= padded + PAGE_BYTES as u64 {
+                (0, true)
+            } else {
+                return Err(Error::ResourceExhausted(
+                    "ring WAL is full; checkpoint required".into(),
+                ));
+            }
+        } else if padded + PAGE_BYTES as u64 <= head - write_pos {
+            (write_pos, false)
+        } else {
+            return Err(Error::ResourceExhausted(
+                "ring WAL is full; checkpoint required".into(),
+            ));
+        };
+
+        if wrapped && write_pos < self.data_len {
+            let sentinel = encode_wrap_sentinel(epoch)?;
+            self.file
+                .write_all_at(&sentinel, self.phys_offset(write_pos))?;
+        }
+        let frame_bytes = encode_frame(epoch, seq, payload)?;
+        self.file
+            .write_all_at(&frame_bytes, self.phys_offset(target_rel))?;
+        self.file.sync_data()?;
+
+        let end = target_rel + padded;
+        let wrap_overhead = if wrapped {
+            self.data_len - write_pos
+        } else {
+            0
+        };
+        st.used_bytes = st.used_bytes.saturating_add(padded + wrap_overhead);
+        st.last_seq = seq;
+        st.write_pos = end;
+        st.frames.push_back(FrameSpan {
+            seq,
+            start: target_rel,
+            end,
+            wrapped,
+        });
+        Ok(seq)
+    }
+
+    /// Replay all committed frames after `checkpoint_seq`, tolerating any torn tail cleanly.
+    pub fn replay(&self) -> Result<Vec<(u64, Vec<u8>)>> {
+        let mut st = self.state.lock();
+        if st.delegated {
+            return Err(Error::Conflict(
+                "ring lane is delegated to journal::Shard".into(),
+            ));
+        }
+        let epoch = st.header.epoch;
+        let mut rel = st.header.head_offset;
+        let mut expected_seq = st.header.checkpoint_seq + 1;
+        let mut scanned = 0u64;
+        let mut out = Vec::new();
+        let mut spans = VecDeque::new();
+        let mut used = 0u64;
+        let mut wrapped_pending = false;
+
+        while scanned < self.data_len && rel + PAGE_BYTES as u64 <= self.data_len {
+            let mut hdr = [0u8; PAGE_BYTES];
+            self.file.read_exact_at(&mut hdr, self.phys_offset(rel))?;
+            if &hdr[..8] != Magic::VolumeRingWalFrame.as_bytes() {
+                break;
+            }
+            let frame_epoch = read_u64_be(&hdr[8..16])?;
+            let frame_seq = read_u64_be(&hdr[16..24])?;
+            let payload_len_u32 = read_u32_be(&hdr[24..28])?;
+            if frame_epoch != epoch {
+                break;
+            }
+            if frame_seq == 0 && payload_len_u32 == WRAP_LEN_SENTINEL {
+                if !verify_frame_digest(
+                    &hdr[..FRAME_HEADER_BYTES],
+                    &hdr[FRAME_HEADER_BYTES..FRAME_HEADER_BYTES + BLAKE3_TRAILER_LEN],
+                ) {
+                    break;
+                }
+                let tail_gap = self.data_len - rel;
+                scanned = scanned.saturating_add(tail_gap);
+                used = used.saturating_add(tail_gap);
+                rel = 0;
+                wrapped_pending = true;
+                continue;
+            }
+            if frame_seq != expected_seq || payload_len_u32 == WRAP_LEN_SENTINEL {
+                break;
+            }
+            let payload_len = payload_len_u32 as usize;
+            let Ok(padded) = frame_padded_len(payload_len) else {
+                break;
+            };
+            if (padded as u64) > self.data_len - rel {
+                break;
+            }
+            let mut full = vec![0u8; padded];
+            full[..PAGE_BYTES].copy_from_slice(&hdr);
+            if padded > PAGE_BYTES {
+                self.file.read_exact_at(
+                    &mut full[PAGE_BYTES..],
+                    self.phys_offset(rel + PAGE_BYTES as u64),
+                )?;
+            }
+            let payload_end = FRAME_HEADER_BYTES + payload_len;
+            if !verify_frame_digest(
+                &full[..payload_end],
+                &full[payload_end..payload_end + BLAKE3_TRAILER_LEN],
+            ) {
+                break;
+            }
+            let end = rel + padded as u64;
+            out.push((frame_seq, full[FRAME_HEADER_BYTES..payload_end].to_vec()));
+            spans.push_back(FrameSpan {
+                seq: frame_seq,
+                start: rel,
+                end,
+                wrapped: std::mem::take(&mut wrapped_pending),
+            });
+            used = used.saturating_add(padded as u64);
+            scanned = scanned.saturating_add(padded as u64);
+            expected_seq = expected_seq.saturating_add(1);
+            rel = end;
+        }
+
+        st.write_pos = rel;
+        st.last_seq = expected_seq - 1;
+        st.used_bytes = used;
+        st.frames = spans;
+        Ok(out)
+    }
+
+    /// Checkpoint frames `<= up_to_seq`, optionally compacting into a single replacement snapshot frame.
+    pub fn checkpoint(&self, up_to_seq: u64, new_snapshot: Option<&[u8]>) -> Result<()> {
+        let mut st = self.state.lock();
+        if st.delegated {
+            return Err(Error::Conflict(
+                "ring lane is delegated to journal::Shard".into(),
+            ));
+        }
+        if up_to_seq < st.header.checkpoint_seq || up_to_seq > st.last_seq {
+            return Err(Error::InvalidArgument(
+                "ring WAL checkpoint sequence out of range".into(),
+            ));
+        }
+        if up_to_seq == st.header.checkpoint_seq && new_snapshot.is_none() {
+            return Ok(());
+        }
+
+        if let Some(snap) = new_snapshot {
+            if up_to_seq != st.last_seq {
+                return Err(Error::InvalidArgument(
+                    "ring WAL snapshot checkpoint must cover all live frames".into(),
+                ));
+            }
+            let snap_padded = frame_padded_len(snap.len())? as u64;
+            if snap_padded >= self.data_len {
+                return Err(Error::InvalidArgument(
+                    "ring WAL snapshot exceeds lane capacity".into(),
+                ));
+            }
+            let snap_rel = st.pick_snapshot_offset(self.data_len, snap_padded)?;
+            let next_epoch = st
+                .header
+                .epoch
+                .checked_add(1)
+                .ok_or_else(|| Error::ResourceExhausted("ring WAL epoch overflow".into()))?;
+            let snap_seq = up_to_seq
+                .checked_add(1)
+                .ok_or_else(|| Error::ResourceExhausted("ring WAL sequence overflow".into()))?;
+            let encoded = encode_frame(next_epoch, snap_seq, snap)?;
+            self.file
+                .write_all_at(&encoded, self.phys_offset(snap_rel))?;
+            self.file.sync_data()?;
+
+            let next_header = RingWalHeader {
+                generation: st.header.generation + 1,
+                epoch: next_epoch,
+                checkpoint_seq: up_to_seq,
+                head_offset: snap_rel,
+                tail_offset: snap_rel + snap_padded,
+            };
+            self.persist_header(&next_header)?;
+            st.header = next_header;
+            st.write_pos = snap_rel + snap_padded;
+            st.last_seq = snap_seq;
+            st.used_bytes = snap_padded;
+            st.frames.clear();
+            st.frames.push_back(FrameSpan {
+                seq: snap_seq,
+                start: snap_rel,
+                end: snap_rel + snap_padded,
+                wrapped: false,
+            });
+            return Ok(());
+        }
+
+        if up_to_seq == st.last_seq {
+            let next_epoch = st
+                .header
+                .epoch
+                .checked_add(1)
+                .ok_or_else(|| Error::ResourceExhausted("ring WAL epoch overflow".into()))?;
+            let next_header = RingWalHeader {
+                generation: st.header.generation + 1,
+                epoch: next_epoch,
+                checkpoint_seq: up_to_seq,
+                head_offset: 0,
+                tail_offset: 0,
+            };
+            self.persist_header(&next_header)?;
+            st.header = next_header;
+            st.write_pos = 0;
+            st.used_bytes = 0;
+            st.frames.clear();
+            return Ok(());
+        }
+
+        let pos = st
+            .frames
+            .iter()
+            .position(|f| f.seq == up_to_seq)
+            .ok_or_else(|| Error::InvalidArgument("ring WAL checkpoint target missing".into()))?;
+        let new_head = st.frames[pos + 1].start;
+        let next_header = RingWalHeader {
+            generation: st.header.generation + 1,
+            epoch: st.header.epoch,
+            checkpoint_seq: up_to_seq,
+            head_offset: new_head,
+            tail_offset: st.write_pos,
+        };
+        self.persist_header(&next_header)?;
+        st.header = next_header;
+        for _ in 0..=pos {
+            if let Some(span) = st.frames.pop_front() {
+                st.used_bytes = st.used_bytes.saturating_sub(span.end - span.start);
+            }
+        }
+        if let Some(first) = st.frames.front_mut() {
+            first.wrapped = false;
+        }
+        Ok(())
+    }
+
+    fn persist_header(&self, header: &RingWalHeader) -> Result<()> {
+        let encoded = header.encode()?;
+        let slot = (header.generation % 2) * PAGE_BYTES as u64;
+        self.file
+            .write_all_at(&encoded, self.bounds.offset + slot)?;
+        self.file.sync_data()?;
+        Ok(())
+    }
+
+    fn phys_offset(&self, data_rel: u64) -> u64 {
+        self.bounds.offset + RING_DATA_OFFSET + data_rel
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use model::binary::{assert_codec_contract, assert_rejects_legacy_json};
+    use std::fs::OpenOptions;
+
+    #[test]
+    fn ring_wal_header_satisfies_codec_contract() {
+        let sample = RingWalHeader {
+            generation: 5,
+            epoch: 2,
+            checkpoint_seq: 42,
+            head_offset: 4096,
+            tail_offset: 8192,
+        };
+        assert_codec_contract(&sample, RingWalHeader::encode, RingWalHeader::decode);
+        assert_rejects_legacy_json(RingWalHeader::decode);
+    }
+
+    #[test]
+    fn ring_wal_append_wrap_torn_tail_and_checkpoint_roundtrip() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("ring.img");
+        let lane_len = 64 * 1024;
+        let raw = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&path)?;
+        raw.set_len(lane_len)?;
+        let file = Arc::new(IoFile::new(raw));
+        let bounds = RegionBounds {
+            offset: 0,
+            len: lane_len,
+        };
+        let wal = RingWal::format_lane(Arc::clone(&file), bounds)?;
+
+        let mut seqs = Vec::new();
+        for i in 0..10u8 {
+            seqs.push(wal.append_frame(&[i; 2000])?);
+        }
+        assert_eq!(seqs, (1..=10).collect::<Vec<_>>());
+        wal.checkpoint(8, None)?;
+
+        let s11 = wal.append_frame(&[0xAA; 20_000])?;
+        assert_eq!(s11, 11);
+
+        let torn_at = {
+            let st = wal.state.lock();
+            wal.phys_offset(st.write_pos)
+        };
+        file.write_all_at(Magic::VolumeRingWalFrame.as_bytes(), torn_at)?;
+        drop(wal);
+
+        let reopened = RingWal::open_lane(Arc::clone(&file), bounds, false)?;
+        let replayed = reopened.replay()?;
+        assert_eq!(replayed.len(), 3);
+        assert_eq!(replayed[0].0, 9);
+        assert_eq!(replayed[1].0, 10);
+        assert_eq!(replayed[2], (11, vec![0xAA; 20_000]));
+
+        reopened.checkpoint(11, Some(b"compacted-snap"))?;
+        let reopened2 = RingWal::open_lane(file, bounds, false)?;
+        assert_eq!(reopened2.replay()?, vec![(12, b"compacted-snap".to_vec())]);
+        Ok(())
+    }
+}

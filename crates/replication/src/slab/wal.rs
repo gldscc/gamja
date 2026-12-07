@@ -34,18 +34,29 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
+use volume::block_container::RingWal;
 
 const WAL_CHECKPOINT_THRESHOLD_BYTES: u64 = 16 * 1024 * 1024;
 
+enum WalBackend {
+    File {
+        root: PathBuf,
+        wal_path: PathBuf,
+        file: File,
+        wal_bytes: u64,
+    },
+    Ring {
+        ring: Arc<RingWal>,
+        last_seq: u64,
+    },
+}
+
 struct MetaWalState {
-    file: File,
-    wal_bytes: u64,
+    backend: WalBackend,
     logged_slabs: HashSet<SlabId>,
 }
 
 pub(super) struct MetaWal {
-    root: PathBuf,
-    wal_path: PathBuf,
     state: Mutex<MetaWalState>,
 }
 
@@ -71,11 +82,39 @@ impl MetaWal {
         let (file, wal_bytes) = open_wal_append(&wal_path)?;
         Ok((
             Self {
-                root: root.to_path_buf(),
-                wal_path,
                 state: Mutex::new(MetaWalState {
-                    file,
-                    wal_bytes,
+                    backend: WalBackend::File {
+                        root: root.to_path_buf(),
+                        wal_path,
+                        file,
+                        wal_bytes,
+                    },
+                    logged_slabs,
+                }),
+            },
+            max_slab_id,
+        ))
+    }
+
+    pub(super) fn open_and_replay_ring(
+        ring: Arc<RingWal>,
+        directory: &StripeDir,
+        cas: &CasIndex,
+    ) -> Result<(Self, u64)> {
+        let mut max_slab_id = 0u64;
+        let mut logged_slabs = HashSet::new();
+        let mut replayed_locations: HashMap<SlabId, Arc<SlabLoc>> = HashMap::new();
+        for (_seq, payload) in ring.replay()? {
+            let ops = decode_wal_ops(&payload, &mut replayed_locations)?;
+            for op in ops {
+                apply_wal_op(op, directory, cas, &mut logged_slabs, &mut max_slab_id);
+            }
+        }
+        let last_seq = ring.last_seq();
+        Ok((
+            Self {
+                state: Mutex::new(MetaWalState {
+                    backend: WalBackend::Ring { ring, last_seq },
                     logged_slabs,
                 }),
             },
@@ -226,79 +265,129 @@ impl MetaWal {
 
     pub(super) fn checkpoint_if_needed(&self, directory: &StripeDir, cas: &CasIndex) -> Result<()> {
         let mut st = self.state.lock();
-        if st.wal_bytes <= WAL_CHECKPOINT_THRESHOLD_BYTES {
-            return Ok(());
-        }
-        let stripes = directory.snapshot_all_stripes();
-        let (slab_totals, live_entries) = cas.snapshot_for_checkpoint();
-
-        let wal_tmp = self.root.join("slab_meta.wal.tmp");
-        let mut new_logged_slabs = HashSet::new();
-        let mut new_len = 0u64;
-        {
-            let mut f = OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .open(&wal_tmp)?;
-            let mut w = BinaryWriter::with_capacity(64 * 1024);
-
-            // Emit checkpoint frames in bounded batches (~64 KiB each) so replay stays bounded.
-            if !stripes.is_empty() {
-                for chunk in stripes.chunks(128) {
-                    w.as_mut_vec().clear();
-                    encode_frame_with(&mut w, &mut new_logged_slabs, |w, seen| {
-                        w.write_u32_be(checked_op_count(chunk.len())?);
-                        for rec in chunk {
-                            let include_loc = seen.insert(rec.header.slab_id);
-                            w.write_u8(OP_CHECKPOINT_STRIPE);
-                            encode_stripe_record(w, rec, include_loc)?;
-                        }
-                        Ok(())
-                    })?;
-                    f.write_all(w.as_bytes())?;
-                    new_len = new_len.saturating_add(w.len() as u64);
+        let meta_state = &mut *st;
+        match &mut meta_state.backend {
+            WalBackend::Ring { ring, last_seq } => {
+                if ring.used_bytes().saturating_mul(3) < ring.data_capacity() {
+                    return Ok(());
                 }
+                let (new_logged_slabs, snap) = build_ring_snapshot(directory, cas)?;
+                ring.checkpoint(*last_seq, snap.as_deref())?;
+                *last_seq = ring.last_seq();
+                meta_state.logged_slabs = new_logged_slabs;
+                Ok(())
             }
-            if !slab_totals.is_empty() {
-                w.as_mut_vec().clear();
-                encode_frame_with(&mut w, &mut new_logged_slabs, |w, _| {
-                    w.write_u32_be(checked_op_count(slab_totals.len())?);
-                    for &(slab_id, total_bytes) in &slab_totals {
-                        w.write_u8(OP_REGISTER_SLAB_TOTAL);
-                        w.write_u64_be(slab_id.0);
-                        w.write_u64_be(total_bytes);
+            WalBackend::File {
+                root,
+                wal_path,
+                file,
+                wal_bytes,
+            } => {
+                if *wal_bytes <= WAL_CHECKPOINT_THRESHOLD_BYTES {
+                    return Ok(());
+                }
+                let stripes = directory.snapshot_all_stripes();
+                let (slab_totals, live_entries) = cas.snapshot_for_checkpoint();
+
+                let wal_tmp = root.join("slab_meta.wal.tmp");
+                let mut new_logged_slabs = HashSet::new();
+                let mut new_len = 0u64;
+                {
+                    let mut f = OpenOptions::new()
+                        .create(true)
+                        .truncate(true)
+                        .write(true)
+                        .open(&wal_tmp)?;
+                    let mut w = BinaryWriter::with_capacity(64 * 1024);
+
+                    // Emit checkpoint frames in bounded batches (~64 KiB each) so replay stays bounded.
+                    if !stripes.is_empty() {
+                        for chunk in stripes.chunks(128) {
+                            w.as_mut_vec().clear();
+                            encode_frame_with(&mut w, &mut new_logged_slabs, |w, seen| {
+                                w.write_u32_be(checked_op_count(chunk.len())?);
+                                for rec in chunk {
+                                    let include_loc = seen.insert(rec.header.slab_id);
+                                    w.write_u8(OP_CHECKPOINT_STRIPE);
+                                    encode_stripe_record(w, rec, include_loc)?;
+                                }
+                                Ok(())
+                            })?;
+                            f.write_all(w.as_bytes())?;
+                            new_len = new_len.saturating_add(w.len() as u64);
+                        }
                     }
-                    Ok(())
-                })?;
-                f.write_all(w.as_bytes())?;
-                new_len = new_len.saturating_add(w.len() as u64);
-            }
-            for chunk in live_entries.chunks(512) {
-                w.as_mut_vec().clear();
-                encode_frame_with(&mut w, &mut new_logged_slabs, |w, _| {
-                    w.write_u32_be(checked_op_count(chunk.len())?);
-                    for &(ptr, rc) in chunk {
-                        encode_ptr_op(w, OP_RESTORE_LIVE, &ptr)?;
-                        w.write_u64_be(rc);
+                    if !slab_totals.is_empty() {
+                        w.as_mut_vec().clear();
+                        encode_frame_with(&mut w, &mut new_logged_slabs, |w, _| {
+                            w.write_u32_be(checked_op_count(slab_totals.len())?);
+                            for &(slab_id, total_bytes) in &slab_totals {
+                                w.write_u8(OP_REGISTER_SLAB_TOTAL);
+                                w.write_u64_be(slab_id.0);
+                                w.write_u64_be(total_bytes);
+                            }
+                            Ok(())
+                        })?;
+                        f.write_all(w.as_bytes())?;
+                        new_len = new_len.saturating_add(w.len() as u64);
                     }
-                    Ok(())
-                })?;
-                f.write_all(w.as_bytes())?;
-                new_len = new_len.saturating_add(w.len() as u64);
+                    for chunk in live_entries.chunks(512) {
+                        w.as_mut_vec().clear();
+                        encode_frame_with(&mut w, &mut new_logged_slabs, |w, _| {
+                            w.write_u32_be(checked_op_count(chunk.len())?);
+                            for &(ptr, rc) in chunk {
+                                encode_ptr_op(w, OP_RESTORE_LIVE, &ptr)?;
+                                w.write_u64_be(rc);
+                            }
+                            Ok(())
+                        })?;
+                        f.write_all(w.as_bytes())?;
+                        new_len = new_len.saturating_add(w.len() as u64);
+                    }
+                    f.sync_data()?;
+                }
+
+                model::fs::atomic_rename(&wal_tmp, wal_path)?;
+                model::fs::sync_dir(root)?;
+
+                let (new_file, actual_len) = open_wal_append(wal_path)?;
+                *file = new_file;
+                *wal_bytes = actual_len.max(new_len);
+                meta_state.logged_slabs = new_logged_slabs;
+                Ok(())
             }
-            f.sync_data()?;
         }
-
-        model::fs::atomic_rename(&wal_tmp, &self.wal_path)?;
-        model::fs::sync_dir(&self.root)?;
-
-        let (new_file, actual_len) = open_wal_append(&self.wal_path)?;
-        st.file = new_file;
-        st.wal_bytes = actual_len.max(new_len);
-        st.logged_slabs = new_logged_slabs;
-        Ok(())
     }
+}
+
+fn build_ring_snapshot(
+    directory: &StripeDir,
+    cas: &CasIndex,
+) -> Result<(HashSet<SlabId>, Option<Vec<u8>>)> {
+    let stripes = directory.snapshot_all_stripes();
+    let (slab_totals, live_entries) = cas.snapshot_for_checkpoint();
+    let total_ops = stripes.len() + slab_totals.len() + live_entries.len();
+    let mut new_logged_slabs = HashSet::new();
+    if total_ops == 0 {
+        return Ok((new_logged_slabs, None));
+    }
+    let mut w = BinaryWriter::with_capacity(256 + stripes.len() * 320 + live_entries.len() * 88);
+    w.write_u32_be(checked_op_count(total_ops)?);
+    for rec in &stripes {
+        let include_loc = new_logged_slabs.insert(rec.header.slab_id);
+        w.write_u8(OP_CHECKPOINT_STRIPE);
+        encode_stripe_record(&mut w, rec, include_loc)?;
+    }
+    for &(slab_id, total_bytes) in &slab_totals {
+        w.write_u8(OP_REGISTER_SLAB_TOTAL);
+        w.write_u64_be(slab_id.0);
+        w.write_u64_be(total_bytes);
+    }
+    for &(ptr, rc) in &live_entries {
+        encode_ptr_op(&mut w, OP_RESTORE_LIVE, &ptr)?;
+        w.write_u64_be(rc);
+    }
+    Ok((new_logged_slabs, Some(w.into_bytes())))
 }
 
 fn apply_wal_op(
@@ -365,10 +454,21 @@ fn open_wal_append(path: &Path) -> Result<(File, u64)> {
 }
 
 fn write_and_sync(st: &mut MetaWalState, buf: &[u8]) -> Result<()> {
-    st.file.write_all(buf)?;
-    st.file.sync_data()?;
-    st.wal_bytes = st.wal_bytes.saturating_add(buf.len() as u64);
-    Ok(())
+    match &mut st.backend {
+        WalBackend::File {
+            file, wal_bytes, ..
+        } => {
+            file.write_all(buf)?;
+            file.sync_data()?;
+            *wal_bytes = wal_bytes.saturating_add(buf.len() as u64);
+            Ok(())
+        }
+        WalBackend::Ring { ring, last_seq } => {
+            let payload = &buf[WAL_HEADER_BYTES..buf.len() - BLAKE3_TRAILER_LEN];
+            *last_seq = ring.append_frame(payload)?;
+            Ok(())
+        }
+    }
 }
 
 fn stream_wal_frames(

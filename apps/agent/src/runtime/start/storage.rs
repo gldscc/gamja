@@ -180,10 +180,17 @@ pub(super) fn open_storage_plane(config: &AgentConfig) -> Result<StoragePlane> {
         let disks = config
             .storage
             .resolve_microstore_disks(&config.datasets.devices);
-        Some(Arc::new(pool::MicroStoreRouter::open(
+        let router = Arc::new(pool::MicroStoreRouter::open_with_fabric(
             microstore_config.clone(),
             disks,
-        )?))
+            pool::microstore::DEFAULT_SHARD_IMAGE_CAPACITY,
+            Some(Arc::clone(&slab_plane.fabric)),
+        )?);
+        slab_plane.attach_microstore_router(&router);
+        for shard in router.shards().iter() {
+            slab_plane.register_local_disk(shard);
+        }
+        Some(router)
     } else {
         None
     };

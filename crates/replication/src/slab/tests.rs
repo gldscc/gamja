@@ -1318,3 +1318,199 @@ fn sf90_placement_policy_and_local_shard_scan_and_repair_range() -> Result<()> {
     targets.clear();
     Ok(())
 }
+
+#[test]
+fn block_transport_round_trip_and_ring_wal_reopen_recovery() -> Result<()> {
+    use volume::block_container::{BlockContainer, BlockContainerFormat, RingLane};
+
+    let dir = TempDir::new()?;
+    let mut targets = Vec::new();
+    let mut paths = Vec::new();
+    let transport = Arc::new(BlockTransport::new());
+    let mut primary_ring = None;
+    for i in 1..=3u8 {
+        let mut target = make_target(i, 100 - i, false);
+        target.pool = format!("{:032x}", i as u128);
+        let img = dir.path().join(format!("disk-{i}.img"));
+        let container = BlockContainer::format_file(
+            &img,
+            16 << 20,
+            BlockContainerFormat {
+                pool_id: [i; 16],
+                replica_id: target.replica.0,
+                disk_id: format!("disk-{i}"),
+                slab_slot_bytes: None,
+            },
+        )?;
+        if i == 1 {
+            primary_ring = Some(Arc::clone(container.ring_wal(RingLane::MetaWal)));
+        }
+        transport.register_disk(
+            target.replica,
+            Arc::clone(container.slab_region()),
+            format!("disk-{i}"),
+        );
+        paths.push((target.replica, img));
+        targets.push(target);
+    }
+
+    let mut cfg = SlabConfig::new(targets.clone());
+    cfg.primary_hint = Some(targets[0].replica);
+    cfg.meta_ring = primary_ring;
+    cfg.cache_budget_bytes = 0;
+
+    let fabric = SlabFabric::new(cfg, Arc::clone(&transport) as Arc<dyn ShardTransport>)?;
+    let payload = structured_payload(96 * 1024, b"block-transport-roundtrip");
+    let ptr = fabric.put(&payload)?;
+    assert_eq!(fabric.get(&ptr)?.as_ref(), payload.as_slice());
+
+    let described = transport
+        .describe_slab(targets[0].replica, ptr.slab_id)?
+        .expect("slab describe present");
+    assert_eq!(described.location.slab_id, ptr.slab_id);
+    assert!(!transport.list_local_shards()?.is_empty());
+    let seg_hdr = transport.read_local_segment_header(targets[0].replica, ptr.slab_id, 0)?;
+    assert_eq!(seg_hdr.slab_id, ptr.slab_id);
+
+    drop(fabric);
+    drop(transport);
+
+    // Reopen all containers & replay RingLane::MetaWal from scratch.
+    let transport2 = Arc::new(BlockTransport::new());
+    let mut reopened_primary = None;
+    for (idx, (rep, img)) in paths.iter().enumerate() {
+        let c = BlockContainer::open(img)?;
+        if idx == 0 {
+            reopened_primary = Some(Arc::clone(c.ring_wal(RingLane::MetaWal)));
+        }
+        transport2.register_disk(
+            *rep,
+            Arc::clone(c.slab_region()),
+            format!("disk-{}", idx + 1),
+        );
+    }
+    let mut cfg2 = SlabConfig::new(targets);
+    cfg2.primary_hint = Some(paths[0].0);
+    cfg2.meta_ring = reopened_primary;
+    cfg2.cache_budget_bytes = 0;
+    let fabric2 = SlabFabric::new(cfg2, Arc::clone(&transport2) as Arc<dyn ShardTransport>)?;
+    assert_eq!(fabric2.get(&ptr)?.as_ref(), payload.as_slice());
+    Ok(())
+}
+
+#[test]
+fn multi_disk_3x4_node_id_disjointness_and_even_primary_striping() -> Result<()> {
+    let mut targets = Vec::new();
+    for node_idx in 1..=3u8 {
+        for disk_idx in 0..4u8 {
+            let idx = (node_idx - 1) * 4 + disk_idx + 1;
+            let mut t = make_target(idx, if node_idx == 1 { 100 } else { 50 }, false);
+            t.node = format!("node-{node_idx:02}");
+            t.zone = Some(format!("zone-{node_idx}"));
+            t.rack = Some(format!("rack-{node_idx}"));
+            targets.push(t);
+        }
+    }
+
+    let mut primary_counts: std::collections::HashMap<ReplicaId, usize> =
+        std::collections::HashMap::new();
+    let hint = Some(targets[0].replica);
+    for seq in 1..=12u64 {
+        let plan = plan_placement(SlabId(seq), &targets, None, hint, 1)?;
+        assert_eq!(plan.targets.len(), 3);
+        let distinct_nodes: std::collections::HashSet<&str> =
+            plan.targets.iter().map(|t| t.node.as_str()).collect();
+        assert_eq!(distinct_nodes.len(), 3, "shards must be node-disjoint");
+        assert_eq!(plan.targets[0].node, "node-01");
+        *primary_counts.entry(plan.targets[0].replica).or_default() += 1;
+    }
+
+    assert_eq!(primary_counts.len(), 4);
+    for target in targets.iter().take(4) {
+        assert_eq!(
+            primary_counts.get(&target.replica).copied(),
+            Some(3),
+            "each primary-node disk must host 3 of 12 slabs"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn block_transport_per_disk_eio_fences_only_failing_disk_and_ec_recovers() -> Result<()> {
+    use volume::block_container::{BlockContainer, BlockContainerFormat, RingLane};
+
+    let dir = TempDir::new()?;
+    let fenced_events: Arc<parking_lot::Mutex<Vec<(ReplicaId, String)>>> =
+        Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let hook_events = Arc::clone(&fenced_events);
+    let transport = Arc::new(BlockTransport::with_on_disk_fenced(Arc::new(
+        move |replica, reason| {
+            hook_events.lock().push((replica, reason.to_owned()));
+        },
+    )));
+
+    // Node 1 has two disks (d0, d1), Node 2 & Node 3 each have 1 disk.
+    let mut d0 = make_target(1, 100, false);
+    d0.node = "node-01".into();
+    let mut d1 = make_target(2, 50, false);
+    d1.node = "node-01".into();
+    let d2 = make_target(3, 50, false);
+    let d3 = make_target(4, 50, false);
+    let all = vec![d0.clone(), d1.clone(), d2.clone(), d3.clone()];
+
+    let mut primary_ring = None;
+    for (idx, t) in all.iter().enumerate() {
+        let img = dir.path().join(format!("eio-{idx}.img"));
+        let c = BlockContainer::format_file(
+            &img,
+            16 << 20,
+            BlockContainerFormat {
+                pool_id: [idx as u8 + 1; 16],
+                replica_id: t.replica.0,
+                disk_id: format!("disk-{idx}"),
+                slab_slot_bytes: None,
+            },
+        )?;
+        if idx == 0 {
+            primary_ring = Some(Arc::clone(c.ring_wal(RingLane::MetaWal)));
+        }
+        transport.register_disk(
+            t.replica,
+            Arc::clone(c.slab_region()),
+            format!("disk-{idx}"),
+        );
+    }
+
+    let mut cfg = SlabConfig::new(all);
+    cfg.primary_hint = Some(d0.replica);
+    cfg.meta_ring = primary_ring;
+    cfg.cache_budget_bytes = 0;
+    let fabric = SlabFabric::new(cfg, Arc::clone(&transport) as Arc<dyn ShardTransport>)?;
+    let payload = structured_payload(80 * 1024, b"per-disk-eio-fence");
+    let ptr = fabric.put(&payload)?;
+
+    // Inject EIO on d0 (which hosts Shard 0); d1/d2/d3 must remain healthy.
+    transport.inject_disk_eio(d0.replica);
+    let err = transport
+        .read_range(d0.replica, ptr.slab_id, 0, 0, 4)
+        .unwrap_err();
+    assert_eq!(err.kind(), model::ErrorKind::Io);
+    assert!(transport.is_disk_fenced(d0.replica));
+    assert!(!transport.is_healthy(d0.replica));
+    assert!(!transport.is_disk_fenced(d1.replica));
+    assert!(transport.is_healthy(d1.replica));
+    assert_eq!(fenced_events.lock().len(), 1);
+    assert_eq!(fenced_events.lock()[0].0, d0.replica);
+
+    // Sibling disk d1 can still serve direct appends.
+    let off = transport.append_stripe(d1.replica, SlabId(999), 0, b"seg", b"str", b"ok")?;
+    assert_eq!(
+        transport.read_range(d1.replica, SlabId(999), 0, off, 2)?,
+        b"ok"
+    );
+
+    // EC reconstruction across peer shards d2 + d3 still serves `ptr` without reading d0.
+    assert_eq!(fabric.get(&ptr)?.as_ref(), payload.as_slice());
+    Ok(())
+}

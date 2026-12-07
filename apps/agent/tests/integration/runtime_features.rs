@@ -1411,3 +1411,111 @@ fn agent_controller_console_gateway_3way_ssot_mtls_e2e() -> Result<()> {
     node.shutdown()?;
     ctrl_srv.shutdown()
 }
+
+#[test]
+fn self_contained_multidisk_7000_routing_and_per_disk_fencing_isolation() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("primary.img");
+    let lim = Limits::for_memory_budget(32 << 20)?;
+    drop(Pool::create_self_contained_image(&img, 32 << 20, lim)?);
+
+    let mut cfg = base_cfg(&img, TOK, false);
+    cfg.datasets.approval_directory = None;
+    cfg.datasets.buckets_enabled = true;
+    cfg.datasets.buckets = (1u64..=8)
+        .map(|i| (format!("b{i}"), i))
+        .collect::<BTreeMap<_, _>>();
+    cfg.storage.microstore_shards_enabled = true;
+    cfg.storage.microstore_disks = vec![
+        MicroStoreDiskSettings {
+            disk_id: "disk-0".into(),
+            control_path: dir.path().join("disk-0.img"),
+            devices: vec![],
+            media_class: MediaClass::Nvme,
+            shards_override: Some(1),
+        },
+        MicroStoreDiskSettings {
+            disk_id: "disk-1".into(),
+            control_path: dir.path().join("disk-1.img"),
+            devices: vec![],
+            media_class: MediaClass::Nvme,
+            shards_override: Some(1),
+        },
+    ];
+
+    let node = AgentNode::start(cfg)?;
+    let router = node.microstore_router().expect("microstore router active");
+    assert_eq!(router.shards().len(), 2);
+    assert!(node.local_backend().file_transport().is_none());
+
+    // Zero sidecars (.slab / .overlay.wal / .store-approval) anywhere in dir.
+    for entry in fs::read_dir(dir.path())? {
+        let name = entry?.file_name().to_string_lossy().into_owned();
+        assert!(
+            !name.ends_with(".slab")
+                && !name.ends_with(".overlay.wal")
+                && !name.ends_with(".store-approval"),
+            "unexpected legacy sidecar {name}"
+        );
+    }
+
+    // Both MicroStoreShards share the node-wide SlabFabric.
+    for shard in router.shards().iter() {
+        assert!(shard.store.block_container().is_some());
+        assert!(node.local_backend().owns_replica(shard.replica_id));
+    }
+
+    // :7000 ObjectClient routes writes & reads across mounted shards.
+    let obj_client = ObjectClient::with_config(ClientConfig::new(node.rpc_addr(), TOK), 1)?
+        .with_scope("user")?;
+    for ds in 1u64..=8 {
+        let payload = format!("self-contained-payload-{ds}");
+        obj_client.put_object_bytes(
+            DatasetId(ds),
+            "k1",
+            payload.as_bytes(),
+            ObjectCondition::Missing,
+            &[],
+        )?;
+        let info = obj_client.head_object(DatasetId(ds), "k1")?;
+        let mut out = Vec::new();
+        obj_client.get_range(&info, 0, info.size, &mut out)?;
+        assert_eq!(out, payload.as_bytes());
+    }
+
+    // Live add_microstore_disk registers disk-2 into both MicroStoreRouter & BlockTransport.
+    let added = node.add_microstore_disk(DiskSpec {
+        disk_id: "disk-2".into(),
+        control_path: dir.path().join("disk-2.img"),
+        devices: vec![],
+        media_class: MediaClass::Nvme,
+        shards_override: Some(1),
+    })?;
+    assert_eq!(added.len(), 1);
+    let r2 = router.shards()[2].replica_id;
+    assert!(node.local_backend().owns_replica(r2));
+
+    // Per-disk fencing isolates disk-0 while disk-1/disk-2 stay healthy and serve :7000.
+    let r0 = router.shards()[0].replica_id;
+    let r1 = router.shards()[1].replica_id;
+    let fenced = node.fence_microstore_disk("disk-0", "simulated EIO")?;
+    assert_eq!(fenced, vec![r0]);
+    assert!(node.local_backend().is_disk_fenced(r0));
+    assert!(!node.local_backend().is_disk_fenced(r1));
+    assert!(!node.local_backend().is_disk_fenced(r2));
+    assert_eq!(router.healthy_shards().len(), 2);
+
+    obj_client.put_object_bytes(
+        DatasetId(1),
+        "after-fence",
+        b"healthy-disks-serving",
+        ObjectCondition::Missing,
+        &[],
+    )?;
+    let info = obj_client.head_object(DatasetId(1), "after-fence")?;
+    let mut after = Vec::new();
+    obj_client.get_range(&info, 0, info.size, &mut after)?;
+    assert_eq!(after, b"healthy-disks-serving");
+
+    node.shutdown()
+}

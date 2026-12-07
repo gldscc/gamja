@@ -54,8 +54,9 @@ pub use orphan_gc::{
 pub use placement_policy::placement_policy_from_record;
 pub use quorum::{BatchGuard, QuorumConfig, QuorumCoordinator, QuorumPeer};
 pub use slab::{
-    ErasureProfile, LocalSlabShard, LocalTransport, ReadCache, SegmentHeader, ShardAppendItem,
-    ShardTransport, SlabConfig, SlabFabric, SlabStats, StripeDir, StripeHeader, StripeRecord,
+    BlockDiskEntry, BlockTransport, DiskFencedHook, ErasureProfile, LocalSlabShard, LocalTransport,
+    ReadCache, SegmentHeader, ShardAppendItem, ShardTransport, SlabConfig, SlabFabric, SlabStats,
+    StripeDir, StripeHeader, StripeRecord,
 };
 pub use state::{
     META_KEY, OrphanReason, PENDING_SHARD_DELETE_PREFIX, PendingShardDelete, ReplMeta, ReplState,

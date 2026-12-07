@@ -68,6 +68,14 @@ define_magics! {
     VolumeApprovalReplicated => b"GJA2",
     /// Volume replicated approval leadership barrier mutation (`crates/volume/src/journal/approval/replay/mod.rs`).
     VolumeApprovalBarrier => b"GJB1",
+    /// Volume self-contained 4-region block container superblock (`crates/volume/src/block_container/layout.rs`).
+    VolumeBlockSuperblock => b"GJBKSB01",
+    /// Volume self-contained embedded ring WAL header (`crates/volume/src/block_container/ring_wal.rs`).
+    VolumeRingWalHeader => b"GJBRWL01",
+    /// Volume self-contained embedded ring WAL frame (`crates/volume/src/block_container/ring_wal.rs`).
+    VolumeRingWalFrame => b"GJBRWF01",
+    /// Volume self-contained slab slot index (`crates/volume/src/block_container/slab_region.rs`).
+    VolumeSlabIndex => b"GJBIDX01",
 
     // --- KV storage encoding (crates/kv) ---
     /// Native KV namespace prefix (`crates/kv/src/encoding/mod.rs`).
@@ -329,7 +337,7 @@ mod tests {
                 "duplicate byte sequence for {magic:?}"
             );
         }
-        assert_eq!(Magic::ALL.len(), 85);
+        assert_eq!(Magic::ALL.len(), 89);
     }
 
     #[test]

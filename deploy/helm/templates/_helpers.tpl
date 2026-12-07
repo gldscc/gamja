@@ -56,6 +56,10 @@ app.kubernetes.io/component: {{ $comp }}
 {{- else -}}{{- printf "%s-data" (include "gamja.fullname" .) -}}{{- end -}}
 {{- end -}}
 
+{{- define "gamja.useApprovalPvc" -}}
+{{- if and (eq .Values.storage.volumeMode "Block") (or .Values.storage.existingApprovalClaim .Values.storage.legacyApprovalPvc) -}}true{{- end -}}
+{{- end -}}
+
 {{- define "gamja.approvalClaim" -}}
 {{- if .Values.storage.existingApprovalClaim -}}{{- .Values.storage.existingApprovalClaim -}}
 {{- else -}}{{- printf "%s-approval" (include "gamja.fullname" .) -}}{{- end -}}
@@ -219,7 +223,7 @@ security_max_staleness_secs = {{ int64 .Values.auth.authz.securityMaxStalenessSe
 {{- if and (not (empty .Values.auth.authz.bootstrapFile)) (empty .Values.auth.authz.bootstrapConfigMap) }}{{ fail "auth.authz.bootstrapFile requires auth.authz.bootstrapConfigMap" }}{{ end -}}
 {{- $paths := dict "/dev/gamja0" true -}}
 {{- $claims := dict (include "gamja.claim" .) true -}}
-{{- if eq .Values.storage.volumeMode "Block" -}}
+{{- if include "gamja.useApprovalPvc" . -}}
   {{- $approvalClaim := include "gamja.approvalClaim" . -}}
   {{- if hasKey $claims $approvalClaim }}{{ fail "storage.existingApprovalClaim must name a distinct Filesystem PVC" }}{{ end -}}
   {{- $_ := set $claims $approvalClaim true -}}
