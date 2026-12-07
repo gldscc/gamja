@@ -1,8 +1,8 @@
 use super::{
     Catalog,
     active::{
-        ContainerRecord, ControlRecord, MAX_ACTIVE, RetiredRecord, container_key, decode, encode,
-        validate_create,
+        ContainerRecord, ControlRecord, MAX_ACTIVE, RetireKind, RetirePhase, RetiredRecord,
+        container_key, decode, encode, retire_key, validate_create,
     },
     kv_store::{KvCondition, KvMutation, put_kv},
 };
@@ -200,6 +200,11 @@ impl Directory for Catalog {
             if pending.phase == "creating" {
                 return self.resume_pending_create(&k, &r, pending);
             }
+            if pending.phase == "deleting" {
+                return Err(Error::Conflict(
+                    "container is currently retiring; retry after cleanup completes".into(),
+                ));
+            }
         }
 
         let _root_gate = self.close_root_nfs_gate(r.kind)?;
@@ -301,12 +306,16 @@ impl Directory for Catalog {
         }
         let bytes = self.records.load(&k)?.ok_or(Error::NotFound)?;
         let mut r: ContainerRecord = decode(&bytes)?;
-        r.phase = "deleted".into();
+        r.phase = "deleting".into();
         let mut control = self.load_or_init_control()?;
         control.epoch = control
             .epoch
             .checked_add(1)
             .ok_or_else(|| Error::ResourceExhausted("catalog revisions exhausted".into()))?;
+        let retire_kind = match kind {
+            Kind::Bucket => RetireKind::Bucket,
+            Kind::Share => RetireKind::Share,
+        };
         let mut changes = vec![
             put_kv(k.clone(), encode(&r)?),
             put_kv("control".into(), encode(&control)?),
@@ -316,11 +325,14 @@ impl Directory for Catalog {
                 value: None,
             },
         ];
-        if kind == Kind::Share && c.slot != 0 {
+        if kind != Kind::Share || c.slot != 0 {
             changes.push(put_kv(
-                format!("retire/{}", c.dataset),
+                retire_key(retire_kind, c.dataset),
                 encode(&RetiredRecord {
+                    kind: retire_kind,
                     dataset: c.dataset,
+                    container_key: Some(k.clone()),
+                    phase: RetirePhase::DrainPayload,
                     after: None,
                 })?,
             ));
@@ -336,6 +348,9 @@ impl Directory for Catalog {
         self.epoch.store(control.epoch, Ordering::Release);
         if kind == Kind::Share && c.slot != 0 && !share_still_bound {
             self.remove_file_entry(c.dataset);
+        }
+        if let Ok(owner) = self.owning_owner(DatasetId(c.dataset)) {
+            owner.pool().evict_dataset_caches(DatasetId(c.dataset));
         }
         Ok(())
     }

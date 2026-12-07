@@ -5838,3 +5838,140 @@ fn wave15b_table_2pc_gsi_guards() {
         0
     );
 }
+
+const WAVE15C_PROTOCOL_PREFIXES: &[&str] = &[
+    "crates/s3/src/",
+    "crates/registry/src/",
+    "crates/sqs/src/",
+    "crates/webdav/src/",
+    "crates/nfs/src/",
+    "crates/id-vault/src/",
+    "crates/rdb/src/",
+];
+
+const WAVE15C_FORBIDDEN_SENTINELS: &[&str] = &[
+    "\"__quota__\"",
+    "\"__intent__\"",
+    "\"__gc__\"",
+    "\"__web__\"",
+    "\"__ttl__\"",
+    "\"__repo__\"",
+    "\"__meta\"",
+];
+
+fn is_wave15c_protocol_prod(rel: &str) -> bool {
+    WAVE15C_PROTOCOL_PREFIXES.iter().any(|p| rel.starts_with(p))
+        && !rel.ends_with("/test_support.rs")
+        && !rel.ends_with("/tests.rs")
+        && !rel.contains("/tests/")
+}
+
+fn scan_wave15c_source(rel: &str, content: &str) -> Vec<String> {
+    let prod_lines = extract_production_lines(content);
+    let cleaned = strip_rust_comments(&prod_lines);
+    let mut violations = Vec::new();
+    let is_protocol = is_wave15c_protocol_prod(rel);
+
+    for (line_no, code) in cleaned {
+        let masked = mask_rust_string_literals(&code);
+        if is_protocol
+            && (masked.contains(".scan(&ScanReq") || rust_identifiers(&masked).contains(&"ScanReq"))
+        {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden operational `ScanReq` in protocol crate (use composite PK/SK or GSI `QueryReq`)"
+            ));
+        }
+        if is_protocol {
+            for sentinel in WAVE15C_FORBIDDEN_SENTINELS {
+                if code.contains(sentinel) {
+                    violations.push(format!(
+                        "{rel}:{line_no}: forbidden magic-key table smuggling sentinel `{sentinel}` (use dedicated platform table or striped quota key)"
+                    ));
+                }
+            }
+        }
+        if rel == "crates/metadata/src/database/mod.rs" && masked.contains("std::sync::Mutex") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden raw `std::sync::Mutex` in `MetadataStore` (use bounded `model::cache::ShardedCache`)"
+            ));
+        }
+    }
+    violations
+}
+
+#[test]
+fn wave15c_protocol_retire_bounds_guards() {
+    let root = workspace_root();
+    let files = collect_production_rs_files(&root);
+    let mut violations = Vec::new();
+    let mut matched_protocols = std::collections::BTreeSet::new();
+
+    for (rel, path) in &files {
+        if rel == SSOT_GUARDS_REL {
+            continue;
+        }
+        for pfx in WAVE15C_PROTOCOL_PREFIXES {
+            if rel.starts_with(pfx) {
+                matched_protocols.insert(*pfx);
+            }
+        }
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        violations.extend(scan_wave15c_source(rel, &content));
+    }
+
+    assert_eq!(
+        matched_protocols.len(),
+        WAVE15C_PROTOCOL_PREFIXES.len(),
+        "expected to audit all protocol crates, only saw {matched_protocols:?}"
+    );
+    assert!(
+        violations.is_empty(),
+        "Wave 15C Protocol/Retire/Bounds SSOT guard violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+
+    // Self-check: detector catches operational ScanReq + all 7 smuggling sentinels + MetadataStore std::sync::Mutex
+    // in production code, while ignoring comments and #[cfg(test)] modules.
+    let bad_proto = r#"
+        // .scan(&ScanReq { }) "__quota__" "__intent__" "__gc__" "__web__" "__ttl__" "__repo__" "__meta"
+        fn bad() {
+            let _ = table.scan(&ScanReq { limit: 1 });
+            let _ = "__quota__";
+            let _ = "__intent__";
+            let _ = "__gc__";
+            let _ = "__web__";
+            let _ = "__ttl__";
+            let _ = "__repo__";
+            let _ = "__meta";
+        }
+        #[cfg(test)]
+        mod tests {
+            fn ok_in_test() {
+                let _ = table.scan(&ScanReq { limit: 1 });
+                let _ = "__quota__";
+            }
+        }
+    "#;
+    assert_eq!(
+        scan_wave15c_source("crates/s3/src/multipart/bad.rs", bad_proto).len(),
+        8
+    );
+    assert_eq!(
+        scan_wave15c_source(
+            "crates/metadata/src/database/mod.rs",
+            "struct S { m: std::sync::Mutex<u64> }"
+        )
+        .len(),
+        1
+    );
+    assert_eq!(
+        scan_wave15c_source(
+            "crates/registry/src/storage/uploads.rs",
+            "let _ = tables.query(&QueryReq { limit: 1 });"
+        )
+        .len(),
+        0
+    );
+}

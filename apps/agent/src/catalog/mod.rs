@@ -5,6 +5,7 @@ mod branch;
 mod branch_rpc;
 mod directory;
 mod kv_store;
+mod retire;
 mod routing;
 
 pub use active::{AdmissionLease, LOCAL_INODE_MAX};
@@ -15,8 +16,8 @@ pub use routing::{AdmittedObjects, UserObjectRouter};
 
 use crate::{config::AgentConfig, runtime::microstore_routing::MicroStoreObjectRouter};
 use active::{
-    ActiveSet, ContainerRecord, ControlRecord, FileEntry, Gate, MAX_ACTIVE, RetiredRecord,
-    capacity_error, container_key, decode, encode,
+    ActiveSet, ContainerRecord, ControlRecord, FileEntry, Gate, MAX_ACTIVE, capacity_error,
+    container_key, decode, encode,
 };
 use arc_swap::ArcSwap;
 use contracts::{
@@ -477,34 +478,6 @@ impl Catalog {
                 entry.files.suspend_reclamation();
             }
         }
-    }
-
-    pub fn retire_step(&self) -> Result<()> {
-        let (keys, _) = self.records.list("retire/", None, 1)?;
-        let Some(key) = keys.first() else {
-            return Ok(());
-        };
-        let Some(bytes) = self.records.load(key)? else {
-            return Ok(());
-        };
-        let mut retired: RetiredRecord = decode(&bytes)?;
-        let ds = DatasetId(retired.dataset);
-        let f = if self.root_nfs_dataset == Some(retired.dataset) {
-            self.pool.filesystem(ds, false)?
-        } else {
-            self.microstore_router
-                .shard_for_dataset_healthy(ds)?
-                .filesystem(ds, false)?
-        };
-        f.reconcile()?;
-        f.resume_reclamation();
-        retired.after = f.reap_orphans(retired.after, 32)?;
-        if retired.after.is_some() {
-            self.records.save(key, &encode(&retired)?)?;
-        } else {
-            self.records.remove(key)?;
-        }
-        Ok(())
     }
 
     pub fn epoch(&self) -> u64 {

@@ -386,7 +386,7 @@ async fn concurrent_patch_appends_across_repos_batch_control_cas() {
             self.inner.get_item(req)
         }
         fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
-            if matches!(&req.key.pk, KeyScalar::String(k) if k == "quota/bytes") {
+            if matches!(&req.key.pk, KeyScalar::String(k) if k.starts_with("quota#")) {
                 self.control_applies.fetch_add(1, Ordering::Relaxed);
             }
             self.inner.update_item(req)

@@ -465,6 +465,10 @@ impl BlobPort for NativeBlob {
             OperationDecision::Pending(_) => Ok(()),
         }
     }
+
+    fn reclaim_receipt(&self, receipt: &PreparedReceipt) -> Result<()> {
+        self.reclaim_receipt_inner(receipt)
+    }
 }
 
 fn validate_commit_stage(stage: &Stage, receipt: &PreparedReceipt) -> Result<()> {

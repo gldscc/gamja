@@ -238,16 +238,27 @@ fn typed_collection_prunes_history_relocates_sparse_payload_and_preserves_all_ro
         let dedup = objects.head_object(DatasetId(1), "dedup-after-gc").unwrap();
         assert_eq!(body(&pool, &dedup), live_bytes);
         drop((fs, objects));
+        // Opening `DatasetId(2)` at line 221 reconciled `stages[999]` (`detached_receipt`) and
+        // synchronously reclaimed its manifest block and slab extents (Item 15-12), leaving 0
+        // orphan manifest blocks for offline GC while keeping `"dedup-after-gc"` live.
+        let mut gone = Vec::new();
+        assert!(matches!(
+            pool.blob().read_range(
+                &detached_receipt,
+                0,
+                detached_receipt.logical_bytes,
+                &mut gone
+            ),
+            Err(Error::NotFound)
+        ));
         pool.drain(Duration::from_secs(2)).unwrap();
         let after_fs_reconcile = collect(&pool, Options::default()).unwrap();
-        // Opening `DatasetId(2)` at line 225 reconciled `stages[999]` (`detached_receipt`),
-        // retiring that single orphan manifest block while keeping `"dedup-after-gc"` live.
         assert_eq!(
             (
                 after_fs_reconcile.retired_operations,
                 after_fs_reconcile.pruned_manifest_blocks
             ),
-            (1, 1)
+            (0, 0)
         );
         drop(pool);
         let reopened = Pool::open(std::slice::from_ref(&image), volume::Limits::default()).unwrap();

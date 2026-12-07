@@ -1,6 +1,6 @@
 use super::{
-    encoded, extract_val, gc::GC_REPO_PK, manifest_sk, map_table_err, referrer_prefix, referrer_sk,
-    rev_cond, tag_sk,
+    encoded, extract_val, gc::gc_key, manifest_sk, map_table_err, referrer_prefix, referrer_sk,
+    repos::repo_marker_item, rev_cond, tag_sk,
 };
 use crate::{
     manifest::{Record, Tag},
@@ -8,14 +8,12 @@ use crate::{
     wire::Result,
 };
 use contracts::table::{
-    AttributeValue, BatchGetReq, BatchGetTableKeys, ConditionExpr, DeleteItemReq, GetItemReq, Item,
-    KeyCondition, KeyScalar, MAX_QUERY_LIMIT, PutItemReq, QueryReq, ReturnValues, TableKey,
-    TransactWriteAction, TransactWriteReq,
+    AttributeValue, BatchGetReq, BatchGetTableKeys, DeleteItemReq, GetItemReq, KeyCondition,
+    KeyScalar, MAX_QUERY_LIMIT, QueryReq, ReturnValues, TableKey, TransactWriteAction,
+    TransactWriteReq,
 };
 use model::ChunkId;
 use std::collections::BTreeMap;
-
-pub(crate) const REPO_SK: &str = "__repo__";
 
 fn manifest_key(repo: &str, sk: &str) -> TableKey {
     TableKey {
@@ -29,147 +27,6 @@ fn tag_key(repo: &str, sk: &str) -> TableKey {
         pk: KeyScalar::String(repo.to_owned()),
         sk: Some(KeyScalar::String(sk.to_owned())),
     }
-}
-
-pub(super) fn repo_marker_item(repo: &str) -> Item {
-    let val = repo.as_bytes().to_vec();
-    let rev = ChunkId::from_bytes(&val);
-    BTreeMap::from([
-        ("repo".to_owned(), AttributeValue::S(repo.to_owned())),
-        ("digest".to_owned(), AttributeValue::S(REPO_SK.to_owned())),
-        ("kind".to_owned(), AttributeValue::S("repo".to_owned())),
-        ("repo_digest".to_owned(), AttributeValue::S(repo.to_owned())),
-        ("val".to_owned(), AttributeValue::B(val)),
-        ("rev".to_owned(), AttributeValue::B(rev.0.to_vec())),
-    ])
-}
-
-pub(crate) fn repo_exists(state: &State, repo: &str) -> Result<bool> {
-    let Some(tid) = state.tables.manifests_opt().map_err(map_table_err)? else {
-        return Ok(false);
-    };
-    let resp = state
-        .tables
-        .client
-        .tables()
-        .get_item(&GetItemReq {
-            table_id: tid,
-            key: manifest_key(repo, REPO_SK),
-            consistent_read: true,
-            projection_expr: None,
-            expr_attr_names: BTreeMap::new(),
-        })
-        .map_err(map_table_err)?;
-    Ok(resp.item.is_some())
-}
-
-pub(crate) fn mark_repo(state: &State, repo: &str) -> Result<()> {
-    let tid = state.tables.manifests().map_err(map_table_err)?;
-    state
-        .tables
-        .client
-        .tables()
-        .put_item(&PutItemReq {
-            table_id: tid,
-            item: repo_marker_item(repo),
-            condition: None,
-            return_values: ReturnValues::None,
-        })
-        .map_err(map_table_err)?;
-    Ok(())
-}
-
-pub(crate) fn create_repo_strict(state: &State, repo: &str) -> Result<()> {
-    let tid = state.tables.manifests().map_err(map_table_err)?;
-    state
-        .tables
-        .client
-        .tables()
-        .put_item(&PutItemReq {
-            table_id: tid,
-            item: repo_marker_item(repo),
-            condition: Some(ConditionExpr {
-                expression: "attribute_not_exists(repo)".to_owned(),
-                expr_attr_names: BTreeMap::new(),
-                expr_attr_values: BTreeMap::new(),
-            }),
-            return_values: ReturnValues::None,
-        })
-        .map_err(map_table_err)?;
-    Ok(())
-}
-
-pub(crate) fn list_repos(
-    state: &State,
-    prefix: &str,
-    after: Option<&str>,
-    limit: usize,
-) -> Result<(Vec<String>, bool)> {
-    if limit == 0 {
-        return Ok((Vec::new(), false));
-    }
-    let (expr, vals) = match after {
-        Some(a) => (
-            "kind = :k AND repo_digest > :a".to_owned(),
-            BTreeMap::from([
-                (":k".to_owned(), AttributeValue::S("repo".to_owned())),
-                (":a".to_owned(), AttributeValue::S(a.to_owned())),
-            ]),
-        ),
-        None if !prefix.is_empty() => (
-            "kind = :k AND begins_with(repo_digest, :p)".to_owned(),
-            BTreeMap::from([
-                (":k".to_owned(), AttributeValue::S("repo".to_owned())),
-                (":p".to_owned(), AttributeValue::S(prefix.to_owned())),
-            ]),
-        ),
-        None => (
-            "kind = :k".to_owned(),
-            BTreeMap::from([(":k".to_owned(), AttributeValue::S("repo".to_owned()))]),
-        ),
-    };
-    let Some(tid) = state.tables.manifests_opt().map_err(map_table_err)? else {
-        return Ok((Vec::new(), false));
-    };
-    let req_limit = limit.saturating_add(1).min(MAX_QUERY_LIMIT);
-    let resp = state
-        .tables
-        .client
-        .tables()
-        .query(&QueryReq {
-            table_id: tid,
-            index_name: Some("by_kind".to_owned()),
-            key_condition: KeyCondition {
-                expression: expr,
-                expr_attr_names: BTreeMap::new(),
-                expr_attr_values: vals,
-            },
-            filter: None,
-            projection_expr: None,
-            expr_attr_names: BTreeMap::new(),
-            consistent_read: false,
-            scan_index_forward: true,
-            limit: req_limit,
-            exclusive_start_key: None,
-        })
-        .map_err(map_table_err)?;
-    let mut out = Vec::with_capacity(resp.items.len().min(limit));
-    let mut more = resp.last_evaluated_key.is_some();
-    for item in resp.items {
-        let Some(AttributeValue::S(name)) = item.get("repo_digest") else {
-            continue;
-        };
-        if !prefix.is_empty() && !name.starts_with(prefix) {
-            more = false;
-            break;
-        }
-        if out.len() == limit {
-            more = true;
-            break;
-        }
-        out.push(name.clone());
-    }
-    Ok((out, more))
 }
 
 pub(crate) fn load_manifest(
@@ -462,6 +319,8 @@ pub(crate) fn put_manifest_bundle(
     orphan_key: &str,
 ) -> Result<()> {
     let manifests_id = state.tables.manifests().map_err(map_table_err)?;
+    let repos_id = state.tables.repos().map_err(map_table_err)?;
+    let gc_id = state.tables.gc().map_err(map_table_err)?;
     let rec_bytes = encoded(record)?;
     let rec_rev = ChunkId::from_bytes(&rec_bytes);
     let m_sk = manifest_sk(&record.digest);
@@ -483,13 +342,13 @@ pub(crate) fn put_manifest_bundle(
             condition: None,
         },
         TransactWriteAction::Put {
-            table_id: manifests_id,
+            table_id: repos_id,
             item: repo_marker_item(repo),
             condition: None,
         },
         TransactWriteAction::Delete {
-            table_id: manifests_id,
-            key: manifest_key(GC_REPO_PK, orphan_key),
+            table_id: gc_id,
+            key: gc_key(orphan_key),
             condition: None,
         },
     ];

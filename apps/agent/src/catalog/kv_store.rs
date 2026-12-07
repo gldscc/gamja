@@ -103,14 +103,6 @@ impl CatalogKv {
         self.apply(&[put_kv(key.to_owned(), bytes.to_vec())])
     }
 
-    pub(super) fn remove(&self, key: &str) -> Result<()> {
-        self.apply(&[KvMutation {
-            key: key.to_owned(),
-            condition: KvCondition::Any,
-            value: None,
-        }])
-    }
-
     pub(super) fn list(
         &self,
         prefix: &str,

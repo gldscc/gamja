@@ -45,6 +45,13 @@ pub(crate) fn is_chunk_retired(error: &Error) -> bool {
     matches!(error, Error::Conflict(m) if m.starts_with(CHUNK_RETIRED))
 }
 
+pub(crate) fn retired_dataset_prefix(dataset: DatasetId) -> [u8; RETIRED.len() + 8] {
+    let mut key = [0; RETIRED.len() + 8];
+    key[..RETIRED.len()].copy_from_slice(RETIRED);
+    key[RETIRED.len()..].copy_from_slice(&dataset.0.to_be_bytes());
+    key
+}
+
 pub(crate) fn retired_key(dataset: DatasetId, operation: OperationId) -> [u8; RETIRED.len() + 24] {
     let mut key = [0; RETIRED.len() + 24];
     key[..RETIRED.len()].copy_from_slice(RETIRED);

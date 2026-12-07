@@ -1,97 +1,13 @@
 use std::collections::BTreeMap;
 
 use contracts::table::{
-    AttributeValue, ConditionExpr, KeyCondition, MAX_QUERY_LIMIT, QueryReq, TransactWriteAction,
-    UpdateExpr,
+    AttributeValue, KeyCondition, MAX_QUERY_LIMIT, QueryReq, TransactWriteAction,
 };
 use s3s::S3Result;
 
 use super::{records::*, *};
 
-pub(super) fn update(
-    state: &crate::server::State,
-    slots: i128,
-    bytes: i128,
-    extra: Vec<TransactWriteAction>,
-) -> S3Result<()> {
-    let max_slots = state.config.multipart.max_multipart_uploads as i128;
-    let max_bytes = state.config.limits.max_spool_bytes as i128;
-    if (slots > 0 && slots > max_slots) || (bytes > 0 && bytes > max_bytes) {
-        return Err(s3s::s3_error!(SlowDown, "Native multipart quota exceeded"));
-    }
-    if slots == 0 && bytes == 0 {
-        return transact(state, extra).map_err(error);
-    }
-
-    let mut add_parts = Vec::new();
-    let mut update_vals = BTreeMap::new();
-    let mut cond_parts = Vec::new();
-    let mut cond_vals = BTreeMap::new();
-
-    if slots != 0 {
-        add_parts.push("slots :ds");
-        update_vals.insert(":ds".to_owned(), AttributeValue::N(slots.to_string()));
-        if slots > 0 {
-            let max_pre = max_slots - slots;
-            cond_parts.push("(attribute_not_exists(slots) OR slots <= :ms)".to_owned());
-            cond_vals.insert(":ms".to_owned(), AttributeValue::N(max_pre.to_string()));
-        } else {
-            cond_parts.push("slots >= :ns".to_owned());
-            cond_vals.insert(":ns".to_owned(), AttributeValue::N((-slots).to_string()));
-        }
-    }
-    if bytes != 0 {
-        add_parts.push("bytes :db");
-        update_vals.insert(":db".to_owned(), AttributeValue::N(bytes.to_string()));
-        if bytes > 0 {
-            let max_pre = max_bytes - bytes;
-            cond_parts.push("(attribute_not_exists(bytes) OR bytes <= :mb)".to_owned());
-            cond_vals.insert(":mb".to_owned(), AttributeValue::N(max_pre.to_string()));
-        } else {
-            cond_parts.push("bytes >= :nb".to_owned());
-            cond_vals.insert(":nb".to_owned(), AttributeValue::N((-bytes).to_string()));
-        }
-    }
-
-    let mut actions = Vec::with_capacity(extra.len() + 1);
-    actions.push(TransactWriteAction::Update {
-        table_id: state.s3_tables.buckets,
-        key: bucket_key(BUCKET_QUOTA, QUOTA_COUNTERS_KEY),
-        update: UpdateExpr {
-            expression: format!("ADD {}", add_parts.join(", ")),
-            expr_attr_names: BTreeMap::new(),
-            expr_attr_values: update_vals,
-        },
-        condition: Some(ConditionExpr {
-            expression: cond_parts.join(" AND "),
-            expr_attr_names: BTreeMap::new(),
-            expr_attr_values: cond_vals,
-        }),
-    });
-    actions.extend(extra);
-
-    match transact(state, actions) {
-        Ok(()) => Ok(()),
-        Err(model::Error::Conflict(_)) => {
-            let (cur_slots, cur_bytes) = read_quota(&state.s3_tables).map_err(error)?;
-            if (slots < 0 && (cur_slots as i128) < -slots)
-                || (bytes < 0 && (cur_bytes as i128) < -bytes)
-            {
-                return Err(s3s::s3_error!(
-                    InternalError,
-                    "Native multipart quota underflow"
-                ));
-            }
-            if (slots > 0 && cur_slots as i128 + slots > max_slots)
-                || (bytes > 0 && cur_bytes as i128 + bytes > max_bytes)
-            {
-                return Err(s3s::s3_error!(SlowDown, "Native multipart quota exceeded"));
-            }
-            Err(s3s::s3_error!(OperationAborted))
-        }
-        Err(failure) => Err(error(failure)),
-    }
-}
+pub(super) use super::quota_stripes::update;
 
 pub(super) fn available_creates(state: &crate::server::State) -> S3Result<usize> {
     let (slots, bytes) = read_quota(&state.s3_tables).map_err(error)?;
@@ -150,8 +66,8 @@ pub(super) fn recover_intent(state: &crate::server::State, record_key: &str) -> 
         ));
     }
     let mut changes = vec![TransactWriteAction::Delete {
-        table_id: state.s3_tables.buckets,
-        key: bucket_key(BUCKET_INTENT, record_key),
+        table_id: state.s3_tables.multipart,
+        key: multipart_key(MP_PK_INTENT, record_key),
         condition: Some(rev_cond(intent.rev)),
     }];
     let refund = if intent.value.published {
@@ -231,7 +147,7 @@ pub(super) fn reap_upload(
         return Ok(false);
     }
     let (pending_keys, _) =
-        query_bucket_keys(state, BUCKET_INTENT, Some(&format!("{id}/")), None, 1)?;
+        query_multipart_keys(state, MP_PK_INTENT, Some(&format!("{id}/")), None, 1)?;
     if let Some(rk) = pending_keys.first() {
         if *remaining == 0 {
             return Ok(false);
@@ -324,7 +240,7 @@ pub(super) fn reap_upload(
     }
     // Completed replay remains until TTL; abort tombstones can be removed after payload cleanup.
     if matches!(upload.value.phase, Phase::Done) {
-        delete_bucket_item(state, BUCKET_GC, id)?;
+        delete_multipart_item(state, MP_PK_GC, id)?;
         return Ok(false);
     }
     update(
@@ -338,13 +254,13 @@ pub(super) fn reap_upload(
                 condition: Some(rev_cond(upload.rev)),
             },
             TransactWriteAction::Delete {
-                table_id: state.s3_tables.buckets,
-                key: bucket_key(BUCKET_TTL, &ttl_sk(&upload.value)),
+                table_id: state.s3_tables.multipart,
+                key: multipart_key(MP_PK_TTL, &ttl_sk(&upload.value)),
                 condition: None,
             },
             TransactWriteAction::Delete {
-                table_id: state.s3_tables.buckets,
-                key: bucket_key(BUCKET_GC, id),
+                table_id: state.s3_tables.multipart,
+                key: multipart_key(MP_PK_GC, id),
                 condition: None,
             },
         ],

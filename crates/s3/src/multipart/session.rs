@@ -106,9 +106,10 @@ fn mark_aborting(state: &crate::server::State, upload: &mut Loaded<Upload>) -> S
     }
     let old_ttl = ttl_sk(&upload.value);
     upload.value.phase = Phase::Aborting;
-    let (gc_item, _) = build_bucket_item(BUCKET_GC, &upload.value.id, upload.value.id.as_bytes())?;
+    let (gc_item, _) =
+        build_multipart_item(MP_PK_GC, &upload.value.id, upload.value.id.as_bytes(), None)?;
     let work = contracts::table::TransactWriteAction::Put {
-        table_id: state.s3_tables.buckets,
+        table_id: state.s3_tables.multipart,
         item: gc_item,
         condition: None,
     };
@@ -121,7 +122,7 @@ fn recover_pending_intents(
     remaining: &mut usize,
 ) -> S3Result<()> {
     let (keys, next_cursor) =
-        query_bucket_keys(state, BUCKET_INTENT, None, after, (*remaining).min(64))?;
+        query_multipart_keys(state, MP_PK_INTENT, None, after, (*remaining).min(64))?;
     for key in &keys {
         if *remaining == 0 {
             break;
@@ -145,7 +146,7 @@ fn reap_gc_jobs(
     remaining: &mut usize,
 ) -> S3Result<usize> {
     let (keys, next_cursor) =
-        query_bucket_keys(state, BUCKET_GC, None, after, (*remaining).min(32))?;
+        query_multipart_keys(state, MP_PK_GC, None, after, (*remaining).min(32))?;
     let mut removed = 0;
     for id in &keys {
         if *remaining == 0 {
@@ -170,7 +171,7 @@ fn expire_stale_uploads(
     remaining: &mut usize,
 ) -> S3Result<usize> {
     let (keys, next_cursor) =
-        query_bucket_keys(state, BUCKET_TTL, None, after, (*remaining).min(64))?;
+        query_multipart_keys(state, MP_PK_TTL, None, after, (*remaining).min(64))?;
     let cutoff = now().saturating_sub(state.config.multipart.multipart_ttl.as_secs());
     let mut removed = 0;
     let mut last = None;
