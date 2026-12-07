@@ -975,11 +975,29 @@ fn email_verified_condition_and_platform_table_peer_policies() {
         "shield",
         "_gamja.shield.events"
     ));
+    assert!(check_peer(
+        "gateway-table",
+        "peer:PlatformTableWrite",
+        "auth",
+        "_gamja.auth.sessions"
+    ));
     assert!(!check_peer(
         "gateway-table",
         "peer:PlatformTableWrite",
         "auth",
         "_gamja.auth.policies"
+    ));
+    assert!(!check_peer(
+        "gateway-table",
+        "peer:PlatformTableWrite",
+        "auth",
+        "_gamja.auth.resource_policies"
+    ));
+    assert!(!check_peer(
+        "gateway-table",
+        "peer:PlatformTableWrite",
+        "shield",
+        "_gamja.shield.quarantine"
     ));
     for forbidden in ["idp", "vault", "s3", "registry", "sqs", "rdb"] {
         assert!(
@@ -995,6 +1013,30 @@ fn email_verified_condition_and_platform_table_peer_policies() {
     assert!(check_peer(
         "gateway-s3",
         "peer:PlatformTableWrite",
+        "auth",
+        "_gamja.auth.sessions"
+    ));
+    assert!(check_peer(
+        "gateway-s3",
+        "peer:PlatformTableWrite",
+        "auth",
+        "_gamja.auth.resource_policies"
+    ));
+    assert!(!check_peer(
+        "gateway-s3",
+        "peer:PlatformTableWrite",
+        "auth",
+        "_gamja.auth.policies"
+    ));
+    assert!(!check_peer(
+        "gateway-s3",
+        "peer:PlatformTableWrite",
+        "shield",
+        "_gamja.shield.quarantine"
+    ));
+    assert!(check_peer(
+        "gateway-s3",
+        "peer:PlatformTableWrite",
         "autorag",
         "_gamja.autorag.outbox"
     ));
@@ -1003,6 +1045,52 @@ fn email_verified_condition_and_platform_table_peer_policies() {
         "peer:PlatformTableWrite",
         "autorag",
         "_gamja.autorag.policies"
+    ));
+    for auth_gw in [
+        "gateway-registry",
+        "gateway-webdav",
+        "gateway-sqs",
+        "gateway-rdb",
+    ] {
+        assert!(
+            check_peer(
+                auth_gw,
+                "peer:PlatformTableWrite",
+                "auth",
+                "_gamja.auth.sessions"
+            ),
+            "{auth_gw} must be able to write _gamja.auth.sessions for Authority bootstrap"
+        );
+        assert!(
+            !check_peer(
+                auth_gw,
+                "peer:PlatformTableWrite",
+                "auth",
+                "_gamja.auth.policies"
+            ),
+            "{auth_gw} must stay read-only on _gamja.auth.policies"
+        );
+        assert!(
+            !check_peer(
+                auth_gw,
+                "peer:PlatformTableWrite",
+                "auth",
+                "_gamja.auth.resource_policies"
+            ),
+            "{auth_gw} must stay read-only on _gamja.auth.resource_policies"
+        );
+    }
+    assert!(!check_peer(
+        "gateway-nfs",
+        "peer:PlatformTableWrite",
+        "auth",
+        "_gamja.auth.sessions"
+    ));
+    assert!(check_peer(
+        "gateway-nfs",
+        "peer:PlatformTableRead",
+        "auth",
+        "_gamja.auth.policies"
     ));
     assert!(check_peer(
         "gateway-sqs",

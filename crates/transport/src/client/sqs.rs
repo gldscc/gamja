@@ -42,10 +42,16 @@ pub const PATH_SQS_CANCEL_MOVE_TASK: &str = "/v1/sqs/cancel_move_task";
 pub const PATH_SQS_LIST_MOVE_TASKS: &str = "/v1/sqs/list_move_tasks";
 pub const PATH_SQS_AUTHZ_INFO: &str = "/v1/sqs/authz_info";
 
+#[derive(Clone)]
+enum SqsRpcTarget {
+    Direct(Connection),
+    Pooled(crate::AgentPool),
+}
+
 /// Keep-alive `:7000` `/v1/sqs/*` RPC client implementing [`SqsPort`].
 #[derive(Clone)]
 pub struct SqsRpcClient {
-    connection: Connection,
+    target: SqsRpcTarget,
 }
 
 impl SqsRpcClient {
@@ -61,18 +67,36 @@ impl SqsRpcClient {
     }
 
     pub(crate) fn from_connection(connection: Connection) -> Self {
-        Self { connection }
+        Self {
+            target: SqsRpcTarget::Direct(connection),
+        }
+    }
+
+    pub(crate) fn from_pool(pool: crate::AgentPool) -> Self {
+        Self {
+            target: SqsRpcTarget::Pooled(pool),
+        }
+    }
+
+    fn connection(&self) -> Result<Connection> {
+        match &self.target {
+            SqsRpcTarget::Direct(conn) => Ok(conn.clone()),
+            SqsRpcTarget::Pooled(pool) => pool.primary_connection(),
+        }
     }
 
     /// Returns `true` when `self` and `other` share the same underlying keep-alive transport.
     pub fn shares_connection(&self, other: &Self) -> bool {
-        self.connection.shares_transport(&other.connection)
+        match (self.connection(), other.connection()) {
+            (Ok(a), Ok(b)) => a.shares_transport(&b),
+            _ => false,
+        }
     }
 
     async fn call_raw(&self, path: &str, req: &SqsRpcRequest) -> SqsResult<SqsRpcResponse> {
         let payload = encode_rpc_request(req).map_err(SqsError::from_model_error)?;
-        let raw = self
-            .connection
+        let connection = self.connection().map_err(SqsError::from_model_error)?;
+        let raw = connection
             .raw_binary_async(path, payload, MAX_SQS_WIRE_FRAME_BYTES)
             .await
             .map_err(SqsError::from_model_error)?;

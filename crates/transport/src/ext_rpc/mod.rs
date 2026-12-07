@@ -81,14 +81,37 @@ pub fn decode_shield_rpc_resp(bytes: &[u8]) -> Result<ShieldRpcResp> {
     decode_rpc_wire(Magic::ShieldRpcWire, bytes)
 }
 
+#[derive(Clone)]
+enum RpcTarget {
+    Direct(Connection),
+    Pooled(crate::AgentPool),
+}
+
+impl RpcTarget {
+    fn connection(&self) -> Result<Connection> {
+        match self {
+            Self::Direct(conn) => Ok(conn.clone()),
+            Self::Pooled(pool) => pool.primary_connection(),
+        }
+    }
+
+    fn shares_connection(&self, other: &Self) -> bool {
+        match (self.connection(), other.connection()) {
+            (Ok(a), Ok(b)) => a.shares_transport(&b),
+            _ => false,
+        }
+    }
+}
+
 fn binary_call<Req, Resp>(
-    connection: &Connection,
+    target: &RpcTarget,
     path: &str,
     req: &Req,
     encode: fn(&Req) -> Result<Vec<u8>>,
     decode: fn(&[u8]) -> Result<Resp>,
 ) -> Result<Resp> {
     let body = encode(req)?;
+    let connection = target.connection()?;
     let reply = connection.raw_binary(path, body, MAX_EXT_RPC_WIRE_BYTES)?;
     decode(&reply)
 }
@@ -96,21 +119,29 @@ fn binary_call<Req, Resp>(
 /// Keep-alive binary RPC client for `/v1/branch/call`.
 #[derive(Clone)]
 pub struct BranchClient {
-    connection: Connection,
+    target: RpcTarget,
 }
 
 impl BranchClient {
     pub(crate) fn from_connection(connection: Connection) -> Self {
-        Self { connection }
+        Self {
+            target: RpcTarget::Direct(connection),
+        }
+    }
+
+    pub(crate) fn from_pool(pool: crate::AgentPool) -> Self {
+        Self {
+            target: RpcTarget::Pooled(pool),
+        }
     }
 
     pub fn shares_connection(&self, other: &Self) -> bool {
-        self.connection.shares_transport(&other.connection)
+        self.target.shares_connection(&other.target)
     }
 
     pub fn call(&self, req: &BranchRpcReq) -> Result<BranchRpcResp> {
         binary_call(
-            &self.connection,
+            &self.target,
             PATH_BRANCH_CALL,
             req,
             encode_branch_rpc_req,
@@ -122,17 +153,25 @@ impl BranchClient {
 /// Keep-alive binary RPC client for `/v1/branch/table`.
 #[derive(Clone)]
 pub struct BranchTableClient {
-    connection: Connection,
+    target: RpcTarget,
 }
 
 impl BranchTableClient {
     pub(crate) fn from_connection(connection: Connection) -> Self {
-        Self { connection }
+        Self {
+            target: RpcTarget::Direct(connection),
+        }
+    }
+
+    pub(crate) fn from_pool(pool: crate::AgentPool) -> Self {
+        Self {
+            target: RpcTarget::Pooled(pool),
+        }
     }
 
     pub fn call(&self, req: &BranchTableRpcReq) -> Result<BranchTableRpcResp> {
         binary_call(
-            &self.connection,
+            &self.target,
             PATH_BRANCH_TABLE_CALL,
             req,
             encode_branch_table_rpc_req,
@@ -144,12 +183,20 @@ impl BranchTableClient {
 /// Keep-alive binary RPC client for `/v1/projection/{read,write}`.
 #[derive(Clone)]
 pub struct ProjectionClient {
-    connection: Connection,
+    target: RpcTarget,
 }
 
 impl ProjectionClient {
     pub(crate) fn from_connection(connection: Connection) -> Self {
-        Self { connection }
+        Self {
+            target: RpcTarget::Direct(connection),
+        }
+    }
+
+    pub(crate) fn from_pool(pool: crate::AgentPool) -> Self {
+        Self {
+            target: RpcTarget::Pooled(pool),
+        }
     }
 
     pub fn call(&self, req: &ProjectionRpcReq) -> Result<ProjectionRpcResp> {
@@ -158,7 +205,7 @@ impl ProjectionClient {
             ProjectionRpcReq::Create(_) | ProjectionRpcReq::Delete(_) => PATH_PROJECTION_WRITE,
         };
         binary_call(
-            &self.connection,
+            &self.target,
             path,
             req,
             encode_projection_rpc_req,
@@ -170,12 +217,20 @@ impl ProjectionClient {
 /// Keep-alive binary RPC client for `/v1/autorag/{read,event,admin}`.
 #[derive(Clone)]
 pub struct AutoRagClient {
-    connection: Connection,
+    target: RpcTarget,
 }
 
 impl AutoRagClient {
     pub(crate) fn from_connection(connection: Connection) -> Self {
-        Self { connection }
+        Self {
+            target: RpcTarget::Direct(connection),
+        }
+    }
+
+    pub(crate) fn from_pool(pool: crate::AgentPool) -> Self {
+        Self {
+            target: RpcTarget::Pooled(pool),
+        }
     }
 
     pub fn call(&self, req: &AutoRagRpcReq) -> Result<AutoRagRpcResp> {
@@ -192,7 +247,7 @@ impl AutoRagClient {
             | AutoRagRpcReq::DrainNow => PATH_AUTORAG_ADMIN,
         };
         binary_call(
-            &self.connection,
+            &self.target,
             path,
             req,
             encode_autorag_rpc_req,
@@ -204,12 +259,20 @@ impl AutoRagClient {
 /// Keep-alive binary RPC client for `/v1/shield/{read,event,admin}`.
 #[derive(Clone)]
 pub struct ShieldClient {
-    connection: Connection,
+    target: RpcTarget,
 }
 
 impl ShieldClient {
     pub(crate) fn from_connection(connection: Connection) -> Self {
-        Self { connection }
+        Self {
+            target: RpcTarget::Direct(connection),
+        }
+    }
+
+    pub(crate) fn from_pool(pool: crate::AgentPool) -> Self {
+        Self {
+            target: RpcTarget::Pooled(pool),
+        }
     }
 
     pub fn call(&self, req: &ShieldRpcReq) -> Result<ShieldRpcResp> {
@@ -228,7 +291,7 @@ impl ShieldClient {
             | ShieldRpcReq::WormDelete { .. } => PATH_SHIELD_ADMIN,
         };
         binary_call(
-            &self.connection,
+            &self.target,
             path,
             req,
             encode_shield_rpc_req,

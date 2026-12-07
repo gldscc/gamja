@@ -203,7 +203,7 @@ impl AgentPool {
         endpoints: Option<Vec<AgentEndpoint>>,
         replica_groups: Option<&[ReplicaGroupRecord]>,
     ) -> Result<()> {
-        let (next_gen, old_primary_lost) = {
+        let (next_gen, old_primary_lost, dead_addrs) = {
             let _write = self.inner.write_lock.lock();
             let current = self.inner.state.load();
             if let Some(ref eps) = endpoints {
@@ -240,19 +240,30 @@ impl AgentPool {
                         .iter()
                         .any(|ep| ep.address == addr && ep.ready)
                 });
+                let dead_addrs: Vec<SocketAddr> = current
+                    .endpoints
+                    .iter()
+                    .map(|ep| ep.address)
+                    .filter(|addr| {
+                        !next
+                            .endpoints
+                            .iter()
+                            .any(|ep| ep.address == *addr && ep.ready)
+                    })
+                    .collect();
                 next.generation = next.generation.saturating_add(1);
                 let generation = next.generation;
                 self.inner.state.store(Arc::new(next));
-                (Some(generation), lost)
+                (Some(generation), lost, dead_addrs)
             } else {
                 if next.revision != current.revision {
                     self.inner.state.store(Arc::new(next));
                 }
-                (None, false)
+                (None, false, Vec::new())
             }
         };
         if let Some(generation) = next_gen {
-            self.evict_stale_primary_clients(generation, old_primary_lost);
+            self.evict_stale_primary_clients(generation, old_primary_lost, &dead_addrs);
             self.notify_generation(generation);
         }
         Ok(())
@@ -275,12 +286,17 @@ impl AgentPool {
             self.inner.state.store(Arc::new(next));
             generation
         };
-        self.evict_stale_primary_clients(next_gen, false);
+        self.evict_stale_primary_clients(next_gen, false, &[]);
         self.notify_generation(next_gen);
         Ok(())
     }
 
-    fn evict_stale_primary_clients(&self, generation: u64, close_dead_transport: bool) {
+    fn evict_stale_primary_clients(
+        &self,
+        generation: u64,
+        close_dead_transport: bool,
+        dead_addrs: &[SocketAddr],
+    ) {
         let prev = self.inner.primary_connection.load_full();
         self.inner.primary_connection.rcu(|current| {
             current
@@ -288,9 +304,19 @@ impl AgentPool {
                 .filter(|entry| entry.0 >= generation)
                 .cloned()
         });
-        {
+        let dead_peers: Vec<Arc<super::Connection>> = {
             let _peer_guard = self.inner.peer_connect_lock.lock();
+            let mut dead = Vec::with_capacity(dead_addrs.len());
+            for addr in dead_addrs {
+                if let Some((_, conn)) = self.inner.peer_connections.remove(addr) {
+                    dead.push(conn);
+                }
+            }
             self.inner.peer_connections.clear();
+            dead
+        };
+        for conn in dead_peers {
+            conn.close_transport();
         }
         if close_dead_transport
             && let Some(old) = prev
@@ -371,7 +397,7 @@ impl AgentPool {
         select_primary(&state.endpoints).cloned()
     }
 
-    pub(super) fn primary_connection(&self) -> Result<super::Connection> {
+    pub(crate) fn primary_connection(&self) -> Result<super::Connection> {
         let base = resolve_cached(self, &self.inner.primary_connection, || {
             let (addr, cfg) = self.primary_target()?;
             super::Connection::peer(cfg.client_config(addr), cfg.tls)

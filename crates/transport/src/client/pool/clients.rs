@@ -44,15 +44,13 @@ impl AgentPool {
     }
 
     pub fn branch_client(&self) -> Result<crate::BranchClient> {
-        Ok(crate::BranchClient::from_connection(
-            self.primary_connection()?,
-        ))
+        let _ = self.primary_endpoint()?;
+        Ok(crate::BranchClient::from_pool(self.clone()))
     }
 
     pub fn branch_table_client(&self) -> Result<crate::BranchTableClient> {
-        Ok(crate::BranchTableClient::from_connection(
-            self.primary_connection()?,
-        ))
+        let _ = self.primary_endpoint()?;
+        Ok(crate::BranchTableClient::from_pool(self.clone()))
     }
 
     pub fn branch_table_client_for_group(
@@ -66,21 +64,18 @@ impl AgentPool {
     }
 
     pub fn projection_client(&self) -> Result<crate::ProjectionClient> {
-        Ok(crate::ProjectionClient::from_connection(
-            self.primary_connection()?,
-        ))
+        let _ = self.primary_endpoint()?;
+        Ok(crate::ProjectionClient::from_pool(self.clone()))
     }
 
     pub fn autorag_client(&self) -> Result<crate::AutoRagClient> {
-        Ok(crate::AutoRagClient::from_connection(
-            self.primary_connection()?,
-        ))
+        let _ = self.primary_endpoint()?;
+        Ok(crate::AutoRagClient::from_pool(self.clone()))
     }
 
     pub fn shield_client(&self) -> Result<crate::ShieldClient> {
-        Ok(crate::ShieldClient::from_connection(
-            self.primary_connection()?,
-        ))
+        let _ = self.primary_endpoint()?;
+        Ok(crate::ShieldClient::from_pool(self.clone()))
     }
 
     pub fn table_client(&self) -> Result<TableClient> {
@@ -105,7 +100,8 @@ impl AgentPool {
     }
 
     pub fn sqs_client(&self) -> Result<SqsRpcClient> {
-        Ok(SqsRpcClient::from_connection(self.primary_connection()?))
+        let _ = self.primary_endpoint()?;
+        Ok(SqsRpcClient::from_pool(self.clone()))
     }
 
     pub fn sqs_client_at(&self, address: SocketAddr) -> Result<SqsRpcClient> {
