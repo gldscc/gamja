@@ -159,7 +159,7 @@ mod tests {
             message_deduplication_id: Some("dedup-1".into()),
             message_group_id: Some("group-1".into()),
         });
-        assert_sealed_codec_contract(&req, encode_rpc_request, decode_rpc_request);
+        assert_sealed_codec_contract(&req, Magic::SqsWire, encode_rpc_request, decode_rpc_request);
         assert_rejects_legacy_json(decode_rpc_request);
 
         let req_create = SqsRpcRequest::CreateQueue(CreateQueueReq {
@@ -168,10 +168,20 @@ mod tests {
             attributes: BTreeMap::from([("VisibilityTimeout".into(), "45".into())]),
             tags: BTreeMap::from([("env".into(), "prod".into())]),
         });
-        assert_sealed_codec_contract(&req_create, encode_rpc_request, decode_rpc_request);
+        assert_sealed_codec_contract(
+            &req_create,
+            Magic::SqsWire,
+            encode_rpc_request,
+            decode_rpc_request,
+        );
 
         let resp = SqsRpcResponse::SqsErr(SqsError::non_existent_queue());
-        assert_sealed_codec_contract(&resp, encode_rpc_response, decode_rpc_response);
+        assert_sealed_codec_contract(
+            &resp,
+            Magic::SqsWire,
+            encode_rpc_response,
+            decode_rpc_response,
+        );
         assert_rejects_legacy_json(decode_rpc_response);
     }
 }
