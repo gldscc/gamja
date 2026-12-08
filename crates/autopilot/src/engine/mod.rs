@@ -303,6 +303,10 @@ impl AutopilotEngine {
         &self.audit
     }
 
+    pub fn set_audit_max_entries(&mut self, max_entries: usize) {
+        self.audit.set_max_entries(max_entries);
+    }
+
     pub fn coalescer(&self) -> &IncidentCoalescer {
         &self.coalescer
     }

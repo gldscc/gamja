@@ -40,8 +40,12 @@ impl AutopilotEngine {
         self.cards = state.cards;
         self.next_card_seq = state.next_card_seq.max(min_next_seq).max(1);
         self.decision.restore_history(state.prescriptions);
-        if !state.audit_entries.is_empty() {
-            let restored = AuditLog::from_entries(state.audit_entries);
+        if !state.audit_entries.is_empty() || state.audit_checkpoint.evicted_count > 0 {
+            let restored = AuditLog::from_persisted(
+                state.audit_entries,
+                state.audit_checkpoint,
+                self.audit.max_entries(),
+            );
             restored.verify_chain().map_err(|e| {
                 AutopilotError::Backend(format!("corrupt persisted audit log: {e}"))
             })?;
@@ -58,7 +62,8 @@ impl AutopilotEngine {
             cards: self.cards.clone(),
             next_card_seq: self.next_card_seq,
             prescriptions: self.decision.list_prescriptions(),
-            audit_entries: self.audit.entries().to_vec(),
+            audit_entries: self.audit.entries().iter().cloned().collect(),
+            audit_checkpoint: self.audit.checkpoint(),
         })
     }
 
@@ -147,7 +152,7 @@ impl AutopilotEngine {
 
         let prev_card = self.cards[idx].clone();
         let prev_rx_status = self.decision.card_prescription_status(params.card_id);
-        let audit_ckpt = self.audit.checkpoint();
+        let audit_ckpt = self.audit.rollback_checkpoint();
         let in_flight_detail = Self::format_action_audit_detail(
             &action,
             params.decided_by,

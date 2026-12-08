@@ -145,7 +145,7 @@ async fn tier0_strategy_scrubs_output_and_records_backend_errors() {
     assert!(!payload.contains("sk-secret-token-1234567890"));
     assert!(ctx.total_scrub.total_redactions > 0);
     assert_eq!(ok_backend.calls(), vec!["tier0:get_cluster_health"]);
-    let entry = engine.audit_log().entries().last().unwrap();
+    let entry = engine.audit_log().last().unwrap();
     assert_eq!(entry.tier, ActionTier::Tier0ReadOnly);
     assert_eq!(entry.action, "get_cluster_health");
     assert_eq!(entry.status, "executed");
@@ -162,7 +162,7 @@ async fn tier0_strategy_scrubs_output_and_records_backend_errors() {
     .await;
     let parsed: serde_json::Value = serde_json::from_str(&err_payload).unwrap();
     assert_eq!(parsed["error"], "tier0 rpc timeout");
-    let err_entry = fail_engine.audit_log().entries().last().unwrap();
+    let err_entry = fail_engine.audit_log().last().unwrap();
     assert_eq!(err_entry.status, "backend_error");
 }
 
@@ -186,7 +186,7 @@ async fn tier1_strategy_enforces_readonly_routes_shield_and_audits_errors() {
     assert_eq!(ro_payload, r#"{"error":"read_only_mode"}"#);
     assert!(backend.calls().is_empty());
     assert_eq!(
-        engine.audit_log().entries().last().unwrap().status,
+        engine.audit_log().last().unwrap().status,
         "rejected_readonly_mode"
     );
 
@@ -242,7 +242,7 @@ async fn tier1_strategy_enforces_readonly_routes_shield_and_audits_errors() {
     .await;
     let parsed: serde_json::Value = serde_json::from_str(&err_payload).unwrap();
     assert_eq!(parsed["error"], "tier1 controller rejected");
-    let err_entry = fail_engine.audit_log().entries().last().unwrap();
+    let err_entry = fail_engine.audit_log().last().unwrap();
     assert_eq!(err_entry.tier, ActionTier::Tier1SafeAutonomous);
     assert_eq!(err_entry.status, "backend_error");
 }
@@ -396,7 +396,7 @@ async fn dispatch_tool_call_handles_malformed_json_and_ocp_custom_strategy() {
     )
     .await;
     assert_eq!(payload, r#"{"advisory":true}"#);
-    let last = engine.audit_log().entries().last().unwrap();
+    let last = engine.audit_log().last().unwrap();
     assert_eq!(last.action, "custom_advisory");
     assert_eq!(last.status, "advisory_emitted");
 }

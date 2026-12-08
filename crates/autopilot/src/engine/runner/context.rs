@@ -43,7 +43,7 @@ pub(in crate::engine) fn build_grounded_native_context(
         );
     }
 
-    let chain_valid = audit.verify_chain().is_ok();
+    let chain_valid = audit.is_chain_valid();
     let _ = writeln!(
         out,
         "BLAKE3 Audit Context: entries={} head_hash={} chain_valid={}",
@@ -100,7 +100,7 @@ pub(in crate::engine) fn build_native_fallback_answer(
         out,
         "Audit chain: {} entries (valid={}). Set GAMJA_AI_API_KEY to enable generative Pilot Q&A.",
         audit.len(),
-        audit.verify_chain().is_ok()
+        audit.is_chain_valid()
     );
     out
 }

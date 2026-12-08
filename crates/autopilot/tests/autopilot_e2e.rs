@@ -570,7 +570,7 @@ async fn plane1_zero_llm_coalescer_maintenance_rollback_and_human_approval() {
         .status;
     assert_eq!(rx_st, PrescriptionStatus::Approved);
     assert!(e3.audit_log().verify_chain().is_ok());
-    let mut tampered = e3.audit_log().entries().to_vec();
+    let mut tampered: Vec<_> = e3.audit_log().entries().iter().cloned().collect();
     tampered[0].status = "tampered".into();
     assert!(matches!(
         AuditLog::from_entries(tampered).verify_chain(),
