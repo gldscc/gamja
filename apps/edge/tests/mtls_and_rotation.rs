@@ -1,0 +1,282 @@
+#![forbid(unsafe_code)]
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
+mod common;
+
+use std::convert::Infallible;
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use bytes::Bytes;
+use gamja_edge::config::{DownstreamTlsMode, EdgeConfig, UpstreamTarget};
+use gamja_edge::router::{EdgeRole, RouterConfig};
+use gamja_edge::tls::install_rustls_ring_provider;
+use http::{HeaderValue, Method, Request, Response, StatusCode, Version, header};
+use http_body_util::{BodyExt, Empty, Full};
+use hyper::body::Incoming;
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::server::conn::auto::Builder as AutoHttpBuilder;
+use pki::{CaAuthority, PeerRole};
+use tokio::net::TcpListener;
+use tokio::sync::Notify;
+
+use common::{RunningDaemon, free_loopback_addr, issue_cert, send_h1_request};
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn daemon_mtls_h2_pooling_file_rotation_and_dns_error_handling() {
+    install_rustls_ring_provider();
+
+    let now = model::time::now_secs();
+    let (_root_mat, ca) = CaAuthority::generate("edge-itest", now).expect("root ca");
+    let (srv_cert, srv_key, _) = issue_cert(
+        &ca,
+        PeerRole::GatewayS3,
+        10,
+        "gw-s3-0",
+        &["localhost".to_string()],
+        &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
+    );
+    let (edge_cert_1, edge_key_1, edge_fp_1) =
+        issue_cert(&ca, PeerRole::Edge, 100, "edge-0", &[], &[]);
+    let (edge_cert_2, edge_key_2, edge_fp_2) =
+        issue_cert(&ca, PeerRole::Edge, 101, "edge-0", &[], &[]);
+    assert_ne!(edge_fp_1, edge_fp_2);
+
+    let cert_dir = tempfile::tempdir().expect("tempdir");
+    let ca_path = cert_dir.path().join("ca.crt");
+    let cert_path = cert_dir.path().join("edge.crt");
+    let key_path = cert_dir.path().join("edge.key");
+    model::fs::atomic_write(&ca_path, ca.cert_pem().as_bytes(), Some(0o644)).expect("ca");
+    model::fs::atomic_write(&cert_path, edge_cert_1.as_bytes(), Some(0o644)).expect("c1");
+    model::fs::atomic_write(&key_path, edge_key_1.as_bytes(), Some(0o600)).expect("k1");
+
+    let acceptor = pki::tls::server_http_mtls(
+        srv_cert.as_bytes(),
+        srv_key.as_bytes(),
+        ca.cert_pem().as_bytes(),
+    )
+    .expect("server_http_mtls");
+    let upstream_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind upstream");
+    let upstream_addr = upstream_listener.local_addr().expect("upstream addr");
+    let conn_counter = Arc::new(AtomicU64::new(0));
+    let upstream_shutdown = Arc::new(Notify::new());
+    let upstream_shutdown_rx = Arc::clone(&upstream_shutdown);
+    let conn_counter_clone = Arc::clone(&conn_counter);
+
+    let upstream_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = upstream_shutdown_rx.notified() => break,
+                (tcp, _) = streaming::net::accept_resilient(&upstream_listener) => {
+                    let acceptor = acceptor.clone();
+                    let conn_id = conn_counter_clone.fetch_add(1, Ordering::AcqRel) + 1;
+                    tokio::spawn(async move {
+                        let Ok(tls_stream) = acceptor.accept(tcp).await else { return; };
+                        let client_fp = tls_stream
+                            .get_ref()
+                            .1
+                            .peer_certificates()
+                            .and_then(|certs| certs.first())
+                            .map(|c| {
+                                let p = pki::extract_peer_principal(c.as_ref()).expect("principal");
+                                assert_eq!(p.role, PeerRole::Edge);
+                                model::hex::encode(&p.fingerprint)
+                            })
+                            .unwrap_or_default();
+
+                        let io = TokioIo::new(tls_stream);
+                        let svc = service_fn(move |req: Request<Incoming>| {
+                            let fp = client_fp.clone();
+                            async move {
+                                let ver = match req.version() {
+                                    Version::HTTP_2 => "HTTP/2.0",
+                                    Version::HTTP_11 => "HTTP/1.1",
+                                    _ => "OTHER",
+                                };
+                                let host = req
+                                    .headers()
+                                    .get(header::HOST)
+                                    .and_then(|v| v.to_str().ok())
+                                    .or_else(|| req.uri().authority().map(http::uri::Authority::as_str))
+                                    .unwrap_or("")
+                                    .to_string();
+                                let xff = req
+                                    .headers()
+                                    .get("x-forwarded-for")
+                                    .and_then(|v| v.to_str().ok())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let xfp = req
+                                    .headers()
+                                    .get("x-forwarded-proto")
+                                    .and_then(|v| v.to_str().ok())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let xfh = req
+                                    .headers()
+                                    .get("x-forwarded-host")
+                                    .and_then(|v| v.to_str().ok())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let fwd = req.headers().get("forwarded").is_some();
+
+                                let resp = Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("x-http-version", ver)
+                                    .header("x-conn-id", conn_id.to_string())
+                                    .header("x-client-fp", fp)
+                                    .header("x-received-host", host)
+                                    .header("x-received-xff", xff)
+                                    .header("x-received-xfp", xfp)
+                                    .header("x-received-xfh", xfh)
+                                    .header("x-had-forwarded", fwd.to_string())
+                                    .body(Full::new(Bytes::from_static(b"ok")))
+                                    .expect("build resp");
+                                Ok::<_, Infallible>(resp)
+                            }
+                        });
+                        let _ = AutoHttpBuilder::new(TokioExecutor::new())
+                            .serve_connection(io, svc)
+                            .await;
+                    });
+                }
+            }
+        }
+    });
+
+    let edge_addr = free_loopback_addr();
+    let probe_addr = free_loopback_addr();
+    let mut cfg = EdgeConfig::for_role(EdgeRole::Data);
+    cfg.bind = edge_addr;
+    cfg.metrics_bind = Some(probe_addr);
+    cfg.downstream_tls = DownstreamTlsMode::Plaintext;
+    cfg.upstream_tls = true;
+    cfg.upstream_ca_path = Some(ca_path);
+    cfg.upstream_cert_path = Some(cert_path.clone());
+    cfg.upstream_key_path = Some(key_path.clone());
+    cfg.upstream_cert_reload_ms = 50;
+    cfg.drain_timeout_seconds = 0;
+    cfg.router = RouterConfig {
+        s3_host: Some("s3.gamja.local".into()),
+        ..RouterConfig::unified_default()
+    };
+    cfg.upstreams.gw_s3 = UpstreamTarget::new(upstream_addr.to_string(), "localhost");
+    // Unresolvable DNS name on gw_registry to verify fallible async DNS resolution (502, no panic).
+    cfg.upstreams.gw_registry =
+        UpstreamTarget::new("nonexistent.invalid:5000", "gamja-gw-registry");
+
+    let daemon = RunningDaemon::start(cfg).await;
+
+    let make_req = || {
+        Request::builder()
+            .method(Method::GET)
+            .uri("/key.txt")
+            .header(header::HOST, "my-bucket.s3.gamja.local:8443")
+            .header("x-forwarded-for", "1.2.3.4, 5.6.7.8")
+            .header("x-forwarded-proto", "https")
+            .header("x-forwarded-host", "evil.attacker.invalid")
+            .header("forwarded", "for=1.2.3.4;proto=https")
+            .body(Empty::<Bytes>::new())
+            .expect("req")
+    };
+
+    // 1. First request: H2+mTLS upstream, Host preserved, spoofed XFF stripped.
+    let r1 = send_h1_request(daemon.addr, make_req()).await;
+    assert_eq!(r1.status(), StatusCode::OK);
+    assert_eq!(
+        r1.headers().get("x-http-version"),
+        Some(&HeaderValue::from_static("HTTP/2.0"))
+    );
+    assert_eq!(
+        r1.headers().get("x-received-host"),
+        Some(&HeaderValue::from_static("my-bucket.s3.gamja.local:8443"))
+    );
+    assert_eq!(
+        r1.headers().get("x-received-xff"),
+        Some(&HeaderValue::from_static("127.0.0.1"))
+    );
+    assert_eq!(
+        r1.headers().get("x-received-xfp"),
+        Some(&HeaderValue::from_static("http"))
+    );
+    assert_eq!(
+        r1.headers().get("x-received-xfh"),
+        Some(&HeaderValue::from_static("my-bucket.s3.gamja.local:8443"))
+    );
+    assert_eq!(
+        r1.headers().get("x-had-forwarded"),
+        Some(&HeaderValue::from_static("false"))
+    );
+    let conn_1 = r1.headers()["x-conn-id"].to_str().unwrap().to_string();
+    assert_eq!(
+        r1.headers()["x-client-fp"].to_str().unwrap(),
+        model::hex::encode(&edge_fp_1)
+    );
+    let _ = r1.into_body().collect().await;
+
+    // 2. Second request reuses pooled H2+mTLS connection.
+    let r2 = send_h1_request(daemon.addr, make_req()).await;
+    assert_eq!(r2.status(), StatusCode::OK);
+    assert_eq!(r2.headers()["x-conn-id"].to_str().unwrap(), conn_1);
+    let _ = r2.into_body().collect().await;
+
+    // 3. Torn/invalid file rotation (new cert with old key) keeps the last valid pair active.
+    model::fs::atomic_write(&cert_path, edge_cert_2.as_bytes(), Some(0o644)).expect("torn c2");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let r_torn = send_h1_request(daemon.addr, make_req()).await;
+    assert_eq!(r_torn.status(), StatusCode::OK);
+    assert_eq!(
+        r_torn.headers()["x-client-fp"].to_str().unwrap(),
+        model::hex::encode(&edge_fp_1),
+        "daemon must retain last valid cert on reload failure"
+    );
+    let _ = r_torn.into_body().collect().await;
+
+    // 4. Complete the file rotation: running daemon reloads and opens a fresh H2 connection!
+    model::fs::atomic_write(&key_path, edge_key_2.as_bytes(), Some(0o600)).expect("k2");
+    let expected_fp_2 = model::hex::encode(&edge_fp_2);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let mut rotated_ok = false;
+    while tokio::time::Instant::now() < deadline {
+        let resp = send_h1_request(daemon.addr, make_req()).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let fp = resp.headers()["x-client-fp"].to_str().unwrap().to_string();
+        let conn = resp.headers()["x-conn-id"].to_str().unwrap().to_string();
+        let _ = resp.into_body().collect().await;
+        if fp == expected_fp_2 {
+            assert_ne!(
+                conn, conn_1,
+                "rotated identity must open a fresh pooled H2 connection via group_key"
+            );
+            rotated_ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(rotated_ok, "daemon did not rotate to new mounted cert pair");
+
+    // 5. Unavailable upstream DNS name returns 502 (no panic) and proxy stays healthy.
+    let bad_dns_req = Request::builder()
+        .method(Method::GET)
+        .uri("/v2/")
+        .header(header::HOST, "edge.gamja.local")
+        .body(Empty::<Bytes>::new())
+        .expect("req");
+    let bad_resp = send_h1_request(daemon.addr, bad_dns_req).await;
+    assert_eq!(bad_resp.status(), StatusCode::BAD_GATEWAY);
+    let _ = bad_resp.into_body().collect().await;
+
+    // Proxy still serves valid S3 requests after DNS error.
+    let r_after = send_h1_request(daemon.addr, make_req()).await;
+    assert_eq!(r_after.status(), StatusCode::OK);
+    let _ = r_after.into_body().collect().await;
+
+    daemon.stop().expect("daemon stop");
+    upstream_shutdown.notify_one();
+    let _ = upstream_task.await;
+}

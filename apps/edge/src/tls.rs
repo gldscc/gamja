@@ -13,11 +13,16 @@ use std::sync::{Arc, Once};
 
 use arc_swap::ArcSwap;
 use model::{Error, Result};
+use parking_lot::Mutex;
 use pingora_core::protocols::tls::CaType;
 use pingora_core::utils::tls::{CertKey, WrappedX509, parse_x509};
-use pki::{CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, PeerRole, generate_keypair_and_pop};
+use pki::{
+    CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, PeerRole, cert_not_after_unix_secs,
+    generate_keypair_and_pop,
+};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::sign::CertifiedKey;
 
 const MAX_PEM_BYTES: usize = 256 * 1024;
 
@@ -46,6 +51,7 @@ pub struct UpstreamCertStore {
     active: ArcSwap<UpstreamCertEntry>,
     generation: AtomicU64,
     cluster_ca: Arc<CaType>,
+    last_pems: Mutex<(Vec<u8>, Vec<u8>)>,
 }
 
 impl UpstreamCertStore {
@@ -60,6 +66,7 @@ impl UpstreamCertStore {
             }),
             generation: AtomicU64::new(1),
             cluster_ca,
+            last_pems: Mutex::new((cert_pem.to_vec(), key_pem.to_vec())),
         })
     }
 
@@ -89,11 +96,13 @@ impl UpstreamCertStore {
     /// Atomically swap in a rotated client certificate/key and bump `generation`.
     pub fn rotate_from_pem(&self, cert_pem: &[u8], key_pem: &[u8]) -> Result<u64> {
         let cert_key = parse_cert_key_pem(cert_pem, key_pem)?;
+        let mut last = self.last_pems.lock();
         let next_gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         self.active.store(Arc::new(UpstreamCertEntry {
             cert_key: Arc::new(cert_key),
             generation: next_gen,
         }));
+        *last = (cert_pem.to_vec(), key_pem.to_vec());
         Ok(next_gen)
     }
 
@@ -103,17 +112,35 @@ impl UpstreamCertStore {
         let key_pem = model::fs::read_bounded(key_path, MAX_PEM_BYTES)?;
         self.rotate_from_pem(&cert_pem, &key_pem)
     }
+
+    /// Reload client certificate/key from disk only when the PEM bytes have changed.
+    ///
+    /// On read, parse, expiry, or key-mismatch error, keeps the last valid pair active
+    /// and returns the error for logging.
+    pub fn reload_if_changed(&self, cert_path: &Path, key_path: &Path) -> Result<Option<u64>> {
+        let cert_pem = model::fs::read_bounded(cert_path, MAX_PEM_BYTES)?;
+        let key_pem = model::fs::read_bounded(key_path, MAX_PEM_BYTES)?;
+        {
+            let last = self.last_pems.lock();
+            if last.0 == cert_pem && last.1 == key_pem {
+                return Ok(None);
+            }
+        }
+        validate_leaf_not_expired(&cert_pem, model::time::now_secs())?;
+        let next_gen = self.rotate_from_pem(&cert_pem, &key_pem)?;
+        Ok(Some(next_gen))
+    }
 }
 
-/// Parse PEM certificate chain + PEM private key into Pingora's `CertKey`.
+/// Parse PEM certificate chain + PEM private key into Pingora's `CertKey`,
+/// verifying that the leaf certificate public key matches the private key.
 pub fn parse_cert_key_pem(cert_pem: &[u8], key_pem: &[u8]) -> Result<CertKey> {
-    let certs: Vec<Vec<u8>> = CertificateDer::pem_slice_iter(cert_pem)
+    let certs_der: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_pem)
         .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|e| Error::InvalidArgument(format!("invalid client certificate PEM: {e}").into()))?
-        .into_iter()
-        .map(|c| c.as_ref().to_vec())
-        .collect();
-    if certs.is_empty() {
+        .map_err(|e| {
+            Error::InvalidArgument(format!("invalid client certificate PEM: {e}").into())
+        })?;
+    if certs_der.is_empty() {
         return Err(Error::InvalidArgument(
             "client certificate PEM contains no certificates".into(),
         ));
@@ -121,7 +148,33 @@ pub fn parse_cert_key_pem(cert_pem: &[u8], key_pem: &[u8]) -> Result<CertKey> {
     let key = PrivateKeyDer::from_pem_slice(key_pem).map_err(|e| {
         Error::InvalidArgument(format!("invalid client private key PEM: {e}").into())
     })?;
-    Ok(CertKey::new(certs, key.secret_der().to_vec()))
+    let key_secret = key.secret_der().to_vec();
+    let certified = CertifiedKey::from_der(
+        certs_der.clone(),
+        key,
+        &rustls::crypto::ring::default_provider(),
+    )
+    .map_err(|e| Error::InvalidArgument(format!("invalid certificate/key pair: {e}").into()))?;
+    certified.keys_match().map_err(|e| {
+        Error::InvalidArgument(format!("certificate and private key do not match: {e}").into())
+    })?;
+    let certs: Vec<Vec<u8>> = certs_der.into_iter().map(|c| c.as_ref().to_vec()).collect();
+    Ok(CertKey::new(certs, key_secret))
+}
+
+/// Verify that the leaf certificate in `cert_pem` is not expired at `now_unix_secs`.
+pub fn validate_leaf_not_expired(cert_pem: &[u8], now_unix_secs: u64) -> Result<()> {
+    let leaf = CertificateDer::pem_slice_iter(cert_pem)
+        .next()
+        .ok_or_else(|| Error::InvalidArgument("certificate PEM contains no certificates".into()))?
+        .map_err(|e| Error::InvalidArgument(format!("invalid certificate PEM: {e}").into()))?;
+    let not_after = cert_not_after_unix_secs(leaf.as_ref())?;
+    if now_unix_secs >= not_after {
+        return Err(Error::InvalidArgument(
+            format!("certificate expired (notAfter={not_after}, now={now_unix_secs})").into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Parse PEM Root CA bundle into Pingora's `Arc<CaType>` (`Arc<[WrappedX509]>`).
@@ -169,6 +222,7 @@ pub fn ensure_downstream_tls_files(
                     model::fs::read_bounded(&key_file, MAX_PEM_BYTES),
                 )
                 && parse_cert_key_pem(&cb, &kb).is_ok()
+                && validate_leaf_not_expired(&cb, model::time::now_secs()).is_ok()
             {
                 return Ok((cert_file, key_file));
             }
@@ -291,5 +345,92 @@ mod tests {
         assert_eq!(k1, k2);
         let pem2 = model::fs::read_bounded(&c2, MAX_PEM_BYTES).expect("read cert 2");
         assert_eq!(pem1, pem2);
+    }
+
+    #[test]
+    fn downstream_auto_tls_regenerates_expired_cache() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cert_file = dir.path().join("edge.crt");
+        let key_file = dir.path().join("edge.key");
+
+        let now = model::time::now_secs();
+        let past = now.saturating_sub(7200);
+        let (_mat, ca) = CaAuthority::generate("expired-ca", past).expect("ca");
+        let kp = generate_keypair_and_pop(|_| b"expired".to_vec()).expect("kp");
+        let leaf = ca
+            .sign_leaf(&LeafCertSpec {
+                serial: 99,
+                role: PeerRole::Edge,
+                node_id: "expired-edge",
+                dns_names: &["localhost".into()],
+                ip_addrs: &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
+                pubkey_sec1: &kp.pubkey_sec1,
+                ttl_secs: 60,
+                now_unix_secs: past,
+            })
+            .expect("sign expired");
+        model::fs::atomic_write(&cert_file, leaf.cert_pem.as_bytes(), Some(0o644)).expect("write");
+        model::fs::atomic_write(&key_file, kp.key_pem.as_bytes(), Some(0o600)).expect("write");
+
+        let (c, k) = ensure_downstream_tls_files(None, None, dir.path(), &[]).expect("regen");
+        let new_cert = model::fs::read_bounded(&c, MAX_PEM_BYTES).expect("read");
+        let new_key = model::fs::read_bounded(&k, MAX_PEM_BYTES).expect("read");
+        assert_ne!(new_cert, leaf.cert_pem.as_bytes());
+        assert!(parse_cert_key_pem(&new_cert, &new_key).is_ok());
+        assert!(validate_leaf_not_expired(&new_cert, model::time::now_secs()).is_ok());
+    }
+
+    #[test]
+    fn downstream_auto_tls_regenerates_mismatched_cache() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cert_file = dir.path().join("edge.crt");
+        let key_file = dir.path().join("edge.key");
+
+        let (ca, cert_a, _key_a) = make_edge_cert_material(21, "edge-a");
+        let (_cert_b, key_b) = issue_edge_cert(&ca, 22, "edge-b");
+        model::fs::atomic_write(&cert_file, cert_a.as_bytes(), Some(0o644)).expect("write");
+        model::fs::atomic_write(&key_file, key_b.as_bytes(), Some(0o600)).expect("write");
+
+        let (c, k) = ensure_downstream_tls_files(None, None, dir.path(), &[]).expect("regen");
+        let new_cert = model::fs::read_bounded(&c, MAX_PEM_BYTES).expect("read");
+        let new_key = model::fs::read_bounded(&k, MAX_PEM_BYTES).expect("read");
+        assert_ne!(new_cert, cert_a.as_bytes());
+        assert!(parse_cert_key_pem(&new_cert, &new_key).is_ok());
+    }
+
+    #[test]
+    fn upstream_cert_store_reload_if_changed_keeps_last_valid_on_failure() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ca_path = dir.path().join("ca.crt");
+        let cert_path = dir.path().join("edge.crt");
+        let key_path = dir.path().join("edge.key");
+
+        let (ca, cert1, key1) = make_edge_cert_material(30, "edge-0");
+        model::fs::atomic_write(&ca_path, ca.cert_pem().as_bytes(), Some(0o644)).expect("ca");
+        model::fs::atomic_write(&cert_path, cert1.as_bytes(), Some(0o644)).expect("c1");
+        model::fs::atomic_write(&key_path, key1.as_bytes(), Some(0o600)).expect("k1");
+
+        let store = UpstreamCertStore::from_pem_files(&cert_path, &key_path, &ca_path).expect("s");
+        assert_eq!(
+            store
+                .reload_if_changed(&cert_path, &key_path)
+                .expect("noop"),
+            None
+        );
+        assert_eq!(store.generation(), 1);
+
+        // Torn update: new cert with old key must fail and keep gen=1.
+        let (cert2, key2) = issue_edge_cert(&ca, 31, "edge-0");
+        model::fs::atomic_write(&cert_path, cert2.as_bytes(), Some(0o644)).expect("c2");
+        assert!(store.reload_if_changed(&cert_path, &key_path).is_err());
+        assert_eq!(store.generation(), 1);
+
+        // Completing the rotation succeeds and bumps gen=2.
+        model::fs::atomic_write(&key_path, key2.as_bytes(), Some(0o600)).expect("k2");
+        assert_eq!(
+            store.reload_if_changed(&cert_path, &key_path).expect("rot"),
+            Some(2)
+        );
+        assert_eq!(store.generation(), 2);
     }
 }

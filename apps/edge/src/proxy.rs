@@ -6,7 +6,7 @@
 //! HTTP/2 + mTLS `HttpPeer` pooling with `ArcSwap<UpstreamCertEntry>` + `group_key` rotation,
 //! per-route body limits/timeouts, and Console SSE zero-buffering.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,12 +19,16 @@ use pingora_core::upstreams::peer::{ALPN, HttpPeer};
 use pingora_http::{RequestHeader, ResponseHeader};
 use pingora_proxy::{ProxyHttp, Session};
 
-use crate::config::{DownstreamTlsMode, EdgeConfig, RouteLimits, UpstreamEndpoints};
+use crate::config::{
+    DownstreamTlsMode, EdgeConfig, RouteLimits, UpstreamEndpoints, parse_host_port,
+};
 use crate::probes::EdgeMetrics;
 use crate::router::{
     EdgeRole, RequestMeta, RouteTarget, RouterConfig, UpstreamService, is_sse_request, route,
 };
-use crate::security::{CidrSet, IpRateLimiter, compute_forwarded_headers};
+use crate::security::{
+    CidrSet, IpRateLimiter, compute_forwarded_headers, resolve_effective_client_ip,
+};
 use crate::tls::UpstreamCertStore;
 
 /// Per-request context carried across Pingora proxy filter phases.
@@ -74,8 +78,64 @@ impl EdgeProxy {
         }
     }
 
+    /// Resolve an upstream endpoint asynchronously within `connect_timeout`, enforcing
+    /// endpoint syntax and loopback-only plaintext policy without blocking or panicking.
+    async fn resolve_upstream_addr(&self, addr: &str) -> PingoraResult<SocketAddr> {
+        if let Err(err) = parse_host_port(addr) {
+            self.metrics.inc_upstream_errors();
+            return Err(PingoraError::explain(
+                ErrorType::HTTPStatus(502),
+                format!("invalid upstream endpoint `{addr}`: {err}"),
+            ));
+        }
+
+        let resolved = if let Ok(sock) = addr.parse::<SocketAddr>() {
+            sock
+        } else {
+            let budget = Duration::from_secs(self.limits.connect_timeout_secs);
+            let lookup = tokio::time::timeout(budget, tokio::net::lookup_host(addr)).await;
+            let mut addrs = match lookup {
+                Ok(Ok(iter)) => iter,
+                Ok(Err(err)) => {
+                    self.metrics.inc_upstream_errors();
+                    return Err(PingoraError::explain(
+                        ErrorType::HTTPStatus(502),
+                        format!("upstream DNS resolution failed for `{addr}`: {err}"),
+                    ));
+                }
+                Err(_) => {
+                    self.metrics.inc_upstream_errors();
+                    return Err(PingoraError::explain(
+                        ErrorType::ConnectTimedout,
+                        format!("upstream DNS resolution timed out for `{addr}`"),
+                    ));
+                }
+            };
+            let Some(first) = addrs.next() else {
+                self.metrics.inc_upstream_errors();
+                return Err(PingoraError::explain(
+                    ErrorType::HTTPStatus(502),
+                    format!("upstream DNS returned no addresses for `{addr}`"),
+                ));
+            };
+            first
+        };
+
+        if !self.upstream_tls && !resolved.ip().is_loopback() {
+            self.metrics.inc_upstream_errors();
+            return Err(PingoraError::explain(
+                ErrorType::HTTPStatus(502),
+                format!(
+                    "plaintext upstream `{addr}` resolved to non-loopback address `{}`",
+                    resolved.ip()
+                ),
+            ));
+        }
+        Ok(resolved)
+    }
+
     /// Build the upstream [`HttpPeer`] for a resolved service and SSE flag.
-    pub fn build_upstream_peer(
+    pub async fn build_upstream_peer(
         &self,
         service: UpstreamService,
         is_sse: bool,
@@ -86,6 +146,7 @@ impl EdgeProxy {
                 format!("upstream `{}` is not configured", service.as_str()),
             )
         })?;
+        let resolved_addr = self.resolve_upstream_addr(&target.addr).await?;
 
         let mut peer = if self.upstream_tls {
             let store = self.cert_store.as_ref().ok_or_else(|| {
@@ -98,7 +159,7 @@ impl EdgeProxy {
             self.metrics.set_cert_generation(entry.generation);
 
             let mut mtls_peer = HttpPeer::new_mtls(
-                target.addr.as_str(),
+                resolved_addr,
                 target.sni.clone(),
                 Arc::clone(&entry.cert_key),
             );
@@ -113,7 +174,7 @@ impl EdgeProxy {
             mtls_peer.options.max_h2_streams = self.limits.max_h2_streams;
             mtls_peer
         } else {
-            let mut plain_peer = HttpPeer::new(target.addr.as_str(), false, String::new());
+            let mut plain_peer = HttpPeer::new(resolved_addr, false, String::new());
             plain_peer.options.alpn = ALPN::H1;
             plain_peer
         };
@@ -148,16 +209,21 @@ impl ProxyHttp for EdgeProxy {
             .map(std::net::SocketAddr::ip);
 
         // Control-plane IP allowlist (403 fail-closed) and bounded per-IP rate limiter (429).
+        // Derive the effective end-client IP from the trusted proxy chain while keeping
+        // `ctx.peer_ip` as the direct TCP peer for `X-Forwarded-*` trust sanitization.
         if self.role == EdgeRole::Control {
+            let incoming_xff = header_str(session.req_header(), "x-forwarded-for");
+            let effective_ip =
+                resolve_effective_client_ip(ctx.peer_ip, &self.trusted_outer_cidrs, incoming_xff);
             if !self
                 .control_allowed_cidrs
-                .allows_control_client(ctx.peer_ip)
+                .allows_control_client(effective_ip)
             {
                 self.metrics.inc_denied();
                 write_simple_response(session, 403, "forbidden\n", None).await?;
                 return Ok(true);
             }
-            if let Some(ip) = ctx.peer_ip
+            if let Some(ip) = effective_ip.or(ctx.peer_ip)
                 && !self.control_rate_limiter.check(ip)
             {
                 self.metrics.inc_rate_limited();
@@ -239,7 +305,7 @@ impl ProxyHttp for EdgeProxy {
         let service = ctx.service.ok_or_else(|| {
             PingoraError::explain(ErrorType::InternalError, "missing routed service in ctx")
         })?;
-        self.build_upstream_peer(service, ctx.is_sse)
+        self.build_upstream_peer(service, ctx.is_sse).await
     }
 
     async fn upstream_request_filter(

@@ -75,31 +75,37 @@ struct Bucket {
 
 /// Sharded, memory-bounded per-IP token-bucket rate limiter.
 ///
-/// Uses 64 independent shards to avoid global lock contention across cores and evicts
-/// the oldest entry in a shard when its per-shard cap is reached.
+/// Uses up to 64 independent shards to avoid global lock contention across cores and
+/// distributes `max_tracked_ips` across shards so the total tracked entries never exceed
+/// `cfg.max_tracked_ips`.
 pub struct IpRateLimiter {
     cfg: RateLimitConfig,
-    shards: Vec<Mutex<HashMap<IpAddr, Bucket>>>,
-    per_shard_cap: usize,
+    shards: Vec<(Mutex<HashMap<IpAddr, Bucket>>, usize)>,
 }
 
 const RATE_LIMITER_SHARDS: usize = 64;
 
 impl IpRateLimiter {
     pub fn new(cfg: RateLimitConfig) -> Self {
-        let per_shard_cap = (cfg.max_tracked_ips / RATE_LIMITER_SHARDS).max(16);
-        let shards = (0..RATE_LIMITER_SHARDS)
-            .map(|_| Mutex::new(HashMap::new()))
+        let num_shards = cfg.max_tracked_ips.clamp(1, RATE_LIMITER_SHARDS);
+        let base = cfg.max_tracked_ips / num_shards;
+        let rem = cfg.max_tracked_ips % num_shards;
+        let shards = (0..num_shards)
+            .map(|i| {
+                let cap = base + usize::from(i < rem);
+                (Mutex::new(HashMap::new()), cap)
+            })
             .collect();
-        Self {
-            cfg,
-            shards,
-            per_shard_cap,
-        }
+        Self { cfg, shards }
     }
 
     pub fn is_enabled(&self) -> bool {
         self.cfg.requests_per_sec > 0.0 && self.cfg.burst > 0.0
+    }
+
+    /// Current number of tracked client IPs across all shards.
+    pub fn tracked_ip_count(&self) -> usize {
+        self.shards.iter().map(|(m, _)| m.lock().len()).sum()
     }
 
     /// Consume 1 token for `ip` at `now`. Returns `true` if allowed, `false` if rate-limited.
@@ -108,10 +114,14 @@ impl IpRateLimiter {
             return true;
         }
         let ip = normalize_ip(ip);
-        let shard_idx = shard_for_ip(ip);
-        let mut map = self.shards[shard_idx].lock();
+        let shard_idx = shard_for_ip(ip, self.shards.len());
+        let (mutex, cap) = &self.shards[shard_idx];
+        if *cap == 0 {
+            return false;
+        }
+        let mut map = mutex.lock();
 
-        if !map.contains_key(&ip) && map.len() >= self.per_shard_cap {
+        if !map.contains_key(&ip) && map.len() >= *cap {
             evict_oldest(&mut map);
         }
 
@@ -139,7 +149,7 @@ impl IpRateLimiter {
     }
 }
 
-fn shard_for_ip(ip: IpAddr) -> usize {
+fn shard_for_ip(ip: IpAddr, num_shards: usize) -> usize {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     match ip {
         IpAddr::V4(v4) => {
@@ -155,7 +165,45 @@ fn shard_for_ip(ip: IpAddr) -> usize {
             }
         }
     }
-    (hash as usize) % RATE_LIMITER_SHARDS
+    (hash as usize) % num_shards
+}
+
+/// Derive the effective client IP for CIDR allowlists and per-IP rate limiting.
+///
+/// - When `peer_ip` is NOT in `trusted_outer_cidrs`, returns `peer_ip` directly (ignoring
+///   any client-supplied `X-Forwarded-For`).
+/// - When `peer_ip` IS in `trusted_outer_cidrs` (e.g. Cilium Ingress), walks
+///   `X-Forwarded-For` right-to-left skipping trusted hops and returns the first untrusted
+///   hop (the real end-client IP). Returns `None` fail-closed on a malformed entry.
+pub fn resolve_effective_client_ip(
+    peer_ip: Option<IpAddr>,
+    trusted_outer_cidrs: &CidrSet,
+    incoming_xff: Option<&str>,
+) -> Option<IpAddr> {
+    let peer = normalize_ip(peer_ip?);
+    if !trusted_outer_cidrs.contains(peer) {
+        return Some(peer);
+    }
+    let Some(xff) = incoming_xff.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Some(peer);
+    };
+    let mut leftmost_trusted: Option<IpAddr> = None;
+    for raw_hop in xff.rsplit(',') {
+        let token = raw_hop.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let Ok(parsed) = token.parse::<IpAddr>() else {
+            return None;
+        };
+        let hop = normalize_ip(parsed);
+        if trusted_outer_cidrs.contains(hop) {
+            leftmost_trusted = Some(hop);
+        } else {
+            return Some(hop);
+        }
+    }
+    leftmost_trusted.or(Some(peer))
 }
 
 fn evict_oldest(map: &mut HashMap<IpAddr, Bucket>) {
@@ -269,18 +317,50 @@ mod tests {
 
     #[test]
     fn rate_limiter_bounds_tracked_ips() {
-        let limiter = IpRateLimiter::new(RateLimitConfig {
-            requests_per_sec: 10.0,
-            burst: 5.0,
-            max_tracked_ips: 128,
-        });
-        let t0 = Instant::now();
-        for i in 0..500u16 {
-            let ip = IpAddr::V4(Ipv4Addr::new(10, 0, (i >> 8) as u8, (i & 0xff) as u8));
-            let _ = limiter.check_at(ip, t0 + Duration::from_millis(u64::from(i)));
+        for cap in [10usize, 128] {
+            let limiter = IpRateLimiter::new(RateLimitConfig {
+                requests_per_sec: 10.0,
+                burst: 5.0,
+                max_tracked_ips: cap,
+            });
+            let t0 = Instant::now();
+            for i in 0..500u16 {
+                let ip = IpAddr::V4(Ipv4Addr::new(10, 0, (i >> 8) as u8, (i & 0xff) as u8));
+                let _ = limiter.check_at(ip, t0 + Duration::from_millis(u64::from(i)));
+            }
+            assert!(
+                limiter.tracked_ip_count() <= cap,
+                "tracked {} exceeded configured cap {cap}",
+                limiter.tracked_ip_count()
+            );
         }
-        let total: usize = limiter.shards.iter().map(|s| s.lock().len()).sum();
-        assert!(total <= RATE_LIMITER_SHARDS * limiter.per_shard_cap);
+    }
+
+    #[test]
+    fn effective_client_ip_walks_trusted_proxy_chain() {
+        let trusted = CidrSet::new(vec!["10.42.0.0/16".parse().expect("cidr")]);
+        let ingress = Some(IpAddr::V4(Ipv4Addr::new(10, 42, 0, 5)));
+        let direct = Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)));
+
+        // Untrusted peer: XFF is ignored.
+        assert_eq!(
+            resolve_effective_client_ip(direct, &trusted, Some("203.0.113.10")),
+            direct
+        );
+        // Trusted ingress: rightmost non-trusted hop wins (spoofed left entry ignored).
+        assert_eq!(
+            resolve_effective_client_ip(
+                ingress,
+                &trusted,
+                Some("1.2.3.4, 203.0.113.10, 10.42.0.9")
+            ),
+            Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)))
+        );
+        // Malformed XFF behind trusted proxy fails closed (None).
+        assert_eq!(
+            resolve_effective_client_ip(ingress, &trusted, Some("not-an-ip")),
+            None
+        );
     }
 
     #[test]

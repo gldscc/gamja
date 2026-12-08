@@ -26,6 +26,7 @@ pub const DEFAULT_H2_PING_INTERVAL_SECS: u64 = 20;
 pub const DEFAULT_MAX_H2_STREAMS: usize = 64;
 pub const DEFAULT_API_MAX_BODY_BYTES: u64 = 64 * 1024 * 1024;
 pub const DEFAULT_STREAMING_MAX_BODY_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+pub const DEFAULT_UPSTREAM_CERT_RELOAD_MS: u64 = 5_000;
 const MAX_CONFIG_BYTES: usize = contracts::validation::MAX_CONFIG_BYTES;
 
 /// Downstream listener TLS mode.
@@ -127,6 +128,92 @@ impl UpstreamEndpoints {
             UpstreamService::GwRdbMgmt => self.gw_rdb_mgmt.as_ref(),
         }
     }
+
+    pub fn iter_configured(&self) -> impl Iterator<Item = (&'static str, &UpstreamTarget)> {
+        [
+            ("admin_console", Some(&self.admin_console)),
+            ("user_console", Some(&self.user_console)),
+            ("id_vault", Some(&self.id_vault)),
+            ("gw_s3", Some(&self.gw_s3)),
+            ("gw_registry", Some(&self.gw_registry)),
+            ("gw_webdav", Some(&self.gw_webdav)),
+            ("gw_table", Some(&self.gw_table)),
+            ("gw_sqs", Some(&self.gw_sqs)),
+            ("gw_function", Some(&self.gw_function)),
+            ("gw_rdb", Some(&self.gw_rdb)),
+            ("gw_kvstore", self.gw_kvstore.as_ref()),
+            ("gw_rdb_mgmt", self.gw_rdb_mgmt.as_ref()),
+        ]
+        .into_iter()
+        .filter_map(|(name, target)| target.map(|t| (name, t)))
+    }
+}
+
+/// Validate and split an upstream `host:port` (or `[ipv6]:port`) endpoint string.
+pub fn parse_host_port(addr: &str) -> Result<(&str, u16)> {
+    let trimmed = addr.trim();
+    if trimmed.is_empty() || trimmed != addr || trimmed.chars().any(char::is_whitespace) {
+        return Err(Error::InvalidArgument(
+            format!("invalid upstream endpoint `{addr}`: unexpected whitespace or empty").into(),
+        ));
+    }
+    let (host, port_str) = if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((ipv6, after)) = rest.split_once(']') else {
+            return Err(Error::InvalidArgument(
+                format!("invalid IPv6 upstream endpoint `{addr}`: missing closing `]`").into(),
+            ));
+        };
+        let Some(port_str) = after.strip_prefix(':') else {
+            return Err(Error::InvalidArgument(
+                format!("invalid IPv6 upstream endpoint `{addr}`: missing `:port`").into(),
+            ));
+        };
+        if ipv6.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(Error::InvalidArgument(
+                format!("invalid IPv6 address in upstream endpoint `{addr}`").into(),
+            ));
+        }
+        (ipv6, port_str)
+    } else {
+        let Some((host, port_str)) = trimmed.rsplit_once(':') else {
+            return Err(Error::InvalidArgument(
+                format!("invalid upstream endpoint `{addr}`: expected `host:port`").into(),
+            ));
+        };
+        if host.contains(':') {
+            return Err(Error::InvalidArgument(
+                format!("invalid upstream endpoint `{addr}`: wrap IPv6 addresses in `[...]`")
+                    .into(),
+            ));
+        }
+        (host, port_str)
+    };
+    if host.is_empty() {
+        return Err(Error::InvalidArgument(
+            format!("invalid upstream endpoint `{addr}`: empty host").into(),
+        ));
+    }
+    let port: u16 = port_str.parse().map_err(|_| {
+        Error::InvalidArgument(format!("invalid port in upstream endpoint `{addr}`").into())
+    })?;
+    if port == 0 {
+        return Err(Error::InvalidArgument(
+            format!("invalid upstream endpoint `{addr}`: port must be >= 1").into(),
+        ));
+    }
+    Ok((host, port))
+}
+
+/// Returns true iff `host` (without brackets/port) is a loopback IP or `localhost`.
+pub fn is_loopback_host(host: &str) -> bool {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    if bare.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    bare.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Per-route request body size limits and upstream timeout budgets.
@@ -210,6 +297,8 @@ pub struct EdgeConfig {
     pub control_rate_limit_max_ips: usize,
     pub limits: RouteLimits,
     pub drain_timeout_seconds: u64,
+    /// Polling interval in milliseconds for reloading rotated upstream mTLS PEM files.
+    pub upstream_cert_reload_ms: u64,
 }
 
 impl Default for EdgeConfig {
@@ -242,6 +331,7 @@ impl EdgeConfig {
             control_rate_limit_max_ips: rl.max_tracked_ips,
             limits: RouteLimits::default(),
             drain_timeout_seconds: 30,
+            upstream_cert_reload_ms: DEFAULT_UPSTREAM_CERT_RELOAD_MS,
         }
     }
 
@@ -361,6 +451,14 @@ impl EdgeConfig {
             self.upstreams.gw_kvstore = Some(UpstreamTarget::new(v.trim(), "gamja-gw-kvstore"));
             self.router.kvstore_enabled = true;
         }
+        if let Some(v) = get("GAMJA_EDGE_UPSTREAM_CERT_RELOAD_MS").filter(|s| !s.trim().is_empty())
+        {
+            self.upstream_cert_reload_ms = v.trim().parse().map_err(|e| {
+                Error::InvalidArgument(
+                    format!("invalid GAMJA_EDGE_UPSTREAM_CERT_RELOAD_MS: {e}").into(),
+                )
+            })?;
+        }
         Ok(())
     }
 
@@ -381,6 +479,11 @@ impl EdgeConfig {
                 "limits connect timeouts must be >= 1s".into(),
             ));
         }
+        if self.upstream_cert_reload_ms == 0 {
+            return Err(Error::InvalidArgument(
+                "upstream_cert_reload_ms must be >= 1".into(),
+            ));
+        }
         if self.router.kvstore_enabled && self.upstreams.gw_kvstore.is_none() {
             return Err(Error::InvalidArgument(
                 "router.kvstore_enabled=true requires upstreams.gw_kvstore".into(),
@@ -391,16 +494,45 @@ impl EdgeConfig {
                 "router.rdb_mgmt_enabled=true requires upstreams.gw_rdb_mgmt".into(),
             ));
         }
+        if let DownstreamTlsMode::Tls {
+            cert_path,
+            key_path,
+            ..
+        } = &self.downstream_tls
+            && cert_path.is_some() != key_path.is_some()
+        {
+            return Err(Error::InvalidArgument(
+                "both downstream TLS cert_path and key_path must be set together".into(),
+            ));
+        }
+        for (name, target) in self.upstreams.iter_configured() {
+            let (host, _port) = parse_host_port(&target.addr)?;
+            if self.upstream_tls && target.sni.trim().is_empty() {
+                return Err(Error::InvalidArgument(
+                    format!("upstream `{name}` requires a non-empty SNI when upstream_tls=true")
+                        .into(),
+                ));
+            }
+            if !self.upstream_tls && !is_loopback_host(host) {
+                return Err(Error::InvalidArgument(
+                    format!(
+                        "upstream_tls=false is restricted to loopback endpoints, but `{name}` targets `{}`",
+                        target.addr
+                    )
+                    .into(),
+                ));
+            }
+        }
         if self.upstream_tls {
             match (
                 &self.upstream_ca_path,
                 &self.upstream_cert_path,
                 &self.upstream_key_path,
             ) {
-                (Some(_), Some(_), Some(_)) | (None, None, None) => {}
+                (Some(_), Some(_), Some(_)) => {}
                 _ => {
                     return Err(Error::InvalidArgument(
-                        "upstream_ca_path, upstream_cert_path, and upstream_key_path must all be set together"
+                        "upstream_tls=true requires upstream_ca_path, upstream_cert_path, and upstream_key_path"
                             .into(),
                     ));
                 }
@@ -444,34 +576,5 @@ fn parse_cidr_list(name: &str, raw: &str) -> Result<Vec<IpNet>> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn default_config_validates_for_both_roles() {
-        assert!(EdgeConfig::for_role(EdgeRole::Control).validate().is_ok());
-        assert!(EdgeConfig::for_role(EdgeRole::Data).validate().is_ok());
-    }
-
-    #[test]
-    fn reject_same_bind_and_metrics_port() {
-        let mut cfg = EdgeConfig::for_role(EdgeRole::Control);
-        cfg.metrics_bind = Some(cfg.bind);
-        assert!(cfg.validate().is_err());
-    }
-
-    #[test]
-    fn env_override_parses_cidrs_and_plaintext_mode() {
-        let mut cfg = EdgeConfig::for_role(EdgeRole::Control);
-        cfg.apply_env(|k| match k {
-            "GAMJA_EDGE_TLS_MODE" => Some("plaintext".into()),
-            "GAMJA_EDGE_CONTROL_ALLOWED_CIDRS" => Some("10.0.0.0/8, 192.168.1.0/24".into()),
-            "GAMJA_EDGE_TRUSTED_OUTER_CIDRS" => Some("10.42.0.0/16".into()),
-            _ => None,
-        })
-        .expect("apply_env");
-        assert_eq!(cfg.downstream_tls, DownstreamTlsMode::Plaintext);
-        assert_eq!(cfg.control_allowed_cidrs.len(), 2);
-        assert_eq!(cfg.trusted_outer_cidrs.len(), 1);
-    }
-}
+#[path = "config_tests.rs"]
+mod tests;

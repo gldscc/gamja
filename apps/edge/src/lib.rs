@@ -9,14 +9,21 @@ pub mod security;
 pub mod tls;
 
 use std::ffi::OsString;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener as StdTcpListener};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
+use async_trait::async_trait;
 use model::{Error, Result};
+use pingora_core::apps::HttpServerOptions;
 use pingora_core::listeners::tls::TlsSettings;
+use pingora_core::prelude::background_service;
 use pingora_core::server::configuration::ServerConf;
-use pingora_core::server::{RunArgs, Server};
+use pingora_core::server::{RunArgs, Server, ShutdownSignal, ShutdownSignalWatch, ShutdownWatch};
+use pingora_core::services::background::BackgroundService;
 use pingora_proxy::http_proxy_service;
+use tokio::sync::Notify;
 
 use crate::config::{DownstreamTlsMode, EdgeConfig};
 use crate::probes::{EdgeMetrics, start_probe_server};
@@ -198,6 +205,149 @@ fn run_probe(url: &str) -> Result<()> {
     })
 }
 
+struct CertReloadService {
+    store: Arc<UpstreamCertStore>,
+    cert_path: PathBuf,
+    key_path: PathBuf,
+    interval: Duration,
+    metrics: Arc<EdgeMetrics>,
+}
+
+#[async_trait]
+impl BackgroundService for CertReloadService {
+    async fn start(&self, mut shutdown: ShutdownWatch) {
+        loop {
+            tokio::select! {
+                _ = shutdown.changed() => break,
+                () = tokio::time::sleep(self.interval) => {
+                    match self.store.reload_if_changed(&self.cert_path, &self.key_path) {
+                        Ok(Some(gen_id)) => {
+                            self.metrics.set_cert_generation(gen_id);
+                            model::log::info(
+                                "gamja-edge",
+                                "rotated upstream mTLS certificate",
+                                &[model::log::Field::u64("cert_generation", gen_id)],
+                            );
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            model::log::warn(
+                                "gamja-edge",
+                                "upstream mTLS cert reload failed; keeping last valid pair",
+                                &[model::log::Field::display("error", &err)],
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct ListenerReadinessService {
+    probe_addr: SocketAddr,
+    metrics: Arc<EdgeMetrics>,
+}
+
+#[async_trait]
+impl BackgroundService for ListenerReadinessService {
+    async fn start(&self, mut shutdown: ShutdownWatch) {
+        loop {
+            if *shutdown.borrow() {
+                self.metrics.set_ready(false);
+                return;
+            }
+            if tokio::net::TcpStream::connect(self.probe_addr)
+                .await
+                .is_ok()
+            {
+                if !*shutdown.borrow() {
+                    self.metrics.set_ready(true);
+                }
+                break;
+            }
+            tokio::select! {
+                _ = shutdown.changed() => {
+                    self.metrics.set_ready(false);
+                    return;
+                }
+                () = tokio::time::sleep(Duration::from_millis(15)) => {}
+            }
+        }
+        let _ = shutdown.changed().await;
+        self.metrics.set_ready(false);
+    }
+}
+
+/// Custom signal watch that maps BOTH `SIGTERM` and `SIGINT` (plus an optional test trigger)
+/// to `ShutdownSignal::GracefulTerminate` and immediately clears `/readyz` before drain begins.
+struct GracefulShutdownWatch {
+    metrics: Arc<EdgeMetrics>,
+    trigger: Option<Arc<Notify>>,
+}
+
+#[async_trait]
+impl ShutdownSignalWatch for GracefulShutdownWatch {
+    async fn recv(&self) -> ShutdownSignal {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            let mut sigterm = signal(SignalKind::terminate()).ok();
+            let mut sigint = signal(SignalKind::interrupt()).ok();
+            let wait_sigterm = async {
+                match sigterm.as_mut() {
+                    Some(s) => {
+                        let _ = s.recv().await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            let wait_sigint = async {
+                match sigint.as_mut() {
+                    Some(s) => {
+                        let _ = s.recv().await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            if let Some(ref notify) = self.trigger {
+                tokio::select! {
+                    () = wait_sigterm => {}
+                    () = wait_sigint => {}
+                    () = notify.notified() => {}
+                }
+            } else {
+                tokio::select! {
+                    () = wait_sigterm => {}
+                    () = wait_sigint => {}
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            if let Some(ref notify) = self.trigger {
+                notify.notified().await;
+            } else {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+        self.metrics.set_ready(false);
+        ShutdownSignal::GracefulTerminate
+    }
+}
+
+fn probe_connect_addr(bind: SocketAddr) -> SocketAddr {
+    match bind.ip() {
+        IpAddr::V4(v4) if v4.is_unspecified() => {
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), bind.port())
+        }
+        IpAddr::V6(v6) if v6.is_unspecified() => {
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), bind.port())
+        }
+        _ => bind,
+    }
+}
+
 /// Build a bootstrapped Pingora [`Server`] wired with [`EdgeProxy`] and the configured
 /// downstream listener (TLS or plaintext h2c/http1.1).
 pub fn build_proxy_server(
@@ -216,12 +366,17 @@ pub fn build_proxy_server(
     let mut server = Server::new_with_opt_and_conf(None, server_conf);
     server.bootstrap();
 
-    let proxy = EdgeProxy::new(cfg, cert_store, metrics);
+    let proxy = EdgeProxy::new(cfg, cert_store.clone(), Arc::clone(&metrics));
     let mut service = http_proxy_service(&server.configuration, proxy);
     let bind_str = cfg.bind.to_string();
 
     match &cfg.downstream_tls {
         DownstreamTlsMode::Plaintext => {
+            if let Some(app) = service.app_logic_mut() {
+                let mut opts = HttpServerOptions::default();
+                opts.h2c = true;
+                app.server_options = Some(opts);
+            }
             service.add_tcp(&bind_str);
         }
         DownstreamTlsMode::Tls {
@@ -250,12 +405,42 @@ pub fn build_proxy_server(
     }
 
     server.add_service(service);
+    server.add_service(background_service(
+        "listener-readiness",
+        ListenerReadinessService {
+            probe_addr: probe_connect_addr(cfg.bind),
+            metrics: Arc::clone(&metrics),
+        },
+    ));
+
+    if let (Some(store), Some(cert_path), Some(key_path)) = (
+        cert_store,
+        cfg.upstream_cert_path.clone(),
+        cfg.upstream_key_path.clone(),
+    ) {
+        server.add_service(background_service(
+            "upstream-cert-reload",
+            CertReloadService {
+                store,
+                cert_path,
+                key_path,
+                interval: Duration::from_millis(cfg.upstream_cert_reload_ms),
+                metrics,
+            },
+        ));
+    }
+
     Ok(server)
 }
 
 /// Start the `gamja-edge` Pingora server (and optional `:9090` probe server) and block until
 /// graceful shutdown on SIGTERM/SIGINT.
 pub fn serve(cfg: EdgeConfig) -> Result<()> {
+    serve_with_shutdown(cfg, None)
+}
+
+/// Same as [`serve`], with an optional programmatic shutdown trigger for lifecycle testing.
+pub fn serve_with_shutdown(cfg: EdgeConfig, shutdown_trigger: Option<Arc<Notify>>) -> Result<()> {
     cfg.validate()?;
     install_rustls_ring_provider();
 
@@ -279,8 +464,15 @@ pub fn serve(cfg: EdgeConfig) -> Result<()> {
         None
     };
 
+    // Fail startup cleanly if the downstream listener address cannot be bound.
+    let prebind = StdTcpListener::bind(cfg.bind).map_err(|e| {
+        Error::backend_message(format!("failed to bind edge listener {}: {e}", cfg.bind))
+    })?;
+    drop(prebind);
+
     let cert_gen = cert_store.as_ref().map_or(0, |s| s.generation());
-    let metrics = EdgeMetrics::new(true, cert_gen);
+    // Start not-ready; `ListenerReadinessService` publishes ready after Pingora binds.
+    let metrics = EdgeMetrics::new(false, cert_gen);
 
     let probe_rt = if let Some(metrics_bind) = cfg.metrics_bind {
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -304,7 +496,15 @@ pub fn serve(cfg: EdgeConfig) -> Result<()> {
         None
     };
 
-    let server = build_proxy_server(&cfg, cert_store, Arc::clone(&metrics))?;
+    let server = match build_proxy_server(&cfg, cert_store, Arc::clone(&metrics)) {
+        Ok(s) => s,
+        Err(err) => {
+            if let Some((rt, handle)) = probe_rt {
+                rt.block_on(handle.shutdown());
+            }
+            return Err(err);
+        }
+    };
     model::log::info(
         "gamja-edge",
         "proxy listening",
@@ -315,7 +515,12 @@ pub fn serve(cfg: EdgeConfig) -> Result<()> {
         ],
     );
 
-    server.run(RunArgs::default());
+    server.run(RunArgs {
+        shutdown_signal: Box::new(GracefulShutdownWatch {
+            metrics: Arc::clone(&metrics),
+            trigger: shutdown_trigger,
+        }),
+    });
 
     metrics.set_ready(false);
     if let Some((rt, handle)) = probe_rt {

@@ -1,0 +1,326 @@
+use std::borrow::Cow;
+
+use super::{RequestMeta, RouteTarget, RouterConfig, UpstreamService};
+
+pub(super) fn route_data_by_host(
+    cfg: &RouterConfig,
+    host: Option<&str>,
+    req: &RequestMeta<'_>,
+) -> Option<RouteTarget> {
+    let h = host?;
+    if host_matches(Some(h), cfg.console_host.as_deref()) {
+        if req.path == "/" && is_unsigned(req) {
+            return Some(RouteTarget::Redirect {
+                status: 302,
+                location: "/console/",
+            });
+        }
+        return Some(RouteTarget::Proxy(UpstreamService::ConsoleUser));
+    }
+    if let Some(s3_host) = cfg.s3_host.as_deref().map(strip_host_port)
+        && (h.eq_ignore_ascii_case(s3_host) || is_subdomain_of(h, s3_host))
+    {
+        return Some(RouteTarget::Proxy(UpstreamService::GwS3));
+    }
+    if host_matches(Some(h), cfg.registry_host.as_deref()) {
+        return Some(RouteTarget::Proxy(UpstreamService::GwRegistry));
+    }
+    if host_matches(Some(h), cfg.webdav_host.as_deref()) {
+        return Some(RouteTarget::Proxy(UpstreamService::GwWebdav));
+    }
+    if host_matches(Some(h), cfg.table_host.as_deref()) {
+        return Some(RouteTarget::Proxy(UpstreamService::GwTable));
+    }
+    if host_matches(Some(h), cfg.sqs_host.as_deref()) {
+        return Some(RouteTarget::Proxy(UpstreamService::GwSqs));
+    }
+    if host_matches(Some(h), cfg.function_host.as_deref()) {
+        return Some(RouteTarget::Proxy(UpstreamService::GwFunction));
+    }
+    if host_matches(Some(h), cfg.rdb_data_host.as_deref()) {
+        return Some(RouteTarget::Proxy(UpstreamService::GwRdb));
+    }
+    if host_matches(Some(h), cfg.id_vault_host.as_deref()) {
+        return Some(RouteTarget::Proxy(UpstreamService::IdVault));
+    }
+    None
+}
+
+pub(super) fn route_amz_target(target: &str) -> Option<UpstreamService> {
+    let t = target.trim();
+    if t.starts_with("AmazonEC2ContainerRegistry_V20150921.") {
+        Some(UpstreamService::GwRegistry)
+    } else if t.starts_with("AmazonSQS.") {
+        Some(UpstreamService::GwSqs)
+    } else if t.starts_with("TrentService.") || t.starts_with("secretsmanager.") {
+        Some(UpstreamService::IdVault)
+    } else if t.starts_with("DynamoDB_") || t.starts_with("GamjaVector_") {
+        Some(UpstreamService::GwTable)
+    } else {
+        None
+    }
+}
+
+pub(super) fn is_id_vault_control_path(path: &str) -> bool {
+    path_is_or_under(path, "/v1/sys")
+        || path == "/v1/idp/jwks/rotate"
+        || path_is_or_under(path, "/v1/idp/tenants")
+        || path_is_or_under(path, "/v1/idp/users")
+        || path.starts_with("/v1/idp/groups")
+        || path_is_or_under(path, "/v1/idp/clients")
+        || path.starts_with("/v1/idp/settings/email")
+        || path == "/v1/idp/simulate-token"
+}
+
+pub(super) fn is_id_vault_data_path(method: &str, path: &str) -> bool {
+    (method.eq_ignore_ascii_case("POST") && path == "/sts")
+        || path.starts_with("/.well-known/")
+        || path.starts_with("/oauth/")
+        || path.starts_with("/v1/secret/data/")
+        || path == "/v1/auth/kubernetes/login"
+        || path == "/v1/auth/jwt/login"
+        || path.starts_with("/v1/pki/issue/")
+        || path.starts_with("/v1/ssh/sign/")
+        || path.starts_with("/v1/idp/email/")
+}
+
+pub(super) fn is_rdb_data_path(method: &str, path: &str) -> bool {
+    method.eq_ignore_ascii_case("POST")
+        && matches!(
+            path,
+            "/Execute"
+                | "/BatchExecute"
+                | "/BeginTransaction"
+                | "/CommitTransaction"
+                | "/RollbackTransaction"
+        )
+}
+
+pub(super) fn is_admin_console_path(path: &str) -> bool {
+    if path == "/console" || path == "/console/" {
+        return true;
+    }
+    if let Some(rest) = path.strip_prefix("/console/api/") {
+        return rest == "snapshot"
+            || rest == "cluster/snapshot"
+            || rest == "placement/preview"
+            || rest == "operations"
+            || rest.starts_with("admin/")
+            || rest == "admin"
+            || rest.starts_with("ops/")
+            || rest == "ops"
+            || rest.starts_with("autopilot/")
+            || rest == "autopilot"
+            || rest.starts_with("events/")
+            || rest == "events"
+            || rest.starts_with("hooks")
+            || rest.starts_with("tables/");
+    }
+    if path.starts_with("/console/") {
+        return true;
+    }
+    path_is_or_under(path, "/auth/v1/authz")
+        || path_is_or_under(path, "/auth/scim")
+        || path == "/auth/admin/disable"
+        || is_shared_auth_session_path(path)
+}
+
+pub(super) fn is_user_console_path(path: &str) -> bool {
+    if path == "/console" || path == "/console/" {
+        return true;
+    }
+    if path.starts_with("/console/api/") {
+        return path_is_or_under(path, "/console/api/user");
+    }
+    if path.starts_with("/console/") {
+        return true;
+    }
+    is_shared_auth_session_path(path)
+        || path.starts_with("/auth/v1/static-keys")
+        || path == "/auth/dav/credentials"
+        || path == "/auth/revoke"
+        || path == "/auth/v1/authz/capabilities"
+}
+
+fn is_shared_auth_session_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/auth/status" | "/auth/session" | "/auth/local/login" | "/auth/logout"
+    ) || path.starts_with("/auth/oidc/")
+        || path.starts_with("/auth/saml/")
+}
+
+pub(super) fn is_control_only_path(path: &str) -> bool {
+    if is_id_vault_control_path(path)
+        || path_is_or_under(path, "/v1/kvstore")
+        || path_is_or_under(path, "/v1/rdb")
+        || path_is_or_under(path, "/auth/scim")
+        || path == "/auth/admin/disable"
+    {
+        return true;
+    }
+    if path_is_or_under(path, "/auth/v1/authz") && path != "/auth/v1/authz/capabilities" {
+        return true;
+    }
+    if let Some(rest) = path.strip_prefix("/console/api/") {
+        return rest == "snapshot"
+            || rest.starts_with("snapshot/")
+            || rest == "cluster"
+            || rest.starts_with("cluster/")
+            || rest == "admin"
+            || rest.starts_with("admin/")
+            || rest == "ops"
+            || rest.starts_with("ops/")
+            || rest == "autopilot"
+            || rest.starts_with("autopilot/")
+            || rest == "events"
+            || rest.starts_with("events/")
+            || rest.starts_with("hooks")
+            || rest.starts_with("tables/")
+            || rest == "placement/preview"
+            || rest == "operations";
+    }
+    false
+}
+
+pub(super) fn is_data_only_path(method: &str, path: &str) -> bool {
+    is_id_vault_data_path(method, path)
+        || path == "/sts"
+        || path_is_or_under(path, "/v2")
+        || path_is_or_under(path, "/dav")
+        || is_rdb_data_path(method, path)
+        || path_is_or_under(path, "/console/api/user")
+        || path.starts_with("/auth/v1/static-keys")
+        || path == "/auth/dav/credentials"
+        || path == "/auth/revoke"
+        || path == "/auth/v1/authz/capabilities"
+}
+
+pub(super) fn is_data_only_host(cfg: &RouterConfig, host: Option<&str>) -> bool {
+    let Some(h) = host else { return false };
+    if let Some(s3_host) = cfg.s3_host.as_deref().map(strip_host_port)
+        && (h.eq_ignore_ascii_case(s3_host) || is_subdomain_of(h, s3_host))
+    {
+        return true;
+    }
+    host_matches(Some(h), cfg.console_host.as_deref())
+        || host_matches(Some(h), cfg.registry_host.as_deref())
+        || host_matches(Some(h), cfg.webdav_host.as_deref())
+        || host_matches(Some(h), cfg.table_host.as_deref())
+        || host_matches(Some(h), cfg.sqs_host.as_deref())
+        || host_matches(Some(h), cfg.function_host.as_deref())
+        || host_matches(Some(h), cfg.rdb_data_host.as_deref())
+        || host_matches(Some(h), cfg.id_vault_host.as_deref())
+}
+
+pub(super) fn is_console_static_asset(path: &str) -> bool {
+    path.starts_with("/assets/") || path == "/favicon.ico" || path == "/favicon.svg"
+}
+
+pub(super) fn is_unsigned(req: &RequestMeta<'_>) -> bool {
+    req.authorization.is_none() && extract_presign_service(req.query).is_none()
+}
+
+/// Extract AWS SigV4 service scope from either `Authorization: AWS4-HMAC-SHA256 ...`
+/// or presigned query parameters (`X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=...`).
+///
+/// Presign query keys and values are URL-decoded via `model::encoding::parse_urlencoded_pairs`
+/// to stay consistent with `auth::sigv4::presign`.
+pub fn extract_sigv4_service<'a>(
+    authorization: Option<&'a str>,
+    query: Option<&'a str>,
+) -> Option<Cow<'a, str>> {
+    if let Some(auth) = authorization
+        && let Some(svc) = extract_auth_header_sigv4_service(auth)
+    {
+        return Some(Cow::Borrowed(svc));
+    }
+    extract_presign_service(query).map(Cow::Owned)
+}
+
+fn extract_auth_header_sigv4_service(auth: &str) -> Option<&str> {
+    let trimmed = auth.trim();
+    if !trimmed.starts_with("AWS4-HMAC-SHA256") {
+        return None;
+    }
+    let cred_idx = trimmed.find("Credential=")?;
+    let rest = &trimmed[cred_idx + "Credential=".len()..];
+    let cred = rest.split([',', ' ']).next()?;
+    parse_credential_service(cred)
+}
+
+fn extract_presign_service(query: Option<&str>) -> Option<String> {
+    let q = query?;
+    let mut has_algo = false;
+    let mut cred_val: Option<String> = None;
+    for (k, v) in model::encoding::parse_urlencoded_pairs(q.as_bytes()) {
+        if k == "X-Amz-Algorithm" && v == "AWS4-HMAC-SHA256" {
+            has_algo = true;
+        } else if k == "X-Amz-Credential" {
+            cred_val = Some(v);
+        }
+    }
+    if !has_algo {
+        return None;
+    }
+    let cred = cred_val?;
+    parse_credential_service(&cred).map(str::to_string)
+}
+
+/// Parse decoded `<access_key>/<date>/<region>/<service>/aws4_request`.
+fn parse_credential_service(cred: &str) -> Option<&str> {
+    let mut parts = cred.split('/');
+    let ak = parts.next()?;
+    let _date = parts.next()?;
+    let _region = parts.next()?;
+    let svc = parts.next()?;
+    let terminator = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    if !ak.is_empty() && !svc.is_empty() && terminator == "aws4_request" {
+        Some(svc)
+    } else {
+        None
+    }
+}
+
+pub(super) fn query_has_cache_cluster_action(query: Option<&str>) -> bool {
+    let Some(q) = query else { return false };
+    q.split('&').any(|pair| {
+        pair.split_once('=')
+            .is_some_and(|(k, v)| k == "Action" && v.contains("CacheCluster"))
+    })
+}
+
+pub(super) fn path_is_or_under(path: &str, prefix: &str) -> bool {
+    path == prefix
+        || path
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+pub fn strip_host_port(host: &str) -> &str {
+    let h = host.trim();
+    if let Some(bracketed) = h.strip_prefix('[')
+        && let Some(end) = bracketed.find(']')
+    {
+        return &h[..=end + 1];
+    }
+    h.split(':').next().unwrap_or(h)
+}
+
+pub(super) fn host_matches(req_host: Option<&str>, configured: Option<&str>) -> bool {
+    match (req_host, configured) {
+        (Some(a), Some(b)) if !b.is_empty() => a.eq_ignore_ascii_case(strip_host_port(b)),
+        _ => false,
+    }
+}
+
+fn is_subdomain_of(host: &str, suffix: &str) -> bool {
+    if host.len() <= suffix.len() + 1 {
+        return false;
+    }
+    let split = host.len() - suffix.len();
+    host.as_bytes()[split - 1] == b'.' && host[split..].eq_ignore_ascii_case(suffix)
+}
