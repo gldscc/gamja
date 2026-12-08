@@ -17,7 +17,7 @@ use crate::{
         split_reconcile::{
             ScopedSlabPin, SplitReconcileWindow, apply_split_seal_transition,
             bind_split_import_fence, can_forward_slab_row_zero_copy, check_split_import_fence,
-            check_split_purge_fence,
+            check_split_purge_fence, collect_split_purge_batch,
         },
         store_io::scan_snapshot_range,
     },
@@ -423,7 +423,6 @@ impl TableEngine {
         };
         self.bridge.before_write(&ctx)?;
 
-        let row_pfx = keys::row_prefix(table_id)?;
         let max_batch_rows = (self.store.limits().write_limit().operations / 12).clamp(1, 64);
         let snap = self.store.snapshot()?;
         let split_key = keys::meta_key(table_id, b"split_state")?;
@@ -437,33 +436,17 @@ impl TableEngine {
                 complete: true,
             });
         }
-        let mut batch_keys: Vec<(Vec<u8>, TableKey)> = Vec::with_capacity(max_batch_rows);
-        let mut last_scanned: Option<Vec<u8>> = None;
-        let mut hit_batch_cap = false;
-        scan_snapshot_range(
+        let batch = collect_split_purge_batch(
             &snap,
-            &row_pfx,
-            keys::prefix_end(&row_pfx).as_deref(),
+            table_id,
+            &req.keep_start_pk,
+            req.keep_end_pk.as_deref(),
             req.after_row_key.as_deref(),
-            true,
-            |k, _v| {
-                last_scanned = Some(k.to_vec());
-                let pk_ord = crate::engine::codec::parse_pk_ord_from_row_key(table_id, k)?;
-                let in_keep = pk_ord >= req.keep_start_pk.as_slice()
-                    && req.keep_end_pk.as_deref().is_none_or(|end| pk_ord < end);
-                if !in_keep {
-                    batch_keys.push((k.to_vec(), keys::decode_row_key(table_id, k)?));
-                    if batch_keys.len() >= max_batch_rows {
-                        hit_batch_cap = true;
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
-            },
+            max_batch_rows,
         )?;
         drop(snap);
 
-        if batch_keys.is_empty() {
+        if batch.keys.is_empty() {
             return Ok(SplitPurgePage {
                 purged: 0,
                 next_cursor: None,
@@ -477,12 +460,12 @@ impl TableEngine {
         let (purged_in_tx, processed) = self.execute_write_tx(table_id, &ctx, |tx| {
             let fence = load_split_state_tx(tx, table_id)?;
             if !check_split_purge_fence(&fence, req)? {
-                return Ok((0u64, batch_keys.len()));
+                return Ok((0u64, batch.keys.len()));
             }
             let schema = self.get_table_schema_for_write(tx, table_id)?;
             let mut count = 0u64;
             let mut processed = 0usize;
-            for (_, key) in &batch_keys {
+            for (_, key) in &batch.keys {
                 processed += 1;
                 let Some((old_item, old_bytes)) =
                     crate::engine::projection::load_row_tx(tx, table_id, key)?
@@ -514,16 +497,16 @@ impl TableEngine {
             self.bridge.after_commit(&ctx, self.store.generation()?)?;
         }
 
-        if processed < batch_keys.len() {
+        if processed < batch.keys.len() {
             Ok(SplitPurgePage {
                 purged: purged_in_tx,
-                next_cursor: Some(batch_keys[processed - 1].0.clone()),
+                next_cursor: Some(batch.keys[processed - 1].0.clone()),
                 complete: false,
             })
-        } else if hit_batch_cap {
+        } else if batch.hit_batch_cap {
             Ok(SplitPurgePage {
                 purged: purged_in_tx,
-                next_cursor: last_scanned,
+                next_cursor: batch.last_scanned,
                 complete: false,
             })
         } else {

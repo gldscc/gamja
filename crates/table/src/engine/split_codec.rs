@@ -11,11 +11,13 @@ pub(super) const SPLIT_SNAP_MAGIC: &[u8; 6] = &model::binary::Magic::TableSplitS
 pub(super) const MAX_SPLIT_SNAPSHOT_BYTES: usize = MAX_WIRE_FRAME_BYTES;
 pub(super) const ROW_MODE_PINNED_SLAB_FLAG: u8 = 0x80;
 
+pub(super) type RowKeyRange = (Vec<u8>, Option<Vec<u8>>);
+
 pub(super) fn row_pk_bounds(
     table_id: TableId,
     start_pk: &[u8],
     end_pk: Option<&[u8]>,
-) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+) -> Result<RowKeyRange> {
     let prefix = keys::row_prefix(table_id)?;
     let mut start = prefix.clone();
     start.extend_from_slice(start_pk);
@@ -28,6 +30,28 @@ pub(super) fn row_pk_bounds(
         None => keys::prefix_end(&prefix),
     };
     Ok((start, end))
+}
+
+/// Returns the disjoint ordered KV subranges `[start_inclusive, end_exclusive)` of `table_id`'s
+/// row keyspace that fall strictly outside `[keep_start_pk, keep_end_pk)`.
+pub(super) fn split_purge_ranges(
+    table_id: TableId,
+    keep_start_pk: &[u8],
+    keep_end_pk: Option<&[u8]>,
+) -> Result<Vec<RowKeyRange>> {
+    if let Some(end) = keep_end_pk
+        && keep_start_pk >= end
+    {
+        return Ok(vec![row_pk_bounds(table_id, &[], None)?]);
+    }
+    let mut ranges = Vec::with_capacity(2);
+    if !keep_start_pk.is_empty() {
+        ranges.push(row_pk_bounds(table_id, &[], Some(keep_start_pk))?);
+    }
+    if let Some(end) = keep_end_pk {
+        ranges.push(row_pk_bounds(table_id, end, None)?);
+    }
+    Ok(ranges)
 }
 
 pub(super) enum SplitSnapshotRow {

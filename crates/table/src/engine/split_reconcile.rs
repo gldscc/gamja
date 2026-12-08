@@ -6,8 +6,8 @@ use crate::{
         cdc_gate::CdcEmission,
         codec::{ROW_TAG_SLAB, ROW_TAG_SLAB_MULTI, SplitFenceState, decode_slab_row_ptrs},
         projection::{ItemTransition, apply_item_transition, load_split_state_tx},
-        split_codec::row_pk_bounds,
-        store_io::scan_snapshot_range,
+        split_codec::{row_pk_bounds, split_purge_ranges},
+        store_io::{SnapshotRangeScan, scan_snapshot_range, scan_snapshot_range_limited},
     },
     keys,
 };
@@ -353,4 +353,89 @@ pub(super) fn can_forward_slab_row_zero_copy(slab: &dyn SlabPort, raw: &[u8]) ->
                     .locate(p.slab_id)
                     .is_some_and(|loc| loc.shards.len() > 1)
         }))
+}
+
+pub(crate) struct SplitPurgeBatch {
+    pub(crate) keys: Vec<(Vec<u8>, TableKey)>,
+    pub(crate) last_scanned: Option<Vec<u8>>,
+    pub(crate) hit_batch_cap: bool,
+    #[cfg(test)]
+    pub(crate) visited_rows: usize,
+    #[cfg(test)]
+    pub(crate) fetched_entries: usize,
+}
+
+/// Collects up to `max_batch_rows` out-of-range row keys outside `[keep_start_pk, keep_end_pk)`
+/// strictly after `after_row_key` by scanning only the disjoint out-of-range subranges.
+pub(crate) fn collect_split_purge_batch(
+    snap: &volume::Snapshot,
+    table_id: TableId,
+    keep_start_pk: &[u8],
+    keep_end_pk: Option<&[u8]>,
+    after_row_key: Option<&[u8]>,
+    max_batch_rows: usize,
+) -> Result<SplitPurgeBatch> {
+    let row_pfx = keys::row_prefix(table_id)?;
+    let mut keys = Vec::with_capacity(max_batch_rows);
+    let mut last_scanned: Option<Vec<u8>> = None;
+    let mut hit_batch_cap = false;
+    #[cfg(test)]
+    let mut visited_rows = 0usize;
+    #[cfg(test)]
+    let mut fetched_entries = 0usize;
+
+    for (seg_start, seg_end) in split_purge_ranges(table_id, keep_start_pk, keep_end_pk)? {
+        if hit_batch_cap {
+            break;
+        }
+        let remaining = max_batch_rows.saturating_sub(keys.len());
+        if remaining == 0 {
+            hit_batch_cap = true;
+            break;
+        }
+        let fetched = scan_snapshot_range_limited(
+            snap,
+            SnapshotRangeScan {
+                prefix: Some(&row_pfx),
+                start_inclusive: &seg_start,
+                end_exclusive: seg_end.as_deref(),
+                after_exclusive: after_row_key,
+                forward: true,
+                page_limit: remaining,
+            },
+            |k, _v| {
+                #[cfg(test)]
+                {
+                    visited_rows += 1;
+                }
+                last_scanned = Some(k.to_vec());
+                let pk_ord = crate::engine::codec::parse_pk_ord_from_row_key(table_id, k)?;
+                let in_keep = pk_ord >= keep_start_pk && keep_end_pk.is_none_or(|end| pk_ord < end);
+                if !in_keep {
+                    keys.push((k.to_vec(), keys::decode_row_key(table_id, k)?));
+                    if keys.len() >= max_batch_rows {
+                        hit_batch_cap = true;
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            },
+        )?;
+        #[cfg(test)]
+        {
+            fetched_entries += fetched;
+        }
+        #[cfg(not(test))]
+        let _ = fetched;
+    }
+
+    Ok(SplitPurgeBatch {
+        keys,
+        last_scanned,
+        hit_batch_cap,
+        #[cfg(test)]
+        visited_rows,
+        #[cfg(test)]
+        fetched_entries,
+    })
 }
