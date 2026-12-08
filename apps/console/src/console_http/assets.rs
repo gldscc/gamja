@@ -23,13 +23,25 @@ pub(super) fn console_static_response(
         );
         return Ok(Some(response));
     }
+    if method == Method::GET && path == "/console/user" {
+        let mut response = text(303, "");
+        response.headers_mut().insert(
+            http::header::LOCATION,
+            http::HeaderValue::from_static("/console/user/"),
+        );
+        return Ok(Some(response));
+    }
+    let is_console_shell_or_asset = path == "/console/"
+        || path.starts_with("/console/assets/")
+        || path == "/console/user/"
+        || path.starts_with("/console/user/assets/");
     let page_not_found = path.starts_with("/console/")
-        && path != "/console/"
+        && !is_console_shell_or_asset
         && path != "/console/assets"
+        && path != "/console/user/assets"
         && path != "/console/api"
-        && !path.starts_with("/console/assets/")
         && !path.starts_with("/console/api/");
-    if path != "/console/" && !path.starts_with("/console/assets/") && !page_not_found {
+    if !is_console_shell_or_asset && !page_not_found {
         return Ok(None);
     }
     if method != Method::GET && method != Method::HEAD {

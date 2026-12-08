@@ -81,9 +81,9 @@ jobs:
         run: npm --prefix crates/dashboard/web run typecheck
 
       - id: build-web
-        name: Build dashboard web dist
+        name: Build & verify dashboard web dist (user + admin)
         if: ${{ !cancelled() && steps.install-web-deps.outcome == 'success' }}
-        run: npm --prefix crates/dashboard/web run build
+        run: npm --prefix crates/dashboard/web run build:verify
 
       - name: Run dashboard web Vitest suite
         if: ${{ !cancelled() && steps.install-web-deps.outcome == 'success' }}
@@ -102,7 +102,9 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: dashboard-ui-dist
-          path: crates/dashboard/ui/dist
+          path: |
+            crates/dashboard/ui/dist-user
+            crates/dashboard/ui/dist-admin
           if-no-files-found: error
           retention-days: 1
 
@@ -124,7 +126,7 @@ jobs:
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: dashboard-ui-dist
-          path: crates/dashboard/ui/dist
+          path: crates/dashboard/ui
 
       - name: Install lld linker
         run: |
@@ -196,7 +198,7 @@ jobs:
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: dashboard-ui-dist
-          path: crates/dashboard/ui/dist
+          path: crates/dashboard/ui
 
       - name: Install system tools and Function sandbox (lld, ruby, Bubblewrap)
         run: |

@@ -8,9 +8,6 @@ const apiMocks = vi.hoisted(() => ({
   getShares: vi.fn(),
   getRegistry: vi.fn(),
   getUserVolumes: vi.fn(),
-  getClusterSnapshot: vi.fn(),
-  getOpsTelemetry: vi.fn(),
-  getAutopilotStatus: vi.fn(),
 }));
 
 vi.mock('@/lib/api', async (importOriginal) => {
@@ -22,13 +19,10 @@ vi.mock('@/lib/api', async (importOriginal) => {
     getShares: apiMocks.getShares,
     getRegistry: apiMocks.getRegistry,
     getUserVolumes: apiMocks.getUserVolumes,
-    getClusterSnapshot: apiMocks.getClusterSnapshot,
-    getOpsTelemetry: apiMocks.getOpsTelemetry,
-    getAutopilotStatus: apiMocks.getAutopilotStatus,
   };
 });
 
-import { reportPreloadError, useConsolePolling } from '@/hooks/useConsolePolling';
+import { reportPreloadError, useUserInventory } from '@/hooks/useUserInventory';
 
 const TEST_SESSION: Session = {
   principal: 'alice',
@@ -47,7 +41,7 @@ function makeAbortError(): Error {
   return err;
 }
 
-describe('useConsolePolling Quick Open preload error observability', () => {
+describe('useUserInventory Quick Open preload error observability', () => {
   afterEach(() => {
     vi.restoreAllMocks();
     vi.clearAllMocks();
@@ -66,11 +60,9 @@ describe('useConsolePolling Quick Open preload error observability', () => {
     });
 
     const { result } = renderHook(() =>
-      useConsolePolling({
+      useUserInventory({
         phase: 'ready',
         session: TEST_SESSION,
-        workspace: 'user',
-        onSessionExpired: vi.fn(),
       }),
     );
 
@@ -105,11 +97,9 @@ describe('useConsolePolling Quick Open preload error observability', () => {
     apiMocks.getUserVolumes.mockImplementation(defer);
 
     const { unmount } = renderHook(() =>
-      useConsolePolling({
+      useUserInventory({
         phase: 'ready',
         session: TEST_SESSION,
-        workspace: 'user',
-        onSessionExpired: vi.fn(),
       }),
     );
 

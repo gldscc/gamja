@@ -4,6 +4,8 @@ apps/website/
 **/target
 **/node_modules
 crates/dashboard/ui/dist/
+crates/dashboard/ui/dist-user/
+crates/dashboard/ui/dist-admin/
 **/__pycache__
 **/.DS_Store
 **/.env
