@@ -12,6 +12,12 @@ use std::collections::BTreeMap;
 /// Maximum byte length of a DynamoDB-style expression string (`4 KiB`).
 pub const MAX_EXPR_BYTES: usize = 4096;
 
+/// Maximum recursive nesting depth for condition, filter, and key-condition expressions.
+///
+/// Top-level expression evaluation counts as depth `1`, so at most `MAX_EXPR_DEPTH - 1`
+/// nested parenthesized layers are accepted by both the routing extractor and the engine parser.
+pub const MAX_EXPR_DEPTH: usize = 64;
+
 /// Maximum `#name` placeholder entries in a single expression attribute-name map.
 pub const MAX_EXPR_ATTR_NAMES: usize = 256;
 

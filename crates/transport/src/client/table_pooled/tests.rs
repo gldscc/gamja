@@ -928,6 +928,42 @@ fn pooled_table_client_routes_all_ops_across_split_partitions() -> Result<()> {
         (1, 2)
     );
 
+    // Parenthesized base-table PK equality across the 16->17 boundary and up to MAX_EXPR_DEPTH - 1
+    // must still route directly to later shard Agent B without fanning out to Agent A.
+    let mut expected_b_queries = 2usize;
+    for parens in [16, 17, contracts::table::MAX_EXPR_DEPTH - 1] {
+        let nested_expr = format!("{}#pk = :pk{}", "(".repeat(parens), ")".repeat(parens));
+        let q_nested = cli.query(&QueryReq {
+            table_id: tid,
+            index_name: None,
+            key_condition: KeyCondition {
+                expression: nested_expr,
+                expr_attr_names: BTreeMap::from([("#pk".into(), "pk".into())]),
+                expr_attr_values: BTreeMap::from([(
+                    ":pk".into(),
+                    AttributeValue::S("zeta".into()),
+                )]),
+            },
+            filter: None,
+            projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
+            consistent_read: false,
+            scan_index_forward: true,
+            limit: 10,
+            exclusive_start_key: None,
+        })?;
+        expected_b_queries += 1;
+        assert_eq!(item_pks(&q_nested.items), vec!["zeta"]);
+        assert_eq!(
+            (
+                agent_a.queries.load(Ordering::Relaxed),
+                agent_b.queries.load(Ordering::Relaxed),
+            ),
+            (1, expected_b_queries),
+            "paren depth {parens} must route single-shard to Agent B without hitting Agent A"
+        );
+    }
+
     // 4. batch_get groups keys by partition and merges items + unprocessed_keys.
     let bg = cli.batch_get(&BatchGetReq {
         tables: vec![BatchGetTableKeys {

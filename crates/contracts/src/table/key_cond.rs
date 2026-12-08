@@ -6,9 +6,7 @@
 //! whose text contains the partition-key name (e.g. `#tenant -> id`) never collide with the
 //! real partition key.
 
-use super::expr::MAX_EXPR_BYTES;
-
-const MAX_KEY_COND_PAREN_DEPTH: usize = 16;
+use super::expr::{MAX_EXPR_BYTES, MAX_EXPR_DEPTH};
 
 /// Extract the expression attribute value token (e.g. `:pk`) bound by an equality predicate
 /// to `pk_name` in a DynamoDB `KeyConditionExpression`.
@@ -35,7 +33,7 @@ where
         pk_name,
     };
     let mut clauses = Vec::with_capacity(2);
-    parser.parse_expr(&mut clauses, 0)?;
+    parser.parse_expr(&mut clauses, 1)?;
     if parser.pos != parser.tokens.len() || clauses.len() > 2 {
         return None;
     }
@@ -215,7 +213,7 @@ where
     }
 
     fn parse_expr(&mut self, out: &mut Vec<KeyClause<'a>>, depth: usize) -> Option<()> {
-        if depth > MAX_KEY_COND_PAREN_DEPTH {
+        if depth > MAX_EXPR_DEPTH {
             return None;
         }
         self.parse_clause(out, depth)?;
@@ -477,6 +475,48 @@ mod tests {
         assert_eq!(
             top_level_alias_req.extract_base_partition_key_bytes(&schema),
             Some(expected_tenant)
+        );
+    }
+
+    #[test]
+    fn extract_partition_key_bytes_matches_engine_expr_depth_limit() {
+        let schema = tenant_schema();
+        let expected_tenant = KeyScalar::String("tenant-z".into())
+            .encode_order_key()
+            .unwrap();
+        let wrap = |parens: usize| format!("{}#pk = :pk{}", "(".repeat(parens), ")".repeat(parens));
+        let make_req = |expression: String| QueryReq {
+            table_id: TableId(1),
+            index_name: None,
+            key_condition: KeyCondition {
+                expression,
+                expr_attr_names: BTreeMap::from([("#pk".into(), "tenant".into())]),
+                expr_attr_values: BTreeMap::from([(
+                    ":pk".into(),
+                    AttributeValue::S("tenant-z".into()),
+                )]),
+            },
+            filter: None,
+            projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
+            consistent_read: false,
+            scan_index_forward: true,
+            limit: 10,
+            exclusive_start_key: None,
+        };
+
+        // 16, 17, and MAX_EXPR_DEPTH - 1 (63) nested paren layers must all extract cleanly.
+        for parens in [16, 17, super::MAX_EXPR_DEPTH - 1] {
+            assert_eq!(
+                make_req(wrap(parens)).extract_base_partition_key_bytes(&schema),
+                Some(expected_tenant.clone()),
+                "expected extraction at paren depth {parens}"
+            );
+        }
+        // MAX_EXPR_DEPTH (64) nested paren layers exceed engine depth limit (top-level = 1).
+        assert_eq!(
+            make_req(wrap(super::MAX_EXPR_DEPTH)).extract_base_partition_key_bytes(&schema),
+            None
         );
     }
 }

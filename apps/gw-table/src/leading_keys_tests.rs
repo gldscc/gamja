@@ -791,4 +791,46 @@ fn query_alias_collision_routes_and_authorizes_same_partition_for_base_lsi_and_g
     )
     .unwrap();
     assert_eq!(last_hit.swap(0, Ordering::SeqCst), expected_gsi_partition.0);
+
+    // 4. Parenthesized nesting at 16, 17, and MAX_EXPR_DEPTH - 1 (63) routes a later-shard key
+    //    ("tenant-z" -> P4) to the exact same shard and authorizes the same leading key.
+    assert_eq!(
+        dir.locate(
+            &KeyScalar::String("tenant-z".into())
+                .encode_order_key()
+                .unwrap()
+        )
+        .unwrap()
+        .id,
+        PartitionId(4)
+    );
+    for parens in [16, 17, contracts::table::MAX_EXPR_DEPTH - 1] {
+        let nested_expr = format!("{}#pk = :pk{}", "(".repeat(parens), ")".repeat(parens));
+        let nested_body = json!({
+            "TableName": "tenants",
+            "KeyConditionExpression": nested_expr,
+            "ExpressionAttributeNames": { "#pk": "tenant" },
+            "ExpressionAttributeValues": { ":pk": { "S": "tenant-z" } }
+        });
+        assert_eq!(
+            extract_for_table(TargetOp::Query, "tenants", &nested_body, cluster.as_ref()).unwrap(),
+            vec!["tenant-z"],
+            "leading_keys extraction failed at paren depth {parens}"
+        );
+        dispatch_target(
+            "DynamoDB_20120810.Query",
+            &nested_body,
+            cluster.as_ref(),
+            cluster.as_ref(),
+            cluster.as_ref(),
+            &coord,
+            &adm,
+        )
+        .unwrap();
+        assert_eq!(
+            last_hit.swap(0, Ordering::SeqCst),
+            4,
+            "query routing missed later shard P4 at paren depth {parens}"
+        );
+    }
 }
