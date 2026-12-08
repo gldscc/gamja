@@ -104,15 +104,6 @@ impl<D, const SLOTS: usize> SharedPool<D, SLOTS> {
     pub fn checkpoint(&self, maximum: usize) -> Result<Checkpoint> {
         self.shared.checkpoint(&self.pool, maximum)
     }
-
-    /// Collect a checkpointed Pool. Its approval admission stays closed until reopen.
-    pub fn collect(
-        &mut self,
-        options: crate::gc::Options,
-        timeout: std::time::Duration,
-    ) -> Result<crate::gc::Stats> {
-        crate::gc::collect_shared(&self.pool, &mut self.shared.executor, options, timeout)
-    }
 }
 
 impl Pool {
@@ -150,23 +141,6 @@ impl Pool {
     ) -> Result<SharedPool<D, SLOTS>> {
         let store = Self::open_store(Group::open(paths)?, limits)?;
         Self::open_bound_shared(store, approval_dir)
-    }
-
-    /// Reopen the offline owner, settle pending approvals, then run logical GC
-    /// under the same exclusive Group lock.
-    pub fn collect_offline(
-        paths: &[PathBuf],
-        approval_dir: Option<&Path>,
-        limits: Limits,
-        options: crate::gc::Options,
-        timeout: std::time::Duration,
-    ) -> Result<crate::gc::Stats> {
-        crate::gc::validate_options(options)?;
-        let store = Self::open_store(Group::open(paths)?, limits)?;
-        let mut bound = Self::open_bound_shared::<(), 1>(store, approval_dir)?;
-        let batch = super::checkpoint_batch_limit(&bound.pool.store);
-        while bound.checkpoint(batch)?.count() != 0 {}
-        bound.collect(options, timeout)
     }
 
     pub(crate) fn open_bound_shared<D, const SLOTS: usize>(
@@ -237,7 +211,6 @@ fn invalid_binding() -> Error {
 #[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
-    use std::time::Duration;
     use volume::device::{FaultAction, FaultInjection};
 
     #[test]
@@ -288,13 +261,17 @@ mod tests {
         let _id = decode_binding(&bound)?;
         drop((shared, pool));
 
-        Pool::collect_offline(
-            &paths,
-            None,
-            Limits::default(),
-            crate::gc::Options::default(),
-            Duration::from_secs(2),
-        )?;
+        let bound = Pool::open_shared::<(), 1>(&paths, None, Limits::default())?;
+        let batch = crate::owner::checkpoint_batch_limit(&bound.pool.store);
+        while bound.checkpoint(batch)?.count() != 0 {}
+        let engine =
+            crate::gc::OnlineGcEngine::for_pool(&bound.pool, crate::gc::OnlineGcConfig::default())?;
+        assert!(
+            engine
+                .run_once(contracts::agent::OnlineGcRequest::default())?
+                .ran
+        );
+        drop((engine, bound));
 
         crate::owner::format::check(Some(crate::owner::format::FORMAT))?;
         for invalid in [

@@ -1,4 +1,4 @@
-use crate::support::{pattern_bytes as pseudo_random_bytes, read_object};
+use crate::support::{pattern_bytes as pseudo_random_bytes, read_object, run_online_gc};
 use contracts::{
     BlobPort,
     branch::{BranchId, BranchScope, CreateBranchReq, DeleteBranchReq},
@@ -9,12 +9,9 @@ use model::{DatasetId, Error, ObjectCondition, ObjectReference};
 use pool::{
     Pool, SealWormSnapshotReq, ShieldDetector, WormObjectInput,
     branch::BranchStore,
-    gc::{
-        Options as GcOptions, collect,
-        online::{OnlineGcConfig, OnlineGcEngine},
-    },
+    gc::online::{OnlineGcConfig, OnlineGcEngine},
 };
-use std::{io::Cursor, sync::Arc, time::Duration};
+use std::{io::Cursor, sync::Arc};
 
 #[allow(clippy::too_many_arguments)]
 fn seal_req(
@@ -282,8 +279,6 @@ fn worm_lock_protects_receipts_and_branches_from_offline_and_online_gc_until_exp
             .ran
     );
     drop((online_gc, objects, branch_store, worm));
-    pool.drain(Duration::from_secs(2)).unwrap();
-    collect(&pool, GcOptions::default()).unwrap();
     drop(pool);
 
     let pool = Pool::open(std::slice::from_ref(&img), volume::Limits::default()).unwrap();
@@ -311,8 +306,7 @@ fn worm_lock_protects_receipts_and_branches_from_offline_and_online_gc_until_exp
         })
         .unwrap();
     drop((branch_store, worm));
-    pool.drain(Duration::from_secs(2)).unwrap();
-    collect(&pool, GcOptions::default()).unwrap();
+    assert!(run_online_gc(&pool).unwrap().ran);
     drop(pool);
 
     let pool = Pool::open(std::slice::from_ref(&img), volume::Limits::default()).unwrap();

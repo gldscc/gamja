@@ -1,19 +1,16 @@
 //! Typed collector access to native records; source reads never reopen Store admission.
-pub(crate) use super::format::{Block, ManifestId, SCHEMA, SharedManifest, Stage, StageKind};
+pub(crate) use super::format::{Block, ManifestId, SharedManifest, Stage, StageKind};
 pub(crate) use super::keys::{
     MANIFEST, PREFIX, SHARED_MANIFEST, STAGE, decode_shared_manifest_key, decode_stage,
-    kind_prefix, manifest_prefix, offset, shared_manifest, stage,
+    kind_prefix, manifest_prefix, shared_manifest, stage,
 };
 use model::{ChunkId, DatasetId, Error, OperationId, PreparedReceipt, Result};
 use volume::Snapshot;
 
 pub(crate) const RETIRED: &[u8] = b"\x80pool/retired-body/v1/";
 
-/// Marker of every "verified native chunk was retired" `Conflict`: a GC retired the chunk a
-/// prepared/encoded body still referenced, so the caller must encode/prepare again.
-pub(crate) const CHUNK_RETIRED: &str = "verified native chunk was retired";
-
-/// What the caller must do after a [`CHUNK_RETIRED`] conflict (selects the exact wire text).
+/// Retired-native-chunk `Conflict`: a GC retired the chunk a prepared/encoded body still
+/// referenced, so the caller must encode/prepare again. Each variant selects the exact wire text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ChunkRetired {
     /// Encoded body must be encoded again after GC.
@@ -25,6 +22,19 @@ pub(crate) enum ChunkRetired {
 }
 
 impl ChunkRetired {
+    /// Every variant; [`Self::classify`] matches exact wire texts over this set.
+    pub(crate) const ALL: [Self; 3] = [Self::EncodeAgain, Self::PrepareAgain, Self::RetryExhausted];
+
+    /// Classify `error` by exact equality against every enumerated [`ChunkRetired`] wire text.
+    pub(crate) fn classify(error: &Error) -> Option<Self> {
+        let Error::Conflict(message) = error else {
+            return None;
+        };
+        Self::ALL
+            .into_iter()
+            .find(|retired| retired.message() == *message)
+    }
+
     pub(crate) const fn message(self) -> &'static str {
         match self {
             Self::EncodeAgain => "verified native chunk was retired; encode again after GC",
@@ -42,7 +52,7 @@ impl From<ChunkRetired> for Error {
 
 /// Returns `true` when `error` is a retired-native-chunk conflict (any [`ChunkRetired`] text).
 pub(crate) fn is_chunk_retired(error: &Error) -> bool {
-    matches!(error, Error::Conflict(m) if m.starts_with(CHUNK_RETIRED))
+    ChunkRetired::classify(error).is_some()
 }
 
 pub(crate) fn retired_dataset_prefix(dataset: DatasetId) -> [u8; RETIRED.len() + 8] {
@@ -95,17 +105,6 @@ pub(crate) fn decode_retired(
     })
 }
 
-pub(crate) fn decode_retired_key(key: &[u8]) -> Result<(DatasetId, OperationId)> {
-    let key = key
-        .strip_prefix(RETIRED)
-        .filter(|key| key.len() == 24)
-        .ok_or_else(|| Error::Corruption("invalid retired body key".into()))?;
-    Ok((
-        DatasetId(model::binary::read_u64_be(&key[..8])?),
-        OperationId(model::binary::read_u128_be(&key[8..])?),
-    ))
-}
-
 pub(crate) fn decode_manifest_key(key: &[u8]) -> Result<(DatasetId, OperationId, u64)> {
     let prefix = kind_prefix(MANIFEST);
     let key = key
@@ -125,15 +124,17 @@ mod chunk_retired_tests {
 
     #[test]
     fn every_chunk_retired_text_is_classified() {
-        for retired in [
-            ChunkRetired::EncodeAgain,
-            ChunkRetired::PrepareAgain,
-            ChunkRetired::RetryExhausted,
-        ] {
-            assert!(retired.message().starts_with(CHUNK_RETIRED));
+        for retired in ChunkRetired::ALL {
+            assert_eq!(ChunkRetired::classify(&retired.into()), Some(retired));
             assert!(is_chunk_retired(&retired.into()));
+            assert!(!is_chunk_retired(&Error::Corruption(
+                retired.message().into()
+            )));
+            let extended = format!("{}; extra", retired.message());
+            assert!(!is_chunk_retired(&Error::Conflict(extended.into())));
         }
-        assert!(!is_chunk_retired(&Error::Corruption(CHUNK_RETIRED.into())));
+        let prefix = "verified native chunk was retired";
+        assert!(!is_chunk_retired(&Error::Conflict(prefix.into())));
         assert!(!is_chunk_retired(&Error::Conflict("other".into())));
     }
 }
