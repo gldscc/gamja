@@ -251,6 +251,7 @@ async fn ingest_alert_failure_leaves_sequence_uncommitted_and_retries_until_succ
     let outbox = Arc::new(vec![mk_ransomware_record(6), mk_ransomware_record(7)]);
     let backend = Arc::new(FaultInjectingBackend {
         fail_sync: AtomicBool::new(true),
+        fail_sync_invalid_arg: AtomicBool::new(false),
         inner: crate::backend::MockDisconnectedBackend,
     });
     let service = AutopilotService::new_with_durability_for_test(

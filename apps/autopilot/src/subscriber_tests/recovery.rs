@@ -1,5 +1,7 @@
 use super::super::*;
-use super::{FaultInjectingPlatformTable, fetch_from_vec, mk_ransomware_record};
+use super::{
+    FaultInjectingBackend, FaultInjectingPlatformTable, fetch_from_vec, mk_ransomware_record,
+};
 use crate::backend::ControllerBackend;
 use pki::{
     CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, PeerRole, generate_keypair_and_pop, now_secs,
@@ -80,6 +82,88 @@ async fn permanently_invalid_record_is_skipped_without_stalling_later_anomalies(
         1
     );
     assert_eq!(service.metrics().tickets_total.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn downstream_invalid_argument_does_not_advance_cursor_while_invalid_record_is_skipped() {
+    let table = FaultInjectingPlatformTable::new();
+    let store = Arc::new(
+        PlatformTableAutopilotStore::open(table.client(), "replica-downstream-invalid", 15_000)
+            .unwrap(),
+    );
+    assert!(matches!(
+        store.try_become_leader(now_ms()).unwrap(),
+        LeaseAcquireOutcome::Leader { .. }
+    ));
+    store.save_outbox_cursor(20, now_ms()).unwrap();
+
+    let invalid = mk_invalid_subject_anomaly(21, "   ");
+    assert!(invalid.event.validate().is_ok());
+    let outbox = Arc::new(vec![
+        invalid,
+        mk_ransomware_record(22),
+        mk_ransomware_record(23),
+    ]);
+
+    let backend = Arc::new(FaultInjectingBackend {
+        fail_sync: AtomicBool::new(false),
+        fail_sync_invalid_arg: AtomicBool::new(true),
+        inner: crate::backend::MockDisconnectedBackend,
+    });
+    let service = AutopilotService::new_with_durability_for_test(
+        autopilot::AutopilotConfig::default(),
+        Arc::clone(&backend) as Arc<dyn crate::backend::AutopilotRuntimeBackend>,
+        Arc::clone(&store),
+    )
+    .unwrap();
+
+    let mut state = initialize_subscriber_state(&store, fetch_from_vec(Arc::clone(&outbox))).await;
+    assert_eq!(state.last_seq, 20);
+
+    // seq=21 fails record validation and is skipped (advancing cursor to 21).
+    // seq=22 is valid, but downstream sync_maintenance_markers returns InvalidArgument:
+    // the subscriber must fail closed and NOT advance past 21.
+    poll_subscriber_once(
+        &mut state,
+        &service,
+        &store,
+        fetch_from_vec(Arc::clone(&outbox)),
+    )
+    .await;
+    assert!(!state.was_leader);
+    assert_eq!(state.last_seq, 21);
+    assert_eq!(store.load_outbox_cursor().unwrap(), Some(21));
+    assert_eq!(
+        service
+            .metrics()
+            .subscriber_events_total
+            .load(Ordering::Relaxed),
+        0
+    );
+    assert_eq!(service.metrics().tickets_total.load(Ordering::Relaxed), 0);
+
+    // Once the downstream InvalidArgument clears, seq=22 and seq=23 ingest cleanly.
+    backend
+        .fail_sync_invalid_arg
+        .store(false, Ordering::Release);
+    poll_subscriber_once(
+        &mut state,
+        &service,
+        &store,
+        fetch_from_vec(Arc::clone(&outbox)),
+    )
+    .await;
+    assert!(state.was_leader);
+    assert_eq!(state.last_seq, 23);
+    assert_eq!(store.load_outbox_cursor().unwrap(), Some(23));
+    assert_eq!(
+        service
+            .metrics()
+            .subscriber_events_total
+            .load(Ordering::Relaxed),
+        2
+    );
+    assert_eq!(service.metrics().tickets_total.load(Ordering::Relaxed), 2);
 }
 
 #[tokio::test]

@@ -213,6 +213,7 @@ impl contracts::table::TablePort for FaultInjectingPlatformTable {
 
 pub(super) struct FaultInjectingBackend {
     pub(super) fail_sync: AtomicBool,
+    pub(super) fail_sync_invalid_arg: AtomicBool,
     pub(super) inner: crate::backend::MockDisconnectedBackend,
 }
 
@@ -231,6 +232,11 @@ impl crate::backend::AutopilotRuntimeBackend for FaultInjectingBackend {
         cluster: &str,
         ts_ms: u64,
     ) -> model::Result<()> {
+        if self.fail_sync_invalid_arg.load(Ordering::Acquire) {
+            return Err(model::Error::InvalidArgument(
+                "injected downstream invalid argument".into(),
+            ));
+        }
         if self.fail_sync.load(Ordering::Acquire) {
             return Err(model::Error::backend_message(
                 "injected maintenance sync failure",

@@ -277,13 +277,13 @@ async fn process_outbox_batch(
         }
         match ingest_outbox_record(rec, service).await {
             Ok(()) => {}
-            Err(err) if is_permanent_record_rejection(&err) => {
+            Err(OutboxIngestError::InvalidRecord(reason)) => {
                 eprintln!(
-                    "gamja-autopilot: skipping permanently invalid outbox event seq={} type={}: {err}",
+                    "gamja-autopilot: skipping permanently invalid outbox event seq={} type={}: {reason}",
                     rec.seq, rec.event.event_type
                 );
             }
-            Err(_) => return false,
+            Err(OutboxIngestError::Downstream) => return false,
         }
         let s = Arc::clone(state_store);
         let seq = rec.seq;
@@ -299,17 +299,23 @@ async fn process_outbox_batch(
     true
 }
 
-fn is_permanent_record_rejection(err: &model::Error) -> bool {
-    matches!(err.kind(), model::ErrorKind::InvalidArgument)
+#[derive(Debug)]
+enum OutboxIngestError {
+    InvalidRecord(&'static str),
+    Downstream,
 }
 
 async fn ingest_outbox_record(
     rec: &OutboxEventRecord,
     service: &AutopilotService,
-) -> model::Result<()> {
+) -> Result<(), OutboxIngestError> {
     if is_anomaly_event(&rec.event) {
         let alert = alert_from_cloud_event(&rec.event);
-        service.ingest_alert(alert).await?;
+        crate::service::validate_alert_record(&alert).map_err(OutboxIngestError::InvalidRecord)?;
+        service
+            .ingest_alert(alert)
+            .await
+            .map_err(|_| OutboxIngestError::Downstream)?;
     }
     service
         .metrics()

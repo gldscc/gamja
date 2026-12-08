@@ -26,6 +26,13 @@ pub use crate::dto::{
     alert_from_cloud_event,
 };
 
+pub(crate) fn validate_alert_record(alert: &AlertEvent) -> std::result::Result<(), &'static str> {
+    if alert.subject.trim().is_empty() || alert.event_type.trim().is_empty() {
+        return Err("autopilot ticket requires non-empty subject and event_type");
+    }
+    Ok(())
+}
+
 /// Thread-safe standalone Autopilot service coordinating `AutopilotEngine`, wait-free read
 /// snapshots (`ArcSwap`), and metrics without holding the engine lock across external LLM I/O.
 pub struct AutopilotService {
@@ -154,11 +161,7 @@ impl AutopilotService {
     }
 
     pub async fn ingest_alert(&self, alert: AlertEvent) -> Result<serde_json::Value> {
-        if alert.subject.trim().is_empty() || alert.event_type.trim().is_empty() {
-            return Err(Error::InvalidArgument(
-                "autopilot ticket requires non-empty subject and event_type".into(),
-            ));
-        }
+        validate_alert_record(&alert).map_err(|msg| Error::InvalidArgument(msg.into()))?;
 
         // Sync live controller `in_flight_maintenance` markers without holding the engine mutex across RPCs.
         let snapshot_guard = self
