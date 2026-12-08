@@ -6,7 +6,7 @@ use std::{
     ffi::{OsStr, OsString},
     fs::{self, File, OpenOptions},
     io::{IoSlice, Read, Write},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -189,6 +189,29 @@ fn ensure_existing_dir(path: &Path, not_dir_err: &'static str) -> Result<()> {
     Ok(())
 }
 
+fn is_allowed_os_root_symlink_ancestor(path: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let expected = match path.to_str() {
+            Some("/tmp") => "private/tmp",
+            Some("/var") => "private/var",
+            Some("/etc") => "private/etc",
+            _ => return false,
+        };
+        fs::read_link(path).is_ok_and(|target| target == Path::new(expected))
+            && fs::metadata(path).is_ok_and(|meta| meta.is_dir())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+fn is_permission_denied(err: &Error) -> bool {
+    matches!(err, Error::Io(io_err) if io_err.kind() == std::io::ErrorKind::PermissionDenied)
+}
+
 fn create_private_dir_tree<F>(
     dir: &Path,
     not_dir_err: &'static str,
@@ -206,87 +229,85 @@ where
     let normalized = normalize_dir_path(dir);
     let target = normalized.as_ref();
 
-    // Fast path: attempt single-level creation directly without walking ancestors.
-    match create_private_dir_once(target) {
-        Ok(()) => {
-            sync_dir_fn(parent_dir_for_sync(target))?;
-            sync_dir_fn(target)?;
-            return Ok(());
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            return ensure_existing_dir(target, not_dir_err);
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotADirectory => {
-            return Err(Error::InvalidArgument(not_dir_err.into()));
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err.into()),
-    }
+    let mut current = PathBuf::new();
+    let mut saw_normal = false;
+    let mut components = target.components().peekable();
 
-    // Slow path: walk upward to find missing ancestors, then create top-down one component
-    // at a time with mode 0o700 and durably sync each newly created component's parent.
-    let mut missing = vec![target];
-    let mut cursor = target;
-    loop {
-        let Some(parent) = cursor.parent().filter(|p| !p.as_os_str().is_empty()) else {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "missing parent directory",
-            )
-            .into());
-        };
-        match create_private_dir_once(parent) {
-            Ok(()) => {
-                sync_dir_fn(parent_dir_for_sync(parent))?;
-                break;
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                ensure_existing_dir(parent, not_dir_err)?;
-                break;
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotADirectory => {
-                return Err(Error::InvalidArgument(not_dir_err.into()));
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                missing.push(parent);
-                cursor = parent;
-            }
-            Err(err) => return Err(err.into()),
-        }
-    }
+    while let Some(component) = components.next() {
+        current.push(component.as_os_str());
+        match component {
+            Component::Prefix(_)
+            | Component::RootDir
+            | Component::CurDir
+            | Component::ParentDir => continue,
+            Component::Normal(_) => {
+                saw_normal = true;
+                let is_leaf = components.peek().is_none();
+                let created = match fs::symlink_metadata(&current) {
+                    Ok(meta) => {
+                        if meta.is_dir()
+                            || (!is_leaf
+                                && meta.file_type().is_symlink()
+                                && is_allowed_os_root_symlink_ancestor(&current))
+                        {
+                            false
+                        } else {
+                            return Err(Error::InvalidArgument(not_dir_err.into()));
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        match create_private_dir_once(&current) {
+                            Ok(()) => true,
+                            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                                ensure_existing_dir(&current, not_dir_err)?;
+                                false
+                            }
+                            Err(err) if err.kind() == std::io::ErrorKind::NotADirectory => {
+                                return Err(Error::InvalidArgument(not_dir_err.into()));
+                            }
+                            Err(err) => return Err(err.into()),
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotADirectory => {
+                        return Err(Error::InvalidArgument(not_dir_err.into()));
+                    }
+                    Err(err) => return Err(err.into()),
+                };
 
-    let mut created_leaf = false;
-    for path in missing.into_iter().rev() {
-        match create_private_dir_once(path) {
-            Ok(()) => {
-                sync_dir_fn(parent_dir_for_sync(path))?;
-                created_leaf = path == target;
+                let parent = parent_dir_for_sync(&current);
+                if created {
+                    sync_dir_fn(parent)?;
+                } else if let Err(err) = sync_dir_fn(parent) {
+                    // Always fail closed on the leaf's parent and any non-permission I/O error;
+                    // only ignore PermissionDenied when syncing an already-existing upper ancestor
+                    // (e.g. a root-owned traverse-only 0711 system directory).
+                    if is_leaf || !is_permission_denied(&err) {
+                        return Err(err);
+                    }
+                }
             }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                ensure_existing_dir(path, not_dir_err)?;
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotADirectory => {
-                return Err(Error::InvalidArgument(not_dir_err.into()));
-            }
-            Err(err) => return Err(err.into()),
         }
     }
 
-    if created_leaf {
-        sync_dir_fn(target)?;
+    if !saw_normal {
+        ensure_existing_dir(target, not_dir_err)?;
     }
+    sync_dir_fn(target)?;
     Ok(())
 }
 
-/// Ensure directory `dir` exists, creating any missing components one at a time with
-/// mode `0o700` on Unix and rejecting non-directory or symlink targets.
+/// Ensure directory `dir` exists, validating every ancestor component as a real directory,
+/// creating any missing components one at a time with mode `0o700` on Unix, and rejecting
+/// non-directory or symlink components.
 pub fn private_dir(dir: &Path) -> Result<()> {
     create_private_dir_tree(dir, "path is not a directory", |_| Ok(()))
 }
 
 /// Ensure directory `dir` exists durably with mode `0o700` on Unix for every newly created
-/// component, rejecting non-directory or symlink paths with `Error::InvalidArgument(not_dir_err)`
-/// and `fsync`ing each newly created component's parent directory (plus the newly created leaf).
+/// component, validating every ancestor component as a real directory, rejecting non-directory
+/// or symlink paths with `Error::InvalidArgument(not_dir_err)`, and `fsync`ing every directory
+/// component's parent chain plus `dir` so both initial creation and retries after a prior
+/// `fsync` failure establish full durability before returning `Ok(())`.
 pub fn ensure_dir(dir: &Path, not_dir_err: &'static str) -> Result<()> {
     create_private_dir_tree(dir, not_dir_err, sync_dir)
 }
@@ -634,6 +655,32 @@ mod tests {
                 Err(Error::InvalidArgument(msg)) if msg == "trailing symlink rejected"
             ));
 
+            // Reject non-dangling symlink as an ancestor before creating or accepting children.
+            assert!(matches!(
+                private_dir(&dir_link.join("child")),
+                Err(Error::InvalidArgument(_))
+            ));
+            assert!(!real_dir.join("child").exists());
+            assert!(matches!(
+                ensure_dir(&dir_link.join("child/grandchild"), "symlink ancestor rejected"),
+                Err(Error::InvalidArgument(msg)) if msg == "symlink ancestor rejected"
+            ));
+            assert!(!real_dir.join("child").exists());
+
+            let existing_child = real_dir.join("existing-child");
+            fs::create_dir(&existing_child)?;
+            assert!(matches!(
+                private_dir(&dir_link.join("existing-child")),
+                Err(Error::InvalidArgument(_))
+            ));
+            assert!(matches!(
+                ensure_dir(
+                    &dir_link.join("existing-child"),
+                    "existing under symlink ancestor rejected"
+                ),
+                Err(Error::InvalidArgument(msg)) if msg == "existing under symlink ancestor rejected"
+            ));
+
             // Reject dangling symlink as leaf and as ancestor.
             let dangling = dir.path().join("dangling-link");
             symlink(dir.path().join("does-not-exist"), &dangling)?;
@@ -653,6 +700,13 @@ mod tests {
     #[test]
     fn ensure_dir_syncs_every_created_component_parent_in_order() -> Result<()> {
         let dir = TempDirGuard::new("sync-order")?;
+        let subtree_syncs = |synced: &[PathBuf]| -> Vec<PathBuf> {
+            synced
+                .iter()
+                .filter(|p| p.starts_with(dir.path()))
+                .cloned()
+                .collect()
+        };
 
         // Single missing level: syncs parent then leaf.
         let one = dir.path().join("one");
@@ -661,7 +715,7 @@ mod tests {
             synced.push(p.to_path_buf());
             Ok(())
         })?;
-        assert_eq!(synced, vec![dir.path().to_path_buf(), one.clone()]);
+        assert_eq!(subtree_syncs(&synced), vec![dir.path().to_path_buf(), one]);
 
         // Multi-level missing path: syncs each newly created component's parent in order, then leaf.
         let nested = dir.path().join("a").join("b").join("c");
@@ -671,7 +725,7 @@ mod tests {
             Ok(())
         })?;
         assert_eq!(
-            synced,
+            subtree_syncs(&synced),
             vec![
                 dir.path().to_path_buf(),
                 dir.path().join("a"),
@@ -680,15 +734,23 @@ mod tests {
             ]
         );
 
-        // Idempotent call on existing directory performs zero syncs.
+        // Calling again on existing directory still establishes full parent-chain + leaf durability.
         synced.clear();
         create_private_dir_tree(&nested, "not a dir", |p| {
             synced.push(p.to_path_buf());
             Ok(())
         })?;
-        assert!(synced.is_empty());
+        assert_eq!(
+            subtree_syncs(&synced),
+            vec![
+                dir.path().to_path_buf(),
+                dir.path().join("a"),
+                dir.path().join("a/b"),
+                nested,
+            ]
+        );
 
-        // Partially existing path only syncs parents of newly created components + new leaf.
+        // Partially existing path syncs existing ancestor chain + newly created parents + new leaf.
         let branch = dir.path().join("a").join("b").join("d").join("e");
         synced.clear();
         create_private_dir_tree(&branch, "not a dir", |p| {
@@ -696,11 +758,13 @@ mod tests {
             Ok(())
         })?;
         assert_eq!(
-            synced,
+            subtree_syncs(&synced),
             vec![
+                dir.path().to_path_buf(),
+                dir.path().join("a"),
                 dir.path().join("a/b"),
                 dir.path().join("a/b/d"),
-                branch.clone(),
+                branch,
             ]
         );
         Ok(())
@@ -709,8 +773,17 @@ mod tests {
     #[test]
     fn create_private_dir_tree_propagates_creation_and_sync_failures() -> Result<()> {
         let dir = TempDirGuard::new("sync-and-create-fail")?;
+        let subtree_syncs = |synced: &[PathBuf]| -> Vec<PathBuf> {
+            synced
+                .iter()
+                .filter(|p| p.starts_with(dir.path()))
+                .cloned()
+                .collect()
+        };
 
-        // Injected sync failure mid-way stops immediately without creating remaining children.
+        // 1. Nested creation: injected mid-way parent sync failure stops immediately without
+        // creating remaining children, and a subsequent retry recovers the failed ancestor sync
+        // and completes creation durably.
         let fail_target = dir.path().join("a");
         let nested = dir.path().join("a").join("b").join("c");
         let mut synced = Vec::new();
@@ -723,9 +796,85 @@ mod tests {
         })
         .unwrap_err();
         assert!(matches!(err, Error::Io(_)));
-        assert_eq!(synced, vec![dir.path().to_path_buf(), fail_target]);
+        assert_eq!(
+            subtree_syncs(&synced),
+            vec![dir.path().to_path_buf(), fail_target.clone()]
+        );
         assert!(dir.path().join("a/b").is_dir());
         assert!(!nested.exists());
+
+        synced.clear();
+        create_private_dir_tree(&nested, "not a dir", |p| {
+            synced.push(p.to_path_buf());
+            Ok(())
+        })?;
+        assert!(nested.is_dir());
+        assert_eq!(
+            subtree_syncs(&synced),
+            vec![
+                dir.path().to_path_buf(),
+                fail_target,
+                dir.path().join("a/b"),
+                nested,
+            ]
+        );
+
+        // 2. Single-level creation: injected parent sync failure after mkdir succeeds is retried
+        // on the next call even though the directory already exists.
+        let single_parent_fail = dir.path().join("single-parent-fail");
+        synced.clear();
+        let err = create_private_dir_tree(&single_parent_fail, "not a dir", |p| {
+            synced.push(p.to_path_buf());
+            if p == dir.path() {
+                return Err(Error::Io(std::io::Error::other(
+                    "injected parent sync fail",
+                )));
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(matches!(err, Error::Io(_)));
+        assert!(single_parent_fail.is_dir());
+        assert_eq!(subtree_syncs(&synced), vec![dir.path().to_path_buf()]);
+
+        synced.clear();
+        create_private_dir_tree(&single_parent_fail, "not a dir", |p| {
+            synced.push(p.to_path_buf());
+            Ok(())
+        })?;
+        assert_eq!(
+            subtree_syncs(&synced),
+            vec![dir.path().to_path_buf(), single_parent_fail]
+        );
+
+        // 3. Single-level creation: injected leaf sync failure after mkdir + parent sync is
+        // retried on the next call even though the directory already exists.
+        let single_leaf_fail = dir.path().join("single-leaf-fail");
+        synced.clear();
+        let err = create_private_dir_tree(&single_leaf_fail, "not a dir", |p| {
+            synced.push(p.to_path_buf());
+            if p == single_leaf_fail {
+                return Err(Error::Io(std::io::Error::other("injected leaf sync fail")));
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(matches!(err, Error::Io(_)));
+        assert!(single_leaf_fail.is_dir());
+        assert_eq!(
+            subtree_syncs(&synced),
+            vec![dir.path().to_path_buf(), single_leaf_fail.clone()]
+        );
+
+        synced.clear();
+        create_private_dir_tree(&single_leaf_fail, "not a dir", |p| {
+            synced.push(p.to_path_buf());
+            Ok(())
+        })?;
+        assert_eq!(
+            subtree_syncs(&synced),
+            vec![dir.path().to_path_buf(), single_leaf_fail]
+        );
 
         #[cfg(unix)]
         {
