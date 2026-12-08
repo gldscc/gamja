@@ -1,16 +1,37 @@
 # Nextest configuration for Gamja workspace (component dev loop + 3 workspace/CI gates).
 # Profiles:
-#   - default:    general local runs with full-core parallelism
-#   - fast:       all standard non-ignored tests (paired with GAMJA_TEST_FAST_SYNC=1 via `mise run test:fast` or `mise run test`)
-#   - e2e:        real multi-process 10-binary MSA E2E tests (`mise run test:e2e`)
-#   - durability: crash, SIGKILL, flush-barrier, commit-metrics, and recovery suites (paired with GAMJA_TEST_FAST_SYNC=0 via `mise run test:durability`)
+#   - default:    general local runs with full-core parallelism (`all()`)
+#   - fast:       non-durability workspace tests (`all() - durability`, paired with GAMJA_TEST_FAST_SYNC=1 via `mise run test:fast`)
+#   - e2e:        real multi-process MSA E2E tests (`mise run test:e2e`)
+#   - durability: crash, SIGKILL, flush-barrier, commit-metrics, recovery, and MSA E2E suites (paired with GAMJA_TEST_FAST_SYNC=0 via `mise run test:durability`)
 #   - heavy:      multi-second soak/throughput stress tests marked #[ignore = "heavy: ..."] (paired with `--run-ignored only` via `mise run test:heavy`)
+#
+# Partition Invariant (enforced by `scripts/ci/sync_nextest_filters.sh --check`, `scripts/ci/dag.sh`,
+# and `crates/contracts/tests/architecture/parity_guards.rs`):
+#   tests(profile.fast) ∩ tests(profile.durability) == ∅
+#   tests(profile.fast) ∪ tests(profile.durability) == tests(profile.default)
+# Single Source of Truth (SSOT): `.config/nextest.durability.filter`
+# Edit `.config/nextest.durability.filter` and run `bash scripts/ci/sync_nextest_filters.sh --write`
+# to regenerate both `profile.fast.default-filter` and `profile.durability.default-filter`.
 
 [store]
 dir = "target/nextest"
 
+[test-groups.msa-e2e]
+# Each MSA E2E test spawns 8-14 real child OS binaries (controller, agent, gateways).
+# Combined with `threads-required = 2`, `max-threads = 4` allows up to 2 MSA E2E tests
+# concurrently on >= 4-vCPU runners without oversubscribing or blanket-serializing (`max-threads >= 2`).
+max-threads = 4
+
+[test-groups.multi-node-durability]
+# Multi-node / SIGKILL crash-recovery integration tests perform real fsyncs and spawn
+# child processes/daemons. Combined with `threads-required = 2`, `max-threads = 4` bounds
+# disk I/O and FD pressure while allowing 2 concurrent tests on >= 4-vCPU runners.
+max-threads = 4
+
 [profile.default]
 test-threads = "num-cpus"
+retries = 0
 fail-fast = false
 status-level = "slow"
 final-status-level = "slow"
@@ -33,9 +54,121 @@ archive.include = [
   { path = "debug/gamja-csi", relative-to = "target", on-missing = "error" },
 ]
 
+[[profile.default.overrides]]
+filter = "package(gamja) & binary(integration) & (test(/^msa_e2e::/) | test(/^table_vector_e2e::/))"
+test-group = "msa-e2e"
+threads-required = 2
+
+[[profile.default.overrides]]
+filter = """
+(package(gamja-agent) & binary(integration) & (
+    test(/^asymmetric_replication::/)
+  | test(/^shared_approval::/)
+  | test(=online_gc_rpc_prometheus_metrics_and_env_overrides)
+))
+| (package(gamja-controller) & binary(integration) & (
+    test(/^integration::failover::/)
+  | test(/^integration::fault_skew::/)
+  | test(/^integration::ops_audit::/)
+  | test(/^integration::pki_quorum::/)
+))
+| (package(pool) & binary(integration) & (
+    test(/^device_evacuation::/)
+  | test(/^native_blob_faults::/)
+  | test(/^native_blob_finalize::/)
+  | test(/^small_objects::/)
+  | test(/^atomic_overwrite::/)
+  | test(/^gc::/)
+))
+| (package(filesystem) & binary(integration) & (
+    test(/^recovery::/)
+  | test(/^safety::/)
+))
+| (package(transport) & binary(integration) & (
+    test(/^block_import::/)
+  | test(=owner_paths::multi_owner_block_routing_fencing_and_flush_uncertainty)
+))
+"""
+test-group = "multi-node-durability"
+threads-required = 2
+
 [profile.fast]
-default-filter = "all()"
 slow-timeout = { period = "5s", terminate-after = 20 }
+# BEGIN GENERATED: fast.default-filter (source: .config/nextest.durability.filter; sync: bash scripts/ci/sync_nextest_filters.sh --write)
+default-filter = """
+all() - (
+  (package(volume) & binary(integration) & (
+      test(/^commit_metrics::/)
+    | test(/^device_faults::/)
+    | test(/^device_gc::/)
+    | test(/^device_replacement::/)
+    | test(/^device_queue::/)
+    | test(/^online_geometry::/)
+    | test(/^transaction_batch::/)
+    | test(/^transaction_store::/)
+  ))
+  | (package(volume) & kind(lib) & (
+      test(/^device::commit::/)
+    | test(/^device::direct_io::/)
+    | test(/^device::lifecycle::open::/)
+    | test(/^device::metadata_pair::/)
+    | test(/^journal::tests::/)
+    | test(/^journal::approval::tests::/)
+    | test(/^journal::approval::executor::tests::/)
+  ))
+  | (package(pool) & binary(integration) & (
+      test(/^device_evacuation::/)
+    | test(/^native_blob_faults::/)
+    | test(/^native_blob_finalize::/)
+    | test(/^small_objects::/)
+    | test(/^atomic_overwrite::/)
+    | test(/^gc::/)
+  ))
+  | (package(replication) & kind(lib) & (
+      test(/^catchup::tests::/)
+    | test(/^quorum::state::tests::/)
+    | test(/^state::tests::/)
+  ))
+  | (package(pool) & kind(lib) & (
+      test(/^block::approval::tests::/)
+    | test(/^block::migration::tests::/)
+    | test(/^block::tests::/)
+    | test(/^owner::files_approval::tests::/)
+    | test(/^gc::tests::/)
+    | test(/^gc::online::tests::/)
+  ))
+  | (package(filesystem) & binary(integration) & (
+      test(/^recovery::/)
+    | test(/^safety::/)
+  ))
+  | (package(kv) & binary(integration) & test(=native::native_hook_errors_fault_fencing_and_snapshot_isolation))
+  | (package(transport) & binary(integration) & (
+      test(/^block_import::/)
+    | test(=owner_paths::multi_owner_block_routing_fencing_and_flush_uncertainty)
+  ))
+  | (package(nfs) & binary(integration) & (
+      test(/^native_handoff::/)
+    | test(/^read_replay::/)
+  ))
+  | (package(nfs) & kind(lib) & (
+      test(/^server::pair::tests::/)
+    | test(/^server::batch::tests::/)
+  ))
+  | (package(gamja-controller) & binary(integration) & (
+      test(/^integration::failover::/)
+    | test(/^integration::fault_skew::/)
+    | test(/^integration::ops_audit::/)
+    | test(/^integration::pki_quorum::/)
+  ))
+  | (package(gamja-agent) & binary(integration) & (
+      test(/^asymmetric_replication::/)
+    | test(/^shared_approval::/)
+    | test(=online_gc_rpc_prometheus_metrics_and_env_overrides)
+  ))
+  | (package(gamja) & binary(integration) & (test(/^msa_e2e::/) | test(/^table_vector_e2e::/)))
+)
+"""
+# END GENERATED: fast.default-filter
 
 [profile.e2e]
 slow-timeout = { period = "15s", terminate-after = 12 }
@@ -43,6 +176,7 @@ default-filter = "package(gamja) & binary(integration) & (test(/^msa_e2e::/) | t
 
 [profile.durability]
 slow-timeout = { period = "15s", terminate-after = 12 }
+# BEGIN GENERATED: durability.default-filter (source: .config/nextest.durability.filter; sync: bash scripts/ci/sync_nextest_filters.sh --write)
 default-filter = """
 (package(volume) & binary(integration) & (
     test(/^commit_metrics::/)
@@ -74,29 +208,24 @@ default-filter = """
 | (package(replication) & kind(lib) & (
     test(/^catchup::tests::/)
   | test(/^quorum::state::tests::/)
-  | test(/^reader::/)
-  | test(/^shard_store::tests::/)
   | test(/^state::tests::/)
 ))
 | (package(pool) & kind(lib) & (
     test(/^block::approval::tests::/)
-  | test(/^block::cold::tests::/)
   | test(/^block::migration::tests::/)
   | test(/^block::tests::/)
   | test(/^owner::files_approval::tests::/)
-  | test(/^replication_tests::/)
   | test(/^gc::tests::/)
   | test(/^gc::online::tests::/)
-  | test(/^protocol::state::tests::/)
 ))
 | (package(filesystem) & binary(integration) & (
     test(/^recovery::/)
   | test(/^safety::/)
 ))
-| (package(kv) & binary(integration) & test(=native::ambiguous_native_publication_error_is_preserved_and_reopen_resolves_it))
+| (package(kv) & binary(integration) & test(=native::native_hook_errors_fault_fencing_and_snapshot_isolation))
 | (package(transport) & binary(integration) & (
     test(/^block_import::/)
-  | test(=owner_paths::combined_block_rpc_reports_uncertainty_if_flush_fails_after_write)
+  | test(=owner_paths::multi_owner_block_routing_fencing_and_flush_uncertainty)
 ))
 | (package(nfs) & binary(integration) & (
     test(/^native_handoff::/)
@@ -107,9 +236,10 @@ default-filter = """
   | test(/^server::batch::tests::/)
 ))
 | (package(gamja-controller) & binary(integration) & (
-    test(/^quorum_ha::/)
-  | test(/^audit_chain::/)
-  | test(/^failover::/)
+    test(/^integration::failover::/)
+  | test(/^integration::fault_skew::/)
+  | test(/^integration::ops_audit::/)
+  | test(/^integration::pki_quorum::/)
 ))
 | (package(gamja-agent) & binary(integration) & (
     test(/^asymmetric_replication::/)
@@ -118,6 +248,15 @@ default-filter = """
 ))
 | (package(gamja) & binary(integration) & (test(/^msa_e2e::/) | test(/^table_vector_e2e::/)))
 """
+# END GENERATED: durability.default-filter
+
+[[profile.durability.overrides]]
+# Sustained 20k real-fsync WAL commit test takes ~267s on macOS APFS F_FULLFSYNC under
+# GAMJA_TEST_FAST_SYNC=0. Give it a dedicated 420s ceiling and 2 thread slots so it does
+# not time out at 180s or contend heavily on disk sync I/O, without loosening other tests.
+filter = "package(volume) & binary(integration) & test(=transaction_store::delta_overlay_sustained_20k_ops_bg_flush_drop_join_and_rpo0_recovery)"
+threads-required = 2
+slow-timeout = { period = "30s", terminate-after = 14 }
 
 [profile.heavy]
 slow-timeout = { period = "30s", terminate-after = 10 }
