@@ -13,6 +13,7 @@ use contracts::{
     usage::StorageUsageSummary,
 };
 use dashboard::model::Sample;
+use std::collections::HashMap;
 
 pub(crate) struct TelemetryInputs<'a> {
     pub agents: &'a [AgentCardView],
@@ -131,6 +132,14 @@ fn aggregate_agent_band(
     live_io: &[AgentTelemetry],
     fallback_p99_ms: f64,
 ) -> AgentBandAggregate {
+    let mut live_by_node = HashMap::with_capacity(live_io.len());
+    for telemetry in live_io {
+        // Keep the first response for each node, matching response order.
+        live_by_node
+            .entry(telemetry.status.node_id.as_str())
+            .or_insert(telemetry);
+    }
+
     let mut agg = AgentBandAggregate {
         mem_used: 0,
         mem_budget: 0,
@@ -161,7 +170,10 @@ fn aggregate_agent_band(
                 .saturating_add(rec.stripes_healthy)
                 .saturating_add(rec.stripes_degraded);
         }
-        append_agent_micro_stores(&mut agg.micro_stores, agent, live_io, fallback_p99_ms);
+        if agg.micro_stores.len() < MAX_MICRO_STORE_CELLS {
+            let live = live_by_node.get(agent.node_id.as_str()).copied();
+            append_agent_micro_stores(&mut agg.micro_stores, agent, live, fallback_p99_ms);
+        }
     }
     agg
 }
@@ -169,50 +181,38 @@ fn aggregate_agent_band(
 fn append_agent_micro_stores(
     micro_stores: &mut Vec<MicroStoreCell>,
     agent: &AgentCardView,
-    live_io: &[AgentTelemetry],
+    live: Option<&AgentTelemetry>,
     fallback_p99_ms: f64,
 ) {
-    let live = live_io.iter().find(|t| t.status.node_id == agent.node_id);
     let agent_live_p99 = live
         .map(|t| latency_percentiles_ms(&t.io.latency).1)
         .unwrap_or(fallback_p99_ms);
-    let agent_maint: Vec<String> = live
-        .map(|t| {
-            t.status
-                .in_flight_maintenance
-                .iter()
-                .map(|k| k.as_str().to_owned())
-                .collect()
-        })
+    let maintenance = live
+        .map(|t| t.status.in_flight_maintenance.as_slice())
         .unwrap_or_default();
     let pressure_pct = clamp_pct(agent.memory.used_bytes, agent.memory.budget_bytes);
+    let cell = |id, memory_lease_bytes| MicroStoreCell {
+        id,
+        latency_ms: agent_live_p99,
+        pressure_pct,
+        in_flight_maintenance: maintenance.iter().map(|k| k.as_str().to_owned()).collect(),
+        memory_lease_bytes,
+    };
 
     if agent.devices.is_empty() {
-        if micro_stores.len() < MAX_MICRO_STORE_CELLS {
-            micro_stores.push(MicroStoreCell {
-                id: agent.node_id.clone(),
-                latency_ms: agent_live_p99,
-                pressure_pct,
-                in_flight_maintenance: agent_maint,
-                memory_lease_bytes: agent.memory.used_bytes,
-            });
-        }
+        micro_stores.push(cell(agent.node_id.clone(), agent.memory.used_bytes));
         return;
     }
 
-    let per_dev_mem = agent.memory.used_bytes / agent.devices.len().max(1) as u64;
-    for dev in &agent.devices {
-        if micro_stores.len() >= MAX_MICRO_STORE_CELLS {
-            break;
-        }
-        micro_stores.push(MicroStoreCell {
-            id: format!("{}:disk-{}", agent.node_id, dev.id),
-            latency_ms: agent_live_p99,
-            pressure_pct,
-            in_flight_maintenance: agent_maint.clone(),
-            memory_lease_bytes: per_dev_mem,
-        });
-    }
+    let per_dev_mem = agent.memory.used_bytes / agent.devices.len() as u64;
+    let remaining = MAX_MICRO_STORE_CELLS - micro_stores.len();
+    micro_stores.extend(
+        agent
+            .devices
+            .iter()
+            .take(remaining)
+            .map(|dev| cell(format!("{}:disk-{}", agent.node_id, dev.id), per_dev_mem)),
+    );
 }
 
 fn build_read_write_series(inp: &TelemetryInputs<'_>, io: &LiveIoAggregate) -> ReadWriteSeries {
@@ -315,3 +315,6 @@ fn map_history_points(samples: &[Sample], fallback: Option<ReadWritePoint>) -> V
         })
         .collect()
 }
+
+#[cfg(test)]
+mod tests;
