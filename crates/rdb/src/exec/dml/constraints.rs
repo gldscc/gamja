@@ -60,9 +60,7 @@ fn collect_row_unique_keys(
     values: &[RdbValue],
 ) -> Vec<(Vec<u8>, String)> {
     let mut keys = collect_unique_btree_keys(dctx, values, &BTreeSet::new());
-    if !dctx.tbl.primary_key_cols.is_empty() {
-        keys.push((row_key.to_vec(), format!("{}_pkey", dctx.tbl.name)));
-    }
+    keys.push((row_key.to_vec(), format!("{}_pkey", dctx.tbl.name)));
     keys
 }
 
@@ -246,11 +244,44 @@ impl RdbEngine {
         Ok(None)
     }
 
+    /// Reserve `old_row_key` exclusively and verify that the authoritative row bytes still match
+    /// `expected_bytes` so stale `UPDATE` / `DELETE` scans cannot corrupt rows or unique indexes.
+    fn reserve_and_revalidate_row(
+        &self,
+        dctx: &DmlTableCtx<'_>,
+        old_row_key: &[u8],
+        expected_bytes: &[u8],
+    ) -> RdbResult<()> {
+        let pkey_name = format!("{}_pkey", dctx.tbl.name);
+        self.tx_manager.reserve_unique_keys(
+            dctx.tx_id,
+            &[(old_row_key.to_vec(), pkey_name)],
+            UniqueConflictPolicy::SerializationFailure,
+        )?;
+        let current = self.read_kv_in_tx(
+            Some(dctx.tx_id),
+            dctx.db,
+            dctx.root_db_id,
+            old_row_key,
+            None,
+        )?;
+        if current.as_deref() != Some(expected_bytes) {
+            return Err(RdbError::serialization_failure(
+                "could not serialize access due to concurrent update or delete",
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn replace_row_in_tx(
         &self,
         dctx: &DmlTableCtx<'_>,
         inp: ReplaceRowInput<'_>,
     ) -> RdbResult<()> {
+        // Reserve and revalidate the existing row key FIRST so full-row updates cannot race with
+        // concurrent unique-key changes or stage mutations from a stale scan.
+        self.reserve_and_revalidate_row(dctx, inp.old_row_key, inp.old_bytes)?;
+
         let new_pk = if !dctx.tbl.primary_key_cols.is_empty() {
             let pk_vals: Vec<RdbValue> = dctx
                 .tbl
@@ -265,11 +296,10 @@ impl RdbEngine {
         let new_row_key = table_row_key(dctx.root_db_id, dctx.tbl.table_oid, &new_pk);
         let pk_changed = new_row_key != inp.old_row_key;
 
-        let mut affected_unique_keys: Vec<(Vec<u8>, String)> = Vec::new();
+        let mut freed_unique_keys: Vec<(Vec<u8>, String)> = Vec::new();
+        let mut claimed_unique_keys: Vec<(Vec<u8>, String)> = Vec::new();
         if pk_changed {
-            let pkey_name = format!("{}_pkey", dctx.tbl.name);
-            affected_unique_keys.push((inp.old_row_key.to_vec(), pkey_name.clone()));
-            affected_unique_keys.push((new_row_key.clone(), pkey_name));
+            claimed_unique_keys.push((new_row_key.clone(), format!("{}_pkey", dctx.tbl.name)));
         }
         let mut unchanged_unique_oids = BTreeSet::new();
         for ix in dctx
@@ -284,15 +314,20 @@ impl RdbEngine {
                 continue;
             }
             if let Some(k) = old_ik {
-                affected_unique_keys.push((k, ix.name.clone()));
+                freed_unique_keys.push((k, ix.name.clone()));
             }
             if let Some(k) = new_ik {
-                affected_unique_keys.push((k, ix.name.clone()));
+                claimed_unique_keys.push((k, ix.name.clone()));
             }
         }
         self.tx_manager.reserve_unique_keys(
             dctx.tx_id,
-            &affected_unique_keys,
+            &freed_unique_keys,
+            UniqueConflictPolicy::SerializationFailure,
+        )?;
+        self.tx_manager.reserve_unique_keys(
+            dctx.tx_id,
+            &claimed_unique_keys,
             UniqueConflictPolicy::UniqueViolation,
         )?;
         if pk_changed
@@ -313,7 +348,6 @@ impl RdbEngine {
         }
 
         self.delete_index_entries_filtered(dctx, inp.old_pk, inp.old_vals, &unchanged_unique_oids)?;
-        let _ = inp.old_bytes;
         let enc = encode_tuple(
             dctx.tbl.schema_version,
             dctx.col_types,
@@ -337,9 +371,13 @@ impl RdbEngine {
         dctx: &DmlTableCtx<'_>,
         row_key: &[u8],
         pk_bytes: &[u8],
+        old_bytes: &[u8],
         old_vals: &[RdbValue],
     ) -> RdbResult<()> {
-        let unique_keys = collect_row_unique_keys(dctx, row_key, old_vals);
+        // Reserve and revalidate the row BEFORE reserving/deleting unique index entries so a
+        // stale scan cannot delete an outdated index key and leave a peer's new entry orphaned.
+        self.reserve_and_revalidate_row(dctx, row_key, old_bytes)?;
+        let unique_keys = collect_unique_btree_keys(dctx, old_vals, &BTreeSet::new());
         self.tx_manager.reserve_unique_keys(
             dctx.tx_id,
             &unique_keys,

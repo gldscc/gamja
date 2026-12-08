@@ -77,6 +77,19 @@ impl PlatformTableEnsurePort for LocalEnsure {
 struct InMemSlab {
     live: Mutex<BTreeMap<u32, (Bytes, usize)>>,
     next_off: Mutex<u32>,
+    /// Optional one-shot barrier pair `(entered_scan, release_scan)` triggered on the next
+    /// `SlabPort::get` call to deterministically force a peer commit between scan and reservation.
+    pause_next_get: Mutex<Option<(Arc<std::sync::Barrier>, Arc<std::sync::Barrier>)>>,
+}
+
+impl InMemSlab {
+    fn arm_pause_next_get(
+        &self,
+        entered: Arc<std::sync::Barrier>,
+        release: Arc<std::sync::Barrier>,
+    ) {
+        *self.pause_next_get.lock() = Some((entered, release));
+    }
 }
 
 impl SlabPort for InMemSlab {
@@ -119,11 +132,18 @@ impl SlabPort for InMemSlab {
     }
 
     fn get(&self, ptr: &ExtentPtr) -> Result<Bytes> {
-        self.live
+        let bytes = self
+            .live
             .lock()
             .get(&ptr.byte_offset)
             .map(|(b, _)| b.clone())
-            .ok_or(Error::NotFound)
+            .ok_or(Error::NotFound)?;
+        let hook = self.pause_next_get.lock().take();
+        if let Some((entered, release)) = hook {
+            entered.wait();
+            release.wait();
+        }
+        Ok(bytes)
     }
 
     fn get_batch(&self, ptrs: &[ExtentPtr]) -> Result<Vec<Bytes>> {
@@ -354,7 +374,7 @@ async fn concurrent_read_committed_inserts_enforce_unique_btree_index_with_barri
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn concurrent_read_committed_updates_enforce_unique_index_and_allow_non_indexed_updates() {
+async fn concurrent_read_committed_updates_enforce_unique_index_and_same_row_ordering() {
     let dir = tempfile::tempdir().unwrap();
     let slab = Arc::new(InMemSlab::default());
     let cat_slab = Arc::new(InMemSlab::default());
@@ -453,41 +473,265 @@ async fn concurrent_read_committed_updates_enforce_unique_index_and_allow_non_in
     assert_eq!(idx.rows.len(), 1);
     assert_eq!(idx.rows[0].values[0], RdbValue::Int4(winners[0]));
 
-    // Concurrent updates to a NON-indexed column on the same row must NOT falsely fail
-    // with UniqueViolation.
-    let tx1 = engine
-        .begin_tx(&base, RdbIsolationLevel::ReadCommitted, false)
+    // Same-row READ COMMITTED ordering: a full-row non-indexed UPDATE must serialize with a
+    // concurrent UPDATE that changes the same row's unique column so the row cannot revert to
+    // the old unique value while the index stays at the new value.
+    let before = engine
+        .execute_statement(&base, "SELECT handle FROM accounts WHERE id = 1", &[])
         .await
         .unwrap();
-    let tx2 = engine
-        .begin_tx(&base, RdbIsolationLevel::ReadCommitted, false)
-        .await
-        .unwrap();
-    let mut s1 = base.clone();
-    s1.tx_id = Some(tx1.tx_id);
-    let mut s2 = base.clone();
-    s2.tx_id = Some(tx2.tx_id);
+    let initial_handle = before.rows[0].values[0].to_pg_text().unwrap();
 
-    engine
+    let same_row_start = Arc::new(Barrier::new(2));
+    let same_row_commit = Arc::new(Barrier::new(2));
+    let mut same_row_handles = Vec::new();
+    for (tag, sql) in [
+        (
+            "non_indexed",
+            "UPDATE accounts SET bio = 'updated-bio' WHERE id = 1",
+        ),
+        (
+            "unique_col",
+            "UPDATE accounts SET handle = 'renamed-row-1' WHERE id = 1",
+        ),
+    ] {
+        let eng = Arc::clone(&engine);
+        let b_start = Arc::clone(&same_row_start);
+        let b_commit = Arc::clone(&same_row_commit);
+        let sess_base = base.clone();
+        same_row_handles.push(tokio::spawn(async move {
+            let tx = eng
+                .begin_tx(&sess_base, RdbIsolationLevel::ReadCommitted, false)
+                .await
+                .unwrap();
+            let mut s = sess_base;
+            s.tx_id = Some(tx.tx_id);
+
+            b_start.wait().await;
+            let res = eng.execute_statement(&s, sql, &[]).await;
+            b_commit.wait().await;
+
+            match res {
+                Ok(_) => eng.commit_tx(&s, tx.tx_id).await.map(|()| tag),
+                Err(err) => {
+                    eng.rollback_tx(&s, tx.tx_id).await.unwrap();
+                    Err(err)
+                }
+            }
+        }));
+    }
+
+    let mut same_row_winners = Vec::new();
+    let mut same_row_conflicts = 0usize;
+    for h in same_row_handles {
+        match h.await.unwrap() {
+            Ok(tag) => same_row_winners.push(tag),
+            Err(err) => {
+                assert_eq!(
+                    err.code,
+                    RdbErrorCode::SerializationFailure,
+                    "expected SQLSTATE 40001 on concurrent same-row UPDATE, got: {err:?}"
+                );
+                same_row_conflicts += 1;
+            }
+        }
+    }
+    assert_eq!(same_row_winners.len(), 1);
+    assert_eq!(same_row_conflicts, 1);
+
+    let row1_full = engine
         .execute_statement(
-            &s1,
-            "UPDATE accounts SET bio = 'updated-1' WHERE id = 1",
+            &base,
+            "SELECT id, handle, bio FROM accounts WHERE id = 1",
             &[],
         )
         .await
         .unwrap();
-    engine
+    assert_eq!(row1_full.rows.len(), 1);
+    let final_handle = row1_full.rows[0].values[1].to_pg_text().unwrap();
+    let expected_handle = if same_row_winners[0] == "unique_col" {
+        "renamed-row-1".to_owned()
+    } else {
+        initial_handle.clone()
+    };
+    assert_eq!(final_handle, expected_handle);
+
+    let row1_by_idx = engine
         .execute_statement(
-            &s2,
-            "UPDATE accounts SET bio = 'updated-2' WHERE id = 1",
+            &base,
+            &format!("SELECT id, handle, bio FROM accounts WHERE handle = '{final_handle}'"),
             &[],
         )
         .await
         .unwrap();
-    engine.commit_tx(&s1, tx1.tx_id).await.unwrap();
-    engine.commit_tx(&s2, tx2.tx_id).await.unwrap();
+    assert_eq!(row1_by_idx.rows, row1_full.rows);
+
+    let stale_handle = if final_handle == "renamed-row-1" {
+        initial_handle
+    } else {
+        "renamed-row-1".to_owned()
+    };
+    let stale_idx = engine
+        .execute_statement(
+            &base,
+            &format!("SELECT id FROM accounts WHERE handle = '{stale_handle}'"),
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(stale_idx.rows.is_empty());
 
     assert_eq!(engine.tx_manager().active_unique_reservation_count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_update_and_delete_scans_revalidate_after_reserving_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let slab = Arc::new(InMemSlab::default());
+    let cat_slab = Arc::new(InMemSlab::default());
+    let engine = open_k4_engine(dir.path(), true, Arc::clone(&slab), Arc::clone(&cat_slab));
+    let base = default_session();
+
+    engine
+        .execute_statement(
+            &base,
+            "CREATE TABLE docs (id INT PRIMARY KEY, slug TEXT UNIQUE, note TEXT, payload TEXT)",
+            &[],
+        )
+        .await
+        .unwrap();
+
+    // Large payload (> 4 KiB) is stored in TOAST so `decode_tuple` during the DML scan invokes
+    // `SlabPort::get`, letting us deterministically commit a peer UPDATE between scan & reservation.
+    let toast_payload = "x".repeat(6144);
+    engine
+        .execute_statement(
+            &base,
+            "INSERT INTO docs VALUES (1, 'old-del', 'n1', $1), (2, 'old-upd', 'n2', $1)",
+            &[RdbValue::Text(toast_payload)],
+        )
+        .await
+        .unwrap();
+
+    // 1. Stale DELETE scan: peer updates row 1's unique slug and commits between DELETE's scan
+    //    and row reservation. DELETE must fail closed (40001) and leave the peer's row & index intact.
+    let del_entered = Arc::new(std::sync::Barrier::new(2));
+    let del_release = Arc::new(std::sync::Barrier::new(2));
+    slab.arm_pause_next_get(Arc::clone(&del_entered), Arc::clone(&del_release));
+
+    let eng_del = Arc::clone(&engine);
+    let sess_del = base.clone();
+    let del_task = tokio::spawn(async move {
+        eng_del
+            .execute_statement(&sess_del, "DELETE FROM docs WHERE id = 1", &[])
+            .await
+    });
+
+    // Wait until DELETE has scanned the stale row bytes, then commit a peer unique-key UPDATE.
+    del_entered.wait();
+    engine
+        .execute_statement(&base, "UPDATE docs SET slug = 'new-del' WHERE id = 1", &[])
+        .await
+        .unwrap();
+    del_release.wait();
+
+    let del_err = del_task.await.unwrap().unwrap_err();
+    assert_eq!(
+        del_err.code,
+        RdbErrorCode::SerializationFailure,
+        "stale DELETE must fail closed with 40001, got: {del_err:?}"
+    );
+
+    // Row 1 and its new unique index entry must remain intact, and the old slug must be reusable.
+    let row1_full = engine
+        .execute_statement(&base, "SELECT id, slug FROM docs WHERE id = 1", &[])
+        .await
+        .unwrap();
+    assert_eq!(row1_full.rows.len(), 1);
+    assert_eq!(
+        row1_full.rows[0].values[1],
+        RdbValue::Text("new-del".into())
+    );
+    let row1_idx = engine
+        .execute_statement(
+            &base,
+            "SELECT id, slug FROM docs WHERE slug = 'new-del'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row1_idx.rows, row1_full.rows);
+    engine
+        .execute_statement(
+            &base,
+            "INSERT INTO docs VALUES (101, 'old-del', 'reused', 'small')",
+            &[],
+        )
+        .await
+        .unwrap();
+
+    // 2. Stale UPDATE scan: peer updates row 2's unique slug and commits between UPDATE's scan
+    //    and row reservation. UPDATE must fail closed (40001) without overwriting the new slug.
+    let upd_entered = Arc::new(std::sync::Barrier::new(2));
+    let upd_release = Arc::new(std::sync::Barrier::new(2));
+    slab.arm_pause_next_get(Arc::clone(&upd_entered), Arc::clone(&upd_release));
+
+    let eng_upd = Arc::clone(&engine);
+    let sess_upd = base.clone();
+    let upd_task = tokio::spawn(async move {
+        eng_upd
+            .execute_statement(
+                &sess_upd,
+                "UPDATE docs SET note = 'stale-write' WHERE id = 2",
+                &[],
+            )
+            .await
+    });
+
+    upd_entered.wait();
+    engine
+        .execute_statement(&base, "UPDATE docs SET slug = 'new-upd' WHERE id = 2", &[])
+        .await
+        .unwrap();
+    upd_release.wait();
+
+    let upd_err = upd_task.await.unwrap().unwrap_err();
+    assert_eq!(
+        upd_err.code,
+        RdbErrorCode::SerializationFailure,
+        "stale UPDATE must fail closed with 40001, got: {upd_err:?}"
+    );
+
+    let row2_full = engine
+        .execute_statement(&base, "SELECT id, slug, note FROM docs WHERE id = 2", &[])
+        .await
+        .unwrap();
+    assert_eq!(row2_full.rows.len(), 1);
+    assert_eq!(
+        row2_full.rows[0].values,
+        vec![
+            RdbValue::Int4(2),
+            RdbValue::Text("new-upd".into()),
+            RdbValue::Text("n2".into()),
+        ]
+    );
+    let row2_idx = engine
+        .execute_statement(
+            &base,
+            "SELECT id, slug, note FROM docs WHERE slug = 'new-upd'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row2_idx.rows, row2_full.rows);
+    let old_upd_idx = engine
+        .execute_statement(&base, "SELECT id FROM docs WHERE slug = 'old-upd'", &[])
+        .await
+        .unwrap();
+    assert!(old_upd_idx.rows.is_empty());
+
+    assert_eq!(engine.tx_manager().active_unique_reservation_count(), 0);
+    assert_eq!(engine.tx_manager().active_tx_count(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

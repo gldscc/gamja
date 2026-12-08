@@ -426,8 +426,7 @@ impl RdbEngine {
 
             for (row_key, raw_bytes, old_vals) in rows {
                 let pk_bytes = row_key[prefix.len()..].to_vec();
-                let _ = raw_bytes;
-                self.delete_row_in_tx(&dctx, &row_key, &pk_bytes, &old_vals)?;
+                self.delete_row_in_tx(&dctx, &row_key, &pk_bytes, &raw_bytes, &old_vals)?;
                 affected += 1;
                 if !stmt.returning.is_empty() {
                     let (cols, row) = eval_projection_row(
