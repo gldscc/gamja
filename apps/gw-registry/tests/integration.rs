@@ -4,8 +4,8 @@ use auth::sigv4::sha256_hex;
 use contracts::{
     ObjectCloning, ObjectService,
     table::{
-        DeleteItemReq, PartitionDirectoryPort, PlatformTableClient, PlatformTableEnsurePort,
-        PutItemReq, ReturnValues, ScanReq, TablePort, TableScanPort,
+        PartitionDirectoryPort, PlatformTableClient, PlatformTableEnsurePort, ScanReq, TablePort,
+        TableScanPort,
         platform_specs::{registry_uploads_spec, shield_quarantine_spec},
     },
     test_support::MemTable,
@@ -763,12 +763,11 @@ async fn registry_gateway_syncs_quarantine_from_agent_and_rejects_pushes_with_40
         quarantined_at_ms: now * 1000,
         quarantined_by: "controller".into(),
     };
-    mem_tables.put_item(&PutItemReq {
-        table_id: quarantine_tid,
-        item: contracts::shield::quarantine_record_item(&q, None)?,
-        condition: None,
-        return_values: ReturnValues::None,
-    })?;
+    mem_tables.transact_write(&contracts::shield::put_quarantine_record_transact(
+        quarantine_tid,
+        &q,
+        None,
+    )?)?;
     gw.sync_quarantine_now()?;
     assert!(gw.authority().unwrap().is_quarantined("mallory"));
 
@@ -815,12 +814,10 @@ async fn registry_gateway_syncs_quarantine_from_agent_and_rejects_pushes_with_40
     assert_eq!(blocked_pull.status, 403);
 
     // 3. Clearing quarantine restores pushes cleanly.
-    mem_tables.delete_item(&DeleteItemReq {
-        table_id: quarantine_tid,
-        key: contracts::shield::quarantine_record_key("mallory"),
-        condition: None,
-        return_values: ReturnValues::None,
-    })?;
+    mem_tables.transact_write(&contracts::shield::delete_quarantine_record_transact(
+        quarantine_tid,
+        "mallory",
+    ))?;
     gw.sync_quarantine_now()?;
     assert!(!gw.authority().unwrap().is_quarantined("mallory"));
     let restored_push = client

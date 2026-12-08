@@ -25,7 +25,7 @@ mod write;
 
 pub use admission::NodeJournalAdmission;
 pub use cache::CacheTelemetry;
-pub use delta_overlay::{DEFAULT_KV_COMMIT_TIMEOUT, KvOp, OverlayFlushStats};
+pub use delta_overlay::{DEFAULT_KV_COMMIT_TIMEOUT, KvGuard, KvOp, OverlayFlushStats};
 pub use export::{Export, Row};
 pub use inner::OverlayWriteGuard;
 pub use maintenance::Maintenance;

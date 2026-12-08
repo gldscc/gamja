@@ -1,0 +1,204 @@
+//! SI write-write and SSI rw-antidependency conflict validation for committed MVCC history.
+
+use super::{
+    ReservationMode, TxState, UniqueReservationKey,
+    outbox::{encode_outbox_key, encode_outbox_record},
+};
+use crate::storage::branch_io::{
+    BranchCommitRequest, CommitOutcome, LogicalMutation, StoreCommitGuard,
+    commit_branch_mutations_locked,
+};
+use contracts::rdb::{RdbError, RdbIsolationLevel, RdbResult, RdbTxId};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+pub(super) type OutboxKvRecords = Vec<(Vec<u8>, Vec<u8>)>;
+
+pub(super) fn publish_tx_locked(
+    store_guard: &StoreCommitGuard<'_>,
+    tx: &TxState,
+    new_seq: u64,
+) -> RdbResult<(OutboxKvRecords, CommitOutcome)> {
+    if tx.writes.is_empty() && tx.outbox.is_empty() {
+        return Ok((Vec::new(), CommitOutcome::default()));
+    }
+    let mutations: Vec<LogicalMutation> = tx
+        .writes
+        .iter()
+        .map(|(k, v)| match v {
+            Some(bytes) => LogicalMutation::Put(k.clone(), bytes.clone()),
+            None => LogicalMutation::Delete(k.clone()),
+        })
+        .collect();
+
+    let mut outbox_kv: OutboxKvRecords = Vec::with_capacity(tx.outbox.len());
+    for (idx, msg) in tx.outbox.iter().enumerate() {
+        let key = encode_outbox_key(new_seq, tx.tx_id.0, idx as u32);
+        let encoded = encode_outbox_record(msg).map_err(RdbError::from_model_error)?;
+        outbox_kv.push((key, encoded));
+    }
+
+    let outcome = commit_branch_mutations_locked(
+        store_guard,
+        BranchCommitRequest {
+            store: &tx.store,
+            durability: tx.durability.as_ref(),
+            scope_id: tx.tx_id.0,
+            branch_name: tx.branch.as_deref(),
+            commit_seq: new_seq,
+            mutations: &mutations,
+            outbox_records: &outbox_kv,
+        },
+    )
+    .map_err(RdbError::from_model_error)?;
+    Ok((outbox_kv, outcome))
+}
+
+#[derive(Default)]
+pub(super) struct LockEntry {
+    pub(super) exclusive: Option<RdbTxId>,
+    pub(super) shared: BTreeSet<RdbTxId>,
+}
+
+pub(super) fn has_reservation_conflict(
+    entry: &LockEntry,
+    tx_id: RdbTxId,
+    mode: ReservationMode,
+) -> bool {
+    if let Some(holder) = entry.exclusive
+        && holder != tx_id
+    {
+        return true;
+    }
+    match mode {
+        ReservationMode::Shared => false,
+        ReservationMode::Exclusive => entry.shared.iter().any(|&h| h != tx_id),
+    }
+}
+
+pub(super) fn apply_reservation_entry(
+    entry: &mut LockEntry,
+    tx_id: RdbTxId,
+    mode: ReservationMode,
+) {
+    match mode {
+        ReservationMode::Shared => {
+            if entry.exclusive != Some(tx_id) {
+                entry.shared.insert(tx_id);
+            }
+        }
+        ReservationMode::Exclusive => {
+            entry.shared.remove(&tx_id);
+            entry.exclusive = Some(tx_id);
+        }
+    }
+}
+
+pub(super) fn release_unique_reservations_keys<'a>(
+    reservations: &mut BTreeMap<UniqueReservationKey, LockEntry>,
+    tx_id: RdbTxId,
+    keys: impl IntoIterator<Item = &'a UniqueReservationKey>,
+) {
+    for key in keys {
+        let should_remove = if let Some(entry) = reservations.get_mut(key) {
+            if entry.exclusive == Some(tx_id) {
+                entry.exclusive = None;
+            }
+            entry.shared.remove(&tx_id);
+            entry.exclusive.is_none() && entry.shared.is_empty()
+        } else {
+            false
+        };
+        if should_remove {
+            reservations.remove(key);
+        }
+    }
+}
+
+pub(super) fn downgrade_unique_reservations_to_shared<'a>(
+    reservations: &mut BTreeMap<UniqueReservationKey, LockEntry>,
+    tx_id: RdbTxId,
+    keys: impl IntoIterator<Item = &'a UniqueReservationKey>,
+) {
+    for key in keys {
+        if let Some(entry) = reservations.get_mut(key)
+            && entry.exclusive == Some(tx_id)
+        {
+            entry.exclusive = None;
+            entry.shared.insert(tx_id);
+        }
+    }
+}
+
+pub(super) fn release_locks_inner(locks: &mut BTreeMap<Vec<u8>, LockEntry>, tx_id: RdbTxId) {
+    locks.retain(|_, entry| {
+        if entry.exclusive == Some(tx_id) {
+            entry.exclusive = None;
+        }
+        entry.shared.remove(&tx_id);
+        entry.exclusive.is_some() || !entry.shared.is_empty()
+    });
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct CommittedTxRecord {
+    pub(super) commit_seq: u64,
+    pub(super) start_seq: u64,
+    pub(super) write_keys: BTreeSet<Vec<u8>>,
+    pub(super) read_keys: BTreeSet<Vec<u8>>,
+    pub(super) read_prefixes: BTreeSet<Vec<u8>>,
+}
+
+fn key_matches_reads(
+    key: &[u8],
+    read_keys: &BTreeSet<Vec<u8>>,
+    read_prefixes: &BTreeSet<Vec<u8>>,
+) -> bool {
+    if read_keys.contains(key) {
+        return true;
+    }
+    read_prefixes.iter().any(|pfx| key.starts_with(pfx))
+}
+
+pub(super) fn validate_mvcc_conflicts(
+    tx: &TxState,
+    history: &VecDeque<CommittedTxRecord>,
+) -> RdbResult<()> {
+    if tx.writes.is_empty() {
+        return Ok(());
+    }
+    for committed in history {
+        if committed.commit_seq <= tx.start_seq {
+            continue;
+        }
+        if matches!(
+            tx.isolation,
+            RdbIsolationLevel::RepeatableRead | RdbIsolationLevel::Serializable
+        ) && tx.writes.keys().any(|k| committed.write_keys.contains(k))
+        {
+            return Err(RdbError::serialization_failure(
+                "could not serialize access due to concurrent update (write-write conflict)",
+            ));
+        }
+
+        if tx.isolation == RdbIsolationLevel::Serializable {
+            let concurrent_overlap = committed.commit_seq > tx.start_seq;
+            if concurrent_overlap {
+                let tx_read_conflict = committed
+                    .write_keys
+                    .iter()
+                    .any(|wk| key_matches_reads(wk, &tx.read_keys, &tx.read_prefixes));
+                let committed_read_conflict = tx.writes.keys().any(|wk| {
+                    key_matches_reads(wk, &committed.read_keys, &committed.read_prefixes)
+                });
+                if tx_read_conflict
+                    && (committed_read_conflict || committed.start_seq <= tx.start_seq)
+                {
+                    return Err(RdbError::serialization_failure(
+                        "could not serialize access due to read/write dependencies among transactions (SSI)",
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
