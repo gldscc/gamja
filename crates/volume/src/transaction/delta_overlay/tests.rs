@@ -1005,3 +1005,79 @@ fn kv_reserve_exhaustion_fails_closed_at_floor_and_recovers_after_reclaim() -> R
     );
     Ok(())
 }
+
+#[test]
+fn commit_kv_ops_checked_is_atomic_under_concurrent_writers() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(create_store(
+        dir.path(),
+        "kv-cas.img",
+        16 << 20,
+        Limits::default(),
+    ));
+
+    // 8 threads race to claim `guard/key` when absent and write their paired payload key.
+    let barrier = Arc::new(std::sync::Barrier::new(8));
+    let mut handles = Vec::new();
+    for idx in 0..8usize {
+        let s = Arc::clone(&store);
+        let b = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            let pkey = format!("payload/{idx}");
+            let val = format!("winner-{idx}");
+            b.wait();
+            let won = s
+                .commit_kv_ops_checked(
+                    &[
+                        KvGuard::Absent(pkey.as_bytes()),
+                        KvGuard::Absent(b"guard/key"),
+                    ],
+                    &[
+                        KvOp::Put(pkey.as_bytes(), val.as_bytes()),
+                        KvOp::Put(b"guard/key", val.as_bytes()),
+                    ],
+                    DEFAULT_KV_COMMIT_TIMEOUT,
+                )
+                .unwrap();
+            (idx, won)
+        }));
+    }
+    let results: Vec<(usize, bool)> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    let winners: Vec<usize> = results
+        .iter()
+        .filter_map(|&(idx, won)| won.then_some(idx))
+        .collect();
+    assert_eq!(winners.len(), 1, "exactly one writer must win absent CAS");
+    let win = winners[0];
+    let expected = format!("winner-{win}");
+    assert_eq!(
+        store.get(b"guard/key")?.as_deref(),
+        Some(expected.as_bytes())
+    );
+    for idx in 0..8usize {
+        let pkey = format!("payload/{idx}");
+        let got = store.get(pkey.as_bytes())?;
+        if idx == win {
+            assert_eq!(got.as_deref(), Some(expected.as_bytes()));
+        } else {
+            assert!(got.is_none(), "losing writer {idx} must not write payload");
+        }
+    }
+
+    // Replacement succeeds only when guard matches the current value.
+    assert!(!store.commit_kv_ops_checked(
+        &[KvGuard::Equal(b"guard/key", b"wrong")],
+        &[KvOp::Put(b"guard/key", b"should-not-apply")],
+        DEFAULT_KV_COMMIT_TIMEOUT,
+    )?);
+    assert!(store.commit_kv_ops_checked(
+        &[KvGuard::Equal(b"guard/key", expected.as_bytes())],
+        &[KvOp::Put(b"guard/key", b"replaced")],
+        DEFAULT_KV_COMMIT_TIMEOUT,
+    )?);
+    assert_eq!(
+        store.get(b"guard/key")?.as_deref(),
+        Some(b"replaced".as_slice())
+    );
+    Ok(())
+}
