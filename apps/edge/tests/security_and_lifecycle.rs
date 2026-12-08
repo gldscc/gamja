@@ -12,8 +12,8 @@ use bytes::Bytes;
 use gamja_edge::config::{DownstreamTlsMode, EdgeConfig};
 use gamja_edge::probes::EdgeMetrics;
 use gamja_edge::router::EdgeRole;
-use gamja_edge::serve_with_shutdown;
 use gamja_edge::tls::install_rustls_ring_provider;
+use gamja_edge::{build_proxy_server, serve_with_shutdown};
 use http::{Method, Request, Response, StatusCode, header};
 use http_body_util::{BodyExt, Empty, Full};
 use hyper::body::Incoming;
@@ -196,4 +196,171 @@ async fn daemon_lifecycle_bind_failure_readiness_and_graceful_drain() {
         .await
         .expect("join");
     assert!(res.is_ok(), "daemon graceful drain should return Ok(())");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn readiness_distinguishes_proxy_listener_from_unrelated_listener() {
+    install_rustls_ring_provider();
+
+    // 1. Start an active unrelated HTTP listener on `occupied_addr` that accepts TCP
+    //    connections and responds with its own marker body. A naive TCP connect probe
+    //    would falsely see the port as connectable.
+    let unrelated_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let occupied_addr = unrelated_listener.local_addr().expect("addr");
+    let unrelated_shutdown = Arc::new(Notify::new());
+    let unrelated_shutdown_rx = Arc::clone(&unrelated_shutdown);
+    let unrelated_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = unrelated_shutdown_rx.notified() => break,
+                (tcp, _) = streaming::net::accept_resilient(&unrelated_listener) => {
+                    tokio::spawn(async move {
+                        let io = TokioIo::new(tcp);
+                        let svc = service_fn(|_req: Request<Incoming>| async {
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(Full::new(Bytes::from_static(b"unrelated-listener")))
+                                    .expect("resp"),
+                            )
+                        });
+                        let _ = AutoHttpBuilder::new(TokioExecutor::new())
+                            .serve_connection(io, svc)
+                            .await;
+                    });
+                }
+            }
+        }
+    });
+
+    // Confirm the unrelated listener is actively accepting connections on `occupied_addr`.
+    let probe_unrelated = send_h1_request(
+        occupied_addr,
+        Request::builder()
+            .uri("/console/api/snapshot")
+            .header(header::HOST, "edge.gamja.local")
+            .body(Empty::<Bytes>::new())
+            .expect("req"),
+    )
+    .await;
+    assert_eq!(probe_unrelated.status(), StatusCode::OK);
+    let unrelated_body = probe_unrelated
+        .into_body()
+        .collect()
+        .await
+        .expect("body")
+        .to_bytes();
+    assert_eq!(unrelated_body.as_ref(), b"unrelated-listener");
+
+    // 2. Starting gamja-edge on the same address MUST fail bind at startup and MUST NOT
+    //    mark readiness true even though TCP connects to `occupied_addr` succeed.
+    let dummy_upstream = free_loopback_addr();
+    let mut conflict_cfg = EdgeConfig::for_role(EdgeRole::Control);
+    conflict_cfg.bind = occupied_addr;
+    conflict_cfg.metrics_bind = Some(free_loopback_addr());
+    conflict_cfg.downstream_tls = DownstreamTlsMode::Plaintext;
+    conflict_cfg.upstream_tls = false;
+    conflict_cfg.upstreams = loopback_upstreams(dummy_upstream);
+
+    let conflict_metrics = EdgeMetrics::new(false, 0);
+    assert!(
+        build_proxy_server(&conflict_cfg, None, Arc::clone(&conflict_metrics)).is_err(),
+        "build_proxy_server must fail when an unrelated listener holds cfg.bind"
+    );
+    assert!(
+        !conflict_metrics.is_ready(),
+        "readiness must remain false when an unrelated listener occupies cfg.bind"
+    );
+    assert!(
+        serve_with_shutdown(conflict_cfg, None).is_err(),
+        "serve_with_shutdown must surface bind conflict cleanly"
+    );
+
+    unrelated_shutdown.notify_one();
+    let _ = unrelated_task.await;
+
+    // 3. Once the daemon binds its own serving socket, /readyz becomes 200, another bind on
+    //    the same address fails with AddrInUse, and requests are served by THIS proxy.
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let upstream_addr = upstream_listener.local_addr().expect("addr");
+    let upstream_shutdown = Arc::new(Notify::new());
+    let upstream_shutdown_rx = Arc::clone(&upstream_shutdown);
+    let upstream_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = upstream_shutdown_rx.notified() => break,
+                (tcp, _) = streaming::net::accept_resilient(&upstream_listener) => {
+                    tokio::spawn(async move {
+                        let io = TokioIo::new(tcp);
+                        let svc = service_fn(|_req: Request<Incoming>| async {
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(Full::new(Bytes::from_static(b"from-gamja-edge-proxy")))
+                                    .expect("resp"),
+                            )
+                        });
+                        let _ = AutoHttpBuilder::new(TokioExecutor::new())
+                            .serve_connection(io, svc)
+                            .await;
+                    });
+                }
+            }
+        }
+    });
+
+    let edge_addr = free_loopback_addr();
+    let probe_addr = free_loopback_addr();
+    let mut cfg = EdgeConfig::for_role(EdgeRole::Control);
+    cfg.bind = edge_addr;
+    cfg.metrics_bind = Some(probe_addr);
+    cfg.downstream_tls = DownstreamTlsMode::Plaintext;
+    cfg.upstream_tls = false;
+    cfg.drain_timeout_seconds = 1;
+    cfg.upstreams = loopback_upstreams(upstream_addr);
+
+    let daemon = RunningDaemon::start(cfg).await;
+
+    // This daemon holds the actual serving socket.
+    let second_bind = StdTcpListener::bind(edge_addr);
+    assert!(
+        second_bind.is_err(),
+        "gamja-edge must hold the bound serving socket while ready"
+    );
+
+    // Traffic on `edge_addr` is actually served by this proxy instance.
+    let proxied = send_h1_request(
+        edge_addr,
+        Request::builder()
+            .uri("/console/api/snapshot")
+            .header(header::HOST, "edge.gamja.local")
+            .body(Empty::<Bytes>::new())
+            .expect("req"),
+    )
+    .await;
+    assert_eq!(proxied.status(), StatusCode::OK);
+    let proxied_body = proxied
+        .into_body()
+        .collect()
+        .await
+        .expect("body")
+        .to_bytes();
+    assert_eq!(proxied_body.as_ref(), b"from-gamja-edge-proxy");
+
+    // Readiness clears on drain and daemon exits cleanly.
+    daemon.shutdown.notify_one();
+    tokio::time::timeout(
+        Duration::from_millis(600),
+        wait_for_readyz(probe_addr, StatusCode::SERVICE_UNAVAILABLE),
+    )
+    .await
+    .expect("/readyz must clear to 503 on drain");
+
+    let res = tokio::task::spawn_blocking(move || daemon.stop())
+        .await
+        .expect("join");
+    assert!(res.is_ok(), "daemon drain must exit cleanly");
+
+    upstream_shutdown.notify_one();
+    let _ = upstream_task.await;
 }
