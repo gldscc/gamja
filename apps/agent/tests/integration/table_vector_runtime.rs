@@ -229,7 +229,7 @@ fn vector_segment_inventory_retains_failed_reads_and_clears_after_delete() -> Re
         assert_eq!(segment_totals(pair.follower())?, expected);
 
         let key = VecIndexManifest::meta_key(tid, keys::deterministic_index_id("vec_idx"))?;
-        let saved = shard.store.snapshot()?.get(&key)?.unwrap();
+        let saved = shard.snapshot()?.get(&key)?.unwrap();
         // Force a manifest decode failure, then restore it before deleting the table.
         for raw in [b"corrupt manifest".as_slice(), saved.as_ref()] {
             let encoded = encode_tkv1_ops([KvBatchOp::Put(&key, raw)], 0)?;
