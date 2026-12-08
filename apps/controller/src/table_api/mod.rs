@@ -4,6 +4,8 @@ mod crud;
 mod platform;
 mod rpc;
 
+pub(crate) use platform::authorize_table_schema_peer;
+
 use crate::{
     api::{
         error_json, error_response, ok_json, propose_error_response, require_roles, run_blocking,
@@ -97,10 +99,10 @@ pub(crate) async fn handle_request(
             .await
         }
         "/v1/ctrl/tables/list" => {
-            if let Err(resp) = require_roles(req.peer.as_ref(), TABLE_READ_ROLES) {
-                return resp;
-            }
-            let peer_role = req.peer.as_ref().map(|p| p.role);
+            let peer_role = match require_roles(req.peer.as_ref(), TABLE_READ_ROLES) {
+                Ok(peer) => peer.role,
+                Err(resp) => return resp,
+            };
             let body: ListTablesRequest = match parse_optional_json_body(&req.body) {
                 Ok(v) => v,
                 Err(err) => return error_response(err),
@@ -178,12 +180,12 @@ async fn dispatch_read_with_peer<Req, F>(
 ) -> ControllerHttpResponse
 where
     Req: DeserializeOwned + Send + 'static,
-    F: FnOnce(&ConsensusEngine, Option<PeerRole>, Req) -> ControllerHttpResponse + Send + 'static,
+    F: FnOnce(&ConsensusEngine, PeerRole, Req) -> ControllerHttpResponse + Send + 'static,
 {
-    if let Err(resp) = require_roles(req.peer.as_ref(), roles) {
-        return resp;
-    }
-    let peer_role = req.peer.as_ref().map(|p| p.role);
+    let peer_role = match require_roles(req.peer.as_ref(), roles) {
+        Ok(peer) => peer.role,
+        Err(resp) => return resp,
+    };
     let body: Req = match parse_json_body(&req.body) {
         Ok(v) => v,
         Err(err) => return error_response(err),
