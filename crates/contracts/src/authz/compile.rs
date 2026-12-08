@@ -341,6 +341,7 @@ fn compile_principal_spec(raw: RawPrincipal) -> Result<PrincipalMatcher> {
             let mut allow_anonymous = false;
             let mut gamja_or_aws = Vec::new();
             let mut federated = Vec::new();
+            let mut service = Vec::new();
             for (k, vals) in map {
                 let items = vals.into_vec();
                 if items.is_empty() || items.len() > 64 {
@@ -366,6 +367,9 @@ fn compile_principal_spec(raw: RawPrincipal) -> Result<PrincipalMatcher> {
                     "Federated" => {
                         federated.extend(items);
                     }
+                    "Service" => {
+                        service.extend(items);
+                    }
                     other => {
                         return Err(Error::InvalidArgument(
                             format!("unsupported Principal key '{other}'").into(),
@@ -377,6 +381,7 @@ fn compile_principal_spec(raw: RawPrincipal) -> Result<PrincipalMatcher> {
                 allow_anonymous,
                 gamja_or_aws,
                 federated,
+                service,
             })
         }
     }

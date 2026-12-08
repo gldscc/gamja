@@ -5,8 +5,8 @@
 
 mod defs;
 pub use defs::{
-    dynamodb, gamja, gamjavector, kms, peer, pki, rds_data, rds_db, s3, secretsmanager, sqs, ssh,
-    sts, vector,
+    dynamodb, gamja, gamjavector, kms, lambda, peer, pki, rds_data, rds_db, s3, secretsmanager,
+    sqs, ssh, sts, vector,
 };
 
 /// Typed metadata describing one canonical IAM action in [`ACTION_CATALOG`].
@@ -124,6 +124,7 @@ pub const KNOWN_SERVICES: &[&str] = &[
     "ssh",
     "rds-db",
     "rds-data",
+    "lambda",
 ];
 
 /// Complete typed catalog of every non-wildcard action recognized by Gamja Authz.
@@ -183,6 +184,30 @@ pub const ACTION_CATALOG: &[ActionSpec] = &[
     spec(sqs::START_MESSAGE_MOVE_TASK, "queue", false, &[]),
     spec(sqs::CANCEL_MESSAGE_MOVE_TASK, "queue", false, &[]),
     spec(sqs::LIST_MESSAGE_MOVE_TASKS, "queue", true, &[]),
+    // lambda
+    spec(lambda::CREATE_FUNCTION, "function", false, TAG_REQ_KEYS),
+    spec(lambda::GET_FUNCTION, "function", true, &[]),
+    spec(lambda::GET_FUNCTION_CONFIGURATION, "function", true, &[]),
+    spec(lambda::LIST_FUNCTIONS, "account", true, &[]),
+    spec(lambda::UPDATE_FUNCTION_CODE, "function", false, &[]),
+    spec(
+        lambda::UPDATE_FUNCTION_CONFIGURATION,
+        "function",
+        false,
+        &[],
+    ),
+    spec(lambda::DELETE_FUNCTION, "function", false, &[]),
+    spec(lambda::INVOKE_FUNCTION, "function", false, &[]),
+    spec(lambda::PUBLISH_VERSION, "function", false, &[]),
+    spec(lambda::LIST_VERSIONS_BY_FUNCTION, "function", true, &[]),
+    spec(lambda::CREATE_ALIAS, "function", false, &[]),
+    spec(lambda::GET_ALIAS, "function", true, &[]),
+    spec(lambda::LIST_ALIASES, "function", true, &[]),
+    spec(lambda::UPDATE_ALIAS, "function", false, &[]),
+    spec(lambda::DELETE_ALIAS, "function", false, &[]),
+    spec(lambda::TAG_RESOURCE, "function", false, TAG_REQ_KEYS),
+    spec(lambda::UNTAG_RESOURCE, "function", false, TAG_REQ_KEYS),
+    spec(lambda::LIST_TAGS, "function", true, &[]),
     // dynamodb
     spec(dynamodb::CREATE_TABLE, "table", false, TAG_REQ_KEYS),
     spec(dynamodb::DESCRIBE_TABLE, "table", true, &[]),
@@ -268,7 +293,12 @@ pub const ACTION_CATALOG: &[ActionSpec] = &[
     spec("iam:DetachRolePolicy", "role", false, &[]),
     spec("iam:PutRolePolicy", "role", false, &[]),
     spec("iam:DeleteRolePolicy", "role", false, &[]),
-    spec("iam:PassRole", "role", false, &["gamja:target_role_name"]),
+    spec(
+        "iam:PassRole",
+        "role",
+        false,
+        &["gamja:target_role_name", "iam:PassedToService"],
+    ),
     spec("iam:CreateServiceAccount", "service-account", false, &[]),
     spec("iam:GetServiceAccount", "service-account", true, &[]),
     spec("iam:ListServiceAccounts", "namespace", true, &[]),

@@ -1,0 +1,516 @@
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+
+use async_trait::async_trait;
+use contracts::table::{
+    ConditionExpr, PlatformTableClient, PutItemReq, ReturnValues, TableKey, TransactWriteAction,
+    TransactWriteReq,
+    platform_specs::{lambda_aliases_spec, lambda_functions_spec, lambda_versions_spec},
+};
+
+use super::{
+    rows::{Row, RowTable, conflict, not_found, retry_item_lock},
+    service_error,
+};
+use crate::{
+    LambdaError, LambdaResult,
+    ports::{CleanupIntent, FunctionMetadataStore, Page},
+    record::{
+        AliasRecord, CodeUpdate, ConfigurationUpdate, FunctionRecord, FunctionVersionRecord,
+        VersionPublish, VersionRef,
+    },
+};
+
+const MAX_CAS_ATTEMPTS: usize = 16;
+
+#[derive(Clone)]
+pub struct PlatformFunctionMetadataStore {
+    pub(super) client: PlatformTableClient,
+    pub(super) functions: RowTable,
+    pub(super) versions: RowTable,
+    pub(super) aliases: RowTable,
+}
+
+pub(super) struct FunctionKey {
+    pub namespace: String,
+    pub name: String,
+    pub child_partition: String,
+}
+
+impl FunctionKey {
+    pub(super) fn new(namespace: &str, name: &str) -> Self {
+        Self {
+            namespace: namespace.into(),
+            name: name.into(),
+            child_partition: format!("{namespace}/{name}"),
+        }
+    }
+
+    pub fn parent(&self, store: &PlatformFunctionMetadataStore) -> TableKey {
+        store.functions.key(&self.namespace, &self.name)
+    }
+
+    pub fn version(&self, store: &PlatformFunctionMetadataStore, version: u64) -> TableKey {
+        store
+            .versions
+            .key(&self.child_partition, &version_key(version))
+    }
+
+    pub fn alias(&self, store: &PlatformFunctionMetadataStore, alias: &str) -> TableKey {
+        store.aliases.key(&self.child_partition, alias)
+    }
+}
+
+fn version_key(version: u64) -> String {
+    format!("{version:020}")
+}
+
+impl PlatformFunctionMetadataStore {
+    /// Resolve and provision the canonical Lambda platform tables. This performs blocking I/O.
+    pub fn new(client: PlatformTableClient) -> LambdaResult<Self> {
+        Ok(Self {
+            functions: RowTable::new(&client, lambda_functions_spec())?,
+            versions: RowTable::new(&client, lambda_versions_spec())?,
+            aliases: RowTable::new(&client, lambda_aliases_spec())?,
+            client,
+        })
+    }
+
+    pub(super) async fn blocking<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce(Self) -> LambdaResult<T> + Send + 'static,
+    ) -> LambdaResult<T> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || operation(store))
+            .await
+            .map_err(service_error)?
+    }
+
+    pub(super) fn require_function(&self, key: &FunctionKey) -> LambdaResult<Row<FunctionRecord>> {
+        self.functions
+            .read(&self.client, key.parent(self))?
+            .ok_or_else(|| not_found("Function", &key.name))
+    }
+
+    // Every child mutation changes the parent etag. This serializes parent deletion and
+    // reference checks against concurrent inserts and deletes, including across gateway replicas.
+    pub(super) fn replace_parent(
+        &self,
+        key: &FunctionKey,
+        previous: &Row<FunctionRecord>,
+        next: &FunctionRecord,
+    ) -> LambdaResult<TransactWriteAction> {
+        Ok(TransactWriteAction::Put {
+            table_id: self.functions.id,
+            item: self
+                .functions
+                .item(key.parent(self), next, &next.revision_id)?,
+            condition: Some(previous.cas(&previous.record.revision_id)),
+        })
+    }
+
+    pub(super) fn transact(
+        &self,
+        mut items: Vec<TransactWriteAction>,
+        parent: TransactWriteAction,
+    ) -> LambdaResult<bool> {
+        // Make the new parent etag or deletion visible after all child actions.
+        items.push(parent);
+        let request = TransactWriteReq {
+            client_request_token: None,
+            items,
+        };
+        retry_item_lock(|| self.client.tables().transact_write(&request))
+    }
+
+    pub(super) fn retry<T>(
+        &self,
+        mut operation: impl FnMut() -> LambdaResult<Option<T>>,
+    ) -> LambdaResult<T> {
+        for _ in 0..MAX_CAS_ATTEMPTS {
+            if let Some(result) = operation()? {
+                return Ok(result);
+            }
+        }
+        Err(LambdaError::PreconditionFailed(
+            "Lambda metadata changed concurrently; retry the request".into(),
+        ))
+    }
+
+    fn put(
+        &self,
+        table: &RowTable,
+        item: contracts::table::Item,
+        condition: ConditionExpr,
+    ) -> LambdaResult<bool> {
+        let request = PutItemReq {
+            table_id: table.id,
+            item,
+            condition: Some(condition),
+            return_values: ReturnValues::None,
+        };
+        retry_item_lock(|| self.client.tables().put_item(&request))
+    }
+
+    fn mutate_latest<T>(
+        &self,
+        key: &FunctionKey,
+        expected: Option<&str>,
+        transition: impl Fn(&mut FunctionRecord) -> LambdaResult<T>,
+    ) -> LambdaResult<(FunctionRecord, T)> {
+        self.retry(|| {
+            let previous = self.require_function(key)?;
+            if let Some(expected) = expected {
+                previous.record.check_revision(expected)?;
+            }
+            let mut record = previous.record.clone();
+            let result = transition(&mut record)?;
+            let item = self
+                .functions
+                .item(key.parent(self), &record, &record.revision_id)?;
+            let committed = self.put(
+                &self.functions,
+                item,
+                previous.cas(&previous.record.revision_id),
+            )?;
+            Ok(committed.then_some((record, result)))
+        })
+    }
+}
+
+#[async_trait]
+impl FunctionMetadataStore for PlatformFunctionMetadataStore {
+    async fn create_function(&self, record: FunctionRecord) -> LambdaResult<()> {
+        self.blocking(move |store| {
+            let table = &store.functions;
+            let item = table.item(
+                table.key(&record.namespace, &record.name),
+                &record,
+                &record.revision_id,
+            )?;
+            if store.put(table, item, table.existence(false))? {
+                Ok(())
+            } else {
+                Err(conflict("Function", &record.name))
+            }
+        })
+        .await
+    }
+
+    async fn get_function(
+        &self,
+        namespace: &str,
+        name: &str,
+    ) -> LambdaResult<Option<FunctionRecord>> {
+        let key = self.functions.key(namespace, name);
+        self.blocking(move |store| {
+            Ok(store
+                .functions
+                .read(&store.client, key)?
+                .map(|row| row.record))
+        })
+        .await
+    }
+
+    async fn list_functions(
+        &self,
+        namespace: &str,
+        marker: Option<&str>,
+        max_items: usize,
+    ) -> LambdaResult<Page<FunctionRecord>> {
+        let namespace = namespace.to_owned();
+        let marker = marker.map(str::to_owned);
+        self.blocking(move |store| {
+            store.functions.page(
+                &store.client,
+                &namespace,
+                marker.as_deref(),
+                max_items,
+                |_| true,
+            )
+        })
+        .await
+    }
+
+    async fn update_function_code(
+        &self,
+        namespace: &str,
+        name: &str,
+        update: CodeUpdate,
+        expected_revision_id: &str,
+    ) -> LambdaResult<FunctionRecord> {
+        let key = FunctionKey::new(namespace, name);
+        let expected = expected_revision_id.to_owned();
+        self.blocking(move |store| {
+            store.retry(|| {
+                let previous = store.require_function(&key)?;
+                previous.record.check_revision(&expected)?;
+                let mut record = previous.record.clone();
+                record.apply_code(update.clone());
+                let intent = CleanupIntent {
+                    id: record.revision_id.clone(),
+                    namespace: key.namespace.clone(),
+                    function_name: key.name.clone(),
+                    deleted_blob_keys: vec![previous.record.code.blob_key.clone()],
+                    versions: Vec::new(),
+                };
+                Ok(store
+                    .transact(
+                        vec![store.enqueue_cleanup(&intent)?],
+                        store.replace_parent(&key, &previous, &record)?,
+                    )?
+                    .then_some(record))
+            })
+        })
+        .await
+    }
+
+    async fn update_function_configuration(
+        &self,
+        namespace: &str,
+        name: &str,
+        update: ConfigurationUpdate,
+        expected_revision_id: &str,
+    ) -> LambdaResult<FunctionRecord> {
+        let key = FunctionKey::new(namespace, name);
+        let expected = expected_revision_id.to_owned();
+        self.blocking(move |store| {
+            let (record, ()) = store.mutate_latest(&key, Some(&expected), |record| {
+                record.apply_configuration(update.clone());
+                Ok(())
+            })?;
+            Ok(record)
+        })
+        .await
+    }
+
+    async fn publish_version(
+        &self,
+        namespace: &str,
+        name: &str,
+        publish: VersionPublish,
+        expected_revision_id: &str,
+    ) -> LambdaResult<FunctionVersionRecord> {
+        let key = FunctionKey::new(namespace, name);
+        let expected = expected_revision_id.to_owned();
+        self.blocking(move |store| {
+            store.retry(|| {
+                let previous = store.require_function(&key)?;
+                previous.record.check_revision(&expected)?;
+                let mut next = previous.record.clone();
+                let version = next.apply_publish(publish.clone())?;
+                let table = &store.versions;
+                let committed = store.transact(
+                    vec![TransactWriteAction::Put {
+                        table_id: table.id,
+                        item: table.item(
+                            key.version(&store, version.version),
+                            &version,
+                            &version.revision_id,
+                        )?,
+                        condition: Some(table.existence(false)),
+                    }],
+                    store.replace_parent(&key, &previous, &next)?,
+                )?;
+                Ok(committed.then_some(version))
+            })
+        })
+        .await
+    }
+
+    async fn get_version(
+        &self,
+        namespace: &str,
+        name: &str,
+        version: u64,
+    ) -> LambdaResult<Option<FunctionVersionRecord>> {
+        let key = FunctionKey::new(namespace, name).version(self, version);
+        self.blocking(move |store| {
+            Ok(store
+                .versions
+                .read(&store.client, key)?
+                .map(|row| row.record))
+        })
+        .await
+    }
+
+    async fn list_versions(
+        &self,
+        namespace: &str,
+        name: &str,
+        marker: Option<u64>,
+        max_items: usize,
+    ) -> LambdaResult<Page<FunctionVersionRecord>> {
+        let key = FunctionKey::new(namespace, name);
+        let marker = marker.map(version_key);
+        self.blocking(move |store| {
+            store.require_function(&key)?;
+            store.versions.page(
+                &store.client,
+                &key.child_partition,
+                marker.as_deref(),
+                max_items,
+                |_| true,
+            )
+        })
+        .await
+    }
+
+    async fn create_alias(&self, record: AliasRecord) -> LambdaResult<()> {
+        self.blocking(move |store| {
+            let key = FunctionKey::new(&record.namespace, &record.function_name);
+            store.write_alias(&key, &record, None)
+        })
+        .await
+    }
+
+    async fn get_alias(
+        &self,
+        namespace: &str,
+        function_name: &str,
+        alias: &str,
+    ) -> LambdaResult<Option<AliasRecord>> {
+        let key = FunctionKey::new(namespace, function_name).alias(self, alias);
+        self.blocking(move |store| {
+            Ok(store
+                .aliases
+                .read(&store.client, key)?
+                .map(|row| row.record))
+        })
+        .await
+    }
+
+    async fn list_aliases(
+        &self,
+        namespace: &str,
+        function_name: &str,
+        target: Option<VersionRef>,
+        marker: Option<&str>,
+        max_items: usize,
+    ) -> LambdaResult<Page<AliasRecord>> {
+        let key = FunctionKey::new(namespace, function_name);
+        let marker = marker.map(str::to_owned);
+        self.blocking(move |store| {
+            store.require_function(&key)?;
+            store.aliases.page(
+                &store.client,
+                &key.child_partition,
+                marker.as_deref(),
+                max_items,
+                |alias: &AliasRecord| target.is_none_or(|target| alias.target == target),
+            )
+        })
+        .await
+    }
+
+    async fn update_alias(
+        &self,
+        record: AliasRecord,
+        expected_revision_id: &str,
+    ) -> LambdaResult<()> {
+        let expected = expected_revision_id.to_owned();
+        self.blocking(move |store| {
+            let key = FunctionKey::new(&record.namespace, &record.function_name);
+            store.write_alias(&key, &record, Some(&expected))
+        })
+        .await
+    }
+
+    async fn delete_alias(
+        &self,
+        namespace: &str,
+        function_name: &str,
+        alias: &str,
+    ) -> LambdaResult<()> {
+        let key = FunctionKey::new(namespace, function_name);
+        let alias_key = key.alias(self, alias);
+        self.blocking(move |store| {
+            store.retry(|| {
+                let parent = store.require_function(&key)?;
+                let committed = store.transact(
+                    vec![store.aliases.delete(alias_key.clone(), None)],
+                    store.replace_parent(&key, &parent, &parent.record)?,
+                )?;
+                Ok(committed.then_some(()))
+            })
+        })
+        .await
+    }
+
+    async fn tag_resource(
+        &self,
+        namespace: &str,
+        name: &str,
+        tags: BTreeMap<String, String>,
+    ) -> LambdaResult<()> {
+        let key = FunctionKey::new(namespace, name);
+        self.blocking(move |store| {
+            store.mutate_latest(&key, None, |record| record.apply_tags(tags.clone()))?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn untag_resource(
+        &self,
+        namespace: &str,
+        name: &str,
+        tag_keys: &[String],
+    ) -> LambdaResult<()> {
+        let key = FunctionKey::new(namespace, name);
+        let tag_keys = tag_keys.to_vec();
+        self.blocking(move |store| {
+            store.mutate_latest(&key, None, |record| {
+                record.remove_tags(&tag_keys);
+                Ok(())
+            })?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn list_tags(
+        &self,
+        namespace: &str,
+        name: &str,
+    ) -> LambdaResult<BTreeMap<String, String>> {
+        let key = FunctionKey::new(namespace, name);
+        self.blocking(move |store| Ok(store.require_function(&key)?.record.tags))
+            .await
+    }
+
+    async fn delete_function(
+        &self,
+        namespace: &str,
+        name: &str,
+        version: Option<u64>,
+    ) -> LambdaResult<CleanupIntent> {
+        let key = FunctionKey::new(namespace, name);
+        self.blocking(move |store| {
+            store.retry(|| {
+                let parent = store.require_function(&key)?;
+                match version {
+                    Some(version) => store.delete_version(&key, &parent, version),
+                    None => store.delete_all(&key, &parent),
+                }
+            })
+        })
+        .await
+    }
+    async fn list_pending_cleanups(
+        &self,
+        marker: Option<&str>,
+        max_items: usize,
+    ) -> LambdaResult<Page<CleanupIntent>> {
+        self.cleanup_page(marker, max_items).await
+    }
+
+    async fn cleanup_ready(&self, intent: &CleanupIntent) -> LambdaResult<bool> {
+        self.cleanup_unreferenced(intent.clone()).await
+    }
+
+    async fn ack_cleanup(&self, id: &str) -> LambdaResult<()> {
+        self.remove_cleanup(id).await
+    }
+}

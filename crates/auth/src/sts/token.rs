@@ -190,6 +190,30 @@ pub(crate) fn validate_session_name(session_name: &str) -> Result<()> {
 }
 
 impl Authority {
+    /// Delete an issued STS credential and release its authority quota.
+    pub async fn revoke_sts_credential(&self, access_key_id: &str) -> Result<()> {
+        let _request = self.enter()?;
+        let key = key(access_key_id)?;
+        let result = self.delete_issued_credential(&key).await;
+        self.sts_cache.invalidate_access(access_key_id);
+        result
+    }
+
+    async fn delete_issued_credential(&self, key: &str) -> Result<()> {
+        for _ in 0..crate::cas::DEFAULT_CAS_RETRIES {
+            let Some((_, raw)) = self.json::<Issued>(key.to_owned()).await? else {
+                return Ok(());
+            };
+            match self.delete_counted(Kind::Credential, key, &raw).await {
+                Err(Error::Conflict(_)) => continue,
+                result => return result,
+            }
+        }
+        Err(Error::ResourceExhausted(
+            "STS credential revocation CAS contention".into(),
+        ))
+    }
+
     pub(super) async fn persist_issued_credentials(
         &self,
         issued: Issued,

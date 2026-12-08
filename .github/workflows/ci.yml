@@ -191,10 +191,10 @@ jobs:
           name: dashboard-ui-dist
           path: crates/dashboard/ui/dist
 
-      - name: Install system tools (lld, ruby)
+      - name: Install system tools and Lambda sandbox (lld, ruby, Bubblewrap)
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends lld ruby
+          bash scripts/ci/setup-lambda-sandbox.sh lld ruby
 
       - name: Install Helm v4.3.1
         run: |
@@ -239,7 +239,7 @@ jobs:
           python3 --version
 
       - id: build-workspace
-        name: Build workspace tests and 11 MSA binaries
+        name: Build workspace tests and 15 MSA binaries
         run: cargo build --locked --workspace --bins --tests
 
       - name: Run fast workspace test suite
@@ -312,10 +312,10 @@ jobs:
           cache: npm
           cache-dependency-path: crates/dashboard/web/package-lock.json
 
-      - name: Install lld linker
+      - name: Install lld and Bubblewrap
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends lld
+          bash scripts/ci/setup-lambda-sandbox.sh lld
 
       - uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
 
@@ -343,7 +343,7 @@ jobs:
           npm --prefix crates/dashboard/web ci --prefer-offline --no-audit --no-fund
           npm --prefix crates/dashboard/web run build
 
-      - name: Build workspace tests and 11 MSA binaries
+      - name: Build workspace tests and 15 MSA binaries
         run: cargo build --locked --workspace --bins --tests
 
       - name: Run heavy soak & throughput stress suite

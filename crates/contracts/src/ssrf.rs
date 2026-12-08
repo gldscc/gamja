@@ -16,7 +16,8 @@ pub fn is_loopback_ip(ip: IpAddr) -> bool {
 }
 
 /// Returns `true` when `ip` falls in any non-public IPv4 range (private RFC1918,
-/// link-local / cloud IMDS `169.254.0.0/16`, CGNAT `100.64.0.0/10`, unspecified,
+/// link-local / cloud IMDS `169.254.0.0/16`, CGNAT `100.64.0.0/10`, IETF protocol
+/// assignments `192.0.0.0/24`, 6to4 relay anycast `192.88.99.0/24`, unspecified,
 /// multicast, broadcast, documentation, benchmark, or reserved `240.0.0.0/4`).
 pub fn is_forbidden_ipv4(ip: Ipv4Addr) -> bool {
     let octets = ip.octets();
@@ -28,6 +29,8 @@ pub fn is_forbidden_ipv4(ip: Ipv4Addr) -> bool {
         || ip.is_broadcast()
         || ip.is_documentation()
         || (octets[0] == 100 && (octets[1] & 0b1100_0000) == 64)
+        || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
+        || (octets[0] == 192 && octets[1] == 88 && octets[2] == 99)
         || (octets[0] == 198 && (octets[1] & 0b1111_1110) == 18)
         || octets[0] >= 240
 }
@@ -39,6 +42,7 @@ const fn embedded_ipv4(segs: &[u16; 8], hi: usize, lo: usize) -> Ipv4Addr {
 
 /// Returns `true` when `ip` falls in any non-public IPv6 range (IPv4-mapped forbidden/loopback,
 /// unspecified, multicast, ULA `fc00::/7`, link-local `fe80::/10`, site-local `fec0::/10`,
+/// discard-only `100::/64`, Teredo `2001::/32`, benchmarking `2001:2::/48`,
 /// documentation `2001:db8::/32`, NAT64 `64:ff9b::/96` & `64:ff9b:1::/48` (`64:ff9b::/32`),
 /// SIIT IPv4-translated `::ffff:0:0/96`, 6to4 `2002::/16` embedding non-public IPv4, or
 /// deprecated IPv4-compatible `::/96`).
@@ -48,6 +52,9 @@ pub fn is_forbidden_ipv6(ip: Ipv6Addr) -> bool {
     }
     let segs = ip.segments();
     let seg0 = segs[0];
+    let is_discard_only = segs[..4] == [0x0100, 0, 0, 0];
+    let is_teredo = seg0 == 0x2001 && segs[1] == 0;
+    let is_benchmarking = seg0 == 0x2001 && segs[1] == 0x0002 && segs[2] == 0;
     let is_nat64_well_known = segs[..6] == [0x0064, 0xff9b, 0, 0, 0, 0];
     let is_nat64_local = seg0 == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001;
     let is_nat64_prefix = seg0 == 0x0064 && segs[1] == 0xff9b;
@@ -62,6 +69,9 @@ pub fn is_forbidden_ipv6(ip: Ipv6Addr) -> bool {
         || (seg0 & 0xfe00) == 0xfc00
         || (seg0 & 0xffc0) == 0xfe80
         || (seg0 & 0xffc0) == 0xfec0
+        || is_discard_only
+        || is_teredo
+        || is_benchmarking
         || (seg0 == 0x2001 && segs[1] == 0x0db8)
         || is_nat64_well_known
         || is_nat64_local
@@ -261,9 +271,14 @@ mod tests {
             "https://172.16.0.5/internal",
             "https://192.168.1.1/internal",
             "https://100.64.0.1/internal",
+            "https://192.0.0.1/internal",
+            "https://192.88.99.1/internal",
             "https://0.0.0.0/internal",
             "https://[fe80::1]/internal",
             "https://[fd00::1]/internal",
+            "https://[100::1]/internal",
+            "https://[2001::1]/internal",
+            "https://[2001:2::1]/internal",
             "https://[64:ff9b::169.254.169.254]/meta",
             "https://[64:ff9b::127.0.0.1]/hook",
             "https://[64:ff9b:1::10.0.0.1]/hook",
@@ -332,9 +347,19 @@ mod tests {
             "172.16.0.1",
             "192.168.1.1",
             "100.64.0.1",
+            "192.0.0.1",
+            "192.0.0.255",
+            "192.88.99.1",
+            "192.88.99.255",
             "0.0.0.0",
             "fe80::1",
             "fd00::1",
+            "100::",
+            "100::1",
+            "2001::",
+            "2001::dead:beef",
+            "2001:2::",
+            "2001:2::1",
             "::ffff:169.254.169.254",
             "64:ff9b::169.254.169.254",
             "64:ff9b::127.0.0.1",
