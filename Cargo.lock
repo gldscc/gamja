@@ -2157,6 +2157,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "kvstore"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "contracts",
+ "model",
+ "parking_lot 0.13.0",
+ "serde",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"

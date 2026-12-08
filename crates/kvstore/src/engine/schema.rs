@@ -1,0 +1,502 @@
+//! Single-authority DynamoDB keyspace schema, key encoding, and expiry rules.
+
+use std::collections::BTreeMap;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use contracts::table::order_key::{ordered_f64, ordered_i64};
+use contracts::table::{
+    AttributeValue, Item, KeyScalar, MAX_PARTITION_KEY_BYTES, MAX_SORT_KEY_BYTES, TableKey,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::resp::RespValue;
+
+/// Maximum valid logical database index (`0..=15`).
+pub const MAX_DB_INDEX: u8 = 15;
+
+/// Number of keyspace index stripes per `(namespace, cluster, db)` for bounded `SCAN`.
+pub const KEYSPACE_STRIPES: u8 = 16;
+
+/// Maximum raw user key length accepted before base64-encoding into DDB partition/sort keys.
+pub const MAX_KEY_BYTES: usize = 512;
+
+/// Maximum raw field or member length accepted before base64-encoding into DDB sort keys.
+pub const MAX_FIELD_BYTES: usize = 512;
+
+/// Maximum number of keys or pairs accepted by a single multi-key command.
+pub const MAX_CMD_KEYS: usize = 1_024;
+
+/// Maximum length of `namespace` or `cluster` identifier.
+pub const MAX_TENANT_SEGMENT_BYTES: usize = 128;
+
+/// Primary key attribute names.
+pub const ATTR_PK: &str = "pk";
+pub const ATTR_SK: &str = "sk";
+
+/// Metadata root sort key.
+pub const META_SK: &str = "M";
+
+/// Metadata and sub-row attribute names.
+pub const ATTR_TYPE: &str = "t";
+pub const ATTR_VERSION: &str = "v";
+pub const ATTR_EXP_MS: &str = "exp_ms";
+pub const ATTR_TTL_SECS: &str = "ttl_secs";
+pub const ATTR_VAL: &str = "val";
+pub const ATTR_HEAD: &str = "head";
+pub const ATTR_TAIL: &str = "tail";
+pub const ATTR_LEN: &str = "len";
+pub const ATTR_RAW_KEY: &str = "k";
+pub const ATTR_SCORE: &str = "sc";
+pub const ATTR_MEMBER: &str = "m";
+
+/// Standard error strings.
+pub const ERR_WRONGTYPE: &str = "WRONGTYPE Operation against a key holding the wrong kind of value";
+pub const ERR_NOAUTH: &str = "NOAUTH Authentication required.";
+
+/// Tenant and logical DB keyspace isolation tuple.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Keyspace {
+    /// Tenant namespace.
+    pub namespace: String,
+    /// KVStore cluster identifier within the namespace.
+    pub cluster: String,
+    /// Logical DB index (`0..=15`).
+    pub db: u8,
+}
+
+impl Keyspace {
+    /// Validate keyspace bounds and delimiter safety fail-closed.
+    pub fn validate(&self) -> Result<(), RespValue> {
+        if self.namespace.is_empty()
+            || self.namespace.len() > MAX_TENANT_SEGMENT_BYTES
+            || self.namespace.contains(':')
+        {
+            return Err(RespValue::error("ERR invalid namespace"));
+        }
+        if self.cluster.is_empty()
+            || self.cluster.len() > MAX_TENANT_SEGMENT_BYTES
+            || self.cluster.contains(':')
+        {
+            return Err(RespValue::error("ERR invalid cluster"));
+        }
+        if self.db > MAX_DB_INDEX {
+            return Err(RespValue::error("ERR DB index is out of range"));
+        }
+        Ok(())
+    }
+}
+
+/// Supported KVStore key data types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyType {
+    String,
+    Hash,
+    List,
+    Set,
+    ZSet,
+}
+
+impl KeyType {
+    /// Compact DDB attribute tag stored in `"t"`.
+    pub const fn as_tag(self) -> &'static str {
+        match self {
+            Self::String => "S",
+            Self::Hash => "H",
+            Self::List => "L",
+            Self::Set => "E",
+            Self::ZSet => "Z",
+        }
+    }
+
+    /// Parse from DDB `"t"` attribute tag.
+    pub fn from_tag(tag: &str) -> Option<Self> {
+        match tag {
+            "S" => Some(Self::String),
+            "H" => Some(Self::Hash),
+            "L" => Some(Self::List),
+            "E" => Some(Self::Set),
+            "Z" => Some(Self::ZSet),
+            _ => None,
+        }
+    }
+
+    /// Lowercase name returned by the `TYPE` command.
+    pub const fn type_name(self) -> &'static str {
+        match self {
+            Self::String => "string",
+            Self::Hash => "hash",
+            Self::List => "list",
+            Self::Set => "set",
+            Self::ZSet => "zset",
+        }
+    }
+}
+
+/// Decoded metadata root row (`sk = "M"`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyMeta {
+    pub kind: KeyType,
+    pub version: u64,
+    pub exp_ms: Option<u64>,
+    pub val: Option<Vec<u8>>,
+    pub head: i64,
+    pub tail: i64,
+    pub len: u64,
+}
+
+impl KeyMeta {
+    /// Deterministic millisecond liveness check (`exp_ms > now_ms`).
+    pub const fn is_live(&self, now_ms: u64) -> bool {
+        is_live(self.exp_ms, now_ms)
+    }
+
+    /// Monotonic version bump for O(1) expired/overwritten incarnation invalidation.
+    pub const fn next_version(prev: Option<&Self>) -> u64 {
+        match prev {
+            Some(m) => m.version.saturating_add(1),
+            None => 1,
+        }
+    }
+}
+
+/// Deterministic millisecond liveness check (`exp_ms > now_ms`).
+pub const fn is_live(exp_ms: Option<u64>, now_ms: u64) -> bool {
+    match exp_ms {
+        Some(exp) => exp > now_ms,
+        None => true,
+    }
+}
+
+/// Compute `ttl_secs` for asynchronous `TtlReaper` cleanup (`exp_ms.div_ceil(1000)`).
+pub const fn ttl_secs_for(exp_ms: u64) -> u64 {
+    exp_ms.div_ceil(1_000)
+}
+
+/// Deterministic 64-bit FNV-1a hash modulo `KEYSPACE_STRIPES` (16).
+pub fn key_stripe(raw_key: &[u8]) -> u8 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in raw_key {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    (hash % u64::from(KEYSPACE_STRIPES)) as u8
+}
+
+/// Base64 URL-safe no-pad encode.
+pub fn encode_b64(raw: &[u8]) -> String {
+    URL_SAFE_NO_PAD.encode(raw)
+}
+
+/// Base64 URL-safe no-pad decode.
+pub fn decode_b64(encoded: &str) -> Result<Vec<u8>, RespValue> {
+    URL_SAFE_NO_PAD
+        .decode(encoded)
+        .map_err(|_| RespValue::error("ERR corrupt key encoding"))
+}
+
+/// Build data partition key `d:{ns}:{cluster}:{db}:{key_b64}` with strict length validation.
+pub fn data_pk(ks: &Keyspace, key: &[u8]) -> Result<String, RespValue> {
+    ks.validate()?;
+    if key.len() > MAX_KEY_BYTES {
+        return Err(RespValue::error(format!(
+            "ERR key length {} exceeds maximum {MAX_KEY_BYTES} bytes",
+            key.len()
+        )));
+    }
+    let pk = format!(
+        "d:{}:{}:{}:{}",
+        ks.namespace,
+        ks.cluster,
+        ks.db,
+        encode_b64(key)
+    );
+    if pk.len() > MAX_PARTITION_KEY_BYTES {
+        return Err(RespValue::error("ERR partition key exceeds maximum length"));
+    }
+    Ok(pk)
+}
+
+/// Build 16-way striped keyspace index partition key `K:{ns}:{cluster}:{db}:{stripe:02}`.
+pub fn stripe_pk(ks: &Keyspace, stripe: u8) -> Result<String, RespValue> {
+    ks.validate()?;
+    if stripe >= KEYSPACE_STRIPES {
+        return Err(RespValue::error("ERR invalid keyspace stripe"));
+    }
+    let pk = format!("K:{}:{}:{}:{stripe:02}", ks.namespace, ks.cluster, ks.db);
+    if pk.len() > MAX_PARTITION_KEY_BYTES {
+        return Err(RespValue::error("ERR partition key exceeds maximum length"));
+    }
+    Ok(pk)
+}
+
+/// Validate a sort key against `MAX_SORT_KEY_BYTES`.
+fn check_sk(sk: String) -> Result<String, RespValue> {
+    if sk.len() > MAX_SORT_KEY_BYTES {
+        return Err(RespValue::error("ERR sort key exceeds maximum length"));
+    }
+    Ok(sk)
+}
+
+fn check_field_len(raw: &[u8]) -> Result<(), RespValue> {
+    if raw.len() > MAX_FIELD_BYTES {
+        return Err(RespValue::error(format!(
+            "ERR field/member length {} exceeds maximum {MAX_FIELD_BYTES} bytes",
+            raw.len()
+        )));
+    }
+    Ok(())
+}
+
+/// Hash sub-row sort key `H:{ver_hex16}:{field_b64}`.
+pub fn hash_sk(version: u64, field: &[u8]) -> Result<String, RespValue> {
+    check_field_len(field)?;
+    check_sk(format!("H:{version:016x}:{}", encode_b64(field)))
+}
+
+/// Hash version prefix `H:{ver_hex16}:`.
+pub fn hash_prefix(version: u64) -> String {
+    format!("H:{version:016x}:")
+}
+
+/// List sub-row sort key `L:{ver_hex16}:{ordered_i64_hex16}`.
+pub fn list_sk(version: u64, seq: i64) -> String {
+    format!("L:{version:016x}:{:016x}", ordered_i64(seq))
+}
+
+/// Set sub-row sort key `E:{ver_hex16}:{member_b64}`.
+pub fn set_sk(version: u64, member: &[u8]) -> Result<String, RespValue> {
+    check_field_len(member)?;
+    check_sk(format!("E:{version:016x}:{}", encode_b64(member)))
+}
+
+/// Set version prefix `E:{ver_hex16}:`.
+pub fn set_prefix(version: u64) -> String {
+    format!("E:{version:016x}:")
+}
+
+/// ZSet member sub-row sort key `ZM:{ver_hex16}:{member_b64}`.
+pub fn zset_member_sk(version: u64, member: &[u8]) -> Result<String, RespValue> {
+    check_field_len(member)?;
+    check_sk(format!("ZM:{version:016x}:{}", encode_b64(member)))
+}
+
+/// ZSet score-order sub-row sort key `ZS:{ver_hex16}:{ordered_f64_hex16}:{member_b64}`.
+pub fn zset_score_sk(version: u64, score: f64, member: &[u8]) -> Result<String, RespValue> {
+    check_field_len(member)?;
+    check_sk(format!(
+        "ZS:{version:016x}:{:016x}:{}",
+        ordered_f64(score),
+        encode_b64(member)
+    ))
+}
+
+/// ZSet score-order prefix `ZS:{ver_hex16}:`.
+pub fn zset_score_prefix(version: u64) -> String {
+    format!("ZS:{version:016x}:")
+}
+
+/// Build a DDB `TableKey` from string `pk` and `sk`.
+pub fn table_key(pk: impl Into<String>, sk: impl Into<String>) -> TableKey {
+    TableKey {
+        pk: KeyScalar::String(pk.into()),
+        sk: Some(KeyScalar::String(sk.into())),
+    }
+}
+
+/// Serialize `KeyMeta` into a DDB `Item` for `sk = "M"`.
+pub fn meta_item(pk: String, meta: &KeyMeta) -> Item {
+    let mut item = BTreeMap::new();
+    item.insert(ATTR_PK.to_owned(), AttributeValue::S(pk));
+    item.insert(ATTR_SK.to_owned(), AttributeValue::S(META_SK.to_owned()));
+    item.insert(
+        ATTR_TYPE.to_owned(),
+        AttributeValue::S(meta.kind.as_tag().to_owned()),
+    );
+    item.insert(
+        ATTR_VERSION.to_owned(),
+        AttributeValue::N(meta.version.to_string()),
+    );
+    if let Some(exp_ms) = meta.exp_ms {
+        item.insert(
+            ATTR_EXP_MS.to_owned(),
+            AttributeValue::N(exp_ms.to_string()),
+        );
+        item.insert(
+            ATTR_TTL_SECS.to_owned(),
+            AttributeValue::N(ttl_secs_for(exp_ms).to_string()),
+        );
+    }
+    if let Some(val) = &meta.val {
+        item.insert(ATTR_VAL.to_owned(), AttributeValue::B(val.clone()));
+    }
+    match meta.kind {
+        KeyType::List => {
+            item.insert(
+                ATTR_HEAD.to_owned(),
+                AttributeValue::N(meta.head.to_string()),
+            );
+            item.insert(
+                ATTR_TAIL.to_owned(),
+                AttributeValue::N(meta.tail.to_string()),
+            );
+            item.insert(ATTR_LEN.to_owned(), AttributeValue::N(meta.len.to_string()));
+        }
+        KeyType::Hash | KeyType::Set | KeyType::ZSet => {
+            item.insert(ATTR_LEN.to_owned(), AttributeValue::N(meta.len.to_string()));
+        }
+        KeyType::String => {}
+    }
+    item
+}
+
+/// Parse a DDB metadata item (`sk = "M"`) into `KeyMeta`.
+pub fn parse_meta(item: &Item) -> Result<KeyMeta, RespValue> {
+    let tag = match item.get(ATTR_TYPE) {
+        Some(AttributeValue::S(s)) => s.as_str(),
+        _ => return Err(RespValue::error("ERR corrupt key metadata: missing type")),
+    };
+    let kind = KeyType::from_tag(tag)
+        .ok_or_else(|| RespValue::error("ERR corrupt key metadata: unknown type"))?;
+    let version = get_u64_attr(item, ATTR_VERSION)?
+        .ok_or_else(|| RespValue::error("ERR corrupt key metadata: missing version"))?;
+    let exp_ms = get_u64_attr(item, ATTR_EXP_MS)?;
+    let val = match item.get(ATTR_VAL) {
+        Some(AttributeValue::B(b)) => Some(b.clone()),
+        None => None,
+        _ => return Err(RespValue::error("ERR corrupt key metadata: invalid value")),
+    };
+    let head = get_i64_attr(item, ATTR_HEAD)?.unwrap_or(0);
+    let tail = get_i64_attr(item, ATTR_TAIL)?.unwrap_or(0);
+    let len = get_u64_attr(item, ATTR_LEN)?.unwrap_or(0);
+    Ok(KeyMeta {
+        kind,
+        version,
+        exp_ms,
+        val,
+        head,
+        tail,
+        len,
+    })
+}
+
+/// Build a keyspace stripe index item for `SCAN`.
+pub fn key_index_item(
+    ks: &Keyspace,
+    key: &[u8],
+    version: u64,
+    exp_ms: Option<u64>,
+) -> Result<Item, RespValue> {
+    if key.len() > MAX_KEY_BYTES {
+        return Err(RespValue::error(format!(
+            "ERR key length {} exceeds maximum {MAX_KEY_BYTES} bytes",
+            key.len()
+        )));
+    }
+    let pk = stripe_pk(ks, key_stripe(key))?;
+    let sk = check_sk(encode_b64(key))?;
+    let mut item = BTreeMap::new();
+    item.insert(ATTR_PK.to_owned(), AttributeValue::S(pk));
+    item.insert(ATTR_SK.to_owned(), AttributeValue::S(sk));
+    item.insert(ATTR_RAW_KEY.to_owned(), AttributeValue::B(key.to_vec()));
+    item.insert(
+        ATTR_VERSION.to_owned(),
+        AttributeValue::N(version.to_string()),
+    );
+    if let Some(exp) = exp_ms {
+        item.insert(ATTR_EXP_MS.to_owned(), AttributeValue::N(exp.to_string()));
+        item.insert(
+            ATTR_TTL_SECS.to_owned(),
+            AttributeValue::N(ttl_secs_for(exp).to_string()),
+        );
+    }
+    Ok(item)
+}
+
+/// Build the `TableKey` for a keyspace stripe index entry.
+pub fn key_index_key(ks: &Keyspace, key: &[u8]) -> Result<TableKey, RespValue> {
+    if key.len() > MAX_KEY_BYTES {
+        return Err(RespValue::error(format!(
+            "ERR key length {} exceeds maximum {MAX_KEY_BYTES} bytes",
+            key.len()
+        )));
+    }
+    let pk = stripe_pk(ks, key_stripe(key))?;
+    let sk = check_sk(encode_b64(key))?;
+    Ok(table_key(pk, sk))
+}
+
+/// Extract optional `u64` attribute from a DDB `Item`.
+pub fn get_u64_attr(item: &Item, name: &str) -> Result<Option<u64>, RespValue> {
+    match item.get(name) {
+        None => Ok(None),
+        Some(AttributeValue::N(s)) => s
+            .parse::<u64>()
+            .map(Some)
+            .map_err(|_| RespValue::error(format!("ERR corrupt numeric attribute '{name}'"))),
+        _ => Err(RespValue::error(format!(
+            "ERR corrupt attribute type for '{name}'"
+        ))),
+    }
+}
+
+/// Extract optional `i64` attribute from a DDB `Item`.
+pub fn get_i64_attr(item: &Item, name: &str) -> Result<Option<i64>, RespValue> {
+    match item.get(name) {
+        None => Ok(None),
+        Some(AttributeValue::N(s)) => s
+            .parse::<i64>()
+            .map(Some)
+            .map_err(|_| RespValue::error(format!("ERR corrupt integer attribute '{name}'"))),
+        _ => Err(RespValue::error(format!(
+            "ERR corrupt attribute type for '{name}'"
+        ))),
+    }
+}
+
+/// Parse an ASCII base-10 `i64` command argument.
+pub fn parse_i64_arg(raw: &[u8]) -> Result<i64, RespValue> {
+    let s = std::str::from_utf8(raw)
+        .map_err(|_| RespValue::error("ERR value is not an integer or out of range"))?;
+    s.parse::<i64>()
+        .map_err(|_| RespValue::error("ERR value is not an integer or out of range"))
+}
+
+/// Parse an ASCII `f64` command argument, rejecting `NaN` fail-closed and normalizing `-0.0`.
+pub fn parse_f64_arg(raw: &[u8]) -> Result<f64, RespValue> {
+    let s =
+        std::str::from_utf8(raw).map_err(|_| RespValue::error("ERR value is not a valid float"))?;
+    let v = match s.to_ascii_lowercase().as_str() {
+        "inf" | "+inf" | "infinity" | "+infinity" => f64::INFINITY,
+        "-inf" | "-infinity" => f64::NEG_INFINITY,
+        _ => s
+            .parse::<f64>()
+            .map_err(|_| RespValue::error("ERR value is not a valid float"))?,
+    };
+    if v.is_nan() {
+        return Err(RespValue::error("ERR value is not a valid float"));
+    }
+    Ok(if v == 0.0 { 0.0 } else { v })
+}
+
+/// Normalize Redis-style inclusive `[start, stop]` indices (supporting negatives) against `len`.
+pub fn normalize_range(start: i64, stop: i64, len: u64) -> Option<(usize, usize)> {
+    let len_i64 = i64::try_from(len).ok()?;
+    if len_i64 == 0 {
+        return None;
+    }
+    let s = if start < 0 {
+        (len_i64 + start).max(0)
+    } else {
+        start
+    };
+    let e = if stop < 0 {
+        len_i64 + stop
+    } else {
+        stop.min(len_i64 - 1)
+    };
+    if s > e || s >= len_i64 || e < 0 {
+        return None;
+    }
+    Some((usize::try_from(s).ok()?, usize::try_from(e).ok()?))
+}

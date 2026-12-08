@@ -80,6 +80,7 @@ const WORKSPACE_LAYERS: &[(&str, Layer)] = &[
     ("webdav", Layer::L5Protocols),
     ("function", Layer::L5Protocols),
     ("id-vault", Layer::L5Protocols),
+    ("kvstore", Layer::L5Protocols),
     // L6: MSA binaries & benchmark CLI
     ("gamja", Layer::L6Binaries),
     ("gamja-agent", Layer::L6Binaries),
@@ -140,6 +141,7 @@ const PROTOCOL_AND_CONTROL: &[&str] = &[
     "webdav",
     "function",
     "id-vault",
+    "kvstore",
 ];
 
 const PROTOCOL_GATEWAYS: &[&str] = &[
@@ -148,6 +150,7 @@ const PROTOCOL_GATEWAYS: &[&str] = &[
     "registry",
     "webdav",
     "function",
+    "kvstore",
     "gamja-gw-s3",
     "gamja-gw-sqs",
     "gamja-gw-function",
