@@ -15,7 +15,8 @@ pub use tx_state::{BeginTxParams, RowLockMode, StagedVectorOp, StatementCheckpoi
 
 use crate::{
     storage::branch_io::{
-        LogicalMutation, commit_branch_mutations_durable, read_persisted_commit_seq,
+        BranchCommitRequest, CommitOutcome, LogicalMutation, StoreCommitGuard,
+        commit_branch_mutations_locked, read_persisted_commit_seq, store_commit_lock,
         superseded_intra_tx_toast,
     },
     vector_idx::VectorIndexRegistry,
@@ -24,6 +25,7 @@ use contracts::{
     rdb::{RdbError, RdbIsolationLevel, RdbResult, RdbTxId},
     slab::SlabPort,
     sqs::SqsPort,
+    storage::KvDurabilityPort,
 };
 use model::{
     cache::ShardedCache,
@@ -115,9 +117,36 @@ impl TxManager {
         self.commit_seq.load(Ordering::Acquire)
     }
 
-    /// Allocate the next monotonic commit sequence for DDL mutations (`TRUNCATE`/`DROP` under branch pins).
-    pub fn next_ddl_commit_seq(&self) -> u64 {
-        self.commit_seq.fetch_add(1, Ordering::AcqRel) + 1
+    /// Atomically allocate the next monotonic DDL `commit_seq` and publish `mutations` to `store`
+    /// under the authoritative per-store commit serialization boundary.
+    pub fn commit_ddl_mutations(
+        &self,
+        store: &Arc<Store>,
+        durability: &dyn KvDurabilityPort,
+        scope_id: Option<u64>,
+        branch_name: Option<&str>,
+        mutations: &[LogicalMutation],
+    ) -> RdbResult<CommitOutcome> {
+        if mutations.is_empty() {
+            return Ok(CommitOutcome::default());
+        }
+        let store_lock = store_commit_lock(store);
+        let store_guard = store_lock.lock();
+        self.ensure_store_seq_recovered(store)?;
+        let seq = self.commit_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        commit_branch_mutations_locked(
+            &store_guard,
+            BranchCommitRequest {
+                store,
+                durability,
+                scope_id: scope_id.unwrap_or(seq),
+                branch_name,
+                commit_seq: seq,
+                mutations,
+                outbox_records: &[],
+            },
+        )
+        .map_err(RdbError::from_model_error)
     }
 
     pub fn active_tx_count(&self) -> usize {
@@ -270,75 +299,73 @@ impl TxManager {
         sqs: Option<&Arc<dyn SqsPort>>,
         vector_indexes: &VectorIndexRegistry,
     ) -> RdbResult<u64> {
-        let (mut tx, new_seq) = {
-            let mut guard = self.inner.lock();
-            let tx = guard.active.remove(&tx_id).ok_or_else(|| {
+        // Peek the target store before acquiring the per-store commit lock so we always follow
+        // canonical lock order: `StoreCommitGuard` (Level 1) -> `TxManager::inner` (Level 2)
+        // -> `Store` / `KvDurabilityPort` (Level 3).
+        let store = {
+            let guard = self.inner.lock();
+            let tx = guard.active.get(&tx_id).ok_or_else(|| {
                 RdbError::undefined_object(format!("transaction {} is not active", tx_id.0))
             })?;
-            release_locks_inner(&mut guard.locks, tx_id);
-
-            if !tx.outbox.is_empty() && sqs.is_none() {
-                drop(guard);
-                drop(tx);
-                return Err(RdbError::feature_not_supported(
-                    "aws_sqs extension requires SqsPort wiring",
-                ));
-            }
-
-            if let Err(conflict) = validate_mvcc_conflicts(&tx, &guard.history) {
-                drop(guard);
-                drop(tx);
-                return Err(conflict);
-            }
-
-            let new_seq = if tx.writes.is_empty() && tx.outbox.is_empty() {
-                self.commit_seq.load(Ordering::Acquire)
-            } else {
-                self.commit_seq.fetch_add(1, Ordering::AcqRel) + 1
-            };
-
-            if !tx.writes.is_empty() || tx.isolation == RdbIsolationLevel::Serializable {
-                let rec = CommittedTxRecord {
-                    commit_seq: new_seq,
-                    start_seq: tx.start_seq,
-                    write_keys: tx.writes.keys().cloned().collect(),
-                    read_keys: tx.read_keys.clone(),
-                    read_prefixes: tx.read_prefixes.clone(),
-                };
-                if guard.history.len() >= MAX_COMMIT_HISTORY {
-                    guard.history.pop_front();
-                }
-                guard.history.push_back(rec);
-            }
-            (tx, new_seq)
+            Arc::clone(&tx.store)
         };
 
-        let mutations: Vec<LogicalMutation> = tx
-            .writes
-            .iter()
-            .map(|(k, v)| match v {
-                Some(bytes) => LogicalMutation::Put(k.clone(), bytes.clone()),
-                None => LogicalMutation::Delete(k.clone()),
-            })
-            .collect();
+        // Synchronous store-serialized commit phase. `store_guard` is explicitly released before
+        // any error propagation (`StagedExtents::drop`) and before async SQS outbox dispatch.
+        let (mut tx, new_seq, outbox_kv, outcome) = {
+            let store_lock = store_commit_lock(&store);
+            let store_guard = store_lock.lock();
 
-        let mut outbox_kv: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(tx.outbox.len());
-        for (idx, msg) in tx.outbox.iter().enumerate() {
-            let key = encode_outbox_key(new_seq, tx.tx_id.0, idx as u32);
-            let encoded = encode_outbox_record(msg).map_err(RdbError::from_model_error)?;
-            outbox_kv.push((key, encoded));
-        }
+            let (tx, new_seq) = {
+                let mut guard = self.inner.lock();
+                let tx = guard.active.remove(&tx_id).ok_or_else(|| {
+                    RdbError::undefined_object(format!("transaction {} is not active", tx_id.0))
+                })?;
+                release_locks_inner(&mut guard.locks, tx_id);
 
-        let outcome = commit_branch_mutations_durable(
-            &tx.store,
-            tx.durability.as_ref(),
-            tx.tx_id.0,
-            tx.branch.as_deref(),
-            new_seq,
-            &mutations,
-            &outbox_kv,
-        )
-        .map_err(RdbError::from_model_error)?;
+                if !tx.outbox.is_empty() && sqs.is_none() {
+                    drop(guard);
+                    drop(store_guard);
+                    drop(tx);
+                    return Err(RdbError::feature_not_supported(
+                        "aws_sqs extension requires SqsPort wiring",
+                    ));
+                }
+
+                if let Err(conflict) = validate_mvcc_conflicts(&tx, &guard.history) {
+                    drop(guard);
+                    drop(store_guard);
+                    drop(tx);
+                    return Err(conflict);
+                }
+
+                let new_seq = if tx.writes.is_empty() && tx.outbox.is_empty() {
+                    self.commit_seq.load(Ordering::Acquire)
+                } else {
+                    self.commit_seq.fetch_add(1, Ordering::AcqRel) + 1
+                };
+
+                if !tx.writes.is_empty() || tx.isolation == RdbIsolationLevel::Serializable {
+                    let rec = CommittedTxRecord {
+                        commit_seq: new_seq,
+                        start_seq: tx.start_seq,
+                        write_keys: tx.writes.keys().cloned().collect(),
+                        read_keys: tx.read_keys.clone(),
+                        read_prefixes: tx.read_prefixes.clone(),
+                    };
+                    if guard.history.len() >= MAX_COMMIT_HISTORY {
+                        guard.history.pop_front();
+                    }
+                    guard.history.push_back(rec);
+                }
+                (tx, new_seq)
+            };
+
+            let publish_res = publish_tx_locked(&store_guard, &tx, new_seq);
+            drop(store_guard);
+            let (outbox_kv, outcome) = publish_res?;
+            (tx, new_seq, outbox_kv, outcome)
+        };
 
         // KV commit succeeded: disarm the RAII guard and compute exact unreferenced TOAST
         // pointers (intra-tx superseded allocations + unpinned pre-image pointers).
@@ -392,6 +419,48 @@ impl TxManager {
         drop(tx);
         Ok(())
     }
+}
+
+type OutboxKvRecords = Vec<(Vec<u8>, Vec<u8>)>;
+
+fn publish_tx_locked(
+    store_guard: &StoreCommitGuard<'_>,
+    tx: &TxState,
+    new_seq: u64,
+) -> RdbResult<(OutboxKvRecords, CommitOutcome)> {
+    if tx.writes.is_empty() && tx.outbox.is_empty() {
+        return Ok((Vec::new(), CommitOutcome::default()));
+    }
+    let mutations: Vec<LogicalMutation> = tx
+        .writes
+        .iter()
+        .map(|(k, v)| match v {
+            Some(bytes) => LogicalMutation::Put(k.clone(), bytes.clone()),
+            None => LogicalMutation::Delete(k.clone()),
+        })
+        .collect();
+
+    let mut outbox_kv: OutboxKvRecords = Vec::with_capacity(tx.outbox.len());
+    for (idx, msg) in tx.outbox.iter().enumerate() {
+        let key = encode_outbox_key(new_seq, tx.tx_id.0, idx as u32);
+        let encoded = encode_outbox_record(msg).map_err(RdbError::from_model_error)?;
+        outbox_kv.push((key, encoded));
+    }
+
+    let outcome = commit_branch_mutations_locked(
+        store_guard,
+        BranchCommitRequest {
+            store: &tx.store,
+            durability: tx.durability.as_ref(),
+            scope_id: tx.tx_id.0,
+            branch_name: tx.branch.as_deref(),
+            commit_seq: new_seq,
+            mutations: &mutations,
+            outbox_records: &outbox_kv,
+        },
+    )
+    .map_err(RdbError::from_model_error)?;
+    Ok((outbox_kv, outcome))
 }
 
 fn reap_idle_locked(guard: &mut TxManagerInner, now_ms: u64, idle_timeout_ms: u64) -> Vec<TxState> {

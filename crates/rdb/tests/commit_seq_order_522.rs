@@ -1,0 +1,1148 @@
+//! Regression & concurrency tests for GitHub issue #522:
+//! Preserve monotonic commit sequence order, history pre-image chaining, and `AS OF SYSTEM TIME`
+//! accuracy across concurrent writes, COW branches, and store reopen on a `K = 4` cluster.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use bytes::Bytes;
+use contracts::{
+    rdb::{RdbIsolationLevel, RdbPort, RdbSessionContext, RdbValue},
+    slab::{Codec, CompactReport, ContentId, ExtentPtr, SlabId, SlabPort},
+    storage::KvDurabilityPort,
+    table::{
+        EnsurePlatformTablesReply, EnsurePlatformTablesRequest, EnsuredPlatformTable,
+        PlatformTableClient, PlatformTableEnsurePort, TableId, TableName, TablePort,
+    },
+};
+use model::{Error, Result, cdc::Sketch};
+use parking_lot::{Condvar, Mutex};
+use rdb::{
+    RdbConfig, RdbEngine, RdbStoreRouter, shard_key_for_database,
+    storage::branch_io::{
+        BranchCommitRequest, LogicalMutation, StoreCommitLock, commit_branch_mutations_locked,
+        read_persisted_commit_seq, store_commit_lock,
+    },
+};
+use std::{
+    collections::BTreeMap,
+    io::Read,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+use table::engine::TableEngine;
+use volume::{Limits, Store, device::Group};
+
+const SHARD_COUNT: usize = 4;
+
+struct LocalEnsure(Arc<TableEngine>);
+
+impl PlatformTableEnsurePort for LocalEnsure {
+    fn ensure_platform_tables(
+        &self,
+        req: &EnsurePlatformTablesRequest,
+    ) -> Result<EnsurePlatformTablesReply> {
+        let mut next_id = self
+            .0
+            .list_tables()?
+            .iter()
+            .map(|s| s.id.get())
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let mut tables = Vec::with_capacity(req.tables.len());
+        for spec in &req.tables {
+            let name = TableName::parse(&spec.name)?;
+            match self.0.get_table_schema_by_name(&name) {
+                Ok(existing) => tables.push(EnsuredPlatformTable {
+                    table_id: existing.id,
+                    name: existing.name.clone(),
+                    service: spec.service,
+                    created: false,
+                }),
+                Err(Error::NotFound) => {
+                    let id = TableId(next_id);
+                    next_id += 1;
+                    let schema = spec.to_table_schema(id, 1)?;
+                    self.0.create_table(&schema)?;
+                    tables.push(EnsuredPlatformTable {
+                        table_id: id,
+                        name: schema.name,
+                        service: spec.service,
+                        created: true,
+                    });
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(EnsurePlatformTablesReply { tables })
+    }
+}
+
+#[derive(Default)]
+struct InMemSlab {
+    live: Mutex<BTreeMap<u32, (Bytes, usize)>>,
+    next_off: Mutex<u32>,
+}
+
+impl SlabPort for InMemSlab {
+    fn put(&self, raw: &[u8]) -> Result<ExtentPtr> {
+        let mut off = self.next_off.lock();
+        let cur = *off;
+        *off = cur.saturating_add(raw.len() as u32 + 64);
+        self.live
+            .lock()
+            .insert(cur, (Bytes::copy_from_slice(raw), 1));
+        Ok(ExtentPtr {
+            content_id: ContentId::from_bytes(raw),
+            slab_id: SlabId(1),
+            byte_offset: cur,
+            stored_len: raw.len() as u32,
+            raw_len: raw.len() as u32,
+            codec: Codec::Raw,
+            delta_base: None,
+        })
+    }
+
+    fn put_batch(&self, chunks: &[(&[u8], Sketch)]) -> Result<Vec<ExtentPtr>> {
+        chunks.iter().map(|(raw, _)| self.put(raw)).collect()
+    }
+
+    fn put_stream(&self, _input: &mut dyn Read) -> Result<Vec<ExtentPtr>> {
+        Ok(Vec::new())
+    }
+
+    fn put_aligned(&self, raw: &[u8], _frame: usize) -> Result<Vec<ExtentPtr>> {
+        Ok(vec![self.put(raw)?])
+    }
+
+    fn pin(&self, ptr: &ExtentPtr) -> Result<ExtentPtr> {
+        if let Some((_, rc)) = self.live.lock().get_mut(&ptr.byte_offset) {
+            *rc += 1;
+            return Ok(*ptr);
+        }
+        Err(Error::NotFound)
+    }
+
+    fn get(&self, ptr: &ExtentPtr) -> Result<Bytes> {
+        self.live
+            .lock()
+            .get(&ptr.byte_offset)
+            .map(|(b, _)| b.clone())
+            .ok_or(Error::NotFound)
+    }
+
+    fn get_batch(&self, ptrs: &[ExtentPtr]) -> Result<Vec<Bytes>> {
+        ptrs.iter().map(|p| self.get(p)).collect()
+    }
+
+    fn release(&self, ptr: &ExtentPtr) -> Result<()> {
+        let mut live = self.live.lock();
+        if let Some((_, rc)) = live.get_mut(&ptr.byte_offset) {
+            *rc = rc.saturating_sub(1);
+            if *rc == 0 {
+                live.remove(&ptr.byte_offset);
+            }
+        }
+        Ok(())
+    }
+
+    fn compact(&self) -> Result<CompactReport> {
+        Ok(CompactReport::default())
+    }
+}
+
+/// Deterministic bounded handshake coordinating two concurrent commits on the same store.
+///
+/// 1. Worker 1 pauses in `before_write(first_scope)` and signals `first_paused`.
+/// 2. Worker 2 waits for `first_paused` and invokes `commit_tx`.
+/// 3. Worker 1 waits until EITHER:
+///    - `store_lock.contended_waiters() > baseline_waiters` (positive proof that Worker 2
+///      actually attempted entry at the per-store serialization boundary while Worker 1 held it),
+///    - OR `competing_overtook` is set by `after_commit(second_scope)` (meaning serialization was
+///      bypassed and Worker 2 published first, waking Worker 1 immediately for reverse publication).
+/// 4. If neither is observed before the bounded deadline, `pause_first_in_before_write` fails with
+///    `Error::Conflict` so a descheduled worker or bypassed boundary can never silently pass.
+struct CompetingCommitHandshake {
+    first_scope: u64,
+    second_scope: u64,
+    store_lock: StoreCommitLock,
+    baseline_waiters: u64,
+    state: Mutex<HandshakeState>,
+    cv: Condvar,
+}
+
+#[derive(Default)]
+struct HandshakeState {
+    first_paused: bool,
+    first_resumed: bool,
+    contention_observed: bool,
+    competing_overtook: bool,
+}
+
+impl CompetingCommitHandshake {
+    fn new(first_scope: u64, second_scope: u64, store_lock: StoreCommitLock) -> Self {
+        let baseline_waiters = store_lock.contended_waiters();
+        Self {
+            first_scope,
+            second_scope,
+            store_lock,
+            baseline_waiters,
+            state: Mutex::new(HandshakeState::default()),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn wait_for_first_paused(&self) {
+        let mut st = self.state.lock();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !st.first_paused {
+            assert!(
+                !self.cv.wait_until(&mut st, deadline).timed_out(),
+                "timed out waiting for first commit (scope {}) to pause in before_write",
+                self.first_scope,
+            );
+        }
+    }
+
+    fn pause_first_in_before_write(&self) -> Result<()> {
+        let mut st = self.state.lock();
+        st.first_paused = true;
+        self.cv.notify_all();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if st.competing_overtook {
+                st.first_resumed = true;
+                return Ok(());
+            }
+            if self.store_lock.contended_waiters() > self.baseline_waiters {
+                st.contention_observed = true;
+                st.first_resumed = true;
+                return Ok(());
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                st.first_resumed = true;
+                return Err(Error::conflict(
+                    "timed out without observing competing commit contention at StoreCommitLock",
+                ));
+            }
+            let step = (now + Duration::from_millis(1)).min(deadline);
+            let _ = self.cv.wait_until(&mut st, step);
+        }
+    }
+
+    fn note_second_published(&self) {
+        let mut st = self.state.lock();
+        if st.first_paused && !st.first_resumed {
+            st.competing_overtook = true;
+            self.cv.notify_all();
+        }
+    }
+
+    fn contention_observed(&self) -> bool {
+        self.state.lock().contention_observed
+    }
+
+    fn competing_overtook(&self) -> bool {
+        self.state.lock().competing_overtook
+    }
+}
+
+/// Bounded 2-party rendezvous that fails promptly with a clear error instead of hanging
+/// if a global lock regression prevents two independent shards from publishing concurrently.
+struct TimedRendezvous {
+    timeout: Duration,
+    state: Mutex<RendezvousState>,
+    cv: Condvar,
+}
+
+#[derive(Default)]
+struct RendezvousState {
+    arrived: usize,
+    timed_out: bool,
+}
+
+impl TimedRendezvous {
+    fn new(timeout: Duration) -> Self {
+        Self {
+            timeout,
+            state: Mutex::new(RendezvousState::default()),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn arrive(&self) -> Result<()> {
+        let mut st = self.state.lock();
+        st.arrived += 1;
+        if st.arrived >= 2 {
+            self.cv.notify_all();
+            return Ok(());
+        }
+        let deadline = std::time::Instant::now() + self.timeout;
+        while st.arrived < 2 && !st.timed_out {
+            if self.cv.wait_until(&mut st, deadline).timed_out() {
+                st.timed_out = true;
+                self.cv.notify_all();
+                return Err(Error::conflict(format!(
+                    "cross-shard commits failed to reach before_write concurrently within {:?} (global lock regression)",
+                    self.timeout
+                )));
+            }
+        }
+        if st.arrived >= 2 {
+            Ok(())
+        } else {
+            Err(Error::conflict(
+                "cross-shard rendezvous aborted after peer timed out",
+            ))
+        }
+    }
+}
+
+/// Configurable `KvDurabilityPort` used to inject deterministic handshakes into `before_write`
+/// and assert mutual exclusion + publication order per shard store.
+struct BarrierDurabilityPort {
+    in_flight: AtomicUsize,
+    max_in_flight: AtomicUsize,
+    published_scopes: Mutex<Vec<u64>>,
+    handshake: Mutex<Option<Arc<CompetingCommitHandshake>>>,
+    parallel_rendezvous: Mutex<Option<Arc<TimedRendezvous>>>,
+}
+
+impl BarrierDurabilityPort {
+    fn new() -> Self {
+        Self {
+            in_flight: AtomicUsize::new(0),
+            max_in_flight: AtomicUsize::new(0),
+            published_scopes: Mutex::new(Vec::new()),
+            handshake: Mutex::new(None),
+            parallel_rendezvous: Mutex::new(None),
+        }
+    }
+
+    fn arm_handshake(&self, handshake: Arc<CompetingCommitHandshake>) {
+        *self.handshake.lock() = Some(handshake);
+    }
+
+    fn arm_parallel_rendezvous(&self, rendezvous: Arc<TimedRendezvous>) {
+        *self.parallel_rendezvous.lock() = Some(rendezvous);
+    }
+
+    fn reset_metrics(&self) {
+        self.max_in_flight.store(0, Ordering::SeqCst);
+        self.published_scopes.lock().clear();
+        *self.handshake.lock() = None;
+    }
+
+    fn max_in_flight(&self) -> usize {
+        self.max_in_flight.load(Ordering::SeqCst)
+    }
+
+    fn published_scopes(&self) -> Vec<u64> {
+        self.published_scopes.lock().clone()
+    }
+}
+
+impl KvDurabilityPort for BarrierDurabilityPort {
+    fn before_write(&self, scope_id: u64) -> Result<()> {
+        let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max_in_flight.fetch_max(cur, Ordering::SeqCst);
+
+        let maybe_hs = self
+            .handshake
+            .lock()
+            .as_ref()
+            .filter(|hs| hs.first_scope == scope_id)
+            .cloned();
+        if let Some(hs) = maybe_hs {
+            hs.pause_first_in_before_write()?;
+        }
+
+        let maybe_rendezvous = self.parallel_rendezvous.lock().take();
+        if let Some(rendezvous) = maybe_rendezvous
+            && let Err(err) = rendezvous.arrive()
+        {
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn after_commit(&self, scope_id: u64, _new_generation: u64) -> Result<()> {
+        self.published_scopes.lock().push(scope_id);
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        let maybe_hs = self
+            .handshake
+            .lock()
+            .as_ref()
+            .filter(|hs| hs.second_scope == scope_id)
+            .cloned();
+        if let Some(hs) = maybe_hs {
+            hs.note_second_published();
+        }
+        Ok(())
+    }
+}
+
+struct K4BarrierRouter {
+    stores: Vec<Arc<Store>>,
+    durabilities: Vec<Arc<BarrierDurabilityPort>>,
+}
+
+impl K4BarrierRouter {
+    fn shard_index(shard_key: &[u8], shard_count: usize) -> usize {
+        let hash = blake3::hash(shard_key);
+        (hash.as_bytes()[0] as usize) % shard_count
+    }
+
+    fn durability_for(&self, store: &Store) -> Arc<BarrierDurabilityPort> {
+        let idx = self
+            .stores
+            .iter()
+            .position(|s| s.id() == store.id())
+            .expect("store must belong to router");
+        Arc::clone(&self.durabilities[idx])
+    }
+}
+
+impl RdbStoreRouter for K4BarrierRouter {
+    fn store_for_shard(&self, shard_key: &[u8]) -> Result<Arc<Store>> {
+        let idx = Self::shard_index(shard_key, self.stores.len());
+        Ok(Arc::clone(&self.stores[idx]))
+    }
+
+    fn durability_for_store(&self, store: &Store) -> Result<Arc<dyn KvDurabilityPort>> {
+        Ok(self.durability_for(store) as Arc<dyn KvDurabilityPort>)
+    }
+
+    fn all_stores(&self) -> Vec<Arc<Store>> {
+        self.stores.clone()
+    }
+}
+
+struct TestCluster {
+    dir: tempfile::TempDir,
+    shard_paths: Vec<PathBuf>,
+    cat_path: PathBuf,
+    stores: Vec<Arc<Store>>,
+    _cat_store: Arc<Store>,
+    router: Arc<K4BarrierRouter>,
+    slab: Arc<InMemSlab>,
+    cat_slab: Arc<InMemSlab>,
+    engine: Arc<RdbEngine>,
+}
+
+impl TestCluster {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let shard_paths: Vec<PathBuf> = (0..SHARD_COUNT)
+            .map(|i| dir.path().join(format!("shard-{i}.img")))
+            .collect();
+        let cat_path = dir.path().join("catalog.img");
+        let slab = Arc::new(InMemSlab::default());
+        let cat_slab = Arc::new(InMemSlab::default());
+        let (stores, cat_store, router, engine) =
+            Self::open_inner(&shard_paths, &cat_path, true, &slab, &cat_slab);
+        Self {
+            dir,
+            shard_paths,
+            cat_path,
+            stores,
+            _cat_store: cat_store,
+            router,
+            slab,
+            cat_slab,
+            engine,
+        }
+    }
+
+    fn open_inner(
+        shard_paths: &[PathBuf],
+        cat_path: &Path,
+        create: bool,
+        slab: &Arc<InMemSlab>,
+        cat_slab: &Arc<InMemSlab>,
+    ) -> (
+        Vec<Arc<Store>>,
+        Arc<Store>,
+        Arc<K4BarrierRouter>,
+        Arc<RdbEngine>,
+    ) {
+        let mut stores = Vec::with_capacity(shard_paths.len());
+        let mut durabilities = Vec::with_capacity(shard_paths.len());
+        for path in shard_paths {
+            let group = if create {
+                Group::create_image(path, 16 << 20).unwrap()
+            } else {
+                Group::open(std::slice::from_ref(path)).unwrap()
+            };
+            stores.push(Arc::new(Store::new(group, Limits::default()).unwrap()));
+            durabilities.push(Arc::new(BarrierDurabilityPort::new()));
+        }
+        let cat_group = if create {
+            Group::create_image(cat_path, 16 << 20).unwrap()
+        } else {
+            Group::open(&[cat_path.to_path_buf()]).unwrap()
+        };
+        let cat_store = Arc::new(Store::new(cat_group, Limits::default()).unwrap());
+        let tbl_engine = Arc::new(TableEngine::new(
+            Arc::clone(&cat_store),
+            Arc::clone(cat_slab) as Arc<dyn SlabPort>,
+        ));
+        let ensure: Arc<dyn PlatformTableEnsurePort> =
+            Arc::new(LocalEnsure(Arc::clone(&tbl_engine)));
+        let platform = PlatformTableClient::new(tbl_engine as Arc<dyn TablePort>, ensure);
+        let router = Arc::new(K4BarrierRouter {
+            stores: stores.clone(),
+            durabilities,
+        });
+        let engine = RdbEngine::open(
+            Arc::clone(&router) as Arc<dyn RdbStoreRouter>,
+            Arc::clone(slab) as Arc<dyn SlabPort>,
+            platform,
+            None,
+            RdbConfig::default(),
+        );
+        (stores, cat_store, router, engine)
+    }
+
+    fn restart(self) -> Self {
+        let Self {
+            dir,
+            shard_paths,
+            cat_path,
+            stores,
+            _cat_store,
+            router,
+            slab,
+            cat_slab,
+            engine,
+        } = self;
+        drop(engine);
+        drop(router);
+        drop(stores);
+        drop(_cat_store);
+        let (stores, cat_store, router, engine) =
+            Self::open_inner(&shard_paths, &cat_path, false, &slab, &cat_slab);
+        Self {
+            dir,
+            shard_paths,
+            cat_path,
+            stores,
+            _cat_store: cat_store,
+            router,
+            slab,
+            cat_slab,
+            engine,
+        }
+    }
+
+    fn store_for_db(&self, db_name: &str) -> Arc<Store> {
+        let db = self
+            .engine
+            .catalog()
+            .require_database("default", db_name)
+            .unwrap();
+        let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
+        let key = shard_key_for_database(root_db_id);
+        self.router.store_for_shard(&key).unwrap()
+    }
+}
+
+fn sess(db: &str) -> RdbSessionContext {
+    RdbSessionContext {
+        cluster: "default".into(),
+        database: db.into(),
+        schema: "public".into(),
+        user: "postgres".into(),
+        isolation: RdbIsolationLevel::ReadCommitted,
+        ..RdbSessionContext::default()
+    }
+}
+
+async fn query_single_text(engine: &RdbEngine, session: &RdbSessionContext, sql: &str) -> String {
+    let res = engine.execute_statement(session, sql, &[]).await.unwrap();
+    assert_eq!(res.rows.len(), 1, "expected 1 row for `{sql}`");
+    match &res.rows[0].values[0] {
+        RdbValue::Text(s) => s.clone(),
+        other => panic!("expected Text value for `{sql}`, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_commits_preserve_monotonic_seq_history_and_as_of_after_reopen() {
+    let cluster = TestCluster::new();
+    let s = sess("postgres");
+
+    cluster
+        .engine
+        .execute_statement(&s, "CREATE TABLE items (id INT PRIMARY KEY, val TEXT)", &[])
+        .await
+        .unwrap();
+    cluster
+        .engine
+        .execute_statement(&s, "INSERT INTO items VALUES (1, 'v1')", &[])
+        .await
+        .unwrap();
+
+    let gen1 = cluster.engine.pin_time_travel("pin_gen1").unwrap();
+    let shard_store = cluster.store_for_db("postgres");
+    let durability = cluster.router.durability_for(&shard_store);
+    durability.reset_metrics();
+
+    // Start two concurrent ReadCommitted transactions from the same persisted generation `gen1`.
+    let tx1 = cluster
+        .engine
+        .begin_tx(&s, RdbIsolationLevel::ReadCommitted, false)
+        .await
+        .unwrap()
+        .tx_id;
+    let tx2 = cluster
+        .engine
+        .begin_tx(&s, RdbIsolationLevel::ReadCommitted, false)
+        .await
+        .unwrap()
+        .tx_id;
+
+    let mut s1 = s.clone();
+    s1.tx_id = Some(tx1);
+    let mut s2 = s.clone();
+    s2.tx_id = Some(tx2);
+
+    cluster
+        .engine
+        .execute_statement(&s1, "UPDATE items SET val = 'v2' WHERE id = 1", &[])
+        .await
+        .unwrap();
+    cluster
+        .engine
+        .execute_statement(&s2, "UPDATE items SET val = 'v3' WHERE id = 1", &[])
+        .await
+        .unwrap();
+
+    // Pause tx1 inside `before_write` while tx2 attempts to commit concurrently and contends at
+    // the per-store commit serialization boundary.
+    let handshake = Arc::new(CompetingCommitHandshake::new(
+        tx1.0,
+        tx2.0,
+        store_commit_lock(&shard_store),
+    ));
+    durability.arm_handshake(Arc::clone(&handshake));
+
+    let eng1 = Arc::clone(&cluster.engine);
+    let eng2 = Arc::clone(&cluster.engine);
+    let s1_commit = s1.clone();
+    let s2_commit = s2.clone();
+    let hs_t2 = Arc::clone(&handshake);
+
+    let h1 = tokio::task::spawn_blocking(move || {
+        tokio::runtime::Handle::current().block_on(eng1.commit_tx(&s1_commit, tx1))
+    });
+    let h2 = tokio::task::spawn_blocking(move || {
+        hs_t2.wait_for_first_paused();
+        tokio::runtime::Handle::current().block_on(eng2.commit_tx(&s2_commit, tx2))
+    });
+
+    h1.await.unwrap().unwrap();
+    h2.await.unwrap().unwrap();
+
+    // Verify observed contention at the serialization boundary, strict mutual exclusion, and order.
+    assert!(handshake.contention_observed());
+    assert!(!handshake.competing_overtook());
+    assert_eq!(durability.max_in_flight(), 1);
+    assert_eq!(durability.published_scopes(), vec![tx1.0, tx2.0]);
+
+    let seq1 = gen1 + 1;
+    let seq2 = gen1 + 2;
+    assert_eq!(read_persisted_commit_seq(&shard_store).unwrap(), seq2);
+    assert_eq!(cluster.engine.current_commit_seq(), seq2);
+    drop(shard_store);
+
+    // Full process restart / store reopen.
+    let cluster = cluster.restart();
+    let reopened_store = cluster.store_for_db("postgres");
+    assert_eq!(read_persisted_commit_seq(&reopened_store).unwrap(), seq2);
+    assert_eq!(cluster.engine.current_commit_seq(), seq2);
+
+    // Latest value must be 'v3' (seq2), never overwritten by stale 'v2' (seq1).
+    assert_eq!(
+        query_single_text(&cluster.engine, &s, "SELECT val FROM items WHERE id = 1").await,
+        "v3"
+    );
+    // Exact AS OF SYSTEM TIME history chaining across all three generations after reopen.
+    assert_eq!(
+        query_single_text(
+            &cluster.engine,
+            &s,
+            &format!("SELECT val FROM items AS OF SYSTEM TIME {gen1} WHERE id = 1"),
+        )
+        .await,
+        "v1"
+    );
+    assert_eq!(
+        query_single_text(
+            &cluster.engine,
+            &s,
+            &format!("SELECT val FROM items AS OF SYSTEM TIME {seq1} WHERE id = 1"),
+        )
+        .await,
+        "v2"
+    );
+    assert_eq!(
+        query_single_text(
+            &cluster.engine,
+            &s,
+            &format!("SELECT val FROM items AS OF SYSTEM TIME {seq2} WHERE id = 1"),
+        )
+        .await,
+        "v3"
+    );
+
+    // Post-reopen write must advance monotonically to seq2 + 1 without colliding with seq2.
+    cluster
+        .engine
+        .execute_statement(&s, "UPDATE items SET val = 'v4' WHERE id = 1", &[])
+        .await
+        .unwrap();
+    let seq3 = seq2 + 1;
+    assert_eq!(read_persisted_commit_seq(&reopened_store).unwrap(), seq3);
+    assert_eq!(
+        query_single_text(
+            &cluster.engine,
+            &s,
+            &format!("SELECT val FROM items AS OF SYSTEM TIME {seq2} WHERE id = 1"),
+        )
+        .await,
+        "v3"
+    );
+    assert_eq!(
+        query_single_text(&cluster.engine, &s, "SELECT val FROM items WHERE id = 1").await,
+        "v4"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_commits_reverse_arrival_chains_history_monotonically_after_reopen() {
+    let cluster = TestCluster::new();
+    let s = sess("postgres");
+
+    cluster
+        .engine
+        .execute_statement(&s, "CREATE TABLE kv (id INT PRIMARY KEY, val TEXT)", &[])
+        .await
+        .unwrap();
+    cluster
+        .engine
+        .execute_statement(&s, "INSERT INTO kv VALUES (1, 'init')", &[])
+        .await
+        .unwrap();
+
+    let gen1 = cluster.engine.pin_time_travel("pin_rev").unwrap();
+    let shard_store = cluster.store_for_db("postgres");
+    let durability = cluster.router.durability_for(&shard_store);
+    durability.reset_metrics();
+
+    let tx1 = cluster
+        .engine
+        .begin_tx(&s, RdbIsolationLevel::ReadCommitted, false)
+        .await
+        .unwrap()
+        .tx_id;
+    let tx2 = cluster
+        .engine
+        .begin_tx(&s, RdbIsolationLevel::ReadCommitted, false)
+        .await
+        .unwrap()
+        .tx_id;
+
+    let mut s1 = s.clone();
+    s1.tx_id = Some(tx1);
+    let mut s2 = s.clone();
+    s2.tx_id = Some(tx2);
+
+    cluster
+        .engine
+        .execute_statement(&s1, "UPDATE kv SET val = 'from_tx1' WHERE id = 1", &[])
+        .await
+        .unwrap();
+    cluster
+        .engine
+        .execute_statement(&s2, "UPDATE kv SET val = 'from_tx2' WHERE id = 1", &[])
+        .await
+        .unwrap();
+
+    // Force tx2 to enter the commit boundary first and pause until tx1 contends at the lock.
+    let handshake = Arc::new(CompetingCommitHandshake::new(
+        tx2.0,
+        tx1.0,
+        store_commit_lock(&shard_store),
+    ));
+    durability.arm_handshake(Arc::clone(&handshake));
+
+    let eng1 = Arc::clone(&cluster.engine);
+    let eng2 = Arc::clone(&cluster.engine);
+    let s1_commit = s1.clone();
+    let s2_commit = s2.clone();
+    let hs_t1 = Arc::clone(&handshake);
+
+    let h2 = tokio::task::spawn_blocking(move || {
+        tokio::runtime::Handle::current().block_on(eng2.commit_tx(&s2_commit, tx2))
+    });
+    let h1 = tokio::task::spawn_blocking(move || {
+        hs_t1.wait_for_first_paused();
+        tokio::runtime::Handle::current().block_on(eng1.commit_tx(&s1_commit, tx1))
+    });
+
+    h2.await.unwrap().unwrap();
+    h1.await.unwrap().unwrap();
+
+    assert!(handshake.contention_observed());
+    assert!(!handshake.competing_overtook());
+    assert_eq!(durability.max_in_flight(), 1);
+    assert_eq!(durability.published_scopes(), vec![tx2.0, tx1.0]);
+
+    let seq_tx2 = gen1 + 1;
+    let seq_tx1 = gen1 + 2;
+    drop(shard_store);
+
+    let cluster = cluster.restart();
+    let reopened_store = cluster.store_for_db("postgres");
+    assert_eq!(read_persisted_commit_seq(&reopened_store).unwrap(), seq_tx1);
+    assert_eq!(
+        query_single_text(&cluster.engine, &s, "SELECT val FROM kv WHERE id = 1").await,
+        "from_tx1"
+    );
+    assert_eq!(
+        query_single_text(
+            &cluster.engine,
+            &s,
+            &format!("SELECT val FROM kv AS OF SYSTEM TIME {gen1} WHERE id = 1"),
+        )
+        .await,
+        "init"
+    );
+    assert_eq!(
+        query_single_text(
+            &cluster.engine,
+            &s,
+            &format!("SELECT val FROM kv AS OF SYSTEM TIME {seq_tx2} WHERE id = 1"),
+        )
+        .await,
+        "from_tx2"
+    );
+    assert_eq!(
+        query_single_text(
+            &cluster.engine,
+            &s,
+            &format!("SELECT val FROM kv AS OF SYSTEM TIME {seq_tx1} WHERE id = 1"),
+        )
+        .await,
+        "from_tx1"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_cow_branch_commits_preserve_overlay_history_and_reopen_parity() {
+    let cluster = TestCluster::new();
+    let s_main = sess("postgres");
+
+    cluster
+        .engine
+        .execute_statement(
+            &s_main,
+            "CREATE TABLE docs (id INT PRIMARY KEY, val TEXT)",
+            &[],
+        )
+        .await
+        .unwrap();
+    cluster
+        .engine
+        .execute_statement(&s_main, "INSERT INTO docs VALUES (1, 'base')", &[])
+        .await
+        .unwrap();
+    cluster
+        .engine
+        .execute_statement(&s_main, "CREATE DATABASE child TEMPLATE postgres", &[])
+        .await
+        .unwrap();
+    let s_child = sess("child");
+    cluster
+        .engine
+        .execute_statement(
+            &s_child,
+            "UPDATE docs SET val = 'child_v1' WHERE id = 1",
+            &[],
+        )
+        .await
+        .unwrap();
+    // Create grandchild so `child` has an active child branch and records `\x82branch_ohist/`.
+    cluster
+        .engine
+        .execute_statement(&s_main, "CREATE DATABASE grandchild TEMPLATE child", &[])
+        .await
+        .unwrap();
+    let s_grandchild = sess("grandchild");
+
+    let shard_store = cluster.store_for_db("child");
+    let durability = cluster.router.durability_for(&shard_store);
+    durability.reset_metrics();
+    let seq_before = read_persisted_commit_seq(&shard_store).unwrap();
+
+    let tx1 = cluster
+        .engine
+        .begin_tx(&s_child, RdbIsolationLevel::ReadCommitted, false)
+        .await
+        .unwrap()
+        .tx_id;
+    let tx2 = cluster
+        .engine
+        .begin_tx(&s_child, RdbIsolationLevel::ReadCommitted, false)
+        .await
+        .unwrap()
+        .tx_id;
+
+    let mut sc1 = s_child.clone();
+    sc1.tx_id = Some(tx1);
+    let mut sc2 = s_child.clone();
+    sc2.tx_id = Some(tx2);
+
+    cluster
+        .engine
+        .execute_statement(&sc1, "UPDATE docs SET val = 'child_v2' WHERE id = 1", &[])
+        .await
+        .unwrap();
+    cluster
+        .engine
+        .execute_statement(&sc2, "UPDATE docs SET val = 'child_v3' WHERE id = 1", &[])
+        .await
+        .unwrap();
+
+    let handshake = Arc::new(CompetingCommitHandshake::new(
+        tx1.0,
+        tx2.0,
+        store_commit_lock(&shard_store),
+    ));
+    durability.arm_handshake(Arc::clone(&handshake));
+
+    let eng1 = Arc::clone(&cluster.engine);
+    let eng2 = Arc::clone(&cluster.engine);
+    let hs_t2 = Arc::clone(&handshake);
+
+    let h1 = tokio::task::spawn_blocking(move || {
+        tokio::runtime::Handle::current().block_on(eng1.commit_tx(&sc1, tx1))
+    });
+    let h2 = tokio::task::spawn_blocking(move || {
+        hs_t2.wait_for_first_paused();
+        tokio::runtime::Handle::current().block_on(eng2.commit_tx(&sc2, tx2))
+    });
+
+    h1.await.unwrap().unwrap();
+    h2.await.unwrap().unwrap();
+
+    assert!(handshake.contention_observed());
+    assert!(!handshake.competing_overtook());
+    assert_eq!(durability.max_in_flight(), 1);
+    assert_eq!(durability.published_scopes(), vec![tx1.0, tx2.0]);
+    assert_eq!(
+        read_persisted_commit_seq(&shard_store).unwrap(),
+        seq_before + 2
+    );
+    drop(shard_store);
+
+    // Reopen and verify exact isolation across main, child, and grandchild.
+    let cluster = cluster.restart();
+    assert_eq!(
+        query_single_text(
+            &cluster.engine,
+            &s_main,
+            "SELECT val FROM docs WHERE id = 1"
+        )
+        .await,
+        "base"
+    );
+    assert_eq!(
+        query_single_text(
+            &cluster.engine,
+            &s_grandchild,
+            "SELECT val FROM docs WHERE id = 1",
+        )
+        .await,
+        "child_v1"
+    );
+    assert_eq!(
+        query_single_text(
+            &cluster.engine,
+            &s_child,
+            "SELECT val FROM docs WHERE id = 1",
+        )
+        .await,
+        "child_v3"
+    );
+}
+
+#[test]
+fn commit_branch_mutations_locked_rejects_non_monotonic_seq_and_mismatched_guard() {
+    let dir = tempfile::tempdir().unwrap();
+    let g1 = Group::create_image(dir.path().join("s1.img"), 16 << 20).unwrap();
+    let g2 = Group::create_image(dir.path().join("s2.img"), 16 << 20).unwrap();
+    let s1 = Arc::new(Store::new(g1, Limits::default()).unwrap());
+    let s2 = Arc::new(Store::new(g2, Limits::default()).unwrap());
+
+    let lock1 = store_commit_lock(&s1);
+    let lock2 = store_commit_lock(&s2);
+    let noop = contracts::storage::NoopKvDurabilityPort;
+
+    // Commit seq = 5 succeeds.
+    {
+        let guard1 = lock1.lock();
+        commit_branch_mutations_locked(
+            &guard1,
+            BranchCommitRequest {
+                store: &s1,
+                durability: &noop,
+                scope_id: 1,
+                branch_name: None,
+                commit_seq: 5,
+                mutations: &[LogicalMutation::Put(b"k1".to_vec(), b"v5".to_vec())],
+                outbox_records: &[],
+            },
+        )
+        .unwrap();
+    }
+    assert_eq!(read_persisted_commit_seq(&s1).unwrap(), 5);
+
+    // Non-monotonic seq <= 5 must fail closed without mutating RDB_COMMIT_SEQ_KEY or k1.
+    {
+        let guard1 = lock1.lock();
+        let err = commit_branch_mutations_locked(
+            &guard1,
+            BranchCommitRequest {
+                store: &s1,
+                durability: &noop,
+                scope_id: 2,
+                branch_name: None,
+                commit_seq: 4,
+                mutations: &[LogicalMutation::Put(b"k1".to_vec(), b"stale".to_vec())],
+                outbox_records: &[],
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Conflict(_)), "got {err:?}");
+    }
+    assert_eq!(read_persisted_commit_seq(&s1).unwrap(), 5);
+    let snap = s1.snapshot().unwrap();
+    let v = snap.get_with(b"k1", |b| Ok(b.to_vec())).unwrap();
+    assert_eq!(v.as_deref(), Some(b"v5".as_slice()));
+
+    // Guard from s2 passed to s1 commit must fail closed.
+    {
+        let guard2 = lock2.lock();
+        let err = commit_branch_mutations_locked(
+            &guard2,
+            BranchCommitRequest {
+                store: &s1,
+                durability: &noop,
+                scope_id: 3,
+                branch_name: None,
+                commit_seq: 6,
+                mutations: &[LogicalMutation::Put(b"k1".to_vec(), b"v6".to_vec())],
+                outbox_records: &[],
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Conflict(_)), "got {err:?}");
+    }
+    assert_eq!(read_persisted_commit_seq(&s1).unwrap(), 5);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cross_shard_commits_run_in_parallel_without_global_lock_contention() {
+    let cluster = TestCluster::new();
+    let s_main = sess("postgres");
+
+    // Create databases until we find one routed to a different shard than `postgres`.
+    let main_store = cluster.store_for_db("postgres");
+    let mut other_db = None;
+    for i in 0..32 {
+        let name = format!("db_shard_{i}");
+        cluster
+            .engine
+            .execute_statement(&s_main, &format!("CREATE DATABASE {name}"), &[])
+            .await
+            .unwrap();
+        let st = cluster.store_for_db(&name);
+        if st.id() != main_store.id() {
+            other_db = Some((name, st));
+            break;
+        }
+    }
+    let (other_db_name, other_store) = other_db.expect("must find a distinct shard in K=4 cluster");
+    let s_other = sess(&other_db_name);
+
+    cluster
+        .engine
+        .execute_statement(&s_main, "CREATE TABLE t1 (id INT PRIMARY KEY, v TEXT)", &[])
+        .await
+        .unwrap();
+    cluster
+        .engine
+        .execute_statement(
+            &s_other,
+            "CREATE TABLE t2 (id INT PRIMARY KEY, v TEXT)",
+            &[],
+        )
+        .await
+        .unwrap();
+
+    // Arm a bounded 2-party rendezvous across both distinct shards' `before_write`.
+    // Passing this rendezvous proves commits on different shards run truly in parallel;
+    // any global lock regression fails promptly on timeout instead of deadlocking.
+    let rendezvous = Arc::new(TimedRendezvous::new(Duration::from_secs(2)));
+    cluster
+        .router
+        .durability_for(&main_store)
+        .arm_parallel_rendezvous(Arc::clone(&rendezvous));
+    cluster
+        .router
+        .durability_for(&other_store)
+        .arm_parallel_rendezvous(Arc::clone(&rendezvous));
+
+    let eng1 = Arc::clone(&cluster.engine);
+    let eng2 = Arc::clone(&cluster.engine);
+    let s1 = s_main.clone();
+    let s2 = s_other.clone();
+
+    let h1 = tokio::task::spawn_blocking(move || {
+        tokio::runtime::Handle::current().block_on(eng1.execute_statement(
+            &s1,
+            "INSERT INTO t1 VALUES (1, 'a')",
+            &[],
+        ))
+    });
+    let h2 = tokio::task::spawn_blocking(move || {
+        tokio::runtime::Handle::current().block_on(eng2.execute_statement(
+            &s2,
+            "INSERT INTO t2 VALUES (1, 'b')",
+            &[],
+        ))
+    });
+
+    h1.await.unwrap().unwrap();
+    h2.await.unwrap().unwrap();
+}
+
+#[test]
+fn timed_rendezvous_fails_promptly_when_peer_cannot_arrive() {
+    let rendezvous = TimedRendezvous::new(Duration::from_millis(50));
+    let start = std::time::Instant::now();
+    let err = rendezvous.arrive().unwrap_err();
+    assert!(matches!(err, Error::Conflict(_)), "got {err:?}");
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "timed rendezvous must fail promptly instead of hanging",
+    );
+}
