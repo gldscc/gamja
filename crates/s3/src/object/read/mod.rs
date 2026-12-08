@@ -45,33 +45,29 @@ pub(crate) async fn get(
             .sse_kms
             .as_ref()
             .ok_or_else(|| s3s::s3_error!(NotImplemented, "SSE-KMS is not configured"))?;
-        let cipher_bytes = match prepared.body {
-            super::io::GetReadBody::Inline { bytes, .. } => bytes,
-            super::io::GetReadBody::Stream(_) => {
+        let opened = match prepared.body {
+            super::io::GetReadBody::Stream(opened) => *opened,
+            super::io::GetReadBody::Inline { .. } => {
                 return Err(s3s::s3_error!(
                     InternalError,
-                    "unexpected streamed SSE-KMS body"
+                    "unexpected inline SSE-KMS body"
                 ));
             }
         };
-        let plain = crate::kms::decrypt_sse_kms_payload(
+        let cipher = crate::kms::SseKmsChunkCipher::open_decrypt(
             kms.as_ref(),
             &req.input.bucket,
             &req.input.key,
             &sse,
-            &cipher_bytes,
         )
         .await?;
-        let full = plain.len() as u64;
-        let range = match req.input.range {
-            Some(r) => r.check(full).map_err(|_| s3s::s3_error!(InvalidRange))?,
-            None => 0..full,
-        };
-        let slice = bytes::Bytes::copy_from_slice(&plain[range.start as usize..range.end as usize]);
+        let full = prepared.full_size;
+        let range = prepared.range;
+        let body = gateway.stream_sse_kms_read_body(opened, range.clone(), cipher)?;
         (
             full,
             range,
-            StreamingBlob::from(slice),
+            body,
             Some(ServerSideEncryption::from_static(
                 crate::kms::SSE_ALGORITHM_KMS,
             )),

@@ -5,10 +5,9 @@ use super::preauth::{
     PreAuthMemoryBudget, STARTUP_PARAM_MAP_BASE_OVERHEAD_BYTES, read_bounded_preauth_body,
     startup_param_entry_bytes,
 };
-use bytes::{BufMut, BytesMut};
-use contracts::rdb::{RdbColumnMeta, RdbError, RdbErrorCode, RdbResult};
+use contracts::rdb::{RdbError, RdbErrorCode, RdbResult};
 use std::{collections::BTreeMap, sync::Arc};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt};
 
 pub const PG_PROTOCOL_V3: i32 = 196_608;
 pub const PG_SSL_REQUEST: i32 = 80_877_103;
@@ -397,211 +396,9 @@ fn read_u32(buf: &[u8], pos: &mut usize) -> RdbResult<u32> {
     read_i32(buf, pos).map(|v| v as u32)
 }
 
-/// Buffered PostgreSQL backend message encoder.
-pub struct BackendBuf {
-    buf: BytesMut,
-}
-
-impl Default for BackendBuf {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl BackendBuf {
-    pub fn new() -> Self {
-        Self {
-            buf: BytesMut::with_capacity(1024),
-        }
-    }
-
-    pub async fn flush_to<W: AsyncWrite + Unpin>(&mut self, w: &mut W) -> RdbResult<()> {
-        if !self.buf.is_empty() {
-            w.write_all(&self.buf)
-                .await
-                .map_err(|e| RdbError::internal(format!("PG write error: {e}")))?;
-            self.buf.clear();
-        }
-        w.flush()
-            .await
-            .map_err(|e| RdbError::internal(format!("PG flush error: {e}")))?;
-        Ok(())
-    }
-
-    fn write_frame(&mut self, tag: u8, payload: impl FnOnce(&mut BytesMut)) {
-        self.buf.put_u8(tag);
-        let len_pos = self.buf.len();
-        self.buf.put_i32(0);
-        payload(&mut self.buf);
-        let frame_len = (self.buf.len() - len_pos) as i32;
-        self.buf[len_pos..len_pos + 4].copy_from_slice(&frame_len.to_be_bytes());
-    }
-
-    pub fn auth_ok(&mut self) {
-        self.write_frame(b'R', |b| b.put_i32(0));
-    }
-
-    pub fn auth_cleartext(&mut self) {
-        self.write_frame(b'R', |b| b.put_i32(3));
-    }
-
-    pub fn auth_sasl_scram(&mut self) {
-        self.write_frame(b'R', |b| {
-            b.put_i32(10);
-            b.put_slice(b"SCRAM-SHA-256\0\0");
-        });
-    }
-
-    pub fn auth_sasl_continue(&mut self, data: &str) {
-        self.write_frame(b'R', |b| {
-            b.put_i32(11);
-            b.put_slice(data.as_bytes());
-        });
-    }
-
-    pub fn auth_sasl_final(&mut self, data: &str) {
-        self.write_frame(b'R', |b| {
-            b.put_i32(12);
-            b.put_slice(data.as_bytes());
-        });
-    }
-
-    pub fn parameter_status(&mut self, key: &str, value: &str) {
-        self.write_frame(b'S', |b| {
-            b.put_slice(key.as_bytes());
-            b.put_u8(0);
-            b.put_slice(value.as_bytes());
-            b.put_u8(0);
-        });
-    }
-
-    pub fn backend_key_data(&mut self, pid: i32, secret: i32) {
-        self.write_frame(b'K', |b| {
-            b.put_i32(pid);
-            b.put_i32(secret);
-        });
-    }
-
-    pub fn ready_for_query(&mut self, tx_status: u8) {
-        self.write_frame(b'Z', |b| b.put_u8(tx_status));
-    }
-
-    pub fn row_description(&mut self, columns: &[RdbColumnMeta], formats: &[i16]) {
-        self.write_frame(b'T', |b| {
-            b.put_i16(columns.len() as i16);
-            for (idx, col) in columns.iter().enumerate() {
-                let fmt = resolve_format(formats, idx);
-                b.put_slice(col.name.as_bytes());
-                b.put_u8(0);
-                b.put_i32(col.table_oid as i32);
-                b.put_i16(col.attr_num);
-                b.put_i32(col.type_oid as i32);
-                b.put_i16(super::types::pg_type_size(col.type_oid));
-                b.put_i32(-1);
-                b.put_i16(fmt);
-            }
-        });
-    }
-
-    pub fn data_row(&mut self, encoded_fields: &[Option<Vec<u8>>]) {
-        self.write_frame(b'D', |b| {
-            b.put_i16(encoded_fields.len() as i16);
-            for field in encoded_fields {
-                match field {
-                    None => b.put_i32(-1),
-                    Some(bytes) => {
-                        b.put_i32(bytes.len() as i32);
-                        b.put_slice(bytes);
-                    }
-                }
-            }
-        });
-    }
-
-    pub fn command_complete(&mut self, tag: &str) {
-        self.write_frame(b'C', |b| {
-            b.put_slice(tag.as_bytes());
-            b.put_u8(0);
-        });
-    }
-
-    pub fn empty_query_response(&mut self) {
-        self.write_frame(b'I', |_| {});
-    }
-
-    pub fn parse_complete(&mut self) {
-        self.write_frame(b'1', |_| {});
-    }
-
-    pub fn bind_complete(&mut self) {
-        self.write_frame(b'2', |_| {});
-    }
-
-    pub fn close_complete(&mut self) {
-        self.write_frame(b'3', |_| {});
-    }
-
-    pub fn no_data(&mut self) {
-        self.write_frame(b'n', |_| {});
-    }
-
-    pub fn portal_suspended(&mut self) {
-        self.write_frame(b's', |_| {});
-    }
-
-    pub fn parameter_description(&mut self, oids: &[u32]) {
-        self.write_frame(b't', |b| {
-            b.put_i16(oids.len() as i16);
-            for &oid in oids {
-                b.put_i32(oid as i32);
-            }
-        });
-    }
-
-    pub fn copy_in_response(&mut self, num_cols: i16) {
-        self.write_frame(b'G', |b| {
-            b.put_i8(0); // text format
-            b.put_i16(num_cols);
-            for _ in 0..num_cols {
-                b.put_i16(0);
-            }
-        });
-    }
-
-    pub fn copy_out_response(&mut self, num_cols: i16) {
-        self.write_frame(b'H', |b| {
-            b.put_i8(0); // text format
-            b.put_i16(num_cols);
-            for _ in 0..num_cols {
-                b.put_i16(0);
-            }
-        });
-    }
-
-    pub fn copy_data(&mut self, bytes: &[u8]) {
-        self.write_frame(b'd', |b| b.put_slice(bytes));
-    }
-
-    pub fn copy_done(&mut self) {
-        self.write_frame(b'c', |_| {});
-    }
-
-    pub fn error_response(&mut self, err: &RdbError) {
-        self.write_frame(b'E', |b| {
-            write_err_field(b, b'S', "ERROR");
-            write_err_field(b, b'V', "ERROR");
-            write_err_field(b, b'C', err.sqlstate());
-            write_err_field(b, b'M', &err.message);
-            if let Some(detail) = &err.detail {
-                write_err_field(b, b'D', detail);
-            }
-            if let Some(hint) = &err.hint {
-                write_err_field(b, b'H', hint);
-            }
-            b.put_u8(0);
-        });
-    }
-}
+pub use super::backend_buf::{
+    BackendBuf, DEFAULT_MAX_PENDING_OUTPUT_BYTES, FLUSH_HIGH_WATER_BYTES,
+};
 
 pub fn resolve_format(formats: &[i16], col_idx: usize) -> i16 {
     match formats.len() {
@@ -609,10 +406,4 @@ pub fn resolve_format(formats: &[i16], col_idx: usize) -> i16 {
         1 => formats[0],
         _ => formats.get(col_idx).copied().unwrap_or(0),
     }
-}
-
-fn write_err_field(buf: &mut BytesMut, code: u8, val: &str) {
-    buf.put_u8(code);
-    buf.put_slice(val.as_bytes());
-    buf.put_u8(0);
 }

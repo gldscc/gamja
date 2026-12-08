@@ -322,7 +322,7 @@ pub(super) fn dispatch(bytes: &[u8], shared: &Shared, allow_state: bool) -> Vec<
     drop(state_wait);
     let _state_held = trace.as_ref().map(|trace| trace.span(Stage::NfsStateHeld));
     shared.sync_state_flags(&state);
-    let reply = compound::run(
+    let (reply, pending_expiry) = compound::run_with_expiry(
         call.body,
         &call.principal,
         &mut state,
@@ -330,5 +330,8 @@ pub(super) fn dispatch(bytes: &[u8], shared: &Shared, allow_state: bool) -> Vec<
         &shared.config,
     );
     shared.sync_state_flags(&state);
+    drop(state);
+    drop(_state_held);
+    shared.enqueue_expiry_persist(pending_expiry);
     rpc::accepted(call.xid, 0, &reply)
 }
