@@ -57,6 +57,8 @@ pub enum RdbErrorCode {
     InvalidSchemaName,
     /// `0A000` — feature_not_supported
     FeatureNotSupported,
+    /// `53200` — out_of_memory
+    OutOfMemory,
     /// `XX000` — internal_error
     InternalError,
 }
@@ -90,6 +92,7 @@ impl RdbErrorCode {
             Self::InvalidCatalogName => "3D000",
             Self::InvalidSchemaName => "3F000",
             Self::FeatureNotSupported => "0A000",
+            Self::OutOfMemory => "53200",
             Self::InternalError => "XX000",
         }
     }
@@ -122,6 +125,7 @@ impl RdbErrorCode {
             "3D000" => Some(Self::InvalidCatalogName),
             "3F000" => Some(Self::InvalidSchemaName),
             "0A000" => Some(Self::FeatureNotSupported),
+            "53200" => Some(Self::OutOfMemory),
             "XX000" => Some(Self::InternalError),
             _ => None,
         }
@@ -211,6 +215,10 @@ impl RdbError {
 
     pub fn feature_not_supported(msg: impl Into<String>) -> Self {
         Self::new(RdbErrorCode::FeatureNotSupported, msg)
+    }
+
+    pub fn out_of_memory(msg: impl Into<String>) -> Self {
+        Self::new(RdbErrorCode::OutOfMemory, msg)
     }
 
     pub fn internal(msg: impl Into<String>) -> Self {

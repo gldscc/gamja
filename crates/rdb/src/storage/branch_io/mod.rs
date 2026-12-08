@@ -6,8 +6,9 @@ mod ops;
 
 pub(crate) use ops::superseded_intra_tx_toast;
 pub use ops::{
-    CommitOutcome, LogicalMutation, commit_branch_mutations, commit_branch_mutations_durable,
-    read_key, scan_prefix_all,
+    CommitOutcome, LogicalMutation, RangeScanSpec, commit_branch_mutations,
+    commit_branch_mutations_durable, read_key, scan_prefix_all, visit_prefix_stream,
+    visit_range_stream,
 };
 
 use super::{

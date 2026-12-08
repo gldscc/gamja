@@ -19,7 +19,7 @@ use volume::{DEFAULT_KV_COMMIT_TIMEOUT, KvOp, Store};
 /// Implemented by `apps/agent/src/runtime/rdb.rs` over `pool::MicroStoreRouter`
 /// (with zero `self.primary` fallback) and by [`SingleStoreRouter`] for single-disk/unit tests.
 pub trait RdbStoreRouter: Send + Sync {
-    /// Resolve the healthy [`volume::Store`] owning the logical database/table shard key.
+    /// Resolve the healthy [`volume::Store`] owning the logical database-root shard key.
     fn store_for_shard(&self, shard_key: &[u8]) -> Result<Arc<Store>>;
 
     /// Resolve the shard-scoped [`KvDurabilityPort`] owning `store` (defaults to standalone no-op).
@@ -34,15 +34,15 @@ pub trait RdbStoreRouter: Send + Sync {
     }
 }
 
-/// Deterministic shard key for a `(root_db_id, table_oid)` storage domain.
+/// Deterministic shard key for a root database family (`root_db_id`).
 ///
-/// COW child branches route onto their root ancestor's shard so `0ms` branch creation
-/// and `crates/branch::OverlayView` reads share the exact underlying `volume::Store`.
-pub fn shard_key_for_table(root_db_id: u32, table_oid: u32) -> [u8; 8] {
-    let mut key = [0u8; 8];
-    key[..4].copy_from_slice(&root_db_id.to_be_bytes());
-    key[4..].copy_from_slice(&table_oid.to_be_bytes());
-    key
+/// Different databases distribute across all `K` `MicroStoreShard`s while every table,
+/// B-tree index, vector index, sequence, foreign key, and COW child branch within
+/// `root_db_id` shares ONE authoritative `MicroStoreShard` `Store` — guaranteeing
+/// 1-phase `TKV1` multi-table `BEGIN ... COMMIT` ACID atomicity and an exact
+/// single-generation `0ms` COW database branch snapshot.
+pub fn shard_key_for_database(root_db_id: u32) -> [u8; 4] {
+    root_db_id.to_be_bytes()
 }
 
 /// Single-store router for standalone single-disk nodes and unit tests.
