@@ -397,6 +397,149 @@ fn snapshot_read_bytes_batch_handles_aligned_unaligned_multichunk_and_bounds() -
 }
 
 #[test]
+fn snapshot_batch_reads_bound_request_count_metadata_and_preserve_order() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut tight_limits = Limits::for_memory_budget(Limits::min_memory_bytes())?;
+    tight_limits.max_result_bytes = 8 * 1024;
+    tight_limits.validate()?;
+    let store = create_store(
+        dir.path(),
+        "batch-bounds.img",
+        32 << 20,
+        tight_limits.clone(),
+    );
+
+    let mut one_byte_records = Vec::new();
+    store.transaction(|tx| {
+        for i in 0..32u8 {
+            let payload = [i.wrapping_mul(7).wrapping_add(13)];
+            let addr = tx.append_bytes(&payload)?;
+            one_byte_records.push((addr, payload[0]));
+        }
+        Ok(())
+    })?;
+
+    let snap = store.snapshot()?;
+    let valid_addr = one_byte_records[0].0;
+
+    // 1. High-cardinality zero-length `read_physical_ranges_batch` must fail closed
+    // before allocating outputs/reqs when per-request metadata exceeds `max_result_bytes`.
+    let too_many_empty = vec![(valid_addr, 0u32); 512];
+    assert!(matches!(
+        snap.read_physical_ranges_batch(&too_many_empty),
+        Err(Error::ResourceExhausted(_))
+    ));
+    let fits_empty = vec![(valid_addr, 0u32); 64];
+    let empty_outputs = snap.read_physical_ranges_batch(&fits_empty)?;
+    assert_eq!(empty_outputs.len(), 64);
+    assert!(empty_outputs.iter().all(|buf| buf.is_empty()));
+
+    // 2. High-cardinality 1-byte `read_physical_ranges_batch` must budget metadata +
+    // allocator overhead per entry, rejecting batches whose payload alone is tiny (120 B).
+    let too_many_tiny: Vec<(Address, u32)> = (0..120usize)
+        .map(|i| (one_byte_records[i % one_byte_records.len()].0, 1u32))
+        .collect();
+    assert!(matches!(
+        snap.read_physical_ranges_batch(&too_many_tiny),
+        Err(Error::ResourceExhausted(_))
+    ));
+    let fits_tiny: Vec<(Address, u32)> = (0..40usize)
+        .map(|i| {
+            (
+                one_byte_records[(40 - 1 - i) % one_byte_records.len()].0,
+                1u32,
+            )
+        })
+        .collect();
+    let tiny_outputs = snap.read_physical_ranges_batch(&fits_tiny)?;
+    assert_eq!(tiny_outputs.len(), 40);
+    for (i, buf) in tiny_outputs.iter().enumerate() {
+        let expected = one_byte_records[(40 - 1 - i) % one_byte_records.len()].1;
+        assert_eq!(
+            buf.as_slice(),
+            &[expected],
+            "tiny range order mismatch at {i}"
+        );
+    }
+
+    // 3. High-cardinality zero-length `read_bytes_batch` (4x chunk request ceiling)
+    // chunks by request count, stays within `Limits`, and still validates later chunks.
+    let mut empty_bufs = vec![Vec::<u8>::new(); 1024];
+    {
+        let mut reqs: Vec<(Address, &mut [u8])> = empty_bufs
+            .iter_mut()
+            .enumerate()
+            .map(|(i, buf)| {
+                (
+                    one_byte_records[i % one_byte_records.len()].0,
+                    buf.as_mut_slice(),
+                )
+            })
+            .collect();
+        snap.read_bytes_batch(&mut reqs)?;
+    }
+    assert!(
+        store.budget_stats().peak_bytes <= tight_limits.memory_bytes,
+        "peak budget exceeded limits during 1024 zero-length batch reads"
+    );
+
+    // Corrupt address in a later request-count chunk must still fail closed.
+    let bad_addr = Address {
+        generation: snap.generation() + 1,
+        ..valid_addr
+    };
+    {
+        let mut reqs: Vec<(Address, &mut [u8])> = empty_bufs
+            .iter_mut()
+            .enumerate()
+            .map(|(i, buf)| {
+                let addr = if i == 600 { bad_addr } else { valid_addr };
+                (addr, buf.as_mut_slice())
+            })
+            .collect();
+        assert!(matches!(
+            snap.read_bytes_batch(&mut reqs),
+            Err(Error::Corruption(_))
+        ));
+    }
+
+    // 4. High-cardinality mixed 0-byte and 1-byte `read_bytes_batch` across multiple
+    // request-count chunks preserves exact output ordering under tight `min_memory_bytes`.
+    let total_mixed = 1024usize;
+    let mut mixed_bufs: Vec<Vec<u8>> = (0..total_mixed)
+        .map(|i| if i % 3 == 0 { Vec::new() } else { vec![0u8; 1] })
+        .collect();
+    {
+        let mut reqs: Vec<(Address, &mut [u8])> = mixed_bufs
+            .iter_mut()
+            .enumerate()
+            .map(|(i, buf)| {
+                let rec_idx = (total_mixed - 1 - i) % one_byte_records.len();
+                (one_byte_records[rec_idx].0, buf.as_mut_slice())
+            })
+            .collect();
+        snap.read_bytes_batch(&mut reqs)?;
+    }
+    for (i, buf) in mixed_bufs.iter().enumerate() {
+        if i % 3 == 0 {
+            assert!(buf.is_empty(), "expected empty output at {i}");
+        } else {
+            let rec_idx = (total_mixed - 1 - i) % one_byte_records.len();
+            assert_eq!(
+                buf.as_slice(),
+                &[one_byte_records[rec_idx].1],
+                "mixed chunked batch order mismatch at {i}"
+            );
+        }
+    }
+    assert!(
+        store.budget_stats().peak_bytes <= tight_limits.memory_bytes,
+        "peak budget exceeded limits during 1024 mixed batch reads"
+    );
+    Ok(())
+}
+
+#[test]
 fn prefix_filter_zero_false_negatives_and_zero_page_read_empty_lookups() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let store = create_store(dir.path(), "prefix-filter.img", 32 << 20, Limits::default());

@@ -32,6 +32,7 @@ mod probe;
 mod queue;
 #[forbid(unsafe_code)]
 mod read;
+pub(crate) use read::BATCH_VALIDATED_REQ_BYTES;
 #[forbid(unsafe_code)]
 mod state;
 #[forbid(unsafe_code)]

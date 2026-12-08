@@ -2,6 +2,8 @@
 
 use super::*;
 
+pub(crate) const BATCH_VALIDATED_REQ_BYTES: usize = std::mem::size_of::<ValidatedReq>();
+
 struct ValidatedReq {
     orig_idx: usize,
     device_idx: usize,
@@ -27,7 +29,11 @@ pub(super) fn read_batch(
     if requests.is_empty() {
         return Ok(());
     }
-    let mut validated = Vec::with_capacity(requests.len());
+    let non_empty_count = requests
+        .iter()
+        .filter(|(_, output)| !output.is_empty())
+        .count();
+    let mut validated = Vec::with_capacity(non_empty_count.min(direct_io::MAX_BATCH_OPS * 4));
     for (orig_idx, (address, output)) in requests.iter_mut().enumerate() {
         if crate::journal::is_segment_address(*address) {
             return Err(Error::InvalidArgument(

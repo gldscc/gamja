@@ -5,6 +5,7 @@ mod tests;
 
 use super::*;
 pub(super) use access::{Access, check_header, validate_range};
+pub(crate) use batch::BATCH_VALIDATED_REQ_BYTES;
 
 impl Group {
     pub fn probe_stats(&self) -> Stats {
