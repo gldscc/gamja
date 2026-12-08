@@ -6,10 +6,10 @@
 use super::{
     cas::CasIndex,
     wal_codec::{
-        OP_CHECKPOINT_STRIPE, OP_REGISTER_SLAB_TOTAL, OP_RELEASE, OP_RELOCATED, OP_RESTORE_LIVE,
-        OP_RETIRE_SLAB, OP_STRIPE, WAL_HEADER_BYTES, WalOp, checked_op_count, decode_wal_ops,
-        encode_commit_live, encode_frame_with, encode_len_ptr, encode_pin, encode_ptr_op,
-        encode_stripe_record,
+        OP_CHECKPOINT_STRIPE, OP_REGISTER_SLAB_TOTAL, OP_RELEASE, OP_RELEASE_TOKEN, OP_RELOCATED,
+        OP_RESTORE_LIVE, OP_RETIRE_SLAB, OP_STRIPE, WAL_HEADER_BYTES, WalOp, checked_op_count,
+        decode_wal_ops, encode_commit_live, encode_frame_with, encode_idempotent_releases_frame,
+        encode_len_ptr, encode_pin, encode_ptr_op, encode_stripe_record,
     },
     writer::{StripeDir, StripeRecord},
 };
@@ -255,6 +255,40 @@ impl MetaWal {
         write_and_sync(&mut st, w.as_bytes())
     }
 
+    /// Atomically applies replay-safe idempotent releases under the canonical lock order
+    /// (`wal.state` -> `cas.release_tokens`), matching `checkpoint_if_needed` so concurrent
+    /// WAL checkpoints and idempotent releases can never deadlock or observe torn state.
+    pub(super) fn apply_idempotent_releases(
+        &self,
+        cas: &CasIndex,
+        items: &[([u8; 32], ExtentPtr)],
+    ) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let mut st = self.state.lock();
+        let mut applied = cas.release_tokens.lock();
+        let mut batch_seen = HashSet::with_capacity(items.len());
+        let mut to_apply: Vec<([u8; 32], ExtentPtr)> = Vec::with_capacity(items.len());
+        for &(token, ptr) in items {
+            if !applied.contains(&token) && batch_seen.insert(token) {
+                to_apply.push((token, ptr));
+            }
+        }
+        if to_apply.is_empty() {
+            return Ok(());
+        }
+        let frame = encode_idempotent_releases_frame(&to_apply)?;
+        // Sync WAL before mutating CAS so a WAL error leaves CAS untouched for retry.
+        write_and_sync(&mut st, &frame)?;
+        let ptrs: Vec<ExtentPtr> = to_apply.iter().map(|(_, p)| *p).collect();
+        cas.release_batch(&ptrs)?;
+        for (token, _) in to_apply {
+            applied.insert(token);
+        }
+        Ok(())
+    }
+
     /// Atomically commit compacted stripes, CAS relocations, and slab retirement with 1 `sync_data()`.
     pub(super) fn record_compaction_commit(
         &self,
@@ -445,12 +479,15 @@ fn build_ring_snapshot(
 ) -> Result<(HashSet<SlabId>, Option<Vec<u8>>)> {
     let stripes = directory.snapshot_all_stripes();
     let (slab_totals, live_entries) = cas.snapshot_for_checkpoint();
-    let total_ops = stripes.len() + slab_totals.len() + live_entries.len();
+    let release_tokens: Vec<[u8; 32]> = cas.release_tokens.lock().iter().copied().collect();
+    let total_ops = stripes.len() + slab_totals.len() + live_entries.len() + release_tokens.len();
     let mut new_logged_slabs = HashSet::new();
     if total_ops == 0 {
         return Ok((new_logged_slabs, None));
     }
-    let mut w = BinaryWriter::with_capacity(256 + stripes.len() * 320 + live_entries.len() * 88);
+    let mut w = BinaryWriter::with_capacity(
+        256 + stripes.len() * 320 + live_entries.len() * 88 + release_tokens.len() * 33,
+    );
     w.write_u32_be(checked_op_count(total_ops)?);
     for rec in &stripes {
         let include_loc = new_logged_slabs.insert(rec.header.slab_id);
@@ -465,6 +502,10 @@ fn build_ring_snapshot(
     for &(ptr, rc) in &live_entries {
         encode_ptr_op(&mut w, OP_RESTORE_LIVE, &ptr)?;
         w.write_u64_be(rc);
+    }
+    for tok in &release_tokens {
+        w.write_u8(OP_RELEASE_TOKEN);
+        w.write_bytes(tok);
     }
     Ok((new_logged_slabs, Some(w.into_bytes())))
 }
@@ -519,6 +560,14 @@ fn apply_wal_op(
             if cas.slab_usage(slab_id).is_none() {
                 cas.register_slab_bytes(slab_id, total_bytes);
             }
+        }
+        WalOp::ReleaseIdempotent(token, ptr) => {
+            if cas.release_tokens.lock().insert(token) {
+                let _ = cas.release(&ptr);
+            }
+        }
+        WalOp::ReleaseToken(token) => {
+            cas.release_tokens.lock().insert(token);
         }
     }
 }
@@ -610,9 +659,174 @@ mod tests {
                 WalOp::RegisterSlabTotal(SlabId(7), 1024),
                 WalOp::RestoreLive(ptr, 4),
                 WalOp::RetireSlab(SlabId(7)),
+                WalOp::ReleaseIdempotent([0xAB; 32], ptr),
+                WalOp::ReleaseToken([0xCD; 32]),
             ],
         };
         assert_codec_contract(&sample, WalFrame::encode, WalFrame::decode);
         assert_rejects_legacy_json(WalFrame::decode);
+    }
+
+    #[test]
+    fn idempotent_release_tokens_survive_wal_replay_and_prevent_double_release() {
+        use crate::slab::block_transport::BlockTransport;
+        use contracts::replication::ReplicaId;
+
+        let dir = tempfile::tempdir().unwrap();
+        let img = dir.path().join("wal-idempotent.img");
+        let replica = ReplicaId([1; 16]);
+        let ptr = ExtentPtr {
+            content_id: ContentId::from_bytes(b"shared-wal-extent"),
+            slab_id: SlabId(42),
+            byte_offset: 0,
+            stored_len: 512,
+            raw_len: 4096,
+            codec: Codec::Zstd,
+            delta_base: None,
+        };
+        let token = *blake3::hash(b"mig-release-token-1").as_bytes();
+        let live_rc = |cas: &CasIndex| -> Option<u64> {
+            cas.snapshot_for_checkpoint()
+                .1
+                .into_iter()
+                .find(|(p, _)| p.content_id == ptr.content_id)
+                .map(|(_, rc)| rc)
+        };
+
+        // Commit shared extent with refcount=2, then record one idempotent release.
+        {
+            let transport = BlockTransport::new();
+            let ring = transport
+                .open_or_format_disk(replica, &img, 32 << 20, "disk-0")
+                .unwrap();
+            let dir_idx = StripeDir::new();
+            let cas = CasIndex::new();
+            let (wal, _) = MetaWal::open_and_replay_ring(ring, None, &dir_idx, &cas).unwrap();
+            cas.register_slab_bytes(ptr.slab_id, 4096);
+            cas.insert_live(ptr, None, 2).unwrap();
+            wal.record_stripes_and_commits(&[], &[(ptr, 2)], &[])
+                .unwrap();
+            wal.apply_idempotent_releases(&cas, &[(token, ptr)])
+                .unwrap();
+            assert_eq!(live_rc(&cas), Some(1));
+        }
+
+        // Reopen WAL from disk: replay must restore rc=1 AND the applied token,
+        // and replaying the same token again must be a no-op (rc stays 1).
+        {
+            let transport = BlockTransport::new();
+            let ring = transport
+                .open_or_format_disk(replica, &img, 32 << 20, "disk-0")
+                .unwrap();
+            let dir_idx = StripeDir::new();
+            let cas = CasIndex::new();
+            let (wal, _) = MetaWal::open_and_replay_ring(ring, None, &dir_idx, &cas).unwrap();
+            assert_eq!(live_rc(&cas), Some(1));
+            assert!(cas.release_tokens.lock().contains(&token));
+
+            // Replaying the same token through `apply_idempotent_releases` must be a no-op.
+            wal.apply_idempotent_releases(&cas, &[(token, ptr)])
+                .unwrap();
+            assert_eq!(live_rc(&cas), Some(1));
+        }
+    }
+
+    #[test]
+    fn concurrent_wal_checkpoint_and_idempotent_release_never_deadlock() {
+        use crate::slab::block_transport::BlockTransport;
+        use contracts::replication::ReplicaId;
+        use std::sync::{
+            Barrier,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let img = dir.path().join("wal-concurrent-ckpt.img");
+        let replica = ReplicaId([2; 16]);
+        let ptr = ExtentPtr {
+            content_id: ContentId::from_bytes(b"concurrent-checkpoint-extent"),
+            slab_id: SlabId(77),
+            byte_offset: 0,
+            stored_len: 512,
+            raw_len: 4096,
+            codec: Codec::Zstd,
+            delta_base: None,
+        };
+        let rounds = 96u64;
+        let transport = BlockTransport::new();
+        let ring = transport
+            .open_or_format_disk(replica, &img, 32 << 20, "disk-0")
+            .unwrap();
+        let dir_idx = Arc::new(StripeDir::new());
+        let cas = Arc::new(CasIndex::new());
+        let (wal, _) = MetaWal::open_and_replay_ring(ring, None, &dir_idx, &cas).unwrap();
+        let wal = Arc::new(wal);
+
+        // Pin extent with `rounds + 1` references so 1 live ref remains after `rounds` releases.
+        cas.register_slab_bytes(ptr.slab_id, 4096);
+        cas.insert_live(ptr, None, rounds + 1).unwrap();
+        wal.record_stripes_and_commits(&[], &[(ptr, rounds + 1)], &[])
+            .unwrap();
+
+        let barrier = Arc::new(Barrier::new(2));
+        let done = Arc::new(AtomicBool::new(false));
+        let w_ckpt = Arc::clone(&wal);
+        let d_ckpt = Arc::clone(&dir_idx);
+        let c_ckpt = Arc::clone(&cas);
+        let b_ckpt = Arc::clone(&barrier);
+        let done_ckpt = Arc::clone(&done);
+        let ckpt_thread = std::thread::spawn(move || {
+            b_ckpt.wait();
+            while !done_ckpt.load(Ordering::Acquire) {
+                w_ckpt.checkpoint_if_needed(&d_ckpt, &c_ckpt, None).unwrap();
+            }
+            w_ckpt.checkpoint_if_needed(&d_ckpt, &c_ckpt, None).unwrap();
+        });
+
+        let w_rel = Arc::clone(&wal);
+        let c_rel = Arc::clone(&cas);
+        let b_rel = Arc::clone(&barrier);
+        let done_rel = Arc::clone(&done);
+        let rel_thread = std::thread::spawn(move || {
+            b_rel.wait();
+            for i in 0..rounds {
+                let tok = *blake3::hash(&i.to_be_bytes()).as_bytes();
+                // Apply once and immediately replay the same token to verify dedup under overlap.
+                w_rel
+                    .apply_idempotent_releases(&c_rel, &[(tok, ptr)])
+                    .unwrap();
+                w_rel
+                    .apply_idempotent_releases(&c_rel, &[(tok, ptr)])
+                    .unwrap();
+            }
+            done_rel.store(true, Ordering::Release);
+        });
+
+        ckpt_thread.join().expect("checkpoint thread completed");
+        rel_thread.join().expect("release thread completed");
+        assert!(
+            wal.checkpoint_seq() > 0,
+            "expected overlapping >50% ring checkpoint to execute"
+        );
+        drop(wal);
+        drop(transport);
+
+        // Reopen WAL from disk: exact 1 live ref and all `rounds` tokens must survive checkpoints.
+        let transport2 = BlockTransport::new();
+        let ring2 = transport2
+            .open_or_format_disk(replica, &img, 32 << 20, "disk-0")
+            .unwrap();
+        let dir_reopen = StripeDir::new();
+        let cas_reopen = CasIndex::new();
+        let (_wal_reopen, _) =
+            MetaWal::open_and_replay_ring(ring2, None, &dir_reopen, &cas_reopen).unwrap();
+        let rc = cas_reopen
+            .snapshot_for_checkpoint()
+            .1
+            .into_iter()
+            .find(|(p, _)| p.content_id == ptr.content_id)
+            .map(|(_, rc)| rc);
+        assert_eq!(rc, Some(1));
+        assert_eq!(cas_reopen.release_tokens.lock().len(), rounds as usize);
     }
 }

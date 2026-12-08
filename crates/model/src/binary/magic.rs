@@ -144,6 +144,8 @@ define_magics! {
     TableSplit => b"GJSP01",
     /// Table counters record (`crates/table/src/engine/codec/meta.rs`).
     TableCounters => b"GJCT01",
+    /// Table platform schema migration state record (`crates/table/src/engine/platform_migration/specs.rs`).
+    TablePlatformMigration => b"GJPM01",
     /// Table 2PC lock record (`crates/table/src/engine/codec/tx_cdc.rs`).
     TableLockRecord => b"GJTL01",
     /// Table CDC record (`crates/table/src/engine/codec/tx_cdc.rs`).
@@ -371,7 +373,7 @@ mod tests {
                 "duplicate byte sequence for {magic:?}"
             );
         }
-        assert_eq!(Magic::ALL.len(), 103);
+        assert_eq!(Magic::ALL.len(), 104);
     }
 
     #[test]

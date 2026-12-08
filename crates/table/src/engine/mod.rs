@@ -15,6 +15,7 @@ pub mod hybrid_search;
 mod metrics;
 pub mod pipeline;
 mod platform;
+mod platform_migration;
 pub mod projection;
 mod registry;
 pub mod scanner;

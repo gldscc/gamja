@@ -123,18 +123,10 @@ impl PlatformTableEnsurePort for TableEngine {
                 let table_name = TableName::parse(&spec.name)?;
                 match TableEngine::get_table_schema_by_name(self, &table_name) {
                     Ok(existing) => {
-                        if !spec.matches_existing(&existing) {
-                            return Err(Error::Conflict(
-                                format!(
-                                    "platform table '{}' exists with conflicting schema",
-                                    spec.name
-                                )
-                                .into(),
-                            ));
-                        }
+                        let migrated = self.ensure_platform_table_migrated(&existing, spec)?;
                         ensured.push(EnsuredPlatformTable {
-                            table_id: existing.id,
-                            name: existing.name.clone(),
+                            table_id: migrated.id,
+                            name: migrated.name,
                             service: spec.service,
                             created: false,
                         });
@@ -155,18 +147,11 @@ impl PlatformTableEnsurePort for TableEngine {
                             Err(Error::Conflict(_)) => {
                                 let existing =
                                     TableEngine::get_table_schema_by_name(self, &table_name)?;
-                                if !spec.matches_existing(&existing) {
-                                    return Err(Error::Conflict(
-                                        format!(
-                                            "platform table '{}' exists with conflicting schema",
-                                            spec.name
-                                        )
-                                        .into(),
-                                    ));
-                                }
+                                let migrated =
+                                    self.ensure_platform_table_migrated(&existing, spec)?;
                                 ensured.push(EnsuredPlatformTable {
-                                    table_id: existing.id,
-                                    name: existing.name.clone(),
+                                    table_id: migrated.id,
+                                    name: migrated.name,
                                     service: spec.service,
                                     created: false,
                                 });
