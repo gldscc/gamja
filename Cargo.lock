@@ -1304,6 +1304,7 @@ version = "0.1.0"
 dependencies = [
  "arc-swap",
  "auth",
+ "blake3",
  "bytes",
  "contracts",
  "http",

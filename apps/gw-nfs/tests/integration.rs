@@ -4,8 +4,8 @@ use contracts::{
     containers::{Container, Create, Directory, Kind as ContainerKind},
     security_shield::QuarantinedPrincipal,
     table::{
-        DeleteItemReq, PartitionDirectoryPort, PlatformTableClient, PlatformTableEnsurePort,
-        PutItemReq, ReturnValues, TablePort, platform_specs::shield_quarantine_spec,
+        PartitionDirectoryPort, PlatformTableClient, PlatformTableEnsurePort, TablePort,
+        platform_specs::shield_quarantine_spec,
     },
     test_support::{MemFiles, MemTable},
     unified_view::{
@@ -769,12 +769,11 @@ fn nfs_gateway_serves_proj_exports_with_chunk_range_cow_rbac_and_quarantine() ->
         quarantined_at_ms: 1,
         quarantined_by: "engine".into(),
     };
-    mem_tables.put_item(&PutItemReq {
-        table_id: quarantine_tid,
-        item: contracts::shield::quarantine_record_item(&q, None)?,
-        condition: None,
-        return_values: ReturnValues::None,
-    })?;
+    mem_tables.transact_write(&contracts::shield::put_quarantine_record_transact(
+        quarantine_tid,
+        &q,
+        None,
+    )?)?;
     gw.sync_quarantine_now()?;
     assert!(gw.is_quarantined("alice"));
     let w_op = |d: &[u8]| ArgOp::Write {
@@ -895,12 +894,9 @@ fn nfs_gateway_enforces_quarantine_on_standard_shares_and_root_export() -> Resul
 
     let set_quarantine = |principals: &[&str]| -> Result<()> {
         for key in ["nfs:share:team-share", gamja_gw_nfs::DEFAULT_NFS_PRINCIPAL] {
-            let _ = mem_tables.delete_item(&DeleteItemReq {
-                table_id: quarantine_tid,
-                key: contracts::shield::quarantine_record_key(key),
-                condition: None,
-                return_values: ReturnValues::None,
-            });
+            let _ = mem_tables.transact_write(
+                &contracts::shield::delete_quarantine_record_transact(quarantine_tid, key),
+            );
         }
         for p in principals {
             let rec = QuarantinedPrincipal {
@@ -913,12 +909,11 @@ fn nfs_gateway_enforces_quarantine_on_standard_shares_and_root_export() -> Resul
                 quarantined_at_ms: 1,
                 quarantined_by: "engine".into(),
             };
-            mem_tables.put_item(&PutItemReq {
-                table_id: quarantine_tid,
-                item: contracts::shield::quarantine_record_item(&rec, None)?,
-                condition: None,
-                return_values: ReturnValues::None,
-            })?;
+            mem_tables.transact_write(&contracts::shield::put_quarantine_record_transact(
+                quarantine_tid,
+                &rec,
+                None,
+            )?)?;
         }
         gw.sync_quarantine_now()
     };

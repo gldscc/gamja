@@ -11,8 +11,8 @@ use auth::{
 use contracts::{
     security_shield::QuarantinedPrincipal,
     table::{
-        DeleteItemReq, PartitionDirectoryPort, PlatformTableClient, PlatformTableEnsurePort,
-        PutItemReq, ReturnValues, TablePort, platform_specs::shield_quarantine_spec,
+        PartitionDirectoryPort, PlatformTableClient, PlatformTableEnsurePort, TablePort,
+        platform_specs::shield_quarantine_spec,
     },
     test_support::MemTable,
 };
@@ -306,12 +306,11 @@ async fn table_gateway_syncs_quarantine_for_sts_role_session_and_rejects_request
         quarantined_at_ms: now_secs() * 1000,
         quarantined_by: "controller".into(),
     };
-    mem_tables.put_item(&PutItemReq {
-        table_id: quarantine_tid,
-        item: contracts::shield::quarantine_record_item(&q, None)?,
-        condition: None,
-        return_values: ReturnValues::None,
-    })?;
+    mem_tables.transact_write(&contracts::shield::put_quarantine_record_transact(
+        quarantine_tid,
+        &q,
+        None,
+    )?)?;
     gw.sync_quarantine_now()?;
     assert!(gw.authority().unwrap().is_quarantined(&sts_creds.0));
 
@@ -320,12 +319,10 @@ async fn table_gateway_syncs_quarantine_for_sts_role_session_and_rejects_request
     assert_eq!(q_body["__type"].as_str(), deny.as_deref());
 
     // 3. Clearing quarantine entry on agent and re-syncing restores access immediately.
-    mem_tables.delete_item(&DeleteItemReq {
-        table_id: quarantine_tid,
-        key: contracts::shield::quarantine_record_key(&sts_creds.0),
-        condition: None,
-        return_values: ReturnValues::None,
-    })?;
+    mem_tables.transact_write(&contracts::shield::delete_quarantine_record_transact(
+        quarantine_tid,
+        &sts_creds.0,
+    ))?;
     gw.sync_quarantine_now()?;
     assert!(!gw.authority().unwrap().is_quarantined(&sts_creds.0));
     let (_, post_body) = ddb(addr, "PutItem", &sts_creds, &put_body).await;
