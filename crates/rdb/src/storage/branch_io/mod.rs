@@ -306,13 +306,26 @@ fn delete_overlay_prefix_with_toast(
         drop(page);
         drop(snap);
 
-        let ops: Vec<KvOp<'_>> = keys_to_del
-            .iter()
-            .map(|k| KvOp::Delete(k.as_slice()))
-            .collect();
+        let intent = if !toast_ptrs.is_empty() {
+            contracts::slab::release_intent::build_release_intent_entry(
+                b"rdb-branch-purge",
+                keys_to_del[0].as_slice(),
+                &toast_ptrs,
+            )?
+        } else {
+            None
+        };
+        let mut ops: Vec<KvOp<'_>> =
+            Vec::with_capacity(keys_to_del.len() + usize::from(intent.is_some()));
+        for k in &keys_to_del {
+            ops.push(KvOp::Delete(k.as_slice()));
+        }
+        if let Some((ref ik, ref iv)) = intent {
+            ops.push(KvOp::Put(ik.as_slice(), iv.as_slice()));
+        }
         store.commit_kv_ops(&ops, DEFAULT_KV_COMMIT_TIMEOUT)?;
-        if !toast_ptrs.is_empty() {
-            let _ = slab.release_batch(&toast_ptrs);
+        if intent.is_some() {
+            let _ = drain_rdb_release_intents(store, slab)?;
         }
         total_deleted += keys_to_del.len();
     }
@@ -332,9 +345,50 @@ pub fn min_active_pin_generation(snap: &Snapshot) -> Result<Option<u64>> {
     Ok(Some(min_gen))
 }
 
+/// Replay and delete all durable slab release intents persisted in an RDB shard `Store`.
+///
+/// Extents are released idempotently via [`SlabPort::release_idempotent_batch`] **before**
+/// deleting their intent keys so interrupted branch purges or history prunes never leak orphan
+/// TOAST references.
+pub fn drain_rdb_release_intents(store: &Store, slab: &dyn SlabPort) -> Result<usize> {
+    use contracts::slab::release_intent::{RELEASE_INTENT_PREFIX, decode_release_intent_items};
+    const INTENT_DRAIN_BATCH: usize = 64;
+    let mut released_total = 0usize;
+    loop {
+        let snap = store.snapshot()?;
+        if !snap.may_contain_prefix(RELEASE_INTENT_PREFIX) {
+            break;
+        }
+        let page = snap.scan_prefix(RELEASE_INTENT_PREFIX, None, INTENT_DRAIN_BATCH)?;
+        if page.entries.is_empty() {
+            break;
+        }
+        let mut items = Vec::new();
+        let mut intent_keys = Vec::with_capacity(page.entries.len());
+        for (key, value) in &page.entries {
+            items.extend(decode_release_intent_items(key, value)?);
+            intent_keys.push(key.clone());
+        }
+        drop(page);
+        drop(snap);
+
+        if !items.is_empty() {
+            slab.release_idempotent_batch(&items)?;
+            released_total = released_total.saturating_add(items.len());
+        }
+        let del_ops: Vec<KvOp<'_>> = intent_keys
+            .iter()
+            .map(|k| KvOp::Delete(k.as_slice()))
+            .collect();
+        store.commit_kv_ops(&del_ops, DEFAULT_KV_COMMIT_TIMEOUT)?;
+    }
+    Ok(released_total)
+}
+
 /// Prune unreferenced `\x82branch_hist/\x83rdb/*` pre-images whose `write_gen <= min_active_pin_gen`
 /// (or all RDB history entries when zero branch pins remain) and release their retained TOAST extents.
 pub fn prune_unpinned_rdb_history(store: &Store, slab: &dyn SlabPort) -> Result<usize> {
+    let _ = drain_rdb_release_intents(store, slab)?;
     let mut rdb_hist_prefix = Vec::with_capacity(bkeys::HIST.len() + RDB_NS_PREFIX.len());
     rdb_hist_prefix.extend_from_slice(bkeys::HIST);
     rdb_hist_prefix.extend_from_slice(RDB_NS_PREFIX);
@@ -383,13 +437,26 @@ pub fn prune_unpinned_rdb_history(store: &Store, slab: &dyn SlabPort) -> Result<
         drop(snap);
 
         if !del_keys.is_empty() {
-            let ops: Vec<KvOp<'_>> = del_keys
-                .iter()
-                .map(|k| KvOp::Delete(k.as_slice()))
-                .collect();
+            let intent = if !freed_toast.is_empty() {
+                contracts::slab::release_intent::build_release_intent_entry(
+                    b"rdb-hist-prune",
+                    del_keys[0].as_slice(),
+                    &freed_toast,
+                )?
+            } else {
+                None
+            };
+            let mut ops: Vec<KvOp<'_>> =
+                Vec::with_capacity(del_keys.len() + usize::from(intent.is_some()));
+            for k in &del_keys {
+                ops.push(KvOp::Delete(k.as_slice()));
+            }
+            if let Some((ref ik, ref iv)) = intent {
+                ops.push(KvOp::Put(ik.as_slice(), iv.as_slice()));
+            }
             store.commit_kv_ops(&ops, DEFAULT_KV_COMMIT_TIMEOUT)?;
-            if !freed_toast.is_empty() {
-                let _ = slab.release_batch(&freed_toast);
+            if intent.is_some() {
+                let _ = drain_rdb_release_intents(store, slab)?;
             }
             total_pruned += del_keys.len();
         }

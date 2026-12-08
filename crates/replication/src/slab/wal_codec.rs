@@ -39,6 +39,9 @@ pub(super) const OP_RESTORE_LIVE: u8 = 10;
 pub(super) const OP_REGISTER_SLAB_TOTAL: u8 = 11;
 pub(super) const OP_RELEASE_IDEMPOTENT: u8 = 12;
 pub(super) const OP_RELEASE_TOKEN: u8 = 13;
+pub(super) const OP_PENDING_DELETE_SLAB: u8 = 14;
+pub(super) const OP_COMPLETE_DELETE_SLAB: u8 = 15;
+pub(super) const OP_CHECKPOINT_BEGIN: u8 = 16;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum WalOp {
@@ -53,6 +56,9 @@ pub(super) enum WalOp {
     RegisterSlabTotal(SlabId, u64),
     ReleaseIdempotent([u8; 32], ExtentPtr),
     ReleaseToken([u8; 32]),
+    PendingDeleteSlab(SlabLoc),
+    CompleteDeleteSlab(SlabId),
+    CheckpointBegin,
 }
 
 #[cfg(test)]
@@ -166,7 +172,69 @@ fn encode_wal_op(w: &mut BinaryWriter, op: &WalOp, seen: &mut HashSet<SlabId>) -
             w.write_bytes(token);
             Ok(())
         }
+        WalOp::PendingDeleteSlab(loc) => encode_pending_delete_slab(w, loc),
+        WalOp::CompleteDeleteSlab(slab_id) => {
+            encode_complete_delete_slab(w, *slab_id);
+            Ok(())
+        }
+        WalOp::CheckpointBegin => {
+            w.write_u8(OP_CHECKPOINT_BEGIN);
+            Ok(())
+        }
     }
+}
+
+pub(super) fn encode_pending_delete_slab(w: &mut BinaryWriter, loc: &SlabLoc) -> Result<()> {
+    if loc.primary_node.is_empty() || loc.shards.is_empty() {
+        return Err(Error::InvalidArgument(
+            "PendingDeleteSlab requires non-empty SlabLoc".into(),
+        ));
+    }
+    w.write_u8(OP_PENDING_DELETE_SLAB);
+    w.write_u64_be(loc.slab_id.0);
+    w.write_str_u16(&loc.primary_node, 256, "primary_node", Endian::Big)?;
+    w.write_bytes(&loc.primary_replica);
+    let shard_count = u8::try_from(loc.shards.len())
+        .map_err(|_| Error::InvalidArgument("shard count exceeds u8".into()))?;
+    w.write_u8(shard_count);
+    for shard in &loc.shards {
+        w.write_u8(shard.index);
+        w.write_bytes(&shard.replica);
+        w.write_str_u16(&shard.node, 256, "shard_node", Endian::Big)?;
+    }
+    Ok(())
+}
+
+pub(super) fn encode_complete_delete_slab(w: &mut BinaryWriter, slab_id: SlabId) {
+    w.write_u8(OP_COMPLETE_DELETE_SLAB);
+    w.write_u64_be(slab_id.0);
+}
+
+fn decode_pending_delete_slab(r: &mut BinaryReader<'_>) -> Result<SlabLoc> {
+    let slab_id = SlabId(r.read_u64_be()?);
+    let primary_node = r.read_str_u16(256, "primary_node", Endian::Big)?;
+    let primary_replica = r.read_bytes::<16>()?;
+    let shard_count = r.read_u8()? as usize;
+    if primary_node.is_empty() || shard_count == 0 {
+        return Err(Error::Corruption("PendingDeleteSlab SlabLoc empty".into()));
+    }
+    let mut shards = Vec::with_capacity(shard_count);
+    for _ in 0..shard_count {
+        let index = r.read_u8()?;
+        let replica = r.read_bytes::<16>()?;
+        let node = r.read_str_u16(256, "shard_node", Endian::Big)?;
+        shards.push(ShardLoc {
+            index,
+            replica,
+            node: node.to_string(),
+        });
+    }
+    Ok(SlabLoc {
+        slab_id,
+        primary_node: primary_node.to_string(),
+        primary_replica,
+        shards,
+    })
 }
 
 pub(super) fn encode_len_ptr(w: &mut BinaryWriter, ptr: &ExtentPtr) -> Result<()> {
@@ -401,6 +469,9 @@ pub(super) fn decode_wal_ops(
                 WalOp::ReleaseIdempotent(token, ptr)
             }
             OP_RELEASE_TOKEN => WalOp::ReleaseToken(r.read_bytes::<32>()?),
+            OP_PENDING_DELETE_SLAB => WalOp::PendingDeleteSlab(decode_pending_delete_slab(&mut r)?),
+            OP_COMPLETE_DELETE_SLAB => WalOp::CompleteDeleteSlab(SlabId(r.read_u64_be()?)),
+            OP_CHECKPOINT_BEGIN => WalOp::CheckpointBegin,
             _ => return Err(Error::Corruption("unknown MetaWal op tag".into())),
         };
         ops.push(op);

@@ -8,7 +8,7 @@ use super::{
 };
 use bytes::Bytes;
 use contracts::slab::{
-    Codec, CompactReport, ContentId, ExtentPtr, MAX_CHUNK_BYTES, SlabId, SlabLoc, SlabPort,
+    Codec, CompactReport, ExtentPtr, MAX_CHUNK_BYTES, SlabId, SlabLoc, SlabPort,
 };
 use model::{
     Error, Result,
@@ -104,13 +104,26 @@ impl SlabPort for SlabFabric {
         if ptrs.is_empty() {
             return Ok(Vec::new());
         }
+        let multi_target = self.config.read().targets.len() > 1;
+        for ptr in ptrs {
+            ptr.validate()?;
+            if ptr.codec != Codec::Zero
+                && multi_target
+                && self.directory.locate(ptr.slab_id).is_none()
+            {
+                self.reader.discover_slab_directory(ptr.slab_id)?;
+            }
+        }
+        if let Some(wal) = &self.wal {
+            self.checkpoint_wal_if_needed()?;
+            let out = wal.apply_pins(&self.cas, ptrs, multi_target)?;
+            self.checkpoint_wal_if_needed()?;
+            return Ok(out);
+        }
         let mut out = Vec::with_capacity(ptrs.len());
-        let mut wal_pins: Vec<(ContentId, u64)> = Vec::new();
         let mut rollback: Vec<ExtentPtr> = Vec::new();
         let res: Result<()> = (|| {
-            let multi_target = self.config.read().targets.len() > 1;
             for ptr in ptrs {
-                ptr.validate()?;
                 if ptr.codec == Codec::Zero {
                     out.push(*ptr);
                     continue;
@@ -121,9 +134,6 @@ impl SlabPort for SlabFabric {
                         if !multi_target {
                             return Err(Error::NotFound);
                         }
-                        if self.directory.locate(ptr.slab_id).is_none() {
-                            self.reader.discover_slab_directory(ptr.slab_id)?;
-                        }
                         self.cas.insert_live(*ptr, None, 1)?
                     }
                 };
@@ -133,14 +143,7 @@ impl SlabPort for SlabFabric {
                         "CAS pinned extent raw_len disagrees with request".into(),
                     ));
                 }
-                wal_pins.push((ptr.content_id, 1));
                 out.push(pinned);
-            }
-            if !wal_pins.is_empty()
-                && let Some(wal) = &self.wal
-            {
-                wal.record_pins(&wal_pins)?;
-                self.checkpoint_wal_if_needed()?;
             }
             Ok(())
         })();
@@ -179,12 +182,13 @@ impl SlabPort for SlabFabric {
         if ptrs.is_empty() {
             return Ok(());
         }
-        self.cas.release_batch(ptrs)?;
         if let Some(wal) = &self.wal {
-            wal.record_releases(ptrs)?;
             self.checkpoint_wal_if_needed()?;
+            wal.apply_releases(&self.cas, ptrs)?;
+            self.checkpoint_wal_if_needed()?;
+            return Ok(());
         }
-        Ok(())
+        self.cas.release_batch(ptrs)
     }
 
     fn release_idempotent_batch(&self, items: &[([u8; 32], ExtentPtr)]) -> Result<()> {
