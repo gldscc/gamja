@@ -63,8 +63,7 @@ fn prepare_shard_lanes(
     for shard in shards.iter() {
         let group_id = derive_shard_group_id(config.group_id, shard.shard_id);
         let runtime = Arc::clone(shard.owner.runtime());
-        let (store, _) = shard.replicated_store();
-        let state = Arc::new(ReplState::new(Arc::clone(&store)));
+        let state = Arc::new(shard.repl_state());
         let catchup_dir = if shard.shard_id == 0 {
             config.catchup_directory.clone()
         } else {
@@ -72,11 +71,7 @@ fn prepare_shard_lanes(
                 .catchup_directory
                 .join(format!("shard-{:03}", shard.shard_id))
         };
-        let catchup = Arc::new(CatchupLog::open(
-            catchup_dir,
-            store,
-            config.max_catchup_bytes,
-        )?);
+        let catchup = Arc::new(shard.open_catchup_log(catchup_dir, config.max_catchup_bytes)?);
         let existing_meta = state.load_meta()?;
         prepared.push(PreparedShardLane {
             shard_id: shard.shard_id,

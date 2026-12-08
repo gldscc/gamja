@@ -156,11 +156,6 @@ impl AgentIlmRuntime {
         }
     }
 
-    pub(super) fn store_for_dataset(&self, dataset: DatasetId) -> Result<Arc<volume::Store>> {
-        let shard = self.router.shard_for_dataset_healthy(dataset)?;
-        Ok(shard.replicated_store().0)
-    }
-
     pub fn stats(&self) -> IlmStats {
         self.counters.snapshot()
     }
@@ -226,8 +221,8 @@ impl AgentIlmRuntime {
         key: &str,
         version: ObjectVersion,
     ) -> Result<bool> {
-        let store = self.store_for_dataset(dataset)?;
-        let Some(raw) = store.get(&ilm_cold_marker_key(dataset, key))? else {
+        let shard = self.router.shard_for_dataset_healthy(dataset)?;
+        let Some(raw) = shard.get(&ilm_cold_marker_key(dataset, key))? else {
             return Ok(false);
         };
         let bytes = raw.as_slice();

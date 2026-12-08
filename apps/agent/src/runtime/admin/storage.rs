@@ -250,6 +250,16 @@ impl AgentAdminService {
         candidate: usize,
         capacity_bytes: Option<u64>,
     ) -> Result<DeviceOpOutcome> {
+        self.replace_device_with_timeout(device, candidate, capacity_bytes, DEFAULT_DRAIN_TIMEOUT)
+    }
+
+    pub fn replace_device_with_timeout(
+        &self,
+        device: u32,
+        candidate: usize,
+        capacity_bytes: Option<u64>,
+        timeout: Duration,
+    ) -> Result<DeviceOpOutcome> {
         let path = self
             .join_candidates
             .get(candidate)
@@ -270,31 +280,61 @@ impl AgentAdminService {
                 "replacement image creation requires a new path".into(),
             ));
         }
+        if capacity_bytes.is_none() && !path.exists() {
+            return Err(Error::NotFound);
+        }
+        if devices.iter().any(|d| d.path == *path) {
+            return Err(Error::Conflict(
+                "replacement target is already a member".into(),
+            ));
+        }
+
+        let prev_state = self.current_node_state();
+        let was_draining = primary.is_draining();
+        let restore_if_safe = || {
+            if !was_draining && !primary.is_draining() && !primary.is_fenced() {
+                self.set_state_local(prev_state);
+            }
+        };
 
         let _maint = self.maintenance.enter(MaintenanceKind::Rebalance);
         self.set_state_local(NodeState::Draining);
-        let deadline = Instant::now()
-            .checked_add(DEFAULT_DRAIN_TIMEOUT)
-            .ok_or_else(|| Error::InvalidArgument("drain timeout overflow".into()))?;
+        let Some(deadline) = Instant::now().checked_add(timeout) else {
+            restore_if_safe();
+            return Err(Error::InvalidArgument("drain timeout overflow".into()));
+        };
         let runtime = primary.runtime();
-        runtime.settle_pending(|| {
+        if let Err(err) = runtime.settle_pending(|| {
             if Instant::now() >= deadline {
                 return Err(Error::ResourceExhausted(
                     "device replacement checkpoint exceeded drain timeout".into(),
                 ));
             }
             Ok(runtime.pending_status()?.total > 0)
-        })?;
+        }) {
+            restore_if_safe();
+            return Err(err);
+        }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
+            restore_if_safe();
             return Err(Error::ResourceExhausted(
                 "device replacement exceeded drain timeout".into(),
             ));
         }
-        primary.drain(remaining)?;
+        if let Err(err) = primary.drain(remaining) {
+            if !was_draining && !primary.is_draining() && !primary.is_fenced() {
+                self.set_state_local(prev_state);
+                return Err(err);
+            }
+            if primary.is_fenced() {
+                self.set_state_local(NodeState::Fenced);
+            }
+            return Err(annotate_drained_replace_error(err, primary.is_fenced()));
+        }
 
         let stats =
-            primary
+            match primary
                 .pool()
                 .replace_device(device, path, capacity_bytes, |_copied, _total| {
                     if Instant::now() >= deadline {
@@ -303,10 +343,18 @@ impl AgentAdminService {
                         ));
                     }
                     Ok(())
-                })?;
+                }) {
+                Ok(stats) => stats,
+                Err(err) => {
+                    if primary.is_fenced() {
+                        self.set_state_local(NodeState::Fenced);
+                    }
+                    return Err(annotate_drained_replace_error(err, primary.is_fenced()));
+                }
+            };
         Ok(DeviceOpOutcome {
             detail: format!(
-                "Device {device} replaced with {} at generation {} ({} bytes copied)",
+                "Device {device} replaced with {} at generation {} ({} bytes copied); node remains Draining until restarted to resume serving",
                 stats.target.display(),
                 stats.generation,
                 stats.copied_bytes
@@ -403,6 +451,22 @@ impl AgentAdminService {
             analysis: None,
             submitted: true,
         })
+    }
+}
+
+fn annotate_drained_replace_error(err: Error, fenced: bool) -> Error {
+    let recovery = if fenced || matches!(err, Error::OutcomeUnknown(_)) {
+        "backing store is fenced or replacement outcome is ambiguous; restart agent and run cluster recovery"
+    } else {
+        "node remains in Draining state with a drained backing store; retry replacement or restart agent to reopen storage"
+    };
+    let msg = format!("{err} ({recovery})");
+    match err {
+        Error::ResourceExhausted(_) => Error::ResourceExhausted(msg.into()),
+        Error::Conflict(_) => Error::Conflict(msg.into()),
+        Error::InvalidArgument(_) => Error::InvalidArgument(msg.into()),
+        Error::OutcomeUnknown(_) => Error::OutcomeUnknown(msg.into()),
+        _ => Error::Conflict(msg.into()),
     }
 }
 

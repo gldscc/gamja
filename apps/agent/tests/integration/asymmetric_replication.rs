@@ -987,8 +987,7 @@ fn tier2_auto_seal_orphan_gc_real_tcp_and_prometheus_metrics() {
     let o_bytes = primary
         .microstore_router()
         .primary_shard()
-        .replicated_store()
-        .0
+        .raw_store()
         .block_container()
         .slab_region()
         .slot_written_bytes(orphan_slab.0, 0)
@@ -1022,8 +1021,7 @@ fn tier2_auto_seal_orphan_gc_real_tcp_and_prometheus_metrics() {
             .unwrap()
             .microstore_router()
             .primary_shard()
-            .replicated_store()
-            .0
+            .raw_store()
             .block_container()
             .slab_region()
             .slot_written_bytes(slab_id.0, vp.index)
@@ -1031,8 +1029,7 @@ fn tier2_auto_seal_orphan_gc_real_tcp_and_prometheus_metrics() {
             && primary
                 .microstore_router()
                 .primary_shard()
-                .replicated_store()
-                .0
+                .raw_store()
                 .block_container()
                 .slab_region()
                 .slot_written_bytes(orphan_slab.0, 0)

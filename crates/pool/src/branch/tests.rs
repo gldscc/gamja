@@ -664,6 +664,147 @@ fn block_volume_catalog_snapshot_restore_reverts_post_snapshot_writes_and_guards
 }
 
 #[test]
+fn block_cow_snapshot_concurrent_restore_across_shared_store_volumes() -> model::Result<()> {
+    use contracts::block::{Attachment, SECTOR_BYTES, VolumeId};
+    use contracts::routing::ShardId;
+    use std::sync::Barrier;
+
+    const SECTORS: usize = 40; // spans >1 restore chunk (batch_size <= 32)
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("block-concurrent-restore.img");
+    let store = open_test_store(&img, 64 << 20);
+    let shard = crate::block::NativeBlockShard::new_for_test(Arc::clone(&store), ShardId(3));
+
+    let vol_a = VolumeId([0x31; 16]);
+    let vol_b = VolumeId([0x32; 16]);
+    let epoch = OwnerEpoch(1);
+    let att_a = Attachment {
+        generation: 1,
+        writer: [0x41; 16],
+    };
+    let att_b = Attachment {
+        generation: 1,
+        writer: [0x42; 16],
+    };
+    let access_a = contracts::block::Access {
+        volume: vol_a,
+        shard: ShardId(3),
+        owner_epoch: epoch,
+        attachment: att_a,
+    };
+    let access_b = contracts::block::Access {
+        volume: vol_b,
+        shard: ShardId(3),
+        owner_epoch: epoch,
+        attachment: att_b,
+    };
+
+    shard.create_volume(vol_a, epoch, (SECTOR_BYTES * SECTORS) as u64)?;
+    shard.create_volume(vol_b, epoch, (SECTOR_BYTES * SECTORS) as u64)?;
+    shard.attach(vol_a, epoch, att_a)?;
+    shard.attach(vol_b, epoch, att_b)?;
+
+    let base_a = vec![0x11u8; SECTOR_BYTES * SECTORS];
+    let base_b = vec![0x22u8; SECTOR_BYTES * SECTORS];
+    shard.write(access_a, 0, &base_a)?;
+    shard.write(access_b, 0, &base_b)?;
+
+    let snap_a_base = BranchId::parse("snap-conc-a-base")?;
+    let snap_b_base = BranchId::parse("snap-conc-b-base")?;
+    shard.clone_volume_cow_branch(vol_a, snap_a_base.clone(), None)?;
+    shard.clone_volume_cow_branch(vol_b, snap_b_base.clone(), None)?;
+
+    let post_a = vec![0xA1u8; SECTOR_BYTES * SECTORS];
+    let post_b = vec![0xB2u8; SECTOR_BYTES * SECTORS];
+    shard.write(access_a, 0, &post_a)?;
+    shard.write(access_b, 0, &post_b)?;
+
+    // Second snapshots capture the pre-restore state; restore must preserve their preimages.
+    let snap_a_post = BranchId::parse("snap-conc-a-post")?;
+    let snap_b_post = BranchId::parse("snap-conc-b-post")?;
+    let branch_a_post = shard.clone_volume_cow_branch(vol_a, snap_a_post, None)?;
+    let branch_b_post = shard.clone_volume_cow_branch(vol_b, snap_b_post, None)?;
+
+    shard.detach(vol_a, epoch, att_a)?;
+    shard.detach(vol_b, epoch, att_b)?;
+
+    let bs = Arc::new(BranchStore::new(Arc::clone(&store)));
+    let barrier = Arc::new(Barrier::new(3));
+
+    let (bs_a, bar_a, id_a) = (Arc::clone(&bs), Arc::clone(&barrier), snap_a_base.clone());
+    let t_a = std::thread::spawn(move || {
+        bar_a.wait();
+        crate::block::restore_volume_cow_branch(&bs_a, Some(ShardId(3)), vol_a, &id_a)
+    });
+
+    let (bs_b, bar_b, id_b) = (Arc::clone(&bs), Arc::clone(&barrier), snap_b_base.clone());
+    let t_b = std::thread::spawn(move || {
+        bar_b.wait();
+        crate::block::restore_volume_cow_branch(&bs_b, Some(ShardId(3)), vol_b, &id_b)
+    });
+
+    let (bs_c, bar_c) = (Arc::clone(&bs), Arc::clone(&barrier));
+    let t_c = std::thread::spawn(move || {
+        bar_c.wait();
+        bs_c.create_branch(&CreateBranchReq {
+            branch_id: BranchId::parse("concurrent-pin-branch")?,
+            parent_branch: None,
+            scope: BranchScope::Bucket("concurrent-pin".into()),
+            as_of: None,
+        })
+    });
+
+    let res_a = t_a.join().expect("restore vol_a thread")?;
+    let res_b = t_b.join().expect("restore vol_b thread")?;
+    t_c.join().expect("concurrent create_branch thread")?;
+
+    assert_eq!(res_a.restored_sectors, SECTORS as u64);
+    assert_eq!(res_b.restored_sectors, SECTORS as u64);
+    assert_ne!(res_a.committed_generation, res_b.committed_generation);
+
+    // Re-attach both volumes and verify exact restored bytes.
+    let att_a2 = Attachment {
+        generation: 2,
+        writer: [0x41; 16],
+    };
+    let att_b2 = Attachment {
+        generation: 2,
+        writer: [0x42; 16],
+    };
+    shard.attach(vol_a, epoch, att_a2)?;
+    shard.attach(vol_b, epoch, att_b2)?;
+    let mut got_a = vec![0u8; SECTOR_BYTES * SECTORS];
+    let mut got_b = vec![0u8; SECTOR_BYTES * SECTORS];
+    shard.read(
+        contracts::block::Access {
+            attachment: att_a2,
+            ..access_a
+        },
+        0,
+        &mut got_a,
+    )?;
+    shard.read(
+        contracts::block::Access {
+            attachment: att_b2,
+            ..access_b
+        },
+        0,
+        &mut got_b,
+    )?;
+    assert_eq!(got_a, base_a);
+    assert_eq!(got_b, base_b);
+
+    // Pre-restore snapshots must still read their exact pre-restore bytes via preimages.
+    let mut snap_got_a = vec![0u8; SECTOR_BYTES * SECTORS];
+    let mut snap_got_b = vec![0u8; SECTOR_BYTES * SECTORS];
+    branch_a_post.read(0, &mut snap_got_a)?;
+    branch_b_post.read(0, &mut snap_got_b)?;
+    assert_eq!(snap_got_a, post_a);
+    assert_eq!(snap_got_b, post_b);
+    Ok(())
+}
+
+#[test]
 fn branch_ref_binary_frame_hardcut_rejects_corrupt_bad_magic_and_legacy_json() -> model::Result<()>
 {
     let dir = tempfile::tempdir()?;

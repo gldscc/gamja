@@ -226,8 +226,7 @@ fn wave16a_k4_multishard_replication_fencing_and_telemetry() -> Result<()> {
         .shards()
         .iter()
         .map(|s| {
-            s.replicated_store()
-                .0
+            s.raw_store()
                 .nonblocking_probe_stats()
                 .unwrap()
                 .devices
@@ -266,7 +265,7 @@ fn wave16a_k4_shared_node_memory_budget_and_multishard_readyz_fencing() -> Resul
     let shared_probe = node_budget.reserve(4096, BudgetClass::General)?;
     for shard in router.shards().iter() {
         assert!(
-            shard.replicated_store().0.owns_memory_lease(&shared_probe),
+            shard.raw_store().owns_memory_lease(&shared_probe),
             "shard {} must share the single node-wide MemoryBudget",
             shard.shard_id
         );
@@ -276,13 +275,11 @@ fn wave16a_k4_shared_node_memory_budget_and_multishard_readyz_fencing() -> Resul
     // Reserving 20 MiB from shard 0 + 20 MiB from shard 1 MUST fail closed (1.0x 32 MiB ceiling,
     // NOT 4x 128 MiB overcommit!).
     let hold_s0 = router.shards()[0]
-        .replicated_store()
-        .0
+        .raw_store()
         .reserve_memory(20 * 1024 * 1024)?;
     assert!(matches!(
         router.shards()[1]
-            .replicated_store()
-            .0
+            .raw_store()
             .reserve_memory(20 * 1024 * 1024),
         Err(Error::ResourceExhausted(_))
     ));
@@ -361,7 +358,7 @@ fn wave16a_k4_multishard_cow_branch_create_write_diff_merge_delete() -> Result<(
     objs.put_object_bytes(ds, "base.txt", b"main-v1", ObjectCondition::Missing, b"")?;
 
     // Create COW branch scoped to `bucket_name`; must land on `owner_shard` (NOT Shard 0!).
-    let pre_branch_gen = owner_shard.replicated_store().0.generation()?;
+    let pre_branch_gen = owner_shard.raw_store().generation()?;
     let branch_id = BranchId::parse("feat/k4-cow-e2e")?;
     let created = match br_client.call(&BranchRpcReq::CreateBranch(CreateBranchReq {
         branch_id: branch_id.clone(),
@@ -469,8 +466,7 @@ fn wave16a_k4_multishard_cow_branch_create_write_diff_merge_delete() -> Result<(
         assert!(shard.branch_store().list_branches(None)?.is_empty());
         assert!(
             shard
-                .replicated_store()
-                .0
+                .raw_store()
                 .snapshot()?
                 .scan_prefix(b"\x82br/", None, 8)?
                 .entries
@@ -590,8 +586,7 @@ fn wave16a_k4_restart_persistent_quota_ledger_and_retirement_eviction() -> Resul
     for shard in node2.microstore_router().shards().iter() {
         assert!(
             shard
-                .replicated_store()
-                .0
+                .raw_store()
                 .snapshot()?
                 .scan_prefix(b"\x82ops/quota/ds_bytes/", None, 8)?
                 .entries

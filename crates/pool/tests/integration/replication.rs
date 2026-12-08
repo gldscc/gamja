@@ -590,13 +590,11 @@ fn tier1_multishard_k4_uniform_replication_fencing_restart_and_failover() -> Res
         router.install_shard_replication_router();
         let primary_shard = router.primary_shard();
         let rt0 = primary_shard.owner.runtime().clone();
-        let store0 = primary_shard.replicated_store().0;
-        let state = Arc::new(ReplState::new(store0.clone()));
-        let archive = Arc::new(CatchupLog::open(
-            dir.join(format!("clog-{tag}")),
-            store0,
-            DEFAULT_MAX_CATCHUP_BYTES,
-        )?);
+        let state = Arc::new(primary_shard.repl_state());
+        let archive = Arc::new(
+            primary_shard
+                .open_catchup_log(dir.join(format!("clog-{tag}")), DEFAULT_MAX_CATCHUP_BYTES)?,
+        );
         let applier = Arc::new(ReplicaApplier::new(
             group,
             rep_id(idx),
@@ -973,7 +971,7 @@ fn replicated_block_snapshot_create_overlay_restore_and_delete_across_k3_replica
     // Provision the volume on followers before attaching quorum (mirrors controller CreateVolume).
     for shard in [&f1_shard, &f2_shard] {
         pool::block::NativeBlockShard::new(
-            shard.replicated_store().0,
+            shard.engine_composition_store().0,
             block_shard,
             Arc::clone(&slab_port),
         )

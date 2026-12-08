@@ -7,14 +7,19 @@ use contracts::{
     block::{BlockVolumeInfo, BlockVolumeRestoreResp, VolumeId},
     branch::{AsOfPoint, BranchId},
     routing::ShardId,
+    security_shield::WormLockRecord,
     slab::SlabPort,
     storage::KvDurabilityPort,
 };
 use model::Result;
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 use volume::{
-    Limits, MemoryTelemetry, Snapshot, Store, block_container::BlockContainer, device::Stats,
-    telemetry::Counters, transaction::Activity,
+    Limits, MemoryTelemetry, Snapshot, Store, Value, block_container::BlockContainer,
+    budget::MemoryLease, device::Stats, telemetry::Counters, transaction::Activity,
 };
 
 impl MicroStoreShard {
@@ -177,10 +182,82 @@ impl MicroStoreShard {
         crate::block::restore_volume_cow_branch(&self.branch_store(), shard, volume, branch_id)
     }
 
-    /// Return this shard's backing [`Store`] paired with its canonical [`KvDurabilityPort`]
-    /// for L6 engine composition (`TableEngine`, `RdbEngine`, `SqsEngine`, replication catchup,
-    /// and background read/maintenance workers).
-    pub fn replicated_store(&self) -> (Arc<Store>, Arc<dyn KvDurabilityPort>) {
+    /// Read-only point lookup against this shard's backing store.
+    pub fn get(&self, key: &[u8]) -> Result<Option<Value>> {
+        self.store.get(key)
+    }
+
+    /// Reserve bounded memory against this shard's backing store budget.
+    pub fn reserve_memory(&self, bytes: usize) -> Result<MemoryLease> {
+        self.store.reserve_memory(bytes)
+    }
+
+    /// Open a background bit-rot scrubber bound to this shard's backing store.
+    pub fn bit_rot_scrubber(&self, config: crate::ScrubConfig) -> Result<crate::BitRotScrubber> {
+        crate::BitRotScrubber::with_config(Arc::clone(&self.store), config)
+    }
+
+    /// Construct a P2 telemetry rollup store bound to this shard's backing store.
+    pub fn telemetry_rollup_store(
+        &self,
+        ring: Arc<crate::TelemetryRingBuffer>,
+    ) -> crate::TelemetryRollupStore {
+        crate::TelemetryRollupStore::new(Arc::clone(&self.store), ring)
+    }
+
+    /// List persisted WORM locks on this shard's backing store (read-only).
+    pub fn list_worm_locks(&self) -> Result<Vec<WormLockRecord>> {
+        crate::WormLockStore::new(Arc::clone(&self.store)).list_worm_locks()
+    }
+
+    /// Evaluate ILM lifecycle rules against this shard, skipping when fenced or draining.
+    pub fn evaluate_ilm(
+        &self,
+        rules: &[crate::IlmRule],
+        objects: &[crate::IlmObject],
+        now_ms: u64,
+    ) -> Result<crate::IlmPlan> {
+        crate::IlmEvaluator::evaluate_for_store(&self.store, rules, objects, now_ms)
+    }
+
+    /// Check quota admission against this shard's backing store state.
+    pub fn admit_quota_write(
+        &self,
+        enforcer: &crate::QuotaEnforcer,
+        scope: &crate::QuotaScope,
+        add_logical_bytes: u64,
+        add_physical_bytes: u64,
+        io_bytes: u64,
+        now_ms: u64,
+    ) -> Result<crate::QuotaAdmission> {
+        enforcer.admit_write_for_store(
+            &self.store,
+            scope,
+            add_logical_bytes,
+            add_physical_bytes,
+            io_bytes,
+            now_ms,
+        )
+    }
+
+    /// Construct the shard-scoped replication metadata state handle.
+    pub fn repl_state(&self) -> replication::ReplState {
+        replication::ReplState::new(Arc::clone(&self.store))
+    }
+
+    /// Open the shard-scoped replication catchup log.
+    pub fn open_catchup_log(
+        &self,
+        dir: PathBuf,
+        max_bytes: u64,
+    ) -> Result<replication::CatchupLog> {
+        replication::CatchupLog::open(dir, Arc::clone(&self.store), max_bytes)
+    }
+
+    /// Internal L6 engine composition boundary (`TableEngine`, `RdbEngine`, `SqsEngine`).
+    /// Callers are strictly allowlisted by `crates/contracts/tests/architecture/ssot_guards.rs`.
+    #[doc(hidden)]
+    pub fn engine_composition_store(&self) -> (Arc<Store>, Arc<dyn KvDurabilityPort>) {
         (Arc::clone(&self.store), self.kv_durability())
     }
 

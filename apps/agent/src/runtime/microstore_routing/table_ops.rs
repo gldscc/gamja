@@ -81,18 +81,13 @@ impl MicroStoreTableRouter {
     /// Spawn bounded node-wide background workers (`TtlReaper`, `SpfreshMaintainer`,
     /// `GsiApplier`, `AutoRagWorker`) iterating all healthy [`pool::MicroStoreShard`]s.
     pub fn spawn_workers(self: &Arc<Self>, supervisor: &TaskSupervisor) -> Result<()> {
-        let lease_store = self
-            .router
-            .shards()
-            .first()
-            .map(|s| s.replicated_store().0)
-            .ok_or_else(|| {
-                model::Error::ResourceExhausted("no micro-store shard available".into())
-            })?;
+        let lease_shard = self.router.shards().first().cloned().ok_or_else(|| {
+            model::Error::ResourceExhausted("no micro-store shard available".into())
+        })?;
 
         let ttl_interval = self.config.ttl_reap_interval;
         if !ttl_interval.is_zero() {
-            let lease = lease_store.reserve_memory(TABLE_WORKER_STATE_BYTES)?;
+            let lease = lease_shard.reserve_memory(TABLE_WORKER_STATE_BYTES)?;
             let router = Arc::clone(self);
             let worker = SupervisedWorker::spawn("gamja-tbl-ttl", move |signal| {
                 run_sharded_loop(signal, ttl_interval, lease, || {
@@ -104,7 +99,7 @@ impl MicroStoreTableRouter {
 
         let vec_interval = self.config.vector_compact_interval;
         if !vec_interval.is_zero() {
-            let lease = lease_store.reserve_memory(TABLE_WORKER_STATE_BYTES)?;
+            let lease = lease_shard.reserve_memory(TABLE_WORKER_STATE_BYTES)?;
             let router = Arc::clone(self);
             let worker = SupervisedWorker::spawn("gamja-tbl-vec", move |signal| {
                 run_sharded_loop(signal, vec_interval, lease, || {
@@ -116,7 +111,7 @@ impl MicroStoreTableRouter {
 
         let gsi_interval = self.config.gsi_apply_interval;
         if !gsi_interval.is_zero() {
-            let lease = lease_store.reserve_memory(TABLE_WORKER_STATE_BYTES)?;
+            let lease = lease_shard.reserve_memory(TABLE_WORKER_STATE_BYTES)?;
             let router = Arc::clone(self);
             let worker = SupervisedWorker::spawn("gamja-tbl-gsi", move |signal| {
                 run_sharded_loop(signal, gsi_interval, lease, || {
@@ -128,7 +123,7 @@ impl MicroStoreTableRouter {
 
         let rag_interval = auto_rag_interval(self.config.auto_rag_poll_interval);
         if !rag_interval.is_zero() {
-            let lease = lease_store.reserve_memory(TABLE_WORKER_STATE_BYTES)?;
+            let lease = lease_shard.reserve_memory(TABLE_WORKER_STATE_BYTES)?;
             let router = Arc::clone(self);
             let wake_signal = self.auto_rag_wake.clone();
             supervisor.spawn_with_signal("gamja-tbl-rag", wake_signal, move |signal| {

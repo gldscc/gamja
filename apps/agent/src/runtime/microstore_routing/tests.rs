@@ -215,8 +215,8 @@ fn multidisk_tables_route_ddl_crud_directory_split_and_platform_ensure_without_p
 
     // Verify tid1 lives strictly on shard[1] and NOT on shard[0] or Disk 0 primary!
     let shards = fx.router.shards();
-    let shard0_eng = TableEngine::new(shards[0].replicated_store().0, Arc::clone(&fx.slab));
-    let shard1_eng = TableEngine::new(shards[1].replicated_store().0, Arc::clone(&fx.slab));
+    let shard0_eng = TableEngine::new(shards[0].raw_store(), Arc::clone(&fx.slab));
+    let shard1_eng = TableEngine::new(shards[1].raw_store(), Arc::clone(&fx.slab));
     let primary_eng = TableEngine::new(fx.owner.raw_store(), Arc::clone(&fx.slab));
     assert!(matches!(
         shard0_eng.get_table_schema(tid1),
@@ -999,14 +999,10 @@ fn multidisk_sqs_store_router_shards_queue_cells_across_disks() -> Result<()> {
         // Durable SQS cell record MUST live on shard[1] and NOT on shard[0]!
         let qhash = queue_hash(&qpk);
         let shards = fx.router.shards();
-        let s0_store = sqs::cell::store::CellDurableStore::new(
-            shards[0].replicated_store().0,
-            Arc::clone(&fx.slab),
-        );
-        let s1_store = sqs::cell::store::CellDurableStore::new(
-            shards[1].replicated_store().0,
-            Arc::clone(&fx.slab),
-        );
+        let s0_store =
+            sqs::cell::store::CellDurableStore::new(shards[0].raw_store(), Arc::clone(&fx.slab));
+        let s1_store =
+            sqs::cell::store::CellDurableStore::new(shards[1].raw_store(), Arc::clone(&fx.slab));
         let mut s0_count = 0usize;
         s0_store
             .visit_queue_messages(&qhash, |_| {
@@ -1171,8 +1167,7 @@ fn multidisk_autorag_and_telemetry_aggregate_across_all_shards() -> Result<()> {
         .shards()
         .iter()
         .map(|s| {
-            s.replicated_store()
-                .0
+            s.raw_store()
                 .nonblocking_probe_stats()
                 .unwrap()
                 .devices

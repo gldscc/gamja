@@ -25,7 +25,7 @@ struct MicroStoreRdbRouter {
 impl RdbStoreRouter for MicroStoreRdbRouter {
     fn store_for_shard(&self, shard_key: &[u8]) -> Result<Arc<Store>> {
         let shard = self.router.shard_for_key_healthy(shard_key)?;
-        Ok(shard.replicated_store().0)
+        Ok(shard.engine_composition_store().0)
     }
 
     fn durability_for_store(&self, store: &Store) -> Result<Arc<dyn KvDurabilityPort>> {
@@ -42,7 +42,7 @@ impl RdbStoreRouter for MicroStoreRdbRouter {
         self.router
             .shards()
             .iter()
-            .map(|shard| shard.replicated_store().0)
+            .map(|shard| shard.engine_composition_store().0)
             .collect()
     }
 }

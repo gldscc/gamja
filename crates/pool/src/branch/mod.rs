@@ -15,7 +15,8 @@ mod tests;
 pub use catalog::BranchStore;
 pub(crate) use catalog::{
     BranchPinPresenceCache, has_any_branch_pins_cached_tx, has_scoped_branch_snap,
-    pin_cache_for_store, record_main_preimage, record_main_preimage_op,
+    pin_cache_for_store, read_main_last_write_gen_snap, record_main_preimage,
+    record_main_preimage_op,
 };
 #[cfg(test)]
 pub(crate) use catalog::{STATE_ABSENT, STATE_PRESENT, STATE_UNKNOWN};

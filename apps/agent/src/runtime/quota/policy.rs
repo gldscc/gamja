@@ -96,7 +96,7 @@ impl AgentQuotaRuntime {
         if scopes.is_empty() {
             return Ok(false);
         }
-        let store = self.store_for_dataset(dataset)?;
+        let shard = self.router.shard_for_dataset_healthy(dataset)?;
         // Check capacity across every matching scope first so a hard-limit rejection on a later
         // scope never drains rate-limit tokens on an earlier scope.
         for scope in scopes {
@@ -113,8 +113,8 @@ impl AgentQuotaRuntime {
         let ts = now_ms();
         let mut warn = false;
         for scope in scopes {
-            let adm = self.enforcer.admit_write_for_store(
-                &store,
+            let adm = shard.admit_quota_write(
+                &self.enforcer,
                 scope,
                 net_add_bytes,
                 net_add_bytes,
@@ -148,8 +148,8 @@ impl AgentQuotaRuntime {
         if scopes.is_empty() {
             return Ok(false);
         }
-        let store = self.store_for_dataset(dataset)?;
-        if store.is_fenced() || store.is_draining() {
+        let shard = self.router.shard_for_dataset_healthy(dataset)?;
+        if shard.is_fenced() || shard.is_draining() {
             return Err(Error::ResourceExhausted(
                 "pool storage is fenced or draining".into(),
             ));

@@ -1282,11 +1282,7 @@ fn agent_controller_console_gateway_3way_ssot_mtls_e2e() -> Result<()> {
     assert_eq!(con_fetched, created);
 
     // Mutate a real key on the branch overlay and verify Controller sees real non-empty diff & merge!
-    let raw_store = node
-        .microstore_router()
-        .primary_shard()
-        .replicated_store()
-        .0;
+    let raw_store = node.microstore_router().primary_shard().raw_store();
     let branch_store = pool::branch::BranchStore::new(Arc::clone(&raw_store));
     let view = branch_store.open_view(&BranchId::parse("exp/ctrl-3way")?, None)?;
     view.put(b"order/100", b"branch-value-100")?;
@@ -1661,13 +1657,13 @@ fn multi_shard_node_applies_unified_qos_runtime_profile_across_all_shards() -> R
     let assert_all_shards = |expected_count: usize| -> Result<()> {
         let shards = router.shards();
         assert_eq!(shards.len(), expected_count);
-        let shard0_store = shards[0].replicated_store().0;
+        let shard0_store = shards[0].raw_store();
         let shared_admission = shard0_store
             .node_journal_admission()
             .expect("shard 0 must have shared NodeJournalAdmission attached");
         for (idx, shard) in shards.iter().enumerate() {
             assert_eq!(shard.shard_id as usize, idx);
-            let s_store = shard.replicated_store().0;
+            let s_store = shard.raw_store();
             let dev_stats = s_store.device_io_stats()?;
             assert!(
                 !dev_stats.is_empty(),

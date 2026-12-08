@@ -13,7 +13,7 @@ use contracts::{
 };
 use gateway_kit::ShutdownSignal;
 use model::{Error, ObjectInfo, ObjectVersion, Result};
-use pool::{IlmEvaluator, IlmObject, IlmRule, IlmStorageClass, quota_ilm::is_internal_system_key};
+use pool::{IlmObject, IlmRule, IlmStorageClass, quota_ilm::is_internal_system_key};
 use std::collections::{BTreeMap, BTreeSet};
 
 impl AgentIlmRuntime {
@@ -37,8 +37,7 @@ impl AgentIlmRuntime {
             if shard.is_fenced() || shard.is_draining() {
                 continue;
             }
-            let (store, _) = shard.replicated_store();
-            for lock in load_active_worm_locks(&store, now_ms)? {
+            for lock in load_active_worm_locks(&shard, now_ms)? {
                 if seen_locks.insert(lock.lock_id.clone()) {
                     active_worm_locks.push(lock);
                 }
@@ -165,9 +164,7 @@ impl AgentIlmRuntime {
         {
             return Ok(false);
         }
-        let (target_store, _) = target_shard.replicated_store();
-        let plan =
-            IlmEvaluator::evaluate_for_store(&target_store, pool_rules, &candidates, now_ms)?;
+        let plan = target_shard.evaluate_ilm(pool_rules, &candidates, now_ms)?;
         report.skipped_internal += plan.skipped_internal;
 
         self.execute_expirations(policy, target, &plan.to_expire, &versions, report);

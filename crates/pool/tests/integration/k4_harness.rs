@@ -22,7 +22,7 @@ use contracts::{
 use model::{DatasetId, Error, ObjectCondition, Result};
 use pool::{DiskSpec, MicroStoreConfig, MicroStoreRouter};
 use replication::{
-    CatchupLog, DEFAULT_MAX_CATCHUP_BYTES, QuorumConfig, QuorumCoordinator, QuorumPeer, ReplState,
+    DEFAULT_MAX_CATCHUP_BYTES, QuorumConfig, QuorumCoordinator, QuorumPeer, ReplState,
     ReplicaApplier, slab::SlabFabric,
 };
 use std::{path::Path, sync::Arc, time::Duration};
@@ -73,13 +73,11 @@ impl K4PoolReplica {
         router.install_shard_replication_router();
         let primary_shard = router.primary_shard();
         let rt0 = primary_shard.owner.runtime().clone();
-        let store0 = primary_shard.replicated_store().0;
-        let state = Arc::new(ReplState::new(store0.clone()));
-        let archive = Arc::new(CatchupLog::open(
-            dir.join(format!("clog-{tag}")),
-            store0,
-            DEFAULT_MAX_CATCHUP_BYTES,
-        )?);
+        let state = Arc::new(primary_shard.repl_state());
+        let archive = Arc::new(
+            primary_shard
+                .open_catchup_log(dir.join(format!("clog-{tag}")), DEFAULT_MAX_CATCHUP_BYTES)?,
+        );
         let applier = Arc::new(ReplicaApplier::new(
             group,
             rep_id(replica_idx),

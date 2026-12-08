@@ -13,10 +13,8 @@ pub(crate) use pin_cache::{
 };
 #[cfg(test)]
 pub(crate) use pin_cache::{STATE_ABSENT, STATE_PRESENT, STATE_UNKNOWN};
-pub(crate) use query::has_scoped_branch_snap;
-pub(super) use query::{
-    has_active_child_branch_snap, read_internal_state_snap, read_main_last_write_gen_snap,
-};
+pub(super) use query::{has_active_child_branch_snap, read_internal_state_snap};
+pub(crate) use query::{has_scoped_branch_snap, read_main_last_write_gen_snap};
 
 use super::overlay::BranchOverlayView;
 use crate::approval::Runtime;

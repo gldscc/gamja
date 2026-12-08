@@ -20,7 +20,7 @@ use crate::catalog::Catalog;
 use arc_swap::ArcSwap;
 use contracts::{ObjectService, ops::SnapshotSchedule, security_shield::WormLockRecord};
 use gateway_kit::ShutdownSignal;
-use model::{DatasetId, Result, time::now_ms};
+use model::{Result, time::now_ms};
 use pool::{MicroStoreRouter, WormLockStore};
 use std::{
     collections::BTreeSet,
@@ -128,11 +128,6 @@ impl AgentSnapshotRuntime {
             schedules: ArcSwap::from_pointee(Vec::new()),
             counters: SnapshotCounters::default(),
         }
-    }
-
-    pub(super) fn store_for_dataset(&self, dataset: DatasetId) -> Result<Arc<volume::Store>> {
-        let shard = self.router.shard_for_dataset_healthy(dataset)?;
-        Ok(shard.replicated_store().0)
     }
 
     pub fn stats(&self) -> SnapshotSchedulerStats {

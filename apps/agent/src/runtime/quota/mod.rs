@@ -27,7 +27,7 @@ use contracts::{
     containers::{Directory, Kind as ContainerKind},
     files::FilesPort,
 };
-use model::{DatasetId, Result};
+use model::DatasetId;
 use parking_lot::Mutex;
 use pool::{MicroStoreRouter, QuotaEnforcer};
 use std::{
@@ -84,11 +84,6 @@ impl AgentQuotaRuntime {
             hard_rejections_total: AtomicU64::new(0),
             last_sync_ok_ms: AtomicU64::new(0),
         }
-    }
-
-    pub(super) fn store_for_dataset(&self, dataset: DatasetId) -> Result<Arc<volume::Store>> {
-        let shard = self.router.shard_for_dataset_healthy(dataset)?;
-        Ok(shard.replicated_store().0)
     }
 
     pub fn enforcer(&self) -> &Arc<QuotaEnforcer> {
