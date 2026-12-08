@@ -2,6 +2,8 @@
 
 #[path = "store_integration/delete_limit.rs"]
 mod delete_limit;
+#[path = "store_integration/legacy_guard.rs"]
+mod legacy_guard;
 #[path = "store_integration/sharded.rs"]
 mod sharded;
 

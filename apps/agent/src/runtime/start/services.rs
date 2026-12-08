@@ -123,6 +123,11 @@ pub(super) fn init_data_services(
         Arc::clone(router),
         "function",
     )?);
+    super::legacy_guard::verify_no_legacy_lambda_state(
+        router,
+        &opened_tables.directory_port,
+        &opened_tables.table_port,
+    )?;
 
     let files_services = build_files_services(storage, &catalog, &quota);
     let catalog_services =

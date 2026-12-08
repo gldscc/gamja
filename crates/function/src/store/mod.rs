@@ -5,11 +5,13 @@ mod children;
 mod cleanup;
 mod code;
 mod event_invoke_config;
+mod legacy_guard;
 mod metadata;
 mod rows;
 mod sqs_queue;
 
 pub use code::ObjectCodeBundleStore;
+pub use legacy_guard::verify_no_legacy_lambda_tables;
 pub use metadata::PlatformFunctionMetadataStore;
 pub use sqs_queue::{FUNCTION_INTERNAL_SQS_NAMESPACE, SqsAsyncInvocationQueue};
 

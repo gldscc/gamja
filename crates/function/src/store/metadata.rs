@@ -83,6 +83,7 @@ fn version_key(version: u64) -> String {
 impl PlatformFunctionMetadataStore {
     /// Resolve and provision the canonical Function platform tables. This performs blocking I/O.
     pub fn new(client: PlatformTableClient) -> FunctionResult<Self> {
+        super::verify_no_legacy_lambda_tables(&client)?;
         Ok(Self {
             functions: RowTable::new(&client, function_functions_spec())?,
             versions: RowTable::new(&client, function_versions_spec())?,
