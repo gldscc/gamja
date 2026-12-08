@@ -525,26 +525,35 @@ fn b3_ring_fallback_checkpoint_does_not_merge_stale_store_checkpoint() -> Result
         let (wal, _) = MetaWal::open_and_replay_ring(ring, Some(&store), &dir_idx, &cas, &pending)?;
 
         // Commit A(rc=2) and B(rc=1), then checkpoint into volume::Store.
-        wal.apply_committed_stripes(|| {
-            dir_idx.insert((*stripe).clone());
-            cas.register_slab_bytes(SlabId(20), 768);
-            cas.insert_live(ptr_a, None, 2)?;
-            cas.insert_live(ptr_b, None, 1)?;
-            Ok((
-                vec![Arc::clone(&stripe)],
-                vec![(ptr_a, 2), (ptr_b, 1)],
-                Vec::new(),
-            ))
-        })?;
+        wal.apply_committed_stripes(
+            || {
+                Ok((
+                    (),
+                    vec![Arc::clone(&stripe)],
+                    vec![(ptr_a, 2), (ptr_b, 1)],
+                    Vec::new(),
+                ))
+            },
+            |()| {
+                dir_idx.insert((*stripe).clone());
+                cas.register_slab_bytes(SlabId(20), 768);
+                cas.insert_live(ptr_a, None, 2)?;
+                cas.insert_live(ptr_b, None, 1)?;
+                Ok(())
+            },
+        )?;
         wal.force_checkpoint(&dir_idx, &cas, &pending, Some(&store))?;
 
         // Mutate state: delete B, pin A (2 -> 3), commit C (rc=1).
         wal.apply_releases(&cas, &[ptr_b])?;
         let _ = wal.apply_pins(&cas, &[ptr_a], false)?;
-        wal.apply_committed_stripes(|| {
-            cas.insert_live(ptr_c, None, 1)?;
-            Ok((Vec::new(), vec![(ptr_c, 1)], Vec::new()))
-        })?;
+        wal.apply_committed_stripes(
+            || Ok(((), Vec::new(), vec![(ptr_c, 1)], Vec::new())),
+            |()| {
+                cas.insert_live(ptr_c, None, 1)?;
+                Ok(())
+            },
+        )?;
 
         // Hold an active write transaction on `store` so `persist_store_checkpoint` hits
         // `ResourceExhausted` and falls back to an embedded ring snapshot checkpoint!

@@ -23,10 +23,22 @@ const RELEASE_INTENT_VALUE_VERSION: u8 = 1;
 const MAX_INTENT_PTRS: usize = 65_536;
 const MAX_PTR_BYTES: usize = 256;
 
+/// Generate a fresh 128-bit unique operation identity for a durable slab release intent.
+///
+/// Mixing a persisted operation identity into every release token ensures retries of the same
+/// persisted intent remain idempotent while successive reference lifetimes with identical
+/// `(domain, source_key, ptrs)` produce distinct tokens and are never suppressed.
+pub fn new_release_intent_op_id() -> Result<[u8; 16]> {
+    let mut op_id = [0u8; 16];
+    getrandom::fill(&mut op_id).map_err(Error::backend)?;
+    Ok(op_id)
+}
+
 /// Derive a deterministic 32-byte batch token for a durable release intent entry.
 pub fn release_intent_batch_token(
     domain: &[u8],
     source_key: &[u8],
+    op_id: &[u8; 16],
     encoded_value: &[u8],
 ) -> [u8; 32] {
     let mut sink = Blake3Sink::new();
@@ -35,20 +47,24 @@ pub fn release_intent_batch_token(
     let _ = sink.write_all(domain);
     let _ = sink.write_all(&(source_key.len() as u32).to_be_bytes());
     let _ = sink.write_all(source_key);
+    let _ = sink.write_all(op_id);
     let _ = sink.write_all(&(encoded_value.len() as u32).to_be_bytes());
     let _ = sink.write_all(encoded_value);
     sink.finalize().0
 }
 
-/// Derive a deterministic 32-byte per-extent idempotency token from a batch token and ordinal.
+/// Derive a deterministic 32-byte per-extent idempotency token from a batch token, persisted
+/// operation identity, and ordinal.
 pub fn release_intent_item_token(
     batch_token: &[u8; 32],
+    op_id: &[u8; 16],
     ordinal: u32,
     ptr: &ExtentPtr,
 ) -> [u8; 32] {
     let mut sink = Blake3Sink::new();
     let _ = sink.write_all(b"gamja-slab-release-intent-item-v1\0");
     let _ = sink.write_all(batch_token);
+    let _ = sink.write_all(op_id);
     let _ = sink.write_all(&ordinal.to_be_bytes());
     let _ = sink.write_all(&ptr.content_id.0);
     let _ = sink.write_all(&ptr.slab_id.0.to_be_bytes());
@@ -76,9 +92,9 @@ pub fn decode_release_intent_key(key: &[u8]) -> Result<[u8; 32]> {
     Ok(token)
 }
 
-/// Encode all live non-zero [`ExtentPtr`]s in `ptrs` into a compact binary release intent payload.
-/// Returns `Ok(None)` when `ptrs` contains no releasable live extents.
-pub fn encode_release_intent_value(ptrs: &[ExtentPtr]) -> Result<Option<Vec<u8>>> {
+/// Encode `op_id` and all live non-zero [`ExtentPtr`]s in `ptrs` into a compact binary release
+/// intent payload. Returns `Ok(None)` when `ptrs` contains no releasable live extents.
+pub fn encode_release_intent_value(op_id: [u8; 16], ptrs: &[ExtentPtr]) -> Result<Option<Vec<u8>>> {
     let live: Vec<&ExtentPtr> = ptrs
         .iter()
         .filter(|p| p.codec != Codec::Zero && p.raw_len != 0 && p.content_id != ContentId::ZERO)
@@ -93,8 +109,9 @@ pub fn encode_release_intent_value(ptrs: &[ExtentPtr]) -> Result<Option<Vec<u8>>
     }
     let count = u32::try_from(live.len())
         .map_err(|_| Error::InvalidArgument("release intent extent count exceeds u32".into()))?;
-    let mut w = BinaryWriter::with_capacity(5 + live.len() * 68);
+    let mut w = BinaryWriter::with_capacity(21 + live.len() * 68);
     w.write_u8(RELEASE_INTENT_VALUE_VERSION);
+    w.write_bytes(&op_id);
     w.write_u32_be(count);
     for ptr in live {
         ptr.validate()?;
@@ -105,8 +122,8 @@ pub fn encode_release_intent_value(ptrs: &[ExtentPtr]) -> Result<Option<Vec<u8>>
     Ok(Some(w.into_bytes()))
 }
 
-/// Decode a binary release intent value into its validated [`ExtentPtr`] list.
-pub fn decode_release_intent_value(bytes: &[u8]) -> Result<Vec<ExtentPtr>> {
+/// Decode a binary release intent value into its persisted `op_id` and validated [`ExtentPtr`] list.
+pub fn decode_release_intent_value(bytes: &[u8]) -> Result<([u8; 16], Vec<ExtentPtr>)> {
     let mut r = BinaryReader::new(bytes, "SlabReleaseIntent");
     let version = r.read_u8()?;
     if version != RELEASE_INTENT_VALUE_VERSION {
@@ -114,6 +131,7 @@ pub fn decode_release_intent_value(bytes: &[u8]) -> Result<Vec<ExtentPtr>> {
             "unsupported SlabReleaseIntent payload version".into(),
         ));
     }
+    let op_id = r.read_bytes::<16>()?;
     let count = r.read_u32_be()? as usize;
     if count == 0 || count > MAX_INTENT_PTRS {
         return Err(Error::Corruption(
@@ -126,33 +144,46 @@ pub fn decode_release_intent_value(bytes: &[u8]) -> Result<Vec<ExtentPtr>> {
         out.push(ExtentPtr::decode(raw)?);
     }
     r.finish()?;
-    Ok(out)
+    Ok((op_id, out))
 }
 
-/// Build a durable `(intent_key, intent_value)` KV pair for `ptrs` scoped to `(domain, source_key)`.
+/// Build a durable `(intent_key, intent_value)` KV pair for `ptrs` scoped to
+/// `(domain, source_key, op_id)`. Returns `Ok(None)` when `ptrs` has zero releasable extents.
+pub fn build_release_intent_entry_with_op_id(
+    domain: &[u8],
+    source_key: &[u8],
+    op_id: [u8; 16],
+    ptrs: &[ExtentPtr],
+) -> Result<Option<([u8; RELEASE_INTENT_KEY_LEN], Vec<u8>)>> {
+    let Some(value) = encode_release_intent_value(op_id, ptrs)? else {
+        return Ok(None);
+    };
+    let batch_token = release_intent_batch_token(domain, source_key, &op_id, &value);
+    Ok(Some((release_intent_key(&batch_token), value)))
+}
+
+/// Build a durable `(intent_key, intent_value)` KV pair for `ptrs` scoped to `(domain, source_key)`
+/// with a freshly generated persisted operation identity.
 /// Returns `Ok(None)` when `ptrs` has zero releasable non-zero extents.
 pub fn build_release_intent_entry(
     domain: &[u8],
     source_key: &[u8],
     ptrs: &[ExtentPtr],
 ) -> Result<Option<([u8; RELEASE_INTENT_KEY_LEN], Vec<u8>)>> {
-    let Some(value) = encode_release_intent_value(ptrs)? else {
-        return Ok(None);
-    };
-    let batch_token = release_intent_batch_token(domain, source_key, &value);
-    Ok(Some((release_intent_key(&batch_token), value)))
+    let op_id = new_release_intent_op_id()?;
+    build_release_intent_entry_with_op_id(domain, source_key, op_id, ptrs)
 }
 
 /// Decode a persisted `(intent_key, intent_value)` pair into deterministic `(token, ExtentPtr)`
 /// items ready for [`super::SlabPort::release_idempotent_batch`].
 pub fn decode_release_intent_items(key: &[u8], value: &[u8]) -> Result<Vec<([u8; 32], ExtentPtr)>> {
     let batch_token = decode_release_intent_key(key)?;
-    let ptrs = decode_release_intent_value(value)?;
+    let (op_id, ptrs) = decode_release_intent_value(value)?;
     let mut items = Vec::with_capacity(ptrs.len());
     for (idx, ptr) in ptrs.into_iter().enumerate() {
         let ordinal = u32::try_from(idx)
             .map_err(|_| Error::Corruption("release intent ordinal exceeds u32".into()))?;
-        let token = release_intent_item_token(&batch_token, ordinal, &ptr);
+        let token = release_intent_item_token(&batch_token, &op_id, ordinal, &ptr);
         items.push((token, ptr));
     }
     Ok(items)
@@ -211,5 +242,60 @@ mod tests {
         let mut with_trailing = v.clone();
         with_trailing.push(0xAA);
         assert!(decode_release_intent_value(&with_trailing).is_err());
+    }
+
+    #[test]
+    fn release_intent_distinguishes_successive_lifetimes_while_preserving_retry_idempotency() {
+        let ptr = ExtentPtr {
+            content_id: ContentId::from_bytes(b"shared-block-sector"),
+            slab_id: SlabId(19),
+            byte_offset: 4096,
+            stored_len: 512,
+            raw_len: 4096,
+            codec: Codec::Zstd,
+            delta_base: None,
+        };
+        let domain = b"pool-block-delete";
+        let source_key = b"shard/0/vol/7/sector/0";
+
+        let (k1, v1) = build_release_intent_entry(domain, source_key, &[ptr])
+            .unwrap()
+            .expect("first intent");
+        let (k2, v2) = build_release_intent_entry(domain, source_key, &[ptr])
+            .unwrap()
+            .expect("second intent");
+
+        // Successive deletion lifetimes with identical source key and extent pointer must get
+        // distinct persisted op_ids, distinct intent keys, and distinct release tokens.
+        assert_ne!(k1, k2);
+        assert_ne!(v1, v2);
+        let items1 = decode_release_intent_items(&k1, &v1).unwrap();
+        let items1_retry = decode_release_intent_items(&k1, &v1).unwrap();
+        let items2 = decode_release_intent_items(&k2, &v2).unwrap();
+        assert_eq!(
+            items1, items1_retry,
+            "retrying same intent is deterministic"
+        );
+        assert_ne!(
+            items1[0].0, items2[0].0,
+            "successive release must not collide with previous release token"
+        );
+
+        // Explicit op_id API is deterministic for identical op_id and distinct for different op_ids.
+        let (ka, va) = build_release_intent_entry_with_op_id(domain, source_key, [1; 16], &[ptr])
+            .unwrap()
+            .unwrap();
+        let (kb, vb) = build_release_intent_entry_with_op_id(domain, source_key, [1; 16], &[ptr])
+            .unwrap()
+            .unwrap();
+        let (kc, vc) = build_release_intent_entry_with_op_id(domain, source_key, [2; 16], &[ptr])
+            .unwrap()
+            .unwrap();
+        assert_eq!((&ka, &va), (&kb, &vb));
+        assert_ne!(ka, kc);
+        assert_ne!(
+            decode_release_intent_items(&ka, &va).unwrap()[0].0,
+            decode_release_intent_items(&kc, &vc).unwrap()[0].0
+        );
     }
 }

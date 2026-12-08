@@ -43,6 +43,7 @@ struct MetaWalState {
     last_seq: u64,
     logged_slabs: HashSet<SlabId>,
     ckpt_chunks: u32,
+    fenced: bool,
 }
 
 pub(super) struct MetaWal {
@@ -66,6 +67,7 @@ impl MetaWal {
                     last_seq: outcome.last_seq,
                     logged_slabs: outcome.logged_slabs,
                     ckpt_chunks: outcome.ckpt_chunks,
+                    fenced: false,
                 }),
             },
             outcome.max_slab_id,
@@ -88,24 +90,35 @@ impl MetaWal {
         self.state.lock().logged_slabs.len()
     }
 
-    /// Atomically publish committed stripes + CAS insertions + dedup pins under `wal.state`,
-    /// ensuring no concurrent checkpoint can observe CAS mutations before their WAL frame is
-    /// synced or vice versa.
-    pub(super) fn apply_committed_stripes<F>(&self, publish_cas: F) -> Result<()>
+    /// Atomically stage, durably log to MetaWal, and publish committed stripes + CAS insertions +
+    /// dedup pins under `wal.state`.
+    ///
+    /// Staging and WAL append run **before** `publish_cas` mutates live CAS state, so a staging,
+    /// encoding, or WAL append failure leaves `CasIndex` untouched and invisible to subsequent
+    /// checkpoints. An ambiguous WAL append failure fences this handle until reopen/recovery.
+    pub(super) fn apply_committed_stripes<T, S, P>(&self, stage: S, publish_cas: P) -> Result<()>
     where
-        F: FnOnce() -> Result<(
+        S: FnOnce() -> Result<(
+            T,
             Vec<Arc<StripeRecord>>,
             Vec<(ExtentPtr, u64)>,
             Vec<(ContentId, u64)>,
         )>,
+        P: FnOnce(T) -> Result<()>,
     {
         let mut st = self.state.lock();
-        let (records, committed, pins) = publish_cas()?;
+        ensure_not_fenced(&st)?;
+        let (staged, records, committed, pins) = stage()?;
         let count = records.len() + committed.len() + pins.len();
         if count == 0 {
             return Ok(());
         }
-        encode_and_sync_stripes(&mut st, &records, &committed, &pins)
+        encode_and_sync_stripes(&mut st, &records, &committed, &pins)?;
+        if let Err(err) = publish_cas(staged) {
+            st.fenced = true;
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// Atomically apply CAS pins (and optional multi-target live insertions) and sync their WAL
@@ -120,6 +133,7 @@ impl MetaWal {
             return Ok(Vec::new());
         }
         let mut st = self.state.lock();
+        ensure_not_fenced(&st)?;
         let mut out = Vec::with_capacity(ptrs.len());
         let mut wal_commits: Vec<(ExtentPtr, u64)> = Vec::new();
         let mut wal_pins: Vec<(ContentId, u64)> = Vec::new();
@@ -196,6 +210,7 @@ impl MetaWal {
             return Ok((Vec::new(), Vec::new()));
         }
         let mut st = self.state.lock();
+        ensure_not_fenced(&st)?;
         let mut pinned: Vec<(usize, ExtentPtr, u64)> = Vec::with_capacity(reqs.len());
         let mut vanished: Vec<usize> = Vec::new();
         let mut wal_pins: Vec<(ContentId, u64)> = Vec::with_capacity(reqs.len());
@@ -305,16 +320,18 @@ impl MetaWal {
         retired_slab: SlabId,
     ) -> Result<Option<Arc<SlabLoc>>> {
         let mut st = self.state.lock();
+        ensure_not_fenced(&st)?;
         let old_loc = directory.locate(retired_slab).map(Arc::new);
         let count = new_stripes.len() + relocations.len() + 1 + usize::from(old_loc.is_some());
         let mut w = BinaryWriter::with_capacity(
             256 + new_stripes.len() * 320 + relocations.len() * 140 + 128,
         );
-        let mut seen = std::mem::take(&mut st.logged_slabs);
-        let enc_res = encode_frame_with(&mut w, &mut seen, |w, seen| {
+        let mut newly_seen = HashSet::new();
+        encode_frame_with(&mut w, &mut newly_seen, |w, newly_seen| {
             w.write_u32_be(checked_op_count(count)?);
             for rec in new_stripes {
-                let include_loc = seen.insert(rec.header.slab_id);
+                let slab_id = rec.header.slab_id;
+                let include_loc = !st.logged_slabs.contains(&slab_id) && newly_seen.insert(slab_id);
                 w.write_u8(OP_STRIPE);
                 encode_stripe_record(w, rec, include_loc)?;
             }
@@ -329,18 +346,11 @@ impl MetaWal {
                 encode_pending_delete_slab(w, loc)?;
             }
             Ok(())
-        });
-        if let Err(err) = enc_res {
-            st.logged_slabs = seen;
-            return Err(err);
-        }
+        })?;
         // Durable MetaWal commit happens BEFORE any in-memory retirement or physical shard delete.
-        if let Err(err) = write_and_sync(&mut st, w.as_bytes()) {
-            st.logged_slabs = seen;
-            return Err(err);
-        }
-        seen.remove(&retired_slab);
-        st.logged_slabs = seen;
+        write_and_sync(&mut st, w.as_bytes())?;
+        st.logged_slabs.extend(newly_seen);
+        st.logged_slabs.remove(&retired_slab);
 
         for (old_ptr, new_ptr) in relocations {
             cas.commit_relocated(old_ptr, *new_ptr)?;
@@ -461,6 +471,7 @@ impl MetaWal {
         pending_deletes: &Mutex<HashMap<SlabId, Arc<SlabLoc>>>,
         volume_store: Option<&Store>,
     ) -> Result<()> {
+        ensure_not_fenced(st)?;
         let (new_logged_slabs, snap) = build_ring_snapshot(directory, cas, pending_deletes)?;
         if let Some(store) = volume_store {
             match persist_store_checkpoint(store, st.last_seq, snap.as_deref(), st.ckpt_chunks) {
@@ -493,11 +504,12 @@ fn encode_and_sync_stripes(
 ) -> Result<()> {
     let count = records.len() + committed.len() + pins.len();
     let mut w = BinaryWriter::with_capacity(256 + records.len() * 320 + committed.len() * 88);
-    let mut seen = std::mem::take(&mut st.logged_slabs);
-    let enc_res = encode_frame_with(&mut w, &mut seen, |w, seen| {
+    let mut newly_seen = HashSet::new();
+    encode_frame_with(&mut w, &mut newly_seen, |w, newly_seen| {
         w.write_u32_be(checked_op_count(count)?);
         for rec in records {
-            let include_loc = seen.insert(rec.header.slab_id);
+            let slab_id = rec.header.slab_id;
+            let include_loc = !st.logged_slabs.contains(&slab_id) && newly_seen.insert(slab_id);
             w.write_u8(OP_STRIPE);
             encode_stripe_record(w, rec, include_loc)?;
         }
@@ -508,16 +520,39 @@ fn encode_and_sync_stripes(
             encode_pin(w, cid, pin_count);
         }
         Ok(())
-    });
-    st.logged_slabs = seen;
-    enc_res?;
-    write_and_sync(st, w.as_bytes())
+    })?;
+    write_and_sync(st, w.as_bytes())?;
+    st.logged_slabs.extend(newly_seen);
+    Ok(())
+}
+
+fn ensure_not_fenced(st: &MetaWalState) -> Result<()> {
+    if st.fenced {
+        return Err(Error::OutcomeUnknown(
+            "MetaWal fenced after ambiguous publication failure; reopen required".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn write_and_sync(st: &mut MetaWalState, buf: &[u8]) -> Result<()> {
+    ensure_not_fenced(st)?;
     let payload = &buf[WAL_HEADER_BYTES..buf.len() - BLAKE3_TRAILER_LEN];
-    st.last_seq = st.ring.append_frame(payload)?;
-    Ok(())
+    match st.ring.append_frame(payload) {
+        Ok(seq) => {
+            st.last_seq = seq;
+            Ok(())
+        }
+        Err(err) => {
+            if !matches!(
+                err.kind(),
+                ErrorKind::Conflict | ErrorKind::InvalidArgument | ErrorKind::ResourceExhausted
+            ) {
+                st.fenced = true;
+            }
+            Err(err)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -643,11 +678,14 @@ mod tests {
             let pending = Mutex::new(HashMap::new());
             let (wal, _) =
                 MetaWal::open_and_replay_ring(ring, None, &dir_idx, &cas, &pending).unwrap();
-            wal.apply_committed_stripes(|| {
-                cas.register_slab_bytes(ptr.slab_id, 4096);
-                cas.insert_live(ptr, None, 2)?;
-                Ok((Vec::new(), vec![(ptr, 2)], Vec::new()))
-            })
+            wal.apply_committed_stripes(
+                || Ok(((), Vec::new(), vec![(ptr, 2)], Vec::new())),
+                |()| {
+                    cas.register_slab_bytes(ptr.slab_id, 4096);
+                    cas.insert_live(ptr, None, 2)?;
+                    Ok(())
+                },
+            )
             .unwrap();
             wal.apply_idempotent_releases(&cas, &[(token, ptr)])
                 .unwrap();
@@ -707,11 +745,14 @@ mod tests {
         let (wal, _) = MetaWal::open_and_replay_ring(ring, None, &dir_idx, &cas, &pending).unwrap();
         let wal = Arc::new(wal);
 
-        wal.apply_committed_stripes(|| {
-            cas.register_slab_bytes(ptr.slab_id, 4096);
-            cas.insert_live(ptr, None, rounds + 1)?;
-            Ok((Vec::new(), vec![(ptr, rounds + 1)], Vec::new()))
-        })
+        wal.apply_committed_stripes(
+            || Ok(((), Vec::new(), vec![(ptr, rounds + 1)], Vec::new())),
+            |()| {
+                cas.register_slab_bytes(ptr.slab_id, 4096);
+                cas.insert_live(ptr, None, rounds + 1)?;
+                Ok(())
+            },
+        )
         .unwrap();
 
         let barrier = Arc::new(Barrier::new(2));
@@ -773,5 +814,250 @@ mod tests {
                 .unwrap();
         assert_eq!(cas_reopen.refcount_of(ptr.content_id), Some(1));
         assert_eq!(cas_reopen.release_tokens.lock().len(), rounds as usize);
+    }
+
+    #[test]
+    fn append_failure_does_not_publish_uncommitted_cas_across_checkpoint_and_reopen() {
+        use crate::slab::block_transport::BlockTransport;
+        use contracts::replication::ReplicaId;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let img = dir.path().join("wal-append-fail.img");
+        let replica = ReplicaId([3; 16]);
+        let committed_ptr = ExtentPtr {
+            content_id: ContentId::from_bytes(b"committed-before-append-failure"),
+            slab_id: SlabId(51),
+            byte_offset: 0,
+            stored_len: 512,
+            raw_len: 4096,
+            codec: Codec::Zstd,
+            delta_base: None,
+        };
+        let uncommitted_ptr = ExtentPtr {
+            content_id: ContentId::from_bytes(b"uncommitted-after-append-failure"),
+            slab_id: SlabId(52),
+            byte_offset: 0,
+            stored_len: 512,
+            raw_len: 4096,
+            codec: Codec::Zstd,
+            delta_base: None,
+        };
+
+        {
+            let transport = BlockTransport::new();
+            let ring = transport
+                .open_or_format_disk(replica, &img, 32 << 20, "disk-0")
+                .unwrap();
+            let dir_idx = StripeDir::new();
+            let cas = CasIndex::new();
+            let pending = Mutex::new(HashMap::new());
+            let (wal, _) =
+                MetaWal::open_and_replay_ring(ring, None, &dir_idx, &cas, &pending).unwrap();
+
+            // 1. Commit baseline extent durably.
+            wal.apply_committed_stripes(
+                || Ok(((), Vec::new(), vec![(committed_ptr, 1)], Vec::new())),
+                |()| {
+                    cas.register_slab_bytes(committed_ptr.slab_id, 4096);
+                    cas.insert_live(committed_ptr, None, 1)?;
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(cas.refcount_of(committed_ptr.content_id), Some(1));
+
+            // 2. Staging failure must not invoke publish_cas or mutate CAS.
+            let publish_ran = AtomicBool::new(false);
+            let err = wal
+                .apply_committed_stripes(
+                    || Err(Error::Conflict("staged validation failed".into())),
+                    |()| {
+                        publish_ran.store(true, Ordering::SeqCst);
+                        cas.insert_live(uncommitted_ptr, None, 1)?;
+                        Ok(())
+                    },
+                )
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::Conflict);
+            assert!(!publish_ran.load(Ordering::SeqCst));
+            assert_eq!(cas.refcount_of(uncommitted_ptr.content_id), None);
+
+            // 3. Fill the ring WAL until remaining free space is smaller than the next frame
+            // (while leaving enough slack for a subsequent embedded checkpoint), then attempt to
+            // commit `uncommitted_ptr`. The definite append failure must leave CAS untouched.
+            let filler_pins: Vec<(ContentId, u64)> = (0..512u32)
+                .map(|i| (ContentId::from_bytes(&i.to_be_bytes()), 1))
+                .collect();
+            let big_pins: Vec<(ContentId, u64)> = (0..2048u32)
+                .map(|i| (ContentId::from_bytes(&i.to_be_bytes()), 1))
+                .collect();
+            let slack = 64 * 1024u64;
+            while wal.used_bytes().saturating_add(slack) < wal.capacity_bytes() {
+                wal.apply_committed_stripes(
+                    || Ok(((), Vec::new(), Vec::new(), filler_pins.clone())),
+                    |()| Ok(()),
+                )
+                .unwrap();
+            }
+
+            let append_err = wal
+                .apply_committed_stripes(
+                    || Ok(((), Vec::new(), vec![(uncommitted_ptr, 1)], big_pins.clone())),
+                    |()| {
+                        publish_ran.store(true, Ordering::SeqCst);
+                        cas.register_slab_bytes(uncommitted_ptr.slab_id, 4096);
+                        cas.insert_live(uncommitted_ptr, None, 1)?;
+                        Ok(())
+                    },
+                )
+                .unwrap_err();
+            assert_eq!(append_err.kind(), ErrorKind::ResourceExhausted);
+            assert!(
+                !publish_ran.load(Ordering::SeqCst),
+                "publish_cas must not run when WAL append fails"
+            );
+            assert_eq!(cas.refcount_of(uncommitted_ptr.content_id), None);
+
+            // 4. Checkpoint after the definite append failure must succeed and MUST NOT publish
+            // `uncommitted_ptr` into the checkpoint snapshot.
+            wal.force_checkpoint(&dir_idx, &cas, &pending, None)
+                .unwrap();
+
+            // 5. Post-WAL publish_cas failure fences this WAL handle against further checkpoints
+            // or publications.
+            let fence_err = wal
+                .apply_committed_stripes(
+                    || {
+                        Ok((
+                            (),
+                            Vec::new(),
+                            Vec::new(),
+                            vec![(ContentId::from_bytes(b"fence-dummy"), 1)],
+                        ))
+                    },
+                    |()| Err(Error::Conflict("simulated post-wal failure".into())),
+                )
+                .unwrap_err();
+            assert_eq!(fence_err.kind(), ErrorKind::Conflict);
+            let ckpt_err = wal
+                .force_checkpoint(&dir_idx, &cas, &pending, None)
+                .unwrap_err();
+            assert_eq!(ckpt_err.kind(), ErrorKind::OutcomeUnknown);
+            let pub_err = wal
+                .apply_committed_stripes(
+                    || Ok(((), Vec::new(), vec![(uncommitted_ptr, 1)], Vec::new())),
+                    |()| Ok(()),
+                )
+                .unwrap_err();
+            assert_eq!(pub_err.kind(), ErrorKind::OutcomeUnknown);
+        }
+
+        // Reopen from disk: committed extent survives, uncommitted extent is absent.
+        let transport2 = BlockTransport::new();
+        let ring2 = transport2
+            .open_or_format_disk(replica, &img, 32 << 20, "disk-0")
+            .unwrap();
+        let dir_reopen = StripeDir::new();
+        let cas_reopen = CasIndex::new();
+        let pending_reopen = Mutex::new(HashMap::new());
+        let (_wal_reopen, _) =
+            MetaWal::open_and_replay_ring(ring2, None, &dir_reopen, &cas_reopen, &pending_reopen)
+                .unwrap();
+        assert_eq!(cas_reopen.refcount_of(committed_ptr.content_id), Some(1));
+        assert_eq!(cas_reopen.refcount_of(uncommitted_ptr.content_id), None);
+    }
+
+    #[test]
+    fn successive_release_intents_with_identical_key_and_extent_both_decrement_while_retry_is_idempotent()
+     {
+        use crate::slab::block_transport::BlockTransport;
+        use contracts::{
+            replication::ReplicaId,
+            slab::release_intent::{build_release_intent_entry, decode_release_intent_items},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let img = dir.path().join("wal-successive-intents.img");
+        let replica = ReplicaId([4; 16]);
+        let ptr = ExtentPtr {
+            content_id: ContentId::from_bytes(b"recreated-volume-shared-extent"),
+            slab_id: SlabId(61),
+            byte_offset: 0,
+            stored_len: 512,
+            raw_len: 4096,
+            codec: Codec::Zstd,
+            delta_base: None,
+        };
+        let domain = b"pool-block-delete";
+        let source_key = b"shard/0/vol/1/sector/0";
+
+        let (k1, v1) = build_release_intent_entry(domain, source_key, &[ptr])
+            .unwrap()
+            .unwrap();
+        let (k2, v2) = build_release_intent_entry(domain, source_key, &[ptr])
+            .unwrap()
+            .unwrap();
+        assert_ne!(k1, k2);
+        let items1 = decode_release_intent_items(&k1, &v1).unwrap();
+        let items1_retry = decode_release_intent_items(&k1, &v1).unwrap();
+        let items2 = decode_release_intent_items(&k2, &v2).unwrap();
+        let items2_retry = decode_release_intent_items(&k2, &v2).unwrap();
+
+        {
+            let transport = BlockTransport::new();
+            let ring = transport
+                .open_or_format_disk(replica, &img, 32 << 20, "disk-0")
+                .unwrap();
+            let dir_idx = StripeDir::new();
+            let cas = CasIndex::new();
+            let pending = Mutex::new(HashMap::new());
+            let (wal, _) =
+                MetaWal::open_and_replay_ring(ring, None, &dir_idx, &cas, &pending).unwrap();
+
+            // Shared extent held by 1 permanent reference + 2 successive volume lifetimes (rc = 3).
+            wal.apply_committed_stripes(
+                || Ok(((), Vec::new(), vec![(ptr, 3)], Vec::new())),
+                |()| {
+                    cas.register_slab_bytes(ptr.slab_id, 4096);
+                    cas.insert_live(ptr, None, 3)?;
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(cas.refcount_of(ptr.content_id), Some(3));
+
+            // First deletion lifetime + idempotent retry of the same persisted intent.
+            wal.apply_idempotent_releases(&cas, &items1).unwrap();
+            assert_eq!(cas.refcount_of(ptr.content_id), Some(2));
+            wal.apply_idempotent_releases(&cas, &items1_retry).unwrap();
+            assert_eq!(cas.refcount_of(ptr.content_id), Some(2));
+
+            // Second deletion lifetime with identical source key and extent pointer must decrement.
+            wal.apply_idempotent_releases(&cas, &items2).unwrap();
+            assert_eq!(cas.refcount_of(ptr.content_id), Some(1));
+            wal.apply_idempotent_releases(&cas, &items2_retry).unwrap();
+            assert_eq!(cas.refcount_of(ptr.content_id), Some(1));
+        }
+
+        // Reopen from disk and replay both intents: both tokens survived and stay idempotent.
+        let transport2 = BlockTransport::new();
+        let ring2 = transport2
+            .open_or_format_disk(replica, &img, 32 << 20, "disk-0")
+            .unwrap();
+        let dir_reopen = StripeDir::new();
+        let cas_reopen = CasIndex::new();
+        let pending_reopen = Mutex::new(HashMap::new());
+        let (wal_reopen, _) =
+            MetaWal::open_and_replay_ring(ring2, None, &dir_reopen, &cas_reopen, &pending_reopen)
+                .unwrap();
+        assert_eq!(cas_reopen.refcount_of(ptr.content_id), Some(1));
+        wal_reopen
+            .apply_idempotent_releases(&cas_reopen, &items1)
+            .unwrap();
+        wal_reopen
+            .apply_idempotent_releases(&cas_reopen, &items2)
+            .unwrap();
+        assert_eq!(cas_reopen.refcount_of(ptr.content_id), Some(1));
     }
 }

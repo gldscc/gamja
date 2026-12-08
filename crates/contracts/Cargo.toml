@@ -7,7 +7,7 @@ publish.workspace = true
 
 [features]
 default = []
-object = ["dep:getrandom"]
+object = []
 files = ["object", "dep:blake3"]
 block = []
 table = ["dep:base64"]
@@ -24,7 +24,7 @@ base64 = { workspace = true, optional = true }
 blake3 = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
-getrandom = { workspace = true, optional = true }
+getrandom.workspace = true
 model = { path = "../model" }
 parking_lot.workspace = true
 bytes.workspace = true

@@ -533,20 +533,29 @@ impl SlabFabric {
             epoch,
             resolved,
             committed_ptrs,
-            committed_records: Vec::with_capacity(ready.len()),
-            committed_with_refs: Vec::new(),
         };
         if let Some(wal) = &self.wal {
-            wal.apply_committed_stripes(|| {
-                for (record, extents, meta) in ready {
-                    self.record_committed_stripe(record, extents, meta, &mut acc)?;
-                }
-                Ok((
-                    std::mem::take(&mut acc.committed_records),
-                    std::mem::take(&mut acc.committed_with_refs),
-                    pinned_hits.to_vec(),
-                ))
-            })?;
+            wal.apply_committed_stripes(
+                || {
+                    let mut batch_seen = HashMap::new();
+                    let mut records = Vec::with_capacity(ready.len());
+                    let mut committed = Vec::new();
+                    for (record, extents, meta) in &ready {
+                        records.push(Arc::clone(record));
+                        for (ext, &(_, refs)) in extents.iter().zip(meta.iter()) {
+                            let saved = self.cas.preview_insert_live(*ext, &mut batch_seen)?;
+                            committed.push((saved, u64::from(refs.max(1))));
+                        }
+                    }
+                    Ok((ready, records, committed, pinned_hits.to_vec()))
+                },
+                |ready| {
+                    for (record, extents, meta) in ready {
+                        self.record_committed_stripe(record, extents, meta, &mut acc)?;
+                    }
+                    Ok(())
+                },
+            )?;
             self.checkpoint_wal_if_needed()?;
         } else {
             for (record, extents, meta) in ready {
@@ -588,9 +597,7 @@ impl SlabFabric {
                 *slot = Some(saved);
             }
             acc.committed_ptrs.push((saved, refs_u64));
-            acc.committed_with_refs.push((saved, refs_u64));
         }
-        acc.committed_records.push(record);
         Ok(())
     }
 }
@@ -601,6 +608,4 @@ struct StripeCommitAcc<'a> {
     epoch: u64,
     resolved: &'a mut [Option<ExtentPtr>],
     committed_ptrs: &'a mut Vec<(ExtentPtr, u64)>,
-    committed_records: Vec<Arc<StripeRecord>>,
-    committed_with_refs: Vec<(ExtentPtr, u64)>,
 }

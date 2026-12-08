@@ -229,6 +229,57 @@ impl CasIndex {
             .fetch_add(stored_bytes, Ordering::AcqRel);
     }
 
+    fn validate_insert_preconditions(
+        &self,
+        ptr: ExtentPtr,
+        batch_seen: Option<&HashMap<ContentId, ExtentPtr>>,
+    ) -> Result<()> {
+        ptr.validate()?;
+        if !ptr.slab_id.is_zero()
+            && self.slabs[slab_shard(ptr.slab_id)]
+                .read()
+                .get(&ptr.slab_id)
+                .is_some_and(SlabUsage::is_closed)
+        {
+            return Err(Error::Conflict(
+                "target slab transitioned to Draining during concurrent write".into(),
+            ));
+        }
+        if let Some(base) = ptr.delta_base {
+            let base_ok = batch_seen.is_some_and(|m| m.contains_key(&base.content_id)) || {
+                let base_shard = self.entries[entry_shard(base.content_id)].read();
+                let slabs = self.slabs[slab_shard(base.slab_id)].read();
+                base_shard.get(&base.content_id).is_some_and(|e| {
+                    e.state == CasState::Live
+                        && slabs.get(&e.ptr.slab_id).is_some_and(|s| !s.is_closed())
+                })
+            };
+            if !base_ok {
+                return Err(Error::Conflict(
+                    "delta base chunk is not Live at commit time".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate and resolve what [`Self::insert_live`] will commit without mutating CAS state.
+    pub(super) fn preview_insert_live(
+        &self,
+        ptr: ExtentPtr,
+        batch_seen: &mut HashMap<ContentId, ExtentPtr>,
+    ) -> Result<ExtentPtr> {
+        self.validate_insert_preconditions(ptr, Some(batch_seen))?;
+        if let Some(existing_ptr) = self.lookup_live_ptr(ptr.content_id) {
+            return Ok(existing_ptr);
+        }
+        if let Some(&staged_ptr) = batch_seen.get(&ptr.content_id) {
+            return Ok(staged_ptr);
+        }
+        batch_seen.insert(ptr.content_id, ptr);
+        Ok(ptr)
+    }
+
     /// Commit a freshly written `Live` extent into the CAS index with `refcount = 1`.
     pub fn commit_live(&self, ptr: ExtentPtr, expected_epoch: Option<u64>) -> Result<ExtentPtr> {
         self.insert_live(ptr, expected_epoch, 1)
@@ -244,33 +295,7 @@ impl CasIndex {
         refs: u64,
     ) -> Result<ExtentPtr> {
         let refs = refs.max(1);
-        ptr.validate()?;
-        if !ptr.slab_id.is_zero()
-            && self.slabs[slab_shard(ptr.slab_id)]
-                .read()
-                .get(&ptr.slab_id)
-                .is_some_and(SlabUsage::is_closed)
-        {
-            return Err(Error::Conflict(
-                "target slab transitioned to Draining during concurrent write".into(),
-            ));
-        }
-
-        if let Some(base) = ptr.delta_base {
-            let base_ok = {
-                let base_shard = self.entries[entry_shard(base.content_id)].read();
-                let slabs = self.slabs[slab_shard(base.slab_id)].read();
-                base_shard.get(&base.content_id).is_some_and(|e| {
-                    e.state == CasState::Live
-                        && slabs.get(&e.ptr.slab_id).is_some_and(|s| !s.is_closed())
-                })
-            };
-            if !base_ok {
-                return Err(Error::Conflict(
-                    "delta base chunk is not Live at commit time".into(),
-                ));
-            }
-        }
+        self.validate_insert_preconditions(ptr, None)?;
 
         let _ = expected_epoch;
         let epoch = self.epoch.load(Ordering::Acquire);
