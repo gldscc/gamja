@@ -7,8 +7,8 @@ use super::validate_issuer_url;
 use arc_swap::ArcSwapOption;
 use contracts::{
     ops::{
-        MAX_WORKLOAD_OIDC_ALGORITHMS, MAX_WORKLOAD_OIDC_ISSUERS, WorkloadOidcIssuerConfig,
-        validate_workload_oidc_issuers,
+        MAX_WORKLOAD_OIDC_ALGORITHMS, MAX_WORKLOAD_OIDC_ISSUERS, WorkloadOidcAlgorithm,
+        WorkloadOidcIssuerConfig, validate_workload_oidc_issuers,
     },
     table::{
         AttributeValue, DeleteItemReq, EnsurePlatformTableSpec, KeyCondition, KeyScalar,
@@ -33,18 +33,33 @@ pub(crate) fn default_workload_algorithms() -> Vec<Algorithm> {
     vec![Algorithm::RS256, Algorithm::ES256, Algorithm::EdDSA]
 }
 
-pub(crate) fn parse_workload_algorithm(raw: &str) -> Result<Algorithm> {
-    match raw {
-        "RS256" => Ok(Algorithm::RS256),
-        "RS384" => Ok(Algorithm::RS384),
-        "RS512" => Ok(Algorithm::RS512),
-        "ES256" => Ok(Algorithm::ES256),
-        "ES384" => Ok(Algorithm::ES384),
-        "EdDSA" => Ok(Algorithm::EdDSA),
-        _ => Err(Error::InvalidArgument(
-            "unsupported workload OIDC algorithm".into(),
-        )),
+fn workload_algorithm_to_jwt(alg: WorkloadOidcAlgorithm) -> Algorithm {
+    match alg {
+        WorkloadOidcAlgorithm::RS256 => Algorithm::RS256,
+        WorkloadOidcAlgorithm::RS384 => Algorithm::RS384,
+        WorkloadOidcAlgorithm::RS512 => Algorithm::RS512,
+        WorkloadOidcAlgorithm::ES256 => Algorithm::ES256,
+        WorkloadOidcAlgorithm::ES384 => Algorithm::ES384,
+        WorkloadOidcAlgorithm::EdDSA => Algorithm::EdDSA,
     }
+}
+
+fn jwt_to_workload_algorithm(alg: Algorithm) -> Option<WorkloadOidcAlgorithm> {
+    match alg {
+        Algorithm::RS256 => Some(WorkloadOidcAlgorithm::RS256),
+        Algorithm::RS384 => Some(WorkloadOidcAlgorithm::RS384),
+        Algorithm::RS512 => Some(WorkloadOidcAlgorithm::RS512),
+        Algorithm::ES256 => Some(WorkloadOidcAlgorithm::ES256),
+        Algorithm::ES384 => Some(WorkloadOidcAlgorithm::ES384),
+        Algorithm::EdDSA => Some(WorkloadOidcAlgorithm::EdDSA),
+        _ => None,
+    }
+}
+
+pub(crate) fn parse_workload_algorithm(raw: &str) -> Result<Algorithm> {
+    Ok(workload_algorithm_to_jwt(WorkloadOidcAlgorithm::parse(
+        raw,
+    )?))
 }
 
 pub(crate) fn parse_workload_algorithms(raw: &[String]) -> Result<Vec<Algorithm>> {
@@ -67,15 +82,7 @@ pub(crate) fn parse_workload_algorithms(raw: &[String]) -> Result<Vec<Algorithm>
 }
 
 pub(crate) fn algorithm_name(alg: Algorithm) -> Option<&'static str> {
-    match alg {
-        Algorithm::RS256 => Some("RS256"),
-        Algorithm::RS384 => Some("RS384"),
-        Algorithm::RS512 => Some("RS512"),
-        Algorithm::ES256 => Some("ES256"),
-        Algorithm::ES384 => Some("ES384"),
-        Algorithm::EdDSA => Some("EdDSA"),
-        _ => None,
-    }
+    jwt_to_workload_algorithm(alg).map(WorkloadOidcAlgorithm::as_str)
 }
 
 /// Validate and normalize a list of [`WorkloadOidcIssuerConfig`] entries against transport security rules.
@@ -255,7 +262,6 @@ impl IdpOidcStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use contracts::ops::WORKLOAD_OIDC_ALLOWED_ALGORITHMS;
 
     fn sample_issuer(name: &str, url: &str) -> WorkloadOidcIssuerConfig {
         WorkloadOidcIssuerConfig {
@@ -285,11 +291,12 @@ mod tests {
         assert_eq!(from_auth[0].audiences, vec!["sts.gamja.internal"]);
         assert_eq!(from_auth[0].jwks_uri_override, None);
 
-        // Exact 6-algorithm canonical allowlist passes; 7 entries fail identically in both layers.
+        // Exact canonical allowlist passes; every variant converts cleanly to a JWT algorithm and
+        // round-trips back to its canonical wire name; 7 entries fail identically in both layers.
         let mut max_algs = sample_issuer("all-algs", "https://issuer.example.com");
-        max_algs.allowed_algorithms = WORKLOAD_OIDC_ALLOWED_ALGORITHMS
+        max_algs.allowed_algorithms = WorkloadOidcAlgorithm::ALL
             .iter()
-            .map(|s| (*s).to_owned())
+            .map(|alg| alg.as_str().to_owned())
             .collect();
         assert_eq!(
             max_algs.allowed_algorithms.len(),
@@ -297,6 +304,18 @@ mod tests {
         );
         assert!(validate_workload_oidc_issuers(std::slice::from_ref(&max_algs)).is_ok());
         assert!(validate_workload_issuer_list(std::slice::from_ref(&max_algs), false).is_ok());
+
+        let parsed = parse_workload_algorithms(&max_algs.allowed_algorithms)
+            .expect("all canonical workload OIDC algorithms must convert to JWT algorithms");
+        assert_eq!(parsed.len(), WorkloadOidcAlgorithm::ALL.len());
+        for (canonical, jwt_alg) in WorkloadOidcAlgorithm::ALL.iter().zip(parsed.iter()) {
+            assert_eq!(
+                parse_workload_algorithm(canonical.as_str()).unwrap(),
+                *jwt_alg
+            );
+            assert_eq!(algorithm_name(*jwt_alg), Some(canonical.as_str()));
+        }
+        assert_eq!(algorithm_name(Algorithm::HS256), None);
 
         let mut too_many = max_algs;
         too_many.allowed_algorithms.push("RS256".into());

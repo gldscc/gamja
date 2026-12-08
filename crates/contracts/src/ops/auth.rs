@@ -11,11 +11,7 @@ pub const MAX_WORKLOAD_OIDC_ISSUERS: usize = 16;
 
 /// Maximum number of configured audiences per Workload OIDC issuer.
 pub const MAX_WORKLOAD_OIDC_AUDIENCES: usize = 16;
-/// Canonical allowlist of asymmetric JWT signature algorithms for Workload OIDC tokens.
-pub const WORKLOAD_OIDC_ALLOWED_ALGORITHMS: &[&str] =
-    &["RS256", "RS384", "RS512", "ES256", "ES384", "EdDSA"];
-/// Maximum number of allowed algorithms per Workload OIDC issuer (bounded by the canonical allowlist).
-pub const MAX_WORKLOAD_OIDC_ALGORITHMS: usize = WORKLOAD_OIDC_ALLOWED_ALGORITHMS.len();
+pub use super::auth_alg::{MAX_WORKLOAD_OIDC_ALGORITHMS, WorkloadOidcAlgorithm};
 
 /// Federated Workload OIDC / JWT issuer configuration for STS `AssumeRoleWithWebIdentity`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -494,11 +490,7 @@ pub fn validate_workload_oidc_issuers(
             ));
         }
         for alg in &norm.allowed_algorithms {
-            if !WORKLOAD_OIDC_ALLOWED_ALGORITHMS.contains(&alg.as_str()) {
-                return Err(Error::InvalidArgument(
-                    "unsupported workload OIDC allowed algorithm".into(),
-                ));
-            }
+            WorkloadOidcAlgorithm::parse(alg)?;
         }
 
         if let Some(jwks) = &norm.jwks_uri_override {
