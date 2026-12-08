@@ -3,26 +3,23 @@
 use std::collections::BTreeMap;
 
 use bytes::Bytes;
-use contracts::table::{AttributeValue, BatchWriteOp, Item, MAX_QUERY_LIMIT};
+use contracts::table::{
+    AttributeValue, BatchWriteOp, Item, MAX_QUERY_LIMIT, MAX_TRANSACT_WRITE_ITEMS,
+    TransactWriteAction,
+};
 
 use super::schema::{
-    self, ATTR_PK, ATTR_SK, ATTR_TTL_SECS, ATTR_VAL, ERR_WRONGTYPE, KeyMeta, KeyType, Keyspace,
-    MAX_CMD_KEYS, META_SK,
+    self, ATTR_PK, ATTR_SK, ATTR_VAL, ERR_WRONGTYPE, KeyMeta, KeyType, Keyspace, MAX_CMD_KEYS,
 };
+use super::storage::{MAX_TX_CONFLICT_RETRIES, WriteErr, conflict_err};
 use super::{KvEngine, QuerySkFilter, arity_err};
 use crate::resp::RespValue;
 
-fn build_list_item(pk: &str, sk: String, val: Vec<u8>, exp_ms: Option<u64>) -> Item {
+fn build_list_item(pk: &str, sk: String, val: Vec<u8>) -> Item {
     let mut item = BTreeMap::new();
     item.insert(ATTR_PK.to_owned(), AttributeValue::S(pk.to_owned()));
     item.insert(ATTR_SK.to_owned(), AttributeValue::S(sk));
     item.insert(ATTR_VAL.to_owned(), AttributeValue::B(val));
-    if let Some(exp) = exp_ms {
-        item.insert(
-            ATTR_TTL_SECS.to_owned(),
-            AttributeValue::N(schema::ttl_secs_for(exp).to_string()),
-        );
-    }
     item
 }
 
@@ -40,68 +37,124 @@ pub fn cmd_push(engine: &KvEngine, ks: &Keyspace, args: &[Bytes], left: bool) ->
         Ok(pk) => pk,
         Err(e) => return e,
     };
-    let raw_meta = match engine.get_raw_meta(&pk) {
-        Ok(m) => m,
-        Err(e) => return e,
-    };
-    let now = engine.now_ms();
-    let (mut meta, is_new) = match raw_meta.as_ref().filter(|m| m.is_live(now)) {
-        Some(m) => {
-            if m.kind != KeyType::List {
-                return RespValue::error(ERR_WRONGTYPE);
-            }
-            (m.clone(), false)
-        }
-        None => (
-            KeyMeta {
-                kind: KeyType::List,
-                version: KeyMeta::next_version(raw_meta.as_ref()),
-                exp_ms: None,
-                val: None,
-                head: 0,
-                tail: 0,
-                len: 0,
-            },
-            true,
-        ),
-    };
 
-    let mut ops = Vec::with_capacity(elements.len() + 2);
-    for elem in elements {
-        let seq = if left {
-            let Some(next_head) = meta.head.checked_sub(1) else {
-                return RespValue::error("ERR list sequence underflow");
-            };
-            meta.head = next_head;
-            next_head
-        } else {
-            let cur_tail = meta.tail;
-            let Some(next_tail) = cur_tail.checked_add(1) else {
-                return RespValue::error("ERR list sequence overflow");
-            };
-            meta.tail = next_tail;
-            cur_tail
-        };
-        meta.len = meta.len.saturating_add(1);
-        let sk = schema::list_sk(meta.version, seq);
-        ops.push(BatchWriteOp::Put(build_list_item(
-            &pk,
-            sk,
-            elem.to_vec(),
-            meta.exp_ms,
-        )));
-    }
-    ops.push(BatchWriteOp::Put(schema::meta_item(pk, &meta)));
-    if is_new {
-        match schema::key_index_item(ks, &args[0], meta.version, meta.exp_ms) {
-            Ok(idx) => ops.push(BatchWriteOp::Put(idx)),
+    for _attempt in 0..MAX_TX_CONFLICT_RETRIES {
+        let raw_meta = match engine.get_raw_meta(&pk) {
+            Ok(m) => m,
             Err(e) => return e,
+        };
+        let now = engine.now_ms();
+        let (mut meta, is_new) = match raw_meta.as_ref().filter(|m| m.is_live(now)) {
+            Some(m) => {
+                if m.kind != KeyType::List {
+                    return RespValue::error(ERR_WRONGTYPE);
+                }
+                let mut next = m.clone();
+                next.rev = KeyMeta::next_rev(Some(m));
+                (next, false)
+            }
+            None => {
+                let version = match engine.next_version_for_pk(&pk, raw_meta.as_ref()) {
+                    Ok(v) => v,
+                    Err(e) => return e,
+                };
+                (
+                    KeyMeta {
+                        kind: KeyType::List,
+                        version,
+                        rev: KeyMeta::next_rev(raw_meta.as_ref()),
+                        exp_ms: None,
+                        val: None,
+                        head: 0,
+                        tail: 0,
+                        len: 0,
+                    },
+                    true,
+                )
+            }
+        };
+
+        let mut items = Vec::with_capacity(elements.len());
+        for elem in elements {
+            let seq = if left {
+                let Some(next_head) = meta.head.checked_sub(1) else {
+                    return RespValue::error("ERR list sequence underflow");
+                };
+                meta.head = next_head;
+                next_head
+            } else {
+                let cur_tail = meta.tail;
+                let Some(next_tail) = cur_tail.checked_add(1) else {
+                    return RespValue::error("ERR list sequence overflow");
+                };
+                meta.tail = next_tail;
+                cur_tail
+            };
+            meta.len = meta.len.saturating_add(1);
+            let sk = schema::list_sk(meta.version, seq);
+            items.push(build_list_item(&pk, sk, elem.to_vec()));
+        }
+
+        let cond = schema::meta_cas_condition(raw_meta.as_ref());
+        let idx_item = if is_new {
+            match schema::key_index_item(ks, &args[0], meta.version, meta.exp_ms) {
+                Ok(idx) => Some(idx),
+                Err(e) => return e,
+            }
+        } else {
+            None
+        };
+
+        let tx_res = if items.len() + 2 <= MAX_TRANSACT_WRITE_ITEMS {
+            let mut actions = Vec::with_capacity(items.len() + 2);
+            for item in items {
+                actions.push(TransactWriteAction::Put {
+                    table_id: engine.table_id(),
+                    item,
+                    condition: None,
+                });
+            }
+            actions.push(TransactWriteAction::Put {
+                table_id: engine.table_id(),
+                item: schema::meta_item(pk.clone(), &meta),
+                condition: Some(cond),
+            });
+            if let Some(idx) = idx_item {
+                actions.push(TransactWriteAction::Put {
+                    table_id: engine.table_id(),
+                    item: idx,
+                    condition: None,
+                });
+            }
+            engine.transact_write_cond(actions)
+        } else {
+            // Stage unreferenced sub-rows first (invisible until `M` advances head/tail).
+            let ops = items.into_iter().map(BatchWriteOp::Put).collect();
+            if let Err(e) = engine.batch_write_chunked(ops) {
+                return e;
+            }
+            let mut actions = vec![TransactWriteAction::Put {
+                table_id: engine.table_id(),
+                item: schema::meta_item(pk.clone(), &meta),
+                condition: Some(cond),
+            }];
+            if let Some(idx) = idx_item {
+                actions.push(TransactWriteAction::Put {
+                    table_id: engine.table_id(),
+                    item: idx,
+                    condition: None,
+                });
+            }
+            engine.transact_write_cond(actions)
+        };
+
+        match tx_res {
+            Ok(()) => return RespValue::integer(meta.len as i64),
+            Err(WriteErr::Conflict) => continue,
+            Err(WriteErr::Fatal(e)) => return e,
         }
     }
-    if let Err(e) = engine.batch_write_chunked(ops) {
-        return e;
-    }
-    RespValue::integer(meta.len as i64)
+    conflict_err()
 }
 
 /// `LPOP key [count]` / `RPOP key [count]`
@@ -123,82 +176,146 @@ pub fn cmd_pop(engine: &KvEngine, ks: &Keyspace, args: &[Bytes], left: bool) -> 
         Ok(pk) => pk,
         Err(e) => return e,
     };
-    let Some(mut meta) = (match engine.get_live_meta(&pk) {
-        Ok(m) => m,
-        Err(e) => return e,
-    }) else {
-        return RespValue::Null;
-    };
-    if meta.kind != KeyType::List {
-        return RespValue::error(ERR_WRONGTYPE);
-    }
-    if meta.len == 0 {
-        return RespValue::Null;
-    }
 
-    let pop_n = match multi_count {
-        Some(0) => return RespValue::Array(Vec::new()),
-        Some(n) => (n as u64).min(meta.len) as usize,
-        None => 1,
-    };
-
-    let mut seqs = Vec::with_capacity(pop_n);
-    for _ in 0..pop_n {
-        if left {
-            seqs.push(meta.head);
-            meta.head = meta.head.saturating_add(1);
-        } else {
-            meta.tail = meta.tail.saturating_sub(1);
-            seqs.push(meta.tail);
-        }
-        meta.len = meta.len.saturating_sub(1);
-    }
-
-    let keys: Vec<_> = seqs
-        .iter()
-        .map(|&seq| schema::table_key(pk.clone(), schema::list_sk(meta.version, seq)))
-        .collect();
-    let items = match engine.batch_get_chunked(&keys) {
-        Ok(items) => items,
-        Err(e) => return e,
-    };
-    let mut by_sk: BTreeMap<String, Bytes> = BTreeMap::new();
-    for item in items {
-        if let (Some(AttributeValue::S(sk)), Some(AttributeValue::B(val))) =
-            (item.get(ATTR_SK), item.get(ATTR_VAL))
-        {
-            by_sk.insert(sk.clone(), Bytes::from(val.clone()));
-        }
-    }
-
-    let mut popped = Vec::with_capacity(seqs.len());
-    let mut ops = Vec::with_capacity(seqs.len() + 2);
-    for seq in seqs {
-        let sk = schema::list_sk(meta.version, seq);
-        if let Some(val) = by_sk.remove(&sk) {
-            popped.push(RespValue::BulkString(val));
-        }
-        ops.push(BatchWriteOp::Delete(schema::table_key(pk.clone(), sk)));
-    }
-
-    if meta.len == 0 {
-        ops.push(BatchWriteOp::Delete(schema::table_key(pk, META_SK)));
-        match schema::key_index_key(ks, &args[0]) {
-            Ok(idx) => ops.push(BatchWriteOp::Delete(idx)),
+    for _attempt in 0..MAX_TX_CONFLICT_RETRIES {
+        let Some(prev) = (match engine.get_live_meta(&pk) {
+            Ok(m) => m,
             Err(e) => return e,
+        }) else {
+            return RespValue::Null;
+        };
+        if prev.kind != KeyType::List {
+            return RespValue::error(ERR_WRONGTYPE);
         }
-    } else {
-        ops.push(BatchWriteOp::Put(schema::meta_item(pk, &meta)));
-    }
-    if let Err(e) = engine.batch_write_chunked(ops) {
-        return e;
-    }
+        if prev.len == 0 {
+            return RespValue::Null;
+        }
 
-    if multi_count.is_some() {
-        RespValue::Array(popped)
-    } else {
-        popped.into_iter().next().unwrap_or(RespValue::Null)
+        let pop_n = match multi_count {
+            Some(0) => return RespValue::Array(Vec::new()),
+            Some(n) => (n as u64).min(prev.len) as usize,
+            None => 1,
+        };
+
+        let mut meta = prev.clone();
+        meta.rev = KeyMeta::next_rev(Some(&prev));
+        let mut seqs = Vec::with_capacity(pop_n);
+        for _ in 0..pop_n {
+            if left {
+                seqs.push(meta.head);
+                meta.head = meta.head.saturating_add(1);
+            } else {
+                meta.tail = meta.tail.saturating_sub(1);
+                seqs.push(meta.tail);
+            }
+            meta.len = meta.len.saturating_sub(1);
+        }
+
+        let keys: Vec<_> = seqs
+            .iter()
+            .map(|&seq| schema::table_key(pk.clone(), schema::list_sk(meta.version, seq)))
+            .collect();
+        let items = match engine.batch_get_chunked(&keys) {
+            Ok(items) => items,
+            Err(e) => return e,
+        };
+        let mut by_sk: BTreeMap<String, Bytes> = BTreeMap::new();
+        for item in items {
+            if let (Some(AttributeValue::S(sk)), Some(AttributeValue::B(val))) =
+                (item.get(ATTR_SK), item.get(ATTR_VAL))
+            {
+                by_sk.insert(sk.clone(), Bytes::from(val.clone()));
+            }
+        }
+
+        let mut popped = Vec::with_capacity(seqs.len());
+        let mut delete_keys = Vec::with_capacity(seqs.len());
+        for seq in seqs {
+            let sk = schema::list_sk(meta.version, seq);
+            if let Some(val) = by_sk.remove(&sk) {
+                popped.push(RespValue::BulkString(val));
+            }
+            delete_keys.push(schema::table_key(pk.clone(), sk));
+        }
+
+        let cond = schema::meta_cas_condition(Some(&prev));
+        let final_meta = if meta.len == 0 {
+            prev.tombstone()
+        } else {
+            meta.clone()
+        };
+        let idx_del = if meta.len == 0 {
+            match schema::key_index_key(ks, &args[0]) {
+                Ok(idx) => Some(idx),
+                Err(e) => return e,
+            }
+        } else {
+            None
+        };
+
+        let tx_res = if delete_keys.len() + 2 <= MAX_TRANSACT_WRITE_ITEMS {
+            let mut actions = Vec::with_capacity(delete_keys.len() + 2);
+            for key in delete_keys {
+                actions.push(TransactWriteAction::Delete {
+                    table_id: engine.table_id(),
+                    key,
+                    condition: None,
+                });
+            }
+            actions.push(TransactWriteAction::Put {
+                table_id: engine.table_id(),
+                item: schema::meta_item(pk.clone(), &final_meta),
+                condition: Some(cond),
+            });
+            if let Some(idx) = idx_del {
+                actions.push(TransactWriteAction::Delete {
+                    table_id: engine.table_id(),
+                    key: idx,
+                    condition: None,
+                });
+            }
+            engine.transact_write_cond(actions)
+        } else {
+            // Publish updated head/tail (or tombstone) atomically FIRST so a later
+            // chunk delete failure never leaves head pointing at deleted rows.
+            let mut actions = vec![TransactWriteAction::Put {
+                table_id: engine.table_id(),
+                item: schema::meta_item(pk.clone(), &final_meta),
+                condition: Some(cond),
+            }];
+            if let Some(idx) = idx_del {
+                actions.push(TransactWriteAction::Delete {
+                    table_id: engine.table_id(),
+                    key: idx,
+                    condition: None,
+                });
+            }
+            match engine.transact_write_cond(actions) {
+                Ok(()) => {
+                    let ops = delete_keys.into_iter().map(BatchWriteOp::Delete).collect();
+                    let _ = engine.batch_write_chunked(ops);
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            }
+        };
+
+        match tx_res {
+            Ok(()) => {
+                if meta.len == 0 {
+                    let _ = engine.reclaim_retired_rows_pk(&pk, Some(&final_meta), None, 256);
+                }
+                return if multi_count.is_some() {
+                    RespValue::Array(popped)
+                } else {
+                    popped.into_iter().next().unwrap_or(RespValue::Null)
+                };
+            }
+            Err(WriteErr::Conflict) => continue,
+            Err(WriteErr::Fatal(e)) => return e,
+        }
     }
+    conflict_err()
 }
 
 /// `LRANGE key start stop`

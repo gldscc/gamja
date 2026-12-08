@@ -9,13 +9,19 @@ use contracts::table::{
 };
 
 use super::schema::{
-    self, ATTR_MEMBER, ATTR_PK, ATTR_SCORE, ATTR_SK, ATTR_TTL_SECS, ERR_WRONGTYPE, KeyMeta,
-    KeyType, Keyspace, MAX_CMD_KEYS, META_SK,
+    self, ATTR_MEMBER, ATTR_PK, ATTR_SCORE, ATTR_SK, ERR_WRONGTYPE, KeyMeta, KeyType, Keyspace,
+    MAX_CMD_KEYS,
 };
+use super::storage::{MAX_TX_CONFLICT_RETRIES, WriteErr, conflict_err};
 use super::{KvEngine, QuerySkFilter, arity_err};
-use crate::resp::RespValue;
+use crate::resp::{RespValue, RespVersion};
 
-fn build_zm_item(pk: &str, sk: String, score: f64, exp_ms: Option<u64>) -> Item {
+// Reserve 2 slots per transaction for `M` + optional `K:`; each ZADD member takes up to 3 actions.
+const MAX_ZADD_TX_MEMBERS: usize = (MAX_TRANSACT_WRITE_ITEMS - 2) / 3;
+// Each ZREM member takes 2 actions (`ZM:` + `ZS:`).
+const MAX_ZREM_TX_MEMBERS: usize = (MAX_TRANSACT_WRITE_ITEMS - 2) / 2;
+
+fn build_zm_item(pk: &str, sk: String, score: f64) -> Item {
     let mut item = BTreeMap::new();
     item.insert(ATTR_PK.to_owned(), AttributeValue::S(pk.to_owned()));
     item.insert(ATTR_SK.to_owned(), AttributeValue::S(sk));
@@ -23,16 +29,10 @@ fn build_zm_item(pk: &str, sk: String, score: f64, exp_ms: Option<u64>) -> Item 
         ATTR_SCORE.to_owned(),
         AttributeValue::B(score.to_be_bytes().to_vec()),
     );
-    if let Some(exp) = exp_ms {
-        item.insert(
-            ATTR_TTL_SECS.to_owned(),
-            AttributeValue::N(schema::ttl_secs_for(exp).to_string()),
-        );
-    }
     item
 }
 
-fn build_zs_item(pk: &str, sk: String, score: f64, member: Vec<u8>, exp_ms: Option<u64>) -> Item {
+fn build_zs_item(pk: &str, sk: String, score: f64, member: Vec<u8>) -> Item {
     let mut item = BTreeMap::new();
     item.insert(ATTR_PK.to_owned(), AttributeValue::S(pk.to_owned()));
     item.insert(ATTR_SK.to_owned(), AttributeValue::S(sk));
@@ -41,12 +41,6 @@ fn build_zs_item(pk: &str, sk: String, score: f64, member: Vec<u8>, exp_ms: Opti
         AttributeValue::B(score.to_be_bytes().to_vec()),
     );
     item.insert(ATTR_MEMBER.to_owned(), AttributeValue::B(member));
-    if let Some(exp) = exp_ms {
-        item.insert(
-            ATTR_TTL_SECS.to_owned(),
-            AttributeValue::N(schema::ttl_secs_for(exp).to_string()),
-        );
-    }
     item
 }
 
@@ -56,18 +50,6 @@ fn decode_score(item: &Item) -> Option<f64> {
     };
     let arr: [u8; 8] = bytes.as_slice().try_into().ok()?;
     Some(f64::from_be_bytes(arr))
-}
-
-fn format_score(score: f64) -> String {
-    if score == f64::INFINITY {
-        "inf".to_owned()
-    } else if score == f64::NEG_INFINITY {
-        "-inf".to_owned()
-    } else if score == 0.0 {
-        "0".to_owned()
-    } else {
-        score.to_string()
-    }
 }
 
 /// `ZADD key score member [score member ...]`
@@ -92,64 +74,83 @@ pub fn cmd_zadd(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
             Err(e) => return e,
         };
         let member = pair[1].to_vec();
+        if let Err(e) = schema::zset_score_sk(0, score, &member) {
+            return e;
+        }
         if !dedup.contains_key(&member) {
             order.push(member.clone());
         }
         dedup.insert(member, score);
     }
 
-    let raw_meta = match engine.get_raw_meta(&pk) {
-        Ok(m) => m,
-        Err(e) => return e,
-    };
-    let now = engine.now_ms();
-    let (mut meta, mut is_new) = match raw_meta.as_ref().filter(|m| m.is_live(now)) {
-        Some(m) => {
-            if m.kind != KeyType::ZSet {
-                return RespValue::error(ERR_WRONGTYPE);
-            }
-            (m.clone(), false)
+    let pairs: Vec<(Vec<u8>, f64)> = order
+        .into_iter()
+        .filter_map(|m| dedup.get(&m).copied().map(|sc| (m, sc)))
+        .collect();
+
+    let mut total_added = 0u64;
+    for chunk in pairs.chunks(MAX_ZADD_TX_MEMBERS) {
+        match zadd_chunk(engine, ks, &args[0], &pk, chunk) {
+            Ok(n) => total_added += n,
+            Err(e) => return e,
         }
-        None => (
-            KeyMeta {
-                kind: KeyType::ZSet,
-                version: KeyMeta::next_version(raw_meta.as_ref()),
-                exp_ms: None,
-                val: None,
-                head: 0,
-                tail: 0,
-                len: 0,
-            },
-            true,
-        ),
-    };
-
-    // Pre-validate all sort keys before mutating anything.
-    let mut planned = Vec::with_capacity(order.len());
-    for member in order {
-        let Some(&score) = dedup.get(&member) else {
-            continue;
-        };
-        let zm_sk = match schema::zset_member_sk(meta.version, &member) {
-            Ok(sk) => sk,
-            Err(e) => return e,
-        };
-        let zs_sk = match schema::zset_score_sk(meta.version, score, &member) {
-            Ok(sk) => sk,
-            Err(e) => return e,
-        };
-        planned.push((member, score, zm_sk, zs_sk));
     }
+    RespValue::integer(total_added as i64)
+}
 
-    let existing_scores: HashMap<String, f64> = if is_new {
-        HashMap::new()
-    } else {
-        let keys: Vec<TableKey> = planned
-            .iter()
-            .map(|(_, _, zm_sk, _)| schema::table_key(pk.clone(), zm_sk.clone()))
-            .collect();
-        match engine.batch_get_chunked(&keys) {
-            Ok(items) => items
+fn zadd_chunk(
+    engine: &KvEngine,
+    ks: &Keyspace,
+    raw_key: &[u8],
+    pk: &str,
+    chunk: &[(Vec<u8>, f64)],
+) -> Result<u64, RespValue> {
+    for _attempt in 0..MAX_TX_CONFLICT_RETRIES {
+        let raw_meta = engine.get_raw_meta(pk)?;
+        let now = engine.now_ms();
+        let (mut meta, is_new) = match raw_meta.as_ref().filter(|m| m.is_live(now)) {
+            Some(m) => {
+                if m.kind != KeyType::ZSet {
+                    return Err(RespValue::error(ERR_WRONGTYPE));
+                }
+                let mut next = m.clone();
+                next.rev = KeyMeta::next_rev(Some(m));
+                (next, false)
+            }
+            None => {
+                let version = engine.next_version_for_pk(pk, raw_meta.as_ref())?;
+                (
+                    KeyMeta {
+                        kind: KeyType::ZSet,
+                        version,
+                        rev: KeyMeta::next_rev(raw_meta.as_ref()),
+                        exp_ms: None,
+                        val: None,
+                        head: 0,
+                        tail: 0,
+                        len: 0,
+                    },
+                    true,
+                )
+            }
+        };
+
+        let mut planned = Vec::with_capacity(chunk.len());
+        for (member, score) in chunk {
+            let zm_sk = schema::zset_member_sk(meta.version, member)?;
+            let zs_sk = schema::zset_score_sk(meta.version, *score, member)?;
+            planned.push((member, *score, zm_sk, zs_sk));
+        }
+
+        let existing_scores: HashMap<String, f64> = if is_new {
+            HashMap::new()
+        } else {
+            let keys: Vec<TableKey> = planned
+                .iter()
+                .map(|(_, _, zm_sk, _)| schema::table_key(pk.to_owned(), zm_sk.clone()))
+                .collect();
+            engine
+                .batch_get_chunked(&keys)?
                 .into_iter()
                 .filter_map(|item| {
                     let sk = match item.get(ATTR_SK) {
@@ -159,89 +160,69 @@ pub fn cmd_zadd(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
                     let sc = decode_score(&item)?;
                     Some((sk, sc))
                 })
-                .collect(),
-            Err(e) => return e,
-        }
-    };
+                .collect()
+        };
 
-    // Each member takes at most 3 actions (Delete old ZS + Put ZM + Put ZS);
-    // reserve 2 slots per transaction for metadata M + optional keyspace index.
-    let mut total_added = 0u64;
-    let mut pending: Vec<TransactWriteAction> = Vec::new();
-    let max_member_actions = MAX_TRANSACT_WRITE_ITEMS - 2;
-
-    for (member, score, zm_sk, zs_sk) in planned {
-        let old_score = existing_scores.get(&zm_sk).copied();
-        let needed = if old_score.is_some() { 3 } else { 2 };
-        if pending.len() + needed > max_member_actions {
-            if let Err(e) = flush_zset_tx(engine, ks, &args[0], &pk, &meta, is_new, &mut pending) {
-                return e;
-            }
-            is_new = false;
-        }
-
-        if let Some(prev) = old_score {
-            if ordered_f64(prev) == ordered_f64(score) {
-                continue;
-            }
-            let old_zs_sk = match schema::zset_score_sk(meta.version, prev, &member) {
-                Ok(sk) => sk,
-                Err(e) => return e,
+        let mut added = 0u64;
+        let mut actions = Vec::with_capacity(planned.len() * 3 + 2);
+        for (member, score, zm_sk, zs_sk) in planned {
+            let old_score = existing_scores.get(&zm_sk).copied();
+            let zm_cond = match old_score {
+                Some(prev) => {
+                    if ordered_f64(prev) == ordered_f64(score) {
+                        continue;
+                    }
+                    let old_zs_sk = schema::zset_score_sk(meta.version, prev, member)?;
+                    actions.push(TransactWriteAction::Delete {
+                        table_id: engine.table_id(),
+                        key: schema::table_key(pk.to_owned(), old_zs_sk),
+                        condition: None,
+                    });
+                    schema::zset_member_score_condition(prev)
+                }
+                None => {
+                    added += 1;
+                    meta.len = meta.len.saturating_add(1);
+                    schema::attr_not_exists_condition()
+                }
             };
-            pending.push(TransactWriteAction::Delete {
+            actions.push(TransactWriteAction::Put {
                 table_id: engine.table_id(),
-                key: schema::table_key(pk.clone(), old_zs_sk),
+                item: build_zm_item(pk, zm_sk, score),
+                condition: Some(zm_cond),
+            });
+            actions.push(TransactWriteAction::Put {
+                table_id: engine.table_id(),
+                item: build_zs_item(pk, zs_sk, score, member.clone()),
                 condition: None,
             });
-        } else {
-            total_added += 1;
-            meta.len = meta.len.saturating_add(1);
         }
 
-        pending.push(TransactWriteAction::Put {
-            table_id: engine.table_id(),
-            item: build_zm_item(&pk, zm_sk, score, meta.exp_ms),
-            condition: None,
-        });
-        pending.push(TransactWriteAction::Put {
-            table_id: engine.table_id(),
-            item: build_zs_item(&pk, zs_sk, score, member, meta.exp_ms),
-            condition: None,
-        });
-    }
+        if actions.is_empty() && !is_new {
+            return Ok(0);
+        }
 
-    if !pending.is_empty()
-        && let Err(e) = flush_zset_tx(engine, ks, &args[0], &pk, &meta, is_new, &mut pending)
-    {
-        return e;
-    }
-    RespValue::integer(total_added as i64)
-}
-
-fn flush_zset_tx(
-    engine: &KvEngine,
-    ks: &Keyspace,
-    raw_key: &[u8],
-    pk: &str,
-    meta: &KeyMeta,
-    is_new: bool,
-    pending: &mut Vec<TransactWriteAction>,
-) -> Result<(), RespValue> {
-    pending.push(TransactWriteAction::Put {
-        table_id: engine.table_id(),
-        item: schema::meta_item(pk.to_owned(), meta),
-        condition: None,
-    });
-    if is_new {
-        let idx = schema::key_index_item(ks, raw_key, meta.version, meta.exp_ms)?;
-        pending.push(TransactWriteAction::Put {
+        actions.push(TransactWriteAction::Put {
             table_id: engine.table_id(),
-            item: idx,
-            condition: None,
+            item: schema::meta_item(pk.to_owned(), &meta),
+            condition: Some(schema::meta_cas_condition(raw_meta.as_ref())),
         });
+        if is_new {
+            let idx = schema::key_index_item(ks, raw_key, meta.version, meta.exp_ms)?;
+            actions.push(TransactWriteAction::Put {
+                table_id: engine.table_id(),
+                item: idx,
+                condition: None,
+            });
+        }
+
+        match engine.transact_write_cond(actions) {
+            Ok(()) => return Ok(added),
+            Err(WriteErr::Conflict) => continue,
+            Err(WriteErr::Fatal(e)) => return Err(e),
+        }
     }
-    let actions = std::mem::take(pending);
-    engine.transact_write(actions)
+    Err(conflict_err())
 }
 
 /// `ZREM key member [member ...]`
@@ -257,118 +238,137 @@ pub fn cmd_zrem(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
         Ok(pk) => pk,
         Err(e) => return e,
     };
-    let Some(mut meta) = (match engine.get_live_meta(&pk) {
-        Ok(m) => m,
-        Err(e) => return e,
-    }) else {
-        return RespValue::integer(0);
-    };
-    if meta.kind != KeyType::ZSet {
-        return RespValue::error(ERR_WRONGTYPE);
-    }
 
     let mut seen = HashSet::with_capacity(members.len());
-    let mut lookup: Vec<(String, &[u8])> = Vec::with_capacity(members.len());
+    let mut unique: Vec<&[u8]> = Vec::with_capacity(members.len());
     for m in members {
-        let zm_sk = match schema::zset_member_sk(meta.version, m) {
-            Ok(sk) => sk,
-            Err(e) => return e,
-        };
-        if seen.insert(zm_sk.clone()) {
-            lookup.push((zm_sk, m.as_ref()));
-        }
-    }
-
-    let keys: Vec<TableKey> = lookup
-        .iter()
-        .map(|(sk, _)| schema::table_key(pk.clone(), sk.clone()))
-        .collect();
-    let existing = match engine.batch_get_chunked(&keys) {
-        Ok(items) => items,
-        Err(e) => return e,
-    };
-    if existing.is_empty() {
-        return RespValue::integer(0);
-    }
-
-    let mut scores_by_zm: HashMap<String, f64> = HashMap::with_capacity(existing.len());
-    for item in existing {
-        if let Some(AttributeValue::S(sk)) = item.get(ATTR_SK)
-            && let Some(sc) = decode_score(&item)
-        {
-            scores_by_zm.insert(sk.clone(), sc);
-        }
-    }
-
-    let mut removed = 0u64;
-    let mut pending: Vec<TransactWriteAction> = Vec::new();
-    let max_member_actions = MAX_TRANSACT_WRITE_ITEMS - 2;
-
-    for (zm_sk, raw_member) in lookup {
-        let Some(score) = scores_by_zm.get(&zm_sk).copied() else {
-            continue;
-        };
-        if pending.len() + 2 > max_member_actions {
-            pending.push(TransactWriteAction::Put {
-                table_id: engine.table_id(),
-                item: schema::meta_item(pk.clone(), &meta),
-                condition: None,
-            });
-            let batch = std::mem::take(&mut pending);
-            if let Err(e) = engine.transact_write(batch) {
-                return e;
-            }
-        }
-        let zs_sk = match schema::zset_score_sk(meta.version, score, raw_member) {
-            Ok(sk) => sk,
-            Err(e) => return e,
-        };
-        pending.push(TransactWriteAction::Delete {
-            table_id: engine.table_id(),
-            key: schema::table_key(pk.clone(), zm_sk),
-            condition: None,
-        });
-        pending.push(TransactWriteAction::Delete {
-            table_id: engine.table_id(),
-            key: schema::table_key(pk.clone(), zs_sk),
-            condition: None,
-        });
-        removed += 1;
-        meta.len = meta.len.saturating_sub(1);
-    }
-
-    if !pending.is_empty() {
-        if meta.len == 0 {
-            pending.push(TransactWriteAction::Delete {
-                table_id: engine.table_id(),
-                key: schema::table_key(pk, META_SK),
-                condition: None,
-            });
-            match schema::key_index_key(ks, &args[0]) {
-                Ok(idx) => pending.push(TransactWriteAction::Delete {
-                    table_id: engine.table_id(),
-                    key: idx,
-                    condition: None,
-                }),
-                Err(e) => return e,
-            }
-        } else {
-            pending.push(TransactWriteAction::Put {
-                table_id: engine.table_id(),
-                item: schema::meta_item(pk, &meta),
-                condition: None,
-            });
-        }
-        if let Err(e) = engine.transact_write(pending) {
+        if let Err(e) = schema::zset_member_sk(0, m) {
             return e;
         }
+        if seen.insert(m.as_ref()) {
+            unique.push(m.as_ref());
+        }
     }
 
-    RespValue::integer(removed as i64)
+    let mut total_removed = 0u64;
+    for chunk in unique.chunks(MAX_ZREM_TX_MEMBERS) {
+        match zrem_chunk(engine, ks, &args[0], &pk, chunk) {
+            Ok(n) => total_removed += n,
+            Err(e) => return e,
+        }
+    }
+    RespValue::integer(total_removed as i64)
+}
+
+fn zrem_chunk(
+    engine: &KvEngine,
+    ks: &Keyspace,
+    raw_key: &[u8],
+    pk: &str,
+    chunk: &[&[u8]],
+) -> Result<u64, RespValue> {
+    for _attempt in 0..MAX_TX_CONFLICT_RETRIES {
+        let Some(prev) = engine.get_live_meta(pk)? else {
+            return Ok(0);
+        };
+        if prev.kind != KeyType::ZSet {
+            return Err(RespValue::error(ERR_WRONGTYPE));
+        }
+
+        let mut planned = Vec::with_capacity(chunk.len());
+        let mut keys = Vec::with_capacity(chunk.len());
+        for &m in chunk {
+            let zm_sk = schema::zset_member_sk(prev.version, m)?;
+            keys.push(schema::table_key(pk.to_owned(), zm_sk.clone()));
+            planned.push((m, zm_sk));
+        }
+
+        let existing_scores: HashMap<String, f64> = engine
+            .batch_get_chunked(&keys)?
+            .into_iter()
+            .filter_map(|item| {
+                let sk = match item.get(ATTR_SK) {
+                    Some(AttributeValue::S(s)) => s.clone(),
+                    _ => return None,
+                };
+                let sc = decode_score(&item)?;
+                Some((sk, sc))
+            })
+            .collect();
+        if existing_scores.is_empty() {
+            return Ok(0);
+        }
+
+        let mut removed = 0u64;
+        let mut actions = Vec::with_capacity(existing_scores.len() * 2 + 2);
+        for (member, zm_sk) in planned {
+            let Some(&score) = existing_scores.get(&zm_sk) else {
+                continue;
+            };
+            removed += 1;
+            let zs_sk = schema::zset_score_sk(prev.version, score, member)?;
+            actions.push(TransactWriteAction::Delete {
+                table_id: engine.table_id(),
+                key: schema::table_key(pk.to_owned(), zm_sk),
+                condition: Some(schema::zset_member_score_condition(score)),
+            });
+            actions.push(TransactWriteAction::Delete {
+                table_id: engine.table_id(),
+                key: schema::table_key(pk.to_owned(), zs_sk),
+                condition: None,
+            });
+        }
+
+        let mut next = prev.clone();
+        next.len = next.len.saturating_sub(removed);
+        next.rev = KeyMeta::next_rev(Some(&prev));
+
+        if next.len == 0 {
+            let tombstone = prev.tombstone();
+            actions.push(TransactWriteAction::Put {
+                table_id: engine.table_id(),
+                item: schema::meta_item(pk.to_owned(), &tombstone),
+                condition: Some(schema::meta_cas_condition(Some(&prev))),
+            });
+            let idx = schema::key_index_key(ks, raw_key)?;
+            actions.push(TransactWriteAction::Delete {
+                table_id: engine.table_id(),
+                key: idx,
+                condition: None,
+            });
+        } else {
+            actions.push(TransactWriteAction::Put {
+                table_id: engine.table_id(),
+                item: schema::meta_item(pk.to_owned(), &next),
+                condition: Some(schema::meta_cas_condition(Some(&prev))),
+            });
+        }
+
+        match engine.transact_write_cond(actions) {
+            Ok(()) => {
+                if next.len == 0 {
+                    let tombstone = prev.tombstone();
+                    let _ = engine.reclaim_retired_rows_pk(pk, Some(&tombstone), None, 256);
+                }
+                return Ok(removed);
+            }
+            Err(WriteErr::Conflict) => continue,
+            Err(WriteErr::Fatal(e)) => return Err(e),
+        }
+    }
+    Err(conflict_err())
 }
 
 /// `ZRANGE key start stop [WITHSCORES]`
-pub fn cmd_zrange(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
+///
+/// Uses the ordered `ZS:` index (where lowercase hex member tie-breaking preserves exact
+/// raw-byte order) and retrieves only the pages needed for the requested `[lo..=hi]` ranks.
+pub fn cmd_zrange(
+    engine: &KvEngine,
+    ks: &Keyspace,
+    args: &[Bytes],
+    resp_version: RespVersion,
+) -> RespValue {
     if args.len() < 3 || args.len() > 4 {
         return arity_err("ZRANGE");
     }
@@ -406,40 +406,79 @@ pub fn cmd_zrange(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue
         return RespValue::Array(Vec::new());
     };
 
+    let total_len = meta.len as usize;
+    let from_back = total_len > 0 && lo > total_len.saturating_sub(1).saturating_sub(hi);
     let prefix = schema::zset_score_prefix(meta.version);
-    let mut entries: Vec<(u64, Vec<u8>, f64)> = Vec::new();
+    let (target_lo, target_hi) = if from_back {
+        (total_len - 1 - hi, total_len - 1 - lo)
+    } else {
+        (lo, hi)
+    };
+    let need_total = target_hi + 1;
+
+    let mut entries: Vec<(Bytes, f64)> = Vec::with_capacity(hi - lo + 1);
+    let mut seen = 0usize;
     let mut start_key = None;
-    loop {
-        let resp = match engine.query_pk(
+
+    while seen < need_total {
+        let page_limit = (need_total - seen).min(MAX_QUERY_LIMIT);
+        let resp = match engine.query_pk_dir(
             &pk,
             QuerySkFilter::BeginsWith(&prefix),
-            MAX_QUERY_LIMIT,
+            page_limit,
             start_key,
+            !from_back,
         ) {
             Ok(r) => r,
             Err(e) => return e,
         };
+        if resp.items.is_empty() {
+            break;
+        }
         for item in resp.items {
             if let (Some(AttributeValue::B(member)), Some(score)) =
                 (item.get(ATTR_MEMBER), decode_score(&item))
             {
-                entries.push((ordered_f64(score), member.clone(), score));
+                if seen >= target_lo && seen <= target_hi {
+                    entries.push((Bytes::from(member.clone()), score));
+                }
+                seen += 1;
+                if seen >= need_total {
+                    break;
+                }
             }
         }
         match resp.last_evaluated_key {
-            Some(lk) => start_key = Some(lk),
-            None => break,
+            Some(lk) if seen < need_total => start_key = Some(lk),
+            _ => break,
         }
     }
 
-    // Ensure exact IEEE-754 numeric + raw-byte lexicographical tie-breaking.
-    entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    if from_back {
+        entries.reverse();
+    }
 
-    let mut out = Vec::with_capacity((hi - lo + 1) * if with_scores { 2 } else { 1 });
-    for (_, member, score) in entries.into_iter().skip(lo).take(hi - lo + 1) {
-        out.push(RespValue::BulkString(Bytes::from(member)));
+    let mut out = Vec::with_capacity(if with_scores && resp_version == RespVersion::Resp2 {
+        entries.len() * 2
+    } else {
+        entries.len()
+    });
+    for (member, score) in entries {
         if with_scores {
-            out.push(RespValue::bulk(format_score(score)));
+            match resp_version {
+                RespVersion::Resp2 => {
+                    out.push(RespValue::BulkString(member));
+                    out.push(RespValue::Double(score));
+                }
+                RespVersion::Resp3 => {
+                    out.push(RespValue::Array(vec![
+                        RespValue::BulkString(member),
+                        RespValue::Double(score),
+                    ]));
+                }
+            }
+        } else {
+            out.push(RespValue::BulkString(member));
         }
     }
     RespValue::Array(out)
@@ -469,7 +508,7 @@ pub fn cmd_zscore(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue
     };
     match engine.get_item(schema::table_key(pk, zm_sk)) {
         Ok(Some(item)) => match decode_score(&item) {
-            Some(sc) => RespValue::bulk(format_score(sc)),
+            Some(sc) => RespValue::Double(sc),
             None => RespValue::Null,
         },
         Ok(None) => RespValue::Null,

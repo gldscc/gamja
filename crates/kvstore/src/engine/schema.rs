@@ -2,12 +2,12 @@
 
 use std::collections::BTreeMap;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use contracts::table::order_key::{ordered_f64, ordered_i64};
 use contracts::table::{
-    AttributeValue, Item, KeyScalar, MAX_PARTITION_KEY_BYTES, MAX_SORT_KEY_BYTES, TableKey,
+    AttributeValue, ConditionExpr, Item, KeyScalar, MAX_PARTITION_KEY_BYTES, MAX_SORT_KEY_BYTES,
+    TableKey,
 };
+use model::hex::{decode_vec as hex_decode, encode as hex_encode};
 use serde::{Deserialize, Serialize};
 
 use crate::resp::RespValue;
@@ -18,11 +18,14 @@ pub const MAX_DB_INDEX: u8 = 15;
 /// Number of keyspace index stripes per `(namespace, cluster, db)` for bounded `SCAN`.
 pub const KEYSPACE_STRIPES: u8 = 16;
 
-/// Maximum raw user key length accepted before base64-encoding into DDB partition/sort keys.
+/// Maximum raw user key length accepted before hex-encoding into DDB partition/sort keys.
 pub const MAX_KEY_BYTES: usize = 512;
 
-/// Maximum raw field or member length accepted before base64-encoding into DDB sort keys.
-pub const MAX_FIELD_BYTES: usize = 512;
+/// Maximum raw field or member length accepted before hex-encoding into DDB sort keys.
+///
+/// Bounded to 480 bytes so `ZS:{ver:016x}:{ordered_f64:016x}:{member_hex}` (37 + 960 = 997)
+/// always fits within `MAX_SORT_KEY_BYTES` (1024).
+pub const MAX_FIELD_BYTES: usize = 480;
 
 /// Maximum number of keys or pairs accepted by a single multi-key command.
 pub const MAX_CMD_KEYS: usize = 1_024;
@@ -40,6 +43,7 @@ pub const META_SK: &str = "M";
 /// Metadata and sub-row attribute names.
 pub const ATTR_TYPE: &str = "t";
 pub const ATTR_VERSION: &str = "v";
+pub const ATTR_REV: &str = "r";
 pub const ATTR_EXP_MS: &str = "exp_ms";
 pub const ATTR_TTL_SECS: &str = "ttl_secs";
 pub const ATTR_VAL: &str = "val";
@@ -87,7 +91,7 @@ impl Keyspace {
     }
 }
 
-/// Supported KVStore key data types.
+/// Supported KVStore key data types (including durable deletion tombstone).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyType {
     String,
@@ -95,6 +99,7 @@ pub enum KeyType {
     List,
     Set,
     ZSet,
+    Deleted,
 }
 
 impl KeyType {
@@ -106,6 +111,7 @@ impl KeyType {
             Self::List => "L",
             Self::Set => "E",
             Self::ZSet => "Z",
+            Self::Deleted => "D",
         }
     }
 
@@ -117,6 +123,7 @@ impl KeyType {
             "L" => Some(Self::List),
             "E" => Some(Self::Set),
             "Z" => Some(Self::ZSet),
+            "D" => Some(Self::Deleted),
             _ => None,
         }
     }
@@ -129,6 +136,7 @@ impl KeyType {
             Self::List => "list",
             Self::Set => "set",
             Self::ZSet => "zset",
+            Self::Deleted => "none",
         }
     }
 }
@@ -138,6 +146,7 @@ impl KeyType {
 pub struct KeyMeta {
     pub kind: KeyType,
     pub version: u64,
+    pub rev: u64,
     pub exp_ms: Option<u64>,
     pub val: Option<Vec<u8>>,
     pub head: i64,
@@ -146,16 +155,30 @@ pub struct KeyMeta {
 }
 
 impl KeyMeta {
-    /// Deterministic millisecond liveness check (`exp_ms > now_ms`).
+    /// Deterministic millisecond liveness check (`kind != Deleted && exp_ms > now_ms`).
     pub const fn is_live(&self, now_ms: u64) -> bool {
-        is_live(self.exp_ms, now_ms)
+        !matches!(self.kind, KeyType::Deleted) && is_live(self.exp_ms, now_ms)
     }
 
-    /// Monotonic version bump for O(1) expired/overwritten incarnation invalidation.
-    pub const fn next_version(prev: Option<&Self>) -> u64 {
+    /// Monotonic revision bump for optimistic CAS concurrency control.
+    pub const fn next_rev(prev: Option<&Self>) -> u64 {
         match prev {
-            Some(m) => m.version.saturating_add(1),
+            Some(m) => m.rev.saturating_add(1),
             None => 1,
+        }
+    }
+
+    /// Build a durable tombstone preserving `version` and bumping `rev`.
+    pub const fn tombstone(&self) -> Self {
+        Self {
+            kind: KeyType::Deleted,
+            version: self.version,
+            rev: self.rev.saturating_add(1),
+            exp_ms: None,
+            val: None,
+            head: 0,
+            tail: 0,
+            len: 0,
         }
     }
 }
@@ -183,19 +206,32 @@ pub fn key_stripe(raw_key: &[u8]) -> u8 {
     (hash % u64::from(KEYSPACE_STRIPES)) as u8
 }
 
-/// Base64 URL-safe no-pad encode.
-pub fn encode_b64(raw: &[u8]) -> String {
-    URL_SAFE_NO_PAD.encode(raw)
+/// Lowercase hex encode (SSOT via `model::hex`, strictly preserves raw-byte lexicographical order).
+pub fn encode_key_bytes(raw: &[u8]) -> String {
+    hex_encode(raw)
 }
 
-/// Base64 URL-safe no-pad decode.
-pub fn decode_b64(encoded: &str) -> Result<Vec<u8>, RespValue> {
-    URL_SAFE_NO_PAD
-        .decode(encoded)
-        .map_err(|_| RespValue::error("ERR corrupt key encoding"))
+/// Lowercase hex decode (SSOT via `model::hex`).
+pub fn decode_key_bytes(encoded: &str) -> Result<Vec<u8>, RespValue> {
+    hex_decode(encoded).map_err(|_| RespValue::error("ERR corrupt key encoding"))
 }
 
-/// Build data partition key `d:{ns}:{cluster}:{db}:{key_b64}` with strict length validation.
+/// Extract the 16-hex-digit generation `version` from any collection sub-row sort key.
+pub fn parse_subrow_version(sk: &str) -> Option<u64> {
+    let rest = sk
+        .strip_prefix("H:")
+        .or_else(|| sk.strip_prefix("L:"))
+        .or_else(|| sk.strip_prefix("E:"))
+        .or_else(|| sk.strip_prefix("ZM:"))
+        .or_else(|| sk.strip_prefix("ZS:"))?;
+    let hex_ver = rest.get(..16)?;
+    if rest.as_bytes().get(16) != Some(&b':') {
+        return None;
+    }
+    u64::from_str_radix(hex_ver, 16).ok()
+}
+
+/// Build data partition key `d:{ns}:{cluster}:{db}:{key_hex}` with strict length validation.
 pub fn data_pk(ks: &Keyspace, key: &[u8]) -> Result<String, RespValue> {
     ks.validate()?;
     if key.len() > MAX_KEY_BYTES {
@@ -209,7 +245,7 @@ pub fn data_pk(ks: &Keyspace, key: &[u8]) -> Result<String, RespValue> {
         ks.namespace,
         ks.cluster,
         ks.db,
-        encode_b64(key)
+        encode_key_bytes(key)
     );
     if pk.len() > MAX_PARTITION_KEY_BYTES {
         return Err(RespValue::error("ERR partition key exceeds maximum length"));
@@ -248,10 +284,10 @@ fn check_field_len(raw: &[u8]) -> Result<(), RespValue> {
     Ok(())
 }
 
-/// Hash sub-row sort key `H:{ver_hex16}:{field_b64}`.
+/// Hash sub-row sort key `H:{ver_hex16}:{field_hex}`.
 pub fn hash_sk(version: u64, field: &[u8]) -> Result<String, RespValue> {
     check_field_len(field)?;
-    check_sk(format!("H:{version:016x}:{}", encode_b64(field)))
+    check_sk(format!("H:{version:016x}:{}", encode_key_bytes(field)))
 }
 
 /// Hash version prefix `H:{ver_hex16}:`.
@@ -264,10 +300,10 @@ pub fn list_sk(version: u64, seq: i64) -> String {
     format!("L:{version:016x}:{:016x}", ordered_i64(seq))
 }
 
-/// Set sub-row sort key `E:{ver_hex16}:{member_b64}`.
+/// Set sub-row sort key `E:{ver_hex16}:{member_hex}`.
 pub fn set_sk(version: u64, member: &[u8]) -> Result<String, RespValue> {
     check_field_len(member)?;
-    check_sk(format!("E:{version:016x}:{}", encode_b64(member)))
+    check_sk(format!("E:{version:016x}:{}", encode_key_bytes(member)))
 }
 
 /// Set version prefix `E:{ver_hex16}:`.
@@ -275,19 +311,21 @@ pub fn set_prefix(version: u64) -> String {
     format!("E:{version:016x}:")
 }
 
-/// ZSet member sub-row sort key `ZM:{ver_hex16}:{member_b64}`.
+/// ZSet member sub-row sort key `ZM:{ver_hex16}:{member_hex}`.
 pub fn zset_member_sk(version: u64, member: &[u8]) -> Result<String, RespValue> {
     check_field_len(member)?;
-    check_sk(format!("ZM:{version:016x}:{}", encode_b64(member)))
+    check_sk(format!("ZM:{version:016x}:{}", encode_key_bytes(member)))
 }
 
-/// ZSet score-order sub-row sort key `ZS:{ver_hex16}:{ordered_f64_hex16}:{member_b64}`.
+/// ZSet score-order sub-row sort key `ZS:{ver_hex16}:{ordered_f64_hex16}:{member_hex}`.
+///
+/// Lowercase hex preserves exact raw-byte lexicographical tie-break order.
 pub fn zset_score_sk(version: u64, score: f64, member: &[u8]) -> Result<String, RespValue> {
     check_field_len(member)?;
     check_sk(format!(
         "ZS:{version:016x}:{:016x}:{}",
         ordered_f64(score),
-        encode_b64(member)
+        encode_key_bytes(member)
     ))
 }
 
@@ -304,7 +342,52 @@ pub fn table_key(pk: impl Into<String>, sk: impl Into<String>) -> TableKey {
     }
 }
 
+/// Build an optimistic CAS `ConditionExpr` guarding metadata root `sk = "M"`.
+pub fn meta_cas_condition(prev: Option<&KeyMeta>) -> ConditionExpr {
+    match prev {
+        None => attr_not_exists_condition(),
+        Some(m) => {
+            let mut values = BTreeMap::new();
+            values.insert(
+                ":expected_rev".to_owned(),
+                AttributeValue::N(m.rev.to_string()),
+            );
+            ConditionExpr {
+                expression: format!("{ATTR_REV} = :expected_rev"),
+                expr_attr_names: BTreeMap::new(),
+                expr_attr_values: values,
+            }
+        }
+    }
+}
+
+/// Build an `attribute_not_exists(pk)` condition expression.
+pub fn attr_not_exists_condition() -> ConditionExpr {
+    ConditionExpr {
+        expression: format!("attribute_not_exists({ATTR_PK})"),
+        expr_attr_names: BTreeMap::new(),
+        expr_attr_values: BTreeMap::new(),
+    }
+}
+
+/// Build a condition guarding a ZSet member row's exact score bytes.
+pub fn zset_member_score_condition(expected_score: f64) -> ConditionExpr {
+    let mut values = BTreeMap::new();
+    values.insert(
+        ":expected_sc".to_owned(),
+        AttributeValue::B(expected_score.to_be_bytes().to_vec()),
+    );
+    ConditionExpr {
+        expression: format!("{ATTR_SCORE} = :expected_sc"),
+        expr_attr_names: BTreeMap::new(),
+        expr_attr_values: values,
+    }
+}
+
 /// Serialize `KeyMeta` into a DDB `Item` for `sk = "M"`.
+///
+/// Intentionally omits `ttl_secs` so `TtlReaper` cannot physically reap the root
+/// metadata and reset the monotonic generation counter while retired child rows remain.
 pub fn meta_item(pk: String, meta: &KeyMeta) -> Item {
     let mut item = BTreeMap::new();
     item.insert(ATTR_PK.to_owned(), AttributeValue::S(pk));
@@ -317,6 +400,7 @@ pub fn meta_item(pk: String, meta: &KeyMeta) -> Item {
         ATTR_VERSION.to_owned(),
         AttributeValue::N(meta.version.to_string()),
     );
+    item.insert(ATTR_REV.to_owned(), AttributeValue::N(meta.rev.to_string()));
     if let Some(exp_ms) = meta.exp_ms {
         item.insert(
             ATTR_EXP_MS.to_owned(),
@@ -345,7 +429,7 @@ pub fn meta_item(pk: String, meta: &KeyMeta) -> Item {
         KeyType::Hash | KeyType::Set | KeyType::ZSet => {
             item.insert(ATTR_LEN.to_owned(), AttributeValue::N(meta.len.to_string()));
         }
-        KeyType::String => {}
+        KeyType::String | KeyType::Deleted => {}
     }
     item
 }
@@ -360,6 +444,7 @@ pub fn parse_meta(item: &Item) -> Result<KeyMeta, RespValue> {
         .ok_or_else(|| RespValue::error("ERR corrupt key metadata: unknown type"))?;
     let version = get_u64_attr(item, ATTR_VERSION)?
         .ok_or_else(|| RespValue::error("ERR corrupt key metadata: missing version"))?;
+    let rev = get_u64_attr(item, ATTR_REV)?.unwrap_or(1);
     let exp_ms = get_u64_attr(item, ATTR_EXP_MS)?;
     let val = match item.get(ATTR_VAL) {
         Some(AttributeValue::B(b)) => Some(b.clone()),
@@ -372,6 +457,7 @@ pub fn parse_meta(item: &Item) -> Result<KeyMeta, RespValue> {
     Ok(KeyMeta {
         kind,
         version,
+        rev,
         exp_ms,
         val,
         head,
@@ -394,7 +480,7 @@ pub fn key_index_item(
         )));
     }
     let pk = stripe_pk(ks, key_stripe(key))?;
-    let sk = check_sk(encode_b64(key))?;
+    let sk = check_sk(encode_key_bytes(key))?;
     let mut item = BTreeMap::new();
     item.insert(ATTR_PK.to_owned(), AttributeValue::S(pk));
     item.insert(ATTR_SK.to_owned(), AttributeValue::S(sk));
@@ -422,7 +508,7 @@ pub fn key_index_key(ks: &Keyspace, key: &[u8]) -> Result<TableKey, RespValue> {
         )));
     }
     let pk = stripe_pk(ks, key_stripe(key))?;
-    let sk = check_sk(encode_b64(key))?;
+    let sk = check_sk(encode_key_bytes(key))?;
     Ok(table_key(pk, sk))
 }
 

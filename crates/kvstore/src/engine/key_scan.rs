@@ -4,19 +4,22 @@ use std::collections::{HashMap, HashSet};
 
 use bytes::Bytes;
 use contracts::table::{
-    AttributeValue, BatchWriteOp, KeyScalar, MAX_QUERY_LIMIT, TableKey, TransactWriteAction,
+    AttributeValue, KeyScalar, MAX_QUERY_LIMIT, MAX_TRANSACT_WRITE_ITEMS, TableKey,
+    TransactWriteAction,
 };
-use model::pattern::glob_match;
 
 use super::schema::{
-    self, ATTR_EXP_MS, ATTR_PK, ATTR_RAW_KEY, ATTR_SK, KEYSPACE_STRIPES, Keyspace, MAX_CMD_KEYS,
-    META_SK,
+    self, ATTR_EXP_MS, ATTR_PK, ATTR_RAW_KEY, ATTR_SK, KEYSPACE_STRIPES, KeyMeta, KeyType,
+    Keyspace, MAX_CMD_KEYS, META_SK,
 };
-use super::{KvEngine, QuerySkFilter, arity_err};
+use super::storage::{MAX_TX_CONFLICT_RETRIES, WriteErr, conflict_err};
+use super::{KvEngine, QuerySkFilter, ScanCursorState, arity_err};
 use crate::resp::RespValue;
 
 const DEFAULT_SCAN_COUNT: usize = 10;
 const MAX_SCAN_PAGES_PER_CALL: usize = 16;
+const MAX_DEL_TX_KEYS: usize = MAX_TRANSACT_WRITE_ITEMS / 2;
+const INLINE_RECLAIM_LIMIT: usize = 256;
 
 /// `DEL key [key ...]`
 pub fn cmd_del(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
@@ -38,47 +41,87 @@ pub fn cmd_del(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
         }
     }
 
-    let meta_keys: Vec<TableKey> = unique
+    let mut total_deleted: i64 = 0;
+    for chunk in unique.chunks(MAX_DEL_TX_KEYS) {
+        match del_chunk_atomic(engine, ks, chunk) {
+            Ok(n) => total_deleted += n,
+            Err(e) => return e,
+        }
+    }
+    RespValue::integer(total_deleted)
+}
+
+fn del_chunk_atomic(
+    engine: &KvEngine,
+    ks: &Keyspace,
+    chunk: &[(&[u8], String)],
+) -> Result<i64, RespValue> {
+    let meta_keys: Vec<TableKey> = chunk
         .iter()
         .map(|(_, pk)| schema::table_key(pk.clone(), META_SK))
         .collect();
-    let items = match engine.batch_get_chunked(&meta_keys) {
-        Ok(items) => items,
-        Err(e) => return e,
-    };
 
-    let now = engine.now_ms();
-    let mut existing_pks = HashMap::with_capacity(items.len());
-    for item in items {
-        if let Some(AttributeValue::S(pk)) = item.get(ATTR_PK) {
-            let live = schema::parse_meta(&item)
-                .map(|m| m.is_live(now))
-                .unwrap_or(false);
-            existing_pks.insert(pk.clone(), live);
+    for _attempt in 0..MAX_TX_CONFLICT_RETRIES {
+        let items = engine.batch_get_chunked(&meta_keys)?;
+        let now = engine.now_ms();
+        let mut existing: HashMap<String, KeyMeta> = HashMap::with_capacity(items.len());
+        for item in items {
+            if let Some(AttributeValue::S(pk)) = item.get(ATTR_PK) {
+                let meta = schema::parse_meta(&item)?;
+                existing.insert(pk.clone(), meta);
+            }
         }
-    }
 
-    let mut deleted: i64 = 0;
-    let mut ops = Vec::with_capacity(existing_pks.len() * 2);
-    for (raw_key, pk) in &unique {
-        if let Some(&was_live) = existing_pks.get(pk) {
-            if was_live {
+        let mut deleted: i64 = 0;
+        let mut actions = Vec::with_capacity(existing.len() * 2);
+        let mut reclaim_targets: Vec<(String, KeyMeta)> = Vec::new();
+
+        for &(raw_key, ref pk) in chunk {
+            let Some(meta) = existing.get(pk) else {
+                continue;
+            };
+            if matches!(meta.kind, KeyType::Deleted) {
+                continue;
+            }
+            if meta.is_live(now) {
                 deleted += 1;
             }
-            ops.push(BatchWriteOp::Delete(schema::table_key(pk.clone(), META_SK)));
-            match schema::key_index_key(ks, raw_key) {
-                Ok(idx_key) => ops.push(BatchWriteOp::Delete(idx_key)),
-                Err(e) => return e,
+            let tombstone = meta.tombstone();
+            actions.push(TransactWriteAction::Put {
+                table_id: engine.table_id(),
+                item: schema::meta_item(pk.clone(), &tombstone),
+                condition: Some(schema::meta_cas_condition(Some(meta))),
+            });
+            let idx_key = schema::key_index_key(ks, raw_key)?;
+            actions.push(TransactWriteAction::Delete {
+                table_id: engine.table_id(),
+                key: idx_key,
+                condition: None,
+            });
+            reclaim_targets.push((pk.clone(), tombstone));
+        }
+
+        if actions.is_empty() {
+            return Ok(0);
+        }
+
+        match engine.transact_write_cond(actions) {
+            Ok(()) => {
+                for (pk, tombstone) in reclaim_targets {
+                    let _ = engine.reclaim_retired_rows_pk(
+                        &pk,
+                        Some(&tombstone),
+                        None,
+                        INLINE_RECLAIM_LIMIT,
+                    );
+                }
+                return Ok(deleted);
             }
+            Err(WriteErr::Conflict) => continue,
+            Err(WriteErr::Fatal(e)) => return Err(e),
         }
     }
-
-    if !ops.is_empty()
-        && let Err(e) = engine.batch_write_chunked(ops)
-    {
-        return e;
-    }
-    RespValue::integer(deleted)
+    Err(conflict_err())
 }
 
 /// `EXISTS key [key ...]`
@@ -140,69 +183,88 @@ pub fn cmd_expire(engine: &KvEngine, ks: &Keyspace, args: &[Bytes], is_ms: bool)
         Ok(v) => v,
         Err(e) => return e,
     };
-    let Some(mut meta) = (match engine.get_live_meta(&pk) {
-        Ok(m) => m,
-        Err(e) => return e,
-    }) else {
-        return RespValue::integer(0);
-    };
 
-    if ttl_val <= 0 {
-        let idx_key = match schema::key_index_key(ks, &args[0]) {
-            Ok(k) => k,
+    for _attempt in 0..MAX_TX_CONFLICT_RETRIES {
+        let Some(prev) = (match engine.get_live_meta(&pk) {
+            Ok(m) => m,
+            Err(e) => return e,
+        }) else {
+            return RespValue::integer(0);
+        };
+
+        if ttl_val <= 0 {
+            let idx_key = match schema::key_index_key(ks, &args[0]) {
+                Ok(k) => k,
+                Err(e) => return e,
+            };
+            let tombstone = prev.tombstone();
+            let actions = vec![
+                TransactWriteAction::Put {
+                    table_id: engine.table_id(),
+                    item: schema::meta_item(pk.clone(), &tombstone),
+                    condition: Some(schema::meta_cas_condition(Some(&prev))),
+                },
+                TransactWriteAction::Delete {
+                    table_id: engine.table_id(),
+                    key: idx_key,
+                    condition: None,
+                },
+            ];
+            match engine.transact_write_cond(actions) {
+                Ok(()) => {
+                    if !matches!(prev.kind, KeyType::String) {
+                        let _ = engine.reclaim_retired_rows_pk(
+                            &pk,
+                            Some(&tombstone),
+                            None,
+                            INLINE_RECLAIM_LIMIT,
+                        );
+                    }
+                    return RespValue::integer(1);
+                }
+                Err(WriteErr::Conflict) => continue,
+                Err(WriteErr::Fatal(e)) => return e,
+            }
+        }
+
+        let delta_ms = if is_ms {
+            ttl_val as u64
+        } else {
+            let Some(ms) = (ttl_val as u64).checked_mul(1_000) else {
+                return RespValue::error("ERR invalid expire time");
+            };
+            ms
+        };
+        let Some(exp_ms) = engine.now_ms().checked_add(delta_ms) else {
+            return RespValue::error("ERR invalid expire time");
+        };
+
+        let mut next = prev.clone();
+        next.exp_ms = Some(exp_ms);
+        next.rev = KeyMeta::next_rev(Some(&prev));
+        let idx_item = match schema::key_index_item(ks, &args[0], next.version, next.exp_ms) {
+            Ok(i) => i,
             Err(e) => return e,
         };
         let actions = vec![
-            TransactWriteAction::Delete {
+            TransactWriteAction::Put {
                 table_id: engine.table_id(),
-                key: schema::table_key(pk, META_SK),
-                condition: None,
+                item: schema::meta_item(pk.clone(), &next),
+                condition: Some(schema::meta_cas_condition(Some(&prev))),
             },
-            TransactWriteAction::Delete {
+            TransactWriteAction::Put {
                 table_id: engine.table_id(),
-                key: idx_key,
+                item: idx_item,
                 condition: None,
             },
         ];
-        if let Err(e) = engine.transact_write(actions) {
-            return e;
+        match engine.transact_write_cond(actions) {
+            Ok(()) => return RespValue::integer(1),
+            Err(WriteErr::Conflict) => continue,
+            Err(WriteErr::Fatal(e)) => return e,
         }
-        return RespValue::integer(1);
     }
-
-    let delta_ms = if is_ms {
-        ttl_val as u64
-    } else {
-        let Some(ms) = (ttl_val as u64).checked_mul(1_000) else {
-            return RespValue::error("ERR invalid expire time");
-        };
-        ms
-    };
-    let Some(exp_ms) = engine.now_ms().checked_add(delta_ms) else {
-        return RespValue::error("ERR invalid expire time");
-    };
-
-    meta.exp_ms = Some(exp_ms);
-    let idx_item = match schema::key_index_item(ks, &args[0], meta.version, meta.exp_ms) {
-        Ok(i) => i,
-        Err(e) => return e,
-    };
-    let actions = vec![
-        TransactWriteAction::Put {
-            table_id: engine.table_id(),
-            item: schema::meta_item(pk, &meta),
-            condition: None,
-        },
-        TransactWriteAction::Put {
-            table_id: engine.table_id(),
-            item: idx_item,
-            condition: None,
-        },
-    ];
-    if let Err(e) = engine.transact_write(actions) {
-        return e;
-    }
-    RespValue::integer(1)
+    conflict_err()
 }
 
 /// `TTL key` / `PTTL key`
@@ -249,6 +311,10 @@ pub fn cmd_type(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
 }
 
 /// `SCAN cursor [MATCH glob] [COUNT n]` across 16 keyspace stripes via bounded `QueryReq`.
+///
+/// Emits standard numeric (`u64`) wire cursors that distinguish every continuation state
+/// (including continuing after an empty key `""` vs starting a stripe) and performs
+/// lossless raw-byte glob matching for binary keys.
 pub fn cmd_scan(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
     if args.is_empty() {
         return arity_err("SCAN");
@@ -256,12 +322,14 @@ pub fn cmd_scan(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
     if let Err(e) = ks.validate() {
         return e;
     }
-    let (mut stripe, mut start_sk) = match parse_scan_cursor(&args[0]) {
-        Ok(c) => c,
+    let state = match parse_scan_cursor(engine, ks, &args[0]) {
+        Ok(s) => s,
         Err(e) => return e,
     };
+    let mut stripe = state.stripe;
+    let mut start_sk = state.resume_after_sk;
 
-    let mut pattern: Option<String> = None;
+    let mut pattern: Option<&[u8]> = None;
     let mut count = DEFAULT_SCAN_COUNT;
     let mut idx = 1;
     while idx < args.len() {
@@ -273,10 +341,7 @@ pub fn cmd_scan(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
                 if idx + 1 >= args.len() {
                     return RespValue::error("ERR syntax error");
                 }
-                let Ok(pat) = std::str::from_utf8(&args[idx + 1]) else {
-                    return RespValue::error("ERR invalid MATCH pattern");
-                };
-                pattern = Some(pat.to_owned());
+                pattern = Some(args[idx + 1].as_ref());
                 idx += 2;
             }
             "COUNT" => {
@@ -329,18 +394,17 @@ pub fn cmd_scan(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
             let raw_key = match item.get(ATTR_RAW_KEY) {
                 Some(AttributeValue::B(b)) => b.clone(),
                 _ => match item.get(ATTR_SK) {
-                    Some(AttributeValue::S(sk)) => match schema::decode_b64(sk) {
+                    Some(AttributeValue::S(sk)) => match schema::decode_key_bytes(sk) {
                         Ok(b) => b,
                         Err(e) => return e,
                     },
                     _ => continue,
                 },
             };
-            if let Some(pat) = &pattern {
-                let candidate = String::from_utf8_lossy(&raw_key);
-                if !glob_match(pat, &candidate) {
-                    continue;
-                }
+            if let Some(pat) = pattern
+                && !glob_match_bytes(pat, &raw_key)
+            {
+                continue;
             }
             results.push(RespValue::BulkString(Bytes::from(raw_key)));
         }
@@ -351,7 +415,14 @@ pub fn cmd_scan(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
                 _ => String::new(),
             };
             if results.len() >= count || pages_queried >= MAX_SCAN_PAGES_PER_CALL {
-                next_cursor = format!("{stripe}:{last_sk}");
+                let token = engine.allocate_scan_cursor(
+                    ks,
+                    ScanCursorState {
+                        stripe,
+                        resume_after_sk: Some(last_sk),
+                    },
+                );
+                next_cursor = token.to_string();
                 break;
             }
             start_sk = Some(last_sk);
@@ -362,7 +433,14 @@ pub fn cmd_scan(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
                 break;
             }
             if results.len() >= count || pages_queried >= MAX_SCAN_PAGES_PER_CALL {
-                next_cursor = format!("{stripe}:");
+                let token = engine.allocate_scan_cursor(
+                    ks,
+                    ScanCursorState {
+                        stripe,
+                        resume_after_sk: None,
+                    },
+                );
+                next_cursor = token.to_string();
                 break;
             }
         }
@@ -374,24 +452,127 @@ pub fn cmd_scan(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
     ])
 }
 
-fn parse_scan_cursor(raw: &[u8]) -> Result<(u8, Option<String>), RespValue> {
+fn parse_scan_cursor(
+    engine: &KvEngine,
+    ks: &Keyspace,
+    raw: &[u8],
+) -> Result<ScanCursorState, RespValue> {
     let s = std::str::from_utf8(raw).map_err(|_| RespValue::error("ERR invalid cursor"))?;
-    if s == "0" {
-        return Ok((0, None));
-    }
-    let Some((stripe_str, sk_str)) = s.split_once(':') else {
-        return Err(RespValue::error("ERR invalid cursor"));
-    };
-    let stripe = stripe_str
-        .parse::<u8>()
+    let token = s
+        .parse::<u64>()
         .map_err(|_| RespValue::error("ERR invalid cursor"))?;
-    if stripe >= KEYSPACE_STRIPES {
-        return Err(RespValue::error("ERR invalid cursor"));
+    if token == 0 {
+        return Ok(ScanCursorState {
+            stripe: 0,
+            resume_after_sk: None,
+        });
     }
-    let start_sk = if sk_str.is_empty() {
-        None
-    } else {
-        Some(sk_str.to_owned())
-    };
-    Ok((stripe, start_sk))
+    engine
+        .lookup_scan_cursor(ks, token)
+        .ok_or_else(|| RespValue::error("ERR invalid cursor"))
+}
+
+/// Lossless byte-level Redis glob matcher (`*`, `?`, `[abc]`, `[^a]`, `[a-z]`, `\x`).
+pub(crate) fn glob_match_bytes(pattern: &[u8], text: &[u8]) -> bool {
+    let (mut p, mut t) = (0usize, 0usize);
+    let mut star: Option<(usize, usize)> = None;
+
+    while t < text.len() {
+        if p < pattern.len() && pattern[p] == b'*' {
+            while p < pattern.len() && pattern[p] == b'*' {
+                p += 1;
+            }
+            if p == pattern.len() {
+                return true;
+            }
+            star = Some((p, t));
+        } else if p < pattern.len() && pattern[p] == b'?' {
+            p += 1;
+            t += 1;
+        } else if p < pattern.len() && pattern[p] == b'[' {
+            if let Some((matched, next_p)) = match_char_class(pattern, p + 1, text[t]) {
+                if matched {
+                    p = next_p;
+                    t += 1;
+                    continue;
+                }
+            } else if text[t] == b'[' {
+                p += 1;
+                t += 1;
+                continue;
+            }
+            if let Some((sp, st)) = star {
+                p = sp;
+                t = st + 1;
+                star = Some((sp, t));
+            } else {
+                return false;
+            }
+        } else if p < pattern.len() && pattern[p] == b'\\' {
+            let expected = if p + 1 < pattern.len() {
+                pattern[p + 1]
+            } else {
+                b'\\'
+            };
+            if text[t] == expected {
+                p = (p + 2).min(pattern.len());
+                t += 1;
+            } else if let Some((sp, st)) = star {
+                p = sp;
+                t = st + 1;
+                star = Some((sp, t));
+            } else {
+                return false;
+            }
+        } else if p < pattern.len() && pattern[p] == text[t] {
+            p += 1;
+            t += 1;
+        } else if let Some((sp, st)) = star {
+            p = sp;
+            t = st + 1;
+            star = Some((sp, t));
+        } else {
+            return false;
+        }
+    }
+
+    while p < pattern.len() && pattern[p] == b'*' {
+        p += 1;
+    }
+    p == pattern.len()
+}
+
+fn match_char_class(pattern: &[u8], mut i: usize, ch: u8) -> Option<(bool, usize)> {
+    if i >= pattern.len() {
+        return None;
+    }
+    let negate = pattern[i] == b'^';
+    if negate {
+        i += 1;
+    }
+    let mut matched = false;
+    while i < pattern.len() && pattern[i] != b']' {
+        let start = if pattern[i] == b'\\' && i + 1 < pattern.len() {
+            i += 1;
+            pattern[i]
+        } else {
+            pattern[i]
+        };
+        if i + 2 < pattern.len() && pattern[i + 1] == b'-' && pattern[i + 2] != b']' {
+            let end = pattern[i + 2];
+            if start <= ch && ch <= end {
+                matched = true;
+            }
+            i += 3;
+        } else {
+            if ch == start {
+                matched = true;
+            }
+            i += 1;
+        }
+    }
+    if i >= pattern.len() || pattern[i] != b']' {
+        return None;
+    }
+    Some((if negate { !matched } else { matched }, i + 1))
 }

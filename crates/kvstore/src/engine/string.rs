@@ -3,13 +3,19 @@
 use std::collections::{HashMap, HashSet};
 
 use bytes::Bytes;
-use contracts::table::{AttributeValue, BatchWriteOp, TableKey, TransactWriteAction};
+use contracts::table::{AttributeValue, MAX_TRANSACT_WRITE_ITEMS, TableKey, TransactWriteAction};
 
 use super::schema::{
     self, ATTR_PK, ERR_WRONGTYPE, KeyMeta, KeyType, Keyspace, MAX_CMD_KEYS, META_SK,
 };
+use super::storage::{MAX_TX_CONFLICT_RETRIES, WriteErr, conflict_err};
 use super::{KvEngine, arity_err};
 use crate::resp::RespValue;
+
+/// Maximum unique keys accepted by atomic `MSET` (`2` actions per key: `M` + `K:`).
+pub const MAX_MSET_KEYS: usize = MAX_TRANSACT_WRITE_ITEMS / 2;
+
+const INLINE_RECLAIM_LIMIT: usize = 256;
 
 /// `GET key`
 pub fn cmd_get(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
@@ -47,8 +53,8 @@ pub fn cmd_set(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
     let mut ttl_ms: Option<u64> = None;
     let mut only_if_absent = false;
     let mut only_if_present = false;
-    let mut idx = 2;
 
+    let mut idx = 2;
     while idx < args.len() {
         let Ok(opt) = std::str::from_utf8(&args[idx]) else {
             return RespValue::error("ERR syntax error");
@@ -97,53 +103,74 @@ pub fn cmd_set(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
         }
     }
 
-    let raw_meta = match engine.get_raw_meta(&pk) {
-        Ok(m) => m,
-        Err(e) => return e,
-    };
-    let now = engine.now_ms();
-    let live = raw_meta.as_ref().is_some_and(|m| m.is_live(now));
-    if (only_if_absent && live) || (only_if_present && !live) {
-        return RespValue::Null;
-    }
+    for _attempt in 0..MAX_TX_CONFLICT_RETRIES {
+        let raw_meta = match engine.get_raw_meta(&pk) {
+            Ok(m) => m,
+            Err(e) => return e,
+        };
+        let now = engine.now_ms();
+        let live = raw_meta.as_ref().is_some_and(|m| m.is_live(now));
+        if (only_if_absent && live) || (only_if_present && !live) {
+            return RespValue::Null;
+        }
 
-    let exp_ms = match ttl_ms {
-        Some(ms) => match now.checked_add(ms) {
-            Some(exp) => Some(exp),
-            None => return RespValue::error("ERR invalid expire time in 'set' command"),
-        },
-        None => None,
-    };
-    let version = KeyMeta::next_version(raw_meta.as_ref());
-    let new_meta = KeyMeta {
-        kind: KeyType::String,
-        version,
-        exp_ms,
-        val: Some(val.to_vec()),
-        head: 0,
-        tail: 0,
-        len: 0,
-    };
-    let idx_item = match schema::key_index_item(ks, key, version, exp_ms) {
-        Ok(i) => i,
-        Err(e) => return e,
-    };
-    let actions = vec![
-        TransactWriteAction::Put {
-            table_id: engine.table_id(),
-            item: schema::meta_item(pk, &new_meta),
-            condition: None,
-        },
-        TransactWriteAction::Put {
-            table_id: engine.table_id(),
-            item: idx_item,
-            condition: None,
-        },
-    ];
-    if let Err(e) = engine.transact_write(actions) {
-        return e;
+        let exp_ms = match ttl_ms {
+            Some(ms) => match now.checked_add(ms) {
+                Some(exp) => Some(exp),
+                None => return RespValue::error("ERR invalid expire time in 'set' command"),
+            },
+            None => None,
+        };
+        let version = match engine.next_version_for_pk(&pk, raw_meta.as_ref()) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let new_meta = KeyMeta {
+            kind: KeyType::String,
+            version,
+            rev: KeyMeta::next_rev(raw_meta.as_ref()),
+            exp_ms,
+            val: Some(val.to_vec()),
+            head: 0,
+            tail: 0,
+            len: 0,
+        };
+        let idx_item = match schema::key_index_item(ks, key, version, exp_ms) {
+            Ok(i) => i,
+            Err(e) => return e,
+        };
+        let actions = vec![
+            TransactWriteAction::Put {
+                table_id: engine.table_id(),
+                item: schema::meta_item(pk.clone(), &new_meta),
+                condition: Some(schema::meta_cas_condition(raw_meta.as_ref())),
+            },
+            TransactWriteAction::Put {
+                table_id: engine.table_id(),
+                item: idx_item,
+                condition: None,
+            },
+        ];
+        match engine.transact_write_cond(actions) {
+            Ok(()) => {
+                if raw_meta
+                    .as_ref()
+                    .is_some_and(|m| !matches!(m.kind, KeyType::String))
+                {
+                    let _ = engine.reclaim_retired_rows_pk(
+                        &pk,
+                        Some(&new_meta),
+                        Some(version),
+                        INLINE_RECLAIM_LIMIT,
+                    );
+                }
+                return RespValue::ok();
+            }
+            Err(WriteErr::Conflict) => continue,
+            Err(WriteErr::Fatal(e)) => return e,
+        }
     }
-    RespValue::ok()
+    conflict_err()
 }
 
 /// `MGET key [key ...]`
@@ -196,7 +223,7 @@ pub fn cmd_mget(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
     RespValue::Array(out)
 }
 
-/// `MSET key value [key value ...]`
+/// `MSET key value [key value ...]` (committed atomically via a single `TransactWriteReq`).
 pub fn cmd_mset(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
     if args.is_empty() || !args.len().is_multiple_of(2) {
         return arity_err("MSET");
@@ -206,7 +233,7 @@ pub fn cmd_mset(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
         return RespValue::error(format!("ERR too many keys (max {MAX_CMD_KEYS})"));
     }
 
-    // Deduplicate keys preserving last-writer-wins semantics for BatchWriteItem safety.
+    // Deduplicate keys preserving last-writer-wins semantics for atomic transaction safety.
     let mut order: Vec<String> = Vec::with_capacity(pair_count);
     let mut dedup: HashMap<String, (&[u8], &[u8])> = HashMap::with_capacity(pair_count);
     for pair in args.as_chunks::<2>().0 {
@@ -219,54 +246,77 @@ pub fn cmd_mset(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
         }
         dedup.insert(pk, (pair[0].as_ref(), pair[1].as_ref()));
     }
+    if order.len() > MAX_MSET_KEYS {
+        return RespValue::error(format!(
+            "ERR MSET exceeds maximum atomic key count ({MAX_MSET_KEYS})"
+        ));
+    }
 
     let existing_keys: Vec<TableKey> = order
         .iter()
         .map(|pk| schema::table_key(pk.clone(), META_SK))
         .collect();
-    let existing_items = match engine.batch_get_chunked(&existing_keys) {
-        Ok(items) => items,
-        Err(e) => return e,
-    };
-    let mut existing_versions: HashMap<String, u64> = HashMap::with_capacity(existing_items.len());
-    for item in existing_items {
-        if let Some(AttributeValue::S(pk)) = item.get(ATTR_PK)
-            && let Ok(meta) = schema::parse_meta(&item)
-        {
-            existing_versions.insert(pk.clone(), meta.version);
-        }
-    }
 
-    let mut ops = Vec::with_capacity(order.len() * 2);
-    for pk in order {
-        let Some(&(raw_key, raw_val)) = dedup.get(&pk) else {
-            continue;
-        };
-        let version = existing_versions
-            .get(&pk)
-            .copied()
-            .unwrap_or(0)
-            .saturating_add(1);
-        let meta = KeyMeta {
-            kind: KeyType::String,
-            version,
-            exp_ms: None,
-            val: Some(raw_val.to_vec()),
-            head: 0,
-            tail: 0,
-            len: 0,
-        };
-        ops.push(BatchWriteOp::Put(schema::meta_item(pk, &meta)));
-        match schema::key_index_item(ks, raw_key, version, None) {
-            Ok(idx) => ops.push(BatchWriteOp::Put(idx)),
+    for _attempt in 0..MAX_TX_CONFLICT_RETRIES {
+        let existing_items = match engine.batch_get_chunked(&existing_keys) {
+            Ok(items) => items,
             Err(e) => return e,
+        };
+        let mut existing_meta: HashMap<String, KeyMeta> =
+            HashMap::with_capacity(existing_items.len());
+        for item in existing_items {
+            if let Some(AttributeValue::S(pk)) = item.get(ATTR_PK) {
+                match schema::parse_meta(&item) {
+                    Ok(meta) => {
+                        existing_meta.insert(pk.clone(), meta);
+                    }
+                    Err(e) => return e,
+                }
+            }
+        }
+
+        let mut actions = Vec::with_capacity(order.len() * 2);
+        for pk in &order {
+            let Some(&(raw_key, raw_val)) = dedup.get(pk) else {
+                continue;
+            };
+            let prev = existing_meta.get(pk);
+            let version = match engine.next_version_for_pk(pk, prev) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let meta = KeyMeta {
+                kind: KeyType::String,
+                version,
+                rev: KeyMeta::next_rev(prev),
+                exp_ms: None,
+                val: Some(raw_val.to_vec()),
+                head: 0,
+                tail: 0,
+                len: 0,
+            };
+            actions.push(TransactWriteAction::Put {
+                table_id: engine.table_id(),
+                item: schema::meta_item(pk.clone(), &meta),
+                condition: Some(schema::meta_cas_condition(prev)),
+            });
+            match schema::key_index_item(ks, raw_key, version, None) {
+                Ok(idx) => actions.push(TransactWriteAction::Put {
+                    table_id: engine.table_id(),
+                    item: idx,
+                    condition: None,
+                }),
+                Err(e) => return e,
+            }
+        }
+
+        match engine.transact_write_cond(actions) {
+            Ok(()) => return RespValue::ok(),
+            Err(WriteErr::Conflict) => continue,
+            Err(WriteErr::Fatal(e)) => return e,
         }
     }
-
-    if let Err(e) = engine.batch_write_chunked(ops) {
-        return e;
-    }
-    RespValue::ok()
+    conflict_err()
 }
 
 /// `INCR key`, `DECR key`, `INCRBY key increment`
@@ -299,63 +349,77 @@ pub fn cmd_incr_by(
         Ok(pk) => pk,
         Err(e) => return e,
     };
-    let raw_meta = match engine.get_raw_meta(&pk) {
-        Ok(m) => m,
-        Err(e) => return e,
-    };
-    let now = engine.now_ms();
-    let live_meta = raw_meta.as_ref().filter(|m| m.is_live(now));
 
-    let (current, version, exp_ms, need_index) = match live_meta {
-        Some(meta) => {
-            if meta.kind != KeyType::String {
-                return RespValue::error(ERR_WRONGTYPE);
-            }
-            let cur = match schema::parse_i64_arg(meta.val.as_deref().unwrap_or_default()) {
-                Ok(v) => v,
-                Err(e) => return e,
-            };
-            (cur, meta.version, meta.exp_ms, false)
-        }
-        None => (0, KeyMeta::next_version(raw_meta.as_ref()), None, true),
-    };
-
-    let Some(next_val) = current.checked_add(delta) else {
-        return RespValue::error("ERR increment or decrement would overflow");
-    };
-    let new_meta = KeyMeta {
-        kind: KeyType::String,
-        version,
-        exp_ms,
-        val: Some(next_val.to_string().into_bytes()),
-        head: 0,
-        tail: 0,
-        len: 0,
-    };
-
-    if need_index {
-        let idx_item = match schema::key_index_item(ks, key, version, exp_ms) {
-            Ok(i) => i,
+    for _attempt in 0..MAX_TX_CONFLICT_RETRIES {
+        let raw_meta = match engine.get_raw_meta(&pk) {
+            Ok(m) => m,
             Err(e) => return e,
         };
-        let actions = vec![
-            TransactWriteAction::Put {
-                table_id: engine.table_id(),
-                item: schema::meta_item(pk, &new_meta),
-                condition: None,
-            },
-            TransactWriteAction::Put {
-                table_id: engine.table_id(),
-                item: idx_item,
-                condition: None,
-            },
-        ];
-        if let Err(e) = engine.transact_write(actions) {
-            return e;
-        }
-    } else if let Err(e) = engine.put_item(schema::meta_item(pk, &new_meta)) {
-        return e;
-    }
+        let now = engine.now_ms();
+        let live_meta = raw_meta.as_ref().filter(|m| m.is_live(now));
 
-    RespValue::integer(next_val)
+        let (current, version, exp_ms, need_index) = match live_meta {
+            Some(meta) => {
+                if meta.kind != KeyType::String {
+                    return RespValue::error(ERR_WRONGTYPE);
+                }
+                let cur = match schema::parse_i64_arg(meta.val.as_deref().unwrap_or_default()) {
+                    Ok(v) => v,
+                    Err(e) => return e,
+                };
+                (cur, meta.version, meta.exp_ms, false)
+            }
+            None => {
+                let ver = match engine.next_version_for_pk(&pk, raw_meta.as_ref()) {
+                    Ok(v) => v,
+                    Err(e) => return e,
+                };
+                (0, ver, None, true)
+            }
+        };
+
+        let Some(next_val) = current.checked_add(delta) else {
+            return RespValue::error("ERR increment or decrement would overflow");
+        };
+        let new_meta = KeyMeta {
+            kind: KeyType::String,
+            version,
+            rev: KeyMeta::next_rev(raw_meta.as_ref()),
+            exp_ms,
+            val: Some(next_val.to_string().into_bytes()),
+            head: 0,
+            tail: 0,
+            len: 0,
+        };
+        let cond = schema::meta_cas_condition(raw_meta.as_ref());
+
+        let write_res = if need_index {
+            let idx_item = match schema::key_index_item(ks, key, version, exp_ms) {
+                Ok(i) => i,
+                Err(e) => return e,
+            };
+            let actions = vec![
+                TransactWriteAction::Put {
+                    table_id: engine.table_id(),
+                    item: schema::meta_item(pk.clone(), &new_meta),
+                    condition: Some(cond),
+                },
+                TransactWriteAction::Put {
+                    table_id: engine.table_id(),
+                    item: idx_item,
+                    condition: None,
+                },
+            ];
+            engine.transact_write_cond(actions)
+        } else {
+            engine.put_item_cond(schema::meta_item(pk.clone(), &new_meta), Some(cond))
+        };
+
+        match write_res {
+            Ok(()) => return RespValue::integer(next_val),
+            Err(WriteErr::Conflict) => continue,
+            Err(WriteErr::Fatal(e)) => return e,
+        }
+    }
+    conflict_err()
 }

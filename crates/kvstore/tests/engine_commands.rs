@@ -331,29 +331,30 @@ fn string_commands_and_batch_chunking() {
         RespValue::SimpleError(_)
     ));
 
-    // MSET 120 keys (exceeds MAX_BATCH_WRITE_ITEMS=25) & MGET 120 keys (exceeds MAX_BATCH_GET_ITEMS=100)
-    // + DEL 120 keys (exceeds MAX_BATCH_WRITE_ITEMS=25).
-    let mut mset_args: Vec<String> = vec!["MSET".to_owned()];
+    // Atomic MSET in batches of 40 keys (= 120 keys total; >50 keys fails closed)
+    // + MGET 120 keys (exceeds MAX_BATCH_GET_ITEMS=100) + DEL 120 keys.
     let mut mget_args: Vec<String> = vec!["MGET".to_owned()];
     let mut del_args: Vec<String> = vec!["DEL".to_owned()];
-    for i in 0..120 {
-        let k = format!("bk:{i:03}");
-        let v = format!("bv:{i:03}");
-        mset_args.push(k.clone());
-        mset_args.push(v);
-        mget_args.push(k.clone());
-        del_args.push(k);
+    for chunk_start in (0..120).step_by(40) {
+        let mut mset_args: Vec<String> = vec!["MSET".to_owned()];
+        for i in chunk_start..(chunk_start + 40) {
+            let k = format!("bk:{i:03}");
+            let v = format!("bv:{i:03}");
+            mset_args.push(k.clone());
+            mset_args.push(v);
+            mget_args.push(k.clone());
+            del_args.push(k);
+        }
+        let mset_refs: Vec<&str> = mset_args.iter().map(String::as_str).collect();
+        assert_eq!(exec(&engine, &mut sess, &mset_refs), RespValue::ok());
     }
-    let mset_refs: Vec<&str> = mset_args.iter().map(String::as_str).collect();
     let mget_refs: Vec<&str> = mget_args.iter().map(String::as_str).collect();
     let del_refs: Vec<&str> = del_args.iter().map(String::as_str).collect();
-
-    assert_eq!(exec(&engine, &mut sess, &mset_refs), RespValue::ok());
     assert!(
         table
-            .batch_write_calls
+            .transact_write_calls
             .load(std::sync::atomic::Ordering::SeqCst)
-            >= 5
+            >= 3
     );
 
     let mget_resp = exec(&engine, &mut sess, &mget_refs);
@@ -497,7 +498,7 @@ fn hash_list_set_and_zset_end_to_end_with_zero_residual() {
     );
     assert_eq!(
         exec(&engine, &mut sess, &["ZSCORE", "z1", "zero"]),
-        RespValue::bulk("0")
+        RespValue::Double(0.0)
     );
     assert_eq!(
         exec(
@@ -507,13 +508,13 @@ fn hash_list_set_and_zset_end_to_end_with_zero_residual() {
         ),
         RespValue::Array(vec![
             RespValue::bulk("neg"),
-            RespValue::bulk("-2.5"),
+            RespValue::Double(-2.5),
             RespValue::bulk("zero"),
-            RespValue::bulk("0"),
+            RespValue::Double(0.0),
             RespValue::bulk("a"),
-            RespValue::bulk("1.5"),
+            RespValue::Double(1.5),
             RespValue::bulk("b"),
-            RespValue::bulk("1.5"),
+            RespValue::Double(1.5),
         ])
     );
     // Update score of "b" to -10.0: old ZS row must be deleted atomically.

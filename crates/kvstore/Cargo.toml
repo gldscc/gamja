@@ -7,7 +7,6 @@ publish.workspace = true
 description = "Stateless RESP2/RESP3 streaming codec and TablePort DDB command engine for Gamja KVStore"
 
 [dependencies]
-base64 = { workspace = true }
 bytes = { workspace = true }
 contracts = { path = "../contracts", features = ["table"] }
 model = { path = "../model" }

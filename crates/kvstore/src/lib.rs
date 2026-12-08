@@ -9,4 +9,4 @@ pub mod resp;
 
 pub use auth::{AuthVerifier, StaticPasswordAuth};
 pub use engine::{Keyspace, KvEngine, SessionState};
-pub use resp::{RespDecodeError, RespValue, RespVersion, decode_frame, encode_frame};
+pub use resp::{RespDecodeError, RespDecoder, RespValue, RespVersion, decode_frame, encode_frame};

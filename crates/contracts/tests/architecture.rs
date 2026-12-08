@@ -490,6 +490,27 @@ fn layer_constitution_and_domain_isolation() {
     let agent_deps = transitive_workspace_deps("gamja-agent", &members);
     assert_forbidden_deps("gamja-agent", &agent_deps, &["id-vault"], &mut violations);
 
+    if let Some(kvstore) = members.get("kvstore") {
+        let allowed: BTreeSet<&str> = [
+            "model",
+            "contracts",
+            "bytes",
+            "tokio",
+            "thiserror",
+            "serde",
+            "serde_json",
+        ]
+        .into_iter()
+        .collect();
+        for dep in &kvstore.normal_deps {
+            if !allowed.contains(dep.as_str()) {
+                violations.push(format!(
+                    "kvstore direct normal dependency `{dep}` is outside the #697 allowlist"
+                ));
+            }
+        }
+    }
+
     assert!(
         violations.is_empty(),
         "Architecture layer/isolation violations ({}):\n  - {}",

@@ -11,12 +11,12 @@ pub fn encode_frame(value: &RespValue, version: RespVersion, out: &mut BytesMut)
     match value {
         RespValue::SimpleString(s) => {
             out.put_u8(b'+');
-            out.put_slice(s);
+            write_single_line(s, out);
             out.put_slice(b"\r\n");
         }
         RespValue::SimpleError(e) => {
             out.put_u8(b'-');
-            out.put_slice(e);
+            write_single_line(e, out);
             out.put_slice(b"\r\n");
         }
         RespValue::Integer(n) => {
@@ -64,20 +64,14 @@ pub fn encode_frame(value: &RespValue, version: RespVersion, out: &mut BytesMut)
             RespVersion::Resp2 => encode_bulk(n, out),
             RespVersion::Resp3 => {
                 out.put_u8(b'(');
-                out.put_slice(n);
+                write_single_line(n, out);
                 out.put_slice(b"\r\n");
             }
         },
         RespValue::BulkError(e) => match version {
             RespVersion::Resp2 => {
                 out.put_u8(b'-');
-                for &byte in e.as_ref() {
-                    if byte == b'\r' || byte == b'\n' {
-                        out.put_u8(b' ');
-                    } else {
-                        out.put_u8(byte);
-                    }
-                }
+                write_single_line(e, out);
                 out.put_slice(b"\r\n");
             }
             RespVersion::Resp3 => {
@@ -150,6 +144,16 @@ pub fn encode_to_bytes(value: &RespValue, version: RespVersion) -> Bytes {
     let mut out = BytesMut::new();
     encode_frame(value, version, &mut out);
     out.freeze()
+}
+
+fn write_single_line(data: &[u8], out: &mut BytesMut) {
+    for &byte in data {
+        if byte == b'\r' || byte == b'\n' {
+            out.put_u8(b' ');
+        } else {
+            out.put_u8(byte);
+        }
+    }
 }
 
 fn encode_bulk(data: &[u8], out: &mut BytesMut) {

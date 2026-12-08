@@ -5,19 +5,16 @@ pub mod key_scan;
 pub mod list;
 pub mod schema;
 pub mod set;
+pub(crate) mod storage;
 pub mod string;
 pub mod zset;
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
-use contracts::table::{
-    AttributeValue, BatchGetReq, BatchGetTableKeys, BatchWriteOp, BatchWriteReq,
-    BatchWriteTableOps, GetItemReq, Item, KeyCondition, MAX_BATCH_GET_ITEMS, MAX_BATCH_WRITE_ITEMS,
-    PutItemReq, QueryReq, QueryResp, ReturnValues, TableId, TableKey, TablePort,
-    TransactWriteAction, TransactWriteReq,
-};
+use contracts::table::{TableId, TablePort};
+use model::cache::ShardedCache;
 use model::time::Clock;
 
 use crate::auth::AuthVerifier;
@@ -82,12 +79,24 @@ impl SessionState {
     }
 }
 
+/// Bounded capacity for active numeric `SCAN` continuation cursors.
+const MAX_SCAN_CURSORS: usize = 4_096;
+
+/// Continuation state associated with a numeric `SCAN` cursor token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ScanCursorState {
+    pub stripe: u8,
+    pub resume_after_sk: Option<String>,
+}
+
 /// Single-authority `TablePort` KVStore command engine.
 pub struct KvEngine {
     table_id: TableId,
     table: Arc<dyn TablePort>,
     clock: Arc<dyn Clock>,
     auth: Option<Arc<dyn AuthVerifier>>,
+    scan_cursors: ShardedCache<(Keyspace, u64), ScanCursorState>,
+    next_scan_cursor: AtomicU64,
 }
 
 impl KvEngine {
@@ -104,7 +113,23 @@ impl KvEngine {
             table,
             clock,
             auth,
+            scan_cursors: ShardedCache::new(MAX_SCAN_CURSORS),
+            next_scan_cursor: AtomicU64::new(1),
         }
+    }
+
+    pub(crate) fn allocate_scan_cursor(&self, ks: &Keyspace, state: ScanCursorState) -> u64 {
+        loop {
+            let token = self.next_scan_cursor.fetch_add(1, Ordering::Relaxed);
+            if token != 0 {
+                self.scan_cursors.insert((ks.clone(), token), state);
+                return token;
+            }
+        }
+    }
+
+    pub(crate) fn lookup_scan_cursor(&self, ks: &Keyspace, token: u64) -> Option<ScanCursorState> {
+        self.scan_cursors.get(&(ks.clone(), token))
     }
 
     /// Return the configured `TableId`.
@@ -194,7 +219,7 @@ impl KvEngine {
             // ZSet commands
             "ZADD" => zset::cmd_zadd(self, &ks, args),
             "ZREM" => zset::cmd_zrem(self, &ks, args),
-            "ZRANGE" => zset::cmd_zrange(self, &ks, args),
+            "ZRANGE" => zset::cmd_zrange(self, &ks, args, session.resp_version),
             "ZSCORE" => zset::cmd_zscore(self, &ks, args),
             "ZCARD" => zset::cmd_zcard(self, &ks, args),
             // Explicit unsupported boundary
@@ -404,140 +429,6 @@ impl KvEngine {
             other => RespValue::error(format!("ERR unsupported command 'CLIENT {other}'")),
         }
     }
-
-    // -------------------------------------------------------------------------
-    // Shared TablePort helpers used by command submodules
-    // -------------------------------------------------------------------------
-
-    pub(crate) fn get_item(&self, key: TableKey) -> Result<Option<Item>, RespValue> {
-        let req = GetItemReq {
-            table_id: self.table_id,
-            key,
-            consistent_read: true,
-            projection_expr: None,
-            expr_attr_names: BTreeMap::new(),
-        };
-        self.table
-            .get_item(&req)
-            .map(|r| r.item)
-            .map_err(map_table_err)
-    }
-
-    pub(crate) fn put_item(&self, item: Item) -> Result<(), RespValue> {
-        let req = PutItemReq {
-            table_id: self.table_id,
-            item,
-            condition: None,
-            return_values: ReturnValues::None,
-        };
-        self.table.put_item(&req).map(|_| ()).map_err(map_table_err)
-    }
-
-    pub(crate) fn get_raw_meta(&self, pk: &str) -> Result<Option<KeyMeta>, RespValue> {
-        let Some(item) = self.get_item(schema::table_key(pk, schema::META_SK))? else {
-            return Ok(None);
-        };
-        schema::parse_meta(&item).map(Some)
-    }
-
-    pub(crate) fn get_live_meta(&self, pk: &str) -> Result<Option<KeyMeta>, RespValue> {
-        let now = self.now_ms();
-        Ok(self.get_raw_meta(pk)?.filter(|m| m.is_live(now)))
-    }
-
-    /// Chunked `BatchGetReq` in slices of `MAX_BATCH_GET_ITEMS` (100).
-    pub(crate) fn batch_get_chunked(&self, keys: &[TableKey]) -> Result<Vec<Item>, RespValue> {
-        let mut all = Vec::with_capacity(keys.len());
-        for chunk in keys.chunks(MAX_BATCH_GET_ITEMS) {
-            let req = BatchGetReq {
-                tables: vec![BatchGetTableKeys {
-                    table_id: self.table_id,
-                    keys: chunk.to_vec(),
-                    consistent_read: true,
-                    projection_expr: None,
-                    expr_attr_names: BTreeMap::new(),
-                }],
-            };
-            let resp = self.table.batch_get(&req).map_err(map_table_err)?;
-            for t in resp.tables {
-                all.extend(t.items);
-            }
-        }
-        Ok(all)
-    }
-
-    /// Chunked `BatchWriteReq` in slices of `MAX_BATCH_WRITE_ITEMS` (25).
-    pub(crate) fn batch_write_chunked(&self, ops: Vec<BatchWriteOp>) -> Result<(), RespValue> {
-        for chunk in ops.chunks(MAX_BATCH_WRITE_ITEMS) {
-            let req = BatchWriteReq {
-                tables: vec![BatchWriteTableOps {
-                    table_id: self.table_id,
-                    ops: chunk.to_vec(),
-                }],
-            };
-            self.table.batch_write(&req).map_err(map_table_err)?;
-        }
-        Ok(())
-    }
-
-    /// Execute an atomic `TransactWriteReq`.
-    pub(crate) fn transact_write(
-        &self,
-        actions: Vec<TransactWriteAction>,
-    ) -> Result<(), RespValue> {
-        if actions.is_empty() {
-            return Ok(());
-        }
-        let req = TransactWriteReq {
-            client_request_token: None,
-            items: actions,
-        };
-        self.table
-            .transact_write(&req)
-            .map(|_| ())
-            .map_err(map_table_err)
-    }
-
-    /// Execute a bounded `QueryReq` on partition key `pk` with optional `sk` prefix or range.
-    pub(crate) fn query_pk(
-        &self,
-        pk: &str,
-        sk_filter: QuerySkFilter<'_>,
-        limit: usize,
-        exclusive_start_key: Option<TableKey>,
-    ) -> Result<QueryResp, RespValue> {
-        let mut expr_attr_values = BTreeMap::new();
-        expr_attr_values.insert(":pk".to_owned(), AttributeValue::S(pk.to_owned()));
-        let expression = match sk_filter {
-            QuerySkFilter::All => "pk = :pk".to_owned(),
-            QuerySkFilter::BeginsWith(prefix) => {
-                expr_attr_values.insert(":pfx".to_owned(), AttributeValue::S(prefix.to_owned()));
-                "pk = :pk AND begins_with(sk, :pfx)".to_owned()
-            }
-            QuerySkFilter::Between(lo, hi) => {
-                expr_attr_values.insert(":lo".to_owned(), AttributeValue::S(lo.to_owned()));
-                expr_attr_values.insert(":hi".to_owned(), AttributeValue::S(hi.to_owned()));
-                "pk = :pk AND sk BETWEEN :lo AND :hi".to_owned()
-            }
-        };
-        let req = QueryReq {
-            table_id: self.table_id,
-            index_name: None,
-            key_condition: KeyCondition {
-                expression,
-                expr_attr_names: BTreeMap::new(),
-                expr_attr_values,
-            },
-            filter: None,
-            projection_expr: None,
-            expr_attr_names: BTreeMap::new(),
-            consistent_read: true,
-            scan_index_forward: true,
-            limit,
-            exclusive_start_key,
-        };
-        self.table.query(&req).map_err(map_table_err)
-    }
 }
 
 /// Sort-key filter variants for bounded `QueryReq`.
@@ -559,8 +450,4 @@ fn validate_client_name(name: &str) -> Result<(), RespValue> {
         ));
     }
     Ok(())
-}
-
-fn map_table_err(err: model::Error) -> RespValue {
-    RespValue::error(format!("ERR backend storage error: {err}"))
 }
