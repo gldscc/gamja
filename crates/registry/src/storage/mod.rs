@@ -19,7 +19,11 @@ pub(crate) use manifests::{
     list_tags, load_manifest, load_tag, put_manifest_bundle,
 };
 pub(crate) use quota_stripes::{load_counters, release_spool_bytes, reserve_spool_bytes};
-pub(crate) use repos::{create_repo_strict, list_repos, mark_repo, repo_exists};
+pub use repos::{ImageTagMutability, RepoRecord};
+pub(crate) use repos::{
+    RepoError, create_repo, create_repo_strict, delete_repo, list_repo_records, list_repos,
+    load_repo, mark_repo, repo_exists,
+};
 pub(crate) use uploads::{
     AppendPartCommit, cleanup_part_tx, clear_gc_marker, commit_append_part, create_upload_tx,
     delete_intent, list_uploads_prefix, load_upload_kv, put_intent, put_upload_kv_rev,

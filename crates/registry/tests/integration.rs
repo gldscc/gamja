@@ -11,6 +11,8 @@ mod bounded_threads;
 mod cloning;
 #[path = "integration/commits.rs"]
 mod commits;
+#[path = "integration/ecr.rs"]
+mod ecr;
 #[path = "integration/fastcdc_range_projection.rs"]
 mod fastcdc_range_projection;
 #[path = "integration/finish_reads.rs"]

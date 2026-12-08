@@ -433,6 +433,7 @@ mod tests {
             subject: None,
             artifact_type: None,
             annotations: BTreeMap::new(),
+            pushed_at_secs: 0,
         };
         let bytes = serde_json::to_vec(&record).unwrap();
         let rev = ChunkId::from_bytes(&bytes);

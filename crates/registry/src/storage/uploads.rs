@@ -1,7 +1,7 @@
 use super::{
     encoded, extract_val, map_table_err,
     quota_stripes::{transact_with_upload_slot_dec, transact_with_upload_slot_inc},
-    repos::repo_marker_item,
+    repos::repo_marker_item_preserving,
     rev_cond,
 };
 use crate::{
@@ -209,7 +209,7 @@ pub(crate) fn create_upload_tx(
         },
         TransactWriteAction::Put {
             table_id: repos_id,
-            item: repo_marker_item(&value.repo),
+            item: repo_marker_item_preserving(state, &value.repo)?,
             condition: None,
         },
         TransactWriteAction::Put {
@@ -239,7 +239,7 @@ pub(crate) fn terminal_upload_tx(
         },
         TransactWriteAction::Put {
             table_id: repos_id,
-            item: repo_marker_item(&value.repo),
+            item: repo_marker_item_preserving(state, &value.repo)?,
             condition: None,
         },
     ];

@@ -61,7 +61,7 @@ fn extract_media_type(headers: &http::HeaderMap) -> Result<Option<String>> {
     Ok(Some(head.to_owned()))
 }
 
-fn commit_manifest(
+pub(crate) fn commit_manifest(
     state: &State,
     repo: &str,
     reference: String,
@@ -153,6 +153,11 @@ fn build_record(
         .as_ref()
         .map(|(old, _)| old.incarnation.clone())
         .unwrap_or(wire::id()?);
+    let pushed_at_secs = old
+        .as_ref()
+        .map(|(old, _)| old.pushed_at_secs)
+        .filter(|&ts| ts > 0)
+        .unwrap_or_else(storage::now);
     let artifact_type = document.artifact_type();
     Ok(Record {
         digest: digest.to_owned(),
@@ -163,6 +168,7 @@ fn build_record(
         subject: document.subject.map(|subject| subject.digest),
         artifact_type,
         annotations: document.annotations,
+        pushed_at_secs,
     })
 }
 

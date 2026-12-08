@@ -35,6 +35,7 @@ pub struct Config {
     pub max_spool_bytes: u64,
     pub upload_ttl: Duration,
     pub memory_reserve: Option<Arc<MemoryReserve>>,
+    pub ecr_hook: Option<Arc<dyn crate::ecr::EcrHook>>,
 }
 impl Config {
     /// Construct a stateless OCI registry configuration (zero local-disk spooling or locks).
@@ -56,6 +57,7 @@ impl Config {
             max_spool_bytes: 64 * 1024 * 1024 * 1024,
             upload_ttl: Duration::from_secs(86400),
             memory_reserve: None,
+            ecr_hook: None,
         }
     }
 

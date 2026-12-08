@@ -1,6 +1,6 @@
 use super::{
     encoded, extract_val, gc::gc_key, manifest_sk, map_table_err, referrer_prefix, referrer_sk,
-    repos::repo_marker_item, rev_cond, tag_sk,
+    repos::repo_marker_item_preserving, rev_cond, tag_sk,
 };
 use crate::{
     manifest::{Record, Tag},
@@ -343,7 +343,7 @@ pub(crate) fn put_manifest_bundle(
         },
         TransactWriteAction::Put {
             table_id: repos_id,
-            item: repo_marker_item(repo),
+            item: repo_marker_item_preserving(state, repo)?,
             condition: None,
         },
         TransactWriteAction::Delete {
