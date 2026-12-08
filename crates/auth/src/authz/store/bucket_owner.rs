@@ -57,7 +57,7 @@ impl AuthzStore {
             || {
                 let existing =
                     self.load_json_with_raw::<BucketOwnerRecord>(&self.resources, &key)?;
-                let (generation, attempt_id, condition) = match existing {
+                let (generation, attempt_id, creation_token, condition) = match existing {
                     Some((rec, raw)) => {
                         if let Some(live_id) = live_bucket_id
                             && rec.state == BucketOwnerState::Active
@@ -72,13 +72,28 @@ impl AuthzStore {
                                 "bucket creation is already in progress".into(),
                             ));
                         }
-                        let next_gen = rec.generation.saturating_add(1).max(1);
                         let next_attempt = rec.attempt_id.unwrap_or(0).saturating_add(1).max(1);
-                        (next_gen, next_attempt, condition_for(Some(&raw)))
+                        if rec.state == BucketOwnerState::Creating
+                            && rec.owner_namespace == owner_namespace
+                            && let Some(existing_token) = rec.creation_token
+                        {
+                            // Same-owner retry after failed/abandoned create: preserve the
+                            // original generation and creation_token so the catalog's pending
+                            // `creating` record can be resumed without token mismatch.
+                            (
+                                rec.generation,
+                                next_attempt,
+                                existing_token,
+                                condition_for(Some(&raw)),
+                            )
+                        } else {
+                            let next_gen = rec.generation.saturating_add(1).max(1);
+                            let token = format!("{bucket}:{next_gen}:{next_attempt}");
+                            (next_gen, next_attempt, token, condition_for(Some(&raw)))
+                        }
                     }
-                    None => (1, 1, RecordCondition::Missing),
+                    None => (1, 1, format!("{bucket}:1:1"), RecordCondition::Missing),
                 };
-                let creation_token = format!("{bucket}:{generation}:{attempt_id}");
                 let record = BucketOwnerRecord {
                     bucket: bucket.to_owned(),
                     owner_namespace: owner_namespace.to_owned(),
@@ -210,6 +225,47 @@ impl AuthzStore {
                         encoded,
                     )],
                     output: Some(rec),
+                })
+            },
+        )
+    }
+
+    /// Release the in-flight lease on a `Creating` reservation while preserving its
+    /// `(generation, creation_token, owner_namespace)` when catalog creation fails after the
+    /// catalog may have durably persisted a pending `creating` record.
+    pub fn release_bucket_owner_create_lease(
+        &self,
+        bucket: &str,
+        generation: u64,
+        creation_token: &str,
+    ) -> Result<()> {
+        validate_bucket_name(bucket)?;
+        let key = bucket_owner_s3_key(bucket);
+        cas_mutate(
+            &self.resources,
+            DEFAULT_CAS_RETRIES,
+            "authz bucket owner release-lease CAS contention",
+            || {
+                let Some((mut rec, raw)) =
+                    self.load_json_with_raw::<BucketOwnerRecord>(&self.resources, &key)?
+                else {
+                    return Ok(CasStep::Done(()));
+                };
+                if rec.generation != generation
+                    || rec.state != BucketOwnerState::Creating
+                    || rec.creation_token.as_deref() != Some(creation_token)
+                {
+                    return Ok(CasStep::Done(()));
+                }
+                rec.lease_expires_at_ms = Some(0);
+                let encoded = encode_json(&rec)?;
+                Ok(CasStep::Apply {
+                    changes: vec![AuthRecordMutation::put(
+                        key.clone(),
+                        RecordCondition::Revision(ChunkId::from_bytes(&raw)),
+                        encoded,
+                    )],
+                    output: (),
                 })
             },
         )

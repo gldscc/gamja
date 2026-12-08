@@ -109,7 +109,14 @@ fn create_with_ownership(
     }) {
         Ok(created) => created,
         Err(err) => {
-            let _ = store.abort_bucket_owner_create(name, reserved.generation, token);
+            if matches!(err.kind(), model::ErrorKind::InvalidArgument) {
+                let _ = store.abort_bucket_owner_create(name, reserved.generation, token);
+            } else {
+                // Catalog may have durably persisted a pending `creating` record with `token`.
+                // Release the lease so an immediate retry can resume with the same `token`
+                // instead of discarding it and wedging the catalog.
+                let _ = store.release_bucket_owner_create_lease(name, reserved.generation, token);
+            }
             return Err(crate::object::storage_error(err));
         }
     };
@@ -207,8 +214,10 @@ mod tests {
     #[derive(Default)]
     struct TestDirectory {
         buckets: Mutex<Vec<Container>>,
+        pending_creating: Mutex<std::collections::HashMap<String, Option<String>>>,
         next_id: AtomicU64,
         fail_create: AtomicBool,
+        fail_create_after_pending_write: AtomicBool,
         fail_delete_conflict: AtomicBool,
         fail_delete_io: AtomicBool,
         /// When non-zero, fail `containers()` calls after decrementing to 0.
@@ -238,6 +247,17 @@ mod tests {
             if self.fail_create.load(Ordering::SeqCst) {
                 return Err(Error::backend_message("simulated catalog create failure"));
             }
+            if self.fail_create_after_pending_write.load(Ordering::SeqCst) {
+                // Simulate real catalog: persist `phase = "creating"` with `creation_token`
+                // before `initialize()` fails.
+                self.pending_creating
+                    .lock()
+                    .entry(request.name)
+                    .or_insert(request.creation_token);
+                return Err(Error::backend_message(
+                    "simulated catalog initialize failure after writing creating",
+                ));
+            }
             let mut guard = self.buckets.lock();
             if guard
                 .iter()
@@ -245,6 +265,15 @@ mod tests {
             {
                 return Err(Error::Conflict("bucket already exists".into()));
             }
+            let mut pending = self.pending_creating.lock();
+            if let Some(existing_token) = pending.get(&request.name)
+                && *existing_token != request.creation_token
+            {
+                return Err(Error::Conflict(
+                    "pending creation has different token".into(),
+                ));
+            }
+            pending.remove(&request.name);
             let seq = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
             let container = Container {
                 kind: request.kind,
@@ -496,5 +525,78 @@ mod tests {
             .finalize_delete_bucket_owner("delta", &id1, gen_b, attempt_b)
             .unwrap();
         assert_eq!(store.get_bucket_owner("delta").unwrap().unwrap(), owner2);
+    }
+
+    #[test]
+    fn interrupted_catalog_init_preserves_original_token_for_immediate_and_post_lease_retry() {
+        let dir = TestDirectory::default();
+        let store = authz_store();
+
+        // 1. Catalog writes pending `creating` record with token t1, then fails `initialize()`.
+        dir.fail_create_after_pending_write
+            .store(true, Ordering::SeqCst);
+        assert!(create_with_ownership(&dir, Some(&store), "initfail", Some("team-a")).is_err());
+
+        // Owner reservation MUST retain the original token with its lease released (not deleted).
+        let preserved = store
+            .get_bucket_owner_record("initfail")
+            .unwrap()
+            .expect("Creating reservation must be preserved after catalog initialize failure");
+        assert_eq!(preserved.state, BucketOwnerState::Creating);
+        let original_token = preserved.creation_token.clone().unwrap();
+
+        // Immediate retry by team-a reuses the exact original token, resumes the pending catalog
+        // record, and activates ownership cleanly.
+        dir.fail_create_after_pending_write
+            .store(false, Ordering::SeqCst);
+        create_with_ownership(&dir, Some(&store), "initfail", Some("team-a")).unwrap();
+        let active = store.get_bucket_owner("initfail").unwrap().unwrap();
+        assert_eq!(active.owner_namespace, "team-a");
+        assert_eq!(
+            active.creation_token.as_deref(),
+            Some(original_token.as_str())
+        );
+
+        // 2. Simulated hard crash after catalog wrote `creating` (lease expires naturally):
+        //    same-owner retry after lease expiry still reuses the original token and succeeds.
+        let r1 = store
+            .reserve_bucket_owner_at("initcrash", "team-a", None, 1_000, 30_000)
+            .unwrap();
+        let t1 = r1.creation_token.clone().unwrap();
+        dir.pending_creating
+            .lock()
+            .insert("initcrash".into(), Some(t1.clone()));
+        let r2 = store
+            .reserve_bucket_owner_at("initcrash", "team-a", None, 35_000, 30_000)
+            .unwrap();
+        assert_eq!(r2.generation, r1.generation);
+        assert_eq!(r2.creation_token.as_deref(), Some(t1.as_str()));
+        let created = dir
+            .create(Create {
+                kind: Kind::Bucket,
+                name: "initcrash".into(),
+                read_only: false,
+                uid: None,
+                gid: None,
+                mode: None,
+                creation_token: r2.creation_token.clone(),
+            })
+            .unwrap();
+        store
+            .activate_bucket_owner(
+                "initcrash",
+                r2.generation,
+                &bucket_instance_id(&created),
+                &t1,
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .get_bucket_owner("initcrash")
+                .unwrap()
+                .unwrap()
+                .owner_namespace,
+            "team-a"
+        );
     }
 }
