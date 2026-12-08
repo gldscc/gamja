@@ -1229,3 +1229,473 @@ async fn finding8_pins_function_snapshot_across_alias_and_role_change_during_rec
         "settlement must use the same pinned role"
     );
 }
+
+#[derive(Clone)]
+struct Round2EsmStore {
+    inner: PlatformFunctionMetadataStore,
+    empty_list_seen: Arc<Notify>,
+    stall_release_uuid: Arc<Mutex<Option<String>>>,
+    release_attempts: Arc<AtomicUsize>,
+    fail_result_writes: Arc<AtomicBool>,
+    failed_result_writes: Arc<AtomicUsize>,
+    succeeded_result_writes: Arc<Mutex<Vec<String>>>,
+}
+
+impl Round2EsmStore {
+    fn new(inner: PlatformFunctionMetadataStore) -> Self {
+        Self {
+            inner,
+            empty_list_seen: Arc::new(Notify::new()),
+            stall_release_uuid: Arc::new(Mutex::new(None)),
+            release_attempts: Arc::new(AtomicUsize::new(0)),
+            fail_result_writes: Arc::new(AtomicBool::new(false)),
+            failed_result_writes: Arc::new(AtomicUsize::new(0)),
+            succeeded_result_writes: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+}
+
+#[async_trait]
+impl EventSourceMappingStore for Round2EsmStore {
+    async fn create_event_source_mapping(
+        &self,
+        record: EventSourceMappingRecord,
+    ) -> FunctionResult<EventSourceMappingRecord> {
+        self.inner.create_event_source_mapping(record).await
+    }
+    async fn get_event_source_mapping(
+        &self,
+        namespace: &str,
+        uuid: &str,
+    ) -> FunctionResult<Option<EventSourceMappingRecord>> {
+        self.inner.get_event_source_mapping(namespace, uuid).await
+    }
+    async fn update_event_source_mapping(
+        &self,
+        record: EventSourceMappingRecord,
+        expected_revision_id: &str,
+    ) -> FunctionResult<EventSourceMappingRecord> {
+        self.inner
+            .update_event_source_mapping(record, expected_revision_id)
+            .await
+    }
+    async fn delete_event_source_mapping(
+        &self,
+        namespace: &str,
+        uuid: &str,
+    ) -> FunctionResult<EventSourceMappingRecord> {
+        self.inner
+            .delete_event_source_mapping(namespace, uuid)
+            .await
+    }
+    async fn list_event_source_mappings(
+        &self,
+        query: EsmListQuery<'_>,
+    ) -> FunctionResult<Page<EventSourceMappingRecord>> {
+        self.inner.list_event_source_mappings(query).await
+    }
+    async fn list_enabled_event_source_mappings(
+        &self,
+        marker: Option<&str>,
+        max_items: usize,
+    ) -> FunctionResult<Page<LeasedEventSourceMapping>> {
+        let page = self
+            .inner
+            .list_enabled_event_source_mappings(marker, max_items)
+            .await?;
+        if page.items.is_empty() {
+            self.empty_list_seen.notify_waiters();
+        }
+        Ok(page)
+    }
+    async fn acquire_or_renew_esm_lease(
+        &self,
+        req: EsmLeaseRequest<'_>,
+    ) -> FunctionResult<Option<EventSourceMappingRecord>> {
+        self.inner.acquire_or_renew_esm_lease(req).await
+    }
+    async fn release_esm_lease(
+        &self,
+        namespace: &str,
+        uuid: &str,
+        owner: &str,
+    ) -> FunctionResult<()> {
+        self.release_attempts.fetch_add(1, Ordering::SeqCst);
+        if self.stall_release_uuid.lock().as_deref() == Some(uuid) {
+            std::future::pending::<()>().await;
+        }
+        self.inner.release_esm_lease(namespace, uuid, owner).await
+    }
+    async fn update_esm_processing_result(
+        &self,
+        namespace: &str,
+        uuid: &str,
+        result: &str,
+        now_ms: u64,
+    ) -> FunctionResult<()> {
+        if self.fail_result_writes.load(Ordering::SeqCst) {
+            self.failed_result_writes.fetch_add(1, Ordering::SeqCst);
+            return Err(FunctionError::Service("injected result write error".into()));
+        }
+        self.succeeded_result_writes.lock().push(result.to_owned());
+        self.inner
+            .update_esm_processing_result(namespace, uuid, result, now_ms)
+            .await
+    }
+}
+
+#[tokio::test]
+async fn round2_finding1_disable_observed_and_reenable_fences_in_flight_work() {
+    let mem = Arc::new(MemTable::new());
+    let base = PlatformFunctionMetadataStore::new(PlatformTableClient::from_unified(mem)).unwrap();
+    base.create_function(sample_fn_record("f-drain", ROLE_V1, 3))
+        .await
+        .unwrap();
+    let esm = base
+        .create_event_source_mapping(sample_esm(
+            "91111111-1111-4111-8111-111111111111",
+            "f-drain",
+        ))
+        .await
+        .unwrap();
+    let store = Arc::new(Round2EsmStore::new(base.clone()));
+
+    let cfg = |owner: &str| EsmSupervisorConfig {
+        owner_id: owner.into(),
+        reconcile_interval: Duration::from_millis(25),
+        lease_ttl: Duration::from_millis(240),
+        node_max_concurrency: 1,
+        initial_backoff: Duration::from_millis(20),
+        max_backoff: Duration::from_millis(100),
+    };
+
+    // Part A: Disable observed by supervisor -> re-enabled before expiry -> old invocation held
+    // past the original lease deadline. Owner-a must keep renewing the draining lease so owner-b
+    // cannot overlap the active invocation.
+    let started_a = Arc::new(Notify::new());
+    let release_a = Arc::new(Notify::new());
+    let block_a = Arc::new(AtomicBool::new(true));
+    let polls_a = Arc::new(AtomicUsize::new(0));
+    let polls_b = Arc::new(AtomicUsize::new(0));
+    let running = Arc::new(AtomicUsize::new(0));
+
+    let poller_a: Arc<dyn EventSourcePoller> = Arc::new(GatePoller {
+        owner: "owner-a".into(),
+        active_owners: Arc::new(Mutex::new(Vec::new())),
+        started: Arc::clone(&started_a),
+        release: Arc::clone(&release_a),
+        block: Arc::clone(&block_a),
+        polls: Arc::clone(&polls_a),
+        running_children: Arc::clone(&running),
+    });
+    let poller_b: Arc<dyn EventSourcePoller> = Arc::new(GatePoller {
+        owner: "owner-b".into(),
+        active_owners: Arc::new(Mutex::new(Vec::new())),
+        started: Arc::new(Notify::new()),
+        release: Arc::new(Notify::new()),
+        block: Arc::new(AtomicBool::new(false)),
+        polls: Arc::clone(&polls_b),
+        running_children: Arc::clone(&running),
+    });
+
+    let sup_a = EsmSupervisor::spawn(Arc::clone(&store), vec![poller_a], cfg("owner-a"));
+    tokio::time::timeout(Duration::from_secs(2), started_a.notified())
+        .await
+        .expect("owner-a must start batch");
+
+    let mut disabled = esm.clone();
+    disabled.state = EventSourceMappingState::Disabled;
+    disabled.revision_id = "rev-dis-1".into();
+    base.update_event_source_mapping(disabled.clone(), &esm.revision_id)
+        .await
+        .unwrap();
+
+    // Wait deterministically until owner-a's reconcile observes the disabled mapping.
+    tokio::time::timeout(Duration::from_secs(2), store.empty_list_seen.notified())
+        .await
+        .expect("owner-a must observe disabled mapping");
+    tokio::time::sleep(Duration::from_millis(35)).await;
+
+    let mut reenabled = disabled.clone();
+    reenabled.state = EventSourceMappingState::Enabled;
+    reenabled.revision_id = "rev-en-1".into();
+    base.update_event_source_mapping(reenabled.clone(), &disabled.revision_id)
+        .await
+        .unwrap();
+
+    let sup_b = EsmSupervisor::spawn(Arc::clone(&store), vec![poller_b], cfg("owner-b"));
+    // Hold owner-a's invocation well past the original 240ms lease deadline.
+    tokio::time::sleep(Duration::from_millis(360)).await;
+    assert_eq!(
+        polls_b.load(Ordering::SeqCst),
+        0,
+        "owner-b must not start while owner-a's draining invocation is still active"
+    );
+    assert_eq!(
+        running.load(Ordering::SeqCst),
+        1,
+        "owner-a's draining invocation must remain active under its renewed lease"
+    );
+
+    block_a.store(false, Ordering::SeqCst);
+    release_a.notify_waiters();
+    sup_a.shutdown(Duration::from_secs(1)).await;
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while polls_b.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("owner-b must take over after owner-a finishes draining");
+    sup_b.shutdown(Duration::from_secs(1)).await;
+
+    // Part B: Disable observed and kept disabled past the lease deadline so renewal is impossible.
+    // Owner-a must abort its draining invocation strictly before lease expiry.
+    let started_a2 = Arc::new(Notify::new());
+    let running2 = Arc::new(AtomicUsize::new(0));
+    let poller_a2: Arc<dyn EventSourcePoller> = Arc::new(GatePoller {
+        owner: "owner-a2".into(),
+        active_owners: Arc::new(Mutex::new(Vec::new())),
+        started: Arc::clone(&started_a2),
+        release: Arc::new(Notify::new()),
+        block: Arc::new(AtomicBool::new(true)),
+        polls: Arc::new(AtomicUsize::new(0)),
+        running_children: Arc::clone(&running2),
+    });
+    let sup_a2 = EsmSupervisor::spawn(Arc::clone(&store), vec![poller_a2], cfg("owner-a2"));
+    tokio::time::timeout(Duration::from_secs(2), started_a2.notified())
+        .await
+        .expect("owner-a2 must start batch");
+    assert_eq!(running2.load(Ordering::SeqCst), 1);
+
+    let mut disabled2 = reenabled.clone();
+    disabled2.state = EventSourceMappingState::Disabled;
+    disabled2.revision_id = "rev-dis-2".into();
+    base.update_event_source_mapping(disabled2, &reenabled.revision_id)
+        .await
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(2), store.empty_list_seen.notified())
+        .await
+        .expect("owner-a2 must observe second disable");
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while running2.load(Ordering::SeqCst) != 0 {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("draining invocation must be aborted before lease expiry when renewal is impossible");
+
+    sup_a2.shutdown(Duration::from_secs(1)).await;
+}
+
+struct PerUuidShutdownPoller {
+    fast_uuid: String,
+    fast_started: Arc<Notify>,
+    stuck_started: Arc<Notify>,
+    stuck_running: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl EventSourcePoller for PerUuidShutdownPoller {
+    fn supports(&self, _: &str) -> bool {
+        true
+    }
+    async fn poll_once(
+        &self,
+        mapping: &EventSourceMappingRecord,
+        _cancel: &CancellationToken,
+    ) -> PollOutcome {
+        if mapping.uuid == self.fast_uuid {
+            self.fast_started.notify_waiters();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            PollOutcome::Idle
+        } else {
+            self.stuck_running.fetch_add(1, Ordering::SeqCst);
+            let _guard = ChildGuard(Arc::clone(&self.stuck_running));
+            self.stuck_started.notify_waiters();
+            std::future::pending::<()>().await;
+            PollOutcome::Idle
+        }
+    }
+}
+
+#[tokio::test]
+async fn round2_finding2_stalled_lease_release_respects_shutdown_deadline() {
+    let mem = Arc::new(MemTable::new());
+    let base = PlatformFunctionMetadataStore::new(PlatformTableClient::from_unified(mem)).unwrap();
+    base.create_function(sample_fn_record("f-shut-fast", ROLE_V1, 3))
+        .await
+        .unwrap();
+    base.create_function(sample_fn_record("f-shut-stuck", ROLE_V1, 3))
+        .await
+        .unwrap();
+    let fast_uuid = "11111111-1111-4111-8111-111111111111";
+    let stuck_uuid = "99999999-9999-4999-8999-999999999999";
+    base.create_event_source_mapping(sample_esm(fast_uuid, "f-shut-fast"))
+        .await
+        .unwrap();
+    base.create_event_source_mapping(sample_esm(stuck_uuid, "f-shut-stuck"))
+        .await
+        .unwrap();
+
+    let store = Arc::new(Round2EsmStore::new(base));
+    *store.stall_release_uuid.lock() = Some(fast_uuid.to_owned());
+
+    let fast_started = Arc::new(Notify::new());
+    let stuck_started = Arc::new(Notify::new());
+    let stuck_running = Arc::new(AtomicUsize::new(0));
+    let poller: Arc<dyn EventSourcePoller> = Arc::new(PerUuidShutdownPoller {
+        fast_uuid: fast_uuid.to_owned(),
+        fast_started: Arc::clone(&fast_started),
+        stuck_started: Arc::clone(&stuck_started),
+        stuck_running: Arc::clone(&stuck_running),
+    });
+
+    let sup = EsmSupervisor::spawn(
+        Arc::clone(&store),
+        vec![poller],
+        EsmSupervisorConfig {
+            owner_id: "shut-owner".into(),
+            reconcile_interval: Duration::from_millis(25),
+            lease_ttl: Duration::from_secs(5),
+            node_max_concurrency: 1,
+            initial_backoff: Duration::from_millis(20),
+            max_backoff: Duration::from_millis(100),
+        },
+    );
+
+    tokio::time::timeout(Duration::from_secs(2), fast_started.notified())
+        .await
+        .expect("fast worker must start");
+    tokio::time::timeout(Duration::from_secs(2), stuck_started.notified())
+        .await
+        .expect("stuck worker must start");
+    assert_eq!(stuck_running.load(Ordering::SeqCst), 1);
+
+    let start = Instant::now();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        sup.shutdown(Duration::from_millis(120)),
+    )
+    .await
+    .expect("shutdown must not hang on stalled lease release");
+
+    assert!(
+        start.elapsed() < Duration::from_millis(700),
+        "shutdown should finish near deadline; elapsed={:?}",
+        start.elapsed()
+    );
+    assert!(
+        store.release_attempts.load(Ordering::SeqCst) >= 1,
+        "shutdown must have attempted the stalled lease release"
+    );
+    assert_eq!(
+        stuck_running.load(Ordering::SeqCst),
+        0,
+        "stalled lease release must not prevent cancelling and joining other workers"
+    );
+}
+
+struct RecoveryStatusPoller {
+    step: AtomicUsize,
+    fail_result_writes: Arc<AtomicBool>,
+    failed_result_writes: Arc<AtomicUsize>,
+    recovered: Arc<Notify>,
+}
+
+#[async_trait]
+impl EventSourcePoller for RecoveryStatusPoller {
+    fn supports(&self, _: &str) -> bool {
+        true
+    }
+    async fn poll_once(
+        &self,
+        _mapping: &EventSourceMappingRecord,
+        _cancel: &CancellationToken,
+    ) -> PollOutcome {
+        match self.step.fetch_add(1, Ordering::SeqCst) {
+            0 => PollOutcome::Error {
+                processing_result: "PROBLEM: transient failure".into(),
+            },
+            1 => {
+                assert!(
+                    self.failed_result_writes.load(Ordering::SeqCst) >= 1,
+                    "error status write must have failed before recovery poll"
+                );
+                self.fail_result_writes.store(false, Ordering::SeqCst);
+                PollOutcome::Processed {
+                    processing_result: "OK".into(),
+                }
+            }
+            _ => {
+                self.recovered.notify_waiters();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                PollOutcome::Idle
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn round2_finding3_recovery_discards_superseded_pending_error_status() {
+    let mem = Arc::new(MemTable::new());
+    let base = PlatformFunctionMetadataStore::new(PlatformTableClient::from_unified(mem)).unwrap();
+    base.create_function(sample_fn_record("f-rec", ROLE_V1, 3))
+        .await
+        .unwrap();
+    let esm = base
+        .create_event_source_mapping(sample_esm("93333333-3333-4333-8333-333333333333", "f-rec"))
+        .await
+        .unwrap();
+    base.update_esm_processing_result(NS, &esm.uuid, "OK", model::time::now_ms())
+        .await
+        .unwrap();
+
+    let store = Arc::new(Round2EsmStore::new(base.clone()));
+    store.fail_result_writes.store(true, Ordering::SeqCst);
+
+    let recovered = Arc::new(Notify::new());
+    let poller: Arc<dyn EventSourcePoller> = Arc::new(RecoveryStatusPoller {
+        step: AtomicUsize::new(0),
+        fail_result_writes: Arc::clone(&store.fail_result_writes),
+        failed_result_writes: Arc::clone(&store.failed_result_writes),
+        recovered: Arc::clone(&recovered),
+    });
+
+    let sup = EsmSupervisor::spawn(
+        Arc::clone(&store),
+        vec![poller],
+        EsmSupervisorConfig {
+            owner_id: "rec-owner".into(),
+            reconcile_interval: Duration::from_millis(25),
+            lease_ttl: Duration::from_secs(5),
+            node_max_concurrency: 1,
+            initial_backoff: Duration::from_millis(30),
+            max_backoff: Duration::from_millis(120),
+        },
+    );
+
+    tokio::time::timeout(Duration::from_secs(2), recovered.notified())
+        .await
+        .expect("worker must recover after transient error");
+    // Wait several retry intervals to verify stale error status is never flushed.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    assert!(store.failed_result_writes.load(Ordering::SeqCst) >= 1);
+    assert!(
+        store.succeeded_result_writes.lock().is_empty(),
+        "stale error status must be discarded once recovery matches durable OK, got {:?}",
+        *store.succeeded_result_writes.lock()
+    );
+    let persisted = base
+        .get_event_source_mapping(NS, &esm.uuid)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(persisted.last_processing_result, "OK");
+
+    sup.shutdown(Duration::from_secs(1)).await;
+}

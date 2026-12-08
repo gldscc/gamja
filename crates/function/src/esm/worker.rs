@@ -48,15 +48,18 @@ pub(super) async fn run_esm_worker<S: EventSourceMappingStore>(
     let result_retry_delay = supervisor_cfg
         .initial_backoff
         .min(Duration::from_millis(200));
+    let lease_ttl_ms = supervisor_cfg.lease_ttl.as_millis().max(100) as u64;
+    let mut config_open = true;
 
     while !cancel.is_cancelled() && !force_abort.is_cancelled() {
         let current = config_rx.borrow_and_update().clone();
+        let fence_at_ms = lease_fence_deadline_ms(current.lease_expires_at_ms, lease_ttl_ms);
         let now = now_ms();
-        if now >= current.lease_expires_at_ms {
+        if now >= fence_at_ms {
             poll_cancel.cancel();
             break;
         }
-        let lease_remaining = Duration::from_millis(current.lease_expires_at_ms - now);
+        let lease_remaining = Duration::from_millis(fence_at_ms - now);
         let max_conc = if state.consecutive_failures > 0 {
             1
         } else {
@@ -82,7 +85,11 @@ pub(super) async fn run_esm_worker<S: EventSourceMappingStore>(
                 return;
             }
             () = cancel.cancelled() => break,
-            Ok(()) = config_rx.changed() => {}
+            res = config_rx.changed(), if config_open => {
+                if res.is_err() {
+                    config_open = false;
+                }
+            }
             Some(res) = in_flight.join_next(), if !in_flight.is_empty() => {
                 if let Ok(outcome) = res {
                     handle_outcome(&store, &current.record, outcome, &supervisor_cfg, &mut state).await;
@@ -100,7 +107,8 @@ pub(super) async fn run_esm_worker<S: EventSourceMappingStore>(
                 flush_pending_result(&store, &current.record, &mut state).await;
             }
             () = tokio::time::sleep(lease_remaining) => {
-                if now_ms() >= config_rx.borrow().lease_expires_at_ms {
+                let latest_expires = config_rx.borrow_and_update().lease_expires_at_ms;
+                if now_ms() >= lease_fence_deadline_ms(latest_expires, lease_ttl_ms) {
                     poll_cancel.cancel();
                     break;
                 }
@@ -108,13 +116,37 @@ pub(super) async fn run_esm_worker<S: EventSourceMappingStore>(
         }
     }
 
-    // Drain active batches cleanly, or abort-and-join all children on forced shutdown.
+    // Drain active batches while ownership remains valid, or abort-and-join strictly
+    // before lease expiry / on forced shutdown so no replacement owner can overlap.
     while !in_flight.is_empty() {
+        let lease_expires_at_ms = config_rx.borrow_and_update().lease_expires_at_ms;
+        let fence_at_ms = lease_fence_deadline_ms(lease_expires_at_ms, lease_ttl_ms);
+        let now = now_ms();
+        if now >= fence_at_ms {
+            poll_cancel.cancel();
+            in_flight.shutdown().await;
+            return;
+        }
+        let fence_remaining = Duration::from_millis(fence_at_ms - now);
         tokio::select! {
             biased;
             () = force_abort.cancelled() => {
+                poll_cancel.cancel();
                 in_flight.shutdown().await;
                 return;
+            }
+            res = config_rx.changed(), if config_open => {
+                if res.is_err() {
+                    config_open = false;
+                }
+            }
+            () = tokio::time::sleep(fence_remaining) => {
+                let latest_expires = config_rx.borrow_and_update().lease_expires_at_ms;
+                if now_ms() >= lease_fence_deadline_ms(latest_expires, lease_ttl_ms) {
+                    poll_cancel.cancel();
+                    in_flight.shutdown().await;
+                    return;
+                }
             }
             Some(res) = in_flight.join_next() => {
                 if let Ok(outcome) = res {
@@ -128,6 +160,11 @@ pub(super) async fn run_esm_worker<S: EventSourceMappingStore>(
         let record = config_rx.borrow().record.clone();
         flush_pending_result(&store, &record, &mut state).await;
     }
+}
+
+fn lease_fence_deadline_ms(lease_expires_at_ms: u64, lease_ttl_ms: u64) -> u64 {
+    let margin_ms = (lease_ttl_ms / 5).clamp(15, 200).min(lease_ttl_ms / 2);
+    lease_expires_at_ms.saturating_sub(margin_ms)
 }
 
 fn effective_concurrency(mapping: &EventSourceMappingRecord, node_cap: usize) -> usize {
@@ -154,9 +191,7 @@ async fn handle_outcome<S: EventSourceMappingStore>(
         PollOutcome::Processed { processing_result } => {
             state.consecutive_failures = 0;
             state.backoff_until = None;
-            if state.last_recorded_result != processing_result {
-                state.pending_result = Some(processing_result);
-            }
+            set_pending_result(state, processing_result);
         }
         PollOutcome::Error { processing_result } => {
             state.consecutive_failures = state.consecutive_failures.saturating_add(1);
@@ -166,12 +201,18 @@ async fn handle_outcome<S: EventSourceMappingStore>(
                 .saturating_mul(1u32 << shift)
                 .min(cfg.max_backoff);
             state.backoff_until = Some(Instant::now() + delay);
-            if state.last_recorded_result != processing_result {
-                state.pending_result = Some(processing_result);
-            }
+            set_pending_result(state, processing_result);
         }
     }
     flush_pending_result(store, mapping, state).await;
+}
+
+fn set_pending_result(state: &mut WorkerOutcomeState, processing_result: String) {
+    if state.last_recorded_result == processing_result {
+        state.pending_result = None;
+    } else {
+        state.pending_result = Some(processing_result);
+    }
 }
 
 async fn flush_pending_result<S: EventSourceMappingStore>(

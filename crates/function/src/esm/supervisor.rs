@@ -105,6 +105,8 @@ struct ActiveWorker {
 struct DrainingWorker {
     namespace: String,
     uuid: String,
+    config_tx: watch::Sender<WorkerState>,
+    lease_expires_at_ms: u64,
     release_lease: bool,
     handle: AbortOnDrop,
 }
@@ -181,33 +183,35 @@ async fn supervise_loop<S>(
 
     let timeout = shutdown_rx.try_recv().unwrap_or(Duration::ZERO);
     for (key, worker) in state.workers.drain() {
-        worker.cancel.cancel();
-        state.draining.insert(
-            key,
-            DrainingWorker {
-                namespace: worker.namespace,
-                uuid: worker.uuid,
-                release_lease: true,
-                handle: worker.handle,
-            },
-        );
+        start_draining(key, worker, true, &mut state.draining);
     }
 
     let deadline = Instant::now() + timeout;
     let mut remaining_workers: Vec<DrainingWorker> = state.draining.into_values().collect();
+    remaining_workers.sort_by(|a, b| (&a.namespace, &a.uuid).cmp(&(&b.namespace, &b.uuid)));
     let mut forced = false;
     for mut worker in remaining_workers.drain(..) {
-        let rem = deadline.saturating_duration_since(Instant::now());
         if !forced
-            && !rem.is_zero()
-            && tokio::time::timeout(rem, worker.handle.join_mut())
+            && Instant::now() < deadline
+            && tokio::time::timeout_at(deadline, worker.handle.join_mut())
                 .await
                 .is_ok()
         {
-            if worker.release_lease {
-                let _ = store
-                    .release_esm_lease(&worker.namespace, &worker.uuid, &config.owner_id)
-                    .await;
+            if worker.release_lease && Instant::now() < deadline {
+                let release_fut =
+                    store.release_esm_lease(&worker.namespace, &worker.uuid, &config.owner_id);
+                if tokio::time::timeout_at(deadline, release_fut)
+                    .await
+                    .is_err()
+                {
+                    model::log::warn(
+                        COMPONENT,
+                        "timed out releasing ESM lease during shutdown",
+                        &[model::log::Field::str("uuid", &worker.uuid)],
+                    );
+                    forced = true;
+                    state.force_abort.cancel();
+                }
             }
             continue;
         }
@@ -243,6 +247,8 @@ fn start_draining(
         DrainingWorker {
             namespace: worker.namespace,
             uuid: worker.uuid,
+            config_tx: worker.config_tx,
+            lease_expires_at_ms: worker.lease_expires_at_ms,
             release_lease,
             handle: worker.handle,
         },
@@ -380,7 +386,48 @@ async fn reconcile_once<S>(
             continue;
         }
 
-        if draining.contains_key(&key) || !leased.lease.is_available_for(&config.owner_id, now) {
+        if let Some(worker) = draining.get_mut(&key) {
+            if worker.release_lease && now < worker.lease_expires_at_ms {
+                match store
+                    .acquire_or_renew_esm_lease(EsmLeaseRequest {
+                        namespace: &ns,
+                        uuid: &uuid,
+                        owner: &config.owner_id,
+                        now_ms: now,
+                        ttl_ms: lease_ttl_ms,
+                    })
+                    .await
+                {
+                    Ok(Some(fresh)) => {
+                        let expires_at = now.saturating_add(lease_ttl_ms);
+                        worker.lease_expires_at_ms = expires_at;
+                        let _ = worker.config_tx.send(WorkerState {
+                            record: fresh,
+                            lease_expires_at_ms: expires_at,
+                        });
+                    }
+                    Ok(None) => {
+                        worker.release_lease = false;
+                    }
+                    Err(err) => {
+                        model::log::warn(
+                            COMPONENT,
+                            "failed to renew draining ESM lease",
+                            &[
+                                model::log::Field::str("uuid", &uuid),
+                                model::log::Field::str("error", err.detail()),
+                            ],
+                        );
+                        if now_ms() >= worker.lease_expires_at_ms {
+                            worker.release_lease = false;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        if !leased.lease.is_available_for(&config.owner_id, now) {
             continue;
         }
         let acquired = match store
