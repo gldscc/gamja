@@ -681,6 +681,7 @@ fn split_purge_cursor_continuation_spans_both_out_of_range_segments() -> Result<
     drop(snap);
     assert_eq!(bridge_batch.keys.len(), 3);
     assert_eq!(bridge_batch.visited_rows, 3);
+    assert_eq!(bridge_batch.fetched_entries, 3);
     assert_eq!(bridge_batch.keys[0].1, tkey("pk-06", Some(6)));
     assert_eq!(bridge_batch.keys[1].1, tkey("pk-07", Some(7)));
     assert_eq!(bridge_batch.keys[2].1, tkey("pk-16", Some(16)));
@@ -730,11 +731,17 @@ fn split_purge_cursor_continuation_spans_both_out_of_range_segments() -> Result<
     let expected_pks: BTreeSet<String> = (8..16).map(|i| format!("pk-{i:02}")).collect();
     assert_eq!(surviving_pks, expected_pks);
 
-    // Post-purge retry visits zero rows and completes cleanly.
+    // Post-purge retry visits and fetches zero rows across both segments and on a drained
+    // lower-segment-only scan immediately preceding retained rows.
     let retry_batch = collect_split_purge_batch(&snap, tid, &keep_start, Some(&keep_end), None, 3)?;
+    let lower_only_retry = collect_split_purge_batch(&snap, tid, &keep_start, None, None, 3)?;
     drop(snap);
     assert!(retry_batch.keys.is_empty());
     assert_eq!(retry_batch.visited_rows, 0);
+    assert_eq!(retry_batch.fetched_entries, 0);
+    assert!(lower_only_retry.keys.is_empty());
+    assert_eq!(lower_only_retry.visited_rows, 0);
+    assert_eq!(lower_only_retry.fetched_entries, 0);
     let retry_page = eng.purge_fenced_out_split_range(&SplitPurgeReq {
         table_id: tid,
         keep_start_pk: keep_start,
@@ -843,5 +850,116 @@ fn split_purge_preserves_fence_guards_and_zero_residual_across_segments() -> Res
         let pk_ord = crate::engine::codec::parse_pk_ord_from_row_key(tid, k)?;
         assert!(pk_ord >= keep_start.as_slice() && pk_ord < keep_end.as_slice());
     }
+    Ok(())
+}
+
+#[test]
+fn split_purge_preserves_semantics_for_suffix_byte_boundaries() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = open_store(&dir.path().join("suffix-byte-bounds.img"));
+    let eng = TableEngine::new_for_test(Arc::clone(&store));
+    let tid = TableId(7464);
+    eng.create_table(&full_schema(
+        tid,
+        "p746-suffix-byte-bounds",
+        QuantizationKind::Float32,
+        4,
+        4,
+    ))?;
+
+    for pk_idx in 1..=4 {
+        for sk in 1..=3 {
+            put_tagged(&eng, tid, &format!("pk-{pk_idx:02}"), sk, "payload")?;
+        }
+    }
+
+    // Both boundaries are an existing encoded partition key followed by `0x00` (< b'/').
+    // Under exact partition-key comparison:
+    // - `pk-01 < keep_start` -> all `pk-01` sort-key rows are retired and MUST be purged.
+    // - `pk-02`, `pk-03` are in `[keep_start, keep_end)` -> MUST be retained and skipped.
+    // - `pk-04 >= keep_end` -> all `pk-04` sort-key rows are retired and MUST be purged.
+    let mut keep_start = KeyScalar::String("pk-01".into()).encode_order_key()?;
+    keep_start.push(0x00);
+    let mut keep_end = KeyScalar::String("pk-03".into()).encode_order_key()?;
+    keep_end.push(0x00);
+
+    eng.seal_split_range(&SplitSealReq::unconditional(
+        tid,
+        keep_start.clone(),
+        Some(keep_end.clone()),
+    ))?;
+
+    // Batch scan must include all 3 rows of `pk-01` and all 3 rows of `pk-04`,
+    // without visiting or fetching any retained sort-key row of `pk-02` or `pk-03`.
+    let snap = store.snapshot()?;
+    let batch = collect_split_purge_batch(&snap, tid, &keep_start, Some(&keep_end), None, 64)?;
+    drop(snap);
+    assert_eq!(batch.keys.len(), 6);
+    assert_eq!(batch.visited_rows, 6);
+    assert_eq!(batch.fetched_entries, 6);
+
+    // Drain via the public purge entrypoint.
+    let mut total_purged = 0u64;
+    let mut cursor: Option<Vec<u8>> = None;
+    loop {
+        let page = eng.purge_fenced_out_split_range(&SplitPurgeReq {
+            table_id: tid,
+            keep_start_pk: keep_start.clone(),
+            keep_end_pk: Some(keep_end.clone()),
+            after_row_key: cursor,
+            op_id: 0,
+        })?;
+        total_purged += page.purged;
+        if page.complete {
+            assert!(page.next_cursor.is_none());
+            break;
+        }
+        cursor = page.next_cursor;
+    }
+    assert_eq!(total_purged, 6);
+    assert_eq!(eng.table_metrics(tid)?.item_count, 6);
+
+    // Exact zero-residual verification in raw volume::Store + zero-fetch retry.
+    let snap = store.snapshot()?;
+    let row_pfx = keys::row_prefix(tid)?;
+    let raw_rows = snap.scan_prefix(&row_pfx, None, 100)?;
+    assert_eq!(raw_rows.entries.len(), 6);
+    let surviving_pks: BTreeSet<String> = raw_rows
+        .entries
+        .iter()
+        .map(|(k, _)| match keys::decode_row_key(tid, k).unwrap().pk {
+            KeyScalar::String(s) => s,
+            other => panic!("unexpected pk: {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        surviving_pks,
+        BTreeSet::from(["pk-02".to_string(), "pk-03".to_string()])
+    );
+
+    let retry = collect_split_purge_batch(&snap, tid, &keep_start, Some(&keep_end), None, 64)?;
+    drop(snap);
+    assert!(retry.keys.is_empty());
+    assert_eq!(retry.visited_rows, 0);
+    assert_eq!(retry.fetched_entries, 0);
+
+    // Narrow suffix-only keep range (`pk-02 || 0x00 .. pk-02 || 0x01`) contains no valid PK
+    // and must purge all remaining rows with zero residual.
+    let mut narrow_start = KeyScalar::String("pk-02".into()).encode_order_key()?;
+    narrow_start.push(0x00);
+    let mut narrow_end = KeyScalar::String("pk-02".into()).encode_order_key()?;
+    narrow_end.push(0x01);
+    eng.seal_split_range(&SplitSealReq::unconditional(
+        tid,
+        narrow_start.clone(),
+        Some(narrow_end.clone()),
+    ))?;
+    let purged_all = eng.purge_fenced_out_split_range_all(tid, &narrow_start, Some(&narrow_end))?;
+    assert_eq!(purged_all, 6);
+    assert_eq!(eng.table_metrics(tid)?.item_count, 0);
+
+    let snap = store.snapshot()?;
+    let remaining = snap.scan_prefix(&row_pfx, None, 100)?;
+    assert!(remaining.entries.is_empty());
     Ok(())
 }

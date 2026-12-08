@@ -13,20 +13,39 @@ pub(super) const ROW_MODE_PINNED_SLAB_FLAG: u8 = 0x80;
 
 pub(super) type RowKeyRange = (Vec<u8>, Option<Vec<u8>>);
 
+/// Maps an arbitrary partition-key byte boundary `pk_bound` into the exact raw row-key boundary
+/// `B` such that for every valid row key `R = prefix || pk_ord || b'/' || sk_ord`,
+/// `R < B` iff `pk_ord < pk_bound` (and `R >= B` iff `pk_ord >= pk_bound`).
+///
+/// Encoded partition keys are prefix-free (`keys::decode_order_key`). If `pk_bound` has a valid
+/// `pk_ord` as a strict prefix (`pk_bound = pk_ord || tail`, `!tail.is_empty()`), then
+/// `pk_ord < pk_bound` even when `tail[0] <= b'/'`, while every valid `pk' > pk_ord` differs
+/// before `pk_ord.len()`. Advancing the boundary to `prefix || pk_ord || (b'/' + 1)` includes
+/// all sort-key rows of `pk_ord` on the `<` side and excludes them from the `>=` side.
+fn row_pk_boundary(prefix: &[u8], pk_bound: &[u8]) -> Vec<u8> {
+    let mut bound = Vec::with_capacity(prefix.len() + pk_bound.len() + 1);
+    bound.extend_from_slice(prefix);
+    if let Ok((_, rem)) = keys::decode_order_key(pk_bound)
+        && !rem.is_empty()
+    {
+        let pk_len = pk_bound.len() - rem.len();
+        bound.extend_from_slice(&pk_bound[..pk_len]);
+        bound.push(b'/' + 1);
+    } else {
+        bound.extend_from_slice(pk_bound);
+    }
+    bound
+}
+
 pub(super) fn row_pk_bounds(
     table_id: TableId,
     start_pk: &[u8],
     end_pk: Option<&[u8]>,
 ) -> Result<RowKeyRange> {
     let prefix = keys::row_prefix(table_id)?;
-    let mut start = prefix.clone();
-    start.extend_from_slice(start_pk);
+    let start = row_pk_boundary(&prefix, start_pk);
     let end = match end_pk {
-        Some(epk) => {
-            let mut bound = prefix;
-            bound.extend_from_slice(epk);
-            Some(bound)
-        }
+        Some(epk) => Some(row_pk_boundary(&prefix, epk)),
         None => keys::prefix_end(&prefix),
     };
     Ok((start, end))

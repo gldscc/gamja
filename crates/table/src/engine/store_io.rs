@@ -55,8 +55,9 @@ pub fn scan_snapshot_range(
 /// `volume::Snapshot` pages bounded by `opts.page_limit.clamp(1, MAX_SCAN)`, invoking
 /// `visit(key, value) -> Ok(true_to_continue)`.
 ///
-/// When `opts.forward` is true and `opts.prefix` is `Some(pfx)`, uses `snap.scan_prefix(pfx, ...)`
-/// so storage stops at the prefix boundary without reading adjacent keyspaces.
+/// When `opts.forward` is true and `opts.prefix` is `Some(pfx)`, uses
+/// `snap.scan_prefix_until(pfx, cursor, opts.end_exclusive, limit)` so storage stops at the
+/// prefix or exclusive segment end before materializing values.
 /// Returns the total number of raw snapshot entries fetched across all storage calls.
 pub fn scan_snapshot_range_limited(
     snap: &Snapshot,
@@ -118,7 +119,7 @@ pub fn scan_snapshot_range_limited(
         let cursor = has_cursor.then_some(cursor_buf.as_slice());
         let page = if forward {
             if let Some(pfx) = prefix {
-                snap.scan_prefix(pfx, cursor, limit)?
+                snap.scan_prefix_until(pfx, cursor, end_exclusive, limit)?
             } else {
                 snap.scan(cursor, limit)?
             }
