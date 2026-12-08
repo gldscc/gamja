@@ -117,6 +117,22 @@ impl<T: AsRef<[u8]>> KeyData<T> {
             _ => Ok(self.read(reader)?.as_slice().cmp(key)),
         }
     }
+    pub fn compare_prefix<R: PageRead + ?Sized>(
+        &self,
+        reader: &R,
+        prefix: &[u8],
+    ) -> Result<(Ordering, bool)> {
+        match self {
+            Self::Inline(bytes) => {
+                let slice = bytes.as_ref();
+                Ok((slice.cmp(prefix), slice.starts_with(prefix)))
+            }
+            _ => {
+                let bytes = self.read(reader)?;
+                Ok((bytes.as_slice().cmp(prefix), bytes.starts_with(prefix)))
+            }
+        }
+    }
     pub fn compare_key<R: PageRead + ?Sized, U: AsRef<[u8]>>(
         &self,
         reader: &R,

@@ -26,11 +26,14 @@ impl Tree {
         let mut new = next.cursor(Some(prefix))?;
         let mut left = next_row(&mut old, before, prefix)?;
         let mut right = next_row(&mut new, after, prefix)?;
+        let mut pending_unverified: Vec<Key> = Vec::new();
         loop {
             match (left.take(), right.take()) {
                 (None, None) => break,
                 (Some(mut row), None) => {
-                    if !row.check_prefix(before, prefix)? {
+                    if !verify_pending(&mut pending_unverified, after, prefix)?
+                        || !row.check_prefix(before, prefix)?
+                    {
                         break;
                     }
                     let key = row.key_bytes(before)?;
@@ -38,7 +41,9 @@ impl Tree {
                     left = next_row(&mut old, before, prefix)?;
                 }
                 (None, Some(mut row)) => {
-                    if !row.check_prefix(after, prefix)? {
+                    if !verify_pending(&mut pending_unverified, after, prefix)?
+                        || !row.check_prefix(after, prefix)?
+                    {
                         break;
                     }
                     row.visit_value(after, &mut visit)?;
@@ -46,7 +51,16 @@ impl Tree {
                 }
                 (Some(mut left_row), Some(mut right_row)) => {
                     if left_row.entry.key == right_row.entry.key {
+                        let proven_in_prefix = left_row.in_prefix || right_row.in_prefix;
+                        if proven_in_prefix {
+                            pending_unverified.clear();
+                            left_row.in_prefix = true;
+                            right_row.in_prefix = true;
+                        }
                         if left_row.entry.value != right_row.entry.value {
+                            if !verify_pending(&mut pending_unverified, after, prefix)? {
+                                break;
+                            }
                             if left_row.in_prefix && left_row.resolved.is_some() {
                                 if let Some(key) = left_row.resolved.as_deref() {
                                     visit_value(after, key, &right_row.entry.value, &mut visit)?;
@@ -57,11 +71,30 @@ impl Tree {
                                 }
                                 right_row.visit_value(after, &mut visit)?;
                             }
+                        } else if !proven_in_prefix {
+                            if old.at_end() && new.at_end() {
+                                break;
+                            }
+                            if old.leaf_is_empty() || new.leaf_is_empty() {
+                                if !verify_pending(&mut pending_unverified, after, prefix)?
+                                    || !right_row.check_prefix(after, prefix)?
+                                {
+                                    break;
+                                }
+                            } else {
+                                pending_unverified.push(right_row.entry.key);
+                                left = next_row(&mut old, before, prefix)?;
+                                right = next_row(&mut new, after, prefix)?;
+                                continue;
+                            }
                         }
                         old.skip_shared(before, &mut new, after)?;
                         left = next_row(&mut old, before, prefix)?;
                         right = next_row(&mut new, after, prefix)?;
                         continue;
+                    }
+                    if !verify_pending(&mut pending_unverified, after, prefix)? {
+                        break;
                     }
                     let left_ok = left_row.check_prefix(before, prefix)?;
                     let right_ok = right_row.check_prefix(after, prefix)?;
@@ -116,7 +149,7 @@ struct PendingRow {
 }
 
 impl PendingRow {
-    fn from_entry(entry: Entry, prefix: &[u8]) -> Option<Self> {
+    fn from_entry(entry: Entry, prefix: &[u8], proven_in_prefix: bool) -> Option<Self> {
         let in_prefix = match &entry.key {
             Key::Inline(bytes) => {
                 if !bytes.as_slice().starts_with(prefix) {
@@ -124,7 +157,7 @@ impl PendingRow {
                 }
                 true
             }
-            Key::External { .. } => prefix.is_empty(),
+            Key::External { .. } => proven_in_prefix || prefix.is_empty(),
         };
         Some(Self {
             entry,
@@ -182,6 +215,19 @@ fn visit_value<R: PageRead + ?Sized>(
     }
 }
 
+fn verify_pending<R: PageRead + ?Sized>(
+    pending: &mut Vec<Key>,
+    reader: &R,
+    prefix: &[u8],
+) -> Result<bool> {
+    for key in pending.drain(..) {
+        if !key.read(reader)?.starts_with(prefix) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn next_row<R: PageRead + ?Sized>(
     cursor: &mut Cursor,
     reader: &R,
@@ -190,7 +236,11 @@ fn next_row<R: PageRead + ?Sized>(
     let Some(entry) = cursor.next_entry(reader)? else {
         return Ok(None);
     };
-    Ok(PendingRow::from_entry(entry, prefix))
+    let proven = cursor.last_entry_prefix_state(prefix);
+    if proven == Some(false) {
+        return Ok(None);
+    }
+    Ok(PendingRow::from_entry(entry, prefix, proven == Some(true)))
 }
 
 #[cfg(test)]
@@ -697,5 +747,139 @@ mod tests {
             after_reads.get() - after_seek_reads.get(),
             2 * pages_per_key
         );
+    }
+
+    #[test]
+    fn equal_external_key_outside_prefix_stops_before_later_failing_key() {
+        struct FailAfterSeek<'a> {
+            view: &'a crate::Snapshot,
+            guarded: Address,
+            allowed: usize,
+            reads: &'a Cell<usize>,
+        }
+
+        impl PageRead for FailAfterSeek<'_> {
+            fn read_page(&self, address: Address) -> Result<[u8; PAGE_BYTES]> {
+                if address == self.guarded {
+                    let count = self.reads.get();
+                    if count >= self.allowed {
+                        return Err(crate::Error::corruption(
+                            "unexpected out-of-prefix overflow read",
+                        ));
+                    }
+                    self.reads.set(count + 1);
+                }
+                self.view.read_page(address)
+            }
+        }
+
+        fn external_addrs(snap: &crate::Snapshot, prefix: &[u8]) -> Vec<Address> {
+            let mut cursor = Tree::new(snap.root()).cursor(Some(prefix)).unwrap();
+            let mut addrs = Vec::new();
+            while let Some(entry) = cursor.next_entry(snap).unwrap() {
+                if let Key::External { first, .. } = entry.key {
+                    addrs.push(first);
+                }
+            }
+            addrs
+        }
+
+        fn seek_guarded_reads(snap: &crate::Snapshot, prefix: &[u8], guarded: Address) -> usize {
+            let reads = Cell::new(0);
+            let reader = FailAfterSeek {
+                view: snap,
+                guarded,
+                allowed: usize::MAX,
+                reads: &reads,
+            };
+            let _ = Tree::new(snap.root())
+                .cursor(Some(prefix))
+                .unwrap()
+                .next_entry(&reader)
+                .unwrap();
+            reads.get()
+        }
+
+        // Case 1: exact 3-row reproducer — one updated `a/` row, one unchanged external `z/` key,
+        // and a later updated external `z/` key whose overflow read fails after cursor init.
+        // Case 2: 8 `a/` rows before the unchanged `z/` key so cursor seek probes inside `a/` and
+        // never sees `z/` during initialization, exercising deferred verification before `z/2`.
+        for a_count in [1u32, 8u32] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::new(
+                Group::create_image(dir.path().join(format!("delta-stop-{a_count}")), 64 << 20)
+                    .unwrap(),
+                Limits {
+                    cache_bytes: 0,
+                    ..Limits::default()
+                },
+            )
+            .unwrap();
+            let updated_a = format!("a/{a_count:04}").into_bytes();
+            let z_unchanged = external_key(b"z/", 1);
+            let z_later = external_key(b"z/", 2);
+
+            store
+                .transaction(|tx| {
+                    for i in 1..=a_count {
+                        tx.put(format!("a/{i:04}").as_bytes(), b"v1")?;
+                    }
+                    tx.put(&z_unchanged, b"keep")?;
+                    tx.put(&z_later, b"old-z")
+                })
+                .unwrap();
+            let before = store.snapshot().unwrap();
+
+            store
+                .transaction(|tx| {
+                    tx.put(&updated_a, b"v2")?;
+                    tx.put(&z_later, b"new-z")
+                })
+                .unwrap();
+            let after = store.snapshot().unwrap();
+
+            let before_ext = external_addrs(&before, b"a/");
+            let after_ext = external_addrs(&after, b"a/");
+            assert_eq!(before_ext.len(), 2);
+            assert_eq!(after_ext.len(), 2);
+            assert_eq!(before_ext[0], after_ext[0]);
+            let guarded_before = before_ext[1];
+            let guarded_after = after_ext[1];
+
+            let before_allowed = seek_guarded_reads(&before, b"a/", guarded_before);
+            let after_allowed = seek_guarded_reads(&after, b"a/", guarded_after);
+            let before_reads = Cell::new(0);
+            let after_reads = Cell::new(0);
+            let old_reader = FailAfterSeek {
+                view: &before,
+                guarded: guarded_before,
+                allowed: before_allowed,
+                reads: &before_reads,
+            };
+            let new_reader = FailAfterSeek {
+                view: &after,
+                guarded: guarded_after,
+                allowed: after_allowed,
+                reads: &after_reads,
+            };
+
+            let mut changes = Vec::new();
+            Tree::new(before.root())
+                .visit_prefix_changes(
+                    &old_reader,
+                    &Tree::new(after.root()),
+                    &new_reader,
+                    b"a/",
+                    |key, value| {
+                        changes.push((key.to_vec(), value.map(<[u8]>::to_vec)));
+                        Ok(())
+                    },
+                )
+                .unwrap();
+
+            assert_eq!(changes, [(updated_a, Some(b"v2".to_vec()))]);
+            assert_eq!(before_reads.get(), before_allowed);
+            assert_eq!(after_reads.get(), after_allowed);
+        }
     }
 }
