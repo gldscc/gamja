@@ -27,7 +27,7 @@ use crate::{
     simd,
     stripe::{
         StripeReconstructSpec, borrow_dst_src, gf_mul_acc_indexed, gf_mul_acc_parity,
-        gf_mul_acc_slices, run_stripe_encode, run_stripe_reconstruct, stripe_worker_ranges,
+        gf_mul_acc_slices, run_stripe_encode, run_stripe_reconstruct, stripe_worker_count,
     },
 };
 #[cfg(test)]
@@ -222,12 +222,12 @@ impl LocalReconstructionCode {
             return Ok(());
         }
 
-        let ranges = if allow_parallel {
-            stripe_worker_ranges(shard_len)
+        let workers = if allow_parallel {
+            stripe_worker_count(shard_len)
         } else {
-            Vec::new()
+            1
         };
-        if ranges.is_empty() {
+        if workers <= 1 {
             self.encode_range(data, parity, 0..shard_len);
             return Ok(());
         }
@@ -236,12 +236,11 @@ impl LocalReconstructionCode {
         run_stripe_encode(
             data,
             parity,
-            &ranges,
-            |first_range, d, p| self.encode_range(d, p, first_range),
-            move |data_part, len| {
-                let mut parity_part = vec![vec![0u8; len]; codec.parity_shards()];
-                codec.encode_range(&data_part, &mut parity_part, 0..len);
-                parity_part
+            shard_len,
+            workers,
+            |range, d, p| self.encode_range(d, p, range),
+            move |data_part, parity_part, len| {
+                codec.encode_range(data_part, parity_part, 0..len);
             },
         )
     }
@@ -324,12 +323,12 @@ impl LocalReconstructionCode {
             return Ok(());
         }
 
-        let ranges = if allow_parallel {
-            stripe_worker_ranges(shard_len)
+        let workers = if allow_parallel {
+            stripe_worker_count(shard_len)
         } else {
-            Vec::new()
+            1
         };
-        if ranges.is_empty() {
+        if workers <= 1 {
             xor_peers_range(peer_shards, dst, 0..shard_len);
             return Ok(());
         }
@@ -338,12 +337,11 @@ impl LocalReconstructionCode {
         run_stripe_encode(
             peer_shards,
             &mut dst_slice,
-            &ranges,
-            |first_range, peers, out| xor_peers_range(peers, out[0], first_range),
-            |peer_chunks, len| {
-                let mut out = vec![0u8; len];
-                xor_peers_range(&peer_chunks, &mut out, 0..len);
-                vec![out]
+            shard_len,
+            workers,
+            |range, peers, out| xor_peers_range(peers, out[0], range),
+            |peer_chunks, out_chunks, len| {
+                xor_peers_range(peer_chunks, &mut out_chunks[0], 0..len);
             },
         )
     }
@@ -450,12 +448,12 @@ impl LocalReconstructionCode {
             return Ok(());
         }
 
-        let ranges = if allow_parallel {
-            stripe_worker_ranges(shard_len)
+        let workers = if allow_parallel {
+            stripe_worker_count(shard_len)
         } else {
-            Vec::new()
+            1
         };
-        if ranges.is_empty() {
+        if workers <= 1 {
             self.reconstruct_chunk_range(plan, shards, 0..shard_len);
             return Ok(());
         }
@@ -468,10 +466,11 @@ impl LocalReconstructionCode {
             StripeReconstructSpec {
                 read_indices: plan.shards_read(),
                 write_indices: &write_indices,
-                ranges: &ranges,
+                shard_len,
+                workers,
             },
-            |first_range, local_shards| {
-                self.reconstruct_chunk_range(plan, local_shards, first_range);
+            |range, local_shards| {
+                self.reconstruct_chunk_range(plan, local_shards, range);
             },
             move |remote_shards, len| {
                 codec.reconstruct_chunk_range(&plan_owned, remote_shards, 0..len);
