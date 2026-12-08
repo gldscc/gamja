@@ -61,6 +61,14 @@ pub fn directory_epoch_mismatch_message(expected: u64, current: u64) -> String {
     format!("partition directory epoch mismatch: expected {expected}, current {current}")
 }
 
+/// Conditional split-fence owner-token mismatch: prevents stale unfencing or concurrent split
+/// controllers from overwriting an active or committed fence.
+pub fn split_fence_token_mismatch_error(expected: u64, actual: u64) -> Error {
+    Error::Conflict(
+        format!("split fence owner token mismatch: expected {expected}, actual {actual}").into(),
+    )
+}
+
 /// Which condition expression evaluated false.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConditionCheck {

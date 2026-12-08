@@ -153,7 +153,34 @@ impl Catalog {
         this.register_root_nfs_files(root_nfs_files)?;
         this.seed_configured_containers(config)?;
         this.reload_active_containers(is_follower)?;
+        if !is_follower {
+            this.resume_pending_branch_deletions_on_startup()?;
+        }
         Ok(this)
+    }
+
+    fn resume_pending_branch_deletions_on_startup(&self) -> Result<()> {
+        let mut failed_shards = Vec::new();
+        for (idx, shard) in self.microstore_router.shards().iter().enumerate() {
+            if !shard.runtime().is_follower()
+                && shard.branch_store().resume_pending_deletions().is_err()
+            {
+                failed_shards.push(idx);
+            }
+        }
+        let mut first_err: Option<Error> = None;
+        for idx in failed_shards {
+            let shard = &self.microstore_router.shards()[idx];
+            if let Err(err) = shard.branch_store().resume_pending_deletions()
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     /// Register a callback invoked whenever a dataset finishes retirement so dependent runtimes

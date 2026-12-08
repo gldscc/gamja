@@ -7,8 +7,9 @@ mod platform;
 mod split;
 
 use contracts::table::{
-    PartitionDirectoryPort, PlatformTableEnsurePort, StreamConsumerPort, TableDdlPort, TableId,
-    TablePort, TableScanPort, TableSchema, VectorSearchPort,
+    PartitionDirectoryPort, PlatformTableEnsurePort, SplitPurgePage, SplitPurgeReq, SplitSealReq,
+    StreamConsumerPort, TableDdlPort, TableId, TablePort, TableScanPort, TableSchema,
+    VectorSearchPort,
 };
 use model::{Error, Result};
 use std::{sync::Arc, time::Instant};
@@ -43,21 +44,11 @@ pub trait TableSplitPort: Send + Sync {
         max_page_bytes: usize,
     ) -> Result<(Vec<u8>, Option<Vec<u8>>)>;
 
-    fn import_range_snapshot(&self, bytes: &[u8]) -> Result<usize>;
+    fn import_range_snapshot(&self, bytes: &[u8], op_id: u64) -> Result<usize>;
 
-    fn seal_split_range(
-        &self,
-        table_id: TableId,
-        start_pk: &[u8],
-        end_pk: Option<&[u8]>,
-    ) -> Result<u64>;
+    fn seal_split_range(&self, req: &SplitSealReq) -> Result<u64>;
 
-    fn purge_fenced_out_split_range(
-        &self,
-        table_id: TableId,
-        keep_start_pk: &[u8],
-        keep_end_pk: Option<&[u8]>,
-    ) -> Result<u64>;
+    fn purge_fenced_out_split_range(&self, req: &SplitPurgeReq) -> Result<SplitPurgePage>;
 
     fn sync_table_schema(&self, schema: &TableSchema) -> Result<()>;
 
