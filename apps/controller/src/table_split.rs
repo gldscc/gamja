@@ -14,6 +14,7 @@ use crate::{
     audit::AuditInput,
     consensus::{ConsensusEngine, ProposeError},
     store::{ControllerCommand, ControllerStore},
+    table_api::authorize_table_schema_peer,
 };
 use contracts::{
     agent::NodeState,
@@ -151,6 +152,7 @@ pub(crate) fn execute_split_partition(
     let schema = store
         .get_table_by_id(req.table_id)?
         .ok_or(Error::NotFound)?;
+    authorize_table_schema_peer(caller.role, &schema, true)?;
     let current_dir = store
         .get_partition_directory(req.table_id)?
         .ok_or(Error::NotFound)?;
