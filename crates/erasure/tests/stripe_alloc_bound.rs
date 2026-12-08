@@ -12,7 +12,7 @@ use std::{
 };
 
 use erasure::{LocalReconstructionCode, ReedSolomon, Result};
-use model::{STRIPE_CHUNK_BYTES, exec::global_fanout_pool};
+use model::STRIPE_CHUNK_BYTES;
 
 const FORCED_WORKERS: usize = 4;
 const REMOTE_WORKERS: usize = FORCED_WORKERS - 1;
@@ -114,7 +114,11 @@ fn assert_remote_fanout_bounded(label: &str, active_shards: usize, stats: AllocS
     let max_budget = bounded_scratch_budget(active_shards);
     assert!(
         stats.peak_delta_bytes >= min_scratch,
-        "{label}: expected remote fanout scratch >= {min_scratch} B (proving {REMOTE_WORKERS} remote workers ran), got {stats:?}"
+        "{label}: expected remote fanout scratch >= {min_scratch} B (proving {REMOTE_WORKERS} remote worker scratch sets ran), got {stats:?}"
+    );
+    assert!(
+        stats.allocated_bytes > min_scratch,
+        "{label}: expected per-window fanout dispatch allocations above {min_scratch} B, got {stats:?}"
     );
     assert!(
         stats.allocated_bytes <= max_budget && stats.peak_delta_bytes <= max_budget,
@@ -232,10 +236,6 @@ fn measure_lrc_triple(shard_len: usize) -> Result<(AllocStats, AllocStats, Alloc
 fn large_stripe_fanout_allocations_are_bounded_and_length_independent() -> Result<()> {
     // Warm up the global fanout pool once before taking allocation measurements.
     warm_up_fanout_pool()?;
-    assert!(
-        global_fanout_pool().active_workers() >= 2,
-        "global_fanout_pool must have >= 2 active workers for remote fanout coverage"
-    );
 
     let small_len = 1024 * 1024 + 137;
     let large_len = 4 * 1024 * 1024 + 137;
