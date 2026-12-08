@@ -194,7 +194,6 @@ mod tests {
     )> {
         let owner = Arc::new(pool::approval::Owner::open_for_serving(
             &[img.to_path_buf()],
-            None,
             volume::Limits::default(),
         )?);
         let approval = crate::lifecycle::ApprovalWorkers::start(&[(owner.as_ref(), 2)])?;

@@ -28,7 +28,7 @@ impl MicroStoreSqsRouter {
 impl SqsStoreRouter for MicroStoreSqsRouter {
     fn store_for_queue(&self, shard_key: &[u8]) -> Result<Arc<Store>> {
         let shard = self.router.shard_for_key_healthy(shard_key)?;
-        Ok(Arc::clone(&shard.store))
+        Ok(shard.replicated_store().0)
     }
 
     fn durability_for_queue(&self, shard_key: &[u8]) -> Result<Arc<dyn KvDurabilityPort>> {

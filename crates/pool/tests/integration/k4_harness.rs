@@ -73,7 +73,7 @@ impl K4PoolReplica {
         router.install_shard_replication_router();
         let primary_shard = router.primary_shard();
         let rt0 = primary_shard.owner.runtime().clone();
-        let store0 = primary_shard.store.clone();
+        let store0 = primary_shard.replicated_store().0;
         let state = Arc::new(ReplState::new(store0.clone()));
         let archive = Arc::new(CatchupLog::open(
             dir.join(format!("clog-{tag}")),
@@ -158,7 +158,7 @@ pub fn assert_zero_residual_storage(
         router.shards().len()
     );
     for shard in router.shards().iter() {
-        let snap = shard.store.snapshot()?;
+        let snap = shard.snapshot()?;
         for &prefix in prefixes {
             let count = snap
                 .scan_prefix_iter(prefix, volume::tree::MAX_SCAN)

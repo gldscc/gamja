@@ -85,7 +85,7 @@ impl MicroStoreTableRouter {
             .router
             .shards()
             .first()
-            .map(|s| Arc::clone(&s.store))
+            .map(|s| s.replicated_store().0)
             .ok_or_else(|| {
                 model::Error::ResourceExhausted("no micro-store shard available".into())
             })?;

@@ -141,7 +141,11 @@ fn device_drain_and_remove_validate_device_and_evacuate_extents() -> Result<()> 
     }
     // Seed out-of-line B+Tree rows (>5.5 MiB) spilling onto member 1 so device evacuation relocates chunks.
     {
-        let store1 = std::sync::Arc::clone(&node1.microstore_router().primary_shard().store);
+        let store1 = node1
+            .microstore_router()
+            .primary_shard()
+            .replicated_store()
+            .0;
         for idx in 0..96usize {
             let payload = incompressible_payload(64 * 1024, 0x77aa_0000 + idx as u64);
             let k = format!("test/agent-evac/{idx:02}").into_bytes();
@@ -244,4 +248,67 @@ fn device_drain_and_remove_validate_device_and_evacuate_extents() -> Result<()> 
         assert_eq!(read_all(&objs3, &head).expect("read3"), *payload);
     }
     node3.shutdown()
+}
+
+/// Phase 1 (G2 / #604) regression proof: `DeviceOpRequest::Replace` rejects control member 0
+/// with an accurate embedded `BlockContainer` error (zero offline-maintenance or external meta-dir
+/// residue) and executes real drained in-place replacement for data member 1.
+#[test]
+fn device_replace_rejects_control_member_0_and_replaces_data_member_online() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let a = dir.path().join("ctrl0.img");
+    let b = dir.path().join("data1.img");
+    let c = dir.path().join("data1-replacement.img");
+    let pki = super::test_pki();
+
+    drop(pool::Pool::create_image(
+        &a,
+        64 << 20,
+        volume::Limits::default(),
+    )?);
+
+    let node = start_agent(vec![a.clone()], vec![b.clone(), c.clone()])?;
+    let adm = pki.admin(node.rpc_addr())?;
+
+    // 1. Control member 0 replacement fails closed with accurate embedded BlockContainer guidance.
+    let err0 = adm
+        .device_op(DeviceOpRequest::Replace {
+            device: 0,
+            candidate: 1,
+            capacity_bytes: Some(256 << 20),
+        })
+        .expect_err("device 0 replace must fail closed");
+    let msg0 = err0.to_string();
+    assert!(
+        msg0.contains("BlockContainer")
+            && !msg0.to_ascii_lowercase().contains("offline")
+            && !msg0.contains("metadata directory"),
+        "device 0 replace error must reflect embedded BlockContainer without offline/meta-dir residue, got: {msg0}"
+    );
+
+    // 2. Join data member 1, then replace it in-place with candidate 1 (c).
+    let joined = adm.device_op(DeviceOpRequest::Join {
+        candidate: 0,
+        capacity_bytes: Some(64 << 20),
+    })?;
+    assert!(joined.detail.contains("Device 1 joined"));
+
+    let replaced = adm.device_op(DeviceOpRequest::Replace {
+        device: 1,
+        candidate: 1,
+        capacity_bytes: Some(64 << 20),
+    })?;
+    assert!(replaced.submitted, "expected executed device replacement");
+    assert!(
+        replaced.detail.contains("Device 1 replaced")
+            && !replaced.detail.to_ascii_lowercase().contains("offline"),
+        "unexpected replace outcome detail: {}",
+        replaced.detail
+    );
+
+    node.shutdown()?;
+    // Old member 1 (b) is fenced; reopening with [a, c] succeeds cleanly.
+    assert!(volume::device::Group::open(&[b]).is_err());
+    let reopened = start_agent(vec![a, c], vec![])?;
+    reopened.shutdown()
 }

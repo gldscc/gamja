@@ -3,19 +3,18 @@
 
 use super::get_block_volume;
 use crate::{
-    WRITE_WAIT,
-    block::format::{SCOPE_BYTES, SECTOR_KEY_BYTES, Scope, Status, load},
-    branch::{BranchOverlayView, BranchStore},
+    block::format::{SCOPE_BYTES, SECTOR_KEY_BYTES, Scope, State, Status, load},
+    branch::{BranchOverlayView, BranchStore, OwnedKvOp},
 };
 use branch::keys;
 use contracts::{
     block::{BlockVolumeRestoreResp, BlockVolumeStatus, SECTOR_BYTES, VolumeId},
     branch::{BranchId, BranchScope, BranchStatus},
     routing::ShardId,
+    storage::{KvBatchOp, encode_tkv1_ops},
 };
 use model::{Error, Result};
-use std::{collections::BTreeSet, sync::Arc};
-use volume::Store;
+use std::collections::BTreeSet;
 
 fn collect_restore_sector_keys(
     snap: &volume::Snapshot,
@@ -59,11 +58,13 @@ fn collect_restore_sector_keys(
     Ok(keys_set)
 }
 
-/// Restore a detached block volume's `main` sectors to the exact COW snapshot state of `branch_id`.
+/// Restore a detached block volume's `main` sectors to the exact COW snapshot state of `branch_id`,
+/// committing every restored batch through `branch_store`'s [`contracts::storage::KvDurabilityPort`].
 ///
-/// Fails closed with `Error::Conflict` if the volume is currently attached, retired, or relocating.
+/// Fails closed with `Error::Conflict` if the volume is currently attached, retired, relocating,
+/// or if the shard is fenced/follower.
 pub fn restore_volume_cow_branch(
-    store: Arc<Store>,
+    branch_store: &BranchStore,
     shard: Option<ShardId>,
     volume: VolumeId,
     branch_id: &BranchId,
@@ -73,15 +74,17 @@ pub fn restore_volume_cow_branch(
             "cannot restore block volume from main".into(),
         ));
     }
+    let store = branch_store.store();
+    let durability = branch_store.bridge();
+    durability.before_write(0)?;
     let volume_locks = crate::block::volume_locks_for_store(store.id());
     let _volume_guard = volume_locks.write(volume);
-    let info = get_block_volume(&store, shard, volume)?.ok_or(Error::NotFound)?;
+    let info = get_block_volume(store, shard, volume)?.ok_or(Error::NotFound)?;
     if info.status != BlockVolumeStatus::Detached {
         return Err(Error::Conflict(
             "cannot restore snapshot onto an attached or non-detached block volume; detach volume first".into(),
         ));
     }
-    let branch_store = BranchStore::new(Arc::clone(&store));
     let branch_ref = branch_store.get_branch(branch_id)?;
     if branch_ref.status == BranchStatus::Deleted {
         return Err(Error::NotFound);
@@ -95,7 +98,7 @@ pub fn restore_volume_cow_branch(
 
     let scope = Scope::new(info.shard, volume)?;
     let sector_limit = info.capacity_bytes / SECTOR_BYTES as u64;
-    let overlay = BranchOverlayView::open(Arc::clone(&store), branch_id, None)?;
+    let overlay = branch_store.open_view(branch_id, None)?;
     let snap = store.snapshot()?;
     let affected = collect_restore_sector_keys(&snap, &scope, sector_limit, &overlay)?;
 
@@ -112,6 +115,7 @@ pub fn restore_volume_cow_branch(
 
     let now_ms = model::time::now_ms();
     if plan.is_empty() {
+        durability.before_write(0)?;
         // Re-verify detached state before returning success on a no-op restore.
         let latest = load(store.get(scope.key())?)?;
         if latest.status != Status::Detached {
@@ -131,7 +135,7 @@ pub fn restore_volume_cow_branch(
     }
 
     let limits = store.limits();
-    let max_by_ops = limits.max_write_operations.saturating_sub(6) / 2;
+    let max_by_ops = limits.max_write_operations.saturating_sub(7) / 2;
     let max_by_bytes = limits.max_write_bytes / (SECTOR_KEY_BYTES * 2 + SECTOR_BYTES * 2 + 64);
     let batch_size = max_by_ops.min(max_by_bytes).clamp(1, 32);
 
@@ -139,43 +143,73 @@ pub fn restore_volume_cow_branch(
     let mut deleted_sectors = 0u64;
     let mut committed_generation = snap_gen;
     for chunk in plan.chunks(batch_size) {
-        let (chunk_restored, chunk_deleted, write_gen) =
-            store.transaction_wait(WRITE_WAIT, |tx| {
-                let state = load(tx.get(scope.key())?)?;
-                if state.status != Status::Detached {
-                    return Err(Error::Conflict(
-                        "cannot restore snapshot onto an attached or non-detached block volume; detach volume first".into(),
-                    ));
-                }
-                let pinned = branch_store.pin_cache().has_any_pins_tx(tx)?;
-                let write_gen = tx.generation().saturating_add(1);
-                let mut r = 0u64;
-                let mut d = 0u64;
-                for (sector_key, desired) in chunk {
-                    if pinned {
-                        crate::branch::record_main_preimage(tx, sector_key, write_gen)?;
-                    }
-                    match desired {
-                        Some(bytes) => {
-                            tx.put(sector_key, bytes)?;
-                            r = r.saturating_add(1);
-                        }
-                        None => {
-                            tx.delete(sector_key)?;
-                            d = d.saturating_add(1);
-                        }
-                    }
-                }
-                tx.put(keys::MAIN_LAST_GEN, &write_gen.to_be_bytes())?;
-                tx.put(
-                    &keys::branch_ts_key(now_ms, write_gen),
-                    &write_gen.to_be_bytes(),
-                )?;
-                Ok((r, d, write_gen))
-            })?;
+        durability.before_write(0)?;
+        let snap = store.snapshot()?;
+        let state_bytes = snap
+            .get(scope.key())?
+            .ok_or(Error::NotFound)?
+            .as_slice()
+            .to_vec();
+        let state = State::decode(&state_bytes)?;
+        if state.status != Status::Detached {
+            return Err(Error::Conflict(
+                "cannot restore snapshot onto an attached or non-detached block volume; detach volume first".into(),
+            ));
+        }
+        let pinned = branch_store.pin_cache().has_any_pins_snap(&snap)?;
+        let write_gen = snap.generation().saturating_add(1);
+        let write_gen_bytes = write_gen.to_be_bytes();
+        let ts_key = keys::branch_ts_key(now_ms, write_gen);
+
+        let mut preimages: Vec<OwnedKvOp> = if pinned {
+            Vec::with_capacity(chunk.len())
+        } else {
+            Vec::new()
+        };
+        let mut chunk_restored = 0u64;
+        let mut chunk_deleted = 0u64;
+        for (sector_key, desired) in chunk {
+            if pinned {
+                preimages.push(crate::branch::record_main_preimage_op(
+                    &snap, sector_key, write_gen,
+                )?);
+            }
+            match desired {
+                Some(_) => chunk_restored = chunk_restored.saturating_add(1),
+                None => chunk_deleted = chunk_deleted.saturating_add(1),
+            }
+        }
+        drop(snap);
+
+        let mut batch_ops: Vec<KvBatchOp<'_>> =
+            Vec::with_capacity(preimages.len() + chunk.len() + 2);
+        for pre in &preimages {
+            match pre {
+                OwnedKvOp::Put(k, v) => batch_ops.push(KvBatchOp::Put(k, v)),
+                OwnedKvOp::Delete(k) => batch_ops.push(KvBatchOp::Delete(k)),
+            }
+        }
+        for (sector_key, desired) in chunk {
+            match desired {
+                Some(bytes) => batch_ops.push(KvBatchOp::Put(sector_key, bytes)),
+                None => batch_ops.push(KvBatchOp::Delete(sector_key)),
+            }
+        }
+        batch_ops.push(KvBatchOp::Put(keys::MAIN_LAST_GEN, &write_gen_bytes));
+        batch_ops.push(KvBatchOp::Put(&ts_key, &write_gen_bytes));
+
+        let encoded = encode_tkv1_ops(
+            batch_ops,
+            chunk.len().saturating_mul(SECTOR_BYTES + 64) + 256,
+        )?;
+        if !durability.commit_kv_ops(0, &encoded)? {
+            crate::approval::table_kv::apply_tkv1_bytes(store, &encoded)?;
+        }
+        let gen_after = store.generation()?;
+        durability.after_commit(0, gen_after)?;
         restored_sectors = restored_sectors.saturating_add(chunk_restored);
         deleted_sectors = deleted_sectors.saturating_add(chunk_deleted);
-        committed_generation = write_gen;
+        committed_generation = gen_after.max(write_gen);
     }
 
     Ok(BlockVolumeRestoreResp {

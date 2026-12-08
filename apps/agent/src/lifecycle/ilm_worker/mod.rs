@@ -158,7 +158,7 @@ impl AgentIlmRuntime {
 
     pub(super) fn store_for_dataset(&self, dataset: DatasetId) -> Result<Arc<volume::Store>> {
         let shard = self.router.shard_for_dataset_healthy(dataset)?;
-        Ok(Arc::clone(&shard.store))
+        Ok(shard.replicated_store().0)
     }
 
     pub fn stats(&self) -> IlmStats {

@@ -590,7 +590,7 @@ fn tier1_multishard_k4_uniform_replication_fencing_restart_and_failover() -> Res
         router.install_shard_replication_router();
         let primary_shard = router.primary_shard();
         let rt0 = primary_shard.owner.runtime().clone();
-        let store0 = primary_shard.store.clone();
+        let store0 = primary_shard.replicated_store().0;
         let state = Arc::new(ReplState::new(store0.clone()));
         let archive = Arc::new(CatchupLog::open(
             dir.join(format!("clog-{tag}")),
@@ -792,7 +792,7 @@ fn tier1_multishard_k4_uniform_replication_fencing_restart_and_failover() -> Res
 
             for (k, v) in kv_keys.iter().zip(kv_vals.iter()) {
                 let actual = f_shard
-                    .store
+                    .snapshot()?
                     .get(k)?
                     .expect("follower shard missing replicated TKV1 key");
                 assert_eq!(actual.as_slice(), v.as_slice());
@@ -844,7 +844,7 @@ fn tier1_multishard_k4_uniform_replication_fencing_restart_and_failover() -> Res
                     let mut k = prefix.to_vec();
                     k.extend_from_slice(format!("s{s}-{ns_idx}").as_bytes());
                     let actual = shard
-                        .store
+                        .snapshot()?
                         .get(&k)?
                         .unwrap_or_else(|| panic!("{label} shard {s} missing key ns={ns_idx}"));
                     assert_eq!(actual.as_slice(), format!("val-s{s}-ns{ns_idx}").as_bytes());
@@ -891,7 +891,7 @@ fn tier1_multishard_k4_uniform_replication_fencing_restart_and_failover() -> Res
             new_shard.owner.runtime().read_fence()?;
 
             let replicated = old_shard
-                .store
+                .snapshot()?
                 .get(&post_key)?
                 .expect("old primary must receive term-2 writes on every shard");
             assert_eq!(replicated.as_slice(), post_val.as_slice());
@@ -903,5 +903,244 @@ fn tier1_multishard_k4_uniform_replication_fencing_restart_and_failover() -> Res
         coord2.shutdown();
     }
 
+    Ok(())
+}
+
+/// Phase 1 (G1 / #604) regression proof: live block COW snapshot creation, branch overlay writes,
+/// snapshot restore, and branch deletion replicate deterministically across a K=3 replica group
+/// (1 Primary + 2 Followers) with shard_count=4 via owner-scoped Raft `KvDurabilityPort`,
+/// while Followers fail closed on snapshot create/restore and deletion leaves zero residual keys.
+#[test]
+fn replicated_block_snapshot_create_overlay_restore_and_delete_across_k3_replicas() -> Result<()> {
+    use contracts::{
+        block::{Access, Attachment, BlockAdmin, BlockOwner, SECTOR_BYTES, VolumeId},
+        branch::BranchId,
+        routing::{OwnerEpoch, ShardId},
+        slab::SlabPort,
+    };
+
+    let dir = tempfile::tempdir()?;
+    let group = grp_id(77);
+    let cluster_slab = make_cluster_slab(dir.path())?;
+    let slab_port: Arc<dyn SlabPort> = Arc::clone(&cluster_slab) as Arc<dyn SlabPort>;
+
+    let p = crate::k4_harness::K4PoolReplica::open(
+        dir.path(),
+        "p",
+        group,
+        1,
+        Arc::clone(&cluster_slab),
+    )?;
+    let f1 = crate::k4_harness::K4PoolReplica::open(
+        dir.path(),
+        "f1",
+        group,
+        2,
+        Arc::clone(&cluster_slab),
+    )?;
+    let f2 = crate::k4_harness::K4PoolReplica::open(
+        dir.path(),
+        "f2",
+        group,
+        3,
+        Arc::clone(&cluster_slab),
+    )?;
+    let target_shard = 2u32;
+    let p_shard = p.router.shard_by_id(target_shard).expect("primary shard");
+    let f1_shard = f1
+        .router
+        .shard_by_id(target_shard)
+        .expect("follower1 shard");
+    let f2_shard = f2
+        .router
+        .shard_by_id(target_shard)
+        .expect("follower2 shard");
+
+    let block_shard = ShardId(11);
+    let vol = VolumeId([0x42; 16]);
+    let epoch = OwnerEpoch(1);
+    let att = Attachment {
+        generation: 1,
+        writer: [0x24; 16],
+    };
+    let access = Access {
+        volume: vol,
+        shard: block_shard,
+        owner_epoch: epoch,
+        attachment: att,
+    };
+
+    // Provision the volume on followers before attaching quorum (mirrors controller CreateVolume).
+    for shard in [&f1_shard, &f2_shard] {
+        pool::block::NativeBlockShard::new(
+            shard.replicated_store().0,
+            block_shard,
+            Arc::clone(&slab_port),
+        )
+        .create(vol, epoch, (8 * SECTOR_BYTES) as u64)?;
+    }
+
+    let coord = crate::k4_harness::attach_k4_quorum(group, 1, 1, &p, &[&f1, &f2])?;
+    let workers = p.start_workers();
+
+    // 1. Create, attach, write sectors 0 & 1 on Primary, flush, and detach.
+    let p_blk = p_shard.block_owner(block_shard);
+    p_blk.create(vol, epoch, (8 * SECTOR_BYTES) as u64)?;
+    p_blk.grant(vol, epoch, att)?;
+    let s0_orig = vec![0xA1u8; SECTOR_BYTES];
+    let s1_orig = vec![0xB2u8; SECTOR_BYTES];
+    BlockOwner::write(&p_blk, access, 0, &s0_orig)?;
+    BlockOwner::write(&p_blk, access, SECTOR_BYTES as u64, &s1_orig)?;
+    BlockOwner::flush(&p_blk, access)?;
+    p_blk.revoke(vol, epoch, att)?;
+    while p_shard.runtime().checkpoint(16)? != 0 {}
+    p_shard.runtime().read_fence()?;
+
+    // 2. Create COW block snapshot through MicroStoreShard (Raft-replicated BranchStore).
+    let snap_id = BranchId::parse("snap-k3-1")?;
+    let cloned = p_shard
+        .clone_volume_cow_branch(
+            block_shard,
+            vol,
+            snap_id.clone(),
+            None,
+            Arc::clone(&slab_port),
+        )
+        .expect("primary clone_volume_cow_branch");
+    p_shard.runtime().read_fence()?;
+
+    // Verify quorum Followers received the replicated snapshot branch metadata.
+    let mut synced_followers = 0usize;
+    for f_shard in [&f1_shard, &f2_shard] {
+        if let Ok(f_ref) = f_shard.branch_store().get_branch(&snap_id) {
+            assert_eq!(f_ref.base_generation, cloned.base_generation());
+            synced_followers += 1;
+        }
+    }
+    assert!(
+        synced_followers >= 1,
+        "at least quorum follower must hold replicated snapshot branch"
+    );
+
+    // Followers MUST fail closed on snapshot creation and restore (writer fencing).
+    assert!(matches!(
+        f1_shard.clone_volume_cow_branch(
+            block_shard,
+            vol,
+            BranchId::parse("follower-forbidden")?,
+            None,
+            Arc::clone(&slab_port),
+        ),
+        Err(Error::Conflict(_))
+    ));
+    assert!(matches!(
+        f1_shard.restore_volume_cow_branch(Some(block_shard), vol, &snap_id),
+        Err(Error::Conflict(_))
+    ));
+
+    // 3. Write sector 2 into snapshot overlay and mutate sector 0 on `main`.
+    let s2_overlay = vec![0xC3u8; SECTOR_BYTES];
+    cloned
+        .write((2 * SECTOR_BYTES) as u64, &s2_overlay)
+        .expect("branch overlay write");
+    let att2 = Attachment {
+        generation: 2,
+        writer: [0x24; 16],
+    };
+    let access2 = Access {
+        attachment: att2,
+        ..access
+    };
+    p_blk.grant(vol, epoch, att2)?;
+    let s0_mutated = vec![0x99u8; SECTOR_BYTES];
+    BlockOwner::write(&p_blk, access2, 0, &s0_mutated)?;
+    BlockOwner::flush(&p_blk, access2)?;
+    p_blk.revoke(vol, epoch, att2)?;
+    while p_shard.runtime().checkpoint(16)? != 0 {}
+    p_shard.runtime().read_fence()?;
+
+    // 4. Restore detached volume from snapshot on Primary; verify deterministic replication to K=3!
+    let resp = p_shard
+        .restore_volume_cow_branch(Some(block_shard), vol, &snap_id)
+        .expect("primary restore_volume_cow_branch");
+    assert_eq!(resp.restored_sectors, 2);
+    assert_eq!(resp.deleted_sectors, 0);
+    p_shard.runtime().read_fence()?;
+
+    // Verify Primary via BlockOwner::read AND verify quorum Followers hold the exact restored
+    // sector bytes in their replicated Stores!
+    let att3 = Attachment {
+        generation: 3,
+        writer: [0x24; 16],
+    };
+    let access3 = Access {
+        attachment: att3,
+        ..access
+    };
+    p_blk.grant(vol, epoch, att3)?;
+    while p_shard.runtime().checkpoint(16)? != 0 {}
+    p_shard.runtime().read_fence()?;
+
+    let mut p_buf = vec![0u8; 3 * SECTOR_BYTES];
+    BlockOwner::read(&p_blk, access3, 0, &mut p_buf).expect("primary block read");
+    assert_eq!(&p_buf[..SECTOR_BYTES], s0_orig.as_slice());
+    assert_eq!(&p_buf[SECTOR_BYTES..2 * SECTOR_BYTES], s1_orig.as_slice());
+    assert_eq!(
+        &p_buf[2 * SECTOR_BYTES..3 * SECTOR_BYTES],
+        s2_overlay.as_slice()
+    );
+
+    let sector_key = |idx: u64| {
+        let mut k = contracts::storage::BLOCK_KEY_PREFIX.to_vec();
+        k.extend_from_slice(&block_shard.0.to_be_bytes());
+        k.extend_from_slice(&vol.0);
+        k.extend_from_slice(&idx.to_be_bytes());
+        k
+    };
+    let p_snap = p_shard.snapshot()?;
+    let p_s0 = p_snap.get(&sector_key(0))?.expect("primary s0").to_vec();
+    let p_s2 = p_snap.get(&sector_key(2))?.expect("primary s2").to_vec();
+    drop(p_snap);
+    assert_eq!(p_s2.as_slice(), s2_overlay.as_slice());
+
+    let mut verified_followers = 0usize;
+    for f_shard in [&f1_shard, &f2_shard] {
+        let snap = f_shard.snapshot()?;
+        if snap.get(&sector_key(0))?.as_deref() == Some(p_s0.as_slice())
+            && snap.get(&sector_key(2))?.as_deref() == Some(p_s2.as_slice())
+        {
+            verified_followers += 1;
+        }
+    }
+    assert!(
+        verified_followers >= 1,
+        "at least quorum follower must match Primary restored sectors bit-for-bit"
+    );
+
+    // 5. Delete snapshot branch and verify deletion replicates with zero residual overlay/pin keys.
+    cloned.delete()?;
+    p_shard.runtime().read_fence()?;
+    let _ = coord.planned_step_down(AuthorityTerm(1), Duration::from_secs(5))?;
+    let p_snap_after = p_shard.snapshot()?;
+    assert_eq!(pool::branch::active_pin_count(&p_snap_after)?, 0);
+    assert_eq!(pool::branch::overlay_entry_count(&p_snap_after)?, 0);
+    let mut clean_followers = 0usize;
+    for f_shard in [&f1_shard, &f2_shard] {
+        let snap = f_shard.snapshot()?;
+        if pool::branch::active_pin_count(&snap)? == 0
+            && pool::branch::overlay_entry_count(&snap)? == 0
+        {
+            clean_followers += 1;
+        }
+    }
+    assert!(
+        clean_followers >= 1,
+        "at least quorum follower must converge to zero residual pins & overlays after delete"
+    );
+
+    for w in workers {
+        w.shutdown()?;
+    }
+    coord.shutdown();
     Ok(())
 }

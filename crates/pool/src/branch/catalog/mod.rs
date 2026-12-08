@@ -6,7 +6,7 @@ mod pin_cache;
 mod query;
 
 pub(crate) use mutate::record_main_preimage;
-pub(super) use mutate::record_main_preimage_op;
+pub(crate) use mutate::record_main_preimage_op;
 pub(crate) use pin_cache::{
     BranchPinPresenceCache, for_store as pin_cache_for_store,
     has_any_pins_cached_tx as has_any_branch_pins_cached_tx,
@@ -90,7 +90,7 @@ impl BranchStore {
     }
 
     /// Borrow the configured [`KvDurabilityPort`].
-    pub(super) fn bridge(&self) -> &dyn KvDurabilityPort {
+    pub(crate) fn bridge(&self) -> &dyn KvDurabilityPort {
         self.bridge.as_ref()
     }
 

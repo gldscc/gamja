@@ -133,8 +133,7 @@ impl Node {
     ) -> Result<Self> {
         let img = dir.join(format!("{name}.img"));
         drop(Pool::create_image(&img, 64 << 20, lim.clone())?);
-        let rt =
-            Owner::open_for_serving_with_fabric(&[img], None, lim.clone(), fabric)?.into_runtime();
+        let rt = Owner::open_for_serving_with_fabric(&[img], lim.clone(), fabric)?.into_runtime();
         let raw = rt.pool().raw_store();
         let (st, log) = (
             Arc::new(ReplState::new(raw.clone())),
@@ -457,7 +456,7 @@ fn chaos_gray_failure_nvme_slow_isolation_brake() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let img = dir.path().join("gray.img");
     drop(Pool::create_image(&img, 64 << 20, lim.clone())?);
-    let rt = Owner::open_for_serving(std::slice::from_ref(&img), None, lim.clone())?.into_runtime();
+    let rt = Owner::open_for_serving(std::slice::from_ref(&img), lim.clone())?.into_runtime();
     let w = Workers::start(&rt, 2);
     let (objs, ds, mut map) = (rt.user_objects(), DatasetId(3), BTreeMap::new());
     for i in 0..12u8 {
@@ -692,7 +691,7 @@ fn chaos_rolling_upgrade_feature_gate_under_load() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let img = dir.path().join("up.img");
     drop(Pool::create_image(&img, 64 << 20, lim.clone())?);
-    let rt = Owner::open_for_serving(&[img], None, lim)?.into_runtime();
+    let rt = Owner::open_for_serving(&[img], lim)?.into_runtime();
     let w = Workers::start(&rt, 2);
     let (stop, recs) = (
         Arc::new(AtomicBool::new(false)),

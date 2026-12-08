@@ -4,12 +4,13 @@
 //! - [`MediaClass::Hdd`] ALWAYS maps to strictly `1` Micro-Store per disk.
 //! - [`MediaClass::Ssd`] and [`MediaClass::Nvme`] map to `shards_override.unwrap_or(...)`
 //!   independent Micro-Stores, each backed by a self-contained 4-region block container
-//!   (when `approval_root` is `None`) or legacy approval directories with zero cross-shard lock contention.
+//!   with embedded approval lanes and zero cross-shard lock contention.
 #![forbid(unsafe_code)]
 
 mod health;
 mod provision;
 mod quorum_sync;
+mod shard;
 #[cfg(test)]
 mod tests;
 
@@ -84,7 +85,6 @@ pub struct DiskSpec {
 /// Configuration controlling Micro-Store provisioning per media class.
 #[derive(Clone, Debug)]
 pub struct MicroStoreConfig {
-    pub approval_root: Option<PathBuf>,
     pub limits: Limits,
     pub runtime_profile: StoreRuntimeProfile,
     pub nvme_shards_per_disk: usize,
@@ -96,7 +96,6 @@ impl Default for MicroStoreConfig {
         let limits = Limits::default();
         let runtime_profile = StoreRuntimeProfile::from_limits(&limits);
         Self {
-            approval_root: None,
             limits,
             runtime_profile,
             nvme_shards_per_disk: 1,
@@ -112,13 +111,6 @@ impl MicroStoreConfig {
         if self.nvme_shards_per_disk == 0 || self.ssd_shards_per_disk == 0 {
             return Err(Error::InvalidArgument(
                 "micro-store shards per disk must be >= 1".into(),
-            ));
-        }
-        if let Some(root) = &self.approval_root
-            && (!root.is_absolute() || root.as_os_str().is_empty())
-        {
-            return Err(Error::InvalidArgument(
-                "micro-store approval_root must be an absolute path".into(),
             ));
         }
         Ok(())
@@ -154,7 +146,7 @@ pub struct MicroStoreShard {
     pub media_class: MediaClass,
     pub replica_id: ReplicaId,
     pub slab_region: Arc<BlockSlabRegion>,
-    pub store: Arc<Store>,
+    pub(crate) store: Arc<Store>,
     /// First-class shared-approval serving [`Owner`] backed by this shard's embedded
     /// `BlockContainer` approval lanes (`ApprovalLane0` / `ApprovalLane1`).
     pub owner: Arc<Owner>,

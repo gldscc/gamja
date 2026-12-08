@@ -610,20 +610,16 @@ fn block_volume_catalog_snapshot_restore_reverts_post_snapshot_writes_and_guards
         &vec![0x77u8; SECTOR_BYTES],
     )?;
 
+    let bs = BranchStore::new(Arc::clone(&store));
     // Cross-volume restore attempt fails closed.
     assert!(matches!(
-        crate::block::restore_volume_cow_branch(Arc::clone(&store), None, vol_b, &snap_id),
+        crate::block::restore_volume_cow_branch(&bs, None, vol_b, &snap_id),
         Err(model::Error::InvalidArgument(_))
     ));
 
     // Restoring while vol_a is still Attached MUST fail closed with Conflict!
     assert!(matches!(
-        crate::block::restore_volume_cow_branch(
-            Arc::clone(&store),
-            Some(ShardId(3)),
-            vol_a,
-            &snap_id
-        ),
+        crate::block::restore_volume_cow_branch(&bs, Some(ShardId(3)), vol_a, &snap_id),
         Err(model::Error::Conflict(_))
     ));
     // Verify failed restore did NOT touch sector 0.
@@ -633,12 +629,7 @@ fn block_volume_catalog_snapshot_restore_reverts_post_snapshot_writes_and_guards
 
     // Detach vol_a, then execute real storage-layer snapshot restore!
     shard.detach(vol_a, epoch, att_a)?;
-    let restored = crate::block::restore_volume_cow_branch(
-        Arc::clone(&store),
-        Some(ShardId(3)),
-        vol_a,
-        &snap_id,
-    )?;
+    let restored = crate::block::restore_volume_cow_branch(&bs, Some(ShardId(3)), vol_a, &snap_id)?;
     assert_eq!(restored.volume_id, vol_a.to_hex());
     assert_eq!(restored.branch_id, snap_id.as_str());
     assert_eq!(restored.restored_sectors, 2); // sectors 0 and 1 restored
@@ -646,7 +637,7 @@ fn block_volume_catalog_snapshot_restore_reverts_post_snapshot_writes_and_guards
     assert!(restored.committed_generation > cloned.base_generation());
 
     // Reopen store and verify actual sector bytes on disk reverted cleanly!
-    drop((cloned, shard, store));
+    drop((bs, cloned, shard, store));
     let reopened = Arc::new(Store::new(
         Group::open(std::slice::from_ref(&img))?,
         Limits::default(),

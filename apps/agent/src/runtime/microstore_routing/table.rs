@@ -78,7 +78,7 @@ impl MicroStoreTableRouter {
             self.config.group_id,
         ));
         let runtime = TableRuntime::open_with_slab_and_maintenance(
-            Arc::clone(&shard.store),
+            shard.replicated_store().0,
             Arc::clone(shard.runtime()),
             self.config.clone(),
             Arc::clone(&self.slab),

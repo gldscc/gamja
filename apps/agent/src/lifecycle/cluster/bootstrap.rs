@@ -63,7 +63,7 @@ fn prepare_shard_lanes(
     for shard in shards.iter() {
         let group_id = derive_shard_group_id(config.group_id, shard.shard_id);
         let runtime = Arc::clone(shard.owner.runtime());
-        let store = Arc::clone(&shard.store);
+        let (store, _) = shard.replicated_store();
         let state = Arc::new(ReplState::new(Arc::clone(&store)));
         let catchup_dir = if shard.shard_id == 0 {
             config.catchup_directory.clone()

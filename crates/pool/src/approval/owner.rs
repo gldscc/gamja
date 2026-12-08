@@ -3,11 +3,7 @@ use super::{DrainedShared, Runtime};
 use crate::{Files, Pool};
 use contracts::{ObjectService, block::BlockOwner, routing::ShardId};
 use model::{DatasetId, Error, Result};
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-    time::Duration,
-};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 use volume::{Limits, Store, device::Group};
 
 /// Unified live serving owner for both regular images and raw block devices.
@@ -15,25 +11,19 @@ pub struct Owner(Arc<Runtime>);
 
 impl Owner {
     /// Open a bound Pool for live serving in one exclusive `Group` open.
-    /// Fails closed if `BINDING` is missing, approval lanes are missing/corrupt,
-    /// or a raw block device omits an explicit absolute `approval_dir`.
-    pub fn open_for_serving(
-        paths: &[PathBuf],
-        approval_dir: Option<&Path>,
-        limits: Limits,
-    ) -> Result<Self> {
-        Self::open_for_serving_with_fabric(paths, approval_dir, limits, None)
+    /// Fails closed if `BINDING` is missing or embedded approval lanes are missing/corrupt.
+    pub fn open_for_serving(paths: &[PathBuf], limits: Limits) -> Result<Self> {
+        Self::open_for_serving_with_fabric(paths, limits, None)
     }
 
     pub fn open_for_serving_with_fabric(
         paths: &[PathBuf],
-        approval_dir: Option<&Path>,
         limits: Limits,
         fabric: Option<Arc<replication::slab::SlabFabric>>,
     ) -> Result<Self> {
         let store = Pool::open_store(Group::open(paths)?, limits)?;
         crate::owner::lifecycle::approve_store_backings(&store)?;
-        Self::open_bound_store_with_fabric(store, approval_dir, fabric)
+        Self::open_bound_store_with_fabric(store, fabric)
     }
 
     /// Open a bound Pool for live serving with an explicit [`volume::StoreRuntimeProfile`]
@@ -41,22 +31,20 @@ impl Owner {
     /// and shared `NodeJournalAdmission`).
     pub fn open_for_serving_with_profile(
         paths: &[PathBuf],
-        approval_dir: Option<&Path>,
         limits: Limits,
         fabric: Option<Arc<replication::slab::SlabFabric>>,
         profile: &volume::StoreRuntimeProfile,
     ) -> Result<Self> {
         let store = Pool::open_store_with_profile(Group::open(paths)?, limits, profile)?;
         crate::owner::lifecycle::approve_store_backings(&store)?;
-        Self::open_bound_store_with_fabric(store, approval_dir, fabric)
+        Self::open_bound_store_with_fabric(store, fabric)
     }
 
     pub fn open_bound_store_with_fabric(
         store: Arc<Store>,
-        approval_dir: Option<&Path>,
         fabric: Option<Arc<replication::slab::SlabFabric>>,
     ) -> Result<Self> {
-        let bound = Pool::open_bound_shared_with_fabric(store, approval_dir, fabric)?;
+        let bound = Pool::open_bound_shared_with_fabric(store, fabric)?;
         bound.pool.reconcile_publication_outbox()?;
         Ok(Self(Runtime::from_shared_pool(bound)?))
     }

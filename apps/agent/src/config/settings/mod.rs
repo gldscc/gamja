@@ -133,12 +133,10 @@ impl StorageSettings {
 
     pub fn build_microstore_config(
         &self,
-        approval_root: Option<PathBuf>,
         limits: volume::Limits,
         runtime_profile: volume::StoreRuntimeProfile,
     ) -> pool::MicroStoreConfig {
         pool::MicroStoreConfig {
-            approval_root,
             limits,
             runtime_profile,
             nvme_shards_per_disk: self.nvme_shards_per_disk,

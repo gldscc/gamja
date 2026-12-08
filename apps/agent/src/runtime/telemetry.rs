@@ -34,7 +34,7 @@ impl AgentTelemetryEngine {
     pub fn open(config: &AgentConfig, router: Arc<MicroStoreRouter>) -> Result<Self> {
         let state_dir = resolve_telemetry_state_dir(config);
         let ring = Arc::new(TelemetryRingBuffer::open(&state_dir)?);
-        let primary_store = Arc::clone(&router.primary_shard().store);
+        let primary_store = router.primary_shard().replicated_store().0;
         let rollups = Arc::new(TelemetryRollupStore::new(primary_store, ring.clone()));
         Ok(Self {
             state_dir,
@@ -60,8 +60,8 @@ impl AgentTelemetryEngine {
         let mut seen = BTreeSet::new();
         let mut stores = Vec::new();
         for shard in self.router.shards().iter() {
-            if seen.insert(shard.store.id()) {
-                stores.push(Arc::clone(&shard.store));
+            if seen.insert(shard.store_id()) {
+                stores.push(shard.replicated_store().0);
             }
         }
         stores

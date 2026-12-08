@@ -22,10 +22,7 @@ use contracts::{
 };
 use model::{DatasetId, Error, ObjectCondition, Result};
 use placement::MediaClass;
-use pool::{
-    DiskSpec, MicroStoreConfig, MicroStoreRouter, ScrubConfig, branch::BranchStore,
-    gc::OnlineGcConfig,
-};
+use pool::{DiskSpec, MicroStoreConfig, MicroStoreRouter, ScrubConfig, gc::OnlineGcConfig};
 use std::{
     collections::BTreeMap,
     sync::{Arc, atomic::AtomicU32},
@@ -59,7 +56,6 @@ impl MultiDiskFixture {
         )?);
         let owner = Arc::new(pool::approval::Owner::open_for_serving(
             std::slice::from_ref(&primary_img),
-            None,
             limits.clone(),
         )?);
         let fabric = Arc::new(replication::slab::SlabFabric::open_embedded_image(
@@ -219,8 +215,8 @@ fn multidisk_tables_route_ddl_crud_directory_split_and_platform_ensure_without_p
 
     // Verify tid1 lives strictly on shard[1] and NOT on shard[0] or Disk 0 primary!
     let shards = fx.router.shards();
-    let shard0_eng = TableEngine::new(Arc::clone(&shards[0].store), Arc::clone(&fx.slab));
-    let shard1_eng = TableEngine::new(Arc::clone(&shards[1].store), Arc::clone(&fx.slab));
+    let shard0_eng = TableEngine::new(shards[0].replicated_store().0, Arc::clone(&fx.slab));
+    let shard1_eng = TableEngine::new(shards[1].replicated_store().0, Arc::clone(&fx.slab));
     let primary_eng = TableEngine::new(fx.owner.raw_store(), Arc::clone(&fx.slab));
     assert!(matches!(
         shard0_eng.get_table_schema(tid1),
@@ -553,8 +549,16 @@ fn multidisk_block_admin_owner_and_import_route_to_non_primary_shard() -> Result
 
     // vol1 MUST reside strictly on shard[1] and NEVER on shard[0] or Disk 0 primary.
     let shards = fx.router.shards();
-    assert!(pool::block::get_block_volume(&shards[1].store, Some(block_shard), vol1)?.is_some());
-    assert!(pool::block::get_block_volume(&shards[0].store, Some(block_shard), vol1)?.is_none());
+    assert!(
+        shards[1]
+            .get_block_volume(Some(block_shard), vol1)?
+            .is_some()
+    );
+    assert!(
+        shards[0]
+            .get_block_volume(Some(block_shard), vol1)?
+            .is_none()
+    );
     assert!(pool::block::get_block_volume(&fx.owner.raw_store(), None, vol1)?.is_none());
 
     // Cross-shard list_volumes enumerates both vol0 and vol1.
@@ -597,8 +601,16 @@ fn multidisk_block_admin_owner_and_import_route_to_non_primary_shard() -> Result
     )?;
     block_admin.check_import(import, ticket.revision, 1)?;
     block_admin.publish_import(import, ticket.revision, 1)?;
-    assert!(pool::block::get_block_volume(&shards[2].store, Some(block_shard), vol_imp)?.is_some());
-    assert!(pool::block::get_block_volume(&shards[0].store, Some(block_shard), vol_imp)?.is_none());
+    assert!(
+        shards[2]
+            .get_block_volume(Some(block_shard), vol_imp)?
+            .is_some()
+    );
+    assert!(
+        shards[0]
+            .get_block_volume(Some(block_shard), vol_imp)?
+            .is_none()
+    );
     Ok(())
 }
 
@@ -615,7 +627,7 @@ fn multidisk_s3_cow_branch_object_router_resolves_per_dataset_shard() -> Result<
 
     // Create branch on shard[1]'s BranchStore.
     let shards = fx.router.shards();
-    let bs = BranchStore::new(Arc::clone(&shards[1].store));
+    let bs = shards[1].branch_store();
     let branch_id = BranchId::parse("feat-s1")?;
     bs.create_branch(&CreateBranchReq {
         branch_id: branch_id.clone(),
@@ -988,11 +1000,11 @@ fn multidisk_sqs_store_router_shards_queue_cells_across_disks() -> Result<()> {
         let qhash = queue_hash(&qpk);
         let shards = fx.router.shards();
         let s0_store = sqs::cell::store::CellDurableStore::new(
-            Arc::clone(&shards[0].store),
+            shards[0].replicated_store().0,
             Arc::clone(&fx.slab),
         );
         let s1_store = sqs::cell::store::CellDurableStore::new(
-            Arc::clone(&shards[1].store),
+            shards[1].replicated_store().0,
             Arc::clone(&fx.slab),
         );
         let mut s0_count = 0usize;
@@ -1159,7 +1171,8 @@ fn multidisk_autorag_and_telemetry_aggregate_across_all_shards() -> Result<()> {
         .shards()
         .iter()
         .map(|s| {
-            s.store
+            s.replicated_store()
+                .0
                 .nonblocking_probe_stats()
                 .unwrap()
                 .devices

@@ -84,12 +84,9 @@ fn outbox_preserved_across_maintenance_and_recovered_for_user_and_system_without
     }
 
     {
-        let mut shared = Pool::open_shared::<(), 1>(
-            std::slice::from_ref(&image),
-            None,
-            volume::Limits::default(),
-        )
-        .unwrap();
+        let mut shared =
+            Pool::open_shared::<(), 1>(std::slice::from_ref(&image), volume::Limits::default())
+                .unwrap();
         while shared.checkpoint(16).unwrap().count() != 0 {}
         shared
             .drain_for_maintenance(Duration::from_secs(60))

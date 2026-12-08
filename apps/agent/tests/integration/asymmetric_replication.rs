@@ -92,7 +92,7 @@ pub(crate) fn open_shared_rt(image: &Path) -> Result<Arc<Runtime>> {
         [image.to_path_buf()],
     );
     loop {
-        match Owner::open_for_serving(&p, None, Limits::default()) {
+        match Owner::open_for_serving(&p, Limits::default()) {
             Ok(o) => return Ok(o.into_runtime()),
             Err(Error::Conflict(m)) if m.contains("already owned") && Instant::now() < dl => {
                 thread::sleep(Duration::from_millis(10));
@@ -435,7 +435,6 @@ fn prep_node(
         )
         .unwrap();
     }
-    let shards = root.join("shards");
     let peers_toml: String = peers.iter().map(|&(pi, pa)| format!(
         "\n[[replication.peers]]\nreplica_id=\"{}\"\nnode=\"node-{pi}\"\nrack=\"rack-{pi}\"\naddress=\"{pa}\"\nquorum=true\n",
         rid(pi as u8).to_hex()
@@ -447,12 +446,11 @@ fn prep_node(
             .unwrap()
     );
     let txt = format!(
-        "node_id=\"node-{idx}\"\nrack=\"rack-{idx}\"\nreplica_id=\"{}\"\ndevices=[{:?}]\nrpc_bind=\"{bind}\"\nheartbeat_interval_ms=5000\nmax_blocking_workers=4\nallow_console_admin=true\nbuckets_enabled=false\nshares_enabled=false\n{tls_l}[gc]\ninterval_secs=0\nscrub_interval_secs=0\n[block]\nshard=1\n[replication]\nreplica_id=\"{}\"\ngroup_id=\"{}\"\nrole=\"{role}\"\nterm=1\nshard_directory={:?}\ncatchup_directory={:?}\nmax_catchup_bytes={}\nrpc_timeout_ms=2500\n[replication.reconcile]\ngrace_window_secs=0\nsweep_interval_ms=0\nverify_checksums_on_scrub=true\n{peers_toml}",
+        "node_id=\"node-{idx}\"\nrack=\"rack-{idx}\"\nreplica_id=\"{}\"\ndevices=[{:?}]\nrpc_bind=\"{bind}\"\nheartbeat_interval_ms=5000\nmax_blocking_workers=4\nallow_console_admin=true\nbuckets_enabled=false\nshares_enabled=false\n{tls_l}[gc]\ninterval_secs=0\nscrub_interval_secs=0\n[block]\nshard=1\n[replication]\nreplica_id=\"{}\"\ngroup_id=\"{}\"\nrole=\"{role}\"\nterm=1\ncatchup_directory={:?}\nmax_catchup_bytes={}\nrpc_timeout_ms=2500\n[replication.reconcile]\ngrace_window_secs=0\nsweep_interval_ms=0\nverify_checksums_on_scrub=true\n{peers_toml}",
         rid(idx as u8).to_hex(),
         image.to_str().unwrap(),
         rid(idx as u8).to_hex(),
         gid(1).to_hex(),
-        shards.to_str().unwrap(),
         root.join("catchup").to_str().unwrap(),
         64u64 << 20
     );
@@ -670,7 +668,6 @@ fn three_node_daemon_mtls_quorum_sigkill_catchup_rs_bitrot_heal_and_auth() {
     for f in &ns {
         let owner = pool::approval::Owner::open_for_serving(
             std::slice::from_ref(&f.image),
-            None,
             Limits::default(),
         )
         .unwrap();
@@ -864,7 +861,6 @@ fn tier2_auto_seal_orphan_gc_real_tcp_and_prometheus_metrics() {
         ("GAMJA_TLS_DIR", super::test_pki().tls_dir_str()),
         ("GAMJA_EC_AUTO_SEAL_ENABLED", "true"),
         ("GAMJA_EC_AUTO_SEAL_INTERVAL_SECS", "45"),
-        ("GAMJA_EC_AUTO_SEAL_BANDWIDTH_MIB_S", "32"),
         ("GAMJA_EC_ORPHAN_GRACE_SECS", "180"),
         ("GAMJA_EC_ORPHAN_SCRUB_INTERVAL_SECS", "90"),
     ])
@@ -874,17 +870,16 @@ fn tier2_auto_seal_orphan_gc_real_tcp_and_prometheus_metrics() {
         (
             e.auto_seal_enabled,
             e.auto_seal_interval_secs,
-            e.auto_seal_bandwidth_mib_s,
             e.orphan_grace_secs,
             e.orphan_scrub_interval_secs
         ),
-        (true, 45, 32, 180, 90)
+        (true, 45, 180, 90)
     );
     assert!(
         env_cfg(&[
             ("GAMJA_DEVICES", &ps),
             ("GAMJA_TLS_DIR", super::test_pki().tls_dir_str()),
-            ("GAMJA_EC_AUTO_SEAL_BANDWIDTH_MIB_S", "0")
+            ("GAMJA_EC_AUTO_SEAL_INTERVAL_SECS", "99999")
         ])
         .is_err()
     );
@@ -897,7 +892,6 @@ fn tier2_auto_seal_orphan_gc_real_tcp_and_prometheus_metrics() {
     let ec_cfg = EcSettings {
         auto_seal_enabled: true,
         auto_seal_interval_secs: 60,
-        auto_seal_bandwidth_mib_s: 64,
         orphan_grace_secs: 1,
         orphan_scrub_interval_secs: 60,
     };
@@ -993,7 +987,8 @@ fn tier2_auto_seal_orphan_gc_real_tcp_and_prometheus_metrics() {
     let o_bytes = primary
         .microstore_router()
         .primary_shard()
-        .store
+        .replicated_store()
+        .0
         .block_container()
         .slab_region()
         .slot_written_bytes(orphan_slab.0, 0)
@@ -1027,7 +1022,8 @@ fn tier2_auto_seal_orphan_gc_real_tcp_and_prometheus_metrics() {
             .unwrap()
             .microstore_router()
             .primary_shard()
-            .store
+            .replicated_store()
+            .0
             .block_container()
             .slab_region()
             .slot_written_bytes(slab_id.0, vp.index)
@@ -1035,7 +1031,8 @@ fn tier2_auto_seal_orphan_gc_real_tcp_and_prometheus_metrics() {
             && primary
                 .microstore_router()
                 .primary_shard()
-                .store
+                .replicated_store()
+                .0
                 .block_container()
                 .slab_region()
                 .slot_written_bytes(orphan_slab.0, 0)
@@ -1084,13 +1081,11 @@ fn wave17b_agent_shares_single_node_wide_direct_peer_pool_and_zero_external_slab
         group_id: gid(17),
         role: gamja_agent::config::ReplicationRole::Primary,
         term: 1,
-        shard_directory: dir.path().join("repl-shards"),
         catchup_directory: dir.path().join("repl-clog"),
         max_catchup_bytes: replication::DEFAULT_MAX_CATCHUP_BYTES,
         rpc_timeout_ms: 2_000,
         backing_devices: Vec::new(),
         peers: Vec::new(),
-        erasure: contracts::replication::ErasureScheme::RS_2_1,
         reconcile: contracts::replication::ReconcilePolicy::default(),
     });
 
