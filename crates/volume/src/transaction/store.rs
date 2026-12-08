@@ -165,6 +165,11 @@ impl Store {
             inner: Arc::new(Inner {
                 journal: JournalBackings {
                     segments: std::array::from_fn(|_| OnceLock::new()),
+                    init_locks: std::array::from_fn(|_| parking_lot::Mutex::new(())),
+                    #[cfg(test)]
+                    init_after_prepare: parking_lot::Mutex::new(None),
+                    #[cfg(test)]
+                    init_lock_contended: parking_lot::Mutex::new(None),
                     approved_backings: OnceLock::new(),
                     node_admission: OnceLock::new(),
                 },
