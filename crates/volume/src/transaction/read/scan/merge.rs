@@ -19,6 +19,7 @@ pub(in crate::transaction) fn collect_scan_prefix(
     snapshot: &Snapshot,
     prefix: &[u8],
     after: Option<&[u8]>,
+    end_exclusive: Option<&[u8]>,
     limit: usize,
 ) -> Result<Scan> {
     let filter = &snapshot.filter;
@@ -28,14 +29,15 @@ pub(in crate::transaction) fn collect_scan_prefix(
         || limit > tree::MAX_SCAN
         || prefix.len() > tree::MAX_KEY_BYTES
         || after.is_some_and(|key| key.len() > tree::MAX_KEY_BYTES)
+        || end_exclusive.is_some_and(|key| key.len() > tree::MAX_KEY_BYTES)
     {
         return Err(Error::InvalidArgument(
             "raw scan must contain 1..=128 entries".into(),
         ));
     }
-    if after.is_some_and(|a| a >= prefix && !a.starts_with(prefix))
-        || (!overlay.has_live_prefix(prefix) && !filter.may_contain_prefix(prefix))
-    {
+    let empty_range = after.is_some_and(|a| a >= prefix && !a.starts_with(prefix))
+        || end_exclusive.is_some_and(|end| end <= prefix || after.is_some_and(|a| a >= end));
+    if empty_range || (!overlay.has_live_prefix(prefix) && !filter.may_contain_prefix(prefix)) {
         let lease = inner.reserve(ALLOCATION_OVERHEAD, Class::General)?;
         return Ok(Scan {
             page: tree::ScanPage {
@@ -53,6 +55,7 @@ pub(in crate::transaction) fn collect_scan_prefix(
     let mut state = PrefixScanState {
         prefix,
         after,
+        end_exclusive,
         limit,
         max_result_bytes,
         lease: &mut lease,
@@ -77,9 +80,9 @@ fn scan_prefix_overlay_only(
 ) -> Result<bool> {
     let mut overlay_iter = prefix_overlay_iter(overlay, state.prefix, state.after);
     let mut next_overlay = || -> Option<(&[u8], &[u8])> {
-        overlay_iter
-            .next()
-            .filter(|(key, _)| key.starts_with(state.prefix))
+        overlay_iter.next().filter(|(key, _)| {
+            key.starts_with(state.prefix) && state.end_exclusive.is_none_or(|end| *key < end)
+        })
     };
     while state.entries.len() < state.limit {
         let Some((key, value)) = next_overlay() else {
@@ -94,7 +97,9 @@ fn scan_prefix_overlay_only(
 fn scan_prefix_tree_only(snapshot: &Snapshot, state: &mut PrefixScanState<'_>) -> Result<bool> {
     let mut cursor = snapshot.tree.cursor_prefix(state.prefix, state.after)?;
     while state.entries.len() < state.limit {
-        let Some((key, value)) = cursor.next_prefix_where(snapshot, state.prefix, |_| true)? else {
+        let Some((key, value)) =
+            cursor.next_prefix_where(snapshot, state.prefix, state.end_exclusive, |_| true)?
+        else {
             break;
         };
         let row = retain_row(&snapshot.inner, &key, &value)?;
@@ -102,7 +107,7 @@ fn scan_prefix_tree_only(snapshot: &Snapshot, state: &mut PrefixScanState<'_>) -
     }
     Ok(state.entries.len() == state.limit
         && cursor
-            .next_prefix_where(snapshot, state.prefix, |_| true)?
+            .next_prefix_where(snapshot, state.prefix, state.end_exclusive, |_| true)?
             .is_some())
 }
 
@@ -112,16 +117,18 @@ fn scan_prefix_merged(snapshot: &Snapshot, state: &mut PrefixScanState<'_>) -> R
     let mut cursor = snapshot.tree.cursor_prefix(state.prefix, state.after)?;
     let mut overlay_iter = prefix_overlay_iter(overlay, state.prefix, state.after);
     let mut next_overlay = || -> Option<(&[u8], &[u8])> {
-        overlay_iter
-            .next()
-            .filter(|(key, _)| key.starts_with(state.prefix))
+        overlay_iter.next().filter(|(key, _)| {
+            key.starts_with(state.prefix) && state.end_exclusive.is_none_or(|end| *key < end)
+        })
     };
     let mut overlay_next = next_overlay();
     let mut stored: Option<Row> = None;
     let next_stored = |cur: &mut tree::Cursor| -> Result<Option<Row>> {
-        cur.next_prefix_where(snapshot, state.prefix, |key| !overlay.contains_key(key))?
-            .map(|(k, v)| retain_row(inner, &k, &v))
-            .transpose()
+        cur.next_prefix_where(snapshot, state.prefix, state.end_exclusive, |key| {
+            !overlay.contains_key(key)
+        })?
+        .map(|(k, v)| retain_row(inner, &k, &v))
+        .transpose()
     };
 
     while state.entries.len() < state.limit {
@@ -153,7 +160,9 @@ fn scan_prefix_merged(snapshot: &Snapshot, state: &mut PrefixScanState<'_>) -> R
         && (overlay_next.is_some()
             || stored.is_some()
             || cursor
-                .next_prefix_where(snapshot, state.prefix, |key| !overlay.contains_key(key))?
+                .next_prefix_where(snapshot, state.prefix, state.end_exclusive, |key| {
+                    !overlay.contains_key(key)
+                })?
                 .is_some()))
 }
 

@@ -84,6 +84,7 @@ impl Cursor {
         &mut self,
         reader: &R,
         prefix: &[u8],
+        end_exclusive: Option<&[u8]>,
         mut include: impl FnMut(&[u8]) -> bool,
     ) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
         let result = (|| {
@@ -91,7 +92,9 @@ impl Cursor {
                 match entry.key {
                     Key::Inline(bytes) => {
                         let slice = bytes.as_slice();
-                        if !slice.starts_with(prefix) {
+                        if !slice.starts_with(prefix)
+                            || end_exclusive.is_some_and(|end| slice >= end)
+                        {
                             self.finished = true;
                             return Ok(None);
                         }
@@ -101,7 +104,9 @@ impl Cursor {
                     }
                     external => {
                         let key = external.read(reader)?;
-                        if !key.starts_with(prefix) {
+                        if !key.starts_with(prefix)
+                            || end_exclusive.is_some_and(|end| key.as_slice() >= end)
+                        {
                             self.finished = true;
                             return Ok(None);
                         }

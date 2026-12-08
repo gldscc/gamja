@@ -16,6 +16,16 @@ use std::ops::ControlFlow;
 use vector::spfresh::{CentroidDirectory, DIRECTORY_MAGIC, PostingList, PostingListId};
 use volume::{PageCursorIter, Snapshot, Transaction, tree::MAX_SCAN};
 
+/// Parameters for a bounded `volume::Snapshot` range scan over `[start_inclusive, end_exclusive)`.
+pub struct SnapshotRangeScan<'a> {
+    pub prefix: Option<&'a [u8]>,
+    pub start_inclusive: &'a [u8],
+    pub end_exclusive: Option<&'a [u8]>,
+    pub after_exclusive: Option<&'a [u8]>,
+    pub forward: bool,
+    pub page_limit: usize,
+}
+
 /// Scans keys in `[start_inclusive, end_exclusive)` (forward or reverse) across `volume::Snapshot`
 /// pages bounded by `volume::tree::MAX_SCAN` (`128`), invoking `visit(key, value) -> Ok(true_to_continue)`.
 pub fn scan_snapshot_range(
@@ -24,19 +34,73 @@ pub fn scan_snapshot_range(
     end_exclusive: Option<&[u8]>,
     after_exclusive: Option<&[u8]>,
     forward: bool,
-    mut visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
+    visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
 ) -> Result<()> {
+    let _ = scan_snapshot_range_limited(
+        snap,
+        SnapshotRangeScan {
+            prefix: None,
+            start_inclusive,
+            end_exclusive,
+            after_exclusive,
+            forward,
+            page_limit: MAX_SCAN,
+        },
+        visit,
+    )?;
+    Ok(())
+}
+
+/// Scans keys in `[opts.start_inclusive, opts.end_exclusive)` (forward or reverse) across
+/// `volume::Snapshot` pages bounded by `opts.page_limit.clamp(1, MAX_SCAN)`, invoking
+/// `visit(key, value) -> Ok(true_to_continue)`.
+///
+/// When `opts.forward` is true and `opts.prefix` is `Some(pfx)`, uses
+/// `snap.scan_prefix_until(pfx, cursor, opts.end_exclusive, limit)` so storage stops at the
+/// prefix or exclusive segment end before materializing values.
+/// Returns the total number of raw snapshot entries fetched across all storage calls.
+pub fn scan_snapshot_range_limited(
+    snap: &Snapshot,
+    opts: SnapshotRangeScan<'_>,
+    mut visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
+) -> Result<usize> {
+    let SnapshotRangeScan {
+        prefix,
+        start_inclusive,
+        end_exclusive,
+        after_exclusive,
+        forward,
+        page_limit,
+    } = opts;
+    if forward && prefix.is_some_and(|pfx| !snap.may_contain_prefix(pfx)) {
+        return Ok(0);
+    }
+    if let Some(end) = end_exclusive {
+        if start_inclusive >= end {
+            return Ok(0);
+        }
+        if forward && after_exclusive.is_some_and(|a| a >= end) {
+            return Ok(0);
+        }
+    }
+    if !forward && after_exclusive.is_some_and(|b| b <= start_inclusive) {
+        return Ok(0);
+    }
+
+    let limit = page_limit.clamp(1, MAX_SCAN);
+    let mut fetched_entries = 0usize;
     let mut cursor_buf = Vec::new();
     let mut has_cursor = true;
     if forward {
         match after_exclusive {
             Some(a) if a >= start_inclusive => cursor_buf.extend_from_slice(a),
             _ => {
-                if matches!(
-                    snap.get_with(start_inclusive, |val| visit(start_inclusive, val))?,
-                    Some(false)
-                ) {
-                    return Ok(());
+                if let Some(cont) = snap.get_with(start_inclusive, |val| {
+                    fetched_entries += 1;
+                    visit(start_inclusive, val)
+                })? && !cont
+                {
+                    return Ok(fetched_entries);
                 }
                 cursor_buf.extend_from_slice(start_inclusive);
             }
@@ -54,13 +118,18 @@ pub fn scan_snapshot_range(
     loop {
         let cursor = has_cursor.then_some(cursor_buf.as_slice());
         let page = if forward {
-            snap.scan(cursor, MAX_SCAN)?
+            if let Some(pfx) = prefix {
+                snap.scan_prefix_until(pfx, cursor, end_exclusive, limit)?
+            } else {
+                snap.scan(cursor, limit)?
+            }
         } else {
-            snap.scan_reverse(cursor, MAX_SCAN)?
+            snap.scan_reverse(cursor, limit)?
         };
         if page.entries.is_empty() {
             break;
         }
+        fetched_entries += page.entries.len();
         let mut stop = false;
         for (k, v) in &page.entries {
             if forward {
@@ -98,7 +167,7 @@ pub fn scan_snapshot_range(
             None => break,
         }
     }
-    Ok(())
+    Ok(fetched_entries)
 }
 
 /// Scans all `(key, value)` pairs strictly matching `prefix` in a `volume::Snapshot`.
