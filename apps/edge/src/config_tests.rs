@@ -77,3 +77,54 @@ fn env_override_parses_cidrs_and_plaintext_mode() {
     assert_eq!(cfg.control_allowed_cidrs.len(), 2);
     assert_eq!(cfg.trusted_outer_cidrs.len(), 1);
 }
+
+#[test]
+fn reject_tcp_frontdoor_on_control_role_and_forbid_nfs_2049() {
+    use crate::tcp_config::TcpListenerConfig;
+
+    let pg = TcpListenerConfig::new(
+        "127.0.0.1:5432".parse().expect("addr"),
+        UpstreamTarget::new("gamja-gw-rdb:5432", "gamja-gw-rdb"),
+    );
+
+    // Control role MUST reject TCP data front-door fail-closed.
+    let mut control_cfg = valid_tls_config(EdgeRole::Control);
+    control_cfg.tcp.pgwire = Some(pg.clone());
+    assert!(control_cfg.validate().is_err());
+
+    // Data role accepts valid :5432 / :6379 listeners.
+    let mut data_cfg = valid_tls_config(EdgeRole::Data);
+    data_cfg.tcp.pgwire = Some(pg);
+    data_cfg.tcp.kvstore = Some(TcpListenerConfig::new(
+        "127.0.0.1:6379".parse().expect("addr"),
+        UpstreamTarget::new("gamja-gw-kvstore:6379", "gamja-gw-kvstore"),
+    ));
+    assert!(data_cfg.validate().is_ok());
+
+    // Port 2049 (NFS) is rejected on TCP bind, HTTP bind, and upstream targets.
+    let mut nfs_bind = valid_tls_config(EdgeRole::Data);
+    nfs_bind.tcp.pgwire = Some(TcpListenerConfig::new(
+        "127.0.0.1:2049".parse().expect("addr"),
+        UpstreamTarget::new("gamja-gw-rdb:5432", "gamja-gw-rdb"),
+    ));
+    assert!(nfs_bind.validate().is_err());
+
+    let mut nfs_upstream = valid_tls_config(EdgeRole::Data);
+    nfs_upstream.tcp.kvstore = Some(TcpListenerConfig::new(
+        "127.0.0.1:6379".parse().expect("addr"),
+        UpstreamTarget::new("gamja-gw-nfs:2049", "gamja-gw-nfs"),
+    ));
+    assert!(nfs_upstream.validate().is_err());
+
+    // Unknown TOML NFS fields fail closed via deny_unknown_fields.
+    let nfs_toml = "role = \"data\"\n[tcp]\nnfs_bind = \"0.0.0.0:2049\"\n";
+    assert!(toml::from_str::<EdgeConfig>(nfs_toml).is_err());
+
+    // Forbidden NFS env vars fail closed.
+    let mut env_cfg = valid_tls_config(EdgeRole::Data);
+    assert!(
+        env_cfg
+            .apply_env(|k| (k == "GAMJA_EDGE_NFS_BIND").then(|| "0.0.0.0:2049".into()))
+            .is_err()
+    );
+}

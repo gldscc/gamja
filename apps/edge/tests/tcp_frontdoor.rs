@@ -1,0 +1,621 @@
+#![forbid(unsafe_code)]
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use gamja_edge::config::{DownstreamTlsMode, EdgeConfig, UpstreamTarget};
+use gamja_edge::probes::EdgeMetrics;
+use gamja_edge::router::EdgeRole;
+use gamja_edge::tcp_config::{TcpListenerConfig, TcpProtocol};
+use gamja_edge::tcp_frontdoor::{
+    PG_SSL_REQUEST, PerIpTracker, TcpFrontdoorService, TcpFrontdoorShared, serve_tcp_listener,
+};
+use gamja_edge::tls::{
+    UpstreamCertStore, build_downstream_rustls_server_config, install_rustls_ring_provider,
+};
+use gamja_edge::{build_proxy_server, run as run_cli, serve_with_shutdown};
+use http::StatusCode;
+use pki::{CaAuthority, PeerRole};
+use rustls::pki_types::ServerName;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Notify, Semaphore, watch};
+use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+struct TestPki {
+    ca_pem: Vec<u8>,
+    edge_cert_pem: Vec<u8>,
+    edge_key_pem: Vec<u8>,
+    edge_cert_gen2_pem: Vec<u8>,
+    edge_key_gen2_pem: Vec<u8>,
+    ext_cert_pem: Vec<u8>,
+    ext_key_pem: Vec<u8>,
+    upstream_cert_pem: Vec<u8>,
+    upstream_key_pem: Vec<u8>,
+}
+
+impl TestPki {
+    fn generate() -> Self {
+        install_rustls_ring_provider();
+        let now = model::time::now_secs();
+        let (root, ca) = CaAuthority::generate("edge-tcp-test-ca", now).expect("ca");
+        let ip = [IpAddr::V4(Ipv4Addr::LOCALHOST)];
+        let (edge_c1, edge_k1, _) =
+            common::issue_cert(&ca, PeerRole::Edge, 10, "gamja-edge-1", &[], &[]);
+        let (edge_c2, edge_k2, _) =
+            common::issue_cert(&ca, PeerRole::Edge, 11, "gamja-edge-2", &[], &[]);
+        let ext_dns: Vec<String> = [
+            "localhost",
+            "pg-a.gamja.local",
+            "kv-a.gamja.local",
+            "kv-b.gamja.local",
+            "evil.gamja.local",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let (ext_c, ext_k, _) =
+            common::issue_cert(&ca, PeerRole::GatewayS3, 20, "edge-ext", &ext_dns, &ip);
+        let up_dns: Vec<String> = ["gamja-gw-rdb", "gamja-gw-kvstore", "localhost"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let (up_c, up_k, _) =
+            common::issue_cert(&ca, PeerRole::GatewayS3, 30, "gamja-gw-up", &up_dns, &ip);
+        Self {
+            ca_pem: root.cert_pem.into_bytes(),
+            edge_cert_pem: edge_c1.into_bytes(),
+            edge_key_pem: edge_k1.into_bytes(),
+            edge_cert_gen2_pem: edge_c2.into_bytes(),
+            edge_key_gen2_pem: edge_k2.into_bytes(),
+            ext_cert_pem: ext_c.into_bytes(),
+            ext_key_pem: ext_k.into_bytes(),
+            upstream_cert_pem: up_c.into_bytes(),
+            upstream_key_pem: up_k.into_bytes(),
+        }
+    }
+
+    fn client_connector(&self) -> TlsConnector {
+        let cfg = pki::tls::client_tls_ca(&self.ca_pem).expect("client tls");
+        TlsConnector::from(cfg)
+    }
+
+    fn upstream_mtls_acceptor(&self) -> TlsAcceptor {
+        pki::tls::server_with_client_auth(
+            &self.upstream_cert_pem,
+            &self.upstream_key_pem,
+            &self.ca_pem,
+            false,
+        )
+        .expect("upstream mtls server")
+    }
+
+    fn ext_server_tls(&self, dir: &tempfile::TempDir) -> Arc<rustls::ServerConfig> {
+        let cert_path = dir.path().join("ext.crt");
+        let key_path = dir.path().join("ext.key");
+        model::fs::atomic_write(&cert_path, &self.ext_cert_pem, None).expect("write ext cert");
+        model::fs::atomic_write(&key_path, &self.ext_key_pem, None).expect("write ext key");
+        build_downstream_rustls_server_config(&cert_path, &key_path).expect("ext server tls")
+    }
+
+    fn cert_store(&self) -> Arc<UpstreamCertStore> {
+        Arc::new(
+            UpstreamCertStore::from_pem_slices(
+                &self.edge_cert_pem,
+                &self.edge_key_pem,
+                &self.ca_pem,
+            )
+            .expect("cert store"),
+        )
+    }
+}
+
+/// Spawn a mock upstream mTLS server (optionally requiring PostgreSQL `SSLRequest` first).
+async fn spawn_mtls_upstream(
+    acceptor: TlsAcceptor,
+    expect_pg_ssl_request: bool,
+    reply_prefix: &'static [u8],
+    hits: Arc<AtomicUsize>,
+    hold: Option<Arc<Notify>>,
+) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = streaming::net::accept_resilient(&listener).await;
+            let acceptor = acceptor.clone();
+            let hits = Arc::clone(&hits);
+            let hold = hold.clone();
+            tokio::spawn(async move {
+                if expect_pg_ssl_request {
+                    let mut hdr = [0u8; 8];
+                    if stream.read_exact(&mut hdr).await.is_err() || hdr != PG_SSL_REQUEST {
+                        return;
+                    }
+                    if stream.write_all(b"S").await.is_err() || stream.flush().await.is_err() {
+                        return;
+                    }
+                }
+                let Ok(mut tls) = acceptor.accept(stream).await else {
+                    return;
+                };
+                // Verify mTLS client certificate was presented by gamja-edge (PeerRole::Edge).
+                let has_peer_cert = tls
+                    .get_ref()
+                    .1
+                    .peer_certificates()
+                    .is_some_and(|c| !c.is_empty());
+                if !has_peer_cert {
+                    return;
+                }
+                hits.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 128];
+                let Ok(n) = tls.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let mut out = Vec::from(reply_prefix);
+                out.extend_from_slice(&buf[..n]);
+                let _ = tls.write_all(&out).await;
+                let _ = tls.flush().await;
+                if let Some(gate) = hold {
+                    gate.notified().await;
+                }
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn pgwire_sslrequest_and_pg17_direct_tls_and_plaintext_rejection() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pki = TestPki::generate();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let upstream_addr = spawn_mtls_upstream(
+        pki.upstream_mtls_acceptor(),
+        true,
+        b"PG:",
+        Arc::clone(&hits),
+        None,
+    )
+    .await;
+
+    let cert_store = pki.cert_store();
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let front_addr = listener.local_addr().expect("addr");
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let metrics = EdgeMetrics::new(true, cert_store.generation());
+    let shared = Arc::new(TcpFrontdoorShared {
+        protocol: TcpProtocol::Pgwire,
+        listener_cfg: TcpListenerConfig::new(
+            front_addr,
+            UpstreamTarget::new(upstream_addr.to_string(), "gamja-gw-rdb"),
+        ),
+        server_tls: pki.ext_server_tls(&dir),
+        upstream_certs: Some(Arc::clone(&cert_store)),
+        upstream_tls: true,
+        semaphore: Arc::new(Semaphore::new(64)),
+        per_ip: PerIpTracker::new(16),
+        preauth_timeout: Duration::from_secs(2),
+        connect_timeout: Duration::from_secs(2),
+        drain_timeout: Duration::from_secs(2),
+        metrics: Arc::clone(&metrics),
+    });
+    let server_task = tokio::spawn(serve_tcp_listener(listener, shared, shutdown_rx));
+
+    // 1. PostgreSQL v3 SSLRequest STARTTLS happy path
+    {
+        let mut raw = TcpStream::connect(front_addr).await.expect("connect");
+        raw.write_all(&PG_SSL_REQUEST).await.expect("write sslreq");
+        let mut ack = [0u8; 1];
+        raw.read_exact(&mut ack).await.expect("read ack");
+        assert_eq!(ack, *b"S");
+        let sni = ServerName::try_from("pg-a.gamja.local".to_string()).expect("sni");
+        let mut tls = pki.client_connector().connect(sni, raw).await.expect("tls");
+        tls.write_all(b"SELECT 1").await.expect("write");
+        let mut resp = [0u8; 11];
+        tls.read_exact(&mut resp).await.expect("read");
+        assert_eq!(&resp, b"PG:SELECT 1");
+    }
+
+    // 2. Rotate upstream PeerRole::Edge cert via ArcSwap and verify PG17 direct TLS (0x16)
+    let next_gen = cert_store
+        .rotate_from_pem(&pki.edge_cert_gen2_pem, &pki.edge_key_gen2_pem)
+        .expect("rotate");
+    assert_eq!(next_gen, 2);
+    {
+        let raw = TcpStream::connect(front_addr).await.expect("connect");
+        let sni = ServerName::try_from("pg-a.gamja.local".to_string()).expect("sni");
+        let mut tls = pki
+            .client_connector()
+            .connect(sni, raw)
+            .await
+            .expect("pg17 direct tls");
+        tls.write_all(b"SELECT 2").await.expect("write");
+        let mut resp = [0u8; 11];
+        tls.read_exact(&mut resp).await.expect("read");
+        assert_eq!(&resp, b"PG:SELECT 2");
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+    // 3. Plaintext StartupMessage MUST be rejected fail-closed (never forwarded)
+    {
+        let mut raw = TcpStream::connect(front_addr).await.expect("connect");
+        // len=24, protocol=3.0 (0x00030000), "user\0postgres\0\0"
+        let startup: [u8; 24] = [
+            0, 0, 0, 24, 0, 3, 0, 0, b'u', b's', b'e', b'r', 0, b'p', b'o', b's', b't', b'g', b'r',
+            b'e', b's', 0, 0, 0,
+        ];
+        raw.write_all(&startup).await.expect("write startup");
+        let mut buf = [0u8; 16];
+        let n = raw.read(&mut buf).await.unwrap_or(0);
+        assert_eq!(
+            n, 0,
+            "plaintext pgwire StartupMessage must be dropped fail-closed"
+        );
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+    let _ = shutdown_tx.send(true);
+    server_task.await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn kvstore_direct_tls_sni_routing_and_unknown_sni_and_plaintext_rejection() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pki = TestPki::generate();
+    let hits_a = Arc::new(AtomicUsize::new(0));
+    let hits_b = Arc::new(AtomicUsize::new(0));
+    let up_a = spawn_mtls_upstream(
+        pki.upstream_mtls_acceptor(),
+        false,
+        b"A:",
+        Arc::clone(&hits_a),
+        None,
+    )
+    .await;
+    let up_b = spawn_mtls_upstream(
+        pki.upstream_mtls_acceptor(),
+        false,
+        b"B:",
+        Arc::clone(&hits_b),
+        None,
+    )
+    .await;
+
+    let mut sni_routes = BTreeMap::new();
+    sni_routes.insert(
+        "kv-a.gamja.local".into(),
+        UpstreamTarget::new(up_a.to_string(), "gamja-gw-kvstore"),
+    );
+    sni_routes.insert(
+        "kv-b.gamja.local".into(),
+        UpstreamTarget::new(up_b.to_string(), "gamja-gw-kvstore"),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let front_addr = listener.local_addr().expect("addr");
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let shared = Arc::new(TcpFrontdoorShared {
+        protocol: TcpProtocol::Kvstore,
+        listener_cfg: TcpListenerConfig {
+            bind: front_addr,
+            default_upstream: UpstreamTarget::new(up_a.to_string(), "gamja-gw-kvstore"),
+            sni_routes,
+        },
+        server_tls: pki.ext_server_tls(&dir),
+        upstream_certs: Some(pki.cert_store()),
+        upstream_tls: true,
+        semaphore: Arc::new(Semaphore::new(64)),
+        per_ip: PerIpTracker::new(16),
+        preauth_timeout: Duration::from_secs(2),
+        connect_timeout: Duration::from_secs(2),
+        drain_timeout: Duration::from_secs(2),
+        metrics: EdgeMetrics::new(true, 1),
+    });
+    let server_task = tokio::spawn(serve_tcp_listener(listener, shared, shutdown_rx));
+
+    // Route A
+    {
+        let raw = TcpStream::connect(front_addr).await.expect("connect");
+        let sni = ServerName::try_from("kv-a.gamja.local".to_string()).expect("sni");
+        let mut tls = pki
+            .client_connector()
+            .connect(sni, raw)
+            .await
+            .expect("tls A");
+        tls.write_all(b"PING").await.expect("write");
+        let mut resp = [0u8; 6];
+        tls.read_exact(&mut resp).await.expect("read");
+        assert_eq!(&resp, b"A:PING");
+    }
+    // Route B
+    {
+        let raw = TcpStream::connect(front_addr).await.expect("connect");
+        let sni = ServerName::try_from("kv-b.gamja.local".to_string()).expect("sni");
+        let mut tls = pki
+            .client_connector()
+            .connect(sni, raw)
+            .await
+            .expect("tls B");
+        tls.write_all(b"PING").await.expect("write");
+        let mut resp = [0u8; 6];
+        tls.read_exact(&mut resp).await.expect("read");
+        assert_eq!(&resp, b"B:PING");
+    }
+    assert_eq!(hits_a.load(Ordering::SeqCst), 1);
+    assert_eq!(hits_b.load(Ordering::SeqCst), 1);
+
+    // Unknown SNI rejected fail-closed
+    {
+        let raw = TcpStream::connect(front_addr).await.expect("connect");
+        let sni = ServerName::try_from("evil.gamja.local".to_string()).expect("sni");
+        assert!(pki.client_connector().connect(sni, raw).await.is_err());
+    }
+
+    // Plaintext RESP rejected fail-closed
+    {
+        let mut raw = TcpStream::connect(front_addr).await.expect("connect");
+        raw.write_all(b"*1\r\n$4\r\nPING\r\n").await.expect("write");
+        let mut buf = [0u8; 16];
+        let n = raw.read(&mut buf).await.unwrap_or(0);
+        assert_eq!(n, 0, "plaintext RESP must be dropped fail-closed");
+    }
+    assert_eq!(hits_a.load(Ordering::SeqCst), 1);
+    assert_eq!(hits_b.load(Ordering::SeqCst), 1);
+
+    let _ = shutdown_tx.send(true);
+    server_task.await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn preauth_timeout_per_ip_cap_and_global_semaphore_release_slots() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pki = TestPki::generate();
+    let hold = Arc::new(Notify::new());
+    let hits = Arc::new(AtomicUsize::new(0));
+    let up = spawn_mtls_upstream(
+        pki.upstream_mtls_acceptor(),
+        false,
+        b"OK:",
+        Arc::clone(&hits),
+        Some(Arc::clone(&hold)),
+    )
+    .await;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let front_addr = listener.local_addr().expect("addr");
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let semaphore = Arc::new(Semaphore::new(2));
+    let per_ip = PerIpTracker::new(2);
+    let metrics = EdgeMetrics::new(true, 1);
+    let shared = Arc::new(TcpFrontdoorShared {
+        protocol: TcpProtocol::Kvstore,
+        listener_cfg: TcpListenerConfig::new(
+            front_addr,
+            UpstreamTarget::new(up.to_string(), "gamja-gw-kvstore"),
+        ),
+        server_tls: pki.ext_server_tls(&dir),
+        upstream_certs: Some(pki.cert_store()),
+        upstream_tls: true,
+        semaphore: Arc::clone(&semaphore),
+        per_ip: Arc::clone(&per_ip),
+        preauth_timeout: Duration::from_millis(80),
+        connect_timeout: Duration::from_secs(2),
+        drain_timeout: Duration::from_secs(2),
+        metrics: Arc::clone(&metrics),
+    });
+    let server_task = tokio::spawn(serve_tcp_listener(listener, shared, shutdown_rx));
+
+    // 1. Stalled pre-auth client is dropped after preauth_timeout and releases slot
+    {
+        let mut stalled = TcpStream::connect(front_addr).await.expect("connect");
+        let mut buf = [0u8; 8];
+        let res = tokio::time::timeout(Duration::from_secs(1), stalled.read(&mut buf))
+            .await
+            .expect("must close before 1s");
+        assert_eq!(res.unwrap_or(0), 0);
+    }
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(per_ip.active_for(IpAddr::V4(Ipv4Addr::LOCALHOST)), 0);
+    assert_eq!(semaphore.available_permits(), 2);
+
+    // 2. Open 2 active TLS connections -> 3rd is dropped immediately by cap/semaphore
+    let sni = || ServerName::try_from("kv-a.gamja.local".to_string()).expect("sni");
+    let mut c1 = pki
+        .client_connector()
+        .connect(sni(), TcpStream::connect(front_addr).await.expect("c1"))
+        .await
+        .expect("tls1");
+    c1.write_all(b"1").await.expect("w1");
+    let mut r1 = [0u8; 4];
+    c1.read_exact(&mut r1).await.expect("r1");
+
+    let mut c2 = pki
+        .client_connector()
+        .connect(sni(), TcpStream::connect(front_addr).await.expect("c2"))
+        .await
+        .expect("tls2");
+    c2.write_all(b"2").await.expect("w2");
+    let mut r2 = [0u8; 4];
+    c2.read_exact(&mut r2).await.expect("r2");
+
+    assert_eq!(per_ip.active_for(IpAddr::V4(Ipv4Addr::LOCALHOST)), 2);
+    assert_eq!(semaphore.available_permits(), 0);
+
+    // 3rd connection must fail immediately before TLS handshake
+    let raw3 = TcpStream::connect(front_addr).await.expect("c3");
+    assert!(pki.client_connector().connect(sni(), raw3).await.is_err());
+
+    // Close c1 and c2 -> RAII guards release slots cleanly
+    drop(c1);
+    drop(c2);
+    hold.notify_waiters();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        if per_ip.active_for(IpAddr::V4(Ipv4Addr::LOCALHOST)) == 0
+            && semaphore.available_permits() == 2
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(per_ip.active_for(IpAddr::V4(Ipv4Addr::LOCALHOST)), 0);
+    assert_eq!(per_ip.tracked_ips(), 0);
+    assert_eq!(semaphore.available_permits(), 2);
+
+    let _ = shutdown_tx.send(true);
+    server_task.await.expect("shutdown");
+}
+
+#[test]
+fn control_role_rejects_tcp_frontdoor_in_check_config_and_runtime() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pki = TestPki::generate();
+    let cfg_path = dir.path().join("control-tcp.toml");
+    let ca_path = dir.path().join("ca.crt");
+    let cert_path = dir.path().join("edge.crt");
+    let key_path = dir.path().join("edge.key");
+    model::fs::atomic_write(&ca_path, &pki.ca_pem, None).expect("ca");
+    model::fs::atomic_write(&cert_path, &pki.edge_cert_pem, None).expect("cert");
+    model::fs::atomic_write(&key_path, &pki.edge_key_pem, None).expect("key");
+
+    let toml_body = format!(
+        "role = \"control\"\n\
+         upstream_ca_path = {:?}\n\
+         upstream_cert_path = {:?}\n\
+         upstream_key_path = {:?}\n\
+         [tcp.pgwire]\n\
+         bind = \"127.0.0.1:5432\"\n\
+         [tcp.pgwire.default_upstream]\n\
+         addr = \"gamja-gw-rdb:5432\"\n\
+         sni = \"gamja-gw-rdb\"\n",
+        ca_path, cert_path, key_path
+    );
+    model::fs::atomic_write(&cfg_path, toml_body.as_bytes(), None).expect("write toml");
+
+    // 1. CLI `check-config --role control` fails closed
+    let args = vec![
+        "gamja-edge".into(),
+        "check-config".into(),
+        "--role".into(),
+        "control".into(),
+        cfg_path.into_os_string(),
+    ];
+    assert!(run_cli(&args).is_err());
+
+    // 2. Runtime `build_proxy_server` and `TcpFrontdoorService::bind` fail closed on Control
+    let mut cfg = EdgeConfig::for_role(EdgeRole::Control);
+    cfg.upstream_ca_path = Some(ca_path);
+    cfg.upstream_cert_path = Some(cert_path);
+    cfg.upstream_key_path = Some(key_path);
+    cfg.tcp.pgwire = Some(TcpListenerConfig::new(
+        common::free_loopback_addr(),
+        UpstreamTarget::new("gamja-gw-rdb:5432", "gamja-gw-rdb"),
+    ));
+    let metrics = EdgeMetrics::new(false, 1);
+    assert!(build_proxy_server(&cfg, Some(pki.cert_store()), Arc::clone(&metrics)).is_err());
+
+    let shared = Arc::new(TcpFrontdoorShared {
+        protocol: TcpProtocol::Pgwire,
+        listener_cfg: cfg.tcp.pgwire.clone().expect("pgwire"),
+        server_tls: pki.ext_server_tls(&dir),
+        upstream_certs: Some(pki.cert_store()),
+        upstream_tls: true,
+        semaphore: Arc::new(Semaphore::new(16)),
+        per_ip: PerIpTracker::new(8),
+        preauth_timeout: Duration::from_secs(1),
+        connect_timeout: Duration::from_secs(1),
+        drain_timeout: Duration::from_secs(1),
+        metrics,
+    });
+    assert!(TcpFrontdoorService::bind(EdgeRole::Control, shared).is_err());
+}
+
+#[tokio::test]
+async fn data_role_full_lifecycle_readyz_and_graceful_drain() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pki = TestPki::generate();
+    let ca_path = dir.path().join("ca.crt");
+    let cert_path = dir.path().join("edge.crt");
+    let key_path = dir.path().join("edge.key");
+    let ext_cert = dir.path().join("ext.crt");
+    let ext_key = dir.path().join("ext.key");
+    model::fs::atomic_write(&ca_path, &pki.ca_pem, None).expect("ca");
+    model::fs::atomic_write(&cert_path, &pki.edge_cert_pem, None).expect("cert");
+    model::fs::atomic_write(&key_path, &pki.edge_key_pem, None).expect("key");
+    model::fs::atomic_write(&ext_cert, &pki.ext_cert_pem, None).expect("ext cert");
+    model::fs::atomic_write(&ext_key, &pki.ext_key_pem, None).expect("ext key");
+
+    let hold = Arc::new(Notify::new());
+    let hits = Arc::new(AtomicUsize::new(0));
+    let up_pg = spawn_mtls_upstream(
+        pki.upstream_mtls_acceptor(),
+        true,
+        b"DRAIN:",
+        Arc::clone(&hits),
+        Some(Arc::clone(&hold)),
+    )
+    .await;
+
+    let http_addr = common::free_loopback_addr();
+    let probe_addr = common::free_loopback_addr();
+    let pg_addr = common::free_loopback_addr();
+
+    let mut cfg = EdgeConfig::for_role(EdgeRole::Data);
+    cfg.bind = http_addr;
+    cfg.metrics_bind = Some(probe_addr);
+    cfg.downstream_tls = DownstreamTlsMode::Tls {
+        cert_path: Some(ext_cert),
+        key_path: Some(ext_key),
+        auto_cert_dir: dir.path().join("auto"),
+    };
+    cfg.upstream_tls = true;
+    cfg.upstream_ca_path = Some(ca_path);
+    cfg.upstream_cert_path = Some(cert_path);
+    cfg.upstream_key_path = Some(key_path);
+    cfg.drain_timeout_seconds = 3;
+    cfg.tcp.pgwire = Some(TcpListenerConfig::new(
+        pg_addr,
+        UpstreamTarget::new(up_pg.to_string(), "gamja-gw-rdb"),
+    ));
+
+    let shutdown = Arc::new(Notify::new());
+    let shutdown_bg = Arc::clone(&shutdown);
+    let server_thread = std::thread::spawn(move || serve_with_shutdown(cfg, Some(shutdown_bg)));
+
+    // `/readyz` flips to 200 only once HTTP + TCP front-door listeners are serving.
+    common::wait_for_readyz(probe_addr, StatusCode::OK).await;
+
+    // Open an in-flight PG17 direct TLS session
+    let raw = TcpStream::connect(pg_addr).await.expect("connect pg");
+    let sni = ServerName::try_from("pg-a.gamja.local".to_string()).expect("sni");
+    let mut tls = pki.client_connector().connect(sni, raw).await.expect("tls");
+    tls.write_all(b"HI").await.expect("write");
+    let mut resp = [0u8; 8];
+    tls.read_exact(&mut resp).await.expect("read");
+    assert_eq!(&resp, b"DRAIN:HI");
+
+    // Trigger graceful shutdown -> `/readyz` immediately becomes 503 draining
+    shutdown.notify_one();
+    common::wait_for_readyz(probe_addr, StatusCode::SERVICE_UNAVAILABLE).await;
+
+    // Release in-flight connection so graceful drain finishes cleanly
+    drop(tls);
+    hold.notify_waiters();
+
+    let res = tokio::task::spawn_blocking(move || server_thread.join().expect("join"))
+        .await
+        .expect("blocking join");
+    assert!(res.is_ok(), "graceful drain must exit cleanly: {res:?}");
+}
