@@ -27,8 +27,25 @@ const fn default_active_requests() -> usize {
 const fn default_blocking_workers() -> usize {
     32
 }
+/// Minimum allowed per-request body size limit (4 KiB).
+pub const MIN_BODY_BYTES: usize = 4096;
+/// Hard ceiling for a single request body size limit (64 MiB).
+pub const MAX_BODY_BYTES_CEILING: usize = 64 * 1024 * 1024;
+/// Default process-wide aggregate buffered request body ceiling (64 MiB).
+pub const DEFAULT_MAX_INFLIGHT_BODY_BYTES: usize = 64 * 1024 * 1024;
+/// Hard ceiling for process-wide aggregate buffered request body memory (256 MiB).
+pub const MAX_INFLIGHT_BODY_BYTES_CEILING: usize = 256 * 1024 * 1024;
+/// Default pre-auth request body read deadline in seconds.
+pub const DEFAULT_BODY_READ_TIMEOUT_SECS: u64 = 10;
+
 const fn default_max_body_bytes() -> usize {
     20 * 1024 * 1024
+}
+const fn default_max_inflight_body_bytes() -> usize {
+    DEFAULT_MAX_INFLIGHT_BODY_BYTES
+}
+const fn default_body_read_timeout_secs() -> u64 {
+    DEFAULT_BODY_READ_TIMEOUT_SECS
 }
 const fn default_clock_skew_secs() -> u64 {
     300
@@ -63,6 +80,10 @@ pub struct SqsGatewayConfig {
     pub io_worker_threads: Option<usize>,
     #[serde(default = "default_max_body_bytes")]
     pub max_body_bytes: usize,
+    #[serde(default = "default_max_inflight_body_bytes")]
+    pub max_inflight_body_bytes: usize,
+    #[serde(default = "default_body_read_timeout_secs")]
+    pub body_read_timeout_seconds: u64,
     #[serde(default = "default_timeout_secs")]
     pub request_timeout_seconds: u64,
     #[serde(default = "default_drain_secs")]
@@ -89,6 +110,8 @@ impl Default for SqsGatewayConfig {
             max_blocking_workers: runtime.max_blocking_workers,
             io_worker_threads: runtime.io_worker_threads,
             max_body_bytes: default_max_body_bytes(),
+            max_inflight_body_bytes: default_max_inflight_body_bytes(),
+            body_read_timeout_seconds: default_body_read_timeout_secs(),
             request_timeout_seconds: default_timeout_secs(),
             drain_timeout_seconds: base.drain_timeout_seconds,
             agent_wait_seconds: base.agent_wait_seconds,
@@ -168,6 +191,21 @@ impl SqsGatewayConfig {
             &mut self.max_blocking_workers,
             "invalid GAMJA_SQS_MAX_BLOCKING_WORKERS",
         )?;
+        env.set_parsed(
+            "GAMJA_SQS_MAX_BODY_BYTES",
+            &mut self.max_body_bytes,
+            "invalid GAMJA_SQS_MAX_BODY_BYTES",
+        )?;
+        env.set_parsed(
+            "GAMJA_SQS_MAX_INFLIGHT_BODY_BYTES",
+            &mut self.max_inflight_body_bytes,
+            "invalid GAMJA_SQS_MAX_INFLIGHT_BODY_BYTES",
+        )?;
+        env.set_parsed(
+            "GAMJA_SQS_BODY_READ_TIMEOUT_SECONDS",
+            &mut self.body_read_timeout_seconds,
+            "invalid GAMJA_SQS_BODY_READ_TIMEOUT_SECONDS",
+        )?;
         Ok(())
     }
 
@@ -186,8 +224,12 @@ impl SqsGatewayConfig {
             || self.max_connections > 512
             || self.max_active_requests == 0
             || self.max_active_requests > 512
-            || !(4096..=64 * 1024 * 1024).contains(&self.max_body_bytes)
+            || !(MIN_BODY_BYTES..=MAX_BODY_BYTES_CEILING).contains(&self.max_body_bytes)
+            || self.max_inflight_body_bytes < self.max_body_bytes
+            || self.max_inflight_body_bytes > MAX_INFLIGHT_BODY_BYTES_CEILING
             || self.request_timeout_seconds == 0
+            || self.body_read_timeout_seconds == 0
+            || self.body_read_timeout_seconds > self.request_timeout_seconds
         {
             return Err(Error::InvalidArgument(
                 BaseSpec::SQS.invalid_limits_err.into(),
