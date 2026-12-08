@@ -84,7 +84,7 @@ impl LaneRelocation {
 impl Control {
     fn requested_lane_locked(
         &self,
-        store: &PlatformTableCsiStore,
+        store: &mut Ledger,
         request: &LaneRelocation,
     ) -> Result<(Volume, usize, RelocationRequest)> {
         request.validate()?;
@@ -92,7 +92,9 @@ impl Control {
         let change = &intent.change;
         let id = config::identity(&request.id)?;
         let writer = WriterIdentity::parse(&intent.node)?.writer;
-        let record = store.find(&change.volume)?.ok_or(Error::NotFound)?;
+        let record = store
+            .find_verified(&change.volume)?
+            .ok_or(Error::NotFound)?;
         if record.phase != Phase::Ready || record.generation != intent.generation {
             return Err(Error::Conflict(
                 "Block attachment changed before lane relocation".into(),
@@ -152,18 +154,18 @@ impl Control {
     ) -> Result<()> {
         let change = &request.intent.change;
         let (mut record, index, operation, needs_stage) = {
-            let store = self.store.lock();
-            let (record, index, operation) = self.requested_lane_locked(&store, &request)?;
+            let mut store = self.store.lock();
+            let (record, index, operation) = self.requested_lane_locked(&mut store, &request)?;
             self.lane_source(change)?;
-            self.move_target_locked(&store, &record, index, change)?;
+            self.move_target_locked(&mut store, &record, index, change)?;
             let needs_stage = Self::validate_prepare_state(&record, &request, catch_up)?;
             (record, index, operation, needs_stage)
         };
         let source = self.lane_source(change)?;
         self.admit_mutation()?;
         if needs_stage {
-            let store = self.store.lock();
-            self.move_target_locked(&store, &record, index, change)?;
+            let mut store = self.store.lock();
+            self.move_target_locked(&mut store, &record, index, change)?;
             record.attachment = Attachment::MovingLane {
                 request: request.clone(),
                 phase: LanePhase::Preparing,
@@ -191,8 +193,8 @@ impl Control {
         let request = held.request;
         let change = &request.intent.change;
         let (mut record, index, operation, target, bytes) = {
-            let store = self.store.lock();
-            let (record, index, operation) = self.requested_lane_locked(&store, &request)?;
+            let mut store = self.store.lock();
+            let (record, index, operation) = self.requested_lane_locked(&mut store, &request)?;
             if held.lane != index {
                 return Err(Error::InvalidArgument(
                     "held Block lane differs from the relocation".into(),
@@ -217,7 +219,7 @@ impl Control {
                     ));
                 }
             }
-            let (target, bytes) = self.move_target_locked(&store, &record, index, change)?;
+            let (target, bytes) = self.move_target_locked(&mut store, &record, index, change)?;
             (record, index, operation, target, bytes)
         };
         let source = self.lane_source(change)?;
@@ -256,15 +258,15 @@ impl Control {
             request: request.clone(),
             phase: LanePhase::Published,
         };
-        let store = self.store.lock();
-        Self::publish_move_locked(&store, &mut record, index, change)?;
+        let mut store = self.store.lock();
+        Self::publish_move_locked(&mut store, &mut record, index, change)?;
         Ok(Self::grant(record))
     }
 
     pub(in crate::controller) fn complete_lane(&self, resumed: ResumedLane) -> Result<()> {
         let mut record = {
-            let store = self.store.lock();
-            let (record, index, _) = self.requested_lane_locked(&store, &resumed.request)?;
+            let mut store = self.store.lock();
+            let (record, index, _) = self.requested_lane_locked(&mut store, &resumed.request)?;
             if record.routes.get(index) != Some(&resumed.request.intent.change.destination)
                 || resumed.grant.generation != record.generation
                 || resumed.grant.bytes != record.bytes
@@ -295,8 +297,10 @@ impl Control {
 
     pub(in crate::controller) fn rebind(&self, change: RouteChange) -> Result<()> {
         let (mut record, index, target, bytes) = {
-            let store = self.store.lock();
-            let record = store.find(&change.volume)?.ok_or(Error::NotFound)?;
+            let mut store = self.store.lock();
+            let record = store
+                .find_verified(&change.volume)?
+                .ok_or(Error::NotFound)?;
             if record.phase != Phase::Ready || record.attachment != Attachment::Detached {
                 return Err(Error::Conflict(
                     "detach the CSI volume before publishing a relocation".into(),
@@ -306,14 +310,14 @@ impl Control {
             if record.routes.get(index) == Some(&change.destination) {
                 return Ok(());
             }
-            let (target, bytes) = self.move_target_locked(&store, &record, index, &change)?;
+            let (target, bytes) = self.move_target_locked(&mut store, &record, index, &change)?;
             (record, index, target, bytes)
         };
         Self::verify_relocation_target(target, &record, bytes, &change)?;
         self.admit_mutation()?;
-        let store = self.store.lock();
-        self.move_target_locked(&store, &record, index, &change)?;
-        Self::publish_move_locked(&store, &mut record, index, &change)
+        let mut store = self.store.lock();
+        self.move_target_locked(&mut store, &record, index, &change)?;
+        Self::publish_move_locked(&mut store, &mut record, index, &change)
     }
 
     pub(in crate::controller) fn fence_live(&self, intent: LiveRelocation) -> Result<()> {
@@ -324,15 +328,17 @@ impl Control {
             ));
         }
         let mut record = {
-            let store = self.store.lock();
-            let record = store.find(&intent.change.volume)?.ok_or(Error::NotFound)?;
+            let mut store = self.store.lock();
+            let record = store
+                .find_verified(&intent.change.volume)?
+                .ok_or(Error::NotFound)?;
             if record.phase != Phase::Ready || record.generation != intent.generation {
                 return Err(Error::Conflict(
                     "Block attachment changed before relocation".into(),
                 ));
             }
             let index = intent.change.index(&record)?;
-            self.move_target_locked(&store, &record, index, &intent.change)?;
+            self.move_target_locked(&mut store, &record, index, &intent.change)?;
             match &record.attachment {
                 Attachment::Relocating {
                     intent: stored,
@@ -383,8 +389,10 @@ impl Control {
                 "writer generations exhausted".into(),
             ))?;
         let (mut record, index, pending_publish) = {
-            let store = self.store.lock();
-            let record = store.find(&intent.change.volume)?.ok_or(Error::NotFound)?;
+            let mut store = self.store.lock();
+            let record = store
+                .find_verified(&intent.change.volume)?
+                .ok_or(Error::NotFound)?;
             if record.phase != Phase::Ready {
                 return Err(Error::Conflict("Block volume is not ready".into()));
             }
@@ -394,7 +402,7 @@ impl Control {
                     intent: stored,
                     fenced: true,
                 } if stored == &intent && record.generation == intent.generation => {
-                    Some(self.move_target_locked(&store, &record, index, &intent.change)?)
+                    Some(self.move_target_locked(&mut store, &record, index, &intent.change)?)
                 }
                 Attachment::Attaching(node) | Attachment::Active(node)
                     if node == &intent.node
@@ -414,11 +422,11 @@ impl Control {
         if let Some((target, bytes)) = pending_publish {
             Self::verify_relocation_target(target, &record, bytes, &intent.change)?;
             self.admit_mutation()?;
-            let store = self.store.lock();
-            self.move_target_locked(&store, &record, index, &intent.change)?;
+            let mut store = self.store.lock();
+            self.move_target_locked(&mut store, &record, index, &intent.change)?;
             record.generation = generation;
             record.attachment = Attachment::Attaching(intent.node.clone());
-            Self::publish_move_locked(&store, &mut record, index, &intent.change)?;
+            Self::publish_move_locked(&mut store, &mut record, index, &intent.change)?;
         }
         if matches!(record.attachment, Attachment::Attaching(_)) {
             self.admit_mutation()?;
@@ -429,7 +437,7 @@ impl Control {
 
     fn move_target_locked(
         &self,
-        store: &PlatformTableCsiStore,
+        store: &mut Ledger,
         record: &Volume,
         index: usize,
         change: &RouteChange,
@@ -467,8 +475,7 @@ impl Control {
             .ok_or(Error::InvalidArgument(
                 "relocated stripe has no data range".into(),
             ))?;
-        let (_, reserved) = self.reserved_locked(store)?;
-        let mut destination_used = reserved.get(&target.route.pool).copied().unwrap_or(0);
+        let mut destination_used = store.pool_bytes(&target.route.pool)?;
         if matches!(&record.attachment, Attachment::MovingLane { request, phase }
             if *phase != LanePhase::Published && request.intent.change == *change)
         {
@@ -502,7 +509,7 @@ impl Control {
     }
 
     fn publish_move_locked(
-        store: &PlatformTableCsiStore,
+        store: &mut Ledger,
         record: &mut Volume,
         index: usize,
         change: &RouteChange,
