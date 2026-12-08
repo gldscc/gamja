@@ -14,9 +14,45 @@ use crate::{
     device::{AlignedPool, direct_io, frame_io as frames},
 };
 use model::lock_order::OrderedMutex;
+use std::cell::RefCell;
 #[allow(clippy::disallowed_types)]
 // Deliberate fail-closed panic fence for journal shard writer serialization.
 use std::sync::{Arc, Mutex, atomic::AtomicBool};
+
+thread_local! {
+    static HELD_EMBEDDED_INIT_LOCKS: RefCell<Vec<(usize, u16)>> = const { RefCell::new(Vec::new()) };
+}
+
+struct EmbeddedInitGuard<'a> {
+    _guard: parking_lot::MutexGuard<'a, ()>,
+    key: (usize, u16),
+}
+
+impl Drop for EmbeddedInitGuard<'_> {
+    fn drop(&mut self) {
+        HELD_EMBEDDED_INIT_LOCKS.with(|held| {
+            let mut held = held.borrow_mut();
+            if let Some(pos) = held.iter().rposition(|k| *k == self.key) {
+                held.swap_remove(pos);
+            }
+        });
+    }
+}
+
+fn store_init_lock_key(store: &Store, shard: u16) -> (usize, u16) {
+    (Arc::as_ptr(&store.inner) as usize, shard)
+}
+
+fn check_no_reentrant_init_lock(store: &Store, shard: u16) -> Result<()> {
+    let key = store_init_lock_key(store, shard);
+    let already_held = HELD_EMBEDDED_INIT_LOCKS.with(|held| held.borrow().contains(&key));
+    if already_held {
+        return Err(Error::Conflict(
+            "reentrant embedded shard initialization or open on the same Store".into(),
+        ));
+    }
+    Ok(())
+}
 
 fn lane_for_shard(shard: u16) -> Result<RingLane> {
     match shard {
@@ -28,6 +64,44 @@ fn lane_for_shard(shard: u16) -> Result<RingLane> {
     }
 }
 
+/// Acquire one embedded shard initialization lock, rejecting same-thread reentry
+/// before waiting so callbacks invoked under initialization cannot self-deadlock.
+///
+/// Lock order: `init_locks[lo]` -> `init_locks[hi]` (strictly ascending `lo < hi`),
+/// always acquired outside `Store::transaction` and `Store::Inner` ordered locks.
+fn lock_embedded_shard(store: &Store, shard: u16) -> Result<EmbeddedInitGuard<'_>> {
+    check_no_reentrant_init_lock(store, shard)?;
+    let lock = &store.inner.journal.init_locks[usize::from(shard)];
+    let guard = match lock.try_lock() {
+        Some(guard) => guard,
+        None => {
+            #[cfg(test)]
+            store.inner.journal.run_init_lock_contended(shard);
+            lock.lock()
+        }
+    };
+    let key = store_init_lock_key(store, shard);
+    HELD_EMBEDDED_INIT_LOCKS.with(|held| held.borrow_mut().push(key));
+    Ok(EmbeddedInitGuard { _guard: guard, key })
+}
+
+/// Acquire embedded shard initialization locks for a distinct shard pair in canonical
+/// ascending shard order (`min(a, b)` then `max(a, b)`) so concurrent paired constructors
+/// with opposite shard arguments can never deadlock.
+fn lock_embedded_shard_pair(store: &Store, shards: [u16; 2]) -> Result<[EmbeddedInitGuard<'_>; 2]> {
+    debug_assert_ne!(shards[0], shards[1]);
+    let [first, second] = if shards[0] < shards[1] {
+        [shards[0], shards[1]]
+    } else {
+        [shards[1], shards[0]]
+    };
+    check_no_reentrant_init_lock(store, first)?;
+    check_no_reentrant_init_lock(store, second)?;
+    let first_guard = lock_embedded_shard(store, first)?;
+    let second_guard = lock_embedded_shard(store, second)?;
+    Ok([first_guard, second_guard])
+}
+
 impl Shard {
     /// Prepare and bind one embedded approval lane inside a self-contained [`BlockContainer`].
     pub fn create_embedded(
@@ -37,6 +111,15 @@ impl Shard {
     ) -> Result<Self> {
         let _ = lane_for_shard(shard)?;
         store.verify_approved_container(container)?;
+        let _init_guard = lock_embedded_shard(&store, shard)?;
+        if store.inner.journal.segments[usize::from(shard)]
+            .get()
+            .is_some()
+        {
+            return Err(Error::Conflict(
+                "Pool already has this shard address space".into(),
+            ));
+        }
         if Self::has_binding(&store, shard)? {
             return Err(Error::Conflict(
                 "Pool already has this shard checkpoint".into(),
@@ -64,6 +147,7 @@ impl Shard {
             ));
         }
         store.verify_approved_container(container)?;
+        let _init_guards = lock_embedded_shard_pair(&store, shards)?;
         let snapshot = store.snapshot()?;
         for shard in shards {
             if store.inner.journal.segments[usize::from(shard)]
@@ -129,6 +213,8 @@ impl Shard {
         )?;
         log.sync_data()?;
         let segments = Arc::new(Segments::open_embedded(container.file(), bounds, identity)?);
+        #[cfg(test)]
+        store.inner.journal.run_init_after_prepare(shard);
         Ok(Self {
             identity,
             io: ShardIo {
@@ -161,6 +247,7 @@ impl Shard {
         direct_io::verify_io_backend()?;
         let lane = lane_for_shard(shard)?;
         store.verify_approved_container(container)?;
+        let _init_guard = lock_embedded_shard(&store, shard)?;
         let bounds = container.layout().lane_bounds(lane);
         let _memory = store.reserve_memory(BUFFER_CHARGE)?;
         let log = container.file().with_window(bounds.offset, LOG_LENGTH)?;
@@ -194,7 +281,7 @@ impl Shard {
                 fenced: AtomicBool::new(false),
             },
             barriers: ShardBarriers::new(),
-            store,
+            store: Arc::clone(&store),
         };
         if repair {
             let committed = this.recover(checkpointed)?;
