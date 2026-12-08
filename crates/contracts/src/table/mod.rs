@@ -13,6 +13,7 @@ mod dto_hybrid;
 pub mod expr;
 pub mod item;
 pub mod json_codec;
+mod key_cond;
 pub mod merge;
 mod number;
 pub mod order_key;
@@ -86,6 +87,7 @@ pub use item::{
     MAX_SORT_KEY_BYTES, MAX_SPARSE_TERMS, TableKey, cmp_number_str, encode_canonical_number,
     validate_item, validate_item_with_limit,
 };
+pub use key_cond::extract_key_condition_pk_value_token;
 pub use order_key::{encode_escaped_bytes, ordered_f64, ordered_i64};
 pub use partition::{
     PartitionDirectorySnapshot, PartitionId, PartitionRange, ReplicaGroupId, SplitPurgePage,
