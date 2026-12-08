@@ -1065,3 +1065,157 @@ fn inherited_main_blob_range_reads_enforce_admission_and_approval_journal() {
         .unwrap();
     assert_eq!(branch_got, branch_v2);
 }
+
+#[test]
+fn filesystem_backed_branch_blob_read_holds_admission_lease_through_copy() {
+    struct LeaseGuard(Arc<AtomicUsize>);
+    impl Drop for LeaseGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    struct AdmittedFileObjects {
+        inner: BranchFo,
+        admitted: AtomicBool,
+        active_leases: Arc<AtomicUsize>,
+    }
+
+    impl AdmittedFileObjects {
+        fn enter(&self) -> Result<LeaseGuard> {
+            if !self.admitted.load(Ordering::SeqCst) {
+                return Err(Error::Conflict("container admission lease denied".into()));
+            }
+            self.active_leases.fetch_add(1, Ordering::SeqCst);
+            Ok(LeaseGuard(Arc::clone(&self.active_leases)))
+        }
+    }
+
+    impl ObjectService for AdmittedFileObjects {
+        fn head_object(&self, dataset: DatasetId, key: &str) -> Result<ObjectInfo> {
+            let _lease = self.enter()?;
+            self.inner.head_object(dataset, key)
+        }
+        fn put_object(
+            &self,
+            dataset: DatasetId,
+            key: &str,
+            input: &mut dyn Read,
+            condition: ObjectCondition,
+            application_metadata: &[u8],
+        ) -> Result<ObjectInfo> {
+            let _lease = self.enter()?;
+            self.inner
+                .put_object(dataset, key, input, condition, application_metadata)
+        }
+        fn get_range(
+            &self,
+            object: &ObjectInfo,
+            offset: u64,
+            length: u64,
+            output: &mut dyn Write,
+        ) -> Result<()> {
+            let _lease = self.enter()?;
+            self.inner.get_range(object, offset, length, output)
+        }
+        fn delete_object(
+            &self,
+            dataset: DatasetId,
+            key: &str,
+            condition: ObjectCondition,
+        ) -> Result<()> {
+            let _lease = self.enter()?;
+            self.inner.delete_object(dataset, key, condition)
+        }
+        fn list_objects(
+            &self,
+            dataset: DatasetId,
+            prefix: &str,
+            after: Option<&str>,
+            limit: usize,
+        ) -> Result<ObjectPage> {
+            let _lease = self.enter()?;
+            self.inner.list_objects(dataset, prefix, after, limit)
+        }
+        fn rename_object(&self, dataset: DatasetId, source: &str, destination: &str) -> Result<()> {
+            let _lease = self.enter()?;
+            self.inner.rename_object(dataset, source, destination)
+        }
+    }
+
+    struct AssertingLeaseWriter {
+        active_leases: Arc<AtomicUsize>,
+        writes: usize,
+        bytes: Vec<u8>,
+    }
+
+    impl Write for AssertingLeaseWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            assert!(
+                self.active_leases.load(Ordering::SeqCst) > 0,
+                "admission lease must remain held while copying branch blob bytes"
+            );
+            self.writes += 1;
+            self.bytes.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("fs_admitted_branch.img");
+    let (store, meta, blob, fs) = open_fs_ports(&img, true);
+    let bs = Arc::new(BranchStore::new(store));
+    let fo = Arc::new(FileObjects::new(fs).unwrap());
+    let active_leases = Arc::new(AtomicUsize::new(0));
+    let admitted_fo = Arc::new(AdmittedFileObjects {
+        inner: fo,
+        admitted: AtomicBool::new(true),
+        active_leases: Arc::clone(&active_leases),
+    });
+    let branched = BranchedObjectService::new(admitted_fo.clone(), bs, blob, meta);
+    let feat = sel("feat/fs-lease", None);
+
+    // Multi-slice payload (> 64 KiB) so Write::write is invoked multiple times during copy.
+    let v1_payload = vec![0x31u8; 96 * 1024];
+    let v2_payload = vec![0x32u8; 96 * 1024];
+    put_br(&branched, "blob.bin", &v1_payload, b"v1", Some(&feat));
+    let v1_info = branched
+        .head_object_branch(DATASET, "blob.bin", Some(&feat))
+        .unwrap();
+    assert!(matches!(v1_info.reference, ObjectReference::Blob(_)));
+
+    // Equal-sized replacement on branch before range read.
+    put_br(&branched, "blob.bin", &v2_payload, b"v2", Some(&feat));
+
+    // Denied admission must fail closed with zero bytes written.
+    admitted_fo.admitted.store(false, Ordering::SeqCst);
+    let mut denied_writer = AssertingLeaseWriter {
+        active_leases: Arc::clone(&active_leases),
+        writes: 0,
+        bytes: Vec::new(),
+    };
+    assert!(matches!(
+        branched.get_range_branch(&v1_info, 0, v1_info.size, &mut denied_writer, Some(&feat),),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(denied_writer.writes, 0);
+    assert!(denied_writer.bytes.is_empty());
+    assert_eq!(active_leases.load(Ordering::SeqCst), 0);
+
+    // Admitted read holds the admission lease across every copied chunk and returns v1 bytes.
+    admitted_fo.admitted.store(true, Ordering::SeqCst);
+    let mut writer = AssertingLeaseWriter {
+        active_leases: Arc::clone(&active_leases),
+        writes: 0,
+        bytes: Vec::new(),
+    };
+    branched
+        .get_range_branch(&v1_info, 0, v1_info.size, &mut writer, Some(&feat))
+        .unwrap();
+    assert!(writer.writes >= 2);
+    assert_eq!(writer.bytes, v1_payload);
+    assert_eq!(active_leases.load(Ordering::SeqCst), 0);
+}

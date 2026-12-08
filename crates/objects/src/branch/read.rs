@@ -6,43 +6,8 @@ use contracts::{
     branch::BranchSelector,
     shard::{ReadBody, ReadReply, ReadRequest},
 };
-use model::{
-    CommittedObject, DatasetId, Error, ObjectInfo, ObjectReference, PreparedReceipt, Result,
-};
+use model::{DatasetId, Error, ObjectInfo, ObjectReference, Result};
 use std::{io::Write, sync::Arc};
-
-fn checked_blob_receipt(object: &ObjectInfo, offset: u64, length: u64) -> Result<&PreparedReceipt> {
-    let ObjectReference::Blob(receipt) = &object.reference else {
-        return Err(Error::InvalidArgument(
-            "object is not a blob receipt reference".into(),
-        ));
-    };
-    if object.dataset_id != receipt.dataset_id
-        || object.size != receipt.logical_bytes
-        || object.content_hash != Some(receipt.content_hash)
-    {
-        return Err(Error::Corruption("invalid object reference".into()));
-    }
-    let expected = ObjectInfo::from_blob(
-        CommittedObject {
-            dataset_id: object.dataset_id,
-            key: object.key.clone(),
-            generation: object.generation,
-            receipt: receipt.clone(),
-        },
-        Vec::new(),
-    )?;
-    if expected.version != object.version {
-        return Err(Error::InvalidArgument(
-            "object version and reference disagree".into(),
-        ));
-    }
-    offset
-        .checked_add(length)
-        .filter(|&end| end <= object.size)
-        .ok_or_else(|| Error::InvalidArgument("read exceeds object size".into()))?;
-    Ok(receipt)
-}
 
 impl BranchedObjectService {
     pub fn head_object_branch(
@@ -113,20 +78,9 @@ impl BranchedObjectService {
         };
         let _view = self.open_branch_view(sel)?;
         let _okey = validate_branch_key(object.dataset_id, &object.key)?;
-        match &object.reference {
-            ObjectReference::File(_) => self.inner.get_range(object, offset, length, output),
-            ObjectReference::Blob(_) => {
-                let receipt = checked_blob_receipt(object, offset, length)?;
-                match self.inner.get_range(object, offset, length, output) {
-                    Ok(()) => Ok(()),
-                    Err(Error::InvalidArgument(msg))
-                        if msg.as_ref() == crate::read::NOT_FILESYSTEM_REF_MESSAGE =>
-                    {
-                        self.blob.read_range(receipt, offset, length, output)
-                    }
-                    Err(err) => Err(err),
-                }
-            }
+        if matches!(object.reference, ObjectReference::Blob(_)) {
+            crate::read::checked_blob_receipt(object, offset, length)?;
         }
+        self.inner.get_range(object, offset, length, output)
     }
 }

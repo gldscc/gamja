@@ -2,12 +2,49 @@ use std::io::Write;
 
 use contracts::{BlobPort, NamespacePort};
 use filesystem::FileSystem;
-use model::{Error, FileReference, ObjectInfo, ObjectReference, Result};
+use model::{
+    CommittedObject, Error, FileReference, ObjectInfo, ObjectReference, PreparedReceipt, Result,
+};
 
 use crate::{FileObjects, object_error};
 mod session;
 
-pub(crate) const NOT_FILESYSTEM_REF_MESSAGE: &str = "object is not a filesystem reference";
+pub(crate) fn checked_blob_receipt(
+    object: &ObjectInfo,
+    offset: u64,
+    length: u64,
+) -> Result<&PreparedReceipt> {
+    let ObjectReference::Blob(receipt) = &object.reference else {
+        return Err(Error::InvalidArgument(
+            "object is not a blob receipt reference".into(),
+        ));
+    };
+    if object.dataset_id != receipt.dataset_id
+        || object.size != receipt.logical_bytes
+        || object.content_hash != Some(receipt.content_hash)
+    {
+        return Err(Error::Corruption("invalid object reference".into()));
+    }
+    let expected = ObjectInfo::from_blob(
+        CommittedObject {
+            dataset_id: object.dataset_id,
+            key: object.key.clone(),
+            generation: object.generation,
+            receipt: receipt.clone(),
+        },
+        Vec::new(),
+    )?;
+    if expected.version != object.version {
+        return Err(Error::InvalidArgument(
+            "object version and reference disagree".into(),
+        ));
+    }
+    offset
+        .checked_add(length)
+        .filter(|&end| end <= object.size)
+        .ok_or_else(|| Error::InvalidArgument("read exceeds object size".into()))?;
+    Ok(receipt)
+}
 
 struct OpenInode<'a, M: NamespacePort, B: BlobPort> {
     filesystem: &'a FileSystem<M, B>,
@@ -28,7 +65,9 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FileObjects<M, B
     ) -> Result<&'a FileReference> {
         self.check_dataset(object.dataset_id)?;
         let ObjectReference::File(reference) = &object.reference else {
-            return Err(Error::InvalidArgument(NOT_FILESYSTEM_REF_MESSAGE.into()));
+            return Err(Error::InvalidArgument(
+                "object is not a filesystem reference".into(),
+            ));
         };
         if reference.export_id != self.export_id {
             return Err(Error::Conflict("filesystem export changed".into()));
@@ -62,6 +101,14 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FileObjects<M, B
         length: u64,
         output: &mut dyn Write,
     ) -> Result<()> {
+        if matches!(object.reference, ObjectReference::Blob(_)) {
+            self.check_dataset(object.dataset_id)?;
+            let receipt = checked_blob_receipt(object, offset, length)?;
+            return self
+                .filesystem
+                .read_blob_range(receipt, offset, length, output)
+                .map_err(object_error);
+        }
         let reference = self.checked_reference(object, offset, length)?;
         self.filesystem
             .open_inode(reference.inode)
