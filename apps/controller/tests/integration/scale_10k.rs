@@ -92,7 +92,8 @@ fn seed_agents(
 #[test]
 fn leader_failover_respects_leader_grace_window_zero_false_failovers() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let (mut configs, init) = build_three_node_cluster(dir.path(), "grace-window-cluster")?;
+    let (mut configs, listeners, init) =
+        build_three_node_cluster(dir.path(), "grace-window-cluster")?;
     for c in &mut configs {
         (
             c.heartbeat_interval_ms,
@@ -100,7 +101,7 @@ fn leader_failover_respects_leader_grace_window_zero_false_failovers() -> Result
             c.failover_check_interval_ms,
         ) = (300, 500, 100);
     }
-    let (mut nodes, ldr, seeds, _) = start_three_nodes(&configs)?;
+    let (mut nodes, ldr, seeds, _) = start_three_nodes(&configs, listeners)?;
     let admin = mk_admin(seeds.clone(), &init)?;
 
     let mut agents = Vec::new();

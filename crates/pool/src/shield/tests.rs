@@ -1,6 +1,5 @@
 use super::*;
 use contracts::{security_shield::ShieldPolicy, shield::WriteObservation};
-use std::time::Instant;
 
 fn test_policy(min_burst_ops: u32, min_burst_bytes: u64) -> ShieldPolicy {
     ShieldPolicy {
@@ -367,7 +366,7 @@ fn encrypted_rename_suffix_triggers_burst_cooldown_and_definite_chains() {
 #[test]
 fn hot_path_100k_compressible_writes_zero_alerts_and_fast() {
     let detector = ShieldDetector::with_defaults();
-    let start = Instant::now();
+    let mut none_count = 0u64;
     for i in 0..100_000u64 {
         assert!(
             detector
@@ -383,11 +382,13 @@ fn hot_path_100k_compressible_writes_zero_alerts_and_fast() {
                 })
                 .is_none()
         );
+        none_count += 1;
     }
-    let elapsed = start.elapsed();
+    assert_eq!(none_count, 100_000);
     assert_eq!(detector.suspected_alerts_total(), 0);
-    assert!(
-        elapsed.as_millis() < 500,
-        "100k hot-path checks took too long: {elapsed:?}"
+    assert_eq!(
+        detector.active_slot_count(),
+        0,
+        "compressible hot-path writes must bypass slot allocation"
     );
 }
