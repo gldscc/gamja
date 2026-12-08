@@ -1436,16 +1436,20 @@ fn port_lease_assigns_disjoint_ranges_across_concurrent_runs_and_distinct_tmpdir
         "concurrent leases collided: {set_a:?} vs {set_b:?}"
     );
 
+    // While `lease_a` is live, its kernel anchor port cannot be bound by another caller.
+    let anchor_a = lease_a._anchor.local_addr().unwrap();
+    assert!(TcpListener::bind(anchor_a).is_err());
+
     // Zero lock files are written to either temp directory.
     assert!(fs::read_dir(tmp_a.path()).unwrap().next().is_none());
     assert!(fs::read_dir(tmp_b.path()).unwrap().next().is_none());
 
-    // Dropping the first lease releases its kernel anchor so a subsequent lease can reuse
-    // that block while remaining disjoint from the still-active second lease.
-    let first_port_a = lease_a[0].port();
+    // Dropping the first lease releases its anchor; any subsequent lease remains
+    // disjoint from the still-active second lease without assuming exclusive global
+    // ownership of the pool across parallel test runs.
     drop(lease_a);
     let lease_c = reserve_loopback_addrs_from(14, 0);
     let set_c: BTreeSet<u16> = lease_c.iter().map(SocketAddr::port).collect();
+    assert_eq!(set_c.len(), 14);
     assert!(set_c.is_disjoint(&set_b));
-    assert_eq!(lease_c[0].port(), first_port_a);
 }
