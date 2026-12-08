@@ -307,4 +307,146 @@ pub(crate) mod tests {
         }
         Ok(())
     }
+
+    #[tokio::test]
+    async fn branch_and_autorag_ownership_checks_fail_closed_when_owner_scan_exceeds_page_cap() {
+        use crate::{
+            autorag_ops::InMemoryAutoRagBackend, branch_ops::InMemoryBranchBackend,
+            router::user::UserHttpAuth,
+        };
+        use contracts::{
+            authz::{AuthMethod, AuthenticatedPrincipalSpec, Principal, PrincipalKind},
+            auto_rag::CreateAutoRagPolicyReq,
+            branch::{BranchId, BranchScope, CreateBranchReq, DeleteBranchReq},
+        };
+        use std::collections::BTreeMap;
+
+        let (truncated_tables, _) = backend::tests::test_paginated_owner_tables(32, true);
+        let mut ops = test_user_ops(Some(truncated_tables)).await;
+        ops.branches =
+            BranchCatalogService::with_backend(Arc::new(InMemoryBranchBackend::default()));
+        ops.autorag =
+            AutoRagCatalogService::with_backend(Arc::new(InMemoryAutoRagBackend::default()));
+
+        let branch_id = BranchId::parse("tenant-a/secret-branch").unwrap();
+        ops.branches
+            .create_branch(&CreateBranchReq {
+                branch_id: branch_id.clone(),
+                parent_branch: None,
+                scope: BranchScope::Namespace("shared".into()),
+                as_of: None,
+            })
+            .unwrap();
+        let policy_req: CreateAutoRagPolicyReq = serde_json::from_slice(
+            br#"{"policy_id":"tenant-a-rag","source_bucket":"bucket-a","target_table":"docs_tbl"}"#,
+        )
+        .unwrap();
+        ops.autorag.upsert_policy(&policy_req).unwrap();
+
+        // Grant tenant-b broad non-admin IAM permissions that would allow access if the
+        // owner map silently omitted tenant-a's records past the 32-page cap.
+        let actor = auth::authz::ActorAuthority::root();
+        ops.authority
+            .authorizer()
+            .store()
+            .upsert_namespace(
+                &actor,
+                auth::authz::UpsertNamespaceInput {
+                    namespace: "root".into(),
+                    display_name: None,
+                    description: None,
+                    boundary_policy_json: None,
+                },
+            )
+            .unwrap();
+        ops.authority
+            .authorizer()
+            .store()
+            .upsert_role(
+                &actor,
+                auth::authz::UpsertRoleInput {
+                namespace: "root".into(),
+                name: "broad-tenant-b".into(),
+                description: None,
+                trust_policy_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity"}]}"#.into(),
+                attached_policies: vec![],
+                inline_policy_json: Some(r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["storage:BranchManage","storage:AutoRagList","storage:AutoRagManage","s3:ListBucket","s3:GetObject","dynamodb:*"],"Resource":"*"}]}"#.into()),
+                permission_boundary: None,
+                max_session_secs: 3600,
+                allow_console_admin: false,
+                enabled: true,
+            })
+            .unwrap();
+        let principal = Principal::authenticated(AuthenticatedPrincipalSpec {
+            kind: PrincipalKind::RoleSession,
+            arn: "arn:gamja:iam::root:role/broad-tenant-b".into(),
+            namespace: "root".into(),
+            userid: "tenant-b".into(),
+            role_name: Some("broad-tenant-b".into()),
+            role_session_name: Some("tenant-b".into()),
+            source_identity: None,
+            issuer: Some("https://idp".into()),
+            sub: Some("tenant-b".into()),
+            aud: Vec::new(),
+            tags: BTreeMap::new(),
+            transitive_tag_keys: Vec::new(),
+            claims: BTreeMap::new(),
+            auth_method: AuthMethod::OidcCookie,
+            expires_at: None,
+            revocation_epoch: None,
+            scim_active: true,
+            access_key_id: None,
+            service_account_id: None,
+            peer_node_id: None,
+        })
+        .unwrap();
+        let tenant_b = UserHttpAuth {
+            principal: "tenant-b".into(),
+            cookie: String::new(),
+            csrf_token: String::new(),
+            signing_access_key: None,
+            signing_credential: None,
+            authz_principal: Some(principal),
+        };
+
+        let assert_page_cap_err = |label: &str, err: UserApiError| {
+            assert!(
+                matches!(err, UserApiError::Core(Error::ResourceExhausted(ref msg)) if msg.contains("page cap")),
+                "{label}: expected fail-closed page-cap ResourceExhausted, got {err:?}"
+            );
+        };
+
+        assert_page_cap_err(
+            "user_list_branches",
+            ops.user_list_branches(&tenant_b, None).await.unwrap_err(),
+        );
+        assert_page_cap_err(
+            "validate_user_branch_selector",
+            ops.validate_user_branch_selector(&tenant_b, Some(branch_id.as_str()))
+                .await
+                .unwrap_err(),
+        );
+        assert_page_cap_err(
+            "user_delete_branch",
+            ops.user_delete_branch(&tenant_b, &DeleteBranchReq { branch_id })
+                .await
+                .unwrap_err(),
+        );
+        assert_page_cap_err(
+            "user_list_autorag",
+            ops.user_list_autorag(&tenant_b, None).await.unwrap_err(),
+        );
+        assert_page_cap_err(
+            "user_get_autorag_status",
+            ops.user_get_autorag_status(&tenant_b, "tenant-a-rag")
+                .await
+                .unwrap_err(),
+        );
+        assert_page_cap_err(
+            "user_delete_autorag",
+            ops.user_delete_autorag(&tenant_b, "tenant-a-rag")
+                .await
+                .unwrap_err(),
+        );
+    }
 }
