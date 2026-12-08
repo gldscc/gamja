@@ -12,6 +12,13 @@ pub(crate) fn key(request: &PublicationRequest) -> [u8; 40] {
     key[8..].copy_from_slice(&request.request_id.0);
     key
 }
+pub(crate) fn encode_mapping(fingerprint: ChunkId, operation: OperationId) -> [u8; 49] {
+    let mut mapping = [0; 49];
+    mapping[0] = 1;
+    mapping[1..33].copy_from_slice(&fingerprint.0);
+    mapping[33..].copy_from_slice(&operation.0.to_be_bytes());
+    mapping
+}
 pub(crate) fn decode(bytes: &[u8], fingerprint: ChunkId) -> Result<OperationId> {
     if bytes.len() != 49 || bytes[0] != 1 {
         return Err(Error::corruption("invalid publication mapping"));
@@ -22,6 +29,18 @@ pub(crate) fn decode(bytes: &[u8], fingerprint: ChunkId) -> Result<OperationId> 
         ));
     }
     Ok(OperationId(binary::read_u128_be(&bytes[33..])?))
+}
+pub(crate) fn validate_record(
+    record: &OperationRecord,
+    request: &PublicationRequest,
+) -> Result<()> {
+    if record.request.key != request.key
+        || (matches!(record.outcome, Outcome::Committed { .. })
+            && record.application_metadata != request.application_metadata)
+    {
+        return Err(Error::corruption("publication key mismatch"));
+    }
+    Ok(())
 }
 pub(crate) fn pending_in(
     tx: &WriteTransaction<'_>,
@@ -70,12 +89,7 @@ impl NamespacePublication for MetadataStore {
             .get(operation_key(request.dataset_id, operation).as_slice())?
             .ok_or_else(|| Error::corruption("publication points to missing operation"))?;
         let record = decode_operation(value.value(), request.dataset_id, operation)?;
-        if record.request.key != request.key
-            || matches!(record.outcome, Outcome::Committed { .. })
-                && record.application_metadata != request.application_metadata
-        {
-            return Err(Error::corruption("publication key mismatch"));
-        }
+        validate_record(&record, request)?;
         match record.outcome {
             Outcome::Pending => Ok(None),
             Outcome::Aborted => Err(Error::conflict("publication operation was aborted")),
@@ -90,6 +104,7 @@ impl NamespacePublication for MetadataStore {
         let operation = self.allocate_operation(request.dataset_id)?;
         let tx = self.database.begin_write_for(request.dataset_id.0)?;
         if let Some(existing) = pending_in(&tx, request, fingerprint)? {
+            validate_record(&existing, request)?;
             if matches!(existing.outcome, Outcome::Aborted) {
                 return Err(Error::conflict("publication operation was aborted"));
             }
@@ -130,9 +145,7 @@ impl NamespacePublication for MetadataStore {
             .expected_generation
             .checked_add(1)
             .ok_or_else(|| Error::conflict("namespace generation exhausted"))?;
-        let mut mapping = vec![1];
-        mapping.extend(fingerprint.0);
-        mapping.extend(operation.0.to_be_bytes());
+        let mapping = encode_mapping(fingerprint, operation);
         tx.open_table(PUBLICATIONS)?
             .insert(key(request).as_slice(), mapping.as_slice())?;
         let encoded = OperationRecord::pending(upload.clone()).encode()?;
