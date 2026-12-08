@@ -1,5 +1,7 @@
 //! Durable reservations and writer transitions, independent of the CSI transport.
+mod ledger;
 mod relocation;
+use ledger::Ledger;
 pub use relocation::{HeldLane, LaneRelocation, LiveRelocation, ResumedLane, RouteChange};
 
 use super::store::{
@@ -32,7 +34,7 @@ pub(super) trait DetachAuthority: Send + Sync {
 }
 
 pub(super) struct Control {
-    store: Mutex<PlatformTableCsiStore>,
+    store: Mutex<Ledger>,
     cluster: [u8; 16],
     targets: BTreeMap<String, Target>,
     failover: Option<Arc<dyn DetachAuthority>>,
@@ -64,26 +66,17 @@ impl Control {
         control_plane: Option<ControllerClient>,
         rendezvous: bool,
     ) -> model::Result<Self> {
-        let control = Self {
-            store: Mutex::new(store),
+        let ledger = Ledger::open(store, |volume| {
+            Self::verify_routes(&targets, volume).map(|_| ())
+        })?;
+        Ok(Self {
+            store: Mutex::new(ledger),
             cluster,
             targets,
             failover,
             control_plane,
             rendezvous,
-        };
-        control.store.lock().purge_deleted(
-            model::time::now_ms(),
-            DELETED_TOMBSTONE_TTL_MS,
-            MAX_DELETED_TOMBSTONES,
-        )?;
-        control.store.lock().visit(|volume| {
-            if volume.phase != Phase::Deleted {
-                control.verify(&volume)?;
-            }
-            Ok(())
-        })?;
-        Ok(control)
+        })
     }
 }
 
@@ -109,10 +102,16 @@ impl Control {
     }
 
     fn verify(&self, record: &Volume) -> model::Result<VolumeLayout> {
+        Self::verify_routes(&self.targets, record)
+    }
+
+    fn verify_routes(
+        targets: &BTreeMap<String, Target>,
+        record: &Volume,
+    ) -> model::Result<VolumeLayout> {
         let layout = Self::layout(record)?;
         for route in &record.routes {
-            if !self
-                .targets
+            if !targets
                 .get(&route.pool)
                 .is_some_and(|target| target.route == *route)
             {
@@ -131,40 +130,6 @@ impl Control {
         let mut prefix = [0u8; 16];
         prefix.copy_from_slice(&hash.0[..16]);
         config::hex(prefix)
-    }
-
-    fn reserved_locked(
-        &self,
-        store: &PlatformTableCsiStore,
-    ) -> model::Result<(usize, BTreeMap<String, u64>)> {
-        let mut used = BTreeMap::<String, u64>::new();
-        let mut active_count = 0usize;
-        store.visit(|volume| {
-            if volume.phase != Phase::Deleted {
-                active_count += 1;
-                let layout = Self::layout(&volume)?;
-                let staging = match &volume.attachment {
-                    Attachment::MovingLane { request, phase }
-                        if *phase != super::store::LanePhase::Published =>
-                    {
-                        Some(&request.intent.change.destination)
-                    }
-                    _ => None,
-                };
-                for route in volume.routes.iter().chain(staging) {
-                    let entry = used.entry(route.pool.clone()).or_default();
-                    let shard_bytes =
-                        layout.shard_bytes(ShardId(route.shard)).ok_or_else(|| {
-                            Error::Corruption("CSI volume layout missing shard".into())
-                        })?;
-                    *entry = entry
-                        .checked_add(shard_bytes)
-                        .ok_or_else(|| Error::Corruption("CSI reservations overflow".into()))?;
-                }
-            }
-            Ok(())
-        })?;
-        Ok((active_count, used))
     }
 
     fn select(
@@ -263,23 +228,22 @@ impl Control {
             }
             None => {
                 self.admit_mutation()?;
-                let store = self.store.lock();
+                let mut store = self.store.lock();
                 if let Some(record) = store.find(&id)? {
                     Self::validate_existing_create(&record, &name, size, limit)?;
                     record
                 } else {
-                    store.purge_deleted(
+                    store.purge_tombstones(
                         model::time::now_ms(),
                         DELETED_TOMBSTONE_TTL_MS,
                         MAX_DELETED_TOMBSTONES,
                     )?;
-                    let (count, used) = self.reserved_locked(&store)?;
-                    if count >= MAX_VOLUMES {
+                    if store.active_count() >= MAX_VOLUMES {
                         return Err(Rejection::Limit(
                             "CSI reservation store has reached its record limit",
                         ));
                     }
-                    let routes = self.select(config::identity(&id)?, size, &used)?;
+                    let routes = self.select(config::identity(&id)?, size, store.pool_used())?;
                     let record = Volume {
                         name,
                         id,
@@ -345,10 +309,10 @@ impl Control {
         let deleted_at = model::time::now_ms();
         record.phase = Phase::Deleted;
         record.deleted_at_ms = Some(deleted_at);
-        let store = self.store.lock();
+        let mut store = self.store.lock();
         store.save(&record)?;
         store
-            .purge_deleted(deleted_at, DELETED_TOMBSTONE_TTL_MS, MAX_DELETED_TOMBSTONES)
+            .purge_tombstones(deleted_at, DELETED_TOMBSTONE_TTL_MS, MAX_DELETED_TOMBSTONES)
             .map(|_| ())
             .map_err(Into::into)
     }
