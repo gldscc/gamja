@@ -3,9 +3,11 @@
 
 use crate::{
     auth_sigv4::{SigV4Credentials, SigV4Request, SigV4Verifier, SqsAuthContext, sign_v4},
-    config::SqsGatewayConfig,
+    config::{
+        MAX_BODY_BYTES_CEILING, MAX_INFLIGHT_BODY_BYTES_CEILING, MIN_BODY_BYTES, SqsGatewayConfig,
+    },
     error::SQS_JSON_CONTENT_TYPE,
-    gateway::router::{SqsGatewayApp, serve_http},
+    gateway::router::{SqsGatewayApp, SqsGatewayLimits, serve_http},
 };
 use contracts::sqs::{
     AddPermissionReq, CancelMessageMoveTaskReq, CancelMessageMoveTaskResp,
@@ -425,21 +427,8 @@ async fn send_raw_http(
     }
     req.push_str("\r\n");
     stream.write_all(req.as_bytes()).await.unwrap();
-    stream.write_all(body).await.unwrap();
-    let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).await.unwrap();
-    let text = String::from_utf8_lossy(&raw).into_owned();
-    let (head, resp_body) = text.split_once("\r\n\r\n").unwrap();
-    let status: u16 = head
-        .lines()
-        .next()
-        .unwrap()
-        .split_whitespace()
-        .nth(1)
-        .unwrap()
-        .parse()
-        .unwrap();
-    (status, head.to_owned(), resp_body.to_owned())
+    let _ = stream.write_all(body).await;
+    read_http_response(&mut stream).await
 }
 
 fn format_amz_date(secs: u64) -> String {
@@ -540,11 +529,60 @@ fn config_env_overrides_and_validation() {
     let cfg = SqsGatewayConfig::from_env_with(|k| match k {
         "GAMJA_SQS_BIND" => Some("127.0.0.1:8085".into()),
         "GAMJA_SQS_REGION" => Some("ap-northeast-2".into()),
+        "GAMJA_SQS_MAX_BODY_BYTES" => Some("65536".into()),
+        "GAMJA_SQS_MAX_INFLIGHT_BODY_BYTES" => Some("131072".into()),
+        "GAMJA_SQS_BODY_READ_TIMEOUT_SECONDS" => Some("5".into()),
         _ => None,
     })
     .unwrap();
     assert_eq!(cfg.bind.port(), 8085);
     assert_eq!(cfg.region, "ap-northeast-2");
+    assert_eq!(cfg.max_body_bytes, 65_536);
+    assert_eq!(cfg.max_inflight_body_bytes, 131_072);
+    assert_eq!(cfg.body_read_timeout_seconds, 5);
+
+    // Reject below minimum single-request body limit.
+    let bad = SqsGatewayConfig {
+        max_body_bytes: MIN_BODY_BYTES - 1,
+        ..Default::default()
+    };
+    assert!(bad.validate().is_err());
+
+    // Reject above maximum single-request body limit.
+    let bad = SqsGatewayConfig {
+        max_body_bytes: MAX_BODY_BYTES_CEILING + 1,
+        ..Default::default()
+    };
+    assert!(bad.validate().is_err());
+
+    // Reject aggregate in-flight body ceiling smaller than max_body_bytes.
+    let bad = SqsGatewayConfig {
+        max_body_bytes: 8 * 1024 * 1024,
+        max_inflight_body_bytes: 4 * 1024 * 1024,
+        ..Default::default()
+    };
+    assert!(bad.validate().is_err());
+
+    // Reject aggregate in-flight body ceiling exceeding safe hard ceiling.
+    let bad = SqsGatewayConfig {
+        max_inflight_body_bytes: MAX_INFLIGHT_BODY_BYTES_CEILING + 1,
+        ..Default::default()
+    };
+    assert!(bad.validate().is_err());
+
+    // Reject zero body-read timeout or body-read timeout exceeding request timeout.
+    let bad = SqsGatewayConfig {
+        body_read_timeout_seconds: 0,
+        ..Default::default()
+    };
+    assert!(bad.validate().is_err());
+
+    let bad = SqsGatewayConfig {
+        request_timeout_seconds: 10,
+        body_read_timeout_seconds: 11,
+        ..Default::default()
+    };
+    assert!(bad.validate().is_err());
 }
 
 #[tokio::test]
@@ -555,9 +593,13 @@ async fn dual_wire_json_and_query_xml_conformance_over_http() {
     let app = SqsGatewayApp::new(
         backend,
         verifier,
-        32,
-        4 * 1024 * 1024,
-        Duration::from_secs(10),
+        SqsGatewayLimits {
+            max_active_requests: 32,
+            max_body_bytes: 4 * 1024 * 1024,
+            max_inflight_body_bytes: 16 * 1024 * 1024,
+            body_read_timeout: Duration::from_secs(5),
+            request_timeout: Duration::from_secs(10),
+        },
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -848,4 +890,290 @@ async fn unsigned_sqs_request_enforces_anonymous_authorizer_and_staleness() {
         .await
         .unwrap_err();
     assert_eq!(stale_err.code, contracts::sqs::SqsErrorCode::AccessDenied);
+}
+
+async fn read_http_response(stream: &mut TcpStream) -> (u16, String, String) {
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match stream.read(&mut buf).await {
+            Ok(0) => break,
+            Ok(n) => raw.extend_from_slice(&buf[..n]),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                ) && !raw.is_empty() =>
+            {
+                break;
+            }
+            Err(err) => panic!("failed to read HTTP response: {err}"),
+        }
+    }
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let (head, resp_body) = text.split_once("\r\n\r\n").unwrap();
+    let status: u16 = head
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    (status, head.to_owned(), resp_body.to_owned())
+}
+
+async fn wait_for_app_state(
+    app: &SqsGatewayApp,
+    expected_inflight: usize,
+    expected_permits: usize,
+) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while app.inflight_body_bytes() != expected_inflight
+            || app.available_active_permits() != expected_permits
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for expected gateway permit/budget state");
+}
+
+#[tokio::test]
+async fn pre_auth_slow_and_chunked_incomplete_bodies_timeout_and_release_resources() {
+    let backend: Arc<dyn SqsPort> = Arc::new(StubSqsBackend::default());
+    let (authority, ak, sk) = make_sqs_test_authority().await;
+    let verifier = Arc::new(SigV4Verifier::new("us-east-1", 300, Some(authority)).unwrap());
+    let app = SqsGatewayApp::new(
+        backend,
+        verifier,
+        SqsGatewayLimits {
+            max_active_requests: 4,
+            max_body_bytes: 4096,
+            max_inflight_body_bytes: 8192,
+            body_read_timeout: Duration::from_millis(120),
+            request_timeout: Duration::from_secs(5),
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let srv = tokio::spawn(serve_http(
+        listener,
+        Arc::clone(&app),
+        16,
+        Duration::from_secs(5),
+        Duration::from_secs(1),
+        stop_rx,
+    ));
+
+    // 1. Content-Length declared incomplete body stalls -> 408 Request Timeout, zero leaks.
+    let mut slow_cl = TcpStream::connect(addr).await.unwrap();
+    let req = format!(
+        "POST / HTTP/1.1\r\nHost: {addr}\r\nX-Amz-Target: AmazonSQS.ListQueues\r\nContent-Type: {SQS_JSON_CONTENT_TYPE}\r\nContent-Length: 2048\r\nConnection: close\r\n\r\n{{\"partial\":true"
+    );
+    slow_cl.write_all(req.as_bytes()).await.unwrap();
+    let (status, _, body) = read_http_response(&mut slow_cl).await;
+    assert_eq!(status, 408);
+    assert!(body.contains("RequestTimeout"), "body={body}");
+    wait_for_app_state(&app, 0, 4).await;
+
+    // 2. Fragmented chunked incomplete body stalls -> 408 Request Timeout, zero leaks.
+    let mut slow_chunked = TcpStream::connect(addr).await.unwrap();
+    let req = format!(
+        "POST / HTTP/1.1\r\nHost: {addr}\r\nX-Amz-Target: AmazonSQS.ListQueues\r\nContent-Type: {SQS_JSON_CONTENT_TYPE}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n"
+    );
+    slow_chunked.write_all(req.as_bytes()).await.unwrap();
+    let (status, _, body) = read_http_response(&mut slow_chunked).await;
+    assert_eq!(status, 408);
+    assert!(body.contains("RequestTimeout"), "body={body}");
+    wait_for_app_state(&app, 0, 4).await;
+
+    // 3. Subsequent normal signed request succeeds immediately.
+    let (st, _, _) = send_signed_http(
+        addr,
+        &ak,
+        &sk,
+        "/",
+        &[
+            ("X-Amz-Target", "AmazonSQS.ListQueues"),
+            ("Content-Type", SQS_JSON_CONTENT_TYPE),
+        ],
+        b"{}",
+    )
+    .await;
+    assert_eq!(st, 200);
+    wait_for_app_state(&app, 0, 4).await;
+
+    let _ = stop_tx.send(true);
+    srv.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn pre_auth_max_size_body_succeeds_and_oversized_rejected_without_leaking_budget() {
+    let backend: Arc<dyn SqsPort> = Arc::new(StubSqsBackend::default());
+    let (authority, ak, sk) = make_sqs_test_authority().await;
+    let verifier = Arc::new(SigV4Verifier::new("us-east-1", 300, Some(authority)).unwrap());
+    let max_body = 4096;
+    let app = SqsGatewayApp::new(
+        backend,
+        verifier,
+        SqsGatewayLimits {
+            max_active_requests: 4,
+            max_body_bytes: max_body,
+            max_inflight_body_bytes: 8192,
+            body_read_timeout: Duration::from_secs(2),
+            request_timeout: Duration::from_secs(5),
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let srv = tokio::spawn(serve_http(
+        listener,
+        Arc::clone(&app),
+        16,
+        Duration::from_secs(5),
+        Duration::from_secs(1),
+        stop_rx,
+    ));
+
+    // Exact max_body_bytes JSON payload succeeds (whitespace-padded JSON object).
+    let mut exact_payload = Vec::with_capacity(max_body);
+    exact_payload.extend_from_slice(b"{");
+    exact_payload.resize(max_body - 1, b' ');
+    exact_payload.push(b'}');
+    assert_eq!(exact_payload.len(), max_body);
+    let (st, _, _) = send_signed_http(
+        addr,
+        &ak,
+        &sk,
+        "/",
+        &[
+            ("X-Amz-Target", "AmazonSQS.ListQueues"),
+            ("Content-Type", SQS_JSON_CONTENT_TYPE),
+        ],
+        &exact_payload,
+    )
+    .await;
+    assert_eq!(st, 200);
+    wait_for_app_state(&app, 0, 4).await;
+
+    // Oversized by 1 byte with Content-Length -> 413 Payload Too Large, zero budget leaked.
+    let oversized = vec![b' '; max_body + 1];
+    let (st, _, body) = send_raw_http(
+        addr,
+        "/",
+        &[
+            ("X-Amz-Target", "AmazonSQS.ListQueues"),
+            ("Content-Type", SQS_JSON_CONTENT_TYPE),
+        ],
+        &oversized,
+    )
+    .await;
+    assert_eq!(st, 413);
+    assert!(body.contains("OverLimit"), "body={body}");
+    wait_for_app_state(&app, 0, 4).await;
+
+    // Oversized chunked body -> 413 Payload Too Large, zero budget leaked.
+    let mut chunked_stream = TcpStream::connect(addr).await.unwrap();
+    let chunk_data = vec![b'a'; max_body + 1];
+    let head = format!(
+        "POST / HTTP/1.1\r\nHost: {addr}\r\nX-Amz-Target: AmazonSQS.ListQueues\r\nContent-Type: {SQS_JSON_CONTENT_TYPE}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n",
+        chunk_data.len()
+    );
+    chunked_stream.write_all(head.as_bytes()).await.unwrap();
+    let _ = chunked_stream.write_all(&chunk_data).await;
+    let _ = chunked_stream.write_all(b"\r\n0\r\n\r\n").await;
+    let (st, _, body) = read_http_response(&mut chunked_stream).await;
+    assert_eq!(st, 413);
+    assert!(body.contains("OverLimit"), "body={body}");
+    wait_for_app_state(&app, 0, 4).await;
+
+    let _ = stop_tx.send(true);
+    srv.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_aggregate_body_budget_enforces_ceiling_across_cancel_and_timeout() {
+    let backend: Arc<dyn SqsPort> = Arc::new(StubSqsBackend::default());
+    let (authority, ak, sk) = make_sqs_test_authority().await;
+    let verifier = Arc::new(SigV4Verifier::new("us-east-1", 300, Some(authority)).unwrap());
+    let app = SqsGatewayApp::new(
+        backend,
+        verifier,
+        SqsGatewayLimits {
+            max_active_requests: 8,
+            max_body_bytes: 4096,
+            max_inflight_body_bytes: 8192,
+            body_read_timeout: Duration::from_millis(250),
+            request_timeout: Duration::from_secs(5),
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let srv = tokio::spawn(serve_http(
+        listener,
+        Arc::clone(&app),
+        16,
+        Duration::from_secs(5),
+        Duration::from_secs(1),
+        stop_rx,
+    ));
+
+    // Two concurrent stalled 4096-byte bodies saturate the 8192-byte aggregate budget
+    // while 6 active-request permits are still available.
+    let partial_req = format!(
+        "POST / HTTP/1.1\r\nHost: {addr}\r\nX-Amz-Target: AmazonSQS.ListQueues\r\nContent-Type: {SQS_JSON_CONTENT_TYPE}\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n{{"
+    );
+    let mut s1 = TcpStream::connect(addr).await.unwrap();
+    s1.write_all(partial_req.as_bytes()).await.unwrap();
+    let mut s2 = TcpStream::connect(addr).await.unwrap();
+    s2.write_all(partial_req.as_bytes()).await.unwrap();
+
+    wait_for_app_state(&app, 8192, 6).await;
+
+    // A 3rd request needing 64 bytes must be rejected immediately with 429 without exceeding ceiling.
+    let (st, _, body) = send_raw_http(
+        addr,
+        "/",
+        &[
+            ("X-Amz-Target", "AmazonSQS.ListQueues"),
+            ("Content-Type", SQS_JSON_CONTENT_TYPE),
+        ],
+        &[b' '; 64],
+    )
+    .await;
+    assert_eq!(st, 429);
+    assert!(body.contains("OverLimit"), "body={body}");
+    assert_eq!(app.inflight_body_bytes(), 8192);
+
+    // Abruptly disconnect client 1 (cancellation) and let client 2 hit the body-read timeout.
+    drop(s1);
+    let (st2, _, body2) = read_http_response(&mut s2).await;
+    assert_eq!(st2, 408);
+    assert!(body2.contains("RequestTimeout"), "body={body2}");
+
+    wait_for_app_state(&app, 0, 8).await;
+
+    // After both release, a normal signed request is admitted and succeeds cleanly.
+    let (st3, _, _) = send_signed_http(
+        addr,
+        &ak,
+        &sk,
+        "/",
+        &[
+            ("X-Amz-Target", "AmazonSQS.ListQueues"),
+            ("Content-Type", SQS_JSON_CONTENT_TYPE),
+        ],
+        b"{}",
+    )
+    .await;
+    assert_eq!(st3, 200);
+    wait_for_app_state(&app, 0, 8).await;
+
+    let _ = stop_tx.send(true);
+    srv.await.unwrap().unwrap();
 }
