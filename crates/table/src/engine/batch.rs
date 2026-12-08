@@ -3,6 +3,7 @@
 use crate::{
     engine::{
         TableEngine, WriteContext, WriteOpKind,
+        cdc_gate::CdcEmission,
         pipeline::{decode_and_project_row, load_existing_row},
         projection::{
             ItemTransition, apply_item_transition, check_split_range, enforce_split_range_tx,
@@ -301,8 +302,9 @@ impl TableEngine {
                 old_item: old_item.as_ref(),
                 old_logical_bytes: old_bytes,
                 new_item,
+                preencoded_raw: None,
                 timestamp_ms: now_ms,
-                emit_cdc: true,
+                cdc: CdcEmission::DemandGated,
             };
             apply_item_transition(tx, transition)
         })

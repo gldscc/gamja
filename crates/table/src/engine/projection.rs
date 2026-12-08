@@ -2,21 +2,20 @@
 
 use crate::{
     engine::{
+        cdc_gate::{CdcEmission, maybe_emit_cdc_tx},
         codec::{
             SplitFenceState, TableCounters, decode_lsi_value_with_limit,
             decode_row_from_snapshot_with_limit, decode_row_from_write_tx_with_limit,
-            encode_cdc_for_write_tx_with_limit, encode_lsi_value_with_limit,
-            encode_row_for_write_tx_with_limit, encode_vec_delta_live, encode_vec_delta_tombstone,
-            release_slab_blob_tx, stored_row_logical_bytes,
+            encode_lsi_value_with_limit, encode_row_for_write_tx_with_limit, encode_vec_delta_live,
+            encode_vec_delta_tombstone, release_slab_blob_tx, stored_row_logical_bytes,
         },
         write_tx::TableWriteTx,
     },
     keys,
 };
 use contracts::table::{
-    AttributeType, AttributeValue, CdcEventKind, GlobalSecondaryIndex, Item, KeyScalar,
-    LocalSecondaryIndex, MAX_ITEM_BYTES, PartitionId, Projection, TableId, TableKey, TableSchema,
-    TableStreamRecord,
+    AttributeType, AttributeValue, GlobalSecondaryIndex, Item, KeyScalar, LocalSecondaryIndex,
+    MAX_ITEM_BYTES, PartitionId, Projection, TableId, TableKey, TableSchema,
 };
 use model::{Error, Result};
 use std::{borrow::Cow, collections::BTreeSet};
@@ -107,23 +106,22 @@ pub struct ItemTransition<'a> {
     pub old_item: Option<&'a Item>,
     pub old_logical_bytes: usize,
     pub new_item: Option<&'a Item>,
+    /// Optional pre-encoded zero-copy Slab row (`ROW_TAG_SLAB*`) from partition split import.
+    /// When `Some`, persists these exact bytes without re-uploading or re-pinning Slab chunks
+    /// while projecting secondary indexes from `new_item`.
+    pub preencoded_raw: Option<&'a [u8]>,
     pub timestamp_ms: u64,
-    pub emit_cdc: bool,
+    pub cdc: CdcEmission,
 }
 
 /// Atomically applies an item transition (`old -> new`) across Primary row, LSIs, TTL,
-/// `vec_delta`, table counters, and ordered `/cdc/` outbox inside `tx`.
+/// `vec_delta`, table counters, and demand-gated `/cdc/` outbox inside `tx`.
 pub fn apply_item_transition(tx: &mut TableWriteTx, transition: ItemTransition<'_>) -> Result<()> {
-    let ItemTransition {
-        schema,
-        partition_id,
-        key,
-        old_item,
-        old_logical_bytes,
-        new_item,
-        timestamp_ms,
-        emit_cdc,
-    } = transition;
+    let schema = transition.schema;
+    let key = transition.key;
+    let old_item = transition.old_item;
+    let old_logical_bytes = transition.old_logical_bytes;
+    let new_item = transition.new_item;
     let table_id = schema.id;
     let r_key = keys::row_key(table_id, key)?;
     let old_raw = if old_item.is_some() {
@@ -139,8 +137,15 @@ pub fn apply_item_transition(tx: &mut TableWriteTx, transition: ItemTransition<'
                 "item primary key attributes do not match target key".into(),
             ));
         }
-        let encoded =
-            encode_row_for_write_tx_with_limit(tx, item, old_raw.as_deref(), max_item_bytes)?;
+        let encoded = match transition.preencoded_raw {
+            Some(raw) => {
+                release_slab_blob_tx(tx, old_raw.as_deref())?;
+                raw.to_vec()
+            }
+            None => {
+                encode_row_for_write_tx_with_limit(tx, item, old_raw.as_deref(), max_item_bytes)?
+            }
+        };
         let logical = stored_row_logical_bytes(&encoded)?;
         tx.put_owned(r_key, encoded)?;
         logical
@@ -176,40 +181,7 @@ pub fn apply_item_transition(tx: &mut TableWriteTx, transition: ItemTransition<'
         .saturating_sub(old_logical_bytes as u64)
         .saturating_add(new_logical_bytes as u64);
 
-    if emit_cdc {
-        let seq_key = keys::meta_key(table_id, b"cdc_seq")?;
-        let cur_seq = tx
-            .with_value(&seq_key, |b| {
-                if b.len() == 8 {
-                    model::binary::read_u64_be(b)
-                } else {
-                    Err(Error::corruption("invalid cdc_seq metadata length"))
-                }
-            })?
-            .unwrap_or(0);
-        let next_seq = cur_seq
-            .checked_add(1)
-            .ok_or_else(|| Error::ResourceExhausted("CDC sequence overflow".into()))?;
-        let kind = match (old_item, new_item) {
-            (None, Some(_)) => CdcEventKind::Insert,
-            (Some(_), Some(_)) => CdcEventKind::Modify,
-            (Some(_), None) => CdcEventKind::Remove,
-            (None, None) => unreachable!(),
-        };
-        let rec = TableStreamRecord {
-            table_id,
-            partition_id,
-            sequence: next_seq,
-            timestamp_ms,
-            kind,
-            key: key.clone(),
-            old_image: old_item.cloned(),
-            new_image: new_item.cloned(),
-        };
-        let c_key = keys::cdc_key(table_id, next_seq)?;
-        let cdc_val = encode_cdc_for_write_tx_with_limit(tx, &rec, max_item_bytes)?;
-        tx.put_owned(c_key, cdc_val)?;
-        tx.put(&seq_key, &next_seq.to_be_bytes())?;
+    if maybe_emit_cdc_tx(tx, &transition)? {
         counters.cdc_events_pending = counters.cdc_events_pending.saturating_add(1);
     }
 

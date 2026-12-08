@@ -358,6 +358,7 @@ fn combiner_32_threads_hot_table_exact_counters_and_gapless_cdc() -> Result<()> 
     let engine = TableEngine::with_bridge_for_test(Arc::clone(&store), bridge.clone());
     let tid = TableId(701);
     engine.create_table(&simple_schema(tid, "hot-table", "pk", false))?;
+    engine.set_cdc_stream_enabled(tid, true)?;
 
     const THREADS: usize = 32;
     const OPS_PER_THREAD: usize = 8;
@@ -509,7 +510,21 @@ fn combiner_mixed_batch_condition_failures_and_commit_failure_isolation() -> Res
     let bridge = Arc::new(GateBridge::new());
     let engine = TableEngine::with_bridge_for_test(Arc::clone(&store), bridge.clone());
     let tid = TableId(702);
-    engine.create_table(&simple_schema(tid, "mixed-batch", "pk", false))?;
+    let mut mixed_schema = simple_schema(tid, "mixed-batch", "pk", false);
+    mixed_schema
+        .gsis
+        .push(contracts::table::GlobalSecondaryIndex {
+            name: "by_v".into(),
+            key_schema: contracts::table::KeySchema {
+                partition_key: contracts::table::KeyAttribute {
+                    name: "v".into(),
+                    kind: contracts::table::AttributeType::String,
+                },
+                sort_key: None,
+            },
+            projection: contracts::table::Projection::KeysOnly,
+        });
+    engine.create_table(&mixed_schema)?;
 
     // Part A: 1 leader + 16 queued contenders (8 valid PutItem + 8 failing ConditionCheck).
     bridge.arm_gate();
@@ -861,6 +876,7 @@ fn table_engine_rpo0_overlay_wal_crash_recovery() -> Result<()> {
         let store = crate::test_support::open_store(&img);
         let engine = TableEngine::new_for_test(Arc::clone(&store));
         engine.create_table(&simple_schema(tid, "rpo0-tbl", "pk", false))?;
+        engine.set_cdc_stream_enabled(tid, true)?;
 
         put(&engine, tid, item1_v1)?;
         put(&engine, tid, item2)?;

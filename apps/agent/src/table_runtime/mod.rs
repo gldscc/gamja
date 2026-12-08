@@ -213,6 +213,14 @@ impl TableRuntime {
         &self.auto_rag
     }
 
+    pub fn set_cdc_stream_enabled(&self, table_id: TableId, enabled: bool) -> Result<()> {
+        self.timed_write(|| self.engine.set_cdc_stream_enabled(table_id, enabled))
+    }
+
+    pub fn is_cdc_stream_enabled(&self, table_id: TableId) -> Result<bool> {
+        self.timed_read(|| self.engine.is_cdc_stream_enabled(table_id))
+    }
+
     pub fn attach_auto_rag_objects(&self, catalog: Arc<Catalog>, objects: Arc<dyn ObjectService>) {
         self.auto_rag
             .attach_object_reader(Arc::new(CatalogAutoRagObjectReader::new(catalog, objects)));

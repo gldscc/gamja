@@ -286,7 +286,7 @@ fn apply_local_gsi_batch_commits_10_records_in_single_tx_and_drains_cdc_atomical
 
     // Watermark advanced, CDC outbox drained, and pending counter decremented atomically.
     let snap = store.snapshot()?;
-    let raw_ack = snap.get(&keys::meta_key(tid, b"cdc_ack")?)?;
+    let raw_ack = snap.get(&keys::meta_key(tid, b"gsi_ack_seq")?)?;
     assert_eq!(raw_ack.as_deref(), Some(10u64.to_be_bytes().as_slice()));
     assert_eq!(engine.table_metrics(tid)?.cdc_events_pending, 0);
     let remaining = engine.poll_cdc(&PollCdcReq {

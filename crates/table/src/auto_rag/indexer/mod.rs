@@ -10,12 +10,28 @@ mod tests;
 use crate::engine::TableEngine;
 use contracts::{
     auto_rag::{AutoRagPolicy, DocChunkIndexRecord},
-    table::MAX_PARTITION_KEY_BYTES,
+    table::{MAX_PARTITION_KEY_BYTES, TableName, TablePort, TableSchema},
 };
 use model::{Error, Result, cdc::FastCdcParams};
 use std::sync::Arc;
 
 pub use crate::auto_rag::schema::{default_rag_table_schema, ensure_rag_table};
+
+/// Target table lookup and mutation port used by [`AutoRagIndexer`] and
+/// [`crate::auto_rag::AutoRagWorker`].
+///
+/// Defaults to the local [`TableEngine`] for standalone single-store callers and binds to
+/// `MicroStoreTableRouter` in multi-shard `gamja-agent` nodes so indexing routes chunks directly
+/// to `policy.target_table`'s owning shard regardless of which shard stores the policy metadata.
+pub trait AutoRagTableTarget: TablePort + Send + Sync {
+    fn get_table_schema_by_name(&self, name: &TableName) -> Result<TableSchema>;
+}
+
+impl AutoRagTableTarget for TableEngine {
+    fn get_table_schema_by_name(&self, name: &TableName) -> Result<TableSchema> {
+        TableEngine::get_table_schema_by_name(self, name).map(|s| (*s).clone())
+    }
+}
 
 /// Bounded batch size for P2 dense embedding requests.
 pub const DEFAULT_EMBED_BATCH_SIZE: usize = 32;
@@ -93,9 +109,9 @@ pub(super) struct PlannedChunk {
     pub(super) cached_emb: Option<Arc<[f32]>>,
 }
 
-/// Incremental 2-mode Auto-RAG indexer writing chunk items into `TableEngine`.
+/// Incremental 2-mode Auto-RAG indexer writing chunk items into an [`AutoRagTableTarget`].
 pub struct AutoRagIndexer<'a> {
-    pub(super) engine: &'a TableEngine,
+    pub(super) target: &'a dyn AutoRagTableTarget,
     pub(super) embedder: &'a dyn ChunkEmbedder,
     pub(super) fastcdc: FastCdcParams,
     pub(super) embed_batch_size: usize,
@@ -103,12 +119,12 @@ pub struct AutoRagIndexer<'a> {
 
 impl<'a> AutoRagIndexer<'a> {
     pub fn new(
-        engine: &'a TableEngine,
+        target: &'a dyn AutoRagTableTarget,
         embedder: &'a dyn ChunkEmbedder,
         fastcdc: FastCdcParams,
     ) -> Self {
         Self {
-            engine,
+            target,
             embedder,
             fastcdc,
             embed_batch_size: DEFAULT_EMBED_BATCH_SIZE,

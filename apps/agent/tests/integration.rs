@@ -6,6 +6,8 @@
 )]
 #[path = "integration/asymmetric_replication.rs"]
 mod asymmetric_replication;
+#[path = "integration/auto_rag_multishard.rs"]
+mod auto_rag_multishard;
 #[path = "integration/device_evacuation.rs"]
 mod device_evacuation;
 #[path = "integration/lifecycle_workers.rs"]
