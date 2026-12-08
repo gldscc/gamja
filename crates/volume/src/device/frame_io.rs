@@ -72,6 +72,9 @@ fn write_parts_staged<'a>(
 ) -> io::Result<()> {
     use crate::device::direct_io::{self, DIRECT_ALIGN, DirectOp};
 
+    #[cfg(test)]
+    let _alloc_scope = file.staged_alloc_observer().enter();
+
     let slices: Vec<&'a [u8]> = parts.filter(|bytes| !bytes.is_empty()).collect();
     let total: usize = slices.iter().map(|s| s.len()).sum();
     if total == 0 {
@@ -258,7 +261,7 @@ fn write_parts<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::direct_io::{AlignedBuf, DIRECT_ALIGN, StagedAllocObserver};
+    use crate::device::direct_io::{AlignedBuf, DIRECT_ALIGN};
     use std::{
         fs::OpenOptions,
         sync::{Arc, mpsc},
@@ -285,8 +288,8 @@ mod tests {
 
     #[test]
     fn staged_frame_write_rejects_unaligned_and_handles_empty_without_staging() {
-        let observer = StagedAllocObserver::start();
         let (_dir, file) = isolated_file(2, 16 * 1024);
+        let observer = file.staged_alloc_observer();
 
         // Empty input allocates zero staging bytes for both durable and non-durable paths.
         write_parts_staged(&file, 0, std::iter::empty(), false).unwrap();
@@ -314,9 +317,9 @@ mod tests {
 
     #[test]
     fn staged_frame_write_single_and_multi_chunk_preserve_data_and_bound_chunk_staging() {
-        let observer = StagedAllocObserver::start();
         let transfer = 8 * 1024;
         let (_dir, file) = isolated_file(2, transfer);
+        let observer = file.staged_alloc_observer();
 
         // Single-chunk fragmented slices (unaligned individual pieces summing to 8 KiB).
         let part_a = vec![0x11u8; 1500];
@@ -373,13 +376,13 @@ mod tests {
 
     #[test]
     fn saturated_queue_bounds_staging_bytes_independently_of_waiter_count() {
-        let observer = StagedAllocObserver::start();
         let depth = 2;
         let transfer = 64 * 1024;
         let byte_cap = depth * transfer;
         let waiters = 16usize;
         let timeout = Duration::from_secs(10);
         let (_dir, file) = isolated_file(depth, transfer);
+        let observer = file.staged_alloc_observer();
 
         // Occupy all queue slots before spawning waiters.
         let (entered_tx, entered_rx) = mpsc::channel();
@@ -507,23 +510,27 @@ mod tests {
 
     #[test]
     fn staged_alloc_observer_detects_pre_admission_and_post_release_retention() {
-        let observer = StagedAllocObserver::start();
         let transfer = 8 * 1024;
         let (_dir, file) = isolated_file(1, transfer);
+        let observer = file.staged_alloc_observer();
 
-        // 1. Pre-admission allocation: allocating AlignedBuf::new_staged before `file.queued`
-        // leaves `file.staging_bytes()` at 0, while `StagedAllocObserver` immediately reports it.
-        let pre_admitted = AlignedBuf::new_staged(transfer, None, |_| {}).unwrap();
-        assert_eq!(file.staging_bytes(), 0);
-        assert_eq!(file.peak_staging_bytes(), 0);
-        assert_eq!(observer.live_bytes(), transfer);
-        assert_eq!(observer.peak_bytes(), transfer);
-        drop(pre_admitted);
-        assert_eq!(observer.live_bytes(), 0);
+        // 1. Pre-admission allocation: allocating AlignedBuf::new_staged within `file`'s write
+        // scope before `file.queued` leaves `file.staging_bytes()` at 0, while the queue-scoped
+        // `StagedAllocObserver` immediately reports it.
+        {
+            let _scope = observer.enter();
+            let pre_admitted = AlignedBuf::new_staged(transfer, None, |_| {}).unwrap();
+            assert_eq!(file.staging_bytes(), 0);
+            assert_eq!(file.peak_staging_bytes(), 0);
+            assert_eq!(observer.live_bytes(), transfer);
+            assert_eq!(observer.peak_bytes(), transfer);
+            drop(pre_admitted);
+            assert_eq!(observer.live_bytes(), 0);
+        }
 
         // 2. Post-permit-release retention: escaping an AlignedBuf out of `file.queued` drops
-        // `StagingReservation` at permit release (`file.staging_bytes() == 0`), while
-        // `StagedAllocObserver` still sees the retained live buffer until it is actually dropped.
+        // `StagingReservation` at permit release (`file.staging_bytes() == 0`), while the
+        // queue-scoped `StagedAllocObserver` still sees the retained live buffer until drop.
         let mut retained = None;
         file.queued(IoOp::Write, transfer, || {
             let _reservation = file.reserve_staging(transfer);
@@ -536,13 +543,77 @@ mod tests {
         assert_eq!(file.staging_bytes(), 0);
         assert_eq!(observer.live_bytes(), transfer);
 
-        // A second allocation while `retained` is still live pushes actual peak above `byte_cap`.
-        let second = AlignedBuf::new_staged(transfer, None, |_| {}).unwrap();
+        // A second allocation on the same queue while `retained` is still live pushes peak above `byte_cap`.
+        let mut second = None;
+        file.queued(IoOp::Write, transfer, || {
+            let buf = AlignedBuf::new_staged(transfer, None, |_| {})
+                .map_err(|error| io::Error::other(error.to_string()))?;
+            second = Some(buf);
+            Ok(transfer)
+        })
+        .unwrap();
         assert_eq!(observer.live_bytes(), 2 * transfer);
         assert_eq!(observer.peak_bytes(), 2 * transfer);
 
         drop(second);
         drop(retained);
         assert_eq!(observer.live_bytes(), 0);
+    }
+
+    #[test]
+    fn staged_alloc_observer_ignores_unrelated_staged_writes() {
+        let observed_transfer = 8 * 1024;
+        let unrelated_transfer = 32 * 1024;
+        let (_dir_observed, observed) = isolated_file(1, observed_transfer);
+        let (_dir_unrelated, unrelated) = isolated_file(2, unrelated_transfer);
+        let observed_alloc = observed.staged_alloc_observer();
+        let unrelated_alloc = unrelated.staged_alloc_observer();
+
+        // Unrelated direct allocations and staged writes on another queue must not affect `observed`.
+        let unscoped = AlignedBuf::new_staged(unrelated_transfer, None, |_| {}).unwrap();
+        let unrelated_payload = vec![0x99u8; 2 * unrelated_transfer];
+        write_parts_staged(
+            &unrelated,
+            0,
+            [unrelated_payload.as_slice()].into_iter(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(observed_alloc.live_bytes(), 0);
+        assert_eq!(observed_alloc.peak_bytes(), 0);
+        assert_eq!(unrelated_alloc.live_bytes(), 0);
+        assert_eq!(unrelated_alloc.peak_bytes(), unrelated_transfer);
+        drop(unscoped);
+
+        // Concurrent staged writes on `unrelated` while `observed` writes a single 8 KiB frame
+        // must not perturb `observed`'s exact peak or zero-live assertions.
+        let unrelated_bg = Arc::clone(&unrelated);
+        let bg = thread::spawn(move || {
+            let buf = vec![0x5Au8; 2 * unrelated_transfer];
+            for iter in 0..8u64 {
+                write_parts_staged(
+                    &unrelated_bg,
+                    iter * (2 * unrelated_transfer as u64),
+                    [buf.as_slice()].into_iter(),
+                    false,
+                )
+                .unwrap();
+            }
+        });
+
+        let observed_payload = vec![0x3Cu8; observed_transfer];
+        write_parts_staged(
+            &observed,
+            0,
+            [observed_payload.as_slice()].into_iter(),
+            true,
+        )
+        .unwrap();
+        bg.join().unwrap();
+
+        assert_eq!(observed_alloc.live_bytes(), 0);
+        assert_eq!(observed_alloc.peak_bytes(), observed_transfer);
+        assert_eq!(unrelated_alloc.live_bytes(), 0);
+        assert!(unrelated_alloc.peak_bytes() >= unrelated_transfer);
     }
 }

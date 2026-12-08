@@ -110,51 +110,81 @@ pub(crate) struct AlignedBuf {
     layout: Layout,
     _lease: Option<MemoryLease>,
     #[cfg(test)]
-    staged: bool,
+    staged_observer: Option<StagedAllocObserver>,
 }
 
 #[cfg(test)]
-static LIVE_STAGED_BYTES: AtomicUsize = AtomicUsize::new(0);
-#[cfg(test)]
-static PEAK_STAGED_BYTES: AtomicUsize = AtomicUsize::new(0);
-#[cfg(test)]
-static STAGED_ALLOC_TEST_LOCK: Mutex<()> = Mutex::new(());
-
-#[cfg(test)]
-#[inline]
-fn record_staged_alloc(bytes: usize) {
-    let live = LIVE_STAGED_BYTES.fetch_add(bytes, Ordering::AcqRel) + bytes;
-    PEAK_STAGED_BYTES.fetch_max(live, Ordering::AcqRel);
+#[derive(Default)]
+struct StagedAllocCounters {
+    live_bytes: AtomicUsize,
+    peak_bytes: AtomicUsize,
 }
 
+/// Test-only, queue/scope-local observer of live and peak heap bytes allocated via
+/// [`AlignedBuf::new_staged`], tracked directly at the `alloc`/`Drop` lifetime boundary.
+///
+/// Each observer owns isolated counters and binds to the active thread via
+/// [`StagedAllocObserver::enter`], so unrelated staged writes on other queues or threads
+/// cannot affect its live or peak readings during parallel test execution.
 #[cfg(test)]
-#[inline]
-fn record_staged_dealloc(bytes: usize) {
-    let prev = LIVE_STAGED_BYTES.fetch_sub(bytes, Ordering::AcqRel);
-    debug_assert!(prev >= bytes, "staged byte counter underflow");
-}
-
-/// Test-only observer of live and peak heap bytes allocated via [`AlignedBuf::new_staged`],
-/// tracked directly at the `alloc`/`Drop` lifetime boundary.
-#[cfg(test)]
+#[derive(Clone)]
 pub(crate) struct StagedAllocObserver {
-    _guard: parking_lot::MutexGuard<'static, ()>,
+    counters: std::sync::Arc<StagedAllocCounters>,
+}
+
+#[cfg(test)]
+pub(crate) struct StagedAllocScopeGuard {
+    previous: Option<StagedAllocObserver>,
+}
+
+#[cfg(test)]
+impl Drop for StagedAllocScopeGuard {
+    fn drop(&mut self) {
+        ACTIVE_STAGED_OBSERVER.with(|cell| {
+            *cell.borrow_mut() = self.previous.take();
+        });
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static ACTIVE_STAGED_OBSERVER: std::cell::RefCell<Option<StagedAllocObserver>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
 impl StagedAllocObserver {
-    pub(crate) fn start() -> Self {
-        let guard = STAGED_ALLOC_TEST_LOCK.lock();
-        PEAK_STAGED_BYTES.store(LIVE_STAGED_BYTES.load(Ordering::Acquire), Ordering::Release);
-        Self { _guard: guard }
+    pub(crate) fn new() -> Self {
+        Self {
+            counters: std::sync::Arc::new(StagedAllocCounters::default()),
+        }
+    }
+
+    pub(crate) fn enter(&self) -> StagedAllocScopeGuard {
+        let previous = ACTIVE_STAGED_OBSERVER.with(|cell| cell.borrow_mut().replace(self.clone()));
+        StagedAllocScopeGuard { previous }
+    }
+
+    fn current() -> Option<Self> {
+        ACTIVE_STAGED_OBSERVER.with(|cell| cell.borrow().clone())
+    }
+
+    fn record_alloc(&self, bytes: usize) {
+        let live = self.counters.live_bytes.fetch_add(bytes, Ordering::AcqRel) + bytes;
+        self.counters.peak_bytes.fetch_max(live, Ordering::AcqRel);
+    }
+
+    fn record_dealloc(&self, bytes: usize) {
+        let prev = self.counters.live_bytes.fetch_sub(bytes, Ordering::AcqRel);
+        debug_assert!(prev >= bytes, "staged byte counter underflow");
     }
 
     pub(crate) fn live_bytes(&self) -> usize {
-        LIVE_STAGED_BYTES.load(Ordering::Acquire)
+        self.counters.live_bytes.load(Ordering::Acquire)
     }
 
     pub(crate) fn peak_bytes(&self) -> usize {
-        PEAK_STAGED_BYTES.load(Ordering::Acquire)
+        self.counters.peak_bytes.load(Ordering::Acquire)
     }
 }
 
@@ -201,13 +231,17 @@ impl StagingWriter<'_> {
 struct RawAlignedAlloc {
     ptr: NonNull<u8>,
     layout: Layout,
+    #[cfg(test)]
+    staged_observer: Option<StagedAllocObserver>,
 }
 
 #[cfg(any(target_os = "linux", test))]
 impl Drop for RawAlignedAlloc {
     fn drop(&mut self) {
         #[cfg(test)]
-        record_staged_dealloc(self.layout.size());
+        if let Some(observer) = &self.staged_observer {
+            observer.record_dealloc(self.layout.size());
+        }
         // SAFETY: `self.ptr` was allocated with `alloc::alloc(self.layout)` and has not been freed.
         unsafe { alloc::dealloc(self.ptr.as_ptr(), self.layout) };
     }
@@ -243,7 +277,7 @@ impl AlignedBuf {
             layout,
             _lease: lease,
             #[cfg(test)]
-            staged: false,
+            staged_observer: None,
         })
     }
 
@@ -263,8 +297,18 @@ impl AlignedBuf {
             Error::ResourceExhausted("4 KiB aligned buffer allocation failed".into())
         })?;
         #[cfg(test)]
-        record_staged_alloc(len);
-        let guard = RawAlignedAlloc { ptr, layout };
+        let staged_observer = StagedAllocObserver::current();
+        #[cfg(test)]
+        if let Some(observer) = &staged_observer {
+            observer.record_alloc(len);
+        }
+        #[cfg_attr(not(test), allow(unused_mut))]
+        let mut guard = RawAlignedAlloc {
+            ptr,
+            layout,
+            #[cfg(test)]
+            staged_observer,
+        };
         // SAFETY: `guard.ptr` points to `len` uniquely owned writable bytes.
         let uninit = unsafe {
             std::slice::from_raw_parts_mut(guard.ptr.as_ptr().cast::<MaybeUninit<u8>>(), len)
@@ -281,6 +325,8 @@ impl AlignedBuf {
                 std::ptr::write_bytes(guard.ptr.as_ptr().add(written), 0, len - written);
             }
         }
+        #[cfg(test)]
+        let staged_observer = guard.staged_observer.take();
         std::mem::forget(guard);
         Ok(Self {
             ptr,
@@ -289,7 +335,7 @@ impl AlignedBuf {
             layout,
             _lease: lease,
             #[cfg(test)]
-            staged: true,
+            staged_observer,
         })
     }
 
@@ -373,8 +419,8 @@ impl DerefMut for AlignedBuf {
 impl Drop for AlignedBuf {
     fn drop(&mut self) {
         #[cfg(test)]
-        if self.staged {
-            record_staged_dealloc(self.layout.size());
+        if let Some(observer) = &self.staged_observer {
+            observer.record_dealloc(self.layout.size());
         }
         // SAFETY: `self.ptr` was allocated with `alloc::alloc` or `alloc::alloc_zeroed`
         // using the exact same `self.layout` and has not yet been deallocated.
@@ -591,7 +637,8 @@ mod tests {
 
     #[test]
     fn aligned_buf_new_staged_full_overwrite_and_zero_tail_padding() -> Result<()> {
-        let observer = StagedAllocObserver::start();
+        let observer = StagedAllocObserver::new();
+        let _scope = observer.enter();
         assert_eq!(observer.live_bytes(), 0);
 
         // 1. Full overwrite across multiple slices preserves alignment and exact bytes.

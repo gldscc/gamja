@@ -221,6 +221,11 @@ impl IoFile {
         self.queue.peak_staging_bytes()
     }
 
+    #[cfg(test)]
+    pub(crate) fn staged_alloc_observer(&self) -> crate::device::direct_io::StagedAllocObserver {
+        self.queue.staged_alloc_observer()
+    }
+
     pub fn max_transfer(&self) -> usize {
         self.queue
             .limits()
@@ -233,6 +238,8 @@ impl IoFile {
         bytes: usize,
         io: impl FnOnce() -> io::Result<usize>,
     ) -> io::Result<usize> {
+        #[cfg(test)]
+        let _alloc_scope = self.queue.staged_alloc_observer().enter();
         self.queue.run(op, bytes, Some(&self.file), io)
     }
 

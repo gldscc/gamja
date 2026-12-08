@@ -225,6 +225,8 @@ pub(crate) struct DeviceQueue {
     staging_bytes: AtomicUsize,
     #[cfg(any(target_os = "linux", test))]
     peak_staging_bytes: AtomicUsize,
+    #[cfg(test)]
+    staged_allocs: crate::device::direct_io::StagedAllocObserver,
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -303,6 +305,8 @@ impl DeviceQueue {
             staging_bytes: AtomicUsize::new(0),
             #[cfg(any(target_os = "linux", test))]
             peak_staging_bytes: AtomicUsize::new(0),
+            #[cfg(test)]
+            staged_allocs: crate::device::direct_io::StagedAllocObserver::new(),
         }
     }
 
@@ -333,6 +337,11 @@ impl DeviceQueue {
     #[cfg(test)]
     pub(super) fn peak_staging_bytes(&self) -> usize {
         self.peak_staging_bytes.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(super) fn staged_alloc_observer(&self) -> crate::device::direct_io::StagedAllocObserver {
+        self.staged_allocs.clone()
     }
 
     #[cfg(any(target_os = "linux", test))]
