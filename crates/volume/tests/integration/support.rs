@@ -1,13 +1,10 @@
+#[path = "../../src/test_support/store_image.rs"]
+mod store_image;
+
 use std::{path::Path, sync::Arc};
 use volume::{Limits, PAGE_BYTES, Store, device::Group};
 
-pub fn create_store(path: &Path, capacity: u64, limits: Limits) -> Store {
-    Store::new(Group::create_image(path, capacity).unwrap(), limits).unwrap()
-}
-
-pub fn open_store(path: &Path, limits: Limits) -> Store {
-    Store::new(Group::open(&[path.to_path_buf()]).unwrap(), limits).unwrap()
-}
+pub(crate) use store_image::{create_store, open_store};
 
 pub fn drain_forward(snap: &volume::Snapshot) -> Vec<(Vec<u8>, Vec<u8>)> {
     let mut out = Vec::new();
