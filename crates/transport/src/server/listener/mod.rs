@@ -3,6 +3,8 @@ mod accept;
 mod tests;
 mod tls;
 
+pub use accept::PreboundListener;
+
 use super::{
     BlockServices, MultiplexServices, ObjectServices, ServerConfig, ServerState, auth, block,
 };
@@ -256,7 +258,7 @@ fn start_multiplex_internal(
 }
 
 fn start_multiplex_internal_opts(
-    config: ServerConfig,
+    mut config: ServerConfig,
     services: MultiplexServices,
     tls: Option<tokio_rustls::TlsAcceptor>,
     quic_tls: Option<Arc<rustls::ServerConfig>>,
@@ -281,8 +283,23 @@ fn start_multiplex_internal_opts(
     } else {
         None
     };
-    let (listener, address, udp_socket) =
-        accept::bind_tcp_and_optional_udp(config.bind, quic_tls.is_some() && !is_http_controller)?;
+    let wants_udp = quic_tls.is_some() && !is_http_controller;
+    let (listener, address, udp_socket) = match config.prebound_listener.take() {
+        Some(prebound) => {
+            let (tcp, addr, udp) = prebound.into_parts();
+            tcp.set_nonblocking(true)?;
+            let udp = if wants_udp {
+                match udp {
+                    Some(sock) => Some(sock),
+                    None => Some(std::net::UdpSocket::bind(addr)?),
+                }
+            } else {
+                None
+            };
+            (tcp, addr, udp)
+        }
+        None => accept::bind_tcp_and_optional_udp(config.bind, wants_udp)?,
+    };
     let io_workers = resolve_server_io_workers(&config);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(io_workers)

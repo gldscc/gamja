@@ -8,7 +8,7 @@ mod trace;
 
 pub(crate) use io_file::IoFile;
 pub(crate) use scheduler::IoLimits;
-pub use scheduler::{DeviceIoCounters, DeviceIoStats, IoDomain, IoOp};
+pub use scheduler::{DeviceIoCounters, DeviceIoStats, DeviceQueueRegistry, IoDomain, IoOp};
 pub(super) use trace::observe_commit_stage;
 pub(crate) use trace::{JournalPhase, journal_phase_probe_enabled};
 
