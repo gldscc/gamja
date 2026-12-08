@@ -47,7 +47,8 @@ impl QueueRuntime {
                     self.inflight_count
                         .fetch_add(items.len(), Ordering::Relaxed);
                 }
-                let need = items.len() < (max - out.len()) && shard.spill_cursor_seq.is_some();
+                let need = items.len() < (max - out.len())
+                    && (shard.spill_cursor_seq.is_some() || shard.has_due_delayed_retry(now));
                 (items, need)
             };
             if needs_refill {
@@ -228,7 +229,9 @@ impl QueueRuntime {
                     {
                         lane.inflight_count = lane.inflight_count.saturating_sub(1);
                         if lane.inflight_count == 0
-                            && (!lane.ready.is_empty() || shard.spill_cursor_seq.is_some())
+                            && (!lane.ready.is_empty()
+                                || shard.spill_cursor_seq.is_some()
+                                || shard.delayed_retry_seq.is_some())
                         {
                             self.waiters.notify_waiters();
                         }

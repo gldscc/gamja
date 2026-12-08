@@ -22,13 +22,14 @@ const MAX_RECOVERY_CLIENTS: usize = 2048;
 const EPOCH_CAS_ATTEMPTS: usize = 8;
 
 /// Expired client identity paired with the specific incarnation (`clientid`) being retired.
+/// `None` represents a legacy row that lacked an `"incarnation"` attribute at recovery load time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ExpiredClient {
     pub identity: [u8; 32],
-    pub incarnation: u64,
+    pub incarnation: Option<u64>,
 }
 
-pub(crate) type ClientIncarnations = HashMap<[u8; 32], u64>;
+pub(crate) type ClientIncarnations = HashMap<[u8; 32], Option<u64>>;
 
 /// Stateless, `Sync` persistence adapter over `_gamja.nfs.leases`.
 ///
@@ -179,16 +180,23 @@ impl Persistence {
         &self,
         partition_key: &str,
         record_key: &str,
-        incarnation: u64,
+        incarnation: Option<u64>,
     ) -> Result<()> {
         let tid = self.table_id()?;
-        let condition = ConditionExpr {
-            expression: "incarnation = :inc".to_owned(),
-            expr_attr_names: BTreeMap::new(),
-            expr_attr_values: BTreeMap::from([(
-                ":inc".to_owned(),
-                AttributeValue::B(incarnation.to_be_bytes().to_vec()),
-            )]),
+        let condition = match incarnation {
+            Some(inc) => ConditionExpr {
+                expression: "incarnation = :inc".to_owned(),
+                expr_attr_names: BTreeMap::new(),
+                expr_attr_values: BTreeMap::from([(
+                    ":inc".to_owned(),
+                    AttributeValue::B(inc.to_be_bytes().to_vec()),
+                )]),
+            },
+            None => ConditionExpr {
+                expression: "attribute_not_exists(incarnation)".to_owned(),
+                expr_attr_names: BTreeMap::new(),
+                expr_attr_values: BTreeMap::new(),
+            },
         };
         match self.tables.tables().delete_item(&DeleteItemReq {
             table_id: tid,
@@ -213,7 +221,7 @@ impl Persistence {
         Ok(Some((control, rev)))
     }
 
-    fn query_client_records(&self) -> Result<BTreeMap<[u8; 32], u64>> {
+    fn query_client_records(&self) -> Result<BTreeMap<[u8; 32], Option<u64>>> {
         let tid = self.table_id()?;
         let mut clients = BTreeMap::new();
         let mut cursor = None;
@@ -259,12 +267,13 @@ impl Persistence {
                     return Err(NfsError(SERVERFAULT));
                 }
                 let incarnation = match item.get("incarnation") {
+                    None => None,
                     Some(AttributeValue::B(b)) if b.len() == 8 => {
                         let mut arr = [0u8; 8];
                         arr.copy_from_slice(b);
-                        u64::from_be_bytes(arr)
+                        Some(u64::from_be_bytes(arr))
                     }
-                    _ => 0,
+                    Some(_) => return Err(NfsError(SERVERFAULT)),
                 };
                 if clients.insert(id, incarnation).is_some() || clients.len() > MAX_RECOVERY_CLIENTS
                 {
@@ -401,7 +410,7 @@ impl Persistence {
 
     pub fn remove_client_lease(&self, identity: [u8; 32], incarnation: u64) -> Result<()> {
         let pk = format!("{}:{}", self.export_hex, model::hex::encode(&identity));
-        self.delete_row_if_incarnation(&pk, "lease", incarnation)
+        self.delete_row_if_incarnation(&pk, "lease", Some(incarnation))
     }
 
     /// Delete per-client recovery (`client/<id_hex>`) and lease rows for expired clients
@@ -413,7 +422,12 @@ impl Persistence {
                 &client_record_key(&entry.identity),
                 entry.incarnation,
             )?;
-            let _ = self.remove_client_lease(entry.identity, entry.incarnation);
+            let pk = format!(
+                "{}:{}",
+                self.export_hex,
+                model::hex::encode(&entry.identity)
+            );
+            let _ = self.delete_row_if_incarnation(&pk, "lease", entry.incarnation);
         }
         Ok(())
     }

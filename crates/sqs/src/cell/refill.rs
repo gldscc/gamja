@@ -247,8 +247,13 @@ impl QueueRuntime {
         queue: &QueueRecord,
         cell_idx: usize,
     ) -> SqsResult<usize> {
+        let now = self.clock.now_ms();
         let (start_seq, free_slots, evictable_delayed) = {
             let mut shard = self.cells[cell_idx].lock();
+            if shard.has_due_delayed_retry(now) {
+                shard.earliest_spilled_delay_ms = None;
+                shard.promote_delayed_retry();
+            }
             let Some(start) = shard.spill_cursor_seq else {
                 return Ok(0);
             };
@@ -267,7 +272,6 @@ impl QueueRuntime {
             (start, free, evictable)
         };
 
-        let now = self.clock.now_ms();
         let retention_ms = u64::from(queue.message_retention_period) * 1000;
         let desired_ready = free_slots.saturating_add(evictable_delayed);
         let page_limit = desired_ready.max(32);
@@ -350,10 +354,15 @@ impl QueueRuntime {
                     if let Some(tid) = evict_tid {
                         timers_to_cancel.push(tid);
                     }
-                    next_cursor = Some(next_cursor.map_or(evict_seq, |cur| cur.min(evict_seq)));
-                    earliest_unloaded_delay = Some(
-                        earliest_unloaded_delay.map_or(evict_vis_ms, |cur| cur.min(evict_vis_ms)),
-                    );
+                    if evict_vis_ms <= now {
+                        next_cursor = Some(next_cursor.map_or(evict_seq, |cur| cur.min(evict_seq)));
+                    } else {
+                        shard.record_delayed_retry(evict_seq);
+                        earliest_unloaded_delay = Some(
+                            earliest_unloaded_delay
+                                .map_or(evict_vis_ms, |cur| cur.min(evict_vis_ms)),
+                        );
+                    }
                 }
                 enqueue_ready_in_shard(&mut shard, queue.fifo, msg.seq, msg.group_id.as_deref());
                 shard.msgs.insert(
@@ -374,13 +383,13 @@ impl QueueRuntime {
                     continue;
                 }
                 if shard.non_inflight_count() >= self.max_resident_per_cell {
-                    next_cursor = Some(next_cursor.map_or(msg.seq, |cur| cur.min(msg.seq)));
-                    if msg.receive_count == 0 {
-                        earliest_unloaded_delay = Some(
-                            earliest_unloaded_delay
-                                .map_or(msg.visible_at_ms, |cur| cur.min(msg.visible_at_ms)),
-                        );
-                    }
+                    // Track skipped delayed records separately so forward scan progress advances
+                    // past a deep delayed backlog instead of rescanning the same prefix.
+                    shard.record_delayed_retry(msg.seq);
+                    earliest_unloaded_delay = Some(
+                        earliest_unloaded_delay
+                            .map_or(msg.visible_at_ms, |cur| cur.min(msg.visible_at_ms)),
+                    );
                     continue;
                 }
                 delay_timers_to_schedule.push((msg.seq, msg.visible_at_ms));
@@ -468,25 +477,31 @@ impl QueueRuntime {
         }
 
         if !expired_to_delete.is_empty() {
-            let keys: Vec<Vec<u8>> = expired_to_delete.iter().map(|e| e.key.clone()).collect();
-            match self.durable.delete_keys_batch(&keys) {
-                Ok(()) => {
-                    for rec in expired_to_delete {
-                        self.durable.release_payload(&rec.payload);
-                        if rec.was_ready {
-                            self.ready_count.fetch_sub(1, Ordering::Relaxed);
-                        } else if rec.was_delayed {
-                            self.delayed_count.fetch_sub(1, Ordering::Relaxed);
+            let mut rest = expired_to_delete.into_iter();
+            while rest.len() > 0 {
+                let chunk: Vec<ExpiredRecord> =
+                    rest.by_ref().take(EXPIRED_DELETE_BATCH_SIZE).collect();
+                let keys: Vec<Vec<u8>> = chunk.iter().map(|e| e.key.clone()).collect();
+                match self.durable.delete_keys_batch(&keys) {
+                    Ok(()) => {
+                        for rec in chunk {
+                            self.durable.release_payload(&rec.payload);
+                            if rec.was_ready {
+                                self.ready_count.fetch_sub(1, Ordering::Relaxed);
+                            } else if rec.was_delayed {
+                                self.delayed_count.fetch_sub(1, Ordering::Relaxed);
+                            }
                         }
                     }
-                }
-                Err(err) => {
-                    // Durable delete failed: never release slab extents; preserve spill retry state.
-                    let mut shard = self.cells[cell_idx].lock();
-                    for rec in &expired_to_delete {
-                        shard.record_spill(rec.seq);
+                    Err(err) => {
+                        // Durable delete failed for this chunk: never release slab extents for
+                        // uncommitted chunks; preserve spill retry state only for uncommitted rows.
+                        let mut shard = self.cells[cell_idx].lock();
+                        for rec in chunk.into_iter().chain(rest) {
+                            shard.record_spill(rec.seq);
+                        }
+                        return Err(err);
                     }
-                    return Err(err);
                 }
             }
         }

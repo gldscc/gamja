@@ -31,12 +31,20 @@ impl QueueRuntime {
             let mut shard = self.cells[cell_idx].lock();
             shard.refill_timer_id = None;
             shard.earliest_spilled_delay_ms = None;
+            shard.promote_delayed_retry();
         }
         let loaded_ready = self.refill_cell_from_store(queue, cell_idx)?;
         if loaded_ready > 0 {
             self.waiters.notify_waiters();
         }
-        let next_delay = self.cells[cell_idx].lock().earliest_spilled_delay_ms;
+        let next_delay = {
+            let shard = self.cells[cell_idx].lock();
+            if shard.refill_timer_id.is_none() {
+                shard.earliest_spilled_delay_ms
+            } else {
+                None
+            }
+        };
         if let Some(deadline) = next_delay {
             let tid = self.wheel.lock().schedule(
                 deadline,

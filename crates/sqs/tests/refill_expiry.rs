@@ -10,7 +10,12 @@ use model::{Error, Result as ModelResult, cdc::Sketch, time::Clock};
 use parking_lot::Mutex;
 use sqs::{
     catalog::QueueRecord,
-    cell::{NUM_CELLS, QueueRuntime, store::CellDurableStore, wheel::TimingWheel},
+    cell::{
+        NUM_CELLS, QueueRuntime,
+        codec::{PayloadStorage, StoredMessageRecord},
+        store::{CellDurableStore, queue_hash},
+        wheel::TimingWheel,
+    },
 };
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -146,23 +151,37 @@ impl SlabPort for TrackingSlab {
 
 struct FailingDeleteDurability {
     fail_writes: AtomicBool,
+    fail_on_write_num: AtomicUsize,
+    write_calls: AtomicUsize,
 }
 
 impl FailingDeleteDurability {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             fail_writes: AtomicBool::new(false),
+            fail_on_write_num: AtomicUsize::new(0),
+            write_calls: AtomicUsize::new(0),
         })
     }
 
     fn set_fail(&self, fail: bool) {
+        self.fail_on_write_num.store(0, Ordering::SeqCst);
         self.fail_writes.store(fail, Ordering::SeqCst);
+    }
+
+    fn fail_after_successful_writes(&self, successes: usize) {
+        self.fail_writes.store(false, Ordering::SeqCst);
+        self.write_calls.store(0, Ordering::SeqCst);
+        self.fail_on_write_num
+            .store(successes + 1, Ordering::SeqCst);
     }
 }
 
 impl KvDurabilityPort for FailingDeleteDurability {
     fn before_write(&self, _scope_id: u64) -> ModelResult<()> {
-        if self.fail_writes.load(Ordering::SeqCst) {
+        let call = self.write_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        let fail_at = self.fail_on_write_num.load(Ordering::SeqCst);
+        if self.fail_writes.load(Ordering::SeqCst) || (fail_at > 0 && call >= fail_at) {
             return Err(Error::Io(std::io::Error::other(
                 "injected durable delete failure",
             )));
@@ -229,6 +248,65 @@ async fn immediately_visible_standard_message_behind_full_delayed_working_set() 
 
     let cap = 2usize;
     let durable = CellDurableStore::new(Arc::clone(&store), slab);
+    let qhash = queue_hash(&queue.pk);
+    let now_ms = clock.now_ms();
+    // Seed >16 scan pages (16 * 32 = 512) of delayed records in cell 0 ahead of immediately
+    // visible messages so refill must advance forward scan progress past the delayed prefix.
+    let delayed_total = 540usize;
+    for i in 0..delayed_total {
+        let body = format!("delayed-{i}");
+        durable
+            .put_message(
+                &qhash,
+                &StoredMessageRecord {
+                    seq: (i + 1) as u64,
+                    cell: 0,
+                    message_id: format!("delayed-id-{i}"),
+                    sent_ts_ms: now_ms,
+                    visible_at_ms: now_ms + 60_000,
+                    receive_count: 0,
+                    first_receive_ts_ms: None,
+                    group_id: None,
+                    dedup_id: None,
+                    sequence_number: None,
+                    md5_of_body: "0".repeat(32),
+                    md5_of_attributes: None,
+                    md5_of_system_attributes: None,
+                    message_attributes: BTreeMap::new(),
+                    message_system_attributes: BTreeMap::new(),
+                    payload: PayloadStorage::Inline(body.into_bytes()),
+                },
+            )
+            .unwrap();
+    }
+    let immediate_total = 4usize;
+    for i in 0..immediate_total {
+        let body = format!("immediate-{i}");
+        durable
+            .put_message(
+                &qhash,
+                &StoredMessageRecord {
+                    seq: (delayed_total + i + 1) as u64,
+                    cell: 0,
+                    message_id: format!("immediate-id-{i}"),
+                    sent_ts_ms: now_ms,
+                    visible_at_ms: now_ms,
+                    receive_count: 0,
+                    first_receive_ts_ms: None,
+                    group_id: None,
+                    dedup_id: None,
+                    sequence_number: None,
+                    md5_of_body: "0".repeat(32),
+                    md5_of_attributes: None,
+                    md5_of_system_attributes: None,
+                    message_attributes: BTreeMap::new(),
+                    message_system_attributes: BTreeMap::new(),
+                    payload: PayloadStorage::Inline(body.into_bytes()),
+                },
+            )
+            .unwrap();
+    }
+
     let rt = QueueRuntime::open_with_resident_cap(
         &queue,
         durable,
@@ -238,42 +316,12 @@ async fn immediately_visible_standard_message_behind_full_delayed_working_set() 
         cap,
     )
     .unwrap();
+    assert_eq!(rt.resident_message_count(), cap);
 
-    // Fill every cell's resident cap with delayed messages (60s delay).
-    let delayed_total = cap * NUM_CELLS;
-    for i in 0..delayed_total {
-        rt.send_message(
-            &queue,
-            &SendMessageReq {
-                queue_url: queue.queue_url.clone(),
-                message_body: format!("delayed-{i}"),
-                delay_seconds: Some(60),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    }
-    assert_eq!(rt.resident_message_count(), delayed_total);
-
-    // Send immediately visible standard messages spilled behind the full delayed working set.
-    let immediate_total = 4usize;
-    for i in 0..immediate_total {
-        rt.send_message(
-            &queue,
-            &SendMessageReq {
-                queue_url: queue.queue_url.clone(),
-                message_body: format!("immediate-{i}"),
-                delay_seconds: Some(0),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    }
-    assert!(rt.resident_message_count() <= cap * NUM_CELLS);
-
-    // Immediately visible messages must be receivable right away without waiting for delays.
+    // Subsequent receives must advance past the >16-page delayed prefix and deliver all ready
+    // messages without waiting for delays.
     let mut got_immediate = HashSet::new();
-    for _ in 0..8 {
+    for _ in 0..16 {
         let batch = rt
             .try_receive(
                 &queue,
@@ -285,9 +333,6 @@ async fn immediately_visible_standard_message_behind_full_delayed_working_set() 
                 },
             )
             .unwrap();
-        if batch.is_empty() {
-            break;
-        }
         for msg in batch {
             assert!(
                 msg.body.starts_with("immediate-"),
@@ -297,12 +342,15 @@ async fn immediately_visible_standard_message_behind_full_delayed_working_set() 
             got_immediate.insert(msg.body);
             rt.delete_message(&queue, &msg.receipt_handle).unwrap();
         }
+        if got_immediate.len() == immediate_total {
+            break;
+        }
     }
     assert_eq!(got_immediate.len(), immediate_total);
     assert!(rt.resident_message_count() <= cap * NUM_CELLS);
 
     // Advance past the 60s delay and fire due wheel timers: all delayed messages (including
-    // those evicted during refill) must become receivable.
+    // those skipped past the scan window and evicted during refill) must become receivable.
     clock.advance_ms(61_000);
     let due = wheel.lock().advance(clock.now_ms());
     for entry in &due {
@@ -310,7 +358,7 @@ async fn immediately_visible_standard_message_behind_full_delayed_working_set() 
     }
 
     let mut got_delayed = HashSet::new();
-    for _ in 0..64 {
+    for _ in 0..600 {
         let batch = rt
             .try_receive(
                 &queue,
@@ -331,6 +379,105 @@ async fn immediately_visible_standard_message_behind_full_delayed_working_set() 
         }
     }
     assert_eq!(got_delayed.len(), delayed_total);
+}
+
+#[tokio::test]
+async fn refill_expiry_partial_chunk_failure_releases_confirmed_chunk_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open_test_store(&dir, "refill-expiry-partial-chunk.img");
+    let slab = TrackingSlab::new();
+    let durability = FailingDeleteDurability::new();
+    let clock = ManualClock::new(1_000_000);
+    let clock_dyn: Arc<dyn Clock> = clock.clone();
+    let queue = make_queue("refill-partial-chunk.fifo", true, 60, clock.now_ms());
+    let wheel = Arc::new(Mutex::new(TimingWheel::new(clock.now_ms())));
+    let wake = Arc::new(tokio::sync::Notify::new());
+
+    let durable =
+        CellDurableStore::with_durability(Arc::clone(&store), slab.clone(), durability.clone());
+    let rt = QueueRuntime::open_with_resident_cap(
+        &queue,
+        durable,
+        Arc::clone(&wheel),
+        Arc::clone(&wake),
+        clock_dyn,
+        1,
+    )
+    .unwrap();
+
+    // Send 1 resident + 300 spilled slab-backed messages in the same FIFO group (same cell):
+    // 300 > 256-key delete chunk so refill expiry commits chunk 0 (256) then chunk 1 (44).
+    let spilled_total = 300usize;
+    let pad = "z".repeat(5 * 1024);
+    for idx in 1..=(spilled_total + 1) {
+        rt.send_message(
+            &queue,
+            &SendMessageReq {
+                queue_url: queue.queue_url.clone(),
+                message_body: format!("chunk-msg-{idx}:{pad}"),
+                message_group_id: Some("g1".into()),
+                message_deduplication_id: Some(format!("dedup-{idx}")),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+    assert_eq!(slab.live_count(), spilled_total + 1);
+
+    // Pop msg 1 into Inflight so the cell has a free non-inflight slot for refill.
+    let first = rt
+        .try_receive(
+            &queue,
+            &ReceiveMessageReq {
+                queue_url: queue.queue_url.clone(),
+                max_number_of_messages: Some(1),
+                visibility_timeout: Some(300),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(first.len(), 1);
+
+    // Expire all 300 spilled messages; allow chunk 0 (256 keys) to commit and fail chunk 1 (44 keys).
+    clock.advance_ms(61_000);
+    durability.fail_after_successful_writes(1);
+    let err = rt.try_receive(
+        &queue,
+        &ReceiveMessageReq {
+            queue_url: queue.queue_url.clone(),
+            max_number_of_messages: Some(1),
+            visibility_timeout: Some(30),
+            ..Default::default()
+        },
+    );
+    assert!(err.is_err(), "chunk 1 failure must surface to caller");
+    assert_eq!(
+        slab.release_count(),
+        256,
+        "confirmed chunk 0 slab payloads must be released immediately"
+    );
+    assert_eq!(
+        slab.live_count(),
+        1 + (spilled_total - 256),
+        "uncommitted chunk 1 slab payloads must remain live"
+    );
+
+    // Clear failure and retry: refill must resume at chunk 1, delete it, and release its 44 slabs.
+    durability.set_fail(false);
+    let retry = rt
+        .try_receive(
+            &queue,
+            &ReceiveMessageReq {
+                queue_url: queue.queue_url.clone(),
+                max_number_of_messages: Some(1),
+                visibility_timeout: Some(30),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(retry.is_empty());
+    assert_eq!(slab.release_count(), spilled_total);
+    assert_eq!(slab.live_count(), 1);
 }
 
 #[tokio::test]

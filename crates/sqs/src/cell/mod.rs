@@ -66,6 +66,8 @@ pub(crate) struct CellShard {
     pub(crate) fifo_group_order: VecDeque<String>,
     /// Lowest durable `seq` in this cell not currently loaded in `msgs`.
     pub(crate) spill_cursor_seq: Option<u64>,
+    /// Lowest durable `seq` of an unloaded delayed message waiting for `earliest_spilled_delay_ms`.
+    pub(crate) delayed_retry_seq: Option<u64>,
     /// Lowest `seq` spilled by concurrent sends while a refill scan is in flight.
     pub(crate) pending_spill_seq: Option<u64>,
     /// Single coalesced timer for the earliest spilled delayed message in this cell.
@@ -84,6 +86,21 @@ impl CellShard {
     pub(crate) fn record_spill(&mut self, seq: u64) {
         self.spill_cursor_seq = Some(self.spill_cursor_seq.map_or(seq, |cur| cur.min(seq)));
         self.pending_spill_seq = Some(self.pending_spill_seq.map_or(seq, |cur| cur.min(seq)));
+    }
+
+    pub(crate) fn record_delayed_retry(&mut self, seq: u64) {
+        self.delayed_retry_seq = Some(self.delayed_retry_seq.map_or(seq, |cur| cur.min(seq)));
+    }
+
+    pub(crate) fn has_due_delayed_retry(&self, now_ms: u64) -> bool {
+        self.delayed_retry_seq.is_some()
+            && self.earliest_spilled_delay_ms.is_none_or(|d| d <= now_ms)
+    }
+
+    pub(crate) fn promote_delayed_retry(&mut self) {
+        if let Some(seq) = self.delayed_retry_seq.take() {
+            self.spill_cursor_seq = Some(self.spill_cursor_seq.map_or(seq, |cur| cur.min(seq)));
+        }
     }
 
     /// Evict the latest-due resident `Delayed` entry back to durable KV so an immediately
@@ -425,6 +442,7 @@ impl QueueRuntime {
             shard.fifo_groups.clear();
             shard.fifo_group_order.clear();
             shard.spill_cursor_seq = None;
+            shard.delayed_retry_seq = None;
             shard.pending_spill_seq = None;
             shard.earliest_spilled_delay_ms = None;
         }

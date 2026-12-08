@@ -154,14 +154,14 @@ impl State {
                 if was_confirmed || was_recovery {
                     removed_clients.push(ExpiredClient {
                         identity: client.identity,
-                        incarnation: client_id,
+                        incarnation: Some(client_id),
                     });
                 }
             }
         }
         if !self.grace() && !self.recovery.is_empty() {
             for id in std::mem::take(&mut self.recovery) {
-                let incarnation = self.recovery_incarnations.remove(&id).unwrap_or(0);
+                let incarnation = self.recovery_incarnations.remove(&id).flatten();
                 if !self.confirmed.contains(&id) {
                     removed_clients.push(ExpiredClient {
                         identity: id,
