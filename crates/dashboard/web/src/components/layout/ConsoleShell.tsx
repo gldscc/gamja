@@ -6,20 +6,23 @@ import { t } from '@/lib/i18n';
 import { Sheet, SheetContent, SheetTitle } from '@/components/ui/sheet';
 import type { SyncState } from '@/hooks/useConsolePolling';
 import type { Locale, Session } from '@/lib/types';
-import type { AdminPage, NavPage, UserPage, WorkspaceKind } from './consoleNav';
+import type { AdminPage, NavItemDef, NavPage, UserPage, WorkspaceKind } from './consoleNav';
 import { ConsoleSidebar } from './ConsoleSidebar';
 import { SyncIndicator } from './SyncIndicator';
 
-export type { AdminPage, NavPage, UserPage, WorkspaceKind };
+export type { AdminPage, NavItemDef, NavPage, UserPage, WorkspaceKind };
 
 export interface ConsoleShellProps {
   session: Session;
   workspace: WorkspaceKind;
+  navItems: readonly NavItemDef[];
+  homePage: NavPage;
   activePage: NavPage;
   pageTitle: string;
   locale: Locale;
   onNavigate: (page: NavPage) => void;
   onWorkspaceChange?: (workspace: WorkspaceKind) => void;
+  onOpenCredentials?: () => void;
   onLocaleChange: (locale: Locale) => void;
   onSignOut: () => void;
   onOpenQuickOpen: () => void;
@@ -33,11 +36,14 @@ export interface ConsoleShellProps {
 export function ConsoleShell({
   session,
   workspace,
+  navItems,
+  homePage,
   activePage,
   pageTitle,
   locale,
   onNavigate,
   onWorkspaceChange,
+  onOpenCredentials,
   onLocaleChange,
   onSignOut,
   onOpenQuickOpen,
@@ -82,12 +88,15 @@ export function ConsoleShell({
         <ConsoleSidebar
           session={session}
           workspace={workspace}
+          navItems={navItems}
+          homePage={homePage}
           activePage={activePage}
           locale={locale}
           brandSrc={brandSrc}
           onBrandError={handleBrandError}
           onNavigate={onNavigate}
           onWorkspaceChange={onWorkspaceChange}
+          onOpenCredentials={onOpenCredentials}
           onLocaleChange={onLocaleChange}
           onSignOut={onSignOut}
         />
@@ -102,12 +111,15 @@ export function ConsoleShell({
           <ConsoleSidebar
             session={session}
             workspace={workspace}
+            navItems={navItems}
+            homePage={homePage}
             activePage={activePage}
             locale={locale}
             brandSrc={brandSrc}
             onBrandError={handleBrandError}
             onNavigate={handleMobileNavigate}
             onWorkspaceChange={onWorkspaceChange ? handleMobileWorkspaceChange : undefined}
+            onOpenCredentials={onOpenCredentials}
             onLocaleChange={onLocaleChange}
             onSignOut={onSignOut}
           />

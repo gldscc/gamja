@@ -3,8 +3,9 @@ import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { AdminApp } from '@/apps/AdminApp';
 import { UserApp } from '@/apps/UserApp';
+import { formatAdminHashRoute, parseAdminHashRoute } from '@/lib/adminRouting';
 import * as api from '@/lib/api';
-import { parseHashRoute } from '@/lib/routing';
+import { formatUserHashRoute, parseUserHashRoute } from '@/lib/userRouting';
 import {
   ADMIN_SESSION,
   CONFIGURED_AUTOPILOT_STATUS,
@@ -76,21 +77,60 @@ describe('Hash routing (#/user/*, #/account) & User/Admin app isolation', () => 
     vi.mocked(api.getUserVolumes).mockResolvedValue({ volumes: [] });
   });
 
-  it('parses #/user/* and #/account routes accurately', () => {
-    window.location.hash = '#/user/buckets';
-    expect(parseHashRoute(true)).toEqual({ workspace: 'user', page: 'buckets' });
+  it('parses workspace-isolated admin and user hash routes accurately', () => {
+    expect(parseUserHashRoute('#/user/buckets')).toBe('buckets');
+    expect(parseUserHashRoute('#/user/account')).toBe('credentials');
+    expect(parseUserHashRoute('#/account')).toBe('credentials');
+    expect(parseUserHashRoute('#/user/webhooks')).toBe('webhooks');
+    expect(formatUserHashRoute('credentials')).toBe('#/credentials');
 
-    window.location.hash = '#/user/account';
-    expect(parseHashRoute(true)).toEqual({ workspace: 'user', page: 'credentials' });
+    expect(parseAdminHashRoute('')).toBe('overview');
+    expect(parseAdminHashRoute('#/admin/topology')).toBe('topology');
+    expect(parseAdminHashRoute('#/security')).toBe('security');
+    expect(parseAdminHashRoute('#/account')).toBeNull();
+    expect(parseAdminHashRoute('#/user/buckets')).toBeNull();
+    expect(formatAdminHashRoute('topology')).toBe('#/admin/topology');
+  });
 
+  it('redirects non-admin sessions on AdminApp entry to /console/user/ preserving deep links', async () => {
     window.location.hash = '#/account';
-    expect(parseHashRoute(false)).toEqual({ workspace: 'user', page: 'credentials' });
+    vi.mocked(api.getSession).mockResolvedValue({
+      ...ADMIN_SESSION,
+      principal: 'alice',
+      role: 'member',
+      is_admin: false,
+    });
+    const onPortalRedirect = vi.fn();
+    render(<AdminApp onPortalRedirect={onPortalRedirect} />);
 
-    window.location.hash = '#/user/webhooks';
-    expect(parseHashRoute(true)).toEqual({ workspace: 'user', page: 'webhooks' });
+    await waitFor(() => {
+      expect(onPortalRedirect).toHaveBeenCalledWith('/console/user/#/account');
+    });
+  });
 
-    window.location.hash = '#/admin/topology';
-    expect(parseHashRoute(true)).toEqual({ workspace: 'admin', page: 'topology' });
+  it('redirects admin sessions opening legacy user deep links like #/account to /console/user/', async () => {
+    window.location.hash = '#/account';
+    const onPortalRedirect = vi.fn();
+    render(<AdminApp onPortalRedirect={onPortalRedirect} />);
+
+    await waitFor(() => {
+      expect(onPortalRedirect).toHaveBeenCalledWith('/console/user/#/account');
+    });
+  });
+
+  it('renders CredentialsView in UserApp for #/account deep link', async () => {
+    window.location.hash = '#/account';
+    vi.mocked(api.getSession).mockResolvedValue({
+      ...ADMIN_SESSION,
+      principal: 'alice',
+      role: 'member',
+      is_admin: false,
+    });
+    render(<UserApp />);
+
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { level: 1, name: 'Credentials' })).toBeInTheDocument();
+    });
   });
 
   it('renders UserApp on #/user/buckets without mounting PilotWidget or admin polling', async () => {

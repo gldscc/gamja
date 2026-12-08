@@ -165,6 +165,26 @@ impl ConsoleHttpHandler {
             (http::Method::GET | http::Method::POST, "/console/api/user/catalog") => {
                 self.user_catalog(request, &cookie, &csrf, &query).await
             }
+            (http::Method::GET, "/console/")
+                if !cookie.is_empty() && self.console_ui.asset("/console/user/").is_some() =>
+            {
+                if let Ok(session) = self.authority.user_session(&cookie).await
+                    && !session.is_admin
+                {
+                    let mut response = text(303, "");
+                    response.headers_mut().insert(
+                        http::header::LOCATION,
+                        http::HeaderValue::from_static("/console/user/"),
+                    );
+                    response.headers_mut().insert(
+                        http::header::CACHE_CONTROL,
+                        http::HeaderValue::from_static("no-store"),
+                    );
+                    return Ok(response);
+                }
+                assets::console_static_response(self.console_ui.as_ref(), &method, &path)?
+                    .ok_or(Error::NotFound)
+            }
             _ => assets::console_static_response(self.console_ui.as_ref(), &method, &path)?
                 .ok_or(Error::NotFound),
         }

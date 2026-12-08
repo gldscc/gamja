@@ -75,7 +75,9 @@ const entryHtml = target === 'user' ? 'user.html' : 'admin.html';
 const outDir = target === 'user' ? '../ui/dist-user' : '../ui/dist-admin';
 
 export default defineConfig({
-  base: '/console/',
+  // User bundle uses relative asset paths so the same artifact serves cleanly
+  // both at `/console/user/` (Phase 1 combined console) and `/console/` (Phase 2 standalone).
+  base: target === 'user' ? './' : '/console/',
   plugins: [
     react(),
     tailwindcss(),

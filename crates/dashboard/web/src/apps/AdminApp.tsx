@@ -2,6 +2,7 @@ import { RefreshCw } from 'lucide-react';
 import * as React from 'react';
 import type { AdminViewsSharedProps } from '@/components/admin/types';
 import { LoginView } from '@/components/auth/LoginView';
+import { ADMIN_NAV_ITEMS } from '@/components/layout/adminNav';
 import { BootStatusCard } from '@/components/layout/BootStatusCard';
 import { type AdminPage, ConsoleShell, type NavPage } from '@/components/layout/ConsoleShell';
 import { ViewErrorBoundary, ViewLoadingFallback } from '@/components/layout/ViewBoundary';
@@ -15,7 +16,11 @@ import { useConsolePolling } from '@/hooks/useConsolePolling';
 import { useConsoleSession } from '@/hooks/useConsoleSession';
 import { useSyncNotifications } from '@/hooks/useSyncNotifications';
 import { t } from '@/lib/i18n';
-import { formatHashRoute, getPageTitle, parseHashRoute } from '@/lib/routing';
+import {
+  formatAdminHashRoute,
+  getAdminPageTitle,
+  parseAdminHashRoute,
+} from '@/lib/adminRouting';
 
 const OverviewView = React.lazy(() =>
   import('@/views/admin/OverviewView').then((m) => ({ default: m.OverviewView })),
@@ -44,12 +49,20 @@ const ADMIN_VIEWS: Record<
   security: SecurityView,
 };
 
-function resolveAdminPage(): AdminPage {
-  const route = parseHashRoute(true);
-  return route.workspace === 'admin' ? (route.page as AdminPage) : 'overview';
+export interface AdminAppProps {
+  onPortalRedirect?: (url: string) => void;
 }
 
-function AdminConsoleApp() {
+function defaultPortalRedirect(url: string): void {
+  window.location.assign(url);
+}
+
+function userPortalHref(preserveHash = true): string {
+  const hash = preserveHash && typeof window !== 'undefined' ? window.location.hash : '';
+  return `/console/user/${hash}`;
+}
+
+function AdminConsoleApp({ onPortalRedirect = defaultPortalRedirect }: AdminAppProps) {
   const { toast } = useToast();
   const [activePage, setActivePage] = React.useState<AdminPage>('overview');
 
@@ -59,8 +72,17 @@ function AdminConsoleApp() {
   });
 
   const sessionState = useConsoleSession({
-    onSessionReady: () => {
-      setActivePage(resolveAdminPage());
+    onSessionReady: (readySession) => {
+      if (!readySession.is_admin) {
+        onPortalRedirect(userPortalHref(true));
+        return;
+      }
+      const next = parseAdminHashRoute();
+      if (next === null) {
+        onPortalRedirect(userPortalHref(true));
+        return;
+      }
+      setActivePage(next);
     },
     onBeforeSignOut: () => lifecycleRef.current.dispose(),
     onAfterSignOut: () => lifecycleRef.current.clear(),
@@ -89,15 +111,22 @@ function AdminConsoleApp() {
 
   React.useEffect(() => {
     if (phase !== 'ready' || !session?.is_admin) return;
-    const onHashChange = () => setActivePage(resolveAdminPage());
+    const onHashChange = () => {
+      const next = parseAdminHashRoute();
+      if (next === null) {
+        onPortalRedirect(userPortalHref(true));
+        return;
+      }
+      setActivePage(next);
+    };
     window.addEventListener('hashchange', onHashChange);
     return () => window.removeEventListener('hashchange', onHashChange);
-  }, [phase, session?.is_admin]);
+  }, [phase, session?.is_admin, onPortalRedirect]);
 
   const navigate = React.useCallback((nextPage: NavPage) => {
     const page: AdminPage = nextPage in ADMIN_VIEWS ? (nextPage as AdminPage) : 'overview';
     setActivePage(page);
-    window.location.hash = formatHashRoute('admin', page);
+    window.location.hash = formatAdminHashRoute(page);
   }, []);
 
   if (phase === 'booting') return <BootStatusCard title="Connecting" />;
@@ -123,13 +152,13 @@ function AdminConsoleApp() {
   if (!session.is_admin) {
     return (
       <BootStatusCard
-        title="Administrator access required"
-        onRetry={() => void sessionState.handleSignOut()}
+        title="Redirecting to User Portal"
+        onRetry={() => onPortalRedirect(userPortalHref(true))}
       />
     );
   }
 
-  const pageTitle = getPageTitle(activePage);
+  const pageTitle = getAdminPageTitle(activePage);
   const ActiveAdminView = ADMIN_VIEWS[activePage];
 
   return (
@@ -137,10 +166,15 @@ function AdminConsoleApp() {
       <ConsoleShell
         session={session}
         workspace="admin"
+        navItems={ADMIN_NAV_ITEMS}
+        homePage="overview"
         activePage={activePage}
         pageTitle={pageTitle}
         locale={sessionState.locale}
         onNavigate={navigate}
+        onWorkspaceChange={(next) => {
+          if (next === 'user') onPortalRedirect(userPortalHref(false));
+        }}
         onLocaleChange={sessionState.handleLocaleChange}
         onSignOut={() => void sessionState.handleSignOut()}
         onOpenQuickOpen={() => overlays.setQuickOpen(true)}
@@ -193,13 +227,12 @@ function AdminConsoleApp() {
 
       <DiagnosticsModals
         session={session}
-        resolvedWorkspace="admin"
         pageTitle={pageTitle}
         locale={sessionState.locale}
         clusterSnapshot={polling.clusterSnapshot}
         autopilotStatus={polling.autopilotStatus}
         overlays={overlays}
-        onNavigate={(_ws, pg) => navigate(pg)}
+        onNavigate={navigate}
         onOpExecuted={(auditSeq, detail) => {
           toast(`Audit #${auditSeq}: ${detail}`, 'success');
           void polling.refreshAdminState();
@@ -210,11 +243,11 @@ function AdminConsoleApp() {
   );
 }
 
-export function AdminApp() {
+export function AdminApp(props: AdminAppProps = {}) {
   return (
     <TooltipProvider delayDuration={250}>
       <NotificationProvider>
-        <AdminConsoleApp />
+        <AdminConsoleApp {...props} />
       </NotificationProvider>
     </TooltipProvider>
   );

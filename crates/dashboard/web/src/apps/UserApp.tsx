@@ -1,14 +1,15 @@
 import * as React from 'react';
 import { LoginView } from '@/components/auth/LoginView';
-import { QuickOpenDialog } from '@/components/command/QuickOpenDialog';
+import { UserQuickOpenDialog } from '@/components/command/UserQuickOpenDialog';
 import { BootStatusCard } from '@/components/layout/BootStatusCard';
 import { ConsoleShell, type NavPage, type UserPage } from '@/components/layout/ConsoleShell';
+import { USER_NAV_ITEMS } from '@/components/layout/userNav';
 import { ViewErrorBoundary, ViewLoadingFallback } from '@/components/layout/ViewBoundary';
 import { NotificationProvider } from '@/components/shared/notifications';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { useConsoleSession } from '@/hooks/useConsoleSession';
 import { type UserSelectionState, useUserInventory } from '@/hooks/useUserInventory';
-import { formatHashRoute, getPageTitle, parseHashRoute } from '@/lib/routing';
+import { formatUserHashRoute, getUserPageTitle, parseUserHashRoute } from '@/lib/userRouting';
 
 const BucketsView = React.lazy(() =>
   import('@/views/user/BucketsView').then((m) => ({ default: m.BucketsView })),
@@ -32,11 +33,6 @@ const CredentialsView = React.lazy(() =>
   import('@/views/user/CredentialsView').then((m) => ({ default: m.CredentialsView })),
 );
 
-function resolveUserPage(): UserPage {
-  const route = parseHashRoute(false);
-  return route.page as UserPage;
-}
-
 function UserConsoleApp() {
   const [activePage, setActivePage] = React.useState<UserPage>('buckets');
   const [quickOpen, setQuickOpen] = React.useState(false);
@@ -55,7 +51,7 @@ function UserConsoleApp() {
 
   const sessionState = useConsoleSession({
     onSessionReady: () => {
-      setActivePage(resolveUserPage());
+      setActivePage(parseUserHashRoute());
     },
     onAfterSignOut: () => {
       setQuickOpen(false);
@@ -67,7 +63,7 @@ function UserConsoleApp() {
 
   React.useEffect(() => {
     if (phase !== 'ready' || !session) return;
-    const onHashChange = () => setActivePage(resolveUserPage());
+    const onHashChange = () => setActivePage(parseUserHashRoute());
     window.addEventListener('hashchange', onHashChange);
     return () => window.removeEventListener('hashchange', onHashChange);
   }, [phase, session]);
@@ -87,7 +83,7 @@ function UserConsoleApp() {
   const navigate = React.useCallback((nextPage: NavPage) => {
     const page = nextPage as UserPage;
     setActivePage(page);
-    window.location.hash = formatHashRoute('user', page);
+    window.location.hash = formatUserHashRoute(page);
   }, []);
 
   if (phase === 'booting') return <BootStatusCard title="Connecting" />;
@@ -111,17 +107,27 @@ function UserConsoleApp() {
     );
   }
 
-  const pageTitle = getPageTitle(activePage);
+  const pageTitle = getUserPageTitle(activePage);
 
   return (
     <>
       <ConsoleShell
         session={session}
         workspace="user"
+        navItems={USER_NAV_ITEMS}
+        homePage="buckets"
         activePage={activePage}
         pageTitle={pageTitle}
         locale={sessionState.locale}
         onNavigate={navigate}
+        onOpenCredentials={() => navigate('credentials')}
+        onWorkspaceChange={
+          session.is_admin
+            ? (next) => {
+                if (next === 'admin') window.location.assign('/console/');
+              }
+            : undefined
+        }
         onLocaleChange={sessionState.handleLocaleChange}
         onSignOut={() => void sessionState.handleSignOut()}
         onOpenQuickOpen={() => setQuickOpen(true)}
@@ -183,18 +189,15 @@ function UserConsoleApp() {
         </ViewErrorBoundary>
       </ConsoleShell>
 
-      <QuickOpenDialog
+      <UserQuickOpenDialog
         open={quickOpen}
         onOpenChange={setQuickOpen}
-        isAdmin={false}
-        nodes={[]}
-        tables={[]}
         userTables={inventory.tables}
         buckets={inventory.buckets}
         shares={inventory.shares}
         repos={inventory.repos}
         volumes={inventory.volumes}
-        onSelectNav={(_ws, pg) => {
+        onSelectNav={(pg) => {
           if (pg === 'buckets') updateSelection({ bucket: null });
           if (pg === 'tables') updateSelection({ tableName: null });
           if (pg === 'files') updateSelection({ shareId: null });
@@ -202,8 +205,6 @@ function UserConsoleApp() {
           if (pg === 'volumes') updateSelection({ volumeId: null });
           navigate(pg);
         }}
-        onSelectNode={() => {}}
-        onSelectTable={() => {}}
         onSelectUserTable={(tableName) => {
           updateSelection({ tableName });
           navigate('tables');
@@ -224,8 +225,6 @@ function UserConsoleApp() {
           updateSelection({ volumeId });
           navigate('volumes');
         }}
-        onOpenDoctor={() => {}}
-        onRefresh={() => {}}
       />
     </>
   );

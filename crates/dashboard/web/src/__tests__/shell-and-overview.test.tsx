@@ -2,7 +2,9 @@ import * as React from 'react';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { QuickOpenDialog } from '@/components/command/QuickOpenDialog';
+import { AdminQuickOpenDialog } from '@/components/command/AdminQuickOpenDialog';
+import { UserQuickOpenDialog } from '@/components/command/UserQuickOpenDialog';
+import { ADMIN_NAV_ITEMS } from '@/components/layout/adminNav';
 import { ViewErrorBoundary } from '@/components/layout/ViewBoundary';
 import { ConsoleShell } from '@/components/layout/ConsoleShell';
 import { DetailSheet, type DetailTarget } from '@/components/shared/DetailSheet';
@@ -37,6 +39,8 @@ describe('ConsoleShell & QuickOpenDialog', () => {
       <ConsoleShell
         session={ADMIN_SESSION}
         workspace="admin"
+        navItems={ADMIN_NAV_ITEMS}
+        homePage="overview"
         activePage="overview"
         pageTitle="Overview"
         locale="en"
@@ -70,8 +74,9 @@ describe('ConsoleShell & QuickOpenDialog', () => {
     expect(container.querySelectorAll('select')).toHaveLength(0);
   });
 
-  it('opens QuickOpenDialog on Cmd/Ctrl+K and filters items', async () => {
+  it('opens AdminQuickOpenDialog on Cmd/Ctrl+K with only admin commands and filters nodes', async () => {
     const user = userEvent.setup();
+    const onSelectNav = vi.fn();
     function Harness() {
       const [open, setOpen] = React.useState(false);
       React.useEffect(() => {
@@ -85,21 +90,14 @@ describe('ConsoleShell & QuickOpenDialog', () => {
         return () => window.removeEventListener('keydown', handler);
       }, []);
       return (
-        <QuickOpenDialog
+        <AdminQuickOpenDialog
           open={open}
           onOpenChange={setOpen}
-          isAdmin
           nodes={[SAMPLE_AGENT]}
           tables={[SAMPLE_TABLE]}
-          buckets={['media-bucket']}
-          shares={[]}
-          repos={[]}
-          onSelectNav={vi.fn()}
+          onSelectNav={onSelectNav}
           onSelectNode={vi.fn()}
           onSelectTable={vi.fn()}
-          onSelectBucket={vi.fn()}
-          onSelectShare={vi.fn()}
-          onSelectRepo={vi.fn()}
           onOpenDoctor={vi.fn()}
           onRefresh={vi.fn()}
         />
@@ -111,11 +109,46 @@ describe('ConsoleShell & QuickOpenDialog', () => {
 
     fireEvent.keyDown(window, { key: 'k', metaKey: true });
     const dialog = await screen.findByRole('dialog');
-    expect(within(dialog).getByText('media-bucket')).toBeInTheDocument();
+    expect(within(dialog).getByText('Overview')).toBeInTheDocument();
+    expect(within(dialog).getByText('Topology')).toBeInTheDocument();
+    // Admin Quick Open must NOT expose User Space commands.
+    expect(within(dialog).queryByText('Buckets')).toBeNull();
+    expect(within(dialog).queryByText('Credentials')).toBeNull();
 
     const input = within(dialog).getByPlaceholderText(/Jump to views/i);
     await user.type(input, 'node-1');
     expect(within(dialog).getByText('node-1')).toBeInTheDocument();
+  });
+
+  it('opens UserQuickOpenDialog with only user commands and buckets (no admin commands)', async () => {
+    const user = userEvent.setup();
+    const onSelectNav = vi.fn();
+    const onSelectBucket = vi.fn();
+
+    render(
+      <UserQuickOpenDialog
+        open
+        onOpenChange={vi.fn()}
+        buckets={['media-bucket']}
+        shares={[]}
+        repos={[]}
+        onSelectNav={onSelectNav}
+        onSelectBucket={onSelectBucket}
+        onSelectShare={vi.fn()}
+        onSelectRepo={vi.fn()}
+      />,
+    );
+
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText('Buckets')).toBeInTheDocument();
+    expect(within(dialog).getByText('media-bucket')).toBeInTheDocument();
+    // User Quick Open must NOT expose Admin views or Diagnostics commands.
+    expect(within(dialog).queryByText('Overview')).toBeNull();
+    expect(within(dialog).queryByText('Topology')).toBeNull();
+    expect(within(dialog).queryByText(/Doctor/i)).toBeNull();
+
+    await user.click(within(dialog).getByText('media-bucket'));
+    expect(onSelectBucket).toHaveBeenCalledWith('media-bucket');
   });
 });
 

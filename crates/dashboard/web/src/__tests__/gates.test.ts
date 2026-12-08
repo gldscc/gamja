@@ -55,9 +55,9 @@ describe('i18n parity & strict style gates', () => {
 });
 
 describe('Built bundle strict CSP gate', () => {
-  for (const [label, htmlPath] of [
-    ['dist-user/index.html', DIST_USER_HTML],
-    ['dist-admin/index.html', DIST_ADMIN_HTML],
+  for (const [label, htmlPath, assetPrefix] of [
+    ['dist-user/index.html', DIST_USER_HTML, './assets'],
+    ['dist-admin/index.html', DIST_ADMIN_HTML, '/console/assets'],
   ] as const) {
     it(`${label} has zero inline scripts/styles and references only console.js & console.css`, () => {
       expect(fs.existsSync(htmlPath)).toBe(true);
@@ -69,12 +69,12 @@ describe('Built bundle strict CSP gate', () => {
       expect(scriptTags.length).toBe(1);
       for (const [, attrs, body] of scriptTags) {
         expect(body.trim()).toBe('');
-        expect(attrs).toContain('src="/console/assets/console.js"');
+        expect(attrs).toContain(`src="${assetPrefix}/console.js"`);
       }
 
       const cssLinks = [...html.matchAll(/<link\b[^>]*rel="stylesheet"[^>]*>/gi)];
       expect(cssLinks.length).toBe(1);
-      expect(cssLinks[0][0]).toContain('href="/console/assets/console.css"');
+      expect(cssLinks[0][0]).toContain(`href="${assetPrefix}/console.css"`);
     });
   }
 
