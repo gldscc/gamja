@@ -7,7 +7,7 @@ use super::{
     DIRECT_ALIGN, MAX_BATCH_OPS,
     aligned::{AlignedBuf, AlignedPage, is_aligned_ptr, is_aligned_range},
     ops::{BatchResults, DirectOp, validate_batch_ops},
-    ring_wait::{AbortFailStop, ReapedCqe, RingWaitDriver, wait_and_reap},
+    ring_wait::{AbortFailStop, InFlightGuard, ReapedCqe, RingWaitDriver, wait_and_reap},
 };
 use crate::{Error, Result};
 use io_uring::{IoUring, opcode, squeue, types};
@@ -180,7 +180,10 @@ pub(super) fn submit_batch(ops: &mut [DirectOp<'_>]) -> io::Result<BatchResults>
 
     with_ring(|ring| {
         let last = count - 1;
-        let mut pushed = 0usize;
+        // Arm unwind protection before pushing the first SQE so any unwind after >= 1
+        // accepted entry triggers `AbortFailStop` instead of leaving published entries
+        // referencing dropped borrowed buffers in the thread-local ring.
+        let mut guard = InFlightGuard::new(&AbortFailStop);
         {
             let mut sq = ring.submission();
             if sq.capacity() - sq.len() < count {
@@ -232,17 +235,18 @@ pub(super) fn submit_batch(ops: &mut [DirectOp<'_>]) -> io::Result<BatchResults>
                 }
                 sqe = sqe.user_data(idx as u64);
                 // SAFETY: Every `DirectOp` buffer slice and file descriptor stays alive and
-                // pinned in place for the entire duration of `submit_batch`. `wait_and_reap`
-                // guards all pushed SQEs with `AbortFailStop`, reaping all CQEs (across
-                // transient errors or synchronous cancellation) or aborting without unwinding
-                // before caller buffers can ever be dropped.
+                // pinned in place for the entire duration of `submit_batch`. `guard` is armed
+                // from the first accepted SQE through the final reaped CQE in `wait_and_reap`,
+                // reaping all CQEs (across transient errors or synchronous cancellation) or
+                // aborting without unwinding before caller buffers can ever be dropped.
                 if unsafe { sq.push(&sqe) }.is_err() {
                     break;
                 }
-                pushed += 1;
+                guard.record_accepted();
             }
         }
 
+        let pushed = guard.accepted();
         if pushed == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -251,7 +255,7 @@ pub(super) fn submit_batch(ops: &mut [DirectOp<'_>]) -> io::Result<BatchResults>
         }
 
         let mut driver = LinuxRingDriver { ring };
-        let results = wait_and_reap(&mut driver, pushed, &AbortFailStop)?;
+        let results = wait_and_reap(&mut driver, guard)?;
         if pushed < count {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,

@@ -272,8 +272,8 @@ fn direct_io_submit_batch_linked_ordering_validation_and_aligned_tear_rmw() -> R
 
 mod ring_wait_tests {
     use super::super::ring_wait::{
-        FailStopPolicy, FailStopReason, ReapedCqe, RingWaitDriver, is_transient_wait_error,
-        wait_and_reap,
+        FailStopPolicy, FailStopReason, InFlightGuard, ReapedCqe, RingWaitDriver,
+        is_transient_wait_error, wait_and_reap,
     };
     use crate::PAGE_BYTES;
     use rustix::io::Errno;
@@ -284,9 +284,17 @@ mod ring_wait_tests {
         panic::{AssertUnwindSafe, catch_unwind},
         sync::{
             Arc,
-            atomic::{AtomicBool, Ordering},
+            atomic::{AtomicBool, AtomicUsize, Ordering},
         },
     };
+
+    fn armed_guard<P: FailStopPolicy>(count: usize, fail_stop: &P) -> InFlightGuard<'_, P> {
+        let mut guard = InFlightGuard::new(fail_stop);
+        for _ in 0..count {
+            guard.record_accepted();
+        }
+        guard
+    }
 
     enum WaitStep {
         Ok(Vec<ReapedCqe>),
@@ -456,7 +464,7 @@ mod ring_wait_tests {
             let _borrowed_buf = BorrowedBufferGuard {
                 dropped: Arc::clone(&buffer_dropped),
             };
-            wait_and_reap(&mut driver, 3, &fail_stop)
+            wait_and_reap(&mut driver, armed_guard(3, &fail_stop))
         };
 
         assert!(result.is_err());
@@ -498,7 +506,7 @@ mod ring_wait_tests {
             ])),
         );
 
-        let res = wait_and_reap(&mut driver, 3, &fail_stop)?;
+        let res = wait_and_reap(&mut driver, armed_guard(3, &fail_stop))?;
         assert_eq!(driver.cancel_calls, 1);
         assert!(fail_stop.events().is_empty());
         assert_eq!(res.len(), 3);
@@ -536,7 +544,7 @@ mod ring_wait_tests {
             None,
         );
 
-        let res = wait_and_reap(&mut driver, 2, &fail_stop)?;
+        let res = wait_and_reap(&mut driver, armed_guard(2, &fail_stop))?;
         assert_eq!(driver.cancel_calls, 0);
         assert!(fail_stop.events().is_empty());
         res.check_exact(0, PAGE_BYTES)?;
@@ -600,7 +608,7 @@ mod ring_wait_tests {
             None,
         );
 
-        let res = wait_and_reap(&mut driver, 3, &fail_stop)?;
+        let res = wait_and_reap(&mut driver, armed_guard(3, &fail_stop))?;
         assert_eq!(driver.cancel_calls, 0);
         assert!(fail_stop.events().is_empty());
         assert_eq!(driver.wait_wants, vec![3, 3, 2, 1, 1]);
@@ -617,7 +625,7 @@ mod ring_wait_tests {
 
         // Empty batch returns immediately.
         let mut empty_driver = MockRingDriver::new(Vec::new(), None);
-        let empty = wait_and_reap(&mut empty_driver, 0, &fail_stop)?;
+        let empty = wait_and_reap(&mut empty_driver, armed_guard(0, &fail_stop))?;
         assert_eq!(empty.len(), 0);
         assert!(empty_driver.wait_wants.is_empty());
 
@@ -647,7 +655,7 @@ mod ring_wait_tests {
             ],
             None,
         );
-        let res = wait_and_reap(&mut normal_driver, 4, &fail_stop)?;
+        let res = wait_and_reap(&mut normal_driver, armed_guard(4, &fail_stop))?;
         res.check_exact(0, 2 * PAGE_BYTES)?;
         assert_eq!(res.result(1)?, 0);
         res.check_exact(2, PAGE_BYTES)?;
@@ -671,7 +679,7 @@ mod ring_wait_tests {
             ],
             None,
         );
-        let linked = wait_and_reap(&mut linked_driver, 2, &fail_stop)?;
+        let linked = wait_and_reap(&mut linked_driver, armed_guard(2, &fail_stop))?;
         assert_eq!(
             linked.result(0).err().and_then(|e| e.raw_os_error()),
             Some(Errno::IO.raw_os_error())
@@ -705,7 +713,7 @@ mod ring_wait_tests {
                 dropped: Arc::clone(&buffer_dropped),
             };
             catch_unwind(AssertUnwindSafe(|| {
-                let _ = wait_and_reap(&mut driver, 3, &fail_stop);
+                let _ = wait_and_reap(&mut driver, armed_guard(3, &fail_stop));
             }))
             .is_err()
         };
@@ -741,7 +749,7 @@ mod ring_wait_tests {
                 dropped: Arc::clone(&cancel_buf_dropped),
             };
             catch_unwind(AssertUnwindSafe(|| {
-                let _ = wait_and_reap(&mut cancel_driver, 2, &cancel_fail_stop);
+                let _ = wait_and_reap(&mut cancel_driver, armed_guard(2, &cancel_fail_stop));
             }))
             .is_err()
         };
@@ -753,6 +761,80 @@ mod ring_wait_tests {
             vec![FailStopEvent {
                 count: 2,
                 unreaped: 1,
+                reason: RecordedReason::UnexpectedUnwind,
+                buffer_alive_at_fail_stop: true,
+            }]
+        );
+    }
+
+    #[test]
+    fn unwind_during_enqueue_after_accepting_sqes_invokes_fail_stop_before_buffers_drop() {
+        struct MockSqPublisher {
+            published: Arc<AtomicUsize>,
+            pending: usize,
+        }
+
+        impl Drop for MockSqPublisher {
+            fn drop(&mut self) {
+                self.published.fetch_add(self.pending, Ordering::SeqCst);
+            }
+        }
+
+        // Case 1: unwind before any entry is accepted -> guard stays unarmed, no fail-stop.
+        let pre_buf_dropped = Arc::new(AtomicBool::new(false));
+        let pre_fail_stop = RecordingFailStop::new(Arc::clone(&pre_buf_dropped));
+        let pre_panicked = {
+            let _borrowed_buf = BorrowedBufferGuard {
+                dropped: Arc::clone(&pre_buf_dropped),
+            };
+            catch_unwind(AssertUnwindSafe(|| {
+                let _guard = InFlightGuard::new(&pre_fail_stop);
+                panic!("unwind before first sq.push");
+            }))
+            .is_err()
+        };
+        assert!(pre_panicked);
+        assert!(pre_fail_stop.events().is_empty());
+
+        // Case 2: unwind after 2 SQEs are accepted into the SQ (before wait_and_reap starts)
+        // -> guard fires fail-stop before borrowed buffers can drop.
+        let buf_dropped = Arc::new(AtomicBool::new(false));
+        let fail_stop = RecordingFailStop::new(Arc::clone(&buf_dropped));
+        let published = Arc::new(AtomicUsize::new(0));
+
+        let enqueue_panicked = {
+            let _borrowed_buf = BorrowedBufferGuard {
+                dropped: Arc::clone(&buf_dropped),
+            };
+            catch_unwind(AssertUnwindSafe(|| {
+                let mut guard = InFlightGuard::new(&fail_stop);
+                {
+                    let mut sq = MockSqPublisher {
+                        published: Arc::clone(&published),
+                        pending: 0,
+                    };
+                    for idx in 0..3 {
+                        if idx == 2 {
+                            panic!("injected enqueue panic after 2 accepted SQEs");
+                        }
+                        sq.pending += 1;
+                        guard.record_accepted();
+                    }
+                }
+                let mut driver = MockRingDriver::new(Vec::new(), None);
+                let _ = wait_and_reap(&mut driver, guard);
+            }))
+            .is_err()
+        };
+
+        assert!(enqueue_panicked);
+        assert_eq!(published.load(Ordering::SeqCst), 2);
+        assert!(buf_dropped.load(Ordering::SeqCst));
+        assert_eq!(
+            fail_stop.events(),
+            vec![FailStopEvent {
+                count: 2,
+                unreaped: 2,
                 reason: RecordedReason::UnexpectedUnwind,
                 buffer_alive_at_fail_stop: true,
             }]

@@ -91,26 +91,40 @@ pub(super) fn is_transient_wait_error(error: &io::Error) -> bool {
     )
 }
 
-/// RAII guard active while `remaining > 0` SQEs are in flight.
+/// RAII guard active from the first accepted SQE through the last reaped completion.
 ///
-/// If dropped while armed (for example due to an unexpected panic inside the wait loop),
-/// invokes `FailStopPolicy::fail_stop` before unwinding can reach the caller's stack frame
-/// and drop borrowed `DirectOp` buffers or file descriptors.
-struct InFlightGuard<'a, P: FailStopPolicy> {
-    count: usize,
+/// Created before pushing SQEs into the submission queue and transferred by value into
+/// [`wait_and_reap`]. If dropped while armed with `remaining > 0` (for example due to an
+/// unexpected panic during enqueue or inside the wait loop), invokes
+/// `FailStopPolicy::fail_stop` before unwinding can reach the caller's stack frame and
+/// drop borrowed `DirectOp` buffers or file descriptors.
+pub(super) struct InFlightGuard<'a, P: FailStopPolicy> {
+    accepted: usize,
     remaining: usize,
     armed: bool,
     fail_stop: &'a P,
 }
 
 impl<'a, P: FailStopPolicy> InFlightGuard<'a, P> {
-    fn new(count: usize, fail_stop: &'a P) -> Self {
+    /// Creates an unarmed guard prior to accepting any SQEs into the submission queue.
+    pub(super) fn new(fail_stop: &'a P) -> Self {
         Self {
-            count,
-            remaining: count,
-            armed: count > 0,
+            accepted: 0,
+            remaining: 0,
+            armed: false,
             fail_stop,
         }
+    }
+
+    /// Records that one SQE was accepted into the submission queue, arming the guard.
+    pub(super) fn record_accepted(&mut self) {
+        self.accepted += 1;
+        self.remaining += 1;
+        self.armed = true;
+    }
+
+    pub(super) fn accepted(&self) -> usize {
+        self.accepted
     }
 
     fn set_remaining(&mut self, remaining: usize) {
@@ -123,14 +137,25 @@ impl<'a, P: FailStopPolicy> InFlightGuard<'a, P> {
     fn disarm(&mut self) {
         self.armed = false;
     }
+
+    fn fail_stop_permanent(&mut self, error: &io::Error) {
+        let count = self.accepted;
+        let unreaped = self.remaining;
+        self.armed = false;
+        self.fail_stop
+            .fail_stop(count, unreaped, FailStopReason::PermanentWaitError(error));
+    }
 }
 
 impl<P: FailStopPolicy> Drop for InFlightGuard<'_, P> {
     fn drop(&mut self) {
         if self.armed && self.remaining > 0 {
             self.armed = false;
-            self.fail_stop
-                .fail_stop(self.count, self.remaining, FailStopReason::UnexpectedUnwind);
+            self.fail_stop.fail_stop(
+                self.accepted,
+                self.remaining,
+                FailStopReason::UnexpectedUnwind,
+            );
         }
     }
 }
@@ -181,25 +206,25 @@ impl ReapState {
     }
 }
 
-/// Wait for and reap all `count` submitted SQEs (`user_data` in `0..count`).
+/// Wait for and reap all accepted SQEs tracked by `guard` (`user_data` in `0..guard.accepted()`).
 ///
 /// - Retries on transient errors (`EINTR`, `EBUSY`, `EAGAIN`/`EWOULDBLOCK`) after draining CQEs.
 /// - On permanent errors, drains any ready CQEs and attempts synchronous cancellation + drain.
 /// - If any SQEs still remain unreaped, invokes `fail_stop` (which aborts without unwinding
 ///   in production) rather than returning or panicking while borrowed buffers are in flight.
-/// - Guards against unexpected panics inside the wait loop via `InFlightGuard`.
+/// - Keeps `guard` armed across the entire wait/drain/cancel loop against unexpected panics.
 pub(super) fn wait_and_reap<D: RingWaitDriver, P: FailStopPolicy>(
     driver: &mut D,
-    count: usize,
-    fail_stop: &P,
+    mut guard: InFlightGuard<'_, P>,
 ) -> io::Result<BatchResults> {
+    let count = guard.accepted();
     debug_assert!(count <= MAX_BATCH_OPS);
     if count == 0 {
+        guard.disarm();
         return Ok(BatchResults::new([0; MAX_BATCH_OPS], 0));
     }
 
     let mut state = ReapState::new(count);
-    let mut guard = InFlightGuard::new(count, fail_stop);
 
     while state.remaining() > 0 {
         match driver.submit_and_wait(state.remaining()) {
@@ -226,9 +251,7 @@ pub(super) fn wait_and_reap<D: RingWaitDriver, P: FailStopPolicy>(
 
                 // Unreaped SQEs may still reference caller-borrowed buffers or FDs.
                 // Never unwind or return while in-flight requests remain: invoke fail-stop.
-                let unreaped = state.remaining();
-                guard.disarm();
-                fail_stop.fail_stop(count, unreaped, FailStopReason::PermanentWaitError(&error));
+                guard.fail_stop_permanent(&error);
                 return Err(error);
             }
         }
