@@ -4,7 +4,10 @@ use crate::{
     coordinator_2pc::PartitionExecutor,
     mapper::{TableOpSpec, TargetOp},
 };
-use contracts::table::{MAX_EXPR_BYTES, TableSchema};
+use contracts::table::{
+    AttributeType, KeyAttribute, KeyScalar, MAX_EXPR_BYTES, TableSchema,
+    json_codec::decode_attr_value,
+};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -105,18 +108,31 @@ fn attr_json_to_typed_key(val: &Value) -> Option<(&str, &str)> {
 
 const MAX_KEY_COND_PAREN_DEPTH: usize = 16;
 
-fn effective_pk_name<'a>(schema: &'a TableSchema, index_name: Option<&str>) -> Option<&'a str> {
+fn effective_pk_attr<'a>(
+    schema: &'a TableSchema,
+    index_name: Option<&str>,
+) -> Option<&'a KeyAttribute> {
     match index_name {
         Some(idx) if schema.lsis.iter().any(|l| l.name == idx) => {
-            Some(schema.key_schema.partition_key.name.as_str())
+            Some(&schema.key_schema.partition_key)
         }
         Some(idx) => schema
             .gsis
             .iter()
             .find(|g| g.name == idx)
-            .map(|g| g.key_schema.partition_key.name.as_str()),
-        None => Some(schema.key_schema.partition_key.name.as_str()),
+            .map(|g| &g.key_schema.partition_key),
+        None => Some(&schema.key_schema.partition_key),
     }
+}
+
+fn decode_key_scalar(
+    val: &Value,
+    expected_kind: AttributeType,
+    op: &'static str,
+) -> model::Result<KeyScalar> {
+    let attr = decode_attr_value(val).map_err(|e| model::Error::invalid_input(op, e))?;
+    attr.as_key_scalar(expected_kind)
+        .map_err(|e| model::Error::invalid_input(op, e))
 }
 
 /// Resolve the effective Query partition key from `KeyConditionExpression` alone,
@@ -135,27 +151,33 @@ pub(crate) fn resolve_query_partition_key(
             ));
         }
     };
-    let Some(pk_name) = effective_pk_name(schema, index_name) else {
+    let Some(pk_attr) = effective_pk_attr(schema, index_name) else {
         return Err(model::Error::invalid_input(
             "query leading key extraction",
             "unknown Query IndexName",
         ));
     };
-    let Some((pk_tag, pk_val)) = extract_query_expr_pk(obj, pk_name) else {
+    let Some(pk_json_val) = extract_query_expr_pk(obj, &pk_attr.name) else {
         return Err(model::Error::invalid_input(
             "query leading key extraction",
             "unable to resolve Query partition key equality predicate",
         ));
     };
-    validate_query_cursor_partition(obj, pk_name, pk_tag, pk_val)?;
-    Ok(pk_val.to_owned())
+    let pk_scalar = decode_key_scalar(pk_json_val, pk_attr.kind, "query leading key extraction")?;
+    let Some((_, pk_auth_key)) = attr_json_to_typed_key(pk_json_val) else {
+        return Err(model::Error::invalid_input(
+            "query leading key extraction",
+            "unable to resolve Query partition key equality predicate",
+        ));
+    };
+    validate_query_cursor_partition(obj, pk_attr, &pk_scalar)?;
+    Ok(pk_auth_key.to_owned())
 }
 
 fn validate_query_cursor_partition(
     obj: &Map<String, Value>,
-    pk_name: &str,
-    expected_tag: &str,
-    expected_val: &str,
+    pk_attr: &KeyAttribute,
+    expected_pk: &KeyScalar,
 ) -> model::Result<()> {
     let Some(start_key_val) = obj.get("ExclusiveStartKey") else {
         return Ok(());
@@ -166,14 +188,21 @@ fn validate_query_cursor_partition(
             "ExclusiveStartKey must be a JSON object",
         ));
     };
-    let Some((cursor_tag, cursor_val)) = start_key.get(pk_name).and_then(attr_json_to_typed_key)
-    else {
+    let Some(cursor_json_val) = start_key.get(&pk_attr.name) else {
         return Err(model::Error::invalid_input(
             "query cursor validation",
-            format!("ExclusiveStartKey is missing partition key '{pk_name}'"),
+            format!(
+                "ExclusiveStartKey is missing partition key '{}'",
+                pk_attr.name
+            ),
         ));
     };
-    if cursor_tag != expected_tag || cursor_val != expected_val {
+    let cursor_scalar =
+        decode_key_scalar(cursor_json_val, pk_attr.kind, "query cursor validation")?;
+    if !cursor_scalar
+        .eq_canonical(expected_pk)
+        .map_err(|e| model::Error::invalid_input("query cursor validation", e))?
+    {
         return Err(model::Error::invalid_input(
             "query cursor validation",
             "ExclusiveStartKey partition key does not match KeyConditionExpression",
@@ -182,10 +211,7 @@ fn validate_query_cursor_partition(
     Ok(())
 }
 
-fn extract_query_expr_pk<'a>(
-    obj: &'a Map<String, Value>,
-    pk_name: &str,
-) -> Option<(&'a str, &'a str)> {
+fn extract_query_expr_pk<'a>(obj: &'a Map<String, Value>, pk_name: &str) -> Option<&'a Value> {
     let expr = obj.get("KeyConditionExpression").and_then(Value::as_str)?;
     let values = obj
         .get("ExpressionAttributeValues")
@@ -224,8 +250,7 @@ fn extract_query_expr_pk<'a>(
     }
 
     let val_token = pk_value_token?;
-    let val = values.get(val_token)?;
-    attr_json_to_typed_key(val)
+    values.get(val_token)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
