@@ -228,40 +228,118 @@ pub(super) fn build_virtual_tree(spec: &MountProjectionSpec, now_secs: u64) -> R
     Ok(state.finish())
 }
 
-pub(super) fn encode_tree_kv_entries(
-    projection_id: &ProjectionId,
-    built: &BuiltTree,
-) -> Result<Vec<(Vec<u8>, KvValue)>> {
-    let mut kv_entries = Vec::with_capacity(built.nodes.len() + built.dentries.len() + 2);
-    let mut segments = Vec::new();
-    let mut path_buf = String::new();
-    for (idx, node) in built.nodes.iter().enumerate() {
-        built.materialize_path_into(idx, &mut segments, &mut path_buf);
-        let inode_ref = ProjectedInodeRef {
-            inode: node.inode,
-            parent_inode: node.parent_inode,
-            name: &node.name,
-            full_path: &path_buf,
-            kind: node.kind,
-            size_bytes: node.size_bytes,
-            mode: node.mode,
-            mtime_secs: node.mtime_secs,
-            spans: &node.spans,
-        };
-        kv_entries.push((
-            keys::proj_inode_key(projection_id, node.inode),
-            KvValue::Bytes(keys::encode_inode_ref(&inode_ref)?),
-        ));
+/// Maximum staged encoded KV payload bytes per projection commit batch so deep trees never
+/// materialize `Theta(D^2)` full-path bytes in RAM before WAL commits begin.
+pub(super) const MAX_STAGED_KV_BATCH_BYTES: usize = 256 * 1024;
+
+/// Streaming encoder that lazily materializes [`BuiltTree`] KV records one bounded commit
+/// batch at a time using reusable path scratch buffers.
+pub(super) struct TreeKvBatchEncoder<'a> {
+    projection_id: &'a ProjectionId,
+    built: &'a BuiltTree,
+    node_idx: usize,
+    dentry_idx: usize,
+    emitted_next_inode: bool,
+    segments: Vec<&'a str>,
+    path_buf: String,
+    pending: Option<(Vec<u8>, KvValue)>,
+}
+
+impl<'a> TreeKvBatchEncoder<'a> {
+    pub(super) fn new(projection_id: &'a ProjectionId, built: &'a BuiltTree) -> Self {
+        Self {
+            projection_id,
+            built,
+            node_idx: 0,
+            dentry_idx: 0,
+            emitted_next_inode: false,
+            segments: Vec::new(),
+            path_buf: String::new(),
+            pending: None,
+        }
     }
-    for (parent, name, child) in &built.dentries {
-        kv_entries.push((
-            keys::proj_dentry_key(projection_id, *parent, name)?,
-            KvValue::U64Be(child.to_be_bytes()),
-        ));
+
+    pub(super) fn is_done(&self) -> bool {
+        self.pending.is_none() && self.emitted_next_inode
     }
-    kv_entries.push((
-        keys::proj_next_inode_key(projection_id),
-        KvValue::U64Be(built.next_inode.to_be_bytes()),
-    ));
-    Ok(kv_entries)
+
+    #[cfg(test)]
+    pub(super) fn pending_bytes(&self) -> usize {
+        self.pending
+            .as_ref()
+            .map_or(0, |(k, v)| k.len() + v.as_slice().len())
+    }
+
+    fn encode_next(&mut self) -> Result<Option<(Vec<u8>, KvValue)>> {
+        if self.node_idx < self.built.nodes.len() {
+            let idx = self.node_idx;
+            self.node_idx += 1;
+            let node = &self.built.nodes[idx];
+            self.built
+                .materialize_path_into(idx, &mut self.segments, &mut self.path_buf);
+            let inode_ref = ProjectedInodeRef {
+                inode: node.inode,
+                parent_inode: node.parent_inode,
+                name: &node.name,
+                full_path: &self.path_buf,
+                kind: node.kind,
+                size_bytes: node.size_bytes,
+                mode: node.mode,
+                mtime_secs: node.mtime_secs,
+                spans: &node.spans,
+            };
+            return Ok(Some((
+                keys::proj_inode_key(self.projection_id, node.inode),
+                KvValue::Bytes(keys::encode_inode_ref(&inode_ref)?),
+            )));
+        }
+        if self.dentry_idx < self.built.dentries.len() {
+            let (parent, name, child) = &self.built.dentries[self.dentry_idx];
+            self.dentry_idx += 1;
+            return Ok(Some((
+                keys::proj_dentry_key(self.projection_id, *parent, name)?,
+                KvValue::U64Be(child.to_be_bytes()),
+            )));
+        }
+        if !self.emitted_next_inode {
+            self.emitted_next_inode = true;
+            return Ok(Some((
+                keys::proj_next_inode_key(self.projection_id),
+                KvValue::U64Be(self.built.next_inode.to_be_bytes()),
+            )));
+        }
+        Ok(None)
+    }
+
+    /// Populates `batch` with the next bounded slice of encoded KV records, clearing previous
+    /// staged entries first so at most one commit batch lives in memory at a time.
+    /// Returns the total encoded key+value byte size staged in `batch`.
+    pub(super) fn next_batch(
+        &mut self,
+        max_ops: usize,
+        max_bytes: usize,
+        batch: &mut Vec<(Vec<u8>, KvValue)>,
+    ) -> Result<usize> {
+        batch.clear();
+        let op_cap = max_ops.max(1);
+        let byte_cap = max_bytes.max(1);
+        let mut batch_bytes = 0usize;
+        while batch.len() < op_cap {
+            let entry = match self.pending.take() {
+                Some(entry) => entry,
+                None => match self.encode_next()? {
+                    Some(entry) => entry,
+                    None => break,
+                },
+            };
+            let entry_bytes = entry.0.len() + entry.1.as_slice().len();
+            if !batch.is_empty() && batch_bytes.saturating_add(entry_bytes) > byte_cap {
+                self.pending = Some(entry);
+                break;
+            }
+            batch_bytes = batch_bytes.saturating_add(entry_bytes);
+            batch.push(entry);
+        }
+        Ok(batch_bytes)
+    }
 }

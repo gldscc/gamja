@@ -2,7 +2,7 @@
 
 use super::super::{
     keys,
-    tree_builder::{build_virtual_tree, encode_tree_kv_entries},
+    tree_builder::{MAX_STAGED_KV_BATCH_BYTES, TreeKvBatchEncoder, build_virtual_tree},
 };
 use super::state::ProjectionStore;
 use crate::{SCAN_PAGE, WRITE_WAIT, branch::BranchStore};
@@ -87,16 +87,20 @@ impl ProjectionStore {
             ));
         }
 
-        let kv_entries = encode_tree_kv_entries(&spec.projection_id, &built)?;
         let encoded_ref = keys::encode_projection_ref(&projection_ref)?;
 
-        let max_ops = self
-            .store
-            .limits()
-            .max_write_operations
-            .saturating_sub(2)
+        let limits = self.store.limits();
+        let max_ops = limits.max_write_operations.saturating_sub(2).max(1);
+        let max_bytes = limits
+            .max_write_bytes
+            .min(MAX_STAGED_KV_BATCH_BYTES)
+            .saturating_sub(meta_key.len() + encoded_ref.len() + 64)
             .max(1);
-        if kv_entries.len() < max_ops {
+        let mut encoder = TreeKvBatchEncoder::new(&spec.projection_id, &built);
+        let mut batch = Vec::new();
+        encoder.next_batch(max_ops, max_bytes, &mut batch)?;
+
+        if encoder.is_done() && batch.len() < max_ops {
             let snap = self.store.snapshot()?;
             if snap.get_with(&meta_key, |_| Ok(()))?.is_some() {
                 return Err(Error::Conflict(
@@ -104,19 +108,25 @@ impl ProjectionStore {
                 ));
             }
             drop(snap);
-            let mut ops = Vec::with_capacity(kv_entries.len() + 1);
-            for (k, v) in &kv_entries {
+            let mut ops = Vec::with_capacity(batch.len() + 1);
+            for (k, v) in &batch {
                 ops.push(KvOp::Put(k.as_slice(), v.as_slice()));
             }
             ops.push(KvOp::Put(meta_key.as_slice(), encoded_ref.as_slice()));
             self.commit_durable_kv_ops(&ops)?;
         } else {
-            for chunk in kv_entries.chunks(max_ops) {
-                let ops: Vec<KvOp<'_>> = chunk
-                    .iter()
-                    .map(|(k, v)| KvOp::Put(k.as_slice(), v.as_slice()))
-                    .collect();
-                self.commit_durable_kv_ops(&ops)?;
+            loop {
+                if !batch.is_empty() {
+                    let ops: Vec<KvOp<'_>> = batch
+                        .iter()
+                        .map(|(k, v)| KvOp::Put(k.as_slice(), v.as_slice()))
+                        .collect();
+                    self.commit_durable_kv_ops(&ops)?;
+                }
+                if encoder.is_done() {
+                    break;
+                }
+                encoder.next_batch(max_ops, max_bytes, &mut batch)?;
             }
             let meta_commit = (|| -> Result<()> {
                 let snap = self.store.snapshot()?;

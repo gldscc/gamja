@@ -625,14 +625,14 @@ fn spfresh_rerank_bounds_extreme_candidate_cap_and_checked_buffer_sizing() {
         ),
         Err(Error::InvalidArgument(_))
     ));
-    let dim_over_budget = (MAX_RERANK_BUFFER_BYTES / (MAX_RERANK_CANDIDATES * 4)) + 1;
+    // Valid filtered search with k=2048 at dim=16384 chunks the first rerank pass to 64 MiB.
+    assert_eq!(
+        bounded_rerank_buffer_lens(2_048, 2_048, 2_048, 16_384).unwrap(),
+        (1_024, 1_024 * 16_384)
+    );
+    let single_vec_over_budget = (MAX_RERANK_BUFFER_BYTES / std::mem::size_of::<f32>()) + 1;
     assert!(matches!(
-        bounded_rerank_buffer_lens(
-            MAX_RERANK_CANDIDATES,
-            MAX_RERANK_CANDIDATES,
-            MAX_RERANK_CANDIDATES,
-            dim_over_budget,
-        ),
+        bounded_rerank_buffer_lens(1, 1, 1, single_vec_over_budget),
         Err(Error::InvalidArgument(_))
     ));
 
@@ -674,4 +674,248 @@ fn spfresh_rerank_bounds_extreme_candidate_cap_and_checked_buffer_sizing() {
     assert_eq!(batch_out.len(), 1);
     assert_eq!(batch_out[0].0.len(), n);
     assert_eq!(batch_out[0].0[0].id, 0);
+}
+
+#[test]
+fn spfresh_rerank_exact_capacity_growth_and_chunked_filtered_co_batch() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::spfresh::{
+        DirEntry,
+        list::{PostingListSpec, PostingSlotMeta},
+        search::MAX_RERANK_BUFFER_BYTES,
+        search_spfresh_batch_with_rerank,
+    };
+
+    const DIM: usize = 16_384;
+    const TOTAL_VECS: usize = 1_060;
+    const FILTERED_ALLOWED: u64 = 1_040;
+    const MAX_TARGETS_IN_64MIB: usize =
+        MAX_RERANK_BUFFER_BYTES / (DIM * std::mem::size_of::<f32>());
+    assert_eq!(MAX_TARGETS_IN_64MIB, 1_024);
+
+    let cfg = SpfreshConfig::new(DIM, DistanceMetric::L2, QuantizerKind::Int8Scalar);
+    let mut dir = CentroidDirectory::new(cfg.clone()).unwrap();
+    dir.next_list_id = 1;
+    dir.entries.push(DirEntry {
+        list_id: 0,
+        version: 1,
+        count: TOTAL_VECS as u32,
+        centroid: vec![0.0; DIM],
+    });
+    let dir = Arc::new(dir);
+
+    let quantizer = crate::quantizer::make_quantizer(QuantizerKind::Int8Scalar, DIM);
+    let list = Arc::new(PostingList {
+        list_id: 0,
+        version: 1,
+        spec: PostingListSpec {
+            dim: DIM,
+            metric: DistanceMetric::L2,
+            quantizer_kind: QuantizerKind::Int8Scalar,
+            raw_encoding: RawEncoding::Float32,
+            rotation_seed: cfg.rotation_seed,
+        },
+        centroid: vec![0.0; DIM],
+        record_ids: (0..TOTAL_VECS as u64).collect(),
+        slot_meta: PostingSlotMeta {
+            record_versions: vec![1; TOTAL_VECS],
+            pk_hashes: vec![0; TOTAL_VECS],
+        },
+        packed_fastscan: Vec::new(),
+        rabitq4_metas: Vec::new(),
+        rabitq1_codes: Vec::new(),
+        std_codes: vec![0u8; TOTAL_VECS * quantizer.code_bytes()],
+        std_metas: vec![0u8; TOTAL_VECS * quantizer.meta_bytes()],
+        raw_vecs: Vec::new(),
+    });
+    let query = vec![0.0f32; DIM];
+
+    let max_fetch_batch = Arc::new(AtomicUsize::new(0));
+    let synth_fetch = |targets: &[(PostingListId, usize, u64)], out: &mut [f32]| {
+        max_fetch_batch.fetch_max(targets.len(), Ordering::Relaxed);
+        out.fill(0.0);
+        for (i, &(_, _, id)) in targets.iter().enumerate() {
+            out[i * DIM] = id as f32;
+        }
+        Ok(())
+    };
+
+    // 1. Consecutive near-limit queries on the same SearchScratch must not double-grow past 64 MiB.
+    let mut scratch = SearchScratch::new();
+    let (hits_768, _, _) = search_spfresh_with_cascade(
+        SpfreshSearchCtx::new(
+            &dir,
+            &query,
+            SearchParams {
+                k: 768,
+                nprobe: 1,
+                oversample: 1,
+            },
+        ),
+        |id| id < 768,
+        |_| Ok(Arc::clone(&list)),
+        synth_fetch,
+        &mut scratch,
+    )
+    .unwrap();
+    assert_eq!(hits_768.len(), 768);
+    assert_eq!(
+        scratch.rerank.rerank_vecs.capacity() * std::mem::size_of::<f32>(),
+        768 * DIM * std::mem::size_of::<f32>()
+    );
+
+    let (hits_1024, _, _) = search_spfresh_with_cascade(
+        SpfreshSearchCtx::new(
+            &dir,
+            &query,
+            SearchParams {
+                k: 1_024,
+                nprobe: 1,
+                oversample: 1,
+            },
+        ),
+        |id| id < 1_024,
+        |_| Ok(Arc::clone(&list)),
+        synth_fetch,
+        &mut scratch,
+    )
+    .unwrap();
+    assert_eq!(hits_1024.len(), 1_024);
+    assert!(
+        scratch.rerank.rerank_vecs.capacity() * std::mem::size_of::<f32>()
+            <= MAX_RERANK_BUFFER_BYTES,
+        "reused scratch double-grew past 64 MiB: {} bytes",
+        scratch.rerank.rerank_vecs.capacity() * std::mem::size_of::<f32>()
+    );
+
+    // 2. Filtered search whose first rerank pass (1,040 targets = 65 MiB) exceeds the 64 MiB
+    //    buffer ceiling splits into byte-bounded chunks and succeeds alongside its co-batched peer.
+    let filtered_params = SearchParams {
+        k: 2_048,
+        nprobe: 1,
+        oversample: 1,
+    };
+    let peer_params = SearchParams {
+        k: 4,
+        nprobe: 1,
+        oversample: 2,
+    };
+    let allow_filtered = |id: u64| id < FILTERED_ALLOWED;
+    let mut filtered_query = BatchQuery::new(&query, filtered_params);
+    filtered_query.allow_id = Some(&allow_filtered);
+    let batch_queries = [filtered_query, BatchQuery::new(&query, peer_params)];
+    let batch_out = search_spfresh_batch_with_rerank(
+        &dir,
+        &batch_queries,
+        |_| Ok(Arc::clone(&list)),
+        synth_fetch,
+    )
+    .unwrap();
+    assert_eq!(batch_out.len(), 2);
+    assert_eq!(batch_out[0].0.len(), FILTERED_ALLOWED as usize);
+    assert_eq!(batch_out[0].0[0].id, 0);
+    assert_eq!(
+        batch_out[0].0[FILTERED_ALLOWED as usize - 1].id,
+        FILTERED_ALLOWED - 1
+    );
+    let peer_ids: Vec<u64> = batch_out[1].0.iter().map(|h| h.id).collect();
+    assert_eq!(peer_ids, vec![0, 1, 2, 3]);
+    assert!(
+        max_fetch_batch.load(Ordering::Relaxed) <= MAX_TARGETS_IN_64MIB,
+        "rerank fetch exceeded 64 MiB chunk cap: {} targets",
+        max_fetch_batch.load(Ordering::Relaxed)
+    );
+
+    // 3. Fused MicroBatchFusion path: co-batch the over-budget filtered search with an unrelated
+    //    peer query and verify both succeed without error forwarding.
+    let fusion = Arc::new(
+        MicroBatchFusion::new(MicroBatchConfig {
+            min_batch_size: 2,
+            max_batch_size: 4,
+            batch_window_us: 20_000,
+        })
+        .unwrap(),
+    );
+    let slot_entered = Arc::new(Barrier::new(2));
+    let release_slot = Arc::new(Barrier::new(2));
+    let queued_barrier = Arc::new(Barrier::new(2));
+
+    std::thread::scope(|s| {
+        let holder = {
+            let fusion = Arc::clone(&fusion);
+            let dir = Arc::clone(&dir);
+            let list = Arc::clone(&list);
+            let query = query.clone();
+            let slot_entered = Arc::clone(&slot_entered);
+            let release_slot = Arc::clone(&release_slot);
+            s.spawn(move || {
+                fusion.search_with_rerank(
+                    SpfreshSearchCtx::new(&dir, &query, peer_params),
+                    None,
+                    |_| {
+                        slot_entered.wait();
+                        release_slot.wait();
+                        Ok(Arc::clone(&list))
+                    },
+                    synth_fetch,
+                )
+            })
+        };
+
+        // Wait until the holder occupies the execution slot so both peers queue and co-batch.
+        slot_entered.wait();
+
+        let filtered_handle = {
+            let fusion = Arc::clone(&fusion);
+            let dir = Arc::clone(&dir);
+            let list = Arc::clone(&list);
+            let query = query.clone();
+            let queued_barrier = Arc::clone(&queued_barrier);
+            s.spawn(move || {
+                queued_barrier.wait();
+                fusion.search_with_rerank(
+                    SpfreshSearchCtx::new(&dir, &query, filtered_params),
+                    Some(Arc::new(|id| id < FILTERED_ALLOWED)),
+                    |_| Ok(Arc::clone(&list)),
+                    synth_fetch,
+                )
+            })
+        };
+        let peer_handle = {
+            let fusion = Arc::clone(&fusion);
+            let dir = Arc::clone(&dir);
+            let list = Arc::clone(&list);
+            let query = query.clone();
+            let queued_barrier = Arc::clone(&queued_barrier);
+            s.spawn(move || {
+                queued_barrier.wait();
+                fusion.search_with_rerank(
+                    SpfreshSearchCtx::new(&dir, &query, peer_params),
+                    None,
+                    |_| Ok(Arc::clone(&list)),
+                    synth_fetch,
+                )
+            })
+        };
+
+        while fusion.stats().total_queries < 3 {
+            std::thread::yield_now();
+        }
+        release_slot.wait();
+
+        assert_eq!(holder.join().unwrap().unwrap().0.len(), 4);
+        let (f_hits, _, _) = filtered_handle.join().unwrap().unwrap();
+        let (p_hits, _, _) = peer_handle.join().unwrap().unwrap();
+        assert_eq!(f_hits.len(), FILTERED_ALLOWED as usize);
+        assert_eq!(f_hits[0].id, 0);
+        assert_eq!(
+            f_hits[FILTERED_ALLOWED as usize - 1].id,
+            FILTERED_ALLOWED - 1
+        );
+        assert_eq!(
+            p_hits.iter().map(|h| h.id).collect::<Vec<_>>(),
+            vec![0, 1, 2, 3]
+        );
+    });
 }

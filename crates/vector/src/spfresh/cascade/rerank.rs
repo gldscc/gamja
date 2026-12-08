@@ -23,6 +23,7 @@ pub(crate) struct RerankContext<'a> {
     pub(crate) query_norm_sq: f32,
     pub(crate) k: usize,
     pub(crate) candidate_cap: usize,
+    pub(crate) max_batch_targets: usize,
     pub(crate) rabitq4: Option<&'a RaBitQ4Quantizer>,
     pub(crate) shared_prepared: &'a PreparedQuery,
     pub(crate) loaded_lists: &'a IntHashMap<PostingListId, Arc<PostingList>>,
@@ -183,24 +184,27 @@ where
     let mut evaluated = 0usize;
     let mut early_stopped = 0usize;
 
+    let batch_cap = ctx.max_batch_targets.max(1);
     if first_batch > 0 {
-        scratch.rerank_targets.clear();
-        for entry in &scratch.shortlist[..first_batch] {
-            scratch
-                .rerank_targets
-                .push((entry.list_id, entry.slot, entry.id));
+        for chunk in scratch.shortlist[..first_batch].chunks(batch_cap) {
+            scratch.rerank_targets.clear();
+            for entry in chunk {
+                scratch
+                    .rerank_targets
+                    .push((entry.list_id, entry.slot, entry.id));
+            }
+            evaluated += eval_rerank_batch(
+                ctx,
+                scratch.rerank_targets,
+                scratch.rerank_vecs,
+                scratch.rerank_heap,
+                rerank_fetch,
+            )?;
         }
-        evaluated += eval_rerank_batch(
-            ctx,
-            scratch.rerank_targets,
-            scratch.rerank_vecs,
-            scratch.rerank_heap,
-            rerank_fetch,
-        )?;
     }
 
     let mut pos = first_batch;
-    let chunk_cap = ctx.k.clamp(4, 16);
+    let chunk_cap = ctx.k.clamp(4, 16).min(batch_cap);
     while pos < total {
         let tau = scratch
             .rerank_heap

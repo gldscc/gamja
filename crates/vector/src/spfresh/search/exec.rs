@@ -20,7 +20,7 @@ use super::{
         score_rabitq4_lists_parallel,
     },
     scratch::{
-        SearchHit, SearchParams, SearchScratch, bounded_candidate_cap, bounded_rerank_buffer_lens,
+        SearchHit, SearchParams, SearchScratch, bounded_candidate_cap, prepare_rerank_buffers,
     },
     select_candidate_centroids,
 };
@@ -331,12 +331,14 @@ where
         return Ok((Vec::new(), probed_lists, stats));
     }
 
-    let (target_cap, vec_floats) =
-        bounded_rerank_buffer_lens(scratch.rerank.dedup_map.len(), candidate_cap, params.k, dim)?;
-    scratch.rerank.rerank_targets.clear();
-    scratch.rerank.rerank_targets.reserve(target_cap);
-    scratch.rerank.rerank_vecs.clear();
-    scratch.rerank.rerank_vecs.reserve(vec_floats);
+    let batch_cap = prepare_rerank_buffers(
+        &mut scratch.rerank.rerank_targets,
+        &mut scratch.rerank.rerank_vecs,
+        scratch.rerank.dedup_map.len(),
+        candidate_cap,
+        params.k,
+        dim,
+    )?;
 
     let rerank_ctx = RerankContext {
         dir,
@@ -344,6 +346,7 @@ where
         query_norm_sq,
         k: params.k,
         candidate_cap,
+        max_batch_targets: batch_cap,
         rabitq4: rabitq4.as_deref(),
         shared_prepared: &scratch.query.prepared,
         loaded_lists: &scratch.rerank.loaded_lists,

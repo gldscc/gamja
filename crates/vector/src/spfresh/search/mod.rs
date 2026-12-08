@@ -16,10 +16,12 @@ pub use exec::{
     SpfreshSearchCtx, search_spfresh, search_spfresh_cascade, search_spfresh_with_cascade,
     search_spfresh_with_rerank,
 };
+#[cfg(test)]
+pub(crate) use scratch::bounded_rerank_buffer_lens;
 pub use scratch::{
     MAX_RERANK_BUFFER_BYTES, MAX_RERANK_CANDIDATES, SearchHit, SearchParams, SearchScratch,
 };
-pub(crate) use scratch::{bounded_candidate_cap, bounded_rerank_buffer_lens};
+pub(crate) use scratch::{bounded_candidate_cap, prepare_rerank_buffers};
 
 pub(crate) fn select_candidate_centroids(
     dir: &CentroidDirectory,

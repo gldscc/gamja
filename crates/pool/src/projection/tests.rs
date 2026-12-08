@@ -1076,15 +1076,44 @@ fn projection_tree_builder_deep_tree_is_linear_and_materializes_exact_paths() ->
         Some(expected_mid_path.as_str())
     );
 
-    // Encoded KV inode records materialize identical full_path values on decode.
+    // Streamed KV batch encoding materializes identical full_path values on decode while keeping
+    // peak staged bytes bounded by the commit batch budget instead of Theta(D^2) total path bytes.
     let pid = ProjectionId::parse("deep-tree")?;
-    let kv_entries = super::tree_builder::encode_tree_kv_entries(&pid, &built)?;
     let leaf_key = super::keys::proj_inode_key(&pid, leaf_node.inode);
-    let leaf_val = kv_entries
-        .iter()
-        .find(|(k, _)| k == &leaf_key)
-        .expect("encoded leaf inode");
-    let decoded_leaf = super::keys::decode_inode(leaf_val.1.as_slice())?;
+    let mut encoder = super::tree_builder::TreeKvBatchEncoder::new(&pid, &built);
+    let mut batch = Vec::new();
+    let batch_op_cap = 32;
+    let batch_byte_cap = 8 * 1024;
+    let mut batch_count = 0usize;
+    let mut total_entries = 0usize;
+    let mut total_encoded_bytes = 0usize;
+    let mut peak_staged_bytes = 0usize;
+    let mut decoded_leaf = None;
+    loop {
+        let batch_bytes = encoder.next_batch(batch_op_cap, batch_byte_cap, &mut batch)?;
+        if batch.is_empty() {
+            break;
+        }
+        assert!(batch.len() <= batch_op_cap);
+        assert!(batch_bytes <= batch_byte_cap);
+        batch_count += 1;
+        total_entries += batch.len();
+        total_encoded_bytes += batch_bytes;
+        peak_staged_bytes = peak_staged_bytes.max(batch_bytes + encoder.pending_bytes());
+        if let Some((_, val)) = batch.iter().find(|(k, _)| k == &leaf_key) {
+            decoded_leaf = Some(super::keys::decode_inode(val.as_slice())?);
+        }
+        if encoder.is_done() {
+            break;
+        }
+    }
+    assert!(batch_count > 1, "expected multi-batch streaming encode");
+    assert_eq!(total_entries, built.nodes.len() + built.dentries.len() + 1);
+    assert!(
+        peak_staged_bytes * 8 < total_encoded_bytes,
+        "peak staged bytes ({peak_staged_bytes}) should stay bounded well below total encoded bytes ({total_encoded_bytes})"
+    );
+    let decoded_leaf = decoded_leaf.expect("encoded leaf inode");
     assert_eq!(decoded_leaf.full_path, expected_deep_path);
     assert_eq!(decoded_leaf.name, "leaf.bin");
     assert_eq!(decoded_leaf.size_bytes, 0);

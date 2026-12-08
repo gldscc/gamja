@@ -465,22 +465,21 @@ where
             results.push((Vec::new(), st.probed_lists, st.stats));
             continue;
         }
-        let (target_cap, vec_floats) = super::search::bounded_rerank_buffer_lens(
+        let batch_cap = super::search::prepare_rerank_buffers(
+            &mut rerank_targets,
+            &mut rerank_vecs,
             st.dedup_map.len(),
             st.candidate_cap,
             q.params.k,
             ctx.dir.config.dim,
         )?;
-        rerank_targets.clear();
-        rerank_targets.reserve(target_cap);
-        rerank_vecs.clear();
-        rerank_vecs.reserve(vec_floats);
         let rerank_ctx = RerankContext {
             dir: ctx.dir,
             query: q.query,
             query_norm_sq: st.query_norm_sq,
             k: q.params.k,
             candidate_cap: st.candidate_cap,
+            max_batch_targets: batch_cap,
             rabitq4: ctx.rabitq4,
             shared_prepared: &st.prepared,
             loaded_lists: ctx.loaded_lists,
