@@ -207,7 +207,7 @@ impl contracts::slab::SlabPort for TestMemSlab {
 
 pub(crate) struct TestVaultHandle {
     _dir: TempDir,
-    engine: Arc<TableEngine>,
+    pub(crate) engine: Arc<TableEngine>,
     pub(crate) svc: Arc<IdVaultService>,
     pub(crate) mail: Arc<InMemoryMailSender>,
     platform_tables: PlatformTableClient,

@@ -20,6 +20,7 @@ use std::{sync::Arc, time::Duration};
 
 const VERIFICATION_TTL_SECS: u64 = 15 * 60;
 const MAX_VERIFY_ATTEMPTS: u32 = 5;
+const MAX_INVALID_ATTEMPT_CAS_RETRIES: usize = 8;
 const RATE_LIMIT_CAP: usize = 4096;
 const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 const MAX_SENDS_PER_WINDOW: u32 = 5;
@@ -267,27 +268,7 @@ impl EmailVerifier {
         };
 
         if !matched {
-            rec.attempts = rec.attempts.saturating_add(1);
-            if rec.attempts >= MAX_VERIFY_ATTEMPTS {
-                rec.consumed = true;
-            }
-            let exp = Some(rec.expires_at_sec);
-            let is_consumed = rec.consumed;
-            let cond = exact_unconsumed_condition(&raw_prev);
-            let _ = self.store.put_json_if(
-                self.store.ids.idp_tokens,
-                &pk,
-                SK_META,
-                &rec,
-                cond,
-                |item| {
-                    set_ttl(item, exp);
-                    item.insert(
-                        "consumed".to_owned(),
-                        contracts::table::AttributeValue::Bool(is_consumed),
-                    );
-                },
-            );
+            self.record_invalid_attempt(&pk, rec, raw_prev);
             return Err(Error::Unauthorized);
         }
 
@@ -355,6 +336,73 @@ impl EmailVerifier {
             email: updated.email,
             email_verified_at_ms: verified_at,
         })
+    }
+
+    /// Atomically increment invalid-attempt accounting for the exact same challenge under a
+    /// bounded CAS retry loop, stopping if the challenge is consumed, expired, replaced, or
+    /// already at `MAX_VERIFY_ATTEMPTS`.
+    fn record_invalid_attempt(
+        &self,
+        pk: &str,
+        initial_rec: StoredEmailVerification,
+        initial_raw: String,
+    ) {
+        let orig_salt = initial_rec.salt;
+        let orig_otp_hash = initial_rec.otp_salted_hash;
+        let orig_magic_hash = initial_rec.magic_salted_hash;
+        let mut rec = initial_rec;
+        let mut raw_prev = initial_raw;
+
+        for round in 0..MAX_INVALID_ATTEMPT_CAS_RETRIES {
+            if round > 0 {
+                let Ok(Some((cur, cur_raw))) =
+                    self.store.get_json_with_raw::<StoredEmailVerification>(
+                        self.store.ids.idp_tokens,
+                        pk,
+                        SK_META,
+                    )
+                else {
+                    return;
+                };
+                if cur.consumed
+                    || cur.attempts >= MAX_VERIFY_ATTEMPTS
+                    || cur.expires_at_sec <= now_secs()
+                    || cur.salt != orig_salt
+                    || cur.otp_salted_hash != orig_otp_hash
+                    || cur.magic_salted_hash != orig_magic_hash
+                {
+                    return;
+                }
+                rec = cur;
+                raw_prev = cur_raw;
+            }
+
+            rec.attempts = rec.attempts.saturating_add(1);
+            if rec.attempts >= MAX_VERIFY_ATTEMPTS {
+                rec.consumed = true;
+            }
+            let exp = Some(rec.expires_at_sec);
+            let is_consumed = rec.consumed;
+            let cond = exact_unconsumed_condition(&raw_prev);
+            match self.store.put_json_if(
+                self.store.ids.idp_tokens,
+                pk,
+                SK_META,
+                &rec,
+                cond,
+                |item| {
+                    set_ttl(item, exp);
+                    item.insert(
+                        "consumed".to_owned(),
+                        contracts::table::AttributeValue::Bool(is_consumed),
+                    );
+                },
+            ) {
+                Ok(()) => return,
+                Err(Error::Conflict(_)) => continue,
+                Err(_) => return,
+            }
+        }
     }
 }
 

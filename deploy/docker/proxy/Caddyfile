@@ -109,7 +109,7 @@ https://{$GAMJA_PUBLIC_HOST:localhost}:8443 {
 		handle @id_vault_sts {
 			import id_vault
 		}
-		@id_vault_paths path /.well-known/* /oauth/* /v1/secret/* /v1/auth/* /v1/pki/* /v1/ssh/*
+		@id_vault_paths path /.well-known/* /oauth/* /oauth2/* /verify-email /v1/idp/email/* /v1/secret/* /v1/auth/* /v1/pki/* /v1/ssh/*
 		handle @id_vault_paths {
 			import id_vault
 		}
