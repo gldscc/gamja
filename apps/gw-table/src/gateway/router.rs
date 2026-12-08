@@ -119,7 +119,7 @@ impl GatewayApp {
             Ok(t) => t,
             Err(err) => return DynamoErrorMapper::to_http_response(&err, req_id),
         };
-        let json_body: Value = match transport::parse_json_body(request.body) {
+        let json_body: Arc<Value> = Arc::new(match transport::parse_json_body(request.body) {
             Ok(v) => v,
             Err(err) => {
                 return DynamoErrorMapper::to_http_response(
@@ -127,8 +127,8 @@ impl GatewayApp {
                     req_id,
                 );
             }
-        };
-        let auth_meta = match inspect_target_auth(&target, &json_body) {
+        });
+        let auth_meta = match inspect_target_auth(&target, json_body.as_ref()) {
             Ok(m) => m,
             Err(err) => return DynamoErrorMapper::to_http_response(&err, req_id),
         };
@@ -163,7 +163,7 @@ impl GatewayApp {
             move || {
                 dispatch_target(
                     &target,
-                    &json_body,
+                    json_body.as_ref(),
                     app.control.as_ref(),
                     app.executor.as_ref(),
                     app.vector_backend.as_ref(),
