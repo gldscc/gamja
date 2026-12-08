@@ -443,25 +443,4 @@ impl ReadViewRegistry {
     pub(crate) fn active_overflow_view_count(&self) -> usize {
         self.shards.iter().map(|s| s.lock().views.len()).sum()
     }
-
-    #[cfg(test)]
-    pub(crate) fn backdate_pin_for_test(&self, pin: &PinHandle, backdated: Instant) {
-        match pin {
-            PinHandle::EpochSlot { idx, seq } => {
-                let slot = &self.slots[*idx as usize];
-                assert_eq!(slot.seq.load(Ordering::Acquire), *seq);
-                slot.created_ms
-                    .store(self.encode_ms(backdated), Ordering::Release);
-            }
-            PinHandle::Overflow(pin) => {
-                let shard_idx = (pin.view_id as usize) & (READ_VIEW_SHARDS - 1);
-                let mut shard = self.lock_shard(shard_idx);
-                let pinned_gen = shard.views[&pin.view_id].generation;
-                shard.views.insert(
-                    pin.view_id,
-                    Arc::new(SnapshotPin::new(pin.view_id, pinned_gen, backdated)),
-                );
-            }
-        }
-    }
 }
