@@ -82,6 +82,7 @@ impl TableGatewayNode {
             config.default_wcu,
             config.burst_seconds,
         )?);
+        let body_read_timeout = Duration::from_secs(config.effective_body_read_timeout_seconds());
         let verifier = Arc::new(
             SigV4Verifier::new(
                 config.region,
@@ -99,7 +100,7 @@ impl TableGatewayNode {
             verifier,
             GatewayLimits {
                 max_body_bytes: config.max_body_bytes,
-                body_read_timeout: Duration::from_secs(config.body_read_timeout_seconds),
+                body_read_timeout,
                 request_timeout: Duration::from_secs(config.request_timeout_seconds),
             },
         );

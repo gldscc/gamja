@@ -177,8 +177,8 @@ pub struct TableGatewayConfig {
     pub max_body_bytes: usize,
     #[serde(default = "default_max_inflight_body_bytes")]
     pub max_inflight_body_bytes: usize,
-    #[serde(default = "default_body_read_timeout_secs")]
-    pub body_read_timeout_seconds: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_read_timeout_seconds: Option<u64>,
     #[serde(default = "default_timeout_secs")]
     pub request_timeout_seconds: u64,
     #[serde(default = "default_drain_secs")]
@@ -216,7 +216,7 @@ impl Default for TableGatewayConfig {
             io_worker_threads: runtime.io_worker_threads,
             max_body_bytes: throughput.max_body_bytes,
             max_inflight_body_bytes: throughput.max_inflight_body_bytes,
-            body_read_timeout_seconds: throughput.body_read_timeout_seconds,
+            body_read_timeout_seconds: None,
             request_timeout_seconds: throughput.request_timeout_seconds,
             drain_timeout_seconds: base.drain_timeout_seconds,
             agent_wait_seconds: base.agent_wait_seconds,
@@ -246,6 +246,21 @@ impl TableGatewayConfig {
         RuntimeLimits::new(self.max_blocking_workers, self.io_worker_threads)
     }
 
+    /// Resolve the effective request body read deadline in seconds.
+    ///
+    /// When `body_read_timeout_seconds` is omitted, derives
+    /// `min(DEFAULT_BODY_READ_TIMEOUT_SECS, request_timeout_seconds)` so legacy
+    /// configs with a short `request_timeout_seconds` remain valid.
+    pub const fn effective_body_read_timeout_seconds(&self) -> u64 {
+        match self.body_read_timeout_seconds {
+            Some(secs) => secs,
+            None if self.request_timeout_seconds < DEFAULT_BODY_READ_TIMEOUT_SECS => {
+                self.request_timeout_seconds
+            }
+            None => DEFAULT_BODY_READ_TIMEOUT_SECS,
+        }
+    }
+
     /// Snapshot the connection, body-size, RCU/WCU, burst, and cache-capacity limits.
     pub const fn throughput_limits(&self) -> TableThroughputLimits {
         TableThroughputLimits {
@@ -253,7 +268,7 @@ impl TableGatewayConfig {
             max_active_requests: self.max_active_requests,
             max_body_bytes: self.max_body_bytes,
             max_inflight_body_bytes: self.max_inflight_body_bytes,
-            body_read_timeout_seconds: self.body_read_timeout_seconds,
+            body_read_timeout_seconds: self.effective_body_read_timeout_seconds(),
             request_timeout_seconds: self.request_timeout_seconds,
             default_rcu: self.default_rcu,
             default_wcu: self.default_wcu,
@@ -328,7 +343,7 @@ impl TableGatewayConfig {
             &mut self.max_inflight_body_bytes,
             "invalid GAMJA_TABLE_MAX_INFLIGHT_BODY_BYTES",
         )?;
-        env.set_parsed(
+        env.set_opt_parsed(
             "GAMJA_TABLE_BODY_READ_TIMEOUT_SECONDS",
             &mut self.body_read_timeout_seconds,
             "invalid GAMJA_TABLE_BODY_READ_TIMEOUT_SECONDS",
@@ -429,5 +444,74 @@ mod tests {
         let mut bad_body_timeout = TableThroughputLimits::default();
         bad_body_timeout.body_read_timeout_seconds = bad_body_timeout.request_timeout_seconds + 1;
         assert!(bad_body_timeout.validate("bad").is_err());
+    }
+
+    #[test]
+    fn body_read_timeout_derives_from_short_request_timeout_and_rejects_invalid_overrides() {
+        let legacy_short: TableGatewayConfig =
+            toml::from_str("request_timeout_seconds = 5\n").expect("legacy short-timeout TOML");
+        assert_eq!(legacy_short.body_read_timeout_seconds, None);
+        assert_eq!(legacy_short.effective_body_read_timeout_seconds(), 5);
+        assert_eq!(
+            legacy_short.throughput_limits().body_read_timeout_seconds,
+            5
+        );
+        legacy_short
+            .validate()
+            .expect("legacy config with short request_timeout_seconds validates");
+
+        let legacy_default: TableGatewayConfig = toml::from_str("").expect("empty legacy TOML");
+        assert_eq!(legacy_default.body_read_timeout_seconds, None);
+        assert_eq!(
+            legacy_default.effective_body_read_timeout_seconds(),
+            DEFAULT_BODY_READ_TIMEOUT_SECS
+        );
+        legacy_default.validate().expect("default config validates");
+
+        let legacy_zero_request: TableGatewayConfig =
+            toml::from_str("request_timeout_seconds = 0\n").expect("zero request_timeout TOML");
+        assert!(legacy_zero_request.validate().is_err());
+
+        let valid_override: TableGatewayConfig =
+            toml::from_str("request_timeout_seconds = 5\nbody_read_timeout_seconds = 3\n")
+                .expect("valid explicit body_read_timeout TOML");
+        assert_eq!(valid_override.body_read_timeout_seconds, Some(3));
+        assert_eq!(valid_override.effective_body_read_timeout_seconds(), 3);
+        valid_override
+            .validate()
+            .expect("explicit override within request_timeout_seconds validates");
+
+        let too_long_override: TableGatewayConfig =
+            toml::from_str("request_timeout_seconds = 5\nbody_read_timeout_seconds = 10\n")
+                .expect("explicitly invalid body_read_timeout TOML");
+        assert_eq!(too_long_override.body_read_timeout_seconds, Some(10));
+        assert!(too_long_override.validate().is_err());
+
+        let zero_override: TableGatewayConfig =
+            toml::from_str("request_timeout_seconds = 5\nbody_read_timeout_seconds = 0\n")
+                .expect("zero body_read_timeout TOML");
+        assert_eq!(zero_override.body_read_timeout_seconds, Some(0));
+        assert!(zero_override.validate().is_err());
+
+        let mut env_exceeds = legacy_short.clone();
+        env_exceeds
+            .apply_env_with(|k| {
+                (k == "GAMJA_TABLE_BODY_READ_TIMEOUT_SECONDS").then(|| "6".to_owned())
+            })
+            .expect("valid integer env parses");
+        assert_eq!(env_exceeds.body_read_timeout_seconds, Some(6));
+        assert!(env_exceeds.validate().is_err());
+
+        let env_valid = TableGatewayConfig::from_env_with(|k| {
+            (k == "GAMJA_TABLE_BODY_READ_TIMEOUT_SECONDS").then(|| "4".to_owned())
+        })
+        .expect("valid env override passes validation");
+        assert_eq!(env_valid.body_read_timeout_seconds, Some(4));
+        assert_eq!(env_valid.effective_body_read_timeout_seconds(), 4);
+
+        let env_zero = TableGatewayConfig::from_env_with(|k| {
+            (k == "GAMJA_TABLE_BODY_READ_TIMEOUT_SECONDS").then(|| "0".to_owned())
+        });
+        assert!(env_zero.is_err());
     }
 }
