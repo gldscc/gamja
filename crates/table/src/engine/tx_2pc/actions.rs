@@ -6,7 +6,7 @@ use crate::{
         cdc_gate::CdcEmission,
         projection::{
             ItemTransition, apply_item_transition, enforce_split_range_tx, load_row_tx_with_limit,
-            validate_key_against_schema,
+            validate_key_against_schema, validate_platform_key_not_reserved,
         },
         write_tx::TableWriteTx,
     },
@@ -54,6 +54,7 @@ pub(super) fn validate_action_preconditions(
         TransactWriteAction::Put {
             item, condition, ..
         } => {
+            validate_platform_key_not_reserved(schema, key)?;
             if let Some(c) = condition
                 && !CompiledCondition::compile_with_limit(c, max_item_bytes)?.eval_opt(old_item)?
             {
@@ -76,6 +77,7 @@ pub(super) fn validate_action_preconditions(
         TransactWriteAction::Update {
             update, condition, ..
         } => {
+            validate_platform_key_not_reserved(schema, key)?;
             if let Some(c) = condition
                 && !CompiledCondition::compile_with_limit(c, max_item_bytes)?.eval_opt(old_item)?
             {
@@ -127,6 +129,7 @@ pub(super) fn apply_transact_action_tx(
         TransactWriteAction::Put {
             item, condition, ..
         } => {
+            validate_platform_key_not_reserved(schema, &key)?;
             if let Some(c) = condition
                 && !CompiledCondition::compile_with_limit(c, max_item_bytes)?
                     .eval_opt(old_item.as_ref())?
@@ -151,6 +154,7 @@ pub(super) fn apply_transact_action_tx(
         TransactWriteAction::Update {
             update, condition, ..
         } => {
+            validate_platform_key_not_reserved(schema, &key)?;
             if let Some(c) = condition
                 && !CompiledCondition::compile_with_limit(c, max_item_bytes)?
                     .eval_opt(old_item.as_ref())?

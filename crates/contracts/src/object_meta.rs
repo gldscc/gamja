@@ -108,6 +108,34 @@ pub struct ObjectMeta {
     pub version: u8,
 }
 
+/// Reserved prefix forbidden on object user-metadata keys to prevent runtime key smuggling
+/// (e.g., `__gamja_sse_*`, `__cu_*`).
+pub const RESERVED_USER_METADATA_PREFIX: &str = "__";
+
+/// Reject `"__*"` reserved-prefix keys inside an object user-metadata map.
+pub fn validate_user_metadata_keys(metadata: &BTreeMap<String, String>) -> Result<()> {
+    for key in metadata.keys() {
+        if key.starts_with(RESERVED_USER_METADATA_PREFIX) {
+            return Err(Error::InvalidArgument(
+                "object user-metadata key must not start with reserved '__' prefix".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validate `application_metadata` size bounds and, when framed with [`S3_METADATA_MAGIC`],
+/// reject any `"__*"` reserved-prefix user-metadata keys fail-closed.
+pub fn validate_application_metadata(bytes: &[u8]) -> Result<()> {
+    validate_meta(bytes)?;
+    let Some(payload) = bytes.strip_prefix(S3_METADATA_MAGIC) else {
+        return Ok(());
+    };
+    let meta: ObjectMeta =
+        serde_json::from_slice(payload).map_err(|_| Error::corruption("corrupt S3 metadata"))?;
+    validate_user_metadata_keys(&meta.metadata)
+}
+
 /// Encode `metadata` into its canonical `GAMJA_S3_META\0` wire representation.
 pub fn encode(metadata: &ObjectMeta) -> Result<Vec<u8>> {
     if metadata.version != S3_METADATA_VERSION {
@@ -115,6 +143,7 @@ pub fn encode(metadata: &ObjectMeta) -> Result<Vec<u8>> {
             "unsupported object metadata version".into(),
         ));
     }
+    validate_user_metadata_keys(&metadata.metadata)?;
     if let Some(sse) = &metadata.sse_kms {
         sse.validate()?;
     }

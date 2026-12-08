@@ -1,7 +1,6 @@
 //! Shared bounded JSON HTTP request parsing and response encoding helpers.
 
 use bytes::Bytes;
-use contracts::controller::LeaderRedirect;
 use http_body_util::{BodyExt, Full, combinators::BoxBody};
 use hyper::{
     Response, StatusCode,
@@ -86,17 +85,16 @@ pub fn encode_json_error_bytes(message: &str) -> Vec<u8> {
         .unwrap_or_else(|_| br#"{"error":"internal server error"}"#.to_vec())
 }
 
-/// JSON error envelope shared by every internal HTTP JSON endpoint.
+/// Typed JSON error envelope shared by every internal HTTP JSON endpoint.
 ///
-/// `error` is the human-readable Display text that legacy peers parse; `code`
-/// and `message` carry the exact [`ErrorKind`] and detail so the receiving
-/// side reconstructs the same [`Error`] instead of guessing from the status.
-#[derive(Serialize, Deserialize, Default)]
+/// `code` carries the required canonical [`ErrorKind::code`]; `error` carries
+/// display text and `message` carries the optional domain detail so the receiving
+/// side reconstructs the exact [`Error`] deterministically.
+#[derive(Serialize, Deserialize)]
 struct DomainErrorEnvelope {
     #[serde(default)]
     error: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    code: Option<String>,
+    code: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     message: Option<String>,
 }
@@ -107,14 +105,13 @@ pub fn encode_domain_error(error: &Error) -> (u16, Vec<u8>) {
 }
 
 /// Encode the typed JSON envelope for `error` when the endpoint picks the
-/// HTTP status itself (for example to keep a status legacy peers act on).
+/// HTTP status itself.
 pub fn encode_domain_error_body(error: &Error) -> Vec<u8> {
     encode_envelope(error.to_string(), error.kind(), error.message())
 }
 
 /// Encode a typed envelope for an endpoint that reports a bare `status` plus
-/// human-readable text: the kind is [`status_error_kind`], and `message` is
-/// kept verbatim in `error` for legacy peers.
+/// human-readable text: the kind is [`status_error_kind`].
 pub fn encode_status_error_body(status: u16, message: &str) -> Vec<u8> {
     encode_envelope(message.to_owned(), status_error_kind(status), Some(message))
 }
@@ -122,18 +119,14 @@ pub fn encode_status_error_body(status: u16, message: &str) -> Vec<u8> {
 fn encode_envelope(error: String, kind: ErrorKind, message: Option<&str>) -> Vec<u8> {
     let envelope = DomainErrorEnvelope {
         error,
-        code: Some(kind.code().to_owned()),
+        code: kind.code().to_owned(),
         message: message.map(str::to_owned),
     };
     serde_json::to_vec(&envelope)
-        .unwrap_or_else(|_| br#"{"error":"internal server error"}"#.to_vec())
+        .unwrap_or_else(|_| br#"{"error":"internal server error","code":"backend"}"#.to_vec())
 }
 
-/// Kind implied by a bare HTTP status.
-///
-/// Single authority for replies that carry no typed `code` (peers that
-/// predate the envelope) and for endpoints that still choose a status
-/// directly.
+/// Kind implied by a bare HTTP status for endpoints that choose a status directly.
 pub const fn status_error_kind(status: u16) -> ErrorKind {
     match status {
         401 | 403 => ErrorKind::Unauthorized,
@@ -145,56 +138,33 @@ pub const fn status_error_kind(status: u16) -> ErrorKind {
     }
 }
 
-/// A non-success internal HTTP JSON reply decoded into a domain error.
-pub struct DomainErrorReply {
-    pub error: Error,
-    /// Whether the peer stated the kind with a typed `code`. `false` means
-    /// the kind was inferred from the status alone, so the reply cannot say
-    /// whether a request was applied.
-    pub typed: bool,
-}
-
-/// Decode a non-success internal HTTP JSON reply into a domain error.
+/// Decode a non-success internal HTTP JSON reply into a typed domain [`Error`].
 ///
-/// Envelopes carrying a `code` round-trip exactly. Replies from peers that
-/// predate the `code` field fall back to [`status_error_kind`].
+/// Every internal peer emits a typed [`DomainErrorEnvelope`] carrying a canonical
+/// [`ErrorKind::code`]. Malformed, untyped, or unknown-code peer envelopes fail
+/// closed with [`Error::Corruption`].
 pub fn decode_domain_error(status: u16, body: &[u8]) -> Error {
-    decode_domain_reply(status, body).error
-}
-
-/// [`decode_domain_error`] that also reports whether the kind was typed.
-pub fn decode_domain_reply(status: u16, body: &[u8]) -> DomainErrorReply {
-    let envelope = serde_json::from_slice::<DomainErrorEnvelope>(body).unwrap_or_default();
-    let display = Some(envelope.error).filter(|m| !m.is_empty());
-    if let Some(kind) = envelope.code.as_deref().and_then(ErrorKind::from_code) {
-        // Kinds without a detail field (`Io`, `Backend`) carry their text only in `error`.
-        let detail = envelope
-            .message
-            .or(display)
-            .unwrap_or_else(|| format!("controller returned HTTP {status}"));
-        return DomainErrorReply {
-            error: Error::from_kind(kind, detail),
-            typed: true,
-        };
-    }
-    let message = display
-        .or_else(|| {
-            serde_json::from_slice::<LeaderRedirect>(body)
-                .ok()
-                .map(|r| r.message)
-                .filter(|m| !m.is_empty())
-        })
-        .unwrap_or_else(|| format!("controller returned HTTP {status}"));
-    let error = match status_error_kind(status) {
-        ErrorKind::InvalidArgument => {
-            Error::InvalidArgument("controller rejected invalid request".into())
-        }
-        kind => Error::from_kind(kind, message),
+    let Ok(envelope) = serde_json::from_slice::<DomainErrorEnvelope>(body) else {
+        return Error::Corruption(
+            format!("malformed or untyped peer error envelope (HTTP {status})").into(),
+        );
     };
-    DomainErrorReply {
-        error,
-        typed: false,
-    }
+    let Some(kind) = ErrorKind::from_code(&envelope.code) else {
+        return Error::Corruption(
+            format!(
+                "unknown peer error code '{}' (HTTP {status})",
+                envelope.code
+            )
+            .into(),
+        );
+    };
+    let display = Some(envelope.error).filter(|m| !m.is_empty());
+    // Kinds without a detail field (`Io`, `Backend`) carry their text only in `error`.
+    let detail = envelope
+        .message
+        .or(display)
+        .unwrap_or_else(|| format!("controller returned HTTP {status}"));
+    Error::from_kind(kind, detail)
 }
 
 /// Attach standard API security headers (`nosniff`, `no-referrer`, `DENY`).
@@ -383,17 +353,28 @@ mod tests {
     }
 
     #[test]
-    fn legacy_envelope_without_code_falls_back_to_status() {
-        let legacy = encode_json_error_bytes("conflict: dup");
+    fn untyped_malformed_and_unknown_code_envelopes_fail_closed_with_corruption() {
+        let untyped = encode_json_error_bytes("conflict: dup");
         assert!(matches!(
-            decode_domain_error(409, &legacy),
-            Error::Conflict(_)
+            decode_domain_error(409, &untyped),
+            Error::Corruption(_)
         ));
         assert!(matches!(
-            decode_domain_error(503, &legacy),
-            Error::ResourceExhausted(_)
+            decode_domain_error(503, &untyped),
+            Error::Corruption(_)
         ));
-        assert!(matches!(decode_domain_error(500, b"{}"), Error::Backend(_)));
+        assert!(matches!(
+            decode_domain_error(500, b"{}"),
+            Error::Corruption(_)
+        ));
+        assert!(matches!(
+            decode_domain_error(400, b"{not-json"),
+            Error::Corruption(_)
+        ));
+        assert!(matches!(
+            decode_domain_error(500, br#"{"error":"boom","code":"unknown_legacy_code"}"#),
+            Error::Corruption(_)
+        ));
     }
 
     #[test]

@@ -10,7 +10,7 @@ use crate::user_table_codec::{
 use contracts::table::{
     AttributeType, BranchTableRpcReq, BranchTableRpcResp, GetItemReq, Item, KeyCondition,
     KeyScalar, MAX_QUERY_LIMIT, PartitionDirectorySnapshot, QueryReq, ScanReq, TableBranchContext,
-    TableKey, TablePort, TableSchema,
+    TableKey, TablePort, TableScanPort, TableSchema,
 };
 use model::{Error, Result};
 use serde_json::Value;

@@ -261,6 +261,7 @@ fn open_table_services(
     let ensure_port: Arc<dyn contracts::table::PlatformTableEnsurePort> = routed.clone();
     let services =
         TableServices::from_ports(Arc::clone(&table_port), routed.clone(), routed.clone())
+            .with_scan(routed.clone())
             .with_directory(Arc::clone(&directory_port))
             .with_split(routed.clone())
             .with_platform_ensure(Arc::clone(&ensure_port))

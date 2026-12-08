@@ -4,6 +4,7 @@ mod branch;
 mod gsi_batch;
 mod hybrid;
 mod wave16b_cdc_and_split;
+mod wave18b_sentinel_rejector;
 
 use crate::{
     engine::{KvDurabilityPort, TableEngine, WriteContext},
@@ -20,8 +21,8 @@ use contracts::table::{
     DeleteItemReq, DistanceMetric, FilterExpr, FusionStrategy, HybridQueryReq, KeyAttribute,
     KeyCondition, KeyScalar, KeySchema, PartitionId, PollCdcReq, PrepareTransactReq, Projection,
     PutItemReq, QuantizationKind, QueryReq, ReturnValues, ScanReq, StreamConsumerPort, TableId,
-    TableKey, TablePort, TransactId, TransactWriteAction, TransactWriteReq, UpdateExpr,
-    UpdateItemReq, VectorSearchPort,
+    TableKey, TablePort, TableScanPort, TransactId, TransactWriteAction, TransactWriteReq,
+    UpdateExpr, UpdateItemReq, VectorSearchPort,
 };
 use model::{Error, Result};
 use std::{

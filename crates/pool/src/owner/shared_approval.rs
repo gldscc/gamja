@@ -101,8 +101,16 @@ impl<D, const SLOTS: usize> SharedPool<D, SLOTS> {
         self.pool.id()
     }
 
+    pub fn pool(&self) -> &Pool {
+        &self.pool
+    }
+
     pub fn checkpoint(&self, maximum: usize) -> Result<Checkpoint> {
         self.shared.checkpoint(&self.pool, maximum)
+    }
+
+    pub fn drain_for_maintenance(&mut self, timeout: std::time::Duration) -> Result<u64> {
+        self.shared.executor.drain(timeout)
     }
 }
 
@@ -163,21 +171,6 @@ impl Pool {
         let pool = Self::from_open_store_with_slab(store, approval_dir, fabric)?;
         let instance = pool.shared_binding()?;
         let shared = Shared::recover(&pool, pool.open_shared_lanes(instance)?)?;
-        Ok(SharedPool { pool, shared })
-    }
-
-    pub(crate) fn open_bound_settled<D, const SLOTS: usize>(
-        store: Arc<Store>,
-        approval_dir: Option<&Path>,
-    ) -> Result<SharedPool<D, SLOTS>> {
-        if !Self::has_shared_binding_in(&store)? {
-            return Err(Error::Conflict(
-                "Pool has no shared approval binding".into(),
-            ));
-        }
-        let pool = Self::from_open_store(store, approval_dir)?;
-        let instance = pool.shared_binding()?;
-        let shared = Shared::recover(&pool, pool.open_settled_lanes(instance)?)?;
         Ok(SharedPool { pool, shared })
     }
 

@@ -868,8 +868,7 @@ fn post_stage_no_quorum_encodes_as_503_outcome_unknown() {
 
     let resp = crate::api::propose_error_response(err);
     assert_eq!(resp.status, 503);
-    let decoded = transport::http_json::decode_domain_reply(resp.status, &resp.body);
-    assert!(decoded.typed);
-    assert_eq!(decoded.error.kind(), model::ErrorKind::OutcomeUnknown);
+    let decoded = transport::http_json::decode_domain_error(resp.status, &resp.body);
+    assert_eq!(decoded.kind(), model::ErrorKind::OutcomeUnknown);
     eng.shutdown();
 }

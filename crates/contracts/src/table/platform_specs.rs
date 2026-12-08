@@ -53,13 +53,24 @@ fn epoch_gsi() -> GlobalSecondaryIndex {
     }
 }
 
+fn key_gsi() -> GlobalSecondaryIndex {
+    GlobalSecondaryIndex {
+        name: "by_key".to_owned(),
+        key_schema: KeySchema {
+            partition_key: key_attr("key_bucket", AttributeType::String),
+            sort_key: Some(key_attr("full_key", AttributeType::String)),
+        },
+        projection: Projection::All,
+    }
+}
+
 pub fn auth_policies_spec() -> EnsurePlatformTableSpec {
     spec(
         PlatformService::Auth,
         "_gamja.auth.policies",
         ("pk", AttributeType::String),
         Some(("sk", AttributeType::String)),
-        vec![epoch_gsi()],
+        vec![epoch_gsi(), key_gsi()],
         None,
     )
 }
@@ -70,7 +81,7 @@ pub fn auth_resource_policies_spec() -> EnsurePlatformTableSpec {
         "_gamja.auth.resource_policies",
         ("pk", AttributeType::String),
         Some(("sk", AttributeType::String)),
-        vec![epoch_gsi()],
+        vec![epoch_gsi(), key_gsi()],
         None,
     )
 }
@@ -81,7 +92,7 @@ pub fn auth_sessions_spec() -> EnsurePlatformTableSpec {
         "_gamja.auth.sessions",
         ("pk", AttributeType::String),
         Some(("sk", AttributeType::String)),
-        vec![epoch_gsi()],
+        vec![epoch_gsi(), key_gsi()],
         Some("ttl_secs"),
     )
 }
@@ -279,8 +290,8 @@ pub fn shield_quarantine_spec() -> EnsurePlatformTableSpec {
     spec(
         PlatformService::Shield,
         "_gamja.shield.quarantine",
-        ("principal_id", AttributeType::String),
-        None,
+        ("scope", AttributeType::String),
+        Some(("principal_id", AttributeType::String)),
         Vec::new(),
         Some("ttl_secs"),
     )

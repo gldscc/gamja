@@ -15,6 +15,7 @@ pub mod hybrid_search;
 mod metrics;
 pub mod pipeline;
 mod platform;
+mod platform_migration;
 pub mod projection;
 mod registry;
 pub mod scanner;
@@ -42,7 +43,7 @@ use contracts::table::{
     DeleteItemResp, GetItemReq, GetItemResp, HybridQueryReq, HybridQueryResp, MultiVectorQueryReq,
     MultiVectorQueryResp, PartitionId, PollCdcReq, PollCdcResp, PrepareTransactReq,
     PrepareTransactResp, PutItemReq, PutItemResp, QueryReq, QueryResp, ScanReq, ScanResp,
-    StreamConsumerPort, TableId, TableMetricsSnapshot, TablePort, TransactWriteReq,
+    StreamConsumerPort, TableId, TableMetricsSnapshot, TablePort, TableScanPort, TransactWriteReq,
     TransactWriteResp, UpdateItemReq, UpdateItemResp, VectorQueryReq, VectorQueryResp,
     VectorSearchPort,
 };
@@ -267,10 +268,6 @@ impl TablePort for TableEngine {
         self.query_impl(req)
     }
 
-    fn scan(&self, req: &ScanReq) -> Result<ScanResp> {
-        self.scan_impl(req)
-    }
-
     fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
         self.batch_get_impl(req)
     }
@@ -297,6 +294,12 @@ impl TablePort for TableEngine {
 
     fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
         self.table_metrics_impl(table_id)
+    }
+}
+
+impl TableScanPort for TableEngine {
+    fn scan(&self, req: &ScanReq) -> Result<ScanResp> {
+        self.scan_impl(req)
     }
 }
 

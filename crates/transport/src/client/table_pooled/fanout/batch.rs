@@ -120,14 +120,7 @@ impl PooledTableClient {
                 expr_attr_names: entry.expr_attr_names.clone(),
             }],
         };
-        let Some(dir) = self.directory_for(entry.table_id).ok() else {
-            let mut merged = empty_batch_get(entry.table_id);
-            let resp = self
-                .primary_client()?
-                .batch_get(&mk_req(entry.keys.clone()))?;
-            extend_batch_get(&mut merged, resp.tables);
-            return Ok(merged);
-        };
+        let dir = self.directory_for(entry.table_id)?;
         let outcomes = Self::with_partition_moved_retry(
             max_retries,
             dir,
@@ -193,22 +186,11 @@ impl PooledTableClient {
                 ops,
             }],
         };
-        let fallback = || {
-            let resp = self
-                .primary_client()?
-                .batch_write(&mk_req(entry.ops.clone()))?;
-            Ok(collect_unprocessed_ops(resp.unprocessed))
-        };
-        let Some(dir) = self.directory_for(entry.table_id).ok() else {
-            return fallback();
-        };
+        let dir = self.directory_for(entry.table_id)?;
         let schema = if dir.partitions.len() > 1
             && entry.ops.iter().any(|o| matches!(o, BatchWriteOp::Put(_)))
         {
-            let Ok(s) = self.schema_for(entry.table_id) else {
-                return fallback();
-            };
-            Some(s)
+            Some(self.schema_for(entry.table_id)?)
         } else {
             None
         };

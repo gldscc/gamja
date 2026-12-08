@@ -15,7 +15,7 @@ use contracts::{
         AckCdcReq, AttributeType, AttributeValue, BatchWriteOp, BatchWriteReq, BatchWriteTableOps,
         GlobalSecondaryIndex, Item, KeyAttribute, KeyCondition, KeySchema, LocalSecondaryIndex,
         PartitionId, PlatformService, PollCdcReq, Projection, QueryReq, ReturnValues,
-        StreamConsumerPort, TableId, TableOwnership, TablePort, TransactWriteAction,
+        StreamConsumerPort, TableId, TableOwnership, TablePort, TableScanPort, TransactWriteAction,
         TransactWriteReq, TtlSpec, UpdateExpr, UpdateItemReq, VectorSearchPort,
     },
 };

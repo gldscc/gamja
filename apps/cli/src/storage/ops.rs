@@ -1,16 +1,12 @@
-//! Offline device inspection, stripe inspection, live device ops, and block owner maintenance.
+//! Hardware device header inspection and live `:7000` mTLS `AgentAdmin` storage operations.
 
-use super::{USAGE, config::OfflineConfig};
+use super::{USAGE, config::DeviceConfig};
 use crate::{
-    HARD_CUT_SERVE_ERROR, decode_hex, encode_hex, number,
+    HARD_CUT_SERVE_ERROR, encode_hex, number,
     output::{env_non_empty, to_pretty_json},
     read_tls_dir, text,
 };
-use contracts::{
-    agent::{AgentAdmin, DeviceOpRequest},
-    block::{Attachment, BlockAdmin, VolumeId},
-    routing::{OwnerEpoch, ShardId},
-};
+use contracts::agent::{AgentAdmin, DeviceOpRequest, OnlineGcRequest};
 use model::{Error, Result, env as gamja_env};
 use std::{
     ffi::OsString,
@@ -21,26 +17,78 @@ use volume::{
     format::transition::Phase,
 };
 
-pub(super) fn dispatch_live_device_op(request: DeviceOpRequest) -> Result<()> {
-    if let Some(raw_addr) = env_non_empty(gamja_env::AGENT) {
-        let addr = raw_addr
-            .parse()
-            .map_err(|e| Error::invalid_input("invalid GAMJA_AGENT socket address", e))?;
-        let dir = env_non_empty(gamja_env::TLS_DIR)
-            .or_else(|| env_non_empty(gamja_env::PKI_DIR))
-            .ok_or(Error::InvalidArgument(
-                "replace-device/remove-device over GAMJA_AGENT requires GAMJA_TLS_DIR or GAMJA_PKI_DIR mTLS certificates".into(),
-            ))?;
-        let (ca, cert, key) = read_tls_dir(Path::new(&dir))?;
-        let pool = transport::DirectPeerPool::new_mtls(&ca, &cert, &key)?;
-        let client = pool.agent_client(addr, transport::ClientConfig::mtls(addr).timeout)?;
-        let outcome = client.device_op(request)?;
-        println!("{}", to_pretty_json(&outcome)?);
-        return Ok(());
+fn connect_agent_admin(op_name: &str) -> Result<transport::AgentClient> {
+    let raw_addr = env_non_empty(gamja_env::AGENT).ok_or_else(|| {
+        Error::InvalidArgument(
+            format!(
+                "live `gamja storage {op_name}` requires GAMJA_AGENT=<host:port> over :7000 mTLS"
+            )
+            .into(),
+        )
+    })?;
+    let addr = raw_addr
+        .parse()
+        .map_err(|e| Error::invalid_input("invalid GAMJA_AGENT socket address", e))?;
+    let dir = env_non_empty(gamja_env::TLS_DIR)
+        .or_else(|| env_non_empty(gamja_env::PKI_DIR))
+        .ok_or_else(|| {
+            Error::InvalidArgument(
+                format!(
+                    "`gamja storage {op_name}` over GAMJA_AGENT requires GAMJA_TLS_DIR or GAMJA_PKI_DIR mTLS certificates"
+                )
+                .into(),
+            )
+        })?;
+    let (ca, cert, key) = read_tls_dir(Path::new(&dir))?;
+    let pool = transport::DirectPeerPool::new_mtls(&ca, &cert, &key)?;
+    pool.agent_client(addr, transport::ClientConfig::mtls(addr).timeout)
+}
+
+pub(super) fn dispatch_live_status() -> Result<()> {
+    let client = connect_agent_admin("status")?;
+    let status = client.status()?;
+    println!("{}", to_pretty_json(&status)?);
+    Ok(())
+}
+
+pub(super) fn dispatch_live_stripes() -> Result<()> {
+    let client = connect_agent_admin("inspect-stripes")?;
+    let status = client.replication_status()?;
+    println!("{}", to_pretty_json(&status)?);
+    Ok(())
+}
+
+pub(super) fn dispatch_live_gc(rest: &[OsString]) -> Result<()> {
+    let mut request = OnlineGcRequest::default();
+    let mut idx = 0usize;
+    while idx < rest.len() {
+        match text(&rest[idx])? {
+            "--dry-run" => {
+                request.dry_run = true;
+                idx += 1;
+            }
+            "--mark-timeout-ms" => {
+                let value = rest
+                    .get(idx + 1)
+                    .ok_or_else(|| Error::InvalidArgument(USAGE.into()))?;
+                request.mark_timeout_ms = number(value)?;
+                idx += 2;
+            }
+            _ => return Err(Error::InvalidArgument(USAGE.into())),
+        }
     }
-    Err(Error::InvalidArgument(
-        "live device replacement/removal requires GAMJA_AGENT=<host:port> (or execute via gamja-controller / gamja-console)".into(),
-    ))
+    request.validate()?;
+    let client = connect_agent_admin("gc")?;
+    let report = client.trigger_online_gc(request)?;
+    println!("{}", to_pretty_json(&report)?);
+    Ok(())
+}
+
+pub(super) fn dispatch_live_device_op(op_name: &str, request: DeviceOpRequest) -> Result<()> {
+    let client = connect_agent_admin(op_name)?;
+    let outcome = client.device_op(request)?;
+    println!("{}", to_pretty_json(&outcome)?);
+    Ok(())
 }
 
 pub(super) fn parse_format_device(rest: &[OsString]) -> Result<bool> {
@@ -88,9 +136,9 @@ fn classify_candidate(path: &Path, group: Option<[u8; 16]>) -> &'static str {
     }
 }
 
-/// Inspect configured pool member devices and join candidates, returning a JSON report.
+/// Inspect configured pool member device headers and join candidates, returning a JSON report.
 pub fn inspect_devices(config_path: &Path) -> Result<String> {
-    let cfg = OfflineConfig::read(config_path)?;
+    let cfg = DeviceConfig::read(config_path)?;
     let expected = cfg.expected_group()?;
     let mut discovered_group = expected;
     let mut resolved = Vec::new();
@@ -161,98 +209,9 @@ fn discover_linux_devices(known: &[PathBuf]) -> Vec<String> {
     }
 }
 
-/// Inspect replication metadata and local slab shard directories, returning a JSON report.
-pub fn inspect_stripes(config_path: &Path) -> Result<String> {
-    let cfg = OfflineConfig::read(config_path)?;
-    let offline = cfg.open_offline()?;
-    let meta = offline.inspect_replication_meta()?;
-    let (local_shards, local_shard_bytes) = cfg
-        .replication
-        .as_ref()
-        .and_then(|r| r.shard_directory.as_deref())
-        .map(inspect_slab_directory)
-        .transpose()?
-        .unwrap_or((0, 0));
-    let summary = serde_json::json!({
-        "group": encode_hex(&offline.id()),
-        "meta": meta,
-        "local_shards": local_shards,
-        "local_shard_bytes": local_shard_bytes,
-    });
-    to_pretty_json(&summary)
-}
-
-fn inspect_slab_directory(root: &Path) -> Result<(u64, u64)> {
-    let entries = match std::fs::read_dir(root) {
-        Ok(e) => e,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0)),
-        Err(err) => return Err(Error::Io(err)),
-    };
-    let (mut count, mut bytes) = (0u64, 0u64);
-    for rep_entry in entries {
-        let rep_entry = rep_entry?;
-        if !rep_entry.file_type()?.is_dir() {
-            continue;
-        }
-        let sub = match std::fs::read_dir(rep_entry.path()) {
-            Ok(s) => s,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(Error::Io(err)),
-        };
-        for file_entry in sub {
-            let file_entry = file_entry?;
-            let name = file_entry.file_name();
-            if name
-                .to_str()
-                .is_some_and(|n| n.starts_with("slab-") && n.ends_with(".slab"))
-                && let Ok(meta) = file_entry.metadata()
-                && meta.is_file()
-            {
-                count = count.saturating_add(1);
-                bytes = bytes.saturating_add(meta.len());
-            }
-        }
-    }
-    Ok((count, bytes))
-}
-
 pub(super) fn run_block(args: &[OsString]) -> Result<()> {
     match args {
         [cmd, ..] if cmd == "serve" => Err(Error::InvalidArgument(HARD_CUT_SERVE_ERROR.into())),
-        [cmd, config, volume, epoch, bytes] if cmd == "create-volume" => {
-            let cfg = OfflineConfig::read(Path::new(config))?;
-            let shard_id = ShardId(cfg.shard.unwrap_or(1));
-            let volume = VolumeId(decode_hex::<16>(text(volume)?, "invalid 32-hex volume ID")?);
-            let epoch = OwnerEpoch(number(epoch)?);
-            let size: u64 = number(bytes)?;
-            let pool = cfg.open_offline()?;
-            pool.block_owner(shard_id).create(volume, epoch, size)
-        }
-        [cmd, config, volume, epoch, generation, writer] if cmd == "attach" || cmd == "detach" => {
-            let cfg = OfflineConfig::read(Path::new(config))?;
-            let shard_id = ShardId(cfg.shard.unwrap_or(1));
-            let volume = VolumeId(decode_hex::<16>(text(volume)?, "invalid 32-hex volume ID")?);
-            let epoch = OwnerEpoch(number(epoch)?);
-            let attachment = Attachment {
-                generation: number(generation)?,
-                writer: decode_hex::<16>(text(writer)?, "invalid 32-hex writer ID")?,
-            };
-            let pool = cfg.open_offline()?;
-            let owner = pool.block_owner(shard_id);
-            if cmd == "attach" {
-                owner.grant(volume, epoch, attachment)
-            } else {
-                owner.revoke(volume, epoch, attachment)
-            }
-        }
-        [cmd, config, volume, epoch] if cmd == "retire" => {
-            let cfg = OfflineConfig::read(Path::new(config))?;
-            let shard_id = ShardId(cfg.shard.unwrap_or(1));
-            let volume = VolumeId(decode_hex::<16>(text(volume)?, "invalid 32-hex volume ID")?);
-            let epoch = OwnerEpoch(number(epoch)?);
-            let pool = cfg.open_offline()?;
-            pool.block_owner(shard_id).retire_volume(volume, epoch)
-        }
         [cmd, certificate] if cmd == "peer-writer" => {
             let cert = model::fs::read_bounded(
                 Path::new(certificate),
@@ -263,8 +222,7 @@ pub(super) fn run_block(args: &[OsString]) -> Result<()> {
             Ok(())
         }
         _ => Err(Error::InvalidArgument(
-            "usage: gamja storage block <create-volume|attach|detach|retire|peer-writer> ..."
-                .into(),
+            "usage: gamja storage block peer-writer <certificate.pem> (live block volumes are managed via gamja-csi / :7000 mTLS BlockAdmin)".into(),
         )),
     }
 }

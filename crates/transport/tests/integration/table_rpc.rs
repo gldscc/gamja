@@ -208,22 +208,6 @@ impl TablePort for MockTable {
             scanned_count: n,
         })
     }
-    fn scan(&self, r: &ScanReq) -> Result<ScanResp> {
-        let items: Vec<_> = self
-            .items
-            .lock()
-            .unwrap()
-            .values()
-            .take(r.limit)
-            .cloned()
-            .collect();
-        let n = items.len();
-        Ok(ScanResp {
-            items,
-            last_evaluated_key: None,
-            scanned_count: n,
-        })
-    }
     fn batch_get(&self, r: &BatchGetReq) -> Result<BatchGetResp> {
         let m = self.items.lock().unwrap();
         let tables = r
@@ -312,6 +296,24 @@ impl VectorSearchPort for MockTable {
                 estimated_candidates: 16,
                 selectivity_bps: 10_000,
             }),
+        })
+    }
+}
+impl TableScanPort for MockTable {
+    fn scan(&self, r: &ScanReq) -> Result<ScanResp> {
+        let items: Vec<_> = self
+            .items
+            .lock()
+            .unwrap()
+            .values()
+            .take(r.limit)
+            .cloned()
+            .collect();
+        let n = items.len();
+        Ok(ScanResp {
+            items,
+            last_evaluated_key: None,
+            scanned_count: n,
         })
     }
 }
@@ -436,6 +438,7 @@ fn table_binary_rpc_rbac_memory_reserve_and_metrics() -> Result<()> {
         cfg,
         MultiplexServices::default().with_table(
             TableServices::from_ports(be.clone(), be.clone(), be.clone())
+                .with_scan(be.clone())
                 .with_directory(be.clone())
                 .with_split(be),
         ),
@@ -755,7 +758,9 @@ fn pooled_table_client_partition_moved_1_hop_retry_and_controller_table_rpcs() -
     );
     let svcs = |b: Arc<MockTable>| {
         MultiplexServices::default().with_table(
-            TableServices::from_ports(b.clone(), b.clone(), b.clone()).with_directory(b),
+            TableServices::from_ports(b.clone(), b.clone(), b.clone())
+                .with_scan(b.clone())
+                .with_directory(b),
         )
     };
     let (srv1, srv2) = (
@@ -913,7 +918,10 @@ fn pooled_table_client_partition_moved_1_hop_retry_and_controller_table_rpcs() -
                     })
                     .unwrap())
                 }
-                _ => ControllerHttpResponse::json(404, b"{}".to_vec()),
+                _ => ControllerHttpResponse::json(
+                    404,
+                    transport::http_json::encode_status_error_body(404, "not found"),
+                ),
             }
         })
     });

@@ -568,8 +568,8 @@ mod tests {
             CommitTransactReq, DeleteItemReq, DeleteItemResp, EnsurePlatformTablesReply,
             EnsurePlatformTablesRequest, EnsuredPlatformTable, GetItemResp,
             PlatformTableEnsurePort, PrepareTransactReq, PrepareTransactResp, PutItemResp,
-            QueryReq, QueryResp, ScanReq, ScanResp, TableMetricsSnapshot, TablePort,
-            TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
+            QueryReq, QueryResp, TableMetricsSnapshot, TablePort, TransactWriteReq,
+            TransactWriteResp, UpdateItemReq, UpdateItemResp,
         },
     };
     use std::sync::{
@@ -696,9 +696,6 @@ mod tests {
             Err(Error::NotFound)
         }
         fn query(&self, _: &QueryReq) -> Result<QueryResp> {
-            Err(Error::NotFound)
-        }
-        fn scan(&self, _: &ScanReq) -> Result<ScanResp> {
             Err(Error::NotFound)
         }
         fn batch_get(&self, _: &BatchGetReq) -> Result<BatchGetResp> {

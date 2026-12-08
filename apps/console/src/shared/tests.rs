@@ -14,8 +14,8 @@ use contracts::{
         CommitTransactReq, DeleteItemReq, DeleteItemResp, EnsurePlatformTablesReply,
         EnsurePlatformTablesRequest, GetItemReq, GetItemResp, PlatformTableClient,
         PlatformTableEnsurePort, PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp,
-        QueryReq, QueryResp, ScanReq, ScanResp, TableId, TableMetricsSnapshot, TablePort,
-        TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
+        QueryReq, QueryResp, TableId, TableMetricsSnapshot, TablePort, TransactWriteReq,
+        TransactWriteResp, UpdateItemReq, UpdateItemResp,
     },
     test_support::MemTable,
 };
@@ -66,9 +66,6 @@ impl TablePort for FailingWriteTable {
     }
     fn query(&self, req: &QueryReq) -> Result<QueryResp> {
         self.0.query(req)
-    }
-    fn scan(&self, req: &ScanReq) -> Result<ScanResp> {
-        self.0.scan(req)
     }
     fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
         self.0.batch_get(req)

@@ -332,10 +332,10 @@ mod tests {
     use model::ErrorKind;
     use streaming::http::BodyReadError;
 
-    async fn decode(response: Response<ResponseBody>) -> (u16, crate::http_json::DomainErrorReply) {
+    async fn decode(response: Response<ResponseBody>) -> (u16, Error) {
         let status = response.status().as_u16();
         let body = response.into_body().collect().await.unwrap().to_bytes();
-        (status, crate::http_json::decode_domain_reply(status, &body))
+        (status, crate::http_json::decode_domain_error(status, &body))
     }
 
     #[tokio::test]
@@ -345,11 +345,10 @@ mod tests {
             (BodyReadError::StreamFailed, 400, ErrorKind::InvalidArgument),
             (BodyReadError::TimedOut, 408, ErrorKind::ResourceExhausted),
         ] {
-            let (got, reply) = decode(body_error_response(limits::BodyError::Read(error))).await;
+            let (got, err) = decode(body_error_response(limits::BodyError::Read(error))).await;
             assert_eq!(got, status);
-            assert!(reply.typed, "{error:?} must carry a typed code");
-            assert_eq!(reply.error.kind(), kind);
-            assert_eq!(reply.error.message(), Some(error.message()));
+            assert_eq!(err.kind(), kind);
+            assert_eq!(err.message(), Some(error.message()));
         }
     }
 
@@ -373,13 +372,13 @@ mod tests {
             ),
         ] {
             let response = status_error_response(status, text);
-            let (got, reply) = decode(response).await;
+            let (got, err) = decode(response).await;
             assert_eq!(got, status);
-            assert!(reply.typed);
-            assert_eq!(reply.error.kind(), kind);
+            assert_eq!(err.kind(), kind);
         }
-        let body = crate::http_json::encode_status_error_body(400, "legacy text");
-        let legacy: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(legacy["error"], "legacy text");
+        let body = crate::http_json::encode_status_error_body(400, "typed text");
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["error"], "typed text");
+        assert_eq!(parsed["code"], ErrorKind::InvalidArgument.code());
     }
 }

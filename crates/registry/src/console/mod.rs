@@ -261,7 +261,7 @@ mod tests {
             EnsurePlatformTablesReply, EnsurePlatformTablesRequest, GetItemReq, GetItemResp,
             PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionRange,
             PlatformTableClient, PlatformTableEnsurePort, PrepareTransactReq, PrepareTransactResp,
-            PutItemReq, PutItemResp, QueryReq, QueryResp, ReturnValues, ScanReq, ScanResp, TableId,
+            PutItemReq, PutItemResp, QueryReq, QueryResp, ReturnValues, TableId,
             TableMetricsSnapshot, TableName, TablePort, TableSchema, TransactWriteReq,
             TransactWriteResp, UpdateItemReq, UpdateItemResp,
             platform_specs::{registry_manifests_spec, registry_tags_spec},
@@ -347,9 +347,6 @@ mod tests {
         fn query(&self, req: &QueryReq) -> Result<QueryResp> {
             *self.query_calls.lock() += 1;
             self.inner.query(req)
-        }
-        fn scan(&self, req: &ScanReq) -> Result<ScanResp> {
-            self.inner.scan(req)
         }
         fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
             let total: usize = req.tables.iter().map(|t| t.keys.len()).sum();

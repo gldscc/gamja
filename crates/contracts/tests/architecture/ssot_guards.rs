@@ -3494,8 +3494,6 @@ fn scan_wave10c_rust_source(rel: &str, content: &str) -> Vec<String> {
         .collect();
     let cleaned = strip_rust_comments(&lines);
     let mut violations = Vec::new();
-    let check_offline_pool =
-        rel.starts_with("apps/cli/src/") && !rel.starts_with("apps/cli/src/storage/");
     for (line_no, code) in cleaned {
         for token in WAVE10C_RUST_FORBIDDEN_TOKENS {
             if code.contains(token) {
@@ -3504,9 +3502,9 @@ fn scan_wave10c_rust_source(rel: &str, content: &str) -> Vec<String> {
                 ));
             }
         }
-        if check_offline_pool && code.contains("OfflinePool") {
+        if code.contains("OfflinePool") {
             violations.push(format!(
-                "{rel}:{line_no}: `OfflinePool` is restricted strictly to `apps/cli/src/storage/` (domain commands must use remote RPC/HTTP)"
+                "{rel}:{line_no}: `OfflinePool` is permanently purged workspace-wide (use `:7000` mTLS `AgentAdmin`)"
             ));
         }
     }
@@ -3603,7 +3601,7 @@ fn wave10c_guard_detector_catches_violations_and_allows_cli_storage() {
             "let _ = OfflinePool::open();"
         )
         .len(),
-        0
+        1
     );
     let bad_doc =
         "Use GJSA or GJAS via /auth/service-accounts with GAMJA_AGENT_TOKEN (MtlsAndBearer)";
@@ -7014,5 +7012,317 @@ fn wave17b_slab_embed_peer_pool_guards() {
     assert_eq!(
         scan_wave17b_source("crates/replication/src/slab/wal.rs", bad).len(),
         7
+    );
+}
+
+// ============================================================================
+// Wave 18B Permanent Regression Guards:
+//   - Complete deletion of `OfflinePool` (`offline.rs`, `object_copy.rs`) with
+//     ZERO workspace directory exceptions
+//   - Type-level `volume::Store` raw-mutation capability sealing in `apps/*`
+//     (zero `.raw_store()`, `.commit_kv_ops(`, `.transaction(`, `.transaction_wait(`
+//     calls in `apps/*/src/**`, excluding `apps/bench/` and `#[cfg(test)]`)
+// ============================================================================
+
+const WAVE18B_PURGED_PATHS: &[&str] = &[
+    "crates/pool/src/owner/offline.rs",
+    "crates/pool/src/owner/object_copy.rs",
+    "crates/pool/src/owner/sparse_copy.rs",
+];
+
+const WAVE18B_APP_FORBIDDEN_CALLS: &[(&str, &str)] = &[
+    (
+        ".raw_store()",
+        "apps/* production code must use read-only `ReadSnapshotPort` / `StoreTelemetryView` instead of `.raw_store()`",
+    ),
+    (
+        ".commit_kv_ops(",
+        "apps/* production code must commit durable KV batches through `MicroStoreShard::commit_replicated_kv` / `KvDurabilityPort::commit_replicated_batch`",
+    ),
+    (
+        ".transaction(",
+        "apps/* production code must not invoke raw `volume::Store::transaction` directly",
+    ),
+    (
+        ".transaction_wait(",
+        "apps/* production code must not invoke raw `volume::Store::transaction_wait` directly",
+    ),
+];
+
+fn is_wave18b_app_prod_rs(rel: &str) -> bool {
+    rel.starts_with("apps/")
+        && !rel.starts_with("apps/bench/")
+        && rel.contains("/src/")
+        && !rel.ends_with("/tests.rs")
+        && !rel.ends_with("_tests.rs")
+        && !rel.contains("/tests/")
+}
+
+fn scan_wave18b_source(rel: &str, content: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+    let all_lines: Vec<(usize, &str)> = content
+        .lines()
+        .enumerate()
+        .map(|(idx, line)| (idx + 1, line))
+        .collect();
+    for (line_no, code) in strip_rust_comments(&all_lines) {
+        if code.contains("OfflinePool") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden `OfflinePool` reference (permanently deleted; route operational maintenance via `:7000` mTLS `AgentAdmin`)"
+            ));
+        }
+    }
+
+    if is_wave18b_app_prod_rs(rel) {
+        let prod_lines = extract_production_lines(content);
+        for (line_no, code) in strip_rust_comments(&prod_lines) {
+            let masked = mask_rust_string_literals(&code);
+            let compact: String = masked.chars().filter(|c| !c.is_whitespace()).collect();
+            for (needle, hint) in WAVE18B_APP_FORBIDDEN_CALLS {
+                if compact.contains(needle) {
+                    violations.push(format!("{rel}:{line_no}: forbidden `{needle}` ({hint})"));
+                }
+            }
+        }
+    }
+    violations
+}
+
+#[test]
+fn wave18b_raw_store_offline_sentinel_guards() {
+    let root = workspace_root();
+    for removed in WAVE18B_PURGED_PATHS {
+        assert!(
+            !root.join(removed).exists(),
+            "{removed}: purged Wave 18B `OfflinePool` source file must not be reintroduced"
+        );
+    }
+
+    let mut rs_paths = Vec::new();
+    for dir in ["crates", "apps"] {
+        collect_rs_files(&root.join(dir), &mut rs_paths);
+    }
+
+    let mut violations = Vec::new();
+    for path in &rs_paths {
+        let rel = path
+            .strip_prefix(&root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel == SSOT_GUARDS_REL || rel.starts_with("crates/dashboard/web/") {
+            continue;
+        }
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        violations.extend(scan_wave18b_source(&rel, &content));
+    }
+
+    assert!(
+        violations.is_empty(),
+        "Wave 18B raw_store sealing & OfflinePool purge guard violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+
+    // Self-check: detector catches all 5 forbidden patterns and ignores comments, tests, and apps/bench.
+    let bad_app = r#"
+        // .raw_store() .commit_kv_ops( .transaction( .transaction_wait( OfflinePool
+        fn bad() {
+            let _ = pool.raw_store();
+            let _ = store.commit_kv_ops(&ops, d);
+            let _ = store.transaction(|tx| Ok(()));
+            let _ = store.transaction_wait(d, |tx| Ok(()));
+            let _ = OfflinePool::open();
+        }
+        #[cfg(test)]
+        mod tests {
+            fn allowed_in_unit_test() {
+                let _ = pool.raw_store();
+                let _ = store.transaction(|tx| Ok(()));
+            }
+        }
+    "#;
+    assert_eq!(
+        scan_wave18b_source("apps/agent/src/catalog/kv_store.rs", bad_app).len(),
+        5
+    );
+    assert_eq!(
+        scan_wave18b_source(
+            "apps/cli/src/storage/ops.rs",
+            "let _ = OfflinePool::open();"
+        )
+        .len(),
+        1
+    );
+    assert_eq!(
+        scan_wave18b_source("apps/bench/src/backend/mod.rs", "let _ = pool.raw_store();").len(),
+        0
+    );
+}
+
+// ============================================================================
+// Wave 18A Permanent Regression Guards:
+//   - `TableScanPort` capability isolation (`TablePort` has zero `fn scan(`;
+//     zero `TableScanPort` / `ScanReq` in production code outside `contracts`,
+//     `table`, `transport`, `apps/agent`, `apps/gw-table`, `apps/console`)
+//   - Zero fail-open `fallback` in `PooledTableClient::execute_with_dir_retry`
+//     or `batch.rs` directory lookups
+//   - Required `code: String` on `DomainErrorEnvelope` & zero legacy untyped
+//     `DomainErrorReply` / status-guessing fallback in `http_json.rs`
+//   - Binary `GJSHQ1` codec & indexed `QueryReq` on `_gamja.shield.quarantine`
+// ============================================================================
+
+const WAVE18A_SCAN_ALLOWED_PREFIXES: &[&str] = &[
+    "crates/contracts/",
+    "crates/table/",
+    "crates/transport/",
+    "apps/agent/",
+    "apps/gw-table/",
+    "apps/console/",
+];
+
+fn scan_wave18a_source(rel: &str, content: &str) -> Vec<String> {
+    let prod_lines = extract_production_lines(content);
+    let cleaned = strip_rust_comments(&prod_lines);
+    let mut violations = Vec::new();
+
+    let scan_allowed = WAVE18A_SCAN_ALLOWED_PREFIXES
+        .iter()
+        .any(|prefix| rel.starts_with(prefix));
+
+    for (line_no, code) in &cleaned {
+        let masked = mask_rust_string_literals(code);
+        if masked.trim().is_empty() {
+            continue;
+        }
+        if !scan_allowed && (masked.contains("TableScanPort") || masked.contains("ScanReq")) {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden `TableScanPort`/`ScanReq` in production code outside allowlisted scan owners (use indexed `QueryReq`)"
+            ));
+        }
+        if rel == "crates/gateway-kit/src/security.rs" && masked.contains("serde_json::from_slice")
+        {
+            violations.push(format!(
+                "{rel}:{line_no}: `_gamja.shield.quarantine` must decode sealed binary `GJSHQ1` via `decode_quarantined_principal`, not `serde_json::from_slice`"
+            ));
+        }
+        if rel == "crates/transport/src/client/table_pooled/fanout/mod.rs"
+            && (masked.contains("fallback:")
+                || masked.contains("return fallback()")
+                || masked.contains("let Ok(dir) = self.directory_for("))
+        {
+            violations.push(format!(
+                "{rel}:{line_no}: fail-open directory lookup fallback forbidden in `PooledTableClient::execute_with_dir_retry`"
+            ));
+        }
+        if rel == "crates/transport/src/client/table_pooled/fanout/batch.rs"
+            && (masked.contains("let fallback =")
+                || masked.contains("return fallback()")
+                || masked.contains("self.directory_for(entry.table_id).ok()"))
+        {
+            violations.push(format!(
+                "{rel}:{line_no}: fail-open directory/schema lookup fallback forbidden in `PooledTableClient` batch fan-out"
+            ));
+        }
+        if rel == "crates/transport/src/rpc/http_json.rs"
+            && (masked.contains("DomainErrorReply")
+                || masked.contains("decode_domain_reply")
+                || masked.contains("code: Option<String>"))
+        {
+            violations.push(format!(
+                "{rel}:{line_no}: legacy untyped `DomainErrorEnvelope` / `DomainErrorReply` fallback is permanently purged"
+            ));
+        }
+    }
+    violations
+}
+
+#[test]
+fn wave18a_scan_port_failclosed_guards() {
+    let root = workspace_root();
+
+    // 1. Verify `TablePort` has zero `fn scan(` and `pub trait TableScanPort` exists.
+    let ports_rel = "crates/contracts/src/table/ports.rs";
+    let ports_src = model::fs::read_text(&root.join(ports_rel), MAX_SOURCE_BYTES)
+        .unwrap_or_else(|e| panic!("failed to read {ports_rel}: {e}"));
+    let table_port_start = ports_src
+        .find("pub trait TablePort")
+        .expect("TablePort trait missing");
+    let table_scan_port_start = ports_src
+        .find("pub trait TableScanPort")
+        .expect("TableScanPort trait missing");
+    assert!(
+        table_scan_port_start > table_port_start,
+        "expected TableScanPort after TablePort"
+    );
+    let table_port_block = &ports_src[table_port_start..table_scan_port_start];
+    assert!(
+        !table_port_block.contains("fn scan("),
+        "{ports_rel}: `TablePort` must not expose `fn scan(` (isolated in `TableScanPort`)"
+    );
+
+    // 2. Verify required `code: String` on `DomainErrorEnvelope`.
+    let http_json_rel = "crates/transport/src/rpc/http_json.rs";
+    let http_json_src = model::fs::read_text(&root.join(http_json_rel), MAX_SOURCE_BYTES)
+        .unwrap_or_else(|e| panic!("failed to read {http_json_rel}: {e}"));
+    assert!(
+        http_json_src.contains("code: String,"),
+        "{http_json_rel}: `DomainErrorEnvelope` must require `code: String`"
+    );
+
+    // 3. Scan every production `.rs` file across `crates/` and `apps/`.
+    let mut violations = Vec::new();
+    for (rel, path) in &collect_production_rs_files(&root) {
+        if rel == SSOT_GUARDS_REL {
+            continue;
+        }
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        violations.extend(scan_wave18a_source(rel, &content));
+    }
+    assert!(
+        violations.is_empty(),
+        "Wave 18A TableScanPort / fail-closed transport SSOT guard violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+
+    // 4. Self-check: detector catches all banned patterns and ignores comments/strings/tests.
+    let bad_scan = r#"
+        // ScanReq TableScanPort in comment ignored
+        fn bad() {
+            let _ = "ScanReq TableScanPort";
+            let _req = ScanReq::default();
+            let _: &dyn TableScanPort = todo!();
+        }
+        #[cfg(test)]
+        mod tests {
+            fn ok_in_test() { let _ = ScanReq::default(); }
+        }
+    "#;
+    assert_eq!(
+        scan_wave18a_source("crates/auth/src/table_store.rs", bad_scan).len(),
+        2
+    );
+    assert_eq!(
+        scan_wave18a_source("apps/gw-table/src/mapper/scan.rs", bad_scan).len(),
+        0
+    );
+    assert_eq!(
+        scan_wave18a_source(
+            "crates/transport/src/client/table_pooled/fanout/mod.rs",
+            "fn f(fallback: impl Fn()) { let Ok(dir) = self.directory_for(tid) else { return fallback(); }; }"
+        )
+        .len(),
+        1
+    );
+    assert_eq!(
+        scan_wave18a_source(
+            "crates/transport/src/rpc/http_json.rs",
+            "struct DomainErrorEnvelope { code: Option<String> }\npub struct DomainErrorReply {}\npub fn decode_domain_reply() {}"
+        )
+        .len(),
+        3
     );
 }
