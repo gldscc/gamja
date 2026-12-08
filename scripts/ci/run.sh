@@ -22,7 +22,7 @@ Defaults (bare verb):
 
 Explicit Workspace Gates (colon tasks in .mise.toml):
   mise run test:e2e          Real multi-process 11-binary MSA E2E (--profile e2e)
-  mise run test:fast         Gate 1: full workspace tests (GAMJA_TEST_FAST_SYNC=1)
+  mise run test:fast         Gate 1: non-durability workspace tests (GAMJA_TEST_FAST_SYNC=1)
   mise run test:durability   Gate 2: crash/SIGKILL/recovery/E2E (GAMJA_TEST_FAST_SYNC=0)
   mise run test:heavy        Gate 3: nightly soak stress tests (--run-ignored only)
   mise run check:fmt         Rust formatting check (cargo fmt --all --check)
