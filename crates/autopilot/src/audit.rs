@@ -3,8 +3,23 @@
 use crate::{config::LlmProvider, policy::ActionTier};
 use contracts::audit::{AuditHashBuilder, GENESIS_HASH, GENESIS_HASH_HEX, is_valid_blake3_hex};
 use serde::{Deserialize, Serialize};
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::fmt;
+
+thread_local! {
+    static ENTRY_HASH_COUNT: Cell<u64> = const { Cell::new(0) };
+    static TAIL_CLONE_COUNT: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Deterministic per-thread counters of `(entry_hash_computations, recent_tail_clones)`.
+#[doc(hidden)]
+pub fn audit_work_counters() -> (u64, u64) {
+    (
+        ENTRY_HASH_COUNT.with(Cell::get),
+        TAIL_CLONE_COUNT.with(Cell::get),
+    )
+}
 
 /// Canonical zero genesis `prev_hash` (64 hex zeros).
 pub const GENESIS_PREV_HASH: &str = GENESIS_HASH_HEX;
@@ -76,24 +91,26 @@ impl fmt::Display for AuditIntegrityError {
                 seq,
                 expected,
                 actual,
-            } => write!(
-                f,
-                "audit prev_hash mismatch at seq {seq}: expected {expected}, got {actual}"
-            ),
+            } => {
+                write!(
+                    f,
+                    "audit prev_hash mismatch at seq {seq}: expected {expected}, got {actual}"
+                )
+            }
             Self::EntryHashMismatch {
                 seq,
                 expected,
                 actual,
-            } => write!(
-                f,
-                "audit entry_hash mismatch at seq {seq}: expected {expected}, got {actual}"
-            ),
+            } => {
+                write!(
+                    f,
+                    "audit entry_hash mismatch at seq {seq}: expected {expected}, got {actual}"
+                )
+            }
             Self::InvalidHexHash { seq, field } => {
                 write!(f, "invalid hex hash in audit entry seq {seq} field {field}")
             }
-            Self::InvalidCheckpoint { reason } => {
-                write!(f, "invalid audit checkpoint: {reason}")
-            }
+            Self::InvalidCheckpoint { reason } => write!(f, "invalid audit checkpoint: {reason}"),
             Self::HeadHashMismatch { expected, actual } => {
                 write!(
                     f,
@@ -260,14 +277,8 @@ impl AuditLog {
         max_entries: usize,
     ) -> Self {
         let entries = VecDeque::from(entries);
-        let next_seq = entries.back().map_or_else(
-            || checkpoint.anchor_seq.saturating_add(1),
-            |e| e.seq.saturating_add(1),
-        );
-        let head_hash = entries
-            .back()
-            .map(|e| e.entry_hash.clone())
-            .or_else(|| (checkpoint.evicted_count > 0).then(|| checkpoint.anchor_hash_hex()));
+        let next_seq = entries.back().map_or(1, |e| e.seq.saturating_add(1));
+        let head_hash = entries.back().map(|e| e.entry_hash.clone());
         let mut log = Self {
             entries,
             checkpoint,
@@ -285,6 +296,7 @@ impl AuditLog {
         if self.verify_chain().is_ok() {
             self.chain_valid = true;
             self.last_verified_seq = self.head_seq().unwrap_or(0);
+            self.evict_to(self.max_entries);
         } else {
             self.chain_valid = false;
             self.last_verified_seq = 0;
@@ -314,13 +326,16 @@ impl AuditLog {
     /// Update the bounded sliding window capacity (`>= 1`), evicting oldest entries if needed.
     pub fn set_max_entries(&mut self, max_entries: usize) {
         self.max_entries = max_entries.max(1);
-        while self.entries.len() > self.max_entries {
-            if let Some(evicted) = self.entries.pop_front() {
-                if !self.advance_checkpoint(&evicted) {
-                    self.chain_valid = false;
-                }
-            } else {
+        self.evict_to(self.max_entries);
+    }
+
+    fn evict_to(&mut self, target_len: usize) {
+        while self.entries.len() > target_len {
+            let Some(evicted) = self.entries.pop_front() else {
                 break;
+            };
+            if !self.advance_checkpoint(&evicted) {
+                self.chain_valid = false;
             }
         }
     }
@@ -330,10 +345,7 @@ impl AuditLog {
     }
 
     pub fn head_seq(&self) -> Option<u64> {
-        self.entries
-            .back()
-            .map(|e| e.seq)
-            .or((self.checkpoint.anchor_seq > 0).then_some(self.checkpoint.anchor_seq))
+        self.entries.back().map(|e| e.seq)
     }
 
     pub fn head_hash(&self) -> &str {
@@ -352,9 +364,10 @@ impl AuditLog {
 
     /// Return up to `limit` most recent audit entries in chronological order in `O(min(len, limit))`.
     pub fn recent_tail(&self, limit: usize) -> Vec<AuditEntry> {
-        let len = self.entries.len();
-        let skip = len.saturating_sub(limit);
-        self.entries.iter().skip(skip).cloned().collect()
+        let skip = self.entries.len().saturating_sub(limit);
+        let tail: Vec<AuditEntry> = self.entries.iter().skip(skip).cloned().collect();
+        TAIL_CLONE_COUNT.with(|c| c.set(c.get().saturating_add(tail.len() as u64)));
+        tail
     }
 
     /// O(1) status summary without scanning or re-hashing retained entries.
@@ -468,33 +481,20 @@ impl AuditLog {
         detail: Option<String>,
     ) -> &AuditEntry {
         let seq = self.next_seq;
-        let prev_hash = self.head_hash().to_owned();
-        let actor = actor.into();
-        let action = action.into();
-        let status = status.into();
         let mut entry = AuditEntry {
             seq,
             timestamp_ms,
-            actor,
+            actor: actor.into(),
             tier,
-            action,
-            status,
+            action: action.into(),
+            status: status.into(),
             detail,
-            prev_hash,
+            prev_hash: self.head_hash().to_owned(),
             entry_hash: String::new(),
         };
         entry.entry_hash = compute_entry_hash(&entry);
 
-        let max_entries = self.max_entries.max(1);
-        while self.entries.len() >= max_entries {
-            if let Some(evicted) = self.entries.pop_front() {
-                if !self.advance_checkpoint(&evicted) {
-                    self.chain_valid = false;
-                }
-            } else {
-                break;
-            }
-        }
+        self.evict_to(self.max_entries.max(1).saturating_sub(1));
 
         let link_valid = self.chain_valid
             && seq == self.last_verified_seq.saturating_add(1)
@@ -536,6 +536,11 @@ impl AuditLog {
     /// BLAKE3 `entry_hash` digests, and `head_hash` consistency across the retained window.
     pub fn verify_chain(&self) -> Result<(), AuditIntegrityError> {
         self.checkpoint.validate()?;
+        if self.checkpoint.evicted_count > 0 && self.entries.is_empty() {
+            return Err(AuditIntegrityError::InvalidCheckpoint {
+                reason: "non-zero evicted_count with empty retained window",
+            });
+        }
         let mut expected_prev = self.checkpoint.anchor_hash_hex();
         for (idx, entry) in self.entries.iter().enumerate() {
             let expected_seq = self
@@ -578,12 +583,18 @@ impl AuditLog {
             }
             expected_prev = entry.entry_hash.clone();
         }
-        if let Some(actual_head) = self.head_hash.as_deref()
-            && actual_head != expected_prev
-        {
+        let expected_head = (!self.entries.is_empty()).then_some(expected_prev.as_str());
+        if self.head_hash.as_deref() != expected_head {
             return Err(AuditIntegrityError::HeadHashMismatch {
-                expected: expected_prev,
-                actual: actual_head.to_owned(),
+                expected: expected_head.unwrap_or("<none>").to_owned(),
+                actual: self.head_hash.as_deref().unwrap_or("<none>").to_owned(),
+            });
+        }
+        let expected_next_seq = self.entries.back().map_or(1, |e| e.seq.saturating_add(1));
+        if self.next_seq != expected_next_seq {
+            return Err(AuditIntegrityError::SequenceMismatch {
+                expected: expected_next_seq,
+                actual: self.next_seq,
             });
         }
         Ok(())
@@ -591,6 +602,7 @@ impl AuditLog {
 }
 
 fn compute_entry_hash(entry: &AuditEntry) -> String {
+    ENTRY_HASH_COUNT.with(|c| c.set(c.get().saturating_add(1)));
     let mut h = AuditHashBuilder::new(HASH_DOMAIN);
     h.push_u64_le(entry.seq)
         .push_u64_le(entry.timestamp_ms)
@@ -795,9 +807,168 @@ mod tests {
     }
 
     #[test]
+    fn oversized_restore_verifies_before_evicting_and_enforces_limit() {
+        let mut src = AuditLog::with_max_entries(32);
+        for i in 1..=20u64 {
+            src.append(
+                1_700_000_000_000 + i,
+                "native",
+                ActionTier::Tier0ReadOnly,
+                format!("op-{i}"),
+                "ok",
+            );
+        }
+        let entries: Vec<AuditEntry> = src.entries().iter().cloned().collect();
+
+        // 1. Valid oversized restore via from_persisted trims to max_entries after verifying.
+        let restored = AuditLog::from_persisted(entries.clone(), AuditCheckpoint::default(), 8);
+        assert_eq!(restored.len(), 8);
+        assert_eq!(restored.checkpoint().evicted_count, 12);
+        assert_eq!(restored.checkpoint().anchor_seq, 12);
+        assert_eq!(restored.head_seq(), Some(20));
+        assert!(restored.is_chain_valid());
+        assert!(restored.verify_chain().is_ok());
+
+        // 2. Valid oversized restore via serde wire format also trims to max_entries.
+        let mut wire = serde_json::to_value(&src).unwrap();
+        wire["max_entries"] = serde_json::json!(8);
+        let from_wire: AuditLog = serde_json::from_value(wire).unwrap();
+        assert_eq!(from_wire.len(), 8);
+        assert_eq!(from_wire.checkpoint().evicted_count, 12);
+        assert!(from_wire.is_chain_valid());
+        assert!(from_wire.verify_chain().is_ok());
+
+        // 3. Corruption inside the prefix that would be evicted MUST be caught before eviction.
+        let mut tampered = entries;
+        tampered[2].status = "tampered".into();
+        let bad_persisted =
+            AuditLog::from_persisted(tampered.clone(), AuditCheckpoint::default(), 8);
+        assert!(!bad_persisted.is_chain_valid());
+        assert!(matches!(
+            bad_persisted.verify_chain(),
+            Err(AuditIntegrityError::EntryHashMismatch { seq: 3, .. })
+        ));
+
+        let mut bad_wire = serde_json::to_value(&src).unwrap();
+        bad_wire["max_entries"] = serde_json::json!(8);
+        bad_wire["entries"][2]["status"] = serde_json::json!("tampered");
+        let bad_from_wire: AuditLog = serde_json::from_value(bad_wire).unwrap();
+        assert!(!bad_from_wire.is_chain_valid());
+        assert!(matches!(
+            bad_from_wire.verify_chain(),
+            Err(AuditIntegrityError::EntryHashMismatch { seq: 3, .. })
+        ));
+    }
+
+    #[test]
+    fn rejects_empty_window_with_non_genesis_or_checkpoint_only_history() {
+        let non_genesis_seq = AuditCheckpoint {
+            evicted_count: 0,
+            anchor_seq: 1,
+            anchor_hash: GENESIS_HASH,
+        };
+        let log_bad_seq = AuditLog::from_persisted(Vec::new(), non_genesis_seq, 8);
+        assert!(!log_bad_seq.is_chain_valid());
+        assert!(matches!(
+            log_bad_seq.verify_chain(),
+            Err(AuditIntegrityError::InvalidCheckpoint { .. })
+        ));
+
+        let non_genesis_hash = AuditCheckpoint {
+            evicted_count: 0,
+            anchor_seq: 0,
+            anchor_hash: [0xAB; 32],
+        };
+        let log_bad_hash = AuditLog::from_persisted(Vec::new(), non_genesis_hash, 8);
+        assert!(!log_bad_hash.is_chain_valid());
+        assert!(matches!(
+            log_bad_hash.verify_chain(),
+            Err(AuditIntegrityError::InvalidCheckpoint { .. })
+        ));
+
+        let checkpoint_only = AuditCheckpoint {
+            evicted_count: 5,
+            anchor_seq: 5,
+            anchor_hash: [0xCD; 32],
+        };
+        let log_ckpt_only = AuditLog::from_persisted(Vec::new(), checkpoint_only, 8);
+        assert!(!log_ckpt_only.is_chain_valid());
+        assert!(matches!(
+            log_ckpt_only.verify_chain(),
+            Err(AuditIntegrityError::InvalidCheckpoint { .. })
+        ));
+    }
+
+    #[test]
+    fn serialized_missing_or_null_head_hash_and_bad_next_seq_fail_verification() {
+        let mut log = AuditLog::with_max_entries(8);
+        log.append(1, "native", ActionTier::Tier0ReadOnly, "op-1", "ok");
+        log.append(2, "native", ActionTier::Tier0ReadOnly, "op-2", "ok");
+
+        // 1. Nonempty serialized log with null head_hash must fail and remain invalid on append.
+        let mut null_head = serde_json::to_value(&log).unwrap();
+        null_head["head_hash"] = serde_json::Value::Null;
+        let mut restored: AuditLog = serde_json::from_value(null_head).unwrap();
+        assert!(!restored.is_chain_valid());
+        assert!(matches!(
+            restored.verify_chain(),
+            Err(AuditIntegrityError::HeadHashMismatch { .. })
+        ));
+        restored.append(3, "native", ActionTier::Tier0ReadOnly, "op-3", "ok");
+        assert!(!restored.is_chain_valid());
+
+        // 2. Nonempty serialized log with missing head_hash field must fail.
+        let mut missing_head = serde_json::to_value(&log).unwrap();
+        missing_head.as_object_mut().unwrap().remove("head_hash");
+        let restored: AuditLog = serde_json::from_value(missing_head).unwrap();
+        assert!(!restored.is_chain_valid());
+        assert!(matches!(
+            restored.verify_chain(),
+            Err(AuditIntegrityError::HeadHashMismatch { .. })
+        ));
+
+        // 3. Nonempty serialized log with inconsistent next_seq must fail.
+        let mut bad_next = serde_json::to_value(&log).unwrap();
+        bad_next["next_seq"] = serde_json::json!(99);
+        let restored: AuditLog = serde_json::from_value(bad_next).unwrap();
+        assert!(!restored.is_chain_valid());
+        assert!(matches!(
+            restored.verify_chain(),
+            Err(AuditIntegrityError::SequenceMismatch {
+                expected: 3,
+                actual: 99
+            })
+        ));
+
+        // 4. Empty serialized log with non-null head_hash or wrong next_seq must fail.
+        let empty = AuditLog::with_max_entries(8);
+        let mut empty_bad_head = serde_json::to_value(&empty).unwrap();
+        empty_bad_head["head_hash"] = serde_json::json!(GENESIS_PREV_HASH);
+        let restored: AuditLog = serde_json::from_value(empty_bad_head).unwrap();
+        assert!(!restored.is_chain_valid());
+        assert!(matches!(
+            restored.verify_chain(),
+            Err(AuditIntegrityError::HeadHashMismatch { .. })
+        ));
+
+        let mut empty_bad_seq = serde_json::to_value(&empty).unwrap();
+        empty_bad_seq["next_seq"] = serde_json::json!(2);
+        let restored: AuditLog = serde_json::from_value(empty_bad_seq).unwrap();
+        assert!(!restored.is_chain_valid());
+        assert!(matches!(
+            restored.verify_chain(),
+            Err(AuditIntegrityError::SequenceMismatch {
+                expected: 1,
+                actual: 2
+            })
+        ));
+    }
+
+    #[test]
     fn ten_thousand_appends_stay_bounded_and_verifiable() {
         let mut log = AuditLog::default();
         let total = 12_000u64;
+        let (hashes_before, clones_before) = audit_work_counters();
         for i in 1..=total {
             log.append(
                 1_700_000_000_000 + i,
@@ -808,7 +979,11 @@ mod tests {
             );
             assert!(log.len() <= DEFAULT_MAX_AUDIT_ENTRIES);
             assert!(log.is_chain_valid());
+            let _ = log.summary();
         }
+        let (hashes_after, clones_after) = audit_work_counters();
+        assert_eq!(hashes_after - hashes_before, total);
+        assert_eq!(clones_after - clones_before, 0);
         let summary = log.summary();
         assert_eq!(summary.total_entries, total);
         assert_eq!(summary.retained_entries, DEFAULT_MAX_AUDIT_ENTRIES);

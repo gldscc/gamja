@@ -187,4 +187,70 @@ mod tests {
             reply1.audit_summary.head_seq
         );
     }
+
+    #[tokio::test]
+    async fn repeated_snapshot_publication_keeps_storage_bounded_and_work_linear() {
+        let mut engine =
+            AutopilotEngine::new(AutopilotConfig::default(), Arc::new(NoopBackend)).unwrap();
+        let retained_cap = 256usize;
+        engine.set_audit_max_entries(retained_cap);
+
+        let publications = 400u64;
+        let (hashes_start, clones_start) = autopilot::audit::audit_work_counters();
+        let mut cumulative_snap_hashes = 0u64;
+        let mut cumulative_snap_clones = 0u64;
+
+        for i in 1..=publications {
+            let _ = engine
+                .decide_now(AlertEvent {
+                    event_id: format!("ev-scale-{i}"),
+                    cluster: "prod".into(),
+                    zone: "az-a".into(),
+                    subject: format!("node-{i:04}"),
+                    event_type: "io.gamja.cluster.node_degraded".into(),
+                    severity: EventSeverity::Critical,
+                    timestamp_ms: 1_700_000_000_000 + i * 10,
+                    summary: "node degraded".into(),
+                    details: serde_json::json!({ "offline_nodes": 1 }),
+                })
+                .await
+                .unwrap();
+
+            let (h_before, c_before) = autopilot::audit::audit_work_counters();
+            let snap = AutopilotReadSnapshot::from_engine(&engine);
+            let (h_after_snap, c_after_snap) = autopilot::audit::audit_work_counters();
+            let reply1 = snap.status_reply();
+            let reply2 = snap.status_reply();
+            let (h_after_reply, c_after_reply) = autopilot::audit::audit_work_counters();
+
+            // Snapshot publication must never rehash the retained audit window.
+            assert_eq!(h_after_snap - h_before, 0);
+            assert_eq!(h_after_reply - h_after_snap, 0);
+            // Status replies share Arc<[AuditEntry]> with zero additional tail clones.
+            assert!(Arc::ptr_eq(&reply1.audit_entries, &reply2.audit_entries));
+            assert_eq!(c_after_reply - c_after_snap, 0);
+
+            let snap_clones = c_after_snap - c_before;
+            assert_eq!(snap_clones, reply1.audit_entries.len() as u64);
+            assert!(reply1.audit_entries.len() <= MAX_STATUS_AUDIT_ENTRIES);
+            assert!(reply1.audit_summary.retained_entries <= retained_cap);
+            assert!(reply1.chain_valid);
+            assert!(reply1.audit_summary.verified);
+
+            cumulative_snap_hashes += h_after_snap - h_before;
+            cumulative_snap_clones += snap_clones;
+        }
+
+        let (hashes_end, clones_end) = autopilot::audit::audit_work_counters();
+        let final_summary = engine.audit_log().summary();
+        assert_eq!(final_summary.retained_entries, retained_cap);
+        assert!(final_summary.evicted_count > 0);
+        // Cumulative hashing is strictly 1 hash per appended audit entry (linear, O(N)).
+        assert_eq!(cumulative_snap_hashes, 0);
+        assert_eq!(hashes_end - hashes_start, final_summary.total_entries);
+        // Cumulative tail cloning is strictly bounded by publications * MAX_STATUS_AUDIT_ENTRIES.
+        assert_eq!(clones_end - clones_start, cumulative_snap_clones);
+        assert!(cumulative_snap_clones <= publications * MAX_STATUS_AUDIT_ENTRIES as u64);
+        assert!(engine.audit_log().verify_chain().is_ok());
+    }
 }
