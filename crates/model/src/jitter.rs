@@ -101,6 +101,30 @@ impl JitterSchedule {
         duration_from_nanos_u128(min_ns + offset).max(MIN_NONZERO_INTERVAL)
     }
 
+    /// Sample the next deadline-bounded periodic interval uniformly in
+    /// `[base * (10_000 - jitter_bps) / 10_000, base]`.
+    ///
+    /// Unlike [`Self::next_interval`], the returned delay never exceeds `base`,
+    /// preserving liveness and freshness deadlines while still desynchronizing
+    /// peers. Clamped to `>= min(1ms, base)` whenever `base > Duration::ZERO`;
+    /// returns [`Duration::ZERO`] when `base` is zero.
+    pub fn next_bounded_interval(&mut self) -> Duration {
+        if self.base.is_zero() {
+            return Duration::ZERO;
+        }
+        let base_ns = self.base.as_nanos();
+        let bps = u128::from(self.jitter_bps);
+        let min_ns = base_ns * (BPS_DENOM - bps) / BPS_DENOM;
+        let span = base_ns.saturating_sub(min_ns);
+        let offset = if span == 0 {
+            0
+        } else {
+            self.next_u128() % (span + 1)
+        };
+        let min_floor = MIN_NONZERO_INTERVAL.min(self.base);
+        duration_from_nanos_u128(min_ns + offset).max(min_floor)
+    }
+
     #[inline]
     fn next_u64(&mut self) -> u64 {
         self.state = self.state.wrapping_add(SPLITMIX_GAMMA);
@@ -125,7 +149,7 @@ fn os_entropy_seed() -> u64 {
 
 fn duration_from_nanos_u128(nanos: u128) -> Duration {
     let secs = nanos / NANOS_PER_SEC;
-    if secs >= u128::from(u64::MAX) {
+    if secs > u128::from(u64::MAX) {
         return Duration::MAX;
     }
     Duration::new(secs as u64, (nanos % NANOS_PER_SEC) as u32)
@@ -241,5 +265,60 @@ mod tests {
         assert!(os.initial_phase() < Duration::from_secs(2));
         let iv = os.next_interval();
         assert!((Duration::from_millis(1_600)..=Duration::from_millis(2_400)).contains(&iv));
+    }
+
+    #[test]
+    fn final_representable_second_preserves_nanosecond_precision_and_saturates_overflow() {
+        let last_sec_values = [
+            Duration::from_secs(u64::MAX),
+            Duration::new(u64::MAX, 1),
+            Duration::new(u64::MAX, 123_456_789),
+            Duration::new(u64::MAX, 999_999_998),
+            Duration::MAX,
+        ];
+        for expected in last_sec_values {
+            assert_eq!(duration_from_nanos_u128(expected.as_nanos()), expected);
+        }
+        assert_eq!(
+            duration_from_nanos_u128(Duration::MAX.as_nanos() + 1),
+            Duration::MAX
+        );
+        assert_eq!(duration_from_nanos_u128(u128::MAX), Duration::MAX);
+
+        let mut exact_last_sec = JitterSchedule::from_seed(Duration::from_secs(u64::MAX), 0, 17);
+        assert_eq!(
+            exact_last_sec.next_interval(),
+            Duration::from_secs(u64::MAX)
+        );
+        assert_eq!(
+            exact_last_sec.next_bounded_interval(),
+            Duration::from_secs(u64::MAX)
+        );
+        assert!(exact_last_sec.initial_phase() < Duration::from_secs(u64::MAX));
+
+        // Phase sampling against Duration::MAX must remain strictly below Duration::MAX.
+        assert!(duration_from_nanos_u128(Duration::MAX.as_nanos() - 1) < Duration::MAX);
+    }
+
+    #[test]
+    fn next_bounded_interval_never_exceeds_base_and_spreads_samples() {
+        let base = Duration::from_secs(5);
+        let mut sched = JitterSchedule::from_seed(base, DEFAULT_JITTER_BPS, 42);
+        let min_bound = Duration::from_secs(4);
+        let mut distinct = std::collections::BTreeSet::new();
+        for _ in 0..256 {
+            let iv = sched.next_bounded_interval();
+            assert!((min_bound..=base).contains(&iv));
+            distinct.insert(iv);
+        }
+        assert!(distinct.len() > 32);
+
+        let mut zero = JitterSchedule::from_seed(Duration::ZERO, DEFAULT_JITTER_BPS, 7);
+        assert_eq!(zero.next_bounded_interval(), Duration::ZERO);
+
+        let mut sub_ms =
+            JitterSchedule::from_seed(Duration::from_micros(500), DEFAULT_JITTER_BPS, 9);
+        assert!(sub_ms.next_bounded_interval() <= Duration::from_micros(500));
+        assert!(sub_ms.next_bounded_interval() > Duration::ZERO);
     }
 }

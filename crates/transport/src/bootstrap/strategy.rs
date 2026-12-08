@@ -376,8 +376,13 @@ fn spawn_discovery_worker(
 }
 
 pub(super) fn next_discover_wait_ms(schedule: &mut JitterSchedule) -> u64 {
+    if schedule.base().is_zero() {
+        return 0;
+    }
     let ms = schedule.next_interval().as_millis();
-    u64::try_from(ms).unwrap_or(u64::MAX).max(1)
+    u64::try_from(ms)
+        .unwrap_or(MAX_DISCOVER_WAIT_MS)
+        .clamp(1, MAX_DISCOVER_WAIT_MS)
 }
 
 fn poll_discovery_once(
@@ -434,19 +439,39 @@ fn spawn_renewal_worker(cfg: RenewalWorkerConfig) -> Result<thread::JoinHandle<(
                         cfg.on_tls_reload.as_ref(),
                     );
                 }
-                let wait_dur = next_renewal_wait(&mut schedule, &mut first_wait);
+                let expires_at_secs = cfg.pki.read().expires_at_secs;
+                let wait_dur = next_renewal_wait(
+                    &mut schedule,
+                    &mut first_wait,
+                    expires_at_secs,
+                    cfg.renew_before_secs,
+                    now_secs(),
+                );
                 sleep_interruptible(&cfg.stop, wait_dur);
             }
         })?;
     Ok(handle)
 }
 
-pub(super) fn next_renewal_wait(schedule: &mut JitterSchedule, first_wait: &mut bool) -> Duration {
-    if *first_wait {
+pub(super) fn next_renewal_wait(
+    schedule: &mut JitterSchedule,
+    first_wait: &mut bool,
+    expires_at_secs: u64,
+    renew_before_secs: u64,
+    now_secs: u64,
+) -> Duration {
+    let raw_wait = if *first_wait {
         *first_wait = false;
         schedule.initial_phase()
     } else {
-        schedule.next_interval()
+        schedule.next_bounded_interval()
+    };
+    let renew_at_secs = expires_at_secs.saturating_sub(renew_before_secs);
+    let until_renewal_secs = renew_at_secs.saturating_sub(now_secs);
+    if until_renewal_secs > 0 {
+        raw_wait.min(Duration::from_secs(until_renewal_secs))
+    } else {
+        raw_wait
     }
 }
 

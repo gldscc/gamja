@@ -201,9 +201,10 @@ fn heartbeat_loop_with_schedule<C: HeartbeatClient>(
     mut schedule: JitterSchedule,
     signal: ShutdownSignal,
 ) {
-    let mut next_wait = schedule.initial_phase();
+    let mut first_wait = true;
+    let mut next_wait = next_heartbeat_wait(&mut schedule, &mut first_wait);
     while signal.wait_interval(next_wait) {
-        next_wait = schedule.next_interval();
+        next_wait = next_heartbeat_wait(&mut schedule, &mut first_wait);
         if signal.is_stopped() {
             break;
         }
@@ -216,6 +217,18 @@ fn heartbeat_loop_with_schedule<C: HeartbeatClient>(
         if ctx.mailbox.publish(reply.domain_revisions) {
             ctx.sync_signal.wake();
         }
+    }
+}
+
+pub(super) fn next_heartbeat_wait(
+    schedule: &mut JitterSchedule,
+    first_wait: &mut bool,
+) -> Duration {
+    if *first_wait {
+        *first_wait = false;
+        schedule.initial_phase()
+    } else {
+        schedule.next_bounded_interval()
     }
 }
 

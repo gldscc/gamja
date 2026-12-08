@@ -451,12 +451,7 @@ where
             if *stopping.borrow() {
                 break;
             }
-            let wait_dur = if first_wait {
-                first_wait = false;
-                schedule.initial_phase()
-            } else {
-                schedule.next_interval()
-            };
+            let wait_dur = next_periodic_wait(&mut schedule, &mut first_wait);
             tokio::select! {
                 biased;
                 changed = stopping.changed() => {
@@ -468,6 +463,15 @@ where
             }
         }
     })
+}
+
+fn next_periodic_wait(schedule: &mut JitterSchedule, first_wait: &mut bool) -> Duration {
+    if *first_wait {
+        *first_wait = false;
+        schedule.initial_phase()
+    } else {
+        schedule.next_bounded_interval()
+    }
 }
 
 #[cfg(test)]
@@ -673,5 +677,72 @@ mod tests {
             .expect("jittered task must exit promptly on stop")
             .expect("task join");
         assert!(ticks.load(Ordering::SeqCst) >= 3);
+    }
+
+    #[tokio::test]
+    async fn periodic_security_sync_preserves_immediate_startup_and_one_second_freshness_budget() {
+        let interval = Duration::from_secs(1);
+        let tracker = crate::security::SecuritySyncTracker::new(10_000, 1_000);
+        let mut now_ms = 10_000u64;
+        let mut schedule = JitterSchedule::from_seed(interval, model::DEFAULT_JITTER_BPS, 13);
+        let mut first_wait = true;
+
+        // Immediate startup tick records sync at t = 0 before any sleep.
+        tracker.record_success(now_ms);
+        assert!(!tracker.is_stale_configured(now_ms));
+
+        let mut distinct = std::collections::BTreeSet::new();
+        for i in 0..128 {
+            let wait = next_periodic_wait(&mut schedule, &mut first_wait);
+            if i == 0 {
+                assert!(
+                    wait < interval,
+                    "initial phase {wait:?} must be < {interval:?}"
+                );
+            } else {
+                assert!(
+                    (Duration::from_millis(800)..=interval).contains(&wait),
+                    "steady-state wait {wait:?} must stay within [800ms, 1s]"
+                );
+                distinct.insert(wait);
+            }
+            let wait_ms = u64::try_from(wait.as_millis()).expect("ms fits u64");
+            now_ms += wait_ms;
+            assert!(
+                !tracker.is_stale_configured(now_ms),
+                "wait {wait:?} breached 1s freshness budget at tick {i}"
+            );
+            tracker.record_success(now_ms);
+        }
+        assert!(distinct.len() > 32);
+
+        // Verify the live task executes tick 1 immediately before sleeping a 1s interval.
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let (first_tx, first_rx) = oneshot::channel::<()>();
+        let first_slot = Arc::new(parking_lot::Mutex::new(Some(first_tx)));
+        let live_schedule = JitterSchedule::from_seed(interval, model::DEFAULT_JITTER_BPS, 13);
+        let t0 = Instant::now();
+        let handle = spawn_periodic_blocking_task_with_schedule(
+            "test-gw",
+            "security-freshness",
+            live_schedule,
+            stop_rx,
+            move || {
+                if let Some(tx) = first_slot.lock().take() {
+                    let _ = tx.send(());
+                }
+                Ok(())
+            },
+        );
+        tokio::time::timeout(Duration::from_millis(250), first_rx)
+            .await
+            .expect("startup tick must fire immediately without waiting for 1s interval")
+            .expect("startup tick signal");
+        assert!(t0.elapsed() < Duration::from_millis(250));
+        let _ = stop_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .expect("periodic task must exit promptly on stop")
+            .expect("task join");
     }
 }

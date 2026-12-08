@@ -386,3 +386,42 @@ fn heartbeat_and_control_sync_deterministic_jitter_schedules_run_and_stop_cleanl
     assert!(t0.elapsed() < Duration::from_secs(1));
     assert!(hb_ticks.load(Ordering::Acquire) >= 3);
 }
+
+#[test]
+fn heartbeat_wait_stays_within_deadline_for_tight_controller_failover_grace() {
+    use model::{DEFAULT_JITTER_BPS, JitterSchedule};
+
+    let heartbeat_interval = Duration::from_millis(5_000);
+    // Between the bounded max wait (5,000 ms) and the old +20% max wait (6,000 ms).
+    let controller_failover_grace = Duration::from_millis(5_500);
+
+    let mut unbounded = JitterSchedule::from_seed(heartbeat_interval, DEFAULT_JITTER_BPS, 77);
+    assert!(
+        (0..256).any(|_| unbounded.next_interval() > controller_failover_grace),
+        "unbounded ±20% jitter exceeds the 5,500 ms controller failover grace"
+    );
+
+    let mut distinct = std::collections::BTreeSet::new();
+    for seed in 1..=8 {
+        let mut schedule = JitterSchedule::from_seed(heartbeat_interval, DEFAULT_JITTER_BPS, seed);
+        let mut first_wait = true;
+        let phase = super::super::next_heartbeat_wait(&mut schedule, &mut first_wait);
+        assert!(!first_wait);
+        assert!(phase < heartbeat_interval);
+        assert!(phase < controller_failover_grace);
+
+        for _ in 0..64 {
+            let wait = super::super::next_heartbeat_wait(&mut schedule, &mut first_wait);
+            assert!(
+                (Duration::from_millis(4_000)..=heartbeat_interval).contains(&wait),
+                "steady-state heartbeat wait {wait:?} escaped [4s, 5s]"
+            );
+            assert!(
+                wait <= controller_failover_grace,
+                "steady-state heartbeat wait {wait:?} exceeded controller grace {controller_failover_grace:?}"
+            );
+            distinct.insert(wait);
+        }
+    }
+    assert!(distinct.len() > 32);
+}

@@ -577,6 +577,11 @@ fn k8s_sa_enroll_env_parsing_and_live_controller_tls_e2e() -> Result<()> {
 fn bootstrap_worker_jitter_helpers_produce_bounded_non_constant_schedules() {
     use model::{DEFAULT_JITTER_BPS, JitterSchedule};
 
+    let mut zero_disc = JitterSchedule::from_seed(Duration::ZERO, DEFAULT_JITTER_BPS, 99);
+    for _ in 0..8 {
+        assert_eq!(strategy::next_discover_wait_ms(&mut zero_disc), 0);
+    }
+
     let mut disc_a = JitterSchedule::from_seed(Duration::from_millis(500), DEFAULT_JITTER_BPS, 101);
     let mut disc_b = JitterSchedule::from_seed(Duration::from_millis(500), DEFAULT_JITTER_BPS, 202);
     let seq_a: Vec<u64> = (0..16)
@@ -591,16 +596,55 @@ fn bootstrap_worker_jitter_helpers_produce_bounded_non_constant_schedules() {
 
     let mut renew = JitterSchedule::from_seed(Duration::from_secs(5), DEFAULT_JITTER_BPS, 303);
     let mut first_wait = true;
-    let phase = strategy::next_renewal_wait(&mut renew, &mut first_wait);
+    let far_expiry = 10_000u64;
+    let phase = strategy::next_renewal_wait(&mut renew, &mut first_wait, far_expiry, 60, 1_000);
     assert!(!first_wait);
     assert!(phase < Duration::from_secs(5));
     let ticks: Vec<Duration> = (0..16)
-        .map(|_| strategy::next_renewal_wait(&mut renew, &mut first_wait))
+        .map(|_| strategy::next_renewal_wait(&mut renew, &mut first_wait, far_expiry, 60, 1_000))
         .collect();
     assert!(
         ticks
             .iter()
-            .all(|d| (Duration::from_secs(4)..=Duration::from_secs(6)).contains(d))
+            .all(|d| (Duration::from_secs(4)..=Duration::from_secs(5)).contains(d))
     );
     assert!(ticks.iter().any(|&d| d != ticks[0]));
+
+    // Regression: with poll=5s and GAMJA_RENEW_BEFORE_SECS=5, a check just outside the
+    // renewal window (6s left -> 1s until renewal window) must cap its sleep at 1s so it
+    // wakes inside the renewal window instead of sleeping through certificate expiration.
+    let now = 1_000u64;
+    let renew_before_secs = 5u64;
+    let expires_at_secs = now + renew_before_secs + 1; // 1s before renewal window
+    for seed in 1..=16 {
+        let mut sched = JitterSchedule::from_seed(Duration::from_secs(5), DEFAULT_JITTER_BPS, seed);
+        let mut first = false;
+        let wait = strategy::next_renewal_wait(
+            &mut sched,
+            &mut first,
+            expires_at_secs,
+            renew_before_secs,
+            now,
+        );
+        assert!(
+            wait <= Duration::from_secs(1),
+            "renewal wait {wait:?} would sleep past renewal deadline"
+        );
+        assert!(
+            Duration::from_secs(now) + wait < Duration::from_secs(expires_at_secs),
+            "renewal wait {wait:?} would sleep through certificate expiration"
+        );
+    }
+
+    // Already inside the renewal window (e.g. after a failed renewal attempt): do not spin at 0s.
+    let mut retry_sched = JitterSchedule::from_seed(Duration::from_secs(5), DEFAULT_JITTER_BPS, 7);
+    let mut first = false;
+    let retry_wait = strategy::next_renewal_wait(
+        &mut retry_sched,
+        &mut first,
+        now + 5,
+        renew_before_secs,
+        now,
+    );
+    assert!((Duration::from_secs(4)..=Duration::from_secs(5)).contains(&retry_wait));
 }
