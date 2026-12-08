@@ -7,7 +7,10 @@ use super::{
 };
 use crate::{
     encode_hex,
-    table_view::{TableClusterTelemetry, TableOverviewView, collect_table_observability},
+    table_view::{
+        TableClusterTelemetry, TableOverviewView, collect_table_observability,
+        group_leaders_by_node,
+    },
 };
 use contracts::{
     agent::{AgentAdmin, AgentStatus, DeviceTelemetry, DiskGcStats, ElasticMemoryStats, NodeState},
@@ -120,6 +123,7 @@ impl ClusterProvider {
         controller: &transport::ControllerClient,
     ) -> Result<ClusterView> {
         let snap = controller.cluster_snapshot()?;
+        let group_leaders = group_leaders_by_node(&snap.agents, &snap.replica_groups);
         let join_tokens = controller.list_join_tokens().unwrap_or_default();
         let endpoint_addrs: BTreeMap<String, SocketAddr> = self
             .pool
@@ -166,16 +170,12 @@ impl ClusterProvider {
             .map(|g| build_replica_group_view(g, &by_replica))
             .collect();
 
-        let group_leaders: BTreeMap<String, String> = replica_groups
-            .iter()
-            .filter_map(|g| {
-                g.leader_node_id
-                    .as_ref()
-                    .map(|n| (g.group_id.clone(), n.clone()))
-            })
-            .collect();
-        let (tables, table_telemetry) =
-            collect_table_observability(&self.pool, Some(controller), &live_io, &group_leaders);
+        let (tables, table_telemetry) = collect_table_observability(
+            &self.pool,
+            Some(controller),
+            &live_io,
+            Some(group_leaders),
+        );
         let analysis_guard = *self.analysis.lock();
         let usage_report = self.cached_usage();
         let telemetry_bands = build_overview_telemetry_bands(TelemetryInputs {
@@ -267,7 +267,7 @@ impl ClusterProvider {
             })
             .unwrap_or_default();
         let (tables, table_telemetry) =
-            collect_table_observability(&self.pool, None, &live_io, &BTreeMap::new());
+            collect_table_observability(&self.pool, None, &live_io, None);
         let leader_addr = s.rpc_addr.clone();
         let last_term = s.last_term.0;
         let committed_order = s.committed_order;

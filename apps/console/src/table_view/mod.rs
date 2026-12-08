@@ -16,6 +16,7 @@ pub use query::{
 
 use contracts::{
     agent::{AgentAdmin, AgentTelemetry},
+    controller::{AgentRecord, DiscoverRequest, ReplicaGroupRecord},
     replication::ReplicaGroupId,
     table::{
         PartitionDirectoryPort, PartitionDirectorySnapshot, TableId, TableMetricsSnapshot,
@@ -34,18 +35,47 @@ use transport::{
 };
 
 const MAX_CONSOLE_TABLES: usize = 32;
+type GroupLeaders = BTreeMap<ReplicaGroupId, String>;
+
+pub(crate) fn group_leaders_by_node(
+    agents: &[AgentRecord],
+    groups: &[ReplicaGroupRecord],
+) -> GroupLeaders {
+    let nodes_by_replica: BTreeMap<_, _> = agents
+        .iter()
+        .map(|agent| (agent.replica_id, &agent.node_id))
+        .collect();
+    groups
+        .iter()
+        .filter(|group| !group.sub_quorum_fail_closed)
+        .filter_map(|group| {
+            let node_id = nodes_by_replica.get(&group.leader_replica)?;
+            Some((group.group_id, (*node_id).clone()))
+        })
+        .collect()
+}
+
+fn load_group_leaders(ctrl: &ControllerClient) -> GroupLeaders {
+    ctrl.discover(&DiscoverRequest {
+        since_revision: 0,
+        wait_timeout_ms: 0,
+    })
+    .map(|topology| group_leaders_by_node(&topology.agents, &topology.replica_groups))
+    .unwrap_or_default()
+}
 
 /// Collect bounded Table & Vector observability across controller, `:7000` TablePort,
 /// and structured mTLS `AgentTelemetry` payloads already fetched from live agents.
+/// Reuse the caller's leader map when it already has controller topology.
 pub fn collect_table_observability(
     pool: &AgentPool,
     controller: Option<&ControllerClient>,
     agent_telemetry: &[AgentTelemetry],
-    group_leaders: &BTreeMap<String, String>,
+    group_leaders: Option<GroupLeaders>,
 ) -> (Vec<TableOverviewView>, Option<TableClusterTelemetry>) {
     let (summary, discovered_ids) = aggregate_agent_table_telemetry(agent_telemetry);
     let tables = if let Some(ctrl) = controller {
-        collect_from_controller(pool, ctrl, group_leaders)
+        collect_from_controller(pool, ctrl, ListTablesScope::UserOnly, group_leaders)
     } else {
         collect_from_direct_agent(pool, &discovered_ids)
     };
@@ -108,21 +138,16 @@ fn list_bounded_schemas(ctrl: &ControllerClient, scope: ListTablesScope) -> Vec<
 fn collect_from_controller(
     pool: &AgentPool,
     ctrl: &ControllerClient,
-    group_leaders: &BTreeMap<String, String>,
+    scope: ListTablesScope,
+    group_leaders: Option<GroupLeaders>,
 ) -> Vec<TableOverviewView> {
-    let schemas = list_bounded_schemas(ctrl, ListTablesScope::UserOnly);
-    collect_views_for_schemas(pool, ctrl, schemas, group_leaders)
-}
-
-fn collect_views_for_schemas(
-    pool: &AgentPool,
-    ctrl: &ControllerClient,
-    schemas: Vec<TableSchema>,
-    group_leaders: &BTreeMap<String, String>,
-) -> Vec<TableOverviewView> {
+    let schemas = list_bounded_schemas(ctrl, scope);
+    if schemas.is_empty() {
+        return Vec::new();
+    }
+    let group_leaders = Arc::new(group_leaders.unwrap_or_else(|| load_group_leaders(ctrl)));
     let ctrl = ctrl.clone();
     let pool = pool.clone();
-    let group_leaders = Arc::new(group_leaders.clone());
     global_fanout_pool()
         .map(schemas, move |schema| {
             let dir = ctrl
@@ -191,8 +216,7 @@ pub(crate) fn collect_platform_tables(
     controller: Option<&ControllerClient>,
 ) -> Vec<TableOverviewView> {
     if let Some(ctrl) = controller {
-        let schemas = list_bounded_schemas(ctrl, ListTablesScope::PlatformOnly);
-        return collect_views_for_schemas(pool, ctrl, schemas, &BTreeMap::new());
+        return collect_from_controller(pool, ctrl, ListTablesScope::PlatformOnly, None);
     }
     let Ok(agent) = pool.agent_client() else {
         return Vec::new();
@@ -235,14 +259,17 @@ pub(crate) fn inspect_platform_table(
     }
     let metrics = dir
         .as_ref()
-        .and_then(|d| collect_table_metrics(pool, schema.id, true, d, &BTreeMap::new()))
+        .and_then(|d| {
+            let group_leaders = controller.map(load_group_leaders).unwrap_or_default();
+            collect_table_metrics(pool, schema.id, true, d, &group_leaders)
+        })
         .or_else(|| direct_table_metrics(pool, schema.id, true));
     Ok(build_table_view(schema, dir.as_ref(), metrics))
 }
 
 fn unique_leader_groups(
     dir: &PartitionDirectorySnapshot,
-    group_leaders: &BTreeMap<String, String>,
+    group_leaders: &GroupLeaders,
 ) -> Vec<ReplicaGroupId> {
     let mut seen_groups = BTreeSet::new();
     let mut seen_nodes = BTreeSet::new();
@@ -252,9 +279,9 @@ fn unique_leader_groups(
         if !seen_groups.insert(part.group_id) {
             continue;
         }
-        let group_hex = part.group_id.to_hex();
-        if let Some(leader_node) = group_leaders.get(&group_hex)
-            && !seen_nodes.insert(leader_node.clone())
+        // Groups without a known leader still use AgentPool's per-group fallback.
+        if let Some(leader_node) = group_leaders.get(&part.group_id)
+            && !seen_nodes.insert(leader_node)
         {
             continue;
         }
@@ -268,7 +295,7 @@ fn collect_table_metrics(
     table_id: TableId,
     is_platform: bool,
     dir: &PartitionDirectorySnapshot,
-    group_leaders: &BTreeMap<String, String>,
+    group_leaders: &GroupLeaders,
 ) -> Option<TableMetricsSnapshot> {
     let target_groups = unique_leader_groups(dir, group_leaders);
     let pool = pool.clone();
@@ -376,27 +403,33 @@ fn merge_telemetry(
 mod fanout_tests {
     use super::*;
     use contracts::{
-        controller::ReplicaGroupRecord,
-        replication::{AuthorityTerm, ReplicaId},
+        agent::NodeState,
+        controller::DiscoverReply,
+        replication::{AuthorityTerm, ReplicaId, ReplicaRole},
         table::{
             AbortTransactReq, AckCdcReq, AttributeType, BatchGetReq, BatchGetResp, BatchWriteReq,
             BatchWriteResp, CommitTransactReq, CompactVectorsReq, CompactVectorsResp,
             DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp, HybridQueryReq,
             HybridQueryResp, KeyAttribute, KeySchema, MultiVectorQueryReq, MultiVectorQueryResp,
-            PartitionId, PartitionRange, PollCdcReq, PollCdcResp, PrepareTransactReq,
-            PrepareTransactResp, ProvisionedThroughput, PutItemReq, PutItemResp, QueryReq,
-            QueryResp, StreamConsumerPort, TableName, TransactWriteReq, TransactWriteResp,
-            UpdateItemReq, UpdateItemResp, VectorQueryReq, VectorQueryResp, VectorSearchPort,
+            PartitionId, PartitionRange, PlatformService, PollCdcReq, PollCdcResp,
+            PrepareTransactReq, PrepareTransactResp, ProvisionedThroughput, PutItemReq,
+            PutItemResp, QueryReq, QueryResp, StreamConsumerPort, TableName, TableOwnership,
+            TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp, VectorQueryReq,
+            VectorQueryResp, VectorSearchPort,
         },
     };
     use model::{Error, Result};
     use parking_lot::{Condvar, Mutex};
     use std::{
-        net::{Ipv4Addr, SocketAddr, TcpListener},
+        net::Ipv4Addr,
         sync::atomic::{AtomicUsize, Ordering},
         time::Duration,
     };
-    use transport::{AgentEndpoint, MultiplexServices, TableServices};
+    use transport::{
+        AgentEndpoint, ControllerHandler, ControllerHttpResponse, DescribeTableReply,
+        ListTablesReply, MultiplexServices, ServerConfig, ServerHandle, TableServices,
+        start_controller_tls,
+    };
 
     struct MockBarrier {
         count: Mutex<usize>,
@@ -587,65 +620,137 @@ mod fanout_tests {
         }
     }
 
-    fn closed_loopback_addr() -> SocketAddr {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        listener.local_addr().unwrap()
+    fn agent_record(endpoint: &AgentEndpoint) -> AgentRecord {
+        AgentRecord {
+            replica_id: endpoint.replica_id.unwrap(),
+            pool_id: "pool".into(),
+            node_id: endpoint.node_id.clone(),
+            rpc_addr: endpoint.address.to_string(),
+            role: ReplicaRole::Primary,
+            node_state: NodeState::Active,
+            rack: String::new(),
+            metrics_addr: None,
+            last_heartbeat_ms: 1,
+            last_status: None,
+            zone: None,
+            media_class: None,
+            tier_role: None,
+            labels: BTreeMap::new(),
+            primary_affinity: None,
+        }
+    }
+
+    fn start_table_controller(
+        topology: DiscoverReply,
+        tables: [DescribeTableReply; 2],
+    ) -> Result<(ServerHandle, ControllerClient, Arc<AtomicUsize>)> {
+        let topology_body = serde_json::to_vec(&topology).unwrap();
+        let discovery_calls = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::clone(&discovery_calls);
+        let handler: Arc<ControllerHandler> = Arc::new(move |req| {
+            let body = match req.path.as_str() {
+                "/v1/ctrl/discover" => {
+                    calls.fetch_add(1, Ordering::AcqRel);
+                    Some(topology_body.clone())
+                }
+                "/v1/ctrl/tables/list" => {
+                    let request: ListTablesRequest = serde_json::from_slice(&req.body).unwrap();
+                    let platform = request.scope == ListTablesScope::PlatformOnly;
+                    let reply = ListTablesReply {
+                        tables: vec![tables[usize::from(platform)].schema.clone()],
+                        last_evaluated_table_name: None,
+                    };
+                    Some(serde_json::to_vec(&reply).unwrap())
+                }
+                "/v1/ctrl/tables/describe" => {
+                    let request: DescribeTableRequest = serde_json::from_slice(&req.body).unwrap();
+                    tables
+                        .iter()
+                        .find(|table| {
+                            request.table_id == Some(table.schema.id)
+                                || request.table_name.as_deref() == Some(table.schema.name.as_str())
+                        })
+                        .map(|reply| serde_json::to_vec(reply).unwrap())
+                }
+                _ => None,
+            };
+            Box::pin(async move {
+                match body {
+                    Some(body) => ControllerHttpResponse::json(200, body),
+                    None => ControllerHttpResponse::json(404, br#"{"error":"not found"}"#.to_vec()),
+                }
+            })
+        });
+        let mtls = crate::test_mtls::get();
+        let server = start_controller_tls(
+            ServerConfig::mtls((Ipv4Addr::LOCALHOST, 0).into()),
+            MultiplexServices::default().with_controller_api(handler),
+            &mtls.srv_cert,
+            &mtls.srv_key,
+            &mtls.ca,
+        )?;
+        let client = ControllerClient::connect_mtls(
+            vec![format!("https://{}", server.address())],
+            &mtls.ca,
+            &mtls.cli_cert,
+            &mtls.cli_key,
+        )?;
+        Ok((server, client, discovery_calls))
     }
 
     #[test]
-    fn collect_table_metrics_runs_parallel_deduped_and_survives_partial_failures() -> Result<()> {
+    fn controller_table_views_deduplicate_leaders_and_keep_fallback_metrics() -> Result<()> {
         let tid = TableId(42);
+        let mut platform_schema = sample_schema(43, "_gamja.console.metrics");
+        platform_schema.ownership = TableOwnership::PlatformManaged {
+            service: PlatformService::Console,
+        };
         let barrier = MockBarrier::new(2);
 
         let mut node0 = StubTableNode::new();
         node0
             .metrics
             .insert(tid, sample_metrics(42, 10, 100, 1_000));
+        node0
+            .metrics
+            .insert(platform_schema.id, sample_metrics(43, 15, 150, 1_000));
         node0.barrier = Some(Arc::clone(&barrier));
-        let node0 = Arc::new(node0);
 
         let mut node1 = StubTableNode::new();
         node1
             .metrics
             .insert(tid, sample_metrics(42, 25, 250, 2_000));
-        node1.barrier = Some(Arc::clone(&barrier));
-        let node1 = Arc::new(node1);
-
-        let mut node2 = StubTableNode::new();
-        node2
+        node1
             .metrics
-            .insert(tid, sample_metrics(42, 999, 999, 9_999));
-        let node2 = Arc::new(node2);
+            .insert(platform_schema.id, sample_metrics(43, 20, 200, 2_000));
+        node1.barrier = Some(Arc::clone(&barrier));
 
-        let node_err = Arc::new(StubTableNode::new());
+        let mut node_err = StubTableNode::new();
+        for node in [&mut node0, &mut node1, &mut node_err] {
+            node.schemas
+                .insert(platform_schema.id, platform_schema.clone());
+        }
+        let node0 = Arc::new(node0);
+        let node1 = Arc::new(node1);
+        let node_err = Arc::new(node_err);
 
         let mtls = crate::test_mtls::get();
-        let srv0 = mtls.serve(MultiplexServices::default().with_table(
-            TableServices::from_ports(node0.clone(), node0.clone(), node0.clone()),
-        ))?;
-        let srv1 = mtls.serve(MultiplexServices::default().with_table(
-            TableServices::from_ports(node1.clone(), node1.clone(), node1.clone()),
-        ))?;
-        let srv2 = mtls.serve(MultiplexServices::default().with_table(
-            TableServices::from_ports(node2.clone(), node2.clone(), node2.clone()),
-        ))?;
-        let srv_err = mtls.serve(MultiplexServices::default().with_table(
-            TableServices::from_ports(node_err.clone(), node_err.clone(), node_err.clone()),
-        ))?;
+        let serve = |node: &Arc<StubTableNode>| {
+            mtls.serve(
+                MultiplexServices::default()
+                    .with_table(TableServices::new(node.clone()).with_directory(node.clone())),
+            )
+        };
+        let srv0 = serve(&node0)?;
+        let srv1 = serve(&node1)?;
+        let srv_err = serve(&node_err)?;
 
-        let g0 = ReplicaGroupId([1; 16]);
-        let g1 = ReplicaGroupId([2; 16]);
-        let g2 = ReplicaGroupId([3; 16]);
+        let g_main = ReplicaGroupId([1; 16]);
+        let g_missing = ReplicaGroupId([2; 16]);
+        let g_shared = ReplicaGroupId([3; 16]);
         let g_err = ReplicaGroupId([4; 16]);
-        let g_dead = ReplicaGroupId([5; 16]);
-        let reps: Vec<ReplicaId> = (1..=5).map(|i| ReplicaId([i; 16])).collect();
-        let addrs = [
-            srv0.address(),
-            srv1.address(),
-            srv2.address(),
-            srv_err.address(),
-            closed_loopback_addr(),
-        ];
+        let reps = [1, 2, 3].map(|i| ReplicaId([i; 16]));
+        let addrs = [srv0.address(), srv1.address(), srv_err.address()];
         let endpoints: Vec<AgentEndpoint> = reps
             .iter()
             .zip(addrs)
@@ -654,13 +759,13 @@ mod fanout_tests {
                 node_id: format!("node-{i}"),
                 replica_id: Some(*rep),
                 address: addr,
-                is_primary: i == 0,
+                is_primary: i == 1,
                 ready: true,
             })
             .collect();
-        let groups: Vec<ReplicaGroupRecord> = [g0, g1, g2, g_err, g_dead]
+        let groups: Vec<ReplicaGroupRecord> = [g_main, g_shared, g_err]
             .into_iter()
-            .zip(reps)
+            .zip([reps[0], reps[0], reps[2]])
             .map(|(gid, rep)| ReplicaGroupRecord {
                 group_id: gid,
                 leader_replica: rep,
@@ -673,7 +778,7 @@ mod fanout_tests {
             .collect();
 
         let pool = AgentPool::new(endpoints.clone(), mtls.pool_cfg())?;
-        pool.replace_topology(1, endpoints, &groups)?;
+        pool.replace_topology(1, endpoints.clone(), &groups)?;
 
         let empty_dir = PartitionDirectorySnapshot {
             table_id: tid,
@@ -696,73 +801,72 @@ mod fanout_tests {
         };
         assert!(collect_table_metrics(&pool, tid, false, &single_dir, &BTreeMap::new()).is_none());
 
-        let mut group_leaders = BTreeMap::new();
-        group_leaders.insert(g0.to_hex(), "node-0".into());
-        group_leaders.insert(g2.to_hex(), "node-0".into());
-
-        let multi_dir = PartitionDirectorySnapshot {
-            table_id: tid,
+        let directory = |table_id| PartitionDirectorySnapshot {
+            table_id,
             epoch: 1,
-            partitions: vec![
-                PartitionRange {
-                    id: PartitionId(1),
-                    table_id: tid,
-                    start_key: vec![],
-                    end_key: Some(vec![1]),
-                    group_id: g0,
+            partitions: [g_main, g_main, g_shared, g_err, g_missing]
+                .into_iter()
+                .zip(0_u8..)
+                .map(|(group_id, index)| PartitionRange {
+                    id: PartitionId(u64::from(index) + 1),
+                    table_id,
+                    start_key: if index == 0 { vec![] } else { vec![index] },
+                    end_key: (index < 4).then(|| vec![index + 1]),
+                    group_id,
                     epoch: 1,
+                })
+                .collect(),
+        };
+        let platform_name = platform_schema.name.clone();
+        let platform_id = platform_schema.id;
+        let topology = DiscoverReply {
+            revision: 1,
+            leader_id: ReplicaId([8; 16]),
+            leader_addr: String::new(),
+            controller_seeds: vec![],
+            agents: endpoints.iter().map(agent_record).collect(),
+            replica_groups: groups,
+        };
+        let (_server, controller, discovery_calls) = start_table_controller(
+            topology,
+            [
+                DescribeTableReply {
+                    schema: sample_schema(42, "user-metrics"),
+                    directory: directory(tid),
                 },
-                PartitionRange {
-                    id: PartitionId(2),
-                    table_id: tid,
-                    start_key: vec![1],
-                    end_key: Some(vec![2]),
-                    group_id: g0,
-                    epoch: 1,
-                },
-                PartitionRange {
-                    id: PartitionId(3),
-                    table_id: tid,
-                    start_key: vec![2],
-                    end_key: Some(vec![3]),
-                    group_id: g2,
-                    epoch: 1,
-                },
-                PartitionRange {
-                    id: PartitionId(4),
-                    table_id: tid,
-                    start_key: vec![3],
-                    end_key: Some(vec![4]),
-                    group_id: g_err,
-                    epoch: 1,
-                },
-                PartitionRange {
-                    id: PartitionId(5),
-                    table_id: tid,
-                    start_key: vec![4],
-                    end_key: Some(vec![5]),
-                    group_id: g_dead,
-                    epoch: 1,
-                },
-                PartitionRange {
-                    id: PartitionId(6),
-                    table_id: tid,
-                    start_key: vec![5],
-                    end_key: None,
-                    group_id: g1,
-                    epoch: 1,
+                DescribeTableReply {
+                    schema: platform_schema,
+                    directory: directory(platform_id),
                 },
             ],
+        )?;
+        let counts = || {
+            [
+                &node0.metric_calls,
+                &node1.metric_calls,
+                &node_err.metric_calls,
+            ]
+            .map(|calls| calls.load(Ordering::Acquire))
         };
-
-        let agg = collect_table_metrics(&pool, tid, false, &multi_dir, &group_leaders)
-            .expect("healthy partition groups must aggregate despite failing/dead peers");
-        assert_eq!(agg.item_count, 35);
-        assert_eq!(agg.total_bytes, 350);
-        assert_eq!(agg.captured_at_ms, 2_000);
-        assert_eq!(node0.metric_calls.load(Ordering::Acquire), 1);
-        assert_eq!(node1.metric_calls.load(Ordering::Acquire), 1);
-        assert_eq!(node2.metric_calls.load(Ordering::Acquire), 0);
+        let assert_metrics = |view: &TableOverviewView, table_id| {
+            let agg = view.metrics.0.expect("the healthy groups report metrics");
+            assert_eq!(agg.table_id, table_id);
+            assert_eq!(agg.item_count, 35);
+            assert_eq!(agg.total_bytes, 350);
+            assert_eq!(agg.captured_at_ms, 2_000);
+        };
+        let user = crate::user_tables_ops::list_all_tables(&pool, Some(&controller));
+        assert_eq!(user.len(), 1);
+        assert_metrics(&user[0], tid);
+        assert_eq!(counts(), [1, 1, 2]); // Includes the earlier failing single-group call.
+        let platform = collect_platform_tables(&pool, Some(&controller));
+        assert_eq!(platform.len(), 1);
+        assert_metrics(&platform[0], platform_id);
+        assert_eq!(counts(), [2, 2, 3]);
+        let inspected = inspect_platform_table(&pool, Some(&controller), &platform_name)?;
+        assert_metrics(&inspected, platform_id);
+        assert_eq!(counts(), [3, 3, 4]);
+        assert_eq!(discovery_calls.load(Ordering::Acquire), 3);
         Ok(())
     }
 
