@@ -1,10 +1,12 @@
 //! Binary codecs for [`HeartbeatBatchRequest`], [`HeartbeatBatchReply`], and [`NodeDescriptor`].
 
 use super::{
-    CTRL_WIRE_VERSION, WIRE_ENDIAN, check_decode_frame_size, check_encoded_frame_size,
-    map_validation_as_corruption, read_labels, read_node_state, read_opt_u8, read_replica_group_id,
-    read_replica_id, read_replica_role, write_labels, write_node_state, write_opt_u8,
-    write_replica_group_id, write_replica_id, write_replica_role,
+    CTRL_WIRE_VERSION, WIRE_ENDIAN,
+    agent_status::{read_reconcile_report, write_reconcile_report},
+    check_decode_frame_size, check_encoded_frame_size, map_validation_as_corruption, read_labels,
+    read_node_state, read_opt_u8, read_replica_group_id, read_replica_id, read_replica_role,
+    write_labels, write_node_state, write_opt_u8, write_replica_group_id, write_replica_id,
+    write_replica_role,
 };
 use crate::controller::{
     ControlDomainRevisions, DesiredNodeState, HeartbeatBatchReply, HeartbeatBatchRequest,
@@ -151,8 +153,13 @@ fn write_heartbeat_item(writer: &mut BinaryWriter, item: &HeartbeatItem) -> Resu
     writer.write_u32(item.activity_write_waiters, WIRE_ENDIAN);
     writer.write_u32(item.activity_journal_waiters, WIRE_ENDIAN);
     writer.write_u64(item.s3_fifo_hits_total, WIRE_ENDIAN);
-    writer.write_u64(item.reconcile_stripes_healthy, WIRE_ENDIAN);
-    writer.write_u64(item.reconcile_stripes_degraded, WIRE_ENDIAN);
+    match &item.reconcile_report {
+        None => writer.write_u8(0),
+        Some(report) => {
+            writer.write_u8(1);
+            write_reconcile_report(writer, report)?;
+        }
+    }
     Ok(())
 }
 
@@ -190,8 +197,15 @@ fn read_heartbeat_item(reader: &mut BinaryReader<'_>) -> Result<HeartbeatItem> {
     let activity_write_waiters = reader.read_u32(WIRE_ENDIAN)?;
     let activity_journal_waiters = reader.read_u32(WIRE_ENDIAN)?;
     let s3_fifo_hits_total = reader.read_u64(WIRE_ENDIAN)?;
-    let reconcile_stripes_healthy = reader.read_u64(WIRE_ENDIAN)?;
-    let reconcile_stripes_degraded = reader.read_u64(WIRE_ENDIAN)?;
+    let reconcile_report = match reader.read_u8()? {
+        0 => None,
+        1 => Some(read_reconcile_report(reader)?),
+        other => {
+            return Err(Error::Corruption(
+                format!("corrupt HeartbeatItem: invalid reconcile_report tag {other}").into(),
+            ));
+        }
+    };
     let item = HeartbeatItem {
         replica_id,
         descriptor_hash,
@@ -210,8 +224,7 @@ fn read_heartbeat_item(reader: &mut BinaryReader<'_>) -> Result<HeartbeatItem> {
         activity_write_waiters,
         activity_journal_waiters,
         s3_fifo_hits_total,
-        reconcile_stripes_healthy,
-        reconcile_stripes_degraded,
+        reconcile_report,
     };
     item.validate()
         .map_err(|err| map_validation_as_corruption(err, "HeartbeatItem"))?;

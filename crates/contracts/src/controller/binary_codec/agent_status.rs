@@ -136,7 +136,10 @@ fn read_brake_reason(reader: &mut BinaryReader<'_>) -> Result<BrakeReason> {
     }
 }
 
-fn write_reconcile_report(writer: &mut BinaryWriter, report: &ReconcileReport) -> Result<()> {
+pub(super) fn write_reconcile_report(
+    writer: &mut BinaryWriter,
+    report: &ReconcileReport,
+) -> Result<()> {
     writer.write_u64(report.stripes_scanned, WIRE_ENDIAN);
     writer.write_u64(report.stripes_healthy, WIRE_ENDIAN);
     writer.write_u64(report.stripes_degraded, WIRE_ENDIAN);
@@ -155,7 +158,7 @@ fn write_reconcile_report(writer: &mut BinaryWriter, report: &ReconcileReport) -
     Ok(())
 }
 
-fn read_reconcile_report(reader: &mut BinaryReader<'_>) -> Result<ReconcileReport> {
+pub(super) fn read_reconcile_report(reader: &mut BinaryReader<'_>) -> Result<ReconcileReport> {
     let stripes_scanned = reader.read_u64(WIRE_ENDIAN)?;
     let stripes_healthy = reader.read_u64(WIRE_ENDIAN)?;
     let stripes_degraded = reader.read_u64(WIRE_ENDIAN)?;
@@ -169,7 +172,7 @@ fn read_reconcile_report(reader: &mut BinaryReader<'_>) -> Result<ReconcileRepor
         1 => Some(read_brake_reason(reader)?),
         other => {
             return Err(Error::Corruption(
-                format!("corrupt AgentStatus: invalid brake_triggered tag {other}").into(),
+                format!("corrupt ReconcileReport: invalid brake_triggered tag {other}").into(),
             ));
         }
     };

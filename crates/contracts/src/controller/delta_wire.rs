@@ -10,7 +10,7 @@ use super::{
 };
 use crate::{
     agent::{MaintenanceKind, NodeState},
-    replication::{ReplicaId, ReplicaRole},
+    replication::{ReconcileReport, ReplicaId, ReplicaRole},
 };
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -218,10 +218,8 @@ pub struct HeartbeatItem {
     pub activity_journal_waiters: u32,
     #[serde(default)]
     pub s3_fifo_hits_total: u64,
-    #[serde(default)]
-    pub reconcile_stripes_healthy: u64,
-    #[serde(default)]
-    pub reconcile_stripes_degraded: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconcile_report: Option<ReconcileReport>,
 }
 
 impl HeartbeatItem {

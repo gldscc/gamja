@@ -9,7 +9,7 @@ use contracts::{
         HeartbeatItem, NodeDescriptor, PeerRole, ReplicaGroupRecord, WatchTopologyDeltaRequest,
         binary_codec,
     },
-    replication::{AuthorityTerm, ReplicaGroupId, ReplicaRole},
+    replication::{AuthorityTerm, ReconcileReport, ReplicaGroupId, ReplicaRole},
 };
 use gamja_controller::{ControllerNode, store::ControllerCommand};
 use model::Result;
@@ -54,8 +54,10 @@ fn make_batch_item(idx: u8, attach_descriptor: bool) -> HeartbeatItem {
         activity_write_waiters: 1,
         activity_journal_waiters: 0,
         s3_fifo_hits_total: 500 + u64::from(idx),
-        reconcile_stripes_healthy: 32,
-        reconcile_stripes_degraded: 0,
+        reconcile_report: Some(ReconcileReport {
+            stripes_healthy: 32,
+            ..ReconcileReport::default()
+        }),
     }
 }
 

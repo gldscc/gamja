@@ -381,12 +381,11 @@ impl ApiCaller {
             version: req.status.version.clone(),
         };
         let descriptor_hash = descriptor.descriptor_hash().unwrap();
-        let (reconcile_stripes_healthy, reconcile_stripes_degraded) = req
+        let reconcile_report = req
             .status
             .replication
             .as_ref()
-            .and_then(|r| r.last_reconcile.as_ref())
-            .map_or((0, 0), |rec| (rec.stripes_healthy, rec.stripes_degraded));
+            .and_then(|r| r.last_reconcile.clone());
         let batch = contracts::controller::HeartbeatBatchRequest {
             entries: vec![contracts::controller::HeartbeatItem {
                 replica_id: req.status.replica_id,
@@ -412,8 +411,7 @@ impl ApiCaller {
                 activity_journal_waiters: u32::try_from(req.status.activity.journal_waiters)
                     .unwrap_or(u32::MAX),
                 s3_fifo_hits_total: req.status.memory.s3_fifo_hits_total,
-                reconcile_stripes_healthy,
-                reconcile_stripes_degraded,
+                reconcile_report,
             }],
         };
         let bytes = contracts::controller::binary_codec::encode_heartbeat_batch_request(&batch)

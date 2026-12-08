@@ -90,8 +90,16 @@ fn sample_heartbeat_item(n: u8, include_descriptor: bool) -> HeartbeatItem {
         activity_write_waiters: 1,
         activity_journal_waiters: 2,
         s3_fifo_hits_total: 100 + u64::from(n),
-        reconcile_stripes_healthy: 64,
-        reconcile_stripes_degraded: u64::from(n % 2),
+        reconcile_report: match n % 3 {
+            0 => None,
+            1 => Some(ReconcileReport::default()),
+            _ => Some(ReconcileReport {
+                stripes_scanned: 65,
+                stripes_healthy: 64,
+                stripes_degraded: u64::from(n % 2),
+                ..ReconcileReport::default()
+            }),
+        },
     }
 }
 
@@ -284,6 +292,60 @@ fn heartbeat_batch_request_contract_k1_and_k64() {
         Magic::CtrlHeartbeatBatchReq,
         encode_heartbeat_batch_request,
         decode_heartbeat_batch_request,
+    );
+}
+
+#[test]
+fn heartbeat_reconcile_report_presence_roundtrip_and_distinct_wire_encoding() {
+    let mut absent = sample_heartbeat_item(2, false);
+    absent.reconcile_report = None;
+    let mut zero = absent.clone();
+    zero.reconcile_report = Some(ReconcileReport::default());
+    let mut nonzero = absent.clone();
+    nonzero.reconcile_report = Some(ReconcileReport {
+        stripes_scanned: 50,
+        stripes_healthy: 48,
+        stripes_degraded: 2,
+        ..ReconcileReport::default()
+    });
+
+    let absent_bytes = encode_heartbeat_batch_request(&HeartbeatBatchRequest {
+        entries: vec![absent.clone()],
+    })
+    .expect("encode absent");
+    let zero_bytes = encode_heartbeat_batch_request(&HeartbeatBatchRequest {
+        entries: vec![zero.clone()],
+    })
+    .expect("encode zero");
+    let nonzero_bytes = encode_heartbeat_batch_request(&HeartbeatBatchRequest {
+        entries: vec![nonzero.clone()],
+    })
+    .expect("encode nonzero");
+
+    assert_ne!(
+        absent_bytes, zero_bytes,
+        "absent and explicit zero-count reconcile reports must have distinct wire encodings"
+    );
+    assert_eq!(
+        decode_heartbeat_batch_request(&absent_bytes)
+            .expect("decode absent")
+            .entries[0]
+            .reconcile_report,
+        None
+    );
+    assert_eq!(
+        decode_heartbeat_batch_request(&zero_bytes)
+            .expect("decode zero")
+            .entries[0]
+            .reconcile_report,
+        Some(ReconcileReport::default())
+    );
+    assert_eq!(
+        decode_heartbeat_batch_request(&nonzero_bytes)
+            .expect("decode nonzero")
+            .entries[0]
+            .reconcile_report,
+        nonzero.reconcile_report
     );
 }
 
