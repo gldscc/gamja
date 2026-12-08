@@ -1,6 +1,8 @@
 //! `awsJson1_0` (`X-Amz-Target: AmazonSQS.<Op>`, `application/x-amz-json-1.0`) request
 //! decoding and response encoding for all 23 SQS operations.
 
+mod receive;
+
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use contracts::sqs::{
     AddPermissionReq, BatchResultErrorEntry, CancelMessageMoveTaskReq, CancelMessageMoveTaskResp,
@@ -12,12 +14,12 @@ use contracts::sqs::{
     ListMessageMoveTasksResp, ListQueueTagsReq, ListQueueTagsResp, ListQueuesReq, ListQueuesResp,
     PurgeQueueReq, ReceiveMessageReq, ReceiveMessageResp, RemovePermissionReq,
     SendMessageBatchEntry, SendMessageBatchReq, SendMessageBatchResp, SendMessageReq,
-    SendMessageResp, SetQueueAttributesReq, SqsError, SqsErrorCode, SqsMessage,
-    SqsMessageAttributeValue, SqsResult, SqsRpcRequest, SqsRpcResponse, StartMessageMoveTaskReq,
-    StartMessageMoveTaskResp, TagQueueReq, UntagQueueReq,
+    SendMessageResp, SetQueueAttributesReq, SqsError, SqsErrorCode, SqsMessageAttributeValue,
+    SqsResult, SqsRpcRequest, SqsRpcResponse, StartMessageMoveTaskReq, StartMessageMoveTaskResp,
+    TagQueueReq, UntagQueueReq,
 };
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, io};
 
 fn req_str(obj: &Map<String, Value>, key: &str) -> SqsResult<String> {
     obj.get(key)
@@ -324,41 +326,6 @@ pub fn decode_json_request(op: &str, body: &[u8], namespace: &str) -> SqsResult<
     }
 }
 
-fn encode_msg_attr(attr: &SqsMessageAttributeValue) -> Value {
-    let mut m = Map::new();
-    m.insert("DataType".into(), Value::String(attr.data_type.clone()));
-    if let Some(ref s) = attr.string_value {
-        m.insert("StringValue".into(), Value::String(s.clone()));
-    }
-    if let Some(ref b) = attr.binary_value {
-        m.insert("BinaryValue".into(), Value::String(B64.encode(b)));
-    }
-    if !attr.string_list_values.is_empty() {
-        m.insert(
-            "StringListValues".into(),
-            Value::Array(
-                attr.string_list_values
-                    .iter()
-                    .cloned()
-                    .map(Value::String)
-                    .collect(),
-            ),
-        );
-    }
-    if !attr.binary_list_values.is_empty() {
-        m.insert(
-            "BinaryListValues".into(),
-            Value::Array(
-                attr.binary_list_values
-                    .iter()
-                    .map(|b| Value::String(B64.encode(b)))
-                    .collect(),
-            ),
-        );
-    }
-    Value::Object(m)
-}
-
 fn encode_batch_errors(failed: &[BatchResultErrorEntry]) -> Value {
     Value::Array(
         failed
@@ -375,39 +342,8 @@ fn encode_batch_errors(failed: &[BatchResultErrorEntry]) -> Value {
     )
 }
 
-fn encode_sqs_message(m: &SqsMessage) -> Value {
-    let mut obj = Map::new();
-    obj.insert("MessageId".into(), Value::String(m.message_id.clone()));
-    obj.insert(
-        "ReceiptHandle".into(),
-        Value::String(m.receipt_handle.clone()),
-    );
-    obj.insert("MD5OfBody".into(), Value::String(m.md5_of_body.clone()));
-    obj.insert("Body".into(), Value::String(m.body.clone()));
-    if !m.attributes.is_empty() {
-        let attrs: Map<String, Value> = m
-            .attributes
-            .iter()
-            .map(|(k, v)| (k.clone(), Value::String(v.clone())))
-            .collect();
-        obj.insert("Attributes".into(), Value::Object(attrs));
-    }
-    if let Some(ref md5) = m.md5_of_message_attributes {
-        obj.insert("MD5OfMessageAttributes".into(), Value::String(md5.clone()));
-    }
-    if !m.message_attributes.is_empty() {
-        let attrs: Map<String, Value> = m
-            .message_attributes
-            .iter()
-            .map(|(k, v)| (k.clone(), encode_msg_attr(v)))
-            .collect();
-        obj.insert("MessageAttributes".into(), Value::Object(attrs));
-    }
-    Value::Object(obj)
-}
-
 /// Encode [`SqsRpcResponse`] into AWS SQS `awsJson1_0` PascalCase JSON payload bytes.
-pub fn encode_json_response(resp: &SqsRpcResponse) -> Vec<u8> {
+pub fn encode_json_response(out: &mut impl io::Write, resp: &SqsRpcResponse) -> io::Result<()> {
     let val = match resp {
         SqsRpcResponse::Ack => json!({}),
         SqsRpcResponse::CreateQueue(CreateQueueResp { queue_url, .. }) => {
@@ -476,8 +412,7 @@ pub fn encode_json_response(resp: &SqsRpcResponse) -> Vec<u8> {
             json!({ "Successful": ok, "Failed": encode_batch_errors(failed) })
         }
         SqsRpcResponse::ReceiveMessage(ReceiveMessageResp { messages }) => {
-            let arr: Vec<Value> = messages.iter().map(encode_sqs_message).collect();
-            json!({ "Messages": arr })
+            return serde_json::to_writer(out, &receive::Messages { messages }).map_err(Into::into);
         }
         SqsRpcResponse::DeleteMessageBatch(DeleteMessageBatchResp { successful, failed }) => {
             let ok: Vec<Value> = successful.iter().map(|e| json!({ "Id": e.id })).collect();
@@ -545,5 +480,5 @@ pub fn encode_json_response(resp: &SqsRpcResponse) -> Vec<u8> {
         SqsRpcResponse::GetQueueAuthzInfo(info) => json!(info),
         SqsRpcResponse::SqsErr(_) => json!({}),
     };
-    serde_json::to_vec(&val).unwrap_or_else(|_| b"{}".to_vec())
+    serde_json::to_writer(out, &val).map_err(Into::into)
 }

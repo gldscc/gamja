@@ -7,7 +7,7 @@ pub mod http_json;
 pub mod protocol;
 pub mod qos;
 pub mod quic;
-mod runtime;
+pub(crate) mod runtime;
 pub mod tcp_mux;
 
 pub(crate) use runtime::{

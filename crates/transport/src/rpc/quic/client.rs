@@ -219,9 +219,15 @@ async fn read_quic_response(
     match open_response_stream(hdr, payload, expected_stream)? {
         ResponseOpen::Buffered(resp) => Ok(resp),
         ResponseOpen::Streaming { tx, response } => {
+            let lifetime_token = crate::rpc::runtime::current_rpc_lifetime_token();
             tokio::spawn(async move {
+                let _lifetime_token = lifetime_token;
                 loop {
-                    match read_quic_frame(&mut recv, &mut read_buf, timeout).await {
+                    let next = tokio::select! {
+                        _ = tx.closed() => return,
+                        res = read_quic_frame(&mut recv, &mut read_buf, timeout) => res,
+                    };
+                    match next {
                         Ok((frame_hdr, data)) => {
                             if frame_hdr.is_credit() {
                                 continue;

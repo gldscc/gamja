@@ -283,7 +283,6 @@ fn blob_on_slab_fabric_fastcdc_dedup_compact_metadata_and_release_cleanup() -> R
     )?);
     let pool = pool::Pool::initialize_store_with_slab(
         group,
-        None,
         Limits::default(),
         Some(Arc::clone(&fabric)),
     )?;

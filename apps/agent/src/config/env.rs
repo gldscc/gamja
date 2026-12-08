@@ -137,11 +137,6 @@ impl AgentConfig {
             "invalid GAMJA_EC_AUTO_SEAL_INTERVAL_SECS",
         )?;
         env.set_parsed(
-            "GAMJA_EC_AUTO_SEAL_BANDWIDTH_MIB_S",
-            &mut self.ec.auto_seal_bandwidth_mib_s,
-            "invalid GAMJA_EC_AUTO_SEAL_BANDWIDTH_MIB_S",
-        )?;
-        env.set_parsed(
             "GAMJA_EC_ORPHAN_GRACE_SECS",
             &mut self.ec.orphan_grace_secs,
             "invalid GAMJA_EC_ORPHAN_GRACE_SECS",

@@ -5,11 +5,57 @@ use bytes::Bytes;
 use hyper::HeaderMap;
 use model::{Error, Result};
 use std::{
+    any::Any,
     future::Future,
     io::{self, Read},
-    sync::OnceLock,
+    pin::Pin,
+    sync::{Arc, OnceLock},
+    task::{Context, Poll},
     time::Duration,
 };
+
+tokio::task_local! {
+    static RPC_LIFETIME_TOKEN: Arc<dyn Any + Send + Sync>;
+}
+
+/// Attach an RAII token to any `GJRPC01` client transport tasks spawned while `fut` is polled.
+///
+/// The token is cloned into spawned `RPC_RUNTIME` tasks (and any streaming response pumps they
+/// spawn) and is dropped only after those tasks drop their transport futures and buffers.
+pub async fn scope_rpc_lifetime<T, F>(token: Arc<T>, fut: F) -> F::Output
+where
+    T: Send + Sync + 'static,
+    F: Future,
+{
+    let erased: Arc<dyn Any + Send + Sync> = token;
+    RPC_LIFETIME_TOKEN.scope(erased, fut).await
+}
+
+pub(crate) fn current_rpc_lifetime_token() -> Option<Arc<dyn Any + Send + Sync>> {
+    RPC_LIFETIME_TOKEN.try_with(Arc::clone).ok()
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Drops `fut` (field 1) strictly before `_token` (field 2) on completion, abort, or unwind.
+struct HoldTokenAfter<F, T> {
+    fut: Pin<Box<F>>,
+    _token: T,
+}
+
+impl<F: Future, T: Unpin> Future for HoldTokenAfter<F, T> {
+    type Output = F::Output;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.fut.as_mut().poll(cx)
+    }
+}
 
 static RPC_RUNTIME: OnceLock<std::result::Result<tokio::runtime::Runtime, String>> =
     OnceLock::new();
@@ -74,16 +120,32 @@ where
 }
 
 /// Spawn an async RPC future onto the dedicated `RPC_RUNTIME` and await it without blocking caller threads.
+///
+/// Dropping the returned future aborts the spawned `RPC_RUNTIME` task. Any token installed via
+/// [`scope_rpc_lifetime`] stays alive until the spawned task drops `fut` and its transport buffers.
 pub(crate) async fn spawn_on_rpc<F, T>(fut: F) -> Result<T>
 where
     F: Future<Output = Result<T>> + Send + 'static,
     T: Send + 'static,
 {
     let rt = rpc_runtime()?;
+    let lifetime_token = current_rpc_lifetime_token();
     let (tx, rx) = tokio::sync::oneshot::channel();
-    rt.spawn(async move {
-        let _ = tx.send(fut.await);
+    let handle = rt.spawn(async move {
+        let res = match lifetime_token {
+            Some(token) => {
+                let scoped = RPC_LIFETIME_TOKEN.scope(Arc::clone(&token), fut);
+                HoldTokenAfter {
+                    fut: Box::pin(scoped),
+                    _token: token,
+                }
+                .await
+            }
+            None => fut.await,
+        };
+        let _ = tx.send(res);
     });
+    let _abort_on_drop = AbortOnDrop(handle);
     rx.await
         .map_err(|_| Error::OutcomeUnknown("GJRPC01 runtime task dropped".into()))?
 }
@@ -171,8 +233,13 @@ impl RpcResponseBody {
                 out.extend_from_slice(head);
                 while let Some(chunk_res) = rx.recv().await {
                     let chunk = chunk_res?;
-                    if out.len().saturating_add(chunk.len()) > limit {
+                    let needed = out.len().saturating_add(chunk.len());
+                    if needed > limit {
                         return Err(Error::Corruption("RPC reply exceeds limit".into()));
+                    }
+                    if needed > out.capacity() {
+                        let target = out.capacity().saturating_mul(2).max(needed).min(limit);
+                        out.reserve_exact(target - out.len());
                     }
                     out.extend_from_slice(&chunk);
                 }
@@ -367,5 +434,70 @@ mod tests {
         let nested = block_on_rpc(async { block_on_rpc(async { Ok(7usize) }) })?;
         assert_eq!(nested, 7);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn spawn_on_rpc_aborts_on_drop_and_releases_lifetime_token_after_future_drops() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct OrderGuard {
+            flag: Arc<AtomicBool>,
+            must_see_true: Option<Arc<AtomicBool>>,
+            notify: Arc<tokio::sync::Notify>,
+        }
+        impl Drop for OrderGuard {
+            fn drop(&mut self) {
+                if let Some(ref prev) = self.must_see_true {
+                    assert!(
+                        prev.load(Ordering::Acquire),
+                        "lifetime token dropped before RPC future finished dropping its buffers"
+                    );
+                }
+                self.flag.store(true, Ordering::Release);
+                self.notify.notify_waiters();
+            }
+        }
+
+        let fut_dropped = Arc::new(AtomicBool::new(false));
+        let token_dropped = Arc::new(AtomicBool::new(false));
+        let token_notify = Arc::new(tokio::sync::Notify::new());
+        let started = Arc::new(tokio::sync::Notify::new());
+
+        let token = Arc::new(OrderGuard {
+            flag: Arc::clone(&token_dropped),
+            must_see_true: Some(Arc::clone(&fut_dropped)),
+            notify: Arc::clone(&token_notify),
+        });
+        let fut_guard = OrderGuard {
+            flag: Arc::clone(&fut_dropped),
+            must_see_true: None,
+            notify: Arc::new(tokio::sync::Notify::new()),
+        };
+        let started_tx = Arc::clone(&started);
+
+        let call = tokio::spawn(async move {
+            scope_rpc_lifetime(
+                token,
+                spawn_on_rpc(async move {
+                    let _buf_guard = fut_guard;
+                    started_tx.notify_one();
+                    std::future::pending::<Result<()>>().await
+                }),
+            )
+            .await
+        });
+
+        started.notified().await;
+        call.abort();
+        let _ = call.await;
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !token_dropped.load(Ordering::Acquire) {
+                token_notify.notified().await;
+            }
+        })
+        .await
+        .expect("aborted RPC task must drop future and release lifetime token");
+        assert!(fut_dropped.load(Ordering::Acquire));
     }
 }

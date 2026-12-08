@@ -268,8 +268,8 @@ mod tests {
     use contracts::{
         agent::{PromotePeer, PromoteTermRequest},
         replication::{
-            AuthorityTerm, ErasureScheme, QuorumReplica, ReadFenceReply, ReadFenceRequest,
-            ReconcilePolicy, ReplicaGroupId, ReplicaId, ReplicatedBatch, ReplicatedEntry,
+            AuthorityTerm, QuorumReplica, ReadFenceReply, ReadFenceRequest, ReconcilePolicy,
+            ReplicaGroupId, ReplicaId, ReplicatedBatch, ReplicatedEntry,
         },
     };
     use gateway_kit::ShutdownSignal;
@@ -421,14 +421,13 @@ mod tests {
             32 << 20,
             Limits::default(),
         )?);
-        let f_owner = Arc::new(Owner::open_for_serving(&[f_img], None, Limits::default())?);
+        let f_owner = Arc::new(Owner::open_for_serving(&[f_img], Limits::default())?);
         let f_router = Arc::new(pool::MicroStoreRouter::for_primary_owner(f_owner)?);
         let f_cfg = ReplicationConfig {
             replica_id: follower_id,
             group_id: group,
             role: ReplicationRole::Follower,
             term: 1,
-            shard_directory: dir.path().join("f-shards"),
             catchup_directory: dir.path().join("f-clog"),
             max_catchup_bytes: 64 * 1024,
             rpc_timeout_ms: 2_000,
@@ -437,14 +436,10 @@ mod tests {
                 make_peer_cfg(stale_peer_id, "stale", s_srv.address()),
                 make_peer_cfg(leader_id, "leader", l_srv.address()),
             ],
-            erasure: ErasureScheme::RS_2_1,
             reconcile: ReconcilePolicy::default(),
         };
         let f_local = Arc::new(replication::BlockTransport::new());
-        f_local.register_container(
-            follower_id,
-            f_router.primary_shard().store.block_container(),
-        );
+        f_local.register_container(follower_id, f_router.primary_shard().block_container());
         let f_target = placement::replication::ReplicaTarget {
             replica: follower_id,
             pool: "pool".into(),

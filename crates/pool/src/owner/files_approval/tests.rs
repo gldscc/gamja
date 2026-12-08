@@ -104,8 +104,7 @@ fn approve_mixed(dir: &Path, acknowledged: impl FnOnce(u64) -> Result<()>) -> Re
         )?;
         (inode, ())
     };
-    let bound =
-        Pool::open_shared::<Command, 4>(std::slice::from_ref(&image), None, Limits::default())?;
+    let bound = Pool::open_shared::<Command, 4>(std::slice::from_ref(&image), Limits::default())?;
     let (pool, shared) = (&bound.pool, &bound.shared);
     let (files, block_owner) = (
         pool.filesystem(DATASET, false)?,
@@ -347,7 +346,7 @@ fn one_store_checkpoints_block_files_and_s3_and_replays_pending_decisions_after_
         Pool::open(std::slice::from_ref(&image), Limits::default()),
         Err(Error::Conflict(_))
     ));
-    let bound = Pool::open_shared::<Command, 4>(&[image], None, Limits::default())?;
+    let bound = Pool::open_shared::<Command, 4>(&[image], Limits::default())?;
     let (pool, shared) = (&bound.pool, &bound.shared);
     let files = pool.filesystem(DATASET, false)?;
     let mut block_data = [0; SECTOR_BYTES];

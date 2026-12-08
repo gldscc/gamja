@@ -35,7 +35,7 @@ pub fn grp_id(n: u8) -> ReplicaGroupId {
 }
 
 pub fn open_shared_runtime(image: &Path) -> Result<Arc<Runtime>> {
-    Ok(Owner::open_for_serving(&[image.to_path_buf()], None, Limits::default())?.into_runtime())
+    Ok(Owner::open_for_serving(&[image.to_path_buf()], Limits::default())?.into_runtime())
 }
 
 pub fn make_cluster_slab(root: &Path) -> Result<Arc<replication::slab::SlabFabric>> {
@@ -61,7 +61,6 @@ pub fn open_shared_runtime_with_fabric(
 ) -> Result<Arc<Runtime>> {
     Ok(Owner::open_for_serving_with_fabric(
         &[image.to_path_buf()],
-        None,
         Limits::default(),
         Some(fabric),
     )?

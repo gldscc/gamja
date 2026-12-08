@@ -15,11 +15,12 @@ mod tests;
 pub use catalog::BranchStore;
 pub(crate) use catalog::{
     BranchPinPresenceCache, has_any_branch_pins_cached_tx, has_scoped_branch_snap,
-    pin_cache_for_store, record_main_preimage,
+    pin_cache_for_store, read_main_last_write_gen_snap, record_main_preimage,
+    record_main_preimage_op,
 };
 #[cfg(test)]
 pub(crate) use catalog::{STATE_ABSENT, STATE_PRESENT, STATE_UNKNOWN};
-pub(crate) use commit::{lock_catalog, lock_overlay};
+pub(crate) use commit::{OwnedKvOp, lock_catalog, lock_overlay};
 pub(crate) use gc_roots::visit_pinned_base_stages;
 pub use gc_roots::{
     active_pin_count, max_active_pin_generation, overlay_entry_count,

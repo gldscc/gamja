@@ -316,7 +316,7 @@ fn online_gc_preserves_mixed_live_block_files_and_object_lanes_across_reopen() -
         (inode, access)
     };
 
-    let bound = Pool::open_shared::<Command, 4>(&paths, None, limits.clone())?;
+    let bound = Pool::open_shared::<Command, 4>(&paths, limits.clone())?;
     let (pool, shared) = (&bound.pool, &bound.shared);
     let executor = &shared.executor;
     let files = pool.filesystem(dataset, false)?;
@@ -478,7 +478,7 @@ fn online_gc_preserves_mixed_live_block_files_and_object_lanes_across_reopen() -
     assert!(run_online_gc(&bound.pool)?.ran);
     drop(bound);
 
-    let bound = Pool::open_shared::<Command, 4>(&paths, None, limits)?;
+    let bound = Pool::open_shared::<Command, 4>(&paths, limits)?;
     let owner = crate::block::NativeBlockShard::new_for_test(bound.pool.raw_store(), access.shard);
     let (mut sec, mut fdata, mut odata) = (
         [0; contracts::block::SECTOR_BYTES],

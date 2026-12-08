@@ -346,7 +346,7 @@ pub(crate) fn record_main_preimage(
     tx.put(&hist_key, &encoded)
 }
 
-pub(in crate::branch) fn record_main_preimage_op(
+pub(crate) fn record_main_preimage_op(
     snap: &Snapshot,
     user_key: &[u8],
     write_gen: u64,

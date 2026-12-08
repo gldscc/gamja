@@ -43,7 +43,7 @@ fn decode_quota_dataset_bytes_key(key: &[u8]) -> Option<DatasetId> {
 }
 
 fn persist_dataset_bytes_on_shard(shard: &MicroStoreShard, dataset: DatasetId, bytes: u64) {
-    if shard.is_fenced() || shard.store.is_draining() || shard.runtime().is_follower() {
+    if shard.is_fenced() || shard.is_draining() || shard.runtime().is_follower() {
         return;
     }
     let key = quota_dataset_bytes_key(dataset);
@@ -52,7 +52,7 @@ fn persist_dataset_bytes_on_shard(shard: &MicroStoreShard, dataset: DatasetId, b
 }
 
 fn delete_dataset_bytes_on_shard(shard: &MicroStoreShard, dataset: DatasetId) {
-    if shard.is_fenced() || shard.store.is_draining() || shard.runtime().is_follower() {
+    if shard.is_fenced() || shard.is_draining() || shard.runtime().is_follower() {
         return;
     }
     let key = quota_dataset_bytes_key(dataset);
@@ -90,7 +90,7 @@ pub(super) fn seed_durable_dataset_bytes(
 ) -> BTreeMap<DatasetId, Arc<AtomicU64>> {
     let mut seeded = BTreeMap::new();
     for shard in router.healthy_shards() {
-        let Ok(snap) = shard.store.snapshot() else {
+        let Ok(snap) = shard.snapshot() else {
             continue;
         };
         if !snap.may_contain_prefix(QUOTA_DATASET_BYTES_PREFIX) {

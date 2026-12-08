@@ -13,7 +13,7 @@ use contracts::{
 };
 use gateway_kit::ShutdownSignal;
 use model::{Error, ObjectInfo, ObjectVersion, Result};
-use pool::{IlmEvaluator, IlmObject, IlmRule, IlmStorageClass, quota_ilm::is_internal_system_key};
+use pool::{IlmObject, IlmRule, IlmStorageClass, quota_ilm::is_internal_system_key};
 use std::collections::{BTreeMap, BTreeSet};
 
 impl AgentIlmRuntime {
@@ -34,10 +34,10 @@ impl AgentIlmRuntime {
         let mut active_worm_locks = Vec::new();
         let mut seen_locks = BTreeSet::new();
         for shard in self.router.healthy_shards() {
-            if shard.store.is_fenced() || shard.store.is_draining() {
+            if shard.is_fenced() || shard.is_draining() {
                 continue;
             }
-            for lock in load_active_worm_locks(&shard.store, now_ms)? {
+            for lock in load_active_worm_locks(&shard, now_ms)? {
                 if seen_locks.insert(lock.lock_id.clone()) {
                     active_worm_locks.push(lock);
                 }
@@ -159,13 +159,12 @@ impl AgentIlmRuntime {
 
         let target_shard = self.router.shard_for_dataset_healthy(target.dataset_id)?;
         if target_shard.runtime().is_follower()
-            || target_shard.store.is_fenced()
-            || target_shard.store.is_draining()
+            || target_shard.is_fenced()
+            || target_shard.is_draining()
         {
             return Ok(false);
         }
-        let plan =
-            IlmEvaluator::evaluate_for_store(&target_shard.store, pool_rules, &candidates, now_ms)?;
+        let plan = target_shard.evaluate_ilm(pool_rules, &candidates, now_ms)?;
         report.skipped_internal += plan.skipped_internal;
 
         self.execute_expirations(policy, target, &plan.to_expire, &versions, report);
@@ -228,7 +227,6 @@ mod tests {
         )?);
         let owner = Arc::new(pool::approval::Owner::open_for_serving(
             &[image],
-            None,
             volume::Limits::default(),
         )?);
         struct NoUploads;

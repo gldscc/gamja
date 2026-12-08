@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 
 use crate::{Error, Result, hex};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, io};
 
 const UPPER_HEX: &[u8; 16] = b"0123456789ABCDEF";
 
@@ -16,25 +16,48 @@ enum XmlEscapeMode {
     C14nAttr,
 }
 
-fn push_xml_with(value: &str, out: &mut String, mode: XmlEscapeMode) {
-    for ch in value.chars() {
+fn write_xml_with<E>(
+    value: &str,
+    mode: XmlEscapeMode,
+    mut write: impl FnMut(&str) -> std::result::Result<(), E>,
+) -> std::result::Result<(), E> {
+    let mut start = 0;
+    for (index, ch) in value.bytes().enumerate() {
         let escaped = match (mode, ch) {
-            (_, '&') => Some("&amp;"),
-            (_, '<') => Some("&lt;"),
-            (XmlEscapeMode::General | XmlEscapeMode::C14nText, '>') => Some("&gt;"),
-            (XmlEscapeMode::General | XmlEscapeMode::C14nAttr, '"') => Some("&quot;"),
-            (XmlEscapeMode::General, '\'') => Some("&apos;"),
-            (XmlEscapeMode::C14nAttr, '\t') => Some("&#x9;"),
-            (XmlEscapeMode::C14nAttr, '\n') => Some("&#xA;"),
-            (XmlEscapeMode::C14nText | XmlEscapeMode::C14nAttr, '\r') => Some("&#xD;"),
+            (_, b'&') => Some("&amp;"),
+            (_, b'<') => Some("&lt;"),
+            (XmlEscapeMode::General | XmlEscapeMode::C14nText, b'>') => Some("&gt;"),
+            (XmlEscapeMode::General | XmlEscapeMode::C14nAttr, b'"') => Some("&quot;"),
+            (XmlEscapeMode::General, b'\'') => Some("&apos;"),
+            (XmlEscapeMode::C14nAttr, b'\t') => Some("&#x9;"),
+            (XmlEscapeMode::C14nAttr, b'\n') => Some("&#xA;"),
+            (XmlEscapeMode::C14nText | XmlEscapeMode::C14nAttr, b'\r') => Some("&#xD;"),
             _ => None,
         };
+        // Each escaped byte is ASCII, so these slice bounds are UTF-8 character boundaries.
         if let Some(replacement) = escaped {
-            out.push_str(replacement);
-        } else {
-            out.push(ch);
+            if start < index {
+                write(&value[start..index])?;
+            }
+            write(replacement)?;
+            start = index + 1;
         }
     }
+    write(&value[start..])
+}
+
+fn push_xml_with(value: &str, out: &mut String, mode: XmlEscapeMode) {
+    let Ok(()) = write_xml_with(value, mode, |part| {
+        out.push_str(part);
+        Ok::<(), std::convert::Infallible>(())
+    });
+}
+
+/// Write general XML text/attribute content with five-character escaping.
+pub fn write_xml_escaped(out: &mut impl io::Write, value: &str) -> io::Result<()> {
+    write_xml_with(value, XmlEscapeMode::General, |part| {
+        out.write_all(part.as_bytes())
+    })
 }
 
 /// Escape general XML text/attribute content (`&`, `<`, `>`, `"`, `'`).

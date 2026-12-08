@@ -130,7 +130,7 @@ fn bench_pool_objects(args: &Args, dir: &std::path::Path) -> Result<Vec<BenchMet
         args.settings.capacity_bytes,
         limits.clone(),
     )?);
-    let runtime = pool::approval::Owner::open_for_serving(&[img], None, limits)?.into_runtime();
+    let runtime = pool::approval::Owner::open_for_serving(&[img], limits)?.into_runtime();
     let workers = ApprovalWorkers::start(&runtime, 2);
     let objects = runtime.user_objects();
 
