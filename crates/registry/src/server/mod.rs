@@ -36,6 +36,8 @@ pub(crate) struct State {
     /// Bounded local spool-quota lease pre-reserved from `"control"` to avoid per-PATCH CAS contention.
     leased_spool_bytes: AtomicU64,
     spool_lease_lock: RwLock<()>,
+    #[cfg(test)]
+    mid_flush_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     closed: AtomicBool,
     uploads: [CachePadded<Mutex<()>>; 64],
     repositories: [CachePadded<Mutex<()>>; 64],
@@ -141,6 +143,11 @@ impl State {
         Ok(())
     }
 
+    #[cfg(test)]
+    fn set_mid_flush_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.mid_flush_hook.lock() = hook;
+    }
+
     pub(crate) fn flush_spool_lease(&self) -> Result<()> {
         self.flush_spool_lease_to(0)
     }
@@ -157,6 +164,10 @@ impl State {
             });
         if returned == 0 {
             return Ok(());
+        }
+        #[cfg(test)]
+        if let Some(hook) = self.mid_flush_hook.lock().clone() {
+            hook();
         }
         let _counter = self.lock_counter();
         match storage::release_spool_bytes(&self.tables, returned) {
@@ -256,6 +267,8 @@ pub(crate) fn init_state(
         inflight_bytes: AtomicU64::new(0),
         leased_spool_bytes: AtomicU64::new(0),
         spool_lease_lock: RwLock::new(()),
+        #[cfg(test)]
+        mid_flush_hook: Mutex::new(None),
         closed: AtomicBool::new(false),
         uploads: std::array::from_fn(|_| CachePadded::new(Mutex::new(()))),
         repositories: std::array::from_fn(|_| CachePadded::new(Mutex::new(()))),
@@ -439,6 +452,8 @@ mod tests {
             inflight_bytes: AtomicU64::new(0),
             leased_spool_bytes: AtomicU64::new(0),
             spool_lease_lock: RwLock::new(()),
+            #[cfg(test)]
+            mid_flush_hook: Mutex::new(None),
             closed: AtomicBool::new(false),
             uploads: std::array::from_fn(|_| CachePadded::new(Mutex::new(()))),
             repositories: std::array::from_fn(|_| CachePadded::new(Mutex::new(()))),
@@ -480,31 +495,80 @@ mod tests {
         let _c = state.lock_counter();
     }
 
+    fn assert_reader_blocks_until_flush_completes<F>(state: Arc<State>, read_counters: F)
+    where
+        F: FnOnce() -> (u64, u64) + Send + 'static,
+    {
+        state.reserve_spool_quota(128 * 1024).unwrap();
+        assert_eq!(state.durable_spool_counters().unwrap(), (0, 128 * 1024));
+        state.release_spool_quota(128 * 1024).unwrap();
+        assert_eq!(state.durable_spool_counters().unwrap(), (0, 0));
+        assert!(state.leased_spool_bytes() > 0);
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        state.set_mid_flush_hook(Some(Arc::new(move || {
+            entered_tx.send(()).unwrap();
+            release_rx.lock().recv().unwrap();
+        })));
+
+        let flusher_state = state.clone();
+        let flusher = std::thread::spawn(move || flusher_state.flush_spool_lease().unwrap());
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("flush should pause right between lease decrement and control counter release");
+        assert_eq!(
+            state.leased_spool_bytes(),
+            0,
+            "lease should already be decremented while flush is paused"
+        );
+
+        let (reader_started_tx, reader_started_rx) = std::sync::mpsc::channel();
+        let (reader_done_tx, reader_done_rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            reader_started_tx.send(()).unwrap();
+            let snapshot = read_counters();
+            reader_done_tx.send(snapshot).unwrap();
+        });
+
+        reader_started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("reader thread should start");
+        assert!(
+            matches!(
+                reader_done_rx.recv_timeout(Duration::from_millis(50)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ),
+            "concurrent counter reader must block until in-flight flush completes"
+        );
+
+        release_tx.send(()).unwrap();
+        let snapshot = reader_done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("reader should unblock after flush finishes");
+        assert_eq!(snapshot, (0, 0));
+
+        flusher.join().unwrap();
+        reader.join().unwrap();
+        state.set_mid_flush_hook(None);
+        assert_eq!(state.durable_spool_counters().unwrap(), (0, 0));
+    }
+
     #[test]
     fn durable_spool_counters_never_observes_mid_flush_split_update() {
         let state = Arc::new(test_state());
-        let done = Arc::new(AtomicBool::new(false));
         let reader_state = state.clone();
-        let reader_done = done.clone();
-        let reader = std::thread::spawn(move || {
-            while !reader_done.load(Ordering::Acquire) {
-                let (uploads, durable_bytes) = reader_state.durable_spool_counters().unwrap();
-                assert_eq!(uploads, 0);
-                assert!(
-                    durable_bytes == 0 || durable_bytes == 128 * 1024,
-                    "unexpected durable_bytes during concurrent flush: {durable_bytes}"
-                );
-            }
+        assert_reader_blocks_until_flush_completes(state.clone(), move || {
+            reader_state.durable_spool_counters().unwrap()
         });
-        for _ in 0..64 {
-            state.reserve_spool_quota(128 * 1024).unwrap();
-            assert_eq!(state.durable_spool_counters().unwrap(), (0, 128 * 1024));
-            state.release_spool_quota(128 * 1024).unwrap();
-            assert_eq!(state.durable_spool_counters().unwrap(), (0, 0));
-            state.flush_spool_lease().unwrap();
-            assert_eq!(state.durable_spool_counters().unwrap(), (0, 0));
-        }
-        done.store(true, Ordering::Release);
-        reader.join().unwrap();
+
+        let gw = Gateway {
+            state: state.clone(),
+        };
+        assert_reader_blocks_until_flush_completes(state, move || {
+            Gateway::durable_spool_counters_across(&[&gw]).unwrap()
+        });
     }
 }
