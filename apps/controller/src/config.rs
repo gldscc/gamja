@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 use transport::bootstrap::write_pki_files_atomic;
 
@@ -265,7 +265,8 @@ pub fn validate_ensemble(configs: &[ControllerConfig]) -> Result<()> {
     let mut seen_nodes: BTreeSet<&str> = BTreeSet::new();
     let mut seen_addrs: BTreeSet<&str> = BTreeSet::new();
     let mut seen_binds: BTreeSet<SocketAddr> = BTreeSet::new();
-    let mut seen_state_dirs: BTreeSet<&Path> = BTreeSet::new();
+    let mut seen_state_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut seen_pki_dirs: BTreeSet<PathBuf> = BTreeSet::new();
 
     for cfg in configs {
         cfg.validate()?;
@@ -299,9 +300,26 @@ pub fn validate_ensemble(configs: &[ControllerConfig]) -> Result<()> {
                 "duplicate bind address in controller ensemble".into(),
             ));
         }
-        if !seen_state_dirs.insert(cfg.state_dir.as_path()) {
+        let eff_state_dir = resolve_effective_path(&cfg.state_dir)?;
+        if seen_pki_dirs.contains(&eff_state_dir) {
+            return Err(Error::InvalidArgument(
+                "controller state_dir overlaps with another controller pki directory".into(),
+            ));
+        }
+        if !seen_state_dirs.insert(eff_state_dir) {
             return Err(Error::InvalidArgument(
                 "duplicate state_dir in controller ensemble".into(),
+            ));
+        }
+        let eff_pki_dir = resolve_effective_path(&cfg.pki_dir())?;
+        if seen_state_dirs.contains(&eff_pki_dir) {
+            return Err(Error::InvalidArgument(
+                "controller pki directory overlaps with a controller state_dir".into(),
+            ));
+        }
+        if !seen_pki_dirs.insert(eff_pki_dir) {
+            return Err(Error::InvalidArgument(
+                "duplicate effective pki directory in controller ensemble".into(),
             ));
         }
     }
@@ -468,6 +486,66 @@ fn write_secret_file(path: &Path, bytes: &[u8]) -> Result<()> {
         model::fs::ensure_dir(parent, "secret parent path is not a directory")?;
     }
     model::fs::atomic_write(path, bytes, Some(0o600))
+}
+
+/// Resolve a path to its effective filesystem identity by canonicalizing existing prefixes,
+/// following both existing and dangling symlinks, and lexically normalizing `.` / `..`.
+fn resolve_effective_path(path: &Path) -> Result<PathBuf> {
+    const MAX_SYMLINK_DEPTH: usize = 40;
+    let base = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| Error::invalid_input("failed to resolve current directory", e))?
+            .join(path)
+    };
+    resolve_effective_path_depth(&base, 0, MAX_SYMLINK_DEPTH)
+}
+
+fn resolve_effective_path_depth(path: &Path, depth: usize, max_depth: usize) -> Result<PathBuf> {
+    if depth > max_depth {
+        return Err(Error::InvalidArgument(
+            "too many levels of symbolic links in controller state_dir".into(),
+        ));
+    }
+    let mut resolved = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(prefix) => resolved.push(prefix.as_os_str()),
+            Component::RootDir => resolved.push(Component::RootDir.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::Normal(seg) => {
+                resolved.push(seg);
+                match std::fs::canonicalize(&resolved) {
+                    Ok(canon) => resolved = canon,
+                    Err(_) => {
+                        if let Ok(meta) = std::fs::symlink_metadata(&resolved)
+                            && meta.file_type().is_symlink()
+                        {
+                            let target = std::fs::read_link(&resolved).map_err(|e| {
+                                Error::invalid_input(
+                                    "failed to read symlink in controller state_dir",
+                                    e,
+                                )
+                            })?;
+                            let next = if target.is_absolute() {
+                                target
+                            } else {
+                                resolved
+                                    .parent()
+                                    .map_or_else(|| target.clone(), |p| p.join(&target))
+                            };
+                            resolved = resolve_effective_path_depth(&next, depth + 1, max_depth)?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(resolved)
 }
 
 #[cfg(test)]
@@ -762,5 +840,120 @@ mod tests {
             Err(Error::InvalidArgument(_))
         ));
         assert_no_pki_written(&cfgs);
+    }
+
+    #[test]
+    fn lexically_aliased_state_dirs_and_overlapping_pki_dirs_preserve_existing_pki() {
+        // Lexical alias: `<root>/./dummy/../ctrl-1` vs `<root>/ctrl-1`
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfgs = make_three_node_ensemble(dir.path(), "c-lexical-alias");
+        let sentinel_dir = cfgs[0].pki_dir();
+        model::fs::ensure_dir(&sentinel_dir, "test pki dir").unwrap();
+        let sentinel_ca = sentinel_dir.join("ca.crt");
+        model::fs::atomic_write(&sentinel_ca, b"PRE-EXISTING-CA", None).unwrap();
+
+        cfgs[1].state_dir = dir.path().join(".").join("dummy").join("..").join("ctrl-1");
+        assert!(matches!(
+            validate_ensemble(&cfgs),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            init_cluster(&cfgs),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert_eq!(
+            model::fs::read_text(&sentinel_ca, 1024).unwrap(),
+            "PRE-EXISTING-CA"
+        );
+        assert!(!sentinel_dir.join("tls.crt").exists());
+        assert!(!cfgs[2].pki_dir().exists());
+
+        // Overlap: ctrl-2 state_dir equals ctrl-1 pki_dir
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfgs = make_three_node_ensemble(dir.path(), "c-state-pki-overlap");
+        cfgs[1].state_dir = cfgs[0].pki_dir();
+        assert!(matches!(
+            validate_ensemble(&cfgs),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            init_cluster(&cfgs),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert_no_pki_written(&cfgs);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_aliased_state_dirs_and_pki_subdirs_rejected_and_preserve_existing_pki() {
+        use std::os::unix::fs::symlink;
+
+        // 1. Symlink-aliased state_dir pointing to existing ctrl-1 with pre-existing PKI.
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfgs = make_three_node_ensemble(dir.path(), "c-symlink-state");
+        let existing_pki = cfgs[0].pki_dir();
+        model::fs::ensure_dir(&existing_pki, "existing pki").unwrap();
+        let existing_ca = existing_pki.join("ca.crt");
+        model::fs::atomic_write(&existing_ca, b"SENTINEL-CA-1", None).unwrap();
+
+        let alias_state = dir.path().join("ctrl-2-link");
+        symlink(&cfgs[0].state_dir, &alias_state).unwrap();
+        cfgs[1].state_dir = alias_state;
+
+        assert!(matches!(
+            validate_ensemble(&cfgs),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            init_cluster(&cfgs),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert_eq!(
+            model::fs::read_text(&existing_ca, 1024).unwrap(),
+            "SENTINEL-CA-1"
+        );
+        assert!(!existing_pki.join("tls.crt").exists());
+        assert!(!cfgs[2].pki_dir().exists());
+
+        // 2. Dangling symlink-aliased state_dir pointing to not-yet-created ctrl-1.
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfgs = make_three_node_ensemble(dir.path(), "c-dangling-state");
+        let dangling_alias = dir.path().join("ctrl-2-dangling");
+        symlink(&cfgs[0].state_dir, &dangling_alias).unwrap();
+        cfgs[1].state_dir = dangling_alias;
+
+        assert!(matches!(
+            validate_ensemble(&cfgs),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            init_cluster(&cfgs),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert_no_pki_written(&cfgs);
+
+        // 3. Distinct state_dirs whose pki/ subdirectories resolve to the same directory.
+        let dir = tempfile::tempdir().unwrap();
+        let cfgs = make_three_node_ensemble(dir.path(), "c-symlink-pki");
+        model::fs::ensure_dir(&cfgs[0].pki_dir(), "ctrl-1 pki").unwrap();
+        model::fs::ensure_dir(&cfgs[1].state_dir, "ctrl-2 state").unwrap();
+        let shared_ca = cfgs[0].pki_dir().join("ca.crt");
+        model::fs::atomic_write(&shared_ca, b"SENTINEL-SHARED-PKI", None).unwrap();
+        symlink(cfgs[0].pki_dir(), cfgs[1].pki_dir()).unwrap();
+
+        assert!(matches!(
+            validate_ensemble(&cfgs),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            init_cluster(&cfgs),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert_eq!(
+            model::fs::read_text(&shared_ca, 1024).unwrap(),
+            "SENTINEL-SHARED-PKI"
+        );
+        assert!(!cfgs[0].pki_dir().join("tls.crt").exists());
+        assert!(!cfgs[2].pki_dir().exists());
     }
 }
