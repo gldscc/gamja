@@ -303,6 +303,19 @@ impl ReplState {
         })
     }
 
+    /// Return `true` if any pending shard deletion remains persisted for `slab_id`.
+    pub fn has_pending_shard_deletes_for_slab(&self, slab_id: SlabId) -> Result<bool> {
+        let mut prefix = [0u8; PENDING_SHARD_DELETE_PREFIX.len() + 8];
+        let p = PENDING_SHARD_DELETE_PREFIX.len();
+        prefix[..p].copy_from_slice(PENDING_SHARD_DELETE_PREFIX);
+        prefix[p..].copy_from_slice(&slab_id.0.to_be_bytes());
+        let snap = self.store.snapshot()?;
+        let mut export = snap.export(Some(&prefix))?;
+        Ok(export
+            .next_row()?
+            .is_some_and(|row| row.key().starts_with(&prefix)))
+    }
+
     /// Count all persisted pending shard deletions in bounded streaming memory.
     pub fn count_pending_shard_deletes(&self) -> Result<u64> {
         let snap = self.store.snapshot()?;

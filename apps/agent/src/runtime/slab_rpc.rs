@@ -1,4 +1,4 @@
-//! Server-side `/v1/slab/*` handler backed by [`LocalTransport`].
+//! Server-side `/v1/slab/*` handler backed by embedded [`replication::slab::BlockTransport`].
 
 use contracts::{replication::ReplicaId, slab::SlabId};
 use model::Result;

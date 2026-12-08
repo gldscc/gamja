@@ -6,14 +6,22 @@ use contracts::{
     security_shield::WormLockTarget,
 };
 use model::{DatasetId, Error, ObjectCondition, Result};
+use pki::{
+    CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, PeerRole, generate_keypair_and_pop, now_secs,
+};
 use pool::{
     backup::{is_branch_worm_locked, max_worm_pin_generation, visit_worm_live_receipts},
     branch::BranchStore,
 };
-use std::{io::Cursor, sync::Arc, time::Duration};
+use std::{
+    io::Cursor,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
 use transport::{
     DirectPeerPool, MultiplexServices, RestoreWormRequest, SealWormRequest, ServerConfig,
-    ShieldRpcExtension, ShieldRpcReq, start_multiplex,
+    ShieldRpcExtension, ShieldRpcReq, start_multiplex_tls,
 };
 
 #[test]
@@ -95,12 +103,30 @@ fn shield_state_worm_e2e_pins_gc_and_branch_blocks_early_delete_and_restores_byt
 
     let pre_gen = owner.raw_store().snapshot()?.generation();
     let handler = Arc::new(AgentShieldRpc::new(shield));
-    let token = "worm-test-token-0123456789abcdef0123456789abcdef";
-    let srv = start_multiplex(
-        ServerConfig::loopback(0, token),
+    let now = now_secs();
+    let (_, ca) = CaAuthority::generate("worm-test-ca", now)?;
+    let ca_pem = ca.cert_pem().as_bytes().to_vec();
+    let kp = generate_keypair_and_pop(|pk| pk.to_vec())?;
+    let leaf = ca.sign_leaf(&LeafCertSpec {
+        serial: 2,
+        role: PeerRole::Controller,
+        node_id: "worm-test-ctrl",
+        dns_names: &["localhost".into()],
+        ip_addrs: &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
+        pubkey_sec1: &kp.pubkey_sec1,
+        ttl_secs: LEAF_CERT_TTL_SECS,
+        now_unix_secs: now,
+    })?;
+    let cert_pem = leaf.cert_pem.into_bytes();
+    let key_pem = kp.key_pem.as_bytes().to_vec();
+    let srv = start_multiplex_tls(
+        ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
         MultiplexServices::default().with_extension(&ShieldRpcExtension::new(handler))?,
+        &cert_pem,
+        &key_pem,
+        &ca_pem,
     )?;
-    let pool_client = DirectPeerPool::new_plaintext_with_token(token);
+    let pool_client = DirectPeerPool::new_mtls(&ca_pem, &cert_pem, &key_pem)?;
     let client = pool_client.shield_client(srv.address(), Duration::from_secs(5))?;
 
     // 1. Seal active WORM snapshot via /v1/shield/* over RPC.

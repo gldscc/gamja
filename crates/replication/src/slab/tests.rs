@@ -9,13 +9,12 @@ use model::{
     binary::{assert_codec_contract, assert_rejects_legacy_json},
 };
 use placement::replication::ReplicaTarget;
-use std::{
-    fs::OpenOptions,
-    io::{Cursor, Read, Seek, SeekFrom, Write},
-    sync::Arc,
-};
+use std::{io::Cursor, path::Path, sync::Arc};
 use tempfile::TempDir;
-use volume::Limits;
+use volume::{
+    Limits,
+    block_container::{MIN_CONTAINER_CAPACITY, RingWal},
+};
 
 fn make_target(idx: u8, primary_affinity: u8, unhealthy: bool) -> ReplicaTarget {
     let mut id = [0u8; 16];
@@ -65,15 +64,37 @@ fn structured_payload(len: usize, tag: &[u8]) -> Vec<u8> {
     out
 }
 
+fn open_block_transport_for_targets(
+    dir: &Path,
+    targets: &[ReplicaTarget],
+) -> Result<(Arc<BlockTransport>, Arc<RingWal>)> {
+    let transport = Arc::new(BlockTransport::new());
+    let mut ring = None;
+    for (idx, t) in targets.iter().enumerate() {
+        let r = transport.open_or_format_disk(
+            t.replica,
+            dir.join(format!("disk-{:02}.img", idx + 1)),
+            MIN_CONTAINER_CAPACITY,
+            format!("disk-{:02}", idx + 1),
+        )?;
+        if idx == 0 {
+            ring = Some(r);
+        }
+    }
+    let ring = ring.ok_or_else(|| Error::InvalidArgument("at least one target required".into()))?;
+    Ok((transport, ring))
+}
+
 fn open_test_fabric(
     dir: &TempDir,
     targets: Vec<ReplicaTarget>,
     cache_bytes: usize,
     with_volume: bool,
-) -> Result<(SlabFabric, Arc<LocalTransport>)> {
-    let transport = Arc::new(LocalTransport::open(dir.path().join("slabs"))?);
+) -> Result<(SlabFabric, Arc<BlockTransport>)> {
+    let (transport, ring) = open_block_transport_for_targets(dir.path(), &targets)?;
     let mut cfg = SlabConfig::new(targets);
     cfg.cache_budget_bytes = cache_bytes;
+    cfg.meta_ring = Some(ring);
     if with_volume {
         let store = crate::test_support::create_store(
             dir.path(),
@@ -295,24 +316,16 @@ fn adaptive_topology_primary_affinity_degraded_write_and_ec_repair() -> Result<(
 
     // Corrupt systematic Shard 0 on disk at the start of the stripe payload (silent bit-rot!)
     // -> hedged RS(2,1) repair must recover!
-    let shard0_path = transport.shard_path(ReplicaId(loc.shards[0].replica), ptrs[0].slab_id, 0);
-    {
-        let mut f = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&shard0_path)?;
-        let len = f.metadata()?.len();
-        let stripe_start = len.saturating_sub(4096);
-        f.seek(SeekFrom::Start(stripe_start))?;
-        let mut buf = [0u8; 64];
-        f.read_exact(&mut buf)?;
-        for b in &mut buf {
-            *b ^= 0xFF;
-        }
-        f.seek(SeekFrom::Start(stripe_start))?;
-        f.write_all(&buf)?;
-        f.flush()?;
+    let rec = fabric
+        .directory()
+        .lookup_stripe(ptrs[0].slab_id, ptrs[0].byte_offset)?;
+    let shard0_rep = ReplicaId(loc.shards[0].replica);
+    let stripe_start = rec.shard_disk_offsets[0].unwrap();
+    let mut buf = transport.read_range(shard0_rep, ptrs[0].slab_id, 0, stripe_start, 64)?;
+    for b in &mut buf {
+        *b ^= 0xFF;
     }
+    transport.repair_range(shard0_rep, ptrs[0].slab_id, 0, stripe_start, &buf)?;
 
     let recovered = fabric.get_batch(&ptrs)?;
     let mut joined = Vec::new();
@@ -376,7 +389,7 @@ fn lrc_12_2_2_and_rs_4_2_repair_with_straggler_quorum() -> Result<()> {
     // Straggler write quorum q = k + f (RS(4,2) with f=1 => q=5):
     // Inject a write failure on 1 non-primary shard; write MUST still succeed at 5/6 acks!
     struct OneFailingShardTransport {
-        inner: Arc<LocalTransport>,
+        inner: Arc<BlockTransport>,
         fail_replica: ReplicaId,
     }
     impl ShardTransport for OneFailingShardTransport {
@@ -430,7 +443,7 @@ fn lrc_12_2_2_and_rs_4_2_repair_with_straggler_quorum() -> Result<()> {
 
     let dir_strag = TempDir::new()?;
     let targets_s: Vec<ReplicaTarget> = (1..=6).map(|i| make_target(i, 100 - i, false)).collect();
-    let local_s = Arc::new(LocalTransport::open(dir_strag.path().join("slabs"))?);
+    let (local_s, _) = open_block_transport_for_targets(dir_strag.path(), &targets_s)?;
     let fail_target = targets_s[3].replica;
     let strag_transport = Arc::new(OneFailingShardTransport {
         inner: Arc::clone(&local_s),
@@ -488,11 +501,14 @@ fn s3_fifo_bounded_memory_scan_resistance_and_compaction() -> Result<()> {
     assert_eq!(report.relocated_extents, 1);
     assert!(report.reclaimed_bytes > 0);
 
-    // Old slab file was deleted, while surviving chunk 3 was relocated and remains readable from disk!
+    // Old slab segment was deleted, while surviving chunk 3 was relocated and remains readable from disk!
     assert!(
         !transport
-            .shard_path(make_target(1, 100, false).replica, old_slab, 0)
-            .exists()
+            .list_local_shards()?
+            .iter()
+            .any(|s| s.replica == make_target(1, 100, false).replica
+                && s.slab_id == old_slab
+                && s.shard_index == 0)
     );
     fabric.read_cache().clear();
     assert_eq!(fabric.get(&ptrs[3])?.as_ref(), chunks[3].as_slice());
@@ -518,11 +534,12 @@ fn blake3_verification_rejects_corrupt_extent_content_id() -> Result<()> {
 fn max_slab_bytes_capacity_limit_fails_closed_and_reclaims_after_compaction() -> Result<()> {
     let dir = TempDir::new()?;
     let targets = vec![make_target(1, 100, false)];
-    let transport = Arc::new(LocalTransport::open(dir.path().join("slabs"))?);
+    let (transport, ring) = open_block_transport_for_targets(dir.path(), &targets)?;
     let mut cfg = SlabConfig::new(targets);
     cfg.fault_tolerance = 0;
     cfg.cache_budget_bytes = 0;
     cfg.max_slab_bytes = Some(128 * 1024);
+    cfg.meta_ring = Some(ring);
     let fabric = SlabFabric::new(cfg, transport)?;
 
     let incompressible = |len: usize, seed: u64| {
@@ -689,7 +706,7 @@ fn replica_slab_id_namespacing_is_disjoint_across_nodes() -> Result<()> {
 fn unhealthy_peer_bypass_skips_dead_systematic_shard_without_stall() -> Result<()> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     struct CountingBadTransport {
-        inner: Arc<LocalTransport>,
+        inner: Arc<BlockTransport>,
         blocked_replica: ReplicaId,
         blocked_reads: Arc<AtomicUsize>,
     }
@@ -761,13 +778,14 @@ fn unhealthy_peer_bypass_skips_dead_systematic_shard_without_stall() -> Result<(
     let t2 = make_target(2, 50, false);
     let t3 = make_target(3, 50, false);
     let blocked_reads = Arc::new(AtomicUsize::new(0));
-    let local = Arc::new(LocalTransport::open(dir.path().join("slabs"))?);
+    let all_targets = vec![t1.clone(), t2.clone(), t3.clone()];
+    let (local, _) = open_block_transport_for_targets(dir.path(), &all_targets)?;
     let transport = Arc::new(CountingBadTransport {
         inner: local,
         blocked_replica: t1.replica,
         blocked_reads: Arc::clone(&blocked_reads),
     });
-    let mut cfg = SlabConfig::new(vec![t1, t2, t3]);
+    let mut cfg = SlabConfig::new(all_targets);
     cfg.cache_budget_bytes = 0;
     let fabric = SlabFabric::new(cfg, transport)?;
     let data = structured_payload(64 * 1024, b"sf30-bypass");
@@ -783,26 +801,26 @@ fn unhealthy_peer_bypass_skips_dead_systematic_shard_without_stall() -> Result<(
 fn meta_log_wal_replay_and_checkpoint_recover_directory_and_cas() -> Result<()> {
     let dir = TempDir::new()?;
     let targets = vec![make_target(1, 100, false)];
-    let transport = Arc::new(LocalTransport::open(dir.path().join("slabs"))?);
-    let meta_root = dir.path().join("meta");
 
     let payload = structured_payload(16 * 1024, b"wal-replay");
     let ptr = {
+        let (transport, ring) = open_block_transport_for_targets(dir.path(), &targets)?;
         let mut cfg = SlabConfig::new(targets.clone());
         cfg.fault_tolerance = 0;
         cfg.cache_budget_bytes = 0;
-        cfg.meta_root = Some(meta_root.clone());
+        cfg.meta_ring = Some(ring);
         let fabric = SlabFabric::new(cfg, Arc::clone(&transport) as Arc<dyn ShardTransport>)?;
         let ptr = fabric.put(&payload)?;
         let _pin = fabric.pin(&ptr)?;
         ptr
     };
 
+    let (transport2, ring2) = open_block_transport_for_targets(dir.path(), &targets)?;
     let mut cfg2 = SlabConfig::new(targets);
     cfg2.fault_tolerance = 0;
     cfg2.cache_budget_bytes = 0;
-    cfg2.meta_root = Some(meta_root);
-    let reopened = SlabFabric::new(cfg2, transport)?;
+    cfg2.meta_ring = Some(ring2);
+    let reopened = SlabFabric::new(cfg2, transport2)?;
     assert_eq!(reopened.get(&ptr)?.as_ref(), payload.as_slice());
     assert_eq!(reopened.cas_index().slab_live_extents(ptr.slab_id), Some(2));
     Ok(())
@@ -920,7 +938,7 @@ fn sf27_cold_survivor_discovers_slab_directory_and_recovers_from_rs21_node_loss(
         make_target(2, 50, false),
         make_target(3, 50, false),
     ];
-    let local = Arc::new(LocalTransport::open(dir.path().join("slabs"))?);
+    let (local, _) = open_block_transport_for_targets(dir.path(), &targets)?;
     let dead_replica = targets[0].replica;
     let survivor_replica = targets[1].replica;
     let mut cfg1 = SlabConfig::new(targets.clone());
@@ -955,7 +973,7 @@ fn sf27_cold_survivor_discovers_slab_directory_and_recovers_from_rs21_node_loss(
 #[test]
 fn sf25_rs21_gracefully_degrades_to_rs11_when_peer_fails_mid_write() -> Result<()> {
     struct FailPeerWrite {
-        inner: Arc<LocalTransport>,
+        inner: Arc<BlockTransport>,
         fail_replica: ReplicaId,
     }
     impl ShardTransport for FailPeerWrite {
@@ -1022,7 +1040,7 @@ fn sf25_rs21_gracefully_degrades_to_rs11_when_peer_fails_mid_write() -> Result<(
     ];
     let dead_replica = targets[0].replica;
     let survivor_replica = targets[1].replica;
-    let local = Arc::new(LocalTransport::open(dir.path().join("slabs"))?);
+    let (local, _) = open_block_transport_for_targets(dir.path(), &targets)?;
     let failing = Arc::new(FailPeerWrite {
         inner: Arc::clone(&local),
         fail_replica: dead_replica,
@@ -1039,12 +1057,12 @@ fn sf25_rs21_gracefully_degrades_to_rs11_when_peer_fails_mid_write() -> Result<(
 }
 
 struct ToggleFailWriteTransport {
-    inner: Arc<LocalTransport>,
+    inner: Arc<BlockTransport>,
     failing_replicas: parking_lot::Mutex<std::collections::HashSet<ReplicaId>>,
 }
 
 impl ToggleFailWriteTransport {
-    fn new(inner: Arc<LocalTransport>) -> Self {
+    fn new(inner: Arc<BlockTransport>) -> Self {
         Self {
             inner,
             failing_replicas: parking_lot::Mutex::new(std::collections::HashSet::new()),
@@ -1123,7 +1141,7 @@ fn rs11_two_node_transient_peer_failure_returns_resource_exhausted_without_poiso
     let targets = vec![make_target(1, 100, false), make_target(2, 50, false)];
     let primary = targets[0].replica;
     let peer = targets[1].replica;
-    let local = Arc::new(LocalTransport::open(dir.path().join("slabs"))?);
+    let (local, _) = open_block_transport_for_targets(dir.path(), &targets)?;
     let transport = Arc::new(ToggleFailWriteTransport::new(local));
     let mut cfg = SlabConfig::new(targets);
     cfg.primary_hint = Some(primary);
@@ -1164,7 +1182,7 @@ fn rs21_three_node_degrades_on_single_failure_and_fails_closed_on_two_failures_w
     let primary = targets[0].replica;
     let peer2 = targets[1].replica;
     let peer3 = targets[2].replica;
-    let local = Arc::new(LocalTransport::open(dir.path().join("slabs"))?);
+    let (local, _) = open_block_transport_for_targets(dir.path(), &targets)?;
     let transport = Arc::new(ToggleFailWriteTransport::new(local));
     let mut cfg = SlabConfig::new(targets);
     cfg.primary_hint = Some(primary);
@@ -1215,14 +1233,13 @@ fn multi_stripe_append_batch_and_pin_release_batch_coalesce_cleanly() -> Result<
         make_target(2, 50, false),
         make_target(3, 50, false),
     ];
-    let local = Arc::new(LocalTransport::open(dir.path().join("slabs"))?);
-    let meta_root = dir.path().join("meta");
-    let mut cfg = SlabConfig::new(targets.clone());
-    cfg.fault_tolerance = 1;
-    cfg.cache_budget_bytes = 0;
-    cfg.meta_root = Some(meta_root.clone());
 
     let (ptrs, chunks) = {
+        let (local, ring) = open_block_transport_for_targets(dir.path(), &targets)?;
+        let mut cfg = SlabConfig::new(targets.clone());
+        cfg.fault_tolerance = 1;
+        cfg.cache_budget_bytes = 0;
+        cfg.meta_ring = Some(ring);
         let fabric = SlabFabric::new(cfg, Arc::clone(&local) as Arc<dyn ShardTransport>)?;
         let chunks: Vec<Vec<u8>> = (1..=8)
             .map(|i| pseudo_random(5000 + i, 64 * 1024))
@@ -1238,11 +1255,12 @@ fn multi_stripe_append_batch_and_pin_release_batch_coalesce_cleanly() -> Result<
         (ptrs, chunks)
     };
 
+    let (local2, ring2) = open_block_transport_for_targets(dir.path(), &targets)?;
     let mut cfg2 = SlabConfig::new(targets);
     cfg2.fault_tolerance = 1;
     cfg2.cache_budget_bytes = 0;
-    cfg2.meta_root = Some(meta_root);
-    let reopened = SlabFabric::new(cfg2, local)?;
+    cfg2.meta_ring = Some(ring2);
+    let reopened = SlabFabric::new(cfg2, local2)?;
     let got = reopened.get_batch(&ptrs)?;
     for (actual, expected) in got.iter().zip(chunks.iter()) {
         assert_eq!(actual.as_ref(), expected.as_slice());
@@ -1253,7 +1271,6 @@ fn multi_stripe_append_batch_and_pin_release_batch_coalesce_cleanly() -> Result<
 #[test]
 fn sf90_placement_policy_and_local_shard_scan_and_repair_range() -> Result<()> {
     let dir = TempDir::new()?;
-    let local = Arc::new(LocalTransport::open(dir.path().join("slabs"))?);
     let mut targets: Vec<ReplicaTarget> = (1..=6)
         .map(|i| {
             let mut t = make_target(i, 100 - i, false);
@@ -1266,6 +1283,7 @@ fn sf90_placement_policy_and_local_shard_scan_and_repair_range() -> Result<()> {
             t
         })
         .collect();
+    let (local, _) = open_block_transport_for_targets(dir.path(), &targets)?;
     // Put zone-a + manual rs_2_1 -> selects 3 nodes inside zone-a (even though 6 nodes exist).
     let mut policy = placement::PlacementPolicy::default();
     policy
@@ -1512,5 +1530,155 @@ fn block_transport_per_disk_eio_fences_only_failing_disk_and_ec_recovers() -> Re
 
     // EC reconstruction across peer shards d2 + d3 still serves `ptr` without reading d0.
     assert_eq!(fabric.get(&ptr)?.as_ref(), payload.as_slice());
+    Ok(())
+}
+
+fn collect_all_files(root: &Path, out: &mut Vec<std::path::PathBuf>) -> Result<()> {
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_all_files(&path, out)?;
+        } else {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn wave17b_embedded_slabfabric_crash_recovery_zero_external_files() -> Result<()> {
+    let dir = TempDir::new()?;
+    let img = dir.path().join("embedded-node.img");
+    let p1 = structured_payload(24 * 1024, b"w17b-embed-1");
+    let p2 = pseudo_random(0x17B1, 32 * 1024);
+
+    let (e1, e2) = {
+        let store = crate::test_support::create_store(
+            dir.path(),
+            "embedded-node.img",
+            16 << 20,
+            Limits::for_memory_budget(8 << 20)?,
+        )?;
+        let fabric =
+            SlabFabric::open_embedded_container(store.block_container(), Some(Arc::clone(&store)))?;
+        let e1 = fabric.put(&p1)?;
+        let e2 = fabric.put(&p2)?;
+        let _ = fabric.pin(&e1)?;
+        (e1, e2)
+    };
+
+    // Verify 0 external `.slab` or `.wal` files exist anywhere on disk (only the single container image).
+    let mut files = Vec::new();
+    collect_all_files(dir.path(), &mut files)?;
+    assert_eq!(files, vec![img.clone()]);
+    assert!(files.iter().all(|f| {
+        f.extension()
+            .is_none_or(|ext| ext != "slab" && ext != "wal")
+    }));
+
+    // Reopen Store + SlabFabric from the single embedded BlockContainer image and verify full recovery.
+    let reopened_store = Arc::new(volume::Store::open(
+        std::slice::from_ref(&img),
+        Limits::for_memory_budget(8 << 20)?,
+    )?);
+    let reopened = SlabFabric::open_embedded_container(
+        reopened_store.block_container(),
+        Some(Arc::clone(&reopened_store)),
+    )?;
+    assert_eq!(reopened.get(&e1)?.as_ref(), p1.as_slice());
+    assert_eq!(reopened.get(&e2)?.as_ref(), p2.as_slice());
+    assert_eq!(reopened.cas_index().slab_live_extents(e1.slab_id), Some(3));
+    Ok(())
+}
+
+#[test]
+fn wave17b_meta_wal_auto_checkpoint_above_50_pct_and_logged_slabs_compaction() -> Result<()> {
+    let dir = TempDir::new()?;
+    let img = dir.path().join("wal-churn.img");
+    let keeper_payload = pseudo_random(0x17B2_0001, 20 * 1024);
+
+    let (keeper_ptr, checkpoints_seen) = {
+        let store = crate::test_support::create_store(
+            dir.path(),
+            "wal-churn.img",
+            16 << 20,
+            Limits::for_memory_budget(8 << 20)?,
+        )?;
+        let fabric =
+            SlabFabric::open_embedded_container(store.block_container(), Some(Arc::clone(&store)))?;
+        let cap = fabric.meta_wal_capacity_bytes();
+        assert!(
+            cap > 0,
+            "embedded RingLane::MetaWal must have positive capacity"
+        );
+
+        // Write one surviving extent in its own slab, then drive >100% of ring capacity through
+        // repeated pin/release + slab create/release/compact churn so automatic >50% checkpointing
+        // must fire multiple times and persist into `volume_store`.
+        let keeper_ptr = fabric.put(&keeper_payload)?;
+        let _ = fabric.seal_active_slab()?;
+
+        // Each pin + release frame occupies at least one 4 KiB page in RingWal (data_capacity ~504 KiB => ~126 pages).
+        // Drive 90 cycles of (put -> seal -> release -> compact) + pin/release churn (~250+ WAL frames > 2x ring capacity).
+        for round in 0..90u64 {
+            let _ = fabric.pin(&keeper_ptr)?;
+            fabric.release(&keeper_ptr)?;
+            if round % 10 == 0 {
+                let tmp = pseudo_random(0x9000 + round, 8 * 1024);
+                let tmp_ptr = fabric.put(&tmp)?;
+                let _ = fabric.seal_active_slab()?;
+                fabric.release(&tmp_ptr)?;
+                let rep = fabric.compact()?;
+                assert_eq!(rep.compacted_slabs, 1);
+            }
+            // Ring occupancy must never stay past 50% after an operation completes.
+            assert!(
+                fabric.meta_wal_used_bytes().saturating_mul(2) <= cap,
+                "RingLane::MetaWal exceeded 50% watermark at round {round}: used={} cap={cap}",
+                fabric.meta_wal_used_bytes()
+            );
+        }
+
+        let ckpt_seq = fabric.meta_wal_checkpoint_seq();
+        assert!(
+            ckpt_seq > 0,
+            "automatic >50% MetaWal checkpoint must advance checkpoint_seq"
+        );
+        assert_eq!(
+            fabric.meta_wal_logged_slab_count(),
+            fabric.directory().slab_count(),
+            "logged_slabs must be compacted strictly to live slabs only"
+        );
+        assert_eq!(
+            fabric.retired_slab_count(),
+            0,
+            "compaction must leave 0 leaked retired_slabs entries"
+        );
+        (keeper_ptr, ckpt_seq)
+    };
+
+    assert!(checkpoints_seen > 0);
+    // Reopen Store + SlabFabric after crash/restart -> volume_store checkpoint + ring tail must restore keeper_ptr.
+    let reopened_store = Arc::new(volume::Store::open(
+        std::slice::from_ref(&img),
+        Limits::for_memory_budget(8 << 20)?,
+    )?);
+    let reopened = SlabFabric::open_embedded_container(
+        reopened_store.block_container(),
+        Some(Arc::clone(&reopened_store)),
+    )?;
+    assert_eq!(
+        reopened.get(&keeper_ptr)?.as_ref(),
+        keeper_payload.as_slice()
+    );
+    assert_eq!(
+        reopened.cas_index().slab_live_extents(keeper_ptr.slab_id),
+        Some(1)
+    );
+    assert_eq!(
+        reopened.meta_wal_logged_slab_count(),
+        reopened.directory().slab_count()
+    );
     Ok(())
 }
