@@ -14,7 +14,7 @@ use common::{
     send_rds_data_request,
 };
 use contracts::sqs::{CreateQueueReq, ReceiveMessageReq};
-use gamja_gw_rdb::RdbGatewayConfig;
+use gamja_gw_rdb::{PgTlsMode, PgTlsSettings, RdbGatewayConfig};
 use pki::now_secs;
 use serde_json::json;
 
@@ -23,11 +23,26 @@ async fn pgwire_scram_and_rds_iam_auth_conformance() {
     let stack = LiveRdbStack::start().await;
     let pg_addr = stack.gw.pg_addr();
 
-    // 0. Passwordless loopback bypass is permanently deleted: zero-password postgres MUST fail closed!
-    let no_pw_err = PgTestClient::connect_plain(pg_addr, "postgres", "postgres", None)
+    // 0a. Edge mTLS listener rejects plaintext startup before database authentication.
+    let plain_err = PgTestClient::connect_plain(pg_addr, "postgres", "postgres", None)
         .await
         .err()
-        .expect("passwordless loopback postgres login must fail closed");
+        .expect("plaintext startup must fail closed in edge_mtls mode");
+    assert_eq!(plain_err.0, "28000");
+
+    // 0b. Passwordless loopback bypass is permanently deleted: zero-password postgres MUST fail closed!
+    let no_pw_err = PgTestClient::connect_tls(
+        pg_addr,
+        &stack.ca_pem,
+        &stack.edge_cert_pem,
+        &stack.edge_key_pem,
+        "postgres",
+        "postgres",
+        None,
+    )
+    .await
+    .err()
+    .expect("passwordless loopback postgres login must fail closed");
     assert_eq!(no_pw_err.0, "28P01");
 
     // Bootstrap roles via authenticated IAM SigV4 `postgres` superuser over TLS.
@@ -41,19 +56,34 @@ async fn pgwire_scram_and_rds_iam_auth_conformance() {
         .await;
     assert!(r1.error_sqlstate.is_none(), "setup failed: {r1:?}");
 
-    // 1. SCRAM-SHA-256 valid password succeeds over TCP :5432.
-    let mut scram_ok =
-        PgTestClient::connect_plain(pg_addr, "scram_user", "postgres", Some("super-secret-pw"))
-            .await
-            .expect("SCRAM-SHA-256 valid login");
+    // 1. SCRAM-SHA-256 valid password succeeds over Edge mTLS TCP :5432.
+    let mut scram_ok = PgTestClient::connect_tls(
+        pg_addr,
+        &stack.ca_pem,
+        &stack.edge_cert_pem,
+        &stack.edge_key_pem,
+        "scram_user",
+        "postgres",
+        Some("super-secret-pw"),
+    )
+    .await
+    .expect("SCRAM-SHA-256 valid login");
     let ping = scram_ok.simple_query("SELECT 42 AS answer").await;
     assert_eq!(ping.rows, vec![vec![Some("42".into())]]);
 
     // 2. SCRAM-SHA-256 invalid password fails closed with SQLSTATE 28P01.
-    let bad_pw = PgTestClient::connect_plain(pg_addr, "scram_user", "postgres", Some("wrong-pw"))
-        .await
-        .err()
-        .expect("wrong SCRAM password must fail");
+    let bad_pw = PgTestClient::connect_tls(
+        pg_addr,
+        &stack.ca_pem,
+        &stack.edge_cert_pem,
+        &stack.edge_key_pem,
+        "scram_user",
+        "postgres",
+        Some("wrong-pw"),
+    )
+    .await
+    .err()
+    .expect("wrong SCRAM password must fail");
     assert_eq!(bad_pw.0, "28P01");
 
     // 3. AWS RDS IAM Auth (`rds-db:connect`) over TLS (`SSLRequest` -> 'S'):
@@ -76,6 +106,8 @@ async fn pgwire_scram_and_rds_iam_auth_conformance() {
     let mut iam_akia = PgTestClient::connect_tls(
         pg_addr,
         &stack.ca_pem,
+        &stack.edge_cert_pem,
+        &stack.edge_key_pem,
         "iam_user",
         "postgres",
         Some(&akia_tok),
@@ -102,6 +134,8 @@ async fn pgwire_scram_and_rds_iam_auth_conformance() {
     let mut iam_asia = PgTestClient::connect_tls(
         pg_addr,
         &stack.ca_pem,
+        &stack.edge_cert_pem,
+        &stack.edge_key_pem,
         "iam_user",
         "postgres",
         Some(&asia_tok),
@@ -127,6 +161,8 @@ async fn pgwire_scram_and_rds_iam_auth_conformance() {
     let err_over = PgTestClient::connect_tls(
         pg_addr,
         &stack.ca_pem,
+        &stack.edge_cert_pem,
+        &stack.edge_key_pem,
         "iam_user",
         "postgres",
         Some(&over_900),
@@ -149,6 +185,8 @@ async fn pgwire_scram_and_rds_iam_auth_conformance() {
     let err_exp = PgTestClient::connect_tls(
         pg_addr,
         &stack.ca_pem,
+        &stack.edge_cert_pem,
+        &stack.edge_key_pem,
         "iam_user",
         "postgres",
         Some(&expired),
@@ -171,6 +209,8 @@ async fn pgwire_scram_and_rds_iam_auth_conformance() {
     let err_user = PgTestClient::connect_tls(
         pg_addr,
         &stack.ca_pem,
+        &stack.edge_cert_pem,
+        &stack.edge_key_pem,
         "iam_user",
         "postgres",
         Some(&wrong_user),
@@ -186,6 +226,8 @@ async fn pgwire_scram_and_rds_iam_auth_conformance() {
     let err_sig = PgTestClient::connect_tls(
         pg_addr,
         &stack.ca_pem,
+        &stack.edge_cert_pem,
+        &stack.edge_key_pem,
         "iam_user",
         "postgres",
         Some(&tampered),
@@ -210,6 +252,8 @@ async fn pgwire_scram_and_rds_iam_auth_conformance() {
     let err_authz = PgTestClient::connect_tls(
         pg_addr,
         &stack.ca_pem,
+        &stack.edge_cert_pem,
+        &stack.edge_key_pem,
         "iam_user",
         "postgres",
         Some(&denied_tok),
@@ -879,6 +923,53 @@ fn config_env_overrides_and_validation_rules() {
         _ => None,
     });
     assert!(bad_tls.is_err());
+
+    // Default direct TLS mode accepts cert + key without a client CA.
+    let direct_tls = RdbGatewayConfig::from_env_with(|k| match k {
+        "GAMJA_RDB_TLS_CERT" => Some("/etc/gamja/tls.crt".into()),
+        "GAMJA_RDB_TLS_KEY" => Some("/etc/gamja/tls.key".into()),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(direct_tls.pg_tls.mode, PgTlsMode::Direct);
+    assert!(direct_tls.pg_tls.ca_file.is_none());
+
+    // Direct TLS mode fails closed if ca_file is set without edge_mtls mode.
+    let direct_with_ca = RdbGatewayConfig::from_env_with(|k| match k {
+        "GAMJA_RDB_TLS_CERT" => Some("/etc/gamja/tls.crt".into()),
+        "GAMJA_RDB_TLS_KEY" => Some("/etc/gamja/tls.key".into()),
+        "GAMJA_RDB_TLS_CA" => Some("/etc/gamja/ca.crt".into()),
+        _ => None,
+    });
+    assert!(direct_with_ca.is_err());
+
+    // Explicit edge_mtls mode fails closed without ca_file.
+    let edge_missing_ca = RdbGatewayConfig::from_env_with(|k| match k {
+        "GAMJA_RDB_TLS_MODE" => Some("edge_mtls".into()),
+        "GAMJA_RDB_TLS_CERT" => Some("/etc/gamja/tls.crt".into()),
+        "GAMJA_RDB_TLS_KEY" => Some("/etc/gamja/tls.key".into()),
+        _ => None,
+    });
+    assert!(edge_missing_ca.is_err());
+
+    // Explicit edge_mtls mode succeeds with cert + key + ca.
+    let edge_mtls = RdbGatewayConfig::from_env_with(|k| match k {
+        "GAMJA_RDB_TLS_MODE" => Some("edge_mtls".into()),
+        "GAMJA_RDB_TLS_CERT" => Some("/etc/gamja/tls.crt".into()),
+        "GAMJA_RDB_TLS_KEY" => Some("/etc/gamja/tls.key".into()),
+        "GAMJA_RDB_TLS_CA" => Some("/etc/gamja/ca.crt".into()),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(edge_mtls.pg_tls.mode, PgTlsMode::EdgeMtls);
+    assert!(edge_mtls.pg_tls.ca_file.is_some());
+
+    // Reject unknown GAMJA_RDB_TLS_MODE values.
+    let bad_mode = RdbGatewayConfig::from_env_with(|k| match k {
+        "GAMJA_RDB_TLS_MODE" => Some("bogus".into()),
+        _ => None,
+    });
+    assert!(bad_mode.is_err());
 }
 
 #[tokio::test]
@@ -1073,5 +1164,96 @@ async fn data_api_stateless_cross_pod_transaction_conformance() {
     assert_eq!(err_type.as_deref(), Some("BadRequestException"));
 
     gw_b.shutdown().await.unwrap();
+    stack.shutdown().await;
+}
+
+#[tokio::test]
+async fn pg_tls_direct_and_edge_mtls_gateway_startup_paths() {
+    let stack = LiveRdbStack::start().await;
+
+    // 1. Default direct TLS mode starts with cert + key (no client CA) and accepts direct clients.
+    let direct_gw = stack
+        .try_start_replica_gw_with_pg_tls(PgTlsSettings {
+            mode: PgTlsMode::Direct,
+            cert_file: Some(stack.pg_cert_path().to_path_buf()),
+            key_file: Some(stack.pg_key_path().to_path_buf()),
+            ca_file: None,
+        })
+        .await
+        .expect("direct TLS gateway startup must succeed without client CA");
+    let direct_addr = direct_gw.pg_addr();
+    let direct_tok = stack.superuser_iam_token(direct_addr.port());
+    let mut direct_client = PgTestClient::connect_direct_tls(
+        direct_addr,
+        &stack.ca_pem,
+        "postgres",
+        "postgres",
+        Some(&direct_tok),
+    )
+    .await
+    .expect("direct TLS client without client cert must authenticate");
+    let resp = direct_client.simple_query("SELECT 1").await;
+    assert!(resp.error_message.is_none(), "{resp:?}");
+    assert_eq!(resp.rows, vec![vec![Some("1".to_string())]]);
+    drop(direct_client);
+    direct_gw.shutdown().await.unwrap();
+
+    // 2. Explicit Edge mTLS mode fails closed at startup when client CA is missing.
+    let missing_ca = stack
+        .try_start_replica_gw_with_pg_tls(PgTlsSettings {
+            mode: PgTlsMode::EdgeMtls,
+            cert_file: Some(stack.pg_cert_path().to_path_buf()),
+            key_file: Some(stack.pg_key_path().to_path_buf()),
+            ca_file: None,
+        })
+        .await;
+    assert!(
+        missing_ca.is_err(),
+        "edge_mtls gateway startup must fail closed without client CA"
+    );
+
+    // 3. Explicit Edge mTLS mode accepts PeerRole::Edge and rejects missing or wrong-role certs.
+    let edge_gw = stack
+        .try_start_replica_gw_with_pg_tls(PgTlsSettings {
+            mode: PgTlsMode::EdgeMtls,
+            cert_file: Some(stack.pg_cert_path().to_path_buf()),
+            key_file: Some(stack.pg_key_path().to_path_buf()),
+            ca_file: Some(stack.pg_ca_path().to_path_buf()),
+        })
+        .await
+        .expect("edge_mtls gateway startup with CA must succeed");
+    let edge_addr = edge_gw.pg_addr();
+    let edge_tok = stack.superuser_iam_token(edge_addr.port());
+    let mut edge_client = PgTestClient::connect_tls(
+        edge_addr,
+        &stack.ca_pem,
+        &stack.edge_cert_pem,
+        &stack.edge_key_pem,
+        "postgres",
+        "postgres",
+        Some(&edge_tok),
+    )
+    .await
+    .expect("PeerRole::Edge client must authenticate");
+    let resp = edge_client.simple_query("SELECT 1").await;
+    assert!(resp.error_message.is_none(), "{resp:?}");
+    assert_eq!(resp.rows, vec![vec![Some("1".to_string())]]);
+    drop(edge_client);
+
+    assert!(
+        PgTestClient::try_ssl_upgrade(edge_addr, &stack.ca_pem, None)
+            .await
+            .is_err(),
+        "edge_mtls gateway must reject direct TLS client without client cert"
+    );
+    let (wrong_cert, wrong_key) = stack.wrong_role_client_pems();
+    assert!(
+        PgTestClient::try_ssl_upgrade(edge_addr, &stack.ca_pem, Some((&wrong_cert, &wrong_key)),)
+            .await
+            .is_err(),
+        "edge_mtls gateway must reject non-Edge client certificate"
+    );
+
+    edge_gw.shutdown().await.unwrap();
     stack.shutdown().await;
 }

@@ -1656,6 +1656,7 @@ dependencies = [
  "streaming",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "toml",
 ]
 

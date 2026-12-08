@@ -23,6 +23,7 @@ use pki::{
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::sign::CertifiedKey;
+use rustls::{ClientConfig, RootCertStore, ServerConfig};
 
 const MAX_PEM_BYTES: usize = 256 * 1024;
 
@@ -43,6 +44,7 @@ pub fn install_rustls_ring_provider() {
 #[derive(Clone, Debug)]
 pub struct UpstreamCertEntry {
     pub cert_key: Arc<CertKey>,
+    pub rustls_client_config: Arc<ClientConfig>,
     pub generation: u64,
 }
 
@@ -51,6 +53,7 @@ pub struct UpstreamCertStore {
     active: ArcSwap<UpstreamCertEntry>,
     generation: AtomicU64,
     cluster_ca: Arc<CaType>,
+    root_store: Arc<RootCertStore>,
     last_pems: Mutex<(Vec<u8>, Vec<u8>)>,
 }
 
@@ -59,13 +62,18 @@ impl UpstreamCertStore {
     pub fn from_pem_slices(cert_pem: &[u8], key_pem: &[u8], ca_pem: &[u8]) -> Result<Self> {
         let cert_key = parse_cert_key_pem(cert_pem, key_pem)?;
         let cluster_ca = parse_ca_pem(ca_pem)?;
+        let root_store = Arc::new(pki::tls::parse_root_cert_store(ca_pem)?);
+        let rustls_client_config =
+            build_upstream_rustls_client_config(Arc::clone(&root_store), cert_pem, key_pem)?;
         Ok(Self {
             active: ArcSwap::from_pointee(UpstreamCertEntry {
                 cert_key: Arc::new(cert_key),
+                rustls_client_config,
                 generation: 1,
             }),
             generation: AtomicU64::new(1),
             cluster_ca,
+            root_store,
             last_pems: Mutex::new((cert_pem.to_vec(), key_pem.to_vec())),
         })
     }
@@ -96,10 +104,13 @@ impl UpstreamCertStore {
     /// Atomically swap in a rotated client certificate/key and bump `generation`.
     pub fn rotate_from_pem(&self, cert_pem: &[u8], key_pem: &[u8]) -> Result<u64> {
         let cert_key = parse_cert_key_pem(cert_pem, key_pem)?;
+        let rustls_client_config =
+            build_upstream_rustls_client_config(Arc::clone(&self.root_store), cert_pem, key_pem)?;
         let mut last = self.last_pems.lock();
         let next_gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         self.active.store(Arc::new(UpstreamCertEntry {
             cert_key: Arc::new(cert_key),
+            rustls_client_config,
             generation: next_gen,
         }));
         *last = (cert_pem.to_vec(), key_pem.to_vec());
@@ -191,6 +202,75 @@ pub fn parse_ca_pem(ca_pem: &[u8]) -> Result<Arc<CaType>> {
         ));
     }
     Ok(Arc::from(certs))
+}
+
+/// Build a `rustls::ClientConfig` for raw TCP upstream mTLS (`:5432` pgwire / `:6379` kvstore)
+/// using the pinned cluster Root CA and the active `PeerRole::Edge` client identity.
+pub fn build_upstream_rustls_client_config(
+    roots: Arc<RootCertStore>,
+    cert_pem: &[u8],
+    key_pem: &[u8],
+) -> Result<Arc<ClientConfig>> {
+    let certs = pki::tls::parse_cert_chain(cert_pem)?;
+    let key = PrivateKeyDer::from_pem_slice(key_pem).map_err(|e| {
+        Error::InvalidArgument(format!("invalid client private key PEM: {e}").into())
+    })?;
+    let cfg = ClientConfig::builder_with_provider(pki::tls::ring_crypto_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| Error::backend_message(format!("rustls client protocol versions: {e}")))?
+        .with_root_certificates(roots)
+        .with_client_auth_cert(certs, key)
+        .map_err(|e| {
+            Error::InvalidArgument(format!("invalid upstream mTLS identity: {e}").into())
+        })?;
+    Ok(Arc::new(cfg))
+}
+
+/// ALPN protocol identifier required by PostgreSQL 17 `sslnegotiation=direct` clients.
+pub const PG_DIRECT_TLS_ALPN: &[u8] = b"postgresql";
+
+/// Build a `rustls::ServerConfig` for external TCP TLS termination (`:5432` STARTTLS / `:6379`).
+pub fn build_downstream_rustls_server_config(
+    cert_path: &Path,
+    key_path: &Path,
+) -> Result<Arc<ServerConfig>> {
+    build_downstream_rustls_server_config_with_alpn(cert_path, key_path, Vec::new())
+}
+
+/// Build a `rustls::ServerConfig` for PostgreSQL 17 direct TLS (`:5432`) that negotiates
+/// ALPN `postgresql`.
+pub fn build_downstream_pg_direct_rustls_server_config(
+    cert_path: &Path,
+    key_path: &Path,
+) -> Result<Arc<ServerConfig>> {
+    build_downstream_rustls_server_config_with_alpn(
+        cert_path,
+        key_path,
+        vec![PG_DIRECT_TLS_ALPN.to_vec()],
+    )
+}
+
+fn build_downstream_rustls_server_config_with_alpn(
+    cert_path: &Path,
+    key_path: &Path,
+    alpn_protocols: Vec<Vec<u8>>,
+) -> Result<Arc<ServerConfig>> {
+    let cert_pem = model::fs::read_bounded(cert_path, MAX_PEM_BYTES)?;
+    let key_pem = model::fs::read_bounded(key_path, MAX_PEM_BYTES)?;
+    let certs = pki::tls::parse_cert_chain(&cert_pem)?;
+    let key = PrivateKeyDer::from_pem_slice(&key_pem).map_err(|e| {
+        Error::InvalidArgument(format!("invalid server private key PEM: {e}").into())
+    })?;
+    let mut cfg = ServerConfig::builder_with_provider(pki::tls::ring_crypto_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| Error::backend_message(format!("rustls server protocol versions: {e}")))?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|e| {
+            Error::InvalidArgument(format!("invalid downstream TLS certificate/key: {e}").into())
+        })?;
+    cfg.alpn_protocols = alpn_protocols;
+    Ok(Arc::new(cfg))
 }
 
 /// Resolve downstream TLS `(cert_path, key_path)`, auto-generating and persisting a

@@ -7,6 +7,8 @@ pub mod probes;
 pub mod proxy;
 pub mod router;
 pub mod security;
+pub mod tcp_config;
+pub mod tcp_frontdoor;
 pub mod tls;
 
 use std::ffi::OsString;
@@ -23,14 +25,20 @@ use pingora_core::server::configuration::ServerConf;
 use pingora_core::server::{RunArgs, Server, ShutdownSignal, ShutdownSignalWatch, ShutdownWatch};
 use pingora_core::services::background::BackgroundService;
 use pingora_proxy::HttpProxy;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 
 use crate::config::{DownstreamTlsMode, EdgeConfig};
 use crate::listener::{BoundProxyService, bind_serving_listener};
 use crate::probes::{EdgeMetrics, start_probe_server};
 use crate::proxy::EdgeProxy;
 use crate::router::EdgeRole;
-use crate::tls::{UpstreamCertStore, ensure_downstream_tls_files, install_rustls_ring_provider};
+use crate::tcp_config::TcpProtocol;
+use crate::tcp_frontdoor::{PerIpTracker, TcpFrontdoorService, TcpFrontdoorShared};
+use crate::tls::{
+    UpstreamCertStore, build_downstream_pg_direct_rustls_server_config,
+    build_downstream_rustls_server_config, ensure_downstream_tls_files,
+    install_rustls_ring_provider,
+};
 
 const USAGE: &str = "\
 Usage:
@@ -313,6 +321,11 @@ pub fn build_proxy_server(
     metrics: Arc<EdgeMetrics>,
 ) -> Result<Server> {
     install_rustls_ring_provider();
+    if cfg.tcp.is_enabled() && cfg.role != EdgeRole::Data {
+        return Err(Error::InvalidArgument(
+            "TCP data front-door listeners are forbidden under --role control".into(),
+        ));
+    }
     let server_conf = ServerConf {
         threads: 2,
         grace_period_seconds: Some(cfg.drain_timeout_seconds),
@@ -327,12 +340,12 @@ pub fn build_proxy_server(
     let mut http_proxy = HttpProxy::new(proxy, Arc::clone(&server.configuration));
     http_proxy.handle_init_modules();
 
-    let tls_acceptor = match &cfg.downstream_tls {
+    let (tls_acceptor, downstream_tls_files) = match &cfg.downstream_tls {
         DownstreamTlsMode::Plaintext => {
             let mut opts = HttpServerOptions::default();
             opts.h2c = true;
             http_proxy.server_options = Some(opts);
-            None
+            (None, None)
         }
         DownstreamTlsMode::Tls {
             cert_path,
@@ -355,7 +368,10 @@ pub fn build_proxy_server(
             let mut tls_settings = TlsSettings::intermediate(cert_str, key_str)
                 .map_err(|e| Error::backend_message(format!("downstream TLS settings: {e}")))?;
             tls_settings.enable_h2();
-            Some(Arc::new(tls_settings.build()))
+            (
+                Some(Arc::new(tls_settings.build())),
+                Some((cert_file, key_file)),
+            )
         }
     };
 
@@ -370,6 +386,57 @@ pub fn build_proxy_server(
         Arc::clone(&metrics),
     );
     server.add_service(service);
+
+    if cfg.tcp.is_enabled() {
+        let (tcp_cert, tcp_key) = match (&cfg.tcp.tls_cert_path, &cfg.tcp.tls_key_path) {
+            (Some(c), Some(k)) => (c.clone(), k.clone()),
+            _ => downstream_tls_files.ok_or_else(|| {
+                Error::InvalidArgument(
+                    "TCP front-door requires external TLS certificate/key".into(),
+                )
+            })?,
+        };
+        let server_tls = build_downstream_rustls_server_config(&tcp_cert, &tcp_key)?;
+        let pg_direct_server_tls = if cfg.tcp.pgwire.is_some() {
+            Some(build_downstream_pg_direct_rustls_server_config(
+                &tcp_cert, &tcp_key,
+            )?)
+        } else {
+            None
+        };
+        let upstream_certs = cert_store.clone().ok_or_else(|| {
+            Error::InvalidArgument("TCP front-door requires upstream mTLS cert store".into())
+        })?;
+        let semaphore = Arc::new(Semaphore::new(cfg.tcp.max_tcp_connections));
+        let per_ip = PerIpTracker::new(cfg.tcp.max_conns_per_ip);
+        for (protocol, listener_opt) in [
+            (TcpProtocol::Pgwire, &cfg.tcp.pgwire),
+            (TcpProtocol::Kvstore, &cfg.tcp.kvstore),
+        ] {
+            if let Some(listener_cfg) = listener_opt {
+                let shared = Arc::new(TcpFrontdoorShared {
+                    protocol,
+                    listener_cfg: listener_cfg.clone(),
+                    server_tls: Arc::clone(&server_tls),
+                    pg_direct_server_tls: if protocol == TcpProtocol::Pgwire {
+                        pg_direct_server_tls.clone()
+                    } else {
+                        None
+                    },
+                    upstream_certs: Arc::clone(&upstream_certs),
+                    semaphore: Arc::clone(&semaphore),
+                    per_ip: Arc::clone(&per_ip),
+                    preauth_timeout: cfg.tcp.preauth_timeout(),
+                    connect_timeout: cfg.tcp.connect_timeout(),
+                    drain_timeout: Duration::from_secs(cfg.drain_timeout_seconds),
+                    metrics: Arc::clone(&metrics),
+                });
+                let tcp_svc = TcpFrontdoorService::bind(cfg.role, shared)?;
+                metrics.register_pending_listener();
+                server.add_service(tcp_svc);
+            }
+        }
+    }
 
     if let (Some(store), Some(cert_path), Some(key_path)) = (
         cert_store,
