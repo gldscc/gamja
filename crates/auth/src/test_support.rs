@@ -13,8 +13,8 @@ use contracts::{
         EnsurePlatformTablesRequest, GetItemReq, GetItemResp, PartitionDirectoryPort,
         PartitionDirectorySnapshot, PartitionRange, PlatformTableClient, PlatformTableEnsurePort,
         PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp, QueryReq, QueryResp,
-        ScanReq, ScanResp, TableId, TableMetricsSnapshot, TableName, TablePort, TableSchema,
-        TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
+        TableId, TableMetricsSnapshot, TableName, TablePort, TableSchema, TransactWriteReq,
+        TransactWriteResp, UpdateItemReq, UpdateItemResp,
     },
     test_support::MemTable,
 };
@@ -74,10 +74,6 @@ impl TablePort for CountingMemTable {
     fn query(&self, req: &QueryReq) -> Result<QueryResp> {
         self.query_calls.fetch_add(1, Ordering::AcqRel);
         self.inner.query(req)
-    }
-    fn scan(&self, req: &ScanReq) -> Result<ScanResp> {
-        self.scan_calls.fetch_add(1, Ordering::AcqRel);
-        self.inner.scan(req)
     }
     fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
         self.inner.batch_get(req)

@@ -385,9 +385,6 @@ fn console_hybrid_and_multivec_search_fan_out_across_partitions_via_pooled_table
         fn query(&self, _: &QueryReq) -> model::Result<QueryResp> {
             Err(model::Error::NotFound)
         }
-        fn scan(&self, _: &ScanReq) -> model::Result<ScanResp> {
-            Err(model::Error::NotFound)
-        }
         fn batch_get(&self, _: &BatchGetReq) -> model::Result<BatchGetResp> {
             Err(model::Error::NotFound)
         }

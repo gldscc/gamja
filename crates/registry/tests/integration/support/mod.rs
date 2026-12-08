@@ -7,9 +7,9 @@ use contracts::{
         EnsurePlatformTablesRequest, GetItemReq, GetItemResp, KeyScalar, MAX_QUERY_LIMIT,
         PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionRange, PlatformTableClient,
         PlatformTableEnsurePort, PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp,
-        QueryReq, QueryResp, ReturnValues, ScanReq, ScanResp, TableId, TableKey,
-        TableMetricsSnapshot, TableName, TablePort, TableSchema, TransactWriteReq,
-        TransactWriteResp, UpdateItemReq, UpdateItemResp,
+        QueryReq, QueryResp, ReturnValues, ScanReq, TableId, TableKey, TableMetricsSnapshot,
+        TableName, TablePort, TableScanPort, TableSchema, TransactWriteReq, TransactWriteResp,
+        UpdateItemReq, UpdateItemResp,
         platform_specs::{
             registry_gc_spec, registry_manifests_spec, registry_repos_spec, registry_tags_spec,
             registry_uploads_spec,
@@ -359,9 +359,6 @@ impl TablePort for PoolTables {
     }
     fn query(&self, req: &QueryReq) -> Result<QueryResp> {
         self.inner.query(req)
-    }
-    fn scan(&self, req: &ScanReq) -> Result<ScanResp> {
-        self.inner.scan(req)
     }
     fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
         self.inner.batch_get(req)

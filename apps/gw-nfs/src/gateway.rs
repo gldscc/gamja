@@ -433,14 +433,15 @@ mod tests {
     use super::*;
     use contracts::{
         security_shield::QuarantineTarget,
+        shield::{SHIELD_QUARANTINE_SCOPE, quarantine_record_item, quarantine_record_key},
         table::{
             AbortTransactReq, AttributeValue, BatchGetReq, BatchGetResp, BatchWriteReq,
             BatchWriteResp, CommitTransactReq, DeleteItemReq, DeleteItemResp,
             EnsurePlatformTablesReply, EnsurePlatformTablesRequest, GetItemReq, GetItemResp,
-            MAX_QUERY_LIMIT, PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionRange,
-            PlatformTableClient, PlatformTableEnsurePort, PrepareTransactReq, PrepareTransactResp,
-            PutItemReq, PutItemResp, QueryReq, QueryResp, ReturnValues, ScanReq, ScanResp, TableId,
-            TableKey, TableMetricsSnapshot, TableName, TablePort, TableSchema, TransactWriteReq,
+            KeyCondition, MAX_QUERY_LIMIT, PartitionDirectoryPort, PartitionDirectorySnapshot,
+            PartitionRange, PlatformTableClient, PlatformTableEnsurePort, PrepareTransactReq,
+            PrepareTransactResp, PutItemReq, PutItemResp, QueryReq, QueryResp, ReturnValues,
+            TableId, TableMetricsSnapshot, TableName, TablePort, TableSchema, TransactWriteReq,
             TransactWriteResp, UpdateItemReq, UpdateItemResp,
             platform_specs::shield_quarantine_spec,
         },
@@ -486,8 +487,8 @@ mod tests {
     #[derive(Default)]
     struct ToggleShieldTable {
         inner: MemTable,
-        fail_scans: AtomicBool,
-        scan_calls: AtomicUsize,
+        fail_queries: AtomicBool,
+        query_calls: AtomicUsize,
     }
 
     impl ToggleShieldTable {
@@ -501,42 +502,39 @@ mod tests {
                 })?
                 .tables[0]
                 .table_id;
-            let existing = self.inner.scan(&ScanReq {
+            let existing = self.inner.query(&QueryReq {
                 table_id: tid,
                 index_name: None,
+                key_condition: KeyCondition {
+                    expression: "scope = :scope".to_owned(),
+                    expr_attr_names: BTreeMap::new(),
+                    expr_attr_values: BTreeMap::from([(
+                        ":scope".to_owned(),
+                        AttributeValue::S(SHIELD_QUARANTINE_SCOPE.to_owned()),
+                    )]),
+                },
                 filter: None,
                 projection_expr: None,
                 expr_attr_names: BTreeMap::new(),
                 consistent_read: true,
+                scan_index_forward: true,
                 limit: MAX_QUERY_LIMIT,
-                segment: 0,
-                total_segments: 1,
                 exclusive_start_key: None,
             })?;
             for item in existing.items {
                 if let Some(AttributeValue::S(pid)) = item.get("principal_id") {
                     self.inner.delete_item(&DeleteItemReq {
                         table_id: tid,
-                        key: TableKey {
-                            pk: KeyScalar::String(pid.clone()),
-                            sk: None,
-                        },
+                        key: quarantine_record_key(pid),
                         condition: None,
                         return_values: ReturnValues::None,
                     })?;
                 }
             }
             for rec in list {
-                let raw = serde_json::to_vec(rec).map_err(Error::backend)?;
                 self.inner.put_item(&PutItemReq {
                     table_id: tid,
-                    item: BTreeMap::from([
-                        (
-                            "principal_id".to_owned(),
-                            AttributeValue::S(rec.target.principal_id.clone()),
-                        ),
-                        ("record".to_owned(), AttributeValue::B(raw)),
-                    ]),
+                    item: quarantine_record_item(rec, None)?,
                     condition: None,
                     return_values: ReturnValues::None,
                 })?;
@@ -559,14 +557,11 @@ mod tests {
             self.inner.delete_item(req)
         }
         fn query(&self, req: &QueryReq) -> Result<QueryResp> {
-            self.inner.query(req)
-        }
-        fn scan(&self, req: &ScanReq) -> Result<ScanResp> {
-            self.scan_calls.fetch_add(1, Ordering::AcqRel);
-            if self.fail_scans.load(Ordering::Acquire) {
+            self.query_calls.fetch_add(1, Ordering::AcqRel);
+            if self.fail_queries.load(Ordering::Acquire) {
                 return Err(Error::backend_message("transient shield store error"));
             }
-            self.inner.scan(req)
+            self.inner.query(req)
         }
         fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
             self.inner.batch_get(req)
@@ -682,10 +677,10 @@ mod tests {
         }));
 
         // 2. Transient backend errors log warning, do NOT fail the worker, and preserve last-known state.
-        let before_err_calls = shield.scan_calls.load(Ordering::Acquire);
-        shield.fail_scans.store(true, Ordering::Release);
+        let before_err_calls = shield.query_calls.load(Ordering::Acquire);
+        shield.fail_queries.store(true, Ordering::Release);
         assert!(wait_until(Duration::from_secs(2), || {
-            shield.scan_calls.load(Ordering::Acquire) >= before_err_calls + 2
+            shield.query_calls.load(Ordering::Acquire) >= before_err_calls + 2
         }));
         assert!(quarantine.is_quarantined("nfs:share:finance"));
         assert!(!worker.is_finished());
@@ -702,7 +697,7 @@ mod tests {
             quarantined_by: "controller".into(),
         }];
         shield.set_quarantine_list(&updated)?;
-        shield.fail_scans.store(false, Ordering::Release);
+        shield.fail_queries.store(false, Ordering::Release);
         assert!(wait_until(Duration::from_secs(2), || {
             quarantine.is_quarantined("nfs:default")
                 && !quarantine.is_quarantined("nfs:share:finance")

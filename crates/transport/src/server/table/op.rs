@@ -1,6 +1,6 @@
 use super::{
     TableServices, admin::run_compact_vectors, elapsed_ns_since, require_ddl, require_directory,
-    require_stream, require_vector,
+    require_scan, require_stream, require_vector,
 };
 use crate::{
     metrics::{RpcMetrics, TableRpcMetrics},
@@ -121,7 +121,9 @@ impl OpContext<'_> {
             ),
             CrudOp::Scan(r) => (
                 OpKind::Read,
-                services.table.scan(&r).map(TableRpcResponse::Scan),
+                require_scan(services)
+                    .and_then(|s| s.scan(&r))
+                    .map(TableRpcResponse::Scan),
             ),
             CrudOp::GetMetrics(id) => (
                 OpKind::Read,

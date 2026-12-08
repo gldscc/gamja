@@ -11,9 +11,8 @@ use auth::{
 use contracts::{
     security_shield::QuarantinedPrincipal,
     table::{
-        AttributeValue, DeleteItemReq, KeyScalar, PartitionDirectoryPort, PlatformTableClient,
-        PlatformTableEnsurePort, PutItemReq, ReturnValues, TableKey, TablePort,
-        platform_specs::shield_quarantine_spec,
+        DeleteItemReq, PartitionDirectoryPort, PlatformTableClient, PlatformTableEnsurePort,
+        PutItemReq, ReturnValues, TablePort, platform_specs::shield_quarantine_spec,
     },
     test_support::MemTable,
 };
@@ -309,16 +308,7 @@ async fn table_gateway_syncs_quarantine_for_sts_role_session_and_rejects_request
     };
     mem_tables.put_item(&PutItemReq {
         table_id: quarantine_tid,
-        item: BTreeMap::from([
-            (
-                "principal_id".into(),
-                AttributeValue::S(sts_creds.0.clone()),
-            ),
-            (
-                "record".into(),
-                AttributeValue::B(serde_json::to_vec(&q).unwrap()),
-            ),
-        ]),
+        item: contracts::shield::quarantine_record_item(&q, None)?,
         condition: None,
         return_values: ReturnValues::None,
     })?;
@@ -332,10 +322,7 @@ async fn table_gateway_syncs_quarantine_for_sts_role_session_and_rejects_request
     // 3. Clearing quarantine entry on agent and re-syncing restores access immediately.
     mem_tables.delete_item(&DeleteItemReq {
         table_id: quarantine_tid,
-        key: TableKey {
-            pk: KeyScalar::String(sts_creds.0.clone()),
-            sk: None,
-        },
+        key: contracts::shield::quarantine_record_key(&sts_creds.0),
         condition: None,
         return_values: ReturnValues::None,
     })?;

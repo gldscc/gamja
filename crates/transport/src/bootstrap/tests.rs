@@ -241,11 +241,17 @@ fn k8s_sa_enroll_env_parsing_and_live_controller_tls_e2e() -> Result<()> {
                     );
                     let body: EnrollK8sRequest = serde_json::from_slice(&req.body).unwrap();
                     if body.jwt != expected_jwt {
-                        return ControllerHttpResponse::json(401, br#"{"error":"bad jwt"}"#.into());
+                        return ControllerHttpResponse::json(
+                            401,
+                            crate::http_json::encode_status_error_body(401, "bad jwt"),
+                        );
                     }
                     let pop_msg = enroll_k8s_pop_message(&body.jwt, &body.pubkey_sec1);
                     if verify_pop(&body.pubkey_sec1, &pop_msg, &body.pop_signature).is_err() {
-                        return ControllerHttpResponse::json(401, br#"{"error":"bad pop"}"#.into());
+                        return ControllerHttpResponse::json(
+                            401,
+                            crate::http_json::encode_status_error_body(401, "bad pop"),
+                        );
                     }
                     let ips = LeafCertSpec::parse_ip_sans(&body.ip_addrs).unwrap();
                     let signed = ca
@@ -274,7 +280,10 @@ fn k8s_sa_enroll_env_parsing_and_live_controller_tls_e2e() -> Result<()> {
                 }
                 "/v1/ctrl/discover" => {
                     let Some(peer) = req.peer else {
-                        return ControllerHttpResponse::json(401, br#"{"error":"no peer"}"#.into());
+                        return ControllerHttpResponse::json(
+                            401,
+                            crate::http_json::encode_status_error_body(401, "no peer"),
+                        );
                     };
                     assert_eq!(peer.role, PeerRole::GatewayS3);
                     assert_eq!(peer.node_id, "gw-s3-pod-0");
@@ -288,7 +297,10 @@ fn k8s_sa_enroll_env_parsing_and_live_controller_tls_e2e() -> Result<()> {
                     };
                     ControllerHttpResponse::json(200, serde_json::to_vec(&reply).unwrap())
                 }
-                _ => ControllerHttpResponse::json(404, br#"{"error":"not found"}"#.into()),
+                _ => ControllerHttpResponse::json(
+                    404,
+                    crate::http_json::encode_status_error_body(404, "not found"),
+                ),
             }
         })
     });

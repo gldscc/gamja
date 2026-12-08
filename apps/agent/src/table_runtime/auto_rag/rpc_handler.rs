@@ -14,8 +14,8 @@ use contracts::{
         AbortTransactReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
         CommitTransactReq, DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp,
         PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp, QueryReq, QueryResp,
-        ScanReq, ScanResp, TableId, TableMetricsSnapshot, TableName, TablePort, TableSchema,
-        TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
+        TableId, TableMetricsSnapshot, TableName, TablePort, TableSchema, TransactWriteReq,
+        TransactWriteResp, UpdateItemReq, UpdateItemResp,
     },
 };
 use model::{Error, Result};
@@ -91,7 +91,6 @@ impl TablePort for WeakRouterTableTarget {
         update_item(UpdateItemReq) -> UpdateItemResp;
         delete_item(DeleteItemReq) -> DeleteItemResp;
         query(QueryReq) -> QueryResp;
-        scan(ScanReq) -> ScanResp;
         batch_get(BatchGetReq) -> BatchGetResp;
         batch_write(BatchWriteReq) -> BatchWriteResp;
         transact_write(TransactWriteReq) -> TransactWriteResp;

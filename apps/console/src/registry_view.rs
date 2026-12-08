@@ -279,8 +279,8 @@ mod tests {
             BatchWriteResp, CommitTransactReq, DeleteItemReq, DeleteItemResp,
             EnsurePlatformTablesReply, EnsurePlatformTablesRequest, GetItemReq, GetItemResp,
             PlatformTableEnsurePort, PrepareTransactReq, PrepareTransactResp, PutItemReq,
-            PutItemResp, QueryReq, QueryResp, ScanReq, ScanResp, TableId, TableMetricsSnapshot,
-            TablePort, TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
+            PutItemResp, QueryReq, QueryResp, TableId, TableMetricsSnapshot, TablePort,
+            TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
         },
         test_support::MemTable,
     };
@@ -395,9 +395,6 @@ mod tests {
                 }
             }
             self.inner.query(req)
-        }
-        fn scan(&self, req: &ScanReq) -> Result<ScanResp> {
-            self.inner.scan(req)
         }
         fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
             self.inner.batch_get(req)

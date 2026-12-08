@@ -439,10 +439,6 @@ impl contracts::table::TablePort for MockPlatformTableAgent {
         Err(model::Error::NotFound)
     }
 
-    fn scan(&self, _: &contracts::table::ScanReq) -> Result<contracts::table::ScanResp> {
-        Err(model::Error::NotFound)
-    }
-
     fn batch_get(
         &self,
         _: &contracts::table::BatchGetReq,
@@ -710,13 +706,13 @@ fn start_mock_controller(
                 }
                 "/v1/ctrl/admin/execute" => {
                     let op: AdminOpRequest = serde_json::from_slice(&req.body).unwrap();
-                    if let Err(e) = op.validate() { return Chr::json(400, format!(r#"{{"error":"{e}"}}"#).into_bytes()); }
+                    if let Err(e) = op.validate() { return Chr::json(400, transport::http_json::encode_status_error_body(400, &e.to_string())); }
                     g.admin_ops.push(op.clone());
                     let detail = match &op.op {
                         AdminOpKind::AdjustScrubIops { target_node_id, iops_limit } => { g.scrub_limits.push(ScrubIopsLimitRecord { target_node_id: target_node_id.clone(), iops_limit: *iops_limit, updated_at_ms: now_ms }); format!("scrub={iops_limit}") }
                         AdminOpKind::SetRebalanceThrottle { target, mbps } => { g.throttle_limits.push(RebalanceThrottleRecord { target: target.clone(), mbps: *mbps, updated_at_ms: now_ms }); format!("throttle={mbps}") }
                         AdminOpKind::SetNodeState { target_node_id, request } => { g.agents.iter_mut().filter(|a| a.node_id == *target_node_id).for_each(|a| a.node_state = request.state); format!("state={}", request.state.as_str()) }
-                        AdminOpKind::DrainRack { rack_id, .. } => { let mut n = 0; for a in g.agents.iter_mut().filter(|a| a.rack == *rack_id) { a.node_state = NodeState::Draining; n += 1; } if n == 0 { return Chr::json(404, br#"{"error":"empty rack"}"#.to_vec()); } format!("drained {n}") }
+                        AdminOpKind::DrainRack { rack_id, .. } => { let mut n = 0; for a in g.agents.iter_mut().filter(|a| a.rack == *rack_id) { a.node_state = NodeState::Draining; n += 1; } if n == 0 { return Chr::json(404, transport::http_json::encode_status_error_body(404, "empty rack")); } format!("drained {n}") }
                         AdminOpKind::PromoteTerm { target_node_id, request } => { let rid = g.agents.iter().find(|a| a.node_id == *target_node_id).unwrap().replica_id; for gr in g.groups.iter_mut().filter(|gr| gr.group_id == request.group) { (gr.leader_replica, gr.term, gr.sub_quorum_fail_closed) = (rid, request.new_term, false); } format!("promoted {target_node_id}") }
                         _ => "ok".into(),
                     };
@@ -728,7 +724,7 @@ fn start_mock_controller(
                 "/v1/ctrl/ops/shield/worm/seal" => { let s: transport::SealWormRequest = serde_json::from_slice(&req.body).unwrap(); let lock = WormLockRecord { lock_id: s.lock_id.unwrap_or_else(|| format!("worm-{}", s.target.base_generation)), target: s.target, retain_until_ms: now_ms + s.retain_secs * 1000, sealed_at_ms: now_ms, sealed_by: s.sealed_by.unwrap_or_else(|| "autopilot".into()) }; g.sealed_worms.push(lock.clone()); ok(&lock) }
                 "/v1/ctrl/ops/shield/quarantine" => { let q: transport::QuarantineRequest = serde_json::from_slice(&req.body).unwrap(); let rec = QuarantinedPrincipal { target: q.target, incident_id: q.incident_id.unwrap_or_else(|| "inc-1".into()), quarantined_at_ms: now_ms, quarantined_by: q.quarantined_by.unwrap_or_else(|| "autopilot".into()) }; g.quarantined.push(rec.clone()); ok(&rec) }
                 "/v1/ctrl/ops/shield/worm/restore" => { let r: transport::RestoreWormRequest = serde_json::from_slice(&req.body).unwrap(); g.restored_worms.push(r.lock_id.clone()); let lock = g.sealed_worms.iter().find(|l| l.lock_id == r.lock_id).cloned().unwrap(); raw_ok(format!(r#"{{"restored":true,"target_scope":{},"target_generation":{},"lock":{},"restored_at_ms":{now_ms}}}"#, to_j(&r.target_scope.unwrap_or_else(|| lock.target.scope.clone())), r.target_generation.unwrap_or(lock.target.base_generation), to_j(&lock))) }
-                _ => Chr::json(404, br#"{"error":"not found"}"#.to_vec()),
+                _ => Chr::json(404, transport::http_json::encode_status_error_body(404, "not found")),
             }
         })
     });

@@ -3,7 +3,7 @@ use super::{
     resolve_table_branch_context,
 };
 use crate::user_table_codec::decode_cursor;
-use contracts::table::{Item, KeyScalar, TableKey, TablePort, TableSchema};
+use contracts::table::{Item, KeyScalar, TableKey, TablePort, TableScanPort, TableSchema};
 use model::{Error, Result};
 use std::collections::BTreeMap;
 use transport::AgentPool;
@@ -89,6 +89,29 @@ fn run_scan_items_traverses_and_paginates_across_split_partitions() -> Result<()
         fn query(&self, _: &QueryReq) -> Result<QueryResp> {
             Err(Error::NotFound)
         }
+        fn batch_get(&self, _: &BatchGetReq) -> Result<BatchGetResp> {
+            Err(Error::NotFound)
+        }
+        fn batch_write(&self, _: &BatchWriteReq) -> Result<BatchWriteResp> {
+            Err(Error::NotFound)
+        }
+        fn transact_write(&self, _: &TransactWriteReq) -> Result<TransactWriteResp> {
+            Err(Error::NotFound)
+        }
+        fn prepare_transact_item(&self, _: &PrepareTransactReq) -> Result<PrepareTransactResp> {
+            Err(Error::NotFound)
+        }
+        fn commit_transact(&self, _: &CommitTransactReq) -> Result<()> {
+            Ok(())
+        }
+        fn abort_transact(&self, _: &AbortTransactReq) -> Result<()> {
+            Ok(())
+        }
+        fn table_metrics(&self, _: TableId) -> Result<TableMetricsSnapshot> {
+            Err(Error::NotFound)
+        }
+    }
+    impl TableScanPort for SplitScanPort {
         fn scan(&self, req: &ScanReq) -> Result<ScanResp> {
             let start = req.exclusive_start_key.as_ref().and_then(|k| match &k.pk {
                 KeyScalar::String(s) => Some(s.as_str()),
@@ -112,27 +135,6 @@ fn run_scan_items_traverses_and_paginates_across_split_partitions() -> Result<()
                 last_evaluated_key,
                 scanned_count: take,
             })
-        }
-        fn batch_get(&self, _: &BatchGetReq) -> Result<BatchGetResp> {
-            Err(Error::NotFound)
-        }
-        fn batch_write(&self, _: &BatchWriteReq) -> Result<BatchWriteResp> {
-            Err(Error::NotFound)
-        }
-        fn transact_write(&self, _: &TransactWriteReq) -> Result<TransactWriteResp> {
-            Err(Error::NotFound)
-        }
-        fn prepare_transact_item(&self, _: &PrepareTransactReq) -> Result<PrepareTransactResp> {
-            Err(Error::NotFound)
-        }
-        fn commit_transact(&self, _: &CommitTransactReq) -> Result<()> {
-            Ok(())
-        }
-        fn abort_transact(&self, _: &AbortTransactReq) -> Result<()> {
-            Ok(())
-        }
-        fn table_metrics(&self, _: TableId) -> Result<TableMetricsSnapshot> {
-            Err(Error::NotFound)
         }
     }
     impl VectorSearchPort for SplitScanPort {
@@ -175,20 +177,14 @@ fn run_scan_items_traverses_and_paginates_across_split_partitions() -> Result<()
     let p0 = Arc::new(SplitScanPort::new(&["alpha", "beta"]));
     let p1 = Arc::new(SplitScanPort::new(&["mango", "zeta"]));
     let mtls = crate::test_mtls::get();
-    let srv0 = mtls.serve(
-        MultiplexServices::default().with_table(TableServices::from_ports(
-            p0.clone(),
-            p0.clone(),
-            p0,
-        )),
-    )?;
-    let srv1 = mtls.serve(
-        MultiplexServices::default().with_table(TableServices::from_ports(
-            p1.clone(),
-            p1.clone(),
-            p1,
-        )),
-    )?;
+    let srv0 =
+        mtls.serve(MultiplexServices::default().with_table(
+            TableServices::from_ports(p0.clone(), p0.clone(), p0.clone()).with_scan(p0),
+        ))?;
+    let srv1 =
+        mtls.serve(MultiplexServices::default().with_table(
+            TableServices::from_ports(p1.clone(), p1.clone(), p1.clone()).with_scan(p1),
+        ))?;
 
     let g0 = ReplicaGroupId([1; 16]);
     let g1 = ReplicaGroupId([2; 16]);

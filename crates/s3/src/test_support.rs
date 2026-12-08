@@ -14,8 +14,8 @@ use contracts::{
         EnsurePlatformTablesRequest, GetItemReq, GetItemResp, MAX_QUERY_LIMIT,
         PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionRange, PlatformTableClient,
         PlatformTableEnsurePort, PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp,
-        QueryReq, QueryResp, ReturnValues, ScanReq, ScanResp, TableId, TableMetricsSnapshot,
-        TableName, TablePort, TableSchema, TransactWriteReq, TransactWriteResp, UpdateItemReq,
+        QueryReq, QueryResp, ReturnValues, ScanReq, TableId, TableMetricsSnapshot, TableName,
+        TablePort, TableScanPort, TableSchema, TransactWriteReq, TransactWriteResp, UpdateItemReq,
         UpdateItemResp,
         platform_specs::{s3_multipart_spec, s3_parts_spec, s3_uploads_spec},
     },
@@ -180,11 +180,6 @@ impl TablePort for PoolTables {
         let _g = self.flush_lock.lock();
         self.sync_from_disk();
         self.inner.read().query(req)
-    }
-    fn scan(&self, req: &ScanReq) -> Result<ScanResp> {
-        let _g = self.flush_lock.lock();
-        self.sync_from_disk();
-        self.inner.read().scan(req)
     }
     fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
         let _g = self.flush_lock.lock();

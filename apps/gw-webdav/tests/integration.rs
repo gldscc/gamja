@@ -5,9 +5,8 @@ use contracts::{
     containers::{Container, Create, Directory, Kind as ContainerKind},
     files::{FileProperty, FilesPort},
     table::{
-        AttributeValue, DeleteItemReq, KeyScalar, PartitionDirectoryPort, PlatformTableClient,
-        PlatformTableEnsurePort, PutItemReq, ReturnValues, TableKey, TablePort,
-        platform_specs::shield_quarantine_spec,
+        DeleteItemReq, PartitionDirectoryPort, PlatformTableClient, PlatformTableEnsurePort,
+        PutItemReq, ReturnValues, TablePort, platform_specs::shield_quarantine_spec,
     },
     test_support::{MemFiles, MemTable},
 };
@@ -16,7 +15,6 @@ use gamja_gw_webdav::{
 };
 use model::{DatasetId, Error, Result};
 use std::{
-    collections::BTreeMap,
     io::{Cursor, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpStream},
     sync::Arc,
@@ -557,13 +555,7 @@ async fn webdav_gateway_syncs_quarantine_from_agent_and_rejects_writes_with_403(
     };
     mem_tables.put_item(&PutItemReq {
         table_id: quarantine_tid,
-        item: BTreeMap::from([
-            ("principal_id".into(), AttributeValue::S("admin".into())),
-            (
-                "record".into(),
-                AttributeValue::B(serde_json::to_vec(&q).unwrap()),
-            ),
-        ]),
+        item: contracts::shield::quarantine_record_item(&q, None)?,
         condition: None,
         return_values: ReturnValues::None,
     })?;
@@ -577,10 +569,7 @@ async fn webdav_gateway_syncs_quarantine_from_agent_and_rejects_writes_with_403(
     // 3. Clearing quarantine list restores WebDAV writes cleanly.
     mem_tables.delete_item(&DeleteItemReq {
         table_id: quarantine_tid,
-        key: TableKey {
-            pk: KeyScalar::String("admin".into()),
-            sk: None,
-        },
+        key: contracts::shield::quarantine_record_key("admin"),
         condition: None,
         return_values: ReturnValues::None,
     })?;

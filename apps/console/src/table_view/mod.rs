@@ -385,9 +385,8 @@ mod fanout_tests {
             HybridQueryResp, KeyAttribute, KeySchema, MultiVectorQueryReq, MultiVectorQueryResp,
             PartitionId, PartitionRange, PollCdcReq, PollCdcResp, PrepareTransactReq,
             PrepareTransactResp, ProvisionedThroughput, PutItemReq, PutItemResp, QueryReq,
-            QueryResp, ScanReq, ScanResp, StreamConsumerPort, TableName, TransactWriteReq,
-            TransactWriteResp, UpdateItemReq, UpdateItemResp, VectorQueryReq, VectorQueryResp,
-            VectorSearchPort,
+            QueryResp, StreamConsumerPort, TableName, TransactWriteReq, TransactWriteResp,
+            UpdateItemReq, UpdateItemResp, VectorQueryReq, VectorQueryResp, VectorSearchPort,
         },
     };
     use model::{Error, Result};
@@ -466,9 +465,6 @@ mod fanout_tests {
             Err(Error::NotFound)
         }
         fn query(&self, _: &QueryReq) -> Result<QueryResp> {
-            Err(Error::NotFound)
-        }
-        fn scan(&self, _: &ScanReq) -> Result<ScanResp> {
             Err(Error::NotFound)
         }
         fn batch_get(&self, _: &BatchGetReq) -> Result<BatchGetResp> {

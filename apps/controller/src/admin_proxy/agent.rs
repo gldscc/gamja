@@ -392,13 +392,8 @@ mod tests {
             let resp = propose_error_response(result.unwrap_err());
             assert_eq!(resp.status, 503, "never a 421 redirect");
             assert!(resp.leader_hint.is_none());
-            let reply = http_json::decode_domain_reply(resp.status, &resp.body);
-            assert!(reply.typed);
-            assert!(
-                matches!(reply.error, Error::OutcomeUnknown(_)),
-                "{:?}",
-                reply.error
-            );
+            let decoded = http_json::decode_domain_error(resp.status, &resp.body);
+            assert!(matches!(decoded, Error::OutcomeUnknown(_)), "{decoded:?}");
         }
     }
 

@@ -4,8 +4,8 @@ use auth::sigv4::sha256_hex;
 use contracts::{
     ObjectCloning, ObjectService,
     table::{
-        AttributeValue, DeleteItemReq, KeyScalar, PartitionDirectoryPort, PlatformTableClient,
-        PlatformTableEnsurePort, PutItemReq, ReturnValues, ScanReq, TableKey, TablePort,
+        DeleteItemReq, PartitionDirectoryPort, PlatformTableClient, PlatformTableEnsurePort,
+        PutItemReq, ReturnValues, ScanReq, TablePort, TableScanPort,
         platform_specs::{registry_uploads_spec, shield_quarantine_spec},
     },
     test_support::MemTable,
@@ -765,13 +765,7 @@ async fn registry_gateway_syncs_quarantine_from_agent_and_rejects_pushes_with_40
     };
     mem_tables.put_item(&PutItemReq {
         table_id: quarantine_tid,
-        item: BTreeMap::from([
-            ("principal_id".into(), AttributeValue::S("mallory".into())),
-            (
-                "record".into(),
-                AttributeValue::B(serde_json::to_vec(&q).unwrap()),
-            ),
-        ]),
+        item: contracts::shield::quarantine_record_item(&q, None)?,
         condition: None,
         return_values: ReturnValues::None,
     })?;
@@ -823,10 +817,7 @@ async fn registry_gateway_syncs_quarantine_from_agent_and_rejects_pushes_with_40
     // 3. Clearing quarantine restores pushes cleanly.
     mem_tables.delete_item(&DeleteItemReq {
         table_id: quarantine_tid,
-        key: TableKey {
-            pk: KeyScalar::String("mallory".into()),
-            sk: None,
-        },
+        key: contracts::shield::quarantine_record_key("mallory"),
         condition: None,
         return_values: ReturnValues::None,
     })?;
