@@ -5,7 +5,8 @@ use std::{collections::BTreeMap, sync::Arc};
 use async_trait::async_trait;
 use contracts::sqs::{
     ChangeMessageVisibilityReq, CreateQueueReq, DeleteMessageReq, LAMBDA_ASYNC_QUEUE_NAME,
-    MAX_VISIBILITY_TIMEOUT_SECS, ReceiveMessageReq, SendMessageReq, SqsPort,
+    MAX_VISIBILITY_TIMEOUT_SECS, ReceiveMessageReq, SYSTEM_QUEUE_NAMESPACE, SendMessageReq,
+    SqsPort,
 };
 
 use super::service_error;
@@ -16,7 +17,7 @@ use crate::{
 };
 
 /// Internal SQS namespace isolating `_gamja.lambda.*` queues from tenant queues.
-pub const LAMBDA_INTERNAL_SQS_NAMESPACE: &str = "_gamja";
+pub const LAMBDA_INTERNAL_SQS_NAMESPACE: &str = SYSTEM_QUEUE_NAMESPACE;
 /// 1 MiB queue message limit so a 256 KiB JSON payload + envelope overhead fits comfortably.
 const ASYNC_QUEUE_MAX_MESSAGE_SIZE: &str = "1048576";
 /// 24 hours retention, comfortably exceeding `MaximumEventAgeInSeconds` (6 hours).

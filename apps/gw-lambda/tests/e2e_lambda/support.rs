@@ -67,11 +67,14 @@ impl Drop for Server {
     }
 }
 
+pub type S3DrainGate = (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+
 pub struct Fixture {
     gateway: Server,
     _s3: Server,
     _sqs: Server,
     workers: Option<AsyncWorkerPool>,
+    pub s3_gate: Arc<parking_lot::Mutex<Option<S3DrainGate>>>,
     pub sqs_deliveries: Arc<parking_lot::Mutex<Vec<(String, Value)>>>,
     pub sqs_denied: Arc<parking_lot::Mutex<Vec<String>>>,
     pub async_queue: Arc<dyn AsyncInvocationQueue>,
@@ -99,7 +102,8 @@ impl Fixture {
         let authority = Authority::new(tables.clone(), auth_cfg).await.unwrap();
         setup_roles(&authority);
         let key = caller_key(&authority, pass_role).await;
-        let s3 = mock_s3(authority.clone()).await;
+        let s3_gate = Arc::new(parking_lot::Mutex::new(None));
+        let s3 = mock_s3(authority.clone(), s3_gate.clone()).await;
         let sqs_deliveries = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let sqs_denied = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let sqs_srv = mock_sqs(
@@ -160,6 +164,7 @@ impl Fixture {
             _s3: s3,
             _sqs: sqs_srv,
             workers: Some(workers),
+            s3_gate,
             sqs_deliveries,
             sqs_denied,
             async_queue,
@@ -170,10 +175,8 @@ impl Fixture {
         }
     }
 
-    pub async fn shutdown_workers(&mut self, timeout: Duration) {
-        if let Some(workers) = self.workers.take() {
-            workers.shutdown(timeout).await;
-        }
+    pub fn take_workers(&mut self) -> Option<AsyncWorkerPool> {
+        self.workers.take()
     }
 
     pub async fn request(
@@ -364,7 +367,10 @@ async fn listen() -> TcpListener {
     TcpListener::bind("127.0.0.1:0").await.unwrap()
 }
 
-async fn mock_s3(authority: Arc<Authority>) -> Server {
+async fn mock_s3(
+    authority: Arc<Authority>,
+    s3_gate: Arc<parking_lot::Mutex<Option<S3DrainGate>>>,
+) -> Server {
     let listener = listen().await;
     let addr = listener.local_addr().unwrap();
     let (stop, stopping) = watch::channel(false);
@@ -378,6 +384,7 @@ async fn mock_s3(authority: Arc<Authority>) -> Server {
         stopping,
         move |request, _| {
             let authority = Arc::clone(&authority);
+            let s3_gate = Arc::clone(&s3_gate);
             async move {
                 let (parts, body) = request.into_parts();
                 let body = collect_limited_body(body, 4096).await.unwrap();
@@ -409,6 +416,15 @@ async fn mock_s3(authority: Arc<Authority>) -> Server {
                             .await
                             .unwrap()
                         {
+                            let gate = if parts.uri.path() == "/allowed-bucket/drain-gate" {
+                                s3_gate.lock().take()
+                            } else {
+                                None
+                            };
+                            if let Some((started, release)) = gate {
+                                started.notify_one();
+                                release.notified().await;
+                            }
                             (StatusCode::OK, "secret-allowed-data")
                         } else {
                             (StatusCode::FORBIDDEN, "AccessDenied")

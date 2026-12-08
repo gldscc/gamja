@@ -8,6 +8,8 @@ use crate::{
 
 pub const SQS_QUEUES_TABLE: &str = "_gamja.sqs.queues";
 pub const SQS_MOVE_TASKS_TABLE: &str = "_gamja.sqs.move_tasks";
+/// Reserved SQS namespace for internal Gamja system queues.
+pub const SYSTEM_QUEUE_NAMESPACE: &str = "_gamja";
 /// Prefix reserved for internal Gamja system queues (never accessible to external SQS tenants).
 pub const SYSTEM_QUEUE_PREFIX: &str = "_gamja.";
 /// Prefix reserved for Lambda gateway internal queues over `:7000` SQS RPC.
@@ -21,6 +23,16 @@ pub fn is_system_queue_name(name: &str) -> bool {
 
 pub fn is_lambda_system_queue_name(name: &str) -> bool {
     name.starts_with(LAMBDA_SYSTEM_QUEUE_PREFIX)
+}
+
+/// Returns `true` when `(namespace, queue_name)` belongs to the reserved internal system scope.
+pub fn is_system_queue(namespace: &str, queue_name: &str) -> bool {
+    namespace == SYSTEM_QUEUE_NAMESPACE || is_system_queue_name(queue_name)
+}
+
+/// Returns `true` when `(namespace, queue_name)` is a Lambda internal system queue (`_gamja/_gamja.lambda.*`).
+pub fn is_lambda_system_queue(namespace: &str, queue_name: &str) -> bool {
+    namespace == SYSTEM_QUEUE_NAMESPACE && is_lambda_system_queue_name(queue_name)
 }
 
 pub const MAX_QUEUE_NAME_LEN: usize = 80;

@@ -19,7 +19,7 @@ pub use validation::{
     EXTENDED_MAX_MESSAGE_SIZE, LAMBDA_ASYNC_QUEUE_NAME, LAMBDA_SYSTEM_QUEUE_PREFIX,
     MAX_BATCH_ENTRIES, MAX_DELAY_SECS, MAX_RECEIVE_COUNT, MAX_VISIBILITY_TIMEOUT_SECS,
     MAX_WAIT_TIME_SECS, MIN_MESSAGE_SIZE, MIN_RETENTION_SECS, SQS_MOVE_TASKS_TABLE,
-    SQS_QUEUES_TABLE, SYSTEM_QUEUE_PREFIX, format_queue_arn, is_lambda_system_queue_name,
-    is_system_queue_name, parse_queue_arn, parse_queue_url_parts, platform_table_specs,
-    validate_queue_name,
+    SQS_QUEUES_TABLE, SYSTEM_QUEUE_NAMESPACE, SYSTEM_QUEUE_PREFIX, format_queue_arn,
+    is_lambda_system_queue, is_lambda_system_queue_name, is_system_queue, is_system_queue_name,
+    parse_queue_arn, parse_queue_url_parts, platform_table_specs, validate_queue_name,
 };

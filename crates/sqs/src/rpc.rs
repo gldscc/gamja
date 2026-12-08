@@ -1,13 +1,12 @@
 //! `:7000` `/v1/sqs/*` `RpcServiceExtension` mounting [`SqsEngine`] on `MultiplexRouter`.
 
-use crate::SqsEngine;
+use crate::{SqsEngine, rpc_authz::authorize_sqs_rpc_request};
 use bytes::Bytes;
 use contracts::sqs::{
     SqsPort, SqsRpcRequest, SqsRpcResponse, decode_rpc_request, encode_rpc_response,
-    is_lambda_system_queue_name, is_system_queue_name, parse_queue_url_parts,
 };
-use model::{Error, Result, io::Class};
-use pki::{PeerPrincipal, PeerRole};
+use model::{Result, io::Class};
+use pki::PeerRole;
 use std::sync::Arc;
 use transport::{
     CustomRouteHandler, ExtensionContext, ExtensionRbacPolicy, ExtensionRoute, MultiplexRouter,
@@ -125,78 +124,12 @@ impl CustomRouteHandler for SqsRouteHandler {
         let engine = Arc::clone(&self.engine);
         Box::pin(async move {
             let req = decode_rpc_request(&ctx.body)?;
-            authorize_sqs_rpc_request(ctx.peer.as_ref(), &req)?;
+            authorize_sqs_rpc_request(&engine, ctx.peer.as_ref(), &req)?;
             let resp = dispatch_request(&engine, &ctx.path, req).await?;
             let encoded = encode_rpc_response(&resp)?;
             Ok(Bytes::from(encoded))
         })
     }
-}
-
-/// Enforce peer-role queue-scope isolation on `:7000` `/v1/sqs/*` RPCs.
-///
-/// - [`PeerRole::GatewayLambda`] is strictly restricted to `_gamja.lambda.*` internal system queues;
-///   any tenant queue or non-scoped admin operation fails closed with [`Error::Unauthorized`].
-/// - [`PeerRole::GatewaySqs`] cannot access `_gamja.*` internal system queues.
-pub(crate) fn authorize_sqs_rpc_request(
-    peer: Option<&PeerPrincipal>,
-    req: &SqsRpcRequest,
-) -> Result<()> {
-    let Some(peer) = peer else {
-        return Ok(());
-    };
-    match peer.role {
-        PeerRole::GatewayLambda => {
-            let queue_name = extract_request_queue_name(req).ok_or(Error::Unauthorized)?;
-            if !is_lambda_system_queue_name(&queue_name) {
-                return Err(Error::Unauthorized);
-            }
-            Ok(())
-        }
-        PeerRole::GatewaySqs => {
-            if let Some(queue_name) = extract_request_queue_name(req)
-                && is_system_queue_name(&queue_name)
-            {
-                return Err(Error::Unauthorized);
-            }
-            Ok(())
-        }
-        _ => Ok(()),
-    }
-}
-
-/// Extract the target queue name from a queue-scoped SQS RPC request.
-/// Returns `None` for non-queue-scoped or admin operations that `GatewayLambda` may not invoke.
-fn extract_request_queue_name(req: &SqsRpcRequest) -> Option<String> {
-    let queue_url = match req {
-        SqsRpcRequest::CreateQueue(r) => return Some(r.queue_name.clone()),
-        SqsRpcRequest::GetQueueUrl(r) => return Some(r.queue_name.clone()),
-        SqsRpcRequest::SendMessage(r) => &r.queue_url,
-        SqsRpcRequest::SendMessageBatch(r) => &r.queue_url,
-        SqsRpcRequest::ReceiveMessage(r) => &r.queue_url,
-        SqsRpcRequest::DeleteMessage(r) => &r.queue_url,
-        SqsRpcRequest::DeleteMessageBatch(r) => &r.queue_url,
-        SqsRpcRequest::ChangeMessageVisibility(r) => &r.queue_url,
-        SqsRpcRequest::ChangeMessageVisibilityBatch(r) => &r.queue_url,
-        SqsRpcRequest::GetQueueAttributes(r) => &r.queue_url,
-        SqsRpcRequest::SetQueueAttributes(r) => &r.queue_url,
-        SqsRpcRequest::PurgeQueue(r) => &r.queue_url,
-        SqsRpcRequest::DeleteQueue(r) => &r.queue_url,
-        SqsRpcRequest::GetQueueAuthzInfo { queue_url } => queue_url,
-        SqsRpcRequest::ListQueues(_)
-        | SqsRpcRequest::AddPermission(_)
-        | SqsRpcRequest::RemovePermission(_)
-        | SqsRpcRequest::TagQueue(_)
-        | SqsRpcRequest::UntagQueue(_)
-        | SqsRpcRequest::ListQueueTags(_)
-        | SqsRpcRequest::ListDeadLetterSourceQueues(_)
-        | SqsRpcRequest::StartMessageMoveTask(_)
-        | SqsRpcRequest::CancelMessageMoveTask(_)
-        | SqsRpcRequest::ListMessageMoveTasks(_) => return None,
-    };
-    parse_queue_url_parts(queue_url, "root")
-        .ok()
-        .map(|(_, queue_name)| queue_name)
 }
 
 fn map_res<T>(
@@ -308,10 +241,69 @@ async fn dispatch_request(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use contracts::sqs::{
-        ChangeMessageVisibilityReq, CreateQueueReq, DeleteMessageReq, GetQueueUrlReq,
-        ListQueuesReq, ReceiveMessageReq, SendMessageReq, TagQueueReq,
+    use crate::SqsConfig;
+    use contracts::{
+        slab::{CompactReport, ExtentPtr, SlabPort},
+        sqs::{
+            AddPermissionReq, CancelMessageMoveTaskReq, ChangeMessageVisibilityBatchReq,
+            ChangeMessageVisibilityReq, CreateQueueReq, DeleteMessageBatchReq, DeleteMessageReq,
+            DeleteQueueReq, GetQueueAttributesReq, GetQueueUrlReq, LAMBDA_ASYNC_QUEUE_NAME,
+            ListDeadLetterSourceQueuesReq, ListMessageMoveTasksReq, ListQueueTagsReq,
+            ListQueuesReq, PurgeQueueReq, ReceiveMessageReq, RemovePermissionReq,
+            SYSTEM_QUEUE_NAMESPACE, SendMessageBatchReq, SendMessageReq, SetQueueAttributesReq,
+            StartMessageMoveTaskReq, TagQueueReq, UntagQueueReq, decode_rpc_response,
+            encode_rpc_request, format_queue_arn,
+        },
     };
+    use model::{Error, cdc::Sketch};
+    use pki::PeerPrincipal;
+    use std::{collections::BTreeMap, io::Read};
+    use table::engine::TableEngine;
+    use volume::{Limits, Store, device::Group};
+
+    struct InlineSlab;
+    impl SlabPort for InlineSlab {
+        fn put(&self, _: &[u8]) -> Result<ExtentPtr> {
+            unreachable!()
+        }
+        fn put_batch(&self, _: &[(&[u8], Sketch)]) -> Result<Vec<ExtentPtr>> {
+            unreachable!()
+        }
+        fn put_stream(&self, _: &mut dyn Read) -> Result<Vec<ExtentPtr>> {
+            unreachable!()
+        }
+        fn put_aligned(&self, _: &[u8], _: usize) -> Result<Vec<ExtentPtr>> {
+            unreachable!()
+        }
+        fn pin(&self, _: &ExtentPtr) -> Result<ExtentPtr> {
+            unreachable!()
+        }
+        fn get(&self, _: &ExtentPtr) -> Result<Bytes> {
+            unreachable!()
+        }
+        fn get_batch(&self, _: &[ExtentPtr]) -> Result<Vec<Bytes>> {
+            unreachable!()
+        }
+        fn release(&self, _: &ExtentPtr) -> Result<()> {
+            unreachable!()
+        }
+        fn compact(&self) -> Result<CompactReport> {
+            unreachable!()
+        }
+    }
+
+    fn open_test_engine() -> (tempfile::TempDir, Arc<SqsEngine>, SqsRouteHandler) {
+        let dir = tempfile::tempdir().unwrap();
+        let group = Group::create_image(dir.path().join("sqs.img"), 32 << 20).unwrap();
+        let store = Arc::new(Store::new(group, Limits::default()).unwrap());
+        let slab: Arc<dyn SlabPort> = Arc::new(InlineSlab);
+        let tables = Arc::new(TableEngine::new(store.clone(), slab.clone()));
+        let engine = SqsEngine::open(store, slab, tables.clone(), tables, SqsConfig::default());
+        let handler = SqsRouteHandler {
+            engine: Arc::clone(&engine),
+        };
+        (dir, engine, handler)
+    }
 
     fn peer(role: PeerRole) -> PeerPrincipal {
         PeerPrincipal {
@@ -321,97 +313,414 @@ mod tests {
         }
     }
 
-    #[test]
-    fn gateway_lambda_allowed_only_on_lambda_system_queues() {
-        let lambda = peer(PeerRole::GatewayLambda);
-        let ok_reqs = [
+    async fn call_rpc(
+        handler: &SqsRouteHandler,
+        role: PeerRole,
+        req: &SqsRpcRequest,
+    ) -> Result<SqsRpcResponse> {
+        let body = Bytes::from(encode_rpc_request(req)?);
+        let raw = handler
+            .handle(ExtensionContext {
+                path: "/v1/sqs/test".into(),
+                headers: Default::default(),
+                peer: Some(peer(role)),
+                fingerprint: Some([0u8; 16]),
+                body,
+            })
+            .await?;
+        decode_rpc_response(&raw)
+    }
+
+    #[tokio::test]
+    async fn gateway_lambda_scope_enforces_namespace_prefix_ops_and_redrive() {
+        let (_dir, _engine, handler) = open_test_engine();
+        let sys_url = format!("/{SYSTEM_QUEUE_NAMESPACE}/{LAMBDA_ASYNC_QUEUE_NAME}");
+
+        // 1. Minimal required operations succeed on (_gamja, _gamja.lambda.async).
+        let created = call_rpc(
+            &handler,
+            PeerRole::GatewayLambda,
+            &SqsRpcRequest::CreateQueue(CreateQueueReq {
+                namespace: SYSTEM_QUEUE_NAMESPACE.into(),
+                queue_name: LAMBDA_ASYNC_QUEUE_NAME.into(),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(created, SqsRpcResponse::CreateQueue(_)));
+
+        assert!(matches!(
+            call_rpc(
+                &handler,
+                PeerRole::GatewayLambda,
+                &SqsRpcRequest::GetQueueUrl(GetQueueUrlReq {
+                    namespace: SYSTEM_QUEUE_NAMESPACE.into(),
+                    queue_name: LAMBDA_ASYNC_QUEUE_NAME.into(),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap(),
+            SqsRpcResponse::GetQueueUrl(_)
+        ));
+        assert!(matches!(
+            call_rpc(
+                &handler,
+                PeerRole::GatewayLambda,
+                &SqsRpcRequest::SendMessage(SendMessageReq {
+                    queue_url: sys_url.clone(),
+                    message_body: r#"{"ok":true}"#.into(),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap(),
+            SqsRpcResponse::SendMessage(_)
+        ));
+        let received = call_rpc(
+            &handler,
+            PeerRole::GatewayLambda,
+            &SqsRpcRequest::ReceiveMessage(ReceiveMessageReq {
+                queue_url: sys_url.clone(),
+                max_number_of_messages: Some(1),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let SqsRpcResponse::ReceiveMessage(recv) = received else {
+            panic!("expected ReceiveMessage response");
+        };
+        let rh = recv.messages[0].receipt_handle.clone();
+        assert!(matches!(
+            call_rpc(
+                &handler,
+                PeerRole::GatewayLambda,
+                &SqsRpcRequest::ChangeMessageVisibility(ChangeMessageVisibilityReq {
+                    queue_url: sys_url.clone(),
+                    receipt_handle: rh.clone(),
+                    visibility_timeout: 10,
+                }),
+            )
+            .await
+            .unwrap(),
+            SqsRpcResponse::Ack
+        ));
+        assert!(matches!(
+            call_rpc(
+                &handler,
+                PeerRole::GatewayLambda,
+                &SqsRpcRequest::DeleteMessage(DeleteMessageReq {
+                    queue_url: sys_url.clone(),
+                    receipt_handle: rh,
+                }),
+            )
+            .await
+            .unwrap(),
+            SqsRpcResponse::Ack
+        ));
+
+        // 2. Out-of-scope namespaces, prefixes, redrive associations, and non-required ops fail closed.
+        let tenant_arn = format_queue_arn("us-east-1", "root", "tenant-dlq");
+        let sys_arn =
+            format_queue_arn("us-east-1", SYSTEM_QUEUE_NAMESPACE, LAMBDA_ASYNC_QUEUE_NAME);
+        let mut bad_redrive = BTreeMap::new();
+        bad_redrive.insert(
+            "RedrivePolicy".into(),
+            format!(r#"{{"deadLetterTargetArn":"{tenant_arn}","maxReceiveCount":1}}"#),
+        );
+        let denied = [
+            // Wrong namespace despite _gamja.lambda.* name.
             SqsRpcRequest::CreateQueue(CreateQueueReq {
-                namespace: "_gamja".into(),
-                queue_name: "_gamja.lambda.async".into(),
+                namespace: "root".into(),
+                queue_name: LAMBDA_ASYNC_QUEUE_NAME.into(),
                 ..Default::default()
             }),
             SqsRpcRequest::GetQueueUrl(GetQueueUrlReq {
-                namespace: "_gamja".into(),
-                queue_name: "_gamja.lambda.async".into(),
-                ..Default::default()
+                namespace: SYSTEM_QUEUE_NAMESPACE.into(),
+                queue_name: LAMBDA_ASYNC_QUEUE_NAME.into(),
+                queue_owner_aws_account_id: Some("root".into()),
             }),
             SqsRpcRequest::SendMessage(SendMessageReq {
-                queue_url: "http://127.0.0.1:8085/_gamja/_gamja.lambda.async".into(),
-                message_body: "{}".into(),
+                queue_url: format!("/root/{LAMBDA_ASYNC_QUEUE_NAME}"),
+                message_body: "x".into(),
+                ..Default::default()
+            }),
+            // Wrong prefix despite _gamja namespace.
+            SqsRpcRequest::CreateQueue(CreateQueueReq {
+                namespace: SYSTEM_QUEUE_NAMESPACE.into(),
+                queue_name: "_gamja.other.queue".into(),
                 ..Default::default()
             }),
             SqsRpcRequest::ReceiveMessage(ReceiveMessageReq {
-                queue_url: "/_gamja/_gamja.lambda.async".into(),
+                queue_url: format!("/{SYSTEM_QUEUE_NAMESPACE}/orders"),
                 ..Default::default()
             }),
-            SqsRpcRequest::DeleteMessage(DeleteMessageReq {
-                queue_url: "/_gamja/_gamja.lambda.async".into(),
-                receipt_handle: "rh-1".into(),
+            // Cross-scope RedrivePolicy on CreateQueue.
+            SqsRpcRequest::CreateQueue(CreateQueueReq {
+                namespace: SYSTEM_QUEUE_NAMESPACE.into(),
+                queue_name: "_gamja.lambda.dlq".into(),
+                attributes: bad_redrive,
+                ..Default::default()
             }),
-            SqsRpcRequest::ChangeMessageVisibility(ChangeMessageVisibilityReq {
-                queue_url: "/_gamja/_gamja.lambda.async".into(),
-                receipt_handle: "rh-1".into(),
-                visibility_timeout: 60,
+            // Non-required operations rejected even on (_gamja, _gamja.lambda.async).
+            SqsRpcRequest::SetQueueAttributes(SetQueueAttributesReq {
+                queue_url: sys_url.clone(),
+                attributes: BTreeMap::new(),
             }),
+            SqsRpcRequest::GetQueueAttributes(GetQueueAttributesReq {
+                queue_url: sys_url.clone(),
+                attribute_names: vec![],
+            }),
+            SqsRpcRequest::DeleteQueue(DeleteQueueReq {
+                queue_url: sys_url.clone(),
+            }),
+            SqsRpcRequest::PurgeQueue(PurgeQueueReq {
+                queue_url: sys_url.clone(),
+            }),
+            SqsRpcRequest::SendMessageBatch(SendMessageBatchReq {
+                queue_url: sys_url.clone(),
+                entries: vec![],
+            }),
+            SqsRpcRequest::DeleteMessageBatch(DeleteMessageBatchReq {
+                queue_url: sys_url.clone(),
+                entries: vec![],
+            }),
+            SqsRpcRequest::ChangeMessageVisibilityBatch(ChangeMessageVisibilityBatchReq {
+                queue_url: sys_url.clone(),
+                entries: vec![],
+            }),
+            SqsRpcRequest::ListQueues(ListQueuesReq {
+                namespace: SYSTEM_QUEUE_NAMESPACE.into(),
+                ..Default::default()
+            }),
+            SqsRpcRequest::AddPermission(AddPermissionReq {
+                queue_url: sys_url.clone(),
+                ..Default::default()
+            }),
+            SqsRpcRequest::RemovePermission(RemovePermissionReq {
+                queue_url: sys_url.clone(),
+                ..Default::default()
+            }),
+            SqsRpcRequest::TagQueue(TagQueueReq {
+                queue_url: sys_url.clone(),
+                ..Default::default()
+            }),
+            SqsRpcRequest::UntagQueue(UntagQueueReq {
+                queue_url: sys_url.clone(),
+                ..Default::default()
+            }),
+            SqsRpcRequest::ListQueueTags(ListQueueTagsReq {
+                queue_url: sys_url.clone(),
+            }),
+            SqsRpcRequest::ListDeadLetterSourceQueues(ListDeadLetterSourceQueuesReq {
+                queue_url: sys_url.clone(),
+                ..Default::default()
+            }),
+            SqsRpcRequest::StartMessageMoveTask(StartMessageMoveTaskReq {
+                source_arn: sys_arn.clone(),
+                ..Default::default()
+            }),
+            SqsRpcRequest::ListMessageMoveTasks(ListMessageMoveTasksReq {
+                source_arn: sys_arn,
+                ..Default::default()
+            }),
+            SqsRpcRequest::CancelMessageMoveTask(CancelMessageMoveTaskReq {
+                task_handle: "any".into(),
+            }),
+            SqsRpcRequest::GetQueueAuthzInfo { queue_url: sys_url },
         ];
-        for req in &ok_reqs {
-            assert!(authorize_sqs_rpc_request(Some(&lambda), req).is_ok());
+        for req in &denied {
+            assert!(
+                matches!(
+                    call_rpc(&handler, PeerRole::GatewayLambda, req).await,
+                    Err(Error::Unauthorized)
+                ),
+                "GatewayLambda unexpectedly allowed for {req:?}"
+            );
         }
+    }
 
-        let denied_reqs = [
+    #[tokio::test]
+    async fn tenant_gateways_cannot_touch_internal_system_queues_across_all_ops() {
+        let (_dir, engine, handler) = open_test_engine();
+        let sys_url = format!("/{SYSTEM_QUEUE_NAMESPACE}/{LAMBDA_ASYNC_QUEUE_NAME}");
+        let sys_arn =
+            format_queue_arn("us-east-1", SYSTEM_QUEUE_NAMESPACE, LAMBDA_ASYNC_QUEUE_NAME);
+        let tenant_url = "/root/orders".to_owned();
+        let tenant_arn = format_queue_arn("us-east-1", "root", "orders");
+
+        // Provision the internal queue and a tenant queue.
+        call_rpc(
+            &handler,
+            PeerRole::GatewayLambda,
+            &SqsRpcRequest::CreateQueue(CreateQueueReq {
+                namespace: SYSTEM_QUEUE_NAMESPACE.into(),
+                queue_name: LAMBDA_ASYNC_QUEUE_NAME.into(),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        call_rpc(
+            &handler,
+            PeerRole::GatewaySqs,
+            &SqsRpcRequest::CreateQueue(CreateQueueReq {
+                namespace: "root".into(),
+                queue_name: "orders".into(),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        // Create a real move task on the system queue via Controller so CancelMessageMoveTask is tested against a live handle.
+        let sys_move_handle = match call_rpc(
+            &handler,
+            PeerRole::Controller,
+            &SqsRpcRequest::StartMessageMoveTask(StartMessageMoveTaskReq {
+                source_arn: sys_arn.clone(),
+                destination_arn: Some(sys_arn.clone()),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap()
+        {
+            SqsRpcResponse::StartMessageMoveTask(r) => r.task_handle,
+            other => panic!("unexpected response: {other:?}"),
+        };
+        let _ = engine;
+
+        let mut redrive_to_sys = BTreeMap::new();
+        redrive_to_sys.insert(
+            "RedrivePolicy".into(),
+            format!(r#"{{"deadLetterTargetArn":"{sys_arn}","maxReceiveCount":1}}"#),
+        );
+        let mut allow_sys = BTreeMap::new();
+        allow_sys.insert(
+            "RedriveAllowPolicy".into(),
+            format!(r#"{{"redrivePermission":"byQueue","sourceQueueArns":["{sys_arn}"]}}"#),
+        );
+
+        let denied = [
+            SqsRpcRequest::CreateQueue(CreateQueueReq {
+                namespace: SYSTEM_QUEUE_NAMESPACE.into(),
+                queue_name: "anything".into(),
+                ..Default::default()
+            }),
             SqsRpcRequest::CreateQueue(CreateQueueReq {
                 namespace: "root".into(),
-                queue_name: "tenant-orders".into(),
+                queue_name: LAMBDA_ASYNC_QUEUE_NAME.into(),
                 ..Default::default()
             }),
-            SqsRpcRequest::SendMessage(SendMessageReq {
-                queue_url: "http://127.0.0.1:8085/root/tenant-orders".into(),
-                message_body: "{}".into(),
+            SqsRpcRequest::CreateQueue(CreateQueueReq {
+                namespace: "root".into(),
+                queue_name: "tenant-linked".into(),
+                attributes: redrive_to_sys.clone(),
                 ..Default::default()
             }),
-            SqsRpcRequest::ReceiveMessage(ReceiveMessageReq {
-                queue_url: "/root/_gamja.other.queue".into(),
-                ..Default::default()
+            SqsRpcRequest::SetQueueAttributes(SetQueueAttributesReq {
+                queue_url: tenant_url.clone(),
+                attributes: redrive_to_sys,
             }),
-            SqsRpcRequest::SendMessage(SendMessageReq {
-                queue_url: "".into(),
-                message_body: "{}".into(),
+            SqsRpcRequest::SetQueueAttributes(SetQueueAttributesReq {
+                queue_url: tenant_url.clone(),
+                attributes: allow_sys,
+            }),
+            SqsRpcRequest::GetQueueUrl(GetQueueUrlReq {
+                namespace: "root".into(),
+                queue_name: LAMBDA_ASYNC_QUEUE_NAME.into(),
+                queue_owner_aws_account_id: Some(SYSTEM_QUEUE_NAMESPACE.into()),
+            }),
+            SqsRpcRequest::ListQueues(ListQueuesReq {
+                namespace: SYSTEM_QUEUE_NAMESPACE.into(),
                 ..Default::default()
             }),
             SqsRpcRequest::ListQueues(ListQueuesReq {
                 namespace: "root".into(),
+                queue_name_prefix: Some("_gamja.".into()),
+                ..Default::default()
+            }),
+            SqsRpcRequest::AddPermission(AddPermissionReq {
+                queue_url: sys_url.clone(),
+                ..Default::default()
+            }),
+            SqsRpcRequest::RemovePermission(RemovePermissionReq {
+                queue_url: sys_url.clone(),
                 ..Default::default()
             }),
             SqsRpcRequest::TagQueue(TagQueueReq {
-                queue_url: "/_gamja/_gamja.lambda.async".into(),
+                queue_url: sys_url.clone(),
+                ..Default::default()
+            }),
+            SqsRpcRequest::UntagQueue(UntagQueueReq {
+                queue_url: sys_url.clone(),
+                ..Default::default()
+            }),
+            SqsRpcRequest::ListQueueTags(ListQueueTagsReq {
+                queue_url: sys_url.clone(),
+            }),
+            SqsRpcRequest::ListDeadLetterSourceQueues(ListDeadLetterSourceQueuesReq {
+                queue_url: sys_url.clone(),
+                ..Default::default()
+            }),
+            SqsRpcRequest::StartMessageMoveTask(StartMessageMoveTaskReq {
+                source_arn: sys_arn.clone(),
+                ..Default::default()
+            }),
+            SqsRpcRequest::StartMessageMoveTask(StartMessageMoveTaskReq {
+                source_arn: tenant_arn,
+                destination_arn: Some(sys_arn.clone()),
+                ..Default::default()
+            }),
+            SqsRpcRequest::ListMessageMoveTasks(ListMessageMoveTasksReq {
+                source_arn: sys_arn,
+                ..Default::default()
+            }),
+            SqsRpcRequest::CancelMessageMoveTask(CancelMessageMoveTaskReq {
+                task_handle: sys_move_handle,
+            }),
+            SqsRpcRequest::CancelMessageMoveTask(CancelMessageMoveTaskReq {
+                task_handle: "unresolved-handle".into(),
+            }),
+            SqsRpcRequest::GetQueueAuthzInfo {
+                queue_url: sys_url.clone(),
+            },
+            SqsRpcRequest::SendMessage(SendMessageReq {
+                queue_url: "".into(),
+                message_body: "bad".into(),
                 ..Default::default()
             }),
         ];
-        for req in &denied_reqs {
-            assert!(matches!(
-                authorize_sqs_rpc_request(Some(&lambda), req),
-                Err(Error::Unauthorized)
-            ));
+
+        for role in [PeerRole::GatewaySqs, PeerRole::GatewayS3] {
+            for req in &denied {
+                assert!(
+                    matches!(
+                        call_rpc(&handler, role, req).await,
+                        Err(Error::Unauthorized)
+                    ),
+                    "{role:?} unexpectedly allowed for {req:?}"
+                );
+            }
         }
-    }
 
-    #[test]
-    fn gateway_sqs_cannot_access_internal_system_queues() {
-        let sqs_gw = peer(PeerRole::GatewaySqs);
-        let tenant = SqsRpcRequest::SendMessage(SendMessageReq {
-            queue_url: "/root/orders".into(),
-            message_body: "ok".into(),
-            ..Default::default()
-        });
-        assert!(authorize_sqs_rpc_request(Some(&sqs_gw), &tenant).is_ok());
-
-        let system = SqsRpcRequest::ReceiveMessage(ReceiveMessageReq {
-            queue_url: "/_gamja/_gamja.lambda.async".into(),
-            ..Default::default()
-        });
+        // Legitimate tenant operations still succeed.
         assert!(matches!(
-            authorize_sqs_rpc_request(Some(&sqs_gw), &system),
-            Err(Error::Unauthorized)
+            call_rpc(
+                &handler,
+                PeerRole::GatewaySqs,
+                &SqsRpcRequest::SendMessage(SendMessageReq {
+                    queue_url: tenant_url,
+                    message_body: "ok".into(),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap(),
+            SqsRpcResponse::SendMessage(_)
         ));
     }
 }

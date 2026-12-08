@@ -269,6 +269,10 @@ async fn async_destination_dispatch_enforces_execution_role_sqs_iam() {
 #[tokio::test]
 async fn async_worker_pool_drains_in_flight_invocation_on_shutdown() {
     let mut fixture = Fixture::start(PassRole::Lambda).await;
+    let started = std::sync::Arc::new(tokio::sync::Notify::new());
+    let release = std::sync::Arc::new(tokio::sync::Notify::new());
+    *fixture.s3_gate.lock() = Some((started.clone(), release.clone()));
+
     assert_status(
         &fixture
             .create(
@@ -277,7 +281,10 @@ async fn async_worker_pool_drains_in_flight_invocation_on_shutdown() {
                 5,
                 &[(
                     "index.js",
-                    "exports.handler = async () => { const end = Date.now() + 200; while (Date.now() < end) {} return { drained: true }; };",
+                    r#"exports.handler = async () => {
+                        const r = await gamja.fetchInternal("s3", "/allowed-bucket/drain-gate");
+                        return { drained: true, status: r.status };
+                    };"#,
                 )],
             )
             .await,
@@ -314,11 +321,26 @@ async fn async_worker_pool_drains_in_flight_invocation_on_shutdown() {
         StatusCode::ACCEPTED,
     );
 
-    // Give the worker a moment to pick up the message, then initiate graceful shutdown.
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    fixture.shutdown_workers(Duration::from_secs(5)).await;
+    // Deterministically wait until the V8 invocation is actively executing in-flight.
+    tokio::time::timeout(Duration::from_secs(10), started.notified())
+        .await
+        .expect("timed out waiting for in-flight async invocation to start");
+
+    let workers = fixture.take_workers().expect("workers running");
+    let shutdown_task = tokio::spawn(workers.shutdown(Duration::from_secs(5)));
+    tokio::task::yield_now().await;
+    assert!(
+        !shutdown_task.is_finished(),
+        "shutdown returned before in-flight async invocation completed"
+    );
+
+    release.notify_one();
+    shutdown_task.await.unwrap();
 
     let deliveries = fixture.sqs_deliveries.lock().clone();
     assert_eq!(deliveries.len(), 1);
-    assert_eq!(deliveries[0].1["responsePayload"], json!({"drained": true}));
+    assert_eq!(
+        deliveries[0].1["responsePayload"],
+        json!({"drained": true, "status": 200})
+    );
 }
