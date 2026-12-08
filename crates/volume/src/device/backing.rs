@@ -44,6 +44,39 @@ impl Store {
             .set(expected.clone())
             .map_err(|_| Error::Conflict("Store backing devices are already approved".into()))
     }
+
+    /// Verify that the Store has recorded backing approval and that `file` resides on an
+    /// approved physical backing device.
+    pub(crate) fn verify_approved_backing(&self, file: &super::IoFile) -> Result<()> {
+        let approved = self.inner.journal.approved_backings.get().ok_or_else(|| {
+            Error::Conflict(
+                "Store backing devices must be approved before opening embedded journals".into(),
+            )
+        })?;
+        verify_backing_in_approved(approved, file.stable_backing_id().as_deref())
+    }
+
+    /// Verify that `container` resides on a backing device approved for this Store.
+    pub(crate) fn verify_approved_container(
+        &self,
+        container: &crate::block_container::BlockContainer,
+    ) -> Result<()> {
+        self.verify_approved_backing(container.file())
+    }
+}
+
+fn verify_backing_in_approved(approved: &BTreeSet<String>, candidate: Option<&str>) -> Result<()> {
+    let Some(backing_id) = candidate else {
+        return Err(Error::Conflict(
+            "embedded journal container has unknown backing identity".into(),
+        ));
+    };
+    if !approved.contains(backing_id) {
+        return Err(Error::Conflict(
+            "embedded journal container backing does not match approved Store identities".into(),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -154,5 +187,19 @@ mod tests {
         assert!(wwid_id("naa.01\n23").is_none());
         assert!(wwid_id(&"a".repeat(257)).is_none());
         Ok(())
+    }
+
+    #[test]
+    fn backing_approval_check_rejects_unknown_and_mismatched_identities() {
+        let approved = BTreeSet::from(["wwid-approved".to_owned()]);
+        assert!(matches!(
+            verify_backing_in_approved(&approved, None),
+            Err(Error::Conflict(_))
+        ));
+        assert!(matches!(
+            verify_backing_in_approved(&approved, Some("wwid-other")),
+            Err(Error::Conflict(_))
+        ));
+        assert!(verify_backing_in_approved(&approved, Some("wwid-approved")).is_ok());
     }
 }

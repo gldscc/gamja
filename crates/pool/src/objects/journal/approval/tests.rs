@@ -64,6 +64,10 @@ fn exact_key_orders_conditions_without_holding_another_key_and_recovers() -> Res
         volume::device::Group::open(std::slice::from_ref(&image))?,
         Limits::default(),
     )?;
+    let backings = store
+        .stable_backing_ids()?
+        .expect("image store has stable backing id");
+    store.approve_backings(&backings)?;
     let pool = Pool::from_open_store(store, None)?;
     let view = View::new(pool.store.clone())?;
     let container = pool.store.block_container();
@@ -178,6 +182,10 @@ fn exact_key_orders_conditions_without_holding_another_key_and_recovers() -> Res
     drop((executor, view, pool));
 
     let store = Pool::open_store(volume::device::Group::open(&[image])?, Limits::default())?;
+    let backings = store
+        .stable_backing_ids()?
+        .expect("image store has stable backing id");
+    store.approve_backings(&backings)?;
     let pool = Pool::from_open_store(store, None)?;
     let view = View::new(pool.store.clone())?;
     let container = pool.store.block_container();

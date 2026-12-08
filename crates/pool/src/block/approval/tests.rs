@@ -62,6 +62,10 @@ fn approve_block_writes(dir: &Path, acknowledged: impl FnOnce() -> Result<()>) -
         Group::create_image(dir.join("pool"), 64 << 20)?,
         Limits::default(),
     )?);
+    let backings = store
+        .stable_backing_ids()?
+        .expect("image store has stable backing id");
+    store.approve_backings(&backings)?;
     let owner = NativeBlockShard::new_for_test(store.clone(), SHARD);
     owner.create_volume(VOLUME, EPOCH, (4 * SECTOR_BYTES) as u64)?;
     owner.attach(VOLUME, EPOCH, GRANT)?;
@@ -205,6 +209,10 @@ fn block_range_recovers_acknowledged_discard_after_sigkill() -> Result<()> {
         Group::open(&[dir.path().join("pool")])?,
         Limits::default(),
     )?);
+    let backings = store
+        .stable_backing_ids()?
+        .expect("image store has stable backing id");
+    store.approve_backings(&backings)?;
     let owner = NativeBlockShard::new_for_test(store.clone(), SHARD);
     let view = View::new(store.clone())?;
     let container = store.block_container();

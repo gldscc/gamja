@@ -8,6 +8,32 @@ use crate::{
 
 pub const SQS_QUEUES_TABLE: &str = "_gamja.sqs.queues";
 pub const SQS_MOVE_TASKS_TABLE: &str = "_gamja.sqs.move_tasks";
+/// Reserved SQS namespace for internal Gamja system queues.
+pub const SYSTEM_QUEUE_NAMESPACE: &str = "_gamja";
+/// Prefix reserved for internal Gamja system queues (never accessible to external SQS tenants).
+pub const SYSTEM_QUEUE_PREFIX: &str = "_gamja.";
+/// Prefix reserved for Lambda gateway internal queues over `:7000` SQS RPC.
+pub const LAMBDA_SYSTEM_QUEUE_PREFIX: &str = "_gamja.lambda.";
+/// Internal SQS queue backing Lambda asynchronous (`InvocationType=Event`) invocations.
+pub const LAMBDA_ASYNC_QUEUE_NAME: &str = "_gamja.lambda.async";
+
+pub fn is_system_queue_name(name: &str) -> bool {
+    name.starts_with(SYSTEM_QUEUE_PREFIX)
+}
+
+pub fn is_lambda_system_queue_name(name: &str) -> bool {
+    name.starts_with(LAMBDA_SYSTEM_QUEUE_PREFIX)
+}
+
+/// Returns `true` when `(namespace, queue_name)` belongs to the reserved internal system scope.
+pub fn is_system_queue(namespace: &str, queue_name: &str) -> bool {
+    namespace == SYSTEM_QUEUE_NAMESPACE || is_system_queue_name(queue_name)
+}
+
+/// Returns `true` when `(namespace, queue_name)` is a Lambda internal system queue (`_gamja/_gamja.lambda.*`).
+pub fn is_lambda_system_queue(namespace: &str, queue_name: &str) -> bool {
+    namespace == SYSTEM_QUEUE_NAMESPACE && is_lambda_system_queue_name(queue_name)
+}
 
 pub const MAX_QUEUE_NAME_LEN: usize = 80;
 pub const MAX_DELAY_SECS: u32 = 900;
@@ -26,12 +52,32 @@ pub const MAX_TAGS_PER_QUEUE: usize = 50;
 pub const MAX_MESSAGE_ATTRIBUTES: usize = 10;
 pub const MAX_BATCH_ENTRY_ID_LEN: usize = 80;
 
-/// Validate AWS SQS queue name (`1..=80` `[A-Za-z0-9_-]`, plus `.fifo` suffix if FIFO).
+/// Validate AWS SQS queue name (`1..=80` `[A-Za-z0-9_-]`, plus `.fifo` suffix if FIFO),
+/// or internal Gamja system queue name (`_gamja.<segment>[.<segment>]+`, non-FIFO).
 pub fn validate_queue_name(name: &str, is_fifo: bool) -> SqsResult<()> {
     if name.is_empty() || name.len() > MAX_QUEUE_NAME_LEN {
         return Err(SqsError::invalid_param(
             "Can only include alphanumeric characters, hyphens, or underscores. 1 to 80 in length",
         ));
+    }
+    if is_system_queue_name(name) {
+        if is_fifo || name.ends_with(".fifo") {
+            return Err(SqsError::invalid_param(
+                "Internal system queues cannot be FIFO queues",
+            ));
+        }
+        let valid_segments = name.split('.').all(|seg| {
+            !seg.is_empty()
+                && seg
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        });
+        if !valid_segments {
+            return Err(SqsError::invalid_param(
+                "Internal system queue name contains invalid segments",
+            ));
+        }
+        return Ok(());
     }
     let stem = if let Some(s) = name.strip_suffix(".fifo") {
         if !is_fifo {

@@ -504,6 +504,33 @@ async fn dispatch_request<C: CodeBundleStore>(
     dispatch(service, &request, NS, |_| async { Ok(()) }).await
 }
 
+#[derive(Default)]
+struct NoopAsyncQueue;
+
+#[async_trait::async_trait]
+impl function::ports::AsyncInvocationQueue for NoopAsyncQueue {
+    async fn enqueue(&self, _: function::record::AsyncInvocationEnvelope) -> LambdaResult<()> {
+        Ok(())
+    }
+
+    async fn poll(
+        &self,
+        _: usize,
+        _: u32,
+        _: u32,
+    ) -> LambdaResult<Vec<function::ports::AsyncInvocationDelivery>> {
+        Ok(Vec::new())
+    }
+
+    async fn ack(&self, _: &str) -> LambdaResult<()> {
+        Ok(())
+    }
+
+    async fn nack_with_delay(&self, _: &str, _: u32) -> LambdaResult<()> {
+        Ok(())
+    }
+}
+
 #[tokio::test]
 async fn service_delete_cleans_all_rows_and_owned_blobs() {
     let (table, store) = metadata();
@@ -516,6 +543,7 @@ async fn service_delete_cleans_all_rows_and_owned_blobs() {
             store.clone(),
             bundles,
             StubRuntime,
+            Arc::new(NoopAsyncQueue),
         )
         .unwrap(),
     );
@@ -616,6 +644,107 @@ async fn service_delete_cleans_all_rows_and_owned_blobs() {
             table.table_metrics(table_id).unwrap().item_count,
             0,
             "{}",
+            spec.name
+        );
+    }
+    assert_eq!(objects.len(), 0);
+}
+
+#[tokio::test]
+async fn event_invoke_config_cas_and_zero_residual_on_delete() {
+    let (table, store) = metadata();
+    let objects = Arc::new(MemObjects::new());
+    let bundles = ObjectCodeBundleStore::new(objects.clone(), DATASET, 1024);
+    let service = Arc::new(
+        LambdaService::new(
+            "us-east-1",
+            RuntimePolicyConfig::default(),
+            store.clone(),
+            bundles,
+            StubRuntime,
+            Arc::new(NoopAsyncQueue),
+        )
+        .unwrap(),
+    );
+    request(
+        &service,
+        Method::POST,
+        FUNCTIONS,
+        json!({
+            "FunctionName": "cfgfn", "Runtime": "nodejs22.x", "Role": ROLE, "Handler": "index.handler",
+            "Code": { "ZipFile": STANDARD.encode(b"PK\x03\x04bundle") }, "Publish": true,
+        }),
+        201,
+    )
+    .await;
+    request(
+        &service,
+        Method::POST,
+        &format!("{FUNCTIONS}/cfgfn/aliases"),
+        json!({"Name": "live", "FunctionVersion": "1"}),
+        201,
+    )
+    .await;
+
+    let saved = store
+        .put_event_invoke_config(function::record::EventInvokeConfigRecord {
+            namespace: NS.into(),
+            function_name: "cfgfn".into(),
+            qualifier: "$LATEST".into(),
+            maximum_retry_attempts: 2,
+            maximum_event_age_in_seconds: 3600,
+            destination_config: Default::default(),
+            revision_id: "rev-1".into(),
+            last_modified_ms: 1000,
+        })
+        .await
+        .unwrap();
+    let stale = store
+        .update_event_invoke_config(
+            function::record::EventInvokeConfigRecord {
+                revision_id: "rev-2".into(),
+                ..saved.clone()
+            },
+            "wrong-rev",
+        )
+        .await;
+    assert!(matches!(stale, Err(LambdaError::PreconditionFailed(_))));
+
+    for qualifier in ["1", "live"] {
+        store
+            .put_event_invoke_config(function::record::EventInvokeConfigRecord {
+                qualifier: qualifier.into(),
+                revision_id: format!("rev-{qualifier}"),
+                ..saved.clone()
+            })
+            .await
+            .unwrap();
+    }
+
+    store.delete_alias(NS, "cfgfn", "live").await.unwrap();
+    assert!(
+        store
+            .get_event_invoke_config(NS, "cfgfn", "live")
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    request(
+        &service,
+        Method::DELETE,
+        &format!("{FUNCTIONS}/cfgfn"),
+        Value::Null,
+        204,
+    )
+    .await;
+    let client = PlatformTableClient::from_unified(table.clone());
+    for spec in lambda_platform_table_specs() {
+        let id = client.ensure_table(&spec).unwrap();
+        assert_eq!(
+            table.table_metrics(id).unwrap().item_count,
+            0,
+            "non-zero residual in {}",
             spec.name
         );
     }
