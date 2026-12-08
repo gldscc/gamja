@@ -1314,3 +1314,118 @@ async fn concurrent_aggregate_body_budget_enforces_ceiling_across_cancel_and_tim
     let _ = stop_tx.send(true);
     srv.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn delete_message_batch_authorized_with_sqs_delete_message_only() {
+    let backend: Arc<dyn SqsPort> = Arc::new(StubSqsBackend::default());
+    let (authority, _, _) = make_sqs_test_authority().await;
+    let sess = authority
+        .local_login(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            "admin",
+            "GwSqs-Test-Admin-1234!".to_owned().into(),
+        )
+        .await
+        .unwrap();
+    // Grant ONLY sqs:DeleteMessage (without sqs:DeleteMessageBatch) scoped to /root/orders.
+    let allow_key = authority
+        .create_static_key(
+            &sess.cookie,
+            &sess.csrf_token,
+            auth::static_key::CreateStaticKeyRequest {
+                name: "sqs-delete-only".into(),
+                description: "scoped DeleteMessage grant".into(),
+                namespace: None,
+                role_arn: None,
+                policy_json: Some(
+                    r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"sqs:DeleteMessage","Resource":"arn:aws:sqs:us-east-1:root:orders"}]}"#
+                        .to_owned(),
+                ),
+                expires_at: None,
+            },
+        )
+        .await
+        .unwrap();
+    let deny_key = authority
+        .create_static_key(
+            &sess.cookie,
+            &sess.csrf_token,
+            auth::static_key::CreateStaticKeyRequest {
+                name: "sqs-receive-only".into(),
+                description: "no DeleteMessage grant".into(),
+                namespace: None,
+                role_arn: None,
+                policy_json: Some(
+                    r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"sqs:ReceiveMessage","Resource":"arn:aws:sqs:us-east-1:root:orders"}]}"#
+                        .to_owned(),
+                ),
+                expires_at: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let verifier = Arc::new(SigV4Verifier::new("us-east-1", 300, Some(authority)).unwrap());
+    let app = SqsGatewayApp::new(
+        backend,
+        verifier,
+        SqsGatewayLimits {
+            max_active_requests: 8,
+            max_body_bytes: 4096,
+            max_inflight_body_bytes: 8192,
+            max_inflight_response_bytes: default_max_inflight_response_bytes(),
+            body_read_timeout: Duration::from_secs(5),
+            request_timeout: Duration::from_secs(5),
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let srv = tokio::spawn(serve_http(
+        listener,
+        Arc::clone(&app),
+        16,
+        Duration::from_secs(5),
+        Duration::from_secs(1),
+        stop_rx,
+    ));
+
+    let payload = br#"{"QueueUrl":"/root/orders","Entries":[{"Id":"0","ReceiptHandle":"rh-1"}]}"#;
+    let (st_ok, _, body_ok) = send_signed_http(
+        addr,
+        &allow_key.access_key,
+        allow_key.secret_access_key.expose_secret(),
+        "/",
+        &[
+            ("X-Amz-Target", "AmazonSQS.DeleteMessageBatch"),
+            ("Content-Type", SQS_JSON_CONTENT_TYPE),
+        ],
+        payload,
+    )
+    .await;
+    assert_eq!(
+        st_ok, 200,
+        "expected 200 with sqs:DeleteMessage grant: {body_ok}"
+    );
+    assert!(body_ok.contains("\"Successful\""), "body={body_ok}");
+
+    let (st_denied, _, body_denied) = send_signed_http(
+        addr,
+        &deny_key.access_key,
+        deny_key.secret_access_key.expose_secret(),
+        "/",
+        &[
+            ("X-Amz-Target", "AmazonSQS.DeleteMessageBatch"),
+            ("Content-Type", SQS_JSON_CONTENT_TYPE),
+        ],
+        payload,
+    )
+    .await;
+    assert_eq!(
+        st_denied, 403,
+        "expected 403 without sqs:DeleteMessage grant: {body_denied}"
+    );
+
+    let _ = stop_tx.send(true);
+    srv.await.unwrap().unwrap();
+}

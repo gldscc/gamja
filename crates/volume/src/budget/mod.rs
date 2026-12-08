@@ -560,6 +560,22 @@ impl MemoryLease {
         other.bytes = 0;
     }
 
+    /// Transfer `bytes` out of `self` into a new independent `MemoryLease` without
+    /// mutating budget counters (total leased bytes remain strictly invariant).
+    pub(crate) fn split(&mut self, bytes: usize) -> Self {
+        assert!(
+            bytes <= self.bytes,
+            "cannot split {bytes} bytes from a {}-byte lease",
+            self.bytes
+        );
+        self.bytes -= bytes;
+        Self {
+            state: Arc::clone(&self.state),
+            bytes,
+            class: self.class,
+        }
+    }
+
     fn release_bytes(&self, bytes: usize) {
         if bytes == 0 {
             return;

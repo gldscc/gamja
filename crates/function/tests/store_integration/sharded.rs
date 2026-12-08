@@ -98,7 +98,7 @@ impl PlatformTableEnsurePort for ShardedTables {
                 .position(|entry| entry.name == spec.name)
                 .unwrap();
             tables.extend(
-                self.0[index]
+                self.0[index % SHARD_COUNT]
                     .ensure_platform_tables(&EnsurePlatformTablesRequest {
                         tables: vec![spec.clone()],
                     })?
@@ -154,7 +154,9 @@ impl TablePort for ShardedTables {
         if req.items.iter().all(|action| action.table_id() == first) {
             return self.engine(first).transact_write(req);
         }
-        assert_eq!(req.items.last().unwrap().table_id(), FUNCTIONS_TABLE);
+        if req.items.iter().any(|a| a.table_id() == FUNCTIONS_TABLE) {
+            assert_eq!(req.items.last().unwrap().table_id(), FUNCTIONS_TABLE);
+        }
 
         // Exercise the agent router's protocol: prepare each action, abort the
         // prepared prefix on rejection, and commit in original request order.

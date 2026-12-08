@@ -6,10 +6,14 @@ use bytes::Bytes;
 use function::{
     FunctionError, FunctionResult, FunctionService,
     aws::{LambdaHttpRequest, LambdaHttpResponse, dispatch},
+    esm::record::{
+        EsmLease, EventSourceMappingRecord, EventSourceMappingState, LeasedEventSourceMapping,
+    },
     ports::{
         AsyncInvocationDelivery, AsyncInvocationQueue, CleanupIntent, CodeBundleStore,
-        FunctionMetadataStore, FunctionRuntime, InvocationOutcome, InvocationRequest, Page,
-        RuntimePolicyConfig, StoredBundleMeta,
+        EsmLeaseRequest, EsmListQuery, EventSourceMappingStore, FunctionMetadataStore,
+        FunctionRuntime, InvocationOutcome, InvocationRequest, Page, RuntimePolicyConfig,
+        StoredBundleMeta,
     },
     record::{
         AliasRecord, AsyncInvocationEnvelope, CodeUpdate, ConfigurationUpdate,
@@ -34,6 +38,7 @@ pub struct Tables {
     pub versions: BTreeMap<(FunctionKey, u64), FunctionVersionRecord>,
     pub aliases: BTreeMap<(FunctionKey, String), AliasRecord>,
     pub event_invoke_configs: BTreeMap<(FunctionKey, String), EventInvokeConfigRecord>,
+    pub event_source_mappings: BTreeMap<(String, String), (EventSourceMappingRecord, EsmLease)>,
     /// Number of upcoming function commits that lose a race to a concurrent configuration change.
     pub lose_races: usize,
     /// Commit the next code update, then report an ambiguous failure.
@@ -100,6 +105,201 @@ fn alias_key(alias: &AliasRecord) -> (FunctionKey, String) {
         key(&alias.namespace, &alias.function_name),
         alias.name.clone(),
     )
+}
+
+#[async_trait]
+impl EventSourceMappingStore for MemMetadata {
+    async fn create_event_source_mapping(
+        &self,
+        record: EventSourceMappingRecord,
+    ) -> FunctionResult<EventSourceMappingRecord> {
+        let mut tables = self.0.lock();
+        if !tables
+            .functions
+            .contains_key(&key(&record.namespace, &record.function_name))
+        {
+            return Err(missing("function"));
+        }
+        let dup = tables.event_source_mappings.values().any(|(r, _)| {
+            r.namespace == record.namespace
+                && r.state != EventSourceMappingState::Deleting
+                && r.event_source_arn == record.event_source_arn
+                && r.function_arn == record.function_arn
+        });
+        if dup {
+            return Err(FunctionError::ResourceConflict(
+                "Event source mapping already exists".into(),
+            ));
+        }
+        tables.event_source_mappings.insert(
+            (record.namespace.clone(), record.uuid.clone()),
+            (record.clone(), EsmLease::default()),
+        );
+        Ok(record)
+    }
+
+    async fn get_event_source_mapping(
+        &self,
+        namespace: &str,
+        uuid: &str,
+    ) -> FunctionResult<Option<EventSourceMappingRecord>> {
+        Ok(self
+            .0
+            .lock()
+            .event_source_mappings
+            .get(&(namespace.to_owned(), uuid.to_owned()))
+            .map(|(r, _)| r.clone()))
+    }
+
+    async fn update_event_source_mapping(
+        &self,
+        record: EventSourceMappingRecord,
+        expected_revision_id: &str,
+    ) -> FunctionResult<EventSourceMappingRecord> {
+        let mut tables = self.0.lock();
+        let map_key = (record.namespace.clone(), record.uuid.clone());
+        let Some((current, lease)) = tables.event_source_mappings.get(&map_key).cloned() else {
+            return Err(missing("event source mapping"));
+        };
+        current.check_revision(expected_revision_id)?;
+        if record.function_arn != current.function_arn {
+            let dup = tables.event_source_mappings.values().any(|(r, _)| {
+                r.namespace == record.namespace
+                    && r.uuid != record.uuid
+                    && r.state != EventSourceMappingState::Deleting
+                    && r.event_source_arn == record.event_source_arn
+                    && r.function_arn == record.function_arn
+            });
+            if dup {
+                return Err(FunctionError::ResourceConflict(
+                    "Event source mapping already exists".into(),
+                ));
+            }
+        }
+        let next_lease = if record.state == EventSourceMappingState::Enabled {
+            lease
+        } else {
+            EsmLease::default()
+        };
+        tables
+            .event_source_mappings
+            .insert(map_key, (record.clone(), next_lease));
+        Ok(record)
+    }
+
+    async fn delete_event_source_mapping(
+        &self,
+        namespace: &str,
+        uuid: &str,
+    ) -> FunctionResult<EventSourceMappingRecord> {
+        self.0
+            .lock()
+            .event_source_mappings
+            .remove(&(namespace.to_owned(), uuid.to_owned()))
+            .map(|(r, _)| r)
+            .ok_or_else(|| missing("event source mapping"))
+    }
+
+    async fn list_event_source_mappings(
+        &self,
+        query: EsmListQuery<'_>,
+    ) -> FunctionResult<Page<EventSourceMappingRecord>> {
+        let tables = self.0.lock();
+        let matching = tables
+            .event_source_mappings
+            .iter()
+            .filter(|((ns, uuid), (r, _))| {
+                ns == query.namespace
+                    && query.marker.is_none_or(|m| uuid.as_str() > m)
+                    && query
+                        .event_source_arn
+                        .is_none_or(|src| r.event_source_arn == src)
+                    && query.function_arn.is_none_or(|arn| r.function_arn == arn)
+                    && query
+                        .function_name
+                        .is_none_or(|name| r.function_name == name)
+            })
+            .map(|(_, (r, _))| r.clone());
+        Ok(page(matching, query.max_items))
+    }
+
+    async fn list_enabled_event_source_mappings(
+        &self,
+        marker: Option<&str>,
+        max_items: usize,
+    ) -> FunctionResult<Page<LeasedEventSourceMapping>> {
+        let tables = self.0.lock();
+        let mut enabled: Vec<LeasedEventSourceMapping> = tables
+            .event_source_mappings
+            .values()
+            .filter(|(r, _)| {
+                r.state == EventSourceMappingState::Enabled
+                    && marker.is_none_or(|m| r.uuid.as_str() > m)
+            })
+            .map(|(r, l)| LeasedEventSourceMapping {
+                record: r.clone(),
+                lease: l.clone(),
+            })
+            .collect();
+        enabled.sort_by(|a, b| a.record.uuid.cmp(&b.record.uuid));
+        Ok(page(enabled.into_iter(), max_items))
+    }
+
+    async fn acquire_or_renew_esm_lease(
+        &self,
+        req: EsmLeaseRequest<'_>,
+    ) -> FunctionResult<Option<EventSourceMappingRecord>> {
+        let mut tables = self.0.lock();
+        let Some((record, lease)) = tables
+            .event_source_mappings
+            .get_mut(&(req.namespace.to_owned(), req.uuid.to_owned()))
+        else {
+            return Ok(None);
+        };
+        if record.state != EventSourceMappingState::Enabled
+            || !lease.is_available_for(req.owner, req.now_ms)
+        {
+            return Ok(None);
+        }
+        lease.owner = Some(req.owner.to_owned());
+        lease.expires_at_ms = req.now_ms.saturating_add(req.ttl_ms);
+        Ok(Some(record.clone()))
+    }
+
+    async fn release_esm_lease(
+        &self,
+        namespace: &str,
+        uuid: &str,
+        owner: &str,
+    ) -> FunctionResult<()> {
+        let mut tables = self.0.lock();
+        if let Some((_, lease)) = tables
+            .event_source_mappings
+            .get_mut(&(namespace.to_owned(), uuid.to_owned()))
+            && lease.owner.as_deref() == Some(owner)
+        {
+            *lease = EsmLease::default();
+        }
+        Ok(())
+    }
+
+    async fn update_esm_processing_result(
+        &self,
+        namespace: &str,
+        uuid: &str,
+        result: &str,
+        now_ms: u64,
+    ) -> FunctionResult<()> {
+        let mut tables = self.0.lock();
+        if let Some((record, _)) = tables
+            .event_source_mappings
+            .get_mut(&(namespace.to_owned(), uuid.to_owned()))
+        {
+            record.last_processing_result = result.to_owned();
+            record.last_modified_ms = now_ms;
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]

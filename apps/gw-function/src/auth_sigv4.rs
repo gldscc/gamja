@@ -75,6 +75,22 @@ pub(crate) async fn authorize(
             .await
             .map_err(map_error)?;
     }
+
+    if let Some(target_fn_arn) = route.target_function_arn {
+        authorizer
+            .authorize_session(
+                session,
+                SigV4AuthzInput {
+                    action: route.action.into(),
+                    resource_arn: target_fn_arn,
+                    transport,
+                    deny_message: "caller policy denies retargeting event source mapping to this function",
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(map_error)?;
+    }
     Ok(())
 }
 

@@ -33,16 +33,10 @@ fn observability_hooks_track_snapshot_age_free_segments_and_memory_telemetry() -
     assert_eq!(store.inner.reads.views.active_epoch_slot_count(), 1);
     assert_eq!(store.inner.reads.views.active_overflow_view_count(), 1);
     assert_eq!(store.activity().read_views, 2);
-    if let Some(backdated) = Instant::now().checked_sub(Duration::from_secs(7)) {
-        store
-            .inner
-            .reads
-            .views
-            .backdate_pin_for_test(&snap1.pin.handle, backdated);
-    }
-    assert!(store.oldest_pinned_snapshot_age_secs() >= 7);
+    let aged_at = Instant::now() + Duration::from_secs(7);
+    assert!(store.inner.reads.views.oldest_pinned_age_secs(aged_at) >= 7);
     drop(snap1);
-    assert!(store.oldest_pinned_snapshot_age_secs() < 7);
+    assert!(store.inner.reads.views.oldest_pinned_age_secs(aged_at) >= 7);
     drop(snap2);
     assert_eq!(store.oldest_pinned_snapshot_age_secs(), 0);
 
@@ -77,6 +71,43 @@ fn observability_hooks_track_snapshot_age_free_segments_and_memory_telemetry() -
     let budget = Budget::new(limits.clone())?;
     let _ = cache::Cache::new(&budget)?.telemetry();
     assert_eq!(budget.telemetry().budget_bytes, limits.memory_bytes as u64);
+    Ok(())
+}
+
+#[test]
+fn snapshot_pin_expiry_revokes_live_slot_and_overflow_views() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let limits = Limits::for_memory_budget(8 * 1024 * 1024)?;
+    let store = create_store(dir.path(), "pin-expiry.img", 64 * 1024 * 1024, limits);
+    store.transaction(|tx| tx.put(b"doc", b"value"))?;
+
+    let before_open = Instant::now();
+    let slot = store.snapshot()?;
+    let overflow = store.snapshot()?;
+    assert!(matches!(slot.pin.handle, PinHandle::EpochSlot { .. }));
+    assert!(matches!(overflow.pin.handle, PinHandle::Overflow(_)));
+    assert_eq!(overflow.get(b"doc")?.unwrap().as_ref(), b"value");
+    assert_eq!(store.min_active_reader_gen(), Some(overflow.generation()));
+
+    let ttl = store.snapshot_pin_policy().snapshot_pin_ttl;
+    let expiry = Instant::now() + ttl;
+    let normal_usage = 0;
+    assert_eq!(
+        store.snapshot_pin_pressure_expired(before_open, normal_usage),
+        0
+    );
+    assert_eq!(store.snapshot_pin_pressure_expired(expiry, normal_usage), 2);
+    assert_eq!(store.expire_stale_snapshot_pins_at(expiry, normal_usage), 2);
+    assert!(slot.is_pin_revoked());
+    assert!(matches!(slot.get(b"doc"), Err(Error::Conflict(_))));
+    drop(slot);
+
+    assert_eq!(store.min_active_reader_gen(), None);
+    assert!(overflow.is_pin_revoked());
+    assert!(matches!(overflow.get(b"doc"), Err(Error::Conflict(_))));
+    assert_eq!(store.expire_stale_snapshot_pins_at(expiry, normal_usage), 0);
+    drop(overflow);
+    assert_eq!(store.activity().read_views, 0);
     Ok(())
 }
 

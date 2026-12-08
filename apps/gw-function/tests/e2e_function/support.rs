@@ -367,6 +367,77 @@ impl Fixture {
         self.send(request).await
     }
 
+    pub async fn create_scoped_key(&self, name: &str, policy: Value) -> StaticKeyCreated {
+        let session = self
+            .authority
+            .local_login(
+                std::net::Ipv4Addr::LOCALHOST.into(),
+                "admin",
+                PASSWORD.to_owned().into(),
+            )
+            .await
+            .unwrap();
+        self.authority
+            .create_static_key(
+                &session.cookie,
+                &session.csrf_token,
+                CreateStaticKeyRequest {
+                    name: name.into(),
+                    description: "scoped ESM authz test".into(),
+                    namespace: None,
+                    role_arn: None,
+                    policy_json: Some(policy.to_string()),
+                    expires_at: None,
+                },
+            )
+            .await
+            .unwrap()
+    }
+
+    pub async fn request_with_key(
+        &self,
+        key: &StaticKeyCreated,
+        method: Method,
+        path: &str,
+        payload: Option<Value>,
+    ) -> HttpResponse {
+        let mut request = self.prepare(method, path, payload);
+        let (p, query) = path.split_once('?').unwrap_or((path, ""));
+        let date = model::time::format_amz_date(model::time::now_secs());
+        let hash = sha256_hex(&request.body);
+        request.headers.insert(
+            http::header::HOST,
+            self.gateway.addr.to_string().parse().unwrap(),
+        );
+        request.headers.insert(amz::DATE, date.parse().unwrap());
+        request
+            .headers
+            .insert(amz::CONTENT_SHA256, hash.parse().unwrap());
+        let signed_headers: Vec<_> = request
+            .headers
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.to_str().unwrap()))
+            .collect();
+        let signature = sign_v4(
+            SigV4Credentials {
+                access_key: &key.access_key,
+                secret_key: key.secret_access_key.expose_secret(),
+                region: REGION,
+                service: "lambda",
+            },
+            request.method.as_str(),
+            p,
+            query,
+            &signed_headers,
+            &date,
+            &hash,
+        );
+        request
+            .headers
+            .insert(http::header::AUTHORIZATION, signature.parse().unwrap());
+        self.send(request).await
+    }
+
     pub fn prepare(&self, method: Method, path: &str, payload: Option<Value>) -> HttpRequest {
         let mut request = HttpRequest::new(method, format!("http://{}{path}", self.gateway.addr));
         if let Some(payload) = payload {
