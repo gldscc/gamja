@@ -52,6 +52,7 @@ archive.include = [
   { path = "debug/gamja-gw-sqs", relative-to = "target", on-missing = "error" },
   { path = "debug/gamja-gw-rdb", relative-to = "target", on-missing = "error" },
   { path = "debug/gamja-id", relative-to = "target", on-missing = "error" },
+  { path = "debug/gamja-edge", relative-to = "target", on-missing = "error" },
   { path = "debug/gamja-csi", relative-to = "target", on-missing = "error" },
 ]
 

@@ -62,8 +62,9 @@ check_allowed_direct() {
   printf '  OK  %-20s (allow , %3d direct crates, all allowlisted)\n' "${pkg}" "${count}"
 }
 
-echo "Verifying strict MSA Cargo DAG isolation across all 15 binaries..."
+echo "Verifying strict MSA Cargo DAG isolation across all 16 binaries..."
 check_forbidden gamja-controller  all    pool filesystem objects erasure table rdb vector s3 nfs registry webdav auth dashboard tonic autopilot id-vault
+check_forbidden gamja-edge        all    pool replication volume kv metadata placement branch filesystem objects erasure table rdb vector s3 nfs registry webdav sqs function dashboard tonic hooks autopilot id-vault
 check_forbidden gamja-agent       all    s3 nfs registry webdav auth dashboard tonic hooks autopilot id-vault
 check_forbidden gamja-gw-s3       all    pool replication volume kv filesystem erasure table rdb vector nfs registry webdav dashboard tonic hooks autopilot id-vault
 check_forbidden gamja-gw-nfs      all    pool replication volume kv filesystem erasure table rdb vector s3 registry webdav auth dashboard tonic hooks autopilot id-vault
@@ -86,6 +87,6 @@ check_forbidden pki               all    transport gateway-kit hyper quinn id-va
 check_forbidden transport         all    gateway-kit id-vault rdb
 check_forbidden replication       all    pool branch rdb s3 nfs registry webdav auth dashboard tonic hooks autopilot id-vault
 check_forbidden branch            all    pool table rdb objects replication filesystem erasure vector s3 nfs registry webdav auth dashboard tonic hooks autopilot gateway-kit kv metadata placement pki streaming id-vault
-echo "All 15 MSA binary, function, transport-layer, replication, and branch DAG isolation checks PASSED."
+echo "All 16 MSA binary, function, transport-layer, replication, and branch DAG isolation checks PASSED."
 
 bash scripts/ci/sync_nextest_filters.sh --check

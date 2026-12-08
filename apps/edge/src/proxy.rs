@@ -1,0 +1,418 @@
+#![forbid(unsafe_code)]
+//! Pingora `ProxyHttp` implementation for `gamja-edge`.
+//!
+//! Enforces role-partitioned routing, control-plane CIDR allowlist & bounded rate limiting,
+//! `X-Forwarded-*` spoofing sanitization, verbatim `Host`/`:authority` preservation,
+//! HTTP/2 + mTLS `HttpPeer` pooling with `ArcSwap<UpstreamCertEntry>` + `group_key` rotation,
+//! per-route body limits/timeouts, and Console SSE zero-buffering.
+
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use pingora_core::Error as PingoraError;
+use pingora_core::ErrorType;
+use pingora_core::Result as PingoraResult;
+use pingora_core::upstreams::peer::{ALPN, HttpPeer};
+use pingora_http::{RequestHeader, ResponseHeader};
+use pingora_proxy::{ProxyHttp, Session};
+
+use crate::config::{
+    DownstreamTlsMode, EdgeConfig, RouteLimits, UpstreamEndpoints, parse_host_port,
+};
+use crate::probes::EdgeMetrics;
+use crate::router::{
+    EdgeRole, RequestMeta, RouteTarget, RouterConfig, UpstreamService, is_sse_request, route,
+};
+use crate::security::{
+    CidrSet, IpRateLimiter, compute_forwarded_headers, resolve_effective_client_ip,
+};
+use crate::tls::UpstreamCertStore;
+
+/// Per-request context carried across Pingora proxy filter phases.
+#[derive(Debug, Default)]
+pub struct EdgeCtx {
+    pub service: Option<UpstreamService>,
+    pub peer_ip: Option<IpAddr>,
+    pub original_host: Option<String>,
+    pub is_sse: bool,
+    pub max_body_bytes: u64,
+    pub body_bytes_seen: u64,
+}
+
+/// Core Pingora HTTP proxy implementing Gamja's unified edge contract.
+pub struct EdgeProxy {
+    role: EdgeRole,
+    downstream_tls: bool,
+    upstream_tls: bool,
+    router: RouterConfig,
+    upstreams: UpstreamEndpoints,
+    limits: RouteLimits,
+    control_allowed_cidrs: CidrSet,
+    trusted_outer_cidrs: CidrSet,
+    control_rate_limiter: IpRateLimiter,
+    cert_store: Option<Arc<UpstreamCertStore>>,
+    metrics: Arc<EdgeMetrics>,
+}
+
+impl EdgeProxy {
+    pub fn new(
+        cfg: &EdgeConfig,
+        cert_store: Option<Arc<UpstreamCertStore>>,
+        metrics: Arc<EdgeMetrics>,
+    ) -> Self {
+        Self {
+            role: cfg.role,
+            downstream_tls: matches!(cfg.downstream_tls, DownstreamTlsMode::Tls { .. }),
+            upstream_tls: cfg.upstream_tls,
+            router: cfg.router.clone(),
+            upstreams: cfg.upstreams.clone(),
+            limits: cfg.limits,
+            control_allowed_cidrs: CidrSet::new(cfg.control_allowed_cidrs.clone()),
+            trusted_outer_cidrs: CidrSet::new(cfg.trusted_outer_cidrs.clone()),
+            control_rate_limiter: IpRateLimiter::new(cfg.rate_limit_config()),
+            cert_store,
+            metrics,
+        }
+    }
+
+    /// Resolve an upstream endpoint asynchronously within `connect_timeout`, enforcing
+    /// endpoint syntax and loopback-only plaintext policy without blocking or panicking.
+    async fn resolve_upstream_addr(&self, addr: &str) -> PingoraResult<SocketAddr> {
+        if let Err(err) = parse_host_port(addr) {
+            self.metrics.inc_upstream_errors();
+            return Err(PingoraError::explain(
+                ErrorType::HTTPStatus(502),
+                format!("invalid upstream endpoint `{addr}`: {err}"),
+            ));
+        }
+
+        let resolved = if let Ok(sock) = addr.parse::<SocketAddr>() {
+            sock
+        } else {
+            let budget = Duration::from_secs(self.limits.connect_timeout_secs);
+            let lookup = tokio::time::timeout(budget, tokio::net::lookup_host(addr)).await;
+            let mut addrs = match lookup {
+                Ok(Ok(iter)) => iter,
+                Ok(Err(err)) => {
+                    self.metrics.inc_upstream_errors();
+                    return Err(PingoraError::explain(
+                        ErrorType::HTTPStatus(502),
+                        format!("upstream DNS resolution failed for `{addr}`: {err}"),
+                    ));
+                }
+                Err(_) => {
+                    self.metrics.inc_upstream_errors();
+                    return Err(PingoraError::explain(
+                        ErrorType::ConnectTimedout,
+                        format!("upstream DNS resolution timed out for `{addr}`"),
+                    ));
+                }
+            };
+            let Some(first) = addrs.next() else {
+                self.metrics.inc_upstream_errors();
+                return Err(PingoraError::explain(
+                    ErrorType::HTTPStatus(502),
+                    format!("upstream DNS returned no addresses for `{addr}`"),
+                ));
+            };
+            first
+        };
+
+        if !self.upstream_tls && !resolved.ip().is_loopback() {
+            self.metrics.inc_upstream_errors();
+            return Err(PingoraError::explain(
+                ErrorType::HTTPStatus(502),
+                format!(
+                    "plaintext upstream `{addr}` resolved to non-loopback address `{}`",
+                    resolved.ip()
+                ),
+            ));
+        }
+        Ok(resolved)
+    }
+
+    /// Build the upstream [`HttpPeer`] for a resolved service and SSE flag.
+    pub async fn build_upstream_peer(
+        &self,
+        service: UpstreamService,
+        is_sse: bool,
+    ) -> PingoraResult<Box<HttpPeer>> {
+        let target = self.upstreams.resolve(service).ok_or_else(|| {
+            PingoraError::explain(
+                ErrorType::HTTPStatus(503),
+                format!("upstream `{}` is not configured", service.as_str()),
+            )
+        })?;
+        let resolved_addr = self.resolve_upstream_addr(&target.addr).await?;
+
+        let mut peer = if self.upstream_tls {
+            let store = self.cert_store.as_ref().ok_or_else(|| {
+                PingoraError::explain(
+                    ErrorType::InternalError,
+                    "upstream_tls=true requires an initialized UpstreamCertStore",
+                )
+            })?;
+            let entry = store.current();
+            self.metrics.set_cert_generation(entry.generation);
+
+            let mut mtls_peer = HttpPeer::new_mtls(
+                resolved_addr,
+                target.sni.clone(),
+                Arc::clone(&entry.cert_key),
+            );
+            // Force fresh pooled H2 connections immediately after cert rotation.
+            mtls_peer.group_key = entry.generation;
+            mtls_peer.options.alpn = ALPN::H2;
+            mtls_peer.options.ca = Some(store.cluster_ca());
+            mtls_peer.options.verify_cert = true;
+            mtls_peer.options.verify_hostname = true;
+            mtls_peer.options.h2_ping_interval =
+                Some(Duration::from_secs(self.limits.h2_ping_interval_secs));
+            mtls_peer.options.max_h2_streams = self.limits.max_h2_streams;
+            mtls_peer
+        } else {
+            let mut plain_peer = HttpPeer::new(resolved_addr, false, String::new());
+            plain_peer.options.alpn = ALPN::H1;
+            plain_peer
+        };
+
+        peer.options.connection_timeout =
+            Some(Duration::from_secs(self.limits.connect_timeout_secs));
+        peer.options.total_connection_timeout =
+            Some(Duration::from_secs(self.limits.total_connect_timeout_secs));
+        peer.options.read_timeout = self.limits.read_timeout_for(service, is_sse);
+        peer.options.write_timeout = Some(self.limits.write_timeout_for(service));
+        Ok(Box::new(peer))
+    }
+}
+
+#[async_trait]
+impl ProxyHttp for EdgeProxy {
+    type CTX = EdgeCtx;
+
+    fn new_ctx(&self) -> Self::CTX {
+        EdgeCtx::default()
+    }
+
+    async fn request_filter(
+        &self,
+        session: &mut Session,
+        ctx: &mut Self::CTX,
+    ) -> PingoraResult<bool> {
+        self.metrics.inc_requests();
+        ctx.peer_ip = session
+            .client_addr()
+            .and_then(|a| a.as_inet())
+            .map(std::net::SocketAddr::ip);
+
+        // Control-plane IP allowlist (403 fail-closed) and bounded per-IP rate limiter (429).
+        // Derive the effective end-client IP from the trusted proxy chain while keeping
+        // `ctx.peer_ip` as the direct TCP peer for `X-Forwarded-*` trust sanitization.
+        if self.role == EdgeRole::Control {
+            let incoming_xff = header_str(session.req_header(), "x-forwarded-for");
+            let effective_ip =
+                resolve_effective_client_ip(ctx.peer_ip, &self.trusted_outer_cidrs, incoming_xff);
+            if !self
+                .control_allowed_cidrs
+                .allows_control_client(effective_ip)
+            {
+                self.metrics.inc_denied();
+                write_simple_response(session, 403, "forbidden\n", None).await?;
+                return Ok(true);
+            }
+            if let Some(ip) = effective_ip.or(ctx.peer_ip)
+                && !self.control_rate_limiter.check(ip)
+            {
+                self.metrics.inc_rate_limited();
+                write_simple_response(session, 429, "too many requests\n", None).await?;
+                return Ok(true);
+            }
+        }
+
+        let req = session.req_header();
+        let host = extract_request_host(req);
+        ctx.original_host = host.map(str::to_string);
+
+        let method = req.method.as_str();
+        let path = req.uri.path();
+        let query = req.uri.query();
+        let authorization = header_str(req, "authorization");
+        let amz_target = header_str(req, "x-amz-target");
+
+        let meta = RequestMeta {
+            host: ctx.original_host.as_deref(),
+            method,
+            path,
+            query,
+            authorization,
+            amz_target,
+        };
+
+        match route(self.role, &self.router, &meta) {
+            RouteTarget::Deny { status, reason } => {
+                self.metrics.inc_denied();
+                write_simple_response(session, status, reason, None).await?;
+                Ok(true)
+            }
+            RouteTarget::Redirect { status, location } => {
+                write_simple_response(session, status, "", Some(location)).await?;
+                Ok(true)
+            }
+            RouteTarget::Proxy(service) => {
+                let max_body = self.limits.max_body_bytes_for(service);
+                if let Some(cl) =
+                    header_str(req, "content-length").and_then(|v| v.parse::<u64>().ok())
+                    && cl > max_body
+                {
+                    write_simple_response(session, 413, "payload too large\n", None).await?;
+                    return Ok(true);
+                }
+                ctx.service = Some(service);
+                ctx.is_sse = is_sse_request(method, path);
+                ctx.max_body_bytes = max_body;
+                Ok(false)
+            }
+        }
+    }
+
+    async fn request_body_filter(
+        &self,
+        _session: &mut Session,
+        body: &mut Option<Bytes>,
+        _end_of_stream: bool,
+        ctx: &mut Self::CTX,
+    ) -> PingoraResult<()> {
+        if let Some(chunk) = body.as_ref() {
+            ctx.body_bytes_seen = ctx.body_bytes_seen.saturating_add(chunk.len() as u64);
+            if ctx.max_body_bytes > 0 && ctx.body_bytes_seen > ctx.max_body_bytes {
+                return Err(PingoraError::explain(
+                    ErrorType::HTTPStatus(413),
+                    "request body exceeds configured route limit",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    async fn upstream_peer(
+        &self,
+        _session: &mut Session,
+        ctx: &mut Self::CTX,
+    ) -> PingoraResult<Box<HttpPeer>> {
+        let service = ctx.service.ok_or_else(|| {
+            PingoraError::explain(ErrorType::InternalError, "missing routed service in ctx")
+        })?;
+        self.build_upstream_peer(service, ctx.is_sse).await
+    }
+
+    async fn upstream_request_filter(
+        &self,
+        _session: &mut Session,
+        upstream_request: &mut RequestHeader,
+        ctx: &mut Self::CTX,
+    ) -> PingoraResult<()> {
+        let incoming_xff = header_str(upstream_request, "x-forwarded-for").map(str::to_string);
+        let incoming_xfp = header_str(upstream_request, "x-forwarded-proto").map(str::to_string);
+        let incoming_xfh = header_str(upstream_request, "x-forwarded-host").map(str::to_string);
+
+        let sanitized = compute_forwarded_headers(
+            ctx.peer_ip,
+            &self.trusted_outer_cidrs,
+            self.downstream_tls,
+            ctx.original_host.as_deref(),
+            incoming_xff.as_deref(),
+            incoming_xfp.as_deref(),
+            incoming_xfh.as_deref(),
+        );
+
+        if sanitized.strip_forwarded {
+            upstream_request.remove_header("forwarded");
+        }
+        if !sanitized.x_forwarded_for.is_empty() {
+            upstream_request.insert_header("x-forwarded-for", sanitized.x_forwarded_for)?;
+        } else {
+            upstream_request.remove_header("x-forwarded-for");
+        }
+        upstream_request.insert_header("x-forwarded-proto", sanitized.x_forwarded_proto)?;
+        if let Some(xfh) = sanitized.x_forwarded_host {
+            upstream_request.insert_header("x-forwarded-host", xfh)?;
+        } else {
+            upstream_request.remove_header("x-forwarded-host");
+        }
+
+        // Preserve canonical client Host / :authority verbatim (critical for SigV4).
+        if let Some(ref host) = ctx.original_host {
+            upstream_request.insert_header("host", host.as_str())?;
+        }
+        Ok(())
+    }
+
+    async fn response_filter(
+        &self,
+        _session: &mut Session,
+        upstream_response: &mut ResponseHeader,
+        ctx: &mut Self::CTX,
+    ) -> PingoraResult<()> {
+        let is_event_stream = upstream_response
+            .headers
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("text/event-stream"));
+
+        if ctx.is_sse || is_event_stream {
+            ctx.is_sse = true;
+            // Ensure intermediaries and browsers never buffer SSE frames.
+            upstream_response.insert_header("x-accel-buffering", "no")?;
+            if upstream_response.headers.get("cache-control").is_none() {
+                upstream_response.insert_header("cache-control", "no-cache")?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn logging(
+        &self,
+        _session: &mut Session,
+        e: Option<&PingoraError>,
+        _ctx: &mut Self::CTX,
+    ) {
+        if e.is_some() {
+            self.metrics.inc_upstream_errors();
+        }
+    }
+}
+
+fn header_str<'a>(req: &'a RequestHeader, name: &str) -> Option<&'a str> {
+    req.headers.get(name).and_then(|v| v.to_str().ok())
+}
+
+fn extract_request_host(req: &RequestHeader) -> Option<&str> {
+    header_str(req, "host").or_else(|| req.uri.authority().map(http::uri::Authority::as_str))
+}
+
+async fn write_simple_response(
+    session: &mut Session,
+    status: u16,
+    body: &str,
+    location: Option<&str>,
+) -> PingoraResult<()> {
+    let mut resp = ResponseHeader::build(status, Some(4))?;
+    resp.insert_header("content-type", "text/plain; charset=utf-8")?;
+    resp.insert_header("content-length", body.len().to_string())?;
+    if let Some(loc) = location {
+        resp.insert_header("location", loc)?;
+    }
+    let end_of_stream = body.is_empty();
+    session
+        .write_response_header(Box::new(resp), end_of_stream)
+        .await?;
+    if !body.is_empty() {
+        session
+            .write_response_body(Some(Bytes::copy_from_slice(body.as_bytes())), true)
+            .await?;
+    }
+    Ok(())
+}
