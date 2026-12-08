@@ -97,6 +97,12 @@ impl Deref for Scan {
         &self.page
     }
 }
+impl Scan {
+    pub(crate) fn truncate_to_prefix_boundary(&mut self, len: usize) {
+        self.page.entries.truncate(len);
+        self.page.next_cursor = None;
+    }
+}
 impl fmt::Debug for Scan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Scan")
