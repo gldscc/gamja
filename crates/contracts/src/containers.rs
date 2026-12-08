@@ -24,6 +24,10 @@ pub struct Container {
     pub revision: u64,
     pub slot: u32,
     pub read_only: bool,
+    /// Optional creation token persisted with the container to bind external ownership records to
+    /// the exact creation reservation that published this catalog instance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creation_token: Option<String>,
 }
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -35,6 +39,8 @@ pub struct Create {
     pub uid: Option<u32>,
     pub gid: Option<u32>,
     pub mode: Option<u32>,
+    #[serde(default)]
+    pub creation_token: Option<String>,
 }
 /// Control and admission directory for buckets and file shares.
 ///

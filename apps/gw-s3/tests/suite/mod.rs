@@ -147,6 +147,7 @@ impl MemCatalog {
                 revision: 1,
                 slot: i as u32,
                 read_only: false,
+                creation_token: None,
             })
             .collect();
         Arc::new(Self(Mutex::new(list)))
@@ -174,6 +175,7 @@ impl Directory for MemCatalog {
             revision: 1,
             slot: 0,
             read_only: r.read_only,
+            creation_token: None,
         };
         g.push(c.clone());
         Ok(c)

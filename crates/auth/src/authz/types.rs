@@ -231,6 +231,43 @@ pub struct ResourcePolicyRecord {
     pub updated_at: u64,
 }
 
+/// Lifecycle phase of a [`BucketOwnerRecord`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BucketOwnerState {
+    /// Ownership reserved prior to catalog bucket publication; not yet active.
+    Creating,
+    /// Bound to a live catalog bucket instance (`bucket_id: Some(...)`).
+    Active,
+    /// Bucket deletion in-flight for this specific `(bucket_id, generation)`.
+    Deleting,
+}
+
+/// Persistent S3 bucket ownership metadata (`authz-bucket-owner/v1/s3/<bucket>`).
+///
+/// Bound to a specific bucket instance (`bucket_id`, `generation`) via a recoverable two-phase
+/// lifecycle with leased per-attempt tokens (`attempt_id`, `lease_expires_at_ms`); independent of
+/// optional, mutable bucket resource policies.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BucketOwnerRecord {
+    pub bucket: String,
+    pub owner_namespace: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bucket_id: Option<String>,
+    /// Shared creation token persisted in both the catalog `Container` and this owner record so
+    /// create activation and post-crash recovery can prove exact reservation identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creation_token: Option<String>,
+    pub generation: u64,
+    pub state: BucketOwnerState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_expires_at_ms: Option<u64>,
+    pub created_at: u64,
+}
+
 /// Cursor-paginated list result returned by `AuthzStore` and `/auth/v1/authz/*` list endpoints.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PageResult<T> {

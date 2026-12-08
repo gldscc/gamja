@@ -76,6 +76,7 @@ impl TestHarness {
             uid: None,
             gid: None,
             mode: None,
+            creation_token: None,
         })?;
         Ok(ResolvedDataset {
             name: created.name,

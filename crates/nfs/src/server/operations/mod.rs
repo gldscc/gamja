@@ -610,6 +610,7 @@ mod tests {
             revision: 1,
             slot: 1,
             read_only: false,
+            creation_token: None,
         }));
         let port_for_router = port.clone();
         let routed = RemoteMountRouter::into_routed(

@@ -868,6 +868,7 @@ fn multidisk_catalog_delete_bucket_checks_non_primary_shard_and_routes_shares() 
             uid: None,
             gid: None,
             mode: None,
+            creation_token: None,
         })?;
         let shard = fx.router.shard_for_dataset_healthy(DatasetId(b.dataset))?;
         if shard.shard_id != 0 {
@@ -900,6 +901,7 @@ fn multidisk_catalog_delete_bucket_checks_non_primary_shard_and_routes_shares() 
             uid: None,
             gid: None,
             mode: None,
+            creation_token: None,
         })?;
         let shard = fx.router.shard_for_dataset_healthy(DatasetId(sh.dataset))?;
         if shard.shard_id != 0 {
@@ -1068,6 +1070,7 @@ fn multidisk_autorag_and_telemetry_aggregate_across_all_shards() -> Result<()> {
         uid: None,
         gid: None,
         mode: None,
+        creation_token: None,
     })?;
     let ds = DatasetId(bucket.dataset);
 

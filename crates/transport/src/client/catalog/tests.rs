@@ -78,6 +78,7 @@ impl Directory for CountingCatalog {
             revision: 1,
             slot: 0,
             read_only: r.read_only,
+            creation_token: None,
         };
         l.push(c.clone());
         Ok(c)
@@ -141,6 +142,7 @@ fn setup(t: CatalogTimings) -> Result<(Arc<CountingCatalog>, crate::ServerHandle
         revision: 1,
         slot: 0,
         read_only: false,
+        creation_token: None,
     }]));
     let srv = start_multiplex(
         ServerConfig::loopback(0, TEST_TOKEN),
@@ -265,6 +267,7 @@ fn shared_lease_coalescing_renewal_cache_invalidation_and_nonblocking_drop() -> 
         uid: None,
         gid: None,
         mode: None,
+        creation_token: None,
     })?;
     assert_eq!(
         (cli3.bucket("alpha")?, cat3.resolves.load(Ordering::SeqCst)),

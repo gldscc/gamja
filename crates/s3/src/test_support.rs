@@ -436,6 +436,7 @@ impl contracts::containers::Directory for StaticBucketDirectory {
                 revision: 1,
                 slot: 0,
                 read_only: false,
+                creation_token: None,
             })
             .collect())
     }
@@ -460,6 +461,7 @@ impl contracts::containers::Directory for StaticBucketDirectory {
             revision: 1,
             slot: 0,
             read_only: req.read_only,
+            creation_token: None,
         })
     }
 

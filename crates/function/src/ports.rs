@@ -275,6 +275,19 @@ pub trait CodeBundleStore: Send + Sync + 'static {
     async fn delete_bundles(&self, blob_keys: &[String]) -> LambdaResult<()>;
 }
 
+/// Fetches deployment ZIP packages from Gamja's S3 gateway on behalf of an authorized caller.
+#[async_trait]
+pub trait S3CodeFetcher: Send + Sync + 'static {
+    /// Fetch an S3 object up to `max_bytes`, aborting early if the response exceeds `max_bytes`.
+    async fn fetch_zip(
+        &self,
+        namespace: &str,
+        bucket: &str,
+        key: &str,
+        max_bytes: usize,
+    ) -> LambdaResult<Bytes>;
+}
+
 /// One synchronous invocation. Deliberately not `Debug`: it carries payload and environment
 /// secrets.
 #[derive(Clone)]

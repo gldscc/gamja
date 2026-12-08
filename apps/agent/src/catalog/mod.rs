@@ -189,6 +189,7 @@ impl Catalog {
                 revision: 1,
                 slot: 0,
                 read_only: nfs.read_only,
+                creation_token: None,
             })?;
         }
         Ok(())
@@ -558,6 +559,7 @@ mod tests {
             uid: None,
             gid: None,
             mode: None,
+            creation_token: None,
         })?;
         let ds = DatasetId(share.dataset);
 
