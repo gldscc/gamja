@@ -3,7 +3,7 @@
 use super::AdminOpMeta;
 use crate::{
     consensus::{ConsensusEngine, ProposeError},
-    store::{AgentRoleUpdate, ControllerCommand},
+    store::{AgentRoleUpdate, ApplyOutcome, ControllerCommand},
 };
 use contracts::{
     agent::{AgentAdmin, NodeState, PromotePeer, PromoteTermRequest},
@@ -309,8 +309,19 @@ fn record_after_effect(
     command: ControllerCommand,
     what: &str,
 ) -> std::result::Result<AuditEntry, ProposeError> {
+    record_after_effect_with(|cmd| consensus.propose(cmd), command, what)
+}
+
+/// Commit the audit record of an external side effect using a caller-supplied
+/// proposal function, reclassifying any proposal, apply, or missing-audit
+/// failure through [`ProposeError::after_external_effect`].
+pub(crate) fn record_after_effect_with(
+    propose: impl FnOnce(ControllerCommand) -> std::result::Result<ApplyOutcome, ProposeError>,
+    command: ControllerCommand,
+    what: &str,
+) -> std::result::Result<AuditEntry, ProposeError> {
     settle_after_effect(|| {
-        let (_, entry) = consensus.propose(command)?.into_result()?;
+        let (_, entry) = propose(command)?.into_result()?;
         entry.ok_or_else(|| {
             Error::Corruption(format!("missing audit entry after {what} commit").into()).into()
         })
@@ -319,7 +330,7 @@ fn record_after_effect(
 
 /// Run the bookkeeping that follows an external side effect, reclassifying
 /// any failure through [`ProposeError::after_external_effect`].
-fn settle_after_effect<T>(
+pub(crate) fn settle_after_effect<T>(
     record: impl FnOnce() -> std::result::Result<T, ProposeError>,
 ) -> std::result::Result<T, ProposeError> {
     record().map_err(ProposeError::after_external_effect)
