@@ -36,10 +36,31 @@ pub struct AuthIdentity {
 #[derive(Default)]
 pub struct TableAuthContext<'a> {
     pub op: Option<TargetOp>,
-    pub body: Option<&'a Value>,
+    pub body: Option<&'a Arc<Value>>,
     pub executor: Option<&'a Arc<dyn PartitionExecutor>>,
     pub source_ip: Option<IpAddr>,
     pub secure_transport: Option<bool>,
+}
+
+struct LeadingKeysContext {
+    op: TargetOp,
+    table: String,
+    body: Arc<Value>,
+    executor: Arc<dyn PartitionExecutor>,
+}
+
+impl LeadingKeysContext {
+    fn from_auth_ctx(table_name: Option<&str>, ctx: &TableAuthContext<'_>) -> Option<Self> {
+        match (ctx.op, table_name, ctx.body, ctx.executor) {
+            (Some(op), Some(table), Some(body), Some(executor)) => Some(Self {
+                op,
+                table: table.to_owned(),
+                body: Arc::clone(body),
+                executor: Arc::clone(executor),
+            }),
+            _ => None,
+        }
+    }
 }
 
 /// Thin DynamoDB SigV4 authenticator and `Authorizer` adapter over [`GatewaySigV4Authorizer`].
@@ -117,19 +138,18 @@ impl SigV4Verifier {
             .await
             .map_err(map_gateway_error)?;
 
-        let leading_ctx = match (ctx.op, table_name, ctx.body, ctx.executor) {
-            (Some(op), Some(table), Some(body), Some(executor)) => {
-                Some((op, table.to_owned(), body.clone(), Arc::clone(executor)))
-            }
-            _ => None,
-        };
+        let leading_ctx = LeadingKeysContext::from_auth_ctx(table_name, ctx);
         let loader = move |needs: &ContextNeeds| -> model::Result<LazyResourceContext> {
             let mut leading_keys = Vec::new();
             if needs.needs_leading_keys
-                && let Some((op, table, body, executor)) = leading_ctx.as_ref()
+                && let Some(lctx) = leading_ctx.as_ref()
             {
-                leading_keys =
-                    crate::leading_keys::extract_for_table(*op, table, body, executor.as_ref());
+                leading_keys = crate::leading_keys::extract_for_table(
+                    lctx.op,
+                    &lctx.table,
+                    lctx.body.as_ref(),
+                    lctx.executor.as_ref(),
+                );
             }
             Ok(LazyResourceContext {
                 leading_keys,
@@ -252,4 +272,306 @@ pub fn sign_v4(
         amz_date,
         &payload_hash,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{make_auth_verifier, make_schema};
+    use contracts::table::{
+        PartitionDirectorySnapshot, PartitionId, PartitionRange, TableId, TablePort, TableSchema,
+    };
+    use serde_json::json;
+    use std::{
+        collections::BTreeMap,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    struct CountingSchemaExecutor {
+        schemas: BTreeMap<String, Arc<TableSchema>>,
+        resolve_calls: Arc<AtomicUsize>,
+    }
+
+    impl CountingSchemaExecutor {
+        fn new(schemas: Vec<TableSchema>) -> (Arc<dyn PartitionExecutor>, Arc<AtomicUsize>) {
+            let resolve_calls = Arc::new(AtomicUsize::new(0));
+            let map = schemas
+                .into_iter()
+                .map(|s| (s.name.clone(), Arc::new(s)))
+                .collect();
+            let exec: Arc<dyn PartitionExecutor> = Arc::new(Self {
+                schemas: map,
+                resolve_calls: Arc::clone(&resolve_calls),
+            });
+            (exec, resolve_calls)
+        }
+    }
+
+    fn unused<T>() -> std::result::Result<T, DynamoError> {
+        Err(DynamoError::new(
+            DynamoErrorCode::InternalServerError,
+            "unused in authz test",
+        ))
+    }
+
+    impl PartitionExecutor for CountingSchemaExecutor {
+        fn resolve_schema(
+            &self,
+            table_name: &str,
+        ) -> std::result::Result<Arc<TableSchema>, DynamoError> {
+            self.resolve_calls.fetch_add(1, Ordering::SeqCst);
+            self.schemas.get(table_name).cloned().ok_or_else(|| {
+                DynamoError::new(
+                    DynamoErrorCode::ResourceNotFoundException,
+                    format!("table '{table_name}' not found"),
+                )
+            })
+        }
+
+        fn resolve_schema_by_id(
+            &self,
+            _: TableId,
+        ) -> std::result::Result<Arc<TableSchema>, DynamoError> {
+            unused()
+        }
+
+        fn directory(
+            &self,
+            _: TableId,
+        ) -> std::result::Result<Arc<PartitionDirectorySnapshot>, DynamoError> {
+            unused()
+        }
+
+        fn refresh_directory(
+            &self,
+            _: TableId,
+        ) -> std::result::Result<Arc<PartitionDirectorySnapshot>, DynamoError> {
+            unused()
+        }
+
+        fn route_key(
+            &self,
+            _: TableId,
+            _: &[u8],
+        ) -> std::result::Result<PartitionRange, DynamoError> {
+            unused()
+        }
+
+        fn port_for_partition(
+            &self,
+            _: TableId,
+            _: PartitionId,
+        ) -> std::result::Result<Arc<dyn TablePort>, DynamoError> {
+            unused()
+        }
+
+        fn primary_port(&self) -> std::result::Result<Arc<dyn TablePort>, DynamoError> {
+            unused()
+        }
+    }
+
+    fn signed_batch_get(
+        access_key: &str,
+        secret_key: &str,
+        amz_date: &str,
+        body: &Value,
+    ) -> (Vec<u8>, HeaderMap) {
+        let target = "DynamoDB_20120810.BatchGetItem";
+        let raw_body = serde_json::to_vec(body).unwrap();
+        let authz = sign_v4(
+            SigV4Credentials {
+                access_key,
+                secret_key,
+                region: "us-east-1",
+                service: "dynamodb",
+            },
+            "POST",
+            "/",
+            "localhost",
+            amz_date,
+            Some(target),
+            &raw_body,
+        );
+        let payload_hash = sha256_hex(&raw_body);
+        let mut headers = HeaderMap::new();
+        headers.insert("host", "localhost".parse().unwrap());
+        headers.insert(
+            contracts::headers::amz::CONTENT_SHA256,
+            payload_hash.parse().unwrap(),
+        );
+        headers.insert(contracts::headers::amz::DATE, amz_date.parse().unwrap());
+        headers.insert(contracts::headers::amz::TARGET, target.parse().unwrap());
+        headers.insert(http::header::AUTHORIZATION, authz.parse().unwrap());
+        (raw_body, headers)
+    }
+
+    fn sig_post<'a>(headers: &'a HeaderMap, body: &'a [u8]) -> SigV4Request<'a> {
+        SigV4Request {
+            method: "POST",
+            path: "/",
+            query: "",
+            headers,
+            body,
+        }
+    }
+
+    #[tokio::test]
+    async fn multi_table_auth_shares_parsed_body_without_deep_clone_and_stays_lazy() {
+        let policy = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"dynamodb:BatchGetItem","Resource":"*"}]}"#;
+        let (verifier, access_key, secret_key) = make_auth_verifier(Some(policy)).await;
+        let (executor, resolve_calls) = CountingSchemaExecutor::new(vec![
+            make_schema(10, "orders", false, 0, 0),
+            make_schema(20, "users", false, 0, 0),
+        ]);
+
+        let body = Arc::new(json!({
+            "RequestItems": {
+                "orders": { "Keys": [{ "pk": { "S": "ord-1" } }] },
+                "users": { "Keys": [{ "pk": { "S": "usr-1" } }] }
+            }
+        }));
+        let amz_date = "20260410T120000Z";
+        let now_secs = auth::sigv4::parse_amz_date(amz_date, &amz_date[..8]).unwrap();
+        let (raw_body, headers) =
+            signed_batch_get(&access_key, &secret_key, amz_date, body.as_ref());
+        let sig_req = sig_post(&headers, &raw_body);
+        let auth_ctx = TableAuthContext {
+            op: Some(TargetOp::BatchGetItem),
+            body: Some(&body),
+            executor: Some(&executor),
+            source_ip: None,
+            secure_transport: None,
+        };
+
+        // Prove per-table loader contexts share the exact same Arc<Value> allocation (zero deep copy).
+        let orders_ctx = LeadingKeysContext::from_auth_ctx(Some("orders"), &auth_ctx).unwrap();
+        let users_ctx = LeadingKeysContext::from_auth_ctx(Some("users"), &auth_ctx).unwrap();
+        assert!(Arc::ptr_eq(&orders_ctx.body, &body));
+        assert!(Arc::ptr_eq(&users_ctx.body, &body));
+        assert!(Arc::ptr_eq(&orders_ctx.body, &users_ctx.body));
+        assert_eq!(Arc::strong_count(&body), 3);
+        drop((orders_ctx, users_ctx));
+        assert_eq!(Arc::strong_count(&body), 1);
+
+        // Policy does not request dynamodb:LeadingKeys -> lazy extraction must not invoke executor.
+        for table in ["orders", "users"] {
+            verifier
+                .verify_and_authorize_ctx_at(
+                    sig_req,
+                    "dynamodb:BatchGetItem",
+                    Some(table),
+                    false,
+                    &auth_ctx,
+                    now_secs,
+                )
+                .await
+                .unwrap_or_else(|e| panic!("table {table} should be allowed: {e:?}"));
+        }
+        assert_eq!(resolve_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(Arc::strong_count(&body), 1);
+    }
+
+    #[tokio::test]
+    async fn multi_table_auth_preserves_leading_keys_extraction_per_table() {
+        let policy = r#"{
+            "Version": "2012-10-17",
+            "Statement": [
+                {
+                    "Effect": "Allow",
+                    "Action": "dynamodb:BatchGetItem",
+                    "Resource": "arn:aws:dynamodb:*:*:table/orders",
+                    "Condition": { "ForAllValues:StringEquals": { "dynamodb:LeadingKeys": ["ord-1"] } }
+                },
+                {
+                    "Effect": "Allow",
+                    "Action": "dynamodb:BatchGetItem",
+                    "Resource": "arn:aws:dynamodb:*:*:table/users",
+                    "Condition": { "ForAllValues:StringEquals": { "dynamodb:LeadingKeys": ["usr-1"] } }
+                }
+            ]
+        }"#;
+        let (verifier, access_key, secret_key) = make_auth_verifier(Some(policy)).await;
+        let (executor, resolve_calls) = CountingSchemaExecutor::new(vec![
+            make_schema(10, "orders", false, 0, 0),
+            make_schema(20, "users", false, 0, 0),
+        ]);
+        let amz_date = "20260410T120000Z";
+        let now_secs = auth::sigv4::parse_amz_date(amz_date, &amz_date[..8]).unwrap();
+
+        // 1. Both tables contain only their permitted LeadingKeys -> ALLOW for both.
+        let allowed_body = Arc::new(json!({
+            "RequestItems": {
+                "orders": { "Keys": [{ "pk": { "S": "ord-1" } }] },
+                "users": { "Keys": [{ "pk": { "S": "usr-1" } }] }
+            }
+        }));
+        let (allowed_raw, allowed_headers) =
+            signed_batch_get(&access_key, &secret_key, amz_date, allowed_body.as_ref());
+        let allowed_req = sig_post(&allowed_headers, &allowed_raw);
+        let allowed_ctx = TableAuthContext {
+            op: Some(TargetOp::BatchGetItem),
+            body: Some(&allowed_body),
+            executor: Some(&executor),
+            source_ip: None,
+            secure_transport: None,
+        };
+        for table in ["orders", "users"] {
+            verifier
+                .verify_and_authorize_ctx_at(
+                    allowed_req,
+                    "dynamodb:BatchGetItem",
+                    Some(table),
+                    false,
+                    &allowed_ctx,
+                    now_secs,
+                )
+                .await
+                .unwrap_or_else(|e| panic!("permitted LeadingKeys on {table} must allow: {e:?}"));
+        }
+        assert_eq!(resolve_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(Arc::strong_count(&allowed_body), 1);
+
+        // 2. Unauthorized key on users -> orders allows, users denies.
+        let denied_body = Arc::new(json!({
+            "RequestItems": {
+                "orders": { "Keys": [{ "pk": { "S": "ord-1" } }] },
+                "users": { "Keys": [{ "pk": { "S": "usr-999" } }] }
+            }
+        }));
+        let (denied_raw, denied_headers) =
+            signed_batch_get(&access_key, &secret_key, amz_date, denied_body.as_ref());
+        let denied_req = sig_post(&denied_headers, &denied_raw);
+        let denied_ctx = TableAuthContext {
+            op: Some(TargetOp::BatchGetItem),
+            body: Some(&denied_body),
+            executor: Some(&executor),
+            source_ip: None,
+            secure_transport: None,
+        };
+        verifier
+            .verify_and_authorize_ctx_at(
+                denied_req,
+                "dynamodb:BatchGetItem",
+                Some("orders"),
+                false,
+                &denied_ctx,
+                now_secs,
+            )
+            .await
+            .expect("orders with ord-1 must still allow");
+        let err = verifier
+            .verify_and_authorize_ctx_at(
+                denied_req,
+                "dynamodb:BatchGetItem",
+                Some("users"),
+                false,
+                &denied_ctx,
+                now_secs,
+            )
+            .await
+            .expect_err("users with usr-999 must be denied by LeadingKeys condition");
+        assert_eq!(err.code, DynamoErrorCode::AccessDeniedException);
+        assert_eq!(resolve_calls.load(Ordering::SeqCst), 4);
+        assert_eq!(Arc::strong_count(&denied_body), 1);
+    }
 }
