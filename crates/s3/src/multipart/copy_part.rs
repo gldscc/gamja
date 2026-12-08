@@ -128,6 +128,7 @@ async fn try_clone_whole_part(gateway: &Gateway, ctx: ClonePartCtx) -> S3Result<
                     &mut upload,
                     ctx.meta.part_number,
                     ctx.meta.bytes,
+                    0,
                     &previous,
                     &ctx.meta.data,
                 )?;
@@ -835,6 +836,13 @@ mod tests {
             service: None,
             trailing_headers: None,
         };
+        // Reserve unrelated live in-flight staging bytes from another request before
+        // running the zero-copy part clone to verify copy_part never consumes them.
+        let unrelated_live_staging = 200_000u64;
+        gw.state.quota.reserve(unrelated_live_staging).unwrap();
+        assert_eq!(gw.state.quota.inflight(), unrelated_live_staging);
+        assert_eq!(gw.state.quota.durable(), crate::multipart::SESSION_CHARGE);
+
         crate::authentication::insert_test_identity(&mut copy_req, "key", "user:key");
         let copy_out = copy_part(&gw, copy_req).await.unwrap().output;
         let part_result = copy_out.copy_part_result.expect("copy_part_result");
@@ -843,6 +851,26 @@ mod tests {
             0,
             "whole-object UploadPartCopy must clone without reading source payload"
         );
+        let expected_durable =
+            crate::multipart::SESSION_CHARGE + crate::multipart::PART_CHARGE + payload.len() as u64;
+        assert_eq!(
+            gw.state.quota.inflight(),
+            unrelated_live_staging,
+            "zero-copy UploadPartCopy must not consume unrelated live staging quota"
+        );
+        assert_eq!(gw.state.quota.durable(), expected_durable);
+        assert_eq!(
+            gw.state.quota.used(),
+            expected_durable + unrelated_live_staging
+        );
+        assert!(crate::multipart::session::reconcile_durable_quota(
+            &gw.state
+        ));
+        assert_eq!(gw.state.quota.inflight(), unrelated_live_staging);
+        assert_eq!(gw.state.quota.durable(), expected_durable);
+        gw.state.quota.release(unrelated_live_staging);
+        assert_eq!(gw.state.quota.inflight(), 0);
+        assert_eq!(gw.state.quota.used(), expected_durable);
 
         let mut complete_req = S3Request {
             input: CompleteMultipartUploadInput::builder()

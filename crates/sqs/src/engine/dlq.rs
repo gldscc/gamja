@@ -9,7 +9,6 @@ use contracts::sqs::{
     SqsErrorCode, SqsMessage, SqsResult, StartMessageMoveTaskReq, StartMessageMoveTaskResp,
     is_system_queue, parse_queue_arn,
 };
-use model::time::now_ms;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -57,7 +56,7 @@ impl SqsEngine {
             }
         }
 
-        let started_ts = now_ms();
+        let started_ts = self.clock.now_ms();
         let task_id = format!("{started_ts:016x}");
         let mut h = Sha256::new();
         h.update(req.source_arn.as_bytes());

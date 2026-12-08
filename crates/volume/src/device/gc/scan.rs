@@ -90,14 +90,17 @@ impl Group {
 
     pub(super) fn collect_reclaimable_segments(
         &self,
-        segments: &[SegmentRef],
+        segments: &mut [SegmentRef],
     ) -> Result<(Vec<BTreeSet<u64>>, u64, u64)> {
         // Verify per-device closed segments against current bounds, cursors, free bitmap, and
         // on-disk segment header identity before mutating the alternate bank.
-        // Sort by `(device, segment)` so the 1-slot bank-page cache reads each bitmap page at most
-        // once and segment header verification reads sequential on-disk offsets per device.
-        let mut sorted_segments = segments.to_vec();
-        sorted_segments.sort_unstable_by_key(|seg| (seg.device, seg.segment));
+        // Ensure `(device, segment)` ordering so the 1-slot bank-page cache reads each bitmap page
+        // at most once and segment header verification reads sequential on-disk offsets per device.
+        // Callers passing pre-ordered batches (such as `BTreeMap` pending-free slices) skip sorting
+        // with zero scratch cloning; unsorted callers sort in place without cloning.
+        if !segments.is_sorted_by_key(|seg| (seg.device, seg.segment)) {
+            segments.sort_unstable_by_key(|seg| (seg.device, seg.segment));
+        }
 
         let mut per_device: Vec<BTreeSet<u64>> = vec![BTreeSet::new(); self.devices.len()];
         let mut reclaimed_segments = 0u64;
@@ -105,7 +108,7 @@ impl Group {
         let mut header_page = AlignedPage::zeroed();
         let mut cached_bank_page: Option<(usize, usize, [u8; PAGE_BYTES])> = None;
 
-        for &seg in &sorted_segments {
+        for &seg in segments.iter() {
             let Some(dev_idx) = self.devices.iter().position(|d| d.header.id == seg.device) else {
                 continue;
             };

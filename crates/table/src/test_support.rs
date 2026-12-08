@@ -482,20 +482,32 @@ impl ReplicatedTableKvBridge {
         })
     }
 
-    fn apply_encoded(store: &Store, encoded_ops: &[u8]) -> Result<()> {
+    fn apply_encoded(store: &Store, encoded_ops: &[u8]) -> Result<bool> {
         let decoded = contracts::storage::decode_tkv1_ops(
             encoded_ops,
             &contracts::storage::Tkv1Limits::default(),
             |_| true,
         )?;
-        let ops: Vec<volume::KvOp<'_>> = decoded
-            .iter()
-            .map(|op| match op {
-                contracts::storage::KvBatchOp::Put(k, v) => volume::KvOp::Put(k, v),
-                contracts::storage::KvBatchOp::Delete(k) => volume::KvOp::Delete(k),
-            })
-            .collect();
-        store.commit_kv_ops(&ops, Duration::from_secs(5))
+        let mut guards = Vec::new();
+        let mut ops = Vec::with_capacity(decoded.len());
+        for op in &decoded {
+            match op {
+                contracts::storage::KvBatchOp::Put(k, v) => ops.push(volume::KvOp::Put(k, v)),
+                contracts::storage::KvBatchOp::Delete(k) => ops.push(volume::KvOp::Delete(k)),
+                contracts::storage::KvBatchOp::AssertAbsent(k) => {
+                    guards.push(volume::KvGuard::Absent(k));
+                }
+                contracts::storage::KvBatchOp::AssertEq(k, v) => {
+                    guards.push(volume::KvGuard::Equal(k, v));
+                }
+            }
+        }
+        if guards.is_empty() {
+            store.commit_kv_ops(&ops, Duration::from_secs(5))?;
+            Ok(true)
+        } else {
+            store.commit_kv_ops_checked(&guards, &ops, Duration::from_secs(5))
+        }
     }
 }
 

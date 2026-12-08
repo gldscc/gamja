@@ -10,6 +10,7 @@ use crate::{Error, Result};
 use model::io::{self as owner, Class};
 use parking_lot::{Condvar, Mutex};
 use std::{
+    cell::RefCell,
     collections::HashMap,
     fs::File,
     io,
@@ -220,7 +221,60 @@ pub(crate) struct DeviceQueue {
     changed: Condvar,
 }
 
-static DOMAINS: OnceLock<Mutex<HashMap<IoDomain, Weak<DeviceQueue>>>> = OnceLock::new();
+/// Registry mapping backing-device [`IoDomain`]s to shared [`DeviceQueue`] instances.
+///
+/// Production code uses the process-global default registry automatically; tests can
+/// construct an isolated registry with [`DeviceQueueRegistry::new`] and bind it to the
+/// current thread via [`DeviceQueueRegistry::scope`] so sibling tests on the same
+/// filesystem never share queue limits or inflight counters.
+#[derive(Clone, Default)]
+pub struct DeviceQueueRegistry {
+    domains: Arc<Mutex<HashMap<IoDomain, Weak<DeviceQueue>>>>,
+}
+
+impl DeviceQueueRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Execute `work` with `self` installed as the active [`DeviceQueue`] registry for
+    /// handles opened on the current thread, restoring the previous registry on return or unwind.
+    pub fn scope<T>(&self, work: impl FnOnce() -> T) -> T {
+        struct Restore(Option<DeviceQueueRegistry>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                SCOPED_REGISTRY.with(|cell| {
+                    *cell.borrow_mut() = self.0.take();
+                });
+            }
+        }
+        let previous = SCOPED_REGISTRY.with(|cell| cell.borrow_mut().replace(self.clone()));
+        let _restore = Restore(previous);
+        work()
+    }
+
+    pub(super) fn for_domain(&self, domain: IoDomain) -> Arc<DeviceQueue> {
+        let mut domains = self.domains.lock();
+        if let Some(queue) = domains.get(&domain).and_then(Weak::upgrade) {
+            return queue;
+        }
+        domains.retain(|_, queue| queue.strong_count() != 0);
+        let queue = Arc::new(DeviceQueue {
+            domain,
+            limits: OnceLock::new(),
+            state: Mutex::default(),
+            changed: Condvar::new(),
+        });
+        domains.insert(domain, Arc::downgrade(&queue));
+        queue
+    }
+}
+
+static DOMAINS: OnceLock<DeviceQueueRegistry> = OnceLock::new();
+
+thread_local! {
+    static SCOPED_REGISTRY: RefCell<Option<DeviceQueueRegistry>> = const { RefCell::new(None) };
+}
 
 impl DeviceQueue {
     #[cfg(test)]
@@ -243,19 +297,12 @@ impl DeviceQueue {
     }
 
     pub(super) fn for_domain(domain: IoDomain) -> Arc<Self> {
-        let mut domains = DOMAINS.get_or_init(Default::default).lock();
-        if let Some(queue) = domains.get(&domain).and_then(Weak::upgrade) {
-            return queue;
+        if let Some(registry) = SCOPED_REGISTRY.with(|cell| cell.borrow().clone()) {
+            return registry.for_domain(domain);
         }
-        domains.retain(|_, queue| queue.strong_count() != 0);
-        let queue = Arc::new(Self {
-            domain,
-            limits: OnceLock::new(),
-            state: Mutex::default(),
-            changed: Condvar::new(),
-        });
-        domains.insert(domain, Arc::downgrade(&queue));
-        queue
+        DOMAINS
+            .get_or_init(DeviceQueueRegistry::new)
+            .for_domain(domain)
     }
 
     pub(super) fn enable(&self, limits: IoLimits) -> Result<()> {

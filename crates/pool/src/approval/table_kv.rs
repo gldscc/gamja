@@ -6,9 +6,15 @@ use contracts::{
     table::{TABLE_KEY_PREFIX, TKV1_MAGIC, TableKvOp, Tkv1Limits, decode_tkv1_with},
 };
 use model::{Error, Result};
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 use volume::{
-    KvOp, Store, Transaction,
+    KvGuard, KvOp, Store, Transaction,
     budget::MemoryLease,
     journal::{
         Record,
@@ -60,37 +66,22 @@ pub(crate) fn decode_tkv1<'a>(store: &Store, bytes: &'a [u8]) -> Result<Vec<Tabl
         bytes,
         &tkv1_limits_for_store(store),
         is_allowed_tkv1_kv_key,
-        |k, v| match v {
-            Some(val) => TableKvOp::Put(k, val),
-            None => TableKvOp::Delete(k),
-        },
+        |op| op,
     )
 }
 
-pub(crate) fn apply_tkv1_bytes(store: &Store, bytes: &[u8]) -> Result<usize> {
-    let mut needs_cow = false;
-    let kv_ops = decode_tkv1_with(
-        bytes,
-        &tkv1_limits_for_store(store),
-        is_allowed_tkv1_kv_key,
-        |k, v| {
-            needs_cow |= is_cow_gen_key(k);
-            match v {
-                Some(val) => KvOp::Put(k, val),
-                None => KvOp::Delete(k),
-            }
-        },
-    )?;
-    let count = kv_ops.len();
-    if !needs_cow {
-        store.commit_kv_ops(&kv_ops, Duration::from_secs(10))?;
-    } else {
-        apply_cow_kv_ops_to_store(store, &kv_ops)?;
-    }
-    Ok(count)
+pub(crate) fn apply_tkv1_bytes(store: &Store, bytes: &[u8]) -> Result<(usize, bool)> {
+    let ops = decode_tkv1(store, bytes)?;
+    let count = ops.len();
+    let applied = apply_ops_to_store(store, &ops)?;
+    Ok((count, applied))
 }
 
-fn apply_cow_kv_ops_to_store(store: &Store, ops: &[KvOp<'_>]) -> Result<()> {
+fn apply_cow_kv_ops_to_store(
+    store: &Store,
+    guards: &[KvGuard<'_>],
+    ops: &[KvOp<'_>],
+) -> Result<bool> {
     let puts_pin = ops
         .iter()
         .any(|op| matches!(op, KvOp::Put(k, _) if k.starts_with(branch::keys::PIN)));
@@ -101,25 +92,37 @@ fn apply_cow_kv_ops_to_store(store: &Store, ops: &[KvOp<'_>]) -> Result<()> {
         crate::branch::pin_cache_for_store(store.id()).note_pin_created();
     }
     let res = store.transaction_wait(Duration::from_secs(10), |tx| {
+        for &guard in guards {
+            let ok = match guard {
+                KvGuard::Absent(key) => tx.get(key)?.is_none(),
+                KvGuard::Equal(key, expected) => tx.get(key)?.as_deref() == Some(expected),
+            };
+            if !ok {
+                return Ok(false);
+            }
+        }
         for op in ops {
             match op {
                 KvOp::Put(k, v) => tx.put(k, v)?,
                 KvOp::Delete(k) => tx.delete(k)?,
             }
         }
-        Ok(())
+        Ok(true)
     });
-    if (res.is_err() && puts_pin) || (res.is_ok() && deletes_pin) {
+    if ((res.is_err() || matches!(res, Ok(false))) && puts_pin)
+        || (matches!(res, Ok(true)) && deletes_pin)
+    {
         crate::branch::pin_cache_for_store(store.id()).note_pin_deleted();
     }
     res
 }
 
-pub(crate) fn apply_ops_to_store(store: &Store, ops: &[TableKvOp<'_>]) -> Result<()> {
+pub(crate) fn apply_ops_to_store(store: &Store, ops: &[TableKvOp<'_>]) -> Result<bool> {
     if ops.is_empty() {
-        return Ok(());
+        return Ok(true);
     }
     let mut needs_cow = false;
+    let mut guards = Vec::new();
     let mut kv_ops = Vec::with_capacity(ops.len());
     for op in ops {
         match op {
@@ -131,12 +134,22 @@ pub(crate) fn apply_ops_to_store(store: &Store, ops: &[TableKvOp<'_>]) -> Result
                 needs_cow |= is_cow_gen_key(k);
                 kv_ops.push(KvOp::Delete(k));
             }
+            TableKvOp::AssertAbsent(k) => {
+                guards.push(KvGuard::Absent(k));
+            }
+            TableKvOp::AssertEq(k, v) => {
+                guards.push(KvGuard::Equal(k, v));
+            }
         }
     }
     if !needs_cow {
-        return store.commit_kv_ops(&kv_ops, Duration::from_secs(10));
+        if guards.is_empty() {
+            store.commit_kv_ops(&kv_ops, Duration::from_secs(10))?;
+            return Ok(true);
+        }
+        return store.commit_kv_ops_checked(&guards, &kv_ops, Duration::from_secs(10));
     }
-    apply_cow_kv_ops_to_store(store, &kv_ops)
+    apply_cow_kv_ops_to_store(store, &guards, &kv_ops)
 }
 
 pub(crate) struct TableKvPreparedStage {
@@ -157,6 +170,7 @@ impl TableKvPreparedStage {
 
 pub(crate) struct TableKvPreparedContext {
     payload: Bytes,
+    applied: Arc<AtomicBool>,
 }
 
 impl TableKvPreparedContext {
@@ -182,12 +196,13 @@ impl TableKvPreparedContext {
                 "TKV1 approval payload length outside bound".into(),
             ));
         }
-        let decoded_count = apply_tkv1_bytes(store, &self.payload)?;
+        let (decoded_count, applied) = apply_tkv1_bytes(store, &self.payload)?;
         if decoded_count != op_count {
             return Err(Error::Corruption(
                 "TKV1 payload operation count disagrees with decision header".into(),
             ));
         }
+        self.applied.store(applied, Ordering::Release);
         Ok(())
     }
 }
@@ -196,13 +211,14 @@ pub(crate) fn prepare_batch(
     store: &Store,
     table_id: u64,
     encoded_ops: Bytes,
+    applied: Arc<AtomicBool>,
 ) -> Result<(TableKvPreparedStage, TableKvPreparedContext)> {
     let mut op_count_usize = 0usize;
     let _ = decode_tkv1_with(
         &encoded_ops,
         &tkv1_limits_for_store(store),
         is_allowed_tkv1_kv_key,
-        |_, _| {
+        |_| {
             op_count_usize += 1;
         },
     )?;
@@ -228,6 +244,7 @@ pub(crate) fn prepare_batch(
         },
         TableKvPreparedContext {
             payload: ctx_payload,
+            applied,
         },
     ))
 }
@@ -267,7 +284,7 @@ pub(crate) fn project(
     let _memory = store.reserve_memory(payload_len + 256)?;
     let mut raw = vec![0u8; payload_len];
     payload.read(&mut raw)?;
-    let decoded_count = apply_tkv1_bytes(store, &raw)?;
+    let (decoded_count, _applied) = apply_tkv1_bytes(store, &raw)?;
     if decoded_count != op_count {
         return Err(Error::Corruption(
             "TKV1 payload operation count disagrees with decision header".into(),
@@ -452,6 +469,158 @@ mod tests {
                 Some(b"post-ddl".to_vec())
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn tkv1_conditional_guards_enforce_commit_order_across_primary_follower_and_failover()
+    -> Result<()> {
+        use crate::test_support::{DispatchWorkers, create_image, grp_id, rep_id};
+        use contracts::storage::{KvCommitStatus, KvDurabilityPort};
+
+        let dir = tempfile::tempdir()?;
+        let limits = Limits::default();
+        let img_p = create_image(dir.path(), "kv-cond-p.img", 384 << 20, limits.clone())?;
+        let img_f = create_image(dir.path(), "kv-cond-f.img", 384 << 20, limits.clone())?;
+
+        let rt_p = Runtime::open(std::slice::from_ref(&img_p), limits.clone())?;
+        let rt_f = Runtime::open(std::slice::from_ref(&img_f), limits.clone())?;
+        rt_f.set_follower_mode();
+        let (group, rep_p, rep_f) = (grp_id(23), rep_id(1), rep_id(2));
+        let applier_f = Arc::new(ReplicaApplier::new(
+            group,
+            rep_f,
+            rt_f.clone(),
+            Arc::new(ReplState::new(rt_f.pool().raw_store())),
+            Arc::new(CatchupLog::open(
+                dir.path().join("cl-cond-f"),
+                rt_f.pool().raw_store(),
+                DEFAULT_MAX_CATCHUP_BYTES,
+            )?),
+        )?);
+        let coord = QuorumCoordinator::new(
+            QuorumConfig::new(group, rep_p, AuthorityTerm(1)),
+            vec![QuorumPeer {
+                replica: rep_f,
+                node: "follower".into(),
+                client: applier_f.clone(),
+            }],
+            Arc::new(ReplState::new(rt_p.pool().raw_store())),
+            ReplicatedLog::new(
+                group,
+                rep_p,
+                &(rt_p.clone() as Arc<dyn ApprovalApplyPort>),
+                Arc::new(CatchupLog::open(
+                    dir.path().join("cl-cond-p"),
+                    rt_p.pool().raw_store(),
+                    DEFAULT_MAX_CATCHUP_BYTES,
+                )?),
+            )?,
+        )?;
+        rt_p.attach_quorum(coord.clone())?;
+        let workers = DispatchWorkers::start(&rt_p, 1);
+
+        let dkey = b"SQS1\0d\0queue001dedup-key-0001";
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let mut handles = Vec::new();
+        for idx in 0..4usize {
+            let rt = rt_p.clone();
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let mkey = format!("SQS1\0m\0queue001msg-{idx}").into_bytes();
+                let mval = format!("msg-body-{idx}").into_bytes();
+                let dval = format!("dedup-winner-{idx}").into_bytes();
+                let encoded = encode_batch(&[
+                    TableKvOp::AssertAbsent(&mkey),
+                    TableKvOp::AssertAbsent(dkey),
+                    TableKvOp::Put(&mkey, &mval),
+                    TableKvOp::Put(dkey, &dval),
+                ]);
+                b.wait();
+                let status = rt.commit_conditional_kv_ops(77, &encoded).unwrap();
+                (idx, status)
+            }));
+        }
+
+        let results: Vec<(usize, KvCommitStatus)> =
+            handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let winners: Vec<usize> = results
+            .iter()
+            .filter_map(|&(idx, st)| (st == KvCommitStatus::Committed).then_some(idx))
+            .collect();
+        let rejected = results
+            .iter()
+            .filter(|&&(_, st)| st == KvCommitStatus::ConditionFailed)
+            .count();
+        assert_eq!(winners.len(), 1, "exactly one quorum batch may win");
+        assert_eq!(
+            rejected, 3,
+            "losing quorum batches must report ConditionFailed"
+        );
+        let win = winners[0];
+        let expected_dval = format!("dedup-winner-{win}").into_bytes();
+        let expected_mval = format!("msg-body-{win}").into_bytes();
+
+        learn_commit(&applier_f, &coord)?;
+
+        // Both Primary and Follower must converge on the exact single winner with zero duplicates.
+        for store in [rt_p.pool().raw_store(), rt_f.pool().raw_store()] {
+            let snap = store.snapshot()?;
+            assert_eq!(
+                snap.get_with(dkey, |v| Ok(v.to_vec()))?,
+                Some(expected_dval.clone())
+            );
+            for idx in 0..4usize {
+                let mkey = format!("SQS1\0m\0queue001msg-{idx}").into_bytes();
+                let got = snap.get_with(&mkey, |v| Ok(v.to_vec()))?;
+                if idx == win {
+                    assert_eq!(got, Some(expected_mval.clone()));
+                } else {
+                    assert!(got.is_none(), "losing msg {idx} must not exist on replica");
+                }
+            }
+        }
+
+        // Follower write fencing returns Err(Conflict), distinct from ConditionFailed.
+        let stale_batch = encode_batch(&[
+            TableKvOp::AssertAbsent(dkey),
+            TableKvOp::Put(dkey, b"stale-follower-write"),
+        ]);
+        assert!(matches!(
+            rt_f.commit_conditional_kv_ops(77, &stale_batch),
+            Err(Error::Conflict(_))
+        ));
+
+        // Stale CAS against wrong value on Primary fails closed with ConditionFailed.
+        let wrong_cas = encode_batch(&[
+            TableKvOp::AssertEq(dkey, b"stale-preimage"),
+            TableKvOp::Put(dkey, b"should-not-overwrite"),
+        ]);
+        assert_eq!(
+            rt_p.commit_conditional_kv_ops(77, &wrong_cas)?,
+            KvCommitStatus::ConditionFailed
+        );
+
+        // Exact CAS against current committed value succeeds on both Primary and Follower.
+        let exact_cas = encode_batch(&[
+            TableKvOp::AssertEq(dkey, &expected_dval),
+            TableKvOp::Put(dkey, b"replaced-after-expiry"),
+        ]);
+        assert_eq!(
+            rt_p.commit_conditional_kv_ops(77, &exact_cas)?,
+            KvCommitStatus::Committed
+        );
+        learn_commit(&applier_f, &coord)?;
+        for store in [rt_p.pool().raw_store(), rt_f.pool().raw_store()] {
+            let snap = store.snapshot()?;
+            assert_eq!(
+                snap.get_with(dkey, |v| Ok(v.to_vec()))?,
+                Some(b"replaced-after-expiry".to_vec())
+            );
+        }
+
+        workers.shutdown()?;
+        coord.shutdown();
         Ok(())
     }
 }

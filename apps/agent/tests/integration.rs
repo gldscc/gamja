@@ -48,7 +48,6 @@ use contracts::{
 };
 use gamja_agent::{AgentConfig, AgentNode};
 use model::{DatasetId, Error, ObjectCondition, Result};
-use parking_lot::Mutex;
 use pki::{
     CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, PeerRole, generate_keypair_and_pop, now_secs,
 };
@@ -56,9 +55,9 @@ use placement::{MediaClass, TierRole, default_primary_affinity, replication::Rep
 use serde::de::DeserializeOwned;
 use std::{
     collections::BTreeMap,
-    fs::OpenOptions,
-    io::{Read, Seek, SeekFrom, Write},
-    net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream},
+    fs::{self, File},
+    io::{Read, Write},
+    net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread,
@@ -282,52 +281,10 @@ pub(crate) fn http_get(addr: SocketAddr, path: &str) -> Result<(u16, String)> {
     ))
 }
 
-static PORT_LOCK: Mutex<()> = Mutex::new(());
-
-pub(crate) fn free_addrs(n: usize) -> Vec<SocketAddr> {
-    let _g = PORT_LOCK.lock();
-    let dir = if Path::new("/tmp").is_dir() {
-        PathBuf::from("/tmp")
-    } else {
-        std::env::temp_dir()
-    };
-    let mut f = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(dir.join("gamja-agent-port-pool.lock"))
-        .unwrap();
-    f.lock().unwrap();
-    let mut raw = String::new();
-    let _ = (f.seek(SeekFrom::Start(0)), f.read_to_string(&mut raw));
-    let mut cur = raw
-        .trim()
-        .parse::<u16>()
-        .ok()
-        .filter(|p| (33_000..=39_999).contains(p))
-        .unwrap_or(33_000);
-    let (mut held, mut out) = (Vec::with_capacity(n), Vec::with_capacity(n));
-    for _ in 0..=6_999 {
-        if out.len() == n {
-            break;
-        }
-        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, cur));
-        cur = if cur >= 39_999 { 33_000 } else { cur + 1 };
-        if let Ok(l) = TcpListener::bind(addr) {
-            held.push(l);
-            out.push(addr);
-        }
-    }
-    assert_eq!(out.len(), n);
-    let _ = (
-        f.seek(SeekFrom::Start(0)),
-        f.set_len(0),
-        writeln!(f, "{cur}"),
-        f.flush(),
-    );
-    drop(held);
-    out
+pub(crate) fn bind_ephemeral_listeners(n: usize) -> Vec<transport::PreboundListener> {
+    (0..n)
+        .map(|_| transport::PreboundListener::bind_loopback_ephemeral(true).unwrap())
+        .collect()
 }
 
 pub(crate) fn sign_leaf(
@@ -351,62 +308,83 @@ pub(crate) fn sign_leaf(
     Ok((leaf.cert_pem.into_bytes(), kp.key_pem.as_bytes().to_vec()))
 }
 
-pub(crate) struct ProcessGuard(Child);
+fn parse_ready_rpc_addr(stderr: &str) -> Option<SocketAddr> {
+    stderr.lines().find_map(|line| {
+        if !line.contains(" gamja-agent ready ") {
+            return None;
+        }
+        line.split_whitespace().find_map(|tok| {
+            tok.strip_prefix("rpc=")
+                .map(|v| v.trim_matches('"'))
+                .and_then(|v| v.parse::<SocketAddr>().ok())
+        })
+    })
+}
+
+pub(crate) struct ProcessGuard {
+    child: Child,
+    stderr_path: PathBuf,
+}
 impl ProcessGuard {
     pub(crate) fn spawn(cfg: &Path) -> Self {
-        Self(
-            Command::new(env!("CARGO_BIN_EXE_gamja-agent"))
-                .args(["serve"])
-                .arg(cfg)
-                .env("GAMJA_METRICS_BIND", "off")
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap(),
-        )
+        let stderr_path = cfg.with_extension("stderr.log");
+        let stderr_file = File::create(&stderr_path).unwrap();
+        let child = Command::new(env!("CARGO_BIN_EXE_gamja-agent"))
+            .args(["serve"])
+            .arg(cfg)
+            .env("GAMJA_METRICS_BIND", "off")
+            .env("GAMJA_LOG_FORMAT", "text")
+            .env("GAMJA_LOG_LEVEL", "info")
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(stderr_file))
+            .spawn()
+            .unwrap();
+        Self { child, stderr_path }
     }
     pub(crate) fn kill_and_wait(&mut self) {
-        self.0.kill().unwrap();
-        assert!(!self.0.wait().unwrap().success());
+        self.child.kill().unwrap();
+        assert!(!self.child.wait().unwrap().success());
     }
     pub(crate) fn terminate_and_wait(&mut self) {
         assert!(
             Command::new("kill")
-                .args(["-TERM", &self.0.id().to_string()])
+                .args(["-TERM", &self.child.id().to_string()])
                 .output()
                 .unwrap()
                 .status
                 .success()
         );
-        let st = self.0.wait().unwrap();
+        let st = self.child.wait().unwrap();
         assert!(st.success(), "SIGTERM ({st}): {}", self.drain_stderr());
     }
     pub(crate) fn drain_stderr(&mut self) -> String {
-        let mut s = String::new();
-        if let Some(mut e) = self.0.stderr.take() {
-            let _ = e.read_to_string(&mut s);
-        }
-        s
+        fs::read_to_string(&self.stderr_path).unwrap_or_default()
     }
-    pub(crate) fn wait_ready(&mut self, addr: SocketAddr, tls: (&[u8], &[u8], &[u8])) {
+    pub(crate) fn wait_ready_ephemeral(&mut self, tls: (&[u8], &[u8], &[u8])) -> SocketAddr {
         let dl = Instant::now() + Duration::from_secs(20);
+        let (ca, c, k) = tls;
         loop {
-            if let Some(st) = self.0.try_wait().unwrap() {
+            if let Some(st) = self.child.try_wait().unwrap() {
                 panic!("agent exited ({st}):\n{}", self.drain_stderr());
             }
-            let (ca, c, k) = tls;
-            let cli = AgentClient::with_tls(ClientConfig::mtls(addr), ca, c, k);
-            if cli.is_ok_and(|c| c.status().is_ok()) {
-                return;
+            if let Some(addr) = parse_ready_rpc_addr(&self.drain_stderr()) {
+                let cli = AgentClient::with_tls(ClientConfig::mtls(addr), ca, c, k);
+                if cli.is_ok_and(|c| c.status().is_ok()) {
+                    return addr;
+                }
             }
-            assert!(Instant::now() < dl, "agent not ready at {addr}");
+            assert!(
+                Instant::now() < dl,
+                "agent not ready (ephemeral):\n{}",
+                self.drain_stderr()
+            );
             thread::sleep(Duration::from_millis(20));
         }
     }
 }
 impl Drop for ProcessGuard {
     fn drop(&mut self) {
-        let _ = (self.0.kill(), self.0.wait());
+        let _ = (self.child.kill(), self.child.wait());
         if thread::panicking() {
             let s = self.drain_stderr();
             if !s.is_empty() {

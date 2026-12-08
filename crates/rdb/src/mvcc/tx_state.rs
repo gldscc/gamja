@@ -20,6 +20,38 @@ pub enum RowLockMode {
     Update,
 }
 
+/// Branch-scoped canonical key for exclusive transaction-scoped unique-key reservations.
+/// Scoping by `(branch, key)` isolates independent COW branches from false conflicts.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct UniqueReservationKey {
+    pub branch: Option<String>,
+    pub key: Vec<u8>,
+}
+
+/// Error classification when a transaction attempts to reserve a unique key held by another
+/// active or committing transaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UniqueConflictPolicy {
+    /// Claiming a unique value (`INSERT` / `UPDATE`) fails closed with SQLSTATE `23505`.
+    UniqueViolation,
+    /// Deleting or modifying a row concurrently with an incompatible reservation fails closed
+    /// with SQLSTATE `40001`.
+    SerializationFailure,
+}
+
+/// Reservation strength for [`UniqueReservationKey`].
+///
+/// - [`Self::Exclusive`] serializes all writers (used for unique index keys, `INSERT`, `DELETE`,
+///   PK-changing `UPDATE`, and any `UPDATE` on tables with secondary B-tree indexes).
+/// - [`Self::Shared`] protects row identity for in-place PK-unchanged `UPDATE`s on PK-only tables:
+///   compatible with other in-place `Shared` writers, but mutually exclusive with any `Exclusive`
+///   PK-changing `UPDATE`, `DELETE`, or `INSERT` on the same row key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReservationMode {
+    Shared,
+    Exclusive,
+}
+
 /// Staged `pgvector` index mutation buffered inside an active [`TxState`] and applied
 /// atomically only upon `COMMIT` (cleanly discarded on `ROLLBACK`, conflict, or statement error).
 #[derive(Clone, Debug)]
@@ -54,17 +86,19 @@ struct SavepointFrame {
     allocated_toast_len: usize,
     outbox: Vec<RdbOutboxMessage>,
     staged_vector_ops_len: usize,
+    unique_reservations: BTreeMap<UniqueReservationKey, ReservationMode>,
 }
 
 /// Internal statement-level atomicity checkpoint so a mid-statement constraint violation inside
 /// an explicit `BEGIN ... COMMIT` transaction never leaves partial KV writes, TOAST extents,
-/// outbox entries, or staged `pgvector` mutations behind.
+/// outbox entries, staged `pgvector` mutations, or leaked unique-key reservations behind.
 #[derive(Clone, Debug)]
 pub struct StatementCheckpoint {
     writes: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     allocated_toast_len: usize,
     outbox_len: usize,
     staged_vector_ops_len: usize,
+    unique_reservations: BTreeMap<UniqueReservationKey, ReservationMode>,
 }
 
 /// Active interactive MVCC transaction state.
@@ -93,6 +127,8 @@ pub struct TxState {
     pub outbox: Vec<RdbOutboxMessage>,
     /// Staged `pgvector` index mutations (applied atomically on commit, discarded on rollback).
     pub staged_vector_ops: Vec<StagedVectorOp>,
+    /// Unique-key and row-identity reservations owned by this transaction until commit/rollback.
+    pub(super) unique_reservations: BTreeMap<UniqueReservationKey, ReservationMode>,
     /// Named savepoint stack.
     savepoints: Vec<SavepointFrame>,
 }
@@ -115,6 +151,7 @@ impl TxState {
             allocated_toast: StagedExtents::new(params.slab),
             outbox: Vec::new(),
             staged_vector_ops: Vec::new(),
+            unique_reservations: BTreeMap::new(),
             savepoints: Vec::new(),
         }
     }
@@ -156,17 +193,25 @@ impl TxState {
             allocated_toast_len: self.allocated_toast.len(),
             outbox_len: self.outbox.len(),
             staged_vector_ops_len: self.staged_vector_ops.len(),
+            unique_reservations: self.unique_reservations.clone(),
         }
     }
 
     /// Restore a statement-level checkpoint on mid-statement error, immediately releasing
-    /// any TOAST extents allocated by the failed statement and discarding its staged vector ops.
-    pub fn restore_statement(&mut self, cp: StatementCheckpoint) {
+    /// any TOAST extents allocated by the failed statement, discarding its staged vector ops,
+    /// and returning `(removed_keys, downgraded_to_shared_keys)` for reservation cleanup.
+    pub(super) fn restore_statement(
+        &mut self,
+        cp: StatementCheckpoint,
+    ) -> (Vec<UniqueReservationKey>, Vec<UniqueReservationKey>) {
         self.allocated_toast
             .truncate_and_release(cp.allocated_toast_len);
         self.writes = cp.writes;
         self.outbox.truncate(cp.outbox_len);
         self.staged_vector_ops.truncate(cp.staged_vector_ops_len);
+        let diff = diff_reservations(&self.unique_reservations, &cp.unique_reservations);
+        self.unique_reservations = cp.unique_reservations;
+        diff
     }
 
     pub fn create_savepoint(&mut self, name: &str) {
@@ -176,6 +221,7 @@ impl TxState {
             allocated_toast_len: self.allocated_toast.len(),
             outbox: self.outbox.clone(),
             staged_vector_ops_len: self.staged_vector_ops.len(),
+            unique_reservations: self.unique_reservations.clone(),
         });
     }
 
@@ -193,9 +239,12 @@ impl TxState {
     }
 
     /// Roll back to `name`, truncating and immediately releasing any TOAST extents allocated
-    /// after that savepoint via [`StagedExtents::truncate_and_release`] and discarding staged
-    /// `pgvector` mutations.
-    pub fn rollback_to_savepoint(&mut self, name: &str) -> RdbResult<()> {
+    /// after that savepoint via [`StagedExtents::truncate_and_release`], discarding staged
+    /// `pgvector` mutations, and returning `(removed_keys, downgraded_to_shared_keys)`.
+    pub(super) fn rollback_to_savepoint(
+        &mut self,
+        name: &str,
+    ) -> RdbResult<(Vec<UniqueReservationKey>, Vec<UniqueReservationKey>)> {
         let target = name.to_ascii_lowercase();
         let pos = self
             .savepoints
@@ -210,7 +259,27 @@ impl TxState {
         self.writes = frame.writes;
         self.outbox = frame.outbox;
         self.staged_vector_ops.truncate(frame.staged_vector_ops_len);
+        let diff = diff_reservations(&self.unique_reservations, &frame.unique_reservations);
+        self.unique_reservations = frame.unique_reservations;
         self.savepoints.truncate(pos + 1);
-        Ok(())
+        Ok(diff)
     }
+}
+
+fn diff_reservations(
+    current: &BTreeMap<UniqueReservationKey, ReservationMode>,
+    target: &BTreeMap<UniqueReservationKey, ReservationMode>,
+) -> (Vec<UniqueReservationKey>, Vec<UniqueReservationKey>) {
+    let mut removed = Vec::new();
+    let mut downgraded = Vec::new();
+    for (k, &mode) in current {
+        match target.get(k) {
+            None => removed.push(k.clone()),
+            Some(&ReservationMode::Shared) if mode == ReservationMode::Exclusive => {
+                downgraded.push(k.clone());
+            }
+            _ => {}
+        }
+    }
+    (removed, downgraded)
 }

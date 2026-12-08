@@ -2,7 +2,7 @@
 //! zero-knob tuning, telemetry ring, MicroStore, scrubber, parallel RPO=0 promotion,
 //! Object/Table/Block CoW branches, Ransomware Shield, and P2 Auto-RAG.
 
-use super::{base_cfg, free_addrs, j, test_pki};
+use super::{base_cfg, bind_ephemeral_listeners, j, test_pki};
 use contracts::{
     ObjectService,
     agent::{AgentAdmin, MaintenanceKind},
@@ -278,8 +278,12 @@ fn agent_parallel_rpo_zero_quorum_promotion_with_stale_primary_fence() -> Result
         },
     };
 
-    let a = free_addrs(3);
-    let mut ns: Vec<(ReplicaId, SocketAddr, AgentNode)> = (1u8..=3).map(|i| {
+    let listeners = bind_ephemeral_listeners(3);
+    let a: Vec<SocketAddr> = listeners
+        .iter()
+        .map(transport::PreboundListener::addr)
+        .collect();
+    let mut ns: Vec<(ReplicaId, SocketAddr, AgentNode)> = (1u8..=3).zip(listeners).map(|(i, listener)| {
         let root = dir.path().join(format!("g1-n{i}"));
         fs::create_dir_all(&root).unwrap();
         let img = root.join("pool.img");
@@ -295,7 +299,7 @@ fn agent_parallel_rpo_zero_quorum_promotion_with_stale_primary_fence() -> Result
             mk_rep(i).to_hex(), img.to_str().unwrap(), a[(i - 1) as usize], test_pki().tls_dir_str(), 32u64 << 20, mk_rep(i).to_hex(), grp.to_hex(), root.join("shards").to_str().unwrap(), root.join("catchup").to_str().unwrap(), 16u64 << 20
         )).unwrap();
         cfg.network.metrics_bind = None;
-        let n = AgentNode::start(cfg).unwrap();
+        let n = AgentNode::start_with_listener(cfg, listener).unwrap();
         (mk_rep(i), n.rpc_addr(), n)
     }).collect();
 
