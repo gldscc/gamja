@@ -37,7 +37,7 @@ impl BranchedObjectService {
                 .put_object(dataset, key, input, condition, application_metadata);
         };
         ensure_mutable_branch(sel)?;
-        model::validate_meta(application_metadata)?;
+        contracts::object_meta::validate_application_metadata(application_metadata)?;
         let view = self.open_branch_view(sel)?;
         self.check_condition(dataset, key, condition, sel)?;
         let okey = validate_branch_key(dataset, key)?;

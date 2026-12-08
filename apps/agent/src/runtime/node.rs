@@ -136,8 +136,12 @@ impl AgentNode {
         self.runtime.admin.clone()
     }
 
-    pub fn raw_store(&self) -> Option<Arc<volume::Store>> {
-        (!self.runtime.shut_down).then(|| self.data.microstore.primary_owner().raw_store())
+    pub fn read_snapshot(&self) -> Option<Arc<dyn pool::ReadSnapshotPort>> {
+        (!self.runtime.shut_down).then(|| self.data.microstore.primary_shard().read_snapshot())
+    }
+
+    pub fn telemetry_view(&self) -> Option<Arc<dyn pool::StoreTelemetryView>> {
+        (!self.runtime.shut_down).then(|| self.data.microstore.primary_shard().telemetry_view())
     }
 
     pub fn retire_pending_datasets(&self, max_steps: usize) -> Result<usize> {

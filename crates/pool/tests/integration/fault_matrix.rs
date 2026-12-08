@@ -43,11 +43,15 @@ fn enospc_storage_full_fails_closed_preserves_data_and_recovers_after_grow() -> 
     const FILL_BUCKET: DatasetId = DatasetId(42);
     let mut rejected_key = None;
     let mut rejected_payload = Vec::new();
-    let mut gen_before_enospc = pool.raw_store().generation()?;
+    let mut gen_before_enospc = pool
+        .raw_store_with_cap(volume::RawStoreTestCapability::acquire())
+        .generation()?;
     for seq in 0u64..512 {
         let key = format!("fill/{seq:03}");
         let payload = pattern_bytes(64 * 1024, 1000 + seq);
-        gen_before_enospc = pool.raw_store().generation()?;
+        gen_before_enospc = pool
+            .raw_store_with_cap(volume::RawStoreTestCapability::acquire())
+            .generation()?;
         let fill_res = objects.put_object_bytes(
             FILL_BUCKET,
             &key,
@@ -74,8 +78,16 @@ fn enospc_storage_full_fails_closed_preserves_data_and_recovers_after_grow() -> 
         objects.head_object(FILL_BUCKET, &rejected_key),
         Err(Error::NotFound)
     ));
-    assert_eq!(pool.raw_store().generation()?, gen_before_enospc);
-    assert!(!pool.raw_store().is_fenced());
+    assert_eq!(
+        pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire())
+            .generation()?,
+        gen_before_enospc
+    );
+    assert!(
+        !pool
+            .raw_store_with_cap(volume::RawStoreTestCapability::acquire())
+            .is_fenced()
+    );
 
     let listed = objects.list_objects(BUCKET, "", None, 128)?;
     let listed_keys: Vec<String> = listed.objects.iter().map(|o| o.key.clone()).collect();
@@ -115,7 +127,8 @@ fn enospc_storage_full_fails_closed_preserves_data_and_recovers_after_grow() -> 
     }
     drop(objects);
     let extra = dir.path().join("enospc-grow.img");
-    pool.raw_store().join_online_image(&extra, 256 << 20)?;
+    pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire())
+        .join_online_image(&extra, 256 << 20)?;
     assert!(run_online_gc(&pool)?.ran);
     let _ = pool.blob().slab().compact()?;
     drop(pool);
@@ -190,7 +203,9 @@ fn segment_reserve_exhaustion_fails_closed_and_recovers_after_gc_reclaim() -> Re
     // Reopen pool at the reserve floor: ordinary writes MUST fail closed with segment reserve error.
     let pool = Pool::open(std::slice::from_ref(&path), limits.clone())?;
     let objects = pool.offline_user_objects();
-    let gen_before = pool.raw_store().generation()?;
+    let gen_before = pool
+        .raw_store_with_cap(volume::RawStoreTestCapability::acquire())
+        .generation()?;
     let blocked_payload = pattern_bytes(48 * 1024, 33);
     let err = objects
         .put_object_bytes(
@@ -205,7 +220,11 @@ fn segment_reserve_exhaustion_fails_closed_and_recovers_after_gc_reclaim() -> Re
         err.is_reserve_exhausted(),
         "expected segment_reserve_exhausted, got {err:?}"
     );
-    assert_eq!(pool.raw_store().generation()?, gen_before);
+    assert_eq!(
+        pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire())
+            .generation()?,
+        gen_before
+    );
     assert!(matches!(
         objects.head_object(BUCKET, "blocked/by-reserve"),
         Err(Error::NotFound)
@@ -265,7 +284,7 @@ fn memory_budget_and_write_limit_exhaustion_fails_closed_and_recovers_on_release
         let pool = Pool::open(std::slice::from_ref(&mem_path), tight_limits.clone())
             .expect("open mem-cap pool");
         let objects = pool.offline_user_objects();
-        let store = pool.raw_store();
+        let store = pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire());
         let seed_payload = pattern_bytes(16 * 1024, 51);
         objects
             .put_object_bytes(
@@ -343,7 +362,7 @@ fn memory_budget_and_write_limit_exhaustion_fails_closed_and_recovers_on_release
     let batch_path = create_image(dir.path(), "batch-cap.img", 16 << 20, Limits::default())?;
     {
         let pool = Pool::open(&[batch_path], batch_limits)?;
-        let store = pool.raw_store();
+        let store = pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire());
         store.transaction(|tx| tx.put(b"cap/base", b"baseline"))?;
         let gen_before = store.generation()?;
 
@@ -452,7 +471,7 @@ fn injected_io_faults_during_object_publication_fence_and_recover_atomically() -
 
             // Arm deterministic device I/O fault on the next write transaction.
             {
-                let raw = pool.raw_store();
+                let raw = pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire());
                 let mut tx = raw.begin_write()?;
                 tx.inject_fault(Some(FaultInjection { event, action }))?;
                 tx.abort()?;
@@ -460,10 +479,14 @@ fn injected_io_faults_during_object_publication_fence_and_recover_atomically() -
 
             let res = objects
                 .put_object_bytes(BUCKET, "alpha", &v2, ObjectCondition::Any, b"v2")
-                .and_then(|_| pool.raw_store().flush_delta_overlay());
+                .and_then(|_| {
+                    pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire())
+                        .flush_delta_overlay()
+                });
             assert!(res.is_err(), "expected I/O fault failure for {label}");
             assert!(
-                pool.raw_store().is_fenced(),
+                pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire())
+                    .is_fenced(),
                 "store must fail-closed and fence writer after I/O fault: {label}"
             );
             // Any follow-up write on the fenced handle MUST be rejected.

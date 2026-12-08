@@ -159,7 +159,10 @@ fn protocol_system_and_tenant_scopes_isolate_namespaces_and_enforce_64k_boundary
 fn protocol_put_terminal_source_error_leaves_store_generation_unchanged() {
     let (_dir, _path, pool) = create("small.img", 32 << 20);
     let system = pool.protocol_objects("protocol-a").unwrap();
-    let before = pool.raw_store().generation().unwrap();
+    let before = pool
+        .raw_store_with_cap(volume::RawStoreTestCapability::acquire())
+        .generation()
+        .unwrap();
     assert!(
         system
             .put_object(
@@ -171,7 +174,12 @@ fn protocol_put_terminal_source_error_leaves_store_generation_unchanged() {
             )
             .is_err()
     );
-    assert_eq!(pool.raw_store().generation().unwrap(), before);
+    assert_eq!(
+        pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire())
+            .generation()
+            .unwrap(),
+        before
+    );
 }
 
 #[test]
@@ -220,8 +228,8 @@ fn verified_buffered_put_accepts_owned_or_foreign_lease_rejects_conflict_and_per
     let (_fdir, _fpath, foreign_pool) = create("small.img", 32 << 20);
     let (service, store, foreign) = (
         pool.offline_user_objects(),
-        pool.raw_store(),
-        foreign_pool.raw_store(),
+        pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire()),
+        foreign_pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire()),
     );
     let mut buf_bytes = vec![0; contracts::MAX_BUFFERED_PUT_BYTES];
     blake3::Hasher::new()
@@ -444,7 +452,10 @@ fn concurrent_four_workers_publish_small_objects_without_interference() {
 #[test]
 fn commit_native_object_rolls_back_on_callback_error_and_rejects_foreign_owner() {
     let (_dir, _path, pool) = create("small.img", 32 << 20);
-    let (store, blob) = (pool.raw_store(), pool.blob());
+    let (store, blob) = (
+        pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire()),
+        pool.blob(),
+    );
     let (unique_before, encoded, gen_before) = (
         blob.stats().unwrap().unique_chunks,
         blob.encode_small(DatasetId(99), b"must rollback unique chunk")
@@ -511,14 +522,16 @@ fn every_atomic_append_cow_flush_and_publication_failure_recovers_only_complete_
             &[],
         )
         .unwrap();
-    let tx = pool.raw_store();
+    let tx = pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire());
     {
         let mut w = tx.begin_write().unwrap();
         w.inject_fault(None).unwrap();
         w.abort().unwrap();
     }
     publish(&service).unwrap();
-    pool.raw_store().flush_delta_overlay().unwrap();
+    pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire())
+        .flush_delta_overlay()
+        .unwrap();
     drop(service);
     pool.drain(Duration::from_secs(1)).unwrap();
     let events = tx.maintenance(|s| Ok(s.group().io_events())).unwrap() - 5;
@@ -537,7 +550,7 @@ fn every_atomic_append_cow_flush_and_publication_failure_recovers_only_complete_
             )
             .unwrap();
         {
-            let store = pool.raw_store();
+            let store = pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire());
             let mut w = store.begin_write().unwrap();
             w.inject_fault(Some(FaultInjection {
                 event,
@@ -552,7 +565,10 @@ fn every_atomic_append_cow_flush_and_publication_failure_recovers_only_complete_
         }
         assert!(
             publish(&service)
-                .and_then(|_| pool.raw_store().flush_delta_overlay().map(|_| ()))
+                .and_then(|_| pool
+                    .raw_store_with_cap(volume::RawStoreTestCapability::acquire())
+                    .flush_delta_overlay()
+                    .map(|_| ()))
                 .is_err(),
             "event {event} should inject failure"
         );

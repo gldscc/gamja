@@ -30,7 +30,7 @@ impl<M: NamespacePort, B: BlobPort> Storage<M, B> {
             metadata,
             current,
         } = params;
-        validate_meta(metadata)?;
+        contracts::object_meta::validate_application_metadata(metadata)?;
         match condition {
             ObjectCondition::Any => {}
             ObjectCondition::Missing => {
@@ -164,7 +164,7 @@ where
         condition: ObjectCondition,
         metadata: &[u8],
     ) -> Result<ObjectInfo> {
-        validate_meta(metadata)?;
+        contracts::object_meta::validate_application_metadata(metadata)?;
         let current = match self.head_object(dataset, key) {
             Ok(object) => Some(object),
             Err(Error::NotFound) => None,

@@ -1,19 +1,21 @@
-//! Offline local storage maintenance and block volume provisioning commands (`gamja storage ...`).
+//! Storage device bootstrap, header probing, and live `:7000` mTLS `AgentAdmin` maintenance (`gamja storage ...`).
 //!
-//! Operates directly on stopped local `pool` / `volume` storage images or approved Linux block
-//! devices (exclusive ownership lock prevents concurrent mutation of a running `gamja-agent`).
-//! Contains ZERO protocol gateway or UI dependencies.
+//! Offline single-process pool ownership (`OfflinePool`) has been hard-cut removed: all live
+//! operational maintenance (`status`, `gc`, `inspect-stripes`, `join-*`, `grow-*`, `replace-device`,
+//! `remove-device`, `drain`) routes through a running `gamja-agent` `:7000` mTLS `AgentAdmin` RPC.
 
 mod config;
 mod ops;
 
-pub use ops::{inspect_devices, inspect_stripes};
+pub use ops::inspect_devices;
 
 use crate::number;
-use config::OfflineConfig;
 use contracts::agent::DeviceOpRequest;
 use model::{Error, Result};
-use ops::{dispatch_live_device_op, parse_format_device, run_block};
+use ops::{
+    dispatch_live_device_op, dispatch_live_gc, dispatch_live_status, dispatch_live_stripes,
+    parse_format_device, run_block,
+};
 use std::{ffi::OsString, path::Path};
 use volume::Limits;
 
@@ -21,16 +23,17 @@ pub(super) const USAGE: &str = "Usage:
   gamja storage create-image <NEW-image> <capacity-bytes>
   gamja storage format-device <Linux-block-device> --destroy-existing-data [--require-blank-device]
   gamja storage inspect-devices <config.toml>
-  gamja storage inspect-stripes <config.toml>
-  gamja storage info <config.toml>
-  gamja storage gc-physical <config.toml>
-  gamja storage join-image <config.toml> <NEW-image> <capacity-bytes>
-  gamja storage join-device <config.toml> <Linux-block-device> --destroy-existing-data
-  gamja storage grow-image <config.toml> <device-id> <capacity-bytes>
-  gamja storage grow-device <config.toml> <device-id>
-  gamja storage replace-device <config.toml> <device-id> <approved-target> [new-image-capacity]
-  gamja storage remove-device <config.toml> <device-id>
-  gamja storage block <create-volume|attach|detach|retire|move-volume|peer-writer> ...";
+  gamja storage status | info                                                (via GAMJA_AGENT :7000 mTLS)
+  gamja storage inspect-stripes                                              (via GAMJA_AGENT :7000 mTLS)
+  gamja storage gc [--dry-run] [--mark-timeout-ms <ms>]                      (via GAMJA_AGENT :7000 mTLS)
+  gamja storage join-image <candidate-index> <capacity-bytes>                (via GAMJA_AGENT :7000 mTLS)
+  gamja storage join-device <candidate-index> --destroy-existing-data        (via GAMJA_AGENT :7000 mTLS)
+  gamja storage grow-image <device-id> <capacity-bytes>                      (via GAMJA_AGENT :7000 mTLS)
+  gamja storage grow-device <device-id>                                      (via GAMJA_AGENT :7000 mTLS)
+  gamja storage replace-device <device-id> <candidate-index> [capacity]      (via GAMJA_AGENT :7000 mTLS)
+  gamja storage remove-device <device-id>                                    (via GAMJA_AGENT :7000 mTLS)
+  gamja storage drain [device-id] [timeout-ms]                               (via GAMJA_AGENT :7000 mTLS)
+  gamja storage block peer-writer <certificate.pem>";
 
 /// Dispatch `gamja storage ...` subcommands.
 pub fn run(args: &[OsString]) -> Result<()> {
@@ -52,30 +55,64 @@ pub fn run(args: &[OsString]) -> Result<()> {
             println!("{}", inspect_devices(Path::new(config))?);
             Ok(())
         }
-        [cmd, config] if cmd == "inspect-stripes" => {
-            println!("{}", inspect_stripes(Path::new(config))?);
-            Ok(())
-        }
-        [cmd, config] if cmd == "info" => run_info(Path::new(config)),
-        [cmd, config] if cmd == "gc-physical" => run_gc_physical(Path::new(config)),
-        [cmd, config, path, capacity] if cmd == "join-image" => {
-            run_join_image(Path::new(config), Path::new(path), capacity)
-        }
-        [cmd, config, path, confirm]
+        [cmd] if cmd == "status" || cmd == "info" => dispatch_live_status(),
+        [cmd] if cmd == "inspect-stripes" => dispatch_live_stripes(),
+        [cmd, rest @ ..] if cmd == "gc" || cmd == "gc-physical" => dispatch_live_gc(rest),
+        [cmd, candidate, capacity] if cmd == "join-image" => dispatch_live_device_op(
+            "join-image",
+            DeviceOpRequest::Join {
+                candidate: number(candidate)?,
+                capacity_bytes: Some(number(capacity)?),
+            },
+        ),
+        [cmd, candidate, confirm]
             if cmd == "join-device" && confirm == "--destroy-existing-data" =>
         {
-            run_join_device(Path::new(config), Path::new(path))
+            dispatch_live_device_op(
+                "join-device",
+                DeviceOpRequest::Join {
+                    candidate: number(candidate)?,
+                    capacity_bytes: None,
+                },
+            )
         }
-        [cmd, config, device, capacity] if cmd == "grow-image" => {
-            run_grow_image(Path::new(config), device, capacity)
+        [cmd, device, capacity] if cmd == "grow-image" => dispatch_live_device_op(
+            "grow-image",
+            DeviceOpRequest::Grow {
+                device: number(device)?,
+                capacity_bytes: Some(number(capacity)?),
+            },
+        ),
+        [cmd, device] if cmd == "grow-device" => dispatch_live_device_op(
+            "grow-device",
+            DeviceOpRequest::Grow {
+                device: number(device)?,
+                capacity_bytes: None,
+            },
+        ),
+        [cmd, device, candidate, rest @ ..] if cmd == "replace-device" && rest.len() <= 1 => {
+            dispatch_live_device_op(
+                "replace-device",
+                DeviceOpRequest::Replace {
+                    device: number(device)?,
+                    candidate: number(candidate)?,
+                    capacity_bytes: rest.first().map(number).transpose()?,
+                },
+            )
         }
-        [cmd, config, device] if cmd == "grow-device" => run_grow_device(Path::new(config), device),
-        [cmd, _config, device, candidate, rest @ ..]
-            if cmd == "replace-device" && rest.len() <= 1 =>
-        {
-            run_replace_device(device, candidate, rest)
-        }
-        [cmd, _config, device] if cmd == "remove-device" => run_remove_device(device),
+        [cmd, device] if cmd == "remove-device" => dispatch_live_device_op(
+            "remove-device",
+            DeviceOpRequest::Remove {
+                device: number(device)?,
+            },
+        ),
+        [cmd, rest @ ..] if cmd == "drain" && rest.len() <= 2 => dispatch_live_device_op(
+            "drain",
+            DeviceOpRequest::Drain {
+                device: rest.first().map(number).transpose()?,
+                timeout_ms: rest.get(1).map(number).transpose()?,
+            },
+        ),
         _ => Err(Error::InvalidArgument(USAGE.into())),
     }
 }
@@ -95,65 +132,4 @@ fn run_format_device(path: &OsString, rest: &[OsString]) -> Result<()> {
     };
     println!("{:?}", pool.stats()?);
     Ok(())
-}
-
-fn run_info(config: &Path) -> Result<()> {
-    let cfg = OfflineConfig::read(config)?;
-    let pool = cfg.open_offline()?;
-    println!("{:?}", pool.stats()?);
-    let backing =
-        serde_json::to_string(&pool.raw_store().stable_backing_ids()?).map_err(Error::backend)?;
-    println!("kernel_backing_devices={backing}");
-    Ok(())
-}
-
-/// Conservative physical sweep of obsolete COW/unindexed extents; logical GC runs online only
-/// inside `gamja-agent` (`gamja gc <node>`).
-fn run_gc_physical(config: &Path) -> Result<()> {
-    let pool = OfflineConfig::read(config)?.open_physical()?;
-    println!("{:?}", pool::gc::sweep_indexed(&pool)?);
-    Ok(())
-}
-
-fn run_join_image(config: &Path, path: &Path, capacity: &OsString) -> Result<()> {
-    let pool = OfflineConfig::read(config)?.open_physical()?;
-    println!("device={}", pool.join_image(path, number(capacity)?)?);
-    Ok(())
-}
-
-fn run_join_device(config: &Path, path: &Path) -> Result<()> {
-    let pool = OfflineConfig::read(config)?.open_physical()?;
-    println!("device={}", pool.join_device(path)?);
-    Ok(())
-}
-
-fn run_grow_image(config: &Path, device: &OsString, capacity: &OsString) -> Result<()> {
-    let pool = OfflineConfig::read(config)?.open_physical()?;
-    println!(
-        "capacity={}",
-        pool.grow_image(number(device)?, number(capacity)?)?
-    );
-    Ok(())
-}
-
-fn run_grow_device(config: &Path, device: &OsString) -> Result<()> {
-    let pool = OfflineConfig::read(config)?.open_physical()?;
-    println!("capacity={}", pool.grow_device(number(device)?)?);
-    Ok(())
-}
-
-fn run_replace_device(device: &OsString, candidate: &OsString, rest: &[OsString]) -> Result<()> {
-    let device: u32 = number(device)?;
-    let candidate: usize = number(candidate)?;
-    let capacity_bytes: Option<u64> = rest.first().map(number).transpose()?;
-    dispatch_live_device_op(DeviceOpRequest::Replace {
-        device,
-        candidate,
-        capacity_bytes,
-    })
-}
-
-fn run_remove_device(device: &OsString) -> Result<()> {
-    let device: u32 = number(device)?;
-    dispatch_live_device_op(DeviceOpRequest::Remove { device })
 }

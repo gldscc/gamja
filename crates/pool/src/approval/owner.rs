@@ -75,8 +75,19 @@ impl Owner {
         self.pool().id()
     }
 
+    #[cfg(any(test, feature = "test-raw-store"))]
     pub fn raw_store(&self) -> Arc<Store> {
         self.pool().raw_store()
+    }
+
+    #[cfg(not(any(test, feature = "test-raw-store")))]
+    pub(crate) fn raw_store(&self) -> Arc<Store> {
+        self.pool().raw_store()
+    }
+
+    #[doc(hidden)]
+    pub fn raw_store_with_cap(&self, cap: volume::RawStoreTestCapability) -> Arc<Store> {
+        self.pool().raw_store_with_cap(cap)
     }
 
     pub fn stats(&self) -> Result<volume::device::Stats> {

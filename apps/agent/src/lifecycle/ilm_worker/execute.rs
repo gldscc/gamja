@@ -3,10 +3,7 @@
 
 use super::{AgentIlmRuntime, COLD_MARKER_LEN, IlmTickReport, ilm_cold_marker_key};
 use crate::lifecycle::dataset::ResolvedDataset;
-use contracts::{
-    ops::IlmPolicy,
-    storage::{KvBatchOp, encode_tkv1_ops},
-};
+use contracts::{ops::IlmPolicy, storage::KvBatchOp};
 use model::{DatasetId, Error, ObjectCondition, ObjectVersion, Result};
 use pool::quota_ilm::is_internal_system_key;
 use std::collections::BTreeMap;
@@ -132,20 +129,12 @@ impl AgentIlmRuntime {
         let mut payload = [0u8; COLD_MARKER_LEN];
         payload[..32].copy_from_slice(&version.0);
         payload[32..40].copy_from_slice(&now_ms.to_be_bytes());
-        let durability = shard.kv_durability();
-        durability.before_write(dataset.0)?;
-        let encoded = encode_tkv1_ops([KvBatchOp::Put(&marker_key, &payload)], 128)?;
-        let _ = durability.commit_kv_ops(dataset.0, &encoded)?;
-        Ok(())
+        shard.commit_replicated_kv(dataset.0, &[KvBatchOp::Put(&marker_key, &payload)])
     }
 
     fn delete_cold_marker(&self, dataset: DatasetId, key: &str) -> Result<()> {
         let shard = self.router.shard_for_dataset_healthy(dataset)?;
         let marker_key = ilm_cold_marker_key(dataset, key);
-        let durability = shard.kv_durability();
-        durability.before_write(dataset.0)?;
-        let encoded = encode_tkv1_ops([KvBatchOp::Delete(&marker_key)], 64)?;
-        let _ = durability.commit_kv_ops(dataset.0, &encoded)?;
-        Ok(())
+        shard.commit_replicated_kv(dataset.0, &[KvBatchOp::Delete(&marker_key)])
     }
 }

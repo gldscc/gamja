@@ -16,7 +16,7 @@ use gamja_agent::{AgentNode, lifecycle::scheduled_snapshot_id};
 use model::{DatasetId, Error, ObjectCondition, Result, time::now_secs};
 use parking_lot::Mutex;
 use pki::{CaAuthority, PeerRole};
-use pool::{Pool, QuotaScope, SealWormSnapshotReq, WormLockStore, quota_ilm::MS_PER_DAY};
+use pool::{Pool, QuotaScope, SealWormSnapshotReq, quota_ilm::MS_PER_DAY};
 use serde_json::json;
 use std::{
     collections::BTreeMap,
@@ -197,7 +197,7 @@ fn ilm_worker_expires_old_objects_transitions_cold_and_protects_internal_and_wor
         &encode_meta(base_secs - 40 * day_secs, &[]),
     )?;
 
-    let worm = WormLockStore::new(node.raw_store().unwrap());
+    let worm = node.microstore_router().primary_shard().worm_lock_store();
     let base_gen = worm.capture_baseline_snapshot()?;
     worm.seal_worm_snapshot(&SealWormSnapshotReq {
         lock_id: "worm-prefix-1".into(),
@@ -479,7 +479,7 @@ fn snapshot_scheduler_creates_restorable_snapshots_prunes_retention_and_prevents
     )?;
 
     // Also seal a separate security WORM lock to prove scheduled retention never touches it.
-    let worm = WormLockStore::new(node.raw_store().unwrap());
+    let worm = node.microstore_router().primary_shard().worm_lock_store();
     let base_gen = worm.capture_baseline_snapshot()?;
     worm.seal_worm_snapshot(&SealWormSnapshotReq {
         lock_id: "shield-lock-1".into(),
@@ -592,7 +592,7 @@ fn snapshot_scheduler_creates_restorable_snapshots_prunes_retention_and_prevents
     let w3_id = scheduled_snapshot_id("hourly-analytics", 3);
     assert_eq!(remaining_ids, vec![w2_id.as_str(), w3_id.as_str()]);
 
-    let worm = WormLockStore::new(node.raw_store().unwrap());
+    let worm = node.microstore_router().primary_shard().worm_lock_store();
     assert!(matches!(worm.get_worm_lock(&w1_id), Err(Error::NotFound)));
     let restored3 = worm.restore_into_object_service(&w3_id, &objs)?;
     assert_eq!(restored3.verified_objects, 1);

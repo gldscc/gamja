@@ -8,6 +8,7 @@ use crate::{
         projection::{
             ItemTransition, apply_item_transition, enforce_split_range_snapshot,
             enforce_split_range_tx, load_row_tx_with_limit, validate_key_against_schema,
+            validate_platform_key_not_reserved,
         },
         tx_2pc::enforce_no_active_2pc_lock,
         write_tx::{TableWriteTx, combiner::CombinableOpResult},
@@ -121,6 +122,7 @@ impl TableEngine {
         req.validate_with_limit(max_item_bytes)?;
         let key = TableKey::from_item(&req.item, &schema.key_schema)?;
         validate_key_against_schema(&key, &schema.key_schema)?;
+        validate_platform_key_not_reserved(&schema, &key)?;
         let cond = req
             .condition
             .as_ref()
@@ -138,6 +140,7 @@ impl TableEngine {
         let max_item_bytes = schema.max_item_bytes();
         req.validate_with_limit(max_item_bytes)?;
         validate_key_against_schema(&req.key, &schema.key_schema)?;
+        validate_platform_key_not_reserved(&schema, &req.key)?;
         let compiled_update = CompiledUpdate::compile_with_limit(&req.update, max_item_bytes)?;
         let cond = req
             .condition

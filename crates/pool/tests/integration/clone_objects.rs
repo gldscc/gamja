@@ -65,7 +65,11 @@ fn clone_and_shared_manifest_publish_one_root_check_guards_and_survive_gc_aborts
         let pool = Pool::create_image(&image, 768 << 20, volume::Limits::default()).unwrap();
         let service = pool.tenant_protocol_objects("clone-role").unwrap();
         let other = pool.tenant_protocol_objects("other-role").unwrap();
-        let (blob, store, cap) = (pool.blob(), pool.raw_store(), service.cloning().unwrap());
+        let (blob, store, cap) = (
+            pool.blob(),
+            pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire()),
+            service.cloning().unwrap(),
+        );
         assert_eq!(cap.max_bytes(), u64::MAX);
 
         let four_src = put(service.as_ref(), "four-src", &four_chunk_body);
@@ -294,7 +298,7 @@ fn clone_and_shared_manifest_publish_one_root_check_guards_and_survive_gc_aborts
         let pool = Pool::create_image(&fault_img, 32 << 20, volume::Limits::default()).unwrap();
         let svc = pool.tenant_protocol_objects("failure").unwrap();
         source = put(svc.as_ref(), "source", b"durable source");
-        let store = pool.raw_store();
+        let store = pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire());
         // Pin an active branch so `commit_native_clone` routes through COW `begin_native_write`
         // (`SF-62`) and exercises fail-closed `Group` fault injection deterministically.
         pool::branch::BranchStore::new(store.clone())

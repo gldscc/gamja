@@ -148,14 +148,6 @@ enum WriterTransition {
     Revoke,
 }
 
-pub(crate) fn has_owner_records(store: &Store) -> Result<bool> {
-    let page = store.scan(Some(format::PREFIX), 1)?;
-    Ok(page
-        .entries
-        .first()
-        .is_some_and(|(key, _)| key.starts_with(format::PREFIX)))
-}
-
 /// Provisioning and attachment methods are for the trusted control plane.
 /// The Store's local lock does not establish ownership across different devices.
 pub struct NativeBlockShard {
