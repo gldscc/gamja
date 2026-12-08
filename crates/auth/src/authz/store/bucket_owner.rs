@@ -17,8 +17,8 @@ use model::{
 pub const DEFAULT_BUCKET_OWNER_LEASE_MS: u64 = 30_000;
 
 impl AuthzStore {
-    /// Phase 1 of `CreateBucket`: reserve ownership with a monotonic `generation` and lease
-    /// BEFORE publishing the bucket in the catalog.
+    /// Phase 1 of `CreateBucket`: reserve ownership with a monotonic `generation`, shared
+    /// `creation_token`, and lease BEFORE publishing the bucket in the catalog.
     pub fn reserve_bucket_owner(
         &self,
         bucket: &str,
@@ -37,9 +37,8 @@ impl AuthzStore {
     /// Time-parameterized [`Self::reserve_bucket_owner`] for deterministic lease tests.
     ///
     /// Rejects with `Error::Conflict` if an in-flight `Creating` reservation has an unexpired
-    /// lease, so concurrent creates cannot supersede each other based on an earlier absence check.
-    /// Once a `Creating` lease expires (abandoned create) or when the bucket is absent after a
-    /// delete, a new reservation supersedes it with `generation + 1`.
+    /// lease. Each reservation receives a unique `creation_token` that is also passed into
+    /// catalog `Create.creation_token` so recovery and activation prove exact identity match.
     pub fn reserve_bucket_owner_at(
         &self,
         bucket: &str,
@@ -79,10 +78,12 @@ impl AuthzStore {
                     }
                     None => (1, 1, RecordCondition::Missing),
                 };
+                let creation_token = format!("{bucket}:{generation}:{attempt_id}");
                 let record = BucketOwnerRecord {
                     bucket: bucket.to_owned(),
                     owner_namespace: owner_namespace.to_owned(),
                     bucket_id: None,
+                    creation_token: Some(creation_token),
                     generation,
                     state: BucketOwnerState::Creating,
                     attempt_id: Some(attempt_id),
@@ -99,17 +100,21 @@ impl AuthzStore {
     }
 
     /// Phase 2 of `CreateBucket`: bind a reserved `Creating` ownership record to the published
-    /// catalog `bucket_id` and transition it to `Active`. Idempotent if already healed to `Active`
-    /// for the exact same `(generation, bucket_id)`.
+    /// catalog `bucket_id` and transition it to `Active`, verifying exact `(generation,
+    /// creation_token)` match. Idempotent if already healed to `Active` for the exact same
+    /// `(generation, bucket_id, creation_token)`.
     pub fn activate_bucket_owner(
         &self,
         bucket: &str,
         generation: u64,
         bucket_id: &str,
+        creation_token: &str,
     ) -> Result<BucketOwnerRecord> {
         validate_bucket_name(bucket)?;
-        if bucket_id.is_empty() {
-            return Err(Error::InvalidArgument("bucket_id must not be empty".into()));
+        if bucket_id.is_empty() || creation_token.is_empty() {
+            return Err(Error::InvalidArgument(
+                "bucket_id and creation_token must not be empty".into(),
+            ));
         }
         let key = bucket_owner_s3_key(bucket);
         cas_mutate(
@@ -127,10 +132,14 @@ impl AuthzStore {
                 if rec.state == BucketOwnerState::Active
                     && rec.generation == generation
                     && rec.bucket_id.as_deref() == Some(bucket_id)
+                    && rec.creation_token.as_deref() == Some(creation_token)
                 {
                     return Ok(CasStep::Done(rec));
                 }
-                if rec.generation != generation || rec.state != BucketOwnerState::Creating {
+                if rec.generation != generation
+                    || rec.state != BucketOwnerState::Creating
+                    || rec.creation_token.as_deref() != Some(creation_token)
+                {
                     return Err(Error::Conflict(
                         "bucket ownership reservation superseded during activation".into(),
                     ));
@@ -153,21 +162,25 @@ impl AuthzStore {
     }
 
     /// Recover a create that crashed AFTER catalog publication (`dir.create`) and BEFORE
-    /// `activate_bucket_owner`: if a live `bucket_id` exists in the catalog while its ownership
-    /// record is stuck in `Creating` (`bucket_id: None`), heal it to `Active` preserving the
-    /// recorded `owner_namespace`.
+    /// `activate_bucket_owner`: heals `Creating` -> `Active` **ONLY IF** the live catalog
+    /// bucket's `creation_token` exactly matches the `Creating` record's `creation_token`.
     ///
-    /// Returns `Ok(Some(record))` when a `Creating` record was healed into `Active`, or `Ok(None)`
-    /// when the record was not in the published-but-inactive `Creating` state.
+    /// Refuses (`Ok(None)`) when `live_creation_token` is absent or does not match the current
+    /// `Creating` record, preventing a superseded or unrelated reservation from claiming a live
+    /// bucket published by an earlier create.
     pub fn reconcile_published_bucket_owner(
         &self,
         bucket: &str,
         live_bucket_id: &str,
+        live_creation_token: Option<&str>,
     ) -> Result<Option<BucketOwnerRecord>> {
         validate_bucket_name(bucket)?;
         if live_bucket_id.is_empty() {
             return Err(Error::InvalidArgument("bucket_id must not be empty".into()));
         }
+        let Some(live_token) = live_creation_token else {
+            return Ok(None);
+        };
         let key = bucket_owner_s3_key(bucket);
         cas_mutate(
             &self.resources,
@@ -179,7 +192,10 @@ impl AuthzStore {
                 else {
                     return Ok(CasStep::Done(None));
                 };
-                if rec.state != BucketOwnerState::Creating || rec.bucket_id.is_some() {
+                if rec.state != BucketOwnerState::Creating
+                    || rec.bucket_id.is_some()
+                    || rec.creation_token.as_deref() != Some(live_token)
+                {
                     return Ok(CasStep::Done(None));
                 }
                 rec.bucket_id = Some(live_bucket_id.to_owned());
@@ -199,8 +215,14 @@ impl AuthzStore {
         )
     }
 
-    /// Roll back an uncommitted `Creating` reservation for `generation`. No-op if superseded.
-    pub fn abort_bucket_owner_create(&self, bucket: &str, generation: u64) -> Result<()> {
+    /// Roll back an uncommitted `Creating` reservation ONLY if `(generation, creation_token)`
+    /// still matches. No-op if superseded.
+    pub fn abort_bucket_owner_create(
+        &self,
+        bucket: &str,
+        generation: u64,
+        creation_token: &str,
+    ) -> Result<()> {
         validate_bucket_name(bucket)?;
         let key = bucket_owner_s3_key(bucket);
         cas_mutate(
@@ -213,7 +235,10 @@ impl AuthzStore {
                 else {
                     return Ok(CasStep::Done(()));
                 };
-                if rec.generation != generation || rec.state != BucketOwnerState::Creating {
+                if rec.generation != generation
+                    || rec.state != BucketOwnerState::Creating
+                    || rec.creation_token.as_deref() != Some(creation_token)
+                {
                     return Ok(CasStep::Done(()));
                 }
                 Ok(CasStep::Apply {
@@ -234,24 +259,23 @@ impl AuthzStore {
         &self,
         bucket: &str,
         bucket_id: &str,
+        live_creation_token: Option<&str>,
     ) -> Result<Option<(u64, u64)>> {
         self.mark_bucket_owner_deleting_at(
             bucket,
             bucket_id,
+            live_creation_token,
             now_ms(),
             DEFAULT_BUCKET_OWNER_LEASE_MS,
         )
     }
 
     /// Time-parameterized [`Self::mark_bucket_owner_deleting`] for deterministic concurrency tests.
-    ///
-    /// Rejects with `Error::Conflict` if another delete attempt holds an unexpired lease on this
-    /// bucket instance, preventing concurrent deletes from sharing a deleting token or restoring
-    /// `Active` after a peer removes the bucket.
     pub fn mark_bucket_owner_deleting_at(
         &self,
         bucket: &str,
         bucket_id: &str,
+        live_creation_token: Option<&str>,
         current_ms: u64,
         lease_ms: u64,
     ) -> Result<Option<(u64, u64)>> {
@@ -268,7 +292,10 @@ impl AuthzStore {
                     return Ok(CasStep::Done(None));
                 };
                 let matches_instance = rec.bucket_id.as_deref() == Some(bucket_id)
-                    || (rec.state == BucketOwnerState::Creating && rec.bucket_id.is_none());
+                    || (rec.state == BucketOwnerState::Creating
+                        && rec.bucket_id.is_none()
+                        && live_creation_token.is_some()
+                        && rec.creation_token.as_deref() == live_creation_token);
                 if !matches_instance {
                     return Ok(CasStep::Done(None));
                 }
@@ -389,7 +416,11 @@ impl AuthzStore {
         bucket_id: &str,
     ) -> Result<BucketOwnerRecord> {
         let reserved = self.reserve_bucket_owner(bucket, owner_namespace, None)?;
-        self.activate_bucket_owner(bucket, reserved.generation, bucket_id)
+        let token = reserved
+            .creation_token
+            .as_deref()
+            .ok_or_else(|| Error::Corruption("missing creation token".into()))?;
+        self.activate_bucket_owner(bucket, reserved.generation, bucket_id, token)
     }
 
     /// Load active persistent S3 bucket ownership. Fails closed (`None`) when no record exists or
@@ -402,5 +433,15 @@ impl AuthzStore {
             .map(|raw| decode_json::<BucketOwnerRecord>(&raw))
             .transpose()?;
         Ok(record.filter(|rec| rec.state == BucketOwnerState::Active && rec.bucket_id.is_some()))
+    }
+
+    /// Load the raw `BucketOwnerRecord` regardless of lifecycle state (for recovery diagnostics
+    /// and tests).
+    pub fn get_bucket_owner_record(&self, bucket: &str) -> Result<Option<BucketOwnerRecord>> {
+        validate_bucket_name(bucket)?;
+        self.resources
+            .load(&bucket_owner_s3_key(bucket))?
+            .map(|raw| decode_json::<BucketOwnerRecord>(&raw))
+            .transpose()
     }
 }

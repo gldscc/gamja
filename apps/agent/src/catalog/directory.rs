@@ -64,6 +64,7 @@ impl Catalog {
             || pending.uid != r.uid.unwrap_or(0)
             || pending.gid != r.gid.unwrap_or(0)
             || pending.mode != r.mode.unwrap_or(0o755)
+            || pending.container.creation_token != r.creation_token
         {
             return Err(Error::Conflict(
                 "pending creation has different settings".into(),
@@ -229,6 +230,7 @@ impl Directory for Catalog {
             revision,
             slot,
             read_only: r.read_only,
+            creation_token: r.creation_token,
         };
         self.active.load().validate_insert(&c)?;
         let mut record = ContainerRecord {

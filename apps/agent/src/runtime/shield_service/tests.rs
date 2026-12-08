@@ -57,6 +57,7 @@ fn shield_state_worm_e2e_pins_gc_and_branch_blocks_early_delete_and_restores_byt
         uid: None,
         gid: None,
         mode: None,
+        creation_token: None,
     })?;
     let ds = DatasetId(bucket.dataset);
 

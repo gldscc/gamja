@@ -96,6 +96,7 @@ fn ilm_worker_expires_old_objects_transitions_cold_and_protects_internal_and_wor
             uid: None,
             gid: None,
             mode: None,
+            creation_token: None,
         })?
         .dataset,
     );
@@ -107,6 +108,7 @@ fn ilm_worker_expires_old_objects_transitions_cold_and_protects_internal_and_wor
             uid: None,
             gid: None,
             mode: None,
+            creation_token: None,
         })?
         .dataset,
     );
@@ -383,6 +385,7 @@ fn ilm_worker_paginates_bounded_batches_across_ticks() -> Result<()> {
                 uid: None,
                 gid: None,
                 mode: None,
+                creation_token: None,
             })?
             .dataset,
     );
@@ -466,6 +469,7 @@ fn snapshot_scheduler_creates_restorable_snapshots_prunes_retention_and_prevents
                 uid: None,
                 gid: None,
                 mode: None,
+                creation_token: None,
             })?
             .dataset,
     );
@@ -765,6 +769,7 @@ fn live_controller_mtls_background_ilm_and_snapshot_workers_and_outage_resilienc
             uid: None,
             gid: None,
             mode: None,
+            creation_token: None,
         })?
         .dataset,
     );

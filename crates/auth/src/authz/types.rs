@@ -255,6 +255,10 @@ pub struct BucketOwnerRecord {
     pub owner_namespace: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bucket_id: Option<String>,
+    /// Shared creation token persisted in both the catalog `Container` and this owner record so
+    /// create activation and post-crash recovery can prove exact reservation identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creation_token: Option<String>,
     pub generation: u64,
     pub state: BucketOwnerState,
     #[serde(default, skip_serializing_if = "Option::is_none")]

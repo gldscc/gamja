@@ -453,6 +453,7 @@ mod tests {
             uid: None,
             gid: None,
             mode: None,
+            creation_token: None,
         })?;
         let ds = DatasetId(bucket.dataset);
 

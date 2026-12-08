@@ -432,6 +432,7 @@ fn agent_single_shield_detector_propagates_mtls_principal_and_forwards_alert_to_
         uid: None,
         gid: None,
         mode: None,
+        creation_token: None,
     })?;
     let ds = DatasetId(bucket.dataset);
 

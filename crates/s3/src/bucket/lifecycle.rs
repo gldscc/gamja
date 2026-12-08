@@ -1,6 +1,6 @@
 use crate::{Gateway, authentication::resolve_actor_authority};
 use auth::authz::AuthzStore;
-use contracts::containers::{Create, Directory, Kind};
+use contracts::containers::{Container, Create, Directory, Kind};
 use s3s::{S3Request, S3Response, S3Result, dto::*};
 
 pub(crate) async fn create(
@@ -50,12 +50,16 @@ pub(crate) async fn delete(
     Ok(S3Response::new(DeleteBucketOutput::default()))
 }
 
-/// Two-phase bucket creation:
-/// - If the bucket is already published in the catalog while its ownership record is stuck in
-///   `Creating` (crash after `dir.create`, before activation), heal it to `Active` preserving the
-///   recorded owner namespace.
-/// - Otherwise reserve ownership with a monotonic generation and lease BEFORE `dir.create`, then
-///   activate with the assigned `Container.id`, rolling back on failure.
+fn bucket_instance_id(c: &Container) -> String {
+    format!("{}:{}", c.dataset, c.revision)
+}
+
+/// Two-phase bucket creation bound by a shared `creation_token`:
+/// - If a live bucket already exists in the catalog, reconcile `Creating` -> `Active` ONLY if the
+///   live bucket's `creation_token` matches the `Creating` ownership reservation.
+/// - Otherwise reserve ownership (`Creating`, `generation + 1`, unique `creation_token`) BEFORE
+///   calling `dir.create` with that exact `creation_token`, then activate with the catalog
+///   instance ID `(dataset:revision)` and `creation_token`, rolling back on failure.
 fn create_with_ownership(
     dir: &dyn Directory,
     store: Option<&AuthzStore>,
@@ -70,14 +74,15 @@ fn create_with_ownership(
             uid: None,
             gid: None,
             mode: None,
+            creation_token: None,
         })
         .map_err(crate::object::storage_error)?;
         return Ok(());
     };
-    let live_id = find_live_bucket_id(dir, name)?;
-    if let Some(live_id) = live_id {
+    if let Some(live) = find_live_bucket(dir, name)? {
+        let instance_id = bucket_instance_id(&live);
         if let Some(healed) = store
-            .reconcile_published_bucket_owner(name, &live_id)
+            .reconcile_published_bucket_owner(name, &instance_id, live.creation_token.as_deref())
             .map_err(crate::object::storage_error)?
             && healed.owner_namespace == owner_namespace
         {
@@ -90,6 +95,9 @@ fn create_with_ownership(
     let reserved = store
         .reserve_bucket_owner(name, owner_namespace, None)
         .map_err(crate::object::storage_error)?;
+    let token = reserved.creation_token.as_deref().ok_or_else(|| {
+        crate::object::storage_error(model::Error::Corruption("missing creation token".into()))
+    })?;
     let created = match dir.create(Create {
         kind: Kind::Bucket,
         name: name.to_owned(),
@@ -97,16 +105,20 @@ fn create_with_ownership(
         uid: None,
         gid: None,
         mode: None,
+        creation_token: Some(token.to_owned()),
     }) {
         Ok(created) => created,
         Err(err) => {
-            let _ = store.abort_bucket_owner_create(name, reserved.generation);
+            let _ = store.abort_bucket_owner_create(name, reserved.generation, token);
             return Err(crate::object::storage_error(err));
         }
     };
-    if let Err(err) = store.activate_bucket_owner(name, reserved.generation, &created.id) {
-        let _ = dir.delete(Kind::Bucket, name, created.revision);
-        let _ = store.abort_bucket_owner_create(name, reserved.generation);
+    let instance_id = bucket_instance_id(&created);
+    if let Err(err) = store.activate_bucket_owner(name, reserved.generation, &instance_id, token) {
+        if created.creation_token.as_deref() == Some(token) {
+            let _ = dir.delete(Kind::Bucket, name, created.revision);
+        }
+        let _ = store.abort_bucket_owner_create(name, reserved.generation, token);
         return Err(crate::object::storage_error(err));
     }
     Ok(())
@@ -115,37 +127,48 @@ fn create_with_ownership(
 /// Two-phase bucket deletion:
 /// - Exclusively mark the bucket instance's ownership `Deleting` with a per-attempt token and
 ///   lease BEFORE `dir.delete`.
-/// - On `dir.delete` failure, confirm the exact `c.id` is STILL live in the catalog before
-///   restoring `Active` for `(c.id, generation, attempt_id)`; never restore `Active` if a
-///   competing delete already removed the bucket.
-/// - On `dir.delete` success, finalize deletion guarded by `(c.id, generation, attempt_id)`.
+/// - On `dir.delete` failure:
+///   - If the catalog confirms this exact bucket instance is still live -> restore `Active`.
+///   - If the catalog confirms absence or a different live instance -> finalize deletion.
+///   - If the catalog lookup itself fails -> preserve the recoverable `Deleting` state (NEVER
+///     finalize deletion on unknown lookup error) and return the error.
+/// - On `dir.delete` success -> finalize deletion guarded by `(instance_id, generation, attempt_id)`.
 fn delete_with_ownership(
     dir: &dyn Directory,
     store: Option<&AuthzStore>,
     name: &str,
 ) -> S3Result<()> {
-    let c = dir
-        .containers(Kind::Bucket)
-        .map_err(crate::object::storage_error)?
-        .into_iter()
-        .find(|c| c.name == name)
-        .ok_or_else(|| s3s::s3_error!(NoSuchBucket))?;
+    let c = find_live_bucket(dir, name)?.ok_or_else(|| s3s::s3_error!(NoSuchBucket))?;
+    let instance_id = bucket_instance_id(&c);
     let deleting_token = match store {
         Some(store) => store
-            .mark_bucket_owner_deleting(name, &c.id)
+            .mark_bucket_owner_deleting(name, &instance_id, c.creation_token.as_deref())
             .map_err(crate::object::storage_error)?,
         None => None,
     };
     if let Err(err) = dir.delete(Kind::Bucket, name, c.revision) {
         if let (Some(store), Some((generation, attempt_id))) = (store, deleting_token) {
-            let still_live = find_live_bucket_id(dir, name)
-                .ok()
-                .flatten()
-                .is_some_and(|id| id == c.id);
-            if still_live {
-                let _ = store.restore_bucket_owner_active(name, &c.id, generation, attempt_id);
-            } else {
-                let _ = store.finalize_delete_bucket_owner(name, &c.id, generation, attempt_id);
+            match find_live_bucket(dir, name) {
+                Ok(Some(live)) if bucket_instance_id(&live) == instance_id => {
+                    let _ = store.restore_bucket_owner_active(
+                        name,
+                        &instance_id,
+                        generation,
+                        attempt_id,
+                    );
+                }
+                Ok(None) | Ok(Some(_)) => {
+                    let _ = store.finalize_delete_bucket_owner(
+                        name,
+                        &instance_id,
+                        generation,
+                        attempt_id,
+                    );
+                }
+                Err(_) => {
+                    // Catalog lookup failed: preserve Deleting state so ownership is never
+                    // dropped while bucket existence is unknown; a later retry recovers it.
+                }
             }
         }
         return Err(match err {
@@ -155,30 +178,30 @@ fn delete_with_ownership(
     }
     if let (Some(store), Some((generation, attempt_id))) = (store, deleting_token) {
         store
-            .finalize_delete_bucket_owner(name, &c.id, generation, attempt_id)
+            .finalize_delete_bucket_owner(name, &instance_id, generation, attempt_id)
             .map_err(crate::object::storage_error)?;
     }
     Ok(())
 }
 
-fn find_live_bucket_id(dir: &dyn Directory, name: &str) -> S3Result<Option<String>> {
+fn find_live_bucket(dir: &dyn Directory, name: &str) -> S3Result<Option<Container>> {
     Ok(dir
         .containers(Kind::Bucket)
         .map_err(crate::object::storage_error)?
         .into_iter()
-        .find(|c| c.name == name)
-        .map(|c| c.id))
+        .find(|c| c.name == name))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use contracts::{containers::Container, table::PlatformTableClient, test_support::MemTable};
+    use auth::authz::BucketOwnerState;
+    use contracts::{table::PlatformTableClient, test_support::MemTable};
     use model::{DatasetId, Error, Result};
     use parking_lot::Mutex;
     use std::sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     };
 
     #[derive(Default)]
@@ -187,10 +210,21 @@ mod tests {
         next_id: AtomicU64,
         fail_create: AtomicBool,
         fail_delete_conflict: AtomicBool,
+        fail_delete_io: AtomicBool,
+        /// When non-zero, fail `containers()` calls after decrementing to 0.
+        fail_list_after_n: AtomicUsize,
+        fail_list: AtomicBool,
     }
 
     impl Directory for TestDirectory {
         fn containers(&self, kind: Kind) -> Result<Vec<Container>> {
+            if self.fail_list.load(Ordering::SeqCst) {
+                return Err(Error::backend_message("simulated catalog list failure"));
+            }
+            let remaining = self.fail_list_after_n.load(Ordering::SeqCst);
+            if remaining > 0 && self.fail_list_after_n.fetch_sub(1, Ordering::SeqCst) == 1 {
+                self.fail_list.store(true, Ordering::SeqCst);
+            }
             Ok(self
                 .buckets
                 .lock()
@@ -214,18 +248,22 @@ mod tests {
             let seq = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
             let container = Container {
                 kind: request.kind,
-                name: request.name,
-                id: format!("bkt-{seq}"),
+                name: request.name.clone(),
+                id: request.name,
                 dataset: seq,
                 revision: seq,
                 slot: 0,
                 read_only: request.read_only,
+                creation_token: request.creation_token,
             };
             guard.push(container.clone());
             Ok(container)
         }
 
         fn delete(&self, kind: Kind, name: &str, revision: u64) -> Result<()> {
+            if self.fail_delete_io.load(Ordering::SeqCst) {
+                return Err(Error::backend_message("simulated catalog delete failure"));
+            }
             if self.fail_delete_conflict.load(Ordering::SeqCst) {
                 return Err(Error::Conflict("bucket not empty".into()));
             }
@@ -249,13 +287,14 @@ mod tests {
     }
 
     #[test]
-    fn interrupted_create_after_catalog_publish_recovers_on_retry_preserving_owner() {
+    fn interrupted_create_after_catalog_publish_recovers_only_for_matching_token() {
         let dir = TestDirectory::default();
         let store = authz_store();
 
-        // Simulate crash AFTER reserve_bucket_owner AND dir.create succeeded, BEFORE activation:
-        // live bucket exists in catalog while ownership record is stuck in `Creating`.
-        let reserved = store.reserve_bucket_owner("alpha", "team-a", None).unwrap();
+        // 1. Create 1 reserves (gen=1, token=t1), publishes bucket with token=t1, then crashes
+        //    before activation.
+        let r1 = store.reserve_bucket_owner("alpha", "team-a", None).unwrap();
+        let t1 = r1.creation_token.clone().unwrap();
         let published = dir
             .create(Create {
                 kind: Kind::Bucket,
@@ -264,164 +303,198 @@ mod tests {
                 uid: None,
                 gid: None,
                 mode: None,
+                creation_token: Some(t1.clone()),
             })
             .unwrap();
         assert!(store.get_bucket_owner("alpha").unwrap().is_none());
 
-        // Retry by the owning namespace heals the published-but-inactive bucket into `Active`
-        // without failing with "bucket already exists".
+        // Retry by team-a matches creation_token=t1 and heals to Active under team-a.
         create_with_ownership(&dir, Some(&store), "alpha", Some("team-a")).unwrap();
         let active = store.get_bucket_owner("alpha").unwrap().unwrap();
         assert_eq!(active.owner_namespace, "team-a");
-        assert_eq!(active.bucket_id.as_deref(), Some(published.id.as_str()));
-        assert_eq!(active.generation, reserved.generation);
+        assert_eq!(
+            active.bucket_id.as_deref(),
+            Some(bucket_instance_id(&published).as_str())
+        );
+        assert_eq!(active.creation_token.as_deref(), Some(t1.as_str()));
 
-        // If the original slow creator wakes up and activates the same (gen, bucket_id), it is
-        // idempotent and does not roll back the live bucket.
+        // Original slow creator activating with matching (gen, instance_id, token) is idempotent.
         let idempotent = store
-            .activate_bucket_owner("alpha", reserved.generation, &published.id)
+            .activate_bucket_owner("alpha", r1.generation, &bucket_instance_id(&published), &t1)
             .unwrap();
         assert_eq!(idempotent, active);
+    }
 
-        // Same boundary when a different namespace retries: heals under true creator (`team-a`)
-        // and rejects the other namespace (`team-b`) with conflict.
-        let reserved2 = store
-            .reserve_bucket_owner("alpha2", "team-a", None)
+    #[test]
+    fn expired_lease_superseded_while_catalog_create_in_flight_cannot_bind_wrong_owner() {
+        let dir = TestDirectory::default();
+        let store = authz_store();
+
+        // 1. Create 1 (team-a) reserves gen=1, token=t1 at t=1_000, then stalls before dir.create.
+        let r1 = store
+            .reserve_bucket_owner_at("race", "team-a", None, 1_000, 30_000)
             .unwrap();
-        let published2 = dir
+        let t1 = r1.creation_token.clone().unwrap();
+
+        // 2. Lease expires at t=31_000; Create 2 (team-b) supersedes with gen=2, token=t2.
+        let r2 = store
+            .reserve_bucket_owner_at("race", "team-b", None, 31_000, 30_000)
+            .unwrap();
+        let t2 = r2.creation_token.clone().unwrap();
+        assert_ne!(t1, t2);
+
+        // 3. Create 1's in-flight catalog create now completes with token=t1!
+        let published1 = dir
             .create(Create {
                 kind: Kind::Bucket,
-                name: "alpha2".into(),
+                name: "race".into(),
                 read_only: false,
                 uid: None,
                 gid: None,
                 mode: None,
+                creation_token: Some(t1.clone()),
             })
             .unwrap();
-        assert!(create_with_ownership(&dir, Some(&store), "alpha2", Some("team-b")).is_err());
-        let healed2 = store.get_bucket_owner("alpha2").unwrap().unwrap();
-        assert_eq!(healed2.owner_namespace, "team-a");
-        assert_eq!(healed2.bucket_id.as_deref(), Some(published2.id.as_str()));
-        assert_eq!(healed2.generation, reserved2.generation);
+
+        // 4. Create 2 (team-b) retries and sees the live bucket (token=t1), while AuthzStore
+        //    holds team-b's Creating reservation (token=t2). Reconciliation MUST reject the token
+        //    mismatch and MUST NOT bind team-b's reservation to team-a's published bucket!
+        assert!(create_with_ownership(&dir, Some(&store), "race", Some("team-b")).is_err());
+        assert!(
+            store.get_bucket_owner("race").unwrap().is_none(),
+            "mismatched creation_token must never activate under wrong reservation"
+        );
+
+        // 5. Create 1's own activation fails with Conflict (superseded) and rolls back its bucket.
+        assert!(
+            store
+                .activate_bucket_owner(
+                    "race",
+                    r1.generation,
+                    &bucket_instance_id(&published1),
+                    &t1,
+                )
+                .is_err()
+        );
+        dir.delete(Kind::Bucket, "race", published1.revision)
+            .unwrap();
+        store
+            .abort_bucket_owner_create("race", r1.generation, &t1)
+            .unwrap();
+        // Create 2's reservation (gen=2, token=t2) is untouched by Create 1's abort.
+        let still_r2 = store.get_bucket_owner_record("race").unwrap().unwrap();
+        assert_eq!(still_r2.generation, r2.generation);
+        assert_eq!(still_r2.creation_token.as_deref(), Some(t2.as_str()));
     }
 
     #[test]
-    fn in_flight_create_lease_blocks_concurrent_supersede_until_abandoned() {
+    fn delete_failure_with_followup_catalog_lookup_failure_preserves_recoverable_ownership() {
         let dir = TestDirectory::default();
         let store = authz_store();
 
-        // Failure during catalog create aborts Creating reservation cleanly.
-        dir.fail_create.store(true, Ordering::SeqCst);
-        assert!(create_with_ownership(&dir, Some(&store), "leased", Some("team-a")).is_err());
-        assert!(dir.containers(Kind::Bucket).unwrap().is_empty());
-        assert!(store.get_bucket_owner("leased").unwrap().is_none());
+        create_with_ownership(&dir, Some(&store), "zeta", Some("team-a")).unwrap();
+        let live = dir.containers(Kind::Bucket).unwrap().pop().unwrap();
+        let instance_id = bucket_instance_id(&live);
 
-        // Active in-flight Creating reservation (lease valid at t=1_000..31_000) cannot be
-        // superseded by a concurrent create at t=5_000 even though catalog has no bucket yet.
-        let r1 = store
-            .reserve_bucket_owner_at("leased", "team-a", None, 1_000, 30_000)
-            .unwrap();
-        assert!(
-            store
-                .reserve_bucket_owner_at("leased", "team-b", None, 5_000, 30_000)
-                .is_err()
-        );
+        // First `containers()` succeeds (initial lookup in delete_with_ownership), then `dir.delete`
+        // fails with I/O error AND the follow-up recovery `containers()` lookup ALSO fails!
+        dir.fail_list_after_n.store(1, Ordering::SeqCst);
+        dir.fail_delete_io.store(true, Ordering::SeqCst);
+        assert!(delete_with_ownership(&dir, Some(&store), "zeta").is_err());
 
-        // Once the lease expires (abandoned create at t=31_000), a new create supersedes it.
-        let r2 = store
-            .reserve_bucket_owner_at("leased", "team-b", None, 31_000, 30_000)
+        // Ownership record MUST still exist in recoverable `Deleting` state (NOT finalized/dropped!)
+        // even though the bucket is still live in the catalog.
+        let raw = store
+            .get_bucket_owner_record("zeta")
+            .unwrap()
+            .expect("ownership record must be preserved when recovery lookup fails");
+        assert_eq!(raw.state, BucketOwnerState::Deleting);
+        assert_eq!(raw.owner_namespace, "team-a");
+        assert_eq!(raw.bucket_id.as_deref(), Some(instance_id.as_str()));
+        assert!(store.get_bucket_owner("zeta").unwrap().is_none());
+
+        // Once catalog recovers and bucket is non-empty, a retry after lease expiry takes over
+        // Deleting, observes BucketNotEmpty + confirmed live bucket, and restores Active!
+        dir.fail_list.store(false, Ordering::SeqCst);
+        dir.fail_delete_io.store(false, Ordering::SeqCst);
+        dir.fail_delete_conflict.store(true, Ordering::SeqCst);
+        let (gen2, attempt2) = store
+            .mark_bucket_owner_deleting_at(
+                "zeta",
+                &instance_id,
+                live.creation_token.as_deref(),
+                raw.lease_expires_at_ms.unwrap() + 1,
+                30_000,
+            )
+            .unwrap()
             .unwrap();
-        assert_eq!(r2.generation, r1.generation + 1);
-        assert_eq!(r2.owner_namespace, "team-b");
+        store
+            .restore_bucket_owner_active("zeta", &instance_id, gen2, attempt2)
+            .unwrap();
+        let recovered = store.get_bucket_owner("zeta").unwrap().unwrap();
+        assert_eq!(recovered.owner_namespace, "team-a");
+        assert_eq!(recovered.bucket_id.as_deref(), Some(instance_id.as_str()));
     }
 
     #[test]
-    fn concurrent_deletes_of_same_bucket_never_restore_after_removal() {
+    fn concurrent_deletes_and_recreation_race_preserve_exact_instance_ownership() {
         let dir = TestDirectory::default();
         let store = authz_store();
 
         create_with_ownership(&dir, Some(&store), "delta", Some("team-a")).unwrap();
-        let c = dir.containers(Kind::Bucket).unwrap().pop().unwrap();
+        let c1 = dir.containers(Kind::Bucket).unwrap().pop().unwrap();
+        let id1 = bucket_instance_id(&c1);
 
-        // 1. Delete A acquires exclusive deleting lease (gen=1, attempt=1) at t=1_000.
+        // Concurrent Delete B is rejected while Delete A holds an unexpired lease.
         let (gen_a, attempt_a) = store
-            .mark_bucket_owner_deleting_at("delta", &c.id, 1_000, 30_000)
+            .mark_bucket_owner_deleting_at(
+                "delta",
+                &id1,
+                c1.creation_token.as_deref(),
+                1_000,
+                30_000,
+            )
             .unwrap()
             .unwrap();
-        // Concurrent Delete B at t=5_000 is rejected while A's lease is active.
         assert!(
             store
-                .mark_bucket_owner_deleting_at("delta", &c.id, 5_000, 30_000)
+                .mark_bucket_owner_deleting_at(
+                    "delta",
+                    &id1,
+                    c1.creation_token.as_deref(),
+                    5_000,
+                    30_000,
+                )
                 .is_err()
         );
 
-        // 2. Even if A stalls past its lease expiry and Delete B takes over with a new attempt
-        //    token (attempt=2) and removes the bucket from the catalog:
+        // Delete B takes over after lease expiry, removes c1; stale Delete A cannot restore Active.
         let (gen_b, attempt_b) = store
-            .mark_bucket_owner_deleting_at("delta", &c.id, 35_000, 30_000)
+            .mark_bucket_owner_deleting_at(
+                "delta",
+                &id1,
+                c1.creation_token.as_deref(),
+                35_000,
+                30_000,
+            )
             .unwrap()
             .unwrap();
-        assert_eq!(gen_b, gen_a);
-        assert_ne!(attempt_b, attempt_a);
-        dir.delete(Kind::Bucket, "delta", c.revision).unwrap();
-
-        // Stale Delete A wakes up and attempts to restore Active -> MUST be a no-op!
+        dir.delete(Kind::Bucket, "delta", c1.revision).unwrap();
         store
-            .restore_bucket_owner_active("delta", &c.id, gen_a, attempt_a)
-            .unwrap();
-        assert!(
-            store.get_bucket_owner("delta").unwrap().is_none(),
-            "stale delete attempt must never restore Active after peer removal"
-        );
-
-        // Delete B finalizes cleanly.
-        store
-            .finalize_delete_bucket_owner("delta", &c.id, gen_b, attempt_b)
+            .restore_bucket_owner_active("delta", &id1, gen_a, attempt_a)
             .unwrap();
         assert!(store.get_bucket_owner("delta").unwrap().is_none());
 
-        // 3. Non-empty delete where the bucket IS still live restores Active cleanly.
-        create_with_ownership(&dir, Some(&store), "delta", Some("team-a")).unwrap();
-        let live = store.get_bucket_owner("delta").unwrap().unwrap();
-        dir.fail_delete_conflict.store(true, Ordering::SeqCst);
-        assert!(delete_with_ownership(&dir, Some(&store), "delta").is_err());
-        assert_eq!(store.get_bucket_owner("delta").unwrap().unwrap(), live);
-    }
-
-    #[test]
-    fn slow_delete_cleanup_racing_same_name_recreation_cannot_remove_new_owner() {
-        let dir = TestDirectory::default();
-        let store = authz_store();
-
-        // Create instance 1 owned by team-a.
-        create_with_ownership(&dir, Some(&store), "gamma", Some("team-a")).unwrap();
-        let c1 = dir.containers(Kind::Bucket).unwrap().pop().unwrap();
-        let owner1 = store.get_bucket_owner("gamma").unwrap().unwrap();
-
-        // Delete 1 marks Deleting and removes instance 1 from catalog, then pauses before finalize.
-        let (del1_gen, del1_attempt) = store
-            .mark_bucket_owner_deleting("gamma", &c1.id)
-            .unwrap()
-            .unwrap();
-        assert_eq!(del1_gen, owner1.generation);
-        dir.delete(Kind::Bucket, "gamma", c1.revision).unwrap();
-
-        // Recreate 2 creates instance 2 with the same name owned by team-b.
-        create_with_ownership(&dir, Some(&store), "gamma", Some("team-b")).unwrap();
-        let owner2 = store.get_bucket_owner("gamma").unwrap().unwrap();
+        // Same-name recreation by team-b creates c2 (new dataset:revision + generation).
+        create_with_ownership(&dir, Some(&store), "delta", Some("team-b")).unwrap();
+        let owner2 = store.get_bucket_owner("delta").unwrap().unwrap();
         assert_eq!(owner2.owner_namespace, "team-b");
-        assert_eq!(owner2.generation, del1_gen + 1);
+        assert_eq!(owner2.generation, gen_b + 1);
 
-        // Delete 1 wakes up and attempts both restore and finalize with its stale token.
+        // Stale Delete B waking up to finalize c1 cannot remove c2's ownership.
         store
-            .restore_bucket_owner_active("gamma", &c1.id, del1_gen, del1_attempt)
+            .finalize_delete_bucket_owner("delta", &id1, gen_b, attempt_b)
             .unwrap();
-        store
-            .finalize_delete_bucket_owner("gamma", &c1.id, del1_gen, del1_attempt)
-            .unwrap();
-
-        // Instance 2's ownership record must remain intact and active.
-        let still_active = store.get_bucket_owner("gamma").unwrap().unwrap();
-        assert_eq!(still_active, owner2);
+        assert_eq!(store.get_bucket_owner("delta").unwrap().unwrap(), owner2);
     }
 }

@@ -276,6 +276,7 @@ async fn temp_creds_presign_actions_dynamic_buckets_and_multipart_renewal() {
                 revision: ds,
                 slot: 0,
                 read_only: false,
+                creation_token: None,
             };
             b.push(c.clone());
             Ok(c)

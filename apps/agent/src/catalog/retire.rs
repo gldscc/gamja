@@ -230,6 +230,7 @@ mod tests {
             uid: None,
             gid: None,
             mode: None,
+            creation_token: None,
         })?;
         let b_ds = DatasetId(bucket.dataset);
         let objects = owner.user_objects();
@@ -251,6 +252,7 @@ mod tests {
                 uid: None,
                 gid: None,
                 mode: None,
+                creation_token: None,
             }),
             Err(Error::Conflict(_))
         ));
@@ -275,6 +277,7 @@ mod tests {
             uid: None,
             gid: None,
             mode: None,
+            creation_token: None,
         })?;
         let s_ds = DatasetId(share.dataset);
         let fs = catalog.filesystem_by_dataset(s_ds, false)?;
@@ -326,6 +329,7 @@ mod tests {
             uid: None,
             gid: None,
             mode: None,
+            creation_token: None,
         })?;
         assert_ne!(recreated.dataset, bucket.dataset);
         Ok(())
