@@ -20,6 +20,20 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         node.check_version(generation, change)?;
         self.read_projected(tx, node, pending, offset, output)
     }
+
+    /// Read a verified immutable blob receipt range through this filesystem's backing `BlobPort`.
+    pub fn read_blob_range(
+        &self,
+        receipt: &::model::PreparedReceipt,
+        offset: u64,
+        length: u64,
+        output: &mut dyn std::io::Write,
+    ) -> Result<()> {
+        self.require_approval_healthy()?;
+        self.blob
+            .read_range(receipt, offset, length, output)
+            .map_err(Error::Storage)
+    }
 }
 
 pub struct VersionBaseFramesRequest {
