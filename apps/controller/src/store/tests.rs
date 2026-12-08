@@ -426,10 +426,10 @@ fn snapshot_parity_tables_epoch_fencing_batch_ring_gc_and_arc_sharing() {
             ),
         );
     }
-    let (all, rev) = (store.agents_snapshot().to_vec(), store.raft_meta().revision);
+    let rev = store.raft_meta().revision;
     let ((_, _, inc, fi), (_, _, ov, fo)) = (
-        store.watch_topology_delta(rev - 2, Some(100), &all),
-        store.watch_topology_delta(1, Some(100), &all),
+        store.watch_topology_delta(rev - 2, Some(100), |a| a.to_vec()),
+        store.watch_topology_delta(1, Some(100), |a| a.to_vec()),
     );
     assert!(
         !inc.unwrap().requires_full_resync
@@ -437,6 +437,24 @@ fn snapshot_parity_tables_epoch_fencing_batch_ring_gc_and_arc_sharing() {
             && ov.unwrap().requires_full_resync
             && fo.unwrap().agents.len() == 8
     );
+
+    // Verify watch_topology_delta captures metadata, agents, and groups from one immutable
+    // snapshot even if a topology commit races during liveness overlay.
+    let (snap_rev, _, _, snap_full) = store.watch_topology_delta(0, Some(100), |durable| {
+        apply_j(
+            &store,
+            &format!(
+                r#"{{"cmd":"upsert_agent","record":{}}}"#,
+                agent_json(9, "follower", None)
+            ),
+        );
+        durable.to_vec()
+    });
+    assert_eq!(snap_rev, rev);
+    assert_eq!(snap_full.unwrap().agents.len(), 8);
+    let (meta_after, agents_after, _) = store.topology_snapshot_bundle();
+    assert_eq!(meta_after.revision, rev + 1);
+    assert_eq!(agents_after.len(), 9);
 
     apply_j(
         &store,

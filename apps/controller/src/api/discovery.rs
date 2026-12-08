@@ -162,6 +162,7 @@ pub(super) async fn handle_watch_delta(
             leader_addr,
             delta,
             full_snapshot,
+            next_snapshot_cursor: None,
         })
     })
     .await

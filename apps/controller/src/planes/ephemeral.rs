@@ -379,8 +379,11 @@ impl EphemeralControlPlane for EphemeralRuntime {
         max_delta_entries: Option<usize>,
     ) -> Result<(u64, u64, Option<TopologyDelta>, Option<ClusterMapEpoch>)> {
         let store = durable.store();
-        let agents = self.merge_agents(&store.agents_snapshot());
-        Ok(store.watch_topology_delta(since_revision, max_delta_entries, &agents))
+        Ok(
+            store.watch_topology_delta(since_revision, max_delta_entries, |durable_agents| {
+                self.merge_agents(durable_agents)
+            }),
+        )
     }
 
     fn cluster_map_epoch(&self, durable: &dyn DurableControlPlane) -> Result<ClusterMapEpoch> {

@@ -103,6 +103,22 @@ impl ControllerStore {
         AgentsSnapshot::new(self.snapshot.load().topology.agents_sorted.clone())
     }
 
+    /// Capture metadata, durable agents, and replica groups from one immutable snapshot
+    /// at a single durable revision so callers can overlay ephemeral liveness without tearing.
+    pub fn topology_snapshot_bundle(
+        &self,
+    ) -> (
+        super::RaftMeta,
+        AgentsSnapshot,
+        Vec<Arc<ReplicaGroupRecord>>,
+    ) {
+        let snap = self.snapshot.load();
+        let meta = snap.topology.meta.clone();
+        let agents = AgentsSnapshot::new(snap.topology.agents_sorted.clone());
+        let groups = snap.topology.replica_groups.values().cloned().collect();
+        (meta, agents, groups)
+    }
+
     pub fn find_agent_by_node_id(&self, node_id: &str) -> Result<Option<Arc<AgentRecord>>> {
         let snap = self.snapshot.load();
         Ok(snap
@@ -389,7 +405,7 @@ impl ControllerStore {
         &self,
         since_revision: u64,
         max_delta_entries: Option<usize>,
-        merged_agents: &[Arc<AgentRecord>],
+        merge_agents: impl FnOnce(&AgentsSnapshot) -> Vec<Arc<AgentRecord>>,
     ) -> (u64, u64, Option<TopologyDelta>, Option<ClusterMapEpoch>) {
         let snap = self.snapshot.load();
         let current_rev = snap.topology.meta.revision;
@@ -404,6 +420,9 @@ impl ControllerStore {
             };
             return (current_rev, epoch, Some(empty_delta), None);
         }
+
+        let durable_agents = AgentsSnapshot::new(snap.topology.agents_sorted.clone());
+        let merged_agents = merge_agents(&durable_agents);
 
         let oldest_from = snap
             .topology
@@ -478,6 +497,7 @@ impl ControllerStore {
                 removed_groups: removed_groups.into_iter().collect(),
                 unavailable_replicas: unavailable_replicas.into_iter().collect(),
                 requires_full_resync: false,
+                delta_hash: [0u8; 32],
             };
             return (to_revision, last_epoch, Some(delta), None);
         }
@@ -493,6 +513,12 @@ impl ControllerStore {
             revision: current_rev,
             min_term: epoch,
             agents: merged_agents.iter().map(|a| (**a).clone()).collect(),
+            replica_groups: snap
+                .topology
+                .replica_groups
+                .values()
+                .map(|g| (**g).clone())
+                .collect(),
             unavailable_replicas,
         };
         let overflow_delta = TopologyDelta {

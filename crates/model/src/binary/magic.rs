@@ -243,6 +243,20 @@ define_magics! {
     /// Shield quarantine record sealed binary frame (`crates/contracts/src/shield/codec.rs`).
     ShieldQuarantineRecord => b"GJSHQ1",
 
+    // --- Control-plane binary wire (crates/contracts/src/controller/binary_codec) ---
+    /// Control-plane batched heartbeat request (`crates/contracts/src/controller/binary_codec/heartbeat.rs`).
+    CtrlHeartbeatBatchReq => b"GJCHBQ",
+    /// Control-plane batched heartbeat reply (`crates/contracts/src/controller/binary_codec/heartbeat.rs`).
+    CtrlHeartbeatBatchRep => b"GJCHBP",
+    /// Control-plane watch topology delta request (`crates/contracts/src/controller/binary_codec/delta.rs`).
+    CtrlWatchDeltaReq => b"GJCWDQ",
+    /// Control-plane watch topology delta reply (`crates/contracts/src/controller/binary_codec/delta.rs`).
+    CtrlWatchDeltaRep => b"GJCWDP",
+    /// Control-plane aggregated liveness delta request (`crates/contracts/src/controller/binary_codec/delta.rs`).
+    CtrlLivenessDeltaReq => b"GJCLDQ",
+    /// Control-plane aggregated liveness delta reply (`crates/contracts/src/controller/binary_codec/delta.rs`).
+    CtrlLivenessDeltaRep => b"GJCLDP",
+
     // --- SQS message queue engine & RPC wire (crates/contracts, crates/sqs) ---
     /// SQS internal `:7000` RPC binary wire framing header (`crates/contracts/src/sqs/codec.rs`).
     SqsWire => b"GJSQ01",
@@ -375,7 +389,7 @@ mod tests {
                 "duplicate byte sequence for {magic:?}"
             );
         }
-        assert_eq!(Magic::ALL.len(), 105);
+        assert_eq!(Magic::ALL.len(), 111);
     }
 
     #[test]

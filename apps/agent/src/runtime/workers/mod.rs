@@ -42,6 +42,7 @@ pub(super) fn epoch_watch_loop(
             since_revision: last_revision,
             wait_timeout_ms: 1_000,
             max_delta_entries: None,
+            snapshot_cursor: None,
         };
         let Ok(reply) = controller.watch_topology_delta(&req) else {
             if !signal.wait_interval(Duration::from_millis(250)) {

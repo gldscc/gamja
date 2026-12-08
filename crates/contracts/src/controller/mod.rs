@@ -5,7 +5,9 @@
 //! Pure POD types and validation only: no sockets, filesystem paths, or storage handles.
 
 mod admin;
+pub mod binary_codec;
 mod consensus;
+mod delta_wire;
 mod pki;
 mod topology;
 mod tree;
@@ -21,6 +23,13 @@ pub use admin::{
 };
 pub use consensus::{
     ConsensusHeartbeat, ConsensusHeartbeatReply, LeaderRedirect, VoteReply, VoteRequest,
+};
+pub use delta_wire::{
+    CTRL_BINARY_CONTENT_TYPE, DesiredNodeState, HeartbeatBatchReply, HeartbeatBatchRequest,
+    HeartbeatItem, LivenessDeltaReply, MAINTENANCE_MASK_VALID, MAX_CTRL_AGENTS_PER_FRAME,
+    MAX_CTRL_FRAME_BYTES, MAX_CTRL_GROUPS_PER_FRAME, MAX_CTRL_UNAVAILABLE_PER_FRAME,
+    MAX_FULL_RESYNC_RECORDS, MAX_HEARTBEAT_BATCH, NodeDescriptor, SnapshotResyncCursor,
+    maintenance_kinds_to_mask, maintenance_mask_to_kinds,
 };
 pub use pki::{
     EnrollK8sRequest, EnrollReply, EnrollRequest, IssuedJoinToken, JoinTokenSpec, JoinTokenSummary,

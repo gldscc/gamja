@@ -172,6 +172,7 @@ impl TopologySnapshot {
                 removed_groups: delta.removed_groups,
                 unavailable_replicas: unavailable,
                 requires_full_resync: false,
+                delta_hash: [0u8; 32],
             };
             let max_ring = self.delta_ring.max_entries.max(1);
             self.delta_ring

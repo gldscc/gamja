@@ -51,19 +51,24 @@ pub(crate) fn build_cluster_map_epoch_from_planes(
     ephemeral: &dyn EphemeralControlPlane,
 ) -> Result<ClusterMapEpoch> {
     let store = durable.store();
-    let meta = store.raft_meta();
-    let agents = ephemeral.merge_agents(&store.agents_snapshot());
+    let (meta, durable_agents, replica_groups) = store.topology_snapshot_bundle();
+    let agents = ephemeral.merge_agents(&durable_agents);
     let unavailable_replicas: Vec<ReplicaId> = agents
         .iter()
         .filter(|a| matches!(a.node_state, NodeState::Fenced | NodeState::Maintenance))
         .map(|a| a.replica_id)
         .collect();
     let epoch = meta.cluster_epoch.max(1);
+    let replica_groups = replica_groups
+        .into_iter()
+        .map(Arc::unwrap_or_clone)
+        .collect();
     Ok(ClusterMapEpoch {
         epoch,
         revision: meta.revision,
         min_term: epoch,
         agents: agents.into_iter().map(Arc::unwrap_or_clone).collect(),
+        replica_groups,
         unavailable_replicas,
     })
 }
