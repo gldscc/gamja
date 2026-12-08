@@ -29,8 +29,7 @@ impl ControllerStore {
             .load()
             .ops
             .outbox
-            .iter()
-            .rev()
+            .rev_values()
             .find(|rec| rec.event.id == event_id)
             .cloned()
     }
@@ -49,7 +48,8 @@ impl ControllerStore {
         Ok(snap
             .ops
             .outbox
-            .iter()
+            .range_from(&(since_seq.saturating_add(1)))
+            .map(|(_, rec)| rec)
             .filter(|rec| rec.seq > since_seq)
             .take(limit)
             .cloned()
@@ -66,8 +66,9 @@ impl ControllerStore {
         Ok(snap
             .ops
             .outbox
-            .iter()
-            .filter(|rec| rec.seq >= from_seq && to_seq.is_none_or(|max_seq| rec.seq <= max_seq))
+            .range_from(&from_seq)
+            .map(|(_, rec)| rec)
+            .take_while(|rec| to_seq.is_none_or(|max_seq| rec.seq <= max_seq))
             .take(limit)
             .cloned()
             .collect())

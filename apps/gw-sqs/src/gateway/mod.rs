@@ -2,7 +2,11 @@
 
 pub mod router;
 
-use crate::{auth_sigv4::SigV4Verifier, config::SqsGatewayConfig, gateway::router::SqsGatewayApp};
+use crate::{
+    auth_sigv4::SigV4Verifier,
+    config::SqsGatewayConfig,
+    gateway::router::{SqsGatewayApp, SqsGatewayLimits},
+};
 use contracts::sqs::SqsPort;
 use gateway_kit::{
     GatewayDrainSpec, bootstrap_gateway_async, drain_async_gateway, open_gateway_authority,
@@ -73,9 +77,13 @@ impl SqsGatewayNode {
         let app = SqsGatewayApp::new(
             backend,
             verifier,
-            config.max_active_requests,
-            config.max_body_bytes,
-            Duration::from_secs(config.request_timeout_seconds),
+            SqsGatewayLimits {
+                max_active_requests: config.max_active_requests,
+                max_body_bytes: config.max_body_bytes,
+                max_inflight_body_bytes: config.max_inflight_body_bytes,
+                body_read_timeout: Duration::from_secs(config.body_read_timeout_seconds),
+                request_timeout: Duration::from_secs(config.request_timeout_seconds),
+            },
         );
 
         let listener = TcpListener::bind(config.bind).await?;

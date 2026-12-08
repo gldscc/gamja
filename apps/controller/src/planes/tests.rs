@@ -298,7 +298,7 @@ impl EphemeralControlPlane for SpyEphemeralPlane {
         durable_last_heartbeat_ms
     }
 
-    fn merge_agents(&self, agents: &[Arc<AgentRecord>]) -> Vec<Arc<AgentRecord>> {
+    fn merge_agents(&self, agents: &crate::store::AgentsSnapshot) -> Vec<Arc<AgentRecord>> {
         agents.to_vec()
     }
 
@@ -332,7 +332,7 @@ impl EphemeralControlPlane for SpyEphemeralPlane {
         since_revision: u64,
         max_delta_entries: Option<usize>,
     ) -> Result<(u64, u64, Option<TopologyDelta>, Option<ClusterMapEpoch>)> {
-        let agents = durable.store().list_agents_arc();
+        let agents = durable.store().agents_snapshot().to_vec();
         Ok(durable
             .store()
             .watch_topology_delta(since_revision, max_delta_entries, &agents))
@@ -439,16 +439,16 @@ fn merge_agents_shares_unchanged_arcs_and_overlays_ephemeral_changes() -> Result
     fenced_rec.role = ReplicaRole::Follower;
     let a_status = Arc::new(fenced_rec);
 
-    let inputs = vec![
+    let snap = crate::store::AgentsSnapshot::from_agents([
         Arc::clone(&a_none),
         Arc::clone(&a_same),
         Arc::clone(&a_hb),
         Arc::clone(&a_status),
-    ];
+    ]);
 
     // 1. Empty ephemeral lease table: every Arc handle is shared untouched.
-    let empty_merged = plane.merge_agents(&inputs);
-    for (orig, out) in inputs.iter().zip(&empty_merged) {
+    let empty_merged = plane.merge_agents(&snap);
+    for (orig, out) in snap.iter().zip(&empty_merged) {
         assert!(Arc::ptr_eq(orig, out));
     }
 
@@ -479,27 +479,31 @@ fn merge_agents_shares_unchanged_arcs_and_overlays_ephemeral_changes() -> Result
         false,
     );
 
-    let merged = plane.merge_agents(&inputs);
+    let merged = plane.merge_agents(&snap);
     assert_eq!(merged.len(), 4);
+    let by_rid = |rid| merged.iter().find(|a| a.replica_id == rid).unwrap();
     assert!(
-        Arc::ptr_eq(&inputs[0], &merged[0]),
+        Arc::ptr_eq(&a_none, by_rid(r_none)),
         "agent without ephemeral entry must preserve Arc::ptr_eq"
     );
     assert!(
-        Arc::ptr_eq(&inputs[1], &merged[1]),
+        Arc::ptr_eq(&a_same, by_rid(r_same)),
         "agent whose ephemeral lease has no diff must preserve Arc::ptr_eq"
     );
     assert!(
-        !Arc::ptr_eq(&inputs[2], &merged[2]),
+        !Arc::ptr_eq(&a_hb, by_rid(r_hb)),
         "agent with newer heartbeat must clone and overlay"
     );
-    assert_eq!(merged[2].last_heartbeat_ms, 9_999);
+    assert_eq!(by_rid(r_hb).last_heartbeat_ms, 9_999);
     assert!(
-        !Arc::ptr_eq(&inputs[3], &merged[3]),
+        !Arc::ptr_eq(&a_status, by_rid(r_status)),
         "agent with updated status must clone and overlay"
     );
-    assert_eq!(merged[3].last_heartbeat_ms, 12_345);
-    let overlaid = merged[3].last_status.as_ref().expect("status overlaid");
+    assert_eq!(by_rid(r_status).last_heartbeat_ms, 12_345);
+    let overlaid = by_rid(r_status)
+        .last_status
+        .as_ref()
+        .expect("status overlaid");
     assert_eq!(overlaid.last_order, 42);
     assert_eq!(overlaid.node_state, NodeState::Fenced);
     assert_eq!(overlaid.role, ReplicaRole::Follower);

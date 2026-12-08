@@ -1,6 +1,6 @@
 use super::{
     CatalogSnapshot, ControllerReadSnapshot, EphemeralDeltaRing, OpsSnapshot, PartitionDirectory,
-    SecuritySnapshot, TableCatalog, TopologySnapshot, default_cluster_feature_gate,
+    PersistentMap, SecuritySnapshot, TableCatalog, TopologySnapshot, default_cluster_feature_gate,
 };
 use crate::{
     ca::JoinTokenRecord,
@@ -31,15 +31,12 @@ use contracts::{
 use kv::{Database, ReadTransaction};
 use model::Result;
 use replication::CatchupLog;
-use std::{
-    collections::{BTreeMap, VecDeque},
-    sync::Arc,
-};
+use std::sync::Arc;
 use transport::control::{RebalanceThrottleRecord, ScrubIopsLimitRecord};
 
 struct OpsStateEntries {
-    scrub_iops_limits: BTreeMap<Arc<str>, Arc<ScrubIopsLimitRecord>>,
-    rebalance_throttles: BTreeMap<Arc<str>, Arc<RebalanceThrottleRecord>>,
+    scrub_iops_limits: PersistentMap<Arc<str>, Arc<ScrubIopsLimitRecord>>,
+    rebalance_throttles: PersistentMap<Arc<str>, Arc<RebalanceThrottleRecord>>,
 }
 
 struct LoadedOpsState {
@@ -75,10 +72,11 @@ fn load_topology_snapshot(
 ) -> Result<TopologySnapshot> {
     let ca_root = CA_STATE_TABLE.get_read(tx, CA_ROOT_KEY)?.map(Arc::new);
     let join_tokens =
-        JOIN_TOKENS_TABLE.load_btree_map(tx, |rec: &JoinTokenRecord| rec.summary.token_id)?;
-    let agents_by_replica = AGENTS_TABLE.load_btree_map(tx, |rec: &AgentRecord| rec.replica_id)?;
+        JOIN_TOKENS_TABLE.load_persistent_map(tx, |rec: &JoinTokenRecord| rec.summary.token_id)?;
+    let agents_by_replica =
+        AGENTS_TABLE.load_persistent_map(tx, |rec: &AgentRecord| rec.replica_id)?;
     let replica_groups =
-        REPLICA_GROUPS_TABLE.load_btree_map(tx, |rec: &ReplicaGroupRecord| rec.group_id)?;
+        REPLICA_GROUPS_TABLE.load_persistent_map(tx, |rec: &ReplicaGroupRecord| rec.group_id)?;
 
     let certs_tbl = tx.open_table(ISSUED_CERTS_TABLE.def())?;
     let issued_certs_count = certs_tbl.len()? as usize;
@@ -91,13 +89,13 @@ fn load_topology_snapshot(
         last_cursor: log_last_cursor(log, meta.applied_order, meta.applied_term),
         earliest_order: log.earliest_retained_order(),
         ca_root,
-        join_tokens: Arc::new(join_tokens),
-        join_token_summaries: Arc::new(Vec::new()),
-        agents_by_replica: Arc::new(agents_by_replica),
-        agents_by_node: Arc::new(BTreeMap::new()),
-        agents_sorted: Arc::new(Vec::new()),
-        replica_groups: Arc::new(replica_groups),
-        placement_policies: Arc::new(placement_policies),
+        join_tokens,
+        join_token_summaries: PersistentMap::new(),
+        agents_by_replica,
+        agents_by_node: PersistentMap::new(),
+        agents_sorted: PersistentMap::new(),
+        replica_groups,
+        placement_policies,
         issued_certs_count,
         feature_gate: Arc::new(feature_gate),
         delta_ring: EphemeralDeltaRing::default(),
@@ -110,15 +108,16 @@ fn load_topology_snapshot(
 fn load_catalog_snapshot(tx: &ReadTransaction) -> Result<CatalogSnapshot> {
     let mut table_catalog = TableCatalog::default();
     for schema in TABLE_CATALOG_TABLE.scan_read(tx)? {
-        table_catalog
-            .table_ids
-            .insert(schema.id, schema.name.clone());
-        table_catalog.tables.insert(schema.name.clone(), schema);
+        let name: Arc<str> = Arc::from(schema.name.as_str());
+        table_catalog.table_ids.insert(schema.id, Arc::clone(&name));
+        table_catalog.tables.insert(name, Arc::new(schema));
     }
 
     let mut partition_directory = PartitionDirectory::default();
     for dir in PARTITION_DIRECTORIES_TABLE.scan_read(tx)? {
-        partition_directory.partitions.insert(dir.table_id, dir);
+        partition_directory
+            .partitions
+            .insert(dir.table_id, Arc::new(dir));
     }
 
     Ok(CatalogSnapshot {
@@ -128,11 +127,12 @@ fn load_catalog_snapshot(tx: &ReadTransaction) -> Result<CatalogSnapshot> {
 }
 
 fn load_ops_snapshot(tx: &ReadTransaction, entries: OpsStateEntries) -> Result<OpsSnapshot> {
-    let mut outbox = VecDeque::new();
+    let mut outbox = PersistentMap::new();
     for rec in OUTBOX_EVENTS_TABLE.scan_read(tx)? {
-        outbox.push_back(Arc::new(rec));
+        let seq = rec.seq;
+        outbox.insert(seq, Arc::new(rec));
         while outbox.len() > MAX_OUTBOX_EVENTS {
-            outbox.pop_front();
+            outbox.pop_first();
         }
     }
 
@@ -144,14 +144,14 @@ fn load_ops_snapshot(tx: &ReadTransaction, entries: OpsStateEntries) -> Result<O
         SNAPSHOT_SCHEDULES_TABLE.load_arc_map(tx, |s: &SnapshotSchedule| s.schedule_id.as_str())?;
 
     Ok(OpsSnapshot {
-        outbox: Arc::new(outbox),
-        hooks: Arc::new(hooks),
-        hook_dlq: Arc::new(hook_dlq),
-        quotas: Arc::new(quotas),
-        ilm_policies: Arc::new(ilm_policies),
-        snapshot_schedules: Arc::new(snapshot_schedules),
-        scrub_iops_limits: Arc::new(entries.scrub_iops_limits),
-        rebalance_throttles: Arc::new(entries.rebalance_throttles),
+        outbox,
+        hooks,
+        hook_dlq,
+        quotas,
+        ilm_policies,
+        snapshot_schedules,
+        scrub_iops_limits: entries.scrub_iops_limits,
+        rebalance_throttles: entries.rebalance_throttles,
     })
 }
 
@@ -170,10 +170,10 @@ fn load_ops_state(tx: &ReadTransaction) -> Result<LoadedOpsState> {
         .get_from_read(&ops_tbl, OPS_SHIELD_ALERTS_TOTAL_KEY)?
         .unwrap_or(0);
 
-    let mut worm_locks = BTreeMap::new();
-    let mut quarantined_principals = BTreeMap::new();
-    let mut scrub_iops_limits = BTreeMap::new();
-    let mut rebalance_throttles = BTreeMap::new();
+    let mut worm_locks = PersistentMap::new();
+    let mut quarantined_principals = PersistentMap::new();
+    let mut scrub_iops_limits = PersistentMap::new();
+    let mut rebalance_throttles = PersistentMap::new();
 
     for row in ops_tbl.iter()? {
         let (k, v) = row?;
@@ -208,8 +208,8 @@ fn load_ops_state(tx: &ReadTransaction) -> Result<LoadedOpsState> {
         security: SecuritySnapshot {
             external_auth: Arc::new(external_auth),
             shield_policy: Arc::new(shield_policy),
-            worm_locks: Arc::new(worm_locks),
-            quarantined_principals: Arc::new(quarantined_principals),
+            worm_locks,
+            quarantined_principals,
             shield_suspected_alerts_total,
         },
     })

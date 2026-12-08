@@ -427,7 +427,7 @@ fn snapshot_parity_tables_epoch_fencing_batch_ring_gc_and_arc_sharing() {
             ),
         );
     }
-    let (all, rev) = (store.list_agents_arc(), store.raft_meta().revision);
+    let (all, rev) = (store.agents_snapshot().to_vec(), store.raft_meta().revision);
     let ((_, _, inc, fi), (_, _, ov, fo)) = (
         store.watch_topology_delta(rev - 2, Some(100), &all),
         store.watch_topology_delta(1, Some(100), &all),
@@ -536,17 +536,20 @@ fn external_auth_masking_scim_rotate_reopen_and_delta_merge_equivalence() {
         base.clone(),
         base.clone(),
     );
-    Arc::make_mut(&mut wr.topology.delta_ring.entries).push_back(Arc::new(TopologyDelta {
-        from_revision: 0,
-        to_revision: 1,
-        epoch: 1,
-        ..Default::default()
-    }));
+    wr.topology.delta_ring.entries.insert(
+        1,
+        Arc::new(TopologyDelta {
+            from_revision: 0,
+            to_revision: 1,
+            epoch: 1,
+            ..Default::default()
+        }),
+    );
     dt.topology.issued_certs_count = 42;
     Arc::make_mut(&mut dc.catalog.table_catalog)
         .table_ids
         .insert(TableId(1), "t1".into());
-    Arc::make_mut(&mut dop.ops.scrub_iops_limits).insert(
+    dop.ops.scrub_iops_limits.insert(
         Arc::from("node-diff"),
         Arc::new(de(
             r#"{"target_node_id":"node-diff","iops_limit":300,"updated_at_ms":1000}"#,

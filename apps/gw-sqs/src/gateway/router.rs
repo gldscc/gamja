@@ -3,7 +3,7 @@
 
 use crate::{
     auth_sigv4::{SigV4Request, SigV4Verifier, SqsAuthContext},
-    error::{SqsWireFormat, to_http_error},
+    error::{SqsWireFormat, body_collect_error_response, to_http_error},
     wire_json::{decode_json_request, encode_json_response},
     wire_xml::{decode_query_request, encode_xml_response},
 };
@@ -11,11 +11,13 @@ use bytes::Bytes;
 use contracts::{
     iam_actions::sqs as iam,
     sqs::{
-        SqsError, SqsErrorCode, SqsPort, SqsResult, SqsRpcRequest, SqsRpcResponse,
-        format_queue_arn, parse_queue_url_parts,
+        SqsError, SqsPort, SqsResult, SqsRpcRequest, SqsRpcResponse, format_queue_arn,
+        parse_queue_url_parts,
     },
 };
-use gateway_kit::http::{Http1ServerConfig, serve_http1};
+use gateway_kit::http::{
+    BodyByteBudget, Http1ServerConfig, collect_budgeted_body, parse_content_length, serve_http1,
+};
 use http::{Request, Response, StatusCode, header};
 use http_body_util::Full;
 use hyper::body::Incoming;
@@ -33,12 +35,24 @@ use tokio::{
     sync::{Semaphore, watch},
 };
 
+/// Bounded pre-auth request admission, buffered-body memory, and timeout limits for [`SqsGatewayApp`].
+#[derive(Clone, Copy, Debug)]
+pub struct SqsGatewayLimits {
+    pub max_active_requests: usize,
+    pub max_body_bytes: usize,
+    pub max_inflight_body_bytes: usize,
+    pub body_read_timeout: Duration,
+    pub request_timeout: Duration,
+}
+
 /// Shared stateless SQS HTTP gateway application.
 pub struct SqsGatewayApp {
     backend: Arc<dyn SqsPort>,
     verifier: Arc<SigV4Verifier>,
     active_limit: Arc<Semaphore>,
+    body_budget: Arc<BodyByteBudget>,
     max_body_bytes: usize,
+    body_read_timeout: Duration,
     request_timeout: Duration,
     req_seq: AtomicU64,
 }
@@ -47,18 +61,31 @@ impl SqsGatewayApp {
     pub fn new(
         backend: Arc<dyn SqsPort>,
         verifier: Arc<SigV4Verifier>,
-        max_active_requests: usize,
-        max_body_bytes: usize,
-        request_timeout: Duration,
+        limits: SqsGatewayLimits,
     ) -> Arc<Self> {
+        let inflight_limit = limits.max_inflight_body_bytes.max(limits.max_body_bytes);
         Arc::new(Self {
             backend,
             verifier,
-            active_limit: Arc::new(Semaphore::new(max_active_requests.max(1))),
-            max_body_bytes,
-            request_timeout,
+            active_limit: Arc::new(Semaphore::new(limits.max_active_requests.max(1))),
+            body_budget: Arc::new(BodyByteBudget::new(inflight_limit)),
+            max_body_bytes: limits.max_body_bytes,
+            body_read_timeout: limits.body_read_timeout,
+            request_timeout: limits.request_timeout,
             req_seq: AtomicU64::new(1),
         })
+    }
+
+    /// Number of currently available active-request permits.
+    #[cfg(test)]
+    pub(crate) fn available_active_permits(&self) -> usize {
+        self.active_limit.available_permits()
+    }
+
+    /// Current aggregate buffered request body bytes reserved across in-flight requests.
+    #[cfg(test)]
+    pub(crate) fn inflight_body_bytes(&self) -> usize {
+        self.body_budget.in_use()
     }
 
     pub async fn handle_http(self: Arc<Self>, req: Request<Incoming>) -> Response<Full<Bytes>> {
@@ -75,9 +102,18 @@ impl SqsGatewayApp {
             );
         };
 
-        let body_bytes = match collect_limited_body(body, self.max_body_bytes).await {
+        let declared_len = parse_content_length(&parts.headers);
+        let body_bytes = match collect_budgeted_body(
+            body,
+            declared_len,
+            self.max_body_bytes,
+            &self.body_budget,
+            self.body_read_timeout,
+        )
+        .await
+        {
             Ok(b) => b,
-            Err(err) => return to_http_error(&err, fmt, &req_id),
+            Err(err) => return body_collect_error_response(err, fmt, &req_id),
         };
 
         let path = parts.uri.path();
@@ -148,6 +184,10 @@ impl SqsGatewayApp {
             Ok(id) => id,
             Err(e) => return to_http_error(&e, fmt, &req_id),
         };
+
+        // Release raw request body buffer and its aggregate byte-budget lease before executing
+        // potentially long-polling SQS operations (e.g. ReceiveMessage WaitTimeSeconds).
+        drop(body_bytes);
 
         let final_req = bind_caller_namespace(parsed, &identity.namespace);
         let wait_timeout = self.request_timeout.max(Duration::from_secs(25));
@@ -367,17 +407,6 @@ async fn execute_sqs(backend: &dyn SqsPort, req: SqsRpcRequest) -> SqsResult<Sqs
             SqsRpcResponse::GetQueueAuthzInfo(backend.get_queue_authz_info(&queue_url).await?)
         }
     })
-}
-
-async fn collect_limited_body(body: Incoming, max_bytes: usize) -> SqsResult<Bytes> {
-    gateway_kit::http::collect_limited_body(body, max_bytes)
-        .await
-        .map_err(|_| {
-            SqsError::new(
-                SqsErrorCode::OverLimit,
-                "Request body exceeds maximum gateway limit",
-            )
-        })
 }
 
 /// Serve HTTP/1.1 connections until `stopping` fires, bounding shutdown drain by `drain_timeout`.

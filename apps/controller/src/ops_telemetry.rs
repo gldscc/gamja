@@ -29,7 +29,7 @@ pub(crate) fn build_cluster_telemetry_from_planes(
     window: RollupWindow,
 ) -> Result<ClusterTelemetrySummary> {
     let store = durable.store();
-    let agents = ephemeral.merge_agents(&store.list_agents_arc());
+    let agents = ephemeral.merge_agents(&store.agents_snapshot());
     let now_ms = now_ms();
 
     let mut acc = TelemetryAccumulator::with_capacity(agents.len());

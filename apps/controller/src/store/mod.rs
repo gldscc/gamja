@@ -23,7 +23,9 @@ pub use commands::{
     RestoreWormSnapshotCmd, RotateScimTokenCmd, StoredExternalAuthConfig,
 };
 pub(crate) use replica_term_policy::{PrimaryClaimOutcome, ReplicaTermPolicy};
-pub use snapshot::{PartitionDirectory, TableCatalog, default_cluster_feature_gate};
+pub use snapshot::{
+    AgentsSnapshot, PartitionDirectory, TableCatalog, default_cluster_feature_gate,
+};
 pub(crate) use typed::{TypedKvCodec, TypedStoreTable};
 
 use crate::{
@@ -285,11 +287,8 @@ impl ControllerStore {
         let capped = cap.clamp(1, MAX_DELTA_RING);
         let mut next = (*self.snapshot.load_full()).clone();
         next.topology.delta_ring.max_entries = capped;
-        if next.topology.delta_ring.entries.len() > capped {
-            let ring = Arc::make_mut(&mut next.topology.delta_ring.entries);
-            while ring.len() > capped {
-                ring.pop_front();
-            }
+        while next.topology.delta_ring.entries.len() > capped {
+            next.topology.delta_ring.entries.pop_first();
         }
         let _ = &mut guard;
         self.snapshot.store(Arc::new(next));

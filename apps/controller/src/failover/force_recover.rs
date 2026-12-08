@@ -207,7 +207,7 @@ fn load_force_recover_target(
     }
     let agents: BTreeMap<ReplicaId, Arc<AgentRecord>> = consensus
         .store()
-        .list_agents_arc()
+        .agents_snapshot()
         .iter()
         .map(|rec| (rec.replica_id, Arc::clone(rec)))
         .collect();

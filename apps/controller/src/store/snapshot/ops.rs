@@ -1,26 +1,23 @@
-use super::delta_helpers::apply_arc_map_delta;
+use super::{PersistentMap, delta_helpers::apply_arc_map_delta};
 use crate::store::MAX_OUTBOX_EVENTS;
 use contracts::{
     events::{HookDlqEntry, HookUpsertRequest, OutboxEventRecord},
     ops::{IlmPolicy, SnapshotSchedule, TenantQuota},
 };
-use std::{
-    collections::{BTreeMap, VecDeque},
-    sync::Arc,
-};
+use std::sync::Arc;
 use transport::control::{RebalanceThrottleRecord, ScrubIopsLimitRecord};
 
 /// Operational policies, event outbox/hooks, and runtime limits.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(in crate::store) struct OpsSnapshot {
-    pub(in crate::store) outbox: Arc<VecDeque<Arc<OutboxEventRecord>>>,
-    pub(in crate::store) hooks: Arc<BTreeMap<Arc<str>, Arc<HookUpsertRequest>>>,
-    pub(in crate::store) hook_dlq: Arc<BTreeMap<Arc<str>, Arc<HookDlqEntry>>>,
-    pub(in crate::store) quotas: Arc<BTreeMap<Arc<str>, Arc<TenantQuota>>>,
-    pub(in crate::store) ilm_policies: Arc<BTreeMap<Arc<str>, Arc<IlmPolicy>>>,
-    pub(in crate::store) snapshot_schedules: Arc<BTreeMap<Arc<str>, Arc<SnapshotSchedule>>>,
-    pub(in crate::store) scrub_iops_limits: Arc<BTreeMap<Arc<str>, Arc<ScrubIopsLimitRecord>>>,
-    pub(in crate::store) rebalance_throttles: Arc<BTreeMap<Arc<str>, Arc<RebalanceThrottleRecord>>>,
+    pub(in crate::store) outbox: PersistentMap<u64, Arc<OutboxEventRecord>>,
+    pub(in crate::store) hooks: PersistentMap<Arc<str>, Arc<HookUpsertRequest>>,
+    pub(in crate::store) hook_dlq: PersistentMap<Arc<str>, Arc<HookDlqEntry>>,
+    pub(in crate::store) quotas: PersistentMap<Arc<str>, Arc<TenantQuota>>,
+    pub(in crate::store) ilm_policies: PersistentMap<Arc<str>, Arc<IlmPolicy>>,
+    pub(in crate::store) snapshot_schedules: PersistentMap<Arc<str>, Arc<SnapshotSchedule>>,
+    pub(in crate::store) scrub_iops_limits: PersistentMap<Arc<str>, Arc<ScrubIopsLimitRecord>>,
+    pub(in crate::store) rebalance_throttles: PersistentMap<Arc<str>, Arc<RebalanceThrottleRecord>>,
 }
 
 /// Incremental operational state mutations from a transaction.
@@ -57,13 +54,11 @@ impl OpsSnapshotDelta {
 
 impl OpsSnapshot {
     pub(in crate::store) fn apply_delta(&mut self, delta: OpsSnapshotDelta) {
-        if !delta.outbox_events.is_empty() {
-            let outbox = Arc::make_mut(&mut self.outbox);
-            for evt in delta.outbox_events {
-                outbox.push_back(Arc::new(evt));
-                while outbox.len() > MAX_OUTBOX_EVENTS {
-                    outbox.pop_front();
-                }
+        for evt in delta.outbox_events {
+            let seq = evt.seq;
+            self.outbox.insert(seq, Arc::new(evt));
+            while self.outbox.len() > MAX_OUTBOX_EVENTS {
+                self.outbox.pop_first();
             }
         }
         apply_arc_map_delta(

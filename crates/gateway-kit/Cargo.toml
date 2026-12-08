@@ -36,6 +36,7 @@ parking_lot.workspace = true
 contracts = { path = "../contracts", features = ["test-support"] }
 pki = { path = "../pki" }
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

@@ -1,9 +1,10 @@
 //! Strongly typed KV table and codec abstractions for `gamja-controller` state.
 
+use super::snapshot::PersistentMap;
 use kv::{AccessGuard, ReadOnlyTable, ReadTransaction, Table, TableDefinition, WriteTransaction};
 use model::{Error, Result};
 use serde::{Serialize, de::DeserializeOwned};
-use std::{collections::BTreeMap, marker::PhantomData, sync::Arc};
+use std::{marker::PhantomData, sync::Arc};
 
 /// Strongly typed JSON codec for KV store records with fail-closed `Error::Corruption` decoding.
 pub(crate) struct TypedKvCodec<T> {
@@ -104,10 +105,10 @@ impl<T> TypedKvCodec<T> {
         Ok(out)
     }
 
-    /// Decode a row from `OPS_STATE` and insert it into an `Arc<str>`-keyed map.
+    /// Decode a row from `OPS_STATE` and insert it into an `Arc<str>`-keyed persistent map.
     pub(crate) fn insert_arc_entry(
         &self,
-        map: &mut BTreeMap<Arc<str>, Arc<T>>,
+        map: &mut PersistentMap<Arc<str>, Arc<T>>,
         raw: &[u8],
         key_fn: impl FnOnce(&T) -> String,
     ) -> Result<()>
@@ -225,17 +226,17 @@ impl<T> TypedStoreTable<T> {
         self.codec.scan(table)
     }
 
-    /// Scan all records from a read transaction into a `BTreeMap<K, Arc<T>>`.
-    pub(crate) fn load_btree_map<K: Ord>(
+    /// Scan all records from a read transaction into a `PersistentMap<K, Arc<T>>`.
+    pub(crate) fn load_persistent_map<K: Ord + Clone>(
         &self,
         tx: &ReadTransaction,
         key_fn: impl Fn(&T) -> K,
-    ) -> Result<BTreeMap<K, Arc<T>>>
+    ) -> Result<PersistentMap<K, Arc<T>>>
     where
         T: DeserializeOwned,
     {
         let table = tx.open_table(self.def())?;
-        let mut out = BTreeMap::new();
+        let mut out = PersistentMap::new();
         for row in table.iter()? {
             let (_, val) = row?;
             let rec = self.codec.decode(val.value())?;
@@ -245,16 +246,16 @@ impl<T> TypedStoreTable<T> {
         Ok(out)
     }
 
-    /// Scan all records from a read transaction into a `BTreeMap<Arc<str>, Arc<T>>`.
+    /// Scan all records from a read transaction into a `PersistentMap<Arc<str>, Arc<T>>`.
     pub(crate) fn load_arc_map(
         &self,
         tx: &ReadTransaction,
         key_fn: impl Fn(&T) -> &str,
-    ) -> Result<BTreeMap<Arc<str>, Arc<T>>>
+    ) -> Result<PersistentMap<Arc<str>, Arc<T>>>
     where
         T: DeserializeOwned,
     {
-        self.load_btree_map(tx, |rec| Arc::from(key_fn(rec)))
+        self.load_persistent_map(tx, |rec| Arc::from(key_fn(rec)))
     }
 }
 
@@ -326,7 +327,7 @@ mod tests {
         assert_eq!(SAMPLE_TABLE.get_read(&rtx, b"missing").unwrap(), None);
         let loaded = SAMPLE_TABLE.load_arc_map(&rtx, |r| r.id.as_str()).unwrap();
         assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded["row-1"].generation, 11);
+        assert_eq!(loaded.get("row-1").unwrap().generation, 11);
         drop(rtx);
 
         let wtx = db.begin_write().unwrap();

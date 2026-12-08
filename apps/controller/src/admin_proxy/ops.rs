@@ -199,7 +199,7 @@ pub(super) fn handle_drain_rack(
     rack_id: String,
     reason: String,
 ) -> std::result::Result<AdminOpReply, ProposeError> {
-    let agents = consensus.store().list_agents_arc();
+    let agents = consensus.store().agents_snapshot();
     let matching: Vec<_> = agents.iter().filter(|a| a.rack == rack_id).collect();
     if matching.is_empty() {
         return Err(ProposeError::Other(Error::NotFound));

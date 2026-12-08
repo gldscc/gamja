@@ -193,7 +193,7 @@ pub fn isolate_gray_failure_candidates(
     reason: &str,
 ) -> Result<GrayFailureDecision> {
     let store = consensus.store();
-    let agents = consensus.ephemeral().merge_agents(&store.list_agents_arc());
+    let agents = consensus.ephemeral().merge_agents(&store.agents_snapshot());
     let groups = store.list_replica_groups_arc()?;
     let decision = evaluate_gray_failure_brake(consensus, &agents, &groups, candidates, reason);
 
@@ -325,7 +325,7 @@ fn load_drain_snapshot(
     target_node_id: &str,
 ) -> std::result::Result<DrainSnapshot, ControllerHttpResponse> {
     let store = consensus.store();
-    let agents = consensus.ephemeral().merge_agents(&store.list_agents_arc());
+    let agents = consensus.ephemeral().merge_agents(&store.agents_snapshot());
     let Some(target_agent) = agents.iter().find(|a| a.node_id == target_node_id).cloned() else {
         return Err(error_response(Error::NotFound));
     };
@@ -522,7 +522,7 @@ pub(crate) fn handle_erasure_status(consensus: &ConsensusEngine) -> ControllerHt
         return propose_error_response(err);
     }
     let store = consensus.store();
-    let agents = consensus.ephemeral().merge_agents(&store.list_agents_arc());
+    let agents = consensus.ephemeral().merge_agents(&store.agents_snapshot());
     let groups = match store.list_replica_groups_arc() {
         Ok(g) => g,
         Err(err) => return error_response(err),

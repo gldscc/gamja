@@ -1,15 +1,15 @@
-use super::delta_helpers::apply_arc_map_delta;
+use super::{PersistentMap, delta_helpers::apply_arc_map_delta};
 use crate::store::commands::StoredExternalAuthConfig;
 use contracts::security_shield::{QuarantinedPrincipal, ShieldPolicy, WormLockRecord};
-use std::{collections::BTreeMap, sync::Arc};
+use std::sync::Arc;
 
 /// External auth (OIDC/SAML/SCIM), Ransomware Shield policy, WORM locks, and quarantined principals.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(in crate::store) struct SecuritySnapshot {
     pub(in crate::store) external_auth: Arc<StoredExternalAuthConfig>,
     pub(in crate::store) shield_policy: Arc<ShieldPolicy>,
-    pub(in crate::store) worm_locks: Arc<BTreeMap<Arc<str>, Arc<WormLockRecord>>>,
-    pub(in crate::store) quarantined_principals: Arc<BTreeMap<Arc<str>, Arc<QuarantinedPrincipal>>>,
+    pub(in crate::store) worm_locks: PersistentMap<Arc<str>, Arc<WormLockRecord>>,
+    pub(in crate::store) quarantined_principals: PersistentMap<Arc<str>, Arc<QuarantinedPrincipal>>,
     pub(in crate::store) shield_suspected_alerts_total: u64,
 }
 
