@@ -6,13 +6,13 @@ use crate::{
     authz_bridge::IamBridge,
     crypto::KeyHierarchy,
     idp::{
-        crypto_auth::verify_password,
         device,
         directory::DirectoryService,
         domain::is_email_allowed,
         jwks::{
-            self, ClaimsInput, DEFAULT_TOKEN_TTL_SECS, OidcClaims, TOKEN_USE_ACCESS,
-            VAULT_BEARER_AUDIENCE, build_claims_struct,
+            self, ClaimsInput, DEFAULT_TOKEN_TTL_SECS, OidcClaims, TOKEN_PURPOSE_EXCHANGED,
+            TOKEN_PURPOSE_INTERACTIVE, TOKEN_USE_ACCESS, VAULT_BEARER_AUDIENCE,
+            build_claims_struct,
         },
         simulate,
         types::{DeviceAuthReply, SimulateTokenReq, SimulateTokenResp, TokenResponse, UserStatus},
@@ -43,6 +43,8 @@ struct StoredAuthCode {
     code_challenge: String,
     nonce: Option<String>,
     session_tags: BTreeMap<String, String>,
+    #[serde(default)]
+    auth_time: Option<u64>,
     expires_at_sec: u64,
     used: bool,
 }
@@ -55,6 +57,8 @@ struct StoredRefreshToken {
     user_id: String,
     scope: String,
     session_tags: BTreeMap<String, String>,
+    #[serde(default)]
+    auth_time: Option<u64>,
     used: bool,
     expires_at_sec: u64,
 }
@@ -87,6 +91,8 @@ struct MintUserReq<'a> {
     nonce: Option<String>,
     session_tags: &'a BTreeMap<String, String>,
     existing_family: Option<String>,
+    auth_time: Option<u64>,
+    token_purpose: &'a str,
 }
 
 #[derive(Clone)]
@@ -180,6 +186,7 @@ impl OidcIdp {
             code_challenge: req.code_challenge.clone(),
             nonce: req.nonce.clone(),
             session_tags: req.session_tags.clone(),
+            auth_time: Some(now_secs()),
             expires_at_sec: exp,
             used: false,
         };
@@ -227,9 +234,9 @@ impl OidcIdp {
         code_verifier: &str,
     ) -> Result<TokenResponse> {
         let pk = format!("{PK_AUTHCODE_PREFIX}{code}");
-        let mut rec: StoredAuthCode = self
+        let (mut rec, raw_prev): (StoredAuthCode, String) = self
             .store
-            .get_json(self.store.ids.idp_tokens, &pk, SK_META)?
+            .get_json_with_raw(self.store.ids.idp_tokens, &pk, SK_META)?
             .ok_or(Error::Unauthorized)?;
         if rec.used
             || rec.expires_at_sec <= now_secs()
@@ -245,7 +252,7 @@ impl OidcIdp {
         }
         rec.used = true;
         let exp = Some(rec.expires_at_sec);
-        let cond = unused_condition();
+        let cond = unused_condition(&raw_prev);
         self.store
             .put_json_if(
                 self.store.ids.idp_tokens,
@@ -270,6 +277,8 @@ impl OidcIdp {
             nonce: rec.nonce,
             session_tags: &rec.session_tags,
             existing_family: None,
+            auth_time: rec.auth_time.or_else(|| Some(now_secs())),
+            token_purpose: TOKEN_PURPOSE_INTERACTIVE,
         })
     }
 
@@ -288,78 +297,17 @@ impl OidcIdp {
             nonce: None,
             session_tags: &BTreeMap::new(),
             existing_family: None,
-        })
-    }
-
-    pub fn client_credentials(
-        &self,
-        tenant: &str,
-        client_id: &str,
-        client_secret: &str,
-        scope: &str,
-    ) -> Result<TokenResponse> {
-        let client = self
-            .dir
-            .get_client(tenant, client_id)?
-            .filter(|c| c.enabled && c.confidential)
-            .ok_or(Error::Unauthorized)?;
-        let hash = client
-            .client_secret_hash
-            .as_deref()
-            .ok_or(Error::Unauthorized)?;
-        if !verify_password(hash, client_secret) {
-            return Err(Error::Unauthorized);
-        }
-        self.mint_client_credentials_token(tenant, client_id, &client, scope)
-    }
-
-    pub(crate) fn mint_client_credentials_token(
-        &self,
-        tenant: &str,
-        client_id: &str,
-        client: &crate::idp::types::OAuthClientRecord,
-        scope: &str,
-    ) -> Result<TokenResponse> {
-        let claims = build_claims_struct(&ClaimsInput {
-            issuer: &self.issuer,
-            tenant,
-            sub: &format!("spiffe://gamja.local/client/{client_id}"),
-            aud: client_id,
-            token_use: TOKEN_USE_ACCESS,
-            vault_role: None,
-            email: None,
-            email_verified: None,
-            groups: Vec::new(),
-            scope: Some(scope.to_owned()),
-            nonce: None,
-            tags: &client.principal_tags,
-            transitive_tag_keys: &client.transitive_tag_keys,
-        })?;
-        let jwt = jwks::sign_jwt(&self.store, &self.keys, &claims)?;
-        self.audit.record(AuditInput {
-            tenant,
-            actor: client_id,
-            action: "oidc:ClientCredentials",
-            target: client_id,
-            outcome: "ok",
-        })?;
-        Ok(TokenResponse {
-            access_token: jwt,
-            token_type: "Bearer".to_owned(),
-            expires_in: DEFAULT_TOKEN_TTL_SECS,
-            id_token: None,
-            refresh_token: None,
-            scope: Some(scope.to_owned()),
-            issued_token_type: None,
+            auth_time: Some(now_secs()),
+            token_purpose: TOKEN_PURPOSE_INTERACTIVE,
         })
     }
 
     /// Refresh token rotation with instant family kill on replay (`gsi_family_id`).
     pub fn refresh_token(&self, refresh_token: &str, client_id: &str) -> Result<TokenResponse> {
         let pk = format!("{PK_REFRESH_PREFIX}{refresh_token}");
-        let mut rec: StoredRefreshToken = self
+        let (mut rec, raw_prev): (StoredRefreshToken, String) = self
             .store
-            .get_json(self.store.ids.idp_tokens, &pk, SK_META)?
+            .get_json_with_raw(self.store.ids.idp_tokens, &pk, SK_META)?
             .ok_or(Error::Unauthorized)?;
         if rec.client_id != client_id || rec.expires_at_sec <= now_secs() {
             return Err(Error::Unauthorized);
@@ -386,7 +334,7 @@ impl OidcIdp {
         rec.used = true;
         let exp = Some(rec.expires_at_sec);
         let fid = rec.family_id.clone();
-        let cond = unused_condition();
+        let cond = unused_condition(&raw_prev);
         if let Err(err) = self.store.put_json_if(
             self.store.ids.idp_tokens,
             &pk,
@@ -420,6 +368,8 @@ impl OidcIdp {
             nonce: None,
             session_tags: &rec.session_tags,
             existing_family: Some(rec.family_id),
+            auth_time: rec.auth_time,
+            token_purpose: TOKEN_PURPOSE_INTERACTIVE,
         })
     }
 
@@ -482,6 +432,8 @@ impl OidcIdp {
             nonce: None,
             session_tags: &BTreeMap::new(),
             existing_family: None,
+            auth_time: claims.auth_time,
+            token_purpose: TOKEN_PURPOSE_EXCHANGED,
         })?;
         resp.issued_token_type = Some("urn:ietf:params:oauth:token-type:access_token".to_owned());
         Ok(resp)
@@ -518,15 +470,15 @@ impl OidcIdp {
         for (k, v) in &user.principal_tags {
             tags.insert(k.clone(), v.clone());
         }
-        for (k, v) in req.session_tags {
-            tags.insert(k.clone(), v.clone());
-        }
         let claims = build_claims_struct(&ClaimsInput {
             issuer: &self.issuer,
             tenant: req.tenant,
             sub: &user.user_id,
             aud: req.client_id,
             token_use: TOKEN_USE_ACCESS,
+            token_purpose: req.token_purpose,
+            auth_time: req.auth_time,
+            source_aud: None,
             vault_role: None,
             email: Some(user.email.clone()),
             email_verified: Some(user.email_verified),
@@ -534,6 +486,7 @@ impl OidcIdp {
             scope: Some(req.scope.to_owned()),
             nonce: req.nonce.clone(),
             tags: &tags,
+            session_tags: req.session_tags,
             transitive_tag_keys: &user.transitive_tag_keys,
         })?;
         let access_token = jwks::sign_jwt(&self.store, &self.keys, &claims)?;
@@ -553,6 +506,7 @@ impl OidcIdp {
             user_id: req.user_id.to_owned(),
             scope: req.scope.to_owned(),
             session_tags: req.session_tags.clone(),
+            auth_time: req.auth_time,
             used: false,
             expires_at_sec: exp,
         };
@@ -584,11 +538,16 @@ impl OidcIdp {
     }
 }
 
-fn unused_condition() -> ConditionExpr {
-    let mut expr_attr_values = BTreeMap::new();
-    expr_attr_values.insert(":false".to_owned(), AttributeValue::Bool(false));
+fn unused_condition(prev_payload: &str) -> ConditionExpr {
+    let expr_attr_values = BTreeMap::from([
+        (":false".to_owned(), AttributeValue::Bool(false)),
+        (
+            ":prev".to_owned(),
+            AttributeValue::S(prev_payload.to_owned()),
+        ),
+    ]);
     ConditionExpr {
-        expression: "attribute_exists(pk) AND used = :false".to_owned(),
+        expression: "attribute_exists(pk) AND (used = :false OR (attribute_not_exists(used) AND payload = :prev))".to_owned(),
         expr_attr_names: BTreeMap::new(),
         expr_attr_values,
     }

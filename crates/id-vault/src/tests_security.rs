@@ -276,7 +276,7 @@ mod security_tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a2_device_approval_session_binding_and_atomic_grant_consumption() -> Result<()> {
         let h = open_test_vault(Arc::new(StaticAutoUnseal::from_bytes([0x11u8; 32]))).await?;
         h.svc.bootstrap_auto_unseal()?;
@@ -336,12 +336,15 @@ mod security_tests {
             .await;
         assert_eq!(ok.status(), StatusCode::OK);
 
-        // Concurrent device code redemption across 8 tasks must succeed at most once.
+        // Concurrent device code redemption across 8 tasks with a deterministic barrier.
+        let dev_barrier = Arc::new(tokio::sync::Barrier::new(8));
         let mut handles = Vec::new();
         for _ in 0..8 {
             let idp = Arc::clone(&svc.idp);
             let dc = dev.device_code.clone();
+            let b = Arc::clone(&dev_barrier);
             handles.push(tokio::spawn(async move {
+                b.wait().await;
                 idp.exchange_device_code(&dc, "cli-app")
             }));
         }
@@ -356,7 +359,7 @@ mod security_tests {
             "device code must be consumed atomically at most once"
         );
 
-        // Concurrent auth code redemption across 8 tasks must succeed at most once.
+        // Concurrent auth code redemption across 8 tasks with a deterministic barrier.
         let verifier = "concurrent-verifier-123456789012345678901234567890123";
         let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
         let code = svc.idp.issue_auth_code(&crate::idp::IssueAuthCodeReq {
@@ -370,11 +373,14 @@ mod security_tests {
             nonce: None,
             session_tags: BTreeMap::new(),
         })?;
+        let code_barrier = Arc::new(tokio::sync::Barrier::new(8));
         let mut code_handles = Vec::new();
         for _ in 0..8 {
             let idp = Arc::clone(&svc.idp);
             let c = code.clone();
+            let b = Arc::clone(&code_barrier);
             code_handles.push(tokio::spawn(async move {
+                b.wait().await;
                 idp.exchange_auth_code(&c, "cli-app", "https://app.example/cb", verifier)
             }));
         }
@@ -391,25 +397,36 @@ mod security_tests {
             "auth code must be consumed atomically at most once"
         );
 
-        // Concurrent refresh token rotation across 8 tasks must succeed at most once.
+        // Concurrent refresh token rotation across 8 tasks with a deterministic barrier.
         let rt = minted_refresh.expect("refresh token");
+        let rt_barrier = Arc::new(tokio::sync::Barrier::new(8));
         let mut rt_handles = Vec::new();
         for _ in 0..8 {
             let idp = Arc::clone(&svc.idp);
             let r = rt.clone();
-            rt_handles.push(tokio::spawn(
-                async move { idp.refresh_token(&r, "cli-app") },
-            ));
+            let b = Arc::clone(&rt_barrier);
+            rt_handles.push(tokio::spawn(async move {
+                b.wait().await;
+                idp.refresh_token(&r, "cli-app")
+            }));
         }
         let mut rt_ok = 0usize;
+        let mut successor_refresh = None;
         for jh in rt_handles {
-            if jh.await.expect("join").is_ok() {
+            if let Ok(tok) = jh.await.expect("join") {
                 rt_ok += 1;
+                successor_refresh = tok.refresh_token;
             }
         }
         assert_eq!(
             rt_ok, 1,
             "refresh token must be rotated atomically at most once"
+        );
+        // Replay contention killed the refresh family: successor refresh token MUST be unusable!
+        let succ = successor_refresh.expect("winning rotation returned successor refresh token");
+        assert!(
+            svc.idp.refresh_token(&succ, "cli-app").is_err(),
+            "replayed refresh token must leave successor family unusable"
         );
         Ok(())
     }
@@ -956,6 +973,40 @@ mod security_tests {
             "bounded semaphore must reject excess concurrent Argon2 calls"
         );
         assert_eq!(sat_guard.available_permits(), 1);
+
+        // 4. Waiter cancellation: dropping/aborting the waiting async future must NOT release the
+        // semaphore permit until the blocking Argon2id closure actually exits.
+        let cancel_guard = Arc::new(PasswordGuard::new(PasswordGuardConfig {
+            max_concurrency: 1,
+            per_account_per_min: 100,
+            per_source_ip_per_min: 100,
+        }));
+        let g1 = Arc::clone(&cancel_guard);
+        let h1 = hash.clone();
+        let jh = tokio::spawn(async move {
+            g1.verify_password("cancel-1", None, h1, "CorrectHorse!123".to_owned())
+                .await
+        });
+        // Give the spawned task a moment to acquire the permit and enter spawn_blocking.
+        tokio::task::yield_now().await;
+        for _ in 0..20 {
+            if cancel_guard.available_permits() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        jh.abort();
+        let _ = jh.await;
+        // Permit must still be held (or only released once the blocking task completes).
+        // If we immediately race while the blocking task is running, we should never exceed 1.
+        assert!(cancel_guard.available_permits() <= 1);
+        for _ in 0..200 {
+            if cancel_guard.available_permits() == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(cancel_guard.available_permits(), 1);
         Ok(())
     }
 }

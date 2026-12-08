@@ -226,6 +226,24 @@ impl VaultStore {
         decode_payload(&item).map(Some)
     }
 
+    pub fn get_json_with_raw<T: DeserializeOwned>(
+        &self,
+        table_id: TableId,
+        pk: &str,
+        sk: &str,
+    ) -> Result<Option<(T, String)>> {
+        let Some(item) = self.get_item(table_id, pk, sk)? else {
+            return Ok(None);
+        };
+        let raw = match item.get("payload") {
+            Some(AttributeValue::S(s)) => s.clone(),
+            _ => return Err(Error::corruption("missing JSON payload attribute")),
+        };
+        let decoded = serde_json::from_str(&raw)
+            .map_err(|e| Error::corruption(format!("corrupt JSON payload: {e}")))?;
+        Ok(Some((decoded, raw)))
+    }
+
     pub fn delete_item(&self, table_id: TableId, pk: &str, sk: &str) -> Result<()> {
         self.table.delete_item(&DeleteItemReq {
             table_id,

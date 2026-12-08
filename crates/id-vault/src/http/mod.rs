@@ -326,6 +326,16 @@ fn parse_share_input(v: &Value) -> Result<crate::crypto::ShamirShare> {
         .map_err(|_| Error::InvalidArgument("expected '<idx>:<b64>' key".into()))
 }
 
+pub(crate) fn verified_client_ip(
+    svc: &IdVaultService,
+    headers: &HeaderMap,
+    remote_ip: Option<IpAddr>,
+) -> Option<IpAddr> {
+    svc.iam
+        .resolve_transport(remote_ip, headers, false)
+        .source_ip
+}
+
 pub(crate) fn bearer_or_vault_token(headers: &HeaderMap) -> Option<&str> {
     if let Some(v) = headers.get("x-vault-token").and_then(|h| h.to_str().ok()) {
         return Some(v.trim());

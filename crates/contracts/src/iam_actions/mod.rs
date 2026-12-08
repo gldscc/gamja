@@ -5,8 +5,8 @@
 
 mod defs;
 pub use defs::{
-    dynamodb, gamja, gamjavector, kms, lambda, peer, pki, rds_data, rds_db, s3, secretsmanager,
-    sqs, ssh, sts, vector,
+    dynamodb, gamja, gamjavector, iam, kms, lambda, peer, pki, rds_data, rds_db, s3,
+    secretsmanager, sqs, ssh, sts, vector,
 };
 
 /// Typed metadata describing one canonical IAM action in [`ACTION_CATALOG`].
@@ -337,7 +337,12 @@ pub const ACTION_CATALOG: &[ActionSpec] = &[
     spec("iam:CreateAccessKey", "static-key", false, &[]),
     spec("iam:ListAccessKeys", "account", true, &[]),
     spec("iam:DeleteAccessKey", "static-key", false, &[]),
-    spec("iam:SimulatePrincipalPolicy", "role", true, &[]),
+    spec(iam::CREATE_USER, "idp", false, &[]),
+    spec(iam::CREATE_GROUP, "idp", false, &[]),
+    spec(iam::ADD_USER_TO_GROUP, "idp", false, &[]),
+    spec(iam::CREATE_OAUTH_CLIENT, "idp", false, &[]),
+    spec(iam::MANAGE_EMAIL_SETTINGS, "idp", false, &[]),
+    spec(iam::SIMULATE_PRINCIPAL_POLICY, "role", true, &[]),
     spec("iam:GetAccountSummary", "account", true, &[]),
     // registry
     spec("registry:Discover", "registry", true, &[]),

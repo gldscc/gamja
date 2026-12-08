@@ -293,7 +293,8 @@ async fn authenticate_sigv4_or_bearer(
     }
     let role_arn =
         crate::idp::vault_token::evaluate_vault_role_trust(&svc.iam, &claims, role_name)?;
-    let (tags, trans) = crate::idp::vault_token::extract_aws_tags(&claims);
+    let (tags, trans) = crate::idp::vault_token::extract_effective_tags(&claims);
+    let source_aud = claims.source_aud.clone().ok_or(Error::Unauthorized)?;
     let session_name = format!("vault-jwt-{}", claims.sub);
     let principal = mint_principal(AuthenticatedPrincipalSpec {
         kind: PrincipalKind::RoleSession,
@@ -308,7 +309,7 @@ async fn authenticate_sigv4_or_bearer(
         source_identity: None,
         issuer: Some(claims.iss),
         sub: Some(claims.sub),
-        aud: vec![claims.aud],
+        aud: vec![source_aud],
         tags,
         transitive_tag_keys: trans,
         claims: BTreeMap::new(),

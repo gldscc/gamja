@@ -214,6 +214,14 @@ pub(crate) struct TestVaultHandle {
 }
 
 pub(crate) async fn open_test_vault(unseal: Arc<dyn UnsealProvider>) -> Result<TestVaultHandle> {
+    open_test_vault_with_proxy(unseal, Vec::new(), None).await
+}
+
+pub(crate) async fn open_test_vault_with_proxy(
+    unseal: Arc<dyn UnsealProvider>,
+    trusted_proxy_ips: Vec<std::net::IpAddr>,
+    password_guard_cfg: Option<crate::idp::password_guard::PasswordGuardConfig>,
+) -> Result<TestVaultHandle> {
     let dir = tempfile::tempdir()?;
     let img = dir.path().join("vol.img");
     let group = Group::create_image(&img, 64 * 1024 * 1024)?;
@@ -232,10 +240,11 @@ pub(crate) async fn open_test_vault(unseal: Arc<dyn UnsealProvider>) -> Result<T
     );
     let mut auth_cfg = AuthConfig::new("https://id.gamja.test")?;
     auth_cfg.authz.security_max_staleness_secs = 3600;
+    auth_cfg.network.trusted_proxy_ips = trusted_proxy_ips;
     let authority = Authority::new(platform_tables.clone(), auth_cfg).await?;
     let vstore = VaultStore::new(table_port, ids);
     let mail = Arc::new(InMemoryMailSender::default());
-    let svc = IdVaultService::new(
+    let mut svc = IdVaultService::new(
         vstore,
         authority,
         unseal,
@@ -247,6 +256,11 @@ pub(crate) async fn open_test_vault(unseal: Arc<dyn UnsealProvider>) -> Result<T
         },
         Some(mail.clone()),
     );
+    if let Some(pw_cfg) = password_guard_cfg {
+        let mut cloned = (*svc).clone();
+        cloned.password_guard = Arc::new(crate::idp::password_guard::PasswordGuard::new(pw_cfg));
+        svc = Arc::new(cloned);
+    }
     Ok(TestVaultHandle {
         _dir: dir,
         engine,

@@ -563,7 +563,7 @@ async fn reverse_order_cold_boot_blackout_converges_and_serves_full_stack() -> R
         &client,
         Method::GET,
         &format!("{id_base}/v1/sys/audit/verify"),
-        &[],
+        &adm_hdr,
         vec![],
     )
     .await?;

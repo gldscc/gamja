@@ -125,7 +125,7 @@ impl EmailVerifier {
         keys: &crate::crypto::KeyHierarchy,
         req: &SendVerificationReq,
     ) -> Result<SendVerificationResp> {
-        let mut user = self
+        let user = self
             .dir
             .get_user(&req.tenant, &req.user_id)?
             .ok_or(Error::NotFound)?;
@@ -144,9 +144,13 @@ impl EmailVerifier {
         }
 
         if req.email.is_some() && target_email != user.email {
-            user.pending_email = Some(target_email.clone());
-            user.updated_at_ms = now_ms();
-            self.dir.put_user(&user)?;
+            let pending = target_email.clone();
+            self.dir.update_user_cas(&req.tenant, &req.user_id, |u| {
+                if pending != u.email {
+                    u.pending_email = Some(pending.clone());
+                }
+                Ok(())
+            })?;
         }
 
         let mut rand_bytes = [0u8; 32];
@@ -190,11 +194,11 @@ impl EmailVerifier {
             .map(|s| s.from_address.clone())
             .unwrap_or_else(|| "noreply@gamja.local".to_owned());
         let link = format!(
-            "{}/v1/idp/email/verify?tenant={}&user_id={}&magic_token={}",
+            "{}/verify-email?tenant={}&user_id={}&magic_token={}",
             self.issuer.trim_end_matches('/'),
-            req.tenant,
-            req.user_id,
-            magic_token
+            model::encoding::uri_encode(req.tenant.as_bytes()),
+            model::encoding::uri_encode(req.user_id.as_bytes()),
+            model::encoding::uri_encode(magic_token.as_bytes()),
         );
         let msg = MailMessage {
             from,
@@ -232,9 +236,9 @@ impl EmailVerifier {
 
     pub fn verify_code(&self, req: &VerifyEmailReq) -> Result<VerifyEmailResp> {
         let pk = format!("{PK_EMAIL_VER_PREFIX}{}#{}", req.tenant, req.user_id);
-        let mut rec: StoredEmailVerification = self
+        let (mut rec, raw_prev): (StoredEmailVerification, String) = self
             .store
-            .get_json(self.store.ids.idp_tokens, &pk, SK_META)?
+            .get_json_with_raw(self.store.ids.idp_tokens, &pk, SK_META)?
             .ok_or(Error::Unauthorized)?;
         if rec.consumed
             || rec.expires_at_sec <= now_secs()
@@ -269,18 +273,25 @@ impl EmailVerifier {
             }
             let exp = Some(rec.expires_at_sec);
             let is_consumed = rec.consumed;
-            self.store
-                .put_json(self.store.ids.idp_tokens, &pk, SK_META, &rec, |item| {
+            let cond = exact_unconsumed_condition(&raw_prev);
+            let _ = self.store.put_json_if(
+                self.store.ids.idp_tokens,
+                &pk,
+                SK_META,
+                &rec,
+                cond,
+                |item| {
                     set_ttl(item, exp);
                     item.insert(
                         "consumed".to_owned(),
                         contracts::table::AttributeValue::Bool(is_consumed),
                     );
-                })?;
+                },
+            );
             return Err(Error::Unauthorized);
         }
 
-        let mut user = self
+        let user = self
             .dir
             .get_user(&req.tenant, &req.user_id)?
             .ok_or(Error::NotFound)?;
@@ -294,16 +305,7 @@ impl EmailVerifier {
 
         rec.consumed = true;
         let exp = Some(rec.expires_at_sec);
-        let mut expr_attr_values = std::collections::BTreeMap::new();
-        expr_attr_values.insert(
-            ":false".to_owned(),
-            contracts::table::AttributeValue::Bool(false),
-        );
-        let cond = contracts::table::ConditionExpr {
-            expression: "attribute_exists(pk) AND consumed = :false".to_owned(),
-            expr_attr_names: std::collections::BTreeMap::new(),
-            expr_attr_values,
-        };
+        let cond = exact_unconsumed_condition(&raw_prev);
         self.store
             .put_json_if(
                 self.store.ids.idp_tokens,
@@ -325,27 +327,50 @@ impl EmailVerifier {
             })?;
 
         let verified_at = now_ms();
-        if user.pending_email.as_deref() == Some(&rec.target_email) {
-            user.email = rec.target_email.clone();
-            user.pending_email = None;
-        }
-        user.email_verified = true;
-        user.email_verified_at_ms = Some(verified_at);
-        user.updated_at_ms = verified_at;
-        self.dir.put_user(&user)?;
+        let target_email = rec.target_email.clone();
+        let updated = self.dir.update_user_cas(&req.tenant, &req.user_id, |u| {
+            if target_email != u.email && u.pending_email.as_deref() != Some(target_email.as_str())
+            {
+                return Err(Error::Unauthorized);
+            }
+            if u.pending_email.as_deref() == Some(target_email.as_str()) {
+                u.email = target_email.clone();
+                u.pending_email = None;
+            }
+            u.email_verified = true;
+            u.email_verified_at_ms = Some(verified_at);
+            Ok(())
+        })?;
 
         self.audit.record(AuditInput {
             tenant: &req.tenant,
             actor: &req.user_id,
             action: "idp:VerifyEmail",
-            target: &user.email,
+            target: &updated.email,
             outcome: "ok",
         })?;
 
         Ok(VerifyEmailResp {
             verified: true,
-            email: user.email,
+            email: updated.email,
             email_verified_at_ms: verified_at,
         })
+    }
+}
+
+fn exact_unconsumed_condition(prev_payload: &str) -> contracts::table::ConditionExpr {
+    let mut expr_attr_values = std::collections::BTreeMap::new();
+    expr_attr_values.insert(
+        ":false".to_owned(),
+        contracts::table::AttributeValue::Bool(false),
+    );
+    expr_attr_values.insert(
+        ":prev".to_owned(),
+        contracts::table::AttributeValue::S(prev_payload.to_owned()),
+    );
+    contracts::table::ConditionExpr {
+        expression: "attribute_exists(pk) AND consumed = :false AND payload = :prev".to_owned(),
+        expr_attr_names: std::collections::BTreeMap::new(),
+        expr_attr_values,
     }
 }

@@ -111,10 +111,13 @@ impl PasswordGuard {
         password: String,
     ) -> Result<String> {
         self.check_throttle(account_key, source_ip)?;
-        let _permit = self.acquire_permit()?;
-        tokio::task::spawn_blocking(move || hash_password_sync(&password))
-            .await
-            .map_err(|_| Error::backend_message("Argon2id blocking task failed"))?
+        let permit = self.acquire_permit()?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            hash_password_sync(&password)
+        })
+        .await
+        .map_err(|_| Error::backend_message("Argon2id blocking task failed"))?
     }
 
     /// Verify a candidate password against a PHC Argon2id hash on the blocking pool under
@@ -127,10 +130,13 @@ impl PasswordGuard {
         candidate: String,
     ) -> Result<bool> {
         self.check_throttle(account_key, source_ip)?;
-        let _permit = self.acquire_permit()?;
-        tokio::task::spawn_blocking(move || verify_password_sync(&phc_hash, &candidate))
-            .await
-            .map_err(|_| Error::backend_message("Argon2id blocking task failed"))
+        let permit = self.acquire_permit()?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            verify_password_sync(&phc_hash, &candidate)
+        })
+        .await
+        .map_err(|_| Error::backend_message("Argon2id blocking task failed"))
     }
 }
 

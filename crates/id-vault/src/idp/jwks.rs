@@ -27,6 +27,10 @@ pub(crate) const DEFAULT_TOKEN_TTL_SECS: u64 = 3600;
 pub const VAULT_BEARER_AUDIENCE: &str = "gamja-id-vault";
 pub const TOKEN_USE_ACCESS: &str = "access";
 pub const TOKEN_USE_VAULT: &str = "vault";
+pub const TOKEN_PURPOSE_INTERACTIVE: &str = "interactive";
+pub const TOKEN_PURPOSE_EXCHANGED: &str = "exchanged";
+pub const TOKEN_PURPOSE_CLIENT: &str = "client_credentials";
+pub const TOKEN_PURPOSE_VAULT: &str = "vault";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AwsTagsClaim {
@@ -57,7 +61,15 @@ pub struct OidcClaims {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_use: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_purpose: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_time: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_aud: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vault_role: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub session_tags: BTreeMap<String, String>,
     #[serde(
         rename = "https://aws.amazon.com/tags",
         skip_serializing_if = "Option::is_none"
@@ -71,6 +83,9 @@ pub(crate) struct ClaimsInput<'a> {
     pub(crate) sub: &'a str,
     pub(crate) aud: &'a str,
     pub(crate) token_use: &'a str,
+    pub(crate) token_purpose: &'a str,
+    pub(crate) auth_time: Option<u64>,
+    pub(crate) source_aud: Option<String>,
     pub(crate) vault_role: Option<String>,
     pub(crate) email: Option<String>,
     pub(crate) email_verified: Option<bool>,
@@ -78,6 +93,7 @@ pub(crate) struct ClaimsInput<'a> {
     pub(crate) scope: Option<String>,
     pub(crate) nonce: Option<String>,
     pub(crate) tags: &'a BTreeMap<String, String>,
+    pub(crate) session_tags: &'a BTreeMap<String, String>,
     pub(crate) transitive_tag_keys: &'a [String],
 }
 
@@ -107,7 +123,11 @@ pub(crate) fn build_claims_struct(input: &ClaimsInput<'_>) -> Result<OidcClaims>
         scope: input.scope.clone(),
         nonce: input.nonce.clone(),
         token_use: Some(input.token_use.to_owned()),
+        token_purpose: Some(input.token_purpose.to_owned()),
+        auth_time: input.auth_time,
+        source_aud: input.source_aud.clone(),
         vault_role: input.vault_role.clone(),
+        session_tags: input.session_tags.clone(),
         aws_tags,
     })
 }
@@ -246,6 +266,13 @@ pub fn verify_vault_bearer_token(
         return Err(Error::Unauthorized);
     }
     if claims.vault_role.as_deref().is_none_or(str::is_empty) {
+        return Err(Error::Unauthorized);
+    }
+    if claims
+        .source_aud
+        .as_deref()
+        .is_none_or(|a| a.is_empty() || a == VAULT_BEARER_AUDIENCE)
+    {
         return Err(Error::Unauthorized);
     }
     Ok(claims)

@@ -244,3 +244,14 @@ pub mod lambda {
     pub const DELETE_FUNCTION_EVENT_INVOKE_CONFIG: &str = "lambda:DeleteFunctionEventInvokeConfig";
     pub const LIST_FUNCTION_EVENT_INVOKE_CONFIGS: &str = "lambda:ListFunctionEventInvokeConfigs";
 }
+
+/// Canonical IAM directory and identity management action identifiers.
+pub mod iam {
+    pub const ALL: &str = "iam:*";
+    pub const CREATE_USER: &str = "iam:CreateUser";
+    pub const CREATE_GROUP: &str = "iam:CreateGroup";
+    pub const ADD_USER_TO_GROUP: &str = "iam:AddUserToGroup";
+    pub const CREATE_OAUTH_CLIENT: &str = "iam:CreateOAuthClient";
+    pub const MANAGE_EMAIL_SETTINGS: &str = "iam:ManageEmailSettings";
+    pub const SIMULATE_PRINCIPAL_POLICY: &str = "iam:SimulatePrincipalPolicy";
+}

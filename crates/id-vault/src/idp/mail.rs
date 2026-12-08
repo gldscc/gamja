@@ -344,10 +344,11 @@ async fn resolve_smtp_addr(host: &str, port: u16, allow_loopback: bool) -> Resul
 
 async fn read_bounded_smtp_line<R: AsyncRead + Unpin>(
     reader: &mut BufReader<R>,
+    deadline: tokio::time::Instant,
 ) -> Result<Option<String>> {
     let mut buf = Vec::new();
     loop {
-        let avail = tokio::time::timeout(SMTP_TIMEOUT, reader.fill_buf())
+        let avail = tokio::time::timeout_at(deadline, reader.fill_buf())
             .await
             .map_err(|_| {
                 Error::Io(std::io::Error::new(
@@ -391,9 +392,18 @@ pub(crate) async fn read_smtp_reply<R: AsyncRead + Unpin>(
     reader: &mut BufReader<R>,
     expected_prefix: &str,
 ) -> Result<String> {
+    read_smtp_reply_with_timeout(reader, expected_prefix, SMTP_TIMEOUT).await
+}
+
+pub(crate) async fn read_smtp_reply_with_timeout<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+    expected_prefix: &str,
+    timeout: Duration,
+) -> Result<String> {
+    let deadline = tokio::time::Instant::now() + timeout;
     let mut full = String::new();
     for _ in 0..MAX_SMTP_REPLY_LINES {
-        let Some(line) = read_bounded_smtp_line(reader).await? else {
+        let Some(line) = read_bounded_smtp_line(reader, deadline).await? else {
             return Err(Error::Io(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
                 "SMTP peer closed connection",

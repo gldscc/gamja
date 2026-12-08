@@ -6,8 +6,9 @@ use crate::{
     authz_bridge::{IamBridge, RoleTrustCheck},
     idp::{
         jwks::{
-            self, ClaimsInput, DEFAULT_TOKEN_TTL_SECS, OidcClaims, TOKEN_USE_ACCESS,
-            TOKEN_USE_VAULT, VAULT_BEARER_AUDIENCE, build_claims_struct,
+            self, ClaimsInput, DEFAULT_TOKEN_TTL_SECS, OidcClaims, TOKEN_PURPOSE_CLIENT,
+            TOKEN_PURPOSE_INTERACTIVE, TOKEN_PURPOSE_VAULT, TOKEN_USE_ACCESS, TOKEN_USE_VAULT,
+            VAULT_BEARER_AUDIENCE, build_claims_struct,
         },
         oauth::OidcIdp,
         password_guard::PasswordGuard,
@@ -32,6 +33,16 @@ pub(crate) fn build_federated_trust_principal(
     tags: BTreeMap<String, String>,
     transitive_tag_keys: Vec<String>,
 ) -> Result<Principal> {
+    let trust_aud = if claims.token_use.as_deref() == Some(TOKEN_USE_VAULT) {
+        claims
+            .source_aud
+            .as_deref()
+            .filter(|a| !a.is_empty() && *a != VAULT_BEARER_AUDIENCE)
+            .ok_or(Error::Unauthorized)?
+            .to_owned()
+    } else {
+        claims.aud.clone()
+    };
     mint_principal(AuthenticatedPrincipalSpec {
         kind: PrincipalKind::RoleSession,
         arn: format!("arn:gamja:oidc::{}:sub/{}", claims.tenant, claims.sub),
@@ -42,7 +53,7 @@ pub(crate) fn build_federated_trust_principal(
         source_identity: None,
         issuer: Some(claims.iss.clone()),
         sub: Some(claims.sub.clone()),
-        aud: vec![claims.aud.clone()],
+        aud: vec![trust_aud],
         tags,
         transitive_tag_keys,
         claims: BTreeMap::new(),
@@ -67,17 +78,20 @@ pub(crate) fn evaluate_vault_role_trust(
         .get_role_by_arn(&role_arn)?
         .filter(|r| r.enabled && r.namespace == claims.tenant)
         .ok_or(Error::Unauthorized)?;
-    let (tags, trans) = extract_aws_tags(claims);
-    let trust_principal = build_federated_trust_principal(claims, tags.clone(), trans)?;
+    let (dir_tags, trans) = extract_aws_tags(claims);
+    if claims.session_tags.keys().any(|k| dir_tags.contains_key(k)) {
+        return Err(Error::Unauthorized);
+    }
+    let trust_principal = build_federated_trust_principal(claims, dir_tags, trans)?;
     iam.check_role_trust(RoleTrustCheck {
         role: &role,
         trust_principal: &trust_principal,
         action: "sts:AssumeRoleWithWebIdentity",
         role_arn: &role_arn,
-        req_tags: &tags,
+        req_tags: &claims.session_tags,
         external_id: None,
         email_verified: claims.email_verified,
-        require_tag_session: false,
+        require_tag_session: !claims.session_tags.is_empty(),
     })?;
     Ok(role_arn)
 }
@@ -94,6 +108,15 @@ pub(crate) fn extract_aws_tags(claims: &OidcClaims) -> (BTreeMap<String, String>
         trans = aws_tags.transitive_tag_keys.clone();
     }
     (tags, trans)
+}
+
+pub(crate) fn extract_effective_tags(
+    claims: &OidcClaims,
+) -> (BTreeMap<String, String>, Vec<String>) {
+    let (dir_tags, trans) = extract_aws_tags(claims);
+    let mut merged = claims.session_tags.clone();
+    merged.extend(dir_tags);
+    (merged, trans)
 }
 
 impl OidcIdp {
@@ -131,6 +154,9 @@ impl OidcIdp {
             sub: &user.user_id,
             aud: VAULT_BEARER_AUDIENCE,
             token_use: TOKEN_USE_VAULT,
+            token_purpose: TOKEN_PURPOSE_VAULT,
+            auth_time: claims.auth_time,
+            source_aud: Some(claims.aud.clone()),
             vault_role: Some(role_name.to_owned()),
             email: Some(user.email.clone()),
             email_verified: Some(user.email_verified),
@@ -138,6 +164,7 @@ impl OidcIdp {
             scope: Some(scope.to_owned()),
             nonce: None,
             tags: &tags,
+            session_tags: &claims.session_tags,
             transitive_tag_keys: &user.transitive_tag_keys,
         })?;
         let access_token = jwks::sign_jwt(&self.store, &self.keys, &vault_claims)?;
@@ -176,14 +203,20 @@ impl OidcIdp {
         if claims.sub.starts_with("spiffe://gamja.local/client/") {
             return Err(Error::Unauthorized);
         }
-        if let Some(ref tu) = claims.token_use
-            && tu != TOKEN_USE_ACCESS
+        if claims.token_use.as_deref() != Some(TOKEN_USE_ACCESS)
+            || claims.token_purpose.as_deref() != Some(TOKEN_PURPOSE_INTERACTIVE)
         {
             return Err(Error::Unauthorized);
         }
+        let _client = self
+            .dir
+            .get_client(&claims.tenant, &claims.aud)?
+            .filter(|c| c.enabled && !c.redirect_uris.is_empty())
+            .ok_or(Error::Unauthorized)?;
+        let auth_time = claims.auth_time.ok_or(Error::Unauthorized)?;
         if let Some(max_age) = max_age_secs {
             let now = now_secs();
-            if claims.iat > now.saturating_add(60) || now.saturating_sub(claims.iat) > max_age {
+            if auth_time > now.saturating_add(60) || now.saturating_sub(auth_time) > max_age {
                 return Err(Error::Unauthorized);
             }
         }
@@ -195,6 +228,73 @@ impl OidcIdp {
             return Err(Error::Unauthorized);
         }
         Ok(claims)
+    }
+
+    pub fn client_credentials(
+        &self,
+        tenant: &str,
+        client_id: &str,
+        client_secret: &str,
+        scope: &str,
+    ) -> Result<TokenResponse> {
+        let client = self
+            .dir
+            .get_client(tenant, client_id)?
+            .filter(|c| c.enabled && c.confidential)
+            .ok_or(Error::Unauthorized)?;
+        let hash = client
+            .client_secret_hash
+            .as_deref()
+            .ok_or(Error::Unauthorized)?;
+        if !crate::idp::crypto_auth::verify_password(hash, client_secret) {
+            return Err(Error::Unauthorized);
+        }
+        self.mint_client_credentials_token(tenant, client_id, &client, scope)
+    }
+
+    pub(crate) fn mint_client_credentials_token(
+        &self,
+        tenant: &str,
+        client_id: &str,
+        client: &crate::idp::types::OAuthClientRecord,
+        scope: &str,
+    ) -> Result<TokenResponse> {
+        let claims = build_claims_struct(&ClaimsInput {
+            issuer: &self.issuer,
+            tenant,
+            sub: &format!("spiffe://gamja.local/client/{client_id}"),
+            aud: client_id,
+            token_use: TOKEN_USE_ACCESS,
+            token_purpose: TOKEN_PURPOSE_CLIENT,
+            auth_time: None,
+            source_aud: None,
+            vault_role: None,
+            email: None,
+            email_verified: None,
+            groups: Vec::new(),
+            scope: Some(scope.to_owned()),
+            nonce: None,
+            tags: &client.principal_tags,
+            session_tags: &BTreeMap::new(),
+            transitive_tag_keys: &client.transitive_tag_keys,
+        })?;
+        let jwt = jwks::sign_jwt(&self.store, &self.keys, &claims)?;
+        self.audit.record(AuditInput {
+            tenant,
+            actor: client_id,
+            action: "oidc:ClientCredentials",
+            target: client_id,
+            outcome: "ok",
+        })?;
+        Ok(TokenResponse {
+            access_token: jwt,
+            token_type: "Bearer".to_owned(),
+            expires_in: DEFAULT_TOKEN_TTL_SECS,
+            id_token: None,
+            refresh_token: None,
+            scope: Some(scope.to_owned()),
+            issued_token_type: None,
+        })
     }
 
     /// Async `client_credentials` grant isolating Argon2id verification on [`PasswordGuard`].

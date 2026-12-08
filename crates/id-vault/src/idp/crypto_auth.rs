@@ -104,11 +104,37 @@ pub fn hash_password(password: &str) -> Result<String> {
     Ok(hash.to_string())
 }
 
-/// Verify a candidate password against a stored PHC Argon2id hash.
+/// Maximum allowed Argon2id verification parameters (DoS bound for stored PHC strings).
+const MAX_ARGON2_M_COST_KIB: u32 = 65_536;
+const MAX_ARGON2_T_COST: u32 = 10;
+const MAX_ARGON2_P_COST: u32 = 4;
+
+/// Verify a candidate password against a stored PHC Argon2id hash with strict algorithm and cost bounds.
 pub fn verify_password(phc_hash: &str, candidate: &str) -> bool {
     let Ok(parsed) = PasswordHash::new(phc_hash) else {
         return false;
     };
+    if parsed.algorithm.as_str() != "argon2id" || parsed.version != Some(19) {
+        return false;
+    }
+    let m_ok = parsed
+        .params
+        .get("m")
+        .and_then(|v| v.decimal().ok())
+        .is_some_and(|m| (8..=MAX_ARGON2_M_COST_KIB).contains(&m));
+    let t_ok = parsed
+        .params
+        .get("t")
+        .and_then(|v| v.decimal().ok())
+        .is_some_and(|t| (1..=MAX_ARGON2_T_COST).contains(&t));
+    let p_ok = parsed
+        .params
+        .get("p")
+        .and_then(|v| v.decimal().ok())
+        .is_some_and(|p| (1..=MAX_ARGON2_P_COST).contains(&p));
+    if !m_ok || !t_ok || !p_ok {
+        return false;
+    }
     Argon2::default()
         .verify_password(candidate.as_bytes(), &parsed)
         .is_ok()

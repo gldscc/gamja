@@ -67,7 +67,10 @@ pub(crate) fn handle_device_approve(
     let Some(tok) = bearer_or_vault_token(headers) else {
         return json_error_response(&Error::Unauthorized);
     };
-    let claims = match svc.idp.verify_interactive_session_token(tok, None) {
+    let claims = match svc.idp.verify_interactive_session_token(
+        tok,
+        Some(crate::idp::vault_token::RECENT_SESSION_MAX_AGE_SECS),
+    ) {
         Ok(c) => c,
         Err(e) => return json_error_response(&e),
     };
@@ -98,9 +101,11 @@ pub(crate) fn handle_device_approve(
 
 pub(crate) async fn handle_oauth_authorize(
     svc: &IdVaultService,
+    headers: &HeaderMap,
     v: &Value,
     remote_ip: Option<IpAddr>,
 ) -> Result<String> {
+    let client_ip = super::verified_client_ip(svc, headers, remote_ip);
     let tenant = v.get("tenant").and_then(Value::as_str).unwrap_or("default");
     let user_id = req_str(v, "user_id")?;
     let user = svc
@@ -112,7 +117,7 @@ pub(crate) async fn handle_oauth_authorize(
         let key = format!("user:{tenant}:{user_id}");
         if !svc
             .password_guard
-            .verify_password(&key, remote_ip, hash, pw.to_owned())
+            .verify_password(&key, client_ip, hash, pw.to_owned())
             .await?
         {
             return Err(Error::Unauthorized);
@@ -195,6 +200,7 @@ pub(crate) async fn handle_oauth_token(
             req_map(&p, "code_verifier")?,
         ),
         "client_credentials" => {
+            let client_ip = super::verified_client_ip(svc, headers, remote_ip);
             svc.idp
                 .client_credentials_async(
                     &svc.password_guard,
@@ -202,7 +208,7 @@ pub(crate) async fn handle_oauth_token(
                     req_map(&p, "client_id")?,
                     req_map(&p, "client_secret")?,
                     p.get("scope").map(String::as_str).unwrap_or(""),
-                    remote_ip,
+                    client_ip,
                 )
                 .await
         }
