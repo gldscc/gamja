@@ -44,6 +44,31 @@ pub trait ChunkEmbedder: Send + Sync {
     fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>>;
 }
 
+/// Typed sentinel error returned by a policy-fenced [`ChunkEmbedder`] when the
+/// policy revision was superseded before outbound embedding dispatch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PolicyRevisionSuperseded;
+
+impl std::fmt::Display for PolicyRevisionSuperseded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("auto-rag policy revision superseded before outbound embedding")
+    }
+}
+
+impl std::error::Error for PolicyRevisionSuperseded {}
+
+impl PolicyRevisionSuperseded {
+    /// Wrap this sentinel in [`model::Error::Backend`] so callers can match it by concrete type.
+    pub fn into_error(self) -> Error {
+        Error::backend(self)
+    }
+
+    /// Returns `true` only when `err` carries a [`PolicyRevisionSuperseded`] sentinel.
+    pub fn is_err(err: &Error) -> bool {
+        matches!(err, Error::Backend(inner) if inner.is::<Self>())
+    }
+}
+
 /// Default zero-egress embedder used when no dense embedding backend is wired.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NoopEmbedder;

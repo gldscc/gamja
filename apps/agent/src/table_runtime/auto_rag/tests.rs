@@ -726,18 +726,15 @@ fn policy_updated_or_deleted_during_earlier_policy_embed_call_blocks_stale_egres
     rag.attach_tokio_handle(rt.handle().clone());
 
     let vec_first = vec![0.8, 0.6];
-    let rag_hook = Arc::clone(rag);
-    let updated_b_zero = mk_policy("pol-b-to-zero", "docs/", "rag_mid_b", None);
+    let (req_arrived_tx, req_arrived_rx) = std::sync::mpsc::channel::<()>();
+    let (release_srv_tx, release_srv_rx) = std::sync::mpsc::channel::<()>();
+    let release_srv_rx = Mutex::new(release_srv_rx);
     let srv_a = MockEmbedServer::start_with_hook(
         vec_first.clone(),
         false,
         Some(Arc::new(move || {
-            rag_hook
-                .upsert_policy(&updated_b_zero)
-                .expect("update pol-b-to-zero to zero-egress during pol-a embed");
-            rag_hook
-                .delete_policy("pol-c-to-del")
-                .expect("delete pol-c-to-del during pol-a embed");
+            let _ = req_arrived_tx.send(());
+            let _ = release_srv_rx.lock().recv();
         })),
     );
     let srv_b = MockEmbedServer::start(vec![1.0, 0.0], false);
@@ -804,7 +801,50 @@ fn policy_updated_or_deleted_during_earlier_policy_embed_call_blocks_stale_egres
             ),
         )?
     );
-    assert_eq!(rag.drain_pending()?, 1);
+
+    // Run drain on a worker thread so we can race policy mutations right at pol-a's dispatch boundary.
+    let rag_drain = Arc::clone(rag);
+    let drain_thread = std::thread::spawn(move || rag_drain.drain_pending());
+
+    // Wait until pol-a is actively inside PolicyFencedEmbedder::embed_batch holding policy_gate.read().
+    req_arrived_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("pol-a embed request should arrive at srv_a");
+
+    let (mut_started_tx, mut_started_rx) = std::sync::mpsc::channel::<()>();
+    let (mut_done_tx, mut_done_rx) = std::sync::mpsc::channel::<()>();
+    let rag_mut = Arc::clone(rag);
+    let updated_b_zero = mk_policy("pol-b-to-zero", "docs/", "rag_mid_b", None);
+    let mut_thread = std::thread::spawn(move || {
+        let _ = mut_started_tx.send(());
+        rag_mut
+            .upsert_policy(&updated_b_zero)
+            .expect("update pol-b-to-zero to zero-egress");
+        rag_mut
+            .delete_policy("pol-c-to-del")
+            .expect("delete pol-c-to-del");
+        let _ = mut_done_tx.send(());
+    });
+
+    mut_started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("mutation thread started");
+    // While pol-a's authorized outbound embed is in flight, policy_gate serializes mutations behind it.
+    assert!(
+        matches!(
+            mut_done_rx.recv_timeout(Duration::from_millis(60)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ),
+        "policy mutation must serialize behind in-flight authorized outbound embedding"
+    );
+
+    // Release srv_a so pol-a completes; writer-preferring policy_gate lets mutations commit before pol-b/pol-c.
+    release_srv_tx.send(()).expect("release srv_a");
+    mut_done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("policy mutations complete once pol-a finishes");
+    mut_thread.join().expect("join mutation thread");
+    assert_eq!(drain_thread.join().expect("join drain thread")?, 1);
 
     assert_eq!(srv_a.recorded().len(), 1);
     assert!(
@@ -877,8 +917,8 @@ fn revision_fence_blocks_superseded_embedder_before_egress() -> Result<()> {
     )?;
     let res = stale_worker.process_event_for_policy(&pol, &evt);
     assert!(
-        matches!(res, Err(model::Error::Conflict(_))),
-        "expected revision conflict, got {res:?}"
+        matches!(res, Err(ref err) if table::auto_rag::PolicyRevisionSuperseded::is_err(err)),
+        "expected PolicyRevisionSuperseded, got {res:?}"
     );
     assert!(
         srv.recorded().is_empty(),

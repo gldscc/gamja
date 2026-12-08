@@ -6,7 +6,7 @@ use crate::{
     auto_rag::{
         indexer::{
             AutoRagIndexer, AutoRagTableTarget, ChunkEmbedder, DEFAULT_EMBED_BATCH_SIZE,
-            IndexObjectRequest, NoopEmbedder,
+            IndexObjectRequest, NoopEmbedder, PolicyRevisionSuperseded,
         },
         store::{
             dlq_key, dlq_policy_prefix, encode_policy_inline, encode_stats_inline,
@@ -349,7 +349,7 @@ impl AutoRagWorker {
                             Some(&dlq_key),
                         )?;
                     }
-                    Err(err @ Error::Conflict(_)) => return Err(err),
+                    Err(err) if PolicyRevisionSuperseded::is_err(&err) => return Err(err),
                     Err(err) => {
                         report.still_failing += 1;
                         rec.entry.retry_count = rec.entry.retry_count.saturating_add(1);
@@ -388,7 +388,7 @@ impl AutoRagWorker {
                     error: None,
                 })
             }
-            Err(err @ Error::Conflict(_)) => Err(err),
+            Err(err) if PolicyRevisionSuperseded::is_err(&err) => Err(err),
             Err(err) => self.record_policy_error_locked(policy, event, &err),
         }
     }

@@ -11,7 +11,7 @@ use contracts::{
 };
 use gateway_kit::ShutdownSignal;
 use model::{DatasetId, Error, Result, cdc::FastCdcParams, io};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeSet, VecDeque},
@@ -22,8 +22,8 @@ use std::{
 };
 use table::{
     auto_rag::{
-        AutoRagProcessOutcome, AutoRagTableTarget, AutoRagWorker, ChunkEmbedder, ReplayDlqReport,
-        ensure_rag_table,
+        AutoRagProcessOutcome, AutoRagTableTarget, AutoRagWorker, ChunkEmbedder,
+        PolicyRevisionSuperseded, ReplayDlqReport, ensure_rag_table,
     },
     engine::TableEngine,
 };
@@ -31,20 +31,24 @@ use table::{
 /// Maximum retries when a concurrent policy mutation supersedes an in-flight dispatch revision.
 const MAX_POLICY_REVISION_RETRIES: usize = 3;
 
-/// Revision-fenced [`ChunkEmbedder`] wrapper that blocks outbound embedding requests
-/// once [`AutoRagRuntime::policy_epoch`] advances past `expected_epoch`.
+/// Revision-fenced [`ChunkEmbedder`] wrapper that serializes outbound embedding dispatch
+/// with policy mutations via [`AutoRagRuntime::policy_gate`].
+///
+/// Holding the read guard across the epoch check and `inner.embed_batch` establishes a
+/// strict happens-before boundary: a concurrent `upsert_policy` / `delete_policy` either
+/// waits for an already-authorized in-flight call to complete or commits first so this
+/// call observes the new epoch and aborts with [`PolicyRevisionSuperseded`] before egress.
 struct PolicyFencedEmbedder {
     inner: Arc<dyn ChunkEmbedder>,
-    policy_epoch: Arc<AtomicU64>,
+    policy_gate: Arc<RwLock<u64>>,
     expected_epoch: u64,
 }
 
 impl ChunkEmbedder for PolicyFencedEmbedder {
     fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
-        if self.policy_epoch.load(Ordering::Acquire) != self.expected_epoch {
-            return Err(Error::conflict(
-                "auto-rag policy revision superseded before outbound embedding",
-            ));
+        let epoch_guard = self.policy_gate.read();
+        if *epoch_guard != self.expected_epoch {
+            return Err(PolicyRevisionSuperseded.into_error());
         }
         self.inner.embed_batch(texts)
     }
@@ -78,7 +82,8 @@ pub struct AutoRagRuntime {
     tokio_handle: ArcSwapOption<tokio::runtime::Handle>,
     process_lock: Mutex<()>,
     fastcdc: ArcSwap<FastCdcParams>,
-    policy_epoch: Arc<AtomicU64>,
+    policy_gate: Arc<RwLock<u64>>,
+    policy_epoch: AtomicU64,
     enqueued_total: AtomicU64,
     dropped_full_total: AtomicU64,
     processed_events_total: AtomicU64,
@@ -97,7 +102,8 @@ impl AutoRagRuntime {
             tokio_handle: ArcSwapOption::empty(),
             process_lock: Mutex::new(()),
             fastcdc: ArcSwap::from_pointee(FastCdcParams::default()),
-            policy_epoch: Arc::new(AtomicU64::new(1)),
+            policy_gate: Arc::new(RwLock::new(1)),
+            policy_epoch: AtomicU64::new(1),
             enqueued_total: AtomicU64::new(0),
             dropped_full_total: AtomicU64::new(0),
             processed_events_total: AtomicU64::new(0),
@@ -176,7 +182,7 @@ impl AutoRagRuntime {
                 let inner: Arc<dyn ChunkEmbedder> = Arc::new(HttpChunkEmbedder::new(cfg, handle)?);
                 Arc::new(PolicyFencedEmbedder {
                     inner,
-                    policy_epoch: Arc::clone(&self.policy_epoch),
+                    policy_gate: Arc::clone(&self.policy_gate),
                     expected_epoch,
                 })
             }
@@ -202,6 +208,7 @@ impl AutoRagRuntime {
     /// Persist or update a validated [`AutoRagPolicy`], preserving `created_at_ms`
     /// and any previously stored dense embedding secret when omitted or masked.
     pub fn upsert_policy(&self, policy: &AutoRagPolicy) -> Result<()> {
+        let mut epoch_guard = self.policy_gate.write();
         let mut next = policy.clone();
         if let Some(prev) = self.get_policy(&next.policy_id)? {
             next.created_at_ms = prev.created_at_ms;
@@ -212,7 +219,8 @@ impl AutoRagRuntime {
             dense.validate()?;
         }
         self.zero_egress_worker().upsert_policy(&next)?;
-        self.policy_epoch.fetch_add(1, Ordering::AcqRel);
+        *epoch_guard = epoch_guard.saturating_add(1);
+        self.policy_epoch.store(*epoch_guard, Ordering::Release);
         Ok(())
     }
 
@@ -232,8 +240,10 @@ impl AutoRagRuntime {
     }
 
     pub fn delete_policy(&self, policy_id: &str) -> Result<()> {
+        let mut epoch_guard = self.policy_gate.write();
         self.zero_egress_worker().delete_policy(policy_id)?;
-        self.policy_epoch.fetch_add(1, Ordering::AcqRel);
+        *epoch_guard = epoch_guard.saturating_add(1);
+        self.policy_epoch.store(*epoch_guard, Ordering::Release);
         Ok(())
     }
 
@@ -281,7 +291,7 @@ impl AutoRagRuntime {
         }
         let _guard = self.process_lock.lock();
         io::with_class(io::Class::Background, || {
-            let expected_epoch = self.policy_epoch.load(Ordering::Acquire);
+            let expected_epoch = *self.policy_gate.read();
             let policy = self.get_policy(policy_id)?.ok_or(Error::NotFound)?;
             let worker = self.worker_for_policy(&policy, expected_epoch)?;
             worker.replay_dlq_filtered(Some(policy_id), entry_id, limit)
@@ -303,7 +313,7 @@ impl AutoRagRuntime {
             if remaining == 0 {
                 break;
             }
-            let expected_epoch = self.policy_epoch.load(Ordering::Acquire);
+            let expected_epoch = *self.policy_gate.read();
             let worker = match self.get_policy(&entry.policy_id)? {
                 Some(policy) => self.worker_for_policy(&policy, expected_epoch)?,
                 None => self.zero_egress_worker(),
@@ -483,7 +493,7 @@ impl AutoRagRuntime {
         full_evt: &AutoRagObjectEvent,
     ) -> Result<Option<AutoRagProcessOutcome>> {
         for _ in 0..MAX_POLICY_REVISION_RETRIES {
-            let expected_epoch = self.policy_epoch.load(Ordering::Acquire);
+            let expected_epoch = *self.policy_gate.read();
             let Some(policy) = self.get_policy(policy_id)? else {
                 return Ok(None);
             };
@@ -505,11 +515,7 @@ impl AutoRagRuntime {
             };
             match worker.process_event_for_policy(&policy, full_evt) {
                 Ok(outcome) => return Ok(outcome),
-                Err(Error::Conflict(_))
-                    if self.policy_epoch.load(Ordering::Acquire) != expected_epoch =>
-                {
-                    continue;
-                }
+                Err(err) if PolicyRevisionSuperseded::is_err(&err) => continue,
                 Err(err) => return Err(err),
             }
         }
