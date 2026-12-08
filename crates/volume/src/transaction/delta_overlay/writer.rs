@@ -9,7 +9,7 @@ use std::{
 use model::OrderedMutexGuard;
 
 use super::{
-    DEFAULT_KV_COMMIT_TIMEOUT, DeltaOverlayState, KvOp, entry_charge, group_commit,
+    DEFAULT_KV_COMMIT_TIMEOUT, DeltaOverlayState, KvGuard, KvOp, entry_charge, group_commit,
     soft_flush_watermark_bytes,
 };
 use crate::{
@@ -32,23 +32,32 @@ fn apply_kv_ops_to_transaction(tx: &mut Transaction<'_>, ops: &[KvOp<'_>]) -> Re
     Ok(())
 }
 
-fn evaluate_guard_predicate(
-    snap: &Snapshot,
-    guard_key: &[u8],
-    predicate: impl FnOnce(Option<&[u8]>) -> Result<bool>,
-) -> Result<bool> {
-    let mut predicate = Some(predicate);
-    let hit = snap.get_with(guard_key, |slice| match predicate.take() {
-        Some(f) => f(Some(slice)),
-        None => Ok(false),
-    })?;
-    match hit {
-        Some(allowed) => Ok(allowed),
-        None => match predicate.take() {
-            Some(f) => f(None),
-            None => Ok(false),
-        },
+fn evaluate_guards_snapshot(snap: &Snapshot, guards: &[KvGuard<'_>]) -> Result<bool> {
+    for &guard in guards {
+        let ok = match guard {
+            KvGuard::Absent(key) => snap.get_with(key, |_| Ok(()))?.is_none(),
+            KvGuard::Equal(key, expected) => {
+                snap.get_with(key, |v| Ok(v == expected))? == Some(true)
+            }
+        };
+        if !ok {
+            return Ok(false);
+        }
     }
+    Ok(true)
+}
+
+fn evaluate_guards_tx(tx: &mut Transaction<'_>, guards: &[KvGuard<'_>]) -> Result<bool> {
+    for &guard in guards {
+        let ok = match guard {
+            KvGuard::Absent(key) => tx.get(key)?.is_none(),
+            KvGuard::Equal(key, expected) => tx.get(key)?.as_deref() == Some(expected),
+        };
+        if !ok {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn validate_and_measure_ops(ops: &[KvOp<'_>]) -> Result<(usize, Option<usize>)> {
@@ -332,27 +341,31 @@ impl Store {
             .submit(self, ops, added_bytes, wal_bytes)
     }
 
-    /// Atomically verify that `guard_key`'s current committed value satisfies `predicate` and,
-    /// if so, commit `ops` in a single atomic RPO=0 WAL epoch (or CoW transaction when oversized).
+    /// Atomically verify that every precondition in `guards` holds against committed state and,
+    /// if all hold, commit `ops` in a single atomic RPO=0 WAL epoch (or CoW transaction when
+    /// oversized).
     ///
-    /// Returns `Ok(true)` when the condition held and `ops` were durably committed, or
-    /// `Ok(false)` when the condition did not hold (leaving the store unmodified).
-    pub fn commit_kv_ops_if(
+    /// Returns `Ok(true)` when all guards held and `ops` were durably committed, or `Ok(false)`
+    /// when any guard failed (leaving the store unmodified).
+    pub fn commit_kv_ops_checked(
         &self,
-        guard_key: &[u8],
-        predicate: impl FnOnce(Option<&[u8]>) -> Result<bool>,
+        guards: &[KvGuard<'_>],
         ops: &[KvOp<'_>],
         timeout: Duration,
     ) -> Result<bool> {
         if self.is_fenced() {
             return Err(fenced());
         }
-        if guard_key.len() > crate::tree::MAX_KEY_BYTES {
-            return Err(Error::InvalidArgument("kv key exceeds 8192 bytes".into()));
+        for &guard in guards {
+            guard.validate()?;
+        }
+        if guards.is_empty() {
+            self.commit_kv_ops(ops, timeout)?;
+            return Ok(true);
         }
         if ops.is_empty() {
             let snap = self.snapshot()?;
-            return evaluate_guard_predicate(&snap, guard_key, predicate);
+            return evaluate_guards_snapshot(&snap, guards);
         }
         if self.inner.reserve_exhausted.load(Ordering::Acquire) {
             return Err(Error::segment_reserve_exhausted());
@@ -360,8 +373,7 @@ impl Store {
         let (added_bytes, wal_bytes) = validate_and_measure_ops(ops)?;
         let Some(_wal_bytes) = wal_bytes else {
             return self.transaction_wait(timeout, |tx| {
-                let current = tx.get(guard_key)?;
-                if !predicate(current.as_deref())? {
+                if !evaluate_guards_tx(tx, guards)? {
                     return Ok(false);
                 }
                 apply_kv_ops_to_transaction(tx, ops)?;
@@ -372,7 +384,7 @@ impl Store {
         let state = self.inner.delta_overlay.lock_state(&self.inner)?;
         let mut state = self.ensure_epoch_lease(state, added_bytes)?;
         let allowed = match self.snapshot() {
-            Ok(snap) => evaluate_guard_predicate(&snap, guard_key, predicate),
+            Ok(snap) => evaluate_guards_snapshot(&snap, guards),
             Err(err) => Err(err),
         };
         match allowed {

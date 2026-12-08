@@ -66,14 +66,25 @@ impl KvDurabilityPort for PoolDurabilityBridge {
         Ok(())
     }
 
-    fn is_replicated(&self) -> bool {
-        true
-    }
-
     fn commit_kv_ops(&self, scope_id: u64, encoded_ops: &[u8]) -> Result<bool> {
         self.runtime
             .commit_table_kv_batch(scope_id, Bytes::copy_from_slice(encoded_ops))?;
         Ok(true)
+    }
+
+    fn commit_conditional_kv_ops(
+        &self,
+        scope_id: u64,
+        encoded_ops: &[u8],
+    ) -> Result<contracts::storage::KvCommitStatus> {
+        let applied = self
+            .runtime
+            .commit_table_kv_batch_conditional(scope_id, Bytes::copy_from_slice(encoded_ops))?;
+        Ok(if applied {
+            contracts::storage::KvCommitStatus::Committed
+        } else {
+            contracts::storage::KvCommitStatus::ConditionFailed
+        })
     }
 
     fn after_commit(&self, _scope_id: u64, generation: u64) -> Result<()> {

@@ -1544,3 +1544,338 @@ async fn fifo_concurrent_send_message_batch_deduplicates_atomically() {
         eng.shutdown().await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fifo_concurrent_distinct_dedup_same_group_across_separate_engines_preserves_all_messages()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let slab = TestSlab::new();
+    let (store, table, engines) = open_shared_engines(&dir, slab.clone(), 4);
+
+    let created = engines[0]
+        .create_queue(&CreateQueueReq {
+            queue_name: "distinct-same-group.fifo".into(),
+            attributes: BTreeMap::from([("FifoQueue".into(), "true".into())]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // Warm all 4 separate QueueRuntime instances at the exact same initial queue state
+    // (all start with next_seq = 1, next_fifo_seq = 1).
+    for eng in &engines {
+        let _ = eng
+            .get_queue_attributes(&GetQueueAttributesReq {
+                queue_url: created.queue_url.clone(),
+                attribute_names: vec!["ApproximateNumberOfMessages".into()],
+            })
+            .await
+            .unwrap();
+    }
+
+    let barrier = Arc::new(tokio::sync::Barrier::new(engines.len()));
+    let mut handles = Vec::new();
+    for (idx, eng) in engines.iter().enumerate() {
+        let eng = Arc::clone(eng);
+        let url = created.queue_url.clone();
+        let barrier = Arc::clone(&barrier);
+        handles.push(tokio::spawn(async move {
+            barrier.wait().await;
+            eng.send_message(&SendMessageReq {
+                queue_url: url,
+                message_body: format!("distinct-body-{idx}"),
+                message_group_id: Some("grp-same".into()),
+                message_deduplication_id: Some(format!("distinct-dedup-{idx}")),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+        }));
+    }
+
+    let mut msg_ids = std::collections::HashSet::new();
+    let mut seq_nums = std::collections::HashSet::new();
+    for h in handles {
+        let resp = h.await.unwrap();
+        assert!(
+            msg_ids.insert(resp.message_id),
+            "MessageIds must be distinct"
+        );
+        assert!(
+            seq_nums.insert(resp.sequence_number.unwrap()),
+            "SequenceNumbers must be distinct"
+        );
+    }
+    assert_eq!(msg_ids.len(), 4);
+    assert_eq!(seq_nums.len(), 4);
+
+    // Durable store must retain all 4 messages and all 4 dedup records (zero overwrites).
+    let cell_store = sqs::cell::store::CellDurableStore::new(Arc::clone(&store), slab.clone());
+    let qhash = sqs::cell::store::queue_hash("root/distinct-same-group.fifo");
+    let (msgs, dedups) = cell_store.scan_queue_records(&qhash).unwrap();
+    assert_eq!(
+        msgs.len(),
+        4,
+        "all 4 distinct messages must survive in store"
+    );
+    assert_eq!(dedups.len(), 4, "all 4 dedup keys must survive in store");
+
+    // Reopen a fresh SqsEngine on the shared store and drain all 4 FIFO messages in order.
+    let ensure: Arc<dyn PlatformTableEnsurePort> = table.clone();
+    let table_port: Arc<dyn TablePort> = table;
+    let reader = SqsEngine::open(
+        Arc::clone(&store),
+        slab,
+        table_port,
+        ensure,
+        SqsConfig {
+            purge_cooldown_secs: 0,
+            ..SqsConfig::default()
+        },
+    );
+    let mut bodies = std::collections::HashSet::new();
+    for _ in 0..4 {
+        let rec = reader
+            .receive_message(&ReceiveMessageReq {
+                queue_url: created.queue_url.clone(),
+                max_number_of_messages: Some(1),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(rec.messages.len(), 1);
+        let msg = &rec.messages[0];
+        bodies.insert(msg.body.clone());
+        reader
+            .delete_message(&DeleteMessageReq {
+                queue_url: created.queue_url.clone(),
+                receipt_handle: msg.receipt_handle.clone(),
+            })
+            .await
+            .unwrap();
+    }
+    assert_eq!(bodies.len(), 4);
+    for idx in 0..4 {
+        assert!(bodies.contains(&format!("distinct-body-{idx}")));
+    }
+
+    reader.shutdown().await;
+    for eng in engines {
+        eng.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fifo_concurrent_dedup_via_replicated_durability_port_enforces_commit_order() {
+    use contracts::storage::{
+        KvBatchOp, KvCommitStatus, KvDurabilityPort, Tkv1Limits, decode_tkv1_ops,
+    };
+    use sqs::SqsStoreRouter;
+    use std::sync::atomic::AtomicBool;
+    use volume::{KvGuard, KvOp};
+
+    struct ReplicatedTestDurability {
+        primary: Arc<Store>,
+        follower: Arc<Store>,
+        writable: Arc<AtomicBool>,
+        commit_order_lock: Mutex<()>,
+    }
+
+    impl ReplicatedTestDurability {
+        fn apply_tkv1(store: &Store, encoded_ops: &[u8]) -> Result<bool> {
+            let decoded = decode_tkv1_ops(encoded_ops, &Tkv1Limits::default(), |_| true)?;
+            let mut guards = Vec::new();
+            let mut ops = Vec::new();
+            for op in &decoded {
+                match op {
+                    KvBatchOp::Put(k, v) => ops.push(KvOp::Put(k, v)),
+                    KvBatchOp::Delete(k) => ops.push(KvOp::Delete(k)),
+                    KvBatchOp::AssertAbsent(k) => guards.push(KvGuard::Absent(k)),
+                    KvBatchOp::AssertEq(k, v) => guards.push(KvGuard::Equal(k, v)),
+                }
+            }
+            store.commit_kv_ops_checked(&guards, &ops, Duration::from_secs(5))
+        }
+    }
+
+    impl KvDurabilityPort for ReplicatedTestDurability {
+        fn before_write(&self, _scope_id: u64) -> Result<()> {
+            if !self.writable.load(Ordering::Acquire) {
+                return Err(Error::Conflict(
+                    "Tier 1 replica is a Follower; writes must route to the active Primary".into(),
+                ));
+            }
+            Ok(())
+        }
+
+        fn commit_kv_ops(&self, _scope_id: u64, encoded_ops: &[u8]) -> Result<bool> {
+            let _g = self.commit_order_lock.lock();
+            self.before_write(0)?;
+            let _ = Self::apply_tkv1(&self.primary, encoded_ops)?;
+            let _ = Self::apply_tkv1(&self.follower, encoded_ops)?;
+            Ok(true)
+        }
+
+        fn commit_conditional_kv_ops(
+            &self,
+            _scope_id: u64,
+            encoded_ops: &[u8],
+        ) -> Result<KvCommitStatus> {
+            let _g = self.commit_order_lock.lock();
+            self.before_write(0)?;
+            let p_applied = Self::apply_tkv1(&self.primary, encoded_ops)?;
+            let f_applied = Self::apply_tkv1(&self.follower, encoded_ops)?;
+            assert_eq!(
+                p_applied, f_applied,
+                "primary and follower must evaluate conditional TKV1 identically in commit order"
+            );
+            Ok(if p_applied {
+                KvCommitStatus::Committed
+            } else {
+                KvCommitStatus::ConditionFailed
+            })
+        }
+    }
+
+    struct ReplicatedTestRouter {
+        store: Arc<Store>,
+        durability: Arc<dyn KvDurabilityPort>,
+    }
+
+    impl SqsStoreRouter for ReplicatedTestRouter {
+        fn store_for_queue(&self, _shard_key: &[u8]) -> Result<Arc<Store>> {
+            Ok(Arc::clone(&self.store))
+        }
+
+        fn durability_for_queue(&self, _shard_key: &[u8]) -> Result<Arc<dyn KvDurabilityPort>> {
+            Ok(Arc::clone(&self.durability))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let slab = TestSlab::new();
+    let primary = Arc::new(
+        Store::new(
+            Group::create_image(dir.path().join("rep-primary.img"), 64 << 20).unwrap(),
+            Limits::default(),
+        )
+        .unwrap(),
+    );
+    let follower = Arc::new(
+        Store::new(
+            Group::create_image(dir.path().join("rep-follower.img"), 64 << 20).unwrap(),
+            Limits::default(),
+        )
+        .unwrap(),
+    );
+    let writable = Arc::new(AtomicBool::new(true));
+    let durability: Arc<dyn KvDurabilityPort> = Arc::new(ReplicatedTestDurability {
+        primary: Arc::clone(&primary),
+        follower: Arc::clone(&follower),
+        writable: Arc::clone(&writable),
+        commit_order_lock: Mutex::new(()),
+    });
+    let table = Arc::new(TableEngine::new(Arc::clone(&primary), slab.clone()));
+    let ensure: Arc<dyn PlatformTableEnsurePort> = table.clone();
+    let table_port: Arc<dyn TablePort> = table;
+
+    let engines: Vec<Arc<SqsEngine>> = (0..4)
+        .map(|_| {
+            let router: Arc<dyn SqsStoreRouter> = Arc::new(ReplicatedTestRouter {
+                store: Arc::clone(&primary),
+                durability: Arc::clone(&durability),
+            });
+            SqsEngine::open_with_router(
+                router,
+                slab.clone(),
+                Arc::clone(&table_port),
+                Arc::clone(&ensure),
+                SqsConfig {
+                    purge_cooldown_secs: 0,
+                    ..SqsConfig::default()
+                },
+            )
+        })
+        .collect();
+
+    let created = engines[0]
+        .create_queue(&CreateQueueReq {
+            queue_name: "replicated-dedup.fifo".into(),
+            attributes: BTreeMap::from([("FifoQueue".into(), "true".into())]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    for eng in &engines {
+        let _ = eng
+            .get_queue_attributes(&GetQueueAttributesReq {
+                queue_url: created.queue_url.clone(),
+                attribute_names: vec!["ApproximateNumberOfMessages".into()],
+            })
+            .await
+            .unwrap();
+    }
+
+    let barrier = Arc::new(tokio::sync::Barrier::new(engines.len()));
+    let mut handles = Vec::new();
+    for (idx, eng) in engines.iter().enumerate() {
+        let eng = Arc::clone(eng);
+        let url = created.queue_url.clone();
+        let barrier = Arc::clone(&barrier);
+        handles.push(tokio::spawn(async move {
+            barrier.wait().await;
+            eng.send_message(&SendMessageReq {
+                queue_url: url,
+                message_body: format!("replicated-body-{idx}"),
+                message_group_id: Some("grp-rep".into()),
+                message_deduplication_id: Some("rep-dedup-1".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+        }));
+    }
+
+    let mut responses = Vec::new();
+    for h in handles {
+        responses.push(h.await.unwrap());
+    }
+    let winner = &responses[0];
+    for resp in &responses[1..] {
+        assert_eq!(resp.message_id, winner.message_id);
+        assert_eq!(resp.sequence_number, winner.sequence_number);
+    }
+
+    // Both primary AND follower stores must hold the exact single winning message and dedup record.
+    let qhash = sqs::cell::store::queue_hash("root/replicated-dedup.fifo");
+    for store in [&primary, &follower] {
+        let cs = sqs::cell::store::CellDurableStore::new(Arc::clone(store), slab.clone());
+        let (msgs, dedups) = cs.scan_queue_records(&qhash).unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].message_id, winner.message_id);
+        assert_eq!(dedups.len(), 1);
+    }
+
+    // Simulate primary demotion / failover fencing: a new dedup write on the demoted replica
+    // MUST fail closed with an error rather than being treated as a dedup conflict.
+    writable.store(false, Ordering::Release);
+    let err = engines[0]
+        .send_message(&SendMessageReq {
+            queue_url: created.queue_url.clone(),
+            message_body: "fenced-write".into(),
+            message_group_id: Some("grp-rep".into()),
+            message_deduplication_id: Some("rep-dedup-new".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        err.message.contains("Follower"),
+        "expected follower fencing error, got: {err:?}"
+    );
+
+    for eng in engines {
+        eng.shutdown().await;
+    }
+}

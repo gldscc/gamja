@@ -29,7 +29,7 @@ use wheel::{TimerKind, TimingWheel};
 
 pub const NUM_CELLS: usize = 16;
 const FIFO_DEDUP_WINDOW_MS: u64 = 300_000;
-const MAX_DEDUP_CAS_ATTEMPTS: usize = 8;
+const MAX_DEDUP_CAS_ATTEMPTS: usize = 16;
 
 #[derive(Clone, Debug)]
 pub(crate) struct MsgIndex {
@@ -294,12 +294,17 @@ impl QueueRuntime {
 
         for _ in 0..max_attempts {
             let now = now_ms();
-            if let Some((_, ref dkey)) = dedup_info
-                && let Some(existing) = self.durable.get_dedup(dkey)?
-                && existing.expires_at_ms > now
-            {
-                return Ok(send_resp_from_dedup(existing));
-            }
+            let expected_dedup_raw = if let Some((_, ref dkey)) = dedup_info {
+                match self.durable.get_dedup_raw(dkey)? {
+                    Some((existing, _)) if existing.expires_at_ms > now => {
+                        return Ok(send_resp_from_dedup(existing));
+                    }
+                    Some((_, raw)) => Some(raw),
+                    None => None,
+                }
+            } else {
+                None
+            };
 
             let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
             let cell_idx = match &group_id {
@@ -354,7 +359,7 @@ impl QueueRuntime {
                     &stored,
                     dkey,
                     &dedup_rec,
-                    now,
+                    expected_dedup_raw.as_deref(),
                 )?;
                 if !committed {
                     drop(slab_guard);
@@ -364,6 +369,7 @@ impl QueueRuntime {
                     {
                         return Ok(send_resp_from_dedup(winner));
                     }
+                    self.resync_sequences_from_store()?;
                     continue;
                 }
             } else {
@@ -434,6 +440,15 @@ impl QueueRuntime {
         Err(SqsError::internal(
             "FIFO deduplication retry limit exceeded",
         ))
+    }
+
+    fn resync_sequences_from_store(&self) -> SqsResult<()> {
+        let (max_seq, max_fifo_seq) = self.durable.max_queue_sequences(&self.qhash)?;
+        self.next_seq
+            .fetch_max(max_seq.saturating_add(1), Ordering::Relaxed);
+        self.next_fifo_seq
+            .fetch_max(max_fifo_seq.saturating_add(1), Ordering::Relaxed);
+        Ok(())
     }
 
     pub fn purge(&self) -> SqsResult<()> {

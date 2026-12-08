@@ -1007,7 +1007,7 @@ fn kv_reserve_exhaustion_fails_closed_at_floor_and_recovers_after_reclaim() -> R
 }
 
 #[test]
-fn commit_kv_ops_if_is_atomic_under_concurrent_writers() -> Result<()> {
+fn commit_kv_ops_checked_is_atomic_under_concurrent_writers() -> Result<()> {
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(create_store(
         dir.path(),
@@ -1027,9 +1027,11 @@ fn commit_kv_ops_if_is_atomic_under_concurrent_writers() -> Result<()> {
             let val = format!("winner-{idx}");
             b.wait();
             let won = s
-                .commit_kv_ops_if(
-                    b"guard/key",
-                    |cur| Ok(cur.is_none()),
+                .commit_kv_ops_checked(
+                    &[
+                        KvGuard::Absent(pkey.as_bytes()),
+                        KvGuard::Absent(b"guard/key"),
+                    ],
                     &[
                         KvOp::Put(pkey.as_bytes(), val.as_bytes()),
                         KvOp::Put(b"guard/key", val.as_bytes()),
@@ -1062,16 +1064,14 @@ fn commit_kv_ops_if_is_atomic_under_concurrent_writers() -> Result<()> {
         }
     }
 
-    // Replacement succeeds only when predicate matches the current value.
-    assert!(!store.commit_kv_ops_if(
-        b"guard/key",
-        |cur| Ok(cur == Some(b"wrong".as_slice())),
+    // Replacement succeeds only when guard matches the current value.
+    assert!(!store.commit_kv_ops_checked(
+        &[KvGuard::Equal(b"guard/key", b"wrong")],
         &[KvOp::Put(b"guard/key", b"should-not-apply")],
         DEFAULT_KV_COMMIT_TIMEOUT,
     )?);
-    assert!(store.commit_kv_ops_if(
-        b"guard/key",
-        |cur| Ok(cur == Some(expected.as_bytes())),
+    assert!(store.commit_kv_ops_checked(
+        &[KvGuard::Equal(b"guard/key", expected.as_bytes())],
         &[KvOp::Put(b"guard/key", b"replaced")],
         DEFAULT_KV_COMMIT_TIMEOUT,
     )?);

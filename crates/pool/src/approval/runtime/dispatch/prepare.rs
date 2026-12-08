@@ -106,15 +106,19 @@ impl Runtime {
                         PreparedContext::Put(Box::new(ctx)),
                     )
                 }),
-            Action::TableKvBatch(table_id, encoded_ops) => {
-                crate::approval::table_kv::prepare_batch(&pool.store, table_id, encoded_ops).map(
-                    |(stage, ctx)| {
-                        (
-                            PreparedStage::TableKv(Box::new(stage)),
-                            PreparedContext::TableKv(ctx),
-                        )
-                    },
+            Action::TableKvBatch(table_id, encoded_ops, applied) => {
+                crate::approval::table_kv::prepare_batch(
+                    &pool.store,
+                    table_id,
+                    encoded_ops,
+                    applied,
                 )
+                .map(|(stage, ctx)| {
+                    (
+                        PreparedStage::TableKv(Box::new(stage)),
+                        PreparedContext::TableKv(ctx),
+                    )
+                })
             }
             _ => Err(Error::Corruption(
                 "approval command and reservation differ".into(),

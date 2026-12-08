@@ -12,40 +12,14 @@ use contracts::{
         TracedExtentRoot,
     },
     sqs::{SqsError, SqsResult},
-    storage::{KvBatchOp, KvDurabilityPort, NoopKvDurabilityPort, encode_tkv1_ops},
+    storage::{KvBatchOp, KvCommitStatus, KvDurabilityPort, NoopKvDurabilityPort, encode_tkv1_ops},
 };
-use std::{
-    sync::{Arc, OnceLock},
-    time::Duration,
-};
-use volume::{KvOp, Snapshot, Store, tree::MAX_SCAN};
+use std::{sync::Arc, time::Duration};
+use volume::{KvGuard, KvOp, Snapshot, Store, tree::MAX_SCAN};
 
 const SQS_KEY_PREFIX: &[u8] = b"SQS1\0";
 const SQS_MSG_GLOBAL_PREFIX: &[u8] = b"SQS1\0m\0";
 const KV_COMMIT_TIMEOUT: Duration = Duration::from_secs(10);
-const DEDUP_LOCK_STRIPES: usize = 64;
-
-fn dedup_stripe_locks() -> &'static [parking_lot::Mutex<()>; DEDUP_LOCK_STRIPES] {
-    static STRIPES: OnceLock<[parking_lot::Mutex<()>; DEDUP_LOCK_STRIPES]> = OnceLock::new();
-    STRIPES.get_or_init(|| std::array::from_fn(|_| parking_lot::Mutex::new(())))
-}
-
-fn dedup_stripe_index(store_id: &[u8; 16], dkey: &[u8]) -> usize {
-    let mut h = blake3::Hasher::new();
-    h.update(store_id);
-    h.update(dkey);
-    usize::from(h.finalize().as_bytes()[0]) % DEDUP_LOCK_STRIPES
-}
-
-fn dedup_slot_is_claimable(current: Option<&[u8]>, now_ms: u64) -> model::Result<bool> {
-    let Some(bytes) = current else {
-        return Ok(true);
-    };
-    match decode_cell_record(bytes)? {
-        CellKvRecord::Dedup(existing) => Ok(existing.expires_at_ms <= now_ms),
-        CellKvRecord::Message(_) => Err(model::Error::corruption("expected SQS dedup record")),
-    }
-}
 
 /// Compute deterministic 8-byte queue hash used as the prefix for all KV entries of `queue_pk`.
 pub fn queue_hash(queue_pk: &str) -> [u8; 8] {
@@ -228,17 +202,22 @@ impl CellDurableStore {
     }
 
     /// Atomically commit `msg` and its FIFO deduplication record `drec` under `dkey` if and only
-    /// if `dkey` does not exist or its current record has expired (`expires_at_ms <= now_ms`).
+    /// if `msg_key` does not already exist AND `dkey` matches `expected_dedup_raw` (`None` = key
+    /// must be absent, `Some(raw)` = exact CAS match against an expired dedup record).
     ///
-    /// Returns `Ok(true)` when committed, or `Ok(false)` when a live deduplication record already
-    /// exists (leaving durable state completely unmodified).
+    /// Both standalone (`Store::commit_kv_ops_checked`) and replicated
+    /// (`KvDurabilityPort::commit_conditional_kv_ops`) paths evaluate the exact same preconditions
+    /// in commit order.
+    ///
+    /// Returns `Ok(true)` when committed, or `Ok(false)` when either precondition failed
+    /// (leaving durable state completely unmodified).
     pub fn put_message_with_dedup(
         &self,
         qhash: &[u8; 8],
         msg: &StoredMessageRecord,
         dkey: &[u8],
         drec: &StoredDedupRecord,
-        now_ms: u64,
+        expected_dedup_raw: Option<&[u8]>,
     ) -> SqsResult<bool> {
         let mkey = msg_key(qhash, msg.cell, msg.seq);
         let mval = encode_cell_record(&CellKvRecord::Message(Box::new(msg.clone())))
@@ -246,58 +225,54 @@ impl CellDurableStore {
         let dval = encode_cell_record(&CellKvRecord::Dedup(drec.clone()))
             .map_err(SqsError::from_model_error)?;
         let scope_id = u64::from_be_bytes(*qhash);
-        let ops = [KvOp::Put(&mkey, &mval), KvOp::Put(dkey, &dval)];
 
-        if self.durability.is_replicated() {
-            let stripe = dedup_stripe_index(&self.store.id(), dkey);
-            let _guard = dedup_stripe_locks()[stripe].lock();
-            self.durability
-                .before_write(scope_id)
-                .map_err(SqsError::from_model_error)?;
-            if let Some(existing) = self.get_dedup(dkey)?
-                && existing.expires_at_ms > now_ms
-            {
-                return Ok(false);
-            }
-            let encoded = encode_tkv1_ops(
-                [KvBatchOp::Put(&mkey, &mval), KvBatchOp::Put(dkey, &dval)],
-                mkey.len() + mval.len() + dkey.len() + dval.len() + 32,
-            )
+        let dedup_batch_guard = match expected_dedup_raw {
+            Some(raw) => KvBatchOp::AssertEq(dkey, raw),
+            None => KvBatchOp::AssertAbsent(dkey),
+        };
+        let encoded = encode_tkv1_ops(
+            [
+                KvBatchOp::AssertAbsent(&mkey),
+                dedup_batch_guard,
+                KvBatchOp::Put(&mkey, &mval),
+                KvBatchOp::Put(dkey, &dval),
+            ],
+            mkey.len()
+                + mval.len()
+                + dkey.len()
+                + dval.len()
+                + expected_dedup_raw.map_or(0, <[u8]>::len)
+                + 64,
+        )
+        .map_err(SqsError::from_model_error)?;
+
+        self.durability
+            .before_write(scope_id)
             .map_err(SqsError::from_model_error)?;
-            let replicated = self
-                .durability
-                .commit_kv_ops(scope_id, &encoded)
-                .map_err(SqsError::from_model_error)?;
-            if !replicated {
-                let committed = self
-                    .store
-                    .commit_kv_ops_if(
-                        dkey,
-                        |current| dedup_slot_is_claimable(current, now_ms),
-                        &ops,
+
+        let committed = match self
+            .durability
+            .commit_conditional_kv_ops(scope_id, &encoded)
+            .map_err(SqsError::from_model_error)?
+        {
+            KvCommitStatus::Committed => true,
+            KvCommitStatus::ConditionFailed => false,
+            KvCommitStatus::Unbridged => {
+                let dedup_guard = match expected_dedup_raw {
+                    Some(raw) => KvGuard::Equal(dkey, raw),
+                    None => KvGuard::Absent(dkey),
+                };
+                self.store
+                    .commit_kv_ops_checked(
+                        &[KvGuard::Absent(&mkey), dedup_guard],
+                        &[KvOp::Put(&mkey, &mval), KvOp::Put(dkey, &dval)],
                         KV_COMMIT_TIMEOUT,
                     )
-                    .map_err(SqsError::from_model_error)?;
-                if !committed {
-                    return Ok(false);
-                }
+                    .map_err(SqsError::from_model_error)?
             }
-        } else {
-            self.durability
-                .before_write(scope_id)
-                .map_err(SqsError::from_model_error)?;
-            let committed = self
-                .store
-                .commit_kv_ops_if(
-                    dkey,
-                    |current| dedup_slot_is_claimable(current, now_ms),
-                    &ops,
-                    KV_COMMIT_TIMEOUT,
-                )
-                .map_err(SqsError::from_model_error)?;
-            if !committed {
-                return Ok(false);
-            }
+        };
+        if !committed {
+            return Ok(false);
         }
 
         let gen_num = self
@@ -349,6 +324,41 @@ impl CellDurableStore {
             })
             .map_err(SqsError::from_model_error)?;
         Ok(out)
+    }
+
+    pub fn get_dedup_raw(&self, dkey: &[u8]) -> SqsResult<Option<(StoredDedupRecord, Vec<u8>)>> {
+        let snap = self.store.snapshot().map_err(SqsError::from_model_error)?;
+        let out = snap
+            .get_with(dkey, |slice| match decode_cell_record(slice)? {
+                CellKvRecord::Dedup(d) => Ok((d, slice.to_vec())),
+                CellKvRecord::Message(_) => {
+                    Err(model::Error::corruption("expected SQS dedup record"))
+                }
+            })
+            .map_err(SqsError::from_model_error)?;
+        Ok(out)
+    }
+
+    /// Scan durable messages for `qhash` and return `(max_seq, max_fifo_seq)`.
+    pub fn max_queue_sequences(&self, qhash: &[u8; 8]) -> SqsResult<(u64, u64)> {
+        let snap = self.store.snapshot().map_err(SqsError::from_model_error)?;
+        let mut max_seq = 0u64;
+        let mut max_fifo_seq = 0u64;
+        let mpref = msg_prefix(qhash);
+        snap.scan_prefix_iter(&mpref, 128)
+            .visit(|_, value| {
+                if let CellKvRecord::Message(m) = decode_cell_record(value)? {
+                    max_seq = max_seq.max(m.seq);
+                    if let Some(ref seq_str) = m.sequence_number
+                        && let Ok(n) = seq_str.parse::<u64>()
+                    {
+                        max_fifo_seq = max_fifo_seq.max(n);
+                    }
+                }
+                Ok(())
+            })
+            .map_err(SqsError::from_model_error)?;
+        Ok((max_seq, max_fifo_seq))
     }
 
     pub fn delete_keys_batch(&self, keys: &[Vec<u8>]) -> SqsResult<()> {
@@ -668,11 +678,11 @@ mod tests {
                     &mk_msg(1, "m-1"),
                     &dkey,
                     &mk_dedup(2_000, "m-1", 1),
-                    1_000
+                    None,
                 )
                 .unwrap()
         );
-        // Live dedup (expires_at_ms = 2_000 > now = 1_999) is rejected without writing m-2.
+        // Absent-guard is rejected when dedup key is already populated, without writing m-2.
         assert!(
             !cell_store
                 .put_message_with_dedup(
@@ -680,20 +690,45 @@ mod tests {
                     &mk_msg(2, "m-2"),
                     &dkey,
                     &mk_dedup(3_000, "m-2", 2),
-                    1_999
+                    None,
                 )
                 .unwrap()
         );
         assert!(cell_store.get_message(&qhash, 0, 2).unwrap().is_none());
 
-        // Exact expiry boundary (expires_at_ms == now == 2_000) is claimable, and racing writers
-        // at the boundary serialize atomically so exactly one wins.
+        // Message-key collision with a DIFFERENT dedup key is also rejected atomically (no overwrite).
+        let other_dkey = dedup_key(&qhash, "", "dup-other");
+        assert!(
+            !cell_store
+                .put_message_with_dedup(
+                    &qhash,
+                    &mk_msg(1, "m-collide"),
+                    &other_dkey,
+                    &mk_dedup(3_000, "m-collide", 1),
+                    None,
+                )
+                .unwrap()
+        );
+        assert_eq!(
+            cell_store
+                .get_message(&qhash, 0, 1)
+                .unwrap()
+                .unwrap()
+                .message_id,
+            "m-1"
+        );
+        assert!(cell_store.get_dedup(&other_dkey).unwrap().is_none());
+
+        // Racing writers attempting CAS replacement against the exact observed expired bytes
+        // serialize atomically so exactly one wins.
+        let (_, expired_raw) = cell_store.get_dedup_raw(&dkey).unwrap().unwrap();
         let barrier = Arc::new(std::sync::Barrier::new(6));
         let mut handles = Vec::new();
         for idx in 0..6u64 {
             let cs =
                 CellDurableStore::new(Arc::clone(&store), Arc::clone(&slab) as Arc<dyn SlabPort>);
             let dk = dkey.clone();
+            let raw = expired_raw.clone();
             let b = Arc::clone(&barrier);
             handles.push(std::thread::spawn(move || {
                 let seq = 10 + idx;
@@ -704,7 +739,7 @@ mod tests {
                 (
                     seq,
                     id,
-                    cs.put_message_with_dedup(&qhash, &msg, &dk, &rec, 2_000)
+                    cs.put_message_with_dedup(&qhash, &msg, &dk, &rec, Some(&raw))
                         .unwrap(),
                 )
             }));
