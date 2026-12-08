@@ -89,10 +89,30 @@ impl ObjectService for MemObjects {
             .ok_or(Error::NotFound)?;
         Ok(())
     }
-    fn list_objects(&self, _: DatasetId, _: &str, _: Option<&str>, _: usize) -> Result<ObjectPage> {
+    fn list_objects(
+        &self,
+        ds: DatasetId,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<ObjectPage> {
+        let rows = self.0.lock();
+        let mut remaining = rows.iter().filter(|((dataset, key), _)| {
+            *dataset == ds && key.starts_with(prefix) && after.is_none_or(|a| key.as_str() > a)
+        });
+        let objects: Vec<_> = remaining
+            .by_ref()
+            .take(limit)
+            .map(|((_, key), bytes)| test_object_info(ds, key.clone(), bytes))
+            .collect();
+        let next_cursor = if remaining.next().is_some() {
+            objects.last().map(|object| object.key.clone())
+        } else {
+            None
+        };
         Ok(ObjectPage {
-            objects: Vec::new(),
-            next_cursor: None,
+            objects,
+            next_cursor,
         })
     }
     fn rename_object(&self, _: DatasetId, _: &str, _: &str) -> Result<()> {
@@ -168,8 +188,7 @@ impl s3::CredentialProvider for AuthorityS3Provider {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn presign_object_issues_sts_sigv4_urls_verified_natively_by_s3_gateway() {
+async fn admin_session() -> (Arc<Authority>, UserHttpAuth) {
     let mut auth_cfg = auth::Config::new("http://127.0.0.1:8080").unwrap();
     auth_cfg.network.allow_insecure_loopback = true;
     auth_cfg.providers.bootstrap_admin_password =
@@ -187,13 +206,100 @@ async fn presign_object_issues_sts_sigv4_urls_verified_natively_by_s3_gateway() 
         .await
         .unwrap();
     let user_auth = UserHttpAuth {
-        principal: admin_sess.principal.clone(),
-        cookie: admin_sess.cookie.clone(),
-        csrf_token: admin_sess.csrf_token.clone(),
+        principal: admin_sess.principal,
+        cookie: admin_sess.cookie,
+        csrf_token: admin_sess.csrf_token,
         signing_access_key: None,
         signing_credential: None,
         authz_principal: None,
     };
+    (authority, user_auth)
+}
+
+fn user_ops(
+    authority: Arc<Authority>,
+    objects: Arc<MemObjects>,
+    s3: Option<String>,
+) -> UserOpsService {
+    let lo = SocketAddr::from((Ipv4Addr::LOCALHOST, 7000));
+    let pool = AgentPool::direct(
+        AgentEndpoint::direct(lo),
+        crate::test_mtls::get().pool_cfg(),
+    )
+    .unwrap();
+    let p2 = pool.clone();
+    let dir: Arc<dyn Directory> = Arc::new(StaticBuckets);
+    UserOpsService::new(UserOpsParams {
+        authority,
+        ops: Arc::new(
+            OpsProxyService::new(
+                Arc::new(ClusterProvider::new(pool.clone(), None)),
+                None,
+                true,
+            )
+            .unwrap(),
+        ),
+        bucket_storage: Arc::new(RemoteBucketStorage::new(Arc::clone(&dir), objects)),
+        file_share_storage: Arc::new(crate::user_storage::new_file_share_storage(
+            dir,
+            Arc::new(move |ds| Arc::new(p2.pooled_files(Some(ds)))),
+            "127.0.0.1".into(),
+            2049,
+        )),
+        public_origin: "http://127.0.0.1:8080".into(),
+        endpoints: UserEndpointsResponse {
+            s3,
+            table: None,
+            dynamodb: None,
+            registry: None,
+            webdav: None,
+            nfs: None,
+        },
+    })
+    .unwrap()
+}
+
+#[tokio::test]
+async fn bucket_summary_reports_totals_only_when_usage_scan_completes() {
+    let (authority, user_auth) = admin_session().await;
+    let objects = Arc::new(MemObjects::default());
+    let svc = user_ops(authority, Arc::clone(&objects), None);
+    let dataset = DatasetId(11);
+    let body = b"abc";
+    for index in 0..2048 {
+        objects
+            .put_object(
+                dataset,
+                &format!("object-{index:04}"),
+                &mut body.as_slice(),
+                ObjectCondition::Any,
+                &[],
+            )
+            .unwrap();
+    }
+
+    let complete = svc.bucket_summary(&user_auth, "bucket-a").await.unwrap();
+    assert_eq!(complete.object_count, Some(2048));
+    assert_eq!(complete.used_bytes, Some(6144));
+
+    objects
+        .put_object(
+            dataset,
+            "object-2048",
+            &mut body.as_slice(),
+            ObjectCondition::Any,
+            &[],
+        )
+        .unwrap();
+    let truncated = svc.bucket_summary(&user_auth, "bucket-a").await.unwrap();
+    let json = serde_json::to_value(truncated).unwrap();
+    assert_eq!(json.get("object_count"), Some(&serde_json::Value::Null));
+    assert_eq!(json.get("used_bytes"), Some(&serde_json::Value::Null));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn presign_object_issues_sts_sigv4_urls_verified_natively_by_s3_gateway() {
+    let (authority, user_auth) = admin_session().await;
 
     // Start a live S3 gateway using Authority as its credential provider.
     let objects = Arc::new(MemObjects::default());
@@ -221,42 +327,11 @@ async fn presign_object_issues_sts_sigv4_urls_verified_natively_by_s3_gateway() 
         }
     });
 
-    let lo = SocketAddr::from((Ipv4Addr::LOCALHOST, 7000));
-    let pool = AgentPool::direct(
-        AgentEndpoint::direct(lo),
-        crate::test_mtls::get().pool_cfg(),
-    )
-    .unwrap();
-    let p2 = pool.clone();
-    let dir: Arc<dyn Directory> = Arc::new(StaticBuckets);
-    let svc = UserOpsService::new(UserOpsParams {
-        authority: Arc::clone(&authority),
-        ops: Arc::new(
-            OpsProxyService::new(
-                Arc::new(ClusterProvider::new(pool.clone(), None)),
-                None,
-                true,
-            )
-            .unwrap(),
-        ),
-        bucket_storage: Arc::new(RemoteBucketStorage::new(Arc::clone(&dir), objects.clone())),
-        file_share_storage: Arc::new(crate::user_storage::new_file_share_storage(
-            dir,
-            Arc::new(move |ds| Arc::new(p2.pooled_files(Some(ds)))),
-            "127.0.0.1".into(),
-            2049,
-        )),
-        public_origin: "http://127.0.0.1:8080".into(),
-        endpoints: UserEndpointsResponse {
-            s3: Some(format!("http://{s3_addr}")),
-            table: None,
-            dynamodb: None,
-            registry: None,
-            webdav: None,
-            nfs: None,
-        },
-    })
-    .unwrap();
+    let svc = user_ops(
+        Arc::clone(&authority),
+        objects,
+        Some(format!("http://{s3_addr}")),
+    );
 
     let key = "dir/my file+100%.txt";
     let put_presigned = svc
@@ -339,7 +414,7 @@ async fn presign_object_issues_sts_sigv4_urls_verified_natively_by_s3_gateway() 
     let access_key = cred_param.split('/').next().unwrap();
     assert!(access_key.starts_with("ASIA"));
     authority
-        .revoke(&admin_sess.cookie, &admin_sess.csrf_token, access_key)
+        .revoke(&user_auth.cookie, &user_auth.csrf_token, access_key)
         .await
         .unwrap();
     let revoked_resp = client
