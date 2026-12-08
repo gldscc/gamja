@@ -94,6 +94,29 @@ impl TableBucket {
         rcu_full && wcu_full
     }
 
+    fn full_at(&self) -> Instant {
+        let rcu_secs = if self.rcu_rate == 0 || self.rcu_tokens + 1e-9 >= self.rcu_capacity {
+            0.0
+        } else {
+            (self.rcu_capacity - self.rcu_tokens - 1e-9).max(0.0) / (self.rcu_rate as f64)
+        };
+        let wcu_secs = if self.wcu_rate == 0 || self.wcu_tokens + 1e-9 >= self.wcu_capacity {
+            0.0
+        } else {
+            (self.wcu_capacity - self.wcu_tokens - 1e-9).max(0.0) / (self.wcu_rate as f64)
+        };
+        let secs = rcu_secs.max(wcu_secs);
+        if secs <= 0.0 || !secs.is_finite() {
+            return self.last_refill;
+        }
+        let candidate = self.last_refill + Duration::from_secs_f64(secs);
+        if self.is_full_at(candidate) {
+            candidate
+        } else {
+            candidate + Duration::from_nanos(1)
+        }
+    }
+
     fn try_consume(
         &mut self,
         table_id: TableId,
@@ -127,6 +150,10 @@ struct BucketShard {
     hard_cap: usize,
     next_prune_len: usize,
     last_prune: Option<Instant>,
+    clock_floor: Option<Instant>,
+    earliest_full_at: Option<Instant>,
+    #[cfg(test)]
+    prune_scans: u64,
 }
 
 impl BucketShard {
@@ -137,11 +164,42 @@ impl BucketShard {
             hard_cap,
             next_prune_len: prune_target,
             last_prune: None,
+            clock_floor: None,
+            earliest_full_at: None,
+            #[cfg(test)]
+            prune_scans: 0,
         }
     }
 
+    fn monotonic_now(&mut self, now: Instant) -> Instant {
+        let effective = self.clock_floor.map_or(now, |floor| floor.max(now));
+        self.clock_floor = Some(effective);
+        effective
+    }
+
+    fn note_bucket_full_at(&mut self, full_at: Instant) {
+        self.earliest_full_at = Some(
+            self.earliest_full_at
+                .map_or(full_at, |cur| cur.min(full_at)),
+        );
+    }
+
     fn prune_full(&mut self, now: Instant) {
-        self.entries.retain(|_, bucket| !bucket.is_full_at(now));
+        #[cfg(test)]
+        {
+            self.prune_scans = self.prune_scans.saturating_add(1);
+        }
+        let mut earliest_full: Option<Instant> = None;
+        self.entries.retain(|_, bucket| {
+            if bucket.is_full_at(now) {
+                false
+            } else {
+                let full_at = bucket.full_at();
+                earliest_full = Some(earliest_full.map_or(full_at, |cur| cur.min(full_at)));
+                true
+            }
+        });
+        self.earliest_full_at = earliest_full;
         self.last_prune = Some(now);
         if self.entries.capacity() > self.prune_target.saturating_mul(4)
             && self.entries.len() <= self.prune_target
@@ -160,13 +218,13 @@ impl BucketShard {
         if self.entries.len() < self.prune_target {
             return;
         }
+        if self.earliest_full_at.is_some_and(|earliest| now < earliest) {
+            return;
+        }
         let time_due = self
             .last_prune
             .is_none_or(|last| now.saturating_duration_since(last) >= burst_dur);
         if self.entries.len() >= self.next_prune_len || time_due {
-            if self.entries.len() >= self.hard_cap && self.last_prune.is_some_and(|t| now <= t) {
-                return;
-            }
             self.prune_full(now);
         }
     }
@@ -201,7 +259,11 @@ impl ShardedBucketStore {
     }
 
     fn remove(&self, table_id: TableId) {
-        self.shard_for(table_id).lock().entries.remove(&table_id);
+        let mut shard = self.shard_for(table_id).lock();
+        shard.entries.remove(&table_id);
+        if shard.entries.is_empty() {
+            shard.earliest_full_at = None;
+        }
     }
 
     #[cfg(test)]
@@ -212,6 +274,11 @@ impl ShardedBucketStore {
     #[cfg(test)]
     fn len(&self) -> usize {
         self.shards.iter().map(|s| s.0.lock().entries.len()).sum()
+    }
+
+    #[cfg(test)]
+    fn prune_scans(&self) -> u64 {
+        self.shards.iter().map(|s| s.0.lock().prune_scans).sum()
     }
 }
 
@@ -298,7 +365,7 @@ impl TableAdmissionController {
         throughput: ProvisionedThroughput,
         rcu_cost: f64,
     ) -> Result<(), DynamoError> {
-        self.admit_read_at(table_id, throughput, rcu_cost, Instant::now())
+        self.admit_tokens(table_id, throughput, rcu_cost, false, None)
     }
 
     pub fn admit_write(
@@ -307,27 +374,29 @@ impl TableAdmissionController {
         throughput: ProvisionedThroughput,
         wcu_cost: f64,
     ) -> Result<(), DynamoError> {
-        self.admit_write_at(table_id, throughput, wcu_cost, Instant::now())
+        self.admit_tokens(table_id, throughput, wcu_cost, true, None)
     }
 
-    pub fn admit_read_at(
+    #[cfg(test)]
+    pub(crate) fn admit_read_at(
         &self,
         table_id: TableId,
         throughput: ProvisionedThroughput,
         rcu_cost: f64,
         now: Instant,
     ) -> Result<(), DynamoError> {
-        self.admit_tokens(table_id, throughput, rcu_cost, false, now)
+        self.admit_tokens(table_id, throughput, rcu_cost, false, Some(now))
     }
 
-    pub fn admit_write_at(
+    #[cfg(test)]
+    pub(crate) fn admit_write_at(
         &self,
         table_id: TableId,
         throughput: ProvisionedThroughput,
         wcu_cost: f64,
         now: Instant,
     ) -> Result<(), DynamoError> {
-        self.admit_tokens(table_id, throughput, wcu_cost, true, now)
+        self.admit_tokens(table_id, throughput, wcu_cost, true, Some(now))
     }
 
     fn admit_tokens(
@@ -336,7 +405,7 @@ impl TableAdmissionController {
         throughput: ProvisionedThroughput,
         cost: f64,
         is_write: bool,
-        now: Instant,
+        explicit_now: Option<Instant>,
     ) -> Result<(), DynamoError> {
         let rcu = effective_limit(throughput.read_capacity_units, self.default_rcu);
         let wcu = effective_limit(throughput.write_capacity_units, self.default_wcu);
@@ -345,9 +414,13 @@ impl TableAdmissionController {
             return Ok(());
         }
         let mut shard = self.buckets.shard_for(table_id).lock();
+        let now = shard.monotonic_now(explicit_now.unwrap_or_else(Instant::now));
         if let Some(bucket) = shard.entries.get_mut(&table_id) {
             bucket.sync_rates(rcu, wcu, self.burst_seconds, now);
-            return bucket.try_consume(table_id, limit, cost, is_write);
+            let res = bucket.try_consume(table_id, limit, cost, is_write);
+            let full_at = bucket.full_at();
+            shard.note_bucket_full_at(full_at);
+            return res;
         }
 
         let mut bucket = TableBucket::new(rcu, wcu, self.burst_seconds, now);
@@ -359,7 +432,9 @@ impl TableAdmissionController {
                 "admission tracker capacity exceeded for table {table_id}"
             )));
         }
+        let full_at = bucket.full_at();
         shard.entries.insert(table_id, bucket);
+        shard.note_bucket_full_at(full_at);
         Ok(())
     }
 
@@ -570,6 +645,126 @@ mod tests {
         let t1 = t0 + Duration::from_secs(1);
         controller.admit_read_at(c, tp, 1.0, t1).unwrap();
         assert_eq!(controller.buckets.len(), 1);
+    }
+
+    #[test]
+    fn delayed_admission_after_prune_cannot_grant_second_burst() {
+        let controller = TableAdmissionController::with_bucket_limits(
+            32,
+            1024 * 1024,
+            0,
+            0,
+            1,
+            SHARD_COUNT,
+            SHARD_COUNT * 4,
+        )
+        .unwrap();
+        let tp = ProvisionedThroughput {
+            read_capacity_units: 1,
+            write_capacity_units: 1,
+        };
+        let t0 = Instant::now();
+        let a = TableId(0);
+        let b = TableId(SHARD_COUNT as u64);
+
+        // Exhaust table a's burst at t0.
+        controller.admit_read_at(a, tp, 1.0, t0).unwrap();
+        assert!(controller.admit_read_at(a, tp, 1.0, t0).is_err());
+
+        // At t1, a is full and another admission in shard 0 prunes it.
+        let t1 = t0 + Duration::from_secs(1);
+        controller.admit_read_at(b, tp, 1.0, t1).unwrap();
+        assert_eq!(controller.buckets.len(), 1);
+
+        // A delayed admission for a with the stale timestamp t0 recreates its
+        // bucket, but must not backdate last_refill before the prune at t1.
+        controller.admit_read_at(a, tp, 1.0, t0).unwrap();
+        assert!(controller.admit_read_at(a, tp, 1.0, t1).is_err());
+        assert!(
+            controller
+                .admit_read_at(a, tp, 1.0, t1 + Duration::from_millis(500))
+                .is_err()
+        );
+
+        // Once a full refill interval elapses after t1, a is admitted again.
+        controller
+            .admit_read_at(a, tp, 1.0, t1 + Duration::from_secs(1))
+            .unwrap();
+    }
+
+    #[test]
+    fn hard_cap_bounds_prune_scans_across_increasing_timestamps_and_recovers() {
+        // 16 shards, prune_target=16 (1/shard), hard_cap=32 (2/shard).
+        let controller = TableAdmissionController::with_bucket_limits(
+            32,
+            1024 * 1024,
+            0,
+            0,
+            1,
+            SHARD_COUNT,
+            SHARD_COUNT * 2,
+        )
+        .unwrap();
+        let tp = ProvisionedThroughput {
+            read_capacity_units: 1,
+            write_capacity_units: 1,
+        };
+        let t0 = Instant::now();
+        let a = TableId(0);
+        let b = TableId(SHARD_COUNT as u64);
+
+        // Table a consumes half its burst (refills at t0 + 500ms); table b
+        // consumes its full burst (refills at t0 + 1000ms).
+        controller.admit_read_at(a, tp, 0.5, t0).unwrap();
+        controller.admit_read_at(b, tp, 1.0, t0).unwrap();
+
+        // At t0 + 200ms, table a consumes its remaining tokens so it now
+        // refills at t0 + 1200ms while earliest_full_at is still t0 + 500ms.
+        controller
+            .admit_read_at(a, tp, 0.7, t0 + Duration::from_millis(200))
+            .unwrap();
+
+        // Repeated misses with strictly increasing timestamps before t0 + 500ms
+        // perform zero retain scans.
+        for i in 1..=20u64 {
+            let tid = TableId((SHARD_COUNT as u64) * (i + 2));
+            let ts = t0 + Duration::from_millis(200 + i * 10);
+            assert!(controller.admit_read_at(tid, tp, 1.0, ts).is_err());
+        }
+        assert_eq!(controller.buckets.prune_scans(), 0);
+
+        // At t0 + 500ms, one scan runs, retains both buckets, and advances
+        // earliest_full_at to t0 + 1000ms (table b's refill instant).
+        let probe_mid = TableId((SHARD_COUNT as u64) * 30);
+        assert!(
+            controller
+                .admit_read_at(probe_mid, tp, 1.0, t0 + Duration::from_millis(500))
+                .is_err()
+        );
+        assert_eq!(controller.buckets.prune_scans(), 1);
+
+        // Further misses with distinct increasing timestamps before t0 + 1000ms
+        // must not re-scan the shard.
+        for i in 1..=40u64 {
+            let tid = TableId((SHARD_COUNT as u64) * (i + 40));
+            let ts = t0 + Duration::from_millis(500 + i * 10);
+            assert!(controller.admit_read_at(tid, tp, 1.0, ts).is_err());
+        }
+        assert_eq!(controller.buckets.prune_scans(), 1);
+
+        // At t0 + 1000ms, table b has refilled, so a single scan evicts b and
+        // admits the new table while preserving depleted table a.
+        let c = TableId((SHARD_COUNT as u64) * 100);
+        controller
+            .admit_read_at(c, tp, 1.0, t0 + Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(controller.buckets.prune_scans(), 2);
+        assert_eq!(controller.buckets.len(), 2);
+        assert!(
+            controller
+                .admit_read_at(a, tp, 1.0, t0 + Duration::from_secs(1))
+                .is_err()
+        );
     }
 
     #[test]
