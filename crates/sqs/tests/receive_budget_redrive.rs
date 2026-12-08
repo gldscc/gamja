@@ -14,9 +14,17 @@ use contracts::{
         SqsMessageAttributeValue, SqsPort, estimate_receive_response_decoded_bytes,
     },
 };
-use model::{Error, Result, cdc::Sketch};
+use model::{
+    Error, Result,
+    cdc::Sketch,
+    time::{Clock, SystemClock},
+};
 use parking_lot::Mutex;
-use sqs::{SqsConfig, SqsEngine, SqsRpcExtension};
+use sqs::{
+    SqsConfig, SqsEngine, SqsRpcExtension,
+    catalog::QueueRecord,
+    cell::{QueueRuntime, store::CellDurableStore, wheel::TimingWheel},
+};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     io::Read,
@@ -426,4 +434,133 @@ async fn redrive_max_receive_count_one_wire_cap_preserves_deferred_messages() {
         .await
         .unwrap();
     assert!(dlq_check.messages.is_empty());
+}
+
+#[test]
+fn fifo_full_working_set_spill_and_budget_deferral_respects_resident_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let group = Group::create_image(dir.path().join("sqs-cap.img"), 64 << 20).unwrap();
+    let store = Arc::new(Store::new(group, Limits::default()).unwrap());
+    let slab: Arc<dyn SlabPort> = Arc::new(MemSlab::default());
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let now_ms = clock.now_ms();
+    let wheel = Arc::new(Mutex::new(TimingWheel::new(now_ms)));
+    let wake = Arc::new(tokio::sync::Notify::new());
+
+    let queue = QueueRecord {
+        pk: "root/cap-budget.fifo".into(),
+        namespace: "root".into(),
+        queue_name: "cap-budget.fifo".into(),
+        queue_arn: "arn:aws:sqs:us-east-1:000000000000:cap-budget.fifo".into(),
+        queue_url: "https://sqs.us-east-1.gamja.local/root/cap-budget.fifo".into(),
+        fifo: true,
+        content_based_dedup: true,
+        dedup_scope: "queue".into(),
+        fifo_throughput_limit: "perQueue".into(),
+        delay_seconds: 0,
+        max_message_size: EXTENDED_MAX_MESSAGE_SIZE,
+        message_retention_period: 300,
+        receive_wait_time_seconds: 0,
+        visibility_timeout: 30,
+        policy: None,
+        redrive_policy: Some(
+            serde_json::json!({
+                "deadLetterTargetArn": "arn:aws:sqs:us-east-1:000000000000:cap-budget-dlq.fifo",
+                "maxReceiveCount": 1
+            })
+            .to_string(),
+        ),
+        dlq_target_arn: Some("arn:aws:sqs:us-east-1:000000000000:cap-budget-dlq.fifo".into()),
+        redrive_allow_policy: None,
+        tags: BTreeMap::new(),
+        created_ts: now_ms / 1000,
+        last_modified_ts: now_ms / 1000,
+        last_purge_ms: 0,
+    };
+
+    const CAP: usize = 2;
+    const TOTAL: usize = 5;
+    let durable = CellDurableStore::new(Arc::clone(&store), Arc::clone(&slab));
+    let rt = QueueRuntime::open_with_resident_cap(
+        &queue,
+        durable,
+        Arc::clone(&wheel),
+        Arc::clone(&wake),
+        Arc::clone(&clock),
+        CAP,
+    )
+    .unwrap();
+
+    // Each 13 MiB message fits alone under the 24 MiB wire budget, while 2 messages (26 MiB)
+    // exceed it, forcing `try_receive(max=4)` to defer the 2nd candidate via `requeue_uncommitted`.
+    let pad = "x".repeat(13 * 1024 * 1024);
+    for i in 0..TOTAL {
+        rt.send_message(
+            &queue,
+            &SendMessageReq {
+                queue_url: queue.queue_url.clone(),
+                message_body: format!("fifo-{i}:{pad}"),
+                message_group_id: Some("group-cap".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+
+    assert_eq!(rt.resident_non_inflight_count(), CAP);
+    assert_eq!(rt.resident_message_count(), CAP);
+    assert_eq!(rt.approximate_counts(), (TOTAL, 0, 0));
+
+    // Drain all 5 messages with `max_number_of_messages = 4 > CAP`:
+    // - Iteration 0 exercises full working set (2/2) + durable spill + budget deferral.
+    // - Iterations 1..4 exercise partial working set (1/2) + live refill + budget deferral.
+    for expected_idx in 0..TOTAL {
+        let batch = rt
+            .try_receive(
+                &queue,
+                &ReceiveMessageReq {
+                    queue_url: queue.queue_url.clone(),
+                    max_number_of_messages: Some(4),
+                    visibility_timeout: Some(30),
+                    attribute_names: vec!["All".into()],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(batch.len(), 1, "wire budget must admit exactly 1 message");
+        assert!(
+            batch[0].body.starts_with(&format!("fifo-{expected_idx}:")),
+            "FIFO order violated at index {expected_idx}"
+        );
+        assert_eq!(
+            batch[0]
+                .attributes
+                .get("ApproximateReceiveCount")
+                .map(String::as_str),
+            Some("1"),
+            "deferred message must not advance receive_count toward maxReceiveCount=1 redrive"
+        );
+        assert!(
+            rt.resident_non_inflight_count() <= CAP,
+            "resident non-inflight count {} exceeded cap {CAP} after budget deferral at idx {expected_idx}",
+            rt.resident_non_inflight_count()
+        );
+
+        rt.delete_message(&queue, &batch[0].receipt_handle).unwrap();
+        assert!(
+            rt.resident_non_inflight_count() <= CAP,
+            "resident non-inflight count {} exceeded cap {CAP} after delete at idx {expected_idx}",
+            rt.resident_non_inflight_count()
+        );
+        assert!(
+            rt.resident_message_count() <= CAP,
+            "resident message count {} exceeded cap {CAP} after delete at idx {expected_idx}",
+            rt.resident_message_count()
+        );
+    }
+
+    assert_eq!(rt.approximate_counts(), (0, 0, 0));
+    assert_eq!(rt.resident_non_inflight_count(), 0);
+    assert_eq!(rt.resident_message_count(), 0);
+    assert_eq!(wheel.lock().active_count(), 0);
 }

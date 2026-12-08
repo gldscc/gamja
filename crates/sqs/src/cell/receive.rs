@@ -1,7 +1,7 @@
 //! ReceiveMessage, DeleteMessage, and ChangeMessageVisibility operations over sharded queue cells.
 
 use super::{
-    CellShard, MsgState, NUM_CELLS, QueueRuntime, codec::StoredMessageRecord,
+    CellShard, MsgState, NUM_CELLS, QueueRuntime, TentativePopGuard, codec::StoredMessageRecord,
     enqueue_ready_in_shard, wheel::TimerKind,
 };
 use crate::catalog::QueueRecord;
@@ -45,19 +45,31 @@ impl QueueRuntime {
                 let mut shard = self.cells[cell_idx].lock();
                 let items = pop_from_shard(&mut shard, queue.fifo, max - out.len());
                 if !items.is_empty() {
+                    shard.tentative_pop_count =
+                        shard.tentative_pop_count.saturating_add(items.len());
                     self.ready_count.fetch_sub(items.len(), Ordering::Relaxed);
                     self.inflight_count
                         .fetch_add(items.len(), Ordering::Relaxed);
                 }
+                let can_refill = shard.non_inflight_count() < self.max_resident_per_cell
+                    || shard.msgs.values().any(|m| m.state == MsgState::Delayed);
                 let need = items.len() < (max - out.len())
+                    && can_refill
                     && (shard.spill_cursor_seq.is_some() || shard.has_due_delayed_retry(now));
                 (items, need)
             };
+            let mut reservation = TentativePopGuard::new(self, cell_idx, popped.len());
             if needs_refill {
-                self.refill_cell_from_store(queue, cell_idx)?;
+                if let Err(err) = self.refill_cell_from_store(queue, cell_idx) {
+                    self.requeue_uncommitted(cell_idx, queue.fifo, &popped, &mut reservation);
+                    return Err(err);
+                }
                 let mut shard = self.cells[cell_idx].lock();
                 let more = pop_from_shard(&mut shard, queue.fifo, max - out.len() - popped.len());
                 if !more.is_empty() {
+                    shard.tentative_pop_count =
+                        shard.tentative_pop_count.saturating_add(more.len());
+                    reservation.add(more.len());
                     self.ready_count.fetch_sub(more.len(), Ordering::Relaxed);
                     self.inflight_count.fetch_add(more.len(), Ordering::Relaxed);
                     popped.extend(more);
@@ -76,6 +88,7 @@ impl QueueRuntime {
                     {
                         lane.inflight_count = lane.inflight_count.saturating_sub(1);
                     }
+                    reservation.release_in_shard(&mut shard, 1);
                     self.inflight_count.fetch_sub(1, Ordering::Relaxed);
                     continue;
                 };
@@ -86,7 +99,12 @@ impl QueueRuntime {
                     {
                         // Preserve retry state without releasing the slab payload: restore this
                         // expired message and any remaining popped messages back to Ready.
-                        self.requeue_uncommitted(cell_idx, queue.fifo, &popped[idx_pos..]);
+                        self.requeue_uncommitted(
+                            cell_idx,
+                            queue.fifo,
+                            &popped[idx_pos..],
+                            &mut reservation,
+                        );
                         return Err(err);
                     }
                     self.durable.release_payload(&stored.payload);
@@ -99,6 +117,7 @@ impl QueueRuntime {
                         {
                             lane.inflight_count = lane.inflight_count.saturating_sub(1);
                         }
+                        reservation.release_in_shard(&mut shard, 1);
                     }
                     self.inflight_count.fetch_sub(1, Ordering::Relaxed);
                     continue;
@@ -142,7 +161,12 @@ impl QueueRuntime {
                     .try_admit(&candidate)
                     .map_err(SqsError::from_model_error)?
                 {
-                    self.requeue_uncommitted(cell_idx, queue.fifo, &popped[idx_pos..]);
+                    self.requeue_uncommitted(
+                        cell_idx,
+                        queue.fifo,
+                        &popped[idx_pos..],
+                        &mut reservation,
+                    );
                     if out.is_empty() {
                         return Err(SqsError::over_limit(
                             "SQS message exceeds ReceiveMessage RPC response memory/wire budget",
@@ -167,6 +191,7 @@ impl QueueRuntime {
                         }
                     }
                     enqueue_ready_in_shard(&mut shard, queue.fifo, seq, group_id.as_deref());
+                    reservation.release_in_shard(&mut shard, 1);
                     self.inflight_count.fetch_sub(1, Ordering::Relaxed);
                     self.ready_count.fetch_add(1, Ordering::Relaxed);
                     self.waiters.notify_waiters();
@@ -189,6 +214,7 @@ impl QueueRuntime {
                     if let Some(idx) = shard.msgs.get_mut(&seq) {
                         idx.visibility_timer_id = Some(tid);
                     }
+                    reservation.release_in_shard(&mut shard, 1);
                     self.wheel_wake.notify_one();
                 }
 
@@ -203,6 +229,7 @@ impl QueueRuntime {
         cell_idx: usize,
         fifo: bool,
         items: &[(u64, u64, Option<String>)],
+        reservation: &mut TentativePopGuard<'_>,
     ) {
         if items.is_empty() {
             return;
@@ -210,6 +237,7 @@ impl QueueRuntime {
         let mut restored = 0usize;
         {
             let mut shard = self.cells[cell_idx].lock();
+            reservation.release_all_in_shard(&mut shard);
             for (seq, _, group_id) in items.iter().rev() {
                 if let Some(idx) = shard.msgs.get_mut(seq)
                     && idx.state == MsgState::Inflight
