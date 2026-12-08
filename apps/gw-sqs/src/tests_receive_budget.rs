@@ -20,7 +20,7 @@ use contracts::sqs::{
     GetQueueUrlReq, GetQueueUrlResp, ListDeadLetterSourceQueuesReq, ListDeadLetterSourceQueuesResp,
     ListMessageMoveTasksReq, ListMessageMoveTasksResp, ListQueueTagsReq, ListQueueTagsResp,
     ListQueuesReq, ListQueuesResp, MAX_SQS_DECODED_BYTES, MAX_SQS_WIRE_FRAME_BYTES, PurgeQueueReq,
-    QueueAuthzInfo, ReceiveMessageReq, ReceiveMessageResp, RemovePermissionReq,
+    QueueAuthzInfo, ReceiveMessageReq, ReceiveMessageResp, RemovePermissionReq, SQS_WIRE_MAGIC,
     SendMessageBatchReq, SendMessageBatchResp, SendMessageReq, SendMessageResp,
     SetQueueAttributesReq, SqsError, SqsFuture, SqsMessage, SqsMessageAttributeValue, SqsPort,
     SqsRpcRequest, SqsRpcResponse, StartMessageMoveTaskReq, StartMessageMoveTaskResp, TagQueueReq,
@@ -28,6 +28,7 @@ use contracts::sqs::{
 };
 use http::StatusCode;
 use http_body_util::BodyExt;
+use model::binary::{Endian, seal_versioned_frame};
 use parking_lot::Mutex;
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -162,7 +163,20 @@ async fn attribute_heavy_reply_through_real_rpc_decoder_respects_budget() {
             })
             .collect(),
     });
-    let oversized_frame = Bytes::from(encode_rpc_response(&oversized_resp).unwrap());
+    assert!(
+        encode_rpc_response(&oversized_resp).is_err(),
+        "SSOT encoder must reject oversized attribute-heavy ReceiveMessageResp"
+    );
+    // Simulate a rogue peer bypassing encode_rpc_response to verify SqsRpcClient's bounded
+    // decoder still rejects pathological wire-valid frames mid-decode.
+    let raw_json = serde_json::to_vec(&oversized_resp).unwrap();
+    let oversized_frame = Bytes::from(
+        seal_versioned_frame(SQS_WIRE_MAGIC, 1, Endian::Big, 5 + raw_json.len(), |w| {
+            w.write_u8(2);
+            w.write_bytes_u32(&raw_json, MAX_SQS_WIRE_FRAME_BYTES, "sqs_rpc", Endian::Big)
+        })
+        .unwrap(),
+    );
     assert!(
         oversized_frame.len() < MAX_SQS_WIRE_FRAME_BYTES / 2,
         "wire frame {} should be far smaller than 24 MiB while decoded slots exceed {} MiB",

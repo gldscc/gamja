@@ -9,9 +9,11 @@ pub mod types;
 pub mod validation;
 
 pub use codec::{
-    MAX_SQS_DECODED_BYTES, MAX_SQS_WIRE_FRAME_BYTES, SQS_WIRE_MAGIC, SqsRpcRequest, SqsRpcResponse,
+    MAX_SQS_DECODED_BYTES, MAX_SQS_WIRE_FRAME_BYTES, ReceiveResponseBudget,
+    SQS_WIRE_FRAME_OVERHEAD_BYTES, SQS_WIRE_MAGIC, SqsRpcRequest, SqsRpcResponse,
     decode_rpc_request, decode_rpc_response, decode_rpc_response_with_limit, encode_rpc_request,
-    encode_rpc_response,
+    encode_rpc_response, estimate_receive_response_decoded_bytes,
+    estimate_sqs_message_decoded_bytes,
 };
 pub use error::{SqsError, SqsErrorCode, SqsResult};
 pub use ports::{SqsFuture, SqsPort};
