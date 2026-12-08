@@ -4,9 +4,11 @@
 use crate::{
     auth_sigv4::{SigV4Credentials, SigV4Request, SigV4Verifier, SqsAuthContext, sign_v4},
     config::{
-        MAX_BODY_BYTES_CEILING, MAX_INFLIGHT_BODY_BYTES_CEILING, MIN_BODY_BYTES, SqsGatewayConfig,
+        MAX_BODY_BYTES_CEILING, MAX_INFLIGHT_BODY_BYTES_CEILING,
+        MAX_INFLIGHT_RESPONSE_BYTES_CEILING, MIN_BODY_BYTES, MIN_INFLIGHT_RESPONSE_BYTES,
+        SqsGatewayConfig, default_max_inflight_response_bytes,
     },
-    error::SQS_JSON_CONTENT_TYPE,
+    error::{SQS_JSON_CONTENT_TYPE, SqsWireFormat},
     gateway::router::{SqsGatewayApp, SqsGatewayLimits, serve_http},
 };
 use contracts::sqs::{
@@ -20,10 +22,12 @@ use contracts::sqs::{
     ListQueuesReq, ListQueuesResp, MessageMoveTaskInfo, PurgeQueueReq, QueueAuthzInfo,
     ReceiveMessageReq, ReceiveMessageResp, RemovePermissionReq, SendMessageBatchReq,
     SendMessageBatchResp, SendMessageBatchResultEntry, SendMessageReq, SendMessageResp,
-    SetQueueAttributesReq, SqsError, SqsFuture, SqsMessage, SqsPort, StartMessageMoveTaskReq,
-    StartMessageMoveTaskResp, TagQueueReq, UntagQueueReq, parse_queue_url_parts,
+    SetQueueAttributesReq, SqsError, SqsFuture, SqsMessage, SqsPort, SqsRpcRequest,
+    StartMessageMoveTaskReq, StartMessageMoveTaskResp, TagQueueReq, UntagQueueReq,
+    parse_queue_url_parts,
 };
-use http::{HeaderMap, HeaderValue};
+use http::{HeaderMap, HeaderValue, StatusCode};
+use http_body_util::BodyExt;
 use parking_lot::Mutex;
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
@@ -33,7 +37,7 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::watch,
+    sync::{oneshot, watch},
 };
 
 #[derive(Default)]
@@ -51,6 +55,7 @@ struct QueueEntry {
 #[derive(Default)]
 struct StubSqsBackend {
     queues: Mutex<HashMap<String, QueueEntry>>,
+    receive_pause: Mutex<Option<oneshot::Receiver<()>>>,
 }
 
 impl StubSqsBackend {
@@ -238,6 +243,10 @@ impl SqsPort for StubSqsBackend {
         req: &'a ReceiveMessageReq,
     ) -> SqsFuture<'a, ReceiveMessageResp> {
         Box::pin(async move {
+            let pause = self.receive_pause.lock().take();
+            if let Some(pause) = pause {
+                pause.await.unwrap();
+            }
             let k = Self::key(&req.queue_url)?;
             let max = req.max_number_of_messages.unwrap_or(1) as usize;
             let mut g = self.queues.lock();
@@ -531,6 +540,9 @@ fn config_env_overrides_and_validation() {
         "GAMJA_SQS_REGION" => Some("ap-northeast-2".into()),
         "GAMJA_SQS_MAX_BODY_BYTES" => Some("65536".into()),
         "GAMJA_SQS_MAX_INFLIGHT_BODY_BYTES" => Some("131072".into()),
+        model::env::SQS_MAX_INFLIGHT_RESPONSE_BYTES => {
+            Some(MIN_INFLIGHT_RESPONSE_BYTES.to_string())
+        }
         "GAMJA_SQS_BODY_READ_TIMEOUT_SECONDS" => Some("5".into()),
         _ => None,
     })
@@ -539,6 +551,7 @@ fn config_env_overrides_and_validation() {
     assert_eq!(cfg.region, "ap-northeast-2");
     assert_eq!(cfg.max_body_bytes, 65_536);
     assert_eq!(cfg.max_inflight_body_bytes, 131_072);
+    assert_eq!(cfg.max_inflight_response_bytes, MIN_INFLIGHT_RESPONSE_BYTES);
     assert_eq!(cfg.body_read_timeout_seconds, 5);
 
     // Reject below minimum single-request body limit.
@@ -570,6 +583,20 @@ fn config_env_overrides_and_validation() {
     };
     assert!(bad.validate().is_err());
 
+    for max_inflight_response_bytes in [
+        MIN_INFLIGHT_RESPONSE_BYTES - 1,
+        MAX_INFLIGHT_RESPONSE_BYTES_CEILING + 1,
+    ] {
+        assert!(
+            SqsGatewayConfig {
+                max_inflight_response_bytes,
+                ..Default::default()
+            }
+            .validate()
+            .is_err()
+        );
+    }
+
     // Reject zero body-read timeout or body-read timeout exceeding request timeout.
     let bad = SqsGatewayConfig {
         body_read_timeout_seconds: 0,
@@ -586,6 +613,98 @@ fn config_env_overrides_and_validation() {
 }
 
 #[tokio::test]
+async fn receive_budget_admits_before_backend_and_tracks_emitted_bytes() {
+    let backend = Arc::new(StubSqsBackend::default());
+    let (resume, pause) = oneshot::channel();
+    *backend.receive_pause.lock() = Some(pause);
+    let created = backend
+        .create_queue(&CreateQueueReq {
+            queue_name: "receive-budget".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let queue_key = StubSqsBackend::key(&created.queue_url).unwrap();
+    let messages = ['"', 'x', 'y']
+        .into_iter()
+        .map(|ch| SqsMessage {
+            body: ch.to_string().repeat(if ch == '"' {
+                3 * 1024 * 1024
+            } else {
+                8 * 1024 * 1024
+            }),
+            ..Default::default()
+        })
+        .collect();
+    backend.queues.lock().get_mut(&queue_key).unwrap().msgs = messages;
+
+    let verifier = Arc::new(SigV4Verifier::new("us-east-1", 300, None).unwrap());
+    let app = SqsGatewayApp::new(
+        backend.clone(),
+        verifier,
+        SqsGatewayLimits {
+            max_active_requests: 4,
+            max_body_bytes: 4096,
+            max_inflight_body_bytes: 4096,
+            max_inflight_response_bytes: MIN_INFLIGHT_RESPONSE_BYTES,
+            body_read_timeout: Duration::from_secs(5),
+            request_timeout: Duration::from_secs(10),
+        },
+    );
+    let receive = |fmt| {
+        app.execute_request(
+            SqsRpcRequest::ReceiveMessage(ReceiveMessageReq {
+                queue_url: created.queue_url.clone(),
+                ..Default::default()
+            }),
+            "ReceiveMessage",
+            fmt,
+            "budget-test",
+        )
+    };
+    let first = receive(SqsWireFormat::QueryXml);
+    tokio::pin!(first);
+    let rejected = tokio::select! {
+        biased;
+        _ = &mut first => panic!("first receive must wait for the backend"),
+        rejected = receive(SqsWireFormat::Json10) => rejected,
+    };
+    assert_eq!(rejected.status(), StatusCode::FORBIDDEN);
+    assert_eq!(backend.queues.lock()[&queue_key].msgs.len(), 3);
+
+    resume.send(()).unwrap();
+    let xml = first.await;
+    assert_eq!(xml.status(), StatusCode::OK);
+    let bytes = xml
+        .into_body()
+        .frame()
+        .await
+        .unwrap()
+        .unwrap()
+        .into_data()
+        .unwrap();
+    assert!(bytes.len() > 18 * 1024 * 1024);
+
+    let rejected = receive(SqsWireFormat::Json10).await;
+    assert_eq!(rejected.status(), StatusCode::FORBIDDEN);
+    assert_eq!(rejected.headers()["x-amzn-query-error"], "OverLimit;Sender");
+
+    drop(bytes);
+    let json = receive(SqsWireFormat::Json10).await;
+    assert_eq!(json.status(), StatusCode::OK);
+    let bytes = json
+        .into_body()
+        .frame()
+        .await
+        .unwrap()
+        .unwrap()
+        .into_data()
+        .unwrap();
+    assert!(bytes.len() > 8 * 1024 * 1024);
+    assert!(backend.queues.lock()[&queue_key].msgs.is_empty());
+}
+
+#[tokio::test]
 async fn dual_wire_json_and_query_xml_conformance_over_http() {
     let backend: Arc<dyn SqsPort> = Arc::new(StubSqsBackend::default());
     let (authority, ak, sk) = make_sqs_test_authority().await;
@@ -597,6 +716,7 @@ async fn dual_wire_json_and_query_xml_conformance_over_http() {
             max_active_requests: 32,
             max_body_bytes: 4 * 1024 * 1024,
             max_inflight_body_bytes: 16 * 1024 * 1024,
+            max_inflight_response_bytes: default_max_inflight_response_bytes(),
             body_read_timeout: Duration::from_secs(5),
             request_timeout: Duration::from_secs(10),
         },
@@ -952,6 +1072,7 @@ async fn pre_auth_slow_and_chunked_incomplete_bodies_timeout_and_release_resourc
             max_active_requests: 4,
             max_body_bytes: 4096,
             max_inflight_body_bytes: 8192,
+            max_inflight_response_bytes: default_max_inflight_response_bytes(),
             body_read_timeout: Duration::from_millis(120),
             request_timeout: Duration::from_secs(5),
         },
@@ -1023,6 +1144,7 @@ async fn pre_auth_max_size_body_succeeds_and_oversized_rejected_without_leaking_
             max_active_requests: 4,
             max_body_bytes: max_body,
             max_inflight_body_bytes: 8192,
+            max_inflight_response_bytes: default_max_inflight_response_bytes(),
             body_read_timeout: Duration::from_secs(2),
             request_timeout: Duration::from_secs(5),
         },
@@ -1107,6 +1229,7 @@ async fn concurrent_aggregate_body_budget_enforces_ceiling_across_cancel_and_tim
             max_active_requests: 8,
             max_body_bytes: 4096,
             max_inflight_body_bytes: 8192,
+            max_inflight_response_bytes: default_max_inflight_response_bytes(),
             body_read_timeout: Duration::from_millis(250),
             request_timeout: Duration::from_secs(5),
         },

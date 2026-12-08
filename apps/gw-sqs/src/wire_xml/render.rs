@@ -1,227 +1,235 @@
 //! Legacy `2012-11-05` AWS SQS XML response builder.
 
-use base64::{Engine, engine::general_purpose::STANDARD as B64};
+use base64::{display::Base64Display, engine::general_purpose::STANDARD as B64};
 use contracts::sqs::{BatchResultErrorEntry, SqsMessage, SqsMessageAttributeValue, SqsRpcResponse};
-use model::encoding::xml_escape;
-use std::fmt::Write;
+use model::encoding::write_xml_escaped;
+use std::io::{self, Write};
 
 const SQS_XMLNS: &str = "http://queue.amazonaws.com/doc/2012-11-05/";
 
-fn wrap_response(op: &str, result_xml: &str, req_id: &str) -> Vec<u8> {
-    format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
-<{op}Response xmlns=\"{SQS_XMLNS}\">\
-{result_xml}\
-<ResponseMetadata><RequestId>{}</RequestId></ResponseMetadata>\
-</{op}Response>",
-        xml_escape(req_id)
-    )
-    .into_bytes()
+fn tag(out: &mut impl Write, name: &str, value: &str) -> io::Result<()> {
+    write!(out, "<{name}>")?;
+    write_xml_escaped(out, value)?;
+    write!(out, "</{name}>")
 }
 
-fn tag(name: &str, value: &str) -> String {
-    format!("<{name}>{}</{name}>", xml_escape(value))
-}
-
-fn push_msg_attrs(out: &mut String, name: &str, value: &SqsMessageAttributeValue) {
-    let _ = write!(
-        out,
-        "<MessageAttribute><Name>{}</Name><Value>",
-        xml_escape(name)
-    );
-    out.push_str(&tag("DataType", &value.data_type));
+fn write_msg_attr(
+    out: &mut impl Write,
+    name: &str,
+    value: &SqsMessageAttributeValue,
+) -> io::Result<()> {
+    out.write_all(b"<MessageAttribute>")?;
+    tag(out, "Name", name)?;
+    out.write_all(b"<Value>")?;
+    tag(out, "DataType", &value.data_type)?;
     if let Some(ref s) = value.string_value {
-        out.push_str(&tag("StringValue", s));
+        tag(out, "StringValue", s)?;
     }
     if let Some(ref b) = value.binary_value {
-        out.push_str(&tag("BinaryValue", &B64.encode(b)));
+        write!(
+            out,
+            "<BinaryValue>{}</BinaryValue>",
+            Base64Display::new(b, &B64)
+        )?;
     }
-    out.push_str("</Value></MessageAttribute>");
+    out.write_all(b"</Value></MessageAttribute>")
 }
 
-fn push_batch_errors(out: &mut String, failed: &[BatchResultErrorEntry]) {
+fn write_batch_errors(out: &mut impl Write, failed: &[BatchResultErrorEntry]) -> io::Result<()> {
     for f in failed {
-        out.push_str("<BatchResultErrorEntry>");
-        out.push_str(&tag("Id", &f.id));
-        out.push_str(&tag("SenderFault", &f.sender_fault.to_string()));
-        out.push_str(&tag("Code", &f.code));
-        out.push_str(&tag("Message", &f.message));
-        out.push_str("</BatchResultErrorEntry>");
+        out.write_all(b"<BatchResultErrorEntry>")?;
+        tag(out, "Id", &f.id)?;
+        tag(out, "SenderFault", &f.sender_fault.to_string())?;
+        tag(out, "Code", &f.code)?;
+        tag(out, "Message", &f.message)?;
+        out.write_all(b"</BatchResultErrorEntry>")?;
     }
+    Ok(())
 }
 
-fn encode_message_xml(m: &SqsMessage) -> String {
-    let mut out = String::from("<Message>");
-    out.push_str(&tag("MessageId", &m.message_id));
-    out.push_str(&tag("ReceiptHandle", &m.receipt_handle));
-    out.push_str(&tag("MD5OfBody", &m.md5_of_body));
-    out.push_str(&tag("Body", &m.body));
+fn write_message(out: &mut impl Write, m: &SqsMessage) -> io::Result<()> {
+    out.write_all(b"<Message>")?;
+    tag(out, "MessageId", &m.message_id)?;
+    tag(out, "ReceiptHandle", &m.receipt_handle)?;
+    tag(out, "MD5OfBody", &m.md5_of_body)?;
+    tag(out, "Body", &m.body)?;
     for (k, v) in &m.attributes {
-        out.push_str("<Attribute>");
-        out.push_str(&tag("Name", k));
-        out.push_str(&tag("Value", v));
-        out.push_str("</Attribute>");
+        out.write_all(b"<Attribute>")?;
+        tag(out, "Name", k)?;
+        tag(out, "Value", v)?;
+        out.write_all(b"</Attribute>")?;
     }
     if let Some(ref md5) = m.md5_of_message_attributes {
-        out.push_str(&tag("MD5OfMessageAttributes", md5));
+        tag(out, "MD5OfMessageAttributes", md5)?;
     }
     for (k, v) in &m.message_attributes {
-        push_msg_attrs(&mut out, k, v);
+        write_msg_attr(out, k, v)?;
     }
-    out.push_str("</Message>");
-    out
+    out.write_all(b"</Message>")
 }
 
 /// Encode [`SqsRpcResponse`] into an AWS `2012-11-05` Query XML response document.
-pub fn encode_xml_response(op: &str, resp: &SqsRpcResponse, req_id: &str) -> Vec<u8> {
-    let mut inner = String::new();
+pub fn encode_xml_response(
+    out: &mut impl Write,
+    op: &str,
+    resp: &SqsRpcResponse,
+    req_id: &str,
+) -> io::Result<()> {
+    write!(
+        out,
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+<{op}Response xmlns=\"{SQS_XMLNS}\">"
+    )?;
     match resp {
-        SqsRpcResponse::Ack => return wrap_response(op, "", req_id),
         SqsRpcResponse::CreateQueue(r) => {
-            inner.push_str("<CreateQueueResult>");
-            inner.push_str(&tag("QueueUrl", &r.queue_url));
-            inner.push_str("</CreateQueueResult>");
+            out.write_all(b"<CreateQueueResult>")?;
+            tag(out, "QueueUrl", &r.queue_url)?;
+            out.write_all(b"</CreateQueueResult>")?;
         }
         SqsRpcResponse::GetQueueUrl(r) => {
-            inner.push_str("<GetQueueUrlResult>");
-            inner.push_str(&tag("QueueUrl", &r.queue_url));
-            inner.push_str("</GetQueueUrlResult>");
+            out.write_all(b"<GetQueueUrlResult>")?;
+            tag(out, "QueueUrl", &r.queue_url)?;
+            out.write_all(b"</GetQueueUrlResult>")?;
         }
         SqsRpcResponse::GetQueueAttributes(r) => {
-            inner.push_str("<GetQueueAttributesResult>");
+            out.write_all(b"<GetQueueAttributesResult>")?;
             for (k, v) in &r.attributes {
-                inner.push_str("<Attribute>");
-                inner.push_str(&tag("Name", k));
-                inner.push_str(&tag("Value", v));
-                inner.push_str("</Attribute>");
+                out.write_all(b"<Attribute>")?;
+                tag(out, "Name", k)?;
+                tag(out, "Value", v)?;
+                out.write_all(b"</Attribute>")?;
             }
-            inner.push_str("</GetQueueAttributesResult>");
+            out.write_all(b"</GetQueueAttributesResult>")?;
         }
         SqsRpcResponse::ListQueues(r) => {
-            inner.push_str("<ListQueuesResult>");
+            out.write_all(b"<ListQueuesResult>")?;
             for u in &r.queue_urls {
-                inner.push_str(&tag("QueueUrl", u));
+                tag(out, "QueueUrl", u)?;
             }
             if let Some(ref t) = r.next_token {
-                inner.push_str(&tag("NextToken", t));
+                tag(out, "NextToken", t)?;
             }
-            inner.push_str("</ListQueuesResult>");
+            out.write_all(b"</ListQueuesResult>")?;
         }
         SqsRpcResponse::SendMessage(r) => {
-            inner.push_str("<SendMessageResult>");
-            inner.push_str(&tag("MessageId", &r.message_id));
-            inner.push_str(&tag("MD5OfMessageBody", &r.md5_of_message_body));
+            out.write_all(b"<SendMessageResult>")?;
+            tag(out, "MessageId", &r.message_id)?;
+            tag(out, "MD5OfMessageBody", &r.md5_of_message_body)?;
             if let Some(ref a) = r.md5_of_message_attributes {
-                inner.push_str(&tag("MD5OfMessageAttributes", a));
+                tag(out, "MD5OfMessageAttributes", a)?;
             }
             if let Some(ref s) = r.md5_of_message_system_attributes {
-                inner.push_str(&tag("MD5OfMessageSystemAttributes", s));
+                tag(out, "MD5OfMessageSystemAttributes", s)?;
             }
             if let Some(ref seq) = r.sequence_number {
-                inner.push_str(&tag("SequenceNumber", seq));
+                tag(out, "SequenceNumber", seq)?;
             }
-            inner.push_str("</SendMessageResult>");
+            out.write_all(b"</SendMessageResult>")?;
         }
         SqsRpcResponse::SendMessageBatch(r) => {
-            inner.push_str("<SendMessageBatchResult>");
+            out.write_all(b"<SendMessageBatchResult>")?;
             for e in &r.successful {
-                inner.push_str("<SendMessageBatchResultEntry>");
-                inner.push_str(&tag("Id", &e.id));
-                inner.push_str(&tag("MessageId", &e.message_id));
-                inner.push_str(&tag("MD5OfMessageBody", &e.md5_of_message_body));
+                out.write_all(b"<SendMessageBatchResultEntry>")?;
+                tag(out, "Id", &e.id)?;
+                tag(out, "MessageId", &e.message_id)?;
+                tag(out, "MD5OfMessageBody", &e.md5_of_message_body)?;
                 if let Some(ref a) = e.md5_of_message_attributes {
-                    inner.push_str(&tag("MD5OfMessageAttributes", a));
+                    tag(out, "MD5OfMessageAttributes", a)?;
                 }
                 if let Some(ref seq) = e.sequence_number {
-                    inner.push_str(&tag("SequenceNumber", seq));
+                    tag(out, "SequenceNumber", seq)?;
                 }
-                inner.push_str("</SendMessageBatchResultEntry>");
+                out.write_all(b"</SendMessageBatchResultEntry>")?;
             }
-            push_batch_errors(&mut inner, &r.failed);
-            inner.push_str("</SendMessageBatchResult>");
+            write_batch_errors(out, &r.failed)?;
+            out.write_all(b"</SendMessageBatchResult>")?;
         }
         SqsRpcResponse::ReceiveMessage(r) => {
-            inner.push_str("<ReceiveMessageResult>");
+            out.write_all(b"<ReceiveMessageResult>")?;
             for m in &r.messages {
-                inner.push_str(&encode_message_xml(m));
+                write_message(out, m)?;
             }
-            inner.push_str("</ReceiveMessageResult>");
+            out.write_all(b"</ReceiveMessageResult>")?;
         }
         SqsRpcResponse::DeleteMessageBatch(r) => {
-            inner.push_str("<DeleteMessageBatchResult>");
+            out.write_all(b"<DeleteMessageBatchResult>")?;
             for e in &r.successful {
-                inner.push_str("<DeleteMessageBatchResultEntry>");
-                inner.push_str(&tag("Id", &e.id));
-                inner.push_str("</DeleteMessageBatchResultEntry>");
+                out.write_all(b"<DeleteMessageBatchResultEntry>")?;
+                tag(out, "Id", &e.id)?;
+                out.write_all(b"</DeleteMessageBatchResultEntry>")?;
             }
-            push_batch_errors(&mut inner, &r.failed);
-            inner.push_str("</DeleteMessageBatchResult>");
+            write_batch_errors(out, &r.failed)?;
+            out.write_all(b"</DeleteMessageBatchResult>")?;
         }
         SqsRpcResponse::ChangeMessageVisibilityBatch(r) => {
-            inner.push_str("<ChangeMessageVisibilityBatchResult>");
+            out.write_all(b"<ChangeMessageVisibilityBatchResult>")?;
             for e in &r.successful {
-                inner.push_str("<ChangeMessageVisibilityBatchResultEntry>");
-                inner.push_str(&tag("Id", &e.id));
-                inner.push_str("</ChangeMessageVisibilityBatchResultEntry>");
+                out.write_all(b"<ChangeMessageVisibilityBatchResultEntry>")?;
+                tag(out, "Id", &e.id)?;
+                out.write_all(b"</ChangeMessageVisibilityBatchResultEntry>")?;
             }
-            push_batch_errors(&mut inner, &r.failed);
-            inner.push_str("</ChangeMessageVisibilityBatchResult>");
+            write_batch_errors(out, &r.failed)?;
+            out.write_all(b"</ChangeMessageVisibilityBatchResult>")?;
         }
         SqsRpcResponse::ListQueueTags(r) => {
-            inner.push_str("<ListQueueTagsResult>");
+            out.write_all(b"<ListQueueTagsResult>")?;
             for (k, v) in &r.tags {
-                inner.push_str("<Tag>");
-                inner.push_str(&tag("Key", k));
-                inner.push_str(&tag("Value", v));
-                inner.push_str("</Tag>");
+                out.write_all(b"<Tag>")?;
+                tag(out, "Key", k)?;
+                tag(out, "Value", v)?;
+                out.write_all(b"</Tag>")?;
             }
-            inner.push_str("</ListQueueTagsResult>");
+            out.write_all(b"</ListQueueTagsResult>")?;
         }
         SqsRpcResponse::ListDeadLetterSourceQueues(r) => {
-            inner.push_str("<ListDeadLetterSourceQueuesResult>");
+            out.write_all(b"<ListDeadLetterSourceQueuesResult>")?;
             for u in &r.queue_urls {
-                inner.push_str(&tag("QueueUrl", u));
+                tag(out, "QueueUrl", u)?;
             }
             if let Some(ref t) = r.next_token {
-                inner.push_str(&tag("NextToken", t));
+                tag(out, "NextToken", t)?;
             }
-            inner.push_str("</ListDeadLetterSourceQueuesResult>");
+            out.write_all(b"</ListDeadLetterSourceQueuesResult>")?;
         }
         SqsRpcResponse::StartMessageMoveTask(r) => {
-            inner.push_str("<StartMessageMoveTaskResult>");
-            inner.push_str(&tag("TaskHandle", &r.task_handle));
-            inner.push_str("</StartMessageMoveTaskResult>");
+            out.write_all(b"<StartMessageMoveTaskResult>")?;
+            tag(out, "TaskHandle", &r.task_handle)?;
+            out.write_all(b"</StartMessageMoveTaskResult>")?;
         }
         SqsRpcResponse::CancelMessageMoveTask(r) => {
-            inner.push_str("<CancelMessageMoveTaskResult>");
-            inner.push_str(&tag(
+            out.write_all(b"<CancelMessageMoveTaskResult>")?;
+            tag(
+                out,
                 "ApproximateNumberOfMessagesMoved",
                 &r.approximate_number_of_messages_moved.to_string(),
-            ));
-            inner.push_str("</CancelMessageMoveTaskResult>");
+            )?;
+            out.write_all(b"</CancelMessageMoveTaskResult>")?;
         }
         SqsRpcResponse::ListMessageMoveTasks(r) => {
-            inner.push_str("<ListMessageMoveTasksResult>");
+            out.write_all(b"<ListMessageMoveTasksResult>")?;
             for t in &r.results {
-                inner.push_str("<ListMessageMoveTasksResultEntry>");
+                out.write_all(b"<ListMessageMoveTasksResultEntry>")?;
                 if let Some(ref h) = t.task_handle {
-                    inner.push_str(&tag("TaskHandle", h));
+                    tag(out, "TaskHandle", h)?;
                 }
-                inner.push_str(&tag("Status", &t.status));
-                inner.push_str(&tag("SourceArn", &t.source_arn));
+                tag(out, "Status", &t.status)?;
+                tag(out, "SourceArn", &t.source_arn)?;
                 if let Some(ref d) = t.destination_arn {
-                    inner.push_str(&tag("DestinationArn", d));
+                    tag(out, "DestinationArn", d)?;
                 }
-                inner.push_str(&tag(
+                tag(
+                    out,
                     "ApproximateNumberOfMessagesMoved",
                     &t.approximate_number_of_messages_moved.to_string(),
-                ));
-                inner.push_str(&tag("StartedTimestamp", &t.started_timestamp.to_string()));
-                inner.push_str("</ListMessageMoveTasksResultEntry>");
+                )?;
+                tag(out, "StartedTimestamp", &t.started_timestamp.to_string())?;
+                out.write_all(b"</ListMessageMoveTasksResultEntry>")?;
             }
-            inner.push_str("</ListMessageMoveTasksResult>");
+            out.write_all(b"</ListMessageMoveTasksResult>")?;
         }
-        SqsRpcResponse::GetQueueAuthzInfo(_) | SqsRpcResponse::SqsErr(_) => {}
+        SqsRpcResponse::Ack | SqsRpcResponse::GetQueueAuthzInfo(_) | SqsRpcResponse::SqsErr(_) => {}
     }
-    wrap_response(op, &inner, req_id)
+    out.write_all(b"<ResponseMetadata>")?;
+    tag(out, "RequestId", req_id)?;
+    write!(out, "</ResponseMetadata></{op}Response>")
 }

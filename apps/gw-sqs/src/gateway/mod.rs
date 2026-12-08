@@ -1,5 +1,6 @@
 //! Live stateless `gamja-gw-sqs` runtime (`:8085` HTTP/1.1 + `:9090` probes).
 
+mod response;
 pub mod router;
 
 use crate::{
@@ -81,6 +82,7 @@ impl SqsGatewayNode {
                 max_active_requests: config.max_active_requests,
                 max_body_bytes: config.max_body_bytes,
                 max_inflight_body_bytes: config.max_inflight_body_bytes,
+                max_inflight_response_bytes: config.max_inflight_response_bytes,
                 body_read_timeout: Duration::from_secs(config.body_read_timeout_seconds),
                 request_timeout: Duration::from_secs(config.request_timeout_seconds),
             },
