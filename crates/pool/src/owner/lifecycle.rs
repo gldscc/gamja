@@ -140,6 +140,7 @@ impl Pool {
                 "Pool has no shared approval binding".into(),
             ));
         }
+        approve_store_backings(&store)?;
         let pool = Self::from_open_store_with_slab(store, approval_dir, fabric)?;
         let instance = pool.shared_binding()?;
         let lanes = pool.open_settled_lanes(instance)?;
@@ -150,7 +151,6 @@ impl Pool {
 
     pub fn open_store(group: Group, limits: Limits) -> Result<Arc<Store>> {
         let store = Arc::new(Store::new(group, limits)?);
-        approve_store_backings(&store)?;
         format::check(store.get(FORMAT_KEY)?.as_deref())?;
         Ok(store)
     }
@@ -161,7 +161,6 @@ impl Pool {
         profile: &volume::StoreRuntimeProfile,
     ) -> Result<Arc<Store>> {
         let store = Arc::new(Store::new_with_profile(group, limits, profile)?);
-        approve_store_backings(&store)?;
         format::check(store.get(FORMAT_KEY)?.as_deref())?;
         Ok(store)
     }
@@ -386,7 +385,7 @@ fn open_pool_slab_fabric(
     )?))
 }
 
-fn approve_store_backings(store: &Store) -> Result<()> {
+pub(crate) fn approve_store_backings(store: &Store) -> Result<()> {
     let backings = store.stable_backing_ids()?.ok_or_else(|| {
         Error::Conflict("opened Store backing devices have unknown identities".into())
     })?;
