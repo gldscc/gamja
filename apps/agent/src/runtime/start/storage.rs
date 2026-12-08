@@ -9,7 +9,9 @@ use gateway_kit::ShutdownSignal;
 use model::{DatasetId, Error, Result};
 use parking_lot::Mutex;
 use std::{sync::Arc, time::Duration};
-use transport::{BootstrapHandle, PkiMaterial, ServerHandle, TlsReloadCallback, bootstrap};
+use transport::{
+    BootstrapHandle, DirectPeerPool, PkiMaterial, ServerHandle, TlsReloadCallback, bootstrap,
+};
 
 pub(super) struct StoragePlane {
     pub(super) zero_knob: ZeroKnobRuntimeTuning,
@@ -18,6 +20,7 @@ pub(super) struct StoragePlane {
     pub(super) bootstrap_handle: Option<BootstrapHandle>,
     pub(super) pki_material: Option<PkiMaterial>,
     pub(super) static_tls: Option<StaticTlsPem>,
+    pub(super) peer_pool: Arc<DirectPeerPool>,
     pub(super) slab_plane: Arc<SlabPlane>,
     pub(super) placement_policy: Arc<ArcSwap<placement::PlacementPolicy>>,
     pub(super) pool_id: [u8; 16],
@@ -69,20 +72,20 @@ pub(super) fn open_storage_plane(config: &AgentConfig) -> Result<StoragePlane> {
 
     let server_slot: Arc<Mutex<Option<ServerHandle>>> = Arc::new(Mutex::new(None));
     let repl_slot: Arc<Mutex<Option<Arc<ReplicationCluster>>>> = Arc::new(Mutex::new(None));
-    let slab_slot: Arc<Mutex<Option<Arc<SlabPlane>>>> = Arc::new(Mutex::new(None));
+    let peer_pool_slot: Arc<Mutex<Option<Arc<DirectPeerPool>>>> = Arc::new(Mutex::new(None));
     let reload_slot = server_slot.clone();
     let reload_repl = repl_slot.clone();
-    let reload_slab = slab_slot.clone();
+    let reload_pool = peer_pool_slot.clone();
     let on_tls_reload: TlsReloadCallback = Arc::new(move |cert, key, ca| {
         let guard = reload_slot.lock();
         if let Some(server) = guard.as_ref() {
             server.reload_tls(cert, key, ca)?;
         }
+        if let Some(pool) = reload_pool.lock().as_ref() {
+            pool.reload_mtls(ca, cert, key)?;
+        }
         if let Some(repl) = reload_repl.lock().as_ref() {
             repl.update_tls(ca, cert, key);
-        }
-        if let Some(slab) = reload_slab.lock().as_ref() {
-            slab.transport.reload_mtls(ca, cert, key)?;
         }
         Ok(())
     });
@@ -180,15 +183,19 @@ pub(super) fn open_storage_plane(config: &AgentConfig) -> Result<StoragePlane> {
             .as_ref()
             .map(|s| (s.ca.as_slice(), s.cert.as_slice(), s.key.as_slice()))
     };
+    let peer_pool = Arc::new(match tls_pem {
+        Some((ca, cert, key)) => DirectPeerPool::new_mtls(ca, cert, key)?,
+        None => DirectPeerPool::new_plaintext(),
+    });
+    *peer_pool_slot.lock() = Some(Arc::clone(&peer_pool));
     let placement_policy = Arc::new(ArcSwap::from_pointee(placement::PlacementPolicy::default()));
     let slab_plane = Arc::new(SlabPlane::open(
         config,
         &primary_store,
         pool_id,
-        tls_pem,
+        Arc::clone(&peer_pool),
         Arc::clone(&placement_policy),
     )?);
-    *slab_slot.lock() = Some(Arc::clone(&slab_plane));
 
     let primary_owner = Arc::new(pool::approval::Owner::open_bound_store_with_fabric(
         primary_store,
@@ -224,9 +231,7 @@ pub(super) fn open_storage_plane(config: &AgentConfig) -> Result<StoragePlane> {
         },
     )?);
     slab_plane.attach_microstore_router(&microstore_router);
-    for shard in microstore_router.shards().iter() {
-        slab_plane.register_local_disk(shard);
-    }
+    slab_plane.register_microstore_shards(&microstore_router);
 
     let approval_workers = {
         let shards = microstore_router.shards();
@@ -245,6 +250,7 @@ pub(super) fn open_storage_plane(config: &AgentConfig) -> Result<StoragePlane> {
         bootstrap_handle,
         pki_material,
         static_tls,
+        peer_pool,
         slab_plane,
         placement_policy,
         pool_id,

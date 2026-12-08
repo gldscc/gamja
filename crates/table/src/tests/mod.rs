@@ -1504,12 +1504,30 @@ fn sf75_sf76_sf88_streaming_median_paginated_export_zero_copy_pin_and_post_flip_
         unhealthy: false,
     };
     let targets = vec![make_target(1), make_target(2), make_target(3)];
-    let shard_tx = Arc::new(replication::slab::LocalTransport::open(
-        dir.path().join("cluster-slabs"),
-    )?);
+    let shard_tx = Arc::new(replication::slab::BlockTransport::new());
+    for i in 1..=3u8 {
+        shard_tx.open_or_format_disk(
+            contracts::replication::ReplicaId([i; 16]),
+            dir.path().join(format!("cluster-disk-{i}.img")),
+            volume::block_container::MIN_CONTAINER_CAPACITY,
+            format!("disk-{i}"),
+        )?;
+    }
     let make_fabric = |sub: &str| -> Result<Arc<replication::slab::SlabFabric>> {
+        let meta_container = volume::block_container::BlockContainer::format_file(
+            dir.path().join(format!("{sub}.img")),
+            volume::block_container::MIN_CONTAINER_CAPACITY,
+            volume::block_container::BlockContainerFormat {
+                pool_id: [1; 16],
+                replica_id: [1; 16],
+                disk_id: sub.to_owned(),
+                slab_slot_bytes: None,
+            },
+        )?;
         let mut cfg = replication::slab::SlabConfig::new(targets.clone());
-        cfg.meta_root = Some(dir.path().join(sub));
+        cfg.meta_ring = Some(Arc::clone(
+            meta_container.ring_wal(volume::block_container::RingLane::MetaWal),
+        ));
         cfg.cache_budget_bytes = 0;
         Ok(Arc::new(replication::slab::SlabFabric::new(
             cfg,

@@ -11,7 +11,7 @@ use super::{
     packer::{PackedStripe, StripePacker, replica_slab_prefix},
     reader::{ReadOpts, ReadStats, Reader},
     topology::{PlacementPlan, plan_placement_with_policy},
-    transport::{LocalTransport, ShardTransport},
+    transport::ShardTransport,
     wal::MetaWal,
     writer::{StripeDir, StripeRecord, write_packed_stripes_batch},
 };
@@ -26,7 +26,6 @@ use parking_lot::{Mutex, RwLock};
 use placement::{ClusterMap, PlacementPolicy, replication::ReplicaTarget};
 use std::{
     collections::HashSet,
-    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicU32, AtomicU64, Ordering},
@@ -50,7 +49,6 @@ pub struct SlabConfig {
     pub volume_store: Option<Arc<Store>>,
     pub max_slab_bytes: Option<u64>,
     pub fastcdc_params: FastCdcParams,
-    pub meta_root: Option<PathBuf>,
     pub meta_ring: Option<Arc<RingWal>>,
     pub placement_policy: Arc<ArcSwap<PlacementPolicy>>,
 }
@@ -67,7 +65,6 @@ impl SlabConfig {
             volume_store: None,
             max_slab_bytes: None,
             fastcdc_params: FastCdcParams::DEFAULT,
-            meta_root: None,
             meta_ring: None,
             placement_policy: Arc::new(ArcSwap::from_pointee(PlacementPolicy::default())),
         }
@@ -125,10 +122,12 @@ impl SlabFabric {
         let directory = Arc::new(StripeDir::new());
         let cas = Arc::new(CasIndex::new());
         let (wal, max_slab_id) = if let Some(ring) = &config.meta_ring {
-            let (log, max_id) = MetaWal::open_and_replay_ring(Arc::clone(ring), &directory, &cas)?;
-            (Some(log), max_id)
-        } else if let Some(root) = config.meta_root.as_deref() {
-            let (log, max_id) = MetaWal::open_and_replay(root, &directory, &cas)?;
+            let (log, max_id) = MetaWal::open_and_replay_ring(
+                Arc::clone(ring),
+                config.volume_store.as_deref(),
+                &directory,
+                &cas,
+            )?;
             (Some(log), max_id)
         } else {
             (None, 0)
@@ -190,37 +189,42 @@ impl SlabFabric {
         })
     }
 
-    /// Open a standalone single-node local-directory [`SlabFabric`] backed by
-    /// [`LocalTransport`] and a durable [`MetaWal`] inside `dir`.
-    pub fn open_local_dir(
-        dir: impl AsRef<std::path::Path>,
-        volume_store: Option<Arc<Store>>,
-    ) -> Result<Self> {
-        let dir = dir.as_ref();
-        model::fs::private_dir(dir)?;
-        let transport = Arc::new(LocalTransport::open(dir)?);
-        let target = ReplicaTarget {
-            replica: ReplicaId([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
-            pool: "local-slab".into(),
-            node: "local-node".into(),
-            zone: None,
-            rack: None,
-            backing_devices: vec!["local-slab".into()],
-            capacity_bytes: 100 * 1024 * 1024 * 1024,
-            unavailable_bytes: 0,
-            weight: 1,
-            media_class: placement::MediaClass::Nvme,
-            tier_role: placement::TierRole::Hot,
-            labels: Default::default(),
-            primary_affinity: 1,
-            draining: false,
-            unhealthy: false,
+    pub(super) fn checkpoint_wal_if_needed(&self) -> Result<()> {
+        let Some(wal) = &self.wal else {
+            return Ok(());
         };
-        let mut cfg = SlabConfig::new(vec![target]);
-        cfg.fault_tolerance = 0;
-        cfg.meta_root = Some(dir.to_path_buf());
-        cfg.volume_store = volume_store;
-        Self::new(cfg, transport)
+        let store = self.config.read().volume_store.clone();
+        wal.checkpoint_if_needed(&self.directory, &self.cas, store.as_deref())
+    }
+
+    /// Prune a retired `SlabId` once all of its physical shards have been deleted.
+    pub fn prune_retired_slab(&self, slab_id: SlabId) -> bool {
+        self.retired_slabs.write().remove(&slab_id)
+    }
+
+    /// Count of currently tracked retired slab IDs awaiting physical shard deletion.
+    pub fn retired_slab_count(&self) -> usize {
+        self.retired_slabs.read().len()
+    }
+
+    /// Current occupied bytes in the embedded `RingLane::MetaWal` (`0` when unattached).
+    pub fn meta_wal_used_bytes(&self) -> u64 {
+        self.wal.as_ref().map_or(0, MetaWal::used_bytes)
+    }
+
+    /// Data capacity in bytes of the embedded `RingLane::MetaWal` (`0` when unattached).
+    pub fn meta_wal_capacity_bytes(&self) -> u64 {
+        self.wal.as_ref().map_or(0, MetaWal::capacity_bytes)
+    }
+
+    /// Last durable checkpoint sequence of the embedded `RingLane::MetaWal`.
+    pub fn meta_wal_checkpoint_seq(&self) -> u64 {
+        self.wal.as_ref().map_or(0, MetaWal::checkpoint_seq)
+    }
+
+    /// Number of live slab IDs currently tracked in `MetaWal::logged_slabs`.
+    pub fn meta_wal_logged_slab_count(&self) -> usize {
+        self.wal.as_ref().map_or(0, MetaWal::logged_slab_count)
     }
 
     pub(super) fn new_compaction_packer(&self) -> StripePacker {
@@ -526,7 +530,7 @@ impl SlabFabric {
                 &acc.committed_with_refs,
                 pinned_hits,
             )?;
-            wal.checkpoint_if_needed(&self.directory, &self.cas)?;
+            self.checkpoint_wal_if_needed()?;
         }
         Ok(())
     }

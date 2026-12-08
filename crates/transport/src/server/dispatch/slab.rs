@@ -28,7 +28,7 @@ const MAX_HEADER_BYTES: usize = 4096;
 const MAX_STRIPE_BODY_BYTES: usize = 960 * 1024;
 const MAX_BATCH_ITEMS: usize = 4096;
 
-/// Storage-agnostic server handler implemented by `gamja-agent` over `LocalTransport`.
+/// Storage-agnostic server handler implemented by `gamja-agent` over `BlockTransport`.
 pub trait SlabRpcHandler: Send + Sync + 'static {
     fn append_stripe(
         &self,

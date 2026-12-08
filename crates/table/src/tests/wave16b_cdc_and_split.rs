@@ -186,10 +186,26 @@ impl SlabPort for RefCountSpySlab {
     }
 }
 
+fn open_cluster_block_transport(
+    root: &std::path::Path,
+    prefix: &str,
+) -> Result<Arc<replication::slab::BlockTransport>> {
+    let tx = Arc::new(replication::slab::BlockTransport::new());
+    for i in 1..=3u8 {
+        tx.open_or_format_disk(
+            contracts::replication::ReplicaId([i; 16]),
+            root.join(format!("{prefix}-disk-{i}.img")),
+            volume::block_container::MIN_CONTAINER_CAPACITY,
+            format!("{prefix}-disk-{i}"),
+        )?;
+    }
+    Ok(tx)
+}
+
 fn open_cluster_slab_fabric(
     root: &std::path::Path,
     meta_sub: &str,
-    shard_tx: &Arc<replication::slab::LocalTransport>,
+    shard_tx: &Arc<replication::slab::BlockTransport>,
 ) -> Result<Arc<replication::slab::SlabFabric>> {
     let make_target = |id: u8| placement::replication::ReplicaTarget {
         replica: contracts::replication::ReplicaId([id; 16]),
@@ -208,9 +224,21 @@ fn open_cluster_slab_fabric(
         draining: false,
         unhealthy: false,
     };
+    let meta_container = volume::block_container::BlockContainer::format_file(
+        root.join(format!("{meta_sub}.img")),
+        volume::block_container::MIN_CONTAINER_CAPACITY,
+        volume::block_container::BlockContainerFormat {
+            pool_id: [1; 16],
+            replica_id: [1; 16],
+            disk_id: meta_sub.to_owned(),
+            slab_slot_bytes: None,
+        },
+    )?;
     let mut cfg =
         replication::slab::SlabConfig::new(vec![make_target(1), make_target(2), make_target(3)]);
-    cfg.meta_root = Some(root.join(meta_sub));
+    cfg.meta_ring = Some(Arc::clone(
+        meta_container.ring_wal(volume::block_container::RingLane::MetaWal),
+    ));
     cfg.cache_budget_bytes = 0;
     Ok(Arc::new(replication::slab::SlabFabric::new(
         cfg,
@@ -222,9 +250,7 @@ fn open_cluster_slab_fabric(
 fn wave16b_zero_cdc_on_non_gsi_user_and_platform_tables_including_sync_gsi() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let store = open_store(&dir.path().join("cdc-zero.img"));
-    let shard_tx = Arc::new(replication::slab::LocalTransport::open(
-        dir.path().join("slabs"),
-    )?);
+    let shard_tx = open_cluster_block_transport(dir.path(), "slabs")?;
     let spy = RefCountSpySlab::wrap(open_cluster_slab_fabric(dir.path(), "meta", &shard_tx)?);
     let engine = TableEngine::new(Arc::clone(&store), Arc::clone(&spy) as Arc<dyn SlabPort>);
 
@@ -360,9 +386,7 @@ fn wave16b_zero_cdc_on_non_gsi_user_and_platform_tables_including_sync_gsi() -> 
 fn wave16b_decoupled_gsi_and_stream_watermarks_plus_ttl_slab_reclaim() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let store = open_store(&dir.path().join("cdc-dual-wm.img"));
-    let shard_tx = Arc::new(replication::slab::LocalTransport::open(
-        dir.path().join("slabs-wm"),
-    )?);
+    let shard_tx = open_cluster_block_transport(dir.path(), "slabs-wm")?;
     let spy = RefCountSpySlab::wrap(open_cluster_slab_fabric(dir.path(), "meta", &shard_tx)?);
     let clock_ms = Arc::new(AtomicU64::new(1_700_000_000_000));
     let clock_ref = Arc::clone(&clock_ms);
@@ -509,9 +533,7 @@ fn wave16b_decoupled_gsi_and_stream_watermarks_plus_ttl_slab_reclaim() -> Result
 #[test]
 fn wave16b_split_secondary_indexes_zero_double_pin_and_commit_failure_rollback() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let shard_tx = Arc::new(replication::slab::LocalTransport::open(
-        dir.path().join("split-sec-slabs"),
-    )?);
+    let shard_tx = open_cluster_block_transport(dir.path(), "split-sec-slabs")?;
     let src_fabric = open_cluster_slab_fabric(dir.path(), "src-meta", &shard_tx)?;
     let dst_fabric = open_cluster_slab_fabric(dir.path(), "dst-meta", &shard_tx)?;
     let src_spy = RefCountSpySlab::wrap(src_fabric);

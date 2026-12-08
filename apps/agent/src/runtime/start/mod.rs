@@ -46,6 +46,7 @@ impl AgentNode {
                 snapshot_scheduler: data.snapshot_scheduler,
                 shield: repl_shield.shield,
                 replication: repl_shield.replication,
+                peer_pool: storage.peer_pool,
                 slab_plane: storage.slab_plane,
             },
             runtime: RuntimeSupervision {

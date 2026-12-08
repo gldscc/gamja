@@ -22,7 +22,7 @@ use pool::{
     approval::{Owner, Runtime},
 };
 use replication::{
-    ApprovalApplyPort, CatchupLog, LocalTransport, QuorumConfig, QuorumCoordinator, QuorumPeer,
+    ApprovalApplyPort, BlockTransport, CatchupLog, QuorumConfig, QuorumCoordinator, QuorumPeer,
     ReplState, ReplicaApplier, ReplicatedLog, ShardAppendItem, ShardTransport, SlabConfig,
     SlabFabric,
     slab::{ErasureProfile, SlabDescribePayload},
@@ -43,7 +43,7 @@ use std::{
 use transport::{
     AgentClient, BlockClient, ClientConfig, DirectPeerPool, ExtensionRbacPolicy, MultiplexServices,
     ReplicationClient, ServerConfig, ServerHandle, SlabAppendItem, SlabRpcExtension,
-    SlabRpcHandler, bootstrap::write_pki_files_atomic, start_multiplex, start_replication,
+    SlabRpcHandler, bootstrap::write_pki_files_atomic, start_replication,
 };
 use volume::Limits;
 
@@ -222,11 +222,11 @@ impl QuorumTcpCluster {
 }
 
 pub(crate) struct CountingSlabHandler {
-    inner: Arc<LocalTransport>,
+    inner: Arc<BlockTransport>,
     reads: AtomicUsize,
 }
 impl CountingSlabHandler {
-    pub(crate) fn new(inner: Arc<LocalTransport>) -> Arc<Self> {
+    pub(crate) fn new(inner: Arc<BlockTransport>) -> Arc<Self> {
         Arc::new(Self {
             inner,
             reads: AtomicUsize::new(0),
@@ -739,21 +739,34 @@ fn tier1_quorum_fault_injection_and_tier2_lrc_12_2_2_over_tcp() -> Result<()> {
             Err(Error::Conflict(_))
         ));
     }
-    // 2. Real TCP Tier 2 LRC(12,2,2) seal + exact k/l=6 local XOR repair + 3-shard degraded read.
+    // 2. Real TCP mTLS Tier 2 LRC(12,2,2) seal + exact k/l=6 local XOR repair + 3-shard degraded read.
     {
         let dir = tempfile::tempdir()?;
+        let now = now_secs();
+        let (_, lrc_ca) = CaAuthority::generate("lrc-test-ca", now)?;
+        let lrc_ca_pem = lrc_ca.cert_pem().as_bytes().to_vec();
+        let (lrc_cert, lrc_key) = sign_leaf(&lrc_ca, now, 2, PeerRole::Agent, "lrc-agent")?;
         let (mut cs, mut ss, mut ts, mut addrs) = (vec![], vec![], vec![], HashMap::new());
         for i in 1..=16u8 {
-            let l = Arc::new(LocalTransport::open(dir.path().join(format!("s-{i:02}")))?);
+            let l = Arc::new(BlockTransport::new());
+            l.open_or_format_disk(
+                rid(i),
+                dir.path().join(format!("s-{i:02}.img")),
+                volume::block_container::MIN_CONTAINER_CAPACITY,
+                format!("s-{i:02}"),
+            )?;
             let c = CountingSlabHandler::new(l);
-            let s = start_multiplex(
-                ServerConfig::loopback(0, TOK),
+            let s = transport::start_multiplex_tls(
+                ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
                 MultiplexServices::builder()
                     .with_extension(
                         &SlabRpcExtension::new(Arc::clone(&c) as Arc<dyn SlabRpcHandler>)
                             .with_rbac(ExtensionRbacPolicy::AnyAuthenticatedPeer),
                     )?
                     .build(),
+                &lrc_cert,
+                &lrc_key,
+                &lrc_ca_pem,
             )?;
             addrs.insert(rid(i), s.address());
             ts.push(make_target(i, 4));
@@ -761,7 +774,7 @@ fn tier1_quorum_fault_injection_and_tier2_lrc_12_2_2_over_tcp() -> Result<()> {
             ss.push(Some(s));
         }
         let transport = Arc::new(TcpSlabClientTransport {
-            pool: Arc::new(DirectPeerPool::new_plaintext_with_token(TOK)),
+            pool: Arc::new(DirectPeerPool::new_mtls(&lrc_ca_pem, &lrc_cert, &lrc_key)?),
             addrs,
             timeout: Duration::from_secs(5),
         });
@@ -920,7 +933,7 @@ fn tier2_auto_seal_orphan_gc_real_tcp_and_prometheus_metrics() {
         .unwrap()
         .clone();
 
-    // Write an unreferenced orphan slab file directly onto primary's LocalTransport.
+    // Write an unreferenced orphan slab segment directly onto primary's BlockTransport.
     let orphan_slab = SlabId(0xdead_beef_0000_0001);
     let obytes = pat(64 * 1024, 0xaa);
     let mut oloc = (*stripes1[0].location).clone();
@@ -1016,4 +1029,83 @@ fn tier2_auto_seal_orphan_gc_real_tcp_and_prometheus_metrics() {
     for n in fols.into_iter().flatten() {
         n.shutdown().unwrap();
     }
+}
+
+#[test]
+fn wave17b_agent_shares_single_node_wide_direct_peer_pool_and_zero_external_slab_files()
+-> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let data_dir = dir.path().join("data");
+    fs::create_dir_all(&data_dir)?;
+
+    let mut cfg = super::base_cfg(&data_dir, false);
+    cfg.storage.media_class = placement::MediaClass::Nvme;
+    cfg.storage.nvme_shards_per_disk = 4;
+    cfg.replication = Some(gamja_agent::config::ReplicationConfig {
+        replica_id: rid(1),
+        group_id: gid(17),
+        role: gamja_agent::config::ReplicationRole::Primary,
+        term: 1,
+        shard_directory: dir.path().join("repl-shards"),
+        catchup_directory: dir.path().join("repl-clog"),
+        max_catchup_bytes: replication::DEFAULT_MAX_CATCHUP_BYTES,
+        rpc_timeout_ms: 2_000,
+        backing_devices: Vec::new(),
+        peers: Vec::new(),
+        erasure: contracts::replication::ErasureScheme::RS_2_1,
+        reconcile: contracts::replication::ReconcilePolicy::default(),
+    });
+
+    let node = AgentNode::start(cfg)?;
+    // 1. Single node-wide Arc<DirectPeerPool> SSOT shared across AgentNode, SlabPlane, and ReplicationCluster.
+    let node_pool = node.peer_pool();
+    let slab_pool = node.slab_peer_pool();
+    let repl_pool = node
+        .replication_cluster()
+        .expect("replication enabled")
+        .peer_pool()
+        .expect("replication cluster attached to node peer_pool");
+    assert!(Arc::ptr_eq(&node_pool, &slab_pool));
+    assert!(Arc::ptr_eq(&node_pool, &repl_pool));
+
+    // 2. All K=4 MicroStoreShards are deterministically registered on embedded BlockTransport.
+    let router = node.microstore_router();
+    let shards = router.shards();
+    assert_eq!(shards.len(), 4);
+    for shard in shards.iter() {
+        assert!(
+            node.local_backend().owns_replica(shard.replica_id),
+            "expected local embedded BlockTransport to own shard {} replica",
+            shard.shard_id
+        );
+    }
+
+    // 3. Round-trip write/read on SlabFabric leaves 0 external `.slab` or `.wal` files on disk.
+    let payload = vec![0x5Au8; 64 * 1024];
+    let ptr = node.slab_fabric().put(&payload)?;
+    assert_eq!(node.slab_fabric().get(&ptr)?.as_ref(), payload.as_slice());
+
+    fn walk_no_external_slab_files(root: &Path) -> Result<()> {
+        for entry in fs::read_dir(root)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.is_dir() {
+                walk_no_external_slab_files(&path)?;
+            } else {
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default();
+                assert!(
+                    !name.ends_with(".slab") && !name.ends_with(".wal"),
+                    "unexpected external slab/WAL file on disk: {}",
+                    path.display()
+                );
+            }
+        }
+        Ok(())
+    }
+    walk_no_external_slab_files(dir.path())?;
+    node.shutdown()?;
+    Ok(())
 }

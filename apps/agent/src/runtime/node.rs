@@ -36,7 +36,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use transport::{BootstrapHandle, MetricsServerHandle, ServerHandle};
+use transport::{BootstrapHandle, DirectPeerPool, MetricsServerHandle, ServerHandle};
 
 /// Static network and cluster identity of an [`AgentNode`].
 pub(super) struct AgentIdentity {
@@ -60,6 +60,7 @@ pub(super) struct DataPlaneHandles {
     pub(super) snapshot_scheduler: Arc<AgentSnapshotRuntime>,
     pub(super) shield: Arc<AgentShieldRuntime>,
     pub(super) replication: Option<Arc<ReplicationCluster>>,
+    pub(super) peer_pool: Arc<DirectPeerPool>,
     pub(super) slab_plane: Arc<SlabPlane>,
 }
 
@@ -181,8 +182,12 @@ impl AgentNode {
         &self.data.slab_plane.fabric
     }
 
-    pub fn local_transport(&self) -> Option<&Arc<replication::LocalTransport>> {
-        self.data.slab_plane.local_transport()
+    pub fn peer_pool(&self) -> Arc<DirectPeerPool> {
+        Arc::clone(&self.data.peer_pool)
+    }
+
+    pub fn slab_peer_pool(&self) -> Arc<DirectPeerPool> {
+        self.data.slab_plane.peer_pool()
     }
 
     pub fn local_backend(&self) -> &Arc<super::LocalSlabBackend> {

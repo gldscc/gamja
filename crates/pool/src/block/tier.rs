@@ -21,22 +21,9 @@ use volume::Store;
 
 #[cfg(test)]
 pub(crate) fn test_slab_port_for_store(store: &Store) -> Arc<dyn SlabPort> {
-    let root = store
-        .stats()
-        .ok()
-        .and_then(|s| s.devices.into_iter().find(|d| d.id == 0 && d.image))
-        .and_then(|d| d.path.canonicalize().ok())
-        .map(|p| {
-            let mut os = p.into_os_string();
-            os.push(".bslab");
-            std::path::PathBuf::from(os)
-        })
-        .unwrap_or_else(|| {
-            std::env::temp_dir().join(format!("gamja-bslab-{}", model::hex::encode(&store.id())))
-        });
     Arc::new(
-        replication::slab::SlabFabric::open_local_dir(&root, None)
-            .expect("test SlabFabric must open"),
+        replication::slab::SlabFabric::open_embedded_container(store.block_container(), None)
+            .expect("embedded test SlabFabric must open"),
     )
 }
 
