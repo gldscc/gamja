@@ -32,7 +32,8 @@ impl PutManifestCommand {
         let (record, memory) = gateway
             .work(move |state| {
                 let _memory = memory;
-                let record = commit_manifest(&state, &repo, reference, &bytes, media.as_deref())?;
+                let record = commit_manifest(&state, &repo, reference, &bytes, media.as_deref())
+                    .map_err(CommitError::into_wire)?;
                 Ok((record, _memory))
             })
             .await?;
@@ -61,13 +62,39 @@ fn extract_media_type(headers: &http::HeaderMap) -> Result<Option<String>> {
     Ok(Some(head.to_owned()))
 }
 
+pub(crate) enum CommitError {
+    ImmutableTag { repo: String, tag: String },
+    Wire(Error),
+}
+
+impl From<Error> for CommitError {
+    fn from(err: Error) -> Self {
+        Self::Wire(err)
+    }
+}
+
+impl CommitError {
+    pub(crate) fn into_wire(self) -> Error {
+        match self {
+            Self::ImmutableTag { repo, tag } => Error::new(
+                400,
+                "DENIED",
+                format!(
+                    "The image tag '{tag}' already exists in the '{repo}' repository and cannot be overwritten because the repository is immutable"
+                ),
+            ),
+            Self::Wire(err) => err,
+        }
+    }
+}
+
 pub(crate) fn commit_manifest(
     state: &State,
     repo: &str,
     reference: String,
     bytes: &[u8],
     media: Option<&str>,
-) -> Result<Record> {
+) -> std::result::Result<Record, CommitError> {
     let _guard = state.lock_repository(repo);
     let digest = wire::sha(bytes);
     if reference.starts_with("sha256:") && reference != digest {
@@ -75,13 +102,41 @@ pub(crate) fn commit_manifest(
             400,
             "DIGEST_INVALID",
             "manifest bytes do not match requested digest",
-        ));
+        )
+        .into());
     }
     let document = json::parse(bytes, media)?;
+    check_tag_immutability(state, repo, &reference, &digest)?;
     verify_dependencies(state, repo, &document)?;
     let record = build_record(state, repo, &digest, bytes.len() as u64, document)?;
     stage_and_publish(state, repo, reference, bytes, &record)?;
     Ok(record)
+}
+
+fn check_tag_immutability(
+    state: &State,
+    repo: &str,
+    reference: &str,
+    digest: &str,
+) -> std::result::Result<(), CommitError> {
+    if !wire::tag(reference) {
+        return Ok(());
+    }
+    let Some((repo_rec, _)) = storage::load_repo(state, repo)? else {
+        return Ok(());
+    };
+    if repo_rec.image_tag_mutability != storage::ImageTagMutability::Immutable {
+        return Ok(());
+    }
+    match super::resolve(state, repo, reference) {
+        Ok(existing) if existing.digest != digest => Err(CommitError::ImmutableTag {
+            repo: repo.to_owned(),
+            tag: reference.to_owned(),
+        }),
+        Ok(_) => Ok(()),
+        Err(err) if err.status == 404 && err.code == "MANIFEST_UNKNOWN" => Ok(()),
+        Err(err) => Err(CommitError::Wire(err)),
+    }
 }
 
 fn verify_dependencies(state: &State, repo: &str, document: &json::Document) -> Result<()> {

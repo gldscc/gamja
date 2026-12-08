@@ -2,7 +2,7 @@ use super::{
     decode, encoded, extract_val,
     gc::delete_manifest_gc,
     map_table_err, rev_from_item,
-    uploads::{clear_gc_marker, list_uploads_prefix, load_upload_kv},
+    uploads::{clear_gc_marker, for_each_upload_prefix},
 };
 use crate::{
     manifest::{Orphan, Record},
@@ -522,29 +522,23 @@ fn delete_repo_gc_markers(state: &State, repo: &str) -> Result<()> {
 }
 
 fn delete_repo_upload_markers(state: &State, repo: &str) -> Result<()> {
-    if state.tables.uploads_opt().map_err(map_table_err)?.is_none() {
-        return Ok(());
-    }
-    let keys = list_uploads_prefix(state, "upload/", MAX_QUERY_LIMIT)?;
-    for upload_key in keys {
-        let Some((upload, _)) = load_upload_kv::<Upload>(state, &upload_key)? else {
-            continue;
-        };
+    for_each_upload_prefix(state, "upload/", |upload_key, item| {
+        let (upload, _) = extract_val::<Upload>(item)?;
         if upload.repo != repo {
-            continue;
+            return Ok(());
         }
         let part_prefix = format!("part/{}/", upload.id);
-        for part_key in list_uploads_prefix(state, &part_prefix, MAX_QUERY_LIMIT)? {
-            clear_gc_marker(state, &part_key)?;
-        }
+        for_each_upload_prefix(state, &part_prefix, |part_key, _| {
+            clear_gc_marker(state, &part_key)
+        })?;
         clear_gc_marker(state, &format!("gc/{}", upload.id))?;
         clear_gc_marker(
             state,
             &format!("expiry/{:020}/{}", upload.expires, upload.id),
         )?;
         clear_gc_marker(state, &upload_key)?;
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Delete a repository catalog entry and, when `force == true`, deterministically remove all

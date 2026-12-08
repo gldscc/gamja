@@ -12,7 +12,7 @@ use model::ChunkId;
 use serde::{Deserialize, Serialize};
 
 pub(crate) use delete::{Orphan, cleanup, remove};
-pub(crate) use put::commit_manifest;
+pub(crate) use put::{CommitError, commit_manifest};
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Record {

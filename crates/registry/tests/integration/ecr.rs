@@ -1,6 +1,7 @@
 use crate::support::{IMAGE, Running, pool};
 use contracts::table::{
-    AttributeValue, KeyCondition, PlatformTableClient, PutItemReq, QueryReq, ReturnValues,
+    AttributeValue, BatchWriteOp, BatchWriteReq, BatchWriteTableOps, GetItemReq, KeyCondition,
+    KeyScalar, MAX_QUERY_LIMIT, PlatformTableClient, PutItemReq, QueryReq, ReturnValues, TableKey,
 };
 use registry::ecr::{
     AuthorizationData, ECR_CONTENT_TYPE, ECR_TARGET_PREFIX, EcrError, EcrHook, EcrRequestContext,
@@ -769,6 +770,327 @@ async fn ecr_backward_compatible_with_legacy_repo_marker_rows() {
     .await;
     assert_eq!(status, 200);
     assert_eq!(del["repository"]["repositoryName"], "legacy/repo");
+
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn ecr_and_oci_immutable_tag_enforcement_cross_protocol_and_concurrent() {
+    let dir = tempdir().unwrap();
+    let p = pool(&dir.path().join("ecr-immutable.img"));
+    let srv = Running::start(&p).await;
+
+    let (status, _, _) = ecr_call(
+        &srv,
+        "CreateRepository",
+        json!({"repositoryName": "imm/app", "imageTagMutability": "IMMUTABLE"}),
+        Some("writer"),
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    let cfg = srv.blob("imm/app", b"{}").await;
+    let l1 = srv.blob("imm/app", b"layer-imm-1").await;
+    let l2 = srv.blob("imm/app", b"layer-imm-2").await;
+    let m1 = crate::support::manifest(&cfg, 2, &l1, 11, None);
+    let m2 = crate::support::manifest(&cfg, 2, &l2, 11, None);
+    let m1_d = crate::support::digest(&m1);
+    let m2_d = crate::support::digest(&m2);
+    let m1_str = std::str::from_utf8(&m1).unwrap().to_owned();
+    let m2_str = std::str::from_utf8(&m2).unwrap().to_owned();
+
+    // 1. ECR PutImage -> OCI v2 overwrite rejected, idempotent re-push allowed.
+    let (status, _, _) = ecr_call(
+        &srv,
+        "PutImage",
+        json!({
+            "repositoryName": "imm/app",
+            "imageManifest": m1_str,
+            "imageManifestMediaType": IMAGE,
+            "imageTag": "ecr-first"
+        }),
+        Some("writer"),
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    let oci_overwrite = srv.put_manifest("imm/app", "ecr-first", &m2).await;
+    assert_eq!(oci_overwrite.status, 400);
+    let oci_err: Value = serde_json::from_slice(&oci_overwrite.body).unwrap();
+    assert_eq!(oci_err["errors"][0]["code"], "DENIED");
+
+    // Idempotent OCI push with identical digest succeeds.
+    assert_eq!(
+        srv.put_manifest("imm/app", "ecr-first", &m1).await.status,
+        201
+    );
+    let get = srv.get("/v2/imm/app/manifests/ecr-first").await;
+    assert_eq!(get.status, 200);
+    assert_eq!(
+        get.headers
+            .get("docker-content-digest")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        m1_d
+    );
+
+    // 2. OCI v2 push -> ECR PutImage and OCI v2 overwrites both rejected.
+    assert_eq!(
+        srv.put_manifest("imm/app", "oci-first", &m1).await.status,
+        201
+    );
+
+    let (status, _, ecr_err) = ecr_call(
+        &srv,
+        "PutImage",
+        json!({
+            "repositoryName": "imm/app",
+            "imageManifest": m2_str,
+            "imageManifestMediaType": IMAGE,
+            "imageTag": "oci-first"
+        }),
+        Some("writer"),
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert_eq!(ecr_err["__type"], "ImageTagAlreadyExistsException");
+
+    let oci_overwrite2 = srv.put_manifest("imm/app", "oci-first", &m2).await;
+    assert_eq!(oci_overwrite2.status, 400);
+    let oci_err2: Value = serde_json::from_slice(&oci_overwrite2.body).unwrap();
+    assert_eq!(oci_err2["errors"][0]["code"], "DENIED");
+
+    // 3. Concurrent ECR vs ECR writes to the same immutable tag: exactly one wins.
+    let (r1, r2) = tokio::join!(
+        ecr_call(
+            &srv,
+            "PutImage",
+            json!({
+                "repositoryName": "imm/app",
+                "imageManifest": m1_str,
+                "imageManifestMediaType": IMAGE,
+                "imageTag": "race-ecr"
+            }),
+            Some("writer"),
+        ),
+        ecr_call(
+            &srv,
+            "PutImage",
+            json!({
+                "repositoryName": "imm/app",
+                "imageManifest": m2_str,
+                "imageManifestMediaType": IMAGE,
+                "imageTag": "race-ecr"
+            }),
+            Some("writer"),
+        ),
+    );
+    let winner_digest = match (r1.0, r2.0) {
+        (200, 400) => {
+            assert_eq!(r2.2["__type"], "ImageTagAlreadyExistsException");
+            m1_d.as_str()
+        }
+        (400, 200) => {
+            assert_eq!(r1.2["__type"], "ImageTagAlreadyExistsException");
+            m2_d.as_str()
+        }
+        other => panic!("expected exactly one winner and one immutable rejection, got {other:?}"),
+    };
+    let get_race = srv.get("/v2/imm/app/manifests/race-ecr").await;
+    assert_eq!(get_race.status, 200);
+    assert_eq!(
+        get_race
+            .headers
+            .get("docker-content-digest")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        winner_digest
+    );
+
+    // 4. Concurrent ECR vs OCI v2 writes to the same immutable tag: exactly one wins.
+    let (ecr_res, oci_res) = tokio::join!(
+        ecr_call(
+            &srv,
+            "PutImage",
+            json!({
+                "repositoryName": "imm/app",
+                "imageManifest": m1_str,
+                "imageManifestMediaType": IMAGE,
+                "imageTag": "race-cross"
+            }),
+            Some("writer"),
+        ),
+        srv.put_manifest("imm/app", "race-cross", &m2),
+    );
+    let cross_winner = match (ecr_res.0, oci_res.status) {
+        (200, 400) => {
+            let err: Value = serde_json::from_slice(&oci_res.body).unwrap();
+            assert_eq!(err["errors"][0]["code"], "DENIED");
+            m1_d.as_str()
+        }
+        (400, 201) => {
+            assert_eq!(ecr_res.2["__type"], "ImageTagAlreadyExistsException");
+            m2_d.as_str()
+        }
+        other => panic!(
+            "expected exactly one cross-protocol winner and one immutable rejection, got {other:?}"
+        ),
+    };
+    let get_cross = srv.get("/v2/imm/app/manifests/race-cross").await;
+    assert_eq!(get_cross.status, 200);
+    assert_eq!(
+        get_cross
+            .headers
+            .get("docker-content-digest")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        cross_winner
+    );
+
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn ecr_force_delete_paginates_uploads_beyond_max_query_limit() {
+    let dir = tempdir().unwrap();
+    let p = pool(&dir.path().join("ecr-delete-paginated-uploads.img"));
+    let srv = Running::start(&p).await;
+
+    for repo in ["other/app", "target/app"] {
+        let (status, _, _) = ecr_call(
+            &srv,
+            "CreateRepository",
+            json!({"repositoryName": repo}),
+            Some("writer"),
+        )
+        .await;
+        assert_eq!(status, 200);
+    }
+
+    let uploads_tid = srv
+        .tables
+        .ensure_table(&contracts::table::platform_specs::registry_uploads_spec())
+        .unwrap();
+    let make_upload_item = |kind: &str, item_key: &str, payload: Vec<u8>| {
+        let rev = model::ChunkId::from_bytes(&payload);
+        BTreeMap::from([
+            ("record_kind".to_owned(), AttributeValue::S(kind.to_owned())),
+            (
+                "item_key".to_owned(),
+                AttributeValue::S(item_key.to_owned()),
+            ),
+            ("val".to_owned(), AttributeValue::B(payload)),
+            ("rev".to_owned(), AttributeValue::B(rev.0.to_vec())),
+        ])
+    };
+    let future_expires = model::time::now_secs() + 3600;
+
+    // Seed MAX_QUERY_LIMIT + 5 uploads for `other/app` that sort ahead of `target/app`'s upload,
+    // plus `target/app`'s upload and markers on page 2.
+    let other_count = MAX_QUERY_LIMIT + 5;
+    let mut ops = Vec::with_capacity(other_count + 4);
+    for i in 0..other_count {
+        let id = format!("0000-{i:04}");
+        let val = serde_json::to_vec(&json!({
+            "id": id,
+            "repo": "other/app",
+            "owner": "writer",
+            "bytes": 0,
+            "parts": 0,
+            "phase": "open",
+            "expires": future_expires,
+            "digest": null,
+            "cleanup": 0
+        }))
+        .unwrap();
+        ops.push(BatchWriteOp::Put(make_upload_item("upload", &id, val)));
+    }
+
+    let target_id = "zzzz-target-upload";
+    let target_val = serde_json::to_vec(&json!({
+        "id": target_id,
+        "repo": "target/app",
+        "owner": "writer",
+        "bytes": 16,
+        "parts": 1,
+        "phase": "open",
+        "expires": future_expires,
+        "digest": null,
+        "cleanup": 0
+    }))
+    .unwrap();
+    ops.push(BatchWriteOp::Put(make_upload_item(
+        "upload", target_id, target_val,
+    )));
+    let target_part_sk = format!("{target_id}/00000000");
+    ops.push(BatchWriteOp::Put(make_upload_item(
+        "part",
+        &target_part_sk,
+        b"{}".to_vec(),
+    )));
+    ops.push(BatchWriteOp::Put(make_upload_item(
+        "gc",
+        target_id,
+        b"{}".to_vec(),
+    )));
+    let target_expiry_sk = format!("{future_expires:020}/{target_id}");
+    ops.push(BatchWriteOp::Put(make_upload_item(
+        "expiry",
+        &target_expiry_sk,
+        b"{}".to_vec(),
+    )));
+
+    for chunk in ops.chunks(25) {
+        srv.tables
+            .tables()
+            .batch_write(&BatchWriteReq {
+                tables: vec![BatchWriteTableOps {
+                    table_id: uploads_tid,
+                    ops: chunk.to_vec(),
+                }],
+            })
+            .unwrap();
+    }
+
+    let (status, _, _) = ecr_call(
+        &srv,
+        "DeleteRepository",
+        json!({"repositoryName": "target/app", "force": true}),
+        Some("writer"),
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    let has_row = |kind: &str, item_key: &str| {
+        srv.tables
+            .tables()
+            .get_item(&GetItemReq {
+                table_id: uploads_tid,
+                key: TableKey {
+                    pk: KeyScalar::String(kind.to_owned()),
+                    sk: Some(KeyScalar::String(item_key.to_owned())),
+                },
+                consistent_read: true,
+                projection_expr: None,
+                expr_attr_names: BTreeMap::new(),
+            })
+            .unwrap()
+            .item
+            .is_some()
+    };
+
+    // Every upload row and marker belonging to `target/app` on page 2 must be deleted.
+    assert!(!has_row("upload", target_id));
+    assert!(!has_row("part", &target_part_sk));
+    assert!(!has_row("gc", target_id));
+    assert!(!has_row("expiry", &target_expiry_sk));
+
+    // Unrelated repository uploads remain intact.
+    assert!(has_row("upload", "0000-0000"));
+    assert!(has_row("upload", &format!("0000-{:04}", other_count - 1)));
 
     srv.stop().await;
 }

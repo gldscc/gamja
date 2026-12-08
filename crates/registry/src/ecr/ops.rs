@@ -559,7 +559,7 @@ pub(crate) fn put_image(
     ctx: &dyn EcrRequestContext,
     req: PutImageReq,
 ) -> Result<PutImageResp, EcrError> {
-    let repo_rec = ensure_repo_exists(state, &req.repository_name)?;
+    let _ = ensure_repo_exists(state, &req.repository_name)?;
     if req.image_manifest.len() > state.config.max_manifest_bytes {
         return Err(EcrError::limit_exceeded("imageManifest exceeds size limit"));
     }
@@ -578,16 +578,6 @@ pub(crate) fn put_image(
             ));
         }
     }
-    if repo_rec.image_tag_mutability == ImageTagMutability::Immutable
-        && let Some(tag) = req.image_tag.as_deref()
-        && let Ok(existing) = manifest::resolve(state, &req.repository_name, tag)
-        && existing.digest != actual_digest
-    {
-        return Err(EcrError::image_tag_already_exists(
-            tag,
-            &req.repository_name,
-        ));
-    }
     let reference = req
         .image_tag
         .clone()
@@ -598,7 +588,13 @@ pub(crate) fn put_image(
         reference,
         req.image_manifest.as_bytes(),
         req.image_manifest_media_type.as_deref(),
-    )?;
+    )
+    .map_err(|err| match err {
+        manifest::CommitError::ImmutableTag { repo, tag } => {
+            EcrError::image_tag_already_exists(&tag, &repo)
+        }
+        manifest::CommitError::Wire(wire) => EcrError::from(wire),
+    })?;
     Ok(PutImageResp {
         image: EcrImage {
             registry_id: ctx.registry_id().to_owned(),
