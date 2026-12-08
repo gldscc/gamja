@@ -115,7 +115,10 @@ fn pinned_files_listing_unaligned_overlay_and_owned_frames_survive_mutations() {
             },
         )
         .unwrap();
-        let (store, files) = (pool.raw_store(), pool.filesystem(dataset, false).unwrap());
+        let (store, files) = (
+            pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire()),
+            pool.filesystem(dataset, false).unwrap(),
+        );
         let shared = objects::FileObjects::new(files.clone()).unwrap();
 
         let before = store.telemetry().reads;
@@ -319,7 +322,14 @@ fn pinned_files_listing_unaligned_overlay_and_owned_frames_survive_mutations() {
             .body
             .copy(0, pinned_overlay.object.size, &mut overlay_out)
             .unwrap();
-        assert!(overlay_out == expected && pool.raw_store().activity().read_views == 0);
+        assert!(
+            overlay_out == expected
+                && pool
+                    .raw_store_with_cap(volume::RawStoreTestCapability::acquire())
+                    .activity()
+                    .read_views
+                    == 0
+        );
     }
 }
 
@@ -398,7 +408,7 @@ fn pinned_native_object_reads_and_frames_survive_overwrite_drain_gc_and_reject_b
                 .delete_object(pool::SYSTEM_DATASET, "source", ObjectCondition::Any)
                 .unwrap();
 
-            let store = pool.raw_store();
+            let store = pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire());
             let reads = store.telemetry().reads;
             let reply = service
                 .open_read(pool::SYSTEM_DATASET, "alias")
@@ -508,7 +518,11 @@ fn pinned_native_object_reads_and_frames_survive_overwrite_drain_gc_and_reject_b
                 bad.body.copy(u64::MAX, 1, &mut output),
                 Err(Error::InvalidArgument(_))
             ) && output.is_empty()
-                && pool.raw_store().activity().read_views == 0
+                && pool
+                    .raw_store_with_cap(volume::RawStoreTestCapability::acquire())
+                    .activity()
+                    .read_views
+                    == 0
         );
 
         let reply = service
@@ -517,7 +531,14 @@ fn pinned_native_object_reads_and_frames_survive_overwrite_drain_gc_and_reject_b
             .unwrap();
         assert!(!reply.body.supports_frames() && pool.drain(Duration::from_millis(5)).is_err());
         reply.body.copy(2, 5, &mut output).unwrap();
-        assert!(output == b"lecte" && pool.raw_store().activity().read_views == 0);
+        assert!(
+            output == b"lecte"
+                && pool
+                    .raw_store_with_cap(volume::RawStoreTestCapability::acquire())
+                    .activity()
+                    .read_views
+                    == 0
+        );
 
         let bad_img = create_image(
             dir.path(),
@@ -545,7 +566,7 @@ fn pinned_native_object_reads_and_frames_survive_overwrite_drain_gc_and_reject_b
         key.extend(bad_receipt.dataset_id.0.to_be_bytes());
         key.extend(bad_receipt.operation_id.0.to_be_bytes());
         bad_pool
-            .raw_store()
+            .raw_store_with_cap(volume::RawStoreTestCapability::acquire())
             .transaction(|tx| {
                 let mut b = tx.get(&key)?.unwrap().to_vec();
                 b[29] ^= 1;
@@ -562,7 +583,11 @@ fn pinned_native_object_reads_and_frames_survive_overwrite_drain_gc_and_reject_b
                 reply.body.copy(0, reply.object.size, &mut out),
                 Err(Error::Corruption(_))
             ) && out.is_empty()
-                && bad_pool.raw_store().activity().read_views == 0
+                && bad_pool
+                    .raw_store_with_cap(volume::RawStoreTestCapability::acquire())
+                    .activity()
+                    .read_views
+                    == 0
         );
     }
 }

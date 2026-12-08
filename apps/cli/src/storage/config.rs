@@ -1,15 +1,14 @@
-//! Offline local storage configuration loader (`gamja storage ...`).
+//! Local device-probe configuration loader (`gamja storage inspect-devices <config.toml>`).
 
 use crate::decode_hex;
 use contracts::validation::MAX_CONFIG_BYTES;
 use model::{Error, Result};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
-use volume::Limits;
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct OfflineConfig {
+pub(super) struct DeviceConfig {
     #[serde(default)]
     pub(super) devices: Vec<PathBuf>,
     #[serde(default)]
@@ -17,39 +16,17 @@ pub(super) struct OfflineConfig {
     #[serde(default)]
     join_candidates: Vec<PathBuf>,
     #[serde(default)]
-    console: Option<OfflineConsoleSection>,
-    #[serde(default)]
-    limits: Option<OfflineLimits>,
-    #[serde(default)]
-    pub(super) replication: Option<OfflineReplication>,
-    #[serde(default)]
-    pub(super) shard: Option<u32>,
+    console: Option<DeviceConsoleSection>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct OfflineConsoleSection {
+struct DeviceConsoleSection {
     #[serde(default)]
     join_candidates: Vec<PathBuf>,
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct OfflineLimits {
-    memory_bytes: Option<usize>,
-    max_transfer_bytes: Option<usize>,
-    max_write_waiters: Option<usize>,
-    max_write_operations: Option<usize>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct OfflineReplication {
-    #[serde(default)]
-    pub(super) shard_directory: Option<PathBuf>,
-}
-
-impl OfflineConfig {
+impl DeviceConfig {
     pub(super) fn read(path: &Path) -> Result<Self> {
         let raw = model::fs::read_text(path, MAX_CONFIG_BYTES)?;
         let mut cfg: Self = toml::from_str(&raw)
@@ -72,11 +49,6 @@ impl OfflineConfig {
                 *cand = resolve_path(base, cand);
             }
         }
-        if let Some(repl) = &mut cfg.replication
-            && let Some(dir) = &mut repl.shard_directory
-        {
-            *dir = resolve_path(base, dir);
-        }
         Ok(cfg)
     }
 
@@ -98,48 +70,6 @@ impl OfflineConfig {
             .map(|hex| decode_hex::<16>(hex, "expected_pool_id must be 32 hex chars"))
             .transpose()
     }
-
-    pub(super) fn limits(&self) -> Result<Limits> {
-        let mut l = Limits::default();
-        if let Some(cfg) = &self.limits {
-            if let Some(v) = cfg.memory_bytes {
-                l.memory_bytes = v;
-            }
-            if let Some(v) = cfg.max_transfer_bytes {
-                l.max_transfer_bytes = v;
-            }
-            if let Some(v) = cfg.max_write_waiters {
-                l.max_write_waiters = v;
-            }
-            if let Some(v) = cfg.max_write_operations {
-                l.max_write_operations = v;
-            }
-        }
-        l.validate()?;
-        Ok(l)
-    }
-
-    pub(super) fn open_offline(&self) -> Result<pool::OfflinePool> {
-        let pool = pool::OfflinePool::open(&self.devices, None, self.limits()?)?;
-        self.verify_expected_pool(pool)
-    }
-
-    pub(super) fn open_physical(&self) -> Result<pool::OfflinePool> {
-        let pool =
-            pool::OfflinePool::open_for_physical_maintenance(&self.devices, None, self.limits()?)?;
-        self.verify_expected_pool(pool)
-    }
-
-    fn verify_expected_pool(&self, pool: pool::OfflinePool) -> Result<pool::OfflinePool> {
-        if let Some(expected) = self.expected_group()?
-            && pool.id() != expected
-        {
-            return Err(Error::Conflict(
-                "opened Pool identity does not match expected_pool_id".into(),
-            ));
-        }
-        Ok(pool)
-    }
 }
 
 fn resolve_path(base: &Path, path: &Path) -> PathBuf {
@@ -155,23 +85,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn offline_config_denies_unknown_fields() {
-        let valid: OfflineConfig = toml::from_str(
+    fn device_config_denies_unknown_fields() {
+        let valid: DeviceConfig = toml::from_str(
             r#"
 devices = ["disk0.img"]
-[limits]
-memory_bytes = 67108864
+join_candidates = ["disk1.img"]
 "#,
         )
         .unwrap();
         assert_eq!(valid.devices, vec![PathBuf::from("disk0.img")]);
-
-        assert!(toml::from_str::<OfflineConfig>("devices = [\"disk0.img\"]\nextra = 1\n").is_err());
-        assert!(
-            toml::from_str::<OfflineConfig>(
-                "devices = [\"disk0.img\"]\n[limits]\nbogus_limit = 1\n"
-            )
-            .is_err()
-        );
+        assert!(toml::from_str::<DeviceConfig>("devices = [\"disk0.img\"]\nextra = 1\n").is_err());
     }
 }

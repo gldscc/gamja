@@ -114,7 +114,11 @@ fn typed_collection_prunes_history_relocates_sparse_payload_and_preserves_all_ro
             .0;
         let mut namespace = b"filesystem/".to_vec();
         namespace.extend(2u64.to_be_bytes());
-        let db = kv::Database::raw(pool.raw_store(), &namespace).unwrap();
+        let db = kv::Database::raw(
+            pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire()),
+            &namespace,
+        )
+        .unwrap();
         let (nodes, stages) = (
             kv::TableDefinition::<u64, &[u8]>::new("nodes"),
             kv::TableDefinition::<u64, &[u8]>::new("stages"),
@@ -336,7 +340,10 @@ fn typed_collection_prunes_history_relocates_sparse_payload_and_preserves_all_ro
     let pool = Pool::open(&[tiny_img], volume::Limits::default()).unwrap();
     let mut prefix = pool::blob::PREFIX.to_vec();
     prefix.push(b'l');
-    let mut rows = pool.raw_store().export(Some(&prefix)).unwrap();
+    let mut rows = pool
+        .raw_store_with_cap(volume::RawStoreTestCapability::acquire())
+        .export(Some(&prefix))
+        .unwrap();
     assert!(
         rows.next_row()
             .unwrap()
@@ -386,7 +393,7 @@ fn gc_bounds_mixed_segment_relocation_and_fails_closed_on_corruption_or_scratch_
         {
             let pool = seed("dead-a", 42, "a", &a);
             pool.drain(Duration::from_secs(2)).unwrap();
-            pool.raw_store()
+            pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire())
                 .maintenance(|s| {
                     s.group().seal_active_segments()?;
                     let r = s.group().root();
@@ -459,7 +466,7 @@ fn gc_bounds_mixed_segment_relocation_and_fails_closed_on_corruption_or_scratch_
             key.push(b's');
             key.extend(receipt.dataset_id.0.to_be_bytes());
             key.extend(receipt.operation_id.0.to_be_bytes());
-            pool.raw_store()
+            pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire())
                 .transaction(|tx| {
                     let mut v = tx.get(&key)?.unwrap().to_vec();
                     v[4] = 3;
@@ -576,17 +583,19 @@ fn online_gc_compacts_reclaims_under_concurrent_load_and_respects_adaptive_thres
         for idx in 0..24u32 {
             let temp_key = format!("online-gc/dead-row-{idx}");
             let payload = bytes(64 * 1024, 109 + idx as u64);
-            pool.raw_store()
+            pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire())
                 .transaction(|tx| tx.put(temp_key.as_bytes(), &payload))
                 .unwrap();
         }
-        pool.raw_store()
+        pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire())
             .transaction(|tx| tx.append_bytes(&bytes(64 * 1024, 199)).map(|_| ()))
             .unwrap();
-        pool.raw_store().seal_active_data_segments().unwrap();
+        pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire())
+            .seal_active_data_segments()
+            .unwrap();
         for idx in 0..24u32 {
             let temp_key = format!("online-gc/dead-row-{idx}");
-            pool.raw_store()
+            pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire())
                 .transaction(|tx| tx.delete(temp_key.as_bytes()))
                 .unwrap();
         }
@@ -667,7 +676,11 @@ fn online_gc_compacts_reclaims_under_concurrent_load_and_respects_adaptive_thres
         let _r3 = engine.run_once(OnlineGcRequest::default()).unwrap();
         let snap = engine.snapshot();
         assert!(snap.runs_total >= 3 && snap.reclaimed_bytes_total >= volume::SEGMENT_BYTES);
-        assert!(pool.raw_store().reusable_free_segments() >= 1);
+        assert!(
+            pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire())
+                .reusable_free_segments()
+                >= 1
+        );
         drop((objects, engine, pool));
 
         let reopened = Pool::open(std::slice::from_ref(&image), volume::Limits::default()).unwrap();
@@ -724,7 +737,9 @@ fn online_gc_compacts_reclaims_under_concurrent_load_and_respects_adaptive_thres
         objects
             .delete_object(DatasetId(1), "dead40", ObjectCondition::Any)
             .unwrap();
-        pool.raw_store().seal_active_data_segments().unwrap();
+        pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire())
+            .seal_active_data_segments()
+            .unwrap();
 
         let engine = OnlineGcEngine::for_pool(
             &pool,
@@ -757,15 +772,17 @@ fn online_gc_compacts_reclaims_under_concurrent_load_and_respects_adaptive_thres
 
         for (idx, chunk) in dead40.chunks(64 * 1024).enumerate() {
             let k = format!("online-adaptive/dead40/{idx}");
-            pool.raw_store()
+            pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire())
                 .transaction(|tx| tx.put(k.as_bytes(), chunk))
                 .unwrap();
         }
-        pool.raw_store()
+        pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire())
             .transaction(|tx| tx.append_bytes(&dead40).map(|_| ()))
             .unwrap();
-        pool.raw_store().seal_active_data_segments().unwrap();
-        pool.raw_store()
+        pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire())
+            .seal_active_data_segments()
+            .unwrap();
+        pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire())
             .transaction(|tx| {
                 for idx in 0..dead40.chunks(64 * 1024).count() {
                     let k = format!("online-adaptive/dead40/{idx}");
@@ -774,7 +791,10 @@ fn online_gc_compacts_reclaims_under_concurrent_load_and_respects_adaptive_thres
                 Ok(())
             })
             .unwrap();
-        let pinned = pool.raw_store().snapshot().unwrap();
+        let pinned = pool
+            .raw_store_with_cap(volume::RawStoreTestCapability::acquire())
+            .snapshot()
+            .unwrap();
         let r_elevated = engine
             .run_once_with_usage_override(
                 OnlineGcRequest {
@@ -789,7 +809,11 @@ fn online_gc_compacts_reclaims_under_concurrent_load_and_respects_adaptive_thres
                 && engine.snapshot().adaptive_threshold_tier == AdaptiveThresholdTier::Elevated
         );
         assert!(
-            r_elevated.reclaimed_bytes == 0 && pool.raw_store().queued_pending_free_segments() >= 1
+            r_elevated.reclaimed_bytes == 0
+                && pool
+                    .raw_store_with_cap(volume::RawStoreTestCapability::acquire())
+                    .queued_pending_free_segments()
+                    >= 1
         );
         assert_eq!(
             body(&pool, &objects.head_object(DatasetId(1), "live60").unwrap()),
@@ -802,9 +826,14 @@ fn online_gc_compacts_reclaims_under_concurrent_load_and_respects_adaptive_thres
             .unwrap();
         assert!(
             r_release.reclaimed_bytes >= volume::SEGMENT_BYTES
-                && pool.raw_store().queued_pending_free_segments() == 0
+                && pool
+                    .raw_store_with_cap(volume::RawStoreTestCapability::acquire())
+                    .queued_pending_free_segments()
+                    == 0
         );
-        pool.raw_store().seal_active_data_segments().unwrap();
+        pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire())
+            .seal_active_data_segments()
+            .unwrap();
 
         let (live78, dead22) = (bytes(780_000, 203), bytes(220_000, 204));
         objects
@@ -828,22 +857,26 @@ fn online_gc_compacts_reclaims_under_concurrent_load_and_respects_adaptive_thres
         objects
             .delete_object(DatasetId(1), "dead22", ObjectCondition::Any)
             .unwrap();
-        pool.raw_store().seal_active_data_segments().unwrap();
+        pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire())
+            .seal_active_data_segments()
+            .unwrap();
 
         engine
             .run_once_with_usage_override(OnlineGcRequest::default(), Some(80))
             .unwrap();
         for (idx, chunk) in dead22.chunks(64 * 1024).enumerate() {
             let k = format!("online-adaptive/dead22/{idx}");
-            pool.raw_store()
+            pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire())
                 .transaction(|tx| tx.put(k.as_bytes(), chunk))
                 .unwrap();
         }
-        pool.raw_store()
+        pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire())
             .transaction(|tx| tx.append_bytes(&dead22).map(|_| ()))
             .unwrap();
-        pool.raw_store().seal_active_data_segments().unwrap();
-        pool.raw_store()
+        pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire())
+            .seal_active_data_segments()
+            .unwrap();
+        pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire())
             .transaction(|tx| {
                 for idx in 0..dead22.chunks(64 * 1024).count() {
                     let k = format!("online-adaptive/dead22/{idx}");
@@ -959,7 +992,9 @@ fn online_gc_unified_extent_root_visitors_trace_builtin_and_registered_domains()
         }));
 
     // Verify default_pool_extent_visitors covers all 5 core Pool domains.
-    let builtin = pool::gc::default_pool_extent_visitors(pool.raw_store());
+    let builtin = pool::gc::default_pool_extent_visitors(
+        pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire()),
+    );
     let builtin_domains: Vec<ExtentRootDomain> = builtin.iter().map(|v| v.domain()).collect();
     assert_eq!(
         builtin_domains,
@@ -973,7 +1008,10 @@ fn online_gc_unified_extent_root_visitors_trace_builtin_and_registered_domains()
     );
 
     // Audit all 8 domains through OnlineGcEngine::audit_live_extent_roots!
-    let snap = pool.raw_store().snapshot().unwrap();
+    let snap = pool
+        .raw_store_with_cap(volume::RawStoreTestCapability::acquire())
+        .snapshot()
+        .unwrap();
     let roots = engine.audit_live_extent_roots(&snap).unwrap();
     drop(snap);
     let mut seen_domains = std::collections::BTreeSet::new();
@@ -993,10 +1031,12 @@ fn online_gc_unified_extent_root_visitors_trace_builtin_and_registered_domains()
     assert_eq!(invocations.load(Ordering::Relaxed), 3);
 
     // Also run an OnlineGcEngine pass so `trace::live_set` exercises all registered visitors end-to-end.
-    pool.raw_store()
+    pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire())
         .transaction(|tx| tx.append_bytes(&payload).map(|_| ()))
         .unwrap();
-    pool.raw_store().seal_active_data_segments().unwrap();
+    pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire())
+        .seal_active_data_segments()
+        .unwrap();
     let run = engine
         .run_once_with_usage_override(
             OnlineGcRequest {

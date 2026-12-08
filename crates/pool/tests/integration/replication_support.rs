@@ -282,10 +282,14 @@ impl ReplicaNode {
             Some(f) => open_shared_runtime_with_fabric(&img, f)?,
             None => open_shared_runtime(&img)?,
         };
-        let state = Arc::new(ReplState::new(rt.pool().raw_store()));
+        let state = Arc::new(ReplState::new(
+            rt.pool()
+                .raw_store_with_cap(volume::RawStoreTestCapability::acquire()),
+        ));
         let archive = Arc::new(CatchupLog::open(
             dir.join(format!("clog-{tag}")),
-            rt.pool().raw_store(),
+            rt.pool()
+                .raw_store_with_cap(volume::RawStoreTestCapability::acquire()),
             DEFAULT_MAX_CATCHUP_BYTES,
         )?);
         let applier = Arc::new(ReplicaApplier::new(

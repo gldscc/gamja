@@ -13,7 +13,7 @@ use contracts::{
 use filesystem::{BLOCK_BYTES, model::Error as FsError};
 use model::{ChunkId, DatasetId, Error, ObjectCondition, PublicationRequest, Result, io::Class};
 use pool::{
-    OfflinePool, Pool, SYSTEM_DATASET,
+    Pool, SYSTEM_DATASET,
     approval::Owner,
     block::{ColdConfig, RelocationAdmin},
 };
@@ -691,37 +691,37 @@ fn owner_open_for_serving_offline_pool_drain_guard_and_device_replacement_rules(
     ));
 
     {
-        let offline = OfflinePool::open(&paths, None, limits.clone())?;
+        let settled_owner = Owner::open_for_serving(&paths, None, limits.clone())?;
+        let rt3 = settled_owner.runtime().clone();
+        while rt3.checkpoint(16)? != 0 {}
         assert_eq!(
             (
-                read_object(offline.user_objects().as_ref(), &obj),
-                offline
+                read_object(settled_owner.user_objects().as_ref(), &obj),
+                settled_owner
                     .user_objects()
                     .head_object(BUCKET, "pending-before-offline")?
             ),
             (vec![0x66; 32 * 1024], obj2.clone())
         );
         assert_eq!(
-            read_object(offline.user_objects().as_ref(), &obj2),
+            read_object(settled_owner.user_objects().as_ref(), &obj2),
             b"offline-must-settle-me"
         );
-    }
-    assert!(matches!(
-        OfflinePool::open_for_maintenance(&paths, None, limits.clone())?
-            .validate_device_replacement(0),
-        Err(Error::Conflict(_))
-    ));
-    {
-        let phys = OfflinePool::open_for_physical_maintenance(&paths, None, limits.clone())?;
-        pool::gc::sweep_indexed(&phys)?;
+        rt3.close_admission()?;
+        drop(rt3);
+        let drained_maint = settled_owner.drain_for_maintenance(Duration::from_secs(60))?;
+        assert!(matches!(
+            drained_maint.validate_device_replacement(0),
+            Err(Error::Conflict(_))
+        ));
+        pool::gc::sweep_indexed(&drained_maint)?;
     }
 
     let target_img = create_image(dir.path(), "target.img", 32 << 20, limits.clone())?;
     {
-        let src = OfflinePool::open_for_store_move(&paths, None, limits.clone(), None)?;
-        let dst = OfflinePool::open_for_store_move(&[target_img], None, limits.clone(), None)?;
-        src.validate_files_move(&dst, FILES)?;
-        src.move_files_to(&dst, FILES)?;
+        let src = Pool::open(&paths, limits.clone())?;
+        let dst = Pool::open(&[target_img], limits.clone())?;
+        src.move_cow_files_to(&dst, FILES)?;
         let mut data = vec![0u8; BLOCK_BYTES];
         assert_eq!(
             dst.filesystem(FILES, false)?.read(inode, 0, &mut data)?,

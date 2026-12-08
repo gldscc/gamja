@@ -41,3 +41,18 @@ pub use transaction::{
 };
 pub const PAGE_BYTES: usize = 4096;
 pub const SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Zero-sized capability token required by storage integration tests to inspect a raw [`Store`].
+///
+/// [`RawStoreTestCapability::acquire`] is compiled ONLY under `#[cfg(feature = "test-fast-sync")]`
+/// (strictly dev/test-only and compile-time forbidden in release builds), making raw `Store`
+/// extraction uncompilable in production `apps/*` binaries.
+#[derive(Clone, Copy, Debug)]
+pub struct RawStoreTestCapability(());
+
+#[cfg(feature = "test-fast-sync")]
+impl RawStoreTestCapability {
+    pub const fn acquire() -> Self {
+        Self(())
+    }
+}

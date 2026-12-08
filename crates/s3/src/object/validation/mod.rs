@@ -132,6 +132,8 @@ pub(crate) fn full_checksums_for(
 }
 
 pub(crate) fn validate_metadata(metadata: &BTreeMap<String, String>) -> S3Result<()> {
+    contracts::object_meta::validate_user_metadata_keys(metadata)
+        .map_err(|err| s3s::s3_error!(InvalidArgument, "{err}"))?;
     let size = metadata
         .iter()
         .try_fold(0usize, |size, (key, value)| {

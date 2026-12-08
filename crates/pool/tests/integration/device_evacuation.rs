@@ -33,7 +33,9 @@ fn interrupted_member_evacuation_reopens_original_members_and_can_safely_retry()
     let directory = tempfile::tempdir().unwrap();
     let [a, b, c] = ["a", "b", "c"].map(|n| directory.path().join(n));
     let pool = pool::Pool::create_image(&a, 16 << 20, Limits::default()).unwrap();
-    pool.raw_store().join_online_image(&b, 512 << 20).unwrap();
+    pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire())
+        .join_online_image(&b, 512 << 20)
+        .unwrap();
     let object_body = pattern_bytes(512 * 1024, 0x123456789abcdef);
     let source = pattern_bytes(6 << 20, 0x123456789abcdef);
     let object = pool
@@ -50,12 +52,14 @@ fn interrupted_member_evacuation_reopens_original_members_and_can_safely_retry()
     let mut seeded_rows = Vec::new();
     for (idx, chunk) in source.chunks(64 * 1024).enumerate() {
         let k = format!("evac/{idx:02}").into_bytes();
-        pool.raw_store()
+        pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire())
             .transaction(|tx| tx.put(&k, chunk))
             .unwrap();
         seeded_rows.push((k, chunk.to_vec()));
     }
-    pool.raw_store().join_online_image(&c, 512 << 20).unwrap();
+    pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire())
+        .join_online_image(&c, 512 << 20)
+        .unwrap();
     let before = pool.blob().stats().unwrap();
     drop(pool);
 
@@ -98,7 +102,12 @@ fn interrupted_member_evacuation_reopens_original_members_and_can_safely_retry()
     );
     for (k, expected_chunk) in &seeded_rows {
         assert_eq!(
-            reopened.raw_store().get(k).unwrap().unwrap().as_ref(),
+            reopened
+                .raw_store_with_cap(volume::RawStoreTestCapability::acquire())
+                .get(k)
+                .unwrap()
+                .unwrap()
+                .as_ref(),
             expected_chunk.as_slice()
         );
     }
@@ -114,7 +123,9 @@ fn evacuation_throttle_enforces_mbps_and_runs_uncapped_when_zero() {
     let dir = tempfile::tempdir().unwrap();
     let [a, b, c] = ["a", "b", "c"].map(|n| dir.path().join(n));
     let pool = pool::Pool::create_image(&a, 16 << 20, Limits::default()).unwrap();
-    pool.raw_store().join_online_image(&b, 512 << 20).unwrap();
+    pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire())
+        .join_online_image(&b, 512 << 20)
+        .unwrap();
     // Write ~6.4 MiB of incompressible bytes (member 0 btree_region holds ~4 MiB, so >2 MiB lands on member 1)
     // forcing a 1 MB/s throttle to pace past its initial 1_000_000-byte burst.
     let mut source = vec![0u8; 6_400 * 1024];
@@ -134,11 +145,13 @@ fn evacuation_throttle_enforces_mbps_and_runs_uncapped_when_zero() {
         .unwrap();
     for (idx, chunk) in source.chunks(64 * 1024).enumerate() {
         let k = format!("throttle/{idx:02}").into_bytes();
-        pool.raw_store()
+        pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire())
             .transaction(|tx| tx.put(&k, chunk))
             .unwrap();
     }
-    pool.raw_store().join_online_image(&c, 512 << 20).unwrap();
+    pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire())
+        .join_online_image(&c, 512 << 20)
+        .unwrap();
     pool.drain(Duration::from_secs(3)).unwrap();
 
     // Limit = 1 MB/s -> moving >1.5 MB must take >300ms via AtomicTokenBucket pacing.
@@ -163,7 +176,7 @@ fn evacuation_throttle_enforces_mbps_and_runs_uncapped_when_zero() {
         object_body
     );
     reopened
-        .raw_store()
+        .raw_store_with_cap(volume::RawStoreTestCapability::acquire())
         .join_online_image(&d, 512 << 20)
         .unwrap();
     reopened.drain(Duration::from_secs(3)).unwrap();
