@@ -697,16 +697,168 @@ fn epoch_slot_table_overflow_nested_and_gt_256_concurrent_views() -> Result<()> 
     Ok(())
 }
 
+struct ReaderStats {
+    reader_id: usize,
+    reads: usize,
+    max_gen: u64,
+}
+
+struct ReaderJoinGuard {
+    stop: Arc<AtomicBool>,
+    handles: Vec<thread::JoinHandle<ReaderStats>>,
+}
+
+impl ReaderJoinGuard {
+    fn join_all(mut self) -> Vec<ReaderStats> {
+        self.stop.store(true, Ordering::Release);
+        let mut stats = Vec::with_capacity(self.handles.len());
+        let mut first_panic = None;
+        while let Some(handle) = self.handles.pop() {
+            match handle.join() {
+                Ok(reader_stats) => stats.push(reader_stats),
+                Err(payload) => {
+                    if first_panic.is_none() {
+                        first_panic = Some(payload);
+                    }
+                }
+            }
+        }
+        if let Some(payload) = first_panic {
+            std::panic::resume_unwind(payload);
+        }
+        stats
+    }
+}
+
+impl Drop for ReaderJoinGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        while let Some(handle) = self.handles.pop() {
+            let _ = handle.join();
+        }
+    }
+}
+
+struct ReaderExitCounter(Arc<AtomicUsize>);
+
+impl Drop for ReaderExitCounter {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::Release);
+    }
+}
+
+struct CommittedHistory {
+    committed: std::collections::BTreeMap<u64, Arc<Vec<u8>>>,
+    inflight: Option<(u64, Arc<Vec<u8>>)>,
+}
+
+impl CommittedHistory {
+    fn new(initial_gen: u64, initial_val: Vec<u8>) -> Self {
+        let mut committed = std::collections::BTreeMap::new();
+        committed.insert(initial_gen, Arc::new(initial_val));
+        Self {
+            committed,
+            inflight: None,
+        }
+    }
+
+    fn begin_write(&mut self, gen_before: u64, payload: Arc<Vec<u8>>) {
+        assert!(self.inflight.is_none(), "single writer invariant violated");
+        self.inflight = Some((gen_before, payload));
+    }
+
+    fn finish_write(&mut self, committed_gen: u64) {
+        let (gen_before, payload) = self
+            .inflight
+            .take()
+            .expect("finish_write requires an active begin_write");
+        assert!(
+            committed_gen > gen_before,
+            "committed generation {committed_gen} must advance past {gen_before}"
+        );
+        self.committed.insert(committed_gen, payload);
+    }
+
+    fn expected_for_generation(&self, snap_gen: u64) -> Arc<Vec<u8>> {
+        if let Some((gen_before, inflight_val)) = &self.inflight
+            && snap_gen > *gen_before
+        {
+            return inflight_val.clone();
+        }
+        self.committed
+            .range(..=snap_gen)
+            .next_back()
+            .map(|(_, val)| val.clone())
+            .unwrap_or_else(|| {
+                panic!("snapshot generation {snap_gen} precedes initial committed generation")
+            })
+    }
+}
+
+fn verify_segment_unreachable(store: &Store, seg: SegmentRef) -> Result<u64> {
+    let snap = store.snapshot()?;
+    let generation = snap.generation();
+    assert!(
+        !snap
+            .active_cursor_segments()
+            .iter()
+            .any(|cursor| cursor.device == seg.device && cursor.segment == seg.segment),
+        "segment {seg:?} is still an active append cursor at generation {generation}"
+    );
+    let mut reachable = false;
+    snap.tree.visit_pages(&snap.reader, |addr| {
+        if addr.device == seg.device && addr.segment == seg.segment {
+            reachable = true;
+        }
+        Ok(())
+    })?;
+    assert!(
+        !reachable,
+        "segment {seg:?} is still reachable from live B+Tree at generation {generation}"
+    );
+    drop(snap);
+    Ok(generation)
+}
+
 #[test]
 fn epoch_slot_table_expire_slot_reuse_seq_and_linearizability() -> Result<()> {
+    const WRITER_STEPS: u32 = 8;
+    const READER_COUNT: usize = 4;
+    const READER_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+    const PAYLOAD_BYTES: usize = 4096;
+    const METADATA_SEGMENTS: u64 = 2;
+    const ALLOCATOR_RESERVE_SEGMENTS: u64 = 2;
+    const SEPARATE_CLASSES_MIN_SEGMENTS: u64 = 4;
+    // 8 GiB sparse container yields 15 full 64 MiB B+Tree segments after 4-region layout sizing.
+    const IMAGE_CAPACITY: u64 = 8 * 1024 * 1024 * 1024;
+
     let dir = tempfile::tempdir()?;
     let store = Store::new(
-        Group::create_image(
-            dir.path().join("expire-seq.img"),
-            crate::format::DATA_START + 16 * crate::SEGMENT_BYTES,
-        )?,
+        Group::create_image(dir.path().join("expire-seq.img"), IMAGE_CAPACITY)?,
         Limits::default(),
     )?;
+    let (_, btree_len) = store.block_container().btree_window();
+    let full_btree_segments = (btree_len - crate::format::DATA_START) / crate::SEGMENT_BYTES;
+    let required_full_segments =
+        (u64::from(WRITER_STEPS) + METADATA_SEGMENTS + ALLOCATOR_RESERVE_SEGMENTS)
+            .max(SEPARATE_CLASSES_MIN_SEGMENTS);
+    assert!(
+        full_btree_segments >= SEPARATE_CLASSES_MIN_SEGMENTS,
+        "fixture must enable separate metadata/data classes (got {full_btree_segments} full segments)"
+    );
+    assert!(
+        full_btree_segments >= required_full_segments,
+        "fixture needs >= {required_full_segments} full B+Tree segments for zero-reuse capacity, got {full_btree_segments}"
+    );
+    let empty_extents = store
+        .inner
+        .lock_group()?
+        .empty_segment_capacity(PAYLOAD_BYTES)?;
+    assert!(
+        empty_extents >= required_full_segments,
+        "fixture needs >= {required_full_segments} empty extents for zero-reuse capacity, got {empty_extents}"
+    );
+
     store.set_snapshot_pin_policy(SnapshotPinPolicy {
         snapshot_pin_ttl: Duration::from_secs(1800),
         high_pressure_pin_ttl: Duration::from_secs(60),
@@ -760,44 +912,198 @@ fn epoch_slot_table_expire_slot_reuse_seq_and_linearizability() -> Result<()> {
     assert_eq!(store.activity().read_views, 0);
     assert_eq!(store.min_active_reader_gen(), None);
 
-    // Concurrent linearizability stress: writers commit + retire + reclaim while readers open/read.
+    // Hold a coordinated snapshot across all writer iterations so reclamation is deterministically
+    // deferred (zero segment reuse) while concurrent readers verify exact generation->value parity.
+    let held_pin = store.snapshot()?;
+    let held_gen = held_pin.generation();
+    assert_eq!(held_gen, gen2);
+    assert_eq!(held_pin.get(b"doc")?.unwrap().as_ref(), b"v2");
+    assert_eq!(store.min_active_reader_gen(), Some(held_gen));
+
+    let history = Arc::new(parking_lot::RwLock::new(CommittedHistory::new(
+        gen2,
+        b"v2".to_vec(),
+    )));
     let stop = Arc::new(AtomicBool::new(false));
-    let start = Arc::new(Barrier::new(5));
-    let mut readers = Vec::new();
-    for _ in 0..4 {
+    let ready = Arc::new(AtomicUsize::new(0));
+    let exited_readers = Arc::new(AtomicUsize::new(0));
+    let target_final_gen = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let readers_seen_final = Arc::new(AtomicUsize::new(0));
+    let mut readers = ReaderJoinGuard {
+        stop: stop.clone(),
+        handles: Vec::with_capacity(READER_COUNT),
+    };
+    for reader_id in 0..READER_COUNT {
         let store = store.clone();
+        let history = history.clone();
         let stop = stop.clone();
-        let start = start.clone();
-        readers.push(thread::spawn(move || {
-            start.wait();
-            while !stop.load(Ordering::Relaxed) {
-                let snap = store.snapshot().unwrap();
-                let val = snap.get(b"doc").unwrap().unwrap();
-                assert!(!val.is_empty());
+        let ready = ready.clone();
+        let exited = exited_readers.clone();
+        let target_final_gen = target_final_gen.clone();
+        let readers_seen_final = readers_seen_final.clone();
+        readers.handles.push(thread::spawn(move || {
+            let _exit_guard = ReaderExitCounter(exited);
+            ready.fetch_add(1, Ordering::Release);
+            let mut reads = 0usize;
+            let mut last_gen = held_gen;
+            let mut counted_final = false;
+            while !stop.load(Ordering::Acquire) {
+                let snap = store.snapshot().expect("concurrent snapshot must succeed");
+                let snap_gen = snap.generation();
+                assert!(
+                    snap_gen >= last_gen,
+                    "non-linearizable generation regression: saw {snap_gen} after {last_gen}"
+                );
+                let val = snap
+                    .get(b"doc")
+                    .expect("concurrent get must succeed")
+                    .expect("doc key must remain present");
+                let expected = history.read().expected_for_generation(snap_gen);
+                assert_eq!(
+                    val.as_ref(),
+                    expected.as_slice(),
+                    "snapshot at generation {snap_gen} did not match exact committed value"
+                );
+                last_gen = snap_gen;
+                reads += 1;
+                if !counted_final {
+                    let final_gen = target_final_gen.load(Ordering::Acquire);
+                    if final_gen != 0 && snap_gen >= final_gen {
+                        counted_final = true;
+                        readers_seen_final.fetch_add(1, Ordering::Release);
+                    }
+                }
+            }
+            ReaderStats {
+                reader_id,
+                reads,
+                max_gen: last_gen,
             }
         }));
     }
-    start.wait();
-    for step in 0..8u32 {
-        let payload = vec![(step % 251) as u8; 4096];
+    let ready_deadline = Instant::now() + READER_WAIT_TIMEOUT;
+    while ready.load(Ordering::Acquire) + exited_readers.load(Ordering::Acquire) < READER_COUNT
+        && Instant::now() < ready_deadline
+    {
+        thread::yield_now();
+    }
+    assert_eq!(
+        ready.load(Ordering::Acquire),
+        READER_COUNT,
+        "all {READER_COUNT} reader threads must start within {READER_WAIT_TIMEOUT:?}"
+    );
+
+    let mut prev_seg: Option<SegmentRef> = None;
+    let mut retired_count = 0u64;
+    let mut last_committed_gen = gen2;
+    let mut last_payload = Arc::new(b"v2".to_vec());
+    for step in 0..WRITER_STEPS {
+        let payload = Arc::new(vec![((step + 1) % 251) as u8; PAYLOAD_BYTES]);
+        let gen_before = store.generation()?;
+        history.write().begin_write(gen_before, payload.clone());
         let mut seg = None;
         store.transaction(|tx| {
-            let addr = tx.append_bytes(&payload)?;
+            let addr = tx.append_bytes(payload.as_slice())?;
             seg = Some(SegmentRef::from_address(addr));
-            tx.put(b"doc", &payload)
+            tx.put(b"doc", payload.as_slice())
         })?;
-        store.seal_active_data_segments()?;
-        if let Some(s) = seg {
-            let g = store.generation()?;
-            let _ = store.retire_closed_segments(&[s], g);
-            let _ = store.reclaim_eligible_segments();
+        let committed_gen = store.generation()?;
+        history.write().finish_write(committed_gen);
+
+        // Linearizability check immediately after completed write: a new snapshot must observe
+        // the newly committed generation and exact full payload.
+        let post_write_snap = store.snapshot()?;
+        assert_eq!(post_write_snap.generation(), committed_gen);
+        assert_eq!(
+            post_write_snap.get(b"doc")?.unwrap().as_ref(),
+            payload.as_slice()
+        );
+        drop(post_write_snap);
+
+        let current_seg = seg.expect("append_bytes must return a segment address");
+        if let Some(prev) = prev_seg {
+            assert_ne!(
+                current_seg.segment, prev.segment,
+                "sealed segment must not be reused while held_pin defers reclamation"
+            );
         }
+        store.seal_active_data_segments()?;
+
+        if let Some(unreachable_seg) = prev_seg {
+            let retire_gen = verify_segment_unreachable(&store, unreachable_seg)?;
+            assert!(retire_gen > held_gen);
+            let queued = store.retire_closed_segments(&[unreachable_seg], retire_gen)?;
+            assert_eq!(queued, 1, "unreachable closed segment must be queued once");
+            retired_count += 1;
+
+            let deferred = store.reclaim_eligible_segments()?;
+            assert_eq!(
+                deferred.reclaimed_segments, 0,
+                "held snapshot at gen {held_gen} must defer reclaim of segment retired at {retire_gen}"
+            );
+            assert_eq!(store.queued_pending_free_segments(), retired_count);
+        }
+        prev_seg = Some(current_seg);
+        last_committed_gen = committed_gen;
+        last_payload = payload;
     }
-    stop.store(true, Ordering::Relaxed);
-    for handle in readers {
-        handle.join().unwrap();
+    assert_eq!(retired_count, u64::from(WRITER_STEPS - 1));
+    assert_eq!(held_pin.get(b"doc")?.unwrap().as_ref(), b"v2");
+
+    // Wait up to READER_WAIT_TIMEOUT for every concurrent reader to observe and verify the final
+    // committed generation (or exit on panic), then always stop and join all readers before
+    // asserting convergence so a stuck reader cannot spin forever or detach on failure.
+    target_final_gen.store(last_committed_gen, Ordering::Release);
+    let final_wait_deadline = Instant::now() + READER_WAIT_TIMEOUT;
+    while readers_seen_final.load(Ordering::Acquire) + exited_readers.load(Ordering::Acquire)
+        < READER_COUNT
+        && Instant::now() < final_wait_deadline
+    {
+        thread::yield_now();
     }
+    let final_wait_timed_out = readers_seen_final.load(Ordering::Acquire) < READER_COUNT;
+
+    // Release the held pin and join all concurrent readers, then verify convergence and reclaim.
+    drop(held_pin);
+    let reader_stats = readers.join_all();
+    assert_eq!(reader_stats.len(), READER_COUNT);
+    for stats in &reader_stats {
+        assert!(
+            stats.reads > 0,
+            "reader {} must complete reads",
+            stats.reader_id
+        );
+    }
+    let stale_readers: Vec<(usize, u64, usize)> = reader_stats
+        .iter()
+        .filter(|stats| stats.max_gen < last_committed_gen)
+        .map(|stats| (stats.reader_id, stats.max_gen, stats.reads))
+        .collect();
+    assert!(
+        stale_readers.is_empty(),
+        "readers failed to observe final committed gen {last_committed_gen} (timed_out={final_wait_timed_out}): {stale_readers:?}"
+    );
     assert_eq!(store.activity().read_views, 0);
+    assert_eq!(store.min_active_reader_gen(), None);
+
+    let reclaimed = store.reclaim_eligible_segments()?;
+    assert_eq!(reclaimed.reclaimed_segments, retired_count);
+    assert_eq!(
+        reclaimed.reclaimed_bytes,
+        retired_count * crate::SEGMENT_BYTES
+    );
+    assert_eq!(store.queued_pending_free_segments(), 0);
+    assert_eq!(store.reusable_free_segments(), retired_count);
+
+    let final_snap = store.snapshot()?;
+    assert!(final_snap.generation() >= last_committed_gen);
+    assert_eq!(
+        final_snap.get(b"doc")?.unwrap().as_ref(),
+        last_payload.as_slice()
+    );
+    drop(final_snap);
+    assert_eq!(store.activity().read_views, 0);
+    assert_eq!(store.min_active_reader_gen(), None);
     Ok(())
 }
 
