@@ -55,6 +55,9 @@ pub use exec::{FanoutPool, global_fanout_pool};
 /// Cache-friendly stripe chunk size (`64 KiB`) shared by erasure coding and replication streaming.
 pub const STRIPE_CHUNK_BYTES: usize = 64 * 1024;
 
+/// Default fail-closed authorization security-sync staleness threshold in seconds (`120s`).
+pub const DEFAULT_SECURITY_MAX_STALENESS_SECS: u64 = 120;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DatasetId(pub u64);
 

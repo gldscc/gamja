@@ -6,7 +6,10 @@
 use super::validate_issuer_url;
 use arc_swap::ArcSwapOption;
 use contracts::{
-    ops::{MAX_WORKLOAD_OIDC_ISSUERS, WorkloadOidcIssuerConfig},
+    ops::{
+        MAX_WORKLOAD_OIDC_ALGORITHMS, MAX_WORKLOAD_OIDC_ISSUERS, WorkloadOidcIssuerConfig,
+        validate_workload_oidc_issuers,
+    },
     table::{
         AttributeValue, DeleteItemReq, EnsurePlatformTableSpec, KeyCondition, KeyScalar,
         MAX_PLATFORM_ITEM_BYTES, PlatformTableClient, PutItemReq, QueryReq, ReturnValues, TableKey,
@@ -24,7 +27,6 @@ use std::{
 pub(crate) const PK_WORKLOAD_OIDC: &str = "WORKLOAD_OIDC";
 pub(crate) const WORKLOAD_OIDC_CACHE_TTL: Duration = Duration::from_secs(300);
 pub(crate) const WORKLOAD_OIDC_REFRESH_COOLDOWN: Duration = Duration::from_secs(30);
-const MAX_WORKLOAD_OIDC_AUDIENCES: usize = 16;
 
 /// Default asymmetric JWT signature algorithms accepted for workload OIDC tokens.
 pub(crate) fn default_workload_algorithms() -> Vec<Algorithm> {
@@ -49,7 +51,7 @@ pub(crate) fn parse_workload_algorithms(raw: &[String]) -> Result<Vec<Algorithm>
     if raw.is_empty() {
         return Ok(default_workload_algorithms());
     }
-    if raw.len() > 6 {
+    if raw.len() > MAX_WORKLOAD_OIDC_ALGORITHMS {
         return Err(Error::InvalidArgument(
             "invalid workload OIDC allowed_algorithms".into(),
         ));
@@ -81,49 +83,15 @@ pub fn validate_workload_issuer_list(
     issuers: &[WorkloadOidcIssuerConfig],
     allow_http: bool,
 ) -> Result<Vec<WorkloadOidcIssuerConfig>> {
-    if issuers.len() > MAX_WORKLOAD_OIDC_ISSUERS {
-        return Err(Error::InvalidArgument(
-            "workload OIDC issuers exceed maximum count".into(),
-        ));
-    }
-    let mut seen_names = HashSet::with_capacity(issuers.len());
-    let mut seen_issuers = HashSet::with_capacity(issuers.len());
-    let mut normalized = Vec::with_capacity(issuers.len());
-
-    for raw in issuers {
-        if raw.name.len() > 128 || raw.name.chars().any(char::is_control) {
-            return Err(Error::InvalidArgument(
-                "invalid workload OIDC issuer name".into(),
-            ));
-        }
-        let norm = raw.normalized();
-        if norm.name.is_empty() || norm.name.len() > 64 {
-            return Err(Error::InvalidArgument(
-                "invalid workload OIDC issuer name".into(),
-            ));
-        }
+    let normalized = validate_workload_oidc_issuers(issuers)?;
+    for norm in &normalized {
         validate_issuer_url(&norm.issuer_url, allow_http, "invalid workload OIDC issuer")?;
-        if norm.audiences.len() > MAX_WORKLOAD_OIDC_AUDIENCES
-            || (norm.enabled && norm.audiences.is_empty())
-            || norm
-                .audiences
-                .iter()
-                .any(|aud| aud.is_empty() || aud.len() > 256 || aud.chars().any(char::is_control))
-        {
-            return Err(Error::InvalidArgument(
-                "invalid workload OIDC issuer audiences".into(),
-            ));
-        }
-        let _ = parse_workload_algorithms(&norm.allowed_algorithms)?;
         if let Some(uri) = &norm.jwks_uri_override {
             let parsed = url::Url::parse(uri).map_err(|_| {
                 Error::InvalidArgument("invalid workload OIDC jwks_uri_override".into())
             })?;
-            if uri.is_empty()
-                || uri.len() > 2048
-                || uri.chars().any(|c| c.is_whitespace() || c.is_control())
-                || !crate::secure_url(&parsed, allow_http)
-                || parsed.username() != ""
+            if !crate::secure_url(&parsed, allow_http)
+                || !parsed.username().is_empty()
                 || parsed.password().is_some()
                 || parsed.fragment().is_some()
             {
@@ -132,17 +100,6 @@ pub fn validate_workload_issuer_list(
                 ));
             }
         }
-        if !seen_names.insert(norm.name.to_lowercase()) {
-            return Err(Error::InvalidArgument(
-                "duplicate workload OIDC issuer name".into(),
-            ));
-        }
-        if !seen_issuers.insert(norm.issuer_url.clone()) {
-            return Err(Error::InvalidArgument(
-                "duplicate workload OIDC issuer URL".into(),
-            ));
-        }
-        normalized.push(norm);
     }
     Ok(normalized)
 }
@@ -292,5 +249,67 @@ impl IdpOidcStore {
             exclusive_start_key: None,
         })?;
         Ok(resp.items)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use contracts::ops::WORKLOAD_OIDC_ALLOWED_ALGORITHMS;
+
+    fn sample_issuer(name: &str, url: &str) -> WorkloadOidcIssuerConfig {
+        WorkloadOidcIssuerConfig {
+            name: name.into(),
+            issuer_url: url.into(),
+            audiences: vec!["  sts.gamja.internal  ".into()],
+            allowed_algorithms: vec!["RS256".into(), "EdDSA".into()],
+            jwks_uri_override: Some("   ".into()),
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn workload_oidc_validators_are_equivalent_and_enforce_canonical_algorithm_cap() {
+        let input = vec![sample_issuer(
+            "  github-actions  ",
+            "  https://token.actions.githubusercontent.com  ",
+        )];
+        let from_contracts = validate_workload_oidc_issuers(&input).expect("contracts valid");
+        let from_auth = validate_workload_issuer_list(&input, false).expect("auth valid");
+        assert_eq!(from_contracts, from_auth);
+        assert_eq!(from_auth[0].name, "github-actions");
+        assert_eq!(
+            from_auth[0].issuer_url,
+            "https://token.actions.githubusercontent.com"
+        );
+        assert_eq!(from_auth[0].audiences, vec!["sts.gamja.internal"]);
+        assert_eq!(from_auth[0].jwks_uri_override, None);
+
+        // Exact 6-algorithm canonical allowlist passes; 7 entries fail identically in both layers.
+        let mut max_algs = sample_issuer("all-algs", "https://issuer.example.com");
+        max_algs.allowed_algorithms = WORKLOAD_OIDC_ALLOWED_ALGORITHMS
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        assert_eq!(
+            max_algs.allowed_algorithms.len(),
+            MAX_WORKLOAD_OIDC_ALGORITHMS
+        );
+        assert!(validate_workload_oidc_issuers(std::slice::from_ref(&max_algs)).is_ok());
+        assert!(validate_workload_issuer_list(std::slice::from_ref(&max_algs), false).is_ok());
+
+        let mut too_many = max_algs;
+        too_many.allowed_algorithms.push("RS256".into());
+        assert!(validate_workload_oidc_issuers(std::slice::from_ref(&too_many)).is_err());
+        assert!(validate_workload_issuer_list(std::slice::from_ref(&too_many), false).is_err());
+        assert!(parse_workload_algorithms(&too_many.allowed_algorithms).is_err());
+
+        // Duplicate issuer name (case-insensitive after trim) fails identically in both layers.
+        let dup_names = vec![
+            sample_issuer("Prod", "https://a.example.com"),
+            sample_issuer("  prod ", "https://b.example.com"),
+        ];
+        assert!(validate_workload_oidc_issuers(&dup_names).is_err());
+        assert!(validate_workload_issuer_list(&dup_names, false).is_err());
     }
 }

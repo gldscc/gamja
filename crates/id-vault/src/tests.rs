@@ -1163,7 +1163,7 @@ async fn unified_authority_role_asia_sts_and_akia_static_key_authorize_id_vault_
                 serde_json::to_vec(&json!({
                     "name": "unified-ci",
                     "namespace": "acme",
-                    "role_name": "UnifiedRole"
+                    "role_arn": "arn:gamja:iam::acme:role/UnifiedRole"
                 }))
                 .expect("j"),
             ),
@@ -1408,5 +1408,64 @@ async fn readyz_fences_sealed_vault_until_unsealed() -> Result<()> {
         .handle_raw(&Method::GET, "/readyz", &headers, Bytes::new(), None)
         .await;
     assert_eq!(r5.status(), http::StatusCode::OK);
+    Ok(())
+}
+
+#[tokio::test]
+async fn static_key_bootstrap_rejects_legacy_aliases_and_uses_canonical_error_status() -> Result<()>
+{
+    let unseal = Arc::new(StaticAutoUnseal::from_bytes([0x11u8; 32]));
+    let h = open_test_vault(unseal).await?;
+    let svc = h.svc;
+    let mut adm_hdrs = HeaderMap::new();
+    adm_hdrs.insert("authorization", HeaderValue::from_static("Bearer adm-tok"));
+
+    for legacy_body in [
+        json!({ "userid": "legacy-user" }),
+        json!({ "name": "ci", "role_name": "AdminRole" }),
+        json!({ "name": "ci", "inline_policy_json": "{}" }),
+        json!({ "name": "ci", "unexpected_field": true }),
+    ] {
+        let resp = svc
+            .handle_raw(
+                &Method::POST,
+                "/v1/sys/authz/static-key",
+                &adm_hdrs,
+                Bytes::from(serde_json::to_vec(&legacy_body).expect("json")),
+                None,
+            )
+            .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "legacy/unknown static-key payload must be rejected: {legacy_body}"
+        );
+    }
+
+    // Verify canonical model::ErrorKind::rpc_status() delegation.
+    assert_eq!(
+        crate::http::status_for_error(&Error::Unauthorized),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        crate::http::status_for_error(&Error::InvalidArgument("bad".into())),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        crate::http::status_for_error(&Error::NotFound),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        crate::http::status_for_error(&Error::Conflict("dup".into())),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        crate::http::status_for_error(&Error::ResourceExhausted("busy".into())),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        crate::http::status_for_error(&Error::Corruption("corrupt".into())),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
     Ok(())
 }

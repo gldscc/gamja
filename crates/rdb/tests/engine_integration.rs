@@ -798,6 +798,38 @@ async fn aws_sqs_transactional_outbox_delivers_on_commit_and_drops_on_rollback()
 }
 
 #[tokio::test]
+async fn aws_sqs_outbox_rejects_malformed_queue_arns_via_canonical_validator() {
+    let h = new_harness();
+    let mut s = RdbSessionContext::default();
+    h.engine
+        .execute_statement(&s, "CREATE DATABASE ob_arn_test", &[])
+        .await
+        .unwrap();
+    s.database = "ob_arn_test".into();
+
+    let invalid_arns = [
+        "arn:evil:sqs:us-east-1:000000000000:orders",
+        "arn:aws:sqs::000000000000:orders",
+        "arn:aws:sqs:us-east-1::orders",
+        "arn:aws:sqs:us-east-1:000000000000:bad/queue",
+    ];
+    for bad_arn in invalid_arns {
+        let sql = format!("SELECT aws_sqs.send_message('{bad_arn}', 'payload')");
+        let err = h
+            .engine
+            .execute_statement(&s, &sql, &[])
+            .await
+            .expect_err(&format!("expected malformed ARN {bad_arn} to be rejected"));
+        assert_eq!(
+            err.sqlstate(),
+            "22P02",
+            "unexpected error for {bad_arn}: {err}"
+        );
+    }
+    assert!(h.sqs.messages().is_empty());
+}
+
+#[tokio::test]
 async fn zero_copy_cow_sql_branching_time_travel_pg_catalog_and_rds_iam_roles() {
     let h = new_harness();
     let mut prod = RdbSessionContext::default();

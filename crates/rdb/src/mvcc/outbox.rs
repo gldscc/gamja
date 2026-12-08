@@ -6,7 +6,7 @@
 
 use contracts::{
     rdb::{RdbError, RdbOutboxMessage, RdbResult},
-    sqs::{SendMessageReq, SqsPort},
+    sqs::{SendMessageReq, SqsPort, parse_queue_arn},
 };
 use model::{
     Error, Result,
@@ -186,7 +186,8 @@ async fn resolve_queue_url(sqs: &dyn SqsPort, queue_url_or_arn: &str) -> RdbResu
     if !queue_url_or_arn.starts_with("arn:") {
         return Ok(queue_url_or_arn.to_owned());
     }
-    let (ns, name) = parse_sqs_arn_ns_name(queue_url_or_arn)?;
+    let (_region, ns, name) = parse_queue_arn(queue_url_or_arn)
+        .map_err(|e| RdbError::invalid_text_rep(format!("invalid SQS queue ARN: {e}")))?;
     let resp = sqs
         .get_queue_url(&contracts::sqs::GetQueueUrlReq {
             namespace: ns,
@@ -196,21 +197,6 @@ async fn resolve_queue_url(sqs: &dyn SqsPort, queue_url_or_arn: &str) -> RdbResu
         .await
         .map_err(|e| RdbError::undefined_object(format!("aws_sqs queue not found: {e}")))?;
     Ok(resp.queue_url)
-}
-
-fn parse_sqs_arn_ns_name(arn: &str) -> RdbResult<(String, String)> {
-    let parts: Vec<&str> = arn.splitn(6, ':').collect();
-    if parts.len() != 6 || parts[0] != "arn" || parts[2] != "sqs" || parts[5].is_empty() {
-        return Err(RdbError::invalid_text_rep(format!(
-            "invalid SQS queue ARN: {arn}"
-        )));
-    }
-    let ns = if parts[4] == "000000000000" || parts[4].is_empty() {
-        "root".to_owned()
-    } else {
-        parts[4].to_owned()
-    };
-    Ok((ns, parts[5].to_owned()))
 }
 
 #[cfg(test)]

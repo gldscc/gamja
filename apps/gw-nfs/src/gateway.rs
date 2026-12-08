@@ -11,7 +11,6 @@ use contracts::{
     containers::{Directory, Kind as ContainerKind},
     files::FilesPort,
     security_shield::QuarantinedPrincipal,
-    table::{AttributeValue, GetItemReq, KeyScalar, TableKey, platform_specs::auth_policies_spec},
 };
 use gateway_kit::{
     bootstrap_gateway_sync, capture_error, security::SecuritySyncTracker, shutdown_all,
@@ -23,7 +22,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
@@ -40,7 +39,6 @@ pub struct NfsGatewayNode {
     ready: Arc<AtomicBool>,
     quarantine: Arc<QuarantineSet>,
     security_sync_tracker: Arc<SecuritySyncTracker>,
-    authz_epoch: Arc<AtomicU64>,
     sync_worker: Option<SecuritySyncHandle>,
     server: Option<nfs::RunningServer>,
     metrics: Option<MetricsServerHandle>,
@@ -76,7 +74,6 @@ impl NfsGatewayNode {
                 .security_max_staleness_secs
                 .saturating_mul(1_000),
         ));
-        let authz_epoch = Arc::new(AtomicU64::new(0));
         let gateway_principal = config.principal.clone();
         let projection_principal = projections.as_ref().map(|p| p.principal.clone());
         let root_files: Option<Arc<dyn FilesPort>> = config.root_dataset.map(|ds| {
@@ -170,7 +167,6 @@ impl NfsGatewayNode {
             pool,
             Arc::clone(&quarantine),
             Arc::clone(&security_sync_tracker),
-            Arc::clone(&authz_epoch),
             gateway_kit::DEFAULT_SECURITY_SYNC_INTERVAL,
         )?;
 
@@ -181,7 +177,6 @@ impl NfsGatewayNode {
             ready,
             quarantine,
             security_sync_tracker,
-            authz_epoch,
             sync_worker: Some(sync_worker),
             server: Some(server),
             metrics,
@@ -217,7 +212,6 @@ impl NfsGatewayNode {
             boot.agent_pool(),
             &self.quarantine,
             &self.security_sync_tracker,
-            &self.authz_epoch,
         )
     }
 
@@ -282,7 +276,6 @@ impl SecuritySyncHandle {
         pool: transport::AgentPool,
         quarantine: Arc<QuarantineSet>,
         tracker: Arc<SecuritySyncTracker>,
-        authz_epoch: Arc<AtomicU64>,
         interval: Duration,
     ) -> Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -299,7 +292,7 @@ impl SecuritySyncHandle {
             "security-sync",
             interval,
             stopping,
-            move || sync_security_once(&pool, &quarantine, &tracker, &authz_epoch),
+            move || sync_security_once(&pool, &quarantine, &tracker),
         );
         Ok(Self {
             stop,
@@ -361,50 +354,24 @@ fn sync_security_once(
     pool: &transport::AgentPool,
     quarantine: &QuarantineSet,
     tracker: &SecuritySyncTracker,
-    authz_epoch: &AtomicU64,
 ) -> Result<()> {
     let (_status, res) = gateway_kit::security::sync_security_state_tracked(
         tracker,
         pool,
         |records| quarantine.replace_list(records),
         || Ok(()),
-        || poll_authz_epoch(pool, authz_epoch),
+        || Ok(()),
     );
     res
-}
-
-fn poll_authz_epoch(pool: &transport::AgentPool, authz_epoch: &AtomicU64) -> Result<()> {
-    let tables = pool.platform_tables();
-    let Some(table_id) = tables.resolve_readonly(&auth_policies_spec().name)? else {
-        return Ok(());
-    };
-    let resp = tables.tables().get_item(&GetItemReq {
-        table_id,
-        key: TableKey {
-            pk: KeyScalar::String("meta".to_owned()),
-            sk: Some(KeyScalar::String("epoch".to_owned())),
-        },
-        consistent_read: false,
-        projection_expr: None,
-        expr_attr_names: std::collections::BTreeMap::new(),
-    })?;
-    if let Some(item) = resp.item
-        && let Some(AttributeValue::B(bytes)) = item.get("val")
-        && let Ok(arr) = <[u8; 8]>::try_from(bytes.as_slice())
-    {
-        authz_epoch.store(u64::from_be_bytes(arr), Ordering::Release);
-    }
-    Ok(())
 }
 
 fn spawn_security_sync_worker(
     pool: transport::AgentPool,
     quarantine: Arc<QuarantineSet>,
     tracker: Arc<SecuritySyncTracker>,
-    authz_epoch: Arc<AtomicU64>,
     interval: Duration,
 ) -> Result<SecuritySyncHandle> {
-    SecuritySyncHandle::spawn(pool, quarantine, tracker, authz_epoch, interval)
+    SecuritySyncHandle::spawn(pool, quarantine, tracker, interval)
 }
 
 fn lookup_share_name(catalog: &dyn Directory, dataset: DatasetId) -> Option<String> {
@@ -660,13 +627,11 @@ mod tests {
         )?;
         let quarantine = Arc::new(QuarantineSet::default());
         let tracker = Arc::new(SecuritySyncTracker::default());
-        let authz_epoch = Arc::new(AtomicU64::new(0));
 
         let mut worker = spawn_security_sync_worker(
             pool.clone(),
             Arc::clone(&quarantine),
             Arc::clone(&tracker),
-            Arc::clone(&authz_epoch),
             Duration::from_millis(20),
         )?;
 
@@ -706,13 +671,8 @@ mod tests {
         assert!(worker.is_finished());
 
         // 4. Long sync interval still exits immediately on cooperative shutdown.
-        let mut long_worker = spawn_security_sync_worker(
-            pool,
-            quarantine,
-            tracker,
-            authz_epoch,
-            Duration::from_secs(60),
-        )?;
+        let mut long_worker =
+            spawn_security_sync_worker(pool, quarantine, tracker, Duration::from_secs(60))?;
         let started = Instant::now();
         long_worker.shutdown(Duration::from_secs(2))?;
         assert!(started.elapsed() < Duration::from_secs(1));
