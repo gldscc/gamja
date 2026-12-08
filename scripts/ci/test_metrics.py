@@ -6,9 +6,11 @@ import copy
 import io
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 import time
 import unittest
 from unittest.mock import patch
@@ -667,6 +669,172 @@ class CompareMetricsTests(unittest.TestCase):
             self.assertEqual(compare_proc.returncode, 0, compare_proc.stderr)
             self.assertTrue(compare_proc.stdout.startswith(f"{metrics.STICKY_MARKER}\n"))
             self.assertEqual(report_md.read_text(encoding="utf-8"), compare_proc.stdout)
+
+
+class WorkflowStickyCommentTests(unittest.TestCase):
+    @staticmethod
+    def _extract_sticky_comment_script() -> str:
+        ci_yml = _SCRIPT_DIR.parent.parent / ".github" / "workflows" / "ci.yml"
+        lines = ci_yml.read_text(encoding="utf-8").splitlines()
+        step_idx: int | None = None
+        for idx, line in enumerate(lines):
+            if line.strip() == "- name: Upsert sticky CI metrics PR comment":
+                step_idx = idx
+                break
+        if step_idx is None:
+            raise AssertionError("Upsert sticky CI metrics PR comment step not found in ci.yml")
+
+        script_idx: int | None = None
+        script_indent = 0
+        for idx in range(step_idx + 1, len(lines)):
+            stripped = lines[idx].strip()
+            if stripped.startswith("- ") and (len(lines[idx]) - len(lines[idx].lstrip())) <= (
+                len(lines[step_idx]) - len(lines[step_idx].lstrip())
+            ):
+                break
+            if stripped == "script: |":
+                script_idx = idx
+                script_indent = len(lines[idx]) - len(lines[idx].lstrip())
+                break
+        if script_idx is None:
+            raise AssertionError("script: | block not found in sticky comment step")
+
+        body_lines: list[str] = []
+        for line in lines[script_idx + 1 :]:
+            if line.strip() == "":
+                body_lines.append("")
+                continue
+            indent = len(line) - len(line.lstrip())
+            if indent <= script_indent:
+                break
+            body_lines.append(line)
+        return textwrap.dedent("\n".join(body_lines))
+
+    def _run_sticky_script(self, comments: list[dict], report_body: str) -> dict:
+        node = shutil.which("node")
+        self.assertIsNotNone(node, "node is required to test the ci.yml sticky comment script")
+        script_src = self._extract_sticky_comment_script()
+        harness = """
+const fs = require('fs');
+const path = require('path');
+const scriptSrc = fs.readFileSync(process.env.STICKY_SCRIPT_PATH, 'utf8');
+const comments = JSON.parse(fs.readFileSync(process.env.MOCK_COMMENTS_PATH, 'utf8'));
+const calls = { updated: [], created: [], listArgs: [] };
+const listComments = Symbol('listComments');
+const github = {
+  rest: {
+    issues: {
+      listComments,
+      updateComment: async (args) => { calls.updated.push(args); },
+      createComment: async (args) => { calls.created.push(args); },
+    },
+  },
+  paginate: async (fn, args) => {
+    if (fn !== listComments) {
+      throw new Error('unexpected paginate target');
+    }
+    calls.listArgs.push(args);
+    return comments;
+  },
+};
+const context = {
+  repo: { owner: 'gldscc', repo: 'gamja' },
+  issue: { number: 578 },
+};
+const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+(async () => {
+  await new AsyncFunction('github', 'context', 'require', scriptSrc)(github, context, require);
+  process.stdout.write(JSON.stringify(calls));
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "metrics-report.md").write_text(report_body, encoding="utf-8")
+            script_path = root / "sticky.js"
+            script_path.write_text(script_src, encoding="utf-8")
+            comments_path = root / "comments.json"
+            comments_path.write_text(json.dumps(comments), encoding="utf-8")
+
+            env = {
+                "PATH": subprocess.os.environ.get("PATH", ""),
+                "RUNNER_TEMP": str(root),
+                "STICKY_SCRIPT_PATH": str(script_path),
+                "MOCK_COMMENTS_PATH": str(comments_path),
+            }
+            proc = subprocess.run(
+                [node, "-e", harness],
+                env=env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            return json.loads(proc.stdout)
+
+    def test_sticky_comment_selects_only_github_actions_bot_with_leading_marker(self) -> None:
+        marker = metrics.STICKY_MARKER
+        new_report = f"{marker}\n## Gamja CI Metrics Report\n\nUpdated body\n"
+
+        non_matching_comments = [
+            {
+                "id": 101,
+                "user": {"type": "Bot", "login": "other-ci-bot[bot]"},
+                "body": f"Quoting metrics:\n{marker}\n## Gamja CI Metrics Report\n",
+            },
+            {
+                "id": 102,
+                "user": {"type": "Bot", "login": "other-ci-bot[bot]"},
+                "body": f"{marker}\n## Gamja CI Metrics Report\n",
+            },
+            {
+                "id": 103,
+                "user": {"type": "User", "login": "reviewer"},
+                "body": f"{marker}\n## Gamja CI Metrics Report\n",
+            },
+            {
+                "id": 104,
+                "user": {"type": "Bot", "login": "github-actions[bot]"},
+                "body": f"Quoted report:\n{marker}\n## Gamja CI Metrics Report\n",
+            },
+            {
+                "id": 105,
+                "user": {"type": "Bot", "login": "github-actions[bot]"},
+                "body": f"{marker} trailing text\n## Gamja CI Metrics Report\n",
+            },
+        ]
+
+        # When only unrelated/quoted comments exist, create a new sticky comment.
+        create_res = self._run_sticky_script(non_matching_comments, new_report)
+        self.assertEqual(create_res["updated"], [])
+        self.assertEqual(len(create_res["created"]), 1)
+        self.assertEqual(create_res["created"][0]["issue_number"], 578)
+        self.assertEqual(create_res["created"][0]["body"], new_report)
+
+        # When the real github-actions[bot] sticky comment also exists, update it (not id 101-105).
+        real_sticky = {
+            "id": 500,
+            "user": {"type": "Bot", "login": "github-actions[bot]"},
+            "body": f"{marker}\n## Gamja CI Metrics Report\n\nOld body\n",
+        }
+        update_res = self._run_sticky_script(non_matching_comments + [real_sticky], new_report)
+        self.assertEqual(update_res["created"], [])
+        self.assertEqual(len(update_res["updated"]), 1)
+        self.assertEqual(update_res["updated"][0]["comment_id"], 500)
+        self.assertEqual(update_res["updated"][0]["body"], new_report)
+
+        # CRLF leading marker line from github-actions[bot] is also matched.
+        crlf_sticky = {
+            "id": 501,
+            "user": {"type": "Bot", "login": "github-actions[bot]"},
+            "body": f"{marker}\r\n## Gamja CI Metrics Report\r\n",
+        }
+        crlf_res = self._run_sticky_script(non_matching_comments + [crlf_sticky], new_report)
+        self.assertEqual(crlf_res["created"], [])
+        self.assertEqual(len(crlf_res["updated"]), 1)
+        self.assertEqual(crlf_res["updated"][0]["comment_id"], 501)
 
 
 if __name__ == "__main__":
