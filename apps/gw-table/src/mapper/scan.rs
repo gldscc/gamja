@@ -8,7 +8,7 @@ use crate::{
     error::{DynamoError, DynamoErrorCode, DynamoErrorMapper},
 };
 use contracts::table::{
-    FilterExpr, PartitionId, PartitionRange, ScanReq, ScanResp, TableKey, TablePort,
+    FilterExpr, PartitionId, PartitionRange, ScanReq, ScanResp, TableKey, TableScanPort,
 };
 use serde_json::Value;
 use std::sync::Arc;
@@ -70,8 +70,8 @@ pub(super) fn handle_scan(
         let dir = executor.directory(schema.id)?;
         if dir.partitions.len() <= 1 {
             let port = match dir.partitions.first() {
-                Some(p) => executor.port_for_partition(schema.id, p.id)?,
-                None => executor.primary_port()?,
+                Some(p) => executor.scan_port_for_partition(schema.id, p.id)?,
+                None => executor.primary_scan_port()?,
             };
             port.scan(&req)
                 .map_err(DynamoErrorMapper::from_model_error)?
@@ -110,12 +110,12 @@ fn scan_single_partition(
     part_id: PartitionId,
     executor: &dyn PartitionExecutor,
 ) -> Result<ScanResp, DynamoError> {
-    let port = executor.port_for_partition(req.table_id, part_id)?;
+    let port = executor.scan_port_for_partition(req.table_id, part_id)?;
     port.scan(req).map_err(DynamoErrorMapper::from_model_error)
 }
 
 struct ScanPartitionTask {
-    port: Result<Arc<dyn TablePort>, DynamoError>,
+    port: Result<Arc<dyn TableScanPort>, DynamoError>,
     req: ScanReq,
 }
 
@@ -135,7 +135,7 @@ fn scan_filtered_chunk(
         } else {
             None
         };
-        let port = executor.port_for_partition(base_req.table_id, part.id);
+        let port = executor.scan_port_for_partition(base_req.table_id, part.id);
         tasks.push(ScanPartitionTask { port, req: sub_req });
     }
 

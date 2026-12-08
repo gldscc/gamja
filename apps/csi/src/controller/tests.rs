@@ -23,9 +23,9 @@ use contracts::{
         CommitTransactReq, DeleteItemReq, DeleteItemResp, EnsurePlatformTablesReply,
         EnsurePlatformTablesRequest, EnsuredPlatformTable, GetItemReq, GetItemResp, Item,
         KeyScalar, PlatformTableClient, PlatformTableEnsurePort, PrepareTransactReq,
-        PrepareTransactResp, PutItemReq, PutItemResp, QueryReq, QueryResp, ScanReq, ScanResp,
-        TableId, TableKey, TableMetricsSnapshot, TablePort, TransactWriteAction, TransactWriteReq,
-        TransactWriteResp, UpdateItemReq, UpdateItemResp,
+        PrepareTransactResp, PutItemReq, PutItemResp, QueryReq, QueryResp, TableId, TableKey,
+        TableMetricsSnapshot, TablePort, TransactWriteAction, TransactWriteReq, TransactWriteResp,
+        UpdateItemReq, UpdateItemResp,
     },
 };
 use csi::controller_server::Controller as _;
@@ -197,10 +197,6 @@ impl TablePort for MockCsiPlatformTable {
             scanned_count,
             last_evaluated_key,
         })
-    }
-
-    fn scan(&self, _: &ScanReq) -> model::Result<ScanResp> {
-        Err(Error::NotFound)
     }
 
     fn batch_get(&self, _: &BatchGetReq) -> model::Result<BatchGetResp> {

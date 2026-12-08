@@ -509,9 +509,8 @@ mod tests {
             let error = after_delivery(refusal);
             assert!(matches!(error, Error::OutcomeUnknown(_)), "{error:?}");
             let resp = crate::api::error_response(error);
-            let reply = transport::http_json::decode_domain_reply(resp.status, &resp.body);
-            assert!(reply.typed);
-            assert!(matches!(reply.error, Error::OutcomeUnknown(_)));
+            let decoded = transport::http_json::decode_domain_error(resp.status, &resp.body);
+            assert!(matches!(decoded, Error::OutcomeUnknown(_)));
         }
     }
 

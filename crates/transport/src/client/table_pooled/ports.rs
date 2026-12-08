@@ -16,8 +16,9 @@ use contracts::table::{
     MultiVectorQueryResp, PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionRange,
     PlatformTableEnsurePort, PollCdcReq, PollCdcResp, PrepareTransactReq, PrepareTransactResp,
     PutItemReq, PutItemResp, QueryReq, QueryResp, ScanReq, ScanResp, StreamConsumerPort, TableId,
-    TableMetricsSnapshot, TableName, TablePort, TableSchema, TransactWriteReq, TransactWriteResp,
-    UpdateItemReq, UpdateItemResp, VectorQueryReq, VectorQueryResp, VectorSearchPort,
+    TableMetricsSnapshot, TableName, TablePort, TableScanPort, TableSchema, TransactWriteReq,
+    TransactWriteResp, UpdateItemReq, UpdateItemResp, VectorQueryReq, VectorQueryResp,
+    VectorSearchPort,
 };
 use model::Result;
 use std::{collections::BTreeSet, sync::Arc};
@@ -105,11 +106,6 @@ impl TablePort for PooledTableClient {
         self.execute_query(req)
     }
 
-    fn scan(&self, req: &ScanReq) -> Result<ScanResp> {
-        req.validate()?;
-        self.execute_scan(req)
-    }
-
     fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
         req.validate()?;
         self.execute_batch_get(req)
@@ -153,6 +149,13 @@ impl TablePort for PooledTableClient {
 
     fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
         self.primary_client()?.table_metrics(table_id)
+    }
+}
+
+impl TableScanPort for PooledTableClient {
+    fn scan(&self, req: &ScanReq) -> Result<ScanResp> {
+        req.validate()?;
+        self.execute_scan(req)
     }
 }
 

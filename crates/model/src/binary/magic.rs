@@ -240,6 +240,8 @@ define_magics! {
     AutoRagRpcWire => b"GJRGW1",
     /// Shield `:7000` RPC wire header (`crates/contracts/src/shield/rpc.rs`).
     ShieldRpcWire => b"GJSHW1",
+    /// Shield quarantine record sealed binary frame (`crates/contracts/src/shield/codec.rs`).
+    ShieldQuarantineRecord => b"GJSHQ1",
 
     // --- SQS message queue engine & RPC wire (crates/contracts, crates/sqs) ---
     /// SQS internal `:7000` RPC binary wire framing header (`crates/contracts/src/sqs/codec.rs`).
@@ -373,7 +375,7 @@ mod tests {
                 "duplicate byte sequence for {magic:?}"
             );
         }
-        assert_eq!(Magic::ALL.len(), 104);
+        assert_eq!(Magic::ALL.len(), 105);
     }
 
     #[test]

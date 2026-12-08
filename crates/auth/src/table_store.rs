@@ -1,9 +1,9 @@
 //! Platform-table persistence adapter for `_gamja.auth.{policies, resource_policies, sessions}`.
 
 use contracts::table::{
-    AttributeValue, ConditionExpr, EnsurePlatformTableSpec, FilterExpr, GetItemReq, Item,
-    KeyCondition, KeyScalar, MAX_QUERY_LIMIT, PlatformTableClient, PutItemReq, QueryReq,
-    ReturnValues, ScanReq, TableId, TableKey, TransactWriteAction, TransactWriteReq,
+    AttributeValue, ConditionExpr, EnsurePlatformTableSpec, GetItemReq, Item, KeyCondition,
+    KeyScalar, MAX_QUERY_LIMIT, PlatformTableClient, PutItemReq, QueryReq, ReturnValues, TableId,
+    TableKey, TransactWriteAction, TransactWriteReq,
     platform_specs::{auth_policies_spec, auth_resource_policies_spec, auth_sessions_spec},
 };
 use model::{ChunkId, Error, Result};
@@ -158,9 +158,6 @@ impl AuthTableKind {
                 {
                     return (Some(seg.to_owned()), tail_prefix.to_owned());
                 }
-                if prefix.starts_with("auth/v1/mapping/") || prefix.starts_with("auth/v1/") {
-                    return (None, prefix.to_owned());
-                }
                 (None, prefix.to_owned())
             }
         }
@@ -221,6 +218,7 @@ impl AuthTable {
         let mut item = BTreeMap::from([
             ("pk".to_owned(), AttributeValue::S(pk)),
             ("sk".to_owned(), AttributeValue::S(sk)),
+            ("key_bucket".to_owned(), AttributeValue::S("all".to_owned())),
             ("full_key".to_owned(), AttributeValue::S(key.to_owned())),
             ("val".to_owned(), AttributeValue::B(bytes.to_vec())),
             ("rev".to_owned(), AttributeValue::B(rev)),
@@ -340,8 +338,8 @@ impl AuthTable {
         };
         let capped = limit.min(MAX_QUERY_LIMIT);
         let (pk_opt, sk_prefix) = self.kind.split_prefix(prefix);
-        let exclusive_start_key = after.map(|k| self.table_key(k));
         let (items, last_key) = if let Some(pk) = pk_opt {
+            let exclusive_start_key = after.map(|k| self.table_key(k));
             let (kc_expr, vals) = if sk_prefix.is_empty() {
                 (
                     "pk = :pk".to_owned(),
@@ -374,28 +372,38 @@ impl AuthTable {
             })?;
             (resp.items, resp.last_evaluated_key)
         } else {
-            let filter = if prefix.is_empty() {
-                None
+            let exclusive_start_key = after.map(|k| TableKey {
+                pk: KeyScalar::String("all".to_owned()),
+                sk: Some(KeyScalar::String(k.to_owned())),
+            });
+            let (kc_expr, vals) = if prefix.is_empty() {
+                (
+                    "key_bucket = :kb".to_owned(),
+                    BTreeMap::from([(":kb".to_owned(), AttributeValue::S("all".to_owned()))]),
+                )
             } else {
-                Some(FilterExpr {
-                    expression: "begins_with(full_key, :fk)".to_owned(),
-                    expr_attr_names: BTreeMap::new(),
-                    expr_attr_values: BTreeMap::from([(
-                        ":fk".to_owned(),
-                        AttributeValue::S(prefix.to_owned()),
-                    )]),
-                })
+                (
+                    "key_bucket = :kb AND begins_with(full_key, :fk)".to_owned(),
+                    BTreeMap::from([
+                        (":kb".to_owned(), AttributeValue::S("all".to_owned())),
+                        (":fk".to_owned(), AttributeValue::S(prefix.to_owned())),
+                    ]),
+                )
             };
-            let resp = self.client.tables().scan(&ScanReq {
+            let resp = self.client.tables().query(&QueryReq {
                 table_id,
-                index_name: None,
-                filter,
+                index_name: Some("by_key".to_owned()),
+                key_condition: KeyCondition {
+                    expression: kc_expr,
+                    expr_attr_names: BTreeMap::new(),
+                    expr_attr_values: vals,
+                },
+                filter: None,
                 projection_expr: None,
                 expr_attr_names: BTreeMap::new(),
-                consistent_read: true,
+                consistent_read: false,
+                scan_index_forward: true,
                 limit: capped,
-                segment: 0,
-                total_segments: 1,
                 exclusive_start_key,
             })?;
             (resp.items, resp.last_evaluated_key)
@@ -476,4 +484,68 @@ fn infer_ttl_secs(kind: AuthTableKind, key: &str, bytes: &[u8]) -> Option<u64> {
     val.get("expires")
         .or_else(|| val.get("expires_at"))
         .and_then(|v| v.as_u64())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::CountingMemTable;
+    use std::sync::{Arc, atomic::Ordering};
+
+    #[test]
+    fn indexed_prefix_listing_uses_primary_and_by_key_gsi_with_zero_scans() -> Result<()> {
+        let counting = Arc::new(CountingMemTable::default());
+        let client = counting.into_client();
+        let sessions = AuthTable::new(client, AuthTableKind::Sessions);
+
+        for (k, v) in [
+            ("auth/v1/master", b"m".as_slice()),
+            ("auth/v1/session/s1", b"1".as_slice()),
+            ("auth/v1/session/s2", b"2".as_slice()),
+            ("auth/v1/credential/c1", b"3".as_slice()),
+            ("auth/v1/static/ak1", b"4".as_slice()),
+        ] {
+            sessions.save(k, v)?;
+        }
+
+        // Single-partition prefix routes to primary `(pk, sk)` QueryReq.
+        let sess_page = sessions.list("auth/v1/session/", None, 10)?;
+        assert_eq!(
+            sess_page.keys,
+            vec![
+                "auth/v1/session/s1".to_owned(),
+                "auth/v1/session/s2".to_owned()
+            ]
+        );
+        assert_eq!(sess_page.next_cursor, None);
+
+        // Cross-partition `"auth/v1/"` prefix routes to GSI `by_key` with cursor pagination.
+        let p1 = sessions.list("auth/v1/", None, 2)?;
+        assert_eq!(
+            p1.keys,
+            vec![
+                "auth/v1/credential/c1".to_owned(),
+                "auth/v1/master".to_owned(),
+            ]
+        );
+        assert_eq!(p1.next_cursor.as_deref(), Some("auth/v1/master"));
+
+        let p2 = sessions.list("auth/v1/", p1.next_cursor.as_deref(), 10)?;
+        assert_eq!(
+            p2.keys,
+            vec![
+                "auth/v1/session/s1".to_owned(),
+                "auth/v1/session/s2".to_owned(),
+                "auth/v1/static/ak1".to_owned(),
+            ]
+        );
+        assert_eq!(p2.next_cursor, None);
+
+        // Empty prefix also queries GSI `by_key` without any ScanReq.
+        let all = sessions.list("", None, 10)?;
+        assert_eq!(all.keys.len(), 5);
+        assert!(counting.query_calls.load(Ordering::Acquire) >= 4);
+        assert_eq!(counting.scan_calls.load(Ordering::Acquire), 0);
+        Ok(())
+    }
 }

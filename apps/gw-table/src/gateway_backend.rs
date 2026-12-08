@@ -9,8 +9,8 @@ use crate::{
 };
 use contracts::table::{
     CompactVectorsReq, CompactVectorsResp, PartitionDirectoryPort, PartitionDirectorySnapshot,
-    PartitionId, PartitionRange, TableDdlPort, TableId, TableName, TablePort, TableSchema,
-    VectorSearchPort,
+    PartitionId, PartitionRange, TableDdlPort, TableId, TableName, TablePort, TableScanPort,
+    TableSchema, VectorSearchPort,
 };
 use model::{Error, cache::ShardedTtlClockCache};
 use std::{sync::Arc, time::Duration};
@@ -360,6 +360,21 @@ impl PartitionExecutor for LiveTableBackend {
     }
 
     fn primary_port(&self) -> std::result::Result<Arc<dyn TablePort>, DynamoError> {
+        Ok(Arc::new(self.pooled.clone()))
+    }
+
+    fn scan_port_for_partition(
+        &self,
+        table_id: TableId,
+        partition_id: PartitionId,
+    ) -> std::result::Result<Arc<dyn TableScanPort>, DynamoError> {
+        let client = self
+            .table_client_for_partition(table_id, partition_id)
+            .map_err(DynamoErrorMapper::from_model_error)?;
+        Ok(Arc::new(client))
+    }
+
+    fn primary_scan_port(&self) -> std::result::Result<Arc<dyn TableScanPort>, DynamoError> {
         Ok(Arc::new(self.pooled.clone()))
     }
 

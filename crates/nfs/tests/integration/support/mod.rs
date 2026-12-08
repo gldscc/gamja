@@ -10,8 +10,8 @@ use contracts::{
         EnsurePlatformTablesRequest, GetItemReq, GetItemResp, MAX_QUERY_LIMIT,
         PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionRange, PlatformTableClient,
         PlatformTableEnsurePort, PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp,
-        QueryReq, QueryResp, ReturnValues, ScanReq, ScanResp, TableId, TableMetricsSnapshot,
-        TableName, TablePort, TableSchema, TransactWriteReq, TransactWriteResp, UpdateItemReq,
+        QueryReq, QueryResp, ReturnValues, ScanReq, TableId, TableMetricsSnapshot, TableName,
+        TablePort, TableScanPort, TableSchema, TransactWriteReq, TransactWriteResp, UpdateItemReq,
         UpdateItemResp, platform_specs::nfs_leases_spec,
     },
     test_support::MemTable,
@@ -130,9 +130,6 @@ impl TablePort for MemoryTableStore {
     }
     fn query(&self, req: &QueryReq) -> model::Result<QueryResp> {
         self.inner.query(req)
-    }
-    fn scan(&self, req: &ScanReq) -> model::Result<ScanResp> {
-        self.inner.scan(req)
     }
     fn batch_get(&self, req: &BatchGetReq) -> model::Result<BatchGetResp> {
         self.inner.batch_get(req)

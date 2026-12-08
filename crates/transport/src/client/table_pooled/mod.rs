@@ -429,10 +429,7 @@ impl PooledTableClient {
         pk_bytes: &[u8],
         op: impl Fn(&TableClient) -> Result<T>,
     ) -> Result<T> {
-        let initial = match self.resolve_key_client_with_addr(table_id, pk_bytes) {
-            Ok(c) => c,
-            Err(_) => self.primary_client_with_addr()?,
-        };
+        let initial = self.resolve_key_client_with_addr(table_id, pk_bytes)?;
         self.execute_client_with_moved_retry(
             table_id,
             initial,
@@ -447,10 +444,7 @@ impl PooledTableClient {
         partition_id: PartitionId,
         op: impl Fn(&TableClient) -> Result<T>,
     ) -> Result<T> {
-        let initial = match self.resolve_partition_client_with_addr(table_id, partition_id) {
-            Ok(c) => c,
-            Err(_) => self.primary_client_with_addr()?,
-        };
+        let initial = self.resolve_partition_client_with_addr(table_id, partition_id)?;
         self.execute_client_with_moved_retry(
             table_id,
             initial,

@@ -32,9 +32,9 @@ use contracts::{
         EnsurePlatformTablesRequest, GetItemReq, GetItemResp, KeyCondition, KeyScalar,
         MAX_QUERY_LIMIT, PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionRange,
         PlatformTableClient, PlatformTableEnsurePort, PrepareTransactReq, PrepareTransactResp,
-        PutItemReq, PutItemResp, QueryReq, QueryResp, ReturnValues, ScanReq, ScanResp, TableId,
-        TableKey, TableMetricsSnapshot, TableName, TablePort, TableSchema, TransactWriteAction,
-        TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
+        PutItemReq, PutItemResp, QueryReq, QueryResp, ReturnValues, ScanReq, TableId, TableKey,
+        TableMetricsSnapshot, TableName, TablePort, TableScanPort, TableSchema,
+        TransactWriteAction, TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
         platform_specs::{s3_multipart_spec, s3_parts_spec, s3_uploads_spec},
     },
     test_support::MemTable,
@@ -356,9 +356,6 @@ impl TablePort for PoolTables {
     fn query(&self, req: &QueryReq) -> Result<QueryResp> {
         self.inner.query(req)
     }
-    fn scan(&self, req: &ScanReq) -> Result<ScanResp> {
-        self.inner.scan(req)
-    }
     fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
         self.inner.batch_get(req)
     }
@@ -658,9 +655,6 @@ impl TablePort for FailTable {
     }
     fn query(&self, req: &QueryReq) -> Result<QueryResp> {
         self.inner.query(req)
-    }
-    fn scan(&self, req: &ScanReq) -> Result<ScanResp> {
-        self.inner.scan(req)
     }
     fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
         self.inner.batch_get(req)

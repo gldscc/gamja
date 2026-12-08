@@ -13,9 +13,9 @@ use contracts::{
         HybridQueryResp, HybridScoredItem, KeyAttribute, KeyScalar, KeySchema, MultiVectorQueryReq,
         MultiVectorQueryResp, PartitionRange, PollCdcReq, PollCdcResp, PrepareTransactReq,
         PrepareTransactResp, ProvisionedThroughput, PutItemReq, PutItemResp, QueryReq, QueryResp,
-        ScanReq, ScanResp, ScoredTableItem, StreamConsumerPort, TableKey, TableMetricsSnapshot,
-        TableName, TablePort, TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
-        VectorQueryReq, VectorQueryResp, VectorSearchHit, VectorSearchPort,
+        ScoredTableItem, StreamConsumerPort, TableKey, TableMetricsSnapshot, TableName, TablePort,
+        TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp, VectorQueryReq,
+        VectorQueryResp, VectorSearchHit, VectorSearchPort,
     },
 };
 use parking_lot::{Condvar, Mutex};
@@ -131,9 +131,6 @@ impl TablePort for FanoutAgent {
         Err(Error::NotFound)
     }
     fn query(&self, _: &QueryReq) -> Result<QueryResp> {
-        Err(Error::NotFound)
-    }
-    fn scan(&self, _: &ScanReq) -> Result<ScanResp> {
         Err(Error::NotFound)
     }
     fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
@@ -843,6 +840,132 @@ fn four_partition_fanout_preserves_stale_directory_retry_semantics() -> Result<(
         item_pk_strings(&bg_all.tables[0].items),
         vec!["a1", "g1", "n1", "z1"]
     );
+
+    cluster.shutdown()
+}
+
+#[test]
+fn directory_lookup_failure_fails_closed_without_misrouting_to_primary() -> Result<()> {
+    use contracts::table::{KeyCondition, ScanReq, TableScanPort};
+
+    let tid = TableId(99);
+    let cluster = FourPartCluster::start(tid)?;
+    let failing_cli = cluster.cli.clone().with_directory_fetcher(Arc::new(|_| {
+        Err(Error::ResourceExhausted(
+            "controller directory unavailable".into(),
+        ))
+    }));
+    failing_cli.invalidate_directory(tid);
+
+    let err_scan = failing_cli
+        .scan(&ScanReq {
+            table_id: tid,
+            index_name: None,
+            filter: None,
+            projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
+            consistent_read: false,
+            limit: 10,
+            segment: 0,
+            total_segments: 1,
+            exclusive_start_key: None,
+        })
+        .unwrap_err();
+    assert!(matches!(err_scan, Error::ResourceExhausted(_)));
+
+    let err_query = failing_cli
+        .query(&QueryReq {
+            table_id: tid,
+            index_name: None,
+            key_condition: KeyCondition {
+                expression: "pk = :pk".into(),
+                expr_attr_names: BTreeMap::new(),
+                expr_attr_values: BTreeMap::from([(":pk".into(), AttributeValue::S("a1".into()))]),
+            },
+            filter: None,
+            projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
+            consistent_read: false,
+            scan_index_forward: true,
+            limit: 10,
+            exclusive_start_key: None,
+        })
+        .unwrap_err();
+    assert!(matches!(err_query, Error::ResourceExhausted(_)));
+
+    let err_bg = failing_cli
+        .batch_get(&BatchGetReq {
+            tables: vec![BatchGetTableKeys {
+                table_id: tid,
+                keys: vec![s_key("a1")],
+                consistent_read: false,
+                projection_expr: None,
+                expr_attr_names: BTreeMap::new(),
+            }],
+        })
+        .unwrap_err();
+    assert!(matches!(err_bg, Error::ResourceExhausted(_)));
+
+    let err_bw = failing_cli
+        .batch_write(&BatchWriteReq {
+            tables: vec![BatchWriteTableOps {
+                table_id: tid,
+                ops: vec![BatchWriteOp::Put(s_item("a1"))],
+            }],
+        })
+        .unwrap_err();
+    assert!(matches!(err_bw, Error::ResourceExhausted(_)));
+
+    let err_vec = failing_cli
+        .vector_query(&sample_vector_req(tid, 4))
+        .unwrap_err();
+    assert!(matches!(err_vec, Error::ResourceExhausted(_)));
+
+    let err_hyb = failing_cli
+        .hybrid_query(&HybridQueryReq {
+            table_id: tid,
+            dense_index: Some("v_idx".into()),
+            dense_vector: Some(vec![1.0, 0.0]),
+            sparse_index: Some("s_idx".into()),
+            sparse_vector: None,
+            text_query: Some("hello".into()),
+            payload_filter: None,
+            fusion: FusionStrategy::WeightedLinear {
+                dense_weight: 0.5,
+                sparse_weight: 0.5,
+            },
+            top_k: 4,
+            nprobe: None,
+            ef_search: None,
+            consistent_read: false,
+            include_item: false,
+            explain: false,
+        })
+        .unwrap_err();
+    assert!(matches!(err_hyb, Error::ResourceExhausted(_)));
+
+    let err_mv = failing_cli
+        .multi_vector_query(&MultiVectorQueryReq {
+            table_id: tid,
+            index_name: "mv_idx".into(),
+            query_vectors: vec![vec![1.0, 0.0]],
+            payload_filter: None,
+            top_k: 4,
+            consistent_read: false,
+            include_item: false,
+            explain: false,
+        })
+        .unwrap_err();
+    assert!(matches!(err_mv, Error::ResourceExhausted(_)));
+
+    // Zero fallback calls ever reached primary (agents[0]) or secondary (agents[1]).
+    for a in &cluster.agents {
+        assert_eq!(a.batch_get_calls.load(Ordering::Acquire), 0);
+        assert_eq!(a.batch_write_calls.load(Ordering::Acquire), 0);
+        assert_eq!(a.vector_calls.load(Ordering::Acquire), 0);
+        assert_eq!(a.hybrid_calls.load(Ordering::Acquire), 0);
+        assert_eq!(a.multivec_calls.load(Ordering::Acquire), 0);
+    }
 
     cluster.shutdown()
 }

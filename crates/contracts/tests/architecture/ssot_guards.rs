@@ -7160,3 +7160,169 @@ fn wave18b_raw_store_offline_sentinel_guards() {
         0
     );
 }
+
+// ============================================================================
+// Wave 18A Permanent Regression Guards:
+//   - `TableScanPort` capability isolation (`TablePort` has zero `fn scan(`;
+//     zero `TableScanPort` / `ScanReq` in production code outside `contracts`,
+//     `table`, `transport`, `apps/agent`, `apps/gw-table`, `apps/console`)
+//   - Zero fail-open `fallback` in `PooledTableClient::execute_with_dir_retry`
+//     or `batch.rs` directory lookups
+//   - Required `code: String` on `DomainErrorEnvelope` & zero legacy untyped
+//     `DomainErrorReply` / status-guessing fallback in `http_json.rs`
+//   - Binary `GJSHQ1` codec & indexed `QueryReq` on `_gamja.shield.quarantine`
+// ============================================================================
+
+const WAVE18A_SCAN_ALLOWED_PREFIXES: &[&str] = &[
+    "crates/contracts/",
+    "crates/table/",
+    "crates/transport/",
+    "apps/agent/",
+    "apps/gw-table/",
+    "apps/console/",
+];
+
+fn scan_wave18a_source(rel: &str, content: &str) -> Vec<String> {
+    let prod_lines = extract_production_lines(content);
+    let cleaned = strip_rust_comments(&prod_lines);
+    let mut violations = Vec::new();
+
+    let scan_allowed = WAVE18A_SCAN_ALLOWED_PREFIXES
+        .iter()
+        .any(|prefix| rel.starts_with(prefix));
+
+    for (line_no, code) in &cleaned {
+        let masked = mask_rust_string_literals(code);
+        if masked.trim().is_empty() {
+            continue;
+        }
+        if !scan_allowed && (masked.contains("TableScanPort") || masked.contains("ScanReq")) {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden `TableScanPort`/`ScanReq` in production code outside allowlisted scan owners (use indexed `QueryReq`)"
+            ));
+        }
+        if rel == "crates/gateway-kit/src/security.rs" && masked.contains("serde_json::from_slice")
+        {
+            violations.push(format!(
+                "{rel}:{line_no}: `_gamja.shield.quarantine` must decode sealed binary `GJSHQ1` via `decode_quarantined_principal`, not `serde_json::from_slice`"
+            ));
+        }
+        if rel == "crates/transport/src/client/table_pooled/fanout/mod.rs"
+            && (masked.contains("fallback:")
+                || masked.contains("return fallback()")
+                || masked.contains("let Ok(dir) = self.directory_for("))
+        {
+            violations.push(format!(
+                "{rel}:{line_no}: fail-open directory lookup fallback forbidden in `PooledTableClient::execute_with_dir_retry`"
+            ));
+        }
+        if rel == "crates/transport/src/client/table_pooled/fanout/batch.rs"
+            && (masked.contains("let fallback =")
+                || masked.contains("return fallback()")
+                || masked.contains("self.directory_for(entry.table_id).ok()"))
+        {
+            violations.push(format!(
+                "{rel}:{line_no}: fail-open directory/schema lookup fallback forbidden in `PooledTableClient` batch fan-out"
+            ));
+        }
+        if rel == "crates/transport/src/rpc/http_json.rs"
+            && (masked.contains("DomainErrorReply")
+                || masked.contains("decode_domain_reply")
+                || masked.contains("code: Option<String>"))
+        {
+            violations.push(format!(
+                "{rel}:{line_no}: legacy untyped `DomainErrorEnvelope` / `DomainErrorReply` fallback is permanently purged"
+            ));
+        }
+    }
+    violations
+}
+
+#[test]
+fn wave18a_scan_port_failclosed_guards() {
+    let root = workspace_root();
+
+    // 1. Verify `TablePort` has zero `fn scan(` and `pub trait TableScanPort` exists.
+    let ports_rel = "crates/contracts/src/table/ports.rs";
+    let ports_src = model::fs::read_text(&root.join(ports_rel), MAX_SOURCE_BYTES)
+        .unwrap_or_else(|e| panic!("failed to read {ports_rel}: {e}"));
+    let table_port_start = ports_src
+        .find("pub trait TablePort")
+        .expect("TablePort trait missing");
+    let table_scan_port_start = ports_src
+        .find("pub trait TableScanPort")
+        .expect("TableScanPort trait missing");
+    assert!(
+        table_scan_port_start > table_port_start,
+        "expected TableScanPort after TablePort"
+    );
+    let table_port_block = &ports_src[table_port_start..table_scan_port_start];
+    assert!(
+        !table_port_block.contains("fn scan("),
+        "{ports_rel}: `TablePort` must not expose `fn scan(` (isolated in `TableScanPort`)"
+    );
+
+    // 2. Verify required `code: String` on `DomainErrorEnvelope`.
+    let http_json_rel = "crates/transport/src/rpc/http_json.rs";
+    let http_json_src = model::fs::read_text(&root.join(http_json_rel), MAX_SOURCE_BYTES)
+        .unwrap_or_else(|e| panic!("failed to read {http_json_rel}: {e}"));
+    assert!(
+        http_json_src.contains("code: String,"),
+        "{http_json_rel}: `DomainErrorEnvelope` must require `code: String`"
+    );
+
+    // 3. Scan every production `.rs` file across `crates/` and `apps/`.
+    let mut violations = Vec::new();
+    for (rel, path) in &collect_production_rs_files(&root) {
+        if rel == SSOT_GUARDS_REL {
+            continue;
+        }
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        violations.extend(scan_wave18a_source(rel, &content));
+    }
+    assert!(
+        violations.is_empty(),
+        "Wave 18A TableScanPort / fail-closed transport SSOT guard violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+
+    // 4. Self-check: detector catches all banned patterns and ignores comments/strings/tests.
+    let bad_scan = r#"
+        // ScanReq TableScanPort in comment ignored
+        fn bad() {
+            let _ = "ScanReq TableScanPort";
+            let _req = ScanReq::default();
+            let _: &dyn TableScanPort = todo!();
+        }
+        #[cfg(test)]
+        mod tests {
+            fn ok_in_test() { let _ = ScanReq::default(); }
+        }
+    "#;
+    assert_eq!(
+        scan_wave18a_source("crates/auth/src/table_store.rs", bad_scan).len(),
+        2
+    );
+    assert_eq!(
+        scan_wave18a_source("apps/gw-table/src/mapper/scan.rs", bad_scan).len(),
+        0
+    );
+    assert_eq!(
+        scan_wave18a_source(
+            "crates/transport/src/client/table_pooled/fanout/mod.rs",
+            "fn f(fallback: impl Fn()) { let Ok(dir) = self.directory_for(tid) else { return fallback(); }; }"
+        )
+        .len(),
+        1
+    );
+    assert_eq!(
+        scan_wave18a_source(
+            "crates/transport/src/rpc/http_json.rs",
+            "struct DomainErrorEnvelope { code: Option<String> }\npub struct DomainErrorReply {}\npub fn decode_domain_reply() {}"
+        )
+        .len(),
+        3
+    );
+}

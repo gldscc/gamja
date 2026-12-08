@@ -455,7 +455,7 @@ mod tests {
     use super::*;
     use contracts::{
         files::FilesError,
-        table::{ScanReq, TablePort},
+        table::{ScanReq, TableScanPort},
         test_support::MemTable,
     };
     use std::sync::{

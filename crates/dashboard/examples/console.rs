@@ -6,9 +6,9 @@ use contracts::table::{
     EnsurePlatformTablesRequest, EnsuredPlatformTable, GetItemReq, GetItemResp, Item,
     PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionId, PartitionRange,
     PlatformTableEnsurePort, PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp,
-    QueryReq, QueryResp, ReplicaGroupId, ScanReq, ScanResp, TableId, TableKey,
-    TableMetricsSnapshot, TableName, TablePort, TableSchema, TransactWriteAction, TransactWriteReq,
-    TransactWriteResp, UpdateItemReq, UpdateItemResp,
+    QueryReq, QueryResp, ReplicaGroupId, TableId, TableKey, TableMetricsSnapshot, TableName,
+    TablePort, TableSchema, TransactWriteAction, TransactWriteReq, TransactWriteResp,
+    UpdateItemReq, UpdateItemResp,
 };
 use dashboard::{
     Dashboard, Settings,
@@ -101,17 +101,6 @@ impl TablePort for MemoryTable {
         }
         let count = items.len();
         Ok(QueryResp {
-            items,
-            last_evaluated_key: None,
-            scanned_count: count,
-        })
-    }
-    fn scan(&self, req: &ScanReq) -> Result<ScanResp> {
-        let rows = self.rows.lock();
-        let tbl = rows.get(&req.table_id).ok_or(Error::NotFound)?;
-        let items: Vec<Item> = tbl.values().take(req.limit).cloned().collect();
-        let count = items.len();
-        Ok(ScanResp {
             items,
             last_evaluated_key: None,
             scanned_count: count,

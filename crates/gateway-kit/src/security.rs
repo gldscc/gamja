@@ -7,12 +7,13 @@
 
 use contracts::{
     security_shield::QuarantinedPrincipal,
+    shield::{SHIELD_QUARANTINE_SCOPE, decode_quarantined_principal},
     table::{
-        AttributeValue, MAX_QUERY_LIMIT, PlatformTableClient, ScanReq,
+        AttributeValue, KeyCondition, MAX_QUERY_LIMIT, PlatformTableClient, QueryReq,
         platform_specs::shield_quarantine_spec,
     },
 };
-use model::{Error, Result, time::now_secs};
+use model::{Result, time::now_secs};
 use std::{
     collections::BTreeMap,
     future::Future,
@@ -127,16 +128,23 @@ fn sync_quarantine_records(
     let mut cursor = None;
     let now = now_secs();
     loop {
-        let page = tables.tables().scan(&ScanReq {
+        let page = tables.tables().query(&QueryReq {
             table_id,
             index_name: None,
+            key_condition: KeyCondition {
+                expression: "scope = :scope".to_owned(),
+                expr_attr_names: BTreeMap::new(),
+                expr_attr_values: BTreeMap::from([(
+                    ":scope".to_owned(),
+                    AttributeValue::S(SHIELD_QUARANTINE_SCOPE.to_owned()),
+                )]),
+            },
             filter: None,
             projection_expr: None,
             expr_attr_names: BTreeMap::new(),
             consistent_read: false,
+            scan_index_forward: true,
             limit: MAX_QUERY_LIMIT,
-            segment: 0,
-            total_segments: 1,
             exclusive_start_key: cursor,
         })?;
         for item in &page.items {
@@ -146,9 +154,7 @@ fn sync_quarantine_records(
                 continue;
             }
             if let Some(AttributeValue::B(raw)) = item.get("record") {
-                let rec: QuarantinedPrincipal = serde_json::from_slice(raw)
-                    .map_err(|_| Error::Corruption("invalid shield quarantine row JSON".into()))?;
-                records.push(rec);
+                records.push(decode_quarantined_principal(raw)?);
             }
         }
         if page.last_evaluated_key.is_none() {
@@ -204,18 +210,20 @@ mod tests {
     use super::*;
     use contracts::{
         QuarantineSet,
+        shield::{quarantine_record_item, quarantine_record_key},
         table::{
             AbortTransactReq, AttributeValue, BatchGetReq, BatchGetResp, BatchWriteReq,
             BatchWriteResp, CommitTransactReq, DeleteItemReq, DeleteItemResp,
             EnsurePlatformTablesReply, EnsurePlatformTablesRequest, GetItemReq, GetItemResp,
-            PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionRange,
+            KeyCondition, PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionRange,
             PlatformTableEnsurePort, PrepareTransactReq, PrepareTransactResp, PutItemReq,
-            PutItemResp, QueryReq, QueryResp, ScanReq, ScanResp, TableId, TableMetricsSnapshot,
-            TableName, TablePort, TableSchema, TransactWriteReq, TransactWriteResp, UpdateItemReq,
-            UpdateItemResp, platform_specs::shield_quarantine_spec,
+            PutItemResp, QueryReq, QueryResp, TableId, TableMetricsSnapshot, TableName, TablePort,
+            TableSchema, TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
+            platform_specs::shield_quarantine_spec,
         },
         test_support::MemTable,
     };
+    use model::Error;
     use std::sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -267,7 +275,7 @@ mod tests {
     #[derive(Default)]
     struct ToggleShieldTable {
         inner: MemTable,
-        fail_scans: AtomicBool,
+        fail_queries: AtomicBool,
     }
 
     impl ToggleShieldTable {
@@ -278,42 +286,39 @@ mod tests {
                 .ensure_platform_tables(&EnsurePlatformTablesRequest { tables: vec![spec] })?
                 .tables[0]
                 .table_id;
-            let existing = self.inner.scan(&ScanReq {
+            let existing = self.inner.query(&QueryReq {
                 table_id: tid,
                 index_name: None,
+                key_condition: KeyCondition {
+                    expression: "scope = :scope".to_owned(),
+                    expr_attr_names: BTreeMap::new(),
+                    expr_attr_values: BTreeMap::from([(
+                        ":scope".to_owned(),
+                        AttributeValue::S(SHIELD_QUARANTINE_SCOPE.to_owned()),
+                    )]),
+                },
                 filter: None,
                 projection_expr: None,
                 expr_attr_names: BTreeMap::new(),
                 consistent_read: true,
+                scan_index_forward: true,
                 limit: MAX_QUERY_LIMIT,
-                segment: 0,
-                total_segments: 1,
                 exclusive_start_key: None,
             })?;
             for item in existing.items {
                 if let Some(AttributeValue::S(pid)) = item.get("principal_id") {
                     self.inner.delete_item(&DeleteItemReq {
                         table_id: tid,
-                        key: contracts::table::TableKey {
-                            pk: contracts::table::KeyScalar::String(pid.clone()),
-                            sk: None,
-                        },
+                        key: quarantine_record_key(pid),
                         condition: None,
                         return_values: contracts::table::ReturnValues::None,
                     })?;
                 }
             }
             for rec in list {
-                let raw = serde_json::to_vec(&rec).map_err(Error::backend)?;
                 self.inner.put_item(&PutItemReq {
                     table_id: tid,
-                    item: BTreeMap::from([
-                        (
-                            "principal_id".to_owned(),
-                            AttributeValue::S(rec.target.principal_id),
-                        ),
-                        ("record".to_owned(), AttributeValue::B(raw)),
-                    ]),
+                    item: quarantine_record_item(&rec, None)?,
                     condition: None,
                     return_values: contracts::table::ReturnValues::None,
                 })?;
@@ -336,13 +341,10 @@ mod tests {
             self.inner.delete_item(req)
         }
         fn query(&self, req: &QueryReq) -> Result<QueryResp> {
-            self.inner.query(req)
-        }
-        fn scan(&self, req: &ScanReq) -> Result<ScanResp> {
-            if self.fail_scans.load(Ordering::Acquire) {
+            if self.fail_queries.load(Ordering::Acquire) {
                 return Err(Error::backend_message("transient shield table failure"));
             }
-            self.inner.scan(req)
+            self.inner.query(req)
         }
         fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
             self.inner.batch_get(req)
@@ -448,7 +450,7 @@ mod tests {
         assert_eq!(revocations.load(Ordering::Acquire), 1);
 
         // 3. Transient quarantine failure preserves last-known quarantine AND still runs revocation.
-        shield_table.fail_scans.store(true, Ordering::Release);
+        shield_table.fail_queries.store(true, Ordering::Release);
         let err = sync_security_state(
             &pool,
             |records| quarantine.replace_list(records),
@@ -464,7 +466,7 @@ mod tests {
 
         // 4. Revocation failure still lets quarantine update succeed and returns Err.
         shield_table.set_quarantine_list(Vec::new())?;
-        shield_table.fail_scans.store(false, Ordering::Release);
+        shield_table.fail_queries.store(false, Ordering::Release);
         let rev_err = sync_security_state(
             &pool,
             |records| quarantine.replace_list(records),
@@ -512,7 +514,7 @@ mod tests {
         let authz_syncs = AtomicUsize::new(0);
 
         // Fail quarantine load: revocation and authz_epoch still execute unconditionally.
-        shield_table.fail_scans.store(true, Ordering::Release);
+        shield_table.fail_queries.store(true, Ordering::Release);
         let (status, err) = sync_security_state_tracked(
             &tracker,
             &pool,
@@ -536,7 +538,7 @@ mod tests {
         assert_eq!(tracker.last_sync_at_ms(), 10_000);
 
         // Fail authz_epoch: quarantine still updates cleanly.
-        shield_table.fail_scans.store(false, Ordering::Release);
+        shield_table.fail_queries.store(false, Ordering::Release);
         let err = sync_security_state(
             &pool,
             |records| quarantine.replace_list(records),
@@ -571,6 +573,113 @@ mod tests {
         ok?;
         assert!(status.all_ok());
         assert!(tracker.last_sync_at_ms() >= 10_000);
+
+        agent.shutdown()?;
+        Ok(())
+    }
+
+    #[test]
+    fn sync_quarantine_uses_indexed_binary_codec_filters_expired_and_rejects_legacy_json()
+    -> Result<()> {
+        let shield_table = Arc::new(ToggleShieldTable::default());
+        let mtls = test_mtls()?;
+        let agent = start_multiplex_tls(
+            ServerConfig::mtls(std::net::SocketAddr::from((
+                std::net::Ipv4Addr::LOCALHOST,
+                0,
+            ))),
+            MultiplexServices::default().with_table(mount_shield_table(Arc::clone(&shield_table))),
+            &mtls.srv_cert,
+            &mtls.srv_key,
+            &mtls.ca,
+        )?;
+        let pool = AgentPool::direct(
+            AgentEndpoint::direct(agent.address()),
+            AgentPoolConfig::mtls(&mtls.ca, &mtls.cli_cert, &mtls.cli_key)?,
+        )?;
+        let tid = shield_table
+            .inner
+            .ensure_platform_tables(&EnsurePlatformTablesRequest {
+                tables: vec![shield_quarantine_spec()],
+            })?
+            .tables[0]
+            .table_id;
+
+        let active = QuarantinedPrincipal {
+            target: contracts::security_shield::QuarantineTarget {
+                principal_id: "active-user".into(),
+                reason: "ransomware".into(),
+                worm_lock_id: None,
+            },
+            incident_id: "inc-active".into(),
+            quarantined_at_ms: 100,
+            quarantined_by: "controller".into(),
+        };
+        let expired = QuarantinedPrincipal {
+            target: contracts::security_shield::QuarantineTarget {
+                principal_id: "expired-user".into(),
+                reason: "old".into(),
+                worm_lock_id: None,
+            },
+            incident_id: "inc-expired".into(),
+            quarantined_at_ms: 50,
+            quarantined_by: "controller".into(),
+        };
+        shield_table.inner.put_item(&PutItemReq {
+            table_id: tid,
+            item: quarantine_record_item(&active, Some(now_secs().saturating_add(3600)))?,
+            condition: None,
+            return_values: contracts::table::ReturnValues::None,
+        })?;
+        shield_table.inner.put_item(&PutItemReq {
+            table_id: tid,
+            item: quarantine_record_item(&expired, Some(1))?,
+            condition: None,
+            return_values: contracts::table::ReturnValues::None,
+        })?;
+
+        let quarantine = QuarantineSet::new();
+        sync_security_state(
+            &pool,
+            |records| quarantine.replace_list(records),
+            || Ok(()),
+            || Ok(()),
+        )?;
+        assert!(quarantine.is_quarantined("active-user"));
+        assert!(!quarantine.is_quarantined("expired-user"));
+
+        // Legacy JSON row payload must fail closed with Error::Corruption(_).
+        shield_table.inner.put_item(&PutItemReq {
+            table_id: tid,
+            item: BTreeMap::from([
+                (
+                    "scope".to_owned(),
+                    AttributeValue::S(SHIELD_QUARANTINE_SCOPE.to_owned()),
+                ),
+                (
+                    "principal_id".to_owned(),
+                    AttributeValue::S("legacy-json".to_owned()),
+                ),
+                (
+                    "record".to_owned(),
+                    AttributeValue::B(serde_json::to_vec(&active).unwrap()),
+                ),
+            ]),
+            condition: None,
+            return_values: contracts::table::ReturnValues::None,
+        })?;
+        let err = sync_security_state(
+            &pool,
+            |records| quarantine.replace_list(records),
+            || Ok(()),
+            || Ok(()),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::Corruption(_)),
+            "expected Corruption for legacy JSON quarantine row, got {err:?}"
+        );
+        assert!(quarantine.is_quarantined("active-user"));
 
         agent.shutdown()?;
         Ok(())
