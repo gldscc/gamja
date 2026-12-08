@@ -38,6 +38,24 @@ impl SystemMemory {
         cgroup_limit_bytes: Option<u64>,
         cgroup_current_bytes: Option<u64>,
     ) -> Self {
+        let cgroup_available_bytes =
+            cgroup_limit_bytes.map(|limit| limit.saturating_sub(cgroup_current_bytes.unwrap_or(0)));
+        Self::from_parts_with_cgroup_available(
+            host_total_bytes,
+            host_available_bytes,
+            cgroup_limit_bytes,
+            cgroup_current_bytes,
+            cgroup_available_bytes,
+        )
+    }
+
+    fn from_parts_with_cgroup_available(
+        host_total_bytes: Option<u64>,
+        host_available_bytes: Option<u64>,
+        cgroup_limit_bytes: Option<u64>,
+        cgroup_current_bytes: Option<u64>,
+        cgroup_available_bytes: Option<u64>,
+    ) -> Self {
         let host_avail = host_available_bytes.or(host_total_bytes);
         let total_bytes = match (host_total_bytes.or(host_avail), cgroup_limit_bytes) {
             (Some(host), Some(cg)) => host.min(cg),
@@ -45,9 +63,7 @@ impl SystemMemory {
             (None, Some(cg)) => cg,
             (None, None) => 0,
         };
-        let cg_avail =
-            cgroup_limit_bytes.map(|limit| limit.saturating_sub(cgroup_current_bytes.unwrap_or(0)));
-        let raw_available = match (host_avail, cg_avail) {
+        let raw_available = match (host_avail, cgroup_available_bytes) {
             (Some(host), Some(cg)) => host.min(cg),
             (Some(host), None) => host,
             (None, Some(cg)) => cg,
@@ -305,97 +321,48 @@ fn strip_cgroup_mount_root<'a>(mount_root: &str, cgroup_path: &'a str) -> Option
         .and_then(|rest| rest.strip_prefix('/'))
 }
 
-/// Resolve the cgroup v1 memory mount point and relative subpath for `cgroup_path`.
+/// Resolved cgroup memory reading combining hierarchy-wide limit/headroom with child usage telemetry.
 #[cfg(any(target_os = "linux", test))]
-pub(crate) fn resolve_cgroup_v1_mount_and_rel<'a>(
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct CgroupMemoryReading {
+    /// Effective minimum finite limit across the cgroup hierarchy.
+    pub(crate) limit_bytes: Option<u64>,
+    /// Current usage of the process's own cgroup.
+    pub(crate) current_bytes: Option<u64>,
+    /// Tightest available headroom (`min(level_limit - level_usage)`) across constrained levels.
+    pub(crate) available_bytes: Option<u64>,
+}
+
+/// Resolve all matching cgroup v1 memory mount point and relative subpath candidates for `cgroup_path`.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn resolve_cgroup_v1_mount_candidates<'a>(
     cgroup_path: &'a str,
     mountinfo: Option<&str>,
     default_mount_root: &Path,
-) -> Option<(PathBuf, &'a str)> {
+) -> Vec<(PathBuf, &'a str)> {
     if !is_safe_cgroup_path(cgroup_path) {
-        return None;
+        return Vec::new();
     }
     if let Some(raw_mountinfo) = mountinfo {
         let mounts = parse_cgroup_v1_memory_mounts(raw_mountinfo);
         if !mounts.is_empty() {
-            for mount in mounts {
-                if let Some(rel) = strip_cgroup_mount_root(&mount.root, cgroup_path) {
-                    return Some((mount.mount_point, rel));
-                }
-            }
-            return None;
+            return mounts
+                .into_iter()
+                .filter_map(|mount| {
+                    strip_cgroup_mount_root(&mount.root, cgroup_path)
+                        .map(|rel| (mount.mount_point, rel))
+                })
+                .collect();
         }
     }
-    Some((
+    vec![(
         default_mount_root.to_path_buf(),
         cgroup_path.trim_start_matches('/'),
-    ))
+    )]
 }
 
-/// Resolve effective Linux cgroup v2 memory `(limit, current)` under `v2_root`.
 #[cfg(any(target_os = "linux", test))]
-fn detect_cgroup_v2_memory(
-    v2_root: &Path,
-    proc_self_cgroup: Option<&str>,
-) -> (Option<u64>, Option<u64>) {
-    let mut cgroup_limit = crate::fs::read_text(&v2_root.join("memory.max"), MAX_PROC_SYS_BYTES)
-        .ok()
-        .as_deref()
-        .and_then(parse_cgroup_v2_memory_max);
-    let mut deepest_v2_dir = v2_root.to_path_buf();
-
-    if let Some(proc_cg) = proc_self_cgroup
-        && let Some(rel) = parse_cgroup_v2_relative_path(proc_cg)
-    {
-        let rel = rel.trim_start_matches('/');
-        if !rel.is_empty() {
-            let mut dir = PathBuf::from(v2_root);
-            for component in Path::new(rel).components() {
-                if let Component::Normal(part) = component {
-                    dir.push(part);
-                    if let Some(limit) =
-                        crate::fs::read_text(&dir.join("memory.max"), MAX_PROC_SYS_BYTES)
-                            .ok()
-                            .as_deref()
-                            .and_then(parse_cgroup_v2_memory_max)
-                    {
-                        cgroup_limit = Some(cgroup_limit.map_or(limit, |prev| prev.min(limit)));
-                    }
-                }
-            }
-            deepest_v2_dir = dir;
-        }
-    }
-
-    let cgroup_current =
-        crate::fs::read_text(&deepest_v2_dir.join("memory.current"), MAX_PROC_SYS_BYTES)
-            .ok()
-            .as_deref()
-            .and_then(parse_cgroup_usage_bytes);
-    (cgroup_limit, cgroup_current)
-}
-
-/// Resolve effective Linux cgroup v1 memory `(limit, usage)` for the current process.
-///
-/// Walks from the process's resolved cgroup directory up through every ancestor to the mount root,
-/// taking the minimum finite `memory.limit_in_bytes` and combining it with `memory.stat`'s
-/// `hierarchical_memory_limit` (which also captures limits on ancestors above a bind-mounted root).
-/// Fails closed with `(None, None)` if the process cgroup directory cannot be resolved or does not exist.
-#[cfg(any(target_os = "linux", test))]
-pub(crate) fn detect_cgroup_v1_memory(
-    proc_self_cgroup: &str,
-    proc_self_mountinfo: Option<&str>,
-    default_mount_root: &Path,
-) -> (Option<u64>, Option<u64>) {
-    let Some(cgroup_path) = parse_cgroup_v1_memory_path(proc_self_cgroup) else {
-        return (None, None);
-    };
-    let Some((mount_point, rel_path)) =
-        resolve_cgroup_v1_mount_and_rel(cgroup_path, proc_self_mountinfo, default_mount_root)
-    else {
-        return (None, None);
-    };
-
+fn build_cgroup_v1_dir_chain(mount_point: PathBuf, rel_path: &str) -> Option<Vec<PathBuf>> {
     let mut dirs = Vec::new();
     let mut current = mount_point;
     dirs.push(current.clone());
@@ -406,50 +373,171 @@ pub(crate) fn detect_cgroup_v1_memory(
                     current.push(part);
                     dirs.push(current.clone());
                 }
-                _ => return (None, None),
+                _ => return None,
+            }
+        }
+    }
+    Some(dirs)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn has_readable_v1_memory_file(target_dir: &Path) -> bool {
+    crate::fs::read_text(
+        &target_dir.join("memory.limit_in_bytes"),
+        MAX_PROC_SYS_BYTES,
+    )
+    .is_ok()
+        || crate::fs::read_text(
+            &target_dir.join("memory.usage_in_bytes"),
+            MAX_PROC_SYS_BYTES,
+        )
+        .is_ok()
+        || crate::fs::read_text(&target_dir.join("memory.stat"), MAX_PROC_SYS_BYTES).is_ok()
+}
+
+/// Resolve effective Linux cgroup v2 memory reading under `v2_root`.
+#[cfg(any(target_os = "linux", test))]
+fn detect_cgroup_v2_memory(v2_root: &Path, proc_self_cgroup: Option<&str>) -> CgroupMemoryReading {
+    let mut dirs = vec![v2_root.to_path_buf()];
+    if let Some(proc_cg) = proc_self_cgroup
+        && let Some(rel) = parse_cgroup_v2_relative_path(proc_cg)
+    {
+        let rel = rel.trim_start_matches('/');
+        if !rel.is_empty() {
+            let mut dir = PathBuf::from(v2_root);
+            for component in Path::new(rel).components() {
+                if let Component::Normal(part) = component {
+                    dir.push(part);
+                    dirs.push(dir.clone());
+                }
             }
         }
     }
 
-    let Some(target_dir) = dirs.last() else {
-        return (None, None);
-    };
-    if !target_dir.is_dir() {
-        return (None, None);
-    }
+    let deepest_v2_dir = dirs.last().map_or(v2_root, PathBuf::as_path);
+    let child_current =
+        crate::fs::read_text(&deepest_v2_dir.join("memory.current"), MAX_PROC_SYS_BYTES)
+            .ok()
+            .as_deref()
+            .and_then(parse_cgroup_usage_bytes);
 
     let mut effective_limit: Option<u64> = None;
-    for dir in dirs.iter().rev() {
-        if let Some(limit) =
-            crate::fs::read_text(&dir.join("memory.limit_in_bytes"), MAX_PROC_SYS_BYTES)
-                .ok()
-                .as_deref()
-                .and_then(parse_cgroup_v1_memory_limit)
+    let mut effective_available: Option<u64> = None;
+    for (idx, dir) in dirs.iter().rev().enumerate() {
+        if let Some(limit) = crate::fs::read_text(&dir.join("memory.max"), MAX_PROC_SYS_BYTES)
+            .ok()
+            .as_deref()
+            .and_then(parse_cgroup_v2_memory_max)
         {
             effective_limit = Some(effective_limit.map_or(limit, |prev| prev.min(limit)));
+            let level_usage = if idx == 0 {
+                child_current
+            } else {
+                crate::fs::read_text(&dir.join("memory.current"), MAX_PROC_SYS_BYTES)
+                    .ok()
+                    .as_deref()
+                    .and_then(parse_cgroup_usage_bytes)
+            };
+            let level_headroom = limit.saturating_sub(level_usage.unwrap_or(0));
+            effective_available =
+                Some(effective_available.map_or(level_headroom, |prev| prev.min(level_headroom)));
         }
     }
 
-    if let Some(hier_limit) =
-        crate::fs::read_text(&target_dir.join("memory.stat"), MAX_PROC_SYS_BYTES)
-            .ok()
-            .as_deref()
-            .and_then(parse_cgroup_v1_hierarchical_memory_limit)
-    {
-        effective_limit = Some(effective_limit.map_or(hier_limit, |prev| prev.min(hier_limit)));
+    CgroupMemoryReading {
+        limit_bytes: effective_limit,
+        current_bytes: child_current,
+        available_bytes: effective_available,
+    }
+}
+
+/// Resolve effective Linux cgroup v1 memory reading for the current process.
+///
+/// Iterates through matching `/proc/self/mountinfo` candidates until an accessible cgroup
+/// directory is found, walks from the process directory up through every ancestor to the mount
+/// root taking the minimum finite `memory.limit_in_bytes` and tightest per-level headroom
+/// (`level_limit - level_usage`), and incorporates `memory.stat`'s `hierarchical_memory_limit`
+/// (which also captures limits on ancestors above a bind-mounted root).
+/// Fails closed with empty readings if no matching cgroup directory is accessible.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn detect_cgroup_v1_memory(
+    proc_self_cgroup: &str,
+    proc_self_mountinfo: Option<&str>,
+    default_mount_root: &Path,
+) -> CgroupMemoryReading {
+    let Some(cgroup_path) = parse_cgroup_v1_memory_path(proc_self_cgroup) else {
+        return CgroupMemoryReading::default();
+    };
+    let candidates =
+        resolve_cgroup_v1_mount_candidates(cgroup_path, proc_self_mountinfo, default_mount_root);
+
+    for (mount_point, rel_path) in candidates {
+        let Some(dirs) = build_cgroup_v1_dir_chain(mount_point, rel_path) else {
+            continue;
+        };
+        let Some(target_dir) = dirs.last() else {
+            continue;
+        };
+        if !target_dir.is_dir() || !has_readable_v1_memory_file(target_dir) {
+            continue;
+        }
+
+        let child_usage = crate::fs::read_text(
+            &target_dir.join("memory.usage_in_bytes"),
+            MAX_PROC_SYS_BYTES,
+        )
+        .ok()
+        .as_deref()
+        .and_then(parse_cgroup_usage_bytes);
+
+        let mut effective_limit: Option<u64> = None;
+        let mut effective_available: Option<u64> = None;
+        for (idx, dir) in dirs.iter().rev().enumerate() {
+            if let Some(limit) =
+                crate::fs::read_text(&dir.join("memory.limit_in_bytes"), MAX_PROC_SYS_BYTES)
+                    .ok()
+                    .as_deref()
+                    .and_then(parse_cgroup_v1_memory_limit)
+            {
+                effective_limit = Some(effective_limit.map_or(limit, |prev| prev.min(limit)));
+                let level_usage = if idx == 0 {
+                    child_usage
+                } else {
+                    crate::fs::read_text(&dir.join("memory.usage_in_bytes"), MAX_PROC_SYS_BYTES)
+                        .ok()
+                        .as_deref()
+                        .and_then(parse_cgroup_usage_bytes)
+                };
+                let level_headroom = limit.saturating_sub(level_usage.unwrap_or(0));
+                effective_available = Some(
+                    effective_available.map_or(level_headroom, |prev| prev.min(level_headroom)),
+                );
+            }
+        }
+
+        if let Some(hier_limit) =
+            crate::fs::read_text(&target_dir.join("memory.stat"), MAX_PROC_SYS_BYTES)
+                .ok()
+                .as_deref()
+                .and_then(parse_cgroup_v1_hierarchical_memory_limit)
+        {
+            effective_limit = Some(effective_limit.map_or(hier_limit, |prev| prev.min(hier_limit)));
+            let hier_headroom = hier_limit.saturating_sub(child_usage.unwrap_or(0));
+            effective_available =
+                Some(effective_available.map_or(hier_headroom, |prev| prev.min(hier_headroom)));
+        }
+
+        return match effective_limit {
+            Some(limit) => CgroupMemoryReading {
+                limit_bytes: Some(limit),
+                current_bytes: child_usage,
+                available_bytes: effective_available.map(|avail| avail.min(limit)),
+            },
+            None => CgroupMemoryReading::default(),
+        };
     }
 
-    let Some(limit) = effective_limit else {
-        return (None, None);
-    };
-    let usage = crate::fs::read_text(
-        &target_dir.join("memory.usage_in_bytes"),
-        MAX_PROC_SYS_BYTES,
-    )
-    .ok()
-    .as_deref()
-    .and_then(parse_cgroup_usage_bytes);
-    (Some(limit), usage)
+    CgroupMemoryReading::default()
 }
 
 /// Filesystem paths probed during Linux host and cgroup memory detection.
@@ -466,18 +554,16 @@ pub(crate) struct LinuxSysMemPaths<'a> {
 pub(crate) fn detect_linux_with_paths(paths: &LinuxSysMemPaths<'_>) -> SystemMemory {
     let proc_cg = crate::fs::read_text(paths.proc_self_cgroup, MAX_PROC_SYS_BYTES).ok();
 
-    let (mut cgroup_limit, mut cgroup_current) =
-        detect_cgroup_v2_memory(paths.cgroup_v2_root, proc_cg.as_deref());
+    let mut cg = detect_cgroup_v2_memory(paths.cgroup_v2_root, proc_cg.as_deref());
 
-    if cgroup_limit.is_none()
+    if cg.limit_bytes.is_none()
         && let Some(proc_cg) = proc_cg.as_deref()
     {
         let mountinfo = crate::fs::read_text(paths.proc_self_mountinfo, MAX_PROC_SYS_BYTES).ok();
-        let (v1_limit, v1_current) =
+        let v1 =
             detect_cgroup_v1_memory(proc_cg, mountinfo.as_deref(), paths.default_v1_memory_root);
-        if v1_limit.is_some() {
-            cgroup_limit = v1_limit;
-            cgroup_current = v1_current;
+        if v1.limit_bytes.is_some() {
+            cg = v1;
         }
     }
 
@@ -485,7 +571,13 @@ pub(crate) fn detect_linux_with_paths(paths: &LinuxSysMemPaths<'_>) -> SystemMem
         .ok()
         .map_or((None, None), |raw| parse_proc_meminfo(&raw));
 
-    SystemMemory::from_parts(host_total, host_available, cgroup_limit, cgroup_current)
+    SystemMemory::from_parts_with_cgroup_available(
+        host_total,
+        host_available,
+        cg.limit_bytes,
+        cg.current_bytes,
+        cg.available_bytes,
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -664,39 +756,39 @@ malformed line without separator
         let default_root = Path::new("/sys/fs/cgroup/memory");
         // Container child path strips mount root prefix without duplication.
         assert_eq!(
-            resolve_cgroup_v1_mount_and_rel("/docker/abc/child", Some(mountinfo), default_root),
-            Some((PathBuf::from("/sys/fs/cgroup/memory"), "child"))
+            resolve_cgroup_v1_mount_candidates("/docker/abc/child", Some(mountinfo), default_root),
+            vec![(PathBuf::from("/sys/fs/cgroup/memory"), "child")]
         );
         // Exact match with mount root resolves to mount point root.
         assert_eq!(
-            resolve_cgroup_v1_mount_and_rel("/docker/abc", Some(mountinfo), default_root),
-            Some((PathBuf::from("/sys/fs/cgroup/memory"), ""))
+            resolve_cgroup_v1_mount_candidates("/docker/abc", Some(mountinfo), default_root),
+            vec![(PathBuf::from("/sys/fs/cgroup/memory"), "")]
         );
         // Cgroup-namespaced `/` resolves to mount point root.
         assert_eq!(
-            resolve_cgroup_v1_mount_and_rel("/", Some(mountinfo), default_root),
-            Some((PathBuf::from("/sys/fs/cgroup/memory"), ""))
+            resolve_cgroup_v1_mount_candidates("/", Some(mountinfo), default_root),
+            vec![(PathBuf::from("/sys/fs/cgroup/memory"), "")]
         );
         // Boundary safety: `/docker/abcdef` does NOT match mount root `/docker/abc`.
-        assert_eq!(
-            resolve_cgroup_v1_mount_and_rel("/docker/abcdef", Some(mountinfo), default_root),
-            None
+        assert!(
+            resolve_cgroup_v1_mount_candidates("/docker/abcdef", Some(mountinfo), default_root)
+                .is_empty()
         );
         // Path outside the mounted subtree fails closed.
-        assert_eq!(
-            resolve_cgroup_v1_mount_and_rel("/other/pod", Some(mountinfo), default_root),
-            None
+        assert!(
+            resolve_cgroup_v1_mount_candidates("/other/pod", Some(mountinfo), default_root)
+                .is_empty()
         );
         // Missing mountinfo falls back to default mount root with `/`.
         assert_eq!(
-            resolve_cgroup_v1_mount_and_rel("/kubepods/pod1", None, default_root),
-            Some((PathBuf::from("/sys/fs/cgroup/memory"), "kubepods/pod1"))
+            resolve_cgroup_v1_mount_candidates("/kubepods/pod1", None, default_root),
+            vec![(PathBuf::from("/sys/fs/cgroup/memory"), "kubepods/pod1")]
         );
         // Octal-escaped space in mount point is decoded cleanly.
         let escaped_mi = "31 24 0:28 / /mnt/cg\\040mem rw - cgroup cgroup rw,memory\n";
         assert_eq!(
-            resolve_cgroup_v1_mount_and_rel("/pod1", Some(escaped_mi), default_root),
-            Some((PathBuf::from("/mnt/cg mem"), "pod1"))
+            resolve_cgroup_v1_mount_candidates("/pod1", Some(escaped_mi), default_root),
+            vec![(PathBuf::from("/mnt/cg mem"), "pod1")]
         );
     }
 
@@ -716,9 +808,10 @@ malformed line without separator
         );
 
         let proc_cg = "4:cpu,memory:/kubepods/burstable/pod123\n";
-        let (limit, usage) = detect_cgroup_v1_memory(proc_cg, None, &mount);
-        assert_eq!(limit, Some(512 * MIB));
-        assert_eq!(usage, Some(128 * MIB));
+        let reading = detect_cgroup_v1_memory(proc_cg, None, &mount);
+        assert_eq!(reading.limit_bytes, Some(512 * MIB));
+        assert_eq!(reading.current_bytes, Some(128 * MIB));
+        assert_eq!(reading.available_bytes, Some(384 * MIB));
     }
 
     #[test]
@@ -732,6 +825,10 @@ malformed line without separator
             &format!("{}\n", 2 * GIB),
         );
         dir.write(
+            "memory/parent/memory.usage_in_bytes",
+            &format!("{}\n", 64 * MIB),
+        );
+        dir.write(
             "memory/parent/child/memory.limit_in_bytes",
             &format!("{}\n", 512 * MIB),
         );
@@ -743,7 +840,11 @@ malformed line without separator
         let proc_cg = "4:memory:/parent/child\n";
         assert_eq!(
             detect_cgroup_v1_memory(proc_cg, None, &mount),
-            (Some(512 * MIB), Some(64 * MIB))
+            CgroupMemoryReading {
+                limit_bytes: Some(512 * MIB),
+                current_bytes: Some(64 * MIB),
+                available_bytes: Some(448 * MIB),
+            }
         );
 
         // Case 2: restrictive parent (512 MiB) < finite child (2 GiB) => 512 MiB.
@@ -757,14 +858,63 @@ malformed line without separator
         );
         assert_eq!(
             detect_cgroup_v1_memory(proc_cg, None, &mount),
-            (Some(512 * MIB), Some(64 * MIB))
+            CgroupMemoryReading {
+                limit_bytes: Some(512 * MIB),
+                current_bytes: Some(64 * MIB),
+                available_bytes: Some(448 * MIB),
+            }
         );
 
         // Case 3: restrictive parent (512 MiB) + unlimited child => 512 MiB.
         dir.write("memory/parent/child/memory.limit_in_bytes", UNLIMITED_V1);
         assert_eq!(
             detect_cgroup_v1_memory(proc_cg, None, &mount),
-            (Some(512 * MIB), Some(64 * MIB))
+            CgroupMemoryReading {
+                limit_bytes: Some(512 * MIB),
+                current_bytes: Some(64 * MIB),
+                available_bytes: Some(448 * MIB),
+            }
+        );
+    }
+
+    #[test]
+    fn detect_cgroup_v1_falls_through_to_next_matching_mount_when_first_is_inaccessible() {
+        let dir = TempDir::new("v1-mount-fallback");
+        let missing_mount = dir.path().join("overmounted_missing");
+        let empty_mount = dir.path().join("overmounted_empty");
+        std::fs::create_dir_all(empty_mount.join("child")).expect("create empty overmount");
+        let live_mount = dir.path().join("live_memory");
+        dir.write("live_memory/memory.limit_in_bytes", UNLIMITED_V1);
+        dir.write(
+            "live_memory/child/memory.limit_in_bytes",
+            &format!("{}\n", 512 * MIB),
+        );
+        dir.write(
+            "live_memory/child/memory.usage_in_bytes",
+            &format!("{}\n", 128 * MIB),
+        );
+
+        let mountinfo = format!(
+            "31 24 0:28 /docker/abc {} rw - cgroup cgroup rw,memory\n\
+             32 24 0:28 /docker/abc {} rw - cgroup cgroup rw,memory\n\
+             33 24 0:28 /docker/abc {} rw - cgroup cgroup rw,memory\n",
+            missing_mount.display(),
+            empty_mount.display(),
+            live_mount.display(),
+        );
+        let unused_default = dir.path().join("unused_default");
+        let reading = detect_cgroup_v1_memory(
+            "4:memory:/docker/abc/child\n",
+            Some(&mountinfo),
+            &unused_default,
+        );
+        assert_eq!(
+            reading,
+            CgroupMemoryReading {
+                limit_bytes: Some(512 * MIB),
+                current_bytes: Some(128 * MIB),
+                available_bytes: Some(384 * MIB),
+            }
         );
     }
 
@@ -794,7 +944,11 @@ malformed line without separator
         let unused_default = dir.path().join("unused_default");
         assert_eq!(
             detect_cgroup_v1_memory(proc_cg, Some(&mountinfo), &unused_default),
-            (Some(384 * MIB), Some(96 * MIB))
+            CgroupMemoryReading {
+                limit_bytes: Some(384 * MIB),
+                current_bytes: Some(96 * MIB),
+                available_bytes: Some(288 * MIB),
+            }
         );
 
         // Unlimited sentinel in memory.stat is ignored when all limits are unlimited.
@@ -804,7 +958,7 @@ malformed line without separator
         );
         assert_eq!(
             detect_cgroup_v1_memory(proc_cg, Some(&mountinfo), &unused_default),
-            (None, None)
+            CgroupMemoryReading::default()
         );
     }
 
@@ -817,9 +971,13 @@ malformed line without separator
         dir.write("memory/memory.usage_in_bytes", &format!("{}\n", GIB));
 
         let proc_cg = "4:memory:/kubepods/missing-pod\n";
-        assert_eq!(detect_cgroup_v1_memory(proc_cg, None, &mount), (None, None));
+        assert_eq!(
+            detect_cgroup_v1_memory(proc_cg, None, &mount),
+            CgroupMemoryReading::default()
+        );
 
-        // Existing child with unparseable limit fails closed; valid limit + unparseable usage returns (Some(limit), None).
+        // Existing child with unparseable limit fails closed; valid ancestor limit + unparseable child usage
+        // reports ancestor limit/headroom with `None` child telemetry.
         dir.write(
             "memory/kubepods/bad-pod/memory.limit_in_bytes",
             "not-a-number\n",
@@ -827,15 +985,74 @@ malformed line without separator
         dir.write("memory/kubepods/bad-pod/memory.usage_in_bytes", "garbage\n");
         assert_eq!(
             detect_cgroup_v1_memory("4:memory:/kubepods/bad-pod\n", None, &mount),
-            (Some(4 * GIB), None)
+            CgroupMemoryReading {
+                limit_bytes: Some(4 * GIB),
+                current_bytes: None,
+                available_bytes: Some(3 * GIB),
+            }
         );
 
-        // If root is also unlimited and child limit is unparseable, returns (None, None).
+        // If root is also unlimited and child limit is unparseable, returns empty reading.
         dir.write("memory/memory.limit_in_bytes", UNLIMITED_V1);
         assert_eq!(
             detect_cgroup_v1_memory("4:memory:/kubepods/bad-pod\n", None, &mount),
-            (None, None)
+            CgroupMemoryReading::default()
         );
+    }
+
+    #[test]
+    fn detect_linux_with_paths_caps_available_bytes_by_tightest_ancestor_headroom() {
+        let dir = TempDir::new("linux-v1-shared-parent");
+        let v2_root = dir.path().join("cgroup_v2");
+        let v1_mount = dir.path().join("cgroup_v1_mem");
+        dir.write(
+            "proc/meminfo",
+            "MemTotal: 67108864 kB\nMemAvailable: 33554432 kB\n",
+        );
+        dir.write("proc/cgroup", "4:memory:/parent/child\n");
+        dir.write("cgroup_v1_mem/memory.limit_in_bytes", UNLIMITED_V1);
+        // Shared parent: 1 GiB (1024 MiB) limit with 900 MiB used by siblings => 124 MiB headroom.
+        dir.write(
+            "cgroup_v1_mem/parent/memory.limit_in_bytes",
+            &format!("{}\n", GIB),
+        );
+        dir.write(
+            "cgroup_v1_mem/parent/memory.usage_in_bytes",
+            &format!("{}\n", 900 * MIB),
+        );
+        // Child: 2 GiB limit with only 50 MiB used.
+        dir.write(
+            "cgroup_v1_mem/parent/child/memory.limit_in_bytes",
+            &format!("{}\n", 2 * GIB),
+        );
+        dir.write(
+            "cgroup_v1_mem/parent/child/memory.usage_in_bytes",
+            &format!("{}\n", 50 * MIB),
+        );
+
+        let paths = LinuxSysMemPaths {
+            proc_self_cgroup: &dir.path().join("proc/cgroup"),
+            proc_self_mountinfo: &dir.path().join("proc/mountinfo"),
+            proc_meminfo: &dir.path().join("proc/meminfo"),
+            cgroup_v2_root: &v2_root,
+            default_v1_memory_root: &v1_mount,
+        };
+        let mem = detect_linux_with_paths(&paths);
+        assert_eq!(mem.cgroup_limit_bytes, Some(GIB));
+        assert_eq!(mem.cgroup_current_bytes, Some(50 * MIB));
+        assert_eq!(mem.total_bytes, GIB);
+        assert_eq!(mem.available_bytes, 124 * MIB);
+
+        // Same result when child itself has no finite limit.
+        dir.write(
+            "cgroup_v1_mem/parent/child/memory.limit_in_bytes",
+            UNLIMITED_V1,
+        );
+        let mem_unlimited_child = detect_linux_with_paths(&paths);
+        assert_eq!(mem_unlimited_child.cgroup_limit_bytes, Some(GIB));
+        assert_eq!(mem_unlimited_child.cgroup_current_bytes, Some(50 * MIB));
+        assert_eq!(mem_unlimited_child.total_bytes, GIB);
+        assert_eq!(mem_unlimited_child.available_bytes, 124 * MIB);
     }
 
     #[test]
