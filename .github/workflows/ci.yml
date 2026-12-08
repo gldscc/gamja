@@ -89,6 +89,10 @@ jobs:
         if: ${{ !cancelled() && steps.install-web-deps.outcome == 'success' }}
         run: npm --prefix crates/dashboard/web run test
 
+      - name: Run CI sticky-comment script unit tests
+        if: ${{ !cancelled() && steps.setup-node.outcome == 'success' }}
+        run: node --test scripts/ci/test_sticky_comment.mjs
+
       - name: Audit crates/dashboard/web lockfile (--audit-level=high)
         if: ${{ !cancelled() && steps.setup-node.outcome == 'success' }}
         run: npm --prefix crates/dashboard/web audit --audit-level=high
