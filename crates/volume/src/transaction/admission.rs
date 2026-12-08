@@ -365,6 +365,12 @@ impl Store {
         })
     }
 
+    /// Snapshot the shared node-wide journal admission queue attached to this `Store`.
+    ///
+    /// The snapshot includes activity from all `Store`s attached to the same
+    /// coordinator over its lifetime. Read it once per coordinator when aggregating
+    /// totals. An unattached `Store` or a coordinator configured with zero timeout
+    /// returns disabled, zeroed stats.
     pub fn journal_queue_stats(&self) -> CommitQueueStats {
         self.inner
             .journal

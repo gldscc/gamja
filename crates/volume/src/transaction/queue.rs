@@ -8,7 +8,7 @@ use std::{collections::LinkedList, time::Duration};
 
 const CLASSES: usize = Class::ALL.len();
 
-/// A class's writer admissions and total time spent in the queued portion of admission.
+/// A class's admissions and time spent waiting in the queue.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct CommitClassStats {
     pub queued: u64,
@@ -20,8 +20,13 @@ pub struct CommitClassStats {
     pub peak_waiting: usize,
 }
 
-/// Stats are cumulative for the lifetime of a Store. Classes are ordered
-/// Block, S3, Nfs, Background, Control, Other.
+/// Snapshot of admission queue statistics.
+///
+/// Cumulative counters cover the lifetime of the queue owner. The owner is a
+/// single [`Store`] for [`Store::commit_queue_stats`] or the shared
+/// [`NodeJournalAdmission`](super::NodeJournalAdmission) coordinator for
+/// [`Store::journal_queue_stats`]. Classes are ordered Block, S3, Nfs,
+/// Background, Control, Other.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct CommitQueueStats {
     pub enabled: bool,
@@ -176,7 +181,7 @@ impl CommitQueue {
 }
 
 impl Store {
-    /// Snapshot cumulative fair writer commit-queue statistics (unconditionally active on every `Store`).
+    /// Snapshot this `Store`'s fair writer commit queue, active for the lifetime of the `Store`.
     pub fn commit_queue_stats(&self) -> CommitQueueStats {
         let Ok(admission) = self.inner.lock_admission() else {
             return CommitQueueStats::default();
