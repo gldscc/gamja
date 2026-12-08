@@ -2,6 +2,7 @@
 
 use crate::{Error, Result};
 use std::{
+    borrow::Cow,
     ffi::{OsStr, OsString},
     fs::{self, File, OpenOptions},
     io::{IoSlice, Read, Write},
@@ -78,7 +79,6 @@ fn create_unique_temp_file(
 
 /// Return the parent directory to `fsync` for `dst`, falling back to `.` for
 /// bare relative paths (`dst.parent() == Some("")` or `None`).
-#[cfg(any(unix, test))]
 fn parent_dir_for_sync(dst: &Path) -> &Path {
     match dst.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
@@ -169,43 +169,126 @@ fn create_private_dir_once(dir: &Path) -> std::io::Result<()> {
     builder.create(dir)
 }
 
-/// Ensure directory `dir` exists, creating it with mode `0o700` on Unix (or creating
-/// missing ancestors via `create_dir_all` when the parent does not yet exist).
-pub fn private_dir(dir: &Path) -> Result<()> {
-    match create_private_dir_once(dir) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            fs::create_dir_all(dir)?;
-            Ok(())
-        }
-        Err(err) => Err(err.into()),
+fn normalize_dir_path(dir: &Path) -> Cow<'_, Path> {
+    let bytes = dir.as_os_str().as_encoded_bytes();
+    let needs_norm = (bytes.len() > 1 && matches!(bytes.last(), Some(b'/' | b'\\')))
+        || bytes.ends_with(b"/.")
+        || bytes.ends_with(b"\\.")
+        || bytes.windows(3).any(|w| w == b"/./" || w == b"\\.\\");
+    if needs_norm {
+        Cow::Owned(dir.components().collect())
+    } else {
+        Cow::Borrowed(dir)
     }
 }
 
-/// Ensure directory `dir` exists durably with mode `0o700` on Unix, rejecting non-directory
-/// files at `dir` with `Error::InvalidArgument(not_dir_err)` and syncing directory metadata.
-pub fn ensure_dir(dir: &Path, not_dir_err: &'static str) -> Result<()> {
-    match create_private_dir_once(dir) {
+fn ensure_existing_dir(path: &Path, not_dir_err: &'static str) -> Result<()> {
+    if !fs::symlink_metadata(path)?.is_dir() {
+        return Err(Error::InvalidArgument(not_dir_err.into()));
+    }
+    Ok(())
+}
+
+fn create_private_dir_tree<F>(
+    dir: &Path,
+    not_dir_err: &'static str,
+    mut sync_dir_fn: F,
+) -> Result<()>
+where
+    F: FnMut(&Path) -> Result<()>,
+{
+    if dir.as_os_str().is_empty() {
+        return Err(
+            std::io::Error::new(std::io::ErrorKind::NotFound, "directory path is empty").into(),
+        );
+    }
+
+    let normalized = normalize_dir_path(dir);
+    let target = normalized.as_ref();
+
+    // Fast path: attempt single-level creation directly without walking ancestors.
+    match create_private_dir_once(target) {
         Ok(()) => {
-            if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
-                sync_dir(parent)?;
-            }
-            Ok(())
+            sync_dir_fn(parent_dir_for_sync(target))?;
+            sync_dir_fn(target)?;
+            return Ok(());
         }
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            if !fs::symlink_metadata(dir)?.is_dir() {
+            return ensure_existing_dir(target, not_dir_err);
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotADirectory => {
+            return Err(Error::InvalidArgument(not_dir_err.into()));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+
+    // Slow path: walk upward to find missing ancestors, then create top-down one component
+    // at a time with mode 0o700 and durably sync each newly created component's parent.
+    let mut missing = vec![target];
+    let mut cursor = target;
+    loop {
+        let Some(parent) = cursor.parent().filter(|p| !p.as_os_str().is_empty()) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "missing parent directory",
+            )
+            .into());
+        };
+        match create_private_dir_once(parent) {
+            Ok(()) => {
+                sync_dir_fn(parent_dir_for_sync(parent))?;
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                ensure_existing_dir(parent, not_dir_err)?;
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotADirectory => {
                 return Err(Error::InvalidArgument(not_dir_err.into()));
             }
-            Ok(())
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(parent);
+                cursor = parent;
+            }
+            Err(err) => return Err(err.into()),
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            fs::create_dir_all(dir)?;
-            sync_dir(dir)?;
-            Ok(())
-        }
-        Err(err) => Err(err.into()),
     }
+
+    let mut created_leaf = false;
+    for path in missing.into_iter().rev() {
+        match create_private_dir_once(path) {
+            Ok(()) => {
+                sync_dir_fn(parent_dir_for_sync(path))?;
+                created_leaf = path == target;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                ensure_existing_dir(path, not_dir_err)?;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotADirectory => {
+                return Err(Error::InvalidArgument(not_dir_err.into()));
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+
+    if created_leaf {
+        sync_dir_fn(target)?;
+    }
+    Ok(())
+}
+
+/// Ensure directory `dir` exists, creating any missing components one at a time with
+/// mode `0o700` on Unix and rejecting non-directory or symlink targets.
+pub fn private_dir(dir: &Path) -> Result<()> {
+    create_private_dir_tree(dir, "path is not a directory", |_| Ok(()))
+}
+
+/// Ensure directory `dir` exists durably with mode `0o700` on Unix for every newly created
+/// component, rejecting non-directory or symlink paths with `Error::InvalidArgument(not_dir_err)`
+/// and `fsync`ing each newly created component's parent directory (plus the newly created leaf).
+pub fn ensure_dir(dir: &Path, not_dir_err: &'static str) -> Result<()> {
+    create_private_dir_tree(dir, not_dir_err, sync_dir)
 }
 
 /// Read at most `max_bytes` bytes from `path`, failing closed with [`Error::ResourceExhausted`]
@@ -368,6 +451,303 @@ mod tests {
             Err(Error::InvalidArgument(msg)) => assert_eq!(msg, "path is not a directory"),
             other => panic!("expected InvalidArgument, got {other:?}"),
         }
+        match private_dir(&file_path) {
+            Err(Error::InvalidArgument(_)) => {}
+            other => panic!("expected InvalidArgument for private_dir on file, got {other:?}"),
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nested_private_dir_and_ensure_dir_enforce_mode_0700_on_every_component() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDirGuard::new("nested-mode-0700")?;
+
+        let priv_leaf = dir.path().join("priv").join("l1").join("l2").join("l3");
+        private_dir(&priv_leaf)?;
+        for path in [
+            dir.path().join("priv"),
+            dir.path().join("priv/l1"),
+            dir.path().join("priv/l1/l2"),
+            priv_leaf.clone(),
+        ] {
+            assert!(path.is_dir(), "expected dir: {}", path.display());
+            assert_eq!(
+                fs::symlink_metadata(&path)?.permissions().mode() & 0o777,
+                0o700,
+                "expected 0o700 for {}",
+                path.display()
+            );
+        }
+
+        let ens_leaf = dir.path().join("ens").join("l1").join("l2").join("l3");
+        ensure_dir(&ens_leaf, "not a dir")?;
+        for path in [
+            dir.path().join("ens"),
+            dir.path().join("ens/l1"),
+            dir.path().join("ens/l1/l2"),
+            ens_leaf.clone(),
+        ] {
+            assert!(path.is_dir(), "expected dir: {}", path.display());
+            assert_eq!(
+                fs::symlink_metadata(&path)?.permissions().mode() & 0o777,
+                0o700,
+                "expected 0o700 for {}",
+                path.display()
+            );
+        }
+
+        // Paths with `.`, `..`, and trailing `/` normalize cleanly and preserve 0o700.
+        let dot_path = PathBuf::from(format!("{}/./norm/a/../b/.", dir.path().display()));
+        ensure_dir(&dot_path, "not a dir")?;
+        for path in [
+            dir.path().join("norm"),
+            dir.path().join("norm/a"),
+            dir.path().join("norm/b"),
+        ] {
+            assert!(path.is_dir(), "expected dir: {}", path.display());
+            assert_eq!(
+                fs::symlink_metadata(&path)?.permissions().mode() & 0o777,
+                0o700,
+                "expected 0o700 for {}",
+                path.display()
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_dir_and_ensure_dir_enforce_mode_0700_under_permissive_umask() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        const ENV_KEY: &str = "GAMJA_TEST_UMASK_SUBPROCESS_DIR";
+        if let Ok(base) = std::env::var(ENV_KEY) {
+            let base = PathBuf::from(base);
+            // Control check: prove umask 000 is active in this isolated child process.
+            let control = base.join("control-umask-000");
+            fs::create_dir(&control)?;
+            assert_eq!(
+                fs::symlink_metadata(&control)?.permissions().mode() & 0o777,
+                0o777,
+                "expected umask 000 to yield 0o777 for default create_dir"
+            );
+
+            private_dir(&base.join("priv/a/b/c"))?;
+            ensure_dir(&base.join("ens/x/y/z"), "not a dir")?;
+            return Ok(());
+        }
+
+        let dir = TempDirGuard::new("umask-000")?;
+        let exe = std::env::current_exe()?;
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(
+                "umask 000 && exec \"$1\" --exact fs::tests::private_dir_and_ensure_dir_enforce_mode_0700_under_permissive_umask --nocapture",
+            )
+            .arg("_")
+            .arg(&exe)
+            .env(ENV_KEY, dir.path())
+            .output()?;
+        assert!(
+            output.status.success(),
+            "umask 000 child failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        for rel in [
+            "priv",
+            "priv/a",
+            "priv/a/b",
+            "priv/a/b/c",
+            "ens",
+            "ens/x",
+            "ens/x/y",
+            "ens/x/y/z",
+        ] {
+            let path = dir.path().join(rel);
+            assert!(path.is_dir(), "expected dir: {}", path.display());
+            assert_eq!(
+                fs::symlink_metadata(&path)?.permissions().mode() & 0o777,
+                0o700,
+                "expected 0o700 under umask 000 for {}",
+                path.display()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn private_dir_and_ensure_dir_reject_files_symlinks_and_empty_paths() -> Result<()> {
+        let dir = TempDirGuard::new("reject-non-dir")?;
+
+        // Idempotent success on existing paths including `.`.
+        private_dir(dir.path())?;
+        ensure_dir(dir.path(), "not a dir")?;
+        private_dir(Path::new("."))?;
+        ensure_dir(Path::new("."), "not a dir")?;
+
+        // Empty path fails closed.
+        assert!(matches!(private_dir(Path::new("")), Err(Error::Io(_))));
+        assert!(matches!(
+            ensure_dir(Path::new(""), "not a dir"),
+            Err(Error::Io(_))
+        ));
+
+        // Non-directory ancestor fails closed.
+        let file = dir.path().join("blocker");
+        fs::write(&file, b"data")?;
+        let under_file = file.join("child").join("grandchild");
+        assert!(matches!(
+            private_dir(&under_file),
+            Err(Error::InvalidArgument(_))
+        ));
+        match ensure_dir(&under_file, "ancestor is not a directory") {
+            Err(Error::InvalidArgument(msg)) => assert_eq!(msg, "ancestor is not a directory"),
+            other => panic!("expected InvalidArgument, got {other:?}"),
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let real_dir = dir.path().join("real-dir");
+            fs::create_dir(&real_dir)?;
+            let dir_link = dir.path().join("dir-link");
+            symlink(&real_dir, &dir_link)?;
+
+            // Reject symlink to directory (both bare and with trailing slash).
+            assert!(matches!(
+                private_dir(&dir_link),
+                Err(Error::InvalidArgument(_))
+            ));
+            match ensure_dir(&dir_link, "symlink rejected") {
+                Err(Error::InvalidArgument(msg)) => assert_eq!(msg, "symlink rejected"),
+                other => panic!("expected InvalidArgument for symlink, got {other:?}"),
+            }
+            let dir_link_trailing = PathBuf::from(format!("{}/", dir_link.display()));
+            assert!(matches!(
+                ensure_dir(&dir_link_trailing, "trailing symlink rejected"),
+                Err(Error::InvalidArgument(msg)) if msg == "trailing symlink rejected"
+            ));
+
+            // Reject dangling symlink as leaf and as ancestor.
+            let dangling = dir.path().join("dangling-link");
+            symlink(dir.path().join("does-not-exist"), &dangling)?;
+            assert!(matches!(
+                private_dir(&dangling),
+                Err(Error::InvalidArgument(_))
+            ));
+            assert!(matches!(
+                ensure_dir(&dangling.join("child"), "dangling ancestor rejected"),
+                Err(Error::InvalidArgument(msg)) if msg == "dangling ancestor rejected"
+            ));
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn ensure_dir_syncs_every_created_component_parent_in_order() -> Result<()> {
+        let dir = TempDirGuard::new("sync-order")?;
+
+        // Single missing level: syncs parent then leaf.
+        let one = dir.path().join("one");
+        let mut synced = Vec::new();
+        create_private_dir_tree(&one, "not a dir", |p| {
+            synced.push(p.to_path_buf());
+            Ok(())
+        })?;
+        assert_eq!(synced, vec![dir.path().to_path_buf(), one.clone()]);
+
+        // Multi-level missing path: syncs each newly created component's parent in order, then leaf.
+        let nested = dir.path().join("a").join("b").join("c");
+        synced.clear();
+        create_private_dir_tree(&nested, "not a dir", |p| {
+            synced.push(p.to_path_buf());
+            Ok(())
+        })?;
+        assert_eq!(
+            synced,
+            vec![
+                dir.path().to_path_buf(),
+                dir.path().join("a"),
+                dir.path().join("a/b"),
+                nested.clone(),
+            ]
+        );
+
+        // Idempotent call on existing directory performs zero syncs.
+        synced.clear();
+        create_private_dir_tree(&nested, "not a dir", |p| {
+            synced.push(p.to_path_buf());
+            Ok(())
+        })?;
+        assert!(synced.is_empty());
+
+        // Partially existing path only syncs parents of newly created components + new leaf.
+        let branch = dir.path().join("a").join("b").join("d").join("e");
+        synced.clear();
+        create_private_dir_tree(&branch, "not a dir", |p| {
+            synced.push(p.to_path_buf());
+            Ok(())
+        })?;
+        assert_eq!(
+            synced,
+            vec![
+                dir.path().join("a/b"),
+                dir.path().join("a/b/d"),
+                branch.clone(),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn create_private_dir_tree_propagates_creation_and_sync_failures() -> Result<()> {
+        let dir = TempDirGuard::new("sync-and-create-fail")?;
+
+        // Injected sync failure mid-way stops immediately without creating remaining children.
+        let fail_target = dir.path().join("a");
+        let nested = dir.path().join("a").join("b").join("c");
+        let mut synced = Vec::new();
+        let err = create_private_dir_tree(&nested, "not a dir", |p| {
+            synced.push(p.to_path_buf());
+            if p == fail_target {
+                return Err(Error::Io(std::io::Error::other("injected fsync failure")));
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(matches!(err, Error::Io(_)));
+        assert_eq!(synced, vec![dir.path().to_path_buf(), fail_target]);
+        assert!(dir.path().join("a/b").is_dir());
+        assert!(!nested.exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            // Read-only parent fails creation with PermissionDenied (skip only if running as root
+            // where DAC read-only bits do not block mkdir).
+            let ro_parent = dir.path().join("readonly");
+            fs::create_dir(&ro_parent)?;
+            fs::set_permissions(&ro_parent, fs::Permissions::from_mode(0o500))?;
+            let probe = ro_parent.join("child/grandchild");
+            let res = ensure_dir(&probe, "not a dir");
+            // Restore permissions before assertions so TempDirGuard cleans up cleanly.
+            let _ = fs::set_permissions(&ro_parent, fs::Permissions::from_mode(0o700));
+            if let Err(err) = res {
+                match err {
+                    Error::Io(io_err) => assert_eq!(io_err.kind(), ErrorKind::PermissionDenied),
+                    other => panic!("expected PermissionDenied, got {other:?}"),
+                }
+            }
+        }
+
         Ok(())
     }
 
