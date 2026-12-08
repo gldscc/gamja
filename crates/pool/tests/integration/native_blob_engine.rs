@@ -373,15 +373,14 @@ fn blob_on_slab_fabric_fastcdc_dedup_compact_metadata_and_release_cleanup() -> R
         "expected compact manifests, got {total_meta_bytes} bytes"
     );
 
-    // Delete all three objects & collect -> SlabPort::release_extent drops CAS live bytes back to 0!
+    // Delete all three objects & run online GC -> SlabPort::release_extent drops CAS live bytes back to 0!
     for key in ["obj-a", "obj-b", "obj-c"] {
         objects.delete_object(DatasetId(7), key, model::ObjectCondition::Any)?;
     }
     let _ = cloner;
     drop((objects, store));
-    pool.drain(std::time::Duration::from_secs(2))?;
-    let gc_stats = pool::gc::collect(&pool, pool::gc::Options::default())?;
-    assert!(gc_stats.pruned_manifest_blocks > 0);
+    let report = crate::support::run_online_gc(&pool)?;
+    assert!(report.ran);
     assert_eq!(fabric.cas_index().live_bytes(), 0);
     Ok(())
 }

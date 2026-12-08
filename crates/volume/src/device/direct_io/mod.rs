@@ -73,11 +73,6 @@ pub(crate) fn open_device_file(path: &Path, flags: DirectOpenFlags) -> Result<Fi
 }
 
 #[forbid(unsafe_code)]
-pub(crate) fn open_journal_file(path: &Path, create: bool, directory: &IoFile) -> Result<IoFile> {
-    platform::open_journal_file(path, create, directory)
-}
-
-#[forbid(unsafe_code)]
 pub(crate) fn submit_batch(ops: &mut [DirectOp<'_>]) -> io::Result<BatchResults> {
     platform::submit_batch(ops)
 }

@@ -74,8 +74,10 @@ fn memory_reserve_tracker(
 }
 
 fn test_config(_dir: &Path) -> Config {
-    let mut cfg = Config::new(crate::test_support::in_memory_persistent_state());
-    cfg.security.buckets.insert("bucket".into(), DatasetId(1));
+    let mut cfg = Config::new(
+        crate::test_support::in_memory_persistent_state(),
+        crate::test_support::StaticBucketDirectory::new([("bucket", DatasetId(1))]),
+    );
     cfg.security.credential_provider = Some(crate::test_support::AllowAllTestProvider::arc(
         "key", "secret",
     ));
@@ -470,14 +472,13 @@ async fn receive_part_and_stage_range_avoid_disk_spill_and_support_prepared_inge
         enable_prepare: true,
         range_data: Vec::new(),
     });
-    let mut part_cfg = Config::new(crate::PersistentState {
-        tables: crate::test_support::mem_tables(),
-        parts: parts_stub.clone(),
-    });
-    part_cfg
-        .security
-        .buckets
-        .insert("bucket".into(), DatasetId(1));
+    let mut part_cfg = Config::new(
+        crate::PersistentState {
+            tables: crate::test_support::mem_tables(),
+            parts: parts_stub.clone(),
+        },
+        crate::test_support::StaticBucketDirectory::new([("bucket", DatasetId(1))]),
+    );
     part_cfg.security.credential_provider = Some(crate::test_support::AllowAllTestProvider::arc(
         "key", "secret",
     ));

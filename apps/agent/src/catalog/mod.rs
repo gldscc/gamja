@@ -2,23 +2,26 @@
 
 mod active;
 mod branch;
+mod branch_router;
 mod branch_rpc;
 mod directory;
 mod kv_store;
+mod retire;
 mod routing;
 
 pub use active::{AdmissionLease, LOCAL_INODE_MAX};
 pub use branch::BranchObjectRouter;
+pub use branch_router::MicroStoreBranchRouter;
 pub use branch_rpc::AgentBranchRpc;
 pub use kv_store::TableUploadActivity;
 pub use routing::{AdmittedObjects, UserObjectRouter};
 
 use crate::{config::AgentConfig, runtime::microstore_routing::MicroStoreObjectRouter};
 use active::{
-    ActiveSet, ContainerRecord, ControlRecord, FileEntry, Gate, MAX_ACTIVE, RetiredRecord,
-    capacity_error, container_key, decode, encode,
+    ActiveSet, ContainerRecord, ControlRecord, FileEntry, Gate, MAX_ACTIVE, capacity_error,
+    container_key, decode, encode,
 };
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use contracts::{
     ObjectService,
     containers::{Container, Kind, UploadActivity},
@@ -110,6 +113,7 @@ pub struct Catalog {
     pub(in crate::catalog) root_nfs_dataset: Option<u64>,
     pub(in crate::catalog) buckets_enabled: bool,
     pub(in crate::catalog) shares_enabled: bool,
+    pub(in crate::catalog) on_dataset_retired: ArcSwapOption<Arc<dyn Fn(DatasetId) + Send + Sync>>,
 }
 
 impl Catalog {
@@ -141,11 +145,18 @@ impl Catalog {
             root_nfs_dataset: config.nfs_root.as_ref().map(|n| n.dataset),
             buckets_enabled: config.datasets.buckets_enabled,
             shares_enabled: config.datasets.shares_enabled,
+            on_dataset_retired: ArcSwapOption::empty(),
         });
         this.register_root_nfs_files(root_nfs_files)?;
         this.seed_configured_containers(config)?;
         this.reload_active_containers(is_follower)?;
         Ok(this)
+    }
+
+    /// Register a callback invoked whenever a dataset finishes retirement so dependent runtimes
+    /// (e.g. `AgentQuotaRuntime`) can evict per-dataset caches and durable byte counters.
+    pub fn set_on_dataset_retired(&self, hook: Arc<dyn Fn(DatasetId) + Send + Sync>) {
+        self.on_dataset_retired.store(Some(Arc::new(hook)));
     }
 
     fn register_root_nfs_files(&self, root_nfs_files: Option<Arc<pool::Files>>) -> Result<()> {
@@ -477,34 +488,6 @@ impl Catalog {
                 entry.files.suspend_reclamation();
             }
         }
-    }
-
-    pub fn retire_step(&self) -> Result<()> {
-        let (keys, _) = self.records.list("retire/", None, 1)?;
-        let Some(key) = keys.first() else {
-            return Ok(());
-        };
-        let Some(bytes) = self.records.load(key)? else {
-            return Ok(());
-        };
-        let mut retired: RetiredRecord = decode(&bytes)?;
-        let ds = DatasetId(retired.dataset);
-        let f = if self.root_nfs_dataset == Some(retired.dataset) {
-            self.pool.filesystem(ds, false)?
-        } else {
-            self.microstore_router
-                .shard_for_dataset_healthy(ds)?
-                .filesystem(ds, false)?
-        };
-        f.reconcile()?;
-        f.resume_reclamation();
-        retired.after = f.reap_orphans(retired.after, 32)?;
-        if retired.after.is_some() {
-            self.records.save(key, &encode(&retired)?)?;
-        } else {
-            self.records.remove(key)?;
-        }
-        Ok(())
     }
 
     pub fn epoch(&self) -> u64 {

@@ -8,6 +8,7 @@ use crate::table::{
         MAX_BATCH_WRITE_ITEMS, MAX_TRANSACT_WRITE_ITEMS, PollCdcReq, PrepareTransactReq,
         TransactId, TransactWriteAction, TransactWriteReq, VectorQueryReq,
     },
+    dto_gsi::{ApplyGsiBatchReq, GsiMutation, MAX_GSI_MUTATIONS_PER_BATCH},
     expr::{
         ConditionExpr, DeleteItemReq, FilterExpr, GetItemReq, KeyCondition, MAX_EXPR_ATTR_NAMES,
         MAX_EXPR_ATTR_VALUES, PutItemReq, QueryReq, ReturnValues, ScanReq, UpdateExpr,
@@ -160,7 +161,7 @@ impl<'a> Reader<'a> {
             tag @ 8..=11 => self.read_transact_req(tag),
             tag @ (12 | 13 | 21 | 22) => self.read_vector_req(tag),
             tag @ (14..=17 | 20 | 23..=25) => self.read_directory_metrics_req(tag),
-            tag @ 18..=19 => self.read_cdc_req(tag),
+            tag @ (18..=19 | 26) => self.read_cdc_req(tag),
             _ => Err(Error::corruption("unknown table RPC request tag")),
         }
     }
@@ -301,20 +302,20 @@ impl<'a> Reader<'a> {
             }
             10 => {
                 let r = CommitTransactReq {
+                    table_id: TableId(self.u64()?),
                     tx_id: TransactId(self.take()?),
                     partition_id: PartitionId(self.u64()?),
                 };
-                r.tx_id.validate()?;
-                r.partition_id.validate()?;
+                r.validate()?;
                 Ok(TableRpcRequest::CommitTransact(r))
             }
             11 => {
                 let r = AbortTransactReq {
+                    table_id: TableId(self.u64()?),
                     tx_id: TransactId(self.take()?),
                     partition_id: PartitionId(self.u64()?),
                 };
-                r.tx_id.validate()?;
-                r.partition_id.validate()?;
+                r.validate()?;
                 Ok(TableRpcRequest::AbortTransact(r))
             }
             _ => Err(Error::corruption("unknown table RPC request tag")),
@@ -420,6 +421,30 @@ impl<'a> Reader<'a> {
                 };
                 r.validate()?;
                 Ok(TableRpcRequest::AckCdc(r))
+            }
+            26 => {
+                let r = ApplyGsiBatchReq {
+                    table_id: TableId(self.u64()?),
+                    partition_id: PartitionId(self.u64()?),
+                    mutations: self.vec(MAX_GSI_MUTATIONS_PER_BATCH, |r| match r.u8()? {
+                        0 => Ok(GsiMutation::Put {
+                            index_name: r.str(255)?,
+                            gsi_pk: r.read_scalar()?,
+                            gsi_sk: r.opt(Self::read_scalar)?,
+                            base_key: r.read_key()?,
+                            projected_item: r.read_item()?,
+                        }),
+                        1 => Ok(GsiMutation::Delete {
+                            index_name: r.str(255)?,
+                            gsi_pk: r.read_scalar()?,
+                            gsi_sk: r.opt(Self::read_scalar)?,
+                            base_key: r.read_key()?,
+                        }),
+                        _ => Err(Error::corruption("unknown gsi mutation tag")),
+                    })?,
+                };
+                r.validate_with_limit(self.max_item_bytes)?;
+                Ok(TableRpcRequest::ApplyGsiBatch(r))
             }
             _ => Err(Error::corruption("unknown table RPC request tag")),
         }

@@ -1,9 +1,12 @@
-use crate::support::{PartialRead, Unreadable, create_image, pattern_bytes as bytes, read_object};
+use crate::support::{
+    PartialRead, Unreadable, create_image, pattern_bytes as bytes, read_object, report_counter,
+    run_online_gc,
+};
 use contracts::{BlobPort, DecisionOutbox, NamespacePort, agent::OnlineGcRequest};
 use model::*;
 use pool::{
     Pool,
-    gc::{AdaptiveThresholdTier, OnlineGcConfig, OnlineGcEngine, Options, collect},
+    gc::{AdaptiveThresholdTier, OnlineGcConfig, OnlineGcEngine},
 };
 use std::{
     io::Cursor,
@@ -165,10 +168,8 @@ fn typed_collection_prunes_history_relocates_sparse_payload_and_preserves_all_ro
             )
             .unwrap();
         drop((fs, db, objects));
-        pool.drain(Duration::from_secs(2)).unwrap();
-        let stats = collect(&pool, Options::default()).unwrap();
-        assert!(stats.pruned_manifest_blocks > 0);
-        assert!(stats.retired_operations > 0 && stats.physical.free_segments > 0);
+        let report = run_online_gc(&pool).unwrap();
+        assert!(report.ran && report_counter(&report, "pruned_manifest_blocks") > 0);
     }
 
     {
@@ -238,25 +239,29 @@ fn typed_collection_prunes_history_relocates_sparse_payload_and_preserves_all_ro
         let dedup = objects.head_object(DatasetId(1), "dedup-after-gc").unwrap();
         assert_eq!(body(&pool, &dedup), live_bytes);
         drop((fs, objects));
-        pool.drain(Duration::from_secs(2)).unwrap();
-        let after_fs_reconcile = collect(&pool, Options::default()).unwrap();
-        // Opening `DatasetId(2)` at line 225 reconciled `stages[999]` (`detached_receipt`),
-        // retiring that single orphan manifest block while keeping `"dedup-after-gc"` live.
-        assert_eq!(
-            (
-                after_fs_reconcile.retired_operations,
-                after_fs_reconcile.pruned_manifest_blocks
+        // Opening `DatasetId(2)` at line 221 reconciled `stages[999]` (`detached_receipt`) and
+        // synchronously reclaimed its manifest block and slab extents (Item 15-12), leaving 0
+        // orphan manifest blocks for online GC while keeping `"dedup-after-gc"` live.
+        let mut gone = Vec::new();
+        assert!(matches!(
+            pool.blob().read_range(
+                &detached_receipt,
+                0,
+                detached_receipt.logical_bytes,
+                &mut gone
             ),
-            (1, 1)
+            Err(Error::NotFound)
+        ));
+        let after_fs_reconcile = run_online_gc(&pool).unwrap();
+        assert_eq!(
+            report_counter(&after_fs_reconcile, "pruned_manifest_blocks"),
+            0
         );
         drop(pool);
         let reopened = Pool::open(std::slice::from_ref(&image), volume::Limits::default()).unwrap();
         assert_eq!(body(&reopened, &dedup), live_bytes);
-        reopened.drain(Duration::from_secs(2)).unwrap();
         assert_eq!(
-            collect(&reopened, Options::default())
-                .unwrap()
-                .pruned_manifest_blocks,
+            report_counter(&run_online_gc(&reopened).unwrap(), "pruned_manifest_blocks"),
             0
         );
     }
@@ -296,8 +301,7 @@ fn typed_collection_prunes_history_relocates_sparse_payload_and_preserves_all_ro
                     .iter()
                     .any(|s| s.logical_bytes > 0 && s.kind == pool::blob::StageKind::Pending)
             );
-            pool.drain(Duration::from_secs(2)).unwrap();
-            collect(&pool, Options::default()).unwrap();
+            assert!(run_online_gc(&pool).unwrap().ran);
         }
         let pool = Pool::open(&[pending_img], volume::Limits::default()).unwrap();
         let resumed = pool
@@ -324,11 +328,8 @@ fn typed_collection_prunes_history_relocates_sparse_payload_and_preserves_all_ro
                 &[],
             )
             .unwrap();
-        pool.drain(Duration::from_secs(2)).unwrap();
         assert_eq!(
-            collect(&pool, Options::default())
-                .unwrap()
-                .retired_operations,
+            report_counter(&run_online_gc(&pool).unwrap(), "pruned_manifest_blocks"),
             0
         );
     }
@@ -396,9 +397,8 @@ fn gc_bounds_mixed_segment_relocation_and_fails_closed_on_corruption_or_scratch_
         }
         {
             let pool = seed("dead-b", 43, "b", &b);
-            pool.drain(Duration::from_secs(2)).unwrap();
-            let first = collect(&pool, Options::default()).unwrap();
-            assert!(first.pruned_manifest_blocks > 0 && first.retired_operations > 0);
+            let first = run_online_gc(&pool).unwrap();
+            assert!(first.ran && report_counter(&first, "pruned_manifest_blocks") > 0);
         }
         {
             let pool = Pool::open(std::slice::from_ref(&image), volume::Limits::default()).unwrap();
@@ -421,16 +421,12 @@ fn gc_bounds_mixed_segment_relocation_and_fails_closed_on_corruption_or_scratch_
                 ),
                 (a.clone(), b.clone())
             );
-            pool.drain(Duration::from_secs(2)).unwrap();
-            let second = collect(&pool, Options::default()).unwrap();
-            assert_eq!(second.pruned_manifest_blocks, 0);
+            let second = run_online_gc(&pool).unwrap();
+            assert_eq!(report_counter(&second, "pruned_manifest_blocks"), 0);
         }
         let pool = Pool::open(&[image], volume::Limits::default()).unwrap();
-        pool.drain(Duration::from_secs(2)).unwrap();
         assert_eq!(
-            collect(&pool, Options::default())
-                .unwrap()
-                .pruned_manifest_blocks,
+            report_counter(&run_online_gc(&pool).unwrap(), "pruned_manifest_blocks"),
             0
         );
     }
@@ -470,11 +466,7 @@ fn gc_bounds_mixed_segment_relocation_and_fails_closed_on_corruption_or_scratch_
                     tx.put(&key, &v)
                 })
                 .unwrap();
-            pool.drain(Duration::from_secs(2)).unwrap();
-            assert!(matches!(
-                collect(&pool, Options::default()),
-                Err(Error::Corruption(_))
-            ));
+            assert!(matches!(run_online_gc(&pool), Err(Error::Corruption(_))));
         }
         assert_eq!(
             Pool::open(&[image], volume::Limits::default())
@@ -486,23 +478,11 @@ fn gc_bounds_mixed_segment_relocation_and_fails_closed_on_corruption_or_scratch_
         );
     }
 
-    for (idx, (cap, extra_objects, opts)) in [
-        (
-            384 << 20,
-            130usize,
-            Options {
-                max_mark_pages: 1,
-                ..Options::default()
-            },
-        ),
-        (64 << 20, 0usize, Options::default()),
-    ]
-    .into_iter()
-    .enumerate()
     {
+        let (cap, extra_objects) = (384 << 20, 130usize);
         let image = create_image(
             dir.path(),
-            &format!("scratch-{idx}.img"),
+            "scratch-limit.img",
             cap,
             volume::Limits::default(),
         )
@@ -530,9 +510,16 @@ fn gc_bounds_mixed_segment_relocation_and_fails_closed_on_corruption_or_scratch_
                     &[],
                 )
                 .unwrap();
-            pool.drain(Duration::from_secs(2)).unwrap();
+            let engine = OnlineGcEngine::for_pool(
+                &pool,
+                OnlineGcConfig {
+                    max_mark_pages: 1,
+                    ..OnlineGcConfig::default()
+                },
+            )
+            .unwrap();
             assert!(matches!(
-                collect(&pool, opts),
+                engine.run_once(OnlineGcRequest::default()),
                 Err(Error::ResourceExhausted(_))
             ));
         }
@@ -701,8 +688,7 @@ fn online_gc_compacts_reclaims_under_concurrent_load_and_respects_adaptive_thres
                 .unwrap();
             assert!(body(&reopened, &info).starts_with(b"version-"));
         }
-        reopened.drain(Duration::from_secs(2)).unwrap();
-        collect(&reopened, Options::default()).unwrap();
+        assert!(run_online_gc(&reopened).unwrap().ran);
     }
 
     {

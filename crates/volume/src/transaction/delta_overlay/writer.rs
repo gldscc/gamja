@@ -62,12 +62,6 @@ impl<'a> OverlayWriteGuard<'a> {
         if self.store.inner.reserve_exhausted.load(Ordering::Acquire) {
             return Err(Error::segment_reserve_exhausted());
         }
-        if !self.store.inner.delta_overlay.is_wal_enabled() {
-            for &op in ops {
-                op.validate()?;
-            }
-            return self.upgrade_and_commit_oversized(ops, timeout);
-        }
         let (added_bytes, wal_bytes) = validate_and_measure_ops(ops)?;
         if let Some(wal_bytes) = wal_bytes {
             return self.store.inner.delta_overlay.group_committer.submit(
@@ -307,12 +301,6 @@ impl Store {
         }
         if self.inner.reserve_exhausted.load(Ordering::Acquire) {
             return Err(Error::segment_reserve_exhausted());
-        }
-        if !self.inner.delta_overlay.is_wal_enabled() {
-            for &op in ops {
-                op.validate()?;
-            }
-            return self.transaction_wait(timeout, |tx| apply_kv_ops_to_transaction(tx, ops));
         }
         let (added_bytes, wal_bytes) = validate_and_measure_ops(ops)?;
         let Some(wal_bytes) = wal_bytes else {

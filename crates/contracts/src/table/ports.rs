@@ -1,6 +1,7 @@
 //! Hexagonal ports for table CRUD/transactions, vector search, partition routing, and CDC.
 
 use super::{
+    dto_gsi::ApplyGsiBatchReq,
     dto_hybrid::{HybridQueryReq, HybridQueryResp, MultiVectorQueryReq, MultiVectorQueryResp},
     expr::{
         AbortTransactReq, AckCdcReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
@@ -65,10 +66,17 @@ pub trait PartitionDirectoryPort: Send + Sync {
     }
 }
 
-/// Change-data-capture stream polling and checkpoint acknowledgement port.
+/// Change-data-capture stream polling, checkpoint acknowledgement, and routed GSI application port.
 pub trait StreamConsumerPort: Send + Sync {
     fn poll_cdc(&self, req: &PollCdcReq) -> Result<PollCdcResp>;
     fn ack_cdc(&self, req: &AckCdcReq) -> Result<()>;
+
+    /// Applies a routed batch of GSI index mutations onto the owning partition.
+    fn apply_gsi_batch(&self, _req: &ApplyGsiBatchReq) -> Result<()> {
+        Err(Error::InvalidArgument(
+            "apply_gsi_batch is not supported".into(),
+        ))
+    }
 }
 
 /// Idempotent `_gamja.<service>.<table>` provisioning port (direct agent & cluster controller).

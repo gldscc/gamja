@@ -11,10 +11,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use table::{
-    engine::TableEngine,
-    workers::{GsiApplier, SpfreshMaintainer, TtlReaper},
-};
+use table::workers::{GsiApplier, SpfreshMaintainer, TtlReaper};
 use volume::fault::{RetryClass, retry_class};
 
 const TABLE_WORKER_STATE_BYTES: usize = 4096;
@@ -24,32 +21,10 @@ pub trait GsiRecordSink: Send + Sync {
     /// Applies a chronological batch of CDC stream records for `schema`.
     fn apply_batch(&self, schema: &TableSchema, records: &[TableStreamRecord]) -> Result<()>;
 
-    /// Optional fast path for sinks co-located with `TableEngine` to collapse GSI
+    /// Optional fast path for single-partition co-located tables to collapse GSI
     /// materialization and CDC acknowledgement into a single atomic write transaction.
     fn try_apply_local_batch(&self, _table_id: TableId, _limit: usize) -> Option<Result<usize>> {
         None
-    }
-}
-
-/// Storage-backed [`GsiRecordSink`] that materializes GSI index entries into `volume::Store`
-/// atomically through [`TableEngine`] across a polled CDC batch.
-pub struct LocalGsiRecordSink {
-    engine: TableEngine,
-}
-
-impl LocalGsiRecordSink {
-    pub fn new(engine: TableEngine) -> Self {
-        Self { engine }
-    }
-}
-
-impl GsiRecordSink for LocalGsiRecordSink {
-    fn apply_batch(&self, schema: &TableSchema, records: &[TableStreamRecord]) -> Result<()> {
-        GsiApplier::new(&self.engine).apply_gsi_batch(schema, records)
-    }
-
-    fn try_apply_local_batch(&self, table_id: TableId, limit: usize) -> Option<Result<usize>> {
-        Some(GsiApplier::new(&self.engine).apply_local_gsi_batch(table_id, limit))
     }
 }
 
@@ -137,7 +112,23 @@ impl TableRuntime {
         Ok(processed)
     }
 
-    /// Executes one bounded `TtlReaper` pass across all tables with TTL enabled.
+    /// Executes one bounded `2pc/` + `2pc_done/` + `tx_token/` TTL sweep pass on this shard.
+    pub fn sweep_2pc_step(&self) -> Result<usize> {
+        if self.can_mutate().is_err() {
+            return Ok(0);
+        }
+        match self
+            .engine
+            .sweep_expired_2pc_state_once(self.config.ttl_batch_limit)
+        {
+            Ok(n) => Ok(n),
+            Err(err) if is_skippable_worker_err(&err) => Ok(0),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Executes one bounded `TtlReaper` pass across all tables with TTL enabled, plus
+    /// one bounded 2PC TTL sweep (`2pc/`, `2pc_done/`, `2pc_gc/`, `tx_token/`).
     pub fn ttl_reap_step(&self) -> Result<usize> {
         if self.can_mutate().is_err() {
             return Ok(0);
@@ -156,11 +147,12 @@ impl TableRuntime {
                 Err(err) => return Err(err),
             }
         }
+        let swept_2pc = self.sweep_2pc_step()?;
         self.metrics.record_ttl_reaped(total);
         if total > 0 {
             self.metrics.refresh_inventory(&self.engine);
         }
-        Ok(total)
+        Ok(total.saturating_add(swept_2pc))
     }
 
     /// Executes one bounded `SpfreshMaintainer` pass across all tables with vector indexes.
@@ -201,7 +193,8 @@ impl TableRuntime {
         Ok(compacted_total)
     }
 
-    /// Executes one bounded `GsiApplier` CDC consumption pass for tables declaring GSIs.
+    /// Executes one bounded `GsiApplier` CDC consumption pass for user tables declaring async GSIs
+    /// and reclaims 24-hour expired CDC stream records on stream-enabled tables.
     pub fn gsi_apply_step(&self) -> Result<usize> {
         if self.can_mutate().is_err() {
             return Ok(0);
@@ -209,29 +202,41 @@ impl TableRuntime {
         let tables = self.engine.list_tables()?;
         let applier = GsiApplier::new(&self.engine);
         let mut applied_total = 0usize;
+        let mut reclaimed_any = false;
         for schema in tables {
-            if schema.gsis.is_empty() {
-                continue;
-            }
-            let res = match self
-                .gsi_sink
-                .try_apply_local_batch(schema.id, self.config.gsi_batch_limit)
-            {
-                Some(res) => res,
-                None => {
-                    applier.apply_cdc_batch(schema.id, self.config.gsi_batch_limit, |records| {
-                        self.gsi_sink.apply_batch(&schema, records)
-                    })
+            if !schema.is_platform_managed() && !schema.gsis.is_empty() {
+                let res = match self
+                    .gsi_sink
+                    .try_apply_local_batch(schema.id, self.config.gsi_batch_limit)
+                {
+                    Some(res) => res,
+                    None => {
+                        applier.apply_cdc_batch(schema.id, self.config.gsi_batch_limit, |records| {
+                            self.gsi_sink.apply_batch(&schema, records)
+                        })
+                    }
+                };
+                match res {
+                    Ok(n) => applied_total = applied_total.saturating_add(n),
+                    Err(err) if is_skippable_worker_err(&err) => continue,
+                    Err(err) => return Err(err),
                 }
-            };
-            match res {
-                Ok(n) => applied_total = applied_total.saturating_add(n),
-                Err(err) if is_skippable_worker_err(&err) => continue,
-                Err(err) => return Err(err),
+            }
+            if self
+                .engine
+                .is_cdc_stream_enabled(schema.id)
+                .unwrap_or(false)
+            {
+                match applier.reclaim_expired_cdc(schema.id, self.config.gsi_batch_limit) {
+                    Ok(n) if n > 0 => reclaimed_any = true,
+                    Ok(_) => {}
+                    Err(err) if is_skippable_worker_err(&err) => continue,
+                    Err(err) => return Err(err),
+                }
             }
         }
         self.metrics.record_gsi_applied(applied_total);
-        if applied_total > 0 {
+        if applied_total > 0 || reclaimed_any {
             self.metrics.refresh_inventory(&self.engine);
         }
         Ok(applied_total)

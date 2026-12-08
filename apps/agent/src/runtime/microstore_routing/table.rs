@@ -4,7 +4,10 @@
 
 use crate::{
     runtime::ActiveMaintenanceTracker,
-    table_runtime::{AutoRagObjectReader, LocalGsiRecordSink, TableRuntime, TableRuntimeConfig},
+    table_runtime::{
+        AutoRagObjectReader, DynamicGsiPartitionRouter, GsiPartitionRouter, RoutedGsiRecordSink,
+        TableRuntime, TableRuntimeConfig,
+    },
 };
 use arc_swap::ArcSwapOption;
 use contracts::{slab::SlabPort, table::*};
@@ -16,8 +19,6 @@ use std::{collections::HashMap, sync::Arc};
 use transport::TableSplitPort;
 
 const TABLE_NAME_CACHE_CAP: usize = 4096;
-const TX_SHARD_CACHE_CAP: usize = 4096;
-const TX_TOKEN_CACHE_CAP: usize = 4096;
 
 /// Routes `:7000` table data, vector, CDC, directory, split, and platform-table DDL calls
 /// deterministically across healthy [`MicroStoreShard`]s by [`TableId`] with zero primary fallback.
@@ -29,8 +30,7 @@ pub struct MicroStoreTableRouter {
     pub(super) engines: Mutex<HashMap<u32, Arc<TableRuntime>>>,
     pub(super) ddl_lock: Mutex<()>,
     pub(super) name_index: ShardedCache<String, TableId>,
-    pub(super) tx_shards: ShardedCache<(TransactId, PartitionId), u32>,
-    pub(super) cross_shard_tokens: ShardedCache<String, ([u8; 32], u64)>,
+    pub(super) gsi_router: Arc<ArcSwapOption<Arc<dyn GsiPartitionRouter>>>,
     pub(super) auto_rag_reader: ArcSwapOption<Arc<dyn AutoRagObjectReader>>,
     pub(super) auto_rag_tokio: ArcSwapOption<tokio::runtime::Handle>,
     pub(super) auto_rag_wake: ShutdownSignal,
@@ -51,12 +51,17 @@ impl MicroStoreTableRouter {
             engines: Mutex::new(HashMap::new()),
             ddl_lock: Mutex::new(()),
             name_index: ShardedCache::new(TABLE_NAME_CACHE_CAP),
-            tx_shards: ShardedCache::new(TX_SHARD_CACHE_CAP),
-            cross_shard_tokens: ShardedCache::new(TX_TOKEN_CACHE_CAP),
+            gsi_router: Arc::new(ArcSwapOption::empty()),
             auto_rag_reader: ArcSwapOption::empty(),
             auto_rag_tokio: ArcSwapOption::empty(),
             auto_rag_wake: ShutdownSignal::new(),
         }
+    }
+
+    /// Attaches a partition-aware [`GsiPartitionRouter`] to all current and future shard
+    /// [`TableRuntime`]s for hash-partitioned cross-node GSI projection routing.
+    pub fn attach_gsi_router(&self, router: Arc<dyn GsiPartitionRouter>) {
+        self.gsi_router.store(Some(Arc::new(router)));
     }
 
     pub(super) fn resolve_shard_engine(
@@ -67,12 +72,17 @@ impl MicroStoreTableRouter {
         if let Some(existing) = guard.get(&shard.shard_id) {
             return Ok(Arc::clone(existing));
         }
+        let dyn_gsi_router: Arc<dyn GsiPartitionRouter> = Arc::new(DynamicGsiPartitionRouter::new(
+            Arc::clone(&self.gsi_router),
+            self.config.partition_id,
+            self.config.group_id,
+        ));
         let runtime = TableRuntime::open_with_slab_and_maintenance(
             Arc::clone(&shard.store),
             Arc::clone(shard.runtime()),
             self.config.clone(),
             Arc::clone(&self.slab),
-            |e| Arc::new(LocalGsiRecordSink::new(e)),
+            move |e| Arc::new(RoutedGsiRecordSink::new(e, dyn_gsi_router)),
             self.maintenance.clone(),
         )?;
         if let Some(reader) = self.auto_rag_reader.load_full() {
@@ -94,18 +104,6 @@ impl MicroStoreTableRouter {
     pub fn engine_for_table(&self, table_id: TableId) -> Result<Arc<TableRuntime>> {
         let shard = self.shard_for_table(table_id)?;
         self.resolve_shard_engine(&shard)
-    }
-
-    pub(super) fn engine_by_shard_id(&self, shard_id: u32) -> Result<Option<Arc<TableRuntime>>> {
-        let Some(shard) = self
-            .router
-            .healthy_shards()
-            .into_iter()
-            .find(|s| s.shard_id == shard_id)
-        else {
-            return Ok(None);
-        };
-        Ok(Some(self.resolve_shard_engine(&shard)?))
     }
 
     /// Create `schema` deterministically on the healthy shard owning `schema.id`.
@@ -253,6 +251,7 @@ impl StreamConsumerPort for MicroStoreTableRouter {
     delegate_table_tid!(
         poll_cdc(PollCdcReq) -> PollCdcResp;
         ack_cdc(AckCdcReq) -> ();
+        apply_gsi_batch(ApplyGsiBatchReq) -> ();
     );
 }
 

@@ -470,8 +470,8 @@ async fn registry_gateway_readyz_v2_single_pass_object_storage_and_range_lazy_pu
         .into_iter()
         .filter(|it| {
             matches!(
-                it.get("upload_key"),
-                Some(contracts::table::AttributeValue::S(k)) if k.starts_with("intent/")
+                it.get("record_kind"),
+                Some(contracts::table::AttributeValue::S(k)) if k == "intent"
             )
         })
         .collect();

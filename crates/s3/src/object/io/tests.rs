@@ -101,8 +101,10 @@ impl ObjectService for Backend {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn read_admission_bounds_opens_bad_meta_terminal_error_and_cancel() {
     let be = Arc::new(Backend::default());
-    let mut cfg = crate::Config::new(crate::test_support::in_memory_persistent_state());
-    cfg.security.buckets.insert("bucket".into(), DatasetId(7));
+    let mut cfg = crate::Config::new(
+        crate::test_support::in_memory_persistent_state(),
+        crate::test_support::StaticBucketDirectory::new([("bucket", DatasetId(7))]),
+    );
     cfg.security.credential_provider = Some(crate::test_support::AllowAllTestProvider::arc(
         "key", "secret",
     ));
@@ -160,8 +162,10 @@ async fn open_get_inlines_bounded_ranges_releases_permit_and_tracks_memory_charg
             self.0.fetch_sub(self.1, Ordering::SeqCst);
         }
     }
-    let mut cfg = crate::Config::new(crate::test_support::in_memory_persistent_state());
-    cfg.security.buckets.insert("bucket".into(), DatasetId(7));
+    let mut cfg = crate::Config::new(
+        crate::test_support::in_memory_persistent_state(),
+        crate::test_support::StaticBucketDirectory::new([("bucket", DatasetId(7))]),
+    );
     cfg.security.credential_provider = Some(crate::test_support::AllowAllTestProvider::arc(
         "key", "secret",
     ));

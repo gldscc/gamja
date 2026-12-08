@@ -31,6 +31,27 @@ impl BranchStore {
     }
 }
 
+/// Return `true` when `snap` holds at least one branch whose [`BranchScope`] satisfies `matches`.
+///
+/// Reclamation paths use this to scope COW retention to the exact dataset (block volume,
+/// bucket, table) instead of treating any branch pin anywhere on the shard as a retention root.
+pub(crate) fn has_scoped_branch_snap(
+    snap: &Snapshot,
+    matches: impl Fn(&BranchScope) -> bool,
+) -> Result<bool> {
+    if !snap.may_contain_prefix(keys::META) {
+        return Ok(false);
+    }
+    let mut found = false;
+    crate::scan_prefix_paged(snap, keys::META).visit(|_, value| {
+        if !found && matches(&decode_ref(value)?.scope) {
+            found = true;
+        }
+        Ok(())
+    })?;
+    Ok(found)
+}
+
 pub(super) fn list_branches_from_snapshot(
     snap: &Snapshot,
     scope: Option<&BranchScope>,

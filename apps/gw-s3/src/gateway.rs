@@ -107,11 +107,13 @@ async fn build_s3_config(
     authority: Arc<auth::Authority>,
     sync_tracker: Arc<gateway_kit::security::SecuritySyncTracker>,
 ) -> Result<s3::Config> {
-    let mut s3_cfg = s3::Config::new(s3::PersistentState {
-        tables: pipeline.tables.clone(),
-        parts: Arc::clone(&pipeline.s3_parts),
-    });
-    s3_cfg.security.bucket_directory = Some(Arc::clone(&pipeline.catalog));
+    let mut s3_cfg = s3::Config::new(
+        s3::PersistentState {
+            tables: pipeline.tables.clone(),
+            parts: Arc::clone(&pipeline.s3_parts),
+        },
+        Arc::clone(&pipeline.catalog),
+    );
     s3_cfg.security.authorizer = Some(Arc::clone(authority.authorizer()));
     if let Some(kms) = crate::kms::HttpSseKmsAdapter::from_settings(&config.kms)? {
         s3_cfg.security.sse_kms = Some(Arc::new(kms) as Arc<dyn s3::SseKmsPort>);

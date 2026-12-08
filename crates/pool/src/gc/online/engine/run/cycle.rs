@@ -78,7 +78,7 @@ impl OnlineGcEngine {
             self.update_pressure_state(disk_usage_pct, tier);
         }
         let threshold_pct = tier.live_ratio_threshold_pct();
-        let mut marks = self.run_mark_phase(&snap_mark, g_mark, &check)?;
+        let mut marks = self.run_mark_phase(&snap_mark, &check)?;
 
         if request.dry_run {
             let report = self.build_dry_run_report(

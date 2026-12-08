@@ -1,24 +1,31 @@
-//! Two-phase commit (`Prepare` / `Commit` / `Abort`) and single-node `TransactWriteItems`.
+//! Two-phase commit (`Prepare` / `Commit` / `Abort`), bounded TTL GC reaper, and single-node `TransactWriteItems`.
 
 mod actions;
+mod gc;
 #[cfg(test)]
 mod tests;
 
+pub use self::gc::{TX_DONE_TTL_MS, TX_TOKEN_TTL_MS};
+
 use self::actions::{apply_transact_action_tx, extract_action_key, validate_action_preconditions};
+use self::gc::{
+    abort_prepared_record_tx, decode_done_marker, decode_token_record, delete_done_marker_tx,
+    encode_token_record, gc_prepare_key, gc_token_key, sweep_expired_2pc_state_impl, tx_done_key,
+    tx_token_key, write_done_marker_tx,
+};
 use crate::{
     engine::{
         TableEngine, WriteContext, WriteOpKind,
         codec::{PreparedTxRecord, decode_lock_holder, encode_lock_holder, hash_opt_item},
         projection::{enforce_split_range_tx, load_row_tx_with_limit},
-        store_io::scan_snapshot_prefix,
         write_tx::TableWriteTx,
     },
     keys,
 };
 use contracts::table::{
     AbortTransactReq, CommitTransactReq, PartitionId, PrepareTransactReq, PrepareTransactResp,
-    TableConflict, TableId, TransactId, TransactWriteAction, TransactWriteReq, TransactWriteResp,
-    hash_transact_write_req,
+    TABLE_KEY_PREFIX, TableConflict, TableId, TransactId, TransactWriteAction, TransactWriteReq,
+    TransactWriteResp, hash_transact_write_req,
 };
 use model::{Error, Result};
 use std::collections::BTreeSet;
@@ -40,26 +47,16 @@ enum CommitOutcome {
     ExpiredAborted,
 }
 
-fn decode_done_marker(done: &[u8]) -> Result<bool> {
-    match done {
-        [0] => Ok(false),
-        [1] => Ok(true),
-        _ => Err(Error::corruption("invalid 2pc_done marker")),
+fn table_id_from_row_key(r_key: &[u8]) -> TableId {
+    if r_key.len() >= TABLE_KEY_PREFIX.len() + 8
+        && r_key.starts_with(TABLE_KEY_PREFIX)
+        && let Ok(id) =
+            model::binary::read_u64_be(&r_key[TABLE_KEY_PREFIX.len()..TABLE_KEY_PREFIX.len() + 8])
+        && id != 0
+    {
+        return TableId(id);
     }
-}
-
-fn abort_prepared_record_tx(
-    tx: &mut TableWriteTx,
-    rec_key: &[u8],
-    done_key: &[u8],
-    lock_key: &[u8],
-    expected_lock_holder: &[u8],
-) -> Result<()> {
-    if tx.value_equals(lock_key, expected_lock_holder)? {
-        tx.delete(lock_key)?;
-    }
-    tx.delete(rec_key)?;
-    tx.put(done_key, &[0])
+    TableId(1)
 }
 
 /// Enforces that `r_key` has no active 2PC prepare lock held by another transaction at `now_ms`.
@@ -67,8 +64,9 @@ fn abort_prepared_record_tx(
 /// If a lock exists for another `(holder_tx_id, holder_partition_id)`, loads its `PreparedTxRecord`:
 /// - If `now_ms >= rec.expires_at_ms` (or the prepared record is missing/already aborted),
 ///   atomically aborts and reclaims the expired lock inside `tx` by deleting `lock_key`,
-///   deleting `rec_key`, and writing `2pc_done = [0]` so any late `Commit` from the dead
-///   coordinator fails closed with [`TableConflict::TransactionAborted`].
+///   `rec_key`, and its `2pc_gc/` index key, and writing `2pc_done = [0, now_ms]` + `2pc_gc/`
+///   so any late `Commit` from the dead coordinator fails closed with
+///   [`TableConflict::TransactionAborted`].
 /// - If the lock is still active (`now_ms < rec.expires_at_ms`), returns
 ///   [`TableConflict::ItemLocked`].
 pub(crate) fn enforce_no_active_2pc_lock(
@@ -93,95 +91,45 @@ pub(crate) fn enforce_no_active_2pc_lock(
         .is_some()
     {
         tx.delete(&lock_key)?;
-        tx.delete(&holder_rec_key)?;
+        if let Some(rec) = tx.with_value(&holder_rec_key, PreparedTxRecord::decode)? {
+            tx.delete(&holder_rec_key)?;
+            tx.delete(&gc_prepare_key(
+                rec.expires_at_ms,
+                holder_tx_id,
+                holder_partition_id,
+            )?)?;
+        }
         return Ok(());
     }
 
     match tx.with_value(&holder_rec_key, PreparedTxRecord::decode)? {
         Some(rec) if now_ms < rec.expires_at_ms => Err(TableConflict::ItemLocked.into()),
-        Some(_) => {
-            tx.delete(&lock_key)?;
-            tx.delete(&holder_rec_key)?;
-            tx.put(&holder_done_key, &[0])?;
+        Some(rec) => {
+            let expected_holder = encode_lock_holder(holder_tx_id, holder_partition_id);
+            abort_prepared_record_tx(tx, &rec, &holder_rec_key, &expected_holder, now_ms)?;
             Ok(())
         }
         None => {
             tx.delete(&lock_key)?;
-            tx.put(&holder_done_key, &[0])?;
+            write_done_marker_tx(
+                tx,
+                holder_tx_id,
+                holder_partition_id,
+                table_id_from_row_key(r_key),
+                false,
+                now_ms,
+            )?;
             Ok(())
         }
     }
 }
 
 impl TableEngine {
-    /// Sweeps up to `batch_limit` expired 2PC prepared lock records whose lease TTL has elapsed,
-    /// aborting them cleanly (`2pc_done = [0]`, removing `rec_key` and `lock_key`) unless already
-    /// committed via `2pc_done = [1]`.
-    pub fn sweep_expired_2pc_locks_once(&self, batch_limit: usize) -> Result<usize> {
-        if batch_limit == 0 {
-            return Ok(0);
-        }
-        let now_ms = (self.now_ms)();
-        let prefix = keys::global_meta_key(b"2pc/")?;
-        let snap = self.store.snapshot()?;
-        let mut expired = Vec::new();
-        scan_snapshot_prefix(&snap, &prefix, None, true, |_, raw| {
-            let rec = PreparedTxRecord::decode(raw)?;
-            if now_ms >= rec.expires_at_ms {
-                expired.push((rec.tx_id, rec.partition_id, rec.table_id));
-            }
-            Ok(expired.len() < batch_limit)
-        })?;
-        drop(snap);
-
-        let mut swept = 0usize;
-        for (tx_id, partition_id, table_id) in expired {
-            let rec_key = PreparedTxRecord::global_record_key(tx_id, partition_id)?;
-            let done_key = tx_done_key(tx_id, partition_id)?;
-            let expected_lock_holder = encode_lock_holder(tx_id, partition_id);
-            let ctx = WriteContext {
-                table_id,
-                kind: WriteOpKind::AbortTransact,
-            };
-            self.bridge.before_write(&ctx)?;
-            let did_sweep = self.execute_write_tx(table_id, &ctx, |tx| {
-                let now_ms = (self.now_ms)();
-                if let Some(committed) = tx.with_value(&done_key, decode_done_marker)? {
-                    if !committed
-                        && let Some(rec) = tx.with_value(&rec_key, PreparedTxRecord::decode)?
-                    {
-                        abort_prepared_record_tx(
-                            tx,
-                            &rec_key,
-                            &done_key,
-                            &rec.lock_key,
-                            &expected_lock_holder,
-                        )?;
-                        return Ok(true);
-                    }
-                    return Ok(false);
-                }
-                let Some(rec) = tx.with_value(&rec_key, PreparedTxRecord::decode)? else {
-                    return Ok(false);
-                };
-                if now_ms < rec.expires_at_ms {
-                    return Ok(false);
-                }
-                abort_prepared_record_tx(
-                    tx,
-                    &rec_key,
-                    &done_key,
-                    &rec.lock_key,
-                    &expected_lock_holder,
-                )?;
-                Ok(true)
-            })?;
-            if did_sweep {
-                self.bridge.after_commit(&ctx, self.store.generation()?)?;
-                swept += 1;
-            }
-        }
-        Ok(swept)
+    /// Sweeps up to `batch_limit` expired 2PC records (`2pc/` prepare locks, `2pc_done/`
+    /// decision tombstones, and 10-minute `tx_token/` idempotency entries) in `O(expired)` via
+    /// the time-ordered `2pc_gc/<expires_at_ms>/` index.
+    pub fn sweep_expired_2pc_state_once(&self, batch_limit: usize) -> Result<usize> {
+        sweep_expired_2pc_state_impl(self, batch_limit)
     }
 
     pub(crate) fn transact_write_impl(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
@@ -196,8 +144,8 @@ impl TableEngine {
         let token_entry = req
             .client_request_token
             .as_deref()
-            .map(|token| -> Result<(Vec<u8>, [u8; 32])> {
-                Ok((tx_token_key(token)?, hash_transact_write_req(req)?))
+            .map(|token| -> Result<(&str, Vec<u8>, [u8; 32])> {
+                Ok((token, tx_token_key(token)?, hash_transact_write_req(req)?))
             })
             .transpose()?;
         let primary_tid = req.items[0].table_id();
@@ -214,18 +162,18 @@ impl TableEngine {
         let committed_at_ms =
             self.execute_write_tx_multi(&table_ids, primary_tid, &primary_ctx, |tx| {
                 let now_ms = (self.now_ms)();
-                if let Some((tk, req_digest)) = &token_entry
-                    && let Some(ts) = tx.with_value(tk, |raw| {
-                        if raw.len() != 40 {
-                            return Err(Error::corruption("invalid client_request_token record"));
-                        }
-                        if &raw[..32] != req_digest {
+                if let Some((token, tk, req_digest)) = &token_entry
+                    && let Some((stored_digest, ts)) = tx.with_value(tk, decode_token_record)?
+                {
+                    let expires_at_ms = ts.saturating_add(TX_TOKEN_TTL_MS);
+                    if now_ms < expires_at_ms {
+                        if &stored_digest != req_digest {
                             return Err(TableConflict::ClientRequestTokenReused.into());
                         }
-                        model::binary::read_u64_be(&raw[32..40])
-                    })?
-                {
-                    return Ok(ts);
+                        return Ok(ts);
+                    }
+                    // Token window (10 minutes) elapsed: retire stale GC key and allow clean reuse.
+                    tx.delete(&gc_token_key(expires_at_ms, token)?)?;
                 }
 
                 let mut seen_row_keys: BTreeSet<Vec<u8>> = BTreeSet::new();
@@ -251,11 +199,14 @@ impl TableEngine {
                     )?;
                 }
 
-                if let Some((tk, req_digest)) = &token_entry {
-                    let mut val = Vec::with_capacity(40);
-                    val.extend_from_slice(req_digest);
-                    val.extend_from_slice(&now_ms.to_be_bytes());
+                if let Some((token, tk, req_digest)) = &token_entry {
+                    let val = encode_token_record(req_digest, now_ms);
                     tx.put(tk, &val)?;
+                    let expires_at_ms = now_ms.saturating_add(TX_TOKEN_TTL_MS);
+                    tx.put(
+                        &gc_token_key(expires_at_ms, token)?,
+                        &primary_tid.get().to_be_bytes(),
+                    )?;
                 }
                 Ok(now_ms)
             })?;
@@ -293,23 +244,28 @@ impl TableEngine {
 
         let outcome = self.execute_write_tx(table_id, &ctx, |tx| {
             let now_ms = (self.now_ms)();
-            if let Some(committed) = tx.with_value(&done_key, decode_done_marker)? {
-                return if committed {
-                    Ok(PrepareOutcome::Ready(PrepareTransactResp {
-                        prepared: true,
-                    }))
-                } else {
-                    Err(TableConflict::TransactionAborted.into())
-                };
+            if let Some((committed, decided_at_ms)) =
+                tx.with_value(&done_key, decode_done_marker)?
+            {
+                if now_ms < decided_at_ms.saturating_add(TX_DONE_TTL_MS) {
+                    return if committed {
+                        Ok(PrepareOutcome::Ready(PrepareTransactResp {
+                            prepared: true,
+                        }))
+                    } else {
+                        Err(TableConflict::TransactionAborted.into())
+                    };
+                }
+                delete_done_marker_tx(tx, req.tx_id, req.partition_id, decided_at_ms)?;
             }
             if let Some(existing) = tx.with_value(&rec_key, PreparedTxRecord::decode)? {
                 if now_ms >= existing.expires_at_ms {
                     abort_prepared_record_tx(
                         tx,
+                        &existing,
                         &rec_key,
-                        &done_key,
-                        &existing.lock_key,
                         &expected_lock_holder,
+                        now_ms,
                     )?;
                     return Ok(PrepareOutcome::ExpiredAborted);
                 }
@@ -332,6 +288,7 @@ impl TableEngine {
                 .map(|(doc, _)| doc);
             validate_action_preconditions(&req.action, &schema, &key, old_item.as_ref())?;
 
+            let expires_at_ms = now_ms.saturating_add(self.tx_lock_ttl_ms);
             let record = PreparedTxRecord {
                 tx_id: req.tx_id,
                 partition_id: req.partition_id,
@@ -340,10 +297,14 @@ impl TableEngine {
                 lock_key: lock_key.clone(),
                 action: req.action.clone(),
                 expected_old_hash: hash_opt_item(old_item.as_ref())?,
-                expires_at_ms: now_ms.saturating_add(self.tx_lock_ttl_ms),
+                expires_at_ms,
             };
             tx.put(&lock_key, &expected_lock_holder)?;
             tx.put_value_owned(&rec_key, record.encode()?)?;
+            tx.put(
+                &gc_prepare_key(expires_at_ms, req.tx_id, req.partition_id)?,
+                &table_id.get().to_be_bytes(),
+            )?;
             Ok(PrepareOutcome::Ready(PrepareTransactResp {
                 prepared: true,
             }))
@@ -356,14 +317,13 @@ impl TableEngine {
     }
 
     pub(crate) fn commit_transact_impl(&self, req: &CommitTransactReq) -> Result<()> {
-        req.tx_id.validate()?;
-        req.partition_id.validate()?;
+        req.validate()?;
         let rec_key = PreparedTxRecord::global_record_key(req.tx_id, req.partition_id)?;
         let done_key = tx_done_key(req.tx_id, req.partition_id)?;
         let expected_lock_holder = encode_lock_holder(req.tx_id, req.partition_id);
 
         let snap = self.store.snapshot()?;
-        if let Some(committed) = snap.get_with(&done_key, decode_done_marker)? {
+        if let Some((committed, _)) = snap.get_with(&done_key, decode_done_marker)? {
             return if committed {
                 Ok(())
             } else {
@@ -374,16 +334,21 @@ impl TableEngine {
             .get_with(&rec_key, PreparedTxRecord::decode)?
             .ok_or(Error::NotFound)?;
         drop(snap);
+        if pre_rec.table_id != req.table_id {
+            return Err(Error::InvalidArgument(
+                "commit_transact table_id mismatches prepared record".into(),
+            ));
+        }
 
         let write_ctx = WriteContext {
-            table_id: pre_rec.table_id,
+            table_id: req.table_id,
             kind: WriteOpKind::CommitTransact,
         };
         self.bridge.before_write(&write_ctx)?;
 
-        let outcome = self.execute_write_tx(pre_rec.table_id, &write_ctx, |tx| {
+        let outcome = self.execute_write_tx(req.table_id, &write_ctx, |tx| {
             let now_ms = (self.now_ms)();
-            if let Some(committed) = tx.with_value(&done_key, decode_done_marker)? {
+            if let Some((committed, _)) = tx.with_value(&done_key, decode_done_marker)? {
                 return if committed {
                     Ok(CommitOutcome::AlreadyCommitted)
                 } else {
@@ -393,15 +358,14 @@ impl TableEngine {
             let rec = tx
                 .with_value(&rec_key, PreparedTxRecord::decode)?
                 .ok_or(Error::NotFound)?;
+            if rec.table_id != req.table_id {
+                return Err(Error::InvalidArgument(
+                    "commit_transact table_id mismatches prepared record".into(),
+                ));
+            }
 
             if now_ms >= rec.expires_at_ms {
-                abort_prepared_record_tx(
-                    tx,
-                    &rec_key,
-                    &done_key,
-                    &rec.lock_key,
-                    &expected_lock_holder,
-                )?;
+                abort_prepared_record_tx(tx, &rec, &rec_key, &expected_lock_holder, now_ms)?;
                 return Ok(CommitOutcome::ExpiredAborted);
             }
 
@@ -417,7 +381,12 @@ impl TableEngine {
                 tx.delete(&rec.lock_key)?;
             }
             tx.delete(&rec_key)?;
-            tx.put(&done_key, &[1])?;
+            tx.delete(&gc_prepare_key(
+                rec.expires_at_ms,
+                req.tx_id,
+                req.partition_id,
+            )?)?;
+            write_done_marker_tx(tx, req.tx_id, req.partition_id, rec.table_id, true, now_ms)?;
             Ok(CommitOutcome::Committed(rec.table_id))
         })?;
 
@@ -443,33 +412,30 @@ impl TableEngine {
     }
 
     pub(crate) fn abort_transact_impl(&self, req: &AbortTransactReq) -> Result<()> {
-        req.tx_id.validate()?;
-        req.partition_id.validate()?;
+        req.validate()?;
         let rec_key = PreparedTxRecord::global_record_key(req.tx_id, req.partition_id)?;
         let done_key = tx_done_key(req.tx_id, req.partition_id)?;
         let expected_lock_holder = encode_lock_holder(req.tx_id, req.partition_id);
 
         let snap = self.store.snapshot()?;
-        if let Some(committed) = snap.get_with(&done_key, decode_done_marker)? {
+        if let Some((committed, _)) = snap.get_with(&done_key, decode_done_marker)? {
             return if committed {
                 Err(TableConflict::TransactionCommitted.into())
             } else {
                 Ok(())
             };
         }
-        let table_id = snap
-            .get_with(&rec_key, |raw| Ok(PreparedTxRecord::decode(raw)?.table_id))?
-            .unwrap_or(TableId(1));
         drop(snap);
 
         let ctx = WriteContext {
-            table_id,
+            table_id: req.table_id,
             kind: WriteOpKind::AbortTransact,
         };
         self.bridge.before_write(&ctx)?;
 
-        let aborted = self.execute_write_tx(table_id, &ctx, |tx| {
-            if let Some(committed) = tx.with_value(&done_key, decode_done_marker)? {
+        let aborted = self.execute_write_tx(req.table_id, &ctx, |tx| {
+            let now_ms = (self.now_ms)();
+            if let Some((committed, _)) = tx.with_value(&done_key, decode_done_marker)? {
                 return if committed {
                     Err(TableConflict::TransactionCommitted.into())
                 } else {
@@ -477,15 +443,9 @@ impl TableEngine {
                 };
             }
             if let Some(rec) = tx.with_value(&rec_key, PreparedTxRecord::decode)? {
-                abort_prepared_record_tx(
-                    tx,
-                    &rec_key,
-                    &done_key,
-                    &rec.lock_key,
-                    &expected_lock_holder,
-                )?;
+                abort_prepared_record_tx(tx, &rec, &rec_key, &expected_lock_holder, now_ms)?;
             } else {
-                tx.put(&done_key, &[0])?;
+                write_done_marker_tx(tx, req.tx_id, req.partition_id, req.table_id, false, now_ms)?;
             }
             Ok(true)
         })?;
@@ -494,19 +454,4 @@ impl TableEngine {
         }
         Ok(())
     }
-}
-
-fn tx_token_key(token: &str) -> Result<Vec<u8>> {
-    let mut suffix = Vec::with_capacity(9 + token.len());
-    suffix.extend_from_slice(b"tx_token/");
-    suffix.extend_from_slice(token.as_bytes());
-    keys::global_meta_key(&suffix)
-}
-
-fn tx_done_key(tx_id: TransactId, partition_id: PartitionId) -> Result<Vec<u8>> {
-    let mut suffix = Vec::with_capacity(9 + 16 + 8);
-    suffix.extend_from_slice(b"2pc_done/");
-    suffix.extend_from_slice(&tx_id.0);
-    suffix.extend_from_slice(&partition_id.get().to_be_bytes());
-    keys::global_meta_key(&suffix)
 }

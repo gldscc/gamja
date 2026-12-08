@@ -10,7 +10,7 @@ use super::{
 };
 use crate::{Error, Result};
 use io_uring::{IoUring, opcode, squeue, types};
-use rustix::fs::{AtFlags, Mode, OFlags, StatxFlags, openat, statx};
+use rustix::fs::{AtFlags, OFlags, StatxFlags, statx};
 use std::{
     cell::RefCell,
     fs::{File, OpenOptions},
@@ -111,29 +111,6 @@ pub(super) fn open_device_file(path: &Path, open_flags: super::DirectOpenFlags) 
     let file = options.open(path)?;
     validate_direct_alignment(&file)?;
     Ok(file)
-}
-
-pub(super) fn open_journal_file(path: &Path, create: bool, directory: &IoFile) -> Result<IoFile> {
-    let file = if directory.restricts_members() {
-        let name = path
-            .file_name()
-            .ok_or(Error::InvalidArgument("invalid journal member".into()))?;
-        let mut flags =
-            OFlags::RDWR | OFlags::DIRECT | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-        if create {
-            flags |= OFlags::CREATE | OFlags::EXCL;
-        }
-        let fd = openat(&**directory, name, flags, Mode::from_bits_truncate(0o666))
-            .map_err(io::Error::from)?;
-        File::from(fd)
-    } else {
-        let mut options = OpenOptions::new();
-        options.read(true).write(true).create_new(create);
-        options.custom_flags(OFlags::DIRECT.bits() as i32);
-        options.open(path)?
-    };
-    validate_direct_alignment(&file)?;
-    IoFile::from_directory(file, directory)
 }
 
 pub(super) fn submit_batch(ops: &mut [DirectOp<'_>]) -> io::Result<BatchResults> {

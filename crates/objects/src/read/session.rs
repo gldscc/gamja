@@ -37,7 +37,6 @@ impl<M: NamespacePort + Send + Sync + 'static, B: BlobPort + Send + Sync + 'stat
                 filesystem: self.filesystem.clone(),
                 dataset: self.dataset,
                 export_id: self.export_id,
-                branch_store: self.branch_store.clone(),
             },
             reference: reference.clone(),
             size: object.size,

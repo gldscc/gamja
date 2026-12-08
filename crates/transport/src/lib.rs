@@ -14,6 +14,7 @@ pub(crate) mod rpc;
 pub mod server;
 #[path = "server/dispatch/slab.rs"]
 pub mod slab_rpc;
+pub mod table_2pc;
 mod wire;
 
 pub use bootstrap::{

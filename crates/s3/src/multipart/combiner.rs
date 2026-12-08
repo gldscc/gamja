@@ -27,7 +27,7 @@ use super::{
     Phase, RETRIES, SESSION_CHARGE, Upload,
     common::{NewSessionParams, new_session},
     quota,
-    records::{BUCKET_TTL, build_bucket_item, build_upload_item, missing_cond, upload_ttl_secs},
+    records::{MP_PK_TTL, build_multipart_item, build_upload_item, missing_cond, upload_ttl_secs},
     ttl_sk,
 };
 use crate::{
@@ -341,14 +341,15 @@ fn prepare_create(
     };
     let ttl = upload_ttl_secs(&upload, state);
     let (upload_item, _) = build_upload_item(&upload, ttl)?;
-    let (ttl_item, _) = build_bucket_item(BUCKET_TTL, &ttl_sk(&upload), id.as_bytes())?;
+    let (ttl_item, _) =
+        build_multipart_item(MP_PK_TTL, &ttl_sk(&upload), id.as_bytes(), Some(ttl))?;
     mutations.push(TransactWriteAction::Put {
         table_id: state.s3_tables.uploads,
         item: upload_item,
         condition: Some(missing_cond("upload_id")),
     });
     mutations.push(TransactWriteAction::Put {
-        table_id: state.s3_tables.buckets,
+        table_id: state.s3_tables.multipart,
         item: ttl_item,
         condition: None,
     });
@@ -637,7 +638,10 @@ mod tests {
             tables: PlatformTableClient::from_unified(counting.clone()),
             parts: base.parts.clone(),
         };
-        let mut cfg = Config::new(persistent);
+        let mut cfg = Config::new(
+            persistent,
+            crate::test_support::StaticBucketDirectory::empty(),
+        );
         cfg.multipart.max_multipart_uploads = max_uploads;
         cfg.limits.max_object_bytes = 1024;
         cfg.limits.max_spool_bytes = max_spool_bytes;
@@ -743,8 +747,8 @@ mod tests {
             "expected <=4 coalesced CAS apply calls for 16 creates, got {calls}"
         );
         assert!(
-            max_len > 3 && max_len <= 1 + MAX_BATCH_CREATES * MUTATIONS_PER_CREATE,
-            "expected batched apply length in (3..=15], got {max_len}"
+            max_len > 3 && max_len <= MAX_BATCH_CREATES + MAX_BATCH_CREATES * MUTATIONS_PER_CREATE,
+            "expected batched apply length in (3..=21], got {max_len}"
         );
 
         let (slots, bytes) = read_quota(&gw.state.s3_tables).unwrap();

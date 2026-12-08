@@ -8,12 +8,23 @@ use crate::table::{
     PartitionDirectorySnapshot, PartitionId, PartitionRange, PlatformTableEnsurePort,
     PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp, QueryReq, QueryResp,
     ReplicaGroupId, ReturnValues, ScanReq, ScanResp, TableId, TableKey, TableMetricsSnapshot,
-    TableName, TablePort, TableSchema, TransactWriteAction, TransactWriteReq, TransactWriteResp,
-    UpdateExpr, UpdateItemReq, UpdateItemResp, cmp_number_str,
+    TableName, TablePort, TableSchema, TransactId, TransactWriteAction, TransactWriteReq,
+    TransactWriteResp, UpdateExpr, UpdateItemReq, UpdateItemResp, cmp_number_str,
 };
 use model::{Error, Result, time::now_ms};
 use parking_lot::Mutex;
 use std::{cmp::Ordering, collections::BTreeMap};
+
+enum PreparedMutation {
+    ConditionOnly,
+    Put(Item),
+    Delete,
+}
+
+struct PreparedEntry {
+    enc_key: Vec<u8>,
+    mutation: PreparedMutation,
+}
 
 #[derive(Default)]
 struct State {
@@ -21,6 +32,9 @@ struct State {
     schemas: BTreeMap<TableId, TableSchema>,
     names: BTreeMap<String, TableId>,
     rows: BTreeMap<TableId, BTreeMap<Vec<u8>, Item>>,
+    prepared_2pc: BTreeMap<(TableId, PartitionId, TransactId), PreparedEntry>,
+    locked_keys: BTreeMap<(TableId, Vec<u8>), TransactId>,
+    decided_2pc: BTreeMap<(TableId, PartitionId, TransactId), bool>,
 }
 
 /// Thread-safe in-memory [`TablePort`] + [`PartitionDirectoryPort`] + [`PlatformTableEnsurePort`] fake.
@@ -832,15 +846,116 @@ impl TablePort for MemTable {
         })
     }
 
-    fn prepare_transact_item(&self, _req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
-        Err(Error::InvalidArgument("2PC not used in MemTable".into()))
+    fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
+        let table_id = req.action.table_id();
+        let tx_key = (table_id, req.partition_id, req.tx_id);
+        let mut st = self.state.lock();
+        if let Some(&committed) = st.decided_2pc.get(&tx_key) {
+            return if committed {
+                Ok(PrepareTransactResp { prepared: true })
+            } else {
+                Err(Error::Conflict(
+                    "transaction conflict: transaction already aborted".into(),
+                ))
+            };
+        }
+        if st.prepared_2pc.contains_key(&tx_key) {
+            return Ok(PrepareTransactResp { prepared: true });
+        }
+        let schema = st.schemas.get(&table_id).cloned().ok_or(Error::NotFound)?;
+        let (enc_key, mutation) = match &req.action {
+            TransactWriteAction::ConditionCheck { key, condition, .. } => {
+                let enc = encode_table_key(&schema, key)?;
+                let existing = st.rows.get(&table_id).and_then(|r| r.get(&enc));
+                check_condition(Some(condition), existing)?;
+                (enc, PreparedMutation::ConditionOnly)
+            }
+            TransactWriteAction::Put {
+                item, condition, ..
+            } => {
+                let enc = encode_item_key(&schema, item)?;
+                let existing = st.rows.get(&table_id).and_then(|r| r.get(&enc));
+                check_condition(condition.as_ref(), existing)?;
+                (enc, PreparedMutation::Put(item.clone()))
+            }
+            TransactWriteAction::Update {
+                key,
+                update,
+                condition,
+                ..
+            } => {
+                let enc = encode_table_key(&schema, key)?;
+                let existing = st.rows.get(&table_id).and_then(|r| r.get(&enc)).cloned();
+                check_condition(condition.as_ref(), existing.as_ref())?;
+                let next = apply_update_expr(&schema, key, existing.as_ref(), update)?;
+                (enc, PreparedMutation::Put(next))
+            }
+            TransactWriteAction::Delete { key, condition, .. } => {
+                let enc = encode_table_key(&schema, key)?;
+                let existing = st.rows.get(&table_id).and_then(|r| r.get(&enc));
+                check_condition(condition.as_ref(), existing)?;
+                (enc, PreparedMutation::Delete)
+            }
+        };
+        if let Some(&holder) = st.locked_keys.get(&(table_id, enc_key.clone()))
+            && holder != req.tx_id
+        {
+            return Err(Error::Conflict(
+                "transaction conflict: item locked by another 2PC transaction".into(),
+            ));
+        }
+        st.locked_keys
+            .insert((table_id, enc_key.clone()), req.tx_id);
+        st.prepared_2pc
+            .insert(tx_key, PreparedEntry { enc_key, mutation });
+        Ok(PrepareTransactResp { prepared: true })
     }
 
-    fn commit_transact(&self, _req: &CommitTransactReq) -> Result<()> {
+    fn commit_transact(&self, req: &CommitTransactReq) -> Result<()> {
+        let tx_key = (req.table_id, req.partition_id, req.tx_id);
+        let mut st = self.state.lock();
+        if let Some(&committed) = st.decided_2pc.get(&tx_key) {
+            return if committed {
+                Ok(())
+            } else {
+                Err(Error::Conflict(
+                    "transaction conflict: transaction already aborted".into(),
+                ))
+            };
+        }
+        if let Some(entry) = st.prepared_2pc.remove(&tx_key) {
+            let rows = st.rows.get_mut(&req.table_id).ok_or(Error::NotFound)?;
+            match entry.mutation {
+                PreparedMutation::ConditionOnly => {}
+                PreparedMutation::Put(item) => {
+                    rows.insert(entry.enc_key.clone(), item);
+                }
+                PreparedMutation::Delete => {
+                    rows.remove(&entry.enc_key);
+                }
+            }
+            st.locked_keys.remove(&(req.table_id, entry.enc_key));
+            st.decided_2pc.insert(tx_key, true);
+        }
         Ok(())
     }
 
-    fn abort_transact(&self, _req: &AbortTransactReq) -> Result<()> {
+    fn abort_transact(&self, req: &AbortTransactReq) -> Result<()> {
+        let tx_key = (req.table_id, req.partition_id, req.tx_id);
+        let mut st = self.state.lock();
+        if let Some(&committed) = st.decided_2pc.get(&tx_key) {
+            return if committed {
+                Err(Error::Conflict(
+                    "transaction conflict: transaction already committed".into(),
+                ))
+            } else {
+                Ok(())
+            };
+        }
+        if let Some(entry) = st.prepared_2pc.remove(&tx_key) {
+            st.locked_keys.remove(&(req.table_id, entry.enc_key));
+        }
+        st.decided_2pc.insert(tx_key, false);
         Ok(())
     }
 

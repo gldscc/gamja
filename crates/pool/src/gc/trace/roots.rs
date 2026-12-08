@@ -1,4 +1,4 @@
-use super::super::mark::MarkTable;
+use super::super::mark::OnlineMarks;
 use super::super::*;
 use super::mark::{mark_block_pin, mark_operation, mark_root_receipt};
 use contracts::slab::ExtentRootVisitor;
@@ -6,26 +6,21 @@ use std::sync::Arc;
 
 pub(crate) struct TracePolicy<'a> {
     pub has_block_references: bool,
-    pub verify_manifests: bool,
     pub extent_visitors: &'a [Arc<dyn ExtentRootVisitor>],
     pub check: &'a dyn Fn() -> Result<()>,
 }
 
-pub(crate) struct TraceOutcome {
-    pub has_block_pins: bool,
-}
-
-/// Single authoritative live-set tracing pass shared by offline and online GC.
+/// Single authoritative live-set tracing pass for online GC.
 pub(crate) fn live_set(
     source: &Snapshot,
-    marks: &mut impl MarkTable,
+    marks: &mut OnlineMarks,
     policy: TracePolicy<'_>,
     stats: &mut Stats,
-) -> Result<TraceOutcome> {
+) -> Result<()> {
     // 1. Trace all authoritative live receipts (Objects, Files, Protocol state, Branches, WORM).
     crate::roots::visit_live_receipts(source, &mut |root| {
         (policy.check)()?;
-        mark_root_receipt(source, marks, root, &policy, stats)
+        mark_root_receipt(source, marks, root, stats)
     })?;
 
     // 2b. Retain committed slab-backed base stages created at or before active branch/WORM pins.
@@ -62,7 +57,7 @@ pub(crate) fn live_set(
                     && block.store_generation != 0
                     && block.store_generation <= pin_gen
                 {
-                    mark_operation(source, marks, dataset, id, &stage, &policy, stats)?;
+                    mark_operation(source, marks, dataset, id, &stage, stats)?;
                 }
             }
         }
@@ -85,13 +80,12 @@ pub(crate) fn live_set(
             if native::retired(source, dataset, id)?.is_some() {
                 return Err(Error::corruption("pending/prepared operation is retired"));
             }
-            mark_operation(source, marks, dataset, id, &stage, &policy, stats)?;
+            mark_operation(source, marks, dataset, id, &stage, stats)?;
         }
     }
     drop(stages);
 
     // 4. Trace checkpointed block sector journal pins if present.
-    let mut has_block_pins = false;
     if policy.has_block_references {
         let prefix = crate::block::approval::ROOT_PREFIX;
         let mut sectors = source.try_clone()?.export(Some(prefix))?;
@@ -104,7 +98,6 @@ pub(crate) fn live_set(
                 crate::block::approval::checkpointed_reference(row.key(), row.value())?
             {
                 mark_block_pin(source, marks, address)?;
-                has_block_pins = true;
             }
         }
     }
@@ -112,9 +105,7 @@ pub(crate) fn live_set(
     // 5. Trace checkpointed block pins inside active `\x82br/` overlays.
     crate::branch::visit_branch_block_references(source, &mut |address| {
         (policy.check)()?;
-        mark_block_pin(source, marks, address)?;
-        has_block_pins = true;
-        Ok(())
+        mark_block_pin(source, marks, address)
     })?;
 
     // 6. Trace registered external `ExtentRootVisitor` domains (Table, RDB, SQS, etc.)
@@ -129,5 +120,5 @@ pub(crate) fn live_set(
         })?;
     }
 
-    Ok(TraceOutcome { has_block_pins })
+    Ok(())
 }

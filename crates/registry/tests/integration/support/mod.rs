@@ -4,13 +4,16 @@ use contracts::{
     table::{
         AbortTransactReq, AttributeValue, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
         CommitTransactReq, DeleteItemReq, DeleteItemResp, EnsurePlatformTablesReply,
-        EnsurePlatformTablesRequest, FilterExpr, GetItemReq, GetItemResp, KeyScalar,
-        MAX_QUERY_LIMIT, PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionRange,
-        PlatformTableClient, PlatformTableEnsurePort, PrepareTransactReq, PrepareTransactResp,
-        PutItemReq, PutItemResp, QueryReq, QueryResp, ReturnValues, ScanReq, ScanResp, TableId,
-        TableKey, TableMetricsSnapshot, TableName, TablePort, TableSchema, TransactWriteReq,
+        EnsurePlatformTablesRequest, GetItemReq, GetItemResp, KeyScalar, MAX_QUERY_LIMIT,
+        PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionRange, PlatformTableClient,
+        PlatformTableEnsurePort, PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp,
+        QueryReq, QueryResp, ReturnValues, ScanReq, ScanResp, TableId, TableKey,
+        TableMetricsSnapshot, TableName, TablePort, TableSchema, TransactWriteReq,
         TransactWriteResp, UpdateItemReq, UpdateItemResp,
-        platform_specs::{registry_manifests_spec, registry_tags_spec, registry_uploads_spec},
+        platform_specs::{
+            registry_gc_spec, registry_manifests_spec, registry_repos_spec, registry_tags_spec,
+            registry_uploads_spec,
+        },
     },
     test_support::MemTable,
 };
@@ -244,6 +247,8 @@ impl PoolTables {
             registry_manifests_spec(),
             registry_tags_spec(),
             registry_uploads_spec(),
+            registry_repos_spec(),
+            registry_gc_spec(),
         ];
         inner
             .ensure_platform_tables(&EnsurePlatformTablesRequest {
@@ -288,6 +293,8 @@ impl PoolTables {
             registry_manifests_spec(),
             registry_tags_spec(),
             registry_uploads_spec(),
+            registry_repos_spec(),
+            registry_gc_spec(),
         ] {
             let Ok(schema) = self
                 .inner
@@ -418,40 +425,47 @@ pub fn pool_tables(p: &pool::Pool) -> PlatformTableClient {
 
 pub fn ctl(t: &PlatformTableClient) -> (u64, u64) {
     let tid = t.ensure_table(&registry_uploads_spec()).unwrap();
-    let get_n = |key: &str, attr: &str| -> u64 {
-        t.tables()
-            .get_item(&GetItemReq {
+    let keys: Vec<TableKey> = (0..64)
+        .map(|s| TableKey {
+            pk: KeyScalar::String(format!("quota#{s:02}")),
+            sk: Some(KeyScalar::String("counters".to_owned())),
+        })
+        .collect();
+    let resp = t
+        .tables()
+        .batch_get(&contracts::table::BatchGetReq {
+            tables: vec![contracts::table::BatchGetTableKeys {
                 table_id: tid,
-                key: TableKey {
-                    pk: KeyScalar::String(key.to_owned()),
-                    sk: None,
-                },
-                consistent_read: true,
+                keys,
                 projection_expr: None,
                 expr_attr_names: BTreeMap::new(),
-            })
-            .unwrap()
-            .item
-            .and_then(|it| match it.get(attr) {
-                Some(AttributeValue::N(n)) => n.parse::<u64>().ok(),
-                _ => None,
-            })
-            .unwrap_or(0)
-    };
-    (
-        get_n("quota/uploads", "uploads"),
-        get_n("quota/bytes", "bytes"),
-    )
+                consistent_read: true,
+            }],
+        })
+        .unwrap();
+    let (mut uploads, mut bytes) = (0u64, 0u64);
+    for entry in resp.tables {
+        for item in entry.items {
+            if let Some(AttributeValue::N(n)) = item.get("uploads") {
+                uploads += n.parse::<u64>().unwrap();
+            }
+            if let Some(AttributeValue::N(n)) = item.get("bytes") {
+                bytes += n.parse::<u64>().unwrap();
+            }
+        }
+    }
+    (uploads, bytes)
 }
 
 pub fn load_upload_val(t: &PlatformTableClient, key: &str) -> Option<Vec<u8>> {
     let tid = t.ensure_table(&registry_uploads_spec()).unwrap();
+    let (kind, item_key) = key.split_once('/').unwrap_or((key, ""));
     t.tables()
         .get_item(&GetItemReq {
             table_id: tid,
             key: TableKey {
-                pk: KeyScalar::String(key.to_owned()),
-                sk: None,
+                pk: KeyScalar::String(kind.to_owned()),
+                sk: Some(KeyScalar::String(item_key.to_owned())),
             },
             consistent_read: true,
             projection_expr: None,
@@ -467,9 +481,14 @@ pub fn load_upload_val(t: &PlatformTableClient, key: &str) -> Option<Vec<u8>> {
 
 pub fn save_upload_val(t: &PlatformTableClient, key: &str, bytes: &[u8]) {
     let tid = t.ensure_table(&registry_uploads_spec()).unwrap();
+    let (kind, item_key) = key.split_once('/').unwrap_or((key, ""));
     let rev = ChunkId::from_bytes(bytes);
     let item = BTreeMap::from([
-        ("upload_key".to_owned(), AttributeValue::S(key.to_owned())),
+        ("record_kind".to_owned(), AttributeValue::S(kind.to_owned())),
+        (
+            "item_key".to_owned(),
+            AttributeValue::S(item_key.to_owned()),
+        ),
         ("val".to_owned(), AttributeValue::B(bytes.to_vec())),
         ("rev".to_owned(), AttributeValue::B(rev.0.to_vec())),
     ]);
@@ -485,32 +504,37 @@ pub fn save_upload_val(t: &PlatformTableClient, key: &str, bytes: &[u8]) {
 
 pub fn list_upload_keys(t: &PlatformTableClient, prefix: &str) -> Vec<String> {
     let tid = t.ensure_table(&registry_uploads_spec()).unwrap();
+    let (kind, sk_prefix) = prefix.split_once('/').unwrap_or((prefix, ""));
+    let mut vals = BTreeMap::from([(":k".to_owned(), AttributeValue::S(kind.to_owned()))]);
+    let expression = if sk_prefix.is_empty() {
+        "record_kind = :k".to_owned()
+    } else {
+        vals.insert(":p".to_owned(), AttributeValue::S(sk_prefix.to_owned()));
+        "record_kind = :k AND begins_with(item_key, :p)".to_owned()
+    };
     let resp = t
         .tables()
-        .scan(&ScanReq {
+        .query(&QueryReq {
             table_id: tid,
             index_name: None,
-            filter: Some(FilterExpr {
-                expression: "begins_with(upload_key, :p)".to_owned(),
+            key_condition: contracts::table::KeyCondition {
+                expression,
                 expr_attr_names: BTreeMap::new(),
-                expr_attr_values: BTreeMap::from([(
-                    ":p".to_owned(),
-                    AttributeValue::S(prefix.to_owned()),
-                )]),
-            }),
+                expr_attr_values: vals,
+            },
+            filter: None,
             projection_expr: None,
             expr_attr_names: BTreeMap::new(),
             consistent_read: true,
-            segment: 0,
-            total_segments: 1,
+            scan_index_forward: true,
             limit: MAX_QUERY_LIMIT,
             exclusive_start_key: None,
         })
         .unwrap();
     resp.items
         .into_iter()
-        .filter_map(|it| match it.get("upload_key") {
-            Some(AttributeValue::S(k)) => Some(k.clone()),
+        .filter_map(|it| match it.get("item_key") {
+            Some(AttributeValue::S(sk)) => Some(format!("{kind}/{sk}")),
             _ => None,
         })
         .collect()

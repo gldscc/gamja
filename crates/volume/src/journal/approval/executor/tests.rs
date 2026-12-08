@@ -121,29 +121,23 @@ fn single_outcome<T>(batch: Option<BatchOutcomes<T>>) -> Option<(Receipt, Result
 
 type TestExecutor = Executor<[Access<Resource>; 1], u8, 8>;
 
-fn open_executor(
-    dir: &std::path::Path,
-) -> Result<(
-    std::sync::Arc<crate::Store>,
-    [std::path::PathBuf; 2],
-    TestExecutor,
-)> {
-    let paths = [dir.join("a"), dir.join("b")];
+fn open_executor(dir: &std::path::Path) -> Result<(std::sync::Arc<crate::Store>, TestExecutor)> {
     let store = create_pool(dir);
+    let container = store.block_container();
     let journal = ApprovalJournal::recover(
         [
-            Shard::create_segmented(&paths[0], store.clone(), 0)?,
-            Shard::create_segmented(&paths[1], store.clone(), 1)?,
+            Shard::create_embedded(container, store.clone(), 0)?,
+            Shard::create_embedded(container, store.clone(), 1)?,
         ],
         |_, _, _| unreachable!(),
     )?;
-    Ok((store, paths, Executor::new(journal)?))
+    Ok((store, Executor::new(journal)?))
 }
 
 #[test]
 fn batch_dispatch_rejects_stale_item_without_failing_survivors() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let (store, [a, b], executor) = open_executor(dir.path())?;
+    let (store, executor) = open_executor(dir.path())?;
     let regs = [1, 2, 3, 4].map(|v| executor.register(range(Resource::Volume(v), 0, 1)).unwrap());
     for (r, byte) in regs.into_iter().zip(*b"1234") {
         executor.prepared(r, byte)?;
@@ -183,11 +177,12 @@ fn batch_dispatch_rejects_stale_item_without_failing_survivors() -> Result<()> {
     drop((executor, store));
 
     let store = reopen_pool(dir.path());
+    let container = store.block_container();
     let mut recovered = Vec::new();
     ApprovalJournal::recover(
         [
-            Shard::open(&a, store.clone(), 0)?,
-            Shard::open(&b, store, 1)?,
+            Shard::open_embedded(container, store.clone(), 0, true)?,
+            Shard::open_embedded(container, store.clone(), 1, true)?,
         ],
         |payload, record, decision| {
             let mut body = [0; 1];
@@ -219,7 +214,7 @@ fn batch_dispatch_rejects_stale_item_without_failing_survivors() -> Result<()> {
 fn executor_lanes_barriers_pending_status_and_fencing_invariants() -> Result<()> {
     {
         let dir = tempfile::tempdir()?;
-        let (store, [a, b], executor) = open_executor(dir.path())?;
+        let (store, executor) = open_executor(dir.path())?;
         assert!(executor.pending_status()?.is_empty());
         let (write, flush, later) = (
             executor.register(range(Resource::Volume(7), 0, 1))?,
@@ -324,11 +319,12 @@ fn executor_lanes_barriers_pending_status_and_fencing_invariants() -> Result<()>
         drop((executor, store));
 
         let store = reopen_pool(dir.path());
+        let container = store.block_container();
         let mut recovered = Vec::new();
         ApprovalJournal::recover(
             [
-                Shard::open(&a, store.clone(), 0)?,
-                Shard::open(&b, store, 1)?,
+                Shard::open_embedded(container, store.clone(), 0, true)?,
+                Shard::open_embedded(container, store.clone(), 1, true)?,
             ],
             |_, _, d| {
                 recovered.push((d.order, d.mutation[0]));
@@ -340,7 +336,7 @@ fn executor_lanes_barriers_pending_status_and_fencing_invariants() -> Result<()>
 
     {
         let dir = tempfile::tempdir()?;
-        let (_store, _paths, executor) = open_executor(dir.path())?;
+        let (_store, executor) = open_executor(dir.path())?;
         assert!(matches!(
             executor.enter_barrier(range(Resource::Object(5, "bad"), 1, 1)),
             Err(Error::InvalidArgument(_))
@@ -419,7 +415,7 @@ fn executor_lanes_barriers_pending_status_and_fencing_invariants() -> Result<()>
 
     {
         let dir = tempfile::tempdir()?;
-        let (_store, _paths, executor) = open_executor(dir.path())?;
+        let (_store, executor) = open_executor(dir.path())?;
         let regs = [
             executor.register(range(Resource::Volume(1), 0, 1))?,
             executor.register(range(Resource::Volume(2), 0, 1))?,
@@ -460,7 +456,7 @@ fn executor_lanes_barriers_pending_status_and_fencing_invariants() -> Result<()>
     }
 
     let dir = tempfile::tempdir()?;
-    let (store, [a, b], executor) = open_executor(dir.path())?;
+    let (store, executor) = open_executor(dir.path())?;
     let resource = Resource::Volume(9);
     let uncertain = executor.register(range(resource, 0, 1))?;
     executor.prepared(uncertain, b'u')?;
@@ -507,11 +503,12 @@ fn executor_lanes_barriers_pending_status_and_fencing_invariants() -> Result<()>
     );
     drop((executor, store));
     let store = reopen_pool(dir.path());
+    let container = store.block_container();
     let mut recovered = Vec::new();
     ApprovalJournal::recover(
         [
-            Shard::open(&a, store.clone(), 0)?,
-            Shard::open(&b, store, 1)?,
+            Shard::open_embedded(container, store.clone(), 0, true)?,
+            Shard::open_embedded(container, store.clone(), 1, true)?,
         ],
         |_, _, d| {
             recovered.push((d.order, d.mutation[0]));
@@ -566,7 +563,7 @@ fn worker_outcomes_fence_by_the_phase_their_publication_reached() -> Result<()> 
         Error::backend_message("opaque"),
     ] {
         let dir = tempfile::tempdir()?;
-        let (_store, _, executor) = open_executor(dir.path())?;
+        let (_store, executor) = open_executor(dir.path())?;
         let kind = definite.kind();
         let outcome = dispatch_failed_item(&executor, false, definite)?;
         assert_eq!(outcome.map_err(|e| e.kind()), Err(kind));
@@ -574,7 +571,7 @@ fn worker_outcomes_fence_by_the_phase_their_publication_reached() -> Result<()> 
     }
     {
         let dir = tempfile::tempdir()?;
-        let (_store, _, executor) = open_executor(dir.path())?;
+        let (_store, executor) = open_executor(dir.path())?;
         let outcome = dispatch_failed_item(&executor, false, Error::OutcomeUnknown("lost".into()))?;
         assert!(matches!(outcome, Err(Error::OutcomeUnknown(_))));
         assert!(matches!(
@@ -587,7 +584,7 @@ fn worker_outcomes_fence_by_the_phase_their_publication_reached() -> Result<()> 
     // definite rejection does not.
     {
         let dir = tempfile::tempdir()?;
-        let (_store, _, executor) = open_executor(dir.path())?;
+        let (_store, executor) = open_executor(dir.path())?;
         let outcome = dispatch_failed_item(
             &executor,
             true,
@@ -602,7 +599,7 @@ fn worker_outcomes_fence_by_the_phase_their_publication_reached() -> Result<()> 
         Error::backend_message("opaque"),
     ] {
         let dir = tempfile::tempdir()?;
-        let (_store, _, executor) = open_executor(dir.path())?;
+        let (_store, executor) = open_executor(dir.path())?;
         let kind = uncertain.kind();
         let outcome = dispatch_failed_item(&executor, true, uncertain)?;
         // The executor fenced, so the attempted item becomes indeterminate.

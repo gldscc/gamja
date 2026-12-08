@@ -313,14 +313,10 @@ fn overwrite_overlay_and_prepared_write_groups_preserve_atomicity_checks_and_pin
         assert!(pool.drain(std::time::Duration::from_millis(5)).is_err());
         drop(pinned);
         drop(writes);
-        drop((data, fs, store));
-        pool.drain(std::time::Duration::from_secs(1)).unwrap();
-        pool::gc::collect(&pool, pool::gc::Options::default()).unwrap();
-        drop(pool);
-        let fs = Pool::open(&[image], limits.clone())
-            .unwrap()
-            .filesystem(DatasetId(7), false)
-            .unwrap();
+        drop((data, fs, store, pool));
+        let reopened = Pool::open(&[image], limits.clone()).unwrap();
+        assert!(crate::support::run_online_gc(&reopened).unwrap().ran);
+        let fs = reopened.filesystem(DatasetId(7), false).unwrap();
         assert_eq!(
             (
                 read(&fs, base_inode),

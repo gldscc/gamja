@@ -187,6 +187,10 @@ impl SlabPlane {
         &self.local
     }
 
+    pub(crate) fn peer_pool(&self) -> Arc<DirectPeerPool> {
+        self.transport.peer_pool()
+    }
+
     pub(crate) fn local_transport(&self) -> Option<&Arc<LocalTransport>> {
         self.local.file_transport()
     }
@@ -194,6 +198,10 @@ impl SlabPlane {
     pub(crate) fn attach_microstore_router(&self, router: &Arc<pool::MicroStoreRouter>) {
         self.router_hook
             .store(Some(Arc::new(Arc::downgrade(router))));
+    }
+
+    pub(crate) fn local_replica(&self) -> ReplicaId {
+        self.local_target.replica
     }
 
     pub(crate) fn register_local_disk(&self, shard: &pool::MicroStoreShard) {

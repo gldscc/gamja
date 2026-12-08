@@ -99,7 +99,7 @@ struct State {
     workers: Arc<Semaphore>,
     transfers: Arc<Semaphore>,
     closing: AtomicBool,
-    lock_mutation: Arc<tokio::sync::Mutex<()>>,
+    lock_stripes: Vec<Arc<tokio::sync::Mutex<()>>>,
     operations: Arc<tokio::sync::RwLock<()>>,
     paths: Vec<Arc<tokio::sync::Mutex<()>>>,
 }
@@ -122,7 +122,9 @@ impl Gateway {
             workers: Arc::new(Semaphore::new(2)),
             transfers: Arc::new(Semaphore::new(2)),
             closing: AtomicBool::new(false),
-            lock_mutation: Arc::new(tokio::sync::Mutex::new(())),
+            lock_stripes: (0..64)
+                .map(|_| Arc::new(tokio::sync::Mutex::new(())))
+                .collect(),
             operations: Arc::new(tokio::sync::RwLock::new(())),
             paths: (0..64)
                 .map(|_| Arc::new(tokio::sync::Mutex::new(())))
@@ -131,6 +133,15 @@ impl Gateway {
     }
 }
 impl State {
+    fn lock_stripe(&self, scope_key: &str, path: &str) -> Arc<tokio::sync::Mutex<()>> {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        scope_key.hash(&mut h);
+        path.hash(&mut h);
+        let idx = (h.finish() as usize) & (self.lock_stripes.len() - 1);
+        Arc::clone(&self.lock_stripes[idx])
+    }
+
     async fn work<T: Send + 'static>(
         self: &Arc<Self>,
         job: impl FnOnce() -> Result<T> + Send + 'static,

@@ -1,4 +1,4 @@
-//! Offline and non-blocking online epoch-guarded GC, sparse relocation, and reclamation.
+//! Non-blocking online epoch-guarded GC (sole GC authority) and conservative indexed sweeps.
 mod mark;
 pub mod online;
 pub use online::{AdaptiveThresholdTier, OnlineGcConfig, OnlineGcEngine, OnlineGcSnapshot};
@@ -7,52 +7,22 @@ pub use trace::{
     ObjectsExtentRootVisitor, WormExtentRootVisitor, default_pool_extent_visitors,
     trace_snapshot_extent_roots,
 };
-mod prune;
-mod repack;
-pub use repack::repack_indexed;
-mod rewrite;
 mod trace;
 
 use crate::{Pool, blob::gc as native};
 use model::{Error, Result};
-use volume::{PAGE_BYTES, SEGMENT_BYTES, Snapshot, tree::BulkEstimate};
+use volume::{PAGE_BYTES, Snapshot};
 
-#[derive(Debug, Clone, Copy)]
-pub struct Options {
-    pub max_mark_pages: u64,
-    pub max_probes: u64,
-    /// Relocate payload extents with less than this percentage of live stored chunk bytes.
-    pub relocate_below_percent: u8,
-}
-
-impl Default for Options {
-    fn default() -> Self {
-        Self {
-            max_mark_pages: 262_144,
-            max_probes: 4096,
-            relocate_below_percent: 50,
-        }
-    }
-}
-
+/// Checked online GC mark/prune counters.
 #[derive(Debug, Default, Clone, Copy)]
-pub struct Stats {
-    pub source_generation: u64,
-    pub published_generation: u64,
-    pub input_rows: u64,
-    pub output_rows: u64,
-    pub marked_operations: u64,
-    pub marked_shared_manifests: u64,
-    pub traced_extent_roots: u64,
-    pub scratch_pages: u64,
-    pub pruned_manifest_blocks: u64,
-    pub pruned_shared_manifests: u64,
-    pub released_slab_extents: u64,
-    pub relocated_slab_extents: u64,
-    pub reclaimed_slab_bytes: u64,
-    pub retired_operations: u64,
-    pub reclaimed_journal_segments: u64,
-    pub physical: volume::device::CollectionStats,
+pub(crate) struct Stats {
+    pub(crate) marked_operations: u64,
+    pub(crate) marked_shared_manifests: u64,
+    pub(crate) traced_extent_roots: u64,
+    pub(crate) pruned_manifest_blocks: u64,
+    pub(crate) pruned_shared_manifests: u64,
+    pub(crate) released_slab_extents: u64,
+    pub(crate) retired_operations: u64,
 }
 
 impl Stats {
@@ -78,10 +48,6 @@ impl Stats {
 
     pub(super) fn record_released_slab_extents(&mut self, count: u64) -> Result<()> {
         add(&mut self.released_slab_extents, count)
-    }
-
-    pub(super) fn record_output_row(&mut self) -> Result<()> {
-        add(&mut self.output_rows, 1)
     }
 }
 
@@ -140,168 +106,12 @@ pub(super) fn resolve_live_root_stage(
     Ok(Some((dataset, id, stage)))
 }
 
-/// Requires successful Pool::drain and closed protocol admission. The owner remains drained.
-/// Any failure before root publication rolls back unacknowledged output; ambiguous I/O fences it.
-pub fn collect(pool: &Pool, options: Options) -> Result<Stats> {
-    model::io::with_class(model::io::Class::Background, || {
-        collect_with_publish_hook(pool, options, |_| Ok(()))
-    })
-}
-
-pub(crate) fn collect_with_publish_hook(
-    pool: &Pool,
-    options: Options,
-    before_publish: impl FnOnce(&mut volume::device::Group) -> Result<()>,
-) -> Result<Stats> {
-    collect_marked(pool, options, before_publish, |_, _| Ok(0))
-}
-
-pub(crate) fn collect_shared<F, D, const SLOTS: usize>(
-    pool: &Pool,
-    executor: &mut volume::journal::approval::Executor<F, D, SLOTS>,
-    options: Options,
-    timeout: std::time::Duration,
-) -> Result<Stats> {
-    validate_options(options)?;
-    executor.drain(timeout)?;
-    model::io::with_class(model::io::Class::Background, || {
-        collect_marked(
-            pool,
-            options,
-            |_| Ok(()),
-            |maintenance, keep| executor.reclaim_segments(maintenance, keep),
-        )
-    })
-}
-
-pub(crate) fn validate_options(options: Options) -> Result<()> {
-    if options.max_mark_pages == 0
-        || options.max_probes == 0
-        || options.relocate_below_percent > 100
-    {
-        return Err(Error::InvalidArgument("invalid GC limits".into()));
-    }
-    Ok(())
-}
-
-fn collect_marked(
-    pool: &Pool,
-    options: Options,
-    before_publish: impl FnOnce(&mut volume::device::Group) -> Result<()>,
-    reclaim: impl FnOnce(
-        &volume::Maintenance<'_>,
-        &mut dyn FnMut(volume::Address) -> Result<bool>,
-    ) -> Result<u64>,
-) -> Result<Stats> {
-    validate_options(options)?;
-    sweep_indexed(pool)?;
-    pool.raw_store().maintenance(|session| {
-        let _memory = session.reserve_memory(6 * 1024 * 1024)?;
-        let source = session.snapshot()?;
-        let survey = trace::survey_snapshot(&source, trace::SurveyMode::StrictOffline, &|| Ok(()))?;
-        let maximum = survey.mark_bound(0)?;
-        let pages = mark::Marks::pages_for(maximum)?;
-        if pages > options.max_mark_pages {
-            return Err(Error::ResourceExhausted(
-                "GC mark scratch limit exceeded".into(),
-            ));
-        }
-        let tree_pages = survey.estimate.pages_upper_bound()?;
-        let per_segment = (SEGMENT_BYTES - PAGE_BYTES as u64) / PAGE_BYTES as u64;
-        let metadata_segments = tree_pages.div_ceil(per_segment);
-        let scratch_segments = pages.div_ceil(per_segment);
-        let available = session
-            .group()
-            .empty_segment_capacity((SEGMENT_BYTES - PAGE_BYTES as u64) as usize)?;
-        if available
-            < metadata_segments
-                .checked_add(scratch_segments)
-                .ok_or(Error::InvalidArgument("GC space bound overflow".into()))?
-        {
-            return Err(Error::ResourceExhausted(
-                "insufficient empty extents for GC scratch and root rewrite; grow or reclaim first"
-                    .into(),
-            ));
-        }
-        let mut marks = mark::Marks::create(session.group(), pages, options.max_probes)?;
-        let mut stats = Stats {
-            source_generation: source.generation(),
-            input_rows: survey.rows,
-            scratch_pages: pages,
-            ..Default::default()
-        };
-        let trace_outcome = {
-            let mut offline_marks = mark::OfflineMarks {
-                marks: &mut marks,
-                group: session.group(),
-            };
-            trace::live_set(
-                &source,
-                &mut offline_marks,
-                trace::TracePolicy {
-                    has_block_references: survey.block_references != 0,
-                    verify_manifests: true,
-                    extent_visitors: &[],
-                    check: &|| Ok(()),
-                },
-                &mut stats,
-            )?
-        };
-        // Scratch gets its own extents. No temporary mark page may share a final tree extent.
-        session.group().seal_metadata_segments()?;
-        let available = session
-            .group()
-            .empty_segment_capacity((SEGMENT_BYTES - PAGE_BYTES as u64) as usize)?;
-        if available < metadata_segments {
-            return Err(Error::ResourceExhausted(
-                "insufficient empty extents for GC root rewrite".into(),
-            ));
-        }
-        let mut pruned_extents = Vec::new();
-        let root = rewrite::run(
-            &source,
-            &marks,
-            session.group(),
-            &mut stats,
-            &mut pruned_extents,
-        )?;
-        drop(source);
-        before_publish(session.group())?;
-        stats.published_generation = session.group().commit(root.root())?;
-        if !pruned_extents.is_empty() {
-            let _ = pool.blob().slab().release_batch(&pruned_extents);
-        }
-        stats.record_released_slab_extents(pruned_extents.len() as u64)?;
-        let slab_compact = pool.blob().slab().compact()?;
-        add(
-            &mut stats.relocated_slab_extents,
-            slab_compact.relocated_extents as u64,
-        )?;
-        add(
-            &mut stats.reclaimed_slab_bytes,
-            slab_compact.reclaimed_bytes,
-        )?;
-        stats.reclaimed_journal_segments = reclaim(session, &mut |address| {
-            if trace_outcome.has_block_pins
-                && marks.get(&mark::pinned_block_segment(address))?.is_some()
-            {
-                return Ok(true);
-            }
-            Ok(marks.get(&mark::segment(address))?.is_some())
-        })?;
-        drop(marks);
-        stats.physical = session
-            .group()
-            .collect_segments(|reader, emit| visit_group_payloads(reader, reader.root(), emit))?;
-        Ok(stats)
-    })
-}
-
 /// Allocation-free conservative sweep for low-space recovery. Keeps every currently indexed
 /// payload and current raw KV root; it only reclaims obsolete COW/unindexed physical extents.
 pub fn sweep_indexed(pool: &Pool) -> Result<volume::device::CollectionStats> {
-    pool.raw_store()
-        .collect_segments(|source, emit| visit_group_payloads(source, source.root(), emit))
+    pool.raw_store().collect_segments(|source, emit| {
+        visit_group_payloads_checked(source, source.root(), &|| Ok(()), emit)
+    })
 }
 
 pub fn try_sweep_indexed(
@@ -311,14 +121,6 @@ pub fn try_sweep_indexed(
     store.try_collect_segments(mark_time, |source, emit, check| {
         visit_group_payloads_checked(source, source.root(), check, emit)
     })
-}
-
-fn visit_group_payloads(
-    reader: &impl volume::page::PageRead,
-    root: Option<volume::Address>,
-    emit: &mut dyn FnMut(volume::Address, usize) -> Result<()>,
-) -> Result<()> {
-    visit_group_payloads_checked(reader, root, &|| Ok(()), emit)
 }
 
 pub(crate) fn visit_group_payloads_checked(

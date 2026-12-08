@@ -273,15 +273,25 @@ pub(super) fn handle_query(
         Some(ctx) => {
             crate::branch::ensure_branch_port(executor.branch_port())?.query_branch(&req, ctx)?
         }
-        None => match req.extract_base_partition_key_bytes(&schema) {
-            Some(pk_bytes) => {
+        None => {
+            if let Some(pk_bytes) = req.extract_base_partition_key_bytes(&schema) {
                 exec_for_key(executor, schema.id, &pk_bytes, |port| port.query(&req))?
+            } else if let Some((index_name, gsi_pk)) = req.extract_gsi_partition_key_bytes(&schema)
+            {
+                let dir = executor.directory(schema.id)?;
+                let range = dir
+                    .locate_gsi(index_name, &gsi_pk)
+                    .map_err(DynamoErrorMapper::from_model_error)?;
+                let port = executor.port_for_partition(schema.id, range.id)?;
+                port.query(&req)
+                    .map_err(DynamoErrorMapper::from_model_error)?
+            } else {
+                executor
+                    .primary_port()?
+                    .query(&req)
+                    .map_err(DynamoErrorMapper::from_model_error)?
             }
-            None => executor
-                .primary_port()?
-                .query(&req)
-                .map_err(DynamoErrorMapper::from_model_error)?,
-        },
+        }
     };
 
     let items: Vec<Value> = resp

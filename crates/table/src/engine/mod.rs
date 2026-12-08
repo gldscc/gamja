@@ -5,6 +5,7 @@ pub mod branch;
 pub mod branch_search;
 pub(crate) mod branch_view;
 pub mod bridge;
+pub mod cdc_gate;
 pub mod codec;
 mod cold_runtime;
 mod ddl;
@@ -36,9 +37,9 @@ use crate::{
 };
 use contracts::slab::SlabPort;
 use contracts::table::{
-    AbortTransactReq, AckCdcReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
-    CommitTransactReq, CompactVectorsReq, CompactVectorsResp, DeleteItemReq, DeleteItemResp,
-    GetItemReq, GetItemResp, HybridQueryReq, HybridQueryResp, MultiVectorQueryReq,
+    AbortTransactReq, AckCdcReq, ApplyGsiBatchReq, BatchGetReq, BatchGetResp, BatchWriteReq,
+    BatchWriteResp, CommitTransactReq, CompactVectorsReq, CompactVectorsResp, DeleteItemReq,
+    DeleteItemResp, GetItemReq, GetItemResp, HybridQueryReq, HybridQueryResp, MultiVectorQueryReq,
     MultiVectorQueryResp, PartitionId, PollCdcReq, PollCdcResp, PrepareTransactReq,
     PrepareTransactResp, PutItemReq, PutItemResp, QueryReq, QueryResp, ScanReq, ScanResp,
     StreamConsumerPort, TableId, TableMetricsSnapshot, TablePort, TransactWriteReq,
@@ -325,6 +326,10 @@ impl StreamConsumerPort for TableEngine {
 
     fn ack_cdc(&self, req: &AckCdcReq) -> Result<()> {
         GsiApplier::new(self).ack_cdc(req)
+    }
+
+    fn apply_gsi_batch(&self, req: &ApplyGsiBatchReq) -> Result<()> {
+        GsiApplier::new(self).apply_gsi_mutations(req)
     }
 }
 

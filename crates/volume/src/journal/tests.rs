@@ -7,7 +7,8 @@ use crate::{
 };
 use std::{
     borrow::Cow,
-    fs::{self, OpenOptions},
+    fs,
+    path::Path,
     sync::mpsc,
     thread,
     time::{Duration, Instant},
@@ -21,51 +22,36 @@ pub(super) fn reopen_pool(root: &Path) -> Arc<Store> {
     open_store(root, "pool", Limits::default())
 }
 
+fn assert_only_pool_image(dir: &Path) -> Result<()> {
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        entries.push(entry.file_name().to_string_lossy().into_owned());
+    }
+    assert_eq!(
+        entries,
+        vec!["pool".to_owned()],
+        "expected only self-contained pool image with 0 external journal/WAL files"
+    );
+    Ok(())
+}
+
 #[test]
-fn segmented_binding_slot_validation_and_held_directory_open() -> Result<()> {
+fn embedded_binding_slot_validation_and_zero_external_files() -> Result<()> {
     {
         let dir = tempfile::tempdir()?;
-        let (store, path, shard) = (
-            create_pool(dir.path()),
-            dir.path().join("unsupported"),
-            DEVICES as u16,
-        );
+        let store = create_pool(dir.path());
+        let container = Arc::clone(store.block_container());
         let before = store.generation()?;
-        assert!(matches!(
-            Shard::create_segmented(&path, store.clone(), shard),
-            Err(Error::InvalidArgument(_))
-        ));
-        assert!(
-            !path.exists() && !Shard::has_binding(&store, shard)? && store.generation()? == before
-        );
-    }
-
-    {
-        let root = tempfile::tempdir()?;
-        let (original, renamed) = (root.path().join("journal"), root.path().join("retained"));
-        fs::create_dir(&original)?;
-        fs::write(original.join("payload"), b"approved")?;
-        std::os::unix::fs::symlink("payload", original.join("alias"))?;
-        let mut directory = IoFile::new(File::open(&original)?);
-        directory.restrict_members();
-        fs::rename(&original, &renamed)?;
-        fs::create_dir(&original)?;
-        fs::write(original.join("payload"), b"replaced")?;
-
-        let file = open_file(&original.join("payload"), false, &directory)?;
-        let mut body = [0; 8];
-        file.read_exact_at(&mut body, 0)?;
-        assert_eq!(&body, b"approved");
-        assert!(
-            open_file(&original.join("alias"), false, &directory).is_err()
-                && open_file(&original.join("new"), true, &directory).is_ok()
-        );
-        assert!(renamed.join("new").is_file() && !original.join("new").exists());
-        #[cfg(target_os = "linux")]
-        assert_eq!(
-            directory.directory_path(&original).canonicalize()?,
-            renamed.canonicalize()?
-        );
+        for unsupported in [2u16, DEVICES as u16] {
+            assert!(matches!(
+                Shard::create_embedded(&container, store.clone(), unsupported),
+                Err(Error::InvalidArgument(_))
+            ));
+            assert!(!Shard::has_binding(&store, unsupported)?);
+        }
+        assert_eq!(store.generation()?, before);
+        assert_only_pool_image(dir.path())?;
     }
 
     const SHARDS: [u16; 2] = [0, 1];
@@ -259,7 +245,6 @@ fn journal_admission_borrowing_fairness_drain_and_fence_survival() -> Result<()>
 
     {
         let dir = tempfile::tempdir()?;
-        let path = dir.path().join("shard");
         let store = create_store(
             dir.path(),
             "pool",
@@ -269,7 +254,7 @@ fn journal_admission_borrowing_fairness_drain_and_fence_survival() -> Result<()>
                 ..Limits::default()
             },
         );
-        let shard = Shard::create_segmented(&path, store.clone(), 0)?;
+        let shard = Shard::create_embedded(store.block_container(), store.clone(), 0)?;
         let queue = store.create_node_journal_admission(2, Duration::from_secs(2))?;
         store.attach_node_journal_admission(queue)?;
 
@@ -330,7 +315,7 @@ fn journal_admission_borrowing_fairness_drain_and_fence_survival() -> Result<()>
                 Err(Error::OutcomeUnknown(_))
             ));
             drop(second);
-            assert!(!path.join("payload-0000000000000000").exists());
+            assert_only_pool_image(dir.path())?;
             Ok(())
         })?;
 
@@ -374,12 +359,9 @@ fn independent_shards_payload_hashing_and_proof_coalescing_checks() -> Result<()
     {
         let dir = tempfile::tempdir()?;
         let store = create_pool(dir.path());
-        let a = Shard::create_segmented(&dir.path().join("a"), store.clone(), 0)?;
-        let b = Arc::new(Shard::create_segmented(
-            &dir.path().join("b"),
-            store.clone(),
-            1,
-        )?);
+        let container = store.block_container();
+        let a = Shard::create_embedded(container, store.clone(), 0)?;
+        let b = Arc::new(Shard::create_embedded(container, store.clone(), 1)?);
         let generation = store.generation()?;
         let tx = store.begin_write()?;
         let held = a.append(b"still preparing")?;
@@ -419,15 +401,14 @@ fn independent_shards_payload_hashing_and_proof_coalescing_checks() -> Result<()
     }
 
     {
-        let dir = tempfile::tempdir()?;
-        let store = create_pool(dir.path());
-        let first = Shard::create_segmented(&dir.path().join("first"), store.clone(), 0)?;
-        let preparing = Shard::create_segmented(&dir.path().join("preparing"), store.clone(), 1)?;
-        let independent =
-            Shard::create_segmented(&dir.path().join("independent"), store.clone(), 2)?;
-        store.attach_node_journal_admission(
-            store.create_node_journal_admission(0, Duration::ZERO)?,
-        )?;
+        let (dir, dir2) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        let (store, store2) = (create_pool(dir.path()), create_pool(dir2.path()));
+        let first = Shard::create_embedded(store.block_container(), store.clone(), 0)?;
+        let preparing = Shard::create_embedded(store.block_container(), store.clone(), 1)?;
+        let independent = Shard::create_embedded(store2.block_container(), store2.clone(), 0)?;
+        let node = store.create_node_journal_admission(0, Duration::ZERO)?;
+        store.attach_node_journal_admission(node.clone())?;
+        store2.attach_node_journal_admission(node)?;
         let signaled = AtomicBool::new(false);
         let ((entered, hashing), (resume, released)) = (mpsc::channel(), mpsc::channel());
         let released = Mutex::new(released);
@@ -468,7 +449,7 @@ fn independent_shards_payload_hashing_and_proof_coalescing_checks() -> Result<()
 
     let dir = tempfile::tempdir()?;
     let store = create_pool(dir.path());
-    let mut shard = Shard::create_segmented(&dir.path().join("journal"), store.clone(), 0)?;
+    let mut shard = Shard::create_embedded(store.block_container(), store.clone(), 0)?;
     let prior = shard.append(&[])?.publish(b"first")?;
     let newest = shard.append(&[])?.publish(b"second")?;
     let sequence = newest.sequence();
@@ -497,10 +478,19 @@ fn independent_shards_payload_hashing_and_proof_coalescing_checks() -> Result<()
     assert!(
         matches!(shard.record(sequence, prior.sequence()), Err(Error::Corruption(m)) if m == "conflicting journal approval copies")
     );
-    shard.io.log.set_len(second + 1)?;
-    assert!(
-        matches!(shard.record(sequence, prior.sequence()), Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof)
-    );
+    let log_window = shard.io.log.window().expect("embedded log window");
+    let raw_pos = log_window.0 + second;
+    shard.io.log.write_all_at(&[0xEE; PAGE_BYTES], second)?;
+    shard
+        .io
+        .log
+        .write_all_at(&[0xEE; PAGE_BYTES], offsets(sequence)[0])?;
+    assert!(matches!(
+        shard.record(sequence, prior.sequence()),
+        Err(Error::Corruption(_))
+    ));
+    let _ = raw_pos;
+    assert_only_pool_image(dir.path())?;
     Ok(())
 }
 
@@ -508,30 +498,23 @@ fn independent_shards_payload_hashing_and_proof_coalescing_checks() -> Result<()
 fn ring_recovery_torn_pages_gaps_rotation_and_empty_append_cut() -> Result<()> {
     {
         let dir = tempfile::tempdir()?;
-        let (path, store) = (dir.path().join("shard"), create_pool(dir.path()));
-        let shard = Shard::create_segmented(&path, store.clone(), 0)?;
+        let store = create_pool(dir.path());
+        let shard = Shard::create_embedded(store.block_container(), store.clone(), 0)?;
         assert!(matches!(
-            Shard::create_segmented(&dir.path().join("dup"), store.clone(), 0),
-            Err(Error::Conflict(_))
-        ));
-        assert!(matches!(
-            Shard::open(&path, store.clone(), 0),
+            Shard::create_embedded(store.block_container(), store.clone(), 0),
             Err(Error::Conflict(_))
         ));
         let first = shard.append(b"published")?.publish(b"m1")?;
-        let (extent, tail) = (first.extent(), first.cut.tail);
+        let extent = first.extent();
         drop(first);
         let unfinished = shard.append(b"durable orphan")?;
-        let seg_path = path.join("payload-0000000000000000");
-        assert!(fs::metadata(&seg_path)?.len() > tail);
         drop(unfinished);
         shard.io.log.write_all_at(b"torn", offsets(1)[0])?;
         shard.io.log.sync_data()?;
         drop((shard, store));
 
         let store = reopen_pool(dir.path());
-        let shard = Shard::open(&path, store.clone(), 0)?;
-        assert_eq!(fs::metadata(&seg_path)?.len(), tail);
+        let shard = Shard::open_embedded(store.block_container(), store.clone(), 0, true)?;
         let mut read = [0; 9];
         shard.read_payload(extent, &mut read)?;
         assert_eq!(&read, b"published");
@@ -541,33 +524,37 @@ fn ring_recovery_torn_pages_gaps_rotation_and_empty_append_cut() -> Result<()> {
         }
         shard.io.log.sync_data()?;
         drop(shard);
+        drop(store);
+        let reopened = reopen_pool(dir.path());
         assert!(matches!(
-            Shard::open(&path, store, 0),
+            Shard::open_embedded(reopened.block_container(), reopened.clone(), 0, true),
             Err(Error::Corruption(_))
         ));
 
         let dir2 = tempfile::tempdir()?;
-        let (path2, store2) = (dir2.path().join("missing-pay"), create_pool(dir2.path()));
-        Shard::create_segmented(&path2, store2.clone(), 0)?
-            .append(b"published")?
-            .publish(b"m")?;
-        drop(store2);
-        let seg = OpenOptions::new()
-            .write(true)
-            .open(path2.join("payload-0000000000000000"))?;
-        seg.set_len(PAGE_BYTES as u64)?;
-        seg.sync_all()?;
-        drop(seg);
+        let store2 = create_pool(dir2.path());
+        let shard2 = Shard::create_embedded(store2.block_container(), store2.clone(), 0)?;
+        let published2 = shard2.append(b"published")?.publish(b"m")?;
+        let pay_off = shard2.io.segments.file_offset(published2.extent().offset);
+        shard2
+            .io
+            .segments
+            .append_file(0)?
+            .write_all_at(b"CORRUPT!!", pay_off)?;
+        shard2.io.segments.append_file(0)?.sync_data()?;
+        drop((published2, shard2, store2));
+        let reopened2 = reopen_pool(dir2.path());
         assert!(matches!(
-            Shard::open(&path2, reopen_pool(dir2.path()), 0),
+            Shard::open_embedded(reopened2.block_container(), reopened2.clone(), 0, true),
             Err(Error::Corruption(_))
         ));
+        assert_only_pool_image(dir.path())?;
     }
 
     {
         let dir = tempfile::tempdir()?;
-        let (path, store) = (dir.path().join("ring"), create_pool(dir.path()));
-        let shard = Shard::create_segmented(&path, store.clone(), 0)?;
+        let store = create_pool(dir.path());
+        let shard = Shard::create_embedded(store.block_container(), store.clone(), 0)?;
         assert_eq!(&page_at(&shard.io.log, 0)?[..8], LOG_MAGIC);
         let (small, large) = (vec![7; 64], vec![8; MAX_MUTATION_BYTES]);
         shard.append(b"first")?.publish(&small)?;
@@ -585,7 +572,7 @@ fn ring_recovery_torn_pages_gaps_rotation_and_empty_append_cut() -> Result<()> {
         drop((shard, store));
 
         let store = reopen_pool(dir.path());
-        let shard = Shard::open(&path, store.clone(), 0)?;
+        let shard = Shard::open_embedded(store.block_container(), store.clone(), 0, true)?;
         assert!(
             shard.state()?.committed.sequence == 2
                 && shard.record(2, 0)?.unwrap().mutation() == large
@@ -605,32 +592,35 @@ fn ring_recovery_torn_pages_gaps_rotation_and_empty_append_cut() -> Result<()> {
         );
         drop((shard, store));
 
-        let shard = Shard::open(&path, reopen_pool(dir.path()), 0)?;
+        let store = reopen_pool(dir.path());
+        let shard = Shard::open_embedded(store.block_container(), store.clone(), 0, true)?;
         assert!(
             shard.state()?.committed.sequence == SLOTS + 1
                 && shard.record(SLOTS + 1, SLOTS)?.unwrap().mutation() == large
         );
+        assert_only_pool_image(dir.path())?;
     }
 
     {
         let dir = tempfile::tempdir()?;
-        let (store, path) = (create_pool(dir.path()), dir.path().join("segmented"));
-        let shard = Shard::create_segmented(&path, store.clone(), 2)?;
-        let data = vec![43; 1 << 20];
+        let store = create_pool(dir.path());
+        let shard = Shard::create_embedded(store.block_container(), store.clone(), 1)?;
+        let cap = shard.io.segments.capacity();
+        let data = vec![43; 512 * 1024];
         let mut last = None;
-        for _ in 0..crate::SEGMENT_BYTES / (1 << 20) {
+        for _ in 0..(cap / data.len() as u64) {
             let entry = shard.append(&data)?.publish(b"object")?;
             last = Some(shard.segment_address(entry.extent(), 0, data.len())?);
         }
         let last = last.unwrap();
-        assert!(
-            last.segment == 1
-                && matches!(shard.append(&data[256..]), Err(Error::ResourceExhausted(_)))
-        );
+        assert!(matches!(
+            shard.append(&data),
+            Err(Error::ResourceExhausted(_))
+        ));
         drop((shard, store));
 
         let store = reopen_pool(dir.path());
-        let shard = Shard::open(&path, store.clone(), 2)?;
+        let shard = Shard::open_embedded(store.block_container(), store.clone(), 1, true)?;
         let mut out = vec![0; data.len()];
         store.snapshot()?.read_bytes(last, &mut out)?;
         assert_eq!(out, data);
@@ -640,66 +630,53 @@ fn ring_recovery_torn_pages_gaps_rotation_and_empty_append_cut() -> Result<()> {
         };
         store.transaction(|tx| shard.stage_checkpoint_cursor(tx, start, committed))?;
         shard.state()?.checkpointed = committed;
-        drop(shard.append(&data[..325])?);
-        let committed_length = fs::metadata(path.join("payload-0000000000000001"))?.len() - HEADER;
-        drop((shard, store));
-
-        let store = reopen_pool(dir.path());
-        let shard = Shard::open(&path, store.clone(), 2)?;
-        assert_eq!(
-            fs::metadata(path.join("payload-0000000000000001"))?.len(),
-            committed_length
-        );
-        let entry = shard.append(&data[..325])?.publish(b"resumed")?;
-        let addr = shard.segment_address(entry.extent(), 0, 325)?;
-        assert_eq!(
-            (addr.segment, u64::from(addr.offset)),
-            (1, committed_length)
-        );
+        shard.io.segments.reclaim(&mut |_| Ok(false))?;
+        let entry = shard.append(&data)?.publish(b"resumed")?;
+        let addr = shard.segment_address(entry.extent(), 0, data.len())?;
+        assert_eq!((addr.segment, u64::from(addr.offset)), (1, HEADER));
+        assert_only_pool_image(dir.path())?;
     }
 
     let dir = tempfile::tempdir()?;
-    let (path, store) = (dir.path().join("empty"), create_pool(dir.path()));
-    let shard = Shard::create_segmented(&path, store.clone(), 0)?;
+    let store = create_pool(dir.path());
+    let shard = Shard::create_embedded(store.block_container(), store.clone(), 0)?;
+    let cap = shard.io.segments.capacity();
     let first_record = shard.append(b"body")?.publish(b"old")?;
-    let first = shard.io.segments.append_file(HEADER)?;
-    first.set_len(crate::SEGMENT_BYTES)?;
-    first.sync_data()?;
     store.transaction(|tx| {
         shard.identity.put_cursor(
             tx,
             Cursor {
                 sequence: first_record.sequence(),
-                tail: crate::SEGMENT_BYTES,
+                tail: HEADER + cap,
             },
         )
     })?;
-    drop((first, first_record, shard, store));
+    drop((first_record, shard, store));
 
-    let shard = Shard::open(&path, reopen_pool(dir.path()), 0)?;
+    let store = reopen_pool(dir.path());
+    let shard = Shard::open_embedded(store.block_container(), store.clone(), 0, true)?;
     let empty = shard.append(&[])?.publish(b"admin")?;
-    let next = path.join("payload-0000000000000001");
-    assert!((empty.sequence(), empty.payload_bytes()) == (2, 0) && !next.exists());
+    assert_eq!((empty.sequence(), empty.payload_bytes()), (2, 0));
     shard.io.log.write_all_at(b"torn", offsets(2)[0])?;
     shard.io.log.sync_data()?;
-    drop((empty, shard));
+    drop((empty, shard, store));
 
-    let shard = Shard::open(&path, reopen_pool(dir.path()), 0)?;
-    let tail = crate::SEGMENT_BYTES + HEADER;
-    assert!(shard.state()?.committed.tail == tail && !next.exists());
+    let store = reopen_pool(dir.path());
+    let shard = Shard::open_embedded(store.block_container(), store.clone(), 0, true)?;
+    let tail = HEADER + cap;
+    assert_eq!(shard.state()?.committed.tail, tail);
+    shard.io.segments.reclaim(&mut |_| Ok(false))?;
     let data = shard.append(b"data")?.publish(b"next")?;
-    assert_eq!(
-        (data.extent().offset, fs::metadata(next)?.len()),
-        (tail, 2 * HEADER)
-    );
+    assert_eq!(data.extent().offset, tail);
+    assert_only_pool_image(dir.path())?;
     Ok(())
 }
 
 #[test]
 fn batch_publish_uses_single_proof_barrier_and_wraps_ring_cleanly() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let (path, store) = (dir.path().join("batch"), create_pool(dir.path()));
-    let mut shard = Shard::create_segmented(&path, store.clone(), 0)?;
+    let store = create_pool(dir.path());
+    let mut shard = Shard::create_embedded(store.block_container(), store.clone(), 0)?;
     for _ in 0..SLOTS - 2 {
         shard.append(&[])?.publish(b"seed")?;
     }
@@ -757,7 +734,8 @@ fn batch_publish_uses_single_proof_barrier_and_wraps_ring_cleanly() -> Result<()
     );
     drop((published, shard, store));
 
-    let reopened = Shard::open(&path, reopen_pool(dir.path()), 0)?;
+    let store = reopen_pool(dir.path());
+    let reopened = Shard::open_embedded(store.block_container(), store.clone(), 0, true)?;
     assert_eq!(reopened.state()?.committed.sequence, SLOTS + 2);
     let (mut r0, mut r2, mut r3) = ([0u8; 13], [0u8; PAGE_BYTES + 7], [0u8; 5]);
     reopened.read_payload(
@@ -784,8 +762,8 @@ fn batch_publish_uses_single_proof_barrier_and_wraps_ring_cleanly() -> Result<()
 fn torn_tail_batch_truncates_cleanly_while_mid_gap_fails_closed() -> Result<()> {
     for missing_seq in [2u64, 3, 4] {
         let dir = tempfile::tempdir()?;
-        let (path, store) = (dir.path().join("torn-tail"), create_pool(dir.path()));
-        let shard = Shard::create_segmented(&path, store.clone(), 0)?;
+        let store = create_pool(dir.path());
+        let shard = Shard::create_embedded(store.block_container(), store.clone(), 0)?;
         let committed_tail = shard.append(b"committed-1")?.publish(b"c1")?.cut.tail;
         let (mut m2, mut m3, mut m4) = (*b"m2", *b"m3", *b"m4");
         let (f2, f3, f4) = (
@@ -818,12 +796,13 @@ fn torn_tail_batch_truncates_cleanly_while_mid_gap_fails_closed() -> Result<()> 
         drop((shard, store));
 
         let store = reopen_pool(dir.path());
-        let shard = Shard::open(&path, store.clone(), 0)?;
+        let shard = Shard::open_embedded(store.block_container(), store.clone(), 0, true)?;
         let c = shard.state()?.committed;
         assert_eq!((c.sequence, c.tail), (1, committed_tail));
         assert_eq!(shard.append(b"fresh-2")?.publish(b"f2")?.sequence(), 2);
         drop((shard, store));
-        let shard = Shard::open(&path, reopen_pool(dir.path()), 0)?;
+        let store = reopen_pool(dir.path());
+        let shard = Shard::open_embedded(store.block_container(), store.clone(), 0, true)?;
         let seq = shard.state()?.committed.sequence;
         assert_eq!(
             (seq, shard.record(2, 0)?.unwrap().mutation()),
@@ -832,8 +811,8 @@ fn torn_tail_batch_truncates_cleanly_while_mid_gap_fails_closed() -> Result<()> 
     }
 
     let dir = tempfile::tempdir()?;
-    let (path, store) = (dir.path().join("mid-gap"), create_pool(dir.path()));
-    let shard = Shard::create_segmented(&path, store.clone(), 0)?;
+    let store = create_pool(dir.path());
+    let shard = Shard::create_embedded(store.block_container(), store.clone(), 0)?;
     let (mut m1, mut m2) = (*b"m1", *b"m2");
     let (f1, f2) = ([b"p1".as_slice()], [b"p2".as_slice()]);
     shard.publish_batch(
@@ -857,8 +836,9 @@ fn torn_tail_batch_truncates_cleanly_while_mid_gap_fails_closed() -> Result<()> 
     }
     shard.io.log.sync_data()?;
     drop((shard, store));
+    let reopened = reopen_pool(dir.path());
     assert!(matches!(
-        Shard::open(&path, reopen_pool(dir.path()), 0),
+        Shard::open_embedded(reopened.block_container(), reopened.clone(), 0, true),
         Err(Error::Corruption(_))
     ));
     Ok(())
@@ -867,8 +847,8 @@ fn torn_tail_batch_truncates_cleanly_while_mid_gap_fails_closed() -> Result<()> 
 #[test]
 fn zero_copy_batch_commit_borrowed_write_and_owned_replay() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let (path, store) = (dir.path().join("zero-copy-batch"), create_pool(dir.path()));
-    let shard = Shard::create_segmented(&path, store.clone(), 0)?;
+    let store = create_pool(dir.path());
+    let shard = Shard::create_embedded(store.block_container(), store.clone(), 0)?;
     let (mut m_a, mut m_b) = (*b"alpha-mutation-payload", *b"beta-mutation-payload");
     let (ptr_a, ptr_b) = (m_a.as_ptr(), m_b.as_ptr());
     let borrowed_a = RecordData {
@@ -938,7 +918,8 @@ fn zero_copy_batch_commit_borrowed_write_and_owned_replay() -> Result<()> {
     );
     drop((published, shard, store));
 
-    let reopened = Shard::open(&path, reopen_pool(dir.path()), 0)?;
+    let store = reopen_pool(dir.path());
+    let reopened = Shard::open_embedded(store.block_container(), store.clone(), 0, true)?;
     assert_eq!(reopened.state()?.committed.sequence, 2);
     let (r1, r2) = (
         reopened.record(1, 0)?.unwrap(),
@@ -963,9 +944,10 @@ fn zero_copy_batch_commit_borrowed_write_and_owned_replay() -> Result<()> {
 #[test]
 fn shard_state_and_writer_poison_fail_closed_with_fencing() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let shard1 = Arc::new(Shard::create_segmented(
-        &dir.path().join("poison-state"),
-        create_pool(dir.path()),
+    let store1 = create_pool(dir.path());
+    let shard1 = Arc::new(Shard::create_embedded(
+        store1.block_container(),
+        store1.clone(),
         0,
     )?);
     assert!(
@@ -997,9 +979,10 @@ fn shard_state_and_writer_poison_fail_closed_with_fencing() -> Result<()> {
     );
 
     let dir2 = tempfile::tempdir()?;
-    let shard2 = Arc::new(Shard::create_segmented(
-        &dir2.path().join("poison-writer"),
-        create_pool(dir2.path()),
+    let store2 = create_pool(dir2.path());
+    let shard2 = Arc::new(Shard::create_embedded(
+        store2.block_container(),
+        store2.clone(),
         0,
     )?);
     assert!(

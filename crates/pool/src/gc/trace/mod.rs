@@ -9,4 +9,4 @@ pub use extent_roots::{
     trace_snapshot_extent_roots,
 };
 pub(super) use roots::{TracePolicy, live_set};
-pub(super) use survey::{SurveyMode, max_pinned_generation, survey_snapshot};
+pub(super) use survey::{max_pinned_generation, survey_snapshot};

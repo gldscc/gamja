@@ -27,7 +27,7 @@ impl AutoRagIndexer<'_> {
         validate_object_request(&req)?;
 
         let table_name = TableName::parse(&req.policy.target_table)?;
-        let schema = self.engine.get_table_schema_by_name(&table_name)?;
+        let schema = self.target.get_table_schema_by_name(&table_name)?;
         let attrs = resolve_table_attrs(&schema, req.policy)?;
 
         let source_chunks: Vec<SourceChunk<'_>> = match req.exact_source_chunks {
@@ -41,7 +41,7 @@ impl AutoRagIndexer<'_> {
         let diff_res = diff::diff_source_chunks(old_hashes, &source_chunks);
 
         let pk = object_partition_key(req.bucket, req.object_key);
-        let existing_items = query_object_items(self.engine, &schema, &pk)?;
+        let existing_items = query_object_items(self.target, &schema, &pk)?;
 
         if diff_res.exact_match
             && all_items_satisfy_mode(&existing_items, attrs.vec_attr_dim.as_ref())
@@ -77,7 +77,7 @@ impl AutoRagIndexer<'_> {
 
         let (ops, chunk_item_keys, indexed_chunks) =
             build_chunk_write_ops(&req, &attrs, &pk, planned, by_sk);
-        apply_batch_ops(self.engine, schema.id, ops)?;
+        apply_batch_ops(self.target, schema.id, ops)?;
 
         Ok(IndexedObjectOutcome {
             record: build_chunk_record(&req, diff_res.new_hashes, chunk_item_keys),

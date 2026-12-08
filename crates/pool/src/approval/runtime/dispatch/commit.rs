@@ -211,8 +211,9 @@ impl Runtime {
         let _repl_mem = self.bound.pool.store.reserve_memory(payload_bytes)?;
         let wire_payloads = build_wire_payloads(records, fast_wire);
         let shard_id = self.shard_id();
+        let dedicated_shard_quorum = coord.repl_state().store().id() == self.bound.pool.store.id();
         let _order_guard = coord.lock_batch_order();
-        if shard_id > 0 {
+        if shard_id > 0 && !dedicated_shard_quorum {
             let (origin_incarnation, first_origin_seq) = publication.origin_identity()?;
             let routed_items: Vec<replication::RoutedShardItem<'_>> = records
                 .iter()

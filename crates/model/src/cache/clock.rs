@@ -532,6 +532,37 @@ impl<K: Eq + Hash, V> ShardedCache<K, V> {
         }
     }
 
+    /// Exclusively accesses `key`'s shard slot under its write lock so callers can perform
+    /// atomic read-modify-write transitions (e.g., bounded sequence-batch allocation).
+    pub fn try_update_entry<E, R, F>(&self, key: K, f: F) -> std::result::Result<R, E>
+    where
+        K: Clone,
+        V: Clone,
+        F: FnOnce(&mut Option<V>) -> std::result::Result<R, E>,
+    {
+        let mut shard = self.write_shard(&key);
+        let mut current = shard
+            .get(&key)
+            .filter(|entry| !self.is_expired(entry.expires_at_ms))
+            .map(|entry| entry.value.clone());
+        let out = f(&mut current)?;
+        match current {
+            Some(next) => {
+                shard.insert(
+                    key,
+                    CacheEntry {
+                        value: next,
+                        expires_at_ms: self.next_expiry_ms(),
+                    },
+                );
+            }
+            None => {
+                shard.remove(&key);
+            }
+        }
+        Ok(out)
+    }
+
     /// Removes `key` from its shard, returning its non-expired value if present.
     pub fn remove<Q>(&self, key: &Q) -> Option<V>
     where

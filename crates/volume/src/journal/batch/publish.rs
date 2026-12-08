@@ -1,8 +1,6 @@
 use super::super::{
-    BatchPayload, PublishedRecord, RecordData, SLOTS, Shard, ZERO_PAGE, approval,
-    format::Cursor,
-    fs_ops::{offsets, proof_slot},
-    proof,
+    BatchPayload, PublishedRecord, RecordData, SLOTS, Shard, ZERO_PAGE, approval, format::Cursor,
+    offsets, proof, proof_slot,
 };
 use crate::{
     Error, PAGE_BYTES, Result,

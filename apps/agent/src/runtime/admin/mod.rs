@@ -29,7 +29,7 @@ use std::{
     time::Instant,
 };
 
-/// Live implementation of [`AgentAdmin`] backed by local `pool::approval::Owner` & `volume::Store`.
+/// Live implementation of [`AgentAdmin`] backed by [`pool::MicroStoreRouter`].
 pub struct AgentAdminService {
     pub(in crate::runtime) node_id: String,
     pub(in crate::runtime) rack: String,
@@ -40,8 +40,6 @@ pub struct AgentAdminService {
     pub(in crate::runtime) tier_role: Option<String>,
     pub(in crate::runtime) labels: BTreeMap<String, String>,
     pub(in crate::runtime) primary_affinity: Option<u8>,
-    pub(in crate::runtime) pool: Arc<pool::approval::Owner>,
-    pub(in crate::runtime) store: Arc<volume::Store>,
     pub(in crate::runtime) microstore_router: Arc<pool::MicroStoreRouter>,
     pub(in crate::runtime) housekeeping: Arc<NodeHousekeeping>,
     pub(in crate::runtime) replication: Option<Arc<ReplicationCluster>>,
@@ -89,7 +87,7 @@ impl AgentAdminService {
     }
 
     pub(in crate::runtime) fn sync_desired_state(&self, desired: NodeState) {
-        if self.store.is_fenced() && desired != NodeState::Fenced {
+        if self.microstore_router.all_shards_fenced() && desired != NodeState::Fenced {
             return;
         }
         if **self.node_state.load() == desired {

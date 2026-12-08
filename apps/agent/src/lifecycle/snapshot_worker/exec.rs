@@ -43,12 +43,14 @@ impl AgentSnapshotRuntime {
         principal: &str,
         limits: SnapshotCaptureLimits,
     ) -> Result<Option<WormLockRecord>> {
-        // Wait for or drive pending shared approval journal checkpoints to native blob stages so
+        // Wait for or drive pending shared approval journal checkpoints on the target shard so
         // snapshots pin zero-copy receipts; attach SlabPort for inline fallback if contended.
-        let _ = self
-            .pool_runtime
-            .settle_pending(|| Ok(!self.pool_runtime.pending_status()?.is_empty()));
-        let worm = self.worm_store_for_dataset(ctx.target.dataset_id)?;
+        let target_shard = self
+            .router
+            .shard_for_dataset_healthy(ctx.target.dataset_id)?;
+        let shard_rt = target_shard.runtime();
+        let _ = shard_rt.settle_pending(|| Ok(!shard_rt.pending_status()?.is_empty()));
+        let worm = target_shard.worm_lock_store();
         let base_generation = worm.capture_baseline_snapshot()?;
         let objects =
             self.collect_dataset_objects_with_limits(&worm, ctx.target.dataset_id, limits)?;

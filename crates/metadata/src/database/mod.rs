@@ -1,16 +1,18 @@
 use crate::format::*;
 use kv::Database;
-use model::Error;
-use model::Result;
+use model::{DatasetId, Error, Result, cache::ShardedCache};
 use std::{
-    collections::HashMap,
+    ops::Bound,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
 };
 
-#[derive(Clone, Copy)]
+const OP_BATCH_SHARDS: usize = 16;
+const OP_BATCH_CAPACITY: usize = 1024;
+
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct OpBatch {
     pub next: u128,
     pub end: u128,
@@ -20,9 +22,41 @@ pub struct MetadataStore {
     pub(crate) database: Database,
     pub(crate) allocator: Option<Arc<dyn contracts::OperationAllocator>>,
     pub(crate) outbox_len: Arc<AtomicU64>,
-    #[allow(clippy::disallowed_types)]
-    // Deliberate fail-closed panic fence matching `kv::Database` lock invariants.
-    pub(crate) op_batches: Arc<std::sync::Mutex<HashMap<u64, OpBatch>>>,
+    pub(crate) op_batches: Arc<ShardedCache<u64, OpBatch>>,
+}
+
+fn collect_prefix_keys(
+    table: &kv::Table<'_, '_, &[u8], &[u8]>,
+    prefix: &[u8; 8],
+    limit: usize,
+) -> Result<Vec<Vec<u8>>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut keys = Vec::new();
+    for row in table.range::<&[u8]>((Bound::Included(prefix.as_slice()), Bound::Unbounded))? {
+        let (k, _) = row?;
+        if !k.value().starts_with(prefix) {
+            break;
+        }
+        keys.push(k.value().to_vec());
+        if keys.len() >= limit {
+            break;
+        }
+    }
+    Ok(keys)
+}
+
+fn count_prefix_keys(table: &kv::ReadOnlyTable<&[u8], &[u8]>, prefix: &[u8; 8]) -> Result<usize> {
+    let mut count = 0usize;
+    for row in table.range::<&[u8]>((Bound::Included(prefix.as_slice()), Bound::Unbounded))? {
+        let (k, _) = row?;
+        if !k.value().starts_with(prefix) {
+            break;
+        }
+        count += 1;
+    }
+    Ok(count)
 }
 
 impl MetadataStore {
@@ -44,8 +78,10 @@ impl MetadataStore {
             database,
             allocator: None,
             outbox_len: Arc::new(AtomicU64::new(0)),
-            #[allow(clippy::disallowed_types)] // Fail-closed per-dataset batched OP_COUNTERS state.
-            op_batches: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            op_batches: Arc::new(ShardedCache::with_shards(
+                OP_BATCH_CAPACITY,
+                OP_BATCH_SHARDS,
+            )),
         })
     }
 
@@ -54,8 +90,10 @@ impl MetadataStore {
             database,
             allocator: None,
             outbox_len: Arc::new(AtomicU64::new(0)),
-            #[allow(clippy::disallowed_types)] // Fail-closed per-dataset batched OP_COUNTERS state.
-            op_batches: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            op_batches: Arc::new(ShardedCache::with_shards(
+                OP_BATCH_CAPACITY,
+                OP_BATCH_SHARDS,
+            )),
         };
         if store.schema_version()? != SCHEMA_VERSION {
             return Err(Error::corruption("unsupported metadata schema"));
@@ -88,5 +126,144 @@ impl MetadataStore {
     ) -> Self {
         self.allocator = Some(allocator);
         self
+    }
+
+    /// Evict cached per-dataset operation batch state during dataset retirement.
+    pub fn evict_dataset(&self, dataset: DatasetId) {
+        self.op_batches.remove(&dataset.0);
+    }
+
+    /// Delete up to `batch_limit` metadata keys belonging to `dataset` across `OUTBOX`,
+    /// `PUBLICATIONS`, `OPERATIONS`, `OBJECTS`, and `OP_COUNTERS`.
+    ///
+    /// Returns the number of keys deleted in this step (`0` proves complete reclamation).
+    pub fn purge_dataset_batch(&self, dataset: DatasetId, batch_limit: usize) -> Result<usize> {
+        if batch_limit == 0 {
+            return Err(Error::InvalidArgument(
+                "purge batch limit must be >= 1".into(),
+            ));
+        }
+        self.evict_dataset(dataset);
+        let prefix = dataset.0.to_be_bytes();
+        let tx = self.database.begin_write_for(dataset.0)?;
+        let mut remaining = batch_limit;
+        let mut deleted = 0usize;
+        let mut outbox_deleted = 0u64;
+
+        {
+            let mut outbox = tx.open_table(crate::outbox::OUTBOX)?;
+            let keys = collect_prefix_keys(&outbox, &prefix, remaining)?;
+            for k in &keys {
+                if outbox.remove(k.as_slice())?.is_some() {
+                    outbox_deleted += 1;
+                    deleted += 1;
+                }
+            }
+            remaining = remaining.saturating_sub(keys.len());
+        }
+        if remaining > 0 {
+            let mut pubs = tx.open_table(crate::namespace::publication::PUBLICATIONS)?;
+            let keys = collect_prefix_keys(&pubs, &prefix, remaining)?;
+            for k in &keys {
+                if pubs.remove(k.as_slice())?.is_some() {
+                    deleted += 1;
+                }
+            }
+            remaining = remaining.saturating_sub(keys.len());
+        }
+        if remaining > 0 {
+            let mut ops = tx.open_table(OPERATIONS)?;
+            let keys = collect_prefix_keys(&ops, &prefix, remaining)?;
+            for k in &keys {
+                if ops.remove(k.as_slice())?.is_some() {
+                    deleted += 1;
+                }
+            }
+            remaining = remaining.saturating_sub(keys.len());
+        }
+        if remaining > 0 {
+            let mut objs = tx.open_table(OBJECTS)?;
+            let keys = collect_prefix_keys(&objs, &prefix, remaining)?;
+            for k in &keys {
+                if objs.remove(k.as_slice())?.is_some() {
+                    deleted += 1;
+                }
+            }
+            remaining = remaining.saturating_sub(keys.len());
+        }
+        if remaining > 0 {
+            let mut counters = tx.open_table(OP_COUNTERS)?;
+            if counters.remove(dataset.0)?.is_some() {
+                deleted += 1;
+            }
+        }
+        tx.commit()?;
+        if outbox_deleted > 0 {
+            let _ = self
+                .outbox_len
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                    Some(v.saturating_sub(outbox_deleted))
+                });
+        }
+        Ok(deleted)
+    }
+
+    /// Count all metadata keys currently stored for `dataset` across all 5 metadata tables.
+    pub fn dataset_key_count(&self, dataset: DatasetId) -> Result<usize> {
+        let prefix = dataset.0.to_be_bytes();
+        let tx = self.database.begin_read()?;
+        let mut total = 0usize;
+        total += count_prefix_keys(&tx.open_table(crate::outbox::OUTBOX)?, &prefix)?;
+        total += count_prefix_keys(
+            &tx.open_table(crate::namespace::publication::PUBLICATIONS)?,
+            &prefix,
+        )?;
+        total += count_prefix_keys(&tx.open_table(OPERATIONS)?, &prefix)?;
+        total += count_prefix_keys(&tx.open_table(OBJECTS)?, &prefix)?;
+        if tx.open_table(OP_COUNTERS)?.get(dataset.0)?.is_some() {
+            total += 1;
+        }
+        Ok(total)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use contracts::NamespacePort;
+
+    #[test]
+    fn op_batches_bounded_evict_and_purge_dataset_reaches_exact_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_path = dir.path().join("meta.img");
+        let vol = Arc::new(
+            volume::Store::new(
+                volume::device::Group::create_image(&store_path, 16 << 20).unwrap(),
+                volume::Limits::default(),
+            )
+            .unwrap(),
+        );
+        let db = Database::raw(vol, b"metadata").unwrap();
+        let mut meta = MetadataStore::initialize(db).unwrap();
+        meta.op_batches = Arc::new(ShardedCache::with_shards(32, OP_BATCH_SHARDS));
+
+        // Allocate across 64 datasets -> bounded cache never exceeds 32 entries.
+        let mut first_ops = Vec::new();
+        for ds in 1u64..=64 {
+            let op = meta.allocate_operation(DatasetId(ds)).unwrap();
+            first_ops.push((ds, op));
+        }
+        assert!(meta.op_batches.len() <= 32);
+
+        // Even after eviction, allocating again for dataset 1 stays strictly monotonic.
+        meta.evict_dataset(DatasetId(1));
+        let next_op = meta.allocate_operation(DatasetId(1)).unwrap();
+        assert!(next_op.0 > first_ops[0].1.0);
+
+        // Purge dataset 1 completely and verify 0 remaining keys while dataset 2 is untouched.
+        assert!(meta.dataset_key_count(DatasetId(1)).unwrap() >= 1);
+        while meta.purge_dataset_batch(DatasetId(1), 8).unwrap() > 0 {}
+        assert_eq!(meta.dataset_key_count(DatasetId(1)).unwrap(), 0);
+        assert!(meta.dataset_key_count(DatasetId(2)).unwrap() >= 1);
     }
 }

@@ -900,10 +900,11 @@ fn block_approval_checkpoint_shares_pin_cache_and_records_preimages_when_pinned(
     shard.create_volume(access.volume, access.owner_epoch, (SECTOR_BYTES * 8) as u64)?;
     shard.attach(access.volume, access.owner_epoch, access.attachment)?;
 
+    let container = store.block_container();
     let journal = ApprovalJournal::recover(
         [
-            Shard::create_segmented(&dir.path().join("j0"), Arc::clone(&store), 0)?,
-            Shard::create_segmented(&dir.path().join("j1"), Arc::clone(&store), 1)?,
+            Shard::create_embedded(container, Arc::clone(&store), 0)?,
+            Shard::create_embedded(container, Arc::clone(&store), 1)?,
         ],
         |_, _, _| unreachable!("fresh journal"),
     )?;

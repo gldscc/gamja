@@ -80,6 +80,8 @@ pub fn auth_sessions_spec() -> EnsurePlatformTableSpec {
     )
 }
 
+/// Canonical S3 bucket metadata table (`_gamja.s3.buckets`), storing typed bucket records
+/// (including optional bucket website configuration fields; never multipart operational state).
 pub fn s3_buckets_spec() -> EnsurePlatformTableSpec {
     spec(
         PlatformService::S3,
@@ -88,6 +90,20 @@ pub fn s3_buckets_spec() -> EnsurePlatformTableSpec {
         Some(("record_key", AttributeType::String)),
         Vec::new(),
         None,
+    )
+}
+
+/// Dedicated S3 multipart operational table (`_gamja.s3.multipart`) storing 64-way striped
+/// quota counters, part staging intents, GC tasks, web-upload completion jobs, and TTL markers
+/// with composite `(pk, sk)` keys and native `ttl_secs`.
+pub fn s3_multipart_spec() -> EnsurePlatformTableSpec {
+    spec(
+        PlatformService::S3,
+        "_gamja.s3.multipart",
+        ("pk", AttributeType::String),
+        Some(("sk", AttributeType::String)),
+        Vec::new(),
+        Some("ttl_secs"),
     )
 }
 
@@ -160,10 +176,34 @@ pub fn registry_uploads_spec() -> EnsurePlatformTableSpec {
     spec(
         PlatformService::Registry,
         "_gamja.registry.uploads",
-        ("upload_key", AttributeType::String),
-        None,
+        ("record_kind", AttributeType::String),
+        Some(("item_key", AttributeType::String)),
         Vec::new(),
         Some("ttl_secs"),
+    )
+}
+
+/// Dedicated OCI registry repository catalog table (`_gamja.registry.repos`).
+pub fn registry_repos_spec() -> EnsurePlatformTableSpec {
+    spec(
+        PlatformService::Registry,
+        "_gamja.registry.repos",
+        ("catalog", AttributeType::String),
+        Some(("repo", AttributeType::String)),
+        Vec::new(),
+        None,
+    )
+}
+
+/// Dedicated OCI registry manifest GC queue table (`_gamja.registry.gc`).
+pub fn registry_gc_spec() -> EnsurePlatformTableSpec {
+    spec(
+        PlatformService::Registry,
+        "_gamja.registry.gc",
+        ("gc_kind", AttributeType::String),
+        Some(("task_key", AttributeType::String)),
+        Vec::new(),
+        None,
     )
 }
 
@@ -172,11 +212,11 @@ pub fn webdav_locks_spec() -> EnsurePlatformTableSpec {
         PlatformService::Webdav,
         "_gamja.webdav.locks",
         ("scope_key", AttributeType::String),
-        Some(("token", AttributeType::String)),
+        Some(("path_token", AttributeType::String)),
         vec![GlobalSecondaryIndex {
             name: "by_token".to_owned(),
             key_schema: KeySchema {
-                partition_key: key_attr("token", AttributeType::String),
+                partition_key: key_attr("token_id", AttributeType::String),
                 sort_key: None,
             },
             projection: Projection::All,
@@ -469,7 +509,11 @@ pub fn vault_secrets_spec() -> EnsurePlatformTableSpec {
         "_gamja.vault.secrets",
         ("pk", AttributeType::String),
         Some(("sk", AttributeType::String)),
-        Vec::new(),
+        vec![idp_gsi(
+            "gsi_tenant_group",
+            "gsi_tenant_group_pk",
+            "gsi_tenant_group_sk",
+        )],
         Some("expires_at_sec"),
     )
 }

@@ -60,13 +60,17 @@ fn approve_s3(
 fn exact_key_orders_conditions_without_holding_another_key_and_recovers() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let image = create_image(dir.path(), "pool", 128 << 20, Limits::default())?;
-    let (a, b) = (dir.path().join("a"), dir.path().join("b"));
-    let pool = Pool::open(std::slice::from_ref(&image), Limits::default())?;
+    let store = Pool::open_store(
+        volume::device::Group::open(std::slice::from_ref(&image))?,
+        Limits::default(),
+    )?;
+    let pool = Pool::from_open_store(store, None)?;
     let view = View::new(pool.store.clone())?;
+    let container = pool.store.block_container();
     let journal = ApprovalJournal::recover(
         [
-            Shard::create_segmented(&a, pool.store.clone(), 2)?,
-            Shard::create_segmented(&b, pool.store.clone(), 3)?,
+            Shard::open_embedded(container, pool.store.clone(), 0, true)?,
+            Shard::open_embedded(container, pool.store.clone(), 1, true)?,
         ],
         |_, _, _| unreachable!("new journal"),
     )?;
@@ -173,12 +177,14 @@ fn exact_key_orders_conditions_without_holding_another_key_and_recovers() -> Res
     );
     drop((executor, view, pool));
 
-    let pool = Pool::open(&[image], Limits::default())?;
+    let store = Pool::open_store(volume::device::Group::open(&[image])?, Limits::default())?;
+    let pool = Pool::from_open_store(store, None)?;
     let view = View::new(pool.store.clone())?;
+    let container = pool.store.block_container();
     let journal = ApprovalJournal::recover(
         [
-            Shard::open(&a, pool.store.clone(), 2)?,
-            Shard::open(&b, pool.store.clone(), 3)?,
+            Shard::open_embedded(container, pool.store.clone(), 0, true)?,
+            Shard::open_embedded(container, pool.store.clone(), 1, true)?,
         ],
         |p, r, d| view.project(p, r, d),
     )?;

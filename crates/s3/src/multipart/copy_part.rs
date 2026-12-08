@@ -467,10 +467,10 @@ mod tests {
     async fn stage_range_for_part_hashes_inline_across_empty_buffered_and_streaming_backings() {
         let persistent = crate::test_support::in_memory_persistent_state();
         let storage = persistent.parts.clone();
-        let mut cfg = Config::new(persistent);
-        cfg.security
-            .buckets
-            .insert("bucket".into(), model::DatasetId(1));
+        let mut cfg = Config::new(
+            persistent,
+            crate::test_support::StaticBucketDirectory::new([("bucket", model::DatasetId(1))]),
+        );
         cfg.security.credential_provider = Some(crate::test_support::AllowAllTestProvider::arc(
             "key", "secret",
         ));
@@ -563,11 +563,10 @@ mod tests {
             .unwrap();
         let stream_persistent = crate::test_support::in_memory_persistent_state();
         let stream_parts = stream_persistent.parts.clone();
-        let mut stream_cfg = Config::new(stream_persistent);
-        stream_cfg
-            .security
-            .buckets
-            .insert("bucket".into(), model::DatasetId(1));
+        let mut stream_cfg = Config::new(
+            stream_persistent,
+            crate::test_support::StaticBucketDirectory::new([("bucket", model::DatasetId(1))]),
+        );
         stream_cfg.security.credential_provider = Some(
             crate::test_support::AllowAllTestProvider::arc("key", "secret"),
         );
@@ -613,10 +612,10 @@ mod tests {
     async fn upload_part_copy_rejects_control_separator_in_copy_source() {
         let persistent = crate::test_support::in_memory_persistent_state();
         let storage = persistent.parts.clone();
-        let mut cfg = Config::new(persistent);
-        cfg.security
-            .buckets
-            .insert("bucket".into(), model::DatasetId(1));
+        let mut cfg = Config::new(
+            persistent,
+            crate::test_support::StaticBucketDirectory::new([("bucket", model::DatasetId(1))]),
+        );
         cfg.security.credential_provider = Some(crate::test_support::AllowAllTestProvider::arc(
             "key", "secret",
         ));
@@ -749,10 +748,10 @@ mod tests {
             inner: pool.offline_user_objects(),
             get_range_calls: AtomicUsize::new(0),
         });
-        let mut cfg = Config::new(persistent);
-        cfg.security
-            .buckets
-            .insert("bucket".into(), model::DatasetId(1));
+        let mut cfg = Config::new(
+            persistent,
+            crate::test_support::StaticBucketDirectory::new([("bucket", model::DatasetId(1))]),
+        );
         cfg.security.credential_provider = Some(crate::test_support::AllowAllTestProvider::arc(
             "key", "secret",
         ));

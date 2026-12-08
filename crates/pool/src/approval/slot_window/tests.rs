@@ -79,10 +79,11 @@ impl SlotWindowFixture {
             Group::create_image(dir.path().join("other"), 64 << 20)?,
             Limits::default(),
         )?);
+        let container = store.block_container();
         let journal = ApprovalJournal::recover(
             [
-                Shard::create_segmented(&dir.path().join("a"), store.clone(), 0)?,
-                Shard::create_segmented(&dir.path().join("b"), store.clone(), 1)?,
+                Shard::create_embedded(container, store.clone(), 0)?,
+                Shard::create_embedded(container, store.clone(), 1)?,
             ],
             |_, _, _| unreachable!("fresh journal"),
         )?;

@@ -24,6 +24,7 @@ mod election;
 #[cfg(feature = "tier2-slab")]
 mod healer;
 mod log;
+mod multi_shard;
 #[cfg(feature = "tier2-slab")]
 mod orphan_gc;
 mod placement_policy;
@@ -54,6 +55,7 @@ pub use election::{
 #[cfg(feature = "tier2-slab")]
 pub use healer::{Clock, REBALANCE_BYTES_PER_MBPS, RebalanceThrottle, SelfHealer, SystemClock};
 pub use log::{ApprovalApplyPort, ReplicatedLog, RoutedShardItem};
+pub use multi_shard::{MultiShardQuorumReplica, derive_shard_group_id};
 #[cfg(feature = "tier2-slab")]
 pub use orphan_gc::{
     DEFAULT_ORPHAN_DELETE_GRACE_MS, DEFAULT_ORPHAN_GRACE_WINDOW_MS, OrphanShardGc,

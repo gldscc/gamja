@@ -36,7 +36,6 @@ fn queue_shares_backing_and_reopens_acknowledged_volume_and_journal_data() {
 
     let fixture = tempfile::tempdir().unwrap();
     let image = fixture.path().join("volume");
-    let journal_path = fixture.path().join("journal");
     let limits = Limits {
         max_read_views: 2,
         max_transfer_bytes: PAGE_BYTES,
@@ -49,7 +48,7 @@ fn queue_shares_backing_and_reopens_acknowledged_volume_and_journal_data() {
         )
         .unwrap(),
     );
-    let journal = Shard::create_segmented(&journal_path, store.clone(), 0).unwrap();
+    let journal = Shard::create_embedded(store.block_container(), store.clone(), 0).unwrap();
     assert!(store.device_io_stats().unwrap().is_empty());
     store.enable_device_queue().unwrap();
 
@@ -85,7 +84,7 @@ fn queue_shares_backing_and_reopens_acknowledged_volume_and_journal_data() {
 
     let store = Arc::new(Store::new(Group::open(&[image]).unwrap(), limits).unwrap());
     store.enable_device_queue().unwrap();
-    let journal = Shard::open(&journal_path, store.clone(), 0).unwrap();
+    let journal = Shard::open_embedded(store.block_container(), store.clone(), 0, true).unwrap();
     assert_eq!(
         store.get(b"block-root").unwrap().unwrap().as_ref(),
         b"acknowledged"

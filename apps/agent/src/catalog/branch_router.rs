@@ -1,0 +1,230 @@
+#![forbid(unsafe_code)]
+//! Shard-aware COW branch router ([`MicroStoreBranchRouter`]) routing every scoped branch
+//! (`Bucket`, `Table`, `Volume`, `Namespace`) directly to its owning [`MicroStoreShard`]'s
+//! replicated [`pool::branch::BranchStore`].
+
+use super::Catalog;
+use crate::runtime::microstore_routing::MicroStoreTableRouter;
+use contracts::{
+    block::VolumeId,
+    branch::{
+        AsOfPoint, BranchDiffEntry, BranchId, BranchRef, BranchScope, CreateBranchReq,
+        DeleteBranchReq, DiffBranchReq, MergeBranchReq, MergeReport,
+    },
+    containers::{Directory, Kind as ContainerKind},
+    table::TableName,
+};
+use model::{DatasetId, Error, Result, cache::ShardedCache};
+use pool::{MicroStoreRouter, MicroStoreShard};
+use std::{collections::BTreeMap, sync::Arc};
+
+const BRANCH_SHARD_CACHE_CAP: usize = 4096;
+
+/// Single source of truth for routing COW branch catalog and overlay operations across
+/// all mounted [`MicroStoreShard`]s so `base_generation` and `\x82br/` keys always match
+/// the shard owning the underlying dataset, table, or block volume.
+pub struct MicroStoreBranchRouter {
+    router: Arc<MicroStoreRouter>,
+    catalog: Arc<Catalog>,
+    table_router: Arc<MicroStoreTableRouter>,
+    branch_shards: ShardedCache<String, u32>,
+}
+
+impl MicroStoreBranchRouter {
+    pub fn new(
+        router: Arc<MicroStoreRouter>,
+        catalog: Arc<Catalog>,
+        table_router: Arc<MicroStoreTableRouter>,
+    ) -> Self {
+        Self {
+            router,
+            catalog,
+            table_router,
+            branch_shards: ShardedCache::new(BRANCH_SHARD_CACHE_CAP),
+        }
+    }
+
+    pub fn router(&self) -> &Arc<MicroStoreRouter> {
+        &self.router
+    }
+
+    /// Deterministically resolve the owning healthy [`MicroStoreShard`] for `scope`, matching
+    /// `BranchObjectRouter`, `MicroStoreTableRouter`, and `MicroStoreBlockRouter` shard placement.
+    pub fn shard_for_scope(&self, scope: &BranchScope) -> Result<Arc<MicroStoreShard>> {
+        scope.validate()?;
+        match scope {
+            BranchScope::Bucket(name) => {
+                if let Some(ds) = self
+                    .catalog
+                    .bucket(name)
+                    .ok()
+                    .or_else(|| parse_dataset_name(name))
+                {
+                    return self.router.shard_for_dataset_healthy(ds);
+                }
+                self.router
+                    .shard_for_key_healthy(format!("bucket:{name}").as_bytes())
+            }
+            BranchScope::Table(name) => {
+                if let Ok(table_name) = TableName::parse(name)
+                    && let Ok(schema) = self.table_router.get_table_schema_by_name(&table_name)
+                {
+                    return self
+                        .router
+                        .shard_for_key_healthy(&schema.id.0.to_be_bytes());
+                }
+                if let Ok(raw_id) = name.parse::<u64>() {
+                    return self.router.shard_for_key_healthy(&raw_id.to_be_bytes());
+                }
+                self.router
+                    .shard_for_key_healthy(format!("table:{name}").as_bytes())
+            }
+            BranchScope::Volume(name) => {
+                if let Ok(vol_id) = VolumeId::from_hex(name) {
+                    return self.router.shard_for_key_healthy(&vol_id.0);
+                }
+                self.router
+                    .shard_for_key_healthy(format!("volume:{name}").as_bytes())
+            }
+            BranchScope::Namespace(name) => {
+                let share_ds =
+                    self.catalog
+                        .containers(ContainerKind::Share)
+                        .ok()
+                        .and_then(|entries| {
+                            entries
+                                .into_iter()
+                                .find(|c| c.name == *name)
+                                .map(|c| DatasetId(c.dataset))
+                        });
+                if let Some(ds) = share_ds.or_else(|| parse_dataset_name(name)) {
+                    return self.router.shard_for_dataset_healthy(ds);
+                }
+                self.router
+                    .shard_for_key_healthy(format!("namespace:{name}").as_bytes())
+            }
+        }
+    }
+
+    /// Resolve the healthy [`MicroStoreShard`] that owns an existing `branch_id`.
+    pub fn shard_for_branch(&self, branch_id: &BranchId) -> Result<Arc<MicroStoreShard>> {
+        if let Some(cached_id) = self.branch_shards.get(branch_id.as_str())
+            && let Some(shard) = self.router.shard_by_id(cached_id)
+            && !shard.is_fenced()
+        {
+            match shard.branch_store().get_branch(branch_id) {
+                Ok(_) => return Ok(shard),
+                Err(Error::NotFound) => {
+                    self.branch_shards.remove(branch_id.as_str());
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        for shard in self.router.healthy_shards() {
+            match shard.branch_store().get_branch(branch_id) {
+                Ok(_) => {
+                    self.branch_shards
+                        .insert(branch_id.as_str().to_owned(), shard.shard_id);
+                    return Ok(shard);
+                }
+                Err(Error::NotFound) => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(Error::NotFound)
+    }
+
+    pub fn list_branches(&self, scope: Option<&BranchScope>) -> Result<Vec<BranchRef>> {
+        let mut by_id = BTreeMap::new();
+        for shard in self.router.healthy_shards() {
+            for branch in shard.branch_store().list_branches(scope)? {
+                self.branch_shards
+                    .insert(branch.branch_id.as_str().to_owned(), shard.shard_id);
+                by_id.insert(branch.branch_id.as_str().to_owned(), branch);
+            }
+        }
+        Ok(by_id.into_values().collect())
+    }
+
+    pub fn get_branch(&self, branch_id: &BranchId) -> Result<Option<BranchRef>> {
+        if let Some(cached_id) = self.branch_shards.get(branch_id.as_str())
+            && let Some(shard) = self.router.shard_by_id(cached_id)
+            && !shard.is_fenced()
+        {
+            match shard.branch_store().get_branch(branch_id) {
+                Ok(branch) => return Ok(Some(branch)),
+                Err(Error::NotFound) => {
+                    self.branch_shards.remove(branch_id.as_str());
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        for shard in self.router.healthy_shards() {
+            match shard.branch_store().get_branch(branch_id) {
+                Ok(branch) => {
+                    self.branch_shards
+                        .insert(branch.branch_id.as_str().to_owned(), shard.shard_id);
+                    return Ok(Some(branch));
+                }
+                Err(Error::NotFound) => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn resolve_as_of(&self, as_of: AsOfPoint) -> Result<u64> {
+        self.router
+            .primary_shard()
+            .branch_store()
+            .resolve_as_of(as_of)
+    }
+
+    pub fn create_branch(&self, req: &CreateBranchReq) -> Result<BranchRef> {
+        req.validate()?;
+        if self.get_branch(&req.branch_id)?.is_some() {
+            return Err(Error::Conflict(
+                format!("branch '{}' already exists", req.branch_id).into(),
+            ));
+        }
+        let target_shard = match req.parent_branch.as_ref() {
+            Some(parent) if !parent.is_main() => self.shard_for_branch(parent)?,
+            _ => self.shard_for_scope(&req.scope)?,
+        };
+        let created = target_shard.branch_store().create_branch(req)?;
+        self.branch_shards
+            .insert(created.branch_id.as_str().to_owned(), target_shard.shard_id);
+        Ok(created)
+    }
+
+    pub fn diff_branches(&self, req: &DiffBranchReq) -> Result<Vec<BranchDiffEntry>> {
+        req.validate()?;
+        let shard = if !req.source_branch.is_main() {
+            self.shard_for_branch(&req.source_branch)?
+        } else if !req.target_branch.is_main() {
+            self.shard_for_branch(&req.target_branch)?
+        } else {
+            self.router.primary_shard()
+        };
+        shard.branch_store().diff_branches(req)
+    }
+
+    pub fn merge_branch(&self, req: &MergeBranchReq) -> Result<MergeReport> {
+        req.validate()?;
+        let shard = self.shard_for_branch(&req.source_branch)?;
+        shard.branch_store().merge_branch(req)
+    }
+
+    pub fn delete_branch(&self, req: &DeleteBranchReq) -> Result<()> {
+        req.validate()?;
+        let shard = self.shard_for_branch(&req.branch_id)?;
+        shard.branch_store().delete_branch(req)?;
+        self.branch_shards.remove(req.branch_id.as_str());
+        Ok(())
+    }
+}
+
+fn parse_dataset_name(name: &str) -> Option<DatasetId> {
+    let rest = name.strip_prefix("dataset-")?;
+    rest.parse::<u64>().ok().map(DatasetId)
+}

@@ -7,11 +7,12 @@ use crate::{
     server::{ResponseBody, ServerState, dispatch::RpcRequest, reply_error, work},
 };
 use contracts::table::{
-    AbortTransactReq, AckCdcReq, BatchGetReq, BatchWriteReq, CommitTransactReq, CompactVectorsReq,
-    DeleteItemReq, GetItemReq, HybridQueryReq, MAX_WIRE_FRAME_BYTES, MultiVectorQueryReq,
-    PollCdcReq, PrepareTransactReq, PutItemReq, QueryReq, ScanReq, TableId, TableName,
-    TableRpcRequest, TableRpcResponse, TableSchema, TransactWriteAction, TransactWriteReq,
-    UpdateItemReq, VectorQueryReq, decode_rpc_request, encode_rpc_response, is_platform_table_name,
+    AbortTransactReq, AckCdcReq, ApplyGsiBatchReq, BatchGetReq, BatchWriteReq, CommitTransactReq,
+    CompactVectorsReq, DeleteItemReq, GetItemReq, HybridQueryReq, MAX_WIRE_FRAME_BYTES,
+    MultiVectorQueryReq, PollCdcReq, PrepareTransactReq, PutItemReq, QueryReq, ScanReq, TableId,
+    TableName, TableRpcRequest, TableRpcResponse, TableSchema, TransactWriteAction,
+    TransactWriteReq, UpdateItemReq, VectorQueryReq, decode_rpc_request, encode_rpc_response,
+    is_platform_table_name,
 };
 use hyper::Response;
 use model::{Error, Result, io::Class};
@@ -85,6 +86,7 @@ enum VectorCdcOp {
     CompactVectors(CompactVectorsReq),
     PollCdc(PollCdcReq),
     AckCdc(AckCdcReq),
+    ApplyGsiBatch(ApplyGsiBatchReq),
 }
 
 struct OpContext<'a> {
@@ -342,6 +344,19 @@ impl OpContext<'_> {
                     .and_then(|s| s.ack_cdc(&r))
                     .map(|()| TableRpcResponse::Ack),
             ),
+            VectorCdcOp::ApplyGsiBatch(r) => {
+                if let Some(peer_role) = self.role
+                    && !matches!(peer_role, PeerRole::Agent | PeerRole::Controller)
+                {
+                    return Err(Error::Unauthorized);
+                }
+                self.record_standard(
+                    OpKind::Write,
+                    require_stream(services)
+                        .and_then(|s| s.apply_gsi_batch(&r))
+                        .map(|()| TableRpcResponse::Ack),
+                )
+            }
         }
     }
 }
@@ -371,13 +386,15 @@ pub(super) fn collect_request_targets(req: &TableRpcRequest) -> Vec<(TableId, bo
             })
             .collect(),
         TableRpcRequest::PrepareTransact(r) => vec![(r.action.table_id(), true)],
-        TableRpcRequest::CommitTransact(_) | TableRpcRequest::AbortTransact(_) => Vec::new(),
+        TableRpcRequest::CommitTransact(r) => vec![(r.table_id, true)],
+        TableRpcRequest::AbortTransact(r) => vec![(r.table_id, true)],
         TableRpcRequest::VectorQuery(r) => vec![(r.table_id, false)],
         TableRpcRequest::HybridQuery(r) => vec![(r.table_id, false)],
         TableRpcRequest::MultiVectorQuery(r) => vec![(r.table_id, false)],
         TableRpcRequest::CompactVectors(r) => vec![(r.table_id, true)],
         TableRpcRequest::PollCdc(r) => vec![(r.table_id, false)],
         TableRpcRequest::AckCdc(r) => vec![(r.table_id, true)],
+        TableRpcRequest::ApplyGsiBatch(r) => vec![(r.table_id, true)],
         TableRpcRequest::CreateTable(s) => vec![(s.id, true)],
         TableRpcRequest::ListTables => Vec::new(),
         TableRpcRequest::DeleteTable(id) => vec![(*id, true)],
@@ -463,6 +480,7 @@ pub(super) fn exec_rpc_request(
         TableRpcRequest::CompactVectors(r) => ctx.vector_cdc(VectorCdcOp::CompactVectors(r)),
         TableRpcRequest::PollCdc(r) => ctx.vector_cdc(VectorCdcOp::PollCdc(r)),
         TableRpcRequest::AckCdc(r) => ctx.vector_cdc(VectorCdcOp::AckCdc(r)),
+        TableRpcRequest::ApplyGsiBatch(r) => ctx.vector_cdc(VectorCdcOp::ApplyGsiBatch(r)),
         TableRpcRequest::CreateTable(s) => ctx.crud(CrudOp::CreateTable(s)),
         TableRpcRequest::ListTables => ctx.crud(CrudOp::ListTables),
         TableRpcRequest::DeleteTable(id) => ctx.crud(CrudOp::DeleteTable(id)),

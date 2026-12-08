@@ -1,6 +1,7 @@
 use crate::{
     engine::{
         TableEngine, WriteContext, WriteOpKind,
+        cdc_gate::CdcEmission,
         projection::{ItemTransition, apply_item_transition, load_row_tx},
         store_io::scan_snapshot_range,
         tx_2pc::enforce_no_active_2pc_lock,
@@ -143,8 +144,9 @@ impl<'a> TtlReaper<'a> {
                 old_item: Some(&old_item),
                 old_logical_bytes: old_bytes,
                 new_item: None,
+                preencoded_raw: None,
                 timestamp_ms: now_ms,
-                emit_cdc: true,
+                cdc: CdcEmission::DemandGated,
             },
         )?;
         Ok(true)
