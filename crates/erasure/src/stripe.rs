@@ -13,15 +13,17 @@ pub(crate) const PARALLEL_STRIPE_MIN_BYTES: usize = 256 * 1024;
 pub(crate) const MAX_STRIPE_WORKERS: usize = 4;
 pub(crate) const FANOUT_CHUNK_BYTES: usize = STRIPE_CHUNK_BYTES;
 
-pub(crate) fn stripe_worker_count(shard_len: usize) -> usize {
+pub(crate) fn stripe_worker_count_for(shard_len: usize, max_workers: usize) -> usize {
     if shard_len < PARALLEL_STRIPE_MIN_BYTES {
         return 1;
     }
     let num_chunks = shard_len.div_ceil(FANOUT_CHUNK_BYTES);
-    std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .min(MAX_STRIPE_WORKERS)
-        .min(num_chunks)
+    max_workers.clamp(1, MAX_STRIPE_WORKERS).min(num_chunks)
+}
+
+pub(crate) fn stripe_worker_count(shard_len: usize) -> usize {
+    let available = std::thread::available_parallelism().map_or(1, |n| n.get());
+    stripe_worker_count_for(shard_len, available)
 }
 
 struct EncodeScratch {
