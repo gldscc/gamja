@@ -174,14 +174,14 @@ fn build_partitionable_three_node_cluster(
     let ids = [replica_id(1), replica_id(2), replica_id(3)];
     let matrix = PartitionProxyMatrix::start(real_ports);
 
-    let cfgs: Vec<ControllerConfig> = (0..3)
+    let mut cfgs: Vec<ControllerConfig> = (0..3)
         .map(|i| {
             let peers: Vec<ControllerPeerConfig> = (0..3)
                 .filter(|&j| j != i)
                 .map(|j| ControllerPeerConfig {
                     replica_id: ids[j],
                     node_id: names[j].into(),
-                    addr: format!("https://127.0.0.1:{}", matrix.ports[i][j]),
+                    addr: format!("https://127.0.0.1:{}", real_ports[j]),
                 })
                 .collect();
             let mut cfg: ControllerConfig = serde_json::from_str(&format!(
@@ -205,6 +205,16 @@ fn build_partitionable_three_node_cluster(
         })
         .collect();
     let init = init_cluster(&cfgs)?;
+    for (i, cfg) in cfgs.iter_mut().enumerate() {
+        cfg.peers = (0..3)
+            .filter(|&j| j != i)
+            .map(|j| ControllerPeerConfig {
+                replica_id: ids[j],
+                node_id: names[j].into(),
+                addr: format!("https://127.0.0.1:{}", matrix.ports[i][j]),
+            })
+            .collect();
+    }
     Ok((cfgs, init, matrix))
 }
 
