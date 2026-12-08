@@ -760,6 +760,7 @@ mod tests {
             );
             self.peak_in_use.fetch_max(observed, Ordering::AcqRel);
             if !self.per_frame_delay.is_zero() {
+                #[allow(clippy::disallowed_methods)]
                 std::thread::sleep(self.per_frame_delay);
             }
             Poll::Ready(self.frames.pop_front().map(|b| Ok(Frame::data(b))))
@@ -880,6 +881,8 @@ mod tests {
 
     #[tokio::test]
     async fn budgeted_body_rejects_ready_frame_and_eof_after_deadline_and_releases_budget() {
+        tokio::time::pause();
+
         let budget = Arc::new(BodyByteBudget::new(64));
         let waker = std::task::Waker::noop();
         let mut cx = Context::from_waker(waker);
@@ -907,7 +910,7 @@ mod tests {
             .await
             .unwrap();
         drop(tx);
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        tokio::time::advance(Duration::from_millis(20)).await;
 
         let res = match fut.as_mut().poll(&mut cx) {
             Poll::Ready(res) => res,
@@ -939,7 +942,7 @@ mod tests {
         assert_eq!(budget.in_use(), 5);
 
         drop(tx2);
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        tokio::time::advance(Duration::from_millis(30)).await;
 
         let res2 = match fut2.as_mut().poll(&mut cx) {
             Poll::Ready(res) => res,
