@@ -1,55 +1,27 @@
 import type {
   AuditLogReply,
-  AuthStatus,
-  DavCredentialsResponse,
   ExternalAuthConfig,
   ExternalAuthUpsertReq,
   OidcDiscoveryTestResp,
   RestoreWormReply,
   RestoreWormRequest,
   ScimRotateTokenResp,
-  Session,
   ShieldPolicy,
   ShieldStatusReply,
-  StsCredentialsRequest,
-  StsCredentialsResponse,
   UnquarantineReply,
-  UserEndpointsResponse,
 } from '../types';
-import { fetchJson, jsonPost, jsonPut, request, type RequestOptions } from './client';
-
-// Session & Authentication
-export const getSession = (options?: RequestOptions) =>
-  fetchJson<Session>('/auth/session', options);
-export const getAuthStatus = (options?: RequestOptions) =>
-  fetchJson<AuthStatus>('/auth/status', options);
-
-export const login = (password: string, options?: RequestOptions) =>
-  fetchJson<Session>('/auth/local/login', {
-    ...options,
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ username: 'admin', password }),
-  });
-
-export const logout = (csrf: string, options?: RequestOptions) =>
-  request<null>('/auth/logout', {
-    ...options,
-    method: 'POST',
-    headers: { 'X-CSRF-Token': csrf },
-  });
-
-export const createDavCredentials = (csrf: string, options?: RequestOptions) =>
-  jsonPost<DavCredentialsResponse>('/auth/dav/credentials', {}, csrf, options);
+import { fetchJson, jsonPost, jsonPut, type RequestOptions } from './client';
 
 // External Auth Admin API
 export const getAdminExternalAuth = (options?: RequestOptions) =>
   fetchJson<ExternalAuthConfig>('/console/api/admin/auth/config', options);
+
 export const saveAdminExternalAuth = (
   payload: ExternalAuthUpsertReq,
   csrf: string,
   options?: RequestOptions,
 ) => jsonPut<ExternalAuthConfig>('/console/api/admin/auth/config', payload, csrf, options);
+
 export const testAdminOidcDiscovery = (
   issuerUrl: string,
   csrf: string,
@@ -61,10 +33,11 @@ export const testAdminOidcDiscovery = (
     csrf,
     options,
   );
+
 export const rotateAdminScimToken = (csrf: string, options?: RequestOptions) =>
   jsonPost<ScimRotateTokenResp>('/console/api/admin/auth/scim/rotate', {}, csrf, options);
 
-// Audit Log
+// Audit Log (Admin only)
 export const getAuditLog = (
   { after_seq = 0, limit = 64 }: { after_seq?: number; limit?: number } = {},
   options: RequestOptions = {},
@@ -76,16 +49,6 @@ export const getAuditLog = (
     })}`,
     options,
   );
-
-// User Credentials & Endpoints
-export const issueUserStsCredentials = (
-  req: StsCredentialsRequest,
-  csrf: string,
-  options?: RequestOptions,
-) => jsonPost<StsCredentialsResponse>('/console/api/user/sts/credentials', req, csrf, options);
-
-export const getUserEndpoints = (options?: RequestOptions) =>
-  fetchJson<UserEndpointsResponse>('/console/api/user/endpoints', options);
 
 // Ransomware Shield & WORM Locks (Admin only)
 export const getShieldStatus = (options?: RequestOptions) =>

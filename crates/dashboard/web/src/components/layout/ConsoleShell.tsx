@@ -19,7 +19,7 @@ export interface ConsoleShellProps {
   pageTitle: string;
   locale: Locale;
   onNavigate: (page: NavPage) => void;
-  onWorkspaceChange: (workspace: WorkspaceKind) => void;
+  onWorkspaceChange?: (workspace: WorkspaceKind) => void;
   onLocaleChange: (locale: Locale) => void;
   onSignOut: () => void;
   onOpenQuickOpen: () => void;
@@ -68,7 +68,7 @@ export function ConsoleShell({
   const handleMobileWorkspaceChange = React.useCallback(
     (next: WorkspaceKind) => {
       setMobileOpen(false);
-      onWorkspaceChange(next);
+      onWorkspaceChange?.(next);
     },
     [onWorkspaceChange],
   );
@@ -107,7 +107,7 @@ export function ConsoleShell({
             brandSrc={brandSrc}
             onBrandError={handleBrandError}
             onNavigate={handleMobileNavigate}
-            onWorkspaceChange={handleMobileWorkspaceChange}
+            onWorkspaceChange={onWorkspaceChange ? handleMobileWorkspaceChange : undefined}
             onLocaleChange={onLocaleChange}
             onSignOut={onSignOut}
           />

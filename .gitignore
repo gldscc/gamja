@@ -13,6 +13,8 @@ junit.xml
 
 # Node.js / TypeScript / Vite / Vitest / Next.js / Fumadocs
 crates/dashboard/ui/dist/
+crates/dashboard/ui/dist-user/
+crates/dashboard/ui/dist-admin/
 node_modules/
 .vite/
 .next/

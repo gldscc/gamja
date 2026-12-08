@@ -1,8 +1,10 @@
 import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { App, parseHashRoute } from '@/App';
+import { AdminApp } from '@/apps/AdminApp';
+import { UserApp } from '@/apps/UserApp';
 import * as api from '@/lib/api';
+import { parseHashRoute } from '@/lib/routing';
 import {
   ADMIN_SESSION,
   CONFIGURED_AUTOPILOT_STATUS,
@@ -36,7 +38,7 @@ function nonEmptyHeadStyles(): HTMLStyleElement[] {
   );
 }
 
-describe('Hash routing (#/user/*, #/account) & PilotWidget unmounting', () => {
+describe('Hash routing (#/user/*, #/account) & User/Admin app isolation', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     window.location.hash = '#/admin/overview';
@@ -91,16 +93,9 @@ describe('Hash routing (#/user/*, #/account) & PilotWidget unmounting', () => {
     expect(parseHashRoute(true)).toEqual({ workspace: 'admin', page: 'topology' });
   });
 
-  it('switches to user/buckets on #/user/buckets hashchange, updates h1, and unmounts PilotWidget', async () => {
-    render(<App />);
-
-    expect(await screen.findByRole('heading', { level: 1, name: 'Overview' })).toBeInTheDocument();
-    expect(await screen.findByRole('button', { name: 'Open Pilot' })).toBeInTheDocument();
-
-    act(() => {
-      window.location.hash = '#/user/buckets';
-      window.dispatchEvent(new HashChangeEvent('hashchange'));
-    });
+  it('renders UserApp on #/user/buckets without mounting PilotWidget or admin polling', async () => {
+    window.location.hash = '#/user/buckets';
+    render(<UserApp />);
 
     await waitFor(() => {
       expect(screen.getByRole('heading', { level: 1, name: 'Buckets' })).toBeInTheDocument();
@@ -108,30 +103,26 @@ describe('Hash routing (#/user/*, #/account) & PilotWidget unmounting', () => {
     expect(await screen.findByText('ml-data')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Open Pilot' })).toBeNull();
     expect(screen.queryByRole('region', { name: /AI Ops/i })).toBeNull();
+    expect(api.getClusterSnapshot).not.toHaveBeenCalled();
   });
 
-  it('switches workspace via the account menu without injecting <style> tags (strict CSP)', async () => {
+  it('routes AdminApp across admin pages and opens account menu without injecting <style> tags (strict CSP)', async () => {
     const user = userEvent.setup();
-    render(<App />);
+    render(<AdminApp />);
 
     expect(await screen.findByRole('heading', { level: 1, name: 'Overview' })).toBeInTheDocument();
     expect(await screen.findByRole('button', { name: 'Open Pilot' })).toBeInTheDocument();
 
-    // The account menu holds the workspace, language, and sign-out; opening it must not inject styles either.
-    // Vitest 5 / jsdom 31 may insert an empty <style type="text/css"></style> harness element;
-    // strict CSP prohibits runtime CSS rule/style text injection (e.g. react-style-singleton).
-    await user.click(screen.getByRole('button', { name: 'Account menu' }));
-    expect(await screen.findByRole('menuitemradio', { name: 'English' })).toHaveAttribute('aria-checked', 'true');
-    expect(screen.getByRole('menuitemradio', { name: 'Admin console' })).toHaveAttribute('aria-checked', 'true');
-    expect(nonEmptyHeadStyles()).toHaveLength(0);
-
-    await user.click(screen.getByRole('menuitemradio', { name: 'User space' }));
+    act(() => {
+      window.location.hash = '#/admin/topology';
+      window.dispatchEvent(new HashChangeEvent('hashchange'));
+    });
 
     await waitFor(() => {
-      expect(screen.getByRole('heading', { level: 1, name: 'Buckets' })).toBeInTheDocument();
+      expect(screen.getByRole('heading', { level: 1, name: 'Topology' })).toBeInTheDocument();
     });
-    expect(await screen.findByText('ml-data')).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Open Pilot' })).toBeNull();
+
+    await user.click(screen.getByRole('button', { name: /Account menu/i }));
     expect(nonEmptyHeadStyles()).toHaveLength(0);
   });
 });

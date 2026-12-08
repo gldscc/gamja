@@ -5,7 +5,8 @@ import { DICT, t } from '@/lib/i18n';
 
 const WEB_ROOT = path.resolve(__dirname, '../..');
 const SRC_ROOT = path.resolve(WEB_ROOT, 'src');
-const DIST_HTML = path.resolve(WEB_ROOT, '../ui/dist/index.html');
+const DIST_USER_HTML = path.resolve(WEB_ROOT, '../ui/dist-user/index.html');
+const DIST_ADMIN_HTML = path.resolve(WEB_ROOT, '../ui/dist-admin/index.html');
 const NOT_FOUND_HTML = path.resolve(WEB_ROOT, '../ui/not-found.html');
 
 function walkFiles(dir: string): string[] {
@@ -54,23 +55,28 @@ describe('i18n parity & strict style gates', () => {
 });
 
 describe('Built bundle strict CSP gate', () => {
-  it('dist/index.html has zero inline scripts/styles and references only console.js & console.css', () => {
-    expect(fs.existsSync(DIST_HTML)).toBe(true);
-    const html = fs.readFileSync(DIST_HTML, 'utf8');
+  for (const [label, htmlPath] of [
+    ['dist-user/index.html', DIST_USER_HTML],
+    ['dist-admin/index.html', DIST_ADMIN_HTML],
+  ] as const) {
+    it(`${label} has zero inline scripts/styles and references only console.js & console.css`, () => {
+      expect(fs.existsSync(htmlPath)).toBe(true);
+      const html = fs.readFileSync(htmlPath, 'utf8');
 
-    expect(/<style\b/i.test(html)).toBe(false);
+      expect(/<style\b/i.test(html)).toBe(false);
 
-    const scriptTags = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)];
-    expect(scriptTags.length).toBe(1);
-    for (const [, attrs, body] of scriptTags) {
-      expect(body.trim()).toBe('');
-      expect(attrs).toContain('src="/console/assets/console.js"');
-    }
+      const scriptTags = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)];
+      expect(scriptTags.length).toBe(1);
+      for (const [, attrs, body] of scriptTags) {
+        expect(body.trim()).toBe('');
+        expect(attrs).toContain('src="/console/assets/console.js"');
+      }
 
-    const cssLinks = [...html.matchAll(/<link\b[^>]*rel="stylesheet"[^>]*>/gi)];
-    expect(cssLinks.length).toBe(1);
-    expect(cssLinks[0][0]).toContain('href="/console/assets/console.css"');
-  });
+      const cssLinks = [...html.matchAll(/<link\b[^>]*rel="stylesheet"[^>]*>/gi)];
+      expect(cssLinks.length).toBe(1);
+      expect(cssLinks[0][0]).toContain('href="/console/assets/console.css"');
+    });
+  }
 
   it('ui/not-found.html references /console/assets/console.css with zero inline scripts/styles', () => {
     expect(fs.existsSync(NOT_FOUND_HTML)).toBe(true);

@@ -3,7 +3,7 @@ import { fireEvent, render, screen, waitFor, within } from '@testing-library/rea
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { QuickOpenDialog } from '@/components/command/QuickOpenDialog';
-import { ViewErrorBoundary } from '@/App';
+import { ViewErrorBoundary } from '@/components/layout/ViewBoundary';
 import { ConsoleShell } from '@/components/layout/ConsoleShell';
 import { DetailSheet, type DetailTarget } from '@/components/shared/DetailSheet';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';

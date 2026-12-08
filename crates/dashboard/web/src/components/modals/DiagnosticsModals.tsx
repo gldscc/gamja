@@ -22,13 +22,21 @@ export interface DiagnosticsModalsProps {
   locale: Locale;
   clusterSnapshot: ClusterSnapshot | null;
   autopilotStatus: AutopilotStatus | null;
-  inventory: UserInventoryData;
+  inventory?: UserInventoryData;
   overlays: AdminOverlayController;
   onNavigate: (workspace: WorkspaceKind, page: NavPage) => void;
-  onUpdateSelection: (patch: Partial<UserSelectionState>) => void;
+  onUpdateSelection?: (patch: Partial<UserSelectionState>) => void;
   onOpExecuted: (auditSeq: number, detail: string) => void;
   onRefreshAdminState: () => void;
 }
+
+const EMPTY_INVENTORY: UserInventoryData = {
+  buckets: [],
+  tables: [],
+  shares: [],
+  repos: [],
+  volumes: [],
+};
 
 export function DiagnosticsModals({
   session,
@@ -37,7 +45,7 @@ export function DiagnosticsModals({
   locale,
   clusterSnapshot,
   autopilotStatus,
-  inventory,
+  inventory = EMPTY_INVENTORY,
   overlays,
   onNavigate,
   onUpdateSelection,
@@ -58,11 +66,11 @@ export function DiagnosticsModals({
         repos={inventory.repos}
         volumes={inventory.volumes}
         onSelectNav={(ws, pg) => {
-          if (pg === 'buckets') onUpdateSelection({ bucket: null });
-          if (pg === 'tables') onUpdateSelection({ tableName: null });
-          if (pg === 'files') onUpdateSelection({ shareId: null });
-          if (pg === 'registry') onUpdateSelection({ repo: null });
-          if (pg === 'volumes') onUpdateSelection({ volumeId: null });
+          if (pg === 'buckets') onUpdateSelection?.({ bucket: null });
+          if (pg === 'tables') onUpdateSelection?.({ tableName: null });
+          if (pg === 'files') onUpdateSelection?.({ shareId: null });
+          if (pg === 'registry') onUpdateSelection?.({ repo: null });
+          if (pg === 'volumes') onUpdateSelection?.({ volumeId: null });
           onNavigate(ws, pg);
         }}
         onSelectNode={(agent) => {
@@ -74,23 +82,23 @@ export function DiagnosticsModals({
           overlays.openDetail({ kind: 'table', table });
         }}
         onSelectUserTable={(tableName) => {
-          onUpdateSelection({ tableName });
+          onUpdateSelection?.({ tableName });
           onNavigate('user', 'tables');
         }}
         onSelectBucket={(bucket) => {
-          onUpdateSelection({ bucket });
+          onUpdateSelection?.({ bucket });
           onNavigate('user', 'buckets');
         }}
         onSelectShare={(shareId) => {
-          onUpdateSelection({ shareId });
+          onUpdateSelection?.({ shareId });
           onNavigate('user', 'files');
         }}
         onSelectRepo={(repo) => {
-          onUpdateSelection({ repo });
+          onUpdateSelection?.({ repo });
           onNavigate('user', 'registry');
         }}
         onSelectVolume={(volumeId) => {
-          onUpdateSelection({ volumeId });
+          onUpdateSelection?.({ volumeId });
           onNavigate('user', 'volumes');
         }}
         onOpenDoctor={() => overlays.setDoctorOpen(true)}

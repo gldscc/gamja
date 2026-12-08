@@ -27,7 +27,7 @@ export interface ConsoleSidebarProps {
   brandSrc: string;
   onBrandError: () => void;
   onNavigate: (page: NavPage) => void;
-  onWorkspaceChange: (workspace: WorkspaceKind) => void;
+  onWorkspaceChange?: (workspace: WorkspaceKind) => void;
   onLocaleChange: (locale: Locale) => void;
   onSignOut: () => void;
 }
@@ -121,7 +121,7 @@ export function ConsoleSidebar({
             align="start"
             className="w-[var(--radix-dropdown-menu-trigger-width)]"
           >
-            {session.is_admin && (
+            {session.is_admin && onWorkspaceChange && (
               <>
                 <DropdownMenuLabel className="flex items-center gap-1.5">
                   <LayoutGrid className="h-3 w-3" />
@@ -140,16 +140,20 @@ export function ConsoleSidebar({
                 <DropdownMenuSeparator />
               </>
             )}
-            <DropdownMenuItem
-              onSelect={() => {
-                if (workspace === 'admin') onWorkspaceChange('user');
-                onNavigate('credentials');
-              }}
-            >
-              <KeyRound className="h-3.5 w-3.5 opacity-70" />
-              {t('nav.credentials', undefined, locale)}
-            </DropdownMenuItem>
-            <DropdownMenuSeparator />
+            {(workspace === 'user' || onWorkspaceChange) && (
+              <>
+                <DropdownMenuItem
+                  onSelect={() => {
+                    if (workspace === 'admin') onWorkspaceChange?.('user');
+                    onNavigate('credentials');
+                  }}
+                >
+                  <KeyRound className="h-3.5 w-3.5 opacity-70" />
+                  {t('nav.credentials', undefined, locale)}
+                </DropdownMenuItem>
+                <DropdownMenuSeparator />
+              </>
+            )}
             <DropdownMenuLabel className="flex items-center gap-1.5">
               <Languages className="h-3 w-3" />
               {t('nav.language', undefined, locale)}

@@ -1,6 +1,7 @@
 import { act, renderHook, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useConsolePolling, type UseConsolePollingOptions } from '@/hooks/useConsolePolling';
+import { useUserInventory } from '@/hooks/useUserInventory';
 import * as api from '@/lib/api';
 import { createPollingController, isAbortError } from '@/lib/polling';
 import {
@@ -117,8 +118,11 @@ describe('hooks/useConsolePolling', () => {
       workspace: 'admin',
       onSessionExpired,
     });
-    await waitFor(() => expect(api.getCatalog).toHaveBeenCalledTimes(1));
+    await act(async () => {
+      await Promise.resolve();
+    });
     expect(api.getClusterSnapshot).not.toHaveBeenCalled();
+    expect(api.getCatalog).not.toHaveBeenCalled();
 
     rerender({
       phase: 'ready',
@@ -126,8 +130,11 @@ describe('hooks/useConsolePolling', () => {
       workspace: 'user',
       onSessionExpired,
     });
-    await waitFor(() => expect(api.getCatalog).toHaveBeenCalledTimes(2));
+    await act(async () => {
+      await Promise.resolve();
+    });
     expect(api.getClusterSnapshot).not.toHaveBeenCalled();
+    expect(api.getCatalog).not.toHaveBeenCalled();
   });
 
   it('polls admin state every 5s when visible and skips interval ticks while document.hidden is true', async () => {
@@ -235,11 +242,9 @@ describe('hooks/useConsolePolling', () => {
     vi.mocked(api.getUserVolumes).mockRejectedValueOnce(volumesErr);
 
     const { result } = renderHook(() =>
-      useConsolePolling({
+      useUserInventory({
         phase: 'ready',
         session: USER_SESSION,
-        workspace: 'user',
-        onSessionExpired: vi.fn(),
       }),
     );
 
