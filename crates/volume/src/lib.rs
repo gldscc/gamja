@@ -30,7 +30,7 @@ pub mod tree;
 
 pub use address::Address;
 pub use budget::{BudgetTelemetry, Limits, MIN_AUTO_MEMORY_BYTES, SystemMemory};
-pub use device::{OnlineReclaimStats, SegmentRef};
+pub use device::{ClosedSegmentCursor, OnlineReclaimStats, SegmentRef};
 pub use model::{Error, Result};
 pub use scan::{AsScanPage, PageCursorIter, PageFetcher, SCAN_PAGE, SnapshotPageFetcher};
 pub use transaction::{

@@ -236,6 +236,13 @@ impl SegmentRef {
         }
     }
 }
+
+/// Resume cursor for bounded closed-segment enumeration over a [`SnapshotReader`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ClosedSegmentCursor {
+    pub(super) device_index: usize,
+    pub(super) next_segment: u64,
+}
 struct ReadDevice {
     file: Arc<IoFile>,
     header: DeviceHeader,

@@ -1,55 +1,109 @@
 //! Phase 3 closed-segment reachability verification.
 
 use crate::gc::trace::max_pinned_generation;
-use model::Result;
+use model::{Error, Result};
 use volume::{SegmentRef, Snapshot, tree::Tree};
 
-/// Verify remaining closed segments against a fresh snapshot before Phase 3 retirement.
-pub(super) fn find_unreachable_segments(
-    snap_verify: &Snapshot,
-    closed: Vec<SegmentRef>,
-    verify_cursors: &[SegmentRef],
-    check: &dyn Fn() -> Result<()>,
-) -> Result<(Vec<SegmentRef>, u64)> {
-    if closed.is_empty() {
-        return Ok((Vec::new(), verify_cursors.len() as u64));
+/// Maximum number of closed segment candidates materialized in one online GC verification batch.
+///
+/// Bounds peak Phase 3 scratch memory across `candidates`, `live_flags`, and `unreachable` to
+/// `4096 * (24 + 1 + 24) = 200,704` bytes (~196 KiB), independent of the total number of eligible
+/// segments in the volume (up to `MAX_DEVICES * MAX_SEGMENTS = 33,554,432`).
+pub(super) const MAX_CLOSED_SEGMENT_BATCH: usize = 4096;
+
+/// Fixed-cap reusable scratch buffers for bounded Phase 3 closed-segment reachability analysis.
+pub(super) struct ClosedSegmentScratch {
+    max_batch: usize,
+    pub(super) candidates: Vec<SegmentRef>,
+    live_flags: Vec<bool>,
+    pub(super) unreachable: Vec<SegmentRef>,
+}
+
+impl ClosedSegmentScratch {
+    pub(super) fn new(max_batch: usize) -> Result<Self> {
+        if max_batch == 0 {
+            return Err(Error::InvalidArgument(
+                "online GC closed segment batch limit must be nonzero".into(),
+            ));
+        }
+        Ok(Self {
+            max_batch,
+            candidates: Vec::with_capacity(max_batch),
+            live_flags: Vec::with_capacity(max_batch),
+            unreachable: Vec::with_capacity(max_batch),
+        })
     }
-    let mut live_flags = vec![false; closed.len()];
-    if let Some(max_branch_pin) = max_pinned_generation(snap_verify)? {
-        for (idx, seg) in closed.iter().enumerate() {
-            if seg.generation <= max_branch_pin {
-                live_flags[idx] = true;
+
+    pub(super) const fn max_batch(&self) -> usize {
+        self.max_batch
+    }
+
+    #[cfg(test)]
+    pub(super) fn peak_capacity_bytes(&self) -> usize {
+        self.candidates.capacity() * std::mem::size_of::<SegmentRef>()
+            + self.live_flags.capacity() * std::mem::size_of::<bool>()
+            + self.unreachable.capacity() * std::mem::size_of::<SegmentRef>()
+    }
+
+    /// Classify the current `self.candidates` batch against `snap_verify`, writing unreachable
+    /// segments into `self.unreachable` and returning the count of retained live segments.
+    pub(super) fn classify_batch(
+        &mut self,
+        snap_verify: &Snapshot,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<u64> {
+        self.unreachable.clear();
+        if self.candidates.is_empty() {
+            return Ok(0);
+        }
+        debug_assert!(self.candidates.len() <= self.max_batch);
+        self.candidates.sort_unstable();
+        self.candidates.dedup();
+
+        self.live_flags.clear();
+        self.live_flags.resize(self.candidates.len(), false);
+
+        if let Some(max_branch_pin) = max_pinned_generation(snap_verify)? {
+            for (idx, seg) in self.candidates.iter().enumerate() {
+                if seg.generation <= max_branch_pin {
+                    self.live_flags[idx] = true;
+                }
             }
         }
-    }
-    Tree::new(snap_verify.root()).visit_pages(snap_verify, &mut |addr| {
-        check()?;
-        if let Ok(idx) = closed.binary_search(&SegmentRef::from_address(addr)) {
-            live_flags[idx] = true;
-        }
-        Ok(())
-    })?;
-    crate::gc::visit_group_payloads_checked(
-        snap_verify,
-        snap_verify.root(),
-        check,
-        &mut |addr, _| {
-            if !volume::journal::is_segment_address(addr)
-                && let Ok(idx) = closed.binary_search(&SegmentRef::from_address(addr))
+        Tree::new(snap_verify.root()).visit_pages(snap_verify, &mut |addr| {
+            check()?;
+            if let Ok(idx) = self
+                .candidates
+                .binary_search(&SegmentRef::from_address(addr))
             {
-                live_flags[idx] = true;
+                self.live_flags[idx] = true;
             }
             Ok(())
-        },
-    )?;
-    let mut unreachable = Vec::new();
-    let mut retained = verify_cursors.len() as u64;
-    for (seg, is_live) in closed.into_iter().zip(live_flags) {
-        if is_live {
-            retained = retained.saturating_add(1);
-        } else {
-            unreachable.push(seg);
+        })?;
+        crate::gc::visit_group_payloads_checked(
+            snap_verify,
+            snap_verify.root(),
+            check,
+            &mut |addr, _| {
+                if !volume::journal::is_segment_address(addr)
+                    && let Ok(idx) = self
+                        .candidates
+                        .binary_search(&SegmentRef::from_address(addr))
+                {
+                    self.live_flags[idx] = true;
+                }
+                Ok(())
+            },
+        )?;
+
+        let mut retained = 0u64;
+        for (&seg, &is_live) in self.candidates.iter().zip(&self.live_flags) {
+            if is_live {
+                retained = retained.saturating_add(1);
+            } else {
+                self.unreachable.push(seg);
+            }
         }
+        Ok(retained)
     }
-    Ok((unreachable, retained))
 }

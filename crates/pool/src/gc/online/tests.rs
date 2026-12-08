@@ -193,3 +193,205 @@ fn online_gc_recovers_persisted_durable_release_intents_on_next_cycle() -> Resul
     );
     Ok(())
 }
+
+#[test]
+fn online_gc_closed_segment_reclaim_bounds_scratch_memory_and_classifies_live_vs_unreachable()
+-> Result<()> {
+    use crate::Pool;
+    use crate::gc::online::plan::{ClosedSegmentScratch, MAX_CLOSED_SEGMENT_BATCH};
+    use volume::{ClosedSegmentCursor, Limits, SEGMENT_BYTES, SegmentRef, format};
+
+    // Documented fixed scratch bound: <= 256 KiB independent of volume segment count.
+    let default_scratch_bytes = MAX_CLOSED_SEGMENT_BATCH
+        * (2 * std::mem::size_of::<SegmentRef>() + std::mem::size_of::<bool>());
+    assert!(
+        default_scratch_bytes <= 256 * 1024,
+        "default Phase 3 scratch bound must stay <= 256 KiB, got {default_scratch_bytes} bytes"
+    );
+    assert!(matches!(
+        ClosedSegmentScratch::new(0),
+        Err(Error::InvalidArgument(_))
+    ));
+
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("bounded-closed-seg-gc.img");
+    let pool = Pool::create_image(
+        &img,
+        8 * (format::DATA_START + 64 * SEGMENT_BYTES),
+        Limits::default(),
+    )?;
+    let store = pool.raw_store();
+
+    // Allocate 4 closed data segments + live KV rows, then pin them with a COW branch so
+    // `max_pinned_generation` retains all 4 closed segments while post-branch segments stay eligible.
+    let mut live_keys = Vec::new();
+    for i in 0..4u8 {
+        let key = format!("live-key-{i}").into_bytes();
+        let val = vec![0xA0 + i; 16 * 1024];
+        store.transaction(|tx| {
+            tx.append_bytes(&[0x90 + i; 128])?;
+            tx.put(&key, &val)
+        })?;
+        store.seal_active_data_segments()?;
+        live_keys.push((key, val));
+    }
+    let branches = crate::branch::BranchStore::new(store.clone());
+    branches.create_branch(&contracts::branch::CreateBranchReq {
+        branch_id: contracts::branch::BranchId::parse("gc-pin-branch")?,
+        parent_branch: None,
+        scope: contracts::branch::BranchScope::Bucket("gc-pin-bucket".into()),
+        as_of: None,
+    })?;
+
+    // Allocate 25 unreachable closed segments (unreferenced appended bytes).
+    for i in 0..25u8 {
+        store.transaction(|tx| {
+            tx.append_bytes(&[0xB0 + i; 128])?;
+            tx.put(b"unreachable-marker", &[i])
+        })?;
+        store.seal_active_data_segments()?;
+    }
+
+    // Commit one more tx so g_mark is strictly greater than all 29 closed segments above.
+    store.transaction(|tx| tx.put(b"cutoff-marker", b"v1"))?;
+    let g_mark = store.generation()?;
+
+    // Allocate 2 newer closed segments at generation >= g_mark that must NOT be retired.
+    for i in 0..2u8 {
+        store.transaction(|tx| {
+            tx.append_bytes(&[0xC0 + i; 128])?;
+            tx.put(b"post-mark-marker", &[i])
+        })?;
+        store.seal_active_data_segments()?;
+    }
+
+    // Verify bounded multi-batch classification keeps scratch capacity strictly fixed.
+    let batch_limit = 4usize;
+    let expected_cap_bytes =
+        batch_limit * (2 * std::mem::size_of::<SegmentRef>() + std::mem::size_of::<bool>());
+    let snap_verify = store.snapshot()?;
+    let mut cursor = ClosedSegmentCursor::default();
+    let mut scratch = ClosedSegmentScratch::new(batch_limit)?;
+    let mut total_unreachable = 0usize;
+    let mut total_retained = 0u64;
+    let mut batch_count = 0usize;
+    loop {
+        let has_more = snap_verify.allocated_closed_segments_batch(
+            g_mark,
+            &mut cursor,
+            scratch.max_batch(),
+            &mut scratch.candidates,
+        )?;
+        assert!(scratch.candidates.len() <= batch_limit);
+        let retained = scratch.classify_batch(&snap_verify, &|| Ok(()))?;
+        assert!(scratch.unreachable.len() <= batch_limit);
+        assert_eq!(
+            scratch.peak_capacity_bytes(),
+            expected_cap_bytes,
+            "scratch buffers must never reallocate beyond fixed batch bound"
+        );
+        total_unreachable += scratch.unreachable.len();
+        total_retained += retained;
+        batch_count += 1;
+        if !has_more {
+            break;
+        }
+    }
+    drop(snap_verify);
+    assert!(
+        batch_count >= 7,
+        "expected >= 7 bounded batches, got {batch_count}"
+    );
+    assert_eq!(total_unreachable, 25);
+    assert!(total_retained >= 4);
+
+    // Run bounded multi-batch Phase 3 reclaim: must retire & immediately reclaim all 25
+    // unreachable segments without self-pinning from snap_verify.
+    let engine = OnlineGcEngine::for_pool(&pool, OnlineGcConfig::default())?;
+    let summary =
+        engine.reclaim_unreachable_segments_bounded(g_mark, 0, batch_limit, &|| Ok(()))?;
+    assert_eq!(summary.newly_retired, 25);
+    assert_eq!(summary.reclaimed_segments, 25);
+    assert_eq!(store.queued_pending_free_segments(), 0);
+    assert!(store.reusable_free_segments() >= 25);
+
+    // Every live key must still read back with exact byte equality.
+    let snap_after = store.snapshot()?;
+    for (key, expected) in &live_keys {
+        let got = snap_after.get(key)?.expect("live key must survive reclaim");
+        assert_eq!(got.as_ref(), expected.as_slice());
+    }
+    drop(snap_after);
+
+    // Dry-run report also uses bounded closed-segment streaming cleanly.
+    let dry = engine.run_once(contracts::agent::OnlineGcRequest {
+        dry_run: true,
+        mark_timeout_ms: 10_000,
+    })?;
+    assert!(!dry.ran);
+    assert!(dry.retained_segments >= 4);
+    Ok(())
+}
+
+#[test]
+fn online_gc_bounded_reclaim_preserves_reader_snapshot_pin_without_self_pinning() -> Result<()> {
+    use crate::Pool;
+    use volume::{Limits, SEGMENT_BYTES, format};
+
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("bounded-gc-reader-pin.img");
+    let pool = Pool::create_image(
+        &img,
+        8 * (format::DATA_START + 32 * SEGMENT_BYTES),
+        Limits::default(),
+    )?;
+    let store = pool.raw_store();
+
+    let live_key = b"pinned-live-key";
+    let live_val = vec![0x5Au8; 16 * 1024];
+    store.transaction(|tx| tx.put(live_key, &live_val))?;
+    store.flush_delta_overlay()?;
+    store.seal_active_data_segments()?;
+
+    for i in 0..10u8 {
+        store.transaction(|tx| {
+            tx.append_bytes(&[0xD0 + i; 128])?;
+            tx.put(b"dead-seg", &[i])
+        })?;
+        store.seal_active_data_segments()?;
+    }
+    store.transaction(|tx| tx.put(b"advance", b"1"))?;
+    let g_mark = store.generation()?;
+
+    // Hold an external reader snapshot: bounded multi-batch reclaim must retire the 10 segments
+    // into pending_free but MUST NOT reclaim them while the reader snapshot pins <= g_retire.
+    let pinned_reader = store.snapshot()?;
+    let engine = OnlineGcEngine::for_pool(&pool, OnlineGcConfig::default())?;
+    let pinned_summary = engine.reclaim_unreachable_segments_bounded(g_mark, 0, 3, &|| Ok(()))?;
+    assert_eq!(pinned_summary.newly_retired, 10);
+    assert_eq!(pinned_summary.reclaimed_segments, 0);
+    assert_eq!(store.queued_pending_free_segments(), 10);
+    assert_eq!(
+        pinned_reader
+            .get(live_key)?
+            .expect("pinned reader sees live key")
+            .as_ref(),
+        live_val.as_slice()
+    );
+
+    // Dropping the external reader immediately unblocks reclamation on the next pass.
+    drop(pinned_reader);
+    let unpinned_summary = engine.reclaim_unreachable_segments_bounded(g_mark, 0, 3, &|| Ok(()))?;
+    assert_eq!(unpinned_summary.reclaimed_segments, 10);
+    assert_eq!(store.queued_pending_free_segments(), 0);
+    assert!(store.reusable_free_segments() >= 10);
+    assert_eq!(
+        store
+            .snapshot()?
+            .get(live_key)?
+            .expect("live key survives after unpin")
+            .as_ref(),
+        live_val.as_slice()
+    );
+    Ok(())
+}

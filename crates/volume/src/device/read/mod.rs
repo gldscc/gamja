@@ -216,53 +216,77 @@ impl SnapshotReader {
         active
     }
 
-    /// Enumerate allocated, non-free, closed physical segments whose on-disk allocation generation
-    /// is strictly less than `allocated_before_gen` (excludes active write cursors and free extents).
-    pub fn allocated_closed_segments(&self, allocated_before_gen: u64) -> Result<Vec<SegmentRef>> {
-        let mut closed = Vec::new();
+    /// Enumerate up to `max_batch` allocated, non-free, closed physical segments whose on-disk
+    /// allocation generation is strictly less than `allocated_before_gen` (excluding active write
+    /// cursors and free extents), advancing `cursor` in place and writing matches into `out`.
+    ///
+    /// Clears `out` before populating it and returns `Ok(true)` if additional device/segment
+    /// positions remain to be scanned, or `Ok(false)` once every device has been scanned.
+    pub fn allocated_closed_segments_batch(
+        &self,
+        allocated_before_gen: u64,
+        cursor: &mut ClosedSegmentCursor,
+        max_batch: usize,
+        out: &mut Vec<SegmentRef>,
+    ) -> Result<bool> {
+        if max_batch == 0 {
+            return Err(Error::InvalidArgument(
+                "closed segment batch limit must be nonzero".into(),
+            ));
+        }
+        out.clear();
         let mut header_page = AlignedPage::zeroed();
-        for d in &self.inner.devices {
+        while cursor.device_index < self.inner.devices.len() {
+            let d = &self.inner.devices[cursor.device_index];
             let high = (d.tail - format::DATA_START).div_ceil(SEGMENT_BYTES);
             let mut page_cache: Option<(usize, [u8; PAGE_BYTES])> = None;
-            for segment in 0..high {
-                if d.data.as_ref().is_some_and(|c| c.segment == segment)
-                    || d.metadata.as_ref().is_some_and(|c| c.segment == segment)
-                {
-                    continue;
+            while cursor.next_segment < high {
+                if out.len() >= max_batch {
+                    return Ok(true);
                 }
-                if segment >= d.free_cursor {
-                    let ordinal = (segment / crate::space::BITS_PER_PAGE) as usize;
-                    let cached = match page_cache.as_ref() {
-                        Some((i, bytes)) if *i == ordinal => bytes,
-                        _ => {
-                            let bytes = d.inventory.read(
-                                &d.file,
-                                d.header.id,
-                                d.bank,
-                                d.bank_digest,
-                                ordinal,
-                            )?;
-                            &page_cache.insert((ordinal, bytes)).1
-                        }
+                let segment = cursor.next_segment;
+                let is_active = d.data.as_ref().is_some_and(|c| c.segment == segment)
+                    || d.metadata.as_ref().is_some_and(|c| c.segment == segment);
+                if !is_active {
+                    let is_free = if segment >= d.free_cursor {
+                        let ordinal = (segment / crate::space::BITS_PER_PAGE) as usize;
+                        let cached = match page_cache.as_ref() {
+                            Some((i, bytes)) if *i == ordinal => bytes,
+                            _ => {
+                                let bytes = d.inventory.read(
+                                    &d.file,
+                                    d.header.id,
+                                    d.bank,
+                                    d.bank_digest,
+                                    ordinal,
+                                )?;
+                                &page_cache.insert((ordinal, bytes)).1
+                            }
+                        };
+                        crate::space::bit(cached, segment % crate::space::BITS_PER_PAGE)
+                    } else {
+                        false
                     };
-                    if crate::space::bit(cached, segment % crate::space::BITS_PER_PAGE) {
-                        continue;
+                    if !is_free {
+                        let base = format::DATA_START + segment * SEGMENT_BYTES;
+                        io::read(&d.file, base, header_page.as_mut_slice())?;
+                        let generation =
+                            format::decode_segment_generation(&header_page, &d.header, segment)?;
+                        if generation < allocated_before_gen {
+                            out.push(SegmentRef {
+                                device: d.header.id,
+                                segment,
+                                generation,
+                            });
+                        }
                     }
                 }
-                let base = format::DATA_START + segment * SEGMENT_BYTES;
-                io::read(&d.file, base, header_page.as_mut_slice())?;
-                let generation =
-                    format::decode_segment_generation(&header_page, &d.header, segment)?;
-                if generation < allocated_before_gen {
-                    closed.push(SegmentRef {
-                        device: d.header.id,
-                        segment,
-                        generation,
-                    });
-                }
+                cursor.next_segment = segment + 1;
             }
+            cursor.device_index += 1;
+            cursor.next_segment = 0;
         }
-        Ok(closed)
+        Ok(false)
     }
 
     /// Return the exact readable payload byte length (`[PAGE_BYTES .. seg_end)`) of a closed,

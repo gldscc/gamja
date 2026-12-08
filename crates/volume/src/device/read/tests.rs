@@ -133,3 +133,95 @@ fn segment_header_cache_bounds_retirement_and_failed_verification() {
     }
     assert_eq!(io::read_syscalls() - cached_before, 0);
 }
+
+#[test]
+fn allocated_closed_segments_batch_streams_with_exact_bounds_and_excludes_active_and_free() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("closed-segments-batch.img");
+    let group = Group::create_image(&path, 8 * (format::DATA_START + 32 * SEGMENT_BYTES)).unwrap();
+    let store = crate::Store::new(group, crate::Limits::default()).unwrap();
+
+    // Create 15 closed segments with generation < cutoff_gen.
+    let mut expected_before_cutoff = Vec::with_capacity(15);
+    for i in 0..15u8 {
+        let mut seg = None;
+        store
+            .transaction(|tx| {
+                let addr = tx.append_bytes(&[i; 64])?;
+                seg = Some(SegmentRef::from_address(addr));
+                tx.put(b"k", &[i; 8])
+            })
+            .unwrap();
+        store.seal_active_data_segments().unwrap();
+        expected_before_cutoff.push(seg.unwrap());
+    }
+    // Reclaim 2 of the closed segments so they become free and must be excluded.
+    let freed = vec![
+        expected_before_cutoff.remove(3),
+        expected_before_cutoff.remove(9),
+    ];
+    let retire_gen = store.generation().unwrap();
+    assert_eq!(store.retire_closed_segments(&freed, retire_gen).unwrap(), 2);
+    assert_eq!(
+        store
+            .reclaim_eligible_segments_wait(std::time::Duration::from_secs(2))
+            .unwrap()
+            .reclaimed_segments,
+        2
+    );
+
+    // Advance generation and create 3 newer closed segments that must be excluded by cutoff_gen.
+    let cutoff_gen = store.generation().unwrap() + 1;
+    for i in 0..3u8 {
+        store
+            .transaction(|tx| {
+                tx.append_bytes(&[0xE0 + i; 64])?;
+                tx.put(b"k-new", &[i; 8])
+            })
+            .unwrap();
+        store.seal_active_data_segments().unwrap();
+    }
+    // Also leave 1 active data cursor open.
+    store
+        .transaction(|tx| {
+            tx.append_bytes(&[0xFF; 64])?;
+            tx.put(b"k-active", b"active")
+        })
+        .unwrap();
+
+    let snap = store.snapshot().unwrap();
+    let mut cursor = ClosedSegmentCursor::default();
+    let mut buf = Vec::new();
+    assert!(matches!(
+        snap.allocated_closed_segments_batch(cutoff_gen, &mut cursor, 0, &mut buf),
+        Err(Error::InvalidArgument(_))
+    ));
+
+    expected_before_cutoff.sort_unstable();
+    for batch_limit in [1usize, 3, 7, 64] {
+        let mut cursor = ClosedSegmentCursor::default();
+        let mut batch = Vec::with_capacity(batch_limit);
+        let mut collected = Vec::new();
+        let mut pages = 0usize;
+        loop {
+            let has_more = snap
+                .allocated_closed_segments_batch(cutoff_gen, &mut cursor, batch_limit, &mut batch)
+                .unwrap();
+            assert!(batch.len() <= batch_limit);
+            assert_eq!(batch.capacity(), batch_limit);
+            collected.extend_from_slice(&batch);
+            pages += 1;
+            if !has_more {
+                break;
+            }
+        }
+        collected.sort_unstable();
+        assert_eq!(
+            collected, expected_before_cutoff,
+            "batch_limit={batch_limit} must enumerate exact closed non-free segments < cutoff_gen"
+        );
+        if batch_limit < expected_before_cutoff.len() {
+            assert!(pages >= expected_before_cutoff.len().div_ceil(batch_limit));
+        }
+    }
+}

@@ -9,7 +9,7 @@ use super::{
 use crate::{
     Address, Error, PAGE_BYTES, Result,
     budget::{Class, VIEW_BYTES},
-    device::{SegmentRef, SnapshotReader},
+    device::{ClosedSegmentCursor, SegmentRef, SnapshotReader},
     page::{PageRead, VerifiedPage},
     transaction::{
         Inner, Permit, READ_VIEW_SHARDS, Store, current_epoch_shard, current_view_shard,
@@ -54,10 +54,21 @@ impl Snapshot {
         self.reader.active_cursor_segments()
     }
 
-    /// Enumerate allocated, non-free, closed physical segments with allocation generation `< allocated_before_gen`.
-    pub fn allocated_closed_segments(&self, allocated_before_gen: u64) -> Result<Vec<SegmentRef>> {
+    /// Enumerate up to `max_batch` allocated, non-free, closed physical segments with allocation
+    /// generation `< allocated_before_gen`, advancing `cursor` in place.
+    ///
+    /// Clears `out` before populating it and returns `Ok(true)` if additional device/segment
+    /// positions remain to be scanned.
+    pub fn allocated_closed_segments_batch(
+        &self,
+        allocated_before_gen: u64,
+        cursor: &mut ClosedSegmentCursor,
+        max_batch: usize,
+        out: &mut Vec<SegmentRef>,
+    ) -> Result<bool> {
         let _epoch = self.enter_read_epoch()?;
-        self.reader.allocated_closed_segments(allocated_before_gen)
+        self.reader
+            .allocated_closed_segments_batch(allocated_before_gen, cursor, max_batch, out)
     }
 
     /// Return the exact readable payload byte length (`[PAGE_BYTES .. seg_end)`) of a closed,
