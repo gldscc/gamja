@@ -30,7 +30,7 @@ use model::{
     io,
     time::now_ms,
 };
-use parking_lot::{Mutex, RwLock};
+use parking_lot::Mutex;
 use std::{
     hash::Hasher,
     sync::{
@@ -70,8 +70,6 @@ pub struct ReplayDlqReport {
     pub still_failing: usize,
 }
 
-type CachedPolicies = Option<(u64, Arc<[AutoRagPolicy]>)>;
-
 /// Pure async/offline P2 consumer driving Auto-RAG indexing, atomic deletes, and DLQ replay.
 #[derive(Clone)]
 pub struct AutoRagWorker {
@@ -81,7 +79,6 @@ pub struct AutoRagWorker {
     fastcdc: FastCdcParams,
     embed_batch_size: usize,
     worker_lock: Arc<Mutex<()>>,
-    policy_cache: Arc<RwLock<CachedPolicies>>,
 }
 
 impl AutoRagWorker {
@@ -95,7 +92,6 @@ impl AutoRagWorker {
             fastcdc: FastCdcParams::default(),
             embed_batch_size: DEFAULT_EMBED_BATCH_SIZE,
             worker_lock: Arc::new(Mutex::new(())),
-            policy_cache: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -142,7 +138,6 @@ impl AutoRagWorker {
             }
             Ok(())
         })?;
-        *self.policy_cache.write() = None;
         Ok(())
     }
 
@@ -150,24 +145,6 @@ impl AutoRagWorker {
     pub fn get_policy(&self, policy_id: &str) -> Result<Option<AutoRagPolicy>> {
         let snap = self.engine.store().snapshot()?;
         load_policy_snap(&snap, policy_id)
-    }
-
-    fn list_policies_cached(&self) -> Result<Arc<[AutoRagPolicy]>> {
-        let cur_gen = self.engine.store().generation()?;
-        if let Some((cached_gen, cached)) = self.policy_cache.read().as_ref()
-            && *cached_gen == cur_gen
-        {
-            return Ok(Arc::clone(cached));
-        }
-        let snap = self.engine.store().snapshot()?;
-        let mut out = Vec::new();
-        scan_snapshot_prefix(&snap, AUTO_RAG_POLICY_PREFIX, None, true, |_k, v| {
-            out.push(decode_policy(v)?);
-            Ok(true)
-        })?;
-        let arc: Arc<[AutoRagPolicy]> = Arc::from(out);
-        *self.policy_cache.write() = Some((snap.generation(), Arc::clone(&arc)));
-        Ok(arc)
     }
 
     /// List all persisted Auto-RAG policies.
@@ -203,7 +180,6 @@ impl AutoRagWorker {
             }
             Ok(())
         })?;
-        *self.policy_cache.write() = None;
         Ok(())
     }
 
@@ -259,7 +235,8 @@ impl AutoRagWorker {
         )
     }
 
-    /// Process a canonical [`CloudEvent`] asynchronously under `io::Class::Background` (`P2`).
+    /// Process a canonical [`CloudEvent`] asynchronously under `io::Class::Background` (`P2`)
+    /// for every matching policy using this worker's configured embedder (single-embedder tests).
     #[cfg(test)]
     pub fn process_cloud_event(
         &self,
@@ -267,22 +244,49 @@ impl AutoRagWorker {
         payload: Option<&[u8]>,
     ) -> Result<Vec<AutoRagProcessOutcome>> {
         let obj_evt = AutoRagObjectEvent::from_cloud_event(event, payload.map(<[u8]>::to_vec))?;
-        self.process_event(&obj_evt)
+        obj_evt.validate()?;
+        let policies = self.list_policies()?;
+        let mut outcomes = Vec::new();
+        for policy in &policies {
+            if let Some(outcome) = self.process_event_for_policy(policy, &obj_evt)? {
+                outcomes.push(outcome);
+            }
+        }
+        Ok(outcomes)
     }
 
-    /// Process an [`AutoRagObjectEvent`] asynchronously under `io::Class::Background` (`P2`).
-    pub fn process_event(&self, event: &AutoRagObjectEvent) -> Result<Vec<AutoRagProcessOutcome>> {
+    /// Process an [`AutoRagObjectEvent`] for a single [`AutoRagPolicy`] under
+    /// `io::Class::Background` (`P2`).
+    ///
+    /// Returns `Ok(None)` when `policy` does not match `event.bucket`/`event.object_key`,
+    /// guaranteeing one event is never re-expanded to unrelated policies.
+    pub fn process_event_for_policy(
+        &self,
+        policy: &AutoRagPolicy,
+        event: &AutoRagObjectEvent,
+    ) -> Result<Option<AutoRagProcessOutcome>> {
+        event.validate()?;
+        if !policy.matches_object(&event.bucket, &event.object_key) {
+            return Ok(None);
+        }
+        io::with_class(io::Class::Background, || {
+            let _guard = self.worker_lock.lock();
+            self.apply_event_to_policy(policy, event).map(Some)
+        })
+    }
+
+    /// Record a pre-execution failure for a matching [`AutoRagPolicy`] into `\x82rag_dlq/`
+    /// and update its failure counters without invoking the indexer or embedder.
+    pub fn record_policy_failure(
+        &self,
+        policy: &AutoRagPolicy,
+        event: &AutoRagObjectEvent,
+        err: &Error,
+    ) -> Result<AutoRagProcessOutcome> {
         event.validate()?;
         io::with_class(io::Class::Background, || {
             let _guard = self.worker_lock.lock();
-            let policies = self.list_policies_cached()?;
-            let mut outcomes = Vec::new();
-            for policy in policies.iter() {
-                if policy.matches_object(&event.bucket, &event.object_key) {
-                    outcomes.push(self.apply_event_to_policy(policy, event)?);
-                }
-            }
-            Ok(outcomes)
+            self.record_policy_error_locked(policy, event, err)
         })
     }
 
@@ -383,36 +387,43 @@ impl AutoRagWorker {
                     error: None,
                 })
             }
-            Err(err) => {
-                let err_str = err.to_string();
-                let entry_id = next_dlq_entry_id(event.timestamp_ms);
-                let dlq_rec = AutoRagDlqRecord {
-                    entry: AutoRagDlqEntry {
-                        entry_id: entry_id.clone(),
-                        policy_id: policy.policy_id.clone(),
-                        event_type: event.kind.as_str().to_owned(),
-                        bucket: event.bucket.clone(),
-                        object_key: event.object_key.clone(),
-                        error: err_str.clone(),
-                        retry_count: 0,
-                        failed_at_ms: now_ms(),
-                    },
-                    event: event.clone(),
-                };
-                let d_key = dlq_key(&policy.policy_id, &entry_id);
-                let encoded = encode_dlq_record(&dlq_rec)?;
-                self.commit_dlq_failure(&policy.policy_id, &d_key, encoded, &err_str, true)?;
-                Ok(AutoRagProcessOutcome {
-                    policy_id: policy.policy_id.clone(),
-                    succeeded: false,
-                    indexed_chunks: 0,
-                    skipped_unchanged_chunks: 0,
-                    deleted_chunks: 0,
-                    dlq_entry_id: Some(entry_id),
-                    error: Some(err_str),
-                })
-            }
+            Err(err) => self.record_policy_error_locked(policy, event, &err),
         }
+    }
+
+    fn record_policy_error_locked(
+        &self,
+        policy: &AutoRagPolicy,
+        event: &AutoRagObjectEvent,
+        err: &Error,
+    ) -> Result<AutoRagProcessOutcome> {
+        let err_str = err.to_string();
+        let entry_id = next_dlq_entry_id(event.timestamp_ms);
+        let dlq_rec = AutoRagDlqRecord {
+            entry: AutoRagDlqEntry {
+                entry_id: entry_id.clone(),
+                policy_id: policy.policy_id.clone(),
+                event_type: event.kind.as_str().to_owned(),
+                bucket: event.bucket.clone(),
+                object_key: event.object_key.clone(),
+                error: err_str.clone(),
+                retry_count: 0,
+                failed_at_ms: now_ms(),
+            },
+            event: event.clone(),
+        };
+        let d_key = dlq_key(&policy.policy_id, &entry_id);
+        let encoded = encode_dlq_record(&dlq_rec)?;
+        self.commit_dlq_failure(&policy.policy_id, &d_key, encoded, &err_str, true)?;
+        Ok(AutoRagProcessOutcome {
+            policy_id: policy.policy_id.clone(),
+            succeeded: false,
+            indexed_chunks: 0,
+            skipped_unchanged_chunks: 0,
+            deleted_chunks: 0,
+            dlq_entry_id: Some(entry_id),
+            error: Some(err_str),
+        })
     }
 
     fn execute_policy_event(

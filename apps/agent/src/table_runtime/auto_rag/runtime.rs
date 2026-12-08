@@ -156,6 +156,17 @@ impl AutoRagRuntime {
         ))
     }
 
+    fn worker_for_policy_event(
+        &self,
+        policy: &AutoRagPolicy,
+        kind: AutoRagEventKind,
+    ) -> Result<AutoRagWorker> {
+        match kind {
+            AutoRagEventKind::Put => self.worker_for_policy(policy),
+            AutoRagEventKind::Delete => Ok(self.zero_egress_worker()),
+        }
+    }
+
     /// Persist or update a validated [`AutoRagPolicy`], preserving `created_at_ms`
     /// and any previously stored dense embedding secret when omitted or masked.
     pub fn upsert_policy(&self, policy: &AutoRagPolicy) -> Result<()> {
@@ -419,13 +430,21 @@ impl AutoRagRuntime {
             let resolved_payload =
                 self.resolve_event_payload(&meta_evt, inline_payload, dataset_hint, &matching);
             let full_evt = AutoRagObjectEvent::from_cloud_event(event, resolved_payload)?;
-            // If all matching policies use the same embedder config (common case), run directly;
-            // if a policy defines dense_embed, select that embedder.
-            let worker = match matching.iter().find(|p| p.dense_embed.is_some()) {
-                Some(policy) => self.worker_for_policy(policy)?,
-                None => self.zero_egress_worker(),
-            };
-            worker.process_event(&full_evt)
+
+            let mut outcomes = Vec::with_capacity(matching.len());
+            for policy in &matching {
+                let outcome = match self.worker_for_policy_event(policy, full_evt.kind) {
+                    Ok(worker) => match worker.process_event_for_policy(policy, &full_evt)? {
+                        Some(outcome) => outcome,
+                        None => continue,
+                    },
+                    Err(err) => self
+                        .zero_egress_worker()
+                        .record_policy_failure(policy, &full_evt, &err)?,
+                };
+                outcomes.push(outcome);
+            }
+            Ok(outcomes)
         })
     }
 }

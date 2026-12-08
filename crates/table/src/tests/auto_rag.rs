@@ -732,3 +732,110 @@ fn auto_rag_metadata_mutations_invoke_bridge_and_fail_closed_when_fenced() -> Re
     assert!(healthy.get_policy(&pol2.policy_id)?.is_none());
     Ok(())
 }
+
+#[test]
+fn process_event_for_policy_scopes_strictly_to_target_policy() -> Result<()> {
+    let (_d, _s, engine) = temp_engine("rag-policy-scoped.img")?;
+    let pol_a = mk_pol(
+        "pol-a",
+        "kb",
+        "docs/",
+        "rag_scoped_a",
+        64,
+        8,
+        Some(EmbedEndpointConfig {
+            endpoint_url: "http://127.0.0.1:18081/v1/embeddings".into(),
+            model: "model-a".into(),
+            api_key: None,
+            dimensions: 4,
+            allow_local_loopback: true,
+        }),
+    );
+    let pol_b = mk_pol(
+        "pol-b",
+        "kb",
+        "docs/",
+        "rag_scoped_b",
+        64,
+        8,
+        Some(EmbedEndpointConfig {
+            endpoint_url: "http://127.0.0.1:18082/v1/embeddings".into(),
+            model: "model-b".into(),
+            api_key: None,
+            dimensions: 3,
+            allow_local_loopback: true,
+        }),
+    );
+    let pol_zero = mk_pol("pol-zero", "kb", "docs/", "rag_scoped_zero", 64, 8, None);
+    let pol_other = mk_pol("pol-other", "kb", "other/", "rag_scoped_other", 64, 8, None);
+
+    ensure_rag_table(&engine, TableId(861), &pol_a)?;
+    ensure_rag_table(&engine, TableId(862), &pol_b)?;
+    ensure_rag_table(&engine, TableId(863), &pol_zero)?;
+    ensure_rag_table(&engine, TableId(864), &pol_other)?;
+
+    let emb_a = Arc::new(MockEmbedder::new(4, false));
+    let emb_b = Arc::new(MockEmbedder::new(3, false));
+    let worker_a = AutoRagWorker::new(engine.clone(), emb_a.clone());
+    let worker_b = AutoRagWorker::new(engine.clone(), emb_b.clone());
+    let worker_zero = AutoRagWorker::zero_egress(engine.clone());
+
+    worker_zero.upsert_policy(&pol_a)?;
+    worker_zero.upsert_policy(&pol_b)?;
+    worker_zero.upsert_policy(&pol_zero)?;
+    worker_zero.upsert_policy(&pol_other)?;
+
+    let evt = contracts::auto_rag::AutoRagObjectEvent::from_cloud_event(
+        &s3_ev(
+            "evt-scoped-1",
+            "object.put",
+            1_700_000_070_000,
+            "kb",
+            "docs/spec.md",
+            Some("et-scoped"),
+        ),
+        Some(b"# Spec\nPolicy-scoped Auto-RAG indexing test document.".to_vec()),
+    )?;
+
+    // Non-matching policy returns Ok(None) and invokes zero embeddings.
+    assert!(
+        worker_a
+            .process_event_for_policy(&pol_other, &evt)?
+            .is_none()
+    );
+    assert_eq!(emb_a.2.load(Ordering::Relaxed), 0);
+
+    // Processing pol_a with worker_a touches ONLY pol_a (never pol_b or pol_zero).
+    let out_a = worker_a
+        .process_event_for_policy(&pol_a, &evt)?
+        .expect("matching pol_a outcome");
+    assert!(out_a.succeeded && out_a.indexed_chunks >= 1);
+    assert_eq!(out_a.policy_id, "pol-a");
+    assert!(emb_a.2.load(Ordering::Relaxed) >= 1);
+    assert_eq!(emb_b.2.load(Ordering::Relaxed), 0);
+    assert_eq!(worker_zero.stats("pol-a")?.indexed_objects, 1);
+    assert_eq!(worker_zero.stats("pol-b")?.indexed_objects, 0);
+    assert_eq!(worker_zero.stats("pol-zero")?.indexed_objects, 0);
+
+    // Processing pol_b with worker_b touches ONLY pol_b with 3-dim embeddings.
+    let out_b = worker_b
+        .process_event_for_policy(&pol_b, &evt)?
+        .expect("matching pol_b outcome");
+    assert!(out_b.succeeded && out_b.indexed_chunks >= 1);
+    assert_eq!(out_b.policy_id, "pol-b");
+    assert!(emb_b.2.load(Ordering::Relaxed) >= 1);
+    assert_eq!(worker_zero.stats("pol-b")?.indexed_objects, 1);
+    assert_eq!(worker_zero.stats("pol-zero")?.indexed_objects, 0);
+
+    // Processing pol_zero with zero-egress worker succeeds without calling any dense embedder.
+    let emb_a_before = emb_a.2.load(Ordering::Relaxed);
+    let emb_b_before = emb_b.2.load(Ordering::Relaxed);
+    let out_zero = worker_zero
+        .process_event_for_policy(&pol_zero, &evt)?
+        .expect("matching pol_zero outcome");
+    assert!(out_zero.succeeded && out_zero.indexed_chunks >= 1);
+    assert_eq!(emb_a.2.load(Ordering::Relaxed), emb_a_before);
+    assert_eq!(emb_b.2.load(Ordering::Relaxed), emb_b_before);
+    assert_eq!(worker_zero.stats("pol-zero")?.indexed_objects, 1);
+    Ok(())
+}
