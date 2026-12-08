@@ -98,6 +98,9 @@ fn create_with_ownership(
     let token = reserved.creation_token.as_deref().ok_or_else(|| {
         crate::object::storage_error(model::Error::Corruption("missing creation token".into()))
     })?;
+    let attempt_id = reserved.attempt_id.ok_or_else(|| {
+        crate::object::storage_error(model::Error::Corruption("missing attempt id".into()))
+    })?;
     let created = match dir.create(Create {
         kind: Kind::Bucket,
         name: name.to_owned(),
@@ -110,12 +113,18 @@ fn create_with_ownership(
         Ok(created) => created,
         Err(err) => {
             if matches!(err.kind(), model::ErrorKind::InvalidArgument) {
-                let _ = store.abort_bucket_owner_create(name, reserved.generation, token);
+                let _ =
+                    store.abort_bucket_owner_create(name, reserved.generation, attempt_id, token);
             } else {
                 // Catalog may have durably persisted a pending `creating` record with `token`.
-                // Release the lease so an immediate retry can resume with the same `token`
-                // instead of discarding it and wedging the catalog.
-                let _ = store.release_bucket_owner_create_lease(name, reserved.generation, token);
+                // Release the lease (fenced by `attempt_id`) so an immediate retry can resume with
+                // the same `token` without clearing a newer attempt's live lease.
+                let _ = store.release_bucket_owner_create_lease(
+                    name,
+                    reserved.generation,
+                    attempt_id,
+                    token,
+                );
             }
             return Err(crate::object::storage_error(err));
         }
@@ -125,7 +134,7 @@ fn create_with_ownership(
         if created.creation_token.as_deref() == Some(token) {
             let _ = dir.delete(Kind::Bucket, name, created.revision);
         }
-        let _ = store.abort_bucket_owner_create(name, reserved.generation, token);
+        let _ = store.abort_bucket_owner_create(name, reserved.generation, attempt_id, token);
         return Err(crate::object::storage_error(err));
     }
     Ok(())
@@ -408,7 +417,7 @@ mod tests {
         dir.delete(Kind::Bucket, "race", published1.revision)
             .unwrap();
         store
-            .abort_bucket_owner_create("race", r1.generation, &t1)
+            .abort_bucket_owner_create("race", r1.generation, r1.attempt_id.unwrap(), &t1)
             .unwrap();
         // Create 2's reservation (gen=2, token=t2) is untouched by Create 1's abort.
         let still_r2 = store.get_bucket_owner_record("race").unwrap().unwrap();
@@ -597,6 +606,51 @@ mod tests {
                 .unwrap()
                 .owner_namespace,
             "team-a"
+        );
+    }
+
+    #[test]
+    fn stale_create_attempt_release_and_abort_leave_replacement_lease_intact() {
+        let store = authz_store();
+
+        // Attempt 1 (team-a) reserves (gen=1, attempt=1, token=t1) at t=1_000.
+        let r1 = store
+            .reserve_bucket_owner_at("fenced", "team-a", None, 1_000, 30_000)
+            .unwrap();
+        let t1 = r1.creation_token.clone().unwrap();
+        let a1 = r1.attempt_id.unwrap();
+
+        // Lease expires at t=35_000; same-owner retry (Attempt 2) preserves (gen=1, token=t1)
+        // while advancing attempt_id=2 and setting a fresh live lease (until t=65_000).
+        let r2 = store
+            .reserve_bucket_owner_at("fenced", "team-a", None, 35_000, 30_000)
+            .unwrap();
+        assert_eq!(r2.generation, r1.generation);
+        assert_eq!(r2.creation_token.as_deref(), Some(t1.as_str()));
+        assert_ne!(r2.attempt_id, r1.attempt_id);
+        let live_lease = r2.lease_expires_at_ms;
+
+        // Delayed failure from stale Attempt 1 tries BOTH release_lease and abort with (gen=1, a1, t1).
+        store
+            .release_bucket_owner_create_lease("fenced", r1.generation, a1, &t1)
+            .unwrap();
+        store
+            .abort_bucket_owner_create("fenced", r1.generation, a1, &t1)
+            .unwrap();
+
+        // Attempt 2's reservation, attempt_id, and live lease MUST remain completely intact!
+        let current = store.get_bucket_owner_record("fenced").unwrap().unwrap();
+        assert_eq!(current.state, BucketOwnerState::Creating);
+        assert_eq!(current.generation, r2.generation);
+        assert_eq!(current.attempt_id, r2.attempt_id);
+        assert_eq!(current.creation_token.as_deref(), Some(t1.as_str()));
+        assert_eq!(current.lease_expires_at_ms, live_lease);
+
+        // Because Attempt 2's lease is still live at t=40_000, a competing create is still blocked.
+        assert!(
+            store
+                .reserve_bucket_owner_at("fenced", "team-b", None, 40_000, 30_000)
+                .is_err()
         );
     }
 }

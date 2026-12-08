@@ -232,11 +232,13 @@ impl AuthzStore {
 
     /// Release the in-flight lease on a `Creating` reservation while preserving its
     /// `(generation, creation_token, owner_namespace)` when catalog creation fails after the
-    /// catalog may have durably persisted a pending `creating` record.
+    /// catalog may have durably persisted a pending `creating` record. Fenced by `attempt_id` so
+    /// a delayed failure from a superseded attempt cannot clear a replacement attempt's lease.
     pub fn release_bucket_owner_create_lease(
         &self,
         bucket: &str,
         generation: u64,
+        attempt_id: u64,
         creation_token: &str,
     ) -> Result<()> {
         validate_bucket_name(bucket)?;
@@ -253,6 +255,7 @@ impl AuthzStore {
                 };
                 if rec.generation != generation
                     || rec.state != BucketOwnerState::Creating
+                    || rec.attempt_id != Some(attempt_id)
                     || rec.creation_token.as_deref() != Some(creation_token)
                 {
                     return Ok(CasStep::Done(()));
@@ -271,12 +274,13 @@ impl AuthzStore {
         )
     }
 
-    /// Roll back an uncommitted `Creating` reservation ONLY if `(generation, creation_token)`
-    /// still matches. No-op if superseded.
+    /// Roll back an uncommitted `Creating` reservation ONLY if `(generation, attempt_id,
+    /// creation_token)` still matches. No-op if superseded.
     pub fn abort_bucket_owner_create(
         &self,
         bucket: &str,
         generation: u64,
+        attempt_id: u64,
         creation_token: &str,
     ) -> Result<()> {
         validate_bucket_name(bucket)?;
@@ -293,6 +297,7 @@ impl AuthzStore {
                 };
                 if rec.generation != generation
                     || rec.state != BucketOwnerState::Creating
+                    || rec.attempt_id != Some(attempt_id)
                     || rec.creation_token.as_deref() != Some(creation_token)
                 {
                     return Ok(CasStep::Done(()));
