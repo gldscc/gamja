@@ -159,18 +159,44 @@ where
             Ok(Response::empty(NO_CONTENT))
         }
         LambdaRoute::ListTags { name } => Response::json(OK, &service.list_tags(ns, &name).await?),
+        LambdaRoute::PutFunctionEventInvokeConfig { target, request } => Response::json(
+            OK,
+            &service
+                .put_event_invoke_config(ns, &target, request)
+                .await?,
+        ),
+        LambdaRoute::GetFunctionEventInvokeConfig(target) => {
+            Response::json(OK, &service.get_event_invoke_config(ns, &target).await?)
+        }
+        LambdaRoute::UpdateFunctionEventInvokeConfig { target, request } => Response::json(
+            OK,
+            &service
+                .update_event_invoke_config(ns, &target, request)
+                .await?,
+        ),
+        LambdaRoute::DeleteFunctionEventInvokeConfig(target) => {
+            service.delete_event_invoke_config(ns, &target).await?;
+            Ok(Response::empty(NO_CONTENT))
+        }
+        LambdaRoute::ListFunctionEventInvokeConfigs { name, page } => Response::json(
+            OK,
+            &service.list_event_invoke_configs(ns, &name, page).await?,
+        ),
     }
 }
 
 fn invoke_response(output: InvokeOutput) -> LambdaResult<LambdaHttpResponse> {
-    let InvokeOutput::Completed {
-        payload,
-        executed_version,
-        function_error,
-        log_result,
-    } = output
-    else {
-        return Ok(LambdaHttpResponse::empty(StatusCode::NO_CONTENT));
+    let (payload, executed_version, function_error, log_result) = match output {
+        InvokeOutput::Validated => return Ok(LambdaHttpResponse::empty(StatusCode::NO_CONTENT)),
+        InvokeOutput::Accepted { .. } => {
+            return Ok(LambdaHttpResponse::empty(StatusCode::ACCEPTED));
+        }
+        InvokeOutput::Completed {
+            payload,
+            executed_version,
+            function_error,
+            log_result,
+        } => (payload, executed_version, function_error, log_result),
     };
     let text = |value: &str| {
         HeaderValue::from_str(value)

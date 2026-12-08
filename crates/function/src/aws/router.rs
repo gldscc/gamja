@@ -8,8 +8,9 @@ use super::{
     error::{LambdaError, LambdaResult},
     types::{
         CreateAliasRequest, CreateFunctionRequest, InvocationType, LogType, PublishVersionRequest,
-        TagResourceRequest, UpdateAliasRequest, UpdateFunctionCodeRequest,
-        UpdateFunctionConfigurationRequest,
+        PutFunctionEventInvokeConfigRequest, TagResourceRequest, UpdateAliasRequest,
+        UpdateFunctionCodeRequest, UpdateFunctionConfigurationRequest,
+        UpdateFunctionEventInvokeConfigRequest,
     },
     validation::{
         FunctionTarget, Qualifier, function_arn, parse_function_target, parse_max_items,
@@ -31,6 +32,7 @@ pub const PASS_ROLE_ACTION: &str = "iam:PassRole";
 pub const LAMBDA_SERVICE_PRINCIPAL: &str = "lambda.amazonaws.com";
 
 const FUNCTIONS_PREFIX: &str = "/2015-03-31/functions";
+const EVENT_INVOKE_FUNCTIONS_PREFIX: &str = "/2019-09-25/functions";
 const TAGS_PREFIX: &str = "/2017-03-31/tags";
 
 /// IAM checks that must all pass before a request executes.
@@ -113,6 +115,20 @@ pub enum LambdaRoute {
     ListTags {
         name: String,
     },
+    PutFunctionEventInvokeConfig {
+        target: FunctionTarget,
+        request: PutFunctionEventInvokeConfigRequest,
+    },
+    GetFunctionEventInvokeConfig(FunctionTarget),
+    UpdateFunctionEventInvokeConfig {
+        target: FunctionTarget,
+        request: UpdateFunctionEventInvokeConfigRequest,
+    },
+    DeleteFunctionEventInvokeConfig(FunctionTarget),
+    ListFunctionEventInvokeConfigs {
+        name: String,
+        page: ListPage<String>,
+    },
 }
 
 impl LambdaRoute {
@@ -128,7 +144,10 @@ impl LambdaRoute {
             | Self::UpdateAlias { .. }
             | Self::DeleteAlias { .. }
             | Self::TagResource { .. }
-            | Self::UntagResource { .. } => true,
+            | Self::UntagResource { .. }
+            | Self::PutFunctionEventInvokeConfig { .. }
+            | Self::UpdateFunctionEventInvokeConfig { .. }
+            | Self::DeleteFunctionEventInvokeConfig(_) => true,
             Self::ListFunctions(_)
             | Self::GetFunction(_)
             | Self::GetFunctionConfiguration(_)
@@ -136,7 +155,9 @@ impl LambdaRoute {
             | Self::ListAliases { .. }
             | Self::GetAlias { .. }
             | Self::Invoke { .. }
-            | Self::ListTags { .. } => false,
+            | Self::ListTags { .. }
+            | Self::GetFunctionEventInvokeConfig(_)
+            | Self::ListFunctionEventInvokeConfigs { .. } => false,
         }
     }
 }
@@ -190,6 +211,8 @@ pub fn classify_request(
     let (action, resource_arn, pass_role_arn, route) =
         if let Some(segments) = decode_segments(path, FUNCTIONS_PREFIX)? {
             parser.function_route(&segments)?
+        } else if let Some(segments) = decode_segments(path, EVENT_INVOKE_FUNCTIONS_PREFIX)? {
+            parser.event_invoke_config_route(&segments)?
         } else if let Some(segments) = decode_segments(path, TAGS_PREFIX)? {
             parser.tag_route(&segments)?
         } else {
@@ -352,6 +375,43 @@ impl RouteParser<'_> {
                         LambdaRoute::DeleteAlias { name, alias }
                     }),
                 }
+            }
+            _ => Err(unknown_operation()),
+        }
+    }
+
+    fn event_invoke_config_route(&self, segments: &[String]) -> LambdaResult<ParsedRoute> {
+        let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
+        match (self.req.method.as_str(), segments.as_slice()) {
+            ("PUT", [name, "event-invoke-config"]) => {
+                let request = parse_body(&self.req.body)?;
+                self.qualified(action::PUT_FUNCTION_EVENT_INVOKE_CONFIG, name, |target| {
+                    LambdaRoute::PutFunctionEventInvokeConfig { target, request }
+                })
+            }
+            ("GET", [name, "event-invoke-config"]) => self.qualified(
+                action::GET_FUNCTION_EVENT_INVOKE_CONFIG,
+                name,
+                LambdaRoute::GetFunctionEventInvokeConfig,
+            ),
+            ("POST", [name, "event-invoke-config"]) => {
+                let request = parse_body(&self.req.body)?;
+                self.qualified(
+                    action::UPDATE_FUNCTION_EVENT_INVOKE_CONFIG,
+                    name,
+                    |target| LambdaRoute::UpdateFunctionEventInvokeConfig { target, request },
+                )
+            }
+            ("DELETE", [name, "event-invoke-config"]) => self.qualified(
+                action::DELETE_FUNCTION_EVENT_INVOKE_CONFIG,
+                name,
+                LambdaRoute::DeleteFunctionEventInvokeConfig,
+            ),
+            ("GET", [name, "event-invoke-config", "list"]) => {
+                let page = self.page(|m| Qualifier::parse(m).map(|q| q.to_string()))?;
+                self.unqualified(action::LIST_FUNCTION_EVENT_INVOKE_CONFIGS, name, |name| {
+                    LambdaRoute::ListFunctionEventInvokeConfigs { name, page }
+                })
             }
             _ => Err(unknown_operation()),
         }

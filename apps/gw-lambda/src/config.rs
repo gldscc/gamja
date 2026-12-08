@@ -47,6 +47,7 @@ pub struct LambdaGatewayConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct RuntimeSettings {
     pub max_isolates: usize,
+    pub max_async_workers: usize,
     pub max_memory_mb: u32,
     pub max_timeout_seconds: u64,
     pub code_cache_bytes: u64,
@@ -57,6 +58,7 @@ impl Default for RuntimeSettings {
         let policy = RuntimePolicyConfig::default();
         Self {
             max_isolates: policy.max_isolates,
+            max_async_workers: 2,
             max_memory_mb: policy.max_memory_mb,
             max_timeout_seconds: policy.max_timeout_seconds,
             code_cache_bytes: policy.code_cache_bytes,
@@ -131,6 +133,13 @@ impl Default for LambdaGatewayConfig {
 }
 
 impl LambdaGatewayConfig {
+    pub fn effective_async_workers(&self) -> usize {
+        self.runtime
+            .max_async_workers
+            .min(self.runtime.max_isolates)
+            .max(1)
+    }
+
     pub fn runtime_policy(&self) -> RuntimePolicyConfig {
         RuntimePolicyConfig {
             max_isolates: self.runtime.max_isolates,
@@ -260,6 +269,11 @@ impl LambdaGatewayConfig {
         if self.runtime.max_isolates >= self.max_blocking_workers {
             return Err(Error::InvalidArgument(
                 "runtime.max_isolates must be less than max_blocking_workers".into(),
+            ));
+        }
+        if !(1..=256).contains(&self.runtime.max_async_workers) {
+            return Err(Error::InvalidArgument(
+                "runtime.max_async_workers must be between 1 and 256".into(),
             ));
         }
         if self.region.is_empty() || self.region.len() > 64 {
