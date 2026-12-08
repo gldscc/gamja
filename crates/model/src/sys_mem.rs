@@ -97,14 +97,10 @@ pub fn detect() -> SystemMemory {
     }
 }
 
-/// Parse Linux cgroup v2 `memory.max` content, ignoring `"max"` and invalid/zero entries.
+/// Parse a finite Linux cgroup v2 `memory.max` value. The token `max` means unlimited.
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn parse_cgroup_v2_memory_max(content: &str) -> Option<u64> {
-    let trimmed = content.trim();
-    if trimmed.is_empty() || trimmed == "max" {
-        return None;
-    }
-    trimmed.parse::<u64>().ok().filter(|&bytes| bytes > 0)
+    content.trim().parse().ok()
 }
 
 /// Parse Linux cgroup v1 `memory.limit_in_bytes` content, ignoring unlimited sentinels (`>= 1 << 60`).
@@ -400,22 +396,20 @@ fn walk_cgroup_hierarchy(
         if idx == 0 {
             child_current = level_usage;
         }
-        if let Some(usage) = level_usage {
-            max_descendant_usage = max_descendant_usage.max(usage);
-        }
-
         if let Some(limit) = crate::fs::read_text(&dir.join(limit_file), MAX_PROC_SYS_BYTES)
             .ok()
             .as_deref()
             .and_then(parse_limit)
         {
             effective_limit = Some(effective_limit.map_or(limit, |prev| prev.min(limit)));
-            let effective_usage = level_usage.map_or(max_descendant_usage, |usage| {
-                usage.max(max_descendant_usage)
-            });
-            let level_headroom = limit.saturating_sub(effective_usage);
+            // Each read is a separate sample. Fall back to descendant usage only when
+            // this level's usage is unavailable.
+            let level_headroom = limit.saturating_sub(level_usage.unwrap_or(max_descendant_usage));
             effective_available =
                 Some(effective_available.map_or(level_headroom, |prev| prev.min(level_headroom)));
+        }
+        if let Some(usage) = level_usage {
+            max_descendant_usage = max_descendant_usage.max(usage);
         }
     }
 
@@ -657,7 +651,7 @@ mod tests {
     #[test]
     fn parsers_handle_cgroup_v1_v2_and_proc_meminfo() {
         assert_eq!(parse_cgroup_v2_memory_max("max\n"), None);
-        assert_eq!(parse_cgroup_v2_memory_max("0\n"), None);
+        assert_eq!(parse_cgroup_v2_memory_max("0\n"), Some(0));
         assert_eq!(parse_cgroup_v2_memory_max("536870912\n"), Some(512 * MIB));
         assert_eq!(parse_cgroup_v1_memory_limit(UNLIMITED_V1), None);
         assert_eq!(parse_cgroup_v1_memory_limit("268435456\n"), Some(256 * MIB));
@@ -1002,6 +996,74 @@ malformed line without separator
     }
 
     #[test]
+    fn detect_linux_with_paths_uses_tightest_v2_headroom() {
+        let dir = TempDir::new("linux-v2-headroom");
+        dir.write("proc/meminfo", "MemTotal: 64 GiB\nMemAvailable: 32 GiB\n");
+        dir.write("proc/cgroup", "0::/parent/child\n");
+        dir.write("cgroup/parent/memory.max", &GIB.to_string());
+        dir.write("cgroup/parent/memory.current", &(900 * MIB).to_string());
+        dir.write("cgroup/parent/child/memory.max", "max\n");
+        dir.write(
+            "cgroup/parent/child/memory.current",
+            &(100 * MIB).to_string(),
+        );
+
+        let paths = LinuxSysMemPaths {
+            proc_self_cgroup: &dir.path().join("proc/cgroup"),
+            proc_self_mountinfo: &dir.path().join("proc/mountinfo"),
+            proc_meminfo: &dir.path().join("proc/meminfo"),
+            cgroup_v2_root: &dir.path().join("cgroup"),
+            default_v1_memory_root: &dir.path().join("unused_v1"),
+        };
+        let parent_bound = detect_linux_with_paths(&paths);
+        assert_eq!(parent_bound.cgroup_limit_bytes, Some(GIB));
+        assert_eq!(parent_bound.cgroup_current_bytes, Some(100 * MIB));
+        assert_eq!(parent_bound.total_bytes, GIB);
+        assert_eq!(parent_bound.available_bytes, 124 * MIB);
+
+        dir.write("cgroup/parent/child/memory.max", &(512 * MIB).to_string());
+        let parent_bound = detect_linux_with_paths(&paths);
+        assert_eq!(parent_bound.cgroup_limit_bytes, Some(512 * MIB));
+        assert_eq!(parent_bound.available_bytes, 124 * MIB);
+
+        dir.write("cgroup/parent/child/memory.max", &(200 * MIB).to_string());
+        let child_bound = detect_linux_with_paths(&paths);
+        assert_eq!(child_bound.cgroup_limit_bytes, Some(200 * MIB));
+        assert_eq!(child_bound.available_bytes, 100 * MIB);
+
+        dir.write("proc/meminfo", "MemTotal: 64 GiB\nMemAvailable: 64 MiB\n");
+        let host_bound = detect_linux_with_paths(&paths);
+        assert_eq!(host_bound.host_total_bytes, Some(64 * GIB));
+        assert_eq!(host_bound.host_available_bytes, Some(64 * MIB));
+        assert_eq!(host_bound.available_bytes, 64 * MIB);
+
+        dir.write("cgroup/parent/memory.max", "0\n");
+        let zero_bound = detect_linux_with_paths(&paths);
+        assert_eq!(zero_bound.cgroup_limit_bytes, Some(0));
+        assert_eq!(zero_bound.total_bytes, 0);
+        assert_eq!(zero_bound.available_bytes, 0);
+    }
+
+    #[test]
+    fn detect_cgroup_v2_uses_readable_ancestor_usage_after_reclaim() {
+        let dir = TempDir::new("v2-reclaimed-usage");
+        dir.write("parent/memory.max", &GIB.to_string());
+        dir.write("parent/child/memory.max", "max\n");
+        dir.write("parent/child/memory.current", &(300 * MIB).to_string());
+        // Usage can fall between the child and parent reads during the walk.
+        dir.write("parent/memory.current", &(200 * MIB).to_string());
+
+        assert_eq!(
+            detect_cgroup_v2_memory(dir.path(), Some("0::/parent/child\n")),
+            CgroupMemoryReading {
+                limit_bytes: Some(GIB),
+                current_bytes: Some(300 * MIB),
+                available_bytes: Some(824 * MIB),
+            }
+        );
+    }
+
+    #[test]
     fn detect_linux_with_paths_caps_available_bytes_by_tightest_ancestor_headroom() {
         let dir = TempDir::new("linux-v1-shared-parent");
         let v2_root = dir.path().join("cgroup_v2");
@@ -1278,10 +1340,8 @@ malformed line without separator
         let mem = detect();
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
-            assert!(mem.total_bytes > 0);
-            assert!(mem.available_bytes > 0);
             assert!(mem.available_bytes <= mem.total_bytes);
-            assert!(mem.host_total_bytes.is_some());
+            assert!(mem.host_total_bytes.is_some_and(|total| total > 0));
         }
         let _ = mem;
     }
