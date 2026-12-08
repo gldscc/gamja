@@ -76,6 +76,12 @@ pub trait KvDurabilityPort: Send + Sync {
         Ok(())
     }
 
+    /// Returns `true` when [`Self::commit_kv_ops`] replicates and projects batches onto the
+    /// backing `Store` (e.g., Tier-1 quorum runtime), or `false` when standalone/no-op.
+    fn is_replicated(&self) -> bool {
+        false
+    }
+
     /// Commit a `TKV1` binary KV batch through writer fencing and Tier-1 quorum replication.
     ///
     /// Returns `Ok(true)` when the port replicated and projected the batch onto the shard `Store`,

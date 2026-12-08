@@ -1117,3 +1117,430 @@ async fn upgrade_from_pre_pr460_sqs_tables_preserves_queues_dlq_and_move_tasks()
         engine.shutdown().await;
     }
 }
+
+fn open_shared_engines(
+    dir: &tempfile::TempDir,
+    slab: Arc<TestSlab>,
+    count: usize,
+) -> (Arc<Store>, Arc<TableEngine>, Vec<Arc<SqsEngine>>) {
+    let img = dir.path().join("sqs-shared.img");
+    let store = Arc::new(
+        Store::new(
+            Group::create_image(img, 64 << 20).unwrap(),
+            Limits::default(),
+        )
+        .unwrap(),
+    );
+    let table = Arc::new(TableEngine::new(Arc::clone(&store), slab.clone()));
+    let ensure: Arc<dyn PlatformTableEnsurePort> = table.clone();
+    let table_port: Arc<dyn TablePort> = table.clone();
+    let engines = (0..count)
+        .map(|_| {
+            SqsEngine::open(
+                Arc::clone(&store),
+                slab.clone(),
+                Arc::clone(&table_port),
+                Arc::clone(&ensure),
+                SqsConfig {
+                    purge_cooldown_secs: 0,
+                    ..SqsConfig::default()
+                },
+            )
+        })
+        .collect();
+    (store, table, engines)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fifo_concurrent_queue_wide_dedup_across_separate_engines_and_slab_rollback() {
+    let dir = tempfile::tempdir().unwrap();
+    let slab = TestSlab::new();
+    let (store, _table, engines) = open_shared_engines(&dir, slab.clone(), 4);
+
+    let created = engines[0]
+        .create_queue(&CreateQueueReq {
+            queue_name: "concurrent-qwide.fifo".into(),
+            attributes: BTreeMap::from([
+                ("FifoQueue".into(), "true".into()),
+                ("DeduplicationScope".into(), "queue".into()),
+            ]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // Warm all 4 separate QueueRuntime instances before synchronizing the send race.
+    for eng in &engines {
+        let _ = eng
+            .get_queue_attributes(&GetQueueAttributesReq {
+                queue_url: created.queue_url.clone(),
+                attribute_names: vec!["ApproximateNumberOfMessages".into()],
+            })
+            .await
+            .unwrap();
+    }
+
+    // Use a >4 KiB body so losing writers also prove ScopedSlabWrite rollback (0 leaked extents).
+    let spilled_body = "Z".repeat(8 * 1024);
+    let barrier = Arc::new(tokio::sync::Barrier::new(engines.len()));
+    let mut handles = Vec::new();
+    for (idx, eng) in engines.iter().enumerate() {
+        let eng = Arc::clone(eng);
+        let url = created.queue_url.clone();
+        let body = spilled_body.clone();
+        let barrier = Arc::clone(&barrier);
+        handles.push(tokio::spawn(async move {
+            barrier.wait().await;
+            eng.send_message(&SendMessageReq {
+                queue_url: url,
+                message_body: body,
+                // Different groups still collide under queue-wide deduplication scope.
+                message_group_id: Some(format!("grp-{idx}")),
+                message_deduplication_id: Some("dedup-qwide-1".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+        }));
+    }
+
+    let mut responses = Vec::new();
+    for h in handles {
+        responses.push(h.await.unwrap());
+    }
+    let winner = &responses[0];
+    assert!(winner.sequence_number.is_some());
+    for resp in &responses[1..] {
+        assert_eq!(resp.message_id, winner.message_id);
+        assert_eq!(resp.sequence_number, winner.sequence_number);
+        assert_eq!(resp.md5_of_message_body, winner.md5_of_message_body);
+    }
+
+    // Durable store must hold exactly 1 message and 1 dedup record; SlabPort must have 1 live blob.
+    let cell_store = sqs::cell::store::CellDurableStore::new(Arc::clone(&store), slab.clone());
+    let qhash = sqs::cell::store::queue_hash("root/concurrent-qwide.fifo");
+    let (msgs, dedups) = cell_store.scan_queue_records(&qhash).unwrap();
+    assert_eq!(
+        msgs.len(),
+        1,
+        "durable store must contain exactly 1 message"
+    );
+    assert_eq!(msgs[0].message_id, winner.message_id);
+    assert_eq!(dedups.len(), 1);
+    let (_, _, _, live_blobs) = slab.stats();
+    assert_eq!(
+        live_blobs, 1,
+        "losing writers must roll back staged slab extents"
+    );
+
+    // In-memory consistency: across all 4 engines, exactly 1 engine holds the 1 winning message
+    // and the 3 losing engines hold 0 phantom messages.
+    let mut received_total = Vec::new();
+    let mut non_empty_engines = 0usize;
+    for eng in &engines {
+        let attrs = eng
+            .get_queue_attributes(&GetQueueAttributesReq {
+                queue_url: created.queue_url.clone(),
+                attribute_names: vec!["ApproximateNumberOfMessages".into()],
+            })
+            .await
+            .unwrap();
+        let rec = eng
+            .receive_message(&ReceiveMessageReq {
+                queue_url: created.queue_url.clone(),
+                max_number_of_messages: Some(10),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        if !rec.messages.is_empty() {
+            non_empty_engines += 1;
+            assert_eq!(
+                attrs
+                    .attributes
+                    .get("ApproximateNumberOfMessages")
+                    .map(String::as_str),
+                Some("1")
+            );
+            assert_eq!(rec.messages.len(), 1);
+            received_total.extend(rec.messages);
+        } else {
+            assert_eq!(
+                attrs
+                    .attributes
+                    .get("ApproximateNumberOfMessages")
+                    .map(String::as_str),
+                Some("0")
+            );
+        }
+    }
+    assert_eq!(non_empty_engines, 1);
+    assert_eq!(received_total.len(), 1);
+    assert_eq!(received_total[0].message_id, winner.message_id);
+    assert_eq!(received_total[0].body, spilled_body);
+
+    for eng in engines {
+        eng.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fifo_concurrent_message_group_dedup_and_different_group_isolation() {
+    let dir = tempfile::tempdir().unwrap();
+    let slab = TestSlab::new();
+    let (store, _table, engines) = open_shared_engines(&dir, slab.clone(), 4);
+
+    let created = engines[0]
+        .create_queue(&CreateQueueReq {
+            queue_name: "concurrent-mgroup.fifo".into(),
+            attributes: BTreeMap::from([
+                ("FifoQueue".into(), "true".into()),
+                ("DeduplicationScope".into(), "messageGroup".into()),
+            ]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    for eng in &engines {
+        let _ = eng
+            .get_queue_attributes(&GetQueueAttributesReq {
+                queue_url: created.queue_url.clone(),
+                attribute_names: vec!["ApproximateNumberOfMessages".into()],
+            })
+            .await
+            .unwrap();
+    }
+
+    let barrier = Arc::new(tokio::sync::Barrier::new(engines.len()));
+    let mut handles = Vec::new();
+    for (idx, eng) in engines.iter().enumerate() {
+        let eng = Arc::clone(eng);
+        let url = created.queue_url.clone();
+        let barrier = Arc::clone(&barrier);
+        handles.push(tokio::spawn(async move {
+            barrier.wait().await;
+            eng.send_message(&SendMessageReq {
+                queue_url: url,
+                message_body: format!("same-group-body-{idx}"),
+                message_group_id: Some("grp-A".into()),
+                message_deduplication_id: Some("shared-dedup".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+        }));
+    }
+
+    let mut responses = Vec::new();
+    for h in handles {
+        responses.push(h.await.unwrap());
+    }
+    let winner_a = &responses[0];
+    for resp in &responses[1..] {
+        assert_eq!(resp.message_id, winner_a.message_id);
+        assert_eq!(resp.sequence_number, winner_a.sequence_number);
+    }
+
+    // Same MessageDeduplicationId in a DIFFERENT MessageGroupId MUST succeed independently.
+    let group_b = engines[0]
+        .send_message(&SendMessageReq {
+            queue_url: created.queue_url.clone(),
+            message_body: "other-group-body".into(),
+            message_group_id: Some("grp-B".into()),
+            message_deduplication_id: Some("shared-dedup".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_ne!(group_b.message_id, winner_a.message_id);
+
+    let cell_store = sqs::cell::store::CellDurableStore::new(Arc::clone(&store), slab);
+    let qhash = sqs::cell::store::queue_hash("root/concurrent-mgroup.fifo");
+    let (msgs, dedups) = cell_store.scan_queue_records(&qhash).unwrap();
+    assert_eq!(msgs.len(), 2, "one message per distinct messageGroup");
+    assert_eq!(dedups.len(), 2, "one dedup key per distinct messageGroup");
+    assert!(msgs.iter().any(|m| m.message_id == winner_a.message_id));
+    assert!(msgs.iter().any(|m| m.message_id == group_b.message_id));
+
+    for eng in engines {
+        eng.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fifo_concurrent_expired_dedup_window_replacement_across_separate_engines() {
+    let dir = tempfile::tempdir().unwrap();
+    let slab = TestSlab::new();
+    let (store, _table, engines) = open_shared_engines(&dir, slab.clone(), 4);
+
+    let created = engines[0]
+        .create_queue(&CreateQueueReq {
+            queue_name: "expired-race.fifo".into(),
+            attributes: BTreeMap::from([("FifoQueue".into(), "true".into())]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // Warm all 4 QueueRuntimes BEFORE seeding the expired dedup record (QueueRuntime::open
+    // purges expired dedup keys on startup, and warming ensures all 4 runtimes start empty).
+    for eng in &engines {
+        let _ = eng
+            .get_queue_attributes(&GetQueueAttributesReq {
+                queue_url: created.queue_url.clone(),
+                attribute_names: vec!["ApproximateNumberOfMessages".into()],
+            })
+            .await
+            .unwrap();
+    }
+
+    // Seed an already-expired dedup record directly in the shared durable store.
+    let qhash = sqs::cell::store::queue_hash("root/expired-race.fifo");
+    let dkey = sqs::cell::store::dedup_key(&qhash, "", "exp-dedup-id");
+    let expired = sqs::cell::codec::CellKvRecord::Dedup(sqs::cell::codec::StoredDedupRecord {
+        expires_at_ms: model::time::now_ms().saturating_sub(1),
+        message_id: "expired-msg-id".into(),
+        sequence_number: Some("00000000000000000001".into()),
+        md5_of_body: "0".repeat(32),
+        md5_of_attributes: None,
+        md5_of_system_attributes: None,
+    });
+    let encoded = sqs::cell::codec::encode_cell_record(&expired).unwrap();
+    store.put_kv(&dkey, &encoded).unwrap();
+
+    let barrier = Arc::new(tokio::sync::Barrier::new(engines.len()));
+    let mut handles = Vec::new();
+    for (idx, eng) in engines.iter().enumerate() {
+        let eng = Arc::clone(eng);
+        let url = created.queue_url.clone();
+        let barrier = Arc::clone(&barrier);
+        handles.push(tokio::spawn(async move {
+            barrier.wait().await;
+            eng.send_message(&SendMessageReq {
+                queue_url: url,
+                message_body: format!("post-expiry-body-{idx}"),
+                message_group_id: Some("grp-exp".into()),
+                message_deduplication_id: Some("exp-dedup-id".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+        }));
+    }
+
+    let mut responses = Vec::new();
+    for h in handles {
+        responses.push(h.await.unwrap());
+    }
+    let winner = &responses[0];
+    assert_ne!(winner.message_id, "expired-msg-id");
+    for resp in &responses[1..] {
+        assert_eq!(resp.message_id, winner.message_id);
+        assert_eq!(resp.sequence_number, winner.sequence_number);
+    }
+
+    let cell_store = sqs::cell::store::CellDurableStore::new(Arc::clone(&store), slab);
+    let (msgs, _) = cell_store.scan_queue_records(&qhash).unwrap();
+    assert_eq!(
+        msgs.len(),
+        1,
+        "expired replacement race must enqueue exactly 1 message"
+    );
+    assert_eq!(msgs[0].message_id, winner.message_id);
+
+    let live_dedup = cell_store.get_dedup(&dkey).unwrap().unwrap();
+    assert_eq!(live_dedup.message_id, winner.message_id);
+    assert!(live_dedup.expires_at_ms > model::time::now_ms());
+
+    // Across all 4 engines, receiving yields only the single winning message.
+    let mut total_received = 0usize;
+    for eng in &engines {
+        let rec = eng
+            .receive_message(&ReceiveMessageReq {
+                queue_url: created.queue_url.clone(),
+                max_number_of_messages: Some(10),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        total_received += rec.messages.len();
+    }
+    assert_eq!(total_received, 1);
+
+    for eng in engines {
+        eng.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fifo_concurrent_send_message_batch_deduplicates_atomically() {
+    let dir = tempfile::tempdir().unwrap();
+    let slab = TestSlab::new();
+    let (store, _table, engines) = open_shared_engines(&dir, slab.clone(), 2);
+
+    let created = engines[0]
+        .create_queue(&CreateQueueReq {
+            queue_name: "batch-dedup.fifo".into(),
+            attributes: BTreeMap::from([("FifoQueue".into(), "true".into())]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let mut handles = Vec::new();
+    for eng in &engines {
+        let eng = Arc::clone(eng);
+        let url = created.queue_url.clone();
+        let barrier = Arc::clone(&barrier);
+        handles.push(tokio::spawn(async move {
+            barrier.wait().await;
+            eng.send_message_batch(&SendMessageBatchReq {
+                queue_url: url,
+                entries: vec![
+                    SendMessageBatchEntry {
+                        id: "e1".into(),
+                        message_body: "payload-a".into(),
+                        message_group_id: Some("g1".into()),
+                        message_deduplication_id: Some("batch-dup-1".into()),
+                        ..Default::default()
+                    },
+                    SendMessageBatchEntry {
+                        id: "e2".into(),
+                        message_body: "payload-a-dup".into(),
+                        message_group_id: Some("g1".into()),
+                        message_deduplication_id: Some("batch-dup-1".into()),
+                        ..Default::default()
+                    },
+                ],
+            })
+            .await
+            .unwrap()
+        }));
+    }
+
+    let b0 = handles.remove(0).await.unwrap();
+    let b1 = handles.remove(0).await.unwrap();
+    assert!(b0.failed.is_empty());
+    assert!(b1.failed.is_empty());
+    assert_eq!(b0.successful.len(), 2);
+    assert_eq!(b1.successful.len(), 2);
+
+    let win_id = &b0.successful[0].message_id;
+    let win_seq = &b0.successful[0].sequence_number;
+    for entry in b0.successful.iter().chain(b1.successful.iter()) {
+        assert_eq!(&entry.message_id, win_id);
+        assert_eq!(&entry.sequence_number, win_seq);
+    }
+
+    let cell_store = sqs::cell::store::CellDurableStore::new(Arc::clone(&store), slab);
+    let qhash = sqs::cell::store::queue_hash("root/batch-dedup.fifo");
+    let (msgs, _) = cell_store.scan_queue_records(&qhash).unwrap();
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(&msgs[0].message_id, win_id);
+
+    for eng in engines {
+        eng.shutdown().await;
+    }
+}

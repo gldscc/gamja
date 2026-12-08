@@ -17,8 +17,8 @@ use crate::{
     device::Group,
     fault::{WritePhase, must_fence},
     transaction::{
-        LOCK_LEVEL_DELTA_OVERLAY, OverlayWriteGuard, Store, Transaction, fenced, lock_error,
-        overlay_wal,
+        LOCK_LEVEL_DELTA_OVERLAY, OverlayWriteGuard, Snapshot, Store, Transaction, fenced,
+        lock_error, overlay_wal,
     },
 };
 
@@ -30,6 +30,25 @@ fn apply_kv_ops_to_transaction(tx: &mut Transaction<'_>, ops: &[KvOp<'_>]) -> Re
         }
     }
     Ok(())
+}
+
+fn evaluate_guard_predicate(
+    snap: &Snapshot,
+    guard_key: &[u8],
+    predicate: impl FnOnce(Option<&[u8]>) -> Result<bool>,
+) -> Result<bool> {
+    let mut predicate = Some(predicate);
+    let hit = snap.get_with(guard_key, |slice| match predicate.take() {
+        Some(f) => f(Some(slice)),
+        None => Ok(false),
+    })?;
+    match hit {
+        Some(allowed) => Ok(allowed),
+        None => match predicate.take() {
+            Some(f) => f(None),
+            None => Ok(false),
+        },
+    }
 }
 
 fn validate_and_measure_ops(ops: &[KvOp<'_>]) -> Result<(usize, Option<usize>)> {
@@ -313,6 +332,67 @@ impl Store {
             .submit(self, ops, added_bytes, wal_bytes)
     }
 
+    /// Atomically verify that `guard_key`'s current committed value satisfies `predicate` and,
+    /// if so, commit `ops` in a single atomic RPO=0 WAL epoch (or CoW transaction when oversized).
+    ///
+    /// Returns `Ok(true)` when the condition held and `ops` were durably committed, or
+    /// `Ok(false)` when the condition did not hold (leaving the store unmodified).
+    pub fn commit_kv_ops_if(
+        &self,
+        guard_key: &[u8],
+        predicate: impl FnOnce(Option<&[u8]>) -> Result<bool>,
+        ops: &[KvOp<'_>],
+        timeout: Duration,
+    ) -> Result<bool> {
+        if self.is_fenced() {
+            return Err(fenced());
+        }
+        if guard_key.len() > crate::tree::MAX_KEY_BYTES {
+            return Err(Error::InvalidArgument("kv key exceeds 8192 bytes".into()));
+        }
+        if ops.is_empty() {
+            let snap = self.snapshot()?;
+            return evaluate_guard_predicate(&snap, guard_key, predicate);
+        }
+        if self.inner.reserve_exhausted.load(Ordering::Acquire) {
+            return Err(Error::segment_reserve_exhausted());
+        }
+        let (added_bytes, wal_bytes) = validate_and_measure_ops(ops)?;
+        let Some(_wal_bytes) = wal_bytes else {
+            return self.transaction_wait(timeout, |tx| {
+                let current = tx.get(guard_key)?;
+                if !predicate(current.as_deref())? {
+                    return Ok(false);
+                }
+                apply_kv_ops_to_transaction(tx, ops)?;
+                Ok(true)
+            });
+        };
+        let _guard = self.begin_overlay_write_wait(timeout)?;
+        let state = self.inner.delta_overlay.lock_state(&self.inner)?;
+        let mut state = self.ensure_epoch_lease(state, added_bytes)?;
+        let allowed = match self.snapshot() {
+            Ok(snap) => evaluate_guard_predicate(&snap, guard_key, predicate),
+            Err(err) => Err(err),
+        };
+        match allowed {
+            Ok(true) => {
+                self.commit_locked_overlay_epoch(state, EpochBatch::Borrowed(ops), added_bytes)?;
+                Ok(true)
+            }
+            Ok(false) => {
+                let charged = state.charged();
+                let _ = state.resize_lease_bytes(charged);
+                Ok(false)
+            }
+            Err(err) => {
+                let charged = state.charged();
+                let _ = state.resize_lease_bytes(charged);
+                Err(err)
+            }
+        }
+    }
+
     pub(super) fn publish_overlay_state(&self, state: &DeltaOverlayState) {
         self.inner
             .delta_overlay
@@ -390,8 +470,16 @@ impl Store {
             return Err(fenced());
         }
         let state = self.inner.delta_overlay.lock_state(&self.inner)?;
-        let mut state = self.ensure_epoch_lease(state, added_bytes)?;
+        let state = self.ensure_epoch_lease(state, added_bytes)?;
+        self.commit_locked_overlay_epoch(state, batch, added_bytes)
+    }
 
+    fn commit_locked_overlay_epoch(
+        &self,
+        mut state: OrderedMutexGuard<'_, LOCK_LEVEL_DELTA_OVERLAY, DeltaOverlayState>,
+        batch: EpochBatch<'_>,
+        added_bytes: usize,
+    ) -> Result<()> {
         let batch_wal_bytes = match &batch {
             EpochBatch::Borrowed(ops) => ops
                 .iter()
