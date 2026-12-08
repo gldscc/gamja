@@ -224,6 +224,7 @@ fn service(
         store.clone(),
         ObjectCodeBundleStore::new(objects, DATASET, 1024),
         StubRuntime,
+        Arc::new(NoopAsyncQueue),
     )
     .unwrap();
     (Arc::new(service), store)
@@ -402,6 +403,7 @@ async fn cleanup_survives_outage_and_gateway_restart_on_four_shards() {
             store.clone(),
             DeleteOutage(ObjectCodeBundleStore::new(objects.clone(), DATASET, 1024)),
             StubRuntime,
+            Arc::new(NoopAsyncQueue),
         )
         .unwrap(),
     );

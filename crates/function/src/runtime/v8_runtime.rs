@@ -84,11 +84,40 @@ impl V8FunctionRuntime {
     pub async fn invalidate_credentials(&self, namespace: &str, function_name: &str) {
         self.credentials.invalidate(namespace, function_name).await;
     }
+
+    /// Assume (or return cached) STS execution credentials for `function_name`.
+    /// Shared by V8 invocations and async destination dispatch so invalidation is atomic.
+    pub async fn assume_execution_credentials(
+        &self,
+        namespace: &str,
+        function_name: &str,
+        role_arn: &str,
+        timeout_secs: u32,
+    ) -> LambdaResult<Arc<TemporaryCredentials>> {
+        let session_name = format!("lambda-{}", model::text::truncate_utf8(function_name, 57));
+        self.credentials
+            .get(
+                namespace,
+                function_name,
+                role_arn,
+                &session_name,
+                timeout_secs,
+            )
+            .await
+    }
+
+    pub fn internal_bridge(&self) -> &Arc<dyn InternalPlatformBridge> {
+        &self.bridge
+    }
 }
 
 #[async_trait]
 impl FunctionRuntime for V8FunctionRuntime {
     type Slot = V8ExecutionSlot;
+
+    async fn invalidate_credentials(&self, namespace: &str, function_name: &str) {
+        self.credentials.invalidate(namespace, function_name).await;
+    }
 
     fn acquire_slot(&self) -> LambdaResult<Self::Slot> {
         self.permits

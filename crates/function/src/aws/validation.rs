@@ -12,6 +12,8 @@ use std::{collections::BTreeMap, fmt};
 
 /// Maximum decoded ZIP bundle accepted by direct upload.
 pub const MAX_ZIP_BYTES: usize = 50 * 1024 * 1024;
+/// Maximum payload bytes for asynchronous (`InvocationType=Event`) invocations (256 KiB).
+pub const MAX_ASYNC_PAYLOAD_BYTES: usize = 262_144;
 /// Maximum `X-Amz-Log-Result` tail before base64 encoding.
 pub const MAX_LOG_TAIL_BYTES: usize = 4 * 1024;
 /// Maximum combined environment variable key and value bytes.
@@ -353,4 +355,67 @@ pub fn parse_max_items(raw: Option<&str>) -> LambdaResult<usize> {
                 "Value at 'maxItems' failed to satisfy constraint: Member must be between 1 and {MAX_LIST_MAX_ITEMS}"
             ))
         })
+}
+
+pub fn validate_event_invoke_bounds(
+    max_retry_attempts: u32,
+    max_event_age_secs: u32,
+) -> LambdaResult<()> {
+    use crate::record::{MAX_EVENT_AGE_SECS, MAX_RETRY_ATTEMPTS, MIN_EVENT_AGE_SECS};
+    if max_retry_attempts > MAX_RETRY_ATTEMPTS {
+        return Err(LambdaError::invalid(format!(
+            "Value at 'maximumRetryAttempts' failed to satisfy constraint: Member must be between 0 and {MAX_RETRY_ATTEMPTS}"
+        )));
+    }
+    if !(MIN_EVENT_AGE_SECS..=MAX_EVENT_AGE_SECS).contains(&max_event_age_secs) {
+        return Err(LambdaError::invalid(format!(
+            "Value at 'maximumEventAgeInSeconds' failed to satisfy constraint: Member must be between {MIN_EVENT_AGE_SECS} and {MAX_EVENT_AGE_SECS}"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate and normalize an async `DestinationConfig`, accepting only Gamja/AWS SQS queue ARNs
+/// in the caller's region and namespace (rejecting SNS/EventBridge/Lambda/system queues).
+pub fn validate_destination_config(
+    config: &crate::record::DestinationConfig,
+    region: &str,
+    namespace: &str,
+) -> LambdaResult<crate::record::DestinationConfig> {
+    Ok(crate::record::DestinationConfig {
+        on_success: validate_destination_target(config.on_success.as_ref(), region, namespace)?,
+        on_failure: validate_destination_target(config.on_failure.as_ref(), region, namespace)?,
+    })
+}
+
+fn validate_destination_target(
+    target: Option<&crate::record::DestinationTarget>,
+    region: &str,
+    namespace: &str,
+) -> LambdaResult<Option<crate::record::DestinationTarget>> {
+    let Some(target) = target else {
+        return Ok(None);
+    };
+    let dest = target.destination.trim();
+    if dest.is_empty() {
+        return Ok(None);
+    }
+    let (arn_region, arn_ns, queue_name) = contracts::sqs::parse_queue_arn(dest).map_err(|_| {
+        LambdaError::invalid(format!(
+            "Unsupported or invalid destination ARN '{dest}'; only SQS queue ARNs are supported"
+        ))
+    })?;
+    if contracts::sqs::is_system_queue_name(&queue_name) {
+        return Err(LambdaError::invalid(
+            "Internal system SQS queues cannot be used as async invocation destinations",
+        ));
+    }
+    if arn_region != region || arn_ns != namespace {
+        return Err(LambdaError::invalid(format!(
+            "Destination SQS queue '{dest}' must belong to region '{region}' and namespace '{namespace}'"
+        )));
+    }
+    Ok(Some(crate::record::DestinationTarget {
+        destination: dest.to_owned(),
+    }))
 }

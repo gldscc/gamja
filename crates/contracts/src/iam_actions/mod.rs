@@ -208,6 +208,36 @@ pub const ACTION_CATALOG: &[ActionSpec] = &[
     spec(lambda::TAG_RESOURCE, "function", false, TAG_REQ_KEYS),
     spec(lambda::UNTAG_RESOURCE, "function", false, TAG_REQ_KEYS),
     spec(lambda::LIST_TAGS, "function", true, &[]),
+    spec(
+        lambda::PUT_FUNCTION_EVENT_INVOKE_CONFIG,
+        "function",
+        false,
+        &[],
+    ),
+    spec(
+        lambda::GET_FUNCTION_EVENT_INVOKE_CONFIG,
+        "function",
+        true,
+        &[],
+    ),
+    spec(
+        lambda::UPDATE_FUNCTION_EVENT_INVOKE_CONFIG,
+        "function",
+        false,
+        &[],
+    ),
+    spec(
+        lambda::DELETE_FUNCTION_EVENT_INVOKE_CONFIG,
+        "function",
+        false,
+        &[],
+    ),
+    spec(
+        lambda::LIST_FUNCTION_EVENT_INVOKE_CONFIGS,
+        "function",
+        true,
+        &[],
+    ),
     // dynamodb
     spec(dynamodb::CREATE_TABLE, "table", false, TAG_REQ_KEYS),
     spec(dynamodb::DESCRIBE_TABLE, "table", true, &[]),

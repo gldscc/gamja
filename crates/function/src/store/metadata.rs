@@ -6,7 +6,10 @@ use async_trait::async_trait;
 use contracts::table::{
     ConditionExpr, PlatformTableClient, PutItemReq, ReturnValues, TableKey, TransactWriteAction,
     TransactWriteReq,
-    platform_specs::{lambda_aliases_spec, lambda_functions_spec, lambda_versions_spec},
+    platform_specs::{
+        lambda_aliases_spec, lambda_event_invoke_configs_spec, lambda_functions_spec,
+        lambda_versions_spec,
+    },
 };
 
 use super::{
@@ -17,8 +20,8 @@ use crate::{
     LambdaError, LambdaResult,
     ports::{CleanupIntent, FunctionMetadataStore, Page},
     record::{
-        AliasRecord, CodeUpdate, ConfigurationUpdate, FunctionRecord, FunctionVersionRecord,
-        VersionPublish, VersionRef,
+        AliasRecord, CodeUpdate, ConfigurationUpdate, EventInvokeConfigRecord, FunctionRecord,
+        FunctionVersionRecord, VersionPublish, VersionRef,
     },
 };
 
@@ -30,6 +33,7 @@ pub struct PlatformFunctionMetadataStore {
     pub(super) functions: RowTable,
     pub(super) versions: RowTable,
     pub(super) aliases: RowTable,
+    pub(super) event_invoke_configs: RowTable,
 }
 
 pub(super) struct FunctionKey {
@@ -60,6 +64,16 @@ impl FunctionKey {
     pub fn alias(&self, store: &PlatformFunctionMetadataStore, alias: &str) -> TableKey {
         store.aliases.key(&self.child_partition, alias)
     }
+
+    pub fn event_invoke_config(
+        &self,
+        store: &PlatformFunctionMetadataStore,
+        qualifier: &str,
+    ) -> TableKey {
+        store
+            .event_invoke_configs
+            .key(&self.child_partition, qualifier)
+    }
 }
 
 fn version_key(version: u64) -> String {
@@ -73,6 +87,7 @@ impl PlatformFunctionMetadataStore {
             functions: RowTable::new(&client, lambda_functions_spec())?,
             versions: RowTable::new(&client, lambda_versions_spec())?,
             aliases: RowTable::new(&client, lambda_aliases_spec())?,
+            event_invoke_configs: RowTable::new(&client, lambda_event_invoke_configs_spec())?,
             client,
         })
     }
@@ -425,11 +440,15 @@ impl FunctionMetadataStore for PlatformFunctionMetadataStore {
     ) -> LambdaResult<()> {
         let key = FunctionKey::new(namespace, function_name);
         let alias_key = key.alias(self, alias);
+        let cfg_key = key.event_invoke_config(self, alias);
         self.blocking(move |store| {
             store.retry(|| {
                 let parent = store.require_function(&key)?;
                 let committed = store.transact(
-                    vec![store.aliases.delete(alias_key.clone(), None)],
+                    vec![
+                        store.aliases.delete(alias_key.clone(), None),
+                        store.event_invoke_configs.delete(cfg_key.clone(), None),
+                    ],
                     store.replace_parent(&key, &parent, &parent.record)?,
                 )?;
                 Ok(committed.then_some(()))
@@ -512,5 +531,79 @@ impl FunctionMetadataStore for PlatformFunctionMetadataStore {
 
     async fn ack_cleanup(&self, id: &str) -> LambdaResult<()> {
         self.remove_cleanup(id).await
+    }
+
+    async fn put_event_invoke_config(
+        &self,
+        record: EventInvokeConfigRecord,
+    ) -> LambdaResult<EventInvokeConfigRecord> {
+        self.blocking(move |store| {
+            let key = FunctionKey::new(&record.namespace, &record.function_name);
+            store.put_event_invoke_config_sync(&key, &record)
+        })
+        .await
+    }
+
+    async fn get_event_invoke_config(
+        &self,
+        namespace: &str,
+        function_name: &str,
+        qualifier: &str,
+    ) -> LambdaResult<Option<EventInvokeConfigRecord>> {
+        let key = FunctionKey::new(namespace, function_name).event_invoke_config(self, qualifier);
+        self.blocking(move |store| {
+            Ok(store
+                .event_invoke_configs
+                .read(&store.client, key)?
+                .map(|row| row.record))
+        })
+        .await
+    }
+
+    async fn update_event_invoke_config(
+        &self,
+        record: EventInvokeConfigRecord,
+        expected_revision_id: &str,
+    ) -> LambdaResult<EventInvokeConfigRecord> {
+        let expected = expected_revision_id.to_owned();
+        self.blocking(move |store| {
+            let key = FunctionKey::new(&record.namespace, &record.function_name);
+            store.update_event_invoke_config_sync(&key, &record, &expected)
+        })
+        .await
+    }
+
+    async fn delete_event_invoke_config(
+        &self,
+        namespace: &str,
+        function_name: &str,
+        qualifier: &str,
+    ) -> LambdaResult<()> {
+        let key = FunctionKey::new(namespace, function_name);
+        let qualifier = qualifier.to_owned();
+        self.blocking(move |store| store.delete_event_invoke_config_sync(&key, &qualifier))
+            .await
+    }
+
+    async fn list_event_invoke_configs(
+        &self,
+        namespace: &str,
+        function_name: &str,
+        marker: Option<&str>,
+        max_items: usize,
+    ) -> LambdaResult<Page<EventInvokeConfigRecord>> {
+        let key = FunctionKey::new(namespace, function_name);
+        let marker = marker.map(str::to_owned);
+        self.blocking(move |store| {
+            store.require_function(&key)?;
+            store.event_invoke_configs.page(
+                &store.client,
+                &key.child_partition,
+                marker.as_deref(),
+                max_items,
+                |_| true,
+            )
+        })
+        .await
     }
 }

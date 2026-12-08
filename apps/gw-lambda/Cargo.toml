@@ -18,12 +18,14 @@ http.workspace = true
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["http1", "server"] }
 serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
 tokio = { workspace = true, features = ["fs", "rt", "net", "time", "signal", "sync", "macros"] }
+tokio-util.workspace = true
 toml.workspace = true
 
 [dev-dependencies]
 base64.workspace = true
-serde_json.workspace = true
+parking_lot.workspace = true
 rawzip.workspace = true
 contracts = { path = "../../crates/contracts", features = ["test-support"] }
 tempfile.workspace = true
