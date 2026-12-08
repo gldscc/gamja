@@ -11,6 +11,9 @@ hmac.workspace = true
 parking_lot.workspace = true
 sha2.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["fs"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { workspace = true, features = ["thread", "time"] }
 
