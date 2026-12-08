@@ -84,11 +84,15 @@ impl State {
             self.confirmed.remove(identity);
         }
         self.confirmed.insert(identity);
-        if let Err(error) = self.persist() {
+        if let Err(error) = self
+            .persist()
+            .and_then(|()| self.persistence.put_client_record(identity, id))
+        {
             self.confirmed = before;
             if let Some(client) = self.clients.get_mut(&id) {
                 client.confirmed = was_confirmed;
             }
+            self.mark_fenced();
             return Err(error);
         }
         self.index_client_deadline(id, now);
@@ -100,14 +104,14 @@ impl State {
             self.locks.retain(|_, lock| lock.owner.client != old);
             self.owners.retain(|owner, _| owner.client != old);
             self.close_client_opens(old, fs)?;
-            let _ = self.persistence.remove_client_lease(old_identity);
+            let _ = self.persistence.remove_client_lease(old_identity, old);
         }
         self.clients
             .get_mut(&id)
             .ok_or(NfsError(STALE_CLIENTID))?
             .confirmed = true;
         let ttl = model::time::now_secs().saturating_add(self.lease.as_secs().max(1));
-        let _ = self.persistence.put_client_lease(identity, ttl);
+        let _ = self.persistence.put_client_lease(identity, id, ttl);
         Ok(())
     }
 

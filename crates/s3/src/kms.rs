@@ -264,8 +264,9 @@ impl SseKmsChunkCipher {
     }
 
     fn chunk_aad(&self, chunk_index: u64, is_final: bool) -> Vec<u8> {
-        let mut aad = Vec::with_capacity(self.aad_prefix.len() + 9);
+        let mut aad = Vec::with_capacity(self.aad_prefix.len() + 17);
         aad.extend_from_slice(&self.aad_prefix);
+        aad.extend_from_slice(&self.plaintext_len.to_be_bytes());
         aad.extend_from_slice(&chunk_index.to_be_bytes());
         aad.push(u8::from(is_final));
         aad
@@ -573,6 +574,25 @@ mod tests {
             )
             .await
             .is_err()
+        );
+
+        // Altering metadata plaintext_len must fail closed even on a non-final range read
+        // (chunk 0 alone, without touching the final chunk).
+        let mut tampered_meta = meta.clone();
+        tampered_meta.plaintext_len = (plain_len - 4096) as u64;
+        let tampered_cipher = SseKmsChunkCipher::open_decrypt(
+            kms.as_ref(),
+            "stream-bucket",
+            "big/object.bin",
+            &tampered_meta,
+        )
+        .await
+        .unwrap();
+        let mut chunk0 = ciphertext[..SSE_KMS_CIPHER_CHUNK_BYTES].to_vec();
+        assert!(
+            tampered_cipher
+                .open_chunk_in_place(0, false, &mut chunk0)
+                .is_err()
         );
     }
 }

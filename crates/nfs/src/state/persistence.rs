@@ -11,7 +11,7 @@ use model::{
     ChunkId,
     binary::{Magic, seal_blake3_frame, verify_blake3_frame},
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub const MAX_STATE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_ATOMIC_STATE_BYTES: usize = 60 * 1024;
@@ -20,6 +20,15 @@ const META_EPOCH_KEY: &str = "meta/epoch";
 const CLIENT_KEY_PREFIX: &str = "client/";
 const MAX_RECOVERY_CLIENTS: usize = 2048;
 const EPOCH_CAS_ATTEMPTS: usize = 8;
+
+/// Expired client identity paired with the specific incarnation (`clientid`) being retired.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ExpiredClient {
+    pub identity: [u8; 32],
+    pub incarnation: u64,
+}
+
+pub(crate) type ClientIncarnations = HashMap<[u8; 32], u64>;
 
 /// Stateless, `Sync` persistence adapter over `_gamja.nfs.leases`.
 ///
@@ -96,6 +105,18 @@ impl Persistence {
         ttl_secs: Option<u64>,
         condition: Option<ConditionExpr>,
     ) -> model::Result<ChunkId> {
+        self.put_bytes_with_incarnation(partition_key, record_key, bytes, ttl_secs, None, condition)
+    }
+
+    fn put_bytes_with_incarnation(
+        &self,
+        partition_key: &str,
+        record_key: &str,
+        bytes: &[u8],
+        ttl_secs: Option<u64>,
+        incarnation: Option<u64>,
+        condition: Option<ConditionExpr>,
+    ) -> model::Result<ChunkId> {
         let tid = self.tables.ensure_table(&nfs_leases_spec())?;
         let rev = ChunkId::from_bytes(bytes);
         let mut item: Item = BTreeMap::from([
@@ -112,6 +133,12 @@ impl Persistence {
         ]);
         if let Some(ttl) = ttl_secs {
             item.insert("ttl_secs".to_owned(), AttributeValue::N(ttl.to_string()));
+        }
+        if let Some(inc) = incarnation {
+            item.insert(
+                "incarnation".to_owned(),
+                AttributeValue::B(inc.to_be_bytes().to_vec()),
+            );
         }
         self.tables.tables().put_item(&PutItemReq {
             table_id: tid,
@@ -148,6 +175,32 @@ impl Persistence {
         Ok(())
     }
 
+    fn delete_row_if_incarnation(
+        &self,
+        partition_key: &str,
+        record_key: &str,
+        incarnation: u64,
+    ) -> Result<()> {
+        let tid = self.table_id()?;
+        let condition = ConditionExpr {
+            expression: "incarnation = :inc".to_owned(),
+            expr_attr_names: BTreeMap::new(),
+            expr_attr_values: BTreeMap::from([(
+                ":inc".to_owned(),
+                AttributeValue::B(incarnation.to_be_bytes().to_vec()),
+            )]),
+        };
+        match self.tables.tables().delete_item(&DeleteItemReq {
+            table_id: tid,
+            key: Self::key(partition_key, record_key),
+            condition: Some(condition),
+            return_values: ReturnValues::None,
+        }) {
+            Ok(_) | Err(model::Error::Conflict(_)) | Err(model::Error::NotFound) => Ok(()),
+            Err(err) => Err(error(err)),
+        }
+    }
+
     fn load_meta_row(&self) -> Result<Option<(Control, ChunkId)>> {
         let Some((raw, rev)) = self.get_bytes(&self.export_hex, META_EPOCH_KEY)? else {
             return Ok(None);
@@ -160,9 +213,9 @@ impl Persistence {
         Ok(Some((control, rev)))
     }
 
-    fn query_client_records(&self) -> Result<BTreeSet<[u8; 32]>> {
+    fn query_client_records(&self) -> Result<BTreeMap<[u8; 32], u64>> {
         let tid = self.table_id()?;
-        let mut clients = BTreeSet::new();
+        let mut clients = BTreeMap::new();
         let mut cursor = None;
         loop {
             let resp = self
@@ -205,7 +258,16 @@ impl Persistence {
                 if record_key.as_str() != client_record_key(&id) {
                     return Err(NfsError(SERVERFAULT));
                 }
-                if !clients.insert(id) || clients.len() > MAX_RECOVERY_CLIENTS {
+                let incarnation = match item.get("incarnation") {
+                    Some(AttributeValue::B(b)) if b.len() == 8 => {
+                        let mut arr = [0u8; 8];
+                        arr.copy_from_slice(b);
+                        u64::from_be_bytes(arr)
+                    }
+                    _ => 0,
+                };
+                if clients.insert(id, incarnation).is_some() || clients.len() > MAX_RECOVERY_CLIENTS
+                {
                     return Err(NfsError(SERVERFAULT));
                 }
             }
@@ -220,11 +282,19 @@ impl Persistence {
     /// Load the export epoch metadata (`meta/epoch`) and all per-client recovery rows (`client/*`),
     /// enforcing strict [`Magic::NfsStatePersistence`] framing with zero unframed fallback.
     pub fn load_control(&self) -> Result<Option<Bytes>> {
+        Ok(self.load_control_with_incarnations()?.map(|(b, _)| b))
+    }
+
+    pub(crate) fn load_control_with_incarnations(
+        &self,
+    ) -> Result<Option<(Bytes, ClientIncarnations)>> {
         let Some((mut control, _)) = self.load_meta_row()? else {
             return Ok(None);
         };
-        control.identities = self.query_client_records()?;
-        Ok(Some(Bytes::from(control.encode()?)))
+        let records = self.query_client_records()?;
+        control.identities = records.keys().copied().collect();
+        let incarnations = records.into_iter().collect();
+        Ok(Some((Bytes::from(control.encode()?), incarnations)))
     }
 
     /// Persist per-client recovery rows (`client/<id_hex>`) and update `meta/epoch` using
@@ -235,16 +305,20 @@ impl Persistence {
             check_monotonic(&existing, &target)?;
         }
 
-        let current_clients = self.query_client_records()?;
+        let current_clients: BTreeSet<[u8; 32]> =
+            self.query_client_records()?.into_keys().collect();
         for id in target.identities.difference(&current_clients) {
             let framed = seal_framed(id);
-            let _ = self.put_bytes(
-                &self.export_hex,
-                &client_record_key(id),
-                &framed,
-                None,
-                None,
-            )?;
+            let _ = self
+                .put_bytes_with_incarnation(
+                    &self.export_hex,
+                    &client_record_key(id),
+                    &framed,
+                    None,
+                    Some(0),
+                    None,
+                )
+                .map_err(error)?;
         }
         for id in current_clients.difference(&target.identities) {
             self.delete_row(&self.export_hex, &client_record_key(id))?;
@@ -290,25 +364,64 @@ impl Persistence {
         Err(NfsError(STALE_CLIENTID))
     }
 
-    pub fn put_client_lease(&self, identity: [u8; 32], ttl_secs: u64) -> Result<()> {
-        let pk = format!("{}:{}", self.export_hex, model::hex::encode(&identity));
-        let _ = self.put_bytes(&pk, "lease", &identity, Some(ttl_secs), None)?;
+    pub(crate) fn put_client_record(&self, identity: [u8; 32], incarnation: u64) -> Result<()> {
+        let framed = seal_framed(&identity);
+        let _ = self
+            .put_bytes_with_incarnation(
+                &self.export_hex,
+                &client_record_key(&identity),
+                &framed,
+                None,
+                Some(incarnation),
+                None,
+            )
+            .map_err(error)?;
         Ok(())
     }
 
-    pub fn remove_client_lease(&self, identity: [u8; 32]) -> Result<()> {
+    pub fn put_client_lease(
+        &self,
+        identity: [u8; 32],
+        incarnation: u64,
+        ttl_secs: u64,
+    ) -> Result<()> {
         let pk = format!("{}:{}", self.export_hex, model::hex::encode(&identity));
-        self.delete_row(&pk, "lease")
+        let _ = self
+            .put_bytes_with_incarnation(
+                &pk,
+                "lease",
+                &identity,
+                Some(ttl_secs),
+                Some(incarnation),
+                None,
+            )
+            .map_err(error)?;
+        Ok(())
+    }
+
+    pub fn remove_client_lease(&self, identity: [u8; 32], incarnation: u64) -> Result<()> {
+        let pk = format!("{}:{}", self.export_hex, model::hex::encode(&identity));
+        self.delete_row_if_incarnation(&pk, "lease", incarnation)
     }
 
     /// Delete per-client recovery (`client/<id_hex>`) and lease rows for expired clients
-    /// in O(K) point deletes without scanning all client records or contending on `meta/epoch`.
-    pub fn remove_expired_clients(&self, identities: &[[u8; 32]]) -> Result<()> {
-        for id in identities {
-            self.delete_row(&self.export_hex, &client_record_key(id))?;
-            let _ = self.remove_client_lease(*id);
+    /// conditionally on the expired incarnation so a re-confirmed client is never wiped.
+    pub(crate) fn remove_expired_clients(&self, expired: &[ExpiredClient]) -> Result<()> {
+        for entry in expired {
+            self.delete_row_if_incarnation(
+                &self.export_hex,
+                &client_record_key(&entry.identity),
+                entry.incarnation,
+            )?;
+            let _ = self.remove_client_lease(entry.identity, entry.incarnation);
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_client_lease(&self, identity: [u8; 32]) -> Result<bool> {
+        let pk = format!("{}:{}", self.export_hex, model::hex::encode(&identity));
+        Ok(self.get_bytes(&pk, "lease")?.is_some())
     }
 
     pub fn save_handoff(&self, id: [u8; 16], bytes: &[u8]) -> Result<()> {

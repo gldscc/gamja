@@ -114,23 +114,41 @@ impl BackendBuf {
         Ok(())
     }
 
-    fn write_frame(&mut self, tag: u8, payload: impl FnOnce(&mut BytesMut)) {
+    fn write_frame(
+        &mut self,
+        tag: u8,
+        payload_len: Option<usize>,
+        payload: impl FnOnce(&mut BytesMut),
+    ) {
         if self.overflowed {
             return;
         }
-        let start = self.buf.len();
-        self.buf.put_u8(tag);
-        let len_pos = self.buf.len();
-        self.buf.put_i32(0);
-        payload(&mut self.buf);
-        let frame_len_usize = self.buf.len() - len_pos;
-        if self.buf.len() > self.max_pending_bytes || i32::try_from(frame_len_usize).is_err() {
-            self.buf.truncate(start);
+        let Some(frame_len_usize) = payload_len.and_then(|n| n.checked_add(4)) else {
+            self.overflowed = true;
+            return;
+        };
+        let Ok(frame_len) = i32::try_from(frame_len_usize) else {
+            self.overflowed = true;
+            return;
+        };
+        let Some(total_wire_len) = frame_len_usize.checked_add(1) else {
+            self.overflowed = true;
+            return;
+        };
+        let Some(new_len) = self.buf.len().checked_add(total_wire_len) else {
+            self.overflowed = true;
+            return;
+        };
+        if new_len > self.max_pending_bytes {
             self.overflowed = true;
             return;
         }
-        let frame_len = frame_len_usize as i32;
-        self.buf[len_pos..len_pos + 4].copy_from_slice(&frame_len.to_be_bytes());
+        let start = self.buf.len();
+        self.buf.reserve(total_wire_len);
+        self.buf.put_u8(tag);
+        self.buf.put_i32(frame_len);
+        payload(&mut self.buf);
+        debug_assert_eq!(self.buf.len() - start, total_wire_len);
     }
 
     fn write_frame_unbounded(&mut self, tag: u8, payload: impl FnOnce(&mut BytesMut)) {
@@ -143,36 +161,42 @@ impl BackendBuf {
     }
 
     pub fn auth_ok(&mut self) {
-        self.write_frame(b'R', |b| b.put_i32(0));
+        self.write_frame(b'R', Some(4), |b| b.put_i32(0));
     }
 
     pub fn auth_cleartext(&mut self) {
-        self.write_frame(b'R', |b| b.put_i32(3));
+        self.write_frame(b'R', Some(4), |b| b.put_i32(3));
     }
 
     pub fn auth_sasl_scram(&mut self) {
-        self.write_frame(b'R', |b| {
+        const MECH: &[u8] = b"SCRAM-SHA-256\0\0";
+        self.write_frame(b'R', Some(4 + MECH.len()), |b| {
             b.put_i32(10);
-            b.put_slice(b"SCRAM-SHA-256\0\0");
+            b.put_slice(MECH);
         });
     }
 
     pub fn auth_sasl_continue(&mut self, data: &str) {
-        self.write_frame(b'R', |b| {
+        self.write_frame(b'R', data.len().checked_add(4), |b| {
             b.put_i32(11);
             b.put_slice(data.as_bytes());
         });
     }
 
     pub fn auth_sasl_final(&mut self, data: &str) {
-        self.write_frame(b'R', |b| {
+        self.write_frame(b'R', data.len().checked_add(4), |b| {
             b.put_i32(12);
             b.put_slice(data.as_bytes());
         });
     }
 
     pub fn parameter_status(&mut self, key: &str, value: &str) {
-        self.write_frame(b'S', |b| {
+        let len = key
+            .len()
+            .checked_add(1)
+            .and_then(|n| n.checked_add(value.len()))
+            .and_then(|n| n.checked_add(1));
+        self.write_frame(b'S', len, |b| {
             b.put_slice(key.as_bytes());
             b.put_u8(0);
             b.put_slice(value.as_bytes());
@@ -181,18 +205,21 @@ impl BackendBuf {
     }
 
     pub fn backend_key_data(&mut self, pid: i32, secret: i32) {
-        self.write_frame(b'K', |b| {
+        self.write_frame(b'K', Some(8), |b| {
             b.put_i32(pid);
             b.put_i32(secret);
         });
     }
 
     pub fn ready_for_query(&mut self, tx_status: u8) {
-        self.write_frame(b'Z', |b| b.put_u8(tx_status));
+        self.write_frame(b'Z', Some(1), |b| b.put_u8(tx_status));
     }
 
     pub fn row_description(&mut self, columns: &[RdbColumnMeta], formats: &[i16]) {
-        self.write_frame(b'T', |b| {
+        let len = columns.iter().try_fold(2usize, |acc, col| {
+            acc.checked_add(col.name.len())?.checked_add(19)
+        });
+        self.write_frame(b'T', len, |b| {
             b.put_i16(columns.len() as i16);
             for (idx, col) in columns.iter().enumerate() {
                 let fmt = resolve_format(formats, idx);
@@ -209,7 +236,11 @@ impl BackendBuf {
     }
 
     pub fn data_row(&mut self, encoded_fields: &[Option<Vec<u8>>]) {
-        self.write_frame(b'D', |b| {
+        let len = encoded_fields.iter().try_fold(2usize, |acc, field| {
+            let f_len = field.as_ref().map_or(0, Vec::len);
+            acc.checked_add(4)?.checked_add(f_len)
+        });
+        self.write_frame(b'D', len, |b| {
             b.put_i16(encoded_fields.len() as i16);
             for field in encoded_fields {
                 match field {
@@ -224,38 +255,39 @@ impl BackendBuf {
     }
 
     pub fn command_complete(&mut self, tag: &str) {
-        self.write_frame(b'C', |b| {
+        self.write_frame(b'C', tag.len().checked_add(1), |b| {
             b.put_slice(tag.as_bytes());
             b.put_u8(0);
         });
     }
 
     pub fn empty_query_response(&mut self) {
-        self.write_frame(b'I', |_| {});
+        self.write_frame(b'I', Some(0), |_| {});
     }
 
     pub fn parse_complete(&mut self) {
-        self.write_frame(b'1', |_| {});
+        self.write_frame(b'1', Some(0), |_| {});
     }
 
     pub fn bind_complete(&mut self) {
-        self.write_frame(b'2', |_| {});
+        self.write_frame(b'2', Some(0), |_| {});
     }
 
     pub fn close_complete(&mut self) {
-        self.write_frame(b'3', |_| {});
+        self.write_frame(b'3', Some(0), |_| {});
     }
 
     pub fn no_data(&mut self) {
-        self.write_frame(b'n', |_| {});
+        self.write_frame(b'n', Some(0), |_| {});
     }
 
     pub fn portal_suspended(&mut self) {
-        self.write_frame(b's', |_| {});
+        self.write_frame(b's', Some(0), |_| {});
     }
 
     pub fn parameter_description(&mut self, oids: &[u32]) {
-        self.write_frame(b't', |b| {
+        let len = oids.len().checked_mul(4).and_then(|n| n.checked_add(2));
+        self.write_frame(b't', len, |b| {
             b.put_i16(oids.len() as i16);
             for &oid in oids {
                 b.put_i32(oid as i32);
@@ -264,7 +296,9 @@ impl BackendBuf {
     }
 
     pub fn copy_in_response(&mut self, num_cols: i16) {
-        self.write_frame(b'G', |b| {
+        let cols = usize::try_from(num_cols).unwrap_or(0);
+        let len = cols.checked_mul(2).and_then(|n| n.checked_add(3));
+        self.write_frame(b'G', len, |b| {
             b.put_i8(0); // text format
             b.put_i16(num_cols);
             for _ in 0..num_cols {
@@ -274,7 +308,9 @@ impl BackendBuf {
     }
 
     pub fn copy_out_response(&mut self, num_cols: i16) {
-        self.write_frame(b'H', |b| {
+        let cols = usize::try_from(num_cols).unwrap_or(0);
+        let len = cols.checked_mul(2).and_then(|n| n.checked_add(3));
+        self.write_frame(b'H', len, |b| {
             b.put_i8(0); // text format
             b.put_i16(num_cols);
             for _ in 0..num_cols {
@@ -284,15 +320,28 @@ impl BackendBuf {
     }
 
     pub fn copy_data(&mut self, bytes: &[u8]) {
-        self.write_frame(b'd', |b| b.put_slice(bytes));
+        self.write_frame(b'd', Some(bytes.len()), |b| b.put_slice(bytes));
     }
 
     pub fn copy_done(&mut self) {
-        self.write_frame(b'c', |_| {});
+        self.write_frame(b'c', Some(0), |_| {});
     }
 
     pub fn error_response(&mut self, err: &RdbError) {
-        self.write_frame(b'E', |b| {
+        let len = err_field_len("ERROR")
+            .and_then(|n| n.checked_add(err_field_len("ERROR")?))
+            .and_then(|n| n.checked_add(err_field_len(err.sqlstate())?))
+            .and_then(|n| n.checked_add(err_field_len(&err.message)?))
+            .and_then(|n| match &err.detail {
+                Some(detail) => n.checked_add(err_field_len(detail)?),
+                None => Some(n),
+            })
+            .and_then(|n| match &err.hint {
+                Some(hint) => n.checked_add(err_field_len(hint)?),
+                None => Some(n),
+            })
+            .and_then(|n| n.checked_add(1));
+        self.write_frame(b'E', len, |b| {
             write_err_field(b, b'S', "ERROR");
             write_err_field(b, b'V', "ERROR");
             write_err_field(b, b'C', err.sqlstate());
@@ -306,6 +355,10 @@ impl BackendBuf {
             b.put_u8(0);
         });
     }
+}
+
+fn err_field_len(val: &str) -> Option<usize> {
+    val.len().checked_add(2)
 }
 
 fn write_err_field(buf: &mut BytesMut, code: u8, val: &str) {
@@ -347,5 +400,34 @@ mod tests {
         }
         stream_buf.flush_to(&mut out).await.unwrap();
         assert!(out.len() > 400 * 1024);
+    }
+
+    #[test]
+    fn backend_buf_preflights_oversized_single_frame_without_growing_allocation() {
+        let cap = 1024;
+        let mut buf = BackendBuf::with_max_pending_bytes(cap);
+        let initial_capacity = buf.buf.capacity();
+        assert!(initial_capacity <= cap);
+
+        // Single oversized DataRow must fail closed before growing the backing allocation.
+        let huge_row = vec![Some(vec![b'x'; 2 * 1024 * 1024])];
+        buf.data_row(&huge_row);
+        assert!(buf.is_overflowed());
+        assert!(buf.is_empty());
+        assert_eq!(buf.buf.capacity(), initial_capacity);
+        assert_eq!(
+            buf.check_overflow().unwrap_err().code,
+            RdbErrorCode::OutOfMemory
+        );
+
+        // Partially filled buffer also refuses an oversized CopyData without reallocation.
+        let mut partial = BackendBuf::with_max_pending_bytes(cap);
+        partial.parse_complete();
+        let len_before = partial.len();
+        let cap_before = partial.buf.capacity();
+        partial.copy_data(&vec![b'y'; 64 * 1024]);
+        assert!(partial.is_overflowed());
+        assert_eq!(partial.len(), len_before);
+        assert_eq!(partial.buf.capacity(), cap_before);
     }
 }

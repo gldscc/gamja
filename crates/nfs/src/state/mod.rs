@@ -49,6 +49,7 @@ pub struct State {
     pub max_states: usize,
     pub lease: Duration,
     recovery: BTreeSet<[u8; 32]>,
+    recovery_incarnations: HashMap<[u8; 32], u64>,
     confirmed: BTreeSet<[u8; 32]>,
     grace_until: Instant,
     // Advisory only: timestamps remain authoritative and this hint is never persisted.
@@ -94,10 +95,11 @@ impl State {
         lease: Duration,
     ) -> Result<Self> {
         validate_limits(max_clients, max_states, lease)?;
-        let record = persistence
-            .load_control()?
-            .map(|bytes| Control::decode(&bytes, export))
-            .transpose()?;
+        let loaded = persistence.load_control_with_incarnations()?;
+        let (record, recovery_incarnations) = match loaded {
+            Some((bytes, incs)) => (Some(Control::decode(&bytes, export)?), incs),
+            None => (None, HashMap::new()),
+        };
         let stale_handoff = record.as_ref().and_then(|record| record.frozen);
         let (secret, epoch, recovery) = if let Some(record) = record {
             (
@@ -129,6 +131,7 @@ impl State {
             max_states,
             lease,
             recovery,
+            recovery_incarnations,
             confirmed: BTreeSet::new(),
             grace_until,
             next_expiry: None,

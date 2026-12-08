@@ -42,6 +42,7 @@ pub(crate) struct MsgIndex {
     pub(crate) state: MsgState,
     pub(crate) receipt_gen: u64,
     pub(crate) visibility_timer_id: Option<u64>,
+    pub(crate) visible_at_ms: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,6 +84,19 @@ impl CellShard {
     pub(crate) fn record_spill(&mut self, seq: u64) {
         self.spill_cursor_seq = Some(self.spill_cursor_seq.map_or(seq, |cur| cur.min(seq)));
         self.pending_spill_seq = Some(self.pending_spill_seq.map_or(seq, |cur| cur.min(seq)));
+    }
+
+    /// Evict the latest-due resident `Delayed` entry back to durable KV so an immediately
+    /// visible message can enter the working set without exceeding `max_resident_per_cell`.
+    pub(crate) fn evict_delayed_for_ready(&mut self) -> Option<(u64, u64, Option<u64>)> {
+        let victim_seq = self
+            .msgs
+            .iter()
+            .filter(|(_, idx)| idx.state == MsgState::Delayed)
+            .max_by_key(|&(seq, idx)| (idx.visible_at_ms, *seq))
+            .map(|(&seq, _)| seq)?;
+        let idx = self.msgs.remove(&victim_seq)?;
+        Some((victim_seq, idx.visible_at_ms, idx.visibility_timer_id))
     }
 }
 
@@ -322,6 +336,7 @@ impl QueueRuntime {
                             state,
                             receipt_gen: 1,
                             visibility_timer_id: None,
+                            visible_at_ms,
                         },
                     );
                 } else {

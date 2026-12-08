@@ -1,6 +1,9 @@
 //! Lease expiration, recovery grace-window retirement, and in-flight WRITE client pinning.
 
-use super::{ServingLifecycle, State, WritePins, persistence::Persistence};
+use super::{
+    ServingLifecycle, State, WritePins,
+    persistence::{ExpiredClient, Persistence},
+};
 use crate::{filesystem::FileSystem, wire::*};
 use std::{collections::BTreeSet, time::Instant};
 
@@ -11,18 +14,18 @@ const MAX_EXPIRY_BATCH: usize = 64;
 /// never runs while holding the export-wide `State` mutex.
 pub(crate) struct PendingExpiryPersist {
     persistence: Persistence,
-    removed_identities: Vec<[u8; 32]>,
+    removed_clients: Vec<ExpiredClient>,
 }
 
 impl PendingExpiryPersist {
     pub(crate) fn persist(self) -> Result<()> {
         self.persistence
-            .remove_expired_clients(&self.removed_identities)
+            .remove_expired_clients(&self.removed_clients)
     }
 
     #[cfg(test)]
     pub(crate) fn removed_count(&self) -> usize {
-        self.removed_identities.len()
+        self.removed_clients.len()
     }
 }
 
@@ -138,7 +141,7 @@ impl State {
             }
         }
 
-        let mut removed_identities = Vec::new();
+        let mut removed_clients = Vec::new();
         for client_id in dead {
             self.close_client_opens(client_id, fs)?;
             self.locks.retain(|_, l| l.owner.client != client_id);
@@ -147,15 +150,23 @@ impl State {
             if let Some(client) = self.clients.remove(&client_id) {
                 let was_confirmed = self.confirmed.remove(&client.identity);
                 let was_recovery = self.recovery.remove(&client.identity);
+                self.recovery_incarnations.remove(&client.identity);
                 if was_confirmed || was_recovery {
-                    removed_identities.push(client.identity);
+                    removed_clients.push(ExpiredClient {
+                        identity: client.identity,
+                        incarnation: client_id,
+                    });
                 }
             }
         }
         if !self.grace() && !self.recovery.is_empty() {
             for id in std::mem::take(&mut self.recovery) {
+                let incarnation = self.recovery_incarnations.remove(&id).unwrap_or(0);
                 if !self.confirmed.contains(&id) {
-                    removed_identities.push(id);
+                    removed_clients.push(ExpiredClient {
+                        identity: id,
+                        incarnation,
+                    });
                 }
             }
         }
@@ -195,12 +206,12 @@ impl State {
         }
         self.next_expiry = next;
 
-        if removed_identities.is_empty() {
+        if removed_clients.is_empty() {
             Ok(None)
         } else {
             Ok(Some(PendingExpiryPersist {
                 persistence: self.persistence.clone(),
-                removed_identities,
+                removed_clients,
             }))
         }
     }

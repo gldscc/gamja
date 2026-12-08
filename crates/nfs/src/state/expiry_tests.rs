@@ -409,3 +409,65 @@ fn reap_expired_in_memory_does_not_hold_state_lock_across_persistence() {
         State::load_tables(store.client(), [0x5a; 16], 16, 64, Duration::from_secs(10)).unwrap();
     assert_eq!(reloaded.recovery.len(), 1);
 }
+
+#[test]
+fn deferred_expiry_does_not_delete_reconfirmed_client_incarnation() {
+    let store = Arc::new(MemoryTableStore::default());
+    let fs = Backend::default();
+    let export = [0x6b; 16];
+    let mut state =
+        State::load_tables(store.client(), export, 16, 64, Duration::from_secs(10)).unwrap();
+
+    // 1. Register and confirm incarnation 1.
+    let (c1, k1) = state.set_client(b"reconnecting-client", [7; 8], 0).unwrap();
+    state.confirm(c1, k1, 0, &fs).unwrap();
+    let identity = state.clients.get(&c1).unwrap().identity;
+    assert!(state.persistence.has_client_lease(identity).unwrap());
+
+    // 2. Expire incarnation 1 in memory; hold PendingExpiryPersist to simulate a paused worker.
+    let past = Instant::now() - state.lease - Duration::from_secs(1);
+    state.clients.get_mut(&c1).unwrap().touched = past;
+    state.index_client_deadline(c1, past);
+    state.next_expiry = None;
+    let paused_worker_batch = state
+        .reap_expired_in_memory(&fs)
+        .unwrap()
+        .expect("expired client must produce deferred persistence");
+    assert_eq!(paused_worker_batch.removed_count(), 1);
+
+    // 3. Before the worker runs, the same client re-registers with the same reusable identity
+    //    and confirms under a new incarnation (c2).
+    let (c2, k2) = state.set_client(b"reconnecting-client", [7; 8], 0).unwrap();
+    assert_ne!(c1, c2);
+    assert_eq!(state.clients.get(&c2).unwrap().identity, identity);
+    state.confirm(c2, k2, 0, &fs).unwrap();
+    assert!(state.persistence.has_client_lease(identity).unwrap());
+
+    // 4. Paused worker finally runs stale expiry for c1: must NOT delete c2's record or lease.
+    paused_worker_batch.persist().unwrap();
+    assert!(
+        state.persistence.has_client_lease(identity).unwrap(),
+        "stale expiry must not delete newly confirmed client's lease"
+    );
+    let reloaded_after_stale =
+        State::load_tables(store.client(), export, 16, 64, Duration::from_secs(10)).unwrap();
+    assert!(
+        reloaded_after_stale.recovery.contains(&identity),
+        "stale expiry must not delete newly confirmed client's recovery record"
+    );
+
+    // 5. Expiring incarnation c2 itself removes both recovery record and lease cleanly.
+    let past2 = Instant::now() - state.lease - Duration::from_secs(1);
+    state.clients.get_mut(&c2).unwrap().touched = past2;
+    state.index_client_deadline(c2, past2);
+    state.next_expiry = None;
+    let current_expiry = state
+        .reap_expired_in_memory(&fs)
+        .unwrap()
+        .expect("expiring c2 must produce deferred persistence");
+    current_expiry.persist().unwrap();
+    assert!(!state.persistence.has_client_lease(identity).unwrap());
+    let reloaded_after_current =
+        State::load_tables(store.client(), export, 16, 64, Duration::from_secs(10)).unwrap();
+    assert!(reloaded_after_current.recovery.is_empty());
+}

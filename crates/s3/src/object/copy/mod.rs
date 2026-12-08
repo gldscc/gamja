@@ -105,7 +105,7 @@ async fn copy_with_sse_kms(
     let src_key_owned = source_key.to_owned();
     let source_read = gateway
         .blocking(move || {
-            let read = contracts::shard::read(
+            contracts::shard::read(
                 &state.storage,
                 contracts::shard::ReadRequest {
                     dataset: source_dataset,
@@ -113,11 +113,7 @@ async fn copy_with_sse_kms(
                     expected_version: None,
                 },
             )
-            .map_err(storage_error)?;
-            if read.object.size > max_bytes {
-                return Err(s3s::s3_error!(EntityTooLarge));
-            }
-            Ok(read)
+            .map_err(storage_error)
         })
         .await?;
     let source_sse = meta.sse_kms.take();
@@ -131,6 +127,9 @@ async fn copy_with_sse_kms(
                     "SSE-KMS ciphertext length mismatch"
                 ));
             }
+            if sse.plaintext_len > max_bytes {
+                return Err(s3s::s3_error!(EntityTooLarge));
+            }
             let cipher = crate::kms::SseKmsChunkCipher::open_decrypt(
                 kms.as_ref(),
                 source_bucket,
@@ -140,7 +139,12 @@ async fn copy_with_sse_kms(
             .await?;
             (Some(cipher), sse.plaintext_len)
         }
-        None => (None, source_read.object.size),
+        None => {
+            if source_read.object.size > max_bytes {
+                return Err(s3s::s3_error!(EntityTooLarge));
+            }
+            (None, source_read.object.size)
+        }
     };
     let target_spec = match dest_spec {
         Some(spec) => spec,

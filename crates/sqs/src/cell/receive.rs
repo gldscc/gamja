@@ -60,7 +60,8 @@ impl QueueRuntime {
                     popped.extend(more);
                 }
             }
-            for (seq, mut receipt_gen, group_id) in popped {
+            let mut popped_iter = popped.into_iter();
+            while let Some((seq, mut receipt_gen, group_id)) = popped_iter.next() {
                 let Some(mut stored) =
                     self.durable
                         .get_message(&self.qhash, cell_idx as u16, seq)?
@@ -77,6 +78,42 @@ impl QueueRuntime {
                     continue;
                 };
                 if stored.sent_ts_ms.saturating_add(retention_ms) <= now {
+                    if let Err(err) = self
+                        .durable
+                        .delete_message(&self.qhash, cell_idx as u16, seq)
+                    {
+                        // Preserve retry state without releasing the slab payload: restore this
+                        // expired message and any remaining popped messages back to Ready.
+                        let mut shard = self.cells[cell_idx].lock();
+                        let mut restored = 0usize;
+                        for (r_seq, _, r_group) in
+                            std::iter::once((seq, receipt_gen, group_id)).chain(popped_iter)
+                        {
+                            if let Some(idx) = shard.msgs.get_mut(&r_seq) {
+                                idx.state = MsgState::Ready;
+                                enqueue_ready_in_shard(
+                                    &mut shard,
+                                    queue.fifo,
+                                    r_seq,
+                                    r_group.as_deref(),
+                                );
+                                if queue.fifo
+                                    && let Some(ref g) = r_group
+                                    && let Some(lane) = shard.fifo_groups.get_mut(g)
+                                {
+                                    lane.inflight_count = lane.inflight_count.saturating_sub(1);
+                                }
+                                restored += 1;
+                            }
+                        }
+                        drop(shard);
+                        if restored > 0 {
+                            self.inflight_count.fetch_sub(restored, Ordering::Relaxed);
+                            self.ready_count.fetch_add(restored, Ordering::Relaxed);
+                        }
+                        return Err(err);
+                    }
+                    self.durable.release_payload(&stored.payload);
                     {
                         let mut shard = self.cells[cell_idx].lock();
                         shard.msgs.remove(&seq);
@@ -88,10 +125,6 @@ impl QueueRuntime {
                         }
                     }
                     self.inflight_count.fetch_sub(1, Ordering::Relaxed);
-                    let _ = self
-                        .durable
-                        .delete_message(&self.qhash, cell_idx as u16, seq);
-                    self.durable.release_payload(&stored.payload);
                     continue;
                 }
                 stored.receive_count = stored.receive_count.saturating_add(1);

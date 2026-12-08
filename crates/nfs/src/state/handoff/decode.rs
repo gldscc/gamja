@@ -84,6 +84,7 @@ pub(super) fn decode(
         max_states: config.max_states,
         lease: config.lease,
         recovery: header.recovery,
+        recovery_incarnations: HashMap::new(),
         confirmed: header.confirmed,
         grace_until: header.grace_until,
         next_expiry: None,
