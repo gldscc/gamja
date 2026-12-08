@@ -1023,3 +1023,87 @@ fn projection_catalog_create_and_delete_commit_via_wal_zero_cow_gen_bump_and_rec
     ));
     Ok(())
 }
+
+#[test]
+fn projection_tree_builder_deep_tree_is_linear_and_materializes_exact_paths() -> Result<()> {
+    const DEPTH: usize = 256;
+    let segments: Vec<String> = (0..DEPTH).map(|i| format!("{i:02x}")).collect();
+    let deep_dir = segments.join("/");
+    let deep_file = format!("{deep_dir}/leaf.bin");
+    let mid_dir = segments[..128].join("/");
+    let mid_file = format!("{mid_dir}/mid.bin");
+
+    let req = mount_spec(
+        "deep-tree",
+        "/deep-tree",
+        ProjectionMode::ReadOnly,
+        false,
+        vec![
+            entry(&deep_file, 0, Vec::new()),
+            entry(&mid_file, 0, Vec::new()),
+        ],
+    );
+    let built = super::tree_builder::build_virtual_tree(&req.spec, 1_700_000_000)?;
+    assert_eq!(built.dir_count, (DEPTH + 1) as u64);
+    assert_eq!(built.file_count, 2);
+    assert_eq!(built.nodes.len(), DEPTH + 3);
+
+    // O(D) memory invariant: total stored name bytes equals only the sum of single segment names.
+    let total_name_bytes: usize = built.nodes.iter().map(|n| n.name.len()).sum();
+    let expected_name_bytes = 1 + DEPTH * 2 + "leaf.bin".len() + "mid.bin".len();
+    assert_eq!(total_name_bytes, expected_name_bytes);
+
+    // Lazy materialization produces exact POSIX paths for root, intermediate dirs, and leaves.
+    assert_eq!(built.materialize_path(1).as_deref(), Some("/"));
+    let expected_deep_path = format!("/{deep_file}");
+    let expected_mid_path = format!("/{mid_file}");
+    let leaf_node = built
+        .nodes
+        .iter()
+        .find(|n| n.name == "leaf.bin")
+        .expect("leaf node");
+    let mid_node = built
+        .nodes
+        .iter()
+        .find(|n| n.name == "mid.bin")
+        .expect("mid node");
+    assert_eq!(
+        built.materialize_path(leaf_node.inode).as_deref(),
+        Some(expected_deep_path.as_str())
+    );
+    assert_eq!(
+        built.materialize_path(mid_node.inode).as_deref(),
+        Some(expected_mid_path.as_str())
+    );
+
+    // Encoded KV inode records materialize identical full_path values on decode.
+    let pid = ProjectionId::parse("deep-tree")?;
+    let kv_entries = super::tree_builder::encode_tree_kv_entries(&pid, &built)?;
+    let leaf_key = super::keys::proj_inode_key(&pid, leaf_node.inode);
+    let leaf_val = kv_entries
+        .iter()
+        .find(|(k, _)| k == &leaf_key)
+        .expect("encoded leaf inode");
+    let decoded_leaf = super::keys::decode_inode(leaf_val.1.as_slice())?;
+    assert_eq!(decoded_leaf.full_path, expected_deep_path);
+    assert_eq!(decoded_leaf.name, "leaf.bin");
+    assert_eq!(decoded_leaf.size_bytes, 0);
+
+    // End-to-end mount & directory walk down all 256 levels.
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("deep-proj.img");
+    let pool = Pool::create_image(&img, 128 << 20, Limits::default())?;
+    let proj = pool.projection_store();
+    let created = proj.create_projection(&req)?;
+    assert_eq!(created.dir_count, (DEPTH + 1) as u64);
+    assert_eq!(created.file_count, 2);
+
+    let mut cur_inode = 1u64;
+    for seg in &segments {
+        cur_inode = proj.lookup(&pid, cur_inode, seg, "alice", &[])?.inode;
+    }
+    let mounted_leaf = proj.lookup(&pid, cur_inode, "leaf.bin", "alice", &[])?;
+    assert_eq!(mounted_leaf.full_path, expected_deep_path);
+    assert_eq!(mounted_leaf.size_bytes, 0);
+    Ok(())
+}

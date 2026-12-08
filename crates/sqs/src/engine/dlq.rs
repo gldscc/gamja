@@ -5,9 +5,9 @@ use super::SqsEngine;
 use crate::catalog::QueueRecord;
 use contracts::sqs::{
     CancelMessageMoveTaskReq, CancelMessageMoveTaskResp, ListMessageMoveTasksReq,
-    ListMessageMoveTasksResp, MessageMoveTaskInfo, ReceiveMessageReq, SendMessageReq, SqsError,
-    SqsErrorCode, SqsMessage, SqsResult, StartMessageMoveTaskReq, StartMessageMoveTaskResp,
-    is_system_queue, parse_queue_arn,
+    ListMessageMoveTasksResp, MessageMoveTaskInfo, ReceiveMessageReq, SqsError, SqsErrorCode,
+    SqsMessage, SqsResult, StartMessageMoveTaskReq, StartMessageMoveTaskResp, is_system_queue,
+    parse_queue_arn,
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -256,14 +256,13 @@ async fn execute_move_loop(
             }
             if let Err(err) = dest_rt.send_message(
                 &dest_queue,
-                &SendMessageReq {
-                    queue_url: dest_queue.queue_url.clone(),
-                    message_body: msg.body,
+                crate::cell::SendMessageInput {
+                    message_body: &msg.body,
                     delay_seconds: Some(0),
-                    message_attributes: msg.message_attributes,
-                    message_system_attributes: sys_attrs,
-                    message_deduplication_id: dedup_id,
-                    message_group_id: group_id,
+                    message_attributes: &msg.message_attributes,
+                    message_system_attributes: &sys_attrs,
+                    message_deduplication_id: dedup_id.as_deref(),
+                    message_group_id: group_id.as_deref(),
                 },
             ) {
                 let _ = source_rt.change_visibility(source_queue, &msg.receipt_handle, 0);

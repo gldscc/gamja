@@ -1,6 +1,9 @@
 //! Sealed binary codec (`GJSQC1`) for SQS queue cell WAL/overlay records and FIFO dedup state.
 
-use contracts::{slab::ExtentPtr, sqs::SqsMessageAttributeValue};
+use contracts::{
+    slab::ExtentPtr,
+    sqs::{SendMessageBatchEntry, SendMessageReq, SqsMessageAttributeValue},
+};
 use model::{
     Error, Result,
     binary::{BinaryReader, BinaryWriter, Endian, Magic, open_sealed_frame, seal_versioned_frame},
@@ -54,7 +57,126 @@ pub enum CellKvRecord {
     Dedup(StoredDedupRecord),
 }
 
-pub fn encode_cell_record(rec: &CellKvRecord) -> Result<Vec<u8>> {
+/// Borrowed view of a single or batch SQS send request avoiding per-entry deep clones.
+#[derive(Clone, Copy, Debug)]
+pub struct SendMessageInput<'a> {
+    pub message_body: &'a str,
+    pub delay_seconds: Option<u32>,
+    pub message_attributes: &'a BTreeMap<String, SqsMessageAttributeValue>,
+    pub message_system_attributes: &'a BTreeMap<String, SqsMessageAttributeValue>,
+    pub message_deduplication_id: Option<&'a str>,
+    pub message_group_id: Option<&'a str>,
+}
+
+impl<'a> SendMessageInput<'a> {
+    pub fn from_req(req: &'a SendMessageReq) -> Self {
+        Self {
+            message_body: &req.message_body,
+            delay_seconds: req.delay_seconds,
+            message_attributes: &req.message_attributes,
+            message_system_attributes: &req.message_system_attributes,
+            message_deduplication_id: req.message_deduplication_id.as_deref(),
+            message_group_id: req.message_group_id.as_deref(),
+        }
+    }
+
+    pub fn from_batch_entry(entry: &'a SendMessageBatchEntry) -> Self {
+        Self {
+            message_body: &entry.message_body,
+            delay_seconds: entry.delay_seconds,
+            message_attributes: &entry.message_attributes,
+            message_system_attributes: &entry.message_system_attributes,
+            message_deduplication_id: entry.message_deduplication_id.as_deref(),
+            message_group_id: entry.message_group_id.as_deref(),
+        }
+    }
+}
+
+impl<'a> From<&'a SendMessageReq> for SendMessageInput<'a> {
+    fn from(req: &'a SendMessageReq) -> Self {
+        Self::from_req(req)
+    }
+}
+
+impl<'a> From<&'a SendMessageBatchEntry> for SendMessageInput<'a> {
+    fn from(entry: &'a SendMessageBatchEntry) -> Self {
+        Self::from_batch_entry(entry)
+    }
+}
+
+#[derive(Serialize)]
+pub struct StoredMessageRecordRef<'a> {
+    pub seq: u64,
+    pub cell: u16,
+    pub message_id: &'a str,
+    pub sent_ts_ms: u64,
+    pub visible_at_ms: u64,
+    pub receive_count: u32,
+    pub first_receive_ts_ms: Option<u64>,
+    pub group_id: Option<&'a str>,
+    pub dedup_id: Option<&'a str>,
+    pub sequence_number: Option<&'a str>,
+    pub md5_of_body: &'a str,
+    pub md5_of_attributes: Option<&'a str>,
+    pub md5_of_system_attributes: Option<&'a str>,
+    pub message_attributes: &'a BTreeMap<String, SqsMessageAttributeValue>,
+    pub message_system_attributes: &'a BTreeMap<String, SqsMessageAttributeValue>,
+    pub payload: &'a PayloadStorage,
+}
+
+impl<'a> From<&'a StoredMessageRecord> for StoredMessageRecordRef<'a> {
+    fn from(r: &'a StoredMessageRecord) -> Self {
+        Self {
+            seq: r.seq,
+            cell: r.cell,
+            message_id: &r.message_id,
+            sent_ts_ms: r.sent_ts_ms,
+            visible_at_ms: r.visible_at_ms,
+            receive_count: r.receive_count,
+            first_receive_ts_ms: r.first_receive_ts_ms,
+            group_id: r.group_id.as_deref(),
+            dedup_id: r.dedup_id.as_deref(),
+            sequence_number: r.sequence_number.as_deref(),
+            md5_of_body: &r.md5_of_body,
+            md5_of_attributes: r.md5_of_attributes.as_deref(),
+            md5_of_system_attributes: r.md5_of_system_attributes.as_deref(),
+            message_attributes: &r.message_attributes,
+            message_system_attributes: &r.message_system_attributes,
+            payload: &r.payload,
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub struct StoredDedupRecordRef<'a> {
+    pub expires_at_ms: u64,
+    pub message_id: &'a str,
+    pub sequence_number: Option<&'a str>,
+    pub md5_of_body: &'a str,
+    pub md5_of_attributes: Option<&'a str>,
+    pub md5_of_system_attributes: Option<&'a str>,
+}
+
+impl<'a> From<&'a StoredDedupRecord> for StoredDedupRecordRef<'a> {
+    fn from(r: &'a StoredDedupRecord) -> Self {
+        Self {
+            expires_at_ms: r.expires_at_ms,
+            message_id: &r.message_id,
+            sequence_number: r.sequence_number.as_deref(),
+            md5_of_body: &r.md5_of_body,
+            md5_of_attributes: r.md5_of_attributes.as_deref(),
+            md5_of_system_attributes: r.md5_of_system_attributes.as_deref(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub enum CellKvRecordRef<'a> {
+    Message(&'a StoredMessageRecordRef<'a>),
+    Dedup(&'a StoredDedupRecordRef<'a>),
+}
+
+fn seal_cell_record_json<T: Serialize>(rec: &T) -> Result<Vec<u8>> {
     let payload = serde_json::to_vec(rec)
         .map_err(|e| Error::InvalidArgument(format!("sqs cell encode error: {e}").into()))?;
     seal_versioned_frame(
@@ -66,6 +188,14 @@ pub fn encode_cell_record(rec: &CellKvRecord) -> Result<Vec<u8>> {
             w.write_bytes_u32(&payload, MAX_CELL_RECORD_BYTES, "sqs_cell", Endian::Big)
         },
     )
+}
+
+pub fn encode_cell_record(rec: &CellKvRecord) -> Result<Vec<u8>> {
+    seal_cell_record_json(rec)
+}
+
+pub fn encode_cell_record_ref(rec: &CellKvRecordRef<'_>) -> Result<Vec<u8>> {
+    seal_cell_record_json(rec)
 }
 
 pub fn decode_cell_record(bytes: &[u8]) -> Result<CellKvRecord> {
@@ -129,5 +259,21 @@ mod tests {
             encode_cell_record,
             decode_cell_record,
         );
+
+        // Borrowed zero-clone encoder must produce byte-for-byte identical sealed frames.
+        if let CellKvRecord::Message(ref m) = msg {
+            let mref = StoredMessageRecordRef::from(m.as_ref());
+            assert_eq!(
+                encode_cell_record_ref(&CellKvRecordRef::Message(&mref)).unwrap(),
+                encode_cell_record(&msg).unwrap()
+            );
+        }
+        if let CellKvRecord::Dedup(ref d) = dedup {
+            let dref = StoredDedupRecordRef::from(d);
+            assert_eq!(
+                encode_cell_record_ref(&CellKvRecordRef::Dedup(&dref)).unwrap(),
+                encode_cell_record(&dedup).unwrap()
+            );
+        }
     }
 }

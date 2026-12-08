@@ -334,7 +334,34 @@ pub fn decode_projection_ref(bytes: &[u8]) -> Result<ProjectionRef> {
     })
 }
 
+/// Borrowed view of a [`ProjectedInode`] for zero-allocation lazy-path binary encoding.
+pub struct ProjectedInodeRef<'a> {
+    pub inode: u64,
+    pub parent_inode: u64,
+    pub name: &'a str,
+    pub full_path: &'a str,
+    pub kind: ProjectedInodeKind,
+    pub size_bytes: u64,
+    pub mode: u32,
+    pub mtime_secs: u64,
+    pub spans: &'a [ProjectedChunkSpan],
+}
+
 pub fn encode_inode(inode: &ProjectedInode) -> Result<Vec<u8>> {
+    encode_inode_ref(&ProjectedInodeRef {
+        inode: inode.inode,
+        parent_inode: inode.parent_inode,
+        name: &inode.name,
+        full_path: &inode.full_path,
+        kind: inode.kind,
+        size_bytes: inode.size_bytes,
+        mode: inode.mode,
+        mtime_secs: inode.mtime_secs,
+        spans: &inode.spans,
+    })
+}
+
+pub fn encode_inode_ref(inode: &ProjectedInodeRef<'_>) -> Result<Vec<u8>> {
     let name_bytes = inode.name.as_bytes();
     let path_bytes = inode.full_path.as_bytes();
     let name_len = u16::try_from(name_bytes.len())
@@ -361,7 +388,7 @@ pub fn encode_inode(inode: &ProjectedInode) -> Result<Vec<u8>> {
     out.extend_from_slice(&path_len.to_be_bytes());
     out.extend_from_slice(path_bytes);
     out.extend_from_slice(&span_count.to_be_bytes());
-    for span in &inode.spans {
+    for span in inode.spans {
         let rcpt_len = u16::try_from(span.receipt_bytes.len()).map_err(|_| {
             Error::InvalidArgument("projected span receipt_bytes exceeds u16".into())
         })?;

@@ -19,7 +19,9 @@ use super::{
         MAX_SEARCH_WORKERS, PARALLEL_MIN_LISTS, PARALLEL_MIN_TOTAL_VECS, ParallelScoreCtx,
         score_rabitq4_lists_parallel,
     },
-    scratch::{SearchHit, SearchParams, SearchScratch},
+    scratch::{
+        SearchHit, SearchParams, SearchScratch, bounded_candidate_cap, bounded_rerank_buffer_lens,
+    },
     select_candidate_centroids,
 };
 use crate::{
@@ -220,7 +222,7 @@ where
     }
 
     let query_norm_sq = simd::dot_f32(query, query);
-    let candidate_cap = params.k.saturating_mul(params.oversample).max(params.k);
+    let candidate_cap = bounded_candidate_cap(params.k, params.oversample);
     scratch.rerank.dedup_map.clear();
     scratch.rerank.loaded_lists.clear();
     scratch.stage1.upper_heap.clear();
@@ -329,10 +331,12 @@ where
         return Ok((Vec::new(), probed_lists, stats));
     }
 
+    let (target_cap, vec_floats) =
+        bounded_rerank_buffer_lens(scratch.rerank.dedup_map.len(), candidate_cap, params.k, dim)?;
     scratch.rerank.rerank_targets.clear();
-    scratch.rerank.rerank_targets.reserve(candidate_cap);
+    scratch.rerank.rerank_targets.reserve(target_cap);
     scratch.rerank.rerank_vecs.clear();
-    scratch.rerank.rerank_vecs.reserve(candidate_cap * dim);
+    scratch.rerank.rerank_vecs.reserve(vec_floats);
 
     let rerank_ctx = RerankContext {
         dir,

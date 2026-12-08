@@ -157,7 +157,7 @@ impl SqsPort for SqsEngine {
     fn send_message<'a>(&'a self, req: &'a SendMessageReq) -> SqsFuture<'a, SendMessageResp> {
         Box::pin(async move {
             let (queue, rt) = self.resolve_queue(&req.queue_url)?;
-            rt.send_message(&queue, req)
+            rt.send_message(&queue, crate::cell::SendMessageInput::from_req(req))
         })
     }
 
@@ -178,16 +178,10 @@ impl SqsPort for SqsEngine {
                         "Batch requests cannot be longer than maximum allowed bytes.",
                     ));
                 }
-                let single = SendMessageReq {
-                    queue_url: req.queue_url.clone(),
-                    message_body: entry.message_body.clone(),
-                    delay_seconds: entry.delay_seconds,
-                    message_attributes: entry.message_attributes.clone(),
-                    message_system_attributes: entry.message_system_attributes.clone(),
-                    message_deduplication_id: entry.message_deduplication_id.clone(),
-                    message_group_id: entry.message_group_id.clone(),
-                };
-                match rt.send_message(&queue, &single) {
+                match rt.send_message(
+                    &queue,
+                    crate::cell::SendMessageInput::from_batch_entry(entry),
+                ) {
                     Ok(ok) => resp.successful.push(SendMessageBatchResultEntry {
                         id: entry.id.clone(),
                         message_id: ok.message_id,

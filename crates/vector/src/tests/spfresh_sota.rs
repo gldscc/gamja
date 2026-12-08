@@ -588,3 +588,90 @@ fn concurrent_parallel_spfresh_queries_stay_bounded_and_bit_exact() {
         );
     }
 }
+
+#[test]
+fn spfresh_rerank_bounds_extreme_candidate_cap_and_checked_buffer_sizing() {
+    use crate::spfresh::search::{
+        MAX_RERANK_BUFFER_BYTES, MAX_RERANK_CANDIDATES, bounded_candidate_cap,
+        bounded_rerank_buffer_lens,
+    };
+
+    // 1. Unit bounds on candidate_cap and checked buffer arithmetic.
+    assert_eq!(bounded_candidate_cap(10, 4), 40);
+    assert_eq!(bounded_candidate_cap(10, 0), 10);
+    assert_eq!(
+        bounded_candidate_cap(usize::MAX, usize::MAX),
+        MAX_RERANK_CANDIDATES
+    );
+    assert_eq!(
+        bounded_candidate_cap(MAX_RERANK_CANDIDATES + 1, 8),
+        MAX_RERANK_CANDIDATES
+    );
+
+    assert_eq!(
+        bounded_rerank_buffer_lens(8, MAX_RERANK_CANDIDATES, usize::MAX, 128).unwrap(),
+        (8, 8 * 128)
+    );
+    assert_eq!(
+        bounded_rerank_buffer_lens(0, MAX_RERANK_CANDIDATES, 10, 128).unwrap(),
+        (0, 0)
+    );
+    assert!(matches!(
+        bounded_rerank_buffer_lens(
+            MAX_RERANK_CANDIDATES,
+            MAX_RERANK_CANDIDATES,
+            MAX_RERANK_CANDIDATES,
+            usize::MAX,
+        ),
+        Err(Error::InvalidArgument(_))
+    ));
+    let dim_over_budget = (MAX_RERANK_BUFFER_BYTES / (MAX_RERANK_CANDIDATES * 4)) + 1;
+    assert!(matches!(
+        bounded_rerank_buffer_lens(
+            MAX_RERANK_CANDIDATES,
+            MAX_RERANK_CANDIDATES,
+            MAX_RERANK_CANDIDATES,
+            dim_over_budget,
+        ),
+        Err(Error::InvalidArgument(_))
+    ));
+
+    // 2. End-to-end SPFresh search & batch search with extreme k / oversample on a small index
+    //    must not over-allocate scratch buffers or overflow.
+    let dim = 64;
+    let (data, _qs) = gen_dataset(dim, 2, 8, 1, true, 0x6741);
+    let n = data.len() / dim;
+    let (dir, storage) = build_rq4(&data, dim, DistanceMetric::L2, RawEncoding::Float32, 32);
+
+    let query = &data[..dim];
+    let extreme = SearchParams {
+        k: usize::MAX,
+        nprobe: 2,
+        oversample: usize::MAX,
+    };
+    let mut scratch = SearchScratch::new();
+    let (hits, _probed, _stats) = search_spfresh_cascade(
+        &dir,
+        query,
+        extreme,
+        None,
+        |_| true,
+        |id| load_list(&storage, id),
+        &mut scratch,
+    )
+    .unwrap();
+    assert_eq!(hits.len(), n);
+    assert_eq!(hits[0].id, 0);
+    assert!(
+        scratch.reserved_bytes() < 256 * 1024,
+        "extreme k/oversample over-allocated scratch: {} bytes",
+        scratch.reserved_bytes()
+    );
+
+    let batch_queries = [BatchQuery::new(query, extreme)];
+    let batch_out =
+        search_spfresh_batch(&dir, &batch_queries, |id| load_list(&storage, id)).unwrap();
+    assert_eq!(batch_out.len(), 1);
+    assert_eq!(batch_out[0].0.len(), n);
+    assert_eq!(batch_out[0].0[0].id, 0);
+}

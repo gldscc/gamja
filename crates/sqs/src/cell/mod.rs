@@ -13,8 +13,12 @@ use crate::{
     catalog::QueueRecord,
     md5::{md5_of_attributes, md5_of_body},
 };
-use codec::{PayloadStorage, StoredDedupRecord, StoredMessageRecord};
-use contracts::sqs::{SendMessageReq, SendMessageResp, SqsError, SqsResult};
+pub use codec::SendMessageInput;
+use codec::{
+    PayloadStorage, StoredDedupRecord, StoredDedupRecordRef, StoredMessageRecord,
+    StoredMessageRecordRef,
+};
+use contracts::sqs::{SendMessageResp, SqsError, SqsResult};
 use model::time::Clock;
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
@@ -227,10 +231,18 @@ impl QueueRuntime {
         )
     }
 
-    pub fn send_message(
+    pub fn send_message<'a>(
         &self,
         queue: &QueueRecord,
-        req: &SendMessageReq,
+        req: impl Into<SendMessageInput<'a>>,
+    ) -> SqsResult<SendMessageResp> {
+        self.send_message_inner(queue, req.into())
+    }
+
+    fn send_message_inner(
+        &self,
+        queue: &QueueRecord,
+        req: SendMessageInput<'_>,
     ) -> SqsResult<SendMessageResp> {
         let body_len = req.message_body.len();
         if body_len > queue.max_message_size {
@@ -245,14 +257,13 @@ impl QueueRuntime {
             return Err(SqsError::invalid_param("DelaySeconds must be 0..=900"));
         }
 
-        let md5_body = md5_of_body(&req.message_body);
-        let md5_attrs = md5_of_attributes(&req.message_attributes);
-        let md5_sys = md5_of_attributes(&req.message_system_attributes);
+        let md5_body = md5_of_body(req.message_body);
+        let md5_attrs = md5_of_attributes(req.message_attributes);
+        let md5_sys = md5_of_attributes(req.message_system_attributes);
 
         let (group_id, dedup_info) = if queue.fifo {
             let group = req
                 .message_group_id
-                .as_deref()
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| {
                     SqsError::missing_param(
@@ -264,11 +275,7 @@ impl QueueRuntime {
                     "Value for parameter DelaySeconds is invalid for FIFO queues",
                 ));
             }
-            let dedup_id = match req
-                .message_deduplication_id
-                .as_deref()
-                .filter(|s| !s.is_empty())
-            {
+            let dedup_id = match req.message_deduplication_id.filter(|s| !s.is_empty()) {
                 Some(d) => d.to_owned(),
                 None if queue.content_based_dedup => {
                     let hash = Sha256::digest(req.message_body.as_bytes());
@@ -288,7 +295,7 @@ impl QueueRuntime {
             let dkey = dedup_key(&self.qhash, scope_key, &dedup_id);
             (Some(group.to_owned()), Some((dedup_id, dkey)))
         } else {
-            (req.message_group_id.clone(), None)
+            (req.message_group_id.map(str::to_owned), None)
         };
 
         let max_attempts = if dedup_info.is_some() {
@@ -328,38 +335,38 @@ impl QueueRuntime {
             };
             let message_id =
                 format_message_id(&self.qhash, cell, seq, now, group_id.as_deref(), &md5_body);
-            let (payload, slab_guard) = self.durable.store_payload_staged(&req.message_body)?;
+            let (payload, slab_guard) = self.durable.store_payload_staged(req.message_body)?;
             let visible_at_ms = now.saturating_add(u64::from(delay_secs) * 1000);
 
-            let stored = StoredMessageRecord {
+            let stored = StoredMessageRecordRef {
                 seq,
                 cell,
-                message_id: message_id.clone(),
+                message_id: &message_id,
                 sent_ts_ms: now,
                 visible_at_ms,
                 receive_count: 0,
                 first_receive_ts_ms: None,
-                group_id: group_id.clone(),
-                dedup_id: dedup_info.as_ref().map(|(id, _)| id.clone()),
-                sequence_number: sequence_number.clone(),
-                md5_of_body: md5_body.clone(),
-                md5_of_attributes: md5_attrs.clone(),
-                md5_of_system_attributes: md5_sys.clone(),
-                message_attributes: req.message_attributes.clone(),
-                message_system_attributes: req.message_system_attributes.clone(),
-                payload,
+                group_id: group_id.as_deref(),
+                dedup_id: dedup_info.as_ref().map(|(id, _)| id.as_str()),
+                sequence_number: sequence_number.as_deref(),
+                md5_of_body: &md5_body,
+                md5_of_attributes: md5_attrs.as_deref(),
+                md5_of_system_attributes: md5_sys.as_deref(),
+                message_attributes: req.message_attributes,
+                message_system_attributes: req.message_system_attributes,
+                payload: &payload,
             };
 
             if let Some((_, ref dkey)) = dedup_info {
-                let dedup_rec = StoredDedupRecord {
+                let dedup_rec = StoredDedupRecordRef {
                     expires_at_ms: now.saturating_add(FIFO_DEDUP_WINDOW_MS),
-                    message_id: message_id.clone(),
-                    sequence_number: sequence_number.clone(),
-                    md5_of_body: md5_body.clone(),
-                    md5_of_attributes: md5_attrs.clone(),
-                    md5_of_system_attributes: md5_sys.clone(),
+                    message_id: &message_id,
+                    sequence_number: sequence_number.as_deref(),
+                    md5_of_body: &md5_body,
+                    md5_of_attributes: md5_attrs.as_deref(),
+                    md5_of_system_attributes: md5_sys.as_deref(),
                 };
-                let committed = self.durable.put_message_with_dedup(
+                let committed = self.durable.put_message_with_dedup_ref(
                     &self.qhash,
                     &stored,
                     dkey,
@@ -378,7 +385,7 @@ impl QueueRuntime {
                     continue;
                 }
             } else {
-                self.durable.put_message(&self.qhash, &stored)?;
+                self.durable.put_message_ref(&self.qhash, &stored)?;
             }
 
             let _ = slab_guard.disarm_after_kv_commit();

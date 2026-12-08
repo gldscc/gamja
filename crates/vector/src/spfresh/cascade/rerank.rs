@@ -111,8 +111,11 @@ where
 {
     let batch_len = rerank_targets.len();
     let dim = ctx.dir.config.dim;
-    rerank_vecs.resize(batch_len * dim, 0.0);
-    rerank_fetch(rerank_targets, &mut rerank_vecs[..batch_len * dim])?;
+    let vec_floats = batch_len.checked_mul(dim).ok_or_else(|| {
+        crate::Error::InvalidArgument("SPFresh rerank batch size overflow".into())
+    })?;
+    rerank_vecs.resize(vec_floats, 0.0);
+    rerank_fetch(rerank_targets, &mut rerank_vecs[..vec_floats])?;
     for (i, &(_, _, id)) in rerank_targets.iter().enumerate() {
         let exact_dist = ctx
             .dir

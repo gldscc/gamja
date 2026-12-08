@@ -2,8 +2,8 @@
 //! `volume::Snapshot::get_with` for sharded SQS queue cells.
 
 use super::codec::{
-    CellKvRecord, PayloadStorage, StoredDedupRecord, StoredMessageRecord, decode_cell_record,
-    encode_cell_record,
+    CellKvRecord, CellKvRecordRef, PayloadStorage, StoredDedupRecord, StoredDedupRecordRef,
+    StoredMessageRecord, StoredMessageRecordRef, decode_cell_record, encode_cell_record_ref,
 };
 use crate::extended::SLAB_SPILL_THRESHOLD_BYTES;
 use contracts::{
@@ -201,8 +201,17 @@ impl CellDurableStore {
 
     /// Persist a non-deduplicated SQS message record (Standard queue send or message metadata update).
     pub fn put_message(&self, qhash: &[u8; 8], msg: &StoredMessageRecord) -> SqsResult<()> {
+        self.put_message_ref(qhash, &StoredMessageRecordRef::from(msg))
+    }
+
+    /// Zero-clone persistence of a borrowed SQS message record.
+    pub fn put_message_ref(
+        &self,
+        qhash: &[u8; 8],
+        msg: &StoredMessageRecordRef<'_>,
+    ) -> SqsResult<()> {
         let mkey = msg_key(qhash, msg.cell, msg.seq);
-        let mval = encode_cell_record(&CellKvRecord::Message(Box::new(msg.clone())))
+        let mval = encode_cell_record_ref(&CellKvRecordRef::Message(msg))
             .map_err(SqsError::from_model_error)?;
         let scope_id = u64::from_be_bytes(*qhash);
         self.commit_durable_kv_ops(scope_id, &[KvOp::Put(&mkey, &mval)])
@@ -226,10 +235,28 @@ impl CellDurableStore {
         drec: &StoredDedupRecord,
         expected_dedup_raw: Option<&[u8]>,
     ) -> SqsResult<bool> {
+        self.put_message_with_dedup_ref(
+            qhash,
+            &StoredMessageRecordRef::from(msg),
+            dkey,
+            &StoredDedupRecordRef::from(drec),
+            expected_dedup_raw,
+        )
+    }
+
+    /// Zero-clone conditional commit of borrowed message and FIFO dedup records.
+    pub fn put_message_with_dedup_ref(
+        &self,
+        qhash: &[u8; 8],
+        msg: &StoredMessageRecordRef<'_>,
+        dkey: &[u8],
+        drec: &StoredDedupRecordRef<'_>,
+        expected_dedup_raw: Option<&[u8]>,
+    ) -> SqsResult<bool> {
         let mkey = msg_key(qhash, msg.cell, msg.seq);
-        let mval = encode_cell_record(&CellKvRecord::Message(Box::new(msg.clone())))
+        let mval = encode_cell_record_ref(&CellKvRecordRef::Message(msg))
             .map_err(SqsError::from_model_error)?;
-        let dval = encode_cell_record(&CellKvRecord::Dedup(drec.clone()))
+        let dval = encode_cell_record_ref(&CellKvRecordRef::Dedup(drec))
             .map_err(SqsError::from_model_error)?;
         let scope_id = u64::from_be_bytes(*qhash);
 

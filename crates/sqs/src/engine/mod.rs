@@ -15,8 +15,8 @@ use crate::{
 use contracts::{
     slab::SlabPort,
     sqs::{
-        DEFAULT_MAX_MESSAGE_SIZE, EXTENDED_MAX_MESSAGE_SIZE, ReceiveMessageReq, SendMessageReq,
-        SqsError, SqsMessage, SqsResult, parse_queue_arn,
+        DEFAULT_MAX_MESSAGE_SIZE, EXTENDED_MAX_MESSAGE_SIZE, ReceiveMessageReq, SqsError,
+        SqsMessage, SqsResult, parse_queue_arn,
     },
     table::{PlatformTableEnsurePort, TablePort},
 };
@@ -292,16 +292,17 @@ impl SqsEngine {
                 ..Default::default()
             },
         );
-        let send_req = SendMessageReq {
-            queue_url: dlq.queue_url.clone(),
-            message_body: body,
-            delay_seconds: Some(0),
-            message_attributes: cand.record.message_attributes.clone(),
-            message_system_attributes: sys_attrs,
-            message_deduplication_id: cand.record.dedup_id.clone(),
-            message_group_id: cand.record.group_id.clone(),
-        };
-        dlq_rt.send_message(&dlq, &send_req)?;
+        dlq_rt.send_message(
+            &dlq,
+            crate::cell::SendMessageInput {
+                message_body: &body,
+                delay_seconds: Some(0),
+                message_attributes: &cand.record.message_attributes,
+                message_system_attributes: &sys_attrs,
+                message_deduplication_id: cand.record.dedup_id.as_deref(),
+                message_group_id: cand.record.group_id.as_deref(),
+            },
+        )?;
         source_rt.remove_after_dlq_move(cand.cell, cand.seq, &cand.record.payload)?;
         Ok(())
     }

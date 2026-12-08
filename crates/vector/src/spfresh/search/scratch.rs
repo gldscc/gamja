@@ -11,7 +11,52 @@ use super::super::{
     cascade::{ApproxCandidate, OrderedF32, RerankCandidate, ShortlistEntry},
     list::PostingList,
 };
-use crate::PreparedQuery;
+use crate::{Error, PreparedQuery, Result};
+
+/// Hard ceiling on SPFresh Stage 1 / Stage 2 rerank candidate shortlist size.
+pub const MAX_RERANK_CANDIDATES: usize = 65_536;
+
+/// Hard ceiling on the SPFresh exact-rerank `f32` vector buffer in bytes (64 MiB).
+pub const MAX_RERANK_BUFFER_BYTES: usize = 64 * 1024 * 1024;
+
+/// Computes the bounded SPFresh candidate cap from `(k, oversample)` using checked arithmetic,
+/// clamped to [`MAX_RERANK_CANDIDATES`].
+pub(crate) fn bounded_candidate_cap(k: usize, oversample: usize) -> usize {
+    let raw = k.checked_mul(oversample).unwrap_or(MAX_RERANK_CANDIDATES);
+    raw.max(k).min(MAX_RERANK_CANDIDATES)
+}
+
+/// Computes bounded `(target_cap, vec_floats)` reservations for SPFresh exact reranking from the
+/// actual deduplicated candidate count, `candidate_cap`, `k`, and vector dimensionality `dim`.
+///
+/// Fails closed if `target_cap * dim * size_of::<f32>()` overflows or exceeds
+/// [`MAX_RERANK_BUFFER_BYTES`].
+pub(crate) fn bounded_rerank_buffer_lens(
+    actual_candidates: usize,
+    candidate_cap: usize,
+    k: usize,
+    dim: usize,
+) -> Result<(usize, usize)> {
+    let effective_candidates = actual_candidates.min(candidate_cap);
+    if effective_candidates == 0 || k == 0 {
+        return Ok((0, 0));
+    }
+    let first_batch = k.min(effective_candidates);
+    let chunk_cap = k.clamp(4, 16).min(effective_candidates);
+    let target_cap = first_batch.max(chunk_cap);
+    let vec_floats = target_cap
+        .checked_mul(dim)
+        .ok_or_else(|| Error::InvalidArgument("SPFresh rerank buffer size overflow".into()))?;
+    let vec_bytes = vec_floats
+        .checked_mul(std::mem::size_of::<f32>())
+        .ok_or_else(|| Error::InvalidArgument("SPFresh rerank buffer byte size overflow".into()))?;
+    if vec_bytes > MAX_RERANK_BUFFER_BYTES {
+        return Err(Error::InvalidArgument(
+            "SPFresh rerank buffer exceeds MAX_RERANK_BUFFER_BYTES".into(),
+        ));
+    }
+    Ok((target_cap, vec_floats))
+}
 
 /// Search parameters for bounded Top-K SPFresh retrieval.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
