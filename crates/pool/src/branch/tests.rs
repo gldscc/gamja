@@ -900,6 +900,10 @@ fn block_approval_checkpoint_shares_pin_cache_and_records_preimages_when_pinned(
     shard.create_volume(access.volume, access.owner_epoch, (SECTOR_BYTES * 8) as u64)?;
     shard.attach(access.volume, access.owner_epoch, access.attachment)?;
 
+    let backings = store
+        .stable_backing_ids()?
+        .expect("image store has stable backing id");
+    store.approve_backings(&backings)?;
     let container = store.block_container();
     let journal = ApprovalJournal::recover(
         [

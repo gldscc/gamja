@@ -17,7 +17,7 @@ use volume::Store;
 pub mod files_approval;
 mod files_move;
 pub(crate) mod format;
-mod lifecycle;
+pub(crate) mod lifecycle;
 mod protocols;
 mod retire;
 mod shared_approval;

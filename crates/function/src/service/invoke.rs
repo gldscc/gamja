@@ -1,19 +1,23 @@
-//! Synchronous invocation.
+//! Synchronous and asynchronous (`InvocationType=Event`) invocation.
 
 use super::{COMMIT_ATTEMPTS, FunctionSnapshot, LambdaService};
 use crate::{
     aws::{
         error::{LambdaError, LambdaResult},
         types::{InvocationType, LogType},
-        validation::{FunctionTarget, MAX_LOG_TAIL_BYTES, function_arn},
+        validation::{
+            FunctionTarget, MAX_ASYNC_PAYLOAD_BYTES, MAX_LOG_TAIL_BYTES, Qualifier, function_arn,
+        },
     },
     ports::{
         CodeBundleStore, FunctionErrorKind, FunctionMetadataStore, FunctionRuntime,
-        InvocationRequest,
+        InvocationOutcome, InvocationRequest,
     },
+    record::AsyncInvocationEnvelope,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
+use model::time::now_ms;
 use std::{
     fmt,
     time::{Duration, Instant},
@@ -30,6 +34,8 @@ pub struct InvokeInput {
 pub enum InvokeOutput {
     /// `DryRun`: the request is valid and authorized, and nothing ran.
     Validated,
+    /// `Event`: validated and enqueued into the internal async SQS queue (`202 Accepted`).
+    Accepted { request_id: String },
     Completed {
         payload: Bytes,
         executed_version: String,
@@ -37,6 +43,21 @@ pub enum InvokeOutput {
         /// Base64 `X-Amz-Log-Result`.
         log_result: Option<String>,
     },
+}
+
+/// Resolved target metadata for async worker execution and destination dispatch.
+#[derive(Clone, Debug)]
+pub struct ResolvedAsyncTarget {
+    pub function_arn: String,
+    pub executed_version: String,
+    pub role_arn: String,
+    pub timeout_secs: u32,
+}
+
+/// Result of executing one [`AsyncInvocationEnvelope`] in the background worker.
+pub struct AsyncExecutionResult {
+    pub target: ResolvedAsyncTarget,
+    pub outcome: InvocationOutcome,
 }
 
 impl<M, C, R> LambdaService<M, C, R>
@@ -51,15 +72,19 @@ where
         target: &FunctionTarget,
         input: InvokeInput,
     ) -> LambdaResult<InvokeOutput> {
-        if input.invocation_type == InvocationType::Event {
-            return Err(LambdaError::invalid(
-                "Asynchronous invocation (InvocationType 'Event') is not enabled yet; use 'RequestResponse'",
-            ));
-        }
-        let max_payload = self.policy.max_payload_bytes;
+        let max_payload = if input.invocation_type == InvocationType::Event {
+            MAX_ASYNC_PAYLOAD_BYTES.min(self.policy.max_payload_bytes)
+        } else {
+            self.policy.max_payload_bytes
+        };
         if input.payload.len() > max_payload {
+            let kind = match input.invocation_type {
+                InvocationType::Event => "Event",
+                InvocationType::RequestResponse => "RequestResponse",
+                InvocationType::DryRun => "DryRun",
+            };
             return Err(LambdaError::RequestTooLarge(format!(
-                "{} byte payload is too large for the RequestResponse invocation type (limit {max_payload} bytes)",
+                "{} byte payload is too large for the {kind} invocation type (limit {max_payload} bytes)",
                 input.payload.len()
             )));
         }
@@ -74,6 +99,25 @@ where
         if input.invocation_type == InvocationType::DryRun {
             self.resolve(ns, target).await?;
             return Ok(InvokeOutput::Validated);
+        }
+        if input.invocation_type == InvocationType::Event {
+            self.resolve(ns, target).await?;
+            let payload_str = std::str::from_utf8(&payload)
+                .map_err(|e| LambdaError::invalid(format!("Payload must be valid UTF-8: {e}")))?
+                .to_owned();
+            let envelope = AsyncInvocationEnvelope {
+                request_id: input.request_id.clone(),
+                namespace: ns.to_owned(),
+                function_name: target.name.clone(),
+                qualifier: target.qualifier.as_ref().map(ToString::to_string),
+                payload: payload_str,
+                enqueued_at_ms: now_ms(),
+                attempt: 0,
+            };
+            self.async_queue.enqueue(envelope).await?;
+            return Ok(InvokeOutput::Accepted {
+                request_id: input.request_id,
+            });
         }
 
         let slot = self.runtime.acquire_slot()?;
@@ -127,6 +171,70 @@ where
         })
     }
 
+    /// Resolve metadata for an async envelope without loading its code bundle (used for
+    /// `EventAgeExceeded` destination dispatch before invoking).
+    pub async fn resolve_async_target(
+        &self,
+        envelope: &AsyncInvocationEnvelope,
+    ) -> LambdaResult<ResolvedAsyncTarget> {
+        let target = envelope_target(envelope)?;
+        let snapshot = self.resolve(&envelope.namespace, &target).await?;
+        let qualifier = target.qualifier.as_ref().map(|q| q as &dyn fmt::Display);
+        Ok(ResolvedAsyncTarget {
+            function_arn: function_arn(&self.region, &envelope.namespace, &target.name, qualifier),
+            executed_version: snapshot.version.to_string(),
+            role_arn: snapshot.settings.role_arn,
+            timeout_secs: snapshot.settings.timeout_secs,
+        })
+    }
+
+    /// Execute one polled [`AsyncInvocationEnvelope`] through the configured runtime.
+    pub async fn execute_async_envelope(
+        &self,
+        envelope: &AsyncInvocationEnvelope,
+    ) -> LambdaResult<AsyncExecutionResult> {
+        let target = envelope_target(envelope)?;
+        let slot = self.runtime.acquire_slot()?;
+        let (snapshot, code_bytes) = self.load_code(&envelope.namespace, &target).await?;
+        let settings = snapshot.settings;
+        let qualifier = target.qualifier.as_ref().map(|q| q as &dyn fmt::Display);
+        let function_arn = function_arn(&self.region, &envelope.namespace, &target.name, qualifier);
+        let resolved = ResolvedAsyncTarget {
+            function_arn: function_arn.clone(),
+            executed_version: snapshot.version.to_string(),
+            role_arn: settings.role_arn.clone(),
+            timeout_secs: settings.timeout_secs,
+        };
+        let outcome = self
+            .runtime
+            .invoke_with_slot(
+                slot,
+                InvocationRequest {
+                    request_id: envelope.request_id.clone(),
+                    namespace: envelope.namespace.clone(),
+                    function_arn,
+                    function_name: target.name.clone(),
+                    executed_version: resolved.executed_version.clone(),
+                    role_arn: settings.role_arn,
+                    handler: settings.handler,
+                    runtime: settings.runtime,
+                    memory_mb: settings.memory_mb,
+                    timeout_secs: settings.timeout_secs,
+                    environment: settings.environment,
+                    code_bytes,
+                    code_sha256: snapshot.code.sha256_base64,
+                    payload: Bytes::from(envelope.payload.clone()),
+                    log_type: LogType::None,
+                    deadline: Instant::now() + Duration::from_secs(settings.timeout_secs.into()),
+                },
+            )
+            .await?;
+        Ok(AsyncExecutionResult {
+            target: resolved,
+            outcome,
+        })
+    }
+
     /// Resolve the target and read its bundle, resolving again if a concurrent update or delete
     /// removed the bundle in between.
     async fn load_code(
@@ -147,6 +255,18 @@ where
             "code bundle {missing} is missing"
         )))
     }
+}
+
+fn envelope_target(envelope: &AsyncInvocationEnvelope) -> LambdaResult<FunctionTarget> {
+    let qualifier = envelope
+        .qualifier
+        .as_deref()
+        .map(Qualifier::parse)
+        .transpose()?;
+    Ok(FunctionTarget {
+        name: envelope.function_name.clone(),
+        qualifier,
+    })
 }
 
 /// Last [`MAX_LOG_TAIL_BYTES`] of `log`, starting on a character boundary.

@@ -191,6 +191,10 @@ pub(crate) struct ReceiptReadBody {
 
 impl ReadBody for ReceiptReadBody {
     fn copy(self: Box<Self>, offset: u64, length: u64, output: &mut dyn Write) -> Result<()> {
+        offset
+            .checked_add(length)
+            .filter(|&end| end <= self.receipt.logical_bytes)
+            .ok_or_else(|| Error::InvalidArgument("read exceeds object size".into()))?;
         self.blob.read_range(&self.receipt, offset, length, output)
     }
 }

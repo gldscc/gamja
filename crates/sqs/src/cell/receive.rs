@@ -8,7 +8,6 @@ use crate::catalog::QueueRecord;
 use contracts::sqs::{
     ReceiveMessageReq, SqsError, SqsErrorCode, SqsMessage, SqsMessageAttributeValue, SqsResult,
 };
-use model::time::now_ms;
 use std::{
     collections::{BTreeMap, HashSet},
     sync::atomic::Ordering,
@@ -29,7 +28,7 @@ impl QueueRuntime {
             ));
         }
 
-        let now = now_ms();
+        let now = self.clock.now_ms();
         let vis_deadline = now.saturating_add(u64::from(vis_timeout) * 1000);
         let start_cell = self.rr_cell.fetch_add(1, Ordering::Relaxed) % NUM_CELLS;
         let mut out = Vec::with_capacity(max);
@@ -202,7 +201,7 @@ impl QueueRuntime {
             ));
         }
         let cell_idx = (cell as usize) % NUM_CELLS;
-        let now = now_ms();
+        let now = self.clock.now_ms();
         let new_deadline = now.saturating_add(u64::from(visibility_timeout) * 1000);
 
         let old_timer = {

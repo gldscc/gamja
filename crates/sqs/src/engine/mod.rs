@@ -20,7 +20,7 @@ use contracts::{
     },
     table::{PlatformTableEnsurePort, TablePort},
 };
-use model::time::now_ms;
+use model::time::{Clock, SystemClock};
 use parking_lot::Mutex;
 use std::{
     collections::{HashMap, HashSet},
@@ -61,6 +61,7 @@ pub struct SqsEngine {
     pub(crate) slab: Arc<dyn SlabPort>,
     pub(crate) wheel: Arc<Mutex<TimingWheel>>,
     pub(crate) wheel_wake: Arc<Notify>,
+    pub(crate) clock: Arc<dyn Clock>,
     pub(crate) runtimes: Mutex<HashMap<String, Arc<QueueRuntime>>>,
     pub(crate) active_move_cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
     pub(crate) self_weak: Mutex<std::sync::Weak<Self>>,
@@ -78,12 +79,25 @@ impl SqsEngine {
         ensure: Arc<dyn PlatformTableEnsurePort>,
         config: SqsConfig,
     ) -> Arc<Self> {
-        Self::open_with_router(
+        Self::open_with_clock(store, slab, table, ensure, config, Arc::new(SystemClock))
+    }
+
+    /// Construct a new [`SqsEngine`] backed by a single `volume::Store` with an explicit [`Clock`].
+    pub fn open_with_clock(
+        store: Arc<Store>,
+        slab: Arc<dyn SlabPort>,
+        table: Arc<dyn TablePort>,
+        ensure: Arc<dyn PlatformTableEnsurePort>,
+        config: SqsConfig,
+        clock: Arc<dyn Clock>,
+    ) -> Arc<Self> {
+        Self::open_with_router_and_clock(
             Arc::new(SingleSqsStoreRouter::new(store)),
             slab,
             table,
             ensure,
             config,
+            clock,
         )
     }
 
@@ -95,13 +109,33 @@ impl SqsEngine {
         ensure: Arc<dyn PlatformTableEnsurePort>,
         config: SqsConfig,
     ) -> Arc<Self> {
-        let catalog = Arc::new(SqsCatalog::new(
+        Self::open_with_router_and_clock(
+            store_router,
+            slab,
+            table,
+            ensure,
+            config,
+            Arc::new(SystemClock),
+        )
+    }
+
+    /// Construct a new [`SqsEngine`] sharding queue cells across [`SqsStoreRouter`] with an explicit [`Clock`].
+    pub fn open_with_router_and_clock(
+        store_router: Arc<dyn SqsStoreRouter>,
+        slab: Arc<dyn SlabPort>,
+        table: Arc<dyn TablePort>,
+        ensure: Arc<dyn PlatformTableEnsurePort>,
+        config: SqsConfig,
+        clock: Arc<dyn Clock>,
+    ) -> Arc<Self> {
+        let catalog = Arc::new(SqsCatalog::with_clock(
             table,
             ensure,
             config.region.clone(),
             config.endpoint_base.clone(),
+            Arc::clone(&clock),
         ));
-        let wheel = Arc::new(Mutex::new(TimingWheel::new(now_ms())));
+        let wheel = Arc::new(Mutex::new(TimingWheel::new(clock.now_ms())));
         let wheel_wake = Arc::new(Notify::new());
         let (stop_tx, stop_rx) = watch::channel(false);
 
@@ -112,6 +146,7 @@ impl SqsEngine {
             slab,
             wheel,
             wheel_wake,
+            clock,
             runtimes: Mutex::new(HashMap::new()),
             active_move_cancels: Mutex::new(HashMap::new()),
             self_weak: Mutex::new(std::sync::Weak::new()),
@@ -161,6 +196,7 @@ impl SqsEngine {
             durable,
             Arc::clone(&self.wheel),
             Arc::clone(&self.wheel_wake),
+            Arc::clone(&self.clock),
         )?);
         let mut guard = self.runtimes.lock();
         let entry = guard
@@ -188,7 +224,7 @@ impl SqsEngine {
     }
 
     pub(crate) fn drive_wheel_once(&self) {
-        let due = self.wheel.lock().advance(now_ms());
+        let due = self.wheel.lock().advance(self.clock.now_ms());
         if due.is_empty() {
             return;
         }
@@ -401,9 +437,9 @@ async fn run_wheel_driver(weak: std::sync::Weak<SqsEngine>, mut stop_rx: watch::
         engine.drive_wheel_once();
         let next_ms = engine.wheel.lock().next_deadline_ms();
         let wake = Arc::clone(&engine.wheel_wake);
+        let now = engine.clock.now_ms();
         drop(engine);
 
-        let now = now_ms();
         let sleep_dur = match next_ms {
             Some(dl) if dl > now => Duration::from_millis((dl - now).min(5_000)),
             Some(_) => Duration::from_millis(5),

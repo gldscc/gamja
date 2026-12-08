@@ -24,6 +24,8 @@ fn queue_shares_backing_and_reopens_acknowledged_volume_and_journal_data() {
             )
             .unwrap(),
         );
+        let backings = store.stable_backing_ids().unwrap().unwrap();
+        store.approve_backings(&backings).unwrap();
         let journal = Shard::create_embedded(store.block_container(), store.clone(), 0).unwrap();
         assert!(store.device_io_stats().unwrap().is_empty());
         store.enable_device_queue().unwrap();
@@ -59,6 +61,8 @@ fn queue_shares_backing_and_reopens_acknowledged_volume_and_journal_data() {
         drop((record, journal, store));
 
         let store = Arc::new(Store::new(Group::open(&[image]).unwrap(), limits).unwrap());
+        let backings = store.stable_backing_ids().unwrap().unwrap();
+        store.approve_backings(&backings).unwrap();
         store.enable_device_queue().unwrap();
         let journal =
             Shard::open_embedded(store.block_container(), store.clone(), 0, true).unwrap();

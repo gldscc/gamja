@@ -7,6 +7,7 @@ use super::{
     DIRECT_ALIGN, MAX_BATCH_OPS,
     aligned::{AlignedBuf, AlignedPage, is_aligned_ptr, is_aligned_range},
     ops::{BatchResults, DirectOp, validate_batch_ops},
+    ring_wait::{AbortFailStop, InFlightGuard, ReapedCqe, RingWaitDriver, wait_and_reap},
 };
 use crate::{Error, Result};
 use io_uring::{IoUring, opcode, squeue, types};
@@ -113,14 +114,76 @@ pub(super) fn open_device_file(path: &Path, open_flags: super::DirectOpenFlags) 
     Ok(file)
 }
 
+struct LinuxRingDriver<'a> {
+    ring: &'a mut IoUring,
+}
+
+impl RingWaitDriver for LinuxRingDriver<'_> {
+    fn submit_and_wait(&mut self, want: usize) -> io::Result<usize> {
+        self.ring.submit_and_wait(want)
+    }
+
+    fn drain_cqes(&mut self, mut on_cqe: impl FnMut(ReapedCqe)) {
+        let mut cq = self.ring.completion();
+        for cqe in &mut cq {
+            on_cqe(ReapedCqe {
+                user_data: cqe.user_data(),
+                result: cqe.result(),
+            });
+        }
+    }
+
+    fn cancel_inflight(&mut self) -> io::Result<()> {
+        self.ring
+            .submitter()
+            .register_sync_cancel(None, types::CancelBuilder::any())
+    }
+}
+
 pub(super) fn submit_batch(ops: &mut [DirectOp<'_>]) -> io::Result<BatchResults> {
     validate_batch_ops(ops)?;
     let count = ops.len();
     if count == 0 {
         return Ok(BatchResults::new([0; MAX_BATCH_OPS], 0));
     }
+
+    // Pre-translate all logical ranges and validate lengths before pushing any SQE so an
+    // invalid op mid-batch can never leave stale SQEs pointing to dropped buffers in the SQ.
+    let mut prepared = [(0u64, 0u32); MAX_BATCH_OPS];
+    for (idx, op) in ops.iter().enumerate() {
+        prepared[idx] = match op {
+            DirectOp::Read {
+                file, offset, buf, ..
+            } => (
+                file.translate_range(*offset, buf.len())?,
+                u32::try_from(buf.len()).map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "direct I/O read length exceeds u32::MAX",
+                    )
+                })?,
+            ),
+            DirectOp::Write {
+                file, offset, buf, ..
+            } => (
+                file.translate_range(*offset, buf.len())?,
+                u32::try_from(buf.len()).map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "direct I/O write length exceeds u32::MAX",
+                    )
+                })?,
+            ),
+            DirectOp::Fsync { .. } => (0, 0),
+        };
+    }
+
     with_ring(|ring| {
         let last = count - 1;
+        // Arm unwind protection before pushing the first SQE so any unwind after >= 1
+        // accepted entry triggers `AbortFailStop` instead of leaving published entries
+        // referencing dropped borrowed buffers in the thread-local ring.
+        let mut guard = InFlightGuard::new(&AbortFailStop);
         {
             let mut sq = ring.submission();
             if sq.capacity() - sq.len() < count {
@@ -130,47 +193,24 @@ pub(super) fn submit_batch(ops: &mut [DirectOp<'_>]) -> io::Result<BatchResults>
                 ));
             }
             for (idx, op) in ops.iter_mut().enumerate() {
+                let (phys, len) = prepared[idx];
                 let (mut sqe, link) = match op {
                     DirectOp::Read {
-                        file,
-                        offset,
-                        buf,
-                        link,
-                    } => {
-                        let phys = file.translate_range(*offset, buf.len())?;
-                        let len = u32::try_from(buf.len()).map_err(|_| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidInput,
-                                "direct I/O read length exceeds u32::MAX",
-                            )
-                        })?;
-                        (
-                            opcode::Read::new(types::Fd(file.as_raw_fd()), buf.as_mut_ptr(), len)
-                                .offset(phys)
-                                .build(),
-                            *link,
-                        )
-                    }
+                        file, buf, link, ..
+                    } => (
+                        opcode::Read::new(types::Fd(file.as_raw_fd()), buf.as_mut_ptr(), len)
+                            .offset(phys)
+                            .build(),
+                        *link,
+                    ),
                     DirectOp::Write {
-                        file,
-                        offset,
-                        buf,
-                        link,
-                    } => {
-                        let phys = file.translate_range(*offset, buf.len())?;
-                        let len = u32::try_from(buf.len()).map_err(|_| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidInput,
-                                "direct I/O write length exceeds u32::MAX",
-                            )
-                        })?;
-                        (
-                            opcode::Write::new(types::Fd(file.as_raw_fd()), buf.as_ptr(), len)
-                                .offset(phys)
-                                .build(),
-                            *link,
-                        )
-                    }
+                        file, buf, link, ..
+                    } => (
+                        opcode::Write::new(types::Fd(file.as_raw_fd()), buf.as_ptr(), len)
+                            .offset(phys)
+                            .build(),
+                        *link,
+                    ),
                     DirectOp::Fsync {
                         file,
                         datasync,
@@ -195,60 +235,34 @@ pub(super) fn submit_batch(ops: &mut [DirectOp<'_>]) -> io::Result<BatchResults>
                 }
                 sqe = sqe.user_data(idx as u64);
                 // SAFETY: Every `DirectOp` buffer slice and file descriptor stays alive and
-                // pinned in place for the entire duration of `submit_batch`, and the loop
-                // below reaps all `count` CQEs before returning (even across `EINTR`).
-                unsafe {
-                    sq.push(&sqe).map_err(|_| {
-                        io::Error::new(io::ErrorKind::WouldBlock, "io_uring SQ full")
-                    })?;
+                // pinned in place for the entire duration of `submit_batch`. `guard` is armed
+                // from the first accepted SQE through the final reaped CQE in `wait_and_reap`,
+                // reaping all CQEs (across transient errors or synchronous cancellation) or
+                // aborting without unwinding before caller buffers can ever be dropped.
+                if unsafe { sq.push(&sqe) }.is_err() {
+                    break;
                 }
+                guard.record_accepted();
             }
         }
 
-        let mut codes = [0i32; MAX_BATCH_OPS];
-        let mut reaped = 0usize;
-        while reaped < count {
-            match ring.submit_and_wait(count - reaped) {
-                Ok(_) => {}
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
-                    ) => {}
-                Err(error) => {
-                    // Drain any completed entries first before retrying wait if ops remain in kernel.
-                    let mut cq = ring.completion();
-                    for cqe in &mut cq {
-                        let idx = cqe.user_data() as usize;
-                        if idx < count {
-                            codes[idx] = cqe.result();
-                        }
-                        reaped += 1;
-                    }
-                    if reaped >= count {
-                        break;
-                    }
-                    // Safety: never return while submitted SQEs referencing borrowed buffers
-                    // remain in-flight in the kernel; retry reaping on transient errors,
-                    // and abort only if the kernel refuses wait entirely.
-                    if error.raw_os_error() == Some(rustix::io::Errno::BUSY.raw_os_error()) {
-                        continue;
-                    }
-                    panic!(
-                        "io_uring_enter failed while {count} direct SQEs were in-flight: {error}"
-                    );
-                }
-            }
-            let mut cq = ring.completion();
-            for cqe in &mut cq {
-                let idx = cqe.user_data() as usize;
-                if idx < count {
-                    codes[idx] = cqe.result();
-                }
-                reaped += 1;
-            }
+        let pushed = guard.accepted();
+        if pushed == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "io_uring SQ full",
+            ));
         }
-        Ok(BatchResults::new(codes, count))
+
+        let mut driver = LinuxRingDriver { ring };
+        let results = wait_and_reap(&mut driver, guard)?;
+        if pushed < count {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "io_uring SQ full",
+            ));
+        }
+        Ok(results)
     })
 }
 

@@ -1,14 +1,115 @@
 use super::{
-    BUNDLE_MAGIC, BackupManifest, CHUNK_RECORD_HEADER_BYTES, IncrementalBackupEngine,
-    MAX_BACKUP_BLOCK_SIZE, decode_hash_hex, hash_file_blake3, validate_snapshot_id,
+    BUNDLE_MAGIC, BackupManifest, BackupObjectEntry, CHUNK_RECORD_HEADER_BYTES,
+    IncrementalBackupEngine, MAX_BACKUP_BLOCK_SIZE, decode_hash_hex, hash_file_blake3,
+    validate_snapshot_id,
 };
 use model::{Error, Result, binary::read_u32_le, crypto::ct_eq};
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
-    io::Read,
+    io::{Read, Write},
     path::Path,
 };
+
+/// Bounded-buffer verified chunk stream for a single restored object.
+///
+/// Reuses a single `block_size` scratch buffer from [`IncrementalBackupEngine::restore_pitr`],
+/// verifying every chunk's BLAKE3 digest as it is read and verifying the whole-object
+/// `content_blake3_hex` digest before returning `Ok` from [`Self::write_to`].
+pub struct RestoredObjectStream<'a> {
+    obj: &'a BackupObjectEntry,
+    bundle_files: &'a [File],
+    chunk_locations: &'a HashMap<[u8; 32], (usize, u32, u64)>,
+    chunk_buf: &'a mut Vec<u8>,
+    verified: bool,
+}
+
+impl<'a> RestoredObjectStream<'a> {
+    pub(super) fn new(
+        obj: &'a BackupObjectEntry,
+        bundle_files: &'a [File],
+        chunk_locations: &'a HashMap<[u8; 32], (usize, u32, u64)>,
+        chunk_buf: &'a mut Vec<u8>,
+    ) -> Self {
+        Self {
+            obj,
+            bundle_files,
+            chunk_locations,
+            chunk_buf,
+            verified: false,
+        }
+    }
+
+    pub(super) const fn is_verified(&self) -> bool {
+        self.verified
+    }
+
+    /// Stream all verified chunks of this object into `writer` using a single bounded chunk
+    /// buffer, then verify exact byte length and whole-object BLAKE3 digest.
+    pub fn write_to<W: Write>(&mut self, writer: &mut W) -> Result<u64> {
+        if self.verified {
+            return Err(Error::InvalidArgument(
+                "restored object stream was already consumed".into(),
+            ));
+        }
+        let mut content_hasher = blake3::Hasher::new();
+        let mut expected_offset = 0u64;
+        for ext in &self.obj.extents {
+            if ext.offset != expected_offset {
+                return Err(Error::Corruption(
+                    format!("non-contiguous extent offset in '{}'", self.obj.key).into(),
+                ));
+            }
+            let ext_hash = decode_hash_hex(&ext.blake3_hex, "backup extent")?;
+            let &(snap_idx, meta_len, bundle_offset) =
+                self.chunk_locations.get(&ext_hash).ok_or_else(|| {
+                    Error::Corruption(
+                        format!(
+                            "missing verified chunk {} for '{}'",
+                            ext.blake3_hex, self.obj.key
+                        )
+                        .into(),
+                    )
+                })?;
+            if meta_len != ext.len {
+                return Err(Error::Corruption(
+                    format!("chunk length mismatch for '{}'", self.obj.key).into(),
+                ));
+            }
+            if ext.len as usize > MAX_BACKUP_BLOCK_SIZE {
+                return Err(Error::Corruption(
+                    format!("chunk length exceeds block bound for '{}'", self.obj.key).into(),
+                ));
+            }
+            self.chunk_buf.resize(ext.len as usize, 0);
+            read_and_verify_chunk_at(
+                &self.bundle_files[snap_idx],
+                &ext_hash,
+                ext.len,
+                bundle_offset,
+                self.chunk_buf,
+            )?;
+            content_hasher.update(self.chunk_buf);
+            writer.write_all(self.chunk_buf)?;
+            expected_offset = expected_offset
+                .checked_add(u64::from(ext.len))
+                .ok_or_else(|| Error::Corruption("restored object byte offset overflow".into()))?;
+        }
+        if expected_offset != self.obj.total_bytes {
+            return Err(Error::Corruption(
+                format!("restored object '{}' byte length mismatch", self.obj.key).into(),
+            ));
+        }
+        let expected_content = decode_hash_hex(&self.obj.content_blake3_hex, "object content")?;
+        if !ct_eq(content_hasher.finalize().as_bytes(), &expected_content) {
+            return Err(Error::Corruption(
+                format!("restored object '{}' content BLAKE3 mismatch", self.obj.key).into(),
+            ));
+        }
+        self.verified = true;
+        Ok(expected_offset)
+    }
+}
 
 impl IncrementalBackupEngine {
     /// Verify `snapshot_id`'s manifest checksum, chunk bundle digest, every chunk BLAKE3 digest,
