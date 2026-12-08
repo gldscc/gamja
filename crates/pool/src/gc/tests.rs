@@ -1,9 +1,8 @@
 use super::*;
 use crate::test_support::{PartialRead, pattern_bytes};
-use contracts::{BlobPort, NamespacePort};
+use contracts::{BlobPort, agent::OnlineGcRequest};
 use model::{DatasetId, ObjectCondition, OperationId};
 use std::{io::Cursor, time::Duration};
-use volume::device::{FaultAction, FaultInjection};
 
 fn object_receipt(object: &model::ObjectInfo) -> &model::PreparedReceipt {
     let model::ObjectReference::Blob(receipt) = &object.reference else {
@@ -27,18 +26,14 @@ fn read_object(pool: &Pool, object: &model::ObjectInfo) -> Vec<u8> {
     bytes
 }
 
+fn run_online_gc(pool: &Pool) -> Result<contracts::agent::OnlineGcReport> {
+    OnlineGcEngine::for_pool(pool, OnlineGcConfig::default())?.run_once(OnlineGcRequest::default())
+}
+
 #[test]
-fn gc_fault_recovery_repack_and_shared_manifest_lifecycle_and_corruption_guards() -> Result<()> {
-    for fault in [
-        FaultInjection {
-            event: 1,
-            action: FaultAction::FailBefore,
-        },
-        FaultInjection {
-            event: 3,
-            action: FaultAction::FailAfter,
-        },
-    ] {
+fn online_gc_preserves_live_prepared_pending_and_shared_bodies_and_guards_corruption() -> Result<()>
+{
+    {
         let dir = tempfile::tempdir()?;
         let image = dir.path().join("pool.img");
         let (current, prepared_bytes, pending_bytes) = (
@@ -46,7 +41,7 @@ fn gc_fault_recovery_repack_and_shared_manifest_lifecycle_and_corruption_guards(
             pattern_bytes(160_000, 2),
             pattern_bytes(2_500_000, 3),
         );
-        let (prepared, shared);
+        let (object, prepared, shared);
         {
             let pool = Pool::create_image(&image, 768 << 20, volume::Limits::default())?;
             pool.user_objects().put_object(
@@ -58,7 +53,7 @@ fn gc_fault_recovery_repack_and_shared_manifest_lifecycle_and_corruption_guards(
             )?;
             pool.user_objects()
                 .delete_object(DatasetId(1), "dead", ObjectCondition::Any)?;
-            let object = pool.user_objects().put_object(
+            object = pool.user_objects().put_object(
                 DatasetId(1),
                 "current",
                 &mut Cursor::new(&current),
@@ -98,16 +93,14 @@ fn gc_fault_recovery_repack_and_shared_manifest_lifecycle_and_corruption_guards(
             );
             pool.raw_store()
                 .transaction(|tx| tx.put(b"opaque proof", b"keep"))?;
-            pool.drain(Duration::from_secs(2))?;
-            assert!(
-                collect_with_publish_hook(&pool, Options::default(), |g| g
-                    .inject_fault(Some(fault)))
-                .is_err()
-            );
-            assert!(pool.raw_store().is_fenced());
+            assert!(run_online_gc(&pool)?.ran);
+            assert!(!pool.raw_store().is_fenced());
         }
         let pool = Pool::open(std::slice::from_ref(&image), volume::Limits::default())?;
-        let object = pool.user_objects().head_object(DatasetId(1), "current")?;
+        assert_eq!(
+            pool.raw_store().get(b"opaque proof")?.unwrap().as_ref(),
+            b"keep"
+        );
         assert_eq!(
             (read_object(&pool, &object), read_object(&pool, &shared)),
             (current.clone(), current.clone())
@@ -125,18 +118,6 @@ fn gc_fault_recovery_repack_and_shared_manifest_lifecycle_and_corruption_guards(
         pool.blob()
             .read_range(&resumed, 0, resumed.logical_bytes, &mut bytes)?;
         assert_eq!(bytes, pending_bytes);
-        if matches!(fault.action, FaultAction::FailBefore) {
-            pool.drain(Duration::from_secs(2))?;
-            let before = pool.raw_store().generation()?;
-            assert!(repack_indexed(&pool)?.generation > before);
-            drop(pool);
-            let reopened = Pool::open(&[image], volume::Limits::default())?;
-            assert_eq!(
-                reopened.raw_store().get(b"opaque proof")?.unwrap().as_ref(),
-                b"keep"
-            );
-            assert_eq!(read_object(&reopened, &object), current);
-        }
     }
 
     {
@@ -144,7 +125,7 @@ fn gc_fault_recovery_repack_and_shared_manifest_lifecycle_and_corruption_guards(
         let image = dir.path().join("shared.img");
         let expected = pattern_bytes(1024 * 1024, 91);
         let ds = DatasetId(7);
-        let (first, second, other, prepared_alias, canonical);
+        let (first, second, other, canonical);
         {
             let pool = Pool::create_image(&image, 768 << 20, volume::Limits::default())?;
             let objs = pool.user_objects();
@@ -166,32 +147,12 @@ fn gc_fault_recovery_repack_and_shared_manifest_lifecycle_and_corruption_guards(
                 &[],
             )?;
             other = clone_object(&pool, &src8, "other");
-
-            let src9 = objs.put_object(
-                DatasetId(9),
-                "source",
-                &mut Cursor::new(&expected),
-                ObjectCondition::Missing,
-                &[],
-            )?;
-            let raw = pool.raw_store();
-            let mut tx = raw.begin_write()?;
-            prepared_alias = pool
-                .blob()
-                .clone_receipt_in(&mut tx, object_receipt(&src9))?;
-            let prep_key = native::stage(prepared_alias.dataset_id, prepared_alias.operation_id);
-            let mut prep_stage = native::Stage::decode(&tx.get(&prep_key)?.unwrap())?;
-            assert!(prep_stage.shared.is_some());
-            prep_stage.kind = native::StageKind::Prepared;
-            tx.put(&prep_key, &prep_stage.encode())?;
-            tx.commit()?;
-            objs.delete_object(DatasetId(9), "source", ObjectCondition::Any)?;
             objs.delete_object(ds, "source", ObjectCondition::Any)?;
-            pool.drain(Duration::from_secs(2))?;
-            let stats = collect(&pool, Options::default())?;
-            assert_eq!(
-                (stats.marked_shared_manifests, stats.pruned_shared_manifests),
-                (3, 0)
+            assert!(run_online_gc(&pool)?.ran);
+            assert!(
+                pool.raw_store()
+                    .get(&native::shared_manifest(ds, canonical))?
+                    .is_some()
             );
         }
         {
@@ -200,68 +161,32 @@ fn gc_fault_recovery_repack_and_shared_manifest_lifecycle_and_corruption_guards(
                 (read_object(&pool, &first), read_object(&pool, &second)),
                 (expected.clone(), expected.clone())
             );
-            let mut actual = Vec::new();
-            pool.blob().read_range(
-                &prepared_alias,
-                0,
-                prepared_alias.logical_bytes,
-                &mut actual,
-            )?;
-            assert_eq!(actual, expected);
-
-            let op = OperationId(canonical.0);
-            pool.raw_store().transaction(|tx| {
-                tx.delete(&native::stage(ds, op))?;
-                tx.delete(&native::retired_key(ds, op))
-            })?;
             pool.user_objects()
                 .delete_object(ds, "first", ObjectCondition::Any)?;
-            let prep_key = native::stage(prepared_alias.dataset_id, prepared_alias.operation_id);
-            pool.raw_store().transaction(|tx| {
-                let mut st = native::Stage::decode(&tx.get(&prep_key)?.unwrap())?;
-                st.kind = native::StageKind::Aborted;
-                tx.put(&prep_key, &st.encode())
-            })?;
-            pool.drain(Duration::from_secs(2))?;
-            let stats = collect(&pool, Options::default())?;
-            assert_eq!(
-                (stats.marked_shared_manifests, stats.pruned_shared_manifests),
-                (2, 1)
+            assert!(run_online_gc(&pool)?.ran);
+            assert!(
+                pool.raw_store()
+                    .get(&native::shared_manifest(ds, canonical))?
+                    .is_some()
             );
-        }
-        {
-            let pool = Pool::open(std::slice::from_ref(&image), volume::Limits::default())?;
-            assert_eq!(
-                (read_object(&pool, &second), read_object(&pool, &other)),
-                (expected.clone(), expected.clone())
-            );
+            assert_eq!(read_object(&pool, &second), expected);
             pool.user_objects()
                 .delete_object(ds, "second", ObjectCondition::Any)?;
-            let r = object_receipt(&second);
-            pool.metadata().commit_object(
-                &model::UploadRequest {
-                    dataset_id: ds,
-                    operation_id: r.operation_id,
-                    key: second.key.clone(),
-                    expected_generation: second.generation - 1,
-                },
-                r,
-                ObjectCondition::Missing,
-                &[],
-            )?;
-            pool.drain(Duration::from_secs(2))?;
-            let stats = collect(&pool, Options::default())?;
-            assert_eq!(
-                (stats.pruned_shared_manifests, stats.marked_shared_manifests),
-                (1, 1)
-            );
-            assert!(stats.pruned_manifest_blocks > 0);
+            assert!(run_online_gc(&pool)?.ran);
         }
         let pool = Pool::open(&[image], volume::Limits::default())?;
         assert!(
             pool.raw_store()
                 .get(&native::shared_manifest(ds, canonical))?
                 .is_none()
+        );
+        assert!(
+            pool.raw_store()
+                .export(Some(&native::manifest_prefix(ds, canonical)))?
+                .next_row()?
+                .is_none_or(|row| !row
+                    .key()
+                    .starts_with(&native::manifest_prefix(ds, canonical)))
         );
         assert!(matches!(
             pool.blob()
@@ -271,13 +196,7 @@ fn gc_fault_recovery_repack_and_shared_manifest_lifecycle_and_corruption_guards(
         assert_eq!(read_object(&pool, &other), expected);
     }
 
-    for corruption in [
-        "header",
-        "missing-body",
-        "dimensions",
-        "other-dataset",
-        "pending",
-    ] {
+    for corruption in ["header", "dimensions", "other-dataset", "pending"] {
         let dir = tempfile::tempdir()?;
         let image = dir.path().join("corrupt-shared.img");
         let object;
@@ -293,20 +212,12 @@ fn gc_fault_recovery_repack_and_shared_manifest_lifecycle_and_corruption_guards(
             object = clone_object(&pool, &src, "clone");
             let id = native::ManifestId(object_receipt(&src).operation_id.0);
             let header = native::shared_manifest(DatasetId(7), id);
-            let missing = pool
-                .raw_store()
-                .export(Some(&native::manifest_prefix(DatasetId(7), id)))?
-                .next_row()?
-                .unwrap()
-                .key()
-                .to_vec();
             pool.raw_store().transaction(|tx| match corruption {
                 "header" => {
                     let mut b = tx.get(&header)?.unwrap().to_vec();
                     b[0] = 2;
                     tx.put(&header, &b)
                 }
-                "missing-body" => tx.delete(&missing),
                 "dimensions" => {
                     let mut v = native::SharedManifest::decode(&tx.get(&header)?.unwrap())?;
                     v.logical += 1;
@@ -324,12 +235,8 @@ fn gc_fault_recovery_repack_and_shared_manifest_lifecycle_and_corruption_guards(
                     tx.put(&k, &v)
                 }
             })?;
-            pool.drain(Duration::from_secs(2))?;
             assert!(
-                matches!(
-                    collect(&pool, Options::default()),
-                    Err(Error::Corruption(_))
-                ),
+                matches!(run_online_gc(&pool), Err(Error::Corruption(_))),
                 "{corruption}"
             );
         }
@@ -371,7 +278,7 @@ fn indexed_sweep_rejects_malformed_reference_rows_before_publishing() -> Result<
 }
 
 #[test]
-fn shared_gc_preserves_mixed_live_segment_and_reclaims_dead_lane() -> Result<()> {
+fn online_gc_preserves_mixed_live_block_files_and_object_lanes_across_reopen() -> Result<()> {
     use crate::{
         approval::Footprint,
         block::approval as block,
@@ -409,7 +316,7 @@ fn shared_gc_preserves_mixed_live_segment_and_reclaims_dead_lane() -> Result<()>
         (inode, access)
     };
 
-    let mut bound = Pool::open_shared::<Command, 4>(&paths, None, limits.clone())?;
+    let bound = Pool::open_shared::<Command, 4>(&paths, None, limits.clone())?;
     let (pool, shared) = (&bound.pool, &bound.shared);
     let executor = &shared.executor;
     let files = pool.filesystem(dataset, false)?;
@@ -567,28 +474,8 @@ fn shared_gc_preserves_mixed_live_segment_and_reclaims_dead_lane() -> Result<()>
         .1?;
     drop((block_owner, files));
 
-    let options = Options {
-        relocate_below_percent: 100,
-        ..Options::default()
-    };
-    assert!(matches!(
-        bound.collect(options, Duration::from_secs(2)),
-        Err(Error::Conflict(_))
-    ));
     assert_eq!(bound.checkpoint(4)?.count(), 4);
-    let pending = bound.shared.executor.register(block::barrier(access))?;
-    assert!(matches!(
-        bound.collect(options, Duration::from_secs(2)),
-        Err(Error::Conflict(_))
-    ));
-    bound.shared.executor.cancel(pending)?;
-    let stats = bound.collect(options, Duration::from_secs(2))?;
-    assert_eq!(stats.reclaimed_journal_segments, 1);
-    assert!(stats.pruned_manifest_blocks > 0);
-    assert!(matches!(
-        bound.shared.executor.register(block::barrier(access)),
-        Err(Error::ResourceExhausted(_))
-    ));
+    assert!(run_online_gc(&bound.pool)?.ran);
     drop(bound);
 
     let bound = Pool::open_shared::<Command, 4>(&paths, None, limits)?;
@@ -621,9 +508,8 @@ fn shared_gc_preserves_mixed_live_segment_and_reclaims_dead_lane() -> Result<()>
 }
 
 #[test]
-fn offline_and_online_gc_protect_live_out_of_line_rows_and_reclaim_once_deleted() -> Result<()> {
-    use contracts::agent::OnlineGcRequest;
-
+fn online_gc_protects_live_out_of_line_rows_across_reopen_and_reclaims_once_deleted() -> Result<()>
+{
     let dir = tempfile::tempdir()?;
     let image = dir.path().join("extent-gc.img");
     let pool = Pool::create_image(&image, 768 << 20, volume::Limits::default())?;
@@ -649,13 +535,7 @@ fn offline_and_online_gc_protect_live_out_of_line_rows_and_reclaim_once_deleted(
         &[],
     )?;
     pool.raw_store().seal_active_data_segments()?;
-    pool.drain(Duration::from_secs(2))?;
-    assert!(
-        collect(&pool, Options::default())?
-            .physical
-            .retained_segments
-            >= 1
-    );
+    assert!(run_online_gc(&pool)?.ran);
     drop(objs);
     drop(pool);
 
@@ -706,27 +586,26 @@ fn offline_and_online_gc_protect_live_out_of_line_rows_and_reclaim_once_deleted(
         tx.delete(&keys[0])?;
         tx.delete(&keys[1])
     })?;
-    pool.drain(Duration::from_secs(2))?;
-    let final_stats = collect(&pool, Options::default())?;
-    assert!(final_stats.physical.retained_segments >= 1);
+    assert!(engine.run_once(OnlineGcRequest::default())?.ran);
+    for k in &keys[..2] {
+        assert!(pool.raw_store().get(k)?.is_none());
+    }
     Ok(())
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 struct SnapshotClassifications {
     marked_operations: u64,
     marked_shared_manifests: u64,
-    has_block_pins: bool,
-    stages: Vec<(Vec<u8>, bool, bool)>,
+    /// `(dataset, operation, live_mark, dead_committed)` per native stage row.
+    stages: Vec<(DatasetId, OperationId, bool, bool)>,
     shared_manifests: Vec<(Vec<u8>, bool)>,
-    manifest_blocks: Vec<(Vec<u8>, bool)>,
 }
 
 fn classify_snapshot(
     source: &volume::Snapshot,
-    marks: &mut impl mark::MarkRead,
+    marks: &mut mark::OnlineMarks,
     mark_stats: Stats,
-    has_block_pins: bool,
 ) -> Result<SnapshotClassifications> {
     let mut stages = Vec::new();
     let stage_prefix = native::kind_prefix(native::STAGE);
@@ -737,9 +616,11 @@ fn classify_snapshot(
         }
         let (dataset, op) = native::decode_stage(row.key())?;
         let stage = native::Stage::decode(row.value())?;
-        let live_mark = marks.get_mark(&mark::operation(dataset, op))?.is_some();
-        let dead_committed = prune::is_dead_committed_stage(source, marks, dataset, op, &stage)?;
-        stages.push((row.key().to_vec(), live_mark, dead_committed));
+        let live_mark = marks.get(&mark::operation(dataset, op))?.is_some();
+        let dead_committed = stage.kind == native::StageKind::Committed
+            && !live_mark
+            && native::retired(source, dataset, op)?.is_none();
+        stages.push((dataset, op, live_mark, dead_committed));
     }
 
     let mut shared_manifests = Vec::new();
@@ -750,35 +631,20 @@ fn classify_snapshot(
             break;
         }
         let (dataset, body) = native::decode_shared_manifest_key(row.key())?;
-        let live = prune::shared_manifest_is_live(marks, dataset, body)?;
+        let live = marks.get(&mark::manifest(dataset, body))?.is_some();
         shared_manifests.push((row.key().to_vec(), live));
-    }
-
-    let mut manifest_blocks = Vec::new();
-    let manifest_prefix = native::kind_prefix(native::MANIFEST);
-    let mut rows = source.try_clone()?.export(Some(&manifest_prefix))?;
-    while let Some(row) = rows.next_row()? {
-        if !row.key().starts_with(&manifest_prefix) {
-            break;
-        }
-        let (dataset, op, _) = native::decode_manifest_key(row.key())?;
-        let live = prune::manifest_block_is_live(source, marks, dataset, op)?;
-        manifest_blocks.push((row.key().to_vec(), live));
     }
 
     Ok(SnapshotClassifications {
         marked_operations: mark_stats.marked_operations,
         marked_shared_manifests: mark_stats.marked_shared_manifests,
-        has_block_pins,
         stages,
         shared_manifests,
-        manifest_blocks,
     })
 }
 
 #[test]
-fn offline_and_online_gc_compute_identical_live_dead_classifications_and_preserve_branch_rows()
--> Result<()> {
+fn online_gc_classifies_live_dead_stages_retires_dead_and_preserves_branch_rows() -> Result<()> {
     use crate::branch::BranchStore;
     use contracts::branch::{BranchId, BranchScope, CreateBranchReq};
 
@@ -888,71 +754,43 @@ fn offline_and_online_gc_compute_identical_live_dead_classifications_and_preserv
 
     // Online GC mark pass on active pool snapshot.
     let snap = pool.raw_store().snapshot()?;
-    let g_online = snap.generation();
-    let online_class = {
-        let survey = trace::survey_snapshot(&snap, trace::SurveyMode::FastOnline, &|| Ok(()))?;
-        let pages = mark::Marks::pages_for(survey.mark_bound(128)?)?;
+    let class = {
+        let survey = trace::survey_snapshot(&snap, &|| Ok(()))?;
+        let pages = mark::OnlineMarks::pages_for(survey.mark_bound(128)?)?;
         let mut marks = mark::OnlineMarks::create(&pool.raw_store(), pages, 4096, None)?;
         let mut stats = Stats::default();
-        let outcome = trace::live_set(
+        trace::live_set(
             &snap,
             &mut marks,
             trace::TracePolicy {
                 has_block_references: survey.block_references != 0,
-                verify_manifests: false,
                 extent_visitors: &[],
                 check: &|| Ok(()),
             },
             &mut stats,
         )?;
-        classify_snapshot(&snap, &mut marks, stats, outcome.has_block_pins)?
+        classify_snapshot(&snap, &mut marks, stats)?
     };
     drop(snap);
 
-    // Offline GC mark pass after draining the pool.
-    pool.drain(Duration::from_secs(2))?;
-    let offline_class = pool.raw_store().maintenance(|session| {
-        let _mem = session.reserve_memory(6 * 1024 * 1024)?;
-        let source = session.snapshot()?;
-        assert!(source.generation() >= g_online);
-        let survey = trace::survey_snapshot(&source, trace::SurveyMode::StrictOffline, &|| Ok(()))?;
-        let pages = mark::Marks::pages_for(survey.mark_bound(0)?)?;
-        let mut marks = mark::Marks::create(session.group(), pages, 4096)?;
-        let mut stats = Stats::default();
-        let outcome = {
-            let mut offline_marks = mark::OfflineMarks {
-                marks: &mut marks,
-                group: session.group(),
-            };
-            trace::live_set(
-                &source,
-                &mut offline_marks,
-                trace::TracePolicy {
-                    has_block_references: survey.block_references != 0,
-                    verify_manifests: true,
-                    extent_visitors: &[],
-                    check: &|| Ok(()),
-                },
-                &mut stats,
-            )?
-        };
-        let mut ro_marks = mark::ReadOnlyMarks(&marks);
-        classify_snapshot(&source, &mut ro_marks, stats, outcome.has_block_pins)
-    })?;
+    let dead: Vec<_> = class
+        .stages
+        .iter()
+        .filter(|(_, _, live, dead)| !*live && *dead)
+        .map(|(dataset, op, _, _)| (*dataset, *op))
+        .collect();
+    assert!(!dead.is_empty());
+    assert!(class.stages.iter().any(|(_, _, live, _)| *live));
+    assert!(class.shared_manifests.iter().any(|(_, live)| *live));
+    assert!(class.marked_operations > 0 && class.marked_shared_manifests > 0);
 
-    assert_eq!(offline_class, online_class);
-    assert!(
-        offline_class
-            .stages
-            .iter()
-            .any(|(_, live, dead)| !*live && *dead)
-    );
-    assert!(offline_class.stages.iter().any(|(_, live, _)| *live));
-    assert!(offline_class.shared_manifests.iter().any(|(_, live)| *live));
-
-    // Verify offline collect preserves main & branch overlay rows (regression guard for unified liveness).
-    let stats = collect(&pool, Options::default())?;
-    assert!(stats.retired_operations > 0);
+    // Online GC retires every dead committed stage and preserves main & branch overlay rows.
+    assert!(run_online_gc(&pool)?.ran);
+    let snap = pool.raw_store().snapshot()?;
+    for (dataset, op) in &dead {
+        assert!(native::retired(&snap, *dataset, *op)?.is_some());
+    }
+    drop(snap);
     drop((objs, branches, branch_view, pool));
 
     let reopened = Pool::open(&[image], volume::Limits::default())?;

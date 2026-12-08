@@ -114,7 +114,9 @@ impl Runtime {
     pub fn read_fence(&self) -> Result<()> {
         self.require_healthy()?;
         if let QuorumMode::Primary(coord) = self.quorum_mode()? {
-            let order = if self.shard_id() == 0 {
+            let dedicated_shard_quorum =
+                coord.repl_state().store().id() == self.bound.pool.store.id();
+            let order = if self.shard_id() == 0 || dedicated_shard_quorum {
                 self.last_order()
             } else {
                 coord.committed_order()

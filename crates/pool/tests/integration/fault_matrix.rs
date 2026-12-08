@@ -1,10 +1,7 @@
-use crate::support::{create_image, pattern_bytes, read_object};
+use crate::support::{create_image, pattern_bytes, read_object, run_online_gc};
 use contracts::DecisionOutbox;
 use model::{DatasetId, Error, ObjectCondition, Result};
-use pool::{
-    Pool, QuotaDecision, QuotaEnforcer, QuotaRule, QuotaScope,
-    gc::{Options as GcOptions, collect},
-};
+use pool::{Pool, QuotaDecision, QuotaEnforcer, QuotaRule, QuotaScope};
 use std::{
     collections::BTreeMap,
     io::{Cursor, ErrorKind},
@@ -119,8 +116,7 @@ fn enospc_storage_full_fails_closed_preserves_data_and_recovers_after_grow() -> 
     drop(objects);
     let extra = dir.path().join("enospc-grow.img");
     pool.raw_store().join_online_image(&extra, 256 << 20)?;
-    pool.drain(Duration::from_secs(2))?;
-    let _ = pool::gc::collect(&pool, pool::gc::Options::default())?;
+    assert!(run_online_gc(&pool)?.ran);
     let _ = pool.blob().slab().compact()?;
     drop(pool);
 
@@ -223,13 +219,14 @@ fn segment_reserve_exhaustion_fails_closed_and_recovers_after_gc_reclaim() -> Re
         live_b
     );
 
-    // Recover space by draining and running GC to reclaim the unreferenced segments.
+    // Recover space with the conservative physical sweep: the reserve was consumed by unindexed
+    // physical pages, which only `sweep_indexed` (not logical online GC) reclaims.
     drop(objects);
     pool.drain(Duration::from_secs(2))?;
-    let gc_stats = collect(&pool, GcOptions::default())?;
+    let swept = pool::gc::sweep_indexed(&pool)?;
     assert!(
-        gc_stats.physical.free_segments >= 1,
-        "GC must reclaim dead segments"
+        swept.free_segments >= 1,
+        "physical sweep must reclaim dead segments: {swept:?}"
     );
     drop(pool);
 

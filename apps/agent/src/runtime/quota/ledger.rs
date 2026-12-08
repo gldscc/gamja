@@ -1,21 +1,177 @@
 #![forbid(unsafe_code)]
-//! Lock-free per-dataset byte usage ledger and container name lookup cache.
+//! Lock-free durable per-dataset byte usage ledger and container name lookup cache.
+//!
+//! Persists per-dataset logical byte totals under `\x82ops/quota/ds_bytes/<dataset_u64_be>`
+//! through the owning shard's replicated `KvDurabilityPort` so tenant hard byte quotas survive
+//! `gamja-agent` restarts and Primary->Follower failovers, and deletes the ledger row cleanly
+//! when a dataset is retired.
 
 use super::AgentQuotaRuntime;
-use contracts::containers::{Directory, Kind as ContainerKind};
-use model::DatasetId;
-use pool::{QuotaDecision, QuotaScope};
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
+use contracts::{
+    MAX_OBJECT_BATCH,
+    containers::{Directory, Kind as ContainerKind},
+    storage::{KvBatchOp, encode_tkv1_ops},
+};
+use model::{DatasetId, binary::read_u64_be};
+use pool::{MicroStoreRouter, MicroStoreShard, QuotaDecision, QuotaScope, scan_prefix_paged};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
+/// Replicated operational KV prefix storing durable per-dataset logical byte totals:
+/// `\x82ops/quota/ds_bytes/<dataset_u64_be>` -> `<logical_bytes_u64_be>`.
+pub const QUOTA_DATASET_BYTES_PREFIX: &[u8] = b"\x82ops/quota/ds_bytes/";
+const QUOTA_DATASET_BYTES_KEY_LEN: usize = QUOTA_DATASET_BYTES_PREFIX.len() + 8;
+
+pub(crate) fn quota_dataset_bytes_key(dataset: DatasetId) -> [u8; QUOTA_DATASET_BYTES_KEY_LEN] {
+    let mut key = [0u8; QUOTA_DATASET_BYTES_KEY_LEN];
+    key[..QUOTA_DATASET_BYTES_PREFIX.len()].copy_from_slice(QUOTA_DATASET_BYTES_PREFIX);
+    key[QUOTA_DATASET_BYTES_PREFIX.len()..].copy_from_slice(&dataset.0.to_be_bytes());
+    key
+}
+
+fn decode_quota_dataset_bytes_key(key: &[u8]) -> Option<DatasetId> {
+    let tail = key.strip_prefix(QUOTA_DATASET_BYTES_PREFIX)?;
+    if tail.len() != 8 {
+        return None;
+    }
+    read_u64_be(tail).ok().map(DatasetId)
+}
+
+fn persist_dataset_bytes_on_shard(shard: &MicroStoreShard, dataset: DatasetId, bytes: u64) {
+    if shard.is_fenced() || shard.store.is_draining() || shard.runtime().is_follower() {
+        return;
+    }
+    let key = quota_dataset_bytes_key(dataset);
+    let val = bytes.to_be_bytes();
+    let durability = shard.kv_durability();
+    if durability.before_write(dataset.0).is_err() {
+        return;
+    }
+    if let Ok(encoded) = encode_tkv1_ops([KvBatchOp::Put(&key, &val)], 64) {
+        let _ = durability.commit_kv_ops(dataset.0, &encoded);
+    }
+}
+
+fn delete_dataset_bytes_on_shard(shard: &MicroStoreShard, dataset: DatasetId) {
+    if shard.is_fenced() || shard.store.is_draining() || shard.runtime().is_follower() {
+        return;
+    }
+    let key = quota_dataset_bytes_key(dataset);
+    let durability = shard.kv_durability();
+    if durability.before_write(dataset.0).is_err() {
+        return;
+    }
+    if let Ok(encoded) = encode_tkv1_ops([KvBatchOp::Delete(&key)], 48) {
+        let _ = durability.commit_kv_ops(dataset.0, &encoded);
+    }
+}
+
+fn sum_bucket_metadata_bytes(shard: &MicroStoreShard, dataset: DatasetId) -> u64 {
+    let objects = shard.user_objects();
+    let mut total = 0u64;
+    let mut after: Option<String> = None;
+    loop {
+        let Ok(page) = objects.list_objects(dataset, "", after.as_deref(), MAX_OBJECT_BATCH) else {
+            break;
+        };
+        if page.objects.is_empty() {
+            break;
+        }
+        for obj in &page.objects {
+            total = total.saturating_add(obj.size);
+        }
+        after = page.next_cursor;
+        if after.is_none() {
+            break;
+        }
+    }
+    total
+}
+
+/// Seed in-memory per-dataset logical byte totals on startup from durable `\x82ops/quota/ds_bytes/`
+/// counters across all healthy shards, falling back to metadata-only object size summation for
+/// pre-existing buckets that have not yet persisted a ledger counter.
+pub(super) fn seed_durable_dataset_bytes(
+    router: &MicroStoreRouter,
+    initial_buckets: &BTreeMap<DatasetId, String>,
+) -> BTreeMap<DatasetId, Arc<AtomicU64>> {
+    let mut seeded = BTreeMap::new();
+    for shard in router.healthy_shards() {
+        let Ok(snap) = shard.store.snapshot() else {
+            continue;
+        };
+        if !snap.may_contain_prefix(QUOTA_DATASET_BYTES_PREFIX) {
+            continue;
+        }
+        let _ = scan_prefix_paged(&snap, QUOTA_DATASET_BYTES_PREFIX).visit(|key, value| {
+            if let Some(ds) = decode_quota_dataset_bytes_key(key)
+                && value.len() == 8
+                && let Ok(bytes) = read_u64_be(value)
+            {
+                seeded.insert(ds, Arc::new(AtomicU64::new(bytes)));
+            }
+            Ok(())
+        });
+    }
+    for &dataset in initial_buckets.keys() {
+        if seeded.contains_key(&dataset) {
+            continue;
+        }
+        let Ok(shard) = router.shard_for_dataset_healthy(dataset) else {
+            continue;
+        };
+        let total = sum_bucket_metadata_bytes(&shard, dataset);
+        if total > 0 {
+            seeded.insert(dataset, Arc::new(AtomicU64::new(total)));
+            persist_dataset_bytes_on_shard(&shard, dataset, total);
+        }
+    }
+    seeded
+}
+
 impl AgentQuotaRuntime {
-    pub(super) fn tracked_dataset_bytes(&self, dataset: DatasetId) -> u64 {
+    pub fn tracked_dataset_bytes(&self, dataset: DatasetId) -> u64 {
         self.dataset_bytes
             .load()
             .get(&dataset)
             .map_or(0, |a| a.load(Ordering::Acquire))
+    }
+
+    /// Evict a retired dataset from in-memory caches and delete its durable byte counter so
+    /// zero orphaned quota keys remain in `volume::Store`.
+    pub fn evict_dataset(&self, dataset: DatasetId) {
+        {
+            let _guard = self.dataset_bytes_write.lock();
+            let current = self.dataset_bytes.load();
+            if current.contains_key(&dataset) {
+                let mut next = (**current).clone();
+                next.remove(&dataset);
+                self.dataset_bytes.store(Arc::new(next));
+            }
+        }
+        {
+            let _guard = self.cache_write.lock();
+            let buckets = self.bucket_cache.load();
+            if buckets.contains_key(&dataset) {
+                let mut next = (**buckets).clone();
+                next.remove(&dataset);
+                self.bucket_cache.store(Arc::new(next));
+            }
+            let shares = self.share_cache.load();
+            if shares.contains_key(&dataset) {
+                let mut next = (**shares).clone();
+                next.remove(&dataset);
+                self.share_cache.store(Arc::new(next));
+            }
+        }
+        if let Ok(shard) = self.router.shard_for_dataset_healthy(dataset) {
+            delete_dataset_bytes_on_shard(&shard, dataset);
+        }
     }
 
     pub(super) fn record_delta(
@@ -68,20 +224,24 @@ impl AgentQuotaRuntime {
         if delta == 0 {
             return;
         }
-        if let Some(counter) = self.dataset_bytes.load().get(&dataset) {
-            apply_signed_counter(counter, delta);
-            return;
+        let updated = if let Some(counter) = self.dataset_bytes.load().get(&dataset) {
+            apply_signed_counter(counter, delta)
+        } else {
+            let _guard = self.dataset_bytes_write.lock();
+            let current = self.dataset_bytes.load();
+            if let Some(counter) = current.get(&dataset) {
+                apply_signed_counter(counter, delta)
+            } else {
+                let mut next = (**current).clone();
+                let initial = u64::try_from(delta).unwrap_or(0);
+                next.insert(dataset, Arc::new(AtomicU64::new(initial)));
+                self.dataset_bytes.store(Arc::new(next));
+                initial
+            }
+        };
+        if let Ok(shard) = self.router.shard_for_dataset_healthy(dataset) {
+            persist_dataset_bytes_on_shard(&shard, dataset, updated);
         }
-        let _guard = self.dataset_bytes_write.lock();
-        let current = self.dataset_bytes.load();
-        if let Some(counter) = current.get(&dataset) {
-            apply_signed_counter(counter, delta);
-            return;
-        }
-        let mut next = (**current).clone();
-        let initial = u64::try_from(delta).unwrap_or(0);
-        next.insert(dataset, Arc::new(AtomicU64::new(initial)));
-        self.dataset_bytes.store(Arc::new(next));
     }
 
     pub(super) fn resolve_container_name(&self, dataset: DatasetId, is_file: bool) -> String {
@@ -152,7 +312,7 @@ pub(super) fn signed_delta(new_bytes: u64, prev_bytes: u64) -> i64 {
     }
 }
 
-fn apply_signed_counter(atom: &AtomicU64, delta: i64) {
+fn apply_signed_counter(atom: &AtomicU64, delta: i64) -> u64 {
     let mut cur = atom.load(Ordering::Acquire);
     loop {
         let next = if delta >= 0 {
@@ -161,7 +321,7 @@ fn apply_signed_counter(atom: &AtomicU64, delta: i64) {
             cur.saturating_sub(delta.unsigned_abs())
         };
         match atom.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => return,
+            Ok(_) => return next,
             Err(observed) => cur = observed,
         }
     }

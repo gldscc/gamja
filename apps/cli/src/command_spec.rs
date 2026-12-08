@@ -511,7 +511,6 @@ pub const CLI_COMMANDS: &[CliCommandSpec] = &[
             "inspect-devices",
             "inspect-stripes",
             "info",
-            "gc-offline",
             "gc-physical",
             "join-image",
             "join-device",

@@ -23,9 +23,8 @@ use contracts::{
 use model::{DatasetId, Error, ObjectCondition, Result};
 use placement::MediaClass;
 use pool::{
-    BitRotScrubber, DiskSpec, MicroStoreConfig, MicroStoreRouter, ScrubConfig,
-    branch::BranchStore,
-    gc::{OnlineGcConfig, OnlineGcEngine},
+    DiskSpec, MicroStoreConfig, MicroStoreRouter, ScrubConfig, branch::BranchStore,
+    gc::OnlineGcConfig,
 };
 use std::{
     collections::BTreeMap,
@@ -514,15 +513,15 @@ fn multidisk_batch_and_transact_write_span_shards_atomically() -> Result<()> {
 fn multidisk_block_admin_owner_and_import_route_to_non_primary_shard() -> Result<()> {
     let fx = MultiDiskFixture::open(3)?;
     let block_shard = ShardId(1);
-    let block_router = MicroStoreBlockRouter::new(
+    let block_router = Arc::new(MicroStoreBlockRouter::new(
         Arc::clone(&fx.router),
         MicroStoreBlockRouterConfig {
-            shard_id: block_shard,
             pool_id: fx.owner.raw_store().id(),
             cold: None,
             standalone_attachment_recovery: true,
         },
-    );
+    ));
+    let block_admin = block_router.stripe_admin(block_shard);
 
     let vol0 = fx.find_volume_id_for_shard(0, 0x10);
     let vol1 = fx.find_volume_id_for_shard(1, 0x20);
@@ -534,10 +533,10 @@ fn multidisk_block_admin_owner_and_import_route_to_non_primary_shard() -> Result
     };
     let cap = (SECTOR_BYTES * 8) as u64;
 
-    block_router.create(vol0, epoch, cap)?;
-    block_router.grant(vol0, epoch, att)?;
-    block_router.create(vol1, epoch, cap)?;
-    block_router.grant(vol1, epoch, att)?;
+    block_admin.create(vol0, epoch, cap)?;
+    block_admin.grant(vol0, epoch, att)?;
+    block_admin.create(vol1, epoch, cap)?;
+    block_admin.grant(vol1, epoch, att)?;
 
     let access1 = Access {
         volume: vol1,
@@ -584,9 +583,9 @@ fn multidisk_block_admin_owner_and_import_route_to_non_primary_shard() -> Result
         bytes: cap,
         attachment: att,
     };
-    let ticket = block_router.begin_import(import, false)?;
+    let ticket = block_admin.begin_import(import, false)?;
     let sector = [0x77u8; SECTOR_BYTES];
-    block_router.import_batch(
+    block_admin.import_batch(
         import,
         ticket.revision,
         1,
@@ -595,8 +594,8 @@ fn multidisk_block_admin_owner_and_import_route_to_non_primary_shard() -> Result
             data: Some(&sector),
         }],
     )?;
-    block_router.check_import(import, ticket.revision, 1)?;
-    block_router.publish_import(import, ticket.revision, 1)?;
+    block_admin.check_import(import, ticket.revision, 1)?;
+    block_admin.publish_import(import, ticket.revision, 1)?;
     assert!(pool::block::get_block_volume(&shards[2].store, Some(block_shard), vol_imp)?.is_some());
     assert!(pool::block::get_block_volume(&shards[0].store, Some(block_shard), vol_imp)?.is_none());
     Ok(())
@@ -661,23 +660,12 @@ fn multidisk_housekeeping_gc_and_scrub_run_across_all_shards() -> Result<()> {
     obj_router.put_object_bytes(ds1, "live", b"hello-shard-1", ObjectCondition::Any, b"")?;
 
     let gc_config = OnlineGcConfig::default();
-    let primary_gc = Arc::new(OnlineGcEngine::for_runtime(
-        fx.owner.runtime().clone(),
-        gc_config.clone(),
-    )?);
     let scrub_iops_limit = Arc::new(AtomicU32::new(0));
     let scrub_config = ScrubConfig {
         source: "test-agent".into(),
         ..ScrubConfig::default()
     };
-    let primary_scrubber = Arc::new(
-        BitRotScrubber::with_config(fx.owner.raw_store(), scrub_config.clone())?
-            .with_dynamic_iops_limit(Arc::clone(&scrub_iops_limit)),
-    );
     let housekeeping = NodeHousekeeping::new(NodeHousekeepingParams {
-        primary_store_id: fx.owner.raw_store().id(),
-        primary_gc,
-        primary_scrubber,
         router: Arc::clone(&fx.router),
         gc_config,
         scrub_config,
@@ -686,8 +674,11 @@ fn multidisk_housekeeping_gc_and_scrub_run_across_all_shards() -> Result<()> {
 
     let gc_report = housekeeping.run_gc_once(OnlineGcRequest::default())?;
     assert!(gc_report.ran);
-    // Primary + 2 MicroStoreShards = 3 independent GC engines executed.
-    assert_eq!(housekeeping.online_gc_snapshot().runs_total, 3);
+    // Driven strictly from MicroStoreRouter::shards() (2 independent GC engines executed, zero zombie raw_store).
+    assert_eq!(
+        housekeeping.online_gc_snapshot().runs_total,
+        fx.router.shards().len() as u64
+    );
 
     let scrub_report = housekeeping.scrub_once(None)?;
     assert_eq!(scrub_report.corruptions_detected, 0);
@@ -1139,21 +1130,12 @@ fn multidisk_autorag_and_telemetry_aggregate_across_all_shards() -> Result<()> {
     };
     assert_eq!(status.stats.indexed_objects, 1);
 
-    // AgentTelemetryEngine aggregates total/used/available disk bytes across ALL shards!
+    // AgentTelemetryEngine aggregates total/used/available disk bytes strictly across MicroStoreRouter shards!
     let mut tcfg = cfg;
     tcfg.datasets.metadata_directory = Some(fx._dir.path().join("telem"));
     std::fs::create_dir_all(tcfg.datasets.metadata_directory.as_ref().unwrap())?;
-    let telemetry =
-        AgentTelemetryEngine::open(&tcfg, fx.owner.raw_store(), Arc::clone(&fx.router))?;
+    let telemetry = AgentTelemetryEngine::open(&tcfg, Arc::clone(&fx.router))?;
     let agg = telemetry.aggregate_disk_bytes()?;
-    let primary_cap: u64 = fx
-        .owner
-        .raw_store()
-        .nonblocking_probe_stats()?
-        .devices
-        .iter()
-        .map(|d| d.capacity)
-        .sum();
     let shards_cap: u64 = fx
         .router
         .shards()
@@ -1168,8 +1150,11 @@ fn multidisk_autorag_and_telemetry_aggregate_across_all_shards() -> Result<()> {
                 .sum::<u64>()
         })
         .sum();
-    assert_eq!(agg.total_bytes, primary_cap + shards_cap);
+    assert_eq!(agg.total_bytes, shards_cap);
     assert_eq!(agg.total_bytes, agg.used_bytes + agg.available_bytes);
     assert!(telemetry.sample_once()?.flushed_1m > 0);
     Ok(())
 }
+
+#[path = "block_tests.rs"]
+mod block_tests;

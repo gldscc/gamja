@@ -131,7 +131,7 @@ impl ReplicationCluster {
     }
 
     fn run_orphan_gc_locked(&self) -> Result<OrphanGcTickReport> {
-        self.engines.runtime.require_healthy()?;
+        self.primary_lane().runtime.require_healthy()?;
         let now_ms = self.engines.clock.now_ms();
         let pending_sweep = if self.require_active_primary().is_ok() {
             Some(

@@ -1,28 +1,41 @@
 use super::{
     ActiveRoleState, ClusterControlState, ClusterMeta, ClusterOpLocks, PeerEndpoint, PeerTls,
     RepairEngines, ReplicationCluster, ReplicationEngines, ReplicationOpenParams,
-    RoleCoordinatorState,
+    RoleCoordinatorState, ShardConsensusLane,
 };
 use crate::{
     config::{EcSettings, ReplicationConfig, ReplicationRole},
     lifecycle::promote::probe_higher_peer_term,
 };
 use arc_swap::{ArcSwap, ArcSwapOption};
-use contracts::replication::{AuthorityTerm, AutoSealStats};
+use contracts::replication::{AuthorityTerm, AutoSealStats, ReplicaGroupId};
 use model::Result;
 use parking_lot::Mutex;
-use pool::MicroStoreRouter;
+use pool::{MicroStoreRouter, approval::Runtime};
 use replication::{
-    CatchupLog, Clock, OrphanShardGc, OrphanShardGcConfig, QuorumConfig, QuorumCoordinator,
-    QuorumPeer, ReplMeta, ReplState, ReplicaApplier, SelfHealer, SlabFabric, SystemClock,
+    CatchupLog, Clock, MultiShardQuorumReplica, OrphanShardGc, OrphanShardGcConfig, QuorumConfig,
+    QuorumCoordinator, QuorumPeer, ReplMeta, ReplState, ReplicaApplier, SelfHealer, SlabFabric,
+    SystemClock, derive_shard_group_id,
 };
-use std::sync::{Arc, atomic::AtomicU32};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, atomic::AtomicU32},
+};
 use zeroize::Zeroizing;
 
 struct RepairComponents {
     clock: Arc<dyn Clock>,
     healer: Arc<SelfHealer>,
     orphan_gc: Arc<OrphanShardGc>,
+}
+
+struct PreparedShardLane {
+    shard_id: u32,
+    group_id: ReplicaGroupId,
+    runtime: Arc<Runtime>,
+    state: Arc<ReplState>,
+    catchup: Arc<CatchupLog>,
+    existing_meta: Option<ReplMeta>,
 }
 
 fn connect_peers(
@@ -41,25 +54,66 @@ fn connect_peers(
     Ok(peers)
 }
 
-/// Determine live initial role safely:
-/// - Follower boots in Follower mode (rejecting direct client writes).
-/// - Primary whose durable `ReplMeta` OR live peers report a strictly higher term
-///   is fenced immediately and steps down permanently to Follower before serving.
+fn prepare_shard_lanes(
+    config: &ReplicationConfig,
+    microstore_router: &MicroStoreRouter,
+) -> Result<Vec<PreparedShardLane>> {
+    let shards = microstore_router.shards();
+    let mut prepared = Vec::with_capacity(shards.len());
+    for shard in shards.iter() {
+        let group_id = derive_shard_group_id(config.group_id, shard.shard_id);
+        let runtime = Arc::clone(shard.owner.runtime());
+        let store = Arc::clone(&shard.store);
+        let state = Arc::new(ReplState::new(Arc::clone(&store)));
+        let catchup_dir = if shard.shard_id == 0 {
+            config.catchup_directory.clone()
+        } else {
+            config
+                .catchup_directory
+                .join(format!("shard-{:03}", shard.shard_id))
+        };
+        let catchup = Arc::new(CatchupLog::open(
+            catchup_dir,
+            store,
+            config.max_catchup_bytes,
+        )?);
+        let existing_meta = state.load_meta()?;
+        prepared.push(PreparedShardLane {
+            shard_id: shard.shard_id,
+            group_id,
+            runtime,
+            state,
+            catchup,
+            existing_meta,
+        });
+    }
+    Ok(prepared)
+}
+
+/// Determine live initial role safely across ALL shard lanes `0..K-1`:
+/// - Follower boots every shard in Follower mode (rejecting direct client writes on all shards).
+/// - Primary whose durable `ReplMeta` on ANY shard OR live peers report a strictly higher term
+///   is fenced immediately and steps down permanently to Follower on all shards before serving.
 fn resolve_initial_role(
     config: &ReplicationConfig,
-    existing_meta: Option<ReplMeta>,
+    prepared: &[PreparedShardLane],
     peers: &[PeerEndpoint],
     microstore_router: &MicroStoreRouter,
-    state: &ReplState,
 ) -> Result<ReplicationRole> {
     let mut live_role = config.role;
+    let configured_term = AuthorityTerm(config.term);
+    let mut effective_term = configured_term;
+
     if live_role == ReplicationRole::Primary {
-        let configured_term = AuthorityTerm(config.term);
-        if let Some(meta) = existing_meta
-            && (meta.current_term > configured_term
-                || (meta.current_term == configured_term
-                    && meta.voted_for != Some(config.replica_id)))
-        {
+        let conflict_meta = prepared
+            .iter()
+            .filter_map(|p| p.existing_meta)
+            .find(|meta| {
+                meta.current_term > configured_term
+                    || (meta.current_term == configured_term
+                        && meta.voted_for != Some(config.replica_id))
+            });
+        if let Some(meta) = conflict_meta {
             model::log::warn(
                 "gamja-agent",
                 "durable term or vote conflicts with configured primary term; booting as Follower",
@@ -68,6 +122,7 @@ fn resolve_initial_role(
                     model::log::Field::display("configured_term", &configured_term),
                 ],
             );
+            effective_term = effective_term.max(meta.current_term);
             live_role = ReplicationRole::Follower;
         } else if let Some(higher_term) = probe_higher_peer_term(config, peers) {
             model::log::warn(
@@ -78,29 +133,26 @@ fn resolve_initial_role(
                     model::log::Field::display("configured_term", &configured_term),
                 ],
             );
-            state.ensure_meta(config.group_id, config.replica_id, higher_term)?;
+            effective_term = higher_term;
             live_role = ReplicationRole::Follower;
         }
     }
 
     if live_role == ReplicationRole::Follower {
-        state.ensure_meta(
-            config.group_id,
-            config.replica_id,
-            AuthorityTerm(config.term),
-        )?;
+        for lane in prepared {
+            lane.state
+                .ensure_meta(lane.group_id, config.replica_id, effective_term)?;
+        }
         microstore_router.set_all_follower_mode();
     }
     Ok(live_role)
 }
 
-fn init_primary_coordinator(
+fn init_primary_coordinators(
     config: &ReplicationConfig,
     peers: &[PeerEndpoint],
-    microstore_router: &MicroStoreRouter,
-    state: &Arc<ReplState>,
-    applier: &Arc<ReplicaApplier>,
-) -> Result<Arc<QuorumCoordinator>> {
+    lanes: &[ShardConsensusLane],
+) -> Result<BTreeMap<u32, Arc<QuorumCoordinator>>> {
     let quorum_peers: Vec<QuorumPeer> = peers
         .iter()
         .filter(|peer| peer.config.quorum)
@@ -111,18 +163,28 @@ fn init_primary_coordinator(
         })
         .collect();
     let term = AuthorityTerm(config.term);
-    applier.promote_to_term(term, 0)?;
-    let mut quorum_cfg = QuorumConfig::new(config.group_id, config.replica_id, term);
-    quorum_cfg.rpc_timeout = config.rpc_timeout();
-    let coord = QuorumCoordinator::new(
-        quorum_cfg,
-        quorum_peers,
-        state.clone(),
-        applier.replicated_log().clone(),
-    )?;
-    applier.attach_coordinator(&coord);
-    microstore_router.attach_quorum_all(&coord)?;
-    Ok(coord)
+    let mut coordinators: BTreeMap<u32, Arc<QuorumCoordinator>> = BTreeMap::new();
+    for lane in lanes {
+        lane.applier.promote_to_term(term, 0)?;
+        let mut quorum_cfg = QuorumConfig::new(lane.group_id, config.replica_id, term);
+        quorum_cfg.rpc_timeout = config.rpc_timeout();
+        let coord = QuorumCoordinator::new(
+            quorum_cfg,
+            quorum_peers.clone(),
+            Arc::clone(&lane.state),
+            Arc::clone(lane.applier.replicated_log()),
+        )?;
+        lane.applier.attach_coordinator(&coord);
+        if let Err(err) = lane.runtime.attach_quorum(Arc::clone(&coord)) {
+            coord.shutdown();
+            for existing in coordinators.values() {
+                existing.shutdown();
+            }
+            return Err(err);
+        }
+        coordinators.insert(lane.shard_id, coord);
+    }
+    Ok(coordinators)
 }
 
 fn build_repair_components(
@@ -157,18 +219,17 @@ fn build_repair_components(
     })
 }
 
-fn install_step_down_hook(cluster: &Arc<ReplicationCluster>) {
-    // Permanently demote to Follower whenever an incoming higher-term ReadFence or
-    // ReplicateBatch arrives from a newly promoted Primary.
-    let weak = Arc::downgrade(cluster);
-    cluster
-        .engines
-        .applier
-        .set_step_down_hook(Arc::new(move |higher| {
+fn install_step_down_hooks(cluster: &Arc<ReplicationCluster>) {
+    // Permanently demote ALL shards to Follower whenever an incoming higher-term ReadFence or
+    // ReplicateBatch arrives on ANY shard consensus lane from a newly promoted Primary.
+    for lane in &cluster.engines.lanes {
+        let weak = Arc::downgrade(cluster);
+        lane.applier.set_step_down_hook(Arc::new(move |higher| {
             if let Some(c) = weak.upgrade() {
                 c.demote_to_follower_on_higher_term(higher);
             }
         }));
+    }
 }
 
 impl ReplicationCluster {
@@ -185,46 +246,49 @@ impl ReplicationCluster {
             slab_fabric,
             local_shards,
         } = params;
-        microstore_router.project_secondary_tails()?;
-        microstore_router.install_shard_replication_router();
-        let primary_shard = microstore_router.primary_shard();
-        let runtime = primary_shard.owner.runtime().clone();
-        let store = primary_shard.store.clone();
 
-        let state = Arc::new(ReplState::new(store.clone()));
-        let catchup = Arc::new(CatchupLog::open(
-            config.catchup_directory.clone(),
-            store,
-            config.max_catchup_bytes,
-        )?);
-
-        let existing_meta = state.load_meta()?;
+        let prepared = prepare_shard_lanes(config, &microstore_router)?;
         let peers = connect_peers(config, tls, bearer)?;
-        let live_role =
-            resolve_initial_role(config, existing_meta, &peers, &microstore_router, &state)?;
+        let live_role = resolve_initial_role(config, &prepared, &peers, &microstore_router)?;
 
-        let applier = Arc::new(ReplicaApplier::new(
-            config.group_id,
-            config.replica_id,
-            runtime.clone(),
-            state.clone(),
-            catchup.clone(),
-        )?);
+        let mut lanes = Vec::with_capacity(prepared.len());
+        for lane in prepared {
+            let applier = Arc::new(ReplicaApplier::new(
+                lane.group_id,
+                config.replica_id,
+                lane.runtime.clone(),
+                lane.state.clone(),
+                lane.catchup,
+            )?);
+            lanes.push(ShardConsensusLane {
+                shard_id: lane.shard_id,
+                group_id: lane.group_id,
+                runtime: lane.runtime,
+                state: lane.state,
+                applier,
+            });
+        }
 
-        let coordinator = if live_role == ReplicationRole::Primary {
-            Some(init_primary_coordinator(
-                config,
-                &peers,
-                &microstore_router,
-                &state,
-                &applier,
-            )?)
+        let coordinators = if live_role == ReplicationRole::Primary {
+            init_primary_coordinators(config, &peers, &lanes)?
         } else {
-            None
+            BTreeMap::new()
         };
 
-        let repair =
-            build_repair_components(&slab_fabric, config, ec, &state, rebalance_throttle_mbps)?;
+        let quorum_router = Arc::new(MultiShardQuorumReplica::new(
+            config.replica_id,
+            lanes
+                .iter()
+                .map(|lane| (lane.group_id, Arc::clone(&lane.applier))),
+        )?);
+
+        let repair = build_repair_components(
+            &slab_fabric,
+            config,
+            ec,
+            &lanes[0].state,
+            rebalance_throttle_mbps,
+        )?;
         let peer_tls = tls.map(|(ca, cert, key)| PeerTls {
             ca: ca.to_vec(),
             cert: cert.to_vec(),
@@ -239,11 +303,11 @@ impl ReplicationCluster {
             },
             engines: ReplicationEngines {
                 microstore_router,
-                runtime,
+                lanes,
+                quorum_router,
                 clock: repair.clock,
                 slab_fabric,
                 local_shards,
-                applier,
             },
             repair: RepairEngines {
                 healer: repair.healer,
@@ -253,7 +317,7 @@ impl ReplicationCluster {
             role: RoleCoordinatorState {
                 role_state: ArcSwap::from_pointee(ActiveRoleState {
                     role: live_role,
-                    coordinator,
+                    coordinators,
                     peers,
                 }),
                 role_state_lock: Mutex::new(()),
@@ -273,7 +337,7 @@ impl ReplicationCluster {
             },
         });
 
-        install_step_down_hook(&cluster);
+        install_step_down_hooks(&cluster);
         Ok(cluster)
     }
 }

@@ -1,9 +1,9 @@
 //! Multi-disk node housekeeping running [`pool::gc::OnlineGcEngine`] and [`pool::BitRotScrubber`]
-//! across the primary store and every mounted [`pool::MicroStoreShard`].
+//! strictly across every mounted [`pool::MicroStoreShard`] owned by [`pool::MicroStoreRouter`].
 #![forbid(unsafe_code)]
 
 use contracts::agent::{OnlineGcReport, OnlineGcRequest};
-use model::Result;
+use model::{Error, Result};
 use parking_lot::Mutex;
 use pool::{
     BitRotScrubber, MicroStoreRouter, MicroStoreShard, ScrubConfig, ScrubReport,
@@ -17,20 +17,14 @@ use std::{
 
 /// Construction parameters for [`NodeHousekeeping`].
 pub struct NodeHousekeepingParams {
-    pub primary_store_id: [u8; 16],
-    pub primary_gc: Arc<OnlineGcEngine>,
-    pub primary_scrubber: Arc<BitRotScrubber>,
     pub router: Arc<MicroStoreRouter>,
     pub gc_config: OnlineGcConfig,
     pub scrub_config: ScrubConfig,
     pub scrub_iops_limit: Arc<AtomicU32>,
 }
 
-/// Coordinates online GC and bit-rot scrubbing across Disk 0 and every [`MicroStoreShard`].
+/// Coordinates online GC and bit-rot scrubbing strictly across [`MicroStoreRouter::shards()`].
 pub struct NodeHousekeeping {
-    primary_store_id: [u8; 16],
-    primary_gc: Arc<OnlineGcEngine>,
-    primary_scrubber: Arc<BitRotScrubber>,
     router: Arc<MicroStoreRouter>,
     gc_config: OnlineGcConfig,
     scrub_config: ScrubConfig,
@@ -42,9 +36,6 @@ pub struct NodeHousekeeping {
 impl NodeHousekeeping {
     pub fn new(params: NodeHousekeepingParams) -> Self {
         Self {
-            primary_store_id: params.primary_store_id,
-            primary_gc: params.primary_gc,
-            primary_scrubber: params.primary_scrubber,
             router: params.router,
             gc_config: params.gc_config,
             scrub_config: params.scrub_config,
@@ -52,14 +43,6 @@ impl NodeHousekeeping {
             shard_gcs: Mutex::new(HashMap::new()),
             shard_scrubbers: Mutex::new(HashMap::new()),
         }
-    }
-
-    fn extra_shards(&self) -> Vec<Arc<MicroStoreShard>> {
-        self.router
-            .healthy_shards()
-            .into_iter()
-            .filter(|s| s.store.id() != self.primary_store_id)
-            .collect()
     }
 
     fn gc_for_shard(&self, shard: &MicroStoreShard) -> Result<Arc<OnlineGcEngine>> {
@@ -81,7 +64,9 @@ impl NodeHousekeeping {
             return Ok(Arc::clone(existing));
         }
         let mut cfg = self.scrub_config.clone();
-        cfg.source = format!("{}/shard-{}", self.scrub_config.source, shard.shard_id);
+        if shard.shard_id > 0 {
+            cfg.source = format!("{}/shard-{}", self.scrub_config.source, shard.shard_id);
+        }
         let scrubber = Arc::new(
             BitRotScrubber::with_config(Arc::clone(&shard.store), cfg)?
                 .with_dynamic_iops_limit(Arc::clone(&self.scrub_iops_limit)),
@@ -90,10 +75,10 @@ impl NodeHousekeeping {
         Ok(scrubber)
     }
 
-    /// Execute one non-blocking background online GC tick across primary and all healthy shards.
+    /// Execute one non-blocking background online GC tick across all healthy shards.
     pub fn try_run_gc_once(&self, request: OnlineGcRequest) -> Result<Option<OnlineGcReport>> {
-        let mut combined = self.primary_gc.try_run_once(request)?;
-        for shard in self.extra_shards() {
+        let mut combined: Option<OnlineGcReport> = None;
+        for shard in self.router.healthy_shards() {
             let engine = self.gc_for_shard(&shard)?;
             if let Some(report) = engine.try_run_once(request)? {
                 match &mut combined {
@@ -105,30 +90,53 @@ impl NodeHousekeeping {
         Ok(combined)
     }
 
-    /// Execute an explicit operator-triggered online GC pass across primary and all healthy shards.
+    /// Execute an explicit operator-triggered online GC pass across all healthy shards.
     pub fn run_gc_once(&self, request: OnlineGcRequest) -> Result<OnlineGcReport> {
-        let mut report = self.primary_gc.run_once(request)?;
-        for shard in self.extra_shards() {
+        let mut iter = self.router.healthy_shards().into_iter();
+        let Some(first) = iter.next() else {
+            return Err(Error::Conflict(
+                "all local micro-store shards are fenced".into(),
+            ));
+        };
+        let mut report = self.gc_for_shard(&first)?.run_once(request)?;
+        for shard in iter {
             let engine = self.gc_for_shard(&shard)?;
             merge_gc_report(&mut report, engine.run_once(request)?);
         }
         Ok(report)
     }
 
-    /// Signal all online GC engines (primary + every shard) to stop promptly on drain.
+    /// Signal all online GC engines across mounted shards to stop promptly on drain.
     pub fn request_gc_stop(&self) {
-        self.primary_gc.request_stop();
         let guard = self.shard_gcs.lock();
         for engine in guard.values() {
             engine.request_stop();
         }
     }
 
-    /// Aggregate online GC snapshot telemetry across primary and every active shard engine.
+    /// Aggregate online GC snapshot telemetry across all active shard engines.
     pub fn online_gc_snapshot(&self) -> OnlineGcSnapshot {
-        let mut snap = self.primary_gc.snapshot();
-        let guard = self.shard_gcs.lock();
-        for engine in guard.values() {
+        let engines: Vec<Arc<OnlineGcEngine>> = self.shard_gcs.lock().values().cloned().collect();
+        let mut iter = engines.into_iter();
+        let Some(first) = iter.next() else {
+            return self
+                .gc_for_shard(&self.router.primary_shard())
+                .map(|e| e.snapshot())
+                .unwrap_or_else(|_| OnlineGcSnapshot {
+                    disk_usage_pct: 0,
+                    adaptive_threshold_tier: pool::gc::AdaptiveThresholdTier::Normal,
+                    runs_total: 0,
+                    reclaimed_bytes_total: 0,
+                    compacted_bytes_total: 0,
+                    compacted_chunks_total: 0,
+                    pending_free_segments: 0,
+                    oldest_pinned_snapshot_age_secs: 0,
+                    expired_pins_total: 0,
+                    last_report: None,
+                });
+        };
+        let mut snap = first.snapshot();
+        for engine in iter {
             let s = engine.snapshot();
             snap.disk_usage_pct = snap.disk_usage_pct.max(s.disk_usage_pct);
             snap.runs_total = snap.runs_total.saturating_add(s.runs_total);
@@ -152,11 +160,17 @@ impl NodeHousekeeping {
         snap
     }
 
-    /// Execute one bounded bit-rot scrub tick across primary local extents, node-wide Tier 2
-    /// `SlabFabric` stripes, and local extents of every healthy [`MicroStoreShard`].
+    /// Execute one bounded bit-rot scrub tick across node-wide Tier 2 `SlabFabric` stripes
+    /// (once on the first healthy shard) and local extents of every healthy [`MicroStoreShard`].
     pub fn scrub_once(&self, fabric: Option<&SlabFabric>) -> Result<ScrubReport> {
-        let mut report = self.primary_scrubber.scrub_once(fabric)?;
-        for shard in self.extra_shards() {
+        let mut iter = self.router.healthy_shards().into_iter();
+        let Some(first) = iter.next() else {
+            return Err(Error::Conflict(
+                "all local micro-store shards are fenced".into(),
+            ));
+        };
+        let mut report = self.scrubber_for_shard(&first)?.scrub_once(fabric)?;
+        for shard in iter {
             let scrubber = self.scrubber_for_shard(&shard)?;
             merge_scrub_report(&mut report, scrubber.scrub_extents()?);
         }

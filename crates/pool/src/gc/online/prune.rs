@@ -3,9 +3,8 @@
 use super::{MAX_CHECKPOINT_SETTLE_ROUNDS, MAX_PRUNE_CAS_RETRIES, engine::OnlineGcEngine};
 use crate::gc::{
     Stats,
-    mark::OnlineMarks,
+    mark::{self, OnlineMarks},
     native,
-    prune::{is_dead_committed_stage, retired_record, shared_manifest_is_live},
 };
 use model::{DatasetId, Error, OperationId, Result};
 use std::collections::BTreeSet;
@@ -28,6 +27,41 @@ impl DeleteTarget {
             Self::SharedManifest(key) | Self::ManifestBlock(key) => key,
         }
     }
+}
+
+/// Return `true` when `stage` is a dead committed operation that has not yet been retired.
+fn is_dead_committed_stage(
+    source: &Snapshot,
+    marks: &mut OnlineMarks,
+    dataset: DatasetId,
+    operation: OperationId,
+    stage: &native::Stage,
+) -> Result<bool> {
+    Ok(stage.kind == native::StageKind::Committed
+        && marks.get(&mark::operation(dataset, operation))?.is_none()
+        && native::retired(source, dataset, operation)?.is_none())
+}
+
+/// Construct the canonical retired-operation KV record `(key, value)` for a dead committed stage.
+fn retired_record(
+    dataset: DatasetId,
+    operation: OperationId,
+    stage: &native::Stage,
+) -> Result<([u8; native::RETIRED.len() + 24], [u8; 41])> {
+    let receipt = stage.receipt(dataset, operation)?;
+    Ok((
+        native::retired_key(dataset, operation),
+        native::encode_retired(&receipt),
+    ))
+}
+
+/// Return `true` when the independent `SHARED_MANIFEST` header for `body` is marked live.
+fn shared_manifest_is_live(
+    marks: &mut OnlineMarks,
+    dataset: DatasetId,
+    body: native::ManifestId,
+) -> Result<bool> {
+    Ok(marks.get(&mark::manifest(dataset, body))?.is_some())
 }
 
 /// Retire dead stages & prune their manifest blocks safely under concurrent writers using
@@ -120,12 +154,16 @@ fn retire_dead_stage_batch(
                     break;
                 }
                 let body = stage.manifest_id(*op);
-                let body_still_live = if stage.shared.is_some() {
-                    shared_manifest_is_live(marks, *dataset, body)?
-                        || resurrected_ops.contains(&(*dataset, OperationId(body.0)))
-                } else {
-                    false
-                };
+                // A canonical source body gains an independent `SharedManifest` header when it is
+                // first cloned while its own stage keeps `shared = None`: the header (not the
+                // operation mark) owns the blocks, exactly like every aliasing stage.
+                let has_header = stage.shared.is_some()
+                    || snap_check
+                        .get(&native::shared_manifest(*dataset, body))?
+                        .is_some();
+                let body_still_live = has_header
+                    && (shared_manifest_is_live(marks, *dataset, body)?
+                        || resurrected_ops.contains(&(*dataset, OperationId(body.0))));
                 if body_still_live {
                     let (ret_key, ret_val) = retired_record(*dataset, *op, stage)?;
                     ops_to_retire.push((*dataset, *op, ret_key, ret_val));
@@ -136,7 +174,7 @@ fn retire_dead_stage_batch(
                 let prefix = native::manifest_prefix(*dataset, body);
                 let mut export = snap_check.try_clone()?.export(Some(&prefix))?;
                 let mut body_complete = true;
-                let reserve_for_final = 1 + usize::from(stage.shared.is_some());
+                let reserve_for_final = 1 + usize::from(has_header);
                 while let Some(row) = export.next_row()? {
                     if !row.key().starts_with(&prefix) {
                         break;
@@ -154,7 +192,7 @@ fn retire_dead_stage_batch(
                 drop(export);
 
                 if body_complete {
-                    if stage.shared.is_some() {
+                    if has_header {
                         keys_to_delete.push(DeleteTarget::SharedManifest(
                             native::shared_manifest(*dataset, body).to_vec(),
                         ));

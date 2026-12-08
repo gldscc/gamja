@@ -38,7 +38,7 @@ impl AgentNode {
                 microstore: storage.microstore_router,
                 catalog: Some(data.catalog),
                 root_files: storage.root_files,
-                block_handle: data.block_handle,
+                block_admin: data.block_admin,
                 block_router: data.block_router,
                 table_router: Some(data.table_router),
                 quota: data.quota,

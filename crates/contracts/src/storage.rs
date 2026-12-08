@@ -35,8 +35,13 @@ pub const PROJ_INODE_KEY_PREFIX: &[u8] = b"\x82proj_inode/";
 /// Reserved `volume::Store` keyspace prefixes for container catalog KV records.
 pub const CAT_KEY_PREFIX: &[u8] = b"\x82cat/";
 pub const CATALOG_PROTOCOL_KV_PREFIX: &[u8] = b"\x81pool/protocol/v1/\x0acontainers\0";
+/// Reserved `volume::Store` keyspace prefix for replicated operational state
+/// (snapshot schedules, ILM cold markers, durable quota byte ledger).
+pub const OPS_KEY_PREFIX: &[u8] = b"\x82ops/";
+/// Reserved `volume::Store` keyspace prefix for replicated immutable WORM lock metadata.
+pub const WORM_KEY_PREFIX: &[u8] = b"\x82worm_";
 
-/// Returns `true` when `key` belongs to one of the 7 authoritative pure-KV engine namespaces
+/// Returns `true` when `key` belongs to one of the authoritative pure-KV engine namespaces
 /// replicated through `TKV1` Tier-1 `ApprovalJournal` batches.
 pub fn is_authoritative_kv_key(key: &[u8]) -> bool {
     key.starts_with(TABLE_KEY_PREFIX)
@@ -52,6 +57,8 @@ pub fn is_authoritative_kv_key(key: &[u8]) -> bool {
         || key.starts_with(PROJ_INODE_KEY_PREFIX)
         || key.starts_with(CAT_KEY_PREFIX)
         || key.starts_with(CATALOG_PROTOCOL_KV_PREFIX)
+        || key.starts_with(OPS_KEY_PREFIX)
+        || key.starts_with(WORM_KEY_PREFIX)
 }
 
 /// Canonical pure-KV durability, fencing, and Tier-1 quorum replication port across
@@ -293,6 +300,10 @@ mod tests {
             OwnedKvBatchOp::Put(b"\x82proj_inode/p1\0i1".to_vec(), b"inode".to_vec()),
             OwnedKvBatchOp::Put(b"\x82cat/c1".to_vec(), b"cat-val".to_vec()),
             OwnedKvBatchOp::Delete(b"\x81pool/protocol/v1/\x0acontainers\0old".to_vec()),
+            OwnedKvBatchOp::Put(b"\x82ops/snap_sched/s1".to_vec(), b"sched".to_vec()),
+            OwnedKvBatchOp::Put(b"\x82ops/ilm/cold/1/k".to_vec(), b"cold".to_vec()),
+            OwnedKvBatchOp::Put(b"\x82ops/quota/ds_bytes/1".to_vec(), b"1024".to_vec()),
+            OwnedKvBatchOp::Put(b"\x82worm_lock/w1".to_vec(), b"worm".to_vec()),
         ];
 
         assert_unchecksummed_codec_contract(

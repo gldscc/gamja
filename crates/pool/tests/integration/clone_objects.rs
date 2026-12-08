@@ -223,8 +223,7 @@ fn clone_and_shared_manifest_publish_one_root_check_guards_and_survive_gc_aborts
             .unwrap();
 
         drop((other, service, blob, store));
-        pool.drain(std::time::Duration::from_secs(1)).unwrap();
-        pool::gc::collect(&pool, pool::gc::Options::default()).unwrap();
+        assert!(crate::support::run_online_gc(&pool).unwrap().ran);
     }
     let reopened = Pool::open(&[image], volume::Limits::default()).unwrap();
     let service = reopened.tenant_protocol_objects("clone-role").unwrap();

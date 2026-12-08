@@ -22,27 +22,22 @@ pub struct AggregatedDiskBytes {
 }
 
 /// Non-blocking P2 telemetry engine wrapping `TelemetryRingBuffer` + `TelemetryRollupStore`,
-/// aggregating IO, memory, transaction, and disk capacity metrics across ALL `MicroStoreRouter` shards.
+/// aggregating IO, memory, transaction, and disk capacity metrics strictly across `MicroStoreRouter` shards.
 pub struct AgentTelemetryEngine {
     state_dir: PathBuf,
-    store: Arc<Store>,
     router: Arc<MicroStoreRouter>,
     ring: Arc<TelemetryRingBuffer>,
     rollups: Arc<TelemetryRollupStore>,
 }
 
 impl AgentTelemetryEngine {
-    pub fn open(
-        config: &AgentConfig,
-        store: Arc<Store>,
-        router: Arc<MicroStoreRouter>,
-    ) -> Result<Self> {
+    pub fn open(config: &AgentConfig, router: Arc<MicroStoreRouter>) -> Result<Self> {
         let state_dir = resolve_telemetry_state_dir(config);
         let ring = Arc::new(TelemetryRingBuffer::open(&state_dir)?);
-        let rollups = Arc::new(TelemetryRollupStore::new(store.clone(), ring.clone()));
+        let primary_store = Arc::clone(&router.primary_shard().store);
+        let rollups = Arc::new(TelemetryRollupStore::new(primary_store, ring.clone()));
         Ok(Self {
             state_dir,
-            store,
             router,
             ring,
             rollups,
@@ -64,9 +59,6 @@ impl AgentTelemetryEngine {
     fn unique_stores(&self) -> Vec<Arc<Store>> {
         let mut seen = BTreeSet::new();
         let mut stores = Vec::new();
-        if seen.insert(self.store.id()) {
-            stores.push(Arc::clone(&self.store));
-        }
         for shard in self.router.shards().iter() {
             if seen.insert(shard.store.id()) {
                 stores.push(Arc::clone(&shard.store));
@@ -106,7 +98,7 @@ impl AgentTelemetryEngine {
         let mut read_bytes = 0u64;
         let mut write_bytes = 0u64;
         let mut errors = 0u64;
-        let mut mem_used_bytes = 0u64;
+        let mem_used_bytes = self.router.memory_budget().telemetry().used_bytes;
         let mut cache_hits = 0u64;
         let mut transactions = 0u64;
         let mut disk_total_bytes = 0u64;
@@ -121,7 +113,6 @@ impl AgentTelemetryEngine {
             read_bytes = read_bytes.saturating_add(io.read_bytes);
             write_bytes = write_bytes.saturating_add(io.write_bytes);
             errors = errors.saturating_add(io.errors);
-            mem_used_bytes = mem_used_bytes.saturating_add(mem.budget.used_bytes);
             cache_hits = cache_hits.saturating_add(mem.cache.hits_total);
             transactions = transactions.saturating_add(activity.transactions as u64);
             if let Ok(stats) = store.nonblocking_probe_stats() {
