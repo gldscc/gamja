@@ -96,6 +96,7 @@ pub(crate) struct State {
     closing: AtomicBool,
     upload_locks: Vec<Arc<Mutex<CachePadded<()>>>>,
     pub(crate) create_combiner: crate::multipart::MultipartCreateCombiner,
+    cleanup_lock: parking_lot::Mutex<()>,
     cleanup_cursors: parking_lot::Mutex<CleanupCursors>,
     instance_id: String,
     active_charge_reservations: parking_lot::Mutex<HashSet<String>>,
@@ -130,6 +131,10 @@ impl State {
         self.upload_locks[Self::upload_stripe(upload_id)]
             .try_lock()
             .ok()
+    }
+
+    pub(crate) fn lock_cleanup(&self) -> parking_lot::MutexGuard<'_, ()> {
+        self.cleanup_lock.lock()
     }
 
     pub(crate) fn cleanup_cursors(&self) -> CleanupCursors {
@@ -222,6 +227,7 @@ impl Gateway {
                     .map(|_| Arc::new(Mutex::new(CachePadded::new(()))))
                     .collect(),
                 create_combiner: crate::multipart::MultipartCreateCombiner::new(),
+                cleanup_lock: parking_lot::Mutex::new(()),
                 cleanup_cursors: parking_lot::Mutex::new(CleanupCursors::default()),
                 instance_id,
                 active_charge_reservations: parking_lot::Mutex::new(HashSet::new()),

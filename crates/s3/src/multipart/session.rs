@@ -100,6 +100,7 @@ pub(super) fn reconcile_durable_quota(state: &crate::server::State) -> bool {
 }
 
 fn cleanup_at(state: &crate::server::State, limit: usize, now_ms: u64) -> S3Result<usize> {
+    let _cleanup_guard = state.lock_cleanup();
     let mut remaining = limit.clamp(1, 128);
     let mut removed = 0;
     let cursors = state.cleanup_cursors();
