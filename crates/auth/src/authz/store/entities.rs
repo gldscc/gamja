@@ -1,14 +1,14 @@
 //! Policy, Role, Bucket Resource Policy CRUD, bundle resolution, and cursor-paginated listing.
 
 use super::{
-    AuthzStore, condition_for, decode_json, encode_json, ns_counts_key, policy_key,
-    resource_s3_key, role_key,
+    AuthzStore, bucket_owner_s3_key, condition_for, decode_json, encode_json, ns_counts_key,
+    policy_key, resource_s3_key, role_key,
 };
 use crate::authz::types::{
-    ActorAuthority, MAX_ATTACHED_POLICIES, MAX_SESSION_SECS, MIN_SESSION_SECS, ManagedPolicyRecord,
-    NamespaceCounts, NamespaceRecord, PolicyRef, ResolvedRoleBundle, ResourcePolicyRecord,
-    RoleRecord, UpsertPolicyInput, UpsertResourcePolicyInput, UpsertRoleInput,
-    validate_optional_text,
+    ActorAuthority, BucketOwnerRecord, MAX_ATTACHED_POLICIES, MAX_SESSION_SECS, MIN_SESSION_SECS,
+    ManagedPolicyRecord, NamespaceCounts, NamespaceRecord, PolicyRef, ResolvedRoleBundle,
+    ResourcePolicyRecord, RoleRecord, UpsertPolicyInput, UpsertResourcePolicyInput,
+    UpsertRoleInput, validate_optional_text,
 };
 use crate::cas::{CasStep, DEFAULT_CAS_RETRIES, cas_mutate};
 use crate::table_store::{AuthRecordMutation, RecordCondition};
@@ -470,6 +470,84 @@ impl AuthzStore {
                         epoch_mut,
                     ],
                     output: next_epoch,
+                })
+            },
+        )
+    }
+
+    /// Persist immutable S3 bucket ownership (`authz-bucket-owner/v1/s3/<bucket>`) on bucket
+    /// creation. Fails with `Error::Conflict` if an ownership record already exists for a
+    /// different namespace.
+    pub fn record_bucket_owner(
+        &self,
+        bucket: &str,
+        owner_namespace: &str,
+    ) -> Result<BucketOwnerRecord> {
+        validate_bucket_name(bucket)?;
+        validate_namespace(owner_namespace)?;
+        let key = bucket_owner_s3_key(bucket);
+        let record = BucketOwnerRecord {
+            bucket: bucket.to_owned(),
+            owner_namespace: owner_namespace.to_owned(),
+            created_at: now_secs(),
+        };
+        let encoded = encode_json(&record)?;
+        cas_mutate(
+            &self.resources,
+            DEFAULT_CAS_RETRIES,
+            "authz bucket owner CAS contention",
+            || {
+                if let Some((existing, _)) =
+                    self.load_json_with_raw::<BucketOwnerRecord>(&self.resources, &key)?
+                {
+                    if existing.owner_namespace == owner_namespace {
+                        return Ok(CasStep::Done(existing));
+                    }
+                    return Err(Error::Conflict(
+                        "bucket ownership is already bound to another namespace".into(),
+                    ));
+                }
+                Ok(CasStep::Apply {
+                    changes: vec![AuthRecordMutation::put(
+                        key.clone(),
+                        RecordCondition::Missing,
+                        encoded.clone(),
+                    )],
+                    output: record.clone(),
+                })
+            },
+        )
+    }
+
+    /// Load persistent S3 bucket ownership (`None` when ownership has not been recorded).
+    pub fn get_bucket_owner(&self, bucket: &str) -> Result<Option<BucketOwnerRecord>> {
+        validate_bucket_name(bucket)?;
+        self.resources
+            .load(&bucket_owner_s3_key(bucket))?
+            .map(|raw| decode_json(&raw))
+            .transpose()
+    }
+
+    /// Remove persistent S3 bucket ownership when the bucket itself is deleted (idempotent).
+    pub fn delete_bucket_owner(&self, bucket: &str) -> Result<()> {
+        validate_bucket_name(bucket)?;
+        let key = bucket_owner_s3_key(bucket);
+        cas_mutate(
+            &self.resources,
+            DEFAULT_CAS_RETRIES,
+            "authz bucket owner delete contention",
+            || {
+                let Some((_, raw)) =
+                    self.load_json_with_raw::<BucketOwnerRecord>(&self.resources, &key)?
+                else {
+                    return Ok(CasStep::Done(()));
+                };
+                Ok(CasStep::Apply {
+                    changes: vec![AuthRecordMutation::delete(
+                        key.clone(),
+                        RecordCondition::Revision(ChunkId::from_bytes(&raw)),
+                    )],
+                    output: (),
                 })
             },
         )

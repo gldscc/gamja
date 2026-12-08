@@ -252,9 +252,8 @@ impl Fixture {
         self.workers.take()
     }
 
-    /// Register a bucket's authoritative owning namespace in `AuthzStore` with an open
-    /// `s3:GetObject` resource policy so tests can verify namespace enforcement independently
-    /// of IAM policy allowances.
+    /// Record a bucket's persistent owning namespace in `AuthzStore` (independent of any bucket
+    /// resource policy).
     pub fn register_bucket_owner(&self, bucket: &str, owner_namespace: &str) {
         let root = ActorAuthority::root();
         let store = self.authority.authz_store();
@@ -269,12 +268,20 @@ impl Fixture {
                 },
             )
             .unwrap();
-        store
+        store.record_bucket_owner(bucket, owner_namespace).unwrap();
+    }
+
+    /// Attach a mutable wildcard `s3:GetObject` bucket resource policy authored by
+    /// `authoring_namespace`.
+    pub fn put_bucket_policy(&self, bucket: &str, authoring_namespace: &str) {
+        let root = ActorAuthority::root();
+        self.authority
+            .authz_store()
             .put_resource_policy(
                 &root,
                 UpsertResourcePolicyInput {
                     bucket: bucket.into(),
-                    authoring_namespace: owner_namespace.into(),
+                    authoring_namespace: authoring_namespace.into(),
                     policy_json: json!({
                         "Version": "2012-10-17",
                         "Statement": [{
@@ -287,6 +294,16 @@ impl Fixture {
                     .to_string(),
                 },
             )
+            .unwrap();
+        self.authority.authorizer().invalidate_cache();
+    }
+
+    /// Delete the mutable bucket resource policy for `bucket` without changing bucket ownership.
+    pub fn delete_bucket_policy(&self, bucket: &str) {
+        let root = ActorAuthority::root();
+        self.authority
+            .authz_store()
+            .delete_resource_policy(&root, bucket)
             .unwrap();
         self.authority.authorizer().invalidate_cache();
     }

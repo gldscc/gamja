@@ -37,6 +37,7 @@ pub const AUTHZ_RESOURCE_EPOCH_KEY: &str = "authz-resource/v1/epoch";
 pub const AUTHZ_NS_COUNT_KEY: &str = "authz/v1/meta/ns_count";
 pub(super) const NS_PREFIX: &str = "authz/v1/ns/";
 pub(super) const RESOURCE_S3_PREFIX: &str = "authz-resource/v1/s3/";
+pub(super) const BUCKET_OWNER_S3_PREFIX: &str = "authz-bucket-owner/v1/s3/";
 const LEGACY_RBAC_POLICY_KEY: &str = "auth/v1/rbac/policy";
 const LEGACY_MAPPING_PREFIX: &str = "auth/v1/mapping/";
 
@@ -66,6 +67,10 @@ pub(super) fn role_key(ns: &str, name: &str) -> String {
 
 pub(super) fn resource_s3_key(bucket: &str) -> String {
     format!("{RESOURCE_S3_PREFIX}{bucket}")
+}
+
+pub(super) fn bucket_owner_s3_key(bucket: &str) -> String {
+    format!("{BUCKET_OWNER_S3_PREFIX}{bucket}")
 }
 
 pub(super) fn encode_json<T: Serialize>(value: &T) -> Result<Vec<u8>> {

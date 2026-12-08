@@ -231,6 +231,18 @@ pub struct ResourcePolicyRecord {
     pub updated_at: u64,
 }
 
+/// Persistent S3 bucket ownership metadata (`authz-bucket-owner/v1/s3/<bucket>`).
+///
+/// Bound at bucket creation and removed only when the bucket is deleted; independent of optional,
+/// mutable bucket resource policies.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BucketOwnerRecord {
+    pub bucket: String,
+    pub owner_namespace: String,
+    pub created_at: u64,
+}
+
 /// Cursor-paginated list result returned by `AuthzStore` and `/auth/v1/authz/*` list endpoints.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PageResult<T> {

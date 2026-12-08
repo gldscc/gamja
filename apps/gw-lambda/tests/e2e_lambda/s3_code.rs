@@ -11,6 +11,7 @@ use std::sync::atomic::Ordering;
 async fn s3_code_requires_caller_get_object_permission_before_any_bundle_write() {
     // Execution role HAS s3:GetObject on allowed-bucket/*, but the caller does NOT.
     let fixture = Fixture::start(PassRole::Lambda).await;
+    fixture.register_bucket_owner("allowed-bucket", "root");
     fixture
         .put_s3_plaintext(
             "allowed-bucket",
@@ -48,8 +49,10 @@ async fn s3_code_rejects_cross_namespace_bucket_access_even_with_wildcard_caller
     // Caller is in namespace `team-a` with wildcard `s3:GetObject` on `*/*` and NO restrictive
     // namespace boundary, so policy evaluation alone would allow reading any bucket.
     let fixture = Fixture::start_in_namespace("team-a", None, &["arn:aws:s3:::*/*"]).await;
+    // Persistent bucket ownership with NO resource policies attached.
     fixture.register_bucket_owner("team-a-bucket", "team-a");
     fixture.register_bucket_owner("team-b-bucket", "team-b");
+    fixture.register_bucket_owner("root-bucket", "root");
 
     let bundle = zip_bytes(&[("index.js", "exports.handler = () => 'ok';")]);
     fixture
@@ -58,14 +61,18 @@ async fn s3_code_rejects_cross_namespace_bucket_access_even_with_wildcard_caller
     fixture
         .put_s3_plaintext("team-b-bucket", "fn.zip", bundle.clone())
         .await;
-    // Unregistered bucket defaults to `root` namespace ownership.
     fixture
         .put_s3_plaintext("root-bucket", "fn.zip", bundle.clone())
+        .await;
+    // Bucket with no persistent ownership record must fail closed.
+    fixture
+        .put_s3_plaintext("unowned-bucket", "fn.zip", bundle.clone())
         .await;
 
     for (name, bucket) in [
         ("cross-ns-team-b", "team-b-bucket"),
         ("cross-ns-root", "root-bucket"),
+        ("unowned-fail-closed", "unowned-bucket"),
     ] {
         let response = fixture
             .request(
@@ -87,13 +94,13 @@ async fn s3_code_rejects_cross_namespace_bucket_access_even_with_wildcard_caller
     assert_eq!(fixture.s3_get_count(), 0);
     fixture.assert_no_lambda_rows_or_blobs();
 
-    // Same-namespace bucket succeeds for the same caller.
+    // Non-root bucket with NO resource policy succeeds for its owning namespace (`team-a`).
     let response = fixture
         .request(
             Method::POST,
             FUNCTIONS,
             Some(json!({
-                "FunctionName": "same-ns-ok",
+                "FunctionName": "same-ns-no-policy",
                 "Runtime": "nodejs22.x",
                 "Handler": "index.handler",
                 "Role": "arn:gamja:iam::team-a:role/lambda-exec",
@@ -105,28 +112,72 @@ async fn s3_code_rejects_cross_namespace_bucket_access_even_with_wildcard_caller
     assert_status(&response, StatusCode::CREATED);
     assert_eq!(fixture.s3_get_count(), 1);
 
-    // Root caller with wildcard policy is also rejected when accessing a `team-b` bucket.
-    let root_fixture = Fixture::start_with_s3_access(PassRole::Lambda, &["arn:aws:s3:::*/*"]).await;
-    root_fixture.register_bucket_owner("team-b-bucket", "team-b");
-    root_fixture
-        .put_s3_plaintext("team-b-bucket", "fn.zip", bundle)
-        .await;
-    let response = root_fixture
+    // Mutating and then deleting a bucket resource policy (even authored by `root`) must NOT
+    // alter persistent bucket ownership.
+    fixture.put_bucket_policy("team-a-bucket", "root");
+    let response = fixture
         .request(
-            Method::POST,
-            FUNCTIONS,
-            Some(json!({
-                "FunctionName": "root-to-team-b",
-                "Runtime": "nodejs22.x",
-                "Handler": "index.handler",
-                "Role": ROLE,
-                "Code": { "S3Bucket": "team-b-bucket", "S3Key": "fn.zip" },
-            })),
+            Method::PUT,
+            &format!("{FUNCTIONS}/same-ns-no-policy/code"),
+            Some(json!({ "S3Bucket": "team-a-bucket", "S3Key": "fn.zip" })),
             &[],
         )
         .await;
-    assert_status(&response, StatusCode::FORBIDDEN);
-    assert_eq!(response.headers[X_AMZN_ERROR_TYPE], "AccessDeniedException");
+    assert_status(&response, StatusCode::OK);
+    fixture.delete_bucket_policy("team-a-bucket");
+    let response = fixture
+        .request(
+            Method::PUT,
+            &format!("{FUNCTIONS}/same-ns-no-policy/code"),
+            Some(json!({ "S3Bucket": "team-a-bucket", "S3Key": "fn.zip" })),
+            &[],
+        )
+        .await;
+    assert_status(&response, StatusCode::OK);
+
+    // Root caller with wildcard policy is rejected for a `team-b` bucket (with no policy, with a
+    // root-authored wildcard policy, and after deleting that policy) AND for an unowned bucket.
+    let root_fixture = Fixture::start_with_s3_access(PassRole::Lambda, &["arn:aws:s3:::*/*"]).await;
+    root_fixture.register_bucket_owner("team-b-bucket", "team-b");
+    root_fixture
+        .put_s3_plaintext("team-b-bucket", "fn.zip", bundle.clone())
+        .await;
+    root_fixture
+        .put_s3_plaintext("unowned-bucket", "fn.zip", bundle)
+        .await;
+
+    for (name, bucket, mutate_policy) in [
+        ("root-to-team-b-no-policy", "team-b-bucket", None),
+        ("root-to-team-b-root-policy", "team-b-bucket", Some(true)),
+        (
+            "root-to-team-b-deleted-policy",
+            "team-b-bucket",
+            Some(false),
+        ),
+        ("root-to-unowned", "unowned-bucket", None),
+    ] {
+        match mutate_policy {
+            Some(true) => root_fixture.put_bucket_policy(bucket, "root"),
+            Some(false) => root_fixture.delete_bucket_policy(bucket),
+            None => {}
+        }
+        let response = root_fixture
+            .request(
+                Method::POST,
+                FUNCTIONS,
+                Some(json!({
+                    "FunctionName": name,
+                    "Runtime": "nodejs22.x",
+                    "Handler": "index.handler",
+                    "Role": ROLE,
+                    "Code": { "S3Bucket": bucket, "S3Key": "fn.zip" },
+                })),
+                &[],
+            )
+            .await;
+        assert_status(&response, StatusCode::FORBIDDEN);
+        assert_eq!(response.headers[X_AMZN_ERROR_TYPE], "AccessDeniedException");
+    }
     assert_eq!(root_fixture.s3_get_count(), 0);
     root_fixture.assert_no_lambda_rows_or_blobs();
 }
@@ -135,6 +186,7 @@ async fn s3_code_rejects_cross_namespace_bucket_access_even_with_wildcard_caller
 async fn s3_code_plaintext_and_sse_kms_create_update_invoke_and_snapshot_isolation() {
     let fixture =
         Fixture::start_with_s3_access(PassRole::Lambda, &["arn:aws:s3:::deploy-bucket/*"]).await;
+    fixture.register_bucket_owner("deploy-bucket", "root");
 
     let v1_zip = zip_bytes(&[(
         "index.js",
@@ -285,6 +337,7 @@ async fn s3_code_plaintext_and_sse_kms_create_update_invoke_and_snapshot_isolati
 async fn s3_code_aborts_oversized_objects_with_413_and_maps_missing_to_400() {
     let fixture =
         Fixture::start_with_s3_access(PassRole::Lambda, &["arn:aws:s3:::deploy-bucket/*"]).await;
+    fixture.register_bucket_owner("deploy-bucket", "root");
 
     // Missing S3 object maps to 400 InvalidParameterValueException.
     let resp = fixture
@@ -311,6 +364,7 @@ async fn s3_code_aborts_oversized_objects_with_413_and_maps_missing_to_400() {
     let (cl_origin, cl_task) = spawn_oversized_content_length_s3(MAX_ZIP_BYTES as u64 + 1).await;
     let cl_fixture =
         Fixture::start_with_custom_s3_endpoint(&["arn:aws:s3:::deploy-bucket/*"], cl_origin).await;
+    cl_fixture.register_bucket_owner("deploy-bucket", "root");
     let resp = cl_fixture
         .request(
             Method::POST,
@@ -337,6 +391,7 @@ async fn s3_code_aborts_oversized_objects_with_413_and_maps_missing_to_400() {
     let chunked_fixture =
         Fixture::start_with_custom_s3_endpoint(&["arn:aws:s3:::deploy-bucket/*"], chunked_origin)
             .await;
+    chunked_fixture.register_bucket_owner("deploy-bucket", "root");
     let resp = chunked_fixture
         .request(
             Method::POST,
@@ -432,6 +487,7 @@ async fn s3_code_concurrent_downloads_respect_shared_body_budget_and_release_per
         )
         .await,
     );
+    fixture.register_bucket_owner("deploy-bucket", "root");
 
     let create_req = |fixture: Arc<Fixture>, name: &'static str, key: &'static str| {
         tokio::spawn(async move {

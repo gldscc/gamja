@@ -163,13 +163,12 @@ impl GatewayS3CodeFetcher {
         }
         let store = Arc::clone(&self.authz_store);
         let bucket = bucket.to_owned();
-        let owner_namespace =
-            tokio::task::spawn_blocking(move || store.get_resource_policy(&bucket))
-                .await
-                .map_err(|_| LambdaError::Service("bucket namespace lookup worker failed".into()))?
-                .map_err(LambdaError::from)?
-                .map_or_else(|| "root".to_owned(), |record| record.authoring_namespace);
-        if owner_namespace != namespace {
+        let owner_namespace = tokio::task::spawn_blocking(move || store.get_bucket_owner(&bucket))
+            .await
+            .map_err(|_| LambdaError::Service("bucket namespace lookup worker failed".into()))?
+            .map_err(LambdaError::from)?
+            .map(|record| record.owner_namespace);
+        if owner_namespace.as_deref() != Some(namespace) {
             return Err(LambdaError::AccessDenied(
                 "cross-namespace S3 bucket access is not allowed".into(),
             ));
@@ -285,6 +284,9 @@ mod tests {
 
         let tables = PlatformTableClient::from_unified(Arc::new(MemTable::new()));
         let authz_store = Arc::new(AuthzStore::new(tables, Default::default()).unwrap());
+        authz_store
+            .record_bucket_owner("deploy-bucket", "root")
+            .unwrap();
         let budget = Arc::new(Semaphore::new(16));
         let fetcher = GatewayS3CodeFetcher {
             region: "us-east-1".into(),

@@ -56,7 +56,7 @@ pub(crate) async fn authorize(
             .bucket_owner_namespace(bucket)
             .await
             .map_err(map_error)?;
-        if owner_namespace != session.namespace() {
+        if owner_namespace.as_deref() != Some(session.namespace()) {
             return Err(LambdaError::AccessDenied(
                 "cross-namespace S3 bucket access is not allowed".into(),
             ));
