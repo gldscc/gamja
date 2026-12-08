@@ -1,10 +1,53 @@
 //! Dual AWS + Gamja ARN parsing, canonicalization, and section-aware wildcard matching.
 
-use super::quota::validate_namespace;
+use super::{arn_validate::validate_resource_by_service, quota::validate_namespace};
 use model::{Error, Result, pattern::glob_match};
 
 /// AWS-compatible 12-digit root account alias mapped canonically to Gamja `"root"`.
 pub const AWS_ROOT_ACCOUNT_ALIAS: &str = "000000000000";
+
+/// Single Source of Truth mapping `(aws_wire_service, gamja_canonical_service)` alias pairs.
+const SERVICE_ALIASES: &[(&str, &str)] = &[
+    ("ecr", "registry"),
+    ("lambda", "function"),
+    ("dynamodb", "table"),
+    ("rds", "rdb"),
+    ("gamjavector", "vector"),
+];
+
+/// Map an AWS or Gamja ARN service identifier to its canonical Gamja service name.
+///
+/// - `"ecr"` -> `"registry"`
+/// - `"lambda"` -> `"function"`
+/// - `"dynamodb"` -> `"table"`
+/// - `"rds"` -> `"rdb"`
+/// - `"gamjavector"` -> `"vector"`
+/// - All other services (`"s3"`, `"sqs"`, `"iam"`, `"sts"`, `"kms"`, `"secretsmanager"`, `"rds-db"`, etc.) -> unchanged.
+pub fn canonical_service(raw: &str) -> &str {
+    for &(aws, gamja) in SERVICE_ALIASES {
+        if raw.eq_ignore_ascii_case(aws) || raw.eq_ignore_ascii_case(gamja) {
+            return gamja;
+        }
+    }
+    raw
+}
+
+/// Map a canonical Gamja (or AWS) service identifier to its external AWS wire service name.
+///
+/// - `"registry"` -> `"ecr"`
+/// - `"function"` -> `"lambda"`
+/// - `"table"` -> `"dynamodb"`
+/// - `"rdb"` -> `"rds"`
+/// - `"vector"` -> `"gamjavector"`
+/// - All other services -> unchanged.
+pub fn aws_wire_service(canonical: &str) -> &str {
+    for &(aws, gamja) in SERVICE_ALIASES {
+        if canonical.eq_ignore_ascii_case(gamja) || canonical.eq_ignore_ascii_case(aws) {
+            return aws;
+        }
+    }
+    canonical
+}
 
 /// Recognized ARN partition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -42,6 +85,28 @@ pub struct Arn {
 }
 
 impl Arn {
+    fn gamja(service: &str, region: &str, ns: &str, resource: String) -> Self {
+        let normalized = normalize_account_to_namespace(ns).to_owned();
+        Self {
+            partition: Partition::Gamja,
+            service: canonical_service(service).to_owned(),
+            region: region.to_owned(),
+            account: normalized.clone(),
+            namespace: normalized,
+            resource,
+        }
+    }
+
+    /// Return the canonical Gamja service name for this ARN (e.g. `"ecr"` -> `"registry"`).
+    pub fn canonical_service(&self) -> &str {
+        canonical_service(&self.service)
+    }
+
+    /// Return the external AWS wire service name for this ARN (e.g. `"registry"` -> `"ecr"`).
+    pub fn aws_wire_service(&self) -> &str {
+        aws_wire_service(self.canonical_service())
+    }
+
     /// Format the canonical ARN string preserving its parsed partition and normalized namespace.
     pub fn canonical_string(&self) -> String {
         format!(
@@ -53,6 +118,105 @@ impl Arn {
             self.resource
         )
     }
+
+    /// Format the canonical internal Gamja ARN (`arn:gamja:<canonical_service>:<region>:<namespace>:<resource>`).
+    ///
+    /// Normalizes `"000000000000"` to `"root"`. Use for internal storage, cache keys, and `Authorizer` calls.
+    pub fn to_gamja_arn(&self) -> String {
+        format!(
+            "arn:gamja:{}:{}:{}:{}",
+            self.canonical_service(),
+            self.region,
+            normalize_account_to_namespace(&self.namespace),
+            self.resource
+        )
+    }
+
+    /// Format the external AWS wire ARN (`arn:aws:<aws_wire_service>:<region>:<aws_account>:<resource>`).
+    ///
+    /// Maps `"root"` to `"000000000000"` for account-scoped services while keeping S3 empty account (`arn:aws:s3:::...`).
+    pub fn to_aws_arn(&self) -> String {
+        let canonical = self.canonical_service();
+        let aws_account = if canonical == "s3" {
+            ""
+        } else {
+            let ns = normalize_account_to_namespace(&self.namespace);
+            if ns == "root" {
+                AWS_ROOT_ACCOUNT_ALIAS
+            } else {
+                ns
+            }
+        };
+        format!(
+            "arn:aws:{}:{}:{}:{}",
+            aws_wire_service(canonical),
+            self.region,
+            aws_account,
+            self.resource
+        )
+    }
+
+    /// Construct a canonical S3 bucket ARN (`arn:gamja:s3:::<bucket>`).
+    pub fn s3_bucket(bucket: &str) -> Self {
+        Self::gamja("s3", "", "", bucket.to_owned())
+    }
+
+    /// Construct a canonical S3 object ARN (`arn:gamja:s3:::<bucket>/<key>`).
+    ///
+    /// Preserves `key` verbatim (including any leading `'/'`) so `/dir/file.txt`
+    /// and `dir/file.txt` remain distinct ARNs, matching S3 authorization semantics.
+    pub fn s3_object(bucket: &str, key: &str) -> Self {
+        Self::gamja("s3", "", "", format!("{bucket}/{key}"))
+    }
+
+    /// Construct a canonical SQS queue ARN (`arn:gamja:sqs:<region>:<ns>:<queue>`).
+    pub fn sqs_queue(region: &str, ns: &str, queue: &str) -> Self {
+        Self::gamja("sqs", region, ns, queue.to_owned())
+    }
+
+    /// Construct a canonical Table/DynamoDB ARN (`arn:gamja:table:<region>:<ns>:table/<table>`).
+    pub fn table(region: &str, ns: &str, table: &str) -> Self {
+        Self::gamja("table", region, ns, format!("table/{table}"))
+    }
+
+    /// Construct a canonical Function/Lambda ARN (`arn:gamja:function:<region>:<ns>:function:<name>[:<qualifier>]`).
+    pub fn function(region: &str, ns: &str, name: &str, qualifier: Option<&str>) -> Self {
+        let resource = match qualifier {
+            Some(q) if !q.is_empty() => format!("function:{name}:{q}"),
+            _ => format!("function:{name}"),
+        };
+        Self::gamja("function", region, ns, resource)
+    }
+
+    /// Construct a canonical Registry/ECR repository ARN (`arn:gamja:registry:<region>:<ns>:repository/<repo>`).
+    pub fn registry_repo(region: &str, ns: &str, repo: &str) -> Self {
+        Self::gamja("registry", region, ns, format!("repository/{repo}"))
+    }
+
+    /// Construct a canonical Registry/ECR catalog ARN (`arn:gamja:registry:<region>:<ns>:catalog`).
+    pub fn registry_catalog(region: &str, ns: &str) -> Self {
+        Self::gamja("registry", region, ns, "catalog".to_owned())
+    }
+
+    /// Construct a canonical RDB/RDS cluster ARN (`arn:gamja:rdb:<region>:<ns>:cluster:<cluster>`).
+    pub fn rdb_cluster(region: &str, ns: &str, cluster: &str) -> Self {
+        Self::gamja("rdb", region, ns, format!("cluster:{cluster}"))
+    }
+
+    /// Construct a canonical RDB/RDS IAM DB user ARN (`arn:gamja:rds-db:<region>:<ns>:dbuser:<cluster>/<dbuser>`).
+    pub fn rdb_dbuser(region: &str, ns: &str, cluster: &str, dbuser: &str) -> Self {
+        Self::gamja("rds-db", region, ns, format!("dbuser:{cluster}/{dbuser}"))
+    }
+
+    /// Construct a canonical IAM role ARN (`arn:gamja:iam::<ns>:role/<role>`).
+    pub fn iam_role(ns: &str, role: &str) -> Self {
+        Self::gamja("iam", "", ns, format!("role/{role}"))
+    }
+
+    /// Construct a canonical STS assumed-role ARN (`arn:gamja:sts::<ns>:assumed-role/<role>/<session>`).
+    pub fn sts_assumed_role(ns: &str, role: &str, session: &str) -> Self {
+        Self::gamja("sts", "", ns, format!("assumed-role/{role}/{session}"))
+    }
 }
 
 /// Normalize an ARN account/namespace field (`"000000000000"` -> `"root"`).
@@ -62,239 +226,6 @@ pub fn normalize_account_to_namespace(account: &str) -> &str {
     } else {
         account
     }
-}
-
-fn has_unsafe_path_segments(path: &str) -> bool {
-    path.split('/')
-        .any(|seg| matches!(seg, "" | "." | "..") || seg.chars().any(char::is_control))
-}
-
-fn validate_resource_by_service(service: &str, namespace: &str, resource: &str) -> Result<()> {
-    if resource.is_empty() || resource.len() > 4096 || resource.chars().any(char::is_control) {
-        return Err(Error::InvalidArgument("invalid ARN resource".into()));
-    }
-    match service {
-        "iam" => {
-            if let Some(role) = resource.strip_prefix("role/") {
-                if role.is_empty() || has_unsafe_path_segments(role) {
-                    return Err(Error::InvalidArgument("invalid IAM role ARN".into()));
-                }
-            } else if let Some(key) = resource.strip_prefix("static/") {
-                if namespace != "root" || key.is_empty() || key.contains('/') {
-                    return Err(Error::InvalidArgument("invalid IAM static key ARN".into()));
-                }
-            } else if let Some(rest) = resource
-                .strip_prefix("policy/")
-                .or_else(|| resource.strip_prefix("namespace/"))
-                .or_else(|| resource.strip_prefix("service-account/"))
-            {
-                if rest.is_empty() || has_unsafe_path_segments(rest) {
-                    return Err(Error::InvalidArgument("invalid IAM resource ARN".into()));
-                }
-            } else {
-                return Err(Error::InvalidArgument(
-                    "unsupported IAM ARN resource".into(),
-                ));
-            }
-        }
-        "sts" => {
-            let Some(tail) = resource.strip_prefix("assumed-role/") else {
-                return Err(Error::InvalidArgument("invalid STS ARN resource".into()));
-            };
-            let Some((role, session)) = tail.split_once('/') else {
-                return Err(Error::InvalidArgument(
-                    "STS assumed-role ARN requires <role>/<session>".into(),
-                ));
-            };
-            if role.is_empty() || session.is_empty() || has_unsafe_path_segments(tail) {
-                return Err(Error::InvalidArgument(
-                    "invalid STS assumed-role ARN".into(),
-                ));
-            }
-        }
-        "peer" => {
-            let Some((role, node_id)) = resource.split_once('/') else {
-                return Err(Error::InvalidArgument(
-                    "peer ARN requires <role>/<node-id>".into(),
-                ));
-            };
-            if role.is_empty() || node_id.is_empty() || node_id.contains('/') {
-                return Err(Error::InvalidArgument("invalid peer ARN".into()));
-            }
-        }
-        "s3" => {
-            let (bucket, key) = match resource.split_once('/') {
-                Some((b, k)) => (b, Some(k)),
-                None => (resource, None),
-            };
-            if bucket.is_empty() || bucket.contains(['.', '/']) && bucket == ".." {
-                return Err(Error::InvalidArgument("invalid S3 ARN bucket".into()));
-            }
-            if let Some(k) = key
-                && k.split('/').any(|seg| seg == "..")
-            {
-                return Err(Error::InvalidArgument(
-                    "S3 ARN key must not contain '..' segment".into(),
-                ));
-            }
-        }
-        "dynamodb" => {
-            let Some(tail) = resource.strip_prefix("table/") else {
-                return Err(Error::InvalidArgument(
-                    "DynamoDB ARN requires table/<name>".into(),
-                ));
-            };
-            if tail.is_empty() || has_unsafe_path_segments(tail) {
-                return Err(Error::InvalidArgument("invalid DynamoDB table ARN".into()));
-            }
-        }
-        "vector" | "gamjavector" => {
-            let Some(tail) = resource
-                .strip_prefix("index/")
-                .or_else(|| resource.strip_prefix("table/"))
-            else {
-                return Err(Error::InvalidArgument(
-                    "Vector ARN requires index/<name> or table/<name>".into(),
-                ));
-            };
-            if tail.is_empty() || has_unsafe_path_segments(tail) {
-                return Err(Error::InvalidArgument("invalid Vector ARN".into()));
-            }
-        }
-        "registry" => {
-            let Some(repo) = resource.strip_prefix("repository/") else {
-                return Err(Error::InvalidArgument(
-                    "Registry ARN requires repository/<name>".into(),
-                ));
-            };
-            if repo.is_empty() || has_unsafe_path_segments(repo) {
-                return Err(Error::InvalidArgument("invalid Registry ARN".into()));
-            }
-        }
-        "webdav" => {
-            let Some(tail) = resource.strip_prefix("share/") else {
-                return Err(Error::InvalidArgument(
-                    "WebDAV ARN requires share/<name>".into(),
-                ));
-            };
-            if tail.is_empty() || tail.split('/').any(|seg| seg == ".." || seg == ".") {
-                return Err(Error::InvalidArgument("invalid WebDAV ARN".into()));
-            }
-        }
-        "platform-table" => {
-            let Some(tail) = resource.strip_prefix("service/") else {
-                return Err(Error::InvalidArgument(
-                    "PlatformTable ARN requires service/<service>/<table>".into(),
-                ));
-            };
-            let Some((svc, tbl)) = tail.split_once('/') else {
-                return Err(Error::InvalidArgument(
-                    "PlatformTable ARN requires service/<service>/<table>".into(),
-                ));
-            };
-            if svc.is_empty() || tbl.is_empty() || has_unsafe_path_segments(tail) {
-                return Err(Error::InvalidArgument(
-                    "invalid PlatformTable ARN resource".into(),
-                ));
-            }
-        }
-        "secretsmanager" => {
-            let Some(tail) = resource.strip_prefix("secret:") else {
-                return Err(Error::InvalidArgument(
-                    "SecretsManager ARN requires secret:<name>".into(),
-                ));
-            };
-            if tail.is_empty() || has_unsafe_path_segments(tail) {
-                return Err(Error::InvalidArgument(
-                    "invalid SecretsManager secret ARN".into(),
-                ));
-            }
-        }
-        "kms" => {
-            let Some(tail) = resource
-                .strip_prefix("key/")
-                .or_else(|| resource.strip_prefix("alias/"))
-            else {
-                return Err(Error::InvalidArgument(
-                    "KMS ARN requires key/<id> or alias/<name>".into(),
-                ));
-            };
-            if tail.is_empty() || has_unsafe_path_segments(tail) {
-                return Err(Error::InvalidArgument("invalid KMS ARN resource".into()));
-            }
-        }
-        "pki" | "ssh" => {
-            let Some(tail) = resource.strip_prefix("role/") else {
-                return Err(Error::InvalidArgument(
-                    "PKI/SSH ARN requires role/<name>".into(),
-                ));
-            };
-            if tail.is_empty() || has_unsafe_path_segments(tail) {
-                return Err(Error::InvalidArgument("invalid PKI/SSH role ARN".into()));
-            }
-        }
-        "rds-db" => {
-            let Some(tail) = resource.strip_prefix("dbuser:") else {
-                return Err(Error::InvalidArgument(
-                    "RDS IAM DB ARN requires dbuser:<cluster>/<dbuser>".into(),
-                ));
-            };
-            let Some((cluster, dbuser)) = tail.split_once('/') else {
-                return Err(Error::InvalidArgument(
-                    "RDS IAM DB ARN requires dbuser:<cluster>/<dbuser>".into(),
-                ));
-            };
-            if cluster.is_empty()
-                || dbuser.is_empty()
-                || dbuser.contains('/')
-                || has_unsafe_path_segments(tail)
-            {
-                return Err(Error::InvalidArgument("invalid RDS IAM DB ARN".into()));
-            }
-        }
-        "rds" => {
-            let Some(cluster) = resource.strip_prefix("cluster:") else {
-                return Err(Error::InvalidArgument(
-                    "RDS ARN requires cluster:<cluster>".into(),
-                ));
-            };
-            if cluster.is_empty() || has_unsafe_path_segments(cluster) {
-                return Err(Error::InvalidArgument("invalid RDS cluster ARN".into()));
-            }
-        }
-        "lambda" => {
-            let Some(tail) = resource.strip_prefix("function:") else {
-                return Err(Error::InvalidArgument(
-                    "Lambda ARN requires function:<name>[:<qualifier>]".into(),
-                ));
-            };
-            let (name, qualifier) = match tail.split_once(':') {
-                Some((n, q)) => (n, Some(q)),
-                None => (tail, None),
-            };
-            if name.is_empty() || name.contains('/') || has_unsafe_path_segments(name) {
-                return Err(Error::InvalidArgument("invalid Lambda function ARN".into()));
-            }
-            if let Some(q) = qualifier
-                && (q.is_empty()
-                    || q.contains(':')
-                    || q.contains('/')
-                    || has_unsafe_path_segments(q))
-            {
-                return Err(Error::InvalidArgument(
-                    "invalid Lambda function qualifier ARN".into(),
-                ));
-            }
-        }
-        _ => {
-            if resource.split('/').any(|seg| seg == "..") {
-                return Err(Error::InvalidArgument(
-                    "ARN resource must not contain '..'".into(),
-                ));
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Parse and validate an AWS or Gamja ARN.
@@ -407,14 +338,6 @@ pub fn split_arn_parts(raw: &str) -> Option<[&str; 6]> {
     Some([p0, p1, p2, p3, p4, p5])
 }
 
-fn canonical_service_for_match(svc: &str) -> &str {
-    if svc.eq_ignore_ascii_case("vector") || svc.eq_ignore_ascii_case("gamjavector") {
-        "vector"
-    } else {
-        svc
-    }
-}
-
 fn partition_matches(pat: &str, cand: &str, allow_wildcards: bool) -> bool {
     if allow_wildcards && pat == "*" {
         return true;
@@ -450,8 +373,60 @@ fn section_matches(pat: &str, cand: &str, allow_wildcards: bool) -> bool {
     }
 }
 
+fn service_matches(pat: &str, cand: &str, allow_wildcards: bool) -> bool {
+    let svc_pat = canonical_service(pat);
+    let svc_cand = canonical_service(cand);
+    if !allow_wildcards {
+        return svc_pat == svc_cand;
+    }
+    if glob_match(svc_pat, svc_cand) {
+        return true;
+    }
+    let wire_cand = aws_wire_service(svc_cand);
+    wire_cand != svc_cand && glob_match(svc_pat, wire_cand)
+}
+
+pub(super) const LEGACY_REGISTRY_RESOURCE_PREFIX: &str = "repository/";
+
+/// Match the 5-section ARN header (`arn:partition:service:region:account`) with:
+/// - dual `aws`/`gamja` partition equivalence,
+/// - canonical service-alias normalization (`canonical_service`) and dual canonical/AWS-wire glob matching,
+/// - `000000000000`/`root` namespace normalization,
+/// - legacy empty-region & empty-account native Gamja registry interoperability
+///   (`arn:gamja:registry:::repository/<repo>` matching regional/namespaced runtime ARNs;
+///   strictly requires the `repository/` resource prefix so unscoped catalog or `*` patterns
+///   cannot bypass region/namespace isolation).
+pub(super) fn match_arn_header(
+    pat_sections: [&str; 5],
+    cand_sections: [&str; 5],
+    pat_is_legacy_registry_repo: bool,
+    allow_wildcards: bool,
+) -> bool {
+    if pat_sections[0] != "arn" || cand_sections[0] != "arn" {
+        return false;
+    }
+    if !partition_matches(pat_sections[1], cand_sections[1], allow_wildcards) {
+        return false;
+    }
+    if !service_matches(pat_sections[2], cand_sections[2], allow_wildcards) {
+        return false;
+    }
+    let legacy_registry_unscoped = pat_is_legacy_registry_repo
+        && pat_sections[1] == "gamja"
+        && pat_sections[2] == "registry"
+        && canonical_service(cand_sections[2]) == "registry"
+        && pat_sections[3].is_empty()
+        && pat_sections[4].is_empty();
+    if legacy_registry_unscoped {
+        return true;
+    }
+    section_matches(pat_sections[3], cand_sections[3], allow_wildcards)
+        && account_matches(pat_sections[4], cand_sections[4], allow_wildcards)
+}
+
 /// Match an ARN pattern against a candidate ARN with dual `aws`/`gamja` partition,
-/// `000000000000`/`root` namespace, and `vector`/`gamjavector` service normalization.
+/// `000000000000`/`root` namespace, canonical service-alias normalization, and
+/// legacy empty-region/account registry interoperability.
 ///
 /// When `allow_wildcards` is `false` (`ArnEquals`/`ArnNotEquals`), `*` and `?` match literally.
 pub fn match_arn(pattern: &str, candidate: &str, allow_wildcards: bool) -> bool {
@@ -461,13 +436,11 @@ pub fn match_arn(pattern: &str, candidate: &str, allow_wildcards: bool) -> bool 
     let (Some(p), Some(c)) = (split_arn_parts(pattern), split_arn_parts(candidate)) else {
         return section_matches(pattern, candidate, allow_wildcards);
     };
-    partition_matches(p[1], c[1], allow_wildcards)
-        && section_matches(
-            canonical_service_for_match(p[2]),
-            canonical_service_for_match(c[2]),
-            allow_wildcards,
-        )
-        && section_matches(p[3], c[3], allow_wildcards)
-        && account_matches(p[4], c[4], allow_wildcards)
-        && section_matches(p[5], c[5], allow_wildcards)
+    let pat_is_legacy_registry_repo = p[5].starts_with(LEGACY_REGISTRY_RESOURCE_PREFIX);
+    match_arn_header(
+        [p[0], p[1], p[2], p[3], p[4]],
+        [c[0], c[1], c[2], c[3], c[4]],
+        pat_is_legacy_registry_repo,
+        allow_wildcards,
+    ) && section_matches(p[5], c[5], allow_wildcards)
 }
