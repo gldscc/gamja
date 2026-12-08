@@ -130,10 +130,6 @@ impl TablePort for ShardedTables {
         self.engine(req.table_id).query(req)
     }
 
-    fn scan(&self, _: &ScanReq) -> Result<ScanResp> {
-        unreachable!()
-    }
-
     fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
         let mut tables = Vec::new();
         for entry in &req.tables {
