@@ -413,10 +413,13 @@ impl ApplyOutcome {
         match self {
             Self::Ok { revision, audit } => Ok((revision, audit.map(|b| *b))),
             Self::Rejected { kind, message } => Err(kind.into_error(message)),
-            Self::Batch(items) => match items.into_iter().last() {
-                Some(last) => last.into_result(),
-                None => Ok((0, None)),
-            },
+            Self::Batch(items) => {
+                let mut last_ok = (0u64, None);
+                for item in items {
+                    last_ok = item.into_result()?;
+                }
+                Ok(last_ok)
+            }
         }
     }
 }

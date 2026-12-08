@@ -143,6 +143,8 @@ pub struct NodeDescriptor {
     pub labels: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub primary_affinity: Option<u8>,
+    #[serde(default)]
+    pub version: String,
 }
 
 impl NodeDescriptor {
@@ -166,6 +168,11 @@ impl NodeDescriptor {
         {
             return Err(Error::InvalidArgument(
                 "invalid node descriptor metrics_addr".into(),
+            ));
+        }
+        if self.version.len() > MAX_VERSION_BYTES {
+            return Err(Error::InvalidArgument(
+                "invalid node descriptor version".into(),
             ));
         }
         validate_hierarchy_metadata(
@@ -201,6 +208,20 @@ pub struct HeartbeatItem {
     pub committed_bytes: u64,
     pub memory_used_bytes: u64,
     pub memory_budget_bytes: u64,
+    #[serde(default)]
+    pub activity_transactions: u32,
+    #[serde(default)]
+    pub activity_read_views: u32,
+    #[serde(default)]
+    pub activity_write_waiters: u32,
+    #[serde(default)]
+    pub activity_journal_waiters: u32,
+    #[serde(default)]
+    pub s3_fifo_hits_total: u64,
+    #[serde(default)]
+    pub reconcile_stripes_healthy: u64,
+    #[serde(default)]
+    pub reconcile_stripes_degraded: u64,
 }
 
 impl HeartbeatItem {

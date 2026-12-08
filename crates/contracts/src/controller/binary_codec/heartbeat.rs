@@ -11,7 +11,7 @@ use crate::controller::{
     HeartbeatItem, MAINTENANCE_MASK_VALID, MAX_HEARTBEAT_BATCH, MAX_NODE_ID_BYTES, NodeDescriptor,
     delta_wire::{
         MAX_ADDR_BYTES, MAX_MEDIA_CLASS_BYTES, MAX_POOL_ID_BYTES, MAX_RACK_BYTES,
-        MAX_TIER_ROLE_BYTES, MAX_ZONE_BYTES,
+        MAX_TIER_ROLE_BYTES, MAX_VERSION_BYTES, MAX_ZONE_BYTES,
     },
 };
 use model::{
@@ -54,6 +54,7 @@ fn write_node_descriptor(writer: &mut BinaryWriter, desc: &NodeDescriptor) -> Re
             write_replica_group_id(writer, group_id);
         }
     }
+    writer.write_str_u16(&desc.version, MAX_VERSION_BYTES, "version", WIRE_ENDIAN)?;
     Ok(())
 }
 
@@ -93,6 +94,9 @@ fn read_node_descriptor(reader: &mut BinaryReader<'_>) -> Result<NodeDescriptor>
             ));
         }
     };
+    let version = reader
+        .read_str_u16(MAX_VERSION_BYTES, "version", WIRE_ENDIAN)?
+        .to_owned();
     let desc = NodeDescriptor {
         group_id,
         node_id,
@@ -105,6 +109,7 @@ fn read_node_descriptor(reader: &mut BinaryReader<'_>) -> Result<NodeDescriptor>
         tier_role,
         labels,
         primary_affinity,
+        version,
     };
     desc.validate()
         .map_err(|err| map_validation_as_corruption(err, "NodeDescriptor"))?;
@@ -141,6 +146,13 @@ fn write_heartbeat_item(writer: &mut BinaryWriter, item: &HeartbeatItem) -> Resu
     writer.write_u64(item.committed_bytes, WIRE_ENDIAN);
     writer.write_u64(item.memory_used_bytes, WIRE_ENDIAN);
     writer.write_u64(item.memory_budget_bytes, WIRE_ENDIAN);
+    writer.write_u32(item.activity_transactions, WIRE_ENDIAN);
+    writer.write_u32(item.activity_read_views, WIRE_ENDIAN);
+    writer.write_u32(item.activity_write_waiters, WIRE_ENDIAN);
+    writer.write_u32(item.activity_journal_waiters, WIRE_ENDIAN);
+    writer.write_u64(item.s3_fifo_hits_total, WIRE_ENDIAN);
+    writer.write_u64(item.reconcile_stripes_healthy, WIRE_ENDIAN);
+    writer.write_u64(item.reconcile_stripes_degraded, WIRE_ENDIAN);
     Ok(())
 }
 
@@ -173,6 +185,13 @@ fn read_heartbeat_item(reader: &mut BinaryReader<'_>) -> Result<HeartbeatItem> {
     let committed_bytes = reader.read_u64(WIRE_ENDIAN)?;
     let memory_used_bytes = reader.read_u64(WIRE_ENDIAN)?;
     let memory_budget_bytes = reader.read_u64(WIRE_ENDIAN)?;
+    let activity_transactions = reader.read_u32(WIRE_ENDIAN)?;
+    let activity_read_views = reader.read_u32(WIRE_ENDIAN)?;
+    let activity_write_waiters = reader.read_u32(WIRE_ENDIAN)?;
+    let activity_journal_waiters = reader.read_u32(WIRE_ENDIAN)?;
+    let s3_fifo_hits_total = reader.read_u64(WIRE_ENDIAN)?;
+    let reconcile_stripes_healthy = reader.read_u64(WIRE_ENDIAN)?;
+    let reconcile_stripes_degraded = reader.read_u64(WIRE_ENDIAN)?;
     let item = HeartbeatItem {
         replica_id,
         descriptor_hash,
@@ -186,6 +205,13 @@ fn read_heartbeat_item(reader: &mut BinaryReader<'_>) -> Result<HeartbeatItem> {
         committed_bytes,
         memory_used_bytes,
         memory_budget_bytes,
+        activity_transactions,
+        activity_read_views,
+        activity_write_waiters,
+        activity_journal_waiters,
+        s3_fifo_hits_total,
+        reconcile_stripes_healthy,
+        reconcile_stripes_degraded,
     };
     item.validate()
         .map_err(|err| map_validation_as_corruption(err, "HeartbeatItem"))?;

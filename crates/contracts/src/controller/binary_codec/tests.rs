@@ -54,6 +54,7 @@ fn sample_descriptor(n: u8) -> NodeDescriptor {
         tier_role: Some("hot".into()),
         labels,
         primary_affinity: Some(100),
+        version: "0.2.0".into(),
     }
 }
 
@@ -84,6 +85,13 @@ fn sample_heartbeat_item(n: u8, include_descriptor: bool) -> HeartbeatItem {
         committed_bytes: 4 * 1024 * 1024 * 1024,
         memory_used_bytes: 512 * 1024 * 1024,
         memory_budget_bytes: 2 * 1024 * 1024 * 1024,
+        activity_transactions: 12 + u32::from(n),
+        activity_read_views: 5 + u32::from(n),
+        activity_write_waiters: 1,
+        activity_journal_waiters: 2,
+        s3_fifo_hits_total: 100 + u64::from(n),
+        reconcile_stripes_healthy: 64,
+        reconcile_stripes_degraded: u64::from(n % 2),
     }
 }
 

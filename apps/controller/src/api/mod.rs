@@ -14,6 +14,7 @@
 mod discovery;
 pub(crate) mod guarded_op;
 mod heartbeat;
+mod heartbeat_state;
 mod response;
 
 pub(crate) use guarded_op::{GuardedMutation, run_guarded_op};

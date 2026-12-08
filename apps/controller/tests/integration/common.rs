@@ -378,8 +378,15 @@ impl ApiCaller {
             tier_role: req.tier_role.clone(),
             labels: req.labels.clone(),
             primary_affinity: req.primary_affinity,
+            version: req.status.version.clone(),
         };
         let descriptor_hash = descriptor.descriptor_hash().unwrap();
+        let (reconcile_stripes_healthy, reconcile_stripes_degraded) = req
+            .status
+            .replication
+            .as_ref()
+            .and_then(|r| r.last_reconcile.as_ref())
+            .map_or((0, 0), |rec| (rec.stripes_healthy, rec.stripes_degraded));
         let batch = contracts::controller::HeartbeatBatchRequest {
             entries: vec![contracts::controller::HeartbeatItem {
                 replica_id: req.status.replica_id,
@@ -396,6 +403,17 @@ impl ApiCaller {
                 committed_bytes: req.status.disk.committed_bytes,
                 memory_used_bytes: req.status.memory.used_bytes,
                 memory_budget_bytes: req.status.memory.budget_bytes,
+                activity_transactions: u32::try_from(req.status.activity.transactions)
+                    .unwrap_or(u32::MAX),
+                activity_read_views: u32::try_from(req.status.activity.read_views)
+                    .unwrap_or(u32::MAX),
+                activity_write_waiters: u32::try_from(req.status.activity.write_waiters)
+                    .unwrap_or(u32::MAX),
+                activity_journal_waiters: u32::try_from(req.status.activity.journal_waiters)
+                    .unwrap_or(u32::MAX),
+                s3_fifo_hits_total: req.status.memory.s3_fifo_hits_total,
+                reconcile_stripes_healthy,
+                reconcile_stripes_degraded,
             }],
         };
         let bytes = contracts::controller::binary_codec::encode_heartbeat_batch_request(&batch)
