@@ -351,12 +351,15 @@ pub(super) fn charge_with_tx_limit(
                 got_s += ds;
                 got_b += db;
             }
+            let lease_expires_ms =
+                model::time::now_ms().saturating_add(CHARGE_RESERVATION_LEASE_MS);
             let (next_res, expected_rev) = match &reservation {
                 Some(existing) => {
                     let mut updated = existing.value.clone();
                     updated.slots = updated.slots.saturating_add(got_s);
                     updated.bytes = updated.bytes.saturating_add(got_b);
                     updated.touched = now();
+                    updated.lease_expires_ms = lease_expires_ms;
                     (updated, Some(existing.rev))
                 }
                 None => {
@@ -374,6 +377,8 @@ pub(super) fn charge_with_tx_limit(
                             slots: got_s,
                             bytes: got_b,
                             touched: now(),
+                            owner: state.instance_id().to_owned(),
+                            lease_expires_ms,
                             refunded: RefundProgress::default(),
                         },
                         None,

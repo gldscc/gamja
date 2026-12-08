@@ -91,14 +91,18 @@ pub(super) fn prepare_intent_state(
     state: &crate::server::State,
     record_key: &str,
     intent: &Loaded<Intent>,
-) -> S3Result<(Loaded<Upload>, u64)> {
+) -> S3Result<Option<(Loaded<Upload>, u64)>> {
     if record_key != intent_sk(&intent.value.upload, &intent.value.id)
         || !(1..=10000).contains(&intent.value.part)
     {
         return Err(s3s::s3_error!(InternalError));
     }
-    let upload = load_upload_raw(state, &intent.value.upload)?
-        .ok_or_else(|| s3s::s3_error!(InternalError, "Orphaned multipart intent"))?;
+    let Some(upload) = load_upload_raw(state, &intent.value.upload)? else {
+        if load_intent(state, record_key)?.is_none() {
+            return Ok(None);
+        }
+        return Err(s3s::s3_error!(InternalError, "Orphaned multipart intent"));
+    };
     if intent.value.dataset != upload.value.dataset
         || intent.value.new_charge < PART_CHARGE
         || intent
@@ -143,6 +147,9 @@ pub(super) fn prepare_intent_state(
             &intent.value.new_data,
         )?;
         if upload.value.inflight.as_deref() != Some(&intent.value.id) {
+            if load_intent(state, record_key)?.is_none() {
+                return Ok(None);
+            }
             return Err(s3s::s3_error!(
                 InternalError,
                 "Multipart intent ownership mismatch"
@@ -156,7 +163,7 @@ pub(super) fn prepare_intent_state(
             "Invalid native multipart intent refund progress"
         ));
     }
-    Ok((upload, total_refund))
+    Ok(Some((upload, total_refund)))
 }
 
 pub(super) struct IntentRefundTarget<'a> {
@@ -240,7 +247,11 @@ impl RefundTarget for IntentRefundTarget<'_> {
         let Some(intent) = load_intent(self.state, self.record_key)? else {
             return Ok(false);
         };
-        let (upload, total_refund) = prepare_intent_state(self.state, self.record_key, &intent)?;
+        let Some((upload, total_refund)) =
+            prepare_intent_state(self.state, self.record_key, &intent)?
+        else {
+            return Ok(false);
+        };
         self.intent = intent;
         self.upload = upload;
         self.total_refund = total_refund;

@@ -81,14 +81,24 @@ pub(crate) async fn abort(
 
 /// Caller owns a storage-worker permit. The listener must never wait for this scan.
 pub(crate) fn cleanup_state(state: &crate::server::State) -> S3Result<usize> {
-    cleanup(state, 128)
+    cleanup_at(state, 128, model::time::now_ms())
 }
 
-fn cleanup(state: &crate::server::State, limit: usize) -> S3Result<usize> {
+#[cfg(test)]
+pub(super) fn cleanup_state_at(state: &crate::server::State, now_ms: u64) -> S3Result<usize> {
+    cleanup_at(state, 128, now_ms)
+}
+
+fn cleanup_at(state: &crate::server::State, limit: usize, now_ms: u64) -> S3Result<usize> {
     let mut remaining = limit.clamp(1, 128);
     let mut removed = 0;
     let cursors = state.cleanup_cursors();
-    recover_pending_charges(state, cursors.pending_charges.as_deref(), &mut remaining)?;
+    recover_pending_charges(
+        state,
+        cursors.pending_charges.as_deref(),
+        &mut remaining,
+        now_ms,
+    )?;
     if remaining == 0 {
         return Ok(removed);
     }
@@ -124,6 +134,7 @@ fn recover_pending_charges(
     state: &crate::server::State,
     after: Option<&str>,
     remaining: &mut usize,
+    now_ms: u64,
 ) -> S3Result<()> {
     let (keys, next_cursor) =
         query_multipart_keys(state, MP_PK_CHARGE, None, after, (*remaining).min(64))?;
@@ -135,7 +146,12 @@ fn recover_pending_charges(
         if state.is_charge_reservation_active(key) {
             continue;
         }
-        quota::recover_charge_reservation(state, key)?;
+        quota::recover_charge_reservation_at(
+            state,
+            key,
+            now_ms,
+            contracts::table::MAX_TRANSACT_WRITE_ITEMS,
+        )?;
     }
     state.set_pending_charge_cursor(next_cursor);
     Ok(())

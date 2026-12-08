@@ -97,7 +97,9 @@ pub(crate) struct State {
     upload_locks: Vec<Arc<Mutex<CachePadded<()>>>>,
     pub(crate) create_combiner: crate::multipart::MultipartCreateCombiner,
     cleanup_cursors: parking_lot::Mutex<CleanupCursors>,
+    instance_id: String,
     active_charge_reservations: parking_lot::Mutex<HashSet<String>>,
+    seeded_charge_reservations: parking_lot::Mutex<HashSet<String>>,
 }
 
 impl State {
@@ -143,6 +145,10 @@ impl State {
         self.cleanup_cursors.lock().pending_intents = cursor;
     }
 
+    pub(crate) fn instance_id(&self) -> &str {
+        &self.instance_id
+    }
+
     pub(crate) fn mark_charge_reservation_active(&self, id: &str) {
         self.active_charge_reservations.lock().insert(id.to_owned());
     }
@@ -153,6 +159,14 @@ impl State {
 
     pub(crate) fn is_charge_reservation_active(&self, id: &str) -> bool {
         self.active_charge_reservations.lock().contains(id)
+    }
+
+    pub(crate) fn is_seeded_charge_reservation(&self, id: &str) -> bool {
+        self.seeded_charge_reservations.lock().contains(id)
+    }
+
+    pub(crate) fn clear_seeded_charge_reservation(&self, id: &str) {
+        self.seeded_charge_reservations.lock().remove(id);
     }
 
     pub(crate) fn set_gc_job_cursor(&self, cursor: Option<String>) {
@@ -194,7 +208,9 @@ impl Gateway {
         internal: bool,
     ) -> Result<Self> {
         config::validate(&config, internal)?;
-        let (quota, s3_tables) = config::prepare_workspace(&config)?;
+        let (quota, s3_tables, seeded_charges) = config::prepare_workspace(&config)?;
+        let instance_id = random_id()
+            .map_err(|_| model::Error::backend_message("failed to generate S3 instance id"))?;
         let workers = Arc::new(Semaphore::new(config.limits.storage_workers));
         let read_workers = Arc::new(Semaphore::new(config.limits.read_workers));
         Ok(Self {
@@ -216,7 +232,9 @@ impl Gateway {
                     .collect(),
                 create_combiner: crate::multipart::MultipartCreateCombiner::new(),
                 cleanup_cursors: parking_lot::Mutex::new(CleanupCursors::default()),
+                instance_id,
                 active_charge_reservations: parking_lot::Mutex::new(HashSet::new()),
+                seeded_charge_reservations: parking_lot::Mutex::new(seeded_charges),
             }),
         })
     }

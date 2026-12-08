@@ -36,6 +36,7 @@ use serde::{Deserialize, Serialize};
 const SESSION_CHARGE: u64 = 64 * 1024;
 const PART_CHARGE: u64 = 4096;
 const RETRIES: usize = 16;
+const CHARGE_RESERVATION_LEASE_MS: u64 = 30_000;
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Completion {
@@ -68,6 +69,10 @@ struct ChargeReservation {
     slots: u64,
     bytes: u64,
     touched: u64,
+    #[serde(default)]
+    owner: String,
+    #[serde(default)]
+    lease_expires_ms: u64,
     #[serde(default, skip_serializing_if = "RefundProgress::is_zero")]
     refunded: RefundProgress,
 }

@@ -24,11 +24,11 @@ use s3s::S3ErrorCode;
 
 use super::{
     quota::{
-        reap_upload_with_tx_limit, recover_charge_reservation_with_tx_limit,
-        recover_intent_with_tx_limit,
+        reap_upload_with_tx_limit, recover_charge_reservation_at, recover_intent_with_tx_limit,
     },
     quota_stripes::charge_with_tx_limit,
     records::*,
+    session::cleanup_state_at,
     *,
 };
 use crate::{
@@ -39,11 +39,18 @@ use crate::{
 /// TablePort wrapper that asserts `items.len() <= max_tx_items` on every
 /// `transact_write` and simulates an abrupt process crash once `fail_from_tx`
 /// transactions have been committed (failing all subsequent writes).
+struct CommitPause {
+    commit: usize,
+    reached: Arc<Barrier>,
+    resume: Arc<Barrier>,
+}
+
 struct CrashInjectTable {
     inner: Arc<MemTable>,
     max_tx_items: usize,
     committed_txs: AtomicUsize,
     fail_from_tx: AtomicUsize,
+    pause_on_commit: parking_lot::Mutex<Option<CommitPause>>,
 }
 
 impl CrashInjectTable {
@@ -53,11 +60,24 @@ impl CrashInjectTable {
             max_tx_items,
             committed_txs: AtomicUsize::new(0),
             fail_from_tx: AtomicUsize::new(fail_from_tx),
+            pause_on_commit: parking_lot::Mutex::new(None),
         })
     }
 
     fn committed(&self) -> usize {
         self.committed_txs.load(Ordering::SeqCst)
+    }
+
+    fn disarm(&self) {
+        self.fail_from_tx.store(usize::MAX, Ordering::SeqCst);
+    }
+
+    fn pause_after_commit(&self, commit_num: usize, reached: Arc<Barrier>, resume: Arc<Barrier>) {
+        *self.pause_on_commit.lock() = Some(CommitPause {
+            commit: commit_num,
+            reached,
+            resume,
+        });
     }
 }
 
@@ -98,7 +118,19 @@ impl TablePort for CrashInjectTable {
             return Err(Error::backend_message("simulated crash"));
         }
         let resp = self.inner.transact_write(req)?;
-        self.committed_txs.fetch_add(1, Ordering::SeqCst);
+        let committed = self.committed_txs.fetch_add(1, Ordering::SeqCst) + 1;
+        let pause = {
+            let mut guard = self.pause_on_commit.lock();
+            if guard.as_ref().is_some_and(|p| p.commit == committed) {
+                guard.take()
+            } else {
+                None
+            }
+        };
+        if let Some(pause) = pause {
+            pause.reached.wait();
+            pause.resume.wait();
+        }
         Ok(resp)
     }
 
@@ -642,11 +674,12 @@ fn multi_chunk_charge_crash_recovery_reclaims_orphaned_reservation() {
 
     // Restart #2: crash midway through reclaiming the ChargeReservation (with max_tx = 3 so
     // reclaiming 3 stripes takes 2 chunks)!
+    let expired_ms = res.value.lease_expires_ms;
     let reclaim_crash = CrashInjectTable::new(mem.clone(), 3, 1);
     let gw_reclaim_crash = build_gateway(reclaim_crash.clone(), parts.clone(), max_spool_bytes, 64);
     assert_eq!(gw_reclaim_crash.state.quota.used(), b_mid);
     assert!(
-        recover_charge_reservation_with_tx_limit(&gw_reclaim_crash.state, &charge_keys[0], 3)
+        recover_charge_reservation_at(&gw_reclaim_crash.state, &charge_keys[0], expired_ms, 3)
             .is_err()
     );
     assert_eq!(reclaim_crash.committed(), 1);
@@ -657,10 +690,10 @@ fn multi_chunk_charge_crash_recovery_reclaims_orphaned_reservation() {
     assert!(partial_res.value.refunded.bytes < partial_res.value.bytes);
     drop(gw_reclaim_crash);
 
-    // Restart #3: run standard cleanup_state() and verify full reclamation & exact quota.
+    // Restart #3: run cleanup_state_at() and verify full reclamation & exact quota.
     let healthy_table = CrashInjectTable::new(mem.clone(), MAX_TRANSACT_WRITE_ITEMS, usize::MAX);
     let gw_healthy = build_gateway(healthy_table, parts, max_spool_bytes, 64);
-    cleanup_state(&gw_healthy.state).unwrap();
+    cleanup_state_at(&gw_healthy.state, expired_ms).unwrap();
 
     let (remaining_charges, _) =
         query_multipart_keys(&gw_healthy.state, MP_PK_CHARGE, None, None, 16).unwrap();
@@ -772,4 +805,183 @@ fn concurrent_cleanup_race_applies_multi_chunk_and_single_chunk_refunds_exactly_
             (unrelated_slots, unrelated_bytes)
         );
     }
+}
+
+#[test]
+fn same_gateway_failed_charge_and_rollback_cleanup_does_not_double_release_in_memory_quota() {
+    let mem = Arc::new(MemTable::new());
+    let parts = in_memory_persistent_state().parts;
+    let max_tx = 4;
+    let max_spool_bytes = 64 * SESSION_CHARGE;
+
+    let table = CrashInjectTable::new(mem.clone(), max_tx, 1);
+    let gw = build_gateway(table.clone(), parts, max_spool_bytes, 64);
+
+    // Unrelated live staging bytes already reserved in this gateway's in-memory quota.
+    let live_staging_bytes = 250_000u64;
+    gw.state.quota.reserve(live_staging_bytes).unwrap();
+    assert_eq!(gw.state.quota.used(), live_staging_bytes);
+
+    // Caller reserves bytes in-memory before calling quota::charge (mirrors combiner/part).
+    let charge_bytes = 600 * 1024;
+    gw.state.quota.reserve(charge_bytes).unwrap();
+    assert_eq!(gw.state.quota.used(), live_staging_bytes + charge_bytes);
+
+    let sentinel = sample_upload(&hex_id(0xee01), Phase::Open, None);
+    let ttl = upload_ttl_secs(&sentinel, &gw.state);
+    let (u_item, _) = build_upload_item(&sentinel, ttl).unwrap();
+    let extra = vec![TransactWriteAction::Put {
+        table_id: gw.state.s3_tables.uploads,
+        item: u_item,
+        condition: Some(missing_cond("upload_id")),
+    }];
+
+    // Chunk 1 commits durable ChargeReservation; chunk 2 AND synchronous rollback fail!
+    let err = charge_with_tx_limit(&gw.state, 1, charge_bytes, extra, max_tx)
+        .expect_err("simulated failure after chunk 1 must fail charge");
+    assert_eq!(err.code(), &S3ErrorCode::InternalError);
+    assert_eq!(table.committed(), 1);
+
+    // Failed caller unwinds its in-memory reservation (like QuotaGuard::drop / StagedBody::drop).
+    gw.state.quota.release(charge_bytes);
+    assert_eq!(gw.state.quota.used(), live_staging_bytes);
+
+    // Durable reservation is still present on disk.
+    let (charge_keys, _) = query_multipart_keys(&gw.state, MP_PK_CHARGE, None, None, 16).unwrap();
+    assert_eq!(charge_keys.len(), 1);
+
+    // Backend recovers; run cleanup_state on the SAME gateway without rebuilding it.
+    table.disarm();
+    cleanup_state(&gw.state).unwrap();
+
+    // Durable reservation and stripes are fully reclaimed, and unrelated live staging bytes
+    // in gw.state.quota were NOT double-decremented!
+    let (remaining_charges, _) =
+        query_multipart_keys(&gw.state, MP_PK_CHARGE, None, None, 16).unwrap();
+    assert!(remaining_charges.is_empty());
+    assert_eq!(read_quota(&gw.state.s3_tables).unwrap(), (0, 0));
+    assert_eq!(gw.state.quota.used(), live_staging_bytes);
+}
+
+#[test]
+fn cross_gateway_recovery_fences_live_charge_lease_and_reclaims_after_expiry() {
+    let mem = Arc::new(MemTable::new());
+    let parts = in_memory_persistent_state().parts;
+    let max_tx = 4;
+    let max_spool_bytes = 64 * SESSION_CHARGE;
+
+    // Two independent gateways sharing the same durable store.
+    let table_a = CrashInjectTable::new(mem.clone(), max_tx, usize::MAX);
+    let table_b = CrashInjectTable::new(mem.clone(), MAX_TRANSACT_WRITE_ITEMS, usize::MAX);
+    let gw_a = Arc::new(build_gateway(
+        table_a.clone(),
+        parts.clone(),
+        max_spool_bytes,
+        64,
+    ));
+    let gw_b = Arc::new(build_gateway(table_b, parts.clone(), max_spool_bytes, 64));
+
+    // Reserve unrelated live staging bytes on gateway B to verify cross-gateway reclamation
+    // never subtracts gateway A's reservation from gateway B's in-memory quota.
+    let gw_b_live_staging = 123_456u64;
+    gw_b.state.quota.reserve(gw_b_live_staging).unwrap();
+
+    // 1. Pause gateway A right after chunk 1 of a multi-chunk charge commits.
+    let reached = Arc::new(Barrier::new(2));
+    let resume = Arc::new(Barrier::new(2));
+    table_a.pause_after_commit(1, reached.clone(), resume.clone());
+
+    let charge_bytes = 600 * 1024;
+    let upload_live_id = hex_id(0xfe01);
+    let upload_live = sample_upload(&upload_live_id, Phase::Open, None);
+    let ttl = upload_ttl_secs(&upload_live, &gw_a.state);
+    let (u_item, _) = build_upload_item(&upload_live, ttl).unwrap();
+    let extra = vec![TransactWriteAction::Put {
+        table_id: gw_a.state.s3_tables.uploads,
+        item: u_item,
+        condition: Some(missing_cond("upload_id")),
+    }];
+
+    let gw_a_clone = gw_a.clone();
+    let writer = std::thread::spawn(move || {
+        charge_with_tx_limit(&gw_a_clone.state, 1, charge_bytes, extra, max_tx)
+    });
+
+    // Wait until gateway A has committed chunk 1 (ChargeReservation exists with live lease).
+    reached.wait();
+    let (live_keys, _) = query_multipart_keys(&gw_b.state, MP_PK_CHARGE, None, None, 16).unwrap();
+    assert_eq!(live_keys.len(), 1);
+    let live_res = load_charge_reservation(&gw_b.state, &live_keys[0])
+        .unwrap()
+        .unwrap();
+    assert_eq!(live_res.value.owner, gw_a.state.instance_id());
+    assert!(live_res.value.lease_expires_ms > 0);
+
+    // Gateway B runs recovery while gateway A's lease is unexpired: MUST skip!
+    cleanup_state_at(&gw_b.state, live_res.value.lease_expires_ms - 1).unwrap();
+    assert!(
+        load_charge_reservation(&gw_b.state, &live_keys[0])
+            .unwrap()
+            .is_some(),
+        "gateway B must not reclaim gateway A's live unexpired charge reservation"
+    );
+
+    // Resume gateway A and verify its multi-chunk charge completes cleanly.
+    resume.wait();
+    writer
+        .join()
+        .unwrap()
+        .expect("gateway A live multi-chunk charge must succeed");
+    assert!(
+        load_upload_raw(&gw_b.state, &upload_live_id)
+            .unwrap()
+            .is_some()
+    );
+    let (after_live_keys, _) =
+        query_multipart_keys(&gw_b.state, MP_PK_CHARGE, None, None, 16).unwrap();
+    assert!(after_live_keys.is_empty());
+    assert_eq!(
+        read_quota(&gw_b.state.s3_tables).unwrap(),
+        (1, charge_bytes)
+    );
+
+    // 2. Simulate gateway A crashing after chunk 1 of a second multi-chunk charge.
+    let crash_a = CrashInjectTable::new(mem.clone(), max_tx, 1);
+    let gw_a_crashed = build_gateway(crash_a, parts, max_spool_bytes, 64);
+    let orphan_upload = sample_upload(&hex_id(0xfe02), Phase::Open, None);
+    let (o_item, _) = build_upload_item(&orphan_upload, ttl).unwrap();
+    let orphan_extra = vec![TransactWriteAction::Put {
+        table_id: gw_a_crashed.state.s3_tables.uploads,
+        item: o_item,
+        condition: Some(missing_cond("upload_id")),
+    }];
+    assert!(
+        charge_with_tx_limit(&gw_a_crashed.state, 1, charge_bytes, orphan_extra, max_tx).is_err()
+    );
+    drop(gw_a_crashed);
+
+    let (orphan_keys, _) = query_multipart_keys(&gw_b.state, MP_PK_CHARGE, None, None, 16).unwrap();
+    assert_eq!(orphan_keys.len(), 1);
+    let orphan_res = load_charge_reservation(&gw_b.state, &orphan_keys[0])
+        .unwrap()
+        .unwrap();
+
+    // Before lease expiry, gateway B still skips it.
+    cleanup_state_at(&gw_b.state, orphan_res.value.lease_expires_ms - 1).unwrap();
+    assert!(
+        load_charge_reservation(&gw_b.state, &orphan_keys[0])
+            .unwrap()
+            .is_some()
+    );
+
+    // Once lease expires, gateway B reclaims the orphaned reservation cleanly.
+    cleanup_state_at(&gw_b.state, orphan_res.value.lease_expires_ms).unwrap();
+    let (final_keys, _) = query_multipart_keys(&gw_b.state, MP_PK_CHARGE, None, None, 16).unwrap();
+    assert!(final_keys.is_empty());
+    assert_eq!(
+        read_quota(&gw_b.state.s3_tables).unwrap(),
+        (1, charge_bytes)
+    );
+    // Gateway B's own live staging quota is completely untouched.
+    assert_eq!(gw_b.state.quota.used(), gw_b_live_staging);
 }
