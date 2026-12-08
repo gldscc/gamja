@@ -27,8 +27,8 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     sync::{
-        Arc, Barrier,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+        atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -154,21 +154,155 @@ impl SlabPort for InMemSlab {
     }
 }
 
-/// Configurable `KvDurabilityPort` used to inject deterministic barriers into `before_write`
+/// Deterministic bounded handshake coordinating two concurrent commits on the same store.
+///
+/// 1. Worker 1 pauses in `before_write(first_scope)` and signals `first_paused`.
+/// 2. Worker 2 waits for `first_paused`, signals `second_dispatching`, and invokes `commit_tx`.
+/// 3. Worker 1 waits on `cv` for `second_dispatching`, then waits up to `settle_window` for
+///    `competing_published`. If per-store serialization were missing, Worker 2 would immediately
+///    overtake Worker 1, publish first, and wake Worker 1 in `after_commit(second_scope)` to
+///    force reverse publication deterministically.
+struct CompetingCommitHandshake {
+    first_scope: u64,
+    second_scope: u64,
+    settle_window: Duration,
+    state: Mutex<HandshakeState>,
+    cv: Condvar,
+}
+
+#[derive(Default)]
+struct HandshakeState {
+    first_paused: bool,
+    first_resumed: bool,
+    second_dispatching: bool,
+    competing_overtook: bool,
+}
+
+impl CompetingCommitHandshake {
+    fn new(first_scope: u64, second_scope: u64, settle_window: Duration) -> Self {
+        Self {
+            first_scope,
+            second_scope,
+            settle_window,
+            state: Mutex::new(HandshakeState::default()),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn wait_for_first_paused_then_signal_second(&self) {
+        let mut st = self.state.lock();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !st.first_paused {
+            assert!(
+                !self.cv.wait_until(&mut st, deadline).timed_out(),
+                "timed out waiting for first commit (scope {}) to pause in before_write",
+                self.first_scope,
+            );
+        }
+        st.second_dispatching = true;
+        self.cv.notify_all();
+    }
+
+    fn pause_first_in_before_write(&self) -> Result<()> {
+        let mut st = self.state.lock();
+        st.first_paused = true;
+        self.cv.notify_all();
+
+        let dispatch_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !st.second_dispatching {
+            if self.cv.wait_until(&mut st, dispatch_deadline).timed_out() {
+                st.first_resumed = true;
+                return Err(Error::conflict(
+                    "timed out waiting for competing commit worker to dispatch",
+                ));
+            }
+        }
+
+        // Wait up to `settle_window` for a competing commit to overtake us. If per-store
+        // serialization is missing, `note_second_published` wakes us immediately once the
+        // competing commit has published, forcing reverse publication order.
+        let settle_deadline = std::time::Instant::now() + self.settle_window;
+        while !st.competing_overtook {
+            if self.cv.wait_until(&mut st, settle_deadline).timed_out() {
+                break;
+            }
+        }
+        st.first_resumed = true;
+        Ok(())
+    }
+
+    fn note_second_published(&self) {
+        let mut st = self.state.lock();
+        if st.first_paused && !st.first_resumed {
+            st.competing_overtook = true;
+            self.cv.notify_all();
+        }
+    }
+
+    fn competing_overtook(&self) -> bool {
+        self.state.lock().competing_overtook
+    }
+}
+
+/// Bounded 2-party rendezvous that fails promptly with a clear error instead of hanging
+/// if a global lock regression prevents two independent shards from publishing concurrently.
+struct TimedRendezvous {
+    timeout: Duration,
+    state: Mutex<RendezvousState>,
+    cv: Condvar,
+}
+
+#[derive(Default)]
+struct RendezvousState {
+    arrived: usize,
+    timed_out: bool,
+}
+
+impl TimedRendezvous {
+    fn new(timeout: Duration) -> Self {
+        Self {
+            timeout,
+            state: Mutex::new(RendezvousState::default()),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn arrive(&self) -> Result<()> {
+        let mut st = self.state.lock();
+        st.arrived += 1;
+        if st.arrived >= 2 {
+            self.cv.notify_all();
+            return Ok(());
+        }
+        let deadline = std::time::Instant::now() + self.timeout;
+        while st.arrived < 2 && !st.timed_out {
+            if self.cv.wait_until(&mut st, deadline).timed_out() {
+                st.timed_out = true;
+                self.cv.notify_all();
+                return Err(Error::conflict(format!(
+                    "cross-shard commits failed to reach before_write concurrently within {:?} (global lock regression)",
+                    self.timeout
+                )));
+            }
+        }
+        if st.arrived >= 2 {
+            Ok(())
+        } else {
+            Err(Error::conflict(
+                "cross-shard rendezvous aborted after peer timed out",
+            ))
+        }
+    }
+}
+
+/// Configurable `KvDurabilityPort` used to inject deterministic handshakes into `before_write`
 /// and assert mutual exclusion + publication order per shard store.
 struct BarrierDurabilityPort {
     in_flight: AtomicUsize,
     max_in_flight: AtomicUsize,
     published_scopes: Mutex<Vec<u64>>,
-    hold_scope: Mutex<Option<HoldConfig>>,
-    parallel_barrier: Mutex<Option<Arc<Barrier>>>,
-}
-
-struct HoldConfig {
-    scope_id: u64,
-    entered_barrier: Arc<Barrier>,
-    second_started: Arc<AtomicBool>,
-    hold_duration: Duration,
+    handshake: Mutex<Option<Arc<CompetingCommitHandshake>>>,
+    parallel_rendezvous: Mutex<Option<Arc<TimedRendezvous>>>,
 }
 
 impl BarrierDurabilityPort {
@@ -177,33 +311,23 @@ impl BarrierDurabilityPort {
             in_flight: AtomicUsize::new(0),
             max_in_flight: AtomicUsize::new(0),
             published_scopes: Mutex::new(Vec::new()),
-            hold_scope: Mutex::new(None),
-            parallel_barrier: Mutex::new(None),
+            handshake: Mutex::new(None),
+            parallel_rendezvous: Mutex::new(None),
         }
     }
 
-    fn arm_hold(
-        &self,
-        scope_id: u64,
-        entered_barrier: Arc<Barrier>,
-        second_started: Arc<AtomicBool>,
-        hold_duration: Duration,
-    ) {
-        *self.hold_scope.lock() = Some(HoldConfig {
-            scope_id,
-            entered_barrier,
-            second_started,
-            hold_duration,
-        });
+    fn arm_handshake(&self, handshake: Arc<CompetingCommitHandshake>) {
+        *self.handshake.lock() = Some(handshake);
     }
 
-    fn arm_parallel_barrier(&self, barrier: Arc<Barrier>) {
-        *self.parallel_barrier.lock() = Some(barrier);
+    fn arm_parallel_rendezvous(&self, rendezvous: Arc<TimedRendezvous>) {
+        *self.parallel_rendezvous.lock() = Some(rendezvous);
     }
 
     fn reset_metrics(&self) {
         self.max_in_flight.store(0, Ordering::SeqCst);
         self.published_scopes.lock().clear();
+        *self.handshake.lock() = None;
     }
 
     fn max_in_flight(&self) -> usize {
@@ -220,34 +344,22 @@ impl KvDurabilityPort for BarrierDurabilityPort {
         let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
         self.max_in_flight.fetch_max(cur, Ordering::SeqCst);
 
-        let maybe_hold = {
-            let mut guard = self.hold_scope.lock();
-            if guard.as_ref().is_some_and(|h| h.scope_id == scope_id) {
-                guard.take()
-            } else {
-                None
-            }
-        };
-        if let Some(hold) = maybe_hold {
-            // Notify the second committing task that we are inside the storage commit phase.
-            hold.entered_barrier.wait();
-            // Wait until the second task has entered `commit_tx` and hold briefly so any missing
-            // per-store serialization would allow the second task to overtake and publish first.
-            let deadline = std::time::Instant::now() + Duration::from_secs(2);
-            while !hold.second_started.load(Ordering::Acquire)
-                && std::time::Instant::now() < deadline
-            {
-                std::thread::yield_now();
-            }
-            let hold_mu = Mutex::new(());
-            let hold_cv = Condvar::new();
-            let mut guard = hold_mu.lock();
-            let _ = hold_cv.wait_for(&mut guard, hold.hold_duration);
+        let maybe_hs = self
+            .handshake
+            .lock()
+            .as_ref()
+            .filter(|hs| hs.first_scope == scope_id)
+            .cloned();
+        if let Some(hs) = maybe_hs {
+            hs.pause_first_in_before_write()?;
         }
 
-        let maybe_parallel = self.parallel_barrier.lock().take();
-        if let Some(barrier) = maybe_parallel {
-            barrier.wait();
+        let maybe_rendezvous = self.parallel_rendezvous.lock().take();
+        if let Some(rendezvous) = maybe_rendezvous
+            && let Err(err) = rendezvous.arrive()
+        {
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            return Err(err);
         }
         Ok(())
     }
@@ -255,6 +367,15 @@ impl KvDurabilityPort for BarrierDurabilityPort {
     fn after_commit(&self, scope_id: u64, _new_generation: u64) -> Result<()> {
         self.published_scopes.lock().push(scope_id);
         self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        let maybe_hs = self
+            .handshake
+            .lock()
+            .as_ref()
+            .filter(|hs| hs.second_scope == scope_id)
+            .cloned();
+        if let Some(hs) = maybe_hs {
+            hs.note_second_published();
+        }
         Ok(())
     }
 }
@@ -495,36 +616,33 @@ async fn concurrent_commits_preserve_monotonic_seq_history_and_as_of_after_reope
         .await
         .unwrap();
 
-    // Hold tx1 inside `before_write` while tx2 attempts to commit concurrently and overtake it.
-    let entered = Arc::new(Barrier::new(2));
-    let second_started = Arc::new(AtomicBool::new(false));
-    durability.arm_hold(
+    // Pause tx1 inside `before_write` while tx2 attempts to commit concurrently and overtake it.
+    let handshake = Arc::new(CompetingCommitHandshake::new(
         tx1.0,
-        Arc::clone(&entered),
-        Arc::clone(&second_started),
-        Duration::from_millis(60),
-    );
+        tx2.0,
+        Duration::from_millis(150),
+    ));
+    durability.arm_handshake(Arc::clone(&handshake));
 
     let eng1 = Arc::clone(&cluster.engine);
     let eng2 = Arc::clone(&cluster.engine);
     let s1_commit = s1.clone();
     let s2_commit = s2.clone();
-    let entered_t2 = Arc::clone(&entered);
-    let second_started_t2 = Arc::clone(&second_started);
+    let hs_t2 = Arc::clone(&handshake);
 
     let h1 = tokio::task::spawn_blocking(move || {
         tokio::runtime::Handle::current().block_on(eng1.commit_tx(&s1_commit, tx1))
     });
     let h2 = tokio::task::spawn_blocking(move || {
-        entered_t2.wait();
-        second_started_t2.store(true, Ordering::Release);
+        hs_t2.wait_for_first_paused_then_signal_second();
         tokio::runtime::Handle::current().block_on(eng2.commit_tx(&s2_commit, tx2))
     });
 
     h1.await.unwrap().unwrap();
     h2.await.unwrap().unwrap();
 
-    // Verify strict mutual exclusion and publication order.
+    // Verify strict mutual exclusion and publication order (tx2 never overtook tx1).
+    assert!(!handshake.competing_overtook());
     assert_eq!(durability.max_in_flight(), 1);
     assert_eq!(durability.published_scopes(), vec![tx1.0, tx2.0]);
 
@@ -647,35 +765,32 @@ async fn concurrent_commits_reverse_arrival_chains_history_monotonically_after_r
         .await
         .unwrap();
 
-    // Force tx2 to enter the commit boundary first and hold while tx1 attempts to commit.
-    let entered = Arc::new(Barrier::new(2));
-    let second_started = Arc::new(AtomicBool::new(false));
-    durability.arm_hold(
+    // Force tx2 to enter the commit boundary first and pause while tx1 attempts to commit.
+    let handshake = Arc::new(CompetingCommitHandshake::new(
         tx2.0,
-        Arc::clone(&entered),
-        Arc::clone(&second_started),
-        Duration::from_millis(60),
-    );
+        tx1.0,
+        Duration::from_millis(150),
+    ));
+    durability.arm_handshake(Arc::clone(&handshake));
 
     let eng1 = Arc::clone(&cluster.engine);
     let eng2 = Arc::clone(&cluster.engine);
     let s1_commit = s1.clone();
     let s2_commit = s2.clone();
-    let entered_t1 = Arc::clone(&entered);
-    let second_started_t1 = Arc::clone(&second_started);
+    let hs_t1 = Arc::clone(&handshake);
 
     let h2 = tokio::task::spawn_blocking(move || {
         tokio::runtime::Handle::current().block_on(eng2.commit_tx(&s2_commit, tx2))
     });
     let h1 = tokio::task::spawn_blocking(move || {
-        entered_t1.wait();
-        second_started_t1.store(true, Ordering::Release);
+        hs_t1.wait_for_first_paused_then_signal_second();
         tokio::runtime::Handle::current().block_on(eng1.commit_tx(&s1_commit, tx1))
     });
 
     h2.await.unwrap().unwrap();
     h1.await.unwrap().unwrap();
 
+    assert!(!handshake.competing_overtook());
     assert_eq!(durability.max_in_flight(), 1);
     assert_eq!(durability.published_scopes(), vec![tx2.0, tx1.0]);
 
@@ -795,32 +910,29 @@ async fn concurrent_cow_branch_commits_preserve_overlay_history_and_reopen_parit
         .await
         .unwrap();
 
-    let entered = Arc::new(Barrier::new(2));
-    let second_started = Arc::new(AtomicBool::new(false));
-    durability.arm_hold(
+    let handshake = Arc::new(CompetingCommitHandshake::new(
         tx1.0,
-        Arc::clone(&entered),
-        Arc::clone(&second_started),
-        Duration::from_millis(60),
-    );
+        tx2.0,
+        Duration::from_millis(150),
+    ));
+    durability.arm_handshake(Arc::clone(&handshake));
 
     let eng1 = Arc::clone(&cluster.engine);
     let eng2 = Arc::clone(&cluster.engine);
-    let entered_t2 = Arc::clone(&entered);
-    let second_started_t2 = Arc::clone(&second_started);
+    let hs_t2 = Arc::clone(&handshake);
 
     let h1 = tokio::task::spawn_blocking(move || {
         tokio::runtime::Handle::current().block_on(eng1.commit_tx(&sc1, tx1))
     });
     let h2 = tokio::task::spawn_blocking(move || {
-        entered_t2.wait();
-        second_started_t2.store(true, Ordering::Release);
+        hs_t2.wait_for_first_paused_then_signal_second();
         tokio::runtime::Handle::current().block_on(eng2.commit_tx(&sc2, tx2))
     });
 
     h1.await.unwrap().unwrap();
     h2.await.unwrap().unwrap();
 
+    assert!(!handshake.competing_overtook());
     assert_eq!(durability.max_in_flight(), 1);
     assert_eq!(durability.published_scopes(), vec![tx1.0, tx2.0]);
     assert_eq!(
@@ -974,17 +1086,18 @@ async fn cross_shard_commits_run_in_parallel_without_global_lock_contention() {
         .await
         .unwrap();
 
-    // Arm a 2-party barrier across both distinct shards' `before_write`.
-    // Passing this barrier proves commits on different shards run truly in parallel.
-    let barrier = Arc::new(Barrier::new(2));
+    // Arm a bounded 2-party rendezvous across both distinct shards' `before_write`.
+    // Passing this rendezvous proves commits on different shards run truly in parallel;
+    // any global lock regression fails promptly on timeout instead of deadlocking.
+    let rendezvous = Arc::new(TimedRendezvous::new(Duration::from_secs(2)));
     cluster
         .router
         .durability_for(&main_store)
-        .arm_parallel_barrier(Arc::clone(&barrier));
+        .arm_parallel_rendezvous(Arc::clone(&rendezvous));
     cluster
         .router
         .durability_for(&other_store)
-        .arm_parallel_barrier(Arc::clone(&barrier));
+        .arm_parallel_rendezvous(Arc::clone(&rendezvous));
 
     let eng1 = Arc::clone(&cluster.engine);
     let eng2 = Arc::clone(&cluster.engine);
@@ -1008,4 +1121,16 @@ async fn cross_shard_commits_run_in_parallel_without_global_lock_contention() {
 
     h1.await.unwrap().unwrap();
     h2.await.unwrap().unwrap();
+}
+
+#[test]
+fn timed_rendezvous_fails_promptly_when_peer_cannot_arrive() {
+    let rendezvous = TimedRendezvous::new(Duration::from_millis(50));
+    let start = std::time::Instant::now();
+    let err = rendezvous.arrive().unwrap_err();
+    assert!(matches!(err, Error::Conflict(_)), "got {err:?}");
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "timed rendezvous must fail promptly instead of hanging",
+    );
 }
