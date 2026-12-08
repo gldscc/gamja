@@ -11,17 +11,30 @@ pub const SCAN_PAGE: usize = crate::tree::MAX_SCAN;
 pub trait AsScanPage {
     /// Borrow the underlying [`ScanPage`].
     fn as_scan_page(&self) -> &ScanPage;
+
+    /// Truncate the page to the leading `len` matching entries and clear `next_cursor`
+    /// when a fetched page crosses the requested prefix boundary.
+    fn truncate_to_prefix(&mut self, len: usize);
 }
 
 impl AsScanPage for Scan {
     fn as_scan_page(&self) -> &ScanPage {
         self
     }
+
+    fn truncate_to_prefix(&mut self, len: usize) {
+        self.truncate_to_prefix_boundary(len);
+    }
 }
 
 impl AsScanPage for ScanPage {
     fn as_scan_page(&self) -> &ScanPage {
         self
+    }
+
+    fn truncate_to_prefix(&mut self, len: usize) {
+        self.entries.truncate(len);
+        self.next_cursor = None;
     }
 }
 
@@ -100,14 +113,19 @@ where
         }
     }
 
-    fn record_next_cursor(&mut self, scan_page: &ScanPage) -> Result<bool> {
-        let next = scan_page.next_cursor.clone();
-        if let (Some(prev), Some(curr)) = (&self.cursor, &next)
+    fn validate_cursor_progress(&mut self, candidate: Option<&[u8]>) -> Result<()> {
+        if let (Some(prev), Some(curr)) = (self.cursor.as_deref(), candidate)
             && curr <= prev
         {
             self.done = true;
             return Err(Error::Corruption("non-advancing prefix scan cursor".into()));
         }
+        Ok(())
+    }
+
+    fn record_next_cursor(&mut self, scan_page: &ScanPage) -> Result<bool> {
+        self.validate_cursor_progress(scan_page.next_cursor.as_deref())?;
+        let next = scan_page.next_cursor.clone();
         let has_more = next.is_some();
         self.cursor = next;
         Ok(has_more)
@@ -161,27 +179,53 @@ where
         }
     }
 
-    /// Fetch the next full page of entries matching `prefix` for batch-oriented callers.
+    /// Fetch the next bounded page of entries matching `prefix` for batch-oriented callers.
+    ///
+    /// Enforces the exact same prefix boundary as item iteration: entries at or after the first
+    /// non-matching key are truncated from the returned page, its `next_cursor` is cleared,
+    /// `self.cursor` advances to the final matching key, and subsequent calls return `Ok(None)`.
     pub fn next_page(&mut self) -> Result<Option<P>> {
         if self.done {
             return Ok(None);
         }
         self.current = None;
         self.offset = 0;
-        let page = self
+        let mut page = self
             .fetch
             .fetch_page(self.cursor.as_deref(), self.page_size)?;
-        let scan_page = page.as_scan_page();
-        if scan_page.entries.is_empty() || !scan_page.entries[0].0.starts_with(self.prefix) {
+        let (matching_len, total_len) = {
+            let scan_page = page.as_scan_page();
+            let matching_len = scan_page
+                .entries
+                .iter()
+                .take_while(|(k, _)| k.starts_with(self.prefix))
+                .count();
+            (matching_len, scan_page.entries.len())
+        };
+        if matching_len == 0 {
             self.done = true;
             return Ok(None);
         }
-        let all_match = scan_page
-            .entries
-            .iter()
-            .all(|(k, _)| k.starts_with(self.prefix));
-        let has_more = self.record_next_cursor(scan_page)?;
-        if !all_match || !has_more {
+        if matching_len < total_len {
+            let last_matching_key = {
+                let scan_page = page.as_scan_page();
+                self.validate_cursor_progress(scan_page.next_cursor.as_deref())?;
+                let last_key = scan_page.entries[matching_len - 1].0.as_slice();
+                self.validate_cursor_progress(Some(last_key))?;
+                last_key.to_vec()
+            };
+            self.cursor = Some(last_matching_key);
+            self.done = true;
+            page.truncate_to_prefix(matching_len);
+            return Ok(Some(page));
+        }
+        let has_more = {
+            let scan_page = page.as_scan_page();
+            let last_key = scan_page.entries[matching_len - 1].0.as_slice();
+            self.validate_cursor_progress(Some(last_key))?;
+            self.record_next_cursor(scan_page)?
+        };
+        if !has_more {
             self.done = true;
         }
         Ok(Some(page))
@@ -307,6 +351,16 @@ mod tests {
                 visited, expected,
                 "visit mismatch for page_size={page_size}"
             );
+            let mut batched = Vec::new();
+            let mut pages = snap.scan_prefix_iter(b"p/", page_size);
+            while let Some(page) = pages.next_page()? {
+                assert!(page.entries.iter().all(|(k, _)| k.starts_with(b"p/")));
+                batched.extend(page.entries.iter().cloned());
+            }
+            assert_eq!(
+                batched, expected,
+                "next_page mismatch for page_size={page_size}"
+            );
         }
 
         // 4. Early stop does not fetch subsequent pages.
@@ -370,6 +424,175 @@ mod tests {
         .collect::<Result<Vec<_>>>()
         .expect_err("non-advancing cursor must fail closed");
         assert!(matches!(err, Error::Corruption(_)));
+
+        Ok(())
+    }
+
+    #[test]
+    fn next_page_enforces_prefix_boundary_and_cursor_invariants() -> Result<()> {
+        // 1. Mixed single page: truncates at first non-matching key, clears next_cursor,
+        //    advances cursor to final matching key, and terminates cleanly.
+        let calls = AtomicUsize::new(0);
+        let mut mixed_single =
+            PageCursorIter::from_fetcher(b"p/", 3, |after: Option<&[u8]>, _: usize| {
+                let n = calls.fetch_add(1, Ordering::AcqRel);
+                assert_eq!(n, 0, "must not fetch after mixed boundary page");
+                assert!(after.is_none());
+                Ok(ScanPage {
+                    entries: vec![
+                        (b"p/a".to_vec(), b"1".to_vec()),
+                        (b"p/b".to_vec(), b"2".to_vec()),
+                        (b"q/outside".to_vec(), b"x".to_vec()),
+                    ],
+                    next_cursor: Some(b"q/outside".to_vec()),
+                })
+            });
+        let page = mixed_single
+            .next_page()?
+            .expect("leading matching entries must be returned");
+        assert_eq!(
+            page.entries,
+            vec![
+                (b"p/a".to_vec(), b"1".to_vec()),
+                (b"p/b".to_vec(), b"2".to_vec()),
+            ]
+        );
+        assert!(page.next_cursor.is_none());
+        assert_eq!(mixed_single.cursor.as_deref(), Some(b"p/b".as_slice()));
+        assert!(mixed_single.done);
+        assert!(mixed_single.next_page()?.is_none());
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+
+        // 2. Multi-page scan crossing prefix boundary on page 2: zero skipped matches,
+        //    zero out-of-prefix entries exposed, and identical results to item iteration.
+        fn make_multi_mixed(
+            counter: &AtomicUsize,
+        ) -> PageCursorIter<'static, ScanPage, impl PageFetcher<ScanPage> + '_> {
+            PageCursorIter::from_fetcher(b"p/", 2, move |after: Option<&[u8]>, _: usize| {
+                match counter.fetch_add(1, Ordering::AcqRel) {
+                    0 => {
+                        assert!(after.is_none());
+                        Ok(ScanPage {
+                            entries: vec![
+                                (b"p/a".to_vec(), b"1".to_vec()),
+                                (b"p/b".to_vec(), b"2".to_vec()),
+                            ],
+                            next_cursor: Some(b"p/b".to_vec()),
+                        })
+                    }
+                    1 => {
+                        assert_eq!(after, Some(b"p/b".as_slice()));
+                        Ok(ScanPage {
+                            entries: vec![
+                                (b"p/c".to_vec(), b"3".to_vec()),
+                                (b"q/outside".to_vec(), b"x".to_vec()),
+                            ],
+                            next_cursor: Some(b"q/outside".to_vec()),
+                        })
+                    }
+                    _ => panic!("unexpected extra page fetch"),
+                }
+            })
+        }
+        let batch_calls = AtomicUsize::new(0);
+        let mut batch_iter = make_multi_mixed(&batch_calls);
+        let mut batch_entries = Vec::new();
+        while let Some(page) = batch_iter.next_page()? {
+            assert!(page.entries.iter().all(|(k, _)| k.starts_with(b"p/")));
+            batch_entries.extend(page.entries);
+        }
+        assert_eq!(batch_iter.cursor.as_deref(), Some(b"p/c".as_slice()));
+        assert!(batch_iter.done);
+        assert_eq!(batch_calls.load(Ordering::Acquire), 2);
+
+        let item_calls = AtomicUsize::new(0);
+        let item_entries: Vec<_> = make_multi_mixed(&item_calls).collect::<Result<Vec<_>>>()?;
+        assert_eq!(batch_entries, item_entries);
+        assert_eq!(
+            batch_entries,
+            vec![
+                (b"p/a".to_vec(), b"1".to_vec()),
+                (b"p/b".to_vec(), b"2".to_vec()),
+                (b"p/c".to_vec(), b"3".to_vec()),
+            ]
+        );
+
+        // 3. First key outside prefix terminates immediately with zero entries exposed.
+        let mut out_of_prefix =
+            PageCursorIter::from_fetcher(b"p/", 2, |_: Option<&[u8]>, _: usize| {
+                Ok(ScanPage {
+                    entries: vec![(b"q/outside".to_vec(), b"x".to_vec())],
+                    next_cursor: Some(b"q/outside".to_vec()),
+                })
+            });
+        assert!(out_of_prefix.next_page()?.is_none());
+        assert!(out_of_prefix.done);
+
+        // 4. Non-advancing next_cursor on a full matching page fails closed.
+        let mut non_advancing =
+            PageCursorIter::from_fetcher(b"p/", 1, |_: Option<&[u8]>, _: usize| {
+                Ok(ScanPage {
+                    entries: vec![(b"p/a".to_vec(), b"1".to_vec())],
+                    next_cursor: Some(b"p/a".to_vec()),
+                })
+            });
+        assert!(non_advancing.next_page()?.is_some());
+        let err = non_advancing
+            .next_page()
+            .expect_err("non-advancing cursor must fail closed");
+        assert!(matches!(err, Error::Corruption(_)));
+        assert!(non_advancing.done);
+        assert!(non_advancing.next_page()?.is_none());
+
+        // 5. Non-advancing next_cursor on a mixed page fails closed.
+        let mixed_bad_cursor_calls = AtomicUsize::new(0);
+        let mut mixed_bad_cursor =
+            PageCursorIter::from_fetcher(b"p/", 2, |_: Option<&[u8]>, _: usize| {
+                match mixed_bad_cursor_calls.fetch_add(1, Ordering::AcqRel) {
+                    0 => Ok(ScanPage {
+                        entries: vec![(b"p/b".to_vec(), b"2".to_vec())],
+                        next_cursor: Some(b"p/b".to_vec()),
+                    }),
+                    _ => Ok(ScanPage {
+                        entries: vec![
+                            (b"p/c".to_vec(), b"3".to_vec()),
+                            (b"q/outside".to_vec(), b"x".to_vec()),
+                        ],
+                        next_cursor: Some(b"p/b".to_vec()),
+                    }),
+                }
+            });
+        assert!(mixed_bad_cursor.next_page()?.is_some());
+        let err = mixed_bad_cursor
+            .next_page()
+            .expect_err("non-advancing cursor on mixed page must fail closed");
+        assert!(matches!(err, Error::Corruption(_)));
+        assert!(mixed_bad_cursor.done);
+
+        // 6. Regressive matching key on a mixed page fails closed even when next_cursor is None.
+        let regressive_calls = AtomicUsize::new(0);
+        let mut regressive_mixed =
+            PageCursorIter::from_fetcher(b"p/", 2, |_: Option<&[u8]>, _: usize| {
+                match regressive_calls.fetch_add(1, Ordering::AcqRel) {
+                    0 => Ok(ScanPage {
+                        entries: vec![(b"p/b".to_vec(), b"2".to_vec())],
+                        next_cursor: Some(b"p/b".to_vec()),
+                    }),
+                    _ => Ok(ScanPage {
+                        entries: vec![
+                            (b"p/a".to_vec(), b"1".to_vec()),
+                            (b"q/outside".to_vec(), b"x".to_vec()),
+                        ],
+                        next_cursor: None,
+                    }),
+                }
+            });
+        assert!(regressive_mixed.next_page()?.is_some());
+        let err = regressive_mixed
+            .next_page()
+            .expect_err("regressive matching key on mixed page must fail closed");
+        assert!(matches!(err, Error::Corruption(_)));
+        assert!(regressive_mixed.done);
 
         Ok(())
     }
