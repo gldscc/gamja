@@ -238,4 +238,9 @@ pub mod lambda {
     pub const TAG_RESOURCE: &str = "lambda:TagResource";
     pub const UNTAG_RESOURCE: &str = "lambda:UntagResource";
     pub const LIST_TAGS: &str = "lambda:ListTags";
+    pub const PUT_FUNCTION_EVENT_INVOKE_CONFIG: &str = "lambda:PutFunctionEventInvokeConfig";
+    pub const GET_FUNCTION_EVENT_INVOKE_CONFIG: &str = "lambda:GetFunctionEventInvokeConfig";
+    pub const UPDATE_FUNCTION_EVENT_INVOKE_CONFIG: &str = "lambda:UpdateFunctionEventInvokeConfig";
+    pub const DELETE_FUNCTION_EVENT_INVOKE_CONFIG: &str = "lambda:DeleteFunctionEventInvokeConfig";
+    pub const LIST_FUNCTION_EVENT_INVOKE_CONFIGS: &str = "lambda:ListFunctionEventInvokeConfigs";
 }

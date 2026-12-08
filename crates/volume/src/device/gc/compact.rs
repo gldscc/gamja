@@ -74,7 +74,7 @@ impl Group {
     ///    slots reference `current_bank` and generations `>= max_retired_at`.
     pub(crate) fn reclaim_closed_segments_online(
         &mut self,
-        segments: &[SegmentRef],
+        segments: &mut [SegmentRef],
     ) -> Result<OnlineReclaimStats> {
         self.healthy()?;
         self.rollback_uncommitted()?;

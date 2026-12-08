@@ -302,8 +302,8 @@ mod tests {
 
     #[test]
     fn truncate_truncates_on_disk() -> Result<()> {
-        let path =
-            std::env::temp_dir().join(format!("gamja-framed-log-trunc-{}.bin", std::process::id()));
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("framed-log-trunc.bin");
         {
             let mut file = OpenOptions::new()
                 .create(true)
@@ -314,7 +314,6 @@ mod tests {
             truncate(&file, 4)?;
         }
         let content = crate::fs::read_bounded(&path, 64)?;
-        let _ = std::fs::remove_file(&path);
         assert_eq!(content, b"0123");
         Ok(())
     }

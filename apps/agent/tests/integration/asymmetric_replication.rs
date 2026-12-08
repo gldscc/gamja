@@ -2,7 +2,9 @@
 //! Tier 2 `RS(2,1)` / `LRC(12,2,2)` repair, auto-seal, and orphan GC durability tests.
 #![allow(clippy::disallowed_methods)]
 
-use super::{ProcessGuard, env_cfg, free_addrs, gid, http_get, make_target, rid, sign_leaf};
+use super::{
+    ProcessGuard, bind_ephemeral_listeners, env_cfg, gid, http_get, make_target, rid, sign_leaf,
+};
 use contracts::{
     agent::{AgentAdmin, SealSegmentRequest},
     block::{Access, Attachment, BlockAdmin, BlockOwner, SECTOR_BYTES, VolumeId},
@@ -508,34 +510,54 @@ fn three_node_daemon_mtls_quorum_sigkill_catchup_rs_bitrot_heal_and_auth() {
     let (_, bad_ca) = CaAuthority::generate("untrusted", now).unwrap();
     let (rog_c, rog_k) = sign_leaf(&bad_ca, now, 20, PeerRole::Agent, "rogue").unwrap();
 
-    let a = free_addrs(3);
-    let ps: [&[(usize, SocketAddr)]; 3] = [
-        &[(2, a[1]), (3, a[2])],
-        &[(1, a[0]), (3, a[2])],
-        &[(1, a[0]), (2, a[1])],
-    ];
-    let ns: Vec<_> = (0..3)
-        .map(|i| {
-            prep_node(
-                dir.path(),
-                i + 1,
-                if i == 0 { "primary" } else { "follower" },
-                a[i],
-                csi_w,
-                ps[i],
-                Some(&ndirs[i]),
-                64 << 20,
-            )
-        })
-        .collect();
+    let l1 = bind_ephemeral_listeners(1).pop().unwrap();
+    let a0 = l1.addr();
+    let ephemeral = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+    let placeholder_peer = SocketAddr::from((Ipv4Addr::LOCALHOST, 1));
     let tls_adm = (ca_pem.as_slice(), adm_c.as_slice(), adm_k.as_slice());
-    let (mut p2, mut p3) = (
-        ProcessGuard::spawn(&ns[1].cfg_path),
-        ProcessGuard::spawn(&ns[2].cfg_path),
+
+    // Start follower daemons on `:0` first and discover their live OS-bound addresses
+    // before wiring the primary, eliminating any drop-then-rebind TOCTOU window on
+    // startup or SIGKILL restart.
+    let n3 = prep_node(
+        dir.path(),
+        3,
+        "follower",
+        ephemeral,
+        csi_w,
+        &[(1, a0), (2, placeholder_peer)],
+        Some(&ndirs[2]),
+        64 << 20,
     );
-    p2.wait_ready(a[1], tls_adm);
-    p3.wait_ready(a[2], tls_adm);
-    let primary = AgentNode::start(ns[0].config.clone()).unwrap();
+    let mut p3 = ProcessGuard::spawn(&n3.cfg_path);
+    let a2 = p3.wait_ready_ephemeral(tls_adm);
+
+    let n2 = prep_node(
+        dir.path(),
+        2,
+        "follower",
+        ephemeral,
+        csi_w,
+        &[(1, a0), (3, a2)],
+        Some(&ndirs[1]),
+        64 << 20,
+    );
+    let mut p2 = ProcessGuard::spawn(&n2.cfg_path);
+    let a1 = p2.wait_ready_ephemeral(tls_adm);
+
+    let n1 = prep_node(
+        dir.path(),
+        1,
+        "primary",
+        a0,
+        csi_w,
+        &[(2, a1), (3, a2)],
+        Some(&ndirs[0]),
+        64 << 20,
+    );
+    let ns = [n1, n2, n3];
+    let a = [a0, a1, a2];
+    let primary = AgentNode::start_with_listener(ns[0].config.clone(), l1).unwrap();
 
     let mk_adm =
         |addr| AgentClient::with_tls(ClientConfig::mtls(addr), &ca_pem, &adm_c, &adm_k).unwrap();
@@ -629,9 +651,9 @@ fn three_node_daemon_mtls_quorum_sigkill_catchup_rs_bitrot_heal_and_auth() {
     let ob = adm1.replication_status().unwrap().unwrap().committed_order;
     assert!(ob > oa);
     let mut p3 = ProcessGuard::spawn(&ns[2].cfg_path);
-    p3.wait_ready(a[2], tls_adm);
+    let a2_restarted = p3.wait_ready_ephemeral(tls_adm);
     assert_eq!(
-        mk_adm(a[2])
+        mk_adm(a2_restarted)
             .replication_status()
             .unwrap()
             .unwrap()
@@ -867,7 +889,11 @@ fn tier2_auto_seal_orphan_gc_real_tcp_and_prometheus_metrics() {
         .is_err()
     );
 
-    let a = free_addrs(4);
+    let listeners = bind_ephemeral_listeners(4);
+    let a: Vec<SocketAddr> = listeners
+        .iter()
+        .map(transport::PreboundListener::addr)
+        .collect();
     let ec_cfg = EcSettings {
         auto_seal_enabled: true,
         auto_seal_interval_secs: 60,
@@ -902,10 +928,13 @@ fn tier2_auto_seal_orphan_gc_real_tcp_and_prometheus_metrics() {
             f
         })
         .collect();
+    let mut listener_iter = listeners.into_iter();
+    let l0 = listener_iter.next().unwrap();
     let mut fols: Vec<_> = (1..4)
-        .map(|i| Some(AgentNode::start(fixes[i].config.clone()).unwrap()))
+        .zip(listener_iter)
+        .map(|(i, l)| Some(AgentNode::start_with_listener(fixes[i].config.clone(), l).unwrap()))
         .collect();
-    let primary = AgentNode::start(fixes[0].config.clone()).unwrap();
+    let primary = AgentNode::start_with_listener(fixes[0].config.clone(), l0).unwrap();
     let maddr = primary.metrics_addr().unwrap();
 
     let exp = pat(60 * 1024, 0x6d);

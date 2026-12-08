@@ -14,6 +14,7 @@ http-mtls = ["http-server", "dep:arc-swap", "dep:pki", "dep:tokio-rustls"]
 [dependencies]
 arc-swap = { workspace = true, optional = true }
 auth = { path = "../auth", optional = true }
+blake3.workspace = true
 bytes = { workspace = true, optional = true }
 contracts = { path = "../contracts", features = ["control", "table"] }
 http = { workspace = true, optional = true }

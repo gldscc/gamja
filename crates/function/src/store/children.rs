@@ -9,7 +9,9 @@ use super::{
 use crate::{
     LambdaError, LambdaResult,
     ports::CleanupIntent,
-    record::{AliasRecord, FunctionRecord, FunctionVersionRecord, VersionRef},
+    record::{
+        AliasRecord, EventInvokeConfigRecord, FunctionRecord, FunctionVersionRecord, VersionRef,
+    },
 };
 
 impl PlatformFunctionMetadataStore {
@@ -81,10 +83,12 @@ impl PlatformFunctionMetadataStore {
         }
         // A concurrent alias write changes the parent etag and invalidates the scan.
         let intent = key.cleanup_intent(vec![row.record.code.blob_key.clone()], vec![version])?;
+        let cfg_key = key.event_invoke_config(self, &version.to_string());
         let committed = self.transact(
             vec![
                 self.versions
                     .delete(version_key, Some(row.cas(&row.record.revision_id))),
+                self.event_invoke_configs.delete(cfg_key, None),
                 self.enqueue_cleanup(&intent)?,
             ],
             self.replace_parent(key, parent, &parent.record)?,
@@ -112,14 +116,23 @@ impl PlatformFunctionMetadataStore {
             capacity - versions.items.len(),
             |_| true,
         )?;
-        if versions.has_more || aliases.has_more {
+        let configs = self.event_invoke_configs.page::<EventInvokeConfigRecord>(
+            &self.client,
+            &key.child_partition,
+            None,
+            capacity - versions.items.len() - aliases.items.len(),
+            |_| true,
+        )?;
+        if versions.has_more || aliases.has_more || configs.has_more {
             // A series of independent deletes cannot fulfill the one-commit port contract.
             return Err(LambdaError::ResourceConflict(format!(
-                "Delete published versions or aliases before deleting a function with more than {capacity} children"
+                "Delete published versions or aliases (or event invoke configs) before deleting a function with more than {capacity} children"
             )));
         }
 
-        let mut actions = Vec::with_capacity(versions.items.len() + aliases.items.len() + 1);
+        let mut actions = Vec::with_capacity(
+            versions.items.len() + aliases.items.len() + configs.items.len() + 1,
+        );
         let mut deleted_blob_keys = vec![parent.record.code.blob_key.clone()];
         let mut deleted_versions = Vec::with_capacity(versions.items.len());
         for version in versions.items {
@@ -132,6 +145,12 @@ impl PlatformFunctionMetadataStore {
         }
         for alias in aliases.items {
             actions.push(self.aliases.delete(key.alias(self, &alias.name), None));
+        }
+        for config in configs.items {
+            actions.push(
+                self.event_invoke_configs
+                    .delete(key.event_invoke_config(self, &config.qualifier), None),
+            );
         }
         let intent = key.cleanup_intent(deleted_blob_keys, deleted_versions)?;
         actions.push(self.enqueue_cleanup(&intent)?);

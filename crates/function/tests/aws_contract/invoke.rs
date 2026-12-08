@@ -129,14 +129,26 @@ async fn dry_run_and_event_never_reach_the_runtime() {
         "ResourceNotFoundException",
     )
     .await;
-    let message = h
-        .expect_error(
-            typed(INVOKE, "Event"),
-            400,
-            "InvalidParameterValueException",
-        )
-        .await;
-    assert!(message.contains("Asynchronous invocation"), "{message}");
+    let event_req = with_header(typed(INVOKE, "Event"), "x-amz-log-type", "Tail");
+    let event_resp = h.send(event_req).await;
+    assert_eq!(event_resp.status, 202);
+    assert!(event_resp.body.is_empty());
+    assert_eq!(header(&event_resp, "x-amzn-requestid"), Some("req-1"));
+    assert_eq!(header(&event_resp, "x-amz-log-result"), None);
+    let enqueued = h.async_queue.enqueued.lock().pop().unwrap();
+    assert_eq!(enqueued.request_id, "req-1");
+    assert_eq!(enqueued.namespace, NS);
+    assert_eq!(enqueued.function_name, "fn");
+    assert_eq!(enqueued.qualifier, None);
+    assert_eq!(enqueued.payload, "{}");
+    assert_eq!(enqueued.attempt, 0);
+
+    h.expect_error(
+        typed(&format!("{INVOKE}?Qualifier=9"), "Event"),
+        404,
+        "ResourceNotFoundException",
+    )
+    .await;
     h.expect_error(
         typed(INVOKE, "Other"),
         400,
@@ -144,6 +156,33 @@ async fn dry_run_and_event_never_reach_the_runtime() {
     )
     .await;
     assert!(h.runtime.calls.lock().is_empty());
+}
+
+#[tokio::test]
+async fn event_invocation_enforces_256_kib_limit_and_json_validation() {
+    let h = Harness::new();
+    h.create("fn").await;
+    let event_with_body = |body: String| {
+        with_header(
+            raw_request(Method::POST, INVOKE, body),
+            "x-amz-invocation-type",
+            "Event",
+        )
+    };
+    let at_limit = format!("\"{}\"", "a".repeat(262_142));
+    assert_eq!(at_limit.len(), 262_144);
+    assert_eq!(h.send(event_with_body(at_limit)).await.status, 202);
+
+    let over_limit = format!("\"{}\"", "a".repeat(262_143));
+    assert_eq!(over_limit.len(), 262_145);
+    h.expect_error(event_with_body(over_limit), 413, "RequestTooLargeException")
+        .await;
+    h.expect_error(
+        event_with_body("{not-json".into()),
+        400,
+        "InvalidParameterValueException",
+    )
+    .await;
 }
 
 #[tokio::test]

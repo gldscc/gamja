@@ -112,6 +112,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "streaming",
+ "tempfile",
  "tokio",
  "transport",
  "url",
@@ -227,11 +228,13 @@ dependencies = [
  "model",
  "parking_lot 0.13.0",
  "pool",
+ "rdb",
  "replication",
  "s3",
  "s3s",
  "serde",
  "serde_json",
+ "sqs",
  "table",
  "tempfile",
  "tokio",
@@ -1228,12 +1231,14 @@ dependencies = [
  "http-body-util",
  "hyper",
  "model",
+ "parking_lot 0.13.0",
  "rawzip",
  "serde",
  "serde_json",
  "streaming",
  "tempfile",
  "tokio",
+ "tokio-util",
  "toml",
  "transport",
 ]
@@ -1471,6 +1476,7 @@ version = "0.1.0"
 dependencies = [
  "arc-swap",
  "auth",
+ "blake3",
  "bytes",
  "contracts",
  "http",
@@ -2323,6 +2329,7 @@ dependencies = [
  "parking_lot 0.13.0",
  "rustix 1.1.6",
  "sha2",
+ "tempfile",
 ]
 
 [[package]]

@@ -8,10 +8,12 @@
 
 mod alias;
 mod cleanup;
+mod event_invoke_config;
 mod invoke;
 mod version;
 
-pub use invoke::{InvokeInput, InvokeOutput};
+pub use event_invoke_config::EffectiveEventInvokeConfig;
+pub use invoke::{AsyncExecutionResult, InvokeInput, InvokeOutput, ResolvedAsyncTarget};
 
 use crate::{
     aws::{
@@ -30,7 +32,8 @@ use crate::{
         },
     },
     ports::{
-        CleanupIntent, CodeBundleStore, FunctionMetadataStore, FunctionRuntime, RuntimePolicyConfig,
+        AsyncInvocationQueue, CleanupIntent, CodeBundleStore, FunctionMetadataStore,
+        FunctionRuntime, RuntimePolicyConfig,
     },
     record::{
         CodeArtifact, CodeUpdate, ConfigurationUpdate, FunctionRecord, FunctionSettings,
@@ -39,7 +42,7 @@ use crate::{
 };
 use bytes::Bytes;
 use model::time::{format_rfc3339_utc, now_ms};
-use std::{collections::BTreeMap, fmt};
+use std::{collections::BTreeMap, fmt, sync::Arc};
 
 /// Attempts at an optimistic commit, or a read racing one, before giving up.
 const COMMIT_ATTEMPTS: usize = 8;
@@ -51,6 +54,7 @@ pub struct LambdaService<M, C, R> {
     metadata: M,
     bundles: C,
     runtime: R,
+    async_queue: Arc<dyn AsyncInvocationQueue>,
     policy: RuntimePolicyConfig,
     region: String,
     cleanup_cursor: tokio::sync::Mutex<Option<String>>,
@@ -101,12 +105,14 @@ where
         metadata: M,
         bundles: C,
         runtime: R,
+        async_queue: Arc<dyn AsyncInvocationQueue>,
     ) -> model::Result<Self> {
         policy.validate()?;
         Ok(Self {
             metadata,
             bundles,
             runtime,
+            async_queue,
             policy,
             region: region.into(),
             cleanup_cursor: Default::default(),
@@ -119,6 +125,14 @@ where
 
     pub fn policy(&self) -> &RuntimePolicyConfig {
         &self.policy
+    }
+
+    pub fn runtime(&self) -> &R {
+        &self.runtime
+    }
+
+    pub fn async_queue(&self) -> &Arc<dyn AsyncInvocationQueue> {
+        &self.async_queue
     }
 
     pub(crate) async fn create_function(
@@ -319,6 +333,7 @@ where
         for _ in 0..COMMIT_ATTEMPTS {
             let current = self.load_at_revision(ns, name, expected).await?;
             let old = current.settings;
+            let old_role_arn = old.role_arn.clone();
             let settings = FunctionSettings {
                 runtime: runtime.unwrap_or(old.runtime),
                 role_arn: request.role.clone().unwrap_or(old.role_arn),
@@ -332,6 +347,7 @@ where
                     .map_or(old.environment, |env| env.variables),
                 architecture: old.architecture,
             };
+            let role_changed = settings.role_arn != old_role_arn;
             self.validate_settings(&settings)?;
             let update = ConfigurationUpdate {
                 settings,
@@ -343,7 +359,12 @@ where
                 .update_function_configuration(ns, name, update, &current.revision_id)
                 .await
             {
-                Ok(record) => return Ok(self.configuration(ns, name, None, record.into())),
+                Ok(record) => {
+                    if role_changed {
+                        self.runtime.invalidate_credentials(ns, name).await;
+                    }
+                    return Ok(self.configuration(ns, name, None, record.into()));
+                }
                 Err(LambdaError::PreconditionFailed(_)) if expected.is_none() => {}
                 Err(error) => return Err(error),
             }
@@ -374,6 +395,9 @@ where
             .metadata
             .delete_function(ns, &target.name, version)
             .await?;
+        if version.is_none() {
+            self.runtime.invalidate_credentials(ns, &target.name).await;
+        }
         self.try_cleanup(&deleted).await;
         Ok(())
     }

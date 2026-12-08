@@ -8,16 +8,23 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use contracts::{
     headers::amz,
+    sqs::{
+        ChangeMessageVisibilityReq, CreateQueueReq, CreateQueueResp, DeleteMessageReq,
+        LAMBDA_ASYNC_QUEUE_NAME, ReceiveMessageReq, ReceiveMessageResp, SendMessageReq,
+        SendMessageResp, SqsError, SqsFuture, SqsMessage, SqsPort,
+    },
     table::{PlatformTableClient, TablePort, platform_specs::lambda_platform_table_specs},
     test_support::{MemObjects, MemTable},
 };
 use function::{
-    aws::router::LAMBDA_SERVICE_PRINCIPAL, runtime::SandboxWorkerSpec,
-    store::PlatformFunctionMetadataStore,
+    aws::router::LAMBDA_SERVICE_PRINCIPAL,
+    ports::AsyncInvocationQueue,
+    runtime::SandboxWorkerSpec,
+    store::{PlatformFunctionMetadataStore, SqsAsyncInvocationQueue},
 };
 use gamja_gw_lambda::{
     LambdaGatewayConfig,
-    gateway::{LambdaGatewayApp, build_service, serve_http},
+    gateway::{AsyncWorkerConfig, AsyncWorkerPool, LambdaGatewayApp, build_service, serve_http},
 };
 use gateway_kit::{
     http::{Http1ServerConfig, collect_limited_body, serve_http1},
@@ -32,8 +39,11 @@ use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
 use transport::http_client::{HttpClient, HttpRequest, HttpResponse};
 
 pub const FUNCTIONS: &str = "/2015-03-31/functions";
+pub const EVENT_INVOKE_FUNCTIONS: &str = "/2019-09-25/functions";
 pub const ROLE: &str = "arn:gamja:iam::root:role/lambda-exec";
 pub const UNTRUSTED_ROLE: &str = "arn:gamja:iam::root:role/ec2-exec";
+pub const ALLOWED_DEST_ARN: &str = "arn:aws:sqs:us-east-1:root:allowed-dest";
+pub const DENIED_DEST_ARN: &str = "arn:aws:sqs:us-east-1:root:denied-dest";
 const REGION: &str = "us-east-1";
 const PASSWORD: &str = "Lambda-E2E-admin-2026!";
 
@@ -57,13 +67,29 @@ impl Drop for Server {
     }
 }
 
+pub type S3DrainGate = (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+
 pub struct Fixture {
     gateway: Server,
     _s3: Server,
+    _sqs: Server,
+    workers: Option<AsyncWorkerPool>,
+    pub s3_gate: Arc<parking_lot::Mutex<Option<S3DrainGate>>>,
+    pub sqs_deliveries: Arc<parking_lot::Mutex<Vec<(String, Value)>>>,
+    pub sqs_denied: Arc<parking_lot::Mutex<Vec<String>>>,
+    pub async_queue: Arc<dyn AsyncInvocationQueue>,
     client: HttpClient,
     key: StaticKeyCreated,
     table: Arc<MemTable>,
     objects: Arc<MemObjects>,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        if let Some(workers) = self.workers.take() {
+            tokio::spawn(workers.shutdown(Duration::from_secs(2)));
+        }
+    }
 }
 
 impl Fixture {
@@ -76,14 +102,28 @@ impl Fixture {
         let authority = Authority::new(tables.clone(), auth_cfg).await.unwrap();
         setup_roles(&authority);
         let key = caller_key(&authority, pass_role).await;
-        let s3 = mock_s3(authority.clone()).await;
+        let s3_gate = Arc::new(parking_lot::Mutex::new(None));
+        let s3 = mock_s3(authority.clone(), s3_gate.clone()).await;
+        let sqs_deliveries = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let sqs_denied = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let sqs_srv = mock_sqs(
+            authority.clone(),
+            sqs_deliveries.clone(),
+            sqs_denied.clone(),
+        )
+        .await;
         let listener = listen().await;
         let addr = listener.local_addr().unwrap();
         let mut config = LambdaGatewayConfig::default();
         config.runtime.max_isolates = 1;
+        config.runtime.max_async_workers = 1;
         config.internal_gateways.s3_endpoint = Some(format!("http://{}", s3.addr));
+        config.internal_gateways.sqs_endpoint = Some(format!("http://{}", sqs_srv.addr));
         let objects = Arc::new(MemObjects::new());
         let metadata = PlatformFunctionMetadataStore::new(tables).unwrap();
+        let stub_sqs: Arc<dyn SqsPort> = Arc::new(InMemorySqsPort::default());
+        let async_queue: Arc<dyn AsyncInvocationQueue> =
+            Arc::new(SqsAsyncInvocationQueue::ensure(stub_sqs).await.unwrap());
         let service = build_service(
             &config,
             metadata,
@@ -95,8 +135,19 @@ impl Fixture {
                 denied_read_paths: Vec::new(),
                 extra_env: Vec::new(),
             },
+            async_queue.clone(),
         )
         .unwrap();
+        let workers = AsyncWorkerPool::spawn(
+            Arc::clone(&service),
+            AsyncWorkerConfig {
+                worker_count: 1,
+                poll_wait_secs: 1,
+                visibility_timeout_secs: 30,
+                base_backoff_secs: 1,
+                error_backoff: Duration::from_millis(50),
+            },
+        );
         let verifier = GatewaySigV4Authorizer::new(REGION, &["lambda"], 300, Some(authority));
         let app = LambdaGatewayApp::new(service, verifier, &config);
         let (stop, stopping) = watch::channel(false);
@@ -111,11 +162,21 @@ impl Fixture {
         Self {
             gateway: Server { addr, stop, task },
             _s3: s3,
+            _sqs: sqs_srv,
+            workers: Some(workers),
+            s3_gate,
+            sqs_deliveries,
+            sqs_denied,
+            async_queue,
             client: HttpClient::new(Default::default()).unwrap(),
             key,
             table,
             objects,
         }
+    }
+
+    pub fn take_workers(&mut self) -> Option<AsyncWorkerPool> {
+        self.workers.take()
     }
 
     pub async fn request(
@@ -244,9 +305,10 @@ fn setup_roles(authority: &Authority) {
                 "Effect":"Allow", "Principal":{"Service":service}, "Action":"sts:AssumeRole",
             }]}).to_string(),
             attached_policies: vec![],
-            inline_policy_json: Some(json!({"Version":"2012-10-17","Statement":[{
-                "Effect":"Allow", "Action":"s3:GetObject", "Resource":"arn:aws:s3:::allowed-bucket/*",
-            }]}).to_string()),
+            inline_policy_json: Some(json!({"Version":"2012-10-17","Statement":[
+                {"Effect":"Allow", "Action":"s3:GetObject", "Resource":"arn:aws:s3:::allowed-bucket/*"},
+                {"Effect":"Allow", "Action":"sqs:SendMessage", "Resource": ALLOWED_DEST_ARN}
+            ]}).to_string()),
             permission_boundary: None, max_session_secs: 3600, allow_console_admin: false, enabled: true,
         }).unwrap();
     }
@@ -305,7 +367,10 @@ async fn listen() -> TcpListener {
     TcpListener::bind("127.0.0.1:0").await.unwrap()
 }
 
-async fn mock_s3(authority: Arc<Authority>) -> Server {
+async fn mock_s3(
+    authority: Arc<Authority>,
+    s3_gate: Arc<parking_lot::Mutex<Option<S3DrainGate>>>,
+) -> Server {
     let listener = listen().await;
     let addr = listener.local_addr().unwrap();
     let (stop, stopping) = watch::channel(false);
@@ -319,6 +384,7 @@ async fn mock_s3(authority: Arc<Authority>) -> Server {
         stopping,
         move |request, _| {
             let authority = Arc::clone(&authority);
+            let s3_gate = Arc::clone(&s3_gate);
             async move {
                 let (parts, body) = request.into_parts();
                 let body = collect_limited_body(body, 4096).await.unwrap();
@@ -350,6 +416,15 @@ async fn mock_s3(authority: Arc<Authority>) -> Server {
                             .await
                             .unwrap()
                         {
+                            let gate = if parts.uri.path() == "/allowed-bucket/drain-gate" {
+                                s3_gate.lock().take()
+                            } else {
+                                None
+                            };
+                            if let Some((started, release)) = gate {
+                                started.notify_one();
+                                release.notified().await;
+                            }
                             (StatusCode::OK, "secret-allowed-data")
                         } else {
                             (StatusCode::FORBIDDEN, "AccessDenied")
@@ -378,4 +453,309 @@ pub fn assert_status(response: &HttpResponse, expected: StatusCode) {
 
 pub fn json_body(response: &HttpResponse) -> Value {
     response.json().unwrap()
+}
+
+struct StoredMsg {
+    id: String,
+    receipt_handle: String,
+    body: String,
+    receive_count: u32,
+    visible_at: tokio::time::Instant,
+}
+
+#[derive(Default)]
+struct InMemorySqsPort {
+    seq: std::sync::atomic::AtomicU64,
+    messages: parking_lot::Mutex<Vec<StoredMsg>>,
+    notify: tokio::sync::Notify,
+}
+
+impl SqsPort for InMemorySqsPort {
+    fn create_queue<'a>(&'a self, req: &'a CreateQueueReq) -> SqsFuture<'a, CreateQueueResp> {
+        Box::pin(async move {
+            assert_eq!(req.queue_name, LAMBDA_ASYNC_QUEUE_NAME);
+            Ok(CreateQueueResp {
+                queue_url: format!("/{}/{}", req.namespace, req.queue_name),
+                queue_arn: format!("arn:aws:sqs:{REGION}:{}:{}", req.namespace, req.queue_name),
+            })
+        })
+    }
+
+    fn send_message<'a>(&'a self, req: &'a SendMessageReq) -> SqsFuture<'a, SendMessageResp> {
+        Box::pin(async move {
+            let id = self.seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            self.messages.lock().push(StoredMsg {
+                id: format!("msg-{id}"),
+                receipt_handle: format!("rh-{id}"),
+                body: req.message_body.clone(),
+                receive_count: 0,
+                visible_at: tokio::time::Instant::now(),
+            });
+            self.notify.notify_one();
+            Ok(SendMessageResp {
+                message_id: format!("msg-{id}"),
+                ..Default::default()
+            })
+        })
+    }
+
+    fn receive_message<'a>(
+        &'a self,
+        req: &'a ReceiveMessageReq,
+    ) -> SqsFuture<'a, ReceiveMessageResp> {
+        Box::pin(async move {
+            let wait = Duration::from_secs(u64::from(req.wait_time_seconds.unwrap_or(0)));
+            let deadline = tokio::time::Instant::now() + wait;
+            loop {
+                let now = tokio::time::Instant::now();
+                let mut next_visible = None;
+                {
+                    let mut msgs = self.messages.lock();
+                    let max = req.max_number_of_messages.unwrap_or(1) as usize;
+                    let vis = Duration::from_secs(u64::from(req.visibility_timeout.unwrap_or(30)));
+                    let mut out = Vec::new();
+                    for msg in msgs.iter_mut() {
+                        if out.len() >= max {
+                            break;
+                        }
+                        if msg.visible_at <= now {
+                            msg.receive_count += 1;
+                            msg.visible_at = now + vis;
+                            let mut attributes = std::collections::BTreeMap::new();
+                            attributes.insert(
+                                "ApproximateReceiveCount".into(),
+                                msg.receive_count.to_string(),
+                            );
+                            out.push(SqsMessage {
+                                message_id: msg.id.clone(),
+                                receipt_handle: msg.receipt_handle.clone(),
+                                body: msg.body.clone(),
+                                attributes,
+                                ..Default::default()
+                            });
+                        } else if next_visible.is_none_or(|t| msg.visible_at < t) {
+                            next_visible = Some(msg.visible_at);
+                        }
+                    }
+                    if !out.is_empty() {
+                        return Ok(ReceiveMessageResp { messages: out });
+                    }
+                }
+                if now >= deadline {
+                    return Ok(ReceiveMessageResp {
+                        messages: Vec::new(),
+                    });
+                }
+                let wake = next_visible.map_or(deadline, |t| t.min(deadline));
+                let _ = tokio::time::timeout_at(wake, self.notify.notified()).await;
+            }
+        })
+    }
+
+    fn delete_message<'a>(&'a self, req: &'a DeleteMessageReq) -> SqsFuture<'a, ()> {
+        Box::pin(async move {
+            self.messages
+                .lock()
+                .retain(|m| m.receipt_handle != req.receipt_handle);
+            Ok(())
+        })
+    }
+
+    fn change_message_visibility<'a>(
+        &'a self,
+        req: &'a ChangeMessageVisibilityReq,
+    ) -> SqsFuture<'a, ()> {
+        Box::pin(async move {
+            if let Some(msg) = self
+                .messages
+                .lock()
+                .iter_mut()
+                .find(|m| m.receipt_handle == req.receipt_handle)
+            {
+                msg.visible_at = tokio::time::Instant::now()
+                    + Duration::from_secs(u64::from(req.visibility_timeout));
+                self.notify.notify_one();
+            }
+            Ok(())
+        })
+    }
+
+    fn delete_queue<'a>(&'a self, _: &'a contracts::sqs::DeleteQueueReq) -> SqsFuture<'a, ()> {
+        Box::pin(async { Err(SqsError::internal("unused")) })
+    }
+    fn get_queue_url<'a>(
+        &'a self,
+        _: &'a contracts::sqs::GetQueueUrlReq,
+    ) -> SqsFuture<'a, contracts::sqs::GetQueueUrlResp> {
+        Box::pin(async { Err(SqsError::internal("unused")) })
+    }
+    fn get_queue_attributes<'a>(
+        &'a self,
+        _: &'a contracts::sqs::GetQueueAttributesReq,
+    ) -> SqsFuture<'a, contracts::sqs::GetQueueAttributesResp> {
+        Box::pin(async { Err(SqsError::internal("unused")) })
+    }
+    fn set_queue_attributes<'a>(
+        &'a self,
+        _: &'a contracts::sqs::SetQueueAttributesReq,
+    ) -> SqsFuture<'a, ()> {
+        Box::pin(async { Err(SqsError::internal("unused")) })
+    }
+    fn list_queues<'a>(
+        &'a self,
+        _: &'a contracts::sqs::ListQueuesReq,
+    ) -> SqsFuture<'a, contracts::sqs::ListQueuesResp> {
+        Box::pin(async { Err(SqsError::internal("unused")) })
+    }
+    fn purge_queue<'a>(&'a self, _: &'a contracts::sqs::PurgeQueueReq) -> SqsFuture<'a, ()> {
+        Box::pin(async { Err(SqsError::internal("unused")) })
+    }
+    fn send_message_batch<'a>(
+        &'a self,
+        _: &'a contracts::sqs::SendMessageBatchReq,
+    ) -> SqsFuture<'a, contracts::sqs::SendMessageBatchResp> {
+        Box::pin(async { Err(SqsError::internal("unused")) })
+    }
+    fn delete_message_batch<'a>(
+        &'a self,
+        _: &'a contracts::sqs::DeleteMessageBatchReq,
+    ) -> SqsFuture<'a, contracts::sqs::DeleteMessageBatchResp> {
+        Box::pin(async { Err(SqsError::internal("unused")) })
+    }
+    fn change_message_visibility_batch<'a>(
+        &'a self,
+        _: &'a contracts::sqs::ChangeMessageVisibilityBatchReq,
+    ) -> SqsFuture<'a, contracts::sqs::ChangeMessageVisibilityBatchResp> {
+        Box::pin(async { Err(SqsError::internal("unused")) })
+    }
+    fn add_permission<'a>(&'a self, _: &'a contracts::sqs::AddPermissionReq) -> SqsFuture<'a, ()> {
+        Box::pin(async { Err(SqsError::internal("unused")) })
+    }
+    fn remove_permission<'a>(
+        &'a self,
+        _: &'a contracts::sqs::RemovePermissionReq,
+    ) -> SqsFuture<'a, ()> {
+        Box::pin(async { Err(SqsError::internal("unused")) })
+    }
+    fn tag_queue<'a>(&'a self, _: &'a contracts::sqs::TagQueueReq) -> SqsFuture<'a, ()> {
+        Box::pin(async { Err(SqsError::internal("unused")) })
+    }
+    fn untag_queue<'a>(&'a self, _: &'a contracts::sqs::UntagQueueReq) -> SqsFuture<'a, ()> {
+        Box::pin(async { Err(SqsError::internal("unused")) })
+    }
+    fn list_queue_tags<'a>(
+        &'a self,
+        _: &'a contracts::sqs::ListQueueTagsReq,
+    ) -> SqsFuture<'a, contracts::sqs::ListQueueTagsResp> {
+        Box::pin(async { Err(SqsError::internal("unused")) })
+    }
+    fn list_dead_letter_source_queues<'a>(
+        &'a self,
+        _: &'a contracts::sqs::ListDeadLetterSourceQueuesReq,
+    ) -> SqsFuture<'a, contracts::sqs::ListDeadLetterSourceQueuesResp> {
+        Box::pin(async { Err(SqsError::internal("unused")) })
+    }
+    fn start_message_move_task<'a>(
+        &'a self,
+        _: &'a contracts::sqs::StartMessageMoveTaskReq,
+    ) -> SqsFuture<'a, contracts::sqs::StartMessageMoveTaskResp> {
+        Box::pin(async { Err(SqsError::internal("unused")) })
+    }
+    fn cancel_message_move_task<'a>(
+        &'a self,
+        _: &'a contracts::sqs::CancelMessageMoveTaskReq,
+    ) -> SqsFuture<'a, contracts::sqs::CancelMessageMoveTaskResp> {
+        Box::pin(async { Err(SqsError::internal("unused")) })
+    }
+    fn list_message_move_tasks<'a>(
+        &'a self,
+        _: &'a contracts::sqs::ListMessageMoveTasksReq,
+    ) -> SqsFuture<'a, contracts::sqs::ListMessageMoveTasksResp> {
+        Box::pin(async { Err(SqsError::internal("unused")) })
+    }
+    fn get_queue_authz_info<'a>(
+        &'a self,
+        _: &'a str,
+    ) -> SqsFuture<'a, contracts::sqs::QueueAuthzInfo> {
+        Box::pin(async { Err(SqsError::internal("unused")) })
+    }
+}
+
+async fn mock_sqs(
+    authority: Arc<Authority>,
+    deliveries: Arc<parking_lot::Mutex<Vec<(String, Value)>>>,
+    denied: Arc<parking_lot::Mutex<Vec<String>>>,
+) -> Server {
+    let listener = listen().await;
+    let addr = listener.local_addr().unwrap();
+    let (stop, stopping) = watch::channel(false);
+    let task = tokio::spawn(serve_http1(
+        listener,
+        Http1ServerConfig {
+            max_connections: 8,
+            header_timeout: Duration::from_secs(5),
+            drain_timeout: Duration::from_secs(5),
+        },
+        stopping,
+        move |request, _| {
+            let authority = Arc::clone(&authority);
+            let deliveries = Arc::clone(&deliveries);
+            let denied = Arc::clone(&denied);
+            async move {
+                let (parts, body) = request.into_parts();
+                let body = collect_limited_body(body, 512 * 1024).await.unwrap();
+                let signature = authority
+                    .verify_sigv4_session(
+                        SigV4Request {
+                            method: parts.method.as_str(),
+                            path: parts.uri.path(),
+                            query: parts.uri.query().unwrap_or_default(),
+                            headers: &parts.headers,
+                            body: &body,
+                        },
+                        REGION,
+                        &["sqs"],
+                    )
+                    .await;
+                let (status, resp_body) = match signature {
+                    Ok((key, _)) if key.starts_with("ASIA") => {
+                        let token = parts
+                            .headers
+                            .get(amz::SECURITY_TOKEN)
+                            .unwrap()
+                            .to_str()
+                            .unwrap();
+                        let parsed: Value = serde_json::from_slice(&body).unwrap();
+                        let queue_url = parsed["QueueUrl"].as_str().unwrap();
+                        let (ns, queue_name) =
+                            contracts::sqs::parse_queue_url_parts(queue_url, "root").unwrap();
+                        let resource = contracts::sqs::format_queue_arn(REGION, &ns, &queue_name);
+                        if authority
+                            .authorize(&key, Some(token), "sqs:SendMessage", &resource)
+                            .await
+                            .unwrap()
+                        {
+                            let msg_body: Value =
+                                serde_json::from_str(parsed["MessageBody"].as_str().unwrap())
+                                    .unwrap();
+                            deliveries.lock().push((resource, msg_body));
+                            (StatusCode::OK, r#"{"MessageId":"dest-1"}"#)
+                        } else {
+                            denied.lock().push(resource);
+                            (
+                                StatusCode::FORBIDDEN,
+                                r#"{"__type":"AccessDeniedException"}"#,
+                            )
+                        }
+                    }
+                    _ => (StatusCode::UNAUTHORIZED, r#"{"__type":"InvalidSignature"}"#),
+                };
+                let mut response =
+                    Response::new(Full::new(Bytes::from_static(resp_body.as_bytes())));
+                *response.status_mut() = status;
+                response
+            }
+        },
+    ));
+    Server { addr, stop, task }
 }

@@ -1,12 +1,19 @@
 //! Live stateless `gamja-gw-lambda` runtime (`:8087` HTTP/1.1 + `:9090` probes).
 
+mod async_worker;
 mod handler;
 mod service;
+pub use async_worker::{AsyncWorkerConfig, AsyncWorkerPool};
 pub use handler::{LambdaGatewayApp, serve_http};
 pub use service::build_service;
 
 use crate::config::LambdaGatewayConfig;
-use function::{runtime::SandboxWorkerSpec, store::PlatformFunctionMetadataStore};
+use contracts::sqs::SqsPort;
+use function::{
+    ports::AsyncInvocationQueue,
+    runtime::SandboxWorkerSpec,
+    store::{PlatformFunctionMetadataStore, SqsAsyncInvocationQueue},
+};
 use gateway_kit::sigv4::GatewaySigV4Authorizer;
 use gateway_kit::{
     GatewayDrainSpec, bootstrap_gateway_async, drain_async_gateway, open_gateway_authority,
@@ -40,6 +47,7 @@ pub struct LambdaGatewayNode {
     task: Option<JoinHandle<Result<()>>>,
     sync_task: Option<JoinHandle<()>>,
     cleanup_task: JoinHandle<()>,
+    async_workers: Option<AsyncWorkerPool>,
     authority: Option<Arc<auth::Authority>>,
     metrics: Option<MetricsServerHandle>,
     bootstrap: Option<BootstrapHandle>,
@@ -87,6 +95,12 @@ impl LambdaGatewayNode {
                 .map_err(model::Error::backend)?
                 .map_err(service::startup_error)?;
         let objects = Arc::new(pool.pooled_objects(None, Some("protocol:lambda"))?);
+        let sqs_port: Arc<dyn SqsPort> = Arc::new(pool.sqs_client()?);
+        let async_queue: Arc<dyn AsyncInvocationQueue> = Arc::new(
+            SqsAsyncInvocationQueue::ensure(sqs_port)
+                .await
+                .map_err(service::startup_error)?,
+        );
         let service = build_service(
             &config,
             metadata,
@@ -98,6 +112,7 @@ impl LambdaGatewayNode {
                 extra_env: Vec::new(),
                 denied_read_paths,
             },
+            async_queue,
         )?;
         let verifier = GatewaySigV4Authorizer::new(
             config.region.clone(),
@@ -145,6 +160,13 @@ impl LambdaGatewayNode {
         let ready = Arc::new(AtomicBool::new(true));
         let (metrics, metrics_addr) =
             start_gateway_metrics(config.metrics_bind, Arc::clone(&ready), pool)?;
+        let async_workers = Some(AsyncWorkerPool::spawn(
+            Arc::clone(&service),
+            AsyncWorkerConfig::from_gateway(
+                config.effective_async_workers(),
+                config.runtime.max_timeout_seconds,
+            ),
+        ));
         let cleanup_task = service::spawn_cleanup(service, stop.subscribe());
         let listener_app = Arc::clone(&app);
         let task = tokio::spawn(async move {
@@ -172,6 +194,7 @@ impl LambdaGatewayNode {
             task: Some(task),
             sync_task,
             cleanup_task,
+            async_workers,
             authority: Some(authority),
             metrics,
             bootstrap: Some(bootstrap_handle),
@@ -195,11 +218,12 @@ impl LambdaGatewayNode {
         )
     }
 
-    /// Graceful SIGTERM shutdown: fail `/readyz`, stop listener, quiesce Authority, stop probes.
+    /// Graceful SIGTERM shutdown: fail `/readyz`, stop listener, drain async workers, quiesce Authority, stop probes.
     pub async fn shutdown(mut self) -> Result<()> {
         let auth = self.authority.take();
         let app = self.app;
         let mut cleanup = self.cleanup_task;
+        let async_workers = self.async_workers.take();
         drain_async_gateway(
             GatewayDrainSpec {
                 drain_timeout: self.drain_timeout,
@@ -212,6 +236,9 @@ impl LambdaGatewayNode {
                 bootstrap: self.bootstrap.take(),
             },
             |deadline| async move {
+                if let Some(workers) = async_workers {
+                    workers.shutdown(remaining_drain(deadline)).await;
+                }
                 if tokio::time::timeout(remaining_drain(deadline), &mut cleanup)
                     .await
                     .is_err()

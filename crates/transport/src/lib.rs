@@ -67,10 +67,10 @@ pub use server::{
     CustomRouteHandler, DataPlaneServices, ExtensionContext, ExtensionRbacPolicy, ExtensionRoute,
     FilesAdmissionHook, FilesDatasetResolver, FilesServices, MAX_EXTENSION_PATH_LEN, MemoryReserve,
     MultiplexRouter, MultiplexServices, MultiplexServicesBuilder, ObjectScopeResolver,
-    ObjectServices, QosTier, ReplicationPlaneServices, RpcServiceExtension, ServerConfig,
-    ServerHandle, TableServices, TableSplitPort, authorize_platform_table_peer, start_block,
-    start_block_tls, start_controller_tls, start_multiplex, start_multiplex_tls, start_objects,
-    start_objects_tls,
+    ObjectServices, PreboundListener, QosTier, ReplicationPlaneServices, RpcServiceExtension,
+    ServerConfig, ServerHandle, TableServices, TableSplitPort, authorize_platform_table_peer,
+    start_block, start_block_tls, start_controller_tls, start_multiplex, start_multiplex_tls,
+    start_objects, start_objects_tls,
 };
 pub use slab_rpc::{SlabRpcExtension, SlabRpcHandler};
 

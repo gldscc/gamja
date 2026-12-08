@@ -1,4 +1,4 @@
-use super::{MultiplexServices, auth, block, catalog, rbac::AuthMode};
+use super::{MultiplexServices, PreboundListener, auth, block, catalog, rbac::AuthMode};
 use crate::{metrics::RpcMetrics, wire};
 use bytes::Bytes;
 use contracts::block::BlockAdmin;
@@ -34,6 +34,9 @@ pub struct ServerConfig {
     /// Durable ownership proof exposed by the Objects listener's authenticated probe.
     pub object_activation_digest: Option<[u8; 32]>,
     pub block_admin: Option<BlockAdminPeer>,
+    /// Optional pre-bound TCP/UDP listener to avoid bind-drop-rebind TOCTOU races when
+    /// callers must know the ephemeral bound address before starting the server.
+    pub prebound_listener: Option<PreboundListener>,
 }
 
 #[derive(Clone)]
@@ -75,6 +78,7 @@ impl ServerConfig {
             memory_reserve: None,
             object_activation_digest: None,
             block_admin: None,
+            prebound_listener: None,
         }
     }
 
@@ -95,6 +99,7 @@ impl ServerConfig {
             memory_reserve: None,
             object_activation_digest: None,
             block_admin: None,
+            prebound_listener: None,
         }
     }
 
