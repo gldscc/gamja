@@ -277,6 +277,7 @@ fn resolve_role_for_service_account(fullname: &str, sa_name: &str) -> Result<Pee
         ("autopilot", PeerRole::Autopilot),
         ("csi-node", PeerRole::CsiNode),
         ("csi-controller", PeerRole::CsiController),
+        ("edge", PeerRole::Edge),
     ]);
     map.get(component).copied().ok_or(Error::Unauthorized)
 }
@@ -453,5 +454,151 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn k8s_enrollment_maps_edge_and_signs_gateway_server_auth_certs_with_sans() {
+        let issuer_kp = generate_keypair_and_pop(|pk| pk.to_vec()).expect("issuer keygen");
+        let x = b64url(&issuer_kp.pubkey_sec1[1..33]);
+        let y = b64url(&issuer_kp.pubkey_sec1[33..65]);
+        let jwks = serde_json::json!({
+            "keys": [{ "kty": "EC", "crv": "P-256", "kid": "k8s-sa-1", "x": x, "y": y }]
+        })
+        .to_string();
+        let cfg = K8sEnrollConfig {
+            enabled: true,
+            namespace: "gamja".into(),
+            fullname_prefix: "release".into(),
+            audience: DEFAULT_K8S_ENROLL_AUDIENCE.into(),
+            issuers: vec!["https://kubernetes.default.svc.cluster.local".into()],
+            jwks_json: Some(jwks),
+            jwks_file: None,
+            jwks_url: None,
+            allow_loopback_jwks: false,
+        };
+        let enc = EncodingKey::from_ec_der(&issuer_kp.key_pkcs8_der);
+        let now = now_secs();
+        let (ca_mat, _) = pki::CaAuthority::generate("cluster-k8s-test", now).expect("ca");
+        let ca_root = crate::ca::CaRootRecord {
+            cluster_id: "cluster-k8s-test".into(),
+            root_cert_pem: ca_mat.cert_pem,
+            root_key_pkcs8_der: ca_mat.key_pkcs8_der.to_vec(),
+            ski: ca_mat.ski,
+            ca_sha256_pin: ca_mat.sha256_pin,
+            next_serial: 2,
+        };
+
+        // 1. Edge pod enrolls with PeerRole::Edge (clientAuth-only).
+        let edge_jwt = sign_k8s_jwt(
+            "k8s-sa-1",
+            &enc,
+            "https://kubernetes.default.svc.cluster.local",
+            "system:serviceaccount:gamja:release-edge",
+            DEFAULT_K8S_ENROLL_AUDIENCE,
+            Some("release-edge-0"),
+        );
+        let edge_kp = generate_keypair_and_pop(|pk| enroll_k8s_pop_message(&edge_jwt, pk))
+            .expect("edge keygen");
+        let edge_req = EnrollK8sRequest {
+            jwt: edge_jwt,
+            node_id: "fallback".into(),
+            dns_names: vec![],
+            ip_addrs: vec![],
+            pubkey_sec1: edge_kp.pubkey_sec1.clone(),
+            pop_signature: edge_kp.pop_signature.clone(),
+        };
+        let (edge_role, edge_node) =
+            verify_k8s_jwt_and_pop(&cfg, &edge_req).expect("edge enrollment");
+        assert_eq!(edge_role, PeerRole::Edge);
+        assert_eq!(edge_node, "release-edge-0");
+        assert!(!edge_role.needs_server_auth());
+        let (edge_signed, edge_rec) = ca::sign_workload_leaf(
+            &ca_root,
+            &LeafCertSpec {
+                serial: 2,
+                role: edge_role,
+                node_id: &edge_node,
+                dns_names: &edge_req.dns_names,
+                ip_addrs: &[],
+                pubkey_sec1: &edge_req.pubkey_sec1,
+                ttl_secs: LEAF_CERT_TTL_SECS,
+                now_unix_secs: now,
+            },
+        )
+        .expect("sign edge leaf");
+        let edge_principal = pki::extract_peer_principal(&edge_signed.cert_der).expect("principal");
+        assert_eq!(edge_principal.role, PeerRole::Edge);
+        assert_eq!(edge_principal.node_id, "release-edge-0");
+        assert_eq!(edge_rec.role, PeerRole::Edge);
+
+        // 2. All 9 HTTP gateway/service roles enroll and receive serverAuth certs + DNS/IP SANs.
+        let gateway_cases = [
+            ("console", PeerRole::Console),
+            ("gw-s3", PeerRole::GatewayS3),
+            ("gw-table", PeerRole::GatewayTable),
+            ("gw-registry", PeerRole::GatewayRegistry),
+            ("gw-webdav", PeerRole::GatewayWebdav),
+            ("gw-sqs", PeerRole::GatewaySqs),
+            ("gw-rdb", PeerRole::GatewayRdb),
+            ("gw-function", PeerRole::GatewayFunction),
+            ("id-vault", PeerRole::IdVault),
+        ];
+        for (idx, (component, expected_role)) in gateway_cases.into_iter().enumerate() {
+            let sa = format!("system:serviceaccount:gamja:release-{component}");
+            let pod = format!("release-{component}-0");
+            let jwt = sign_k8s_jwt(
+                "k8s-sa-1",
+                &enc,
+                "https://kubernetes.default.svc.cluster.local",
+                &sa,
+                DEFAULT_K8S_ENROLL_AUDIENCE,
+                Some(&pod),
+            );
+            let kp =
+                generate_keypair_and_pop(|pk| enroll_k8s_pop_message(&jwt, pk)).expect("gw keygen");
+            let dns_names = vec![
+                format!("release-{component}"),
+                format!("release-{component}.gamja.svc.cluster.local"),
+            ];
+            let ip_addrs = vec!["127.0.0.1".to_owned()];
+            let req = EnrollK8sRequest {
+                jwt,
+                node_id: "fallback".into(),
+                dns_names: dns_names.clone(),
+                ip_addrs: ip_addrs.clone(),
+                pubkey_sec1: kp.pubkey_sec1.clone(),
+                pop_signature: kp.pop_signature.clone(),
+            };
+            let (role, node_id) = verify_k8s_jwt_and_pop(&cfg, &req).expect("gw enrollment");
+            assert_eq!(role, expected_role);
+            assert_eq!(node_id, pod);
+            assert!(role.needs_server_auth());
+
+            let parsed_ips = LeafCertSpec::parse_ip_sans(&req.ip_addrs).expect("parse ip");
+            let (signed, rec) = ca::sign_workload_leaf(
+                &ca_root,
+                &LeafCertSpec {
+                    serial: 10 + idx as u64,
+                    role,
+                    node_id: &node_id,
+                    dns_names: &req.dns_names,
+                    ip_addrs: &parsed_ips,
+                    pubkey_sec1: &req.pubkey_sec1,
+                    ttl_secs: LEAF_CERT_TTL_SECS,
+                    now_unix_secs: now,
+                },
+            )
+            .expect("sign gw leaf");
+            assert_eq!(rec.dns_names, dns_names);
+            assert_eq!(rec.ip_addrs, ip_addrs);
+            assert!(
+                pki::tls::server_http_mtls(
+                    signed.cert_pem.as_bytes(),
+                    kp.key_pem.as_bytes(),
+                    ca_root.root_cert_pem.as_bytes(),
+                )
+                .is_ok()
+            );
+        }
     }
 }

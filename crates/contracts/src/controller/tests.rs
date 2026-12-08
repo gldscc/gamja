@@ -394,26 +394,33 @@ fn heartbeat_reply_domain_revisions_roundtrip_default_and_deny_unknown() {
 
 #[test]
 fn peer_role_covers_stage2_roles() {
-    for (role, expected) in [
-        (PeerRole::IdVault, "id-vault"),
-        (PeerRole::Autopilot, "autopilot"),
-        (PeerRole::GatewaySqs, "gateway-sqs"),
-        (PeerRole::GatewayRdb, "gateway-rdb"),
-        (PeerRole::Agent, "agent"),
-        (PeerRole::Controller, "controller"),
-        (PeerRole::Console, "console"),
-        (PeerRole::GatewayS3, "gateway-s3"),
-        (PeerRole::GatewayNfs, "gateway-nfs"),
-        (PeerRole::GatewayTable, "gateway-table"),
-        (PeerRole::GatewayRegistry, "gateway-registry"),
-        (PeerRole::GatewayWebdav, "gateway-webdav"),
-        (PeerRole::CsiNode, "csi-node"),
-        (PeerRole::CsiController, "csi-controller"),
-        (PeerRole::CliAdmin, "cli-admin"),
+    for (role, expected, needs_server_auth) in [
+        (PeerRole::IdVault, "id-vault", true),
+        (PeerRole::Autopilot, "autopilot", true),
+        (PeerRole::GatewaySqs, "gateway-sqs", true),
+        (PeerRole::GatewayRdb, "gateway-rdb", true),
+        (PeerRole::GatewayFunction, "gateway-function", true),
+        (PeerRole::Agent, "agent", true),
+        (PeerRole::Controller, "controller", true),
+        (PeerRole::Console, "console", true),
+        (PeerRole::GatewayS3, "gateway-s3", true),
+        (PeerRole::GatewayNfs, "gateway-nfs", false),
+        (PeerRole::GatewayTable, "gateway-table", true),
+        (PeerRole::GatewayRegistry, "gateway-registry", true),
+        (PeerRole::GatewayWebdav, "gateway-webdav", true),
+        (PeerRole::CsiNode, "csi-node", false),
+        (PeerRole::CsiController, "csi-controller", false),
+        (PeerRole::CliAdmin, "cli-admin", false),
+        (PeerRole::Edge, "edge", false),
     ] {
         assert_eq!(role.as_str(), expected);
         assert_eq!(PeerRole::parse(expected), Some(role));
         assert_eq!(expected.parse::<PeerRole>().unwrap(), role);
+        assert_eq!(role.needs_server_auth(), needs_server_auth);
+        assert_eq!(
+            role.spiffe_uri("node-01").unwrap(),
+            format!("spiffe://gamja.local/role/{expected}/id/node-01")
+        );
         json_roundtrip(&role);
     }
     assert_eq!(PeerRole::parse("unknown"), None);
