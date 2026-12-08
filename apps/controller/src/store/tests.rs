@@ -12,7 +12,6 @@ use ::replication::CatchupLog;
 use bytes::Bytes;
 use contracts::{
     controller::{AgentRecord, ReplicaGroupRecord, TopologyDelta},
-    ops::ExternalAuthUpsertReq,
     replication::{
         AuthorityTerm, FetchLogRequest, ReplicaGroupId, ReplicaId, ReplicatedBatch, ReplicatedEntry,
     },
@@ -455,8 +454,8 @@ fn external_auth_masking_scim_rotate_reopen_and_delta_merge_equivalence() {
     let dir = tempdir().unwrap();
     let (gid, rid) = (ReplicaGroupId([2; 16]), ReplicaId([2; 16]));
     let store = ControllerStore::open(dir.path(), gid, rid).unwrap();
-    let mut req: ExternalAuthUpsertReq = de(
-        r#"{"oidc":{"enabled":true,"preset":"okta","issuer_url":"https://idp.example.com","client_id":"console-app","client_secret":"super-secret-oidc-key-9999","admin_claim":"groups","admin_value":"cluster-admins"},"saml":{"enabled":true,"idp_metadata_url":null,"idp_metadata_xml":"<EntityDescriptor entityID=\"urn:idp\"/>","sp_entity_id":"urn:gamja:sp"},"scim":{"enabled":true,"static_bearer_token":"scim_static_initial_token_7777"},"workload_oidc_issuers":[{"name":"k8s-sa","issuer_url":"https://kubernetes.default.svc.cluster.local","audiences":["sts.gamja.internal"],"allowed_algorithms":["RS256","EdDSA"],"jwks_uri_override":"   ","enabled":true}]}"#,
+    let mut req: contracts::ops::ControllerExternalAuthUpsertReq = de(
+        r#"{"oidc":{"enabled":true,"preset":"okta","issuer_url":"https://idp.example.com","client_id":"console-app","admin_claim":"groups","admin_value":"cluster-admins"},"saml":{"enabled":true,"idp_metadata_url":null,"idp_metadata_xml":"<EntityDescriptor entityID=\"urn:idp\"/>","sp_entity_id":"urn:gamja:sp"},"scim":{"enabled":true},"workload_oidc_issuers":[{"name":"k8s-sa","issuer_url":"https://kubernetes.default.svc.cluster.local","audiences":["sts.gamja.internal"],"allowed_algorithms":["RS256","EdDSA"],"jwks_uri_override":"   ","enabled":true}],"bootstrap_secrets":{"oidc_client_secret":"super-secret-oidc-key-9999","scim_static_bearer_token":"scim_static_initial_token_7777"}}"#,
     );
     apply(
         &store,
@@ -488,6 +487,23 @@ fn external_auth_masking_scim_rotate_reopen_and_delta_merge_equivalence() {
                 .contains("scim_static_initial_token_7777")
     );
 
+    // Explicit OIDC replacement + SCIM rotation update Controller-owned credentials.
+    let mut replace_oidc = req.clone();
+    replace_oidc.oidc.client_secret =
+        Some(contracts::SecretString::new("rotated-oidc-secret-8888"));
+    replace_oidc.bootstrap_secrets = None;
+    apply(
+        &store,
+        &Cmd::UpsertExternalAuth {
+            config: Box::new(StoredExternalAuthConfig::from_upsert(
+                &replace_oidc,
+                &store.external_auth_internal(),
+                1_700_000_001_500,
+            )),
+            audit: Box::new(de(AUD)),
+        },
+    );
+
     let hash = "ab".repeat(32);
     let scim_raw = "scim_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     apply(
@@ -500,8 +516,8 @@ fn external_auth_masking_scim_rotate_reopen_and_delta_merge_equivalence() {
             audit: de(AUD),
         })),
     );
+    // Blank save carrying STALE bootstrap_secrets must preserve Controller's rotated credentials.
     req.oidc.client_secret = None;
-    req.scim.static_bearer_token = None;
     req.oidc.admin_value = "platform-admins".into();
     apply(
         &store,
@@ -516,7 +532,7 @@ fn external_auth_masking_scim_rotate_reopen_and_delta_merge_equivalence() {
     );
     let v3 = store.external_auth_config();
     assert!(
-        v3.oidc.client_secret_masked.as_deref() == Some("****9999")
+        v3.oidc.client_secret_masked.as_deref() == Some("****8888")
             && v3.oidc.admin_value == "platform-admins"
             && v3.scim.token_masked.as_deref() == Some("scim***cafe")
             && !format!("{:?}", store.external_auth_internal()).contains(scim_raw)
@@ -531,7 +547,7 @@ fn external_auth_masking_scim_rotate_reopen_and_delta_merge_equivalence() {
                 .oidc_client_secret
                 .as_ref()
                 .map(|s| s.expose_secret())
-                == Some("super-secret-oidc-key-9999")
+                == Some("rotated-oidc-secret-8888")
             && runtime
                 .scim_static_bearer_token
                 .as_ref()

@@ -7,10 +7,13 @@ use crate::{
 use contracts::{
     SecretString,
     events::{CloudEvent, HookUpsertRequest, OutboxEventRecord, mask_secret},
-    ops::{ExternalAuthUpsertReq, IlmPolicy, ScimRotateTokenResp, SnapshotSchedule, TenantQuota},
+    ops::{
+        ControllerExternalAuthUpsertReq, IlmPolicy, ScimRotateTokenResp, SnapshotSchedule,
+        TenantQuota,
+    },
     security_shield::{QuarantineTarget, RANSOMWARE_EVENT, RansomwareAlertPayload},
 };
-use pki::PeerPrincipal;
+use pki::{PeerPrincipal, PeerRole};
 use serde::Deserialize;
 use std::{sync::Arc, time::Duration};
 use transport::{ControllerHttpResponse, control::HookIdRequest};
@@ -254,13 +257,19 @@ pub(super) fn handle_upsert_quota(
 pub(super) fn handle_upsert_external_auth(
     consensus: &ConsensusEngine,
     peer: PeerPrincipal,
-    req: ExternalAuthUpsertReq,
+    req: ControllerExternalAuthUpsertReq,
 ) -> ControllerHttpResponse {
+    let peer_role = peer.role;
     run_guarded_op(
         consensus,
         &peer,
         req,
-        |r| r.validate(),
+        |r| {
+            if r.bootstrap_secrets.is_some() && peer_role != PeerRole::Console {
+                return Err(model::Error::Unauthorized);
+            }
+            r.validate()
+        },
         |ctx, r| {
             let prev = ctx.consensus.store().external_auth_internal();
             let stored = StoredExternalAuthConfig::from_upsert(&r, &prev, ctx.now_ms);

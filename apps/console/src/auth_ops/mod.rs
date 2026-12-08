@@ -22,7 +22,8 @@ use backend::{AuthSecretCache, ControllerAuthConfigBackend, UnavailableAuthConfi
 use contracts::{
     SecretString,
     ops::{
-        ExternalAuthConfig, ExternalAuthRuntimeConfig, ExternalAuthUpsertReq, OidcDiscoveryTestReq,
+        ControllerExternalAuthUpsertReq, ExternalAuthBootstrapSecrets, ExternalAuthConfig,
+        ExternalAuthRuntimeConfig, ExternalAuthUpsertReq, OidcDiscoveryTestReq,
         OidcDiscoveryTestResp, OidcExternalAuthConfig, OidcPreset, SamlExternalAuthConfig,
         ScimExternalAuthConfig, ScimRotateTokenResp,
     },
@@ -175,25 +176,16 @@ impl ConsoleAuthService {
             .filter(|s| !s.expose_secret().is_empty())
             .map(|s| Zeroizing::new(s.expose_secret().to_owned()));
 
-        let incoming_scim_token = req
-            .scim
-            .static_bearer_token
-            .take()
-            .filter(|s| !s.expose_secret().is_empty())
-            .map(|s| Zeroizing::new(s.expose_secret().to_owned()));
-
-        let effective_secret = incoming_secret
+        let candidate_oidc_secret = incoming_secret
             .clone()
             .or_else(|| self.secrets.oidc_secret());
-        let effective_scim_token = incoming_scim_token
-            .clone()
-            .or_else(|| self.secrets.scim_token());
+        let candidate_scim_token = self.secrets.scim_token();
 
         let oidc_cfg = build_oidc_config(
             req.oidc.enabled,
             &req.oidc.issuer_url,
             &req.oidc.client_id,
-            effective_secret.clone(),
+            candidate_oidc_secret,
         );
         let saml_cfg = self
             .resolve_saml_config(
@@ -206,45 +198,67 @@ impl ConsoleAuthService {
 
         let mut scim_cfg = ScimConfig::new();
         scim_cfg.enabled = req.scim.enabled;
-        scim_cfg.static_bearer_token = effective_scim_token.clone();
+        scim_cfg.static_bearer_token = candidate_scim_token;
 
-        let next_state = ExternalAuthState {
+        let mut next_state = ExternalAuthState {
             oidc: oidc_cfg,
             saml: saml_cfg,
             scim: scim_cfg,
         };
         next_state.validate(self.allow_insecure_loopback)?;
 
-        // Persist effective active secrets so the first Controller-backed save preserves
-        // static OIDC/SCIM credentials when form fields are left blank; workload OIDC issuers
-        // are persisted solely in canonical `_gamja.idp.oidc` (never duplicated in Controller Raft).
-        req.oidc.client_secret = effective_secret
-            .as_ref()
-            .map(|s| SecretString::new(s.as_str()));
-        req.scim.static_bearer_token = effective_scim_token
+        // Supply active local static secrets only as conditional bootstrap fallbacks; the
+        // authoritative Controller state machine seeds them only when no value is stored yet,
+        // and preserves Controller-owned credentials on blank saves after bootstrap/rotation.
+        // Workload OIDC issuers are persisted solely in canonical `_gamja.idp.oidc`.
+        let bootstrap_secrets = ExternalAuthBootstrapSecrets {
+            oidc_client_secret: if incoming_secret.is_none() {
+                self.secrets
+                    .oidc_secret()
+                    .map(|s| SecretString::new(s.as_str()))
+            } else {
+                None
+            },
+            scim_static_bearer_token: self
+                .secrets
+                .scim_token()
+                .map(|s| SecretString::new(s.as_str())),
+        };
+        req.oidc.client_secret = incoming_secret
             .as_ref()
             .map(|s| SecretString::new(s.as_str()));
         req.workload_oidc_issuers.clear();
-        req.validate()?;
+        let ctrl_req = ControllerExternalAuthUpsertReq::from_public(req, Some(bootstrap_secrets));
+        ctrl_req.validate()?;
 
-        let mut saved = self.backend.upsert_config(req).await?;
+        let mut saved = self.backend.upsert_config(ctrl_req).await?;
+
+        // Re-read Controller's authoritative runtime secrets so a Console with stale cached
+        // credentials immediately converges to Controller-owned rotated secrets on blank saves.
+        let runtime = self.backend.get_runtime_config().await?;
+        let authoritative_oidc_secret = runtime
+            .oidc_client_secret
+            .as_ref()
+            .filter(|s| !s.expose_secret().is_empty())
+            .map(|s| Zeroizing::new(s.expose_secret().to_owned()));
+        let authoritative_scim_token = runtime
+            .scim_static_bearer_token
+            .as_ref()
+            .filter(|s| !s.expose_secret().is_empty())
+            .map(|s| Zeroizing::new(s.expose_secret().to_owned()));
+        if let Some(oidc) = next_state.oidc.as_mut() {
+            oidc.client_secret = authoritative_oidc_secret.clone();
+        }
+        next_state.scim.static_bearer_token = authoritative_scim_token.clone();
 
         let saved_issuers = self
             .authority
             .replace_workload_oidc_issuers(incoming_workload_issuers)
             .await?;
         self.authority.reload_external_auth(next_state).await?;
-        self.secrets.set_oidc_secret(effective_secret.clone());
-        self.secrets.set_scim_token(effective_scim_token.clone());
-        *self.last_synced.lock() = Some(ExternalAuthRuntimeConfig {
-            config: saved.clone(),
-            oidc_client_secret: effective_secret
-                .as_deref()
-                .map(|s| SecretString::new(s.as_str())),
-            scim_static_bearer_token: effective_scim_token
-                .as_deref()
-                .map(|s| SecretString::new(s.as_str())),
-        });
+        self.secrets.set_oidc_secret(authoritative_oidc_secret);
+        self.secrets.set_scim_token(authoritative_scim_token);
+        *self.last_synced.lock() = Some(runtime);
         saved.workload_oidc_issuers = saved_issuers;
         self.apply_endpoints(&mut saved);
         Ok(saved)

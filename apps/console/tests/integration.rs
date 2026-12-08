@@ -709,6 +709,31 @@ POST /auth/v1/authz/roles | 200 | {}
         );
     }
 
+    // Public Console PUT boundary must reject caller-supplied SCIM bearer tokens or bootstrap_secrets
+    // and leave the rotated SCIM token intact.
+    let attacker_tok = "scim_attacker_supplied_token_0123456789";
+    adm.run_cases(&format!(
+        r#"
+PUT /console/api/admin/auth/config | 400 | {{"oidc":{{"enabled":false}},"saml":{{"enabled":false}},"scim":{{"enabled":true,"static_bearer_token":"{attacker_tok}"}}}}
+PUT /console/api/admin/auth/config | 400 | {{"oidc":{{"enabled":false}},"saml":{{"enabled":false}},"scim":{{"enabled":true}},"bootstrap_secrets":{{"scim_static_bearer_token":"{attacker_tok}"}}}}
+"#
+    ))
+    .await;
+    for (tok, c) in [(attacker_tok, 401), (scim_tok.as_str(), 200)] {
+        assert_eq!(
+            adm.client
+                .send(
+                    transport::http_client::HttpRequest::get(format!("{}/scim/v2/Users", h.origin))
+                        .header("Authorization", &format!("Bearer {tok}"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status,
+            c
+        );
+    }
+
     let viewer_jwt = sign_tenant_jwt(&iss, "viewer-user", "viewer", "v");
     let viewer = Session::login_web_identity_role(
         &h,
