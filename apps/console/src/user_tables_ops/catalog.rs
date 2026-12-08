@@ -18,7 +18,7 @@ pub fn list_all_tables(
     pool: &AgentPool,
     controller: Option<&ControllerClient>,
 ) -> Vec<TableOverviewView> {
-    let (tables, _) = collect_table_observability(pool, controller, &[], None);
+    let (tables, _) = collect_table_observability(pool, controller, &[]);
     tables
 }
 

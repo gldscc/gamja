@@ -7,6 +7,7 @@ use contracts::{
     replication::{AuthorityTerm, ReplicaId, ReplicaRole},
     table::*,
 };
+use std::collections::BTreeMap;
 
 fn mock_agent_telemetry(node_id: &str, table: Option<TableTelemetrySummary>) -> AgentTelemetry {
     AgentTelemetry {

@@ -16,8 +16,6 @@ pub use query::{
 
 use contracts::{
     agent::{AgentAdmin, AgentTelemetry},
-    controller::{AgentRecord, DiscoverRequest, ReplicaGroupRecord},
-    replication::ReplicaGroupId,
     table::{
         PartitionDirectoryPort, PartitionDirectorySnapshot, TableId, TableMetricsSnapshot,
         TableName, TablePort, TableSchema, TableTelemetrySummary,
@@ -25,57 +23,23 @@ use contracts::{
 };
 use model::exec::global_fanout_pool;
 use models::build_table_view;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
+use std::{collections::BTreeSet, net::SocketAddr};
 use transport::{
     AgentPool, ControllerClient, DescribeTableRequest, ListTablesRequest, ListTablesScope,
-    TableClient,
 };
 
 const MAX_CONSOLE_TABLES: usize = 32;
-type GroupLeaders = BTreeMap<ReplicaGroupId, String>;
-
-pub(crate) fn group_leaders_by_node(
-    agents: &[AgentRecord],
-    groups: &[ReplicaGroupRecord],
-) -> GroupLeaders {
-    let nodes_by_replica: BTreeMap<_, _> = agents
-        .iter()
-        .map(|agent| (agent.replica_id, &agent.node_id))
-        .collect();
-    groups
-        .iter()
-        .filter(|group| !group.sub_quorum_fail_closed)
-        .filter_map(|group| {
-            let node_id = nodes_by_replica.get(&group.leader_replica)?;
-            Some((group.group_id, (*node_id).clone()))
-        })
-        .collect()
-}
-
-fn load_group_leaders(ctrl: &ControllerClient) -> GroupLeaders {
-    ctrl.discover(&DiscoverRequest {
-        since_revision: 0,
-        wait_timeout_ms: 0,
-    })
-    .map(|topology| group_leaders_by_node(&topology.agents, &topology.replica_groups))
-    .unwrap_or_default()
-}
 
 /// Collect bounded Table & Vector observability across controller, `:7000` TablePort,
 /// and structured mTLS `AgentTelemetry` payloads already fetched from live agents.
-/// Reuse the caller's leader map when it already has controller topology.
 pub fn collect_table_observability(
     pool: &AgentPool,
     controller: Option<&ControllerClient>,
     agent_telemetry: &[AgentTelemetry],
-    group_leaders: Option<GroupLeaders>,
 ) -> (Vec<TableOverviewView>, Option<TableClusterTelemetry>) {
     let (summary, discovered_ids) = aggregate_agent_table_telemetry(agent_telemetry);
     let tables = if let Some(ctrl) = controller {
-        collect_from_controller(pool, ctrl, ListTablesScope::UserOnly, group_leaders)
+        collect_from_controller(pool, ctrl, ListTablesScope::UserOnly)
     } else {
         collect_from_direct_agent(pool, &discovered_ids)
     };
@@ -139,13 +103,11 @@ fn collect_from_controller(
     pool: &AgentPool,
     ctrl: &ControllerClient,
     scope: ListTablesScope,
-    group_leaders: Option<GroupLeaders>,
 ) -> Vec<TableOverviewView> {
     let schemas = list_bounded_schemas(ctrl, scope);
     if schemas.is_empty() {
         return Vec::new();
     }
-    let group_leaders = Arc::new(group_leaders.unwrap_or_else(|| load_group_leaders(ctrl)));
     let ctrl = ctrl.clone();
     let pool = pool.clone();
     global_fanout_pool()
@@ -154,18 +116,8 @@ fn collect_from_controller(
                 .describe_table(&DescribeTableRequest::by_id(schema.id))
                 .ok()
                 .map(|r| r.directory);
-            let metrics = dir
-                .as_ref()
-                .and_then(|d| {
-                    collect_table_metrics(
-                        &pool,
-                        schema.id,
-                        schema.is_platform_managed(),
-                        d,
-                        &group_leaders,
-                    )
-                })
-                .or_else(|| direct_table_metrics(&pool, schema.id, schema.is_platform_managed()));
+            let metrics =
+                collect_table_metrics(&pool, schema.id, schema.is_platform_managed(), dir.as_ref());
             build_table_view(schema, dir.as_ref(), metrics)
         })
         .unwrap_or_default()
@@ -216,7 +168,7 @@ pub(crate) fn collect_platform_tables(
     controller: Option<&ControllerClient>,
 ) -> Vec<TableOverviewView> {
     if let Some(ctrl) = controller {
-        return collect_from_controller(pool, ctrl, ListTablesScope::PlatformOnly, None);
+        return collect_from_controller(pool, ctrl, ListTablesScope::PlatformOnly);
     }
     let Ok(agent) = pool.agent_client() else {
         return Vec::new();
@@ -257,79 +209,51 @@ pub(crate) fn inspect_platform_table(
     if !schema.is_platform_managed() {
         return Err(model::Error::NotFound);
     }
-    let metrics = dir
-        .as_ref()
-        .and_then(|d| {
-            let group_leaders = controller.map(load_group_leaders).unwrap_or_default();
-            collect_table_metrics(pool, schema.id, true, d, &group_leaders)
-        })
-        .or_else(|| direct_table_metrics(pool, schema.id, true));
+    let metrics = collect_table_metrics(pool, schema.id, true, dir.as_ref());
     Ok(build_table_view(schema, dir.as_ref(), metrics))
-}
-
-fn unique_leader_groups(
-    dir: &PartitionDirectorySnapshot,
-    group_leaders: &GroupLeaders,
-) -> Vec<ReplicaGroupId> {
-    let mut seen_groups = BTreeSet::new();
-    let mut seen_nodes = BTreeSet::new();
-    let mut target_groups = Vec::new();
-
-    for part in &dir.partitions {
-        if !seen_groups.insert(part.group_id) {
-            continue;
-        }
-        // Groups without a known leader still use AgentPool's per-group fallback.
-        if let Some(leader_node) = group_leaders.get(&part.group_id)
-            && !seen_nodes.insert(leader_node)
-        {
-            continue;
-        }
-        target_groups.push(part.group_id);
-    }
-    target_groups
 }
 
 fn collect_table_metrics(
     pool: &AgentPool,
     table_id: TableId,
     is_platform: bool,
-    dir: &PartitionDirectorySnapshot,
-    group_leaders: &GroupLeaders,
+    dir: Option<&PartitionDirectorySnapshot>,
 ) -> Option<TableMetricsSnapshot> {
-    let target_groups = unique_leader_groups(dir, group_leaders);
-    let pool = pool.clone();
+    let groups: BTreeSet<_> = dir
+        .into_iter()
+        .flat_map(|d| &d.partitions)
+        .map(|part| part.group_id)
+        .collect();
+    // Pin the selected addresses so a pool refresh cannot change the fan-out destinations.
+    let addresses: BTreeSet<_> = groups
+        .into_iter()
+        .filter_map(|group| pool.group_endpoint(group).ok().map(|ep| ep.address))
+        .collect();
+    let fanout_pool = pool.clone();
     let snaps = global_fanout_pool()
-        .map(target_groups, move |group_id| {
-            let client = pool.table_client_for_group(group_id).ok()?;
-            let client = if is_platform {
-                client.with_platform()
-            } else {
-                client
-            };
-            client.table_metrics(table_id).ok()
+        .map(addresses.iter().copied().collect(), move |address| {
+            table_metrics_at(&fanout_pool, table_id, is_platform, address)
         })
-        .ok()?;
-
-    let mut combined: Option<TableMetricsSnapshot> = None;
-    for snap in snaps.into_iter().flatten() {
-        combined = Some(match combined {
-            None => snap,
-            Some(cur) => add_metrics(cur, snap),
-        });
-    }
-    combined
+        .unwrap_or_default();
+    snaps.into_iter().flatten().reduce(add_metrics).or_else(|| {
+        let primary = pool.primary_endpoint().ok()?.address;
+        if addresses.contains(&primary) {
+            return None;
+        }
+        table_metrics_at(pool, table_id, is_platform, primary)
+    })
 }
 
-fn direct_table_metrics(
+fn table_metrics_at(
     pool: &AgentPool,
     table_id: TableId,
     is_platform: bool,
+    address: SocketAddr,
 ) -> Option<TableMetricsSnapshot> {
-    let client: TableClient = if is_platform {
-        pool.platform_table_client().ok()?
+    let client = if is_platform {
+        pool.platform_table_client_at(address).ok()?
     } else {
-        pool.table_client().ok()?
+        pool.table_client_at(address).ok()?
     };
     client.table_metrics(table_id).ok()
 }
@@ -404,8 +328,8 @@ mod fanout_tests {
     use super::*;
     use contracts::{
         agent::NodeState,
-        controller::DiscoverReply,
-        replication::{AuthorityTerm, ReplicaId, ReplicaRole},
+        controller::{AgentRecord, DiscoverReply, ReplicaGroupRecord},
+        replication::{AuthorityTerm, ReplicaGroupId, ReplicaId, ReplicaRole},
         table::{
             AbortTransactReq, AckCdcReq, AttributeType, BatchGetReq, BatchGetResp, BatchWriteReq,
             BatchWriteResp, CommitTransactReq, CompactVectorsReq, CompactVectorsResp,
@@ -421,8 +345,12 @@ mod fanout_tests {
     use model::{Error, Result};
     use parking_lot::{Condvar, Mutex};
     use std::{
+        collections::BTreeMap,
         net::Ipv4Addr,
-        sync::atomic::{AtomicUsize, Ordering},
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
         time::Duration,
     };
     use transport::{
@@ -699,7 +627,16 @@ mod fanout_tests {
     }
 
     #[test]
-    fn controller_table_views_deduplicate_leaders_and_keep_fallback_metrics() -> Result<()> {
+    fn controller_table_views_keep_pool_destinations_when_discovery_disagrees() -> Result<()> {
+        assert_controller_table_metrics(true)
+    }
+
+    #[test]
+    fn controller_table_views_deduplicate_unmapped_group_primary_fallback() -> Result<()> {
+        assert_controller_table_metrics(false)
+    }
+
+    fn assert_controller_table_metrics(controller_leader_mismatch: bool) -> Result<()> {
         let tid = TableId(42);
         let mut platform_schema = sample_schema(43, "_gamja.console.metrics");
         platform_schema.ownership = TableOwnership::PlatformManaged {
@@ -749,6 +686,7 @@ mod fanout_tests {
         let g_missing = ReplicaGroupId([2; 16]);
         let g_shared = ReplicaGroupId([3; 16]);
         let g_err = ReplicaGroupId([4; 16]);
+        let g_other = ReplicaGroupId([5; 16]);
         let reps = [1, 2, 3].map(|i| ReplicaId([i; 16]));
         let addrs = [srv0.address(), srv1.address(), srv_err.address()];
         let endpoints: Vec<AgentEndpoint> = reps
@@ -759,13 +697,13 @@ mod fanout_tests {
                 node_id: format!("node-{i}"),
                 replica_id: Some(*rep),
                 address: addr,
-                is_primary: i == 1,
+                is_primary: i == 0,
                 ready: true,
             })
             .collect();
-        let groups: Vec<ReplicaGroupRecord> = [g_main, g_shared, g_err]
+        let mut groups: Vec<ReplicaGroupRecord> = [g_main, g_shared, g_other, g_err]
             .into_iter()
-            .zip([reps[0], reps[0], reps[2]])
+            .zip([reps[0], reps[0], reps[1], reps[2]])
             .map(|(gid, rep)| ReplicaGroupRecord {
                 group_id: gid,
                 leader_replica: rep,
@@ -779,15 +717,13 @@ mod fanout_tests {
 
         let pool = AgentPool::new(endpoints.clone(), mtls.pool_cfg())?;
         pool.replace_topology(1, endpoints.clone(), &groups)?;
+        if controller_leader_mismatch {
+            let group = groups.iter_mut().find(|g| g.group_id == g_other).unwrap();
+            group.leader_replica = reps[0];
+            group.members = vec![reps[0]];
+        }
 
-        let empty_dir = PartitionDirectorySnapshot {
-            table_id: tid,
-            epoch: 1,
-            partitions: vec![],
-        };
-        assert!(collect_table_metrics(&pool, tid, false, &empty_dir, &BTreeMap::new()).is_none());
-
-        let single_dir = PartitionDirectorySnapshot {
+        let error_dir = PartitionDirectorySnapshot {
             table_id: tid,
             epoch: 1,
             partitions: vec![PartitionRange {
@@ -799,19 +735,17 @@ mod fanout_tests {
                 epoch: 1,
             }],
         };
-        assert!(collect_table_metrics(&pool, tid, false, &single_dir, &BTreeMap::new()).is_none());
-
         let directory = |table_id| PartitionDirectorySnapshot {
             table_id,
             epoch: 1,
-            partitions: [g_main, g_main, g_shared, g_err, g_missing]
+            partitions: [g_main, g_main, g_shared, g_other, g_err, g_missing]
                 .into_iter()
                 .zip(0_u8..)
                 .map(|(group_id, index)| PartitionRange {
                     id: PartitionId(u64::from(index) + 1),
                     table_id,
                     start_key: if index == 0 { vec![] } else { vec![index] },
-                    end_key: (index < 4).then(|| vec![index + 1]),
+                    end_key: (index < 5).then(|| vec![index + 1]),
                     group_id,
                     epoch: 1,
                 })
@@ -858,15 +792,24 @@ mod fanout_tests {
         let user = crate::user_tables_ops::list_all_tables(&pool, Some(&controller));
         assert_eq!(user.len(), 1);
         assert_metrics(&user[0], tid);
-        assert_eq!(counts(), [1, 1, 2]); // Includes the earlier failing single-group call.
+        assert_eq!(counts(), [1, 1, 1]);
         let platform = collect_platform_tables(&pool, Some(&controller));
         assert_eq!(platform.len(), 1);
         assert_metrics(&platform[0], platform_id);
-        assert_eq!(counts(), [2, 2, 3]);
+        assert_eq!(counts(), [2, 2, 2]);
         let inspected = inspect_platform_table(&pool, Some(&controller), &platform_name)?;
         assert_metrics(&inspected, platform_id);
-        assert_eq!(counts(), [3, 3, 4]);
-        assert_eq!(discovery_calls.load(Ordering::Acquire), 3);
+        assert_eq!(counts(), [3, 3, 3]);
+        assert_eq!(discovery_calls.load(Ordering::Acquire), 0);
+
+        let primary = collect_table_metrics(&pool, tid, false, Some(&error_dir));
+        assert_eq!(primary, Some(sample_metrics(42, 10, 100, 1_000)));
+        assert_eq!(counts(), [4, 3, 4]);
+
+        let mut primary_dir = error_dir;
+        primary_dir.partitions[0].group_id = g_main;
+        assert!(collect_table_metrics(&pool, TableId(44), false, Some(&primary_dir)).is_none());
+        assert_eq!(counts(), [5, 3, 4]);
         Ok(())
     }
 
