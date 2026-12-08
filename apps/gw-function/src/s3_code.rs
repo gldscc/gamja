@@ -8,7 +8,9 @@ use auth::{
 };
 use bytes::Bytes;
 use contracts::{SecretString, headers::amz};
-use function::{LambdaError, LambdaResult, ports::S3CodeFetcher, runtime::parse_internal_endpoint};
+use function::{
+    FunctionError, FunctionResult, ports::S3CodeFetcher, runtime::parse_internal_endpoint,
+};
 use gateway_kit::sigv4::VerifiedSigV4Session;
 use http::{
     HeaderMap, HeaderName, HeaderValue, Method, StatusCode,
@@ -102,13 +104,13 @@ impl S3CodeFetcher for GatewayS3CodeFetcher {
         bucket: &str,
         key: &str,
         max_bytes: usize,
-    ) -> LambdaResult<Bytes> {
+    ) -> FunctionResult<Bytes> {
         self.verify_bucket_namespace(namespace, bucket).await?;
         let reserved_permits = permits_for_bytes(max_bytes);
         let mut permit = Arc::clone(&self.body_budget)
             .try_acquire_many_owned(reserved_permits)
             .map_err(|_| {
-                LambdaError::TooManyRequests("Gateway in-flight body budget exhausted".into())
+                FunctionError::TooManyRequests("Gateway in-flight body budget exhausted".into())
             })?;
 
         let path = encode_s3_path(bucket, key);
@@ -140,13 +142,13 @@ impl S3CodeFetcher for GatewayS3CodeFetcher {
                 *self.held_permit.lock() = retained;
                 Ok(response.body)
             }
-            StatusCode::NOT_FOUND => Err(LambdaError::invalid(format!(
+            StatusCode::NOT_FOUND => Err(FunctionError::invalid(format!(
                 "Error occurred while GetObject. S3 Error Code: NoSuchKey. Object s3://{bucket}/{key} was not found"
             ))),
-            StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED => Err(LambdaError::AccessDenied(
+            StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED => Err(FunctionError::AccessDenied(
                 format!("Access denied reading function code from s3://{bucket}/{key}"),
             )),
-            status => Err(LambdaError::Service(format!(
+            status => Err(FunctionError::Service(format!(
                 "S3 gateway returned status {} while fetching s3://{bucket}/{key}",
                 status.as_u16()
             ))),
@@ -155,9 +157,9 @@ impl S3CodeFetcher for GatewayS3CodeFetcher {
 }
 
 impl GatewayS3CodeFetcher {
-    async fn verify_bucket_namespace(&self, namespace: &str, bucket: &str) -> LambdaResult<()> {
+    async fn verify_bucket_namespace(&self, namespace: &str, bucket: &str) -> FunctionResult<()> {
         if namespace != self.caller_namespace {
-            return Err(LambdaError::AccessDenied(
+            return Err(FunctionError::AccessDenied(
                 "cross-namespace S3 bucket access is not allowed".into(),
             ));
         }
@@ -165,18 +167,18 @@ impl GatewayS3CodeFetcher {
         let bucket = bucket.to_owned();
         let owner_namespace = tokio::task::spawn_blocking(move || store.get_bucket_owner(&bucket))
             .await
-            .map_err(|_| LambdaError::Service("bucket namespace lookup worker failed".into()))?
-            .map_err(LambdaError::from)?
+            .map_err(|_| FunctionError::Service("bucket namespace lookup worker failed".into()))?
+            .map_err(FunctionError::from)?
             .map(|record| record.owner_namespace);
         if owner_namespace.as_deref() != Some(namespace) {
-            return Err(LambdaError::AccessDenied(
+            return Err(FunctionError::AccessDenied(
                 "cross-namespace S3 bucket access is not allowed".into(),
             ));
         }
         Ok(())
     }
 
-    fn signed_get_headers(&self, path: &str) -> LambdaResult<HeaderMap> {
+    fn signed_get_headers(&self, path: &str) -> FunctionResult<HeaderMap> {
         let date = model::time::format_amz_date(model::time::now_secs());
         let payload_hash = sha256_hex(&[]);
         let mut signed = vec![
@@ -209,7 +211,7 @@ impl GatewayS3CodeFetcher {
             headers.insert(
                 HeaderName::from_static(name),
                 HeaderValue::from_str(value)
-                    .map_err(|_| LambdaError::Service("invalid S3 signing header".into()))?,
+                    .map_err(|_| FunctionError::Service("invalid S3 signing header".into()))?,
             );
         }
         Ok(headers)
@@ -234,12 +236,12 @@ fn encode_s3_path(bucket: &str, key: &str) -> String {
     path
 }
 
-fn map_http_error(err: HttpClientError, max_bytes: usize) -> LambdaError {
+fn map_http_error(err: HttpClientError, max_bytes: usize) -> FunctionError {
     match err {
-        HttpClientError::BodyTooLarge(_) => LambdaError::RequestTooLarge(format!(
+        HttpClientError::BodyTooLarge(_) => FunctionError::RequestTooLarge(format!(
             "Zipped size must be smaller than {max_bytes} bytes"
         )),
-        other => LambdaError::Service(format!("failed to fetch function code from S3: {other}")),
+        other => FunctionError::Service(format!("failed to fetch function code from S3: {other}")),
     }
 }
 

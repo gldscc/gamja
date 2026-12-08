@@ -68,7 +68,7 @@ impl ShardedTables {
             )
         })));
 
-        for (index, spec) in lambda_platform_table_specs().iter().enumerate() {
+        for (index, spec) in function_platform_table_specs().iter().enumerate() {
             let id = TableId(index as u64 + 1);
             let engine = tables.engine(id);
             let schema = spec.to_table_schema(id, model::time::now_ms()).unwrap();
@@ -90,7 +90,7 @@ impl PlatformTableEnsurePort for ShardedTables {
         &self,
         req: &EnsurePlatformTablesRequest,
     ) -> Result<EnsurePlatformTablesReply> {
-        let specs = lambda_platform_table_specs();
+        let specs = function_platform_table_specs();
         let mut tables = Vec::new();
         for spec in &req.tables {
             let index = specs
@@ -218,7 +218,7 @@ fn service(
     let store =
         PlatformFunctionMetadataStore::new(PlatformTableClient::new(tables.clone(), tables))
             .unwrap();
-    let service = LambdaService::new(
+    let service = FunctionService::new(
         "us-east-1",
         RuntimePolicyConfig::default(),
         store.clone(),
@@ -375,16 +375,16 @@ impl CodeBundleStore for DeleteOutage {
         &self,
         key: &str,
         bytes: Bytes,
-    ) -> LambdaResult<function::ports::StoredBundleMeta> {
+    ) -> FunctionResult<function::ports::StoredBundleMeta> {
         self.0.put_bundle(key, bytes).await
     }
 
-    async fn get_bundle(&self, key: &str) -> LambdaResult<Bytes> {
+    async fn get_bundle(&self, key: &str) -> FunctionResult<Bytes> {
         self.0.get_bundle(key).await
     }
 
-    async fn delete_bundles(&self, _: &[String]) -> LambdaResult<()> {
-        Err(LambdaError::Service("object storage unavailable".into()))
+    async fn delete_bundles(&self, _: &[String]) -> FunctionResult<()> {
+        Err(FunctionError::Service("object storage unavailable".into()))
     }
 }
 
@@ -397,7 +397,7 @@ async fn cleanup_survives_outage_and_gateway_restart_on_four_shards() {
         PlatformFunctionMetadataStore::new(PlatformTableClient::new(tables.clone(), tables))
             .unwrap();
     let api = Arc::new(
-        LambdaService::new(
+        FunctionService::new(
             "us-east-1",
             RuntimePolicyConfig::default(),
             store.clone(),

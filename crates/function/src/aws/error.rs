@@ -4,14 +4,14 @@ use http::StatusCode;
 use model::{Error, ErrorKind};
 use std::fmt;
 
-pub type LambdaResult<T> = Result<T, LambdaError>;
+pub type FunctionResult<T> = Result<T, FunctionError>;
 
 const INTERNAL_MESSAGE: &str = "The service encountered an internal error. Please try again later.";
 
 /// AWS Lambda API exception. The payload is the client-visible message, except for
-/// [`LambdaError::Service`], whose detail is for operator logs only.
+/// [`FunctionError::Service`], whose detail is for operator logs only.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum LambdaError {
+pub enum FunctionError {
     InvalidParameterValue(String),
     RequestTooLarge(String),
     ResourceNotFound(String),
@@ -24,7 +24,7 @@ pub enum LambdaError {
     Service(String),
 }
 
-impl LambdaError {
+impl FunctionError {
     pub fn invalid(message: impl Into<String>) -> Self {
         Self::InvalidParameterValue(message.into())
     }
@@ -88,15 +88,15 @@ impl LambdaError {
     }
 }
 
-impl fmt::Display for LambdaError {
+impl fmt::Display for FunctionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}: {}", self.code(), self.detail())
     }
 }
 
-impl std::error::Error for LambdaError {}
+impl std::error::Error for FunctionError {}
 
-impl From<Error> for LambdaError {
+impl From<Error> for FunctionError {
     fn from(error: Error) -> Self {
         let message = error
             .message()

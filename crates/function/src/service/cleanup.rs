@@ -1,21 +1,21 @@
 //! Bounded retries of durable code reclamation intents across gateway restarts.
 
-use super::LambdaService;
+use super::FunctionService;
 use crate::{
-    LambdaResult,
+    FunctionResult,
     ports::{CleanupIntent, CodeBundleStore, FunctionMetadataStore, FunctionRuntime},
 };
 
 const CLEANUP_PAGE_SIZE: usize = 16;
 
-impl<M, C, R> LambdaService<M, C, R>
+impl<M, C, R> FunctionService<M, C, R>
 where
     M: FunctionMetadataStore,
     C: CodeBundleStore,
     R: FunctionRuntime,
 {
     /// Process one bounded page. Failed entries stay eligible on the next full pass.
-    pub async fn reconcile_pending_cleanups(&self) -> LambdaResult<()> {
+    pub async fn reconcile_pending_cleanups(&self) -> FunctionResult<()> {
         let mut cursor = self.cleanup_cursor.lock().await;
         let page = self
             .metadata
@@ -38,14 +38,14 @@ where
     pub(super) async fn try_cleanup(&self, intent: &CleanupIntent) {
         if let Err(error) = self.finish_cleanup(intent).await {
             model::log::warn(
-                "lambda",
+                "function",
                 "code cleanup deferred",
                 &[model::log::Field::str("error", error.detail())],
             );
         }
     }
 
-    async fn finish_cleanup(&self, intent: &CleanupIntent) -> LambdaResult<()> {
+    async fn finish_cleanup(&self, intent: &CleanupIntent) -> FunctionResult<()> {
         // The coordinator can make the intent visible before the other participants.
         if !self.metadata.cleanup_ready(intent).await? {
             return Ok(());

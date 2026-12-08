@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use function::{
-    LambdaError, LambdaResult, LambdaService,
+    FunctionError, FunctionResult, FunctionService,
     aws::{LambdaHttpRequest, LambdaHttpResponse, dispatch},
     ports::{
         AsyncInvocationDelivery, AsyncInvocationQueue, CleanupIntent, CodeBundleStore,
@@ -49,8 +49,8 @@ fn key(ns: &str, name: &str) -> FunctionKey {
     (ns.to_owned(), name.to_owned())
 }
 
-fn missing(what: &str) -> LambdaError {
-    LambdaError::ResourceNotFound(format!("{what} not found"))
+fn missing(what: &str) -> FunctionError {
+    FunctionError::ResourceNotFound(format!("{what} not found"))
 }
 
 fn page<T: Clone>(matching: impl Iterator<Item = T>, max_items: usize) -> Page<T> {
@@ -61,7 +61,7 @@ fn page<T: Clone>(matching: impl Iterator<Item = T>, max_items: usize) -> Page<T
 }
 
 impl Tables {
-    fn function(&mut self, ns: &str, name: &str) -> LambdaResult<&mut FunctionRecord> {
+    fn function(&mut self, ns: &str, name: &str) -> FunctionResult<&mut FunctionRecord> {
         self.functions
             .get_mut(&key(ns, name))
             .ok_or_else(|| missing("function"))
@@ -72,7 +72,7 @@ impl Tables {
         ns: &str,
         name: &str,
         expected: &str,
-    ) -> LambdaResult<&mut FunctionRecord> {
+    ) -> FunctionResult<&mut FunctionRecord> {
         let race = self.lose_races > 0;
         self.lose_races = self.lose_races.saturating_sub(1);
         let races_left = self.lose_races;
@@ -84,7 +84,7 @@ impl Tables {
         Ok(record)
     }
 
-    fn check_target(&self, alias: &AliasRecord) -> LambdaResult<()> {
+    fn check_target(&self, alias: &AliasRecord) -> FunctionResult<()> {
         let function = key(&alias.namespace, &alias.function_name);
         let exists = self.functions.contains_key(&function)
             && match alias.target {
@@ -104,12 +104,12 @@ fn alias_key(alias: &AliasRecord) -> (FunctionKey, String) {
 
 #[async_trait]
 impl FunctionMetadataStore for MemMetadata {
-    async fn create_function(&self, record: FunctionRecord) -> LambdaResult<()> {
+    async fn create_function(&self, record: FunctionRecord) -> FunctionResult<()> {
         let pause = {
             let mut t = self.0.lock();
             let key = key(&record.namespace, &record.name);
             if t.functions.contains_key(&key) {
-                return Err(LambdaError::ResourceConflict("exists".into()));
+                return Err(FunctionError::ResourceConflict("exists".into()));
             }
             t.functions.insert(key, record);
             t.pause_after_commit.take()
@@ -120,7 +120,7 @@ impl FunctionMetadataStore for MemMetadata {
         Ok(())
     }
 
-    async fn get_function(&self, ns: &str, name: &str) -> LambdaResult<Option<FunctionRecord>> {
+    async fn get_function(&self, ns: &str, name: &str) -> FunctionResult<Option<FunctionRecord>> {
         Ok(self.0.lock().functions.get(&key(ns, name)).cloned())
     }
 
@@ -129,7 +129,7 @@ impl FunctionMetadataStore for MemMetadata {
         ns: &str,
         marker: Option<&str>,
         max_items: usize,
-    ) -> LambdaResult<Page<FunctionRecord>> {
+    ) -> FunctionResult<Page<FunctionRecord>> {
         let t = self.0.lock();
         let matching = t
             .functions
@@ -144,7 +144,7 @@ impl FunctionMetadataStore for MemMetadata {
         name: &str,
         update: CodeUpdate,
         expected: &str,
-    ) -> LambdaResult<FunctionRecord> {
+    ) -> FunctionResult<FunctionRecord> {
         let (record, pause) = {
             let mut t = self.0.lock();
             let record = t.function_at(ns, name, expected)?;
@@ -163,7 +163,9 @@ impl FunctionMetadataStore for MemMetadata {
                 },
             );
             if std::mem::take(&mut t.ambiguous_code_commit) {
-                return Err(LambdaError::Service("connection reset after commit".into()));
+                return Err(FunctionError::Service(
+                    "connection reset after commit".into(),
+                ));
             }
             (record, t.pause_after_commit.take())
         };
@@ -179,7 +181,7 @@ impl FunctionMetadataStore for MemMetadata {
         name: &str,
         update: ConfigurationUpdate,
         expected: &str,
-    ) -> LambdaResult<FunctionRecord> {
+    ) -> FunctionResult<FunctionRecord> {
         let mut t = self.0.lock();
         let record = t.function_at(ns, name, expected)?;
         record.apply_configuration(update);
@@ -192,7 +194,7 @@ impl FunctionMetadataStore for MemMetadata {
         name: &str,
         publish: VersionPublish,
         expected: &str,
-    ) -> LambdaResult<FunctionVersionRecord> {
+    ) -> FunctionResult<FunctionVersionRecord> {
         let mut t = self.0.lock();
         let version = t.function_at(ns, name, expected)?.apply_publish(publish)?;
         t.versions
@@ -205,7 +207,7 @@ impl FunctionMetadataStore for MemMetadata {
         ns: &str,
         name: &str,
         version: u64,
-    ) -> LambdaResult<Option<FunctionVersionRecord>> {
+    ) -> FunctionResult<Option<FunctionVersionRecord>> {
         Ok(self
             .0
             .lock()
@@ -220,7 +222,7 @@ impl FunctionMetadataStore for MemMetadata {
         name: &str,
         marker: Option<u64>,
         max_items: usize,
-    ) -> LambdaResult<Page<FunctionVersionRecord>> {
+    ) -> FunctionResult<Page<FunctionVersionRecord>> {
         let t = self.0.lock();
         let matching = t.versions.values().filter(|v| {
             v.namespace == ns && v.name == name && marker.is_none_or(|m| v.version > m)
@@ -228,11 +230,11 @@ impl FunctionMetadataStore for MemMetadata {
         Ok(page(matching.cloned(), max_items))
     }
 
-    async fn create_alias(&self, record: AliasRecord) -> LambdaResult<()> {
+    async fn create_alias(&self, record: AliasRecord) -> FunctionResult<()> {
         let mut t = self.0.lock();
         t.check_target(&record)?;
         if t.aliases.contains_key(&alias_key(&record)) {
-            return Err(LambdaError::ResourceConflict("alias exists".into()));
+            return Err(FunctionError::ResourceConflict("alias exists".into()));
         }
         t.aliases.insert(alias_key(&record), record);
         Ok(())
@@ -243,7 +245,7 @@ impl FunctionMetadataStore for MemMetadata {
         ns: &str,
         function_name: &str,
         alias: &str,
-    ) -> LambdaResult<Option<AliasRecord>> {
+    ) -> FunctionResult<Option<AliasRecord>> {
         let key = (key(ns, function_name), alias.to_owned());
         Ok(self.0.lock().aliases.get(&key).cloned())
     }
@@ -255,7 +257,7 @@ impl FunctionMetadataStore for MemMetadata {
         target: Option<VersionRef>,
         marker: Option<&str>,
         max_items: usize,
-    ) -> LambdaResult<Page<AliasRecord>> {
+    ) -> FunctionResult<Page<AliasRecord>> {
         let t = self.0.lock();
         let matching = t.aliases.values().filter(|a| {
             a.namespace == ns
@@ -266,7 +268,7 @@ impl FunctionMetadataStore for MemMetadata {
         Ok(page(matching.cloned(), max_items))
     }
 
-    async fn update_alias(&self, record: AliasRecord, expected: &str) -> LambdaResult<()> {
+    async fn update_alias(&self, record: AliasRecord, expected: &str) -> FunctionResult<()> {
         let mut t = self.0.lock();
         t.check_target(&record)?;
         let current = t
@@ -278,7 +280,7 @@ impl FunctionMetadataStore for MemMetadata {
         Ok(())
     }
 
-    async fn delete_alias(&self, ns: &str, function_name: &str, alias: &str) -> LambdaResult<()> {
+    async fn delete_alias(&self, ns: &str, function_name: &str, alias: &str) -> FunctionResult<()> {
         let mut t = self.0.lock();
         t.function(ns, function_name)?;
         t.aliases
@@ -291,16 +293,21 @@ impl FunctionMetadataStore for MemMetadata {
         ns: &str,
         name: &str,
         tags: BTreeMap<String, String>,
-    ) -> LambdaResult<()> {
+    ) -> FunctionResult<()> {
         self.0.lock().function(ns, name)?.apply_tags(tags)
     }
 
-    async fn untag_resource(&self, ns: &str, name: &str, tag_keys: &[String]) -> LambdaResult<()> {
+    async fn untag_resource(
+        &self,
+        ns: &str,
+        name: &str,
+        tag_keys: &[String],
+    ) -> FunctionResult<()> {
         self.0.lock().function(ns, name)?.remove_tags(tag_keys);
         Ok(())
     }
 
-    async fn list_tags(&self, ns: &str, name: &str) -> LambdaResult<BTreeMap<String, String>> {
+    async fn list_tags(&self, ns: &str, name: &str) -> FunctionResult<BTreeMap<String, String>> {
         Ok(self.0.lock().function(ns, name)?.tags.clone())
     }
 
@@ -309,7 +316,7 @@ impl FunctionMetadataStore for MemMetadata {
         ns: &str,
         name: &str,
         version: Option<u64>,
-    ) -> LambdaResult<CleanupIntent> {
+    ) -> FunctionResult<CleanupIntent> {
         let mut t = self.0.lock();
         let function = key(ns, name);
         let mut deleted_blob_keys = Vec::new();
@@ -322,7 +329,9 @@ impl FunctionMetadataStore for MemMetadata {
                 .iter()
                 .any(|((f, _), a)| *f == function && a.target == VersionRef::Published(version))
             {
-                return Err(LambdaError::ResourceConflict("alias references it".into()));
+                return Err(FunctionError::ResourceConflict(
+                    "alias references it".into(),
+                ));
             }
             deleted_blob_keys.extend(t.versions.remove(&row).map(|v| v.code.blob_key));
         } else {
@@ -352,7 +361,7 @@ impl FunctionMetadataStore for MemMetadata {
         &self,
         marker: Option<&str>,
         max_items: usize,
-    ) -> LambdaResult<Page<CleanupIntent>> {
+    ) -> FunctionResult<Page<CleanupIntent>> {
         let t = self.0.lock();
         Ok(page(
             t.cleanups
@@ -363,11 +372,11 @@ impl FunctionMetadataStore for MemMetadata {
         ))
     }
 
-    async fn cleanup_ready(&self, _: &CleanupIntent) -> LambdaResult<bool> {
+    async fn cleanup_ready(&self, _: &CleanupIntent) -> FunctionResult<bool> {
         Ok(true)
     }
 
-    async fn ack_cleanup(&self, id: &str) -> LambdaResult<()> {
+    async fn ack_cleanup(&self, id: &str) -> FunctionResult<()> {
         self.0.lock().cleanups.remove(id);
         Ok(())
     }
@@ -375,7 +384,7 @@ impl FunctionMetadataStore for MemMetadata {
     async fn put_event_invoke_config(
         &self,
         record: EventInvokeConfigRecord,
-    ) -> LambdaResult<EventInvokeConfigRecord> {
+    ) -> FunctionResult<EventInvokeConfigRecord> {
         let mut tables = self.0.lock();
         let fk = key(&record.namespace, &record.function_name);
         if !tables.functions.contains_key(&fk) {
@@ -392,7 +401,7 @@ impl FunctionMetadataStore for MemMetadata {
         namespace: &str,
         function_name: &str,
         qualifier: &str,
-    ) -> LambdaResult<Option<EventInvokeConfigRecord>> {
+    ) -> FunctionResult<Option<EventInvokeConfigRecord>> {
         Ok(self
             .0
             .lock()
@@ -405,7 +414,7 @@ impl FunctionMetadataStore for MemMetadata {
         &self,
         record: EventInvokeConfigRecord,
         expected_revision_id: &str,
-    ) -> LambdaResult<EventInvokeConfigRecord> {
+    ) -> FunctionResult<EventInvokeConfigRecord> {
         let mut tables = self.0.lock();
         let k = (
             key(&record.namespace, &record.function_name),
@@ -425,7 +434,7 @@ impl FunctionMetadataStore for MemMetadata {
         namespace: &str,
         function_name: &str,
         qualifier: &str,
-    ) -> LambdaResult<()> {
+    ) -> FunctionResult<()> {
         let mut tables = self.0.lock();
         let k = (key(namespace, function_name), qualifier.to_owned());
         tables
@@ -441,7 +450,7 @@ impl FunctionMetadataStore for MemMetadata {
         function_name: &str,
         marker: Option<&str>,
         max_items: usize,
-    ) -> LambdaResult<Page<EventInvokeConfigRecord>> {
+    ) -> FunctionResult<Page<EventInvokeConfigRecord>> {
         let tables = self.0.lock();
         let fk = key(namespace, function_name);
         if !tables.functions.contains_key(&fk) {
@@ -485,7 +494,7 @@ impl TestPause {
 
 #[async_trait]
 impl CodeBundleStore for MemBundles {
-    async fn put_bundle(&self, blob_key: &str, bytes: Bytes) -> LambdaResult<StoredBundleMeta> {
+    async fn put_bundle(&self, blob_key: &str, bytes: Bytes) -> FunctionResult<StoredBundleMeta> {
         let meta = StoredBundleMeta {
             sha256_base64: STANDARD.encode(model::crypto::sha256(&bytes)),
             code_size: bytes.len() as u64,
@@ -495,7 +504,7 @@ impl CodeBundleStore for MemBundles {
         Ok(meta)
     }
 
-    async fn get_bundle(&self, blob_key: &str) -> LambdaResult<Bytes> {
+    async fn get_bundle(&self, blob_key: &str) -> FunctionResult<Bytes> {
         self.1
             .reads
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -507,7 +516,7 @@ impl CodeBundleStore for MemBundles {
         blobs.get(blob_key).cloned().ok_or_else(|| missing("blob"))
     }
 
-    async fn delete_bundles(&self, blob_keys: &[String]) -> LambdaResult<()> {
+    async fn delete_bundles(&self, blob_keys: &[String]) -> FunctionResult<()> {
         let mut blobs = self.0.lock();
         for key in blob_keys {
             blobs.remove(key);
@@ -521,7 +530,7 @@ impl CodeBundleStore for MemBundles {
 pub struct FakeRuntime {
     pub slots: Option<Arc<tokio::sync::Semaphore>>,
     pub calls: Arc<Mutex<Vec<InvocationRequest>>>,
-    pub next: Arc<Mutex<Option<LambdaResult<InvocationOutcome>>>>,
+    pub next: Arc<Mutex<Option<FunctionResult<InvocationOutcome>>>>,
     pub invalidated: Arc<Mutex<Vec<(String, String)>>>,
 }
 
@@ -529,12 +538,12 @@ pub struct FakeRuntime {
 impl FunctionRuntime for FakeRuntime {
     type Slot = Option<tokio::sync::OwnedSemaphorePermit>;
 
-    fn acquire_slot(&self) -> LambdaResult<Self::Slot> {
+    fn acquire_slot(&self) -> FunctionResult<Self::Slot> {
         self.slots
             .clone()
             .map(|slots| {
                 slots.try_acquire_owned().map_err(|_| {
-                    LambdaError::TooManyRequests("No function isolate is available".into())
+                    FunctionError::TooManyRequests("No function isolate is available".into())
                 })
             })
             .transpose()
@@ -544,7 +553,7 @@ impl FunctionRuntime for FakeRuntime {
         &self,
         _: Self::Slot,
         req: InvocationRequest,
-    ) -> LambdaResult<InvocationOutcome> {
+    ) -> FunctionResult<InvocationOutcome> {
         self.calls.lock().push(req.clone());
         self.next.lock().take().unwrap_or(Ok(InvocationOutcome {
             payload: req.payload,
@@ -568,20 +577,20 @@ pub struct FakeAsyncQueue {
 
 #[async_trait]
 impl AsyncInvocationQueue for FakeAsyncQueue {
-    async fn enqueue(&self, envelope: AsyncInvocationEnvelope) -> LambdaResult<()> {
+    async fn enqueue(&self, envelope: AsyncInvocationEnvelope) -> FunctionResult<()> {
         self.enqueued.lock().push(envelope);
         Ok(())
     }
 
-    async fn poll(&self, _: usize, _: u32, _: u32) -> LambdaResult<Vec<AsyncInvocationDelivery>> {
+    async fn poll(&self, _: usize, _: u32, _: u32) -> FunctionResult<Vec<AsyncInvocationDelivery>> {
         Ok(Vec::new())
     }
 
-    async fn ack(&self, _: &str) -> LambdaResult<()> {
+    async fn ack(&self, _: &str) -> FunctionResult<()> {
         Ok(())
     }
 
-    async fn nack_with_delay(&self, _: &str, _: u32) -> LambdaResult<()> {
+    async fn nack_with_delay(&self, _: &str, _: u32) -> FunctionResult<()> {
         Ok(())
     }
 }
@@ -591,7 +600,7 @@ pub struct Harness {
     pub bundles: MemBundles,
     pub runtime: FakeRuntime,
     pub async_queue: Arc<FakeAsyncQueue>,
-    pub service: Arc<LambdaService<MemMetadata, MemBundles, FakeRuntime>>,
+    pub service: Arc<FunctionService<MemMetadata, MemBundles, FakeRuntime>>,
 }
 
 impl Harness {
@@ -607,7 +616,7 @@ impl Harness {
             ..FakeRuntime::default()
         };
         let async_queue = Arc::new(FakeAsyncQueue::default());
-        let service = LambdaService::new(
+        let service = FunctionService::new(
             REGION,
             policy,
             metadata.clone(),

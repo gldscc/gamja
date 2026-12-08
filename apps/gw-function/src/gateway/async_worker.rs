@@ -4,7 +4,7 @@
 use bytes::Bytes;
 use contracts::sqs::{MAX_VISIBILITY_TIMEOUT_SECS, parse_queue_arn};
 use function::{
-    LambdaError, LambdaService,
+    FunctionError, FunctionService,
     ports::{
         AsyncInvocationDelivery, CodeBundleStore, FunctionMetadataStore, InternalCallRequest,
         InternalService,
@@ -20,7 +20,7 @@ use std::{sync::Arc, time::Duration};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-const COMPONENT: &str = "gamja-gw-lambda";
+const COMPONENT: &str = "gamja-gw-function";
 const DESTINATION_TIMEOUT: Duration = Duration::from_secs(10);
 const X_AMZ_TARGET: HeaderName = HeaderName::from_static("x-amz-target");
 const SQS_JSON_CONTENT_TYPE: HeaderValue = HeaderValue::from_static("application/x-amz-json-1.0");
@@ -60,7 +60,7 @@ pub struct AsyncWorkerPool {
 
 impl AsyncWorkerPool {
     pub fn spawn<M, C>(
-        service: Arc<LambdaService<M, C, V8FunctionRuntime>>,
+        service: Arc<FunctionService<M, C, V8FunctionRuntime>>,
         cfg: AsyncWorkerConfig,
     ) -> Self
     where
@@ -96,7 +96,7 @@ impl AsyncWorkerPool {
 }
 
 async fn worker_loop<M, C>(
-    service: Arc<LambdaService<M, C, V8FunctionRuntime>>,
+    service: Arc<FunctionService<M, C, V8FunctionRuntime>>,
     cfg: AsyncWorkerConfig,
     cancel: CancellationToken,
 ) where
@@ -132,7 +132,7 @@ async fn worker_loop<M, C>(
 }
 
 async fn process_delivery<M, C>(
-    service: &LambdaService<M, C, V8FunctionRuntime>,
+    service: &FunctionService<M, C, V8FunctionRuntime>,
     cfg: &AsyncWorkerConfig,
     delivery: AsyncInvocationDelivery,
 ) where
@@ -236,7 +236,7 @@ async fn process_delivery<M, C>(
             )
             .await;
         }
-        Err(LambdaError::ResourceNotFound(_)) => {
+        Err(FunctionError::ResourceNotFound(_)) => {
             ack_or_log(queue.as_ref(), &receipt_handle, &envelope.request_id).await;
         }
         Err(err) => {
@@ -269,7 +269,7 @@ struct FailureContext<'a> {
 }
 
 async fn handle_failure<M, C>(
-    service: &LambdaService<M, C, V8FunctionRuntime>,
+    service: &FunctionService<M, C, V8FunctionRuntime>,
     cfg: &AsyncWorkerConfig,
     receipt_handle: &str,
     envelope: &AsyncInvocationEnvelope,
@@ -347,7 +347,7 @@ fn build_destination_record(
 }
 
 async fn dispatch_sqs_destination<M, C>(
-    service: &LambdaService<M, C, V8FunctionRuntime>,
+    service: &FunctionService<M, C, V8FunctionRuntime>,
     envelope: &AsyncInvocationEnvelope,
     target: &ResolvedAsyncTarget,
     destination_arn: &str,

@@ -5,7 +5,7 @@ use super::support::{
 use auth::sigv4::{SigV4Request, SigV4Verifier};
 use bytes::Bytes;
 use function::{
-    LambdaError,
+    FunctionError,
     ports::{
         FunctionRuntime, InternalCallRequest, InternalPlatformBridge, InternalService,
         RuntimePolicyConfig,
@@ -300,7 +300,7 @@ async fn concrete_bridge_requires_configured_origin_and_caps_body() {
     let Err(err) = bridge.call(missing).await else {
         panic!("unexpected SQS response")
     };
-    assert!(matches!(err, LambdaError::InvalidParameterValue(_)));
+    assert!(matches!(err, FunctionError::InvalidParameterValue(_)));
     assert!(
         err.detail()
             .contains("internal gateway sqs is not configured")

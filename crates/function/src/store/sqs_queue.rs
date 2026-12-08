@@ -4,26 +4,26 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use async_trait::async_trait;
 use contracts::sqs::{
-    ChangeMessageVisibilityReq, CreateQueueReq, DeleteMessageReq, LAMBDA_ASYNC_QUEUE_NAME,
+    ChangeMessageVisibilityReq, CreateQueueReq, DeleteMessageReq, FUNCTION_ASYNC_QUEUE_NAME,
     MAX_VISIBILITY_TIMEOUT_SECS, ReceiveMessageReq, SYSTEM_QUEUE_NAMESPACE, SendMessageReq,
     SqsPort,
 };
 
 use super::service_error;
 use crate::{
-    LambdaResult,
+    FunctionResult,
     ports::{AsyncInvocationDelivery, AsyncInvocationQueue},
     record::AsyncInvocationEnvelope,
 };
 
-/// Internal SQS namespace isolating `_gamja.lambda.*` queues from tenant queues.
-pub const LAMBDA_INTERNAL_SQS_NAMESPACE: &str = SYSTEM_QUEUE_NAMESPACE;
+/// Internal SQS namespace isolating `_gamja.function.*` queues from tenant queues.
+pub const FUNCTION_INTERNAL_SQS_NAMESPACE: &str = SYSTEM_QUEUE_NAMESPACE;
 /// 1 MiB queue message limit so a 256 KiB JSON payload + envelope overhead fits comfortably.
 const ASYNC_QUEUE_MAX_MESSAGE_SIZE: &str = "1048576";
 /// 24 hours retention, comfortably exceeding `MaximumEventAgeInSeconds` (6 hours).
 const ASYNC_QUEUE_RETENTION_SECS: &str = "86400";
 
-/// [`AsyncInvocationQueue`] backed by Gamja's internal SQS engine (`_gamja.lambda.async`).
+/// [`AsyncInvocationQueue`] backed by Gamja's internal SQS engine (`_gamja.function.async`).
 #[derive(Clone)]
 pub struct SqsAsyncInvocationQueue {
     sqs: Arc<dyn SqsPort>,
@@ -31,8 +31,8 @@ pub struct SqsAsyncInvocationQueue {
 }
 
 impl SqsAsyncInvocationQueue {
-    /// Ensure `_gamja.lambda.async` exists via [`SqsPort`] and return a queue handle.
-    pub async fn ensure(sqs: Arc<dyn SqsPort>) -> LambdaResult<Self> {
+    /// Ensure `_gamja.function.async` exists via [`SqsPort`] and return a queue handle.
+    pub async fn ensure(sqs: Arc<dyn SqsPort>) -> FunctionResult<Self> {
         let mut attributes = BTreeMap::new();
         attributes.insert(
             "MaximumMessageSize".into(),
@@ -44,8 +44,8 @@ impl SqsAsyncInvocationQueue {
         );
         let resp = sqs
             .create_queue(&CreateQueueReq {
-                namespace: LAMBDA_INTERNAL_SQS_NAMESPACE.into(),
-                queue_name: LAMBDA_ASYNC_QUEUE_NAME.into(),
+                namespace: FUNCTION_INTERNAL_SQS_NAMESPACE.into(),
+                queue_name: FUNCTION_ASYNC_QUEUE_NAME.into(),
                 attributes,
                 tags: BTreeMap::new(),
             })
@@ -64,7 +64,7 @@ impl SqsAsyncInvocationQueue {
 
 #[async_trait]
 impl AsyncInvocationQueue for SqsAsyncInvocationQueue {
-    async fn enqueue(&self, envelope: AsyncInvocationEnvelope) -> LambdaResult<()> {
+    async fn enqueue(&self, envelope: AsyncInvocationEnvelope) -> FunctionResult<()> {
         let message_body = serde_json::to_string(&envelope).map_err(service_error)?;
         self.sqs
             .send_message(&SendMessageReq {
@@ -82,7 +82,7 @@ impl AsyncInvocationQueue for SqsAsyncInvocationQueue {
         max_messages: usize,
         wait_time_secs: u32,
         visibility_timeout_secs: u32,
-    ) -> LambdaResult<Vec<AsyncInvocationDelivery>> {
+    ) -> FunctionResult<Vec<AsyncInvocationDelivery>> {
         let resp = self
             .sqs
             .receive_message(&ReceiveMessageReq {
@@ -113,7 +113,7 @@ impl AsyncInvocationQueue for SqsAsyncInvocationQueue {
                 }
                 Err(err) => {
                     model::log::error(
-                        "lambda",
+                        "function",
                         "dropping malformed async invocation envelope from internal SQS queue",
                         &[
                             model::log::Field::str("message_id", &msg.message_id),
@@ -127,7 +127,7 @@ impl AsyncInvocationQueue for SqsAsyncInvocationQueue {
         Ok(deliveries)
     }
 
-    async fn ack(&self, receipt_handle: &str) -> LambdaResult<()> {
+    async fn ack(&self, receipt_handle: &str) -> FunctionResult<()> {
         self.sqs
             .delete_message(&DeleteMessageReq {
                 queue_url: self.queue_url.clone(),
@@ -137,7 +137,7 @@ impl AsyncInvocationQueue for SqsAsyncInvocationQueue {
             .map_err(service_error)
     }
 
-    async fn nack_with_delay(&self, receipt_handle: &str, delay_secs: u32) -> LambdaResult<()> {
+    async fn nack_with_delay(&self, receipt_handle: &str, delay_secs: u32) -> FunctionResult<()> {
         self.sqs
             .change_message_visibility(&ChangeMessageVisibilityReq {
                 queue_url: self.queue_url.clone(),

@@ -7,7 +7,7 @@ use super::{
     rows::not_found,
 };
 use crate::{
-    LambdaResult,
+    FunctionResult,
     aws::validation::Qualifier,
     record::{AliasRecord, EventInvokeConfigRecord, FunctionVersionRecord, VersionRef},
 };
@@ -17,7 +17,7 @@ impl PlatformFunctionMetadataStore {
         &self,
         key: &FunctionKey,
         qualifier: &str,
-    ) -> LambdaResult<Option<TransactWriteAction>> {
+    ) -> FunctionResult<Option<TransactWriteAction>> {
         match Qualifier::parse(qualifier)? {
             Qualifier::Version(VersionRef::Latest) => Ok(None),
             Qualifier::Version(VersionRef::Published(version)) => {
@@ -41,7 +41,7 @@ impl PlatformFunctionMetadataStore {
         &self,
         key: &FunctionKey,
         record: &EventInvokeConfigRecord,
-    ) -> LambdaResult<EventInvokeConfigRecord> {
+    ) -> FunctionResult<EventInvokeConfigRecord> {
         let cfg_key = key.event_invoke_config(self, &record.qualifier);
         self.retry(|| {
             let parent = self.require_function(key)?;
@@ -75,7 +75,7 @@ impl PlatformFunctionMetadataStore {
         key: &FunctionKey,
         record: &EventInvokeConfigRecord,
         expected_revision_id: &str,
-    ) -> LambdaResult<EventInvokeConfigRecord> {
+    ) -> FunctionResult<EventInvokeConfigRecord> {
         let cfg_key = key.event_invoke_config(self, &record.qualifier);
         self.retry(|| {
             let parent = self.require_function(key)?;
@@ -102,7 +102,7 @@ impl PlatformFunctionMetadataStore {
         &self,
         key: &FunctionKey,
         qualifier: &str,
-    ) -> LambdaResult<()> {
+    ) -> FunctionResult<()> {
         let cfg_key = key.event_invoke_config(self, qualifier);
         self.retry(|| {
             let parent = self.require_function(key)?;

@@ -5,7 +5,7 @@
 //! handing the same value to [`super::execute::execute`].
 
 use super::{
-    error::{LambdaError, LambdaResult},
+    error::{FunctionError, FunctionResult},
     types::{
         CreateAliasRequest, CreateFunctionRequest, InvocationType, LogType, PublishVersionRequest,
         PutFunctionEventInvokeConfigRequest, TagResourceRequest, UpdateAliasRequest,
@@ -207,7 +207,7 @@ pub fn classify_request(
     req: &LambdaHttpRequest,
     region: &str,
     namespace: &str,
-) -> LambdaResult<ClassifiedLambdaRequest> {
+) -> FunctionResult<ClassifiedLambdaRequest> {
     let path = req.path.strip_suffix('/').unwrap_or(&req.path);
     let query = Query::parse(&req.query)?;
     let parser = RouteParser {
@@ -243,12 +243,12 @@ fn s3_code_arn(source: &CodeSource) -> Option<String> {
     }
 }
 
-fn unknown_operation() -> LambdaError {
-    LambdaError::ResourceNotFound("Unknown Lambda API operation".into())
+fn unknown_operation() -> FunctionError {
+    FunctionError::ResourceNotFound("Unknown Lambda API operation".into())
 }
 
 /// Split the path below `prefix` into decoded segments, or `None` outside `prefix`.
-fn decode_segments(path: &str, prefix: &str) -> LambdaResult<Option<Vec<String>>> {
+fn decode_segments(path: &str, prefix: &str) -> FunctionResult<Option<Vec<String>>> {
     let Some(rest) = path.strip_prefix(prefix) else {
         return Ok(None);
     };
@@ -260,8 +260,8 @@ fn decode_segments(path: &str, prefix: &str) -> LambdaResult<Option<Vec<String>>
     };
     let segments = rest
         .split('/')
-        .map(|seg| percent_decode_utf8(seg).map_err(LambdaError::from))
-        .collect::<LambdaResult<_>>()?;
+        .map(|seg| percent_decode_utf8(seg).map_err(FunctionError::from))
+        .collect::<FunctionResult<_>>()?;
     Ok(Some(segments))
 }
 
@@ -273,13 +273,13 @@ struct RouteParser<'a> {
 }
 
 impl RouteParser<'_> {
-    fn function_route(&self, segments: &[String]) -> LambdaResult<ParsedRoute> {
+    fn function_route(&self, segments: &[String]) -> FunctionResult<ParsedRoute> {
         let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
         match (self.req.method.as_str(), segments.as_slice()) {
             ("POST", []) => self.create_function(),
             ("GET", []) => {
                 if self.query.get("FunctionVersion")?.is_some() {
-                    return Err(LambdaError::invalid(
+                    return Err(FunctionError::invalid(
                         "Listing all versions with 'FunctionVersion' is not supported; use ListVersionsByFunction",
                     ));
                 }
@@ -343,7 +343,7 @@ impl RouteParser<'_> {
         }
     }
 
-    fn alias_route(&self, name: &str, rest: &[&str]) -> LambdaResult<ParsedRoute> {
+    fn alias_route(&self, name: &str, rest: &[&str]) -> FunctionResult<ParsedRoute> {
         match (self.req.method.as_str(), rest) {
             ("POST", []) => {
                 let request = parse_body(&self.req.body)?;
@@ -388,7 +388,7 @@ impl RouteParser<'_> {
         }
     }
 
-    fn event_invoke_config_route(&self, segments: &[String]) -> LambdaResult<ParsedRoute> {
+    fn event_invoke_config_route(&self, segments: &[String]) -> FunctionResult<ParsedRoute> {
         let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
         match (self.req.method.as_str(), segments.as_slice()) {
             ("PUT", [name, "event-invoke-config"]) => {
@@ -425,12 +425,12 @@ impl RouteParser<'_> {
         }
     }
 
-    fn tag_route(&self, segments: &[String]) -> LambdaResult<ParsedRoute> {
+    fn tag_route(&self, segments: &[String]) -> FunctionResult<ParsedRoute> {
         let [arn] = segments else {
             return Err(unknown_operation());
         };
         if !arn.starts_with("arn:") {
-            return Err(LambdaError::invalid("Expected a Lambda function ARN"));
+            return Err(FunctionError::invalid("Expected a Lambda function ARN"));
         }
         match self.req.method {
             Method::POST => {
@@ -443,7 +443,7 @@ impl RouteParser<'_> {
             Method::DELETE => {
                 let tag_keys: Vec<String> = self.query.all("tagKeys").map(str::to_owned).collect();
                 if tag_keys.is_empty() {
-                    return Err(LambdaError::invalid("'tagKeys' must not be empty"));
+                    return Err(FunctionError::invalid("'tagKeys' must not be empty"));
                 }
                 self.unqualified(action::UNTAG_RESOURCE, arn, |name| {
                     LambdaRoute::UntagResource { name, tag_keys }
@@ -456,7 +456,7 @@ impl RouteParser<'_> {
         }
     }
 
-    fn create_function(&self) -> LambdaResult<ParsedRoute> {
+    fn create_function(&self) -> FunctionResult<ParsedRoute> {
         let mut request: CreateFunctionRequest = parse_body(&self.req.body)?;
         let raw_name = request
             .function_name
@@ -487,7 +487,7 @@ impl RouteParser<'_> {
         Ok((authz, route))
     }
 
-    fn update_function_code(&self, raw_name: &str) -> LambdaResult<ParsedRoute> {
+    fn update_function_code(&self, raw_name: &str) -> FunctionResult<ParsedRoute> {
         let mut request: UpdateFunctionCodeRequest = parse_body(&self.req.body)?;
         let code_source = validate_code_source(
             request.zip_file.take(),
@@ -508,17 +508,17 @@ impl RouteParser<'_> {
         Ok((authz, route))
     }
 
-    fn invoke_input(&self) -> LambdaResult<InvokeInput> {
+    fn invoke_input(&self) -> FunctionResult<InvokeInput> {
         let headers = &self.req.headers;
         if headers.contains_key(X_AMZ_CLIENT_CONTEXT) {
-            return Err(LambdaError::invalid(
+            return Err(FunctionError::invalid(
                 "'X-Amz-Client-Context' is not supported",
             ));
         }
         let invocation_type = match header_str(headers, &X_AMZ_INVOCATION_TYPE)? {
             None => InvocationType::default(),
             Some(raw) => InvocationType::parse(raw).ok_or_else(|| {
-                LambdaError::invalid(
+                FunctionError::invalid(
                     "Value at 'invocationType' failed to satisfy constraint: Member must satisfy enum value set: [Event, RequestResponse, DryRun]",
                 )
             })?,
@@ -526,7 +526,7 @@ impl RouteParser<'_> {
         let log_type = match header_str(headers, &X_AMZ_LOG_TYPE)? {
             None => LogType::default(),
             Some(raw) => LogType::parse(raw).ok_or_else(|| {
-                LambdaError::invalid(
+                FunctionError::invalid(
                     "Value at 'logType' failed to satisfy constraint: Member must satisfy enum value set: [None, Tail]",
                 )
             })?,
@@ -554,22 +554,21 @@ impl RouteParser<'_> {
         action: &'static str,
         raw_name: &str,
         build: impl FnOnce(FunctionTarget) -> LambdaRoute,
-    ) -> LambdaResult<ParsedRoute> {
+    ) -> FunctionResult<ParsedRoute> {
         let mut target = parse_function_target(raw_name, self.region, self.namespace)?;
         if let Some(raw) = self.query.get("Qualifier")? {
             let qualifier = Qualifier::parse(raw)?;
             if target.qualifier.as_ref().is_some_and(|q| *q != qualifier) {
-                return Err(LambdaError::invalid(
+                return Err(FunctionError::invalid(
                     "The derived qualifier from the function name does not match the specified qualifier.",
                 ));
             }
             target.qualifier = Some(qualifier);
         }
-        let arn = self.arn(&target.name, target.qualifier.as_ref());
         Ok((
             RouteAuthorization {
                 action,
-                resource_arn: arn,
+                resource_arn: self.arn(&target.name, target.qualifier.as_ref()),
                 pass_role_arn: None,
                 s3_code_arn: None,
             },
@@ -583,18 +582,17 @@ impl RouteParser<'_> {
         action: &'static str,
         raw_name: &str,
         build: impl FnOnce(String) -> LambdaRoute,
-    ) -> LambdaResult<ParsedRoute> {
+    ) -> FunctionResult<ParsedRoute> {
         let target = parse_function_target(raw_name, self.region, self.namespace)?;
         if target.qualifier.is_some() {
-            return Err(LambdaError::invalid(
+            return Err(FunctionError::invalid(
                 "This operation does not accept a function version or alias",
             ));
         }
-        let arn = self.arn(&target.name, None);
         Ok((
             RouteAuthorization {
                 action,
-                resource_arn: arn,
+                resource_arn: self.arn(&target.name, None),
                 pass_role_arn: None,
                 s3_code_arn: None,
             },
@@ -602,7 +600,10 @@ impl RouteParser<'_> {
         ))
     }
 
-    fn page<M>(&self, parse: impl FnOnce(&str) -> LambdaResult<M>) -> LambdaResult<ListPage<M>> {
+    fn page<M>(
+        &self,
+        parse: impl FnOnce(&str) -> FunctionResult<M>,
+    ) -> FunctionResult<ListPage<M>> {
         Ok(ListPage {
             marker: self.query.get("Marker")?.map(parse).transpose()?,
             max_items: parse_max_items(self.query.get("MaxItems")?)?,
@@ -611,8 +612,8 @@ impl RouteParser<'_> {
 }
 
 /// AWS-style error for an absent required member.
-pub(crate) fn missing_member(member: &str) -> LambdaError {
-    LambdaError::invalid(format!(
+pub(crate) fn missing_member(member: &str) -> FunctionError {
+    FunctionError::invalid(format!(
         "1 validation error detected: Value null at '{member}' failed to satisfy constraint: Member must not be null"
     ))
 }

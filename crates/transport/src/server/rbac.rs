@@ -417,7 +417,7 @@ mod tests {
         PeerRole::GatewayWebdav,
         PeerRole::GatewaySqs,
         PeerRole::GatewayRdb,
-        PeerRole::GatewayLambda,
+        PeerRole::GatewayFunction,
         PeerRole::CsiNode,
         PeerRole::CsiController,
         PeerRole::CliAdmin,
@@ -458,7 +458,7 @@ mod tests {
             "user",
             "tenant:s3-parts",
             "protocol:registry",
-            "protocol:lambda",
+            "protocol:function",
             "tenant:web-multipart-parts",
             "unknown-scope",
         ];
@@ -468,7 +468,7 @@ mod tests {
                 let expected = match role {
                     PeerRole::GatewayS3 => matches!(scope, "user" | "tenant:s3-parts"),
                     PeerRole::GatewayRegistry => scope == "protocol:registry",
-                    PeerRole::GatewayLambda => scope == "protocol:lambda",
+                    PeerRole::GatewayFunction => scope == "protocol:function",
                     PeerRole::Console => matches!(
                         scope,
                         "user" | "protocol:registry" | "tenant:web-multipart-parts"

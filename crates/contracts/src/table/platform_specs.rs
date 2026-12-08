@@ -12,11 +12,11 @@ fn key_attr(name: &str, kind: AttributeType) -> KeyAttribute {
     }
 }
 
-mod lambda;
+mod function;
 
-pub use lambda::{
-    lambda_aliases_spec, lambda_event_invoke_configs_spec, lambda_functions_spec,
-    lambda_platform_table_specs, lambda_versions_spec,
+pub use function::{
+    function_aliases_spec, function_event_invoke_configs_spec, function_functions_spec,
+    function_platform_table_specs, function_versions_spec,
 };
 
 fn spec(

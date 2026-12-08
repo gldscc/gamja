@@ -7,7 +7,7 @@ use auth::{
 use bytes::Bytes;
 use contracts::test_support::MemTable;
 use function::{
-    LambdaResult,
+    FunctionResult,
     aws::types::{LogType, SupportedRuntime},
     ports::{
         InternalCallRequest, InternalCallResponse, InternalPlatformBridge, InvocationOutcome,
@@ -49,7 +49,7 @@ impl RoleAssumer for TestAssumer {
         &self,
         _: &str,
         _: &str,
-    ) -> LambdaResult<AssumedRoleCredentials> {
+    ) -> FunctionResult<AssumedRoleCredentials> {
         Ok(AssumedRoleCredentials {
             credentials: credentials(),
             assumed_role_id: "runtime-test".into(),
@@ -67,7 +67,7 @@ pub struct MockBridge {
 
 #[async_trait]
 impl InternalPlatformBridge for MockBridge {
-    async fn call(&self, req: InternalCallRequest) -> LambdaResult<InternalCallResponse> {
+    async fn call(&self, req: InternalCallRequest) -> FunctionResult<InternalCallResponse> {
         self.calls.lock().push(req);
         self.received.notify_one();
         if let Some(gate) = &self.gate {

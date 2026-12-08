@@ -10,10 +10,10 @@ use contracts::{
     headers::amz,
     sqs::{
         ChangeMessageVisibilityReq, CreateQueueReq, CreateQueueResp, DeleteMessageReq,
-        LAMBDA_ASYNC_QUEUE_NAME, ReceiveMessageReq, ReceiveMessageResp, SendMessageReq,
+        FUNCTION_ASYNC_QUEUE_NAME, ReceiveMessageReq, ReceiveMessageResp, SendMessageReq,
         SendMessageResp, SqsError, SqsFuture, SqsMessage, SqsPort,
     },
-    table::{PlatformTableClient, TablePort, platform_specs::lambda_platform_table_specs},
+    table::{PlatformTableClient, TablePort, platform_specs::function_platform_table_specs},
     test_support::{MemObjects, MemTable},
 };
 use function::{
@@ -22,9 +22,9 @@ use function::{
     runtime::SandboxWorkerSpec,
     store::{PlatformFunctionMetadataStore, SqsAsyncInvocationQueue},
 };
-use gamja_gw_lambda::{
-    LambdaGatewayConfig,
-    gateway::{AsyncWorkerConfig, AsyncWorkerPool, LambdaGatewayApp, build_service, serve_http},
+use gamja_gw_function::{
+    FunctionGatewayConfig,
+    gateway::{AsyncWorkerConfig, AsyncWorkerPool, FunctionGatewayApp, build_service, serve_http},
 };
 use gateway_kit::{
     http::{Http1ServerConfig, collect_limited_body, serve_http1},
@@ -183,7 +183,7 @@ impl Fixture {
         .await;
         let listener = listen().await;
         let addr = listener.local_addr().unwrap();
-        let mut config = LambdaGatewayConfig::default();
+        let mut config = FunctionGatewayConfig::default();
         config.runtime.max_isolates = 1;
         config.runtime.max_async_workers = 1;
         config.internal_gateways.s3_endpoint =
@@ -200,7 +200,7 @@ impl Fixture {
             objects.clone(),
             authority.clone(),
             SandboxWorkerSpec {
-                program: std::path::PathBuf::from(env!("CARGO_BIN_EXE_gamja-gw-lambda")),
+                program: std::path::PathBuf::from(env!("CARGO_BIN_EXE_gamja-gw-function")),
                 args: vec!["_sandbox-worker".into()],
                 denied_read_paths: Vec::new(),
                 extra_env: Vec::new(),
@@ -220,7 +220,7 @@ impl Fixture {
         );
         let verifier =
             GatewaySigV4Authorizer::new(REGION, &["lambda"], 300, Some(authority.clone()));
-        let app = LambdaGatewayApp::new(service, verifier, &config).unwrap();
+        let app = FunctionGatewayApp::new(service, verifier, &config).unwrap();
         let (stop, stopping) = watch::channel(false);
         let task = tokio::spawn(serve_http(
             listener,
@@ -438,7 +438,7 @@ impl Fixture {
 
     pub fn assert_no_lambda_rows_or_blobs(&self) {
         let client = PlatformTableClient::from_unified(self.table.clone());
-        for spec in lambda_platform_table_specs() {
+        for spec in function_platform_table_specs() {
             let id = client.ensure_table(&spec).unwrap();
             assert_eq!(
                 self.table.table_metrics(id).unwrap().item_count,
@@ -801,7 +801,7 @@ struct InMemorySqsPort {
 impl SqsPort for InMemorySqsPort {
     fn create_queue<'a>(&'a self, req: &'a CreateQueueReq) -> SqsFuture<'a, CreateQueueResp> {
         Box::pin(async move {
-            assert_eq!(req.queue_name, LAMBDA_ASYNC_QUEUE_NAME);
+            assert_eq!(req.queue_name, FUNCTION_ASYNC_QUEUE_NAME);
             Ok(CreateQueueResp {
                 queue_url: format!("/{}/{}", req.namespace, req.queue_name),
                 queue_arn: format!("arn:aws:sqs:{REGION}:{}:{}", req.namespace, req.queue_name),

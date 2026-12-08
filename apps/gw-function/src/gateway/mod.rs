@@ -1,14 +1,14 @@
-//! Live stateless `gamja-gw-lambda` runtime (`:8087` HTTP/1.1 + `:9090` probes).
+//! Live stateless `gamja-gw-function` runtime (`:8087` HTTP/1.1 + `:9090` probes).
 
 mod async_worker;
 mod handler;
 mod service;
 pub use async_worker::{AsyncWorkerConfig, AsyncWorkerPool};
 pub(crate) use handler::BODY_PERMIT_BYTES;
-pub use handler::{LambdaGatewayApp, serve_http};
+pub use handler::{FunctionGatewayApp, serve_http};
 pub use service::build_service;
 
-use crate::config::LambdaGatewayConfig;
+use crate::config::FunctionGatewayConfig;
 use contracts::sqs::SqsPort;
 use function::{
     ports::AsyncInvocationQueue,
@@ -34,11 +34,11 @@ use tokio::{
 };
 use transport::{BootstrapHandle, BootstrapMode, MetricsServerHandle};
 
-const COMPONENT: &str = "gamja-gw-lambda";
+const COMPONENT: &str = "gamja-gw-function";
 
-/// Running stateless `gamja-gw-lambda` server handle.
-pub struct LambdaGatewayNode {
-    app: Arc<LambdaGatewayApp>,
+/// Running stateless `gamja-gw-function` server handle.
+pub struct FunctionGatewayNode {
+    app: Arc<FunctionGatewayApp>,
     http_addr: SocketAddr,
     metrics_addr: Option<SocketAddr>,
     drain_timeout: Duration,
@@ -54,9 +54,9 @@ pub struct LambdaGatewayNode {
     bootstrap: Option<BootstrapHandle>,
 }
 
-impl LambdaGatewayNode {
+impl FunctionGatewayNode {
     /// Bootstrap against `gamja-controller` / `gamja-agent` and start `:8087` + `:9090`.
-    pub async fn start(config: LambdaGatewayConfig) -> Result<Self> {
+    pub async fn start(config: FunctionGatewayConfig) -> Result<Self> {
         config.validate()?;
         config.validate_container_memory(model::sys_mem::detect().cgroup_limit_bytes)?;
 
@@ -95,7 +95,7 @@ impl LambdaGatewayNode {
                 .await
                 .map_err(model::Error::backend)?
                 .map_err(service::startup_error)?;
-        let objects = Arc::new(pool.pooled_objects(None, Some("protocol:lambda"))?);
+        let objects = Arc::new(pool.pooled_objects(None, Some("protocol:function"))?);
         let sqs_port: Arc<dyn SqsPort> = Arc::new(pool.sqs_client()?);
         let async_queue: Arc<dyn AsyncInvocationQueue> = Arc::new(
             SqsAsyncInvocationQueue::ensure(sqs_port)
@@ -122,7 +122,7 @@ impl LambdaGatewayNode {
             Some(Arc::clone(&authority)),
         )
         .with_sync_tracker(Arc::clone(&sync_tracker));
-        let app = LambdaGatewayApp::new(Arc::clone(&service), verifier, &config)?;
+        let app = FunctionGatewayApp::new(Arc::clone(&service), verifier, &config)?;
 
         let listener = TcpListener::bind(config.bind).await?;
         let http_addr = listener.local_addr()?;
@@ -215,7 +215,7 @@ impl LambdaGatewayNode {
     ) -> Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>> {
         gateway_kit::listener_exit_future(
             self.exited.take(),
-            "Lambda HTTP listener stopped unexpectedly",
+            "Function HTTP listener stopped unexpectedly",
         )
     }
 
@@ -233,7 +233,7 @@ impl LambdaGatewayNode {
                 stop: self.stop,
                 sync_task: self.sync_task.take(),
                 listener_task: self.task.take(),
-                listener_label: "Lambda HTTP listener",
+                listener_label: "Function HTTP listener",
                 bootstrap: self.bootstrap.take(),
             },
             |deadline| async move {

@@ -1157,25 +1157,25 @@ fn email_verified_condition_and_platform_table_peer_policies() {
         "_gamja.console.owners"
     ));
     assert!(check_peer(
-        "gateway-lambda",
+        "gateway-function",
         "peer:PlatformTableWrite",
-        "lambda",
-        "_gamja.lambda.functions"
+        "function",
+        "_gamja.function.functions"
     ));
     assert!(check_peer(
-        "gateway-lambda",
+        "gateway-function",
         "peer:PlatformTableWrite",
         "auth",
         "_gamja.auth.sessions"
     ));
     assert!(!check_peer(
-        "gateway-lambda",
+        "gateway-function",
         "peer:PlatformTableWrite",
         "auth",
         "_gamja.auth.resource_policies"
     ));
     assert!(check_peer(
-        "gateway-lambda",
+        "gateway-function",
         "peer:PlatformTableRead",
         "shield",
         "_gamja.shield.events"

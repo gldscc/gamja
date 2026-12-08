@@ -1,9 +1,9 @@
 //! `EventInvokeConfig` CRUD and effective-config resolution.
 
-use super::{COMMIT_ATTEMPTS, LambdaService, next_marker, update_in_progress};
+use super::{COMMIT_ATTEMPTS, FunctionService, next_marker, update_in_progress};
 use crate::{
     aws::{
-        error::{LambdaError, LambdaResult},
+        error::{FunctionError, FunctionResult},
         router::ListPage,
         types::{
             FunctionEventInvokeConfigResponse, ListFunctionEventInvokeConfigsResponse,
@@ -39,7 +39,7 @@ impl Default for EffectiveEventInvokeConfig {
     }
 }
 
-impl<M, C, R> LambdaService<M, C, R>
+impl<M, C, R> FunctionService<M, C, R>
 where
     M: FunctionMetadataStore,
     C: CodeBundleStore,
@@ -50,7 +50,7 @@ where
         ns: &str,
         target: &FunctionTarget,
         request: PutFunctionEventInvokeConfigRequest,
-    ) -> LambdaResult<FunctionEventInvokeConfigResponse> {
+    ) -> FunctionResult<FunctionEventInvokeConfigResponse> {
         let max_retries = request
             .maximum_retry_attempts
             .unwrap_or(DEFAULT_MAX_RETRY_ATTEMPTS);
@@ -83,7 +83,7 @@ where
         &self,
         ns: &str,
         target: &FunctionTarget,
-    ) -> LambdaResult<FunctionEventInvokeConfigResponse> {
+    ) -> FunctionResult<FunctionEventInvokeConfigResponse> {
         self.resolve(ns, target).await?;
         let qualifier = qualifier_key(target);
         let record = self
@@ -99,7 +99,7 @@ where
         ns: &str,
         target: &FunctionTarget,
         request: UpdateFunctionEventInvokeConfigRequest,
-    ) -> LambdaResult<FunctionEventInvokeConfigResponse> {
+    ) -> FunctionResult<FunctionEventInvokeConfigResponse> {
         self.resolve(ns, target).await?;
         let qualifier = qualifier_key(target);
         for _ in 0..COMMIT_ATTEMPTS {
@@ -145,7 +145,7 @@ where
                 .await
             {
                 Ok(saved) => return Ok(self.event_invoke_response(ns, saved)),
-                Err(LambdaError::PreconditionFailed(_)) => {}
+                Err(FunctionError::PreconditionFailed(_)) => {}
                 Err(error) => return Err(error),
             }
         }
@@ -156,7 +156,7 @@ where
         &self,
         ns: &str,
         target: &FunctionTarget,
-    ) -> LambdaResult<()> {
+    ) -> FunctionResult<()> {
         self.resolve(ns, target).await?;
         let qualifier = qualifier_key(target);
         self.metadata
@@ -169,7 +169,7 @@ where
         ns: &str,
         name: &str,
         page: ListPage<String>,
-    ) -> LambdaResult<ListFunctionEventInvokeConfigsResponse> {
+    ) -> FunctionResult<ListFunctionEventInvokeConfigsResponse> {
         let found = self
             .metadata
             .list_event_invoke_configs(ns, name, page.marker.as_deref(), page.max_items)
@@ -192,7 +192,7 @@ where
         ns: &str,
         name: &str,
         qualifier: Option<&str>,
-    ) -> LambdaResult<EffectiveEventInvokeConfig> {
+    ) -> FunctionResult<EffectiveEventInvokeConfig> {
         let key = qualifier.unwrap_or(LATEST);
         let Some(record) = self.metadata.get_event_invoke_config(ns, name, key).await? else {
             return Ok(EffectiveEventInvokeConfig::default());
@@ -223,8 +223,8 @@ where
         }
     }
 
-    fn config_not_found(&self, ns: &str, name: &str, qualifier: &str) -> LambdaError {
-        LambdaError::ResourceNotFound(format!(
+    fn config_not_found(&self, ns: &str, name: &str, qualifier: &str) -> FunctionError {
+        FunctionError::ResourceNotFound(format!(
             "The function {} doesn't have an EventInvokeConfig",
             function_arn(&self.region, ns, name, Some(&qualifier))
         ))

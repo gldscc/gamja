@@ -1,7 +1,7 @@
 //! Execution of classified Lambda requests.
 
 use super::{
-    error::{LambdaError, LambdaResult},
+    error::{FunctionError, FunctionResult},
     router::{ClassifiedLambdaRequest, LambdaRoute, RouteAuthorization, classify_request},
     wire::{
         LambdaHttpRequest, LambdaHttpResponse, X_AMZ_EXECUTED_VERSION, X_AMZ_FUNCTION_ERROR,
@@ -10,7 +10,7 @@ use super::{
 };
 use crate::{
     ports::{CodeBundleStore, FunctionMetadataStore, FunctionRuntime, S3CodeFetcher},
-    service::{InvokeOutput, LambdaService},
+    service::{FunctionService, InvokeOutput},
 };
 use http::{HeaderValue, StatusCode};
 use std::{future::Future, sync::Arc};
@@ -20,7 +20,7 @@ use std::{future::Future, sync::Arc};
 /// Mutations run on a detached task, so a client disconnect cannot drop one between its bundle and
 /// metadata writes.
 pub async fn execute<M, C, R>(
-    service: &Arc<LambdaService<M, C, R>>,
+    service: &Arc<FunctionService<M, C, R>>,
     classified: ClassifiedLambdaRequest,
     s3_fetcher: Option<Arc<dyn S3CodeFetcher>>,
 ) -> LambdaHttpResponse
@@ -38,14 +38,14 @@ where
     } = classified;
     let max_body = service.policy().max_body_bytes;
     let result = if body_len > max_body {
-        Err(LambdaError::RequestTooLarge(format!(
+        Err(FunctionError::RequestTooLarge(format!(
             "Request must be smaller than {max_body} bytes"
         )))
     } else if route.is_mutation() {
         let service = Arc::clone(service);
         tokio::spawn(async move { run_route(&service, &namespace, route, s3_fetcher).await })
             .await
-            .unwrap_or_else(|e| Err(LambdaError::Service(format!("Lambda mutation task: {e}"))))
+            .unwrap_or_else(|e| Err(FunctionError::Service(format!("Lambda mutation task: {e}"))))
     } else {
         run_route(service, &namespace, route, s3_fetcher).await
     };
@@ -57,7 +57,7 @@ where
 
 /// Classify, authorize, and execute a request from a verified caller in `namespace`.
 pub async fn dispatch<M, C, R, A, F>(
-    service: &Arc<LambdaService<M, C, R>>,
+    service: &Arc<FunctionService<M, C, R>>,
     req: &LambdaHttpRequest,
     namespace: &str,
     s3_fetcher: Option<Arc<dyn S3CodeFetcher>>,
@@ -68,7 +68,7 @@ where
     C: CodeBundleStore,
     R: FunctionRuntime,
     A: FnOnce(RouteAuthorization) -> F,
-    F: Future<Output = LambdaResult<()>>,
+    F: Future<Output = FunctionResult<()>>,
 {
     let classified = match classify_request(req, service.region(), namespace) {
         Ok(classified) => classified,
@@ -81,11 +81,11 @@ where
 }
 
 async fn run_route<M, C, R>(
-    service: &LambdaService<M, C, R>,
+    service: &FunctionService<M, C, R>,
     ns: &str,
     route: LambdaRoute,
     s3_fetcher: Option<Arc<dyn S3CodeFetcher>>,
-) -> LambdaResult<LambdaHttpResponse>
+) -> FunctionResult<LambdaHttpResponse>
 where
     M: FunctionMetadataStore,
     C: CodeBundleStore,
@@ -198,7 +198,7 @@ where
     }
 }
 
-fn invoke_response(output: InvokeOutput) -> LambdaResult<LambdaHttpResponse> {
+fn invoke_response(output: InvokeOutput) -> FunctionResult<LambdaHttpResponse> {
     let (payload, executed_version, function_error, log_result) = match output {
         InvokeOutput::Validated => return Ok(LambdaHttpResponse::empty(StatusCode::NO_CONTENT)),
         InvokeOutput::Accepted { .. } => {
@@ -213,7 +213,7 @@ fn invoke_response(output: InvokeOutput) -> LambdaResult<LambdaHttpResponse> {
     };
     let text = |value: &str| {
         HeaderValue::from_str(value)
-            .map_err(|e| LambdaError::Service(format!("encode invoke header: {e}")))
+            .map_err(|e| FunctionError::Service(format!("encode invoke header: {e}")))
     };
     let mut response = LambdaHttpResponse::json_bytes(StatusCode::OK, payload);
     response

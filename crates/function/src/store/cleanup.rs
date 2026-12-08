@@ -10,7 +10,7 @@ use super::{
     service_error,
 };
 use crate::{
-    LambdaResult,
+    FunctionResult,
     ports::{CleanupIntent, Page},
     record::{FunctionRecord, FunctionVersionRecord},
 };
@@ -23,7 +23,7 @@ impl FunctionKey {
         &self,
         deleted_blob_keys: Vec<String>,
         versions: Vec<u64>,
-    ) -> LambdaResult<CleanupIntent> {
+    ) -> FunctionResult<CleanupIntent> {
         Ok(CleanupIntent {
             id: crate::new_uuid_v4()?,
             namespace: self.namespace.clone(),
@@ -38,7 +38,7 @@ impl PlatformFunctionMetadataStore {
     pub(super) fn enqueue_cleanup(
         &self,
         intent: &CleanupIntent,
-    ) -> LambdaResult<TransactWriteAction> {
+    ) -> FunctionResult<TransactWriteAction> {
         let key = self.versions.key(CLEANUP_PARTITION, &intent.id);
         Ok(TransactWriteAction::Put {
             table_id: self.versions.id,
@@ -51,7 +51,7 @@ impl PlatformFunctionMetadataStore {
         &self,
         marker: Option<&str>,
         max_items: usize,
-    ) -> LambdaResult<Page<CleanupIntent>> {
+    ) -> FunctionResult<Page<CleanupIntent>> {
         let marker = marker.map(str::to_owned);
         self.blocking(move |store| {
             store.versions.page(
@@ -65,7 +65,7 @@ impl PlatformFunctionMetadataStore {
         .await
     }
 
-    pub(super) async fn cleanup_unreferenced(&self, intent: CleanupIntent) -> LambdaResult<bool> {
+    pub(super) async fn cleanup_unreferenced(&self, intent: CleanupIntent) -> FunctionResult<bool> {
         self.blocking(move |store| {
             let key = FunctionKey::new(&intent.namespace, &intent.function_name);
             let table_keys = |table_id, keys| BatchGetTableKeys {
@@ -118,7 +118,7 @@ impl PlatformFunctionMetadataStore {
         .await
     }
 
-    pub(super) async fn remove_cleanup(&self, id: &str) -> LambdaResult<()> {
+    pub(super) async fn remove_cleanup(&self, id: &str) -> FunctionResult<()> {
         let key = self.versions.key(CLEANUP_PARTITION, id);
         self.blocking(move |store| {
             store

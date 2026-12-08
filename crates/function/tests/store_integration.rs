@@ -12,11 +12,11 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use contracts::{
     ObjectService,
-    table::{PlatformTableClient, TablePort, platform_specs::lambda_platform_table_specs},
+    table::{PlatformTableClient, TablePort, platform_specs::function_platform_table_specs},
     test_support::{MemObjects, MemTable},
 };
 use function::{
-    LambdaError, LambdaResult, LambdaService,
+    FunctionError, FunctionResult, FunctionService,
     aws::{
         LambdaHttpRequest, dispatch,
         types::{Architecture, SupportedRuntime},
@@ -97,7 +97,7 @@ async fn function_crud_cas_namespace_and_marker() {
     store.create_function(alpha.clone()).await.unwrap();
     assert!(matches!(
         store.create_function(alpha.clone()).await,
-        Err(LambdaError::ResourceConflict(_))
+        Err(FunctionError::ResourceConflict(_))
     ));
     store
         .create_function(record("other", "alpha"))
@@ -121,7 +121,7 @@ async fn function_crud_cas_namespace_and_marker() {
         store
             .update_function_code(NS, "alpha", updated.clone(), "stale")
             .await,
-        Err(LambdaError::PreconditionFailed(_))
+        Err(FunctionError::PreconditionFailed(_))
     ));
     assert_eq!(
         store.get_function(NS, "alpha").await.unwrap(),
@@ -145,7 +145,7 @@ async fn function_crud_cas_namespace_and_marker() {
         store
             .update_function_configuration(NS, "alpha", update.clone(), "initial")
             .await,
-        Err(LambdaError::PreconditionFailed(_))
+        Err(FunctionError::PreconditionFailed(_))
     ));
     assert_eq!(
         store.get_function(NS, "alpha").await.unwrap(),
@@ -193,7 +193,7 @@ async fn publish_cas_and_numeric_pagination() {
         store
             .publish_version(NS, "numbers", publish(1), "stale")
             .await,
-        Err(LambdaError::PreconditionFailed(_))
+        Err(FunctionError::PreconditionFailed(_))
     ));
     assert_eq!(
         store.get_function(NS, "numbers").await.unwrap(),
@@ -206,8 +206,8 @@ async fn publish_cas_and_numeric_pagination() {
     );
     assert!(matches!(
         (&a, &b),
-        (Ok(_), Err(LambdaError::PreconditionFailed(_)))
-            | (Err(LambdaError::PreconditionFailed(_)), Ok(_))
+        (Ok(_), Err(FunctionError::PreconditionFailed(_)))
+            | (Err(FunctionError::PreconditionFailed(_)), Ok(_))
     ));
     for version in 2..=12 {
         let previous = format!("latest-{}", version - 1);
@@ -255,17 +255,17 @@ async fn aliases_validate_parent_target_revision_and_version_deletion() {
     };
     assert!(matches!(
         store.delete_alias(NS, "app", "blue").await,
-        Err(LambdaError::ResourceNotFound(_))
+        Err(FunctionError::ResourceNotFound(_))
     ));
     assert!(matches!(
         store.create_alias(alias.clone()).await,
-        Err(LambdaError::ResourceNotFound(_))
+        Err(FunctionError::ResourceNotFound(_))
     ));
     store.create_function(record(NS, "app")).await.unwrap();
     store.delete_alias(NS, "app", "blue").await.unwrap();
     assert!(matches!(
         store.create_alias(alias.clone()).await,
-        Err(LambdaError::ResourceNotFound(_))
+        Err(FunctionError::ResourceNotFound(_))
     ));
     store
         .publish_version(NS, "app", publish(1), "initial")
@@ -282,11 +282,11 @@ async fn aliases_validate_parent_target_revision_and_version_deletion() {
     );
     assert!(matches!(
         store.create_alias(alias.clone()).await,
-        Err(LambdaError::ResourceConflict(_))
+        Err(FunctionError::ResourceConflict(_))
     ));
     assert!(matches!(
         store.delete_function(NS, "app", Some(1)).await,
-        Err(LambdaError::ResourceConflict(_))
+        Err(FunctionError::ResourceConflict(_))
     ));
 
     store
@@ -321,7 +321,7 @@ async fn aliases_validate_parent_target_revision_and_version_deletion() {
     alias.revision_id = "alias-2".into();
     assert!(matches!(
         store.update_alias(alias.clone(), "stale").await,
-        Err(LambdaError::PreconditionFailed(_))
+        Err(FunctionError::PreconditionFailed(_))
     ));
     let missing_target = AliasRecord {
         target: VersionRef::Published(99),
@@ -329,7 +329,7 @@ async fn aliases_validate_parent_target_revision_and_version_deletion() {
     };
     assert!(matches!(
         store.update_alias(missing_target, "alias-1").await,
-        Err(LambdaError::ResourceNotFound(_))
+        Err(FunctionError::ResourceNotFound(_))
     ));
     store.update_alias(alias.clone(), "alias-1").await.unwrap();
     store.delete_alias(NS, "app", "yellow").await.unwrap();
@@ -419,7 +419,7 @@ async fn bundle_digest_cache_hits_misses_and_idempotent_delete() {
     store.put_bundle("two", bytes.clone()).await.unwrap();
     assert!(matches!(
         store.get_bundle("one").await,
-        Err(LambdaError::ResourceNotFound(_))
+        Err(FunctionError::ResourceNotFound(_))
     ));
 
     let cold = ObjectCodeBundleStore::new(objects.clone(), DATASET, 5);
@@ -429,7 +429,7 @@ async fn bundle_digest_cache_hits_misses_and_idempotent_delete() {
         .unwrap();
     assert!(matches!(
         cold.get_bundle("two").await,
-        Err(LambdaError::ResourceNotFound(_))
+        Err(FunctionError::ResourceNotFound(_))
     ));
     assert!(objects.is_empty());
 }
@@ -440,7 +440,7 @@ struct StubRuntime;
 impl FunctionRuntime for StubRuntime {
     type Slot = ();
 
-    fn acquire_slot(&self) -> LambdaResult<Self::Slot> {
+    fn acquire_slot(&self) -> FunctionResult<Self::Slot> {
         Ok(())
     }
 
@@ -448,7 +448,7 @@ impl FunctionRuntime for StubRuntime {
         &self,
         _: Self::Slot,
         request: InvocationRequest,
-    ) -> LambdaResult<InvocationOutcome> {
+    ) -> FunctionResult<InvocationOutcome> {
         Ok(InvocationOutcome {
             payload: request.payload,
             function_error: None,
@@ -458,10 +458,11 @@ impl FunctionRuntime for StubRuntime {
     }
 }
 
-type TestService = LambdaService<PlatformFunctionMetadataStore, ObjectCodeBundleStore, StubRuntime>;
+type TestService =
+    FunctionService<PlatformFunctionMetadataStore, ObjectCodeBundleStore, StubRuntime>;
 
 async fn request<C: CodeBundleStore>(
-    service: &Arc<LambdaService<PlatformFunctionMetadataStore, C, StubRuntime>>,
+    service: &Arc<FunctionService<PlatformFunctionMetadataStore, C, StubRuntime>>,
     method: Method,
     uri: &str,
     body: Value,
@@ -483,7 +484,7 @@ async fn request<C: CodeBundleStore>(
 }
 
 async fn dispatch_request<C: CodeBundleStore>(
-    service: &Arc<LambdaService<PlatformFunctionMetadataStore, C, StubRuntime>>,
+    service: &Arc<FunctionService<PlatformFunctionMetadataStore, C, StubRuntime>>,
     method: Method,
     uri: &str,
     body: Value,
@@ -509,7 +510,7 @@ struct NoopAsyncQueue;
 
 #[async_trait::async_trait]
 impl function::ports::AsyncInvocationQueue for NoopAsyncQueue {
-    async fn enqueue(&self, _: function::record::AsyncInvocationEnvelope) -> LambdaResult<()> {
+    async fn enqueue(&self, _: function::record::AsyncInvocationEnvelope) -> FunctionResult<()> {
         Ok(())
     }
 
@@ -518,15 +519,15 @@ impl function::ports::AsyncInvocationQueue for NoopAsyncQueue {
         _: usize,
         _: u32,
         _: u32,
-    ) -> LambdaResult<Vec<function::ports::AsyncInvocationDelivery>> {
+    ) -> FunctionResult<Vec<function::ports::AsyncInvocationDelivery>> {
         Ok(Vec::new())
     }
 
-    async fn ack(&self, _: &str) -> LambdaResult<()> {
+    async fn ack(&self, _: &str) -> FunctionResult<()> {
         Ok(())
     }
 
-    async fn nack_with_delay(&self, _: &str, _: u32) -> LambdaResult<()> {
+    async fn nack_with_delay(&self, _: &str, _: u32) -> FunctionResult<()> {
         Ok(())
     }
 }
@@ -537,7 +538,7 @@ async fn service_delete_cleans_all_rows_and_owned_blobs() {
     let objects = Arc::new(MemObjects::new());
     let bundles = ObjectCodeBundleStore::new(objects.clone(), DATASET, 1024);
     let service = Arc::new(
-        LambdaService::new(
+        FunctionService::new(
             "us-east-1",
             RuntimePolicyConfig::default(),
             store.clone(),
@@ -638,7 +639,7 @@ async fn service_delete_cleans_all_rows_and_owned_blobs() {
     .await;
 
     let client = PlatformTableClient::from_unified(table.clone());
-    for spec in lambda_platform_table_specs() {
+    for spec in function_platform_table_specs() {
         let table_id = client.ensure_table(&spec).unwrap();
         assert_eq!(
             table.table_metrics(table_id).unwrap().item_count,
@@ -656,7 +657,7 @@ async fn event_invoke_config_cas_and_zero_residual_on_delete() {
     let objects = Arc::new(MemObjects::new());
     let bundles = ObjectCodeBundleStore::new(objects.clone(), DATASET, 1024);
     let service = Arc::new(
-        LambdaService::new(
+        FunctionService::new(
             "us-east-1",
             RuntimePolicyConfig::default(),
             store.clone(),
@@ -708,7 +709,7 @@ async fn event_invoke_config_cas_and_zero_residual_on_delete() {
             "wrong-rev",
         )
         .await;
-    assert!(matches!(stale, Err(LambdaError::PreconditionFailed(_))));
+    assert!(matches!(stale, Err(FunctionError::PreconditionFailed(_))));
 
     for qualifier in ["1", "live"] {
         store
@@ -739,7 +740,7 @@ async fn event_invoke_config_cas_and_zero_residual_on_delete() {
     )
     .await;
     let client = PlatformTableClient::from_unified(table.clone());
-    for spec in lambda_platform_table_specs() {
+    for spec in function_platform_table_specs() {
         let id = client.ensure_table(&spec).unwrap();
         assert_eq!(
             table.table_metrics(id).unwrap().item_count,

@@ -1,9 +1,9 @@
 use super::service::GatewayService;
-use crate::{LambdaGatewayConfig, auth_sigv4, s3_code::S3CodeClient};
+use crate::{FunctionGatewayConfig, auth_sigv4, s3_code::S3CodeClient};
 use auth::sigv4::SigV4Request;
 use bytes::Bytes;
 use function::{
-    LambdaError,
+    FunctionError,
     aws::{LambdaHttpRequest, LambdaHttpResponse, dispatch, router::request_body_limit},
     new_uuid_v4,
 };
@@ -26,7 +26,7 @@ use tokio::{
 pub(crate) const BODY_PERMIT_BYTES: usize = 64 * 1024;
 const MIN_BODY_BUDGET_BYTES: usize = 128 * 1024 * 1024;
 
-pub struct LambdaGatewayApp {
+pub struct FunctionGatewayApp {
     service: Arc<GatewayService>,
     verifier: GatewaySigV4Authorizer,
     s3_client: S3CodeClient,
@@ -36,11 +36,11 @@ pub struct LambdaGatewayApp {
     body_budget: Arc<Semaphore>,
 }
 
-impl LambdaGatewayApp {
+impl FunctionGatewayApp {
     pub fn new(
         service: Arc<GatewayService>,
         verifier: GatewaySigV4Authorizer,
-        config: &LambdaGatewayConfig,
+        config: &FunctionGatewayConfig,
     ) -> Result<Arc<Self>> {
         let request_timeout = Duration::from_secs(config.request_timeout_seconds);
         let body_budget = Arc::new(Semaphore::new(
@@ -91,7 +91,7 @@ impl LambdaGatewayApp {
         let deadline = Instant::now() + self.request_timeout;
         let Ok(permit) = Arc::clone(&self.active).try_acquire_owned() else {
             return LambdaHttpResponse::error(
-                &LambdaError::TooManyRequests("Gateway active request limit reached".into()),
+                &FunctionError::TooManyRequests("Gateway active request limit reached".into()),
                 &id,
             );
         };
@@ -105,11 +105,11 @@ impl LambdaGatewayApp {
             Ok(Ok(true)) => {}
             Ok(Ok(false)) => {
                 return LambdaHttpResponse::error(
-                    &LambdaError::AccessDenied("Missing or invalid AWS credentials".into()),
+                    &FunctionError::AccessDenied("Missing or invalid AWS credentials".into()),
                     &id,
                 );
             }
-            Ok(Err(error)) => return LambdaHttpResponse::error(&LambdaError::from(error), &id),
+            Ok(Err(error)) => return LambdaHttpResponse::error(&FunctionError::from(error), &id),
             Err(_) => return LambdaHttpResponse::error(&deadline_error(), &id),
         }
         let policy = self.service.policy();
@@ -139,7 +139,7 @@ impl LambdaGatewayApp {
             .try_acquire_many_owned(reserved.div_ceil(BODY_PERMIT_BYTES) as u32)
         else {
             return LambdaHttpResponse::error(
-                &LambdaError::TooManyRequests("Gateway in-flight body budget exhausted".into()),
+                &FunctionError::TooManyRequests("Gateway in-flight body budget exhausted".into()),
                 &id,
             );
         };
@@ -149,7 +149,7 @@ impl LambdaGatewayApp {
                 let error = if error == BodyReadError::TooLarge {
                     body_too_large(limit)
                 } else {
-                    LambdaError::invalid("Could not read Lambda request body")
+                    FunctionError::invalid("Could not read Lambda request body")
                 };
                 return LambdaHttpResponse::error(&error, &id);
             }
@@ -172,7 +172,7 @@ impl LambdaGatewayApp {
         match timeout_at(deadline, task).await {
             Ok(Ok(response)) => response,
             Ok(Err(error)) => {
-                LambdaHttpResponse::error(&LambdaError::Service(error.to_string()), &id)
+                LambdaHttpResponse::error(&FunctionError::Service(error.to_string()), &id)
             }
             Err(_) => LambdaHttpResponse::error(&deadline_error(), &id),
         }
@@ -221,17 +221,17 @@ impl LambdaGatewayApp {
     }
 }
 
-fn body_too_large(limit: usize) -> LambdaError {
-    LambdaError::RequestTooLarge(format!("Request exceeds {limit} bytes"))
+fn body_too_large(limit: usize) -> FunctionError {
+    FunctionError::RequestTooLarge(format!("Request exceeds {limit} bytes"))
 }
 
-fn deadline_error() -> LambdaError {
-    LambdaError::Service("Lambda gateway request timed out".into())
+fn deadline_error() -> FunctionError {
+    FunctionError::Service("Lambda gateway request timed out".into())
 }
 
 pub async fn serve_http(
     listener: TcpListener,
-    app: Arc<LambdaGatewayApp>,
+    app: Arc<FunctionGatewayApp>,
     max_connections: usize,
     header_timeout: Duration,
     drain_timeout: Duration,

@@ -36,8 +36,8 @@ images:
     repository: ghcr.io/gldscc/gamja-gw-sqs
     tag: "0.2.0"
     pullPolicy: IfNotPresent
-  gwLambda:
-    repository: ghcr.io/gldscc/gamja-gw-lambda
+  gwFunction:
+    repository: ghcr.io/gldscc/gamja-gw-function
     tag: "0.2.0"
     pullPolicy: IfNotPresent
   gwRdb:
@@ -478,10 +478,10 @@ sqs:
     targetMemoryUtilizationPercentage: null
     behavior: {}
 
-# Opt-in AWS Lambda-compatible V8 Function Gateway (`gamja-gw-lambda`, :8087 HTTP + :9090 probes/metrics).
-# Runs tenant JavaScript: requires networkPolicy.enabled=true so `<fullname>-gw-lambda-egress` confines the Pod.
+# Opt-in AWS Lambda-compatible V8 Function Gateway (`gamja-gw-function`, :8087 HTTP + :9090 probes/metrics).
+# Runs tenant JavaScript: requires networkPolicy.enabled=true so `<fullname>-gw-function-egress` confines the Pod.
 # List the controller namespace in networkPolicy.internalPeers when the controller runs in another namespace.
-lambda:
+function:
   enabled: false
   replicaCount: 1
   port: 8087
@@ -642,7 +642,7 @@ topologySpreadConstraints: []
 tolerations: []
 
 # 2-Zone NetworkPolicy:
-# - Zone 1 (public ingress -> console / gw-s3 / gw-registry / gw-webdav / gw-table / gw-sqs / gw-lambda / gw-rdb / id-vault; nfsCIDRs -> gw-nfs)
+# - Zone 1 (public ingress -> console / gw-s3 / gw-registry / gw-webdav / gw-table / gw-sqs / gw-function / gw-rdb / id-vault; nfsCIDRs -> gw-nfs)
 # - Zone 2 (gamja-agent:7000 ONLY from internal gateways/console/CSI/controller — NEVER from external ingress)
 networkPolicy:
   enabled: false
@@ -656,7 +656,7 @@ networkPolicy:
   metricsPodSelector: null
   internalPeers: [] # Additional NetworkPolicyPeer entries allowed to reach gamja-agent:7000 (e.g. controller/CSI ns)
 
-# Standard v1 HTTP Ingress (routes to console, gw-s3, optional gw-registry, gw-webdav, gw-table, gw-sqs, gw-lambda, gw-rdb Data API, id-vault).
+# Standard v1 HTTP Ingress (routes to console, gw-s3, optional gw-registry, gw-webdav, gw-table, gw-sqs, gw-function, gw-rdb Data API, id-vault).
 # Never exposes gamja-agent:7000, gamja-controller:7443, or gamja-gw-nfs:2049.
 ingress:
   enabled: false
@@ -668,7 +668,7 @@ ingress:
   webdavHost: "" # Optional separate host for WebDAV; defaults to consoleHost `/dav` when empty.
   tableHost: "" # Optional separate host for Table & Vector API.
   sqsHost: "" # Optional separate host for SQS HTTP gateway.
-  lambdaHost: "" # Optional separate host for the Lambda API (`gamja-gw-lambda:8087`).
+  functionHost: "" # Optional separate host for the Lambda API (`gamja-gw-function:8087`).
   rdbDataHost: "" # Optional separate host for RDS Data API HTTP gateway (`gamja-gw-rdb:8086`).
   idVaultHost: "" # Optional separate host for IdP + Vault KMS/Secrets/STS (`gamja-id:8084`).
   tlsSecretName: ""

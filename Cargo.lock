@@ -1218,7 +1218,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "gamja-gw-lambda"
+name = "gamja-gw-function"
 version = "0.1.0"
 dependencies = [
  "async-trait",

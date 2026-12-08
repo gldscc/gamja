@@ -2,7 +2,7 @@ use super::support::{
     DENIED_ROLE, GOOD_ROLE, MockBridge, authority, credentials, request, sandbox_worker, value,
 };
 use function::{
-    LambdaError,
+    FunctionError,
     ports::{FunctionRuntime, RuntimePolicyConfig},
     runtime::{AuthorityRoleAssumer, ExecutionCredentialCache, RoleAssumer, V8FunctionRuntime},
 };
@@ -58,7 +58,7 @@ async fn real_authority_caches_trusted_role_and_rejects_untrusted_role() {
     denied.role_arn = DENIED_ROLE.into();
     assert!(matches!(
         runtime.invoke(denied).await,
-        Err(LambdaError::AccessDenied(_))
+        Err(FunctionError::AccessDenied(_))
     ));
 }
 
@@ -111,7 +111,7 @@ async fn concurrent_cache_misses_single_flight_and_evict() {
 }
 
 struct SequenceAssumer(
-    parking_lot::Mutex<VecDeque<function::LambdaResult<auth::TemporaryCredentials>>>,
+    parking_lot::Mutex<VecDeque<function::FunctionResult<auth::TemporaryCredentials>>>,
 );
 
 #[async_trait::async_trait]
@@ -120,7 +120,7 @@ impl function::runtime::RoleAssumer for SequenceAssumer {
         &self,
         _: &str,
         _: &str,
-    ) -> function::LambdaResult<auth::sts::assume::AssumedRoleCredentials> {
+    ) -> function::FunctionResult<auth::sts::assume::AssumedRoleCredentials> {
         self.0.lock().pop_front().unwrap().map(|credentials| {
             auth::sts::assume::AssumedRoleCredentials {
                 credentials,
@@ -139,7 +139,7 @@ async fn cache_refreshes_near_expiry_and_never_caches_denial() {
         Arc::new(SequenceAssumer(parking_lot::Mutex::new(
             [
                 Ok(soon),
-                Err(LambdaError::AccessDenied("role revoked".into())),
+                Err(FunctionError::AccessDenied("role revoked".into())),
                 Ok(credentials()),
             ]
             .into(),
@@ -154,7 +154,7 @@ async fn cache_refreshes_near_expiry_and_never_caches_denial() {
         cache
             .get("root", "function-a", GOOD_ROLE, "lambda-a", 5)
             .await,
-        Err(LambdaError::AccessDenied(_))
+        Err(FunctionError::AccessDenied(_))
     ));
     let refreshed = cache
         .get("root", "function-a", GOOD_ROLE, "lambda-a", 5)
@@ -195,7 +195,7 @@ impl RoleAssumer for CountingAssumer {
         &self,
         _: &str,
         _: &str,
-    ) -> function::LambdaResult<auth::sts::assume::AssumedRoleCredentials> {
+    ) -> function::FunctionResult<auth::sts::assume::AssumedRoleCredentials> {
         let call = self.calls.fetch_add(1, Ordering::SeqCst);
         let mut credentials = credentials();
         credentials.access_key_id = format!("ASIA{call:016}");
@@ -288,7 +288,7 @@ async fn refresh_margin_covers_the_whole_invocation() {
         cache
             .get("root", "function", GOOD_ROLE, "lambda", 598)
             .await,
-        Err(LambdaError::Service(_))
+        Err(FunctionError::Service(_))
     ));
 }
 

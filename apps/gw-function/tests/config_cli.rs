@@ -7,7 +7,7 @@ use std::{
 };
 
 fn cli() -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_gamja-gw-lambda"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_gamja-gw-function"));
     for (key, _) in std::env::vars_os() {
         if key.to_string_lossy().starts_with("GAMJA_") {
             command.env_remove(key);
@@ -71,7 +71,7 @@ security_max_staleness_secs = 120
 [bootstrap]
 controller_seeds = ["https://gamja-controller:7443"]
 pki_dir = "/run/gamja/pki"
-node_id = "gamja-gw-lambda"
+node_id = "gamja-gw-function"
 "#,
     )
     .unwrap();
@@ -82,16 +82,19 @@ node_id = "gamja-gw-lambda"
 fn check_config_env_with_compose_shape() {
     let mut command = cli();
     command.envs([
-        ("GAMJA_NODE_ID", "gamja-gw-lambda-1"),
-        ("GAMJA_LAMBDA_BIND", "0.0.0.0:8087"),
+        ("GAMJA_NODE_ID", "gamja-gw-function-1"),
+        ("GAMJA_FUNCTION_BIND", "0.0.0.0:8087"),
         ("GAMJA_METRICS_BIND", "0.0.0.0:9090"),
-        ("GAMJA_LAMBDA_REGION", "us-east-1"),
+        ("GAMJA_FUNCTION_REGION", "us-east-1"),
         ("GAMJA_PUBLIC_ORIGIN", "https://localhost"),
         ("GAMJA_TRUSTED_PROXY_IPS", "172.30.94.2"),
-        ("GAMJA_LAMBDA_MAX_CONNECTIONS", "64"),
-        ("GAMJA_LAMBDA_S3_ENDPOINT", "http://gamja-gw-s3:9000"),
-        ("GAMJA_LAMBDA_SQS_ENDPOINT", "http://gamja-gw-sqs:8085"),
-        ("GAMJA_LAMBDA_TABLE_ENDPOINT", "http://gamja-gw-table:8000"),
+        ("GAMJA_FUNCTION_MAX_CONNECTIONS", "64"),
+        ("GAMJA_FUNCTION_S3_ENDPOINT", "http://gamja-gw-s3:9000"),
+        ("GAMJA_FUNCTION_SQS_ENDPOINT", "http://gamja-gw-sqs:8085"),
+        (
+            "GAMJA_FUNCTION_TABLE_ENDPOINT",
+            "http://gamja-gw-table:8000",
+        ),
         ("GAMJA_CONTROLLER", "https://gamja-controller:7443"),
         ("GAMJA_JOIN_TOKEN", ""),
         ("GAMJA_PKI_DIR", "/run/gamja/pki"),

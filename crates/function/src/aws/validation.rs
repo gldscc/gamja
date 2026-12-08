@@ -1,7 +1,7 @@
 //! AWS Lambda identifier, limit, and ARN validation.
 
 use super::{
-    error::{LambdaError, LambdaResult},
+    error::{FunctionError, FunctionResult},
     types::SupportedRuntime,
 };
 use crate::{ports::RuntimePolicyConfig, record::VersionRef};
@@ -66,7 +66,7 @@ pub enum Qualifier {
 }
 
 impl Qualifier {
-    pub fn parse(raw: &str) -> LambdaResult<Self> {
+    pub fn parse(raw: &str) -> FunctionResult<Self> {
         if raw.starts_with('$') || raw.bytes().all(|b| b.is_ascii_digit()) {
             return raw.parse().map(Self::Version);
         }
@@ -104,22 +104,22 @@ fn is_name_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')
 }
 
-pub fn validate_function_name(name: &str) -> LambdaResult<()> {
+pub fn validate_function_name(name: &str) -> FunctionResult<()> {
     if name.is_empty() || name.len() > MAX_FUNCTION_NAME_LEN || !name.bytes().all(is_name_byte) {
-        return Err(LambdaError::invalid(
+        return Err(FunctionError::invalid(
             "Value at 'functionName' failed to satisfy constraint: Member must satisfy regular expression pattern: [a-zA-Z0-9-_]{1,64}",
         ));
     }
     Ok(())
 }
 
-pub fn validate_alias_name(name: &str) -> LambdaResult<()> {
+pub fn validate_alias_name(name: &str) -> FunctionResult<()> {
     if name.is_empty()
         || name.len() > MAX_ALIAS_NAME_LEN
         || !name.bytes().all(is_name_byte)
         || name.bytes().all(|b| b.is_ascii_digit())
     {
-        return Err(LambdaError::invalid(
+        return Err(FunctionError::invalid(
             "Value at 'name' failed to satisfy constraint: Member must satisfy regular expression pattern: (?!^[0-9]+$)([a-zA-Z0-9-_]{1,128})",
         ));
     }
@@ -145,14 +145,14 @@ pub fn parse_function_target(
     raw: &str,
     region: &str,
     namespace: &str,
-) -> LambdaResult<FunctionTarget> {
+) -> FunctionResult<FunctionTarget> {
     let tail = if raw.starts_with("arn:") {
         let arn = parse_arn(raw)?;
         if arn.service != "lambda" {
-            return Err(LambdaError::invalid("Expected a Lambda function ARN"));
+            return Err(FunctionError::invalid("Expected a Lambda function ARN"));
         }
         if arn.region != region {
-            return Err(LambdaError::ResourceNotFound(format!(
+            return Err(FunctionError::ResourceNotFound(format!(
                 "Functions from '{}' are not reachable in this region ('{region}')",
                 arn.region
             )));
@@ -179,9 +179,9 @@ pub fn parse_function_target(
     })
 }
 
-fn require_namespace(actual: &str, expected: &str) -> LambdaResult<()> {
+fn require_namespace(actual: &str, expected: &str) -> FunctionResult<()> {
     if actual != expected {
-        return Err(LambdaError::AccessDenied(
+        return Err(FunctionError::AccessDenied(
             "Cross-account function access is not allowed".into(),
         ));
     }
@@ -189,10 +189,10 @@ fn require_namespace(actual: &str, expected: &str) -> LambdaResult<()> {
 }
 
 /// Validate an execution role ARN. Only roles in the caller's namespace can be passed.
-pub fn validate_role_arn(role_arn: &str, namespace: &str) -> LambdaResult<()> {
+pub fn validate_role_arn(role_arn: &str, namespace: &str) -> FunctionResult<()> {
     let (role_namespace, _) = canonical_role_key(role_arn)?;
     if role_namespace != namespace {
-        return Err(LambdaError::AccessDenied(
+        return Err(FunctionError::AccessDenied(
             "Cross-account pass role is not allowed".into(),
         ));
     }
@@ -200,9 +200,9 @@ pub fn validate_role_arn(role_arn: &str, namespace: &str) -> LambdaResult<()> {
 }
 
 /// Parse `module.export`. The module path is bundle-relative and cannot traverse upward.
-pub fn parse_handler(handler: &str) -> LambdaResult<HandlerRef<'_>> {
+pub fn parse_handler(handler: &str) -> FunctionResult<HandlerRef<'_>> {
     let invalid = || {
-        LambdaError::invalid(
+        FunctionError::invalid(
             "Value at 'handler' failed to satisfy constraint: Member must be '<module>.<export>'",
         )
     };
@@ -228,9 +228,9 @@ pub fn parse_handler(handler: &str) -> LambdaResult<HandlerRef<'_>> {
     Ok(HandlerRef { module, export })
 }
 
-pub fn validate_memory(memory_mb: u32, policy: &RuntimePolicyConfig) -> LambdaResult<()> {
+pub fn validate_memory(memory_mb: u32, policy: &RuntimePolicyConfig) -> FunctionResult<()> {
     if !(MIN_MEMORY_MB..=policy.max_memory_mb).contains(&memory_mb) {
-        return Err(LambdaError::invalid(format!(
+        return Err(FunctionError::invalid(format!(
             "'MemorySize' value failed to satisfy constraint: Member must be between {MIN_MEMORY_MB} and {}",
             policy.max_memory_mb
         )));
@@ -238,9 +238,9 @@ pub fn validate_memory(memory_mb: u32, policy: &RuntimePolicyConfig) -> LambdaRe
     Ok(())
 }
 
-pub fn validate_timeout(timeout_secs: u32, policy: &RuntimePolicyConfig) -> LambdaResult<()> {
+pub fn validate_timeout(timeout_secs: u32, policy: &RuntimePolicyConfig) -> FunctionResult<()> {
     if timeout_secs == 0 || u64::from(timeout_secs) > policy.max_timeout_seconds {
-        return Err(LambdaError::invalid(format!(
+        return Err(FunctionError::invalid(format!(
             "'Timeout' value failed to satisfy constraint: Member must be between 1 and {}",
             policy.max_timeout_seconds
         )));
@@ -248,29 +248,29 @@ pub fn validate_timeout(timeout_secs: u32, policy: &RuntimePolicyConfig) -> Lamb
     Ok(())
 }
 
-pub fn validate_description(description: &str) -> LambdaResult<()> {
+pub fn validate_description(description: &str) -> FunctionResult<()> {
     if description.chars().count() > MAX_DESCRIPTION_CHARS {
-        return Err(LambdaError::invalid(
+        return Err(FunctionError::invalid(
             "Value at 'description' failed to satisfy constraint: Member must have length less than or equal to 256",
         ));
     }
     Ok(())
 }
 
-pub fn parse_runtime(raw: &str) -> LambdaResult<SupportedRuntime> {
+pub fn parse_runtime(raw: &str) -> FunctionResult<SupportedRuntime> {
     SupportedRuntime::parse(raw).ok_or_else(|| {
-        LambdaError::invalid(format!(
+        FunctionError::invalid(format!(
             "Value at 'runtime' failed to satisfy constraint: Member must satisfy enum value set: [{}]",
             SupportedRuntime::ALL.map(SupportedRuntime::as_str).join(", ")
         ))
     })
 }
 
-pub fn validate_environment(variables: &BTreeMap<String, String>) -> LambdaResult<()> {
+pub fn validate_environment(variables: &BTreeMap<String, String>) -> FunctionResult<()> {
     let mut total = 0usize;
     for (key, value) in variables {
         if RESERVED_ENVIRONMENT_KEYS.contains(&key.as_str()) {
-            return Err(LambdaError::invalid(format!(
+            return Err(FunctionError::invalid(format!(
                 "Lambda was unable to configure your environment variables because the environment variables you have provided contains reserved keys that are currently not supported for modification. Reserved keys used in this request: {key}"
             )));
         }
@@ -281,19 +281,19 @@ pub fn validate_environment(variables: &BTreeMap<String, String>) -> LambdaResul
                 .iter()
                 .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
         {
-            return Err(LambdaError::invalid(
+            return Err(FunctionError::invalid(
                 "Value at 'environment.variables' failed to satisfy constraint: Map keys must satisfy regular expression pattern: [a-zA-Z]([a-zA-Z0-9_])+",
             ));
         }
         if value.contains('\0') {
-            return Err(LambdaError::invalid(
+            return Err(FunctionError::invalid(
                 "Environment variable values cannot contain NUL",
             ));
         }
         total = total.saturating_add(key.len() + value.len());
     }
     if total > MAX_ENVIRONMENT_BYTES {
-        return Err(LambdaError::invalid(format!(
+        return Err(FunctionError::invalid(format!(
             "Lambda was unable to configure your environment variables because the environment variables you have provided exceeded the {MAX_ENVIRONMENT_BYTES} byte limit"
         )));
     }
@@ -301,7 +301,7 @@ pub fn validate_environment(variables: &BTreeMap<String, String>) -> LambdaResul
 }
 
 /// Validate tag keys and values. The per-function count is enforced when tags are merged.
-pub fn validate_tags(tags: &BTreeMap<String, String>) -> LambdaResult<()> {
+pub fn validate_tags(tags: &BTreeMap<String, String>) -> FunctionResult<()> {
     for (key, value) in tags {
         let key_chars = key.chars().count();
         if key_chars == 0
@@ -312,7 +312,7 @@ pub fn validate_tags(tags: &BTreeMap<String, String>) -> LambdaResult<()> {
                 .get(..4)
                 .is_some_and(|prefix| prefix.eq_ignore_ascii_case("aws:"))
         {
-            return Err(LambdaError::invalid(
+            return Err(FunctionError::invalid(
                 "Tag keys must be 1-128 characters without the reserved 'aws:' prefix, and tag values at most 256 characters",
             ));
         }
@@ -333,51 +333,51 @@ pub fn validate_code_source(
     s3_bucket: Option<String>,
     s3_key: Option<String>,
     s3_object_version: Option<String>,
-) -> LambdaResult<CodeSource> {
+) -> FunctionResult<CodeSource> {
     if let Some(version) = s3_object_version.as_deref()
         && version != "null"
     {
-        return Err(LambdaError::invalid(
+        return Err(FunctionError::invalid(
             "S3ObjectVersion is not supported because S3 object versioning is not enabled",
         ));
     }
     let has_s3_field = s3_bucket.is_some() || s3_key.is_some() || s3_object_version.is_some();
     match (zip_file, s3_bucket, s3_key) {
         (Some(zip), None, None) if !has_s3_field => Ok(CodeSource::ZipFile(zip)),
-        (Some(_), _, _) => Err(LambdaError::invalid(
+        (Some(_), _, _) => Err(FunctionError::invalid(
             "Provide either 'ZipFile' or both 'S3Bucket' and 'S3Key', not both",
         )),
         (None, Some(bucket), Some(key)) => {
             validate_bucket_name(&bucket).map_err(|_| {
-                LambdaError::invalid(
+                FunctionError::invalid(
                     "Value at 's3Bucket' failed to satisfy constraint: Invalid S3 bucket name",
                 )
             })?;
             if key.starts_with('/') || validate_object_key(&key).is_err() {
-                return Err(LambdaError::invalid(
+                return Err(FunctionError::invalid(
                     "Value at 's3Key' failed to satisfy constraint: Invalid S3 object key",
                 ));
             }
             Ok(CodeSource::S3Object { bucket, key })
         }
-        (None, Some(_), None) | (None, None, Some(_)) => Err(LambdaError::invalid(
+        (None, Some(_), None) | (None, None, Some(_)) => Err(FunctionError::invalid(
             "Both 'S3Bucket' and 'S3Key' must be provided when loading code from S3",
         )),
-        (None, None, None) => Err(LambdaError::invalid(
+        (None, None, None) => Err(FunctionError::invalid(
             "Provide either 'ZipFile' or both 'S3Bucket' and 'S3Key'",
         )),
     }
 }
 
 /// Validate raw ZIP bundle bytes against [`MAX_ZIP_BYTES`] and the ZIP local header signature.
-pub fn validate_zip_bytes(bytes: Bytes) -> LambdaResult<Bytes> {
+pub fn validate_zip_bytes(bytes: Bytes) -> FunctionResult<Bytes> {
     if bytes.len() > MAX_ZIP_BYTES {
-        return Err(LambdaError::RequestTooLarge(format!(
+        return Err(FunctionError::RequestTooLarge(format!(
             "Zipped size must be smaller than {MAX_ZIP_BYTES} bytes"
         )));
     }
     if !bytes.starts_with(ZIP_LOCAL_HEADER) {
-        return Err(LambdaError::invalid(
+        return Err(FunctionError::invalid(
             "Could not unzip uploaded file. Please check your file, then try to upload again.",
         ));
     }
@@ -385,20 +385,20 @@ pub fn validate_zip_bytes(bytes: Bytes) -> LambdaResult<Bytes> {
 }
 
 /// Decode a base64 `ZipFile`, rejecting oversized input before it is decoded.
-pub fn decode_zip_file(encoded: &str) -> LambdaResult<Bytes> {
+pub fn decode_zip_file(encoded: &str) -> FunctionResult<Bytes> {
     if encoded.len() > MAX_ZIP_BYTES.div_ceil(3) * 4 {
-        return Err(LambdaError::RequestTooLarge(format!(
+        return Err(FunctionError::RequestTooLarge(format!(
             "Zipped size must be smaller than {MAX_ZIP_BYTES} bytes"
         )));
     }
     let decoded = STANDARD
         .decode(encoded)
-        .map_err(|_| LambdaError::invalid("'ZipFile' must be base64-encoded"))?;
+        .map_err(|_| FunctionError::invalid("'ZipFile' must be base64-encoded"))?;
     validate_zip_bytes(decoded.into())
 }
 
 /// Parse `MaxItems`, clamping valid values to [`MAX_PAGE_ITEMS`].
-pub fn parse_max_items(raw: Option<&str>) -> LambdaResult<usize> {
+pub fn parse_max_items(raw: Option<&str>) -> FunctionResult<usize> {
     let Some(raw) = raw else {
         return Ok(MAX_PAGE_ITEMS);
     };
@@ -407,7 +407,7 @@ pub fn parse_max_items(raw: Option<&str>) -> LambdaResult<usize> {
         .filter(|n| (1..=MAX_LIST_MAX_ITEMS).contains(n))
         .map(|n| n.min(MAX_PAGE_ITEMS))
         .ok_or_else(|| {
-            LambdaError::invalid(format!(
+            FunctionError::invalid(format!(
                 "Value at 'maxItems' failed to satisfy constraint: Member must be between 1 and {MAX_LIST_MAX_ITEMS}"
             ))
         })
@@ -416,15 +416,15 @@ pub fn parse_max_items(raw: Option<&str>) -> LambdaResult<usize> {
 pub fn validate_event_invoke_bounds(
     max_retry_attempts: u32,
     max_event_age_secs: u32,
-) -> LambdaResult<()> {
+) -> FunctionResult<()> {
     use crate::record::{MAX_EVENT_AGE_SECS, MAX_RETRY_ATTEMPTS, MIN_EVENT_AGE_SECS};
     if max_retry_attempts > MAX_RETRY_ATTEMPTS {
-        return Err(LambdaError::invalid(format!(
+        return Err(FunctionError::invalid(format!(
             "Value at 'maximumRetryAttempts' failed to satisfy constraint: Member must be between 0 and {MAX_RETRY_ATTEMPTS}"
         )));
     }
     if !(MIN_EVENT_AGE_SECS..=MAX_EVENT_AGE_SECS).contains(&max_event_age_secs) {
-        return Err(LambdaError::invalid(format!(
+        return Err(FunctionError::invalid(format!(
             "Value at 'maximumEventAgeInSeconds' failed to satisfy constraint: Member must be between {MIN_EVENT_AGE_SECS} and {MAX_EVENT_AGE_SECS}"
         )));
     }
@@ -437,7 +437,7 @@ pub fn validate_destination_config(
     config: &crate::record::DestinationConfig,
     region: &str,
     namespace: &str,
-) -> LambdaResult<crate::record::DestinationConfig> {
+) -> FunctionResult<crate::record::DestinationConfig> {
     Ok(crate::record::DestinationConfig {
         on_success: validate_destination_target(config.on_success.as_ref(), region, namespace)?,
         on_failure: validate_destination_target(config.on_failure.as_ref(), region, namespace)?,
@@ -448,7 +448,7 @@ fn validate_destination_target(
     target: Option<&crate::record::DestinationTarget>,
     region: &str,
     namespace: &str,
-) -> LambdaResult<Option<crate::record::DestinationTarget>> {
+) -> FunctionResult<Option<crate::record::DestinationTarget>> {
     let Some(target) = target else {
         return Ok(None);
     };
@@ -457,17 +457,17 @@ fn validate_destination_target(
         return Ok(None);
     }
     let (arn_region, arn_ns, queue_name) = contracts::sqs::parse_queue_arn(dest).map_err(|_| {
-        LambdaError::invalid(format!(
+        FunctionError::invalid(format!(
             "Unsupported or invalid destination ARN '{dest}'; only SQS queue ARNs are supported"
         ))
     })?;
     if contracts::sqs::is_system_queue_name(&queue_name) {
-        return Err(LambdaError::invalid(
+        return Err(FunctionError::invalid(
             "Internal system SQS queues cannot be used as async invocation destinations",
         ));
     }
     if arn_region != region || arn_ns != namespace {
-        return Err(LambdaError::invalid(format!(
+        return Err(FunctionError::invalid(format!(
             "Destination SQS queue '{dest}' must belong to region '{region}' and namespace '{namespace}'"
         )));
     }
