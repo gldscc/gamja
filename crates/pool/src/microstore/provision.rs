@@ -60,6 +60,7 @@ pub fn open_primary_shard_store(
             )
         }
     })?;
+    crate::owner::lifecycle::approve_store_backings(&store)?;
     Ok((store, approval_dir))
 }
 

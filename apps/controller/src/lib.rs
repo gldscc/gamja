@@ -29,7 +29,7 @@ pub use planes::{
     SelfReplicaView,
 };
 
-use config::{ControllerConfig, ensure_single_node_pki, init_cluster};
+use config::{ControllerConfig, ensure_single_node_pki, init_cluster, validate_ensemble};
 use consensus::{ConsensusEngine, ConsensusRole};
 use contracts::{
     agent::NodeState,
@@ -270,30 +270,16 @@ pub fn run(args: &[OsString]) -> Result<()> {
 
 fn check_config_cli(path: &Path) -> Result<()> {
     let raw = control::read_file(path, 64 * 1024)?;
-    let configs: Vec<ControllerConfig> = if let Ok(single) = serde_json::from_slice(&raw) {
-        vec![single]
+    let count = if let Ok(single) = serde_json::from_slice::<ControllerConfig>(&raw) {
+        single.validate()?;
+        1
     } else {
-        serde_json::from_slice(&raw)
-            .map_err(|_| Error::InvalidArgument("invalid controller JSON configuration".into()))?
-    };
-    if configs.is_empty() {
-        return Err(Error::InvalidArgument(
-            "controller configuration array must not be empty".into(),
-        ));
-    }
-    let cluster_id = &configs[0].cluster_id;
-    for cfg in &configs {
-        cfg.validate()?;
-        if &cfg.cluster_id != cluster_id {
-            return Err(Error::InvalidArgument(
-                "all controllers in an ensemble must share cluster_id".into(),
-            ));
-        }
-    }
-    println!(
-        "gamja-controller configuration is valid ({} node(s)).",
+        let configs: Vec<ControllerConfig> = serde_json::from_slice(&raw)
+            .map_err(|_| Error::InvalidArgument("invalid controller JSON configuration".into()))?;
+        validate_ensemble(&configs)?;
         configs.len()
-    );
+    };
+    println!("gamja-controller configuration is valid ({count} node(s)).");
     Ok(())
 }
 
@@ -503,6 +489,124 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn cli_check_config_and_init_validate_ensemble_membership() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let write_json = |name: &str, value: &serde_json::Value| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, serde_json::to_vec_pretty(value).unwrap()).unwrap();
+            p.into_os_string()
+        };
+
+        let node = |idx: u8, port: u16, state: &Path, peers: serde_json::Value| {
+            serde_json::json!({
+                "cluster_id": "ensemble-cli-test",
+                "group_id": "00000000000000000000000000000007",
+                "replica_id": format!("0000000000000000000000000000000{idx}"),
+                "node_id": format!("ctrl-{idx}"),
+                "bind": format!("127.0.0.1:{port}"),
+                "advertise_addr": format!("https://127.0.0.1:{port}"),
+                "state_dir": state,
+                "peers": peers,
+            })
+        };
+
+        // 1. Valid 1-node ensemble array passes both check-config and init.
+        let one_state = dir.path().join("one-node");
+        let one_file = write_json(
+            "one.json",
+            &serde_json::json!([node(1, 18441, &one_state, serde_json::json!([]))]),
+        );
+        run(&[OsString::from("check-config"), one_file.clone()])?;
+        run(&[OsString::from("init"), one_file])?;
+        assert!(one_state.join("pki").join("ca.crt").is_file());
+
+        // 2. Valid 3-node ensemble array passes both check-config and init.
+        let s1 = dir.path().join("ha-1");
+        let s2 = dir.path().join("ha-2");
+        let s3 = dir.path().join("ha-3");
+        let p1 = serde_json::json!({"replica_id":"00000000000000000000000000000001","node_id":"ctrl-1","addr":"https://127.0.0.1:18451"});
+        let p2 = serde_json::json!({"replica_id":"00000000000000000000000000000002","node_id":"ctrl-2","addr":"https://127.0.0.1:18452"});
+        let p3 = serde_json::json!({"replica_id":"00000000000000000000000000000003","node_id":"ctrl-3","addr":"https://127.0.0.1:18453"});
+        let three_val = serde_json::json!([
+            node(1, 18451, &s1, serde_json::json!([p2.clone(), p3.clone()])),
+            node(2, 18452, &s2, serde_json::json!([p1.clone(), p3.clone()])),
+            node(3, 18453, &s3, serde_json::json!([p1.clone(), p2.clone()])),
+        ]);
+        let three_file = write_json("three.json", &three_val);
+        run(&[OsString::from("check-config"), three_file.clone()])?;
+        run(&[OsString::from("init"), three_file])?;
+        assert!(s1.join("pki").join("ca.crt").is_file());
+        assert!(s2.join("pki").join("ca.crt").is_file());
+        assert!(s3.join("pki").join("ca.crt").is_file());
+
+        // Single-node HA member object passes check-config (for `serve`), but is rejected by `init`.
+        let single_ha_state = dir.path().join("single-ha-member");
+        let single_ha_file = write_json(
+            "single-ha.json",
+            &node(
+                1,
+                18451,
+                &single_ha_state,
+                serde_json::json!([p2.clone(), p3.clone()]),
+            ),
+        );
+        run(&[OsString::from("check-config"), single_ha_file.clone()])?;
+        assert!(matches!(
+            run(&[OsString::from("init"), single_ha_file]),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(!single_ha_state.join("pki").exists());
+
+        // 3. Two standalone configs with the same cluster_id are rejected by both check-config and init.
+        let dup_a = dir.path().join("standalone-a");
+        let dup_b = dir.path().join("standalone-b");
+        let two_standalone = write_json(
+            "two-standalone.json",
+            &serde_json::json!([
+                node(1, 18461, &dup_a, serde_json::json!([])),
+                node(2, 18462, &dup_b, serde_json::json!([])),
+            ]),
+        );
+        assert!(matches!(
+            run(&[OsString::from("check-config"), two_standalone.clone()]),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            run(&[OsString::from("init"), two_standalone]),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(!dup_a.join("pki").exists());
+        assert!(!dup_b.join("pki").exists());
+
+        // 4. Mismatched peer address in 3-node array is rejected by both check-config and init with zero PKI written.
+        let bad_s1 = dir.path().join("bad-1");
+        let bad_s2 = dir.path().join("bad-2");
+        let bad_s3 = dir.path().join("bad-3");
+        let bad_p2 = serde_json::json!({"replica_id":"00000000000000000000000000000002","node_id":"ctrl-2","addr":"https://127.0.0.1:19999"});
+        let bad_three = write_json(
+            "bad-three.json",
+            &serde_json::json!([
+                node(1, 18471, &bad_s1, serde_json::json!([bad_p2, p3.clone()])),
+                node(2, 18472, &bad_s2, serde_json::json!([p1.clone(), p3])),
+                node(3, 18473, &bad_s3, serde_json::json!([p1, p2])),
+            ]),
+        );
+        assert!(matches!(
+            run(&[OsString::from("check-config"), bad_three.clone()]),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            run(&[OsString::from("init"), bad_three]),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(!bad_s1.join("pki").exists());
+        assert!(!bad_s2.join("pki").exists());
+        assert!(!bad_s3.join("pki").exists());
+
         Ok(())
     }
 }

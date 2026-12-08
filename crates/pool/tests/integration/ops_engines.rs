@@ -76,11 +76,8 @@ fn incremental_backup_chain_from_pool_objects_pitr_and_manifest_tamper_fail_clos
     let dir = tempfile::tempdir().unwrap();
     let engine = IncrementalBackupEngine::open(dir.path().join("backups"), 512).unwrap();
     let (v1_a, v1_b) = (vec![1u8; 1536], vec![2u8; 512]);
-    let inp = |key: &str, generation, payload| BackupObjectInput {
-        dataset_id: 1,
-        key: key.into(),
-        generation,
-        payload,
+    let inp = |key: &str, generation, payload| {
+        Ok(BackupObjectInput::from_bytes(1, key, generation, payload))
     };
 
     let m1 = engine
@@ -88,7 +85,7 @@ fn incremental_backup_chain_from_pool_objects_pitr_and_manifest_tamper_fail_clos
             "snap-001",
             None,
             10_000,
-            &[inp("alpha", 1, v1_a.clone()), inp("beta", 1, v1_b.clone())],
+            [inp("alpha", 1, v1_a.clone()), inp("beta", 1, v1_b.clone())],
         )
         .unwrap();
     assert_eq!(m1.copied_chunk_count, 2);
@@ -99,21 +96,28 @@ fn incremental_backup_chain_from_pool_objects_pitr_and_manifest_tamper_fail_clos
             "snap-002",
             Some("snap-001"),
             20_000,
-            &[inp("alpha", 2, v2_a.clone()), inp("beta", 1, v1_b.clone())],
+            [inp("alpha", 2, v2_a.clone()), inp("beta", 1, v1_b.clone())],
         )
         .unwrap();
     assert_eq!((m2.copied_chunk_count, m2.inherited_chunk_count), (1, 3));
 
+    let mut restored_payloads = Vec::new();
     let restored = engine
-        .restore_pitr(PitrTarget::TimestampMs(25_000))
+        .restore_pitr(PitrTarget::TimestampMs(25_000), |_meta, stream| {
+            let mut buf = Vec::new();
+            stream.write_to(&mut buf)?;
+            restored_payloads.push(buf);
+            Ok(())
+        })
         .unwrap();
     assert_eq!(
         (
             restored.snapshot_id.as_str(),
-            &restored.objects[0].payload,
-            &restored.objects[1].payload
+            restored.restored_objects,
+            &restored_payloads[0],
+            &restored_payloads[1]
         ),
-        ("snap-002", &v2_a, &v1_b)
+        ("snap-002", 2, &v2_a, &v1_b)
     );
 
     let manifest_path = engine.snapshot_dir("snap-002").join("manifest.json");
@@ -125,7 +129,7 @@ fn incremental_backup_chain_from_pool_objects_pitr_and_manifest_tamper_fail_clos
         Err(Error::Corruption(_))
     ));
     assert!(matches!(
-        engine.restore_pitr(PitrTarget::SnapshotId("snap-002".into())),
+        engine.restore_pitr(PitrTarget::SnapshotId("snap-002".into()), |_, _| Ok(())),
         Err(Error::Corruption(_))
     ));
 }
