@@ -9,7 +9,7 @@ pub mod gateway;
 pub mod pgwire;
 pub mod tls;
 
-pub use config::{PgTlsSettings, RdbGatewayConfig};
+pub use config::{PgTlsMode, PgTlsSettings, RdbGatewayConfig};
 pub use gateway::RdbGatewayNode;
 
 use gateway_kit::{AsyncGateway, CliSpec, GatewayConfig, GatewayRuntime};

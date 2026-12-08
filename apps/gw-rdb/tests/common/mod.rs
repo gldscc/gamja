@@ -13,7 +13,7 @@ use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use bytes::{BufMut, BytesMut};
 use contracts::{controller::PeerRole, sqs::SqsPort};
 use gamja_agent::{AgentConfig, AgentNode};
-use gamja_gw_rdb::{PgTlsSettings, RdbGatewayConfig, RdbGatewayNode};
+use gamja_gw_rdb::{PgTlsMode, PgTlsSettings, RdbGatewayConfig, RdbGatewayNode};
 use hmac::{Hmac, KeyInit, Mac};
 use model::{encoding::uri_encode, time::format_amz_date};
 use pki::{CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, generate_keypair_and_pop, now_secs};
@@ -46,9 +46,12 @@ pub struct LiveRdbStack {
     pub id_pool: AgentPool,
     pub id_authority: Arc<Authority>,
     pub ca_pem: Vec<u8>,
+    pub edge_cert_pem: Vec<u8>,
+    pub edge_key_pem: Vec<u8>,
     gw_tls_dir: PathBuf,
     pg_cert_path: PathBuf,
     pg_key_path: PathBuf,
+    pg_ca_path: PathBuf,
     id_vault_url: Option<String>,
     pg_iam_ak: String,
     pg_iam_sk: String,
@@ -97,10 +100,13 @@ impl LiveRdbStack {
 
         let (pg_cert, pg_key) =
             sign_leaf(&ca, now, 21, PeerRole::Agent, "gw-rdb-pg-tls", "127.0.0.1");
+        let (edge_cert_pem, edge_key_pem) =
+            sign_leaf(&ca, now, 22, PeerRole::Edge, "gamja-edge-e2e", "127.0.0.1");
         let pg_tls_dir = dir.path().join("gw-rdb-pg-tls");
         write_pki_files_atomic(&pg_tls_dir, &ca_pem, &pg_cert, &pg_key).unwrap();
         let pg_cert_path: PathBuf = pg_tls_dir.join("tls.crt");
         let pg_key_path: PathBuf = pg_tls_dir.join("tls.key");
+        let pg_ca_path: PathBuf = pg_tls_dir.join("ca.crt");
 
         let mut gw_cfg = RdbGatewayConfig {
             bind: "127.0.0.1:0".parse().unwrap(),
@@ -110,8 +116,10 @@ impl LiveRdbStack {
             cluster: "default".into(),
             id_vault_url: id_vault_url.clone(),
             pg_tls: PgTlsSettings {
+                mode: PgTlsMode::EdgeMtls,
                 cert_file: Some(pg_cert_path.clone()),
                 key_file: Some(pg_key_path.clone()),
+                ca_file: Some(pg_ca_path.clone()),
             },
             bootstrap: Some(BootstrapSettings {
                 agent_addr: Some(rpc_addr.to_string()),
@@ -177,9 +185,12 @@ impl LiveRdbStack {
             id_pool,
             id_authority,
             ca_pem,
+            edge_cert_pem,
+            edge_key_pem,
             gw_tls_dir,
             pg_cert_path,
             pg_key_path,
+            pg_ca_path,
             id_vault_url,
             pg_iam_ak,
             pg_iam_sk,
@@ -205,13 +216,36 @@ impl LiveRdbStack {
             now_secs(),
             900,
         );
-        PgTestClient::connect_tls(pg_addr, &self.ca_pem, "postgres", database, Some(&token))
-            .await
-            .expect("authenticated IAM postgres superuser connection")
+        PgTestClient::connect_tls(
+            pg_addr,
+            &self.ca_pem,
+            &self.edge_cert_pem,
+            &self.edge_key_pem,
+            "postgres",
+            database,
+            Some(&token),
+        )
+        .await
+        .expect("authenticated IAM postgres superuser connection")
     }
 
     /// Start a second independent stateless `gamja-gw-rdb` replica sharing the same backend.
     pub async fn start_replica_gw(&self) -> RdbGatewayNode {
+        self.try_start_replica_gw_with_pg_tls(PgTlsSettings {
+            mode: PgTlsMode::EdgeMtls,
+            cert_file: Some(self.pg_cert_path.clone()),
+            key_file: Some(self.pg_key_path.clone()),
+            ca_file: Some(self.pg_ca_path.clone()),
+        })
+        .await
+        .unwrap()
+    }
+
+    /// Start a stateless `gamja-gw-rdb` replica with explicit [`PgTlsSettings`].
+    pub async fn try_start_replica_gw_with_pg_tls(
+        &self,
+        pg_tls: PgTlsSettings,
+    ) -> model::Result<RdbGatewayNode> {
         let mut gw_cfg = RdbGatewayConfig {
             bind: "127.0.0.1:0".parse().unwrap(),
             data_api_bind: "127.0.0.1:0".parse().unwrap(),
@@ -219,10 +253,7 @@ impl LiveRdbStack {
             region: "us-east-1".into(),
             cluster: "default".into(),
             id_vault_url: self.id_vault_url.clone(),
-            pg_tls: PgTlsSettings {
-                cert_file: Some(self.pg_cert_path.clone()),
-                key_file: Some(self.pg_key_path.clone()),
-            },
+            pg_tls,
             bootstrap: Some(BootstrapSettings {
                 agent_addr: Some(self.agent.rpc_addr().to_string()),
                 tls_dir: Some(self.gw_tls_dir.clone()),
@@ -231,7 +262,39 @@ impl LiveRdbStack {
             ..Default::default()
         };
         gw_cfg.auth.allow_insecure_loopback = true;
-        RdbGatewayNode::start(gw_cfg).await.unwrap()
+        RdbGatewayNode::start(gw_cfg).await
+    }
+
+    pub fn pg_cert_path(&self) -> &std::path::Path {
+        &self.pg_cert_path
+    }
+
+    pub fn pg_key_path(&self) -> &std::path::Path {
+        &self.pg_key_path
+    }
+
+    pub fn pg_ca_path(&self) -> &std::path::Path {
+        &self.pg_ca_path
+    }
+
+    pub fn wrong_role_client_pems(&self) -> (Vec<u8>, Vec<u8>) {
+        (
+            model::fs::read_bounded(&self.gw_tls_dir.join("tls.crt"), 256 * 1024).unwrap(),
+            model::fs::read_bounded(&self.gw_tls_dir.join("tls.key"), 256 * 1024).unwrap(),
+        )
+    }
+
+    pub fn superuser_iam_token(&self, port: u16) -> String {
+        generate_rds_auth_token(
+            &format!("127.0.0.1:{port}"),
+            "us-east-1",
+            "postgres",
+            &self.pg_iam_ak,
+            &self.pg_iam_sk,
+            None,
+            now_secs(),
+            900,
+        )
     }
 
     pub fn authority(&self) -> Arc<Authority> {
@@ -510,35 +573,92 @@ impl PgTestClient<TcpStream> {
 }
 
 impl PgTestClient<tokio_rustls::client::TlsStream<TcpStream>> {
-    pub async fn connect_tls(
+    pub async fn connect_direct_tls(
         addr: SocketAddr,
         ca_pem: &[u8],
         user: &str,
         database: &str,
         password: Option<&str>,
     ) -> Result<Self, (String, String)> {
-        let mut tcp = TcpStream::connect(addr).await.unwrap();
-        // Send SSLRequest (len=8, code=80877103)
+        let tls = Self::ssl_upgrade(addr, ca_pem, None)
+            .await
+            .expect("direct TLS handshake");
+        let mut client = Self { stream: tls };
+        client.handshake(user, database, password, &[]).await?;
+        Ok(client)
+    }
+
+    pub async fn try_ssl_upgrade(
+        addr: SocketAddr,
+        ca_pem: &[u8],
+        client_auth: Option<(&[u8], &[u8])>,
+    ) -> std::io::Result<()> {
+        let mut tls = Self::ssl_upgrade(addr, ca_pem, client_auth).await?;
+        // Send a minimal startup frame and read to trigger TLS 1.3 post-handshake client-cert alerts.
+        let mut startup = BytesMut::new();
+        startup.put_i32(8);
+        startup.put_i32(196_608);
+        tls.write_all(&startup).await?;
+        tls.flush().await?;
+        let mut byte = [0u8; 1];
+        let n = tls.read(&mut byte).await?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "server closed TLS stream",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn ssl_upgrade(
+        addr: SocketAddr,
+        ca_pem: &[u8],
+        client_auth: Option<(&[u8], &[u8])>,
+    ) -> std::io::Result<tokio_rustls::client::TlsStream<TcpStream>> {
+        let mut tcp = TcpStream::connect(addr).await?;
         let mut req = BytesMut::with_capacity(8);
         req.put_i32(8);
         req.put_i32(80_877_103);
-        tcp.write_all(&req).await.unwrap();
+        tcp.write_all(&req).await?;
         let mut reply = [0u8; 1];
-        tcp.read_exact(&mut reply).await.unwrap();
+        tcp.read_exact(&mut reply).await?;
         assert_eq!(reply[0], b'S', "expected server to accept SSLRequest");
 
         let mut roots = RootCertStore::empty();
         for cert in CertificateDer::pem_slice_iter(ca_pem) {
             roots.add(cert.unwrap()).unwrap();
         }
-        let cfg = ClientConfig::builder_with_provider(pki::tls::ring_crypto_provider())
+        let builder = ClientConfig::builder_with_provider(pki::tls::ring_crypto_provider())
             .with_safe_default_protocol_versions()
             .unwrap()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+            .with_root_certificates(roots);
+        let cfg = match client_auth {
+            Some((cert_pem, key_pem)) => {
+                let client_certs = pki::tls::parse_cert_chain(cert_pem).unwrap();
+                let client_key = rustls::pki_types::PrivateKeyDer::from_pem_slice(key_pem).unwrap();
+                builder
+                    .with_client_auth_cert(client_certs, client_key)
+                    .unwrap()
+            }
+            None => builder.with_no_client_auth(),
+        };
         let connector = TlsConnector::from(Arc::new(cfg));
-        let tls = connector
+        connector
             .connect(ServerName::try_from("localhost").unwrap(), tcp)
+            .await
+    }
+
+    pub async fn connect_tls(
+        addr: SocketAddr,
+        ca_pem: &[u8],
+        client_cert_pem: &[u8],
+        client_key_pem: &[u8],
+        user: &str,
+        database: &str,
+        password: Option<&str>,
+    ) -> Result<Self, (String, String)> {
+        let tls = Self::ssl_upgrade(addr, ca_pem, Some((client_cert_pem, client_key_pem)))
             .await
             .unwrap();
         let mut client = Self { stream: tls };

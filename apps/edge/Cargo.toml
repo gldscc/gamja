@@ -30,6 +30,7 @@ rustls = { workspace = true, features = ["ring", "std", "tls12"] }
 serde = { workspace = true, features = ["derive"] }
 streaming = { path = "../../crates/streaming" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time", "io-util"] }
+tokio-rustls = { workspace = true, features = ["ring"] }
 toml = { workspace = true }
 
 [dev-dependencies]

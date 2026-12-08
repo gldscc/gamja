@@ -17,9 +17,10 @@ pub use preauth::{
     startup_param_entry_bytes, startup_param_map_bytes,
 };
 
-use crate::auth::RdsIamVerifier;
+use crate::{PgTlsMode, auth::RdsIamVerifier};
+use backend_buf::BackendBuf;
 use codec::{StartupPacket, read_startup_packet};
-use contracts::rdb::RdbPort;
+use contracts::rdb::{RdbError, RdbErrorCode, RdbPort};
 use model::Result;
 use preauth::run_before_deadline;
 use session::{PgConnContext, run_session};
@@ -44,6 +45,7 @@ pub struct PgWireServer {
     pub backend: Arc<dyn RdbPort>,
     pub iam_verifier: Arc<RdsIamVerifier>,
     pub cluster: String,
+    pub tls_mode: PgTlsMode,
     pub tls_acceptor: Option<TlsAcceptor>,
     pub limits: PgWireLimits,
     next_pid: AtomicI32,
@@ -54,6 +56,7 @@ impl PgWireServer {
         backend: Arc<dyn RdbPort>,
         iam_verifier: Arc<RdsIamVerifier>,
         cluster: impl Into<String>,
+        tls_mode: PgTlsMode,
         tls_acceptor: Option<TlsAcceptor>,
         limits: PgWireLimits,
     ) -> Arc<Self> {
@@ -61,10 +64,16 @@ impl PgWireServer {
             backend,
             iam_verifier,
             cluster: cluster.into(),
+            tls_mode,
             tls_acceptor,
             limits,
             next_pid: AtomicI32::new(1000),
         })
+    }
+
+    /// Returns `true` when the listener must reject plaintext startup and require TLS upgrade.
+    pub fn requires_tls(&self) -> bool {
+        matches!(self.tls_mode, PgTlsMode::EdgeMtls)
     }
 
     fn conn_context(&self, peer_ip: Option<IpAddr>, is_tls: bool) -> PgConnContext {
@@ -182,6 +191,13 @@ async fn handle_connection(mut stream: TcpStream, server: Arc<PgWireServer>) {
                 };
                 let ctx = server.conn_context(peer_ip, true);
                 run_session(tls_stream, ctx, params, lease, deadline).await;
+            } else if server.requires_tls() {
+                let _ = run_before_deadline(deadline, async {
+                    stream.write_all(b"N").await?;
+                    stream.flush().await
+                })
+                .await;
+                let _ = run_before_deadline(deadline, stream.shutdown()).await;
             } else {
                 let write_res = run_before_deadline(deadline, async {
                     stream.write_all(b"N").await?;
@@ -201,8 +217,23 @@ async fn handle_connection(mut stream: TcpStream, server: Arc<PgWireServer>) {
             }
         }
         StartupPacket::Startup { params, lease } => {
+            if server.requires_tls() {
+                drop(lease);
+                reject_plaintext_startup(&mut stream, deadline).await;
+                return;
+            }
             let ctx = server.conn_context(peer_ip, false);
             run_session(stream, ctx, params, lease, deadline).await;
         }
     }
+}
+
+async fn reject_plaintext_startup(stream: &mut TcpStream, deadline: Instant) {
+    let mut out = BackendBuf::new();
+    out.reset_for_fatal_error(&RdbError::new(
+        RdbErrorCode::InvalidAuthorization,
+        "TLS is required for PostgreSQL connections in edge_mtls mode",
+    ));
+    let _ = run_before_deadline(deadline, out.flush_to(stream)).await;
+    let _ = run_before_deadline(deadline, stream.shutdown()).await;
 }

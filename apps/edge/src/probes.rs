@@ -4,7 +4,7 @@
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode, header};
@@ -22,10 +22,13 @@ use tokio::task::JoinHandle;
 #[derive(Debug, Default)]
 pub struct EdgeMetrics {
     pub ready: AtomicBool,
+    pub pending_tcp_listeners: AtomicUsize,
     pub requests_total: AtomicU64,
     pub denied_total: AtomicU64,
     pub rate_limited_total: AtomicU64,
     pub upstream_errors_total: AtomicU64,
+    pub tcp_connections_total: AtomicU64,
+    pub tcp_rejected_total: AtomicU64,
     pub cert_generation: AtomicU64,
 }
 
@@ -33,10 +36,13 @@ impl EdgeMetrics {
     pub fn new(initial_ready: bool, cert_generation: u64) -> Arc<Self> {
         Arc::new(Self {
             ready: AtomicBool::new(initial_ready),
+            pending_tcp_listeners: AtomicUsize::new(0),
             requests_total: AtomicU64::new(0),
             denied_total: AtomicU64::new(0),
             rate_limited_total: AtomicU64::new(0),
             upstream_errors_total: AtomicU64::new(0),
+            tcp_connections_total: AtomicU64::new(0),
+            tcp_rejected_total: AtomicU64::new(0),
             cert_generation: AtomicU64::new(cert_generation),
         })
     }
@@ -45,8 +51,29 @@ impl EdgeMetrics {
         self.ready.store(ready, Ordering::Release);
     }
 
+    pub fn register_pending_listener(&self) {
+        self.pending_tcp_listeners.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn mark_pending_listener_ready(&self) {
+        let _ = self
+            .pending_tcp_listeners
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                Some(n.saturating_sub(1))
+            });
+    }
+
     pub fn is_ready(&self) -> bool {
         self.ready.load(Ordering::Acquire)
+            && self.pending_tcp_listeners.load(Ordering::Acquire) == 0
+    }
+
+    pub fn inc_tcp_connections(&self) {
+        self.tcp_connections_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_tcp_rejected(&self) {
+        self.tcp_rejected_total.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn inc_requests(&self) {
@@ -75,6 +102,8 @@ impl EdgeMetrics {
         let denied = self.denied_total.load(Ordering::Relaxed);
         let rl = self.rate_limited_total.load(Ordering::Relaxed);
         let errs = self.upstream_errors_total.load(Ordering::Relaxed);
+        let tcp_conns = self.tcp_connections_total.load(Ordering::Relaxed);
+        let tcp_rej = self.tcp_rejected_total.load(Ordering::Relaxed);
         let cert_gen = self.cert_generation.load(Ordering::Acquire);
         format!(
             "# HELP gamja_edge_ready Whether gamja-edge is ready to serve traffic.\n\
@@ -92,6 +121,12 @@ impl EdgeMetrics {
              # HELP gamja_edge_upstream_errors_total Upstream proxy connection or protocol errors.\n\
              # TYPE gamja_edge_upstream_errors_total counter\n\
              gamja_edge_upstream_errors_total {errs}\n\
+             # HELP gamja_edge_tcp_connections_total Total TCP front-door connections accepted.\n\
+             # TYPE gamja_edge_tcp_connections_total counter\n\
+             gamja_edge_tcp_connections_total {tcp_conns}\n\
+             # HELP gamja_edge_tcp_rejected_total Total TCP front-door connections rejected fail-closed.\n\
+             # TYPE gamja_edge_tcp_rejected_total counter\n\
+             gamja_edge_tcp_rejected_total {tcp_rej}\n\
              # HELP gamja_edge_upstream_cert_generation Active upstream mTLS certificate rotation generation.\n\
              # TYPE gamja_edge_upstream_cert_generation gauge\n\
              gamja_edge_upstream_cert_generation {cert_gen}\n"

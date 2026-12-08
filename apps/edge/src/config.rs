@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::router::{EdgeRole, RouterConfig, UpstreamService};
 use crate::security::RateLimitConfig;
+use crate::tcp_config::{FORBIDDEN_NFS_PORT, TcpFrontdoorConfig};
 
 pub const DEFAULT_EDGE_PORT: u16 = 8443;
 pub const DEFAULT_METRICS_PORT: u16 = 9090;
@@ -76,7 +77,7 @@ impl UpstreamTarget {
 
 /// All upstream service endpoints (zero NFS `:2049` field by construction).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct UpstreamEndpoints {
     pub admin_console: UpstreamTarget,
     pub user_console: UpstreamTarget,
@@ -275,7 +276,7 @@ impl RouteLimits {
 
 /// Complete `gamja-edge` configuration.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct EdgeConfig {
     pub role: EdgeRole,
     pub bind: SocketAddr,
@@ -299,6 +300,8 @@ pub struct EdgeConfig {
     pub drain_timeout_seconds: u64,
     /// Polling interval in milliseconds for reloading rotated upstream mTLS PEM files.
     pub upstream_cert_reload_ms: u64,
+    /// Multi-tenant TCP TLS front-door (`:5432` pgwire & `:6379` kvstore), strictly `--role data`.
+    pub tcp: TcpFrontdoorConfig,
 }
 
 impl Default for EdgeConfig {
@@ -332,6 +335,7 @@ impl EdgeConfig {
             limits: RouteLimits::default(),
             drain_timeout_seconds: 30,
             upstream_cert_reload_ms: DEFAULT_UPSTREAM_CERT_RELOAD_MS,
+            tcp: TcpFrontdoorConfig::default(),
         }
     }
 
@@ -459,10 +463,24 @@ impl EdgeConfig {
                 )
             })?;
         }
+        self.tcp.apply_env(&get)?;
         Ok(())
     }
 
     pub fn validate(&self) -> Result<()> {
+        if self.bind.port() == FORBIDDEN_NFS_PORT {
+            return Err(Error::InvalidArgument(
+                "bind port 2049 (NFS) is permanently forbidden on gamja-edge".into(),
+            ));
+        }
+        if self
+            .metrics_bind
+            .is_some_and(|m| m.port() == FORBIDDEN_NFS_PORT)
+        {
+            return Err(Error::InvalidArgument(
+                "metrics_bind port 2049 (NFS) is permanently forbidden on gamja-edge".into(),
+            ));
+        }
         check_distinct_port(self.bind, self.metrics_bind, "metrics_bind")?;
         if self.limits.max_h2_streams == 0 {
             return Err(Error::InvalidArgument(
@@ -506,7 +524,16 @@ impl EdgeConfig {
             ));
         }
         for (name, target) in self.upstreams.iter_configured() {
-            let (host, _port) = parse_host_port(&target.addr)?;
+            let (host, port) = parse_host_port(&target.addr)?;
+            if port == FORBIDDEN_NFS_PORT {
+                return Err(Error::InvalidArgument(
+                    format!(
+                        "upstream `{name}` targets forbidden NFS port 2049 (`{}`)",
+                        target.addr
+                    )
+                    .into(),
+                ));
+            }
             if self.upstream_tls && target.sni.trim().is_empty() {
                 return Err(Error::InvalidArgument(
                     format!("upstream `{name}` requires a non-empty SNI when upstream_tls=true")
@@ -538,13 +565,20 @@ impl EdgeConfig {
                 }
             }
         }
+        self.tcp.validate(
+            self.role,
+            self.bind,
+            self.metrics_bind,
+            &self.downstream_tls,
+            self.upstream_tls,
+        )?;
         Ok(())
     }
 
     /// Collect all configured DNS hostnames for downstream self-signed cert SANs.
     pub fn configured_dns_sans(&self) -> Vec<String> {
         let r = &self.router;
-        [
+        let mut sans: Vec<String> = [
             &r.admin_console_host,
             &r.kvstore_host,
             &r.console_host,
@@ -560,7 +594,9 @@ impl EdgeConfig {
         .into_iter()
         .flatten()
         .map(|h| crate::router::strip_host_port(h).to_string())
-        .collect()
+        .collect();
+        sans.extend(self.tcp.configured_sni_hosts());
+        sans
     }
 }
 
