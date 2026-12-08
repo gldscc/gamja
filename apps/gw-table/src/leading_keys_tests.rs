@@ -613,3 +613,224 @@ async fn query_numeric_cursor_canonical_equivalence_and_predicate_only_authz() {
         }
     }
 }
+
+#[test]
+fn query_alias_collision_routes_and_authorizes_same_partition_for_base_lsi_and_gsi() {
+    use crate::{
+        coordinator_2pc::TransactCoordinator,
+        mapper::dispatch_target,
+        test_support::{MapCluster, TestTablePort, split_dir, test_adm},
+    };
+    use contracts::table::{
+        CompactVectorsReq, CompactVectorsResp, KeyScalar, LocalSecondaryIndex, QueryReq, QueryResp,
+        VectorQueryReq, VectorQueryResp, VectorSearchPort,
+    };
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct RecordingQueryPort {
+        pid: PartitionId,
+        last_hit: Arc<AtomicU64>,
+    }
+
+    impl TestTablePort for RecordingQueryPort {
+        fn query(&self, _: &QueryReq) -> model::Result<QueryResp> {
+            self.last_hit.store(self.pid.0, Ordering::SeqCst);
+            Ok(QueryResp {
+                items: vec![],
+                last_evaluated_key: None,
+                scanned_count: 0,
+            })
+        }
+    }
+    crate::test_support::impl_table_port!(RecordingQueryPort);
+    impl VectorSearchPort for RecordingQueryPort {
+        fn vector_query(&self, _: &VectorQueryReq) -> model::Result<VectorQueryResp> {
+            unreachable!()
+        }
+        fn compact_vectors(&self, _: &CompactVectorsReq) -> model::Result<CompactVectorsResp> {
+            unreachable!()
+        }
+    }
+
+    let mut schema = typed_tenant_schema(AttributeType::String);
+    schema.lsis = vec![LocalSecondaryIndex {
+        name: "lsi_ts".into(),
+        sort_key: KeyAttribute {
+            name: "ts".into(),
+            kind: AttributeType::Number,
+        },
+        projection: Projection::All,
+    }];
+    let dir = split_dir(schema.id, 1, &["tenant-b", "tenant-m", "tenant-t"]);
+    let last_hit = Arc::new(AtomicU64::new(0));
+    let ports: BTreeMap<PartitionId, Arc<RecordingQueryPort>> = (1..=4)
+        .map(|id| {
+            let pid = PartitionId(id);
+            (
+                pid,
+                Arc::new(RecordingQueryPort {
+                    pid,
+                    last_hit: Arc::clone(&last_hit),
+                }),
+            )
+        })
+        .collect();
+    let cluster = MapCluster::with_ports(Some(schema), Some(dir.clone()), ports);
+    let coord = TransactCoordinator::new(cluster.clone());
+    let adm = test_adm();
+
+    let org_a_bytes = KeyScalar::String("org-a".into())
+        .encode_order_key()
+        .unwrap();
+    let expected_gsi_partition = dir.locate_gsi("by_org", &org_a_bytes).unwrap().id;
+    let distinct_org_sk = (0..64)
+        .map(|i| format!("org-other-{i}"))
+        .find(|cand| {
+            let bytes = KeyScalar::String(cand.clone()).encode_order_key().unwrap();
+            dir.locate_gsi("by_org", &bytes).unwrap().id != expected_gsi_partition
+        })
+        .expect("distinct GSI partition value");
+    // Sanity check that tenant-a and tenant-b land on distinct base shards (P1 vs P2).
+    assert_eq!(
+        dir.locate(
+            &KeyScalar::String("tenant-a".into())
+                .encode_order_key()
+                .unwrap()
+        )
+        .unwrap()
+        .id,
+        PartitionId(1)
+    );
+    assert_eq!(
+        dir.locate(
+            &KeyScalar::String("tenant-b".into())
+                .encode_order_key()
+                .unwrap()
+        )
+        .unwrap()
+        .id,
+        PartitionId(2)
+    );
+
+    // 1. Base-table query: #pk -> tenant ("tenant-a" -> P1), #tenant -> id ("tenant-b" -> P2).
+    let base_body = json!({
+        "TableName": "tenants",
+        "KeyConditionExpression": "#pk = :blocked AND #tenant = :allowed",
+        "ExpressionAttributeNames": { "#pk": "tenant", "#tenant": "id" },
+        "ExpressionAttributeValues": {
+            ":blocked": { "S": "tenant-a" },
+            ":allowed": { "S": "tenant-b" }
+        }
+    });
+    assert_eq!(
+        extract_for_table(TargetOp::Query, "tenants", &base_body, cluster.as_ref()).unwrap(),
+        vec!["tenant-a"]
+    );
+    dispatch_target(
+        "DynamoDB_20120810.Query",
+        &base_body,
+        cluster.as_ref(),
+        cluster.as_ref(),
+        cluster.as_ref(),
+        &coord,
+        &adm,
+    )
+    .unwrap();
+    assert_eq!(last_hit.swap(0, Ordering::SeqCst), 1);
+
+    // 2. LSI query: #pk -> tenant ("tenant-a" -> P1), #tenant -> ts.
+    let lsi_body = json!({
+        "TableName": "tenants",
+        "IndexName": "lsi_ts",
+        "KeyConditionExpression": "#tenant > :min_ts AND #pk = :blocked",
+        "ExpressionAttributeNames": { "#pk": "tenant", "#tenant": "ts" },
+        "ExpressionAttributeValues": {
+            ":blocked": { "S": "tenant-a" },
+            ":min_ts": { "N": "42" }
+        }
+    });
+    assert_eq!(
+        extract_for_table(TargetOp::Query, "tenants", &lsi_body, cluster.as_ref()).unwrap(),
+        vec!["tenant-a"]
+    );
+    dispatch_target(
+        "DynamoDB_20120810.Query",
+        &lsi_body,
+        cluster.as_ref(),
+        cluster.as_ref(),
+        cluster.as_ref(),
+        &coord,
+        &adm,
+    )
+    .unwrap();
+    assert_eq!(last_hit.swap(0, Ordering::SeqCst), 1);
+
+    // 3. GSI query: #gpk -> org ("org-a"), #org -> created_at (distinct_org_sk on another shard).
+    let gsi_body = json!({
+        "TableName": "tenants",
+        "IndexName": "by_org",
+        "KeyConditionExpression": "#org = :allowed AND #gpk = :blocked",
+        "ExpressionAttributeNames": { "#gpk": "org", "#org": "created_at" },
+        "ExpressionAttributeValues": {
+            ":blocked": { "S": "org-a" },
+            ":allowed": { "S": distinct_org_sk }
+        }
+    });
+    assert_eq!(
+        extract_for_table(TargetOp::Query, "tenants", &gsi_body, cluster.as_ref()).unwrap(),
+        vec!["org-a"]
+    );
+    dispatch_target(
+        "DynamoDB_20120810.Query",
+        &gsi_body,
+        cluster.as_ref(),
+        cluster.as_ref(),
+        cluster.as_ref(),
+        &coord,
+        &adm,
+    )
+    .unwrap();
+    assert_eq!(last_hit.swap(0, Ordering::SeqCst), expected_gsi_partition.0);
+
+    // 4. Parenthesized nesting at 16, 17, and MAX_EXPR_DEPTH - 1 (63) routes a later-shard key
+    //    ("tenant-z" -> P4) to the exact same shard and authorizes the same leading key.
+    assert_eq!(
+        dir.locate(
+            &KeyScalar::String("tenant-z".into())
+                .encode_order_key()
+                .unwrap()
+        )
+        .unwrap()
+        .id,
+        PartitionId(4)
+    );
+    for parens in [16, 17, contracts::table::MAX_EXPR_DEPTH - 1] {
+        let nested_expr = format!("{}#pk = :pk{}", "(".repeat(parens), ")".repeat(parens));
+        let nested_body = json!({
+            "TableName": "tenants",
+            "KeyConditionExpression": nested_expr,
+            "ExpressionAttributeNames": { "#pk": "tenant" },
+            "ExpressionAttributeValues": { ":pk": { "S": "tenant-z" } }
+        });
+        assert_eq!(
+            extract_for_table(TargetOp::Query, "tenants", &nested_body, cluster.as_ref()).unwrap(),
+            vec!["tenant-z"],
+            "leading_keys extraction failed at paren depth {parens}"
+        );
+        dispatch_target(
+            "DynamoDB_20120810.Query",
+            &nested_body,
+            cluster.as_ref(),
+            cluster.as_ref(),
+            cluster.as_ref(),
+            &coord,
+            &adm,
+        )
+        .unwrap();
+        assert_eq!(
+            last_hit.swap(0, Ordering::SeqCst),
+            4,
+            "query routing missed later shard P4 at paren depth {parens}"
+        );
+    }
+}

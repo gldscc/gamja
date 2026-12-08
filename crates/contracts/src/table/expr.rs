@@ -12,6 +12,12 @@ use std::collections::BTreeMap;
 /// Maximum byte length of a DynamoDB-style expression string (`4 KiB`).
 pub const MAX_EXPR_BYTES: usize = 4096;
 
+/// Maximum recursive nesting depth for condition, filter, and key-condition expressions.
+///
+/// Top-level expression evaluation counts as depth `1`, so at most `MAX_EXPR_DEPTH - 1`
+/// nested parenthesized layers are accepted by both the routing extractor and the engine parser.
+pub const MAX_EXPR_DEPTH: usize = 64;
+
 /// Maximum `#name` placeholder entries in a single expression attribute-name map.
 pub const MAX_EXPR_ATTR_NAMES: usize = 256;
 
@@ -333,52 +339,20 @@ impl QueryReq {
         pk_name: &str,
         expected_kind: super::schema::AttributeType,
     ) -> Option<Vec<u8>> {
-        let mut candidates = vec![pk_name];
-        for (alias, target) in self
-            .key_condition
-            .expr_attr_names
-            .iter()
-            .chain(self.expr_attr_names.iter())
-        {
-            if target == pk_name {
-                candidates.push(alias.as_str());
-            }
-        }
-        let expr = &self.key_condition.expression;
-        let bytes = expr.as_bytes();
-        for ident in candidates {
-            let mut search_from = 0;
-            while let Some(rel) = expr[search_from..].find(ident) {
-                let start = search_from + rel;
-                let end = start + ident.len();
-                let before_ok = start == 0
-                    || (!bytes[start - 1].is_ascii_alphanumeric() && bytes[start - 1] != b'_');
-                let after_ok = end == bytes.len()
-                    || (!bytes[end].is_ascii_alphanumeric() && bytes[end] != b'_');
-                let after = expr[end..].trim_start();
-                if before_ok
-                    && after_ok
-                    && let Some(rhs_raw) = after.strip_prefix('=')
-                    && !rhs_raw.starts_with('=')
-                {
-                    let rhs = rhs_raw.trim_start();
-                    if rhs.starts_with(':') {
-                        let token_len = rhs
-                            .bytes()
-                            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b':')
-                            .count();
-                        if let Some(attr) =
-                            self.key_condition.expr_attr_values.get(&rhs[..token_len])
-                            && let Ok(scalar) = attr.as_key_scalar(expected_kind)
-                        {
-                            return scalar.encode_order_key().ok();
-                        }
-                    }
-                }
-                search_from = end;
-            }
-        }
-        None
+        let val_token = super::key_cond::extract_key_condition_pk_value_token(
+            &self.key_condition.expression,
+            pk_name,
+            |alias| {
+                self.key_condition
+                    .expr_attr_names
+                    .get(alias)
+                    .or_else(|| self.expr_attr_names.get(alias))
+                    .map(String::as_str)
+            },
+        )?;
+        let attr = self.key_condition.expr_attr_values.get(val_token)?;
+        let scalar = attr.as_key_scalar(expected_kind).ok()?;
+        scalar.encode_order_key().ok()
     }
 }
 
