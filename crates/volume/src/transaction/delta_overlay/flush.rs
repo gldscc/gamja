@@ -4,7 +4,8 @@ use std::{
 };
 
 use super::{
-    DEFAULT_FLUSH_WAIT, DeltaOverlayState, OverlayFlushStats, OverlayMap, snapshot::OverlayRawIter,
+    DEFAULT_FLUSH_WAIT, DeltaOverlayState, OverlayFlushStats, snapshot::OverlayRawIter,
+    state::OverlayRun,
 };
 use crate::{
     Error, Limits, Result,
@@ -95,7 +96,7 @@ fn flush_overlay_into_group(
         group,
         limits,
         state.pending_ops(),
-        OverlayRawIter::from_state(&state.runs, &state.hot, state.flushing.as_deref()),
+        OverlayRawIter::from_state(&state.runs, state.hot.as_deref(), state.flushing.as_deref()),
     )
 }
 
@@ -196,16 +197,20 @@ impl Store {
             ));
         }
         let generation = match self.commit_overlay_iter(
-            OverlayRawIter::from_state(&state.runs, &state.hot, state.flushing.as_deref()),
+            OverlayRawIter::from_state(
+                &state.runs,
+                state.hot.as_deref(),
+                state.flushing.as_deref(),
+            ),
             flushed_ops,
             acquire_flush_permit,
         ) {
             Ok(gen_num) => gen_num,
-            Err(err) => {
-                if err.is_reserve_exhausted() {
+            Err(commit_err) => {
+                if commit_err.error.is_reserve_exhausted() {
                     self.inner.reserve_exhausted.store(true, Ordering::Release);
                 }
-                return Err(err);
+                return Err(commit_err.error);
             }
         };
         self.settle_cleared_overlay(state)?;
@@ -229,9 +234,9 @@ impl Store {
 
     pub(super) fn commit_overlay_runs(
         &self,
-        runs: &[Arc<OverlayMap>],
+        runs: &[Arc<OverlayRun>],
         unique_entries: usize,
-    ) -> Result<u64> {
+    ) -> std::result::Result<u64, OverlayCommitError> {
         self.commit_overlay_iter(OverlayRawIter::from_runs(runs), unique_entries, true)
     }
 
@@ -269,25 +274,36 @@ impl Store {
         entries: impl Iterator<Item = (&'a [u8], Option<&'a [u8]>)>,
         unique_entries: usize,
         acquire_flush_permit: bool,
-    ) -> Result<u64> {
+    ) -> std::result::Result<u64, OverlayCommitError> {
         let limits = self.limits();
         let max_chunk_bytes =
             (limits.max_write_bytes / 2).max(tree::MAX_VALUE_BYTES + tree::MAX_KEY_BYTES);
         let max_chunk_ops =
             ((limits.memory_bytes / 4).saturating_sub(tree::WORKING_BYTES) / 1024).max(1);
 
-        let mut last_generation = self.generation()?;
+        let mut committed_any = false;
+        let mut last_generation = self.generation().map_err(|error| OverlayCommitError {
+            error,
+            committed_any,
+        })?;
         for_each_mutation_chunk(
             entries,
             unique_entries,
             max_chunk_ops,
             max_chunk_bytes,
             |chunk| {
-                last_generation =
-                    self.commit_overlay_chunk_adaptive(chunk, acquire_flush_permit)?;
+                last_generation = self.commit_overlay_chunk_adaptive(
+                    chunk,
+                    acquire_flush_permit,
+                    &mut committed_any,
+                )?;
                 Ok(())
             },
-        )?;
+        )
+        .map_err(|error| OverlayCommitError {
+            error,
+            committed_any,
+        })?;
         Ok(last_generation)
     }
 
@@ -295,6 +311,7 @@ impl Store {
         &self,
         chunk: &[Mutation<'_>],
         acquire_flush_permit: bool,
+        committed_any: &mut bool,
     ) -> Result<u64> {
         let tx = if acquire_flush_permit {
             self.begin_write_for_overlay_flush(DEFAULT_FLUSH_WAIT)?
@@ -302,15 +319,31 @@ impl Store {
             self.open_transaction_under_writer()?
         };
         match tx.commit_overlay_batch(chunk) {
-            Ok(gen_num) => Ok(gen_num),
+            Ok(gen_num) => {
+                *committed_any = true;
+                Ok(gen_num)
+            }
             Err(crate::Error::ResourceExhausted(_)) if chunk.len() > 1 => {
                 let mid = chunk.len() / 2;
-                self.commit_overlay_chunk_adaptive(&chunk[..mid], acquire_flush_permit)?;
-                self.commit_overlay_chunk_adaptive(&chunk[mid..], acquire_flush_permit)
+                self.commit_overlay_chunk_adaptive(
+                    &chunk[..mid],
+                    acquire_flush_permit,
+                    committed_any,
+                )?;
+                self.commit_overlay_chunk_adaptive(
+                    &chunk[mid..],
+                    acquire_flush_permit,
+                    committed_any,
+                )
             }
             Err(err) => Err(err),
         }
     }
+}
+
+pub(super) struct OverlayCommitError {
+    pub(super) error: Error,
+    pub(super) committed_any: bool,
 }
 
 /// Deterministic fault injection for the overlay flush decisions.

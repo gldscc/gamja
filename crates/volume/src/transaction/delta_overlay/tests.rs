@@ -40,10 +40,10 @@ fn bounded_multi_tier_compaction_arc_sharing_and_exact_charge() -> Result<()> {
         assert_eq!(
             (
                 s.runs.len(),
-                s.hot.len(),
+                s.hot_len(),
                 s.active_unique_entries,
                 s.charged(),
-                s.lease.bytes()
+                s.leased_bytes()
             ),
             (0, 63, 63, expected_charge(&model), expected_charge(&model))
         );
@@ -53,26 +53,26 @@ fn bounded_multi_tier_compaction_arc_sharing_and_exact_charge() -> Result<()> {
     let (k0_ptr, v0_ptr) = {
         let s = store.inner.delta_overlay.lock_state(&store.inner)?;
         assert_eq!(
-            (s.runs.len(), s.runs[0].len(), s.hot.len(), s.pending_ops()),
+            (s.runs.len(), s.runs[0].len(), s.hot_len(), s.pending_ops()),
             (1, 64, 0, 64)
         );
-        let (k0, v0) = s.runs[0].get_key_value(b"k/0000".as_slice()).unwrap();
+        let (k0, v0) = s.runs[0].map().get_key_value(b"k/0000".as_slice()).unwrap();
         (Arc::as_ptr(k0), ptr_of(v0)?)
     };
 
     insert_range(&mut model, 64..127)?;
     {
         let s = store.inner.delta_overlay.lock_state(&store.inner)?;
-        assert_eq!((s.runs.len(), s.hot.len(), s.pending_ops()), (1, 63, 127));
+        assert_eq!((s.runs.len(), s.hot_len(), s.pending_ops()), (1, 63, 127));
     }
     insert_range(&mut model, 127..128)?;
     {
         let s = store.inner.delta_overlay.lock_state(&store.inner)?;
         assert_eq!(
-            (s.runs.len(), s.runs[0].len(), s.hot.len(), s.pending_ops()),
+            (s.runs.len(), s.runs[0].len(), s.hot_len(), s.pending_ops()),
             (1, 128, 0, 128)
         );
-        let (k0, v0) = s.runs[0].get_key_value(b"k/0000".as_slice()).unwrap();
+        let (k0, v0) = s.runs[0].map().get_key_value(b"k/0000".as_slice()).unwrap();
         assert!(std::ptr::eq(Arc::as_ptr(k0), k0_ptr) && std::ptr::eq(ptr_of(v0)?, v0_ptr));
     }
     assert!(
@@ -83,9 +83,9 @@ fn bounded_multi_tier_compaction_arc_sharing_and_exact_charge() -> Result<()> {
     insert_range(&mut model, 128..320)?;
     {
         let s = store.inner.delta_overlay.lock_state(&store.inner)?;
-        assert!(s.runs.len() <= MAX_RUNS && s.hot.len() < HOT_CLONE_CAP);
+        assert!(s.runs.len() <= MAX_RUNS && s.hot_len() < HOT_CLONE_CAP);
         assert_eq!(
-            (s.pending_ops(), s.charged(), s.lease.bytes()),
+            (s.pending_ops(), s.charged(), s.leased_bytes()),
             (320, expected_charge(&model), expected_charge(&model))
         );
     }
@@ -104,35 +104,31 @@ fn bounded_multi_tier_compaction_arc_sharing_and_exact_charge() -> Result<()> {
     model.insert(b"k/0002".to_vec(), None);
     model.insert(b"k/0319".to_vec(), Some(b"hot-overwrite".to_vec()));
     model.insert(b"k/0318".to_vec(), None);
-    {
+    let expected_charged = {
         let s = store.inner.delta_overlay.lock_state(&store.inner)?;
-        assert!(s.hot.len() < HOT_CLONE_CAP && s.runs.len() <= MAX_RUNS);
+        assert!(s.hot_len() < HOT_CLONE_CAP && s.runs.len() <= MAX_RUNS);
+        // Physical run+hot charge accounts for shadowed entries still resident in immutable runs.
+        assert!(s.charged() >= expected_charge(&model));
         assert_eq!(
             (
                 s.pending_ops(),
-                s.charged(),
-                s.lease.bytes(),
+                s.leased_bytes(),
                 store.overlay_pending_ops(),
                 store.overlay_pending_bytes()
             ),
-            (
-                model.len(),
-                expected_charge(&model),
-                expected_charge(&model),
-                model.len(),
-                expected_charge(&model)
-            )
+            (model.len(), s.charged(), model.len(), s.charged())
         );
-    }
+        s.charged()
+    };
 
     let stats = store.flush_delta_overlay()?;
     assert_eq!(
         (stats.flushed_ops, stats.flushed_bytes),
-        (320, expected_charge(&model))
+        (320, expected_charged)
     );
     {
         let s = store.inner.delta_overlay.lock_state(&store.inner)?;
-        assert!(s.is_empty() && s.pending_ops() == 0 && s.charged() == 0 && s.lease.bytes() == 0);
+        assert!(s.is_empty() && s.pending_ops() == 0 && s.charged() == 0 && s.leased_bytes() == 0);
     }
     assert!(store.get(b"k/0002")?.is_none() && store.get(b"k/0318")?.is_none());
     assert_eq!(
@@ -189,7 +185,7 @@ fn apply_arena_batch_packs_contiguous_ops_and_preserves_exact_charge() -> Result
     {
         let s = store.inner.delta_overlay.lock_state(&store.inner)?;
         assert_eq!(
-            (s.charged(), s.lease.bytes(), store.overlay_pending_bytes()),
+            (s.charged(), s.leased_bytes(), store.overlay_pending_bytes()),
             (
                 expected_charge(&model),
                 expected_charge(&model),
@@ -218,7 +214,7 @@ fn apply_arena_batch_packs_contiguous_ops_and_preserves_exact_charge() -> Result
     {
         let s = store.inner.delta_overlay.lock_state(&store.inner)?;
         assert_eq!(
-            (s.pending_ops(), s.charged(), s.lease.bytes()),
+            (s.pending_ops(), s.charged(), s.leased_bytes()),
             (2, expected_charge(&model), expected_charge(&model))
         );
     }
@@ -238,42 +234,38 @@ fn apply_arena_batch_packs_contiguous_ops_and_preserves_exact_charge() -> Result
 
 #[test]
 fn overlay_range_iter_double_ended_and_tombstone_shadowing_across_tiers() -> Result<()> {
-    let make_map = |items: &[(&[u8], Option<&[u8]>)]| -> Arc<OverlayMap> {
-        Arc::new(
-            items
-                .iter()
-                .map(|(k, v)| (Arc::from(*k), v.map(Arc::from)))
-                .collect(),
-        )
+    let budget = Budget::new(Limits::for_memory_budget(Limits::min_memory_bytes())?)?;
+    let make_run = |items: &[(&[u8], Option<&[u8]>)]| -> Result<Arc<state::OverlayRun>> {
+        let map: OverlayMap = items
+            .iter()
+            .map(|(k, v)| (Arc::from(*k), v.map(Arc::from)))
+            .collect();
+        let charged: usize = map
+            .iter()
+            .map(|(k, v)| entry_charge(k.len(), v.as_deref()))
+            .sum();
+        let lease = state::OverlayLease::from_leases(
+            budget.reserve(charged, Class::General)?,
+            budget.reserve(0, Class::Control)?,
+        );
+        Ok(Arc::new(state::OverlayRun::new(map, charged, lease)))
     };
-    let run0 = make_map(&[
+    let run0 = make_run(&[
         (b"a", Some(b"a0")),
         (b"b", Some(b"b0")),
         (b"c", Some(b"c0")),
         (b"d", Some(b"d0")),
         (b"p/1", Some(b"p1-old")),
-    ]);
-    let run1 = make_map(&[
+    ])?;
+    let run1 = make_run(&[
         (b"b", None),
         (b"c", Some(b"c1")),
         (b"e", Some(b"e1")),
         (b"p/1", None),
-    ]);
-    let hot: OverlayMap = [
-        (
-            Arc::from(b"b".as_slice()),
-            Some(Arc::from(b"b2".as_slice())),
-        ),
-        (Arc::from(b"d".as_slice()), None),
-        (
-            Arc::from(b"f".as_slice()),
-            Some(Arc::from(b"f2".as_slice())),
-        ),
-    ]
-    .into_iter()
-    .collect();
+    ])?;
+    let hot = make_run(&[(b"b", Some(b"b2")), (b"d", None), (b"f", Some(b"f2"))])?;
 
-    let snap = OverlaySnapshot::from_parts(vec![run0, run1], hot);
+    let snap = OverlaySnapshot::from_runs(vec![run0, run1, hot]);
     assert_eq!(snap.get(b"a"), Some(Some(b"a0".as_slice())));
     assert_eq!(snap.get(b"b"), Some(Some(b"b2".as_slice())));
     assert_eq!(snap.get(b"c"), Some(Some(b"c1".as_slice())));
@@ -361,7 +353,7 @@ fn soft_watermark_triggers_nonblocking_bg_flush_and_clean_shutdown() -> Result<(
     assert_eq!(store.overlay_pending_bytes(), 0);
     {
         let s = store.inner.delta_overlay.lock_state(&store.inner)?;
-        assert!(s.is_empty() && s.lease.bytes() == 0);
+        assert!(s.is_empty() && s.leased_bytes() == 0);
     }
     for (k, v) in &expected {
         assert_eq!(store.get(k)?.unwrap().as_slice(), v.as_slice());
@@ -1079,5 +1071,449 @@ fn commit_kv_ops_checked_is_atomic_under_concurrent_writers() -> Result<()> {
         store.get(b"guard/key")?.as_deref(),
         Some(b"replaced".as_slice())
     );
+    Ok(())
+}
+
+fn general_used_bytes(store: &crate::Store) -> usize {
+    let stats = store.budget_stats();
+    stats.used_bytes - stats.cache_bytes
+}
+
+#[test]
+fn retained_overlay_snapshots_stay_charged_across_flushes_and_release_on_drop() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let limits = Limits::for_memory_budget(32 << 20)?;
+    let store = create_store(dir.path(), "retained-snaps.img", 32 << 20, limits);
+    store.set_overlay_flush_threshold_bytes(4 << 20)?;
+
+    let baseline = general_used_bytes(&store);
+    let view_bytes = {
+        let probe = store.snapshot()?;
+        let delta = general_used_bytes(&store) - baseline;
+        drop(probe);
+        delta
+    };
+    assert_eq!(general_used_bytes(&store), baseline);
+
+    // Epoch 1: small key count (< HOT_CLONE_CAP) with larger values so data resides only in `hot`.
+    let e1_val = vec![0x11u8; 4096];
+    for i in 0..10usize {
+        store.put_kv(format!("e1/{i:02}").as_bytes(), &e1_val)?;
+    }
+    let epoch1_bytes = store.overlay_pending_bytes();
+    assert!(epoch1_bytes >= 10 * (ENTRY_OVERHEAD_BYTES + 5 + 4096));
+    let snap1 = store.snapshot()?;
+    let snap1_clone = snap1.try_clone()?;
+    // Cloning a snapshot shares the same Arc<OverlaySnapshot> without double-charging overlay bytes.
+    assert_eq!(
+        general_used_bytes(&store) - baseline,
+        epoch1_bytes + 2 * view_bytes
+    );
+
+    store.flush_delta_overlay()?;
+    assert_eq!(store.overlay_pending_bytes(), 0);
+    assert_eq!(
+        general_used_bytes(&store) - baseline,
+        epoch1_bytes + 2 * view_bytes
+    );
+
+    // Epoch 2: > HOT_CLONE_CAP entries to exercise immutable run freezing + overwrite & delete of Epoch 1.
+    let e2_val = vec![0x22u8; 2048];
+    let e1_overwritten = vec![0x33u8; 3072];
+    for i in 0..80usize {
+        store.put_kv(format!("e2/{i:03}").as_bytes(), &e2_val)?;
+    }
+    store.commit_kv_ops(
+        &[KvOp::Put(b"e1/00", &e1_overwritten), KvOp::Delete(b"e1/01")],
+        DEFAULT_KV_COMMIT_TIMEOUT,
+    )?;
+    let epoch2_bytes = store.overlay_pending_bytes();
+    assert!(epoch2_bytes > 0);
+    let snap2 = store.snapshot()?;
+    assert_eq!(
+        general_used_bytes(&store) - baseline,
+        epoch1_bytes + epoch2_bytes + 3 * view_bytes
+    );
+
+    store.flush_delta_overlay()?;
+    assert_eq!(store.overlay_pending_bytes(), 0);
+    assert_eq!(
+        general_used_bytes(&store) - baseline,
+        epoch1_bytes + epoch2_bytes + 3 * view_bytes
+    );
+
+    // Epoch 3: overwrite Epoch 2 key + insert new keys.
+    let e3_val = vec![0x44u8; 4096];
+    store.commit_kv_ops(
+        &[
+            KvOp::Put(b"e2/000", &e3_val),
+            KvOp::Put(b"e3/000", &e3_val),
+            KvOp::Put(b"e3/001", &e3_val),
+        ],
+        DEFAULT_KV_COMMIT_TIMEOUT,
+    )?;
+    let epoch3_bytes = store.overlay_pending_bytes();
+    assert!(epoch3_bytes > 0);
+    let snap3 = store.snapshot()?;
+    store.flush_delta_overlay()?;
+    assert_eq!(store.overlay_pending_bytes(), 0);
+    assert_eq!(
+        general_used_bytes(&store) - baseline,
+        epoch1_bytes + epoch2_bytes + epoch3_bytes + 4 * view_bytes
+    );
+
+    // Verify exact point-in-time isolation across all snapshots after repeated flushes.
+    for s in [&snap1, &snap1_clone] {
+        assert_eq!(s.get(b"e1/00")?.as_deref(), Some(e1_val.as_slice()));
+        assert_eq!(s.get(b"e1/01")?.as_deref(), Some(e1_val.as_slice()));
+        assert!(s.get(b"e2/000")?.is_none());
+        assert!(s.get(b"e3/000")?.is_none());
+    }
+    assert_eq!(
+        snap2.get(b"e1/00")?.as_deref(),
+        Some(e1_overwritten.as_slice())
+    );
+    assert!(snap2.get(b"e1/01")?.is_none());
+    assert_eq!(snap2.get(b"e2/000")?.as_deref(), Some(e2_val.as_slice()));
+    assert!(snap2.get(b"e3/000")?.is_none());
+
+    assert_eq!(snap3.get(b"e2/000")?.as_deref(), Some(e3_val.as_slice()));
+    assert_eq!(snap3.get(b"e3/000")?.as_deref(), Some(e3_val.as_slice()));
+    assert_eq!(store.get(b"e3/001")?.as_deref(), Some(e3_val.as_slice()));
+
+    // Dropping snap1 while snap1_clone still lives releases only VIEW_BYTES, not epoch1_bytes.
+    drop(snap1);
+    assert_eq!(
+        general_used_bytes(&store) - baseline,
+        epoch1_bytes + epoch2_bytes + epoch3_bytes + 3 * view_bytes
+    );
+
+    // Dropping the final reference to Epoch 1 releases epoch1_bytes promptly.
+    drop(snap1_clone);
+    assert_eq!(
+        general_used_bytes(&store) - baseline,
+        epoch2_bytes + epoch3_bytes + 2 * view_bytes
+    );
+
+    // Dropping Epoch 2 and Epoch 3 progressively releases all retained overlay bytes back to 0.
+    drop(snap2);
+    assert_eq!(
+        general_used_bytes(&store) - baseline,
+        epoch3_bytes + view_bytes
+    );
+    drop(snap3);
+    assert_eq!(general_used_bytes(&store), baseline);
+    Ok(())
+}
+
+#[test]
+fn retained_overlay_snapshots_enforce_store_memory_budget_ceiling() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut limits = Limits::for_memory_budget(8 << 20)?;
+    // Keep read-view slots strictly above the number of retained epochs needed to
+    // exhaust the 8 MiB byte budget so rejection proves byte-budget enforcement.
+    limits.max_read_views = 128;
+    limits.validate()?;
+    let store = create_store(
+        dir.path(),
+        "retained-budget-cap.img",
+        32 << 20,
+        limits.clone(),
+    );
+    store.set_overlay_flush_threshold_bytes(1 << 20)?;
+
+    let baseline = general_used_bytes(&store);
+    let payload = vec![0x5Au8; 16 * 1024];
+    const KEYS_PER_EPOCH: usize = 16;
+    let mut retained = Vec::new();
+    let mut exhaustion_msg: Option<String> = None;
+
+    for epoch in 0..256usize {
+        let keys: Vec<String> = (0..KEYS_PER_EPOCH)
+            .map(|j| format!("cap/{epoch:03}/{j:02}"))
+            .collect();
+        let ops: Vec<KvOp<'_>> = keys
+            .iter()
+            .map(|key| KvOp::Put(key.as_bytes(), &payload))
+            .collect();
+        match store.commit_kv_ops(&ops, DEFAULT_KV_COMMIT_TIMEOUT) {
+            Ok(()) => {}
+            Err(Error::ResourceExhausted(msg)) => {
+                exhaustion_msg = Some(msg.to_string());
+                break;
+            }
+            Err(other) => return Err(other),
+        }
+        match store.snapshot() {
+            Ok(snap) => retained.push(snap),
+            Err(Error::ResourceExhausted(msg)) => {
+                exhaustion_msg = Some(msg.to_string());
+                break;
+            }
+            Err(other) => return Err(other),
+        }
+        if let Err(err) = store.flush_delta_overlay() {
+            if let Error::ResourceExhausted(msg) = err {
+                exhaustion_msg = Some(msg.to_string());
+                break;
+            }
+            return Err(err);
+        }
+    }
+
+    let exhaustion_msg = exhaustion_msg.expect(
+        "repeated write -> snapshot -> flush cycles must hit Store byte-budget limit instead of growing unboundedly",
+    );
+    assert!(
+        exhaustion_msg.contains("memory budget exhausted"),
+        "expected byte-budget exhaustion, got: {exhaustion_msg}"
+    );
+    assert!(
+        !retained.is_empty(),
+        "at least one retained snapshot should fit before hitting budget"
+    );
+    assert!(
+        retained.len() < limits.max_read_views,
+        "must hit byte budget while read-view slots remain available ({} < {})",
+        retained.len(),
+        limits.max_read_views
+    );
+    let retained_used = general_used_bytes(&store) - baseline;
+    let view_only_bytes = retained.len() * crate::budget::VIEW_BYTES;
+    let min_expected_overlay_bytes = retained.len() * KEYS_PER_EPOCH * payload.len();
+    assert!(
+        retained_used >= view_only_bytes + min_expected_overlay_bytes,
+        "retained general budget ({retained_used}) must include charged overlay epoch bytes (>= {}) beyond view-only bytes ({view_only_bytes})",
+        view_only_bytes + min_expected_overlay_bytes
+    );
+    assert!(store.budget_stats().peak_bytes <= limits.memory_bytes);
+
+    // Dropping retained snapshots frees their overlay leases so subsequent writes succeed again.
+    let keep = retained.len().min(2);
+    retained.truncate(keep);
+    store.flush_delta_overlay()?;
+    store.put_kv(b"cap/after-release", &payload)?;
+    assert_eq!(
+        store.get(b"cap/after-release")?.as_deref(),
+        Some(payload.as_slice())
+    );
+    assert_eq!(
+        retained[0].get(b"cap/000/00")?.as_deref(),
+        Some(payload.as_slice())
+    );
+
+    retained.clear();
+    store.flush_delta_overlay()?;
+    assert_eq!(store.overlay_pending_bytes(), 0);
+    assert_eq!(general_used_bytes(&store), baseline);
+    Ok(())
+}
+
+#[test]
+fn empty_overlay_snapshot_and_flush_failure_retry_preserve_exact_budget() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let limits = Limits::for_memory_budget(16 << 20)?;
+    let store = create_store(dir.path(), "retained-edge-cases.img", 32 << 20, limits);
+    store.set_overlay_flush_threshold_bytes(2 << 20)?;
+
+    let baseline = general_used_bytes(&store);
+    let empty1 = store.snapshot()?;
+    let view_bytes = general_used_bytes(&store) - baseline;
+    let empty2 = empty1.try_clone()?;
+    assert_eq!(general_used_bytes(&store) - baseline, 2 * view_bytes);
+    drop(empty1);
+    drop(empty2);
+    assert_eq!(general_used_bytes(&store), baseline);
+
+    // Write an epoch, take a snapshot, fail the first flush, then retry cleanly.
+    let val = vec![0x77u8; 8192];
+    for i in 0..8usize {
+        store.put_kv(format!("retry/{i:02}").as_bytes(), &val)?;
+    }
+    let epoch_bytes = store.overlay_pending_bytes();
+    assert!(epoch_bytes > 0);
+    let snap = store.snapshot()?;
+    assert_eq!(
+        general_used_bytes(&store) - baseline,
+        epoch_bytes + view_bytes
+    );
+
+    flush::inject::REFUSE_NEXT_FLUSH.set(true);
+    let flush_err = store.flush_delta_overlay().unwrap_err();
+    assert_eq!(flush_err.kind(), model::ErrorKind::ResourceExhausted);
+    // Failed flush must neither leak/double-charge nor prematurely release overlay bytes.
+    assert_eq!(store.overlay_pending_bytes(), epoch_bytes);
+    assert_eq!(
+        general_used_bytes(&store) - baseline,
+        epoch_bytes + view_bytes
+    );
+
+    // Retry flush succeeds; overlay pending drops to 0 while `snap` keeps its epoch leased.
+    store.flush_delta_overlay()?;
+    assert_eq!(store.overlay_pending_bytes(), 0);
+    assert_eq!(
+        general_used_bytes(&store) - baseline,
+        epoch_bytes + view_bytes
+    );
+    assert_eq!(snap.get(b"retry/00")?.as_deref(), Some(val.as_slice()));
+
+    drop(snap);
+    assert_eq!(general_used_bytes(&store), baseline);
+    Ok(())
+}
+
+#[test]
+fn bg_flush_pre_mutation_budget_refusal_does_not_fence_and_recovers() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let limits = Limits::for_memory_budget(8 << 20)?;
+    let store = create_store(
+        dir.path(),
+        "bg-flush-budget-refusal.img",
+        32 << 20,
+        limits.clone(),
+    );
+    store.set_overlay_flush_threshold_bytes(512 * 1024)?;
+
+    let baseline = general_used_bytes(&store);
+    let payload = vec![0x42u8; 16 * 1024];
+
+    // Retain a flushed 64 KiB epoch behind a snapshot so its overlay lease stays charged.
+    for i in 0..4usize {
+        store.put_kv(format!("bg/retained/{i}").as_bytes(), &payload)?;
+    }
+    let retained = store.snapshot()?;
+    store.flush_delta_overlay()?;
+    let retained_bytes = general_used_bytes(&store) - baseline;
+    assert!(retained_bytes >= 64 * 1024 + crate::budget::VIEW_BYTES);
+
+    // Stage a small pending epoch for background flush so that dropping `retained`
+    // (~80 KiB) frees enough headroom for both WORKING_BYTES and the B+Tree commit.
+    let pending_payload = vec![0x43u8; 2048];
+    for i in 0..4usize {
+        store.put_kv(format!("bg/pending/{i}").as_bytes(), &pending_payload)?;
+    }
+    let pending_bytes = store.overlay_pending_bytes();
+    assert!(pending_bytes >= 8 * 1024);
+
+    // Hold a caller memory lease leaving `working_bytes - 8 KiB` free while `retained` is alive
+    // (failing `reserve_working` before any tree mutation), so dropping `retained` (~80 KiB)
+    // alone frees enough budget for the background flush to succeed.
+    let working_bytes = crate::tree::WORKING_BYTES + crate::budget::BACKEND_WORKING_BYTES;
+    let pressure_bytes = limits
+        .memory_bytes
+        .saturating_sub(store.budget_stats().used_bytes)
+        .saturating_sub(working_bytes - 8 * 1024);
+    let pressure_lease = store.reserve_memory(pressure_bytes)?;
+    let free_with_retained = limits
+        .memory_bytes
+        .saturating_sub(store.budget_stats().used_bytes);
+    assert!(free_with_retained < working_bytes);
+    assert!(free_with_retained + retained_bytes >= working_bytes + 64 * 1024);
+
+    let used_before_bg = general_used_bytes(&store);
+    let more_work = bg_flush::run_one_bg_flush_cycle(&store);
+    assert!(!more_work);
+    assert!(
+        !store.is_fenced(),
+        "pre-mutation budget refusal during background flush must not fence the Store"
+    );
+    assert_eq!(store.overlay_pending_bytes(), pending_bytes);
+    assert_eq!(general_used_bytes(&store), used_before_bg);
+    assert_eq!(
+        store.get(b"bg/pending/0")?.as_deref(),
+        Some(pending_payload.as_slice())
+    );
+
+    // Dropping the retained snapshot releases enough budget for background flush to succeed.
+    drop(retained);
+    let _ = bg_flush::run_one_bg_flush_cycle(&store);
+    assert!(!store.is_fenced());
+    assert_eq!(store.overlay_pending_bytes(), 0);
+    assert_eq!(
+        store.get(b"bg/pending/0")?.as_deref(),
+        Some(pending_payload.as_slice())
+    );
+
+    // Releasing the pressure lease restores full write + flush admission and exact baseline.
+    drop(pressure_lease);
+    store.put_kv(b"bg/after-recovery", &payload)?;
+    store.flush_delta_overlay()?;
+    assert!(!store.is_fenced());
+    assert_eq!(
+        store.get(b"bg/after-recovery")?.as_deref(),
+        Some(payload.as_slice())
+    );
+    assert_eq!(store.overlay_pending_bytes(), 0);
+    assert_eq!(general_used_bytes(&store), baseline);
+    Ok(())
+}
+
+#[test]
+fn wal_ring_preflush_refusal_leaves_no_stale_staging_charge() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let limits = Limits::for_memory_budget(16 << 20)?;
+    let store = create_store(
+        dir.path(),
+        "wal-ring-preflush-refusal.img",
+        32 << 20,
+        limits,
+    );
+    store.set_overlay_flush_threshold_bytes(8 << 20)?;
+
+    let baseline = general_used_bytes(&store);
+    let payload = vec![0x3Cu8; 16 * 1024];
+    let trigger_key = b"ring/trigger";
+    let trigger_wal_bytes =
+        crate::transaction::overlay_wal::wal_op_bytes(KvOp::Put(trigger_key, &payload))
+            .unwrap_or(0);
+
+    let fill_payload = vec![0x3Du8; 32 * 1024];
+    for i in 0..512usize {
+        if store
+            .inner
+            .delta_overlay
+            .lock_state(&store.inner)?
+            .wal
+            .needs_ring_flush(trigger_wal_bytes)
+        {
+            break;
+        }
+        store.put_kv(format!("ring/fill/{i:04}").as_bytes(), &fill_payload)?;
+    }
+    assert!(
+        store
+            .inner
+            .delta_overlay
+            .lock_state(&store.inner)?
+            .wal
+            .needs_ring_flush(trigger_wal_bytes),
+        "WAL ring must be full enough to require preflush on the next write"
+    );
+
+    let used_before = general_used_bytes(&store);
+    let pending_before = store.overlay_pending_bytes();
+
+    flush::inject::REFUSE_NEXT_FLUSH.set(true);
+    let err = store.put_kv(trigger_key, &payload).unwrap_err();
+    assert_eq!(err.kind(), model::ErrorKind::ResourceExhausted);
+    assert!(
+        !flush::inject::REFUSE_NEXT_FLUSH.get(),
+        "injected WAL-ring preflush refusal must have been consumed"
+    );
+    assert!(!store.is_fenced());
+    assert_eq!(store.overlay_pending_bytes(), pending_before);
+    assert_eq!(
+        general_used_bytes(&store),
+        used_before,
+        "rejected WAL-ring preflush must leave Store budget unchanged with zero stale staging charge"
+    );
+    assert!(store.get(trigger_key)?.is_none());
+
+    // Subsequent write and flush succeed cleanly and return to exact baseline.
+    store.put_kv(trigger_key, &payload)?;
+    assert_eq!(store.get(trigger_key)?.as_deref(), Some(payload.as_slice()));
+    store.flush_delta_overlay()?;
+    assert_eq!(store.overlay_pending_bytes(), 0);
+    assert_eq!(general_used_bytes(&store), baseline);
     Ok(())
 }

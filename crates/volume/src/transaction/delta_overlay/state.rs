@@ -6,110 +6,306 @@ use super::snapshot::{OverlayRawIter, OverlaySnapshot};
 use super::{HOT_CLONE_CAP, KvOp, MAX_RUNS, OverlayMap, RUN_FANOUT, entry_charge};
 use crate::{
     Result,
-    budget::{Class, Lease, io_budget_class},
+    budget::{Budget, Class, Lease, io_budget_class},
     transaction::overlay_wal::OverlayWal,
 };
 
+/// Composite overlay budget lease supporting `Class::General` with `Class::Control` spillover.
+///
+/// Every immutable [`OverlayRun`] owns its own `OverlayLease` so retained snapshots keep their
+/// overlay bytes charged in the Store [`Budget`] until the final `Arc<OverlayRun>` drops.
+pub(super) struct OverlayLease {
+    general: Lease,
+    control: Lease,
+}
+
+impl std::fmt::Debug for OverlayLease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OverlayLease")
+            .field("general_bytes", &self.general.bytes())
+            .field("control_bytes", &self.control.bytes())
+            .finish()
+    }
+}
+
+impl OverlayLease {
+    pub(super) fn empty(budget: &Budget) -> Result<Self> {
+        Ok(Self {
+            general: budget.reserve(0, Class::General)?,
+            control: budget.reserve(0, Class::Control)?,
+        })
+    }
+
+    pub(super) fn from_leases(general: Lease, control: Lease) -> Self {
+        Self { general, control }
+    }
+
+    pub(super) fn bytes(&self) -> usize {
+        self.general.bytes() + self.control.bytes()
+    }
+
+    pub(super) fn resize(&mut self, bytes: usize) -> Result<()> {
+        let io_class = io_budget_class();
+        let held_general = self.general.bytes();
+        let held_control = self.control.bytes();
+        if bytes <= held_general {
+            self.control.resize(0)?;
+            return self.general.resize(bytes);
+        }
+        if io_class == Class::Control {
+            let general_target = bytes.saturating_sub(held_control);
+            if general_target <= held_general || self.general.resize(general_target).is_ok() {
+                if general_target <= held_general {
+                    self.general.resize(general_target)?;
+                }
+                return Ok(());
+            }
+            let needed_control = bytes.saturating_sub(self.general.bytes());
+            return self.control.resize(needed_control);
+        }
+        let target_general = bytes.saturating_sub(held_control);
+        self.general.resize(target_general)
+    }
+
+    /// Infallibly transfer `bytes` out of `self` into a new `OverlayLease`.
+    pub(super) fn split(&mut self, bytes: usize) -> Self {
+        assert!(
+            bytes <= self.bytes(),
+            "cannot split {bytes} bytes from a {}-byte overlay lease",
+            self.bytes()
+        );
+        let from_control = bytes.min(self.control.bytes());
+        let from_general = bytes - from_control;
+        Self {
+            general: self.general.split(from_general),
+            control: self.control.split(from_control),
+        }
+    }
+
+    pub(super) fn merge(&mut self, other: Self) {
+        self.general.merge(other.general);
+        self.control.merge(other.control);
+    }
+}
+
+/// Shared immutable overlay run that directly owns the [`OverlayLease`] for its entries.
+///
+/// Dropping the final `Arc<OverlayRun>` (whether from `DeltaOverlayState`, `published`, or
+/// retained `Snapshot`s) automatically and lock-free releases its charged bytes back to `Budget`.
+#[derive(Debug)]
+pub(super) struct OverlayRun {
+    map: OverlayMap,
+    charged: usize,
+    _lease: OverlayLease,
+}
+
+impl OverlayRun {
+    pub(super) fn new(map: OverlayMap, charged: usize, lease: OverlayLease) -> Self {
+        debug_assert_eq!(lease.bytes(), charged);
+        Self {
+            map,
+            charged,
+            _lease: lease,
+        }
+    }
+
+    pub(super) fn map(&self) -> &OverlayMap {
+        &self.map
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    pub(super) fn charged(&self) -> usize {
+        self.charged
+    }
+
+    fn into_parts(self) -> (OverlayMap, usize, OverlayLease) {
+        (self.map, self.charged, self._lease)
+    }
+}
+
 pub(super) struct FlushingEpoch {
-    pub(super) runs: Vec<Arc<OverlayMap>>,
+    pub(super) runs: Vec<Arc<OverlayRun>>,
     pub(super) unique_entries: usize,
     pub(super) charged: usize,
 }
 
 pub(super) struct DeltaOverlayState {
     /// Immutable committed runs ordered oldest (`runs[0]`) to newest (`runs.last()`).
-    pub(super) runs: Vec<Arc<OverlayMap>>,
-    /// Hot mutable buffer strictly bounded to `< HOT_CLONE_CAP` entries for `O(1)` snapshot clone.
-    pub(super) hot: OverlayMap,
+    pub(super) runs: Vec<Arc<OverlayRun>>,
+    /// Hot immutable run strictly bounded to `< HOT_CLONE_CAP` entries for `O(1)` updates.
+    pub(super) hot: Option<Arc<OverlayRun>>,
     pub(super) active_charged: usize,
     pub(super) active_unique_entries: usize,
     /// Frozen older epoch currently being flushed to the CoW B+Tree by the background flusher.
     pub(super) flushing: Option<Arc<FlushingEpoch>>,
-    pub(super) lease: Lease,
-    pub(super) control_lease: Lease,
+    /// Pre-WAL staging headroom split into newly created `OverlayRun`s on publish, then shrunk to 0.
+    pub(super) staging_lease: OverlayLease,
     pub(super) wal: OverlayWal,
     #[cfg(test)]
     pub(super) fail_lease_resize_after: usize,
 }
 
-fn merge_runs(mut older: Arc<OverlayMap>, mut newer: Arc<OverlayMap>) -> Arc<OverlayMap> {
-    if Arc::strong_count(&older) == 1 || older.len() >= newer.len() {
-        let target = Arc::make_mut(&mut older);
-        for (k, v) in newer.iter() {
-            target.insert(Arc::clone(k), v.clone());
+fn insert_merged(map: &mut OverlayMap, charged: &mut usize, k: Arc<[u8]>, v: Option<Arc<[u8]>>) {
+    let key_len = k.len();
+    let new_charge = entry_charge(key_len, v.as_deref());
+    if let Some(prev) = map.insert(k, v) {
+        let old_charge = entry_charge(key_len, prev.as_deref());
+        debug_assert!(*charged >= old_charge);
+        *charged = *charged - old_charge + new_charge;
+    } else {
+        *charged += new_charge;
+    }
+}
+
+fn insert_older_if_absent(
+    map: &mut OverlayMap,
+    charged: &mut usize,
+    k: Arc<[u8]>,
+    v: Option<Arc<[u8]>>,
+) {
+    if !map.contains_key(k.as_ref()) {
+        *charged += entry_charge(k.len(), v.as_deref());
+        map.insert(k, v);
+    }
+}
+
+fn merge_runs(
+    older: Arc<OverlayRun>,
+    newer: Arc<OverlayRun>,
+    staging_lease: &mut OverlayLease,
+) -> Arc<OverlayRun> {
+    let (merged_map, merged_charged) = match (Arc::try_unwrap(older), Arc::try_unwrap(newer)) {
+        (Ok(older), Ok(newer)) => {
+            let (mut o_map, mut o_charged, o_lease) = older.into_parts();
+            let (mut n_map, mut n_charged, n_lease) = newer.into_parts();
+            staging_lease.merge(o_lease);
+            staging_lease.merge(n_lease);
+            if o_map.len() >= n_map.len() {
+                for (k, v) in n_map {
+                    insert_merged(&mut o_map, &mut o_charged, k, v);
+                }
+                (o_map, o_charged)
+            } else {
+                for (k, v) in o_map {
+                    insert_older_if_absent(&mut n_map, &mut n_charged, k, v);
+                }
+                (n_map, n_charged)
+            }
         }
-        return older;
-    }
-    if Arc::strong_count(&newer) == 1 {
-        let target = Arc::make_mut(&mut newer);
-        for (k, v) in older.iter() {
-            target.entry(Arc::clone(k)).or_insert_with(|| v.clone());
+        (Ok(older), Err(newer)) => {
+            let (mut o_map, mut o_charged, o_lease) = older.into_parts();
+            staging_lease.merge(o_lease);
+            for (k, v) in newer.map() {
+                insert_merged(&mut o_map, &mut o_charged, Arc::clone(k), v.clone());
+            }
+            (o_map, o_charged)
         }
-        return newer;
-    }
-    let target = Arc::make_mut(&mut older);
-    for (k, v) in newer.iter() {
-        target.insert(Arc::clone(k), v.clone());
-    }
-    older
+        (Err(older), Ok(newer)) => {
+            let (mut n_map, mut n_charged, n_lease) = newer.into_parts();
+            staging_lease.merge(n_lease);
+            for (k, v) in older.map() {
+                insert_older_if_absent(&mut n_map, &mut n_charged, Arc::clone(k), v.clone());
+            }
+            (n_map, n_charged)
+        }
+        (Err(older), Err(newer)) => {
+            let mut merged = older.map().clone();
+            let mut charged = older.charged();
+            for (k, v) in newer.map() {
+                insert_merged(&mut merged, &mut charged, Arc::clone(k), v.clone());
+            }
+            (merged, charged)
+        }
+    };
+    let lease = staging_lease.split(merged_charged);
+    Arc::new(OverlayRun::new(merged_map, merged_charged, lease))
 }
 
 impl DeltaOverlayState {
     pub(super) fn active_is_empty(&self) -> bool {
-        self.hot.is_empty() && self.runs.iter().all(|run| run.is_empty())
+        self.hot.as_ref().is_none_or(|run| run.is_empty())
+            && self.runs.iter().all(|run| run.is_empty())
     }
 
     pub(super) fn is_empty(&self) -> bool {
         self.flushing.is_none() && self.active_is_empty()
     }
 
+    pub(super) fn runs_charged(&self) -> usize {
+        self.runs.iter().map(|run| run.charged()).sum()
+    }
+
+    pub(super) fn hot_charged(&self) -> usize {
+        self.hot.as_ref().map_or(0, |run| run.charged())
+    }
+
+    pub(super) fn hot_len(&self) -> usize {
+        self.hot.as_ref().map_or(0, |run| run.len())
+    }
+
     pub(super) fn charged(&self) -> usize {
         self.active_charged + self.flushing.as_ref().map_or(0, |f| f.charged)
+    }
+
+    #[cfg(test)]
+    pub(super) fn leased_bytes(&self) -> usize {
+        self.charged() + self.staging_lease.bytes()
     }
 
     pub(super) fn pending_ops(&self) -> usize {
         self.active_unique_entries + self.flushing.as_ref().map_or(0, |f| f.unique_entries)
     }
 
+    /// Upper bound on staging lease bytes needed to apply a batch of `op_count` ops totaling
+    /// `added_bytes` and run any triggered `hot` freeze / geometric run compaction without
+    /// modifying already-published `Arc<OverlayRun>` leases.
+    pub(super) fn staging_bytes_for_batch(
+        &self,
+        op_count: usize,
+        added_bytes: usize,
+    ) -> Result<usize> {
+        let hot_copy = self
+            .hot_charged()
+            .checked_add(added_bytes)
+            .ok_or_else(crate::budget::exhausted)?;
+        let compaction_headroom = if self.hot_len().saturating_add(op_count) >= HOT_CLONE_CAP {
+            self.runs_charged()
+        } else {
+            0
+        };
+        hot_copy
+            .checked_add(compaction_headroom)
+            .ok_or_else(crate::budget::exhausted)
+    }
+
     pub(super) fn rebuild_snapshot(&self) -> Arc<OverlaySnapshot> {
         let flushing_len = self.flushing.as_ref().map_or(0, |f| f.runs.len());
-        let mut runs = Vec::with_capacity(flushing_len + self.runs.len());
+        let hot_len = usize::from(self.hot.is_some());
+        let mut runs = Vec::with_capacity(flushing_len + self.runs.len() + hot_len);
         if let Some(flushing) = &self.flushing {
             runs.extend(flushing.runs.iter().map(Arc::clone));
         }
         runs.extend(self.runs.iter().map(Arc::clone));
-        OverlaySnapshot::from_parts(runs, self.hot.clone())
-    }
-
-    fn apply_entry(&mut self, key: &[u8], value: Option<Arc<[u8]>>) {
-        let key_len = key.len();
-        let new_charge = entry_charge(key_len, value.as_deref());
-        if let Some(slot) = self.hot.get_mut(key) {
-            let old_charge = entry_charge(key_len, slot.as_deref());
-            *slot = value;
-            debug_assert!(self.active_charged >= old_charge);
-            self.active_charged = self.active_charged - old_charge + new_charge;
-            return;
+        if let Some(hot) = &self.hot {
+            runs.push(Arc::clone(hot));
         }
-        for run in self.runs.iter().rev() {
-            if let Some((existing_key, prev_value)) = run.get_key_value(key) {
-                let old_charge = entry_charge(key_len, prev_value.as_deref());
-                self.hot.insert(Arc::clone(existing_key), value);
-                debug_assert!(self.active_charged >= old_charge);
-                self.active_charged = self.active_charged - old_charge + new_charge;
-                return;
-            }
-        }
-        self.hot.insert(Arc::from(key), value);
-        self.active_charged += new_charge;
-        self.active_unique_entries += 1;
+        OverlaySnapshot::from_runs(runs)
     }
 
     fn freeze_hot_into_runs(&mut self) {
-        if self.hot.is_empty() {
+        let Some(frozen) = self.hot.take() else {
+            return;
+        };
+        if frozen.is_empty() {
             return;
         }
-        let frozen = Arc::new(std::mem::take(&mut self.hot));
         self.runs.push(frozen);
         self.compact_runs();
     }
@@ -125,7 +321,8 @@ impl DeltaOverlayState {
                     self.runs.push(newer);
                     break;
                 };
-                self.runs.push(merge_runs(older, newer));
+                self.runs
+                    .push(merge_runs(older, newer, &mut self.staging_lease));
             } else {
                 break;
             }
@@ -136,12 +333,13 @@ impl DeltaOverlayState {
                 .unwrap_or(0);
             let newer = self.runs.remove(best_idx + 1);
             let older = self.runs.remove(best_idx);
-            self.runs.insert(best_idx, merge_runs(older, newer));
+            self.runs
+                .insert(best_idx, merge_runs(older, newer, &mut self.staging_lease));
         }
     }
 
     fn maybe_compact_hot(&mut self) {
-        if self.hot.len() >= HOT_CLONE_CAP {
+        if self.hot_len() >= HOT_CLONE_CAP {
             self.freeze_hot_into_runs();
         }
     }
@@ -151,22 +349,60 @@ impl DeltaOverlayState {
     }
 
     /// Apply borrowed `KvOp` slices (e.g. from a `GroupCommitter` contiguous byte arena)
-    /// into `hot`/`runs` and compact active runs if needed.
+    /// into a new leased `hot` run and compact active runs if needed.
     pub(super) fn apply_in_memory_iter<'a, I>(&mut self, ops: I)
     where
         I: IntoIterator<Item = KvOp<'a>>,
     {
+        let mut hot_map = self
+            .hot
+            .as_ref()
+            .map_or_else(OverlayMap::new, |run| run.map().clone());
+        let mut hot_charged = self.hot_charged();
+        let mut applied = false;
         for op in ops {
-            self.apply_entry(op.key(), op.value().map(Arc::from));
+            applied = true;
+            let key = op.key();
+            let value = op.value().map(Arc::from);
+            let key_len = key.len();
+            let new_charge = entry_charge(key_len, value.as_deref());
+            if let Some(slot) = hot_map.get_mut(key) {
+                let old_charge = entry_charge(key_len, slot.as_deref());
+                *slot = value;
+                debug_assert!(hot_charged >= old_charge);
+                hot_charged = hot_charged - old_charge + new_charge;
+            } else if let Some(existing_key) = self
+                .runs
+                .iter()
+                .rev()
+                .find_map(|run| run.map().get_key_value(key).map(|(k, _)| Arc::clone(k)))
+            {
+                hot_map.insert(existing_key, value);
+                hot_charged += new_charge;
+            } else {
+                hot_map.insert(Arc::from(key), value);
+                hot_charged += new_charge;
+                self.active_unique_entries += 1;
+            }
         }
+        if !applied {
+            return;
+        }
+        let run_lease = self.staging_lease.split(hot_charged);
+        self.hot = Some(Arc::new(OverlayRun::new(hot_map, hot_charged, run_lease)));
         self.maybe_compact_hot();
+        self.active_charged = self.runs_charged() + self.hot_charged();
     }
 
     pub(super) fn begin_bg_flush(&mut self) -> Option<Arc<FlushingEpoch>> {
         if self.flushing.is_some() || self.active_is_empty() {
             return None;
         }
-        self.freeze_hot_into_runs();
+        if let Some(hot) = self.hot.take()
+            && !hot.is_empty()
+        {
+            self.runs.push(hot);
+        }
         let epoch = Arc::new(FlushingEpoch {
             runs: std::mem::take(&mut self.runs),
             unique_entries: std::mem::take(&mut self.active_unique_entries),
@@ -176,40 +412,21 @@ impl DeltaOverlayState {
         Some(epoch)
     }
 
-    /// Clear the completed background-flush epoch and shrink the memory lease.
+    /// Clear the completed background-flush epoch and settle any staging lease.
     ///
     /// Callers MUST publish the cleared state before inspecting any error or
     /// running `checkpoint_wal`, and fence the `Store` on any failure.
     pub(super) fn finish_bg_flush_state(&mut self) -> Result<()> {
         self.flushing = None;
-        self.resize_post_mutation_lease(self.charged())
+        self.resize_post_mutation_lease(0)
     }
 
     pub(super) fn checkpoint_wal(&mut self) -> Result<()> {
         self.wal.checkpoint()
     }
 
-    pub(super) fn resize_lease_bytes(&mut self, bytes: usize) -> Result<()> {
-        let io_class = io_budget_class();
-        let held_general = self.lease.bytes();
-        let held_control = self.control_lease.bytes();
-        if bytes <= held_general {
-            self.control_lease.resize(0)?;
-            return self.lease.resize(bytes);
-        }
-        if io_class == Class::Control {
-            let general_target = bytes.saturating_sub(held_control);
-            if general_target <= held_general || self.lease.resize(general_target).is_ok() {
-                if general_target <= held_general {
-                    self.lease.resize(general_target)?;
-                }
-                return Ok(());
-            }
-            let needed_control = bytes.saturating_sub(self.lease.bytes());
-            return self.control_lease.resize(needed_control);
-        }
-        let target_general = bytes.saturating_sub(held_control);
-        self.lease.resize(target_general)
+    pub(super) fn resize_staging_lease(&mut self, bytes: usize) -> Result<()> {
+        self.staging_lease.resize(bytes)
     }
 
     pub(super) fn resize_post_mutation_lease(&mut self, bytes: usize) -> Result<()> {
@@ -220,7 +437,7 @@ impl DeltaOverlayState {
                 return Err(crate::budget::exhausted());
             }
         }
-        self.resize_lease_bytes(bytes)
+        self.resize_staging_lease(bytes)
     }
 
     /// Restore an aborted background flush epoch (for example when `Store::drain` closed admission
@@ -236,26 +453,28 @@ impl DeltaOverlayState {
             combined.extend(epoch.runs.iter().map(Arc::clone));
             combined.append(&mut self.runs);
             self.runs = combined;
-            self.compact_runs();
-            let (mut unique, mut charged) = (0usize, 0usize);
-            for (k, v) in OverlayRawIter::from_state(&self.runs, &self.hot, None) {
-                unique += 1;
-                charged += entry_charge(k.len(), v);
+            let compaction_headroom = self.runs_charged();
+            if self.staging_lease.resize(compaction_headroom).is_ok() {
+                self.compact_runs();
             }
+            let unique = OverlayRawIter::from_state(&self.runs, self.hot.as_deref(), None).count();
             self.active_unique_entries = unique;
-            self.active_charged = charged;
+            self.active_charged = self.runs_charged() + self.hot_charged();
         }
-        self.resize_post_mutation_lease(self.charged())
+        self.resize_post_mutation_lease(0)
     }
 
-    /// Clear all flushed overlay entries and shrink the memory lease to zero.
+    /// Clear all flushed overlay entries and settle the staging lease.
+    ///
+    /// Flushed `Arc<OverlayRun>`s retain their own `OverlayLease`s until the final
+    /// `OverlaySnapshot` / `Snapshot` referencing them drops.
     ///
     /// Callers MUST publish the cleared state before checkpointing the WAL or
     /// returning any error, and fence the `Store` on any failure.
     pub(super) fn clear_entries_after_flush(&mut self) -> Result<()> {
         self.flushing = None;
         self.runs.clear();
-        self.hot.clear();
+        self.hot = None;
         self.active_charged = 0;
         self.active_unique_entries = 0;
         self.resize_post_mutation_lease(0)

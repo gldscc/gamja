@@ -346,3 +346,27 @@ fn with_shared_budget_shares_state_enforces_single_ceiling_and_rejects_mismatch(
     drop(lease_a);
     assert_eq!(shared.stats().used_bytes, 0);
 }
+
+#[test]
+fn memory_lease_split_transfers_charge_without_double_counting_or_leak() {
+    let limits = Limits::for_memory_budget(16 * 1024 * 1024).unwrap();
+    let budget = MemoryBudget::new(limits).unwrap();
+
+    let mut parent = budget.reserve(100_000, Class::General).unwrap();
+    assert_eq!(budget.stats().used_bytes, 100_000);
+
+    let child_a = parent.split(40_000);
+    assert_eq!((parent.bytes(), child_a.bytes()), (60_000, 40_000));
+    assert_eq!(budget.stats().used_bytes, 100_000);
+
+    let child_zero = parent.split(0);
+    assert_eq!((parent.bytes(), child_zero.bytes()), (60_000, 0));
+    drop(child_zero);
+    assert_eq!(budget.stats().used_bytes, 100_000);
+
+    drop(parent);
+    assert_eq!(budget.stats().used_bytes, 40_000);
+
+    drop(child_a);
+    assert_eq!(budget.stats().used_bytes, 0);
+}

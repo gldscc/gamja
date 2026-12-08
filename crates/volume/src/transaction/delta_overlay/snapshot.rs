@@ -1,22 +1,19 @@
-use std::{
-    cmp::Ordering,
-    collections::{BTreeMap, btree_map::Range},
-    iter::Peekable,
-    ops::Bound,
-    sync::Arc,
-};
+use std::{cmp::Ordering, collections::btree_map::Range, iter::Peekable, ops::Bound, sync::Arc};
 
-use super::{OverlayEntry, OverlayMap, state::FlushingEpoch};
+use super::{
+    OverlayEntry, OverlayMap,
+    state::{FlushingEpoch, OverlayRun},
+};
 
 /// Immutable point-in-time overlay published via `ArcSwap` for lock-free multi-tier reads.
 ///
-/// Uses bounded geometric immutable `Arc<OverlayMap>` runs ordered oldest-to-newest plus a
-/// small `hot` map capped strictly below `HOT_CLONE_CAP` (64 entries), ensuring every snapshot
-/// rebuild clones at most `<= 63` entries and a handful of `Arc` pointers (`O(1)`).
+/// Uses bounded geometric immutable `Arc<OverlayRun>` runs ordered oldest-to-newest (including
+/// any hot run capped strictly below `HOT_CLONE_CAP` entries). Each `OverlayRun` owns its
+/// [`OverlayLease`], so retained snapshots keep their overlay bytes charged in the Store
+/// memory budget until the final reference drops.
 #[derive(Debug, Clone)]
 pub(crate) struct OverlaySnapshot {
-    runs: Vec<Arc<OverlayMap>>,
-    hot: OverlayMap,
+    runs: Vec<Arc<OverlayRun>>,
 }
 
 struct TierCursor<'a> {
@@ -61,22 +58,22 @@ impl<'a> TierCursor<'a> {
 
 impl OverlaySnapshot {
     pub(crate) fn empty() -> Self {
-        Self {
-            runs: Vec::new(),
-            hot: BTreeMap::new(),
-        }
+        Self { runs: Vec::new() }
     }
 
-    pub(super) fn from_parts(runs: Vec<Arc<OverlayMap>>, hot: OverlayMap) -> Arc<Self> {
-        Arc::new(Self { runs, hot })
+    pub(super) fn from_runs(runs: Vec<Arc<OverlayRun>>) -> Arc<Self> {
+        Arc::new(Self { runs })
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.hot.is_empty() && self.runs.iter().all(|run| run.is_empty())
+        self.runs.iter().all(|run| run.is_empty())
     }
 
     pub(crate) fn contains_key(&self, key: &[u8]) -> bool {
-        self.hot.contains_key(key) || self.runs.iter().rev().any(|run| run.contains_key(key))
+        self.runs
+            .iter()
+            .rev()
+            .any(|run| run.map().contains_key(key))
     }
 
     pub(crate) fn has_any_live(&self) -> bool {
@@ -95,11 +92,8 @@ impl OverlaySnapshot {
     /// Returns `None` if absent from the overlay, `Some(None)` for a tombstone, or
     /// `Some(Some(value))` for a live overlay value.
     pub(crate) fn get(&self, key: &[u8]) -> Option<Option<&[u8]>> {
-        if let Some(entry) = self.hot.get(key) {
-            return Some(entry.as_deref());
-        }
         for run in self.runs.iter().rev() {
-            if let Some(entry) = run.get(key) {
+            if let Some(entry) = run.map().get(key) {
                 return Some(entry.as_deref());
             }
         }
@@ -162,14 +156,7 @@ impl OverlaySnapshot {
         bounds: (Bound<&[u8]>, Bound<&[u8]>),
         reverse: bool,
     ) -> OverlayRangeIter<'a> {
-        OverlayRangeIter::from_ordered_maps(
-            self.runs
-                .iter()
-                .map(Arc::as_ref)
-                .chain(std::iter::once(&self.hot)),
-            bounds,
-            reverse,
-        )
+        OverlayRangeIter::from_ordered_maps(self.runs.iter().map(|run| run.map()), bounds, reverse)
     }
 }
 
@@ -258,28 +245,28 @@ impl<'a> DoubleEndedIterator for OverlayRangeIter<'a> {
 pub(super) struct OverlayRawIter<'a>(OverlayRangeIter<'a>);
 
 impl<'a> OverlayRawIter<'a> {
-    pub(super) fn from_runs(runs: &'a [Arc<OverlayMap>]) -> Self {
+    pub(super) fn from_runs(runs: &'a [Arc<OverlayRun>]) -> Self {
         let bounds = (Bound::Unbounded, Bound::Unbounded);
         Self(OverlayRangeIter::from_ordered_maps(
-            runs.iter().map(Arc::as_ref),
+            runs.iter().map(|run| run.map()),
             bounds,
             false,
         ))
     }
 
     pub(super) fn from_state(
-        runs: &'a [Arc<OverlayMap>],
-        hot: &'a OverlayMap,
+        runs: &'a [Arc<OverlayRun>],
+        hot: Option<&'a OverlayRun>,
         flushing: Option<&'a FlushingEpoch>,
     ) -> Self {
         let bounds = (Bound::Unbounded, Bound::Unbounded);
         Self(OverlayRangeIter::from_ordered_maps(
             flushing
                 .into_iter()
-                .flat_map(|f| f.runs.iter())
-                .chain(runs.iter())
-                .map(Arc::as_ref)
-                .chain(std::iter::once(hot)),
+                .flat_map(|f| f.runs.iter().map(Arc::as_ref))
+                .chain(runs.iter().map(Arc::as_ref))
+                .chain(hot)
+                .map(OverlayRun::map),
             bounds,
             false,
         ))
