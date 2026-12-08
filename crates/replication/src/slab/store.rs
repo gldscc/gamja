@@ -516,8 +516,7 @@ impl SlabFabric {
         }
 
         type ReadyStripe = (Arc<StripeRecord>, Vec<ExtentPtr>, Vec<(u32, u32)>);
-        let outcome =
-            write_packed_stripes_batch(direct_batch, epoch, &self.transport, &self.directory);
+        let outcome = write_packed_stripes_batch(direct_batch, epoch, &self.transport);
         let mut ready: Vec<ReadyStripe> = Vec::with_capacity(
             outcome.committed.len() + outcome.failures.len() + remap_stripes.len(),
         );
@@ -572,6 +571,7 @@ impl SlabFabric {
         meta: Vec<(u32, u32)>,
         acc: &mut StripeCommitAcc<'_>,
     ) -> Result<()> {
+        let record = self.directory.insert_arc(record);
         self.cas.register_slab_bytes(
             record.header.slab_id,
             u64::from(record.header.payload_bytes),

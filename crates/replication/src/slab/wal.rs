@@ -90,13 +90,14 @@ impl MetaWal {
         self.state.lock().logged_slabs.len()
     }
 
-    /// Atomically stage, durably log to MetaWal, and publish committed stripes + CAS insertions +
-    /// dedup pins under `wal.state`.
+    /// Atomically stage, durably log to MetaWal, and publish committed stripes (into `StripeDir`
+    /// and `CasIndex`) + dedup pins under `wal.state`.
     ///
-    /// Staging and WAL append run **before** `publish_cas` mutates live CAS state, so a staging,
-    /// encoding, or WAL append failure leaves `CasIndex` untouched and invisible to subsequent
-    /// checkpoints. An ambiguous WAL append failure fences this handle until reopen/recovery.
-    pub(super) fn apply_committed_stripes<T, S, P>(&self, stage: S, publish_cas: P) -> Result<()>
+    /// Staging and WAL append run **before** `publish` mutates live `StripeDir` or `CasIndex`
+    /// state, so a staging, encoding, or WAL append failure leaves both `StripeDir` and `CasIndex`
+    /// untouched and invisible to subsequent checkpoints. An ambiguous WAL append failure fences
+    /// this handle until reopen/recovery.
+    pub(super) fn apply_committed_stripes<T, S, P>(&self, stage: S, publish: P) -> Result<()>
     where
         S: FnOnce() -> Result<(
             T,
@@ -114,7 +115,8 @@ impl MetaWal {
             return Ok(());
         }
         encode_and_sync_stripes(&mut st, &records, &committed, &pins)?;
-        if let Err(err) = publish_cas(staged) {
+        drop(records);
+        if let Err(err) = publish(staged) {
             st.fenced = true;
             return Err(err);
         }
@@ -347,11 +349,15 @@ impl MetaWal {
             }
             Ok(())
         })?;
-        // Durable MetaWal commit happens BEFORE any in-memory retirement or physical shard delete.
+        // Durable MetaWal commit happens BEFORE any in-memory publication, retirement, or shard delete.
         write_and_sync(&mut st, w.as_bytes())?;
         st.logged_slabs.extend(newly_seen);
         st.logged_slabs.remove(&retired_slab);
 
+        for rec in new_stripes {
+            directory.insert_arc(Arc::clone(rec));
+            cas.register_slab_bytes(rec.header.slab_id, u64::from(rec.header.payload_bytes));
+        }
         for (old_ptr, new_ptr) in relocations {
             cas.commit_relocated(old_ptr, *new_ptr)?;
         }
@@ -382,28 +388,36 @@ impl MetaWal {
         Ok(())
     }
 
-    /// Atomically commit healed slab locations/digests/offsets without inflating CAS bytes.
-    pub(super) fn record_healed_slab(&self, records: &[Arc<StripeRecord>]) -> Result<()> {
-        if records.is_empty() {
-            return Ok(());
-        }
+    /// Atomically persist healed slab locations/digests/offsets to MetaWal **before** replacing
+    /// the live `StripeDir` records under `wal.state`, without inflating CAS bytes.
+    pub(super) fn apply_healed_slab(
+        &self,
+        directory: &StripeDir,
+        slab_id: SlabId,
+        new_location: Arc<SlabLoc>,
+        records: Vec<Arc<StripeRecord>>,
+    ) -> Result<bool> {
         let mut st = self.state.lock();
-        let mut w = BinaryWriter::with_capacity(256 + records.len() * 320);
-        let mut seen = HashSet::with_capacity(1);
-        encode_frame_with(&mut w, &mut seen, |w, seen| {
-            w.write_u32_be(checked_op_count(records.len())?);
-            for rec in records {
-                let include_loc = seen.insert(rec.header.slab_id);
-                w.write_u8(OP_CHECKPOINT_STRIPE);
-                encode_stripe_record(w, rec, include_loc)?;
-            }
-            Ok(())
-        })?;
-        write_and_sync(&mut st, w.as_bytes())?;
-        for id in seen {
-            st.logged_slabs.insert(id);
+        ensure_not_fenced(&st)?;
+        if directory.locate(slab_id).is_none() {
+            return Ok(false);
         }
-        Ok(())
+        if !records.is_empty() {
+            let mut w = BinaryWriter::with_capacity(256 + records.len() * 320);
+            let mut seen = HashSet::with_capacity(1);
+            encode_frame_with(&mut w, &mut seen, |w, seen| {
+                w.write_u32_be(checked_op_count(records.len())?);
+                for rec in &records {
+                    let include_loc = seen.insert(rec.header.slab_id);
+                    w.write_u8(OP_CHECKPOINT_STRIPE);
+                    encode_stripe_record(w, rec, include_loc)?;
+                }
+                Ok(())
+            })?;
+            write_and_sync(&mut st, w.as_bytes())?;
+            st.logged_slabs.extend(seen);
+        }
+        Ok(directory.replace_slab_records(slab_id, new_location, records))
     }
 
     /// Atomically persist explicit slab retirement triggered by GC or self-healing under `wal.state`.

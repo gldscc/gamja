@@ -39,10 +39,10 @@ pub(super) struct PreparedStripeWrite {
     pub(super) plan: Arc<PlacementPlan>,
 }
 
-pub(super) type CommittedStripe = (Arc<StripeRecord>, Vec<ExtentPtr>, Vec<(u32, u32)>);
+pub(super) type StagedStripe = (Arc<StripeRecord>, Vec<ExtentPtr>, Vec<(u32, u32)>);
 
 pub(super) struct StripeBatchOutcome {
-    pub(super) committed: Vec<CommittedStripe>,
+    pub(super) committed: Vec<StagedStripe>,
     pub(super) failures: Vec<StripeWriteFailure>,
 }
 
@@ -55,8 +55,8 @@ pub fn write_packed_stripe(
     transport: &Arc<dyn ShardTransport>,
     directory: &StripeDir,
 ) -> Result<Arc<StripeRecord>> {
-    write_packed_stripe_inner(packed, plan, epoch, transport, directory)
-        .map(|(record, _, _)| record)
+    write_packed_stripe_inner(packed, plan, epoch, transport)
+        .map(|(record, _, _)| directory.insert_arc(record))
         .map_err(|f| f.error)
 }
 
@@ -65,14 +65,9 @@ pub(super) fn write_packed_stripe_inner(
     plan: &Arc<PlacementPlan>,
     epoch: u64,
     transport: &Arc<dyn ShardTransport>,
-    directory: &StripeDir,
-) -> std::result::Result<CommittedStripe, StripeWriteFailure> {
-    let mut outcome = write_packed_stripes_batch(
-        vec![(packed, Arc::clone(plan))],
-        epoch,
-        transport,
-        directory,
-    );
+) -> std::result::Result<StagedStripe, StripeWriteFailure> {
+    let mut outcome =
+        write_packed_stripes_batch(vec![(packed, Arc::clone(plan))], epoch, transport);
     if let Some(committed) = outcome.committed.pop() {
         Ok(committed)
     } else if let Some(failure) = outcome.failures.pop() {
@@ -86,7 +81,6 @@ pub(super) fn write_packed_stripes_batch(
     stripes: Vec<(PackedStripe, Arc<PlacementPlan>)>,
     epoch: u64,
     transport: &Arc<dyn ShardTransport>,
-    directory: &StripeDir,
 ) -> StripeBatchOutcome {
     if stripes.is_empty() {
         return StripeBatchOutcome {
@@ -278,7 +272,7 @@ pub(super) fn write_packed_stripes_batch(
             failures.push(rebuild_failure(prep, error, failed_replicas));
             continue;
         }
-        let record = directory.insert(StripeRecord {
+        let record = Arc::new(StripeRecord {
             header: prep.header,
             location: Arc::clone(&prep.plan.location),
             shard_disk_offsets: offsets,

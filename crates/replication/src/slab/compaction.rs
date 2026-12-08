@@ -226,6 +226,11 @@ impl SlabFabric {
             )?;
             self.checkpoint_wal_if_needed()?;
         } else {
+            for rec in &new_stripes {
+                self.directory.insert_arc(Arc::clone(rec));
+                self.cas
+                    .register_slab_bytes(rec.header.slab_id, u64::from(rec.header.payload_bytes));
+            }
             for (old_ptr, new_ptr) in &relocations {
                 self.cas.commit_relocated(old_ptr, *new_ptr)?;
             }
@@ -301,7 +306,7 @@ impl SlabFabric {
             let plan = self.ensure_plan_for_slab(packed.header.slab_id)?;
             batch.push((packed, plan));
         }
-        let outcome = write_packed_stripes_batch(batch, epoch, &self.transport, &self.directory);
+        let outcome = write_packed_stripes_batch(batch, epoch, &self.transport);
         let mut new_stripes = Vec::with_capacity(outcome.committed.len() + outcome.failures.len());
         for (record, extents, _) in outcome.committed {
             self.collect_compaction_record(
@@ -336,10 +341,6 @@ impl SlabFabric {
         relocated_bytes: &mut u64,
         new_stripes: &mut Vec<Arc<StripeRecord>>,
     ) -> Result<()> {
-        self.cas.register_slab_bytes(
-            record.header.slab_id,
-            u64::from(record.header.payload_bytes),
-        );
         for new_ptr in extents {
             let old_ptr = old_by_cid
                 .get(&new_ptr.content_id)

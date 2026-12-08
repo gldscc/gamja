@@ -109,18 +109,24 @@ impl SlabFabric {
         new_stripes: Vec<Arc<StripeRecord>>,
     ) -> Result<bool> {
         self.delta_index.invalidate_slab(slab_id);
-        let updated =
-            self.directory
-                .replace_slab_records(slab_id, new_location, new_stripes.clone());
-        if !updated {
-            return Ok(false);
-        }
-        self.slab_plans.lock().remove(&slab_id);
-        if let Some(wal) = &self.wal {
-            wal.record_healed_slab(&new_stripes)?;
-            self.checkpoint_wal_if_needed()?;
-        }
-        Ok(true)
+        let updated = if let Some(wal) = &self.wal {
+            let updated =
+                wal.apply_healed_slab(&self.directory, slab_id, new_location, new_stripes)?;
+            if updated {
+                self.slab_plans.lock().remove(&slab_id);
+                self.checkpoint_wal_if_needed()?;
+            }
+            updated
+        } else {
+            let updated = self
+                .directory
+                .replace_slab_records(slab_id, new_location, new_stripes);
+            if updated {
+                self.slab_plans.lock().remove(&slab_id);
+            }
+            updated
+        };
+        Ok(updated)
     }
 
     /// Read all shards of `record` (skipping `skip_indices`), verify every shard against
