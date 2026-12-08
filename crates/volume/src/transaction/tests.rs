@@ -784,6 +784,92 @@ fn prefix_filter_zero_false_negatives_and_zero_page_read_empty_lookups() -> Resu
     assert_zero_read_absent(&reopened, &snap, b"vec_delta/", None)
 }
 
+const DRAIN_TEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[allow(clippy::disallowed_methods)] // Synchronous test polling with a bounded sleep.
+fn wait_until(deadline: Instant, mut ready: impl FnMut() -> bool) -> bool {
+    loop {
+        if ready() {
+            return true;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        thread::sleep(remaining.min(Duration::from_millis(1)));
+    }
+}
+
+fn join_drain_test_worker<T>(
+    worker: thread::JoinHandle<T>,
+    name: &str,
+    draining_observed: bool,
+    deadline: Instant,
+) -> thread::Result<T> {
+    if !wait_until(deadline, || worker.is_finished()) {
+        // Rust cannot cancel a blocked thread. Fail the isolated test process
+        // instead of hanging in join or detaching a worker that owns the store.
+        eprintln!(
+            "{name} did not finish within {DRAIN_TEST_TIMEOUT:?} after reader release. \
+             Store::is_draining() was observed before release: {draining_observed}"
+        );
+        std::process::abort();
+    }
+    worker.join()
+}
+
+fn finish_drain_test(
+    store: &Store,
+    drain: thread::JoinHandle<Result<u64>>,
+    start_timeout: Duration,
+    release_readers: impl FnOnce() -> Vec<thread::JoinHandle<()>>,
+) -> Result<u64> {
+    wait_until(Instant::now() + start_timeout, || {
+        store.is_draining() || drain.is_finished()
+    });
+    let draining_observed = store.is_draining();
+    let readers = release_readers();
+    let deadline = Instant::now() + DRAIN_TEST_TIMEOUT;
+    let drained = join_drain_test_worker(drain, "drain worker", draining_observed, deadline);
+    for reader in readers {
+        join_drain_test_worker(reader, "snapshot worker", draining_observed, deadline).unwrap();
+    }
+    if !draining_observed {
+        return Err(Error::resource_exhausted(format!(
+            "Store::is_draining() stayed false before reader release (start timeout {start_timeout:?}). \
+             Joined drain worker result: {drained:?}"
+        )));
+    }
+    drained.unwrap()
+}
+
+#[test]
+fn drain_start_timeout_releases_readers_and_joins_worker() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = create_store(dir.path(), "drain-timeout.img", 16 << 20, Limits::default());
+    let snapshot = store.snapshot()?;
+    let worker_store = store.clone();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let drain = thread::spawn(move || {
+        // Stay alive until cleanup releases us, without publishing the drain flag.
+        assert!(released.recv().is_err());
+        assert_eq!(worker_store.activity().read_views, 0);
+        Ok(123)
+    });
+    let error = finish_drain_test(&store, drain, Duration::ZERO, || {
+        drop(snapshot);
+        drop(release);
+        Vec::new()
+    })
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        Error::ResourceExhausted(message) if message.contains("Store::is_draining() stayed false")
+            && message.contains("Joined drain worker result: Ok(Ok(123))")
+    ));
+    Ok(())
+}
+
 #[test]
 fn sharded_read_view_registry_contention_limits_and_drain_wakeup() -> Result<()> {
     assert_eq!(READ_VIEW_SHARDS, 16);
@@ -875,23 +961,17 @@ fn sharded_read_view_registry_contention_limits_and_drain_wakeup() -> Result<()>
         }
         assert_eq!(drain_store.activity().read_views, 4);
 
-        let gate = Arc::new(Barrier::new(2));
         let drain_handle = {
             let drain_store = drain_store.clone();
-            let gate = gate.clone();
-            thread::spawn(move || {
-                gate.wait();
-                drain_store.drain(Duration::from_secs(5))
-            })
+            thread::spawn(move || drain_store.drain(DRAIN_TEST_TIMEOUT))
         };
-        gate.wait();
-        while !drain_store.is_draining() {
-            thread::yield_now();
-        }
-        for snap in snaps {
-            thread::spawn(move || drop(snap)).join().unwrap();
-        }
-        let drained_gen = drain_handle.join().unwrap()?;
+        let drained_gen =
+            finish_drain_test(&drain_store, drain_handle, DRAIN_TEST_TIMEOUT, || {
+                snaps
+                    .into_iter()
+                    .map(|snap| thread::spawn(move || drop(snap)))
+                    .collect()
+            })?;
         assert!(drained_gen >= 1);
         assert!(drain_store.is_draining());
         assert_eq!(drain_store.activity().read_views, 0);
@@ -968,16 +1048,12 @@ fn epoch_slot_table_overflow_nested_and_gt_256_concurrent_views() -> Result<()> 
 
     let drain_handle = {
         let store = store.clone();
-        thread::spawn(move || store.drain(Duration::from_secs(5)))
+        thread::spawn(move || store.drain(DRAIN_TEST_TIMEOUT))
     };
-    while !store.is_draining() {
-        thread::yield_now();
-    }
-    release_barrier.wait();
-    for handle in handles {
-        handle.join().unwrap();
-    }
-    let drained_gen = drain_handle.join().unwrap()?;
+    let drained_gen = finish_drain_test(&store, drain_handle, DRAIN_TEST_TIMEOUT, || {
+        release_barrier.wait();
+        handles
+    })?;
     assert!(drained_gen >= gen_v1);
     assert_eq!(store.activity().read_views, 0);
     assert_eq!(store.min_active_reader_gen(), None);
