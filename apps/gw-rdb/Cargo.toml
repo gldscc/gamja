@@ -37,6 +37,7 @@ contracts = { path = "../../crates/contracts", features = ["object", "rdb", "sqs
 gamja-agent = { path = "../agent" }
 pool = { path = "../../crates/pool" }
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 volume = { path = "../../crates/volume", features = ["test-fast-sync"] }
 
 [lints]

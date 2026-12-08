@@ -4,6 +4,7 @@ use super::{
     auth_flow::authenticate_connection,
     codec::{BackendBuf, FrontendMessage, read_frontend_message, resolve_format},
     extended::ExtendedState,
+    preauth::{PreAuthLease, PreAuthMemoryBudget, handshake_deadline_expired, run_before_deadline},
     sql_util::{
         CopyDirection, apply_set_statement, apply_startup_params, classify_copy,
         is_describable_query, split_sql_statements,
@@ -16,7 +17,10 @@ use contracts::rdb::{
     RdbValue,
 };
 use std::{collections::BTreeMap, net::IpAddr, sync::Arc};
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    time::Instant,
+};
 
 const MAX_COPY_IN_BYTES: usize = 20 * 1024 * 1024;
 const SERVER_PARAMS: &[(&str, &str)] = &[
@@ -34,6 +38,7 @@ const SERVER_PARAMS: &[(&str, &str)] = &[
 pub struct PgConnContext {
     pub backend: Arc<dyn RdbPort>,
     pub iam_verifier: Arc<RdsIamVerifier>,
+    pub preauth_memory_budget: Arc<PreAuthMemoryBudget>,
     pub cluster: String,
     pub peer_ip: Option<IpAddr>,
     pub is_tls: bool,
@@ -50,17 +55,28 @@ struct PgSession {
     out: BackendBuf,
 }
 
-/// Run an already-accepted PostgreSQL v3 session after `StartupMessage` has been read.
+/// Run an already-accepted PostgreSQL v3 session after `StartupMessage` has been read,
+/// completing authentication before `handshake_deadline` while keeping `startup_lease`
+/// accounted until the session transitions past authentication.
 pub async fn run_session<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     ctx: PgConnContext,
-    startup_params: BTreeMap<String, String>,
+    mut startup_params: BTreeMap<String, String>,
+    startup_lease: PreAuthLease,
+    handshake_deadline: Instant,
 ) {
     let mut sess_ctx = RdbSessionContext {
         cluster: ctx.cluster.clone(),
         ..Default::default()
     };
-    apply_startup_params(&startup_params, &mut sess_ctx);
+    // Extract only `user` in-place for authentication; defer full session parameter
+    // conversion (and `options` parsing) until authentication succeeds so unauthenticated
+    // connections never allocate overlapping map storage or expand `options`.
+    if let Some(user) = startup_params.remove("user")
+        && !user.is_empty()
+    {
+        sess_ctx.user = user;
+    }
 
     let mut session = PgSession {
         ctx,
@@ -71,26 +87,52 @@ pub async fn run_session<S: AsyncRead + AsyncWrite + Unpin>(
         out: BackendBuf::new(),
     };
 
-    match authenticate_connection(
-        &mut stream,
-        &session.ctx,
-        &session.session,
-        &mut session.out,
+    if handshake_deadline_expired(handshake_deadline) {
+        return;
+    }
+
+    let Some(auth_res) = run_before_deadline(
+        handshake_deadline,
+        authenticate_connection(
+            &mut stream,
+            &session.ctx,
+            &session.session,
+            &mut session.out,
+        ),
     )
     .await
-    {
+    else {
+        return;
+    };
+
+    match auth_res {
         Ok(is_su) => session.is_superuser = is_su,
         Err(err) => {
             session.out.error_response(&err);
-            let _ = session.out.flush_to(&mut stream).await;
+            let _ =
+                run_before_deadline(handshake_deadline, session.out.flush_to(&mut stream)).await;
             return;
         }
     }
 
-    session.send_startup_ready();
-    if session.out.flush_to(&mut stream).await.is_err() {
+    if handshake_deadline_expired(handshake_deadline) {
         return;
     }
+
+    apply_startup_params(startup_params, &mut session.session);
+    session.send_startup_ready();
+    if !matches!(
+        run_before_deadline(handshake_deadline, session.out.flush_to(&mut stream)).await,
+        Some(Ok(()))
+    ) {
+        return;
+    }
+
+    if handshake_deadline_expired(handshake_deadline) {
+        return;
+    }
+
+    drop(startup_lease);
 
     loop {
         let msg = match read_frontend_message(&mut stream).await {
