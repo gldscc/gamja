@@ -8,7 +8,7 @@ use contracts::table::{
     PlatformTableClient, PutItemReq, QueryReq, ReturnValues, TableKey,
     platform_specs::console_owners_spec,
 };
-use model::Result;
+use model::{Error, Result};
 use std::{collections::BTreeMap, mem};
 
 const KIND_TABLE_OWNER: &str = "table";
@@ -134,11 +134,16 @@ impl TableUserStateBackend {
                 }
             }
             if resp.last_evaluated_key.is_none() {
-                break;
+                return Ok(out);
             }
             cursor = resp.last_evaluated_key;
         }
-        Ok(out)
+        Err(Error::ResourceExhausted(
+            format!(
+                "owner metadata scan for kind '{kind}' exceeded page cap ({MAX_OWNER_SCAN_PAGES})"
+            )
+            .into(),
+        ))
     }
 
     fn load_str_owners(&self, kind: &str) -> Result<BTreeMap<String, String>> {
@@ -356,5 +361,155 @@ impl UserStateBackend for InMemoryUserStateBackend {
             .volume_meta
             .insert(volume_id.to_owned(), meta.clone());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use contracts::{
+        table::{
+            AbortTransactReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
+            CommitTransactReq, DeleteItemResp, EnsurePlatformTablesReply,
+            EnsurePlatformTablesRequest, GetItemResp, PlatformTableEnsurePort, PrepareTransactReq,
+            PrepareTransactResp, PutItemResp, QueryResp, TableId, TableMetricsSnapshot, TablePort,
+            TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
+        },
+        test_support::MemTable,
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct PaginatedOwnerTable {
+        inner: MemTable,
+        pages: usize,
+        trailing_cursor: bool,
+        queries: Arc<AtomicUsize>,
+    }
+
+    impl PlatformTableEnsurePort for PaginatedOwnerTable {
+        fn ensure_platform_tables(
+            &self,
+            req: &EnsurePlatformTablesRequest,
+        ) -> Result<EnsurePlatformTablesReply> {
+            self.inner.ensure_platform_tables(req)
+        }
+    }
+
+    impl TablePort for PaginatedOwnerTable {
+        fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
+            self.inner.put_item(req)
+        }
+        fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
+            self.inner.get_item(req)
+        }
+        fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
+            self.inner.update_item(req)
+        }
+        fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
+            self.inner.delete_item(req)
+        }
+        fn query(&self, req: &QueryReq) -> Result<QueryResp> {
+            let page_idx = self.queries.fetch_add(1, Ordering::SeqCst);
+            let kind = match req.key_condition.expr_attr_values.get(":k") {
+                Some(AttributeValue::S(k)) => k.as_str(),
+                _ => "unknown",
+            };
+            let resource_id = format!("res-{page_idx:03}");
+            let mut item = Item::new();
+            item.insert("resource_kind".into(), AttributeValue::S(kind.into()));
+            item.insert("resource_id".into(), AttributeValue::S(resource_id.clone()));
+            item.insert("val".into(), AttributeValue::B(b"owner-a".to_vec()));
+            let has_more = page_idx + 1 < self.pages || self.trailing_cursor;
+            let last_evaluated_key =
+                has_more.then(|| TableUserStateBackend::key(kind, &resource_id));
+            Ok(QueryResp {
+                items: vec![item],
+                last_evaluated_key,
+                scanned_count: 1,
+            })
+        }
+        fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
+            self.inner.batch_get(req)
+        }
+        fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
+            self.inner.batch_write(req)
+        }
+        fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
+            self.inner.transact_write(req)
+        }
+        fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
+            self.inner.prepare_transact_item(req)
+        }
+        fn commit_transact(&self, req: &CommitTransactReq) -> Result<()> {
+            self.inner.commit_transact(req)
+        }
+        fn abort_transact(&self, req: &AbortTransactReq) -> Result<()> {
+            self.inner.abort_transact(req)
+        }
+        fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
+            self.inner.table_metrics(table_id)
+        }
+    }
+
+    pub(crate) fn test_paginated_owner_tables(
+        pages: usize,
+        trailing_cursor: bool,
+    ) -> (PlatformTableClient, Arc<AtomicUsize>) {
+        let queries = Arc::new(AtomicUsize::new(0));
+        let table = Arc::new(PaginatedOwnerTable {
+            inner: MemTable::new(),
+            pages,
+            trailing_cursor,
+            queries: queries.clone(),
+        });
+        (PlatformTableClient::new(table.clone(), table), queries)
+    }
+
+    #[test]
+    fn list_records_succeeds_at_exact_page_cap_without_continuation() {
+        let (tables, queries) = test_paginated_owner_tables(MAX_OWNER_SCAN_PAGES, false);
+        let backend = TableUserStateBackend::new(tables);
+        let owners = backend
+            .load_branch_owners()
+            .expect("exact page cap succeeds");
+        assert_eq!(owners.len(), MAX_OWNER_SCAN_PAGES);
+        assert_eq!(queries.load(Ordering::SeqCst), MAX_OWNER_SCAN_PAGES);
+        assert_eq!(owners.get("res-000").map(String::as_str), Some("owner-a"));
+        assert_eq!(
+            owners
+                .get(&format!("res-{:03}", MAX_OWNER_SCAN_PAGES - 1))
+                .map(String::as_str),
+            Some("owner-a")
+        );
+    }
+
+    #[test]
+    fn list_records_fails_closed_when_page_cap_leaves_continuation_key() {
+        for (label, call) in [
+            (
+                "branch",
+                (|b: &TableUserStateBackend| b.load_branch_owners().map(|_| ()))
+                    as fn(&TableUserStateBackend) -> Result<()>,
+            ),
+            ("autorag", |b| b.load_autorag_owners().map(|_| ())),
+            ("table", |b| b.load_table_owners().map(|_| ())),
+            ("volume", |b| b.load_volume_meta().map(|_| ())),
+        ] {
+            let (tables, queries) = test_paginated_owner_tables(MAX_OWNER_SCAN_PAGES, true);
+            let backend = TableUserStateBackend::new(tables);
+            let err = call(&backend).expect_err("truncated owner scan must fail closed");
+            assert!(
+                matches!(err, Error::ResourceExhausted(ref msg) if msg.contains("page cap")),
+                "{label}: expected ResourceExhausted page-cap error, got {err:?}"
+            );
+            assert_eq!(
+                queries.load(Ordering::SeqCst),
+                MAX_OWNER_SCAN_PAGES,
+                "{label}: scan must stop at MAX_OWNER_SCAN_PAGES"
+            );
+        }
     }
 }
