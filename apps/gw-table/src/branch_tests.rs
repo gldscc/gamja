@@ -5,7 +5,7 @@ use crate::{
     branch::{TableBranchPort, parse_table_branch_context},
     coordinator_2pc::{PartitionExecutor, TransactCoordinator},
     error::{DynamoError, DynamoErrorCode},
-    gateway::GatewayApp,
+    gateway::{GatewayApp, GatewayLimits},
     mapper::{TableControlPlane, dispatch_target},
     test_support::{StubPort, make_schema, make_verifier, split_dir, test_adm},
     vector::{VectorGatewayBackend, handle_target_query_vectors, hybrid},
@@ -413,8 +413,7 @@ fn branch_context_validation_and_mapper_vector_isolation() {
         b,
         adm,
         make_verifier(false, None),
-        1 << 20,
-        Duration::from_secs(5),
+        GatewayLimits::new(1 << 20, Duration::from_secs(5)),
     );
 }
 
