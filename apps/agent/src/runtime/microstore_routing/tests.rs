@@ -266,7 +266,7 @@ fn multidisk_tables_route_ddl_crud_directory_split_and_platform_ensure_without_p
 
     // TableSplitPort export/import routes deterministically to shard[1].
     let snap_bytes = router.export_range_snapshot(tid1, &[], None)?;
-    assert_eq!(router.import_range_snapshot(&snap_bytes, 0)?, 1);
+    assert_eq!(router.import_range_snapshot(&snap_bytes, 1)?, 1);
 
     // PlatformTableEnsurePort allocates across shards and stays idempotent.
     let pk_only = || KeySchema {

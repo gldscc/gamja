@@ -395,3 +395,105 @@ fn split_retired_op_watermark_blocks_delayed_first_seal_and_stale_target_import_
     ));
     Ok(())
 }
+
+#[test]
+fn split_target_binding_blocks_delayed_aborted_page_before_replacement_seal() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let src_path = dir.path().join("src-target-bind.img");
+    let dst_path = dir.path().join("dst-target-bind.img");
+    let src = TableEngine::new_for_test(open_store(&src_path));
+    let dst = TableEngine::new_for_test(open_store(&dst_path));
+    let tid = TableId(6125);
+    let schema = full_schema(tid, "target-bind-guard", QuantizationKind::Float32, 4, 4);
+    src.create_table(&schema)?;
+    dst.create_table(&schema)?;
+
+    for k in ["a", "n", "z"] {
+        put_tagged(&src, tid, k, 1, "v1")?;
+    }
+    let m = KeyScalar::String("m".into()).encode_order_key()?;
+
+    // Op 10 exports a warm-copy page (contains n="v1", z="v1"; absent w) and binds target `dst`.
+    let (op10_page, next) = src.export_range_snapshot_page(tid, &m, None, None, 4 * 1024 * 1024)?;
+    assert!(next.is_none());
+    assert_eq!(dst.import_range_snapshot_for_op(&op10_page, 10)?, 2);
+    assert_eq!(dst.split_state(tid)?.owner_token, 10);
+
+    // Op 10 aborts in Preparing on `src` only; `dst` is never contacted during abort.
+    src.seal_split_range(&SplitSealReq::conditional(tid, vec![], None, 10, 0).with_op_id(10))?;
+    assert_eq!(dst.split_state(tid)?.owner_token, 10);
+    assert_eq!(dst.split_state(tid)?.retired_op_watermark, 0);
+
+    // Source mutates before replacement op 20: update `n` -> "v2", insert `w` = "v2", delete `z`.
+    put_tagged(&src, tid, "n", 1, "v2")?;
+    put_tagged(&src, tid, "w", 1, "v2")?;
+    del(&src, tid, tkey("z", Some(1)))?;
+
+    // Replacement op 20 fences `src` and runs catch-up import on the same target `dst`,
+    // superseding aborted op 10 and binding `dst` to op 20.
+    src.seal_split_range(
+        &SplitSealReq::conditional(tid, vec![], Some(m.clone()), 0, 20).with_op_id(20),
+    )?;
+    let (op20_page, next2) =
+        src.export_range_snapshot_page(tid, &m, None, None, 4 * 1024 * 1024)?;
+    assert!(next2.is_none());
+    assert_eq!(dst.import_range_snapshot_for_op(&op20_page, 20)?, 2);
+    let dst_state = dst.split_state(tid)?;
+    assert_eq!(dst_state.owner_token, 20);
+    assert_eq!(dst_state.retired_op_watermark, 10);
+
+    // Delayed page from aborted op 10 arriving AFTER op 20 catch-up and BEFORE op 20 target seal
+    // MUST fail closed and MUST NOT overwrite `n`, delete `w` via absence reconciliation, or
+    // resurrect `z`.
+    assert!(matches!(
+        dst.import_range_snapshot_for_op(&op10_page, 10),
+        Err(Error::Conflict(_))
+    ));
+    assert!(matches!(
+        dst.seal_split_range(&SplitSealReq::target_seal(tid, m.clone(), None, 10)),
+        Err(Error::Conflict(_))
+    ));
+    // Guarded engine entry point rejects op_id == 0 fail-closed.
+    assert!(matches!(
+        dst.import_range_snapshot_for_op(&op10_page, 0),
+        Err(Error::InvalidArgument(_))
+    ));
+
+    // Binding survives target restart before op 20 target seal.
+    drop(dst);
+    let dst = TableEngine::new_for_test(open_store(&dst_path));
+    assert_eq!(dst.split_state(tid)?.owner_token, 20);
+    assert!(matches!(
+        dst.import_range_snapshot_for_op(&op10_page, 10),
+        Err(Error::Conflict(_))
+    ));
+
+    // Replacement op 20 seals `dst` and publishes exact post-catch-up rows (`n="v2"`, `w="v2"`).
+    dst.seal_split_range(&SplitSealReq::target_seal(tid, m, None, 20))?;
+    let sealed = dst.split_state(tid)?;
+    assert_eq!(sealed.owner_token, 0);
+    assert_eq!(sealed.retired_op_watermark, 20);
+    let rows = dst.scan(&scan_req(tid, 16))?.items;
+    let by_pk: BTreeMap<String, String> = rows
+        .into_iter()
+        .map(|it| {
+            let pk = match it.get("pk") {
+                Some(AttributeValue::S(s)) => s.clone(),
+                other => panic!("unexpected pk: {other:?}"),
+            };
+            let tag = match it.get("tag") {
+                Some(AttributeValue::S(s)) => s.clone(),
+                other => panic!("unexpected tag: {other:?}"),
+            };
+            (pk, tag)
+        })
+        .collect();
+    assert_eq!(
+        by_pk,
+        BTreeMap::from([
+            ("n".to_string(), "v2".to_string()),
+            ("w".to_string(), "v2".to_string()),
+        ])
+    );
+    Ok(())
+}

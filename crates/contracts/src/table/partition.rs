@@ -225,7 +225,7 @@ pub struct SplitSealReq {
     pub expected_owner_token: Option<u64>,
     /// Owner token to persist on the fence (`0` = steady-state unowned, `> 0` = active split op).
     pub owner_token: u64,
-    /// Monotonic split operation identity (`0` = unguarded direct test seal, `> 0` = controller op).
+    /// Monotonic split operation identity (`0` = local/test-only unguarded seal, `> 0` = RPC/controller op).
     pub op_id: u64,
 }
 
@@ -242,7 +242,8 @@ impl SplitSealReq {
         }
     }
 
-    /// Guarded steady-state target seal bound to split operation `op_id` (`owner_token = 0`).
+    /// Guarded steady-state target seal bound to split operation `op_id` (`owner_token = 0`),
+    /// requiring the target to currently be owned by `op_id` (or already retired by `op_id`).
     pub fn target_seal(
         table_id: TableId,
         start_pk: Vec<u8>,
@@ -253,7 +254,7 @@ impl SplitSealReq {
             table_id,
             start_pk,
             end_pk,
-            expected_owner_token: Some(0),
+            expected_owner_token: Some(op_id),
             owner_token: 0,
             op_id,
         }

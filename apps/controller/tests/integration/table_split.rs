@@ -126,14 +126,33 @@ impl TableSplitPort for MockTableAgent {
     fn import_range_snapshot(&self, _: &[u8], op_id: u64) -> Result<usize> {
         let mut g = self.0.lock();
         if op_id > 0 {
-            if op_id <= g.retired_op_watermark {
+            let tid = g.synced.last().copied();
+            let (owner_token, retired_op_watermark, current_range) = tid
+                .and_then(|id| g.table_fences.get(&id).cloned())
+                .unwrap_or((
+                    g.owner_token,
+                    g.retired_op_watermark,
+                    g.current_range.clone(),
+                ));
+            if op_id <= retired_op_watermark {
                 return Err(split_fence_token_mismatch_error(
                     op_id,
-                    g.retired_op_watermark,
+                    retired_op_watermark,
                 ));
             }
-            if g.owner_token != 0 && g.owner_token != op_id {
-                return Err(split_fence_token_mismatch_error(op_id, g.owner_token));
+            if owner_token > op_id {
+                return Err(split_fence_token_mismatch_error(op_id, owner_token));
+            }
+            let next_retired = if owner_token != 0 && owner_token < op_id {
+                retired_op_watermark.max(owner_token)
+            } else {
+                retired_op_watermark
+            };
+            g.owner_token = op_id;
+            g.retired_op_watermark = next_retired;
+            if let Some(id) = tid {
+                g.table_fences
+                    .insert(id, (op_id, next_retired, current_range));
             }
         }
         g.imported += 1;
@@ -757,13 +776,12 @@ fn split_outcome_unknown_reconcile_prevents_split_brain_and_permanent_fence() ->
         })
         .unwrap()
         .into_result()?;
-    src_a.seal_split_range(&SplitSealReq::conditional(
-        TableId(613),
-        vec![],
-        Some(b"m".to_vec()),
-        0,
-        701,
-    ))?;
+    src_a.seal_split_range(
+        &SplitSealReq::conditional(TableId(613), vec![], Some(b"m".to_vec()), 0, 701)
+            .with_op_id(701),
+    )?;
+    dst_a.0.lock().synced.push(TableId(613));
+    dst_a.import_range_snapshot(b"MOCKSNAP", 701)?;
     src_a.0.lock().purge_pages_remaining = 2; // 3 total purge pages required!
 
     let flipped_dir = PartitionDirectorySnapshot {
@@ -1048,6 +1066,8 @@ fn paused_old_reconciliation_cannot_clobber_subsequent_split_on_old_target() -> 
         &SplitSealReq::conditional(TableId(616), vec![], Some(b"m".to_vec()), 0, 801)
             .with_op_id(801),
     )?;
+    dst_agent.0.lock().synced.push(TableId(616));
+    dst_agent.import_range_snapshot(b"MOCKSNAP", 801)?;
     let dir2 = PartitionDirectorySnapshot {
         table_id: TableId(616),
         epoch: 2,

@@ -17,7 +17,60 @@ use contracts::{
 };
 use model::Result;
 
-/// Verifies that an import for `op_id` is neither retired nor conflicting with another active op.
+/// Binds a target partition's `SplitFenceState` to `op_id` before importing snapshot pages,
+/// rejecting retired or superseded operations and retiring any older unsealed import owner.
+/// Returns `Ok(true)` when `fence` must be persisted.
+pub(super) fn bind_split_import_fence(
+    fence: &mut SplitFenceState,
+    op_id: u64,
+    target_epoch: u64,
+    start_pk: &[u8],
+    end_pk: Option<&[u8]>,
+    existed: bool,
+) -> Result<bool> {
+    if op_id == 0 {
+        if !existed || (fence.epoch < target_epoch && fence.owner_token == 0) {
+            fence.epoch = target_epoch.max(fence.epoch);
+            fence.start_pk = start_pk.to_vec();
+            fence.end_pk = end_pk.map(<[u8]>::to_vec);
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+    if op_id <= fence.retired_op_watermark {
+        return Err(split_fence_token_mismatch_error(
+            op_id,
+            fence.retired_op_watermark,
+        ));
+    }
+    if fence.owner_token > op_id {
+        return Err(split_fence_token_mismatch_error(op_id, fence.owner_token));
+    }
+    let next_epoch = target_epoch.max(fence.epoch);
+    let next_retired = if fence.owner_token != 0 && fence.owner_token < op_id {
+        fence.retired_op_watermark.max(fence.owner_token)
+    } else {
+        fence.retired_op_watermark
+    };
+    let range_matches = fence.start_pk.as_slice() == start_pk && fence.end_pk.as_deref() == end_pk;
+    if existed
+        && fence.owner_token == op_id
+        && fence.retired_op_watermark == next_retired
+        && fence.epoch == next_epoch
+        && range_matches
+    {
+        return Ok(false);
+    }
+    fence.epoch = next_epoch;
+    fence.owner_token = op_id;
+    fence.retired_op_watermark = next_retired;
+    fence.start_pk = start_pk.to_vec();
+    fence.end_pk = end_pk.map(<[u8]>::to_vec);
+    Ok(true)
+}
+
+/// Verifies that an import transaction (row batch or reconciliation) for `op_id` still owns
+/// the target fence and has neither been retired nor superseded.
 pub(super) fn check_split_import_fence(fence: &SplitFenceState, op_id: u64) -> Result<()> {
     if op_id == 0 {
         return Ok(());
@@ -28,7 +81,7 @@ pub(super) fn check_split_import_fence(fence: &SplitFenceState, op_id: u64) -> R
             fence.retired_op_watermark,
         ));
     }
-    if fence.owner_token != 0 && fence.owner_token != op_id {
+    if fence.owner_token != op_id {
         return Err(split_fence_token_mismatch_error(op_id, fence.owner_token));
     }
     Ok(())

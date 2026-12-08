@@ -16,7 +16,8 @@ use crate::{
         },
         split_reconcile::{
             ScopedSlabPin, SplitReconcileWindow, apply_split_seal_transition,
-            can_forward_slab_row_zero_copy, check_split_import_fence, check_split_purge_fence,
+            bind_split_import_fence, can_forward_slab_row_zero_copy, check_split_import_fence,
+            check_split_purge_fence,
         },
         store_io::scan_snapshot_range,
     },
@@ -179,14 +180,23 @@ impl TableEngine {
         Ok(bytes)
     }
 
-    /// Imports a `GJSPL1` range snapshot page into this `TableEngine` (unguarded `op_id = 0`).
+    /// Imports a `GJSPL1` range snapshot page into this `TableEngine` (local/test-only entry point).
     pub fn import_range_snapshot(&self, bytes: &[u8]) -> Result<usize> {
-        self.import_range_snapshot_for_op(bytes, 0)
+        self.import_range_snapshot_inner(bytes, 0)
     }
 
-    /// Imports a `GJSPL1` range snapshot page guarded by monotonic split `op_id`, registering the
-    /// schema if needed and projecting Primary rows + LSIs + TTL + `vec_delta` in bounded batches.
+    /// Imports a `GJSPL1` range snapshot page guarded by nonzero monotonic split `op_id`,
+    /// binding target ownership before projecting rows + secondary indexes + reconciliation.
     pub fn import_range_snapshot_for_op(&self, bytes: &[u8], op_id: u64) -> Result<usize> {
+        if op_id == 0 {
+            return Err(Error::InvalidArgument(
+                "split import requires a nonzero op_id".into(),
+            ));
+        }
+        self.import_range_snapshot_inner(bytes, op_id)
+    }
+
+    fn import_range_snapshot_inner(&self, bytes: &[u8], op_id: u64) -> Result<usize> {
         let parsed = decode_split_snapshot(bytes)?;
         let table_id = parsed.schema.id;
         let ctx = WriteContext {
@@ -207,22 +217,19 @@ impl TableEngine {
         let split_key = keys::meta_key(table_id, b"split_state")?;
         self.execute_write_tx(table_id, &ctx, |tx| {
             let existing_raw = tx.get(&split_key)?;
-            let existing = match existing_raw.as_deref() {
+            let mut fence = match existing_raw.as_deref() {
                 Some(raw) => SplitFenceState::decode(raw)?,
                 None => SplitFenceState::default(),
             };
-            check_split_import_fence(&existing, op_id)?;
-            if existing_raw.is_none()
-                || (existing.epoch < target_epoch && existing.owner_token == 0)
-            {
-                let updated = SplitFenceState {
-                    epoch: target_epoch.max(existing.epoch),
-                    owner_token: existing.owner_token,
-                    retired_op_watermark: existing.retired_op_watermark,
-                    start_pk: parsed.start_pk.clone(),
-                    end_pk: parsed.end_pk.clone(),
-                };
-                tx.put(&split_key, &updated.encode()?)?;
+            if bind_split_import_fence(
+                &mut fence,
+                op_id,
+                target_epoch,
+                &parsed.start_pk,
+                parsed.end_pk.as_deref(),
+                existing_raw.is_some(),
+            )? {
+                tx.put(&split_key, &fence.encode()?)?;
             }
             Ok(())
         })?;
