@@ -152,12 +152,7 @@ pub fn inspect_devices(config_path: &Path) -> Result<String> {
             }
         }
     }
-    let mut all_paths = cfg.devices.clone();
-    for cand in cfg.all_join_candidates() {
-        if !all_paths.contains(&cand) {
-            all_paths.push(cand);
-        }
-    }
+    let all_paths = cfg.inspection_paths();
     let candidates: Vec<_> = all_paths
         .iter()
         .map(|path| {
