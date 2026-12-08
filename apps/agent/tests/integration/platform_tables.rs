@@ -314,7 +314,7 @@ fn guardrail_b_noisy_neighbor_budget_and_credit_saturation_never_starves_platfor
     drop(pool::Pool::create_image(&img, 64 << 20, Limits::default())?);
 
     let limits = Limits::default();
-    let owner = Arc::new(Owner::open_for_serving(&[img], None, limits)?);
+    let owner = Arc::new(Owner::open_for_serving(&[img], limits)?);
     let runtime = TableRuntime::open(
         owner.raw_store(),
         owner.runtime().clone(),

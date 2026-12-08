@@ -4,14 +4,14 @@
 use crate::config::AgentConfig;
 use model::{Result, time::now_ms};
 use pool::{
-    DownsampleReport, MicroStoreRouter, TelemetryRingBuffer, TelemetryRollupStore, TelemetrySample,
+    DownsampleReport, MicroStoreRouter, MicroStoreShard, TelemetryRingBuffer, TelemetryRollupStore,
+    TelemetrySample,
 };
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
     sync::Arc,
 };
-use volume::Store;
 
 /// Aggregated disk capacity/usage totals across all unique [`MicroStoreRouter`] shard stores.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -34,8 +34,7 @@ impl AgentTelemetryEngine {
     pub fn open(config: &AgentConfig, router: Arc<MicroStoreRouter>) -> Result<Self> {
         let state_dir = resolve_telemetry_state_dir(config);
         let ring = Arc::new(TelemetryRingBuffer::open(&state_dir)?);
-        let primary_store = Arc::clone(&router.primary_shard().store);
-        let rollups = Arc::new(TelemetryRollupStore::new(primary_store, ring.clone()));
+        let rollups = Arc::new(router.primary_shard().telemetry_rollup_store(ring.clone()));
         Ok(Self {
             state_dir,
             router,
@@ -56,23 +55,23 @@ impl AgentTelemetryEngine {
         &self.rollups
     }
 
-    fn unique_stores(&self) -> Vec<Arc<Store>> {
+    fn unique_shards(&self) -> Vec<Arc<MicroStoreShard>> {
         let mut seen = BTreeSet::new();
-        let mut stores = Vec::new();
+        let mut shards = Vec::new();
         for shard in self.router.shards().iter() {
-            if seen.insert(shard.store.id()) {
-                stores.push(Arc::clone(&shard.store));
+            if seen.insert(shard.store_id()) {
+                shards.push(Arc::clone(shard));
             }
         }
-        stores
+        shards
     }
 
     /// Aggregate total, used, and available disk bytes across ALL mounted `MicroStoreRouter` shards.
     pub fn aggregate_disk_bytes(&self) -> Result<AggregatedDiskBytes> {
         let mut total_bytes = 0u64;
         let mut used_bytes = 0u64;
-        for store in self.unique_stores() {
-            let stats = store.nonblocking_probe_stats()?;
+        for shard in self.unique_shards() {
+            let stats = shard.nonblocking_probe_stats()?;
             for dev in stats.devices {
                 total_bytes = total_bytes.saturating_add(dev.capacity);
                 used_bytes = used_bytes.saturating_add(dev.committed_tail.min(dev.capacity));
@@ -104,10 +103,10 @@ impl AgentTelemetryEngine {
         let mut disk_total_bytes = 0u64;
         let mut disk_used_bytes = 0u64;
 
-        for store in self.unique_stores() {
-            let io = store.telemetry();
-            let mem = store.memory_telemetry();
-            let activity = store.activity();
+        for shard in self.unique_shards() {
+            let io = shard.telemetry();
+            let mem = shard.memory_telemetry();
+            let activity = shard.activity();
             reads = reads.saturating_add(io.reads);
             writes = writes.saturating_add(io.writes);
             read_bytes = read_bytes.saturating_add(io.read_bytes);
@@ -115,7 +114,7 @@ impl AgentTelemetryEngine {
             errors = errors.saturating_add(io.errors);
             cache_hits = cache_hits.saturating_add(mem.cache.hits_total);
             transactions = transactions.saturating_add(activity.transactions as u64);
-            if let Ok(stats) = store.nonblocking_probe_stats() {
+            if let Ok(stats) = shard.nonblocking_probe_stats() {
                 for dev in stats.devices {
                     disk_total_bytes = disk_total_bytes.saturating_add(dev.capacity);
                     disk_used_bytes =

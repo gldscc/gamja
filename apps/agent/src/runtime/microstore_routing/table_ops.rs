@@ -81,18 +81,13 @@ impl MicroStoreTableRouter {
     /// Spawn bounded node-wide background workers (`TtlReaper`, `SpfreshMaintainer`,
     /// `GsiApplier`, `AutoRagWorker`) iterating all healthy [`pool::MicroStoreShard`]s.
     pub fn spawn_workers(self: &Arc<Self>, supervisor: &TaskSupervisor) -> Result<()> {
-        let lease_store = self
-            .router
-            .shards()
-            .first()
-            .map(|s| Arc::clone(&s.store))
-            .ok_or_else(|| {
-                model::Error::ResourceExhausted("no micro-store shard available".into())
-            })?;
+        let lease_shard = self.router.shards().first().cloned().ok_or_else(|| {
+            model::Error::ResourceExhausted("no micro-store shard available".into())
+        })?;
 
         let ttl_interval = self.config.ttl_reap_interval;
         if !ttl_interval.is_zero() {
-            let lease = lease_store.reserve_memory(TABLE_WORKER_STATE_BYTES)?;
+            let lease = lease_shard.reserve_memory(TABLE_WORKER_STATE_BYTES)?;
             let router = Arc::clone(self);
             let worker = SupervisedWorker::spawn("gamja-tbl-ttl", move |signal| {
                 run_sharded_loop(signal, ttl_interval, lease, || {
@@ -104,7 +99,7 @@ impl MicroStoreTableRouter {
 
         let vec_interval = self.config.vector_compact_interval;
         if !vec_interval.is_zero() {
-            let lease = lease_store.reserve_memory(TABLE_WORKER_STATE_BYTES)?;
+            let lease = lease_shard.reserve_memory(TABLE_WORKER_STATE_BYTES)?;
             let router = Arc::clone(self);
             let worker = SupervisedWorker::spawn("gamja-tbl-vec", move |signal| {
                 run_sharded_loop(signal, vec_interval, lease, || {
@@ -116,7 +111,7 @@ impl MicroStoreTableRouter {
 
         let gsi_interval = self.config.gsi_apply_interval;
         if !gsi_interval.is_zero() {
-            let lease = lease_store.reserve_memory(TABLE_WORKER_STATE_BYTES)?;
+            let lease = lease_shard.reserve_memory(TABLE_WORKER_STATE_BYTES)?;
             let router = Arc::clone(self);
             let worker = SupervisedWorker::spawn("gamja-tbl-gsi", move |signal| {
                 run_sharded_loop(signal, gsi_interval, lease, || {
@@ -128,7 +123,7 @@ impl MicroStoreTableRouter {
 
         let rag_interval = auto_rag_interval(self.config.auto_rag_poll_interval);
         if !rag_interval.is_zero() {
-            let lease = lease_store.reserve_memory(TABLE_WORKER_STATE_BYTES)?;
+            let lease = lease_shard.reserve_memory(TABLE_WORKER_STATE_BYTES)?;
             let router = Arc::clone(self);
             let wake_signal = self.auto_rag_wake.clone();
             supervisor.spawn_with_signal("gamja-tbl-rag", wake_signal, move |signal| {
@@ -154,11 +149,11 @@ impl MicroStoreTableRouter {
 
     /// Aggregate `:9090` / `/v1/agent/telemetry` [`TableTelemetryMetrics`] across all healthy shards.
     pub fn telemetry_snapshot(&self, rpc_table: TableTelemetryMetrics) -> TableTelemetryMetrics {
-        let Ok(engines) = self.all_shard_engines() else {
-            return rpc_table;
-        };
-        let mut iter = engines.into_iter();
+        let mut iter = self.all_shard_engines().unwrap_or_default().into_iter();
         let Some(first) = iter.next() else {
+            let mut rpc_table = rpc_table;
+            (rpc_table.vector_segments, rpc_table.vector_segment_bytes) =
+                self.cached_vector_inventory();
             return rpc_table;
         };
         let mut combined = first.telemetry_snapshot(rpc_table);
@@ -167,6 +162,24 @@ impl MicroStoreTableRouter {
             merge_table_telemetry(&mut combined, part);
         }
         combined
+    }
+
+    fn cached_vector_inventory(&self) -> (u64, u64) {
+        let engines = self.engines.lock();
+        self.router
+            .shards()
+            .iter()
+            .filter_map(|shard| engines.get(&shard.shard_id))
+            .map(|rt| rt.metrics().vector_inventory_totals())
+            .fold(
+                (0u64, 0u64),
+                |(segments, bytes), (shard_segments, shard_bytes)| {
+                    (
+                        segments.saturating_add(shard_segments),
+                        bytes.saturating_add(shard_bytes),
+                    )
+                },
+            )
     }
 }
 

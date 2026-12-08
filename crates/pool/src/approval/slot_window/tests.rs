@@ -262,7 +262,7 @@ impl SharedViewsHarness {
             (inode, access)
         };
         let bound =
-            Pool::open_shared::<ViewCmd, 4>(std::slice::from_ref(&image), None, Limits::default())?;
+            Pool::open_shared::<ViewCmd, 4>(std::slice::from_ref(&image), Limits::default())?;
         let files = bound.pool.filesystem(FILES_DS, false)?;
         let block_owner =
             crate::block::NativeBlockShard::new_for_test(bound.pool.store.clone(), ShardId(2));

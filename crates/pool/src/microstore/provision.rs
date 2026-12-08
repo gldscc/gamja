@@ -5,12 +5,7 @@ use crate::{Pool, approval::Owner};
 use contracts::replication::ReplicaId;
 use model::{Error, Result};
 use replication::slab::SlabFabric;
-use std::{
-    collections::BTreeSet,
-    fs,
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{collections::BTreeSet, fs, path::PathBuf, sync::Arc};
 use volume::{
     Limits, Store, StoreRuntimeProfile,
     budget::{MemoryBudget, with_shared_budget},
@@ -19,26 +14,16 @@ use volume::{
 
 /// Open (for `count == 1 && !auto_create_single`, fail-closed without implicit formatting) or
 /// open/provision (for `count > 1` or explicit `microstore_disks`) Shard `0`'s backing [`Store`]
-/// and optional approval directory under the shared node-wide [`MemoryBudget`].
+/// under the shared node-wide [`MemoryBudget`].
 pub fn open_primary_shard_store(
     config: &MicroStoreConfig,
     disk: &DiskSpec,
     image_capacity: u64,
     memory_budget: &Arc<MemoryBudget>,
     auto_create_single: bool,
-) -> Result<(Arc<Store>, Option<PathBuf>)> {
+) -> Result<Arc<Store>> {
     config.validate()?;
     let count = config.shard_count_for(disk)?;
-    let approval_dir = config
-        .approval_root
-        .as_ref()
-        .map(|root| -> Result<PathBuf> {
-            fs::create_dir_all(root)?;
-            let dir = root.join(&disk.disk_id).join("shard-000");
-            fs::create_dir_all(&dir)?;
-            Ok(dir)
-        })
-        .transpose()?;
     let targets = resolve_shard_targets(disk.control_path.clone(), disk.devices.clone(), count)?;
     let paths = targets.first().ok_or_else(|| {
         Error::InvalidArgument("micro-store shard targets must not be empty".into())
@@ -53,7 +38,6 @@ pub fn open_primary_shard_store(
         } else {
             open_or_create_store(
                 paths,
-                approval_dir.as_deref(),
                 image_capacity,
                 config.limits.clone(),
                 &config.runtime_profile,
@@ -61,7 +45,7 @@ pub fn open_primary_shard_store(
         }
     })?;
     crate::owner::lifecycle::approve_store_backings(&store)?;
-    Ok((store, approval_dir))
+    Ok(store)
 }
 
 pub(super) fn open_disk_shards(
@@ -80,33 +64,15 @@ pub(super) fn open_disk_shards(
     let media_class = disk.media_class;
     let mut disk_id = disk.disk_id;
 
-    let disk_approval_root = config
-        .approval_root
-        .as_ref()
-        .map(|root| -> Result<PathBuf> {
-            fs::create_dir_all(root)?;
-            let disk_dir = root.join(&disk_id);
-            fs::create_dir_all(&disk_dir)?;
-            Ok(disk_dir)
-        })
-        .transpose()?;
-
     let targets = resolve_shard_targets(disk.control_path, disk.devices, count)?;
     for (local_idx, paths) in targets.into_iter().enumerate().skip(start_idx) {
         let shard_id = id_cursor;
         id_cursor = id_cursor.checked_add(1).ok_or(Error::ResourceExhausted(
             "micro-store shard_id overflow".into(),
         ))?;
-        let approval_dir = disk_approval_root
-            .as_ref()
-            .map(|dir| dir.join(format!("shard-{local_idx:03}")));
-        if let Some(dir) = &approval_dir {
-            fs::create_dir_all(dir)?;
-        }
         let owner = with_shared_budget(memory_budget, || {
             open_or_create_owner(
                 &paths,
-                approval_dir.as_deref(),
                 image_capacity,
                 config.limits.clone(),
                 fabric.cloned(),
@@ -192,7 +158,6 @@ fn resolve_shard_targets(
 
 fn open_or_create_store(
     paths: &[PathBuf],
-    approval_dir: Option<&Path>,
     image_capacity: u64,
     limits: Limits,
     profile: &StoreRuntimeProfile,
@@ -211,12 +176,7 @@ fn open_or_create_store(
                 Ok(store) => Ok(store),
                 Err(_) if paths.len() == 1 => {
                     let group = Group::format_self_contained_raw_if_blank(primary)?;
-                    let pool = Pool::initialize_with_fabric(
-                        group,
-                        approval_dir.map(Path::to_path_buf),
-                        limits.clone(),
-                        None,
-                    )?;
+                    let pool = Pool::initialize_with_fabric(group, limits.clone(), None)?;
                     drop(pool);
                     Pool::open_store_with_profile(Group::open(paths)?, limits, profile)
                 }
@@ -233,12 +193,7 @@ fn open_or_create_store(
                 fs::create_dir_all(parent)?;
             }
             let group = Group::create_self_contained_image(primary, image_capacity)?;
-            let pool = Pool::initialize_with_fabric(
-                group,
-                approval_dir.map(Path::to_path_buf),
-                limits.clone(),
-                None,
-            )?;
+            let pool = Pool::initialize_with_fabric(group, limits.clone(), None)?;
             drop(pool);
             Pool::open_store_with_profile(Group::open(paths)?, limits, profile)
         }
@@ -248,7 +203,6 @@ fn open_or_create_store(
 
 fn open_or_create_owner(
     paths: &[PathBuf],
-    approval_dir: Option<&Path>,
     image_capacity: u64,
     limits: Limits,
     fabric: Option<Arc<SlabFabric>>,
@@ -261,11 +215,10 @@ fn open_or_create_owner(
     };
     match fs::metadata(primary) {
         Ok(meta) if meta.is_file() => {
-            Owner::open_for_serving_with_profile(paths, approval_dir, limits, fabric, profile)
+            Owner::open_for_serving_with_profile(paths, limits, fabric, profile)
         }
         Ok(_) => match Owner::open_for_serving_with_profile(
             paths,
-            approval_dir,
             limits.clone(),
             fabric.clone(),
             profile,
@@ -273,14 +226,9 @@ fn open_or_create_owner(
             Ok(owner) => Ok(owner),
             Err(_) if paths.len() == 1 => {
                 let group = Group::format_self_contained_raw_if_blank(primary)?;
-                let pool = Pool::initialize_with_fabric(
-                    group,
-                    approval_dir.map(Path::to_path_buf),
-                    limits.clone(),
-                    fabric.clone(),
-                )?;
+                let pool = Pool::initialize_with_fabric(group, limits.clone(), fabric.clone())?;
                 drop(pool);
-                Owner::open_for_serving_with_profile(paths, approval_dir, limits, fabric, profile)
+                Owner::open_for_serving_with_profile(paths, limits, fabric, profile)
             }
             Err(err) => Err(err),
         },
@@ -294,14 +242,9 @@ fn open_or_create_owner(
                 fs::create_dir_all(parent)?;
             }
             let group = Group::create_self_contained_image(primary, image_capacity)?;
-            let pool = Pool::initialize_with_fabric(
-                group,
-                approval_dir.map(Path::to_path_buf),
-                limits.clone(),
-                fabric.clone(),
-            )?;
+            let pool = Pool::initialize_with_fabric(group, limits.clone(), fabric.clone())?;
             drop(pool);
-            Owner::open_for_serving_with_profile(paths, approval_dir, limits, fabric, profile)
+            Owner::open_for_serving_with_profile(paths, limits, fabric, profile)
         }
         Err(err) => Err(err.into()),
     }

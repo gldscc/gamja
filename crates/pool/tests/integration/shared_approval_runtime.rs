@@ -40,7 +40,7 @@ fn runtime_objects_checkpoint_split_condvar_and_concurrent_settlement() -> Resul
             ..Limits::default()
         };
         let image = create_image(dir.path(), "split.img", 32 << 20, limits.clone())?;
-        let runtime = Owner::open_for_serving(&[image], None, limits)?.into_runtime();
+        let runtime = Owner::open_for_serving(&[image], limits)?.into_runtime();
         let workers = Workers::start(&runtime, 2, false);
         let shard = ShardId(1);
         let access = Access {
@@ -143,7 +143,7 @@ fn runtime_objects_checkpoint_split_condvar_and_concurrent_settlement() -> Resul
         }
     }
 
-    let runtime = Owner::open_for_serving(&paths, None, limits.clone())?.into_runtime();
+    let runtime = Owner::open_for_serving(&paths, limits.clone())?.into_runtime();
     let workers = Workers::start(&runtime, 2, false);
     let objects = runtime.user_objects();
     assert!(matches!(
@@ -312,7 +312,7 @@ fn runtime_objects_checkpoint_split_condvar_and_concurrent_settlement() -> Resul
         .drain(Duration::from_secs(5))?;
 
     let cont_img = create_image(dir.path(), "contention.img", 32 << 20, limits.clone())?;
-    let runtime = Owner::open_for_serving(&[cont_img], None, limits.clone())?.into_runtime();
+    let runtime = Owner::open_for_serving(&[cont_img], limits.clone())?.into_runtime();
     let workers = Workers::start(&runtime, 2, true);
     let objects = runtime.user_objects();
     let credits = Credits::new(4, limits.memory_bytes, limits.max_transfer_bytes, [true; 3])?;
@@ -380,7 +380,7 @@ fn filesystem_and_block_approval_support_projections_cold_sweep_and_shared_reloc
     {
         let image = create_image(dir.path(), "fs.img", 32 << 20, limits.clone())?;
         let paths = [image];
-        let runtime = Owner::open_for_serving(&paths, None, limits.clone())?.into_runtime();
+        let runtime = Owner::open_for_serving(&paths, limits.clone())?.into_runtime();
         let workers = Workers::start(&runtime, 2, false);
         let files = runtime.filesystem(DATASET, true)?;
         let count_with_files = Arc::strong_count(&runtime);
@@ -447,7 +447,7 @@ fn filesystem_and_block_approval_support_projections_cold_sweep_and_shared_reloc
         workers.shutdown()?;
         drop(runtime);
 
-        let runtime = Owner::open_for_serving(&paths, None, limits.clone())?.into_runtime();
+        let runtime = Owner::open_for_serving(&paths, limits.clone())?.into_runtime();
         let files = runtime.filesystem(DATASET, false)?;
         let mut replayed = [0u8; 11];
         assert_eq!(files.read(inode, 0, &mut replayed)?, 11);
@@ -464,8 +464,8 @@ fn filesystem_and_block_approval_support_projections_cold_sweep_and_shared_reloc
         create_image(dir.path(), "src.img", 32 << 20, limits.clone())?,
         create_image(dir.path(), "dst.img", 32 << 20, limits.clone())?,
     );
-    let src_rt = Owner::open_for_serving(&[src_path], None, limits.clone())?.into_runtime();
-    let dst_rt = Owner::open_for_serving(&[dst_path], None, limits)?.into_runtime();
+    let src_rt = Owner::open_for_serving(&[src_path], limits.clone())?.into_runtime();
+    let dst_rt = Owner::open_for_serving(&[dst_path], limits)?.into_runtime();
     let (src_workers, dst_workers) = (
         Workers::start(&src_rt, 2, true),
         Workers::start(&dst_rt, 2, true),
@@ -619,11 +619,14 @@ fn owner_open_for_serving_offline_pool_drain_guard_and_device_replacement_rules(
     let image = create_image(dir.path(), "owner.img", 768 << 20, limits.clone())?;
     let paths = [image];
 
-    let shared = Owner::open_for_serving(&paths, None, limits.clone())?;
-    assert!(matches!(
-        shared.validate_device_replacement(0),
-        Err(Error::Conflict(_))
-    ));
+    let shared = Owner::open_for_serving(&paths, limits.clone())?;
+    let err0 = shared
+        .validate_device_replacement(0)
+        .expect_err("device 0 replacement must fail closed");
+    assert!(
+        matches!(&err0, Error::Conflict(msg) if msg.contains("BlockContainer") && !msg.contains("metadata directory") && !msg.to_ascii_lowercase().contains("offline")),
+        "unexpected device 0 replacement error: {err0}"
+    );
     shared.validate_device_replacement(1)?;
 
     let runtime = shared.runtime().clone();
@@ -672,7 +675,7 @@ fn owner_open_for_serving_offline_pool_drain_guard_and_device_replacement_rules(
     pool::evacuation::remove(&drained, device_id, |_, _| Ok(()))?;
     drop(drained);
 
-    let reopened = Owner::open_for_serving(&paths, None, limits.clone())?;
+    let reopened = Owner::open_for_serving(&paths, limits.clone())?;
     let rt2 = reopened.runtime().clone();
     let workers2 = Workers::start(&rt2, 1, false);
     let obj2 = reopened.user_objects().put_object_bytes(
@@ -691,7 +694,7 @@ fn owner_open_for_serving_offline_pool_drain_guard_and_device_replacement_rules(
     ));
 
     {
-        let settled_owner = Owner::open_for_serving(&paths, None, limits.clone())?;
+        let settled_owner = Owner::open_for_serving(&paths, limits.clone())?;
         let rt3 = settled_owner.runtime().clone();
         while rt3.checkpoint(16)? != 0 {}
         assert_eq!(

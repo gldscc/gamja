@@ -92,12 +92,6 @@ impl MicroStoreBlockRouter {
         self.shard_owner(&shard, block_shard)
     }
 
-    /// Resolve the backing [`volume::Store`] for `volume` via deterministic `VolumeId` routing.
-    pub fn store_for_volume(&self, volume: VolumeId) -> Result<Arc<volume::Store>> {
-        let shard = self.router.shard_for_key_healthy(&volume.0)?;
-        Ok(Arc::clone(&shard.store))
-    }
-
     /// Resolve the backing [`MicroStoreShard`] for `volume`.
     pub fn shard_for_volume(&self, volume: VolumeId) -> Result<Arc<MicroStoreShard>> {
         self.router.shard_for_key_healthy(&volume.0)
@@ -107,7 +101,7 @@ impl MicroStoreBlockRouter {
     fn active_owners(&self) -> Result<Vec<Arc<ApprovedBlock>>> {
         let mut out = Vec::new();
         for ms in self.router.healthy_shards() {
-            for block_shard in pool::block::active_block_shards(&ms.store)? {
+            for block_shard in ms.active_block_shards()? {
                 out.push(self.shard_owner(&ms, block_shard)?);
             }
         }
@@ -138,9 +132,9 @@ impl MicroStoreBlockRouter {
         branch_id: BranchId,
         as_of: Option<AsOfPoint>,
     ) -> Result<pool::block::BlockBranchVolume> {
-        let owner = self.owner_for(volume, shard)?;
-        pool::block::clone_volume_cow_branch(
-            self.store_for_volume(volume)?,
+        let ms = self.shard_for_volume(volume)?;
+        let owner = self.shard_owner(&ms, shard)?;
+        ms.clone_volume_cow_branch(
             shard,
             volume,
             branch_id,
@@ -157,9 +151,9 @@ impl MicroStoreBlockRouter {
         branch_id: BranchId,
         as_of: Option<AsOfPoint>,
     ) -> Result<pool::block::BlockBranchVolume> {
-        let owner = self.owner_for(volume, shard)?;
-        pool::block::open_volume_cow_branch(
-            self.store_for_volume(volume)?,
+        let ms = self.shard_for_volume(volume)?;
+        let owner = self.shard_owner(&ms, shard)?;
+        ms.open_volume_cow_branch(
             shard,
             volume,
             branch_id,
@@ -177,7 +171,7 @@ impl MicroStoreBlockRouter {
         let cap = limit.clamp(1, pool::block::branch::MAX_LIST_BLOCK_VOLUMES);
         let mut out = Vec::new();
         for ms in self.router.healthy_shards() {
-            out.extend(pool::block::list_block_volumes(&ms.store, shard, cap)?);
+            out.extend(ms.list_block_volumes(shard, cap)?);
         }
         out.sort_unstable_by(|a, b| {
             a.volume_id
@@ -196,7 +190,7 @@ impl MicroStoreBlockRouter {
     ) -> Result<Option<BlockVolumeInfo>> {
         volume.validate()?;
         let ms = self.router.shard_for_key_healthy(&volume.0)?;
-        pool::block::get_block_volume(&ms.store, shard, volume)
+        ms.get_block_volume(shard, volume)
     }
 }
 
@@ -206,7 +200,7 @@ impl BlockOwner for MicroStoreBlockRouter {
         self.router
             .healthy_shards()
             .iter()
-            .map(|ms| pool::block::max_io_bytes_for(ms.store.limits()))
+            .map(|ms| pool::block::max_io_bytes_for(ms.store_limits()))
             .min()
             .unwrap_or(MAX_BLOCK_IO_BYTES)
     }

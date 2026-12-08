@@ -53,16 +53,10 @@ impl AgentBranchRpc {
         self.table_router.engine_for_table(table_id)
     }
 
-    fn store_for_volume(&self, volume: VolumeId) -> Result<Arc<volume::Store>> {
+    fn shard_for_volume(&self, volume: VolumeId) -> Result<Arc<pool::MicroStoreShard>> {
         match &self.block_router {
-            Some(router) => router.store_for_volume(volume),
-            None => Ok(Arc::clone(
-                &self
-                    .branch_router
-                    .router()
-                    .shard_for_key_healthy(&volume.0)?
-                    .store,
-            )),
+            Some(router) => router.shard_for_volume(volume),
+            None => self.branch_router.router().shard_for_key_healthy(&volume.0),
         }
     }
 }
@@ -98,7 +92,7 @@ impl BranchRpcHandler for AgentBranchRpc {
                     None => {
                         let mut out = Vec::new();
                         for shard in self.branch_router.router().healthy_shards() {
-                            out.extend(pool::block::list_block_volumes(&shard.store, None, 1024)?);
+                            out.extend(shard.list_block_volumes(None, 1024)?);
                         }
                         out.sort_unstable_by(|a, b| {
                             a.volume_id
@@ -115,8 +109,8 @@ impl BranchRpcHandler for AgentBranchRpc {
                 let vol = match &self.block_router {
                     Some(router) => router.get_volume(None, vol_id)?,
                     None => {
-                        let store = self.store_for_volume(vol_id)?;
-                        pool::block::get_block_volume(&store, None, vol_id)?
+                        let shard = self.shard_for_volume(vol_id)?;
+                        shard.get_block_volume(None, vol_id)?
                     }
                 };
                 Ok(BranchRpcResp::BlockVolume(vol))
@@ -129,9 +123,8 @@ impl BranchRpcHandler for AgentBranchRpc {
                     .ok_or_else(|| Error::InvalidArgument("missing snapshot branch_name".into()))?;
                 let branch_id = BranchId::parse(branch_name)?;
                 let as_of = req.as_of_ms.map(AsOfPoint::TimestampMs);
-                let store = self.store_for_volume(req.source_volume)?;
-                let cloned = pool::block::clone_volume_cow_branch(
-                    store,
+                let shard = self.shard_for_volume(req.source_volume)?;
+                let cloned = shard.clone_volume_cow_branch(
                     req.shard,
                     req.source_volume,
                     branch_id,
@@ -149,9 +142,8 @@ impl BranchRpcHandler for AgentBranchRpc {
             BranchRpcReq::RestoreBlockSnapshot(req) => {
                 let volume = VolumeId::from_hex(&req.volume_id)?;
                 let branch_id = BranchId::parse(&req.branch_id)?;
-                let store = self.store_for_volume(volume)?;
-                let resp =
-                    pool::block::restore_volume_cow_branch(store, req.shard, volume, &branch_id)?;
+                let shard = self.shard_for_volume(volume)?;
+                let resp = shard.restore_volume_cow_branch(req.shard, volume, &branch_id)?;
                 Ok(BranchRpcResp::BlockRestore(resp))
             }
         }

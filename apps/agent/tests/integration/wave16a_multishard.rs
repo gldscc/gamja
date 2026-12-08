@@ -74,13 +74,11 @@ pub(super) struct ReplSpec<'a> {
 pub(super) fn attach_repl(cfg: &mut AgentConfig, spec: ReplSpec<'_>) {
     cfg.identity.replica_id = Some(rid(spec.replica_id));
     let catchup_dir = spec.root.join("clog");
-    let shard_dir = spec.root.join("shards");
     let repl_toml = format!(
-        "replica_id=\"{}\"\ngroup_id=\"{}\"\nrole={:?}\nterm=1\nshard_directory={:?}\ncatchup_directory={:?}\nmax_catchup_bytes=16777216\nrpc_timeout_ms=1000\n[reconcile]\ngrace_window_secs=0\nsweep_interval_ms=0\nverify_checksums_on_scrub=false\n[[peers]]\nreplica_id=\"{}\"\nnode={:?}\nrack={:?}\naddress={:?}\nquorum=true\n",
+        "replica_id=\"{}\"\ngroup_id=\"{}\"\nrole={:?}\nterm=1\ncatchup_directory={:?}\nmax_catchup_bytes=16777216\nrpc_timeout_ms=1000\n[reconcile]\ngrace_window_secs=0\nsweep_interval_ms=0\nverify_checksums_on_scrub=false\n[[peers]]\nreplica_id=\"{}\"\nnode={:?}\nrack={:?}\naddress={:?}\nquorum=true\n",
         rid(spec.replica_id).to_hex(),
         gid(spec.group_id).to_hex(),
         spec.role,
-        shard_dir.to_str().unwrap(),
         catchup_dir.to_str().unwrap(),
         rid(spec.peer_id).to_hex(),
         spec.peer_node,
@@ -217,7 +215,7 @@ fn wave16a_k4_multishard_replication_fencing_and_telemetry() -> Result<()> {
             .get_range(&f_info, 0, f_info.size, &mut got)?;
         assert_eq!(got, payload, "shard {s} object mismatch on follower");
         assert_eq!(
-            f_shard.store.get(&ops_key)?.as_deref(),
+            f_shard.snapshot()?.get(&ops_key)?.as_deref(),
             Some(ops_val.as_slice()),
             "shard {s} replicated ops KV missing on follower"
         );
@@ -228,7 +226,7 @@ fn wave16a_k4_multishard_replication_fencing_and_telemetry() -> Result<()> {
         .shards()
         .iter()
         .map(|s| {
-            s.store
+            s.raw_store()
                 .nonblocking_probe_stats()
                 .unwrap()
                 .devices
@@ -267,7 +265,7 @@ fn wave16a_k4_shared_node_memory_budget_and_multishard_readyz_fencing() -> Resul
     let shared_probe = node_budget.reserve(4096, BudgetClass::General)?;
     for shard in router.shards().iter() {
         assert!(
-            shard.store.owns_memory_lease(&shared_probe),
+            shard.raw_store().owns_memory_lease(&shared_probe),
             "shard {} must share the single node-wide MemoryBudget",
             shard.shard_id
         );
@@ -276,9 +274,13 @@ fn wave16a_k4_shared_node_memory_budget_and_multishard_readyz_fencing() -> Resul
 
     // Reserving 20 MiB from shard 0 + 20 MiB from shard 1 MUST fail closed (1.0x 32 MiB ceiling,
     // NOT 4x 128 MiB overcommit!).
-    let hold_s0 = router.shards()[0].store.reserve_memory(20 * 1024 * 1024)?;
+    let hold_s0 = router.shards()[0]
+        .raw_store()
+        .reserve_memory(20 * 1024 * 1024)?;
     assert!(matches!(
-        router.shards()[1].store.reserve_memory(20 * 1024 * 1024),
+        router.shards()[1]
+            .raw_store()
+            .reserve_memory(20 * 1024 * 1024),
         Err(Error::ResourceExhausted(_))
     ));
     drop(hold_s0);
@@ -356,7 +358,7 @@ fn wave16a_k4_multishard_cow_branch_create_write_diff_merge_delete() -> Result<(
     objs.put_object_bytes(ds, "base.txt", b"main-v1", ObjectCondition::Missing, b"")?;
 
     // Create COW branch scoped to `bucket_name`; must land on `owner_shard` (NOT Shard 0!).
-    let pre_branch_gen = owner_shard.store.generation()?;
+    let pre_branch_gen = owner_shard.raw_store().generation()?;
     let branch_id = BranchId::parse("feat/k4-cow-e2e")?;
     let created = match br_client.call(&BranchRpcReq::CreateBranch(CreateBranchReq {
         branch_id: branch_id.clone(),
@@ -448,7 +450,11 @@ fn wave16a_k4_multishard_cow_branch_create_write_diff_merge_delete() -> Result<(
         "merged branch key must be visible on owning shard's main view"
     );
     assert!(
-        router.primary_shard().store.get(&diff_key_bytes)?.is_none(),
+        router
+            .primary_shard()
+            .snapshot()?
+            .get(&diff_key_bytes)?
+            .is_none(),
         "merged branch key must NOT leak into Shard 0"
     );
 
@@ -460,7 +466,7 @@ fn wave16a_k4_multishard_cow_branch_create_write_diff_merge_delete() -> Result<(
         assert!(shard.branch_store().list_branches(None)?.is_empty());
         assert!(
             shard
-                .store
+                .raw_store()
                 .snapshot()?
                 .scan_prefix(b"\x82br/", None, 8)?
                 .entries
@@ -580,7 +586,7 @@ fn wave16a_k4_restart_persistent_quota_ledger_and_retirement_eviction() -> Resul
     for shard in node2.microstore_router().shards().iter() {
         assert!(
             shard
-                .store
+                .raw_store()
                 .snapshot()?
                 .scan_prefix(b"\x82ops/quota/ds_bytes/", None, 8)?
                 .entries

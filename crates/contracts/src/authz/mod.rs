@@ -4,6 +4,7 @@
 //! Depends only on `model` (wall clock is injected via [`RequestContext`]).
 
 pub mod arn;
+mod arn_validate;
 pub mod builtin;
 pub mod compile;
 pub mod condition;
@@ -22,8 +23,9 @@ pub mod yaml;
 mod tests;
 
 pub use arn::{
-    AWS_ROOT_ACCOUNT_ALIAS, Arn, Partition, canonical_role_key, format_assumed_role_user_arn,
-    match_arn, normalize_account_to_namespace, parse_arn,
+    AWS_ROOT_ACCOUNT_ALIAS, Arn, Partition, aws_wire_service, canonical_role_key,
+    canonical_service, format_assumed_role_user_arn, match_arn, normalize_account_to_namespace,
+    parse_arn,
 };
 pub use builtin::{BuiltinPeerPolicySpec, PEER_POLICIES, peer_policy_for_role_name};
 pub use compile::{compile_policy, lint_policy};

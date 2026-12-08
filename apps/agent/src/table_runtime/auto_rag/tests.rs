@@ -255,7 +255,6 @@ fn open_test_runtime() -> Result<(
     drop(pool::Pool::create_image(&img, 32 << 20, Limits::default())?);
     let owner = Arc::new(pool::approval::Owner::open_for_serving(
         &[img],
-        None,
         Limits::default(),
     )?);
     let cfg = TableRuntimeConfig {

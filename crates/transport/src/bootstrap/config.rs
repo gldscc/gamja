@@ -321,11 +321,27 @@ fn parse_u64_env(raw: Option<String>, default: u64, err_msg: &'static str) -> Re
 }
 
 fn split_csv(raw: Option<String>) -> Vec<String> {
-    raw.map(|v| {
-        v.split(',')
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .collect()
-    })
-    .unwrap_or_default()
+    raw.as_deref()
+        .map(model::text::split_csv)
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_csv;
+
+    #[test]
+    fn split_csv_defaults_missing_or_empty_input() {
+        assert!(split_csv(None).is_empty());
+        assert!(split_csv(Some(String::new())).is_empty());
+        assert!(split_csv(Some(" , , ".to_owned())).is_empty());
+    }
+
+    #[test]
+    fn split_csv_trims_entries_and_preserves_order_and_duplicates() {
+        assert_eq!(
+            split_csv(Some(" alpha, ,beta, alpha, ".to_owned())),
+            ["alpha", "beta", "alpha"]
+        );
+    }
 }

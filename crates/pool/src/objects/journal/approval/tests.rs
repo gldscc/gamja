@@ -68,7 +68,7 @@ fn exact_key_orders_conditions_without_holding_another_key_and_recovers() -> Res
         .stable_backing_ids()?
         .expect("image store has stable backing id");
     store.approve_backings(&backings)?;
-    let pool = Pool::from_open_store(store, None)?;
+    let pool = Pool::from_open_store(store)?;
     let view = View::new(pool.store.clone())?;
     let container = pool.store.block_container();
     let journal = ApprovalJournal::recover(
@@ -186,7 +186,7 @@ fn exact_key_orders_conditions_without_holding_another_key_and_recovers() -> Res
         .stable_backing_ids()?
         .expect("image store has stable backing id");
     store.approve_backings(&backings)?;
-    let pool = Pool::from_open_store(store, None)?;
+    let pool = Pool::from_open_store(store)?;
     let view = View::new(pool.store.clone())?;
     let container = pool.store.block_container();
     let journal = ApprovalJournal::recover(

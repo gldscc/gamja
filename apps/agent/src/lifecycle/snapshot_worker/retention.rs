@@ -163,9 +163,9 @@ impl AgentSnapshotRuntime {
         dataset: model::DatasetId,
         schedule_key: &str,
     ) -> Result<Option<ScheduleRunState>> {
-        let store = self.store_for_dataset(dataset)?;
+        let shard = self.router.shard_for_dataset_healthy(dataset)?;
         let key = snap_sched_state_key(schedule_key);
-        let Some(raw) = store.get(&key)? else {
+        let Some(raw) = shard.get(&key)? else {
             return Ok(None);
         };
         let bytes = raw.as_slice();

@@ -1,7 +1,8 @@
-//! Lock-free atomic metrics for `TableRuntime` consumed by `:7000` `/v1/agent/telemetry`
+//! Metrics for `TableRuntime` consumed by `:7000` `/v1/agent/telemetry`
 //! and `:9090` `MetricsSource`.
 
-use contracts::table::{TableMetricsSnapshot, TablePort, TableTelemetrySummary};
+use contracts::table::{TableMetricsSnapshot, TablePort, TableSchema, TableTelemetrySummary};
+use parking_lot::Mutex;
 use std::{
     ops::Deref,
     sync::atomic::{AtomicU64, Ordering},
@@ -10,6 +11,7 @@ use table::{
     engine::{TableEngine, codec::VecIndexManifest},
     keys,
 };
+use volume::Snapshot;
 
 const MAX_METRICS_TABLES: usize = 64;
 
@@ -66,10 +68,8 @@ define_atomic_counters! {
         gsi_applied_total,
     }
 
-    /// Vector segment, compaction, Cold Tier 2 LRC cache, and SPFresh structural counters.
+    /// Vector compaction, Cold Tier 2 LRC cache, and SPFresh structural counters.
     pub struct VectorStorageCounters {
-        segments_total,
-        segment_bytes,
         compactions_total,
         compacted_vectors_total,
         bg_compacted_total,
@@ -99,12 +99,29 @@ define_atomic_counters! {
     }
 }
 
-/// Lock-free counters updated on Table/Vector operations and background sweeps.
+#[derive(Default)]
+struct VectorInventory {
+    scan: u64,
+    totals: (u64, u64),
+}
+
+impl VectorInventory {
+    fn publish(&mut self, scan: u64, totals: (u64, u64)) {
+        if scan > self.scan {
+            self.scan = scan;
+            self.totals = totals;
+        }
+    }
+}
+
+/// Counters and persisted inventory updated by Table/Vector operations and background sweeps.
 #[derive(Default)]
 pub struct TableRuntimeMetrics {
     pub ops: TableOpsCounters,
     pub vector_storage: VectorStorageCounters,
     pub vector_query: VectorQueryCounters,
+    inventory_capture: Mutex<u64>,
+    vector_inventory: Mutex<VectorInventory>,
 }
 
 impl TableRuntimeMetrics {
@@ -155,7 +172,6 @@ impl TableRuntimeMetrics {
     pub fn record_vector_compaction(
         &self,
         compacted_vectors: u64,
-        segment_bytes: u64,
         elapsed_ns: u64,
         ok: bool,
         background: bool,
@@ -175,9 +191,6 @@ impl TableRuntimeMetrics {
                     .bg_compacted_total
                     .fetch_add(compacted_vectors, Ordering::Relaxed);
             }
-            self.vector_storage
-                .segment_bytes
-                .store(segment_bytes, Ordering::Relaxed);
         } else {
             self.ops.errors_total.fetch_add(1, Ordering::Relaxed);
         }
@@ -208,17 +221,21 @@ impl TableRuntimeMetrics {
     /// Recomputes persisted item, byte, CDC backlog, and sealed vector segment totals
     /// from an immutable `volume::Snapshot` without acquiring the writer mutex.
     pub fn collect_inventory(&self, engine: &TableEngine) -> Vec<TableMetricsSnapshot> {
-        let Ok(schemas) = engine.list_tables() else {
-            return Vec::new();
-        };
-        let Ok(snap) = engine.store().snapshot() else {
-            return Vec::new();
+        let (schemas, snap, scan) = {
+            // Order the schema and snapshot capture, even when overlay writes share a generation.
+            let mut scan = self.inventory_capture.lock();
+            let Ok(schemas) = engine.list_tables() else {
+                return Vec::new();
+            };
+            let Ok(snap) = engine.store().snapshot() else {
+                return Vec::new();
+            };
+            *scan += 1;
+            (schemas, snap, *scan)
         };
         let mut items = 0u64;
         let mut bytes = 0u64;
         let mut cdc_pending = 0u64;
-        let mut segments = 0u64;
-        let mut segment_bytes = 0u64;
         let mut per_table = Vec::with_capacity(schemas.len().min(MAX_METRICS_TABLES));
 
         for schema in &schemas {
@@ -230,11 +247,30 @@ impl TableRuntimeMetrics {
                     per_table.push(tm);
                 }
             }
-            for vidx in &schema.vector_indexes {
-                let vidx_id = keys::deterministic_index_id(&vidx.name);
-                if let Ok(key) = VecIndexManifest::meta_key(schema.id, vidx_id)
-                    && let Ok(Some(raw)) = snap.get(&key)
-                    && let Ok(manifest) = VecIndexManifest::decode(&raw)
+        }
+        self.ops.items_total.store(items, Ordering::Relaxed);
+        self.ops.total_bytes.store(bytes, Ordering::Relaxed);
+        self.ops
+            .cdc_events_pending
+            .store(cdc_pending, Ordering::Relaxed);
+        if let Ok(totals) = Self::scan_vector_inventory(&snap, &schemas) {
+            self.vector_inventory.lock().publish(scan, totals);
+        }
+        self.sync_vector_perf(engine);
+        per_table
+    }
+
+    fn scan_vector_inventory(
+        snap: &Snapshot,
+        schemas: &[TableSchema],
+    ) -> model::Result<(u64, u64)> {
+        let mut segments = 0u64;
+        let mut segment_bytes = 0u64;
+        for schema in schemas {
+            for index in &schema.vector_indexes {
+                let index_id = keys::deterministic_index_id(&index.name);
+                let key = VecIndexManifest::meta_key(schema.id, index_id)?;
+                if let Some(manifest) = snap.get_with(&key, VecIndexManifest::decode)?
                     && manifest.list_count > 0
                 {
                     segments = segments.saturating_add(1);
@@ -242,21 +278,11 @@ impl TableRuntimeMetrics {
                 }
             }
         }
-        self.ops.items_total.store(items, Ordering::Relaxed);
-        self.ops.total_bytes.store(bytes, Ordering::Relaxed);
-        self.ops
-            .cdc_events_pending
-            .store(cdc_pending, Ordering::Relaxed);
-        self.vector_storage
-            .segments_total
-            .store(segments, Ordering::Relaxed);
-        if segment_bytes > 0 {
-            self.vector_storage
-                .segment_bytes
-                .store(segment_bytes, Ordering::Relaxed);
-        }
-        self.sync_vector_perf(engine);
-        per_table
+        Ok((segments, segment_bytes))
+    }
+
+    pub(crate) fn vector_inventory_totals(&self) -> (u64, u64) {
+        self.vector_inventory.lock().totals
     }
 
     pub fn sync_vector_perf(&self, engine: &TableEngine) {
@@ -302,7 +328,7 @@ impl TableRuntimeMetrics {
         let _ = self.collect_inventory(engine);
     }
 
-    /// Merges `:7000` RPC table counters with lock-free snapshot inventory and background worker stats.
+    /// Merges `:7000` RPC table counters with snapshot inventory and background worker stats.
     pub fn build_telemetry(
         &self,
         engine: &TableEngine,
@@ -323,11 +349,8 @@ impl TableRuntimeMetrics {
         rpc_table.items_total = ops.items_total.load(Ordering::Relaxed);
         rpc_table.total_bytes = ops.total_bytes.load(Ordering::Relaxed);
         rpc_table.cdc_events_pending = ops.cdc_events_pending.load(Ordering::Relaxed);
-        rpc_table.vector_segments = vs.segments_total.load(Ordering::Relaxed);
-        let snap_seg_bytes = vs.segment_bytes.load(Ordering::Relaxed);
-        if snap_seg_bytes > 0 {
-            rpc_table.vector_segment_bytes = snap_seg_bytes;
-        }
+        (rpc_table.vector_segments, rpc_table.vector_segment_bytes) =
+            self.vector_inventory_totals();
         rpc_table.vector_compacted_delta_total = rpc_table
             .vector_compacted_delta_total
             .saturating_add(vs.bg_compacted_total.load(Ordering::Relaxed));
@@ -348,6 +371,7 @@ impl TableRuntimeMetrics {
 
     pub fn snapshot(&self) -> TableRuntimeMetricsSnapshot {
         let (ops, vs, vq) = (&self.ops, &self.vector_storage, &self.vector_query);
+        let (vector_segments, vector_segment_bytes) = self.vector_inventory_totals();
         let summary = TableTelemetrySummary {
             read_ops_total: ops.read_ops_total.load(Ordering::Relaxed),
             write_ops_total: ops.write_ops_total.load(Ordering::Relaxed),
@@ -356,8 +380,8 @@ impl TableRuntimeMetrics {
             partition_splits_total: ops.partition_splits_total.load(Ordering::Relaxed),
             cdc_events_pending: ops.cdc_events_pending.load(Ordering::Relaxed),
             vector_queries_total: vq.queries_total.load(Ordering::Relaxed),
-            vector_segments: vs.segments_total.load(Ordering::Relaxed),
-            vector_segment_bytes: vs.segment_bytes.load(Ordering::Relaxed),
+            vector_segments,
+            vector_segment_bytes,
             vector_compacted_delta_total: vs.compacted_vectors_total.load(Ordering::Relaxed),
             vector_hot_extent_bytes: vs.hot_extent_bytes.load(Ordering::Relaxed),
             vector_cold_lrc_range_bytes_total: vs
@@ -380,5 +404,32 @@ impl TableRuntimeMetrics {
             ttl_reaped_total: ops.ttl_reaped_total.load(Ordering::Relaxed),
             gsi_applied_total: ops.gsi_applied_total.load(Ordering::Relaxed),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlapping_vector_inventory_scans_keep_the_newest_success() {
+        let metrics = TableRuntimeMetrics::default();
+        let empty_scan = 1;
+        let positive_scan = 2;
+        // The positive scan completes while the earlier empty scan is still in flight.
+        metrics
+            .vector_inventory
+            .lock()
+            .publish(positive_scan, (2, 512));
+        metrics.vector_inventory.lock().publish(empty_scan, (0, 0));
+
+        let snapshot = metrics.snapshot();
+        assert_eq!(
+            (snapshot.vector_segments, snapshot.vector_segment_bytes),
+            (2, 512)
+        );
+
+        metrics.vector_inventory.lock().publish(3, (0, 0));
+        assert_eq!(metrics.vector_inventory_totals(), (0, 0));
     }
 }

@@ -124,8 +124,9 @@ pub fn encode(
 
 /// Scan and verify one `magic || body_len(u32 LE) || checksum(32) || body` frame from `raw[offset..]`.
 ///
-/// Fails closed with [`Error::Corruption`] on non-magic data (such as legacy JSON logs) or mid-file
-/// BLAKE3 mismatches, and defers torn-tail header/body/checksum errors to [`on_tail`].
+/// Fails closed with [`Error::Corruption`] on offsets past the end of `raw`, non-magic data
+/// (such as legacy JSON logs), or mid-file BLAKE3 mismatches. Defers torn-tail
+/// header/body/checksum errors to [`on_tail`].
 pub fn scan<'a>(
     raw: &'a [u8],
     offset: usize,
@@ -133,7 +134,10 @@ pub fn scan<'a>(
     max_body_len: usize,
     policy: TailPolicy,
 ) -> Result<FrameScanStep<&'a [u8]>> {
-    let remaining = raw.len().saturating_sub(offset);
+    let remaining = raw
+        .len()
+        .checked_sub(offset)
+        .ok_or_else(|| Error::Corruption("framed log scan offset exceeds input length".into()))?;
     let hdr_len = header_len(magic.len());
 
     if remaining < magic.len() {
@@ -296,6 +300,39 @@ mod tests {
         assert!(matches!(
             scan(&bad_mid_crc, 0, TEST_MAGIC, 1024, TailPolicy::Truncate),
             Err(Error::Corruption(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn scan_rejects_offsets_past_input_under_both_policies() -> Result<()> {
+        let frame = encode(TEST_MAGIC, b"alpha", 1024, "test_body")?;
+        for raw in [b"".as_slice(), frame.as_slice()] {
+            for offset in [raw.len() + 1, usize::MAX] {
+                for policy in [TailPolicy::Strict, TailPolicy::Truncate] {
+                    assert!(matches!(
+                        scan(raw, offset, TEST_MAGIC, 1024, policy),
+                        Err(Error::Corruption(_))
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn scan_at_exact_eof_uses_tail_policy() -> Result<()> {
+        let frame = encode(TEST_MAGIC, b"alpha", 1024, "test_body")?;
+        let offset = frame.len();
+        assert_eq!(
+            scan(&frame, offset, TEST_MAGIC, 1024, TailPolicy::Truncate)?,
+            FrameScanStep::TruncateTail {
+                offset: offset as u64
+            }
+        );
+        assert!(matches!(
+            scan(&frame, offset, TEST_MAGIC, 1024, TailPolicy::Strict),
+            Err(Error::Corruption(message)) if message == "truncated framed log magic header"
         ));
         Ok(())
     }
