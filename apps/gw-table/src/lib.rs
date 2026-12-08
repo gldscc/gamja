@@ -18,6 +18,8 @@ mod branch_tests;
 #[cfg(test)]
 mod hybrid_tests;
 #[cfg(test)]
+mod leading_keys_tests;
+#[cfg(test)]
 mod lru_tests;
 #[cfg(test)]
 mod sts_tests;
