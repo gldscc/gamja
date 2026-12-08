@@ -166,16 +166,8 @@ impl ClusterProvider {
             .map(|g| build_replica_group_view(g, &by_replica))
             .collect();
 
-        let group_leaders: BTreeMap<String, String> = replica_groups
-            .iter()
-            .filter_map(|g| {
-                g.leader_node_id
-                    .as_ref()
-                    .map(|n| (g.group_id.clone(), n.clone()))
-            })
-            .collect();
         let (tables, table_telemetry) =
-            collect_table_observability(&self.pool, Some(controller), &live_io, &group_leaders);
+            collect_table_observability(&self.pool, Some(controller), &live_io);
         let analysis_guard = *self.analysis.lock();
         let usage_report = self.cached_usage();
         let telemetry_bands = build_overview_telemetry_bands(TelemetryInputs {
@@ -266,8 +258,7 @@ impl ClusterProvider {
                 }]
             })
             .unwrap_or_default();
-        let (tables, table_telemetry) =
-            collect_table_observability(&self.pool, None, &live_io, &BTreeMap::new());
+        let (tables, table_telemetry) = collect_table_observability(&self.pool, None, &live_io);
         let leader_addr = s.rpc_addr.clone();
         let last_term = s.last_term.0;
         let committed_order = s.committed_order;

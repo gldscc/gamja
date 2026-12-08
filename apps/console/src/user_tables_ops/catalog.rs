@@ -10,7 +10,6 @@ use contracts::table::{
     PartitionDirectoryPort, PartitionDirectorySnapshot, TableName, TableSchema,
 };
 use model::{Error, Result};
-use std::collections::BTreeMap;
 use transport::{
     AgentPool, ControllerClient, CreateTableRequest, DeleteTableRequest, DescribeTableRequest,
 };
@@ -19,7 +18,7 @@ pub fn list_all_tables(
     pool: &AgentPool,
     controller: Option<&ControllerClient>,
 ) -> Vec<TableOverviewView> {
-    let (tables, _) = collect_table_observability(pool, controller, &[], &BTreeMap::new());
+    let (tables, _) = collect_table_observability(pool, controller, &[]);
     tables
 }
 
