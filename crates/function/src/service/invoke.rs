@@ -1,9 +1,9 @@
 //! Synchronous and asynchronous (`InvocationType=Event`) invocation.
 
-use super::{COMMIT_ATTEMPTS, FunctionSnapshot, LambdaService};
+use super::{COMMIT_ATTEMPTS, FunctionService, FunctionSnapshot};
 use crate::{
     aws::{
-        error::{LambdaError, LambdaResult},
+        error::{FunctionError, FunctionResult},
         types::{InvocationType, LogType},
         validation::{
             FunctionTarget, MAX_ASYNC_PAYLOAD_BYTES, MAX_LOG_TAIL_BYTES, Qualifier, function_arn,
@@ -60,7 +60,7 @@ pub struct AsyncExecutionResult {
     pub outcome: InvocationOutcome,
 }
 
-impl<M, C, R> LambdaService<M, C, R>
+impl<M, C, R> FunctionService<M, C, R>
 where
     M: FunctionMetadataStore,
     C: CodeBundleStore,
@@ -71,7 +71,7 @@ where
         ns: &str,
         target: &FunctionTarget,
         input: InvokeInput,
-    ) -> LambdaResult<InvokeOutput> {
+    ) -> FunctionResult<InvokeOutput> {
         let max_payload = if input.invocation_type == InvocationType::Event {
             MAX_ASYNC_PAYLOAD_BYTES.min(self.policy.max_payload_bytes)
         } else {
@@ -83,7 +83,7 @@ where
                 InvocationType::RequestResponse => "RequestResponse",
                 InvocationType::DryRun => "DryRun",
             };
-            return Err(LambdaError::RequestTooLarge(format!(
+            return Err(FunctionError::RequestTooLarge(format!(
                 "{} byte payload is too large for the {kind} invocation type (limit {max_payload} bytes)",
                 input.payload.len()
             )));
@@ -92,7 +92,7 @@ where
             Bytes::from_static(b"{}")
         } else {
             serde_json::from_slice::<serde::de::IgnoredAny>(&input.payload).map_err(|e| {
-                LambdaError::invalid(format!("Could not parse request body into json: {e}"))
+                FunctionError::invalid(format!("Could not parse request body into json: {e}"))
             })?;
             input.payload
         };
@@ -103,7 +103,7 @@ where
         if input.invocation_type == InvocationType::Event {
             self.resolve(ns, target).await?;
             let payload_str = std::str::from_utf8(&payload)
-                .map_err(|e| LambdaError::invalid(format!("Payload must be valid UTF-8: {e}")))?
+                .map_err(|e| FunctionError::invalid(format!("Payload must be valid UTF-8: {e}")))?
                 .to_owned();
             let envelope = AsyncInvocationEnvelope {
                 request_id: input.request_id.clone(),
@@ -176,7 +176,7 @@ where
     pub async fn resolve_async_target(
         &self,
         envelope: &AsyncInvocationEnvelope,
-    ) -> LambdaResult<ResolvedAsyncTarget> {
+    ) -> FunctionResult<ResolvedAsyncTarget> {
         let target = envelope_target(envelope)?;
         let snapshot = self.resolve(&envelope.namespace, &target).await?;
         let qualifier = target.qualifier.as_ref().map(|q| q as &dyn fmt::Display);
@@ -192,7 +192,7 @@ where
     pub async fn execute_async_envelope(
         &self,
         envelope: &AsyncInvocationEnvelope,
-    ) -> LambdaResult<AsyncExecutionResult> {
+    ) -> FunctionResult<AsyncExecutionResult> {
         let target = envelope_target(envelope)?;
         let slot = self.runtime.acquire_slot()?;
         let (snapshot, code_bytes) = self.load_code(&envelope.namespace, &target).await?;
@@ -241,23 +241,23 @@ where
         &self,
         ns: &str,
         target: &FunctionTarget,
-    ) -> LambdaResult<(FunctionSnapshot, Bytes)> {
+    ) -> FunctionResult<(FunctionSnapshot, Bytes)> {
         let mut missing = String::new();
         for _ in 0..COMMIT_ATTEMPTS {
             let snapshot = self.resolve(ns, target).await?;
             match self.bundles.get_bundle(&snapshot.code.blob_key).await {
                 Ok(bundle) => return Ok((snapshot, bundle)),
-                Err(LambdaError::ResourceNotFound(_)) => missing = snapshot.code.blob_key,
+                Err(FunctionError::ResourceNotFound(_)) => missing = snapshot.code.blob_key,
                 Err(error) => return Err(error),
             }
         }
-        Err(LambdaError::Service(format!(
+        Err(FunctionError::Service(format!(
             "code bundle {missing} is missing"
         )))
     }
 }
 
-fn envelope_target(envelope: &AsyncInvocationEnvelope) -> LambdaResult<FunctionTarget> {
+fn envelope_target(envelope: &AsyncInvocationEnvelope) -> FunctionResult<FunctionTarget> {
     let qualifier = envelope
         .qualifier
         .as_deref()

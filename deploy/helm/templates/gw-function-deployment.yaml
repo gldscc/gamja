@@ -1,30 +1,30 @@
-{{- if and .Values.daemon.enabled .Values.lambda.enabled }}
+{{- if and .Values.daemon.enabled .Values.function.enabled }}
 {{- $fullname := include "gamja.fullname" . }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ $fullname }}-gw-lambda
+  name: {{ $fullname }}-gw-function
   labels:
-    {{- include "gamja.componentLabels" (list . "gw-lambda") | nindent 4 }}
+    {{- include "gamja.componentLabels" (list . "gw-function") | nindent 4 }}
 spec:
-  {{- if not .Values.lambda.autoscaling.enabled }}
-  replicas: {{ int .Values.lambda.replicaCount }}
+  {{- if not .Values.function.autoscaling.enabled }}
+  replicas: {{ int .Values.function.replicaCount }}
   {{- end }}
   selector:
     matchLabels:
-      {{- include "gamja.componentSelector" (list . "gw-lambda") | nindent 6 }}
+      {{- include "gamja.componentSelector" (list . "gw-function") | nindent 6 }}
   template:
     metadata:
       labels:
-        {{- include "gamja.componentLabels" (list . "gw-lambda") | nindent 8 }}
+        {{- include "gamja.componentLabels" (list . "gw-function") | nindent 8 }}
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
     spec:
       {{- if eq .Values.connection.mode "cluster" }}
-      serviceAccountName: {{ $fullname }}-gw-lambda
+      serviceAccountName: {{ $fullname }}-gw-function
       {{- end }}
       automountServiceAccountToken: false
-      terminationGracePeriodSeconds: {{ add (int .Values.lambda.drainTimeoutSeconds) 15 }}
+      terminationGracePeriodSeconds: {{ add (int .Values.function.drainTimeoutSeconds) 15 }}
       securityContext:
         {{- include "gamja.nonRootPodSecurity" . | nindent 8 }}
       {{- with .Values.imagePullSecrets }}
@@ -35,32 +35,32 @@ spec:
       nodeSelector:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with (default .Values.affinity .Values.lambda.affinity) }}
+      {{- with (default .Values.affinity .Values.function.affinity) }}
       affinity:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with (default .Values.topologySpreadConstraints .Values.lambda.topologySpreadConstraints) }}
+      {{- with (default .Values.topologySpreadConstraints .Values.function.topologySpreadConstraints) }}
       topologySpreadConstraints:
-        {{- include "gamja.topologySpreadConstraints" (list $ "gw-lambda" .) | nindent 8 }}
+        {{- include "gamja.topologySpreadConstraints" (list $ "gw-function" .) | nindent 8 }}
       {{- end }}
       {{- with .Values.tolerations }}
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       containers:
-        - name: gw-lambda
-          image: {{ include "gamja.imageRef" .Values.images.gwLambda | quote }}
-          imagePullPolicy: {{ .Values.images.gwLambda.pullPolicy }}
-          command: [/usr/local/bin/gamja-gw-lambda]
-          args: [serve, /etc/gamja/gw-lambda.toml]
+        - name: gw-function
+          image: {{ include "gamja.imageRef" .Values.images.gwFunction | quote }}
+          imagePullPolicy: {{ .Values.images.gwFunction.pullPolicy }}
+          command: [/usr/local/bin/gamja-gw-function]
+          args: [serve, /etc/gamja/gw-function.toml]
           securityContext:
             {{- include "gamja.containerSecurity" . | nindent 12 }}
           ports:
-            - name: lambda
-              containerPort: {{ int .Values.lambda.port }}
+            - name: function
+              containerPort: {{ int .Values.function.port }}
               protocol: TCP
             - name: metrics
-              containerPort: {{ int .Values.lambda.metricsPort }}
+              containerPort: {{ int .Values.function.metricsPort }}
               protocol: TCP
           env:
             - name: GAMJA_NODE_ID
@@ -89,7 +89,7 @@ spec:
             timeoutSeconds: {{ .Values.probes.liveness.timeoutSeconds }}
             failureThreshold: {{ .Values.probes.liveness.failureThreshold }}
           resources:
-            {{- toYaml .Values.lambda.resources | nindent 12 }}
+            {{- toYaml .Values.function.resources | nindent 12 }}
           volumeMounts:
             - name: config
               mountPath: /etc/gamja
@@ -110,8 +110,8 @@ spec:
           configMap:
             name: {{ $fullname }}-config
             items:
-              - key: gw-lambda.toml
-                path: gw-lambda.toml
+              - key: gw-function.toml
+                path: gw-function.toml
         - name: pki
           emptyDir: {sizeLimit: 16Mi}
         - name: tmp

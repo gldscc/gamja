@@ -1,4 +1,4 @@
-//! Lambda daemon configuration shared by serve and check-config.
+//! Function daemon configuration shared by serve and check-config.
 
 use function::{
     aws::validation::MAX_ZIP_BYTES,
@@ -20,7 +20,7 @@ use transport::{BootstrapConfig, BootstrapSettings, http_client::EgressPolicy};
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct LambdaGatewayConfig {
+pub struct FunctionGatewayConfig {
     pub bind: SocketAddr,
     pub metrics_bind: Option<SocketAddr>,
     pub region: String,
@@ -106,7 +106,7 @@ pub struct InternalGateways {
     pub table_endpoint: Option<String>,
 }
 
-impl Default for LambdaGatewayConfig {
+impl Default for FunctionGatewayConfig {
     fn default() -> Self {
         let policy = RuntimePolicyConfig::default();
         Self {
@@ -132,7 +132,7 @@ impl Default for LambdaGatewayConfig {
     }
 }
 
-impl LambdaGatewayConfig {
+impl FunctionGatewayConfig {
     pub fn effective_async_workers(&self) -> usize {
         self.runtime
             .max_async_workers
@@ -168,16 +168,16 @@ impl LambdaGatewayConfig {
 
     pub fn build_bootstrap_config(&self) -> Result<BootstrapConfig> {
         self.base()
-            .build_bootstrap_config(BaseSpec::LAMBDA.service_name)
+            .build_bootstrap_config(BaseSpec::FUNCTION.service_name)
     }
 
     pub fn read(path: &Path) -> Result<Self> {
         read_config(
             path,
-            &BaseSpec::LAMBDA,
+            &BaseSpec::FUNCTION,
             |text| {
                 toml::from_str(text)
-                    .map_err(|_| Error::InvalidArgument(BaseSpec::LAMBDA.invalid_toml_err.into()))
+                    .map_err(|_| Error::InvalidArgument(BaseSpec::FUNCTION.invalid_toml_err.into()))
             },
             |base, cfg| {
                 cfg.authz.resolve_paths(base);
@@ -205,23 +205,23 @@ impl LambdaGatewayConfig {
             agent_wait_seconds: &mut self.agent_wait_seconds,
             bootstrap: &mut self.bootstrap,
         }
-        .apply_env(&env, &BaseSpec::LAMBDA)?;
-        env.set_str(env::LAMBDA_REGION, &mut self.region);
+        .apply_env(&env, &BaseSpec::FUNCTION)?;
+        env.set_str(env::FUNCTION_REGION, &mut self.region);
         env.set_parsed(
-            env::LAMBDA_MAX_CONNECTIONS,
+            env::FUNCTION_MAX_CONNECTIONS,
             &mut self.max_connections,
-            "invalid Lambda max_connections",
+            "invalid Function max_connections",
         )?;
         env.set_opt_str(
-            env::LAMBDA_S3_ENDPOINT,
+            env::FUNCTION_S3_ENDPOINT,
             &mut self.internal_gateways.s3_endpoint,
         );
         env.set_opt_str(
-            env::LAMBDA_SQS_ENDPOINT,
+            env::FUNCTION_SQS_ENDPOINT,
             &mut self.internal_gateways.sqs_endpoint,
         );
         env.set_opt_str(
-            env::LAMBDA_TABLE_ENDPOINT,
+            env::FUNCTION_TABLE_ENDPOINT,
             &mut self.internal_gateways.table_endpoint,
         );
         self.authz.apply_env(&env)?;
@@ -254,7 +254,7 @@ impl LambdaGatewayConfig {
             self.runtime.max_isolates as u64 * worker_mib + GATEWAY_RESERVE_MIB + cache_excess_mib;
         if limit_bytes / MIB < required_mib {
             return Err(Error::InvalidArgument(format!(
-                "gw-lambda cgroup memory limit is {} MiB; requires at least {required_mib} MiB for runtime.max_isolates, runtime.max_memory_mb and runtime.code_cache_bytes",
+                "gw-function cgroup memory limit is {} MiB; requires at least {required_mib} MiB for runtime.max_isolates, runtime.max_memory_mb and runtime.code_cache_bytes",
                 limit_bytes / MIB,
             ).into()));
         }
@@ -262,7 +262,7 @@ impl LambdaGatewayConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
-        self.base().validate(&BaseSpec::LAMBDA)?;
+        self.base().validate(&BaseSpec::FUNCTION)?;
         self.authz.validate()?;
         self.auth.to_auth_config()?;
         self.runtime_policy().validate()?;
@@ -290,7 +290,7 @@ impl LambdaGatewayConfig {
             || !(1024..=67_108_864).contains(&self.egress.max_response_bytes)
         {
             return Err(Error::InvalidArgument(
-                BaseSpec::LAMBDA.invalid_limits_err.into(),
+                BaseSpec::FUNCTION.invalid_limits_err.into(),
             ));
         }
         for url in [
@@ -310,12 +310,12 @@ impl LambdaGatewayConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::LambdaGatewayConfig;
+    use super::FunctionGatewayConfig;
 
     #[test]
     fn container_memory_covers_workers_gateway_and_cache() {
         const MIB: u64 = 1 << 20;
-        let mut config = LambdaGatewayConfig::default();
+        let mut config = FunctionGatewayConfig::default();
         assert!(config.validate_container_memory(None).is_ok());
         assert!(config.validate_container_memory(Some(2248 * MIB)).is_ok());
         let Err(error) = config.validate_container_memory(Some(2248 * MIB - 1)) else {
@@ -330,7 +330,7 @@ mod tests {
 
     #[test]
     fn runtime_leaves_a_blocking_worker_available() {
-        let mut config = LambdaGatewayConfig::default();
+        let mut config = FunctionGatewayConfig::default();
         assert!(config.validate().is_ok());
         config.runtime.max_isolates = config.max_blocking_workers;
         let Err(error) = config.validate() else {

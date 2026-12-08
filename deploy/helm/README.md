@@ -15,21 +15,21 @@ This chart deploys Gamja's **2-Zone / 4-Port MSA topology** on Kubernetes. State
 | `gamja-gw-webdav` | Deployment (optional, `webdav.enabled=true`) | `:8081` HTTP, `:9090` | **Zone 1** (Ingress proxy only) |
 | `gamja-gw-table` | Deployment (optional, `table.enabled=true`) | `:8000` HTTP, `:9090` | **Zone 1** (Ingress proxy only) |
 | `gamja-gw-sqs` | Deployment (optional, `sqs.enabled=true`) | `:8085` HTTP, `:9090` | **Zone 1** (Ingress proxy only) |
-| `gamja-gw-lambda` | Deployment (optional, `lambda.enabled=true`) | `:8087` HTTP, `:9090` | **Zone 1** (Ingress proxy only; egress confined by `gw-lambda-egress` to agent, controller, DNS, opted-in data gateways, and public HTTPS `443` minus all private ranges) |
+| `gamja-gw-function` | Deployment (optional, `function.enabled=true`) | `:8087` HTTP, `:9090` | **Zone 1** (Ingress proxy only; egress confined by `gw-function-egress` to agent, controller, DNS, opted-in data gateways, and public HTTPS `443` minus all private ranges) |
 | `gamja-id` | Deployment (optional, `idVault.enabled=true`) | `:8084` HTTP, `:9090` | **Zone 1** (Ingress proxy + internal peers; opt-in `idVault.externalEgressCIDRs` on `443`/`587`/`465`) |
 | `csi` (`charts/csi`) | Optional subchart (`csi.enabled=true`) | Unix socket, `:9090` | Connects to `gamja-agent:7000` via SPIFFE mTLS + Linux kTLS |
 
 Install the control plane (`gamja-controller`, `:7443` mTLS) in a separate namespace using [`deploy/controller`](../controller/README.md). In `connection.mode: cluster`, all Pods enroll automatically via `POST /v1/ctrl/enroll-k8s` using read-only projected `serviceAccountToken`s (`audience: gamja-enroll`, `expirationSeconds: 600`, mounted at `/var/run/secrets/gamja.io/serviceaccount/token` with `automountServiceAccountToken: false`) and optional `connection.controllerCaPin`. For a small single-node release without a controller, set `connection.mode: direct` and provide `connection.directTlsSecret`. Outbound LLM network egress (`443`/`11434`) and `GAMJA_AI_API_KEY` are isolated exclusively to `gamja-autopilot` when `autopilot.enabled=true`.
 
-### Lambda egress isolation
+### Function egress isolation
 
-`gamja-gw-lambda` runs tenant code, so the chart rejects `lambda.enabled=true` unless `networkPolicy.enabled=true`. Use a CNI that enforces egress policies:
+`gamja-gw-function` runs tenant code, so the chart rejects `function.enabled=true` unless `networkPolicy.enabled=true`. Use a CNI that enforces egress policies:
 
-- If the controller runs in another namespace, add it to `networkPolicy.internalPeers`; otherwise `gw-lambda` cannot reach `:7443` to enroll. The agent policy also grants these peers `:7000`.
-- `lambda.externalEgressCIDRs` replaces broad public HTTPS egress with a public-only allowlist. `lambda.egressBlockedCIDRs` instead subtracts more ranges from it; add any publicly addressed node, Pod, or Service CIDRs.
-- `lambda.internalGatewayAccess.enabled=true` opens only the enabled `gw-s3`, `gw-sqs`, and `gw-table` ports to functions.
+- If the controller runs in another namespace, add it to `networkPolicy.internalPeers`; otherwise `gw-function` cannot reach `:7443` to enroll. The agent policy also grants these peers `:7000`.
+- `function.externalEgressCIDRs` replaces broad public HTTPS egress with a public-only allowlist. `function.egressBlockedCIDRs` instead subtracts more ranges from it; add any publicly addressed node, Pod, or Service CIDRs.
+- `function.internalGatewayAccess.enabled=true` opens only the enabled `gw-s3`, `gw-sqs`, and `gw-table` ports to functions.
 
-The Lambda container uses `bwrap --unshare-user`. The node and container runtime must permit unprivileged user namespaces, setup of a private network namespace, and a fresh procfs mount. On AppArmor-enabled nodes, load the distribution's Bubblewrap user-namespace profile where required. Verify a real invocation on the target runtime before routing tenant workloads. If namespace setup fails, the gateway fails closed and records a bounded launcher diagnostic in its logs.
+The Function container uses `bwrap --unshare-user`. The node and container runtime must permit unprivileged user namespaces, setup of a private network namespace, and a fresh procfs mount. On AppArmor-enabled nodes, load the distribution's Bubblewrap user-namespace profile where required. Verify a real invocation on the target runtime before routing tenant workloads. If namespace setup fails, the gateway fails closed and records a bounded launcher diagnostic in its logs.
 
 ## 2. Storage Retention and Elastic Memory Sizing
 

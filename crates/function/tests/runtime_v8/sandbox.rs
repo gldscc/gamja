@@ -6,7 +6,7 @@ use super::{
     },
 };
 use function::{
-    LambdaError,
+    FunctionError,
     aws::types::LogType,
     ports::{FunctionRuntime, InternalService, RuntimePolicyConfig},
     runtime::{SandboxWorkerSpec, V8FunctionRuntime},
@@ -340,7 +340,7 @@ async fn startup_failure_reports_bounded_stderr() {
         Arc::new(MockBridge::default()),
         test_worker("before-ready-stderr"),
     );
-    let Err(LambdaError::Service(detail)) = runtime.invoke(request("")).await else {
+    let Err(FunctionError::Service(detail)) = runtime.invoke(request("")).await else {
         panic!("sandbox startup failure should be a service error");
     };
     assert!(detail.contains("sandbox startup diagnostic"));
@@ -400,7 +400,7 @@ async fn broken_workers_are_contained() {
         for _ in 0..2 {
             assert!(matches!(
                 runtime.invoke(request("")).await,
-                Err(LambdaError::Service(_))
+                Err(FunctionError::Service(_))
             ));
         }
     }

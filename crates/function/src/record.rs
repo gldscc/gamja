@@ -1,10 +1,10 @@
-//! Persisted Lambda records and their pure state transitions.
+//! Persisted Function records and their pure state transitions.
 //!
 //! Every [`crate::ports::FunctionMetadataStore`] applies these transitions inside its own atomic
 //! commit, so record semantics live here once rather than in each adapter.
 
 use crate::aws::{
-    error::{LambdaError, LambdaResult},
+    error::{FunctionError, FunctionResult},
     types::{Architecture, SupportedRuntime},
     validation::MAX_TAGS,
 };
@@ -41,9 +41,9 @@ impl fmt::Display for VersionRef {
 }
 
 impl FromStr for VersionRef {
-    type Err = LambdaError;
+    type Err = FunctionError;
 
-    fn from_str(raw: &str) -> LambdaResult<Self> {
+    fn from_str(raw: &str) -> FunctionResult<Self> {
         if raw == LATEST {
             return Ok(Self::Latest);
         }
@@ -52,7 +52,7 @@ impl FromStr for VersionRef {
             .filter(|n| *n > 0 && raw.as_bytes()[0].is_ascii_digit() && !raw.starts_with('0'))
             .map(Self::Published)
             .ok_or_else(|| {
-                LambdaError::invalid(
+                FunctionError::invalid(
                     "Value at 'functionVersion' failed to satisfy constraint: Member must satisfy regular expression pattern: (\\$LATEST|[1-9][0-9]*)",
                 )
             })
@@ -66,9 +66,9 @@ impl From<VersionRef> for String {
 }
 
 impl TryFrom<String> for VersionRef {
-    type Error = LambdaError;
+    type Error = FunctionError;
 
-    fn try_from(raw: String) -> LambdaResult<Self> {
+    fn try_from(raw: String) -> FunctionResult<Self> {
         raw.parse()
     }
 }
@@ -188,12 +188,12 @@ pub struct EventInvokeConfigRecord {
 }
 
 impl EventInvokeConfigRecord {
-    pub fn check_revision(&self, expected: &str) -> LambdaResult<()> {
+    pub fn check_revision(&self, expected: &str) -> FunctionResult<()> {
         check_revision(&self.revision_id, expected)
     }
 }
 
-/// Durable envelope enqueued into `_gamja.lambda.async` for `InvocationType=Event`.
+/// Durable envelope enqueued into `_gamja.function.async` for `InvocationType=Event`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AsyncInvocationEnvelope {
     pub request_id: String,
@@ -238,7 +238,7 @@ pub struct VersionPublish {
 
 impl FunctionRecord {
     /// Fail with `PreconditionFailedException` unless `expected` is the current revision.
-    pub fn check_revision(&self, expected: &str) -> LambdaResult<()> {
+    pub fn check_revision(&self, expected: &str) -> FunctionResult<()> {
         check_revision(&self.revision_id, expected)
     }
 
@@ -258,11 +258,11 @@ impl FunctionRecord {
     pub fn apply_publish(
         &mut self,
         publish: VersionPublish,
-    ) -> LambdaResult<FunctionVersionRecord> {
+    ) -> FunctionResult<FunctionVersionRecord> {
         let version = self
             .last_version
             .checked_add(1)
-            .ok_or_else(|| LambdaError::Service("function version counter overflow".into()))?;
+            .ok_or_else(|| FunctionError::Service("function version counter overflow".into()))?;
         let mut settings = self.settings.clone();
         if let Some(description) = publish.description {
             settings.description = description;
@@ -282,10 +282,10 @@ impl FunctionRecord {
     }
 
     /// Merge `tags` over the existing ones, leaving the record unchanged on failure.
-    pub fn apply_tags(&mut self, tags: BTreeMap<String, String>) -> LambdaResult<()> {
+    pub fn apply_tags(&mut self, tags: BTreeMap<String, String>) -> FunctionResult<()> {
         let added = tags.keys().filter(|k| !self.tags.contains_key(*k)).count();
         if self.tags.len() + added > MAX_TAGS {
-            return Err(LambdaError::invalid(format!(
+            return Err(FunctionError::invalid(format!(
                 "A function can have at most {MAX_TAGS} tags"
             )));
         }
@@ -300,14 +300,14 @@ impl FunctionRecord {
 
 impl AliasRecord {
     /// Fail with `PreconditionFailedException` unless `expected` is the current revision.
-    pub fn check_revision(&self, expected: &str) -> LambdaResult<()> {
+    pub fn check_revision(&self, expected: &str) -> FunctionResult<()> {
         check_revision(&self.revision_id, expected)
     }
 }
 
-fn check_revision(current: &str, expected: &str) -> LambdaResult<()> {
+fn check_revision(current: &str, expected: &str) -> FunctionResult<()> {
     if current != expected {
-        return Err(LambdaError::PreconditionFailed(
+        return Err(FunctionError::PreconditionFailed(
             "The Revision Id provided does not match the latest Revision Id. Call the GetFunction/GetAlias API to retrieve the latest Revision Id".into(),
         ));
     }

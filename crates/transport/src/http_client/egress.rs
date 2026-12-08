@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Fail-closed HTTPS-only outbound egress client SSOT for untrusted workloads (e.g. Lambda `fetch`).
+//! Fail-closed HTTPS-only outbound egress client SSOT for untrusted workloads (e.g. Function `fetch`).
 //!
 //! Built directly on [`HttpClient`] + [`SsrfSafeResolver`] with:
 //! - Hard WebPKI TLS (`TlsMode::WebPki`), `https_only: true`, zero idle connection pooling
@@ -133,7 +133,7 @@ impl SafeEgressClient {
     }
 
     /// Execute `req` asynchronously under all egress invariants, capping total elapsed time
-    /// by `remaining_deadline` (e.g. remaining Lambda invocation budget) when provided.
+    /// by `remaining_deadline` (e.g. remaining Function invocation budget) when provided.
     pub async fn send(
         &self,
         req: HttpRequest,

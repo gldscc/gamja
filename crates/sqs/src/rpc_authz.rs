@@ -7,7 +7,7 @@ use crate::{
 use contracts::{
     authz::arn::normalize_account_to_namespace,
     sqs::{
-        SYSTEM_QUEUE_NAMESPACE, SqsRpcRequest, is_lambda_system_queue, is_system_queue,
+        SYSTEM_QUEUE_NAMESPACE, SqsRpcRequest, is_function_system_queue, is_system_queue,
         is_system_queue_name, parse_queue_arn, parse_queue_url_parts,
     },
 };
@@ -17,10 +17,10 @@ use std::collections::BTreeMap;
 
 /// Enforce complete bidirectional queue-scope isolation on `:7000` `/v1/sqs/*` RPCs before dispatch.
 ///
-/// - [`PeerRole::GatewayLambda`] may invoke only the minimal operations required by the internal
+/// - [`PeerRole::GatewayFunction`] may invoke only the minimal operations required by the internal
 ///   async invocation queue (`CreateQueue`, `GetQueueUrl`, `SendMessage`, `ReceiveMessage`,
 ///   `DeleteMessage`, `ChangeMessageVisibility`), strictly within `(namespace = "_gamja",
-///   queue_name = "_gamja.lambda.*")` and with no cross-queue redrive associations.
+///   queue_name = "_gamja.function.*")` and with no cross-queue redrive associations.
 /// - [`PeerRole::GatewaySqs`] and [`PeerRole::GatewayS3`] are strictly denied access to any
 ///   reserved system queue (`namespace == "_gamja"` or `queue_name` starting with `"_gamja."`),
 ///   including across URL, ARN, redrive policy, `ListQueues`, and move-task operations; unresolved
@@ -34,7 +34,7 @@ pub(crate) fn authorize_sqs_rpc_request(
         return Ok(());
     };
     match peer.role {
-        PeerRole::GatewayLambda => authorize_gateway_lambda(req),
+        PeerRole::GatewayFunction => authorize_gateway_function(req),
         PeerRole::GatewaySqs | PeerRole::GatewayS3 => authorize_tenant_gateway(engine, req),
         PeerRole::Agent | PeerRole::Controller => Ok(()),
         _ => Err(Error::Unauthorized),
@@ -86,8 +86,8 @@ fn extract_redrive_targets(attrs: &BTreeMap<String, String>) -> Result<Vec<(Stri
     Ok(targets)
 }
 
-fn require_lambda_queue(ns: &str, queue_name: &str) -> Result<()> {
-    if is_lambda_system_queue(ns, queue_name) {
+fn require_function_queue(ns: &str, queue_name: &str) -> Result<()> {
+    if is_function_system_queue(ns, queue_name) {
         Ok(())
     } else {
         Err(Error::Unauthorized)
@@ -102,35 +102,35 @@ fn require_tenant_queue(ns: &str, queue_name: &str) -> Result<()> {
     }
 }
 
-fn authorize_gateway_lambda(req: &SqsRpcRequest) -> Result<()> {
+fn authorize_gateway_function(req: &SqsRpcRequest) -> Result<()> {
     match req {
         SqsRpcRequest::CreateQueue(r) => {
-            require_lambda_queue(&normalize_ns(&r.namespace), &r.queue_name)?;
+            require_function_queue(&normalize_ns(&r.namespace), &r.queue_name)?;
             for (assoc_ns, assoc_name) in extract_redrive_targets(&r.attributes)? {
-                require_lambda_queue(&assoc_ns, &assoc_name)?;
+                require_function_queue(&assoc_ns, &assoc_name)?;
             }
             Ok(())
         }
         SqsRpcRequest::GetQueueUrl(r) => {
             let ns =
                 effective_get_queue_url_ns(&r.namespace, r.queue_owner_aws_account_id.as_deref());
-            require_lambda_queue(&ns, &r.queue_name)
+            require_function_queue(&ns, &r.queue_name)
         }
         SqsRpcRequest::SendMessage(r) => {
             let (ns, name) = parse_url_identity(&r.queue_url)?;
-            require_lambda_queue(&ns, &name)
+            require_function_queue(&ns, &name)
         }
         SqsRpcRequest::ReceiveMessage(r) => {
             let (ns, name) = parse_url_identity(&r.queue_url)?;
-            require_lambda_queue(&ns, &name)
+            require_function_queue(&ns, &name)
         }
         SqsRpcRequest::DeleteMessage(r) => {
             let (ns, name) = parse_url_identity(&r.queue_url)?;
-            require_lambda_queue(&ns, &name)
+            require_function_queue(&ns, &name)
         }
         SqsRpcRequest::ChangeMessageVisibility(r) => {
             let (ns, name) = parse_url_identity(&r.queue_url)?;
-            require_lambda_queue(&ns, &name)
+            require_function_queue(&ns, &name)
         }
         SqsRpcRequest::DeleteQueue(_)
         | SqsRpcRequest::GetQueueAttributes(_)

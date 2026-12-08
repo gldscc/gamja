@@ -17,7 +17,7 @@ use transport::{
 const SQS_RPC_ALLOWED_ROLES: [PeerRole; 5] = [
     PeerRole::GatewaySqs,
     PeerRole::GatewayS3,
-    PeerRole::GatewayLambda,
+    PeerRole::GatewayFunction,
     PeerRole::Agent,
     PeerRole::Controller,
 ];
@@ -247,7 +247,7 @@ mod tests {
         sqs::{
             AddPermissionReq, CancelMessageMoveTaskReq, ChangeMessageVisibilityBatchReq,
             ChangeMessageVisibilityReq, CreateQueueReq, DeleteMessageBatchReq, DeleteMessageReq,
-            DeleteQueueReq, GetQueueAttributesReq, GetQueueUrlReq, LAMBDA_ASYNC_QUEUE_NAME,
+            DeleteQueueReq, FUNCTION_ASYNC_QUEUE_NAME, GetQueueAttributesReq, GetQueueUrlReq,
             ListDeadLetterSourceQueuesReq, ListMessageMoveTasksReq, ListQueueTagsReq,
             ListQueuesReq, PurgeQueueReq, ReceiveMessageReq, RemovePermissionReq,
             SYSTEM_QUEUE_NAMESPACE, SendMessageBatchReq, SendMessageReq, SetQueueAttributesReq,
@@ -332,17 +332,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn gateway_lambda_scope_enforces_namespace_prefix_ops_and_redrive() {
+    async fn gateway_function_scope_enforces_namespace_prefix_ops_and_redrive() {
         let (_dir, _engine, handler) = open_test_engine();
-        let sys_url = format!("/{SYSTEM_QUEUE_NAMESPACE}/{LAMBDA_ASYNC_QUEUE_NAME}");
+        let sys_url = format!("/{SYSTEM_QUEUE_NAMESPACE}/{FUNCTION_ASYNC_QUEUE_NAME}");
 
-        // 1. Minimal required operations succeed on (_gamja, _gamja.lambda.async).
+        // 1. Minimal required operations succeed on (_gamja, _gamja.function.async).
         let created = call_rpc(
             &handler,
-            PeerRole::GatewayLambda,
+            PeerRole::GatewayFunction,
             &SqsRpcRequest::CreateQueue(CreateQueueReq {
                 namespace: SYSTEM_QUEUE_NAMESPACE.into(),
-                queue_name: LAMBDA_ASYNC_QUEUE_NAME.into(),
+                queue_name: FUNCTION_ASYNC_QUEUE_NAME.into(),
                 ..Default::default()
             }),
         )
@@ -353,10 +353,10 @@ mod tests {
         assert!(matches!(
             call_rpc(
                 &handler,
-                PeerRole::GatewayLambda,
+                PeerRole::GatewayFunction,
                 &SqsRpcRequest::GetQueueUrl(GetQueueUrlReq {
                     namespace: SYSTEM_QUEUE_NAMESPACE.into(),
-                    queue_name: LAMBDA_ASYNC_QUEUE_NAME.into(),
+                    queue_name: FUNCTION_ASYNC_QUEUE_NAME.into(),
                     ..Default::default()
                 }),
             )
@@ -367,7 +367,7 @@ mod tests {
         assert!(matches!(
             call_rpc(
                 &handler,
-                PeerRole::GatewayLambda,
+                PeerRole::GatewayFunction,
                 &SqsRpcRequest::SendMessage(SendMessageReq {
                     queue_url: sys_url.clone(),
                     message_body: r#"{"ok":true}"#.into(),
@@ -380,7 +380,7 @@ mod tests {
         ));
         let received = call_rpc(
             &handler,
-            PeerRole::GatewayLambda,
+            PeerRole::GatewayFunction,
             &SqsRpcRequest::ReceiveMessage(ReceiveMessageReq {
                 queue_url: sys_url.clone(),
                 max_number_of_messages: Some(1),
@@ -396,7 +396,7 @@ mod tests {
         assert!(matches!(
             call_rpc(
                 &handler,
-                PeerRole::GatewayLambda,
+                PeerRole::GatewayFunction,
                 &SqsRpcRequest::ChangeMessageVisibility(ChangeMessageVisibilityReq {
                     queue_url: sys_url.clone(),
                     receipt_handle: rh.clone(),
@@ -410,7 +410,7 @@ mod tests {
         assert!(matches!(
             call_rpc(
                 &handler,
-                PeerRole::GatewayLambda,
+                PeerRole::GatewayFunction,
                 &SqsRpcRequest::DeleteMessage(DeleteMessageReq {
                     queue_url: sys_url.clone(),
                     receipt_handle: rh,
@@ -423,27 +423,30 @@ mod tests {
 
         // 2. Out-of-scope namespaces, prefixes, redrive associations, and non-required ops fail closed.
         let tenant_arn = format_queue_arn("us-east-1", "root", "tenant-dlq");
-        let sys_arn =
-            format_queue_arn("us-east-1", SYSTEM_QUEUE_NAMESPACE, LAMBDA_ASYNC_QUEUE_NAME);
+        let sys_arn = format_queue_arn(
+            "us-east-1",
+            SYSTEM_QUEUE_NAMESPACE,
+            FUNCTION_ASYNC_QUEUE_NAME,
+        );
         let mut bad_redrive = BTreeMap::new();
         bad_redrive.insert(
             "RedrivePolicy".into(),
             format!(r#"{{"deadLetterTargetArn":"{tenant_arn}","maxReceiveCount":1}}"#),
         );
         let denied = [
-            // Wrong namespace despite _gamja.lambda.* name.
+            // Wrong namespace despite _gamja.function.* name.
             SqsRpcRequest::CreateQueue(CreateQueueReq {
                 namespace: "root".into(),
-                queue_name: LAMBDA_ASYNC_QUEUE_NAME.into(),
+                queue_name: FUNCTION_ASYNC_QUEUE_NAME.into(),
                 ..Default::default()
             }),
             SqsRpcRequest::GetQueueUrl(GetQueueUrlReq {
                 namespace: SYSTEM_QUEUE_NAMESPACE.into(),
-                queue_name: LAMBDA_ASYNC_QUEUE_NAME.into(),
+                queue_name: FUNCTION_ASYNC_QUEUE_NAME.into(),
                 queue_owner_aws_account_id: Some("root".into()),
             }),
             SqsRpcRequest::SendMessage(SendMessageReq {
-                queue_url: format!("/root/{LAMBDA_ASYNC_QUEUE_NAME}"),
+                queue_url: format!("/root/{FUNCTION_ASYNC_QUEUE_NAME}"),
                 message_body: "x".into(),
                 ..Default::default()
             }),
@@ -460,11 +463,11 @@ mod tests {
             // Cross-scope RedrivePolicy on CreateQueue.
             SqsRpcRequest::CreateQueue(CreateQueueReq {
                 namespace: SYSTEM_QUEUE_NAMESPACE.into(),
-                queue_name: "_gamja.lambda.dlq".into(),
+                queue_name: "_gamja.function.dlq".into(),
                 attributes: bad_redrive,
                 ..Default::default()
             }),
-            // Non-required operations rejected even on (_gamja, _gamja.lambda.async).
+            // Non-required operations rejected even on (_gamja, _gamja.function.async).
             SqsRpcRequest::SetQueueAttributes(SetQueueAttributesReq {
                 queue_url: sys_url.clone(),
                 attributes: BTreeMap::new(),
@@ -534,10 +537,10 @@ mod tests {
         for req in &denied {
             assert!(
                 matches!(
-                    call_rpc(&handler, PeerRole::GatewayLambda, req).await,
+                    call_rpc(&handler, PeerRole::GatewayFunction, req).await,
                     Err(Error::Unauthorized)
                 ),
-                "GatewayLambda unexpectedly allowed for {req:?}"
+                "GatewayFunction unexpectedly allowed for {req:?}"
             );
         }
     }
@@ -545,19 +548,22 @@ mod tests {
     #[tokio::test]
     async fn tenant_gateways_cannot_touch_internal_system_queues_across_all_ops() {
         let (_dir, engine, handler) = open_test_engine();
-        let sys_url = format!("/{SYSTEM_QUEUE_NAMESPACE}/{LAMBDA_ASYNC_QUEUE_NAME}");
-        let sys_arn =
-            format_queue_arn("us-east-1", SYSTEM_QUEUE_NAMESPACE, LAMBDA_ASYNC_QUEUE_NAME);
+        let sys_url = format!("/{SYSTEM_QUEUE_NAMESPACE}/{FUNCTION_ASYNC_QUEUE_NAME}");
+        let sys_arn = format_queue_arn(
+            "us-east-1",
+            SYSTEM_QUEUE_NAMESPACE,
+            FUNCTION_ASYNC_QUEUE_NAME,
+        );
         let tenant_url = "/root/orders".to_owned();
         let tenant_arn = format_queue_arn("us-east-1", "root", "orders");
 
         // Provision the internal queue and a tenant queue.
         call_rpc(
             &handler,
-            PeerRole::GatewayLambda,
+            PeerRole::GatewayFunction,
             &SqsRpcRequest::CreateQueue(CreateQueueReq {
                 namespace: SYSTEM_QUEUE_NAMESPACE.into(),
-                queue_name: LAMBDA_ASYNC_QUEUE_NAME.into(),
+                queue_name: FUNCTION_ASYNC_QUEUE_NAME.into(),
                 ..Default::default()
             }),
         )
@@ -612,7 +618,7 @@ mod tests {
             }),
             SqsRpcRequest::CreateQueue(CreateQueueReq {
                 namespace: "root".into(),
-                queue_name: LAMBDA_ASYNC_QUEUE_NAME.into(),
+                queue_name: FUNCTION_ASYNC_QUEUE_NAME.into(),
                 ..Default::default()
             }),
             SqsRpcRequest::CreateQueue(CreateQueueReq {
@@ -631,7 +637,7 @@ mod tests {
             }),
             SqsRpcRequest::GetQueueUrl(GetQueueUrlReq {
                 namespace: "root".into(),
-                queue_name: LAMBDA_ASYNC_QUEUE_NAME.into(),
+                queue_name: FUNCTION_ASYNC_QUEUE_NAME.into(),
                 queue_owner_aws_account_id: Some(SYSTEM_QUEUE_NAMESPACE.into()),
             }),
             SqsRpcRequest::ListQueues(ListQueuesReq {
@@ -727,7 +733,7 @@ mod tests {
     #[tokio::test]
     async fn tenant_move_task_omitted_destination_resolving_to_system_queue_is_blocked() {
         let (_dir, engine, handler) = open_test_engine();
-        let sys_url = format!("/{SYSTEM_QUEUE_NAMESPACE}/{LAMBDA_ASYNC_QUEUE_NAME}");
+        let sys_url = format!("/{SYSTEM_QUEUE_NAMESPACE}/{FUNCTION_ASYNC_QUEUE_NAME}");
         let dlq_url = "/root/tenant-dlq".to_owned();
         let dlq_arn = format_queue_arn("us-east-1", "root", "tenant-dlq");
 
@@ -753,7 +759,7 @@ mod tests {
             PeerRole::Controller,
             &SqsRpcRequest::CreateQueue(CreateQueueReq {
                 namespace: SYSTEM_QUEUE_NAMESPACE.into(),
-                queue_name: LAMBDA_ASYNC_QUEUE_NAME.into(),
+                queue_name: FUNCTION_ASYNC_QUEUE_NAME.into(),
                 attributes: sys_attrs,
                 ..Default::default()
             }),
@@ -761,7 +767,7 @@ mod tests {
         .await
         .unwrap();
 
-        // 1. Queue-metadata fallback: omitted destination_arn resolves to _gamja.lambda.async -> rejected pre-dispatch.
+        // 1. Queue-metadata fallback: omitted destination_arn resolves to _gamja.function.async -> rejected pre-dispatch.
         assert!(matches!(
             call_rpc(
                 &handler,
@@ -821,8 +827,12 @@ mod tests {
                 .get("DeadLetterSourceArn")
                 .map(String::as_str),
             Some(
-                format_queue_arn("us-east-1", SYSTEM_QUEUE_NAMESPACE, LAMBDA_ASYNC_QUEUE_NAME)
-                    .as_str()
+                format_queue_arn(
+                    "us-east-1",
+                    SYSTEM_QUEUE_NAMESPACE,
+                    FUNCTION_ASYNC_QUEUE_NAME
+                )
+                .as_str()
             )
         );
 
@@ -840,7 +850,7 @@ mod tests {
         .await
         .unwrap();
 
-        // StartMessageMoveTask with omitted destination_arn must fail in engine without moving to _gamja.lambda.async.
+        // StartMessageMoveTask with omitted destination_arn must fail in engine without moving to _gamja.function.async.
         let started = call_rpc(
             &handler,
             PeerRole::GatewaySqs,

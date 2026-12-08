@@ -7,8 +7,8 @@ use contracts::table::{
     ConditionExpr, PlatformTableClient, PutItemReq, ReturnValues, TableKey, TransactWriteAction,
     TransactWriteReq,
     platform_specs::{
-        lambda_aliases_spec, lambda_event_invoke_configs_spec, lambda_functions_spec,
-        lambda_versions_spec,
+        function_aliases_spec, function_event_invoke_configs_spec, function_functions_spec,
+        function_versions_spec,
     },
 };
 
@@ -17,7 +17,7 @@ use super::{
     service_error,
 };
 use crate::{
-    LambdaError, LambdaResult,
+    FunctionError, FunctionResult,
     ports::{CleanupIntent, FunctionMetadataStore, Page},
     record::{
         AliasRecord, CodeUpdate, ConfigurationUpdate, EventInvokeConfigRecord, FunctionRecord,
@@ -81,28 +81,32 @@ fn version_key(version: u64) -> String {
 }
 
 impl PlatformFunctionMetadataStore {
-    /// Resolve and provision the canonical Lambda platform tables. This performs blocking I/O.
-    pub fn new(client: PlatformTableClient) -> LambdaResult<Self> {
+    /// Resolve and provision the canonical Function platform tables. This performs blocking I/O.
+    pub fn new(client: PlatformTableClient) -> FunctionResult<Self> {
+        super::verify_no_legacy_lambda_tables(&client)?;
         Ok(Self {
-            functions: RowTable::new(&client, lambda_functions_spec())?,
-            versions: RowTable::new(&client, lambda_versions_spec())?,
-            aliases: RowTable::new(&client, lambda_aliases_spec())?,
-            event_invoke_configs: RowTable::new(&client, lambda_event_invoke_configs_spec())?,
+            functions: RowTable::new(&client, function_functions_spec())?,
+            versions: RowTable::new(&client, function_versions_spec())?,
+            aliases: RowTable::new(&client, function_aliases_spec())?,
+            event_invoke_configs: RowTable::new(&client, function_event_invoke_configs_spec())?,
             client,
         })
     }
 
     pub(super) async fn blocking<T: Send + 'static>(
         &self,
-        operation: impl FnOnce(Self) -> LambdaResult<T> + Send + 'static,
-    ) -> LambdaResult<T> {
+        operation: impl FnOnce(Self) -> FunctionResult<T> + Send + 'static,
+    ) -> FunctionResult<T> {
         let store = self.clone();
         tokio::task::spawn_blocking(move || operation(store))
             .await
             .map_err(service_error)?
     }
 
-    pub(super) fn require_function(&self, key: &FunctionKey) -> LambdaResult<Row<FunctionRecord>> {
+    pub(super) fn require_function(
+        &self,
+        key: &FunctionKey,
+    ) -> FunctionResult<Row<FunctionRecord>> {
         self.functions
             .read(&self.client, key.parent(self))?
             .ok_or_else(|| not_found("Function", &key.name))
@@ -115,7 +119,7 @@ impl PlatformFunctionMetadataStore {
         key: &FunctionKey,
         previous: &Row<FunctionRecord>,
         next: &FunctionRecord,
-    ) -> LambdaResult<TransactWriteAction> {
+    ) -> FunctionResult<TransactWriteAction> {
         Ok(TransactWriteAction::Put {
             table_id: self.functions.id,
             item: self
@@ -129,7 +133,7 @@ impl PlatformFunctionMetadataStore {
         &self,
         mut items: Vec<TransactWriteAction>,
         parent: TransactWriteAction,
-    ) -> LambdaResult<bool> {
+    ) -> FunctionResult<bool> {
         // Make the new parent etag or deletion visible after all child actions.
         items.push(parent);
         let request = TransactWriteReq {
@@ -141,15 +145,15 @@ impl PlatformFunctionMetadataStore {
 
     pub(super) fn retry<T>(
         &self,
-        mut operation: impl FnMut() -> LambdaResult<Option<T>>,
-    ) -> LambdaResult<T> {
+        mut operation: impl FnMut() -> FunctionResult<Option<T>>,
+    ) -> FunctionResult<T> {
         for _ in 0..MAX_CAS_ATTEMPTS {
             if let Some(result) = operation()? {
                 return Ok(result);
             }
         }
-        Err(LambdaError::PreconditionFailed(
-            "Lambda metadata changed concurrently; retry the request".into(),
+        Err(FunctionError::PreconditionFailed(
+            "Function metadata changed concurrently; retry the request".into(),
         ))
     }
 
@@ -158,7 +162,7 @@ impl PlatformFunctionMetadataStore {
         table: &RowTable,
         item: contracts::table::Item,
         condition: ConditionExpr,
-    ) -> LambdaResult<bool> {
+    ) -> FunctionResult<bool> {
         let request = PutItemReq {
             table_id: table.id,
             item,
@@ -172,8 +176,8 @@ impl PlatformFunctionMetadataStore {
         &self,
         key: &FunctionKey,
         expected: Option<&str>,
-        transition: impl Fn(&mut FunctionRecord) -> LambdaResult<T>,
-    ) -> LambdaResult<(FunctionRecord, T)> {
+        transition: impl Fn(&mut FunctionRecord) -> FunctionResult<T>,
+    ) -> FunctionResult<(FunctionRecord, T)> {
         self.retry(|| {
             let previous = self.require_function(key)?;
             if let Some(expected) = expected {
@@ -196,7 +200,7 @@ impl PlatformFunctionMetadataStore {
 
 #[async_trait]
 impl FunctionMetadataStore for PlatformFunctionMetadataStore {
-    async fn create_function(&self, record: FunctionRecord) -> LambdaResult<()> {
+    async fn create_function(&self, record: FunctionRecord) -> FunctionResult<()> {
         self.blocking(move |store| {
             let table = &store.functions;
             let item = table.item(
@@ -217,7 +221,7 @@ impl FunctionMetadataStore for PlatformFunctionMetadataStore {
         &self,
         namespace: &str,
         name: &str,
-    ) -> LambdaResult<Option<FunctionRecord>> {
+    ) -> FunctionResult<Option<FunctionRecord>> {
         let key = self.functions.key(namespace, name);
         self.blocking(move |store| {
             Ok(store
@@ -233,7 +237,7 @@ impl FunctionMetadataStore for PlatformFunctionMetadataStore {
         namespace: &str,
         marker: Option<&str>,
         max_items: usize,
-    ) -> LambdaResult<Page<FunctionRecord>> {
+    ) -> FunctionResult<Page<FunctionRecord>> {
         let namespace = namespace.to_owned();
         let marker = marker.map(str::to_owned);
         self.blocking(move |store| {
@@ -254,7 +258,7 @@ impl FunctionMetadataStore for PlatformFunctionMetadataStore {
         name: &str,
         update: CodeUpdate,
         expected_revision_id: &str,
-    ) -> LambdaResult<FunctionRecord> {
+    ) -> FunctionResult<FunctionRecord> {
         let key = FunctionKey::new(namespace, name);
         let expected = expected_revision_id.to_owned();
         self.blocking(move |store| {
@@ -287,7 +291,7 @@ impl FunctionMetadataStore for PlatformFunctionMetadataStore {
         name: &str,
         update: ConfigurationUpdate,
         expected_revision_id: &str,
-    ) -> LambdaResult<FunctionRecord> {
+    ) -> FunctionResult<FunctionRecord> {
         let key = FunctionKey::new(namespace, name);
         let expected = expected_revision_id.to_owned();
         self.blocking(move |store| {
@@ -306,7 +310,7 @@ impl FunctionMetadataStore for PlatformFunctionMetadataStore {
         name: &str,
         publish: VersionPublish,
         expected_revision_id: &str,
-    ) -> LambdaResult<FunctionVersionRecord> {
+    ) -> FunctionResult<FunctionVersionRecord> {
         let key = FunctionKey::new(namespace, name);
         let expected = expected_revision_id.to_owned();
         self.blocking(move |store| {
@@ -339,7 +343,7 @@ impl FunctionMetadataStore for PlatformFunctionMetadataStore {
         namespace: &str,
         name: &str,
         version: u64,
-    ) -> LambdaResult<Option<FunctionVersionRecord>> {
+    ) -> FunctionResult<Option<FunctionVersionRecord>> {
         let key = FunctionKey::new(namespace, name).version(self, version);
         self.blocking(move |store| {
             Ok(store
@@ -356,7 +360,7 @@ impl FunctionMetadataStore for PlatformFunctionMetadataStore {
         name: &str,
         marker: Option<u64>,
         max_items: usize,
-    ) -> LambdaResult<Page<FunctionVersionRecord>> {
+    ) -> FunctionResult<Page<FunctionVersionRecord>> {
         let key = FunctionKey::new(namespace, name);
         let marker = marker.map(version_key);
         self.blocking(move |store| {
@@ -372,7 +376,7 @@ impl FunctionMetadataStore for PlatformFunctionMetadataStore {
         .await
     }
 
-    async fn create_alias(&self, record: AliasRecord) -> LambdaResult<()> {
+    async fn create_alias(&self, record: AliasRecord) -> FunctionResult<()> {
         self.blocking(move |store| {
             let key = FunctionKey::new(&record.namespace, &record.function_name);
             store.write_alias(&key, &record, None)
@@ -385,7 +389,7 @@ impl FunctionMetadataStore for PlatformFunctionMetadataStore {
         namespace: &str,
         function_name: &str,
         alias: &str,
-    ) -> LambdaResult<Option<AliasRecord>> {
+    ) -> FunctionResult<Option<AliasRecord>> {
         let key = FunctionKey::new(namespace, function_name).alias(self, alias);
         self.blocking(move |store| {
             Ok(store
@@ -403,7 +407,7 @@ impl FunctionMetadataStore for PlatformFunctionMetadataStore {
         target: Option<VersionRef>,
         marker: Option<&str>,
         max_items: usize,
-    ) -> LambdaResult<Page<AliasRecord>> {
+    ) -> FunctionResult<Page<AliasRecord>> {
         let key = FunctionKey::new(namespace, function_name);
         let marker = marker.map(str::to_owned);
         self.blocking(move |store| {
@@ -423,7 +427,7 @@ impl FunctionMetadataStore for PlatformFunctionMetadataStore {
         &self,
         record: AliasRecord,
         expected_revision_id: &str,
-    ) -> LambdaResult<()> {
+    ) -> FunctionResult<()> {
         let expected = expected_revision_id.to_owned();
         self.blocking(move |store| {
             let key = FunctionKey::new(&record.namespace, &record.function_name);
@@ -437,7 +441,7 @@ impl FunctionMetadataStore for PlatformFunctionMetadataStore {
         namespace: &str,
         function_name: &str,
         alias: &str,
-    ) -> LambdaResult<()> {
+    ) -> FunctionResult<()> {
         let key = FunctionKey::new(namespace, function_name);
         let alias_key = key.alias(self, alias);
         let cfg_key = key.event_invoke_config(self, alias);
@@ -462,7 +466,7 @@ impl FunctionMetadataStore for PlatformFunctionMetadataStore {
         namespace: &str,
         name: &str,
         tags: BTreeMap<String, String>,
-    ) -> LambdaResult<()> {
+    ) -> FunctionResult<()> {
         let key = FunctionKey::new(namespace, name);
         self.blocking(move |store| {
             store.mutate_latest(&key, None, |record| record.apply_tags(tags.clone()))?;
@@ -476,7 +480,7 @@ impl FunctionMetadataStore for PlatformFunctionMetadataStore {
         namespace: &str,
         name: &str,
         tag_keys: &[String],
-    ) -> LambdaResult<()> {
+    ) -> FunctionResult<()> {
         let key = FunctionKey::new(namespace, name);
         let tag_keys = tag_keys.to_vec();
         self.blocking(move |store| {
@@ -493,7 +497,7 @@ impl FunctionMetadataStore for PlatformFunctionMetadataStore {
         &self,
         namespace: &str,
         name: &str,
-    ) -> LambdaResult<BTreeMap<String, String>> {
+    ) -> FunctionResult<BTreeMap<String, String>> {
         let key = FunctionKey::new(namespace, name);
         self.blocking(move |store| Ok(store.require_function(&key)?.record.tags))
             .await
@@ -504,7 +508,7 @@ impl FunctionMetadataStore for PlatformFunctionMetadataStore {
         namespace: &str,
         name: &str,
         version: Option<u64>,
-    ) -> LambdaResult<CleanupIntent> {
+    ) -> FunctionResult<CleanupIntent> {
         let key = FunctionKey::new(namespace, name);
         self.blocking(move |store| {
             store.retry(|| {
@@ -521,22 +525,22 @@ impl FunctionMetadataStore for PlatformFunctionMetadataStore {
         &self,
         marker: Option<&str>,
         max_items: usize,
-    ) -> LambdaResult<Page<CleanupIntent>> {
+    ) -> FunctionResult<Page<CleanupIntent>> {
         self.cleanup_page(marker, max_items).await
     }
 
-    async fn cleanup_ready(&self, intent: &CleanupIntent) -> LambdaResult<bool> {
+    async fn cleanup_ready(&self, intent: &CleanupIntent) -> FunctionResult<bool> {
         self.cleanup_unreferenced(intent.clone()).await
     }
 
-    async fn ack_cleanup(&self, id: &str) -> LambdaResult<()> {
+    async fn ack_cleanup(&self, id: &str) -> FunctionResult<()> {
         self.remove_cleanup(id).await
     }
 
     async fn put_event_invoke_config(
         &self,
         record: EventInvokeConfigRecord,
-    ) -> LambdaResult<EventInvokeConfigRecord> {
+    ) -> FunctionResult<EventInvokeConfigRecord> {
         self.blocking(move |store| {
             let key = FunctionKey::new(&record.namespace, &record.function_name);
             store.put_event_invoke_config_sync(&key, &record)
@@ -549,7 +553,7 @@ impl FunctionMetadataStore for PlatformFunctionMetadataStore {
         namespace: &str,
         function_name: &str,
         qualifier: &str,
-    ) -> LambdaResult<Option<EventInvokeConfigRecord>> {
+    ) -> FunctionResult<Option<EventInvokeConfigRecord>> {
         let key = FunctionKey::new(namespace, function_name).event_invoke_config(self, qualifier);
         self.blocking(move |store| {
             Ok(store
@@ -564,7 +568,7 @@ impl FunctionMetadataStore for PlatformFunctionMetadataStore {
         &self,
         record: EventInvokeConfigRecord,
         expected_revision_id: &str,
-    ) -> LambdaResult<EventInvokeConfigRecord> {
+    ) -> FunctionResult<EventInvokeConfigRecord> {
         let expected = expected_revision_id.to_owned();
         self.blocking(move |store| {
             let key = FunctionKey::new(&record.namespace, &record.function_name);
@@ -578,7 +582,7 @@ impl FunctionMetadataStore for PlatformFunctionMetadataStore {
         namespace: &str,
         function_name: &str,
         qualifier: &str,
-    ) -> LambdaResult<()> {
+    ) -> FunctionResult<()> {
         let key = FunctionKey::new(namespace, function_name);
         let qualifier = qualifier.to_owned();
         self.blocking(move |store| store.delete_event_invoke_config_sync(&key, &qualifier))
@@ -591,7 +595,7 @@ impl FunctionMetadataStore for PlatformFunctionMetadataStore {
         function_name: &str,
         marker: Option<&str>,
         max_items: usize,
-    ) -> LambdaResult<Page<EventInvokeConfigRecord>> {
+    ) -> FunctionResult<Page<EventInvokeConfigRecord>> {
         let key = FunctionKey::new(namespace, function_name);
         let marker = marker.map(str::to_owned);
         self.blocking(move |store| {

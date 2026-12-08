@@ -80,7 +80,7 @@ services:
     volumes:
       - ${GAMJA_DIRECT_TLS_DIR:-./secrets/direct-tls}:/etc/gamja/tls:ro
 
-  gamja-gw-lambda:
+  gamja-gw-function:
     environment:
       GAMJA_CONTROLLER: ""
       GAMJA_JOIN_TOKEN: ""

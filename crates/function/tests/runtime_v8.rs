@@ -13,7 +13,7 @@ mod support;
 use bytes::Bytes;
 use flate2::{Compression, write::DeflateEncoder};
 use function::{
-    LambdaError,
+    FunctionError,
     aws::types::LogType,
     ports::{FunctionErrorKind, FunctionRuntime, InvocationOutcome, RuntimePolicyConfig},
     runtime::run_sandbox_worker_stdio,
@@ -375,7 +375,7 @@ async fn saturation_fails_immediately_while_first_invocation_is_active() {
         .unwrap();
     assert!(matches!(
         runtime.invoke(request("exports.handler = () => 1;")).await,
-        Err(LambdaError::TooManyRequests(_))
+        Err(FunctionError::TooManyRequests(_))
     ));
     bridge.gate.as_ref().unwrap().notify_one();
     assert_eq!(value(&first.await.unwrap().unwrap()), true);

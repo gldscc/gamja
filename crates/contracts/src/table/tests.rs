@@ -1159,7 +1159,7 @@ fn a63_tkv1_codec_contract_and_limits() {
 #[test]
 fn platform_service_wire_tags_are_unique_and_stable() {
     assert_eq!(PlatformService::Console.to_tag(), 14);
-    assert_eq!(PlatformService::Lambda.to_tag(), 15);
+    assert_eq!(PlatformService::Function.to_tag(), 15);
     for &service in PlatformService::ALL {
         assert_eq!(
             PlatformService::from_tag(service.to_tag()).unwrap(),

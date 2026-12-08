@@ -1,5 +1,6 @@
 //! Node startup orchestration: storage plane, data/replication services, RPC/metrics, and workers.
 
+mod legacy_guard;
 mod runtime;
 mod services;
 mod storage;

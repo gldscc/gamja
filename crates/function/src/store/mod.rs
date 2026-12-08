@@ -1,18 +1,20 @@
-//! Durable Lambda metadata and code bundle adapters.
+//! Durable Function metadata and code bundle adapters.
 #![forbid(unsafe_code)]
 
 mod children;
 mod cleanup;
 mod code;
 mod event_invoke_config;
+mod legacy_guard;
 mod metadata;
 mod rows;
 mod sqs_queue;
 
 pub use code::ObjectCodeBundleStore;
+pub use legacy_guard::verify_no_legacy_lambda_tables;
 pub use metadata::PlatformFunctionMetadataStore;
-pub use sqs_queue::{LAMBDA_INTERNAL_SQS_NAMESPACE, SqsAsyncInvocationQueue};
+pub use sqs_queue::{FUNCTION_INTERNAL_SQS_NAMESPACE, SqsAsyncInvocationQueue};
 
-fn service_error(error: impl std::fmt::Display) -> crate::LambdaError {
-    crate::LambdaError::Service(error.to_string())
+fn service_error(error: impl std::fmt::Display) -> crate::FunctionError {
+    crate::FunctionError::Service(error.to_string())
 }

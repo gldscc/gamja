@@ -1,7 +1,7 @@
 use crate::support::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use function::{
-    LambdaError,
+    FunctionError,
     aws::types::{LogType, SupportedRuntime},
     ports::{FunctionErrorKind, InvocationOutcome, RuntimePolicyConfig},
 };
@@ -234,10 +234,12 @@ async fn function_errors_are_200_and_platform_errors_are_not() {
     assert_eq!(header(&response, "x-amz-function-error"), Some("Unhandled"));
     assert_eq!(header(&response, "x-amz-executed-version"), Some("$LATEST"));
 
-    *h.runtime.next.lock() = Some(Err(LambdaError::TooManyRequests("Rate Exceeded.".into())));
+    *h.runtime.next.lock() = Some(Err(FunctionError::TooManyRequests("Rate Exceeded.".into())));
     h.expect_error(invoke(), 429, "TooManyRequestsException")
         .await;
-    *h.runtime.next.lock() = Some(Err(LambdaError::Service("isolate pool at 10.0.0.1".into())));
+    *h.runtime.next.lock() = Some(Err(FunctionError::Service(
+        "isolate pool at 10.0.0.1".into(),
+    )));
     let message = h.expect_error(invoke(), 500, "ServiceException").await;
     assert!(
         !message.contains("10.0.0.1"),

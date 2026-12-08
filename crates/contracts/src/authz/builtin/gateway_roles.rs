@@ -305,11 +305,11 @@ pub(super) const GATEWAY_RDB_POLICY_JSON: &str = r#"{
   ]
 }"#;
 
-pub(super) const GATEWAY_LAMBDA_POLICY_JSON: &str = r#"{
+pub(super) const GATEWAY_FUNCTION_POLICY_JSON: &str = r#"{
   "Version": "2012-10-17",
   "Statement": [
     {
-      "Sid": "GatewayLambdaRpcRoutes",
+      "Sid": "GatewayFunctionRpcRoutes",
       "Effect": "Allow",
       "Action": "peer:RpcInvoke",
       "Resource": [
@@ -325,22 +325,22 @@ pub(super) const GATEWAY_LAMBDA_POLICY_JSON: &str = r#"{
       ]
     },
     {
-      "Sid": "GatewayLambdaObjectScope",
+      "Sid": "GatewayFunctionObjectScope",
       "Effect": "Allow",
       "Action": "peer:ObjectScope",
-      "Resource": "arn:gamja:object-scope:::protocol:lambda"
+      "Resource": "arn:gamja:object-scope:::protocol:function"
     },
     {
-      "Sid": "GatewayLambdaPlatformTableReadWrite",
+      "Sid": "GatewayFunctionPlatformTableReadWrite",
       "Effect": "Allow",
       "Action": ["peer:PlatformTableRead", "peer:PlatformTableWrite"],
       "Resource": [
-        "arn:gamja:platform-table:::service/lambda/*",
+        "arn:gamja:platform-table:::service/function/*",
         "arn:gamja:platform-table:::service/auth/_gamja.auth.sessions"
       ]
     },
     {
-      "Sid": "GatewayLambdaPlatformTableReadOnly",
+      "Sid": "GatewayFunctionPlatformTableReadOnly",
       "Effect": "Allow",
       "Action": "peer:PlatformTableRead",
       "Resource": [

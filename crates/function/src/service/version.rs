@@ -1,9 +1,9 @@
 //! Version publishing and listing.
 
-use super::{COMMIT_ATTEMPTS, LambdaService, next_marker, update_in_progress};
+use super::{COMMIT_ATTEMPTS, FunctionService, next_marker, update_in_progress};
 use crate::{
     aws::{
-        error::{LambdaError, LambdaResult},
+        error::{FunctionError, FunctionResult},
         router::ListPage,
         types::{FunctionConfiguration, ListVersionsByFunctionResponse, PublishVersionRequest},
         validation::validate_description,
@@ -13,7 +13,7 @@ use crate::{
 };
 use model::time::now_ms;
 
-impl<M, C, R> LambdaService<M, C, R>
+impl<M, C, R> FunctionService<M, C, R>
 where
     M: FunctionMetadataStore,
     C: CodeBundleStore,
@@ -22,7 +22,7 @@ where
     pub(super) async fn publish_committed(
         &self,
         committed: &crate::record::FunctionRecord,
-    ) -> LambdaResult<FunctionConfiguration> {
+    ) -> FunctionResult<FunctionConfiguration> {
         self.publish_version(
             &committed.namespace,
             &committed.name,
@@ -34,7 +34,7 @@ where
         )
         .await
         .map_err(|error| match error {
-            LambdaError::ResourceNotFound(_) => LambdaError::PreconditionFailed(
+            FunctionError::ResourceNotFound(_) => FunctionError::PreconditionFailed(
                 "The function was deleted before its committed revision could be published".into(),
             ),
             error => error,
@@ -47,7 +47,7 @@ where
         ns: &str,
         name: &str,
         request: PublishVersionRequest,
-    ) -> LambdaResult<FunctionConfiguration> {
+    ) -> FunctionResult<FunctionConfiguration> {
         if let Some(description) = &request.description {
             validate_description(description)?;
         }
@@ -57,7 +57,7 @@ where
             if let Some(sha) = &request.code_sha256
                 && *sha != current.code.sha256_base64
             {
-                return Err(LambdaError::invalid(format!(
+                return Err(FunctionError::invalid(format!(
                     "CodeSHA256 ({sha}) is different from current CodeSHA256 in $LATEST ({}). Please try again with the CodeSHA256 in $LATEST.",
                     current.code.sha256_base64
                 )));
@@ -73,7 +73,7 @@ where
             let bundle = match self.bundles.get_bundle(&current.code.blob_key).await {
                 Ok(bundle) => bundle,
                 // A concurrent code update replaced this bundle; reload the record.
-                Err(LambdaError::ResourceNotFound(_)) => continue,
+                Err(FunctionError::ResourceNotFound(_)) => continue,
                 Err(error) => return Err(error),
             };
             let version_revision_id = crate::new_uuid_v4()?;
@@ -94,7 +94,7 @@ where
                 .await;
             match self.discard_if_rejected(published, blob_key).await {
                 Ok(version) => return Ok(self.version_configuration(ns, name, version)),
-                Err(LambdaError::PreconditionFailed(_)) if expected.is_none() => {}
+                Err(FunctionError::PreconditionFailed(_)) if expected.is_none() => {}
                 Err(error) => return Err(error),
             }
         }
@@ -107,7 +107,7 @@ where
         ns: &str,
         name: &str,
         page: ListPage<VersionRef>,
-    ) -> LambdaResult<ListVersionsByFunctionResponse> {
+    ) -> FunctionResult<ListVersionsByFunctionResponse> {
         let latest = self.load(ns, name).await?;
         let mut versions = Vec::new();
         let after = match page.marker {

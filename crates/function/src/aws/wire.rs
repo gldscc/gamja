@@ -1,6 +1,6 @@
 //! Transport-neutral HTTP request/response values for the Lambda REST-JSON protocol.
 
-use super::error::{LambdaError, LambdaResult};
+use super::error::{FunctionError, FunctionResult};
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header::CONTENT_TYPE};
 use model::encoding::percent_decode_form_utf8;
@@ -55,17 +55,17 @@ impl LambdaHttpResponse {
         }
     }
 
-    pub fn json(status: StatusCode, value: &impl Serialize) -> LambdaResult<Self> {
+    pub fn json(status: StatusCode, value: &impl Serialize) -> FunctionResult<Self> {
         let body = serde_json::to_vec(value)
-            .map_err(|e| LambdaError::Service(format!("encode Lambda response: {e}")))?;
+            .map_err(|e| FunctionError::Service(format!("encode Lambda response: {e}")))?;
         Ok(Self::json_bytes(status, body.into()))
     }
 
     /// Render an error, logging internal detail that the client response omits.
-    pub fn error(error: &LambdaError, request_id: &str) -> Self {
-        if let LambdaError::Service(detail) = error {
+    pub fn error(error: &FunctionError, request_id: &str) -> Self {
+        if let FunctionError::Service(detail) = error {
             model::log::error(
-                "lambda",
+                "function",
                 "request failed",
                 &[
                     model::log::Field::str("request_id", request_id),
@@ -93,7 +93,7 @@ impl LambdaHttpResponse {
 pub(super) struct Query(Vec<(String, String)>);
 
 impl Query {
-    pub(super) fn parse(raw: &str) -> LambdaResult<Self> {
+    pub(super) fn parse(raw: &str) -> FunctionResult<Self> {
         raw.split('&')
             .filter(|pair| !pair.is_empty())
             .map(|pair| {
@@ -103,7 +103,7 @@ impl Query {
                     percent_decode_form_utf8(value)?,
                 ))
             })
-            .collect::<LambdaResult<_>>()
+            .collect::<FunctionResult<_>>()
             .map(Self)
     }
 
@@ -115,11 +115,11 @@ impl Query {
     }
 
     /// Single-valued parameter. Repeats are rejected so that the value authorized is the only one.
-    pub(super) fn get(&self, key: &str) -> LambdaResult<Option<&str>> {
+    pub(super) fn get(&self, key: &str) -> FunctionResult<Option<&str>> {
         let mut values = self.0.iter().filter(|(k, _)| k == key);
         let first = values.next().map(|(_, v)| v.as_str());
         if values.next().is_some() {
-            return Err(LambdaError::invalid(format!(
+            return Err(FunctionError::invalid(format!(
                 "Query parameter '{key}' must be specified at most once"
             )));
         }
@@ -128,23 +128,23 @@ impl Query {
 }
 
 /// Parse a JSON request body, treating an empty body as `{}`.
-pub(super) fn parse_body<T: DeserializeOwned>(body: &[u8]) -> LambdaResult<T> {
+pub(super) fn parse_body<T: DeserializeOwned>(body: &[u8]) -> FunctionResult<T> {
     let body = if body.is_empty() { b"{}" } else { body };
     serde_json::from_slice(body)
-        .map_err(|e| LambdaError::invalid(format!("Could not parse request body into json: {e}")))
+        .map_err(|e| FunctionError::invalid(format!("Could not parse request body into json: {e}")))
 }
 
 /// Read an optional header as text, rejecting non-ASCII values.
 pub(super) fn header_str<'a>(
     headers: &'a HeaderMap,
     name: &HeaderName,
-) -> LambdaResult<Option<&'a str>> {
+) -> FunctionResult<Option<&'a str>> {
     headers
         .get(name)
         .map(|value| {
             value
                 .to_str()
-                .map_err(|_| LambdaError::invalid(format!("Invalid '{name}' header")))
+                .map_err(|_| FunctionError::invalid(format!("Invalid '{name}' header")))
         })
         .transpose()
 }

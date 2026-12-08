@@ -16,7 +16,7 @@ use core_roles::{
     CONTROLLER_POLICY_JSON, CSI_CONTROLLER_POLICY_JSON, CSI_NODE_POLICY_JSON, ID_VAULT_POLICY_JSON,
 };
 use gateway_roles::{
-    GATEWAY_LAMBDA_POLICY_JSON, GATEWAY_NFS_POLICY_JSON, GATEWAY_RDB_POLICY_JSON,
+    GATEWAY_FUNCTION_POLICY_JSON, GATEWAY_NFS_POLICY_JSON, GATEWAY_RDB_POLICY_JSON,
     GATEWAY_REGISTRY_POLICY_JSON, GATEWAY_S3_POLICY_JSON, GATEWAY_SQS_POLICY_JSON,
     GATEWAY_TABLE_POLICY_JSON, GATEWAY_WEBDAV_POLICY_JSON,
 };
@@ -72,8 +72,8 @@ pub const PEER_POLICIES: &[BuiltinPeerPolicySpec] = &[
         policy_json: GATEWAY_RDB_POLICY_JSON,
     },
     BuiltinPeerPolicySpec {
-        role: "gateway-lambda",
-        policy_json: GATEWAY_LAMBDA_POLICY_JSON,
+        role: "gateway-function",
+        policy_json: GATEWAY_FUNCTION_POLICY_JSON,
     },
     BuiltinPeerPolicySpec {
         role: "id-vault",

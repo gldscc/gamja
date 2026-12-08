@@ -5,7 +5,7 @@ use super::{
     services::HostServices,
 };
 use crate::{
-    LambdaError, LambdaResult,
+    FunctionError, FunctionResult,
     aws::types::LogType,
     ports::{
         FunctionErrorKind, FunctionRuntime, InternalPlatformBridge, InvocationOutcome,
@@ -48,7 +48,7 @@ impl V8FunctionRuntime {
         assumer: Arc<dyn RoleAssumer>,
         bridge: Arc<dyn InternalPlatformBridge>,
         sandbox_worker: SandboxWorkerSpec,
-    ) -> LambdaResult<Self> {
+    ) -> FunctionResult<Self> {
         let egress = EgressPolicy {
             max_response_bytes: policy.max_payload_bytes,
             ..EgressPolicy::default()
@@ -63,13 +63,13 @@ impl V8FunctionRuntime {
         bridge: Arc<dyn InternalPlatformBridge>,
         sandbox_worker: SandboxWorkerSpec,
         egress: EgressPolicy,
-    ) -> LambdaResult<Self> {
-        policy.validate().map_err(LambdaError::from)?;
+    ) -> FunctionResult<Self> {
+        policy.validate().map_err(FunctionError::from)?;
         let egress = policy
             .egress_enabled
             .then(|| SafeEgressClient::new(egress))
             .transpose()
-            .map_err(LambdaError::from)?;
+            .map_err(FunctionError::from)?;
         Ok(Self {
             region,
             permits: Arc::new(Semaphore::new(policy.max_isolates)),
@@ -93,8 +93,8 @@ impl V8FunctionRuntime {
         function_name: &str,
         role_arn: &str,
         timeout_secs: u32,
-    ) -> LambdaResult<Arc<TemporaryCredentials>> {
-        let session_name = format!("lambda-{}", model::text::truncate_utf8(function_name, 57));
+    ) -> FunctionResult<Arc<TemporaryCredentials>> {
+        let session_name = format!("function-{}", model::text::truncate_utf8(function_name, 55));
         self.credentials
             .get(
                 namespace,
@@ -119,31 +119,31 @@ impl FunctionRuntime for V8FunctionRuntime {
         self.credentials.invalidate(namespace, function_name).await;
     }
 
-    fn acquire_slot(&self) -> LambdaResult<Self::Slot> {
+    fn acquire_slot(&self) -> FunctionResult<Self::Slot> {
         self.permits
             .clone()
             .try_acquire_owned()
             .map(V8ExecutionSlot)
-            .map_err(|_| LambdaError::TooManyRequests("No function isolate is available".into()))
+            .map_err(|_| FunctionError::TooManyRequests("No function isolate is available".into()))
     }
 
     async fn invoke_with_slot(
         &self,
         permit: Self::Slot,
         mut req: InvocationRequest,
-    ) -> LambdaResult<InvocationOutcome> {
+    ) -> FunctionResult<InvocationOutcome> {
         if !Arc::ptr_eq(permit.0.semaphore(), &self.permits) {
-            return Err(LambdaError::Service(
+            return Err(FunctionError::Service(
                 "execution slot belongs to another runtime".into(),
             ));
         }
         if req.memory_mb == 0 || req.memory_mb > self.policy.max_memory_mb {
-            return Err(LambdaError::invalid(
+            return Err(FunctionError::invalid(
                 "invocation memory exceeds runtime bounds",
             ));
         }
         if req.payload.len() > self.policy.max_payload_bytes {
-            return Err(LambdaError::RequestTooLarge(
+            return Err(FunctionError::RequestTooLarge(
                 "invocation payload exceeds runtime bounds".into(),
             ));
         }
@@ -151,8 +151,8 @@ impl FunctionRuntime for V8FunctionRuntime {
             .deadline
             .min(Instant::now() + Duration::from_secs(self.policy.max_timeout_seconds));
         let session_name = format!(
-            "lambda-{}",
-            model::text::truncate_utf8(&req.function_name, 57)
+            "function-{}",
+            model::text::truncate_utf8(&req.function_name, 55)
         );
         let assumption = self.credentials.get(
             &req.namespace,
@@ -192,11 +192,11 @@ impl FunctionRuntime for V8FunctionRuntime {
             let capture_logs = req.log_type == LogType::Tail;
             let (result, logs) =
                 sandbox::run(&worker, &invocation, &req, services, capture_logs)
-                    .map_err(|e| LambdaError::Service(format!("sandbox worker failed: {e}")))?;
+                    .map_err(|e| FunctionError::Service(format!("sandbox worker failed: {e}")))?;
             Ok(finish(req, result, Some(logs)))
         })
         .await
-        .map_err(|e| LambdaError::Service(format!("V8 invocation task failed: {e}")))?
+        .map_err(|e| FunctionError::Service(format!("V8 invocation task failed: {e}")))?
     }
 }
 

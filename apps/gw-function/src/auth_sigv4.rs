@@ -1,6 +1,6 @@
 use auth::sigv4::SigV4ErrorKind;
 use function::{
-    LambdaError, LambdaResult,
+    FunctionError, FunctionResult,
     aws::router::{
         LAMBDA_SERVICE_PRINCIPAL, PASS_ROLE_ACTION, RouteAuthorization, S3_GET_OBJECT_ACTION,
     },
@@ -15,7 +15,7 @@ pub(crate) async fn authorize(
     session: &VerifiedSigV4Session,
     route: RouteAuthorization,
     transport: FrontDoorTransport,
-) -> LambdaResult<()> {
+) -> FunctionResult<()> {
     authorizer
         .authorize_session(
             session,
@@ -51,13 +51,13 @@ pub(crate) async fn authorize(
         let bucket = s3_arn
             .strip_prefix("arn:aws:s3:::")
             .and_then(|rest| rest.split_once('/').map(|(b, _)| b))
-            .ok_or_else(|| LambdaError::invalid("invalid S3 code resource ARN"))?;
+            .ok_or_else(|| FunctionError::invalid("invalid S3 code resource ARN"))?;
         let owner_namespace = session
             .bucket_owner_namespace(bucket)
             .await
             .map_err(map_error)?;
         if owner_namespace.as_deref() != Some(session.namespace()) {
-            return Err(LambdaError::AccessDenied(
+            return Err(FunctionError::AccessDenied(
                 "cross-namespace S3 bucket access is not allowed".into(),
             ));
         }
@@ -78,29 +78,29 @@ pub(crate) async fn authorize(
     Ok(())
 }
 
-pub(crate) fn map_error(error: GatewaySigV4Error) -> LambdaError {
+pub(crate) fn map_error(error: GatewaySigV4Error) -> FunctionError {
     match error {
-        GatewaySigV4Error::InvalidHeader(message) => LambdaError::invalid(message),
+        GatewaySigV4Error::InvalidHeader(message) => FunctionError::invalid(message),
         GatewaySigV4Error::SigV4(error) => match error.kind {
-            SigV4ErrorKind::InvalidHeader => LambdaError::invalid(error.message),
-            _ => LambdaError::AccessDenied(error.message),
+            SigV4ErrorKind::InvalidHeader => FunctionError::invalid(error.message),
+            _ => FunctionError::AccessDenied(error.message),
         },
         GatewaySigV4Error::StaleSecuritySync => {
-            LambdaError::AccessDenied("security state synchronization is stale".into())
+            FunctionError::AccessDenied("security state synchronization is stale".into())
         }
         GatewaySigV4Error::NoAuthority | GatewaySigV4Error::UnknownAccessKey => {
-            LambdaError::AccessDenied("invalid or expired AWS access key".into())
+            FunctionError::AccessDenied("invalid or expired AWS access key".into())
         }
         GatewaySigV4Error::TokenExpired => {
-            LambdaError::AccessDenied("security token expired".into())
+            FunctionError::AccessDenied("security token expired".into())
         }
         GatewaySigV4Error::InvalidSecurityToken => {
-            LambdaError::AccessDenied("invalid security token".into())
+            FunctionError::AccessDenied("invalid security token".into())
         }
         GatewaySigV4Error::Quarantined => {
-            LambdaError::AccessDenied(contracts::QUARANTINED_MSG.into())
+            FunctionError::AccessDenied(contracts::QUARANTINED_MSG.into())
         }
-        GatewaySigV4Error::AccessDenied(message) => LambdaError::AccessDenied(message),
-        GatewaySigV4Error::Backend(message) => LambdaError::Service(message),
+        GatewaySigV4Error::AccessDenied(message) => FunctionError::AccessDenied(message),
+        GatewaySigV4Error::Backend(message) => FunctionError::Service(message),
     }
 }

@@ -12,7 +12,7 @@ use model::{
 
 use super::service_error;
 use crate::{
-    LambdaError, LambdaResult,
+    FunctionError, FunctionResult,
     ports::{CodeBundleStore, StoredBundleMeta},
 };
 
@@ -29,7 +29,7 @@ struct BundleStorage {
 }
 
 impl ObjectCodeBundleStore {
-    /// The object service must already be bound to the agent's `protocol:lambda` scope.
+    /// The object service must already be bound to the agent's `protocol:function` scope.
     pub fn new(objects: Arc<dyn ObjectService>, dataset: DatasetId, code_cache_bytes: u64) -> Self {
         let budget = usize::try_from(code_cache_bytes).unwrap_or(usize::MAX);
         Self {
@@ -44,8 +44,8 @@ impl ObjectCodeBundleStore {
 
     async fn blocking<T: Send + 'static>(
         &self,
-        operation: impl FnOnce(&BundleStorage) -> LambdaResult<T> + Send + 'static,
-    ) -> LambdaResult<T> {
+        operation: impl FnOnce(&BundleStorage) -> FunctionResult<T> + Send + 'static,
+    ) -> FunctionResult<T> {
         let storage = self.inner.clone();
         tokio::task::spawn_blocking(move || operation(&storage))
             .await
@@ -62,7 +62,7 @@ impl BundleStorage {
 
 #[async_trait]
 impl CodeBundleStore for ObjectCodeBundleStore {
-    async fn put_bundle(&self, blob_key: &str, bytes: Bytes) -> LambdaResult<StoredBundleMeta> {
+    async fn put_bundle(&self, blob_key: &str, bytes: Bytes) -> FunctionResult<StoredBundleMeta> {
         let key = blob_key.to_owned();
         self.blocking(move |storage| {
             let _guard = storage.io.read();
@@ -80,7 +80,7 @@ impl CodeBundleStore for ObjectCodeBundleStore {
         .await
     }
 
-    async fn get_bundle(&self, blob_key: &str) -> LambdaResult<Bytes> {
+    async fn get_bundle(&self, blob_key: &str) -> FunctionResult<Bytes> {
         if let Some(bytes) = self.inner.cache.get(blob_key) {
             return Ok(bytes);
         }
@@ -95,7 +95,7 @@ impl CodeBundleStore for ObjectCodeBundleStore {
                 .head_object(storage.dataset, &key)
                 .map_err(|error| {
                     if error.kind() == ErrorKind::NotFound {
-                        LambdaError::ResourceNotFound(format!("Code bundle {key} does not exist"))
+                        FunctionError::ResourceNotFound(format!("Code bundle {key} does not exist"))
                     } else {
                         service_error(error)
                     }
@@ -106,7 +106,7 @@ impl CodeBundleStore for ObjectCodeBundleStore {
                 .get_range(&object, 0, object.size, &mut output)
                 .map_err(|error| {
                     if error.kind() == ErrorKind::NotFound {
-                        LambdaError::ResourceNotFound(format!("Code bundle {key} does not exist"))
+                        FunctionError::ResourceNotFound(format!("Code bundle {key} does not exist"))
                     } else {
                         service_error(error)
                     }
@@ -121,7 +121,7 @@ impl CodeBundleStore for ObjectCodeBundleStore {
         .await
     }
 
-    async fn delete_bundles(&self, blob_keys: &[String]) -> LambdaResult<()> {
+    async fn delete_bundles(&self, blob_keys: &[String]) -> FunctionResult<()> {
         let keys = blob_keys.to_vec();
         self.blocking(move |storage| {
             let _guard = storage.io.write();

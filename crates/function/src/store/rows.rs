@@ -11,7 +11,7 @@ use model::Error;
 use serde::{Serialize, de::DeserializeOwned};
 
 use super::service_error;
-use crate::{LambdaError, LambdaResult, ports::Page};
+use crate::{FunctionError, FunctionResult, ports::Page};
 
 const REVISION: &str = "revision_id";
 const ETAG: &str = "row_etag";
@@ -28,7 +28,7 @@ fn condition_failed(error: &Error) -> bool {
 #[allow(clippy::disallowed_methods)] // This backoff runs on a dedicated blocking worker.
 pub(super) fn retry_item_lock<T>(
     mut write: impl FnMut() -> model::Result<T>,
-) -> LambdaResult<bool> {
+) -> FunctionResult<bool> {
     const MAX_LOCK_RETRIES: u32 = 5;
     for attempt in 0..=MAX_LOCK_RETRIES {
         match write() {
@@ -47,17 +47,17 @@ pub(super) fn retry_item_lock<T>(
             Err(error) => return Err(service_error(error)),
         }
     }
-    Err(LambdaError::PreconditionFailed(
-        "Lambda metadata is locked by a concurrent transaction; retry the request".into(),
+    Err(FunctionError::PreconditionFailed(
+        "Function metadata is locked by a concurrent transaction; retry the request".into(),
     ))
 }
 
-pub(super) fn not_found(kind: &str, name: &str) -> LambdaError {
-    LambdaError::ResourceNotFound(format!("{kind} {name} does not exist"))
+pub(super) fn not_found(kind: &str, name: &str) -> FunctionError {
+    FunctionError::ResourceNotFound(format!("{kind} {name} does not exist"))
 }
 
-pub(super) fn conflict(kind: &str, name: &str) -> LambdaError {
-    LambdaError::ResourceConflict(format!("{kind} {name} already exists"))
+pub(super) fn conflict(kind: &str, name: &str) -> FunctionError {
+    FunctionError::ResourceConflict(format!("{kind} {name} already exists"))
 }
 
 pub(super) struct Row<T> {
@@ -83,13 +83,13 @@ impl<T> Row<T> {
     }
 }
 
-pub(super) fn decode<T: DeserializeOwned>(item: Item) -> LambdaResult<Row<T>> {
+pub(super) fn decode<T: DeserializeOwned>(item: Item) -> FunctionResult<Row<T>> {
     let Some(AttributeValue::S(payload)) = item.get(PAYLOAD) else {
-        return Err(service_error("missing Lambda record payload"));
+        return Err(service_error("missing Function record payload"));
     };
     let etag = match item.get(ETAG) {
         Some(AttributeValue::S(etag)) => etag.clone(),
-        _ => return Err(service_error("missing Lambda row etag")),
+        _ => return Err(service_error("missing Function row etag")),
     };
     Ok(Row {
         record: serde_json::from_str(payload).map_err(service_error)?,
@@ -104,7 +104,10 @@ pub(super) struct RowTable {
 }
 
 impl RowTable {
-    pub fn new(client: &PlatformTableClient, spec: EnsurePlatformTableSpec) -> LambdaResult<Self> {
+    pub fn new(
+        client: &PlatformTableClient,
+        spec: EnsurePlatformTableSpec,
+    ) -> FunctionResult<Self> {
         let id = client.ensure_table(&spec).map_err(service_error)?;
         Ok(Self {
             id,
@@ -116,12 +119,12 @@ impl RowTable {
         self.schema.partition_key.name.clone()
     }
 
-    fn sk(&self) -> LambdaResult<String> {
+    fn sk(&self) -> FunctionResult<String> {
         self.schema
             .sort_key
             .as_ref()
             .map(|key| key.name.clone())
-            .ok_or_else(|| service_error("Lambda tables require a sort key"))
+            .ok_or_else(|| service_error("Function tables require a sort key"))
     }
 
     pub fn key(&self, pk: &str, sk: &str) -> TableKey {
@@ -136,7 +139,7 @@ impl RowTable {
         key: TableKey,
         record: &T,
         revision: &str,
-    ) -> LambdaResult<Item> {
+    ) -> FunctionResult<Item> {
         // A fresh storage token also fences writers across delete and recreate.
         let mut token = [0; 16];
         getrandom::fill(&mut token).map_err(service_error)?;
@@ -145,7 +148,7 @@ impl RowTable {
             (
                 self.sk()?,
                 key.sk
-                    .ok_or_else(|| service_error("missing Lambda sort key"))?
+                    .ok_or_else(|| service_error("missing Function sort key"))?
                     .to_attribute_value(),
             ),
             (
@@ -191,7 +194,7 @@ impl RowTable {
         &self,
         client: &PlatformTableClient,
         key: TableKey,
-    ) -> LambdaResult<Option<Row<T>>> {
+    ) -> FunctionResult<Option<Row<T>>> {
         client
             .tables()
             .get_item(&GetItemReq {
@@ -215,7 +218,7 @@ impl RowTable {
         marker: Option<&str>,
         max_items: usize,
         matches: impl Fn(&T) -> bool,
-    ) -> LambdaResult<Page<T>> {
+    ) -> FunctionResult<Page<T>> {
         let mut key_condition = KeyCondition {
             expression: "#pk = :pk".into(),
             expr_attr_names: [("#pk".into(), self.pk())].into(),
@@ -299,7 +302,7 @@ mod tests {
                 attempts += 1;
                 Err(conflict.into())
             });
-            assert!(matches!(result, Err(LambdaError::Service(_))));
+            assert!(matches!(result, Err(FunctionError::Service(_))));
             assert_eq!(attempts, 1);
         }
     }

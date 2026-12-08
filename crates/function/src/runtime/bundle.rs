@@ -1,4 +1,4 @@
-use crate::{LambdaError, LambdaResult};
+use crate::{FunctionError, FunctionResult};
 use flate2::read::DeflateDecoder;
 use rawzip::{CompressionMethod, ZipArchive};
 use std::{
@@ -15,7 +15,7 @@ const EXTENSIONS: [&str; 3] = [".js", ".cjs", ".mjs"];
 pub(super) struct Bundle(HashMap<String, String>);
 
 impl Bundle {
-    pub(super) fn load(data: &[u8], deadline: Instant) -> LambdaResult<Self> {
+    pub(super) fn load(data: &[u8], deadline: Instant) -> FunctionResult<Self> {
         let archive = ZipArchive::from_slice(data).map_err(invalid_zip)?;
         let mut entries = archive.entries();
         let mut modules = HashMap::new();
@@ -141,7 +141,7 @@ fn copy_bounded(
     )
 }
 
-fn validate_path(path: &str) -> LambdaResult<()> {
+fn validate_path(path: &str) -> FunctionResult<()> {
     if path.is_empty()
         || path.starts_with('/')
         || path.contains(['\\', '\0', ':'])
@@ -155,6 +155,6 @@ fn validate_path(path: &str) -> LambdaResult<()> {
     Ok(())
 }
 
-fn invalid_zip(error: impl std::fmt::Display) -> LambdaError {
-    LambdaError::invalid(format!("Invalid ZIP bundle: {error}"))
+fn invalid_zip(error: impl std::fmt::Display) -> FunctionError {
+    FunctionError::invalid(format!("Invalid ZIP bundle: {error}"))
 }
