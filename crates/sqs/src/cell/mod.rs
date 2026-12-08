@@ -13,7 +13,7 @@ use crate::{
 };
 use codec::{PayloadStorage, StoredDedupRecord, StoredMessageRecord};
 use contracts::sqs::{SendMessageReq, SendMessageResp, SqsError, SqsResult};
-use model::time::now_ms;
+use model::time::Clock;
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use std::{
@@ -69,6 +69,7 @@ pub struct QueueRuntime {
     pub(crate) cells: Vec<Mutex<CellShard>>,
     pub(crate) wheel: Arc<Mutex<TimingWheel>>,
     pub(crate) wheel_wake: Arc<Notify>,
+    pub(crate) clock: Arc<dyn Clock>,
     pub waiters: Arc<Notify>,
     next_seq: AtomicU64,
     next_fifo_seq: AtomicU64,
@@ -91,10 +92,11 @@ impl QueueRuntime {
         durable: CellDurableStore,
         wheel: Arc<Mutex<TimingWheel>>,
         wheel_wake: Arc<Notify>,
+        clock: Arc<dyn Clock>,
     ) -> SqsResult<Self> {
         let qhash = queue_hash(&queue.pk);
         let (msgs, dedups) = durable.scan_queue_records(&qhash)?;
-        let now = now_ms();
+        let now = clock.now_ms();
         let retention_ms = u64::from(queue.message_retention_period) * 1000;
 
         let cells: Vec<Mutex<CellShard>> = (0..NUM_CELLS)
@@ -204,6 +206,7 @@ impl QueueRuntime {
             cells,
             wheel,
             wheel_wake,
+            clock,
             waiters: Arc::new(Notify::new()),
             next_seq: AtomicU64::new(max_seq.saturating_add(1)),
             next_fifo_seq: AtomicU64::new(max_fifo_seq.saturating_add(1)),
@@ -293,7 +296,7 @@ impl QueueRuntime {
         };
 
         for _ in 0..max_attempts {
-            let now = now_ms();
+            let now = self.clock.now_ms();
             let expected_dedup_raw = if let Some((_, ref dkey)) = dedup_info {
                 match self.durable.get_dedup_raw(dkey)? {
                     Some((existing, _)) if existing.expires_at_ms > now => {
@@ -363,7 +366,7 @@ impl QueueRuntime {
                 )?;
                 if !committed {
                     drop(slab_guard);
-                    let recheck_now = now_ms();
+                    let recheck_now = self.clock.now_ms();
                     if let Some(winner) = self.durable.get_dedup(dkey)?
                         && winner.expires_at_ms > recheck_now
                     {

@@ -2,6 +2,7 @@ use auth::Authority;
 use contracts::ObjectService;
 use function::{
     LambdaError, LambdaService,
+    ports::AsyncInvocationQueue,
     runtime::{
         AuthorityRoleAssumer, HttpInternalPlatformBridge, SandboxWorkerSpec, V8FunctionRuntime,
     },
@@ -22,6 +23,7 @@ pub fn build_service(
     objects: Arc<dyn ObjectService>,
     authority: Arc<Authority>,
     worker: SandboxWorkerSpec,
+    async_queue: Arc<dyn AsyncInvocationQueue>,
 ) -> Result<Arc<GatewayService>> {
     let policy = config.runtime_policy();
     let bundles = ObjectCodeBundleStore::new(objects, DatasetId::SYSTEM, policy.code_cache_bytes);
@@ -44,7 +46,15 @@ pub fn build_service(
         config.egress.policy(),
     )
     .map_err(startup_error)?;
-    LambdaService::new(&config.region, policy, metadata, bundles, runtime).map(Arc::new)
+    LambdaService::new(
+        &config.region,
+        policy,
+        metadata,
+        bundles,
+        runtime,
+        async_queue,
+    )
+    .map(Arc::new)
 }
 
 pub(super) fn startup_error(error: LambdaError) -> Error {

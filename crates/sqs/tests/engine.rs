@@ -1879,3 +1879,101 @@ async fn fifo_concurrent_dedup_via_replicated_durability_port_enforces_commit_or
         eng.shutdown().await;
     }
 }
+
+#[tokio::test]
+async fn sqs_engine_open_with_clock_is_deterministic_across_instances() {
+    struct FixedClock(u64);
+    impl model::time::Clock for FixedClock {
+        fn now_ms(&self) -> u64 {
+            self.0
+        }
+    }
+
+    const FIXED_MS: u64 = 1_700_000_001_000;
+    let mut snapshots = Vec::new();
+
+    for _ in 0..2 {
+        let dir = tempfile::tempdir().unwrap();
+        let group = Group::create_image(dir.path().join("sqs-det.img"), 16 << 20).unwrap();
+        let store = Arc::new(Store::new(group, Limits::default()).unwrap());
+        let slab = TestSlab::new();
+        let table = Arc::new(TableEngine::new(Arc::clone(&store), slab.clone()));
+        let ensure: Arc<dyn PlatformTableEnsurePort> = table.clone();
+        let table_port: Arc<dyn TablePort> = table;
+        let clock: Arc<dyn model::time::Clock> = Arc::new(FixedClock(FIXED_MS));
+        let engine = SqsEngine::open_with_clock(
+            store,
+            slab,
+            table_port,
+            ensure,
+            SqsConfig::default(),
+            clock,
+        );
+
+        let created = engine
+            .create_queue(&CreateQueueReq {
+                queue_name: "deterministic-q".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let attrs = engine
+            .get_queue_attributes(&GetQueueAttributesReq {
+                queue_url: created.queue_url.clone(),
+                attribute_names: vec!["CreatedTimestamp".into(), "LastModifiedTimestamp".into()],
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            attrs.attributes.get("CreatedTimestamp").map(String::as_str),
+            Some("1700000001")
+        );
+        assert_eq!(
+            attrs
+                .attributes
+                .get("LastModifiedTimestamp")
+                .map(String::as_str),
+            Some("1700000001")
+        );
+
+        let mut ids = Vec::new();
+        for i in 0..4 {
+            let sent = engine
+                .send_message(&SendMessageReq {
+                    queue_url: created.queue_url.clone(),
+                    message_body: format!("msg-{i}"),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            ids.push(sent.message_id);
+        }
+
+        let recvd = engine
+            .receive_message(&ReceiveMessageReq {
+                queue_url: created.queue_url.clone(),
+                max_number_of_messages: Some(4),
+                attribute_names: vec!["All".into()],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(recvd.messages.len(), 4);
+        for m in &recvd.messages {
+            assert_eq!(
+                m.attributes.get("SentTimestamp").map(String::as_str),
+                Some("1700000001000")
+            );
+            assert_eq!(
+                m.attributes
+                    .get("ApproximateFirstReceiveTimestamp")
+                    .map(String::as_str),
+                Some("1700000001000")
+            );
+        }
+        snapshots.push(ids);
+        engine.shutdown().await;
+    }
+
+    assert_eq!(snapshots[0], snapshots[1]);
+}
