@@ -12,6 +12,11 @@ use std::{
 const HEADERS_SSOT_REL: &str = "crates/contracts/src/headers.rs";
 const WEB_SRC_REL: &str = "crates/dashboard/web/src";
 const NEXTEST_CONFIG_REL: &str = ".config/nextest.toml";
+const NEXTEST_DURABILITY_FILTER_REL: &str = ".config/nextest.durability.filter";
+const NEXTEST_FAST_BEGIN: &str = "# BEGIN GENERATED: fast.default-filter (source: .config/nextest.durability.filter; sync: bash scripts/ci/sync_nextest_filters.sh --write)";
+const NEXTEST_FAST_END: &str = "# END GENERATED: fast.default-filter";
+const NEXTEST_DUR_BEGIN: &str = "# BEGIN GENERATED: durability.default-filter (source: .config/nextest.durability.filter; sync: bash scripts/ci/sync_nextest_filters.sh --write)";
+const NEXTEST_DUR_END: &str = "# END GENERATED: durability.default-filter";
 
 /// Parse every `pub const ...: &str = "x-gamja-...";` value from `crates/contracts/src/headers.rs`.
 fn parse_canonical_gamja_headers(headers_src: &str) -> BTreeSet<String> {
@@ -354,43 +359,76 @@ fn parse_nextest_toml_fields(src: &str) -> BTreeMap<(String, String), Vec<String
     out
 }
 
-fn normalize_filter_ws(filter: &str) -> String {
-    filter.split_whitespace().collect::<Vec<_>>().join(" ")
+fn render_nextest_generated_block(begin: &str, end: &str, body: &str) -> String {
+    format!("{begin}\ndefault-filter = \"\"\"\n{body}\n\"\"\"\n{end}")
 }
 
-fn validate_nextest_config(src: &str) -> Vec<String> {
-    let fields = parse_nextest_toml_fields(src);
+fn replace_nextest_region(
+    text: &str,
+    begin: &str,
+    end: &str,
+    replacement: &str,
+) -> Result<String, String> {
+    let Some(start_idx) = text.find(begin) else {
+        return Err(format!("missing marker `{begin}` in {NEXTEST_CONFIG_REL}"));
+    };
+    let Some(rel_end_idx) = text[start_idx..].find(end) else {
+        return Err(format!("missing marker `{end}` in {NEXTEST_CONFIG_REL}"));
+    };
+    let end_after = start_idx + rel_end_idx + end.len();
+    let mut out = String::with_capacity(text.len() + replacement.len());
+    out.push_str(&text[..start_idx]);
+    out.push_str(replacement);
+    out.push_str(&text[end_after..]);
+    Ok(out)
+}
+
+fn validate_nextest_config(filter_src: &str, config_src: &str) -> Vec<String> {
     let mut violations = Vec::new();
 
-    let durability_filter = fields
-        .get(&("profile.durability".to_owned(), "default-filter".to_owned()))
-        .and_then(|vals| vals.last())
-        .map(|s| normalize_filter_ws(s))
-        .unwrap_or_default();
-    let fast_filter = fields
-        .get(&("profile.fast".to_owned(), "default-filter".to_owned()))
-        .and_then(|vals| vals.last())
-        .map(|s| normalize_filter_ws(s))
-        .unwrap_or_default();
+    let filter_lines: Vec<&str> = filter_src
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
+        .collect();
+    if filter_lines.is_empty() {
+        violations.push(format!("{NEXTEST_DURABILITY_FILTER_REL} is empty"));
+    } else {
+        let durability_body = filter_lines.join("\n");
+        let fast_body = format!(
+            "all() - (\n{}\n)",
+            filter_lines
+                .iter()
+                .map(|line| format!("  {line}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let fast_block =
+            render_nextest_generated_block(NEXTEST_FAST_BEGIN, NEXTEST_FAST_END, &fast_body);
+        let dur_block =
+            render_nextest_generated_block(NEXTEST_DUR_BEGIN, NEXTEST_DUR_END, &durability_body);
 
-    if durability_filter.is_empty() {
-        violations.push("profile.durability.default-filter is missing or empty".to_owned());
-    }
-    if fast_filter.is_empty() {
-        violations.push("profile.fast.default-filter is missing or empty".to_owned());
-    }
-    if !durability_filter.is_empty() && !fast_filter.is_empty() {
-        let fast_inner = fast_filter
-            .strip_prefix("all() - (")
-            .and_then(|rest| rest.strip_suffix(')'))
-            .map(str::trim);
-        if fast_inner != Some(durability_filter.as_str()) {
-            violations.push(
-                "profile.fast.default-filter must be exact `all() - (<profile.durability.default-filter>)` (one-sided drift detected)".to_owned(),
-            );
+        match replace_nextest_region(
+            config_src,
+            NEXTEST_FAST_BEGIN,
+            NEXTEST_FAST_END,
+            &fast_block,
+        )
+        .and_then(|step1| {
+            replace_nextest_region(&step1, NEXTEST_DUR_BEGIN, NEXTEST_DUR_END, &dur_block)
+        }) {
+            Ok(expected) => {
+                if expected != config_src {
+                    violations.push(format!(
+                        "{NEXTEST_CONFIG_REL} is out of sync with {NEXTEST_DURABILITY_FILTER_REL}; run `bash scripts/ci/sync_nextest_filters.sh --write`"
+                    ));
+                }
+            }
+            Err(err) => violations.push(err),
         }
     }
 
+    let fields = parse_nextest_toml_fields(config_src);
     let default_retries = fields
         .get(&("profile.default".to_owned(), "retries".to_owned()))
         .and_then(|vals| vals.last())
@@ -434,9 +472,12 @@ fn validate_nextest_config(src: &str) -> Vec<String> {
 #[test]
 fn nextest_fast_durability_partition_and_scheduling_invariants() {
     let root = workspace_root();
-    let src = model::fs::read_text(&root.join(NEXTEST_CONFIG_REL), MAX_SOURCE_BYTES)
+    let filter_src =
+        model::fs::read_text(&root.join(NEXTEST_DURABILITY_FILTER_REL), MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {NEXTEST_DURABILITY_FILTER_REL}: {e}"));
+    let config_src = model::fs::read_text(&root.join(NEXTEST_CONFIG_REL), MAX_SOURCE_BYTES)
         .unwrap_or_else(|e| panic!("failed to read {NEXTEST_CONFIG_REL}: {e}"));
-    let violations = validate_nextest_config(&src);
+    let violations = validate_nextest_config(&filter_src, &config_src);
     assert!(
         violations.is_empty(),
         "{NEXTEST_CONFIG_REL} invariant violations ({}):\n  - {}",
@@ -447,8 +488,9 @@ fn nextest_fast_durability_partition_and_scheduling_invariants() {
 
 #[test]
 fn nextest_parity_guard_catches_synthetic_drift_retries_and_serial_groups() {
-    let valid = r#"
-[test-groups.msa-e2e]
+    let filter_src = "# canonical filter\npackage(volume) & test(/^commit_metrics::/)\n";
+    let valid = format!(
+        r#"[test-groups.msa-e2e]
 max-threads = 4
 
 [test-groups.multi-node-durability]
@@ -458,43 +500,57 @@ max-threads = 4
 retries = 0
 
 [profile.fast]
+{NEXTEST_FAST_BEGIN}
 default-filter = """
 all() - (
   package(volume) & test(/^commit_metrics::/)
 )
 """
+{NEXTEST_FAST_END}
 
 [profile.durability]
+{NEXTEST_DUR_BEGIN}
 default-filter = """
 package(volume) & test(/^commit_metrics::/)
 """
-"#;
+{NEXTEST_DUR_END}
+"#
+    );
     assert!(
-        validate_nextest_config(valid).is_empty(),
+        validate_nextest_config(filter_src, &valid).is_empty(),
         "valid synthetic nextest config should pass"
     );
 
-    let drifted = valid.replace(
-        "all() - (\n  package(volume) & test(/^commit_metrics::/)\n)",
-        "all() - (\n  package(volume) & test(/^other::/)\n)",
-    );
-    let drift_violations = validate_nextest_config(&drifted);
+    let edited_source = "package(volume) & test(/^device_faults::/)\n";
+    let stale_violations = validate_nextest_config(edited_source, &valid);
     assert!(
-        drift_violations
+        stale_violations
             .iter()
-            .any(|v| v.contains("one-sided drift detected")),
-        "expected drift violation, got {drift_violations:?}"
+            .any(|v| v.contains("sync_nextest_filters.sh --write")),
+        "expected stale output violation after editing canonical filter, got {stale_violations:?}"
+    );
+
+    let hand_edited_fast = valid.replace(
+        "  package(volume) & test(/^commit_metrics::/)",
+        "  package(volume) & test(/^other::/)",
+    );
+    let fast_drift_violations = validate_nextest_config(filter_src, &hand_edited_fast);
+    assert!(
+        fast_drift_violations
+            .iter()
+            .any(|v| v.contains("sync_nextest_filters.sh --write")),
+        "expected drift violation after hand-editing fast filter, got {fast_drift_violations:?}"
     );
 
     let bad_retries = valid.replace("retries = 0", "retries = 2");
-    let retry_violations = validate_nextest_config(&bad_retries);
+    let retry_violations = validate_nextest_config(filter_src, &bad_retries);
     assert!(
         retry_violations.iter().any(|v| v.contains("retries")),
         "expected retries violation, got {retry_violations:?}"
     );
 
     let serial_group = valid.replace("max-threads = 4", "max-threads = 1");
-    let serial_violations = validate_nextest_config(&serial_group);
+    let serial_violations = validate_nextest_config(filter_src, &serial_group);
     assert!(
         serial_violations
             .iter()

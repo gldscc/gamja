@@ -6,12 +6,13 @@
 #   - durability: crash, SIGKILL, flush-barrier, commit-metrics, recovery, and MSA E2E suites (paired with GAMJA_TEST_FAST_SYNC=0 via `mise run test:durability`)
 #   - heavy:      multi-second soak/throughput stress tests marked #[ignore = "heavy: ..."] (paired with `--run-ignored only` via `mise run test:heavy`)
 #
-# Partition Invariant (enforced by CI/verification):
+# Partition Invariant (enforced by `scripts/ci/sync_nextest_filters.sh --check`, `scripts/ci/dag.sh`,
+# and `crates/contracts/tests/architecture/parity_guards.rs`):
 #   tests(profile.fast) ∩ tests(profile.durability) == ∅
 #   tests(profile.fast) ∪ tests(profile.durability) == tests(profile.default)
-# Note: cargo-nextest 0.9.152 does not support named `[filtersets]` or `group()`/`default()`
-# inside `default-filter`, so `profile.fast.default-filter` and `profile.durability.default-filter`
-# must keep their durability clause list strictly identical.
+# Single Source of Truth (SSOT): `.config/nextest.durability.filter`
+# Edit `.config/nextest.durability.filter` and run `bash scripts/ci/sync_nextest_filters.sh --write`
+# to regenerate both `profile.fast.default-filter` and `profile.durability.default-filter`.
 
 [store]
 dir = "target/nextest"
@@ -92,9 +93,8 @@ test-group = "multi-node-durability"
 threads-required = 2
 
 [profile.fast]
-# Exact complement of `profile.durability.default-filter` (`all() - durability`).
-# Keep strictly synchronized with `profile.durability.default-filter`.
 slow-timeout = { period = "5s", terminate-after = 20 }
+# BEGIN GENERATED: fast.default-filter (source: .config/nextest.durability.filter; sync: bash scripts/ci/sync_nextest_filters.sh --write)
 default-filter = """
 all() - (
   (package(volume) & binary(integration) & (
@@ -168,15 +168,15 @@ all() - (
   | (package(gamja) & binary(integration) & (test(/^msa_e2e::/) | test(/^table_vector_e2e::/)))
 )
 """
+# END GENERATED: fast.default-filter
 
 [profile.e2e]
 slow-timeout = { period = "15s", terminate-after = 12 }
 default-filter = "package(gamja) & binary(integration) & (test(/^msa_e2e::/) | test(/^table_vector_e2e::/))"
 
 [profile.durability]
-# Canonical real-sync durability suite (GAMJA_TEST_FAST_SYNC=0).
-# Keep strictly synchronized with `profile.fast.default-filter`.
 slow-timeout = { period = "15s", terminate-after = 12 }
+# BEGIN GENERATED: durability.default-filter (source: .config/nextest.durability.filter; sync: bash scripts/ci/sync_nextest_filters.sh --write)
 default-filter = """
 (package(volume) & binary(integration) & (
     test(/^commit_metrics::/)
@@ -248,6 +248,7 @@ default-filter = """
 ))
 | (package(gamja) & binary(integration) & (test(/^msa_e2e::/) | test(/^table_vector_e2e::/)))
 """
+# END GENERATED: durability.default-filter
 
 [[profile.durability.overrides]]
 # Sustained 20k real-fsync WAL commit test takes ~267s on macOS APFS F_FULLFSYNC under
