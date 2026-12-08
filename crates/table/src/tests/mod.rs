@@ -3,6 +3,7 @@ mod batch_get;
 mod branch;
 mod gsi_batch;
 mod hybrid;
+mod split_durability;
 mod wave16b_cdc_and_split;
 mod wave18b_sentinel_rejector;
 mod wave18c_k4_harness;
@@ -468,7 +469,14 @@ fn split_fencing_2pc_atomicity_parallel_scan_cdc_and_bridge() -> Result<()> {
         dst.import_range_snapshot(&src.export_range_snapshot(tid, &med, None)?)?,
         3
     );
-    assert_eq!(src.seal_split_range(tid, &[], Some(&med))?, 2);
+    assert_eq!(
+        src.seal_split_range(&contracts::table::SplitSealReq::unconditional(
+            tid,
+            vec![],
+            Some(med)
+        ))?,
+        2
+    );
     put_tag(&src, tid, "pk-01", 2, "ok", None, None)?;
     assert!(matches!(
         put_tag(&src, tid, "pk-06", 2, "moved", None, None),
@@ -1585,8 +1593,12 @@ fn sf75_sf76_sf88_streaming_median_paginated_export_zero_copy_pin_and_post_flip_
     assert!(pages >= 1 && imported == 3);
     assert_eq!(dst.scan(&scan_req(tid, 16))?.items.len(), 3);
 
-    src.seal_split_range(tid, &[], Some(&split_med))?;
-    let purged = src.purge_fenced_out_split_range(tid, &[], Some(&split_med))?;
+    src.seal_split_range(&contracts::table::SplitSealReq::unconditional(
+        tid,
+        vec![],
+        Some(split_med.clone()),
+    ))?;
+    let purged = src.purge_fenced_out_split_range_all(tid, &[], Some(&split_med))?;
     assert_eq!(purged, 3);
     assert_eq!(src.scan(&scan_req(tid, 16))?.items.len(), 3);
     assert_eq!(src.table_metrics(tid)?.item_count, 3);

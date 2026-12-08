@@ -275,6 +275,40 @@ impl WormLockStore {
     pub fn seal_worm_snapshot(&self, req: &SealWormSnapshotReq) -> Result<WormLockRecord> {
         let _seal_guard = self.seal_mutex.lock();
         let record = build_and_validate_lock_record(req)?;
+        // Serialize branch-scoped WORM seals with branch deletion fences (`lock_catalog` ->
+        // `lock_overlay`) so a branch can never transition to both WORM-locked and `Deleted`.
+        let _branch_guards = if let Some(raw_branch_id) = record.target.branch_id.as_deref() {
+            let branch_id = contracts::branch::BranchId::parse(raw_branch_id)?;
+            let catalog_guard = crate::branch::lock_catalog();
+            let overlay_guard = crate::branch::lock_overlay(&branch_id);
+            let meta_key = ::branch::keys::branch_meta_key(&branch_id);
+            let snap_check = self.store.snapshot()?;
+            match snap_check.get_with(&meta_key, ::branch::codec::decode_ref)? {
+                None => return Err(Error::NotFound),
+                Some(meta) if meta.status == contracts::branch::BranchStatus::Deleted => {
+                    return Err(Error::Conflict(
+                        format!(
+                            "cannot seal WORM lock on branch '{branch_id}' with pending deletion fence"
+                        )
+                        .into(),
+                    ));
+                }
+                Some(meta) if meta.status != contracts::branch::BranchStatus::Active => {
+                    return Err(Error::Conflict(
+                        format!(
+                            "cannot seal WORM lock on non-active branch '{branch_id}' (status={:?})",
+                            meta.status
+                        )
+                        .into(),
+                    ));
+                }
+                Some(_) => {}
+            }
+            drop(snap_check);
+            Some((catalog_guard, overlay_guard))
+        } else {
+            None
+        };
         let lock_key = worm_lock_key(&record.lock_id);
         if self.store.get(&lock_key)?.is_some() {
             return Err(Error::Conflict(

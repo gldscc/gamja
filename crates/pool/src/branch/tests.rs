@@ -1173,7 +1173,8 @@ fn pool_branch_catalog_overlay_and_merge_route_through_bridge_and_tier1_quorum()
     branches.delete_branch(&DeleteBranchReq {
         branch_id: b1.clone(),
     })?;
-    assert_eq!(bridge.kv_commits.lock().len(), 3);
+    // 1 merge commit + 1 durable deletion fence + 1 overlay cleanup batch + 1 final marker delete.
+    assert_eq!(bridge.kv_commits.lock().len(), 4);
 
     // Fencing rejects every branch catalog, overlay, pre-image, and merge operation fail-closed.
     bridge.fenced.store(true, Ordering::Release);
@@ -1441,5 +1442,428 @@ fn nested_child_branch_isolates_newer_parent_writes_merges_and_reopen() -> model
     let mut expected_rev = expected;
     expected_rev.reverse();
     assert_eq!(rev, expected_rev);
+    Ok(())
+}
+
+#[test]
+fn interrupted_branch_delete_fences_before_overlay_cleanup_and_resumes_cleanly() -> model::Result<()>
+{
+    use contracts::storage::KvDurabilityPort;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct FailAfterFenceBridge {
+        commits: AtomicUsize,
+        fail_on_commit_num: AtomicUsize,
+    }
+
+    impl KvDurabilityPort for FailAfterFenceBridge {
+        fn before_write(&self, _scope_id: u64) -> model::Result<()> {
+            let n = self.commits.fetch_add(1, Ordering::AcqRel) + 1;
+            let fail_at = self.fail_on_commit_num.load(Ordering::Acquire);
+            if fail_at > 0 && n == fail_at {
+                return Err(model::Error::OutcomeUnknown(
+                    "simulated crash after branch deletion fence".into(),
+                ));
+            }
+            Ok(())
+        }
+
+        fn commit_kv_ops(&self, _scope_id: u64, _encoded_ops: &[u8]) -> model::Result<bool> {
+            Ok(false)
+        }
+
+        fn after_commit(&self, _scope_id: u64, _generation: u64) -> model::Result<()> {
+            Ok(())
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("b7-delete-fence.img");
+    let store = open_test_store(&img, 64 << 20);
+    let bridge = Arc::new(FailAfterFenceBridge {
+        commits: AtomicUsize::new(0),
+        fail_on_commit_num: AtomicUsize::new(0),
+    });
+    let branches = BranchStore::with_bridge(Arc::clone(&store), bridge.clone());
+
+    // Seed base values on main.
+    branches.put_main(b"b7/secret", b"main-secret-should-not-leak")?;
+    branches.put_main(b"b7/override", b"main-old-value")?;
+
+    let b1 = BranchId::parse("feature/b7-fenced-delete")?;
+    create_branch(&branches, &b1, None, BranchScope::Namespace("ns".into()))?;
+    let view = branches.open_view(&b1, None)?;
+    view.delete(b"b7/secret")?;
+    view.put(b"b7/override", b"branch-new-value")?;
+    assert_eq!(view.get(b"b7/secret")?, None);
+    assert_eq!(
+        view.get(b"b7/override")?.as_deref(),
+        Some(b"branch-new-value".as_slice())
+    );
+    drop(view);
+
+    // Inject crash on the 2nd commit inside delete_branch:
+    // Commit #1 = durable BranchStatus::Deleted fence (succeeds!).
+    // Commit #2 = first overlay cleanup batch (fails with simulated crash!).
+    let base_commits = bridge.commits.load(Ordering::Acquire);
+    bridge
+        .fail_on_commit_num
+        .store(base_commits + 2, Ordering::Release);
+
+    let err = branches
+        .delete_branch(&DeleteBranchReq {
+            branch_id: b1.clone(),
+        })
+        .unwrap_err();
+    assert!(matches!(err, model::Error::OutcomeUnknown(_)));
+
+    // B7 CRITICAL INVARIANT: Even though overlay cleanup was interrupted, readers MUST NOT
+    // resolve the branch or see underlying main values (`b7/secret` / `b7/override`).
+    let snap = store.snapshot()?;
+    assert!(matches!(
+        branch::View::open_branch(&snap, &b1, None),
+        Err(model::Error::NotFound)
+    ));
+    assert!(
+        branches
+            .list_branches(None)?
+            .iter()
+            .all(|b| b.branch_id != b1),
+        "fenced deleting branch must not appear in list_branches"
+    );
+    // Re-creating the same branch ID before cleanup completes must fail closed.
+    assert!(matches!(
+        create_branch(&branches, &b1, None, BranchScope::Namespace("ns".into())),
+        Err(model::Error::Conflict(_))
+    ));
+    drop(snap);
+
+    // Clear fault injection and simulate restart recovery via `resume_pending_deletions`.
+    bridge.fail_on_commit_num.store(0, Ordering::Release);
+    drop(branches);
+    drop(store);
+
+    let reopened = Arc::new(Store::new(Group::open(&[img])?, Limits::default())?);
+    let recovered = BranchStore::new(Arc::clone(&reopened));
+    assert_eq!(recovered.resume_pending_deletions()?, 1);
+    assert_eq!(recovered.resume_pending_deletions()?, 0);
+
+    // Exact Zero Residual proof: 0 overlay, ohist, meta, state, or pin keys remain for `b1`.
+    let snap2 = reopened.snapshot()?;
+    assert!(
+        snap2
+            .scan_prefix(&branch::keys::branch_overlay_prefix(&b1), None, 16)?
+            .entries
+            .is_empty()
+    );
+    assert!(
+        snap2
+            .scan_prefix(&branch::keys::branch_ohist_branch_prefix(&b1), None, 16)?
+            .entries
+            .is_empty()
+    );
+    assert!(snap2.get(&branch::keys::branch_meta_key(&b1))?.is_none());
+    assert!(snap2.get(&branch::keys::branch_state_key(&b1))?.is_none());
+    assert!(
+        snap2
+            .scan_prefix(branch::keys::PIN, None, 16)?
+            .entries
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[test]
+fn resume_pending_deletions_enforces_worm_guard_and_continues_draining_on_error()
+-> model::Result<()> {
+    use crate::backup::{SealWormSnapshotReq, WormLockStore};
+    use contracts::shield::WormLockTarget;
+    use contracts::storage::KvDurabilityPort;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct FailNthCommitBridge {
+        commits: AtomicUsize,
+        fail_on_commit_num: AtomicUsize,
+    }
+    impl KvDurabilityPort for FailNthCommitBridge {
+        fn before_write(&self, _scope_id: u64) -> model::Result<()> {
+            let n = self.commits.fetch_add(1, Ordering::AcqRel) + 1;
+            let fail_at = self.fail_on_commit_num.load(Ordering::Acquire);
+            if fail_at > 0 && n == fail_at {
+                return Err(model::Error::OutcomeUnknown(
+                    "simulated crash during branch deletion".into(),
+                ));
+            }
+            Ok(())
+        }
+        fn commit_kv_ops(&self, _scope_id: u64, _encoded_ops: &[u8]) -> model::Result<bool> {
+            Ok(false)
+        }
+        fn after_commit(&self, _scope_id: u64, _generation: u64) -> model::Result<()> {
+            Ok(())
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("b7-worm-recovery.img");
+    let store = open_test_store(&img, 64 << 20);
+    let bridge = Arc::new(FailNthCommitBridge {
+        commits: AtomicUsize::new(0),
+        fail_on_commit_num: AtomicUsize::new(0),
+    });
+    let branches = BranchStore::with_bridge(Arc::clone(&store), bridge.clone());
+
+    let b_worm = BranchId::parse("exp/a-worm-locked")?;
+    let b_err = BranchId::parse("exp/b-transient-err")?;
+    let b_ok = BranchId::parse("exp/c-drain-ok")?;
+
+    for b in [&b_worm, &b_err, &b_ok] {
+        create_branch(&branches, b, None, BranchScope::Namespace("ns".into()))?;
+        let view = branches.open_view(b, None)?;
+        view.put(format!("{}/k", b.as_str()).as_bytes(), b"val")?;
+    }
+
+    // Seal a WORM lock on `b_worm` first, then simulate a pre-existing `BranchStatus::Deleted`
+    // meta tombstone on disk to prove startup recovery enforces the exact same active WORM
+    // retention guard as `delete_branch`.
+    let worm = WormLockStore::new(Arc::clone(&store));
+    worm.seal_worm_snapshot(&SealWormSnapshotReq {
+        lock_id: "lock-b-worm".into(),
+        target: WormLockTarget {
+            scope: "ns/*".into(),
+            base_generation: store.generation()?,
+            snapshot_id: "snap-worm".into(),
+            branch_id: Some(b_worm.as_str().to_owned()),
+            principal_id: "sec-admin".into(),
+            reason: "worm-test".into(),
+        },
+        sealed_at_ms: 1000,
+        retain_secs: 3600,
+        sealed_by: "sec-admin".into(),
+        objects: vec![],
+        pinned_receipts: vec![],
+    })?;
+    let mut worm_meta = branches.get_branch(&b_worm)?;
+    worm_meta.status = BranchStatus::Deleted;
+    store.commit_kv_ops(
+        &[volume::KvOp::Put(
+            &branch::keys::branch_meta_key(&b_worm),
+            &branch::codec::encode_ref(&worm_meta)?,
+        )],
+        std::time::Duration::from_secs(5),
+    )?;
+
+    // Fence `b_err` and `b_ok` with simulated crash after the durable fence commit.
+    for b in [&b_err, &b_ok] {
+        let base = bridge.commits.load(Ordering::Acquire);
+        bridge.fail_on_commit_num.store(base + 2, Ordering::Release);
+        assert!(matches!(
+            branches.delete_branch(&DeleteBranchReq {
+                branch_id: b.clone()
+            }),
+            Err(model::Error::OutcomeUnknown(_))
+        ));
+    }
+
+    // Inject failure on the 1st commit of `resume_pending_deletions` (which hits `b_err`, since
+    // `b_worm` is skipped before any commit!). `b_ok` MUST still be drained instead of halting!
+    let base = bridge.commits.load(Ordering::Acquire);
+    bridge.fail_on_commit_num.store(base + 1, Ordering::Release);
+    let err = branches.resume_pending_deletions().unwrap_err();
+    assert!(matches!(err, model::Error::OutcomeUnknown(_)));
+
+    let snap = store.snapshot()?;
+    assert!(
+        snap.get(&branch::keys::branch_meta_key(&b_ok))?.is_none(),
+        "later pending branch b_ok must be drained even when earlier branch b_err errored"
+    );
+    assert!(
+        snap.get(&branch::keys::branch_meta_key(&b_worm))?.is_some(),
+        "WORM-protected branch b_worm must NOT be deleted during startup recovery"
+    );
+    assert!(
+        !snap
+            .scan_prefix(&branch::keys::branch_overlay_prefix(&b_worm), None, 16)?
+            .entries
+            .is_empty(),
+        "WORM-protected branch b_worm overlay keys must remain intact"
+    );
+    assert!(
+        snap.get(&branch::keys::branch_meta_key(&b_err))?.is_some(),
+        "b_err remains pending until retry"
+    );
+    drop(snap);
+
+    // Clear fault injection: retry drains `b_err` and skips `b_worm` cleanly returning Ok(1).
+    bridge.fail_on_commit_num.store(0, Ordering::Release);
+    assert_eq!(branches.resume_pending_deletions()?, 1);
+    assert_eq!(branches.resume_pending_deletions()?, 0);
+    let snap2 = store.snapshot()?;
+    assert!(snap2.get(&branch::keys::branch_meta_key(&b_err))?.is_none());
+    assert!(
+        snap2
+            .get(&branch::keys::branch_meta_key(&b_worm))?
+            .is_some()
+    );
+    Ok(())
+}
+
+#[test]
+fn worm_seal_and_branch_delete_fence_are_mutually_exclusive() -> model::Result<()> {
+    use crate::backup::{SealWormSnapshotReq, WormLockStore};
+    use contracts::shield::WormLockTarget;
+    use contracts::storage::KvDurabilityPort;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct FailNthCommitBridge {
+        commits: AtomicUsize,
+        fail_on_commit_num: AtomicUsize,
+    }
+    impl KvDurabilityPort for FailNthCommitBridge {
+        fn before_write(&self, _scope_id: u64) -> model::Result<()> {
+            let n = self.commits.fetch_add(1, Ordering::AcqRel) + 1;
+            let fail_at = self.fail_on_commit_num.load(Ordering::Acquire);
+            if fail_at > 0 && n == fail_at {
+                return Err(model::Error::OutcomeUnknown(
+                    "simulated crash after branch deletion fence".into(),
+                ));
+            }
+            Ok(())
+        }
+        fn commit_kv_ops(&self, _scope_id: u64, _encoded_ops: &[u8]) -> model::Result<bool> {
+            Ok(false)
+        }
+        fn after_commit(&self, _scope_id: u64, _generation: u64) -> model::Result<()> {
+            Ok(())
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("b7-worm-mutex.img");
+    let store = open_test_store(&img, 64 << 20);
+    let bridge = Arc::new(FailNthCommitBridge {
+        commits: AtomicUsize::new(0),
+        fail_on_commit_num: AtomicUsize::new(0),
+    });
+    let branches = Arc::new(BranchStore::with_bridge(Arc::clone(&store), bridge.clone()));
+    let worm = Arc::new(WormLockStore::new(Arc::clone(&store)));
+
+    // Part 1: Reject WORM seal on a branch with a pending deletion fence.
+    let b_fenced = BranchId::parse("exp/fenced-before-worm")?;
+    create_branch(
+        &branches,
+        &b_fenced,
+        None,
+        BranchScope::Namespace("ns".into()),
+    )?;
+    let view = branches.open_view(&b_fenced, None)?;
+    view.put(b"k1", b"v1")?;
+    drop(view);
+    let base = bridge.commits.load(Ordering::Acquire);
+    bridge.fail_on_commit_num.store(base + 2, Ordering::Release);
+    assert!(matches!(
+        branches.delete_branch(&DeleteBranchReq {
+            branch_id: b_fenced.clone()
+        }),
+        Err(model::Error::OutcomeUnknown(_))
+    ));
+    bridge.fail_on_commit_num.store(0, Ordering::Release);
+
+    let seal_err = worm
+        .seal_worm_snapshot(&SealWormSnapshotReq {
+            lock_id: "lock-fenced".into(),
+            target: WormLockTarget {
+                scope: "ns/*".into(),
+                base_generation: store.generation()?,
+                snapshot_id: "snap-fenced".into(),
+                branch_id: Some(b_fenced.as_str().to_owned()),
+                principal_id: "sec-admin".into(),
+                reason: "worm-test".into(),
+            },
+            sealed_at_ms: 1000,
+            retain_secs: 3600,
+            sealed_by: "sec-admin".into(),
+            objects: vec![],
+            pinned_receipts: vec![],
+        })
+        .unwrap_err();
+    assert!(
+        matches!(seal_err, model::Error::Conflict(_)),
+        "WORM seal must fail closed with Conflict on a fenced deleting branch, got {seal_err:?}"
+    );
+    assert!(!crate::backup::is_branch_worm_locked(
+        &store.snapshot()?,
+        b_fenced.as_str()
+    )?);
+
+    // Part 2: Concurrent race between `delete_branch` and `seal_worm_snapshot` on the same branch
+    // must be strictly mutually exclusive (never both WORM-locked and fenced/deleted).
+    for iter in 0..8 {
+        let b_race = BranchId::parse(format!("exp/race-{iter}"))?;
+        create_branch(
+            &branches,
+            &b_race,
+            None,
+            BranchScope::Namespace("ns".into()),
+        )?;
+        let base_gen = store.generation()?;
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+
+        let b1 = Arc::clone(&branches);
+        let br1 = b_race.clone();
+        let bar1 = Arc::clone(&barrier);
+        let t_del = std::thread::spawn(move || {
+            bar1.wait();
+            b1.delete_branch(&DeleteBranchReq { branch_id: br1 })
+        });
+
+        let w2 = Arc::clone(&worm);
+        let br2 = b_race.clone();
+        let bar2 = Arc::clone(&barrier);
+        let t_seal = std::thread::spawn(move || {
+            bar2.wait();
+            w2.seal_worm_snapshot(&SealWormSnapshotReq {
+                lock_id: format!("lock-race-{iter}"),
+                target: WormLockTarget {
+                    scope: "ns/*".into(),
+                    base_generation: base_gen,
+                    snapshot_id: format!("snap-race-{iter}"),
+                    branch_id: Some(br2.as_str().to_owned()),
+                    principal_id: "sec-admin".into(),
+                    reason: "worm-test".into(),
+                },
+                sealed_at_ms: 1000,
+                retain_secs: 3600,
+                sealed_by: "sec-admin".into(),
+                objects: vec![],
+                pinned_receipts: vec![],
+            })
+        });
+
+        let del_res = t_del.join().expect("delete thread");
+        let seal_res = t_seal.join().expect("seal thread");
+        let snap = store.snapshot()?;
+        let locked = crate::backup::is_branch_worm_locked(&snap, b_race.as_str())?;
+        let meta = snap.get_with(
+            &branch::keys::branch_meta_key(&b_race),
+            branch::codec::decode_ref,
+        )?;
+
+        if seal_res.is_ok() {
+            assert!(
+                matches!(del_res, Err(model::Error::Unauthorized)),
+                "when WORM seal wins, delete_branch must fail Unauthorized"
+            );
+            assert!(locked);
+            assert_eq!(meta.map(|m| m.status), Some(BranchStatus::Active));
+        } else {
+            assert!(
+                del_res.is_ok(),
+                "when WORM seal loses, delete_branch must win"
+            );
+            assert!(!locked);
+            assert!(meta.is_none());
+        }
+    }
     Ok(())
 }

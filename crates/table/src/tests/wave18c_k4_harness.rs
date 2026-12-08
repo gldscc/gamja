@@ -176,8 +176,12 @@ fn wave18c_k4_table_delete_ttl_2pc_split_drop_zero_residual_and_failover() -> Re
     assert!(next.is_none());
     let imported = cluster.primary_engines[1].import_range_snapshot(&page)?;
     assert!(imported > 0);
-    cluster.primary_engines[0].seal_split_range(split_tid, &[], Some(&split_med))?;
-    let purged = cluster.primary_engines[0].purge_fenced_out_split_range(
+    cluster.primary_engines[0].seal_split_range(&contracts::table::SplitSealReq::unconditional(
+        split_tid,
+        vec![],
+        Some(split_med.clone()),
+    ))?;
+    let purged = cluster.primary_engines[0].purge_fenced_out_split_range_all(
         split_tid,
         &[],
         Some(&split_med),

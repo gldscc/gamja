@@ -8,6 +8,10 @@ const LOWER_HEX: &[u8; 16] = b"0123456789abcdef";
 
 /// Escape `value` per RFC 8259 Section 7 (JSON string contents, without outer quotes).
 pub fn escape_json_str(value: &str, out: &mut String) {
+    push_quoted_str_contents(value, LogFormat::Json, out);
+}
+
+fn push_quoted_str_contents(value: &str, format: LogFormat, out: &mut String) {
     for ch in value.chars() {
         match ch {
             '"' => out.push_str("\\\""),
@@ -17,6 +21,7 @@ pub fn escape_json_str(value: &str, out: &mut String) {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            '\x7f' if format == LogFormat::Text => out.push_str("\\x7f"),
             c if (c as u32) < 0x20 => {
                 let b = c as u8;
                 out.push_str("\\u00");
@@ -75,7 +80,7 @@ fn needs_text_quotes(value: &str) -> bool {
 fn push_text_str_value(value: &str, out: &mut String) {
     if needs_text_quotes(value) {
         out.push('"');
-        escape_json_str(value, out);
+        push_quoted_str_contents(value, LogFormat::Text, out);
         out.push('"');
     } else {
         out.push_str(value);

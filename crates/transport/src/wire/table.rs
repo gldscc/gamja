@@ -2,8 +2,8 @@
 //! and helper constants for `/v1/table/*` routes.
 
 use contracts::table::{
-    MAX_BOUNDARY_BYTES, MAX_WIRE_FRAME_BYTES, TableId, TableSchema, decode_table_schema,
-    encode_table_schema,
+    MAX_BOUNDARY_BYTES, MAX_WIRE_FRAME_BYTES, SplitPurgePage, SplitPurgeReq, SplitSealReq, TableId,
+    TableSchema, decode_table_schema, encode_table_schema,
 };
 use model::{Error, Result};
 
@@ -51,17 +51,10 @@ pub(crate) enum TableSplitRequest {
     },
     ImportRangeSnapshot {
         bytes: Vec<u8>,
+        op_id: u64,
     },
-    SealSplitRange {
-        table_id: TableId,
-        start_pk: Vec<u8>,
-        end_pk: Option<Vec<u8>>,
-    },
-    PurgeFencedOutSplitRange {
-        table_id: TableId,
-        keep_start_pk: Vec<u8>,
-        keep_end_pk: Option<Vec<u8>>,
-    },
+    SealSplitRange(SplitSealReq),
+    PurgeFencedOutSplitRange(SplitPurgeReq),
     SyncTableSchema {
         schema: Box<TableSchema>,
     },
@@ -80,7 +73,7 @@ pub(crate) enum TableSplitResponse {
     },
     ImportedRows(u64),
     SealedEpoch(u64),
-    PurgedRows(u64),
+    PurgedPage(SplitPurgePage),
     Ack,
 }
 
@@ -123,30 +116,45 @@ pub(crate) fn encode_split_request(req: &TableSplitRequest) -> Result<Vec<u8>> {
             }
             out.extend_from_slice(&max_page_bytes.to_be_bytes());
         }
-        TableSplitRequest::ImportRangeSnapshot { bytes } => {
-            if bytes.is_empty() || bytes.len() > MAX_SPLIT_FRAME_BYTES - 16 {
+        TableSplitRequest::ImportRangeSnapshot { bytes, op_id } => {
+            if bytes.is_empty() || bytes.len() > MAX_SPLIT_FRAME_BYTES - 24 {
                 return Err(Error::InvalidArgument(
                     "split snapshot payload exceeds size limit".into(),
                 ));
             }
             out.push(CMD_IMPORT_SNAPSHOT);
+            out.extend_from_slice(&op_id.to_be_bytes());
             write_bytes_u32(&mut out, bytes)?;
         }
-        TableSplitRequest::SealSplitRange {
-            table_id,
-            start_pk,
-            end_pk,
-        } => {
+        TableSplitRequest::SealSplitRange(req) => {
             out.push(CMD_SEAL_RANGE);
-            write_range(&mut out, *table_id, start_pk, end_pk.as_deref())?;
+            write_range(&mut out, req.table_id, &req.start_pk, req.end_pk.as_deref())?;
+            match req.expected_owner_token {
+                None => out.push(0),
+                Some(tok) => {
+                    out.push(1);
+                    out.extend_from_slice(&tok.to_be_bytes());
+                }
+            }
+            out.extend_from_slice(&req.owner_token.to_be_bytes());
+            out.extend_from_slice(&req.op_id.to_be_bytes());
         }
-        TableSplitRequest::PurgeFencedOutSplitRange {
-            table_id,
-            keep_start_pk,
-            keep_end_pk,
-        } => {
+        TableSplitRequest::PurgeFencedOutSplitRange(req) => {
             out.push(CMD_PURGE_SPLIT_RANGE);
-            write_range(&mut out, *table_id, keep_start_pk, keep_end_pk.as_deref())?;
+            write_range(
+                &mut out,
+                req.table_id,
+                &req.keep_start_pk,
+                req.keep_end_pk.as_deref(),
+            )?;
+            match &req.after_row_key {
+                None => out.push(0),
+                Some(k) => {
+                    out.push(1);
+                    write_bytes_u32(&mut out, k)?;
+                }
+            }
+            out.extend_from_slice(&req.op_id.to_be_bytes());
         }
         TableSplitRequest::SyncTableSchema { schema } => {
             let encoded = encode_table_schema(schema)?;
@@ -199,29 +207,56 @@ pub(crate) fn decode_split_request(bytes: &[u8]) -> Result<TableSplitRequest> {
             }
         }
         CMD_IMPORT_SNAPSHOT => {
+            let op_id = take_u64(&mut cur)?;
             let snap = read_bytes_u32(&mut cur, MAX_SPLIT_FRAME_BYTES)?;
             if snap.is_empty() {
                 return Err(Error::InvalidArgument(
                     "split snapshot payload is empty".into(),
                 ));
             }
-            TableSplitRequest::ImportRangeSnapshot { bytes: snap }
+            TableSplitRequest::ImportRangeSnapshot { bytes: snap, op_id }
         }
         CMD_SEAL_RANGE => {
             let (table_id, start_pk, end_pk) = read_range(&mut cur)?;
-            TableSplitRequest::SealSplitRange {
+            let expected_owner_token = match take_u8(&mut cur)? {
+                0 => None,
+                1 => Some(take_u64(&mut cur)?),
+                _ => {
+                    return Err(Error::Corruption(
+                        "invalid split expected_owner_token tag".into(),
+                    ));
+                }
+            };
+            let owner_token = take_u64(&mut cur)?;
+            let op_id = take_u64(&mut cur)?;
+            TableSplitRequest::SealSplitRange(SplitSealReq {
                 table_id,
                 start_pk,
                 end_pk,
-            }
+                expected_owner_token,
+                owner_token,
+                op_id,
+            })
         }
         CMD_PURGE_SPLIT_RANGE => {
             let (table_id, keep_start_pk, keep_end_pk) = read_range(&mut cur)?;
-            TableSplitRequest::PurgeFencedOutSplitRange {
+            let after_row_key = match take_u8(&mut cur)? {
+                0 => None,
+                1 => Some(read_bytes_u32(&mut cur, MAX_BOUNDARY_BYTES * 2)?),
+                _ => {
+                    return Err(Error::Corruption(
+                        "invalid split purge after_row_key tag".into(),
+                    ));
+                }
+            };
+            let op_id = take_u64(&mut cur)?;
+            TableSplitRequest::PurgeFencedOutSplitRange(SplitPurgeReq {
                 table_id,
                 keep_start_pk,
                 keep_end_pk,
-            }
+                after_row_key,
+                op_id,
+            })
         }
         CMD_SYNC_SCHEMA => {
             let encoded = read_bytes_u32(&mut cur, MAX_WIRE_FRAME_BYTES)?;
@@ -297,9 +332,17 @@ pub(crate) fn encode_split_response(resp: &TableSplitResponse) -> Result<Vec<u8>
             out.push(CMD_SEAL_RANGE);
             out.extend_from_slice(&epoch.to_be_bytes());
         }
-        TableSplitResponse::PurgedRows(rows) => {
+        TableSplitResponse::PurgedPage(page) => {
             out.push(CMD_PURGE_SPLIT_RANGE);
-            out.extend_from_slice(&rows.to_be_bytes());
+            out.extend_from_slice(&page.purged.to_be_bytes());
+            out.push(u8::from(page.complete));
+            match &page.next_cursor {
+                None => out.push(0),
+                Some(k) => {
+                    out.push(1);
+                    write_bytes_u32(&mut out, k)?;
+                }
+            }
         }
         TableSplitResponse::Ack => {
             out.push(CMD_ACK);
@@ -342,7 +385,24 @@ pub(crate) fn decode_split_response(bytes: &[u8]) -> Result<TableSplitResponse> 
         }
         CMD_IMPORT_SNAPSHOT => TableSplitResponse::ImportedRows(take_u64(&mut cur)?),
         CMD_SEAL_RANGE => TableSplitResponse::SealedEpoch(take_u64(&mut cur)?),
-        CMD_PURGE_SPLIT_RANGE => TableSplitResponse::PurgedRows(take_u64(&mut cur)?),
+        CMD_PURGE_SPLIT_RANGE => {
+            let purged = take_u64(&mut cur)?;
+            let complete = match take_u8(&mut cur)? {
+                0 => false,
+                1 => true,
+                _ => return Err(Error::Corruption("invalid split purge complete tag".into())),
+            };
+            let next_cursor = match take_u8(&mut cur)? {
+                0 => None,
+                1 => Some(read_bytes_u32(&mut cur, MAX_BOUNDARY_BYTES * 2)?),
+                _ => return Err(Error::Corruption("invalid split purge cursor tag".into())),
+            };
+            TableSplitResponse::PurgedPage(SplitPurgePage {
+                purged,
+                next_cursor,
+                complete,
+            })
+        }
         CMD_ACK => TableSplitResponse::Ack,
         _ => return Err(Error::Corruption("unknown table split RPC response".into())),
     };

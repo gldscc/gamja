@@ -160,7 +160,14 @@ impl BranchStore {
         result.map(|()| branch_ref)
     }
 
-    /// Delete a branch, removing its pin and all `\x82br/<id>\0*` overlay keys.
+    /// Delete a branch using a durable deletion fence committed before overlay cleanup (B7).
+    ///
+    /// 1. Commit `BranchStatus::Deleted` into `\x82branch_meta/<id>` with `sync = true` BEFORE
+    ///    removing any overlay keys so readers immediately stop resolving the branch (never
+    ///    exposing underlying base values on partial cleanup).
+    /// 2. Drain `\x82br/<id>\0*` and `\x82branch_ohist/<id>\0*` in bounded batches (idempotent and
+    ///    resumable on retry or restart via [`Self::resume_pending_deletions`]).
+    /// 3. Atomically delete pin, meta, and state markers.
     pub fn delete_branch(&self, req: &DeleteBranchReq) -> Result<()> {
         req.validate()?;
         let _catalog_guard = lock_catalog();
@@ -171,44 +178,109 @@ impl BranchStore {
         }
         drop(snap_check);
         let branch_ref = self.get_branch(&req.branch_id)?;
-        let active_branches = self.list_branches(None)?;
-        for other in &active_branches {
-            if other.branch_id != req.branch_id
-                && other.status == BranchStatus::Active
-                && other.parent_branch.as_ref() == Some(&req.branch_id)
-            {
-                return Err(Error::Conflict(
-                    format!(
-                        "cannot delete branch '{}' while child branch '{}' is active",
-                        req.branch_id, other.branch_id
-                    )
-                    .into(),
-                ));
+        if branch_ref.status != BranchStatus::Deleted {
+            let active_branches = self.list_branches(None)?;
+            for other in &active_branches {
+                if other.branch_id != req.branch_id
+                    && other.status == BranchStatus::Active
+                    && other.parent_branch.as_ref() == Some(&req.branch_id)
+                {
+                    return Err(Error::Conflict(
+                        format!(
+                            "cannot delete branch '{}' while child branch '{}' is active",
+                            req.branch_id, other.branch_id
+                        )
+                        .into(),
+                    ));
+                }
             }
+
+            // Durable fence: mark branch as Deleted in catalog BEFORE deleting any overlay keys.
+            let mut fenced = branch_ref.clone();
+            fenced.status = BranchStatus::Deleted;
+            let meta_key = keys::branch_meta_key(&req.branch_id);
+            let fence_ops = [OwnedKvOp::Put(meta_key, encode_ref(&fenced)?)];
+            commit_branch_ops(&self.store, self.bridge(), &fence_ops, true)?;
         }
 
-        // Remove all overlay and overlay-history keys first in bounded batches so GC pins stay
+        self.finalize_fenced_branch_delete(&branch_ref)
+    }
+
+    /// Resume and finalize any branch deletions that were durably fenced (`BranchStatus::Deleted`)
+    /// before a crash or interruption (B7). Safe to call on startup and idempotent on retries.
+    ///
+    /// Enforces the exact same active WORM-lock retention guard as [`Self::delete_branch`]: any
+    /// branch protected by an active WORM lock is skipped without deletion, and an error on one
+    /// branch never halts draining remaining pending branches (the first non-WORM error is
+    /// returned after the scan finishes).
+    pub fn resume_pending_deletions(&self) -> Result<usize> {
+        let _catalog_guard = lock_catalog();
+        let snap = self.store.snapshot()?;
+        if !snap.may_contain_prefix(keys::META) {
+            return Ok(0);
+        }
+        let mut pending = Vec::new();
+        crate::scan_prefix_paged(&snap, keys::META).visit(|_, value| {
+            let item = decode_ref(value)?;
+            if item.status == BranchStatus::Deleted {
+                pending.push(item);
+            }
+            Ok(())
+        })?;
+        drop(snap);
+
+        let mut finalized = 0usize;
+        let mut first_err: Option<Error> = None;
+        for branch_ref in pending {
+            let _overlay_guard = lock_overlay(&branch_ref.branch_id);
+            match self.finalize_fenced_branch_delete(&branch_ref) {
+                Ok(()) => finalized += 1,
+                Err(Error::Unauthorized) => {
+                    // Active WORM retention lock: skip without deleting and continue draining
+                    // remaining non-WORM pending deletions.
+                }
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(finalized)
+    }
+
+    fn finalize_fenced_branch_delete(&self, branch_ref: &BranchRef) -> Result<()> {
+        let snap_check = self.store.snapshot()?;
+        if crate::backup::is_branch_worm_locked(&snap_check, branch_ref.branch_id.as_str())? {
+            return Err(Error::Unauthorized);
+        }
+        drop(snap_check);
+
+        // Remove all overlay and overlay-history keys in bounded batches while GC pins remain
         // intact until empty.
         for prefix in [
-            keys::branch_overlay_prefix(&req.branch_id),
-            keys::branch_ohist_branch_prefix(&req.branch_id),
+            keys::branch_overlay_prefix(&branch_ref.branch_id),
+            keys::branch_ohist_branch_prefix(&branch_ref.branch_id),
         ] {
             self.delete_prefix_batches(&prefix)?;
         }
 
-        // Atomically drop catalog record, pin marker, and state marker.
-        let meta_key = keys::branch_meta_key(&req.branch_id);
+        // Atomically drop pin marker, fenced catalog tombstone, and state marker.
+        let meta_key = keys::branch_meta_key(&branch_ref.branch_id);
         let snap = self.store.snapshot()?;
         let pin_key = if let Some(current) = snap.get_with(&meta_key, decode_ref)? {
-            keys::branch_pin_key(current.base_generation, &req.branch_id)
+            keys::branch_pin_key(current.base_generation, &branch_ref.branch_id)
         } else {
-            keys::branch_pin_key(branch_ref.base_generation, &req.branch_id)
+            keys::branch_pin_key(branch_ref.base_generation, &branch_ref.branch_id)
         };
         drop(snap);
         let final_ops = [
             OwnedKvOp::Delete(pin_key),
             OwnedKvOp::Delete(meta_key),
-            OwnedKvOp::Delete(keys::branch_state_key(&req.branch_id)),
+            OwnedKvOp::Delete(keys::branch_state_key(&branch_ref.branch_id)),
         ];
         commit_branch_ops(&self.store, self.bridge(), &final_ops, true)?;
         self.pin_cache.note_pin_deleted();

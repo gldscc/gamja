@@ -276,6 +276,7 @@ fn catalog_snapshot_immutability_and_sublinear_node_sharing() {
         delete_tables: vec![(TableId(2), "beta".into())],
         upsert_directories: vec![sample_directory(1, 2)],
         delete_directories: vec![TableId(2)],
+        ..Default::default()
     });
     let after_update = s.clone();
     s.apply_delta(CatalogSnapshotDelta {

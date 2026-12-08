@@ -229,7 +229,11 @@ fn batch_get_enforces_split_range_and_validates_keys_upfront() -> Result<()> {
     put(&engine, tid, row_item("z", 9, "vz", None))?;
 
     let split = KeyScalar::String("m".into()).encode_order_key()?;
-    engine.seal_split_range(tid, &[], Some(&split))?;
+    engine.seal_split_range(&contracts::table::SplitSealReq::unconditional(
+        tid,
+        vec![],
+        Some(split.clone()),
+    ))?;
 
     // Valid in-range batch with duplicates works.
     let ok_resp = engine.batch_get(&BatchGetReq {
@@ -280,7 +284,9 @@ fn batch_get_enforces_split_range_and_validates_keys_upfront() -> Result<()> {
     ));
 
     // Re-sealing split range to [m, +inf) rejects previously valid key "a" with Conflict.
-    engine.seal_split_range(tid, &split, None)?;
+    engine.seal_split_range(&contracts::table::SplitSealReq::unconditional(
+        tid, split, None,
+    ))?;
     assert!(matches!(
         engine.batch_get(&BatchGetReq {
             tables: vec![BatchGetTableKeys {

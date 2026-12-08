@@ -20,7 +20,8 @@ pub(crate) use apply::ops::preserve_hook_secret;
 pub use commands::{
     AdvanceClusterEpochCmd, AgentRoleUpdate, ApplyOutcome, ClientDedupRecord, CommandDomain,
     ControllerCommand, DeduplicatedCommand, RaftMeta, RecordPromotionAuditCmd, RejectedKind,
-    RestoreWormSnapshotCmd, RotateScimTokenCmd, StoredExternalAuthConfig,
+    RestoreWormSnapshotCmd, RotateScimTokenCmd, StoredExternalAuthConfig, TableSplitOp,
+    TableSplitPhase,
 };
 pub(crate) use replica_term_policy::{PrimaryClaimOutcome, ReplicaTermPolicy};
 pub use snapshot::{
@@ -96,6 +97,8 @@ pub(super) const PARTITION_DIRECTORIES_TABLE: TypedStoreTable<PartitionDirectory
         "partition_directories",
         "corrupt partition_directories record",
     );
+pub(super) const TABLE_SPLIT_OPS_TABLE: TypedStoreTable<TableSplitOp> =
+    TypedStoreTable::new("table_split_ops", "corrupt table_split_ops record");
 pub(super) const PLACEMENT_POLICIES_TABLE: TypedStoreTable<PlacementPolicyRecord> =
     TypedStoreTable::new("placement_policies", "corrupt placement_policies record");
 pub(super) const OUTBOX_EVENTS_TABLE: TypedStoreTable<OutboxEventRecord> =
@@ -207,6 +210,7 @@ impl ControllerStore {
         tx.open_table(AUDIT_LOG_TABLE.def())?;
         tx.open_table(TABLE_CATALOG_TABLE.def())?;
         tx.open_table(PARTITION_DIRECTORIES_TABLE.def())?;
+        tx.open_table(TABLE_SPLIT_OPS_TABLE.def())?;
         tx.open_table(PLACEMENT_POLICIES_TABLE.def())?;
         tx.open_table(OUTBOX_EVENTS_TABLE.def())?;
         tx.open_table(HOOK_CONFIGS_TABLE.def())?;

@@ -11,7 +11,7 @@ use crate::{
         OPS_STATE, OUTBOX_EVENTS_TABLE, PARTITION_DIRECTORIES_TABLE, PLACEMENT_POLICIES_TABLE,
         QUARANTINE_CODEC, REBALANCE_THROTTLE_CODEC, REPLICA_GROUPS_TABLE, SCRUB_IOPS_CODEC,
         SHIELD_ALERTS_TOTAL_CODEC, SHIELD_POLICY_CODEC, SNAPSHOT_SCHEDULES_TABLE,
-        TABLE_CATALOG_TABLE, TENANT_QUOTAS_TABLE, WORM_LOCK_CODEC,
+        TABLE_CATALOG_TABLE, TABLE_SPLIT_OPS_TABLE, TENANT_QUOTAS_TABLE, WORM_LOCK_CODEC,
         apply::{
             ops::{OPS_REBALANCE_THROTTLE_PREFIX, OPS_SCRUB_IOPS_PREFIX},
             shield::{
@@ -120,9 +120,15 @@ fn load_catalog_snapshot(tx: &ReadTransaction) -> Result<CatalogSnapshot> {
             .insert(dir.table_id, Arc::new(dir));
     }
 
+    let mut split_ops = PersistentMap::new();
+    for op in TABLE_SPLIT_OPS_TABLE.scan_read(tx)? {
+        split_ops.insert(op.table_id, Arc::new(op));
+    }
+
     Ok(CatalogSnapshot {
         table_catalog: Arc::new(table_catalog),
         partition_directory: Arc::new(partition_directory),
+        split_ops,
     })
 }
 

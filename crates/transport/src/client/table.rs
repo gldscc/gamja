@@ -345,26 +345,18 @@ impl TableSplitPort for TableClient {
         }
     }
 
-    fn import_range_snapshot(&self, bytes: &[u8]) -> Result<usize> {
+    fn import_range_snapshot(&self, bytes: &[u8], op_id: u64) -> Result<usize> {
         match self.call_split(&table_wire::TableSplitRequest::ImportRangeSnapshot {
             bytes: bytes.to_vec(),
+            op_id,
         })? {
             table_wire::TableSplitResponse::ImportedRows(rows) => Ok(rows as usize),
             _ => Err(unexpected_resp()),
         }
     }
 
-    fn seal_split_range(
-        &self,
-        table_id: TableId,
-        start_pk: &[u8],
-        end_pk: Option<&[u8]>,
-    ) -> Result<u64> {
-        match self.call_split(&table_wire::TableSplitRequest::SealSplitRange {
-            table_id,
-            start_pk: start_pk.to_vec(),
-            end_pk: end_pk.map(<[u8]>::to_vec),
-        })? {
+    fn seal_split_range(&self, req: &contracts::table::SplitSealReq) -> Result<u64> {
+        match self.call_split(&table_wire::TableSplitRequest::SealSplitRange(req.clone()))? {
             table_wire::TableSplitResponse::SealedEpoch(epoch) => Ok(epoch),
             _ => Err(unexpected_resp()),
         }
@@ -372,16 +364,12 @@ impl TableSplitPort for TableClient {
 
     fn purge_fenced_out_split_range(
         &self,
-        table_id: TableId,
-        keep_start_pk: &[u8],
-        keep_end_pk: Option<&[u8]>,
-    ) -> Result<u64> {
-        match self.call_split(&table_wire::TableSplitRequest::PurgeFencedOutSplitRange {
-            table_id,
-            keep_start_pk: keep_start_pk.to_vec(),
-            keep_end_pk: keep_end_pk.map(<[u8]>::to_vec),
-        })? {
-            table_wire::TableSplitResponse::PurgedRows(rows) => Ok(rows),
+        req: &contracts::table::SplitPurgeReq,
+    ) -> Result<contracts::table::SplitPurgePage> {
+        match self.call_split(&table_wire::TableSplitRequest::PurgeFencedOutSplitRange(
+            req.clone(),
+        ))? {
+            table_wire::TableSplitResponse::PurgedPage(page) => Ok(page),
             _ => Err(unexpected_resp()),
         }
     }
