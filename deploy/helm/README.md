@@ -29,7 +29,7 @@ Install the control plane (`gamja-controller`, `:7443` mTLS) in a separate names
 - `lambda.externalEgressCIDRs` replaces broad public HTTPS egress with a public-only allowlist. `lambda.egressBlockedCIDRs` instead subtracts more ranges from it; add any publicly addressed node, Pod, or Service CIDRs.
 - `lambda.internalGatewayAccess.enabled=true` opens only the enabled `gw-s3`, `gw-sqs`, and `gw-table` ports to functions.
 
-The Lambda container's Linux runtime policy must allow Bubblewrap to create unprivileged nested namespaces and mount a fresh procfs in the worker namespace. Verify a real invocation on the target runtime before routing tenant workloads. The gateway returns a service error if the worker cannot establish isolation.
+The Lambda container uses `bwrap --unshare-user`. The node and container runtime must permit unprivileged user namespaces, setup of a private network namespace, and a fresh procfs mount. On AppArmor-enabled nodes, load the distribution's Bubblewrap user-namespace profile where required. Verify a real invocation on the target runtime before routing tenant workloads. If namespace setup fails, the gateway fails closed and records a bounded launcher diagnostic in its logs.
 
 ## 2. Storage Retention and Elastic Memory Sizing
 

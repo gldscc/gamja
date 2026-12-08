@@ -294,6 +294,12 @@ fn sandbox_test_worker_entry() {
     };
     match mode.as_str() {
         "before-ready" => return,
+        "before-ready-stderr" => {
+            let mut stderr = std::io::stderr().lock();
+            stderr.write_all(b"sandbox startup diagnostic\n").unwrap();
+            stderr.write_all(&[b'x'; 16 * 1024]).unwrap();
+            return;
+        }
         "before-ready-hang" => loop {
             std::thread::park();
         },
@@ -318,6 +324,23 @@ fn sandbox_test_worker_entry() {
         "invalid-frame" => stdout.write_all(&[b'0'; 80]).unwrap(),
         _ => {}
     }
+}
+
+#[tokio::test]
+async fn startup_failure_reports_bounded_stderr() {
+    let runtime = runtime_with_worker(
+        RuntimePolicyConfig::default(),
+        Arc::new(MockBridge::default()),
+        test_worker("before-ready-stderr"),
+    );
+    let Err(LambdaError::Service(detail)) = runtime.invoke(request("")).await else {
+        panic!("sandbox startup failure should be a service error");
+    };
+    assert!(detail.contains("sandbox startup diagnostic"));
+    assert!(
+        detail.len() < 4200,
+        "startup stderr exceeded the diagnostic limit"
+    );
 }
 
 #[tokio::test]

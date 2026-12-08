@@ -19,11 +19,13 @@ use std::{
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
+use tokio::{io::AsyncReadExt, process::ChildStderr};
 
 /// Room for the worker's own code, the unpacked bundle, and V8 bookkeeping above `memory_mb`.
 pub const SANDBOX_RSS_OVERHEAD_MIB: usize = 128;
 const RSS_POLL: Duration = Duration::from_millis(20);
 const MAX_PROC_STATUS_BYTES: usize = 64 << 10;
+const MAX_STARTUP_STDERR_BYTES: usize = 4096;
 
 /// Command that starts a sandbox worker, i.e. a process that calls
 /// [`super::run_sandbox_worker_stdio`]. It receives `extra_env` and nothing else from the
@@ -66,12 +68,18 @@ pub(super) fn run(
         .command()?
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()?;
     let pid = child.id();
     let pipes = child.stdin.take().zip(child.stdout.take());
+    let stderr = child.stderr.take();
     let sandbox = Sandbox(Arc::new(Mutex::new(child)));
     let (stdin, stdout) = pipes.ok_or_else(|| io::Error::other("worker pipes are missing"))?;
+    let stderr = stderr.ok_or_else(|| io::Error::other("worker stderr pipe is missing"))?;
+    // Drain on the I/O reactor so diagnostics don't consume a blocking worker.
+    let diagnostics = services
+        .executor
+        .spawn(capture_stderr(ChildStderr::from_std(stderr)?));
     let (mut stdin, mut stdout) = (BufWriter::new(stdin), BufReader::new(stdout));
 
     let killed = Arc::new(OnceLock::new());
@@ -93,7 +101,14 @@ pub(super) fn run(
     let mut logs = String::new();
     let ready = read_ready(&mut stdout);
     if let (Err(err), None) = (&ready, killed.get()) {
-        return Err(io::Error::new(err.kind(), err.to_string()));
+        drop(sandbox);
+        let diagnostics = services.executor.block_on(diagnostics).unwrap_or_default();
+        let detail = if diagnostics.is_empty() {
+            err.to_string()
+        } else {
+            format!("{err}: {diagnostics}")
+        };
+        return Err(io::Error::new(err.kind(), detail));
     }
     let request = SandboxRequest {
         invocation,
@@ -118,7 +133,32 @@ pub(super) fn run(
             "Function exceeded memory limit and sandbox exited",
         )),
     };
+    drop(sandbox);
+    let _ = services.executor.block_on(diagnostics);
     Ok((result, logs))
+}
+
+async fn capture_stderr(mut stderr: ChildStderr) -> String {
+    let mut prefix = Vec::new();
+    let _ = (&mut stderr)
+        .take(MAX_STARTUP_STDERR_BYTES as u64)
+        .read_to_end(&mut prefix)
+        .await;
+    // Keep draining so the launcher or worker cannot stall by filling its pipe.
+    let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
+    let mut detail: String = String::from_utf8_lossy(&prefix)
+        .trim()
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect();
+    model::text::truncate_utf8_in_place(&mut detail, MAX_STARTUP_STDERR_BYTES);
+    detail
 }
 
 /// Serve the worker until it finishes. `Err` means it died or broke the protocol.

@@ -322,7 +322,7 @@ jobs:
       - name: Install Bubblewrap for Lambda sandbox tests
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bubblewrap
+          bash scripts/ci/setup-lambda-sandbox.sh
 
       - name: Download built dashboard UI assets
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -427,7 +427,7 @@ jobs:
       - name: Install lld and Bubblewrap
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bubblewrap lld
+          bash scripts/ci/setup-lambda-sandbox.sh lld
 
       - uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
 
