@@ -179,6 +179,7 @@ fn wave17c_k4_branched_s3_overlays_replicate_via_kv_durability_and_survive_failo
     drop((p_router, f_router));
     primary.shutdown()?;
     follower.shutdown()?;
+    f_cfg.network.rpc_bind = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
     let restarted = AgentNode::start(f_cfg)?;
     let r_router = restarted.microstore_router();
     for &shard in buckets.keys() {
