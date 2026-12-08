@@ -1,7 +1,8 @@
 use super::{
-    CatalogSnapshot, CatalogSnapshotDelta, PersistentMap, TopologySnapshot, TopologySnapshotDelta,
+    AgentsSnapshot, CatalogSnapshot, CatalogSnapshotDelta, PersistentMap, TopologySnapshot,
+    TopologySnapshotDelta,
 };
-use crate::store::commands::RaftMeta;
+use crate::{liveness::LivenessLeaseTable, store::commands::RaftMeta};
 use contracts::{
     agent::NodeState,
     controller::{AgentRecord, ReplicaGroupRecord},
@@ -457,4 +458,56 @@ fn topology_agent_node_index_tracks_smallest_replica_across_removals() {
     );
     assert_eq!(snap.agents_by_node.get("shared-node"), None);
     assert!(snap.agents_sorted.is_empty());
+}
+
+#[test]
+fn agents_snapshot_zero_copy_read_and_heartbeat_merge_sharing() {
+    for n in [256usize, 4096usize] {
+        let mut topo = TopologySnapshot::default();
+        let mut init = TopologySnapshotDelta::default();
+        for i in 1..=(n as u64) {
+            init.agents
+                .push(sample_agent(i, &format!("node-{i:05}"), 100));
+        }
+        let meta = RaftMeta {
+            revision: 1,
+            cluster_epoch: 1,
+            ..Default::default()
+        };
+        topo.apply_delta(0, &meta, init, false);
+
+        // Two snapshot handles taken from the same state share 100% of B+tree nodes (O(1) clone).
+        let view1 = AgentsSnapshot::new(topo.agents_sorted.clone());
+        let view2 = AgentsSnapshot::new(topo.agents_sorted.clone());
+        let (shared, total) = view1.shared_node_count(&view2);
+        assert_eq!(shared, total);
+        assert_eq!(view1.len(), n);
+
+        // Heartbeat merge path: 1 agent receives a newer ephemeral heartbeat in LivenessLeaseTable.
+        let liveness = LivenessLeaseTable::new(5_000);
+        let updated_agent = sample_agent(42, "node-00042", 100);
+        liveness.record_alive(updated_agent.replica_id, "node-00042", 9_999);
+
+        let merged = liveness.merge_agents(&view1);
+        assert_eq!(merged.len(), n);
+
+        let mut shared_records = 0usize;
+        let mut overlaid_records = 0usize;
+        for (orig, out) in view1.iter().zip(&merged) {
+            if orig.replica_id == updated_agent.replica_id {
+                assert!(!Arc::ptr_eq(orig, out));
+                assert_eq!(out.last_heartbeat_ms, 9_999);
+                assert_eq!(orig.last_heartbeat_ms, 100);
+                overlaid_records += 1;
+            } else {
+                assert!(
+                    Arc::ptr_eq(orig, out),
+                    "untouched agent must share Arc across heartbeat merge"
+                );
+                shared_records += 1;
+            }
+        }
+        assert_eq!(overlaid_records, 1);
+        assert_eq!(shared_records, n - 1);
+    }
 }

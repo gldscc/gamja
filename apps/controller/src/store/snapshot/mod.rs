@@ -9,6 +9,7 @@ mod security;
 mod tests;
 mod topology;
 
+pub use agent_index::AgentsSnapshot;
 use catalog::CatalogSnapshot;
 pub(in crate::store) use catalog::CatalogSnapshotDelta;
 pub use catalog::{PartitionDirectory, TableCatalog};

@@ -4,6 +4,55 @@ use std::sync::Arc;
 
 pub(super) type SortedAgentsMap = PersistentMap<(Arc<str>, ReplicaId), Arc<AgentRecord>>;
 
+/// Zero-allocation immutable snapshot view of all registered agents in deterministic
+/// `(node_id, replica_id)` ascending order.
+///
+/// Cloning this handle is `O(1)` (a single root `Arc` refcount bump) and iterating borrows
+/// `&Arc<AgentRecord>` directly from the persistent B+tree leaves without allocating an
+/// intermediate `Vec`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AgentsSnapshot {
+    agents: SortedAgentsMap,
+}
+
+impl AgentsSnapshot {
+    pub(in crate::store) fn new(agents: SortedAgentsMap) -> Self {
+        Self { agents }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_agents(agents: impl IntoIterator<Item = Arc<AgentRecord>>) -> Self {
+        let mut map = PersistentMap::new();
+        for agent in agents {
+            map.insert((Arc::from(agent.node_id.as_str()), agent.replica_id), agent);
+        }
+        Self { agents: map }
+    }
+
+    pub const fn len(&self) -> usize {
+        self.agents.len()
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.agents.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &Arc<AgentRecord>> {
+        self.agents.values()
+    }
+
+    pub fn to_vec(&self) -> Vec<Arc<AgentRecord>> {
+        let mut out = Vec::with_capacity(self.len());
+        out.extend(self.iter().cloned());
+        out
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shared_node_count(&self, other: &Self) -> (usize, usize) {
+        self.agents.shared_node_count(&other.agents)
+    }
+}
+
 pub(super) fn remove_agent_from_sorted(sorted: &mut SortedAgentsMap, agent: &AgentRecord) {
     let key = (Arc::from(agent.node_id.as_str()), agent.replica_id);
     sorted.remove(&key);

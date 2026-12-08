@@ -103,7 +103,7 @@ pub fn reconcile_once(consensus: &ConsensusEngine) -> Result<()> {
 
     let store = consensus.store();
     let groups = store.list_replica_groups_arc()?;
-    let agents = consensus.ephemeral().merge_agents(&store.list_agents_arc());
+    let agents = consensus.ephemeral().merge_agents(&store.agents_snapshot());
     if agents.is_empty() {
         return Ok(());
     }

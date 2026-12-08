@@ -111,7 +111,7 @@ pub(super) async fn handle_discover(
     run_blocking("discover worker failed", move || {
         let store = consensus.store();
         let meta = store.raft_meta();
-        let agents = ephemeral.merge_agents(&store.list_agents_arc());
+        let agents = ephemeral.merge_agents(&store.agents_snapshot());
         let replica_groups = match store.list_replica_groups_arc() {
             Ok(g) => g,
             Err(err) => return error_response(err),
@@ -180,7 +180,7 @@ pub(super) fn handle_cluster_snapshot(state: &ApiState) -> ControllerHttpRespons
         Ok(None) => [0u8; 32],
         Err(err) => return error_response(err),
     };
-    let agents = state.ephemeral.merge_agents(&store.list_agents_arc());
+    let agents = state.ephemeral.merge_agents(&store.agents_snapshot());
     let replica_groups = match store.list_replica_groups_arc() {
         Ok(g) => g,
         Err(err) => return error_response(err),

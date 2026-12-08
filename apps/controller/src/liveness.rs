@@ -2,6 +2,7 @@
 //! with **0 Raft WAL fsyncs** and **0 revision bumps** in steady state, plus
 //! `leader_grace_window` (`2 * heartbeat_interval`) protection after leader election.
 
+use crate::store::AgentsSnapshot;
 use arc_swap::{ArcSwap, ArcSwapOption};
 use contracts::{
     agent::{AgentStatus, MaintenanceKind, NodeState},
@@ -218,22 +219,22 @@ impl LivenessLeaseTable {
     }
 
     /// Merge volatile RAM heartbeat timestamps & status onto durable `AgentRecord`s,
-    /// sharing unchanged `Arc<AgentRecord>` handles without cloning.
-    pub fn merge_agents(&self, agents: &[Arc<AgentRecord>]) -> Vec<Arc<AgentRecord>> {
+    /// borrowing directly from the persistent snapshot view without an intermediate `Vec`
+    /// and sharing unchanged `Arc<AgentRecord>` handles without cloning.
+    pub fn merge_agents(&self, agents: &AgentsSnapshot) -> Vec<Arc<AgentRecord>> {
         let guards: [_; LIVENESS_SHARDS] = std::array::from_fn(|idx| self.shards[idx].read());
         if guards.iter().all(|g| g.is_empty()) {
             return agents.to_vec();
         }
-        agents
-            .iter()
-            .map(|agent| {
-                let idx = liveness_shard_index(agent.replica_id);
-                match guards[idx].get(&agent.replica_id) {
-                    Some(entry) => overlay_entry_arc(agent, entry),
-                    None => Arc::clone(agent),
-                }
-            })
-            .collect()
+        let mut out = Vec::with_capacity(agents.len());
+        for agent in agents.iter() {
+            let idx = liveness_shard_index(agent.replica_id);
+            match guards[idx].get(&agent.replica_id) {
+                Some(entry) => out.push(overlay_entry_arc(agent, entry)),
+                None => out.push(Arc::clone(agent)),
+            }
+        }
+        out
     }
 
     /// Merge volatile RAM heartbeat timestamp & status onto a single durable `AgentRecord`.
@@ -370,8 +371,9 @@ mod tests {
         });
 
         assert_eq!(table.lease_count(), 128);
-        let inputs: Vec<Arc<AgentRecord>> = (1..=128).map(|id| Arc::new(mk_agent(id))).collect();
+        let inputs = AgentsSnapshot::from_agents((1..=128).map(|id| Arc::new(mk_agent(id))));
         let merged = table.merge_agents(&inputs);
+        assert_eq!(merged.len(), 128);
         assert!(merged.iter().enumerate().all(|(i, a)| {
             let exp = 3_001 + i as u64;
             a.last_heartbeat_ms == exp && table.effective_heartbeat_ms(a.replica_id, 500) == exp

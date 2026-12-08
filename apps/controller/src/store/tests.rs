@@ -427,7 +427,7 @@ fn snapshot_parity_tables_epoch_fencing_batch_ring_gc_and_arc_sharing() {
             ),
         );
     }
-    let (all, rev) = (store.list_agents_arc(), store.raft_meta().revision);
+    let (all, rev) = (store.agents_snapshot().to_vec(), store.raft_meta().revision);
     let ((_, _, inc, fi), (_, _, ov, fo)) = (
         store.watch_topology_delta(rev - 2, Some(100), &all),
         store.watch_topology_delta(1, Some(100), &all),

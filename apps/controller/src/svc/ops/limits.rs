@@ -84,7 +84,7 @@ pub(crate) fn build_preflight_report(consensus: &ConsensusEngine) -> Result<Pref
 pub(crate) fn build_topology_plan(consensus: &ConsensusEngine) -> Result<TopologyPlanReport> {
     let store = consensus.store();
     let meta = store.raft_meta();
-    let agents = consensus.ephemeral().merge_agents(&store.list_agents_arc());
+    let agents = consensus.ephemeral().merge_agents(&store.agents_snapshot());
     let groups = store.list_replica_groups_arc()?;
     let raw_policies = store.list_placement_policies()?;
 

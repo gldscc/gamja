@@ -62,7 +62,7 @@ pub(crate) fn allocate_replica_group(
     prefer_exclude: &[ReplicaId],
 ) -> Result<ReplicaGroupRecord> {
     let agents: Vec<Arc<AgentRecord>> = store
-        .list_agents_arc()
+        .agents_snapshot()
         .iter()
         .filter(|a| a.role != ReplicaRole::Follower)
         .cloned()

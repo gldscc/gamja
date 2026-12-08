@@ -23,7 +23,9 @@ pub use commands::{
     RestoreWormSnapshotCmd, RotateScimTokenCmd, StoredExternalAuthConfig,
 };
 pub(crate) use replica_term_policy::{PrimaryClaimOutcome, ReplicaTermPolicy};
-pub use snapshot::{PartitionDirectory, TableCatalog, default_cluster_feature_gate};
+pub use snapshot::{
+    AgentsSnapshot, PartitionDirectory, TableCatalog, default_cluster_feature_gate,
+};
 pub(crate) use typed::{TypedKvCodec, TypedStoreTable};
 
 use crate::{

@@ -1,6 +1,6 @@
 use super::{
-    AUDIT_LOG, CLIENT_DEDUP_TABLE, ControllerStore, ISSUED_CERTS_TABLE, PartitionDirectory,
-    TableCatalog, commands::ClientDedupRecord, read_raft_meta_in_read,
+    AUDIT_LOG, AgentsSnapshot, CLIENT_DEDUP_TABLE, ControllerStore, ISSUED_CERTS_TABLE,
+    PartitionDirectory, TableCatalog, commands::ClientDedupRecord, read_raft_meta_in_read,
 };
 use crate::{
     audit::{list_audit_entries, verify_stored_audit_chain},
@@ -76,14 +76,10 @@ impl ControllerStore {
             .collect())
     }
 
-    pub fn list_agents_arc(&self) -> Vec<Arc<AgentRecord>> {
-        self.snapshot
-            .load()
-            .topology
-            .agents_sorted
-            .values()
-            .cloned()
-            .collect()
+    /// Zero-allocation immutable snapshot handle over all registered agents in deterministic
+    /// `(node_id, replica_id)` ascending order.
+    pub fn agents_snapshot(&self) -> AgentsSnapshot {
+        AgentsSnapshot::new(self.snapshot.load().topology.agents_sorted.clone())
     }
 
     pub fn find_agent_by_node_id(&self, node_id: &str) -> Result<Option<Arc<AgentRecord>>> {
