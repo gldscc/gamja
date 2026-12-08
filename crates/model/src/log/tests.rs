@@ -36,6 +36,19 @@ fn format_timestamp_ms_produces_valid_rfc3339_utc() {
 }
 
 #[test]
+fn format_timestamp_ms_saturates_at_the_rfc3339_upper_bound() {
+    let last_second = parse_rfc3339_utc("9999-12-31T23:59:59Z").unwrap();
+    let last_ms = last_second * 1_000 + 999;
+
+    for unix_ms in [last_ms, last_ms + 1, u64::MAX] {
+        let mut ts = String::new();
+        format_timestamp_ms(unix_ms, &mut ts);
+        assert_eq!(ts, "9999-12-31T23:59:59.999Z", "unix_ms={unix_ms}");
+        assert_eq!(parse_rfc3339_utc(&ts).unwrap(), last_second);
+    }
+}
+
+#[test]
 fn text_formatting_renders_readable_single_line_with_fields() {
     let opt: Option<&str> = Some("127.0.0.1:9090");
     let err = crate::Error::Conflict("leader stepped down\nretry".into());
