@@ -5,8 +5,9 @@
 //!    and `sub = "system:serviceaccount:<ns>:<fullname>-<component>"` allowlist).
 //! 2. ECDSA P-256 Proof-of-Possession (`pubkey_sec1` + `pop_signature` over `enroll_k8s_pop_message`).
 //! 3. Fail-closed DNS and IP SAN authorization bound to the verified workload identity
-//!    (namespace, fullname prefix, role service names, verified JWT pod name, and loopback-only
-//!    IPs for `serverAuth` roles; zero DNS/IP SANs for `clientAuth`-only roles).
+//!    (namespace, fullname prefix, role service names, verified JWT pod name, and loopback or
+//!    authenticated TCP peer-bound IP SANs for `serverAuth` roles; zero DNS/IP SANs for
+//!    `clientAuth`-only roles).
 //! 4. Signs leaf cert with SPIFFE SAN `spiffe://gamja.local/role/<role>/id/<node_id>` and commits
 //!    via Raft quorum (`ControllerCommand::RenewCert`).
 
@@ -146,7 +147,11 @@ pub struct VerifiedK8sWorkload {
     pub ip_addrs: Vec<IpAddr>,
 }
 
-pub(crate) fn handle_enroll_k8s(state: &ApiState, req: EnrollK8sRequest) -> ControllerHttpResponse {
+pub(crate) fn handle_enroll_k8s(
+    state: &ApiState,
+    req: EnrollK8sRequest,
+    peer_ip: Option<IpAddr>,
+) -> ControllerHttpResponse {
     if let Err(err) = state.consensus.require_leader() {
         return propose_error_response(err);
     }
@@ -156,7 +161,7 @@ pub(crate) fn handle_enroll_k8s(state: &ApiState, req: EnrollK8sRequest) -> Cont
     let Some(cfg) = &state.k8s_enroll else {
         return error_json(403, "Kubernetes SA auto-enrollment is not enabled");
     };
-    let verified = match verify_k8s_jwt_and_pop(cfg, &req) {
+    let verified = match verify_k8s_jwt_and_pop(cfg, &req, peer_ip) {
         Ok(workload) => workload,
         Err(err) => return error_response(err),
     };
@@ -223,6 +228,7 @@ pub(crate) fn handle_enroll_k8s(state: &ApiState, req: EnrollK8sRequest) -> Cont
 pub fn verify_k8s_jwt_and_pop(
     cfg: &K8sEnrollConfig,
     req: &EnrollK8sRequest,
+    peer_ip: Option<IpAddr>,
 ) -> Result<VerifiedK8sWorkload> {
     let pop_msg = enroll_k8s_pop_message(&req.jwt, &req.pubkey_sec1);
     verify_pop(&req.pubkey_sec1, &pop_msg, &req.pop_signature)?;
@@ -268,6 +274,7 @@ pub fn verify_k8s_jwt_and_pop(
         cfg,
         role,
         verified_pod_name.as_deref(),
+        peer_ip,
         &req.dns_names,
         &req.ip_addrs,
     )?;
@@ -339,11 +346,15 @@ fn role_service_suffixes(role: PeerRole) -> &'static [&'static str] {
 ///     includes `kubernetes.io.pod.name`, that verified pod name and its pod-scoped service FQDNs
 ///     (`<pod>.<svc>[.<ns>[.svc[.cluster.local]]]`). Caller-supplied `node_id` is never trusted
 ///     for DNS SAN authorization.
-///   - Loopback IP SANs (`127.0.0.1`, `::1`), because K8s Projected SA JWTs do not attest pod IPs.
+///   - Loopback IP SANs (`127.0.0.1`, `::1`), or a non-loopback unicast IP SAN that matches the
+///     authenticated TCP connection peer IP observed by the controller listener (canonicalized for
+///     dual-stack IPv4-mapped IPv6 sockets). Arbitrary caller-supplied IPs, unspecified/multicast
+///     addresses, or non-loopback IPs without an observed matching peer IP are rejected fail-closed.
 fn authorize_k8s_sans(
     cfg: &K8sEnrollConfig,
     role: PeerRole,
     verified_pod_name: Option<&str>,
+    peer_ip: Option<IpAddr>,
     requested_dns: &[String],
     requested_ips: &[String],
 ) -> Result<(Vec<String>, Vec<IpAddr>)> {
@@ -365,8 +376,17 @@ fn authorize_k8s_sans(
         authorized_dns.push(normalized);
     }
 
+    let canonical_peer_ip = peer_ip
+        .map(|ip| ip.to_canonical())
+        .filter(|ip| !ip.is_unspecified() && !ip.is_multicast());
     for ip in &parsed_ips {
-        if !ip.is_loopback() {
+        let canonical = ip.to_canonical();
+        if canonical.is_unspecified() || canonical.is_multicast() {
+            return Err(Error::Unauthorized);
+        }
+        let allowed = canonical.is_loopback()
+            || canonical_peer_ip.is_some_and(|observed| observed == canonical);
+        if !allowed {
             return Err(Error::Unauthorized);
         }
     }

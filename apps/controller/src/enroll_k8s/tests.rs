@@ -108,7 +108,7 @@ fn k8s_sa_jwt_and_pop_verifies_spiffe_role_and_rejects_bad_claims() {
         vec!["release-id-vault"],
         vec![],
     );
-    let verified = verify_k8s_jwt_and_pop(&cfg, &req).expect("valid enrollment");
+    let verified = verify_k8s_jwt_and_pop(&cfg, &req, None).expect("valid enrollment");
     assert_eq!(verified.role, PeerRole::IdVault);
     assert_eq!(verified.node_id, "release-id-vault-0");
     assert_eq!(verified.dns_names, vec!["release-id-vault"]);
@@ -116,7 +116,7 @@ fn k8s_sa_jwt_and_pop_verifies_spiffe_role_and_rejects_bad_claims() {
 
     let mut bad_pop = req.clone();
     bad_pop.pop_signature[0] ^= 0xff;
-    assert!(verify_k8s_jwt_and_pop(&cfg, &bad_pop).is_err());
+    assert!(verify_k8s_jwt_and_pop(&cfg, &bad_pop, None).is_err());
 
     let wrong_aud = sign_k8s_jwt(
         "k8s-sa-1",
@@ -139,6 +139,7 @@ fn k8s_sa_jwt_and_pop_verifies_spiffe_role_and_rejects_bad_claims() {
                 pubkey_sec1: wrong_aud_kp.pubkey_sec1,
                 pop_signature: wrong_aud_kp.pop_signature,
             },
+            None,
         )
         .is_err()
     );
@@ -164,6 +165,7 @@ fn k8s_sa_jwt_and_pop_verifies_spiffe_role_and_rejects_bad_claims() {
                 pubkey_sec1: wrong_sa_kp.pubkey_sec1,
                 pop_signature: wrong_sa_kp.pop_signature,
             },
+            None,
         )
         .is_err()
     );
@@ -192,7 +194,7 @@ fn k8s_enrollment_maps_edge_and_signs_gateway_server_auth_certs_with_sans() {
         vec![],
         vec![],
     );
-    let edge_verified = verify_k8s_jwt_and_pop(&cfg, &edge_req).expect("edge enrollment");
+    let edge_verified = verify_k8s_jwt_and_pop(&cfg, &edge_req, None).expect("edge enrollment");
     assert_eq!(edge_verified.role, PeerRole::Edge);
     assert_eq!(edge_verified.node_id, "release-edge-0");
     assert!(!edge_verified.role.needs_server_auth());
@@ -255,7 +257,7 @@ fn k8s_enrollment_maps_edge_and_signs_gateway_server_auth_certs_with_sans() {
             pubkey_sec1: kp.pubkey_sec1.clone(),
             pop_signature: kp.pop_signature.clone(),
         };
-        let verified = verify_k8s_jwt_and_pop(&cfg, &req).expect("gw enrollment");
+        let verified = verify_k8s_jwt_and_pop(&cfg, &req, None).expect("gw enrollment");
         assert_eq!(verified.role, expected_role);
         assert_eq!(verified.node_id, pod);
         assert!(verified.role.needs_server_auth());
@@ -303,7 +305,7 @@ fn k8s_enrollment_allows_verified_agent_and_autopilot_workload_sans() {
         ],
         vec!["127.0.0.1", "::1"],
     );
-    let agent = verify_k8s_jwt_and_pop(&cfg, &agent_req).expect("agent sans authorized");
+    let agent = verify_k8s_jwt_and_pop(&cfg, &agent_req, None).expect("agent sans authorized");
     assert_eq!(agent.role, PeerRole::Agent);
     assert_eq!(agent.dns_names.len(), 3);
     assert_eq!(agent.ip_addrs.len(), 2);
@@ -322,9 +324,148 @@ fn k8s_enrollment_allows_verified_agent_and_autopilot_workload_sans() {
         vec!["127.0.0.1"],
     );
     let autopilot =
-        verify_k8s_jwt_and_pop(&cfg, &autopilot_req).expect("autopilot sans authorized");
+        verify_k8s_jwt_and_pop(&cfg, &autopilot_req, None).expect("autopilot sans authorized");
     assert_eq!(autopilot.role, PeerRole::Autopilot);
     assert_eq!(autopilot.dns_names.len(), 4);
+}
+
+#[test]
+fn k8s_enrollment_allows_helm_agent_pod_ip_bound_to_peer_addr_and_rejects_spoofed_ips() {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    let (cfg, enc) = test_issuer();
+    let now = now_secs();
+    let (ca_mat, _) = pki::CaAuthority::generate("cluster-helm-agent-test", now).expect("ca");
+    let ca_root = crate::ca::CaRootRecord {
+        cluster_id: "cluster-helm-agent-test".into(),
+        root_cert_pem: ca_mat.cert_pem,
+        root_key_pkcs8_der: ca_mat.key_pkcs8_der.to_vec(),
+        ski: ca_mat.ski,
+        ca_sha256_pin: ca_mat.sha256_pin,
+        next_serial: 2,
+    };
+
+    // Exact effective inputs from deploy/helm/templates/agent-statefulset.yaml:74 + configmap.yaml:45:
+    // GAMJA_NODE_ID=metadata.name, GAMJA_CERT_IPS=status.podIP, dns_names=[<fullname>-agent, <fullname>-agent-headless].
+    let pod_ip = IpAddr::V4(Ipv4Addr::new(10, 244, 1, 17));
+    let helm_agent_req = build_enroll_req(
+        &enc,
+        "agent",
+        Some("release-agent-0"),
+        "release-agent-0",
+        vec!["release-agent", "release-agent-headless"],
+        vec!["10.244.1.17"],
+    );
+
+    // 1. Fresh Agent enrollment succeeds when the authenticated TCP peer IP matches status.podIP.
+    let verified =
+        verify_k8s_jwt_and_pop(&cfg, &helm_agent_req, Some(pod_ip)).expect("helm agent enroll");
+    assert_eq!(verified.role, PeerRole::Agent);
+    assert_eq!(verified.node_id, "release-agent-0");
+    assert_eq!(
+        verified.dns_names,
+        vec!["release-agent", "release-agent-headless"]
+    );
+    assert_eq!(verified.ip_addrs, vec![pod_ip]);
+    let (_, rec) = ca::sign_workload_leaf(
+        &ca_root,
+        &LeafCertSpec {
+            serial: 2,
+            role: verified.role,
+            node_id: &verified.node_id,
+            dns_names: &verified.dns_names,
+            ip_addrs: &verified.ip_addrs,
+            pubkey_sec1: &helm_agent_req.pubkey_sec1,
+            ttl_secs: LEAF_CERT_TTL_SECS,
+            now_unix_secs: now,
+        },
+    )
+    .expect("sign helm agent leaf");
+    assert_eq!(rec.ip_addrs, vec!["10.244.1.17"]);
+
+    // 2. Dual-stack IPv4-mapped IPv6 peer socket (::ffff:10.244.1.17) also binds cleanly.
+    let mapped_peer = IpAddr::V6(Ipv4Addr::new(10, 244, 1, 17).to_ipv6_mapped());
+    verify_k8s_jwt_and_pop(&cfg, &helm_agent_req, Some(mapped_peer))
+        .expect("ipv4-mapped peer matches");
+
+    // 3. IPv6 pod IP binds when matching the observed IPv6 peer IP.
+    let pod_v6 = IpAddr::V6("fd00::17".parse::<Ipv6Addr>().unwrap());
+    let helm_agent_v6_req = build_enroll_req(
+        &enc,
+        "agent",
+        Some("release-agent-1"),
+        "release-agent-1",
+        vec!["release-agent", "release-agent-headless"],
+        vec!["fd00::17"],
+    );
+    let verified_v6 = verify_k8s_jwt_and_pop(&cfg, &helm_agent_v6_req, Some(pod_v6))
+        .expect("ipv6 pod ip matches");
+    assert_eq!(verified_v6.ip_addrs, vec![pod_v6]);
+
+    // 4. Fail-closed: missing peer IP, mismatched peer IP, or loopback peer IP rejects non-loopback pod IP.
+    let other_pod_ip = IpAddr::V4(Ipv4Addr::new(10, 244, 1, 18));
+    let loopback_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    for peer in [None, Some(other_pod_ip), Some(loopback_ip)] {
+        assert!(
+            matches!(
+                verify_k8s_jwt_and_pop(&cfg, &helm_agent_req, peer),
+                Err(Error::Unauthorized)
+            ),
+            "expected agent pod IP 10.244.1.17 to be rejected for peer {peer:?}"
+        );
+    }
+
+    // 5. Fail-closed: spoofed non-peer IPs, unspecified/multicast IPs, and unrelated service DNS names
+    //    are rejected even when the peer IP is observed.
+    for spoofed_ip in ["10.96.0.1", "10.244.1.18", "0.0.0.0", "224.0.0.1"] {
+        let req = build_enroll_req(
+            &enc,
+            "agent",
+            Some("release-agent-0"),
+            "release-agent-0",
+            vec!["release-agent"],
+            vec![spoofed_ip],
+        );
+        let peer_for_case = if spoofed_ip == "0.0.0.0" {
+            Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+        } else {
+            Some(pod_ip)
+        };
+        assert!(
+            matches!(
+                verify_k8s_jwt_and_pop(&cfg, &req, peer_for_case),
+                Err(Error::Unauthorized)
+            ),
+            "expected spoofed IP `{spoofed_ip}` to be rejected"
+        );
+    }
+
+    let bad_dns_req = build_enroll_req(
+        &enc,
+        "agent",
+        Some("release-agent-0"),
+        "release-agent-0",
+        vec!["release-controller"],
+        vec!["10.244.1.17"],
+    );
+    assert!(matches!(
+        verify_k8s_jwt_and_pop(&cfg, &bad_dns_req, Some(pod_ip)),
+        Err(Error::Unauthorized)
+    ));
+
+    // 6. Fail-closed: clientAuth-only roles still reject their own peer IP.
+    let edge_ip_req = build_enroll_req(
+        &enc,
+        "edge",
+        Some("release-edge-0"),
+        "release-edge-0",
+        vec![],
+        vec!["10.244.1.17"],
+    );
+    assert!(matches!(
+        verify_k8s_jwt_and_pop(&cfg, &edge_ip_req, Some(pod_ip)),
+        Err(Error::Unauthorized)
+    ));
 }
 
 #[test]
@@ -353,7 +494,10 @@ fn k8s_enrollment_rejects_unauthorized_dns_and_ip_sans_fail_closed() {
             vec![],
         );
         assert!(
-            matches!(verify_k8s_jwt_and_pop(&cfg, &req), Err(Error::Unauthorized)),
+            matches!(
+                verify_k8s_jwt_and_pop(&cfg, &req, None),
+                Err(Error::Unauthorized)
+            ),
             "expected gw-s3 enrollment to reject unauthorized DNS SAN `{bad_dns}`"
         );
     }
@@ -368,11 +512,11 @@ fn k8s_enrollment_rejects_unauthorized_dns_and_ip_sans_fail_closed() {
         vec![],
     );
     assert!(matches!(
-        verify_k8s_jwt_and_pop(&cfg, &spoofed_node_req),
+        verify_k8s_jwt_and_pop(&cfg, &spoofed_node_req, None),
         Err(Error::Unauthorized)
     ));
 
-    // Non-loopback IP SANs are rejected fail-closed (JWT does not attest pod IP).
+    // Non-loopback IP SANs without a matching observed peer IP are rejected fail-closed.
     for bad_ip in ["10.96.0.1", "192.168.1.5", "0.0.0.0", "fe80::1"] {
         let req = build_enroll_req(
             &enc,
@@ -383,7 +527,10 @@ fn k8s_enrollment_rejects_unauthorized_dns_and_ip_sans_fail_closed() {
             vec![bad_ip],
         );
         assert!(
-            matches!(verify_k8s_jwt_and_pop(&cfg, &req), Err(Error::Unauthorized)),
+            matches!(
+                verify_k8s_jwt_and_pop(&cfg, &req, None),
+                Err(Error::Unauthorized)
+            ),
             "expected gw-s3 enrollment to reject non-loopback IP SAN `{bad_ip}`"
         );
     }
@@ -400,7 +547,7 @@ fn k8s_enrollment_rejects_unauthorized_dns_and_ip_sans_fail_closed() {
         );
         assert!(
             matches!(
-                verify_k8s_jwt_and_pop(&cfg, &dns_req),
+                verify_k8s_jwt_and_pop(&cfg, &dns_req, None),
                 Err(Error::Unauthorized)
             ),
             "expected clientAuth-only role `{client_only}` to reject DNS SAN"
@@ -416,7 +563,7 @@ fn k8s_enrollment_rejects_unauthorized_dns_and_ip_sans_fail_closed() {
         );
         assert!(
             matches!(
-                verify_k8s_jwt_and_pop(&cfg, &ip_req),
+                verify_k8s_jwt_and_pop(&cfg, &ip_req, None),
                 Err(Error::Unauthorized)
             ),
             "expected clientAuth-only role `{client_only}` to reject IP SAN"

@@ -12,7 +12,7 @@ use hyper::{HeaderMap, Method, Request, Response, body::Incoming, service::servi
 use hyper_util::rt::TokioIo;
 use model::Error;
 use parking_lot::Mutex;
-use std::{convert::Infallible, sync::Arc};
+use std::{convert::Infallible, net::SocketAddr, sync::Arc};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     sync::watch,
@@ -72,6 +72,7 @@ pub(crate) struct RpcRequest {
     pub(crate) path: String,
     pub(crate) headers: HeaderMap,
     pub(crate) peer: Option<Arc<PeerConnection>>,
+    pub(crate) remote_addr: Option<SocketAddr>,
     pub(crate) body: InboundBody,
 }
 
@@ -116,6 +117,7 @@ pub(in crate::server) async fn serve_http_connection(
     stream: impl AsyncRead + AsyncWrite + Unpin,
     state: Arc<ServerState>,
     peer: Option<PeerConnection>,
+    remote_addr: Option<SocketAddr>,
     mut stopping: watch::Receiver<bool>,
 ) {
     if *stopping.borrow() {
@@ -149,6 +151,7 @@ pub(in crate::server) async fn serve_http_connection(
                 path: parts.uri.path().to_owned(),
                 headers: parts.headers,
                 peer,
+                remote_addr,
                 body: InboundBody::Hyper(body),
             };
             Ok::<_, Infallible>(super::handle_rpc(rpc_req, state).await)
@@ -246,6 +249,7 @@ pub(super) async fn dispatch_controller_json(
         path,
         headers,
         peer,
+        remote_addr,
         body,
     } = request;
 
@@ -295,6 +299,7 @@ pub(super) async fn dispatch_controller_json(
         body,
         peer,
         fingerprint,
+        remote_addr,
     })
     .await;
 

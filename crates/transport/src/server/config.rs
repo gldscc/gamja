@@ -186,6 +186,7 @@ pub struct ControllerHttpRequest {
     pub body: Vec<u8>,
     pub peer: Option<PeerPrincipal>,
     pub fingerprint: Option<[u8; 16]>,
+    pub remote_addr: Option<SocketAddr>,
 }
 
 /// HTTP/1.1 JSON-over-mTLS response returned by a mounted `gamja-controller` API handler.

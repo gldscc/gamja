@@ -88,6 +88,7 @@ async fn dispatch_extension_route(
         path,
         headers,
         peer,
+        remote_addr: _,
         body,
     } = request;
     let (mut prepared, payload) =

@@ -498,6 +498,7 @@ impl ServerMuxConn {
                 path,
                 headers,
                 peer: peer_c,
+                remote_addr: None,
                 body,
             };
             let response = dispatch::handle_rpc(rpc_req, state_c).await;

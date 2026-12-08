@@ -445,6 +445,7 @@ fn external_auth_runtime_endpoint_enforces_console_only_rbac_and_persists_secret
             body: vec![],
             peer: None,
             fingerprint: None,
+            remote_addr: None,
         }));
     assert_eq!(no_peer_resp.status, 401);
 

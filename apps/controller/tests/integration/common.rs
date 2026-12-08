@@ -318,6 +318,7 @@ impl ApiCaller {
             body,
             peer: Some(p.clone()),
             fingerprint: None,
+            remote_addr: None,
         }))
     }
     pub fn post(&self, p: &PeerPrincipal, path: &str, raw: &str) -> ControllerHttpResponse {
