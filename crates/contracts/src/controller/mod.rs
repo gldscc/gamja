@@ -28,7 +28,8 @@ pub use delta_wire::{
     CTRL_BINARY_CONTENT_TYPE, DesiredNodeState, HeartbeatBatchReply, HeartbeatBatchRequest,
     HeartbeatItem, LivenessDeltaReply, MAINTENANCE_MASK_VALID, MAX_CTRL_AGENTS_PER_FRAME,
     MAX_CTRL_FRAME_BYTES, MAX_CTRL_GROUPS_PER_FRAME, MAX_CTRL_UNAVAILABLE_PER_FRAME,
-    MAX_HEARTBEAT_BATCH, NodeDescriptor, maintenance_kinds_to_mask, maintenance_mask_to_kinds,
+    MAX_FULL_RESYNC_RECORDS, MAX_HEARTBEAT_BATCH, NodeDescriptor, SnapshotResyncCursor,
+    maintenance_kinds_to_mask, maintenance_mask_to_kinds,
 };
 pub use pki::{
     EnrollK8sRequest, EnrollReply, EnrollRequest, IssuedJoinToken, JoinTokenSpec, JoinTokenSummary,

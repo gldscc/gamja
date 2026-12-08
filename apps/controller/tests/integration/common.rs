@@ -37,6 +37,7 @@ pub fn watch_req(since_revision: u64) -> WatchTopologyDeltaRequest {
         since_revision,
         wait_timeout_ms: 0,
         max_delta_entries: None,
+        snapshot_cursor: None,
     }
 }
 pub fn audit_verified(admin: &ControllerClient) -> Result<AuditListReply> {

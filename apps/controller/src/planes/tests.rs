@@ -332,10 +332,9 @@ impl EphemeralControlPlane for SpyEphemeralPlane {
         since_revision: u64,
         max_delta_entries: Option<usize>,
     ) -> Result<(u64, u64, Option<TopologyDelta>, Option<ClusterMapEpoch>)> {
-        let agents = durable.store().agents_snapshot().to_vec();
         Ok(durable
             .store()
-            .watch_topology_delta(since_revision, max_delta_entries, &agents))
+            .watch_topology_delta(since_revision, max_delta_entries, |agents| agents.to_vec()))
     }
 
     fn cluster_map_epoch(&self, durable: &dyn DurableControlPlane) -> Result<ClusterMapEpoch> {

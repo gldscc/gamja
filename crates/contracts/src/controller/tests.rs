@@ -215,13 +215,15 @@ fn controller_and_scale_dtos_validate_and_roundtrip() -> Result<()> {
         since_revision: 98,
         wait_timeout_ms: 5_000,
         max_delta_entries: Some(128),
+        snapshot_cursor: None,
     }
     .validate()?;
     assert!(
         WatchTopologyDeltaRequest {
             since_revision: 98,
             wait_timeout_ms: MAX_DISCOVER_WAIT_MS + 1,
-            max_delta_entries: None
+            max_delta_entries: None,
+            snapshot_cursor: None,
         }
         .validate()
         .is_err()
@@ -233,6 +235,7 @@ fn controller_and_scale_dtos_validate_and_roundtrip() -> Result<()> {
         leader_addr: "10.0.0.1:7443".into(),
         delta: Some(delta),
         full_snapshot: None,
+        next_snapshot_cursor: None,
     });
 
     AggregatedLivenessReport {
@@ -426,4 +429,129 @@ fn peer_role_covers_stage2_roles() {
         json_roundtrip(&role);
     }
     assert_eq!(PeerRole::parse("unknown"), None);
+}
+
+#[test]
+fn base_version_json_dto_compatibility() {
+    #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct BaseClusterMapEpoch {
+        epoch: u64,
+        revision: u64,
+        min_term: u64,
+        #[serde(default)]
+        agents: Vec<AgentRecord>,
+        #[serde(default)]
+        unavailable_replicas: Vec<ReplicaId>,
+    }
+
+    #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct BaseTopologyDelta {
+        from_revision: u64,
+        to_revision: u64,
+        epoch: u64,
+        #[serde(default)]
+        upserted_agents: Vec<AgentRecord>,
+        #[serde(default)]
+        removed_agents: Vec<ReplicaId>,
+        #[serde(default)]
+        upserted_groups: Vec<ReplicaGroupRecord>,
+        #[serde(default)]
+        removed_groups: Vec<ReplicaGroupId>,
+        #[serde(default)]
+        unavailable_replicas: Vec<ReplicaId>,
+        #[serde(default)]
+        requires_full_resync: bool,
+    }
+
+    #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct BaseWatchTopologyDeltaReply {
+        revision: u64,
+        epoch: u64,
+        leader_id: ReplicaId,
+        leader_addr: String,
+        #[serde(default)]
+        delta: Option<BaseTopologyDelta>,
+        #[serde(default)]
+        full_snapshot: Option<BaseClusterMapEpoch>,
+    }
+
+    let rid = ReplicaId([7u8; 16]);
+    let gid = ReplicaGroupId([8u8; 16]);
+    let agent = AgentRecord {
+        replica_id: rid,
+        pool_id: "pool-1".into(),
+        node_id: "node-1".into(),
+        rack: "rack-a".into(),
+        rpc_addr: "10.0.0.1:8080".into(),
+        metrics_addr: None,
+        role: ReplicaRole::Primary,
+        node_state: NodeState::Active,
+        last_heartbeat_ms: 1_700_000_000_000,
+        last_status: None,
+        zone: None,
+        media_class: None,
+        tier_role: None,
+        labels: BTreeMap::new(),
+        primary_affinity: None,
+    };
+    let group = ReplicaGroupRecord {
+        group_id: gid,
+        leader_replica: rid,
+        term: AuthorityTerm(2),
+        members: vec![rid],
+        erasure: None,
+        last_promotion_ms: 1_700_000_000_000,
+        sub_quorum_fail_closed: false,
+    };
+    let snapshot = ClusterMapEpoch {
+        epoch: 3,
+        revision: 42,
+        min_term: 3,
+        agents: vec![agent.clone()],
+        replica_groups: vec![group],
+        unavailable_replicas: vec![],
+    };
+    let delta = TopologyDelta {
+        from_revision: 41,
+        to_revision: 42,
+        epoch: 3,
+        upserted_agents: vec![agent],
+        ..TopologyDelta::default()
+    }
+    .with_computed_hash()
+    .unwrap();
+    assert_ne!(delta.delta_hash, [0u8; 32]);
+
+    let reply = WatchTopologyDeltaReply {
+        revision: 42,
+        epoch: 3,
+        leader_id: rid,
+        leader_addr: "https://127.0.0.1:7443".into(),
+        delta: Some(delta),
+        full_snapshot: Some(snapshot.clone()),
+        next_snapshot_cursor: Some(SnapshotResyncCursor {
+            snapshot_revision: 42,
+            agent_offset: 1,
+            group_offset: 0,
+            unavailable_offset: 0,
+        }),
+    };
+
+    let snapshot_json = serde_json::to_string(&snapshot).unwrap();
+    assert!(!snapshot_json.contains("replica_groups"));
+    let base_snap: BaseClusterMapEpoch = serde_json::from_str(&snapshot_json).unwrap();
+    assert_eq!(base_snap.revision, 42);
+    assert_eq!(base_snap.agents.len(), 1);
+
+    let reply_json = serde_json::to_string(&reply).unwrap();
+    assert!(!reply_json.contains("replica_groups"));
+    assert!(!reply_json.contains("delta_hash"));
+    assert!(!reply_json.contains("next_snapshot_cursor"));
+    let base_reply: BaseWatchTopologyDeltaReply = serde_json::from_str(&reply_json).unwrap();
+    assert_eq!(base_reply.revision, 42);
+    assert!(base_reply.delta.is_some());
+    assert!(base_reply.full_snapshot.is_some());
 }

@@ -7,9 +7,9 @@ use crate::{
         AgentRecord, AggregatedLivenessReport, CTRL_BINARY_CONTENT_TYPE, ClusterMapEpoch,
         ControlDomainRevisions, DesiredNodeState, HeartbeatBatchReply, HeartbeatBatchRequest,
         HeartbeatItem, LivenessDeltaReply, MAX_CTRL_AGENTS_PER_FRAME, MAX_HEARTBEAT_BATCH,
-        MAX_LIVENESS_NODES, NodeDescriptor, ReplicaGroupRecord, TopologyDelta,
-        WatchTopologyDeltaReply, WatchTopologyDeltaRequest, maintenance_kinds_to_mask,
-        maintenance_mask_to_kinds,
+        MAX_LIVENESS_NODES, NodeDescriptor, ReplicaGroupRecord, SnapshotResyncCursor,
+        TopologyDelta, WatchTopologyDeltaReply, WatchTopologyDeltaRequest,
+        maintenance_kinds_to_mask, maintenance_mask_to_kinds,
     },
     replication::{
         AuthorityTerm, AutoSealStats, BrakeReason, ErasureScheme, OrphanShardGcStats, PeerStatus,
@@ -313,9 +313,27 @@ fn watch_topology_delta_request_and_reply_contracts() {
         since_revision: 99,
         wait_timeout_ms: 5_000,
         max_delta_entries: Some(256),
+        snapshot_cursor: None,
     };
     assert_sealed_codec_contract(
         &req,
+        Magic::CtrlWatchDeltaReq,
+        encode_watch_topology_delta_request,
+        decode_watch_topology_delta_request,
+    );
+    let paged_req = WatchTopologyDeltaRequest {
+        since_revision: 0,
+        wait_timeout_ms: 1_000,
+        max_delta_entries: None,
+        snapshot_cursor: Some(SnapshotResyncCursor {
+            snapshot_revision: 100,
+            agent_offset: 65_536,
+            group_offset: 0,
+            unavailable_offset: 0,
+        }),
+    };
+    assert_sealed_codec_contract(
+        &paged_req,
         Magic::CtrlWatchDeltaReq,
         encode_watch_topology_delta_request,
         decode_watch_topology_delta_request,
@@ -329,6 +347,7 @@ fn watch_topology_delta_request_and_reply_contracts() {
         leader_addr: String::new(),
         delta: None,
         full_snapshot: None,
+        next_snapshot_cursor: None,
     };
     let unchanged_bytes = encode_watch_topology_delta_reply(&unchanged_reply).unwrap();
     assert!(
@@ -343,6 +362,57 @@ fn watch_topology_delta_request_and_reply_contracts() {
         decode_watch_topology_delta_reply,
     );
     assert_rejects_legacy_json(decode_watch_topology_delta_reply);
+
+    // Realistic controller metadata with nonzero leader_id and advertised URL must still fit <= 80B.
+    for addr in [
+        "https://127.0.0.1:7443",
+        "https://gamja-controller-0.gamja-system.svc.cluster.local:7443",
+    ] {
+        let ctrl_unchanged = WatchTopologyDeltaReply {
+            revision: 99,
+            epoch: 4,
+            leader_id: replica_id(1),
+            leader_addr: addr.into(),
+            delta: None,
+            full_snapshot: None,
+            next_snapshot_cursor: None,
+        };
+        let bytes = encode_watch_topology_delta_reply(&ctrl_unchanged).unwrap();
+        assert!(
+            bytes.len() <= 80,
+            "unchanged reply with leader_addr={addr} must be <= 80 bytes, got {}",
+            bytes.len()
+        );
+        let decoded = decode_watch_topology_delta_reply(&bytes).unwrap();
+        assert_eq!(decoded.revision, 99);
+        assert_eq!(decoded.epoch, 4);
+        assert_eq!(decoded.leader_id, replica_id(1));
+        assert!(decoded.delta.is_none());
+        assert!(decoded.full_snapshot.is_none());
+
+        // Controller's unchanged watch path emits an empty no-op TopologyDelta at (rev, epoch).
+        let ctrl_noop_delta = WatchTopologyDeltaReply {
+            revision: 99,
+            epoch: 4,
+            leader_id: replica_id(1),
+            leader_addr: addr.into(),
+            delta: Some(TopologyDelta {
+                from_revision: 99,
+                to_revision: 99,
+                epoch: 4,
+                ..TopologyDelta::default()
+            }),
+            full_snapshot: None,
+            next_snapshot_cursor: None,
+        };
+        let noop_bytes = encode_watch_topology_delta_reply(&ctrl_noop_delta).unwrap();
+        assert!(
+            noop_bytes.len() <= 80,
+            "noop-delta reply with leader_addr={addr} must be <= 80 bytes, got {}",
+            noop_bytes.len()
+        );
+        assert_eq!(noop_bytes, bytes);
+    }
 
     let delta = TopologyDelta {
         from_revision: 99,
@@ -368,6 +438,7 @@ fn watch_topology_delta_request_and_reply_contracts() {
         leader_addr: "https://ctrl-1:7443".into(),
         delta: Some(delta),
         full_snapshot: None,
+        next_snapshot_cursor: None,
     };
     assert_sealed_codec_contract(
         &delta_reply,
@@ -400,6 +471,7 @@ fn watch_topology_delta_request_and_reply_contracts() {
             replica_groups: vec![sample_group_record(1, None)],
             unavailable_replicas: vec![replica_id(5)],
         }),
+        next_snapshot_cursor: None,
     };
     assert_sealed_codec_contract(
         &full_reply,
@@ -469,11 +541,71 @@ fn topology_delta_hash_determinism_and_tamper_rejection() {
         leader_addr: String::new(),
         delta: Some(tampered),
         full_snapshot: None,
+        next_snapshot_cursor: None,
     };
     assert!(matches!(
         encode_watch_topology_delta_reply(&bad_reply),
         Err(Error::InvalidArgument(_))
     ));
+
+    // Encoding a controller-built delta with default all-zero hash must populate a verified digest.
+    let unhashed = TopologyDelta {
+        from_revision: 10,
+        to_revision: 11,
+        epoch: 2,
+        upserted_agents: vec![sample_agent_record(1, false)],
+        ..TopologyDelta::default()
+    };
+    assert_eq!(unhashed.delta_hash, [0u8; 32]);
+    let reply_with_default_hash = WatchTopologyDeltaReply {
+        revision: 11,
+        epoch: 2,
+        leader_id: replica_id(1),
+        leader_addr: "https://127.0.0.1:7443".into(),
+        delta: Some(unhashed.clone()),
+        full_snapshot: None,
+        next_snapshot_cursor: None,
+    };
+    let encoded = encode_watch_topology_delta_reply(&reply_with_default_hash).unwrap();
+    let decoded = decode_watch_topology_delta_reply(&encoded).unwrap();
+    let decoded_delta = decoded.delta.unwrap();
+    assert_ne!(decoded_delta.delta_hash, [0u8; 32]);
+    assert_eq!(
+        decoded_delta.delta_hash,
+        unhashed.compute_delta_hash().unwrap()
+    );
+    decoded_delta.verify_delta_hash().unwrap();
+
+    // Forged valid frames with all-zero or wrong delta_hash must fail closed on decode.
+    for forged_hash in [[0u8; 32], [0xAAu8; 32]] {
+        let forged_frame = seal_versioned_frame(
+            Magic::CtrlWatchDeltaRep.as_bytes(),
+            CTRL_WIRE_VERSION,
+            WIRE_ENDIAN,
+            128,
+            |w: &mut BinaryWriter| {
+                w.write_u8(1 << 0); // WATCH_REPLY_FLAG_HAS_DELTA
+                w.write_u64(11, WIRE_ENDIAN);
+                w.write_u64(2, WIRE_ENDIAN);
+                w.write_bytes(&forged_hash);
+                w.write_u64(10, WIRE_ENDIAN); // from_revision
+                w.write_u64(11, WIRE_ENDIAN); // to_revision
+                w.write_u64(2, WIRE_ENDIAN); // epoch
+                w.write_bool(false); // requires_full_resync
+                w.write_u32(0, WIRE_ENDIAN); // upserted_agents
+                w.write_u32(0, WIRE_ENDIAN); // removed_agents
+                w.write_u32(0, WIRE_ENDIAN); // upserted_groups
+                w.write_u32(0, WIRE_ENDIAN); // removed_groups
+                w.write_u32(0, WIRE_ENDIAN); // unavailable_replicas
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            decode_watch_topology_delta_reply(&forged_frame),
+            Err(Error::Corruption(_))
+        ));
+    }
 }
 
 #[test]
@@ -573,4 +705,119 @@ fn descriptor_hash_mismatch_rejected() {
     let mut item = sample_heartbeat_item(1, true);
     item.descriptor_hash ^= 1;
     assert!(matches!(item.validate(), Err(Error::InvalidArgument(_))));
+}
+
+#[test]
+fn paginated_full_resync_100k_agents_and_groups_within_frame_bound() {
+    const SCALE_NODES: usize = 100_000;
+    const SCALE_GROUPS: usize = 100_000;
+    const SCALE_UNAVAIL: usize = 1_024;
+
+    let mut agents = Vec::with_capacity(SCALE_NODES);
+    for i in 0..SCALE_NODES {
+        let mut rid = [0u8; 16];
+        rid[12..16].copy_from_slice(&((i as u32) + 1).to_be_bytes());
+        agents.push(AgentRecord {
+            replica_id: ReplicaId(rid),
+            pool_id: "p1".into(),
+            node_id: format!("n-{i}"),
+            rack: "r1".into(),
+            rpc_addr: "10.0.0.1:8080".into(),
+            metrics_addr: None,
+            role: ReplicaRole::Follower,
+            node_state: NodeState::Active,
+            last_heartbeat_ms: 1_700_000_000_000,
+            last_status: None,
+            zone: None,
+            media_class: None,
+            tier_role: None,
+            labels: BTreeMap::new(),
+            primary_affinity: None,
+        });
+    }
+    let mut replica_groups = Vec::with_capacity(SCALE_GROUPS);
+    for (i, agent) in agents.iter().enumerate().take(SCALE_GROUPS) {
+        let mut gid = [0u8; 16];
+        gid[12..16].copy_from_slice(&((i as u32) + 1).to_be_bytes());
+        let leader = agent.replica_id;
+        replica_groups.push(ReplicaGroupRecord {
+            group_id: ReplicaGroupId(gid),
+            leader_replica: leader,
+            term: AuthorityTerm(2),
+            members: vec![leader],
+            erasure: None,
+            last_promotion_ms: 1_700_000_000_000,
+            sub_quorum_fail_closed: false,
+        });
+    }
+    let unavailable_replicas: Vec<ReplicaId> = agents
+        .iter()
+        .take(SCALE_UNAVAIL)
+        .map(|a| a.replica_id)
+        .collect();
+
+    let full_reply = WatchTopologyDeltaReply {
+        revision: 500_000,
+        epoch: 42,
+        leader_id: replica_id(1),
+        leader_addr: "https://127.0.0.1:7443".into(),
+        delta: Some(TopologyDelta {
+            from_revision: 0,
+            to_revision: 500_000,
+            epoch: 42,
+            requires_full_resync: true,
+            ..TopologyDelta::default()
+        }),
+        full_snapshot: Some(ClusterMapEpoch {
+            epoch: 42,
+            revision: 500_000,
+            min_term: 42,
+            agents,
+            replica_groups,
+            unavailable_replicas,
+        }),
+        next_snapshot_cursor: None,
+    };
+
+    let mut cursor = None;
+    let mut page_count = 0usize;
+    let mut assembler = FullResyncAssembler::new();
+    let reassembled = loop {
+        let (frame, next_cursor) = encode_full_resync_page(&full_reply, cursor).unwrap();
+        assert!(
+            frame.len() <= MAX_CTRL_FRAME_BYTES,
+            "page {page_count} exceeded MAX_CTRL_FRAME_BYTES: {}",
+            frame.len()
+        );
+        page_count += 1;
+        let decoded = decode_watch_topology_delta_reply(&frame).unwrap();
+        assert_eq!(decoded.next_snapshot_cursor, next_cursor);
+        if let Some(done) = assembler.push_reply(decoded).unwrap() {
+            assert!(next_cursor.is_none());
+            break done;
+        }
+        assert!(next_cursor.is_some());
+        cursor = next_cursor;
+    };
+
+    assert!(
+        page_count >= 2,
+        "100k agents + 100k groups must span multiple bounded frames, got {page_count}"
+    );
+    let expected = full_reply.full_snapshot.unwrap();
+    assert_eq!(reassembled.revision, expected.revision);
+    assert_eq!(reassembled.epoch, expected.epoch);
+    assert_eq!(reassembled.min_term, expected.min_term);
+    assert_eq!(reassembled.agents.len(), SCALE_NODES);
+    assert_eq!(reassembled.replica_groups.len(), SCALE_GROUPS);
+    assert_eq!(reassembled.unavailable_replicas.len(), SCALE_UNAVAIL);
+    assert_eq!(reassembled.agents[0], expected.agents[0]);
+    assert_eq!(
+        reassembled.agents[SCALE_NODES - 1],
+        expected.agents[SCALE_NODES - 1]
+    );
+    assert_eq!(
+        reassembled.replica_groups[SCALE_GROUPS - 1],
+        expected.replica_groups[SCALE_GROUPS - 1]
+    );
 }

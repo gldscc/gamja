@@ -1,5 +1,5 @@
 //! Binary codecs for [`WatchTopologyDeltaRequest`], [`WatchTopologyDeltaReply`],
-//! [`AggregatedLivenessReport`], [`LivenessDeltaReply`], and [`TopologyDelta`].
+//! and [`TopologyDelta`].
 
 use super::{
     CTRL_WIRE_VERSION, WIRE_ENDIAN, check_decode_frame_size, check_encoded_frame_size,
@@ -12,9 +12,8 @@ use super::{
 };
 use crate::{
     controller::{
-        AggregatedLivenessReport, LivenessDeltaReply, MAX_CTRL_AGENTS_PER_FRAME,
-        MAX_CTRL_GROUPS_PER_FRAME, MAX_CTRL_UNAVAILABLE_PER_FRAME, MAX_LIVENESS_NODES,
-        MAX_NODE_ID_BYTES, TopologyDelta, WatchTopologyDeltaReply, WatchTopologyDeltaRequest,
+        MAX_CTRL_AGENTS_PER_FRAME, MAX_CTRL_GROUPS_PER_FRAME, MAX_CTRL_UNAVAILABLE_PER_FRAME,
+        SnapshotResyncCursor, TopologyDelta, WatchTopologyDeltaReply, WatchTopologyDeltaRequest,
         delta_wire::MAX_ADDR_BYTES,
     },
     replication::ReplicaId,
@@ -32,10 +31,34 @@ const WATCH_REPLY_FLAG_HAS_DELTA: u8 = 1 << 0;
 const WATCH_REPLY_FLAG_HAS_SNAPSHOT: u8 = 1 << 1;
 const WATCH_REPLY_FLAG_HAS_LEADER_ID: u8 = 1 << 2;
 const WATCH_REPLY_FLAG_HAS_LEADER_ADDR: u8 = 1 << 3;
+const WATCH_REPLY_FLAG_NOOP: u8 = 1 << 4;
+const WATCH_REPLY_FLAG_HAS_NEXT_CURSOR: u8 = 1 << 5;
 const WATCH_REPLY_FLAGS_VALID: u8 = WATCH_REPLY_FLAG_HAS_DELTA
     | WATCH_REPLY_FLAG_HAS_SNAPSHOT
     | WATCH_REPLY_FLAG_HAS_LEADER_ID
-    | WATCH_REPLY_FLAG_HAS_LEADER_ADDR;
+    | WATCH_REPLY_FLAG_HAS_LEADER_ADDR
+    | WATCH_REPLY_FLAG_NOOP
+    | WATCH_REPLY_FLAG_HAS_NEXT_CURSOR;
+
+fn write_snapshot_cursor(writer: &mut BinaryWriter, cursor: SnapshotResyncCursor) {
+    writer.write_u64(cursor.snapshot_revision, WIRE_ENDIAN);
+    writer.write_u32(cursor.agent_offset, WIRE_ENDIAN);
+    writer.write_u32(cursor.group_offset, WIRE_ENDIAN);
+    writer.write_u32(cursor.unavailable_offset, WIRE_ENDIAN);
+}
+
+fn read_snapshot_cursor(reader: &mut BinaryReader<'_>) -> Result<SnapshotResyncCursor> {
+    let cursor = SnapshotResyncCursor {
+        snapshot_revision: reader.read_u64(WIRE_ENDIAN)?,
+        agent_offset: reader.read_u32(WIRE_ENDIAN)?,
+        group_offset: reader.read_u32(WIRE_ENDIAN)?,
+        unavailable_offset: reader.read_u32(WIRE_ENDIAN)?,
+    };
+    cursor
+        .validate()
+        .map_err(|err| map_validation_as_corruption(err, "SnapshotResyncCursor"))?;
+    Ok(cursor)
+}
 
 fn write_topology_delta_payload(writer: &mut BinaryWriter, delta: &TopologyDelta) -> Result<()> {
     writer.write_u64(delta.from_revision, WIRE_ENDIAN);
@@ -90,6 +113,17 @@ fn write_topology_delta_payload(writer: &mut BinaryWriter, delta: &TopologyDelta
     Ok(())
 }
 
+fn hash_topology_delta_wire_payload(payload: &[u8]) -> [u8; 32] {
+    let mut hasher_buf = BinaryWriter::with_capacity(
+        TOPOLOGY_DELTA_HASH_DOMAIN
+            .len()
+            .saturating_add(payload.len()),
+    );
+    hasher_buf.write_bytes(TOPOLOGY_DELTA_HASH_DOMAIN);
+    hasher_buf.write_bytes(payload);
+    ChunkId::from_bytes(hasher_buf.as_bytes()).0
+}
+
 /// Compute the deterministic BLAKE3 digest over a [`TopologyDelta`]'s canonical binary payload.
 pub fn compute_topology_delta_hash(delta: &TopologyDelta) -> Result<[u8; 32]> {
     let mut writer = BinaryWriter::with_capacity(128);
@@ -98,22 +132,25 @@ pub fn compute_topology_delta_hash(delta: &TopologyDelta) -> Result<[u8; 32]> {
     Ok(ChunkId::from_bytes(writer.as_bytes()).0)
 }
 
-fn write_topology_delta(writer: &mut BinaryWriter, delta: &TopologyDelta) -> Result<()> {
+pub(super) fn write_topology_delta(writer: &mut BinaryWriter, delta: &TopologyDelta) -> Result<()> {
     delta.validate()?;
-    if delta.delta_hash != [0u8; 32] {
-        let expected = compute_topology_delta_hash(delta)?;
-        if !ct_eq(&delta.delta_hash, &expected) {
-            return Err(Error::InvalidArgument(
-                "topology delta_hash does not match canonical payload".into(),
-            ));
-        }
+    let mut payload_buf = BinaryWriter::with_capacity(128);
+    payload_buf.write_bytes(TOPOLOGY_DELTA_HASH_DOMAIN);
+    write_topology_delta_payload(&mut payload_buf, delta)?;
+    let expected = ChunkId::from_bytes(payload_buf.as_bytes()).0;
+    if delta.delta_hash != [0u8; 32] && !ct_eq(&delta.delta_hash, &expected) {
+        return Err(Error::InvalidArgument(
+            "topology delta_hash does not match canonical payload".into(),
+        ));
     }
-    writer.write_bytes(&delta.delta_hash);
-    write_topology_delta_payload(writer, delta)
+    writer.write_bytes(&expected);
+    writer.write_bytes(&payload_buf.as_bytes()[TOPOLOGY_DELTA_HASH_DOMAIN.len()..]);
+    Ok(())
 }
 
 fn read_topology_delta(reader: &mut BinaryReader<'_>) -> Result<TopologyDelta> {
     let delta_hash = reader.read_bytes::<32>()?;
+    let payload_before = reader.remaining();
     let from_revision = reader.read_u64(WIRE_ENDIAN)?;
     let to_revision = reader.read_u64(WIRE_ENDIAN)?;
     let epoch = reader.read_u64(WIRE_ENDIAN)?;
@@ -151,6 +188,10 @@ fn read_topology_delta(reader: &mut BinaryReader<'_>) -> Result<TopologyDelta> {
     for _ in 0..unavail_count {
         unavailable_replicas.push(read_replica_id(reader)?);
     }
+    let wire_payload_len = payload_before
+        .len()
+        .saturating_sub(reader.remaining().len());
+    let wire_payload = &payload_before[..wire_payload_len];
     let delta = TopologyDelta {
         from_revision,
         to_revision,
@@ -166,9 +207,13 @@ fn read_topology_delta(reader: &mut BinaryReader<'_>) -> Result<TopologyDelta> {
     delta
         .validate()
         .map_err(|err| map_validation_as_corruption(err, "TopologyDelta"))?;
-    if delta.delta_hash != [0u8; 32] {
-        delta.verify_delta_hash()?;
+    let wire_hash = hash_topology_delta_wire_payload(wire_payload);
+    if !ct_eq(&delta.delta_hash, &wire_hash) {
+        return Err(Error::Corruption(
+            "topology delta BLAKE3 delta_hash mismatch".into(),
+        ));
     }
+    delta.verify_delta_hash()?;
     Ok(delta)
 }
 
@@ -193,6 +238,13 @@ pub fn encode_watch_topology_delta_request(req: &WatchTopologyDeltaRequest) -> R
                         "max_delta_entries",
                         WIRE_ENDIAN,
                     )?;
+                }
+            }
+            match req.snapshot_cursor {
+                None => writer.write_u8(0),
+                Some(cursor) => {
+                    writer.write_u8(1);
+                    write_snapshot_cursor(writer, cursor);
                 }
             }
             Ok(())
@@ -226,11 +278,22 @@ pub fn decode_watch_topology_delta_request(bytes: &[u8]) -> Result<WatchTopology
             ));
         }
     };
+    let snapshot_cursor = match reader.read_u8()? {
+        0 => None,
+        1 => Some(read_snapshot_cursor(&mut reader)?),
+        other => {
+            return Err(Error::Corruption(
+                format!("corrupt WatchTopologyDeltaRequest: invalid snapshot_cursor tag {other}")
+                    .into(),
+            ));
+        }
+    };
     reader.finish()?;
     let req = WatchTopologyDeltaRequest {
         since_revision,
         wait_timeout_ms,
         max_delta_entries,
+        snapshot_cursor,
     };
     req.validate()
         .map_err(|err| map_validation_as_corruption(err, "WatchTopologyDeltaRequest"))?;
@@ -238,24 +301,69 @@ pub fn decode_watch_topology_delta_request(bytes: &[u8]) -> Result<WatchTopology
 }
 
 /// Encode a [`WatchTopologyDeltaReply`] into a BLAKE3-sealed [`Magic::CtrlWatchDeltaRep`] frame.
+///
+/// Unchanged replies (`full_snapshot.is_none()`, `next_snapshot_cursor.is_none()`, and either
+/// `delta.is_none()` or an empty no-op delta at `(revision, epoch)`) are encoded in the compact
+/// no-op wire form (`<= 73` bytes) omitting `leader_addr` so steady-state polls stay `<= 80` bytes
+/// even with realistic controller leader metadata.
 pub fn encode_watch_topology_delta_reply(reply: &WatchTopologyDeltaReply) -> Result<Vec<u8>> {
     if reply.leader_addr.len() > MAX_ADDR_BYTES {
         return Err(Error::InvalidArgument(
             "watch topology delta reply leader_addr exceeds MAX_ADDR_BYTES".into(),
         ));
     }
+    if let Some(cursor) = reply.next_snapshot_cursor {
+        cursor.validate()?;
+        if reply.full_snapshot.is_none() {
+            return Err(Error::InvalidArgument(
+                "watch topology delta reply next_snapshot_cursor requires full_snapshot".into(),
+            ));
+        }
+        if cursor.snapshot_revision != reply.revision {
+            return Err(Error::InvalidArgument(
+                "watch topology delta reply next_snapshot_cursor revision mismatch".into(),
+            ));
+        }
+    }
+    let is_noop = if reply.full_snapshot.is_none() && reply.next_snapshot_cursor.is_none() {
+        match &reply.delta {
+            None => true,
+            Some(delta) => {
+                delta.validate()?;
+                if delta.delta_hash != [0u8; 32] {
+                    let expected = compute_topology_delta_hash(delta)?;
+                    if !ct_eq(&delta.delta_hash, &expected) {
+                        return Err(Error::InvalidArgument(
+                            "topology delta_hash does not match canonical payload".into(),
+                        ));
+                    }
+                }
+                delta.is_noop_for(reply.revision, reply.epoch)
+            }
+        }
+    } else {
+        false
+    };
+
     let mut flags = 0u8;
-    if reply.delta.is_some() {
-        flags |= WATCH_REPLY_FLAG_HAS_DELTA;
-    }
-    if reply.full_snapshot.is_some() {
-        flags |= WATCH_REPLY_FLAG_HAS_SNAPSHOT;
-    }
     if reply.leader_id != ZERO_REPLICA_ID {
         flags |= WATCH_REPLY_FLAG_HAS_LEADER_ID;
     }
-    if !reply.leader_addr.is_empty() {
-        flags |= WATCH_REPLY_FLAG_HAS_LEADER_ADDR;
+    if is_noop {
+        flags |= WATCH_REPLY_FLAG_NOOP;
+    } else {
+        if reply.delta.is_some() {
+            flags |= WATCH_REPLY_FLAG_HAS_DELTA;
+        }
+        if reply.full_snapshot.is_some() {
+            flags |= WATCH_REPLY_FLAG_HAS_SNAPSHOT;
+        }
+        if !reply.leader_addr.is_empty() {
+            flags |= WATCH_REPLY_FLAG_HAS_LEADER_ADDR;
+        }
+        if reply.next_snapshot_cursor.is_some() {
+            flags |= WATCH_REPLY_FLAG_HAS_NEXT_CURSOR;
+        }
     }
     let frame = seal_versioned_frame(
         Magic::CtrlWatchDeltaRep.as_bytes(),
@@ -277,11 +385,20 @@ pub fn encode_watch_topology_delta_reply(reply: &WatchTopologyDeltaReply) -> Res
                     WIRE_ENDIAN,
                 )?;
             }
-            if let Some(delta) = &reply.delta {
+            if flags & WATCH_REPLY_FLAG_HAS_DELTA != 0
+                && let Some(delta) = &reply.delta
+            {
                 write_topology_delta(writer, delta)?;
             }
-            if let Some(snapshot) = &reply.full_snapshot {
+            if flags & WATCH_REPLY_FLAG_HAS_SNAPSHOT != 0
+                && let Some(snapshot) = &reply.full_snapshot
+            {
                 write_cluster_map_epoch(writer, snapshot)?;
+            }
+            if let Some(cursor) = reply.next_snapshot_cursor
+                && flags & WATCH_REPLY_FLAG_HAS_NEXT_CURSOR != 0
+            {
+                write_snapshot_cursor(writer, cursor);
             }
             Ok(())
         },
@@ -304,6 +421,26 @@ pub fn decode_watch_topology_delta_reply(bytes: &[u8]) -> Result<WatchTopologyDe
     if flags & !WATCH_REPLY_FLAGS_VALID != 0 {
         return Err(Error::Corruption(
             format!("corrupt WatchTopologyDeltaReply: unknown flags 0x{flags:02x}").into(),
+        ));
+    }
+    let payload_flags = WATCH_REPLY_FLAG_HAS_DELTA
+        | WATCH_REPLY_FLAG_HAS_SNAPSHOT
+        | WATCH_REPLY_FLAG_HAS_NEXT_CURSOR;
+    if flags & WATCH_REPLY_FLAG_NOOP != 0 {
+        if flags & (payload_flags | WATCH_REPLY_FLAG_HAS_LEADER_ADDR) != 0 {
+            return Err(Error::Corruption(
+                "corrupt WatchTopologyDeltaReply: NOOP flag cannot combine with payload or leader_addr"
+                    .into(),
+            ));
+        }
+    } else if flags & payload_flags == 0 {
+        return Err(Error::Corruption(
+            "corrupt WatchTopologyDeltaReply: unchanged reply must set NOOP flag".into(),
+        ));
+    }
+    if flags & WATCH_REPLY_FLAG_HAS_NEXT_CURSOR != 0 && flags & WATCH_REPLY_FLAG_HAS_SNAPSHOT == 0 {
+        return Err(Error::Corruption(
+            "corrupt WatchTopologyDeltaReply: next_snapshot_cursor requires full_snapshot".into(),
         ));
     }
     let revision = reader.read_u64(WIRE_ENDIAN)?;
@@ -343,6 +480,17 @@ pub fn decode_watch_topology_delta_reply(bytes: &[u8]) -> Result<WatchTopologyDe
     } else {
         None
     };
+    let next_snapshot_cursor = if flags & WATCH_REPLY_FLAG_HAS_NEXT_CURSOR != 0 {
+        let cursor = read_snapshot_cursor(&mut reader)?;
+        if cursor.snapshot_revision != revision {
+            return Err(Error::Corruption(
+                "corrupt WatchTopologyDeltaReply: next_snapshot_cursor revision mismatch".into(),
+            ));
+        }
+        Some(cursor)
+    } else {
+        None
+    };
     reader.finish()?;
     Ok(WatchTopologyDeltaReply {
         revision,
@@ -351,129 +499,6 @@ pub fn decode_watch_topology_delta_reply(bytes: &[u8]) -> Result<WatchTopologyDe
         leader_addr,
         delta,
         full_snapshot,
-    })
-}
-
-fn write_node_id_list(
-    writer: &mut BinaryWriter,
-    nodes: &[String],
-    field: &'static str,
-) -> Result<()> {
-    writer.write_len_u32(nodes.len(), MAX_LIVENESS_NODES, field, WIRE_ENDIAN)?;
-    for node in nodes {
-        writer.write_str_u16(node, MAX_NODE_ID_BYTES, field, WIRE_ENDIAN)?;
-    }
-    Ok(())
-}
-
-fn read_node_id_list(reader: &mut BinaryReader<'_>, field: &'static str) -> Result<Vec<String>> {
-    let count = reader.read_len_u32(MAX_LIVENESS_NODES, field, WIRE_ENDIAN)?;
-    let mut out = Vec::with_capacity(count.min(256));
-    for _ in 0..count {
-        out.push(
-            reader
-                .read_str_u16(MAX_NODE_ID_BYTES, field, WIRE_ENDIAN)?
-                .to_owned(),
-        );
-    }
-    Ok(out)
-}
-
-/// Encode an [`AggregatedLivenessReport`] into a BLAKE3-sealed [`Magic::CtrlLivenessDeltaReq`] frame.
-pub fn encode_liveness_delta_request(report: &AggregatedLivenessReport) -> Result<Vec<u8>> {
-    report.validate()?;
-    let total = report.dead_nodes.len() + report.alive_nodes.len() + report.degraded_nodes.len();
-    let frame = seal_versioned_frame(
-        Magic::CtrlLivenessDeltaReq.as_bytes(),
-        CTRL_WIRE_VERSION,
-        WIRE_ENDIAN,
-        32usize.saturating_add(total.saturating_mul(16)),
-        |writer| {
-            writer.write_u64(report.reported_at_ms, WIRE_ENDIAN);
-            write_node_id_list(writer, &report.dead_nodes, "dead_nodes")?;
-            write_node_id_list(writer, &report.alive_nodes, "alive_nodes")?;
-            write_node_id_list(writer, &report.degraded_nodes, "degraded_nodes")?;
-            Ok(())
-        },
-    )?;
-    check_encoded_frame_size(&frame, "AggregatedLivenessReport")?;
-    Ok(frame)
-}
-
-/// Decode a BLAKE3-sealed [`Magic::CtrlLivenessDeltaReq`] frame, failing closed on corruption.
-pub fn decode_liveness_delta_request(bytes: &[u8]) -> Result<AggregatedLivenessReport> {
-    check_decode_frame_size(bytes, "AggregatedLivenessReport")?;
-    let mut reader = open_sealed_frame(
-        bytes,
-        Magic::CtrlLivenessDeltaReq.as_bytes(),
-        CTRL_WIRE_VERSION,
-        WIRE_ENDIAN,
-        "AggregatedLivenessReport",
-    )?;
-    let reported_at_ms = reader.read_u64(WIRE_ENDIAN)?;
-    let dead_nodes = read_node_id_list(&mut reader, "dead_nodes")?;
-    let alive_nodes = read_node_id_list(&mut reader, "alive_nodes")?;
-    let degraded_nodes = read_node_id_list(&mut reader, "degraded_nodes")?;
-    reader.finish()?;
-    let report = AggregatedLivenessReport {
-        reported_at_ms,
-        dead_nodes,
-        alive_nodes,
-        degraded_nodes,
-    };
-    report
-        .validate()
-        .map_err(|err| map_validation_as_corruption(err, "AggregatedLivenessReport"))?;
-    Ok(report)
-}
-
-/// Encode a [`LivenessDeltaReply`] into a BLAKE3-sealed [`Magic::CtrlLivenessDeltaRep`] frame.
-pub fn encode_liveness_delta_reply(reply: &LivenessDeltaReply) -> Result<Vec<u8>> {
-    seal_versioned_frame(
-        Magic::CtrlLivenessDeltaRep.as_bytes(),
-        CTRL_WIRE_VERSION,
-        WIRE_ENDIAN,
-        24,
-        |writer| {
-            writer.write_u64(reply.revision, WIRE_ENDIAN);
-            writer.write_u64(reply.epoch, WIRE_ENDIAN);
-            writer.write_len_u32(
-                reply.accepted_alive,
-                MAX_LIVENESS_NODES,
-                "accepted_alive",
-                WIRE_ENDIAN,
-            )?;
-            writer.write_len_u32(
-                reply.transitions_committed,
-                MAX_LIVENESS_NODES,
-                "transitions_committed",
-                WIRE_ENDIAN,
-            )?;
-            Ok(())
-        },
-    )
-}
-
-/// Decode a BLAKE3-sealed [`Magic::CtrlLivenessDeltaRep`] frame, failing closed on corruption.
-pub fn decode_liveness_delta_reply(bytes: &[u8]) -> Result<LivenessDeltaReply> {
-    check_decode_frame_size(bytes, "LivenessDeltaReply")?;
-    let mut reader = open_sealed_frame(
-        bytes,
-        Magic::CtrlLivenessDeltaRep.as_bytes(),
-        CTRL_WIRE_VERSION,
-        WIRE_ENDIAN,
-        "LivenessDeltaReply",
-    )?;
-    let revision = reader.read_u64(WIRE_ENDIAN)?;
-    let epoch = reader.read_u64(WIRE_ENDIAN)?;
-    let accepted_alive = reader.read_len_u32(MAX_LIVENESS_NODES, "accepted_alive", WIRE_ENDIAN)?;
-    let transitions_committed =
-        reader.read_len_u32(MAX_LIVENESS_NODES, "transitions_committed", WIRE_ENDIAN)?;
-    reader.finish()?;
-    Ok(LivenessDeltaReply {
-        revision,
-        epoch,
-        accepted_alive,
-        transitions_committed,
+        next_snapshot_cursor,
     })
 }

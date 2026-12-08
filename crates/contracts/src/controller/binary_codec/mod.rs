@@ -6,20 +6,26 @@
 mod agent_status;
 mod delta;
 mod heartbeat;
+mod liveness;
+mod resync;
 #[cfg(test)]
 mod tests;
 mod topology_records;
 
 pub use delta::{
-    compute_topology_delta_hash, decode_liveness_delta_reply, decode_liveness_delta_request,
-    decode_watch_topology_delta_reply, decode_watch_topology_delta_request,
-    encode_liveness_delta_reply, encode_liveness_delta_request, encode_watch_topology_delta_reply,
+    compute_topology_delta_hash, decode_watch_topology_delta_reply,
+    decode_watch_topology_delta_request, encode_watch_topology_delta_reply,
     encode_watch_topology_delta_request,
 };
 pub use heartbeat::{
     compute_node_descriptor_hash, decode_heartbeat_batch_reply, decode_heartbeat_batch_request,
     encode_heartbeat_batch_reply, encode_heartbeat_batch_request,
 };
+pub use liveness::{
+    decode_liveness_delta_reply, decode_liveness_delta_request, encode_liveness_delta_reply,
+    encode_liveness_delta_request,
+};
+pub use resync::{FullResyncAssembler, encode_full_resync_page};
 
 use super::delta_wire::{
     MAX_CTRL_FRAME_BYTES, MAX_LABEL_KEY_BYTES, MAX_LABEL_VALUE_BYTES, MAX_NODE_LABELS,
@@ -244,18 +250,23 @@ pub(super) fn write_labels(
 pub(super) fn read_labels(reader: &mut BinaryReader<'_>) -> Result<BTreeMap<String, String>> {
     let count = reader.read_len_u16(MAX_NODE_LABELS, "labels", WIRE_ENDIAN)?;
     let mut labels = BTreeMap::new();
+    let mut prev_key: Option<String> = None;
     for _ in 0..count {
         let key = reader
             .read_str_u16(MAX_LABEL_KEY_BYTES, "label_key", WIRE_ENDIAN)?
             .to_owned();
+        if let Some(prev) = &prev_key
+            && key <= *prev
+        {
+            return Err(Error::Corruption(
+                "corrupt control wire: non-canonical or duplicate label key".into(),
+            ));
+        }
         let value = reader
             .read_str_u16(MAX_LABEL_VALUE_BYTES, "label_value", WIRE_ENDIAN)?
             .to_owned();
-        if labels.insert(key, value).is_some() {
-            return Err(Error::Corruption(
-                "corrupt control wire: duplicate label key".into(),
-            ));
-        }
+        prev_key = Some(key.clone());
+        labels.insert(key, value);
     }
     Ok(labels)
 }

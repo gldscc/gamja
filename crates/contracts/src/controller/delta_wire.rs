@@ -26,6 +26,9 @@ pub const MAX_HEARTBEAT_BATCH: usize = 4_096;
 pub const MAX_CTRL_FRAME_BYTES: usize = 8 * 1024 * 1024;
 
 /// Maximum agent records allowed in a single binary topology delta or snapshot frame.
+///
+/// Larger clusters (up to [`MAX_FULL_RESYNC_RECORDS`], targeting 100k+ nodes) paginate full
+/// resync across multiple bounded frames using [`SnapshotResyncCursor`].
 pub const MAX_CTRL_AGENTS_PER_FRAME: usize = MAX_LIVENESS_NODES;
 
 /// Maximum replica group records allowed in a single binary topology delta or snapshot frame.
@@ -33,6 +36,11 @@ pub const MAX_CTRL_GROUPS_PER_FRAME: usize = MAX_LIVENESS_NODES;
 
 /// Maximum unavailable replica IDs allowed in a single binary topology delta or snapshot frame.
 pub const MAX_CTRL_UNAVAILABLE_PER_FRAME: usize = MAX_LIVENESS_NODES;
+
+/// Maximum total agents, replica groups, or unavailable replicas supported across a multi-frame
+/// full-resync sequence (covers the 100k-node target scale while keeping every frame within
+/// [`MAX_CTRL_FRAME_BYTES`]).
+pub const MAX_FULL_RESYNC_RECORDS: usize = 131_072;
 
 /// Maximum node labels allowed on an agent record or [`NodeDescriptor`].
 pub const MAX_NODE_LABELS: usize = 64;
@@ -211,11 +219,44 @@ impl HeartbeatItem {
     }
 }
 
+/// Bounded pagination cursor for multi-frame full-resync snapshots at 100k-node scale.
+///
+/// Every individual binary frame remains bounded by [`MAX_CTRL_FRAME_BYTES`] (8 MiB) and the
+/// per-frame record caps, while successive pages pinned to one `snapshot_revision` reassemble
+/// the complete [`super::ClusterMapEpoch`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotResyncCursor {
+    /// Durable snapshot revision being paginated; clients restart if the revision changes.
+    pub snapshot_revision: u64,
+    /// Next agent record index to fetch (`0..=total_agents`).
+    pub agent_offset: u32,
+    /// Next replica group record index to fetch (`0..=total_groups`).
+    pub group_offset: u32,
+    /// Next unavailable replica index to fetch (`0..=total_unavailable`).
+    pub unavailable_offset: u32,
+}
+
+impl SnapshotResyncCursor {
+    pub fn validate(&self) -> Result<()> {
+        if (self.agent_offset as usize) > MAX_FULL_RESYNC_RECORDS
+            || (self.group_offset as usize) > MAX_FULL_RESYNC_RECORDS
+            || (self.unavailable_offset as usize) > MAX_FULL_RESYNC_RECORDS
+        {
+            return Err(Error::InvalidArgument(
+                "snapshot resync cursor offset exceeds MAX_FULL_RESYNC_RECORDS".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Batch- and relay-friendly heartbeat request (`entries.len() == 1` for direct agents,
 /// `1..=MAX_HEARTBEAT_BATCH` for future rack/zone relays).
 ///
-/// The sender (agent or relay) is authenticated via its mTLS SPIFFE peer identity rather than
-/// a self-reported payload field.
+/// The v1 wire contract intentionally omits any self-reported sender identity field and binds
+/// reporter identity strictly to the authenticated mTLS SPIFFE peer (`PeerPrincipal`) per the
+/// WP4a security invariant (`ssot_guards.rs`) and issue #684 v1 contract alignment.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HeartbeatBatchRequest {
