@@ -6,7 +6,7 @@
 
 use contracts::{
     rdb::{RdbError, RdbOutboxMessage, RdbResult},
-    sqs::{SendMessageReq, SqsPort},
+    sqs::{SendMessageReq, SqsPort, parse_queue_arn},
 };
 use model::{
     Error, Result,
@@ -165,6 +165,11 @@ pub async fn drain_outbox_for_store(store: &Store, sqs: &dyn SqsPort) -> RdbResu
 
 /// Deliver all persisted committed outbox records in `store` via `sqs`, deleting each confirmed
 /// key through shard-scoped [`contracts::storage::KvDurabilityPort`].
+///
+/// Records whose destination fails canonical SQS ARN validation (SQLSTATE `22P02`, e.g. legacy
+/// pre-upgrade records accepted by the previous loose parser) are permanently undeliverable and
+/// are purged during recovery drain so they cannot block or remain orphaned in the outbox.
+/// Transient delivery failures retain their outbox key for retry.
 pub async fn drain_outbox_for_store_durable(
     store: &Store,
     durability: &dyn contracts::storage::KvDurabilityPort,
@@ -173,20 +178,38 @@ pub async fn drain_outbox_for_store_durable(
     let pending = list_persisted_outbox(store).map_err(RdbError::from_model_error)?;
     let mut delivered = 0usize;
     for (key, msg) in &pending {
-        if dispatch_outbox_message(sqs, msg).await.is_ok() {
-            delete_outbox_key_durable(store, durability, key)
-                .map_err(RdbError::from_model_error)?;
-            delivered += 1;
+        match dispatch_outbox_message(sqs, msg).await {
+            Ok(_) => {
+                delete_outbox_key_durable(store, durability, key)
+                    .map_err(RdbError::from_model_error)?;
+                delivered += 1;
+            }
+            Err(err) if err.sqlstate() == "22P02" => {
+                delete_outbox_key_durable(store, durability, key)
+                    .map_err(RdbError::from_model_error)?;
+            }
+            Err(_) => {}
         }
     }
     Ok(delivered)
+}
+
+/// Validate an SQS queue destination (`https://...` URL or canonical `arn:{aws,gamja}:sqs:...`)
+/// before staging a transactional outbox message.
+pub fn validate_outbox_destination(queue_url_or_arn: &str) -> RdbResult<()> {
+    if queue_url_or_arn.starts_with("arn:") {
+        parse_queue_arn(queue_url_or_arn)
+            .map_err(|e| RdbError::invalid_text_rep(format!("invalid SQS queue ARN: {e}")))?;
+    }
+    Ok(())
 }
 
 async fn resolve_queue_url(sqs: &dyn SqsPort, queue_url_or_arn: &str) -> RdbResult<String> {
     if !queue_url_or_arn.starts_with("arn:") {
         return Ok(queue_url_or_arn.to_owned());
     }
-    let (ns, name) = parse_sqs_arn_ns_name(queue_url_or_arn)?;
+    let (_region, ns, name) = parse_queue_arn(queue_url_or_arn)
+        .map_err(|e| RdbError::invalid_text_rep(format!("invalid SQS queue ARN: {e}")))?;
     let resp = sqs
         .get_queue_url(&contracts::sqs::GetQueueUrlReq {
             namespace: ns,
@@ -196,21 +219,6 @@ async fn resolve_queue_url(sqs: &dyn SqsPort, queue_url_or_arn: &str) -> RdbResu
         .await
         .map_err(|e| RdbError::undefined_object(format!("aws_sqs queue not found: {e}")))?;
     Ok(resp.queue_url)
-}
-
-fn parse_sqs_arn_ns_name(arn: &str) -> RdbResult<(String, String)> {
-    let parts: Vec<&str> = arn.splitn(6, ':').collect();
-    if parts.len() != 6 || parts[0] != "arn" || parts[2] != "sqs" || parts[5].is_empty() {
-        return Err(RdbError::invalid_text_rep(format!(
-            "invalid SQS queue ARN: {arn}"
-        )));
-    }
-    let ns = if parts[4] == "000000000000" || parts[4].is_empty() {
-        "root".to_owned()
-    } else {
-        parts[4].to_owned()
-    };
-    Ok((ns, parts[5].to_owned()))
 }
 
 #[cfg(test)]

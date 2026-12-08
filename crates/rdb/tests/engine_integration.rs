@@ -280,6 +280,7 @@ impl SqsPort for RecordingSqs {
 
 struct TestHarness {
     _dir: tempfile::TempDir,
+    store: Arc<Store>,
     slab: Arc<CountingSlab>,
     sqs: Arc<RecordingSqs>,
     engine: Arc<RdbEngine>,
@@ -309,6 +310,7 @@ fn new_harness() -> TestHarness {
     );
     TestHarness {
         _dir: dir,
+        store,
         slab,
         sqs,
         engine,
@@ -795,6 +797,116 @@ async fn aws_sqs_transactional_outbox_delivers_on_commit_and_drops_on_rollback()
     assert_eq!(sent[0].message_body, "committed-body");
     assert_eq!(sent[0].message_group_id.as_deref(), Some("grp-1"));
     assert_eq!(sent[0].message_deduplication_id.as_deref(), Some("dedup-1"));
+}
+
+#[tokio::test]
+async fn aws_sqs_outbox_rejects_malformed_queue_arns_via_canonical_validator() {
+    let h = new_harness();
+    let mut s = RdbSessionContext::default();
+    h.engine
+        .execute_statement(&s, "CREATE DATABASE ob_arn_test", &[])
+        .await
+        .unwrap();
+    s.database = "ob_arn_test".into();
+
+    let invalid_arns = [
+        "arn:evil:sqs:us-east-1:000000000000:orders",
+        "arn:aws:sqs::000000000000:orders",
+        "arn:aws:sqs:us-east-1::orders",
+        "arn:aws:sqs:us-east-1:000000000000:bad/queue",
+    ];
+    for bad_arn in invalid_arns {
+        let sql = format!("SELECT aws_sqs.send_message('{bad_arn}', 'payload')");
+        let err = h
+            .engine
+            .execute_statement(&s, &sql, &[])
+            .await
+            .expect_err(&format!("expected malformed ARN {bad_arn} to be rejected"));
+        assert_eq!(
+            err.sqlstate(),
+            "22P02",
+            "unexpected error for {bad_arn}: {err}"
+        );
+    }
+    assert!(h.sqs.messages().is_empty());
+
+    // Explicit transaction: malformed ARN must fail before staging so COMMIT never persists an
+    // undeliverable outbox record.
+    h.engine
+        .execute_statement(&s, "CREATE TABLE ob_tx_tbl (id INT4 PRIMARY KEY)", &[])
+        .await
+        .unwrap();
+    let tx_id = h
+        .engine
+        .begin_tx(&s, RdbIsolationLevel::ReadCommitted, false)
+        .await
+        .unwrap()
+        .tx_id;
+    let mut stx = s.clone();
+    stx.tx_id = Some(tx_id);
+    h.engine
+        .execute_statement(&stx, "INSERT INTO ob_tx_tbl (id) VALUES (1)", &[])
+        .await
+        .unwrap();
+    for bad_arn in invalid_arns {
+        let sql = format!("SELECT aws_sqs.send_message('{bad_arn}', 'tx-payload')");
+        let err = h
+            .engine
+            .execute_statement(&stx, &sql, &[])
+            .await
+            .expect_err(&format!(
+                "expected malformed ARN {bad_arn} to be rejected before staging in explicit tx"
+            ));
+        assert_eq!(err.sqlstate(), "22P02");
+    }
+    h.engine.commit_tx(&stx, tx_id).await.unwrap();
+    assert!(
+        rdb::mvcc::list_persisted_outbox(&h.store)
+            .unwrap()
+            .is_empty(),
+        "malformed ARNs must never be persisted into the durable outbox"
+    );
+    assert!(h.sqs.messages().is_empty());
+
+    // Recovery/replay safety: a pre-existing persisted outbox record accepted by the previous
+    // loose parser (e.g. empty region) is purged during drain without blocking valid records.
+    let legacy_key = rdb::mvcc::outbox::encode_outbox_key(9001, 1, 0);
+    let legacy_val = rdb::mvcc::outbox::encode_outbox_record(&contracts::rdb::RdbOutboxMessage {
+        queue_url_or_arn: "arn:aws:sqs::000000000000:legacy-q".into(),
+        body: "legacy-undeliverable".into(),
+        message_group_id: None,
+        message_deduplication_id: None,
+    })
+    .unwrap();
+    let valid_key = rdb::mvcc::outbox::encode_outbox_key(9002, 2, 0);
+    let valid_val = rdb::mvcc::outbox::encode_outbox_record(&contracts::rdb::RdbOutboxMessage {
+        queue_url_or_arn: "arn:aws:sqs:us-east-1:000000000000:orders-q".into(),
+        body: "valid-after-legacy".into(),
+        message_group_id: None,
+        message_deduplication_id: None,
+    })
+    .unwrap();
+    h.store
+        .commit_kv_ops(
+            &[
+                volume::KvOp::Put(&legacy_key, &legacy_val),
+                volume::KvOp::Put(&valid_key, &valid_val),
+            ],
+            volume::DEFAULT_KV_COMMIT_TIMEOUT,
+        )
+        .unwrap();
+
+    let drained = h.engine.drain_pending_outbox().await.unwrap();
+    assert_eq!(drained, 1, "only the valid outbox record must be delivered");
+    let sent = h.sqs.messages();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].message_body, "valid-after-legacy");
+    assert!(
+        rdb::mvcc::list_persisted_outbox(&h.store)
+            .unwrap()
+            .is_empty(),
+        "drain must leave zero residual outbox keys after purging permanently invalid legacy ARN"
+    );
 }
 
 #[tokio::test]

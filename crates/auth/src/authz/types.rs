@@ -21,7 +21,7 @@ pub const MAX_ATTACHED_POLICIES: usize = 20;
 /// Maximum batch size for `POST /auth/v1/authz/capabilities`.
 pub const MAX_CAPABILITIES_BATCH: usize = 256;
 /// Default `Authorizer` security-sync staleness threshold (`120s`).
-pub const DEFAULT_SECURITY_MAX_STALENESS_SECS: u64 = 120;
+pub use model::DEFAULT_SECURITY_MAX_STALENESS_SECS;
 /// Default `EffectiveSetCache` byte budget (16 MiB).
 pub const DEFAULT_EFFECTIVE_CACHE_BYTES: usize = 16 * 1024 * 1024;
 /// Default denial-event rate-limit window (`60s`).

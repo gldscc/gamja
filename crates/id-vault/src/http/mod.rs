@@ -11,7 +11,7 @@ use bytes::Bytes;
 use http::{HeaderMap, Method, Request, Response, StatusCode, header};
 use http_body_util::Full;
 use hyper::body::Incoming;
-use model::{Error, ErrorKind, Result};
+use model::{Error, Result};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -162,20 +162,24 @@ async fn handle_sys_route(
             {
                 return Some(json_error_response(&e));
             }
-            Some(match parse_json(body) {
-                Ok(v) => match apply_static_key(svc, &v).await {
-                    Ok(created) => json_resp(
-                        StatusCode::OK,
-                        &json!({
-                            "created": true,
-                            "access_key": created.access_key,
-                            "secret_access_key": created.secret_access_key.expose_secret(),
-                        }),
-                    ),
+            Some(
+                match serde_json::from_slice::<auth::static_key::CreateStaticKeyRequest>(body)
+                    .map_err(|e| Error::InvalidArgument(format!("invalid JSON body: {e}").into()))
+                {
+                    Ok(req) => match svc.authority.create_static_key_as_root(req).await {
+                        Ok(created) => json_resp(
+                            StatusCode::OK,
+                            &json!({
+                                "created": true,
+                                "access_key": created.access_key,
+                                "secret_access_key": created.secret_access_key.expose_secret(),
+                            }),
+                        ),
+                        Err(e) => json_error_response(&e),
+                    },
                     Err(e) => json_error_response(&e),
                 },
-                Err(e) => json_error_response(&e),
-            })
+            )
         }
         _ => None,
     }
@@ -212,47 +216,6 @@ async fn require_admin_or_sigv4(
     } else {
         Err(Error::Unauthorized)
     }
-}
-
-async fn apply_static_key(
-    svc: &IdVaultService,
-    v: &Value,
-) -> Result<auth::static_key::StaticKeyCreated> {
-    let ns = v.get("namespace").and_then(Value::as_str).unwrap_or("root");
-    let name = v
-        .get("name")
-        .or_else(|| v.get("userid"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("static-key");
-    let role_arn = v
-        .get("role_arn")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .or_else(|| {
-            v.get("role_name")
-                .and_then(Value::as_str)
-                .map(|r| format!("arn:gamja:iam::{ns}:role/{r}"))
-        });
-    let policy_json = v
-        .get("policy_json")
-        .or_else(|| v.get("inline_policy_json"))
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    svc.authority
-        .create_static_key_as_root(auth::static_key::CreateStaticKeyRequest {
-            name: name.to_owned(),
-            description: v
-                .get("description")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned(),
-            namespace: Some(ns.to_owned()),
-            role_arn,
-            policy_json,
-            expires_at: v.get("expires_at").and_then(Value::as_u64),
-        })
-        .await
 }
 
 fn parse_share_input(v: &Value) -> Result<crate::crypto::ShamirShare> {
@@ -349,14 +312,7 @@ pub(crate) fn json_error_response(err: &Error) -> Response<Full<Bytes>> {
 }
 
 pub(crate) fn status_for_error(err: &Error) -> StatusCode {
-    match err.kind() {
-        ErrorKind::InvalidArgument => StatusCode::BAD_REQUEST,
-        ErrorKind::Unauthorized => StatusCode::FORBIDDEN,
-        ErrorKind::NotFound => StatusCode::NOT_FOUND,
-        ErrorKind::Conflict => StatusCode::CONFLICT,
-        ErrorKind::ResourceExhausted | ErrorKind::OutcomeUnknown => StatusCode::SERVICE_UNAVAILABLE,
-        _ => StatusCode::INTERNAL_SERVER_ERROR,
-    }
+    StatusCode::from_u16(err.kind().rpc_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 async fn collect_limited(body: Incoming, max_bytes: usize) -> Result<Bytes> {

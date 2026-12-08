@@ -33,7 +33,7 @@ fn load_remote_epoch_raw(store: &AuthTable) -> Result<(u64, Option<Vec<u8>>)> {
 }
 
 fn bump_revocation_epoch_in_store(store: &AuthTable, local_epoch: u64) -> Result<u64> {
-    match cas_mutate(
+    cas_mutate(
         store,
         DEFAULT_CAS_RETRIES,
         "auth revocation epoch CAS contention",
@@ -56,18 +56,7 @@ fn bump_revocation_epoch_in_store(store: &AuthTable, local_epoch: u64) -> Result
                 output: next,
             })
         },
-    ) {
-        Ok(next) => Ok(next),
-        Err(Error::ResourceExhausted(_)) => {
-            // Bounded CAS retries exhausted under contention: fall back to a monotonic overwrite strictly
-            // higher than both the latest observed remote epoch and local epoch.
-            let (remote, _) = load_remote_epoch_raw(store)?;
-            let next = remote.max(local_epoch).saturating_add(1);
-            store.save(AUTH_REVOCATION_EPOCH_KEY, &next.to_be_bytes())?;
-            Ok(next)
-        }
-        Err(err) => Err(err),
-    }
+    )
 }
 
 enum LocalInvalidation<'a> {
@@ -625,7 +614,8 @@ mod tests {
     }
 
     #[test]
-    fn bump_revocation_epoch_handles_cas_retries_fallback_and_corruption() -> Result<()> {
+    fn bump_revocation_epoch_fails_closed_on_cas_exhaustion_without_regressing_epoch() -> Result<()>
+    {
         use crate::table_store::AuthTableKind;
         // Bounded CAS retry succeeds when conflicts < DEFAULT_CAS_RETRIES.
         let raw_retry = Arc::new(ConflictInjectingTable::new(3));
@@ -637,22 +627,25 @@ mod tests {
         assert_eq!(next, 1);
         assert_eq!(raw_retry.conflicts_remaining.load(Ordering::Acquire), 0);
 
-        // Monotonic fallback overwrite succeeds when CAS conflicts exceed DEFAULT_CAS_RETRIES.
-        let raw_fallback = Arc::new(ConflictInjectingTable::new(DEFAULT_CAS_RETRIES + 2));
-        let store_fallback = AuthTable::new(
-            PlatformTableClient::from_unified(raw_fallback),
+        // When CAS conflicts exhaust DEFAULT_CAS_RETRIES, fail closed with ResourceExhausted
+        // and never overwrite or regress an already-higher remote epoch.
+        let raw_exhausted = Arc::new(ConflictInjectingTable::new(DEFAULT_CAS_RETRIES + 2));
+        let store_exhausted = AuthTable::new(
+            PlatformTableClient::from_unified(raw_exhausted),
             AuthTableKind::Sessions,
         );
-        store_fallback.save(AUTH_REVOCATION_EPOCH_KEY, &10u64.to_be_bytes())?;
-        let next = bump_revocation_epoch_in_store(&store_fallback, 12)?;
-        assert_eq!(next, 13);
-        let stored = store_fallback.load(AUTH_REVOCATION_EPOCH_KEY)?.unwrap();
-        assert_eq!(decode_epoch(&stored)?, 13);
+        store_exhausted.save(AUTH_REVOCATION_EPOCH_KEY, &20u64.to_be_bytes())?;
+        assert!(matches!(
+            bump_revocation_epoch_in_store(&store_exhausted, 12),
+            Err(Error::ResourceExhausted(_))
+        ));
+        let stored = store_exhausted.load(AUTH_REVOCATION_EPOCH_KEY)?.unwrap();
+        assert_eq!(decode_epoch(&stored)?, 20);
 
         // Corrupted epoch bytes fail closed with Error::Corruption.
-        store_fallback.save(AUTH_REVOCATION_EPOCH_KEY, &[1, 2, 3, 4])?;
+        store_exhausted.save(AUTH_REVOCATION_EPOCH_KEY, &[1, 2, 3, 4])?;
         assert!(matches!(
-            bump_revocation_epoch_in_store(&store_fallback, 13),
+            bump_revocation_epoch_in_store(&store_exhausted, 20),
             Err(Error::Corruption(_))
         ));
 

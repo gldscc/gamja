@@ -1163,7 +1163,7 @@ async fn unified_authority_role_asia_sts_and_akia_static_key_authorize_id_vault_
                 serde_json::to_vec(&json!({
                     "name": "unified-ci",
                     "namespace": "acme",
-                    "role_name": "UnifiedRole"
+                    "role_arn": "arn:gamja:iam::acme:role/UnifiedRole"
                 }))
                 .expect("j"),
             ),
@@ -1408,5 +1408,138 @@ async fn readyz_fences_sealed_vault_until_unsealed() -> Result<()> {
         .handle_raw(&Method::GET, "/readyz", &headers, Bytes::new(), None)
         .await;
     assert_eq!(r5.status(), http::StatusCode::OK);
+    Ok(())
+}
+
+#[tokio::test]
+async fn static_key_bootstrap_rejects_legacy_aliases_and_uses_canonical_error_status() -> Result<()>
+{
+    let unseal = Arc::new(StaticAutoUnseal::from_bytes([0x11u8; 32]));
+    let h = open_test_vault(unseal).await?;
+    let svc = h.svc;
+    let mut adm_hdrs = HeaderMap::new();
+    adm_hdrs.insert("authorization", HeaderValue::from_static("Bearer adm-tok"));
+
+    for legacy_body in [
+        json!({ "userid": "legacy-user" }),
+        json!({ "name": "ci", "role_name": "AdminRole" }),
+        json!({ "name": "ci", "inline_policy_json": "{}" }),
+        json!({ "name": "ci", "unexpected_field": true }),
+    ] {
+        let resp = svc
+            .handle_raw(
+                &Method::POST,
+                "/v1/sys/authz/static-key",
+                &adm_hdrs,
+                Bytes::from(serde_json::to_vec(&legacy_body).expect("json")),
+                None,
+            )
+            .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "legacy/unknown static-key payload must be rejected: {legacy_body}"
+        );
+    }
+
+    // Verify canonical model::ErrorKind::rpc_status() delegation.
+    assert_eq!(
+        crate::http::status_for_error(&Error::Unauthorized),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        crate::http::status_for_error(&Error::InvalidArgument("bad".into())),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        crate::http::status_for_error(&Error::NotFound),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        crate::http::status_for_error(&Error::Conflict("dup".into())),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        crate::http::status_for_error(&Error::ResourceExhausted("busy".into())),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        crate::http::status_for_error(&Error::Corruption("corrupt".into())),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+
+    // Route-level status check: native JSON stays 401 Unauthorized, while AWS JSON
+    // (`AccessDeniedException`) and STS XML (`AccessDenied`) preserve HTTP 403 Forbidden.
+    svc.bootstrap_auto_unseal()?;
+    let empty_hdrs = HeaderMap::new();
+    let native_unauth = svc
+        .handle_raw(
+            &Method::POST,
+            "/v1/sys/authz/static-key",
+            &empty_hdrs,
+            Bytes::from_static(br#"{"name":"ci"}"#),
+            None,
+        )
+        .await;
+    assert_eq!(native_unauth.status(), StatusCode::UNAUTHORIZED);
+
+    for (target, body) in [
+        (
+            "secretsmanager.GetSecretValue",
+            br#"{"SecretId":"prod/db"}"#.as_slice(),
+        ),
+        ("TrentService.ListKeys", br#"{}"#.as_slice()),
+    ] {
+        let mut aws_hdrs = HeaderMap::new();
+        aws_hdrs.insert("x-amz-target", HeaderValue::from_static(target));
+        let aws_resp = svc
+            .handle_raw(
+                &Method::POST,
+                "/",
+                &aws_hdrs,
+                Bytes::copy_from_slice(body),
+                None,
+            )
+            .await;
+        assert_eq!(
+            aws_resp.status(),
+            StatusCode::FORBIDDEN,
+            "AWS JSON {target} access denial must preserve HTTP 403"
+        );
+        let aws_bytes = aws_resp
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        let aws_json: serde_json::Value = serde_json::from_slice(&aws_bytes).expect("json");
+        assert_eq!(aws_json["__type"], "AccessDeniedException");
+    }
+
+    let sts_resp = svc
+        .handle_raw(
+            &Method::POST,
+            "/sts",
+            &empty_hdrs,
+            Bytes::from_static(b"Action=GetCallerIdentity&Version=2011-06-15"),
+            None,
+        )
+        .await;
+    assert_eq!(
+        sts_resp.status(),
+        StatusCode::FORBIDDEN,
+        "AWS STS XML access denial must preserve HTTP 403"
+    );
+    let sts_bytes = sts_resp
+        .into_body()
+        .collect()
+        .await
+        .expect("body")
+        .to_bytes();
+    let sts_xml = std::str::from_utf8(&sts_bytes).expect("utf8");
+    assert!(
+        sts_xml.contains("<Code>AccessDenied</Code>"),
+        "expected AccessDenied XML code, got: {sts_xml}"
+    );
     Ok(())
 }
