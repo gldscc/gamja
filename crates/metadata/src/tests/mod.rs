@@ -1,3 +1,5 @@
+mod native_publication;
+
 use crate::{MetadataStore, format::*};
 use contracts::*;
 use kv::{Database, TableDefinition};

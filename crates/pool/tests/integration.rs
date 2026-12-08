@@ -16,6 +16,8 @@ mod device_evacuation;
 mod fault_matrix;
 #[path = "integration/gc.rs"]
 mod gc;
+#[path = "integration/k4_harness.rs"]
+mod k4_harness;
 #[path = "integration/native_blob_concurrency.rs"]
 mod native_blob_concurrency;
 #[path = "integration/native_blob_engine.rs"]

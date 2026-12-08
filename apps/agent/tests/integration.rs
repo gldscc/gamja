@@ -10,6 +10,8 @@ mod asymmetric_replication;
 mod auto_rag_multishard;
 #[path = "integration/device_evacuation.rs"]
 mod device_evacuation;
+#[path = "integration/k4_harness.rs"]
+mod k4_harness;
 #[path = "integration/lifecycle_workers.rs"]
 mod lifecycle_workers;
 #[path = "integration/platform_tables.rs"]
