@@ -4,7 +4,7 @@
 //! write-fenced there, and survive the Primary going away plus a Follower process restart.
 
 use super::{
-    free_addrs, test_pki,
+    bind_ephemeral_listeners, test_pki,
     wave16a_multishard::{ReplSpec, attach_repl, k4_agent_cfg},
 };
 use contracts::{
@@ -48,8 +48,10 @@ fn assert_branched_overlay(router: &MicroStoreRouter, shard: u32) -> Result<()> 
 fn wave17c_k4_branched_s3_overlays_replicate_via_kv_durability_and_survive_failover() -> Result<()>
 {
     let dir = tempfile::tempdir()?;
-    let addrs = free_addrs(2);
-    let (p_addr, f_addr) = (addrs[0], addrs[1]);
+    let mut listeners = bind_ephemeral_listeners(2).into_iter();
+    let p_listener = listeners.next().unwrap();
+    let f_listener = listeners.next().unwrap();
+    let (p_addr, f_addr) = (p_listener.addr(), f_listener.addr());
     let p_root = dir.path().join("primary");
     let mut p_cfg = k4_agent_cfg(
         "w17c-primary",
@@ -72,7 +74,7 @@ fn wave17c_k4_branched_s3_overlays_replicate_via_kv_durability_and_survive_failo
             root: &p_root,
         },
     );
-    let primary = AgentNode::start(p_cfg)?;
+    let primary = AgentNode::start_with_listener(p_cfg, p_listener)?;
     let f_root = dir.path().join("follower");
     let mut f_cfg = k4_agent_cfg(
         "w17c-follower",
@@ -95,7 +97,7 @@ fn wave17c_k4_branched_s3_overlays_replicate_via_kv_durability_and_survive_failo
             root: &f_root,
         },
     );
-    let follower = AgentNode::start(f_cfg.clone())?;
+    let follower = AgentNode::start_with_listener(f_cfg.clone(), f_listener)?;
     let (p_router, f_router) = (primary.microstore_router(), follower.microstore_router());
     assert_eq!((p_router.shards().len(), f_router.shards().len()), (4, 4));
 
@@ -177,6 +179,7 @@ fn wave17c_k4_branched_s3_overlays_replicate_via_kv_durability_and_survive_failo
     drop((p_router, f_router));
     primary.shutdown()?;
     follower.shutdown()?;
+    f_cfg.network.rpc_bind = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
     let restarted = AgentNode::start(f_cfg)?;
     let r_router = restarted.microstore_router();
     for &shard in buckets.keys() {

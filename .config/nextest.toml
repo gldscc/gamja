@@ -47,6 +47,7 @@ archive.include = [
   { path = "debug/gamja-gw-nfs", relative-to = "target", on-missing = "error" },
   { path = "debug/gamja-gw-registry", relative-to = "target", on-missing = "error" },
   { path = "debug/gamja-gw-webdav", relative-to = "target", on-missing = "error" },
+  { path = "debug/gamja-gw-lambda", relative-to = "target", on-missing = "error" },
   { path = "debug/gamja-gw-table", relative-to = "target", on-missing = "error" },
   { path = "debug/gamja-gw-sqs", relative-to = "target", on-missing = "error" },
   { path = "debug/gamja-gw-rdb", relative-to = "target", on-missing = "error" },

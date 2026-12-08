@@ -39,7 +39,7 @@ mod transition;
 pub(crate) use direct_io::{AlignedBuf, AlignedPage, AlignedPair, AlignedPool, DirectOp};
 pub use gc::{CollectionStats, OnlineReclaimStats};
 pub use probe::{DeviceProbe, inspect_device};
-pub use queue::{DeviceIoCounters, DeviceIoStats, IoDomain, IoOp};
+pub use queue::{DeviceIoCounters, DeviceIoStats, DeviceQueueRegistry, IoDomain, IoOp};
 pub(crate) use queue::{IoFile, IoLimits, JournalPhase, journal_phase_probe_enabled};
 use read::{Access, check_header, validate_range};
 pub use transition::{COPY_BUFFER_BYTES, ReplacementStats};

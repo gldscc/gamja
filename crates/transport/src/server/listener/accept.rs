@@ -5,12 +5,39 @@ use arc_swap::{ArcSwap, ArcSwapOption};
 use model::Result;
 use std::{
     io,
-    net::{SocketAddr, TcpListener, UdpSocket},
+    net::{Ipv4Addr, SocketAddr, TcpListener, UdpSocket},
     sync::Arc,
     thread,
     time::Duration,
 };
 use tokio::sync::{Semaphore, oneshot, watch};
+
+/// Pre-bound TCP listener (and optional matching-port UDP socket for QUIC) so callers can
+/// discover an OS-assigned ephemeral `SocketAddr` before peer registration without a
+/// bind-drop-rebind TOCTOU window.
+pub struct PreboundListener {
+    tcp: TcpListener,
+    addr: SocketAddr,
+    udp: Option<UdpSocket>,
+}
+
+impl PreboundListener {
+    /// Bind an OS-assigned ephemeral port on `127.0.0.1:0` (and matching UDP port when `with_udp`).
+    pub fn bind_loopback_ephemeral(with_udp: bool) -> Result<Self> {
+        let (tcp, addr, udp) =
+            bind_tcp_and_optional_udp(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), with_udp)?;
+        Ok(Self { tcp, addr, udp })
+    }
+
+    /// Return the bound socket address.
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub(super) fn into_parts(self) -> (TcpListener, SocketAddr, Option<UdpSocket>) {
+        (self.tcp, self.addr, self.udp)
+    }
+}
 
 pub(super) struct ServerLoopParams {
     pub(super) runtime: tokio::runtime::Runtime,

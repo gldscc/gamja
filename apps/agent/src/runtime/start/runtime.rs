@@ -15,8 +15,8 @@ use gateway_kit::{SupervisedWorker, TaskSupervisor};
 use model::{Error, Result};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use transport::{
-    MetricsServerHandle, MetricsSnapshot, MultiplexServices, RpcMetrics, ServerConfig,
-    start_metrics_server, start_multiplex_tls,
+    MetricsServerHandle, MetricsSnapshot, MultiplexServices, PreboundListener, RpcMetrics,
+    ServerConfig, start_metrics_server, start_multiplex_tls,
 };
 
 const ONLINE_GC_WORKER_STATE_BYTES: usize = 4096;
@@ -33,6 +33,7 @@ pub(super) fn start_rpc_and_metrics(
     data: &DataServices,
     repl_shield: &ReplicationAndShield,
     services: MultiplexServices,
+    prebound_listener: Option<PreboundListener>,
 ) -> Result<RpcAndMetrics> {
     let credits = storage.credits.take();
     let (ca, cert, key) = storage.tls_tuple().ok_or(Error::InvalidArgument(
@@ -41,6 +42,7 @@ pub(super) fn start_rpc_and_metrics(
     let router_for_mem = Arc::clone(&storage.microstore_router);
     let node_budget = Arc::clone(storage.microstore_router.memory_budget());
     let mut server_cfg = ServerConfig::mtls(config.network.rpc_bind);
+    server_cfg.prebound_listener = prebound_listener;
     server_cfg.allow_console_admin = config.security.allow_console_admin;
     server_cfg.max_workers = (config.network.max_blocking_workers * 2)
         .max(storage.zero_knob.background_worker_threads)

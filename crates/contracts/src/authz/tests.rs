@@ -1156,4 +1156,284 @@ fn email_verified_condition_and_platform_table_peer_policies() {
         "console",
         "_gamja.console.owners"
     ));
+    assert!(check_peer(
+        "gateway-lambda",
+        "peer:PlatformTableWrite",
+        "lambda",
+        "_gamja.lambda.functions"
+    ));
+    assert!(check_peer(
+        "gateway-lambda",
+        "peer:PlatformTableWrite",
+        "auth",
+        "_gamja.auth.sessions"
+    ));
+    assert!(!check_peer(
+        "gateway-lambda",
+        "peer:PlatformTableWrite",
+        "auth",
+        "_gamja.auth.resource_policies"
+    ));
+    assert!(check_peer(
+        "gateway-lambda",
+        "peer:PlatformTableRead",
+        "shield",
+        "_gamja.shield.events"
+    ));
+}
+
+#[test]
+fn service_principal_trust_compilation_and_matching() {
+    let single = compile_policy(
+        r#"{
+          "Version": "2012-10-17",
+          "Statement": [{
+            "Effect": "Allow",
+            "Principal": { "Service": "lambda.amazonaws.com" },
+            "Action": "sts:AssumeRole"
+          }]
+        }"#,
+        PolicyKind::RoleTrust,
+    )
+    .unwrap();
+    let multi = compile_policy(
+        r#"{
+          "Version": "2012-10-17",
+          "Statement": [{
+            "Effect": "Allow",
+            "Principal": { "Service": ["lambda.amazonaws.com", "events.amazonaws.com"] },
+            "Action": "sts:AssumeRole"
+          }]
+        }"#,
+        PolicyKind::RoleTrust,
+    )
+    .unwrap();
+    let aws_only = compile_policy(
+        r#"{
+          "Version": "2012-10-17",
+          "Statement": [{
+            "Effect": "Allow",
+            "Principal": { "AWS": "*" },
+            "Action": "sts:AssumeRole"
+          }]
+        }"#,
+        PolicyKind::RoleTrust,
+    )
+    .unwrap();
+
+    let wildcard = compile_policy(
+        r#"{
+          "Version": "2012-10-17",
+          "Statement": [{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRole"}]
+        }"#,
+        PolicyKind::RoleTrust,
+    )
+    .unwrap();
+
+    let wildcard_deny = compile_policy(
+        r#"{
+          "Version": "2012-10-17",
+          "Statement": [
+            {"Effect":"Allow","Principal":{"Service":"lambda.amazonaws.com"},"Action":"sts:AssumeRole"},
+            {"Effect":"Deny","Principal":"*","Action":"sts:AssumeRole"}
+          ]
+        }"#,
+        PolicyKind::RoleTrust,
+    )
+    .unwrap();
+
+    let svc = |name: &str| {
+        Principal::authenticated(AuthenticatedPrincipalSpec {
+            kind: PrincipalKind::Service,
+            arn: format!("arn:gamja:service:::{name}"),
+            namespace: "root".to_owned(),
+            userid: name.to_owned(),
+            role_name: None,
+            role_session_name: None,
+            source_identity: None,
+            issuer: None,
+            sub: None,
+            aud: Vec::new(),
+            tags: BTreeMap::new(),
+            transitive_tag_keys: Vec::new(),
+            claims: BTreeMap::new(),
+            auth_method: AuthMethod::Service,
+            expires_at: None,
+            revocation_epoch: None,
+            scim_active: true,
+            access_key_id: None,
+            service_account_id: None,
+            peer_node_id: None,
+        })
+        .unwrap()
+    };
+
+    let lambda_svc = svc("lambda.amazonaws.com");
+    let events_svc = svc("events.amazonaws.com");
+    let other_svc = svc("ec2.amazonaws.com");
+    let user = role_principal("root", "dev", "sess-1");
+
+    let req_lambda = RequestContext::new(
+        &lambda_svc,
+        "sts:AssumeRole",
+        "arn:gamja:iam::root:role/fn-exec",
+        1_700_000_000,
+    );
+    let req_events = RequestContext::new(
+        &events_svc,
+        "sts:AssumeRole",
+        "arn:gamja:iam::root:role/fn-exec",
+        1_700_000_000,
+    );
+    let req_other = RequestContext::new(
+        &other_svc,
+        "sts:AssumeRole",
+        "arn:gamja:iam::root:role/fn-exec",
+        1_700_000_000,
+    );
+    let req_user = RequestContext::new(
+        &user,
+        "sts:AssumeRole",
+        "arn:gamja:iam::root:role/fn-exec",
+        1_700_000_000,
+    );
+
+    assert_eq!(
+        evaluate_trust_policy(&single, "trust", &req_lambda, &mut NoTrace),
+        Decision::Allow
+    );
+    assert_eq!(
+        evaluate_trust_policy(&single, "trust", &req_other, &mut NoTrace),
+        Decision::Deny(DenyReason::ImplicitDeny)
+    );
+    assert_eq!(
+        evaluate_trust_policy(&single, "trust", &req_user, &mut NoTrace),
+        Decision::Deny(DenyReason::ImplicitDeny)
+    );
+    assert_eq!(
+        evaluate_trust_policy(&multi, "trust", &req_events, &mut NoTrace),
+        Decision::Allow
+    );
+    assert_eq!(
+        evaluate_trust_policy(&wildcard, "trust", &req_lambda, &mut NoTrace),
+        Decision::Deny(DenyReason::ImplicitDeny)
+    );
+    assert_eq!(
+        evaluate_trust_policy(&wildcard_deny, "trust", &req_lambda, &mut NoTrace),
+        Decision::Deny(DenyReason::ExplicitDeny)
+    );
+    assert_eq!(
+        evaluate_trust_policy(&wildcard, "trust", &req_user, &mut NoTrace),
+        Decision::Allow
+    );
+    assert_eq!(
+        evaluate_trust_policy(&aws_only, "trust", &req_lambda, &mut NoTrace),
+        Decision::Deny(DenyReason::ImplicitDeny)
+    );
+}
+
+#[test]
+fn iam_passed_to_service_condition_and_lambda_actions_and_arns() {
+    for valid in [
+        "arn:aws:lambda:us-east-1:000000000000:function:my-fn",
+        "arn:aws:lambda:us-east-1:000000000000:function:my-fn:$LATEST",
+        "arn:gamja:lambda:us-east-1:acme:function:hello_world:1",
+        "arn:gamja:lambda::root:function:worker:prod",
+    ] {
+        let parsed = parse_arn(valid).unwrap_or_else(|e| panic!("expected valid {valid}: {e}"));
+        assert_eq!(parsed.service, "lambda");
+    }
+    for invalid in [
+        "arn:aws:lambda:us-east-1:000000000000:layer:my-layer",
+        "arn:aws:lambda:us-east-1:000000000000:function:",
+        "arn:aws:lambda:us-east-1:000000000000:function:my-fn:",
+        "arn:aws:lambda:us-east-1:000000000000:function:a/b",
+        "arn:aws:lambda:us-east-1:000000000000:function:my-fn:1:extra",
+    ] {
+        assert!(
+            parse_arn(invalid).is_err(),
+            "expected invalid Lambda ARN {invalid}"
+        );
+    }
+
+    let policy = compile_policy(
+        r#"{
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Action": [
+                "lambda:CreateFunction",
+                "lambda:GetFunction",
+                "lambda:GetFunctionConfiguration",
+                "lambda:ListFunctions",
+                "lambda:UpdateFunctionCode",
+                "lambda:UpdateFunctionConfiguration",
+                "lambda:DeleteFunction",
+                "lambda:InvokeFunction",
+                "lambda:PublishVersion",
+                "lambda:ListVersionsByFunction",
+                "lambda:CreateAlias",
+                "lambda:GetAlias",
+                "lambda:ListAliases",
+                "lambda:UpdateAlias",
+                "lambda:DeleteAlias",
+                "lambda:TagResource",
+                "lambda:UntagResource",
+                "lambda:ListTags"
+              ],
+              "Resource": "arn:gamja:lambda:*:root:function:*"
+            },
+            {
+              "Effect": "Allow",
+              "Action": "iam:PassRole",
+              "Resource": "arn:gamja:iam::root:role/lambda-*",
+              "Condition": {
+                "StringEquals": { "iam:PassedToService": "lambda.amazonaws.com" }
+              }
+            }
+          ]
+        }"#,
+        PolicyKind::Managed,
+    )
+    .unwrap();
+
+    let effective = EffectiveSet::build(EffectiveSetInput {
+        identity_docs: vec![AuthzDoc {
+            doc_id: "lambda-dev".into(),
+            authoring_namespace: "root".into(),
+            kind: PolicyKind::Managed,
+            policy: Arc::new(policy),
+        }],
+        namespace_boundaries: BTreeMap::new(),
+        permission_boundary: None,
+        session_policy: None,
+        resource_policy: None,
+    })
+    .unwrap();
+
+    let caller = role_principal("root", "dev", "s1");
+    let allow_pass = RequestContext::new(
+        &caller,
+        "iam:PassRole",
+        "arn:gamja:iam::root:role/lambda-exec",
+        1_700_000_000,
+    )
+    .with_passed_to_service(Some("lambda.amazonaws.com"));
+    let deny_pass = RequestContext::new(
+        &caller,
+        "iam:PassRole",
+        "arn:gamja:iam::root:role/lambda-exec",
+        1_700_000_000,
+    )
+    .with_passed_to_service(Some("ec2.amazonaws.com"));
+
+    assert_eq!(
+        evaluate(&effective, &allow_pass, &mut NoTrace),
+        Decision::Allow
+    );
+    assert_eq!(
+        evaluate(&effective, &deny_pass, &mut NoTrace),
+        Decision::Deny(DenyReason::ImplicitDeny)
+    );
 }

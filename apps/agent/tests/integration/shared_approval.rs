@@ -1,7 +1,7 @@
 //! Real-process `SIGKILL` crash recovery and shared-approval linearizability tests.
 #![allow(clippy::disallowed_methods)]
 
-use super::{ProcessGuard, base_cfg, free_addrs, test_pki};
+use super::{ProcessGuard, base_cfg, test_pki};
 use contracts::{
     ObjectService,
     block::{Access, Attachment, BlockAdmin, BlockOwner, SECTOR_BYTES, VolumeId},
@@ -69,10 +69,9 @@ fn sigkill_recovery_across_block_files_objects_and_state_on_one_agent() {
             .unwrap();
         blk.grant(VOL_ID, OwnerEpoch(1), att).unwrap();
     }
-    let addr = free_addrs(1)[0];
     let mut cfg = base_cfg(&img, false);
     cfg.identity.node_id = "sigkill-agent-1".into();
-    cfg.network.rpc_bind = addr;
+    cfg.network.rpc_bind = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
     cfg.network.max_blocking_workers = 4;
     cfg.datasets.buckets_enabled = true;
     cfg.datasets.shares_enabled = true;
@@ -109,7 +108,7 @@ fn sigkill_recovery_across_block_files_objects_and_state_on_one_agent() {
     );
 
     let mut p1 = ProcessGuard::spawn(&cfg_p);
-    p1.wait_ready(addr, pki.ctrl_tls());
+    let addr = p1.wait_ready_ephemeral(pki.ctrl_tls());
     let blk = pki.block(addr).unwrap();
     blk.write(acc, 0, &blk_d).unwrap();
     blk.flush(acc).unwrap();
@@ -169,7 +168,7 @@ fn sigkill_recovery_across_block_files_objects_and_state_on_one_agent() {
     wait_for_device_lock_release(&img);
 
     let mut p2 = ProcessGuard::spawn(&cfg_p);
-    p2.wait_ready(addr, pki.ctrl_tls());
+    let addr = p2.wait_ready_ephemeral(pki.ctrl_tls());
     let mut got_b = vec![0u8; blk_d.len()];
     pki.block(addr).unwrap().read(acc, 0, &mut got_b).unwrap();
     assert_eq!(got_b, blk_d);

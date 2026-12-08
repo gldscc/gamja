@@ -11,7 +11,7 @@
 //! 5. Replicated `KvDurabilityPort` for WORM / snapshot schedule / ILM cold markers across shards
 //!    and `AgentProjectionRpc` fail-closed `Error::NotFound` + `O(1)` `projection_id` routing.
 
-use super::{free_addrs, gid, http_get, rid, test_pki};
+use super::{bind_ephemeral_listeners, gid, http_get, rid, test_pki};
 use contracts::{
     ObjectService,
     agent::{AgentAdmin, NodeState},
@@ -93,8 +93,10 @@ pub(super) fn attach_repl(cfg: &mut AgentConfig, spec: ReplSpec<'_>) {
 #[test]
 fn wave16a_k4_multishard_replication_fencing_and_telemetry() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let addrs = free_addrs(2);
-    let (p_addr, f_addr) = (addrs[0], addrs[1]);
+    let mut listeners = bind_ephemeral_listeners(2).into_iter();
+    let p_listener = listeners.next().unwrap();
+    let f_listener = listeners.next().unwrap();
+    let (p_addr, f_addr) = (p_listener.addr(), f_listener.addr());
 
     let p_root = dir.path().join("primary");
     let mut p_cfg = k4_agent_cfg(
@@ -118,7 +120,7 @@ fn wave16a_k4_multishard_replication_fencing_and_telemetry() -> Result<()> {
             root: &p_root,
         },
     );
-    let primary = AgentNode::start(p_cfg)?;
+    let primary = AgentNode::start_with_listener(p_cfg, p_listener)?;
 
     let f_root = dir.path().join("follower");
     let mut f_cfg = k4_agent_cfg(
@@ -142,7 +144,7 @@ fn wave16a_k4_multishard_replication_fencing_and_telemetry() -> Result<()> {
             root: &f_root,
         },
     );
-    let follower = AgentNode::start(f_cfg)?;
+    let follower = AgentNode::start_with_listener(f_cfg, f_listener)?;
 
     let p_router = primary.microstore_router();
     let f_router = follower.microstore_router();

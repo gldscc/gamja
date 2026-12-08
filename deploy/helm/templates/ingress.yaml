@@ -33,6 +33,9 @@ spec:
         {{- if and .Values.sqs.enabled .Values.ingress.sqsHost (ne .Values.ingress.sqsHost .Values.ingress.consoleHost) }}
         - {{ .Values.ingress.sqsHost | quote }}
         {{- end }}
+        {{- if and .Values.lambda.enabled .Values.ingress.lambdaHost (ne .Values.ingress.lambdaHost .Values.ingress.consoleHost) }}
+        - {{ .Values.ingress.lambdaHost | quote }}
+        {{- end }}
         {{- if and .Values.rdb.enabled .Values.ingress.rdbDataHost (ne .Values.ingress.rdbDataHost .Values.ingress.consoleHost) }}
         - {{ .Values.ingress.rdbDataHost | quote }}
         {{- end }}
@@ -113,6 +116,17 @@ spec:
               service:
                 name: {{ $fullname }}-gw-sqs
                 port: {name: sqs}
+    {{- end }}
+    {{- if and .Values.lambda.enabled .Values.ingress.lambdaHost (ne .Values.ingress.lambdaHost .Values.ingress.consoleHost) }}
+    - host: {{ .Values.ingress.lambdaHost | quote }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ $fullname }}-gw-lambda
+                port: {name: lambda}
     {{- end }}
     {{- if and .Values.rdb.enabled .Values.ingress.rdbDataHost (ne .Values.ingress.rdbDataHost .Values.ingress.consoleHost) }}
     - host: {{ .Values.ingress.rdbDataHost | quote }}

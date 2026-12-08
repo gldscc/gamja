@@ -3,7 +3,7 @@
 use super::{
     arn::{AWS_ROOT_ACCOUNT_ALIAS, match_arn},
     condition::CompiledCondition,
-    principal::{AuthMethod, Principal},
+    principal::{AuthMethod, Principal, PrincipalKind},
     vars::VarTemplate,
 };
 use model::pattern::glob_match;
@@ -156,24 +156,29 @@ impl CompiledActionPattern {
 /// Compiled `Principal` / `NotPrincipal` matcher for Resource and Role Trust policies.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PrincipalMatcher {
-    /// `"*"` — matches any authenticated principal (NEVER `Anonymous`).
+    /// `"*"` — matches authenticated principals except services.
     AnyAuthenticated,
     Explicit {
         allow_anonymous: bool,
         gamja_or_aws: Vec<String>,
         federated: Vec<String>,
+        service: Vec<String>,
     },
 }
 
 impl PrincipalMatcher {
     /// Evaluate whether `principal` satisfies this principal specification.
-    pub fn matches(&self, principal: &Principal) -> bool {
+    pub fn matches(&self, principal: &Principal, effect: Effect) -> bool {
         match self {
-            Self::AnyAuthenticated => principal.is_authenticated(),
+            Self::AnyAuthenticated => {
+                principal.is_authenticated()
+                    && (effect == Effect::Deny || principal.kind() != PrincipalKind::Service)
+            }
             Self::Explicit {
                 allow_anonymous,
                 gamja_or_aws,
                 federated,
+                service,
             } => {
                 if !principal.is_authenticated() {
                     return *allow_anonymous;
@@ -184,6 +189,9 @@ impl PrincipalMatcher {
                 if !federated.is_empty() && matches_federated(federated, principal) {
                     return true;
                 }
+                if !service.is_empty() && matches_service(service, principal) {
+                    return true;
+                }
                 false
             }
         }
@@ -191,6 +199,9 @@ impl PrincipalMatcher {
 }
 
 fn matches_gamja_or_aws(patterns: &[String], principal: &Principal) -> bool {
+    if principal.kind() == PrincipalKind::Service {
+        return false;
+    }
     let role_arn = principal
         .role_name()
         .map(|role| format!("arn:gamja:iam::{}:role/{role}", principal.namespace()));
@@ -247,6 +258,16 @@ fn matches_federated(patterns: &[String], principal: &Principal) -> bool {
         }
         false
     })
+}
+
+fn matches_service(patterns: &[String], principal: &Principal) -> bool {
+    if principal.kind() != PrincipalKind::Service {
+        return false;
+    }
+    let svc = principal.userid();
+    patterns
+        .iter()
+        .any(|pat| pat == "*" || pat.eq_ignore_ascii_case(svc))
 }
 
 /// Pre-compiled IAM statement ready for hot-path evaluation.

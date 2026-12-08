@@ -12,6 +12,12 @@ fn key_attr(name: &str, kind: AttributeType) -> KeyAttribute {
     }
 }
 
+mod lambda;
+
+pub use lambda::{
+    lambda_aliases_spec, lambda_functions_spec, lambda_platform_table_specs, lambda_versions_spec,
+};
+
 fn spec(
     service: PlatformService,
     name: &str,
