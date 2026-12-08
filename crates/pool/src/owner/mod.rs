@@ -6,7 +6,6 @@ use parking_lot::RwLock;
 use std::{
     borrow::Borrow,
     collections::BTreeMap,
-    path::PathBuf,
     sync::{
         Arc, Weak,
         atomic::{AtomicUsize, Ordering},
@@ -187,7 +186,6 @@ pub struct Pool {
     pub(super) protocol_service: Arc<dyn contracts::ObjectService>,
     pub(super) files: ShardedWeakRegistry<DatasetId, Files>,
     pub(super) files_approval: CachePadded<ArcSwapOption<FilesApprovalFactory>>,
-    pub(super) explicit_approval_dir: Option<PathBuf>,
 }
 
 #[cfg(test)]

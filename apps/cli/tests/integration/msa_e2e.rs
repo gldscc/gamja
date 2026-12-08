@@ -888,9 +888,9 @@ pub(crate) fn boot_replicated_agents(
         let role = if i == 0 { "primary" } else { "follower" };
         let p = dir.join(format!("{nid}.toml"));
         fs::write(&p, format!(
-            "node_id=\"{nid}\"\nrack=\"rack-{}\"\ndevices=[{:?}]\nrpc_bind=\"{}\"\nmetrics_bind=\"{}\"\nheartbeat_interval_ms=250\nallow_console_admin=true\nbuckets_enabled=true\nshares_enabled=false\n[gc]\ninterval_secs=0\n[ec]\nauto_seal_interval_secs=0\norphan_scrub_interval_secs=0\n[replication]\nreplica_id=\"{}\"\ngroup_id=\"{}\"\nrole=\"{role}\"\nterm=1\nshard_directory={:?}\ncatchup_directory={:?}\nrpc_timeout_ms=1500\n{peers}",
+            "node_id=\"{nid}\"\nrack=\"rack-{}\"\ndevices=[{:?}]\nrpc_bind=\"{}\"\nmetrics_bind=\"{}\"\nheartbeat_interval_ms=250\nallow_console_admin=true\nbuckets_enabled=true\nshares_enabled=false\n[gc]\ninterval_secs=0\n[ec]\nauto_seal_interval_secs=0\norphan_scrub_interval_secs=0\n[replication]\nreplica_id=\"{}\"\ngroup_id=\"{}\"\nrole=\"{role}\"\nterm=1\ncatchup_directory={:?}\nrpc_timeout_ms=1500\n{peers}",
             i + 1, img.to_str().unwrap(), addrs[i], metrics[i], rids[i].to_hex(), grp.to_hex(),
-            ndir.join("shards").to_str().unwrap(), ndir.join("catchup").to_str().unwrap(),
+            ndir.join("catchup").to_str().unwrap(),
         )).unwrap();
         cfgs.push(p);
         pkis.push(dir.join(format!("pki-{nid}")));

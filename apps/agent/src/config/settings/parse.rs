@@ -27,9 +27,6 @@ const fn default_scrub_interval_secs() -> u64 {
 const fn default_ec_auto_seal_interval_secs() -> u64 {
     60
 }
-const fn default_ec_auto_seal_bandwidth_mib_s() -> u64 {
-    64
-}
 const fn default_ec_orphan_grace_secs() -> u64 {
     replication::DEFAULT_ORPHAN_GRACE_WINDOW_MS / 1000
 }
@@ -51,9 +48,6 @@ pub struct EcSettings {
     /// Periodic background auto-sealing sweep interval in seconds (`0` disables timer).
     #[serde(default = "default_ec_auto_seal_interval_secs")]
     pub auto_seal_interval_secs: u64,
-    /// Maximum background auto-sealing bandwidth ceiling in MiB/s.
-    #[serde(default = "default_ec_auto_seal_bandwidth_mib_s")]
-    pub auto_seal_bandwidth_mib_s: u64,
     /// Grace window in seconds before deleting obsolete remote or aged local orphan shards.
     #[serde(default = "default_ec_orphan_grace_secs")]
     pub orphan_grace_secs: u64,
@@ -67,7 +61,6 @@ impl Default for EcSettings {
         Self {
             auto_seal_enabled: true,
             auto_seal_interval_secs: default_ec_auto_seal_interval_secs(),
-            auto_seal_bandwidth_mib_s: default_ec_auto_seal_bandwidth_mib_s(),
             orphan_grace_secs: default_ec_orphan_grace_secs(),
             orphan_scrub_interval_secs: default_ec_orphan_scrub_interval_secs(),
         }
@@ -75,10 +68,6 @@ impl Default for EcSettings {
 }
 
 impl EcSettings {
-    pub const fn auto_seal_max_bytes_per_sec(&self) -> u64 {
-        self.auto_seal_bandwidth_mib_s.saturating_mul(1024 * 1024)
-    }
-
     pub const fn orphan_grace_ms(&self) -> u64 {
         self.orphan_grace_secs.saturating_mul(1000)
     }

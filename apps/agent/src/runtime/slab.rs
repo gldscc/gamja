@@ -232,10 +232,10 @@ impl SlabPlane {
             &shard.disk_id,
         );
         if shard.replica_id != self.local_target.replica {
-            let cap = shard.store.block_container().superblock().capacity;
+            let cap = shard.block_container().superblock().capacity;
             let mut target = self.local_target.clone();
             target.replica = shard.replica_id;
-            target.pool = encode_hex(&shard.store.id());
+            target.pool = encode_hex(&shard.store_id());
             target.media_class = shard.media_class;
             target.capacity_bytes = cap.max(1);
             target.unhealthy = shard.is_fenced() || self.local.is_disk_fenced(shard.replica_id);

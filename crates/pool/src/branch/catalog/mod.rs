@@ -6,17 +6,15 @@ mod pin_cache;
 mod query;
 
 pub(crate) use mutate::record_main_preimage;
-pub(super) use mutate::record_main_preimage_op;
+pub(crate) use mutate::record_main_preimage_op;
 pub(crate) use pin_cache::{
     BranchPinPresenceCache, for_store as pin_cache_for_store,
     has_any_pins_cached_tx as has_any_branch_pins_cached_tx,
 };
 #[cfg(test)]
 pub(crate) use pin_cache::{STATE_ABSENT, STATE_PRESENT, STATE_UNKNOWN};
-pub(crate) use query::has_scoped_branch_snap;
-pub(super) use query::{
-    has_active_child_branch_snap, read_internal_state_snap, read_main_last_write_gen_snap,
-};
+pub(super) use query::{has_active_child_branch_snap, read_internal_state_snap};
+pub(crate) use query::{has_scoped_branch_snap, read_main_last_write_gen_snap};
 
 use super::overlay::BranchOverlayView;
 use crate::approval::Runtime;
@@ -90,7 +88,7 @@ impl BranchStore {
     }
 
     /// Borrow the configured [`KvDurabilityPort`].
-    pub(super) fn bridge(&self) -> &dyn KvDurabilityPort {
+    pub(crate) fn bridge(&self) -> &dyn KvDurabilityPort {
         self.bridge.as_ref()
     }
 

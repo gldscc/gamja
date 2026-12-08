@@ -68,7 +68,8 @@ impl NodeHousekeeping {
             cfg.source = format!("{}/shard-{}", self.scrub_config.source, shard.shard_id);
         }
         let scrubber = Arc::new(
-            BitRotScrubber::with_config(Arc::clone(&shard.store), cfg)?
+            shard
+                .bit_rot_scrubber(cfg)?
                 .with_dynamic_iops_limit(Arc::clone(&self.scrub_iops_limit)),
         );
         guard.insert(shard.shard_id, Arc::clone(&scrubber));

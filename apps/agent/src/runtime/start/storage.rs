@@ -115,7 +115,6 @@ pub(super) fn open_storage_plane(config: &AgentConfig) -> Result<StoragePlane> {
             .resolve_microstore_disks(&config.datasets.devices)
     };
     let probe_config = config.storage.build_microstore_config(
-        None,
         limits.clone(),
         volume::StoreRuntimeProfile::from_limits(&limits),
     );
@@ -138,17 +137,16 @@ pub(super) fn open_storage_plane(config: &AgentConfig) -> Result<StoragePlane> {
         node_journal_admission: None,
         device_queue_limits: volume::DeviceQueueLimits::from_limits(&limits),
     };
-    let mut microstore_config =
-        config
-            .storage
-            .build_microstore_config(None, limits.clone(), runtime_profile.clone());
+    let mut microstore_config = config
+        .storage
+        .build_microstore_config(limits.clone(), runtime_profile.clone());
 
     let cap = pool::microstore::DEFAULT_SHARD_IMAGE_CAPACITY;
     let primary_disk = disks
         .first()
         .cloned()
         .ok_or_else(|| Error::InvalidArgument("agent requires at least one storage disk".into()))?;
-    let (primary_store, primary_approval_dir) = pool::microstore::open_primary_shard_store(
+    let primary_store = pool::microstore::open_primary_shard_store(
         &microstore_config,
         &primary_disk,
         cap,
@@ -199,7 +197,6 @@ pub(super) fn open_storage_plane(config: &AgentConfig) -> Result<StoragePlane> {
 
     let primary_owner = Arc::new(pool::approval::Owner::open_bound_store_with_fabric(
         primary_store,
-        primary_approval_dir.as_deref(),
         Some(Arc::clone(&slab_plane.fabric)),
     )?);
 

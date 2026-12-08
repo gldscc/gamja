@@ -46,7 +46,7 @@ fn k4_multistripe_routing_and_background_cold_tiering_reclaims_across_all_shards
     let shards = fx.router.shards();
     let expected_io = shards
         .iter()
-        .map(|ms| pool::block::max_io_bytes_for(ms.store.limits()))
+        .map(|ms| pool::block::max_io_bytes_for(ms.store_limits()))
         .min()
         .unwrap();
     assert_eq!(router.max_io_bytes(), expected_io);
@@ -77,18 +77,14 @@ fn k4_multistripe_routing_and_background_cold_tiering_reclaims_across_all_shards
     }
     for (s, access) in accesses.iter().enumerate() {
         for (i, ms) in shards.iter().enumerate() {
-            let stored =
-                pool::block::get_block_volume(&ms.store, Some(access.shard), access.volume)?;
+            let stored = ms.get_block_volume(Some(access.shard), access.volume)?;
             assert_eq!(
                 stored.is_some(),
                 i == s,
                 "volume {s} must live only on shard {s}"
             );
         }
-        assert_eq!(
-            pool::block::active_block_shards(&shards[s].store)?,
-            vec![access.shard]
-        );
+        assert_eq!(shards[s].active_block_shards()?, vec![access.shard]);
         // A stripe mismatch never reaches another stripe's owner state.
         let wrong = Access {
             shard: ShardId(STRIPE_BASE + 99),

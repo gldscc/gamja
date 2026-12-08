@@ -224,11 +224,7 @@ fn quota_and_ilm_operate_natively_over_microstore_router_and_shard_stores() -> R
         64 << 20,
         volume::Limits::default(),
     )?);
-    let owner0 = Arc::new(Owner::open_for_serving(
-        &[img0],
-        None,
-        volume::Limits::default(),
-    )?);
+    let owner0 = Arc::new(Owner::open_for_serving(&[img0], volume::Limits::default())?);
     let router = MicroStoreRouter::open_with_primary_and_fabric(PrimaryMicroStoreSpec {
         config: MicroStoreConfig::default(),
         primary_owner: Arc::clone(&owner0),

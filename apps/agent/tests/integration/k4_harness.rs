@@ -300,7 +300,7 @@ pub(crate) fn assert_zero_residual_storage(node: &AgentNode, kv_prefixes: &[&[u8
         router.shards().len()
     );
     for shard in router.shards().iter() {
-        let snap = shard.store.snapshot()?;
+        let snap = shard.snapshot()?;
         for &prefix in kv_prefixes {
             let count = snap
                 .scan_prefix_iter(prefix, volume::tree::MAX_SCAN)
@@ -398,7 +398,7 @@ pub(crate) fn assert_primary_to_follower_failover_parity(
             s.shard_id
         );
         assert_eq!(
-            f_shard.store.get(&s.kv_key)?.as_deref(),
+            f_shard.snapshot()?.get(&s.kv_key)?.as_deref(),
             Some(s.kv_val.as_slice()),
             "follower shard {} replicated KV missing",
             s.shard_id
@@ -426,7 +426,7 @@ pub(crate) fn assert_primary_to_follower_failover_parity(
             s.shard_id
         );
         assert_eq!(
-            r_shard.store.get(&s.kv_key)?.as_deref(),
+            r_shard.snapshot()?.get(&s.kv_key)?.as_deref(),
             Some(s.kv_val.as_slice()),
             "restarted follower shard {} lost replicated KV entry",
             s.shard_id

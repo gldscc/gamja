@@ -483,9 +483,9 @@ impl AgentNode {
             let drain_wait = remaining.max(Duration::from_secs(1));
             for shard in self.data.microstore.shards().iter() {
                 if shard.shard_id == 0 {
-                    capture(&mut failure, shard.store.drain(drain_wait).map(|_| ()));
+                    capture(&mut failure, shard.drain(drain_wait).map(|_| ()));
                 } else {
-                    let _ = shard.store.drain(remaining.max(Duration::from_millis(100)));
+                    let _ = shard.drain(remaining.max(Duration::from_millis(100)));
                 }
             }
         }

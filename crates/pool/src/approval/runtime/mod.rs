@@ -25,7 +25,7 @@ use model::{DatasetId, Error, OrderedMutex, OrderedRwLock, Result};
 #[allow(clippy::disallowed_types)]
 // Paired with std::sync::Condvar + fail-closed checkpoint poison fence.
 use std::{
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU32, Ordering},
@@ -74,15 +74,7 @@ pub struct Runtime {
 
 impl Runtime {
     pub fn open(paths: &[PathBuf], limits: Limits) -> Result<Arc<Self>> {
-        Self::open_with_approval(paths, None, limits)
-    }
-
-    pub fn open_with_approval(
-        paths: &[PathBuf],
-        approval_dir: Option<&Path>,
-        limits: Limits,
-    ) -> Result<Arc<Self>> {
-        Self::from_shared_pool(Pool::open_shared(paths, approval_dir, limits)?)
+        Self::from_shared_pool(Pool::open_shared(paths, limits)?)
     }
 
     pub(crate) fn from_shared_pool(bound: SharedPool<Job, SLOTS>) -> Result<Arc<Self>> {
