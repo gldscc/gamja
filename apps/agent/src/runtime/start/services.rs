@@ -3,8 +3,8 @@ use super::super::{
     admin::AgentAdminService,
     housekeeping::{NodeHousekeeping, NodeHousekeepingParams},
     microstore_routing::{
-        MicroStoreBlockRouter, MicroStoreBlockRouterConfig, MicroStoreObjectRouter,
-        MicroStoreTableRouter,
+        MicroStoreBlockRouter, MicroStoreBlockRouterConfig, MicroStoreBlockStripeAdmin,
+        MicroStoreObjectRouter, MicroStoreTableRouter,
     },
     quota::AgentQuotaRuntime,
     shield::AgentShieldRuntime,
@@ -12,7 +12,6 @@ use super::super::{
 };
 use super::storage::StoragePlane;
 use crate::{
-    block::BlockHandle,
     catalog::{AdmittedObjects, AgentBranchRpc, Catalog, TableUploadActivity, UserObjectRouter},
     config::{AgentConfig, derive_replica_id, encode_hex, parse_hex16},
     lifecycle::{AgentIlmRuntime, AgentSnapshotRuntime, ReplicationCluster},
@@ -46,7 +45,7 @@ pub(super) struct DataServices {
     pub(super) s3_parts: Arc<dyn ObjectService>,
     pub(super) web_parts: Arc<dyn ObjectService>,
     pub(super) registry_objects: Arc<dyn ObjectService>,
-    pub(super) block_handle: Option<BlockHandle>,
+    pub(super) block_admin: Option<Arc<MicroStoreBlockStripeAdmin>>,
     pub(super) block_router: Option<Arc<MicroStoreBlockRouter>>,
     pub(super) table_router: Arc<MicroStoreTableRouter>,
     pub(super) quota: Arc<AgentQuotaRuntime>,
@@ -158,14 +157,8 @@ pub(super) fn init_data_services(
         .with_extension(&rdb_extension)?
         .with_extension(&ProjectionRpcExtension::new(projection_rpc))?;
     let has_tls = storage.tls_tuple().is_some();
-    let (block_handle, block_router, services) = attach_block_services(
-        config,
-        owner.as_ref(),
-        storage.pool_id,
-        router,
-        has_tls,
-        services,
-    )?;
+    let (block_admin, block_router, services) =
+        attach_block_services(config, storage.pool_id, router, has_tls, services)?;
     let branch_rpc = Arc::new(AgentBranchRpc::new(
         Arc::clone(router),
         catalog.clone(),
@@ -186,7 +179,7 @@ pub(super) fn init_data_services(
             quota,
             ilm,
             snapshot_scheduler,
-            block_handle,
+            block_admin,
             block_router,
             replica_id,
             housekeeping: housekeeping.housekeeping,
@@ -332,28 +325,25 @@ fn open_housekeeping_engines(
     })
 }
 
+type AttachedBlockServices = (
+    Option<Arc<MicroStoreBlockStripeAdmin>>,
+    Option<Arc<MicroStoreBlockRouter>>,
+    MultiplexServices,
+);
+
+/// Mount one multi-stripe [`MicroStoreBlockRouter`] (data plane + background cold tiering for
+/// every active `(MicroStoreShard, ShardId)`) and the configured stripe's admin authority.
 fn attach_block_services(
     config: &AgentConfig,
-    owner: &pool::approval::Owner,
     pool_id: [u8; 16],
     microstore_router: &Arc<pool::MicroStoreRouter>,
     has_tls: bool,
     mut services: MultiplexServices,
-) -> Result<(
-    Option<BlockHandle>,
-    Option<Arc<MicroStoreBlockRouter>>,
-    MultiplexServices,
-)> {
+) -> Result<AttachedBlockServices> {
     let Some(block_cfg) = &config.block else {
         return Ok((None, None, services));
     };
     let cold = block_cfg.cold.as_ref().map(|c| c.resolve()).transpose()?;
-    let handle = BlockHandle::open(
-        owner,
-        ShardId(block_cfg.shard),
-        cold,
-        block_cfg.standalone_attachment_recovery,
-    )?;
     let local_writer = block_cfg
         .local_writer
         .as_deref()
@@ -362,14 +352,14 @@ fn attach_block_services(
     let routed = Arc::new(MicroStoreBlockRouter::new(
         Arc::clone(microstore_router),
         MicroStoreBlockRouterConfig {
-            shard_id: ShardId(block_cfg.shard),
             pool_id,
             cold,
             standalone_attachment_recovery: block_cfg.standalone_attachment_recovery,
         },
     ));
+    let stripe_admin = routed.stripe_admin(ShardId(block_cfg.shard));
     let block_owner: Arc<dyn contracts::block::BlockOwner> = routed.clone();
-    let block_admin: Arc<dyn contracts::block::BlockAdmin> = routed.clone();
+    let block_admin: Arc<dyn contracts::block::BlockAdmin> = stripe_admin.clone();
     services = services.with_block(BlockServices {
         owner: block_owner,
         local_writer: if has_tls { None } else { local_writer },
@@ -386,7 +376,7 @@ fn attach_block_services(
         };
         services = services.with_block_admin(block_admin_peer);
     }
-    Ok((Some(handle), Some(routed), services))
+    Ok((Some(stripe_admin), Some(routed), services))
 }
 
 pub(super) fn init_replication_and_shield(

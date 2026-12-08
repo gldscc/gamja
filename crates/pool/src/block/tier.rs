@@ -89,7 +89,7 @@ impl Runtime {
     }
 }
 
-pub(super) const SCAN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+pub const SCAN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
 
 pub(super) const FRAME_FLAG: u64 = 1 << 63;
 

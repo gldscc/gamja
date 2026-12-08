@@ -179,20 +179,10 @@ fn cold_crash_child() -> Result<()> {
         assert!(owner.store.get(&scope.sector(FRAME_FLAG))?.is_some());
         owner.write_and_flush(ACCESS, 0, &[8; SECTOR_BYTES])?;
     }
-    if stage.starts_with("gc-") {
+    if stage == "gc-online" {
         drop(owner);
-        pool.drain(Duration::from_secs(5))?;
-        let opts = crate::gc::Options::default();
-        if stage == "gc-publish" {
-            crate::gc::collect_with_publish_hook(&pool, opts, |_| {
-                fs::write(dir.join("ready"), b"ready")?;
-                loop {
-                    std::thread::park();
-                }
-            })?;
-        } else {
-            crate::gc::collect(&pool, opts)?;
-        }
+        let engine = crate::gc::OnlineGcEngine::for_pool(&pool, Default::default())?;
+        assert!(engine.run_once(Default::default())?.ran);
     }
     fs::write(dir.join("ready"), b"ready")?;
     loop {
@@ -202,7 +192,7 @@ fn cold_crash_child() -> Result<()> {
 
 #[test]
 fn cold_frame_crash_recovers_latest_acknowledged_data() -> Result<()> {
-    for stage in ["conversion-io", "converted", "gc-publish", "gc-complete"] {
+    for stage in ["conversion-io", "converted", "gc-online"] {
         let dir = tempfile::tempdir()?;
         let mut child = Command::new(std::env::current_exe()?)
             .args([

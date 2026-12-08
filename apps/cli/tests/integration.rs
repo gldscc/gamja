@@ -387,7 +387,6 @@ fn slim_cli_offline_storage_and_topology_commands_work() {
     let stripes = clij(&format!("storage inspect-stripes {cs}"), None);
     assert_eq!(stripes["local_shards"], 0);
     assert_eq!(stripes["local_shard_bytes"], 0);
-    cli(&format!("storage gc-offline {cs}"), None);
     cli(&format!("storage gc-physical {cs}"), None);
     assert!(cli(&format!("storage join-image {cs} {i2} 33554432"), None).contains("device="));
 }

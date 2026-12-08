@@ -6536,3 +6536,222 @@ fn wave16a_multishard_repl_budget_branch_guards() {
         2
     );
 }
+
+// ---------------------------------------------------------------------------
+// Wave 17C: multi-stripe block cold tiering, volume-scoped pin reclamation, replicated object
+// branches, and the single `OnlineGcEngine` GC authority.
+// ---------------------------------------------------------------------------
+
+const WAVE17C_BLOCK_PREFIX: &str = "crates/pool/src/block/";
+const WAVE17C_BLOCK_ROUTER_REL: &str = "apps/agent/src/runtime/microstore_routing/block.rs";
+const WAVE17C_AGENT_BRANCH_REL: &str = "apps/agent/src/catalog/branch.rs";
+const WAVE17C_AGENT_PREFIX: &str = "apps/agent/src/";
+const WAVE17C_DELETED_OFFLINE_GC_FILES: &[&str] = &[
+    "crates/pool/src/gc/prune.rs",
+    "crates/pool/src/gc/rewrite.rs",
+    "crates/pool/src/gc/repack.rs",
+];
+
+fn scan_wave17c_source(rel: &str, content: &str) -> Vec<String> {
+    let prod_lines = extract_production_lines(content);
+    let cleaned = strip_rust_comments(&prod_lines);
+    let mut violations = Vec::new();
+
+    for (line_no, code) in &cleaned {
+        let masked = mask_rust_string_literals(code);
+        let trimmed = masked.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let idents = rust_identifiers(trimmed);
+        let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+
+        if rel.starts_with(WAVE17C_BLOCK_PREFIX) && idents.contains(&"ExtentGuard") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden local `ExtentGuard` duplicate (use canonical `contracts::slab::ScopedSlabWrite`)"
+            ));
+        }
+        if idents.contains(&"has_any_pins_fast") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden shard-wide `has_any_pins_fast` cold-extent retention (scope branch retention to the exact block `VolumeId`)"
+            ));
+        }
+        if idents.contains(&"with_branch_store") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden dead `FileObjects::with_branch_store` (branched objects route through `BranchObjectRouter`)"
+            ));
+        }
+        if idents.contains(&"CHUNK_RETIRED") || compact.contains("starts_with(CHUNK_RETIRED)") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden string-prefix retired-chunk conflict matching (use structured `ChunkRetired` classification)"
+            ));
+        }
+        if compact.contains("gc::collect(")
+            || idents.contains(&"collect_shared")
+            || idents.contains(&"repack_indexed")
+            || idents.contains(&"collect_offline")
+            || idents.contains(&"collect_with_publish_hook")
+        {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden legacy stop-the-world offline GC (`OnlineGcEngine` is the sole GC authority)"
+            ));
+        }
+        if rel == WAVE17C_BLOCK_ROUTER_REL
+            && (compact.contains("config.shard_id")
+                || compact.contains("pubshard_id:ShardId")
+                || idents.contains(&"ApprovalBlockBinding"))
+        {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden single-stripe `config.shard_id` coupling in `MicroStoreBlockRouter` (route every `(VolumeId, ShardId)`)"
+            ));
+        }
+        if rel == WAVE17C_AGENT_BRANCH_REL
+            && (compact.contains("shard.store")
+                || compact.contains("BranchStore::new(")
+                || compact.contains("PoolObjectBranchStore::new("))
+        {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden raw-store `PoolObjectBranchStore` (bind via `PoolObjectBranchStore::for_shard` -> replicated `shard.branch_store()`)"
+            ));
+        }
+        if rel.starts_with(WAVE17C_AGENT_PREFIX) && idents.contains(&"BlockHandle") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden redundant top-level `BlockHandle` (the multi-stripe `MicroStoreBlockRouter` is the sole block owner)"
+            ));
+        }
+    }
+    violations
+}
+
+#[test]
+fn wave17c_block_tiering_branch_online_gc_guards() {
+    let root = workspace_root();
+
+    for rel in WAVE17C_DELETED_OFFLINE_GC_FILES {
+        assert!(
+            !root.join(rel).exists(),
+            "{rel}: legacy offline GC module must stay physically deleted"
+        );
+    }
+
+    // Positive canonical SSOT presence checks.
+    for (rel, required_tokens) in [
+        (
+            WAVE17C_BLOCK_ROUTER_REL,
+            &[
+                "fn has_background_checkpoint",
+                "fn background_checkpoint_interval",
+                "fn checkpoint_background",
+                "active_block_shards(",
+                "max_io_bytes_for(",
+                "MicroStoreBlockStripeAdmin",
+            ][..],
+        ),
+        (
+            "crates/pool/src/block/tier_sweep.rs",
+            &["ScopedSlabWrite", "volume_has_branches("][..],
+        ),
+        (
+            "crates/pool/src/block/admin.rs",
+            &["volume_has_branches("][..],
+        ),
+        (
+            "crates/pool/src/block/mod.rs",
+            &[
+                "fn volume_has_branches",
+                "pub fn active_block_shards",
+                "pub fn max_io_bytes_for",
+            ][..],
+        ),
+        (
+            WAVE17C_AGENT_BRANCH_REL,
+            &["PoolObjectBranchStore::for_shard(", "shard.branch_store()"][..],
+        ),
+        ("crates/pool/src/gc/mod.rs", &["OnlineGcEngine"][..]),
+        ("crates/pool/src/blob/gc.rs", &["ChunkRetired"][..]),
+    ] {
+        let content = model::fs::read_text(&root.join(rel), MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        for token in required_tokens {
+            assert!(
+                content.contains(token),
+                "{rel}: expected Wave 17C canonical SSOT symbol `{token}`"
+            );
+        }
+    }
+
+    let files = collect_production_rs_files(&root);
+    let mut violations = Vec::new();
+    let mut checked = 0usize;
+    for (rel, path) in &files {
+        if rel == SSOT_GUARDS_REL {
+            continue;
+        }
+        checked += 1;
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        violations.extend(scan_wave17c_source(rel, &content));
+    }
+    assert!(
+        checked >= 500,
+        "expected >=500 audited production files, found {checked}"
+    );
+    assert!(
+        violations.is_empty(),
+        "Wave 17C block tiering / branch replication / online GC SSOT guard violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+
+    // Self-check: regressions fire in production code; comments, strings and tests are ignored.
+    let bad_block = r#"
+        // struct ExtentGuard and has_any_pins_fast in comments are ignored.
+        struct ExtentGuard<'a> { slab: &'a dyn SlabPort }
+        fn delete() {
+            let _ = "has_any_pins_fast";
+            let pinned = self.has_any_pins_fast()?;
+        }
+        #[cfg(test)]
+        mod tests {
+            fn ok_in_test() { let _ = owner.has_any_pins_fast(); }
+        }
+    "#;
+    assert_eq!(
+        scan_wave17c_source("crates/pool/src/block/tier_sweep.rs", bad_block).len(),
+        2
+    );
+
+    let bad_gc = r#"
+        fn bad() {
+            let _ = pool::gc::collect(&pool, options)?;
+            let _ = pool::gc::repack_indexed(&pool)?;
+            crate::gc::collect_shared(&pool, exec, options, timeout)?;
+            matches!(error, Error::Conflict(m) if m.starts_with(CHUNK_RETIRED));
+            let fo = FileObjects::new(fs)?.with_branch_store(bs);
+        }
+    "#;
+    assert_eq!(
+        scan_wave17c_source("apps/cli/src/storage/mod.rs", bad_gc).len(),
+        5
+    );
+
+    let bad_router = r#"
+        pub struct MicroStoreBlockRouterConfig { pub shard_id: ShardId }
+        fn admin(&self) { self.owner_for(volume, self.config.shard_id) }
+        fn handle(h: BlockHandle) {}
+    "#;
+    assert_eq!(
+        scan_wave17c_source(WAVE17C_BLOCK_ROUTER_REL, bad_router).len(),
+        3
+    );
+
+    let bad_branch = r#"
+        fn resolve(shard: &MicroStoreShard) {
+            let s = PoolObjectBranchStore::new(Arc::clone(&shard.store), durability);
+        }
+    "#;
+    assert_eq!(
+        scan_wave17c_source(WAVE17C_AGENT_BRANCH_REL, bad_branch).len(),
+        1
+    );
+}

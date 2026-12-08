@@ -5,7 +5,6 @@ use contracts::{
     branch::{AsOfPoint, BRANCH_ENVELOPE_PREFIX, BranchId, BranchSelector},
     puts::VerifiedBufferedPut,
     shard::ReadReply,
-    storage::KvDurabilityPort,
 };
 use model::{DatasetId, ObjectCondition, ObjectInfo, ObjectPage, PreparedReceipt, Result};
 use objects::{
@@ -14,7 +13,7 @@ use objects::{
 };
 use parking_lot::Mutex;
 use pool::{
-    MicroStoreRouter,
+    MicroStoreRouter, MicroStoreShard,
     branch::{BranchOverlayView, BranchStore},
 };
 use std::{
@@ -22,7 +21,6 @@ use std::{
     io::{Read, Write},
     sync::Arc,
 };
-use volume::Store;
 
 /// [`ObjectBranchView`] backed by Wave 1's [`pool::branch::BranchOverlayView`].
 pub struct PoolObjectBranchView(BranchOverlayView);
@@ -62,16 +60,21 @@ impl ObjectBranchView for PoolObjectBranchView {
     }
 }
 
-/// [`ObjectBranchStore`] backed by Wave 1's [`pool::branch::BranchStore`].
+/// [`ObjectBranchStore`] backed by one [`MicroStoreShard`]'s replicated [`BranchStore`].
+///
+/// Every COW overlay mutation commits through the shard's [`KvDurabilityPort`] (`Runtime`):
+/// Tier-1 quorum replication in `Primary` mode, fail-closed write fencing on `Follower`s.
 #[derive(Clone)]
 pub struct PoolObjectBranchStore {
     catalog: BranchStore,
 }
 
 impl PoolObjectBranchStore {
-    pub fn new(store: Arc<Store>, durability: Arc<dyn KvDurabilityPort>) -> Self {
-        let catalog = BranchStore::new(store).with_durability(durability);
-        Self { catalog }
+    /// Bind to `shard`'s replicated branch catalog (never a raw `volume::Store` handle).
+    pub fn for_shard(shard: &MicroStoreShard) -> Self {
+        Self {
+            catalog: shard.branch_store(),
+        }
     }
 }
 
@@ -103,10 +106,8 @@ impl ShardedBranchBackend {
         if let Some(existing) = guard.get(&shard.shard_id) {
             return Ok(Arc::clone(existing));
         }
-        let branch_store: Arc<dyn ObjectBranchStore> = Arc::new(PoolObjectBranchStore::new(
-            Arc::clone(&shard.store),
-            Arc::clone(shard.runtime()) as Arc<dyn KvDurabilityPort>,
-        ));
+        let branch_store: Arc<dyn ObjectBranchStore> =
+            Arc::new(PoolObjectBranchStore::for_shard(&shard));
         let svc = Arc::new(BranchedObjectService::new(
             Arc::clone(&self.inner),
             branch_store,

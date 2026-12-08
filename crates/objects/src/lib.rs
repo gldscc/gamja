@@ -30,7 +30,6 @@ pub struct FileObjects<M, B> {
     pub(crate) filesystem: Arc<FileSystem<M, B>>,
     pub(crate) dataset: DatasetId,
     pub(crate) export_id: [u8; 16],
-    pub(crate) branch_store: Option<Arc<dyn ObjectBranchStore>>,
 }
 
 impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FileObjects<M, B> {
@@ -41,18 +40,7 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FileObjects<M, B
             filesystem,
             dataset,
             export_id,
-            branch_store: None,
         })
-    }
-
-    /// Attach an [`ObjectBranchStore`] enabling zero-copy COW branch and `as_of` operations.
-    pub fn with_branch_store(mut self, branch_store: Arc<dyn ObjectBranchStore>) -> Self {
-        self.branch_store = Some(branch_store);
-        self
-    }
-
-    pub fn branch_store(&self) -> Option<&Arc<dyn ObjectBranchStore>> {
-        self.branch_store.as_ref()
     }
 
     pub fn dataset_id(&self) -> DatasetId {

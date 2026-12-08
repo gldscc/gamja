@@ -1,6 +1,6 @@
 use super::{FRAME_FLAG, corrupt, heat::Heat, is_reference, supported_size};
 use crate::block::{NativeBlockShard, SCOPE_BYTES, SECTOR_BYTES, SECTOR_KEY_BYTES, Scope, Status};
-use contracts::slab::{ExtentPtr, SlabPort};
+use contracts::slab::{ExtentPtr, ScopedSlabWrite};
 use model::{ChunkId, Error, Result};
 use std::{
     collections::VecDeque,
@@ -66,25 +66,6 @@ pub(in crate::block) struct Sweep {
     after: Vec<u8>,
     pending: VecDeque<Candidate>,
     _memory: MemoryLease,
-}
-
-struct ExtentGuard<'a> {
-    slab: &'a dyn SlabPort,
-    ptr: Option<ExtentPtr>,
-}
-
-impl ExtentGuard<'_> {
-    fn disarm(&mut self) {
-        self.ptr = None;
-    }
-}
-
-impl Drop for ExtentGuard<'_> {
-    fn drop(&mut self) {
-        if let Some(ptr) = self.ptr.take() {
-            let _ = self.slab.release(&ptr);
-        }
-    }
 }
 
 impl Sweep {
@@ -154,7 +135,7 @@ impl Sweep {
                 return Err(corrupt());
             }
             let unreferenced = !references(&view, &scope, start, count)?;
-            let has_pins = owner.has_any_pins(&view)?;
+            let pinned = owner.volume_has_branches(&view, scope.volume())?;
             drop(rows);
             drop(view);
             if unreferenced {
@@ -169,7 +150,7 @@ impl Sweep {
                     Ok(false)
                 })?;
                 if reclaimed {
-                    if !has_pins {
+                    if !pinned {
                         let _ = owner.slab.release(&ptr);
                     }
                     self.stats.frames_reclaimed += 1;
@@ -248,13 +229,15 @@ impl Sweep {
             return Ok(false);
         }
         drop(view);
-        let mut ptrs = owner.slab.put_aligned(&raw, frame_bytes)?;
-        let ptr = ptrs.pop().filter(|_| ptrs.is_empty()).ok_or_else(|| {
-            Error::backend_message("put_aligned returned unexpected extent count")
-        })?;
-        let mut guard = ExtentGuard {
-            slab: owner.slab.as_ref(),
-            ptr: Some(ptr),
+        // Every staged frame is released on drop unless the publishing KV commit succeeds.
+        let mut guard = ScopedSlabWrite::with_capacity(owner.slab.as_ref(), 1);
+        let ptr = match guard.put_aligned(&raw, frame_bytes)?.as_slice() {
+            [ptr] => *ptr,
+            _ => {
+                return Err(Error::backend_message(
+                    "put_aligned returned unexpected extent count",
+                ));
+            }
         };
         let encoded = ptr.encode()?;
         drop(raw);
@@ -279,7 +262,7 @@ impl Sweep {
             Ok(true)
         })?;
         if published {
-            guard.disarm();
+            let _ = guard.disarm_after_kv_commit();
         }
         Ok(published)
     }

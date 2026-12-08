@@ -39,7 +39,7 @@ use std::{
 };
 use volume::budget::Class as BudgetClass;
 
-fn k4_agent_cfg(
+pub(super) fn k4_agent_cfg(
     node_id: &str,
     rack: &str,
     data_dir: &Path,
@@ -60,18 +60,18 @@ fn k4_agent_cfg(
     cfg
 }
 
-struct ReplSpec<'a> {
-    role: &'a str,
-    replica_id: u8,
-    group_id: u8,
-    peer_id: u8,
-    peer_node: &'a str,
-    peer_rack: &'a str,
-    peer_addr: SocketAddr,
-    root: &'a Path,
+pub(super) struct ReplSpec<'a> {
+    pub(super) role: &'a str,
+    pub(super) replica_id: u8,
+    pub(super) group_id: u8,
+    pub(super) peer_id: u8,
+    pub(super) peer_node: &'a str,
+    pub(super) peer_rack: &'a str,
+    pub(super) peer_addr: SocketAddr,
+    pub(super) root: &'a Path,
 }
 
-fn attach_repl(cfg: &mut AgentConfig, spec: ReplSpec<'_>) {
+pub(super) fn attach_repl(cfg: &mut AgentConfig, spec: ReplSpec<'_>) {
     cfg.identity.replica_id = Some(rid(spec.replica_id));
     let catchup_dir = spec.root.join("clog");
     let shard_dir = spec.root.join("shards");
