@@ -698,6 +698,7 @@ fn epoch_slot_table_overflow_nested_and_gt_256_concurrent_views() -> Result<()> 
 }
 
 struct ReaderStats {
+    reader_id: usize,
     reads: usize,
     max_gen: u64,
 }
@@ -823,6 +824,7 @@ fn verify_segment_unreachable(store: &Store, seg: SegmentRef) -> Result<u64> {
 fn epoch_slot_table_expire_slot_reuse_seq_and_linearizability() -> Result<()> {
     const WRITER_STEPS: u32 = 8;
     const READER_COUNT: usize = 4;
+    const READER_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
     const PAYLOAD_BYTES: usize = 4096;
     const METADATA_SEGMENTS: u64 = 2;
     const ALLOCATOR_RESERVE_SEGMENTS: u64 = 2;
@@ -931,7 +933,7 @@ fn epoch_slot_table_expire_slot_reuse_seq_and_linearizability() -> Result<()> {
         stop: stop.clone(),
         handles: Vec::with_capacity(READER_COUNT),
     };
-    for _ in 0..READER_COUNT {
+    for reader_id in 0..READER_COUNT {
         let store = store.clone();
         let history = history.clone();
         let stop = stop.clone();
@@ -973,14 +975,23 @@ fn epoch_slot_table_expire_slot_reuse_seq_and_linearizability() -> Result<()> {
                 }
             }
             ReaderStats {
+                reader_id,
                 reads,
                 max_gen: last_gen,
             }
         }));
     }
-    while ready.load(Ordering::Acquire) < READER_COUNT {
+    let ready_deadline = Instant::now() + READER_WAIT_TIMEOUT;
+    while ready.load(Ordering::Acquire) + exited_readers.load(Ordering::Acquire) < READER_COUNT
+        && Instant::now() < ready_deadline
+    {
         thread::yield_now();
     }
+    assert_eq!(
+        ready.load(Ordering::Acquire),
+        READER_COUNT,
+        "all {READER_COUNT} reader threads must start within {READER_WAIT_TIMEOUT:?}"
+    );
 
     let mut prev_seg: Option<SegmentRef> = None;
     let mut retired_count = 0u64;
@@ -1039,27 +1050,39 @@ fn epoch_slot_table_expire_slot_reuse_seq_and_linearizability() -> Result<()> {
     assert_eq!(retired_count, u64::from(WRITER_STEPS - 1));
     assert_eq!(held_pin.get(b"doc")?.unwrap().as_ref(), b"v2");
 
-    // Wait until every concurrent reader observes and verifies the final committed generation
-    // (or exits on panic, preventing deadlock before join_all surfaces the failure).
+    // Wait up to READER_WAIT_TIMEOUT for every concurrent reader to observe and verify the final
+    // committed generation (or exit on panic), then always stop and join all readers before
+    // asserting convergence so a stuck reader cannot spin forever or detach on failure.
     target_final_gen.store(last_committed_gen, Ordering::Release);
+    let final_wait_deadline = Instant::now() + READER_WAIT_TIMEOUT;
     while readers_seen_final.load(Ordering::Acquire) + exited_readers.load(Ordering::Acquire)
         < READER_COUNT
+        && Instant::now() < final_wait_deadline
     {
         thread::yield_now();
     }
+    let final_wait_timed_out = readers_seen_final.load(Ordering::Acquire) < READER_COUNT;
 
-    // Release the held pin and join all concurrent readers, then verify positive reclamation.
+    // Release the held pin and join all concurrent readers, then verify convergence and reclaim.
     drop(held_pin);
     let reader_stats = readers.join_all();
     assert_eq!(reader_stats.len(), READER_COUNT);
-    for (idx, stats) in reader_stats.iter().enumerate() {
-        assert!(stats.reads > 0, "reader {idx} must complete reads");
+    for stats in &reader_stats {
         assert!(
-            stats.max_gen >= last_committed_gen,
-            "reader {idx} max observed gen {} did not reach final committed gen {last_committed_gen}",
-            stats.max_gen
+            stats.reads > 0,
+            "reader {} must complete reads",
+            stats.reader_id
         );
     }
+    let stale_readers: Vec<(usize, u64, usize)> = reader_stats
+        .iter()
+        .filter(|stats| stats.max_gen < last_committed_gen)
+        .map(|stats| (stats.reader_id, stats.max_gen, stats.reads))
+        .collect();
+    assert!(
+        stale_readers.is_empty(),
+        "readers failed to observe final committed gen {last_committed_gen} (timed_out={final_wait_timed_out}): {stale_readers:?}"
+    );
     assert_eq!(store.activity().read_views, 0);
     assert_eq!(store.min_active_reader_gen(), None);
 
