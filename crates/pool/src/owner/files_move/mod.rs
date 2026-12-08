@@ -41,18 +41,6 @@ impl Pool {
         self.move_files(target, dataset, || Ok(()))
     }
 
-    pub(super) fn validate_settled_files_move(
-        &self,
-        target: &Self,
-        dataset: DatasetId,
-    ) -> Result<()> {
-        self.validate_files_move_inner(target, dataset)
-    }
-
-    pub(super) fn move_settled_files_to(&self, target: &Self, dataset: DatasetId) -> Result<()> {
-        self.move_files(target, dataset, || Ok(()))
-    }
-
     fn validate_files_move_inner(&self, target: &Self, dataset: DatasetId) -> Result<()> {
         if self.id() == target.id() || dataset == crate::SYSTEM_DATASET {
             return Err(Error::InvalidArgument(

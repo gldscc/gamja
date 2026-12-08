@@ -10,7 +10,7 @@ use super::AgentQuotaRuntime;
 use contracts::{
     MAX_OBJECT_BATCH,
     containers::{Directory, Kind as ContainerKind},
-    storage::{KvBatchOp, encode_tkv1_ops},
+    storage::KvBatchOp,
 };
 use model::{DatasetId, binary::read_u64_be};
 use pool::{MicroStoreRouter, MicroStoreShard, QuotaDecision, QuotaScope, scan_prefix_paged};
@@ -48,13 +48,7 @@ fn persist_dataset_bytes_on_shard(shard: &MicroStoreShard, dataset: DatasetId, b
     }
     let key = quota_dataset_bytes_key(dataset);
     let val = bytes.to_be_bytes();
-    let durability = shard.kv_durability();
-    if durability.before_write(dataset.0).is_err() {
-        return;
-    }
-    if let Ok(encoded) = encode_tkv1_ops([KvBatchOp::Put(&key, &val)], 64) {
-        let _ = durability.commit_kv_ops(dataset.0, &encoded);
-    }
+    let _ = shard.commit_replicated_kv(dataset.0, &[KvBatchOp::Put(&key, &val)]);
 }
 
 fn delete_dataset_bytes_on_shard(shard: &MicroStoreShard, dataset: DatasetId) {
@@ -62,13 +56,7 @@ fn delete_dataset_bytes_on_shard(shard: &MicroStoreShard, dataset: DatasetId) {
         return;
     }
     let key = quota_dataset_bytes_key(dataset);
-    let durability = shard.kv_durability();
-    if durability.before_write(dataset.0).is_err() {
-        return;
-    }
-    if let Ok(encoded) = encode_tkv1_ops([KvBatchOp::Delete(&key)], 48) {
-        let _ = durability.commit_kv_ops(dataset.0, &encoded);
-    }
+    let _ = shard.commit_replicated_kv(dataset.0, &[KvBatchOp::Delete(&key)]);
 }
 
 fn sum_bucket_metadata_bytes(shard: &MicroStoreShard, dataset: DatasetId) -> u64 {

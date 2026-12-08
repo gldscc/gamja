@@ -1,7 +1,10 @@
 use super::capture;
 use model::{Error, ExponentialBackoff, Result, io};
 use parking_lot::{Condvar, Mutex};
-use pool::approval::{Owner, Runtime};
+use pool::{
+    StoreTelemetryView,
+    approval::{Owner, Runtime},
+};
 use std::{
     sync::{
         Arc,
@@ -140,10 +143,7 @@ impl ApprovalWorkers {
         let index = self.workers.lock().len();
         let runtime = owner.runtime();
         let dispatch_count = requested_dispatch.clamp(1, 2);
-        let memory = runtime
-            .pool()
-            .raw_store()
-            .reserve_memory(WORKER_STATE_BYTES * (dispatch_count + 1))?;
+        let memory = runtime.reserve_memory(WORKER_STATE_BYTES * (dispatch_count + 1))?;
         let checkpoint_signal = Arc::new(CheckpointSignal::new());
         let mut entry = RuntimeWorkers {
             runtime: runtime.clone(),

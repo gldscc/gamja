@@ -1277,7 +1277,7 @@ fn agent_controller_console_gateway_3way_ssot_mtls_e2e() -> Result<()> {
     assert_eq!(con_fetched, created);
 
     // Mutate a real key on the branch overlay and verify Controller sees real non-empty diff & merge!
-    let raw_store = node.raw_store().expect("agent raw store");
+    let raw_store = Arc::clone(&node.microstore_router().primary_shard().store);
     let branch_store = pool::branch::BranchStore::new(Arc::clone(&raw_store));
     let view = branch_store.open_view(&BranchId::parse("exp/ctrl-3way")?, None)?;
     view.put(b"order/100", b"branch-value-100")?;
@@ -1582,9 +1582,12 @@ fn single_disk_boot_binds_unconditional_microstore_shard_0_without_double_open()
     let router = node.microstore_router();
     assert_eq!(router.shards().len(), 1);
     let shard0 = &router.shards()[0];
-    let raw = node.raw_store().expect("primary raw store must be open");
-    assert!(
-        Arc::ptr_eq(&shard0.store, &raw),
+    let snap = node
+        .read_snapshot()
+        .expect("primary read snapshot must be open");
+    assert_eq!(
+        shard0.store.id(),
+        snap.store_id(),
         "single-disk shard 0 must bind directly to the primary Owner's Store without double-opening"
     );
     assert_eq!(

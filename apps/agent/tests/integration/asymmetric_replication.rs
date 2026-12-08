@@ -646,15 +646,21 @@ fn three_node_daemon_mtls_quorum_sigkill_catchup_rs_bitrot_heal_and_auth() {
 
     let exp = [pa, pb].concat();
     for f in &ns {
-        let off = pool::OfflinePool::open(std::slice::from_ref(&f.image), None, Limits::default())
-            .unwrap();
+        let owner = pool::approval::Owner::open_for_serving(
+            std::slice::from_ref(&f.image),
+            None,
+            Limits::default(),
+        )
+        .unwrap();
         let mut got = vec![0u8; exp.len()];
-        off.block_owner(ShardId(1))
+        owner
+            .block_owner(ShardId(1))
             .read(access, 0, &mut got)
             .unwrap();
         assert_eq!(got, exp);
         assert!(
-            !off.raw_store()
+            !owner
+                .raw_store()
                 .block_container()
                 .slab_region()
                 .list_shards()
@@ -956,8 +962,9 @@ fn tier2_auto_seal_orphan_gc_real_tcp_and_prometheus_metrics() {
 
     let fidx = (vp.replica[15] - 2) as usize;
     let o_bytes = primary
-        .raw_store()
-        .unwrap()
+        .microstore_router()
+        .primary_shard()
+        .store
         .block_container()
         .slab_region()
         .slot_written_bytes(orphan_slab.0, 0)
@@ -989,15 +996,17 @@ fn tier2_auto_seal_orphan_gc_real_tcp_and_prometheus_metrics() {
         fols[fidx]
             .as_ref()
             .unwrap()
-            .raw_store()
-            .unwrap()
+            .microstore_router()
+            .primary_shard()
+            .store
             .block_container()
             .slab_region()
             .slot_written_bytes(slab_id.0, vp.index)
             .is_none()
             && primary
-                .raw_store()
-                .unwrap()
+                .microstore_router()
+                .primary_shard()
+                .store
                 .block_container()
                 .slab_region()
                 .slot_written_bytes(orphan_slab.0, 0)

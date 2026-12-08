@@ -2,8 +2,8 @@ use crate::support::create_image;
 use contracts::{BlobPort, DecisionOutbox, MetadataPort, NamespacePort};
 use metadata::MetadataStore;
 use model::{DatasetId, OperationId, UploadRequest};
-use pool::{OfflinePool, Pool, SYSTEM_DATASET, blob::StageKind};
-use std::io::Cursor;
+use pool::{Pool, SYSTEM_DATASET, blob::StageKind};
+use std::{io::Cursor, time::Duration};
 
 #[test]
 fn outbox_preserved_across_maintenance_and_recovered_for_user_and_system_without_history_scan() {
@@ -15,7 +15,11 @@ fn outbox_preserved_across_maintenance_and_recovered_for_user_and_system_without
         let pool = Pool::open(std::slice::from_ref(&image), volume::Limits::default()).unwrap();
         let (blob, user) = (pool.blob(), pool.metadata());
         let system = MetadataStore::open_database(
-            kv::Database::raw(pool.raw_store(), b"system_metadata").unwrap(),
+            kv::Database::raw(
+                pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire()),
+                b"system_metadata",
+            )
+            .unwrap(),
         )
         .unwrap()
         .with_operation_allocator(blob.clone());
@@ -65,7 +69,11 @@ fn outbox_preserved_across_maintenance_and_recovered_for_user_and_system_without
             )
             .unwrap();
         for namespace in [b"metadata".as_slice(), b"system_metadata".as_slice()] {
-            let db = kv::Database::raw(pool.raw_store(), namespace).unwrap();
+            let db = kv::Database::raw(
+                pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire()),
+                namespace,
+            )
+            .unwrap();
             let tx = db.begin_write().unwrap();
             tx.open_table(kv::TableDefinition::<&[u8], &[u8]>::new("operations"))
                 .unwrap()
@@ -76,15 +84,24 @@ fn outbox_preserved_across_maintenance_and_recovered_for_user_and_system_without
     }
 
     {
-        let pool = OfflinePool::open_for_maintenance(
+        let mut shared = Pool::open_shared::<(), 1>(
             std::slice::from_ref(&image),
             None,
             volume::Limits::default(),
         )
         .unwrap();
-        assert!(pool.raw_store().snapshot().is_err());
+        while shared.checkpoint(16).unwrap().count() != 0 {}
+        shared
+            .drain_for_maintenance(Duration::from_secs(60))
+            .unwrap();
+        let pool = shared.pool();
+        assert!(
+            pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire())
+                .snapshot()
+                .is_err()
+        );
         let mut replay_roots = 0;
-        pool.raw_store()
+        pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire())
             .maintenance(|session| {
                 let source = session.snapshot()?;
                 pool::roots::visit_live_receipts(&source, &mut |root| {
@@ -98,14 +115,18 @@ fn outbox_preserved_across_maintenance_and_recovered_for_user_and_system_without
             })
             .unwrap();
         assert_eq!(replay_roots, committed_receipts.len());
-        pool::gc::sweep_indexed(&pool).unwrap();
+        pool::gc::sweep_indexed(pool).unwrap();
     }
 
     let pool = Pool::open(&[image], volume::Limits::default()).unwrap();
     let (user, system) = (
         pool.metadata(),
         MetadataStore::open_database(
-            kv::Database::raw(pool.raw_store(), b"system_metadata").unwrap(),
+            kv::Database::raw(
+                pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire()),
+                b"system_metadata",
+            )
+            .unwrap(),
         )
         .unwrap(),
     );

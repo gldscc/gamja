@@ -140,7 +140,7 @@ fn device_drain_and_remove_validate_device_and_evacuate_extents() -> Result<()> 
     }
     // Seed out-of-line B+Tree rows (>5.5 MiB) spilling onto member 1 so device evacuation relocates chunks.
     {
-        let store1 = node1.raw_store().unwrap();
+        let store1 = std::sync::Arc::clone(&node1.microstore_router().primary_shard().store);
         for idx in 0..96usize {
             let payload = incompressible_payload(64 * 1024, 0x77aa_0000 + idx as u64);
             let k = format!("test/agent-evac/{idx:02}").into_bytes();

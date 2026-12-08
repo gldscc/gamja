@@ -367,28 +367,231 @@ fn native_subcommand_returns_standard_usage_error() {
 }
 
 #[test]
-fn slim_cli_offline_storage_and_topology_commands_work() {
+fn slim_cli_storage_bootstrap_and_live_agent_admin_mtls_commands_work() {
+    use contracts::{
+        agent::{
+            AgentAdmin, AgentStatus, AgentTelemetry, CapacityAnalysisDto, DeviceOpOutcome,
+            DeviceOpRequest, DiskGcStats, ElasticMemoryStats, IoTelemetryCounters, NodeState,
+            NodeStateRequest, OnlineGcReport, OnlineGcRequest, PromoteTermReply,
+            PromoteTermRequest, SealSegmentReport, SealSegmentRequest, StepDownReply,
+            StepDownRequest, StoreActivity,
+        },
+        replication::{AuthorityTerm, ReconcileReport, ReplicaId, ReplicaRole, ReplicationStatus},
+    };
+
+    fn sample_status() -> AgentStatus {
+        AgentStatus {
+            replica_id: ReplicaId([1; 16]),
+            pool_id: "01".repeat(16),
+            node_id: "node-mtls-1".into(),
+            rack: "rack-a".into(),
+            node_state: NodeState::Active,
+            role: ReplicaRole::Primary,
+            group_id: None,
+            last_term: AuthorityTerm(1),
+            last_order: 1,
+            committed_order: 1,
+            applied_order: 1,
+            generation: 7,
+            uptime_secs: 60,
+            version: "0.1.0".into(),
+            disk: DiskGcStats::default(),
+            memory: ElasticMemoryStats::default(),
+            replication: None,
+            activity: StoreActivity::default(),
+            rpc_addr: "127.0.0.1:7000".into(),
+            metrics_addr: None,
+            in_flight_maintenance: Vec::new(),
+        }
+    }
+
+    struct StubAgentAdmin {
+        seen_ops: Mutex<Vec<DeviceOpRequest>>,
+        seen_gc: Mutex<Vec<OnlineGcRequest>>,
+    }
+
+    impl AgentAdmin for StubAgentAdmin {
+        fn status(&self) -> model::Result<AgentStatus> {
+            Ok(sample_status())
+        }
+        fn telemetry(&self) -> model::Result<AgentTelemetry> {
+            Ok(AgentTelemetry {
+                status: sample_status(),
+                io: IoTelemetryCounters::default(),
+                devices: Vec::new(),
+                table: None,
+            })
+        }
+        fn replication_status(&self) -> model::Result<Option<ReplicationStatus>> {
+            Ok(None)
+        }
+        fn trigger_online_gc(&self, request: OnlineGcRequest) -> model::Result<OnlineGcReport> {
+            self.seen_gc.lock().push(request);
+            Ok(OnlineGcReport {
+                ran: true,
+                generation: 42,
+                free_segments: 3,
+                retained_segments: 1,
+                reclaimed_bytes: 8192,
+                detail: "online gc complete".into(),
+            })
+        }
+        fn trigger_reconcile(&self) -> model::Result<ReconcileReport> {
+            Ok(ReconcileReport::default())
+        }
+        fn set_node_state(&self, request: NodeStateRequest) -> model::Result<NodeState> {
+            Ok(request.state)
+        }
+        fn planned_step_down(&self, _: StepDownRequest) -> model::Result<StepDownReply> {
+            Err(model::Error::NotFound)
+        }
+        fn promote_term(&self, _: PromoteTermRequest) -> model::Result<PromoteTermReply> {
+            Err(model::Error::NotFound)
+        }
+        fn seal_segment(&self, _: SealSegmentRequest) -> model::Result<SealSegmentReport> {
+            Ok(SealSegmentReport::default())
+        }
+        fn analyze_capacity(&self) -> model::Result<CapacityAnalysisDto> {
+            Ok(CapacityAnalysisDto::default())
+        }
+        fn device_op(&self, request: DeviceOpRequest) -> model::Result<DeviceOpOutcome> {
+            self.seen_ops.lock().push(request.clone());
+            Ok(DeviceOpOutcome {
+                detail: format!("applied {request:?}"),
+                analysis: None,
+                submitted: true,
+            })
+        }
+    }
+
     let dir = tempfile::tempdir().unwrap();
-    let (img, img2, cfg) = (
-        dir.path().join("p.img"),
-        dir.path().join("p2.img"),
-        dir.path().join("s.toml"),
-    );
-    let (is, i2, cs) = (
-        img.to_str().unwrap(),
-        img2.to_str().unwrap(),
-        cfg.to_str().unwrap(),
-    );
+    let (img, cfg) = (dir.path().join("p.img"), dir.path().join("s.toml"));
+    let (is, cs) = (img.to_str().unwrap(), cfg.to_str().unwrap());
+
+    // 1. Local bootstrap & header probe (zero OfflinePool).
     cli(&format!("storage create-image {is} 536870912"), None);
     std::fs::write(&cfg, format!("devices = [{is:?}]\n")).unwrap();
-    assert!(cli(&format!("storage info {cs}"), None).contains("kernel_backing_devices="));
     let dev = clij(&format!("storage inspect-devices {cs}"), None);
     assert!(dev["pool_id"].is_string() && dev["candidates"][0]["state"] == "matching_member");
-    let stripes = clij(&format!("storage inspect-stripes {cs}"), None);
-    assert_eq!(stripes["local_shards"], 0);
-    assert_eq!(stripes["local_shard_bytes"], 0);
-    cli(&format!("storage gc-physical {cs}"), None);
-    assert!(cli(&format!("storage join-image {cs} {i2} 33554432"), None).contains("device="));
+
+    // 2. Live storage commands fail closed when GAMJA_AGENT is unset.
+    let no_agent = Command::new(env!("CARGO_BIN_EXE_gamja"))
+        .args(["storage", "status"])
+        .env_remove("GAMJA_AGENT")
+        .output()
+        .unwrap();
+    assert!(
+        !no_agent.status.success()
+            && String::from_utf8_lossy(&no_agent.stderr).contains("GAMJA_AGENT")
+    );
+
+    // 3. Live :7000 mTLS AgentAdmin routing for status, inspect-stripes, gc, and device ops.
+    let mut pki = TestPki::new("cli-storage-mtls");
+    let (srv_cert, srv_key) = pki.issue(PeerRole::Agent, "node-mtls-1");
+    let (cli_cert, cli_key) = pki.issue(PeerRole::CliAdmin, "cli-1");
+    let pki_dir = dir.path().join("pki");
+    write_pki_files_atomic(&pki_dir, &pki.ca_pem, &cli_cert, &cli_key).unwrap();
+
+    let stub = Arc::new(StubAgentAdmin {
+        seen_ops: Mutex::new(Vec::new()),
+        seen_gc: Mutex::new(Vec::new()),
+    });
+    let mut services = MultiplexServices::default();
+    services.control.agent_admin = Some(stub.clone());
+    let handle = start_multiplex_tls(
+        ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+        services,
+        &srv_cert,
+        &srv_key,
+        &pki.ca_pem,
+    )
+    .unwrap();
+    let agent_addr = handle.address().to_string();
+
+    let run_live = |args: &[&str]| -> Value {
+        let out = Command::new(env!("CARGO_BIN_EXE_gamja"))
+            .args(args)
+            .env("GAMJA_AGENT", &agent_addr)
+            .env("GAMJA_PKI_DIR", &pki_dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "gamja {args:?} failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    assert_eq!(run_live(&["storage", "status"])["node_id"], "node-mtls-1");
+    assert_eq!(run_live(&["storage", "info"])["node_id"], "node-mtls-1");
+    assert!(run_live(&["storage", "inspect-stripes"]).is_null());
+
+    let gc = run_live(&["storage", "gc", "--dry-run", "--mark-timeout-ms", "2500"]);
+    assert_eq!(gc["ran"], true);
+    assert_eq!(gc["generation"], 42);
+
+    assert_eq!(
+        run_live(&["storage", "join-image", "0", "33554432"])["submitted"],
+        true
+    );
+    assert_eq!(
+        run_live(&["storage", "grow-image", "1", "67108864"])["submitted"],
+        true
+    );
+    assert_eq!(
+        run_live(&["storage", "grow-device", "1"])["submitted"],
+        true
+    );
+    assert_eq!(
+        run_live(&["storage", "replace-device", "1", "0"])["submitted"],
+        true
+    );
+    assert_eq!(
+        run_live(&["storage", "remove-device", "1"])["submitted"],
+        true
+    );
+    assert_eq!(
+        run_live(&["storage", "drain", "1", "5000"])["submitted"],
+        true
+    );
+
+    assert_eq!(
+        *stub.seen_gc.lock(),
+        vec![OnlineGcRequest {
+            mark_timeout_ms: 2500,
+            dry_run: true,
+        }]
+    );
+    assert_eq!(
+        *stub.seen_ops.lock(),
+        vec![
+            DeviceOpRequest::Join {
+                candidate: 0,
+                capacity_bytes: Some(33_554_432),
+            },
+            DeviceOpRequest::Grow {
+                device: 1,
+                capacity_bytes: Some(67_108_864),
+            },
+            DeviceOpRequest::Grow {
+                device: 1,
+                capacity_bytes: None,
+            },
+            DeviceOpRequest::Replace {
+                device: 1,
+                candidate: 0,
+                capacity_bytes: None,
+            },
+            DeviceOpRequest::Remove { device: 1 },
+            DeviceOpRequest::Drain {
+                device: Some(1),
+                timeout_ms: Some(5000),
+            },
+        ]
+    );
+
+    handle.shutdown().unwrap();
 }
 
 #[test]

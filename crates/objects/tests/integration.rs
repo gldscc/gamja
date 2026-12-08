@@ -144,3 +144,67 @@ fn put_any(svc: &dyn ObjectService, key: &str, body: &[u8], meta: &[u8]) -> Obje
     svc.put_object(DATASET, key, &mut &body[..], ObjectCondition::Any, meta)
         .unwrap()
 }
+
+#[test]
+fn put_object_rejects_reserved_double_underscore_user_metadata_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("sentinel-meta.img");
+    let (_store, fs) = open_fs(&img, true);
+    let svc = objects::FileObjects::new(fs).unwrap();
+
+    let prefix = "__";
+    let bad_keys = [
+        format!("{prefix}gamja_sse_key"),
+        format!("{prefix}gamja_sse_nonce"),
+        format!("{prefix}cu_flag"),
+        format!("{prefix}meta"),
+    ];
+    for bad_key in &bad_keys {
+        let bad_key = bad_key.as_str();
+        // 1. contracts::object_meta::encode rejects "__*" user-metadata keys directly.
+        let mut meta = contracts::object_meta::ObjectMeta {
+            checksums: std::collections::BTreeMap::new(),
+            content_encoding: None,
+            content_type: "application/octet-stream".into(),
+            etag: "etag-1".into(),
+            metadata: std::collections::BTreeMap::from([(bad_key.into(), "smuggled".into())]),
+            modified: 1_700_000_000,
+            sse_kms: None,
+            version: contracts::object_meta::S3_METADATA_VERSION,
+        };
+        assert!(
+            matches!(
+                contracts::object_meta::encode(&meta),
+                Err(Error::InvalidArgument(_))
+            ),
+            "object_meta::encode must reject reserved key {bad_key}"
+        );
+
+        // 2. Raw GAMJA_S3_META\0 bytes smuggling "__*" into ObjectService::put_object must fail closed.
+        let mut raw = contracts::object_meta::S3_METADATA_MAGIC.to_vec();
+        raw.extend_from_slice(
+            format!(
+                r#"{{"checksums":{{}},"content_type":"text/plain","etag":"e","metadata":{{"{bad_key}":"v"}},"modified":1,"version":1}}"#
+            )
+            .as_bytes(),
+        );
+        let err = svc.put_object(
+            DATASET,
+            "k1",
+            &mut &b"hello"[..],
+            ObjectCondition::Any,
+            &raw,
+        );
+        assert!(
+            matches!(err, Err(Error::InvalidArgument(_))),
+            "FileObjects::put_object must reject reserved user-metadata key {bad_key}, got {err:?}"
+        );
+
+        // Normal user-metadata key succeeds cleanly.
+        meta.metadata.clear();
+        meta.metadata.insert("owner".into(), "alice".into());
+        let ok_raw = contracts::object_meta::encode(&meta).unwrap();
+        let info = put_any(&svc, "k-ok", b"hello", &ok_raw);
+        assert_eq!(info.application_metadata, ok_raw);
+    }
+}

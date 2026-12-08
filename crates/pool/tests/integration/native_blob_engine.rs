@@ -287,7 +287,7 @@ fn blob_on_slab_fabric_fastcdc_dedup_compact_metadata_and_release_cleanup() -> R
         Limits::default(),
         Some(Arc::clone(&fabric)),
     )?;
-    let store = pool.raw_store();
+    let store = pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire());
     let objects = pool.offline_user_objects();
 
     // Build a deterministic 384 KiB incompressible payload so FastCDC slices multiple content-defined chunks.

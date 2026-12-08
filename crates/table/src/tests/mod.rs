@@ -4,6 +4,7 @@ mod branch;
 mod gsi_batch;
 mod hybrid;
 mod wave16b_cdc_and_split;
+mod wave18b_sentinel_rejector;
 
 use crate::{
     engine::{KvDurabilityPort, TableEngine, WriteContext},

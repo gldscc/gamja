@@ -12,7 +12,7 @@ path = "src/main.rs"
 [dependencies]
 contracts = { path = "../../crates/contracts", features = ["object", "table"] }
 model = { path = "../../crates/model" }
-pool = { path = "../../crates/pool" }
+pool = { path = "../../crates/pool", features = ["test-raw-store"] }
 replication = { path = "../../crates/replication" }
 s3 = { path = "../../crates/s3" }
 table = { path = "../../crates/table" }

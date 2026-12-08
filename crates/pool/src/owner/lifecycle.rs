@@ -163,6 +163,7 @@ impl Pool {
         Ok(store)
     }
 
+    #[cfg(test)]
     pub(crate) fn from_open_store(store: Arc<Store>, approval_dir: Option<&Path>) -> Result<Self> {
         Self::from_open_store_with_slab(store, approval_dir, None)
     }
@@ -264,7 +265,20 @@ impl Pool {
         self.store.id()
     }
 
+    #[cfg(any(test, feature = "test-raw-store"))]
     pub fn raw_store(&self) -> Arc<Store> {
+        Arc::clone(&self.store)
+    }
+
+    #[cfg(not(any(test, feature = "test-raw-store")))]
+    pub(crate) fn raw_store(&self) -> Arc<Store> {
+        Arc::clone(&self.store)
+    }
+
+    /// Extract the underlying [`Store`] for storage integration tests holding a compile-time
+    /// [`volume::RawStoreTestCapability`] token.
+    #[doc(hidden)]
+    pub fn raw_store_with_cap(&self, _cap: volume::RawStoreTestCapability) -> Arc<Store> {
         Arc::clone(&self.store)
     }
 

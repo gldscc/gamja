@@ -83,7 +83,10 @@ fn drained_local_expansion_retains_identity_without_rehashing_existing_objects()
                 &[],
             )
             .unwrap();
-        let snapshot = pool.raw_store().snapshot().unwrap();
+        let snapshot = pool
+            .raw_store_with_cap(volume::RawStoreTestCapability::acquire())
+            .snapshot()
+            .unwrap();
         assert!(
             pool.drain(Duration::from_millis(1)).is_err()
                 && objects.head_object(DatasetId(1), "before").is_err()
@@ -116,7 +119,11 @@ fn drained_local_expansion_retains_identity_without_rehashing_existing_objects()
         (b"filesystem/".to_vec(), b"\x80pool/filesystem/".to_vec());
     namespace.extend(dataset.0.to_be_bytes());
     catalogue.extend(dataset.0.to_be_bytes());
-    let db = kv::Database::raw(pool.raw_store(), &namespace).unwrap();
+    let db = kv::Database::raw(
+        pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire()),
+        &namespace,
+    )
+    .unwrap();
     let res =
         pool::Files::initialize_with_commit(db, dataset, pool.metadata(), pool.blob(), |tx| {
             tx.with_native(|raw| raw.put(&catalogue, b"v1"))?;
@@ -124,7 +131,11 @@ fn drained_local_expansion_retains_identity_without_rehashing_existing_objects()
         });
     assert!(
         matches!(res, Err(filesystem::model::Error::Resource))
-            && pool.raw_store().get(&catalogue).unwrap().is_none()
+            && pool
+                .raw_store_with_cap(volume::RawStoreTestCapability::acquire())
+                .get(&catalogue)
+                .unwrap()
+                .is_none()
     );
     assert!(matches!(
         pool.filesystem(dataset, false),
@@ -143,7 +154,11 @@ fn drained_local_expansion_retains_identity_without_rehashing_existing_objects()
         .unwrap();
     files.write(inode, 0, b"do not reset").unwrap();
     let export = files.export_id().unwrap();
-    let db = kv::Database::raw(pool.raw_store(), &namespace).unwrap();
+    let db = kv::Database::raw(
+        pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire()),
+        &namespace,
+    )
+    .unwrap();
     assert!(matches!(
         pool::Files::initialize(db, dataset, pool.metadata(), pool.blob()),
         Err(filesystem::model::Error::Exists)
