@@ -1,7 +1,7 @@
 //! Shared daemon configuration defaults, port checks,
 //! and declarative environment-override helpers (`EnvReader`).
 
-use model::{Error, Result, env};
+use model::{Error, Result, env, text::csv_entries};
 use std::{
     collections::BTreeMap,
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -260,10 +260,7 @@ where
         mut parse_item: impl FnMut(&str) -> Result<T>,
     ) -> Result<()> {
         if let Some(v) = self.get(key) {
-            *target = v
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
+            *target = csv_entries(&v)
                 .map(&mut parse_item)
                 .collect::<Result<Vec<_>>>()?;
         }
@@ -294,7 +291,7 @@ where
         id_err: &'static str,
     ) -> Result<()> {
         if let Some(v) = self.get(key) {
-            for entry in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            for entry in csv_entries(&v) {
                 let (name, ds) = entry
                     .split_once('=')
                     .ok_or(Error::InvalidArgument(format_err.into()))?;
@@ -414,6 +411,115 @@ mod tests {
         assert!(entries.is_empty());
         env.set_csv("ENTRIES", &mut entries);
         assert_eq!(entries, ["alpha", "beta", "alpha"]);
+    }
+
+    #[test]
+    fn set_csv_mapped_stops_at_first_error_and_preserves_target() {
+        let env = EnvReader::new(|_| Some(" a, , b, c ".into()));
+        let mut visited = Vec::new();
+        let mut entries = vec!["default".to_owned()];
+
+        let result = env.set_csv_mapped("ENTRIES", &mut entries, |item| {
+            visited.push(item.to_owned());
+            if item == "b" {
+                return Err(Error::InvalidArgument("invalid entry".into()));
+            }
+            Ok(item.to_owned())
+        });
+
+        assert!(matches!(result, Err(Error::InvalidArgument(msg)) if msg == "invalid entry"));
+        assert_eq!(visited, ["a", "b"]);
+        assert_eq!(entries, ["default"]);
+    }
+
+    #[test]
+    fn trusted_proxy_ips_preserve_override_and_error_behavior() -> Result<()> {
+        let default_ips: Vec<IpAddr> = vec![Ipv4Addr::LOCALHOST.into()];
+        let default_cidrs = vec!["192.0.2.0/24".to_owned()];
+        for (raw, expected) in [
+            (None, default_ips.as_slice()),
+            (Some(" \t "), default_ips.as_slice()),
+            (Some(" , , "), &[][..]),
+            (
+                Some(" 192.0.2.1, , 2001:db8::1,\u{2003}192.0.2.1, "),
+                &[
+                    "192.0.2.1".parse().unwrap(),
+                    "2001:db8::1".parse().unwrap(),
+                    "192.0.2.1".parse().unwrap(),
+                ],
+            ),
+        ] {
+            let env = EnvReader::new(|key| match key {
+                env::TRUSTED_PROXY_IPS => raw.map(str::to_owned),
+                _ => None,
+            });
+            let mut ips = default_ips.clone();
+            let mut cidrs = default_cidrs.clone();
+            env.apply_trusted_proxy_env(&mut ips, &mut cidrs)?;
+            assert_eq!(ips, expected, "input {raw:?}");
+            assert_eq!(cidrs, default_cidrs);
+        }
+
+        let env = EnvReader::new(|key| match key {
+            env::TRUSTED_PROXY_IPS => Some("192.0.2.1, invalid-ip, 2001:db8::1".into()),
+            env::TRUSTED_PROXY_CIDRS => Some("198.51.100.0/24".into()),
+            _ => None,
+        });
+        let mut ips = default_ips.clone();
+        let mut cidrs = default_cidrs.clone();
+        assert!(matches!(
+            env.apply_trusted_proxy_env(&mut ips, &mut cidrs),
+            Err(Error::InvalidArgument(msg)) if msg == "invalid GAMJA_TRUSTED_PROXY_IPS"
+        ));
+        assert_eq!(ips, default_ips);
+        assert_eq!(cidrs, default_cidrs);
+        Ok(())
+    }
+
+    #[test]
+    fn insert_u64_map_keeps_prior_inserts_and_reports_the_first_error() -> Result<()> {
+        let env = EnvReader::new(|key| match key {
+            "BLANK" => Some(" \t ".into()),
+            "EMPTY_ENTRIES" => Some(" , , ".into()),
+            "BAD_FORMAT" => Some(" beta = 2, , alpha = 3, beta = 4, missing, later=5 ".into()),
+            "BAD_ID" => Some("alpha=6, invalid=7=8, missing".into()),
+            _ => None,
+        });
+        let mut map = BTreeMap::from([("alpha".to_owned(), 1), ("default".to_owned(), 0)]);
+        for key in ["MISSING", "BLANK", "EMPTY_ENTRIES"] {
+            env.insert_u64_map(key, &mut map, "missing equals", "invalid id")?;
+        }
+        assert_eq!(
+            map,
+            BTreeMap::from([("alpha".into(), 1), ("default".into(), 0)])
+        );
+
+        assert!(matches!(
+            env.insert_u64_map("BAD_FORMAT", &mut map, "missing equals", "invalid id"),
+            Err(Error::InvalidArgument(msg)) if msg == "missing equals"
+        ));
+        assert_eq!(
+            map,
+            BTreeMap::from([
+                ("alpha".into(), 3),
+                ("beta".into(), 4),
+                ("default".into(), 0)
+            ])
+        );
+
+        assert!(matches!(
+            env.insert_u64_map("BAD_ID", &mut map, "missing equals", "invalid id"),
+            Err(Error::InvalidArgument(msg)) if msg == "invalid id"
+        ));
+        assert_eq!(
+            map,
+            BTreeMap::from([
+                ("alpha".into(), 6),
+                ("beta".into(), 4),
+                ("default".into(), 0)
+            ])
+        );
+        Ok(())
     }
 
     #[test]
