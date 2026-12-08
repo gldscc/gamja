@@ -9,6 +9,8 @@ mod aliases_tags;
 mod classify;
 #[path = "aws_contract/concurrency.rs"]
 mod concurrency;
+#[path = "aws_contract/event_invoke_config.rs"]
+mod event_invoke_config;
 #[path = "aws_contract/functions.rs"]
 mod functions;
 #[path = "aws_contract/invoke.rs"]

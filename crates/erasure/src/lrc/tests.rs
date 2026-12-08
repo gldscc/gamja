@@ -94,7 +94,15 @@ fn test_bytes(seed: u64, len: usize) -> Vec<u8> {
 #[test]
 fn lrc_parallel_encode_local_and_plan_match_serial_bit_exact() {
     let lrc = LocalReconstructionCode::new(6, 2, 2).unwrap();
-    for &shard_len in &[256 * 1024, 300 * 1024 + 137] {
+    for &shard_len in &[
+        64 * 1024 - 1,
+        256 * 1024 - 1,
+        256 * 1024,
+        300 * 1024 + 137,
+        400 * 1024 + 137,
+        512 * 1024 + 1,
+        640 * 1024 + 17,
+    ] {
         let data: Vec<Vec<u8>> = (0..lrc.data_shards())
             .map(|i| test_bytes(0x4C52_4300 + i as u64, shard_len))
             .collect();

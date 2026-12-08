@@ -15,7 +15,7 @@ use crate::{
     galois::{GF_INV, gf_mul, invert_square},
     stripe::{
         StripeReconstructSpec, gf_mul_acc_indexed, gf_mul_acc_parity, gf_mul_acc_slices,
-        run_stripe_encode, run_stripe_reconstruct, stripe_worker_ranges,
+        run_stripe_encode, run_stripe_reconstruct, stripe_worker_count, stripe_worker_count_for,
     },
 };
 
@@ -137,7 +137,17 @@ impl ReedSolomon {
         data: &[D],
         parity: &mut [P],
     ) -> Result<()> {
-        self.encode_inner(data, parity, true)
+        self.encode_inner(data, parity, None)
+    }
+
+    #[doc(hidden)]
+    pub fn encode_with_workers<D: AsRef<[u8]>, P: AsMut<[u8]>>(
+        &self,
+        data: &[D],
+        parity: &mut [P],
+        workers: usize,
+    ) -> Result<()> {
+        self.encode_inner(data, parity, Some(workers))
     }
 
     #[cfg(test)]
@@ -146,14 +156,14 @@ impl ReedSolomon {
         data: &[D],
         parity: &mut [P],
     ) -> Result<()> {
-        self.encode_inner(data, parity, false)
+        self.encode_inner(data, parity, Some(1))
     }
 
     fn encode_inner<D: AsRef<[u8]>, P: AsMut<[u8]>>(
         &self,
         data: &[D],
         parity: &mut [P],
-        allow_parallel: bool,
+        forced_workers: Option<usize>,
     ) -> Result<()> {
         if data.len() != self.data_shards {
             return Err(Error::InvalidArgument(
@@ -178,12 +188,11 @@ impl ReedSolomon {
             return Ok(());
         }
 
-        let ranges = if allow_parallel {
-            stripe_worker_ranges(shard_len)
-        } else {
-            Vec::new()
+        let workers = match forced_workers {
+            Some(max_workers) => stripe_worker_count_for(shard_len, max_workers),
+            None => stripe_worker_count(shard_len),
         };
-        if ranges.is_empty() {
+        if workers <= 1 {
             self.encode_range(data, parity, 0..shard_len);
             return Ok(());
         }
@@ -192,12 +201,11 @@ impl ReedSolomon {
         run_stripe_encode(
             data,
             parity,
-            &ranges,
-            |first_range, d, p| self.encode_range(d, p, first_range),
-            move |data_part, len| {
-                let mut parity_part = vec![vec![0u8; len]; codec.parity_shards];
-                codec.encode_range(&data_part, &mut parity_part, 0..len);
-                parity_part
+            shard_len,
+            workers,
+            |range, d, p| self.encode_range(d, p, range),
+            move |data_part, parity_part, len| {
+                codec.encode_range(data_part, parity_part, 0..len);
             },
         )
     }
@@ -367,7 +375,17 @@ impl ReedSolomon {
         plan: &RsDecodePlan,
         shards: &mut [S],
     ) -> Result<()> {
-        self.reconstruct_with_plan_inner(plan, shards, true)
+        self.reconstruct_with_plan_inner(plan, shards, None)
+    }
+
+    #[doc(hidden)]
+    pub fn reconstruct_with_plan_workers<S: AsMut<[u8]>>(
+        &self,
+        plan: &RsDecodePlan,
+        shards: &mut [S],
+        workers: usize,
+    ) -> Result<()> {
+        self.reconstruct_with_plan_inner(plan, shards, Some(workers))
     }
 
     #[cfg(test)]
@@ -376,14 +394,14 @@ impl ReedSolomon {
         plan: &RsDecodePlan,
         shards: &mut [S],
     ) -> Result<()> {
-        self.reconstruct_with_plan_inner(plan, shards, false)
+        self.reconstruct_with_plan_inner(plan, shards, Some(1))
     }
 
     fn reconstruct_with_plan_inner<S: AsMut<[u8]>>(
         &self,
         plan: &RsDecodePlan,
         shards: &mut [S],
-        allow_parallel: bool,
+        forced_workers: Option<usize>,
     ) -> Result<()> {
         if plan.data_shards != self.data_shards || plan.parity_shards != self.parity_shards {
             return Err(Error::InvalidArgument(
@@ -406,12 +424,11 @@ impl ReedSolomon {
             return Ok(());
         }
 
-        let ranges = if allow_parallel {
-            stripe_worker_ranges(shard_len)
-        } else {
-            Vec::new()
+        let workers = match forced_workers {
+            Some(max_workers) => stripe_worker_count_for(shard_len, max_workers),
+            None => stripe_worker_count(shard_len),
         };
-        if ranges.is_empty() {
+        if workers <= 1 {
             self.reconstruct_chunk_range(plan, shards, 0..shard_len);
             return Ok(());
         }
@@ -424,10 +441,11 @@ impl ReedSolomon {
             StripeReconstructSpec {
                 read_indices: plan.shards_read(),
                 write_indices: &write_indices,
-                ranges: &ranges,
+                shard_len,
+                workers,
             },
-            |first_range, local_shards| {
-                self.reconstruct_chunk_range(plan, local_shards, first_range);
+            |range, local_shards| {
+                self.reconstruct_chunk_range(plan, local_shards, range);
             },
             move |remote_shards, len| {
                 codec.reconstruct_chunk_range(&plan_owned, remote_shards, 0..len);
@@ -491,7 +509,15 @@ mod tests {
     fn rs_parallel_encode_and_reconstruct_match_serial_bit_exact() {
         for &(k, m) in &[(2, 1), (4, 2), (6, 3), (10, 4)] {
             let rs = ReedSolomon::new(k, m).unwrap();
-            for &shard_len in &[256 * 1024, 300 * 1024 + 137] {
+            for &shard_len in &[
+                64 * 1024 - 1,
+                256 * 1024 - 1,
+                256 * 1024,
+                300 * 1024 + 137,
+                400 * 1024 + 137,
+                512 * 1024 + 1,
+                640 * 1024 + 17,
+            ] {
                 let data: Vec<Vec<u8>> = (0..rs.data_shards())
                     .map(|i| test_bytes(0x5253_0000 + (k as u64) * 100 + i as u64, shard_len))
                     .collect();

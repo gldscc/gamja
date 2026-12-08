@@ -264,7 +264,10 @@ mod tests {
     use super::*;
     use contracts::{
         security_shield::{QuarantineTarget, QuarantinedPrincipal},
-        shield::{SHIELD_QUARANTINE_SCOPE, quarantine_record_item, quarantine_record_key},
+        shield::{
+            SHIELD_QUARANTINE_SCOPE, delete_quarantine_record_transact,
+            put_quarantine_record_transact,
+        },
         table::{
             AbortTransactReq, AttributeValue, BatchGetReq, BatchGetResp, BatchWriteReq,
             BatchWriteResp, CommitTransactReq, DeleteItemReq, DeleteItemResp,
@@ -352,21 +355,13 @@ mod tests {
             })?;
             for item in existing.items {
                 if let Some(AttributeValue::S(pid)) = item.get("principal_id") {
-                    self.inner.delete_item(&DeleteItemReq {
-                        table_id: tid,
-                        key: quarantine_record_key(pid),
-                        condition: None,
-                        return_values: ReturnValues::None,
-                    })?;
+                    self.inner
+                        .transact_write(&delete_quarantine_record_transact(tid, pid))?;
                 }
             }
             for rec in records {
-                self.inner.put_item(&PutItemReq {
-                    table_id: tid,
-                    item: quarantine_record_item(rec, None)?,
-                    condition: None,
-                    return_values: ReturnValues::None,
-                })?;
+                self.inner
+                    .transact_write(&put_quarantine_record_transact(tid, rec, None)?)?;
             }
             Ok(())
         }
