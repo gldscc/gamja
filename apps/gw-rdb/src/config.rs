@@ -46,16 +46,72 @@ const fn default_clock_skew_secs() -> u64 {
 /// Optional declarative authz bootstrap & staleness settings for `gamja-gw-rdb`.
 pub type AuthzSettings = gateway_kit::AuthzSettings;
 
-/// Optional cluster mTLS certificate/key/CA bundle for `:5432` PostgreSQL `SSLRequest` upgrade.
+/// Client authentication mode for `:5432` PostgreSQL `SSLRequest` TLS upgrades.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PgTlsMode {
+    /// Standard direct pgwire TLS (server cert + key; no client certificate required).
+    #[default]
+    Direct,
+    /// Upstream mTLS behind `gamja-edge` (requires cluster CA and `PeerRole::Edge` client cert).
+    EdgeMtls,
+}
+
+impl std::str::FromStr for PgTlsMode {
+    type Err = &'static str;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s {
+            "direct" => Ok(Self::Direct),
+            "edge_mtls" | "edge-mtls" => Ok(Self::EdgeMtls),
+            _ => Err("expected \"direct\" or \"edge_mtls\""),
+        }
+    }
+}
+
+/// Optional TLS / Edge mTLS configuration for `:5432` PostgreSQL `SSLRequest` upgrade.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PgTlsSettings {
+    #[serde(default)]
+    pub mode: PgTlsMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cert_file: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_file: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ca_file: Option<PathBuf>,
+}
+
+impl PgTlsSettings {
+    /// Validate that TLS files match the configured [`PgTlsMode`] fail-closed.
+    pub fn validate(&self) -> Result<()> {
+        match self.mode {
+            PgTlsMode::Direct => {
+                if self.ca_file.is_some() {
+                    return Err(Error::InvalidArgument(
+                        "pg_tls.ca_file requires pg_tls.mode = \"edge_mtls\"".into(),
+                    ));
+                }
+                if self.cert_file.is_some() != self.key_file.is_some() {
+                    return Err(Error::InvalidArgument(
+                        "pg_tls.cert_file and pg_tls.key_file must both be set or both omitted"
+                            .into(),
+                    ));
+                }
+                Ok(())
+            }
+            PgTlsMode::EdgeMtls => {
+                if self.cert_file.is_none() || self.key_file.is_none() || self.ca_file.is_none() {
+                    return Err(Error::InvalidArgument(
+                        "pg_tls.mode = \"edge_mtls\" requires pg_tls.cert_file, pg_tls.key_file, and pg_tls.ca_file"
+                            .into(),
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 /// Top-level configuration for `gamja-gw-rdb`.
@@ -212,6 +268,11 @@ impl RdbGatewayConfig {
         env.set_str(gamja_env::RDB_REGION, &mut self.region);
         env.set_str(gamja_env::RDB_CLUSTER, &mut self.cluster);
         env.set_opt_str(gamja_env::ID_VAULT_URL, &mut self.id_vault_url);
+        env.set_parsed(
+            "GAMJA_RDB_TLS_MODE",
+            &mut self.pg_tls.mode,
+            "invalid GAMJA_RDB_TLS_MODE (expected \"direct\" or \"edge_mtls\")",
+        )?;
         if let Some(cert) = env.get("GAMJA_RDB_TLS_CERT") {
             self.pg_tls.cert_file = Some(PathBuf::from(cert));
         }
@@ -261,15 +322,7 @@ impl RdbGatewayConfig {
         if let Some(ref url) = self.id_vault_url {
             transport::http_client::parse_http_url(url)?;
         }
-        let tls_fields_set = usize::from(self.pg_tls.cert_file.is_some())
-            + usize::from(self.pg_tls.key_file.is_some())
-            + usize::from(self.pg_tls.ca_file.is_some());
-        if tls_fields_set != 0 && tls_fields_set != 3 {
-            return Err(Error::InvalidArgument(
-                "pg_tls.cert_file, pg_tls.key_file, and pg_tls.ca_file must all be set or all omitted"
-                    .into(),
-            ));
-        }
+        self.pg_tls.validate()?;
         self.authz.validate()?;
         self.auth.to_auth_config()?;
         if self.max_connections == 0

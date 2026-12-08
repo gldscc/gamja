@@ -13,7 +13,7 @@ use contracts::{
     },
 };
 use gamja_gw_rdb::{
-    PgTlsSettings,
+    PgTlsMode, PgTlsSettings,
     auth::RdsIamVerifier,
     pgwire::{
         MAX_AUTH_FRAME_BYTES, MAX_STARTUP_PACKET_BYTES, PgWireLimits, PgWireServer,
@@ -210,6 +210,7 @@ fn build_tls_fixture() -> (TlsAcceptor, Vec<u8>, Vec<u8>, Vec<u8>, tempfile::Tem
     )
     .unwrap();
     let acceptor = load_pg_tls(&PgTlsSettings {
+        mode: PgTlsMode::EdgeMtls,
         cert_file: Some(dir.path().join("tls.crt")),
         key_file: Some(dir.path().join("tls.key")),
         ca_file: Some(dir.path().join("ca.crt")),
