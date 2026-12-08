@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
+from fractions import Fraction
 import json
 import math
 import os
@@ -33,6 +34,8 @@ KIB = 1024
 DEFAULT_RSS_WARN_PCT = Decimal("5.0")
 DEFAULT_ALLOC_WARN_PCT = Decimal("10.0")
 DEFAULT_BINARY_WARN_PCT = Decimal("5.0")
+MAX_WARN_PCT = Decimal("10000")
+MAX_WARN_PCT_FRACTIONAL_DIGITS = 6
 
 ThresholdValue = Union[Decimal, int, float, str]
 
@@ -43,23 +46,46 @@ class MetricsError(ValueError):
 
 def _to_decimal(value: ThresholdValue, name: str) -> Decimal:
     if isinstance(value, bool):
-        raise MetricsError(f"{name} must be a finite number >= 0.0, got {value!r}")
+        raise MetricsError(f"{name} must be a finite number in [0, {MAX_WARN_PCT}], got {value!r}")
     if isinstance(value, Decimal):
         dec = value
     elif isinstance(value, (int, float)):
         if not math.isfinite(value):
-            raise MetricsError(f"{name} must be a finite number >= 0.0, got {value!r}")
+            raise MetricsError(
+                f"{name} must be a finite number in [0, {MAX_WARN_PCT}], got {value!r}"
+            )
         dec = Decimal(str(value))
     elif isinstance(value, str):
         try:
             dec = Decimal(value.strip())
         except InvalidOperation as exc:
-            raise MetricsError(f"{name} must be a finite number >= 0.0, got {value!r}") from exc
+            raise MetricsError(
+                f"{name} must be a finite number in [0, {MAX_WARN_PCT}], got {value!r}"
+            ) from exc
     else:
-        raise MetricsError(f"{name} must be a finite number >= 0.0, got {value!r}")
-    if not dec.is_finite() or dec < Decimal(0):
-        raise MetricsError(f"{name} must be a finite number >= 0.0, got {value!r}")
-    return dec
+        raise MetricsError(f"{name} must be a finite number in [0, {MAX_WARN_PCT}], got {value!r}")
+    if not dec.is_finite() or dec < Decimal(0) or dec > MAX_WARN_PCT:
+        raise MetricsError(f"{name} must be in [0, {MAX_WARN_PCT}], got {value!r}")
+    if dec == 0:
+        return Decimal("0")
+    if dec.adjusted() < -MAX_WARN_PCT_FRACTIONAL_DIGITS:
+        raise MetricsError(
+            f"{name} supports at most {MAX_WARN_PCT_FRACTIONAL_DIGITS} decimal places, got {value!r}"
+        )
+    norm = dec.normalize()
+    exp = norm.as_tuple().exponent
+    if not isinstance(exp, int) or exp < -MAX_WARN_PCT_FRACTIONAL_DIGITS:
+        raise MetricsError(
+            f"{name} supports at most {MAX_WARN_PCT_FRACTIONAL_DIGITS} decimal places, got {value!r}"
+        )
+    return norm
+
+
+def _parse_threshold_arg(raw: str) -> Decimal:
+    try:
+        return _to_decimal(raw, "threshold")
+    except MetricsError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
 @dataclass(frozen=True)
@@ -387,8 +413,8 @@ def compute_delta(
         regressed = warn_dec is not None
         return DeltaResult(diff=diff, pct=math.inf, regressed=regressed, improved=False)
     pct = (diff / baseline) * 100.0
-    # Exact rational comparison: (diff / baseline) * 100 > warn_dec  <=>  diff * 100 > baseline * warn_dec
-    regressed = warn_dec is not None and Decimal(diff * 100) > Decimal(baseline) * warn_dec
+    # Exact unbounded rational comparison: (diff / baseline) * 100 > warn_dec
+    regressed = warn_dec is not None and Fraction(diff * 100, baseline) > Fraction(warn_dec)
     improved = diff < 0
     return DeltaResult(diff=diff, pct=pct, regressed=regressed, improved=improved)
 
@@ -868,21 +894,21 @@ def build_parser() -> argparse.ArgumentParser:
     )
     compare_p.add_argument(
         "--rss-warn-pct",
-        type=str,
-        default=str(DEFAULT_RSS_WARN_PCT),
-        help=f"Warning threshold %% for Process Peak RSS (default: {DEFAULT_RSS_WARN_PCT})",
+        type=_parse_threshold_arg,
+        default=DEFAULT_RSS_WARN_PCT,
+        help=f"Warning threshold %% for Process Peak RSS in [0, {MAX_WARN_PCT}] (default: {DEFAULT_RSS_WARN_PCT})",
     )
     compare_p.add_argument(
         "--alloc-warn-pct",
-        type=str,
-        default=str(DEFAULT_ALLOC_WARN_PCT),
-        help=f"Warning threshold %% for hot-path allocations (default: {DEFAULT_ALLOC_WARN_PCT})",
+        type=_parse_threshold_arg,
+        default=DEFAULT_ALLOC_WARN_PCT,
+        help=f"Warning threshold %% for hot-path allocations in [0, {MAX_WARN_PCT}] (default: {DEFAULT_ALLOC_WARN_PCT})",
     )
     compare_p.add_argument(
         "--binary-warn-pct",
-        type=str,
-        default=str(DEFAULT_BINARY_WARN_PCT),
-        help=f"Warning threshold %% for MSA binary sizes (default: {DEFAULT_BINARY_WARN_PCT})",
+        type=_parse_threshold_arg,
+        default=DEFAULT_BINARY_WARN_PCT,
+        help=f"Warning threshold %% for MSA binary sizes in [0, {MAX_WARN_PCT}] (default: {DEFAULT_BINARY_WARN_PCT})",
     )
     compare_p.add_argument(
         "--markdown-out",

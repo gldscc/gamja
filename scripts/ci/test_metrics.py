@@ -588,6 +588,33 @@ class CompareMetricsTests(unittest.TestCase):
                     markdown_out=None,
                 )
 
+    def test_cli_rejects_out_of_range_and_extreme_exponent_thresholds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cur_path = self._collect_snapshot(root, "cur", commit="11112222")
+            for bad_value in ("1e999999", "1e-999999", "10000.1", "-1", "nan", "inf", "-inf"):
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        str(_SCRIPT_DIR / "metrics.py"),
+                        "compare",
+                        "--current",
+                        str(cur_path),
+                        "--rss-warn-pct",
+                        bad_value,
+                    ],
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 2, f"expected argparse rejection for {bad_value}")
+                self.assertIn("--rss-warn-pct", proc.stderr)
+
+            # Verify huge baseline with exact Fraction comparison never overflows Decimal context.
+            huge_base = 10**40
+            self.assertFalse(metrics.compute_delta(huge_base + (huge_base * 7) // 100, huge_base, "7.0").regressed)
+            self.assertTrue(metrics.compute_delta(huge_base + (huge_base * 7) // 100 + 1, huge_base, "7.0").regressed)
+
     def test_cli_subprocess_end_to_end(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
