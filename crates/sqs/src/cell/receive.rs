@@ -29,6 +29,7 @@ impl QueueRuntime {
         }
 
         let now = self.clock.now_ms();
+        let retention_ms = u64::from(queue.message_retention_period) * 1000;
         let vis_deadline = now.saturating_add(u64::from(vis_timeout) * 1000);
         let start_cell = self.rr_cell.fetch_add(1, Ordering::Relaxed) % NUM_CELLS;
         let mut out = Vec::with_capacity(max);
@@ -38,7 +39,7 @@ impl QueueRuntime {
                 break;
             }
             let cell_idx = (start_cell + offset) % NUM_CELLS;
-            let popped: Vec<(u64, u64, Option<String>)> = {
+            let (mut popped, needs_refill) = {
                 let mut shard = self.cells[cell_idx].lock();
                 let items = pop_from_shard(&mut shard, queue.fifo, max - out.len());
                 if !items.is_empty() {
@@ -46,16 +47,53 @@ impl QueueRuntime {
                     self.inflight_count
                         .fetch_add(items.len(), Ordering::Relaxed);
                 }
-                items
+                let need = items.len() < (max - out.len()) && shard.spill_cursor_seq.is_some();
+                (items, need)
             };
+            if needs_refill {
+                self.refill_cell_from_store(queue, cell_idx)?;
+                let mut shard = self.cells[cell_idx].lock();
+                let more = pop_from_shard(&mut shard, queue.fifo, max - out.len() - popped.len());
+                if !more.is_empty() {
+                    self.ready_count.fetch_sub(more.len(), Ordering::Relaxed);
+                    self.inflight_count.fetch_add(more.len(), Ordering::Relaxed);
+                    popped.extend(more);
+                }
+            }
             for (seq, mut receipt_gen, group_id) in popped {
                 let Some(mut stored) =
                     self.durable
                         .get_message(&self.qhash, cell_idx as u16, seq)?
                 else {
+                    let mut shard = self.cells[cell_idx].lock();
+                    shard.msgs.remove(&seq);
+                    if queue.fifo
+                        && let Some(ref g) = group_id
+                        && let Some(lane) = shard.fifo_groups.get_mut(g)
+                    {
+                        lane.inflight_count = lane.inflight_count.saturating_sub(1);
+                    }
                     self.inflight_count.fetch_sub(1, Ordering::Relaxed);
                     continue;
                 };
+                if stored.sent_ts_ms.saturating_add(retention_ms) <= now {
+                    {
+                        let mut shard = self.cells[cell_idx].lock();
+                        shard.msgs.remove(&seq);
+                        if queue.fifo
+                            && let Some(ref g) = group_id
+                            && let Some(lane) = shard.fifo_groups.get_mut(g)
+                        {
+                            lane.inflight_count = lane.inflight_count.saturating_sub(1);
+                        }
+                    }
+                    self.inflight_count.fetch_sub(1, Ordering::Relaxed);
+                    let _ = self
+                        .durable
+                        .delete_message(&self.qhash, cell_idx as u16, seq);
+                    self.durable.release_payload(&stored.payload);
+                    continue;
+                }
                 stored.receive_count = stored.receive_count.saturating_add(1);
                 if stored.first_receive_ts_ms.is_none() {
                     stored.first_receive_ts_ms = Some(now);
@@ -156,7 +194,9 @@ impl QueueRuntime {
                         && let Some(lane) = shard.fifo_groups.get_mut(g)
                     {
                         lane.inflight_count = lane.inflight_count.saturating_sub(1);
-                        if lane.inflight_count == 0 && !lane.ready.is_empty() {
+                        if lane.inflight_count == 0
+                            && (!lane.ready.is_empty() || shard.spill_cursor_seq.is_some())
+                        {
                             self.waiters.notify_waiters();
                         }
                     }
@@ -165,16 +205,10 @@ impl QueueRuntime {
                     self.delayed_count.fetch_sub(1, Ordering::Relaxed);
                 }
             }
-            (idx.visibility_timer_id, idx.retention_timer_id)
+            idx.visibility_timer_id
         };
-        {
-            let mut w = self.wheel.lock();
-            if let Some(tid) = removed_timer.0 {
-                w.cancel(tid);
-            }
-            if let Some(tid) = removed_timer.1 {
-                w.cancel(tid);
-            }
+        if let Some(tid) = removed_timer {
+            self.wheel.lock().cancel(tid);
         }
         if let Some(stored) = self.durable.get_message(&self.qhash, cell, seq)? {
             self.durable.delete_message(&self.qhash, cell, seq)?;

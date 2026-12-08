@@ -171,14 +171,20 @@ fn prepare(
         return Ok(vec![cached]);
     }
     let mut state = lock_state(shared)?;
-    if let Some(early) = validate_first_batch_entry(&first_write, shared, &mut state) {
-        preflight.discard();
-        execute.remember(peer, [(first_digest, early.clone())])?;
-        return Ok(vec![early]);
-    }
+    let pending_expiry = match validate_first_batch_entry(&first_write, shared, &mut state) {
+        Ok(pending) => pending,
+        Err(early) => {
+            drop(state);
+            preflight.discard();
+            execute.remember(peer, [(first_digest, early.clone())])?;
+            return Ok(vec![early]);
+        }
+    };
     let handle = match early_or_validate_handle(first, &first_write, shared, &mut state) {
         Ok(handle) => handle,
         Err(reply) => {
+            drop(state);
+            shared.enqueue_expiry_persist(pending_expiry);
             preflight.discard();
             execute.remember(peer, [(first_digest, reply.clone())])?;
             shared.batches.record_fallback();
@@ -186,7 +192,7 @@ fn prepare(
         }
     };
     let mut is_replay = |digest| execute.contains(peer, &[digest]);
-    let held = collect_followers(
+    let held = match collect_followers(
         input,
         FollowerContext {
             first_write: &first_write,
@@ -198,8 +204,22 @@ fn prepare(
             credits,
             is_replay: &mut is_replay,
         },
-    )?;
-    let parsed = parse_batch_writes(first_write, &held, &shared.config)?;
+    ) {
+        Ok(held) => held,
+        Err(err) => {
+            drop(state);
+            shared.enqueue_expiry_persist(pending_expiry);
+            return Err(err);
+        }
+    };
+    let parsed = match parse_batch_writes(first_write, &held, &shared.config) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            drop(state);
+            shared.enqueue_expiry_persist(pending_expiry);
+            return Err(err);
+        }
+    };
     let (replies, state) = commit::execute_and_reply(first, handle, &held, &parsed, shared, state)?;
     execute.remember(
         peer,
@@ -208,6 +228,7 @@ fn prepare(
             .zip(replies.iter().cloned()),
     )?;
     drop(state);
+    shared.enqueue_expiry_persist(pending_expiry);
     drop(parsed);
     drop(held);
     Ok(replies)
@@ -217,19 +238,21 @@ fn validate_first_batch_entry(
     first_write: &pair::shape::Write<'_>,
     shared: &Shared,
     state: &mut crate::state::State,
-) -> Option<Bytes> {
-    let Err(error) = state
+) -> std::result::Result<Option<crate::state::PendingExpiryPersist>, Bytes> {
+    match state
         .ensure_serving()
-        .and_then(|_| state.expire_if_due(shared.fs.as_ref()))
-    else {
-        return None;
-    };
-    shared.batches.record_first_state_rejection();
-    Some(Bytes::from(rpc::accepted(
-        first_write.xid,
-        0,
-        &compound::response(error.0, first_write.tag, 0, &[]),
-    )))
+        .and_then(|_| state.reap_expired_in_memory(shared.fs.as_ref()))
+    {
+        Ok(pending) => Ok(pending),
+        Err(error) => {
+            shared.batches.record_first_state_rejection();
+            Err(Bytes::from(rpc::accepted(
+                first_write.xid,
+                0,
+                &compound::response(error.0, first_write.tag, 0, &[]),
+            )))
+        }
+    }
 }
 
 fn early_or_validate_handle(

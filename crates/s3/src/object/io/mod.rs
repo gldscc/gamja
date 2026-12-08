@@ -71,18 +71,41 @@ impl Gateway {
             let meta = read_meta(&read.object)?;
             req.condition.evaluate_read(&meta.etag)?;
             let is_sse_kms = meta.sse_kms.is_some();
-            let full_size = read.object.size;
-            let range = if is_sse_kms {
-                0..full_size
+            let (full_size, range) = if let Some(ref sse) = meta.sse_kms {
+                crate::kms::validate_stored_sse_kms(sse)?;
+                let expected_cipher = crate::kms::expected_ciphertext_len(sse.plaintext_len)?;
+                if read.object.size != expected_cipher {
+                    return Err(s3s::s3_error!(
+                        InternalError,
+                        "SSE-KMS ciphertext length mismatch"
+                    ));
+                }
+                let range = match req.range {
+                    Some(range) => range
+                        .check(sse.plaintext_len)
+                        .map_err(|_| s3s::s3_error!(InvalidRange))?,
+                    None => 0..sse.plaintext_len,
+                };
+                (sse.plaintext_len, range)
             } else {
-                match req.range {
+                let full_size = read.object.size;
+                let range = match req.range {
                     Some(range) => range
                         .check(full_size)
                         .map_err(|_| s3s::s3_error!(InvalidRange))?,
                     None => 0..full_size,
-                }
+                };
+                (full_size, range)
             };
             let length = range.end - range.start;
+            if is_sse_kms {
+                return Ok(PreparedGet {
+                    meta,
+                    full_size,
+                    range,
+                    body: GetReadBody::Stream(Box::new(OpenedRead { read, permit })),
+                });
+            }
             if length == 0 {
                 return Ok(PreparedGet {
                     meta,
@@ -94,7 +117,7 @@ impl Gateway {
                     },
                 });
             }
-            if (is_sse_kms || length <= inline_limit)
+            if length <= inline_limit
                 && let Ok(len_usize) = usize::try_from(length)
             {
                 let charge = match memory_reserve.as_ref() {
@@ -243,6 +266,42 @@ impl Gateway {
         });
         Ok(StreamingBlob::wrap(stream))
     }
+
+    /// Stream-decrypt a chunked SSE-KMS object over `plain_range` using a single reusable
+    /// 64 KiB + tag buffer, never buffering the full object in memory.
+    pub(crate) fn stream_sse_kms_read_body(
+        &self,
+        opened: OpenedRead,
+        plain_range: std::ops::Range<u64>,
+        cipher: crate::kms::SseKmsChunkCipher,
+    ) -> S3Result<StreamingBlob> {
+        let length = plain_range.end - plain_range.start;
+        let (mut writer, receiver) = streaming::frame_channel(
+            streaming::Config {
+                buffer_bytes: self.state.config.limits.stream_buffer_bytes,
+                buffer_count: self.state.config.limits.stream_buffer_count,
+            },
+            length,
+            self.state.config.admission.memory_reserve.as_ref(),
+        )
+        .inspect_err(|error| read_failure("s3_output_reservation", length, 0, error))
+        .map_err(storage_error)?;
+        let OpenedRead { read, permit } = opened;
+        let body = read.body;
+        let producer = writer
+            .hold_until_last_frame(Box::new(permit))
+            .map_err(storage_error)?;
+        crate::server::storage_task(move || {
+            let _producer = producer;
+            let mut writer = writer;
+            let result = stream_decrypt_chunks(body, &cipher, &plain_range, &mut writer);
+            writer.finish(result);
+        });
+        let stream = futures_util::stream::unfold(receiver, |mut receiver| async move {
+            receiver.recv().await.map(|item| (item, receiver))
+        });
+        Ok(StreamingBlob::wrap(stream))
+    }
     pub(crate) async fn head_with_meta(
         &self,
         dataset: DatasetId,
@@ -313,6 +372,112 @@ impl Gateway {
             }
             Err(error) => Err(error),
         }
+    }
+}
+
+fn stream_decrypt_chunks(
+    body: Box<dyn contracts::shard::ReadBody>,
+    cipher: &crate::kms::SseKmsChunkCipher,
+    plain_range: &std::ops::Range<u64>,
+    writer: &mut streaming::FrameWriter,
+) -> std::io::Result<()> {
+    let (cipher_start, cipher_len, first_chunk, last_chunk) = if cipher.plaintext_len() == 0 {
+        (0u64, cipher.expected_cipher_chunk_len(0) as u64, 0u64, 0u64)
+    } else if let Some((first, last)) =
+        crate::kms::SseKmsChunkCipher::range_chunk_bounds(plain_range)
+    {
+        let start = crate::kms::SseKmsChunkCipher::cipher_chunk_offset(first);
+        let end = crate::kms::SseKmsChunkCipher::cipher_chunk_offset(last)
+            + cipher.expected_cipher_chunk_len(last) as u64;
+        (start, end - start, first, last)
+    } else {
+        return Ok(());
+    };
+
+    let mut dec = ChunkDecryptingWriter {
+        cipher,
+        plain_range,
+        out: contracts::frames::CopyWriter(writer),
+        chunk_idx: first_chunk,
+        last_chunk,
+        scratch: zeroize::Zeroizing::new(Vec::with_capacity(
+            crate::kms::SSE_KMS_CIPHER_CHUNK_BYTES,
+        )),
+    };
+    body.copy(cipher_start, cipher_len, &mut dec)
+        .map_err(|e| std::io::Error::other(format!("SSE-KMS read failed: {e}")))?;
+    dec.finish()
+}
+
+struct ChunkDecryptingWriter<'a> {
+    cipher: &'a crate::kms::SseKmsChunkCipher,
+    plain_range: &'a std::ops::Range<u64>,
+    out: contracts::frames::CopyWriter<'a>,
+    chunk_idx: u64,
+    last_chunk: u64,
+    scratch: zeroize::Zeroizing<Vec<u8>>,
+}
+
+impl ChunkDecryptingWriter<'_> {
+    fn flush_chunk(&mut self) -> std::io::Result<()> {
+        let idx = self.chunk_idx;
+        let is_final = idx + 1 == self.cipher.total_chunks();
+        let plain_len = self
+            .cipher
+            .open_chunk_in_place(idx, is_final, &mut self.scratch)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+        if self.cipher.plaintext_len() > 0 {
+            let chunk_plain_start = idx * crate::kms::SSE_KMS_CHUNK_BYTES as u64;
+            let slice_start = self.plain_range.start.saturating_sub(chunk_plain_start) as usize;
+            let slice_end = self
+                .plain_range
+                .end
+                .saturating_sub(chunk_plain_start)
+                .min(plain_len as u64) as usize;
+            if slice_start < slice_end {
+                self.out.write_all(&self.scratch[slice_start..slice_end])?;
+            }
+        }
+        self.scratch.clear();
+        self.chunk_idx += 1;
+        Ok(())
+    }
+
+    fn finish(self) -> std::io::Result<()> {
+        if !self.scratch.is_empty() || self.chunk_idx <= self.last_chunk {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "truncated SSE-KMS ciphertext chunk",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Write for ChunkDecryptingWriter<'_> {
+    fn write(&mut self, mut bytes: &[u8]) -> std::io::Result<usize> {
+        let total = bytes.len();
+        while !bytes.is_empty() {
+            if self.chunk_idx > self.last_chunk {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "unexpected trailing SSE-KMS ciphertext bytes",
+                ));
+            }
+            let expected = self.cipher.expected_cipher_chunk_len(self.chunk_idx);
+            let need = expected - self.scratch.len();
+            let take = bytes.len().min(need);
+            self.scratch.extend_from_slice(&bytes[..take]);
+            bytes = &bytes[take..];
+            if self.scratch.len() == expected {
+                self.flush_chunk()?;
+            }
+        }
+        Ok(total)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 

@@ -360,3 +360,52 @@ fn write_pins_sequenced_close_and_refcounted_pins_beyond_four_clients() {
             && s.pin_write_clients(std::iter::once(zero)).is_none()
     );
 }
+
+#[test]
+fn reap_expired_in_memory_does_not_hold_state_lock_across_persistence() {
+    let store = Arc::new(MemoryTableStore::default());
+    let fs = Backend::default();
+    let state = Arc::new(parking_lot::Mutex::new(
+        State::load_tables(store.client(), [0x5a; 16], 16, 64, Duration::from_secs(10)).unwrap(),
+    ));
+
+    let (expired_id, live_id) = {
+        let mut s = state.lock();
+        let (c1, k1) = s.set_client(b"expired-client", [1; 8], 0).unwrap();
+        s.confirm(c1, k1, 0, &fs).unwrap();
+        let (c2, k2) = s.set_client(b"live-client", [2; 8], 0).unwrap();
+        s.confirm(c2, k2, 0, &fs).unwrap();
+        let past = Instant::now() - s.lease - Duration::from_secs(1);
+        s.clients.get_mut(&c1).unwrap().touched = past;
+        s.index_client_deadline(c1, past);
+        s.next_expiry = None;
+        (c1, c2)
+    };
+
+    // Phase 1: reap in memory under short lock — returns PendingExpiryPersist without persisting.
+    let pending = {
+        let mut s = state.lock();
+        let p = s.reap_expired_in_memory(&fs).unwrap();
+        assert!(!s.clients.contains_key(&expired_id));
+        assert!(s.clients.contains_key(&live_id));
+        p
+    };
+    let pending = pending.expect("expired confirmed client must produce deferred persistence");
+    assert_eq!(pending.removed_count(), 1);
+
+    // Phase 2: while persistence runs off-lock, concurrent RPCs can acquire State and renew.
+    let state_for_rpc = Arc::clone(&state);
+    let rpc_thread = std::thread::spawn(move || {
+        for _ in 0..10 {
+            let mut s = state_for_rpc.lock();
+            s.renew(live_id, 0).unwrap();
+        }
+    });
+    pending.persist().unwrap();
+    rpc_thread.join().unwrap();
+
+    // Reloading state from table confirms expired client was durably removed while live client remains.
+    let reloaded =
+        State::load_tables(store.client(), [0x5a; 16], 16, 64, Duration::from_secs(10)).unwrap();
+    assert_eq!(reloaded.recovery.len(), 1);
+}

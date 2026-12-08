@@ -11,6 +11,7 @@ use crate::wire::*;
 use contracts::table::PlatformTableClient;
 use control::{Control, random, validate_limits};
 pub use handoff::HandoffToken;
+pub(crate) use lease::PendingExpiryPersist;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     time::{Duration, Instant},
@@ -52,6 +53,9 @@ pub struct State {
     grace_until: Instant,
     // Advisory only: timestamps remain authoritative and this hint is never persisted.
     next_expiry: Option<Instant>,
+    // Indexed `(expiry_deadline, client_id)` queue for O(K log N) lease expiration.
+    lease_index: BTreeSet<(Instant, u64)>,
+    client_deadlines: HashMap<u64, Instant>,
     // Refcounted confirmed client pins across all WRITE operations in flight.
     io_clients: HashMap<u64, u32>,
     #[cfg(test)]
@@ -128,6 +132,8 @@ impl State {
             confirmed: BTreeSet::new(),
             grace_until,
             next_expiry: None,
+            lease_index: BTreeSet::new(),
+            client_deadlines: HashMap::new(),
             io_clients: HashMap::new(),
             #[cfg(test)]
             expiry_scans: 0,
@@ -164,6 +170,13 @@ impl State {
             self.lifecycle = ServingLifecycle::Fenced;
         }
         result
+    }
+
+    pub(crate) fn mark_fenced(&mut self) {
+        if matches!(self.lifecycle, ServingLifecycle::Active) {
+            self.lifecycle = ServingLifecycle::Fenced;
+        }
+        self.next_expiry = None;
     }
 
     pub(crate) fn ensure_serving(&self) -> Result<()> {

@@ -26,6 +26,7 @@ const EPOCH_CAS_ATTEMPTS: usize = 8;
 /// Export control metadata lives in `(pk = export_hex, sk = "meta/epoch")` and each confirmed
 /// client recovery identity lives in its own row `(pk = export_hex, sk = "client/<id_hex>")`,
 /// keeping every row well below `MAX_ATOMIC_STATE_BYTES` with zero overflow blobs.
+#[derive(Clone)]
 pub(crate) struct Persistence {
     tables: PlatformTableClient,
     export: [u8; 16],
@@ -298,6 +299,16 @@ impl Persistence {
     pub fn remove_client_lease(&self, identity: [u8; 32]) -> Result<()> {
         let pk = format!("{}:{}", self.export_hex, model::hex::encode(&identity));
         self.delete_row(&pk, "lease")
+    }
+
+    /// Delete per-client recovery (`client/<id_hex>`) and lease rows for expired clients
+    /// in O(K) point deletes without scanning all client records or contending on `meta/epoch`.
+    pub fn remove_expired_clients(&self, identities: &[[u8; 32]]) -> Result<()> {
+        for id in identities {
+            self.delete_row(&self.export_hex, &client_record_key(id))?;
+            let _ = self.remove_client_lease(*id);
+        }
+        Ok(())
     }
 
     pub fn save_handoff(&self, id: [u8; 16], bytes: &[u8]) -> Result<()> {

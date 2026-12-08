@@ -87,6 +87,8 @@ pub(super) fn decode(
         confirmed: header.confirmed,
         grace_until: header.grace_until,
         next_expiry: None,
+        lease_index: BTreeSet::new(),
+        client_deadlines: HashMap::new(),
         io_clients: HashMap::new(),
         #[cfg(test)]
         expiry_scans: 0,

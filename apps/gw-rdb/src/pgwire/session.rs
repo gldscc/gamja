@@ -195,10 +195,10 @@ impl PgSession {
                 name,
                 sql,
                 param_oids,
-            } => {
-                self.extended.parse(name, sql, param_oids);
-                self.out.parse_complete();
-            }
+            } => match self.extended.parse(name, sql, param_oids) {
+                Ok(()) => self.out.parse_complete(),
+                Err(err) => self.record_error(&err),
+            },
             FrontendMessage::Bind {
                 portal,
                 statement,
@@ -242,6 +242,11 @@ impl PgSession {
             | FrontendMessage::Password(_)
             | FrontendMessage::Terminate => {}
         }
+        if let Err(err) = self.out.check_overflow() {
+            self.out.reset_for_fatal_error(&err);
+            let _ = self.out.flush_to(stream).await;
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -279,7 +284,8 @@ impl PgSession {
             };
         }
         let res = self.execute_and_update_session(sql, params).await?;
-        self.emit_query_result(&res, result_formats, 0, None, false);
+        self.emit_query_result(stream, &res, result_formats, 0, None, false)
+            .await?;
         Ok(())
     }
 
@@ -306,16 +312,18 @@ impl PgSession {
         Ok(res)
     }
 
-    fn emit_query_result(
+    async fn emit_query_result<S: AsyncWrite + Unpin>(
         &mut self,
+        stream: &mut S,
         res: &RdbQueryResult,
         result_formats: &[i16],
         start_row: usize,
         max_rows: Option<usize>,
         already_described: bool,
-    ) -> (usize, bool) {
+    ) -> RdbResult<(usize, bool)> {
         if !already_described && start_row == 0 && !res.columns.is_empty() {
             self.out.row_description(&res.columns, result_formats);
+            self.out.check_overflow()?;
         }
         let end = match max_rows {
             Some(limit) if limit > 0 => (start_row + limit).min(res.rows.len()),
@@ -329,6 +337,8 @@ impl PgSession {
                 .map(|(i, val)| encode_pg_value(val, resolve_format(result_formats, i)))
                 .collect();
             self.out.data_row(&cells);
+            self.out.check_overflow()?;
+            self.out.flush_if_high_water(stream).await?;
         }
         let suspended = end < res.rows.len();
         if suspended {
@@ -338,7 +348,8 @@ impl PgSession {
         } else {
             self.out.command_complete(&res.command_tag.to_pg_tag());
         }
-        (end, suspended)
+        self.out.check_overflow()?;
+        Ok((end, suspended))
     }
 
     async fn handle_copy_in<S: AsyncRead + AsyncWrite + Unpin>(
@@ -430,7 +441,7 @@ impl PgSession {
                         self.out
                             .row_description(&res.columns, &portal.result_formats);
                     }
-                    self.extended.set_portal_buffered(name, res);
+                    self.extended.set_portal_buffered(name, res)?;
                 } else {
                     self.out.no_data();
                 }
@@ -465,17 +476,20 @@ impl PgSession {
             }
         };
 
-        let (end, suspended) = self.emit_query_result(
-            &res,
-            &portal.result_formats,
-            portal.cursor,
-            limit,
-            already_described,
-        );
+        let (end, suspended) = self
+            .emit_query_result(
+                stream,
+                &res,
+                &portal.result_formats,
+                portal.cursor,
+                limit,
+                already_described,
+            )
+            .await?;
         if suspended {
             portal.cursor = end;
             portal.buffered = Some(res);
-            self.extended.put_portal(portal_name.to_owned(), portal);
+            self.extended.put_portal(portal_name.to_owned(), portal)?;
         }
         Ok(())
     }

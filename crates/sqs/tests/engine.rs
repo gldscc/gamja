@@ -1219,7 +1219,7 @@ async fn fifo_concurrent_queue_wide_dedup_across_separate_engines_and_slab_rollb
     // Durable store must hold exactly 1 message and 1 dedup record; SlabPort must have 1 live blob.
     let cell_store = sqs::cell::store::CellDurableStore::new(Arc::clone(&store), slab.clone());
     let qhash = sqs::cell::store::queue_hash("root/concurrent-qwide.fifo");
-    let (msgs, dedups) = cell_store.scan_queue_records(&qhash).unwrap();
+    let (msgs, dedups) = collect_queue_records_for_test(&cell_store, &qhash);
     assert_eq!(
         msgs.len(),
         1,
@@ -1357,7 +1357,7 @@ async fn fifo_concurrent_message_group_dedup_and_different_group_isolation() {
 
     let cell_store = sqs::cell::store::CellDurableStore::new(Arc::clone(&store), slab);
     let qhash = sqs::cell::store::queue_hash("root/concurrent-mgroup.fifo");
-    let (msgs, dedups) = cell_store.scan_queue_records(&qhash).unwrap();
+    let (msgs, dedups) = collect_queue_records_for_test(&cell_store, &qhash);
     assert_eq!(msgs.len(), 2, "one message per distinct messageGroup");
     assert_eq!(dedups.len(), 2, "one dedup key per distinct messageGroup");
     assert!(msgs.iter().any(|m| m.message_id == winner_a.message_id));
@@ -1441,7 +1441,7 @@ async fn fifo_concurrent_expired_dedup_window_replacement_across_separate_engine
     }
 
     let cell_store = sqs::cell::store::CellDurableStore::new(Arc::clone(&store), slab);
-    let (msgs, _) = cell_store.scan_queue_records(&qhash).unwrap();
+    let (msgs, _) = collect_queue_records_for_test(&cell_store, &qhash);
     assert_eq!(
         msgs.len(),
         1,
@@ -1536,7 +1536,7 @@ async fn fifo_concurrent_send_message_batch_deduplicates_atomically() {
 
     let cell_store = sqs::cell::store::CellDurableStore::new(Arc::clone(&store), slab);
     let qhash = sqs::cell::store::queue_hash("root/batch-dedup.fifo");
-    let (msgs, _) = cell_store.scan_queue_records(&qhash).unwrap();
+    let (msgs, _) = collect_queue_records_for_test(&cell_store, &qhash);
     assert_eq!(msgs.len(), 1);
     assert_eq!(&msgs[0].message_id, win_id);
 
@@ -1612,7 +1612,7 @@ async fn fifo_concurrent_distinct_dedup_same_group_across_separate_engines_prese
     // Durable store must retain all 4 messages and all 4 dedup records (zero overwrites).
     let cell_store = sqs::cell::store::CellDurableStore::new(Arc::clone(&store), slab.clone());
     let qhash = sqs::cell::store::queue_hash("root/distinct-same-group.fifo");
-    let (msgs, dedups) = cell_store.scan_queue_records(&qhash).unwrap();
+    let (msgs, dedups) = collect_queue_records_for_test(&cell_store, &qhash);
     assert_eq!(
         msgs.len(),
         4,
@@ -1851,7 +1851,7 @@ async fn fifo_concurrent_dedup_via_replicated_durability_port_enforces_commit_or
     let qhash = sqs::cell::store::queue_hash("root/replicated-dedup.fifo");
     for store in [&primary, &follower] {
         let cs = sqs::cell::store::CellDurableStore::new(Arc::clone(store), slab.clone());
-        let (msgs, dedups) = cs.scan_queue_records(&qhash).unwrap();
+        let (msgs, dedups) = collect_queue_records_for_test(&cs, &qhash);
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0].message_id, winner.message_id);
         assert_eq!(dedups.len(), 1);
@@ -1976,4 +1976,211 @@ async fn sqs_engine_open_with_clock_is_deterministic_across_instances() {
     }
 
     assert_eq!(snapshots[0], snapshots[1]);
+}
+
+fn collect_queue_records_for_test(
+    cell_store: &sqs::cell::store::CellDurableStore,
+    qhash: &[u8; 8],
+) -> (
+    Vec<sqs::cell::codec::StoredMessageRecord>,
+    Vec<(Vec<u8>, sqs::cell::codec::StoredDedupRecord)>,
+) {
+    let mut msgs = Vec::new();
+    cell_store
+        .visit_queue_messages(qhash, |m| {
+            msgs.push(m);
+            Ok(())
+        })
+        .unwrap();
+    let mut dedups = Vec::new();
+    cell_store
+        .visit_queue_dedups(qhash, |k, d| {
+            dedups.push((k.to_vec(), d));
+            Ok(())
+        })
+        .unwrap();
+    (msgs, dedups)
+}
+
+#[tokio::test]
+async fn bounded_working_set_cold_open_demand_paging_and_fifo_order() {
+    use sqs::cell::{NUM_CELLS, QueueRuntime, store::CellDurableStore, wheel::TimingWheel};
+
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("sqs-bounded.img");
+    let store = Arc::new(
+        Store::new(
+            Group::create_image(img, 64 << 20).unwrap(),
+            Limits::default(),
+        )
+        .unwrap(),
+    );
+    let slab = TestSlab::new();
+    let clock: Arc<dyn model::time::Clock> = Arc::new(model::time::SystemClock);
+
+    let make_queue = |name: &str, fifo: bool| sqs::catalog::QueueRecord {
+        pk: format!("root/{name}"),
+        namespace: "root".into(),
+        queue_name: name.into(),
+        queue_arn: format!("arn:aws:sqs:us-east-1:000000000000:{name}"),
+        queue_url: format!("https://sqs.us-east-1.gamja.local/root/{name}"),
+        fifo,
+        content_based_dedup: fifo,
+        dedup_scope: "queue".into(),
+        fifo_throughput_limit: "perQueue".into(),
+        delay_seconds: 0,
+        max_message_size: 262_144,
+        message_retention_period: 345_600,
+        receive_wait_time_seconds: 0,
+        visibility_timeout: 30,
+        policy: None,
+        redrive_policy: None,
+        dlq_target_arn: None,
+        redrive_allow_policy: None,
+        tags: std::collections::BTreeMap::new(),
+        created_ts: clock.now_ms() / 1000,
+        last_modified_ts: clock.now_ms() / 1000,
+        last_purge_ms: 0,
+    };
+
+    // 1. Standard queue with 120 messages and resident cap = 2 per cell (max 32 resident).
+    let std_queue = make_queue("bounded-std", false);
+    let wheel = Arc::new(parking_lot::Mutex::new(TimingWheel::new(clock.now_ms())));
+    let wake = Arc::new(tokio::sync::Notify::new());
+    let durable = CellDurableStore::new(Arc::clone(&store), slab.clone());
+    let rt = QueueRuntime::open_with_resident_cap(
+        &std_queue,
+        durable,
+        Arc::clone(&wheel),
+        Arc::clone(&wake),
+        Arc::clone(&clock),
+        2,
+    )
+    .unwrap();
+    for i in 0..120 {
+        rt.send_message(
+            &std_queue,
+            &SendMessageReq {
+                queue_url: std_queue.queue_url.clone(),
+                message_body: format!("msg-{i}"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+    assert!(
+        rt.resident_message_count() <= NUM_CELLS * 2,
+        "resident index must stay bounded during send backlog: {}",
+        rt.resident_message_count()
+    );
+    assert_eq!(
+        wheel.lock().active_count(),
+        0,
+        "no per-message retention timers may be scheduled in the timing wheel"
+    );
+    drop(rt);
+
+    // Cold-open with cap = 2 per cell and verify resident bound + full demand-paged drain.
+    let durable2 = CellDurableStore::new(Arc::clone(&store), slab.clone());
+    let rt2 = QueueRuntime::open_with_resident_cap(
+        &std_queue,
+        durable2,
+        Arc::clone(&wheel),
+        Arc::clone(&wake),
+        Arc::clone(&clock),
+        2,
+    )
+    .unwrap();
+    assert!(
+        rt2.resident_message_count() <= NUM_CELLS * 2,
+        "cold open must bound resident index: {}",
+        rt2.resident_message_count()
+    );
+    assert_eq!(rt2.approximate_counts().0, 120);
+    let mut drained = std::collections::HashSet::new();
+    loop {
+        let batch = rt2
+            .try_receive(
+                &std_queue,
+                &ReceiveMessageReq {
+                    queue_url: std_queue.queue_url.clone(),
+                    max_number_of_messages: Some(10),
+                    visibility_timeout: Some(30),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        if batch.is_empty() {
+            break;
+        }
+        for m in batch {
+            drained.insert(m.body);
+            rt2.delete_message(&std_queue, &m.receipt_handle).unwrap();
+        }
+    }
+    assert_eq!(drained.len(), 120);
+
+    // 2. FIFO queue with 40 messages in one group under cap = 2 preserves exact FIFO order.
+    let fifo_queue = make_queue("bounded.fifo", true);
+    let durable3 = CellDurableStore::new(Arc::clone(&store), slab.clone());
+    let fifo_rt = QueueRuntime::open_with_resident_cap(
+        &fifo_queue,
+        durable3,
+        Arc::clone(&wheel),
+        Arc::clone(&wake),
+        Arc::clone(&clock),
+        2,
+    )
+    .unwrap();
+    for i in 0..40 {
+        fifo_rt
+            .send_message(
+                &fifo_queue,
+                &SendMessageReq {
+                    queue_url: fifo_queue.queue_url.clone(),
+                    message_body: format!("fifo-{i:03}"),
+                    message_group_id: Some("group-alpha".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+    assert!(fifo_rt.resident_message_count() <= 2);
+    drop(fifo_rt);
+
+    let durable4 = CellDurableStore::new(Arc::clone(&store), slab);
+    let fifo_rt2 = QueueRuntime::open_with_resident_cap(
+        &fifo_queue,
+        durable4,
+        Arc::clone(&wheel),
+        Arc::clone(&wake),
+        Arc::clone(&clock),
+        2,
+    )
+    .unwrap();
+    assert!(fifo_rt2.resident_message_count() <= 2);
+    let mut received_order = Vec::new();
+    loop {
+        let batch = fifo_rt2
+            .try_receive(
+                &fifo_queue,
+                &ReceiveMessageReq {
+                    queue_url: fifo_queue.queue_url.clone(),
+                    max_number_of_messages: Some(1),
+                    visibility_timeout: Some(30),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        if batch.is_empty() {
+            break;
+        }
+        let m = &batch[0];
+        received_order.push(m.body.clone());
+        fifo_rt2
+            .delete_message(&fifo_queue, &m.receipt_handle)
+            .unwrap();
+    }
+    let expected: Vec<String> = (0..40).map(|i| format!("fifo-{i:03}")).collect();
+    assert_eq!(received_order, expected);
 }
