@@ -8,14 +8,13 @@ use contracts::{
     containers::{Container, Create, Directory, Kind as ContainerKind},
     events::CloudEvent,
     table::{
-        AttributeValue, PartitionDirectoryPort, PlatformTableClient, PlatformTableEnsurePort,
-        PutItemReq, ReturnValues, TablePort, platform_specs::shield_quarantine_spec,
+        PartitionDirectoryPort, PlatformTableClient, PlatformTableEnsurePort, PutItemReq,
+        ReturnValues, TablePort, platform_specs::shield_quarantine_spec,
     },
     test_support::{MemObjects, MemTable},
 };
 use model::{DatasetId, Error, Result};
 use std::{
-    collections::BTreeMap,
     io::{Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpStream},
     sync::{Arc, Mutex},
@@ -463,16 +462,7 @@ impl Harness {
             .ensure_table(&shield_quarantine_spec())?;
         self.tables.put_item(&PutItemReq {
             table_id: tid,
-            item: BTreeMap::from([
-                (
-                    "principal_id".into(),
-                    AttributeValue::S(item.target.principal_id.clone()),
-                ),
-                (
-                    "record".into(),
-                    AttributeValue::B(serde_json::to_vec(item).map_err(Error::backend)?),
-                ),
-            ]),
+            item: contracts::shield::quarantine_record_item(item, None)?,
             condition: None,
             return_values: ReturnValues::None,
         })?;

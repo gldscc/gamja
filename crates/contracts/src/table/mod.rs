@@ -92,7 +92,7 @@ pub use partition::{
 pub use platform_client::PlatformTableClient;
 pub use ports::{
     PartitionDirectoryPort, PlatformTableEnsurePort, StreamConsumerPort, TableDdlPort, TablePort,
-    VectorSearchPort,
+    TableScanPort, VectorSearchPort,
 };
 pub use schema::{
     AttributeType, DistanceMetric, EnsurePlatformTableSpec, EnsurePlatformTablesReply,

@@ -15,14 +15,16 @@ use super::{
 };
 use model::{Error, Result};
 
-/// Synchronous local/RPC port for item CRUD, queries, scans, batches, and 2PC transactions.
+/// Synchronous local/RPC port for `O(1)` / `O(log N + K)` item CRUD, indexed queries, batches, and 2PC transactions.
+///
+/// Full-table scans are intentionally isolated in [`TableScanPort`] so operational control and
+/// protocol crates cannot issue full-table scans at compile time.
 pub trait TablePort: Send + Sync {
     fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp>;
     fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp>;
     fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp>;
     fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp>;
     fn query(&self, req: &QueryReq) -> Result<QueryResp>;
-    fn scan(&self, req: &ScanReq) -> Result<ScanResp>;
     fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp>;
     fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp>;
     fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp>;
@@ -33,6 +35,12 @@ pub trait TablePort: Send + Sync {
     fn abort_transact(&self, req: &AbortTransactReq) -> Result<()>;
 
     fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot>;
+}
+
+/// Dedicated full-table `Scan` capability port, injected exclusively into `apps/gw-table`
+/// (DynamoDB `Scan` API) and `apps/console` (bounded operator item browser).
+pub trait TableScanPort: Send + Sync {
+    fn scan(&self, req: &ScanReq) -> Result<ScanResp>;
 }
 
 /// Vector index search, hybrid sparse+dense search, multi-vector search, and segment compaction port.

@@ -1,9 +1,9 @@
 //! Partition execution port and canonical [`transport::table_2pc::Tx2pcResolver`] adapter.
 
-use crate::error::DynamoError;
+use crate::error::{DynamoError, DynamoErrorCode};
 use contracts::table::{
-    PartitionDirectorySnapshot, PartitionId, PartitionRange, TableId, TablePort, TableSchema,
-    TransactWriteReq,
+    PartitionDirectorySnapshot, PartitionId, PartitionRange, TableId, TablePort, TableScanPort,
+    TableSchema, TransactWriteReq,
 };
 use parking_lot::Mutex;
 use std::{collections::BTreeSet, sync::Arc};
@@ -40,6 +40,22 @@ pub trait PartitionExecutor: Send + Sync {
         partition_id: PartitionId,
     ) -> std::result::Result<Arc<dyn TablePort>, DynamoError>;
     fn primary_port(&self) -> std::result::Result<Arc<dyn TablePort>, DynamoError>;
+    fn scan_port_for_partition(
+        &self,
+        _table_id: TableId,
+        _partition_id: PartitionId,
+    ) -> std::result::Result<Arc<dyn TableScanPort>, DynamoError> {
+        Err(DynamoError::new(
+            DynamoErrorCode::InternalServerError,
+            "table scan port is not mounted",
+        ))
+    }
+    fn primary_scan_port(&self) -> std::result::Result<Arc<dyn TableScanPort>, DynamoError> {
+        Err(DynamoError::new(
+            DynamoErrorCode::InternalServerError,
+            "table scan port is not mounted",
+        ))
+    }
     fn branch_port(&self) -> Option<&dyn crate::branch::TableBranchPort> {
         None
     }

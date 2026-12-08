@@ -8,8 +8,8 @@ use contracts::{
         EnsurePlatformTablesRequest, GetItemReq, GetItemResp, MAX_QUERY_LIMIT,
         PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionRange, PlatformTableClient,
         PlatformTableEnsurePort, PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp,
-        QueryReq, QueryResp, ScanReq, ScanResp, TableId, TableMetricsSnapshot, TableName,
-        TablePort, TableSchema, TransactWriteAction, TransactWriteReq, TransactWriteResp,
+        QueryReq, QueryResp, ScanReq, TableId, TableMetricsSnapshot, TableName, TablePort,
+        TableScanPort, TableSchema, TransactWriteAction, TransactWriteReq, TransactWriteResp,
         UpdateItemReq, UpdateItemResp, platform_specs::webdav_locks_spec,
     },
     test_support::MemTable,
@@ -180,9 +180,6 @@ impl TablePort for Records {
     }
     fn query(&self, req: &QueryReq) -> Result<QueryResp> {
         self.inner.query(req)
-    }
-    fn scan(&self, req: &ScanReq) -> Result<ScanResp> {
-        self.inner.scan(req)
     }
     fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
         self.inner.batch_get(req)

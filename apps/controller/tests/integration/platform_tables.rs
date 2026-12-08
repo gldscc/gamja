@@ -45,13 +45,6 @@ impl TablePort for SyncTracker {
             scanned_count: 0,
         })
     }
-    fn scan(&self, _: &ScanReq) -> Result<ScanResp> {
-        Ok(ScanResp {
-            items: vec![],
-            last_evaluated_key: None,
-            scanned_count: 0,
-        })
-    }
     fn batch_get(&self, _: &BatchGetReq) -> Result<BatchGetResp> {
         Ok(BatchGetResp { tables: vec![] })
     }

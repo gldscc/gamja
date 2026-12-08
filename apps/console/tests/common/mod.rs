@@ -989,13 +989,6 @@ impl TablePort for CombinedTableService {
             self.user_ref()?.query(r)
         }
     }
-    fn scan(&self, r: &ScanReq) -> Result<ScanResp> {
-        if Self::is_platform(r.table_id) {
-            self.platform.scan(r)
-        } else {
-            self.user_ref()?.scan(r)
-        }
-    }
     fn batch_get(&self, r: &BatchGetReq) -> Result<BatchGetResp> {
         if r.tables
             .first()
@@ -1225,13 +1218,30 @@ impl TablePort for MockTableService {
     }
     ret_stub! {
         fn query(&QueryReq) -> Result<QueryResp> = QueryResp { items: vec![], scanned_count: 0, last_evaluated_key: None };
-        fn scan(&ScanReq) -> Result<ScanResp> = ScanResp { items: vec![], scanned_count: 0, last_evaluated_key: None };
         fn batch_get(&BatchGetReq) -> Result<BatchGetResp> = BatchGetResp { tables: vec![] };
         fn batch_write(&BatchWriteReq) -> Result<BatchWriteResp> = BatchWriteResp { unprocessed: vec![] };
         fn transact_write(&TransactWriteReq) -> Result<TransactWriteResp> = TransactWriteResp { committed_at_ms: 1 };
         fn prepare_transact_item(&PrepareTransactReq) -> Result<PrepareTransactResp> = PrepareTransactResp { prepared: true };
         fn commit_transact(&CommitTransactReq) -> Result<()> = ();
         fn abort_transact(&AbortTransactReq) -> Result<()> = ();
+    }
+}
+impl contracts::table::TableScanPort for MockTableService {
+    fn scan(&self, _: &ScanReq) -> Result<ScanResp> {
+        Ok(ScanResp {
+            items: vec![],
+            scanned_count: 0,
+            last_evaluated_key: None,
+        })
+    }
+}
+impl contracts::table::TableScanPort for CombinedTableService {
+    fn scan(&self, r: &ScanReq) -> Result<ScanResp> {
+        if Self::is_platform(r.table_id) {
+            self.platform.scan(r)
+        } else {
+            self.user_ref()?.scan(r)
+        }
     }
 }
 impl VectorSearchPort for MockTableService {
@@ -1923,6 +1933,7 @@ impl DirectHarness {
         let platform = new_platform_mem_table();
         let combined = CombinedTableService::new(table_svc, platform);
         let tbls = TableServices::new(combined.clone())
+            .with_scan(combined.clone())
             .with_vector(combined.clone())
             .with_directory(combined.clone())
             .with_stream(combined.clone())
@@ -2076,6 +2087,7 @@ impl TlsClusterHarness {
         )));
         let combined = CombinedTableService::new(Some(tsvc), platform_tables.clone());
         let tbls = TableServices::new(combined.clone())
+            .with_scan(combined.clone())
             .with_vector(combined.clone())
             .with_directory(combined.clone())
             .with_stream(combined.clone())
@@ -2133,7 +2145,12 @@ impl TlsClusterHarness {
                 fn ok<T: serde::Serialize>(v: &T) -> Chr {
                     Chr::json(200, serde_json::to_vec(v).unwrap())
                 }
-                let nf = || Chr::json(404, br#"{"error":"not found"}"#.to_vec());
+                let nf = || {
+                    Chr::json(
+                        404,
+                        transport::http_json::encode_status_error_body(404, "not found"),
+                    )
+                };
                 let mk_dir = |tid| PartitionDirectorySnapshot {
                     table_id: tid,
                     epoch: 1,
@@ -2165,7 +2182,13 @@ impl TlsClusterHarness {
                     "/v1/ctrl/ops/auth/get" => ok(&auth_cfg.lock().unwrap().masked()),
                     "/v1/ctrl/ops/auth/runtime" => {
                         if req.peer.as_ref().map(|p| p.role) != Some(PeerRole::Console) {
-                            Chr::json(403, br#"{"error":"console role required"}"#.to_vec())
+                            Chr::json(
+                                403,
+                                transport::http_json::encode_status_error_body(
+                                    403,
+                                    "console role required",
+                                ),
+                            )
                         } else {
                             ok(&*auth_cfg.lock().unwrap())
                         }

@@ -8,7 +8,7 @@ mod split;
 
 use contracts::table::{
     PartitionDirectoryPort, PlatformTableEnsurePort, StreamConsumerPort, TableDdlPort, TableId,
-    TablePort, TableSchema, VectorSearchPort,
+    TablePort, TableScanPort, TableSchema, VectorSearchPort,
 };
 use model::{Error, Result};
 use std::{sync::Arc, time::Instant};
@@ -69,6 +69,7 @@ pub trait TableSplitPort: Send + Sync {
 #[derive(Clone)]
 pub struct TableServices {
     pub table: Arc<dyn TablePort>,
+    pub scan: Option<Arc<dyn TableScanPort>>,
     pub vector: Option<Arc<dyn VectorSearchPort>>,
     pub stream: Option<Arc<dyn StreamConsumerPort>>,
     pub directory: Option<Arc<dyn PartitionDirectoryPort>>,
@@ -81,6 +82,7 @@ impl TableServices {
     pub fn new(table: Arc<dyn TablePort>) -> Self {
         Self {
             table,
+            scan: None,
             vector: None,
             stream: None,
             directory: None,
@@ -97,6 +99,7 @@ impl TableServices {
     ) -> Self {
         Self {
             table,
+            scan: None,
             vector: Some(vector),
             stream: Some(stream),
             directory: None,
@@ -104,6 +107,11 @@ impl TableServices {
             platform_ensure: None,
             ddl: None,
         }
+    }
+
+    pub fn with_scan(mut self, scan: Arc<dyn TableScanPort>) -> Self {
+        self.scan = Some(scan);
+        self
     }
 
     pub fn with_vector(mut self, vector: Arc<dyn VectorSearchPort>) -> Self {
@@ -139,6 +147,12 @@ impl TableServices {
 
 pub(super) fn elapsed_ns_since(start: Instant) -> u64 {
     start.elapsed().as_nanos().min(u64::MAX as u128) as u64
+}
+
+pub(super) fn require_scan(services: &TableServices) -> Result<&dyn TableScanPort> {
+    services.scan.as_deref().ok_or(Error::InvalidArgument(
+        "table scan service is not mounted".into(),
+    ))
 }
 
 pub(super) fn require_vector(services: &TableServices) -> Result<&dyn VectorSearchPort> {

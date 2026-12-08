@@ -206,7 +206,6 @@ impl TablePort for MicroStoreTableRouter {
         update_item(UpdateItemReq) -> UpdateItemResp;
         delete_item(DeleteItemReq) -> DeleteItemResp;
         query(QueryReq) -> QueryResp;
-        scan(ScanReq) -> ScanResp;
     );
 
     fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
@@ -235,6 +234,12 @@ impl TablePort for MicroStoreTableRouter {
 
     fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
         self.engine_for_table(table_id)?.table_metrics(table_id)
+    }
+}
+
+impl TableScanPort for MicroStoreTableRouter {
+    fn scan(&self, req: &ScanReq) -> Result<ScanResp> {
+        self.engine_for_table(req.table_id)?.scan(req)
     }
 }
 

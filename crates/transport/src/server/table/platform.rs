@@ -123,7 +123,8 @@ fn authorize_platform_request(
     }
     if matches!(
         req,
-        TableRpcRequest::CreateTable(_)
+        TableRpcRequest::Scan(_)
+            | TableRpcRequest::CreateTable(_)
             | TableRpcRequest::ListTables
             | TableRpcRequest::DeleteTable(_)
     ) {

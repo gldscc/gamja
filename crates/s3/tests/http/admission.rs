@@ -71,9 +71,6 @@ impl TablePort for PausedCleanup {
         }
         self.inner.query(req)
     }
-    fn scan(&self, req: &ScanReq) -> Result<ScanResp> {
-        self.inner.scan(req)
-    }
     fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
         self.inner.batch_get(req)
     }
