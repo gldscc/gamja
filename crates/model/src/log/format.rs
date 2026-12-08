@@ -1,7 +1,7 @@
 //! Text and RFC 8259 JSONL formatting helpers for structured daemon log records.
 
 use super::{Field, FieldValue, LogFormat, LogLevel};
-use crate::time::UtcDateTime;
+use crate::time::{RFC3339_MAX_UNIX_MS, UtcDateTime};
 use std::fmt::{self, Write as FmtWrite};
 
 const LOWER_HEX: &[u8; 16] = b"0123456789abcdef";
@@ -43,7 +43,10 @@ impl FmtWrite for JsonStringWriter<'_> {
 }
 
 /// Format Unix epoch milliseconds as an RFC 3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SS.mmmZ`).
+///
+/// Timestamps beyond the four-digit year range saturate to `9999-12-31T23:59:59.999Z`.
 pub fn format_timestamp_ms(unix_ms: u64, out: &mut String) {
+    let unix_ms = unix_ms.min(RFC3339_MAX_UNIX_MS);
     let dt = UtcDateTime::from_unix_secs(unix_ms / 1_000);
     let millis = unix_ms % 1_000;
     let _ = write!(
