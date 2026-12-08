@@ -27,7 +27,7 @@ pub(crate) trait AutopilotRuntimeBackend: ClusterBackend {
         guard: &mut MaintenanceConflictGuard,
         cluster: &str,
         now_ms: u64,
-    );
+    ) -> model::Result<()>;
 }
 
 /// Narrow metadata-only + gated operational backend adapter over a live [`ControllerClient`].
@@ -67,8 +67,8 @@ impl ControllerBackend {
         guard: &mut MaintenanceConflictGuard,
         cluster: &str,
         now_ms: u64,
-    ) {
-        snapshot::sync_maintenance_markers(&self.controller, guard, cluster, now_ms);
+    ) -> model::Result<()> {
+        snapshot::sync_maintenance_markers(&self.controller, guard, cluster, now_ms)
     }
 
     fn run_blocking<'a, F>(
@@ -102,8 +102,8 @@ impl AutopilotRuntimeBackend for ControllerBackend {
         guard: &mut MaintenanceConflictGuard,
         cluster: &str,
         now_ms: u64,
-    ) {
-        ControllerBackend::sync_maintenance_markers(self, guard, cluster, now_ms);
+    ) -> model::Result<()> {
+        ControllerBackend::sync_maintenance_markers(self, guard, cluster, now_ms)
     }
 }
 
@@ -198,7 +198,14 @@ impl AutopilotRuntimeBackend for MockDisconnectedBackend {
         ("default".to_owned(), serde_json::Value::Null)
     }
 
-    fn sync_maintenance_markers(&self, _: &mut MaintenanceConflictGuard, _: &str, _: u64) {}
+    fn sync_maintenance_markers(
+        &self,
+        _: &mut MaintenanceConflictGuard,
+        _: &str,
+        _: u64,
+    ) -> model::Result<()> {
+        Ok(())
+    }
 }
 
 #[cfg(test)]
