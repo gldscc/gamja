@@ -50,6 +50,20 @@ pub struct RouteAuthorization {
     /// S3 object ARN (`arn:aws:s3:::{bucket}/{key}`) requiring [`S3_GET_OBJECT_ACTION`] on the
     /// caller session when loading function code from S3.
     pub s3_code_arn: Option<String>,
+    /// Secondary target function ARN requiring `self.action` (e.g. retargeting an ESM).
+    pub target_function_arn: Option<String>,
+}
+
+impl RouteAuthorization {
+    pub(super) fn new(action: &'static str, resource_arn: String) -> Self {
+        Self {
+            action,
+            resource_arn,
+            pass_role_arn: None,
+            s3_code_arn: None,
+            target_function_arn: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -283,12 +297,7 @@ impl RouteParser<'_> {
                 }
                 let page = self.page(|m| validate_function_name(m).map(|()| m.to_owned()))?;
                 Ok((
-                    RouteAuthorization {
-                        action: action::LIST_FUNCTIONS,
-                        resource_arn: self.arn("*", None),
-                        pass_role_arn: None,
-                        s3_code_arn: None,
-                    },
+                    RouteAuthorization::new(action::LIST_FUNCTIONS, self.arn("*", None)),
                     LambdaRoute::ListFunctions(page),
                 ))
             }
@@ -564,12 +573,7 @@ impl RouteParser<'_> {
             target.qualifier = Some(qualifier);
         }
         Ok((
-            RouteAuthorization {
-                action,
-                resource_arn: self.arn(&target.name, target.qualifier.as_ref()),
-                pass_role_arn: None,
-                s3_code_arn: None,
-            },
+            RouteAuthorization::new(action, self.arn(&target.name, target.qualifier.as_ref())),
             build(target),
         ))
     }
@@ -588,12 +592,7 @@ impl RouteParser<'_> {
             ));
         }
         Ok((
-            RouteAuthorization {
-                action,
-                resource_arn: self.arn(&target.name, None),
-                pass_role_arn: None,
-                s3_code_arn: None,
-            },
+            RouteAuthorization::new(action, self.arn(&target.name, None)),
             build(target.name),
         ))
     }

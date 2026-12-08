@@ -72,12 +72,7 @@ pub(super) fn parse_esm_route(
                     .map(|q| q as &dyn std::fmt::Display),
             );
             Ok((
-                RouteAuthorization {
-                    action: action::CREATE_EVENT_SOURCE_MAPPING,
-                    resource_arn,
-                    pass_role_arn: None,
-                    s3_code_arn: None,
-                },
+                RouteAuthorization::new(action::CREATE_EVENT_SOURCE_MAPPING, resource_arn),
                 LambdaRoute::EventSourceMapping(EsmRoute::Create {
                     source_arn,
                     target,
@@ -103,12 +98,10 @@ pub(super) fn parse_esm_route(
             };
             let max_items = parse_max_items(query.get("MaxItems")?)?;
             Ok((
-                RouteAuthorization {
-                    action: action::LIST_EVENT_SOURCE_MAPPINGS,
-                    resource_arn: esm_arn(region, namespace, "*"),
-                    pass_role_arn: None,
-                    s3_code_arn: None,
-                },
+                RouteAuthorization::new(
+                    action::LIST_EVENT_SOURCE_MAPPINGS,
+                    esm_arn(region, namespace, "*"),
+                ),
                 LambdaRoute::EventSourceMapping(EsmRoute::List(EsmListFilter {
                     event_source_arn,
                     function_target,
@@ -119,12 +112,10 @@ pub(super) fn parse_esm_route(
         ("GET", [uuid]) => {
             validate_esm_uuid(uuid)?;
             Ok((
-                RouteAuthorization {
-                    action: action::GET_EVENT_SOURCE_MAPPING,
-                    resource_arn: esm_arn(region, namespace, uuid),
-                    pass_role_arn: None,
-                    s3_code_arn: None,
-                },
+                RouteAuthorization::new(
+                    action::GET_EVENT_SOURCE_MAPPING,
+                    esm_arn(region, namespace, uuid),
+                ),
                 LambdaRoute::EventSourceMapping(EsmRoute::Get((*uuid).to_owned())),
             ))
         }
@@ -135,13 +126,20 @@ pub(super) fn parse_esm_route(
                 Some(raw) => Some(parse_function_target(raw, region, namespace)?),
                 None => None,
             };
+            let mut auth = RouteAuthorization::new(
+                action::UPDATE_EVENT_SOURCE_MAPPING,
+                esm_arn(region, namespace, uuid),
+            );
+            if let Some(ref t) = target {
+                auth.target_function_arn = Some(function_arn(
+                    region,
+                    namespace,
+                    &t.name,
+                    t.qualifier.as_ref().map(|q| q as &dyn std::fmt::Display),
+                ));
+            }
             Ok((
-                RouteAuthorization {
-                    action: action::UPDATE_EVENT_SOURCE_MAPPING,
-                    resource_arn: esm_arn(region, namespace, uuid),
-                    pass_role_arn: None,
-                    s3_code_arn: None,
-                },
+                auth,
                 LambdaRoute::EventSourceMapping(EsmRoute::Update {
                     uuid: (*uuid).to_owned(),
                     target,
@@ -152,12 +150,10 @@ pub(super) fn parse_esm_route(
         ("DELETE", [uuid]) => {
             validate_esm_uuid(uuid)?;
             Ok((
-                RouteAuthorization {
-                    action: action::DELETE_EVENT_SOURCE_MAPPING,
-                    resource_arn: esm_arn(region, namespace, uuid),
-                    pass_role_arn: None,
-                    s3_code_arn: None,
-                },
+                RouteAuthorization::new(
+                    action::DELETE_EVENT_SOURCE_MAPPING,
+                    esm_arn(region, namespace, uuid),
+                ),
                 LambdaRoute::EventSourceMapping(EsmRoute::Delete((*uuid).to_owned())),
             ))
         }

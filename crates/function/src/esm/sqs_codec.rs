@@ -160,6 +160,13 @@ pub fn compute_deletable_messages<'a>(
         return Ok(messages.iter().collect());
     }
 
+    let batch_ids: HashSet<&str> = messages.iter().map(|m| m.message_id.as_str()).collect();
+    if let Some(unknown) = failed_ids.iter().find(|id| !batch_ids.contains(**id)) {
+        return Err(format!(
+            "PROBLEM: Unknown itemIdentifier '{unknown}' in batchItemFailures response"
+        ));
+    }
+
     let mut deletable = Vec::with_capacity(messages.len());
     let mut failed_groups: HashSet<&str> = HashSet::new();
     for msg in messages {

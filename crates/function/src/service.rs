@@ -63,9 +63,9 @@ pub struct FunctionService<M, C, R> {
 }
 
 /// Code and settings of `$LATEST` or one published version.
-struct FunctionSnapshot {
+pub(crate) struct FunctionSnapshot {
     version: VersionRef,
-    settings: FunctionSettings,
+    pub(crate) settings: FunctionSettings,
     code: CodeArtifact,
     revision_id: String,
     last_modified_ms: u64,

@@ -1,0 +1,1231 @@
+//! Hardening integration tests for ESM findings 2, 3, 4, 7, 8, 9, and 10:
+//! - Finding 2 & 10: 4-shard durable fixture (`volume::Store` + `TableEngine`) with restart,
+//!   failover, concurrent create/retarget uniqueness, and zero-residual deletion.
+//! - Finding 3: lease-expiry fencing after renewal failure and exclusive ownership through drain.
+//! - Finding 4: forced shutdown aborts and joins child workers; draining doesn't block siblings.
+//! - Finding 7: short-visibility queue prevents redelivery across batching window + slow handler.
+//! - Finding 8: pinned function/alias snapshot across role/alias change during receive.
+//! - Finding 9: exponential backoff preserved across sleeps/siblings + processing-result write retry.
+#![forbid(unsafe_code)]
+#![allow(clippy::unwrap_used)]
+
+use std::{
+    collections::{BTreeMap, VecDeque},
+    io::Read,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use async_trait::async_trait;
+use auth::TemporaryCredentials;
+use bytes::Bytes;
+use contracts::{
+    slab::{CompactReport, ExtentPtr, SlabPort},
+    table::{
+        AbortTransactReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
+        CommitTransactReq, DeleteItemReq, DeleteItemResp, EnsurePlatformTablesReply,
+        EnsurePlatformTablesRequest, GetItemReq, GetItemResp, PartitionId, PlatformTableClient,
+        PlatformTableEnsurePort, PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp,
+        QueryReq, QueryResp, TableId, TableMetricsSnapshot, TablePort, TransactId,
+        TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
+        platform_specs::function_platform_table_specs,
+    },
+    test_support::MemTable,
+};
+use function::{
+    FunctionError, FunctionResult, FunctionService,
+    aws::types::{Architecture, SupportedRuntime},
+    esm::{
+        EsmSupervisor, EsmSupervisorConfig, EventSourceMappingRecord, EventSourceMappingState,
+        EventSourcePoller, LeasedEventSourceMapping, PollOutcome, SqsEventSourcePoller,
+        SqsPollerConfig, SqsPollerRuntime,
+    },
+    ports::{
+        AsyncInvocationDelivery, AsyncInvocationQueue, CodeBundleStore, EsmLeaseRequest,
+        EsmListQuery, EventSourceMappingStore, FunctionMetadataStore, FunctionRuntime,
+        InternalCallRequest, InternalCallResponse, InternalPlatformBridge, InvocationOutcome,
+        InvocationRequest, Page, RuntimePolicyConfig, StoredBundleMeta,
+    },
+    record::{
+        AliasRecord, AsyncInvocationEnvelope, CodeArtifact, ConfigurationUpdate, FunctionRecord,
+        FunctionSettings, VersionPublish, VersionRef,
+    },
+    store::PlatformFunctionMetadataStore,
+};
+use http::{HeaderMap, StatusCode};
+use model::{
+    Error, Result,
+    cdc::Sketch,
+    time::{now_ms, now_secs},
+};
+use parking_lot::Mutex;
+use serde_json::{Value, json};
+use table::engine::TableEngine;
+use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
+use volume::{Limits, Store, device::Group};
+
+const SHARD_COUNT: usize = 4;
+const SHARD_SIZE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_PLATFORM_ITEM_BYTES: usize = 2 * 1024 * 1024;
+const ESM_TABLE: TableId = TableId(5);
+const ESM_CLAIMS_TABLE: TableId = TableId(6);
+const NS: &str = "acme";
+const REGION: &str = "us-east-1";
+const QUEUE_ARN: &str = "arn:aws:sqs:us-east-1:acme:orders";
+const ROLE_V1: &str = "arn:gamja:iam::acme:role/exec-v1";
+const ROLE_V2: &str = "arn:gamja:iam::acme:role/exec-v2";
+
+struct InlineOnly;
+impl SlabPort for InlineOnly {
+    fn put(&self, _: &[u8]) -> Result<ExtentPtr> {
+        unreachable!("platform metadata rows stay inline")
+    }
+    fn put_batch(&self, _: &[(&[u8], Sketch)]) -> Result<Vec<ExtentPtr>> {
+        unreachable!("platform metadata rows stay inline")
+    }
+    fn put_stream(&self, _: &mut dyn Read) -> Result<Vec<ExtentPtr>> {
+        unreachable!("platform metadata rows stay inline")
+    }
+    fn put_aligned(&self, _: &[u8], _: usize) -> Result<Vec<ExtentPtr>> {
+        unreachable!("platform metadata rows stay inline")
+    }
+    fn pin(&self, _: &ExtentPtr) -> Result<ExtentPtr> {
+        unreachable!("platform metadata rows stay inline")
+    }
+    fn get(&self, _: &ExtentPtr) -> Result<Bytes> {
+        unreachable!("platform metadata rows stay inline")
+    }
+    fn get_batch(&self, _: &[ExtentPtr]) -> Result<Vec<Bytes>> {
+        unreachable!("platform metadata rows stay inline")
+    }
+    fn release(&self, _: &ExtentPtr) -> Result<()> {
+        unreachable!("platform metadata rows stay inline")
+    }
+    fn compact(&self) -> Result<CompactReport> {
+        unreachable!("platform metadata rows stay inline")
+    }
+}
+
+#[derive(Clone)]
+struct ShardedEsmTables(Arc<[TableEngine; SHARD_COUNT]>);
+
+impl ShardedEsmTables {
+    fn open(dir: &Path) -> Self {
+        let engines = std::array::from_fn(|shard| {
+            let path = dir.join(format!("shard-{shard}.img"));
+            let group = if path.exists() {
+                Group::open(&[path]).unwrap()
+            } else {
+                Group::create_image(path, SHARD_SIZE_BYTES).unwrap()
+            };
+            TableEngine::new(
+                Arc::new(Store::new(group, Limits::default()).unwrap()),
+                Arc::new(InlineOnly),
+            )
+        });
+        let tables = Self(Arc::new(engines));
+        for (index, spec) in function_platform_table_specs().iter().enumerate() {
+            let id = TableId(index as u64 + 1);
+            let engine = tables.engine(id);
+            let schema = spec.to_table_schema(id, now_ms()).unwrap();
+            match engine.get_table_schema(id) {
+                Err(Error::NotFound) => engine.create_table(&schema).unwrap(),
+                result => assert!(spec.matches_existing(&result.unwrap())),
+            }
+        }
+        tables
+    }
+
+    fn engine(&self, table: TableId) -> &TableEngine {
+        &self.0[(table.get() as usize - 1) % SHARD_COUNT]
+    }
+}
+
+impl PlatformTableEnsurePort for ShardedEsmTables {
+    fn ensure_platform_tables(
+        &self,
+        req: &EnsurePlatformTablesRequest,
+    ) -> Result<EnsurePlatformTablesReply> {
+        let specs = function_platform_table_specs();
+        let mut tables = Vec::new();
+        for spec in &req.tables {
+            let index = specs
+                .iter()
+                .position(|entry| entry.name == spec.name)
+                .unwrap();
+            tables.extend(
+                self.0[index % SHARD_COUNT]
+                    .ensure_platform_tables(&EnsurePlatformTablesRequest {
+                        tables: vec![spec.clone()],
+                    })?
+                    .tables,
+            );
+        }
+        Ok(EnsurePlatformTablesReply { tables })
+    }
+}
+
+impl TablePort for ShardedEsmTables {
+    fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
+        self.engine(req.table_id).put_item(req)
+    }
+    fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
+        self.engine(req.table_id).get_item(req)
+    }
+    fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
+        self.engine(req.table_id).update_item(req)
+    }
+    fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
+        self.engine(req.table_id).delete_item(req)
+    }
+    fn query(&self, req: &QueryReq) -> Result<QueryResp> {
+        self.engine(req.table_id).query(req)
+    }
+    fn batch_get(&self, _: &BatchGetReq) -> Result<BatchGetResp> {
+        unreachable!()
+    }
+    fn batch_write(&self, _: &BatchWriteReq) -> Result<BatchWriteResp> {
+        unreachable!()
+    }
+    fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
+        req.validate_with_limit(MAX_PLATFORM_ITEM_BYTES)?;
+        let first = req.items[0].table_id();
+        if req.items.iter().all(|action| action.table_id() == first) {
+            return self.engine(first).transact_write(req);
+        }
+        let mut id = [0; 16];
+        getrandom::fill(&mut id).unwrap();
+        let tx_id = TransactId(id);
+        let mut prepared = Vec::new();
+        for (index, action) in req.items.iter().enumerate() {
+            let table_id = action.table_id();
+            let engine = self.engine(table_id);
+            let partition_id = PartitionId(index as u64 + 1);
+            if let Err(error) = engine.prepare_transact_item(&PrepareTransactReq {
+                tx_id,
+                partition_id,
+                action: action.clone(),
+            }) {
+                for (t_id, p_id) in prepared {
+                    self.engine(t_id).abort_transact(&AbortTransactReq {
+                        tx_id,
+                        table_id: t_id,
+                        partition_id: p_id,
+                    })?;
+                }
+                return Err(error);
+            }
+            prepared.push((table_id, partition_id));
+        }
+        for (table_id, partition_id) in prepared {
+            self.engine(table_id).commit_transact(&CommitTransactReq {
+                tx_id,
+                table_id,
+                partition_id,
+            })?;
+        }
+        Ok(TransactWriteResp {
+            committed_at_ms: now_ms(),
+        })
+    }
+    fn prepare_transact_item(&self, _: &PrepareTransactReq) -> Result<PrepareTransactResp> {
+        unreachable!()
+    }
+    fn commit_transact(&self, _: &CommitTransactReq) -> Result<()> {
+        unreachable!()
+    }
+    fn abort_transact(&self, _: &AbortTransactReq) -> Result<()> {
+        unreachable!()
+    }
+    fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
+        self.engine(table_id).table_metrics(table_id)
+    }
+}
+
+struct MemBundles;
+
+#[async_trait]
+impl CodeBundleStore for MemBundles {
+    async fn put_bundle(&self, _: &str, bytes: Bytes) -> FunctionResult<StoredBundleMeta> {
+        Ok(StoredBundleMeta {
+            sha256_base64: "abc".into(),
+            code_size: bytes.len() as u64,
+        })
+    }
+    async fn get_bundle(&self, _: &str) -> FunctionResult<Bytes> {
+        Ok(Bytes::from_static(b"zip"))
+    }
+    async fn delete_bundles(&self, _: &[String]) -> FunctionResult<()> {
+        Ok(())
+    }
+}
+
+struct NoopAsyncQueue;
+
+#[async_trait]
+impl AsyncInvocationQueue for NoopAsyncQueue {
+    async fn enqueue(&self, _: AsyncInvocationEnvelope) -> FunctionResult<()> {
+        Ok(())
+    }
+    async fn poll(&self, _: usize, _: u32, _: u32) -> FunctionResult<Vec<AsyncInvocationDelivery>> {
+        Ok(Vec::new())
+    }
+    async fn ack(&self, _: &str) -> FunctionResult<()> {
+        Ok(())
+    }
+    async fn nack_with_delay(&self, _: &str, _: u32) -> FunctionResult<()> {
+        Ok(())
+    }
+}
+
+fn sample_fn_record(name: &str, role_arn: &str, timeout_secs: u32) -> FunctionRecord {
+    FunctionRecord {
+        namespace: NS.into(),
+        name: name.into(),
+        settings: FunctionSettings {
+            runtime: SupportedRuntime::NodeJs22,
+            role_arn: role_arn.into(),
+            handler: "index.handler".into(),
+            description: String::new(),
+            timeout_secs,
+            memory_mb: 128,
+            environment: BTreeMap::new(),
+            architecture: Architecture::X86_64,
+        },
+        code: CodeArtifact {
+            blob_key: format!("fn/{name}/bundle.zip"),
+            code_size: 16,
+            sha256_base64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+        },
+        tags: BTreeMap::new(),
+        revision_id: format!("rev-{name}"),
+        last_version: 0,
+        published_revision_id: None,
+        last_modified_ms: now_ms(),
+    }
+}
+
+fn sample_esm(uuid: &str, fn_name: &str) -> EventSourceMappingRecord {
+    let now = now_ms();
+    EventSourceMappingRecord {
+        namespace: NS.into(),
+        uuid: uuid.into(),
+        event_source_arn: QUEUE_ARN.into(),
+        function_arn: format!("arn:aws:lambda:{REGION}:{NS}:function:{fn_name}"),
+        function_name: fn_name.into(),
+        qualifier: None,
+        state: EventSourceMappingState::Enabled,
+        enabled: true,
+        state_transition_reason: "USER_INITIATED".into(),
+        batch_size: 10,
+        maximum_batching_window_in_seconds: 0,
+        maximum_concurrency: Some(2),
+        function_response_types: Vec::new(),
+        last_processing_result: "No records processed".into(),
+        revision_id: format!("rev-{uuid}"),
+        last_modified_ms: now,
+    }
+}
+
+#[tokio::test]
+async fn findings_2_and_10_four_shard_durable_restart_failover_uniqueness_and_zero_residual() {
+    let dir = tempfile::tempdir().unwrap();
+    let tables = ShardedEsmTables::open(dir.path());
+    let client = PlatformTableClient::new(Arc::new(tables.clone()), Arc::new(tables.clone()));
+    let store = PlatformFunctionMetadataStore::new(client).unwrap();
+
+    for name in ["fn-a", "fn-b", "fn-c"] {
+        store
+            .create_function(sample_fn_record(name, ROLE_V1, 3))
+            .await
+            .unwrap();
+    }
+
+    // Create two distinct ESMs pointing at fn-a and fn-b.
+    let esm1 = store
+        .create_event_source_mapping(sample_esm("11111111-1111-4111-8111-111111111111", "fn-a"))
+        .await
+        .unwrap();
+    let esm2 = store
+        .create_event_source_mapping(sample_esm("22222222-2222-4222-8222-222222222222", "fn-b"))
+        .await
+        .unwrap();
+
+    // Primary acquires lease on esm1.
+    let t0 = now_ms();
+    let leased = store
+        .acquire_or_renew_esm_lease(EsmLeaseRequest {
+            namespace: NS,
+            uuid: &esm1.uuid,
+            owner: "primary-node",
+            now_ms: t0,
+            ttl_ms: 500,
+        })
+        .await
+        .unwrap();
+    assert!(leased.is_some());
+
+    // Simulate process restart: drop store & engines, reopen from 4-shard disk images.
+    drop((store, tables));
+    let reopened = ShardedEsmTables::open(dir.path());
+    let client2 = PlatformTableClient::new(Arc::new(reopened.clone()), Arc::new(reopened.clone()));
+    let store2 = PlatformFunctionMetadataStore::new(client2).unwrap();
+
+    // Verify base rows & enabled-index entries survived restart.
+    assert!(
+        store2
+            .get_event_source_mapping(NS, &esm1.uuid)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let enabled = store2
+        .list_enabled_event_source_mappings(None, 10)
+        .await
+        .unwrap();
+    assert_eq!(enabled.items.len(), 2);
+
+    // Primary->Follower failover: before lease expiry follower is blocked; after expiry follower takes over.
+    let blocked = store2
+        .acquire_or_renew_esm_lease(EsmLeaseRequest {
+            namespace: NS,
+            uuid: &esm1.uuid,
+            owner: "follower-node",
+            now_ms: t0 + 100,
+            ttl_ms: 500,
+        })
+        .await
+        .unwrap();
+    assert!(blocked.is_none(), "follower must not steal unexpired lease");
+    let taken = store2
+        .acquire_or_renew_esm_lease(EsmLeaseRequest {
+            namespace: NS,
+            uuid: &esm1.uuid,
+            owner: "follower-node",
+            now_ms: t0 + 600,
+            ttl_ms: 500,
+        })
+        .await
+        .unwrap();
+    assert!(
+        taken.is_some(),
+        "follower must take over after lease expiry"
+    );
+
+    // Finding 2: concurrent retarget race (esm1 -> fn-c vs esm2 -> fn-c) on durable 4-shard store.
+    let mut r1 = esm1.clone();
+    r1.function_name = "fn-c".into();
+    r1.function_arn = format!("arn:aws:lambda:{REGION}:{NS}:function:fn-c");
+    r1.revision_id = "rev-retarget-1".into();
+    let mut r2 = esm2.clone();
+    r2.function_name = "fn-c".into();
+    r2.function_arn = format!("arn:aws:lambda:{REGION}:{NS}:function:fn-c");
+    r2.revision_id = "rev-retarget-2".into();
+
+    let s1 = store2.clone();
+    let s2 = store2.clone();
+    let e1_rev = esm1.revision_id.clone();
+    let e2_rev = esm2.revision_id.clone();
+    let (res1, res2) = tokio::join!(
+        tokio::spawn(async move { s1.update_event_source_mapping(r1, &e1_rev).await }),
+        tokio::spawn(async move { s2.update_event_source_mapping(r2, &e2_rev).await }),
+    );
+    let results = [res1.unwrap(), res2.unwrap()];
+    let ok_count = results.iter().filter(|r| r.is_ok()).count();
+    let conflict_count = results
+        .iter()
+        .filter(|r| matches!(r, Err(FunctionError::ResourceConflict(_))))
+        .count();
+    assert_eq!(ok_count, 1, "exactly one concurrent retarget must win");
+    assert_eq!(conflict_count, 1, "loser must fail with ResourceConflict");
+
+    // Concurrent create vs existing retargeted (source, fn-c) must also fail with ResourceConflict.
+    let dup = store2
+        .create_event_source_mapping(sample_esm("33333333-3333-4333-8333-333333333333", "fn-c"))
+        .await;
+    assert!(matches!(dup, Err(FunctionError::ResourceConflict(_))));
+
+    // Delete both ESMs and verify exact zero-residual across base table, GSI, and claims table.
+    store2
+        .delete_event_source_mapping(NS, &esm1.uuid)
+        .await
+        .unwrap();
+    store2
+        .delete_event_source_mapping(NS, &esm2.uuid)
+        .await
+        .unwrap();
+
+    let enabled_after = store2
+        .list_enabled_event_source_mappings(None, 10)
+        .await
+        .unwrap();
+    assert!(enabled_after.items.is_empty());
+    assert_eq!(reopened.table_metrics(ESM_TABLE).unwrap().item_count, 0);
+    assert_eq!(
+        reopened.table_metrics(ESM_CLAIMS_TABLE).unwrap().item_count,
+        0
+    );
+}
+
+#[derive(Clone)]
+struct FaultyEsmStore {
+    inner: PlatformFunctionMetadataStore,
+    fail_renew_for: Arc<Mutex<Option<String>>>,
+    fail_result_writes_remaining: Arc<AtomicUsize>,
+    result_write_attempts: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl EventSourceMappingStore for FaultyEsmStore {
+    async fn create_event_source_mapping(
+        &self,
+        record: EventSourceMappingRecord,
+    ) -> FunctionResult<EventSourceMappingRecord> {
+        self.inner.create_event_source_mapping(record).await
+    }
+    async fn get_event_source_mapping(
+        &self,
+        namespace: &str,
+        uuid: &str,
+    ) -> FunctionResult<Option<EventSourceMappingRecord>> {
+        self.inner.get_event_source_mapping(namespace, uuid).await
+    }
+    async fn update_event_source_mapping(
+        &self,
+        record: EventSourceMappingRecord,
+        expected_revision_id: &str,
+    ) -> FunctionResult<EventSourceMappingRecord> {
+        self.inner
+            .update_event_source_mapping(record, expected_revision_id)
+            .await
+    }
+    async fn delete_event_source_mapping(
+        &self,
+        namespace: &str,
+        uuid: &str,
+    ) -> FunctionResult<EventSourceMappingRecord> {
+        self.inner
+            .delete_event_source_mapping(namespace, uuid)
+            .await
+    }
+    async fn list_event_source_mappings(
+        &self,
+        query: EsmListQuery<'_>,
+    ) -> FunctionResult<Page<EventSourceMappingRecord>> {
+        self.inner.list_event_source_mappings(query).await
+    }
+    async fn list_enabled_event_source_mappings(
+        &self,
+        marker: Option<&str>,
+        max_items: usize,
+    ) -> FunctionResult<Page<LeasedEventSourceMapping>> {
+        self.inner
+            .list_enabled_event_source_mappings(marker, max_items)
+            .await
+    }
+    async fn acquire_or_renew_esm_lease(
+        &self,
+        req: EsmLeaseRequest<'_>,
+    ) -> FunctionResult<Option<EventSourceMappingRecord>> {
+        if self.fail_renew_for.lock().as_deref() == Some(req.owner) {
+            return Err(FunctionError::Service("injected renew failure".into()));
+        }
+        self.inner.acquire_or_renew_esm_lease(req).await
+    }
+    async fn release_esm_lease(
+        &self,
+        namespace: &str,
+        uuid: &str,
+        owner: &str,
+    ) -> FunctionResult<()> {
+        self.inner.release_esm_lease(namespace, uuid, owner).await
+    }
+    async fn update_esm_processing_result(
+        &self,
+        namespace: &str,
+        uuid: &str,
+        result: &str,
+        now_ms: u64,
+    ) -> FunctionResult<()> {
+        self.result_write_attempts.fetch_add(1, Ordering::SeqCst);
+        let rem = self.fail_result_writes_remaining.load(Ordering::SeqCst);
+        if rem > 0
+            && self
+                .fail_result_writes_remaining
+                .compare_exchange(rem, rem - 1, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        {
+            return Err(FunctionError::Service(
+                "transient metadata write error".into(),
+            ));
+        }
+        self.inner
+            .update_esm_processing_result(namespace, uuid, result, now_ms)
+            .await
+    }
+}
+
+struct GatePoller {
+    owner: String,
+    active_owners: Arc<Mutex<Vec<String>>>,
+    started: Arc<Notify>,
+    release: Arc<Notify>,
+    block: Arc<AtomicBool>,
+    polls: Arc<AtomicUsize>,
+    running_children: Arc<AtomicUsize>,
+}
+
+struct ChildGuard(Arc<AtomicUsize>);
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl EventSourcePoller for GatePoller {
+    fn supports(&self, _: &str) -> bool {
+        true
+    }
+    async fn poll_once(
+        &self,
+        _mapping: &EventSourceMappingRecord,
+        _cancel: &CancellationToken,
+    ) -> PollOutcome {
+        self.running_children.fetch_add(1, Ordering::SeqCst);
+        let _guard = ChildGuard(Arc::clone(&self.running_children));
+        self.polls.fetch_add(1, Ordering::SeqCst);
+        self.active_owners.lock().push(self.owner.clone());
+        self.started.notify_waiters();
+        if self.block.load(Ordering::SeqCst) {
+            self.release.notified().await;
+        } else {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        PollOutcome::Idle
+    }
+}
+
+#[tokio::test]
+async fn finding3_lease_expiry_fencing_and_exclusive_disable_drain() {
+    let mem = Arc::new(MemTable::new());
+    let base = PlatformFunctionMetadataStore::new(PlatformTableClient::from_unified(mem)).unwrap();
+    base.create_function(sample_fn_record("f1", ROLE_V1, 3))
+        .await
+        .unwrap();
+    let esm = base
+        .create_event_source_mapping(sample_esm("44444444-4444-4444-8444-444444444444", "f1"))
+        .await
+        .unwrap();
+
+    let fail_renew = Arc::new(Mutex::new(None));
+    let faulty = Arc::new(FaultyEsmStore {
+        inner: base.clone(),
+        fail_renew_for: Arc::clone(&fail_renew),
+        fail_result_writes_remaining: Arc::new(AtomicUsize::new(0)),
+        result_write_attempts: Arc::new(AtomicUsize::new(0)),
+    });
+
+    let active_owners = Arc::new(Mutex::new(Vec::new()));
+    let started_a = Arc::new(Notify::new());
+    let release_a = Arc::new(Notify::new());
+    let block_a = Arc::new(AtomicBool::new(true));
+    let polls_a = Arc::new(AtomicUsize::new(0));
+    let polls_b = Arc::new(AtomicUsize::new(0));
+    let running = Arc::new(AtomicUsize::new(0));
+
+    let poller_a: Arc<dyn EventSourcePoller> = Arc::new(GatePoller {
+        owner: "owner-a".into(),
+        active_owners: Arc::clone(&active_owners),
+        started: Arc::clone(&started_a),
+        release: Arc::clone(&release_a),
+        block: Arc::clone(&block_a),
+        polls: Arc::clone(&polls_a),
+        running_children: Arc::clone(&running),
+    });
+    let poller_b: Arc<dyn EventSourcePoller> = Arc::new(GatePoller {
+        owner: "owner-b".into(),
+        active_owners: Arc::clone(&active_owners),
+        started: Arc::new(Notify::new()),
+        release: Arc::new(Notify::new()),
+        block: Arc::new(AtomicBool::new(false)),
+        polls: Arc::clone(&polls_b),
+        running_children: Arc::clone(&running),
+    });
+
+    let cfg = |owner: &str| EsmSupervisorConfig {
+        owner_id: owner.into(),
+        reconcile_interval: Duration::from_millis(30),
+        lease_ttl: Duration::from_millis(250),
+        node_max_concurrency: 1,
+        initial_backoff: Duration::from_millis(20),
+        max_backoff: Duration::from_millis(100),
+    };
+
+    let sup_a = EsmSupervisor::spawn(Arc::clone(&faulty), vec![poller_a], cfg("owner-a"));
+    tokio::time::timeout(Duration::from_secs(2), started_a.notified())
+        .await
+        .expect("owner-a must start batch");
+
+    // Subtest A: Disable then immediately re-enable while owner-a's batch is in flight.
+    let mut disabled = esm.clone();
+    disabled.state = EventSourceMappingState::Disabled;
+    disabled.revision_id = "rev-dis".into();
+    base.update_event_source_mapping(disabled.clone(), &esm.revision_id)
+        .await
+        .unwrap();
+    let mut reenabled = disabled.clone();
+    reenabled.state = EventSourceMappingState::Enabled;
+    reenabled.revision_id = "rev-en".into();
+    base.update_event_source_mapping(reenabled, &disabled.revision_id)
+        .await
+        .unwrap();
+
+    // Start owner-b while owner-a still has its batch in flight: owner-b must NOT acquire yet.
+    let sup_b = EsmSupervisor::spawn(Arc::clone(&faulty), vec![poller_b], cfg("owner-b"));
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        polls_b.load(Ordering::SeqCst),
+        0,
+        "owner-b must not take over while owner-a holds unexpired lease"
+    );
+
+    // Subtest B: Fail owner-a's renewals and release its blocked batch; once lease expires,
+    // owner-a must fence polling and owner-b must take over cleanly.
+    *fail_renew.lock() = Some("owner-a".into());
+    block_a.store(false, Ordering::SeqCst);
+    release_a.notify_waiters();
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while polls_b.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("owner-b must take over after owner-a lease expires");
+
+    let polls_a_after_takeover = polls_a.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        polls_a.load(Ordering::SeqCst),
+        polls_a_after_takeover,
+        "owner-a must stop launching batches after lease expiry"
+    );
+
+    sup_a.shutdown(Duration::from_secs(1)).await;
+    sup_b.shutdown(Duration::from_secs(1)).await;
+}
+
+#[tokio::test]
+async fn finding4_forced_shutdown_aborts_children_with_zero_leaks() {
+    let mem = Arc::new(MemTable::new());
+    let store = Arc::new(
+        PlatformFunctionMetadataStore::new(PlatformTableClient::from_unified(mem)).unwrap(),
+    );
+    store
+        .create_function(sample_fn_record("stuck", ROLE_V1, 3))
+        .await
+        .unwrap();
+    store
+        .create_event_source_mapping(sample_esm("55555555-5555-4555-8555-555555555555", "stuck"))
+        .await
+        .unwrap();
+
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let running_children = Arc::new(AtomicUsize::new(0));
+    let poller: Arc<dyn EventSourcePoller> = Arc::new(GatePoller {
+        owner: "stuck-owner".into(),
+        active_owners: Arc::new(Mutex::new(Vec::new())),
+        started: Arc::clone(&started),
+        release,
+        block: Arc::new(AtomicBool::new(true)),
+        polls: Arc::new(AtomicUsize::new(0)),
+        running_children: Arc::clone(&running_children),
+    });
+
+    let sup = EsmSupervisor::spawn(
+        store,
+        vec![poller],
+        EsmSupervisorConfig {
+            owner_id: "stuck-owner".into(),
+            reconcile_interval: Duration::from_millis(20),
+            lease_ttl: Duration::from_secs(5),
+            node_max_concurrency: 2,
+            initial_backoff: Duration::from_millis(20),
+            max_backoff: Duration::from_millis(100),
+        },
+    );
+    tokio::time::timeout(Duration::from_secs(2), started.notified())
+        .await
+        .unwrap();
+    assert!(running_children.load(Ordering::SeqCst) >= 1);
+
+    // Forced shutdown at deadline must abort and join all child poll_once tasks.
+    sup.shutdown(Duration::from_millis(60)).await;
+    assert_eq!(
+        running_children.load(Ordering::SeqCst),
+        0,
+        "forced shutdown must leave zero child tasks running"
+    );
+}
+
+struct BackoffPoller {
+    timestamps: Arc<Mutex<Vec<Instant>>>,
+}
+
+#[async_trait]
+impl EventSourcePoller for BackoffPoller {
+    fn supports(&self, _: &str) -> bool {
+        true
+    }
+    async fn poll_once(
+        &self,
+        _mapping: &EventSourceMappingRecord,
+        _cancel: &CancellationToken,
+    ) -> PollOutcome {
+        let mut ts = self.timestamps.lock();
+        let idx = ts.len();
+        ts.push(Instant::now());
+        if idx < 3 {
+            PollOutcome::Error {
+                processing_result: "PROBLEM: transient error".into(),
+            }
+        } else {
+            PollOutcome::Processed {
+                processing_result: "OK".into(),
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn finding9_exponential_backoff_and_result_write_retry() {
+    let mem = Arc::new(MemTable::new());
+    let base = PlatformFunctionMetadataStore::new(PlatformTableClient::from_unified(mem)).unwrap();
+    base.create_function(sample_fn_record("bo", ROLE_V1, 3))
+        .await
+        .unwrap();
+    let esm = base
+        .create_event_source_mapping(sample_esm("66666666-6666-4666-8666-666666666666", "bo"))
+        .await
+        .unwrap();
+
+    let faulty = Arc::new(FaultyEsmStore {
+        inner: base.clone(),
+        fail_renew_for: Arc::new(Mutex::new(None)),
+        fail_result_writes_remaining: Arc::new(AtomicUsize::new(2)),
+        result_write_attempts: Arc::new(AtomicUsize::new(0)),
+    });
+    let timestamps = Arc::new(Mutex::new(Vec::new()));
+    let poller: Arc<dyn EventSourcePoller> = Arc::new(BackoffPoller {
+        timestamps: Arc::clone(&timestamps),
+    });
+
+    let sup = EsmSupervisor::spawn(
+        Arc::clone(&faulty),
+        vec![poller],
+        EsmSupervisorConfig {
+            owner_id: "bo-owner".into(),
+            reconcile_interval: Duration::from_millis(30),
+            lease_ttl: Duration::from_secs(5),
+            node_max_concurrency: 1,
+            initial_backoff: Duration::from_millis(60),
+            max_backoff: Duration::from_millis(400),
+        },
+    );
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let rec = base
+                .get_event_source_mapping(NS, &esm.uuid)
+                .await
+                .unwrap()
+                .unwrap();
+            if rec.last_processing_result == "OK" && timestamps.lock().len() >= 4 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("worker must recover after backoff and persist OK after transient write failures");
+
+    let ts = timestamps.lock().clone();
+    let gap1 = ts[1].duration_since(ts[0]);
+    let gap2 = ts[2].duration_since(ts[1]);
+    assert!(
+        gap2 >= gap1 + Duration::from_millis(30),
+        "expected increasing backoff intervals: gap1={gap1:?}, gap2={gap2:?}"
+    );
+    assert!(
+        faulty.result_write_attempts.load(Ordering::SeqCst) >= 3,
+        "failed processing-result writes must be retried until confirmed"
+    );
+
+    sup.shutdown(Duration::from_secs(1)).await;
+}
+
+struct VisibilityBridge {
+    queue: Mutex<VecDeque<(String, String, Option<Instant>)>>,
+    received_visibility_timeouts: Mutex<Vec<u32>>,
+    deleted: Mutex<Vec<String>>,
+    redeliveries: AtomicUsize,
+}
+
+#[async_trait]
+impl InternalPlatformBridge for VisibilityBridge {
+    async fn call(&self, req: InternalCallRequest) -> FunctionResult<InternalCallResponse> {
+        let target = req
+            .headers
+            .get("x-amz-target")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+        match target {
+            "AmazonSQS.GetQueueAttributes" => Ok(InternalCallResponse {
+                status: StatusCode::OK,
+                headers: HeaderMap::new(),
+                body: Bytes::from_static(br#"{"Attributes":{"VisibilityTimeout":"1"}}"#),
+            }),
+            "AmazonSQS.ReceiveMessage" => {
+                let vis = body["VisibilityTimeout"].as_u64().unwrap_or(1) as u32;
+                self.received_visibility_timeouts.lock().push(vis);
+                let now = Instant::now();
+                let mut q = self.queue.lock();
+                let mut out = Vec::new();
+                for (id, rh, visible_at) in q.iter_mut() {
+                    if visible_at.is_none_or(|t| now >= t) {
+                        if visible_at.is_some() {
+                            self.redeliveries.fetch_add(1, Ordering::SeqCst);
+                        }
+                        *visible_at = Some(now + Duration::from_secs(u64::from(vis)));
+                        out.push(json!({
+                            "MessageId": id,
+                            "ReceiptHandle": rh,
+                            "Body": "payload",
+                            "MD5OfBody": "md5",
+                        }));
+                        break;
+                    }
+                }
+                Ok(InternalCallResponse {
+                    status: StatusCode::OK,
+                    headers: HeaderMap::new(),
+                    body: Bytes::from(serde_json::to_vec(&json!({ "Messages": out })).unwrap()),
+                })
+            }
+            "AmazonSQS.DeleteMessageBatch" => {
+                let mut ok = Vec::new();
+                if let Some(entries) = body["Entries"].as_array() {
+                    let mut q = self.queue.lock();
+                    let mut del = self.deleted.lock();
+                    for e in entries {
+                        let id = e["Id"].as_str().unwrap_or("").to_owned();
+                        let rh = e["ReceiptHandle"].as_str().unwrap_or("").to_owned();
+                        q.retain(|(_, r, _)| r != &rh);
+                        del.push(rh);
+                        ok.push(json!({ "Id": id }));
+                    }
+                }
+                Ok(InternalCallResponse {
+                    status: StatusCode::OK,
+                    headers: HeaderMap::new(),
+                    body: Bytes::from(
+                        serde_json::to_vec(&json!({ "Successful": ok, "Failed": [] })).unwrap(),
+                    ),
+                })
+            }
+            other => panic!("unexpected target: {other}"),
+        }
+    }
+}
+
+struct RecordingRuntime {
+    bridge: Arc<dyn InternalPlatformBridge>,
+    delay: Duration,
+    observed: Arc<Mutex<Vec<(String, String)>>>,
+}
+
+#[async_trait]
+impl FunctionRuntime for RecordingRuntime {
+    type Slot = ();
+    fn acquire_slot(&self) -> FunctionResult<Self::Slot> {
+        Ok(())
+    }
+    async fn invoke_with_slot(
+        &self,
+        (): Self::Slot,
+        req: InvocationRequest,
+    ) -> FunctionResult<InvocationOutcome> {
+        if !self.delay.is_zero() {
+            tokio::time::sleep(self.delay).await;
+        }
+        self.observed
+            .lock()
+            .push((req.executed_version.clone(), req.role_arn.clone()));
+        Ok(InvocationOutcome {
+            payload: Bytes::from_static(br#"{"ok":true}"#),
+            function_error: None,
+            log_tail: None,
+            executed_version: req.executed_version,
+        })
+    }
+}
+
+#[async_trait]
+impl SqsPollerRuntime for RecordingRuntime {
+    async fn assume_execution_credentials(
+        &self,
+        _namespace: &str,
+        _function_name: &str,
+        role_arn: &str,
+        _timeout_secs: u32,
+    ) -> FunctionResult<Arc<TemporaryCredentials>> {
+        Ok(Arc::new(TemporaryCredentials {
+            access_key_id: format!("AKIA-{role_arn}"),
+            secret_access_key: contracts::SecretString::from("secret"),
+            session_token: "token".into(),
+            expiration: now_secs() + 3600,
+            principal: role_arn.to_owned(),
+        }))
+    }
+    fn internal_bridge(&self) -> &Arc<dyn InternalPlatformBridge> {
+        &self.bridge
+    }
+}
+
+#[tokio::test]
+async fn finding7_short_visibility_queue_keeps_receipts_invisible_across_window_and_slow_handler() {
+    let mem = Arc::new(MemTable::new());
+    let store = PlatformFunctionMetadataStore::new(PlatformTableClient::from_unified(mem)).unwrap();
+    store
+        .create_function(sample_fn_record("slow", ROLE_V1, 3))
+        .await
+        .unwrap();
+
+    let bridge = Arc::new(VisibilityBridge {
+        queue: Mutex::new(VecDeque::from([("m1".into(), "rh-1".into(), None)])),
+        received_visibility_timeouts: Mutex::new(Vec::new()),
+        deleted: Mutex::new(Vec::new()),
+        redeliveries: AtomicUsize::new(0),
+    });
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let runtime = RecordingRuntime {
+        bridge: Arc::clone(&bridge) as Arc<dyn InternalPlatformBridge>,
+        delay: Duration::from_millis(1200),
+        observed: Arc::clone(&observed),
+    };
+    let service = Arc::new(
+        FunctionService::new(
+            REGION,
+            RuntimePolicyConfig::default(),
+            store,
+            MemBundles,
+            runtime,
+            Arc::new(NoopAsyncQueue),
+        )
+        .unwrap(),
+    );
+    let poller = SqsEventSourcePoller::new(
+        service,
+        SqsPollerConfig {
+            max_wait_time_secs: 0,
+            http_timeout_buffer: Duration::from_secs(2),
+            delete_timeout: Duration::from_secs(5),
+        },
+    );
+
+    let mut mapping = sample_esm("77777777-7777-4777-8777-777777777777", "slow");
+    mapping.batch_size = 2;
+    mapping.maximum_batching_window_in_seconds = 1;
+
+    let outcome = poller.poll_once(&mapping, &CancellationToken::new()).await;
+    assert!(matches!(outcome, PollOutcome::Processed { .. }));
+    assert_eq!(bridge.redeliveries.load(Ordering::SeqCst), 0);
+    assert_eq!(*bridge.deleted.lock(), vec!["rh-1".to_owned()]);
+    assert!(
+        bridge
+            .received_visibility_timeouts
+            .lock()
+            .iter()
+            .all(|&v| v >= 9),
+        "ReceiveMessage must set safe VisibilityTimeout >= window(1) + timeout(3) + buffer(5)"
+    );
+}
+
+struct AliasFlipBridge {
+    store: PlatformFunctionMetadataStore,
+    flipped: AtomicBool,
+    delete_roles: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl InternalPlatformBridge for AliasFlipBridge {
+    async fn call(&self, req: InternalCallRequest) -> FunctionResult<InternalCallResponse> {
+        let target = req
+            .headers
+            .get("x-amz-target")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        match target {
+            "AmazonSQS.GetQueueAttributes" => Ok(InternalCallResponse {
+                status: StatusCode::OK,
+                headers: HeaderMap::new(),
+                body: Bytes::from_static(br#"{"Attributes":{"VisibilityTimeout":"30"}}"#),
+            }),
+            "AmazonSQS.ReceiveMessage" => {
+                if !self.flipped.swap(true, Ordering::SeqCst) {
+                    // Retarget alias `prod` from v1 (ROLE_V1) to v2 (ROLE_V2) mid-receive!
+                    let alias = self.store.get_alias(NS, "aliased", "prod").await?.unwrap();
+                    let mut updated = alias.clone();
+                    updated.target = VersionRef::Published(2);
+                    updated.revision_id = "rev-alias-v2".into();
+                    self.store.update_alias(updated, &alias.revision_id).await?;
+                }
+                Ok(InternalCallResponse {
+                    status: StatusCode::OK,
+                    headers: HeaderMap::new(),
+                    body: Bytes::from(
+                        serde_json::to_vec(&json!({
+                            "Messages": [{
+                                "MessageId": "m-pin",
+                                "ReceiptHandle": "rh-pin",
+                                "Body": "secret",
+                                "MD5OfBody": "md5",
+                            }]
+                        }))
+                        .unwrap(),
+                    ),
+                })
+            }
+            "AmazonSQS.DeleteMessageBatch" => {
+                self.delete_roles
+                    .lock()
+                    .push(req.credentials.principal.clone());
+                Ok(InternalCallResponse {
+                    status: StatusCode::OK,
+                    headers: HeaderMap::new(),
+                    body: Bytes::from_static(br#"{"Successful":[{"Id":"0"}],"Failed":[]}"#),
+                })
+            }
+            other => panic!("unexpected target: {other}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn finding8_pins_function_snapshot_across_alias_and_role_change_during_receive() {
+    let mem = Arc::new(MemTable::new());
+    let store = PlatformFunctionMetadataStore::new(PlatformTableClient::from_unified(mem)).unwrap();
+
+    let mut fn_rec = sample_fn_record("aliased", ROLE_V1, 3);
+    fn_rec.code.blob_key = "fn/aliased/v1.zip".into();
+    store.create_function(fn_rec.clone()).await.unwrap();
+    store
+        .publish_version(
+            NS,
+            "aliased",
+            VersionPublish {
+                description: None,
+                code: fn_rec.code.clone(),
+                version_revision_id: "rev-v1".into(),
+                function_revision_id: "rev-fn-after-v1".into(),
+                last_modified_ms: now_ms(),
+            },
+            &fn_rec.revision_id,
+        )
+        .await
+        .unwrap();
+    let mut settings_v2 = fn_rec.settings.clone();
+    settings_v2.role_arn = ROLE_V2.into();
+    let updated_fn = store
+        .update_function_configuration(
+            NS,
+            "aliased",
+            ConfigurationUpdate {
+                settings: settings_v2,
+                revision_id: "rev-fn-v2-cfg".into(),
+                last_modified_ms: now_ms(),
+            },
+            "rev-fn-after-v1",
+        )
+        .await
+        .unwrap();
+    let mut code_v2 = fn_rec.code.clone();
+    code_v2.blob_key = "fn/aliased/v2.zip".into();
+    store
+        .publish_version(
+            NS,
+            "aliased",
+            VersionPublish {
+                description: None,
+                code: code_v2,
+                version_revision_id: "rev-v2".into(),
+                function_revision_id: "rev-fn-after-v2".into(),
+                last_modified_ms: now_ms(),
+            },
+            &updated_fn.revision_id,
+        )
+        .await
+        .unwrap();
+    store
+        .create_alias(AliasRecord {
+            namespace: NS.into(),
+            function_name: "aliased".into(),
+            name: "prod".into(),
+            target: VersionRef::Published(1),
+            description: String::new(),
+            revision_id: "rev-alias-v1".into(),
+        })
+        .await
+        .unwrap();
+
+    let bridge = Arc::new(AliasFlipBridge {
+        store: store.clone(),
+        flipped: AtomicBool::new(false),
+        delete_roles: Mutex::new(Vec::new()),
+    });
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let runtime = RecordingRuntime {
+        bridge: Arc::clone(&bridge) as Arc<dyn InternalPlatformBridge>,
+        delay: Duration::ZERO,
+        observed: Arc::clone(&observed),
+    };
+    let service = Arc::new(
+        FunctionService::new(
+            REGION,
+            RuntimePolicyConfig::default(),
+            store,
+            MemBundles,
+            runtime,
+            Arc::new(NoopAsyncQueue),
+        )
+        .unwrap(),
+    );
+    let poller = SqsEventSourcePoller::new(service, SqsPollerConfig::default());
+    let mut mapping = sample_esm("88888888-8888-4888-8888-888888888888", "aliased");
+    mapping.qualifier = Some("prod".into());
+    mapping.function_arn = format!("arn:aws:lambda:{REGION}:{NS}:function:aliased:prod");
+
+    let outcome = poller.poll_once(&mapping, &CancellationToken::new()).await;
+    assert!(matches!(outcome, PollOutcome::Processed { .. }));
+
+    // Despite alias `prod` flipping to v2/ROLE_V2 during ReceiveMessage, delivery and settlement
+    // must remain bound to the pinned v1/ROLE_V1 snapshot.
+    assert_eq!(
+        *observed.lock(),
+        vec![("1".to_owned(), ROLE_V1.to_owned())],
+        "invocation must execute the pinned snapshot version and role"
+    );
+    assert_eq!(
+        *bridge.delete_roles.lock(),
+        vec![ROLE_V1.to_owned()],
+        "settlement must use the same pinned role"
+    );
+}

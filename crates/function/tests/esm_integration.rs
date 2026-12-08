@@ -186,6 +186,14 @@ impl InternalPlatformBridge for MockSqsBridge {
                     ),
                 })
             }
+            "AmazonSQS.GetQueueAttributes" => Ok(InternalCallResponse {
+                status: StatusCode::OK,
+                headers: HeaderMap::new(),
+                body: Bytes::from(
+                    serde_json::to_vec(&json!({ "Attributes": { "VisibilityTimeout": "30" } }))
+                        .unwrap(),
+                ),
+            }),
             other => panic!("unexpected SQS target: {other}"),
         }
     }
@@ -997,6 +1005,12 @@ async fn ac3_end_to_end_fifo_partial_failure_and_delete_permission_denied() {
     assert_eq!(deleted, vec!["rh-1", "rh-4"]);
 
     // Now test DeleteMessageBatch 403 permission denial
+    *service.runtime().handler.lock() = Arc::new(|_| InvocationOutcome {
+        payload: Bytes::from_static(br#"{"batchItemFailures":[]}"#),
+        function_error: None,
+        log_tail: None,
+        executed_version: "$LATEST".into(),
+    });
     sqs_state.lock().deny_delete = true;
     sqs_state
         .lock()
@@ -1025,4 +1039,47 @@ async fn ac3_end_to_end_fifo_partial_failure_and_delete_permission_denied() {
     .expect("expected DeleteMessageBatch permission error recorded");
 
     sup.shutdown(Duration::from_secs(2)).await;
+}
+
+#[test]
+fn finding5_unknown_batch_item_failure_id_fails_entire_batch() {
+    let msgs = vec![
+        SqsWireMessage {
+            message_id: "m1".into(),
+            receipt_handle: "rh-1".into(),
+            body: "a".into(),
+            md5_of_body: "md5".into(),
+            md5_of_message_attributes: None,
+            attributes: Default::default(),
+            message_attributes: Default::default(),
+        },
+        SqsWireMessage {
+            message_id: "m2".into(),
+            receipt_handle: "rh-2".into(),
+            body: "b".into(),
+            md5_of_body: "md5".into(),
+            md5_of_message_attributes: None,
+            attributes: Default::default(),
+            message_attributes: Default::default(),
+        },
+    ];
+    // Unknown ID alone must fail the entire batch.
+    let err = compute_deletable_messages(
+        &msgs,
+        br#"{"batchItemFailures":[{"itemIdentifier":"stale-id"}]}"#,
+        true,
+        false,
+    )
+    .unwrap_err();
+    assert!(err.contains("Unknown itemIdentifier"), "err={err}");
+
+    // Unknown ID alongside a valid ID must also fail the entire batch.
+    let err = compute_deletable_messages(
+        &msgs,
+        br#"{"batchItemFailures":[{"itemIdentifier":"m1"},{"itemIdentifier":"typo-id"}]}"#,
+        true,
+        false,
+    )
+    .unwrap_err();
+    assert!(err.contains("Unknown itemIdentifier"), "err={err}");
 }

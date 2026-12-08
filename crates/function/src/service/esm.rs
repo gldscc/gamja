@@ -255,14 +255,13 @@ where
         })
     }
 
-    /// Resolve a target function's execution role ARN and timeout for ESM polling.
-    pub(crate) async fn resolve_execution_role(
+    /// Resolve a pinned target function snapshot for ESM queue access and invocation.
+    pub(crate) async fn resolve_esm_snapshot(
         &self,
         ns: &str,
         target: &FunctionTarget,
-    ) -> FunctionResult<(String, u32)> {
-        let snap = self.resolve(ns, target).await?;
-        Ok((snap.settings.role_arn, snap.settings.timeout_secs))
+    ) -> FunctionResult<super::FunctionSnapshot> {
+        self.resolve(ns, target).await
     }
 
     /// Best-effort hygiene on `DeleteFunction`: transition enabled ESMs targeting the deleted

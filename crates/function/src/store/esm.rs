@@ -3,8 +3,8 @@
 
 use async_trait::async_trait;
 use contracts::table::{
-    AttributeValue, DeleteItemReq, GetItemReq, Item, KeyCondition, PutItemReq, QueryReq,
-    ReturnValues, TransactWriteAction, platform_specs::ESM_BY_POLL_STATE_INDEX,
+    AttributeValue, ConditionExpr, GetItemReq, Item, KeyCondition, PutItemReq, QueryReq,
+    ReturnValues, TransactWriteAction, TransactWriteReq, platform_specs::ESM_BY_POLL_STATE_INDEX,
 };
 
 use super::{
@@ -23,7 +23,26 @@ use crate::{
 const POLL_STATE_ATTR: &str = "poll_state";
 const LEASE_OWNER_ATTR: &str = "lease_owner";
 const LEASE_EXPIRES_ATTR: &str = "lease_expires_at_ms";
+const CLAIM_OWNER_ATTR: &str = "owner_uuid";
 const MAX_QUERY_LIMIT: usize = 512;
+
+fn esm_pair_key(event_source_arn: &str, function_arn: &str) -> String {
+    format!("{event_source_arn}|{function_arn}")
+}
+
+fn claim_owner_condition(owner_uuid: &str) -> ConditionExpr {
+    ConditionExpr {
+        expression: "#owner = :owner".into(),
+        expr_attr_names: [("#owner".into(), CLAIM_OWNER_ATTR.into())].into(),
+        expr_attr_values: [(":owner".into(), AttributeValue::S(owner_uuid.into()))].into(),
+    }
+}
+
+fn duplicate_esm_error(event_source_arn: &str, function_arn: &str) -> FunctionError {
+    FunctionError::ResourceConflict(format!(
+        "An event source mapping already exists for {event_source_arn} and {function_arn}"
+    ))
+}
 
 struct EsmRow {
     row: Row<EventSourceMappingRecord>,
@@ -112,40 +131,32 @@ impl PlatformFunctionMetadataStore {
             .transpose()
     }
 
-    fn has_duplicate_active_esm(
-        &self,
-        namespace: &str,
-        event_source_arn: &str,
-        function_arn: &str,
-        exclude_uuid: Option<&str>,
-    ) -> FunctionResult<bool> {
-        let mut marker: Option<String> = None;
-        loop {
-            let page = self
-                .event_source_mappings
-                .page::<EventSourceMappingRecord>(
-                    &self.client,
-                    namespace,
-                    marker.as_deref(),
-                    100,
-                    |r| {
-                        r.state != EventSourceMappingState::Deleting
-                            && r.event_source_arn == event_source_arn
-                            && r.function_arn == function_arn
-                            && exclude_uuid.is_none_or(|ex| r.uuid != ex)
-                    },
-                )?;
-            if !page.items.is_empty() {
-                return Ok(true);
-            }
-            if !page.has_more {
-                return Ok(false);
-            }
-            marker = page.items.last().map(|r| r.uuid.clone());
-            if marker.is_none() {
-                return Ok(false);
-            }
-        }
+    fn claim_item(&self, namespace: &str, pair_key: &str, owner_uuid: &str) -> Item {
+        let mut item = Item::new();
+        item.insert("namespace".into(), AttributeValue::S(namespace.into()));
+        item.insert("pair_key".into(), AttributeValue::S(pair_key.into()));
+        item.insert(
+            CLAIM_OWNER_ATTR.into(),
+            AttributeValue::S(owner_uuid.into()),
+        );
+        item
+    }
+
+    fn claim_exists(&self, namespace: &str, pair_key: &str) -> FunctionResult<bool> {
+        let key = self.event_source_mapping_claims.key(namespace, pair_key);
+        Ok(self
+            .client
+            .tables()
+            .get_item(&GetItemReq {
+                table_id: self.event_source_mapping_claims.id,
+                key,
+                consistent_read: true,
+                projection_expr: None,
+                expr_attr_names: Default::default(),
+            })
+            .map_err(service_error)?
+            .item
+            .is_some())
     }
 
     fn create_esm_sync(
@@ -153,24 +164,27 @@ impl PlatformFunctionMetadataStore {
         record: &EventSourceMappingRecord,
     ) -> FunctionResult<EventSourceMappingRecord> {
         let fn_key = FunctionKey::new(&record.namespace, &record.function_name);
+        let pair_key = esm_pair_key(&record.event_source_arn, &record.function_arn);
         self.retry(|| {
             let parent = self.require_function(&fn_key)?;
-            if self.has_duplicate_active_esm(
-                &record.namespace,
-                &record.event_source_arn,
-                &record.function_arn,
-                None,
-            )? {
-                return Err(FunctionError::ResourceConflict(format!(
-                    "An event source mapping already exists for {} and {}",
-                    record.event_source_arn, record.function_arn
-                )));
+            if self.claim_exists(&record.namespace, &pair_key)? {
+                return Err(duplicate_esm_error(
+                    &record.event_source_arn,
+                    &record.function_arn,
+                ));
             }
-            let actions = vec![TransactWriteAction::Put {
-                table_id: self.event_source_mappings.id,
-                item: self.esm_item(record, &EsmLease::default())?,
-                condition: Some(self.event_source_mappings.existence(false)),
-            }];
+            let actions = vec![
+                TransactWriteAction::Put {
+                    table_id: self.event_source_mapping_claims.id,
+                    item: self.claim_item(&record.namespace, &pair_key, &record.uuid),
+                    condition: Some(self.event_source_mapping_claims.existence(false)),
+                },
+                TransactWriteAction::Put {
+                    table_id: self.event_source_mappings.id,
+                    item: self.esm_item(record, &EsmLease::default())?,
+                    condition: Some(self.event_source_mappings.existence(false)),
+                },
+            ];
             let parent = self.replace_parent(&fn_key, &parent, &parent.record)?;
             Ok(self.transact(actions, parent)?.then(|| record.clone()))
         })
@@ -185,25 +199,56 @@ impl PlatformFunctionMetadataStore {
             .read_esm_row(&record.namespace, &record.uuid)?
             .ok_or_else(|| not_found("EventSourceMapping", &record.uuid))?;
         old.row.record.check_revision(expected_revision_id)?;
-        if record.function_arn != old.row.record.function_arn
-            && self.has_duplicate_active_esm(
-                &record.namespace,
-                &record.event_source_arn,
-                &record.function_arn,
-                Some(&record.uuid),
-            )?
-        {
-            return Err(FunctionError::ResourceConflict(format!(
-                "An event source mapping already exists for {} and {}",
-                record.event_source_arn, record.function_arn
-            )));
+        // Preserve lease ownership across disable so a running batch finishes draining
+        // and explicitly releases the lease before another owner can take over.
+        let item = self.esm_item(record, &old.lease)?;
+        if record.function_arn != old.row.record.function_arn {
+            let old_pair = esm_pair_key(
+                &old.row.record.event_source_arn,
+                &old.row.record.function_arn,
+            );
+            let new_pair = esm_pair_key(&record.event_source_arn, &record.function_arn);
+            if self.claim_exists(&record.namespace, &new_pair)? {
+                return Err(duplicate_esm_error(
+                    &record.event_source_arn,
+                    &record.function_arn,
+                ));
+            }
+            let req = TransactWriteReq {
+                client_request_token: None,
+                items: vec![
+                    TransactWriteAction::Delete {
+                        table_id: self.event_source_mapping_claims.id,
+                        key: self
+                            .event_source_mapping_claims
+                            .key(&record.namespace, &old_pair),
+                        condition: Some(claim_owner_condition(&record.uuid)),
+                    },
+                    TransactWriteAction::Put {
+                        table_id: self.event_source_mapping_claims.id,
+                        item: self.claim_item(&record.namespace, &new_pair, &record.uuid),
+                        condition: Some(self.event_source_mapping_claims.existence(false)),
+                    },
+                    TransactWriteAction::Put {
+                        table_id: self.event_source_mappings.id,
+                        item,
+                        condition: Some(old.row.cas(expected_revision_id)),
+                    },
+                ],
+            };
+            if retry_item_lock(|| self.client.tables().transact_write(&req))? {
+                return Ok(record.clone());
+            }
+            if self.claim_exists(&record.namespace, &new_pair)? {
+                return Err(duplicate_esm_error(
+                    &record.event_source_arn,
+                    &record.function_arn,
+                ));
+            }
+            return Err(FunctionError::PreconditionFailed(
+                "The Revision Id provided does not match the latest Revision Id".into(),
+            ));
         }
-        let lease = if record.state == EventSourceMappingState::Enabled {
-            old.lease
-        } else {
-            EsmLease::default()
-        };
-        let item = self.esm_item(record, &lease)?;
         let req = PutItemReq {
             table_id: self.event_source_mappings.id,
             item,
@@ -229,14 +274,29 @@ impl PlatformFunctionMetadataStore {
             let old = self
                 .read_esm_row(namespace, uuid)?
                 .ok_or_else(|| not_found("EventSourceMapping", uuid))?;
-            let req = DeleteItemReq {
-                table_id: self.event_source_mappings.id,
-                key: key.clone(),
-                condition: Some(old.row.cas(&old.row.record.revision_id)),
-                return_values: ReturnValues::None,
+            let pair_key = esm_pair_key(
+                &old.row.record.event_source_arn,
+                &old.row.record.function_arn,
+            );
+            let req = TransactWriteReq {
+                client_request_token: None,
+                items: vec![
+                    TransactWriteAction::Delete {
+                        table_id: self.event_source_mappings.id,
+                        key: key.clone(),
+                        condition: Some(old.row.cas(&old.row.record.revision_id)),
+                    },
+                    TransactWriteAction::Delete {
+                        table_id: self.event_source_mapping_claims.id,
+                        key: self.event_source_mapping_claims.key(namespace, &pair_key),
+                        condition: Some(claim_owner_condition(uuid)),
+                    },
+                ],
             };
-            Ok(retry_item_lock(|| self.client.tables().delete_item(&req))?
-                .then_some(old.row.record))
+            Ok(
+                retry_item_lock(|| self.client.tables().transact_write(&req))?
+                    .then_some(old.row.record),
+            )
         })
     }
 

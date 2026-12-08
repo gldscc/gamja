@@ -41,6 +41,9 @@ const SQS_JSON_CONTENT_TYPE: HeaderValue = HeaderValue::from_static("application
 const SQS_RECEIVE_TARGET: HeaderValue = HeaderValue::from_static("AmazonSQS.ReceiveMessage");
 const SQS_DELETE_BATCH_TARGET: HeaderValue =
     HeaderValue::from_static("AmazonSQS.DeleteMessageBatch");
+const SQS_GET_ATTRIBUTES_TARGET: HeaderValue =
+    HeaderValue::from_static("AmazonSQS.GetQueueAttributes");
+const MAX_VISIBILITY_TIMEOUT_SECS: u64 = 43_200;
 
 /// Runtime capability required by [`SqsEventSourcePoller`] to assume execution credentials and
 /// call `gw-sqs` over the internal platform bridge.
@@ -171,9 +174,9 @@ where
                 };
             }
         };
-        let (role_arn, timeout_secs) = match self
+        let snapshot = match self
             .service
-            .resolve_execution_role(&mapping.namespace, &target)
+            .resolve_esm_snapshot(&mapping.namespace, &target)
             .await
         {
             Ok(info) => info,
@@ -192,14 +195,18 @@ where
             }
         };
 
+        let required_visibility_secs = self.required_visibility_secs(
+            mapping.maximum_batching_window_in_seconds,
+            snapshot.settings.timeout_secs,
+        );
         let creds = match self
             .service
             .runtime()
             .assume_execution_credentials(
                 &mapping.namespace,
                 &mapping.function_name,
-                &role_arn,
-                timeout_secs,
+                &snapshot.settings.role_arn,
+                required_visibility_secs,
             )
             .await
         {
@@ -215,8 +222,14 @@ where
         };
 
         let queue_url = format!("/{queue_ns}/{queue_name}");
+        let queue_visibility_secs = self
+            .fetch_queue_visibility_timeout(&queue_url, &mapping.event_source_arn, &creds, cancel)
+            .await;
+        let visibility_timeout_secs = queue_visibility_secs
+            .unwrap_or(0)
+            .max(required_visibility_secs);
         let messages = match self
-            .receive_batch(mapping, &queue_url, &creds, cancel)
+            .receive_batch(mapping, &queue_url, &creds, visibility_timeout_secs, cancel)
             .await
         {
             Ok(msgs) => msgs,
@@ -234,9 +247,10 @@ where
         let request_id = crate::new_uuid_v4().unwrap_or_else(|_| mapping.uuid.clone());
         let invoke_out = self
             .service
-            .invoke(
+            .invoke_snapshot(
                 &mapping.namespace,
                 &target,
+                snapshot,
                 InvokeInput {
                     request_id,
                     invocation_type: InvocationType::RequestResponse,
@@ -312,11 +326,52 @@ where
     C: CodeBundleStore,
     R: SqsPollerRuntime,
 {
+    fn required_visibility_secs(&self, batching_window_secs: u32, invoke_timeout_secs: u32) -> u32 {
+        let settle_buffer = self.config.delete_timeout.as_secs().max(5);
+        (u64::from(batching_window_secs) + u64::from(invoke_timeout_secs) + settle_buffer)
+            .clamp(1, MAX_VISIBILITY_TIMEOUT_SECS) as u32
+    }
+
+    async fn fetch_queue_visibility_timeout(
+        &self,
+        queue_url: &str,
+        queue_arn: &str,
+        creds: &Arc<TemporaryCredentials>,
+        cancel: &CancellationToken,
+    ) -> Option<u32> {
+        let body = serde_json::to_vec(&json!({
+            "QueueUrl": queue_url,
+            "AttributeNames": ["VisibilityTimeout"],
+        }))
+        .ok()?;
+        let resp = self
+            .call_sqs(
+                SqsCall {
+                    target: SQS_GET_ATTRIBUTES_TARGET,
+                    op_name: "GetQueueAttributes",
+                    queue_arn,
+                    body: Bytes::from(body),
+                    creds,
+                    timeout: self.config.http_timeout_buffer,
+                },
+                cancel,
+            )
+            .await
+            .ok()??;
+        let parsed: Value = serde_json::from_slice(&resp.body).ok()?;
+        parsed
+            .get("Attributes")
+            .and_then(|a| a.get("VisibilityTimeout"))
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<u32>().ok())
+    }
+
     async fn receive_batch(
         &self,
         mapping: &EventSourceMappingRecord,
         queue_url: &str,
         creds: &Arc<TemporaryCredentials>,
+        visibility_timeout_secs: u32,
         cancel: &CancellationToken,
     ) -> Result<Vec<SqsWireMessage>, String> {
         let target_size = mapping.batch_size.clamp(1, 10) as usize;
@@ -324,11 +379,14 @@ where
         let first_wait = self.config.max_wait_time_secs.min(MAX_WAIT_TIME_SECS);
         let mut batch = self
             .receive_once(
-                queue_url,
-                &mapping.event_source_arn,
-                creds,
-                target_size,
-                first_wait,
+                ReceiveOnceReq {
+                    queue_url,
+                    queue_arn: &mapping.event_source_arn,
+                    creds,
+                    max_messages: target_size,
+                    wait_secs: first_wait,
+                    visibility_timeout_secs,
+                },
                 cancel,
             )
             .await?;
@@ -351,11 +409,14 @@ where
                 .min(u64::from(MAX_WAIT_TIME_SECS)) as u32;
             let more = self
                 .receive_once(
-                    queue_url,
-                    &mapping.event_source_arn,
-                    creds,
-                    target_size - batch.len(),
-                    wait_secs,
+                    ReceiveOnceReq {
+                        queue_url,
+                        queue_arn: &mapping.event_source_arn,
+                        creds,
+                        max_messages: target_size - batch.len(),
+                        wait_secs,
+                        visibility_timeout_secs,
+                    },
                     cancel,
                 )
                 .await?;
@@ -375,32 +436,30 @@ where
 
     async fn receive_once(
         &self,
-        queue_url: &str,
-        queue_arn: &str,
-        creds: &Arc<TemporaryCredentials>,
-        max_messages: usize,
-        wait_secs: u32,
+        req: ReceiveOnceReq<'_>,
         cancel: &CancellationToken,
     ) -> Result<Vec<SqsWireMessage>, String> {
         let body = serde_json::to_vec(&json!({
-            "QueueUrl": queue_url,
+            "QueueUrl": req.queue_url,
             "AttributeNames": ["All"],
             "MessageSystemAttributeNames": ["All"],
             "MessageAttributeNames": ["All"],
-            "MaxNumberOfMessages": max_messages.clamp(1, 10),
-            "WaitTimeSeconds": wait_secs.min(MAX_WAIT_TIME_SECS),
+            "MaxNumberOfMessages": req.max_messages.clamp(1, 10),
+            "WaitTimeSeconds": req.wait_secs.min(MAX_WAIT_TIME_SECS),
+            "VisibilityTimeout": req.visibility_timeout_secs,
         }))
         .map_err(|e| format!("PROBLEM: Encode ReceiveMessage failed: {e}"))?;
 
-        let timeout = Duration::from_secs(u64::from(wait_secs)) + self.config.http_timeout_buffer;
+        let timeout =
+            Duration::from_secs(u64::from(req.wait_secs)) + self.config.http_timeout_buffer;
         let resp = self
             .call_sqs(
                 SqsCall {
                     target: SQS_RECEIVE_TARGET,
                     op_name: "ReceiveMessage",
-                    queue_arn,
+                    queue_arn: req.queue_arn,
                     body: Bytes::from(body),
-                    creds,
+                    creds: req.creds,
                     timeout,
                 },
                 cancel,
@@ -514,6 +573,15 @@ where
             resp.status.as_u16()
         ))
     }
+}
+
+struct ReceiveOnceReq<'a> {
+    queue_url: &'a str,
+    queue_arn: &'a str,
+    creds: &'a Arc<TemporaryCredentials>,
+    max_messages: usize,
+    wait_secs: u32,
+    visibility_timeout_secs: u32,
 }
 
 struct SqsCall<'a> {

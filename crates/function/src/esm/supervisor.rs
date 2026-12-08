@@ -2,8 +2,8 @@
 //! bounded concurrency, exponential error backoff, and clean shutdown drain.
 
 use super::{
-    poller::{EventSourcePoller, PollOutcome},
-    record::EventSourceMappingRecord,
+    poller::EventSourcePoller,
+    worker::{WorkerState, run_esm_worker},
 };
 use crate::ports::{EsmLeaseRequest, EventSourceMappingStore};
 use model::time::now_ms;
@@ -13,14 +13,15 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::watch,
-    task::{JoinHandle, JoinSet},
+    sync::{oneshot, watch},
+    task::JoinHandle,
+    time::Instant,
 };
 use tokio_util::sync::CancellationToken;
 
 const COMPONENT: &str = "gamja-function-esm";
-const DEFAULT_ESM_CONCURRENCY: usize = 2;
 const ENABLED_PAGE_SIZE: usize = 100;
+const FORCE_ABORT_GRACE: Duration = Duration::from_millis(50);
 
 /// Tuning knobs for [`EsmSupervisor`].
 #[derive(Clone, Debug)]
@@ -52,18 +53,67 @@ impl EsmSupervisorConfig {
     }
 }
 
+struct AbortOnDrop(Option<JoinHandle<()>>);
+
+impl AbortOnDrop {
+    fn new(handle: JoinHandle<()>) -> Self {
+        Self(Some(handle))
+    }
+
+    fn is_finished(&self) -> bool {
+        self.0.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
+    async fn join(mut self) {
+        if let Some(handle) = self.0.take() {
+            let _ = handle.await;
+        }
+    }
+
+    async fn join_mut(&mut self) {
+        if let Some(handle) = self.0.as_mut() {
+            let _ = handle.await;
+        }
+        self.0 = None;
+    }
+
+    async fn abort_and_join(mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+            let _ = handle.await;
+        }
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
 struct ActiveWorker {
     namespace: String,
     uuid: String,
     cancel: CancellationToken,
-    config_tx: watch::Sender<EventSourceMappingRecord>,
-    handle: JoinHandle<()>,
+    config_tx: watch::Sender<WorkerState>,
+    lease_expires_at_ms: u64,
+    handle: AbortOnDrop,
+}
+
+struct DrainingWorker {
+    namespace: String,
+    uuid: String,
+    release_lease: bool,
+    handle: AbortOnDrop,
 }
 
 /// Running ESM supervisor task with graceful cancellation and batch drain.
 pub struct EsmSupervisor {
     cancel: CancellationToken,
-    handle: JoinHandle<()>,
+    shutdown_tx: Option<oneshot::Sender<Duration>>,
+    handle: AbortOnDrop,
 }
 
 impl EsmSupervisor {
@@ -77,22 +127,30 @@ impl EsmSupervisor {
     {
         let cancel = CancellationToken::new();
         let loop_cancel = cancel.clone();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let handle = tokio::spawn(async move {
-            supervise_loop(store, pollers, config, loop_cancel).await;
+            supervise_loop(store, pollers, config, loop_cancel, shutdown_rx).await;
         });
-        Self { cancel, handle }
+        Self {
+            cancel,
+            shutdown_tx: Some(shutdown_tx),
+            handle: AbortOnDrop::new(handle),
+        }
     }
 
     /// Stop discovering new ESMs, cancel all active pollers, drain in-flight batches, and release leases.
     pub async fn shutdown(mut self, timeout: Duration) {
-        self.cancel.cancel();
-        if tokio::time::timeout(timeout, &mut self.handle)
-            .await
-            .is_err()
-        {
-            self.handle.abort();
-            let _ = self.handle.await;
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(timeout);
         }
+        self.cancel.cancel();
+        self.handle.join_mut().await;
+    }
+}
+
+impl Drop for EsmSupervisor {
+    fn drop(&mut self) {
+        self.cancel.cancel();
     }
 }
 
@@ -101,22 +159,19 @@ async fn supervise_loop<S>(
     pollers: Vec<Arc<dyn EventSourcePoller>>,
     config: EsmSupervisorConfig,
     cancel: CancellationToken,
+    mut shutdown_rx: oneshot::Receiver<Duration>,
 ) where
     S: EventSourceMappingStore,
 {
-    let mut workers: HashMap<(String, String), ActiveWorker> = HashMap::new();
-    let lease_ttl_ms = config.lease_ttl.as_millis().max(100) as u64;
+    let mut state = SupervisorState {
+        workers: HashMap::new(),
+        draining: HashMap::new(),
+        force_abort: CancellationToken::new(),
+        lease_ttl_ms: config.lease_ttl.as_millis().max(100) as u64,
+    };
 
     loop {
-        reconcile_once(
-            &store,
-            &pollers,
-            &config,
-            lease_ttl_ms,
-            &cancel,
-            &mut workers,
-        )
-        .await;
+        reconcile_once(&store, &pollers, &config, &cancel, &mut state).await;
         tokio::select! {
             biased;
             () = cancel.cancelled() => break,
@@ -124,15 +179,112 @@ async fn supervise_loop<S>(
         }
     }
 
-    // Graceful shutdown: cancel every per-ESM worker, wait for active batches to drain, release leases.
-    for worker in workers.values() {
+    let timeout = shutdown_rx.try_recv().unwrap_or(Duration::ZERO);
+    for (key, worker) in state.workers.drain() {
         worker.cancel.cancel();
+        state.draining.insert(
+            key,
+            DrainingWorker {
+                namespace: worker.namespace,
+                uuid: worker.uuid,
+                release_lease: true,
+                handle: worker.handle,
+            },
+        );
     }
-    for (_, worker) in workers {
-        let _ = worker.handle.await;
-        let _ = store
-            .release_esm_lease(&worker.namespace, &worker.uuid, &config.owner_id)
-            .await;
+
+    let deadline = Instant::now() + timeout;
+    let mut remaining_workers: Vec<DrainingWorker> = state.draining.into_values().collect();
+    let mut forced = false;
+    for mut worker in remaining_workers.drain(..) {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if !forced
+            && !rem.is_zero()
+            && tokio::time::timeout(rem, worker.handle.join_mut())
+                .await
+                .is_ok()
+        {
+            if worker.release_lease {
+                let _ = store
+                    .release_esm_lease(&worker.namespace, &worker.uuid, &config.owner_id)
+                    .await;
+            }
+            continue;
+        }
+        if !forced {
+            forced = true;
+            state.force_abort.cancel();
+        }
+        if tokio::time::timeout(FORCE_ABORT_GRACE, worker.handle.join_mut())
+            .await
+            .is_err()
+        {
+            worker.handle.abort_and_join().await;
+        }
+    }
+}
+
+struct SupervisorState {
+    workers: HashMap<(String, String), ActiveWorker>,
+    draining: HashMap<(String, String), DrainingWorker>,
+    force_abort: CancellationToken,
+    lease_ttl_ms: u64,
+}
+
+fn start_draining(
+    key: (String, String),
+    worker: ActiveWorker,
+    release_lease: bool,
+    draining: &mut HashMap<(String, String), DrainingWorker>,
+) {
+    worker.cancel.cancel();
+    draining.insert(
+        key,
+        DrainingWorker {
+            namespace: worker.namespace,
+            uuid: worker.uuid,
+            release_lease,
+            handle: worker.handle,
+        },
+    );
+}
+
+async fn reap_finished_draining<S: EventSourceMappingStore>(
+    store: &Arc<S>,
+    owner_id: &str,
+    draining: &mut HashMap<(String, String), DrainingWorker>,
+) {
+    let finished: Vec<(String, String)> = draining
+        .iter()
+        .filter(|(_, w)| w.handle.is_finished())
+        .map(|(k, _)| k.clone())
+        .collect();
+    for key in finished {
+        if let Some(worker) = draining.remove(&key) {
+            worker.handle.join().await;
+            if worker.release_lease {
+                let _ = store
+                    .release_esm_lease(&worker.namespace, &worker.uuid, owner_id)
+                    .await;
+            }
+        }
+    }
+}
+
+fn fence_expired_workers(
+    now: u64,
+    workers: &mut HashMap<(String, String), ActiveWorker>,
+    draining: &mut HashMap<(String, String), DrainingWorker>,
+) {
+    let expired: Vec<(String, String)> = workers
+        .iter()
+        .filter(|(_, w)| now >= w.lease_expires_at_ms)
+        .map(|(k, _)| k.clone())
+        .collect();
+    for key in expired {
+        if let Some(worker) = workers.remove(&key) {
+            start_draining(key, worker, false, draining);
+        }
     }
 }
 
@@ -140,13 +292,16 @@ async fn reconcile_once<S>(
     store: &Arc<S>,
     pollers: &[Arc<dyn EventSourcePoller>],
     config: &EsmSupervisorConfig,
-    lease_ttl_ms: u64,
     root_cancel: &CancellationToken,
-    workers: &mut HashMap<(String, String), ActiveWorker>,
+    state: &mut SupervisorState,
 ) where
     S: EventSourceMappingStore,
 {
-    // Reap any workers that already exited.
+    let workers = &mut state.workers;
+    let draining = &mut state.draining;
+    let lease_ttl_ms = state.lease_ttl_ms;
+    let force_abort = &state.force_abort;
+    reap_finished_draining(store, &config.owner_id, draining).await;
     workers.retain(|_, w| !w.handle.is_finished());
 
     let enabled = match list_all_enabled(store).await {
@@ -157,6 +312,7 @@ async fn reconcile_once<S>(
                 "failed to list enabled event source mappings",
                 &[model::log::Field::str("error", err.detail())],
             );
+            fence_expired_workers(now_ms(), workers, draining);
             return;
         }
     };
@@ -181,8 +337,7 @@ async fn reconcile_once<S>(
             continue;
         };
 
-        if let Some(worker) = workers.get(&key) {
-            // Renew lease and push any config update.
+        if let Some(worker) = workers.get_mut(&key) {
             match store
                 .acquire_or_renew_esm_lease(EsmLeaseRequest {
                     namespace: &ns,
@@ -194,13 +349,16 @@ async fn reconcile_once<S>(
                 .await
             {
                 Ok(Some(fresh)) => {
-                    let _ = worker.config_tx.send(fresh);
+                    let expires_at = now.saturating_add(lease_ttl_ms);
+                    worker.lease_expires_at_ms = expires_at;
+                    let _ = worker.config_tx.send(WorkerState {
+                        record: fresh,
+                        lease_expires_at_ms: expires_at,
+                    });
                 }
                 Ok(None) => {
-                    // Lease lost or ESM disabled/deleted; stop worker immediately.
                     if let Some(removed) = workers.remove(&key) {
-                        removed.cancel.cancel();
-                        let _ = removed.handle.await;
+                        start_draining(key, removed, true, draining);
                     }
                 }
                 Err(err) => {
@@ -212,12 +370,17 @@ async fn reconcile_once<S>(
                             model::log::Field::str("error", err.detail()),
                         ],
                     );
+                    if now_ms() >= worker.lease_expires_at_ms
+                        && let Some(removed) = workers.remove(&key)
+                    {
+                        start_draining(key, removed, false, draining);
+                    }
                 }
             }
             continue;
         }
 
-        if !leased.lease.is_available_for(&config.owner_id, now) {
+        if draining.contains_key(&key) || !leased.lease.is_available_for(&config.owner_id, now) {
             continue;
         }
         let acquired = match store
@@ -245,14 +408,19 @@ async fn reconcile_once<S>(
             }
         };
 
+        let expires_at = now.saturating_add(lease_ttl_ms);
         let worker_cancel = root_cancel.child_token();
-        let (config_tx, config_rx) = watch::channel(acquired);
+        let (config_tx, config_rx) = watch::channel(WorkerState {
+            record: acquired,
+            lease_expires_at_ms: expires_at,
+        });
         let handle = tokio::spawn(run_esm_worker(
             Arc::clone(store),
             poller,
             config_rx,
             config.clone(),
             worker_cancel.clone(),
+            force_abort.clone(),
         ));
         workers.insert(
             key,
@@ -261,12 +429,13 @@ async fn reconcile_once<S>(
                 uuid,
                 cancel: worker_cancel,
                 config_tx,
-                handle,
+                lease_expires_at_ms: expires_at,
+                handle: AbortOnDrop::new(handle),
             },
         );
     }
 
-    // Stop any worker whose ESM is no longer Enabled (disabled or deleted).
+    // Drain any worker whose ESM is no longer Enabled (disabled or deleted) without blocking reconciliation.
     let stale_keys: Vec<(String, String)> = workers
         .keys()
         .filter(|k| !active_keys.contains(*k))
@@ -274,11 +443,7 @@ async fn reconcile_once<S>(
         .collect();
     for key in stale_keys {
         if let Some(worker) = workers.remove(&key) {
-            worker.cancel.cancel();
-            let _ = worker.handle.await;
-            let _ = store
-                .release_esm_lease(&worker.namespace, &worker.uuid, &config.owner_id)
-                .await;
+            start_draining(key, worker, true, draining);
         }
     }
 }
@@ -301,133 +466,6 @@ async fn list_all_enabled<S: EventSourceMappingStore>(
         match next {
             Some(m) => marker = Some(m),
             None => return Ok(all),
-        }
-    }
-}
-
-async fn run_esm_worker<S: EventSourceMappingStore>(
-    store: Arc<S>,
-    poller: Arc<dyn EventSourcePoller>,
-    config_rx: watch::Receiver<EventSourceMappingRecord>,
-    supervisor_cfg: EsmSupervisorConfig,
-    cancel: CancellationToken,
-) {
-    let mut in_flight: JoinSet<PollOutcome> = JoinSet::new();
-    let mut backoff = Duration::ZERO;
-    let mut last_recorded_result = config_rx.borrow().last_processing_result.clone();
-
-    while !cancel.is_cancelled() {
-        let mapping = config_rx.borrow().clone();
-        let max_conc = effective_concurrency(&mapping, supervisor_cfg.node_max_concurrency);
-
-        // Spawn up to `max_conc` concurrent pollers when not in error backoff.
-        if backoff.is_zero() {
-            while in_flight.len() < max_conc && !cancel.is_cancelled() {
-                let poller = Arc::clone(&poller);
-                let mapping = mapping.clone();
-                let task_cancel = cancel.clone();
-                in_flight.spawn(async move { poller.poll_once(&mapping, &task_cancel).await });
-            }
-        }
-
-        if !backoff.is_zero() {
-            tokio::select! {
-                biased;
-                () = cancel.cancelled() => break,
-                Some(res) = in_flight.join_next(), if !in_flight.is_empty() => {
-                    if let Ok(outcome) = res {
-                        handle_outcome(
-                            &store,
-                            &mapping,
-                            outcome,
-                            &supervisor_cfg,
-                            &mut backoff,
-                            &mut last_recorded_result,
-                        )
-                        .await;
-                    }
-                }
-                () = tokio::time::sleep(backoff) => {
-                    backoff = Duration::ZERO;
-                }
-            }
-            continue;
-        }
-
-        tokio::select! {
-            biased;
-            () = cancel.cancelled() => break,
-            Some(res) = in_flight.join_next() => {
-                if let Ok(outcome) = res {
-                    handle_outcome(
-                        &store,
-                        &mapping,
-                        outcome,
-                        &supervisor_cfg,
-                        &mut backoff,
-                        &mut last_recorded_result,
-                    )
-                    .await;
-                }
-            }
-        }
-    }
-
-    // Drain active batches cleanly before exiting.
-    while in_flight.join_next().await.is_some() {}
-}
-
-fn effective_concurrency(mapping: &EventSourceMappingRecord, node_cap: usize) -> usize {
-    let requested = mapping
-        .maximum_concurrency
-        .map(|n| n as usize)
-        .unwrap_or(DEFAULT_ESM_CONCURRENCY);
-    requested.clamp(1, node_cap.max(1))
-}
-
-async fn handle_outcome<S: EventSourceMappingStore>(
-    store: &Arc<S>,
-    mapping: &EventSourceMappingRecord,
-    outcome: PollOutcome,
-    cfg: &EsmSupervisorConfig,
-    backoff: &mut Duration,
-    last_recorded_result: &mut String,
-) {
-    match outcome {
-        PollOutcome::Idle => {
-            *backoff = Duration::ZERO;
-        }
-        PollOutcome::Processed { processing_result } => {
-            *backoff = Duration::ZERO;
-            if *last_recorded_result != processing_result {
-                let _ = store
-                    .update_esm_processing_result(
-                        &mapping.namespace,
-                        &mapping.uuid,
-                        &processing_result,
-                        now_ms(),
-                    )
-                    .await;
-                *last_recorded_result = processing_result;
-            }
-        }
-        PollOutcome::Error { processing_result } => {
-            *backoff = if backoff.is_zero() {
-                cfg.initial_backoff
-            } else {
-                (*backoff * 2).min(cfg.max_backoff)
-            };
-            if *last_recorded_result != processing_result {
-                let _ = store
-                    .update_esm_processing_result(
-                        &mapping.namespace,
-                        &mapping.uuid,
-                        &processing_result,
-                        now_ms(),
-                    )
-                    .await;
-                *last_recorded_result = processing_result;
-            }
         }
     }
 }

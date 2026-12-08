@@ -5,6 +5,8 @@
 mod async_invoke;
 #[path = "e2e_function/defenses.rs"]
 mod defenses;
+#[path = "e2e_function/esm_authz.rs"]
+mod esm_authz;
 #[path = "e2e_function/s3_code.rs"]
 mod s3_code;
 #[path = "e2e_function/support.rs"]

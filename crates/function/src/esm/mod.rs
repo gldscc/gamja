@@ -6,6 +6,7 @@ pub mod record;
 pub mod sqs;
 pub mod sqs_codec;
 pub mod supervisor;
+mod worker;
 
 pub use poller::{EventSourcePoller, PollOutcome};
 pub use record::{
