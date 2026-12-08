@@ -26,7 +26,8 @@ use std::{
 };
 use transport::{
     ControllerClient, ControllerHandler, ControllerHttpRequest, ControllerHttpResponse,
-    MultiplexServices, RpcServiceExtension, ServerConfig, ServerHandle, start_multiplex_tls,
+    MultiplexServices, PreboundListener, RpcServiceExtension, ServerConfig, ServerHandle,
+    start_multiplex_tls,
 };
 
 pub fn de<T: serde::de::DeserializeOwned>(s: &str) -> T {
@@ -101,8 +102,8 @@ fn base_cfg(
     peers: Vec<ControllerPeerConfig>,
 ) -> ControllerConfig {
     serde_json::from_str(&format!(
-        r#"{{"cluster_id":"{cid}","group_id":"{}","replica_id":"{}","node_id":"{name}","bind":"127.0.0.1:{port}","advertise_addr":"https://127.0.0.1:{port}","metrics_bind":"127.0.0.1:{}","state_dir":{},"peers":{},"cert_dns_names":["localhost","{name}.gamja.local"],"cert_ip_addrs":["127.0.0.1"]}}"#,
-        gid.to_hex(), rid.to_hex(), free_port(), serde_json::to_string(&root.join(name)).unwrap(), serde_json::to_string(&peers).unwrap()
+        r#"{{"cluster_id":"{cid}","group_id":"{}","replica_id":"{}","node_id":"{name}","bind":"127.0.0.1:{port}","advertise_addr":"https://127.0.0.1:{port}","metrics_bind":"127.0.0.1:0","state_dir":{},"peers":{},"cert_dns_names":["localhost","{name}.gamja.local"],"cert_ip_addrs":["127.0.0.1"]}}"#,
+        gid.to_hex(), rid.to_hex(), serde_json::to_string(&root.join(name)).unwrap(), serde_json::to_string(&peers).unwrap()
     )).unwrap()
 }
 
@@ -126,9 +127,22 @@ pub fn build_single_node_cluster(
 pub fn build_three_node_cluster(
     root: &Path,
     cid: &str,
-) -> Result<(Vec<ControllerConfig>, ClusterInitOutput)> {
+) -> Result<(
+    Vec<ControllerConfig>,
+    Vec<PreboundListener>,
+    ClusterInitOutput,
+)> {
+    let listeners = vec![
+        PreboundListener::bind_loopback_ephemeral(false)?,
+        PreboundListener::bind_loopback_ephemeral(false)?,
+        PreboundListener::bind_loopback_ephemeral(false)?,
+    ];
     let (ports, names, ids) = (
-        [free_port(), free_port(), free_port()],
+        [
+            listeners[0].addr().port(),
+            listeners[1].addr().port(),
+            listeners[2].addr().port(),
+        ],
         ["ctrl-1", "ctrl-2", "ctrl-3"],
         [replica_id(1), replica_id(2), replica_id(3)],
     );
@@ -150,17 +164,26 @@ pub fn build_three_node_cluster(
         })
         .collect();
     let init = init_cluster(&cfgs)?;
-    Ok((cfgs, init))
+    Ok((cfgs, listeners, init))
 }
 
 pub type ThreeNodeCluster = (Vec<Option<ControllerNode>>, usize, Vec<String>, Vec<String>);
 
-pub fn start_three_nodes(configs: &[ControllerConfig]) -> Result<ThreeNodeCluster> {
+pub fn start_three_nodes(
+    configs: &[ControllerConfig],
+    listeners: Vec<PreboundListener>,
+) -> Result<ThreeNodeCluster> {
     let seeds: Vec<_> = configs.iter().map(|c| c.advertise_addr.clone()).collect();
     let nodes: Vec<Option<ControllerNode>> = configs
         .iter()
         .cloned()
-        .map(|c| Ok(Some(ControllerNode::start(c)?)))
+        .zip(listeners)
+        .map(|(c, listener)| {
+            Ok(Some(ControllerNode::start_with_listener(
+                c,
+                Some(listener),
+            )?))
+        })
         .collect::<Result<_>>()?;
     let ldr = wait_for_leader(&nodes, Duration::from_secs(5)).expect("leader");
     let f = (ldr + 1) % 3;
@@ -443,7 +466,7 @@ impl EnrolledMockAgent {
             services = services.with_extension(*ext)?;
         }
         let srv = start_multiplex_tls(
-            ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, free_port()))),
+            ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
             services,
             cert.cert_pem.as_bytes(),
             kp.key_pem.as_bytes(),

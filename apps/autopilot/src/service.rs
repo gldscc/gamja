@@ -26,6 +26,13 @@ pub use crate::dto::{
     alert_from_cloud_event,
 };
 
+pub(crate) fn validate_alert_record(alert: &AlertEvent) -> std::result::Result<(), &'static str> {
+    if alert.subject.trim().is_empty() || alert.event_type.trim().is_empty() {
+        return Err("autopilot ticket requires non-empty subject and event_type");
+    }
+    Ok(())
+}
+
 /// Thread-safe standalone Autopilot service coordinating `AutopilotEngine`, wait-free read
 /// snapshots (`ArcSwap`), and metrics without holding the engine lock across external LLM I/O.
 pub struct AutopilotService {
@@ -66,6 +73,28 @@ impl AutopilotService {
     ) -> Result<Self> {
         let llm_enabled = config.is_llm_enabled();
         let engine = AutopilotEngine::new(config, backend.clone()).map_err(Error::backend)?;
+        let initial_snapshot = Arc::new(AutopilotReadSnapshot::from_engine(&engine));
+        Ok(Self {
+            backend,
+            engine: Mutex::new(engine),
+            read_snapshot: ArcSwap::new(initial_snapshot),
+            metrics: AutopilotMetrics::new(llm_enabled),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_with_durability_for_test(
+        config: AutopilotConfig,
+        backend: Arc<dyn AutopilotRuntimeBackend>,
+        store: Arc<PlatformTableAutopilotStore>,
+    ) -> Result<Self> {
+        let llm_enabled = config.is_llm_enabled();
+        let engine = AutopilotEngine::with_durability(
+            config,
+            backend.clone(),
+            store as Arc<dyn AutopilotDurabilityPort>,
+        )
+        .map_err(Error::backend)?;
         let initial_snapshot = Arc::new(AutopilotReadSnapshot::from_engine(&engine));
         Ok(Self {
             backend,
@@ -124,19 +153,15 @@ impl AutopilotService {
         let cluster = cluster.to_owned();
         tokio::task::spawn_blocking(move || {
             let mut g = autopilot::MaintenanceConflictGuard::new();
-            backend.sync_maintenance_markers(&mut g, &cluster, ts_ms);
-            g
+            backend.sync_maintenance_markers(&mut g, &cluster, ts_ms)?;
+            Ok(g)
         })
         .await
-        .map_err(|_| Error::ResourceExhausted("maintenance sync worker failed".into()))
+        .map_err(|_| Error::ResourceExhausted("maintenance sync worker failed".into()))?
     }
 
     pub async fn ingest_alert(&self, alert: AlertEvent) -> Result<serde_json::Value> {
-        if alert.subject.trim().is_empty() || alert.event_type.trim().is_empty() {
-            return Err(Error::InvalidArgument(
-                "autopilot ticket requires non-empty subject and event_type".into(),
-            ));
-        }
+        validate_alert_record(&alert).map_err(|msg| Error::InvalidArgument(msg.into()))?;
 
         // Sync live controller `in_flight_maintenance` markers without holding the engine mutex across RPCs.
         let snapshot_guard = self

@@ -35,7 +35,9 @@ use tokio::{
     net::{TcpListener, TcpStream},
     sync::watch,
 };
-use transport::{bootstrap::agents_to_endpoints_with_groups, control::GroupPromotionResult};
+use transport::{
+    PreboundListener, bootstrap::agents_to_endpoints_with_groups, control::GroupPromotionResult,
+};
 use zeroize::Zeroizing;
 
 /// Deterministic directed TCP relay matrix simulating arbitrary asymmetric partitions
@@ -166,10 +168,20 @@ fn build_partitionable_three_node_cluster(
     cid: &str,
 ) -> Result<(
     Vec<ControllerConfig>,
+    [PreboundListener; 3],
     gamja_controller::config::ClusterInitOutput,
     PartitionProxyMatrix,
 )> {
-    let real_ports = [free_port(), free_port(), free_port()];
+    let listeners = [
+        PreboundListener::bind_loopback_ephemeral(false)?,
+        PreboundListener::bind_loopback_ephemeral(false)?,
+        PreboundListener::bind_loopback_ephemeral(false)?,
+    ];
+    let real_ports = [
+        listeners[0].addr().port(),
+        listeners[1].addr().port(),
+        listeners[2].addr().port(),
+    ];
     let names = ["ctrl-1", "ctrl-2", "ctrl-3"];
     let ids = [replica_id(1), replica_id(2), replica_id(3)];
     let matrix = PartitionProxyMatrix::start(real_ports);
@@ -185,13 +197,12 @@ fn build_partitionable_three_node_cluster(
                 })
                 .collect();
             let mut cfg: ControllerConfig = serde_json::from_str(&format!(
-                r#"{{"cluster_id":"{cid}","group_id":"{}","replica_id":"{}","node_id":"{}","bind":"127.0.0.1:{}","advertise_addr":"https://127.0.0.1:{}","metrics_bind":"127.0.0.1:{}","state_dir":{},"peers":{},"cert_dns_names":["localhost","{}.gamja.local"],"cert_ip_addrs":["127.0.0.1"]}}"#,
+                r#"{{"cluster_id":"{cid}","group_id":"{}","replica_id":"{}","node_id":"{}","bind":"127.0.0.1:{}","advertise_addr":"https://127.0.0.1:{}","metrics_bind":"127.0.0.1:0","state_dir":{},"peers":{},"cert_dns_names":["localhost","{}.gamja.local"],"cert_ip_addrs":["127.0.0.1"]}}"#,
                 group_id(19).to_hex(),
                 ids[i].to_hex(),
                 names[i],
                 real_ports[i],
                 real_ports[i],
-                free_port(),
                 serde_json::to_string(&root.join(names[i])).unwrap(),
                 serde_json::to_string(&peers).unwrap(),
                 names[i],
@@ -215,13 +226,13 @@ fn build_partitionable_three_node_cluster(
             })
             .collect();
     }
-    Ok((cfgs, init, matrix))
+    Ok((cfgs, listeners, init, matrix))
 }
 
 #[test]
 fn asymmetric_quorum_partition_forces_leader_step_down_failover_and_clean_rejoin() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let (configs, init, matrix) =
+    let (configs, listeners, init, matrix) =
         build_partitionable_three_node_cluster(dir.path(), "asym-partition-cluster")?;
     let wait_rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -230,7 +241,13 @@ fn asymmetric_quorum_partition_forces_leader_step_down_failover_and_clean_rejoin
     let nodes: Vec<Option<ControllerNode>> = configs
         .iter()
         .cloned()
-        .map(|c| Ok(Some(ControllerNode::start(c)?)))
+        .zip(listeners)
+        .map(|(c, listener)| {
+            Ok(Some(ControllerNode::start_with_listener(
+                c,
+                Some(listener),
+            )?))
+        })
         .collect::<Result<_>>()?;
     let ldr = wait_for_leader(&nodes, Duration::from_secs(5)).expect("initial leader");
     let f1 = (ldr + 1) % 3;

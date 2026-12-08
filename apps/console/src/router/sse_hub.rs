@@ -4,6 +4,11 @@
 //! Replaces per-tab blocking Controller polling loops (`O(clients)` RPC storm) with a
 //! single on-demand shared poller (`O(1)` Controller load) backed by `tokio::sync::broadcast`
 //! and a bounded `model::BoundedRing` replay window.
+//!
+//! If bounded reconnect catch-up skips records, an `event: resync` frame precedes
+//! the first record after each gap. Its JSON payload gives the cursor before the
+//! gap (`after_seq`) and the next event's ID (`resume_seq`). The frame has no
+//! SSE ID of its own, so only an outbox record advances the client's cursor.
 
 use super::codec::{RouterBoxBody as BoxBody, apply_security_headers};
 use crate::ops_proxy::ports::OpsEventsBackend;
@@ -334,16 +339,22 @@ impl SubscriberForwarder {
         }
 
         let mut cursor = self.since_seq;
-        if self.needs_initial_catchup {
-            let catchup = fetch_outbox_batch(&self.hub.ops, cursor, POLL_BATCH_LIMIT).await;
-            for rec in &catchup {
-                if !self.emit_if_newer(&mut cursor, rec).await {
+        let catchup = if self.needs_initial_catchup {
+            fetch_outbox_batch(&self.hub.ops, cursor, POLL_BATCH_LIMIT).await
+        } else {
+            Vec::new()
+        };
+        let replayed = std::mem::take(&mut self.replayed);
+        for rec in catchup.iter().chain(replayed.iter().map(Arc::as_ref)) {
+            if self.needs_initial_catchup && rec.seq > cursor.saturating_add(1) {
+                let frame = Bytes::from(format!(
+                    "event: resync\ndata: {{\"after_seq\":{cursor},\"resume_seq\":{}}}\n\n",
+                    rec.seq
+                ));
+                if !send_frame_or_stop(&self.frame_tx, &mut self.stopping, frame).await {
                     return;
                 }
             }
-        }
-        let replayed = std::mem::take(&mut self.replayed);
-        for rec in &replayed {
             if !self.emit_if_newer(&mut cursor, rec).await {
                 return;
             }
@@ -804,14 +815,41 @@ mod tests {
         .expect("poller advances high_water_seq to 300");
         assert!(hub.replay_evicted.load(Ordering::Acquire));
 
-        // Late subscriber with since_seq=0 precedes the 128-entry replay window:
-        // performs one bounded initial catch-up (1..=64) + replay tail (173..=300).
+        // One catch-up batch cannot bridge the gap to the retained tail.
         let mut late = hub.subscribe(0).expect("late").into_body();
-        let late_seqs = read_event_seqs(&mut late, POLL_BATCH_LIMIT + REPLAY_CAPACITY).await;
-        assert_eq!(late_seqs[0], 1);
-        assert_eq!(late_seqs[POLL_BATCH_LIMIT - 1], 64);
-        assert_eq!(*late_seqs.last().unwrap(), 300);
-        assert!(late_seqs.windows(2).all(|w| w[0] < w[1]));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            assert_eq!(next_text_frame(&mut late).await.unwrap(), ": connected\n\n");
+            for expected in 1..=64 {
+                let frame = next_text_frame(&mut late).await.unwrap();
+                assert_eq!(parse_frame_seq(&frame), Some(expected));
+            }
+            assert_eq!(
+                next_text_frame(&mut late).await.unwrap(),
+                "event: resync\ndata: {\"after_seq\":64,\"resume_seq\":173}\n\n"
+            );
+            for expected in 173..=300 {
+                let frame = next_text_frame(&mut late).await.unwrap();
+                assert_eq!(parse_frame_seq(&frame), Some(expected));
+            }
+        })
+        .await
+        .expect("gap signal and ordered replay tail");
+
+        // Catch-up reaches exactly to the replay boundary with no gap or overlap.
+        let mut bridged = hub.subscribe(108).expect("bridged").into_body();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            assert_eq!(
+                next_text_frame(&mut bridged).await.unwrap(),
+                ": connected\n\n"
+            );
+            for expected in 109..=300 {
+                let frame = next_text_frame(&mut bridged).await.unwrap();
+                assert_eq!(parse_frame_seq(&frame), Some(expected));
+            }
+        })
+        .await
+        .expect("catch-up bridges the replay boundary without a resync frame");
+        drop(bridged);
 
         // Slow subscriber recovers from RecvError::Lagged and continues receiving live events.
         backend.push_range(301..=302);

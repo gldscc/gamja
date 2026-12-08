@@ -56,12 +56,8 @@ pub(crate) fn client_for_key(
         && d.partitions.len() > 1
     {
         let pk_bytes = key.encode_partition_key()?;
-        if let Some(part) = d.partitions.iter().find(|p| {
-            pk_bytes.as_slice() >= p.start_key.as_slice()
-                && p.end_key
-                    .as_deref()
-                    .is_none_or(|end| pk_bytes.as_slice() < end)
-        }) && let Ok(client) = pool.table_client_for_group(part.group_id)
+        if let Ok(part) = d.locate(&pk_bytes)
+            && let Ok(client) = pool.table_client_for_group(part.group_id)
         {
             return Ok(client);
         }

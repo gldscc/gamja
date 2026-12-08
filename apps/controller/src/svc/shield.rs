@@ -392,28 +392,20 @@ mod tests {
         security_shield::WormLockTarget,
     };
     use parking_lot::Mutex;
-    use std::net::{Ipv4Addr, TcpListener};
-
-    fn free_port() -> u16 {
-        TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port()
-    }
+    use transport::PreboundListener;
 
     fn start_test_controller(root: &std::path::Path) -> ControllerNode {
-        let port = free_port();
+        let listener = PreboundListener::bind_loopback_ephemeral(false).unwrap();
+        let port = listener.addr().port();
         let cfg: ControllerConfig = serde_json::from_str(&format!(
-            r#"{{"cluster_id":"shield-unit","group_id":"{}","replica_id":"{}","node_id":"ctrl-1","bind":"127.0.0.1:{port}","advertise_addr":"https://127.0.0.1:{port}","metrics_bind":"127.0.0.1:{}","state_dir":{},"peers":[],"cert_dns_names":["localhost"],"cert_ip_addrs":["127.0.0.1"]}}"#,
+            r#"{{"cluster_id":"shield-unit","group_id":"{}","replica_id":"{}","node_id":"ctrl-1","bind":"127.0.0.1:{port}","advertise_addr":"https://127.0.0.1:{port}","metrics_bind":"127.0.0.1:0","state_dir":{},"peers":[],"cert_dns_names":["localhost"],"cert_ip_addrs":["127.0.0.1"]}}"#,
             ReplicaGroupId([1; 16]).to_hex(),
             ReplicaId([1; 16]).to_hex(),
-            free_port(),
             serde_json::to_string(&root.join("ctrl-1")).unwrap(),
         ))
         .unwrap();
         init_cluster(std::slice::from_ref(&cfg)).unwrap();
-        ControllerNode::start(cfg).unwrap()
+        ControllerNode::start_with_listener(cfg, Some(listener)).unwrap()
     }
 
     fn register_agent(node: &ControllerNode, id: u8, node_id: &str, state: NodeState) {

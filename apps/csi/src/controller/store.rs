@@ -234,6 +234,49 @@ impl PlatformTableCsiStore {
             .transpose()
     }
 
+    pub(super) fn find_verified(&self, id: &str) -> Result<Option<Volume>> {
+        let Some(record) = self.find(id)? else {
+            return Ok(None);
+        };
+        self.verify_witnesses(&record)?;
+        Ok(Some(record))
+    }
+
+    pub(super) fn verify_witnesses(&self, record: &Volume) -> Result<()> {
+        for (lane, route) in record.routes.iter().enumerate() {
+            let witness_sk = format!("published-owner/{}/{lane}", record.id);
+            if let Some(witness_bytes) = self.get_payload(witness_sk)? {
+                let route_bytes = serde_json::to_vec(route).map_err(Error::backend)?;
+                let owner = placement::PublishedOwner::decode(&route_bytes, &witness_bytes)?;
+                if owner.destination != config::identity(&route.pool)? || owner.epoch != route.epoch
+                {
+                    return Err(Error::Corruption(
+                        "CSI route differs from the owner publication".into(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn delete_tombstone(&self, id: &str, lanes: usize) -> Result<()> {
+        self.client.tables().delete_item(&DeleteItemReq {
+            table_id: self.volumes_table,
+            key: self.record_key(format!("{VOLUME_PREFIX}{id}")),
+            condition: None,
+            return_values: ReturnValues::None,
+        })?;
+        for lane in 0..lanes {
+            self.client.tables().delete_item(&DeleteItemReq {
+                table_id: self.volumes_table,
+                key: self.record_key(format!("published-owner/{id}/{lane}")),
+                condition: None,
+                return_values: ReturnValues::None,
+            })?;
+        }
+        Ok(())
+    }
+
     pub(super) fn save(&self, record: &Volume) -> Result<()> {
         let bytes = serde_json::to_vec(record).map_err(Error::backend)?;
         let item = self.build_record_item(format!("{VOLUME_PREFIX}{}", record.id), bytes);
@@ -348,20 +391,7 @@ impl PlatformTableCsiStore {
                     ));
                 }
             }
-            for (lane, route) in record.routes.iter().enumerate() {
-                let witness_sk = format!("published-owner/{}/{lane}", record.id);
-                if let Some(witness_bytes) = self.get_payload(witness_sk)? {
-                    let route_bytes = serde_json::to_vec(route).map_err(Error::backend)?;
-                    let owner = placement::PublishedOwner::decode(&route_bytes, &witness_bytes)?;
-                    if owner.destination != config::identity(&route.pool)?
-                        || owner.epoch != route.epoch
-                    {
-                        return Err(Error::Corruption(
-                            "CSI route differs from the owner publication".into(),
-                        ));
-                    }
-                }
-            }
+            self.verify_witnesses(&record)?;
             visit(record)?;
         }
         Ok(total_count)
@@ -402,20 +432,7 @@ impl PlatformTableCsiStore {
             return Ok(0);
         }
         for (id, lanes) in &to_purge {
-            self.client.tables().delete_item(&DeleteItemReq {
-                table_id: self.volumes_table,
-                key: self.record_key(format!("{VOLUME_PREFIX}{id}")),
-                condition: None,
-                return_values: ReturnValues::None,
-            })?;
-            for lane in 0..*lanes {
-                self.client.tables().delete_item(&DeleteItemReq {
-                    table_id: self.volumes_table,
-                    key: self.record_key(format!("published-owner/{id}/{lane}")),
-                    condition: None,
-                    return_values: ReturnValues::None,
-                })?;
-            }
+            self.delete_tombstone(id, *lanes)?;
         }
         Ok(to_purge.len())
     }
