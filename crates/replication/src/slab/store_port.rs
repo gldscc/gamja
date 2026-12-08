@@ -195,9 +195,13 @@ impl SlabPort for SlabFabric {
             ptr.validate()?;
         }
         if let Some(wal) = &self.wal {
-            // Canonical lock order (`wal.state` -> `cas.release_tokens`) matches
-            // `checkpoint_if_needed`, making WAL checkpointing + release deadlock-free.
-            return wal.apply_idempotent_releases(&self.cas, items);
+            // Reclaim bounded RingWal space before and after idempotent release so a long
+            // release-only migration drain (or retry after a full ring) always progresses
+            // while preserving the canonical `wal.state -> cas.release_tokens` lock order.
+            self.checkpoint_wal_if_needed()?;
+            wal.apply_idempotent_releases(&self.cas, items)?;
+            self.checkpoint_wal_if_needed()?;
+            return Ok(());
         }
         let mut applied = self.cas.release_tokens.lock();
         let mut batch_seen = std::collections::HashSet::with_capacity(items.len());
@@ -224,5 +228,87 @@ impl SlabPort for SlabFabric {
 
     fn locate(&self, slab_id: SlabId) -> Option<SlabLoc> {
         self.directory.locate(slab_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn release_only_idempotent_drain_checkpoints_bounded_ring_and_stays_replay_safe() {
+        let dir = tempfile::tempdir().unwrap();
+        let img = dir.path().join("bounded-ring-idempotent-drain.img");
+        let payload = vec![0x5Au8; 8192];
+        // ~126 4KiB pages in the embedded RingWal; 180 release-only batches exceed ring capacity
+        // without any other slab writes or separate checkpoint thread.
+        let rounds = 180u64;
+
+        let ptr = {
+            let fabric = SlabFabric::open_embedded_image(&img, 32 << 20, None).unwrap();
+            let ptr = fabric.put(&payload).unwrap();
+            for _ in 0..rounds {
+                fabric.pin(&ptr).unwrap();
+            }
+            fabric.seal_active_slab().unwrap();
+            let ckpt_before = fabric.meta_wal_checkpoint_seq();
+
+            for i in 0..rounds {
+                let tok = *blake3::hash(&i.to_be_bytes()).as_bytes();
+                fabric.release_idempotent_batch(&[(tok, ptr)]).unwrap();
+                // Immediate duplicate replay must be a no-op.
+                fabric.release_idempotent_batch(&[(tok, ptr)]).unwrap();
+            }
+
+            assert!(
+                fabric.meta_wal_checkpoint_seq() > ckpt_before,
+                "release-only idempotent drain must advance RingWal checkpoint_seq"
+            );
+            assert!(
+                fabric.meta_wal_used_bytes().saturating_mul(2) <= fabric.meta_wal_capacity_bytes(),
+                "bounded RingWal must remain at or below 50% watermark after drain"
+            );
+            assert_eq!(fabric.get(&ptr).unwrap().as_ref(), payload.as_slice());
+            let rc = fabric
+                .cas
+                .snapshot_for_checkpoint()
+                .1
+                .into_iter()
+                .find(|(p, _)| p.content_id == ptr.content_id)
+                .map(|(_, rc)| rc);
+            assert_eq!(rc, Some(1));
+            ptr
+        };
+
+        // Reopen from disk and replay every already-applied token: shared extent must remain
+        // intact with exact refcount == 1 (neither leaked nor double-released).
+        let reopened = SlabFabric::open_embedded_image(&img, 32 << 20, None).unwrap();
+        for i in 0..rounds {
+            let tok = *blake3::hash(&i.to_be_bytes()).as_bytes();
+            reopened.release_idempotent_batch(&[(tok, ptr)]).unwrap();
+        }
+        assert_eq!(reopened.get(&ptr).unwrap().as_ref(), payload.as_slice());
+        let rc_after_replay = reopened
+            .cas
+            .snapshot_for_checkpoint()
+            .1
+            .into_iter()
+            .find(|(p, _)| p.content_id == ptr.content_id)
+            .map(|(_, rc)| rc);
+        assert_eq!(rc_after_replay, Some(1));
+
+        // Releasing the final live reference under a new token drops refcount cleanly to 0.
+        let final_tok = *blake3::hash(b"final-release-token").as_bytes();
+        reopened
+            .release_idempotent_batch(&[(final_tok, ptr)])
+            .unwrap();
+        let rc_final = reopened
+            .cas
+            .snapshot_for_checkpoint()
+            .1
+            .into_iter()
+            .find(|(p, _)| p.content_id == ptr.content_id)
+            .map(|(_, rc)| rc);
+        assert_eq!(rc_final, None);
     }
 }
