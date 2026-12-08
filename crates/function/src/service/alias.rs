@@ -1,9 +1,9 @@
 //! Alias operations.
 
-use super::{COMMIT_ATTEMPTS, LambdaService, next_marker, update_in_progress};
+use super::{COMMIT_ATTEMPTS, FunctionService, next_marker, update_in_progress};
 use crate::{
     aws::{
-        error::{LambdaError, LambdaResult},
+        error::{FunctionError, FunctionResult},
         router::{ListPage, missing_member},
         types::{
             AliasConfiguration, AliasRoutingConfiguration, CreateAliasRequest, ListAliasesResponse,
@@ -15,7 +15,7 @@ use crate::{
     record::{AliasRecord, VersionRef},
 };
 
-impl<M, C, R> LambdaService<M, C, R>
+impl<M, C, R> FunctionService<M, C, R>
 where
     M: FunctionMetadataStore,
     C: CodeBundleStore,
@@ -26,7 +26,7 @@ where
         ns: &str,
         function_name: String,
         request: CreateAliasRequest,
-    ) -> LambdaResult<AliasConfiguration> {
+    ) -> FunctionResult<AliasConfiguration> {
         reject_weighted_routing(request.routing_config.as_ref())?;
         let name = request.name.ok_or_else(|| missing_member("name"))?;
         validate_alias_name(&name)?;
@@ -52,7 +52,7 @@ where
         ns: &str,
         function_name: &str,
         alias: &str,
-    ) -> LambdaResult<AliasConfiguration> {
+    ) -> FunctionResult<AliasConfiguration> {
         let record = self.load_alias(ns, function_name, alias).await?;
         Ok(self.alias_configuration(record))
     }
@@ -63,7 +63,7 @@ where
         function_name: &str,
         target: Option<VersionRef>,
         page: ListPage<String>,
-    ) -> LambdaResult<ListAliasesResponse> {
+    ) -> FunctionResult<ListAliasesResponse> {
         self.load(ns, function_name).await?;
         let found = self
             .metadata
@@ -91,7 +91,7 @@ where
         function_name: &str,
         alias: &str,
         request: UpdateAliasRequest,
-    ) -> LambdaResult<AliasConfiguration> {
+    ) -> FunctionResult<AliasConfiguration> {
         reject_weighted_routing(request.routing_config.as_ref())?;
         if let Some(description) = &request.description {
             validate_description(description)?;
@@ -118,7 +118,7 @@ where
                 .await
             {
                 Ok(()) => return Ok(self.alias_configuration(record)),
-                Err(LambdaError::PreconditionFailed(_)) if request.revision_id.is_none() => {}
+                Err(FunctionError::PreconditionFailed(_)) if request.revision_id.is_none() => {}
                 Err(error) => return Err(error),
             }
         }
@@ -130,7 +130,7 @@ where
         ns: &str,
         function_name: &str,
         alias: &str,
-    ) -> LambdaResult<()> {
+    ) -> FunctionResult<()> {
         self.metadata.delete_alias(ns, function_name, alias).await
     }
 
@@ -139,12 +139,12 @@ where
         ns: &str,
         function_name: &str,
         alias: &str,
-    ) -> LambdaResult<AliasRecord> {
+    ) -> FunctionResult<AliasRecord> {
         self.metadata
             .get_alias(ns, function_name, alias)
             .await?
             .ok_or_else(|| {
-                LambdaError::ResourceNotFound(format!(
+                FunctionError::ResourceNotFound(format!(
                     "Cannot find alias arn: {}",
                     function_arn(&self.region, ns, function_name, Some(&alias))
                 ))
@@ -167,9 +167,9 @@ where
     }
 }
 
-fn reject_weighted_routing(routing: Option<&AliasRoutingConfiguration>) -> LambdaResult<()> {
+fn reject_weighted_routing(routing: Option<&AliasRoutingConfiguration>) -> FunctionResult<()> {
     if routing.is_some_and(|r| !r.additional_version_weights.is_empty()) {
-        return Err(LambdaError::invalid(
+        return Err(FunctionError::invalid(
             "Weighted alias routing ('RoutingConfig') is not supported",
         ));
     }

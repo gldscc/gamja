@@ -12,17 +12,17 @@ pub const SQS_MOVE_TASKS_TABLE: &str = "_gamja.sqs.move_tasks";
 pub const SYSTEM_QUEUE_NAMESPACE: &str = "_gamja";
 /// Prefix reserved for internal Gamja system queues (never accessible to external SQS tenants).
 pub const SYSTEM_QUEUE_PREFIX: &str = "_gamja.";
-/// Prefix reserved for Lambda gateway internal queues over `:7000` SQS RPC.
-pub const LAMBDA_SYSTEM_QUEUE_PREFIX: &str = "_gamja.lambda.";
-/// Internal SQS queue backing Lambda asynchronous (`InvocationType=Event`) invocations.
-pub const LAMBDA_ASYNC_QUEUE_NAME: &str = "_gamja.lambda.async";
+/// Prefix reserved for Function gateway internal queues over `:7000` SQS RPC.
+pub const FUNCTION_SYSTEM_QUEUE_PREFIX: &str = "_gamja.function.";
+/// Internal SQS queue backing Function asynchronous (`InvocationType=Event`) invocations.
+pub const FUNCTION_ASYNC_QUEUE_NAME: &str = "_gamja.function.async";
 
 pub fn is_system_queue_name(name: &str) -> bool {
     name.starts_with(SYSTEM_QUEUE_PREFIX)
 }
 
-pub fn is_lambda_system_queue_name(name: &str) -> bool {
-    name.starts_with(LAMBDA_SYSTEM_QUEUE_PREFIX)
+pub fn is_function_system_queue_name(name: &str) -> bool {
+    name.starts_with(FUNCTION_SYSTEM_QUEUE_PREFIX)
 }
 
 /// Returns `true` when `(namespace, queue_name)` belongs to the reserved internal system scope.
@@ -30,9 +30,9 @@ pub fn is_system_queue(namespace: &str, queue_name: &str) -> bool {
     namespace == SYSTEM_QUEUE_NAMESPACE || is_system_queue_name(queue_name)
 }
 
-/// Returns `true` when `(namespace, queue_name)` is a Lambda internal system queue (`_gamja/_gamja.lambda.*`).
-pub fn is_lambda_system_queue(namespace: &str, queue_name: &str) -> bool {
-    namespace == SYSTEM_QUEUE_NAMESPACE && is_lambda_system_queue_name(queue_name)
+/// Returns `true` when `(namespace, queue_name)` is a Function internal system queue (`_gamja/_gamja.function.*`).
+pub fn is_function_system_queue(namespace: &str, queue_name: &str) -> bool {
+    namespace == SYSTEM_QUEUE_NAMESPACE && is_function_system_queue_name(queue_name)
 }
 
 pub const MAX_QUEUE_NAME_LEN: usize = 80;

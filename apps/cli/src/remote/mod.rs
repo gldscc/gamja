@@ -375,11 +375,11 @@ fn parse_role(raw: &str) -> Result<PeerRole> {
         "gw-webdav" | "webdav" => Ok(PeerRole::GatewayWebdav),
         "gw-sqs" | "sqs" => Ok(PeerRole::GatewaySqs),
         "gw-rdb" | "rdb" => Ok(PeerRole::GatewayRdb),
-        "gw-lambda" | "lambda" => Ok(PeerRole::GatewayLambda),
+        "gw-function" | "function" => Ok(PeerRole::GatewayFunction),
         "vault" => Ok(PeerRole::IdVault),
         "cli" | "admin" => Ok(PeerRole::CliAdmin),
         _ => Err(Error::InvalidArgument(
-            "unknown role (expected agent, id-vault, autopilot, gateway-s3, gateway-nfs, gateway-table, gateway-registry, gateway-webdav, gateway-sqs, gateway-rdb, gateway-lambda, console, csi-controller, csi-node, cli-admin)".into(),
+            "unknown role (expected agent, id-vault, autopilot, gateway-s3, gateway-nfs, gateway-table, gateway-registry, gateway-webdav, gateway-sqs, gateway-rdb, gateway-function, console, csi-controller, csi-node, cli-admin)".into(),
         )),
     }
 }

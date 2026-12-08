@@ -157,7 +157,7 @@ async fn event_invoke_config_rejects_out_of_bounds_and_non_sqs_destinations() {
         json!({"DestinationConfig": {"OnFailure": {"Destination": "arn:aws:lambda:us-east-1:acme:function:other"}}}),
         json!({"DestinationConfig": {"OnFailure": {"Destination": "arn:aws:sqs:us-west-2:acme:wrong-region"}}}),
         json!({"DestinationConfig": {"OnFailure": {"Destination": "arn:aws:sqs:us-east-1:other:wrong-ns"}}}),
-        json!({"DestinationConfig": {"OnFailure": {"Destination": "arn:aws:sqs:us-east-1:acme:_gamja.lambda.async"}}}),
+        json!({"DestinationConfig": {"OnFailure": {"Destination": "arn:aws:sqs:us-east-1:acme:_gamja.function.async"}}}),
     ] {
         h.expect_error(
             request(Method::PUT, &base, invalid),

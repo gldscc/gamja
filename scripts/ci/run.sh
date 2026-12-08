@@ -42,7 +42,7 @@ MSA Short Aliases (<component> -> Cargo package; any workspace crate name also w
   gw-webdav    -> gamja-gw-webdav    (WebDAV gateway)
   gw-table     -> gamja-gw-table     (DynamoDB-compatible Table & Vector gateway)
   gw-sqs       -> gamja-gw-sqs       (AWS SQS dual-wire queue gateway)
-  gw-lambda    -> gamja-gw-lambda    (AWS Lambda V8 gateway)
+  gw-function    -> gamja-gw-function    (AWS Lambda V8 gateway)
   gw-rdb       -> gamja-gw-rdb       (Aurora PostgreSQL v3 + RDS IAM + RDS Data API gateway)
   id-vault     -> gamja-id           (OIDC IdP, Secrets Manager, KMS, STS, PKI/SSH Vault)
   csi          -> gamja-csi          (Block CSI controller & node)
@@ -78,7 +78,7 @@ resolve_pkg() {
     gw-webdav)   echo "gamja-gw-webdav" ;;
     gw-table)    echo "gamja-gw-table" ;;
     gw-sqs)      echo "gamja-gw-sqs" ;;
-    gw-lambda)   echo "gamja-gw-lambda" ;;
+    gw-function)   echo "gamja-gw-function" ;;
     gw-rdb)      echo "gamja-gw-rdb" ;;
     id-vault)    echo "gamja-id" ;;
     csi)         echo "gamja-csi" ;;
@@ -126,7 +126,7 @@ build_msa_bins() {
     -p gamja-gw-webdav \
     -p gamja-gw-table \
     -p gamja-gw-sqs \
-    -p gamja-gw-lambda \
+    -p gamja-gw-function \
     -p gamja-gw-rdb \
     -p gamja-id \
     -p gamja-csi \
@@ -146,7 +146,7 @@ docker_image_tag() {
     gw-webdav)   echo "${GAMJA_GW_WEBDAV_IMAGE:-gamja-gw-webdav:local}" ;;
     gw-table)    echo "${GAMJA_GW_TABLE_IMAGE:-gamja-gw-table:local}" ;;
     gw-sqs)      echo "${GAMJA_GW_SQS_IMAGE:-gamja-gw-sqs:local}" ;;
-    gw-lambda)   echo "${GAMJA_GW_LAMBDA_IMAGE:-gamja-gw-lambda:local}" ;;
+    gw-function)   echo "${GAMJA_GW_FUNCTION_IMAGE:-gamja-gw-function:local}" ;;
     gw-rdb)      echo "${GAMJA_GW_RDB_IMAGE:-gamja-gw-rdb:local}" ;;
     id-vault)    echo "${GAMJA_ID_VAULT_IMAGE:-gamja-id:local}" ;;
     csi)         echo "${GAMJA_CSI_IMAGE:-gamja-csi:local}" ;;
@@ -156,7 +156,7 @@ docker_image_tag() {
 }
 
 build_docker() {
-  local components=(controller agent console autopilot gw-s3 gw-nfs gw-registry gw-webdav gw-table gw-sqs gw-lambda gw-rdb id-vault csi cli)
+  local components=(controller agent console autopilot gw-s3 gw-nfs gw-registry gw-webdav gw-table gw-sqs gw-function gw-rdb id-vault csi cli)
   if [[ $# -gt 0 && "$1" != -* ]]; then
     if docker_image_tag "$1" >/dev/null 2>&1; then
       components=("$1")

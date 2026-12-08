@@ -543,7 +543,7 @@ mod tests {
         PeerRole::GatewayWebdav,
         PeerRole::GatewaySqs,
         PeerRole::GatewayRdb,
-        PeerRole::GatewayLambda,
+        PeerRole::GatewayFunction,
         PeerRole::CsiController,
         PeerRole::CliAdmin,
     ];
@@ -580,7 +580,7 @@ mod tests {
         PeerRole::GatewayWebdav,
         PeerRole::GatewaySqs,
         PeerRole::GatewayRdb,
-        PeerRole::GatewayLambda,
+        PeerRole::GatewayFunction,
         PeerRole::CsiNode,
         PeerRole::CsiController,
         PeerRole::CliAdmin,

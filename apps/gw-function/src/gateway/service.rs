@@ -1,7 +1,7 @@
 use auth::Authority;
 use contracts::ObjectService;
 use function::{
-    LambdaError, LambdaService,
+    FunctionError, FunctionService,
     ports::AsyncInvocationQueue,
     runtime::{
         AuthorityRoleAssumer, HttpInternalPlatformBridge, SandboxWorkerSpec, V8FunctionRuntime,
@@ -12,13 +12,13 @@ use model::{DatasetId, Error, Result};
 use std::sync::Arc;
 use transport::http_client::{HttpClient, HttpClientConfig};
 
-use crate::LambdaGatewayConfig;
+use crate::FunctionGatewayConfig;
 
 pub type GatewayService =
-    LambdaService<PlatformFunctionMetadataStore, ObjectCodeBundleStore, V8FunctionRuntime>;
+    FunctionService<PlatformFunctionMetadataStore, ObjectCodeBundleStore, V8FunctionRuntime>;
 
 pub fn build_service(
-    config: &LambdaGatewayConfig,
+    config: &FunctionGatewayConfig,
     metadata: PlatformFunctionMetadataStore,
     objects: Arc<dyn ObjectService>,
     authority: Arc<Authority>,
@@ -46,7 +46,7 @@ pub fn build_service(
         config.egress.policy(),
     )
     .map_err(startup_error)?;
-    LambdaService::new(
+    FunctionService::new(
         &config.region,
         policy,
         metadata,
@@ -57,7 +57,7 @@ pub fn build_service(
     .map(Arc::new)
 }
 
-pub(super) fn startup_error(error: LambdaError) -> Error {
+pub(super) fn startup_error(error: FunctionError) -> Error {
     Error::backend(error)
 }
 
@@ -69,7 +69,7 @@ pub(super) fn spawn_cleanup(
         while !*stop.borrow() {
             if let Err(error) = service.reconcile_pending_cleanups().await {
                 model::log::warn(
-                    "gamja-gw-lambda",
+                    "gamja-gw-function",
                     "background code cleanup failed",
                     &[model::log::Field::str("error", error.detail())],
                 );

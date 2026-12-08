@@ -3,7 +3,7 @@
 
 use crate::{
     aws::{
-        error::LambdaResult,
+        error::FunctionResult,
         types::{LogType, SupportedRuntime},
         validation::MIN_MEMORY_MB,
     },
@@ -48,27 +48,27 @@ pub struct CleanupIntent {
 ///   [`crate::record`].
 /// - A missing parent function, version, or alias is `ResourceNotFound`; `get_*` return `None`.
 /// - `expected_revision_id` is always compared; a mismatch is `PreconditionFailed` and changes
-///   nothing. [`crate::LambdaService`] owns the read-and-retry loop.
-/// - An ambiguous commit must be `LambdaError::Service`. Any other error promises that nothing was
+///   nothing. [`crate::FunctionService`] owns the read-and-retry loop.
+/// - An ambiguous commit must be `FunctionError::Service`. Any other error promises that nothing was
 ///   written, and the service then deletes the bundle it uploaded for that commit.
 /// - Markers are exclusive lower bounds. `max_items` is at least 1.
 #[async_trait]
 pub trait FunctionMetadataStore: Send + Sync + 'static {
     /// Insert a new function; `ResourceConflict` if `(namespace, name)` exists.
-    async fn create_function(&self, record: FunctionRecord) -> LambdaResult<()>;
+    async fn create_function(&self, record: FunctionRecord) -> FunctionResult<()>;
 
     async fn get_function(
         &self,
         namespace: &str,
         name: &str,
-    ) -> LambdaResult<Option<FunctionRecord>>;
+    ) -> FunctionResult<Option<FunctionRecord>>;
 
     async fn list_functions(
         &self,
         namespace: &str,
         marker: Option<&str>,
         max_items: usize,
-    ) -> LambdaResult<Page<FunctionRecord>>;
+    ) -> FunctionResult<Page<FunctionRecord>>;
 
     async fn update_function_code(
         &self,
@@ -76,7 +76,7 @@ pub trait FunctionMetadataStore: Send + Sync + 'static {
         name: &str,
         update: CodeUpdate,
         expected_revision_id: &str,
-    ) -> LambdaResult<FunctionRecord>;
+    ) -> FunctionResult<FunctionRecord>;
 
     async fn update_function_configuration(
         &self,
@@ -84,7 +84,7 @@ pub trait FunctionMetadataStore: Send + Sync + 'static {
         name: &str,
         update: ConfigurationUpdate,
         expected_revision_id: &str,
-    ) -> LambdaResult<FunctionRecord>;
+    ) -> FunctionResult<FunctionRecord>;
 
     /// Atomically write the updated function and its new version record.
     async fn publish_version(
@@ -93,14 +93,14 @@ pub trait FunctionMetadataStore: Send + Sync + 'static {
         name: &str,
         publish: VersionPublish,
         expected_revision_id: &str,
-    ) -> LambdaResult<FunctionVersionRecord>;
+    ) -> FunctionResult<FunctionVersionRecord>;
 
     async fn get_version(
         &self,
         namespace: &str,
         name: &str,
         version: u64,
-    ) -> LambdaResult<Option<FunctionVersionRecord>>;
+    ) -> FunctionResult<Option<FunctionVersionRecord>>;
 
     /// List published versions in ascending numeric (not lexicographic) order, without `$LATEST`.
     async fn list_versions(
@@ -109,18 +109,18 @@ pub trait FunctionMetadataStore: Send + Sync + 'static {
         name: &str,
         marker: Option<u64>,
         max_items: usize,
-    ) -> LambdaResult<Page<FunctionVersionRecord>>;
+    ) -> FunctionResult<Page<FunctionVersionRecord>>;
 
     /// Insert an alias; `ResourceConflict` if it exists, `ResourceNotFound` if its function or
     /// target version does not.
-    async fn create_alias(&self, record: AliasRecord) -> LambdaResult<()>;
+    async fn create_alias(&self, record: AliasRecord) -> FunctionResult<()>;
 
     async fn get_alias(
         &self,
         namespace: &str,
         function_name: &str,
         alias: &str,
-    ) -> LambdaResult<Option<AliasRecord>>;
+    ) -> FunctionResult<Option<AliasRecord>>;
 
     /// List aliases by name, optionally only those pointing at `target`.
     async fn list_aliases(
@@ -130,14 +130,14 @@ pub trait FunctionMetadataStore: Send + Sync + 'static {
         target: Option<VersionRef>,
         marker: Option<&str>,
         max_items: usize,
-    ) -> LambdaResult<Page<AliasRecord>>;
+    ) -> FunctionResult<Page<AliasRecord>>;
 
     /// Replace an alias; `ResourceNotFound` if its target version does not exist.
     async fn update_alias(
         &self,
         record: AliasRecord,
         expected_revision_id: &str,
-    ) -> LambdaResult<()>;
+    ) -> FunctionResult<()>;
 
     /// Delete an alias. Succeeds if the function exists and the alias does not.
     async fn delete_alias(
@@ -145,7 +145,7 @@ pub trait FunctionMetadataStore: Send + Sync + 'static {
         namespace: &str,
         function_name: &str,
         alias: &str,
-    ) -> LambdaResult<()>;
+    ) -> FunctionResult<()>;
 
     /// Merge tags. Must not change `revision_id`, and must not be lost to a concurrent update.
     async fn tag_resource(
@@ -153,7 +153,7 @@ pub trait FunctionMetadataStore: Send + Sync + 'static {
         namespace: &str,
         name: &str,
         tags: BTreeMap<String, String>,
-    ) -> LambdaResult<()>;
+    ) -> FunctionResult<()>;
 
     /// Remove tags; absent keys are ignored. Same concurrency rules as [`Self::tag_resource`].
     async fn untag_resource(
@@ -161,13 +161,13 @@ pub trait FunctionMetadataStore: Send + Sync + 'static {
         namespace: &str,
         name: &str,
         tag_keys: &[String],
-    ) -> LambdaResult<()>;
+    ) -> FunctionResult<()>;
 
     async fn list_tags(
         &self,
         namespace: &str,
         name: &str,
-    ) -> LambdaResult<BTreeMap<String, String>>;
+    ) -> FunctionResult<BTreeMap<String, String>>;
 
     /// With `version: None`, delete the function with all its versions and aliases, leaving no
     /// rows behind. With `Some`, delete that version only; `ResourceConflict` if an alias points
@@ -177,40 +177,40 @@ pub trait FunctionMetadataStore: Send + Sync + 'static {
         namespace: &str,
         name: &str,
         version: Option<u64>,
-    ) -> LambdaResult<CleanupIntent>;
+    ) -> FunctionResult<CleanupIntent>;
 
     async fn list_pending_cleanups(
         &self,
         marker: Option<&str>,
         max_items: usize,
-    ) -> LambdaResult<Page<CleanupIntent>>;
+    ) -> FunctionResult<Page<CleanupIntent>>;
 
     /// Check whether any of the targeted rows still references an intent's code.
-    async fn cleanup_ready(&self, intent: &CleanupIntent) -> LambdaResult<bool>;
+    async fn cleanup_ready(&self, intent: &CleanupIntent) -> FunctionResult<bool>;
 
     /// Acknowledge an intent only after successful idempotent object deletion.
-    async fn ack_cleanup(&self, id: &str) -> LambdaResult<()>;
+    async fn ack_cleanup(&self, id: &str) -> FunctionResult<()>;
 
     /// Upsert an async event invoke config for `(namespace, function_name, qualifier)`.
     /// Returns `ResourceNotFound` if the target function or qualifier does not exist.
     async fn put_event_invoke_config(
         &self,
         record: EventInvokeConfigRecord,
-    ) -> LambdaResult<EventInvokeConfigRecord>;
+    ) -> FunctionResult<EventInvokeConfigRecord>;
 
     async fn get_event_invoke_config(
         &self,
         namespace: &str,
         function_name: &str,
         qualifier: &str,
-    ) -> LambdaResult<Option<EventInvokeConfigRecord>>;
+    ) -> FunctionResult<Option<EventInvokeConfigRecord>>;
 
     /// Optimistically update an existing event invoke config using CAS on `expected_revision_id`.
     async fn update_event_invoke_config(
         &self,
         record: EventInvokeConfigRecord,
         expected_revision_id: &str,
-    ) -> LambdaResult<EventInvokeConfigRecord>;
+    ) -> FunctionResult<EventInvokeConfigRecord>;
 
     /// Delete an existing event invoke config. Returns `ResourceNotFound` if absent.
     async fn delete_event_invoke_config(
@@ -218,7 +218,7 @@ pub trait FunctionMetadataStore: Send + Sync + 'static {
         namespace: &str,
         function_name: &str,
         qualifier: &str,
-    ) -> LambdaResult<()>;
+    ) -> FunctionResult<()>;
 
     /// List event invoke configs for a function in ascending qualifier order.
     async fn list_event_invoke_configs(
@@ -227,7 +227,7 @@ pub trait FunctionMetadataStore: Send + Sync + 'static {
         function_name: &str,
         marker: Option<&str>,
         max_items: usize,
-    ) -> LambdaResult<Page<EventInvokeConfigRecord>>;
+    ) -> FunctionResult<Page<EventInvokeConfigRecord>>;
 }
 
 /// One polled asynchronous invocation delivery from [`AsyncInvocationQueue`].
@@ -240,18 +240,18 @@ pub struct AsyncInvocationDelivery {
 /// Durable internal queue backing `InvocationType=Event` asynchronous invocations.
 #[async_trait]
 pub trait AsyncInvocationQueue: Send + Sync + 'static {
-    async fn enqueue(&self, envelope: AsyncInvocationEnvelope) -> LambdaResult<()>;
+    async fn enqueue(&self, envelope: AsyncInvocationEnvelope) -> FunctionResult<()>;
 
     async fn poll(
         &self,
         max_messages: usize,
         wait_time_secs: u32,
         visibility_timeout_secs: u32,
-    ) -> LambdaResult<Vec<AsyncInvocationDelivery>>;
+    ) -> FunctionResult<Vec<AsyncInvocationDelivery>>;
 
-    async fn ack(&self, receipt_handle: &str) -> LambdaResult<()>;
+    async fn ack(&self, receipt_handle: &str) -> FunctionResult<()>;
 
-    async fn nack_with_delay(&self, receipt_handle: &str, delay_secs: u32) -> LambdaResult<()>;
+    async fn nack_with_delay(&self, receipt_handle: &str, delay_secs: u32) -> FunctionResult<()>;
 }
 
 /// Digest and size of a stored bundle.
@@ -266,13 +266,13 @@ pub struct StoredBundleMeta {
 #[async_trait]
 pub trait CodeBundleStore: Send + Sync + 'static {
     /// Durably store a bundle before returning.
-    async fn put_bundle(&self, blob_key: &str, bytes: Bytes) -> LambdaResult<StoredBundleMeta>;
+    async fn put_bundle(&self, blob_key: &str, bytes: Bytes) -> FunctionResult<StoredBundleMeta>;
 
     /// Read a bundle; `ResourceNotFound` if the key is absent.
-    async fn get_bundle(&self, blob_key: &str) -> LambdaResult<Bytes>;
+    async fn get_bundle(&self, blob_key: &str) -> FunctionResult<Bytes>;
 
     /// Delete bundles. Idempotent: absent keys succeed.
-    async fn delete_bundles(&self, blob_keys: &[String]) -> LambdaResult<()>;
+    async fn delete_bundles(&self, blob_keys: &[String]) -> FunctionResult<()>;
 }
 
 /// Fetches deployment ZIP packages from Gamja's S3 gateway on behalf of an authorized caller.
@@ -285,7 +285,7 @@ pub trait S3CodeFetcher: Send + Sync + 'static {
         bucket: &str,
         key: &str,
         max_bytes: usize,
-    ) -> LambdaResult<Bytes>;
+    ) -> FunctionResult<Bytes>;
 }
 
 /// One synchronous invocation. Deliberately not `Debug`: it carries payload and environment
@@ -347,17 +347,17 @@ pub struct InvocationOutcome {
 pub trait FunctionRuntime: Send + Sync + 'static {
     type Slot: Send;
 
-    fn acquire_slot(&self) -> LambdaResult<Self::Slot>;
+    fn acquire_slot(&self) -> FunctionResult<Self::Slot>;
 
     async fn invoke_with_slot(
         &self,
         slot: Self::Slot,
         req: InvocationRequest,
-    ) -> LambdaResult<InvocationOutcome>;
+    ) -> FunctionResult<InvocationOutcome>;
     /// Run one invocation. Faults caused by the function (throw, timeout, out of memory, bad
     /// bundle) are an `Ok` outcome with `function_error`; `Err` is for platform faults, with
     /// `TooManyRequests` when no isolate is available.
-    async fn invoke(&self, req: InvocationRequest) -> LambdaResult<InvocationOutcome> {
+    async fn invoke(&self, req: InvocationRequest) -> FunctionResult<InvocationOutcome> {
         self.invoke_with_slot(self.acquire_slot()?, req).await
     }
 
@@ -412,10 +412,10 @@ pub struct InternalCallResponse {
 #[async_trait]
 pub trait InternalPlatformBridge: Send + Sync + 'static {
     /// Send one call. Any HTTP response is `Ok`; `Err` means no response was received.
-    async fn call(&self, req: InternalCallRequest) -> LambdaResult<InternalCallResponse>;
+    async fn call(&self, req: InternalCallRequest) -> FunctionResult<InternalCallResponse>;
 }
 
-/// Runtime and request bounds from `gw-lambda.toml`.
+/// Runtime and request bounds from `gw-function.toml`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuntimePolicyConfig {
     /// `[runtime] max_isolates`

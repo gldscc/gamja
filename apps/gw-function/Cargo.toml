@@ -1,5 +1,5 @@
 [package]
-name = "gamja-gw-lambda"
+name = "gamja-gw-function"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

@@ -1,6 +1,6 @@
 use crate::support::*;
 use function::{
-    LambdaError,
+    FunctionError,
     aws::{classify_request, dispatch, router::RouteAuthorization},
 };
 use http::Method;
@@ -15,7 +15,7 @@ fn authorization(method: Method, uri: &str, body: Value) -> RouteAuthorization {
         .clone()
 }
 
-fn rejection(method: Method, uri: &str, body: Value) -> LambdaError {
+fn rejection(method: Method, uri: &str, body: Value) -> FunctionError {
     classify_request(&request(method, uri, body), REGION, NS)
         .err()
         .unwrap_or_else(|| panic!("{uri} must be rejected"))
@@ -237,7 +237,7 @@ async fn denied_requests_never_execute() {
     let req = request(Method::POST, FUNCTIONS, create_body("fn", "v1"));
     let response = dispatch(&h.service, &req, NS, None, |authz| async move {
         assert_eq!(authz.pass_role_arn.as_deref(), Some(ROLE));
-        Err(LambdaError::AccessDenied("not authorized".into()))
+        Err(FunctionError::AccessDenied("not authorized".into()))
     })
     .await;
     let message = assert_error(&response, 403, "AccessDeniedException", FUNCTIONS);

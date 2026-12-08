@@ -288,33 +288,33 @@ data:
     {{- include "gamja.bootstrapToml" (list . (printf "%s-gw-sqs" $fullname)) | nindent 4 }}
   {{- end }}
 
-  {{- if and .Values.daemon.enabled .Values.lambda.enabled }}
-  gw-lambda.toml: |
-    bind = {{ printf "0.0.0.0:%d" (int .Values.lambda.port) | quote }}
-    metrics_bind = {{ printf "0.0.0.0:%d" (int .Values.lambda.metricsPort) | quote }}
-    region = {{ .Values.lambda.region | quote }}
-    max_connections = {{ int .Values.lambda.maxConnections }}
-    max_active_requests = {{ int .Values.lambda.maxActiveRequests }}
-    max_blocking_workers = {{ int .Values.lambda.maxBlockingWorkers }}
-    max_body_bytes = {{ int64 .Values.lambda.maxBodyBytes }}
-    max_payload_bytes = {{ int64 .Values.lambda.maxPayloadBytes }}
-    request_timeout_seconds = {{ int64 .Values.lambda.requestTimeoutSeconds }}
-    drain_timeout_seconds = {{ int64 .Values.lambda.drainTimeoutSeconds }}
+  {{- if and .Values.daemon.enabled .Values.function.enabled }}
+  gw-function.toml: |
+    bind = {{ printf "0.0.0.0:%d" (int .Values.function.port) | quote }}
+    metrics_bind = {{ printf "0.0.0.0:%d" (int .Values.function.metricsPort) | quote }}
+    region = {{ .Values.function.region | quote }}
+    max_connections = {{ int .Values.function.maxConnections }}
+    max_active_requests = {{ int .Values.function.maxActiveRequests }}
+    max_blocking_workers = {{ int .Values.function.maxBlockingWorkers }}
+    max_body_bytes = {{ int64 .Values.function.maxBodyBytes }}
+    max_payload_bytes = {{ int64 .Values.function.maxPayloadBytes }}
+    request_timeout_seconds = {{ int64 .Values.function.requestTimeoutSeconds }}
+    drain_timeout_seconds = {{ int64 .Values.function.drainTimeoutSeconds }}
 
     [runtime]
-    max_isolates = {{ int .Values.lambda.runtime.maxIsolates }}
-    max_memory_mb = {{ int .Values.lambda.runtime.maxMemoryMb }}
-    max_timeout_seconds = {{ int64 .Values.lambda.runtime.maxTimeoutSeconds }}
-    code_cache_bytes = {{ int64 .Values.lambda.runtime.codeCacheBytes }}
+    max_isolates = {{ int .Values.function.runtime.maxIsolates }}
+    max_memory_mb = {{ int .Values.function.runtime.maxMemoryMb }}
+    max_timeout_seconds = {{ int64 .Values.function.runtime.maxTimeoutSeconds }}
+    code_cache_bytes = {{ int64 .Values.function.runtime.codeCacheBytes }}
 
     [egress]
-    enabled = {{ or .Values.lambda.allowPublicHttpsEgress (not (empty .Values.lambda.externalEgressCIDRs)) }}
-    connect_timeout_seconds = {{ int64 .Values.lambda.egress.connectTimeoutSeconds }}
-    request_timeout_seconds = {{ int64 .Values.lambda.egress.requestTimeoutSeconds }}
-    max_response_bytes = {{ int64 .Values.lambda.egress.maxResponseBytes }}
+    enabled = {{ or .Values.function.allowPublicHttpsEgress (not (empty .Values.function.externalEgressCIDRs)) }}
+    connect_timeout_seconds = {{ int64 .Values.function.egress.connectTimeoutSeconds }}
+    request_timeout_seconds = {{ int64 .Values.function.egress.requestTimeoutSeconds }}
+    max_response_bytes = {{ int64 .Values.function.egress.maxResponseBytes }}
 
     [internal_gateways]
-    {{- if .Values.lambda.internalGatewayAccess.enabled }}
+    {{- if .Values.function.internalGatewayAccess.enabled }}
     {{- if .Values.s3.enabled }}
     s3_endpoint = {{ printf "http://%s-gw-s3:%d" $fullname (int .Values.s3.port) | quote }}
     {{- end }}
@@ -337,7 +337,7 @@ data:
 
     {{- include "gamja.authzToml" . | nindent 4 }}
 
-    {{- include "gamja.bootstrapToml" (list . (printf "%s-gw-lambda" $fullname)) | nindent 4 }}
+    {{- include "gamja.bootstrapToml" (list . (printf "%s-gw-function" $fullname)) | nindent 4 }}
   {{- end }}
 
   {{- if and .Values.daemon.enabled .Values.rdb.enabled }}

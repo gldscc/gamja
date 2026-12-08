@@ -1,13 +1,13 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::unwrap_used)]
 
-#[path = "e2e_lambda/async_invoke.rs"]
+#[path = "e2e_function/async_invoke.rs"]
 mod async_invoke;
-#[path = "e2e_lambda/defenses.rs"]
+#[path = "e2e_function/defenses.rs"]
 mod defenses;
-#[path = "e2e_lambda/s3_code.rs"]
+#[path = "e2e_function/s3_code.rs"]
 mod s3_code;
-#[path = "e2e_lambda/support.rs"]
+#[path = "e2e_function/support.rs"]
 mod support;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};

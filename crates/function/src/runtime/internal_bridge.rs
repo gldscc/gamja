@@ -1,5 +1,5 @@
 use crate::{
-    LambdaError, LambdaResult,
+    FunctionError, FunctionResult,
     ports::{InternalCallRequest, InternalCallResponse, InternalPlatformBridge, InternalService},
 };
 use async_trait::async_trait;
@@ -28,9 +28,9 @@ impl HttpInternalPlatformBridge {
         table_endpoint: Option<String>,
         client: HttpClient,
         max_response_bytes: usize,
-    ) -> LambdaResult<Self> {
+    ) -> FunctionResult<Self> {
         if max_response_bytes == 0 {
-            return Err(LambdaError::invalid(
+            return Err(FunctionError::invalid(
                 "internal gateway response limit must be positive",
             ));
         }
@@ -44,7 +44,7 @@ impl HttpInternalPlatformBridge {
         })
     }
 
-    fn endpoint(&self, service: InternalService) -> LambdaResult<&ParsedUrl> {
+    fn endpoint(&self, service: InternalService) -> FunctionResult<&ParsedUrl> {
         match service {
             InternalService::S3 => &self.s3,
             InternalService::Sqs => &self.sqs,
@@ -52,7 +52,7 @@ impl HttpInternalPlatformBridge {
         }
         .as_ref()
         .ok_or_else(|| {
-            LambdaError::invalid(format!(
+            FunctionError::invalid(format!(
                 "internal gateway {} is not configured",
                 service.signing_name()
             ))
@@ -60,14 +60,14 @@ impl HttpInternalPlatformBridge {
     }
 }
 
-fn endpoint(raw: Option<String>) -> LambdaResult<Option<ParsedUrl>> {
+fn endpoint(raw: Option<String>) -> FunctionResult<Option<ParsedUrl>> {
     raw.as_deref().map(parse_internal_endpoint).transpose()
 }
 
-pub fn parse_internal_endpoint(url: &str) -> LambdaResult<ParsedUrl> {
-    let endpoint = parse_http_url(url).map_err(|e| LambdaError::invalid(e.to_string()))?;
+pub fn parse_internal_endpoint(url: &str) -> FunctionResult<ParsedUrl> {
+    let endpoint = parse_http_url(url).map_err(|e| FunctionError::invalid(e.to_string()))?;
     if endpoint.path_and_query != "/" {
-        return Err(LambdaError::invalid(
+        return Err(FunctionError::invalid(
             "internal gateway endpoint must be an HTTP origin",
         ));
     }
@@ -76,8 +76,8 @@ pub fn parse_internal_endpoint(url: &str) -> LambdaResult<ParsedUrl> {
 
 /// The caller supplies only an HTTP origin-form target. Validate both in the V8 host
 /// (before calling arbitrary port implementations) and at the concrete bridge boundary.
-pub(super) fn validate_target(path: &str, query: &str) -> LambdaResult<()> {
-    let invalid = || LambdaError::invalid("invalid internal gateway path or query");
+pub(super) fn validate_target(path: &str, query: &str) -> FunctionResult<()> {
+    let invalid = || FunctionError::invalid("invalid internal gateway path or query");
     if !path.starts_with('/')
         || path.starts_with("//")
         || path.contains([':', '?'])
@@ -141,11 +141,11 @@ fn sanitize(headers: &mut HeaderMap) {
 
 #[async_trait]
 impl InternalPlatformBridge for HttpInternalPlatformBridge {
-    async fn call(&self, req: InternalCallRequest) -> LambdaResult<InternalCallResponse> {
+    async fn call(&self, req: InternalCallRequest) -> FunctionResult<InternalCallResponse> {
         validate_target(&req.path, &req.query)?;
         let target = self.endpoint(req.service)?;
         if req.timeout.is_zero() {
-            return Err(LambdaError::invalid("internal gateway deadline elapsed"));
+            return Err(FunctionError::invalid("internal gateway deadline elapsed"));
         }
         let mut url = format!("{}{}", target.origin, req.path);
         if !req.query.is_empty() {
@@ -182,8 +182,9 @@ impl InternalPlatformBridge for HttpInternalPlatformBridge {
         {
             headers.insert(
                 HeaderName::from_static(name),
-                HeaderValue::from_str(value)
-                    .map_err(|_| LambdaError::Service("invalid internal signing header".into()))?,
+                HeaderValue::from_str(value).map_err(|_| {
+                    FunctionError::Service("invalid internal signing header".into())
+                })?,
             );
         }
         let response = self
@@ -197,7 +198,7 @@ impl InternalPlatformBridge for HttpInternalPlatformBridge {
                 max_response_bytes: Some(self.max_response_bytes),
             })
             .await
-            .map_err(|e| LambdaError::Service(format!("internal gateway request failed: {e}")))?;
+            .map_err(|e| FunctionError::Service(format!("internal gateway request failed: {e}")))?;
         Ok(InternalCallResponse {
             status: response.status,
             headers: response.headers,

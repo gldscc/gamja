@@ -46,7 +46,7 @@ spec:
           protocol: TCP
     {{- end }}
 ---
-# Zone 1 (gamja-public edge): HTTP ingress allowed ONLY to stateless console / gw-s3 / gw-registry / gw-webdav / gw-table / gw-sqs / gw-lambda / gw-rdb / id-vault.
+# Zone 1 (gamja-public edge): HTTP ingress allowed ONLY to stateless console / gw-s3 / gw-registry / gw-webdav / gw-table / gw-sqs / gw-function / gw-rdb / id-vault.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -61,7 +61,7 @@ spec:
     matchExpressions:
       - key: app.kubernetes.io/component
         operator: In
-        values: [console, gw-s3, gw-registry, gw-webdav, gw-table, gw-sqs, {{ if .Values.lambda.enabled }}gw-lambda, {{ end }}gw-rdb, id-vault]
+        values: [console, gw-s3, gw-registry, gw-webdav, gw-table, gw-sqs, {{ if .Values.function.enabled }}gw-function, {{ end }}gw-rdb, id-vault]
   policyTypes: [Ingress]
   ingress:
     {{- if $hasHttp }}
@@ -98,8 +98,8 @@ spec:
         {{- if .Values.sqs.enabled }}
         - {port: {{ int .Values.sqs.port }}, protocol: TCP}
         {{- end }}
-        {{- if .Values.lambda.enabled }}
-        - {port: {{ int .Values.lambda.port }}, protocol: TCP}
+        {{- if .Values.function.enabled }}
+        - {port: {{ int .Values.function.port }}, protocol: TCP}
         {{- end }}
         {{- if .Values.rdb.enabled }}
         - {port: {{ int .Values.rdb.dataApiPort }}, protocol: TCP}
@@ -239,26 +239,26 @@ spec:
         {{- end }}
       {{- end }}
 {{- end }}
-{{- if .Values.lambda.enabled }}
-{{- $lambdaGateways := list }}
-{{- if .Values.lambda.internalGatewayAccess.enabled }}
+{{- if .Values.function.enabled }}
+{{- $functionGateways := list }}
+{{- if .Values.function.internalGatewayAccess.enabled }}
 {{- range $gw := list (dict "name" "gw-s3" "values" .Values.s3) (dict "name" "gw-sqs" "values" .Values.sqs) (dict "name" "gw-table" "values" .Values.table) }}
-{{- if $gw.values.enabled }}{{- $lambdaGateways = append $lambdaGateways $gw }}{{- end }}
+{{- if $gw.values.enabled }}{{- $functionGateways = append $functionGateways $gw }}{{- end }}
 {{- end }}
 {{- end }}
 ---
-# gw-lambda runs tenant code: egress ONLY to agent/controller RPC, opted-in data gateways, DNS, and public HTTPS :443.
+# gw-function runs tenant code: egress ONLY to agent/controller RPC, opted-in data gateways, DNS, and public HTTPS :443.
 # Every :443 peer is an explicit ipBlock; private, cluster, and cloud-metadata ranges are always excluded.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: {{ $fullname }}-gw-lambda-egress
+  name: {{ $fullname }}-gw-function-egress
   labels:
-    {{- include "gamja.componentLabels" (list . "gw-lambda") | nindent 4 }}
+    {{- include "gamja.componentLabels" (list . "gw-function") | nindent 4 }}
 spec:
   podSelector:
     matchLabels:
-      {{- include "gamja.componentSelector" (list . "gw-lambda") | nindent 6 }}
+      {{- include "gamja.componentSelector" (list . "gw-function") | nindent 6 }}
   policyTypes: [Egress]
   egress:
     - to:
@@ -279,7 +279,7 @@ spec:
       ports:
         - {port: 7443, protocol: TCP}
     {{- end }}
-    {{- range $gw := $lambdaGateways }}
+    {{- range $gw := $functionGateways }}
     - to:
         - podSelector:
             matchLabels:
@@ -294,30 +294,30 @@ spec:
       ports:
         - {port: 53, protocol: UDP}
         - {port: 53, protocol: TCP}
-    {{- if .Values.lambda.externalEgressCIDRs }}
+    {{- if .Values.function.externalEgressCIDRs }}
     - to:
-        {{- range .Values.lambda.externalEgressCIDRs }}
+        {{- range .Values.function.externalEgressCIDRs }}
         - ipBlock: {cidr: {{ . | quote }}}
         {{- end }}
       ports:
         - {port: 443, protocol: TCP}
-    {{- else if .Values.lambda.allowPublicHttpsEgress }}
+    {{- else if .Values.function.allowPublicHttpsEgress }}
     - to:
         - ipBlock:
             cidr: 0.0.0.0/0
             except:
-              {{- include "gamja.lambdaBlockedIpv4" . | nindent 14 }}
-              {{- range .Values.lambda.egressBlockedCIDRs }}
+              {{- include "gamja.functionBlockedIpv4" . | nindent 14 }}
+              {{- range .Values.function.egressBlockedCIDRs }}
               {{- if not (contains ":" .) }}
               - {{ . | quote }}
               {{- end }}
               {{- end }}
-        {{- if .Values.lambda.enableIpv6Egress }}
+        {{- if .Values.function.enableIpv6Egress }}
         - ipBlock:
             cidr: "::/0"
             except:
-              {{- include "gamja.lambdaBlockedIpv6" . | nindent 14 }}
-              {{- range .Values.lambda.egressBlockedCIDRs }}
+              {{- include "gamja.functionBlockedIpv6" . | nindent 14 }}
+              {{- range .Values.function.egressBlockedCIDRs }}
               {{- if contains ":" . }}
               - {{ . | quote }}
               {{- end }}
@@ -326,13 +326,13 @@ spec:
       ports:
         - {port: 443, protocol: TCP}
     {{- end }}
-{{- range $gw := $lambdaGateways }}
+{{- range $gw := $functionGateways }}
 ---
-# Ingress half of lambda.internalGatewayAccess: public-http otherwise isolates this gateway from gw-lambda pods.
+# Ingress half of function.internalGatewayAccess: public-http otherwise isolates this gateway from gw-function pods.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: {{ $fullname }}-{{ $gw.name }}-from-lambda
+  name: {{ $fullname }}-{{ $gw.name }}-from-function
   labels:
     {{- include "gamja.componentLabels" (list $ $gw.name) | nindent 4 }}
 spec:
@@ -344,7 +344,7 @@ spec:
     - from:
         - podSelector:
             matchLabels:
-              {{- include "gamja.componentSelector" (list $ "gw-lambda") | nindent 14 }}
+              {{- include "gamja.componentSelector" (list $ "gw-function") | nindent 14 }}
       ports:
         - {port: {{ int $gw.values.port }}, protocol: TCP}
 {{- end }}

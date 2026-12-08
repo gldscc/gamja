@@ -278,7 +278,7 @@ services:
   gamja-gw-sqs:
     environment:
       <<: *ha-seeds
-  gamja-gw-lambda:
+  gamja-gw-function:
     environment:
       <<: *ha-seeds
   gamja-gw-rdb:

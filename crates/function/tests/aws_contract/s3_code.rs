@@ -2,7 +2,7 @@ use crate::support::*;
 use async_trait::async_trait;
 use bytes::Bytes;
 use function::{
-    LambdaError, LambdaResult,
+    FunctionError, FunctionResult,
     aws::{classify_request, dispatch, validation::MAX_ZIP_BYTES},
     ports::S3CodeFetcher,
 };
@@ -11,7 +11,7 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::{collections::HashMap, sync::Arc};
 
-type ObjectMap = HashMap<(String, String), LambdaResult<Bytes>>;
+type ObjectMap = HashMap<(String, String), FunctionResult<Bytes>>;
 type FetchCall = (String, String, String, usize);
 
 #[derive(Clone, Default)]
@@ -21,7 +21,7 @@ struct MemS3Fetcher {
 }
 
 impl MemS3Fetcher {
-    fn put(&self, bucket: &str, key: &str, result: LambdaResult<Bytes>) {
+    fn put(&self, bucket: &str, key: &str, result: FunctionResult<Bytes>) {
         self.objects
             .lock()
             .insert((bucket.to_owned(), key.to_owned()), result);
@@ -40,7 +40,7 @@ impl S3CodeFetcher for MemS3Fetcher {
         bucket: &str,
         key: &str,
         max_bytes: usize,
-    ) -> LambdaResult<Bytes> {
+    ) -> FunctionResult<Bytes> {
         self.calls.lock().push((
             namespace.to_owned(),
             bucket.to_owned(),
@@ -52,7 +52,7 @@ impl S3CodeFetcher for MemS3Fetcher {
             .get(&(bucket.to_owned(), key.to_owned()))
             .cloned()
             .unwrap_or_else(|| {
-                Err(LambdaError::invalid(format!(
+                Err(FunctionError::invalid(format!(
                     "Object s3://{bucket}/{key} not found"
                 )))
             })
@@ -206,12 +206,12 @@ async fn s3_code_create_update_publish_and_error_handling() {
     s3.put(
         "code-bucket",
         "too-big.zip",
-        Err(LambdaError::RequestTooLarge("exceeds 50 MiB".into())),
+        Err(FunctionError::RequestTooLarge("exceeds 50 MiB".into())),
     );
     s3.put(
         "code-bucket",
         "denied.zip",
-        Err(LambdaError::AccessDenied("AccessDenied".into())),
+        Err(FunctionError::AccessDenied("AccessDenied".into())),
     );
 
     // Missing S3CodeFetcher returns 400 without writing metadata or blobs.

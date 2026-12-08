@@ -19,7 +19,7 @@ fn spiffe_uri_and_join_token_validation() -> Result<()> {
         PeerRole::GatewayWebdav,
         PeerRole::GatewaySqs,
         PeerRole::GatewayRdb,
-        PeerRole::GatewayLambda,
+        PeerRole::GatewayFunction,
         PeerRole::IdVault,
         PeerRole::Autopilot,
         PeerRole::CsiNode,

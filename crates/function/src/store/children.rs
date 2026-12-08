@@ -7,7 +7,7 @@ use super::{
     rows::{Row, conflict, not_found},
 };
 use crate::{
-    LambdaError, LambdaResult,
+    FunctionError, FunctionResult,
     ports::CleanupIntent,
     record::{
         AliasRecord, EventInvokeConfigRecord, FunctionRecord, FunctionVersionRecord, VersionRef,
@@ -20,7 +20,7 @@ impl PlatformFunctionMetadataStore {
         key: &FunctionKey,
         record: &AliasRecord,
         expected: Option<&str>,
-    ) -> LambdaResult<()> {
+    ) -> FunctionResult<()> {
         let alias_key = key.alias(self, &record.name);
         self.retry(|| {
             let parent = self.require_function(key)?;
@@ -62,7 +62,7 @@ impl PlatformFunctionMetadataStore {
         key: &FunctionKey,
         parent: &Row<FunctionRecord>,
         version: u64,
-    ) -> LambdaResult<Option<CleanupIntent>> {
+    ) -> FunctionResult<Option<CleanupIntent>> {
         let version_key = key.version(self, version);
         let row = self
             .versions
@@ -77,7 +77,7 @@ impl PlatformFunctionMetadataStore {
             |alias: &AliasRecord| alias.target == VersionRef::Published(version),
         )?;
         if !aliases.items.is_empty() {
-            return Err(LambdaError::ResourceConflict(format!(
+            return Err(FunctionError::ResourceConflict(format!(
                 "Version {version} is referenced by an alias"
             )));
         }
@@ -100,7 +100,7 @@ impl PlatformFunctionMetadataStore {
         &self,
         key: &FunctionKey,
         parent: &Row<FunctionRecord>,
-    ) -> LambdaResult<Option<CleanupIntent>> {
+    ) -> FunctionResult<Option<CleanupIntent>> {
         let capacity = MAX_TRANSACT_WRITE_ITEMS - 2;
         let versions = self.versions.page::<FunctionVersionRecord>(
             &self.client,
@@ -125,7 +125,7 @@ impl PlatformFunctionMetadataStore {
         )?;
         if versions.has_more || aliases.has_more || configs.has_more {
             // A series of independent deletes cannot fulfill the one-commit port contract.
-            return Err(LambdaError::ResourceConflict(format!(
+            return Err(FunctionError::ResourceConflict(format!(
                 "Delete published versions or aliases (or event invoke configs) before deleting a function with more than {capacity} children"
             )));
         }

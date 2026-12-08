@@ -21,7 +21,7 @@
         "gwWebdav": { "$ref": "#/definitions/image" },
         "gwTable": { "$ref": "#/definitions/image" },
         "gwSqs": { "$ref": "#/definitions/image" },
-        "gwLambda": { "$ref": "#/definitions/image" },
+        "gwFunction": { "$ref": "#/definitions/image" },
         "gwRdb": { "$ref": "#/definitions/image" },
         "idVault": { "$ref": "#/definitions/image" },
         "cli": { "$ref": "#/definitions/image" }
@@ -433,7 +433,7 @@
         "autoscaling": { "$ref": "#/definitions/autoscaling" }
       }
     },
-    "lambda": {
+    "function": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
@@ -587,7 +587,7 @@
         "webdavHost": { "type": "string" },
         "tableHost": { "type": "string" },
         "sqsHost": { "type": "string" },
-        "lambdaHost": { "type": "string", "maxLength": 253 },
+        "functionHost": { "type": "string", "maxLength": 253 },
         "rdbDataHost": { "type": "string" },
         "idVaultHost": { "type": "string", "maxLength": 253 },
         "tlsSecretName": { "type": "string" }

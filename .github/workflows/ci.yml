@@ -198,10 +198,10 @@ jobs:
           name: dashboard-ui-dist
           path: crates/dashboard/ui/dist
 
-      - name: Install system tools and Lambda sandbox (lld, ruby, Bubblewrap)
+      - name: Install system tools and Function sandbox (lld, ruby, Bubblewrap)
         run: |
           sudo apt-get update
-          bash scripts/ci/setup-lambda-sandbox.sh lld ruby
+          bash scripts/ci/setup-function-sandbox.sh lld ruby
 
       - name: Install Helm v4.3.1
         run: |
@@ -440,7 +440,7 @@ jobs:
       - name: Install lld and Bubblewrap
         run: |
           sudo apt-get update
-          bash scripts/ci/setup-lambda-sandbox.sh lld
+          bash scripts/ci/setup-function-sandbox.sh lld
 
       - uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
 

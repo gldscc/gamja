@@ -1,4 +1,4 @@
-//! Lambda lifecycle orchestration over the metadata, bundle, and runtime ports.
+//! Function lifecycle orchestration over the metadata, bundle, and runtime ports.
 //!
 //! Bundle ownership is 1:1. Each function or version record owns the blob
 //! `code/{namespace}/{function_name}/{revision_id}`, so publishing copies the `$LATEST` bundle and
@@ -17,7 +17,7 @@ pub use invoke::{AsyncExecutionResult, InvokeInput, InvokeOutput, ResolvedAsyncT
 
 use crate::{
     aws::{
-        error::{LambdaError, LambdaResult},
+        error::{FunctionError, FunctionResult},
         router::{ListPage, missing_member},
         types::{
             CreateFunctionRequest, Environment, FunctionCodeLocation, FunctionConfiguration,
@@ -51,7 +51,7 @@ const COMMIT_ATTEMPTS: usize = 8;
 const RECLAIM_ATTEMPTS: usize = 3;
 
 /// AWS Lambda operations for functions in one region.
-pub struct LambdaService<M, C, R> {
+pub struct FunctionService<M, C, R> {
     metadata: M,
     bundles: C,
     runtime: R,
@@ -94,7 +94,7 @@ impl From<FunctionVersionRecord> for FunctionSnapshot {
     }
 }
 
-impl<M, C, R> LambdaService<M, C, R>
+impl<M, C, R> FunctionService<M, C, R>
 where
     M: FunctionMetadataStore,
     C: CodeBundleStore,
@@ -144,7 +144,7 @@ where
         code_source: CodeSource,
         request: CreateFunctionRequest,
         s3_fetcher: Option<&dyn S3CodeFetcher>,
-    ) -> LambdaResult<FunctionConfiguration> {
+    ) -> FunctionResult<FunctionConfiguration> {
         let PackageType::Zip = request.package_type;
         let settings = FunctionSettings {
             runtime: parse_runtime(
@@ -163,7 +163,7 @@ where
                 None => Default::default(),
                 Some([architecture]) => *architecture,
                 Some(_) => {
-                    return Err(LambdaError::invalid(
+                    return Err(FunctionError::invalid(
                         "'Architectures' must contain exactly one value",
                     ));
                 }
@@ -176,7 +176,7 @@ where
             CodeSource::ZipFile(encoded) => {
                 let bundle = decode_zip_file(&encoded)?;
                 if self.metadata.get_function(ns, &name).await?.is_some() {
-                    return Err(LambdaError::ResourceConflict(format!(
+                    return Err(FunctionError::ResourceConflict(format!(
                         "Function already exist: {name}"
                     )));
                 }
@@ -184,7 +184,7 @@ where
             }
             CodeSource::S3Object { bucket, key } => {
                 if self.metadata.get_function(ns, &name).await?.is_some() {
-                    return Err(LambdaError::ResourceConflict(format!(
+                    return Err(FunctionError::ResourceConflict(format!(
                         "Function already exist: {name}"
                     )));
                 }
@@ -223,7 +223,7 @@ where
         &self,
         ns: &str,
         target: &FunctionTarget,
-    ) -> LambdaResult<GetFunctionResponse> {
+    ) -> FunctionResult<GetFunctionResponse> {
         let configuration = self.get_function_configuration(ns, target).await?;
         Ok(GetFunctionResponse {
             configuration,
@@ -239,7 +239,7 @@ where
         &self,
         ns: &str,
         target: &FunctionTarget,
-    ) -> LambdaResult<FunctionConfiguration> {
+    ) -> FunctionResult<FunctionConfiguration> {
         let snapshot = self.resolve(ns, target).await?;
         let qualifier = target.qualifier.as_ref().map(|q| q as &dyn fmt::Display);
         Ok(self.configuration(ns, &target.name, qualifier, snapshot))
@@ -249,7 +249,7 @@ where
         &self,
         ns: &str,
         page: ListPage<String>,
-    ) -> LambdaResult<ListFunctionsResponse> {
+    ) -> FunctionResult<ListFunctionsResponse> {
         let found = self
             .metadata
             .list_functions(ns, page.marker.as_deref(), page.max_items)
@@ -275,7 +275,7 @@ where
         code_source: CodeSource,
         request: UpdateFunctionCodeRequest,
         s3_fetcher: Option<&dyn S3CodeFetcher>,
-    ) -> LambdaResult<FunctionConfiguration> {
+    ) -> FunctionResult<FunctionConfiguration> {
         let expected = request.revision_id.as_deref();
         let bundle = match code_source {
             CodeSource::ZipFile(encoded) => {
@@ -324,7 +324,7 @@ where
         name: &str,
         expected: Option<&str>,
         update: CodeUpdate,
-    ) -> LambdaResult<(FunctionRecord, String)> {
+    ) -> FunctionResult<(FunctionRecord, String)> {
         for _ in 0..COMMIT_ATTEMPTS {
             let current = self.load_at_revision(ns, name, expected).await?;
             match self
@@ -333,7 +333,7 @@ where
                 .await
             {
                 Ok(record) => return Ok((record, current.code.blob_key)),
-                Err(LambdaError::PreconditionFailed(_)) if expected.is_none() => {}
+                Err(FunctionError::PreconditionFailed(_)) if expected.is_none() => {}
                 Err(error) => return Err(error),
             }
         }
@@ -345,7 +345,7 @@ where
         ns: &str,
         name: &str,
         request: UpdateFunctionConfigurationRequest,
-    ) -> LambdaResult<FunctionConfiguration> {
+    ) -> FunctionResult<FunctionConfiguration> {
         let runtime = request.runtime.as_deref().map(parse_runtime).transpose()?;
         let expected = request.revision_id.as_deref();
         for _ in 0..COMMIT_ATTEMPTS {
@@ -383,7 +383,7 @@ where
                     }
                     return Ok(self.configuration(ns, name, None, record.into()));
                 }
-                Err(LambdaError::PreconditionFailed(_)) if expected.is_none() => {}
+                Err(FunctionError::PreconditionFailed(_)) if expected.is_none() => {}
                 Err(error) => return Err(error),
             }
         }
@@ -394,17 +394,17 @@ where
         &self,
         ns: &str,
         target: &FunctionTarget,
-    ) -> LambdaResult<()> {
+    ) -> FunctionResult<()> {
         let version = match &target.qualifier {
             None => None,
             Some(Qualifier::Version(VersionRef::Published(version))) => Some(*version),
             Some(Qualifier::Version(VersionRef::Latest)) => {
-                return Err(LambdaError::invalid(
+                return Err(FunctionError::invalid(
                     "$LATEST version cannot be deleted without deleting the function.",
                 ));
             }
             Some(Qualifier::Alias(_)) => {
-                return Err(LambdaError::invalid(
+                return Err(FunctionError::invalid(
                     "Deletion of aliases is not currently supported. Use DeleteAlias.",
                 ));
             }
@@ -425,7 +425,7 @@ where
         ns: &str,
         name: &str,
         request: TagResourceRequest,
-    ) -> LambdaResult<()> {
+    ) -> FunctionResult<()> {
         let tags = request.tags.ok_or_else(|| missing_member("tags"))?;
         validate_tags(&tags)?;
         self.metadata.tag_resource(ns, name, tags).await
@@ -436,17 +436,17 @@ where
         ns: &str,
         name: &str,
         tag_keys: &[String],
-    ) -> LambdaResult<()> {
+    ) -> FunctionResult<()> {
         self.metadata.untag_resource(ns, name, tag_keys).await
     }
 
-    pub(crate) async fn list_tags(&self, ns: &str, name: &str) -> LambdaResult<ListTagsResponse> {
+    pub(crate) async fn list_tags(&self, ns: &str, name: &str) -> FunctionResult<ListTagsResponse> {
         Ok(ListTagsResponse {
             tags: self.metadata.list_tags(ns, name).await?,
         })
     }
 
-    async fn load(&self, ns: &str, name: &str) -> LambdaResult<FunctionRecord> {
+    async fn load(&self, ns: &str, name: &str) -> FunctionResult<FunctionRecord> {
         self.metadata
             .get_function(ns, name)
             .await?
@@ -458,7 +458,7 @@ where
         ns: &str,
         name: &str,
         expected: Option<&str>,
-    ) -> LambdaResult<FunctionRecord> {
+    ) -> FunctionResult<FunctionRecord> {
         let record = self.load(ns, name).await?;
         if let Some(expected) = expected {
             record.check_revision(expected)?;
@@ -467,7 +467,7 @@ where
     }
 
     /// Resolve an optional version or alias qualifier to the code and settings it selects.
-    async fn resolve(&self, ns: &str, target: &FunctionTarget) -> LambdaResult<FunctionSnapshot> {
+    async fn resolve(&self, ns: &str, target: &FunctionTarget) -> FunctionResult<FunctionSnapshot> {
         let name = &target.name;
         let version = match &target.qualifier {
             None => VersionRef::Latest,
@@ -485,14 +485,19 @@ where
         }
     }
 
-    fn not_found(&self, ns: &str, name: &str, qualifier: Option<&dyn fmt::Display>) -> LambdaError {
-        LambdaError::ResourceNotFound(format!(
+    fn not_found(
+        &self,
+        ns: &str,
+        name: &str,
+        qualifier: Option<&dyn fmt::Display>,
+    ) -> FunctionError {
+        FunctionError::ResourceNotFound(format!(
             "Function not found: {}",
             function_arn(&self.region, ns, name, qualifier)
         ))
     }
 
-    fn validate_settings(&self, settings: &FunctionSettings) -> LambdaResult<()> {
+    fn validate_settings(&self, settings: &FunctionSettings) -> FunctionResult<()> {
         parse_handler(&settings.handler)?;
         validate_description(&settings.description)?;
         validate_memory(settings.memory_mb, &self.policy)?;
@@ -500,7 +505,7 @@ where
         validate_environment(&settings.environment)
     }
 
-    async fn store_bundle(&self, blob_key: String, bundle: Bytes) -> LambdaResult<CodeArtifact> {
+    async fn store_bundle(&self, blob_key: String, bundle: Bytes) -> FunctionResult<CodeArtifact> {
         let meta = self.bundles.put_bundle(&blob_key, bundle).await?;
         Ok(CodeArtifact {
             blob_key,
@@ -513,9 +518,9 @@ where
     /// failure the commit may have landed, so the bundle is kept.
     async fn discard_if_rejected<T>(
         &self,
-        result: LambdaResult<T>,
+        result: FunctionResult<T>,
         blob_key: String,
-    ) -> LambdaResult<T> {
+    ) -> FunctionResult<T> {
         if let Err(error) = &result
             && error.is_definite_rejection()
         {
@@ -531,7 +536,7 @@ where
         while let Err(error) = self.bundles.delete_bundles(blob_keys).await {
             if attempt == RECLAIM_ATTEMPTS {
                 model::log::error(
-                    "lambda",
+                    "function",
                     "unreferenced code bundles were not deleted",
                     &[
                         model::log::Field::str("blob_keys", &blob_keys.join(",")),
@@ -581,8 +586,8 @@ fn next_marker<T>(has_more: bool, last: Option<&T>, key: impl Fn(&T) -> String) 
     last.filter(|_| has_more).map(key)
 }
 
-fn update_in_progress(name: &str) -> LambdaError {
-    LambdaError::ResourceConflict(format!(
+fn update_in_progress(name: &str) -> FunctionError {
+    FunctionError::ResourceConflict(format!(
         "The operation cannot be performed at this time. An update is in progress for resource: {name}"
     ))
 }
@@ -598,9 +603,9 @@ async fn fetch_s3_bundle(
     bucket: &str,
     key: &str,
     s3_fetcher: Option<&dyn S3CodeFetcher>,
-) -> LambdaResult<Bytes> {
+) -> FunctionResult<Bytes> {
     let fetcher = s3_fetcher.ok_or_else(|| {
-        LambdaError::invalid(
+        FunctionError::invalid(
             "S3 code loading is not available: internal S3 gateway endpoint is not configured",
         )
     })?;

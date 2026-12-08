@@ -1,4 +1,4 @@
-use crate::{LambdaError, LambdaResult};
+use crate::{FunctionError, FunctionResult};
 use async_trait::async_trait;
 use auth::{
     Authority, TemporaryCredentials,
@@ -27,7 +27,7 @@ pub trait RoleAssumer: Send + Sync + 'static {
         &self,
         role_arn: &str,
         session_name: &str,
-    ) -> LambdaResult<AssumedRoleCredentials>;
+    ) -> FunctionResult<AssumedRoleCredentials>;
 
     async fn revoke_credentials(&self, _access_key_id: &str) {}
 }
@@ -47,7 +47,7 @@ impl RoleAssumer for AuthorityRoleAssumer {
     async fn revoke_credentials(&self, access_key_id: &str) {
         if let Err(error) = self.authority.revoke_sts_credential(access_key_id).await {
             model::log::warn(
-                "lambda",
+                "function",
                 "could not revoke execution credential",
                 &[model::log::Field::display("error", &error)],
             );
@@ -58,7 +58,7 @@ impl RoleAssumer for AuthorityRoleAssumer {
         &self,
         role_arn: &str,
         session_name: &str,
-    ) -> LambdaResult<AssumedRoleCredentials> {
+    ) -> FunctionResult<AssumedRoleCredentials> {
         self.authority
             .assume_role_as_service(
                 crate::aws::router::LAMBDA_SERVICE_PRINCIPAL,
@@ -70,7 +70,7 @@ impl RoleAssumer for AuthorityRoleAssumer {
                 },
             )
             .await
-            .map_err(LambdaError::from)
+            .map_err(FunctionError::from)
     }
 }
 
@@ -114,7 +114,7 @@ impl ExecutionCredentialCache {
         role_arn: &str,
         session_name: &str,
         timeout_secs: u32,
-    ) -> LambdaResult<Arc<TemporaryCredentials>> {
+    ) -> FunctionResult<Arc<TemporaryCredentials>> {
         let key = (
             namespace.to_owned(),
             function_name.to_owned(),
@@ -148,7 +148,7 @@ impl ExecutionCredentialCache {
         let creds = Arc::new(assumed.credentials);
         if creds.expiration.saturating_sub(now_secs()) <= u64::from(timeout_secs) {
             self.assumer.revoke_credentials(&creds.access_key_id).await;
-            return Err(LambdaError::Service(
+            return Err(FunctionError::Service(
                 "STS execution credentials expire before the invocation deadline".into(),
             ));
         }

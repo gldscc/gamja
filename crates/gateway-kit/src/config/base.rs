@@ -134,16 +134,16 @@ impl BaseSpec {
         ],
     );
 
-    pub const LAMBDA: Self = Self::standard(
-        "gamja-gw-lambda",
-        env::LAMBDA_BIND,
+    pub const FUNCTION: Self = Self::standard(
+        "gamja-gw-function",
+        env::FUNCTION_BIND,
         [
-            "invalid GAMJA_LAMBDA_BIND",
-            "gamja-gw-lambda config exceeds 128 KiB",
-            "gamja-gw-lambda config must be UTF-8",
-            "invalid gamja-gw-lambda TOML config",
-            "invalid gamja-gw-lambda resource limits",
-            "Lambda bind and metrics_bind cannot share a port",
+            "invalid GAMJA_FUNCTION_BIND",
+            "gamja-gw-function config exceeds 128 KiB",
+            "gamja-gw-function config must be UTF-8",
+            "invalid gamja-gw-function TOML config",
+            "invalid gamja-gw-function resource limits",
+            "Function bind and metrics_bind cannot share a port",
         ],
     );
 

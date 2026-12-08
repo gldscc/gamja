@@ -29,7 +29,7 @@ async fn delete_function_over_child_limit_is_rejected_without_removing_rows() {
         .unwrap();
 
     let error = store.delete_function(NS, "limit", None).await.unwrap_err();
-    assert!(matches!(error, LambdaError::ResourceConflict(_)));
+    assert!(matches!(error, FunctionError::ResourceConflict(_)));
     assert!(
         error
             .detail()
