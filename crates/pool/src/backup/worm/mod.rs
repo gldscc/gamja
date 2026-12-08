@@ -21,11 +21,12 @@ use self::{
     },
 };
 use super::RestoredObject;
-use crate::{IntoPoolStorageAccess, PoolStorageAccess, SCAN_PAGE, WRITE_WAIT, roots::RootReason};
+use crate::{SCAN_PAGE, WRITE_WAIT, roots::RootReason};
 use contracts::{
     ObjectService,
     security_shield::{WormLockRecord, WormLockTarget},
     slab::{CompactReport, ExtentPtr, SlabPort},
+    storage::{KvBatchOp, KvDurabilityPort, NoopKvDurabilityPort, encode_tkv1_ops},
 };
 use model::{ChunkId, Error, ObjectInfo, ObjectReference, PreparedReceipt, Result, cdc::Sketch};
 use parking_lot::Mutex;
@@ -34,7 +35,7 @@ use std::{
     io::Read,
     sync::Arc,
 };
-use volume::{Snapshot, Store};
+use volume::{KvOp, Snapshot, Store};
 
 /// Zero-copy object reference and metadata entry passed to [`SealWormSnapshotReq`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -159,10 +160,11 @@ impl SlabPort for UnwiredWormSlab {
     }
 }
 
-/// Persistent fail-closed WORM lock manager decoupled behind [`PoolStorageAccess`].
+/// Persistent fail-closed WORM lock manager backed by a shard's `volume::Store`.
 pub struct WormLockStore {
-    storage: Arc<dyn PoolStorageAccess>,
+    store: Arc<Store>,
     slab: Arc<dyn SlabPort>,
+    durability: Arc<dyn KvDurabilityPort>,
     /// Temporary pre-infection `Snapshot` handles captured before sealing and released on seal.
     pinned_snapshots: Mutex<BTreeMap<u64, Arc<Snapshot>>>,
     /// Serializes seal/expire mutations in-process to prevent concurrent staging races.
@@ -171,33 +173,53 @@ pub struct WormLockStore {
 
 impl WormLockStore {
     /// Attach a metadata/lock-only WORM lock store (failing closed on payload assembly/restore).
-    pub fn new(storage: impl IntoPoolStorageAccess) -> Self {
-        Self::with_slab(storage, Arc::new(UnwiredWormSlab))
+    pub fn new(store: Arc<Store>) -> Self {
+        Self::with_slab(store, Arc::new(UnwiredWormSlab))
     }
 
     /// Attach a WORM lock store with a mandatory [`SlabPort`] for full snapshot seal/restore.
-    pub fn with_slab(storage: impl IntoPoolStorageAccess, slab: Arc<dyn SlabPort>) -> Self {
+    pub fn with_slab(store: Arc<Store>, slab: Arc<dyn SlabPort>) -> Self {
         Self {
-            storage: storage.into_storage_access(),
+            store,
             slab,
+            durability: Arc::new(NoopKvDurabilityPort),
             pinned_snapshots: Mutex::new(BTreeMap::new()),
             seal_mutex: Mutex::new(()),
         }
     }
 
-    /// Borrow the underlying [`PoolStorageAccess`] port.
-    pub fn storage(&self) -> &Arc<dyn PoolStorageAccess> {
-        &self.storage
+    /// Attach a shard-scoped replicated [`KvDurabilityPort`] for Tier-1 fencing and replication.
+    pub fn with_durability(mut self, durability: Arc<dyn KvDurabilityPort>) -> Self {
+        self.durability = durability;
+        self
     }
 
-    /// Clone the underlying `volume::Store` handle via [`PoolStorageAccess::raw_volume_store`].
+    fn commit_kv_ops_replicated(&self, ops: &[KvOp<'_>]) -> Result<()> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        self.durability.before_write(0)?;
+        let encoded = encode_tkv1_ops(
+            ops.iter().map(|op| match *op {
+                KvOp::Put(k, v) => KvBatchOp::Put(k, v),
+                KvOp::Delete(k) => KvBatchOp::Delete(k),
+            }),
+            ops.len().saturating_mul(64),
+        )?;
+        if !self.durability.commit_kv_ops(0, &encoded)? {
+            self.store.commit_kv_ops(ops, WRITE_WAIT)?;
+        }
+        self.durability.after_commit(0, self.store.generation()?)
+    }
+
+    /// Clone the underlying `volume::Store` handle.
     pub fn store(&self) -> Arc<Store> {
-        self.storage.raw_volume_store()
+        Arc::clone(&self.store)
     }
 
     /// Open a read `Snapshot` of the underlying volume `Store`.
     pub fn snapshot(&self) -> Result<Snapshot> {
-        self.storage.snapshot()
+        self.store.snapshot()
     }
 
     /// Capture a [`WormObjectInput`] zero-copy when the native blob stage exists in `snap`,
@@ -243,7 +265,7 @@ impl WormLockStore {
 
     /// Capture and pin a clean baseline `Snapshot` at its current generation in memory.
     pub fn capture_baseline_snapshot(&self) -> Result<u64> {
-        let snap = Arc::new(self.storage.snapshot()?);
+        let snap = Arc::new(self.store.snapshot()?);
         let gen_num = snap.generation();
         self.pinned_snapshots.lock().insert(gen_num, snap);
         Ok(gen_num)
@@ -254,7 +276,7 @@ impl WormLockStore {
         let _seal_guard = self.seal_mutex.lock();
         let record = build_and_validate_lock_record(req)?;
         let lock_key = worm_lock_key(&record.lock_id);
-        if self.storage.get(&lock_key)?.is_some() {
+        if self.store.get(&lock_key)?.is_some() {
             return Err(Error::Conflict(
                 format!(
                     "WORM lock '{}' already exists and is immutable",
@@ -265,7 +287,7 @@ impl WormLockStore {
         }
 
         let sorted_objects = sort_and_validate_objects(&req.objects)?;
-        let snap = self.storage.snapshot()?;
+        let snap = self.store.snapshot()?;
         let mut staging_writes: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         let mut pinned_receipts = self.collect_worm_receipts(req, record.target.base_generation)?;
         let mut staged_extents: Vec<ExtentPtr> = Vec::new();
@@ -343,7 +365,7 @@ impl WormLockStore {
         }
         if let Err(err) = self.commit_worm_seal_atomically(&lock_key, &record.lock_id, &seal_writes)
         {
-            if self.storage.get(&lock_key).ok().flatten().is_none() {
+            if self.store.get(&lock_key).ok().flatten().is_none() {
                 let _ = self.cleanup_unsealed_staging(&record.lock_id);
                 self.release_staged_extents(&staged_extents);
             }
@@ -363,7 +385,7 @@ impl WormLockStore {
         staging: &[(Vec<u8>, Vec<u8>)],
         seal: &[(Vec<u8>, Vec<u8>)],
     ) -> bool {
-        let limits = self.storage.limits();
+        let limits = self.store.limits();
         let max_ops = limits.max_write_operations.saturating_sub(2).max(1);
         let max_bytes = (limits.max_write_bytes / 2).max(64 * 1024);
         let total_ops = staging.len().saturating_add(seal.len());
@@ -411,31 +433,30 @@ impl WormLockStore {
         lock_id: &str,
         seal_entries: &[(Vec<u8>, Vec<u8>)],
     ) -> Result<()> {
-        self.storage.write_tx_wait(WRITE_WAIT, &mut |tx| {
-            if tx.get(lock_key)?.is_some() {
-                return Err(Error::Conflict(
-                    format!("WORM lock '{lock_id}' already exists and is immutable").into(),
-                ));
-            }
-            for (k, v) in seal_entries {
-                tx.put(k, v)?;
-            }
-            Ok(())
-        })
+        if self.store.get(lock_key)?.is_some() {
+            return Err(Error::Conflict(
+                format!("WORM lock '{lock_id}' already exists and is immutable").into(),
+            ));
+        }
+        let ops: Vec<KvOp<'_>> = seal_entries
+            .iter()
+            .map(|(k, v)| KvOp::Put(k.as_slice(), v.as_slice()))
+            .collect();
+        self.commit_kv_ops_replicated(&ops)
     }
 
     /// Fetch a persisted [`WormLockRecord`] by `lock_id`.
     pub fn get_worm_lock(&self, lock_id: &str) -> Result<WormLockRecord> {
         let key = worm_lock_key(lock_id);
-        let Some(raw) = self.storage.get(&key)? else {
+        let Some(raw) = self.store.get(&key)? else {
             return Err(Error::NotFound);
         };
-        decode_worm_lock(&raw)
+        decode_worm_lock(raw.as_slice())
     }
 
     /// List all persisted WORM locks sorted by `lock_id`.
     pub fn list_worm_locks(&self) -> Result<Vec<WormLockRecord>> {
-        let snap = self.storage.snapshot()?;
+        let snap = self.store.snapshot()?;
         list_worm_locks_from_snapshot(&snap)
     }
 
@@ -443,27 +464,21 @@ impl WormLockStore {
     ///
     /// Fails closed with [`Error::Unauthorized`] whenever `now_ms < retain_until_ms`.
     pub fn delete_or_expire_worm_lock(&self, lock_id: &str, now_ms: u64) -> Result<WormLockRecord> {
+        let _seal_guard = self.seal_mutex.lock();
         let record = self.get_worm_lock(lock_id)?;
         if !record.can_expire_at(now_ms) {
             return Err(Error::Unauthorized);
         }
 
         let inline_extents_to_release = self.collect_inline_extents_for_lock(lock_id)?;
-
-        self.storage.write_tx_wait(WRITE_WAIT, &mut |tx| {
-            let lock_key = worm_lock_key(lock_id);
-            let Some(raw) = tx.get(&lock_key)? else {
-                return Err(Error::NotFound);
-            };
-            let current = decode_worm_lock(&raw)?;
-            if !current.can_expire_at(now_ms) {
-                return Err(Error::Unauthorized);
-            }
-            tx.delete(&lock_key)?;
-            tx.delete(&worm_pin_key(current.target.base_generation, lock_id))?;
-            tx.delete(&worm_snap_key(lock_id))?;
-            Ok(())
-        })?;
+        let lock_key = worm_lock_key(lock_id);
+        let pin_key = worm_pin_key(record.target.base_generation, lock_id);
+        let snap_key = worm_snap_key(lock_id);
+        self.commit_kv_ops_replicated(&[
+            KvOp::Delete(&lock_key),
+            KvOp::Delete(&pin_key),
+            KvOp::Delete(&snap_key),
+        ])?;
 
         for prefix in [worm_rcpt_prefix(lock_id), worm_obj_prefix(lock_id)] {
             self.delete_prefix_batches(&prefix)?;
@@ -485,7 +500,7 @@ impl WormLockStore {
 
     fn collect_inline_extents_for_lock(&self, lock_id: &str) -> Result<Vec<ExtentPtr>> {
         let prefix = worm_obj_prefix(lock_id);
-        let snap = self.storage.snapshot()?;
+        let snap = self.store.snapshot()?;
         if !snap.may_contain_prefix(&prefix) {
             return Ok(Vec::new());
         }
@@ -505,7 +520,7 @@ impl WormLockStore {
         if entries.is_empty() {
             return Ok(());
         }
-        let limits = self.storage.limits();
+        let limits = self.store.limits();
         let max_ops = limits.max_write_operations.saturating_sub(2).max(1);
         let max_bytes = (limits.max_write_bytes / 2).max(64 * 1024);
 
@@ -521,13 +536,11 @@ impl WormLockStore {
                 batch_bytes = batch_bytes.saturating_add(row_bytes);
                 end += 1;
             }
-            let slice = &entries[start..end];
-            self.storage.write_tx_wait(WRITE_WAIT, &mut |tx| {
-                for (k, v) in slice {
-                    tx.put(k, v)?;
-                }
-                Ok(())
-            })?;
+            let ops: Vec<KvOp<'_>> = entries[start..end]
+                .iter()
+                .map(|(k, v)| KvOp::Put(k.as_slice(), v.as_slice()))
+                .collect();
+            self.commit_kv_ops_replicated(&ops)?;
             start = end;
         }
         Ok(())
@@ -535,30 +548,29 @@ impl WormLockStore {
 
     fn delete_prefix_batches(&self, prefix: &[u8]) -> Result<()> {
         let batch_limit = self
-            .storage
+            .store
             .limits()
             .max_write_operations
             .saturating_sub(2)
             .clamp(1, SCAN_PAGE);
-        if !self.storage.snapshot()?.may_contain_prefix(prefix) {
+        if !self.store.snapshot()?.may_contain_prefix(prefix) {
             return Ok(());
         }
         let mut pages = crate::PageCursorIter::from_fetcher(
             prefix,
             batch_limit,
             |after: Option<&[u8]>, limit: usize| {
-                self.storage.snapshot()?.scan_prefix(prefix, after, limit)
+                self.store.snapshot()?.scan_prefix(prefix, after, limit)
             },
         );
         while let Some(page) = pages.next_page()? {
             let keys_to_del: Vec<Vec<u8>> = page.entries.iter().map(|(k, _)| k.clone()).collect();
             drop(page);
-            self.storage.write_tx_wait(WRITE_WAIT, &mut |tx| {
-                for key in &keys_to_del {
-                    tx.delete(key)?;
-                }
-                Ok(())
-            })?;
+            let ops: Vec<KvOp<'_>> = keys_to_del
+                .iter()
+                .map(|k| KvOp::Delete(k.as_slice()))
+                .collect();
+            self.commit_kv_ops_replicated(&ops)?;
         }
         Ok(())
     }

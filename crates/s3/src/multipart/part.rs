@@ -260,9 +260,13 @@ pub(super) fn reserve_part_intent(
         .checked_add(1)
         .ok_or_else(|| s3s::s3_error!(InternalError))?;
     state.quota.reserve(PART_CHARGE)?;
-    let (intent_item, _) =
-        build_bucket_item(BUCKET_INTENT, &intent_sk(id, &intent_id), &encode(&intent)?)?;
     let ttl = upload_ttl_secs(&upload.value, state);
+    let (intent_item, _) = build_multipart_item(
+        MP_PK_INTENT,
+        &intent_sk(id, &intent_id),
+        &encode(&intent)?,
+        Some(ttl),
+    )?;
     let (upload_item, _) = build_upload_item(&upload.value, ttl)?;
     let reserved = vec![
         contracts::table::TransactWriteAction::Put {
@@ -271,9 +275,9 @@ pub(super) fn reserve_part_intent(
             condition: Some(rev_cond(upload.rev)),
         },
         contracts::table::TransactWriteAction::Put {
-            table_id: state.s3_tables.buckets,
+            table_id: state.s3_tables.multipart,
             item: intent_item,
-            condition: Some(missing_cond("bucket")),
+            condition: Some(missing_cond("pk")),
         },
     ];
     if let Err(failure) = quota::update(state, 0, charge as i128, reserved) {
@@ -409,7 +413,8 @@ pub(super) fn finalize_part_commit(
     reserved_upload.value.session.touched = now();
     let ttl = upload_ttl_secs(&reserved_upload.value, state);
     let (part_item, _) = build_part_item(&meta.id, &record, ttl)?;
-    let (intent_item, _) = build_bucket_item(BUCKET_INTENT, &intent_key, &encode(&intent)?)?;
+    let (intent_item, _) =
+        build_multipart_item(MP_PK_INTENT, &intent_key, &encode(&intent)?, Some(ttl))?;
     let part_cond = match previous {
         Some(old) => rev_cond(old.rev),
         None => missing_cond("upload_id"),
@@ -425,7 +430,7 @@ pub(super) fn finalize_part_commit(
                 condition: Some(part_cond),
             },
             contracts::table::TransactWriteAction::Put {
-                table_id: state.s3_tables.buckets,
+                table_id: state.s3_tables.multipart,
                 item: intent_item,
                 condition: Some(rev_cond(persisted_intent.rev)),
             },

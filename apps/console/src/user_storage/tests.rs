@@ -1,6 +1,7 @@
 use super::{
     Catalog as UserCatalog, RemoteBucketStorage,
-    shares::{CONTAINER_CACHE_TTL, FilesPortFactory, RemoteFileShareStorage},
+    share_usage::collect_share_usage,
+    shares::{CONTAINER_CACHE_TTL, FilesPortFactory, new_file_share_storage},
 };
 use auth::user::storage::Storage;
 use contracts::{
@@ -358,7 +359,7 @@ fn share_cache_export_info_and_usage_hardlink_dedup() {
         11 => Arc::clone(&a11) as _,
         _ => Arc::clone(&a12) as _,
     });
-    let st = RemoteFileShareStorage::new(Arc::clone(&cat) as _, factory, "127.0.0.1".into(), 2049);
+    let st = new_file_share_storage(Arc::clone(&cat) as _, factory, "127.0.0.1".into(), 2049);
 
     let _b = st.bind("docs").unwrap();
     assert!(
@@ -370,9 +371,9 @@ fn share_cache_export_info_and_usage_hardlink_dedup() {
     );
     st.invalidate_cache();
     assert_eq!(st.shares().len(), 1);
-    st.set_shares_ttl(Duration::ZERO);
+    st.set_cache_ttl(Duration::ZERO);
     assert_eq!(st.stat("docs", "").unwrap().kind, "directory");
-    st.set_shares_ttl(CONTAINER_CACHE_TTL);
+    st.set_cache_ttl(CONTAINER_CACHE_TTL);
     cat.shares
         .write()
         .push(ctr(CK::Share, "media", 11, 2, false));
@@ -383,7 +384,7 @@ fn share_cache_export_info_and_usage_hardlink_dedup() {
 
     cat.shares.write().push(ctr(CK::Share, "down", 12, 3, true));
     st.invalidate_cache();
-    let (full, _) = st.collect_usage(None, 64, 16).unwrap();
+    let (full, _) = collect_share_usage(&st, None, 64, 16).unwrap();
     let (docs, down) = (
         full.iter().find(|s| s.id == "share-docs").unwrap(),
         full.iter().find(|s| s.id == "share-down").unwrap(),
@@ -396,8 +397,7 @@ fn share_cache_export_info_and_usage_hardlink_dedup() {
             && down.logical_bytes.is_none()
             && down.item_count.is_none()
             && down.truncated
-            && st
-                .collect_usage(Some(&["share-docs".into()]), 2, 16)
+            && collect_share_usage(&st, Some(&["share-docs".into()]), 2, 16)
                 .unwrap()
                 .0[0]
                 .truncated

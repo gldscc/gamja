@@ -41,8 +41,11 @@ impl MetadataStore {
         let tx = self.database.begin_read_at(snapshot)?;
         let (object, metadata) = {
             let table = tx.open_table(OBJECTS)?;
-            let value = table.get(encoded.as_slice())?.ok_or(Error::NotFound)?;
-            decode_description(value.value(), dataset, key)?
+            table
+                .get_with(encoded.as_slice(), |raw| {
+                    decode_description(raw, dataset, key)
+                })?
+                .ok_or(Error::NotFound)?
         };
         Ok((object, metadata, tx.into_snapshot()?))
     }
@@ -96,8 +99,11 @@ impl NamespacePort for MetadataStore {
         let encoded = object_key(dataset, key)?;
         let tx = self.database.begin_read()?;
         let table = tx.open_table(OBJECTS)?;
-        let value = table.get(encoded.as_slice())?.ok_or(Error::NotFound)?;
-        decode_description(value.value(), dataset, key)
+        table
+            .get_with(encoded.as_slice(), |raw| {
+                decode_description(raw, dataset, key)
+            })?
+            .ok_or(Error::NotFound)
     }
     fn publication_metadata(&self) -> &dyn contracts::NamespacePublication {
         self
@@ -115,8 +121,11 @@ impl NamespacePort for MetadataStore {
         let tx = self.database.begin_read()?;
         let table = tx.open_table(OPERATIONS)?;
         let key = operation_key(dataset, operation);
-        let value = table.get(key.as_slice())?.ok_or(Error::NotFound)?;
-        let record = decode_operation(value.value(), dataset, operation)?;
+        let record = table
+            .get_with(key.as_slice(), |raw| {
+                decode_operation(raw, dataset, operation)
+            })?
+            .ok_or(Error::NotFound)?;
         record.committed_object()?;
         Ok(record.application_metadata)
     }
@@ -126,62 +135,57 @@ impl NamespacePort for MetadataStore {
         if let Some(allocator) = &self.allocator {
             return allocator.allocate_operation(dataset);
         }
-        let mut batches = self
-            .op_batches
-            .lock()
-            .map_err(|_| Error::Conflict("operation allocator lock poisoned".into()))?;
-        if let Some(batch) = batches.get_mut(&dataset.0)
-            && batch.next <= batch.end
-        {
-            let allocated = batch.next;
-            batch.next += 1;
-            return Ok(OperationId(allocated));
-        }
-        let tx = self.database.begin_write_for(dataset.0)?;
-        let batch_start;
-        let batch_end;
-        {
-            let mut counters = tx.open_table(OP_COUNTERS)?;
-            let current = match counters.get(dataset.0)? {
-                Some(bytes) => {
-                    let raw = bytes.value();
-                    if raw.len() != 16 {
-                        return Err(Error::corruption("invalid binary operation counter"));
+        self.op_batches.try_update_entry(dataset.0, |slot| {
+            if let Some(batch) = slot
+                && batch.next <= batch.end
+            {
+                let allocated = batch.next;
+                batch.next += 1;
+                return Ok(OperationId(allocated));
+            }
+            let tx = self.database.begin_write_for(dataset.0)?;
+            let batch_start;
+            let batch_end;
+            {
+                let mut counters = tx.open_table(OP_COUNTERS)?;
+                let current = match counters.get(dataset.0)? {
+                    Some(bytes) => {
+                        let raw = bytes.value();
+                        if raw.len() != 16 {
+                            return Err(Error::corruption("invalid binary operation counter"));
+                        }
+                        binary::read_u128_be(raw)?
                     }
-                    binary::read_u128_be(raw)?
-                }
-                None => {
-                    let operations = tx.open_table(OPERATIONS)?;
-                    let first = operation_key(dataset, OperationId(0));
-                    let last = operation_key(dataset, OperationId(u128::MAX));
-                    if operations
-                        .range(first.as_slice()..=last.as_slice())?
-                        .next()
-                        .transpose()?
-                        .is_some()
-                    {
-                        return Err(Error::corruption(
-                            "missing OP_COUNTERS entry for dataset with existing operations",
-                        ));
+                    None => {
+                        let operations = tx.open_table(OPERATIONS)?;
+                        let first = operation_key(dataset, OperationId(0));
+                        let last = operation_key(dataset, OperationId(u128::MAX));
+                        if operations
+                            .range(first.as_slice()..=last.as_slice())?
+                            .next()
+                            .transpose()?
+                            .is_some()
+                        {
+                            return Err(Error::corruption(
+                                "missing OP_COUNTERS entry for dataset with existing operations",
+                            ));
+                        }
+                        0
                     }
-                    0
-                }
-            };
-            batch_start = current
-                .checked_add(1)
-                .ok_or_else(|| Error::ResourceExhausted("operation ID space exhausted".into()))?;
-            batch_end = batch_start.saturating_add(OP_BATCH_SIZE - 1);
-            counters.insert(dataset.0, batch_end.to_be_bytes().as_slice())?;
-        }
-        tx.commit()?;
-        batches.insert(
-            dataset.0,
-            crate::database::OpBatch {
+                };
+                batch_start = current.checked_add(1).ok_or_else(|| {
+                    Error::ResourceExhausted("operation ID space exhausted".into())
+                })?;
+                batch_end = batch_start.saturating_add(OP_BATCH_SIZE - 1);
+                counters.insert(dataset.0, batch_end.to_be_bytes().as_slice())?;
+            }
+            tx.commit()?;
+            *slot = Some(crate::database::OpBatch {
                 next: batch_start + 1,
                 end: batch_end,
-            },
-        );
-        Ok(OperationId(batch_start))
+            });
+            Ok(OperationId(batch_start))
+        })
     }
 
     fn delete_object(

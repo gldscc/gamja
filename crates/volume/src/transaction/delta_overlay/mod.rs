@@ -12,10 +12,9 @@ mod writer;
 
 use std::{
     collections::BTreeMap,
-    path::Path,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -115,7 +114,6 @@ pub(crate) struct DeltaOverlayManager {
     pending_count: AtomicUsize,
     pending_bytes: AtomicUsize,
     flush_threshold_bytes: AtomicUsize,
-    wal_enabled: AtomicBool,
 }
 
 impl DeltaOverlayManager {
@@ -124,22 +122,12 @@ impl DeltaOverlayManager {
         limits: &Limits,
         budget: &Budget,
         lock_domain: LockDomain,
-        wal_dir: Option<&Path>,
     ) -> Result<Self> {
-        let (control_path, is_image, group_id) = group.control_device_info();
         let container = group.block_container();
-        let (mut wal, recovered) = OverlayWal::open_and_replay(
-            control_path,
-            is_image,
-            group_id,
-            wal_dir,
-            container.as_ref(),
-        )?;
-        let wal_enabled = wal.is_enabled();
+        let (mut wal, recovered) = OverlayWal::open_and_replay(container)?;
         let mut threshold = default_flush_threshold_bytes(limits);
-        if let Some(ring_cap) = wal.ring_capacity() {
-            threshold = threshold.min((ring_cap as usize / 2).max(64 * 1024));
-        }
+        let ring_cap = wal.ring_capacity();
+        threshold = threshold.min((ring_cap as usize / 2).max(64 * 1024));
         let bg_flush = Arc::new(bg_flush::BgFlusher::new());
         let mut charged = 0usize;
         if !recovered.is_empty() {
@@ -191,7 +179,6 @@ impl DeltaOverlayManager {
                         pending_count: AtomicUsize::new(pending_count),
                         pending_bytes: AtomicUsize::new(charged),
                         flush_threshold_bytes: AtomicUsize::new(threshold),
-                        wal_enabled: AtomicBool::new(wal_enabled),
                     });
                 }
                 Err(_) => {
@@ -231,16 +218,7 @@ impl DeltaOverlayManager {
             pending_count: AtomicUsize::new(0),
             pending_bytes: AtomicUsize::new(0),
             flush_threshold_bytes: AtomicUsize::new(threshold),
-            wal_enabled: AtomicBool::new(wal_enabled),
         })
-    }
-
-    pub(crate) fn is_wal_enabled(&self) -> bool {
-        self.wal_enabled.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn set_wal_enabled(&self, enabled: bool) {
-        self.wal_enabled.store(enabled, Ordering::Release);
     }
 
     pub(crate) fn has_pending(&self) -> bool {

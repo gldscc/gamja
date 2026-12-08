@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::DispatchWorkers;
 use model::ObjectCondition;
 use std::{fs, thread, time::Instant};
 
@@ -12,14 +13,15 @@ fn spec(id: &str, path: PathBuf, media_class: MediaClass, shards: Option<usize>)
     }
 }
 
-fn put(pool: &Pool, ds: DatasetId, key: &str, data: &[u8]) -> Result<()> {
-    pool.user_objects()
+fn put(shard: &MicroStoreShard, ds: DatasetId, key: &str, data: &[u8]) -> Result<()> {
+    shard
+        .user_objects()
         .put_object_bytes(ds, key, data, ObjectCondition::Missing, &[])?;
     Ok(())
 }
 
-fn check_obj(pool: &Pool, ds: DatasetId, key: &str, expected: &[u8]) -> Result<()> {
-    let objs = pool.user_objects();
+fn check_obj(shard: &MicroStoreShard, ds: DatasetId, key: &str, expected: &[u8]) -> Result<()> {
+    let objs = shard.user_objects();
     let info = objs.head_object(ds, key)?;
     let mut out = Vec::new();
     objs.get_range(&info, 0, info.size, &mut out)?;
@@ -57,17 +59,19 @@ fn hdd_enforces_single_shard_and_nvme_scales_single_and_multi_shard() -> Result<
     };
     let single = MicroStoreRouter::open(MicroStoreConfig::default(), vec![make_single()])?;
     assert_eq!(single.shards().len(), 1);
+    let w = DispatchWorkers::start(single.shards()[0].runtime(), 1);
     put(
-        &single.shards()[0].pool,
+        &single.shards()[0],
         DatasetId(7),
         "parity-key",
         b"single-path-ok",
     )?;
+    w.shutdown()?;
     drop(single);
     let reopened = MicroStoreRouter::open(MicroStoreConfig::default(), vec![make_single()])?;
     assert_eq!(reopened.shards().len(), 1);
     check_obj(
-        &reopened.shards()[0].pool,
+        &reopened.shards()[0],
         DatasetId(7),
         "parity-key",
         b"single-path-ok",
@@ -127,6 +131,10 @@ fn four_parallel_disk_microstores_scale_writes_and_support_live_hot_disk_add() -
 
     let start = Instant::now();
     let shards = router.shards();
+    let workers: Vec<_> = shards
+        .iter()
+        .map(|s| DispatchWorkers::start(s.runtime(), 1))
+        .collect();
     thread::scope(|scope| -> Result<()> {
         let handles: Vec<_> = shards
             .iter()
@@ -136,13 +144,13 @@ fn four_parallel_disk_microstores_scale_writes_and_support_live_hot_disk_add() -
                     let payload = vec![0xA0u8.wrapping_add(w as u8); 4096];
                     for op in 0..12u32 {
                         put(
-                            &shard.pool,
+                            shard,
                             DatasetId(100 + w as u64),
                             &format!("w{w}/obj-{op:03}"),
                             &payload,
                         )?;
                     }
-                    shard.pool.checkpoint()?;
+                    shard.runtime().checkpoint(64)?;
                     Ok(())
                 })
             })
@@ -152,6 +160,9 @@ fn four_parallel_disk_microstores_scale_writes_and_support_live_hot_disk_add() -
         }
         Ok(())
     })?;
+    for w in workers {
+        w.shutdown()?;
+    }
     assert!(
         start.elapsed().as_secs() < 30,
         "4-shard parallel writes took unexpectedly long"
@@ -190,24 +201,27 @@ fn four_parallel_disk_microstores_scale_writes_and_support_live_hot_disk_add() -
     let live_shards = router.shards();
     assert_eq!(live_shards.len(), 6);
     check_obj(
-        &live_shards[0].pool,
+        &live_shards[0],
         DatasetId(100),
         "w0/obj-000",
         &[0xA0u8; 4096],
     )?;
     let hot_shard = live_shards.iter().find(|s| s.shard_id == 4).unwrap();
+    let hot_w = DispatchWorkers::start(hot_shard.runtime(), 1);
     put(
-        &hot_shard.pool,
+        hot_shard,
         DatasetId(200),
         "hot-disk-obj",
         b"live-capacity-added",
     )?;
     check_obj(
-        &hot_shard.pool,
+        hot_shard,
         DatasetId(200),
         "hot-disk-obj",
         b"live-capacity-added",
-    )
+    )?;
+    hot_w.shutdown()?;
+    Ok(())
 }
 
 #[test]
@@ -275,10 +289,12 @@ fn self_contained_microstores_have_zero_sidecars_and_share_fabric_and_fence_isol
     )?;
     assert_eq!(router.shards().len(), 2);
     for shard in router.shards().iter() {
-        assert!(shard.store.block_container().is_some());
-        assert!(shard.slab_region.is_some());
+        assert_eq!(
+            shard.store.block_container().replica_id(),
+            shard.replica_id.0
+        );
         assert!(Arc::ptr_eq(
-            shard.pool.blob().inner.fabric.as_ref().unwrap(),
+            shard.pool().blob().inner.fabric.as_ref().unwrap(),
             &shared_fabric
         ));
     }

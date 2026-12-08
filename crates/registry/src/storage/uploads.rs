@@ -1,5 +1,7 @@
 use super::{
-    Counters, RegistryTables, encoded, extract_val, manifests::repo_marker_item, map_table_err,
+    encoded, extract_val, map_table_err,
+    quota_stripes::{transact_with_upload_slot_dec, transact_with_upload_slot_inc},
+    repos::repo_marker_item,
     rev_cond,
 };
 use crate::{
@@ -8,22 +10,26 @@ use crate::{
     wire::{Error, Result},
 };
 use contracts::table::{
-    AttributeValue, ConditionExpr, DeleteItemReq, FilterExpr, GetItemReq, Item, KeyScalar,
-    MAX_QUERY_LIMIT, PutItemReq, ReturnValues, ScanReq, TableKey, TransactWriteAction,
-    TransactWriteReq, UpdateExpr, UpdateItemReq,
+    AttributeValue, ConditionExpr, DeleteItemReq, GetItemReq, Item, KeyCondition, KeyScalar,
+    MAX_QUERY_LIMIT, PutItemReq, QueryReq, ReturnValues, TableKey, TransactWriteAction,
+    TransactWriteReq,
 };
 use model::ChunkId;
 use serde::{Serialize, de::DeserializeOwned};
 use std::collections::BTreeMap;
 
-pub(crate) const QUOTA_UPLOADS_KEY: &str = "quota/uploads";
-pub(crate) const QUOTA_BYTES_KEY: &str = "quota/bytes";
 const MAX_UPLOAD_ROW_BYTES: usize = 60 * 1024;
 
+#[inline]
+fn split_kind_key(key: &str) -> (&str, &str) {
+    key.split_once('/').unwrap_or((key, ""))
+}
+
 fn upload_key(key: &str) -> TableKey {
+    let (kind, item) = split_kind_key(key);
     TableKey {
-        pk: KeyScalar::String(key.to_owned()),
-        sk: None,
+        pk: KeyScalar::String(kind.to_owned()),
+        sk: Some(KeyScalar::String(item.to_owned())),
     }
 }
 
@@ -35,9 +41,14 @@ fn upload_item(key: &str, bytes: &[u8], ttl_secs: Option<u64>) -> Result<Item> {
             "registry upload record too large",
         ));
     }
+    let (kind, item_key) = split_kind_key(key);
     let rev = ChunkId::from_bytes(bytes);
     let mut item = BTreeMap::from([
-        ("upload_key".to_owned(), AttributeValue::S(key.to_owned())),
+        ("record_kind".to_owned(), AttributeValue::S(kind.to_owned())),
+        (
+            "item_key".to_owned(),
+            AttributeValue::S(item_key.to_owned()),
+        ),
         ("val".to_owned(), AttributeValue::B(bytes.to_vec())),
         ("rev".to_owned(), AttributeValue::B(rev.0.to_vec())),
     ]);
@@ -45,6 +56,14 @@ fn upload_item(key: &str, bytes: &[u8], ttl_secs: Option<u64>) -> Result<Item> {
         item.insert("ttl_secs".to_owned(), AttributeValue::N(ttl.to_string()));
     }
     Ok(item)
+}
+
+fn absent_cond() -> ConditionExpr {
+    ConditionExpr {
+        expression: "attribute_not_exists(record_kind)".to_owned(),
+        expr_attr_names: BTreeMap::new(),
+        expr_attr_values: BTreeMap::new(),
+    }
 }
 
 pub(crate) fn load_upload_kv<T: DeserializeOwned>(
@@ -83,11 +102,7 @@ pub(crate) fn put_intent(
         .put_item(&PutItemReq {
             table_id: tid,
             item: upload_item(key, &bytes, Some(ttl_secs))?,
-            condition: Some(ConditionExpr {
-                expression: "attribute_not_exists(upload_key)".to_owned(),
-                expr_attr_names: BTreeMap::new(),
-                expr_attr_values: BTreeMap::new(),
-            }),
+            condition: Some(absent_cond()),
             return_values: ReturnValues::None,
         })
         .map_err(map_table_err)?;
@@ -156,11 +171,7 @@ pub(crate) fn commit_append_part(state: &State, commit: &AppendPartCommit<'_>) -
         TransactWriteAction::Put {
             table_id: tid,
             item: upload_item(commit.part_k, commit.part_bytes, Some(commit.next.expires))?,
-            condition: Some(ConditionExpr {
-                expression: "attribute_not_exists(upload_key)".to_owned(),
-                expr_attr_names: BTreeMap::new(),
-                expr_attr_values: BTreeMap::new(),
-            }),
+            condition: Some(absent_cond()),
         },
         TransactWriteAction::Delete {
             table_id: tid,
@@ -187,64 +198,28 @@ pub(crate) fn create_upload_tx(
     max_uploads: u64,
 ) -> Result<()> {
     let uploads_id = state.tables.uploads().map_err(map_table_err)?;
-    let manifests_id = state.tables.manifests().map_err(map_table_err)?;
+    let repos_id = state.tables.repos().map_err(map_table_err)?;
     let bytes = encoded(value)?;
     let exp_key = format!("expiry/{:020}/{}", value.expires, value.id);
     let actions = vec![
-        TransactWriteAction::Update {
-            table_id: uploads_id,
-            key: upload_key(QUOTA_UPLOADS_KEY),
-            update: UpdateExpr {
-                expression: "ADD uploads :one".to_owned(),
-                expr_attr_names: BTreeMap::new(),
-                expr_attr_values: BTreeMap::from([(
-                    ":one".to_owned(),
-                    AttributeValue::N("1".into()),
-                )]),
-            },
-            condition: Some(ConditionExpr {
-                expression: "attribute_not_exists(uploads) OR uploads < :max".to_owned(),
-                expr_attr_names: BTreeMap::new(),
-                expr_attr_values: BTreeMap::from([(
-                    ":max".to_owned(),
-                    AttributeValue::N(max_uploads.to_string()),
-                )]),
-            }),
-        },
         TransactWriteAction::Put {
             table_id: uploads_id,
             item: upload_item(upload_k, &bytes, Some(value.expires))?,
-            condition: Some(ConditionExpr {
-                expression: "attribute_not_exists(upload_key)".to_owned(),
-                expr_attr_names: BTreeMap::new(),
-                expr_attr_values: BTreeMap::new(),
-            }),
+            condition: Some(absent_cond()),
         },
         TransactWriteAction::Put {
-            table_id: manifests_id,
+            table_id: repos_id,
             item: repo_marker_item(&value.repo),
             condition: None,
         },
         TransactWriteAction::Put {
             table_id: uploads_id,
             item: upload_item(&exp_key, &[1], Some(value.expires))?,
-            condition: Some(ConditionExpr {
-                expression: "attribute_not_exists(upload_key)".to_owned(),
-                expr_attr_names: BTreeMap::new(),
-                expr_attr_values: BTreeMap::new(),
-            }),
+            condition: Some(absent_cond()),
         },
     ];
-    state
-        .tables
-        .client
-        .tables()
-        .transact_write(&TransactWriteReq {
-            client_request_token: None,
-            items: actions,
-        })
-        .map_err(map_table_err)?;
-    Ok(())
+    transact_with_upload_slot_inc(&state.tables, uploads_id, max_uploads, actions)
+        .map_err(map_table_err)
 }
 
 pub(crate) fn terminal_upload_tx(
@@ -254,7 +229,7 @@ pub(crate) fn terminal_upload_tx(
     value: &Upload,
 ) -> Result<()> {
     let uploads_id = state.tables.uploads().map_err(map_table_err)?;
-    let manifests_id = state.tables.manifests().map_err(map_table_err)?;
+    let repos_id = state.tables.repos().map_err(map_table_err)?;
     let bytes = encoded(value)?;
     let mut actions = vec![
         TransactWriteAction::Put {
@@ -262,28 +237,8 @@ pub(crate) fn terminal_upload_tx(
             item: upload_item(upload_k, &bytes, Some(value.expires))?,
             condition: Some(rev_cond(old_rev)),
         },
-        TransactWriteAction::Update {
-            table_id: uploads_id,
-            key: upload_key(QUOTA_UPLOADS_KEY),
-            update: UpdateExpr {
-                expression: "ADD uploads :neg".to_owned(),
-                expr_attr_names: BTreeMap::new(),
-                expr_attr_values: BTreeMap::from([(
-                    ":neg".to_owned(),
-                    AttributeValue::N("-1".into()),
-                )]),
-            },
-            condition: Some(ConditionExpr {
-                expression: "uploads >= :one".to_owned(),
-                expr_attr_names: BTreeMap::new(),
-                expr_attr_values: BTreeMap::from([(
-                    ":one".to_owned(),
-                    AttributeValue::N("1".into()),
-                )]),
-            }),
-        },
         TransactWriteAction::Put {
-            table_id: manifests_id,
+            table_id: repos_id,
             item: repo_marker_item(&value.repo),
             condition: None,
         },
@@ -302,16 +257,7 @@ pub(crate) fn terminal_upload_tx(
             condition: None,
         });
     }
-    state
-        .tables
-        .client
-        .tables()
-        .transact_write(&TransactWriteReq {
-            client_request_token: None,
-            items: actions,
-        })
-        .map_err(map_table_err)?;
-    Ok(())
+    transact_with_upload_slot_dec(&state.tables, uploads_id, actions).map_err(map_table_err)
 }
 
 pub(crate) fn cleanup_part_tx(
@@ -397,6 +343,8 @@ pub(crate) fn remove_upload_expired(state: &State, upload_k: &str, expiry_k: &st
     Ok(())
 }
 
+/// `O(log N + K)` composite-key `QueryReq` listing all rows under `record_kind` (and optional
+/// `item_key` prefix). Zero `ScanReq`s.
 pub(crate) fn list_uploads_prefix(
     state: &State,
     prefix: &str,
@@ -406,38 +354,43 @@ pub(crate) fn list_uploads_prefix(
         return Ok(Vec::new());
     }
     let tid = state.tables.uploads().map_err(map_table_err)?;
+    let (kind, sk_prefix) = split_kind_key(prefix);
+    let mut vals = BTreeMap::from([(":k".to_owned(), AttributeValue::S(kind.to_owned()))]);
+    let expression = if sk_prefix.is_empty() {
+        "record_kind = :k".to_owned()
+    } else {
+        vals.insert(":p".to_owned(), AttributeValue::S(sk_prefix.to_owned()));
+        "record_kind = :k AND begins_with(item_key, :p)".to_owned()
+    };
     let mut keys = Vec::new();
     let mut cursor = None;
     loop {
+        let remaining = limit - keys.len();
         let resp = state
             .tables
             .client
             .tables()
-            .scan(&ScanReq {
+            .query(&QueryReq {
                 table_id: tid,
                 index_name: None,
-                filter: Some(FilterExpr {
-                    expression: "begins_with(upload_key, :p)".to_owned(),
+                key_condition: KeyCondition {
+                    expression: expression.clone(),
                     expr_attr_names: BTreeMap::new(),
-                    expr_attr_values: BTreeMap::from([(
-                        ":p".to_owned(),
-                        AttributeValue::S(prefix.to_owned()),
-                    )]),
-                }),
+                    expr_attr_values: vals.clone(),
+                },
+                filter: None,
                 projection_expr: None,
                 expr_attr_names: BTreeMap::new(),
                 consistent_read: true,
-                segment: 0,
-                total_segments: 1,
-                limit: MAX_QUERY_LIMIT,
+                scan_index_forward: true,
+                limit: remaining.clamp(1, MAX_QUERY_LIMIT),
                 exclusive_start_key: cursor,
             })
             .map_err(map_table_err)?;
         for item in &resp.items {
-            if let Some(AttributeValue::S(k)) = item.get("upload_key") {
-                keys.push(k.clone());
+            if let Some(AttributeValue::S(sk)) = item.get("item_key") {
+                keys.push(format!("{kind}/{sk}"));
                 if keys.len() >= limit {
-                    keys.sort();
                     return Ok(keys);
                 }
             }
@@ -447,110 +400,5 @@ pub(crate) fn list_uploads_prefix(
         }
         cursor = resp.last_evaluated_key;
     }
-    keys.sort();
     Ok(keys)
-}
-
-pub(crate) fn load_counters(tables: &RegistryTables) -> Result<Counters> {
-    let Some(uploads_id) = tables.uploads_opt().map_err(map_table_err)? else {
-        return Ok(Counters::default());
-    };
-    let up_item = tables
-        .client
-        .tables()
-        .get_item(&GetItemReq {
-            table_id: uploads_id,
-            key: upload_key(QUOTA_UPLOADS_KEY),
-            consistent_read: true,
-            projection_expr: None,
-            expr_attr_names: BTreeMap::new(),
-        })
-        .map_err(map_table_err)?
-        .item;
-    let uploads = up_item
-        .as_ref()
-        .and_then(|it| it.get("uploads"))
-        .and_then(|v| match v {
-            AttributeValue::N(n) => n.parse::<u64>().ok(),
-            _ => None,
-        })
-        .unwrap_or(0);
-    let b_item = tables
-        .client
-        .tables()
-        .get_item(&GetItemReq {
-            table_id: uploads_id,
-            key: upload_key(QUOTA_BYTES_KEY),
-            consistent_read: true,
-            projection_expr: None,
-            expr_attr_names: BTreeMap::new(),
-        })
-        .map_err(map_table_err)?
-        .item;
-    let bytes = b_item
-        .as_ref()
-        .and_then(|it| it.get("bytes"))
-        .and_then(|v| match v {
-            AttributeValue::N(n) => n.parse::<u64>().ok(),
-            _ => None,
-        })
-        .unwrap_or(0);
-    Ok(Counters { uploads, bytes })
-}
-
-pub(crate) fn reserve_spool_bytes(
-    tables: &RegistryTables,
-    grant: u64,
-    max_spool_bytes: u64,
-) -> model::Result<()> {
-    let uploads_id = tables.uploads()?;
-    let cap = max_spool_bytes
-        .checked_sub(grant)
-        .ok_or_else(|| model::Error::Conflict("spool quota exhausted".into()))?;
-    tables.client.tables().update_item(&UpdateItemReq {
-        table_id: uploads_id,
-        key: upload_key(QUOTA_BYTES_KEY),
-        update: UpdateExpr {
-            expression: "ADD bytes :grant".to_owned(),
-            expr_attr_names: BTreeMap::new(),
-            expr_attr_values: BTreeMap::from([(
-                ":grant".to_owned(),
-                AttributeValue::N(grant.to_string()),
-            )]),
-        },
-        condition: Some(ConditionExpr {
-            expression: "attribute_not_exists(bytes) OR bytes <= :cap".to_owned(),
-            expr_attr_names: BTreeMap::new(),
-            expr_attr_values: BTreeMap::from([(
-                ":cap".to_owned(),
-                AttributeValue::N(cap.to_string()),
-            )]),
-        }),
-        return_values: ReturnValues::None,
-    })?;
-    Ok(())
-}
-
-pub(crate) fn release_spool_bytes(tables: &RegistryTables, returned: u64) -> model::Result<()> {
-    let uploads_id = tables.uploads()?;
-    let neg = format!("-{returned}");
-    tables.client.tables().update_item(&UpdateItemReq {
-        table_id: uploads_id,
-        key: upload_key(QUOTA_BYTES_KEY),
-        update: UpdateExpr {
-            expression: "ADD bytes :neg".to_owned(),
-            expr_attr_names: BTreeMap::new(),
-            expr_attr_values: BTreeMap::from([(":neg".to_owned(), AttributeValue::N(neg))]),
-        },
-        condition: Some(ConditionExpr {
-            expression: "bytes >= :min".to_owned(),
-            expr_attr_names: BTreeMap::new(),
-            expr_attr_values: BTreeMap::from([(
-                ":min".to_owned(),
-                AttributeValue::N(returned.to_string()),
-            )]),
-        }),
-        return_values: ReturnValues::None,
-    })?;
-    Ok(())
 }

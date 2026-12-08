@@ -1,13 +1,15 @@
 //! AWS RDS IAM Database Authentication (`rds-db:connect`) presigned SigV4 token verifier.
 //!
-//! Verifies tokens produced by `aws rds generate-db-auth-token` and `@aws-sdk/rds-signer`
-//! against Gamja's unified `auth::Authority` (`ASIA...` STS & `AKIA...` static keys) and
-//! `auth::authz::Authorizer` (`Action = "rds-db:connect"`,
-//! `Resource = "arn:aws:rds-db:<region>:<ns>:dbuser:<cluster>/<dbuser>"`).
+//! Delegates all SigV4 presigned canonicalization, signing-key derivation, credential lookup,
+//! session-token validation, and constant-time HMAC verification to canonical
+//! `auth::Authority::verify_presigned_sigv4_session_detailed` (`crates/auth/src/sigv4`), and
+//! authorizes `Action = "rds-db:connect"` on
+//! `Resource = "arn:aws:rds-db:<region>:<ns>:dbuser:<cluster>/<dbuser>"` via `auth::Authorizer`.
 
 use auth::{
     authz::{Authorizer, AuthzRequest},
-    sigv4::{SIGV4_ALGORITHM, UNSIGNED_PAYLOAD, derive_signing_key, hex_decode_32, sha256_hex},
+    sigv4::{EMPTY_BODY_SHA256, SigV4PresignedRequest, UNSIGNED_PAYLOAD},
+    sts::assume::SigV4SessionError,
 };
 use contracts::{
     authz::Principal,
@@ -15,32 +17,21 @@ use contracts::{
     rdb::{RdbError, RdbErrorCode, RdbResult},
 };
 use gateway_kit::security::SecuritySyncTracker;
-use model::{
-    crypto::{ct_eq, ct_eq_32, hmac_sha256},
-    encoding::uri_encode,
-    time::{now_ms, now_secs, parse_amz_date_utc},
-};
+use http::{HeaderMap, HeaderValue, header::HOST};
+use model::time::{now_ms, now_secs};
 use std::{net::IpAddr, sync::Arc};
 
 /// Official AWS RDS IAM token maximum validity duration (15 minutes = 900 seconds).
 pub const MAX_RDS_IAM_EXPIRES_SECS: u64 = 900;
-const EMPTY_BODY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+const RDS_IAM_ALLOWED_SERVICES: &[&str] = &["rds-db"];
+const RDS_IAM_PAYLOAD_HASHES: &[&str] = &[EMPTY_BODY_SHA256, UNSIGNED_PAYLOAD];
 
-/// Parsed components of an AWS RDS IAM presigned `Action=connect` token.
+/// Parsed AWS RDS IAM presigned `Action=connect` token envelope.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedRdsAuthToken {
     pub host_header: String,
     pub db_user: String,
-    pub access_key: String,
-    pub short_date: String,
-    pub region: String,
-    pub service: String,
-    pub amz_date: String,
-    pub signed_epoch_secs: u64,
-    pub expires_secs: u64,
-    pub session_token: Option<String>,
-    pub canonical_query: String,
-    pub signature: [u8; 32],
+    pub query: String,
 }
 
 /// Verified RDS IAM caller metadata.
@@ -56,7 +47,7 @@ pub struct RdsIamVerifier {
     region: String,
     cluster: String,
     max_clock_skew_secs: u64,
-    allow_insecure_loopback: bool,
+    allow_loopback_plaintext_iam: bool,
     authority: Option<Arc<auth::Authority>>,
     sync_tracker: Option<Arc<SecuritySyncTracker>>,
 }
@@ -66,14 +57,14 @@ impl RdsIamVerifier {
         region: impl Into<String>,
         cluster: impl Into<String>,
         max_clock_skew_secs: u64,
-        allow_insecure_loopback: bool,
+        allow_loopback_plaintext_iam: bool,
         authority: Option<Arc<auth::Authority>>,
     ) -> Self {
         Self {
             region: region.into(),
             cluster: cluster.into(),
             max_clock_skew_secs,
-            allow_insecure_loopback,
+            allow_loopback_plaintext_iam,
             authority,
             sync_tracker: None,
         }
@@ -84,11 +75,8 @@ impl RdsIamVerifier {
         self
     }
 
-    pub fn allows_insecure_loopback(&self) -> bool {
-        self.allow_insecure_loopback
-    }
-
-    /// Verify `token` for `expected_db_user` and authorize `rds-db:connect` via `Authorizer`.
+    /// Verify `token` for `expected_db_user` via canonical `auth::Authority` presigned SigV4
+    /// verification and authorize `rds-db:connect` via `Authorizer`.
     pub async fn verify_connect_token(
         &self,
         token: &str,
@@ -97,7 +85,7 @@ impl RdsIamVerifier {
         is_tls: bool,
     ) -> RdbResult<RdsIamIdentity> {
         let is_loopback = peer_ip.is_some_and(|ip| ip.is_loopback());
-        if !is_tls && !(self.allow_insecure_loopback && is_loopback) {
+        if !is_tls && !(self.allow_loopback_plaintext_iam && is_loopback) {
             return Err(RdbError::new(
                 RdbErrorCode::InvalidAuthorization,
                 "TLS is required for AWS RDS IAM database authentication",
@@ -113,38 +101,10 @@ impl RdsIamVerifier {
         }
 
         let parsed = parse_rds_auth_token(token)?;
-        let now = now_secs();
-        if parsed.region != self.region {
-            return Err(RdbError::new(
-                RdbErrorCode::InvalidPassword,
-                "RDS IAM auth token region mismatch",
-            ));
-        }
         if parsed.db_user != expected_db_user {
             return Err(RdbError::new(
                 RdbErrorCode::InvalidPassword,
                 "RDS IAM auth token DBUser mismatch",
-            ));
-        }
-        if parsed.expires_secs == 0 || parsed.expires_secs > MAX_RDS_IAM_EXPIRES_SECS {
-            return Err(RdbError::new(
-                RdbErrorCode::InvalidPassword,
-                "RDS IAM auth token expiration exceeds 900 seconds",
-            ));
-        }
-        let expires_at = parsed.signed_epoch_secs.saturating_add(parsed.expires_secs);
-        if now > expires_at {
-            return Err(RdbError::new(
-                RdbErrorCode::InvalidPassword,
-                "RDS IAM auth token has expired",
-            ));
-        }
-        if self.max_clock_skew_secs > 0
-            && parsed.signed_epoch_secs > now.saturating_add(self.max_clock_skew_secs)
-        {
-            return Err(RdbError::new(
-                RdbErrorCode::InvalidPassword,
-                "RDS IAM auth token timestamp is too far in the future",
             ));
         }
 
@@ -154,41 +114,35 @@ impl RdsIamVerifier {
                 "IAM authority is not configured",
             ));
         };
-        let session = authority
-            .signing_session(&parsed.access_key)
-            .await
-            .map_err(|e| RdbError::new(RdbErrorCode::InvalidAuthorization, e.to_string()))?
-            .ok_or_else(|| {
-                RdbError::new(
-                    RdbErrorCode::InvalidPassword,
-                    "invalid or expired AWS access key",
-                )
-            })?;
 
-        if session.credential.expires_at.is_some_and(|exp| exp <= now) {
-            return Err(RdbError::new(
+        let mut headers = HeaderMap::with_capacity(1);
+        let host_val = HeaderValue::from_str(&parsed.host_header).map_err(|_| {
+            RdbError::new(
                 RdbErrorCode::InvalidPassword,
-                "AWS security token expired",
-            ));
-        }
-        match (
-            session.credential.session_token.as_deref(),
-            parsed.session_token.as_deref(),
-        ) {
-            (Some(expected), Some(supplied)) if ct_eq(expected.as_bytes(), supplied.as_bytes()) => {
-            }
-            (None, None) => {}
-            _ => {
-                return Err(RdbError::new(
-                    RdbErrorCode::InvalidPassword,
-                    "invalid AWS session token",
-                ));
-            }
-        }
+                "invalid host header in RDS IAM auth token",
+            )
+        })?;
+        headers.insert(HOST, host_val);
 
-        verify_token_signature(&parsed, session.credential.secret_key.expose_secret())?;
+        let (access_key, session) = authority
+            .verify_presigned_sigv4_session_detailed(
+                SigV4PresignedRequest {
+                    method: "GET",
+                    path: "/",
+                    query: &parsed.query,
+                    headers: &headers,
+                    max_expires_secs: MAX_RDS_IAM_EXPIRES_SECS,
+                    allowed_payload_hashes: RDS_IAM_PAYLOAD_HASHES,
+                },
+                &self.region,
+                RDS_IAM_ALLOWED_SERVICES,
+                self.max_clock_skew_secs,
+                now_secs(),
+            )
+            .await
+            .map_err(map_sigv4_session_error)?;
 
-        if authority.is_quarantined(&parsed.access_key) {
+        if authority.is_quarantined(&access_key) {
             return Err(RdbError::new(
                 RdbErrorCode::InvalidAuthorization,
                 contracts::QUARANTINED_MSG,
@@ -229,7 +183,7 @@ impl RdsIamVerifier {
         }
 
         Ok(RdsIamIdentity {
-            access_key: parsed.access_key,
+            access_key,
             principal: session.credential.principal,
             namespace,
         })
@@ -241,7 +195,7 @@ pub fn looks_like_rds_auth_token(password: &str) -> bool {
     password.contains("X-Amz-Signature=") && password.contains("Action=connect")
 }
 
-/// Parse an official AWS `aws rds generate-db-auth-token` presigned token string.
+/// Parse an official AWS `aws rds generate-db-auth-token` presigned token URL envelope.
 pub fn parse_rds_auth_token(raw: &str) -> RdbResult<ParsedRdsAuthToken> {
     if raw.is_empty() || raw.len() > 8192 {
         return Err(RdbError::new(
@@ -276,49 +230,22 @@ pub fn parse_rds_auth_token(raw: &str) -> RdbResult<ParsedRdsAuthToken> {
             "RDS IAM auth token must target root path '/'",
         ));
     }
-
+    let query = parsed_url.query().unwrap_or("").to_owned();
     let mut action: Option<String> = None;
     let mut db_user: Option<String> = None;
-    let mut algorithm: Option<String> = None;
-    let mut credential: Option<String> = None;
-    let mut amz_date: Option<String> = None;
-    let mut expires: Option<String> = None;
     let mut signed_headers: Option<String> = None;
-    let mut session_token: Option<String> = None;
-    let mut signature_hex: Option<String> = None;
-    let mut canonical_pairs: Vec<(String, String)> = Vec::new();
-
     for (k, v) in parsed_url.query_pairs() {
-        let key = k.as_ref();
-        let val = v.as_ref();
-        match key {
-            "Action" => action = Some(val.to_owned()),
-            "DBUser" => db_user = Some(val.to_owned()),
-            "X-Amz-Algorithm" => algorithm = Some(val.to_owned()),
-            "X-Amz-Credential" => credential = Some(val.to_owned()),
-            "X-Amz-Date" => amz_date = Some(val.to_owned()),
-            "X-Amz-Expires" => expires = Some(val.to_owned()),
-            "X-Amz-SignedHeaders" => signed_headers = Some(val.to_owned()),
-            "X-Amz-Security-Token" => session_token = Some(val.to_owned()),
-            "X-Amz-Signature" => {
-                signature_hex = Some(val.to_owned());
-                continue;
-            }
+        match k.as_ref() {
+            "Action" => action = Some(v.into_owned()),
+            "DBUser" => db_user = Some(v.into_owned()),
+            "X-Amz-SignedHeaders" => signed_headers = Some(v.into_owned()),
             _ => {}
         }
-        canonical_pairs.push((uri_encode(key.as_bytes()), uri_encode(val.as_bytes())));
     }
-
     if action.as_deref() != Some("connect") {
         return Err(RdbError::new(
             RdbErrorCode::InvalidPassword,
             "RDS IAM auth token Action must be 'connect'",
-        ));
-    }
-    if algorithm.as_deref() != Some(SIGV4_ALGORITHM) {
-        return Err(RdbError::new(
-            RdbErrorCode::InvalidPassword,
-            "RDS IAM auth token requires AWS4-HMAC-SHA256",
         ));
     }
     if signed_headers.as_deref() != Some("host") {
@@ -333,117 +260,32 @@ pub fn parse_rds_auth_token(raw: &str) -> RdbResult<ParsedRdsAuthToken> {
             "RDS IAM auth token missing DBUser",
         )
     })?;
-    let cred_raw = credential.ok_or_else(|| {
-        RdbError::new(
-            RdbErrorCode::InvalidPassword,
-            "RDS IAM auth token missing X-Amz-Credential",
-        )
-    })?;
-    let parts: Vec<&str> = cred_raw.split('/').collect();
-    if parts.len() != 5 || parts[3] != "rds-db" || parts[4] != "aws4_request" {
-        return Err(RdbError::new(
-            RdbErrorCode::InvalidPassword,
-            "invalid RDS IAM auth token credential scope",
-        ));
-    }
-    let amz_date = amz_date.ok_or_else(|| {
-        RdbError::new(
-            RdbErrorCode::InvalidPassword,
-            "RDS IAM auth token missing X-Amz-Date",
-        )
-    })?;
-    if amz_date.len() < 8 || &amz_date[..8] != parts[1] {
-        return Err(RdbError::new(
-            RdbErrorCode::InvalidPassword,
-            "RDS IAM auth token date does not match credential scope",
-        ));
-    }
-    let signed_epoch_secs = parse_amz_date_utc(&amz_date).map_err(|_| {
-        RdbError::new(
-            RdbErrorCode::InvalidPassword,
-            "invalid RDS IAM auth token X-Amz-Date",
-        )
-    })?;
-    let expires_secs: u64 = expires
-        .ok_or_else(|| {
-            RdbError::new(
-                RdbErrorCode::InvalidPassword,
-                "RDS IAM auth token missing X-Amz-Expires",
-            )
-        })?
-        .parse()
-        .map_err(|_| {
-            RdbError::new(
-                RdbErrorCode::InvalidPassword,
-                "invalid RDS IAM auth token X-Amz-Expires",
-            )
-        })?;
-    let sig_raw = signature_hex.ok_or_else(|| {
-        RdbError::new(
-            RdbErrorCode::InvalidPassword,
-            "RDS IAM auth token missing X-Amz-Signature",
-        )
-    })?;
-    let signature = hex_decode_32(&sig_raw).map_err(|_| {
-        RdbError::new(
-            RdbErrorCode::InvalidPassword,
-            "invalid RDS IAM auth token signature hex",
-        )
-    })?;
-
-    canonical_pairs.sort();
-    let canonical_query = canonical_pairs
-        .into_iter()
-        .map(|(k, v)| format!("{k}={v}"))
-        .collect::<Vec<_>>()
-        .join("&");
 
     Ok(ParsedRdsAuthToken {
         host_header,
         db_user,
-        access_key: parts[0].to_owned(),
-        short_date: parts[1].to_owned(),
-        region: parts[2].to_owned(),
-        service: parts[3].to_owned(),
-        amz_date,
-        signed_epoch_secs,
-        expires_secs,
-        session_token,
-        canonical_query,
-        signature,
+        query,
     })
 }
 
-fn verify_token_signature(parsed: &ParsedRdsAuthToken, secret_key: &str) -> RdbResult<()> {
-    let k_signing = derive_signing_key(
-        secret_key,
-        &parsed.short_date,
-        &parsed.region,
-        &parsed.service,
-    );
-    let scope = format!(
-        "{}/{}/{}/aws4_request",
-        parsed.short_date, parsed.region, parsed.service
-    );
-    for payload_hash in [EMPTY_BODY_SHA256, UNSIGNED_PAYLOAD] {
-        let canonical_request = format!(
-            "GET\n/\n{}\nhost:{}\n\nhost\n{payload_hash}",
-            parsed.canonical_query, parsed.host_header
-        );
-        let string_to_sign = format!(
-            "{SIGV4_ALGORITHM}\n{}\n{scope}\n{}",
-            parsed.amz_date,
-            sha256_hex(canonical_request.as_bytes())
-        );
-        let calculated = hmac_sha256(&*k_signing, string_to_sign.as_bytes());
-        if ct_eq_32(&calculated, &parsed.signature) {
-            return Ok(());
+fn map_sigv4_session_error(err: SigV4SessionError) -> RdbError {
+    match err {
+        SigV4SessionError::Backend(e) => {
+            RdbError::new(RdbErrorCode::InvalidAuthorization, e.to_string())
+        }
+        SigV4SessionError::SigV4(e) => RdbError::new(RdbErrorCode::InvalidPassword, e.message),
+        SigV4SessionError::InvalidHeader(msg) => RdbError::new(RdbErrorCode::InvalidPassword, msg),
+        SigV4SessionError::UnknownAccessKey => RdbError::new(
+            RdbErrorCode::InvalidPassword,
+            "invalid or expired AWS access key",
+        ),
+        SigV4SessionError::Expired => {
+            RdbError::new(RdbErrorCode::InvalidPassword, "AWS security token expired")
+        }
+        SigV4SessionError::InvalidSecurityToken => {
+            RdbError::new(RdbErrorCode::InvalidPassword, "invalid AWS session token")
         }
     }
-    Err(RdbError::new(
-        RdbErrorCode::InvalidPassword,
-        "RDS IAM auth token signature mismatch",
-    ))
 }
 
 async fn authorize_rds_connect(

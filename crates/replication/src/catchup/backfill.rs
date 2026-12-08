@@ -256,6 +256,7 @@ mod tests {
             .map(|order| {
                 let payload = Bytes::from(vec![(order & 0xff) as u8; payload_bytes_per_entry]);
                 ReplicatedEntry {
+                    shard_id: 0,
                     order,
                     epoch: 1,
                     origin_incarnation: [7; 16],

@@ -7,7 +7,8 @@ fn segment_header_cache_bounds_retirement_and_failed_verification() {
     {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("headers.img");
-        let mut group = Group::create_image(&path, format::DATA_START + 4 * SEGMENT_BYTES).unwrap();
+        let mut group = Group::create_image(&path, 4 << 30).unwrap();
+        let btree_base = group.block_container().btree_window().0;
         let data = group.append_bytes(b"data").unwrap();
         let metadata = group.append_page(&[7; PAGE_BYTES]).unwrap();
         assert_ne!(data.segment, metadata.segment);
@@ -53,7 +54,7 @@ fn segment_header_cache_bounds_retirement_and_failed_verification() {
         // Corrupt metadata header on disk: failed check never memoizes or evicts verified data identity.
         reader.inner.devices[0].cache.clear();
         reader.validate_read(data, 4).unwrap();
-        let offset = format::DATA_START + metadata.segment * SEGMENT_BYTES;
+        let offset = btree_base + format::DATA_START + metadata.segment * SEGMENT_BYTES;
         let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
         file.write_all_at(&[255], offset).unwrap();
         let before = io::read_syscalls();
@@ -77,7 +78,7 @@ fn segment_header_cache_bounds_retirement_and_failed_verification() {
 
     // 2. Reused segment cannot retain old header proof after cursor retirement.
     let dir = tempfile::tempdir().unwrap();
-    let group = Group::create_image(dir.path().join("reuse-header.img"), 2 << 20).unwrap();
+    let group = Group::create_image(dir.path().join("reuse-header.img"), 16 << 20).unwrap();
     let store = crate::Store::new(group, crate::Limits::default()).unwrap();
     store.drain(std::time::Duration::from_secs(1)).unwrap();
     store
@@ -104,7 +105,8 @@ fn segment_header_cache_bounds_retirement_and_failed_verification() {
     // 3. Multi-segment (>16 segments) SnapshotReader validation warms once and hits with 0 syscalls.
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("multi-segment-headers.img");
-    let mut group = Group::create_image(&path, format::DATA_START + 24 * SEGMENT_BYTES).unwrap();
+    let mut group =
+        Group::create_image(&path, 8 * (format::DATA_START + 24 * SEGMENT_BYTES)).unwrap();
     group.mode.maintenance = true;
     let mut addrs = Vec::with_capacity(20);
     for idx in 0..20u8 {

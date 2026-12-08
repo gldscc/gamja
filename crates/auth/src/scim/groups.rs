@@ -1,20 +1,17 @@
 use super::{
-    SCIM_GROUPS, SCIM_SCHEMA_GROUP, SCIM_SCHEMA_LIST, SCIM_SCHEMA_PATCH,
+    SCIM_SCHEMA_GROUP, SCIM_SCHEMA_LIST, SCIM_SCHEMA_PATCH,
     http::{
         parse_scim_eq_filter, scim_empty, scim_error, scim_json, validate_scim_id,
         validate_scim_text,
     },
     types::{ScimGroupInput, ScimGroupMember, ScimGroupRecord, ScimPatchRequest},
 };
-use crate::{
-    Authority,
-    records::{self, Kind},
-    table_store::{AuthRecordMutation, RecordCondition},
-};
+use crate::Authority;
 use bytes::Bytes;
 use http_body_util::Full;
 use hyper::Response;
-use model::{ChunkId, Error, Result};
+use model::{Error, Result};
+use std::sync::Arc;
 
 impl Authority {
     pub(super) async fn scim_list_groups(&self, query: &str) -> Result<Response<Full<Bytes>>> {
@@ -44,9 +41,11 @@ impl Authority {
 
     pub(super) async fn scim_get_group(&self, id: &str) -> Result<Response<Full<Bytes>>> {
         validate_scim_id(id)?;
-        let (group, _) = self
-            .json::<ScimGroupRecord>(format!("{SCIM_GROUPS}{id}"))
-            .await?
+        let id_owned = id.to_owned();
+        let store = Arc::clone(&self.idp_directory);
+        let (group, _) = tokio::task::spawn_blocking(move || store.get_group(&id_owned))
+            .await
+            .map_err(|_| Error::ResourceExhausted("idp directory worker failed".into()))??
             .ok_or(Error::NotFound)?;
         scim_json(200, &group_to_scim(&group))
     }
@@ -70,20 +69,18 @@ impl Authority {
         }
         let id = format!("grp_{}", &crate::random(12)?[..12]);
         let record = ScimGroupRecord {
-            id: id.clone(),
+            id,
             external_id: input.external_id,
             display_name: input.display_name,
             members: input.members,
             updated_at: crate::now()?,
         };
         let max_groups = self.with_external_auth(|ext| ext.scim.max_groups);
-        self.create_counted(
-            Kind::ScimGroup,
-            format!("{SCIM_GROUPS}{id}"),
-            &record,
-            max_groups,
-        )
-        .await?;
+        let store = Arc::clone(&self.idp_directory);
+        let to_store = record.clone();
+        tokio::task::spawn_blocking(move || store.create_group(&to_store, max_groups))
+            .await
+            .map_err(|_| Error::ResourceExhausted("idp directory worker failed".into()))??;
         self.invalidate_scim_cache();
         self.bump_revocation_epoch_async().await?;
         scim_json(201, &group_to_scim(&record))
@@ -95,10 +92,11 @@ impl Authority {
         body_bytes: &[u8],
     ) -> Result<Response<Full<Bytes>>> {
         validate_scim_id(id)?;
-        let key = format!("{SCIM_GROUPS}{id}");
-        let (_, raw) = self
-            .json::<ScimGroupRecord>(key.clone())
-            .await?
+        let id_owned = id.to_owned();
+        let store = Arc::clone(&self.idp_directory);
+        let (_, rev) = tokio::task::spawn_blocking(move || store.get_group(&id_owned))
+            .await
+            .map_err(|_| Error::ResourceExhausted("idp directory worker failed".into()))??
             .ok_or(Error::NotFound)?;
         let input: ScimGroupInput = serde_json::from_slice(body_bytes)
             .map_err(|_| Error::InvalidArgument("invalid SCIM Group JSON".into()))?;
@@ -113,12 +111,11 @@ impl Authority {
             members: input.members,
             updated_at: crate::now()?,
         };
-        self.apply(vec![AuthRecordMutation::put(
-            key,
-            RecordCondition::Revision(ChunkId::from_bytes(&raw)),
-            records::encode(&record)?,
-        )])
-        .await?;
+        let store = Arc::clone(&self.idp_directory);
+        let to_store = record.clone();
+        tokio::task::spawn_blocking(move || store.update_group(&to_store, rev.as_deref()))
+            .await
+            .map_err(|_| Error::ResourceExhausted("idp directory worker failed".into()))??;
         self.invalidate_scim_cache();
         self.bump_revocation_epoch_async().await?;
         scim_json(200, &group_to_scim(&record))
@@ -130,10 +127,11 @@ impl Authority {
         body_bytes: &[u8],
     ) -> Result<Response<Full<Bytes>>> {
         validate_scim_id(id)?;
-        let key = format!("{SCIM_GROUPS}{id}");
-        let (mut record, raw) = self
-            .json::<ScimGroupRecord>(key.clone())
-            .await?
+        let id_owned = id.to_owned();
+        let store = Arc::clone(&self.idp_directory);
+        let (mut record, rev) = tokio::task::spawn_blocking(move || store.get_group(&id_owned))
+            .await
+            .map_err(|_| Error::ResourceExhausted("idp directory worker failed".into()))??
             .ok_or(Error::NotFound)?;
         let patch: ScimPatchRequest = serde_json::from_slice(body_bytes)
             .map_err(|_| Error::InvalidArgument("invalid SCIM PatchOp JSON".into()))?;
@@ -216,12 +214,11 @@ impl Authority {
             ));
         }
         record.updated_at = crate::now()?;
-        self.apply(vec![AuthRecordMutation::put(
-            key,
-            RecordCondition::Revision(ChunkId::from_bytes(&raw)),
-            records::encode(&record)?,
-        )])
-        .await?;
+        let store = Arc::clone(&self.idp_directory);
+        let to_store = record.clone();
+        tokio::task::spawn_blocking(move || store.update_group(&to_store, rev.as_deref()))
+            .await
+            .map_err(|_| Error::ResourceExhausted("idp directory worker failed".into()))??;
         self.invalidate_scim_cache();
         self.bump_revocation_epoch_async().await?;
         scim_json(200, &group_to_scim(&record))
@@ -229,12 +226,14 @@ impl Authority {
 
     pub(super) async fn scim_delete_group(&self, id: &str) -> Result<Response<Full<Bytes>>> {
         validate_scim_id(id)?;
-        let key = format!("{SCIM_GROUPS}{id}");
-        let (_, raw) = self
-            .json::<ScimGroupRecord>(key.clone())
-            .await?
-            .ok_or(Error::NotFound)?;
-        self.delete_counted(Kind::ScimGroup, &key, &raw).await?;
+        let id_owned = id.to_owned();
+        let store = Arc::clone(&self.idp_directory);
+        tokio::task::spawn_blocking(move || {
+            let (_, rev) = store.get_group(&id_owned)?.ok_or(Error::NotFound)?;
+            store.delete_group(&id_owned, rev.as_deref())
+        })
+        .await
+        .map_err(|_| Error::ResourceExhausted("idp directory worker failed".into()))??;
         self.invalidate_scim_cache();
         self.bump_revocation_epoch_async().await?;
         Ok(scim_empty(204))

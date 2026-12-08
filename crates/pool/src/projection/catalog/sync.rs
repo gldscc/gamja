@@ -8,6 +8,7 @@ use super::state::ProjectionStore;
 use crate::{SCAN_PAGE, WRITE_WAIT, branch::BranchStore};
 use contracts::{
     branch::{BranchScope, BranchStatus, CreateBranchReq},
+    storage::{KvBatchOp, encode_tkv1_ops},
     unified_view::{
         CreateProjectionReq, DeleteProjectionReq, ProjectionId, ProjectionMode, ProjectionRef,
     },
@@ -31,6 +32,25 @@ fn catalog_lock_shard(projection_id: &ProjectionId) -> usize {
 }
 
 impl ProjectionStore {
+    fn commit_durable_kv_ops(&self, ops: &[KvOp<'_>]) -> Result<()> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        self.durability.before_write(0)?;
+        let encoded = encode_tkv1_ops(
+            ops.iter().map(|op| match *op {
+                KvOp::Put(k, v) => KvBatchOp::Put(k, v),
+                KvOp::Delete(k) => KvBatchOp::Delete(k),
+            }),
+            ops.len() * 64,
+        )?;
+        if !self.durability.commit_kv_ops(0, &encoded)? {
+            let overlay_guard = self.store.begin_overlay_write_wait(WRITE_WAIT)?;
+            overlay_guard.commit_kv_ops(ops, WRITE_WAIT)?;
+        }
+        self.durability.after_commit(0, self.store.generation()?)
+    }
+
     /// Mount a projection in `O(1)` data copy (`copied_bytes == 0`), building virtual POSIX
     /// inodes referencing existing source chunk receipts.
     pub fn create_projection(&self, req: &CreateProjectionReq) -> Result<ProjectionRef> {
@@ -77,7 +97,6 @@ impl ProjectionStore {
             .saturating_sub(2)
             .max(1);
         if kv_entries.len() < max_ops {
-            let overlay_guard = self.store.begin_overlay_write_wait(WRITE_WAIT)?;
             let snap = self.store.snapshot()?;
             if snap.get_with(&meta_key, |_| Ok(()))?.is_some() {
                 return Err(Error::Conflict(
@@ -90,18 +109,16 @@ impl ProjectionStore {
                 ops.push(KvOp::Put(k.as_slice(), v.as_slice()));
             }
             ops.push(KvOp::Put(meta_key.as_slice(), encoded_ref.as_slice()));
-            overlay_guard.commit_kv_ops(&ops, WRITE_WAIT)?;
+            self.commit_durable_kv_ops(&ops)?;
         } else {
             for chunk in kv_entries.chunks(max_ops) {
-                let overlay_guard = self.store.begin_overlay_write_wait(WRITE_WAIT)?;
                 let ops: Vec<KvOp<'_>> = chunk
                     .iter()
                     .map(|(k, v)| KvOp::Put(k.as_slice(), v.as_slice()))
                     .collect();
-                overlay_guard.commit_kv_ops(&ops, WRITE_WAIT)?;
+                self.commit_durable_kv_ops(&ops)?;
             }
             let meta_commit = (|| -> Result<()> {
-                let overlay_guard = self.store.begin_overlay_write_wait(WRITE_WAIT)?;
                 let snap = self.store.snapshot()?;
                 if snap.get_with(&meta_key, |_| Ok(()))?.is_some() {
                     return Err(Error::Conflict(
@@ -109,10 +126,10 @@ impl ProjectionStore {
                     ));
                 }
                 drop(snap);
-                overlay_guard.commit_kv_ops(
-                    &[KvOp::Put(meta_key.as_slice(), encoded_ref.as_slice())],
-                    WRITE_WAIT,
-                )
+                self.commit_durable_kv_ops(&[KvOp::Put(
+                    meta_key.as_slice(),
+                    encoded_ref.as_slice(),
+                )])
             })();
             if let Err(err) = meta_commit {
                 if let Err(cleanup_err) = self.delete_inode_keys(&spec.projection_id) {
@@ -132,7 +149,8 @@ impl ProjectionStore {
 
         if let ProjectionMode::CowBranchOverlay { branch_id } = &spec.mode {
             let branches =
-                BranchStore::with_clock(Arc::clone(&self.store), Arc::clone(&self.clock_ms));
+                BranchStore::with_clock(Arc::clone(&self.store), Arc::clone(&self.clock_ms))
+                    .with_durability(Arc::clone(&self.durability));
             match branches.get_branch(branch_id) {
                 Ok(existing) => {
                     if existing.status != BranchStatus::Active {
@@ -179,8 +197,7 @@ impl ProjectionStore {
             return Err(Error::NotFound);
         }
         self.delete_inode_keys(&req.projection_id)?;
-        let overlay_guard = self.store.begin_overlay_write_wait(WRITE_WAIT)?;
-        overlay_guard.commit_kv_ops(&[KvOp::Delete(meta_key.as_slice())], WRITE_WAIT)?;
+        self.commit_durable_kv_ops(&[KvOp::Delete(meta_key.as_slice())])?;
         Ok(())
     }
 
@@ -221,14 +238,12 @@ impl ProjectionStore {
             &prefix,
             batch_limit,
             |after: Option<&[u8]>, limit: usize| {
-                let overlay_guard = self.store.begin_overlay_write_wait(WRITE_WAIT)?;
                 let snap = self.store.snapshot()?;
                 let page = snap.scan_prefix(&prefix, after, limit)?;
-                drop(snap);
-                Ok(GuardedScan(overlay_guard, page))
+                Ok(page)
             },
         );
-        while let Some(GuardedScan(overlay_guard, page)) = pages.next_page()? {
+        while let Some(page) = pages.next_page()? {
             let ops: Vec<KvOp<'_>> = page
                 .entries
                 .iter()
@@ -238,16 +253,8 @@ impl ProjectionStore {
             if ops.is_empty() {
                 break;
             }
-            overlay_guard.commit_kv_ops(&ops, WRITE_WAIT)?;
+            self.commit_durable_kv_ops(&ops)?;
         }
         Ok(())
-    }
-}
-
-struct GuardedScan<G>(G, volume::Scan);
-
-impl<G> crate::AsScanPage for GuardedScan<G> {
-    fn as_scan_page(&self) -> &volume::tree::ScanPage {
-        &self.1
     }
 }

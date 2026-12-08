@@ -62,7 +62,7 @@ fn clone_and_shared_manifest_publish_one_root_check_guards_and_survive_gc_aborts
     let four_chunk_body = vec![42; 1024 * 1024];
     let second_clone;
     {
-        let pool = Pool::create_image(&image, 256 << 20, volume::Limits::default()).unwrap();
+        let pool = Pool::create_image(&image, 768 << 20, volume::Limits::default()).unwrap();
         let service = pool.tenant_protocol_objects("clone-role").unwrap();
         let other = pool.tenant_protocol_objects("other-role").unwrap();
         let (blob, store, cap) = (pool.blob(), pool.raw_store(), service.cloning().unwrap());
@@ -223,8 +223,7 @@ fn clone_and_shared_manifest_publish_one_root_check_guards_and_survive_gc_aborts
             .unwrap();
 
         drop((other, service, blob, store));
-        pool.drain(std::time::Duration::from_secs(1)).unwrap();
-        pool::gc::collect(&pool, pool::gc::Options::default()).unwrap();
+        assert!(crate::support::run_online_gc(&pool).unwrap().ran);
     }
     let reopened = Pool::open(&[image], volume::Limits::default()).unwrap();
     let service = reopened.tenant_protocol_objects("clone-role").unwrap();
@@ -244,7 +243,7 @@ fn clone_and_shared_manifest_publish_one_root_check_guards_and_survive_gc_aborts
         let group = volume::device::Group::create_image(&abort_path, 32 << 20).unwrap();
         let store =
             std::sync::Arc::new(volume::Store::new(group, volume::Limits::default()).unwrap());
-        let blob = pool::blob::NativeBlob::initialize(store.clone()).unwrap();
+        let blob = super::native_blob_support::init_test_blob(store.clone(), &abort_path).unwrap();
         let orig = blob
             .prepare(dataset, OperationId(55), &mut &large_body[..])
             .unwrap();
@@ -278,12 +277,12 @@ fn clone_and_shared_manifest_publish_one_root_check_guards_and_survive_gc_aborts
     }
     let store = std::sync::Arc::new(
         volume::Store::new(
-            volume::device::Group::open(&[abort_path]).unwrap(),
+            volume::device::Group::open(std::slice::from_ref(&abort_path)).unwrap(),
             volume::Limits::default(),
         )
         .unwrap(),
     );
-    let blob = pool::blob::NativeBlob::open(store).unwrap();
+    let blob = super::native_blob_support::open_test_blob(store, &abort_path).unwrap();
     let mut out = Vec::new();
     blob.read_range(&alias_receipt, 0, alias_receipt.logical_bytes, &mut out)
         .unwrap();

@@ -5,6 +5,7 @@
 //! `TrentService.{GenerateDataKey, Decrypt}`), keeping `crates/s3` decoupled from HTTP transport.
 
 use base64::{Engine, engine::general_purpose::STANDARD};
+use contracts::object_meta::SseKmsMetadata;
 use model::Error;
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use s3s::S3Result;
@@ -15,14 +16,6 @@ pub const SSE_ALGORITHM_KMS: &str = "aws:kms";
 pub const HEADER_SSE: &str = "x-amz-server-side-encryption";
 pub const HEADER_SSE_KEY_ID: &str = "x-amz-server-side-encryption-aws-kms-key-id";
 pub const HEADER_SSE_CONTEXT: &str = "x-amz-server-side-encryption-context";
-
-pub(crate) const META_SSE_PREFIX: &str = "__gamja_sse_";
-pub(crate) const META_SSE_ALG: &str = "__gamja_sse_alg";
-pub(crate) const META_SSE_KEY_ID: &str = "__gamja_sse_kms_key_id";
-pub(crate) const META_SSE_EDEK: &str = "__gamja_sse_kms_edek";
-pub(crate) const META_SSE_NONCE: &str = "__gamja_sse_kms_nonce";
-pub(crate) const META_SSE_PLAIN_LEN: &str = "__gamja_sse_plain_len";
-pub(crate) const META_SSE_CONTEXT: &str = "__gamja_sse_kms_ctx";
 
 /// Generated 256-bit data encryption key returned by [`SseKmsPort::generate_data_key`].
 #[derive(Clone, Debug)]
@@ -52,15 +45,6 @@ pub trait SseKmsPort: Send + Sync {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SseKmsRequestSpec {
     pub key_id: Option<String>,
-    pub context: BTreeMap<String, String>,
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct StoredSseKmsMeta {
-    pub kms_key_id: String,
-    pub edek: Vec<u8>,
-    pub nonce: [u8; 12],
-    pub plain_len: u64,
     pub context: BTreeMap<String, String>,
 }
 
@@ -115,67 +99,15 @@ pub(crate) fn parse_sse_kms_headers(
     Ok(Some(SseKmsRequestSpec { key_id, context }))
 }
 
-pub(crate) fn reject_reserved_sse_metadata(metadata: &BTreeMap<String, String>) -> S3Result<()> {
-    if metadata.keys().any(|k| k.starts_with(META_SSE_PREFIX)) {
-        return Err(s3s::s3_error!(
-            InvalidArgument,
-            "user metadata key uses reserved internal prefix"
-        ));
-    }
-    Ok(())
-}
-
-pub(crate) fn strip_and_extract_sse_meta(
-    metadata: &mut BTreeMap<String, String>,
-) -> S3Result<Option<StoredSseKmsMeta>> {
-    let Some(alg) = metadata.remove(META_SSE_ALG) else {
-        return Ok(None);
-    };
-    if alg != SSE_ALGORITHM_KMS {
+pub(crate) fn validate_stored_sse_kms(meta: &SseKmsMetadata) -> S3Result<()> {
+    if meta.algorithm != SSE_ALGORITHM_KMS {
         return Err(s3s::s3_error!(
             InternalError,
             "unsupported stored SSE algorithm"
         ));
     }
-    let kms_key_id = metadata
-        .remove(META_SSE_KEY_ID)
-        .ok_or_else(|| s3s::s3_error!(InternalError, "missing stored KMS key id"))?;
-    let edek_b64 = metadata
-        .remove(META_SSE_EDEK)
-        .ok_or_else(|| s3s::s3_error!(InternalError, "missing stored KMS EDEK"))?;
-    let nonce_b64 = metadata
-        .remove(META_SSE_NONCE)
-        .ok_or_else(|| s3s::s3_error!(InternalError, "missing stored KMS nonce"))?;
-    let plain_len_str = metadata
-        .remove(META_SSE_PLAIN_LEN)
-        .ok_or_else(|| s3s::s3_error!(InternalError, "missing stored plaintext length"))?;
-    let ctx_json = metadata.remove(META_SSE_CONTEXT);
-
-    let edek = STANDARD
-        .decode(edek_b64.as_bytes())
-        .map_err(|_| s3s::s3_error!(InternalError, "corrupt stored KMS EDEK"))?;
-    let nonce_vec = STANDARD
-        .decode(nonce_b64.as_bytes())
-        .map_err(|_| s3s::s3_error!(InternalError, "corrupt stored KMS nonce"))?;
-    let nonce: [u8; 12] = nonce_vec
-        .try_into()
-        .map_err(|_| s3s::s3_error!(InternalError, "corrupt stored KMS nonce length"))?;
-    let plain_len: u64 = plain_len_str
-        .parse()
-        .map_err(|_| s3s::s3_error!(InternalError, "corrupt stored plaintext length"))?;
-    let context = match ctx_json {
-        Some(raw) if !raw.is_empty() => serde_json::from_str::<BTreeMap<String, String>>(&raw)
-            .map_err(|_| s3s::s3_error!(InternalError, "corrupt stored KMS context"))?,
-        _ => BTreeMap::new(),
-    };
-
-    Ok(Some(StoredSseKmsMeta {
-        kms_key_id,
-        edek,
-        nonce,
-        plain_len,
-        context,
-    }))
+    meta.validate()
+        .map_err(|_| s3s::s3_error!(InternalError, "corrupt stored SSE-KMS metadata"))
 }
 
 pub(crate) async fn encrypt_sse_kms_payload(
@@ -184,8 +116,7 @@ pub(crate) async fn encrypt_sse_kms_payload(
     key: &str,
     spec: &SseKmsRequestSpec,
     plaintext: Vec<u8>,
-    metadata: &mut BTreeMap<String, String>,
-) -> S3Result<(Vec<u8>, String)> {
+) -> S3Result<(Vec<u8>, SseKmsMetadata)> {
     let dk = kms
         .generate_data_key(spec.key_id.as_deref(), &spec.context)
         .await
@@ -202,7 +133,7 @@ pub(crate) async fn encrypt_sse_kms_payload(
         .map_err(|_| s3s::s3_error!(InternalError, "entropy failure generating SSE nonce"))?;
 
     let mut buf = Zeroizing::new(plaintext);
-    let plain_len = buf.len() as u64;
+    let plaintext_len = buf.len() as u64;
     let aad = build_object_aad(bucket, key, &dk.key_id);
     let unbound = UnboundKey::new(&AES_256_GCM, &dk.plaintext)
         .map_err(|_| s3s::s3_error!(InternalError, "invalid AES-256-GCM key"))?;
@@ -215,29 +146,32 @@ pub(crate) async fn encrypt_sse_kms_payload(
         )
         .map_err(|_| s3s::s3_error!(InternalError, "SSE-KMS seal failed"))?;
 
-    metadata.insert(META_SSE_ALG.into(), SSE_ALGORITHM_KMS.into());
-    metadata.insert(META_SSE_KEY_ID.into(), dk.key_id.clone());
-    metadata.insert(META_SSE_EDEK.into(), STANDARD.encode(&dk.ciphertext_blob));
-    metadata.insert(META_SSE_NONCE.into(), STANDARD.encode(nonce));
-    metadata.insert(META_SSE_PLAIN_LEN.into(), plain_len.to_string());
-    if !spec.context.is_empty() {
-        let json_ctx = serde_json::to_string(&spec.context)
-            .map_err(|_| s3s::s3_error!(InternalError, "failed to encode KMS context"))?;
-        metadata.insert(META_SSE_CONTEXT.into(), json_ctx);
-    }
+    let sse_meta = SseKmsMetadata {
+        algorithm: SSE_ALGORITHM_KMS.to_owned(),
+        encrypted_data_key: dk.ciphertext_blob,
+        encryption_context: spec.context.clone(),
+        key_id: dk.key_id,
+        nonce,
+        plaintext_len,
+    };
 
-    Ok((std::mem::take(&mut *buf), dk.key_id))
+    Ok((std::mem::take(&mut *buf), sse_meta))
 }
 
 pub(crate) async fn decrypt_sse_kms_payload(
     kms: &dyn SseKmsPort,
     bucket: &str,
     key: &str,
-    meta: &StoredSseKmsMeta,
+    meta: &SseKmsMetadata,
     ciphertext: &[u8],
 ) -> S3Result<Zeroizing<Vec<u8>>> {
+    validate_stored_sse_kms(meta)?;
     let dek = kms
-        .decrypt(Some(&meta.kms_key_id), &meta.edek, &meta.context)
+        .decrypt(
+            Some(&meta.key_id),
+            &meta.encrypted_data_key,
+            &meta.encryption_context,
+        )
         .await
         .map_err(map_kms_error)?;
     if dek.len() != 32 {
@@ -248,7 +182,7 @@ pub(crate) async fn decrypt_sse_kms_payload(
     }
 
     let mut buf = Zeroizing::new(ciphertext.to_vec());
-    let aad = build_object_aad(bucket, key, &meta.kms_key_id);
+    let aad = build_object_aad(bucket, key, &meta.key_id);
     let unbound = UnboundKey::new(&AES_256_GCM, &dek)
         .map_err(|_| s3s::s3_error!(InternalError, "invalid AES-256-GCM key"))?;
     let cipher = LessSafeKey::new(unbound);
@@ -332,26 +266,23 @@ mod tests {
             key_id: Some("alias/s3-prod".into()),
             context: BTreeMap::from([("tenant".into(), "acme".into())]),
         };
-        let mut meta = BTreeMap::from([("custom".into(), "ok".into())]);
-        let (cipher, resolved_kid) = encrypt_sse_kms_payload(
+        let (cipher, stored) = encrypt_sse_kms_payload(
             kms.as_ref(),
             "my-bucket",
             "secrets/doc.txt",
             &spec,
             b"confidential-payload".to_vec(),
-            &mut meta,
         )
         .await
         .expect("encrypt");
-        assert_eq!(resolved_kid, "alias/s3-prod");
+        assert_eq!(stored.key_id, "alias/s3-prod");
+        assert_eq!(stored.algorithm, SSE_ALGORITHM_KMS);
+        assert_eq!(stored.plaintext_len, 20);
+        assert_eq!(
+            stored.encryption_context.get("tenant").map(String::as_str),
+            Some("acme")
+        );
         assert_ne!(cipher, b"confidential-payload");
-
-        let stored = strip_and_extract_sse_meta(&mut meta)
-            .expect("strip")
-            .expect("some sse");
-        assert_eq!(meta.len(), 1);
-        assert_eq!(meta.get("custom").map(String::as_str), Some("ok"));
-        assert_eq!(stored.plain_len, 20);
 
         let plain = decrypt_sse_kms_payload(
             kms.as_ref(),

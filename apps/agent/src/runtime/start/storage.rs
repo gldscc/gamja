@@ -18,7 +18,6 @@ pub(super) struct StoragePlane {
     pub(super) bootstrap_handle: Option<BootstrapHandle>,
     pub(super) pki_material: Option<PkiMaterial>,
     pub(super) static_tls: Option<StaticTlsPem>,
-    pub(super) owner: Arc<pool::approval::Owner>,
     pub(super) slab_plane: Arc<SlabPlane>,
     pub(super) placement_policy: Arc<ArcSwap<placement::PlacementPolicy>>,
     pub(super) pool_id: [u8; 16],
@@ -32,6 +31,10 @@ pub(super) struct StoragePlane {
 }
 
 impl StoragePlane {
+    pub(super) fn primary_owner(&self) -> Arc<pool::approval::Owner> {
+        self.microstore_router.primary_owner()
+    }
+
     pub(super) fn tls_tuple(&self) -> Option<(&[u8], &[u8], &[u8])> {
         if let Some(ref pki) = self.pki_material {
             Some((
@@ -91,21 +94,73 @@ pub(super) fn open_storage_plane(config: &AgentConfig) -> Result<StoragePlane> {
     let pki_material = bootstrap_handle.as_ref().and_then(BootstrapHandle::pki);
     let static_tls = config.read_static_tls()?;
 
-    let raw_store = pool::Pool::open_store(
-        volume::device::Group::open(&config.datasets.devices)?,
+    let has_explicit_microstore = !config.storage.microstore_disks.is_empty();
+    let disks = if !has_explicit_microstore && config.storage.nvme_shards_per_disk <= 1 {
+        let control_path = config.datasets.devices.first().cloned().ok_or_else(|| {
+            Error::InvalidArgument("agent requires at least one storage disk".into())
+        })?;
+        vec![pool::DiskSpec {
+            disk_id: "disk-00".into(),
+            control_path,
+            devices: config.datasets.devices.clone(),
+            media_class: config.storage.media_class,
+            shards_override: Some(1),
+        }]
+    } else {
+        config
+            .storage
+            .resolve_microstore_disks(&config.datasets.devices)
+    };
+    let probe_config = config.storage.build_microstore_config(
+        None,
         limits.clone(),
-    )?;
-    if raw_store.block_container().is_none()
-        && let Some(wal_dir) = config.datasets.metadata_directory.as_deref()
-    {
-        raw_store.attach_overlay_wal_dir(wal_dir)?;
+        volume::StoreRuntimeProfile::from_limits(&limits),
+    );
+    let mut planned_shards = 0usize;
+    for disk in &disks {
+        planned_shards = planned_shards.saturating_add(probe_config.shard_count_for(disk)?);
     }
-    let memtable_budget = usize::try_from(zero_knob.memtable_budget_bytes)
-        .unwrap_or(usize::MAX)
-        .clamp(64 * 1024, limits.memory_bytes.max(64 * 1024));
-    raw_store.set_overlay_flush_threshold_bytes(memtable_budget)?;
-    raw_store.set_wal_group_commit_max(zero_knob.wal_group_commit_max)?;
-    let pool_id = raw_store.id();
+    let planned_shards = planned_shards.max(1);
+    let per_shard_memtable_budget =
+        usize::try_from(zero_knob.memtable_budget_bytes / planned_shards as u64)
+            .unwrap_or(usize::MAX)
+            .clamp(64 * 1024, limits.memory_bytes.max(64 * 1024));
+
+    // Single node-wide MemoryBudget (1.0x limits.memory_bytes) shared across all MicroStoreShards
+    // and :7000 RPC memory admission.
+    let node_memory_budget = Arc::new(volume::budget::MemoryBudget::new(limits.clone())?);
+    let mut runtime_profile = volume::StoreRuntimeProfile {
+        per_shard_memtable_budget,
+        wal_group_commit_max: zero_knob.wal_group_commit_max,
+        node_journal_admission: None,
+        device_queue_limits: volume::DeviceQueueLimits::from_limits(&limits),
+    };
+    let mut microstore_config =
+        config
+            .storage
+            .build_microstore_config(None, limits.clone(), runtime_profile.clone());
+
+    let cap = pool::microstore::DEFAULT_SHARD_IMAGE_CAPACITY;
+    let primary_disk = disks
+        .first()
+        .cloned()
+        .ok_or_else(|| Error::InvalidArgument("agent requires at least one storage disk".into()))?;
+    let (primary_store, primary_approval_dir) = pool::microstore::open_primary_shard_store(
+        &microstore_config,
+        &primary_disk,
+        cap,
+        &node_memory_budget,
+        has_explicit_microstore,
+    )?;
+    let node_journal_admission = primary_store.create_node_journal_admission(
+        limits.max_write_waiters,
+        Duration::from_millis(config.storage.journal_wait_ms),
+    )?;
+    primary_store.attach_node_journal_admission(Arc::clone(&node_journal_admission))?;
+    runtime_profile.node_journal_admission = Some(node_journal_admission);
+    microstore_config.runtime_profile = runtime_profile;
+
+    let pool_id = primary_store.id();
     if let Some(expected) = config.expected_group()?
         && pool_id != expected
     {
@@ -128,58 +183,60 @@ pub(super) fn open_storage_plane(config: &AgentConfig) -> Result<StoragePlane> {
     let placement_policy = Arc::new(ArcSwap::from_pointee(placement::PlacementPolicy::default()));
     let slab_plane = Arc::new(SlabPlane::open(
         config,
-        &raw_store,
+        &primary_store,
         pool_id,
         tls_pem,
         Arc::clone(&placement_policy),
     )?);
     *slab_slot.lock() = Some(Arc::clone(&slab_plane));
 
-    let owner = Arc::new(pool::approval::Owner::open_bound_store_with_fabric(
-        raw_store,
-        None,
+    let primary_owner = Arc::new(pool::approval::Owner::open_bound_store_with_fabric(
+        primary_store,
+        primary_approval_dir.as_deref(),
         Some(Arc::clone(&slab_plane.fabric)),
     )?);
 
-    if config.storage.journal_wait_ms != 0 {
-        let admission = owner.raw_store().create_node_journal_admission(
-            limits.max_write_waiters,
-            Duration::from_millis(config.storage.journal_wait_ms),
-        )?;
-        owner.raw_store().attach_node_journal_admission(admission)?;
-    }
-    let credits = if config.storage.coordinated_io {
-        let store = owner.raw_store();
-        store.enable_device_queue_with_limits(&limits)?;
-        store.enable_commit_queue()?;
-        Some(Credits::new(
-            config.network.max_blocking_workers,
-            limits.memory_bytes,
-            limits.max_transfer_bytes,
-            [
-                config.block.is_some(),
-                config.datasets.buckets_enabled,
-                config.datasets.shares_enabled || config.nfs_root.is_some(),
-            ],
-        )?)
-    } else {
-        None
-    };
+    let credits = Some(Credits::new(
+        config.network.max_blocking_workers,
+        limits.memory_bytes,
+        limits.max_transfer_bytes,
+        [
+            config.block.is_some(),
+            config.datasets.buckets_enabled,
+            config.datasets.shares_enabled || config.nfs_root.is_some(),
+        ],
+    )?);
 
     let heartbeat_wake = ShutdownSignal::new();
     let maintenance = ActiveMaintenanceTracker::new();
     let tree_state = Arc::new(TreeSyncState::new(config.identity.node_id.clone()));
 
-    let microstore_config = config.storage.build_microstore_config(None, limits);
-    let microstore_router = open_microstore_router(config, &owner, &slab_plane, microstore_config)?;
+    let microstore_router = Arc::new(pool::MicroStoreRouter::open_with_primary_disk(
+        pool::PrimaryDiskMicroStoreSpec {
+            config: microstore_config,
+            primary_owner,
+            primary_disk,
+            primary_replica_id: Some(slab_plane.local_replica()),
+            extra_disks: disks[1..].to_vec(),
+            image_capacity: cap,
+            fabric: Some(Arc::clone(&slab_plane.fabric)),
+            memory_budget: node_memory_budget,
+        },
+    )?);
     slab_plane.attach_microstore_router(&microstore_router);
     for shard in microstore_router.shards().iter() {
         slab_plane.register_local_disk(shard);
     }
 
-    let approval_workers =
-        ApprovalWorkers::start(&[(owner.as_ref(), config.network.max_blocking_workers)])?;
-    let root_files = open_root_files(config, &owner)?;
+    let approval_workers = {
+        let shards = microstore_router.shards();
+        let worker_specs: Vec<(&pool::approval::Owner, usize)> = shards
+            .iter()
+            .map(|s| (s.owner.as_ref(), config.network.max_blocking_workers))
+            .collect();
+        ApprovalWorkers::start(&worker_specs)?
+    };
+    let root_files = open_root_files(config, microstore_router.primary_owner().as_ref())?;
 
     Ok(StoragePlane {
         zero_knob,
@@ -188,7 +245,6 @@ pub(super) fn open_storage_plane(config: &AgentConfig) -> Result<StoragePlane> {
         bootstrap_handle,
         pki_material,
         static_tls,
-        owner,
         slab_plane,
         placement_policy,
         pool_id,
@@ -200,77 +256,6 @@ pub(super) fn open_storage_plane(config: &AgentConfig) -> Result<StoragePlane> {
         approval_workers,
         root_files,
     })
-}
-
-fn open_microstore_router(
-    config: &AgentConfig,
-    owner: &Arc<pool::approval::Owner>,
-    slab_plane: &SlabPlane,
-    microstore_config: pool::MicroStoreConfig,
-) -> Result<Arc<pool::MicroStoreRouter>> {
-    let fabric = Some(Arc::clone(&slab_plane.fabric));
-    let cap = pool::microstore::DEFAULT_SHARD_IMAGE_CAPACITY;
-    let primary_path = &config.datasets.devices[0];
-    if config.storage.microstore_disks.is_empty() {
-        let primary_spec = pool::DiskSpec {
-            disk_id: "disk-00".into(),
-            control_path: primary_path.clone(),
-            devices: config.datasets.devices.clone(),
-            media_class: config.storage.media_class,
-            shards_override: None,
-        };
-        if microstore_config.shard_count_for(&primary_spec)? == 1 {
-            return Ok(Arc::new(
-                pool::MicroStoreRouter::open_with_primary_and_fabric(
-                    pool::microstore::PrimaryMicroStoreSpec {
-                        config: microstore_config,
-                        primary_owner: Arc::clone(owner),
-                        primary_disk_id: primary_spec.disk_id,
-                        primary_media_class: primary_spec.media_class,
-                        extra_disks: Vec::new(),
-                        image_capacity: cap,
-                        fabric,
-                    },
-                )?,
-            ));
-        }
-        let disks = config
-            .storage
-            .resolve_microstore_disks(&config.datasets.devices);
-        return Ok(Arc::new(pool::MicroStoreRouter::open_with_fabric(
-            microstore_config,
-            disks,
-            cap,
-            fabric,
-        )?));
-    }
-
-    let disks = config
-        .storage
-        .resolve_microstore_disks(&config.datasets.devices);
-    if disks[0].control_path == *primary_path && microstore_config.shard_count_for(&disks[0])? == 1
-    {
-        return Ok(Arc::new(
-            pool::MicroStoreRouter::open_with_primary_and_fabric(
-                pool::microstore::PrimaryMicroStoreSpec {
-                    config: microstore_config,
-                    primary_owner: Arc::clone(owner),
-                    primary_disk_id: disks[0].disk_id.clone(),
-                    primary_media_class: disks[0].media_class,
-                    extra_disks: disks[1..].to_vec(),
-                    image_capacity: cap,
-                    fabric,
-                },
-            )?,
-        ));
-    }
-
-    Ok(Arc::new(pool::MicroStoreRouter::open_with_fabric(
-        microstore_config,
-        disks,
-        cap,
-        fabric,
-    )?))
 }
 
 fn open_root_files(

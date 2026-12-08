@@ -153,21 +153,10 @@ pub(crate) struct ControllerTlsMaterial {
 }
 
 pub(super) fn random_election_timeout(config: &ControllerConfig) -> Duration {
-    random_duration_ms(
+    replication::random_election_timeout(
         config.election_timeout_min_ms,
         config.election_timeout_max_ms,
     )
-}
-
-pub(super) fn random_duration_ms(min_ms: u64, max_ms: u64) -> Duration {
-    if max_ms <= min_ms {
-        return Duration::from_millis(min_ms);
-    }
-    let mut bytes = [0u8; 8];
-    let _ = getrandom::fill(&mut bytes);
-    let span = max_ms - min_ms;
-    let offset = u64::from_le_bytes(bytes) % span;
-    Duration::from_millis(min_ms + offset)
 }
 
 #[cfg(test)]

@@ -3,10 +3,7 @@
 use super::error::{SqsError, SqsErrorCode, SqsResult};
 use crate::{
     authz::arn::normalize_account_to_namespace,
-    table::{
-        AttributeType, EnsurePlatformTableSpec, EnsurePlatformTablesRequest, GlobalSecondaryIndex,
-        KeyAttribute, KeySchema, PlatformService, Projection,
-    },
+    table::{EnsurePlatformTablesRequest, platform_specs::sqs_platform_table_specs},
 };
 
 pub const SQS_QUEUES_TABLE: &str = "_gamja.sqs.queues";
@@ -148,74 +145,6 @@ pub fn parse_queue_url_parts(queue_url: &str, default_ns: &str) -> SqsResult<(St
 /// Canonical `EnsurePlatformTablesRequest` for `_gamja.sqs.queues` and `_gamja.sqs.move_tasks`.
 pub fn platform_table_specs() -> EnsurePlatformTablesRequest {
     EnsurePlatformTablesRequest {
-        tables: vec![
-            EnsurePlatformTableSpec {
-                name: SQS_QUEUES_TABLE.to_owned(),
-                service: PlatformService::Sqs,
-                key_schema: KeySchema {
-                    partition_key: KeyAttribute {
-                        name: "pk".to_owned(),
-                        kind: AttributeType::String,
-                    },
-                    sort_key: None,
-                },
-                lsis: Vec::new(),
-                gsis: vec![
-                    GlobalSecondaryIndex {
-                        name: "by_arn".to_owned(),
-                        key_schema: KeySchema {
-                            partition_key: KeyAttribute {
-                                name: "queue_arn".to_owned(),
-                                kind: AttributeType::String,
-                            },
-                            sort_key: None,
-                        },
-                        projection: Projection::All,
-                    },
-                    GlobalSecondaryIndex {
-                        name: "by_dlq_target".to_owned(),
-                        key_schema: KeySchema {
-                            partition_key: KeyAttribute {
-                                name: "dlq_target_arn".to_owned(),
-                                kind: AttributeType::String,
-                            },
-                            sort_key: Some(KeyAttribute {
-                                name: "pk".to_owned(),
-                                kind: AttributeType::String,
-                            }),
-                        },
-                        projection: Projection::All,
-                    },
-                ],
-                ttl: None,
-            },
-            EnsurePlatformTableSpec {
-                name: SQS_MOVE_TASKS_TABLE.to_owned(),
-                service: PlatformService::Sqs,
-                key_schema: KeySchema {
-                    partition_key: KeyAttribute {
-                        name: "source_arn".to_owned(),
-                        kind: AttributeType::String,
-                    },
-                    sort_key: Some(KeyAttribute {
-                        name: "task_id".to_owned(),
-                        kind: AttributeType::String,
-                    }),
-                },
-                lsis: Vec::new(),
-                gsis: vec![GlobalSecondaryIndex {
-                    name: "by_handle".to_owned(),
-                    key_schema: KeySchema {
-                        partition_key: KeyAttribute {
-                            name: "task_handle".to_owned(),
-                            kind: AttributeType::String,
-                        },
-                        sort_key: None,
-                    },
-                    projection: Projection::All,
-                }],
-                ttl: None,
-            },
-        ],
+        tables: sqs_platform_table_specs(),
     }
 }

@@ -19,7 +19,7 @@ use std::{
 const CONTEXT_USAGE: &str = "Usage:
   gamja context list
   gamja context use <name>
-  gamja context set <name> [--controller <url,...>] [--pki-dir <dir>] [--agent <host:port>] [--tls-dir <dir>] [--token <tok>] [--console <url>] [--autopilot-url <url>] [--operator <profile>] [--default-output <table|json|yaml>] [--use]
+  gamja context set <name> [--controller <url,...>] [--pki-dir <dir>] [--agent <host:port>] [--tls-dir <dir>] [--token <tok>] [--autopilot-url <url>] [--operator <profile>] [--default-output <table|json|yaml>] [--use]
   gamja context delete <name>";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,8 +34,6 @@ pub struct ContextProfile {
     pub tls_dir: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub console: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub autopilot_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -52,7 +50,6 @@ impl ContextProfile {
             agent: self.agent.clone(),
             tls_dir: self.tls_dir.clone(),
             token_masked: self.token.as_deref().map(mask_secret),
-            console: self.console.clone(),
             autopilot_url: self.autopilot_url.clone(),
             operator: self.operator.clone(),
             output: self.output.clone(),
@@ -71,8 +68,6 @@ pub struct ContextProfileView {
     pub tls_dir: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub token_masked: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub console: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub autopilot_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -226,7 +221,6 @@ fn context_list_row(name: &str, prof: &ContextProfile, active: bool) -> serde_js
         "name": name,
         "controller": prof.controller.join(","),
         "agent": prof.agent,
-        "console": prof.console,
         "autopilot_url": prof.autopilot_url,
         "operator": prof.operator,
         "pki_dir": prof.pki_dir,
@@ -314,9 +308,6 @@ fn apply_set_flags(profile: &mut ContextProfile, args: &[OsString]) -> Result<bo
             }
             "--token" => {
                 profile.token = Some(cursor.next_string("--token requires value")?);
-            }
-            "--console" => {
-                profile.console = Some(cursor.next_string("--console requires URL")?);
             }
             "--autopilot-url" => {
                 profile.autopilot_url = Some(cursor.next_string("--autopilot-url requires URL")?);

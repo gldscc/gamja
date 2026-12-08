@@ -80,7 +80,7 @@ pub(crate) fn scan_merged_layers(
     }
 
     let pinned_base = base_snapshot.filter(|b| b.generation() == as_of_gen);
-    if pinned_base.is_none() && snap.generation() != as_of_gen && snap.may_contain_prefix(HIST) {
+    if pinned_base.is_none() && snap.may_contain_prefix(HIST) {
         let history = HistoryIter::new(snap, as_of_gen, range)?;
         if !history.is_exhausted() {
             layers.push(MergeLayer::History(history));

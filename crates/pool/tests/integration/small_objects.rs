@@ -23,7 +23,7 @@ impl Read for Short {
 #[test]
 fn small_objects_publish_payload_namespace_and_terminal_decision_in_one_root() {
     let (_dir, path, pool) = create("small.img", 32 << 20);
-    let service = pool.user_objects();
+    let service = pool.offline_user_objects();
     for size in [0, 4096, 65536, 1024 * 1024] {
         let bytes = vec![size as u8; size];
         let object = service
@@ -55,7 +55,7 @@ fn small_objects_publish_payload_namespace_and_terminal_decision_in_one_root() {
     }
     drop((service, pool));
     let reopened = Pool::open(&[path], volume::Limits::default()).unwrap();
-    let svc = reopened.user_objects();
+    let svc = reopened.offline_user_objects();
     assert_eq!(
         read(
             svc.as_ref(),
@@ -219,7 +219,7 @@ fn verified_buffered_put_accepts_owned_or_foreign_lease_rejects_conflict_and_per
     let (_dir, path, pool) = create("small.img", 32 << 20);
     let (_fdir, _fpath, foreign_pool) = create("small.img", 32 << 20);
     let (service, store, foreign) = (
-        pool.user_objects(),
+        pool.offline_user_objects(),
         pool.raw_store(),
         foreign_pool.raw_store(),
     );
@@ -261,7 +261,7 @@ fn verified_buffered_put_accepts_owned_or_foreign_lease_rejects_conflict_and_per
     drop((service, store, pool));
 
     let reopened = Pool::open(&[path], volume::Limits::default()).unwrap();
-    let user = reopened.user_objects();
+    let user = reopened.offline_user_objects();
     for expected in [own, borrowed] {
         let obj = user.head_object(DatasetId(2), &expected.key).unwrap();
         assert_eq!(
@@ -278,7 +278,7 @@ fn verified_buffered_put_accepts_owned_or_foreign_lease_rejects_conflict_and_per
 #[test]
 fn user_objects_reject_system_dataset_preserve_manual_pending_upload_and_enforce_cas_versions() {
     let (_dir, _path, pool) = create("small.img", 32 << 20);
-    let service = pool.user_objects();
+    let service = pool.offline_user_objects();
     assert!(
         service
             .put_object(
@@ -358,7 +358,7 @@ fn user_objects_reject_system_dataset_preserve_manual_pending_upload_and_enforce
 #[test]
 fn concurrent_version_cas_put_conflicts_when_key_is_recreated_mid_stream() {
     let (_dir, _path, pool) = create("small.img", 32 << 20);
-    let service = pool.user_objects();
+    let service = pool.offline_user_objects();
     let race_v1 = service
         .put_object(
             DatasetId(2),
@@ -421,7 +421,7 @@ fn concurrent_four_workers_publish_small_objects_without_interference() {
         for worker in 0..4u8 {
             let (p, b) = (pool.clone(), barrier.clone());
             scope.spawn(move || {
-                let svc = p.user_objects();
+                let svc = p.offline_user_objects();
                 b.wait();
                 for n in 0..4 {
                     let bytes = vec![worker; 4096];
@@ -501,7 +501,7 @@ fn every_atomic_append_cow_flush_and_publication_failure_recovers_only_complete_
         plan.publish(bytes, ObjectCondition::Missing, b"attrs")
     };
     let (_dir, _path, pool) = create("small.img", 32 << 20);
-    let service = pool.user_objects();
+    let service = pool.offline_user_objects();
     service
         .put_object(
             DatasetId(2),
@@ -526,7 +526,7 @@ fn every_atomic_append_cow_flush_and_publication_failure_recovers_only_complete_
 
     for event in 1..=events {
         let (_dir, path, pool) = create("small.img", 32 << 20);
-        let service = pool.user_objects();
+        let service = pool.offline_user_objects();
         let seed = service
             .put_object(
                 DatasetId(2),
@@ -559,7 +559,7 @@ fn every_atomic_append_cow_flush_and_publication_failure_recovers_only_complete_
         drop((service, pool));
 
         let pool = Pool::open(&[path], volume::Limits::default()).unwrap();
-        let service = pool.user_objects();
+        let service = pool.offline_user_objects();
         assert_eq!(read(service.as_ref(), &seed), b"seed");
         match service.head_object(DatasetId(2), "candidate") {
             Err(Error::NotFound) => {}

@@ -1,13 +1,14 @@
 #![allow(clippy::disallowed_types)]
 use super::{
     COMMAND_MUTATION_TAG, ControllerCommand as Cmd, ControllerStore, MAX_CATCHUP_LOG_BYTES,
-    catchup::CatchupLog,
     commands::{RaftMeta, RotateScimTokenCmd, StoredExternalAuthConfig},
+    open_or_create_store,
     snapshot::{
         CatalogSnapshotDelta, ControllerReadSnapshot, OpsSnapshotDelta, SecuritySnapshotDelta,
         SnapshotDelta, TopologySnapshotDelta, build_snapshot_from_db,
     },
 };
+use ::replication::CatchupLog;
 use bytes::Bytes;
 use contracts::{
     controller::{AgentRecord, ReplicaGroupRecord, TopologyDelta},
@@ -21,7 +22,6 @@ use contracts::{
 use model::{ChunkId, Error};
 use serde::de::DeserializeOwned;
 use std::{
-    fs,
     sync::{Arc, mpsc},
     thread,
     time::Duration,
@@ -43,6 +43,7 @@ fn batch(order: u64, term: u64, len: usize) -> ReplicatedBatch {
         entry_term: AuthorityTerm(term),
         leader_commit: prev,
         entries: vec![ReplicatedEntry {
+            shard_id: 0,
             order,
             epoch: term,
             origin_incarnation: [1; 16],
@@ -112,33 +113,40 @@ fn assert_parity(s: &ControllerStore) {
 #[test]
 fn catchup_log_persists_appends_truncates_compacts_and_reopens() {
     let dir = tempdir().unwrap();
-    let path = dir.path().join("catchup.log");
-    let mut log = CatchupLog::open(path.clone()).unwrap();
+    let volume_store = open_or_create_store(&dir.path().join("clog.img"), 16 << 20).unwrap();
+    let clog_dir = dir.path().join("catchup");
+    let log = CatchupLog::open(
+        clog_dir.clone(),
+        Arc::clone(&volume_store),
+        MAX_CATCHUP_LOG_BYTES as u64,
+    )
+    .unwrap();
     for ord in 1..=3 {
-        log.append(batch(ord, 1, 64), 1).unwrap();
+        log.append_with_commit_floor(&batch(ord, 1, 64), 1).unwrap();
     }
-    assert!(log.append_file.is_some());
     log.truncate_from(2, 1).unwrap();
-    assert!(log.append_file.is_none());
-    log.append(batch(2, 2, 64), 1).unwrap();
-    assert!(log.append_file.is_some());
+    assert_eq!(log.last_order(), 1);
+    assert!(matches!(log.truncate_from(1, 1), Err(Error::Conflict(_))));
+    log.append_with_commit_floor(&batch(2, 2, 64), 1).unwrap();
 
-    let mut log = CatchupLog::open(path.clone()).unwrap();
-    assert!(
-        log.batches.len() == 2
-            && log.get(2).unwrap().term == AuthorityTerm(2)
-            && log.approx_bytes == fs::metadata(&path).unwrap().len() as usize
-    );
+    let log = CatchupLog::open(
+        clog_dir.clone(),
+        Arc::clone(&volume_store),
+        MAX_CATCHUP_LOG_BYTES as u64,
+    )
+    .unwrap();
+    assert!(log.last_order() == 2 && log.get_batch(2).unwrap().unwrap().term == AuthorityTerm(2));
     for ord in 3..=9 {
-        log.append(batch(ord, 2, 700 * 1024), ord - 1).unwrap();
+        log.append_with_commit_floor(&batch(ord, 2, 700 * 1024), ord - 1)
+            .unwrap();
     }
-    assert!(log.approx_bytes <= MAX_CATCHUP_LOG_BYTES);
-    log.append(batch(10, 2, 128), 9).unwrap();
-    let r2 = CatchupLog::open(path.clone()).unwrap();
+    assert!(log.total_bytes() <= MAX_CATCHUP_LOG_BYTES as u64);
+    log.append_with_commit_floor(&batch(10, 2, 128), 9).unwrap();
+    let r2 = CatchupLog::open(clog_dir, volume_store, MAX_CATCHUP_LOG_BYTES as u64).unwrap();
     assert!(
-        r2.get(1).is_none()
-            && r2.get(10).is_some()
-            && r2.approx_bytes == fs::metadata(&path).unwrap().len() as usize
+        r2.get_batch(1).unwrap().is_none()
+            && r2.get_batch(10).unwrap().is_some()
+            && r2.total_bytes() <= MAX_CATCHUP_LOG_BYTES as u64
     );
 }
 
@@ -186,7 +194,7 @@ fn store_dedups_group_wait_free_reads_and_poisoned_mutex_fail_closed() {
 
     let ((ent_tx, ent_rx), (rel_tx, rel_rx)) = (mpsc::channel(), mpsc::channel());
     let rel_rx = Arc::new(std::sync::Mutex::new(rel_rx));
-    store.lock_inner().unwrap().log.sync_hook = Some(Arc::new(move || {
+    store.lock_inner().unwrap().stage_hook = Some(Arc::new(move || {
         let _ = ent_tx.send(());
         let _ = rel_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
     }));
@@ -547,7 +555,13 @@ fn external_auth_masking_scim_rotate_reopen_and_delta_merge_equivalence() {
     ds.security.shield_suspected_alerts_total = 3;
     assert!(base == wr && base != dt && base != dc && base != dop && base != ds);
 
-    let log = CatchupLog::open(dir.path().join("delta-merge.log")).unwrap();
+    let delta_store = open_or_create_store(&dir.path().join("delta-merge.img"), 16 << 20).unwrap();
+    let log = CatchupLog::open(
+        dir.path().join("delta-merge-catchup"),
+        delta_store,
+        MAX_CATCHUP_LOG_BYTES as u64,
+    )
+    .unwrap();
     let g5 = ReplicaGroupId([5; 16]);
     let pdir: PartitionDirectorySnapshot = de(&format!(
         r#"{{"table_id":5,"epoch":1,"partitions":[{{"id":1,"table_id":5,"start_key":[],"end_key":null,"group_id":"{}","epoch":1}}]}}"#,

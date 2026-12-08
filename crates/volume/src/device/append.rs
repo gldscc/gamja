@@ -152,7 +152,7 @@ mod tests {
     fn full_payload_pages_use_one_borrowed_write_and_preserve_partial_packing() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("payload.img");
-        let mut group = Group::create_image(&path, 4 * 1024 * 1024).unwrap();
+        let mut group = Group::create_image(&path, 16 * 1024 * 1024).unwrap();
         // Establish the segment before measuring payload writes.
         group.append_page(&[0; PAGE_BYTES]).unwrap();
         let before = io::write_syscalls();

@@ -148,22 +148,23 @@ fn bitrot_scrubber_repairs_lrc_12_2_2_silent_shard_corruption() -> Result<()> {
 }
 
 #[test]
-fn bitrot_scrubber_and_worm_store_accept_arc_pool_via_storage_access_port() -> Result<()> {
+fn bitrot_scrubber_and_worm_store_operate_over_raw_volume_store() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let pool = Arc::new(Pool::create_image(
+    let pool = Pool::create_image(
         dir.path().join("port-pool.img"),
         64 << 20,
         volume::Limits::default(),
-    )?);
-    let scrubber = BitRotScrubber::new(Arc::clone(&pool))?;
+    )?;
+    let store = pool.raw_store();
+    let scrubber = BitRotScrubber::new(Arc::clone(&store))?;
     let report = scrubber.scrub_extents()?;
     assert_eq!(report.corruptions_detected, 0);
 
-    let worm = crate::WormLockStore::new(Arc::clone(&pool));
+    let worm = crate::WormLockStore::new(Arc::clone(&store));
     assert!(worm.list_worm_locks()?.is_empty());
 
     let ring = Arc::new(crate::TelemetryRingBuffer::open(dir.path().join("ring"))?);
-    let rollups = crate::TelemetryRollupStore::new(Arc::clone(&pool), ring);
+    let rollups = crate::TelemetryRollupStore::new(store, ring);
     rollups.record_sample(crate::TelemetrySample::point("port_metric", 60_000, 7))?;
     assert_eq!(rollups.flush_pending()?.flushed_to_store, 1);
     Ok(())

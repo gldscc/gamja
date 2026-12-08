@@ -140,17 +140,17 @@ pub(super) fn apply_locked(
     }
     while guard.meta.applied_order < target_commit {
         let next_order = guard.meta.applied_order + 1;
-        let batch = guard.log.get(next_order).cloned().ok_or_else(|| {
+        let batch = guard.log.get_batch(next_order)?.ok_or_else(|| {
             Error::Corruption(
-                format!("missing committed batch at order {next_order} in catchup.log").into(),
+                format!("missing committed batch at order {next_order} in catchup log").into(),
             )
         })?;
         let entry = batch.entries.first().ok_or_else(|| {
-            Error::Corruption("empty ReplicatedBatch in controller catchup.log".into())
+            Error::Corruption("empty ReplicatedBatch in controller catchup log".into())
         })?;
         if entry.mutation.as_slice() != COMMAND_MUTATION_TAG {
             return Err(Error::Corruption(
-                "unexpected mutation tag in controller catchup.log".into(),
+                "unexpected mutation tag in controller catchup log".into(),
             ));
         }
         let cmd = COMMAND_CODEC.decode(&entry.payload)?;

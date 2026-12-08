@@ -21,7 +21,7 @@ use arc_swap::ArcSwap;
 use contracts::{ObjectService, ops::SnapshotSchedule, security_shield::WormLockRecord};
 use gateway_kit::ShutdownSignal;
 use model::{DatasetId, Result, time::now_ms};
-use pool::{IntoPoolStorageAccess, MicroStoreRouter, PoolStorageAccess, WormLockStore};
+use pool::{MicroStoreRouter, WormLockStore};
 use std::{
     collections::BTreeSet,
     sync::{
@@ -130,20 +130,9 @@ impl AgentSnapshotRuntime {
         }
     }
 
-    pub(super) fn storage_for_dataset(
-        &self,
-        dataset: DatasetId,
-    ) -> Result<Arc<dyn PoolStorageAccess>> {
+    pub(super) fn store_for_dataset(&self, dataset: DatasetId) -> Result<Arc<volume::Store>> {
         let shard = self.router.shard_for_dataset_healthy(dataset)?;
-        Ok(Arc::clone(&shard.store).into_storage_access())
-    }
-
-    pub(super) fn worm_store_for_dataset(&self, dataset: DatasetId) -> Result<WormLockStore> {
-        let shard = self.router.shard_for_dataset_healthy(dataset)?;
-        Ok(WormLockStore::with_slab(
-            Arc::clone(&shard.store).into_storage_access(),
-            Arc::clone(shard.pool.blob().slab()),
-        ))
+        Ok(Arc::clone(&shard.store))
     }
 
     pub fn stats(&self) -> SnapshotSchedulerStats {
@@ -208,7 +197,7 @@ impl AgentSnapshotRuntime {
         let mut seen = BTreeSet::new();
         let mut locks = Vec::new();
         for shard in self.router.healthy_shards() {
-            let worm = WormLockStore::new(Arc::clone(&shard.store).into_storage_access());
+            let worm = shard.worm_lock_store();
             for lock in worm.list_worm_locks()? {
                 if lock.sealed_by == SCHEDULED_SNAPSHOT_SEALED_BY
                     && lock.target.principal_id == principal
@@ -278,11 +267,14 @@ impl AgentSnapshotRuntime {
                 if signal.is_some_and(ShutdownSignal::is_stopped) {
                     break;
                 }
-                let target_storage = self.storage_for_dataset(target.dataset_id)?;
-                if target_storage.is_fenced() || target_storage.is_draining() {
+                let target_shard = self.router.shard_for_dataset_healthy(target.dataset_id)?;
+                if target_shard.runtime().is_follower()
+                    || target_shard.store.is_fenced()
+                    || target_shard.store.is_draining()
+                {
                     continue;
                 }
-                let worm = self.worm_store_for_dataset(target.dataset_id)?;
+                let worm = target_shard.worm_lock_store();
                 let existing_locks = worm.list_worm_locks()?;
                 let ctx = ScheduleEvalContext {
                     worm: &worm,

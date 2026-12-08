@@ -607,7 +607,7 @@ fn concurrent_overlay_begin_write_and_adopted_native_write_serialize_row_counts(
 
     run_concurrent_overlay_vs_adopted_cow_phase(&store, &db, "p1", 120);
 
-    // Repeat with the fair CommitQueue enabled to exercise queued CoW + FlushWriter exclusion.
-    store.enable_commit_queue().unwrap();
+    // Fair CommitQueue is unconditionally enabled on every Store, exercising queued CoW + FlushWriter exclusion.
+    assert!(store.commit_queue_stats().enabled);
     run_concurrent_overlay_vs_adopted_cow_phase(&store, &db, "p2", 60);
 }

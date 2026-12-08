@@ -89,9 +89,22 @@ impl Runtime {
     }
 }
 
-pub(super) const SCAN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+pub const SCAN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
 
 pub(super) const FRAME_FLAG: u64 = 1 << 63;
+
+/// Decode a cold block frame [`ExtentPtr`] from a `(key, value)` entry under `block::approval::ROOT_PREFIX`,
+/// returning `Ok(None)` for hot inline sectors or non-frame keys.
+pub(crate) fn decode_cold_frame_ptr(key: &[u8], value: &[u8]) -> Result<Option<ExtentPtr>> {
+    if key.len() != super::SECTOR_KEY_BYTES || !key.starts_with(super::approval::ROOT_PREFIX) {
+        return Ok(None);
+    }
+    let idx = model::binary::read_u64_be(&key[super::SCOPE_BYTES..])?;
+    if idx & FRAME_FLAG == 0 {
+        return Ok(None);
+    }
+    ExtentPtr::decode(value).map(Some)
+}
 
 pub(super) fn supported_size(bytes: usize) -> bool {
     matches!(bytes, 4096 | 16384 | 65536)

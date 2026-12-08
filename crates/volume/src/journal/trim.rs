@@ -9,8 +9,7 @@
 use super::{
     Shard,
     format::{Cursor, Removal},
-    fs_ops::offsets,
-    proof,
+    offsets, proof,
 };
 use crate::{Error, Result};
 use std::time::Duration;
@@ -126,8 +125,13 @@ impl Shard {
 
     /// Finish a removal that a crash interrupted, before recovery scans the proof ring.
     pub(super) fn settle_removal(&self, checkpointed: Cursor) -> Result<()> {
-        let marker = self.store.get(&self.identity.removal_key())?;
-        let Some(removal) = self.identity.decode_removal(marker.as_deref())? else {
+        let key = self.identity.removal_key();
+        let Some(removal) = self
+            .store
+            .snapshot()?
+            .get_with(&key, |raw| self.identity.decode_removal(Some(raw)))?
+            .flatten()
+        else {
             return Ok(());
         };
         if removal.keep_through < checkpointed.sequence {
@@ -141,10 +145,12 @@ impl Shard {
 
     /// Effective member count of the batch starting at `batch_start` that declares `declared`.
     pub(super) fn effective_batch_len(&self, batch_start: u64, declared: usize) -> Result<usize> {
-        let head = self.store.get(&self.identity.batch_head_key(batch_start))?;
+        let key = self.identity.batch_head_key(batch_start);
         Ok(self
-            .identity
-            .decode_batch_head(head.as_deref())?
+            .store
+            .snapshot()?
+            .get_with(&key, |raw| self.identity.decode_batch_head(Some(raw)))?
+            .flatten()
             .map_or(declared, |members| usize::from(members).min(declared)))
     }
 }

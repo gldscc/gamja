@@ -14,7 +14,7 @@ use crate::{
     router::{ConsoleHttpServer, RouterConfig, start_router},
     uploads::RemoteUploads,
     user_ops::{UserEndpointsResponse, UserOpsService},
-    user_storage::{RemoteBucketStorage, RemoteFileShareStorage},
+    user_storage::{RemoteBucketStorage, RemoteFileShareStorage, new_file_share_storage},
 };
 use contracts::{ObjectService, files::FilesPort};
 use dashboard::{Dashboard, Settings as DashboardSettings};
@@ -180,7 +180,7 @@ fn build_storage_backends(
     let files_factory = Arc::new(move |dataset: DatasetId| -> Arc<dyn FilesPort> {
         Arc::new(pool_for_files.pooled_files(Some(dataset)))
     });
-    let file_share_storage = Arc::new(RemoteFileShareStorage::new(
+    let file_share_storage = Arc::new(new_file_share_storage(
         Arc::clone(&catalog) as _,
         files_factory,
         config.nfs_public_host.clone(),
@@ -264,10 +264,13 @@ fn build_uploads(
     config: &ConsoleConfig,
     backends: &StorageBackends,
 ) -> Result<(s3::Gateway, Arc<RemoteUploads>)> {
-    let mut upload_cfg = s3::Config::new(s3::PersistentState {
-        tables: backends.tables.clone(),
-        parts: Arc::clone(&backends.web_parts),
-    });
+    let mut upload_cfg = s3::Config::new(
+        s3::PersistentState {
+            tables: backends.tables.clone(),
+            parts: Arc::clone(&backends.web_parts),
+        },
+        Arc::clone(&backends.catalog) as Arc<dyn contracts::containers::Directory>,
+    );
     upload_cfg.limits.max_object_bytes = config.max_upload_bytes;
     upload_cfg.limits.max_spool_bytes = config.max_pending_upload_bytes;
     upload_cfg.multipart.max_multipart_uploads = config.max_upload_sessions;

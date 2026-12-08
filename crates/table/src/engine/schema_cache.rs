@@ -217,12 +217,12 @@ impl SchemaCatalog {
         let schema_key = keys::meta_key(table_id, b"schema")?;
         #[cfg(test)]
         self.snap_lookups.fetch_add(1, Ordering::AcqRel);
-        let Some(raw) = snap.get(&schema_key)? else {
+        let Some(decoded) = snap.get_with(&schema_key, decode_table_schema)? else {
             self.evict_on_not_found(table_id, snap_gen, cached);
             return Err(Error::NotFound);
         };
 
-        let schema = Arc::new(decode_table_schema(&raw)?);
+        let schema = Arc::new(decoded);
         self.populate_live_epoch(table_id, snap_gen, ddl_epoch, &schema);
         Ok(schema)
     }
@@ -467,6 +467,7 @@ mod tests {
             },
         })?;
         engine.commit_transact(&CommitTransactReq {
+            table_id: tid,
             tx_id,
             partition_id,
         })?;

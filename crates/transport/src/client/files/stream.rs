@@ -43,7 +43,7 @@ pub(super) fn read_files_stream(
             .map_err(FilesError::from);
     }
 
-    let max_bytes = length.saturating_add(wire::MAX_ERROR as u64 + 64);
+    let max_bytes = length.saturating_add(files_wire::MAX_FILES_STREAM_ERROR_FRAME as u64 + 16);
     let mut tag: Option<u8> = None;
     let mut copied = 0u64;
     let mut err_buf = Vec::new();
@@ -72,7 +72,7 @@ pub(super) fn read_files_stream(
                 copied = next;
             }
         } else {
-            if err_buf.len() + chunk.len() > wire::MAX_ERROR + 64 {
+            if err_buf.len() + chunk.len() > 4 + files_wire::MAX_FILES_STREAM_ERROR_FRAME {
                 return Err(Error::Corruption("files read error exceeds bound".into()));
             }
             err_buf.extend_from_slice(chunk);
@@ -91,8 +91,8 @@ pub(super) fn read_files_stream(
             if err_buf.len() != 4 + elen {
                 return Err(FilesError::io("malformed remote files read error length"));
             }
-            let err: FilesError = serde_json::from_slice(&err_buf[4..])
-                .map_err(|_| FilesError::io("malformed remote files read error JSON"))?;
+            let err = files_wire::decode_files_stream_error(&err_buf[4..])
+                .map_err(|_| FilesError::io("malformed remote files read error frame"))?;
             Err(err)
         }
         _ => Err(FilesError::io("empty files read stream")),

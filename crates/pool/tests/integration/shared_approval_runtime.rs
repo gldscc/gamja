@@ -133,7 +133,7 @@ fn runtime_objects_checkpoint_split_condvar_and_concurrent_settlement() -> Resul
     let image = create_image(dir.path(), "s3.img", 32 << 20, limits.clone())?;
     let paths = [image];
     {
-        let cow = Pool::open(&paths, limits.clone())?.user_objects();
+        let cow = Pool::open(&paths, limits.clone())?.offline_user_objects();
         for (k, v, m) in [
             ("a", b"cow-a", b"ca"),
             ("c", b"cow-c", b"cc"),
@@ -616,7 +616,7 @@ fn owner_open_for_serving_offline_pool_drain_guard_and_device_replacement_rules(
     const BUCKET: DatasetId = DatasetId(41);
     let dir = tempfile::tempdir()?;
     let limits = Limits::default();
-    let image = create_image(dir.path(), "owner.img", 320 << 20, limits.clone())?;
+    let image = create_image(dir.path(), "owner.img", 768 << 20, limits.clone())?;
     let paths = [image];
 
     let shared = Owner::open_for_serving(&paths, None, limits.clone())?;
@@ -655,7 +655,7 @@ fn owner_open_for_serving_offline_pool_drain_guard_and_device_replacement_rules(
         drained.replace_device(
             0,
             dir.path().join("rejected-control.img"),
-            Some(320 << 20),
+            Some(768 << 20),
             |_, _| Ok(())
         ),
         Err(Error::Conflict(_))

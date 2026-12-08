@@ -198,7 +198,7 @@ fn open_fo(
 ) {
     let (store, meta, blob, fs) = open_fs_ports(img, create);
     let bs = Arc::new(BranchStore::new(store));
-    let fo = Arc::new(FileObjects::new(fs).unwrap().with_branch_store(bs.clone()));
+    let fo = Arc::new(FileObjects::new(fs).unwrap());
     let branched = Arc::new(BranchedObjectService::new(
         fo.clone(),
         bs.clone(),
@@ -522,7 +522,7 @@ fn rename_object_branch_is_metadata_only_zero_copy() {
     let fs =
         Arc::new(FileSystem::initialize(fdb, DATASET, Arc::clone(&meta), blob.clone()).unwrap());
     let bs = Arc::new(BranchStore::new(store));
-    let fo = Arc::new(FileObjects::new(fs).unwrap().with_branch_store(bs.clone()));
+    let fo = Arc::new(FileObjects::new(fs).unwrap());
     let branched = BranchedObjectService::new(fo, bs.clone(), blob.clone(), meta);
 
     let selector = sel("feat/rename", None);

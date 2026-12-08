@@ -3,6 +3,7 @@
 
 use crate::{
     engine::{
+        cdc_gate::CdcEmission,
         projection::{
             ItemTransition, apply_item_transition, enforce_split_range_tx, load_row_tx_with_limit,
             validate_key_against_schema,
@@ -141,8 +142,9 @@ pub(super) fn apply_transact_action_tx(
                     old_item: old_item.as_ref(),
                     old_logical_bytes: old_bytes,
                     new_item: Some(item),
+                    preencoded_raw: None,
                     timestamp_ms: now_ms,
-                    emit_cdc: true,
+                    cdc: CdcEmission::DemandGated,
                 },
             )
         }
@@ -172,8 +174,9 @@ pub(super) fn apply_transact_action_tx(
                     old_item: old_item.as_ref(),
                     old_logical_bytes: old_bytes,
                     new_item: Some(&new_item),
+                    preencoded_raw: None,
                     timestamp_ms: now_ms,
-                    emit_cdc: true,
+                    cdc: CdcEmission::DemandGated,
                 },
             )
         }
@@ -194,8 +197,9 @@ pub(super) fn apply_transact_action_tx(
                         old_item: old_item.as_ref(),
                         old_logical_bytes: old_bytes,
                         new_item: None,
+                        preencoded_raw: None,
                         timestamp_ms: now_ms,
-                        emit_cdc: true,
+                        cdc: CdcEmission::DemandGated,
                     },
                 )?;
             }

@@ -188,6 +188,12 @@ pub(crate) async fn copy_part(
         return Err(s3s::s3_error!(AccessDenied));
     }
     let (object, meta) = gateway.head_with_meta(source, validated.source_key).await?;
+    if meta.sse_kms.is_some() {
+        return Err(s3s::s3_error!(
+            NotImplemented,
+            "UploadPartCopy from SSE-KMS object is not supported"
+        ));
+    }
     validated.source_condition.evaluate_source(&meta.etag)?;
     let (start, length) = resolve_copy_range(
         validated.byte_range,
@@ -461,10 +467,10 @@ mod tests {
     async fn stage_range_for_part_hashes_inline_across_empty_buffered_and_streaming_backings() {
         let persistent = crate::test_support::in_memory_persistent_state();
         let storage = persistent.parts.clone();
-        let mut cfg = Config::new(persistent);
-        cfg.security
-            .buckets
-            .insert("bucket".into(), model::DatasetId(1));
+        let mut cfg = Config::new(
+            persistent,
+            crate::test_support::StaticBucketDirectory::new([("bucket", model::DatasetId(1))]),
+        );
         cfg.security.credential_provider = Some(crate::test_support::AllowAllTestProvider::arc(
             "key", "secret",
         ));
@@ -557,11 +563,10 @@ mod tests {
             .unwrap();
         let stream_persistent = crate::test_support::in_memory_persistent_state();
         let stream_parts = stream_persistent.parts.clone();
-        let mut stream_cfg = Config::new(stream_persistent);
-        stream_cfg
-            .security
-            .buckets
-            .insert("bucket".into(), model::DatasetId(1));
+        let mut stream_cfg = Config::new(
+            stream_persistent,
+            crate::test_support::StaticBucketDirectory::new([("bucket", model::DatasetId(1))]),
+        );
         stream_cfg.security.credential_provider = Some(
             crate::test_support::AllowAllTestProvider::arc("key", "secret"),
         );
@@ -607,10 +612,10 @@ mod tests {
     async fn upload_part_copy_rejects_control_separator_in_copy_source() {
         let persistent = crate::test_support::in_memory_persistent_state();
         let storage = persistent.parts.clone();
-        let mut cfg = Config::new(persistent);
-        cfg.security
-            .buckets
-            .insert("bucket".into(), model::DatasetId(1));
+        let mut cfg = Config::new(
+            persistent,
+            crate::test_support::StaticBucketDirectory::new([("bucket", model::DatasetId(1))]),
+        );
         cfg.security.credential_provider = Some(crate::test_support::AllowAllTestProvider::arc(
             "key", "secret",
         ));
@@ -740,13 +745,13 @@ mod tests {
             parts: pool.tenant_protocol_objects("s3-parts").unwrap(),
         };
         let storage = Arc::new(CountingUserObjects {
-            inner: pool.user_objects(),
+            inner: pool.offline_user_objects(),
             get_range_calls: AtomicUsize::new(0),
         });
-        let mut cfg = Config::new(persistent);
-        cfg.security
-            .buckets
-            .insert("bucket".into(), model::DatasetId(1));
+        let mut cfg = Config::new(
+            persistent,
+            crate::test_support::StaticBucketDirectory::new([("bucket", model::DatasetId(1))]),
+        );
         cfg.security.credential_provider = Some(crate::test_support::AllowAllTestProvider::arc(
             "key", "secret",
         ));
@@ -762,6 +767,7 @@ mod tests {
             content_type: "application/octet-stream".into(),
             content_encoding: None,
             metadata: Default::default(),
+            sse_kms: None,
             checksums: BTreeMap::from([(
                 "sha256".into(),
                 base64::engine::general_purpose::STANDARD.encode(Sha256::digest(&payload)),

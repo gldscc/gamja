@@ -129,17 +129,6 @@ fn authorize_platform_request(
     ) {
         return Err(Error::Unauthorized);
     }
-    if matches!(
-        req,
-        TableRpcRequest::CommitTransact(_) | TableRpcRequest::AbortTransact(_)
-    ) {
-        if let Some(peer_role) = role
-            && !matches!(peer_role, PeerRole::Agent | PeerRole::Controller)
-        {
-            return Err(Error::Unauthorized);
-        }
-        return Ok(());
-    }
     for (table_id, is_write) in collect_request_targets(req) {
         let schema = dir.get_table_schema(table_id)?;
         let Some(service) = schema.platform_service() else {

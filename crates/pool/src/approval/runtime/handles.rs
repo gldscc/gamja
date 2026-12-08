@@ -170,6 +170,11 @@ impl Runtime {
         copied_bytes: usize,
     ) -> Result<Pending<'_>> {
         self.require_healthy()?;
+        if self.is_follower() {
+            return Err(Error::Conflict(
+                "Tier 1 replica is a Follower; writes must route to the active Primary".into(),
+            ));
+        }
         let memory = self.bound.pool.store.reserve_memory(256 + copied_bytes)?;
         let receipt = self.bound.shared.executor.register(footprint)?;
         Ok(Pending {

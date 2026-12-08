@@ -205,7 +205,7 @@ impl FanoutPool {
                     let f_clone = Arc::clone(&f);
                     let batch_clone = Arc::clone(&batch);
                     queue.jobs.push_back(Box::new(move || {
-                        run_batch_slot(idx, item, f_clone.as_ref(), &batch_clone);
+                        run_batch_slot(idx, item, f_clone, &batch_clone);
                     }));
                     enqueued += 1;
                 } else {
@@ -222,10 +222,11 @@ impl FanoutPool {
             }
         }
 
-        run_batch_slot(first_idx, first_item, f.as_ref(), &batch);
+        run_batch_slot(first_idx, first_item, Arc::clone(&f), &batch);
         for (idx, item) in overflow {
-            run_batch_slot(idx, item, f.as_ref(), &batch);
+            run_batch_slot(idx, item, Arc::clone(&f), &batch);
         }
+        drop(f);
 
         self.wait_for_batch(&batch);
         collect_batch_results(&batch)
@@ -344,11 +345,15 @@ impl Drop for FanoutPool {
     }
 }
 
-fn run_batch_slot<T, R, F>(idx: usize, item: T, f: &F, batch: &BatchState<R>)
+fn run_batch_slot<T, R, F>(idx: usize, item: T, f: Arc<F>, batch: &BatchState<R>)
 where
     F: Fn(T) -> R,
 {
-    let outcome = match catch_unwind(AssertUnwindSafe(|| f(item))) {
+    let outcome = match catch_unwind(AssertUnwindSafe(move || {
+        let value = f(item);
+        drop(f);
+        value
+    })) {
         Ok(value) => SlotOutcome::Ready(value),
         Err(_) => SlotOutcome::Panicked,
     };

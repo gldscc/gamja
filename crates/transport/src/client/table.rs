@@ -4,15 +4,15 @@
 use super::{ClientConfig, Connection};
 use crate::{server::TableSplitPort, wire::table as table_wire};
 use contracts::table::{
-    AbortTransactReq, AckCdcReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
-    CommitTransactReq, CompactVectorsReq, CompactVectorsResp, DeleteItemReq, DeleteItemResp,
-    EnsurePlatformTablesReply, EnsurePlatformTablesRequest, GetItemReq, GetItemResp,
-    HybridQueryReq, HybridQueryResp, MAX_PLATFORM_WIRE_FRAME_BYTES, MAX_WIRE_FRAME_BYTES,
-    MultiVectorQueryReq, MultiVectorQueryResp, PartitionDirectoryPort, PartitionDirectorySnapshot,
-    PartitionRange, PlatformTableEnsurePort, PollCdcReq, PollCdcResp, PrepareTransactReq,
-    PrepareTransactResp, PutItemReq, PutItemResp, QueryReq, QueryResp, ScanReq, ScanResp,
-    StreamConsumerPort, TableDdlPort, TableId, TableMetricsSnapshot, TableName, TablePort,
-    TableRpcRequest, TableRpcResponse, TableSchema, TransactWriteReq, TransactWriteResp,
+    AbortTransactReq, AckCdcReq, ApplyGsiBatchReq, BatchGetReq, BatchGetResp, BatchWriteReq,
+    BatchWriteResp, CommitTransactReq, CompactVectorsReq, CompactVectorsResp, DeleteItemReq,
+    DeleteItemResp, EnsurePlatformTablesReply, EnsurePlatformTablesRequest, GetItemReq,
+    GetItemResp, HybridQueryReq, HybridQueryResp, MAX_PLATFORM_WIRE_FRAME_BYTES,
+    MAX_WIRE_FRAME_BYTES, MultiVectorQueryReq, MultiVectorQueryResp, PartitionDirectoryPort,
+    PartitionDirectorySnapshot, PartitionRange, PlatformTableEnsurePort, PollCdcReq, PollCdcResp,
+    PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp, QueryReq, QueryResp, ScanReq,
+    ScanResp, StreamConsumerPort, TableDdlPort, TableId, TableMetricsSnapshot, TableName,
+    TablePort, TableRpcRequest, TableRpcResponse, TableSchema, TransactWriteReq, TransactWriteResp,
     UpdateItemReq, UpdateItemResp, VectorQueryReq, VectorQueryResp, VectorSearchPort,
     decode_ensure_platform_tables_reply, decode_platform_rpc_response, decode_rpc_response,
     encode_ensure_platform_tables_request, encode_platform_rpc_request, encode_rpc_request,
@@ -239,6 +239,13 @@ impl StreamConsumerPort for TableClient {
 
     fn ack_cdc(&self, req: &AckCdcReq) -> Result<()> {
         match self.call_op(&TableRpcRequest::AckCdc(*req))? {
+            TableRpcResponse::Ack => Ok(()),
+            _ => Err(unexpected_resp()),
+        }
+    }
+
+    fn apply_gsi_batch(&self, req: &ApplyGsiBatchReq) -> Result<()> {
+        match self.call_op(&TableRpcRequest::ApplyGsiBatch(req.clone()))? {
             TableRpcResponse::Ack => Ok(()),
             _ => Err(unexpected_resp()),
         }

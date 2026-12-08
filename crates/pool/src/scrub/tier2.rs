@@ -9,7 +9,7 @@ use std::sync::Arc;
 impl BitRotScrubber {
     pub(super) fn scrub_tier2_stripes_inner(&self, fabric: &SlabFabric) -> Result<ScrubReport> {
         let mut report = ScrubReport::default();
-        if self.storage.is_fenced() || self.storage.is_draining() {
+        if self.store.is_fenced() || self.store.is_draining() {
             return Ok(report);
         }
 

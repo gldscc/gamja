@@ -17,7 +17,7 @@ pub use files_port::QuotaFilesPort;
 pub use object_service::QuotaObjectService;
 pub use policy::parse_quota_scope;
 
-use ledger::signed_delta;
+use ledger::{seed_durable_dataset_bytes, signed_delta};
 use policy::QuotaCountingReader;
 
 use crate::catalog::Catalog;
@@ -29,7 +29,7 @@ use contracts::{
 };
 use model::{DatasetId, Result};
 use parking_lot::Mutex;
-use pool::{IntoPoolStorageAccess, MicroStoreRouter, PoolStorageAccess, QuotaEnforcer};
+use pool::{MicroStoreRouter, QuotaEnforcer};
 use std::{
     collections::BTreeMap,
     sync::{
@@ -70,6 +70,7 @@ impl AgentQuotaRuntime {
                 initial_shares.insert(DatasetId(entry.dataset), entry.name);
             }
         }
+        let seeded_bytes = seed_durable_dataset_bytes(&router, &initial_buckets);
         Self {
             enforcer: Arc::new(QuotaEnforcer::new()),
             router,
@@ -77,7 +78,7 @@ impl AgentQuotaRuntime {
             bucket_cache: ArcSwap::from_pointee(initial_buckets),
             share_cache: ArcSwap::from_pointee(initial_shares),
             cache_write: Mutex::new(()),
-            dataset_bytes: ArcSwap::from_pointee(BTreeMap::new()),
+            dataset_bytes: ArcSwap::from_pointee(seeded_bytes),
             dataset_bytes_write: Mutex::new(()),
             soft_warnings_total: AtomicU64::new(0),
             hard_rejections_total: AtomicU64::new(0),
@@ -85,12 +86,9 @@ impl AgentQuotaRuntime {
         }
     }
 
-    pub(super) fn storage_for_dataset(
-        &self,
-        dataset: DatasetId,
-    ) -> Result<Arc<dyn PoolStorageAccess>> {
+    pub(super) fn store_for_dataset(&self, dataset: DatasetId) -> Result<Arc<volume::Store>> {
         let shard = self.router.shard_for_dataset_healthy(dataset)?;
-        Ok(Arc::clone(&shard.store).into_storage_access())
+        Ok(Arc::clone(&shard.store))
     }
 
     pub fn enforcer(&self) -> &Arc<QuotaEnforcer> {

@@ -50,6 +50,8 @@ pub(crate) fn attempt_shard_index(ip: IpAddr) -> usize {
 
 pub struct Authority {
     pub(crate) records: AuthTable,
+    pub(crate) idp_oidc: Arc<oidc::IdpOidcStore>,
+    pub(crate) idp_directory: Arc<scim::IdpDirectoryStore>,
     pub(crate) config: Config,
     pub(crate) external_auth: Arc<ArcSwap<ExternalAuthState>>,
     pub(crate) trusted_local_issuers: Arc<RwLock<BTreeSet<String>>>,
@@ -78,8 +80,11 @@ impl Authority {
     pub async fn new(tables: PlatformTableClient, mut config: Config) -> Result<Arc<Self>> {
         config.validate()?;
         let records = AuthTable::new(tables.clone(), AuthTableKind::Sessions);
+        let idp_oidc = Arc::new(oidc::IdpOidcStore::new(tables.clone()));
+        let idp_directory = Arc::new(scim::IdpDirectoryStore::new(tables.clone()));
         let master = records::initialize(records.clone()).await?;
         let password = config.providers.bootstrap_admin_password.take();
+        let seed_workload_oidc = std::mem::take(&mut config.providers.seed_workload_oidc_issuers);
         let bootstrap_file = config.authz.bootstrap_file.take();
         let oidc_client = oidc::Client::new(config.network.allow_insecure_loopback)?;
         let max_credentials = config.limits.max_credentials;
@@ -96,6 +101,7 @@ impl Authority {
         let local_revocation_epoch = Arc::new(AtomicU64::new(0));
         let trusted_local_issuers = Arc::new(RwLock::new(BTreeSet::new()));
         let issuer_ext = initial_external_auth.clone();
+        let issuer_idp_oidc = Arc::clone(&idp_oidc);
         let local_issuers_check = Arc::clone(&trusted_local_issuers);
         let authorizer = Arc::new(
             authz::Authorizer::new(
@@ -121,17 +127,17 @@ impl Authority {
                     return true;
                 }
                 let ext = issuer_ext.load();
-                if ext.oidc.is_none() && ext.workload_oidc.is_empty() && ext.saml.is_none() {
+                let workload_issuers = issuer_idp_oidc.cached_or_load().unwrap_or_default();
+                if ext.oidc.is_none() && workload_issuers.is_empty() && ext.saml.is_none() {
                     return true;
                 }
                 let matches_oidc = ext
                     .oidc
                     .as_ref()
                     .is_some_and(|o| o.issuer.trim_end_matches('/') == norm);
-                let matches_workload = ext
-                    .workload_oidc
+                let matches_workload = workload_issuers
                     .iter()
-                    .any(|w| w.enabled && w.issuer.trim_end_matches('/') == norm);
+                    .any(|w| w.enabled && w.issuer_url.trim_end_matches('/') == norm);
                 let matches_saml = ext
                     .saml
                     .as_ref()
@@ -141,6 +147,8 @@ impl Authority {
         );
         let this = Arc::new(Self {
             records,
+            idp_oidc,
+            idp_directory,
             config,
             external_auth: initial_external_auth,
             trusted_local_issuers,
@@ -179,6 +187,15 @@ impl Authority {
             let epoch = revocation::decode_epoch(&raw)?;
             this.local_revocation_epoch.store(epoch, Ordering::Release);
         }
+        if !seed_workload_oidc.is_empty() {
+            let store = Arc::clone(&this.idp_oidc);
+            let allow_http = this.config.network.allow_insecure_loopback;
+            tokio::task::spawn_blocking(move || {
+                store.seed_if_empty(&seed_workload_oidc, allow_http)
+            })
+            .await
+            .map_err(|_| Error::ResourceExhausted("idp oidc seed worker failed".into()))??;
+        }
         if let Some(password) = password {
             this.bootstrap_admin(password).await?;
         }
@@ -186,6 +203,12 @@ impl Authority {
             authz::bootstrap_from_file(&this.authz_store, &path)?;
         }
         Ok(this)
+    }
+
+    /// Derive a domain-separated 32-byte HMAC key from the cluster-persisted auth master secret
+    /// so stateless gateway replicas can authenticate cross-pod tokens without pod-local RAM state.
+    pub fn derive_domain_key(&self, domain: &[u8]) -> Zeroizing<[u8; 32]> {
+        Zeroizing::new(model::crypto::hmac_sha256(&*self.master, domain))
     }
 
     pub(crate) fn enter(&self) -> Result<tokio::sync::OwnedSemaphorePermit> {
@@ -417,6 +440,34 @@ impl Authority {
         if !norm.is_empty() {
             self.trusted_local_issuers.write().insert(norm.to_owned());
         }
+    }
+
+    /// Read all federated Workload OIDC issuers from canonical `_gamja.idp.oidc`.
+    pub async fn list_workload_oidc_issuers(
+        &self,
+    ) -> Result<Vec<contracts::ops::WorkloadOidcIssuerConfig>> {
+        let _permit = self.enter()?;
+        let store = Arc::clone(&self.idp_oidc);
+        tokio::task::spawn_blocking(move || store.load_from_table())
+            .await
+            .map_err(|_| Error::ResourceExhausted("idp oidc list worker failed".into()))?
+    }
+
+    /// Validate and atomically replace all federated Workload OIDC issuers in canonical `_gamja.idp.oidc`,
+    /// clearing JWKS caches and bumping the cluster revocation epoch so `gamja-id` picks up changes immediately.
+    pub async fn replace_workload_oidc_issuers(
+        &self,
+        issuers: Vec<contracts::ops::WorkloadOidcIssuerConfig>,
+    ) -> Result<Vec<contracts::ops::WorkloadOidcIssuerConfig>> {
+        let _permit = self.enter()?;
+        let store = Arc::clone(&self.idp_oidc);
+        let allow_http = self.config.network.allow_insecure_loopback;
+        let saved = tokio::task::spawn_blocking(move || store.replace_all(&issuers, allow_http))
+            .await
+            .map_err(|_| Error::ResourceExhausted("idp oidc replace worker failed".into()))??;
+        self.oidc_client.clear_caches().await;
+        self.bump_revocation_epoch_async().await?;
+        Ok(saved)
     }
 
     /// Return the last security sync timestamp (epoch milliseconds) observed by this authority.

@@ -23,7 +23,7 @@ fn telemetry_ring_default_ceiling_and_pool_ops_namespace_coexist_with_objects_an
         volume::Limits::default(),
     )
     .unwrap();
-    pool.user_objects()
+    pool.offline_user_objects()
         .put_object(
             DatasetId(1),
             "tenant-a/report.bin",

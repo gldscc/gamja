@@ -10,27 +10,37 @@ use volume::{
     page::PageRead,
 };
 
-const CAPACITY: u64 = 1024 * 1024;
+const CAPACITY: u64 = 16 * 1024 * 1024;
+
+fn btree_base(path: &Path) -> u64 {
+    volume::block_container::BlockContainer::probe_superblock(path)
+        .unwrap()
+        .unwrap()
+        .btree_region
+        .offset
+}
 
 fn page(path: &Path, offset: u64) -> [u8; PAGE_BYTES] {
+    let base = btree_base(path);
     let mut file = File::open(path).unwrap();
-    file.seek(SeekFrom::Start(offset)).unwrap();
+    file.seek(SeekFrom::Start(base + offset)).unwrap();
     let mut page = [0; PAGE_BYTES];
     file.read_exact(&mut page).unwrap();
     page
 }
 
 fn corrupt(path: &Path, offset: u64) {
+    let base = btree_base(path);
     let mut file = OpenOptions::new()
         .read(true)
         .write(true)
         .open(path)
         .unwrap();
-    file.seek(SeekFrom::Start(offset)).unwrap();
+    file.seek(SeekFrom::Start(base + offset)).unwrap();
     let mut byte = [0; 1];
     file.read_exact(&mut byte).unwrap();
     byte[0] ^= 1;
-    file.seek(SeekFrom::Start(offset)).unwrap();
+    file.seek(SeekFrom::Start(base + offset)).unwrap();
     file.write_all(&byte).unwrap();
     file.sync_all().unwrap();
 }
@@ -157,24 +167,27 @@ fn failed_data_flush_payload_faults_and_member_retry_preserve_acknowledged_state
         );
     }
     let temp = tempfile::tempdir().unwrap();
-    let path = temp.path().join("grow.img");
-    let mut group = Group::create_image(&path, CAPACITY).unwrap();
+    let control = temp.path().join("grow-control.img");
+    let member = temp.path().join("grow-member.img");
+    let member_cap = 2 * 1024 * 1024;
+    let mut group = Group::create_image(&control, CAPACITY).unwrap();
+    assert_eq!(group.join_image(&member, member_cap).unwrap(), 1);
     group
         .inject_fault(Some(FaultInjection {
             event: 1,
             action: FaultAction::Tear { bytes: 777 },
         }))
         .unwrap();
-    assert!(group.grow_image(0, 2 * CAPACITY).is_err());
+    assert!(group.grow_image(1, 2 * member_cap).is_err());
     drop(group);
-    let mut group = Group::open(&[path]).unwrap();
+    let mut group = Group::open(&[control, member]).unwrap();
     assert_eq!(
         (
-            group.stats().devices[0].capacity,
-            group.stats().devices[0].observed_capacity
+            group.stats().devices[1].capacity,
+            group.stats().devices[1].observed_capacity
         ),
-        (CAPACITY, 2 * CAPACITY)
+        (member_cap, 2 * member_cap)
     );
-    group.grow_device(0).unwrap();
-    assert_eq!(group.stats().devices[0].capacity, 2 * CAPACITY);
+    group.grow_device(1).unwrap();
+    assert_eq!(group.stats().devices[1].capacity, 2 * member_cap);
 }

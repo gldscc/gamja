@@ -6,15 +6,15 @@ use crate::user_volumes_hooks::VolumeOwnerMeta;
 use contracts::table::{
     AttributeValue, DeleteItemReq, GetItemReq, Item, KeyCondition, KeyScalar, MAX_QUERY_LIMIT,
     PlatformTableClient, PutItemReq, QueryReq, ReturnValues, TableKey,
-    platform_specs::s3_buckets_spec,
+    platform_specs::console_owners_spec,
 };
 use model::Result;
 use std::{collections::BTreeMap, mem};
 
-const TABLE_OWNER_PK: &str = "__cu_table_owner";
-const BRANCH_OWNER_PK: &str = "__cu_branch_owner";
-const AUTORAG_OWNER_PK: &str = "__cu_autorag_owner";
-const VOLUME_OWNER_PK: &str = "__cu_volume_owner";
+const KIND_TABLE_OWNER: &str = "table";
+const KIND_BRANCH_OWNER: &str = "branch";
+const KIND_AUTORAG_OWNER: &str = "autorag";
+const KIND_VOLUME_OWNER: &str = "volume";
 const MAX_OWNER_SCAN_PAGES: usize = 32;
 
 /// Persistence port for User Space table/branch/autorag/volume ownership metadata.
@@ -38,7 +38,7 @@ pub(crate) trait UserStateBackend: Send + Sync {
     fn save_volume_meta(&self, volume_id: &str, meta: &VolumeOwnerMeta) -> Result<()>;
 }
 
-/// Durable `_gamja.s3.buckets`-backed User Space metadata backend.
+/// Durable `_gamja.console.owners`-backed User Space metadata backend.
 pub(crate) struct TableUserStateBackend {
     tables: PlatformTableClient,
 }
@@ -48,18 +48,24 @@ impl TableUserStateBackend {
         Self { tables }
     }
 
-    fn key(pk: &str, sk: &str) -> TableKey {
+    fn key(kind: &str, resource_id: &str) -> TableKey {
         TableKey {
-            pk: KeyScalar::String(pk.to_owned()),
-            sk: Some(KeyScalar::String(sk.to_owned())),
+            pk: KeyScalar::String(kind.to_owned()),
+            sk: Some(KeyScalar::String(resource_id.to_owned())),
         }
     }
 
-    fn put_record(&self, pk: &str, sk: &str, bytes: &[u8]) -> Result<()> {
-        let table_id = self.tables.ensure_table(&s3_buckets_spec())?;
+    fn put_record(&self, kind: &str, resource_id: &str, bytes: &[u8]) -> Result<()> {
+        let table_id = self.tables.ensure_table(&console_owners_spec())?;
         let mut item = Item::new();
-        item.insert("bucket".to_owned(), AttributeValue::S(pk.to_owned()));
-        item.insert("record_key".to_owned(), AttributeValue::S(sk.to_owned()));
+        item.insert(
+            "resource_kind".to_owned(),
+            AttributeValue::S(kind.to_owned()),
+        );
+        item.insert(
+            "resource_id".to_owned(),
+            AttributeValue::S(resource_id.to_owned()),
+        );
         item.insert("val".to_owned(), AttributeValue::B(bytes.to_vec()));
         self.tables.tables().put_item(&PutItemReq {
             table_id,
@@ -70,22 +76,22 @@ impl TableUserStateBackend {
         Ok(())
     }
 
-    fn delete_record(&self, pk: &str, sk: &str) -> Result<()> {
-        let table_id = self.tables.ensure_table(&s3_buckets_spec())?;
+    fn delete_record(&self, kind: &str, resource_id: &str) -> Result<()> {
+        let table_id = self.tables.ensure_table(&console_owners_spec())?;
         self.tables.tables().delete_item(&DeleteItemReq {
             table_id,
-            key: Self::key(pk, sk),
+            key: Self::key(kind, resource_id),
             condition: None,
             return_values: ReturnValues::None,
         })?;
         Ok(())
     }
 
-    fn get_record(&self, pk: &str, sk: &str) -> Result<Option<Vec<u8>>> {
-        let table_id = self.tables.ensure_table(&s3_buckets_spec())?;
+    fn get_record(&self, kind: &str, resource_id: &str) -> Result<Option<Vec<u8>>> {
+        let table_id = self.tables.ensure_table(&console_owners_spec())?;
         let resp = self.tables.tables().get_item(&GetItemReq {
             table_id,
-            key: Self::key(pk, sk),
+            key: Self::key(kind, resource_id),
             consistent_read: true,
             projection_expr: None,
             expr_attr_names: BTreeMap::new(),
@@ -96,8 +102,8 @@ impl TableUserStateBackend {
         }))
     }
 
-    fn list_records(&self, pk: &str) -> Result<Vec<(String, Vec<u8>)>> {
-        let table_id = self.tables.ensure_table(&s3_buckets_spec())?;
+    fn list_records(&self, kind: &str) -> Result<Vec<(String, Vec<u8>)>> {
+        let table_id = self.tables.ensure_table(&console_owners_spec())?;
         let mut out = Vec::new();
         let mut cursor = None;
         for _ in 0..MAX_OWNER_SCAN_PAGES {
@@ -105,11 +111,11 @@ impl TableUserStateBackend {
                 table_id,
                 index_name: None,
                 key_condition: KeyCondition {
-                    expression: "bucket = :b".to_owned(),
+                    expression: "resource_kind = :k".to_owned(),
                     expr_attr_names: BTreeMap::new(),
                     expr_attr_values: BTreeMap::from([(
-                        ":b".to_owned(),
-                        AttributeValue::S(pk.to_owned()),
+                        ":k".to_owned(),
+                        AttributeValue::S(kind.to_owned()),
                     )]),
                 },
                 filter: None,
@@ -122,7 +128,7 @@ impl TableUserStateBackend {
             })?;
             for item in resp.items.drain(..) {
                 if let (Some(AttributeValue::S(sk)), Some(AttributeValue::B(val))) =
-                    (item.get("record_key"), item.get("val"))
+                    (item.get("resource_id"), item.get("val"))
                 {
                     out.push((sk.clone(), val.clone()));
                 }
@@ -135,9 +141,9 @@ impl TableUserStateBackend {
         Ok(out)
     }
 
-    fn load_str_owners(&self, pk: &str) -> Result<BTreeMap<String, String>> {
+    fn load_str_owners(&self, kind: &str) -> Result<BTreeMap<String, String>> {
         let mut map = BTreeMap::new();
-        for (sk, raw) in self.list_records(pk)? {
+        for (sk, raw) in self.list_records(kind)? {
             if let Ok(owner) = String::from_utf8(raw) {
                 map.insert(sk, owner);
             }
@@ -149,44 +155,44 @@ impl TableUserStateBackend {
 impl UserStateBackend for TableUserStateBackend {
     #[cfg(test)]
     fn load_table_owners(&self) -> Result<BTreeMap<String, String>> {
-        self.load_str_owners(TABLE_OWNER_PK)
+        self.load_str_owners(KIND_TABLE_OWNER)
     }
 
     fn save_table_owner(&self, table: &str, owner: &str) -> Result<()> {
-        self.put_record(TABLE_OWNER_PK, table, owner.as_bytes())
+        self.put_record(KIND_TABLE_OWNER, table, owner.as_bytes())
     }
 
     fn remove_table_owner(&self, table: &str) -> Result<()> {
-        self.delete_record(TABLE_OWNER_PK, table)
+        self.delete_record(KIND_TABLE_OWNER, table)
     }
 
     fn load_branch_owners(&self) -> Result<BTreeMap<String, String>> {
-        self.load_str_owners(BRANCH_OWNER_PK)
+        self.load_str_owners(KIND_BRANCH_OWNER)
     }
 
     fn save_branch_owner(&self, branch_id: &str, owner: &str) -> Result<()> {
-        self.put_record(BRANCH_OWNER_PK, branch_id, owner.as_bytes())
+        self.put_record(KIND_BRANCH_OWNER, branch_id, owner.as_bytes())
     }
 
     fn remove_branch_owner(&self, branch_id: &str) -> Result<()> {
-        self.delete_record(BRANCH_OWNER_PK, branch_id)
+        self.delete_record(KIND_BRANCH_OWNER, branch_id)
     }
 
     fn load_autorag_owners(&self) -> Result<BTreeMap<String, String>> {
-        self.load_str_owners(AUTORAG_OWNER_PK)
+        self.load_str_owners(KIND_AUTORAG_OWNER)
     }
 
     fn save_autorag_owner(&self, policy_id: &str, owner: &str) -> Result<()> {
-        self.put_record(AUTORAG_OWNER_PK, policy_id, owner.as_bytes())
+        self.put_record(KIND_AUTORAG_OWNER, policy_id, owner.as_bytes())
     }
 
     fn remove_autorag_owner(&self, policy_id: &str) -> Result<()> {
-        self.delete_record(AUTORAG_OWNER_PK, policy_id)
+        self.delete_record(KIND_AUTORAG_OWNER, policy_id)
     }
 
     fn load_volume_meta(&self) -> Result<BTreeMap<String, VolumeOwnerMeta>> {
         let mut map = BTreeMap::new();
-        for (vol_id, raw) in self.list_records(VOLUME_OWNER_PK)? {
+        for (vol_id, raw) in self.list_records(KIND_VOLUME_OWNER)? {
             if let Ok(meta) = serde_json::from_slice::<VolumeOwnerMeta>(&raw) {
                 map.insert(vol_id, meta);
             }
@@ -195,7 +201,7 @@ impl UserStateBackend for TableUserStateBackend {
     }
 
     fn find_volume_meta(&self, volume_id: &str) -> Result<Option<VolumeOwnerMeta>> {
-        let Some(raw) = self.get_record(VOLUME_OWNER_PK, volume_id)? else {
+        let Some(raw) = self.get_record(KIND_VOLUME_OWNER, volume_id)? else {
             return Ok(None);
         };
         Ok(serde_json::from_slice::<VolumeOwnerMeta>(&raw).ok())
@@ -204,7 +210,7 @@ impl UserStateBackend for TableUserStateBackend {
     #[cfg(test)]
     fn save_volume_meta(&self, volume_id: &str, meta: &VolumeOwnerMeta) -> Result<()> {
         let bytes = serde_json::to_vec(meta).map_err(model::Error::backend)?;
-        self.put_record(VOLUME_OWNER_PK, volume_id, &bytes)
+        self.put_record(KIND_VOLUME_OWNER, volume_id, &bytes)
     }
 }
 

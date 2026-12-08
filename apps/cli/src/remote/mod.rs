@@ -22,7 +22,8 @@ use cluster_ops::{cmd_gc, cmd_node, cmd_repl};
 use contracts::{
     agent::AgentAdmin,
     controller::{
-        AdminOpKind, AdminOpRequest, AuditListRequest, JoinTokenSpec, PeerRole, validate_node_id,
+        AdminOpKind, AdminOpRequest, AgentRecord, AuditListRequest, JoinTokenSpec, PeerRole,
+        validate_node_id,
     },
 };
 use model::{Error, Result, env};
@@ -31,7 +32,10 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
 };
-use transport::{AgentClient, ClientConfig, ControllerClient, DEFAULT_PKI_DIR, DirectPeerPool};
+use transport::{
+    AgentClient, AgentEndpoint, AgentPool, AgentPoolConfig, ClientConfig, ControllerClient,
+    DEFAULT_PKI_DIR, DirectPeerPool,
+};
 
 #[derive(Clone, Debug, Default)]
 pub struct ConnectionFlags {
@@ -40,7 +44,6 @@ pub struct ConnectionFlags {
     pub agent_addr: Option<SocketAddr>,
     pub tls_dir: Option<PathBuf>,
     pub token: Option<String>,
-    pub console_url: Option<String>,
     pub autopilot_url: Option<String>,
     pub operator: Option<String>,
 }
@@ -89,12 +92,9 @@ impl ConnectionFlags {
                 "--token" => {
                     flags.token = Some(cursor.next_string("--token requires a bearer token")?);
                 }
-                "--console" | "--console-url" => {
-                    flags.console_url = Some(cursor.next_string("--console requires an HTTP URL")?);
-                }
                 "--autopilot-url" => {
                     flags.autopilot_url =
-                        Some(cursor.next_string("--autopilot-url requires an HTTP URL")?);
+                        Some(cursor.next_string("--autopilot-url requires an https:// URL")?);
                 }
                 _ => positional.push(OsString::from(arg)),
             }
@@ -123,9 +123,6 @@ impl ConnectionFlags {
         }
         if self.tls_dir.is_none() {
             self.tls_dir = env_non_empty(env::TLS_DIR).map(PathBuf::from);
-        }
-        if self.console_url.is_none() {
-            self.console_url = env_non_empty(env::CONSOLE);
         }
         if self.autopilot_url.is_none() {
             self.autopilot_url = env_non_empty(env::AUTOPILOT_URL);
@@ -158,9 +155,6 @@ impl ConnectionFlags {
         }
         if self.token.is_none() {
             self.token = prof.token;
-        }
-        if self.console_url.is_none() {
-            self.console_url = prof.console;
         }
         if self.autopilot_url.is_none() {
             self.autopilot_url = prof.autopilot_url;
@@ -214,17 +208,83 @@ impl ConnectionFlags {
         let addr = self.agent_addr.ok_or(Error::InvalidArgument(
             "direct agent mode requires GAMJA_AGENT or --agent <host:port>".into(),
         ))?;
-        let dir = self
-            .tls_dir
-            .as_deref()
-            .or(self.pki_dir.as_deref())
-            .ok_or(Error::InvalidArgument(
-                "direct --agent requires GAMJA_TLS_DIR (--tls-dir) or GAMJA_PKI_DIR (--pki-dir) mTLS certificates".into(),
-            ))?;
+        let dir = self.require_direct_tls_dir()?;
         let (ca, cert, key) = read_tls_dir(dir)?;
         let pool = DirectPeerPool::new_mtls(&ca, &cert, &key)?;
         pool.agent_client(addr, ClientConfig::mtls(addr).timeout)
     }
+
+    pub fn mtls_dir(&self) -> PathBuf {
+        self.tls_dir
+            .clone()
+            .or_else(|| self.pki_dir.clone())
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_PKI_DIR))
+    }
+
+    pub fn require_direct_tls_dir(&self) -> Result<&Path> {
+        self.tls_dir
+            .as_deref()
+            .or(self.pki_dir.as_deref())
+            .ok_or(Error::InvalidArgument(
+                "direct --agent requires GAMJA_TLS_DIR (--tls-dir) or GAMJA_PKI_DIR (--pki-dir) mTLS certificates".into(),
+            ))
+    }
+
+    pub fn build_controller_agent_pool(&self, ctrl: &ControllerClient) -> Result<AgentPool> {
+        let snap = ctrl.cluster_snapshot()?;
+        let pki_dir = self
+            .pki_dir
+            .as_deref()
+            .unwrap_or(Path::new(DEFAULT_PKI_DIR));
+        let (ca, cert, key) = read_tls_dir(pki_dir)?;
+        let cfg = AgentPoolConfig::mtls(&ca, &cert, &key)?;
+        let endpoints = endpoints_from_records(&snap.agents);
+        if endpoints.is_empty() {
+            return Err(Error::NotFound);
+        }
+        let pool = AgentPool::new(endpoints.clone(), cfg)?;
+        pool.replace_topology(snap.revision, endpoints, &snap.replica_groups)?;
+        Ok(pool)
+    }
+
+    pub fn build_direct_agent_pool(&self) -> Result<AgentPool> {
+        let addr = self.agent_addr.ok_or(Error::InvalidArgument(
+            "direct agent mode requires GAMJA_AGENT or --agent <host:port>".into(),
+        ))?;
+        let dir = self.require_direct_tls_dir()?;
+        let (ca, cert, key) = read_tls_dir(dir)?;
+        let cfg = AgentPoolConfig::mtls(&ca, &cert, &key)?;
+        AgentPool::direct(AgentEndpoint::direct(addr), cfg)
+    }
+
+    pub fn connect_agent_pool(&self) -> Result<AgentPool> {
+        if self.has_controller() {
+            let ctrl = self.connect_controller()?;
+            self.build_controller_agent_pool(&ctrl)
+        } else if self.has_agent() {
+            self.build_direct_agent_pool()
+        } else {
+            Err(Error::InvalidArgument(
+                "set GAMJA_CONTROLLER (--controller <https://host:7443> --pki-dir <dir>) or GAMJA_AGENT (--agent <host:port> --tls-dir <dir>)".into(),
+            ))
+        }
+    }
+}
+
+fn endpoints_from_records(agents: &[AgentRecord]) -> Vec<AgentEndpoint> {
+    agents
+        .iter()
+        .filter_map(|rec| {
+            let addr: SocketAddr = rec.rpc_addr.parse().ok()?;
+            Some(AgentEndpoint {
+                node_id: rec.node_id.clone(),
+                replica_id: Some(rec.replica_id),
+                address: addr,
+                is_primary: true,
+                ready: true,
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -451,10 +511,8 @@ mod tests {
             "/etc/gamja/pki",
             "--token",
             "tok-123",
-            "--console-url",
-            "http://127.0.0.1:8080",
             "--autopilot-url",
-            "http://127.0.0.1:8082",
+            "https://127.0.0.1:8082",
             "extra",
         ]))?;
         assert_eq!(
@@ -463,10 +521,9 @@ mod tests {
         );
         assert_eq!(flags.pki_dir, Some(PathBuf::from("/etc/gamja/pki")));
         assert_eq!(flags.token.as_deref(), Some("tok-123"));
-        assert_eq!(flags.console_url.as_deref(), Some("http://127.0.0.1:8080"));
         assert_eq!(
             flags.autopilot_url.as_deref(),
-            Some("http://127.0.0.1:8082")
+            Some("https://127.0.0.1:8082")
         );
         assert_eq!(positional, os(&["list", "extra"]));
         assert!(ConnectionFlags::parse_cli_flags(&os(&["--agent", "not-a-socket"])).is_err());

@@ -100,6 +100,7 @@ impl LiveVectorIndex {
 #[derive(Default)]
 pub struct VectorIndexRegistry {
     indexes: RwLock<BTreeMap<VectorIndexKey, LiveVectorIndex>>,
+    store_router: Option<std::sync::Arc<dyn crate::storage::RdbStoreRouter>>,
 }
 
 fn pk_hash64(pk: &[u8]) -> u64 {
@@ -111,6 +112,27 @@ fn pk_hash64(pk: &[u8]) -> u64 {
 impl VectorIndexRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_router(store_router: std::sync::Arc<dyn crate::storage::RdbStoreRouter>) -> Self {
+        Self {
+            indexes: RwLock::new(BTreeMap::new()),
+            store_router: Some(store_router),
+        }
+    }
+
+    fn durability_for(
+        &self,
+        store: &Store,
+    ) -> RdbResult<std::sync::Arc<dyn contracts::storage::KvDurabilityPort>> {
+        match &self.store_router {
+            Some(router) => router
+                .durability_for_store(store)
+                .map_err(RdbError::from_model_error),
+            None => Ok(std::sync::Arc::new(
+                contracts::storage::NoopKvDurabilityPort,
+            )),
+        }
     }
 
     /// Returns `true` when `key` is currently resident in the registry cache.
@@ -228,6 +250,7 @@ impl VectorIndexRegistry {
                 )
             })
             .collect();
+        let durability = self.durability_for(store)?;
         let manifest = live.manifest();
         let new_ptr = persist_full_index(
             &DurableBuildBatch {
@@ -238,6 +261,7 @@ impl VectorIndexRegistry {
                 records: &records,
             },
             store,
+            durability.as_ref(),
             slab,
         )?;
         live.dir_extent_ptr = new_ptr;
@@ -348,6 +372,7 @@ impl VectorIndexRegistry {
             generation: next_gen,
             dir_extent_ptr: live.dir_extent_ptr,
         };
+        let durability = self.durability_for(store)?;
         let new_ptr = persist_delta(
             &DurableDeltaBatch {
                 key,
@@ -360,6 +385,7 @@ impl VectorIndexRegistry {
             },
             live.dir_extent_ptr.as_ref(),
             store,
+            durability.as_ref(),
             slab,
         )?;
 
@@ -430,6 +456,7 @@ impl VectorIndexRegistry {
             generation: next_gen,
             dir_extent_ptr: live.dir_extent_ptr,
         };
+        let durability = self.durability_for(store)?;
         let new_ptr = persist_delta(
             &DurableDeltaBatch {
                 key,
@@ -446,6 +473,7 @@ impl VectorIndexRegistry {
             },
             live.dir_extent_ptr.as_ref(),
             store,
+            durability.as_ref(),
             slab,
         )?;
 
@@ -467,12 +495,13 @@ impl VectorIndexRegistry {
         store: &Store,
         slab: &dyn SlabPort,
     ) -> RdbResult<()> {
+        let durability = self.durability_for(store)?;
         let in_mem_ptr = self
             .indexes
             .write()
             .remove(&key)
             .and_then(|old| old.dir_extent_ptr);
-        purge_persisted_index(key, in_mem_ptr, store, slab)
+        purge_persisted_index(key, in_mem_ptr, store, durability.as_ref(), slab)
     }
 
     /// Search Top-K candidate primary keys via `crates/vector::spfresh::search_spfresh`,

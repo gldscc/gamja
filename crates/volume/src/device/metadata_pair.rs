@@ -57,7 +57,7 @@ mod tests {
         {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("pairs");
-            let mut group = Group::create_image(&path, 8 << 20).unwrap();
+            let mut group = Group::create_image(&path, 16 << 20).unwrap();
             group.append_page(&[1; PAGE_BYTES]).unwrap();
             let before = io::write_syscalls();
             group.append_page(&[2; PAGE_BYTES]).unwrap();
@@ -96,7 +96,7 @@ mod tests {
             // Odd buffered metadata page flushes cleanly before segment rollover.
             let roll = dir.path().join("rollover");
             let mut group =
-                Group::create_image(&roll, format::DATA_START + 2 * SEGMENT_BYTES).unwrap();
+                Group::create_image(&roll, 16 * (format::DATA_START + 2 * SEGMENT_BYTES)).unwrap();
             let buffer = [11; 64 * 1024];
             let mut remaining = SEGMENT_BYTES as usize - 2 * PAGE_BYTES;
             while remaining != 0 {
@@ -125,7 +125,7 @@ mod tests {
                 + crate::tree::MAX_VALUE_BYTES
                 + 128;
             let minimal = crate::Store::new(
-                Group::create_image(dir.path().join("min"), 8 << 20).unwrap(),
+                Group::create_image(dir.path().join("min"), 16 << 20).unwrap(),
                 crate::Limits {
                     memory_bytes: minimum,
                     cache_bytes: 0,
@@ -147,7 +147,7 @@ mod tests {
             );
 
             let store = crate::Store::new(
-                Group::create_image(dir.path().join("norm"), 8 << 20).unwrap(),
+                Group::create_image(dir.path().join("norm"), 16 << 20).unwrap(),
                 crate::Limits {
                     cache_bytes: 0,
                     ..Default::default()
@@ -182,7 +182,7 @@ mod tests {
         ] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("fault");
-            let mut group = Group::create_image(&path, 8 << 20).unwrap();
+            let mut group = Group::create_image(&path, 16 << 20).unwrap();
             let old = group.append_page(&[1; PAGE_BYTES]).unwrap();
             group.commit(Some(old)).unwrap();
             let snapshot = group.snapshot_reader().unwrap();

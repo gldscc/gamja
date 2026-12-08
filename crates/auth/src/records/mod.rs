@@ -18,12 +18,6 @@ struct Counters {
     #[serde(default)]
     dav_credentials: u64,
     flows: u64,
-    #[serde(default)]
-    scim_users: u64,
-    #[serde(default)]
-    scim_groups: u64,
-    #[serde(default)]
-    scim_tokens: u64,
 }
 #[derive(Clone, Copy)]
 pub(crate) enum Kind {
@@ -31,9 +25,6 @@ pub(crate) enum Kind {
     Credential,
     DavCredential,
     Flow,
-    ScimUser,
-    ScimGroup,
-    ScimToken,
 }
 impl Kind {
     pub(crate) fn ttl_prefix(self) -> Option<&'static str> {
@@ -42,7 +33,6 @@ impl Kind {
             Kind::Flow => Some("flow"),
             Kind::Credential => Some("credential"),
             Kind::DavCredential => Some("davcredential"),
-            Kind::ScimUser | Kind::ScimGroup | Kind::ScimToken => None,
         }
     }
 }
@@ -53,9 +43,6 @@ impl Counters {
             Kind::Credential => &mut self.credentials,
             Kind::DavCredential => &mut self.dav_credentials,
             Kind::Flow => &mut self.flows,
-            Kind::ScimUser => &mut self.scim_users,
-            Kind::ScimGroup => &mut self.scim_groups,
-            Kind::ScimToken => &mut self.scim_tokens,
         }
     }
 }

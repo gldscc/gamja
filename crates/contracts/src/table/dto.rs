@@ -359,14 +359,32 @@ pub struct PrepareTransactResp {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommitTransactReq {
+    pub table_id: TableId,
     pub tx_id: TransactId,
     pub partition_id: PartitionId,
 }
 
+impl CommitTransactReq {
+    pub fn validate(&self) -> Result<()> {
+        self.table_id.validate()?;
+        self.tx_id.validate()?;
+        self.partition_id.validate()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AbortTransactReq {
+    pub table_id: TableId,
     pub tx_id: TransactId,
     pub partition_id: PartitionId,
+}
+
+impl AbortTransactReq {
+    pub fn validate(&self) -> Result<()> {
+        self.table_id.validate()?;
+        self.tx_id.validate()?;
+        self.partition_id.validate()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

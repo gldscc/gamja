@@ -26,14 +26,7 @@ fn commit_queue_enforces_class_fairness_limits_timeouts_and_drain() {
             ..Limits::default()
         },
     );
-    assert!(!store.commit_queue_stats().enabled);
-    let held = store.begin_write().unwrap();
-    assert!(matches!(
-        store.enable_commit_queue(),
-        Err(Error::Conflict(_))
-    ));
-    drop(held);
-    store.enable_commit_queue().unwrap();
+    assert!(store.commit_queue_stats().enabled);
 
     let held = store.begin_write().unwrap();
     let (sent, order) = mpsc::channel();

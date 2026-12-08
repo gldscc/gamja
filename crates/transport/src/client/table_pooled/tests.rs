@@ -736,13 +736,15 @@ fn pooled_table_client_routes_all_ops_across_split_partitions() -> Result<()> {
             condition: None,
         },
     })?;
-    // Evict directory to verify partition_owners still routes commit/abort accurately.
+    // Evict directory to verify table_id-addressed commit/abort refreshes and routes deterministically.
     cli.invalidate_directory(tid);
     cli.commit_transact(&CommitTransactReq {
+        table_id: tid,
         tx_id: TransactId([9; 16]),
         partition_id: PartitionId(2),
     })?;
     cli.abort_transact(&AbortTransactReq {
+        table_id: tid,
         tx_id: TransactId([10; 16]),
         partition_id: PartitionId(2),
     })?;
@@ -856,13 +858,31 @@ fn pooled_table_client_routes_all_ops_across_split_partitions() -> Result<()> {
         (0, 1)
     );
 
-    let q_gsi = cli.query(&QueryReq {
+    // Hash-partitioned O(1) GSI query routes ONLY to the single partition owning hash(gsi_pk).
+    let find_gsi_key_for_bucket = |target_bucket: usize| -> String {
+        for i in 0..256 {
+            let candidate = format!("status-{i}");
+            let ord = KeyScalar::String(candidate.clone())
+                .encode_order_key()
+                .unwrap();
+            if contracts::table::gsi_partition_index("gsi_status", &ord, 2).unwrap()
+                == target_bucket
+            {
+                return candidate;
+            }
+        }
+        panic!("no GSI key hashed to bucket {target_bucket}");
+    };
+    let key_for_a = find_gsi_key_for_bucket(0);
+    let key_for_b = find_gsi_key_for_bucket(1);
+
+    let q_gsi_a = cli.query(&QueryReq {
         table_id: tid,
         index_name: Some("gsi_status".into()),
         key_condition: KeyCondition {
             expression: "status = :st".into(),
             expr_attr_names: BTreeMap::new(),
-            expr_attr_values: BTreeMap::from([(":st".into(), AttributeValue::S("active".into()))]),
+            expr_attr_values: BTreeMap::from([(":st".into(), AttributeValue::S(key_for_a))]),
         },
         filter: None,
         projection_expr: None,
@@ -872,10 +892,32 @@ fn pooled_table_client_routes_all_ops_across_split_partitions() -> Result<()> {
         limit: 10,
         exclusive_start_key: None,
     })?;
+    assert_eq!(item_pks(&q_gsi_a.items), vec!["alpha", "beta"]);
     assert_eq!(
-        item_pks(&q_gsi.items),
-        vec!["alpha", "beta", "mango", "zeta"]
+        (
+            agent_a.queries.load(Ordering::Relaxed),
+            agent_b.queries.load(Ordering::Relaxed),
+        ),
+        (1, 1)
     );
+
+    let q_gsi_b = cli.query(&QueryReq {
+        table_id: tid,
+        index_name: Some("gsi_status".into()),
+        key_condition: KeyCondition {
+            expression: "status = :st".into(),
+            expr_attr_names: BTreeMap::new(),
+            expr_attr_values: BTreeMap::from([(":st".into(), AttributeValue::S(key_for_b))]),
+        },
+        filter: None,
+        projection_expr: None,
+        expr_attr_names: BTreeMap::new(),
+        consistent_read: false,
+        scan_index_forward: true,
+        limit: 10,
+        exclusive_start_key: None,
+    })?;
+    assert_eq!(item_pks(&q_gsi_b.items), vec!["mango", "zeta"]);
     assert_eq!(
         (
             agent_a.queries.load(Ordering::Relaxed),

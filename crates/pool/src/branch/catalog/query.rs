@@ -9,7 +9,7 @@ use branch::{
 };
 use contracts::branch::{AsOfPoint, BranchId, BranchRef, BranchScope, BranchStatus};
 use model::{Error, Result};
-use volume::{Snapshot, Transaction};
+use volume::Snapshot;
 
 impl BranchStore {
     /// Fetch branch metadata (`"main"` synthesizes a live trunk descriptor).
@@ -29,6 +29,27 @@ impl BranchStore {
         let snap = self.store.snapshot()?;
         resolve_as_of_snapshot(&snap, as_of)
     }
+}
+
+/// Return `true` when `snap` holds at least one branch whose [`BranchScope`] satisfies `matches`.
+///
+/// Reclamation paths use this to scope COW retention to the exact dataset (block volume,
+/// bucket, table) instead of treating any branch pin anywhere on the shard as a retention root.
+pub(crate) fn has_scoped_branch_snap(
+    snap: &Snapshot,
+    matches: impl Fn(&BranchScope) -> bool,
+) -> Result<bool> {
+    if !snap.may_contain_prefix(keys::META) {
+        return Ok(false);
+    }
+    let mut found = false;
+    crate::scan_prefix_paged(snap, keys::META).visit(|_, value| {
+        if !found && matches(&decode_ref(value)?.scope) {
+            found = true;
+        }
+        Ok(())
+    })?;
+    Ok(found)
 }
 
 pub(super) fn list_branches_from_snapshot(
@@ -64,27 +85,15 @@ pub(in crate::branch) fn read_internal_state_snap(
 }
 
 pub(in crate::branch) fn read_main_last_write_gen_snap(snap: &Snapshot) -> Result<u64> {
-    match snap.get(keys::MAIN_LAST_GEN)? {
-        Some(raw) if raw.len() == 8 => model::binary::read_u64_be(&raw),
-        Some(_) => Err(Error::Corruption("invalid main last_write_gen".into())),
-        None => Ok(0),
-    }
-}
-
-pub(super) fn has_any_branch_pins_tx(tx: &mut Transaction<'_>) -> Result<bool> {
-    let scan = tx.scan(Some(keys::PIN), 1)?;
-    Ok(scan
-        .entries
-        .first()
-        .is_some_and(|(k, _)| k.starts_with(keys::PIN)))
-}
-
-pub(super) fn has_any_branch_pins_snap(snap: &Snapshot) -> Result<bool> {
-    if !snap.may_contain_prefix(keys::PIN) {
-        return Ok(false);
-    }
-    let page = snap.scan_prefix(keys::PIN, None, 1)?;
-    Ok(!page.entries.is_empty())
+    Ok(snap
+        .get_with(keys::MAIN_LAST_GEN, |raw| {
+            if raw.len() == 8 {
+                model::binary::read_u64_be(raw)
+            } else {
+                Err(Error::Corruption("invalid main last_write_gen".into()))
+            }
+        })?
+        .unwrap_or(0))
 }
 
 pub(in crate::branch) fn has_active_child_branch_snap(

@@ -1,13 +1,10 @@
 use contracts::{
     containers::UploadActivity,
-    table::{
-        AttributeValue, KeyCondition, PartitionDirectoryPort, QueryReq, TableKvOp, TableName,
-        TablePort, encode_tkv1_ops,
-    },
+    storage::{KvBatchOp, KvDurabilityPort, encode_tkv1_ops},
+    table::{AttributeValue, KeyCondition, PartitionDirectoryPort, QueryReq, TableName, TablePort},
 };
 use model::{ChunkId, DatasetId, Error, Result};
 use parking_lot::Mutex;
-use pool::approval::Bytes;
 use std::{
     collections::BTreeMap,
     sync::{Arc, Weak},
@@ -37,20 +34,19 @@ pub(super) fn put_kv(key: String, value: Vec<u8>) -> KvMutation {
     }
 }
 
-/// Atomic pure-KV store over Tier-1 replicated `pool::approval::Runtime::commit_table_kv_batch`
-/// (which delegates to `volume::Store::commit_kv_ops` on standalone and `ApprovalJournal` quorum
-/// replication on replicated groups) for cluster-durable container catalog metadata.
+/// Atomic pure-KV store over shard-scoped [`KvDurabilityPort`] for cluster-durable container
+/// catalog metadata.
 pub(super) struct CatalogKv {
     store: Arc<Store>,
-    runtime: Arc<pool::approval::Runtime>,
+    durability: Arc<dyn KvDurabilityPort>,
     write_lock: Mutex<()>,
 }
 
 impl CatalogKv {
-    pub(super) fn new(store: Arc<Store>, runtime: Arc<pool::approval::Runtime>) -> Self {
+    pub(super) fn new(store: Arc<Store>, durability: Arc<dyn KvDurabilityPort>) -> Self {
         Self {
             store,
-            runtime,
+            durability,
             write_lock: Mutex::new(()),
         }
     }
@@ -107,14 +103,6 @@ impl CatalogKv {
         self.apply(&[put_kv(key.to_owned(), bytes.to_vec())])
     }
 
-    pub(super) fn remove(&self, key: &str) -> Result<()> {
-        self.apply(&[KvMutation {
-            key: key.to_owned(),
-            condition: KvCondition::Any,
-            value: None,
-        }])
-    }
-
     pub(super) fn list(
         &self,
         prefix: &str,
@@ -148,6 +136,7 @@ impl CatalogKv {
             return Ok(());
         }
         let _guard = self.write_lock.lock();
+        self.durability.before_write(DatasetId::SYSTEM.0)?;
         let mut encoded = Vec::with_capacity(changes.len());
         let snapshot = self.store.snapshot()?;
         for change in changes {
@@ -164,16 +153,27 @@ impl CatalogKv {
                 .transpose()?;
             encoded.push((full, val));
         }
-        let ops: Vec<TableKvOp<'_>> = encoded
+        let ops: Vec<KvBatchOp<'_>> = encoded
             .iter()
             .map(|(k, v)| match v {
-                Some(bytes) => TableKvOp::Put(k.as_slice(), bytes.as_slice()),
-                None => TableKvOp::Delete(k.as_slice()),
+                Some(bytes) => KvBatchOp::Put(k.as_slice(), bytes.as_slice()),
+                None => KvBatchOp::Delete(k.as_slice()),
             })
             .collect();
         let batch = encode_tkv1_ops(ops, 128)?;
-        self.runtime
-            .commit_table_kv_batch(DatasetId::SYSTEM.0, Bytes::from(batch))
+        if !self.durability.commit_kv_ops(DatasetId::SYSTEM.0, &batch)? {
+            let kv_ops: Vec<volume::KvOp<'_>> = encoded
+                .iter()
+                .map(|(k, v)| match v {
+                    Some(bytes) => volume::KvOp::Put(k.as_slice(), bytes.as_slice()),
+                    None => volume::KvOp::Delete(k.as_slice()),
+                })
+                .collect();
+            self.store
+                .commit_kv_ops(&kv_ops, std::time::Duration::from_secs(10))?;
+        }
+        self.durability
+            .after_commit(DatasetId::SYSTEM.0, self.store.generation()?)
     }
 }
 

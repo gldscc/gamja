@@ -371,7 +371,7 @@ mod tests {
         );
         let dir = tempfile::tempdir()?;
         let store = Arc::new(Store::new(
-            Group::create_image(dir.path().join("aligned-mt.img"), 8 << 20)?,
+            Group::create_image(dir.path().join("aligned-mt.img"), 16 << 20)?,
             Limits {
                 cache_bytes: 0,
                 ..Limits::default()

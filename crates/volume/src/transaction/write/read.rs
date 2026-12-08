@@ -245,7 +245,8 @@ mod tests {
             assert_eq!(calls, [2, 1]);
 
             let path = directory.path().join("corrupt-hdr");
-            let store = store(&path, 2 << 20);
+            let store = store(&path, 16 << 20);
+            let btree_base = store.block_container().btree_window().0;
             store.transaction(|tx| tx.put(b"key", b"old")).unwrap();
             assert_eq!(store.get(b"key").unwrap().unwrap().as_ref(), b"old");
             let root = store.root().unwrap().unwrap();
@@ -255,7 +256,8 @@ mod tests {
                 .write(true)
                 .open(&path)
                 .unwrap();
-            let offset = crate::format::DATA_START + root.segment * crate::SEGMENT_BYTES + 100;
+            let offset =
+                btree_base + crate::format::DATA_START + root.segment * crate::SEGMENT_BYTES + 100;
             let mut byte = [0];
             file.read_exact_at(&mut byte, offset).unwrap();
             byte[0] ^= 0x80;

@@ -423,30 +423,6 @@ impl PooledTableClient {
         )
     }
 
-    pub(super) fn execute_for_partition_id<T>(
-        &self,
-        partition_id: PartitionId,
-        op: impl Fn(&TableClient) -> Result<T>,
-    ) -> Result<T> {
-        if let Some((table_id, group_id)) = self.cache.partition_owner(partition_id) {
-            let initial = match self.resolve_partition_client_with_addr(table_id, partition_id) {
-                Ok(c) => c,
-                Err(_) => match self.pool.group_endpoint(group_id) {
-                    Ok(ep) => (ep.address, self.client_at(ep.address)?),
-                    Err(_) => self.primary_client_with_addr()?,
-                },
-            };
-            return self.execute_client_with_moved_retry(
-                table_id,
-                initial,
-                || self.resolve_partition_client_with_addr(table_id, partition_id),
-                op,
-            );
-        }
-        let (addr, client) = self.primary_client_with_addr()?;
-        self.call_with_evict(None, addr, &client, op)
-    }
-
     pub(super) fn execute_for_key<T>(
         &self,
         table_id: TableId,

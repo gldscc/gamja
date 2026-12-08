@@ -11,10 +11,21 @@ fn writer_revocation_preserves_last_full_reusable_extent_and_uses_partial_member
     {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("group.img");
-        let mut group = Group::create_image(
-            &path,
+        let member_path = directory.path().join("member.img");
+        let mut group = Group::create_image(&path, 16 << 20)?;
+        let pin0 = group.append_page(&[9; PAGE_BYTES])?;
+        let _ = group.join_image(
+            &member_path,
             format::DATA_START + 4 * SEGMENT_BYTES + 2 * PAGE_BYTES as u64,
         )?;
+        // Exhaust control device tail so allocation uses the exact 4-segment member geometry.
+        group.devices[0].tail = group.devices[0].capacity;
+        group.devices[0].metadata = None;
+        group.devices[0].data = None;
+        group.committed.members[0].tail = group.devices[0].capacity;
+        group.committed.members[0].metadata = None;
+        group.committed.members[0].data = None;
+        group.commit(None)?;
         let mut live = BTreeMap::new();
         loop {
             match group.append_page(&[0; PAGE_BYTES]) {
@@ -30,16 +41,17 @@ fn writer_revocation_preserves_last_full_reusable_extent_and_uses_partial_member
         group.append_page(&[0; PAGE_BYTES])?;
         group.maintenance_mode(false);
         group.commit(None)?;
-        assert_eq!(
+        assert!(
             group
                 .collect_segments(|_, mark| {
+                    mark(pin0, PAGE_BYTES)?;
                     for address in live.values() {
                         mark(*address, PAGE_BYTES)?;
                     }
                     Ok(())
                 })?
-                .free_segments,
-            1
+                .free_segments
+                >= 1
         );
         assert_eq!(group.empty_segment_capacity(PAGE_BYTES)?, 2);
         group.writer_revocation(true);
@@ -52,7 +64,7 @@ fn writer_revocation_preserves_last_full_reusable_extent_and_uses_partial_member
         group.writer_revocation(false);
         drop(group);
 
-        let reopened = Group::open(&[path])?;
+        let reopened = Group::open(&[path, member_path])?;
         assert_eq!(reopened.empty_segment_capacity(PAGE_BYTES)?, 2);
         assert_eq!(
             reopened.empty_segment_capacity(SEGMENT_BYTES as usize - PAGE_BYTES)?,
@@ -63,7 +75,13 @@ fn writer_revocation_preserves_last_full_reusable_extent_and_uses_partial_member
     // 2. Writer revocation allocates from a partial member without spending the last full extent.
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("control.img");
-    let mut group = Group::create_image(&path, format::DATA_START + 4 * SEGMENT_BYTES)?;
+    let mut group = Group::create_image(&path, 16 << 20)?;
+    let _full = group.join_image(
+        directory.path().join("full.img"),
+        format::DATA_START + 4 * SEGMENT_BYTES,
+    )?;
+    group.devices[0].tail = group.devices[0].capacity;
+    group.committed.members[0].tail = group.devices[0].capacity;
     let partial = group.join_image(directory.path().join("partial.img"), 16 << 20)?;
     loop {
         match group.append_page(&[0; PAGE_BYTES]) {

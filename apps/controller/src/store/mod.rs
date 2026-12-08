@@ -1,11 +1,10 @@
 //! Durable `gamja-controller` state store:
 //! - 64 MiB sparse `volume::Store` + `kv::Database` (`NAMESPACE = b"gamja-controller"`)
-//! - Bounded 4 MiB local `CatchupLog` file (`catchup.log`) for Raft-lite quorum replication
+//! - Bounded 4 MiB segmented `replication::CatchupLog` (`catchup/`) for Raft quorum replication
 //! - Wait-free `ArcSwap<ControllerReadSnapshot>` read projections separated from writer/WAL I/O
 //! - Zero `pool` dependency, zero external database.
 
 mod apply;
-mod catchup;
 mod commands;
 mod queries;
 mod queries_ops;
@@ -31,8 +30,8 @@ use crate::{
     ca::{CaRootRecord, IssuedCertRecord, JoinTokenRecord},
     config::{DEFAULT_STATE_CAPACITY_BYTES, MIN_STATE_CAPACITY_BYTES},
 };
+use ::replication::CatchupLog;
 use arc_swap::ArcSwap;
-use catchup::CatchupLog;
 use contracts::{
     controller::{AgentRecord, AuditEntry, PlacementPolicyRecord, ReplicaGroupRecord},
     events::{HookDlqEntry, HookUpsertRequest, OutboxEventRecord},
@@ -163,6 +162,8 @@ pub(in crate::store) struct StoreInner {
     pub(in crate::store) log: CatchupLog,
     pub(in crate::store) allow_loopback_hooks: bool,
     pub(in crate::store) max_dedup_entries: usize,
+    #[cfg(test)]
+    pub(in crate::store) stage_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl ControllerStore {
@@ -190,12 +191,10 @@ impl ControllerStore {
         }
         fs::create_dir_all(state_dir)?;
         let store_path = state_dir.join("controller.img");
-        let log_path = state_dir.join("catchup.log");
+        let log_dir = state_dir.join("catchup");
 
-        let db = Database::raw(
-            open_or_create_store(&store_path, state_capacity_bytes)?,
-            NAMESPACE,
-        )?;
+        let volume_store = open_or_create_store(&store_path, state_capacity_bytes)?;
+        let db = Database::raw(Arc::clone(&volume_store), NAMESPACE)?;
         let tx = db.begin_write()?;
         tx.open_table(RAFT_META_TABLE.def())?;
         tx.open_table(AGENTS_TABLE.def())?;
@@ -219,8 +218,8 @@ impl ControllerStore {
         tx.commit()?;
 
         let meta = read_raft_meta(&db)?;
-        let wal_syncs = Arc::new(AtomicU64::new(0));
-        let log = CatchupLog::open_with_counter(log_path, wal_syncs.clone())?;
+        let log = CatchupLog::open(log_dir, volume_store, MAX_CATCHUP_LOG_BYTES as u64)?;
+        let wal_syncs = log.sync_counter();
         let initial_snapshot = build_snapshot_from_db(&db, &meta, &log)?;
         let (outbox_tx, _) = tokio::sync::broadcast::channel(512);
 
@@ -236,6 +235,8 @@ impl ControllerStore {
                 log,
                 allow_loopback_hooks: false,
                 max_dedup_entries: MAX_CLIENT_DEDUP_ENTRIES,
+                #[cfg(test)]
+                stage_hook: None,
             }),
             snapshot: ArcSwap::from_pointee(initial_snapshot),
             outbox_tx,

@@ -7,9 +7,12 @@ mod presign;
 mod tests;
 
 pub use canonical::{canonical_query, canonical_uri, normalize_header_value, parse_amz_date};
-pub use crypto::{hex_decode_32, sha256_hex};
+pub use crypto::sha256_hex;
 pub use model::hex::encode as hex_encode_lower;
-pub use presign::{MAX_PRESIGN_EXPIRES_SECS, SigV4PresignRequest, presign_v4};
+pub use presign::{
+    EMPTY_BODY_SHA256, MAX_PRESIGN_EXPIRES_SECS, SigV4PresignRequest, SigV4PresignedRequest,
+    ValidatedPresignedRequest, presign_v4,
+};
 
 use canonical::{build_string_to_sign, now_secs, parse_authorization, verify_payload_hash};
 use http::HeaderMap;
@@ -270,6 +273,21 @@ impl SigV4Verifier {
             string_to_sign,
             signature: parsed.signature,
         })
+    }
+
+    /// Parse and validate a query-string presigned SigV4 request at an explicit Unix epoch timestamp.
+    pub fn parse_and_validate_presigned_at(
+        &self,
+        request: SigV4PresignedRequest<'_>,
+        now_secs: u64,
+    ) -> Result<ValidatedPresignedRequest, SigV4Error> {
+        presign::parse_and_validate_presigned_at(
+            &self.region,
+            &self.allowed_services,
+            self.max_clock_skew_secs,
+            request,
+            now_secs,
+        )
     }
 
     /// One-shot SigV4 verification using the current system clock.

@@ -11,9 +11,15 @@ use model::{
 use serde::{Deserialize, Serialize};
 use std::{fmt, io::Write};
 
-#[path = "slab_port.rs"]
+pub mod guard;
 mod port;
+pub mod roots;
+
+pub use guard::{ScopedSlabWrite, StagedExtents};
 pub use port::*;
+pub use roots::{
+    ExtentRootDomain, ExtentRootRegistry, ExtentRootSink, ExtentRootVisitor, TracedExtentRoot,
+};
 
 /// Maximum logical plaintext chunk size accepted for non-zero slab extents (`1 MiB`).
 pub const MAX_CHUNK_BYTES: u32 = 1024 * 1024;

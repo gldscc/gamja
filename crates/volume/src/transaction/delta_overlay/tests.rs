@@ -349,7 +349,6 @@ fn soft_watermark_triggers_nonblocking_bg_flush_and_clean_shutdown() -> Result<(
     store.put_kv(b"sw/00011", &payload)?;
     expected.insert(b"sw/00011".to_vec(), payload);
 
-    let wal_path = store.overlay_wal_path()?;
     let deadline = Instant::now() + Duration::from_secs(5);
     while store.overlay_pending_ops() > 0 {
         assert!(
@@ -362,13 +361,7 @@ fn soft_watermark_triggers_nonblocking_bg_flush_and_clean_shutdown() -> Result<(
     assert_eq!(store.overlay_pending_bytes(), 0);
     {
         let s = store.inner.delta_overlay.lock_state(&store.inner)?;
-        let wal_file_len = std::fs::metadata(&wal_path)?.len();
-        assert!(
-            s.is_empty()
-                && s.lease.bytes() == 0
-                && wal_file_len >= (2 * crate::PAGE_BYTES) as u64
-                && wal_file_len <= crate::transaction::overlay_wal::RETAINED_WAL_FILE_BYTES
-        );
+        assert!(s.is_empty() && s.lease.bytes() == 0);
     }
     for (k, v) in &expected {
         assert_eq!(store.get(k)?.unwrap().as_slice(), v.as_slice());
@@ -894,34 +887,27 @@ fn b13_bg_flush_and_drain_checkpoint_failures_publish_cleared_state_and_fence() 
 }
 
 #[test]
-fn sf59_sf60_sidecar_wal_dir_retains_preallocated_wal_and_sentinel() -> Result<()> {
+fn embedded_ring_wal_checkpoints_cleanly_and_recovers_without_sidecar_files() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let wal_dir = dir.path().join("wal_sidecar");
-    let store = create_store(dir.path(), "sf60-prealloc.img", 32 << 20, Limits::default());
-    store.attach_overlay_wal_dir(&wal_dir)?;
-    let wal_path = store.overlay_wal_path()?;
+    let store = create_store(dir.path(), "ring-prealloc.img", 32 << 20, Limits::default());
+    let ring = store
+        .block_container()
+        .ring_wal(crate::block_container::RingLane::OverlayWal);
     store.commit_kv_ops(
         &[KvOp::Put(b"sf60/a", &vec![0x5A; 8192])],
         DEFAULT_KV_COMMIT_TIMEOUT,
     )?;
-    let pre_ckpt_len = std::fs::metadata(&wal_path)?.len();
-    assert!(pre_ckpt_len > (2 * crate::PAGE_BYTES) as u64);
+    assert!(ring.used_bytes() > 0);
 
     store.flush_delta_overlay()?;
-    let post_ckpt_len = std::fs::metadata(&wal_path)?.len();
-    assert_eq!(
-        post_ckpt_len, pre_ckpt_len,
-        "checkpoint must retain preallocated WAL up to 16 MiB without shrinking"
-    );
-    let mut sentinel = [0xFFu8; 60];
-    {
-        use std::os::unix::fs::FileExt;
-        std::fs::File::open(&wal_path)?.read_exact_at(&mut sentinel, crate::PAGE_BYTES as u64)?;
+    assert_eq!(ring.used_bytes(), 0);
+    for entry in std::fs::read_dir(dir.path())? {
+        let name = entry?.file_name().to_string_lossy().into_owned();
+        assert!(!name.ends_with(".wal"), "unexpected sidecar WAL {name}");
     }
-    assert_eq!(sentinel, [0u8; 60]);
     drop(store);
 
-    let reopened = open_store(dir.path(), "sf60-prealloc.img", Limits::default());
+    let reopened = open_store(dir.path(), "ring-prealloc.img", Limits::default());
     assert_eq!(
         reopened.get(b"sf60/a")?.unwrap().as_slice(),
         vec![0x5A; 8192].as_slice()
@@ -934,7 +920,7 @@ fn kv_reserve_exhaustion_fails_closed_at_floor_and_recovers_after_reclaim() -> R
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("kv-reserve-floor.img");
     let limits = Limits::default();
-    let capacity = crate::format::DATA_START + 4 * crate::SEGMENT_BYTES;
+    let capacity = 10 * (crate::format::DATA_START + 4 * crate::SEGMENT_BYTES);
 
     // Seed two live KV entries, then exhaust remaining free segments down to the strict
     // 2-segment reserve floor (`ReservePolicy::Standard` on 4-segment `SeparateClasses` volume).

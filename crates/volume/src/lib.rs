@@ -17,6 +17,8 @@ pub mod journal;
 #[forbid(unsafe_code)]
 pub mod page;
 #[forbid(unsafe_code)]
+pub mod scan;
+#[forbid(unsafe_code)]
 pub mod space;
 #[forbid(unsafe_code)]
 pub mod telemetry;
@@ -30,11 +32,12 @@ pub use address::Address;
 pub use budget::{BudgetTelemetry, Limits, MIN_AUTO_MEMORY_BYTES, SystemMemory};
 pub use device::{OnlineReclaimStats, SegmentRef};
 pub use model::{Error, Result};
+pub use scan::{AsScanPage, PageCursorIter, PageFetcher, SCAN_PAGE, SnapshotPageFetcher};
 pub use transaction::{
     CacheTelemetry, DEFAULT_HIGH_PRESSURE_PIN_TTL, DEFAULT_KV_COMMIT_TIMEOUT,
-    DEFAULT_SNAPSHOT_PIN_TTL, Export, HIGH_PRESSURE_DISK_USAGE_PCT, KvOp, Maintenance,
-    MemoryTelemetry, NodeJournalAdmission, OverlayFlushStats, Row, Scan, Snapshot,
-    SnapshotPinPolicy, Store, Transaction, Value,
+    DEFAULT_SNAPSHOT_PIN_TTL, DeviceQueueLimits, Export, HIGH_PRESSURE_DISK_USAGE_PCT, KvOp,
+    Maintenance, MemoryTelemetry, NodeJournalAdmission, OverlayFlushStats, Row, Scan, Snapshot,
+    SnapshotPinPolicy, Store, StoreRuntimeProfile, Transaction, Value,
 };
 pub const PAGE_BYTES: usize = 4096;
 pub const SEGMENT_BYTES: u64 = 64 * 1024 * 1024;

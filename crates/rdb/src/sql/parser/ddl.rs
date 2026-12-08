@@ -183,6 +183,31 @@ impl Parser {
         Err(RdbError::syntax("unsupported DROP target"))
     }
 
+    pub(super) fn parse_truncate(&mut self) -> RdbResult<Statement> {
+        let _ = self.consume_kw("TABLE");
+        let _ = self.consume_kw("ONLY");
+        let (schema, name) = self.parse_qualified_name()?;
+        let mut restart_identity = false;
+        loop {
+            if self.consume_kw("RESTART") {
+                self.expect_kw("IDENTITY")?;
+                restart_identity = true;
+            } else if self.consume_kw("CONTINUE") {
+                self.expect_kw("IDENTITY")?;
+                restart_identity = false;
+            } else if self.consume_kw("CASCADE") || self.consume_kw("RESTRICT") {
+                continue;
+            } else {
+                break;
+            }
+        }
+        Ok(Statement::TruncateTable {
+            schema,
+            name,
+            restart_identity,
+        })
+    }
+
     pub(super) fn parse_grant_or_revoke(&mut self, is_grant: bool) -> RdbResult<Statement> {
         let role = self.expect_ident()?;
         if is_grant {

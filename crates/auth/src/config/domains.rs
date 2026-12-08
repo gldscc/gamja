@@ -1,8 +1,7 @@
 //! Cohesive domain sub-configurations and validation helpers for [`super::Config`].
 
-use crate::{
-    ExternalAuthState, OidcConfig, SamlConfig, ScimConfig, WorkloadOidcConfig, authz, oidc, webdav,
-};
+use crate::{ExternalAuthState, OidcConfig, SamlConfig, ScimConfig, authz, oidc, webdav};
+use contracts::ops::WorkloadOidcIssuerConfig;
 use model::{Error, Result};
 use std::{collections::BTreeMap, net::IpAddr, sync::Arc, time::Duration};
 use zeroize::Zeroizing;
@@ -133,10 +132,12 @@ impl AuthSessionLimits {
     }
 }
 
-/// External identity providers (OIDC, workload OIDC, SAML, SCIM) and bootstrap admin settings.
+/// External identity providers (OIDC, SAML, SCIM), startup `_gamja.idp.oidc` seed issuers,
+/// and bootstrap admin settings.
 pub struct AuthIdentityProviders {
     pub oidc: Option<OidcConfig>,
-    pub workload_oidc: Vec<WorkloadOidcConfig>,
+    /// Optional startup seed persisted into `_gamja.idp.oidc` when the table is initially empty.
+    pub seed_workload_oidc_issuers: Vec<WorkloadOidcIssuerConfig>,
     pub saml: Option<SamlConfig>,
     pub scim: ScimConfig,
     pub bootstrap_admin_password: Option<Zeroizing<String>>,
@@ -148,7 +149,7 @@ impl Default for AuthIdentityProviders {
     fn default() -> Self {
         Self {
             oidc: None,
-            workload_oidc: Vec::new(),
+            seed_workload_oidc_issuers: Vec::new(),
             saml: None,
             scim: ScimConfig::new(),
             bootstrap_admin_password: None,
@@ -162,7 +163,7 @@ impl AuthIdentityProviders {
     pub fn validate(&self, allow_insecure_loopback: bool) -> Result<()> {
         validate_auth_identity_providers(
             self.oidc.as_ref(),
-            &self.workload_oidc,
+            &self.seed_workload_oidc_issuers,
             self.saml.as_ref(),
             &self.scim,
             allow_insecure_loopback,
@@ -177,7 +178,6 @@ impl AuthIdentityProviders {
             oidc: self.oidc.clone(),
             saml: self.saml.clone(),
             scim: self.scim.clone(),
-            workload_oidc: self.workload_oidc.clone(),
         }
     }
 }
@@ -214,7 +214,7 @@ pub(super) fn validate_auth_network(
 
 pub(super) fn validate_auth_identity_providers(
     oidc: Option<&OidcConfig>,
-    workload_oidc: &[WorkloadOidcConfig],
+    seed_workload_oidc: &[WorkloadOidcIssuerConfig],
     saml: Option<&SamlConfig>,
     scim: &ScimConfig,
     allow_insecure_loopback: bool,
@@ -222,7 +222,7 @@ pub(super) fn validate_auth_identity_providers(
     if let Some(oidc) = oidc {
         oidc.validate(allow_insecure_loopback)?;
     }
-    oidc::WorkloadOidcConfig::validate_workload_list(workload_oidc, allow_insecure_loopback)?;
+    let _ = oidc::validate_workload_issuer_list(seed_workload_oidc, allow_insecure_loopback)?;
     if let Some(saml) = saml {
         saml.validate(allow_insecure_loopback)?;
     }

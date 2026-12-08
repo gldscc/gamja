@@ -46,10 +46,11 @@ fn start_agent(devices: Vec<PathBuf>, join_candidates: Vec<PathBuf>) -> Result<A
 fn device_drain_and_remove_validate_device_and_evacuate_extents() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let [a, b, c, d] = ["a.img", "b.img", "c.img", "d.img"].map(|n| dir.path().join(n));
-    // Create a small 2 MiB control member so a 3.2 MiB incompressible object spills onto member 1.
+    // Create a bounded 16 MiB BlockContainer control member (~4 MiB btree_region) so
+    // >4 MiB of incompressible B+Tree rows spill onto member 1.
     drop(pool::Pool::create_image(
         &a,
-        2 << 20,
+        16 << 20,
         volume::Limits::default(),
     )?);
 
@@ -137,12 +138,14 @@ fn device_drain_and_remove_validate_device_and_evacuate_extents() -> Result<()> 
             .expect("put_object failed");
         assert_eq!(written.size, payload.len() as u64);
     }
-    // Seed out-of-line B+Tree rows spilling onto member 1 so device evacuation relocates chunks.
+    // Seed out-of-line B+Tree rows (>5.5 MiB) spilling onto member 1 so device evacuation relocates chunks.
     {
         let store1 = node1.raw_store().unwrap();
-        for (idx, (_, payload)) in objects.iter().take(36).enumerate() {
+        for idx in 0..96usize {
+            let payload = incompressible_payload(64 * 1024, 0x77aa_0000 + idx as u64);
             let k = format!("test/agent-evac/{idx:02}").into_bytes();
-            store1.transaction_wait(std::time::Duration::from_secs(2), |tx| tx.put(&k, payload))?;
+            store1
+                .transaction_wait(std::time::Duration::from_secs(2), |tx| tx.put(&k, &payload))?;
         }
     }
     // Confirm payloads actually spilled onto member 1 before joining member 2.

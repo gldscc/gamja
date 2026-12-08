@@ -822,7 +822,8 @@ async fn zero_copy_cow_sql_branching_time_travel_pg_catalog_and_rds_iam_roles() 
         )
         .await
         .unwrap();
-    let gen_v1 = h.engine.current_commit_seq();
+    let gen_v1 = h.engine.pin_time_travel("rdb/pin_v1").unwrap();
+    assert_eq!(gen_v1, h.engine.current_commit_seq());
 
     // Update prod to v2
     h.engine
@@ -1125,4 +1126,641 @@ async fn pgvector_indexes_survive_full_engine_reopen_with_zero_leaked_slab_exten
             "zero SlabFabric extents may leak after DROP INDEX / DROP TABLE"
         );
     }
+}
+
+struct MultiShardRouter {
+    stores: Vec<Arc<Store>>,
+}
+
+impl rdb::RdbStoreRouter for MultiShardRouter {
+    fn store_for_shard(&self, shard_key: &[u8]) -> Result<Arc<Store>> {
+        let mut h: usize = 0;
+        for &b in shard_key {
+            h = h.wrapping_mul(31).wrapping_add(usize::from(b));
+        }
+        Ok(Arc::clone(&self.stores[h % self.stores.len()]))
+    }
+
+    fn all_stores(&self) -> Vec<Arc<Store>> {
+        self.stores.clone()
+    }
+}
+
+struct AtomicTestClock(std::sync::atomic::AtomicU64);
+
+impl AtomicTestClock {
+    fn new(ms: u64) -> Self {
+        Self(std::sync::atomic::AtomicU64::new(ms))
+    }
+
+    fn advance(&self, delta_ms: u64) {
+        self.0
+            .fetch_add(delta_ms, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+impl model::time::Clock for AtomicTestClock {
+    fn now_ms(&self) -> u64 {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+struct ToggleSqs {
+    fail_sends: std::sync::atomic::AtomicBool,
+    sent: Mutex<Vec<SendMessageReq>>,
+}
+
+impl ToggleSqs {
+    fn new(fail_initially: bool) -> Self {
+        Self {
+            fail_sends: std::sync::atomic::AtomicBool::new(fail_initially),
+            sent: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn set_fail(&self, fail: bool) {
+        self.fail_sends
+            .store(fail, std::sync::atomic::Ordering::Release);
+    }
+
+    fn messages(&self) -> Vec<SendMessageReq> {
+        self.sent.lock().clone()
+    }
+}
+
+impl SqsPort for ToggleSqs {
+    fn create_queue<'a>(&'a self, _: &'a CreateQueueReq) -> SqsFuture<'a, CreateQueueResp> {
+        Box::pin(async { Err(SqsError::internal("unused")) })
+    }
+    fn get_queue_url<'a>(&'a self, req: &'a GetQueueUrlReq) -> SqsFuture<'a, GetQueueUrlResp> {
+        let url = format!("http://127.0.0.1:9324/{}/{}", req.namespace, req.queue_name);
+        Box::pin(async move { Ok(GetQueueUrlResp { queue_url: url }) })
+    }
+    fn delete_queue<'a>(&'a self, _: &'a DeleteQueueReq) -> SqsFuture<'a, ()> {
+        Box::pin(async { Err(SqsError::internal("unused")) })
+    }
+    fn list_queues<'a>(&'a self, _: &'a ListQueuesReq) -> SqsFuture<'a, ListQueuesResp> {
+        Box::pin(async { Err(SqsError::internal("unused")) })
+    }
+    fn get_queue_attributes<'a>(
+        &'a self,
+        _: &'a GetQueueAttributesReq,
+    ) -> SqsFuture<'a, GetQueueAttributesResp> {
+        Box::pin(async { Err(SqsError::internal("unused")) })
+    }
+    fn set_queue_attributes<'a>(&'a self, _: &'a SetQueueAttributesReq) -> SqsFuture<'a, ()> {
+        Box::pin(async { Err(SqsError::internal("unused")) })
+    }
+    fn purge_queue<'a>(&'a self, _: &'a PurgeQueueReq) -> SqsFuture<'a, ()> {
+        Box::pin(async { Err(SqsError::internal("unused")) })
+    }
+    fn send_message<'a>(&'a self, req: &'a SendMessageReq) -> SqsFuture<'a, SendMessageResp> {
+        if self.fail_sends.load(std::sync::atomic::Ordering::Acquire) {
+            return Box::pin(async { Err(SqsError::internal("simulated SQS outage")) });
+        }
+        let cloned = req.clone();
+        self.sent.lock().push(cloned);
+        Box::pin(async {
+            Ok(SendMessageResp {
+                message_id: "msg-recovered".into(),
+                md5_of_message_body: "0".repeat(32),
+                md5_of_message_attributes: None,
+                md5_of_message_system_attributes: None,
+                sequence_number: None,
+            })
+        })
+    }
+    fn send_message_batch<'a>(
+        &'a self,
+        _: &'a SendMessageBatchReq,
+    ) -> SqsFuture<'a, SendMessageBatchResp> {
+        Box::pin(async { Err(SqsError::internal("unused")) })
+    }
+    fn receive_message<'a>(
+        &'a self,
+        _: &'a ReceiveMessageReq,
+    ) -> SqsFuture<'a, ReceiveMessageResp> {
+        Box::pin(async { Err(SqsError::internal("unused")) })
+    }
+    fn delete_message<'a>(&'a self, _: &'a DeleteMessageReq) -> SqsFuture<'a, ()> {
+        Box::pin(async { Err(SqsError::internal("unused")) })
+    }
+    fn delete_message_batch<'a>(
+        &'a self,
+        _: &'a DeleteMessageBatchReq,
+    ) -> SqsFuture<'a, DeleteMessageBatchResp> {
+        Box::pin(async { Err(SqsError::internal("unused")) })
+    }
+    fn change_message_visibility<'a>(
+        &'a self,
+        _: &'a ChangeMessageVisibilityReq,
+    ) -> SqsFuture<'a, ()> {
+        Box::pin(async { Err(SqsError::internal("unused")) })
+    }
+    fn change_message_visibility_batch<'a>(
+        &'a self,
+        _: &'a ChangeMessageVisibilityBatchReq,
+    ) -> SqsFuture<'a, ChangeMessageVisibilityBatchResp> {
+        Box::pin(async { Err(SqsError::internal("unused")) })
+    }
+    fn list_dead_letter_source_queues<'a>(
+        &'a self,
+        _: &'a ListDeadLetterSourceQueuesReq,
+    ) -> SqsFuture<'a, ListDeadLetterSourceQueuesResp> {
+        Box::pin(async { Err(SqsError::internal("unused")) })
+    }
+    fn tag_queue<'a>(&'a self, _: &'a TagQueueReq) -> SqsFuture<'a, ()> {
+        Box::pin(async { Err(SqsError::internal("unused")) })
+    }
+    fn untag_queue<'a>(&'a self, _: &'a UntagQueueReq) -> SqsFuture<'a, ()> {
+        Box::pin(async { Err(SqsError::internal("unused")) })
+    }
+    fn list_queue_tags<'a>(&'a self, _: &'a ListQueueTagsReq) -> SqsFuture<'a, ListQueueTagsResp> {
+        Box::pin(async { Err(SqsError::internal("unused")) })
+    }
+    fn add_permission<'a>(&'a self, _: &'a AddPermissionReq) -> SqsFuture<'a, ()> {
+        Box::pin(async { Err(SqsError::internal("unused")) })
+    }
+    fn remove_permission<'a>(&'a self, _: &'a RemovePermissionReq) -> SqsFuture<'a, ()> {
+        Box::pin(async { Err(SqsError::internal("unused")) })
+    }
+    fn start_message_move_task<'a>(
+        &'a self,
+        _: &'a StartMessageMoveTaskReq,
+    ) -> SqsFuture<'a, StartMessageMoveTaskResp> {
+        Box::pin(async { Err(SqsError::internal("unused")) })
+    }
+    fn cancel_message_move_task<'a>(
+        &'a self,
+        _: &'a CancelMessageMoveTaskReq,
+    ) -> SqsFuture<'a, CancelMessageMoveTaskResp> {
+        Box::pin(async { Err(SqsError::internal("unused")) })
+    }
+    fn list_message_move_tasks<'a>(
+        &'a self,
+        _: &'a ListMessageMoveTasksReq,
+    ) -> SqsFuture<'a, ListMessageMoveTasksResp> {
+        Box::pin(async { Err(SqsError::internal("unused")) })
+    }
+    fn get_queue_authz_info<'a>(&'a self, _: &'a str) -> SqsFuture<'a, QueueAuthzInfo> {
+        Box::pin(async { Err(SqsError::internal("unused")) })
+    }
+}
+
+#[tokio::test]
+async fn tx_manager_commit_seq_survives_restart_monotonically_across_four_shards() {
+    let dir = tempfile::tempdir().unwrap();
+    let shard_paths: Vec<std::path::PathBuf> = (0..4)
+        .map(|i| dir.path().join(format!("rdb-shard-{i}.img")))
+        .collect();
+    let slab = Arc::new(CountingSlab::default());
+    let sqs = Arc::new(RecordingSqs::default());
+
+    let open_four_shard_engine = |create: bool| -> Arc<RdbEngine> {
+        let mut stores = Vec::with_capacity(4);
+        for path in &shard_paths {
+            let group = if create {
+                Group::create_image(path, 32 << 20).expect("create shard image")
+            } else {
+                Group::open(std::slice::from_ref(path)).expect("reopen shard image")
+            };
+            stores.push(Arc::new(
+                Store::new(group, Limits::default()).expect("store"),
+            ));
+        }
+        let tbl_engine = Arc::new(TableEngine::new(
+            Arc::clone(&stores[0]),
+            Arc::clone(&slab) as Arc<dyn SlabPort>,
+        ));
+        let ensure: Arc<dyn PlatformTableEnsurePort> =
+            Arc::new(LocalEnsure(Arc::clone(&tbl_engine)));
+        let platform = PlatformTableClient::new(tbl_engine as Arc<dyn TablePort>, ensure);
+        let router: Arc<dyn rdb::RdbStoreRouter> = Arc::new(MultiShardRouter { stores });
+        RdbEngine::open(
+            router,
+            Arc::clone(&slab) as Arc<dyn SlabPort>,
+            platform,
+            Some(Arc::clone(&sqs) as Arc<dyn SqsPort>),
+            RdbConfig::default(),
+        )
+    };
+
+    let s = RdbSessionContext::default();
+    let (seq_after_first, seq_before_restart) = {
+        let eng = open_four_shard_engine(true);
+        eng.execute_statement(&s, "CREATE TABLE kv (id INT4 PRIMARY KEY, val TEXT)", &[])
+            .await
+            .unwrap();
+        eng.execute_statement(&s, "INSERT INTO kv (id, val) VALUES (1, 'v1')", &[])
+            .await
+            .unwrap();
+        let seq1 = eng.pin_time_travel("rdb/pin_seq1").unwrap();
+        assert!(seq1 > 1);
+        eng.execute_statement(&s, "UPDATE kv SET val = 'v2' WHERE id = 1", &[])
+            .await
+            .unwrap();
+        let seq2 = eng.pin_time_travel("rdb/pin_seq2").unwrap();
+        assert!(seq2 > seq1);
+        (seq1, seq2)
+    };
+
+    // Full restart across all 4 shards: commit_seq MUST NOT reset to 1!
+    let reopened = open_four_shard_engine(false);
+    assert_eq!(
+        reopened.current_commit_seq(),
+        seq_before_restart,
+        "commit_seq must recover monotonically from persisted shard metadata"
+    );
+    reopened
+        .execute_statement(&s, "UPDATE kv SET val = 'v3' WHERE id = 1", &[])
+        .await
+        .unwrap();
+    let seq_after_restart = reopened.current_commit_seq();
+    assert!(
+        seq_after_restart > seq_before_restart,
+        "post-restart commit_seq ({seq_after_restart}) must exceed pre-restart ({seq_before_restart})"
+    );
+
+    // Time-travel AS OF SYSTEM TIME across the restart boundary preserves exact history.
+    let hist_v1 = reopened
+        .execute_statement(
+            &s,
+            &format!("SELECT val FROM kv AS OF SYSTEM TIME {seq_after_first} WHERE id = 1"),
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(hist_v1.rows[0].values[0], RdbValue::Text("v1".into()));
+
+    let hist_v2 = reopened
+        .execute_statement(
+            &s,
+            &format!("SELECT val FROM kv AS OF SYSTEM TIME {seq_before_restart} WHERE id = 1"),
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(hist_v2.rows[0].values[0], RdbValue::Text("v2".into()));
+
+    let live = reopened
+        .execute_statement(&s, "SELECT val FROM kv WHERE id = 1", &[])
+        .await
+        .unwrap();
+    assert_eq!(live.rows[0].values[0], RdbValue::Text("v3".into()));
+}
+
+#[tokio::test]
+async fn tx_manager_reaps_abandoned_idle_txs_releasing_locks_and_toast_and_caps_active_txs() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("reaper.img");
+    let group = Group::create_image(&img, 32 << 20).unwrap();
+    let store = Arc::new(Store::new(group, Limits::default()).unwrap());
+    let slab = Arc::new(CountingSlab::default());
+    let tbl_engine = Arc::new(TableEngine::new(
+        Arc::clone(&store),
+        Arc::clone(&slab) as Arc<dyn SlabPort>,
+    ));
+    let ensure: Arc<dyn PlatformTableEnsurePort> = Arc::new(LocalEnsure(Arc::clone(&tbl_engine)));
+    let platform = PlatformTableClient::new(tbl_engine as Arc<dyn TablePort>, ensure);
+    let clock = Arc::new(AtomicTestClock::new(10_000));
+    let cfg = RdbConfig {
+        max_active_txs: 2,
+        idle_in_transaction_timeout_ms: 5_000,
+        ..RdbConfig::default()
+    };
+    let engine = RdbEngine::open_with_clock(
+        Arc::new(SingleStoreRouter::new(Arc::clone(&store))),
+        Arc::clone(&slab) as Arc<dyn SlabPort>,
+        platform,
+        None,
+        cfg,
+        Arc::clone(&clock) as Arc<dyn model::time::Clock>,
+    );
+
+    let s = RdbSessionContext::default();
+    engine
+        .execute_statement(
+            &s,
+            "CREATE TABLE blobs (id INT4 PRIMARY KEY, body TEXT)",
+            &[],
+        )
+        .await
+        .unwrap();
+    engine
+        .execute_statement(&s, "INSERT INTO blobs (id, body) VALUES (1, 'seed')", &[])
+        .await
+        .unwrap();
+    assert_eq!(slab.live_refs(), 0);
+
+    // Tx1 acquires FOR UPDATE lock on row 1 and allocates a >= 4 KiB TOAST extent, then abandons!
+    let tx1 = engine
+        .begin_tx(&s, RdbIsolationLevel::RepeatableRead, false)
+        .await
+        .unwrap()
+        .tx_id;
+    let mut s1 = s.clone();
+    s1.tx_id = Some(tx1);
+    engine
+        .execute_statement(&s1, "SELECT id FROM blobs WHERE id = 1 FOR UPDATE", &[])
+        .await
+        .unwrap();
+    let big_payload = "X".repeat(8192);
+    engine
+        .execute_statement(
+            &s1,
+            "INSERT INTO blobs (id, body) VALUES (2, $1)",
+            &[RdbValue::Text(big_payload)],
+        )
+        .await
+        .unwrap();
+    assert!(slab.live_refs() > 0, "TOAST extent allocated during tx1");
+    assert_eq!(engine.tx_manager().active_lock_count(), 1);
+
+    // Tx2 fills MAX_ACTIVE_TXS=2 and cannot lock row 1 while tx1 is alive.
+    let tx2 = engine
+        .begin_tx(&s, RdbIsolationLevel::RepeatableRead, false)
+        .await
+        .unwrap()
+        .tx_id;
+    let mut s2 = s.clone();
+    s2.tx_id = Some(tx2);
+    let lock_err = engine
+        .execute_statement(&s2, "SELECT id FROM blobs WHERE id = 1 FOR UPDATE", &[])
+        .await
+        .unwrap_err();
+    assert_eq!(lock_err.code, RdbErrorCode::SerializationFailure);
+
+    // Starting Tx3 while 2 active txs are alive MUST fail closed due to max_active_txs = 2!
+    assert!(
+        engine
+            .begin_tx(&s, RdbIsolationLevel::ReadCommitted, false)
+            .await
+            .is_err()
+    );
+
+    // Advance deterministic clock past idle_in_transaction_timeout_ms (5s): reap releases tx1 & tx2!
+    clock.advance(6_000);
+    let reaped = engine.reap_idle_transactions();
+    assert_eq!(reaped, 2);
+    assert_eq!(engine.tx_manager().active_tx_count(), 0);
+    assert_eq!(engine.tx_manager().active_lock_count(), 0);
+    assert_eq!(
+        slab.live_refs(),
+        0,
+        "exact zero TOAST extent leak after idle tx reap"
+    );
+
+    // Fresh Tx3 now succeeds AND acquires FOR UPDATE on row 1 cleanly!
+    let tx3 = engine
+        .begin_tx(&s, RdbIsolationLevel::RepeatableRead, false)
+        .await
+        .unwrap()
+        .tx_id;
+    let mut s3 = s.clone();
+    s3.tx_id = Some(tx3);
+    engine
+        .execute_statement(&s3, "SELECT id FROM blobs WHERE id = 1 FOR UPDATE", &[])
+        .await
+        .unwrap();
+    engine.commit_tx(&s3, tx3).await.unwrap();
+}
+
+#[tokio::test]
+async fn tx_manager_atomic_kv_outbox_survives_sqs_outage_and_restart_drain_with_zero_residual() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("outbox-crash.img");
+    let slab = Arc::new(CountingSlab::default());
+    let sqs = Arc::new(ToggleSqs::new(true)); // SQS failing during initial commit!
+
+    let open_engine = |create: bool| -> (Arc<Store>, Arc<RdbEngine>) {
+        let group = if create {
+            Group::create_image(&img, 32 << 20).unwrap()
+        } else {
+            Group::open(std::slice::from_ref(&img)).unwrap()
+        };
+        let store = Arc::new(Store::new(group, Limits::default()).unwrap());
+        let tbl_engine = Arc::new(TableEngine::new(
+            Arc::clone(&store),
+            Arc::clone(&slab) as Arc<dyn SlabPort>,
+        ));
+        let ensure: Arc<dyn PlatformTableEnsurePort> =
+            Arc::new(LocalEnsure(Arc::clone(&tbl_engine)));
+        let platform = PlatformTableClient::new(tbl_engine as Arc<dyn TablePort>, ensure);
+        let engine = RdbEngine::open(
+            Arc::new(SingleStoreRouter::new(Arc::clone(&store))),
+            Arc::clone(&slab) as Arc<dyn SlabPort>,
+            platform,
+            Some(Arc::clone(&sqs) as Arc<dyn SqsPort>),
+            RdbConfig::default(),
+        );
+        (store, engine)
+    };
+
+    let s = RdbSessionContext::default();
+    {
+        let (store, eng) = open_engine(true);
+        eng.execute_statement(&s, "CREATE EXTENSION IF NOT EXISTS aws_commons", &[])
+            .await
+            .unwrap();
+        eng.execute_statement(&s, "CREATE EXTENSION IF NOT EXISTS aws_sqs", &[])
+            .await
+            .unwrap();
+        eng.execute_statement(&s, "CREATE TABLE orders (id INT4 PRIMARY KEY)", &[])
+            .await
+            .unwrap();
+
+        let tx_id = eng
+            .begin_tx(&s, RdbIsolationLevel::ReadCommitted, false)
+            .await
+            .unwrap()
+            .tx_id;
+        let mut stx = s.clone();
+        stx.tx_id = Some(tx_id);
+        eng.execute_statement(&stx, "INSERT INTO orders (id) VALUES (77)", &[])
+            .await
+            .unwrap();
+        eng.execute_statement(
+            &stx,
+            "SELECT aws_sqs.send_message(aws_commons.create_sqs_queue_arn('orders-q'), 'order-77-created')",
+            &[],
+        )
+        .await
+        .unwrap();
+        // Commit persists both row 77 and the sealed GJRDO1 outbox record atomically; SQS is down.
+        eng.commit_tx(&stx, tx_id).await.unwrap();
+        assert!(sqs.messages().is_empty());
+        let pending = rdb::mvcc::list_persisted_outbox(&store).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].1.body, "order-77-created");
+    }
+
+    // Restart engine after SQS recovers -> startup/background drain delivers & deletes outbox key!
+    sqs.set_fail(false);
+    let (reopened_store, reopened_eng) = open_engine(false);
+    let drained = reopened_eng.drain_pending_outbox().await.unwrap();
+    assert_eq!(drained, 1);
+    assert_eq!(sqs.messages().len(), 1);
+    assert_eq!(sqs.messages()[0].message_body, "order-77-created");
+    assert!(
+        rdb::mvcc::list_persisted_outbox(&reopened_store)
+            .unwrap()
+            .is_empty(),
+        "confirmed outbox key must be deleted leaving zero residual KV keys"
+    );
+
+    // Row 77 also survived restart intact.
+    let rows = reopened_eng
+        .execute_statement(&s, "SELECT id FROM orders WHERE id = 77", &[])
+        .await
+        .unwrap();
+    assert_eq!(rows.rows.len(), 1);
+    assert_eq!(rows.rows[0].values[0], RdbValue::Int4(77));
+}
+
+#[test]
+fn rdb_catalog_cas_alloc_oid_concurrent_and_cross_node_epoch_invalidation() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("catalog-cas.img");
+    let group = Group::create_image(&img, 32 << 20).unwrap();
+    let store = Arc::new(Store::new(group, Limits::default()).unwrap());
+    let slab = Arc::new(CountingSlab::default());
+    let tbl_engine = Arc::new(TableEngine::new(
+        Arc::clone(&store),
+        Arc::clone(&slab) as Arc<dyn SlabPort>,
+    ));
+    let ensure: Arc<dyn PlatformTableEnsurePort> = Arc::new(LocalEnsure(Arc::clone(&tbl_engine)));
+    let platform = PlatformTableClient::new(tbl_engine as Arc<dyn TablePort>, ensure);
+
+    // Two distinct RdbCatalog instances (simulating two nodes sharing _gamja.rdb.*).
+    let cat_a = Arc::new(rdb::RdbCatalog::new(platform.clone()));
+    let cat_b = Arc::new(rdb::RdbCatalog::new(platform));
+    cat_a.ensure_bootstrap("default").unwrap();
+    cat_b.ensure_bootstrap("default").unwrap();
+
+    // 1. Concurrent CAS alloc_oid across 8 threads & 2 catalog nodes: ZERO duplicate OIDs!
+    let mut handles = Vec::new();
+    for worker in 0..8 {
+        let cat = if worker % 2 == 0 {
+            Arc::clone(&cat_a)
+        } else {
+            Arc::clone(&cat_b)
+        };
+        handles.push(std::thread::spawn(move || {
+            let mut oids = Vec::with_capacity(16);
+            for _ in 0..16 {
+                oids.push(cat.alloc_oid("default").expect("cas alloc_oid"));
+            }
+            oids
+        }));
+    }
+    let mut all_oids = std::collections::BTreeSet::new();
+    for h in handles {
+        for oid in h.join().unwrap() {
+            assert!(
+                all_oids.insert(oid),
+                "duplicate OID {oid} allocated under concurrent CAS!"
+            );
+        }
+    }
+    assert_eq!(all_oids.len(), 8 * 16);
+
+    // 2. Cross-node schema_epoch invalidation: cat_b caches table & index list at epoch E,
+    //    cat_a mutates schema (bumping cluster.schema_epoch), cat_b IMMEDIATELY sees new schema!
+    let db = cat_a.require_database("default", "postgres").unwrap();
+    let tbl_oid = cat_a.alloc_oid("default").unwrap();
+    let mut tbl = rdb::TableMeta {
+        table_oid: tbl_oid,
+        db_id: db.db_id,
+        schema_name: "public".into(),
+        name: "shared_tbl".into(),
+        owner: "postgres".into(),
+        columns: Vec::new(),
+        constraints: Vec::new(),
+        primary_key_cols: Vec::new(),
+        schema_version: 1,
+        created_at_ms: 1,
+    };
+    cat_a.put_table("default", &tbl).unwrap();
+    assert_eq!(
+        cat_b
+            .get_table(db.db_id, "public", "shared_tbl")
+            .unwrap()
+            .unwrap()
+            .schema_version,
+        1
+    );
+    assert!(cat_b.list_indexes(db.db_id).unwrap().is_empty());
+
+    // Node A upgrades schema_version to 2 and creates an index.
+    tbl.schema_version = 2;
+    cat_a.put_table("default", &tbl).unwrap();
+    let ix_oid = cat_a.alloc_oid("default").unwrap();
+    cat_a
+        .put_index(
+            "default",
+            &rdb::catalog::IndexMeta {
+                index_oid: ix_oid,
+                db_id: db.db_id,
+                schema_name: "public".into(),
+                table_oid: tbl_oid,
+                table_name: "shared_tbl".into(),
+                name: "shared_tbl_idx".into(),
+                unique: false,
+                method: rdb::catalog::IndexMethod::BTree,
+                columns: vec!["id".into()],
+                vector_op_class: None,
+                created_at_ms: 2,
+            },
+        )
+        .unwrap();
+
+    // Node B must immediately observe version 2 and the new index (no stale cache hit!).
+    assert_eq!(
+        cat_b
+            .get_table(db.db_id, "public", "shared_tbl")
+            .unwrap()
+            .unwrap()
+            .schema_version,
+        2
+    );
+    assert_eq!(cat_b.list_indexes(db.db_id).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn postgres_bootstrap_role_has_rds_iam_and_optional_scram_from_day_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("bootstrap-role.img");
+    let group = Group::create_image(&img, 32 << 20).unwrap();
+    let store = Arc::new(Store::new(group, Limits::default()).unwrap());
+    let slab = Arc::new(CountingSlab::default());
+    let tbl_engine = Arc::new(TableEngine::new(
+        Arc::clone(&store),
+        Arc::clone(&slab) as Arc<dyn SlabPort>,
+    ));
+    let ensure: Arc<dyn PlatformTableEnsurePort> = Arc::new(LocalEnsure(Arc::clone(&tbl_engine)));
+    let platform = PlatformTableClient::new(tbl_engine as Arc<dyn TablePort>, ensure);
+    let cfg = RdbConfig {
+        bootstrap_scram_verifier: Some(
+            rdb::catalog::scram::hash_scram_sha256("init-pg-pw").unwrap(),
+        ),
+        ..RdbConfig::default()
+    };
+    let engine = RdbEngine::open(
+        Arc::new(SingleStoreRouter::new(store)),
+        slab,
+        platform,
+        None,
+        cfg,
+    );
+    let info = engine
+        .get_role_auth_info("default", "postgres")
+        .await
+        .unwrap();
+    assert!(info.can_login);
+    assert!(info.is_superuser);
+    assert!(
+        info.has_rds_iam,
+        "bootstrapped postgres role must belong to rds_iam"
+    );
+    assert!(info.scram_verifier.is_some());
 }

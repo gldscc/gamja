@@ -43,7 +43,7 @@ impl LocalCommand {
     ];
 }
 
-/// Remote control-plane, agent, console, and autopilot commands routed via `remote`.
+/// Remote control-plane, agent, and autopilot commands routed via `remote`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RemoteCommand {
     Status,
@@ -193,15 +193,9 @@ pub const GLOBAL_FLAGS: &[GlobalFlagSpec] = &[
         value: FlagValueKind::Text("token"),
     },
     GlobalFlagSpec {
-        long: "--console",
-        short: None,
-        description: "Console HTTP URL",
-        value: FlagValueKind::Text("url"),
-    },
-    GlobalFlagSpec {
         long: "--autopilot-url",
         short: None,
-        description: "Autopilot HTTP URL",
+        description: "Autopilot mTLS HTTPS URL",
         value: FlagValueKind::Text("url"),
     },
     GlobalFlagSpec {
@@ -489,9 +483,7 @@ pub const CLI_COMMANDS: &[CliCommandSpec] = &[
         name: "ask",
         category: CommandCategory::OperabilityLifecycle,
         summary: "Ask Autopilot an operational question",
-        usage_lines: &[
-            "ask \"<question>\" [--autopilot-url <http://host:8082> | --console <http://host:8080>]",
-        ],
+        usage_lines: &["ask \"<question>\" --autopilot-url <https://host:8082> [--pki-dir <dir>]"],
         subcommands: &[],
         default_output: OutputFormat::Table,
         dispatch: CommandDispatch::Remote(RemoteCommand::Ask),
@@ -519,7 +511,6 @@ pub const CLI_COMMANDS: &[CliCommandSpec] = &[
             "inspect-devices",
             "inspect-stripes",
             "info",
-            "gc-offline",
             "gc-physical",
             "join-image",
             "join-device",

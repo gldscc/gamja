@@ -5,7 +5,7 @@ use crate::{
     router::user::UserHttpAuth,
     shared::tests::test_tables,
     user_ops::{UserApiError, UserEndpointsResponse, UserOpsParams, UserOpsService},
-    user_storage::{RemoteBucketStorage, RemoteFileShareStorage},
+    user_storage::RemoteBucketStorage,
 };
 use auth::Authority;
 use contracts::{
@@ -195,18 +195,13 @@ async fn presign_object_issues_sts_sigv4_urls_verified_natively_by_s3_gateway() 
 
     // Start a live S3 gateway using Authority as its credential provider.
     let objects = Arc::new(MemObjects::default());
-    let mut s3_cfg = s3::Config::new(s3::PersistentState {
-        tables: test_tables(),
-        parts: objects.clone(),
-    });
-    s3_cfg
-        .security
-        .buckets
-        .insert("bucket-a".into(), DatasetId(11));
-    s3_cfg
-        .security
-        .buckets
-        .insert("bucket-b".into(), DatasetId(22));
+    let mut s3_cfg = s3::Config::new(
+        s3::PersistentState {
+            tables: test_tables(),
+            parts: objects.clone(),
+        },
+        Arc::new(StaticBuckets),
+    );
     s3_cfg.security.credential_provider =
         Some(Arc::new(AuthorityS3Provider(Arc::clone(&authority))));
     let gw = s3::Gateway::new(objects.clone(), s3_cfg).unwrap();
@@ -243,7 +238,7 @@ async fn presign_object_issues_sts_sigv4_urls_verified_natively_by_s3_gateway() 
             .unwrap(),
         ),
         bucket_storage: Arc::new(RemoteBucketStorage::new(Arc::clone(&dir), objects.clone())),
-        file_share_storage: Arc::new(RemoteFileShareStorage::new(
+        file_share_storage: Arc::new(crate::user_storage::new_file_share_storage(
             dir,
             Arc::new(move |ds| Arc::new(p2.pooled_files(Some(ds)))),
             "127.0.0.1".into(),

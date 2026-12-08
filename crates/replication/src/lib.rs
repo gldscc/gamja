@@ -21,15 +21,19 @@
 mod applier;
 mod catchup;
 mod election;
+#[cfg(feature = "tier2-slab")]
 mod healer;
 mod log;
+mod multi_shard;
+#[cfg(feature = "tier2-slab")]
 mod orphan_gc;
 mod placement_policy;
 mod quorum;
+#[cfg(feature = "tier2-slab")]
 pub mod slab;
 mod state;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "tier2-slab"))]
 mod behavior_tests;
 #[cfg(test)]
 mod election_tests;
@@ -44,15 +48,22 @@ pub(crate) const WRITE_WAIT: Duration = Duration::from_secs(2);
 pub use applier::{CatchupReport, ReplicaApplier, StepDownHook};
 pub use catchup::{CatchupLog, DEFAULT_MAX_CATCHUP_BYTES, FetchSlice};
 pub use contracts::replication::{AutoSealStats, OrphanShardGcStats};
-pub use election::{ElectionOutcome, election_rank, run_election};
+pub use election::{
+    ElectionOutcome, VoteDecision, VoteTally, VoteTallyOutcome, election_rank,
+    evaluate_vote_request, is_log_up_to_date, random_election_timeout, run_election,
+};
+#[cfg(feature = "tier2-slab")]
 pub use healer::{Clock, REBALANCE_BYTES_PER_MBPS, RebalanceThrottle, SelfHealer, SystemClock};
-pub use log::{ApprovalApplyPort, ReplicatedLog};
+pub use log::{ApprovalApplyPort, ReplicatedLog, RoutedShardItem};
+pub use multi_shard::{MultiShardQuorumReplica, derive_shard_group_id};
+#[cfg(feature = "tier2-slab")]
 pub use orphan_gc::{
     DEFAULT_ORPHAN_DELETE_GRACE_MS, DEFAULT_ORPHAN_GRACE_WINDOW_MS, OrphanShardGc,
     OrphanShardGcConfig, RetireSlabReport, ReverseScrubReport, SweepPendingDeletesReport,
 };
 pub use placement_policy::placement_policy_from_record;
 pub use quorum::{BatchGuard, QuorumConfig, QuorumCoordinator, QuorumPeer};
+#[cfg(feature = "tier2-slab")]
 pub use slab::{
     BlockDiskEntry, BlockTransport, DiskFencedHook, ErasureProfile, LocalSlabShard, LocalTransport,
     ReadCache, SegmentHeader, ShardAppendItem, ShardTransport, SlabConfig, SlabFabric, SlabStats,

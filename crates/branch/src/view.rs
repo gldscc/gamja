@@ -27,10 +27,24 @@ pub fn is_main_latest_selector(selector: Option<&BranchSelector>) -> bool {
     selector.is_none_or(BranchSelector::is_main_latest)
 }
 
+fn effective_latest_gen(snap: &Snapshot) -> Result<u64> {
+    let mut latest = snap.generation();
+    if let Some(main_last) = snap.get_with(keys::MAIN_LAST_GEN, |raw| {
+        if raw.len() == 8 {
+            model::binary::read_u64_be(raw)
+        } else {
+            Err(Error::Corruption("invalid main last_write_gen".into()))
+        }
+    })? {
+        latest = latest.max(main_last);
+    }
+    Ok(latest)
+}
+
 /// Resolve an [`AsOfPoint`] against a `volume::Snapshot` into a store generation.
 pub fn resolve_as_of_snapshot(snap: &Snapshot, as_of: AsOfPoint) -> Result<u64> {
     as_of.validate()?;
-    let current_gen = snap.generation();
+    let current_gen = effective_latest_gen(snap)?;
     match as_of {
         AsOfPoint::Latest => Ok(current_gen),
         AsOfPoint::Generation(g) => {
@@ -90,9 +104,6 @@ pub fn read_base_at(
     {
         return Ok(base.get(key)?.map(Bytes::from_owner));
     }
-    if snap.generation() == as_of_gen {
-        return Ok(snap.get(key)?.map(Bytes::from_owner));
-    }
     if snap.may_contain_prefix(keys::HIST) {
         let hist_pfx = keys::branch_hist_prefix(key)?;
         let after = keys::branch_hist_key(key, as_of_gen)?;
@@ -123,31 +134,28 @@ fn read_branch_overlay_at(
         && snap.may_contain_prefix(&keys::branch_ohist_branch_prefix(branch_id))
     {
         let ohist_pfx = keys::branch_ohist_prefix(branch_id, user_key)?;
-        let mut cursor = keys::branch_ohist_key(branch_id, user_key, cutoff_gen)?;
-        loop {
-            let page = snap.scan_prefix(&ohist_pfx, Some(&cursor), 8)?;
-            if page.entries.is_empty() {
-                break;
+        let initial_after = keys::branch_ohist_key(branch_id, user_key, cutoff_gen)?;
+        let found = volume::PageCursorIter::from_fetcher(
+            &ohist_pfx,
+            8,
+            |after: Option<&[u8]>, limit: usize| {
+                snap.scan_prefix(&ohist_pfx, after.or(Some(&initial_after)), limit)
+            },
+        )
+        .visit_until(|hkey, hval| {
+            let (_, hk_user, _) = keys::decode_branch_ohist_key(hkey)?;
+            if hk_user == user_key {
+                let resolved = match keys::decode_overlay_history_value(hval)? {
+                    OverlayHistoryEntry::Live(bytes) => Some(Some(Bytes::copy_from_slice(bytes))),
+                    OverlayHistoryEntry::Tombstone => Some(None),
+                    OverlayHistoryEntry::Absent => None,
+                };
+                return Ok(std::ops::ControlFlow::Break(resolved));
             }
-            for (hkey, hval) in &page.entries {
-                if !hkey.starts_with(&ohist_pfx) {
-                    break;
-                }
-                let (_, hk_user, _) = keys::decode_branch_ohist_key(hkey)?;
-                if hk_user == user_key {
-                    return match keys::decode_overlay_history_value(hval)? {
-                        OverlayHistoryEntry::Live(bytes) => {
-                            Ok(Some(Some(Bytes::copy_from_slice(bytes))))
-                        }
-                        OverlayHistoryEntry::Tombstone => Ok(Some(None)),
-                        OverlayHistoryEntry::Absent => Ok(None),
-                    };
-                }
-            }
-            match page.next_cursor.as_deref() {
-                Some(next) if next.starts_with(&ohist_pfx) => cursor = next.to_vec(),
-                _ => break,
-            }
+            Ok(std::ops::ControlFlow::Continue(()))
+        })?;
+        if let Some(resolved) = found {
+            return Ok(resolved);
         }
     }
     let okey = keys::branch_overlay_key(branch_id, user_key)?;

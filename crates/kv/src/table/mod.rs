@@ -1,5 +1,6 @@
 use crate::{
     AccessGuard, Error, Key, Range, Result, Value,
+    database::WRITE_SHARDS,
     encoding::{self, Registry},
     transaction::{RawWriter, ReadContext, Source},
 };
@@ -9,6 +10,7 @@ pub struct ReadOnlyTable<K: Key + 'static, V: Value + 'static> {
     context: Arc<ReadContext>,
     registry_key: Arc<Vec<u8>>,
     prefix: Arc<volume::Value>,
+    delta_prefix: Arc<Vec<u8>>,
     registry: Registry,
     _types: PhantomData<(K, V)>,
 }
@@ -24,12 +26,14 @@ impl<K: Key + 'static, V: Value + 'static> ReadOnlyTable<K, V> {
         context: Arc<ReadContext>,
         registry_key: Arc<Vec<u8>>,
         prefix: Arc<volume::Value>,
+        delta_prefix: Arc<Vec<u8>>,
         registry: Registry,
     ) -> Self {
         Self {
             context,
             registry_key,
             prefix,
+            delta_prefix,
             registry,
             _types: PhantomData,
         }
@@ -38,6 +42,13 @@ impl<K: Key + 'static, V: Value + 'static> ReadOnlyTable<K, V> {
     pub fn get<'k>(&self, key: impl Borrow<K::SelfType<'k>>) -> Result<Option<AccessGuard<V>>> {
         let bytes = K::as_bytes(key.borrow());
         let encoded = encoding::row_key(self.prefix.as_slice(), self.registry.key, bytes.as_ref())?;
+        if self.registry.value.numeric() {
+            let kind = self.registry.value;
+            return self
+                .context
+                .snapshot
+                .get_with(&encoded, |raw| AccessGuard::raw_inline(raw, kind));
+        }
         self.context
             .snapshot
             .get(&encoded)?
@@ -45,13 +56,38 @@ impl<K: Key + 'static, V: Value + 'static> ReadOnlyTable<K, V> {
             .transpose()
     }
 
+    /// Zero-copy point lookup invoking `f` directly on the validated borrowed value slice
+    /// via [`volume::Snapshot::get_with`] without retaining an owned `volume::Value`.
+    pub fn get_with<'k, R>(
+        &self,
+        key: impl Borrow<K::SelfType<'k>>,
+        f: impl FnOnce(V::SelfType<'_>) -> Result<R>,
+    ) -> Result<Option<R>> {
+        let bytes = K::as_bytes(key.borrow());
+        let encoded = encoding::row_key(self.prefix.as_slice(), self.registry.key, bytes.as_ref())?;
+        let kind = self.registry.value;
+        self.context.snapshot.get_with(&encoded, |raw| {
+            kind.validate(raw)?;
+            let value = V::try_from_bytes(raw)?;
+            f(value)
+        })
+    }
+
     pub fn len(&self) -> Result<u64> {
-        let raw = self
+        let base_rows = self
             .context
             .snapshot
-            .get(&self.registry_key)?
+            .get_with(&self.registry_key, |raw| Ok(Registry::decode(raw)?.rows))?
             .ok_or_else(|| Error::corruption("native table does not exist"))?;
-        Ok(Registry::decode(raw.as_slice())?.rows)
+        let mut delta_sum = 0i128;
+        self.context
+            .snapshot
+            .scan_prefix_iter(&self.delta_prefix, WRITE_SHARDS)
+            .visit(|_, val| {
+                delta_sum += encoding::decode_shard_delta(val)? as i128;
+                Ok(())
+            })?;
+        encoding::combine_row_count(base_rows, delta_sum)
     }
 
     pub fn is_empty(&self) -> Result<bool> {

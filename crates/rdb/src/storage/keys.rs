@@ -8,6 +8,21 @@ use contracts::{
 /// Reserved RDB storage namespace prefix (distinct from `\x82branch*` and table keys).
 pub const RDB_NS_PREFIX: &[u8] = b"\x83rdb/";
 
+/// Returns `true` when `key` is a primary RDB row key (`\x83rdb/r...`).
+#[inline]
+pub fn is_rdb_row_key(key: &[u8]) -> bool {
+    key.starts_with(RDB_NS_PREFIX) && key.get(RDB_NS_PREFIX.len()) == Some(&b'r')
+}
+
+/// Prefix covering all primary rows across every table of `root_db_id`.
+pub fn db_row_prefix(root_db_id: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(RDB_NS_PREFIX.len() + 1 + 4);
+    out.extend_from_slice(RDB_NS_PREFIX);
+    out.push(b'r');
+    out.extend_from_slice(&root_db_id.to_be_bytes());
+    out
+}
+
 /// Encode the prefix covering all primary rows of `(root_db_id, table_oid)`.
 pub fn table_row_prefix(root_db_id: u32, table_oid: u32) -> Vec<u8> {
     let mut out = Vec::with_capacity(RDB_NS_PREFIX.len() + 1 + 8);
@@ -22,6 +37,25 @@ pub fn table_row_prefix(root_db_id: u32, table_oid: u32) -> Vec<u8> {
 pub fn table_row_key(root_db_id: u32, table_oid: u32, encoded_pk: &[u8]) -> Vec<u8> {
     let mut out = table_row_prefix(root_db_id, table_oid);
     out.extend_from_slice(encoded_pk);
+    out
+}
+
+/// Prefix covering all secondary index entries across every table of `root_db_id`.
+pub fn db_index_prefix(root_db_id: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(RDB_NS_PREFIX.len() + 1 + 4);
+    out.extend_from_slice(RDB_NS_PREFIX);
+    out.push(b'i');
+    out.extend_from_slice(&root_db_id.to_be_bytes());
+    out
+}
+
+/// Prefix covering all secondary index entries belonging to `(root_db_id, table_oid)`.
+pub fn table_all_indexes_prefix(root_db_id: u32, table_oid: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(RDB_NS_PREFIX.len() + 1 + 8);
+    out.extend_from_slice(RDB_NS_PREFIX);
+    out.push(b'i');
+    out.extend_from_slice(&root_db_id.to_be_bytes());
+    out.extend_from_slice(&table_oid.to_be_bytes());
     out
 }
 
@@ -53,6 +87,25 @@ pub fn index_entry_key(
         out.push(0x00);
         out.extend_from_slice(pk);
     }
+    out
+}
+
+/// Prefix covering all sequence keys across every table of `root_db_id`.
+pub fn db_sequence_prefix(root_db_id: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(RDB_NS_PREFIX.len() + 1 + 4);
+    out.extend_from_slice(RDB_NS_PREFIX);
+    out.push(b'q');
+    out.extend_from_slice(&root_db_id.to_be_bytes());
+    out
+}
+
+/// Prefix covering all sequence keys for `(root_db_id, table_oid)`.
+pub fn table_sequence_prefix(root_db_id: u32, table_oid: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(RDB_NS_PREFIX.len() + 1 + 8);
+    out.extend_from_slice(RDB_NS_PREFIX);
+    out.push(b'q');
+    out.extend_from_slice(&root_db_id.to_be_bytes());
+    out.extend_from_slice(&table_oid.to_be_bytes());
     out
 }
 

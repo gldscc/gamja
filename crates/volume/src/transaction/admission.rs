@@ -245,6 +245,11 @@ impl Store {
             .map_err(|_| Error::Conflict("journal admission is already configured".into()))
     }
 
+    /// Borrow the shared node-wide journal admission coordinator attached to this `Store`, if any.
+    pub fn node_journal_admission(&self) -> Option<&Arc<NodeJournalAdmission>> {
+        self.inner.journal.node_admission.get()
+    }
+
     /// Limit journal actors in a partitioned node without growing the two-slot envelope.
     pub fn limit_journal_slots(&self, appends: usize) -> Result<()> {
         if !(1..=SLOTS).contains(&appends) {

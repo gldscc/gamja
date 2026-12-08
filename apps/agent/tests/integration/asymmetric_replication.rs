@@ -420,7 +420,7 @@ fn prep_node(
     {
         let blk = Pool::create_image(&image, cap, Limits::default())
             .unwrap()
-            .block_owner(ShardId(1));
+            .offline_block_owner(ShardId(1));
         blk.create(VOL_ID, OwnerEpoch(1), (32 * SECTOR_BYTES) as u64)
             .unwrap();
         blk.grant(
@@ -463,29 +463,6 @@ fn prep_node(
         cfg_path,
         config,
     }
-}
-
-fn node_slab_dir(image: &Path) -> PathBuf {
-    let mut os = image.canonicalize().unwrap().into_os_string();
-    os.push(".slab");
-    PathBuf::from(os)
-}
-
-fn find_shard(root: &Path) -> Option<PathBuf> {
-    for b in fs::read_dir(root).ok()?.flatten() {
-        if !b.file_type().ok()?.is_dir() {
-            continue;
-        }
-        for e in fs::read_dir(b.path()).ok()?.flatten() {
-            if e.file_name()
-                .to_str()
-                .is_some_and(|n| n.ends_with(".slab") && !n.starts_with(".tmp-"))
-            {
-                return Some(e.path());
-            }
-        }
-    }
-    None
 }
 
 pub(crate) fn flip_shard_byte(path: &Path, off: u64) {
@@ -591,12 +568,19 @@ fn three_node_daemon_mtls_quorum_sigkill_catchup_rs_bitrot_heal_and_auth() {
         .enumerate()
         .find_map(|(i, s)| (ReplicaId(s.replica) == rid(2)).then_some((i, s.index)))
         .unwrap();
-    let node2_slab_path = LocalTransport::open(node_slab_dir(&ns[1].image))
-        .unwrap()
-        .shard_path(rid(2), slab_id, s2_idx);
+    let node2_slot_off = {
+        let mut sb_buf = [0u8; volume::PAGE_BYTES];
+        let mut f = fs::File::open(&ns[1].image).unwrap();
+        f.read_exact(&mut sb_buf).unwrap();
+        volume::block_container::BlockSuperblock::decode(&sb_buf)
+            .unwrap()
+            .slab_region
+            .offset
+    };
+    let _ = s2_idx;
     flip_shard_byte(
-        &node2_slab_path,
-        stripes[0].shard_disk_offsets[s2_pos].unwrap() + 17,
+        &ns[1].image,
+        node2_slot_off + stripes[0].shard_disk_offsets[s2_pos].unwrap() + 17,
     );
     let h = adm1.trigger_reconcile().unwrap();
     assert!(
@@ -669,7 +653,13 @@ fn three_node_daemon_mtls_quorum_sigkill_catchup_rs_bitrot_heal_and_auth() {
             .read(access, 0, &mut got)
             .unwrap();
         assert_eq!(got, exp);
-        assert!(find_shard(&node_slab_dir(&f.image)).is_some());
+        assert!(
+            !off.raw_store()
+                .block_container()
+                .slab_region()
+                .list_shards()
+                .is_empty()
+        );
     }
 }
 
@@ -946,23 +936,19 @@ fn tier2_auto_seal_orphan_gc_real_tcp_and_prometheus_metrics() {
             .unwrap();
     let oframe = SlabFabric::encode_stripe_frame(&stripes1[0]).unwrap();
     primary
-        .local_transport()
-        .unwrap()
+        .local_backend()
+        .block_transport()
         .append_stripe(rid(1), orphan_slab, 0, &oseg_hdr, &oframe, &obytes)
         .unwrap();
 
     let fidx = (vp.replica[15] - 2) as usize;
-    let v_path = fols[fidx]
-        .as_ref()
+    let o_bytes = primary
+        .raw_store()
         .unwrap()
-        .local_transport()
-        .unwrap()
-        .shard_path(ReplicaId(vp.replica), slab_id, vp.index);
-    let o_path = primary
-        .local_transport()
-        .unwrap()
-        .shard_path(rid(1), orphan_slab, 0);
-    let o_bytes = fs::metadata(&o_path).unwrap().len();
+        .block_container()
+        .slab_region()
+        .slot_written_bytes(orphan_slab.0, 0)
+        .unwrap();
     let expected_reclaimed = u64::from(stripes1[0].header.shard_bytes) + o_bytes;
 
     fols[fidx].take().unwrap().shutdown().unwrap();
@@ -986,7 +972,24 @@ fn tier2_auto_seal_orphan_gc_real_tcp_and_prometheus_metrics() {
         ),
         (1, 1)
     );
-    assert!(!v_path.exists() && !o_path.exists());
+    assert!(
+        fols[fidx]
+            .as_ref()
+            .unwrap()
+            .raw_store()
+            .unwrap()
+            .block_container()
+            .slab_region()
+            .slot_written_bytes(slab_id.0, vp.index)
+            .is_none()
+            && primary
+                .raw_store()
+                .unwrap()
+                .block_container()
+                .slab_region()
+                .slot_written_bytes(orphan_slab.0, 0)
+                .is_none()
+    );
     assert_eq!(
         primary
             .slab_fabric()

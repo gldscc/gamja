@@ -12,15 +12,11 @@ use pool::{
     MicroStoreShard, SealWormSnapshotReq, WormLockStore, WormObjectInput,
     quota_ilm::is_internal_system_key,
 };
-use std::sync::Arc;
 use transport::{RestoreWormRequest, SealWormRequest};
 
 impl AgentShieldRpc {
     fn worm_store_for_shard(shard: &MicroStoreShard) -> WormLockStore {
-        WormLockStore::with_slab(
-            Arc::clone(&shard.store),
-            Arc::clone(shard.pool.blob().slab()),
-        )
+        shard.worm_lock_store()
     }
 
     fn primary_worm_store(&self) -> Result<WormLockStore> {

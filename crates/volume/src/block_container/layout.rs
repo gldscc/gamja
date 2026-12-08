@@ -23,7 +23,7 @@ const MEDIUM_DEVICE_BYTES: u64 = 64 * 1024 * 1024;
 const LARGE_DEVICE_BYTES: u64 = 256 * 1024 * 1024;
 const GIB_BYTES: u64 = 1024 * 1024 * 1024;
 const MIN_BTREE_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_BTREE_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+const MAX_BTREE_BYTES: u64 = 8 * 1024 * 1024 * 1024 * 1024;
 const SMALL_RING_BYTES: u64 = 512 * 1024;
 const SMALL_APPROVAL_LANE_BYTES: u64 = 1280 * 1024;
 const MEDIUM_WAL_LANE_BYTES: u64 = 8 * 1024 * 1024;
@@ -127,7 +127,7 @@ pub fn compute_layout(capacity: u64, slab_slot_bytes: Option<u64>) -> Result<Blo
             explicit
         }
         None if capacity >= LARGE_DEVICE_BYTES => SEGMENT_BYTES,
-        None if capacity >= MEDIUM_DEVICE_BYTES => MEDIUM_SLAB_SLOT_BYTES,
+        None if capacity >= 32 * 1024 * 1024 => MEDIUM_SLAB_SLOT_BYTES,
         None => SMALL_SLAB_SLOT_BYTES,
     };
 
@@ -151,6 +151,20 @@ pub fn compute_layout(capacity: u64, slab_slot_bytes: Option<u64>) -> Result<Blo
         [LARGE_WAL_LANE_BYTES; 4]
     } else if capacity >= LARGE_DEVICE_BYTES {
         [MEDIUM_WAL_LANE_BYTES; 4]
+    } else if capacity >= MEDIUM_DEVICE_BYTES {
+        [
+            8 * SMALL_RING_BYTES,
+            8 * SMALL_RING_BYTES,
+            8 * SMALL_RING_BYTES,
+            SMALL_RING_BYTES,
+        ]
+    } else if capacity >= 32 * 1024 * 1024 {
+        [
+            4 * SMALL_RING_BYTES,
+            SMALL_APPROVAL_LANE_BYTES,
+            SMALL_APPROVAL_LANE_BYTES,
+            SMALL_RING_BYTES,
+        ]
     } else {
         [
             SMALL_RING_BYTES,
@@ -175,7 +189,19 @@ pub fn compute_layout(capacity: u64, slab_slot_bytes: Option<u64>) -> Result<Blo
     };
 
     let btree_offset = wal_region.end();
-    let target_btree = (capacity / 8).clamp(MIN_BTREE_BYTES, MAX_BTREE_BYTES);
+    let target_btree = if capacity >= GIB_BYTES {
+        (capacity / 8).clamp(MIN_BTREE_BYTES, MAX_BTREE_BYTES)
+    } else if capacity > LARGE_DEVICE_BYTES {
+        (capacity / 2).clamp(MIN_BTREE_BYTES, MAX_BTREE_BYTES)
+    } else if capacity >= LARGE_DEVICE_BYTES {
+        (capacity / 8).clamp(MIN_BTREE_BYTES, MAX_BTREE_BYTES)
+    } else if capacity >= 128 * 1024 * 1024 {
+        (capacity - btree_offset - 16 * 1024 * 1024).clamp(MIN_BTREE_BYTES, MAX_BTREE_BYTES)
+    } else if capacity >= 32 * 1024 * 1024 {
+        (capacity / 2).clamp(MIN_BTREE_BYTES, MAX_BTREE_BYTES)
+    } else {
+        (capacity / 4).clamp(MIN_BTREE_BYTES, MAX_BTREE_BYTES)
+    };
     let r4_offset = if capacity >= LARGE_DEVICE_BYTES {
         let min_end = btree_offset + MIN_BTREE_BYTES;
         let min_r4 = min_end.next_multiple_of(SEGMENT_BYTES);
@@ -202,9 +228,16 @@ pub fn compute_layout(capacity: u64, slab_slot_bytes: Option<u64>) -> Result<Blo
             "insufficient capacity for B+Tree and slab regions".into(),
         ));
     }
+    let raw_btree_len = r4_offset - btree_offset;
+    let btree_len = if raw_btree_len >= crate::format::DATA_START + 4 * SEGMENT_BYTES {
+        let full_segments = (raw_btree_len - crate::format::DATA_START) / SEGMENT_BYTES;
+        crate::format::DATA_START + full_segments * SEGMENT_BYTES
+    } else {
+        raw_btree_len
+    };
     let btree_region = RegionBounds {
         offset: btree_offset,
-        len: r4_offset - btree_offset,
+        len: btree_len,
     };
     let slab_region = RegionBounds {
         offset: r4_offset,

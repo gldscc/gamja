@@ -39,3 +39,23 @@ pub use services::{
     ObjectScopeResolver, ObjectServices, ReplicationPlaneServices,
 };
 pub use table::{TableServices, TableSplitPort};
+
+/// Extract and validate optional mTLS-propagated verified caller principal (`x-gamja-principal`).
+pub(crate) fn extract_caller_principal(
+    headers: &hyper::HeaderMap,
+) -> model::Result<Option<String>> {
+    let mut vals = headers.get_all(contracts::headers::PRINCIPAL).iter();
+    let Some(first) = vals.next() else {
+        return Ok(None);
+    };
+    if vals.next().is_some() {
+        return Err(model::Error::InvalidArgument(
+            "duplicate x-gamja-principal header".into(),
+        ));
+    }
+    let raw = first
+        .to_str()
+        .map_err(|_| model::Error::InvalidArgument("invalid x-gamja-principal header".into()))?;
+    contracts::shield::validate_caller_principal(raw)?;
+    Ok(Some(raw.to_owned()))
+}

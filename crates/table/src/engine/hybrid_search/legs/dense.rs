@@ -135,8 +135,10 @@ fn score_dense_prefilter_exact(
         };
         if check_vec_delta {
             let vd_key = keys::vec_delta_key(ctx.table_id, vidx_id, &key)?;
-            if let Some(raw_vd) = ctx.snap.get(&vd_key)? {
-                if decode_vec_delta_into(&raw_vd, dim, vec_buf)? {
+            if let Some(present) = ctx.snap.get_with(&vd_key, |raw_vd| {
+                decode_vec_delta_into(raw_vd, dim, vec_buf)
+            })? {
+                if present {
                     scored.push((u64::from(doc_id), metric.distance(input.query, vec_buf)));
                 }
                 continue;
@@ -145,8 +147,7 @@ fn score_dense_prefilter_exact(
         if spfresh_opt.is_some() {
             let comp_key = key.encode_composite_key()?;
             let map_key = keys::spfresh_map_key(ctx.table_id, vidx_id, &comp_key)?;
-            if let Some(raw_map) = ctx.snap.get(&map_key)? {
-                let entry = SpfreshMapEntry::decode(&raw_map)?;
+            if let Some(entry) = ctx.snap.get_with(&map_key, SpfreshMapEntry::decode)? {
                 spfresh_pending.push((u64::from(doc_id), entry.list_id, entry.record_id));
             }
         }

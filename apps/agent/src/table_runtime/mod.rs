@@ -5,8 +5,10 @@ mod auto_rag;
 mod branch_ops;
 mod bridge;
 mod embedder;
+mod gsi_router;
 mod metrics;
 mod platform;
+mod split_ops;
 mod workers;
 
 pub use auto_rag::{
@@ -15,10 +17,14 @@ pub use auto_rag::{
 };
 pub use bridge::PoolDurabilityBridge;
 pub use embedder::HttpChunkEmbedder;
+pub use gsi_router::{
+    ClusterGsiPartitionRouter, DynamicGsiPartitionRouter, GsiPartitionRouter, GsiPartitionTarget,
+    LocalPartitionRouter, RoutedGsiRecordSink,
+};
 pub use metrics::{TableRuntimeMetrics, TableRuntimeMetricsSnapshot};
+pub use workers::GsiRecordSink;
 #[cfg(test)]
 pub use workers::NoopGsiRecordSink;
-pub use workers::{GsiRecordSink, LocalGsiRecordSink};
 
 use crate::catalog::Catalog;
 use crate::runtime::ActiveMaintenanceTracker;
@@ -27,25 +33,25 @@ use contracts::{
     auto_rag::{AutoRagDlqEntry, AutoRagPolicy, AutoRagStatusReply},
     replication::ReplicaGroupId,
     table::{
-        AbortTransactReq, AckCdcReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
-        CommitTransactReq, CompactVectorsReq, CompactVectorsResp, DeleteItemReq, DeleteItemResp,
-        GetItemReq, GetItemResp, HybridQueryReq, HybridQueryResp, MultiVectorQueryReq,
-        MultiVectorQueryResp, PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionId,
-        PartitionRange, PollCdcReq, PollCdcResp, PrepareTransactReq, PrepareTransactResp,
-        PutItemReq, PutItemResp, QueryReq, QueryResp, ScanReq, ScanResp, StreamConsumerPort,
-        TableConflict, TableId, TableMetricsSnapshot, TableName, TablePort, TableSchema,
-        TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp, VectorQueryReq,
-        VectorQueryResp, VectorSearchPort,
+        AbortTransactReq, AckCdcReq, ApplyGsiBatchReq, BatchGetReq, BatchGetResp, BatchWriteReq,
+        BatchWriteResp, CommitTransactReq, CompactVectorsReq, CompactVectorsResp, DeleteItemReq,
+        DeleteItemResp, GetItemReq, GetItemResp, HybridQueryReq, HybridQueryResp,
+        MultiVectorQueryReq, MultiVectorQueryResp, PartitionDirectoryPort,
+        PartitionDirectorySnapshot, PartitionId, PartitionRange, PollCdcReq, PollCdcResp,
+        PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp, QueryReq, QueryResp,
+        ScanReq, ScanResp, StreamConsumerPort, TableId, TableMetricsSnapshot, TableName, TablePort,
+        TableSchema, TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
+        VectorQueryReq, VectorQueryResp, VectorSearchPort,
     },
 };
-use model::{Error, Result};
+use model::Result;
 use pool::approval::Runtime;
 use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
 use table::engine::{TableEngine, codec::SplitFenceState};
-use transport::{TableSplitPort, TableTelemetryMetrics};
+use transport::TableTelemetryMetrics;
 use volume::Store;
 
 /// Scheduling and batching parameters for agent-hosted table background workers.
@@ -95,18 +101,20 @@ pub struct TableRuntime {
 }
 
 impl TableRuntime {
-    /// Opens a `TableRuntime` backed by `store` and Tier 1 `runtime`, wired with a real
-    /// storage-backed [`LocalGsiRecordSink`] for async GSI materialization.
+    /// Opens a `TableRuntime` backed by `store` and Tier 1 `runtime`, wired with a
+    /// partition-aware [`RoutedGsiRecordSink`] for async GSI materialization.
     pub fn open(
         store: Arc<Store>,
         runtime: Arc<Runtime>,
         config: TableRuntimeConfig,
     ) -> Result<Arc<Self>> {
+        let pid = config.partition_id;
+        let gid = config.group_id;
         Self::open_with_maintenance(
             store,
             runtime,
             config,
-            |engine| Arc::new(LocalGsiRecordSink::new(engine)),
+            move |engine| Arc::new(RoutedGsiRecordSink::local(engine, pid, gid)),
             None,
         )
     }
@@ -177,7 +185,7 @@ impl TableRuntime {
     {
         config.partition_id.validate()?;
         config.group_id.validate()?;
-        let bridge = Arc::new(PoolDurabilityBridge::for_store(runtime.clone(), &store));
+        let bridge = Arc::new(PoolDurabilityBridge::new(runtime.clone()));
         let engine = TableEngine::with_bridge(Arc::clone(&store), bridge.clone(), slab_port)
             .with_partition_id(config.partition_id)?;
         let gsi_sink = make_gsi_sink(engine.clone());
@@ -203,6 +211,14 @@ impl TableRuntime {
 
     pub fn auto_rag(&self) -> &Arc<AutoRagRuntime> {
         &self.auto_rag
+    }
+
+    pub fn set_cdc_stream_enabled(&self, table_id: TableId, enabled: bool) -> Result<()> {
+        self.timed_write(|| self.engine.set_cdc_stream_enabled(table_id, enabled))
+    }
+
+    pub fn is_cdc_stream_enabled(&self, table_id: TableId) -> Result<bool> {
+        self.timed_read(|| self.engine.is_cdc_stream_enabled(table_id))
     }
 
     pub fn attach_auto_rag_objects(&self, catalog: Arc<Catalog>, objects: Arc<dyn ObjectService>) {
@@ -314,7 +330,7 @@ impl TableRuntime {
         self.engine.split_state(table_id)
     }
 
-    fn timed_read<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    pub(super) fn timed_read<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
         let started = Instant::now();
         let res = f();
         self.metrics
@@ -322,7 +338,7 @@ impl TableRuntime {
         res
     }
 
-    fn timed_write<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    pub(super) fn timed_write<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
         let started = Instant::now();
         let res = f();
         self.metrics
@@ -453,6 +469,10 @@ impl StreamConsumerPort for TableRuntime {
     fn ack_cdc(&self, req: &AckCdcReq) -> Result<()> {
         self.timed_write(|| self.engine.ack_cdc(req))
     }
+
+    fn apply_gsi_batch(&self, req: &ApplyGsiBatchReq) -> Result<()> {
+        self.timed_write(|| self.engine.apply_gsi_batch(req))
+    }
 }
 
 impl PartitionDirectoryPort for TableRuntime {
@@ -499,121 +519,5 @@ impl PartitionDirectoryPort for TableRuntime {
             .get_table_schema(table_id)
             .ok()
             .map(|s| s.is_platform_managed())
-    }
-}
-
-impl TableSplitPort for TableRuntime {
-    fn find_median_split_key(
-        &self,
-        table_id: TableId,
-        start_pk: &[u8],
-        end_pk: Option<&[u8]>,
-    ) -> Result<Option<Vec<u8>>> {
-        self.runtime.require_healthy()?;
-        self.timed_read(|| {
-            self.engine
-                .find_median_split_key(table_id, start_pk, end_pk)
-        })
-    }
-
-    fn export_range_snapshot(
-        &self,
-        table_id: TableId,
-        start_pk: &[u8],
-        end_pk: Option<&[u8]>,
-    ) -> Result<Vec<u8>> {
-        self.runtime.require_healthy()?;
-        self.timed_read(|| {
-            self.engine
-                .export_range_snapshot(table_id, start_pk, end_pk)
-        })
-    }
-
-    fn export_range_snapshot_page(
-        &self,
-        table_id: TableId,
-        start_pk: &[u8],
-        end_pk: Option<&[u8]>,
-        after_key: Option<&[u8]>,
-        max_page_bytes: usize,
-    ) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
-        self.runtime.require_healthy()?;
-        self.timed_read(|| {
-            self.engine.export_range_snapshot_page(
-                table_id,
-                start_pk,
-                end_pk,
-                after_key,
-                max_page_bytes,
-            )
-        })
-    }
-
-    fn import_range_snapshot(&self, bytes: &[u8]) -> Result<usize> {
-        let res = self.timed_write(|| self.engine.import_range_snapshot(bytes));
-        if res.is_ok() {
-            self.metrics.refresh_inventory(&self.engine);
-        }
-        res
-    }
-
-    fn seal_split_range(
-        &self,
-        table_id: TableId,
-        start_pk: &[u8],
-        end_pk: Option<&[u8]>,
-    ) -> Result<u64> {
-        let res = self.timed_write(|| self.engine.seal_split_range(table_id, start_pk, end_pk));
-        if res.is_ok() {
-            self.metrics.record_split();
-        }
-        res
-    }
-
-    fn purge_fenced_out_split_range(
-        &self,
-        table_id: TableId,
-        keep_start_pk: &[u8],
-        keep_end_pk: Option<&[u8]>,
-    ) -> Result<u64> {
-        let res = self.timed_write(|| {
-            self.engine
-                .purge_fenced_out_split_range(table_id, keep_start_pk, keep_end_pk)
-        });
-        if res.is_ok() {
-            self.metrics.refresh_inventory(&self.engine);
-        }
-        res
-    }
-
-    fn sync_table_schema(&self, schema: &TableSchema) -> Result<()> {
-        schema.validate()?;
-        self.runtime.require_healthy()?;
-        match self.engine.get_table_schema(schema.id) {
-            Ok(existing) => {
-                if *existing == *schema {
-                    return Ok(());
-                }
-                return Err(TableConflict::TableSchemaMismatch.into());
-            }
-            Err(Error::NotFound) => {}
-            Err(err) => return Err(err),
-        }
-        match self.create_table(schema) {
-            Ok(()) => Ok(()),
-            Err(Error::Conflict(msg)) => match self.engine.get_table_schema(schema.id) {
-                Ok(existing) if *existing == *schema => Ok(()),
-                _ => Err(Error::Conflict(msg)),
-            },
-            Err(err) => Err(err),
-        }
-    }
-
-    fn drop_table_schema(&self, table_id: TableId) -> Result<()> {
-        table_id.validate()?;
-        match self.delete_table(table_id) {
-            Ok(()) | Err(Error::NotFound) => Ok(()),
-            Err(err) => Err(err),
-        }
     }
 }

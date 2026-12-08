@@ -248,7 +248,7 @@ mod tests {
         {
             let dir = tempfile::tempdir()?;
             let paths = ["control", "payload", "idle"].map(|name| dir.path().join(name));
-            let mut group = Group::create_image(&paths[0], format::minimum_capacity())?;
+            let mut group = Group::create_image(&paths[0], 16 << 20)?;
             group.join_image(&paths[1], 1 << 20)?;
             group.join_image(&paths[2], 1 << 20)?;
 
@@ -257,6 +257,18 @@ mod tests {
             let before = group.io_events();
             group.commit_app_data(Some(control))?;
             assert_eq!(group.io_events() - before, 5);
+            // Exhaust remaining tail on device 0 so subsequent metadata pages route to device 1.
+            let rem0 = (group.devices[0].capacity - group.devices[0].tail) as usize;
+            if rem0 > 0 {
+                let _ = group.append_bytes(&vec![0u8; rem0.saturating_sub(PAGE_BYTES)])?;
+                group.commit(Some(control))?;
+            }
+            group.devices[0].tail = group.devices[0].capacity;
+            group.devices[0].metadata = None;
+            group.devices[0].data = None;
+            group.committed.members[0].tail = group.devices[0].capacity;
+            group.committed.members[0].metadata = None;
+            group.committed.members[0].data = None;
 
             let payload = group.append_page(&[2; PAGE_BYTES])?;
             assert_eq!(payload.device, 1);
@@ -295,7 +307,8 @@ mod tests {
         // 2. Banked recovery falls back to previous cut if both new witness pages are torn, and repairs only an invalid copy.
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("banked.img");
-        let mut group = Group::create_image(&path, 1024 * 1024)?;
+        let mut group = Group::create_image(&path, 16 << 20)?;
+        let btree_base = group.block_container().btree_window().0;
         let old = group.append_page(&[1; PAGE_BYTES])?;
         group.commit_app_data(Some(old))?;
         let next_bank = format::WITNESS_BANKS[1 - group.root_slot];
@@ -308,7 +321,7 @@ mod tests {
         drop(group);
         let file = std::fs::OpenOptions::new().write(true).open(&path)?;
         for offset in next_bank {
-            file.write_all_at(&[0xff; 777], offset)?;
+            file.write_all_at(&[0xff; 777], btree_base + offset)?;
         }
         direct_io::sync_raw_file(&file)?;
         let mut group = Group::open(std::slice::from_ref(&path))?;
@@ -319,7 +332,7 @@ mod tests {
         drop(group);
 
         for offset in [first, second] {
-            file.write_all_at(&[0; PAGE_BYTES], offset)?;
+            file.write_all_at(&[0; PAGE_BYTES], btree_base + offset)?;
             direct_io::sync_raw_file(&file)?;
             let group = Group::open(std::slice::from_ref(&path))?;
             assert_eq!(group.root(), Some(newest));
@@ -346,7 +359,8 @@ mod tests {
         for fault in faults {
             let directory = tempfile::tempdir().unwrap();
             let path = directory.path().join("banked.img");
-            let mut group = Group::create_image(&path, 1024 * 1024).unwrap();
+            let mut group = Group::create_image(&path, 16 << 20).unwrap();
+            let btree_base = group.block_container().btree_window().0;
             let old = group.append_page(&[1; PAGE_BYTES]).unwrap();
             group.commit_app_data(Some(old)).unwrap();
             let previous = format::WITNESS_BANKS[group.root_slot];
@@ -371,7 +385,7 @@ mod tests {
             let file = std::fs::File::open(&path).unwrap();
             for offset in previous {
                 let mut bytes = [0; PAGE_BYTES];
-                file.read_exact_at(&mut bytes, offset).unwrap();
+                file.read_exact_at(&mut bytes, btree_base + offset).unwrap();
                 assert_eq!(
                     Witness::decode(&bytes).unwrap(),
                     previous_proof,

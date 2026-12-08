@@ -17,7 +17,7 @@ use contracts::{
         QueryReq, QueryResp, ReturnValues, ScanReq, ScanResp, TableId, TableMetricsSnapshot,
         TableName, TablePort, TableSchema, TransactWriteReq, TransactWriteResp, UpdateItemReq,
         UpdateItemResp,
-        platform_specs::{s3_buckets_spec, s3_parts_spec, s3_uploads_spec},
+        platform_specs::{s3_multipart_spec, s3_parts_spec, s3_uploads_spec},
     },
     test_support::MemTable,
 };
@@ -44,7 +44,7 @@ impl PoolTables {
     fn open(p: &pool::Pool) -> Arc<Self> {
         let objects = p.tenant_protocol_objects("s3-test-tables").unwrap();
         let inner = MemTable::new();
-        let specs = [s3_buckets_spec(), s3_uploads_spec(), s3_parts_spec()];
+        let specs = [s3_multipart_spec(), s3_uploads_spec(), s3_parts_spec()];
         inner
             .ensure_platform_tables(&EnsurePlatformTablesRequest {
                 tables: specs.to_vec(),
@@ -75,7 +75,7 @@ impl PoolTables {
         let dump: Vec<(String, Vec<contracts::table::Item>)> =
             serde_json::from_slice(&raw).unwrap();
         let fresh = MemTable::new();
-        let specs = [s3_buckets_spec(), s3_uploads_spec(), s3_parts_spec()];
+        let specs = [s3_multipart_spec(), s3_uploads_spec(), s3_parts_spec()];
         fresh
             .ensure_platform_tables(&EnsurePlatformTablesRequest {
                 tables: specs.to_vec(),
@@ -104,7 +104,7 @@ impl PoolTables {
     fn flush(&self) {
         let guard = self.inner.read();
         let mut dump = Vec::new();
-        for spec in [s3_buckets_spec(), s3_uploads_spec(), s3_parts_spec()] {
+        for spec in [s3_multipart_spec(), s3_uploads_spec(), s3_parts_spec()] {
             let Ok(schema) = guard.get_table_schema_by_name(&TableName::parse(&spec.name).unwrap())
             else {
                 continue;
@@ -395,6 +395,97 @@ pub(crate) fn in_memory_persistent_state() -> PersistentState {
     PersistentState {
         tables: mem_tables(),
         parts: Arc::new(MemPartStore::default()),
+    }
+}
+
+pub(crate) struct StaticBucketDirectory {
+    buckets: parking_lot::RwLock<BTreeMap<String, DatasetId>>,
+    next_id: std::sync::atomic::AtomicU64,
+}
+
+impl StaticBucketDirectory {
+    pub(crate) fn new(buckets: impl IntoIterator<Item = (&'static str, DatasetId)>) -> Arc<Self> {
+        let map: BTreeMap<String, DatasetId> = buckets
+            .into_iter()
+            .map(|(name, ds)| (name.to_owned(), ds))
+            .collect();
+        let max_id = map.values().map(|d| d.0).max().unwrap_or(0);
+        Arc::new(Self {
+            buckets: parking_lot::RwLock::new(map),
+            next_id: std::sync::atomic::AtomicU64::new(max_id + 1),
+        })
+    }
+
+    pub(crate) fn empty() -> Arc<Self> {
+        Self::new([])
+    }
+}
+
+impl contracts::containers::Directory for StaticBucketDirectory {
+    fn containers(
+        &self,
+        kind: contracts::containers::Kind,
+    ) -> Result<Vec<contracts::containers::Container>> {
+        if kind != contracts::containers::Kind::Bucket {
+            return Ok(Vec::new());
+        }
+        Ok(self
+            .buckets
+            .read()
+            .iter()
+            .map(|(name, ds)| contracts::containers::Container {
+                kind: contracts::containers::Kind::Bucket,
+                id: name.clone(),
+                name: name.clone(),
+                dataset: ds.0,
+                revision: 1,
+                slot: 0,
+                read_only: false,
+            })
+            .collect())
+    }
+
+    fn create(
+        &self,
+        req: contracts::containers::Create,
+    ) -> Result<contracts::containers::Container> {
+        let mut map = self.buckets.write();
+        if map.contains_key(&req.name) {
+            return Err(Error::Conflict("bucket exists".into()));
+        }
+        let id = self
+            .next_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        map.insert(req.name.clone(), DatasetId(id));
+        Ok(contracts::containers::Container {
+            kind: contracts::containers::Kind::Bucket,
+            id: req.name.clone(),
+            name: req.name,
+            dataset: id,
+            revision: 1,
+            slot: 0,
+            read_only: req.read_only,
+        })
+    }
+
+    fn delete(&self, _kind: contracts::containers::Kind, name: &str, _revision: u64) -> Result<()> {
+        self.buckets
+            .write()
+            .remove(name)
+            .map(|_| ())
+            .ok_or(Error::NotFound)
+    }
+
+    fn enter(&self, _dataset: DatasetId) -> Result<Box<dyn Send + Sync>> {
+        Ok(Box::new(()))
+    }
+
+    fn bucket(&self, name: &str) -> Result<DatasetId> {
+        self.buckets
+            .read()
+            .get(name)
+            .copied()
+            .ok_or(Error::NotFound)
     }
 }
 

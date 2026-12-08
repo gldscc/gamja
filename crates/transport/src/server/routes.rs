@@ -545,6 +545,7 @@ mod tests {
         PeerRole::GatewayRdb,
         PeerRole::GatewayLambda,
         PeerRole::CsiController,
+        PeerRole::CliAdmin,
     ];
 
     fn expected_roles_for_route(route: &RpcRoute) -> &'static [PeerRole] {

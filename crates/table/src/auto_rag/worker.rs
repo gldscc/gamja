@@ -5,8 +5,8 @@
 use crate::{
     auto_rag::{
         indexer::{
-            AutoRagIndexer, ChunkEmbedder, DEFAULT_EMBED_BATCH_SIZE, IndexObjectRequest,
-            NoopEmbedder,
+            AutoRagIndexer, AutoRagTableTarget, ChunkEmbedder, DEFAULT_EMBED_BATCH_SIZE,
+            IndexObjectRequest, NoopEmbedder,
         },
         store::{
             dlq_key, dlq_policy_prefix, encode_policy_inline, encode_stats_inline,
@@ -76,6 +76,7 @@ type CachedPolicies = Option<(u64, Arc<[AutoRagPolicy]>)>;
 #[derive(Clone)]
 pub struct AutoRagWorker {
     engine: TableEngine,
+    table_target: Arc<dyn AutoRagTableTarget>,
     embedder: Arc<dyn ChunkEmbedder>,
     fastcdc: FastCdcParams,
     embed_batch_size: usize,
@@ -86,8 +87,10 @@ pub struct AutoRagWorker {
 impl AutoRagWorker {
     /// Create a worker wired with a custom [`ChunkEmbedder`] (Mode 1 or Mode 2).
     pub fn new(engine: TableEngine, embedder: Arc<dyn ChunkEmbedder>) -> Self {
+        let table_target: Arc<dyn AutoRagTableTarget> = Arc::new(engine.clone());
         Self {
             engine,
+            table_target,
             embedder,
             fastcdc: FastCdcParams::default(),
             embed_batch_size: DEFAULT_EMBED_BATCH_SIZE,
@@ -99,6 +102,13 @@ impl AutoRagWorker {
     /// Create a Mode 1 zero-egress worker backed by [`NoopEmbedder`].
     pub fn zero_egress(engine: TableEngine) -> Self {
         Self::new(engine, Arc::new(NoopEmbedder))
+    }
+
+    /// Route target table schema lookups and chunk writes through `target` (e.g. a multi-shard
+    /// `MicroStoreTableRouter`) while storing policy/stats/idx/DLQ state on this worker's shard.
+    pub fn with_table_target(mut self, target: Arc<dyn AutoRagTableTarget>) -> Self {
+        self.table_target = target;
+        self
     }
 
     /// Override FastCDC source chunk boundaries (useful for tests and tuned corpora).
@@ -411,8 +421,12 @@ impl AutoRagWorker {
         event: &AutoRagObjectEvent,
     ) -> Result<ExecutedOutcome> {
         let prev = self.get_index_record(&policy.policy_id, &event.bucket, &event.object_key)?;
-        let indexer = AutoRagIndexer::new(&self.engine, self.embedder.as_ref(), self.fastcdc)
-            .with_embed_batch_size(self.embed_batch_size);
+        let indexer = AutoRagIndexer::new(
+            self.table_target.as_ref(),
+            self.embedder.as_ref(),
+            self.fastcdc,
+        )
+        .with_embed_batch_size(self.embed_batch_size);
         match event.kind {
             AutoRagEventKind::Put => {
                 if event.payload.is_none() && event.source_chunks.is_none() {

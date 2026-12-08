@@ -2,23 +2,28 @@
 //! `RETURNING`), `UPDATE`, `DELETE`, and `COPY FROM STDIN` / `COPY TO STDOUT`.
 
 mod constraints;
+mod copy;
 
-use super::{RdbEngine, eval_projection_row, table_eval_columns};
+use super::{
+    RdbEngine, eval_projection_row,
+    plan::{PlanExecSpec, PlanRequest, plan_table_access},
+    table_eval_columns,
+};
 use crate::{
     catalog::{DatabaseMeta, IndexMeta, TableMeta},
-    expr::{EvalContext, EvalRow, cast::cast_value, eval_expr, is_truthy},
+    expr::{EvalContext, EvalRow, cast::cast_value, eval_expr},
     sql::{
         ast::{DeleteStmt, InsertStmt, OnConflictAction, UpdateStmt},
         parse_expr_str,
     },
     storage::{
         keys::{table_row_key, table_row_prefix},
-        tuple::{collect_toast_ptrs, encode_tuple},
+        tuple::encode_tuple,
     },
 };
 use contracts::rdb::{
-    RdbColumnMeta, RdbColumnType, RdbCommandTag, RdbCopyOutResp, RdbError, RdbErrorCode,
-    RdbQueryResult, RdbResult, RdbRow, RdbSessionContext, RdbTxId, RdbValue,
+    RdbColumnMeta, RdbColumnType, RdbCommandTag, RdbError, RdbErrorCode, RdbQueryResult, RdbResult,
+    RdbRow, RdbSessionContext, RdbTxId, RdbValue,
 };
 
 pub(super) struct DmlTableCtx<'a> {
@@ -50,7 +55,8 @@ impl RdbEngine {
         let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
         let col_types: Vec<RdbColumnType> =
             tbl.columns.iter().map(|c| c.col_type.clone()).collect();
-        let (tx_id, autocommit) = self.ensure_write_tx(session, &db, tbl.table_oid)?;
+        let (tx_id, autocommit) = self.ensure_write_tx(session, &db)?;
+        let cp = self.checkpoint_if_explicit_tx(tx_id, autocommit)?;
         let dctx = DmlTableCtx {
             tx_id,
             db: &db,
@@ -60,7 +66,7 @@ impl RdbEngine {
             indexes: &indexes,
         };
         let res = self.exec_insert_in_tx(session, &dctx, &stmt, params);
-        self.finalize_write_tx(tx_id, autocommit, res).await
+        self.finalize_write_tx(tx_id, autocommit, cp, res).await
     }
 
     fn exec_insert_in_tx(
@@ -208,7 +214,7 @@ impl RdbEngine {
             .map_err(RdbError::from_model_error)?;
             self.tx_manager.with_tx_mut(dctx.tx_id, |tx| {
                 tx.stage_put(row_key.clone(), enc.bytes.clone());
-                tx.allocated_toast.extend(enc.allocated_toast_ptrs);
+                tx.allocated_toast.track_batch(&enc.allocated_toast_ptrs);
                 Ok(())
             })?;
             self.write_index_entries_in_tx(dctx, &pk_bytes, &values)?;
@@ -247,7 +253,8 @@ impl RdbEngine {
         let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
         let col_types: Vec<RdbColumnType> =
             tbl.columns.iter().map(|c| c.col_type.clone()).collect();
-        let (tx_id, autocommit) = self.ensure_write_tx(session, &db, tbl.table_oid)?;
+        let (tx_id, autocommit) = self.ensure_write_tx(session, &db)?;
+        let cp = self.checkpoint_if_explicit_tx(tx_id, autocommit)?;
         let dctx = DmlTableCtx {
             tx_id,
             db: &db,
@@ -259,7 +266,38 @@ impl RdbEngine {
 
         let res = (|| {
             let prefix = table_row_prefix(root_db_id, tbl.table_oid);
-            let rows = self.scan_table_rows_in_tx(Some(tx_id), &db, root_db_id, &tbl, None)?;
+            let plan = plan_table_access(&PlanRequest {
+                root_db_id,
+                tbl: &tbl,
+                alias: stmt.alias.as_deref(),
+                indexes: &indexes,
+                selection: stmt.selection.as_ref(),
+                order_by: &[],
+                limit: None,
+                allow_vector_topk: false,
+                session,
+                params,
+                region: &self.config.region,
+            })?;
+            let mut filter_outbox = Vec::new();
+            let rows = self.execute_access_plan(
+                &plan,
+                &PlanExecSpec {
+                    tx_id: Some(tx_id),
+                    db: &db,
+                    root_db_id,
+                    tbl: &tbl,
+                    alias: stmt.alias.as_deref(),
+                    as_of: None,
+                    filter: stmt.selection.as_ref(),
+                    skip_offset: 0,
+                    take_limit: None,
+                    session,
+                    params,
+                },
+                &mut filter_outbox,
+            )?;
+            self.stage_outbox_in_tx(tx_id, filter_outbox)?;
             let eval_cols = table_eval_columns(&tbl, stmt.alias.as_deref());
             let mut affected = 0u64;
             let mut ret_cols = Vec::new();
@@ -270,20 +308,6 @@ impl RdbEngine {
                     columns: &eval_cols,
                     values: &old_vals,
                 };
-                if let Some(pred) = &stmt.selection {
-                    let mut outbox = Vec::new();
-                    let mut ctx = EvalContext {
-                        session,
-                        params,
-                        region: &self.config.region,
-                        outbox: &mut outbox,
-                    };
-                    let matched = is_truthy(&eval_expr(pred, &erow, &mut ctx)?);
-                    self.stage_outbox_in_tx(tx_id, outbox)?;
-                    if !matched {
-                        continue;
-                    }
-                }
                 let mut new_vals = old_vals.clone();
                 let mut outbox = Vec::new();
                 for (col_name, expr) in &stmt.assignments {
@@ -336,7 +360,7 @@ impl RdbEngine {
                 tx_id: session.tx_id,
             })
         })();
-        self.finalize_write_tx(tx_id, autocommit, res).await
+        self.finalize_write_tx(tx_id, autocommit, cp, res).await
     }
 
     pub(super) async fn exec_delete(
@@ -350,7 +374,8 @@ impl RdbEngine {
         let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
         let col_types: Vec<RdbColumnType> =
             tbl.columns.iter().map(|c| c.col_type.clone()).collect();
-        let (tx_id, autocommit) = self.ensure_write_tx(session, &db, tbl.table_oid)?;
+        let (tx_id, autocommit) = self.ensure_write_tx(session, &db)?;
+        let cp = self.checkpoint_if_explicit_tx(tx_id, autocommit)?;
         let dctx = DmlTableCtx {
             tx_id,
             db: &db,
@@ -362,37 +387,48 @@ impl RdbEngine {
 
         let res = (|| {
             let prefix = table_row_prefix(root_db_id, tbl.table_oid);
-            let rows = self.scan_table_rows_in_tx(Some(tx_id), &db, root_db_id, &tbl, None)?;
+            let plan = plan_table_access(&PlanRequest {
+                root_db_id,
+                tbl: &tbl,
+                alias: stmt.alias.as_deref(),
+                indexes: &indexes,
+                selection: stmt.selection.as_ref(),
+                order_by: &[],
+                limit: None,
+                allow_vector_topk: false,
+                session,
+                params,
+                region: &self.config.region,
+            })?;
+            let mut filter_outbox = Vec::new();
+            let rows = self.execute_access_plan(
+                &plan,
+                &PlanExecSpec {
+                    tx_id: Some(tx_id),
+                    db: &db,
+                    root_db_id,
+                    tbl: &tbl,
+                    alias: stmt.alias.as_deref(),
+                    as_of: None,
+                    filter: stmt.selection.as_ref(),
+                    skip_offset: 0,
+                    take_limit: None,
+                    session,
+                    params,
+                },
+                &mut filter_outbox,
+            )?;
+            self.stage_outbox_in_tx(tx_id, filter_outbox)?;
             let eval_cols = table_eval_columns(&tbl, stmt.alias.as_deref());
             let mut affected = 0u64;
             let mut ret_cols = Vec::new();
             let mut ret_rows = Vec::new();
 
             for (row_key, raw_bytes, old_vals) in rows {
-                let erow = EvalRow {
-                    columns: &eval_cols,
-                    values: &old_vals,
-                };
-                if let Some(pred) = &stmt.selection {
-                    let mut outbox = Vec::new();
-                    let mut ctx = EvalContext {
-                        session,
-                        params,
-                        region: &self.config.region,
-                        outbox: &mut outbox,
-                    };
-                    let matched = is_truthy(&eval_expr(pred, &erow, &mut ctx)?);
-                    self.stage_outbox_in_tx(tx_id, outbox)?;
-                    if !matched {
-                        continue;
-                    }
-                }
                 let pk_bytes = row_key[prefix.len()..].to_vec();
-                let old_ptrs = collect_toast_ptrs(&raw_bytes, &col_types)
-                    .map_err(RdbError::from_model_error)?;
+                let _ = raw_bytes;
                 self.tx_manager.with_tx_mut(tx_id, |tx| {
                     tx.stage_delete(row_key.clone());
-                    tx.retired_toast.extend(old_ptrs);
                     Ok(())
                 })?;
                 self.delete_index_entries_in_tx(&dctx, &pk_bytes, &old_vals)?;
@@ -418,93 +454,13 @@ impl RdbEngine {
                 tx_id: session.tx_id,
             })
         })();
-        self.finalize_write_tx(tx_id, autocommit, res).await
-    }
-
-    pub(super) async fn exec_copy_in(
-        &self,
-        session: &RdbSessionContext,
-        schema: Option<String>,
-        table: String,
-        columns: Option<Vec<String>>,
-        delimiter: char,
-        payload: &[u8],
-    ) -> RdbResult<RdbQueryResult> {
-        let text = std::str::from_utf8(payload)
-            .map_err(|_| RdbError::invalid_text_rep("COPY payload must be valid UTF-8"))?;
-        let mut rows = Vec::new();
-        for line in text.lines() {
-            if line.is_empty() || line == "\\." {
-                continue;
-            }
-            let fields: Vec<crate::sql::ast::Expr> = line
-                .split(delimiter)
-                .map(|field| {
-                    if field == "\\N" {
-                        crate::sql::ast::Expr::Literal(RdbValue::Null)
-                    } else {
-                        crate::sql::ast::Expr::Literal(RdbValue::Text(field.to_owned()))
-                    }
-                })
-                .collect();
-            rows.push(fields);
-        }
-        let insert = InsertStmt {
-            schema,
-            table,
-            columns,
-            rows,
-            on_conflict: None,
-            returning: Vec::new(),
-        };
-        let mut res = self.exec_insert(session, insert, &[]).await?;
-        res.command_tag = RdbCommandTag::Copy(res.rows_affected);
-        Ok(res)
-    }
-
-    pub(super) fn exec_copy_out(
-        &self,
-        session: &RdbSessionContext,
-        schema: Option<String>,
-        table: String,
-        columns: Option<Vec<String>>,
-        delimiter: char,
-    ) -> RdbResult<RdbCopyOutResp> {
-        let (db, tbl, _) = self.resolve_table_and_indexes(session, schema.as_deref(), &table)?;
-        let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
-        let col_indices: Vec<usize> = match columns {
-            Some(names) => names
-                .iter()
-                .map(|n| {
-                    tbl.column_index(n).ok_or_else(|| {
-                        RdbError::undefined_column(format!("column \"{n}\" does not exist"))
-                    })
-                })
-                .collect::<RdbResult<Vec<_>>>()?,
-            None => (0..tbl.columns.len()).collect(),
-        };
-        let rows =
-            self.scan_table_rows_in_tx(session.tx_id, &db, root_db_id, &tbl, session.as_of)?;
-        let mut out = String::new();
-        for (_, _, vals) in &rows {
-            let line: Vec<String> = col_indices
-                .iter()
-                .map(|&i| vals[i].to_pg_text().unwrap_or_else(|| "\\N".into()))
-                .collect();
-            out.push_str(&line.join(&delimiter.to_string()));
-            out.push('\n');
-        }
-        Ok(RdbCopyOutResp {
-            payload: out.into_bytes(),
-            rows_exported: rows.len() as u64,
-        })
+        self.finalize_write_tx(tx_id, autocommit, cp, res).await
     }
 
     fn ensure_write_tx(
         &self,
         session: &RdbSessionContext,
         db: &DatabaseMeta,
-        table_oid: u32,
     ) -> RdbResult<(RdbTxId, bool)> {
         if session.read_only {
             return Err(RdbError::new(
@@ -525,36 +481,67 @@ impl RdbEngine {
             Ok((tx_id, false))
         } else {
             let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
-            let store = self.store_for_table(root_db_id, table_oid)?;
-            let tx_id = self.tx_manager.begin(
-                db.name.clone(),
-                db.branch_id.clone(),
-                session.isolation,
-                false,
+            let store = self.store_for_database(root_db_id)?;
+            let durability = self
+                .store_router
+                .durability_for_store(&store)
+                .map_err(RdbError::from_model_error)?;
+            let tx_id = self.tx_manager.begin(crate::mvcc::BeginTxParams {
+                database: db.name.clone(),
+                branch: db.branch_id.clone(),
+                isolation: session.isolation,
+                read_only: false,
                 store,
-            );
+                slab: std::sync::Arc::clone(&self.slab),
+                durability,
+            })?;
             Ok((tx_id, true))
         }
+    }
+
+    fn checkpoint_if_explicit_tx(
+        &self,
+        tx_id: RdbTxId,
+        autocommit: bool,
+    ) -> RdbResult<Option<crate::mvcc::StatementCheckpoint>> {
+        if autocommit {
+            return Ok(None);
+        }
+        let cp = self
+            .tx_manager
+            .with_tx_mut(tx_id, |tx| Ok(tx.checkpoint_statement()))?;
+        Ok(Some(cp))
     }
 
     async fn finalize_write_tx(
         &self,
         tx_id: RdbTxId,
         autocommit: bool,
+        cp: Option<crate::mvcc::StatementCheckpoint>,
         result: RdbResult<RdbQueryResult>,
     ) -> RdbResult<RdbQueryResult> {
         match result {
             Ok(res) => {
                 if autocommit {
                     self.tx_manager
-                        .commit(tx_id, self.slab.as_ref(), self.sqs.as_ref())
+                        .commit(
+                            tx_id,
+                            self.slab.as_ref(),
+                            self.sqs.as_ref(),
+                            &self.vector_indexes,
+                        )
                         .await?;
                 }
                 Ok(res)
             }
             Err(err) => {
                 if autocommit {
-                    let _ = self.tx_manager.rollback(tx_id, self.slab.as_ref());
+                    let _ = self.tx_manager.rollback(tx_id);
+                } else if let Some(checkpoint) = cp {
+                    let _ = self.tx_manager.with_tx_mut(tx_id, |tx| {
+                        tx.restore_statement(checkpoint);
+                        Ok(())
+                    });
                 }
                 Err(err)
             }

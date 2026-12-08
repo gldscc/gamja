@@ -1,4 +1,7 @@
 {{- if and .Values.daemon.enabled .Values.idVault.enabled }}
+{{- if and (gt (int .Values.idVault.replicaCount) 1) (not (and .Values.idVault.unsealKeySecret.name .Values.idVault.unsealKeySecret.key)) }}
+{{- fail "idVault.replicaCount > 1 requires envelope auto-unseal (set idVault.unsealKeySecret.name and idVault.unsealKeySecret.key); manual Shamir unseal holds pending_shares/root_kek in pod RAM and requires replicaCount=1 or pod-targeted unseal" }}
+{{- end }}
 {{- $fullname := include "gamja.fullname" . }}
 apiVersion: apps/v1
 kind: Deployment

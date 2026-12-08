@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 //! SigV4 `CredentialProvider` with fail-closed `QuarantineSet` enforcement.
 
-use crate::shield::{GatewayShieldDetector, RecentWriterTracker};
 use contracts::iam_actions::is_read_only_s3_action;
 use gateway_kit::{
     security::SecuritySyncTracker,
@@ -13,8 +12,6 @@ use std::sync::Arc;
 pub(crate) struct GatewayCredentialProvider {
     authority: Arc<auth::Authority>,
     quarantine: Arc<contracts::QuarantineSet>,
-    writers: Arc<RecentWriterTracker>,
-    shield: Arc<GatewayShieldDetector>,
     sync_tracker: Arc<SecuritySyncTracker>,
 }
 
@@ -22,30 +19,16 @@ impl GatewayCredentialProvider {
     pub(crate) fn new(
         authority: Arc<auth::Authority>,
         quarantine: Arc<contracts::QuarantineSet>,
-        writers: Arc<RecentWriterTracker>,
-        shield: Arc<GatewayShieldDetector>,
         sync_tracker: Arc<SecuritySyncTracker>,
     ) -> Self {
         Self {
             authority,
             quarantine,
-            writers,
-            shield,
             sync_tracker,
         }
     }
 
-    fn is_quarantined_for_action(
-        &self,
-        principal: &str,
-        access_key: &str,
-        action: &str,
-        resource: &str,
-    ) -> bool {
-        let bucket = parse_s3_resource(resource).0.unwrap_or("");
-        if self.shield.is_exempt(principal, bucket) || self.shield.is_exempt(access_key, bucket) {
-            return false;
-        }
+    fn is_quarantined_for_action(&self, principal: &str, access_key: &str, action: &str) -> bool {
         is_session_quarantined(
             &self.authority,
             Some(&self.quarantine),
@@ -53,15 +36,6 @@ impl GatewayCredentialProvider {
             access_key,
             !is_read_only_s3_action(action),
         )
-    }
-
-    fn record_writer_if_mutating(&self, principal: &str, action: &str, resource: &str) {
-        if is_read_only_s3_action(action) {
-            return;
-        }
-        if let (Some(bucket), Some(key)) = parse_s3_resource(resource) {
-            self.writers.record(bucket, key, principal);
-        }
     }
 }
 
@@ -79,8 +53,6 @@ impl s3::CredentialProvider for GatewayCredentialProvider {
         let expires_at = session.credential.expires_at;
         let quarantine = Arc::clone(&self.quarantine);
         let authority = Arc::clone(&self.authority);
-        let writers = Arc::clone(&self.writers);
-        let shield = Arc::clone(&self.shield);
         let sync_tracker = Arc::clone(&self.sync_tracker);
         let access_owned = access.to_owned();
         let principal_for_policy = principal.clone();
@@ -97,39 +69,26 @@ impl s3::CredentialProvider for GatewayCredentialProvider {
                     return Ok(false);
                 }
                 let read_only = is_read_only_s3_action(ctx.action);
-                let (parsed_bucket, parsed_key) = parse_s3_resource(ctx.resource);
-                let bucket = parsed_bucket.unwrap_or("");
-                let exempt = shield.is_exempt(&principal_for_policy, bucket)
-                    || shield.is_exempt(&access_owned, bucket);
-                if !exempt
-                    && is_session_quarantined(
-                        &authority,
-                        Some(&quarantine),
-                        &principal_for_policy,
-                        &access_owned,
-                        !read_only,
-                    )
-                {
+                if is_session_quarantined(
+                    &authority,
+                    Some(&quarantine),
+                    &principal_for_policy,
+                    &access_owned,
+                    !read_only,
+                ) {
                     return Ok(false);
                 }
-                let allowed = if let Some(authz_principal) = session.authz_principal() {
+                if let Some(authz_principal) = session.authz_principal() {
                     eval_authorizer_with_policies(
                         authority.authorizer(),
                         authz_principal,
                         ctx,
                         session.inline_policy_json(),
                         session.session_policy_json(),
-                    )?
+                    )
                 } else {
-                    session.allows(ctx.action, ctx.resource)?
-                };
-                if allowed
-                    && !read_only
-                    && let (Some(bucket), Some(key)) = (parsed_bucket, parsed_key)
-                {
-                    writers.record(bucket, key, &principal_for_policy);
+                    session.allows(ctx.action, ctx.resource)
                 }
-                Ok(allowed)
             }),
         }))
     }
@@ -174,24 +133,20 @@ impl s3::CredentialProvider for GatewayCredentialProvider {
             return Ok(false);
         }
         let principal_str = session.credential.principal.as_str();
-        if self.is_quarantined_for_action(principal_str, access, ctx.action, ctx.resource) {
+        if self.is_quarantined_for_action(principal_str, access, ctx.action) {
             return Ok(false);
         }
-        let allowed = if let Some(authz_principal) = session.authz_principal() {
+        if let Some(authz_principal) = session.authz_principal() {
             eval_authorizer_blocking(
                 self.authority.authorizer(),
                 authz_principal,
                 ctx,
                 session.inline_policy_json(),
                 session.session_policy_json(),
-            )?
+            )
         } else {
-            session.allows(ctx.action, ctx.resource)?
-        };
-        if allowed {
-            self.record_writer_if_mutating(principal_str, ctx.action, ctx.resource);
+            session.allows(ctx.action, ctx.resource)
         }
-        Ok(allowed)
     }
 
     async fn resolve_principal(
@@ -244,19 +199,6 @@ fn eval_authorizer_blocking(
     })
 }
 
-pub(crate) fn parse_s3_resource(resource: &str) -> (Option<&str>, Option<&str>) {
-    let Some(rest) = resource.strip_prefix("arn:aws:s3:::") else {
-        return (None, None);
-    };
-    if rest.is_empty() {
-        return (None, None);
-    }
-    match rest.split_once('/') {
-        Some((bucket, key)) => (Some(bucket), (!key.is_empty()).then_some(key)),
-        None => (Some(rest), None),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -268,7 +210,7 @@ mod tests {
     use s3::CredentialProvider;
 
     #[tokio::test]
-    async fn authority_provider_enforces_quarantine_short_circuits_reads_and_tracks_writers() {
+    async fn authority_provider_enforces_quarantine_and_short_circuits_reads() {
         let tables = PlatformTableClient::from_unified(Arc::new(MemTable::new()));
         let mut auth_cfg = auth::Config::new("http://127.0.0.1:8080").unwrap();
         auth_cfg.network.allow_insecure_loopback = true;
@@ -304,16 +246,9 @@ mod tests {
         let expected_principal = format!("static:{ak}");
 
         let quarantine = Arc::new(contracts::QuarantineSet::new());
-        let writers = Arc::new(RecentWriterTracker::new());
-        let shield = Arc::new(GatewayShieldDetector::with_defaults());
         let sync_tracker = Arc::new(SecuritySyncTracker::with_default_staleness(now_ms()));
-        let provider = GatewayCredentialProvider::new(
-            authority,
-            Arc::clone(&quarantine),
-            Arc::clone(&writers),
-            Arc::clone(&shield),
-            sync_tracker,
-        );
+        let provider =
+            GatewayCredentialProvider::new(authority, Arc::clone(&quarantine), sync_tracker);
 
         let rc = provider.request_credential(&ak).await.unwrap().unwrap();
         assert!(
@@ -329,10 +264,6 @@ mod tests {
                 "arn:aws:s3:::docs/a.txt"
             ))
             .unwrap()
-        );
-        assert_eq!(
-            writers.take_or_fallback("docs", "a.txt"),
-            expected_principal
         );
 
         quarantine

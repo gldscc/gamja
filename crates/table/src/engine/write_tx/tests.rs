@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    engine::{DurabilityBridge, WriteContext, WriteOpKind},
+    engine::{KvDurabilityPort, WriteContext, WriteOpKind},
     keys,
     test_support::{get, put, simple_schema, temp_engine, temp_store, tkey, vec_req},
 };
@@ -19,8 +19,9 @@ use std::{
 };
 
 struct CapturingBridge(Arc<Store>, Mutex<Vec<(TableId, Vec<u8>)>>);
-impl DurabilityBridge for CapturingBridge {
-    fn commit_kv_ops(&self, table_id: TableId, buf: &[u8]) -> Result<bool> {
+impl KvDurabilityPort for CapturingBridge {
+    fn commit_kv_ops(&self, scope_id: u64, buf: &[u8]) -> Result<bool> {
+        let table_id = TableId(scope_id);
         assert_eq!(&buf[..4], b"TKV1");
         let u32_at = |p: usize| u32::from_be_bytes(buf[p..p + 4].try_into().unwrap());
         let (count, mut pos, mut ops) = (u32_at(4) as usize, 8usize, Vec::new());
@@ -343,8 +344,8 @@ impl CommitCountingBridge {
     }
 }
 
-impl DurabilityBridge for CommitCountingBridge {
-    fn commit_kv_ops(&self, _table_id: TableId, _encoded_ops: &[u8]) -> Result<bool> {
+impl KvDurabilityPort for CommitCountingBridge {
+    fn commit_kv_ops(&self, _scope_id: u64, _encoded_ops: &[u8]) -> Result<bool> {
         self.commits.fetch_add(1, Ordering::Relaxed);
         Ok(false)
     }
@@ -357,6 +358,7 @@ fn combiner_32_threads_hot_table_exact_counters_and_gapless_cdc() -> Result<()> 
     let engine = TableEngine::with_bridge_for_test(Arc::clone(&store), bridge.clone());
     let tid = TableId(701);
     engine.create_table(&simple_schema(tid, "hot-table", "pk", false))?;
+    engine.set_cdc_stream_enabled(tid, true)?;
 
     const THREADS: usize = 32;
     const OPS_PER_THREAD: usize = 8;
@@ -477,8 +479,8 @@ impl GateBridge {
     }
 }
 
-impl DurabilityBridge for GateBridge {
-    fn commit_kv_ops(&self, _table_id: TableId, _encoded_ops: &[u8]) -> Result<bool> {
+impl KvDurabilityPort for GateBridge {
+    fn commit_kv_ops(&self, _scope_id: u64, _encoded_ops: &[u8]) -> Result<bool> {
         {
             let mut armed = self.gate_armed.lock();
             if *armed {
@@ -508,7 +510,21 @@ fn combiner_mixed_batch_condition_failures_and_commit_failure_isolation() -> Res
     let bridge = Arc::new(GateBridge::new());
     let engine = TableEngine::with_bridge_for_test(Arc::clone(&store), bridge.clone());
     let tid = TableId(702);
-    engine.create_table(&simple_schema(tid, "mixed-batch", "pk", false))?;
+    let mut mixed_schema = simple_schema(tid, "mixed-batch", "pk", false);
+    mixed_schema
+        .gsis
+        .push(contracts::table::GlobalSecondaryIndex {
+            name: "by_v".into(),
+            key_schema: contracts::table::KeySchema {
+                partition_key: contracts::table::KeyAttribute {
+                    name: "v".into(),
+                    kind: contracts::table::AttributeType::String,
+                },
+                sort_key: None,
+            },
+            projection: contracts::table::Projection::KeysOnly,
+        });
+    engine.create_table(&mixed_schema)?;
 
     // Part A: 1 leader + 16 queued contenders (8 valid PutItem + 8 failing ConditionCheck).
     bridge.arm_gate();
@@ -860,6 +876,7 @@ fn table_engine_rpo0_overlay_wal_crash_recovery() -> Result<()> {
         let store = crate::test_support::open_store(&img);
         let engine = TableEngine::new_for_test(Arc::clone(&store));
         engine.create_table(&simple_schema(tid, "rpo0-tbl", "pk", false))?;
+        engine.set_cdc_stream_enabled(tid, true)?;
 
         put(&engine, tid, item1_v1)?;
         put(&engine, tid, item2)?;

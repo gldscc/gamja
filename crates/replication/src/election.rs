@@ -21,18 +21,168 @@
 //! is returned, so the caller only needs to demote its role to the replica's current term.
 
 use crate::{QuorumConfig, QuorumCoordinator, QuorumPeer, ReplicaApplier};
-use contracts::controller::VoteRequest;
+use contracts::controller::{VoteReply, VoteRequest};
 use contracts::replication::{
     AuthorityTerm, LogCursor, QuorumReplica, ReadFenceReply, ReadFenceRequest, ReplicaId,
     quorum_size,
 };
 use model::{Error, Result};
-use std::{collections::BTreeSet, sync::Arc};
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
 /// Deterministic total order of election candidates: Raft up-to-date log cursor first
 /// (`(last_term, last_order)`), replica id second.
 pub fn election_rank(log: LogCursor, replica: ReplicaId) -> (LogCursor, ReplicaId) {
     (log, replica)
+}
+
+/// Canonical Raft §5.4.1 log-up-to-date predicate: returns `true` iff `candidate` is at least
+/// as up-to-date as `local` (`(candidate.term, candidate.order) >= (local.term, local.order)`).
+#[inline]
+pub fn is_log_up_to_date(candidate: LogCursor, local: LogCursor) -> bool {
+    candidate >= local
+}
+
+/// Pure Raft §5.2 / §5.4.1 single-term vote evaluation result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VoteDecision {
+    /// Resulting authoritative term (`max(current_term, request.term)`).
+    pub term: AuthorityTerm,
+    /// Resulting durable `voted_for` state to persist when `persist_required` is `true`.
+    pub voted_for: Option<ReplicaId>,
+    /// Whether this replica grants its vote to `request.candidate`.
+    pub granted: bool,
+    /// Whether `request.term > current_term` (caller must step down from Leader/Candidate).
+    pub stepped_down: bool,
+    /// Whether durable term/vote state changed and must be persisted before replying.
+    pub persist_required: bool,
+}
+
+/// Single canonical Raft vote-evaluation predicate shared across data-plane `ReplicaApplier`
+/// and `gamja-controller` `ConsensusEngine`.
+pub fn evaluate_vote_request(
+    current_term: AuthorityTerm,
+    voted_for: Option<ReplicaId>,
+    local_log: LogCursor,
+    request: &VoteRequest,
+) -> VoteDecision {
+    if request.term < current_term {
+        return VoteDecision {
+            term: current_term,
+            voted_for,
+            granted: false,
+            stepped_down: false,
+            persist_required: false,
+        };
+    }
+    let stepped_down = request.term > current_term;
+    let effective_term = if stepped_down {
+        request.term
+    } else {
+        current_term
+    };
+    let effective_voted_for = if stepped_down { None } else { voted_for };
+    let candidate_log = LogCursor::new(request.last_term, request.last_order);
+    let can_vote = effective_voted_for.is_none_or(|voted| voted == request.candidate);
+    let granted = can_vote && is_log_up_to_date(candidate_log, local_log);
+    let next_voted_for = if granted {
+        Some(request.candidate)
+    } else {
+        effective_voted_for
+    };
+    let persist_required = stepped_down || (granted && effective_voted_for.is_none());
+    VoteDecision {
+        term: effective_term,
+        voted_for: next_voted_for,
+        granted,
+        stepped_down,
+        persist_required,
+    }
+}
+
+/// Incremental Raft vote-tally transition after recording one peer's [`VoteReply`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoteTallyOutcome {
+    Pending { votes_granted: usize },
+    Won { votes_granted: usize },
+    Superseded { higher_term: AuthorityTerm },
+}
+
+/// Single canonical Raft vote tally & term-supersession state machine (starts with `1` self-vote).
+#[derive(Clone, Copy, Debug)]
+pub struct VoteTally {
+    term: AuthorityTerm,
+    quorum: usize,
+    votes_granted: usize,
+    highest_seen_term: AuthorityTerm,
+}
+
+impl VoteTally {
+    /// Start an election tally at `term` across `total_replicas` (including the candidate's self-vote).
+    pub fn new(term: AuthorityTerm, total_replicas: usize) -> Self {
+        Self {
+            term,
+            quorum: quorum_size(total_replicas),
+            votes_granted: 1,
+            highest_seen_term: term,
+        }
+    }
+
+    /// Record one peer's [`VoteReply`] and return whether the candidate is still pending, won quorum,
+    /// or was superseded by a strictly higher term.
+    pub fn record_reply(&mut self, reply: VoteReply) -> VoteTallyOutcome {
+        if reply.term > self.term {
+            if reply.term > self.highest_seen_term {
+                self.highest_seen_term = reply.term;
+            }
+            return VoteTallyOutcome::Superseded {
+                higher_term: self.highest_seen_term,
+            };
+        }
+        if reply.granted {
+            self.votes_granted = self.votes_granted.saturating_add(1);
+        }
+        if self.highest_seen_term > self.term {
+            VoteTallyOutcome::Superseded {
+                higher_term: self.highest_seen_term,
+            }
+        } else if self.votes_granted >= self.quorum {
+            VoteTallyOutcome::Won {
+                votes_granted: self.votes_granted,
+            }
+        } else {
+            VoteTallyOutcome::Pending {
+                votes_granted: self.votes_granted,
+            }
+        }
+    }
+
+    pub fn quorum(&self) -> usize {
+        self.quorum
+    }
+
+    pub fn votes_granted(&self) -> usize {
+        self.votes_granted
+    }
+
+    pub fn higher_term(&self) -> Option<AuthorityTerm> {
+        (self.highest_seen_term > self.term).then_some(self.highest_seen_term)
+    }
+
+    pub fn won(&self) -> bool {
+        self.highest_seen_term <= self.term && self.votes_granted >= self.quorum
+    }
+}
+
+/// Sample a randomized Raft election timeout in `[min_ms, max_ms)` using OS CSPRNG entropy.
+pub fn random_election_timeout(min_ms: u64, max_ms: u64) -> Duration {
+    if max_ms <= min_ms {
+        return Duration::from_millis(min_ms);
+    }
+    let mut bytes = [0u8; 8];
+    let _ = getrandom::fill(&mut bytes);
+    let span = max_ms - min_ms;
+    let offset = u64::from_le_bytes(bytes) % span;
+    Duration::from_millis(min_ms + offset)
 }
 
 /// Result of [`run_election`] for the local replica.
@@ -175,20 +325,16 @@ fn stand_for_election(
         peers.iter().map(|p| p.client.clone()).collect(),
         move |client| client.request_vote(request),
     )?;
-    let mut votes_granted = 1usize;
-    let mut higher: Option<AuthorityTerm> = None;
+    let mut tally = VoteTally::new(term, 1 + peers.len());
     for reply in replies.into_iter().flatten() {
-        if reply.term > term {
-            higher = Some(higher.map_or(reply.term, |h| h.max(reply.term)));
-        } else if reply.granted {
-            votes_granted += 1;
-        }
+        let _ = tally.record_reply(reply);
     }
-    if let Some(higher) = higher {
+    if let Some(higher) = tally.higher_term() {
         return Err(superseded(applier, higher));
     }
-    let needed = quorum_size(1 + peers.len());
-    if votes_granted < needed {
+    let votes_granted = tally.votes_granted();
+    let needed = tally.quorum();
+    if !tally.won() {
         return Err(Error::Conflict(
             format!("election for term {term} lost: {votes_granted} of {needed} votes granted")
                 .into(),
@@ -244,4 +390,104 @@ fn superseded(applier: &ReplicaApplier, higher: AuthorityTerm) -> Error {
         return error;
     }
     Error::Conflict(format!("election superseded by strictly higher term {higher}").into())
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use contracts::replication::ReplicaGroupId;
+
+    fn rep(byte: u8) -> ReplicaId {
+        ReplicaId([byte; 16])
+    }
+
+    fn req(term: u64, candidate: u8, last_term: u64, last_order: u64) -> VoteRequest {
+        VoteRequest {
+            group: ReplicaGroupId([9; 16]),
+            term: AuthorityTerm(term),
+            candidate: rep(candidate),
+            last_order,
+            last_term: AuthorityTerm(last_term),
+        }
+    }
+
+    #[test]
+    fn evaluate_vote_request_enforces_raft_term_exclusivity_and_log_freshness() {
+        let local = LogCursor::new(AuthorityTerm(2), 10);
+
+        // Stale term is rejected without persisting.
+        let stale = evaluate_vote_request(AuthorityTerm(3), None, local, &req(2, 1, 3, 99));
+        assert!(!stale.granted && !stale.stepped_down && !stale.persist_required);
+        assert_eq!(stale.term, AuthorityTerm(3));
+
+        // Higher term with stale log steps down & clears vote, rejects grant, requires persist.
+        let stale_log =
+            evaluate_vote_request(AuthorityTerm(3), Some(rep(7)), local, &req(4, 2, 2, 9));
+        assert!(
+            !stale_log.granted
+                && stale_log.stepped_down
+                && stale_log.persist_required
+                && stale_log.voted_for.is_none()
+                && stale_log.term == AuthorityTerm(4)
+        );
+
+        // Equal term with different already-voted candidate is rejected.
+        let conflict =
+            evaluate_vote_request(AuthorityTerm(4), Some(rep(1)), local, &req(4, 2, 3, 1));
+        assert!(
+            !conflict.granted && !conflict.persist_required && conflict.voted_for == Some(rep(1))
+        );
+
+        // Idempotent re-vote for the same candidate grants without extra persist.
+        let idem = evaluate_vote_request(AuthorityTerm(4), Some(rep(1)), local, &req(4, 1, 2, 10));
+        assert!(idem.granted && !idem.persist_required && idem.voted_for == Some(rep(1)));
+
+        // Higher last_term with smaller order still wins freshness (Raft §5.4.1).
+        assert!(is_log_up_to_date(
+            LogCursor::new(AuthorityTerm(3), 1),
+            LogCursor::new(AuthorityTerm(2), 500)
+        ));
+        let fresh = evaluate_vote_request(AuthorityTerm(4), None, local, &req(4, 2, 3, 1));
+        assert!(fresh.granted && fresh.persist_required && fresh.voted_for == Some(rep(2)));
+    }
+
+    #[test]
+    fn vote_tally_tracks_quorum_and_higher_term_supersession() {
+        let mut tally = VoteTally::new(AuthorityTerm(5), 3);
+        assert_eq!(tally.quorum(), 2);
+        assert!(!tally.won());
+        assert_eq!(
+            tally.record_reply(VoteReply {
+                term: AuthorityTerm(5),
+                granted: false,
+            }),
+            VoteTallyOutcome::Pending { votes_granted: 1 }
+        );
+        assert_eq!(
+            tally.record_reply(VoteReply {
+                term: AuthorityTerm(5),
+                granted: true,
+            }),
+            VoteTallyOutcome::Won { votes_granted: 2 }
+        );
+        assert!(tally.won());
+        assert_eq!(
+            tally.record_reply(VoteReply {
+                term: AuthorityTerm(7),
+                granted: false,
+            }),
+            VoteTallyOutcome::Superseded {
+                higher_term: AuthorityTerm(7)
+            }
+        );
+        assert!(!tally.won());
+        assert_eq!(tally.higher_term(), Some(AuthorityTerm(7)));
+
+        let timeout = random_election_timeout(150, 300);
+        assert!(timeout >= Duration::from_millis(150) && timeout < Duration::from_millis(300));
+        assert_eq!(
+            random_election_timeout(200, 200),
+            Duration::from_millis(200)
+        );
+    }
 }

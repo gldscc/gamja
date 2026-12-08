@@ -34,19 +34,6 @@ use std::time::Instant;
 
 pub(super) const DEFAULT_ACCOUNT_ID: &str = "000000000000";
 
-/// Input parameters for [`Authority::assume_web_identity_params`].
-#[derive(Clone, Copy, Debug, Default)]
-pub struct AssumeWebIdentityParams<'a> {
-    pub token: &'a str,
-    pub role_arn: &'a str,
-    pub session_name: &'a str,
-    pub duration_seconds: Option<u64>,
-    pub session_policy_json: Option<&'a str>,
-    pub tags: &'a [(String, String)],
-    pub transitive_tag_keys: &'a [String],
-    pub source_identity: Option<&'a str>,
-}
-
 /// Verified OIDC token identity passed into [`Authority::issue_verified_web_identity`].
 #[derive(Clone, Debug)]
 pub struct VerifiedWebIdentityInput<'a> {
@@ -139,55 +126,8 @@ fn build_inline_sts_principal(access: &str, issued: &Issued) -> Result<Principal
 }
 
 impl Authority {
-    pub async fn assume_role_with_web_identity(
-        &self,
-        token: &str,
-        role: &str,
-        session_name: &str,
-        duration_seconds: u64,
-    ) -> Result<TemporaryCredentials> {
-        self.assume_web_identity_with_policy(token, role, session_name, duration_seconds, None)
-            .await
-    }
-
-    pub async fn assume_web_identity_with_policy(
-        &self,
-        token: &str,
-        role: &str,
-        session_name: &str,
-        duration_seconds: u64,
-        session_policy_json: Option<&str>,
-    ) -> Result<TemporaryCredentials> {
-        self.assume_web_identity_params(AssumeWebIdentityParams {
-            token,
-            role_arn: role,
-            session_name,
-            duration_seconds: Some(duration_seconds),
-            session_policy_json,
-            ..Default::default()
-        })
-        .await
-    }
-
-    /// Assume a role via OIDC/Workload WebIdentity with optional explicit session tags,
-    /// `TransitiveTagKeys`, `SourceIdentity`, dual AWS/Gamja `RoleArn`, and 300s..=43200s TTL.
-    pub async fn assume_web_identity_params(
-        &self,
-        params: AssumeWebIdentityParams<'_>,
-    ) -> Result<TemporaryCredentials> {
-        let _permit = self.enter()?;
-        validate_session_name(params.session_name)?;
-        if let Some(policy_json) = params.session_policy_json {
-            compile_policy(policy_json, PolicyKind::Session)?;
-        }
-        let role = self
-            .authz_store
-            .resolve_role_by_arn(params.role_arn)?
-            .ok_or(Error::Unauthorized)?;
-        self.assume_web_identity_authz(params, role).await
-    }
-
-    /// Verify an external OIDC / K8s workload JWT against configured external OIDC providers.
+    /// Verify an external OIDC / K8s workload JWT against configured external OIDC providers
+    /// and canonical `_gamja.idp.oidc` records.
     pub async fn verify_external_workload_token(
         &self,
         token: &str,
@@ -221,26 +161,11 @@ impl Authority {
             .authz_store
             .resolve_role_by_arn(input.role_arn)?
             .ok_or(Error::Unauthorized)?;
-        let credentials = self
-            .issue_web_identity_for_role(
-                role,
-                input.identity,
-                input.token_exp,
-                input.email_verified,
-                AssumeWebIdentityParams {
-                    token: "",
-                    role_arn: input.role_arn,
-                    session_name: input.session_name,
-                    duration_seconds: input.duration_seconds,
-                    session_policy_json: input.session_policy_json,
-                    tags: input.tags,
-                    transitive_tag_keys: input.transitive_tag_keys,
-                    source_identity: input.source_identity,
-                },
-            )
-            .await?;
-        let assumed_role_id = format!("{}:{}", credentials.access_key_id, input.session_name);
-        let assumed_role_arn = format_assumed_role_user_arn(input.role_arn, input.session_name)?;
+        let role_arn = input.role_arn;
+        let session_name = input.session_name;
+        let credentials = self.issue_web_identity_for_role(role, input).await?;
+        let assumed_role_id = format!("{}:{}", credentials.access_key_id, session_name);
+        let assumed_role_arn = format_assumed_role_user_arn(role_arn, session_name)?;
         Ok(assume::AssumedRoleCredentials {
             credentials,
             assumed_role_id,
@@ -248,35 +173,28 @@ impl Authority {
         })
     }
 
-    async fn assume_web_identity_authz(
-        &self,
-        params: AssumeWebIdentityParams<'_>,
-        role: RoleRecord,
-    ) -> Result<TemporaryCredentials> {
-        let (identity, token_exp) = self.verify_external(params.token, None).await?;
-        let email_verified = identity
-            .claims
-            .get("email_verified")
-            .and_then(|v| v.first())
-            .and_then(|s| s.parse::<bool>().ok());
-        self.issue_web_identity_for_role(role, identity, token_exp, email_verified, params)
-            .await
-    }
-
     async fn issue_web_identity_for_role(
         &self,
         role: RoleRecord,
-        mut identity: crate::identity::Identity,
-        token_exp: u64,
-        email_verified: Option<bool>,
-        params: AssumeWebIdentityParams<'_>,
+        input: VerifiedWebIdentityInput<'_>,
     ) -> Result<TemporaryCredentials> {
+        let VerifiedWebIdentityInput {
+            mut identity,
+            token_exp,
+            email_verified,
+            role_arn,
+            session_name,
+            duration_seconds,
+            session_policy_json,
+            tags,
+            transitive_tag_keys,
+            source_identity,
+        } = input;
         if !role.enabled {
             return Err(Error::Unauthorized);
         }
-        let requested = params
-            .duration_seconds
-            .unwrap_or_else(|| DEFAULT_SESSION_SECS.min(role.max_session_secs));
+        let requested =
+            duration_seconds.unwrap_or_else(|| DEFAULT_SESSION_SECS.min(role.max_session_secs));
         if !(MIN_SESSION_SECS..=MAX_SESSION_SECS).contains(&requested) {
             return Err(Error::InvalidArgument(
                 "invalid STS duration or role session name".into(),
@@ -299,11 +217,10 @@ impl Authority {
         let merged = trust::validate_and_merge_tags(
             &identity.tags,
             &identity.transitive_tag_keys,
-            params.tags,
-            params.transitive_tag_keys,
+            tags,
+            transitive_tag_keys,
         )?;
-        let final_source_identity = match (identity.source_identity.clone(), params.source_identity)
-        {
+        let final_source_identity = match (identity.source_identity.clone(), source_identity) {
             (Some(existing), Some(explicit)) if existing != explicit => {
                 return Err(Error::Unauthorized);
             }
@@ -316,14 +233,14 @@ impl Authority {
         identity.source_identity = final_source_identity;
         identity.validate()?;
 
-        let trust_arn = format_assumed_role_user_arn(params.role_arn, params.session_name)?;
+        let trust_arn = format_assumed_role_user_arn(role_arn, session_name)?;
         let trust_principal = Principal::authenticated(AuthenticatedPrincipalSpec {
             kind: PrincipalKind::RoleSession,
             arn: trust_arn,
             namespace: role.namespace.clone(),
             userid: identity.subject.clone(),
             role_name: Some(role.name.clone()),
-            role_session_name: Some(params.session_name.to_owned()),
+            role_session_name: Some(session_name.to_owned()),
             source_identity: identity.source_identity.clone(),
             issuer: (!identity.issuer.is_empty()).then(|| identity.issuer.clone()),
             sub: (!identity.subject.is_empty()).then(|| identity.subject.clone()),
@@ -342,14 +259,14 @@ impl Authority {
             service_account_id: None,
             peer_node_id: None,
         })?;
-        let require_tag_session = !params.tags.is_empty() || !params.transitive_tag_keys.is_empty();
+        let require_tag_session = !tags.is_empty() || !transitive_tag_keys.is_empty();
         trust::evaluate_role_trust(
             &self.authorizer,
             &role,
             &trust_principal,
             &trust::TrustEvalParams {
                 action: contracts::iam_actions::sts::ASSUME_ROLE_WITH_WEB_IDENTITY,
-                role_arn: params.role_arn,
+                role_arn,
                 now_secs,
                 request_tags: &merged.request,
                 external_id: None,
@@ -359,12 +276,12 @@ impl Authority {
         )?;
         self.persist_issued_credentials(Issued {
             identity,
-            role_arn: params.role_arn.to_owned(),
-            session_name: params.session_name.to_owned(),
+            role_arn: role_arn.to_owned(),
+            session_name: session_name.to_owned(),
             expires,
             revoked: false,
             inline_policy_json: None,
-            session_policy_json: params.session_policy_json.map(str::to_owned),
+            session_policy_json: session_policy_json.map(str::to_owned),
             chain_depth: 0,
             revocation_epoch: None,
             email_verified,

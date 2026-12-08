@@ -14,7 +14,8 @@ pub mod uploads;
 
 pub use catalog::{Catalog, Entry, Page};
 pub use remote_buckets::RemoteBucketStorage;
-pub use shares::RemoteFileShareStorage;
+pub use share_usage::collect_share_usage;
+pub use shares::{RemoteFileShareStorage, new_file_share_storage};
 
 use contracts::{
     containers::Container,

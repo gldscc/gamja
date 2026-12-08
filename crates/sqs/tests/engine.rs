@@ -753,3 +753,70 @@ async fn dlq_redrive_and_start_message_move_task_roundtrip() {
         .unwrap();
     engine.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn list_queues_composite_key_prefix_pagination_and_tenant_isolation() {
+    let dir = tempfile::tempdir().unwrap();
+    let slab = TestSlab::new();
+    let (_store, engine) = open_harness(&dir, slab, 60);
+
+    for (ns, name) in [
+        ("tenant-a", "alpha-1"),
+        ("tenant-a", "alpha-2"),
+        ("tenant-a", "alpha-3"),
+        ("tenant-a", "beta-1"),
+        ("tenant-b", "alpha-9"),
+    ] {
+        engine
+            .create_queue(&CreateQueueReq {
+                namespace: ns.into(),
+                queue_name: name.into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+
+    // Tenant-a prefix query with pagination (`max_results = 2`).
+    let p1 = engine
+        .list_queues(&ListQueuesReq {
+            namespace: "tenant-a".into(),
+            queue_name_prefix: Some("alpha-".into()),
+            max_results: Some(2),
+            next_token: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(p1.queue_urls.len(), 2);
+    assert!(p1.queue_urls[0].ends_with("/tenant-a/alpha-1"));
+    assert!(p1.queue_urls[1].ends_with("/tenant-a/alpha-2"));
+    assert!(p1.next_token.is_some());
+
+    let p2 = engine
+        .list_queues(&ListQueuesReq {
+            namespace: "tenant-a".into(),
+            queue_name_prefix: Some("alpha-".into()),
+            max_results: Some(2),
+            next_token: p1.next_token,
+        })
+        .await
+        .unwrap();
+    assert_eq!(p2.queue_urls.len(), 1);
+    assert!(p2.queue_urls[0].ends_with("/tenant-a/alpha-3"));
+    assert!(p2.next_token.is_none());
+
+    // Tenant-b sees only its own queues.
+    let tb = engine
+        .list_queues(&ListQueuesReq {
+            namespace: "tenant-b".into(),
+            queue_name_prefix: None,
+            max_results: None,
+            next_token: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(tb.queue_urls.len(), 1);
+    assert!(tb.queue_urls[0].ends_with("/tenant-b/alpha-9"));
+
+    engine.shutdown().await;
+}

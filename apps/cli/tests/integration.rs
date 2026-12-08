@@ -13,13 +13,37 @@ mod msa_e2e;
 #[path = "integration/table_vector_e2e.rs"]
 mod table_vector_e2e;
 
+use contracts::{
+    auto_rag::{
+        AutoRagPolicy, AutoRagStats, AutoRagStatusReply,
+        rpc::{AutoRagRpcReq, AutoRagRpcResp},
+    },
+    branch::{BranchDiffEntry, BranchDiffKind, BranchRef, BranchStatus, MergeReport},
+    branch_rpc::{BranchRpcReq, BranchRpcResp},
+    projection_rpc::{ProjectionRpcReq, ProjectionRpcResp},
+    table::{
+        BranchTableRpcReq, BranchTableRpcResp, PartitionDirectoryPort, PlatformTableEnsurePort,
+        TablePort,
+    },
+    test_support::MemTable,
+    unified_view::ProjectionRef,
+};
+use parking_lot::Mutex;
+use pki::{CaAuthority, LeafCertSpec, PeerRole, generate_keypair_and_pop};
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     io::{Read, Write},
-    net::{SocketAddr, TcpListener},
+    net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener},
     path::Path,
     process::Command,
+    sync::Arc,
     thread,
+};
+use transport::{
+    AutoRagRpcExtension, AutoRagRpcHandler, BranchRpcExtension, BranchRpcHandler,
+    MultiplexServices, ProjectionRpcExtension, ProjectionRpcHandler, ServerConfig, TableServices,
+    bootstrap::write_pki_files_atomic, start_multiplex_tls,
 };
 
 fn cli(line: &str, env: Option<(&str, &Path)>) -> String {
@@ -86,6 +110,244 @@ where
     (addr, h)
 }
 
+struct TestPki {
+    ca_pem: Vec<u8>,
+    ca: CaAuthority,
+    serial: u64,
+}
+
+impl TestPki {
+    fn new(name: &str) -> Self {
+        let now = pki::now_secs();
+        let (mat, ca) = CaAuthority::generate(name, now).unwrap();
+        Self {
+            ca_pem: mat.cert_pem.into_bytes(),
+            ca,
+            serial: 10,
+        }
+    }
+
+    fn issue(&mut self, role: PeerRole, node_id: &str) -> (Vec<u8>, Vec<u8>) {
+        self.serial += 1;
+        let now = pki::now_secs();
+        let dns = ["localhost".to_owned()];
+        let ips = [IpAddr::V4(Ipv4Addr::LOCALHOST)];
+        let kp = generate_keypair_and_pop(|_| b"pop".to_vec()).unwrap();
+        let signed = self
+            .ca
+            .sign_leaf(&LeafCertSpec {
+                serial: self.serial,
+                role,
+                node_id,
+                dns_names: &dns,
+                ip_addrs: &ips,
+                pubkey_sec1: &kp.pubkey_sec1,
+                now_unix_secs: now,
+                ttl_secs: 3600,
+            })
+            .unwrap();
+        (signed.cert_pem.into_bytes(), kp.key_pem.as_bytes().to_vec())
+    }
+}
+
+fn mock_mtls_http<F>(
+    n: usize,
+    srv_cert: Vec<u8>,
+    srv_key: Vec<u8>,
+    ca_pem: Vec<u8>,
+    mut f: F,
+) -> (SocketAddr, thread::JoinHandle<()>)
+where
+    F: FnMut(&str, &str) -> (&'static str, String) + Send + 'static,
+{
+    let std_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    std_listener.set_nonblocking(true).unwrap();
+    let addr = std_listener.local_addr().unwrap();
+    let h = thread::spawn(move || {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::from_std(std_listener).unwrap();
+            let acceptor = pki::tls::server_http11_mtls(&srv_cert, &srv_key, &ca_pem).unwrap();
+            for _ in 0..n {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut tls = acceptor.accept(tcp).await.unwrap();
+                let (mut raw, mut buf) = (Vec::new(), [0u8; 4096]);
+                let end = loop {
+                    let k = tls.read(&mut buf).await.unwrap();
+                    assert!(k > 0);
+                    raw.extend_from_slice(&buf[..k]);
+                    if let Some(p) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break p + 4;
+                    }
+                };
+                let clen = String::from_utf8_lossy(&raw[..end])
+                    .lines()
+                    .find_map(|ln| {
+                        let (k, v) = ln.split_once(':')?;
+                        k.trim()
+                            .eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while raw.len() < end + clen {
+                    let k = tls.read(&mut buf).await.unwrap();
+                    assert!(k > 0);
+                    raw.extend_from_slice(&buf[..k]);
+                }
+                let (ct, body) = f(
+                    &String::from_utf8_lossy(&raw),
+                    &String::from_utf8_lossy(&raw[end..end + clen]),
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                tls.write_all(resp.as_bytes()).await.unwrap();
+                let _ = tls.shutdown().await;
+            }
+        });
+    });
+    (addr, h)
+}
+
+#[derive(Default)]
+struct MockClusterRpc {
+    branches: Mutex<BTreeMap<String, BranchRef>>,
+    projections: Mutex<BTreeMap<String, ProjectionRef>>,
+    rag_policies: Mutex<BTreeMap<String, AutoRagPolicy>>,
+}
+
+impl BranchRpcHandler for MockClusterRpc {
+    fn handle_branch(&self, req: BranchRpcReq) -> model::Result<BranchRpcResp> {
+        match req {
+            BranchRpcReq::CreateBranch(r) => {
+                let meta = BranchRef {
+                    branch_id: r.branch_id.clone(),
+                    parent_branch: r.parent_branch,
+                    scope: r.scope,
+                    base_generation: 4,
+                    base_timestamp_ms: 1_700_000_000_000,
+                    created_at_ms: 1_700_000_000_000,
+                    overlay_key_count: 2,
+                    status: BranchStatus::Active,
+                };
+                self.branches
+                    .lock()
+                    .insert(r.branch_id.as_str().to_owned(), meta.clone());
+                Ok(BranchRpcResp::CreatedBranch(meta))
+            }
+            BranchRpcReq::ListBranches { .. } => Ok(BranchRpcResp::Branches(
+                self.branches.lock().values().cloned().collect(),
+            )),
+            BranchRpcReq::DiffBranches(_) => Ok(BranchRpcResp::Diff(vec![BranchDiffEntry {
+                key_hex: "6b31".into(),
+                kind: BranchDiffKind::Added,
+                source_size: Some(4),
+                target_size: None,
+            }])),
+            BranchRpcReq::MergeBranch(r) => Ok(BranchRpcResp::Merge(MergeReport {
+                source_branch: r.source_branch,
+                target_branch: r.target_branch,
+                strategy: r.strategy,
+                merged_keys: 2,
+                deleted_keys: 0,
+                overwritten_keys: 0,
+                conflicts: Vec::new(),
+                committed_generation: Some(5),
+                merged_at_ms: 1_700_000_001_000,
+            })),
+            BranchRpcReq::DeleteBranch(r) => {
+                self.branches.lock().remove(r.branch_id.as_str());
+                Ok(BranchRpcResp::Unit)
+            }
+            _ => Err(model::Error::InvalidArgument("unsupported".into())),
+        }
+    }
+
+    fn handle_table_branch(&self, _req: BranchTableRpcReq) -> model::Result<BranchTableRpcResp> {
+        Err(model::Error::InvalidArgument("unsupported".into()))
+    }
+}
+
+impl ProjectionRpcHandler for MockClusterRpc {
+    fn handle(&self, req: ProjectionRpcReq) -> model::Result<ProjectionRpcResp> {
+        match req {
+            ProjectionRpcReq::Create(r) => {
+                let pref = ProjectionRef {
+                    projection_id: r.spec.projection_id.clone(),
+                    export_path: r.spec.export_path,
+                    source: r.spec.source,
+                    mode: r.spec.mode,
+                    rbac: r.spec.rbac,
+                    file_count: 0,
+                    dir_count: 1,
+                    total_bytes: 0,
+                    copied_bytes: 0,
+                    created_at_ms: 1_700_000_000_000,
+                };
+                self.projections
+                    .lock()
+                    .insert(pref.projection_id.as_str().to_owned(), pref.clone());
+                Ok(ProjectionRpcResp::Create(pref))
+            }
+            ProjectionRpcReq::List => Ok(ProjectionRpcResp::List(
+                self.projections.lock().values().cloned().collect(),
+            )),
+            ProjectionRpcReq::Get(id) => Ok(ProjectionRpcResp::Get(
+                self.projections.lock().get(id.as_str()).cloned(),
+            )),
+            ProjectionRpcReq::Delete(r) => {
+                self.projections.lock().remove(r.projection_id.as_str());
+                Ok(ProjectionRpcResp::Unit)
+            }
+        }
+    }
+}
+
+impl AutoRagRpcHandler for MockClusterRpc {
+    fn handle(&self, req: AutoRagRpcReq) -> model::Result<AutoRagRpcResp> {
+        match req {
+            AutoRagRpcReq::UpsertPolicy(p) => {
+                self.rag_policies.lock().insert(p.policy_id.clone(), p);
+                Ok(AutoRagRpcResp::Unit)
+            }
+            AutoRagRpcReq::ListPolicies => Ok(AutoRagRpcResp::Policies(
+                self.rag_policies.lock().values().cloned().collect(),
+            )),
+            AutoRagRpcReq::GetStatus { policy_id } => {
+                let st = self.rag_policies.lock().get(&policy_id).cloned().map(|p| {
+                    Box::new(AutoRagStatusReply {
+                        policy: p,
+                        stats: AutoRagStats {
+                            policy_id,
+                            indexed_objects: 4,
+                            indexed_chunks: 20,
+                            skipped_unchanged_chunks: 3,
+                            deleted_objects: 0,
+                            failed_events: 0,
+                            dlq_count: 0,
+                            last_sync_ms: 1_700_000_001_000,
+                            last_error: None,
+                        },
+                        dlq_entries: Vec::new(),
+                    })
+                });
+                Ok(AutoRagRpcResp::Status(st))
+            }
+            AutoRagRpcReq::DeletePolicy { policy_id } => {
+                self.rag_policies.lock().remove(&policy_id);
+                Ok(AutoRagRpcResp::Unit)
+            }
+            _ => Err(model::Error::InvalidArgument("unsupported".into())),
+        }
+    }
+}
+
 #[test]
 fn native_subcommand_returns_standard_usage_error() {
     for line in [
@@ -117,7 +379,7 @@ fn slim_cli_offline_storage_and_topology_commands_work() {
         img2.to_str().unwrap(),
         cfg.to_str().unwrap(),
     );
-    cli(&format!("storage create-image {is} 268435456"), None);
+    cli(&format!("storage create-image {is} 536870912"), None);
     std::fs::write(&cfg, format!("devices = [{is:?}]\n")).unwrap();
     assert!(cli(&format!("storage info {cs}"), None).contains("kernel_backing_devices="));
     let dev = clij(&format!("storage inspect-devices {cs}"), None);
@@ -125,20 +387,28 @@ fn slim_cli_offline_storage_and_topology_commands_work() {
     let stripes = clij(&format!("storage inspect-stripes {cs}"), None);
     assert_eq!(stripes["local_shards"], 0);
     assert_eq!(stripes["local_shard_bytes"], 0);
-    cli(&format!("storage gc-offline {cs}"), None);
     cli(&format!("storage gc-physical {cs}"), None);
     assert!(cli(&format!("storage join-image {cs} {i2} 33554432"), None).contains("device="));
 }
 
 #[test]
-fn cli_dx_context_output_completions_diag_backup_ask_and_sse() {
+fn cli_dx_context_output_completions_diag_backup_ask_mtls_and_sse() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = dir.path().join("contexts.toml");
     let env = Some(("GAMJA_CONTEXTS_FILE", ctx.as_path()));
     let ds = dir.path().to_str().unwrap();
 
+    let mut pki = TestPki::new("cli-dx-mtls");
+    let (ap_cert, ap_key) = pki.issue(PeerRole::Autopilot, "autopilot-1");
+    let (cli_cert, cli_key) = pki.issue(PeerRole::CliAdmin, "cli-1");
+    let pki_dir = dir.path().join("pki");
+    write_pki_files_atomic(&pki_dir, &pki.ca_pem, &cli_cert, &cli_key).unwrap();
+
     cli(
-        "context set lab --controller https://127.0.0.1:7443 --token tok-secret-value-4321 --operator sre-1 --use",
+        &format!(
+            "context set lab --controller https://127.0.0.1:7443 --pki-dir {} --token tok-secret-value-4321 --operator sre-1 --use",
+            pki_dir.display()
+        ),
         env,
     );
     let cj = clij("--output json context list", env);
@@ -152,7 +422,7 @@ fn cli_dx_context_output_completions_diag_backup_ask_and_sse() {
     assert!(cli("--output table context list", env).contains("lab"));
     for sh in ["bash", "zsh", "fish"] {
         let s = cli(&format!("completions {sh}"), env);
-        assert!(s.contains("gamja") && s.contains("preflight"));
+        assert!(s.contains("gamja") && s.contains("preflight") && !s.contains("--console"));
     }
 
     let bdl = dir.path().join("diag/bundle.tar.zst");
@@ -213,202 +483,327 @@ fn cli_dx_context_output_completions_diag_backup_ask_and_sse() {
         &format!("backup restore --backup-dir {ks} --snapshot-id s1 --out {rs}"),
         env,
     );
-    #[allow(clippy::disallowed_methods)]
     let restored = std::fs::read(rst.join("data.txt")).unwrap();
     assert_eq!(restored, b"chaos-backup-data");
 
-    let (addr, srv) = mock_http(4, |req, _| {
-        if req.contains("POST /v1/autopilot/ask") {
-            assert!(
-                req.to_ascii_lowercase().contains("authorization:")
-                    && req.contains("Bearer ap-tok-1")
-            );
-            ("application/json", r#"{"configured":true,"mode":"enabled","model_used":"google/gemini-2.5-flash","escalated_to_deep":false,"steps_taken":1,"answer":"Direct gamja-autopilot verified.","blocked_cards":[]}"#.into())
-        } else if req.contains("POST /console/api/autopilot/ask") {
-            ("application/json", r#"{"model_used":"gemini-2.5-flash","escalated_to_deep":false,"steps_taken":2,"answer":"NVMe-02 spike.","blocked_cards":[{"card_id":"card-1","action":"drain_node","target":"agent-2","status":"pending"}]}"#.into())
-        } else {
-            ("text/event-stream", "id: 99\nevent: cloudevent\ndata: {\"specversion\":\"1.0\",\"id\":\"evt-99\",\"source\":\"ctrl\",\"type\":\"io.gamja.scrub.repaired\",\"time_ms\":1700000000123,\"subject\":\"s0\",\"severity\":\"warning\",\"data\":{\"repaired\":true}}\n\n".into())
-        }
+    // `gamja ask` strictly over :8082 HTTPS mTLS (PeerRole::CliAdmin).
+    let (ap_addr, ap_srv) = mock_mtls_http(2, ap_cert, ap_key, pki.ca_pem.clone(), |req, _| {
+        assert!(req.contains("POST /v1/autopilot/ask HTTP/1.1"), "{req}");
+        (
+            "application/json",
+            r#"{"configured":true,"mode":"enabled","model_used":"google/gemini-2.5-flash","escalated_to_deep":false,"steps_taken":1,"answer":"Direct gamja-autopilot mTLS verified.","blocked_cards":[]}"#.into(),
+        )
     });
-    let u = format!("http://{addr}");
-    let ask = clij(&format!("--output json ask why? --console {u}"), env);
-    assert!(
-        ask["model_used"] == "gemini-2.5-flash" && ask["blocked_cards"][0]["card_id"] == "card-1"
-    );
+    let ap_url = format!("https://{ap_addr}");
     assert_eq!(
         clij(
-            &format!("--output json ask direct --autopilot-url {u} --token ap-tok-1"),
+            &format!(
+                "--output json ask direct --autopilot-url {ap_url} --pki-dir {}",
+                pki_dir.display()
+            ),
             env
         )["answer"],
-        "Direct gamja-autopilot verified."
+        "Direct gamja-autopilot mTLS verified."
     );
-    cli(
-        &format!("context set lab --autopilot-url {u} --token ap-tok-1"),
-        env,
-    );
+    cli(&format!("context set lab --autopilot-url {ap_url}"), env);
     assert_eq!(clij("--output json ask ctx", env)["mode"], "enabled");
+    ap_srv.join().unwrap();
+
+    // `gamja events watch --sse` over HTTP SSE stream.
+    let (sse_addr, sse_srv) = mock_http(1, |_, _| {
+        (
+            "text/event-stream",
+            "id: 99\nevent: cloudevent\ndata: {\"specversion\":\"1.0\",\"id\":\"evt-99\",\"source\":\"ctrl\",\"type\":\"io.gamja.scrub.repaired\",\"time_ms\":1700000000123,\"subject\":\"s0\",\"severity\":\"warning\",\"data\":{\"repaired\":true}}\n\n".into(),
+        )
+    });
     let sse = clij(
-        &format!("--output json events watch --sse {u}/v1/events/stream --severity warning --once"),
+        &format!(
+            "--output json events watch --sse http://{sse_addr}/v1/events/stream --severity warning --once"
+        ),
         env,
     );
     assert!(sse.as_array().unwrap().len() == 1 && sse[0]["id"] == "evt-99");
-    srv.join().unwrap();
+    sse_srv.join().unwrap();
 }
 
 #[test]
-fn cli_branch_mount_rag_and_shield_remote_only_and_console_modes() {
+fn cli_branch_mount_rag_authz_shield_and_hook_pure_mtls_and_console_purge() {
     for (sub, need) in [
         (
             "branch",
-            "gamja branch create|--strategy fast-forward|source-wins|fail-on-conflict|--as-of",
+            "gamja branch create|--strategy fast-forward|source-wins|fail-on-conflict|--as-of|--controller|--agent",
         ),
         (
             "mount",
-            "gamja mount create|--source <s3://bucket[/prefix]|oci://repo:tag>|--mode ro|cow",
+            "gamja mount create|--source <s3://bucket[/prefix]|oci://repo:tag>|--mode ro|cow|--controller|--agent",
         ),
-        ("rag", "gamja rag create|--chunk-tokens 512|--overlap 64"),
+        (
+            "rag",
+            "gamja rag create|--chunk-tokens 512|--overlap 64|--controller|--agent",
+        ),
         (
             "shield",
-            "gamja shield status|gamja shield policy|gamja shield quarantine|gamja shield worm-seal|gamja shield worm-restore",
+            "gamja shield status|gamja shield policy|gamja shield quarantine|gamja shield worm-seal|gamja shield worm-restore|--controller",
         ),
     ] {
         let h = cli(&format!("{sub} --help"), None);
-        assert!(need.split('|').all(|k| h.contains(k)));
+        assert!(need.split('|').all(|k| h.contains(k)), "{sub}: {h}");
         assert!(
-            !h.contains("--image") && !h.contains("--config"),
-            "offline flags must not be advertised for {sub}"
+            !h.contains("--image")
+                && !h.contains("--config")
+                && !h.contains("--console")
+                && !h.contains("--cookie")
+                && !h.contains("--csrf"),
+            "offline and console flags must not be advertised for {sub}: {h}"
         );
     }
 
-    // Domain commands reject offline direct-disk flags (must go through remote RPC/HTTP).
+    // Domain commands reject both offline direct-disk flags and purged --console / --cookie flags.
     for rejected in [
         "branch list --image /tmp/does-not-exist.img",
         "branch list --config /tmp/does-not-exist.toml",
+        "branch list --console http://127.0.0.1:8080",
         "mount list --image /tmp/does-not-exist.img",
+        "mount list --console http://127.0.0.1:8080",
         "rag list --image /tmp/does-not-exist.img",
+        "rag list --console http://127.0.0.1:8080",
         "shield status --image /tmp/does-not-exist.img",
-        "shield policy --config /tmp/does-not-exist.toml",
+        "shield status --console http://127.0.0.1:8080",
+        "ask hello --console http://127.0.0.1:8080",
+        "ask hello --autopilot-url http://127.0.0.1:8082",
+        "context set bad --console http://127.0.0.1:8080",
     ] {
         let out = Command::new(env!("CARGO_BIN_EXE_gamja"))
             .args(rejected.split_whitespace())
             .output()
             .unwrap();
-        assert!(
-            !out.status.success(),
-            "expected offline direct-disk flag rejection for: {rejected}"
-        );
+        assert!(!out.status.success(), "expected rejection for: {rejected}");
     }
 
-    // Remote Console HTTP API modes across branch / mount / rag / shield.
-    let (addr, srv) = mock_http(14, |req, body| {
-        let proj = r#"{"projection_id":"remote-s3","export_path":"/s3/remote","source":{"kind":"s3_bucket","bucket":"bucket-a","prefix":""},"mode":{"kind":"read_only"},"rbac":{"owner_principal":"alice","allowed_principals":[],"allow_read_roles":[],"allow_write_roles":[],"read_only_for_non_owners":true},"file_count":0,"dir_count":1,"total_bytes":0,"copied_bytes":0,"created_at_ms":1700000000000}"#;
-        let rag = r#"{"policy":{"policy_id":"remote-rag","source_bucket":"bucket-a","prefix_filter":"kb/","target_table":"t_rag","vector_index_name":null,"sparse_index_name":"rag_bm25_idx","chunk_tokens":512,"chunk_overlap":64,"sparse_bm25":true,"dense_embed":null,"max_object_bytes":16777216,"enabled":true,"created_at_ms":1700000000000,"updated_at_ms":1700000000000},"stats":{"policy_id":"remote-rag","indexed_objects":4,"indexed_chunks":20,"skipped_unchanged_chunks":3,"deleted_objects":0,"failed_events":0,"dlq_count":0,"last_sync_ms":1700000001000,"last_error":null},"dlq_entries":[]}"#;
-        let r = if req.contains("GET /console/api/admin/branches") {
-            r#"{"branches":[{"branch_id":"remote-exp","scope":{"kind":"bucket","target":"ml"},"base_generation":4,"base_timestamp_ms":1700000000000,"created_at_ms":1700000000000,"overlay_key_count":2,"status":"active"}]}"#.into()
-        } else if req.contains("/console/api/admin/branches") {
-            r#"{"source_branch":"remote-exp","target_branch":"main","strategy":"fast_forward","merged_keys":2,"deleted_keys":0,"overwritten_keys":0,"conflicts":[],"committed_generation":5,"merged_at_ms":1700000001000}"#.into()
-        } else if req.contains("POST /console/api/user/projections/create") {
-            proj.into()
-        } else if req.contains("GET /console/api/user/projections") {
-            format!(r#"{{"projections":[{proj}]}}"#)
-        } else if req.contains("/console/api/user/projections") {
-            r#"{"deleted":true,"projection_id":"remote-s3"}"#.into()
-        } else if req.contains("POST /console/api/user/autorag/create")
-            || req.contains("GET /console/api/user/autorag/remote-rag")
-        {
-            rag.into()
-        } else if req.contains("GET /console/api/user/autorag") {
-            format!(r#"{{"policies":[{rag}]}}"#)
-        } else if req.contains("/console/api/user/autorag") {
-            r#"{"deleted":true,"policy_id":"remote-rag"}"#.into()
-        } else if req.contains("GET /console/api/admin/shield/status") {
-            r#"{"policy":{"enabled":true,"compression_ratio_floor":0.96,"min_burst_ops":32,"min_burst_bytes":1048576,"window_secs":30,"auto_worm_freeze":true,"auto_quarantine_principal":true,"worm_retain_secs":86400,"exempt_principals":["svc:backup"],"exempt_buckets":["cold-archive"]},"active_worm_locks":[],"quarantined_principals":[],"suspected_alerts_total":2}"#.into()
-        } else if req.contains("POST /console/api/admin/shield/policy") {
-            body.to_owned()
-        } else if req.contains("POST /console/api/admin/shield/quarantine") {
-            r#"{"principal_id":"user:mallory","reason":"remote","incident_id":"inc-1","quarantined_at_ms":1700000000000,"quarantined_by":"admin"}"#.into()
-        } else {
-            r#"{"unquarantined":true,"principal":{"principal_id":"user:mallory","reason":"remote","incident_id":"inc-1","quarantined_at_ms":1700000000000,"quarantined_by":"admin"}}"#.into()
-        };
-        ("application/json", r)
-    });
-    let f_ro = format!("--console http://{addr} --cookie gamja_session=s1");
-    let f_rw = format!("{f_ro} --csrf c1");
-    let remote_cases: [(&str, &str, Value); 13] = [
-        (
-            &format!("branch list {f_ro} --json"),
-            "/branches/0/branch_id",
-            json!("remote-exp"),
-        ),
-        (
-            &format!("branch merge --source remote-exp --strategy fast-forward {f_rw} --json"),
-            "/strategy",
-            json!("fast_forward"),
-        ),
-        (
+    let dir = tempfile::tempdir().unwrap();
+    let mut pki = TestPki::new("cli-mtls-e2e");
+    let (agent_cert, agent_key) = pki.issue(PeerRole::Agent, "agent-1");
+    let (ctrl_cert, ctrl_key) = pki.issue(PeerRole::Controller, "ctrl-1");
+    let (cli_cert, cli_key) = pki.issue(PeerRole::CliAdmin, "cli-admin-1");
+    let pki_dir = dir.path().join("pki");
+    write_pki_files_atomic(&pki_dir, &pki.ca_pem, &cli_cert, &cli_key).unwrap();
+
+    // 1. Start mock :7000 mTLS Agent supporting Branch, Projection, Auto-RAG, and PlatformTable.
+    let rpc = Arc::new(MockClusterRpc::default());
+    let mem_tables = Arc::new(MemTable::new());
+    let mut table_svc = TableServices::new(Arc::clone(&mem_tables) as Arc<dyn TablePort>);
+    table_svc.directory = Some(Arc::clone(&mem_tables) as Arc<dyn PartitionDirectoryPort>);
+    table_svc.platform_ensure = Some(Arc::clone(&mem_tables) as Arc<dyn PlatformTableEnsurePort>);
+    let svcs = MultiplexServices::default()
+        .with_table(table_svc)
+        .with_extension(&BranchRpcExtension::new(
+            Arc::clone(&rpc) as Arc<dyn BranchRpcHandler>
+        ))
+        .unwrap()
+        .with_extension(&ProjectionRpcExtension::new(
+            Arc::clone(&rpc) as Arc<dyn ProjectionRpcHandler>
+        ))
+        .unwrap()
+        .with_extension(&AutoRagRpcExtension::new(
+            Arc::clone(&rpc) as Arc<dyn AutoRagRpcHandler>
+        ))
+        .unwrap();
+    let agent = start_multiplex_tls(
+        ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+        svcs,
+        &agent_cert,
+        &agent_key,
+        &pki.ca_pem,
+    )
+    .unwrap();
+    let aflags = format!(
+        "--agent {} --tls-dir {}",
+        agent.address(),
+        pki_dir.display()
+    );
+
+    // Branch over :7000 mTLS
+    assert_eq!(
+        clij(
+            &format!("branch create remote-exp --scope bucket:ml {aflags} --json"),
+            None
+        )["branch_id"],
+        json!("remote-exp")
+    );
+    assert_eq!(
+        clij(&format!("branch list {aflags} --json"), None).pointer("/branches/0/branch_id"),
+        Some(&json!("remote-exp"))
+    );
+    assert_eq!(
+        clij(
+            &format!("branch merge --source remote-exp --strategy fast-forward {aflags} --json"),
+            None
+        )["strategy"],
+        json!("fast_forward")
+    );
+    assert_eq!(
+        clij(&format!("branch delete remote-exp {aflags} --json"), None)["deleted"],
+        json!(true)
+    );
+
+    // Mount (Projection) over :7000 mTLS
+    assert_eq!(
+        clij(
             &format!(
-                "mount create --id remote-s3 --source s3://bucket-a --export /s3/remote --user-space {f_rw} --json"
+                "mount create --id remote-s3 --source s3://bucket-a --export /s3/remote {aflags} --json"
             ),
-            "/projection_id",
-            json!("remote-s3"),
-        ),
-        (
-            &format!("mount list --user-space {f_ro} --json"),
-            "/projections/0/projection_id",
-            json!("remote-s3"),
-        ),
-        (
-            &format!("mount delete remote-s3 --user-space {f_rw} --json"),
-            "/deleted",
-            json!(true),
-        ),
-        (
+            None
+        )["projection_id"],
+        json!("remote-s3")
+    );
+    assert_eq!(
+        clij(&format!("mount list {aflags} --json"), None).pointer("/projections/0/projection_id"),
+        Some(&json!("remote-s3"))
+    );
+    assert_eq!(
+        clij(&format!("mount delete remote-s3 {aflags} --json"), None)["deleted"],
+        json!(true)
+    );
+
+    // Auto-RAG over :7000 mTLS
+    assert_eq!(
+        clij(
             &format!(
-                "rag create --id remote-rag --bucket bucket-a --table t_rag --prefix kb/ --user-space {f_rw} --json"
+                "rag create --id remote-rag --bucket bucket-a --table t_rag --prefix kb/ {aflags} --json"
             ),
-            "/policy/policy_id",
-            json!("remote-rag"),
+            None
+        )
+        .pointer("/policy/policy_id"),
+        Some(&json!("remote-rag"))
+    );
+    assert_eq!(
+        clij(&format!("rag list {aflags} --json"), None).pointer("/policies/0/policy/policy_id"),
+        Some(&json!("remote-rag"))
+    );
+    assert_eq!(
+        clij(&format!("rag status remote-rag {aflags} --json"), None)
+            .pointer("/stats/indexed_chunks"),
+        Some(&json!(20))
+    );
+    assert_eq!(
+        clij(&format!("rag delete remote-rag {aflags} --json"), None)["deleted"],
+        json!(true)
+    );
+
+    // Authz apply & explain over :7000 mTLS PlatformTableClient (AuthzStore + Authorizer)
+    let manifest_path = dir.path().join("authz.yaml");
+    std::fs::write(
+        &manifest_path,
+        r#"
+namespaces:
+  - namespace: app
+policies:
+  - namespace: app
+    name: ro
+    policy:
+      Version: "2012-10-17"
+      Statement:
+        - Effect: Allow
+          Action: "s3:GetObject"
+          Resource: "arn:aws:s3:::app/*"
+roles:
+  - namespace: app
+    name: runner
+    trust_policy:
+      Version: "2012-10-17"
+      Statement:
+        - Effect: Allow
+          Principal: "*"
+          Action: "sts:AssumeRoleWithWebIdentity"
+    attached_policies:
+      - ro
+"#,
+    )
+    .unwrap();
+    let applied = clij(
+        &format!(
+            "authz apply -f {} --validate {aflags}",
+            manifest_path.display()
         ),
-        (
-            &format!("rag list --user-space {f_ro} --json"),
-            "/policies/0/policy/policy_id",
-            json!("remote-rag"),
+        None,
+    );
+    assert_eq!(applied["namespaces_applied"], json!(1));
+    assert_eq!(applied["policies_applied"], json!(1));
+    assert_eq!(applied["roles_applied"], json!(1));
+    let explained_allow = clij(
+        &format!(
+            "authz explain --role arn:gamja:iam::app:role/runner --action s3:GetObject --resource arn:aws:s3:::app/k {aflags}"
         ),
-        (
-            &format!("rag status remote-rag --user-space {f_ro} --json"),
-            "/stats/indexed_chunks",
-            json!(20),
+        None,
+    );
+    assert_eq!(explained_allow["decision"], json!("allow"));
+    let explained_deny = clij(
+        &format!(
+            "authz explain --role arn:gamja:iam::app:role/runner --action s3:PutObject --resource arn:aws:s3:::app/k {aflags}"
         ),
-        (
-            &format!("rag delete remote-rag --user-space {f_rw} --json"),
-            "/deleted",
-            json!(true),
-        ),
-        (
-            &format!("shield status {f_ro} --json"),
-            "/suspected_alerts_total",
-            json!(2),
-        ),
-        (
+        None,
+    );
+    assert_ne!(explained_deny["decision"], json!("allow"));
+
+    agent.shutdown().unwrap();
+
+    // 2. Shield & Hook test strictly over Controller :7443 mTLS.
+    let (ctrl_addr, ctrl_srv) = mock_mtls_http(
+        6,
+        ctrl_cert,
+        ctrl_key,
+        pki.ca_pem.clone(),
+        |req, body| {
+            let reply = if req.contains("POST /v1/ctrl/ops/shield/status") {
+                r#"{"policy":{"enabled":true,"compression_ratio_floor":0.96,"min_burst_ops":32,"min_burst_bytes":1048576,"window_secs":30,"auto_worm_freeze":true,"auto_quarantine_principal":true,"worm_retain_secs":86400,"exempt_principals":["svc:backup"],"exempt_buckets":["cold-archive"]},"active_worm_locks":[],"quarantined_principals":[],"suspected_alerts_total":2}"#.into()
+            } else if req.contains("POST /v1/ctrl/ops/shield/policy") {
+                body.to_owned()
+            } else if req.contains("POST /v1/ctrl/ops/shield/quarantine") {
+                r#"{"principal_id":"user:mallory","reason":"remote","incident_id":"inc-1","quarantined_at_ms":1700000000000,"quarantined_by":"gamja-cli"}"#.into()
+            } else if req.contains("POST /v1/ctrl/ops/shield/unquarantine") {
+                r#"{"unquarantined":true,"principal":{"principal_id":"user:mallory","reason":"remote","incident_id":"inc-1","quarantined_at_ms":1700000000000,"quarantined_by":"gamja-cli"}}"#.into()
+            } else if req.contains("POST /v1/ctrl/hooks/test") {
+                r#"{"delivery_id":"del-1","hook_id":"hook-1","event_id":"evt-test","event_type":"io.gamja.hook.test","status":"delivered","attempt":1,"http_status":200,"error":null,"updated_at_ms":1700000000000}"#.into()
+            } else {
+                panic!("unexpected controller mTLS request: {req}");
+            };
+            ("application/json", reply)
+        },
+    );
+    let cflags = format!(
+        "--controller https://{ctrl_addr} --pki-dir {}",
+        pki_dir.display()
+    );
+    assert_eq!(
+        clij(&format!("shield status {cflags} --json"), None)["suspected_alerts_total"],
+        json!(2)
+    );
+    assert_eq!(
+        clij(
             &format!(
-                "shield policy --exempt-principals svc:backup,svc:etl --add-exempt-bucket staging-tmp {f_rw} --json"
+                "shield policy --exempt-principals svc:backup,svc:etl --add-exempt-bucket staging-tmp {cflags} --json"
             ),
-            "/exempt_buckets",
-            json!(["cold-archive", "staging-tmp"]),
-        ),
-        (
-            &format!("shield quarantine --principal user:mallory --reason remote {f_rw} --json"),
-            "/principal_id",
-            json!("user:mallory"),
-        ),
-        (
-            &format!("shield unquarantine user:mallory {f_rw} --json"),
-            "/unquarantined",
-            json!(true),
-        ),
-    ];
-    for (cmd, ptr, exp) in remote_cases {
-        assert_eq!(clij(cmd, None).pointer(ptr), Some(&exp), "cmd: {cmd}");
-    }
-    srv.join().unwrap();
+            None
+        )["exempt_buckets"],
+        json!(["cold-archive", "staging-tmp"])
+    );
+    assert_eq!(
+        clij(
+            &format!("shield quarantine --principal user:mallory --reason remote {cflags} --json"),
+            None
+        )["principal_id"],
+        json!("user:mallory")
+    );
+    assert_eq!(
+        clij(
+            &format!("shield unquarantine user:mallory {cflags} --json"),
+            None
+        )["unquarantined"],
+        json!(true)
+    );
+    assert_eq!(
+        clij(&format!("--output json hook test hook-1 {cflags}"), None)["status"],
+        json!("delivered")
+    );
+    ctrl_srv.join().unwrap();
 }

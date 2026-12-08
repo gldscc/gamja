@@ -38,6 +38,21 @@ pub fn create_image(dir: &Path, name: &str, bytes: u64, limits: Limits) -> Resul
     Ok(path)
 }
 
+/// Run one bounded cycle of the sole online GC authority against an embedded `Pool`.
+pub fn run_online_gc(pool: &Pool) -> Result<contracts::agent::OnlineGcReport> {
+    pool::gc::OnlineGcEngine::for_pool(pool, pool::gc::OnlineGcConfig::default())?
+        .run_once(contracts::agent::OnlineGcRequest::default())
+}
+
+/// Read one `name=<u64>` counter from an online GC report's telemetry detail.
+pub fn report_counter(report: &contracts::agent::OnlineGcReport, name: &str) -> u64 {
+    report
+        .detail
+        .split_whitespace()
+        .find_map(|token| token.strip_prefix(name)?.strip_prefix('=')?.parse().ok())
+        .unwrap_or_else(|| panic!("online GC report lacks {name}: {}", report.detail))
+}
+
 pub fn read_object(service: &dyn ObjectService, object: &ObjectInfo) -> Vec<u8> {
     let mut bytes = Vec::new();
     service

@@ -15,7 +15,7 @@ use volume::{
 fn image() -> (tempfile::TempDir, std::path::PathBuf, Group) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("gc.img");
-    let group = Group::create_image(&path, format::DATA_START + 4 * SEGMENT_BYTES).unwrap();
+    let group = Group::create_image(&path, 10 * (format::DATA_START + 4 * SEGMENT_BYTES)).unwrap();
     (dir, path, group)
 }
 
@@ -200,13 +200,15 @@ fn collection_and_reuse_commit_faults_preserve_live_payload_and_reject_bank_corr
         }
     }
     let (_dir, path, group) = image();
+    let btree_base = group.block_container().btree_window().0;
     drop(group);
     let mut file = OpenOptions::new()
         .read(true)
         .write(true)
         .open(&path)
         .unwrap();
-    file.seek(SeekFrom::Start(format::BANK_START + 91)).unwrap();
+    file.seek(SeekFrom::Start(btree_base + format::BANK_START + 91))
+        .unwrap();
     file.write_all(&[9]).unwrap();
     file.sync_all().unwrap();
     assert!(Group::open(&[path]).is_err());
@@ -214,7 +216,7 @@ fn collection_and_reuse_commit_faults_preserve_live_payload_and_reject_bank_corr
 
 #[test]
 fn epoch_deferred_pending_free_and_snapshot_pin_starvation_guard() {
-    let cap = format::DATA_START + 6 * SEGMENT_BYTES;
+    let cap = 8 * (format::DATA_START + 6 * SEGMENT_BYTES);
     {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("epoch-reclaim.img");

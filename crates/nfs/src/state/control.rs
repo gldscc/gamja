@@ -18,6 +18,7 @@ pub(super) fn random<const N: usize>() -> Result<[u8; N]> {
     Ok(bytes)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Control {
     pub(super) export: [u8; 16],
     pub(super) secret: [u8; 32],

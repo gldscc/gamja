@@ -5,7 +5,7 @@
 use super::{
     format::{ErasureProfile, StripeHeader},
     packer::{PackedStripe, StripePacker},
-    store::{SlabFabric, resolve_cluster_map},
+    store::SlabFabric,
     topology::{PlacementPlan, plan_placement},
     writer::{StripeRecord, StripeWriteFailure, write_packed_stripe_inner},
 };
@@ -71,6 +71,32 @@ impl SlabFabric {
         failure: StripeWriteFailure,
         epoch: u64,
     ) -> Result<StripeCommitOutput> {
+        if let model::Error::ResourceExhausted(ref msg) = failure.error {
+            if msg.contains("slot capacity") {
+                self.retired_slabs
+                    .write()
+                    .insert(failure.packed.header.slab_id);
+                {
+                    let mut packer = self.packer.lock();
+                    if packer.active_slab_id() == failure.packed.header.slab_id {
+                        packer.rotate_slab();
+                    }
+                }
+                let seq = self.next_local_seq.fetch_add(1, Ordering::AcqRel).max(1);
+                let new_slab_id = SlabId((u64::from(self.replica_prefix) << 32) | u64::from(seq));
+                let new_plan = self.ensure_plan_for_slab(new_slab_id)?;
+                let remapped = remap_packed_stripe(*failure.packed, new_slab_id, new_plan.profile)?;
+                return write_packed_stripe_inner(
+                    remapped,
+                    &new_plan,
+                    epoch,
+                    &self.transport,
+                    &self.directory,
+                )
+                .map_err(|f| f.error);
+            }
+            return Err(failure.error);
+        }
         if failure.failed_replicas.is_empty() {
             return Err(failure.error);
         }
@@ -153,4 +179,34 @@ fn remap_packed_stripe(
         profile: new_profile,
     };
     Ok(packed)
+}
+
+pub(super) fn query_volume_capacity(store: Option<&std::sync::Arc<volume::Store>>) -> u64 {
+    store.map_or(0, |s| {
+        let extra = s.stats().ok().map_or(0, |st| {
+            st.devices
+                .into_iter()
+                .filter(|d| d.id > 0)
+                .fold(0u64, |a, d| a.saturating_add(d.capacity))
+        });
+        s.block_container()
+            .superblock()
+            .capacity
+            .saturating_add(extra)
+    })
+}
+
+pub(super) fn resolve_cluster_map(
+    targets: &[placement::replication::ReplicaTarget],
+    existing: Option<placement::ClusterMap>,
+) -> Result<Option<placement::ClusterMap>> {
+    match existing {
+        Some(map) => Ok(Some(map)),
+        None if targets.len() > 1 => Ok(Some(placement::ClusterMap::build(
+            1,
+            targets.to_vec(),
+            Default::default(),
+        )?)),
+        None => Ok(None),
+    }
 }

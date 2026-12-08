@@ -1,4 +1,5 @@
 use crate::{runtime::microstore_routing::MicroStoreTableRouter, table_runtime::TableRuntime};
+use arc_swap::ArcSwapOption;
 use contracts::{
     auto_rag::{
         AutoRagPolicy,
@@ -9,110 +10,247 @@ use contracts::{
         validate_policy_id,
     },
     events::CloudEvent,
-    table::TableName,
+    table::{
+        AbortTransactReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
+        CommitTransactReq, DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp,
+        PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp, QueryReq, QueryResp,
+        ScanReq, ScanResp, TableId, TableMetricsSnapshot, TableName, TablePort, TableSchema,
+        TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
+    },
 };
 use model::{Error, Result};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+use table::auto_rag::AutoRagTableTarget;
 use transport::AutoRagRpcHandler;
 
-type ShieldEventHook = Arc<dyn Fn(CloudEvent) -> Result<()> + Send + Sync>;
+struct PolicyMatcherSnapshot {
+    authority_ptr: usize,
+    policy_epoch: u64,
+    /// Enabled policy `prefix_filter`s keyed by `source_bucket` for `O(1)` event filtering.
+    by_bucket: HashMap<String, Vec<String>>,
+}
 
-/// Typed `:7000` `AutoRagRpcHandler` routing `/v1/autorag/{read,event,admin}` deterministically
-/// across [`MicroStoreTableRouter`] shard [`TableRuntime`]s.
+impl PolicyMatcherSnapshot {
+    fn from_policies(authority_ptr: usize, policy_epoch: u64, policies: &[AutoRagPolicy]) -> Self {
+        let mut by_bucket: HashMap<String, Vec<String>> = HashMap::new();
+        for p in policies {
+            if p.enabled {
+                by_bucket
+                    .entry(p.source_bucket.clone())
+                    .or_default()
+                    .push(p.prefix_filter.clone());
+            }
+        }
+        Self {
+            authority_ptr,
+            policy_epoch,
+            by_bucket,
+        }
+    }
+
+    #[inline]
+    fn matches(&self, bucket: &str, object_key: &str) -> bool {
+        self.by_bucket
+            .get(bucket)
+            .is_some_and(|prefixes| prefixes.iter().any(|pfx| object_key.starts_with(pfx)))
+    }
+}
+
+/// Non-owning [`AutoRagTableTarget`] adapter over [`MicroStoreTableRouter`].
+///
+/// Uses a [`Weak`] reference so attaching it to the canonical authority shard's
+/// `AutoRagRuntime` never forms an `Arc` cycle (`MicroStoreTableRouter -> TableRuntime -> AutoRagRuntime`).
+struct WeakRouterTableTarget(Weak<MicroStoreTableRouter>);
+
+impl WeakRouterTableTarget {
+    fn router(&self) -> Result<Arc<MicroStoreTableRouter>> {
+        self.0
+            .upgrade()
+            .ok_or_else(|| Error::Conflict("table router is shutting down".into()))
+    }
+}
+
+macro_rules! delegate_weak_table_port {
+    ($($method:ident($req:ty) -> $resp:ty);* $(;)?) => {
+        $(fn $method(&self, req: &$req) -> Result<$resp> {
+            self.router()?.$method(req)
+        })*
+    };
+}
+
+impl TablePort for WeakRouterTableTarget {
+    delegate_weak_table_port!(
+        put_item(PutItemReq) -> PutItemResp;
+        get_item(GetItemReq) -> GetItemResp;
+        update_item(UpdateItemReq) -> UpdateItemResp;
+        delete_item(DeleteItemReq) -> DeleteItemResp;
+        query(QueryReq) -> QueryResp;
+        scan(ScanReq) -> ScanResp;
+        batch_get(BatchGetReq) -> BatchGetResp;
+        batch_write(BatchWriteReq) -> BatchWriteResp;
+        transact_write(TransactWriteReq) -> TransactWriteResp;
+        prepare_transact_item(PrepareTransactReq) -> PrepareTransactResp;
+        commit_transact(CommitTransactReq) -> ();
+        abort_transact(AbortTransactReq) -> ();
+    );
+
+    fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
+        self.router()?.table_metrics(table_id)
+    }
+}
+
+impl AutoRagTableTarget for WeakRouterTableTarget {
+    fn get_table_schema_by_name(&self, name: &TableName) -> Result<TableSchema> {
+        self.router()?.get_table_schema_by_name(name)
+    }
+}
+
+/// Typed `:7000` `AutoRagRpcHandler` anchoring all `AutoRagPolicy` metadata in one canonical
+/// replicated authority shard (`MicroStoreTableRouter::primary_engine`) while routing chunk
+/// indexing through `MicroStoreTableRouter` to `policy.target_table`'s owning shard.
+///
+/// Maintains an epoch-coherent in-memory `source_bucket -> prefix_filter` matcher so
+/// non-matching S3 `CloudEvent`s short-circuit in `O(1)` with zero shard scans or eager
+/// shard engine spawns.
 pub struct AgentAutoRagRpc {
     table_router: Arc<MicroStoreTableRouter>,
-    shield_hook: Option<ShieldEventHook>,
+    table_target: Arc<dyn AutoRagTableTarget>,
+    matcher: ArcSwapOption<PolicyMatcherSnapshot>,
+    matcher_refreshes: AtomicU64,
+    short_circuits: AtomicU64,
 }
 
 impl AgentAutoRagRpc {
     pub fn new(table_router: Arc<MicroStoreTableRouter>) -> Self {
+        let table_target: Arc<dyn AutoRagTableTarget> =
+            Arc::new(WeakRouterTableTarget(Arc::downgrade(&table_router)));
         Self {
             table_router,
-            shield_hook: None,
+            table_target,
+            matcher: ArcSwapOption::empty(),
+            matcher_refreshes: AtomicU64::new(0),
+            short_circuits: AtomicU64::new(0),
         }
     }
 
-    pub fn with_shield_hook(mut self, hook: ShieldEventHook) -> Self {
-        self.shield_hook = Some(hook);
-        self
+    /// Number of times the in-memory bucket-prefix matcher was refreshed from the authority shard.
+    pub fn matcher_refresh_count(&self) -> u64 {
+        self.matcher_refreshes.load(Ordering::Relaxed)
     }
 
-    fn shard_owning_policy(&self, policy_id: &str) -> Result<Option<Arc<TableRuntime>>> {
-        for rt in self.table_router.all_shard_engines()? {
-            if rt.auto_rag().get_policy(policy_id)?.is_some() {
-                return Ok(Some(rt));
-            }
+    /// Number of S3 `CloudEvent`s short-circuited in `O(1)` without shard scans or queueing.
+    pub fn event_short_circuit_count(&self) -> u64 {
+        self.short_circuits.load(Ordering::Relaxed)
+    }
+
+    /// Resolves the single canonical replicated shard owning all Auto-RAG policy/stats/idx/DLQ
+    /// metadata and ensures cross-shard `MicroStoreTableRouter` chunk routing is attached.
+    fn authority_engine(&self) -> Result<Arc<TableRuntime>> {
+        let rt = self.table_router.primary_engine()?;
+        if !rt.auto_rag().has_table_target() {
+            rt.auto_rag()
+                .attach_table_target(Arc::clone(&self.table_target));
         }
-        Ok(None)
+        Ok(rt)
     }
 
-    fn resolve_target_shard_for_policy(&self, policy: &AutoRagPolicy) -> Result<Arc<TableRuntime>> {
-        if let Ok(name) = TableName::parse(&policy.target_table)
-            && let Ok(schema) = self.table_router.get_table_schema_by_name(&name)
+    fn refresh_matcher(&self, authority: &Arc<TableRuntime>) -> Result<Arc<PolicyMatcherSnapshot>> {
+        let epoch = authority.auto_rag().policy_epoch();
+        let policies = authority.auto_rag().list_policies_masked()?;
+        let snap = Arc::new(PolicyMatcherSnapshot::from_policies(
+            Arc::as_ptr(authority) as usize,
+            epoch,
+            &policies,
+        ));
+        self.matcher.store(Some(Arc::clone(&snap)));
+        self.matcher_refreshes.fetch_add(1, Ordering::Relaxed);
+        Ok(snap)
+    }
+
+    fn load_or_refresh_matcher(
+        &self,
+        authority: &Arc<TableRuntime>,
+    ) -> Result<Arc<PolicyMatcherSnapshot>> {
+        let authority_ptr = Arc::as_ptr(authority) as usize;
+        let epoch = authority.auto_rag().policy_epoch();
+        if let Some(cached) = self.matcher.load_full()
+            && cached.authority_ptr == authority_ptr
+            && cached.policy_epoch == epoch
         {
-            return self.table_router.engine_for_table(schema.id);
+            return Ok(cached);
         }
-        if let Some(existing) = self.shard_owning_policy(&policy.policy_id)? {
-            return Ok(existing);
-        }
-        self.table_router
-            .engine_for_key(policy.target_table.as_bytes())
+        self.refresh_matcher(authority)
     }
 
     fn handle_event(&self, event: CloudEvent) -> Result<()> {
-        if event.event_type == contracts::security_shield::RANSOMWARE_EVENT {
-            if let Some(hook) = &self.shield_hook {
-                hook(event)?;
-            }
+        let authority = self.authority_engine()?;
+        let matcher = self.load_or_refresh_matcher(&authority)?;
+        if matcher.by_bucket.is_empty() {
+            self.short_circuits.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
-        let mut enqueued_any = false;
-        for rt in self.table_router.all_shard_engines()? {
-            if rt.auto_rag().list_policies_masked()?.is_empty() {
-                continue;
-            }
-            if rt.auto_rag().enqueue_cloud_event(event.clone(), None)? {
-                enqueued_any = true;
-            }
+        let Some((bucket, object_key)) = extract_event_bucket_key(&event) else {
+            return Err(Error::InvalidArgument(
+                "CloudEvent missing bucket or object_key".into(),
+            ));
+        };
+        if !matcher.matches(bucket, object_key) {
+            self.short_circuits.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
         }
-        if enqueued_any {
+        if authority.auto_rag().enqueue_cloud_event(event, None)? {
             self.table_router.wake_auto_rag();
         }
         Ok(())
     }
 }
 
+fn extract_event_bucket_key(event: &CloudEvent) -> Option<(&str, &str)> {
+    let subject_parts = event.subject.split_once('/');
+    let bucket = event
+        .data
+        .get("bucket")
+        .and_then(|v| v.as_str())
+        .or_else(|| subject_parts.map(|(b, _)| b))?;
+    let object_key = event
+        .data
+        .get("key")
+        .or_else(|| event.data.get("object_key"))
+        .and_then(|v| v.as_str())
+        .or_else(|| subject_parts.map(|(_, k)| k))?;
+    Some((bucket, object_key))
+}
+
 impl AutoRagRpcHandler for AgentAutoRagRpc {
     fn handle(&self, req: AutoRagRpcReq) -> Result<AutoRagRpcResp> {
         match req {
             AutoRagRpcReq::ListPolicies => {
-                let mut by_id = BTreeMap::new();
-                for rt in self.table_router.all_shard_engines()? {
-                    for p in rt.auto_rag().list_policies_masked()? {
-                        by_id.insert(p.policy_id.clone(), p);
-                    }
-                }
-                Ok(AutoRagRpcResp::Policies(by_id.into_values().collect()))
+                let authority = self.authority_engine()?;
+                let mut policies = authority.auto_rag().list_policies_masked()?;
+                policies.sort_unstable_by(|a, b| a.policy_id.cmp(&b.policy_id));
+                Ok(AutoRagRpcResp::Policies(policies))
             }
             AutoRagRpcReq::GetStatus { policy_id } => {
                 validate_policy_id(&policy_id)?;
-                for rt in self.table_router.all_shard_engines()? {
-                    match rt.auto_rag().status(&policy_id) {
-                        Ok(status) => return Ok(AutoRagRpcResp::Status(Some(Box::new(status)))),
-                        Err(Error::NotFound) => continue,
-                        Err(err) => return Err(err),
-                    }
+                let authority = self.authority_engine()?;
+                match authority.auto_rag().status(&policy_id) {
+                    Ok(status) => Ok(AutoRagRpcResp::Status(Some(Box::new(status)))),
+                    Err(Error::NotFound) => Ok(AutoRagRpcResp::Status(None)),
+                    Err(err) => Err(err),
                 }
-                Ok(AutoRagRpcResp::Status(None))
             }
             AutoRagRpcReq::ListDlq { policy_id } => {
                 if let Some(pid) = policy_id.as_deref() {
                     validate_policy_id(pid)?;
                 }
-                let mut entries = Vec::new();
-                for rt in self.table_router.all_shard_engines()? {
-                    entries.extend(rt.auto_rag().list_dlq(policy_id.as_deref())?);
-                }
+                let authority = self.authority_engine()?;
+                let mut entries = authority.auto_rag().list_dlq(policy_id.as_deref())?;
                 entries.sort_unstable_by(|a, b| {
                     a.policy_id
                         .cmp(&b.policy_id)
@@ -121,39 +259,38 @@ impl AutoRagRpcHandler for AgentAutoRagRpc {
                 Ok(AutoRagRpcResp::Dlq(entries))
             }
             AutoRagRpcReq::QueueStats => {
-                let mut agg = WireQueueStats::default();
-                for rt in self.table_router.all_shard_engines()? {
-                    let s = rt.auto_rag().queue_stats();
-                    agg.enqueued_total = agg.enqueued_total.saturating_add(s.enqueued_total);
-                    agg.dropped_full_total =
-                        agg.dropped_full_total.saturating_add(s.dropped_full_total);
-                    agg.processed_events_total = agg
-                        .processed_events_total
-                        .saturating_add(s.processed_events_total);
-                    agg.failed_events_total = agg
-                        .failed_events_total
-                        .saturating_add(s.failed_events_total);
-                    agg.queue_len = agg.queue_len.saturating_add(s.queue_len);
-                }
-                Ok(AutoRagRpcResp::QueueStats(agg))
+                let authority = self.authority_engine()?;
+                let s = authority.auto_rag().queue_stats();
+                Ok(AutoRagRpcResp::QueueStats(WireQueueStats {
+                    enqueued_total: s.enqueued_total,
+                    dropped_full_total: s.dropped_full_total,
+                    processed_events_total: s.processed_events_total,
+                    failed_events_total: s.failed_events_total,
+                    queue_len: s.queue_len,
+                }))
             }
             AutoRagRpcReq::UpsertPolicy(policy) => {
-                let rt = self.resolve_target_shard_for_policy(&policy)?;
-                rt.auto_rag().upsert_policy(&policy)?;
+                let authority = self.authority_engine()?;
+                authority.auto_rag().upsert_policy(&policy)?;
+                self.refresh_matcher(&authority)?;
                 Ok(AutoRagRpcResp::Unit)
             }
             AutoRagRpcReq::EnsureTableAndUpsertPolicy { table_id, policy } => {
-                let rt = self.table_router.engine_for_table(table_id)?;
-                rt.ensure_auto_rag_table(table_id, &policy)?;
-                rt.upsert_auto_rag_policy(&policy)?;
+                let target_rt = self.table_router.engine_for_table(table_id)?;
+                target_rt.ensure_auto_rag_table(table_id, &policy)?;
+                let authority = self.authority_engine()?;
+                authority.upsert_auto_rag_policy(&policy)?;
+                self.refresh_matcher(&authority)?;
                 Ok(AutoRagRpcResp::Unit)
             }
             AutoRagRpcReq::DeletePolicy { policy_id } => {
                 validate_policy_id(&policy_id)?;
-                let Some(rt) = self.shard_owning_policy(&policy_id)? else {
+                let authority = self.authority_engine()?;
+                if authority.auto_rag().get_policy(&policy_id)?.is_none() {
                     return Err(Error::NotFound);
-                };
-                rt.auto_rag().delete_policy(&policy_id)?;
+                }
+                authority.auto_rag().delete_policy(&policy_id)?;
+                self.refresh_matcher(&authority)?;
                 Ok(AutoRagRpcResp::Unit)
             }
             AutoRagRpcReq::EnqueueEvent {
@@ -174,45 +311,25 @@ impl AutoRagRpcHandler for AgentAutoRagRpc {
                 if let Some(eid) = entry_id.as_deref() {
                     validate_policy_id(eid)?;
                 }
-                let mut report = AutoRagDlqReplayReport {
-                    attempted: 0,
-                    recovered: 0,
-                    still_failing: 0,
-                    replayed_ids: Vec::new(),
-                };
-                match policy_id.as_deref() {
+                let authority = self.authority_engine()?;
+                let part = match policy_id.as_deref() {
                     Some(pid) => {
-                        let Some(rt) = self.shard_owning_policy(pid)? else {
-                            return Err(Error::NotFound);
-                        };
-                        let part =
-                            rt.auto_rag()
-                                .replay_dlq_entry(pid, entry_id.as_deref(), limit)?;
-                        report.attempted = part.attempted;
-                        report.recovered = part.recovered;
-                        report.still_failing = part.still_failing;
+                        authority
+                            .auto_rag()
+                            .replay_dlq_entry(pid, entry_id.as_deref(), limit)?
                     }
-                    None => {
-                        for rt in self.table_router.all_shard_engines()? {
-                            let remaining = limit.saturating_sub(report.attempted);
-                            if remaining == 0 {
-                                break;
-                            }
-                            let part = rt.auto_rag().replay_dlq(None, remaining)?;
-                            report.attempted = report.attempted.saturating_add(part.attempted);
-                            report.recovered = report.recovered.saturating_add(part.recovered);
-                            report.still_failing =
-                                report.still_failing.saturating_add(part.still_failing);
-                        }
-                    }
-                }
-                Ok(AutoRagRpcResp::ReplayReport(report))
+                    None => authority.auto_rag().replay_dlq(None, limit)?,
+                };
+                Ok(AutoRagRpcResp::ReplayReport(AutoRagDlqReplayReport {
+                    attempted: part.attempted,
+                    recovered: part.recovered,
+                    still_failing: part.still_failing,
+                    replayed_ids: Vec::new(),
+                }))
             }
             AutoRagRpcReq::DrainNow => {
-                let mut drained = 0usize;
-                for rt in self.table_router.all_shard_engines()? {
-                    drained = drained.saturating_add(rt.auto_rag().drain_pending()?);
-                }
+                let authority = self.authority_engine()?;
+                let drained = authority.auto_rag().drain_pending()?;
                 Ok(AutoRagRpcResp::Drained(drained))
             }
         }

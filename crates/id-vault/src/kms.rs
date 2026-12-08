@@ -13,7 +13,7 @@ use crate::{
     tables::VaultStore,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use contracts::iam_actions::kms as kms_act;
+use contracts::{iam_actions::kms as kms_act, table::AttributeValue};
 use model::{Error, Result, time::now_ms};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -210,8 +210,13 @@ impl KmsService {
             target_key_id: meta.key_id.clone(),
             created_at_ms: now_ms(),
         };
+        let gsi_pk = format!("{PK_ALIAS_PREFIX}{tenant}");
+        let gsi_sk = alias_name.to_owned();
         self.store
-            .put_json(self.store.ids.vault_secrets, &apk, SK_META, &rec, |_| {})?;
+            .put_json(self.store.ids.vault_secrets, &apk, SK_META, &rec, |item| {
+                item.insert("gsi_tenant_group_pk".to_owned(), AttributeValue::S(gsi_pk));
+                item.insert("gsi_tenant_group_sk".to_owned(), AttributeValue::S(gsi_sk));
+            })?;
         self.audit.record(AuditInput {
             tenant,
             actor: caller.principal.arn(),
@@ -527,12 +532,17 @@ impl KmsService {
     }
 
     pub(crate) fn save_key_meta(&self, meta: &KmsKeyMeta) -> Result<()> {
+        let gsi_pk = format!("KMS#KEY#{}", meta.tenant);
+        let gsi_sk = meta.key_id.clone();
         self.store.put_json(
             self.store.ids.vault_secrets,
             &key_pk(&meta.tenant, &meta.key_id),
             SK_META,
             meta,
-            |_| {},
+            |item| {
+                item.insert("gsi_tenant_group_pk".to_owned(), AttributeValue::S(gsi_pk));
+                item.insert("gsi_tenant_group_sk".to_owned(), AttributeValue::S(gsi_sk));
+            },
         )
     }
 }

@@ -45,20 +45,6 @@ impl LocalSlabBackend {
         }
     }
 
-    pub fn mixed(
-        local_replica: ReplicaId,
-        file: Arc<LocalTransport>,
-        block: Arc<BlockTransport>,
-    ) -> Self {
-        let mut set = HashSet::new();
-        set.insert(local_replica);
-        Self {
-            file: Some(file),
-            file_replicas: ArcSwap::from_pointee(set),
-            block,
-        }
-    }
-
     pub fn file_transport(&self) -> Option<&Arc<LocalTransport>> {
         self.file.as_ref()
     }
@@ -294,6 +280,10 @@ impl PeerTransport {
             rpc_timeout,
             degraded_until_ms: ShardedCache::new(256),
         }
+    }
+
+    pub fn peer_pool(&self) -> Arc<DirectPeerPool> {
+        Arc::clone(&self.pool)
     }
 
     pub fn update_peers(&self, peers: HashMap<ReplicaId, SocketAddr>) {

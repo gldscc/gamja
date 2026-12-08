@@ -42,6 +42,12 @@ pub(super) fn validate_create_request(
     metadata: &BTreeMap<String, String>,
 ) -> S3Result<Option<String>> {
     reject_unsupported_headers(headers)?;
+    if crate::kms::parse_sse_kms_headers(headers)?.is_some() {
+        return Err(s3s::s3_error!(
+            NotImplemented,
+            "SSE-KMS multipart uploads are not supported"
+        ));
+    }
     let content_encoding = crate::object::encoding::request(content_encoding, headers, false)?;
     if key.is_empty() || key.len() > MAX_OBJECT_KEY_BYTES {
         return Err(s3s::s3_error!(InvalidArgument));
@@ -67,6 +73,7 @@ pub(super) fn new_session(params: NewSessionParams) -> Session {
             content_encoding: params.content_encoding,
             metadata: params.metadata,
             modified: params.created,
+            sse_kms: None,
             checksums: Default::default(),
         },
         completed: None,

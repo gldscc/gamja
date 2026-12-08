@@ -1,4 +1,4 @@
-//! Native manifests in the Volume COW root backed by `SlabFabric` bulk chunk storage.
+//! Native manifests in the Volume COW root backed by explicit `Arc<dyn SlabPort>` bulk chunk storage.
 mod atomic;
 mod batch;
 mod clone;
@@ -10,6 +10,7 @@ pub(crate) mod journal;
 pub(crate) mod keys;
 mod oneshot;
 mod read;
+mod reclaim;
 pub(crate) mod references;
 mod stage;
 #[cfg(test)]
@@ -18,21 +19,20 @@ mod stats;
 
 pub use atomic::EncodedBlob;
 pub(crate) use atomic::MaterializedGuard;
-use contracts::{replication::ReplicaId, slab::SlabPort};
+use contracts::slab::{ScopedSlabWrite, SlabPort};
 pub use format::{ManifestId, SCHEMA, SharedManifest, StageKind};
 pub use keys::PREFIX;
 use model::{
     CachePadded, DatasetId, Error, OperationId, Result,
-    cdc::{FastCdcParams, GearTable, slice_with_super_features},
+    cdc::{FastCdcParams, Sketch, chunk_with_super_features, slice_with_super_features},
 };
 use parking_lot::Mutex;
 pub use read::{ManifestChunk, ManifestCursor, NativeFrameStats};
-use replication::slab::{BlockTransport, LocalTransport, ShardTransport, SlabConfig, SlabFabric};
+use replication::slab::SlabFabric;
 pub use stage::Cleanup;
 pub use stats::{NativeBlobStats, StageInfo, StagePage, StagePageData};
 use std::{
     io::Read,
-    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -46,7 +46,9 @@ pub const MAX_ATOMIC_BLOBS: usize = 32;
 pub(crate) const MAX_ATOMIC_CHUNKS: usize = 128;
 pub(crate) const READ_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) const WRITER_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+const STREAM_BATCH_MAX_CHUNKS: usize = 16;
 
+/// Slice an in-memory buffer via canonical `FastCdcParams::DEFAULT` single-pass chunking.
 pub fn slice_bytes<'a>(
     input: &'a [u8],
     mut on_chunk: impl FnMut(&'a [u8]) -> Result<()>,
@@ -54,8 +56,70 @@ pub fn slice_bytes<'a>(
     slice_with_super_features(input, FastCdcParams::DEFAULT, |chunk, _| on_chunk(chunk))
 }
 
-pub fn slice_stream(input: &mut dyn Read, on_chunk: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
-    GearTable::DEFAULT.stream_chunks(input, FastCdcParams::DEFAULT, on_chunk)
+/// Slice a stream via canonical single-pass `FastCDC` + `Sketch` chunking.
+pub fn slice_stream(
+    input: &mut dyn Read,
+    mut on_chunk: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
+    chunk_with_super_features(input, FastCdcParams::DEFAULT, |chunk, _| on_chunk(chunk))
+}
+
+/// Single-pass `FastCDC` + `Sketch` streaming chunk batcher backed by a contiguous buffer and
+/// [`ScopedSlabWrite`], shared across fresh-stream (`oneshot.rs`) and resumed-stream (`stage.rs`)
+/// preparation without duplicate chunking or second-pass sketch recomputation.
+pub(crate) struct StreamChunkBatcher {
+    buf: Vec<u8>,
+    spans: Vec<(usize, usize, Sketch)>,
+}
+
+impl StreamChunkBatcher {
+    pub(crate) fn new() -> Self {
+        Self {
+            buf: Vec::with_capacity(MAX_SMALL_BYTES),
+            spans: Vec::with_capacity(STREAM_BATCH_MAX_CHUNKS),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn should_flush_before(&self, next_len: usize) -> bool {
+        !self.spans.is_empty()
+            && (self.spans.len() >= STREAM_BATCH_MAX_CHUNKS
+                || self.buf.len().saturating_add(next_len) > MAX_SMALL_BYTES)
+    }
+
+    pub(crate) fn push(&mut self, slice: &[u8], sketch: Sketch) {
+        let off = self.buf.len();
+        self.buf.extend_from_slice(slice);
+        self.spans.push((off, slice.len(), sketch));
+    }
+
+    pub(crate) fn flush_into_scoped<'a>(
+        &mut self,
+        slab: &'a dyn SlabPort,
+    ) -> Result<ScopedSlabWrite<'a>> {
+        let mut guard = ScopedSlabWrite::with_capacity(slab, self.spans.len());
+        if self.spans.is_empty() {
+            return Ok(guard);
+        }
+        let refs: Vec<(&[u8], Sketch)> = self
+            .spans
+            .iter()
+            .map(|&(off, len, sketch)| (&self.buf[off..off + len], sketch))
+            .collect();
+        let _ = guard.put_batch(&refs)?;
+        self.spans.clear();
+        self.buf.clear();
+        Ok(guard)
+    }
+}
+
+/// Stream `input` through canonical single-pass `FastCDC` + `Sketch`, delivering each chunk slice
+/// and its precomputed super-feature [`Sketch`] to `on_chunk`.
+pub(crate) fn stream_fastcdc_with_sketch(
+    input: &mut dyn Read,
+    on_chunk: impl FnMut(&[u8], Sketch) -> Result<()>,
+) -> Result<()> {
+    chunk_with_super_features(input, FastCdcParams::DEFAULT, on_chunk)
 }
 
 #[derive(Clone)]
@@ -103,118 +167,15 @@ impl Drop for PrepareGuard {
         self.inner.stream_prepares.fetch_sub(1, Ordering::AcqRel);
     }
 }
-fn default_slab_root(store: &Store, approval_dir: Option<&Path>) -> Result<PathBuf> {
-    if let Some(control) = store.stats()?.devices.into_iter().find(|d| d.id == 0)
-        && control.image
-    {
-        let mut directory = control.path.canonicalize()?.into_os_string();
-        directory.push(".slab");
-        return Ok(PathBuf::from(directory));
-    }
-    if let Some(dir) = approval_dir {
-        return Ok(dir.join("slabs"));
-    }
-    #[cfg(test)]
-    {
-        Ok(std::env::temp_dir().join(format!("gamja-slab-{}", model::hex::encode(&store.id()))))
-    }
-    #[cfg(not(test))]
-    {
-        Err(Error::InvalidArgument(
-            "local SlabFabric requires a file-backed Volume image or explicit approval directory"
-                .into(),
-        ))
-    }
-}
-
-fn default_local_slab(store: &Arc<Store>, approval_dir: Option<&Path>) -> Result<Arc<SlabFabric>> {
-    if approval_dir.is_none()
-        && let Some(container) = store.block_container()
-    {
-        let replica = ReplicaId(container.replica_id());
-        let transport = Arc::new(BlockTransport::new());
-        transport.register_disk(
-            replica,
-            Arc::clone(container.slab_region()),
-            container.disk_id(),
-        );
-        let capacity_bytes = container.superblock().capacity.max(1);
-        let target = local_replica_target(replica, &container.pool_id(), capacity_bytes);
-        let mut cfg = SlabConfig::new(vec![target]);
-        cfg.fault_tolerance = 0;
-        cfg.primary_hint = Some(replica);
-        cfg.cache_budget_bytes = store.limits().cache_bytes;
-        cfg.volume_store = Some(Arc::clone(store));
-        cfg.meta_ring = Some(Arc::clone(
-            container.ring_wal(volume::block_container::RingLane::MetaWal),
-        ));
-        return Ok(Arc::new(SlabFabric::new(
-            cfg,
-            transport as Arc<dyn ShardTransport>,
-        )?));
-    }
-
-    let root = default_slab_root(store, approval_dir)?;
-    let transport = Arc::new(LocalTransport::open(&root)?);
-    let capacity_bytes = store
-        .stats()?
-        .devices
-        .into_iter()
-        .map(|d| d.capacity)
-        .fold(0u64, u64::saturating_add)
-        .max(1);
-    let target = local_replica_target(ReplicaId(store.id()), &store.id(), capacity_bytes);
-    let mut cfg = SlabConfig::new(vec![target]);
-    cfg.fault_tolerance = 0;
-    cfg.cache_budget_bytes = store.limits().cache_bytes;
-    cfg.volume_store = Some(Arc::clone(store));
-    cfg.meta_root = Some(root);
-    Ok(Arc::new(SlabFabric::new(cfg, transport)?))
-}
-
-fn local_replica_target(
-    replica: ReplicaId,
-    pool_id: &[u8; 16],
-    capacity_bytes: u64,
-) -> placement::replication::ReplicaTarget {
-    placement::replication::ReplicaTarget {
-        replica,
-        pool: model::hex::encode(pool_id),
-        node: "local".into(),
-        zone: None,
-        rack: None,
-        backing_devices: Vec::new(),
-        capacity_bytes,
-        unavailable_bytes: 0,
-        weight: 1,
-        media_class: placement::MediaClass::Nvme,
-        tier_role: placement::TierRole::Hot,
-        labels: Default::default(),
-        primary_affinity: placement::default_primary_affinity(),
-        draining: false,
-        unhealthy: false,
-    }
-}
 
 impl NativeBlob {
-    pub fn initialize(store: Arc<Store>) -> Result<Self> {
-        Self::initialize_with_approval_dir(store, None)
-    }
-
-    pub(crate) fn initialize_with_approval_dir(
-        store: Arc<Store>,
-        approval_dir: Option<&Path>,
-    ) -> Result<Self> {
-        let fabric = default_local_slab(&store, approval_dir)?;
-        let slab = Arc::clone(&fabric) as Arc<dyn SlabPort>;
-        Self::initialize_with_slab(store, slab, Some(fabric))
-    }
-
+    /// Initialize `NativeBlob` schema in `store` backed by an explicit [`SlabFabric`].
     pub fn initialize_with_fabric(store: Arc<Store>, fabric: Arc<SlabFabric>) -> Result<Self> {
         let slab = Arc::clone(&fabric) as Arc<dyn SlabPort>;
         Self::initialize_with_slab(store, slab, Some(fabric))
     }
 
+    /// Initialize `NativeBlob` schema in `store` backed by an explicit [`Arc<dyn SlabPort>`].
     pub fn initialize_with_slab(
         store: Arc<Store>,
         slab: Arc<dyn SlabPort>,
@@ -244,24 +205,13 @@ impl NativeBlob {
         Self::open_with_slab(store, slab, fabric)
     }
 
-    pub fn open(store: Arc<Store>) -> Result<Self> {
-        Self::open_with_approval_dir(store, None)
-    }
-
-    pub(crate) fn open_with_approval_dir(
-        store: Arc<Store>,
-        approval_dir: Option<&Path>,
-    ) -> Result<Self> {
-        let fabric = default_local_slab(&store, approval_dir)?;
-        let slab = Arc::clone(&fabric) as Arc<dyn SlabPort>;
-        Self::open_with_slab(store, slab, Some(fabric))
-    }
-
+    /// Open an initialized `NativeBlob` backed by an explicit [`SlabFabric`].
     pub fn open_with_fabric(store: Arc<Store>, fabric: Arc<SlabFabric>) -> Result<Self> {
         let slab = Arc::clone(&fabric) as Arc<dyn SlabPort>;
         Self::open_with_slab(store, slab, Some(fabric))
     }
 
+    /// Open an initialized `NativeBlob` backed by an explicit [`Arc<dyn SlabPort>`].
     pub fn open_with_slab(
         store: Arc<Store>,
         slab: Arc<dyn SlabPort>,
@@ -365,7 +315,7 @@ impl NativeBlob {
     }
 }
 
-fn sum_backing_capacity(store: &Store) -> u64 {
+pub(crate) fn sum_backing_capacity(store: &Store) -> u64 {
     store
         .stats()
         .map(|stats| {
@@ -375,6 +325,87 @@ fn sum_backing_capacity(store: &Store) -> u64 {
                 .fold(0u64, |acc, d| acc.saturating_add(d.capacity))
         })
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+impl NativeBlob {
+    pub(crate) fn initialize(store: Arc<Store>) -> Result<Self> {
+        let fabric = test_support::default_local_slab(&store)?;
+        Self::initialize_with_fabric(store, fabric)
+    }
+
+    pub(crate) fn open(store: Arc<Store>) -> Result<Self> {
+        let fabric = test_support::default_local_slab(&store)?;
+        Self::open_with_fabric(store, fabric)
+    }
+}
+
+#[cfg(test)]
+mod test_support {
+    use super::*;
+    use contracts::replication::ReplicaId;
+    use replication::slab::{BlockTransport, ShardTransport, SlabConfig};
+    use std::path::PathBuf;
+
+    pub(super) fn default_slab_root(store: &Store) -> Result<PathBuf> {
+        if let Some(control) = store.stats()?.devices.into_iter().find(|d| d.id == 0)
+            && control.image
+        {
+            let mut directory = control.path.canonicalize()?.into_os_string();
+            directory.push(".slab");
+            return Ok(PathBuf::from(directory));
+        }
+        Ok(std::env::temp_dir().join(format!("gamja-slab-{}", model::hex::encode(&store.id()))))
+    }
+
+    pub(super) fn default_local_slab(store: &Arc<Store>) -> Result<Arc<SlabFabric>> {
+        let container = store.block_container();
+        let replica = ReplicaId(container.replica_id());
+        let transport = Arc::new(BlockTransport::new());
+        transport.register_disk(
+            replica,
+            Arc::clone(container.slab_region()),
+            container.disk_id(),
+        );
+        let capacity_bytes = container.superblock().capacity.max(1);
+        let target = local_replica_target(replica, &container.pool_id(), capacity_bytes);
+        let mut cfg = SlabConfig::new(vec![target]);
+        cfg.fault_tolerance = 0;
+        cfg.primary_hint = Some(replica);
+        cfg.cache_budget_bytes = store.limits().cache_bytes;
+        cfg.volume_store = Some(Arc::clone(store));
+        cfg.meta_ring = Some(Arc::clone(
+            container.ring_wal(volume::block_container::RingLane::MetaWal),
+        ));
+        Ok(Arc::new(SlabFabric::new(
+            cfg,
+            transport as Arc<dyn ShardTransport>,
+        )?))
+    }
+
+    fn local_replica_target(
+        replica: ReplicaId,
+        pool_id: &[u8; 16],
+        capacity_bytes: u64,
+    ) -> placement::replication::ReplicaTarget {
+        placement::replication::ReplicaTarget {
+            replica,
+            pool: model::hex::encode(pool_id),
+            node: "local".into(),
+            zone: None,
+            rack: None,
+            backing_devices: Vec::new(),
+            capacity_bytes,
+            unavailable_bytes: 0,
+            weight: 1,
+            media_class: placement::MediaClass::Nvme,
+            tier_role: placement::TierRole::Hot,
+            labels: Default::default(),
+            primary_affinity: placement::default_primary_affinity(),
+            draining: false,
+            unhealthy: false,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -405,7 +436,7 @@ mod stripe_padding_tests {
             volume::Limits::default(),
         )
         .unwrap();
-        let derived = default_slab_root(&store, Some(dir.path())).unwrap();
+        let derived = test_support::default_slab_root(&store).unwrap();
         assert!(derived.to_string_lossy().ends_with(".slab"));
     }
 }

@@ -4,8 +4,6 @@ use super::{
     scheduler::{DeviceIoStats, DeviceQueue, IoDomain, IoLimits, IoOp},
     trace::{JournalPhase, JournalTrace, journal_phase_probe_enabled},
 };
-#[cfg(target_os = "linux")]
-use crate::Error;
 use crate::Result;
 use std::{fs::File, io, ops::Deref, sync::Arc};
 
@@ -39,7 +37,6 @@ impl Drop for UnlockOnDrop {
 pub(crate) struct IoFile {
     file: Arc<File>,
     pub(super) queue: Arc<DeviceQueue>,
-    restrict_members: bool,
     lock_guard: Option<Arc<UnlockOnDrop>>,
     window: Option<(u64, u64)>,
     #[cfg(target_os = "linux")]
@@ -73,7 +70,6 @@ impl IoFile {
         Self {
             file: Arc::new(file),
             queue,
-            restrict_members: false,
             lock_guard: None,
             window: None,
             #[cfg(target_os = "linux")]
@@ -81,22 +77,10 @@ impl IoFile {
         }
     }
 
+    #[cfg(test)]
     pub fn from_directory(file: File, directory: &Self) -> Result<Self> {
         #[cfg(target_os = "linux")]
-        let backing_id = if directory.restrict_members {
-            use std::os::unix::fs::MetadataExt;
-
-            let metadata = file.metadata()?;
-            let device = Some(metadata.dev());
-            if device != directory.backing_id || !metadata.is_file() {
-                return Err(Error::Conflict(
-                    "journal member differs from its approved directory backing".into(),
-                ));
-            }
-            device
-        } else {
-            backing_id(&file)
-        };
+        let backing_id = backing_id(&file);
         #[cfg(target_os = "linux")]
         let queue = if backing_id.is_some() && backing_id == directory.backing_id {
             directory.queue.clone()
@@ -112,7 +96,6 @@ impl IoFile {
         Ok(Self {
             file: Arc::new(file),
             queue,
-            restrict_members: directory.restrict_members,
             lock_guard: None,
             window: None,
             #[cfg(target_os = "linux")]
@@ -129,7 +112,6 @@ impl IoFile {
         Ok(Self {
             file: Arc::clone(&self.file),
             queue: Arc::clone(&self.queue),
-            restrict_members: self.restrict_members,
             lock_guard: self.lock_guard.clone(),
             window: Some((base_offset, window_len)),
             #[cfg(target_os = "linux")]
@@ -170,28 +152,6 @@ impl IoFile {
         if self.lock_guard.is_none() {
             self.lock_guard = Some(Arc::new(UnlockOnDrop(Arc::clone(&self.file))));
         }
-    }
-
-    pub(crate) fn restricts_members(&self) -> bool {
-        self.restrict_members
-    }
-
-    pub(crate) fn restrict_members(&mut self) {
-        self.restrict_members = true;
-    }
-
-    pub(crate) fn directory_path<'a>(
-        &self,
-        configured: &'a std::path::Path,
-    ) -> std::borrow::Cow<'a, std::path::Path> {
-        #[cfg(target_os = "linux")]
-        if self.restrict_members {
-            use std::os::fd::AsRawFd;
-            return std::borrow::Cow::Owned(
-                format!("/proc/self/fd/{}", self.file.as_raw_fd()).into(),
-            );
-        }
-        std::borrow::Cow::Borrowed(configured)
     }
 
     pub(in crate::device) fn stable_backing_id(&self) -> Option<String> {

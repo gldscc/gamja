@@ -1,15 +1,19 @@
 //! Composition glue between the agent's role state and `replication`'s leadership authority:
-//! peer/config mapping, Primary role installation, local term fencing, and outcome assembly.
+//! peer/config mapping, per-shard Primary role installation, local term fencing, and outcome assembly.
 
 use super::types::GroupPromotionOutcome;
 use crate::{
     config::ReplicationRole,
     lifecycle::cluster::{PeerEndpoint, ReplicationCluster},
 };
-use contracts::replication::{AuthorityTerm, ReplicaId};
+use contracts::replication::{AuthorityTerm, ReplicaGroupId, ReplicaId};
 use model::Result;
 use replication::{QuorumConfig, QuorumCoordinator, QuorumPeer};
-use std::{collections::BTreeSet, sync::Arc, time::Instant};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::Instant,
+};
 
 pub(super) struct OutcomeParams<'a> {
     pub(super) epoch: u64,
@@ -36,23 +40,70 @@ pub(super) fn quorum_peers(endpoints: &[PeerEndpoint]) -> Vec<QuorumPeer> {
 }
 
 impl ReplicationCluster {
-    pub(super) fn quorum_config(&self, term: AuthorityTerm) -> QuorumConfig {
-        let mut config =
-            QuorumConfig::new(self.meta.config.group_id, self.meta.config.replica_id, term);
+    pub(super) fn quorum_config_for(
+        &self,
+        group: ReplicaGroupId,
+        term: AuthorityTerm,
+    ) -> QuorumConfig {
+        let mut config = QuorumConfig::new(group, self.meta.config.replica_id, term);
         config.rpc_timeout = self.meta.config.rpc_timeout();
         config
     }
 
-    /// Expose `ReplicationRole::Primary` behind the verified `coordinator` that
-    /// `replication::ReplicaApplier::assume_leadership` already attached to the applier.
-    /// `quorum_endpoints`, when given, replaces the role state's quorum peers.
-    pub(super) fn install_primary(
+    pub(super) fn quorum_config(&self, term: AuthorityTerm) -> QuorumConfig {
+        self.quorum_config_for(self.meta.config.group_id, term)
+    }
+
+    /// Promote secondary shard lanes (`shard_id > 0`) to `term` and assume leadership on each
+    /// after Shard `0` has already been promoted/elected with `primary_coord`.
+    pub(super) fn assume_secondary_lanes_leadership(
         &self,
-        coordinator: Arc<QuorumCoordinator>,
+        term: AuthorityTerm,
+        primary_coord: Arc<QuorumCoordinator>,
+        quorum_endpoints: &[PeerEndpoint],
+    ) -> Result<BTreeMap<u32, Arc<QuorumCoordinator>>> {
+        let mut coords = BTreeMap::new();
+        coords.insert(0, primary_coord);
+        let qpeers = quorum_peers(quorum_endpoints);
+        for lane in self.engines.lanes.iter().skip(1) {
+            for peer in quorum_endpoints {
+                let _ = lane.applier.catch_up_from(peer.client.as_ref());
+            }
+            let result = lane.applier.promote_to_term(term, 0).and_then(|_| {
+                lane.applier
+                    .assume_leadership(self.quorum_config_for(lane.group_id, term), qpeers.clone())
+            });
+            match result {
+                Ok(coord) => {
+                    coords.insert(lane.shard_id, coord);
+                }
+                Err(err) => {
+                    for coord in coords.values() {
+                        coord.shutdown();
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        Ok(coords)
+    }
+
+    /// Expose `ReplicationRole::Primary` behind the verified per-shard `coordinators` map
+    /// (`0..K-1`), atomically installing each coordinator onto its owning shard `Runtime`.
+    pub(super) fn install_primary_lanes(
+        &self,
+        coordinators: BTreeMap<u32, Arc<QuorumCoordinator>>,
         quorum_endpoints: Option<Vec<PeerEndpoint>>,
     ) {
-        let prev_rt_coord = self.engines.runtime.replace_quorum(coordinator.clone());
-        let prev_role_coord = {
+        let mut prev_rt_coords = Vec::new();
+        for lane in &self.engines.lanes {
+            if let Some(coord) = coordinators.get(&lane.shard_id)
+                && let Some(old) = lane.runtime.replace_quorum(Arc::clone(coord))
+            {
+                prev_rt_coords.push(old);
+            }
+        }
+        let prev_role_coords: Vec<Arc<QuorumCoordinator>> = {
             let _write = self.role.role_state_lock.lock();
             let mut next = (**self.role.role_state.load()).clone();
             next.role = ReplicationRole::Primary;
@@ -66,14 +117,14 @@ impl ReplicationCluster {
                 next_peers.extend(endpoints);
                 next.peers = next_peers;
             }
-            let prev = next.coordinator.replace(coordinator);
+            let prev = std::mem::replace(&mut next.coordinators, coordinators);
             self.role.role_state.store(Arc::new(next));
-            prev
+            prev.into_values().collect()
         };
-        if let Some(old) = prev_role_coord {
+        for old in prev_role_coords {
             self.retire_coordinator(old);
         }
-        if let Some(old) = prev_rt_coord {
+        for old in prev_rt_coords {
             self.retire_coordinator(old);
         }
         self.wake_heartbeat();
@@ -98,11 +149,13 @@ impl ReplicationCluster {
         }
     }
 
-    /// Demote any local Primary role and durably adopt `term` on the replica.
+    /// Demote any local Primary role and durably adopt `term` across ALL shard lanes `0..K-1`.
     pub(super) fn fence_local_at_term(&self, term: AuthorityTerm) -> Result<()> {
         self.demote_to_follower_on_higher_term(term);
-        self.engines.runtime.set_follower_mode();
-        self.engines.applier.observe_term(term)?;
+        self.engines.microstore_router.set_all_follower_mode();
+        for lane in &self.engines.lanes {
+            lane.applier.observe_term(term)?;
+        }
         Ok(())
     }
 }

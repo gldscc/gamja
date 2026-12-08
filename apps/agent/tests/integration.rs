@@ -6,6 +6,8 @@
 )]
 #[path = "integration/asymmetric_replication.rs"]
 mod asymmetric_replication;
+#[path = "integration/auto_rag_multishard.rs"]
+mod auto_rag_multishard;
 #[path = "integration/device_evacuation.rs"]
 mod device_evacuation;
 #[path = "integration/lifecycle_workers.rs"]
@@ -26,6 +28,10 @@ mod shield_sync;
 mod sqs_rpc;
 #[path = "integration/table_vector_runtime.rs"]
 mod table_vector_runtime;
+#[path = "integration/wave16a_multishard.rs"]
+mod wave16a_multishard;
+#[path = "integration/wave17c_branch_replication.rs"]
+mod wave17c_branch_replication;
 
 use contracts::{
     ObjectService,
@@ -640,7 +646,7 @@ fn online_gc_rpc_prometheus_metrics_and_env_overrides() -> Result<()> {
     let img = dir.path().join("online-gc.img");
     drop(pool::Pool::create_image(
         &img,
-        384 << 20,
+        768 << 20,
         volume::Limits::default(),
     )?);
     let (pki, is) = (test_pki(), img.to_str().unwrap());

@@ -7,14 +7,13 @@ use super::{slab_backend::LocalSlabBackend, slab_rpc::SlabRpcService};
 use crate::config::{AgentConfig, derive_replica_id, encode_hex};
 use arc_swap::ArcSwapOption;
 use contracts::{agent::NodeState, controller::AgentRecord, replication::ReplicaId};
-use model::{Error, Result};
+use model::Result;
 use parking_lot::Mutex;
 use placement::{MediaClass, TierRole, default_primary_affinity, replication::ReplicaTarget};
 use replication::slab::{BlockTransport, LocalTransport, ShardTransport, SlabConfig, SlabFabric};
 use std::{
     collections::{HashMap, HashSet},
     net::SocketAddr,
-    path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
@@ -36,6 +35,7 @@ pub(crate) struct SlabPlane {
     pub(crate) local: Arc<LocalSlabBackend>,
     pub(crate) transport: Arc<PeerTransport>,
     pub(crate) rpc_handler: Arc<SlabRpcService>,
+    primary_slab_region: std::sync::Weak<volume::block_container::BlockSlabRegion>,
     local_target: ReplicaTarget,
     extra_local_targets: Mutex<HashMap<ReplicaId, ReplicaTarget>>,
     router_hook: Arc<ArcSwapOption<std::sync::Weak<pool::MicroStoreRouter>>>,
@@ -73,32 +73,15 @@ impl SlabPlane {
             );
         });
         let block_transport = Arc::new(BlockTransport::with_on_disk_fenced(on_fenced));
-        let (local, meta_root, meta_ring) = if let Some(container) = store.block_container() {
-            block_transport.register_disk(
-                local_replica,
-                Arc::clone(container.slab_region()),
-                container.disk_id(),
-            );
-            let ring = Arc::clone(container.ring_wal(RingLane::MetaWal));
-            (
-                Arc::new(LocalSlabBackend::from_block(block_transport)),
-                None,
-                Some(ring),
-            )
-        } else {
-            let slab_root =
-                resolve_slab_root(store, config.datasets.metadata_directory.as_deref())?;
-            let file = Arc::new(LocalTransport::open(&slab_root)?);
-            (
-                Arc::new(LocalSlabBackend::mixed(
-                    local_replica,
-                    file,
-                    block_transport,
-                )),
-                Some(slab_root),
-                None,
-            )
-        };
+        let container = store.block_container();
+        let primary_slab_region = Arc::clone(container.slab_region());
+        block_transport.register_disk(
+            local_replica,
+            Arc::clone(&primary_slab_region),
+            container.disk_id(),
+        );
+        let meta_ring = Some(Arc::clone(container.ring_wal(RingLane::MetaWal)));
+        let local = Arc::new(LocalSlabBackend::from_block(block_transport));
         let peer_pool = Arc::new(match tls {
             Some((ca, cert, key)) => DirectPeerPool::new_mtls(ca, cert, key)?,
             None => DirectPeerPool::new_plaintext(),
@@ -173,7 +156,6 @@ impl SlabPlane {
         fabric_cfg.fault_tolerance = usize::from(targets.len() >= 2);
         fabric_cfg.cache_budget_bytes = store.limits().cache_bytes;
         fabric_cfg.volume_store = Some(Arc::clone(store));
-        fabric_cfg.meta_root = meta_root;
         fabric_cfg.meta_ring = meta_ring;
         fabric_cfg.placement_policy = placement_policy;
         let fabric = Arc::new(SlabFabric::new(
@@ -188,6 +170,7 @@ impl SlabPlane {
             local,
             transport,
             rpc_handler,
+            primary_slab_region: Arc::downgrade(&primary_slab_region),
             local_target,
             extra_local_targets: Mutex::new(HashMap::new()),
             router_hook,
@@ -204,6 +187,10 @@ impl SlabPlane {
         &self.local
     }
 
+    pub(crate) fn peer_pool(&self) -> Arc<DirectPeerPool> {
+        self.transport.peer_pool()
+    }
+
     pub(crate) fn local_transport(&self) -> Option<&Arc<LocalTransport>> {
         self.local.file_transport()
     }
@@ -213,21 +200,25 @@ impl SlabPlane {
             .store(Some(Arc::new(Arc::downgrade(router))));
     }
 
+    pub(crate) fn local_replica(&self) -> ReplicaId {
+        self.local_target.replica
+    }
+
     pub(crate) fn register_local_disk(&self, shard: &pool::MicroStoreShard) {
-        if let Some(slab_region) = &shard.slab_region {
-            self.local.register_block_disk(
-                shard.replica_id,
-                Arc::clone(slab_region),
-                &shard.disk_id,
-            );
+        if self
+            .primary_slab_region
+            .upgrade()
+            .is_some_and(|primary| Arc::ptr_eq(&shard.slab_region, &primary))
+        {
+            return;
         }
+        self.local.register_block_disk(
+            shard.replica_id,
+            Arc::clone(&shard.slab_region),
+            &shard.disk_id,
+        );
         if shard.replica_id != self.local_target.replica {
-            let cap = shard
-                .store
-                .block_container()
-                .map_or(self.local_target.capacity_bytes, |c| {
-                    c.superblock().capacity
-                });
+            let cap = shard.store.block_container().superblock().capacity;
             let mut target = self.local_target.clone();
             target.replica = shard.replica_id;
             target.pool = encode_hex(&shard.store.id());
@@ -437,22 +428,6 @@ fn agent_record_to_target(
     }
 }
 
-fn resolve_slab_root(store: &Store, metadata_dir: Option<&Path>) -> Result<PathBuf> {
-    if let Some(control) = store.stats()?.devices.into_iter().find(|d| d.id == 0)
-        && control.image
-    {
-        let mut os = control.path.canonicalize()?.into_os_string();
-        os.push(".slab");
-        return Ok(PathBuf::from(os));
-    }
-    if let Some(dir) = metadata_dir {
-        return Ok(dir.join("slabs"));
-    }
-    Err(Error::InvalidArgument(
-        "raw block device requires a self-contained container or explicit metadata_directory for slab storage".into(),
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -629,6 +604,7 @@ mod tests {
             )),
             transport,
             rpc_handler: Arc::new(SlabRpcService::new(local_transport)),
+            primary_slab_region: std::sync::Weak::new(),
             local_target,
             extra_local_targets: Mutex::new(HashMap::new()),
             router_hook: Arc::new(ArcSwapOption::empty()),
@@ -784,6 +760,7 @@ mod tests {
             local: Arc::new(LocalSlabBackend::from_file(local_id, Arc::clone(&l1))),
             transport,
             rpc_handler: Arc::new(SlabRpcService::new(l1)),
+            primary_slab_region: std::sync::Weak::new(),
             local_target,
             extra_local_targets: Mutex::new(HashMap::new()),
             router_hook: Arc::new(ArcSwapOption::empty()),

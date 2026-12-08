@@ -30,13 +30,13 @@ const REPLACEMENT: Attachment = Attachment {
     writer: [8; 16],
 };
 
-fn open_journal(dir: &Path, store: &Arc<Store>, create: bool) -> Result<ApprovalJournal> {
-    let [a, b] = [dir.join("a"), dir.join("b")];
+fn open_journal(store: &Arc<Store>, create: bool) -> Result<ApprovalJournal> {
+    let container = store.block_container();
     if create {
         return ApprovalJournal::recover(
             [
-                Shard::create_segmented(&a, store.clone(), 0)?,
-                Shard::create_segmented(&b, store.clone(), 1)?,
+                Shard::create_embedded(container, store.clone(), 0)?,
+                Shard::create_embedded(container, store.clone(), 1)?,
             ],
             |_, _, _| unreachable!("fresh journal"),
         );
@@ -44,8 +44,8 @@ fn open_journal(dir: &Path, store: &Arc<Store>, create: bool) -> Result<Approval
     let view = View::new(store.clone())?;
     ApprovalJournal::recover(
         [
-            Shard::open(&a, store.clone(), 0)?,
-            Shard::open(&b, store.clone(), 1)?,
+            Shard::open_embedded(container, store.clone(), 0, true)?,
+            Shard::open_embedded(container, store.clone(), 1, true)?,
         ],
         |payload, record, decision| view.project(payload, record, decision),
     )
@@ -67,7 +67,7 @@ fn approve_block_writes(dir: &Path, acknowledged: impl FnOnce() -> Result<()>) -
     owner.attach(VOLUME, EPOCH, GRANT)?;
     owner.write(access, 0, &[3; 3 * SECTOR_BYTES])?;
 
-    let executor = Executor::<_, _, 4>::new(open_journal(dir, &store, true)?)?;
+    let executor = Executor::<_, _, 4>::new(open_journal(&store, true)?)?;
     let view = View::new(store.clone())?;
     let dispatch_one = || -> Result<(Receipt, Result<()>)> {
         let outcomes = executor
@@ -207,11 +207,11 @@ fn block_range_recovers_acknowledged_discard_after_sigkill() -> Result<()> {
     )?);
     let owner = NativeBlockShard::new_for_test(store.clone(), SHARD);
     let view = View::new(store.clone())?;
-    let [a, b] = [dir.path().join("a"), dir.path().join("b")];
+    let container = store.block_container();
     let journal = ApprovalJournal::recover(
         [
-            Shard::open(&a, store.clone(), 0)?,
-            Shard::open(&b, store.clone(), 1)?,
+            Shard::open_embedded(container, store.clone(), 0, true)?,
+            Shard::open_embedded(container, store.clone(), 1, true)?,
         ],
         |payload, record, decision| view.project(payload, record, decision),
     )?;

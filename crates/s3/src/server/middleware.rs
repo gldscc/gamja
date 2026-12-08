@@ -5,8 +5,13 @@ use std::{any::Any, cell::RefCell, future::Future, sync::Arc};
 /// Opaque per-request scope carried across async handlers and `storage_task` blocking workers.
 pub type RequestScope = Arc<dyn Any + Send + Sync>;
 
+struct AsyncRequestContext {
+    scope: Option<RequestScope>,
+    principal: RefCell<Option<String>>,
+}
+
 tokio::task_local! {
-    static ASYNC_SCOPE: Option<RequestScope>;
+    static ASYNC_CONTEXT: AsyncRequestContext;
 }
 
 std::thread_local! {
@@ -160,7 +165,10 @@ pub(crate) fn capture_request_scope() -> Option<RequestScope> {
     if let Some(scope) = SYNC_SCOPE.with(|slot| slot.borrow().clone()) {
         return Some(scope);
     }
-    ASYNC_SCOPE.try_with(Clone::clone).ok().flatten()
+    ASYNC_CONTEXT
+        .try_with(|ctx| ctx.scope.clone())
+        .ok()
+        .flatten()
 }
 
 /// Fetch the active typed request scope on either the async request task or a `storage_task` thread.
@@ -178,12 +186,38 @@ pub fn with_request_scope_sync<R>(scope: Option<RequestScope>, f: impl FnOnce() 
     f()
 }
 
-/// Run an async S3 request future with `scope` installed as a task-local (0ns when `None`).
-pub async fn with_request_scope_async<F: Future>(scope: Option<RequestScope>, f: F) -> F::Output {
-    if scope.is_none() {
-        return f.await;
+pub(crate) fn set_request_principal(principal: &str) {
+    let _ = ASYNC_CONTEXT.try_with(|ctx| {
+        *ctx.principal.borrow_mut() = Some(principal.to_owned());
+    });
+}
+
+pub(crate) fn capture_request_principal() -> Option<String> {
+    if let Some(principal) = contracts::shield::current_caller_principal() {
+        return Some(principal);
     }
-    ASYNC_SCOPE.scope(scope, f).await
+    ASYNC_CONTEXT
+        .try_with(|ctx| ctx.principal.borrow().clone())
+        .ok()
+        .flatten()
+}
+
+/// Run synchronous storage work with `principal` bound to [`contracts::shield`] (RAII panic-safe).
+pub fn with_request_principal_sync<R>(principal: Option<&str>, f: impl FnOnce() -> R) -> R {
+    contracts::shield::with_optional_caller_principal(principal, f)
+}
+
+/// Run an async S3 request future with `scope` and a per-request verified-principal slot installed.
+pub async fn with_request_scope_async<F: Future>(scope: Option<RequestScope>, f: F) -> F::Output {
+    ASYNC_CONTEXT
+        .scope(
+            AsyncRequestContext {
+                scope,
+                principal: RefCell::new(None),
+            },
+            f,
+        )
+        .await
 }
 
 trait OptionReplaceExt<T> {

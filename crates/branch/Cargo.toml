@@ -9,6 +9,7 @@ publish.workspace = true
 bytes.workspace = true
 contracts = { path = "../contracts", features = ["object"] }
 model = { path = "../model" }
+parking_lot.workspace = true
 volume = { path = "../volume" }
 
 [dev-dependencies]

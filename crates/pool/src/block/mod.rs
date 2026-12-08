@@ -9,14 +9,14 @@ mod lifecycle;
 mod migration;
 mod pair;
 mod scope;
-mod tier;
+pub(crate) mod tier;
 
 pub use branch::{
     BlockBranchVolume, clone_volume_cow_branch, get_block_volume, list_block_volumes,
     open_volume_cow_branch, restore_volume_cow_branch,
 };
 pub use migration::{CowRelocation, RelocationAdmin};
-pub use tier::{ColdConfig, ColdStats};
+pub use tier::{ColdConfig, ColdStats, SCAN_INTERVAL as COLD_SCAN_INTERVAL};
 
 use crate::WRITE_WAIT;
 use contracts::{
@@ -261,14 +261,28 @@ impl NativeBlockShard {
         self
     }
 
+    /// Store-wide generation pin presence. Only selects the COW write route (pinned generations
+    /// need copy-on-write transactions); never a retention root for cold-extent reclamation.
     fn has_any_pins(&self, snap: &volume::Snapshot) -> Result<bool> {
         self.pin_cache.has_any_pins_with(|| snap_has_pins(snap))
     }
 
-    fn has_any_pins_fast(&self) -> Result<bool> {
+    fn store_generation_pinned(&self) -> Result<bool> {
         self.pin_cache.has_any_pins_with(|| {
             let snap = self.store.snapshot()?;
             snap_has_pins(&snap)
+        })
+    }
+
+    /// Volume-scoped COW retention: `true` only when a branch scoped to exactly `volume` exists,
+    /// so unrelated bucket/table/volume branches on the same shard never block cold-extent release.
+    fn volume_has_branches(&self, snap: &volume::Snapshot, volume: VolumeId) -> Result<bool> {
+        crate::branch::has_scoped_branch_snap(snap, |scope| {
+            matches!(
+                scope,
+                contracts::branch::BranchScope::Volume(target)
+                    if VolumeId::from_hex(target).is_ok_and(|id| id == volume)
+            )
         })
     }
 
@@ -325,6 +339,48 @@ impl NativeBlockShard {
     }
 }
 
+/// Canonical per-request block transfer bound derived from a shard's [`volume::Limits`]: one
+/// sector write transaction must fit the store write budget and the transfer cap.
+pub fn max_io_bytes_for(limits: &volume::Limits) -> usize {
+    let transaction_sectors = limits.max_write_operations.saturating_sub(1).min(
+        limits.max_write_bytes.saturating_sub(SCOPE_BYTES) / (SECTOR_BYTES + SECTOR_KEY_BYTES),
+    );
+    (limits.max_transfer_bytes.min(MAX_BLOCK_IO_BYTES) / SECTOR_BYTES).min(transaction_sectors)
+        * SECTOR_BYTES
+}
+
+/// Upper bound on distinct block stripes enumerated per [`Store`] by [`active_block_shards`].
+pub const MAX_ACTIVE_BLOCK_SHARDS: usize = 4096;
+
+/// Enumerate every block [`ShardId`] stripe with persisted records in `store` using an
+/// `O(#stripes)` skip-scan over the per-stripe key prefixes (never scans volumes or sectors).
+pub fn active_block_shards(store: &Store) -> Result<Vec<ShardId>> {
+    let snap = store.snapshot()?;
+    if !snap.may_contain_prefix(format::PREFIX) {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    let mut cursor: Option<[u8; SECTOR_KEY_BYTES]> = None;
+    while out.len() < MAX_ACTIVE_BLOCK_SHARDS {
+        let page = snap.scan_prefix(format::PREFIX, cursor.as_ref().map(|c| c.as_slice()), 1)?;
+        let Some((key, _)) = page.entries.first() else {
+            break;
+        };
+        if !key.starts_with(format::PREFIX) {
+            break;
+        }
+        let raw = key
+            .get(format::PREFIX.len()..format::SHARD_PREFIX_BYTES)
+            .ok_or_else(|| Error::Corruption("invalid persisted block stripe key".into()))?;
+        let shard = ShardId(model::binary::read_u32_be(raw)?);
+        out.push(shard);
+        let mut skip = [0xFF; SECTOR_KEY_BYTES];
+        skip[..format::SHARD_PREFIX_BYTES].copy_from_slice(&Scope::shard_prefix(shard));
+        cursor = Some(skip);
+    }
+    Ok(out)
+}
+
 fn snap_has_pins(snap: &volume::Snapshot) -> Result<bool> {
     if !snap.may_contain_prefix(::branch::keys::PIN) {
         return Ok(false);
@@ -333,5 +389,7 @@ fn snap_has_pins(snap: &volume::Snapshot) -> Result<bool> {
     Ok(!scan.entries.is_empty())
 }
 
+#[cfg(test)]
+mod reclaim_tests;
 #[cfg(test)]
 mod tests;

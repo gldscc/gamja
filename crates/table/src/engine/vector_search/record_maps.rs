@@ -207,7 +207,9 @@ pub(super) fn scan_spfresh_record_maps(
     table_id: TableId,
     vidx_id: u32,
 ) -> Result<ScannedSpfreshMaps> {
-    let has_doc_map = snap.get(&keys::doc_seq_key(table_id)?)?.is_some();
+    let has_doc_map = snap
+        .get_with(&keys::doc_seq_key(table_id)?, |_| Ok(()))?
+        .is_some();
     let mut doc_cursor = if has_doc_map {
         Some(DocMapJoinCursor::new(snap, keys::doc_map_prefix(table_id)?))
     } else {

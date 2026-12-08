@@ -10,6 +10,6 @@ mod table_ops;
 #[cfg(test)]
 mod tests;
 
-pub use block::{ApprovalBlockBinding, MicroStoreBlockRouter, MicroStoreBlockRouterConfig};
+pub use block::{MicroStoreBlockRouter, MicroStoreBlockRouterConfig, MicroStoreBlockStripeAdmin};
 pub use object::{MicroStoreObjectRouter, MicroStoreObjectScope};
 pub use table::MicroStoreTableRouter;

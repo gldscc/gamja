@@ -562,7 +562,9 @@ impl CasIndex {
         self.total_stored_bytes.load(Ordering::Acquire)
     }
 
-    /// Identify closed slabs whose live-byte ratio is `< 50%` (excluding `active_slab`).
+    /// Identify closed slabs whose live-byte ratio is `< 50%` (excluding `active_slab`),
+    /// ordered by ascending live bytes so 100%-dead slabs free physical slots before
+    /// partially-live slabs allocate relocation targets.
     pub fn eligible_compaction_slabs(&self, active_slab: Option<SlabId>) -> (usize, Vec<SlabId>) {
         let mut scanned = 0usize;
         let mut eligible = Vec::new();
@@ -574,12 +576,16 @@ impl CasIndex {
                 }
                 scanned += 1;
                 if usage.total_stored_bytes > 0 && usage.live_ratio_pct() < 50 {
-                    eligible.push(slab_id);
+                    let live = usage.live_stored_bytes.load(Ordering::Acquire);
+                    eligible.push((live, slab_id));
                 }
             }
         }
         eligible.sort_unstable();
-        (scanned, eligible)
+        (
+            scanned,
+            eligible.into_iter().map(|(_, slab_id)| slab_id).collect(),
+        )
     }
 
     /// Return current `(total_stored_bytes, live_stored_bytes)` for `slab_id`.

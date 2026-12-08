@@ -81,6 +81,7 @@ impl Authority {
             LocalInvalidation::All => {
                 self.sts_cache.invalidate_all();
                 self.invalidate_scim_cache();
+                self.idp_oidc.invalidate();
             }
             LocalInvalidation::Access(access) => self.sts_cache.invalidate_access(access),
         }
@@ -102,12 +103,14 @@ impl Authority {
                     .fetch_max(next, Ordering::AcqRel);
                 self.sts_cache.invalidate_all();
                 self.invalidate_scim_cache();
+                self.idp_oidc.invalidate();
                 Ok(next)
             }
             Err(err) => {
                 // Fail closed locally even if remote epoch propagation encounters a transient error.
                 self.sts_cache.invalidate_all();
                 self.invalidate_scim_cache();
+                self.idp_oidc.invalidate();
                 Err(err)
             }
         }
@@ -179,6 +182,7 @@ impl Authority {
                 Ok(_) => {
                     self.sts_cache.invalidate_all();
                     self.invalidate_scim_cache();
+                    self.idp_oidc.invalidate();
                     self.authorizer.invalidate_cache();
                     return Ok(true);
                 }
@@ -327,14 +331,24 @@ mod tests {
         assert_eq!(status, 201);
         let user_id = created_user["id"].as_str().unwrap().to_owned();
 
+        let (identity, token_exp) = console
+            .verify_external_workload_token(&idp.sign_jwt("alice", &["devs"]))
+            .await?;
         let sts_ak = console
-            .assume_role_with_web_identity(
-                &idp.sign_jwt("alice", &["devs"]),
-                ROLE,
-                "sess-alice",
-                900,
-            )
+            .issue_verified_web_identity(crate::sts::VerifiedWebIdentityInput {
+                identity,
+                token_exp,
+                email_verified: None,
+                role_arn: ROLE,
+                session_name: "sess-alice",
+                duration_seconds: Some(900),
+                session_policy_json: None,
+                tags: &[],
+                transitive_tag_keys: &[],
+                source_identity: None,
+            })
             .await?
+            .credentials
             .access_key_id;
         let admin = console.create_session(Principal::LocalAdmin).await?;
         let alice_session = console
@@ -444,9 +458,24 @@ mod tests {
         assert!(gateway.signing_session(&sts_ak).await?.is_none());
 
         // 6. SCIM user deletion and SCIM group deletion both bump the revocation epoch.
+        let (identity, token_exp) = console
+            .verify_external_workload_token(&idp.sign_jwt("bob", &[]))
+            .await?;
         let sts_bob = console
-            .assume_role_with_web_identity(&idp.sign_jwt("bob", &[]), ROLE, "sess-bob", 900)
+            .issue_verified_web_identity(crate::sts::VerifiedWebIdentityInput {
+                identity,
+                token_exp,
+                email_verified: None,
+                role_arn: ROLE,
+                session_name: "sess-bob",
+                duration_seconds: Some(900),
+                session_policy_json: None,
+                tags: &[],
+                transitive_tag_keys: &[],
+                source_identity: None,
+            })
             .await?
+            .credentials
             .access_key_id;
         let (g_status, created_grp) = scim_call(
             &console,

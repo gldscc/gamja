@@ -10,6 +10,7 @@ mod copy_part;
 mod listing;
 mod part;
 mod quota;
+mod quota_stripes;
 mod reader;
 mod records;
 mod session;

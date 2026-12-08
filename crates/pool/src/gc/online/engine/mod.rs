@@ -4,7 +4,8 @@ mod run;
 mod state;
 
 use super::{AdaptiveThresholdTier, OnlineGcConfig};
-use crate::{Pool, approval::Runtime, blob::NativeBlob};
+use crate::{Pool, approval::Runtime, blob::NativeBlob, gc::trace::trace_snapshot_extent_roots};
+use contracts::slab::{ExtentRootRegistry, ExtentRootVisitor, TracedExtentRoot};
 use model::{CachePadded, Result};
 use parking_lot::Mutex;
 use state::{EngineState, compute_store_disk_usage_pct};
@@ -20,6 +21,7 @@ pub struct OnlineGcEngine {
     pub(in crate::gc::online) blob: Option<Arc<NativeBlob>>,
     pub(in crate::gc::online) runtime: Option<Arc<Runtime>>,
     pub(in crate::gc::online) config: OnlineGcConfig,
+    pub(in crate::gc::online) extent_visitors: Arc<ExtentRootRegistry>,
     run_lock: Mutex<()>,
     pub(in crate::gc::online) stop: CachePadded<AtomicBool>,
     runs_total: CachePadded<AtomicU64>,
@@ -63,6 +65,7 @@ impl OnlineGcEngine {
             blob,
             runtime,
             config,
+            extent_visitors: Arc::new(ExtentRootRegistry::new()),
             run_lock: Mutex::new(()),
             stop: CachePadded::new(AtomicBool::new(false)),
             runs_total: CachePadded::new(AtomicU64::new(0)),
@@ -85,5 +88,32 @@ impl OnlineGcEngine {
 
     pub fn config(&self) -> &OnlineGcConfig {
         &self.config
+    }
+
+    /// Register an external [`ExtentRootVisitor`] (`Table`, `RDB`, `SQS`, etc.) so online GC
+    /// mark passes and reverse-scrubbing audits trace 100% of live `SlabPort` `ExtentPtr` roots.
+    pub fn register_extent_visitor(&self, visitor: Arc<dyn ExtentRootVisitor>) {
+        self.extent_visitors.register(visitor);
+    }
+
+    /// Builder-style variant of [`Self::register_extent_visitor`].
+    pub fn with_extent_visitor(self, visitor: Arc<dyn ExtentRootVisitor>) -> Self {
+        self.extent_visitors.register(visitor);
+        self
+    }
+
+    /// Audit 100% of live [`ExtentPtr`] roots across all pool-owned domains (`Objects`, `Files`,
+    /// `Block`, `Branch`, `Worm`) and all registered external visitors (`Table`, `RDB`, `SQS`).
+    pub fn audit_live_extent_roots(
+        &self,
+        snap: &volume::Snapshot,
+    ) -> Result<Vec<TracedExtentRoot>> {
+        let visitors = self.extent_visitors.snapshot();
+        let mut roots = Vec::new();
+        let _ = trace_snapshot_extent_roots(snap, &visitors, &|| Ok(()), &mut |root| {
+            roots.push(root);
+            Ok(())
+        })?;
+        Ok(roots)
     }
 }

@@ -1,7 +1,7 @@
 use crate::native_blob_support::*;
 use contracts::BlobPort;
 use model::{ChunkId, DatasetId, Error, OperationId, Result};
-use pool::blob::{NativeBlob, StageKind};
+use pool::blob::StageKind;
 use std::{
     io::{self, Read},
     sync::Arc,
@@ -243,7 +243,7 @@ fn native_blob_atomic_dedup_decisions_budget_and_interrupted_prefix_resume() -> 
         Group::open(std::slice::from_ref(&path))?,
         Limits::default(),
     )?);
-    let blob = NativeBlob::open(store)?;
+    let blob = super::native_blob_support::open_test_blob(store, &path)?;
     assert!(matches!(
         blob.prepare(DatasetId(7), OperationId(9), &mut &b"changed prefix"[..]),
         Err(Error::Conflict(_))
@@ -304,7 +304,7 @@ fn blob_on_slab_fabric_fastcdc_dedup_compact_metadata_and_release_cleanup() -> R
         Some(Arc::clone(&fabric)),
     )?;
     let store = pool.raw_store();
-    let objects = pool.user_objects();
+    let objects = pool.offline_user_objects();
 
     // Build a deterministic 384 KiB incompressible payload so FastCDC slices multiple content-defined chunks.
     let mut base = vec![0u8; 384 * 1024];
@@ -373,15 +373,14 @@ fn blob_on_slab_fabric_fastcdc_dedup_compact_metadata_and_release_cleanup() -> R
         "expected compact manifests, got {total_meta_bytes} bytes"
     );
 
-    // Delete all three objects & collect -> SlabPort::release_extent drops CAS live bytes back to 0!
+    // Delete all three objects & run online GC -> SlabPort::release_extent drops CAS live bytes back to 0!
     for key in ["obj-a", "obj-b", "obj-c"] {
         objects.delete_object(DatasetId(7), key, model::ObjectCondition::Any)?;
     }
     let _ = cloner;
     drop((objects, store));
-    pool.drain(std::time::Duration::from_secs(2))?;
-    let gc_stats = pool::gc::collect(&pool, pool::gc::Options::default())?;
-    assert!(gc_stats.pruned_manifest_blocks > 0);
+    let report = crate::support::run_online_gc(&pool)?;
+    assert!(report.ran);
     assert_eq!(fabric.cas_index().live_bytes(), 0);
     Ok(())
 }

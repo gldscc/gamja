@@ -5,23 +5,13 @@ use std::{
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
-use volume::{PAGE_BYTES, Store, budget::MemoryLease, device::Group, space::ScratchPages};
+use volume::{PAGE_BYTES, Store, budget::MemoryLease};
 
 const HEADER: usize = 64;
 const SLOT: usize = 32;
 const PER_PAGE: usize = (PAGE_BYTES - HEADER) / SLOT;
 const MAX_VALUE: u64 = (1u64 << 48) - 1;
 pub(crate) type Key = [u8; 25];
-
-/// Read-only lookup against an exact 25-byte GC mark table.
-pub(crate) trait MarkRead {
-    fn get_mark(&mut self, key: &Key) -> Result<Option<u64>>;
-}
-
-/// Read-write operations against an exact 25-byte GC mark table.
-pub(crate) trait MarkTable: MarkRead {
-    fn insert_mark(&mut self, key: &Key, value: u64) -> Result<bool>;
-}
 
 struct ProbeLayout {
     slots: u64,
@@ -94,129 +84,20 @@ impl ProbeLayout {
         ))
     }
 
-    fn write_slot(&self, slot: u64, key: &Key, value: u64, io: &mut impl MarkPageIo) -> Result<()> {
+    fn write_slot(&self, slot: u64, key: &Key, value: u64, file: &mut File) -> Result<()> {
         if value > MAX_VALUE {
             return Err(Error::InvalidArgument(
                 "GC mark value exceeds 48 bits".into(),
             ));
         }
         let ordinal = slot / PER_PAGE as u64;
-        let mut page = io.read_page(ordinal, self.slots)?;
+        let mut page = read_file_page(file, ordinal, self.slots)?;
         let offset = HEADER + (slot % PER_PAGE as u64) as usize * SLOT;
         page[offset] = 1;
         page[offset + 1..offset + 26].copy_from_slice(key);
         page[offset + 26..offset + SLOT].copy_from_slice(&value.to_be_bytes()[2..]);
         seal(&mut page);
-        io.write_page(ordinal, &page)
-    }
-}
-
-trait MarkPageIo {
-    fn read_page(&mut self, ordinal: u64, slots: u64) -> Result<[u8; PAGE_BYTES]>;
-    fn write_page(&mut self, ordinal: u64, page: &[u8; PAGE_BYTES]) -> Result<()>;
-}
-
-struct ScratchPageIo<'a> {
-    pages: &'a ScratchPages,
-    group: &'a mut Group,
-}
-
-impl MarkPageIo for ScratchPageIo<'_> {
-    fn read_page(&mut self, ordinal: u64, slots: u64) -> Result<[u8; PAGE_BYTES]> {
-        let page = self.pages.read_page(ordinal)?;
-        verify(&page, ordinal, slots)?;
-        Ok(page)
-    }
-
-    fn write_page(&mut self, ordinal: u64, page: &[u8; PAGE_BYTES]) -> Result<()> {
-        self.pages.write_page(self.group, ordinal, page)
-    }
-}
-
-struct FilePageIo<'a>(&'a mut File);
-
-impl MarkPageIo for FilePageIo<'_> {
-    fn read_page(&mut self, ordinal: u64, slots: u64) -> Result<[u8; PAGE_BYTES]> {
-        read_file_page(self.0, ordinal, slots)
-    }
-
-    fn write_page(&mut self, ordinal: u64, page: &[u8; PAGE_BYTES]) -> Result<()> {
-        write_file_page(self.0, ordinal, page)
-    }
-}
-
-pub(crate) struct Marks {
-    pages: ScratchPages,
-    layout: ProbeLayout,
-}
-
-impl Marks {
-    pub(crate) fn pages_for(items: u64) -> Result<u64> {
-        items
-            .checked_mul(2)
-            .ok_or(Error::InvalidArgument("GC mark capacity overflow".into()))
-            .map(|slots| slots.max(1).div_ceil(PER_PAGE as u64))
-    }
-
-    pub(crate) fn create(group: &mut Group, pages: u64, max_probes: u64) -> Result<Self> {
-        let layout = ProbeLayout::new(pages, max_probes)?;
-        let pages = group.scratch_pages(pages, |ordinal| Ok(layout.init_page(ordinal)))?;
-        Ok(Self { pages, layout })
-    }
-
-    fn read_verified(&self, ordinal: u64) -> Result<[u8; PAGE_BYTES]> {
-        let page = self.pages.read_page(ordinal)?;
-        verify(&page, ordinal, self.layout.slots)?;
-        Ok(page)
-    }
-
-    pub(crate) fn get(&self, key: &Key) -> Result<Option<u64>> {
-        self.layout
-            .find(key, |ordinal| self.read_verified(ordinal))
-            .map(|found| found.1)
-    }
-
-    pub(crate) fn insert(&mut self, group: &mut Group, key: &Key, value: u64) -> Result<bool> {
-        let mut io = ScratchPageIo {
-            pages: &self.pages,
-            group,
-        };
-        let slots = self.layout.slots;
-        let (slot, old) = self
-            .layout
-            .find(key, |ordinal| io.read_page(ordinal, slots))?;
-        if old.is_some() {
-            return Ok(false);
-        }
-        self.layout.write_slot(slot, key, value, &mut io)?;
-        Ok(true)
-    }
-}
-
-/// Read-only adapter over [`Marks`] so rewrite passes can query marks while borrowing `Group` mutably.
-pub(crate) struct ReadOnlyMarks<'a>(pub(crate) &'a Marks);
-
-impl MarkRead for ReadOnlyMarks<'_> {
-    fn get_mark(&mut self, key: &Key) -> Result<Option<u64>> {
-        self.0.get(key)
-    }
-}
-
-/// Read-write adapter pairing [`Marks`] with `&mut Group` for shared tracing.
-pub(crate) struct OfflineMarks<'a> {
-    pub(crate) marks: &'a mut Marks,
-    pub(crate) group: &'a mut Group,
-}
-
-impl MarkRead for OfflineMarks<'_> {
-    fn get_mark(&mut self, key: &Key) -> Result<Option<u64>> {
-        self.marks.get(key)
-    }
-}
-
-impl MarkTable for OfflineMarks<'_> {
-    fn insert_mark(&mut self, key: &Key, value: u64) -> Result<bool> {
-        self.marks.insert(self.group, key, value)
+        write_file_page(file, ordinal, &page)
     }
 }
 
@@ -296,6 +177,13 @@ impl Drop for OnlineMarks {
 }
 
 impl OnlineMarks {
+    pub(crate) fn pages_for(items: u64) -> Result<u64> {
+        items
+            .checked_mul(2)
+            .ok_or(Error::InvalidArgument("GC mark capacity overflow".into()))
+            .map(|slots| slots.max(1).div_ceil(PER_PAGE as u64))
+    }
+
     pub(crate) fn create(
         store: &Store,
         pages: u64,
@@ -339,28 +227,16 @@ impl OnlineMarks {
     }
 
     pub(crate) fn insert(&mut self, key: &Key, value: u64) -> Result<bool> {
-        let mut io = FilePageIo(&mut self.file);
         let slots = self.layout.slots;
+        let file = &mut self.file;
         let (slot, old) = self
             .layout
-            .find(key, |ordinal| io.read_page(ordinal, slots))?;
+            .find(key, |ordinal| read_file_page(file, ordinal, slots))?;
         if old.is_some() {
             return Ok(false);
         }
-        self.layout.write_slot(slot, key, value, &mut io)?;
+        self.layout.write_slot(slot, key, value, &mut self.file)?;
         Ok(true)
-    }
-}
-
-impl MarkRead for OnlineMarks {
-    fn get_mark(&mut self, key: &Key) -> Result<Option<u64>> {
-        self.get(key)
-    }
-}
-
-impl MarkTable for OnlineMarks {
-    fn insert_mark(&mut self, key: &Key, value: u64) -> Result<bool> {
-        self.insert(key, value)
     }
 }
 
@@ -414,47 +290,48 @@ fn create_unique_scratch_file(dir: &Path) -> Result<(File, PathBuf)> {
 mod tests {
     use super::*;
     #[test]
-    fn exact_keys_counters_probe_limit_and_page_checksum_are_enforced() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = volume::Store::new(
-            Group::create_image(dir.path().join("scratch.img"), 256 * 1024 * 1024).unwrap(),
+    fn exact_keys_counters_probe_limit_and_page_checksum_are_enforced() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::new(
+            volume::device::Group::create_image(dir.path().join("scratch.img"), 256 * 1024 * 1024)?,
             volume::Limits::default(),
-        )
-        .unwrap();
-        store.drain(std::time::Duration::from_secs(1)).unwrap();
-        store
-            .maintenance(|session| {
-                let _memory = session.reserve_memory(65536)?;
-                let group = session.group();
-                let mut marks = Marks::create(group, 1, 1)?;
-                let mut collision = None;
-                let first = operation(model::DatasetId(1), model::OperationId(1));
-                let wanted =
-                    u64::from_be_bytes(blake3::hash(&first).as_bytes()[..8].try_into().unwrap())
-                        % PER_PAGE as u64;
-                for value in 2..10_000 {
-                    let key = operation(model::DatasetId(1), model::OperationId(value));
-                    if u64::from_be_bytes(blake3::hash(&key).as_bytes()[..8].try_into().unwrap())
-                        % PER_PAGE as u64
-                        == wanted
-                    {
-                        collision = Some(key);
-                        break;
-                    }
-                }
-                assert!(marks.insert(group, &first, 7)?);
-                assert!(!marks.insert(group, &first, 99)?);
-                assert_eq!(marks.get(&first)?, Some(7));
-                assert!(matches!(
-                    marks.get(&collision.unwrap()),
-                    Err(Error::ResourceExhausted(_))
-                ));
-                let mut page = marks.pages.read_page(0)?;
-                page[PAGE_BYTES - 1] ^= 1;
-                marks.pages.write_page(group, 0, &page)?;
-                assert!(matches!(marks.get(&first), Err(Error::Corruption(_))));
-                Ok(())
-            })
-            .unwrap();
+        )?;
+        let mut marks = OnlineMarks::create(&store, 1, 1, Some(dir.path()))?;
+        let mut collision = None;
+        let first = operation(model::DatasetId(1), model::OperationId(1));
+        let wanted = u64::from_be_bytes(blake3::hash(&first).as_bytes()[..8].try_into().unwrap())
+            % PER_PAGE as u64;
+        for value in 2..10_000 {
+            let key = operation(model::DatasetId(1), model::OperationId(value));
+            if u64::from_be_bytes(blake3::hash(&key).as_bytes()[..8].try_into().unwrap())
+                % PER_PAGE as u64
+                == wanted
+            {
+                collision = Some(key);
+                break;
+            }
+        }
+        assert!(marks.insert(&first, 7)?);
+        assert!(!marks.insert(&first, 99)?);
+        assert_eq!(marks.get(&first)?, Some(7));
+        assert!(matches!(
+            marks.get(&collision.unwrap()),
+            Err(Error::ResourceExhausted(_))
+        ));
+        let mut page = read_file_page(&mut marks.file, 0, marks.layout.slots)?;
+        page[PAGE_BYTES - 1] ^= 1;
+        write_file_page(&mut marks.file, 0, &page)?;
+        assert!(matches!(marks.get(&first), Err(Error::Corruption(_))));
+        assert_eq!(
+            std::fs::read_dir(dir.path())?
+                .filter_map(|entry| entry.ok())
+                .filter(|entry| entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("gamja-online-gc-mark-"))
+                .count(),
+            0
+        );
+        Ok(())
     }
 }

@@ -89,6 +89,18 @@ impl Transaction<'_> {
         self.overlay.has_prefix(prefix)
     }
 
+    /// Conservative O(1) prefix existence check against this writer's overlay and committed filter.
+    pub fn may_contain_prefix(&self, prefix: &[u8]) -> bool {
+        if self.overlay.has_prefix(prefix) {
+            return true;
+        }
+        let filter = self.inner.reads.filter_state.lock();
+        if prefix.is_empty() {
+            return !filter.is_empty();
+        }
+        filter.may_contain_prefix(prefix)
+    }
+
     pub fn operations(&self) -> usize {
         self.operations
     }

@@ -2,8 +2,10 @@
 
 use crate::blob::NativeBlob;
 use arc_swap::ArcSwapOption;
+use contracts::replication::ReplicaId;
 use metadata::MetadataStore;
 use model::{CachePadded, Error, Result};
+use replication::slab::{BlockTransport, ShardTransport, SlabConfig, SlabFabric};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -82,13 +84,14 @@ impl Pool {
             ));
         }
         let store = Arc::new(Store::new(group, limits)?);
-        let blob = match fabric {
-            Some(f) => Arc::new(NativeBlob::initialize_with_fabric(Arc::clone(&store), f)?),
-            None => Arc::new(NativeBlob::initialize_with_approval_dir(
-                Arc::clone(&store),
-                explicit_approval_dir.as_deref(),
-            )?),
+        let fabric = match fabric {
+            Some(f) => f,
+            None => open_pool_slab_fabric(&store, explicit_approval_dir.as_deref())?,
         };
+        let blob = Arc::new(NativeBlob::initialize_with_fabric(
+            Arc::clone(&store),
+            fabric,
+        )?);
         let allocator = Arc::clone(&blob) as Arc<dyn contracts::OperationAllocator>;
         let metadata = Arc::new(
             MetadataStore::initialize(kv::Database::raw(Arc::clone(&store), b"metadata")?)?
@@ -150,6 +153,16 @@ impl Pool {
         Ok(store)
     }
 
+    pub fn open_store_with_profile(
+        group: Group,
+        limits: Limits,
+        profile: &volume::StoreRuntimeProfile,
+    ) -> Result<Arc<Store>> {
+        let store = Arc::new(Store::new_with_profile(group, limits, profile)?);
+        format::check(store.get(FORMAT_KEY)?.as_deref())?;
+        Ok(store)
+    }
+
     pub(crate) fn from_open_store(store: Arc<Store>, approval_dir: Option<&Path>) -> Result<Self> {
         Self::from_open_store_with_slab(store, approval_dir, None)
     }
@@ -162,13 +175,11 @@ impl Pool {
         let explicit_approval_dir = approval_dir
             .map(|dir| shared_approval::validate_explicit_approval_dir(dir, true))
             .transpose()?;
-        let blob = match fabric {
-            Some(f) => Arc::new(NativeBlob::open_with_fabric(Arc::clone(&store), f)?),
-            None => Arc::new(NativeBlob::open_with_approval_dir(
-                Arc::clone(&store),
-                explicit_approval_dir.as_deref(),
-            )?),
+        let fabric = match fabric {
+            Some(f) => f,
+            None => open_pool_slab_fabric(&store, explicit_approval_dir.as_deref())?,
         };
+        let blob = Arc::new(NativeBlob::open_with_fabric(Arc::clone(&store), fabric)?);
         let allocator = Arc::clone(&blob) as Arc<dyn contracts::OperationAllocator>;
         let metadata = Arc::new(
             MetadataStore::open_database(kv::Database::raw(Arc::clone(&store), b"metadata")?)?
@@ -249,25 +260,6 @@ impl Pool {
         Ok(())
     }
 
-    pub(super) fn control_image_sidecar_path(
-        &self,
-        suffix: &str,
-        raw_device_error: &'static str,
-    ) -> Result<PathBuf> {
-        let control = self
-            .stats()?
-            .devices
-            .into_iter()
-            .find(|device| device.id == 0)
-            .ok_or_else(|| Error::Corruption("missing native Pool control member".into()))?;
-        if !control.image {
-            return Err(Error::InvalidArgument(raw_device_error.into()));
-        }
-        let mut directory = control.path.canonicalize()?.into_os_string();
-        directory.push(suffix);
-        Ok(PathBuf::from(directory))
-    }
-
     pub fn id(&self) -> [u8; 16] {
         self.store.id()
     }
@@ -339,46 +331,64 @@ impl Pool {
     ) -> Result<volume::device::ReplacementStats> {
         self.validate_device_replacement(device)?;
         let target_path = target.as_ref().to_path_buf();
-        let src_slab = if device == 0 {
-            self.control_image_sidecar_path(".slab", "control member replacement requires image")
-                .ok()
-        } else {
-            None
-        };
         let stats = self.store.maintenance(|maintenance| {
             let _memory = maintenance.reserve_memory(3 * 1024 * 1024)?;
             maintenance
                 .group()
                 .replace_device(device, &target_path, image_capacity, progress)
         })?;
-        if let Some(src_slab) = src_slab
-            && src_slab.is_dir()
-            && let Ok(canon) = target_path.canonicalize()
-        {
-            let mut dst = canon.into_os_string();
-            dst.push(".slab");
-            let dst_slab = PathBuf::from(dst);
-            if dst_slab != src_slab {
-                copy_slab_sidecar_dir(&src_slab, &dst_slab)?;
-            }
-        }
         self.blob.refresh_slab_capacity();
         Ok(stats)
     }
 }
+fn open_pool_slab_fabric(
+    store: &Arc<Store>,
+    _approval_dir: Option<&Path>,
+) -> Result<Arc<SlabFabric>> {
+    let container = store.block_container();
+    let replica = ReplicaId(container.replica_id());
+    let transport = Arc::new(BlockTransport::new());
+    transport.register_disk(
+        replica,
+        Arc::clone(container.slab_region()),
+        container.disk_id(),
+    );
+    let capacity_bytes = container.superblock().capacity.max(1);
+    let target = local_pool_replica_target(replica, &container.pool_id(), capacity_bytes);
+    let mut cfg = SlabConfig::new(vec![target]);
+    cfg.fault_tolerance = 0;
+    cfg.primary_hint = Some(replica);
+    cfg.cache_budget_bytes = store.limits().cache_bytes;
+    cfg.volume_store = Some(Arc::clone(store));
+    cfg.meta_ring = Some(Arc::clone(
+        container.ring_wal(volume::block_container::RingLane::MetaWal),
+    ));
+    Ok(Arc::new(SlabFabric::new(
+        cfg,
+        transport as Arc<dyn ShardTransport>,
+    )?))
+}
 
-fn copy_slab_sidecar_dir(src: &Path, dst: &Path) -> Result<()> {
-    model::fs::private_dir(dst)?;
-    for entry in std::fs::read_dir(src)? {
-        let entry = entry?;
-        let src_path = entry.path();
-        let dst_path = dst.join(entry.file_name());
-        let meta = std::fs::symlink_metadata(&src_path)?;
-        if meta.is_dir() {
-            copy_slab_sidecar_dir(&src_path, &dst_path)?;
-        } else if meta.is_file() {
-            std::fs::copy(&src_path, &dst_path)?;
-        }
+fn local_pool_replica_target(
+    replica: ReplicaId,
+    pool_id: &[u8; 16],
+    capacity_bytes: u64,
+) -> placement::replication::ReplicaTarget {
+    placement::replication::ReplicaTarget {
+        replica,
+        pool: model::hex::encode(pool_id),
+        node: "local".into(),
+        zone: None,
+        rack: None,
+        backing_devices: Vec::new(),
+        capacity_bytes,
+        unavailable_bytes: 0,
+        weight: 1,
+        media_class: placement::MediaClass::Nvme,
+        tier_role: placement::TierRole::Hot,
+        labels: Default::default(),
+        primary_affinity: placement::default_primary_affinity(),
+        draining: false,
+        unhealthy: false,
     }
-    Ok(())
 }

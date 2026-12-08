@@ -14,12 +14,11 @@ mod tests;
 
 pub use catalog::BranchStore;
 pub(crate) use catalog::{
-    BranchPinPresenceCache, has_any_branch_pins_cached_tx, pin_cache_for_store,
-    record_main_preimage,
+    BranchPinPresenceCache, has_any_branch_pins_cached_tx, has_scoped_branch_snap,
+    pin_cache_for_store, record_main_preimage,
 };
 #[cfg(test)]
 pub(crate) use catalog::{STATE_ABSENT, STATE_PRESENT, STATE_UNKNOWN};
-pub use commit::{BranchDurabilityBridge, NoopBranchBridge, PoolApprovalBranchBridge};
 pub(crate) use gc_roots::visit_pinned_base_stages;
 pub use gc_roots::{
     active_pin_count, max_active_pin_generation, overlay_entry_count,

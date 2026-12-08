@@ -4,6 +4,7 @@
 use crate::{
     engine::{
         TableEngine, WriteContext, WriteOpKind,
+        cdc_gate::CdcEmission,
         codec::{
             ROW_TAG_SLAB, ROW_TAG_SLAB_MULTI, SplitFenceState, decode_row_from_snapshot_with_limit,
             decode_slab_row_ptrs, release_slab_blob_tx, stored_row_logical_bytes,
@@ -18,10 +19,11 @@ use crate::{
     keys,
 };
 use contracts::{
-    slab::SlabPort,
+    slab::{ExtentPtr, ScopedSlabWrite, SlabPort},
     table::{TableConflict, TableId, TableKey, TableSchema},
 };
 use model::{Error, Result};
+use std::sync::Arc;
 
 const MAX_MEDIAN_RESERVOIR_KEYS: usize = 1024;
 /// Default page ceiling (`4 MiB`) for cursor-paginated partition split export (`SF-76`).
@@ -99,10 +101,9 @@ impl TableEngine {
         let schema = self.get_table_schema(table_id)?;
         let snap = self.store.snapshot()?;
         let split_key = keys::meta_key(table_id, b"split_state")?;
-        let fence = match snap.get(&split_key)? {
-            Some(raw) => SplitFenceState::decode(&raw)?,
-            None => SplitFenceState::default(),
-        };
+        let fence = snap
+            .get_with(&split_key, SplitFenceState::decode)?
+            .unwrap_or_default();
         let budget = max_page_bytes.clamp(64 * 1024, MAX_SPLIT_SNAPSHOT_BYTES);
         let (range_start, range_end) = row_pk_bounds(table_id, start_pk, end_pk)?;
         let (mut out, row_count_pos) =
@@ -240,8 +241,9 @@ impl TableEngine {
                                     old_item: old_item.as_ref(),
                                     old_logical_bytes: old_bytes,
                                     new_item: Some(item),
+                                    preencoded_raw: None,
                                     timestamp_ms: now_ms,
-                                    emit_cdc: false,
+                                    cdc: CdcEmission::Suppress,
                                 },
                             )?;
                         }
@@ -273,12 +275,11 @@ impl TableEngine {
         raw: &[u8],
         now_ms: u64,
     ) -> Result<()> {
-        let slab = tx.slab_port();
         let ptrs = decode_slab_row_ptrs(raw)?;
-        if !ptrs.is_empty() {
-            let _ = slab.pin_batch(&ptrs)?;
-        }
+        let slab = Arc::clone(tx.slab_port_arc());
+        let pin_guard = ScopedSlabPin::pin_batch(slab.as_ref(), &ptrs)?;
         let needs_secondary = !schema.lsis.is_empty()
+            || (schema.is_platform_managed() && !schema.gsis.is_empty())
             || schema.ttl.as_ref().is_some_and(|t| t.enabled)
             || !schema.vector_indexes.is_empty()
             || !schema.sparse_indexes.is_empty()
@@ -304,38 +305,45 @@ impl TableEngine {
                 .saturating_sub(old_bytes)
                 .saturating_add(new_bytes);
             crate::engine::projection::save_counters_tx(tx, schema.id, &counters)?;
-            return Ok(());
-        }
-        let item = decode_row_from_snapshot_with_limit(
-            tx.snapshot_ref()
-                .ok_or_else(|| Error::from(TableConflict::SnapshotReleased))?,
-            tx.slab_port(),
-            raw,
-            schema.max_item_bytes(),
-        )?;
-        let existing = crate::engine::projection::load_row_tx_with_limit(
-            tx,
-            schema.id,
-            key,
-            schema.max_item_bytes(),
-        )?;
-        let (old_item, old_bytes) = match existing {
-            Some((doc, len)) => (Some(doc), len),
-            None => (None, 0),
-        };
-        apply_item_transition(
-            tx,
-            ItemTransition {
-                schema,
-                partition_id: self.default_partition_id,
+        } else {
+            // Decode solely in memory to project secondary indexes while persisting the
+            // already-encoded zero-copy `raw` Slab pointer row directly (zero re-upload,
+            // zero double-pin Slab leak).
+            let item = decode_row_from_snapshot_with_limit(
+                tx.snapshot_ref()
+                    .ok_or_else(|| Error::from(TableConflict::SnapshotReleased))?,
+                slab.as_ref(),
+                raw,
+                schema.max_item_bytes(),
+            )?;
+            let existing = crate::engine::projection::load_row_tx_with_limit(
+                tx,
+                schema.id,
                 key,
-                old_item: old_item.as_ref(),
-                old_logical_bytes: old_bytes,
-                new_item: Some(&item),
-                timestamp_ms: now_ms,
-                emit_cdc: false,
-            },
-        )
+                schema.max_item_bytes(),
+            )?;
+            let (old_item, old_bytes) = match existing {
+                Some((doc, len)) => (Some(doc), len),
+                None => (None, 0),
+            };
+            apply_item_transition(
+                tx,
+                ItemTransition {
+                    schema,
+                    partition_id: self.default_partition_id,
+                    key,
+                    old_item: old_item.as_ref(),
+                    old_logical_bytes: old_bytes,
+                    new_item: Some(&item),
+                    preencoded_raw: Some(raw),
+                    timestamp_ms: now_ms,
+                    cdc: CdcEmission::Suppress,
+                },
+            )?;
+        }
+        let pinned = pin_guard.transfer_to_tx();
+        tx.track_staged_extents(&pinned);
+        Ok(())
     }
 
     /// Boundedly reclaims all rows (plus LSI, TTL, `vec_delta`, hybrid postings, and `SlabPort`
@@ -408,8 +416,9 @@ impl TableEngine {
                             old_item: Some(&old_item),
                             old_logical_bytes: old_bytes,
                             new_item: None,
+                            preencoded_raw: None,
                             timestamp_ms: now_ms,
-                            emit_cdc: false,
+                            cdc: CdcEmission::Suppress,
                         },
                     )?;
                     count += 1;
@@ -467,10 +476,32 @@ impl TableEngine {
         let _schema = self.get_table_schema(table_id)?;
         let snap = self.store.snapshot()?;
         let key = keys::meta_key(table_id, b"split_state")?;
-        match snap.get(&key)? {
-            Some(raw) => SplitFenceState::decode(&raw),
-            None => Ok(SplitFenceState::default()),
+        Ok(snap
+            .get_with(&key, SplitFenceState::decode)?
+            .unwrap_or_default())
+    }
+}
+
+/// RAII rollback guard for zero-copy partition-split `SlabPort::pin_batch` acquisitions.
+///
+/// Wraps [`ScopedSlabWrite`] so any error prior to handing off pinned extents into
+/// [`crate::engine::write_tx::TableWriteTx`]'s armed `StagedExtents` automatically releases
+/// all acquired CAS refcounts.
+struct ScopedSlabPin<'a> {
+    inner: ScopedSlabWrite<'a>,
+}
+
+impl<'a> ScopedSlabPin<'a> {
+    fn pin_batch(slab: &'a dyn SlabPort, ptrs: &[ExtentPtr]) -> Result<Self> {
+        let mut inner = ScopedSlabWrite::with_capacity(slab, ptrs.len());
+        if !ptrs.is_empty() {
+            inner.pin_batch(ptrs)?;
         }
+        Ok(Self { inner })
+    }
+
+    fn transfer_to_tx(self) -> Vec<ExtentPtr> {
+        self.inner.disarm_after_kv_commit()
     }
 }
 

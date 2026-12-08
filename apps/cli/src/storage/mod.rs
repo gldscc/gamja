@@ -14,7 +14,7 @@ use config::OfflineConfig;
 use contracts::agent::DeviceOpRequest;
 use model::{Error, Result};
 use ops::{dispatch_live_device_op, parse_format_device, run_block};
-use std::{ffi::OsString, path::Path, time::Duration};
+use std::{ffi::OsString, path::Path};
 use volume::Limits;
 
 pub(super) const USAGE: &str = "Usage:
@@ -23,8 +23,7 @@ pub(super) const USAGE: &str = "Usage:
   gamja storage inspect-devices <config.toml>
   gamja storage inspect-stripes <config.toml>
   gamja storage info <config.toml>
-  gamja storage gc-offline <config.toml> [max-mark-pages] [relocate-below-percent]
-  gamja storage gc-physical <config.toml> [--repack-index]
+  gamja storage gc-physical <config.toml>
   gamja storage join-image <config.toml> <NEW-image> <capacity-bytes>
   gamja storage join-device <config.toml> <Linux-block-device> --destroy-existing-data
   gamja storage grow-image <config.toml> <device-id> <capacity-bytes>
@@ -58,13 +57,7 @@ pub fn run(args: &[OsString]) -> Result<()> {
             Ok(())
         }
         [cmd, config] if cmd == "info" => run_info(Path::new(config)),
-        [cmd, config, rest @ ..] if (cmd == "gc-offline" || cmd == "gc") && rest.len() <= 2 => {
-            run_gc_offline(Path::new(config), rest)
-        }
-        [cmd, config] if cmd == "gc-physical" => run_gc_physical(Path::new(config), false),
-        [cmd, config, option] if cmd == "gc-physical" && option == "--repack-index" => {
-            run_gc_physical(Path::new(config), true)
-        }
+        [cmd, config] if cmd == "gc-physical" => run_gc_physical(Path::new(config)),
         [cmd, config, path, capacity] if cmd == "join-image" => {
             run_join_image(Path::new(config), Path::new(path), capacity)
         }
@@ -114,35 +107,11 @@ fn run_info(config: &Path) -> Result<()> {
     Ok(())
 }
 
-fn run_gc_offline(config: &Path, rest: &[OsString]) -> Result<()> {
-    let mut options = pool::gc::Options::default();
-    if let Some(pages) = rest.first() {
-        options.max_mark_pages = number(pages)?;
-    }
-    if let Some(percent) = rest.get(1) {
-        options.relocate_below_percent = number(percent)?;
-    }
-    let cfg = OfflineConfig::read(config)?;
-    println!(
-        "{:?}",
-        pool::Pool::collect_offline(
-            &cfg.devices,
-            None,
-            cfg.limits()?,
-            options,
-            Duration::from_secs(60),
-        )?
-    );
-    Ok(())
-}
-
-fn run_gc_physical(config: &Path, repack_index: bool) -> Result<()> {
+/// Conservative physical sweep of obsolete COW/unindexed extents; logical GC runs online only
+/// inside `gamja-agent` (`gamja gc <node>`).
+fn run_gc_physical(config: &Path) -> Result<()> {
     let pool = OfflineConfig::read(config)?.open_physical()?;
-    if repack_index {
-        println!("{:?}", pool::gc::repack_indexed(&pool)?);
-    } else {
-        println!("{:?}", pool::gc::sweep_indexed(&pool)?);
-    }
+    println!("{:?}", pool::gc::sweep_indexed(&pool)?);
     Ok(())
 }
 

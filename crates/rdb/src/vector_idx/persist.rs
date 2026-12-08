@@ -9,7 +9,8 @@
 use crate::catalog::IndexMethod;
 use contracts::{
     rdb::{RdbError, RdbResult},
-    slab::{ExtentPtr, SlabPort},
+    slab::{ExtentPtr, ScopedSlabWrite, SlabPort},
+    storage::KvDurabilityPort,
 };
 use model::binary::{ByteCursor, checked_u32_len};
 use std::collections::BTreeMap;
@@ -17,7 +18,7 @@ use vector::{
     DistanceMetric,
     spfresh::{CentroidDirectory, PostingList, PostingListId},
 };
-use volume::{DEFAULT_KV_COMMIT_TIMEOUT, KvOp, Snapshot, Store};
+use volume::{KvOp, Snapshot, Store};
 
 use super::VectorIndexKey;
 
@@ -263,23 +264,9 @@ pub(super) fn decode_record(bytes: &[u8]) -> RdbResult<RecordMapping> {
 }
 
 fn scan_prefix_entries(snap: &Snapshot, prefix: &[u8]) -> RdbResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    let mut out = Vec::new();
-    let mut cursor: Option<Vec<u8>> = None;
-    loop {
-        let page = snap
-            .scan_prefix(prefix, cursor.as_deref(), volume::tree::MAX_SCAN)
-            .map_err(RdbError::from_model_error)?;
-        if page.entries.is_empty() {
-            break;
-        }
-        let len = page.entries.len();
-        cursor = page.entries.last().map(|(k, _)| k.clone());
-        out.extend(page.entries.iter().cloned());
-        if len < volume::tree::MAX_SCAN {
-            break;
-        }
-    }
-    Ok(out)
+    snap.scan_prefix_iter(prefix, volume::SCAN_PAGE)
+        .collect::<model::Result<Vec<_>>>()
+        .map_err(RdbError::from_model_error)
 }
 
 pub(super) fn read_manifest(
@@ -288,10 +275,10 @@ pub(super) fn read_manifest(
 ) -> RdbResult<Option<VectorIndexManifest>> {
     let snap = store.snapshot().map_err(RdbError::from_model_error)?;
     let mkey = manifest_key(key);
-    let raw = snap
-        .get_with(&mkey, |v| Ok(v.to_vec()))
+    let decoded = snap
+        .get_with(&mkey, |v| Ok(decode_manifest(v)))
         .map_err(RdbError::from_model_error)?;
-    raw.as_deref().map(decode_manifest).transpose()
+    decoded.transpose()
 }
 
 /// Atomically persist a freshly built vector index (KV manifest + postings + records + `SlabFabric`
@@ -300,6 +287,7 @@ pub(super) fn read_manifest(
 pub(super) fn persist_full_index(
     batch: &DurableBuildBatch<'_>,
     store: &Store,
+    durability: &dyn KvDurabilityPort,
     slab: &dyn SlabPort,
 ) -> RdbResult<Option<ExtentPtr>> {
     let snap = store.snapshot().map_err(RdbError::from_model_error)?;
@@ -316,7 +304,8 @@ pub(super) fn persist_full_index(
         .directory
         .encode()
         .map_err(RdbError::from_model_error)?;
-    let new_ptr = slab.put(&dir_bytes).map_err(RdbError::from_model_error)?;
+    let (new_ptr, slab_guard) =
+        ScopedSlabWrite::put_staged(slab, &dir_bytes).map_err(RdbError::from_model_error)?;
 
     let mut manifest = batch.manifest.clone();
     manifest.dir_extent_ptr = Some(new_ptr);
@@ -327,38 +316,18 @@ pub(super) fn persist_full_index(
         owned_ops.push((old_k, None));
     }
     for (&list_id, list) in batch.lists {
-        let encoded = match list.encode() {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                let _ = slab.release(&new_ptr);
-                return Err(RdbError::from_model_error(err));
-            }
-        };
+        let encoded = list.encode().map_err(RdbError::from_model_error)?;
         owned_ops.push((posting_key(batch.key, list_id), Some(encoded)));
     }
     for (rec_id, rec) in batch.records {
-        let encoded = match encode_record(rec) {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                let _ = slab.release(&new_ptr);
-                return Err(err);
-            }
-        };
+        let encoded = encode_record(rec)?;
         owned_ops.push((record_key(batch.key, *rec_id), Some(encoded)));
     }
-    let manifest_bytes = match encode_manifest(&manifest) {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            let _ = slab.release(&new_ptr);
-            return Err(err);
-        }
-    };
+    let manifest_bytes = encode_manifest(&manifest)?;
     owned_ops.push((manifest_key(batch.key), Some(manifest_bytes)));
 
-    if let Err(err) = commit_owned_ops(store, &owned_ops) {
-        let _ = slab.release(&new_ptr);
-        return Err(err);
-    }
+    commit_owned_ops(store, durability, &owned_ops)?;
+    let _ = slab_guard.disarm_after_kv_commit();
     if let Some(old) = old_ptr
         && old != new_ptr
     {
@@ -373,13 +342,15 @@ pub(super) fn persist_delta(
     batch: &DurableDeltaBatch<'_>,
     old_ptr: Option<&ExtentPtr>,
     store: &Store,
+    durability: &dyn KvDurabilityPort,
     slab: &dyn SlabPort,
 ) -> RdbResult<Option<ExtentPtr>> {
     let dir_bytes = batch
         .directory
         .encode()
         .map_err(RdbError::from_model_error)?;
-    let new_ptr = slab.put(&dir_bytes).map_err(RdbError::from_model_error)?;
+    let (new_ptr, slab_guard) =
+        ScopedSlabWrite::put_staged(slab, &dir_bytes).map_err(RdbError::from_model_error)?;
 
     let mut manifest = batch.manifest.clone();
     manifest.dir_extent_ptr = Some(new_ptr);
@@ -392,44 +363,24 @@ pub(super) fn persist_delta(
             + 1,
     );
     for list in batch.updated_lists {
-        let encoded = match list.encode() {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                let _ = slab.release(&new_ptr);
-                return Err(RdbError::from_model_error(err));
-            }
-        };
+        let encoded = list.encode().map_err(RdbError::from_model_error)?;
         owned_ops.push((posting_key(batch.key, list.list_id), Some(encoded)));
     }
     for &list_id in batch.deleted_list_ids {
         owned_ops.push((posting_key(batch.key, list_id), None));
     }
     for (rec_id, rec) in batch.put_records {
-        let encoded = match encode_record(rec) {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                let _ = slab.release(&new_ptr);
-                return Err(err);
-            }
-        };
+        let encoded = encode_record(rec)?;
         owned_ops.push((record_key(batch.key, *rec_id), Some(encoded)));
     }
     for &rec_id in batch.delete_record_ids {
         owned_ops.push((record_key(batch.key, rec_id), None));
     }
-    let manifest_bytes = match encode_manifest(&manifest) {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            let _ = slab.release(&new_ptr);
-            return Err(err);
-        }
-    };
+    let manifest_bytes = encode_manifest(&manifest)?;
     owned_ops.push((manifest_key(batch.key), Some(manifest_bytes)));
 
-    if let Err(err) = commit_owned_ops(store, &owned_ops) {
-        let _ = slab.release(&new_ptr);
-        return Err(err);
-    }
+    commit_owned_ops(store, durability, &owned_ops)?;
+    let _ = slab_guard.disarm_after_kv_commit();
     if let Some(old) = old_ptr
         && *old != new_ptr
     {
@@ -443,6 +394,7 @@ pub(super) fn purge_persisted_index(
     key: VectorIndexKey,
     in_mem_ptr: Option<ExtentPtr>,
     store: &Store,
+    durability: &dyn KvDurabilityPort,
     slab: &dyn SlabPort,
 ) -> RdbResult<()> {
     let snap = store.snapshot().map_err(RdbError::from_model_error)?;
@@ -458,7 +410,7 @@ pub(super) fn purge_persisted_index(
     if !entries.is_empty() {
         let owned_ops: Vec<(Vec<u8>, Option<Vec<u8>>)> =
             entries.into_iter().map(|(k, _)| (k, None)).collect();
-        commit_owned_ops(store, &owned_ops)?;
+        commit_owned_ops(store, durability, &owned_ops)?;
     }
 
     match (in_mem_ptr, disk_ptr) {
@@ -540,7 +492,11 @@ pub(super) fn hydrate_persisted_index(
     }))
 }
 
-fn commit_owned_ops(store: &Store, owned_ops: &[(Vec<u8>, Option<Vec<u8>>)]) -> RdbResult<()> {
+fn commit_owned_ops(
+    store: &Store,
+    durability: &dyn KvDurabilityPort,
+    owned_ops: &[(Vec<u8>, Option<Vec<u8>>)],
+) -> RdbResult<()> {
     if owned_ops.is_empty() {
         return Ok(());
     }
@@ -551,8 +507,6 @@ fn commit_owned_ops(store: &Store, owned_ops: &[(Vec<u8>, Option<Vec<u8>>)]) -> 
             None => KvOp::Delete(k.as_slice()),
         })
         .collect();
-    store
-        .commit_kv_ops(&kv_ops, DEFAULT_KV_COMMIT_TIMEOUT)
-        .map_err(RdbError::from_model_error)?;
-    Ok(())
+    crate::storage::commit_rdb_kv_ops_durable(store, durability, 0, &kv_ops)
+        .map_err(RdbError::from_model_error)
 }

@@ -46,6 +46,12 @@ pub struct LiveRdbStack {
     pub id_pool: AgentPool,
     pub id_authority: Arc<Authority>,
     pub ca_pem: Vec<u8>,
+    gw_tls_dir: PathBuf,
+    pg_cert_path: PathBuf,
+    pg_key_path: PathBuf,
+    id_vault_url: Option<String>,
+    pg_iam_ak: String,
+    pg_iam_sk: String,
 }
 
 impl LiveRdbStack {
@@ -102,14 +108,14 @@ impl LiveRdbStack {
             metrics_bind: None,
             region: "us-east-1".into(),
             cluster: "default".into(),
-            id_vault_url,
+            id_vault_url: id_vault_url.clone(),
             pg_tls: PgTlsSettings {
-                cert_file: Some(pg_cert_path),
-                key_file: Some(pg_key_path),
+                cert_file: Some(pg_cert_path.clone()),
+                key_file: Some(pg_key_path.clone()),
             },
             bootstrap: Some(BootstrapSettings {
                 agent_addr: Some(rpc_addr.to_string()),
-                tls_dir: Some(gw_tls_dir),
+                tls_dir: Some(gw_tls_dir.clone()),
                 ..Default::default()
             }),
             ..Default::default()
@@ -159,7 +165,11 @@ impl LiveRdbStack {
             },
         );
 
-        Self {
+        let pg_policy = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"rds-db:connect","Resource":"arn:aws:rds-db:us-east-1:root:dbuser:default/postgres"}]}"#;
+        let (pg_iam_ak, pg_iam_sk) =
+            mint_akia_key(&id_authority, "postgres-superuser-iam", pg_policy).await;
+
+        let stack = Self {
             _dir: dir,
             agent,
             gw,
@@ -167,7 +177,61 @@ impl LiveRdbStack {
             id_pool,
             id_authority,
             ca_pem,
-        }
+            gw_tls_dir,
+            pg_cert_path,
+            pg_key_path,
+            id_vault_url,
+            pg_iam_ak,
+            pg_iam_sk,
+        };
+        stack.sync_gw_authz();
+        stack
+    }
+
+    /// Connect to `:5432` as `postgres` using a real AWS `rds-db:connect` IAM SigV4 token over TLS.
+    pub async fn connect_postgres_iam(
+        &self,
+        database: &str,
+    ) -> PgTestClient<tokio_rustls::client::TlsStream<TcpStream>> {
+        let pg_addr = self.gw.pg_addr();
+        let host_port = format!("127.0.0.1:{}", pg_addr.port());
+        let token = generate_rds_auth_token(
+            &host_port,
+            "us-east-1",
+            "postgres",
+            &self.pg_iam_ak,
+            &self.pg_iam_sk,
+            None,
+            now_secs(),
+            900,
+        );
+        PgTestClient::connect_tls(pg_addr, &self.ca_pem, "postgres", database, Some(&token))
+            .await
+            .expect("authenticated IAM postgres superuser connection")
+    }
+
+    /// Start a second independent stateless `gamja-gw-rdb` replica sharing the same backend.
+    pub async fn start_replica_gw(&self) -> RdbGatewayNode {
+        let mut gw_cfg = RdbGatewayConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            data_api_bind: "127.0.0.1:0".parse().unwrap(),
+            metrics_bind: None,
+            region: "us-east-1".into(),
+            cluster: "default".into(),
+            id_vault_url: self.id_vault_url.clone(),
+            pg_tls: PgTlsSettings {
+                cert_file: Some(self.pg_cert_path.clone()),
+                key_file: Some(self.pg_key_path.clone()),
+            },
+            bootstrap: Some(BootstrapSettings {
+                agent_addr: Some(self.agent.rpc_addr().to_string()),
+                tls_dir: Some(self.gw_tls_dir.clone()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        gw_cfg.auth.allow_insecure_loopback = true;
+        RdbGatewayNode::start(gw_cfg).await.unwrap()
     }
 
     pub fn authority(&self) -> Arc<Authority> {

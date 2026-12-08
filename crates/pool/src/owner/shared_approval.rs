@@ -18,7 +18,6 @@ use volume::{
 
 const BINDING: &[u8] = b"\x80pool/shared-approval-instance";
 const SHARDS: [u16; 2] = [0, 1];
-const SIDECAR_SUFFIX: &str = ".store-approval";
 
 fn decode_binding(bytes: &[u8]) -> Result<u128> {
     let bytes: &[u8; 16] = bytes.try_into().map_err(|_| invalid_binding())?;
@@ -105,15 +104,6 @@ impl<D, const SLOTS: usize> SharedPool<D, SLOTS> {
     pub fn checkpoint(&self, maximum: usize) -> Result<Checkpoint> {
         self.shared.checkpoint(&self.pool, maximum)
     }
-
-    /// Collect a checkpointed Pool. Its approval admission stays closed until reopen.
-    pub fn collect(
-        &mut self,
-        options: crate::gc::Options,
-        timeout: std::time::Duration,
-    ) -> Result<crate::gc::Stats> {
-        crate::gc::collect_shared(&self.pool, &mut self.shared.executor, options, timeout)
-    }
 }
 
 impl Pool {
@@ -129,29 +119,11 @@ impl Pool {
                 "Pool already has existing approval shard bindings".into(),
             ));
         }
-        if self.explicit_approval_dir.is_none()
-            && let Some(container) = self.store.block_container()
-        {
-            return Shard::create_embedded_pair_with_binding(
-                &container,
-                self.store.clone(),
-                SHARDS,
-                |tx, instance| {
-                    format::check(tx.get(FORMAT_KEY)?.as_deref())?;
-                    if tx.get(BINDING)?.is_some() {
-                        return Err(Error::Conflict("shared approval binding changed".into()));
-                    }
-                    tx.put(BINDING, &instance.to_be_bytes())
-                },
-            );
-        }
-        let anchor = self.shared_anchor()?;
-        Shard::create_segmented_pair_with_binding(
-            &anchor,
+        Shard::create_embedded_pair_with_binding(
+            self.store.block_container(),
             self.store.clone(),
             SHARDS,
-            |tx, directory| {
-                let instance = instance_id(directory)?;
+            |tx, instance| {
                 format::check(tx.get(FORMAT_KEY)?.as_deref())?;
                 if tx.get(BINDING)?.is_some() {
                     return Err(Error::Conflict("shared approval binding changed".into()));
@@ -169,23 +141,6 @@ impl Pool {
     ) -> Result<SharedPool<D, SLOTS>> {
         let store = Self::open_store(Group::open(paths)?, limits)?;
         Self::open_bound_shared(store, approval_dir)
-    }
-
-    /// Reopen the offline owner, settle pending approvals, then run logical GC
-    /// under the same exclusive Group lock.
-    pub fn collect_offline(
-        paths: &[PathBuf],
-        approval_dir: Option<&Path>,
-        limits: Limits,
-        options: crate::gc::Options,
-        timeout: std::time::Duration,
-    ) -> Result<crate::gc::Stats> {
-        crate::gc::validate_options(options)?;
-        let store = Self::open_store(Group::open(paths)?, limits)?;
-        let mut bound = Self::open_bound_shared::<(), 1>(store, approval_dir)?;
-        let batch = super::checkpoint_batch_limit(&bound.pool.store);
-        while bound.checkpoint(batch)?.count() != 0 {}
-        bound.collect(options, timeout)
     }
 
     pub(crate) fn open_bound_shared<D, const SLOTS: usize>(
@@ -226,61 +181,26 @@ impl Pool {
         Ok(SharedPool { pool, shared })
     }
 
-    pub(crate) fn shared_anchor(&self) -> Result<PathBuf> {
-        if let Some(dir) = &self.explicit_approval_dir {
-            return Ok(dir.clone());
-        }
-        self.control_image_sidecar_path(
-            SIDECAR_SUFFIX,
-            "raw block device requires a self-contained container or explicit absolute metadata directory",
-        )
-    }
-
     pub(crate) fn shared_binding(&self) -> Result<u128> {
         let value = self.store.get(BINDING)?.ok_or_else(invalid_binding)?;
         decode_binding(&value)
     }
 
-    fn open_shared_lanes(&self, instance: u128) -> Result<[Shard; 2]> {
-        if self.explicit_approval_dir.is_none()
-            && let Some(container) = self.store.block_container()
-        {
-            return Ok([
-                Shard::open_embedded(&container, self.store.clone(), SHARDS[0], true)?,
-                Shard::open_embedded(&container, self.store.clone(), SHARDS[1], true)?,
-            ]);
-        }
-        let directory = Shard::instance_directory(&self.shared_anchor()?, instance);
+    fn open_shared_lanes(&self, _instance: u128) -> Result<[Shard; 2]> {
+        let container = self.store.block_container();
         Ok([
-            Shard::open(&directory.join("0"), self.store.clone(), SHARDS[0])?,
-            Shard::open(&directory.join("1"), self.store.clone(), SHARDS[1])?,
+            Shard::open_embedded(container, self.store.clone(), SHARDS[0], true)?,
+            Shard::open_embedded(container, self.store.clone(), SHARDS[1], true)?,
         ])
     }
 
-    pub(crate) fn open_settled_lanes(&self, instance: u128) -> Result<[Shard; 2]> {
-        if self.explicit_approval_dir.is_none()
-            && let Some(container) = self.store.block_container()
-        {
-            return Ok([
-                Shard::open_embedded(&container, self.store.clone(), SHARDS[0], false)?,
-                Shard::open_embedded(&container, self.store.clone(), SHARDS[1], false)?,
-            ]);
-        }
-        let directory = Shard::instance_directory(&self.shared_anchor()?, instance);
+    pub(crate) fn open_settled_lanes(&self, _instance: u128) -> Result<[Shard; 2]> {
+        let container = self.store.block_container();
         Ok([
-            Shard::open_settled(&directory.join("0"), self.store.clone(), SHARDS[0])?,
-            Shard::open_settled(&directory.join("1"), self.store.clone(), SHARDS[1])?,
+            Shard::open_embedded(container, self.store.clone(), SHARDS[0], false)?,
+            Shard::open_embedded(container, self.store.clone(), SHARDS[1], false)?,
         ])
     }
-}
-
-fn instance_id(directory: &Path) -> Result<u128> {
-    directory
-        .file_name()
-        .and_then(|name| name.to_str())
-        .and_then(|name| name.strip_prefix("instance-"))
-        .and_then(model::hex::parse_nonzero_u128)
-        .ok_or_else(invalid_binding)
 }
 
 fn invalid_binding() -> Error {
@@ -291,21 +211,19 @@ fn invalid_binding() -> Error {
 #[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
-    use std::time::Duration;
     use volume::device::{FaultAction, FaultInjection};
 
     #[test]
-    fn interrupted_binding_leaves_unbound_root_fail_closed_and_retry_ignores_orphans() -> Result<()>
-    {
+    fn interrupted_binding_leaves_unbound_root_fail_closed_and_retry_succeeds() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let image = dir.path().join("pool");
         let paths = [image.clone()];
         let pool = Pool::initialize_store(
-            Group::create_image(&image, 256 << 20)?,
+            Group::create_image(&image, 384 << 20)?,
             None,
             Limits::default(),
         )?;
-        let (original_id, anchor) = (pool.id(), pool.shared_anchor()?);
+        let original_id = pool.id();
         let mut writer = pool.store.begin_write()?;
         writer.inject_fault(Some(FaultInjection {
             event: 1,
@@ -315,10 +233,6 @@ mod tests {
         assert!(pool.bind_to_shared().is_err());
         drop(pool);
 
-        let orphan = std::fs::read_dir(&anchor)?
-            .next()
-            .expect("private attempt")?
-            .path();
         assert!(matches!(
             Pool::open_shared::<(), 4>(&paths, None, Limits::default()),
             Err(Error::Conflict(_))
@@ -344,24 +258,20 @@ mod tests {
         assert_eq!(pool.id(), original_id);
         let bound = pool.store.get(BINDING)?.expect("published binding");
         assert_eq!(bound.len(), 16);
-        let id = decode_binding(&bound)?;
-        assert_ne!(Shard::instance_directory(&anchor, id), orphan);
+        let _id = decode_binding(&bound)?;
         drop((shared, pool));
 
-        Pool::collect_offline(
-            &paths,
-            None,
-            Limits::default(),
-            crate::gc::Options::default(),
-            Duration::from_secs(2),
-        )?;
-        let bound_dir = Shard::instance_directory(&anchor, id);
-        std::fs::rename(bound_dir.join("1"), bound_dir.join("missing-lane"))?;
+        let bound = Pool::open_shared::<(), 1>(&paths, None, Limits::default())?;
+        let batch = crate::owner::checkpoint_batch_limit(&bound.pool.store);
+        while bound.checkpoint(batch)?.count() != 0 {}
+        let engine =
+            crate::gc::OnlineGcEngine::for_pool(&bound.pool, crate::gc::OnlineGcConfig::default())?;
         assert!(
-            Pool::open_shared::<(), 4>(&paths, None, Limits::default()).is_err()
-                && Pool::open(&paths, Limits::default()).is_err()
+            engine
+                .run_once(contracts::agent::OnlineGcRequest::default())?
+                .ran
         );
-        assert!(!bound_dir.join("1").exists() && orphan.exists());
+        drop((engine, bound));
 
         crate::owner::format::check(Some(crate::owner::format::FORMAT))?;
         for invalid in [

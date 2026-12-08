@@ -1,9 +1,8 @@
 //! `BlockOwner` data-plane I/O implementation and sector read/write helpers.
 
 use super::{
-    Access, BlockOwner, CoalescePairing, Error, MAX_BLOCK_IO_BYTES, NativeBlockShard, Result,
-    SCOPE_BYTES, SECTOR_BYTES, SECTOR_KEY_BYTES, Scope, State, Transaction, WRITE_WAIT,
-    checked_end, pair, tier,
+    Access, BlockOwner, CoalescePairing, Error, NativeBlockShard, Result, SCOPE_BYTES,
+    SECTOR_BYTES, SECTOR_KEY_BYTES, Scope, State, Transaction, WRITE_WAIT, checked_end, pair, tier,
 };
 use contracts::block::{BufferedSectorWrite, ReadySectorPairing};
 use std::time::Duration;
@@ -71,12 +70,7 @@ impl BlockOwner for NativeBlockShard {
     }
 
     fn max_io_bytes(&self) -> usize {
-        let limits = self.store.limits();
-        let transaction_sectors = limits.max_write_operations.saturating_sub(1).min(
-            limits.max_write_bytes.saturating_sub(SCOPE_BYTES) / (SECTOR_BYTES + SECTOR_KEY_BYTES),
-        );
-        (limits.max_transfer_bytes.min(MAX_BLOCK_IO_BYTES) / SECTOR_BYTES).min(transaction_sectors)
-            * SECTOR_BYTES
+        super::max_io_bytes_for(self.store.limits())
     }
 
     fn read(&self, access: Access, offset: u64, output: &mut [u8]) -> Result<()> {

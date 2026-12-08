@@ -142,34 +142,13 @@ pub(crate) fn loopback_cfg() -> Config {
     cfg
 }
 
-pub(crate) fn amz_date_now() -> String {
-    let now = model::time::now_secs();
-    let days = (now / 86400) as i64 + 719468;
-    let era = days / 146097;
-    let doe = days - era * 146097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-    let tod = now % 86400;
-    format!(
-        "{y:04}{m:02}{d:02}T{:02}{:02}{:02}Z",
-        tod / 3600,
-        (tod % 3600) / 60,
-        tod % 60
-    )
-}
-
 pub(crate) fn signed_sts_headers(
     ak: &str,
     sk: &str,
     token: Option<&str>,
     body: &[u8],
 ) -> HeaderMap {
-    let amz_date = amz_date_now();
+    let amz_date = model::time::format_amz_date_utc(model::time::now_secs());
     let payload_hash = sha256_hex(body);
     let mut pairs = vec![
         ("host", "127.0.0.1:8000"),

@@ -70,10 +70,42 @@ pub(super) struct ContainerRecord {
     pub(super) mode: u32,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RetireKind {
+    Bucket,
+    Registry,
+    Share,
+}
+
+impl RetireKind {
+    pub(super) fn prefix(self) -> &'static str {
+        match self {
+            Self::Bucket => "bucket",
+            Self::Registry => "registry",
+            Self::Share => "share",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RetirePhase {
+    DrainPayload,
+    PurgeMetadata,
+    PurgeFilesystem,
+    Finalize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct RetiredRecord {
+    pub(super) kind: RetireKind,
     pub(super) dataset: u64,
+    pub(super) container_key: Option<String>,
+    pub(super) phase: RetirePhase,
     pub(super) after: Option<u64>,
+}
+
+pub(super) fn retire_key(kind: RetireKind, dataset: u64) -> String {
+    format!("retire/{}/{dataset}", kind.prefix())
 }
 
 #[derive(Serialize, Deserialize)]

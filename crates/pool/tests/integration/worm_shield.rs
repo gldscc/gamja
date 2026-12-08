@@ -1,4 +1,4 @@
-use crate::support::{pattern_bytes as pseudo_random_bytes, read_object};
+use crate::support::{pattern_bytes as pseudo_random_bytes, read_object, run_online_gc};
 use contracts::{
     BlobPort,
     branch::{BranchId, BranchScope, CreateBranchReq, DeleteBranchReq},
@@ -9,12 +9,9 @@ use model::{DatasetId, Error, ObjectCondition, ObjectReference};
 use pool::{
     Pool, SealWormSnapshotReq, ShieldDetector, WormObjectInput,
     branch::BranchStore,
-    gc::{
-        Options as GcOptions, collect,
-        online::{OnlineGcConfig, OnlineGcEngine},
-    },
+    gc::online::{OnlineGcConfig, OnlineGcEngine},
 };
-use std::{io::Cursor, sync::Arc, time::Duration};
+use std::{io::Cursor, sync::Arc};
 
 #[allow(clippy::too_many_arguments)]
 fn seal_req(
@@ -210,8 +207,8 @@ fn worm_lock_fail_closed_immutability_tamper_detection_and_reopen_durability() {
 fn worm_lock_protects_receipts_and_branches_from_offline_and_online_gc_until_expiry() {
     let dir = tempfile::tempdir().unwrap();
     let img = dir.path().join("worm-gc.img");
-    let pool = Pool::create_image(&img, 320 << 20, volume::Limits::default()).unwrap();
-    let objects = pool.user_objects();
+    let pool = Pool::create_image(&img, 768 << 20, volume::Limits::default()).unwrap();
+    let objects = pool.offline_user_objects();
     let clean_payload = pseudo_random_bytes(256 * 1024, 9001);
     let obj_info = objects
         .put_object(
@@ -282,8 +279,6 @@ fn worm_lock_protects_receipts_and_branches_from_offline_and_online_gc_until_exp
             .ran
     );
     drop((online_gc, objects, branch_store, worm));
-    pool.drain(Duration::from_secs(2)).unwrap();
-    collect(&pool, GcOptions::default()).unwrap();
     drop(pool);
 
     let pool = Pool::open(std::slice::from_ref(&img), volume::Limits::default()).unwrap();
@@ -311,8 +306,7 @@ fn worm_lock_protects_receipts_and_branches_from_offline_and_online_gc_until_exp
         })
         .unwrap();
     drop((branch_store, worm));
-    pool.drain(Duration::from_secs(2)).unwrap();
-    collect(&pool, GcOptions::default()).unwrap();
+    assert!(run_online_gc(&pool).unwrap().ran);
     drop(pool);
 
     let pool = Pool::open(std::slice::from_ref(&img), volume::Limits::default()).unwrap();
@@ -338,7 +332,7 @@ fn end_to_end_shield_detection_worm_seal_and_lossless_pool_restore() {
         )
         .unwrap(),
     );
-    let (objects, worm) = (pool.user_objects(), pool.worm_lock_store());
+    let (objects, worm) = (pool.offline_user_objects(), pool.worm_lock_store());
     let clean_files: Vec<_> = (0..12)
         .map(|i| {
             let (k, b) = (
@@ -439,7 +433,7 @@ fn shield_boundaries_zero_fp_creates_and_definite_delete_locked_worm_seal() {
         )
         .unwrap(),
     );
-    let (objects, worm) = (pool.user_objects(), pool.worm_lock_store());
+    let (objects, worm) = (pool.offline_user_objects(), pool.worm_lock_store());
     let clean_files: Vec<_> = (0..8)
         .map(|i| {
             let (k, b) = (

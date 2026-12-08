@@ -2,11 +2,17 @@
 //! `PartitionDirectoryPort`, `TableSplitPort`) for [`PooledTableClient`].
 
 use super::PooledTableClient;
-use crate::server::TableSplitPort;
+use crate::{
+    server::TableSplitPort,
+    table_2pc::{
+        ResolvedTxAction, Table2pcCoordinator, Tx2pcError, Tx2pcResolver,
+        extract_transact_action_key,
+    },
+};
 use contracts::table::{
-    AbortTransactReq, AckCdcReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
-    CommitTransactReq, CompactVectorsReq, CompactVectorsResp, DeleteItemReq, DeleteItemResp,
-    GetItemReq, GetItemResp, HybridQueryReq, HybridQueryResp, MultiVectorQueryReq,
+    AbortTransactReq, AckCdcReq, ApplyGsiBatchReq, BatchGetReq, BatchGetResp, BatchWriteReq,
+    BatchWriteResp, CommitTransactReq, CompactVectorsReq, CompactVectorsResp, DeleteItemReq,
+    DeleteItemResp, GetItemReq, GetItemResp, HybridQueryReq, HybridQueryResp, MultiVectorQueryReq,
     MultiVectorQueryResp, PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionRange,
     PlatformTableEnsurePort, PollCdcReq, PollCdcResp, PrepareTransactReq, PrepareTransactResp,
     PutItemReq, PutItemResp, QueryReq, QueryResp, ScanReq, ScanResp, StreamConsumerPort, TableId,
@@ -14,6 +20,58 @@ use contracts::table::{
     UpdateItemReq, UpdateItemResp, VectorQueryReq, VectorQueryResp, VectorSearchPort,
 };
 use model::Result;
+use std::{collections::BTreeSet, sync::Arc};
+
+struct PooledTx2pcResolver<'a>(&'a PooledTableClient);
+
+impl Tx2pcResolver for PooledTx2pcResolver<'_> {
+    fn resolve_actions(
+        &self,
+        req: &TransactWriteReq,
+    ) -> std::result::Result<Vec<ResolvedTxAction>, Tx2pcError> {
+        let mut seen_keys: BTreeSet<(TableId, Vec<u8>)> = BTreeSet::new();
+        let mut out = Vec::with_capacity(req.items.len());
+        for (index, action) in req.items.iter().enumerate() {
+            let table_id = action.table_id();
+            let schema = self.0.schema_for(table_id).map_err(Tx2pcError::Request)?;
+            let key = extract_transact_action_key(action, &schema)
+                .map_err(|e| Tx2pcError::Validation(e.to_string()))?;
+            let composite = key
+                .encode_composite_key()
+                .map_err(|e| Tx2pcError::Validation(e.to_string()))?;
+            if !seen_keys.insert((table_id, composite)) {
+                return Err(Tx2pcError::Validation(
+                    "Transaction request cannot include multiple operations on one item".into(),
+                ));
+            }
+            let pk_bytes = key
+                .encode_partition_key()
+                .map_err(|e| Tx2pcError::Validation(e.to_string()))?;
+            let dir = self
+                .0
+                .directory_for(table_id)
+                .map_err(Tx2pcError::Request)?;
+            let range = dir.locate(&pk_bytes).map_err(Tx2pcError::Request)?;
+            let client = self
+                .0
+                .client_for_range(range)
+                .map_err(Tx2pcError::Request)?;
+            let port: Arc<dyn TablePort> = client;
+            out.push(ResolvedTxAction {
+                index,
+                table_id,
+                partition_id: range.id,
+                participant_key: (table_id.get(), range.id.get()),
+                port,
+            });
+        }
+        Ok(out)
+    }
+
+    fn refresh_directory(&self, table_id: TableId) {
+        let _ = self.0.refresh_directory(table_id);
+    }
+}
 
 impl TablePort for PooledTableClient {
     fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
@@ -63,8 +121,18 @@ impl TablePort for PooledTableClient {
     }
 
     fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
-        req.validate_with_limit(self.max_item_bytes())?;
-        self.primary_client()?.transact_write(req)
+        let limit = self.max_item_bytes();
+        req.validate_with_limit(limit)?;
+        let resolver = PooledTx2pcResolver(self);
+        match Table2pcCoordinator::execute_with_limit(&resolver, req, limit) {
+            Ok(resp) => Ok(resp),
+            Err(Tx2pcError::Request(model::Error::InvalidArgument(msg)))
+                if msg.contains("partition directory service is not mounted") =>
+            {
+                self.primary_client()?.transact_write(req)
+            }
+            Err(err) => Err(err.into_model_error()),
+        }
     }
 
     fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
@@ -74,15 +142,13 @@ impl TablePort for PooledTableClient {
     }
 
     fn commit_transact(&self, req: &CommitTransactReq) -> Result<()> {
-        req.tx_id.validate()?;
-        req.partition_id.validate()?;
-        self.execute_for_partition_id(req.partition_id, |c| c.commit_transact(req))
+        req.validate()?;
+        self.execute_for_partition(req.table_id, req.partition_id, |c| c.commit_transact(req))
     }
 
     fn abort_transact(&self, req: &AbortTransactReq) -> Result<()> {
-        req.tx_id.validate()?;
-        req.partition_id.validate()?;
-        self.execute_for_partition_id(req.partition_id, |c| c.abort_transact(req))
+        req.validate()?;
+        self.execute_for_partition(req.table_id, req.partition_id, |c| c.abort_transact(req))
     }
 
     fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
@@ -131,6 +197,11 @@ impl StreamConsumerPort for PooledTableClient {
     fn ack_cdc(&self, req: &AckCdcReq) -> Result<()> {
         req.validate()?;
         self.execute_for_partition(req.table_id, req.partition_id, |c| c.ack_cdc(req))
+    }
+
+    fn apply_gsi_batch(&self, req: &ApplyGsiBatchReq) -> Result<()> {
+        req.validate_with_limit(self.max_item_bytes())?;
+        self.execute_for_partition(req.table_id, req.partition_id, |c| c.apply_gsi_batch(req))
     }
 }
 

@@ -88,6 +88,44 @@ pub fn table_prefix(namespace: &[u8], name: &str, registry: bool) -> Result<Vec<
     }
     Ok(prefix)
 }
+
+pub fn table_delta_prefix(namespace: &[u8], name: &str) -> Result<Vec<u8>> {
+    if name.is_empty() || name.len() > MAX_NAME {
+        return Err(Error::InvalidArgument(
+            "native table name must contain 1..=128 bytes".into(),
+        ));
+    }
+    let name_len = model::binary::checked_u16_len(name.len(), "native table name")?;
+    let mut prefix = Vec::with_capacity(namespace.len() + name.len() + 4);
+    prefix.extend_from_slice(namespace);
+    prefix.push(2);
+    prefix.extend_from_slice(&name_len.to_be_bytes());
+    prefix.extend_from_slice(name.as_bytes());
+    prefix.push(0);
+    Ok(prefix)
+}
+
+pub fn shard_delta_key(delta_prefix: &[u8], shard_idx: usize) -> Vec<u8> {
+    let mut key = Vec::with_capacity(delta_prefix.len() + 1);
+    key.extend_from_slice(delta_prefix);
+    key.push(shard_idx as u8);
+    key
+}
+
+pub fn decode_shard_delta(bytes: &[u8]) -> Result<i64> {
+    let raw: [u8; 8] = bytes
+        .try_into()
+        .map_err(|_| Error::corruption("invalid native table shard row delta"))?;
+    Ok(i64::from_be_bytes(raw))
+}
+
+pub fn combine_row_count(base_rows: u64, delta_sum: i128) -> Result<u64> {
+    let total = base_rows as i128 + delta_sum;
+    if !(0..=u64::MAX as i128).contains(&total) {
+        return Err(Error::corruption("native row count overflow"));
+    }
+    Ok(total as u64)
+}
 pub fn row_key(prefix: &[u8], kind: Kind, bytes: &[u8]) -> Result<Vec<u8>> {
     kind.validate(bytes)?;
     if prefix.len() + bytes.len() > volume::tree::MAX_KEY_BYTES {

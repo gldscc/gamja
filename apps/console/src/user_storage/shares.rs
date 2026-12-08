@@ -1,4 +1,4 @@
-//! Thin console policy wrapper around [`auth::user::remote_files::RemoteFilesStorage`].
+//! Console policy configuration and flat type alias over [`auth::user::remote_files::RemoteFilesStorage`].
 
 pub use auth::user::remote_files::FilesPortFactory;
 #[cfg(test)]
@@ -8,7 +8,8 @@ use auth::user::remote_files::{RemoteFilesPolicy, RemoteFilesStorage};
 use contracts::containers::Directory as ContainerDirectory;
 use std::sync::Arc;
 
-pub(super) struct ConsoleFilesPolicy;
+/// Console-specific file-share policy (rejects conditional overwrite target versions).
+pub struct ConsoleFilesPolicy;
 
 impl RemoteFilesPolicy for ConsoleFilesPolicy {
     fn allow_conditional_overwrite(&self) -> bool {
@@ -16,40 +17,22 @@ impl RemoteFilesPolicy for ConsoleFilesPolicy {
     }
 }
 
-/// Remote POSIX file-share storage adapter for `gamja-console` backed by
-/// [`auth::user::remote_files::RemoteFilesStorage`].
-pub struct RemoteFileShareStorage {
-    pub(super) inner: RemoteFilesStorage<ConsoleFilesPolicy>,
+/// Flat remote POSIX file-share storage adapter for `gamja-console` backed directly by
+/// [`auth::user::remote_files::RemoteFilesStorage`] with zero delegation-macro indirection.
+pub type RemoteFileShareStorage = RemoteFilesStorage<ConsoleFilesPolicy>;
+
+/// Constructs a [`RemoteFileShareStorage`] configured with [`ConsoleFilesPolicy`].
+pub fn new_file_share_storage(
+    catalog: Arc<dyn ContainerDirectory>,
+    open_files: Arc<FilesPortFactory>,
+    public_host: String,
+    public_port: u16,
+) -> RemoteFileShareStorage {
+    RemoteFilesStorage::with_policy(
+        catalog,
+        open_files,
+        public_host,
+        public_port,
+        ConsoleFilesPolicy,
+    )
 }
-
-impl RemoteFileShareStorage {
-    pub fn new(
-        catalog: Arc<dyn ContainerDirectory>,
-        open_files: Arc<FilesPortFactory>,
-        public_host: String,
-        public_port: u16,
-    ) -> Self {
-        Self {
-            inner: RemoteFilesStorage::with_policy(
-                catalog,
-                open_files,
-                public_host,
-                public_port,
-                ConsoleFilesPolicy,
-            ),
-        }
-    }
-
-    /// Invalidates cached share metadata so the next lookup refreshes from the catalog.
-    #[cfg(test)]
-    pub fn invalidate_cache(&self) {
-        self.inner.invalidate_cache();
-    }
-
-    #[cfg(test)]
-    pub(super) fn set_shares_ttl(&self, ttl: std::time::Duration) {
-        self.inner.set_cache_ttl(ttl);
-    }
-}
-
-auth::delegate_remote_files_storage!(RemoteFileShareStorage => inner);

@@ -11,12 +11,12 @@ use contracts::{
     ops::SnapshotSchedule,
 };
 use model::{DatasetId, Error, ObjectCondition, Result};
-use pool::{IntoPoolStorageAccess, PoolStorageAccess, WormLockStore};
+use pool::WormLockStore;
 use std::sync::Arc;
 
 struct TestHarness {
     _dir: tempfile::TempDir,
-    storage: Arc<dyn PoolStorageAccess>,
+    storage: Arc<volume::Store>,
     catalog: Arc<Catalog>,
     objects: Arc<dyn ObjectService>,
     runtime: AgentSnapshotRuntime,
@@ -51,8 +51,8 @@ impl TestHarness {
             None,
             uploads,
         )?;
-        let storage = owner.raw_store().into_storage_access();
-        let objects = owner.pool().user_objects();
+        let storage = owner.raw_store();
+        let objects = owner.pool().offline_user_objects();
         let runtime = AgentSnapshotRuntime::new(
             router,
             owner.runtime().clone(),

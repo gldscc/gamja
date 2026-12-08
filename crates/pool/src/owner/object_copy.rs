@@ -12,7 +12,7 @@ use std::{
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
-use volume::{Limits, device::Group, journal::Shard};
+use volume::{Limits, device::Group};
 
 const STORE_INSTANCE_KEY: &[u8] = b"\x80pool/object-store-instance";
 
@@ -87,11 +87,9 @@ impl OfflinePool {
             approval_dir,
             limits,
         )?;
-        let anchor = pool.shared_anchor()?;
-        let binding = pool.shared_binding()?;
+        let _binding = pool.shared_binding()?;
         let verified = verify(&pool)?;
         File::open(&image)?.sync_all()?;
-        fsync_approval_tree(&anchor, binding)?;
         File::open(parent)?.sync_all()?;
         if let Some(directory) = parent.parent() {
             File::open(directory)?.sync_all()?;
@@ -109,20 +107,9 @@ impl OfflinePool {
         self.require_settled()?;
         format::check(self.store.get(FORMAT_KEY)?.as_deref())?;
         require_dedicated(&self.store)?;
-        let binding = self.shared_binding()?;
-        let src_anchor = self.shared_anchor()?;
+        let _binding = self.shared_binding()?;
         let mut destination = NewDestination::create(destination)?;
         let staged = destination.path.join(".pool.stage");
-        let staged_slab = destination.path.join(".pool.stage.slab");
-        let dst_anchor = destination.path.join("pool.img.store-approval");
-        let dst_slab = destination.path.join("pool.img.slab");
-        let src_slab = self
-            .control_image_sidecar_path(".slab", "object owner copy requires regular image")
-            .ok();
-        let src_wal = self
-            .control_image_sidecar_path(".overlay.wal", "object owner copy requires regular image")
-            .ok();
-        let staged_wal = destination.path.join(".pool.stage.overlay.wal");
         let limits = self.store.limits().clone();
         let mut instance = [0; 16];
         getrandom::fill(&mut instance).map_err(Error::backend)?;
@@ -140,18 +127,6 @@ impl OfflinePool {
             self.store.read_owned_image(|metadata, input| {
                 copier.copy(input, &mut new_file(&staged)?, metadata.len())
             })?;
-            copy_settled_approval(&src_anchor, &dst_anchor, binding, &mut copier)?;
-            if let Some(src_wal) = &src_wal
-                && src_wal.is_file()
-            {
-                let len = fs::metadata(src_wal)?.len();
-                copier.copy(&mut File::open(src_wal)?, &mut new_file(&staged_wal)?, len)?;
-            }
-            if let Some(src_slab) = &src_slab
-                && src_slab.is_dir()
-            {
-                copy_dir_recursive(src_slab, &staged_slab, &mut copier)?;
-            }
         }
 
         let paths = std::slice::from_ref(&staged);
@@ -171,22 +146,15 @@ impl OfflinePool {
             store.transaction(|tx| tx.put(STORE_INSTANCE_KEY, &instance))?;
         }
         {
-            let copied = Self::open_for_object_owner_copy(paths, Some(&dst_anchor), limits)?;
+            let copied = Self::open_for_object_owner_copy(paths, None, limits)?;
             validate(&copied)?;
-        }
-        if staged_wal.exists() {
-            fs::remove_file(&staged_wal)?;
         }
         let final_image = destination.path.join("pool.img");
         File::open(&staged)?.sync_all()?;
-        fsync_approval_tree(&dst_anchor, binding)?;
         let directory = File::open(&destination.path)?;
         directory.sync_all()?;
         fs::hard_link(&staged, &final_image)?;
         fs::remove_file(&staged)?;
-        if staged_slab.is_dir() {
-            model::fs::atomic_rename(&staged_slab, &dst_slab)?;
-        }
         directory.sync_all()?;
         destination.committed = true;
         Ok(final_image)
@@ -211,109 +179,6 @@ fn open_dedicated_store(
     let store = Pool::open_store(open(paths)?, limits)?;
     require_dedicated(&store)?;
     Ok(store)
-}
-
-fn copy_settled_approval(
-    src_anchor: &Path,
-    dst_anchor: &Path,
-    binding: u128,
-    copier: &mut SparseCopy,
-) -> Result<()> {
-    let src_instance = Shard::instance_directory(src_anchor, binding);
-    let dst_instance = Shard::instance_directory(dst_anchor, binding);
-    private_dir(dst_anchor)?;
-    private_dir(&dst_instance)?;
-    for lane in ["0", "1"] {
-        let src_lane = src_instance.join(lane);
-        let dst_lane = dst_instance.join(lane);
-        if !fs::symlink_metadata(&src_lane)?.is_dir() {
-            return Err(Error::Corruption(
-                "source approval lane is not a directory".into(),
-            ));
-        }
-        private_dir(&dst_lane)?;
-        copy_regular_file(
-            &src_lane.join("publication"),
-            &dst_lane.join("publication"),
-            copier,
-        )?;
-        for entry in fs::read_dir(&src_lane)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let Some(text) = name.to_str() else {
-                continue;
-            };
-            let Some(ordinal) = text.strip_prefix("payload-") else {
-                continue;
-            };
-            if ordinal.len() != 16 || u64::from_str_radix(ordinal, 16).is_err() {
-                return Err(Error::Corruption("invalid journal segment name".into()));
-            }
-            copy_regular_file(&entry.path(), &dst_lane.join(&name), copier)?;
-        }
-        File::open(&dst_lane)?.sync_all()?;
-    }
-    File::open(&dst_instance)?.sync_all()?;
-    File::open(dst_anchor)?.sync_all()?;
-    Ok(())
-}
-
-fn copy_dir_recursive(src: &Path, dst: &Path, copier: &mut SparseCopy) -> Result<()> {
-    private_dir(dst)?;
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let src_path = entry.path();
-        let dst_path = dst.join(name);
-        let meta = fs::symlink_metadata(&src_path)?;
-        if meta.is_dir() {
-            copy_dir_recursive(&src_path, &dst_path, copier)?;
-        } else if meta.is_file() {
-            copy_regular_file(&src_path, &dst_path, copier)?;
-        }
-    }
-    Ok(())
-}
-
-fn copy_regular_file(src: &Path, dst: &Path, copier: &mut SparseCopy) -> Result<()> {
-    let meta = fs::symlink_metadata(src)?;
-    if !meta.is_file() {
-        return Err(Error::Corruption(
-            "approval journal artifact is not a regular file".into(),
-        ));
-    }
-    let mut input = File::open(src)?;
-    let mut output = new_file(dst)?;
-    copier.copy(&mut input, &mut output, meta.len())?;
-    output.sync_all()?;
-    Ok(())
-}
-
-fn fsync_approval_tree(anchor: &Path, binding: u128) -> Result<()> {
-    let instance = Shard::instance_directory(anchor, binding);
-    for lane in ["0", "1"] {
-        let lane_dir = instance.join(lane);
-        File::open(lane_dir.join("publication"))?.sync_all()?;
-        for entry in fs::read_dir(&lane_dir)? {
-            let entry = entry?;
-            if entry
-                .file_name()
-                .to_str()
-                .is_some_and(|name| name.starts_with("payload-"))
-            {
-                if !entry.file_type()?.is_file() {
-                    return Err(Error::Corruption(
-                        "approval journal segment is not a regular file".into(),
-                    ));
-                }
-                File::open(entry.path())?.sync_all()?;
-            }
-        }
-        File::open(&lane_dir)?.sync_all()?;
-    }
-    File::open(&instance)?.sync_all()?;
-    File::open(anchor)?.sync_all()?;
-    Ok(())
 }
 
 fn require_dedicated(store: &volume::Store) -> Result<()> {
@@ -439,14 +304,15 @@ mod tests {
         };
 
         let refused = root.path().join("refused");
-        assert!(matches!(
-            source.prepare_object_owner_copy(&refused, |copied| {
-                verify(copied)?;
-                assert!(!refused.join("pool.img").exists());
-                Err(Error::Conflict("validation deliberately declined".into()))
-            }),
-            Err(Error::Conflict(_))
-        ));
+        let refused_res = source.prepare_object_owner_copy(&refused, |copied| {
+            verify(copied)?;
+            assert!(!refused.join("pool.img").exists());
+            Err(Error::Conflict("validation deliberately declined".into()))
+        });
+        assert!(
+            matches!(refused_res, Err(Error::Conflict(_))),
+            "unexpected prepare_object_owner_copy result: {refused_res:?}"
+        );
         assert!(!refused.exists());
 
         let existing = root.path().join("existing");
@@ -484,10 +350,8 @@ mod tests {
                 original
             )
         );
-        let source_approval = source.shared_anchor()?;
         drop(source);
         fs::remove_file(&image)?;
-        fs::remove_dir_all(&source_approval)?;
 
         let moved = root.path().join("moved");
         fs::rename(&destination, &moved)?;
@@ -564,7 +428,6 @@ mod tests {
         assert_eq!(image_hash(&shared)?, before);
 
         let settled = OfflinePool::open(std::slice::from_ref(&shared), None, limits())?;
-        let src_approval = settled.shared_anchor()?;
         drop(settled);
         let source =
             OfflinePool::open_for_object_owner_copy(std::slice::from_ref(&shared), None, limits())?;
@@ -578,7 +441,6 @@ mod tests {
         })?;
         drop(source);
         fs::remove_file(&shared)?;
-        fs::remove_dir_all(&src_approval)?;
         let reopened = OfflinePool::open_for_object_owner_copy(&[copied_img], None, limits())?;
         let mut out = Vec::new();
         reopened

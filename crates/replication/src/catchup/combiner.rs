@@ -45,6 +45,7 @@ impl OpSlot {
 struct PendingAppend {
     seq: u64,
     frame: OwnedEncodedFrame,
+    max_evictable_order: u64,
     slot: Arc<OpSlot>,
 }
 
@@ -93,7 +94,22 @@ impl GroupCommitter {
         self.state.lock().queue.len()
     }
 
-    pub(super) fn submit(&self, log: &CatchupLog, frame: OwnedEncodedFrame) -> Result<()> {
+    /// Acquire exclusive writer barrier on the combiner (used by Raft tail truncation).
+    pub(super) fn acquire_exclusive(&self) -> LeaderGuard<'_> {
+        let mut state = self.state.lock();
+        while state.leader_active || !state.queue.is_empty() {
+            self.queue_cv.wait(&mut state);
+        }
+        state.leader_active = true;
+        LeaderGuard { combiner: self }
+    }
+
+    pub(super) fn submit(
+        &self,
+        log: &CatchupLog,
+        frame: OwnedEncodedFrame,
+        max_evictable_order: u64,
+    ) -> Result<()> {
         {
             let mut state = self.state.lock();
             if !state.leader_active && state.queue.is_empty() {
@@ -101,7 +117,11 @@ impl GroupCommitter {
                 drop(state);
 
                 let _leader_guard = LeaderGuard { combiner: self };
-                return append_single_frame(log.append_target(), &log.inner, frame.as_borrowed());
+                return append_single_frame(
+                    log.append_target(max_evictable_order),
+                    &log.inner,
+                    frame.as_borrowed(),
+                );
             }
         }
 
@@ -116,6 +136,7 @@ impl GroupCommitter {
         state.queue.push_back(PendingAppend {
             seq,
             frame,
+            max_evictable_order,
             slot: Arc::clone(&slot),
         });
 
@@ -153,7 +174,7 @@ impl GroupCommitter {
 
 /// Panic-safe RAII guard ensuring `leader_active` is always cleared and waiters
 /// are woken even if the active leader unwinds due to a panic.
-struct LeaderGuard<'a> {
+pub(super) struct LeaderGuard<'a> {
     combiner: &'a GroupCommitter,
 }
 
@@ -351,7 +372,12 @@ fn execute_coalesced_batch(
     }
 
     batch.sort_by_key(|op| (op.frame.first_order, op.seq));
-    let target = log.append_target();
+    let max_evictable_order = batch
+        .iter()
+        .map(|op| op.max_evictable_order)
+        .min()
+        .unwrap_or(u64::MAX);
+    let target = log.append_target(max_evictable_order);
     let BatchPlan {
         immediate,
         to_write,
@@ -449,31 +475,37 @@ mod tests {
             PendingAppend {
                 seq: 0,
                 frame: f1,
+                max_evictable_order: u64::MAX,
                 slot: Arc::clone(&s1),
             },
             PendingAppend {
                 seq: 1,
                 frame: f3,
+                max_evictable_order: u64::MAX,
                 slot: Arc::clone(&s3),
             },
             PendingAppend {
                 seq: 2,
                 frame: f2,
+                max_evictable_order: u64::MAX,
                 slot: Arc::clone(&s2),
             },
             PendingAppend {
                 seq: 3,
                 frame: f2_dup,
+                max_evictable_order: u64::MAX,
                 slot: Arc::clone(&s2_dup),
             },
             PendingAppend {
                 seq: 4,
                 frame: f2_conflict,
+                max_evictable_order: u64::MAX,
                 slot: Arc::clone(&s2_conflict),
             },
             PendingAppend {
                 seq: 5,
                 frame: f5_gap,
+                max_evictable_order: u64::MAX,
                 slot: Arc::clone(&s5_gap),
             },
         ];
@@ -523,16 +555,19 @@ mod tests {
             PendingAppend {
                 seq: 0,
                 frame: f1,
+                max_evictable_order: u64::MAX,
                 slot: Arc::clone(&s1),
             },
             PendingAppend {
                 seq: 1,
                 frame: f1_dup,
+                max_evictable_order: u64::MAX,
                 slot: Arc::clone(&s1_dup),
             },
             PendingAppend {
                 seq: 2,
                 frame: f2,
+                max_evictable_order: u64::MAX,
                 slot: Arc::clone(&s2),
             },
         ];

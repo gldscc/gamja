@@ -19,7 +19,8 @@ mod reconcile;
 pub use erasure::{AutoSchemeResolution, ErasurePolicy, ErasureScheme, resolve_scheme};
 pub use quorum::{
     FetchLogReply, FetchLogRequest, LogCursor, QuorumReplica, ReadFenceReply, ReadFenceRequest,
-    ReplicateReply, ReplicatedBatch, ReplicatedEntry,
+    ReplicateReply, ReplicatedBatch, ReplicatedEntry, SHARD_ROUTE_HEADER_BYTES, decode_shard_route,
+    encode_shard_route, is_shard_route,
 };
 pub use reconcile::{
     AutoSealStats, BrakeReason, OrphanShardGcStats, PeerStatus, ReconcilePolicy, ReconcileReport,
@@ -177,6 +178,7 @@ mod tests {
 
     fn entry(order: u64, payload: &[u8]) -> ReplicatedEntry {
         ReplicatedEntry {
+            shard_id: 0,
             order,
             epoch: 1,
             origin_incarnation: [7u8; 16],

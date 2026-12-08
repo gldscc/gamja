@@ -7,16 +7,19 @@ use super::{
 };
 use contracts::{
     rdb::{RdbError, RdbResult},
-    table::AttributeValue,
+    table::{AttributeValue, ConditionExpr},
 };
+use model::Error;
 use std::collections::BTreeMap;
 
 impl RdbCatalog {
     pub fn get_database(&self, cluster_id: &str, db_name: &str) -> RdbResult<Option<DatabaseMeta>> {
         let cid = normalize_ident(cluster_id, "default");
         let name = db_name.to_ascii_lowercase();
-        let key = (cid.clone(), name.clone());
+        let epoch = self.live_cluster_epoch(&cid)?;
+        let key = (epoch, cid.clone(), name.clone());
         if let Some(hit) = self.db_cache.get(&key) {
+            self.db_cluster_cache.insert(hit.db_id, cid);
             return Ok(Some(hit));
         }
         let tables = self.ensure_tables()?;
@@ -25,6 +28,7 @@ impl RdbCatalog {
         };
         match decode_item_record(&item)? {
             CatalogRecord::Database(d) => {
+                self.db_cluster_cache.insert(d.db_id, cid);
                 self.db_cache.insert(key, d.clone());
                 Ok(Some(d))
             }
@@ -34,25 +38,40 @@ impl RdbCatalog {
 
     pub fn put_database(&self, db: &DatabaseMeta) -> RdbResult<()> {
         let tables = self.ensure_tables()?;
-        let payload = encode_catalog_record(&CatalogRecord::Database(db.clone()))
-            .map_err(RdbError::from_model_error)?;
-        let mut item = BTreeMap::new();
-        item.insert(
-            "cluster_id".into(),
-            AttributeValue::S(db.cluster_id.clone()),
-        );
-        item.insert(
-            "db_name".into(),
-            AttributeValue::S(db.name.to_ascii_lowercase()),
-        );
-        item.insert("payload".into(), AttributeValue::B(payload));
+        let item = build_database_item(db)?;
         self.put_raw(tables.databases, item)?;
+        let epoch = self.bump_epoch(&db.cluster_id)?;
+        self.db_cluster_cache
+            .insert(db.db_id, db.cluster_id.clone());
         self.db_cache.insert(
-            (db.cluster_id.clone(), db.name.to_ascii_lowercase()),
+            (epoch, db.cluster_id.clone(), db.name.to_ascii_lowercase()),
             db.clone(),
         );
-        let _ = self.bump_epoch(&db.cluster_id)?;
         Ok(())
+    }
+
+    pub(super) fn put_database_if_absent(&self, db: &DatabaseMeta) -> RdbResult<bool> {
+        let tables = self.ensure_tables()?;
+        let item = build_database_item(db)?;
+        let cond = ConditionExpr {
+            expression: "attribute_not_exists(cluster_id)".to_owned(),
+            expr_attr_names: BTreeMap::new(),
+            expr_attr_values: BTreeMap::new(),
+        };
+        match self.put_raw_conditional(tables.databases, item, Some(cond)) {
+            Ok(()) => {
+                let epoch = self.bump_epoch(&db.cluster_id)?;
+                self.db_cluster_cache
+                    .insert(db.db_id, db.cluster_id.clone());
+                self.db_cache.insert(
+                    (epoch, db.cluster_id.clone(), db.name.to_ascii_lowercase()),
+                    db.clone(),
+                );
+                Ok(true)
+            }
+            Err(Error::Conflict(_)) => Ok(false),
+            Err(err) => Err(RdbError::from_model_error(err)),
+        }
     }
 
     pub fn delete_database(&self, cluster_id: &str, db_name: &str) -> RdbResult<()> {
@@ -60,7 +79,6 @@ impl RdbCatalog {
         let name = db_name.to_ascii_lowercase();
         let tables = self.ensure_tables()?;
         self.delete_raw(tables.databases, &cid, Some(&name))?;
-        self.db_cache.remove(&(cid.clone(), name));
         let _ = self.bump_epoch(&cid)?;
         Ok(())
     }
@@ -72,6 +90,7 @@ impl RdbCatalog {
         let mut out = Vec::with_capacity(items.len());
         for item in &items {
             if let CatalogRecord::Database(d) = decode_item_record(item)? {
+                self.db_cluster_cache.insert(d.db_id, cid.clone());
                 out.push(d);
             }
         }
@@ -137,7 +156,8 @@ impl RdbCatalog {
     ) -> RdbResult<Option<TableMeta>> {
         let s = schema_name.to_ascii_lowercase();
         let t = table_name.to_ascii_lowercase();
-        let cache_key = (db_id, s.clone(), t.clone());
+        let epoch = self.live_epoch_for_db(db_id)?;
+        let cache_key = (epoch, db_id, s.clone(), t.clone());
         if let Some(hit) = self.table_cache.get(&cache_key) {
             return Ok(Some(hit));
         }
@@ -166,8 +186,11 @@ impl RdbCatalog {
         item.insert("table_key".into(), AttributeValue::S(format!("{s}.{t}")));
         item.insert("payload".into(), AttributeValue::B(payload));
         self.put_raw(tables.tables, item)?;
-        self.table_cache.insert((table.db_id, s, t), table.clone());
-        let _ = self.bump_epoch(cluster_id)?;
+        let epoch = self.bump_epoch(cluster_id)?;
+        self.db_cluster_cache
+            .insert(table.db_id, normalize_ident(cluster_id, "default"));
+        self.table_cache
+            .insert((epoch, table.db_id, s, t), table.clone());
         Ok(())
     }
 
@@ -182,7 +205,6 @@ impl RdbCatalog {
         let s = schema_name.to_ascii_lowercase();
         let t = table_name.to_ascii_lowercase();
         self.delete_raw(tables.tables, &db_id.to_string(), Some(&format!("{s}.{t}")))?;
-        self.table_cache.remove(&(db_id, s, t));
         let _ = self.bump_epoch(cluster_id)?;
         Ok(())
     }
@@ -213,7 +235,6 @@ impl RdbCatalog {
         item.insert("index_key".into(), AttributeValue::S(sk));
         item.insert("payload".into(), AttributeValue::B(payload));
         self.put_raw(tables.indexes, item)?;
-        self.index_cache.write().remove(&index.db_id);
         let _ = self.bump_epoch(cluster_id)?;
         Ok(())
     }
@@ -232,14 +253,15 @@ impl RdbCatalog {
             index_name.to_ascii_lowercase()
         );
         self.delete_raw(tables.indexes, &db_id.to_string(), Some(&sk))?;
-        self.index_cache.write().remove(&db_id);
         let _ = self.bump_epoch(cluster_id)?;
         Ok(())
     }
 
     pub fn list_indexes(&self, db_id: u32) -> RdbResult<Vec<IndexMeta>> {
-        if let Some(cached) = self.index_cache.read().get(&db_id) {
-            return Ok(cached.clone());
+        let epoch = self.live_epoch_for_db(db_id)?;
+        let cache_key = (epoch, db_id);
+        if let Some(cached) = self.index_cache.get(&cache_key) {
+            return Ok(cached);
         }
         let tables = self.ensure_tables()?;
         let items = self.query_pk(tables.indexes, "db_id", &db_id.to_string())?;
@@ -249,7 +271,7 @@ impl RdbCatalog {
                 out.push(ix);
             }
         }
-        self.index_cache.write().insert(db_id, out.clone());
+        self.index_cache.insert(cache_key, out.clone());
         Ok(out)
     }
 
@@ -276,19 +298,23 @@ impl RdbCatalog {
 
     pub fn put_role(&self, role: &RoleMeta) -> RdbResult<()> {
         let tables = self.ensure_tables()?;
-        let payload = encode_catalog_record(&CatalogRecord::Role(role.clone()))
-            .map_err(RdbError::from_model_error)?;
-        let mut item = BTreeMap::new();
-        item.insert(
-            "cluster_id".into(),
-            AttributeValue::S(role.cluster_id.clone()),
-        );
-        item.insert(
-            "role_name".into(),
-            AttributeValue::S(role.name.to_ascii_lowercase()),
-        );
-        item.insert("payload".into(), AttributeValue::B(payload));
+        let item = build_role_item(role)?;
         self.put_raw(tables.roles, item)
+    }
+
+    pub(super) fn put_role_if_absent(&self, role: &RoleMeta) -> RdbResult<bool> {
+        let tables = self.ensure_tables()?;
+        let item = build_role_item(role)?;
+        let cond = ConditionExpr {
+            expression: "attribute_not_exists(cluster_id)".to_owned(),
+            expr_attr_names: BTreeMap::new(),
+            expr_attr_values: BTreeMap::new(),
+        };
+        match self.put_raw_conditional(tables.roles, item, Some(cond)) {
+            Ok(()) => Ok(true),
+            Err(Error::Conflict(_)) => Ok(false),
+            Err(err) => Err(RdbError::from_model_error(err)),
+        }
     }
 
     pub fn delete_role(&self, cluster_id: &str, role_name: &str) -> RdbResult<()> {
@@ -323,4 +349,36 @@ impl RdbCatalog {
         item.insert("payload".into(), AttributeValue::B(payload));
         self.put_raw(tables.snapshots, item)
     }
+}
+
+fn build_database_item(db: &DatabaseMeta) -> RdbResult<BTreeMap<String, AttributeValue>> {
+    let payload = encode_catalog_record(&CatalogRecord::Database(db.clone()))
+        .map_err(RdbError::from_model_error)?;
+    let mut item = BTreeMap::new();
+    item.insert(
+        "cluster_id".into(),
+        AttributeValue::S(db.cluster_id.clone()),
+    );
+    item.insert(
+        "db_name".into(),
+        AttributeValue::S(db.name.to_ascii_lowercase()),
+    );
+    item.insert("payload".into(), AttributeValue::B(payload));
+    Ok(item)
+}
+
+fn build_role_item(role: &RoleMeta) -> RdbResult<BTreeMap<String, AttributeValue>> {
+    let payload = encode_catalog_record(&CatalogRecord::Role(role.clone()))
+        .map_err(RdbError::from_model_error)?;
+    let mut item = BTreeMap::new();
+    item.insert(
+        "cluster_id".into(),
+        AttributeValue::S(role.cluster_id.clone()),
+    );
+    item.insert(
+        "role_name".into(),
+        AttributeValue::S(role.name.to_ascii_lowercase()),
+    );
+    item.insert("payload".into(), AttributeValue::B(payload));
+    Ok(item)
 }

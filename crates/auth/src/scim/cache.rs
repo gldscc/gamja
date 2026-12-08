@@ -311,8 +311,12 @@ mod tests {
         }
     }
 
-    fn is_scim_pk(pk: &str) -> bool {
-        matches!(pk, "scim/user" | "scim/group" | "scim/token")
+    fn is_scim_query(req: &QueryReq) -> bool {
+        req.index_name.as_deref() == Some("gsi_kind")
+            || matches!(
+                req.key_condition.expr_attr_values.get(":pk"),
+                Some(AttributeValue::S(pk)) if pk == "SCIM_TOKEN"
+            )
     }
 
     impl TablePort for CountingStore {
@@ -321,7 +325,7 @@ mod tests {
         }
         fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
             if let KeyScalar::String(pk) = &req.key.pk
-                && is_scim_pk(pk)
+                && (pk.starts_with("USER#") || pk.starts_with("GROUP#") || pk == "SCIM_TOKEN")
             {
                 self.scim_load_calls.fetch_add(1, Ordering::AcqRel);
             }
@@ -334,9 +338,7 @@ mod tests {
             self.inner.delete_item(req)
         }
         fn query(&self, req: &QueryReq) -> Result<QueryResp> {
-            if let Some(AttributeValue::S(pk)) = req.key_condition.expr_attr_values.get(":pk")
-                && is_scim_pk(pk)
-            {
+            if is_scim_query(req) {
                 self.scim_list_calls.fetch_add(1, Ordering::AcqRel);
             }
             self.inner.query(req)
@@ -527,9 +529,9 @@ mod tests {
             .await?
             .unwrap();
         assert!(!bob_enriched.active);
-        // 1 directory load = 3 list calls (users, groups, tokens) + 4 record loads (2 users + 1 group + 1 token).
+        // 1 directory load = 3 indexed QueryReq calls (users via gsi_kind, groups via gsi_kind, tokens via PK) and 0 per-item get_item calls!
         assert_eq!(store.scim_list_count(), 3);
-        assert_eq!(store.scim_load_count(), 4);
+        assert_eq!(store.scim_load_count(), 0);
 
         // Warm gateway cache once and verify zero RPCs on subsequent hits.
         store.reset_counts();
@@ -543,7 +545,7 @@ mod tests {
             gateway.verify_scim_bearer(Some(&bearer_header)).await?;
         }
         assert_eq!(store.scim_list_count(), 3);
-        assert_eq!(store.scim_load_count(), 4);
+        assert_eq!(store.scim_load_count(), 0);
 
         // 2. Group update on console immediately invalidates local cache AND remote gateway via sync_revocation_epoch().
         let (status, _) = scim_call(
@@ -668,9 +670,9 @@ mod tests {
         for task in tasks {
             task.await.unwrap()?;
         }
-        // Single-flight refresh lock guarantees exactly ONE directory load across all 16 tasks.
+        // Single-flight refresh lock guarantees exactly ONE directory load (3 QueryReq calls, 0 point loads) across all 16 tasks.
         assert_eq!(store.scim_list_count(), 3);
-        assert_eq!(store.scim_load_count(), 2);
+        assert_eq!(store.scim_load_count(), 0);
         Ok(())
     }
 

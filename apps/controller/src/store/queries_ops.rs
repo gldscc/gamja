@@ -23,6 +23,18 @@ impl ControllerStore {
         self.snapshot.load().topology.meta.outbox_dispatch_cursor
     }
 
+    /// Look up a recently committed outbox record by its `CloudEvent` id (O(1) tail scan).
+    pub fn find_outbox_event_by_id(&self, event_id: &str) -> Option<Arc<OutboxEventRecord>> {
+        self.snapshot
+            .load()
+            .ops
+            .outbox
+            .iter()
+            .rev()
+            .find(|rec| rec.event.id == event_id)
+            .cloned()
+    }
+
     /// Return `true` if at least one enabled webhook is configured in the replicated store.
     pub fn has_enabled_hooks(&self) -> bool {
         self.snapshot.load().ops.hooks.values().any(|h| h.enabled)

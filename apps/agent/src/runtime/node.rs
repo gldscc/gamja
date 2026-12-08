@@ -3,7 +3,9 @@ use super::{
     capture,
     housekeeping::NodeHousekeeping,
     maintenance::ActiveMaintenanceTracker,
-    microstore_routing::{MicroStoreBlockRouter, MicroStoreTableRouter},
+    microstore_routing::{
+        MicroStoreBlockRouter, MicroStoreBlockStripeAdmin, MicroStoreTableRouter,
+    },
     quota::AgentQuotaRuntime,
     shield::AgentShieldRuntime,
     slab::SlabPlane,
@@ -11,7 +13,6 @@ use super::{
     tree::TreeSyncState,
 };
 use crate::{
-    block::BlockHandle,
     catalog::Catalog,
     config::encode_hex,
     lifecycle::{
@@ -48,11 +49,10 @@ pub(super) struct AgentIdentity {
 
 /// Owned data-plane storage engines, catalogs, and replication handles.
 pub(super) struct DataPlaneHandles {
-    pub(super) pool: Option<Arc<pool::approval::Owner>>,
     pub(super) microstore: Arc<MicroStoreRouter>,
     pub(super) catalog: Option<Arc<Catalog>>,
     pub(super) root_files: Option<Arc<pool::Files>>,
-    pub(super) block_handle: Option<BlockHandle>,
+    pub(super) block_admin: Option<Arc<MicroStoreBlockStripeAdmin>>,
     pub(super) block_router: Option<Arc<MicroStoreBlockRouter>>,
     pub(super) table_router: Option<Arc<MicroStoreTableRouter>>,
     pub(super) quota: Arc<AgentQuotaRuntime>,
@@ -76,6 +76,7 @@ pub(super) struct RuntimeSupervision {
     pub(super) metrics: Option<MetricsServerHandle>,
     pub(super) bootstrap: Option<BootstrapHandle>,
     pub(super) workers: TaskSupervisor,
+    pub(super) shut_down: bool,
 }
 
 /// Running standalone `gamja-agent` process/node handle.
@@ -93,14 +94,17 @@ impl AgentNode {
             .ok_or_else(|| Error::Conflict("replication is not enabled on this agent".into()))
     }
 
-    fn block_and_store(&self) -> Result<(Arc<volume::Store>, &BlockHandle)> {
-        let store = self
-            .raw_store()
-            .ok_or_else(|| Error::Conflict("agent pool store is stopped".into()))?;
-        let block = self.data.block_handle.as_ref().ok_or_else(|| {
-            Error::Conflict("block handle is not configured on this agent".into())
-        })?;
-        Ok((store, block))
+    /// The mounted multi-stripe router and the configured stripe authority, while running.
+    fn block_plane(&self) -> Result<(&Arc<MicroStoreBlockRouter>, &MicroStoreBlockStripeAdmin)> {
+        if self.runtime.shut_down {
+            return Err(Error::Conflict("agent pool store is stopped".into()));
+        }
+        match (&self.data.block_router, &self.data.block_admin) {
+            (Some(router), Some(admin)) => Ok((router, admin)),
+            _ => Err(Error::Conflict(
+                "block service is not configured on this agent".into(),
+            )),
+        }
     }
 
     pub fn node_id(&self) -> &str {
@@ -132,7 +136,14 @@ impl AgentNode {
     }
 
     pub fn raw_store(&self) -> Option<Arc<volume::Store>> {
-        self.data.pool.as_ref().map(|owner| owner.raw_store())
+        (!self.runtime.shut_down).then(|| self.data.microstore.primary_owner().raw_store())
+    }
+
+    pub fn retire_pending_datasets(&self, max_steps: usize) -> Result<usize> {
+        let Some(catalog) = &self.data.catalog else {
+            return Ok(0);
+        };
+        catalog.retire_all_until_done(max_steps)
     }
 
     pub fn online_gc_snapshot(&self) -> pool::gc::OnlineGcSnapshot {
@@ -141,9 +152,9 @@ impl AgentNode {
 
     pub fn cold_stats(&self) -> Option<pool::block::ColdStats> {
         self.data
-            .block_handle
+            .block_router
             .as_ref()
-            .and_then(BlockHandle::cold_stats)
+            .and_then(|router| router.cold_stats())
     }
 
     pub fn auto_seal_stats(&self) -> Option<contracts::replication::AutoSealStats> {
@@ -179,7 +190,7 @@ impl AgentNode {
     }
 
     pub fn pool_runtime(&self) -> Option<Arc<pool::approval::Runtime>> {
-        self.data.pool.as_ref().map(|owner| owner.runtime().clone())
+        (!self.runtime.shut_down).then(|| self.data.microstore.primary_owner().runtime().clone())
     }
 
     pub fn table_runtime(&self) -> Option<Arc<TableRuntime>> {
@@ -236,30 +247,24 @@ impl AgentNode {
     }
 
     pub fn branch_store(&self) -> Result<pool::branch::BranchStore> {
-        let store = self
-            .raw_store()
-            .ok_or_else(|| Error::Conflict("agent pool store is stopped".into()))?;
-        Ok(pool::branch::BranchStore::new(store))
+        if self.runtime.shut_down {
+            return Err(Error::Conflict("agent pool store is stopped".into()));
+        }
+        Ok(self.data.microstore.primary_shard().branch_store())
     }
 
     pub fn block_owner(&self) -> Option<Arc<dyn contracts::block::BlockOwner>> {
-        if let Some(router) = &self.data.block_router {
-            return Some(Arc::clone(router) as Arc<dyn contracts::block::BlockOwner>);
-        }
         self.data
-            .block_handle
+            .block_router
             .as_ref()
-            .map(BlockHandle::block_owner)
+            .map(|router| Arc::clone(router) as Arc<dyn contracts::block::BlockOwner>)
     }
 
     pub fn block_admin(&self) -> Option<Arc<dyn contracts::block::BlockAdmin>> {
-        if let Some(router) = &self.data.block_router {
-            return Some(Arc::clone(router) as Arc<dyn contracts::block::BlockAdmin>);
-        }
         self.data
-            .block_handle
+            .block_admin
             .as_ref()
-            .map(BlockHandle::block_admin)
+            .map(|admin| Arc::clone(admin) as Arc<dyn contracts::block::BlockAdmin>)
     }
 
     pub fn table_router(&self) -> Option<Arc<MicroStoreTableRouter>> {
@@ -276,12 +281,13 @@ impl AgentNode {
         branch_id: contracts::branch::BranchId,
         as_of: Option<contracts::branch::AsOfPoint>,
     ) -> Result<pool::block::BlockBranchVolume> {
-        let (default_store, block) = self.block_and_store()?;
-        let store = match &self.data.block_router {
-            Some(router) => router.store_for_volume(volume)?,
-            None => default_store,
-        };
-        block.clone_volume_cow_branch(store, volume, branch_id, as_of)
+        let (router, admin) = self.block_plane()?;
+        router.clone_volume_cow_branch(
+            volume,
+            contracts::block::BlockAdmin::shard(admin),
+            branch_id,
+            as_of,
+        )
     }
 
     pub fn open_volume_cow_branch(
@@ -290,12 +296,13 @@ impl AgentNode {
         branch_id: contracts::branch::BranchId,
         as_of: Option<contracts::branch::AsOfPoint>,
     ) -> Result<pool::block::BlockBranchVolume> {
-        let (default_store, block) = self.block_and_store()?;
-        let store = match &self.data.block_router {
-            Some(router) => router.store_for_volume(volume)?,
-            None => default_store,
-        };
-        block.open_volume_cow_branch(store, volume, branch_id, as_of)
+        let (router, admin) = self.block_plane()?;
+        router.open_volume_cow_branch(
+            volume,
+            contracts::block::BlockAdmin::shard(admin),
+            branch_id,
+            as_of,
+        )
     }
 
     pub fn replication_cluster(&self) -> Option<&Arc<ReplicationCluster>> {
@@ -341,6 +348,9 @@ impl AgentNode {
         let shards = self.data.microstore.shards();
         for &id in &ids {
             if let Some(shard) = shards.iter().find(|s| s.shard_id == id) {
+                if let Some(workers) = self.runtime.approval_workers.as_ref() {
+                    workers.attach_owner(shard.owner.as_ref(), 2)?;
+                }
                 self.data.slab_plane.register_local_disk(shard);
             }
         }
@@ -445,19 +455,10 @@ impl AgentNode {
         if let Some(table_router) = self.data.table_router.take() {
             table_router.shutdown();
         }
+        drop(self.data.block_admin.take());
         drop(self.data.block_router.take());
-        drop(self.data.block_handle.take());
         drop(self.data.root_files.take());
         drop(self.data.catalog.take());
-
-        if self.data.pool.is_some() {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            for shard in self.data.microstore.shards().iter() {
-                if shard.primary_owner.is_none() {
-                    let _ = shard.store.drain(remaining.max(Duration::from_millis(100)));
-                }
-            }
-        }
 
         if let Some(mut workers) = self.runtime.approval_workers.take() {
             capture(&mut failure, workers.shutdown());
@@ -467,18 +468,17 @@ impl AgentNode {
             drop(repl);
         }
 
-        // Drain the primary Pool owner cleanly (note `self.runtime.admin` still holds an Arc<Owner>, so
-        // only drain via `drain_arc_for_maintenance` when refcount allows, otherwise `pool.drain`).
-        if let Some(owner) = self.data.pool.take() {
+        if !self.runtime.shut_down {
+            self.runtime.shut_down = true;
             let remaining = deadline.saturating_duration_since(Instant::now());
-            capture(
-                &mut failure,
-                owner
-                    .raw_store()
-                    .drain(remaining.max(Duration::from_secs(1)))
-                    .map(|_| ()),
-            );
-            drop(owner);
+            let drain_wait = remaining.max(Duration::from_secs(1));
+            for shard in self.data.microstore.shards().iter() {
+                if shard.shard_id == 0 {
+                    capture(&mut failure, shard.store.drain(drain_wait).map(|_| ()));
+                } else {
+                    let _ = shard.store.drain(remaining.max(Duration::from_millis(100)));
+                }
+            }
         }
 
         failure.map_or(Ok(()), Err)
@@ -487,7 +487,7 @@ impl AgentNode {
 
 impl Drop for AgentNode {
     fn drop(&mut self) {
-        if self.data.pool.is_some()
+        if !self.runtime.shut_down
             || self.runtime.metrics.is_some()
             || self.runtime.bootstrap.is_some()
             || !self.runtime.workers.is_empty()

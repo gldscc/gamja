@@ -2,16 +2,16 @@
 //! TableEngine batch upsert, paginated chunk query, and atomic delete operations for [`AutoRagIndexer`].
 
 use super::{
-    AutoRagIndexer, IndexObjectRequest, PlannedChunk, chunk_sort_key, object_partition_key,
+    AutoRagIndexer, AutoRagTableTarget, IndexObjectRequest, PlannedChunk, chunk_sort_key,
+    object_partition_key,
 };
-use crate::{auto_rag::schema::ResolvedRagTableAttrs, engine::TableEngine};
+use crate::auto_rag::schema::ResolvedRagTableAttrs;
 use contracts::{
     auto_rag::{AutoRagPolicy, DocChunkIndexRecord},
     table::{
         AttributeValue, BatchWriteOp, BatchWriteReq, BatchWriteTableOps, Item, KeyCondition,
         KeyScalar, MAX_BATCH_WRITE_ITEMS, MAX_QUERY_LIMIT, MAX_TRANSACT_WRITE_ITEMS, QueryReq,
-        TableId, TableKey, TableName, TablePort, TableSchema, TransactWriteAction,
-        TransactWriteReq,
+        TableId, TableKey, TableName, TableSchema, TransactWriteAction, TransactWriteReq,
     },
 };
 use model::{Error, Result};
@@ -27,7 +27,7 @@ impl AutoRagIndexer<'_> {
         prev_record: Option<&DocChunkIndexRecord>,
     ) -> Result<u64> {
         let table_name = TableName::parse(&policy.target_table)?;
-        let schema = match self.engine.get_table_schema_by_name(&table_name) {
+        let schema = match self.target.get_table_schema_by_name(&table_name) {
             Ok(s) => s,
             Err(Error::NotFound) => return Ok(0),
             Err(err) => return Err(err),
@@ -41,7 +41,7 @@ impl AutoRagIndexer<'_> {
             .unwrap_or("sk");
 
         let mut keys_to_delete: BTreeMap<(String, String), TableKey> = BTreeMap::new();
-        for item in query_object_items(self.engine, &schema, &pk)? {
+        for item in query_object_items(self.target, &schema, &pk)? {
             if let Some(AttributeValue::S(sk)) = item.get(sk_attr) {
                 keys_to_delete.insert(
                     (pk.clone(), sk.clone()),
@@ -77,13 +77,13 @@ impl AutoRagIndexer<'_> {
                     condition: None,
                 })
                 .collect();
-            self.engine.transact_write(&TransactWriteReq {
+            self.target.transact_write(&TransactWriteReq {
                 client_request_token: None,
                 items: actions,
             })?;
         } else {
             let ops = all_keys.into_iter().map(BatchWriteOp::Delete).collect();
-            apply_batch_ops(self.engine, schema.id, ops)?;
+            apply_batch_ops(self.target, schema.id, ops)?;
         }
         Ok(count)
     }
@@ -165,14 +165,14 @@ pub(super) fn build_chunk_write_ops(
 }
 
 pub(super) fn query_object_items(
-    engine: &TableEngine,
+    target: &dyn AutoRagTableTarget,
     schema: &TableSchema,
     pk: &str,
 ) -> Result<Vec<Item>> {
     let mut items = Vec::new();
     let mut start_key = None;
     loop {
-        let resp = engine.query(&QueryReq {
+        let resp = target.query(&QueryReq {
             table_id: schema.id,
             index_name: None,
             key_condition: KeyCondition {
@@ -204,7 +204,7 @@ pub(super) fn query_object_items(
 }
 
 pub(super) fn apply_batch_ops(
-    engine: &TableEngine,
+    target: &dyn AutoRagTableTarget,
     table_id: TableId,
     ops: Vec<BatchWriteOp>,
 ) -> Result<()> {
@@ -212,7 +212,7 @@ pub(super) fn apply_batch_ops(
         return Ok(());
     }
     for chunk in ops.chunks(MAX_BATCH_WRITE_ITEMS) {
-        engine.batch_write(&BatchWriteReq {
+        target.batch_write(&BatchWriteReq {
             tables: vec![BatchWriteTableOps {
                 table_id,
                 ops: chunk.to_vec(),

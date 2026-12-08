@@ -8,15 +8,17 @@ use crate::{
 use arc_swap::{ArcSwap, ArcSwapOption};
 use contracts::{
     agent::MaintenanceKind,
-    replication::{AutoSealStats, OrphanShardGcStats, QuorumReplica},
+    replication::{AutoSealStats, OrphanShardGcStats, QuorumReplica, ReplicaGroupId},
 };
 use gateway_kit::ShutdownSignal;
 use parking_lot::Mutex;
-use pool::approval::{Owner, Runtime};
+use pool::{MicroStoreRouter, approval::Runtime};
 use replication::{
-    Clock, OrphanShardGc, QuorumCoordinator, ReplicaApplier, SelfHealer, ShardTransport, SlabFabric,
+    Clock, MultiShardQuorumReplica, OrphanShardGc, QuorumCoordinator, ReplState, ReplicaApplier,
+    SelfHealer, ShardTransport, SlabFabric,
 };
 use std::{
+    collections::BTreeMap,
     sync::{Arc, atomic::AtomicU32},
     time::Duration,
 };
@@ -36,10 +38,20 @@ pub(super) struct PeerTls {
     pub(super) key: Zeroizing<Vec<u8>>,
 }
 
+/// Independent per-shard Tier-1 Raft consensus lane owning its own `ReplState`,
+/// `CatchupLog` (via `ReplicaApplier`), `ReplicaApplier`, and shard `Runtime`.
+pub(super) struct ShardConsensusLane {
+    pub(super) shard_id: u32,
+    pub(super) group_id: ReplicaGroupId,
+    pub(super) runtime: Arc<Runtime>,
+    pub(super) state: Arc<ReplState>,
+    pub(super) applier: Arc<ReplicaApplier>,
+}
+
 #[derive(Clone)]
 pub(super) struct ActiveRoleState {
     pub(super) role: ReplicationRole,
-    pub(super) coordinator: Option<Arc<QuorumCoordinator>>,
+    pub(super) coordinators: BTreeMap<u32, Arc<QuorumCoordinator>>,
     pub(super) peers: Vec<PeerEndpoint>,
 }
 
@@ -50,13 +62,14 @@ pub(super) struct ClusterMeta {
     pub(super) node_id: String,
 }
 
-/// Core consensus, log, slab fabric, and applier runtime engines.
+/// Core multi-shard consensus, log, slab fabric, and per-shard applier runtime engines.
 pub(super) struct ReplicationEngines {
-    pub(super) runtime: Arc<Runtime>,
+    pub(super) microstore_router: Arc<MicroStoreRouter>,
+    pub(super) lanes: Vec<ShardConsensusLane>,
+    pub(super) quorum_router: Arc<MultiShardQuorumReplica>,
     pub(super) clock: Arc<dyn Clock>,
     pub(super) slab_fabric: Arc<SlabFabric>,
     pub(super) local_shards: Arc<dyn ShardTransport>,
-    pub(super) applier: Arc<ReplicaApplier>,
 }
 
 /// Background healing, sealing, and orphan-shard garbage collection engines.
@@ -102,7 +115,7 @@ pub struct ReplicationOpenParams<'a> {
     pub node_id: &'a str,
     pub config: &'a ReplicationConfig,
     pub ec: &'a EcSettings,
-    pub owner: &'a Owner,
+    pub microstore_router: Arc<MicroStoreRouter>,
     pub tls: Option<(&'a [u8], &'a [u8], &'a [u8])>,
     pub bearer: Option<&'a str>,
     pub heartbeat_wake: ShutdownSignal,
@@ -112,6 +125,18 @@ pub struct ReplicationOpenParams<'a> {
 }
 
 impl ReplicationCluster {
+    pub(super) fn primary_lane(&self) -> &ShardConsensusLane {
+        &self.engines.lanes[0]
+    }
+
+    pub fn lane_count(&self) -> usize {
+        self.engines.lanes.len()
+    }
+
+    pub fn shard_group_id(&self, shard_id: u32) -> ReplicaGroupId {
+        replication::derive_shard_group_id(self.meta.config.group_id, shard_id)
+    }
+
     pub fn update_tls(&self, ca: &[u8], cert: &[u8], key: &[u8]) {
         self.control.tls.store(Some(Arc::new(PeerTls {
             ca: ca.to_vec(),
@@ -136,7 +161,7 @@ impl ReplicationCluster {
     }
 
     pub fn runtime(&self) -> &Arc<Runtime> {
-        &self.engines.runtime
+        &self.primary_lane().runtime
     }
 
     pub(super) fn wake_heartbeat(&self) {
@@ -144,7 +169,7 @@ impl ReplicationCluster {
     }
 
     pub fn quorum_service(&self) -> Arc<dyn QuorumReplica> {
-        self.engines.applier.clone()
+        self.engines.quorum_router.clone()
     }
 
     pub fn role(&self) -> ReplicationRole {

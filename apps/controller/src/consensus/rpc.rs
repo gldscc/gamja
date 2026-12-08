@@ -5,11 +5,12 @@ use super::{
 use contracts::{
     controller::{ConsensusHeartbeat, ConsensusHeartbeatReply, VoteReply, VoteRequest},
     replication::{
-        AuthorityTerm, FetchLogReply, FetchLogRequest, QuorumReplica, ReadFenceReply,
+        AuthorityTerm, FetchLogReply, FetchLogRequest, LogCursor, QuorumReplica, ReadFenceReply,
         ReadFenceRequest, ReplicaId, ReplicateReply, ReplicatedBatch,
     },
 };
 use model::{Error, Result};
+use replication::evaluate_vote_request;
 use std::{sync::Arc, time::Instant};
 
 impl ConsensusEngine {
@@ -23,58 +24,44 @@ impl ConsensusEngine {
             return Err(Error::InvalidArgument("vote request group mismatch".into()));
         }
         let mut st = self.state.lock();
-        let mut meta = self.store.raft_meta();
-
-        if req.term.0 < meta.current_term {
-            return Ok(VoteReply {
-                term: AuthorityTerm(meta.current_term),
-                granted: false,
-            });
-        }
-        if req.term.0 > meta.current_term {
-            match self.store.persist_term_and_vote(req.term.0, None) {
-                Ok(updated) => {
-                    meta = updated;
-                    st.current_term = meta.current_term;
-                    st.role = ConsensusRole::Follower;
-                    st.leader_id = None;
-                    st.leader_addr = None;
-                }
-                Err(err) => {
-                    self.demote_locked(st, None, None);
-                    return Err(err);
-                }
-            }
-        }
-
+        let meta = self.store.raft_meta();
         let (my_last_order, my_last_term) = self.store.last_log_cursor();
-        let log_up_to_date = (req.last_term, req.last_order) >= (my_last_term, my_last_order);
-        let can_vote = meta.voted_for.is_none() || meta.voted_for == Some(req.candidate);
+        let decision = evaluate_vote_request(
+            AuthorityTerm(meta.current_term),
+            meta.voted_for,
+            LogCursor::new(my_last_term, my_last_order),
+            &req,
+        );
 
-        if can_vote && log_up_to_date {
+        if decision.persist_required {
             match self
                 .store
-                .persist_term_and_vote(meta.current_term, Some(req.candidate))
+                .persist_term_and_vote(decision.term.0, decision.voted_for)
             {
                 Ok(updated) => {
-                    meta = updated;
-                    st.current_term = meta.current_term;
-                    st.election_deadline = Instant::now() + random_election_timeout(&self.config);
-                    return Ok(VoteReply {
-                        term: AuthorityTerm(meta.current_term),
-                        granted: true,
-                    });
+                    st.current_term = updated.current_term;
+                    if decision.stepped_down {
+                        st.role = ConsensusRole::Follower;
+                        st.leader_id = None;
+                        st.leader_addr = None;
+                    }
+                    if decision.granted {
+                        st.election_deadline =
+                            Instant::now() + random_election_timeout(&self.config);
+                    }
                 }
                 Err(err) => {
                     self.demote_locked(st, None, None);
                     return Err(err);
                 }
             }
+        } else if decision.granted {
+            st.election_deadline = Instant::now() + random_election_timeout(&self.config);
         }
 
         Ok(VoteReply {
-            term: AuthorityTerm(meta.current_term),
-            granted: false,
+            term: decision.term,
+            granted: decision.granted,
         })
     }
 

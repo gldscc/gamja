@@ -293,10 +293,10 @@ pub(crate) fn bearer_or_vault_token(headers: &HeaderMap) -> Option<&str> {
         .map(str::trim)
 }
 
+const MAX_FORM_URLENCODED_PAIRS: usize = 128;
+
 pub(crate) fn parse_form_urlencoded(bytes: &[u8]) -> BTreeMap<String, String> {
-    url::form_urlencoded::parse(bytes)
-        .map(|(k, v)| (k.into_owned(), v.into_owned()))
-        .collect()
+    model::encoding::parse_urlencoded_map(bytes, MAX_FORM_URLENCODED_PAIRS)
 }
 
 pub(crate) fn parse_json(bytes: &[u8]) -> Result<Value> {

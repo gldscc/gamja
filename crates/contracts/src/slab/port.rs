@@ -134,3 +134,17 @@ macro_rules! delegate_slab_port {
 }
 
 delegate_slab_port!(std::sync::Arc<T>, &T);
+
+impl dyn SlabPort + '_ {
+    /// Store one raw chunk through `SlabPort::put` wrapped in a [`super::ScopedSlabWrite`]
+    /// RAII rollback guard that automatically releases the extent on `Drop` unless
+    /// `disarm_after_kv_commit()` is called.
+    pub fn put_staged(&self, raw: &[u8]) -> Result<(ExtentPtr, super::ScopedSlabWrite<'_>)> {
+        super::ScopedSlabWrite::put_staged(self, raw)
+    }
+
+    /// Open a new [`super::ScopedSlabWrite`] RAII rollback guard over this [`SlabPort`].
+    pub fn scoped_write(&self) -> super::ScopedSlabWrite<'_> {
+        super::ScopedSlabWrite::new(self)
+    }
+}

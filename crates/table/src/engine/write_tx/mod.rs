@@ -17,7 +17,7 @@ use self::codec::{
 use crate::engine::TableEngine;
 use crate::engine::hybrid::delta::{MultiVecDelta, PayloadDelta};
 use contracts::{
-    slab::{ExtentPtr, SlabPort},
+    slab::{ExtentPtr, SlabPort, StagedExtents},
     table::{TABLE_KEY_PREFIX, TableConflict, TableId},
 };
 use model::{Error, Result};
@@ -63,22 +63,14 @@ pub struct TableWriteTx {
     touched_vec_deltas: Vec<(TableId, u32)>,
     payload_deltas: Vec<PayloadDelta>,
     multivec_deltas: Vec<MultiVecDelta>,
-    pending_slab_commits: Vec<ExtentPtr>,
+    pub(super) staged_extents: StagedExtents,
     pending_slab_releases: Vec<ExtentPtr>,
     savepoints: Vec<child::SavepointUndo>,
 }
 
-impl Drop for TableWriteTx {
-    fn drop(&mut self) {
-        if !self.pending_slab_commits.is_empty() {
-            let _ = self.slab_port.release_batch(&self.pending_slab_commits);
-            self.pending_slab_commits.clear();
-        }
-    }
-}
-
 impl TableWriteTx {
     pub fn new(snapshot: Snapshot, slab_port: Arc<dyn SlabPort>) -> Self {
+        let staged_extents = StagedExtents::new(Arc::clone(&slab_port));
         Self {
             snapshot: Some(snapshot),
             slab_port,
@@ -90,7 +82,7 @@ impl TableWriteTx {
             touched_vec_deltas: Vec::new(),
             payload_deltas: Vec::new(),
             multivec_deltas: Vec::new(),
-            pending_slab_commits: Vec::new(),
+            staged_extents,
             pending_slab_releases: Vec::new(),
             savepoints: Vec::new(),
         }
@@ -120,9 +112,11 @@ impl TableWriteTx {
             .iter()
             .map(|&s| (s, model::cdc::GearTable::DEFAULT.sketch(s)))
             .collect();
-        let ptrs = self.slab_port.put_batch(&batch)?;
-        self.pending_slab_commits.extend_from_slice(&ptrs);
-        Ok(ptrs)
+        self.staged_extents.put_batch(&batch)
+    }
+
+    pub(crate) fn track_staged_extents(&mut self, ptrs: &[ExtentPtr]) {
+        self.staged_extents.track_batch(ptrs);
     }
 
     pub(crate) fn schedule_slab_release(&mut self, ptr: ExtentPtr) {
@@ -130,7 +124,7 @@ impl TableWriteTx {
     }
 
     pub(crate) fn commit_slab_actions(&mut self) -> Vec<ExtentPtr> {
-        self.pending_slab_commits.clear();
+        let _ = self.staged_extents.disarm_after_kv_commit();
         std::mem::take(&mut self.pending_slab_releases)
     }
 
@@ -392,7 +386,7 @@ mod slab_batch_tests {
         let mut tx = TableWriteTx::new(snap, slab.clone());
         let ptrs = tx.slab_put_chunks(&[b"row-slice-a", b"row-slice-b"])?;
         assert_eq!(ptrs.len(), 2);
-        assert_eq!(tx.pending_slab_commits.len(), 2);
+        assert_eq!(tx.staged_extents.len(), 2);
         drop(tx);
         assert!(matches!(slab.pin(&ptrs[0]), Err(Error::NotFound)));
         Ok(())

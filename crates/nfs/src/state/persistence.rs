@@ -1,29 +1,48 @@
-//! Protocol control, lease, and handoff records stored in `_gamja.nfs.leases`.
+//! Protocol control, per-client recovery, lease, and handoff records stored in `_gamja.nfs.leases`.
+use super::control::Control;
 use crate::wire::*;
 use bytes::Bytes;
 use contracts::table::{
-    AttributeValue, ConditionExpr, DeleteItemReq, GetItemReq, Item, KeyScalar, PlatformTableClient,
-    PutItemReq, ReturnValues, TableId, TableKey, platform_specs::nfs_leases_spec,
+    AttributeValue, ConditionExpr, DeleteItemReq, GetItemReq, Item, KeyCondition, KeyScalar,
+    MAX_QUERY_LIMIT, PlatformTableClient, PutItemReq, QueryReq, ReturnValues, TableId, TableKey,
+    platform_specs::nfs_leases_spec,
 };
-use model::ChunkId;
-use std::{cell::RefCell, collections::BTreeMap};
+use model::{
+    ChunkId,
+    binary::{Magic, seal_blake3_frame, verify_blake3_frame},
+};
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const MAX_STATE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_ATOMIC_STATE_BYTES: usize = 60 * 1024;
 const HANDOFF_TTL_SECS: u64 = 86_400;
+const META_EPOCH_KEY: &str = "meta/epoch";
+const CLIENT_KEY_PREFIX: &str = "client/";
+const MAX_RECOVERY_CLIENTS: usize = 2048;
+const EPOCH_CAS_ATTEMPTS: usize = 8;
 
+/// Stateless, `Sync` persistence adapter over `_gamja.nfs.leases`.
+///
+/// Export control metadata lives in `(pk = export_hex, sk = "meta/epoch")` and each confirmed
+/// client recovery identity lives in its own row `(pk = export_hex, sk = "client/<id_hex>")`,
+/// keeping every row well below `MAX_ATOMIC_STATE_BYTES` with zero overflow blobs.
 pub(crate) struct Persistence {
     tables: PlatformTableClient,
+    export: [u8; 16],
     export_hex: String,
-    revision: RefCell<Option<ChunkId>>,
 }
+
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Persistence>();
+};
 
 impl Persistence {
     pub fn native(tables: PlatformTableClient, export: [u8; 16]) -> Self {
         Self {
             tables,
+            export,
             export_hex: model::hex::encode(&export),
-            revision: RefCell::new(None),
         }
     }
 
@@ -68,15 +87,15 @@ impl Persistence {
         Ok(Some((Bytes::from(val.clone()), rev)))
     }
 
-    fn put_bytes(
+    fn put_bytes_raw(
         &self,
         partition_key: &str,
         record_key: &str,
         bytes: &[u8],
         ttl_secs: Option<u64>,
         condition: Option<ConditionExpr>,
-    ) -> Result<ChunkId> {
-        let tid = self.table_id()?;
+    ) -> model::Result<ChunkId> {
+        let tid = self.tables.ensure_table(&nfs_leases_spec())?;
         let rev = ChunkId::from_bytes(bytes);
         let mut item: Item = BTreeMap::from([
             (
@@ -93,16 +112,25 @@ impl Persistence {
         if let Some(ttl) = ttl_secs {
             item.insert("ttl_secs".to_owned(), AttributeValue::N(ttl.to_string()));
         }
-        self.tables
-            .tables()
-            .put_item(&PutItemReq {
-                table_id: tid,
-                item,
-                condition,
-                return_values: ReturnValues::None,
-            })
-            .map_err(error)?;
+        self.tables.tables().put_item(&PutItemReq {
+            table_id: tid,
+            item,
+            condition,
+            return_values: ReturnValues::None,
+        })?;
         Ok(rev)
+    }
+
+    fn put_bytes(
+        &self,
+        partition_key: &str,
+        record_key: &str,
+        bytes: &[u8],
+        ttl_secs: Option<u64>,
+        condition: Option<ConditionExpr>,
+    ) -> Result<ChunkId> {
+        self.put_bytes_raw(partition_key, record_key, bytes, ttl_secs, condition)
+            .map_err(error)
     }
 
     fn delete_row(&self, partition_key: &str, record_key: &str) -> Result<()> {
@@ -119,65 +147,146 @@ impl Persistence {
         Ok(())
     }
 
-    pub fn load_control(&self) -> Result<Option<Bytes>> {
-        let Some((raw, rev)) = self.get_bytes(&self.export_hex, "recovery")? else {
-            *self.revision.borrow_mut() = None;
+    fn load_meta_row(&self) -> Result<Option<(Control, ChunkId)>> {
+        let Some((raw, rev)) = self.get_bytes(&self.export_hex, META_EPOCH_KEY)? else {
             return Ok(None);
         };
-        let body = if raw.starts_with(model::binary::Magic::NfsStatePersistence.as_bytes()) {
-            let (digest, length) = pointer(&raw)?;
-            let record_key = format!("recovery-values/{}", model::hex::encode(&digest));
-            let (bytes, _) = self
-                .get_bytes(&self.export_hex, &record_key)?
-                .ok_or(NfsError(SERVERFAULT))?;
-            if bytes.len() != length || blake3::hash(&bytes).as_bytes() != &digest {
-                return Err(NfsError(SERVERFAULT));
-            }
-            bytes
-        } else {
-            if raw.len() > 128 + 2048 * 32 + 256 {
-                return Err(NfsError(RESOURCE));
-            }
-            raw
-        };
-        *self.revision.borrow_mut() = Some(rev);
-        Ok(Some(body))
+        let body = open_framed(&raw, 1, MAX_ATOMIC_STATE_BYTES)?;
+        let control = Control::decode(body, self.export)?;
+        if !control.identities.is_empty() {
+            return Err(NfsError(SERVERFAULT));
+        }
+        Ok(Some((control, rev)))
     }
 
-    pub fn replace_control(&self, bytes: &[u8]) -> Result<()> {
-        let previous = *self.revision.borrow();
-        let raw = if bytes.len() > MAX_ATOMIC_STATE_BYTES {
-            let digest = *blake3::hash(bytes).as_bytes();
-            let record_key = format!("recovery-values/{}", model::hex::encode(&digest));
-            if let Some((existing, _)) = self.get_bytes(&self.export_hex, &record_key)? {
-                if existing.as_ref() != bytes {
+    fn query_client_records(&self) -> Result<BTreeSet<[u8; 32]>> {
+        let tid = self.table_id()?;
+        let mut clients = BTreeSet::new();
+        let mut cursor = None;
+        loop {
+            let resp = self
+                .tables
+                .tables()
+                .query(&QueryReq {
+                    table_id: tid,
+                    index_name: None,
+                    key_condition: KeyCondition {
+                        expression: "partition_key = :pk AND begins_with(record_key, :prefix)"
+                            .to_owned(),
+                        expr_attr_names: BTreeMap::new(),
+                        expr_attr_values: BTreeMap::from([
+                            (":pk".to_owned(), AttributeValue::S(self.export_hex.clone())),
+                            (
+                                ":prefix".to_owned(),
+                                AttributeValue::S(CLIENT_KEY_PREFIX.to_owned()),
+                            ),
+                        ]),
+                    },
+                    filter: None,
+                    projection_expr: None,
+                    expr_attr_names: BTreeMap::new(),
+                    consistent_read: true,
+                    scan_index_forward: true,
+                    limit: MAX_QUERY_LIMIT,
+                    exclusive_start_key: cursor,
+                })
+                .map_err(error)?;
+            for item in resp.items {
+                let Some(AttributeValue::S(record_key)) = item.get("record_key") else {
+                    return Err(NfsError(SERVERFAULT));
+                };
+                let Some(AttributeValue::B(val)) = item.get("val") else {
+                    return Err(NfsError(SERVERFAULT));
+                };
+                let body = open_framed(val, 32, 32)?;
+                let mut id = [0u8; 32];
+                id.copy_from_slice(body);
+                if record_key.as_str() != client_record_key(&id) {
                     return Err(NfsError(SERVERFAULT));
                 }
-            } else {
-                self.put_bytes(&self.export_hex, &record_key, bytes, None, None)?;
+                if !clients.insert(id) || clients.len() > MAX_RECOVERY_CLIENTS {
+                    return Err(NfsError(SERVERFAULT));
+                }
             }
-            pointer_bytes(bytes.len(), &digest)?
-        } else {
-            bytes.to_vec()
+            match resp.last_evaluated_key {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        Ok(clients)
+    }
+
+    /// Load the export epoch metadata (`meta/epoch`) and all per-client recovery rows (`client/*`),
+    /// enforcing strict [`Magic::NfsStatePersistence`] framing with zero unframed fallback.
+    pub fn load_control(&self) -> Result<Option<Bytes>> {
+        let Some((mut control, _)) = self.load_meta_row()? else {
+            return Ok(None);
         };
-        let condition = match previous {
-            None => ConditionExpr {
-                expression: "attribute_not_exists(partition_key)".to_owned(),
-                expr_attr_names: BTreeMap::new(),
-                expr_attr_values: BTreeMap::new(),
-            },
-            Some(prev) => ConditionExpr {
-                expression: "rev = :rev".to_owned(),
-                expr_attr_names: BTreeMap::new(),
-                expr_attr_values: BTreeMap::from([(
-                    ":rev".to_owned(),
-                    AttributeValue::B(prev.0.to_vec()),
-                )]),
-            },
+        control.identities = self.query_client_records()?;
+        Ok(Some(Bytes::from(control.encode()?)))
+    }
+
+    /// Persist per-client recovery rows (`client/<id_hex>`) and update `meta/epoch` using
+    /// stateless optimistic reload+CAS retry safe across concurrent multi-pod HA instances.
+    pub fn replace_control(&self, bytes: &[u8]) -> Result<()> {
+        let target = Control::decode(bytes, self.export)?;
+        if let Some((existing, _)) = self.load_meta_row()? {
+            check_monotonic(&existing, &target)?;
+        }
+
+        let current_clients = self.query_client_records()?;
+        for id in target.identities.difference(&current_clients) {
+            let framed = seal_framed(id);
+            let _ = self.put_bytes(
+                &self.export_hex,
+                &client_record_key(id),
+                &framed,
+                None,
+                None,
+            )?;
+        }
+        for id in current_clients.difference(&target.identities) {
+            self.delete_row(&self.export_hex, &client_record_key(id))?;
+        }
+
+        let meta_only = Control {
+            identities: BTreeSet::new(),
+            ..target
         };
-        let new_rev = self.put_bytes(&self.export_hex, "recovery", &raw, None, Some(condition))?;
-        *self.revision.borrow_mut() = Some(new_rev);
-        Ok(())
+        let framed_meta = seal_framed(&meta_only.encode()?);
+        for _ in 0..EPOCH_CAS_ATTEMPTS {
+            let current = self.load_meta_row()?;
+            let condition = match current {
+                None => ConditionExpr {
+                    expression: "attribute_not_exists(partition_key)".to_owned(),
+                    expr_attr_names: BTreeMap::new(),
+                    expr_attr_values: BTreeMap::new(),
+                },
+                Some((existing, prev_rev)) => {
+                    check_monotonic(&existing, &meta_only)?;
+                    ConditionExpr {
+                        expression: "rev = :rev".to_owned(),
+                        expr_attr_names: BTreeMap::new(),
+                        expr_attr_values: BTreeMap::from([(
+                            ":rev".to_owned(),
+                            AttributeValue::B(prev_rev.0.to_vec()),
+                        )]),
+                    }
+                }
+            };
+            match self.put_bytes_raw(
+                &self.export_hex,
+                META_EPOCH_KEY,
+                &framed_meta,
+                None,
+                Some(condition),
+            ) {
+                Ok(_) => return Ok(()),
+                Err(model::Error::Conflict(_)) => continue,
+                Err(err) => return Err(error(err)),
+            }
+        }
+        Err(NfsError(STALE_CLIENTID))
     }
 
     pub fn put_client_lease(&self, identity: [u8; 32], ttl_secs: u64) -> Result<()> {
@@ -239,8 +348,7 @@ impl Persistence {
         let Some((raw, _)) = self.get_bytes(&self.export_hex, &format!("handoff/{id_hex}"))? else {
             return Ok(None);
         };
-        if raw.len() == 76 && raw.starts_with(model::binary::Magic::NfsStatePersistence.as_bytes())
-        {
+        if raw.len() == 76 && raw.starts_with(Magic::NfsStatePersistence.as_bytes()) {
             let (digest, total_len) = handoff_pointer(&raw)?;
             let mut out = Vec::with_capacity(total_len);
             let num_parts = total_len.div_ceil(MAX_ATOMIC_STATE_BYTES);
@@ -266,7 +374,7 @@ impl Persistence {
         let key = format!("handoff/{id_hex}");
         if let Some((raw, _)) = self.get_bytes(&self.export_hex, &key)?
             && raw.len() == 76
-            && raw.starts_with(model::binary::Magic::NfsStatePersistence.as_bytes())
+            && raw.starts_with(Magic::NfsStatePersistence.as_bytes())
             && let Ok((_, total_len)) = handoff_pointer(&raw)
         {
             let num_parts = total_len.div_ceil(MAX_ATOMIC_STATE_BYTES);
@@ -279,11 +387,35 @@ impl Persistence {
     }
 }
 
+fn client_record_key(id: &[u8; 32]) -> String {
+    format!("{CLIENT_KEY_PREFIX}{}", model::hex::encode(id))
+}
+
+fn seal_framed(body: &[u8]) -> Vec<u8> {
+    seal_blake3_frame(Magic::NfsStatePersistence.as_bytes(), body)
+}
+
+fn open_framed(raw: &[u8], min_body_len: usize, max_body_len: usize) -> Result<&[u8]> {
+    let body = verify_blake3_frame(raw, Magic::NfsStatePersistence.as_bytes(), min_body_len)
+        .map_err(|_| NfsError(SERVERFAULT))?;
+    if body.len() > max_body_len {
+        return Err(NfsError(SERVERFAULT));
+    }
+    Ok(body)
+}
+
+fn check_monotonic(existing: &Control, target: &Control) -> Result<()> {
+    if existing.epoch > target.epoch
+        || (existing.epoch == target.epoch && existing.sequence > target.sequence)
+    {
+        return Err(NfsError(STALE_CLIENTID));
+    }
+    Ok(())
+}
+
 fn pointer_bytes(len: usize, digest: &[u8; 32]) -> Result<Vec<u8>> {
     let bytes_len = u32::try_from(len).map_err(|_| NfsError(RESOURCE))?;
-    let mut raw = model::binary::Magic::NfsStatePersistence
-        .as_bytes()
-        .to_vec();
+    let mut raw = Magic::NfsStatePersistence.as_bytes().to_vec();
     raw.extend_from_slice(&bytes_len.to_be_bytes());
     raw.extend_from_slice(digest);
     let checksum = blake3::hash(&raw);
@@ -291,30 +423,22 @@ fn pointer_bytes(len: usize, digest: &[u8; 32]) -> Result<Vec<u8>> {
     Ok(raw)
 }
 
-fn pointer_inner(bytes: &[u8], max_len: usize) -> Result<([u8; 32], usize)> {
+fn handoff_pointer(bytes: &[u8]) -> Result<([u8; 32], usize)> {
     if bytes.len() != 76
-        || &bytes[..8] != model::binary::Magic::NfsStatePersistence.as_bytes()
+        || &bytes[..8] != Magic::NfsStatePersistence.as_bytes()
         || blake3::hash(&bytes[..44]).as_bytes() != &bytes[44..]
     {
         return Err(NfsError(SERVERFAULT));
     }
     let mut cursor = model::binary::ByteCursor::new(&bytes[8..44]);
     let length = cursor.read_u32_be().map_err(|_| NfsError(SERVERFAULT))? as usize;
-    if length > max_len {
+    if length > MAX_STATE_BYTES {
         return Err(NfsError(SERVERFAULT));
     }
     let digest = cursor
         .read_bytes::<32>()
         .map_err(|_| NfsError(SERVERFAULT))?;
     Ok((digest, length))
-}
-
-fn pointer(bytes: &[u8]) -> Result<([u8; 32], usize)> {
-    pointer_inner(bytes, 128 + 2048 * 32 + 256)
-}
-
-fn handoff_pointer(bytes: &[u8]) -> Result<([u8; 32], usize)> {
-    pointer_inner(bytes, MAX_STATE_BYTES)
 }
 
 /// Status of a protocol-state store failure.
@@ -327,9 +451,36 @@ fn error(error: model::Error) -> NfsError {
 }
 
 #[cfg(test)]
-mod error_tests {
+mod tests {
     use super::*;
-    use contracts::files::FilesError;
+    use contracts::{
+        files::FilesError,
+        table::{ScanReq, TablePort},
+        test_support::MemTable,
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    fn make_control(export: [u8; 16], epoch: u32, sequence: u64, clients: usize) -> Control {
+        let mut identities = BTreeSet::new();
+        for i in 0..clients {
+            let mut id = [0u8; 32];
+            id[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            id[8] = 0xA5;
+            identities.insert(id);
+        }
+        Control {
+            export,
+            secret: [0x11; 32],
+            epoch,
+            sequence,
+            owner: [0x22; 16],
+            frozen: None,
+            identities,
+        }
+    }
 
     #[test]
     fn table_store_errors_pre_match_cas_and_corruption_then_use_the_authority() {
@@ -350,5 +501,182 @@ mod error_tests {
             let label = store_error.to_string();
             assert_eq!(error(store_error), NfsError(status), "{label}");
         }
+    }
+
+    #[test]
+    fn per_client_decomposition_eliminates_monolithic_and_overflow_rows() {
+        let export = [0x42; 16];
+        let mem = Arc::new(MemTable::new());
+        let client = PlatformTableClient::from_unified(Arc::clone(&mem));
+        let persistence = Persistence::native(client.clone(), export);
+
+        // 2048 clients previously exceeded MAX_ATOMIC_STATE_BYTES (> 65 KiB) and leaked
+        // overflow rows. Every decomposed row must now stay << 60 KiB.
+        let full = make_control(export, 3, 1, 2048);
+        persistence
+            .replace_control(&full.encode().unwrap())
+            .unwrap();
+
+        let loaded =
+            Control::decode(&persistence.load_control().unwrap().unwrap(), export).unwrap();
+        assert_eq!(loaded, full);
+
+        let tid = client.ensure_table(&nfs_leases_spec()).unwrap();
+        let mut items = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page = mem
+                .scan(&ScanReq {
+                    table_id: tid,
+                    index_name: None,
+                    filter: None,
+                    projection_expr: None,
+                    expr_attr_names: BTreeMap::new(),
+                    consistent_read: true,
+                    limit: MAX_QUERY_LIMIT,
+                    segment: 0,
+                    total_segments: 1,
+                    exclusive_start_key: cursor,
+                })
+                .unwrap();
+            items.extend(page.items);
+            match page.last_evaluated_key {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        assert_eq!(items.len(), 2049, "1 meta/epoch + 2048 client/* rows");
+        for item in &items {
+            let Some(AttributeValue::S(sk)) = item.get("record_key") else {
+                panic!("missing record_key");
+            };
+            assert!(
+                sk == META_EPOCH_KEY || sk.starts_with(CLIENT_KEY_PREFIX),
+                "unexpected legacy/overflow key: {sk}"
+            );
+            let Some(AttributeValue::B(val)) = item.get("val") else {
+                panic!("missing val");
+            };
+            assert!(
+                val.len() < 512,
+                "row {sk} unexpectedly large: {}",
+                val.len()
+            );
+            assert!(val.starts_with(Magic::NfsStatePersistence.as_bytes()));
+        }
+
+        // Shrinking client set deletes obsolete client/* rows cleanly.
+        let reduced = make_control(export, 3, 2, 3);
+        persistence
+            .replace_control(&reduced.encode().unwrap())
+            .unwrap();
+        let reloaded =
+            Control::decode(&persistence.load_control().unwrap().unwrap(), export).unwrap();
+        assert_eq!(reloaded, reduced);
+        let remaining = mem
+            .scan(&ScanReq {
+                table_id: tid,
+                index_name: None,
+                filter: None,
+                projection_expr: None,
+                expr_attr_names: BTreeMap::new(),
+                consistent_read: true,
+                limit: MAX_QUERY_LIMIT,
+                segment: 0,
+                total_segments: 1,
+                exclusive_start_key: None,
+            })
+            .unwrap();
+        assert_eq!(remaining.items.len(), 4, "1 meta/epoch + 3 client/* rows");
+    }
+
+    #[test]
+    fn load_control_strictly_rejects_unframed_meta_and_client_bytes() {
+        let export = [0x99; 16];
+        let mem = Arc::new(MemTable::new());
+        let client = PlatformTableClient::from_unified(Arc::clone(&mem));
+        let persistence = Persistence::native(client, export);
+
+        // Raw unframed Control bytes in meta/epoch must fail closed with SERVERFAULT.
+        let unframed = make_control(export, 1, 0, 0).encode().unwrap();
+        let _ = persistence
+            .put_bytes(
+                &persistence.export_hex,
+                META_EPOCH_KEY,
+                &unframed,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(persistence.load_control(), Err(NfsError(SERVERFAULT)));
+
+        // Valid framed meta/epoch paired with an unframed client/* row must fail closed.
+        let mem2 = Arc::new(MemTable::new());
+        let persistence2 = Persistence::native(PlatformTableClient::from_unified(mem2), export);
+        let valid = make_control(export, 1, 0, 1);
+        persistence2
+            .replace_control(&valid.encode().unwrap())
+            .unwrap();
+        let id = *valid.identities.iter().next().unwrap();
+        let _ = persistence2
+            .put_bytes(
+                &persistence2.export_hex,
+                &client_record_key(&id),
+                &id,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(persistence2.load_control(), Err(NfsError(SERVERFAULT)));
+    }
+
+    #[test]
+    fn concurrent_multipod_stateless_cas_retries_and_fences_stale_epoch() {
+        let export = [0x55; 16];
+        let mem = Arc::new(MemTable::new());
+        let client = PlatformTableClient::from_unified(Arc::clone(&mem));
+        let seed = Persistence::native(client.clone(), export);
+        seed.replace_control(&make_control(export, 1, 0, 1).encode().unwrap())
+            .unwrap();
+
+        // Two independent pods sharing one _gamja.nfs.leases table concurrently update
+        // meta/epoch without any pod-local RefCell revision cache.
+        let conflicts = Arc::new(AtomicUsize::new(0));
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..4u32)
+                .map(|pod| {
+                    let c = client.clone();
+                    let conflicts = Arc::clone(&conflicts);
+                    scope.spawn(move || {
+                        let p = Persistence::native(c, export);
+                        for step in 0..8u64 {
+                            let mut ctrl = make_control(export, 1, 0, 1);
+                            ctrl.owner = [pod as u8 + 1; 16];
+                            let _ = step;
+                            if p.replace_control(&ctrl.encode().unwrap()).is_err() {
+                                conflicts.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
+        assert_eq!(conflicts.load(Ordering::Relaxed), 0);
+
+        // Epoch advance by pod B fences pod A's stale epoch write without touching clients.
+        let pod_b = Persistence::native(client.clone(), export);
+        let epoch2 = make_control(export, 2, 0, 2);
+        pod_b.replace_control(&epoch2.encode().unwrap()).unwrap();
+        let pod_a = Persistence::native(client, export);
+        let stale = make_control(export, 1, 9, 0);
+        assert_eq!(
+            pod_a.replace_control(&stale.encode().unwrap()),
+            Err(NfsError(STALE_CLIENTID))
+        );
+        let loaded = Control::decode(&pod_b.load_control().unwrap().unwrap(), export).unwrap();
+        assert_eq!(loaded, epoch2);
     }
 }

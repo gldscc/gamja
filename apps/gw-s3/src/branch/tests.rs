@@ -175,24 +175,6 @@ impl ObjectPublication for TestObjects {
     }
 }
 
-fn amz_date_now() -> String {
-    let s = model::time::now_secs();
-    let (days, rem) = ((s / 86_400) as i64, s % 86_400);
-    let (h, m, sc) = (rem / 3600, (rem % 3600) / 60, rem % 60);
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let (d, mo) = (
-        doy - (153 * mp + 2) / 5 + 1,
-        if mp < 10 { mp + 3 } else { mp - 9 },
-    );
-    let yr = yoe as i64 + era * 400 + i64::from(mo <= 2);
-    format!("{yr:04}{mo:02}{d:02}T{h:02}{m:02}{sc:02}Z")
-}
-
 #[allow(clippy::too_many_arguments)]
 fn signed_raw_request(
     method: &str,
@@ -204,7 +186,7 @@ fn signed_raw_request(
     ak: &str,
     sk: &str,
 ) -> Vec<u8> {
-    let date = amz_date_now();
+    let date = model::time::format_amz_date_utc(model::time::now_secs());
     let hash = sha256_hex(body);
     let hdrs = [
         ("host", host),
@@ -466,15 +448,56 @@ impl s3::CredentialProvider for BranchTestProvider {
     }
 }
 
+struct DemoBucketDir;
+
+impl contracts::containers::Directory for DemoBucketDir {
+    fn containers(
+        &self,
+        kind: contracts::containers::Kind,
+    ) -> model::Result<Vec<contracts::containers::Container>> {
+        if kind != contracts::containers::Kind::Bucket {
+            return Ok(Vec::new());
+        }
+        Ok(vec![contracts::containers::Container {
+            kind: contracts::containers::Kind::Bucket,
+            id: "demo".to_owned(),
+            name: "demo".to_owned(),
+            dataset: 1,
+            revision: 1,
+            slot: 0,
+            read_only: false,
+        }])
+    }
+    fn create(
+        &self,
+        _: contracts::containers::Create,
+    ) -> model::Result<contracts::containers::Container> {
+        Err(model::Error::InvalidArgument("static test dir".into()))
+    }
+    fn delete(&self, _: contracts::containers::Kind, _: &str, _: u64) -> model::Result<()> {
+        Err(model::Error::InvalidArgument("static test dir".into()))
+    }
+    fn enter(&self, _: DatasetId) -> model::Result<Box<dyn Send + Sync>> {
+        Ok(Box::new(()))
+    }
+    fn bucket(&self, name: &str) -> model::Result<DatasetId> {
+        (name == "demo")
+            .then_some(DatasetId(1))
+            .ok_or(model::Error::NotFound)
+    }
+}
+
 #[tokio::test]
 async fn inprocess_s3_middleware_pipelined_branch_isolation_range_list_and_rbac() {
     let raw = Arc::new(TestObjects::default());
     let objects: Arc<dyn ObjectService> = Arc::new(BranchingObjectService::new(raw.clone()));
-    let mut cfg = s3::Config::new(s3::PersistentState {
-        tables: PlatformTableClient::from_unified(Arc::new(MemTable::new())),
-        parts: Arc::new(TestObjects::default()),
-    });
-    cfg.security.buckets.insert("demo".into(), DatasetId(1));
+    let mut cfg = s3::Config::new(
+        s3::PersistentState {
+            tables: PlatformTableClient::from_unified(Arc::new(MemTable::new())),
+            parts: Arc::new(TestObjects::default()),
+        },
+        Arc::new(DemoBucketDir),
+    );
     cfg.security.credential_provider = Some(Arc::new(BranchTestProvider));
     let gw = s3::Gateway::new(objects, cfg).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -640,8 +663,10 @@ fn build_gateway_for_branch_mpu(
     parts: Arc<TestObjects>,
 ) -> s3::Gateway {
     let objects: Arc<dyn ObjectService> = Arc::new(BranchingObjectService::new(raw));
-    let mut cfg = s3::Config::new(s3::PersistentState { tables, parts });
-    cfg.security.buckets.insert("demo".into(), DatasetId(1));
+    let mut cfg = s3::Config::new(
+        s3::PersistentState { tables, parts },
+        Arc::new(DemoBucketDir),
+    );
     cfg.security.credential_provider = Some(Arc::new(BranchTestProvider));
     s3::Gateway::new(objects, cfg).unwrap()
 }

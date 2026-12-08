@@ -383,7 +383,7 @@ fn branch_crud_inheritance_time_travel_search_isolation_and_reopen() {
 #[test]
 fn cow_branch_overlay_timestamp_and_preimage_writes_invoke_bridge_and_fail_closed_when_fenced()
 -> model::Result<()> {
-    use crate::engine::{DurabilityBridge, WriteContext};
+    use crate::engine::KvDurabilityPort;
     use parking_lot::Mutex;
     use std::sync::atomic::AtomicBool;
     use std::time::Duration;
@@ -416,8 +416,8 @@ fn cow_branch_overlay_timestamp_and_preimage_writes_invoke_bridge_and_fail_close
         }
     }
 
-    impl DurabilityBridge for FencingBranchBridge {
-        fn before_write(&self, _ctx: &WriteContext) -> model::Result<()> {
+    impl KvDurabilityPort for FencingBranchBridge {
+        fn before_write(&self, _scope_id: u64) -> model::Result<()> {
             self.before_writes.fetch_add(1, Ordering::Relaxed);
             if self.fenced.load(Ordering::Acquire) {
                 return Err(Error::OutcomeUnknown("bridge fenced".into()));
@@ -425,7 +425,8 @@ fn cow_branch_overlay_timestamp_and_preimage_writes_invoke_bridge_and_fail_close
             Ok(())
         }
 
-        fn commit_kv_ops(&self, table_id: TableId, buf: &[u8]) -> model::Result<bool> {
+        fn commit_kv_ops(&self, scope_id: u64, buf: &[u8]) -> model::Result<bool> {
+            let table_id = TableId(scope_id);
             if self.fenced.load(Ordering::Acquire) || self.fail_commit.load(Ordering::Acquire) {
                 return Err(Error::OutcomeUnknown("quorum unavailable".into()));
             }
@@ -463,7 +464,7 @@ fn cow_branch_overlay_timestamp_and_preimage_writes_invoke_bridge_and_fail_close
             Ok(true)
         }
 
-        fn after_commit(&self, _ctx: &WriteContext, _gen: u64) -> model::Result<()> {
+        fn after_commit(&self, _scope_id: u64, _gen: u64) -> model::Result<()> {
             self.after_commits.fetch_add(1, Ordering::Relaxed);
             Ok(())
         }

@@ -1,9 +1,9 @@
 use super::Locks;
 use crate::{Error, Result, request};
 use contracts::table::{
-    AttributeValue, ConditionExpr, GetItemReq, Item, KeyCondition, KeyScalar, MAX_QUERY_LIMIT,
-    MAX_TRANSACT_WRITE_ITEMS, PlatformTableClient, QueryReq, TableId, TableKey,
-    TransactWriteAction, TransactWriteReq, platform_specs::webdav_locks_spec,
+    AttributeValue, BatchGetReq, BatchGetTableKeys, ConditionExpr, GetItemReq, Item, KeyCondition,
+    KeyScalar, MAX_QUERY_LIMIT, MAX_TRANSACT_WRITE_ITEMS, PlatformTableClient, QueryReq, TableId,
+    TableKey, TransactWriteAction, TransactWriteReq, platform_specs::webdav_locks_spec,
 };
 use dav_server::{davpath::DavPath, ls::DavLock};
 use model::ChunkId;
@@ -17,7 +17,9 @@ use xmltree::Element;
 pub(super) const MAX_LOCKS: u64 = 256;
 pub(super) const MAX_PRUNE_PER_SCAN: usize = 15;
 pub(super) const MAX_CAS_RETRIES: usize = 16;
-pub(super) const META_TOKEN: &str = "__meta";
+pub(super) const MAX_PATH_DEPTH: usize = 90;
+pub(super) const LOCK_SK_PREFIX: &str = "l/";
+pub(super) const FENCE_SK_PREFIX: &str = "f/";
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Record {
@@ -59,11 +61,48 @@ pub(super) fn table_id(tables: &PlatformTableClient) -> Result<TableId> {
     tables.ensure_table(&webdav_locks_spec())
 }
 
-pub(super) fn lock_key(scope_key: &str, token_id: &str) -> TableKey {
+pub(super) fn lock_sk(path: &str, token_id: &str) -> String {
+    format!("{LOCK_SK_PREFIX}{path}\0{token_id}")
+}
+
+pub(super) fn fence_sk(path: &str) -> String {
+    format!("{FENCE_SK_PREFIX}{path}")
+}
+
+pub(super) fn path_key(scope_key: &str, sort_key: &str) -> TableKey {
     TableKey {
         pk: KeyScalar::String(scope_key.to_owned()),
-        sk: Some(KeyScalar::String(token_id.to_owned())),
+        sk: Some(KeyScalar::String(sort_key.to_owned())),
     }
+}
+
+pub(super) fn lock_key(scope_key: &str, path: &str, token_id: &str) -> TableKey {
+    path_key(scope_key, &lock_sk(path, token_id))
+}
+
+/// Return all ancestor paths from root `""` down to `path` inclusive.
+pub(super) fn ancestor_paths(path: &str) -> Result<Vec<String>> {
+    let mut out = vec![String::new()];
+    if path.is_empty() {
+        return Ok(out);
+    }
+    let mut acc = String::with_capacity(path.len());
+    for seg in path.split('/') {
+        if seg.is_empty() {
+            continue;
+        }
+        if !acc.is_empty() {
+            acc.push('/');
+        }
+        acc.push_str(seg);
+        out.push(acc.clone());
+        if out.len() > MAX_PATH_DEPTH {
+            return Err(Error::InvalidArgument(
+                "DAV lock path depth exceeds bound".into(),
+            ));
+        }
+    }
+    Ok(out)
 }
 
 pub(super) fn rev_condition(rev: ChunkId) -> ConditionExpr {
@@ -90,7 +129,14 @@ pub(super) fn lock_item(scope_key: &str, token_id: &str, record: &Record) -> Res
             "scope_key".to_owned(),
             AttributeValue::S(scope_key.to_owned()),
         ),
-        ("token".to_owned(), AttributeValue::S(token_id.to_owned())),
+        (
+            "path_token".to_owned(),
+            AttributeValue::S(lock_sk(&record.path, token_id)),
+        ),
+        (
+            "token_id".to_owned(),
+            AttributeValue::S(token_id.to_owned()),
+        ),
         ("record".to_owned(), AttributeValue::B(bytes)),
         ("rev".to_owned(), AttributeValue::B(rev.0.to_vec())),
         (
@@ -100,11 +146,13 @@ pub(super) fn lock_item(scope_key: &str, token_id: &str, record: &Record) -> Res
     ]))
 }
 
-pub(super) fn meta_put_action(
+pub(super) fn fence_put_action(
     tid: TableId,
     scope_key: &str,
+    path: &str,
     next_epoch: u64,
     prev_rev: Option<ChunkId>,
+    ttl_secs: u64,
 ) -> TransactWriteAction {
     let bytes = next_epoch.to_be_bytes();
     let new_rev = ChunkId::from_bytes(&bytes);
@@ -113,12 +161,16 @@ pub(super) fn meta_put_action(
             "scope_key".to_owned(),
             AttributeValue::S(scope_key.to_owned()),
         ),
-        ("token".to_owned(), AttributeValue::S(META_TOKEN.to_owned())),
+        ("path_token".to_owned(), AttributeValue::S(fence_sk(path))),
         (
             "epoch".to_owned(),
             AttributeValue::N(next_epoch.to_string()),
         ),
         ("rev".to_owned(), AttributeValue::B(new_rev.0.to_vec())),
+        (
+            "ttl_secs".to_owned(),
+            AttributeValue::N(ttl_secs.to_string()),
+        ),
     ]);
     TransactWriteAction::Put {
         table_id: tid,
@@ -130,35 +182,90 @@ pub(super) fn meta_put_action(
     }
 }
 
-pub(super) struct ScannedLocks {
-    pub(super) active: Vec<(String, Record, ChunkId)>,
-    pub(super) expired: Vec<(String, ChunkId)>,
-    pub(super) meta_epoch: u64,
-    pub(super) meta_rev: Option<ChunkId>,
+pub(super) fn fence_check_action(
+    tid: TableId,
+    scope_key: &str,
+    path: &str,
+    prev_rev: Option<ChunkId>,
+) -> TransactWriteAction {
+    TransactWriteAction::ConditionCheck {
+        table_id: tid,
+        key: path_key(scope_key, &fence_sk(path)),
+        condition: match prev_rev {
+            Some(rev) => rev_condition(rev),
+            None => missing_condition(),
+        },
+    }
 }
 
-pub(super) fn scan_scope_with_revs(
+pub(super) fn load_fences(
     tables: &PlatformTableClient,
+    tid: TableId,
     scope_key: &str,
-) -> Result<ScannedLocks> {
-    let tid = table_id(tables)?;
-    let mut active = Vec::new();
-    let mut expired = Vec::new();
-    let mut meta_epoch = 0u64;
-    let mut meta_rev = None;
+    paths: &[String],
+) -> Result<BTreeMap<String, (u64, ChunkId)>> {
+    if paths.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let keys: Vec<TableKey> = paths
+        .iter()
+        .map(|p| path_key(scope_key, &fence_sk(p)))
+        .collect();
+    let resp = tables.tables().batch_get(&BatchGetReq {
+        tables: vec![BatchGetTableKeys {
+            table_id: tid,
+            keys,
+            projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
+            consistent_read: true,
+        }],
+    })?;
+    let mut out = BTreeMap::new();
+    for entry in resp.tables {
+        for item in entry.items {
+            let Some(AttributeValue::S(sk)) = item.get("path_token") else {
+                continue;
+            };
+            let Some(path) = sk.strip_prefix(FENCE_SK_PREFIX) else {
+                continue;
+            };
+            let epoch = match item.get("epoch") {
+                Some(AttributeValue::N(n)) => n.parse::<u64>().unwrap_or(0),
+                _ => 0,
+            };
+            if let Some(rev) = item_rev(&item) {
+                out.insert(path.to_owned(), (epoch, rev));
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub(super) struct LockSlice {
+    pub(super) active: Vec<(String, Record, ChunkId)>,
+    pub(super) expired: Vec<(String, ChunkId)>,
+}
+
+fn query_lock_prefix(
+    tables: &PlatformTableClient,
+    tid: TableId,
+    scope_key: &str,
+    prefix: &str,
+    out: &mut LockSlice,
+    cutoff: u64,
+) -> Result<()> {
     let mut cursor = None;
-    let cutoff = now();
     loop {
         let resp = tables.tables().query(&QueryReq {
             table_id: tid,
             index_name: None,
             key_condition: KeyCondition {
-                expression: "scope_key = :sk".to_owned(),
+                expression: "scope_key = :sk AND begins_with(path_token, :p)".to_owned(),
                 expr_attr_names: BTreeMap::new(),
-                expr_attr_values: BTreeMap::from([(
-                    ":sk".to_owned(),
-                    AttributeValue::S(scope_key.to_owned()),
-                )]),
+                expr_attr_values: BTreeMap::from([
+                    (":sk".to_owned(), AttributeValue::S(scope_key.to_owned())),
+                    (":p".to_owned(), AttributeValue::S(prefix.to_owned())),
+                ]),
             },
             filter: None,
             projection_expr: None,
@@ -169,25 +276,20 @@ pub(super) fn scan_scope_with_revs(
             exclusive_start_key: cursor,
         })?;
         for item in &resp.items {
-            let Some(AttributeValue::S(token_id)) = item.get("token") else {
+            let Some(AttributeValue::S(sort_key)) = item.get("path_token") else {
                 continue;
             };
-            if token_id == META_TOKEN {
-                meta_epoch = match item.get("epoch") {
-                    Some(AttributeValue::N(n)) => n.parse::<u64>().unwrap_or(0),
-                    _ => 0,
-                };
-                meta_rev = item_rev(item);
+            if !sort_key.starts_with(LOCK_SK_PREFIX) {
                 continue;
             }
             let (record, rev) = decode_item(item)?;
             if record.expires > cutoff {
-                active.push((token_id.clone(), record, rev));
-                if active.len() > MAX_LOCKS as usize {
+                out.active.push((sort_key.clone(), record, rev));
+                if out.active.len() > MAX_LOCKS as usize {
                     return Err(Error::Corruption("DAV lock count exceeds bounds".into()));
                 }
-            } else if expired.len() < MAX_PRUNE_PER_SCAN {
-                expired.push((token_id.clone(), rev));
+            } else if out.expired.len() < MAX_PRUNE_PER_SCAN {
+                out.expired.push((sort_key.clone(), rev));
             }
         }
         if resp.last_evaluated_key.is_none() {
@@ -195,12 +297,73 @@ pub(super) fn scan_scope_with_revs(
         }
         cursor = resp.last_evaluated_key;
     }
-    Ok(ScannedLocks {
-        active,
-        expired,
-        meta_epoch,
-        meta_rev,
-    })
+    Ok(())
+}
+
+/// Query locks along the ancestor chain `["" ..= path]` and optionally all strict descendants.
+pub(super) fn query_path_chain(
+    tables: &PlatformTableClient,
+    tid: TableId,
+    scope_key: &str,
+    ancestors: &[String],
+    include_descendants: bool,
+) -> Result<LockSlice> {
+    let mut slice = LockSlice {
+        active: Vec::new(),
+        expired: Vec::new(),
+    };
+    let cutoff = now();
+    let target = ancestors.last().map(String::as_str).unwrap_or("");
+    if include_descendants && target.is_empty() {
+        query_lock_prefix(tables, tid, scope_key, LOCK_SK_PREFIX, &mut slice, cutoff)?;
+        return Ok(slice);
+    }
+    for anc in ancestors {
+        let pfx = format!("{LOCK_SK_PREFIX}{anc}\0");
+        query_lock_prefix(tables, tid, scope_key, &pfx, &mut slice, cutoff)?;
+    }
+    if include_descendants {
+        let desc_pfx = format!("{LOCK_SK_PREFIX}{target}/");
+        query_lock_prefix(tables, tid, scope_key, &desc_pfx, &mut slice, cutoff)?;
+    }
+    Ok(slice)
+}
+
+/// Query locks on `path` and all strict descendants of `path`.
+pub(super) fn query_subtree(
+    tables: &PlatformTableClient,
+    tid: TableId,
+    scope_key: &str,
+    path: &str,
+) -> Result<LockSlice> {
+    let mut slice = LockSlice {
+        active: Vec::new(),
+        expired: Vec::new(),
+    };
+    let cutoff = now();
+    if path.is_empty() {
+        query_lock_prefix(tables, tid, scope_key, LOCK_SK_PREFIX, &mut slice, cutoff)?;
+    } else {
+        let exact = format!("{LOCK_SK_PREFIX}{path}\0");
+        query_lock_prefix(tables, tid, scope_key, &exact, &mut slice, cutoff)?;
+        let desc = format!("{LOCK_SK_PREFIX}{path}/");
+        query_lock_prefix(tables, tid, scope_key, &desc, &mut slice, cutoff)?;
+    }
+    Ok(slice)
+}
+
+/// Query all lock rows in `scope_key` (excluding per-path fences).
+pub(super) fn query_scope_locks(
+    tables: &PlatformTableClient,
+    scope_key: &str,
+) -> Result<LockSlice> {
+    let tid = table_id(tables)?;
+    let mut slice = LockSlice {
+        active: Vec::new(),
+        expired: Vec::new(),
+    };
+    query_lock_prefix(tables, tid, scope_key, LOCK_SK_PREFIX, &mut slice, now())?;
+    Ok(slice)
 }
 
 fn item_rev(item: &Item) -> Option<ChunkId> {
@@ -240,12 +403,13 @@ pub(super) fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> 
 pub(super) fn load_with_rev(
     tables: &PlatformTableClient,
     scope_key: &str,
+    path: &str,
     token_id: &str,
 ) -> Result<Option<(Record, ChunkId)>> {
     let tid = table_id(tables)?;
     let resp = tables.tables().get_item(&GetItemReq {
         table_id: tid,
-        key: lock_key(scope_key, token_id),
+        key: lock_key(scope_key, path, token_id),
         consistent_read: true,
         projection_expr: None,
         expr_attr_names: BTreeMap::new(),
@@ -253,19 +417,72 @@ pub(super) fn load_with_rev(
     resp.item.as_ref().map(decode_item).transpose()
 }
 
+pub(super) fn load_by_token(
+    tables: &PlatformTableClient,
+    scope_key: &str,
+    token_id: &str,
+) -> Result<Option<(String, Record, ChunkId)>> {
+    let tid = table_id(tables)?;
+    let resp = tables.tables().query(&QueryReq {
+        table_id: tid,
+        index_name: Some("by_token".to_owned()),
+        key_condition: KeyCondition {
+            expression: "token_id = :t".to_owned(),
+            expr_attr_names: BTreeMap::new(),
+            expr_attr_values: BTreeMap::from([(
+                ":t".to_owned(),
+                AttributeValue::S(token_id.to_owned()),
+            )]),
+        },
+        filter: None,
+        projection_expr: None,
+        expr_attr_names: BTreeMap::new(),
+        consistent_read: false,
+        scan_index_forward: true,
+        limit: 4,
+        exclusive_start_key: None,
+    })?;
+    for item in &resp.items {
+        if item.get("scope_key") != Some(&AttributeValue::S(scope_key.to_owned())) {
+            continue;
+        }
+        let Some(AttributeValue::S(sk)) = item.get("path_token") else {
+            continue;
+        };
+        let (rec, rev) = decode_item(item)?;
+        return Ok(Some((sk.clone(), rec, rev)));
+    }
+    Ok(None)
+}
+
 pub(super) fn prune_expired(
     tables: &PlatformTableClient,
     scope_key: &str,
-    token_ids: &[String],
+    keys_or_tokens: &[String],
 ) -> Result<()> {
-    if token_ids.is_empty() {
+    if keys_or_tokens.is_empty() {
         return Ok(());
     }
     let tid = table_id(tables)?;
     let cutoff = now();
     let mut actions = Vec::new();
-    for token_id in token_ids.iter().take(MAX_PRUNE_PER_SCAN) {
-        let Some((record, rev)) = load_with_rev(tables, scope_key, token_id)? else {
+    for entry in keys_or_tokens.iter().take(MAX_PRUNE_PER_SCAN) {
+        let resolved = if entry.starts_with(LOCK_SK_PREFIX) {
+            let resp = tables.tables().get_item(&GetItemReq {
+                table_id: tid,
+                key: path_key(scope_key, entry),
+                consistent_read: true,
+                projection_expr: None,
+                expr_attr_names: BTreeMap::new(),
+            })?;
+            resp.item
+                .as_ref()
+                .map(|it| decode_item(it).map(|(r, rev)| (entry.clone(), r, rev)))
+                .transpose()?
+        } else {
+            load_by_token(tables, scope_key, entry)?
+        };
+        let Some((sk, record, rev)) = resolved else {
             continue;
         };
         if record.expires > cutoff {
@@ -273,7 +490,7 @@ pub(super) fn prune_expired(
         }
         actions.push(TransactWriteAction::Delete {
             table_id: tid,
-            key: lock_key(scope_key, token_id),
+            key: path_key(scope_key, &sk),
             condition: Some(rev_condition(rev)),
         });
         if actions.len() >= MAX_TRANSACT_WRITE_ITEMS {
@@ -307,6 +524,7 @@ impl Locks {
         Ok(format!("{}{id}", self.prefix()))
     }
 
+    #[cfg(test)]
     pub(super) async fn scan(&self) -> Result<Vec<Record>> {
         let state = self.scope.state().clone();
         let scope_key = self.scope_key.to_string();
@@ -314,28 +532,23 @@ impl Locks {
             .scope
             .state()
             .work(move || {
-                let scanned = scan_scope_with_revs(&state.tables, &scope_key)?;
+                let scanned = query_scope_locks(&state.tables, &scope_key)?;
                 let result = scanned.active.into_iter().map(|(_, rec, _)| rec).collect();
-                let expired_ids = scanned
+                let expired_keys = scanned
                     .expired
                     .into_iter()
                     .map(|(k, _)| k)
                     .collect::<Vec<_>>();
-                Ok((result, expired_ids))
+                Ok((result, expired_keys))
             })
             .await?;
-        if !expired.is_empty()
-            && let Ok(serial) = self.scope.state().lock_mutation.clone().try_lock_owned()
-        {
+        if !expired.is_empty() {
             let state = self.scope.state().clone();
             let scope_key = self.scope_key.to_string();
             let _ = self
                 .scope
                 .state()
-                .work(move || {
-                    let _serial = serial;
-                    prune_expired(&state.tables, &scope_key, &expired)
-                })
+                .work(move || prune_expired(&state.tables, &scope_key, &expired))
                 .await;
         }
         Ok(result)

@@ -1,10 +1,10 @@
-//! Unified View Projection CLI subcommands: `gamja mount {create, list, delete}`.
+//! Unified View Projection CLI subcommands: `gamja mount {create, list, delete}`
+//! directly over cluster mTLS `:7000` (`ProjectionClient` via `AgentPool`).
 
-use crate::{
-    ArgCursor, branch::http::BackendFlags, output::OutputFormat, remote::ConnectionFlags, text,
-};
+use crate::{ArgCursor, output::OutputFormat, remote::ConnectionFlags, text};
 use contracts::{
     branch::BranchId,
+    projection_rpc::{ProjectionRpcReq, ProjectionRpcResp},
     unified_view::{
         CreateProjectionReq, DeleteProjectionReq, MountProjectionSpec, ProjectionId,
         ProjectionMode, ProjectionRbacScope, ProjectionSource, validate_export_path,
@@ -19,11 +19,9 @@ pub const MOUNT_USAGE: &str = "Usage:
   gamja mount list [--source-kind s3_bucket|oci_repository_tag] [--json]
   gamja mount delete <id> [--json]
 
-Target Flags (Console HTTP):
-  --console <http://host:8080>   Use gamja-console HTTP API (or GAMJA_CONSOLE)
-  --user-space                   Use /console/api/user/projections instead of /console/api/admin/projections
-  --username <u> --password <p>  Console session credentials (or GAMJA_CONSOLE_USER / GAMJA_CONSOLE_PASSWORD)
-  --cookie <val> --csrf <tok>    Existing Console session cookie & CSRF token";
+Target Flags (Cluster mTLS):
+  --controller <https://host:7443> --pki-dir <dir>   Discover cluster agents via controller mTLS
+  --agent <host:port> --tls-dir <dir>                Connect directly to an agent :7000 over mTLS";
 
 pub fn run(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
     let mut sub_os: Option<&OsString> = None;
@@ -63,8 +61,12 @@ pub fn run(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> R
     }
 }
 
+fn unexpected_reply(expected: &'static str) -> Error {
+    Error::Corruption(format!("unexpected projection RPC reply (expected {expected})").into())
+}
+
 fn cmd_create(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
-    let mut bf = BackendFlags::from_console(conn.console_url.clone());
+    let mut json_flag = false;
     let mut id_raw: Option<String> = None;
     let mut source_raw: Option<String> = None;
     let mut export_raw: Option<String> = None;
@@ -74,18 +76,16 @@ fn cmd_create(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -
 
     let mut cursor = ArgCursor::new(args);
     while let Some(flag) = cursor.next_flag()? {
-        if bf.consume_common(flag, &mut cursor)? {
-            continue;
-        }
         match flag {
+            "--json" => json_flag = true,
             "--id" => id_raw = Some(cursor.next_string("--id requires a projection id")?),
             "--source" => {
                 source_raw = Some(cursor.next_string(
                     "--source requires s3://<bucket>[/<prefix>] or oci://<repo>:<tag>",
-                )?)
+                )?);
             }
             "--export" => {
-                export_raw = Some(cursor.next_string("--export requires an export path")?)
+                export_raw = Some(cursor.next_string("--export requires an export path")?);
             }
             "--mode" => mode_raw = Some(cursor.next_string("--mode requires ro or cow")?),
             "--branch" => branch_raw = Some(cursor.next_string("--branch requires a branch id")?),
@@ -109,9 +109,7 @@ fn cmd_create(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -
     validate_export_path(&export_path)?;
 
     let mode = resolve_mode(&projection_id, mode_raw.as_deref(), branch_raw.as_deref())?;
-    let owner_principal = owner_raw
-        .or_else(|| bf.username.clone())
-        .unwrap_or_else(|| conn.operator_actor());
+    let owner_principal = owner_raw.unwrap_or_else(|| conn.operator_actor());
     let req = CreateProjectionReq::new(MountProjectionSpec {
         projection_id,
         export_path,
@@ -128,25 +126,26 @@ fn cmd_create(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -
     });
     req.validate()?;
 
-    let out_fmt = if bf.json_flag {
+    let out_fmt = if json_flag {
         OutputFormat::Json
     } else {
         format
     };
-    let ep = bf.open_projection_backend()?;
-    out_fmt.present(&ep.post("/create", &req)?)
+    let client = conn.connect_agent_pool()?.projection_client()?;
+    match client.call(&ProjectionRpcReq::Create(Box::new(req)))? {
+        ProjectionRpcResp::Create(proj) => out_fmt.present(&proj),
+        _ => Err(unexpected_reply("Create")),
+    }
 }
 
 fn cmd_list(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
-    let mut bf = BackendFlags::from_console(conn.console_url.clone());
+    let mut json_flag = false;
     let mut source_kind: Option<String> = None;
 
     let mut cursor = ArgCursor::new(args);
     while let Some(flag) = cursor.next_flag()? {
-        if bf.consume_common(flag, &mut cursor)? {
-            continue;
-        }
         match flag {
+            "--json" => json_flag = true,
             "--source-kind" => {
                 let raw =
                     cursor.next_string("--source-kind requires s3_bucket|oci_repository_tag")?;
@@ -156,32 +155,37 @@ fn cmd_list(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> 
         }
     }
 
-    let out_fmt = if bf.json_flag {
+    let out_fmt = if json_flag {
         OutputFormat::Json
     } else {
         format
     };
-    let ep = bf.open_projection_backend()?;
-    let suffix = match &source_kind {
-        Some(kind) => format!(
-            "?source_kind={}",
-            model::encoding::uri_encode(kind.as_bytes())
-        ),
-        None => String::new(),
-    };
-    out_fmt.present(&ep.get(&suffix)?)
+    let client = conn.connect_agent_pool()?.projection_client()?;
+    match client.call(&ProjectionRpcReq::List)? {
+        ProjectionRpcResp::List(mut projections) => {
+            if let Some(kind) = source_kind.as_deref() {
+                projections.retain(|p| match kind {
+                    "s3_bucket" => matches!(p.source, ProjectionSource::S3Bucket { .. }),
+                    "oci_repository_tag" => {
+                        matches!(p.source, ProjectionSource::OciRepositoryTag { .. })
+                    }
+                    _ => true,
+                });
+            }
+            out_fmt.present(&json!({ "projections": projections }))
+        }
+        _ => Err(unexpected_reply("List")),
+    }
 }
 
 fn cmd_delete(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
-    let mut bf = BackendFlags::from_console(conn.console_url.clone());
+    let mut json_flag = false;
     let mut id_raw: Option<String> = None;
 
     let mut cursor = ArgCursor::new(args);
     while let Some(flag) = cursor.next_flag()? {
-        if bf.consume_common(flag, &mut cursor)? {
-            continue;
-        }
         match flag {
+            "--json" => json_flag = true,
             "--id" => id_raw = Some(cursor.next_string("--id requires a projection id")?),
             other if !other.starts_with('-') && id_raw.is_none() => {
                 id_raw = Some(other.to_owned());
@@ -198,13 +202,19 @@ fn cmd_delete(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -
     };
     req.validate()?;
 
-    let out_fmt = if bf.json_flag {
+    let out_fmt = if json_flag {
         OutputFormat::Json
     } else {
         format
     };
-    let ep = bf.open_projection_backend()?;
-    out_fmt.present(&ep.post(&format!("/{}/delete", projection_id.as_str()), &json!({}))?)
+    let client = conn.connect_agent_pool()?.projection_client()?;
+    match client.call(&ProjectionRpcReq::Delete(req))? {
+        ProjectionRpcResp::Unit => out_fmt.present(&json!({
+            "deleted": true,
+            "projection_id": projection_id.as_str(),
+        })),
+        _ => Err(unexpected_reply("Unit")),
+    }
 }
 
 fn parse_projection_source(raw: &str) -> Result<ProjectionSource> {

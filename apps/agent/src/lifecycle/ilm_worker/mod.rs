@@ -14,11 +14,10 @@ use crate::catalog::Catalog;
 use arc_swap::ArcSwap;
 use contracts::{ObjectService, ops::IlmPolicy};
 use gateway_kit::ShutdownSignal;
-use model::{DatasetId, ObjectVersion, Result, time::now_ms};
-use parking_lot::Mutex;
-use pool::{IntoPoolStorageAccess, MicroStoreRouter, PoolStorageAccess};
+use model::{DatasetId, ObjectVersion, Result, cache::ShardedCache, time::now_ms};
+use pool::MicroStoreRouter;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -26,6 +25,9 @@ use std::{
     time::Duration,
 };
 use transport::ControllerClient;
+
+/// Upper bound on tracked `(policy_id, dataset_id)` pagination cursors in [`AgentIlmRuntime`].
+pub(super) const MAX_ILM_CURSORS: usize = 4096;
 
 /// Internal KV prefix (under `OPS_KEY_PREFIX = b"\x82ops/"`) recording objects transitioned to
 /// cold storage class: `\x82ops/ilm/cold/<dataset_u64_be>/<key>` -> `[version:32][ts_ms:8]`.
@@ -130,7 +132,7 @@ pub struct AgentIlmRuntime {
     pub(super) objects: Arc<dyn ObjectService>,
     pub(super) batch_size: usize,
     pub(super) policies: ArcSwap<Vec<IlmPolicy>>,
-    pub(super) cursors: Mutex<BTreeMap<(String, u64), Option<String>>>,
+    pub(super) cursors: ShardedCache<(String, u64), Option<String>>,
     pub(super) counters: IlmCounters,
 }
 
@@ -149,17 +151,14 @@ impl AgentIlmRuntime {
             objects,
             batch_size: batch_size.clamp(1, 4096),
             policies: ArcSwap::from_pointee(Vec::new()),
-            cursors: Mutex::new(BTreeMap::new()),
+            cursors: ShardedCache::new(MAX_ILM_CURSORS),
             counters: IlmCounters::default(),
         }
     }
 
-    pub(super) fn storage_for_dataset(
-        &self,
-        dataset: DatasetId,
-    ) -> Result<Arc<dyn PoolStorageAccess>> {
+    pub(super) fn store_for_dataset(&self, dataset: DatasetId) -> Result<Arc<volume::Store>> {
         let shard = self.router.shard_for_dataset_healthy(dataset)?;
-        Ok(Arc::clone(&shard.store).into_storage_access())
+        Ok(Arc::clone(&shard.store))
     }
 
     pub fn stats(&self) -> IlmStats {
@@ -177,7 +176,6 @@ impl AgentIlmRuntime {
         }
         let active_ids: BTreeSet<&str> = policies.iter().map(|p| p.policy_id.as_str()).collect();
         self.cursors
-            .lock()
             .retain(|(pid, _), _| active_ids.contains(pid.as_str()));
         self.policies.store(Arc::new(policies.to_vec()));
         self.counters
@@ -228,11 +226,12 @@ impl AgentIlmRuntime {
         key: &str,
         version: ObjectVersion,
     ) -> Result<bool> {
-        let storage = self.storage_for_dataset(dataset)?;
-        let Some(raw) = storage.get(&ilm_cold_marker_key(dataset, key))? else {
+        let store = self.store_for_dataset(dataset)?;
+        let Some(raw) = store.get(&ilm_cold_marker_key(dataset, key))? else {
             return Ok(false);
         };
-        Ok(raw.len() == COLD_MARKER_LEN && raw[..32] == version.0)
+        let bytes = raw.as_slice();
+        Ok(bytes.len() == COLD_MARKER_LEN && bytes[..32] == version.0)
     }
 
     /// Execute one bounded ILM sweep at current wall-clock time (`model::time::now_ms()`).

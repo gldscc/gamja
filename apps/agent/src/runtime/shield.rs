@@ -9,14 +9,15 @@ use contracts::{
     ObjectService, QuarantineSet,
     containers::{Directory, Kind as ContainerKind},
     events::CloudEvent,
-    security_shield::{RANSOMWARE_EVENT, ShieldStatusReply},
+    security_shield::{
+        QuarantineTarget, QuarantinedPrincipal, RANSOMWARE_EVENT, ShieldStatusReply,
+    },
     shield::estimate_compressed_bytes,
 };
 use model::{DatasetId, Error, ObjectInfo, ObjectReference, Result, time::now_ms};
-use parking_lot::Mutex;
-use pool::{MicroStoreRouter, WormLockStore, blob::NativeBlob, shield::ShieldDetector};
+use parking_lot::{Condvar, Mutex};
+use pool::{MicroStoreRouter, blob::NativeBlob, shield::ShieldDetector};
 use std::{
-    cell::RefCell,
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
         Arc,
@@ -28,31 +29,61 @@ use tokio::sync::broadcast;
 const MAX_RECENT_SHIELD_EVENTS: usize = 256;
 pub(super) const DEFAULT_AGENT_PRINCIPAL: &str = "agent:data-plane";
 
-std::thread_local! {
-    static ACTIVE_PRINCIPAL: RefCell<Option<String>> = const { RefCell::new(None) };
-}
-
 /// Bind `principal_id` for synchronous object writes/mutations on the current thread.
+///
+/// Delegates to canonical [`contracts::shield::with_caller_principal`] so mTLS-propagated
+/// `x-gamja-principal` headers and direct in-process callers share a single thread-local context.
 pub fn with_principal<T>(principal_id: &str, f: impl FnOnce() -> T) -> T {
-    struct Reset(Option<String>);
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            let prev = self.0.take();
-            ACTIVE_PRINCIPAL.with(|slot| *slot.borrow_mut() = prev);
-        }
-    }
-    let prev = ACTIVE_PRINCIPAL.with(|slot| slot.borrow_mut().replace(principal_id.to_owned()));
-    let _reset = Reset(prev);
-    f()
+    contracts::shield::with_caller_principal(principal_id, f)
 }
 
 pub(super) fn current_principal() -> Option<String> {
-    ACTIVE_PRINCIPAL.with(|slot| slot.borrow().clone())
+    contracts::shield::current_caller_principal()
 }
 
 /// Sink notified whenever `ShieldDetector` emits a `CloudEvent`.
 pub trait ShieldEventSink: Send + Sync {
     fn emit(&self, event: &CloudEvent) -> Result<()>;
+}
+
+/// Non-blocking [`ShieldEventSink`] forwarding `gamja-agent` ransomware alerts to
+/// `gamja-controller`'s `/v1/ctrl/events/ingest` (durable outbox, webhooks, and auto-quarantine).
+pub struct ControllerShieldEventSink {
+    queue: Mutex<VecDeque<CloudEvent>>,
+    notify: Condvar,
+}
+
+impl ControllerShieldEventSink {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            queue: Mutex::new(VecDeque::with_capacity(32)),
+            notify: Condvar::new(),
+        })
+    }
+
+    pub fn recv_timeout(&self, timeout: std::time::Duration) -> Option<CloudEvent> {
+        let mut guard = self.queue.lock();
+        if let Some(evt) = guard.pop_front() {
+            return Some(evt);
+        }
+        self.notify.wait_for(&mut guard, timeout);
+        guard.pop_front()
+    }
+
+    pub fn try_pop(&self) -> Option<CloudEvent> {
+        self.queue.lock().pop_front()
+    }
+}
+
+impl ShieldEventSink for ControllerShieldEventSink {
+    fn emit(&self, event: &CloudEvent) -> Result<()> {
+        let mut guard = self.queue.lock();
+        if guard.len() < MAX_RECENT_SHIELD_EVENTS {
+            guard.push_back(event.clone());
+            self.notify.notify_one();
+        }
+        Ok(())
+    }
 }
 
 fn check_quarantine_write(quarantine: &QuarantineSet, principal_id: &str) -> Result<()> {
@@ -170,7 +201,8 @@ impl AgentShieldRuntime {
         let mut seen = BTreeSet::new();
         let mut active_worm_locks = Vec::new();
         for shard in self.router.healthy_shards() {
-            let locks = WormLockStore::new(Arc::clone(&shard.store))
+            let locks = shard
+                .worm_lock_store()
                 .list_worm_locks()
                 .unwrap_or_default();
             for lock in locks {
@@ -274,7 +306,7 @@ impl AgentShieldRuntime {
         }
         let magic = &sample[..sample.len().min(16)];
         let compressed_bytes = match self.router.shard_for_dataset_healthy(dataset) {
-            Ok(shard) => committed_stored_bytes(shard.pool.blob().as_ref(), info, sample),
+            Ok(shard) => committed_stored_bytes(shard.pool().blob().as_ref(), info, sample),
             Err(_) => estimate_compressed_bytes(info.size, sample),
         };
         let bucket = self.resolve_bucket(dataset);
@@ -295,6 +327,23 @@ impl AgentShieldRuntime {
             let seq = self.seq.fetch_add(1, Ordering::Relaxed);
             let event_id = format!("shield-agent-{now_ms:013}-{seq:06}");
             let source = format!("gamja/agent/{}", self.node_id);
+            if self.detector.policy().auto_quarantine_principal
+                && principal != DEFAULT_AGENT_PRINCIPAL
+            {
+                let _ = self.quarantine.quarantine(QuarantinedPrincipal {
+                    target: QuarantineTarget {
+                        principal_id: principal.to_owned(),
+                        reason: format!(
+                            "auto-quarantined on ransomware alert (bucket={bucket}, burst_ops={})",
+                            alert.burst_ops
+                        ),
+                        worm_lock_id: None,
+                    },
+                    incident_id: event_id.clone(),
+                    quarantined_at_ms: now_ms,
+                    quarantined_by: source.clone(),
+                });
+            }
             if let Ok(event) = alert.to_cloud_event(event_id, source) {
                 self.publish_event(event);
             }

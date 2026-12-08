@@ -1,8 +1,6 @@
 //! Shared serializable authentication file-settings schemas and [`Config`] builders.
 
-use crate::{
-    AuthNetworkConfig, Config, OidcConfig, SamlConfig, SamlCore, WorkloadOidcConfig, oidc,
-};
+use crate::{AuthNetworkConfig, Config, OidcConfig, SamlConfig, SamlCore, oidc};
 use contracts::{ops::WorkloadOidcIssuerConfig, serde_defaults::default_public_origin};
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -112,8 +110,6 @@ pub struct OriginAuthFileSettings {
     pub trusted_proxy_ips: Vec<IpAddr>,
     #[serde(default)]
     pub trusted_proxy_cidrs: Vec<String>,
-    #[serde(default)]
-    pub workload_oidc_issuers: Vec<WorkloadOidcIssuerConfig>,
 }
 
 impl Default for OriginAuthFileSettings {
@@ -123,7 +119,6 @@ impl Default for OriginAuthFileSettings {
             allow_insecure_loopback: false,
             trusted_proxy_ips: Vec::new(),
             trusted_proxy_cidrs: Vec::new(),
-            workload_oidc_issuers: Vec::new(),
         }
     }
 }
@@ -138,13 +133,7 @@ impl OriginAuthFileSettings {
             &self.trusted_proxy_cidrs,
             None,
         )?;
-        build_auth_config_inner(
-            network,
-            AuthConfigParts {
-                workload_oidc_issuers: &self.workload_oidc_issuers,
-                ..Default::default()
-            },
-        )
+        build_auth_config_inner(network, AuthConfigParts::default())
     }
 }
 
@@ -320,11 +309,10 @@ fn build_auth_config_inner(
     if let Some(oidc) = parts.oidc {
         cfg.providers.oidc = Some(build_oidc_config(oidc)?);
     }
-    cfg.providers.workload_oidc = parts
-        .workload_oidc_issuers
-        .iter()
-        .map(WorkloadOidcConfig::try_from)
-        .collect::<Result<_>>()?;
+    cfg.providers.seed_workload_oidc_issuers = oidc::validate_workload_issuer_list(
+        parts.workload_oidc_issuers,
+        cfg.network.allow_insecure_loopback,
+    )?;
     if let Some(saml) = parts.saml {
         cfg.providers.saml = Some(build_saml_config(saml)?);
     }
@@ -532,21 +520,16 @@ mod tests {
             Some("console-test-password-123")
         );
         assert_eq!(
-            cfg.providers.workload_oidc[0].allowed_algorithms,
-            vec![oidc::JwtAlgorithm::RS256]
+            cfg.providers.seed_workload_oidc_issuers[0].allowed_algorithms,
+            vec!["RS256"]
         );
 
-        let origin_wl: OriginAuthFileSettings = serde_json::from_str(r#"{"public_origin":"https://s3.gamja.local","workload_oidc_issuers":[{"name":"k8s-prod","issuer_url":"https://kubernetes.default.svc.cluster.local","audiences":["sts.gamja.internal"],"jwks_uri_override":"https://10.96.0.1:443/openid/v1/jwks","enabled":true}]}"#).unwrap();
-        let wl_cfg = origin_wl.to_auth_config()?;
-        assert_eq!(
-            wl_cfg.providers.workload_oidc[0].allowed_algorithms,
-            WorkloadOidcConfig::default_algorithms()
-        );
-        assert_eq!(
-            wl_cfg.providers.workload_oidc[0]
-                .jwks_uri_override
-                .as_deref(),
-            Some("https://10.96.0.1:443/openid/v1/jwks")
+        // OriginAuthFileSettings rejects legacy gateway workload_oidc_issuers (SSOT lives in _gamja.idp.oidc).
+        assert!(
+            serde_json::from_str::<OriginAuthFileSettings>(
+                r#"{"public_origin":"https://s3.gamja.local","workload_oidc_issuers":[]}"#
+            )
+            .is_err()
         );
 
         let mk_wl = |i: usize, alg: Vec<String>| WorkloadOidcIssuerConfig {
@@ -557,15 +540,18 @@ mod tests {
             jwks_uri_override: None,
             enabled: true,
         };
-        let too_many = OriginAuthFileSettings {
+        let too_many = AuthFileSettings {
             workload_oidc_issuers: (0..17).map(|i| mk_wl(i, vec![])).collect(),
             ..Default::default()
         };
-        let bad_alg = OriginAuthFileSettings {
+        let bad_alg = AuthFileSettings {
             workload_oidc_issuers: vec![mk_wl(0, vec!["HS256".into()])],
             ..Default::default()
         };
-        assert!(too_many.to_auth_config().is_err() && bad_alg.to_auth_config().is_err());
+        let net = AuthNetworkConfig::new("https://console.gamja.local")?;
+        assert!(
+            too_many.to_auth_config(net.clone()).is_err() && bad_alg.to_auth_config(net).is_err()
+        );
         Ok(())
     }
 

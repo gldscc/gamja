@@ -352,10 +352,12 @@ fn binary_wire_and_rpc_codecs_roundtrip_all_variants() {
             },
         }),
         TableRpcRequest::CommitTransact(CommitTransactReq {
+            table_id: tid,
             tx_id,
             partition_id: pid,
         }),
         TableRpcRequest::AbortTransact(AbortTransactReq {
+            table_id: tid,
             tx_id,
             partition_id: pid,
         }),
@@ -405,6 +407,25 @@ fn binary_wire_and_rpc_codecs_roundtrip_all_variants() {
         TableRpcRequest::CreateTable(Box::new(schema.clone())),
         TableRpcRequest::ListTables,
         TableRpcRequest::DeleteTable(tid),
+        TableRpcRequest::ApplyGsiBatch(ApplyGsiBatchReq {
+            table_id: tid,
+            partition_id: pid,
+            mutations: vec![
+                GsiMutation::Put {
+                    index_name: s("by_tag"),
+                    gsi_pk: KeyScalar::String(s("rust")),
+                    gsi_sk: Some(KeyScalar::Number(s("42"))),
+                    base_key: key.clone(),
+                    projected_item: item.clone(),
+                },
+                GsiMutation::Delete {
+                    index_name: s("by_tag"),
+                    gsi_pk: KeyScalar::String(s("old-tag")),
+                    gsi_sk: None,
+                    base_key: key.clone(),
+                },
+            ],
+        }),
     ];
     for req in requests {
         let enc = encode_rpc_request(&req).unwrap();
@@ -1136,6 +1157,18 @@ fn a63_tkv1_codec_contract_and_limits() {
 }
 
 #[test]
+fn platform_service_wire_tags_are_unique_and_stable() {
+    assert_eq!(PlatformService::Console.to_tag(), 14);
+    assert_eq!(PlatformService::Lambda.to_tag(), 15);
+    for &service in PlatformService::ALL {
+        assert_eq!(
+            PlatformService::from_tag(service.to_tag()).unwrap(),
+            service
+        );
+    }
+}
+
+#[test]
 fn platform_managed_schema_item_bounds_and_codecs() {
     let spec = EnsurePlatformTableSpec {
         name: "_gamja.idp.directory".into(),
@@ -1268,4 +1301,121 @@ fn platform_managed_schema_item_bounds_and_codecs() {
         decode_platform_rpc_response(&framed_resp).unwrap(),
         big_resp
     );
+}
+
+#[test]
+fn wave15b_transact_decision_and_gsi_batch_codec_contracts() {
+    let tid = TableId(77);
+    let tx_id = TransactId([0xAB; 16]);
+    let pid = PartitionId(9);
+
+    let commit = TableRpcRequest::CommitTransact(CommitTransactReq {
+        table_id: tid,
+        tx_id,
+        partition_id: pid,
+    });
+    model::binary::assert_unchecksummed_codec_contract(
+        &commit,
+        model::binary::Magic::TableWire,
+        encode_rpc_request,
+        decode_rpc_request,
+    );
+    let abort = TableRpcRequest::AbortTransact(AbortTransactReq {
+        table_id: tid,
+        tx_id,
+        partition_id: pid,
+    });
+    model::binary::assert_unchecksummed_codec_contract(
+        &abort,
+        model::binary::Magic::TableWire,
+        encode_rpc_request,
+        decode_rpc_request,
+    );
+
+    let bad_commit = TableRpcRequest::CommitTransact(CommitTransactReq {
+        table_id: TableId(0),
+        tx_id,
+        partition_id: pid,
+    });
+    assert!(encode_rpc_request(&bad_commit).is_err());
+
+    let gsi_batch = TableRpcRequest::ApplyGsiBatch(ApplyGsiBatchReq {
+        table_id: tid,
+        partition_id: pid,
+        mutations: vec![
+            GsiMutation::Put {
+                index_name: s("by_tag"),
+                gsi_pk: KeyScalar::String(s("storage")),
+                gsi_sk: Some(KeyScalar::Number(s("10"))),
+                base_key: TableKey {
+                    pk: KeyScalar::String(s("row-1")),
+                    sk: Some(KeyScalar::Number(s("1"))),
+                },
+                projected_item: Item::from([
+                    (s("pk"), AttributeValue::S(s("row-1"))),
+                    (s("tag"), AttributeValue::S(s("storage"))),
+                ]),
+            },
+            GsiMutation::Delete {
+                index_name: s("by_tag"),
+                gsi_pk: KeyScalar::String(s("stale")),
+                gsi_sk: None,
+                base_key: TableKey {
+                    pk: KeyScalar::String(s("row-2")),
+                    sk: None,
+                },
+            },
+        ],
+    });
+    model::binary::assert_unchecksummed_codec_contract(
+        &gsi_batch,
+        model::binary::Magic::TableWire,
+        encode_rpc_request,
+        decode_rpc_request,
+    );
+
+    // Deterministic GSI partition routing & QueryReq GSI PK extraction.
+    let schema = sample_schema();
+    let gsi_name = schema.gsis[0].name.clone();
+    let gsi_pk_attr = schema.gsis[0].key_schema.partition_key.name.clone();
+    let q = QueryReq {
+        table_id: schema.id,
+        index_name: Some(gsi_name.clone()),
+        key_condition: KeyCondition {
+            expression: format!("{gsi_pk_attr} = :g"),
+            expr_attr_names: BTreeMap::new(),
+            expr_attr_values: BTreeMap::from([(s(":g"), AttributeValue::S(s("alpha")))]),
+        },
+        filter: None,
+        projection_expr: None,
+        expr_attr_names: BTreeMap::new(),
+        consistent_read: false,
+        scan_index_forward: true,
+        limit: 10,
+        exclusive_start_key: None,
+    };
+    assert!(q.extract_base_partition_key_bytes(&schema).is_none());
+    let (idx_name, gsi_pk_bytes) = q.extract_gsi_partition_key_bytes(&schema).unwrap();
+    assert_eq!(idx_name, gsi_name);
+    assert_eq!(
+        gsi_pk_bytes,
+        KeyScalar::String(s("alpha")).encode_order_key().unwrap()
+    );
+
+    // Distribution across 4 partitions is deterministic and non-degenerate.
+    let mut buckets = [0usize; 4];
+    for i in 0..64 {
+        let pk_ord = KeyScalar::String(format!("gsi-key-{i}"))
+            .encode_order_key()
+            .unwrap();
+        let p = gsi_partition_index(&gsi_name, &pk_ord, 4).unwrap();
+        assert_eq!(p, gsi_partition_index(&gsi_name, &pk_ord, 4).unwrap());
+        buckets[p] += 1;
+    }
+    assert!(
+        buckets.iter().all(|&count| count > 0),
+        "buckets={buckets:?}"
+    );
+    assert!(gsi_partition_index(&gsi_name, &gsi_pk_bytes, 0).is_err());
+    assert_eq!(gsi_partition_index(&gsi_name, &gsi_pk_bytes, 1).unwrap(), 0);
 }

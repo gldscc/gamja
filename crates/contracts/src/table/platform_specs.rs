@@ -12,6 +12,12 @@ fn key_attr(name: &str, kind: AttributeType) -> KeyAttribute {
     }
 }
 
+mod lambda;
+
+pub use lambda::{
+    lambda_aliases_spec, lambda_functions_spec, lambda_platform_table_specs, lambda_versions_spec,
+};
+
 fn spec(
     service: PlatformService,
     name: &str,
@@ -80,6 +86,8 @@ pub fn auth_sessions_spec() -> EnsurePlatformTableSpec {
     )
 }
 
+/// Canonical S3 bucket metadata table (`_gamja.s3.buckets`), storing typed bucket records
+/// (including optional bucket website configuration fields; never multipart operational state).
 pub fn s3_buckets_spec() -> EnsurePlatformTableSpec {
     spec(
         PlatformService::S3,
@@ -88,6 +96,20 @@ pub fn s3_buckets_spec() -> EnsurePlatformTableSpec {
         Some(("record_key", AttributeType::String)),
         Vec::new(),
         None,
+    )
+}
+
+/// Dedicated S3 multipart operational table (`_gamja.s3.multipart`) storing 64-way striped
+/// quota counters, part staging intents, GC tasks, web-upload completion jobs, and TTL markers
+/// with composite `(pk, sk)` keys and native `ttl_secs`.
+pub fn s3_multipart_spec() -> EnsurePlatformTableSpec {
+    spec(
+        PlatformService::S3,
+        "_gamja.s3.multipart",
+        ("pk", AttributeType::String),
+        Some(("sk", AttributeType::String)),
+        Vec::new(),
+        Some("ttl_secs"),
     )
 }
 
@@ -160,10 +182,34 @@ pub fn registry_uploads_spec() -> EnsurePlatformTableSpec {
     spec(
         PlatformService::Registry,
         "_gamja.registry.uploads",
-        ("upload_key", AttributeType::String),
-        None,
+        ("record_kind", AttributeType::String),
+        Some(("item_key", AttributeType::String)),
         Vec::new(),
         Some("ttl_secs"),
+    )
+}
+
+/// Dedicated OCI registry repository catalog table (`_gamja.registry.repos`).
+pub fn registry_repos_spec() -> EnsurePlatformTableSpec {
+    spec(
+        PlatformService::Registry,
+        "_gamja.registry.repos",
+        ("catalog", AttributeType::String),
+        Some(("repo", AttributeType::String)),
+        Vec::new(),
+        None,
+    )
+}
+
+/// Dedicated OCI registry manifest GC queue table (`_gamja.registry.gc`).
+pub fn registry_gc_spec() -> EnsurePlatformTableSpec {
+    spec(
+        PlatformService::Registry,
+        "_gamja.registry.gc",
+        ("gc_kind", AttributeType::String),
+        Some(("task_key", AttributeType::String)),
+        Vec::new(),
+        None,
     )
 }
 
@@ -172,11 +218,11 @@ pub fn webdav_locks_spec() -> EnsurePlatformTableSpec {
         PlatformService::Webdav,
         "_gamja.webdav.locks",
         ("scope_key", AttributeType::String),
-        Some(("token", AttributeType::String)),
+        Some(("path_token", AttributeType::String)),
         vec![GlobalSecondaryIndex {
             name: "by_token".to_owned(),
             key_schema: KeySchema {
-                partition_key: key_attr("token", AttributeType::String),
+                partition_key: key_attr("token_id", AttributeType::String),
                 sort_key: None,
             },
             projection: Projection::All,
@@ -410,44 +456,149 @@ pub fn autopilot_platform_table_specs() -> Vec<EnsurePlatformTableSpec> {
     ]
 }
 
-pub fn lambda_functions_spec() -> EnsurePlatformTableSpec {
+fn idp_gsi(name: &str, pk_name: &str, sk_name: &str) -> GlobalSecondaryIndex {
+    GlobalSecondaryIndex {
+        name: name.to_owned(),
+        key_schema: KeySchema {
+            partition_key: key_attr(pk_name, AttributeType::String),
+            sort_key: Some(key_attr(sk_name, AttributeType::String)),
+        },
+        projection: Projection::All,
+    }
+}
+
+/// Canonical unified Identity & SCIM 2.0 Directory table (`_gamja.idp.directory`).
+pub fn idp_directory_spec() -> EnsurePlatformTableSpec {
     spec(
-        PlatformService::Lambda,
-        "_gamja.lambda.functions",
+        PlatformService::Idp,
+        "_gamja.idp.directory",
+        ("pk", AttributeType::String),
+        Some(("sk", AttributeType::String)),
+        vec![
+            idp_gsi("gsi_email", "gsi_email_pk", "sk"),
+            idp_gsi("gsi_client_id", "gsi_client_id_pk", "sk"),
+            idp_gsi("gsi_tenant_group", "gsi_tenant_group_pk", "sk"),
+            idp_gsi("gsi_kind", "entity_kind", "entity_sk"),
+        ],
+        Some("expires_at_sec"),
+    )
+}
+
+/// Canonical federated Workload OIDC issuer registry table (`_gamja.idp.oidc`).
+pub fn idp_oidc_spec() -> EnsurePlatformTableSpec {
+    spec(
+        PlatformService::Idp,
+        "_gamja.idp.oidc",
+        ("pk", AttributeType::String),
+        Some(("sk", AttributeType::String)),
+        Vec::new(),
+        None,
+    )
+}
+
+/// Canonical IdP OAuth/OIDC token family table (`_gamja.idp.tokens`).
+pub fn idp_tokens_spec() -> EnsurePlatformTableSpec {
+    spec(
+        PlatformService::Idp,
+        "_gamja.idp.tokens",
+        ("pk", AttributeType::String),
+        Some(("sk", AttributeType::String)),
+        vec![idp_gsi("gsi_family_id", "gsi_family_id_pk", "sk")],
+        Some("expires_at_sec"),
+    )
+}
+
+/// Canonical Vault secrets table (`_gamja.vault.secrets`).
+pub fn vault_secrets_spec() -> EnsurePlatformTableSpec {
+    spec(
+        PlatformService::Vault,
+        "_gamja.vault.secrets",
+        ("pk", AttributeType::String),
+        Some(("sk", AttributeType::String)),
+        vec![idp_gsi(
+            "gsi_tenant_group",
+            "gsi_tenant_group_pk",
+            "gsi_tenant_group_sk",
+        )],
+        Some("expires_at_sec"),
+    )
+}
+
+/// Canonical Vault KMS audit table (`_gamja.vault.kms_audit`).
+pub fn vault_kms_audit_spec() -> EnsurePlatformTableSpec {
+    spec(
+        PlatformService::Vault,
+        "_gamja.vault.kms_audit",
+        ("pk", AttributeType::String),
+        Some(("sk", AttributeType::String)),
+        Vec::new(),
+        None,
+    )
+}
+
+/// Canonical Console User Space resource ownership metadata table (`_gamja.console.owners`).
+pub fn console_owners_spec() -> EnsurePlatformTableSpec {
+    spec(
+        PlatformService::Console,
+        "_gamja.console.owners",
+        ("resource_kind", AttributeType::String),
+        Some(("resource_id", AttributeType::String)),
+        Vec::new(),
+        None,
+    )
+}
+
+/// Canonical SQS queue catalog table (`_gamja.sqs.queues`) keyed by `(namespace, queue_name)`
+/// so `ListQueues` executes as a tenant-scoped `O(log N + K)` `QueryReq`.
+pub fn sqs_queues_spec() -> EnsurePlatformTableSpec {
+    spec(
+        PlatformService::Sqs,
+        "_gamja.sqs.queues",
         ("namespace", AttributeType::String),
-        Some(("function_name", AttributeType::String)),
-        Vec::new(),
+        Some(("queue_name", AttributeType::String)),
+        vec![
+            GlobalSecondaryIndex {
+                name: "by_arn".to_owned(),
+                key_schema: KeySchema {
+                    partition_key: key_attr("queue_arn", AttributeType::String),
+                    sort_key: None,
+                },
+                projection: Projection::All,
+            },
+            GlobalSecondaryIndex {
+                name: "by_dlq_target".to_owned(),
+                key_schema: KeySchema {
+                    partition_key: key_attr("dlq_target_arn", AttributeType::String),
+                    sort_key: Some(key_attr("pk", AttributeType::String)),
+                },
+                projection: Projection::All,
+            },
+        ],
         None,
     )
 }
 
-pub fn lambda_versions_spec() -> EnsurePlatformTableSpec {
+/// Canonical SQS DLQ message move tasks table (`_gamja.sqs.move_tasks`) keyed by
+/// `(source_arn, task_handle)`.
+pub fn sqs_move_tasks_spec() -> EnsurePlatformTableSpec {
     spec(
-        PlatformService::Lambda,
-        "_gamja.lambda.versions",
-        ("function_key", AttributeType::String),
-        Some(("version", AttributeType::String)),
-        Vec::new(),
+        PlatformService::Sqs,
+        "_gamja.sqs.move_tasks",
+        ("source_arn", AttributeType::String),
+        Some(("task_handle", AttributeType::String)),
+        vec![GlobalSecondaryIndex {
+            name: "by_handle".to_owned(),
+            key_schema: KeySchema {
+                partition_key: key_attr("task_handle", AttributeType::String),
+                sort_key: None,
+            },
+            projection: Projection::All,
+        }],
         None,
     )
 }
 
-pub fn lambda_aliases_spec() -> EnsurePlatformTableSpec {
-    spec(
-        PlatformService::Lambda,
-        "_gamja.lambda.aliases",
-        ("function_key", AttributeType::String),
-        Some(("alias_name", AttributeType::String)),
-        Vec::new(),
-        None,
-    )
-}
-
-/// Complete ordered set of `_gamja.lambda.*` platform table specifications.
-pub fn lambda_platform_table_specs() -> Vec<EnsurePlatformTableSpec> {
-    vec![
-        lambda_functions_spec(),
-        lambda_versions_spec(),
-        lambda_aliases_spec(),
-    ]
+/// Complete ordered set of `_gamja.sqs.*` platform table specifications.
+pub fn sqs_platform_table_specs() -> Vec<EnsurePlatformTableSpec> {
+    vec![sqs_queues_spec(), sqs_move_tasks_spec()]
 }

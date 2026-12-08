@@ -132,11 +132,11 @@ mod tests {
     fn evacuation_relocates_out_of_line_rows_and_branch_overlays() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let [a, b, c] = ["a.img", "b.img", "c.img"].map(|n| dir.path().join(n));
-        let pool = Pool::create_image(&a, 2 << 20, Limits::default())?;
+        let pool = Pool::create_image(&a, 16 << 20, Limits::default())?;
         pool.raw_store().join_online_image(&b, 128 << 20)?;
 
-        // Fill device 0's 2 MiB capacity with out-of-line B+Tree rows so subsequent rows spill onto device 1.
-        for i in 0..36u32 {
+        // Fill device 0's btree_region capacity with out-of-line B+Tree rows so subsequent rows spill onto device 1.
+        for i in 0..80u32 {
             let filler = vec![(i as u8).wrapping_add(11); 64 * 1024];
             pool.raw_store()
                 .transaction(|tx| tx.put(format!("filler/{i:02}").as_bytes(), &filler))?;

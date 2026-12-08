@@ -8,14 +8,11 @@ use contracts::{
 };
 use model::DatasetId;
 use pool::SnapshotSchedulePolicy;
-use std::{collections::BTreeMap, time::Duration};
+use std::collections::BTreeMap;
 
 /// Sealed-by identity written on scheduled snapshots so retention pruning and ILM WORM-lock checks
 /// cleanly distinguish scheduled point-in-time snapshots from compliance/security WORM locks.
 pub(crate) const SCHEDULED_SNAPSHOT_SEALED_BY: &str = "gamja-snapshot-scheduler";
-
-/// Bounded write-transaction wait budget for small lifecycle metadata updates (`\x82ops/...`).
-pub(crate) const LIFECYCLE_WRITE_WAIT: Duration = Duration::from_secs(5);
 
 /// Resolved local catalog container targeted by an `IlmPolicy` or `SnapshotSchedule`.
 #[derive(Clone, Debug, PartialEq, Eq)]

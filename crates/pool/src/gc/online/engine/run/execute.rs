@@ -5,7 +5,7 @@ use crate::gc::{
     Stats,
     mark::{self, OnlineMarks},
     online::{engine::OnlineGcEngine, plan::find_unreachable_segments, prune::prune_dead_metadata},
-    trace::{self, SurveyMode, TracePolicy},
+    trace::{self, TracePolicy},
 };
 use model::{Error, Result};
 use std::sync::atomic::Ordering;
@@ -39,12 +39,11 @@ impl OnlineGcEngine {
     pub(super) fn run_mark_phase(
         &self,
         snap_mark: &volume::Snapshot,
-        g_mark: u64,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<OnlineMarks> {
-        let survey = trace::survey_snapshot(snap_mark, SurveyMode::FastOnline, check)?;
+        let survey = trace::survey_snapshot(snap_mark, check)?;
         let maximum = survey.mark_bound(128)?;
-        let pages = mark::Marks::pages_for(maximum)?;
+        let pages = OnlineMarks::pages_for(maximum)?;
         if pages > self.config.max_mark_pages {
             return Err(Error::ResourceExhausted(
                 "online GC exact mark scratch limit exceeded".into(),
@@ -66,18 +65,14 @@ impl OnlineGcEngine {
         })?;
 
         // Mark total indexed bytes per segment + all live roots / pending / prepared stages.
-        let mut mark_stats = Stats {
-            source_generation: g_mark,
-            input_rows: survey.rows,
-            scratch_pages: pages,
-            ..Default::default()
-        };
-        let _trace_outcome = trace::live_set(
+        let mut mark_stats = Stats::default();
+        let extra_visitors = self.extent_visitors.snapshot();
+        trace::live_set(
             snap_mark,
             &mut marks,
             TracePolicy {
                 has_block_references: survey.block_references != 0,
-                verify_manifests: false,
+                extent_visitors: &extra_visitors,
                 check,
             },
             &mut mark_stats,

@@ -155,28 +155,31 @@ impl TablePort for ShardedTables {
         let mut id = [0; 16];
         getrandom::fill(&mut id).unwrap();
         let tx_id = TransactId(id);
-        let mut prepared: Vec<(&TableEngine, PartitionId)> = Vec::new();
+        let mut prepared = Vec::new();
         for (index, action) in req.items.iter().enumerate() {
-            let engine = self.engine(action.table_id());
+            let table_id = action.table_id();
+            let engine = self.engine(table_id);
             let partition_id = PartitionId(index as u64 + 1);
             if let Err(error) = engine.prepare_transact_item(&PrepareTransactReq {
                 tx_id,
                 partition_id,
                 action: action.clone(),
             }) {
-                for (engine, partition_id) in prepared {
-                    engine.abort_transact(&AbortTransactReq {
+                for (table_id, partition_id) in prepared {
+                    self.engine(table_id).abort_transact(&AbortTransactReq {
                         tx_id,
+                        table_id,
                         partition_id,
                     })?;
                 }
                 return Err(error);
             }
-            prepared.push((engine, partition_id));
+            prepared.push((table_id, partition_id));
         }
-        for (engine, partition_id) in prepared {
-            engine.commit_transact(&CommitTransactReq {
+        for (table_id, partition_id) in prepared {
+            self.engine(table_id).commit_transact(&CommitTransactReq {
                 tx_id,
+                table_id,
                 partition_id,
             })?;
         }
@@ -282,6 +285,7 @@ async fn publish_update_tag_delete_leave_no_versions_or_blobs_on_four_shards() {
     engine
         .abort_transact(&AbortTransactReq {
             tx_id,
+            table_id: FUNCTIONS_TABLE,
             partition_id,
         })
         .unwrap();

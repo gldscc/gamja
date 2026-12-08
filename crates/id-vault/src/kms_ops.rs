@@ -43,14 +43,12 @@ impl KmsService {
         let tenant = caller.principal.namespace();
         self.authz
             .authorize_caller(caller, kms_act::LIST_ALIASES, "*", &BTreeMap::new())?;
-        let prefix = format!("{PK_ALIAS_PREFIX}{tenant}#");
-        let items = self.store.scan_all(self.store.ids.vault_secrets, 1024)?;
+        let gsi_pk = format!("{PK_ALIAS_PREFIX}{tenant}");
+        let items = self.store.query_tenant_group(&gsi_pk, None, 1024)?;
         let mut out = Vec::new();
         for item in items {
-            if let Some(AttributeValue::S(pk)) = item.get("pk")
-                && pk.starts_with(&prefix)
-            {
-                let rec: crate::kms::KmsAliasRecord = decode_payload(&item)?;
+            let rec: crate::kms::KmsAliasRecord = decode_payload(&item)?;
+            if rec.tenant == tenant {
                 out.push(json!({
                     "AliasName": rec.alias_name,
                     "AliasArn": rec.alias_arn,
@@ -86,16 +84,15 @@ impl KmsService {
         let tenant = caller.principal.namespace();
         self.authz
             .authorize_caller(caller, kms_act::LIST_KEYS, "*", &BTreeMap::new())?;
-        let prefix = format!("KMS#KEY#{tenant}#");
-        let items = self.store.scan_all(self.store.ids.vault_secrets, 1024)?;
+        let gsi_pk = format!("KMS#KEY#{tenant}");
+        let items = self.store.query_tenant_group(&gsi_pk, None, 1024)?;
         let mut out = Vec::new();
         for item in items {
-            if item.get("sk") == Some(&AttributeValue::S(SK_META.to_owned()))
-                && let Some(AttributeValue::S(pk)) = item.get("pk")
-                && pk.starts_with(&prefix)
-            {
+            if item.get("sk") == Some(&AttributeValue::S(SK_META.to_owned())) {
                 let meta: crate::kms::KmsKeyMeta = decode_payload(&item)?;
-                out.push(json!({ "KeyId": meta.key_id, "KeyArn": meta.arn }));
+                if meta.tenant == tenant {
+                    out.push(json!({ "KeyId": meta.key_id, "KeyArn": meta.arn }));
+                }
             }
         }
         self.audit.record(AuditInput {

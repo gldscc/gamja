@@ -7,7 +7,7 @@ use auth::sigv4::{SigV4Credentials, sha256_hex, sign_v4};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use model::{
     Error, Result,
-    time::{format_rfc3339_utc, now_secs},
+    time::{format_amz_date_utc, now_secs},
 };
 use s3::{GeneratedDataKey, SseKmsPort};
 use serde_json::{Value, json};
@@ -102,7 +102,7 @@ impl HttpSseKmsAdapter {
     async fn call_kms(&self, op: &str, payload: &Value) -> Result<Value> {
         let body_bytes = serde_json::to_vec(payload).map_err(Error::backend)?;
         let target = format!("TrentService.{op}");
-        let amz_date = amz_date_now();
+        let amz_date = format_amz_date_utc(now_secs());
         let body_hash = sha256_hex(&body_bytes);
 
         let mut signed_headers: Vec<(&str, &str)> = vec![
@@ -235,13 +235,6 @@ impl SseKmsPort for HttpSseKmsAdapter {
         );
         Ok(plaintext)
     }
-}
-
-fn amz_date_now() -> String {
-    format_rfc3339_utc(now_secs())
-        .chars()
-        .filter(|c| *c != '-' && *c != ':')
-        .collect()
 }
 
 #[cfg(test)]

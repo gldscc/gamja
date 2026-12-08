@@ -1,54 +1,59 @@
-//! `gamja authz` CLI subcommands (`apply` and `explain` only — role-only IAM model).
+//! `gamja authz` CLI subcommands (`apply` and `explain` — role-only IAM model)
+//! over cluster mTLS `PlatformTableClient` (`AuthzStore` / `Authorizer`) or
+//! `gamja-id` `:8084` IAM SigV4 / Vault-token API (`POST /v1/sys/authz/manifest`).
 
 use crate::{
     ArgCursor,
-    http_client::CliSessionClient,
+    http_client::{http_request, origin_of},
     output::{OutputFormat, env_non_empty},
     remote::ConnectionFlags,
 };
+use auth::{
+    authz::{
+        ActorAuthority, Authorizer, AuthzRequest, AuthzStore, DEFAULT_DENIAL_EVENT_TTL_SECS,
+        DEFAULT_EFFECTIVE_CACHE_BYTES, DEFAULT_SECURITY_MAX_STALENESS_SECS, DenialEmitter,
+        apply_manifest, resolve_explain_principal,
+    },
+    sigv4::{SigV4Credentials, sha256_hex, sign_v4},
+};
 use contracts::{
-    SecretString,
-    authz::{AuthzManifest, PolicyDocInput},
+    QuarantineSet,
+    authz::{
+        AuthzManifest, AuthzQuotas, LintSeverity, PolicyKind, compile_policy, lint_policy,
+        validate_namespace, validate_policy_name, validate_role_name,
+    },
 };
 use model::{Error, Result};
 use serde::Serialize;
 use serde_json::Value;
-use std::{collections::BTreeMap, ffi::OsString, path::PathBuf, time::Duration};
+use std::{
+    collections::BTreeMap, ffi::OsString, net::IpAddr, path::PathBuf, sync::Arc, time::Duration,
+};
+use transport::http_client::parse_http_url;
 
 const AUTHZ_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 
-struct AuthOpts {
-    username: String,
-    password: Option<String>,
-    password_env: Option<String>,
-    password_file: Option<PathBuf>,
-    cookie: Option<String>,
-    csrf: Option<String>,
-}
+const AUTHZ_USAGE: &str = "Usage:
+  gamja authz apply -f <manifest> [--validate] [--dry-run] [--addr <http://host:8084>] [--token <tok>]
+  gamja authz explain [--role <arn> | --principal <arn>] [--session-name <name>] --action <act> --resource <arn> [--source-ip <ip>] [--secure-transport <true|false>] [--tag k=v]... [--claim k=v]...
 
-impl Default for AuthOpts {
-    fn default() -> Self {
-        Self {
-            username: "admin".to_owned(),
-            password: None,
-            password_env: None,
-            password_file: None,
-            cookie: None,
-            csrf: None,
-        }
-    }
-}
+Target Flags:
+  --controller <https://host:7443> --pki-dir <dir>   Cluster mTLS via controller discovery (GAMJA_CONTROLLER)
+  --agent <host:port> --tls-dir <dir>                Direct agent :7000 mTLS (GAMJA_AGENT)
+  --addr <http://host:8084>                          gamja-id IAM API for `apply` via AWS SigV4 or --token (GAMJA_ID_VAULT_URL)";
 
 /// Dispatch `gamja authz <apply|explain>`.
 pub fn run(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
     let [sub, rest @ ..] = args else {
-        return Err(Error::InvalidArgument(
-            "usage: gamja authz <apply -f <file> [--validate] [--dry-run] | explain --action <act> --resource <arn> [--role <role_arn>]>".into(),
-        ));
+        return Err(Error::InvalidArgument(AUTHZ_USAGE.into()));
     };
     let Some(sub_str) = sub.to_str() else {
         return Err(Error::InvalidArgument("subcommand must be UTF-8".into()));
     };
+    if matches!(sub_str, "--help" | "-h" | "help") {
+        println!("{AUTHZ_USAGE}");
+        return Ok(());
+    }
     match sub_str {
         "apply" => run_apply(conn, rest, format),
         "explain" => run_explain(conn, rest, format),
@@ -58,177 +63,141 @@ pub fn run(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> R
     }
 }
 
-fn parse_auth_flag(flag: &str, cursor: &mut ArgCursor<'_>, auth: &mut AuthOpts) -> Result<bool> {
-    match flag {
-        "--username" => auth.username = cursor.next_string("--username requires a value")?,
-        "--password" => auth.password = Some(cursor.next_string("--password requires a value")?),
-        "--password-env" => {
-            auth.password_env =
-                Some(cursor.next_string("--password-env requires a variable name")?);
-        }
-        "--password-file" => {
-            auth.password_file = Some(cursor.next_path("--password-file requires a path")?);
-        }
-        "--cookie" => auth.cookie = Some(cursor.next_string("--cookie requires a session cookie")?),
-        "--csrf" => auth.csrf = Some(cursor.next_string("--csrf requires a CSRF token")?),
-        _ => return Ok(false),
-    }
-    Ok(true)
-}
-
-fn resolve_client(conn: &ConnectionFlags, auth: &AuthOpts) -> Result<CliSessionClient> {
-    let raw_url = conn
-        .console_url
-        .as_deref()
-        .map(str::to_owned)
-        .or_else(|| env_non_empty(model::env::CONSOLE))
-        .ok_or_else(|| {
-            Error::InvalidArgument("set --console <url> or GAMJA_CONSOLE for gamja authz".into())
-        })?;
-    let cookie = auth
-        .cookie
-        .clone()
-        .or_else(|| env_non_empty("GAMJA_AUTHZ_COOKIE"));
-    let csrf = auth
-        .csrf
-        .clone()
-        .or_else(|| env_non_empty("GAMJA_AUTHZ_CSRF"));
-    if cookie.is_some() && csrf.is_some() {
-        return CliSessionClient::builder(raw_url)
-            .cookie(cookie)
-            .csrf_token(csrf)
-            .timeout(AUTHZ_HTTP_TIMEOUT)
-            .build();
-    }
-
-    let pw = if let Some(p) = &auth.password {
-        p.clone()
-    } else if let Some(env_name) = &auth.password_env {
-        std::env::var(env_name)
-            .map_err(|_| Error::InvalidArgument("password env var missing".into()))?
-    } else if let Some(path) = &auth.password_file {
-        model::fs::read_text(path, 4096)?.trim().to_owned()
-    } else if let Some(env_pw) = env_non_empty(model::env::CONSOLE_PASSWORD) {
-        env_pw
-    } else {
-        return Err(Error::InvalidArgument(
-            "provide --cookie/--csrf or --password/--password-env/--password-file".into(),
-        ));
-    };
-
-    CliSessionClient::builder(raw_url)
-        .username(Some(auth.username.clone()))
-        .password(Some(SecretString::new(pw)))
-        .timeout(AUTHZ_HTTP_TIMEOUT)
-        .build()
-}
-
 #[derive(Serialize)]
 struct ApplySummary {
     namespaces_applied: usize,
     policies_applied: usize,
     roles_applied: usize,
     resource_policies_applied: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skipped_unchanged: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    epoch: Option<u64>,
     dry_run: bool,
     warnings: Vec<Value>,
+}
+
+fn validate_and_lint_manifest(manifest: &AuthzManifest, strict: bool) -> Result<Vec<Value>> {
+    let mut warnings = Vec::new();
+    for ns in &manifest.namespaces {
+        validate_namespace(&ns.namespace)?;
+        if let Some(boundary) = &ns.boundary_policy {
+            let json = boundary.to_json_string()?;
+            lint_one(&json, PolicyKind::Boundary, strict, &mut warnings)?;
+        }
+    }
+    for pol in &manifest.policies {
+        validate_namespace(&pol.namespace)?;
+        validate_policy_name(&pol.name)?;
+        let json = pol.policy.to_json_string()?;
+        lint_one(&json, PolicyKind::Managed, strict, &mut warnings)?;
+    }
+    for role in &manifest.roles {
+        validate_namespace(&role.namespace)?;
+        validate_role_name(&role.name)?;
+        let trust = role.trust_policy.to_json_string()?;
+        lint_one(&trust, PolicyKind::RoleTrust, strict, &mut warnings)?;
+        if let Some(inline) = &role.inline_policy {
+            let json = inline.to_json_string()?;
+            lint_one(&json, PolicyKind::Inline, strict, &mut warnings)?;
+        }
+    }
+    for rp in &manifest.resource_policies {
+        validate_namespace(&rp.authoring_namespace)?;
+        let json = rp.policy.to_json_string()?;
+        lint_one(&json, PolicyKind::Resource, strict, &mut warnings)?;
+    }
+    Ok(warnings)
+}
+
+fn lint_one(
+    policy_json: &str,
+    kind: PolicyKind,
+    strict: bool,
+    warnings: &mut Vec<Value>,
+) -> Result<()> {
+    let _ = compile_policy(policy_json, kind)?;
+    let report = lint_policy(policy_json, kind);
+    for issue in report.issues {
+        if strict && issue.severity == LintSeverity::Error {
+            return Err(Error::InvalidArgument(
+                format!("policy lint error ({}): {}", issue.code, issue.message).into(),
+            ));
+        }
+        warnings.push(serde_json::to_value(issue).map_err(Error::backend)?);
+    }
+    Ok(())
 }
 
 fn run_apply(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
     let mut file_path: Option<PathBuf> = None;
     let mut validate = false;
     let mut dry_run = false;
-    let mut auth = AuthOpts::default();
+    let mut id_vault_addr: Option<String> = None;
+    let mut token = conn.token.clone();
     let mut cursor = ArgCursor::new(args);
     while let Some(flag) = cursor.next_flag()? {
-        if parse_auth_flag(flag, &mut cursor, &mut auth)? {
-            continue;
-        }
         match flag {
+            "--help" | "-h" => {
+                println!("{AUTHZ_USAGE}");
+                return Ok(());
+            }
             "-f" | "--file" => file_path = Some(cursor.next_path("-f/--file requires a path")?),
             "--validate" => validate = true,
             "--dry-run" => dry_run = true,
+            "--addr" | "--id-vault-url" => {
+                id_vault_addr = Some(cursor.next_string("--addr requires an HTTP/HTTPS URL")?);
+            }
+            "--token" => token = Some(cursor.next_string("--token requires a value")?),
             _ => return Err(Error::InvalidArgument("unknown authz apply flag".into())),
         }
     }
     let path = file_path
         .ok_or_else(|| Error::InvalidArgument("missing required `-f <manifest>`".into()))?;
     let manifest = AuthzManifest::from_file(&path)?;
+    let warnings = validate_and_lint_manifest(&manifest, validate)?;
 
-    let client = resolve_client(conn, &auth)?;
-    let mut query_parts = Vec::new();
-    if validate {
-        query_parts.push("validate=true");
+    if conn.has_controller() || conn.has_agent() {
+        let pool = conn.connect_agent_pool()?;
+        let store = AuthzStore::new(pool.platform_tables(), AuthzQuotas::default())?;
+        if dry_run {
+            let epoch = store.epoch()?;
+            return format.present(&ApplySummary {
+                namespaces_applied: manifest.namespaces.len(),
+                policies_applied: manifest.policies.len(),
+                roles_applied: manifest.roles.len(),
+                resource_policies_applied: manifest.resource_policies.len(),
+                skipped_unchanged: None,
+                epoch: Some(epoch),
+                dry_run: true,
+                warnings,
+            });
+        }
+        let report = apply_manifest(&store, &ActorAuthority::root(), manifest)?;
+        return format.present(&ApplySummary {
+            namespaces_applied: report.namespaces_applied,
+            policies_applied: report.policies_applied,
+            roles_applied: report.roles_applied,
+            resource_policies_applied: report.resource_policies_applied,
+            skipped_unchanged: Some(report.skipped_unchanged),
+            epoch: Some(report.epoch),
+            dry_run: false,
+            warnings,
+        });
     }
-    if dry_run {
-        query_parts.push("dry_run=true");
-    }
-    let suffix = if query_parts.is_empty() {
-        String::new()
-    } else {
-        format!("?{}", query_parts.join("&"))
-    };
 
-    let mut warnings = Vec::new();
-    for ns in &manifest.namespaces {
-        let payload = serde_json::json!({
-            "display_name": ns.display_name,
-            "description": ns.description,
-            "boundary_policy_json": ns.boundary_policy.as_ref().map(PolicyDocInput::to_json_string).transpose()?,
-        });
-        let reply = put_json(
-            &client,
-            &format!("/auth/v1/authz/namespaces/{}{suffix}", ns.namespace),
-            &payload,
-        )?;
-        collect_warnings(&reply, &mut warnings);
-    }
-    for pol in &manifest.policies {
-        let payload = serde_json::json!({
-            "description": pol.description,
-            "policy_json": pol.policy.to_json_string()?,
-        });
-        let reply = put_json(
-            &client,
-            &format!(
-                "/auth/v1/authz/policies/{}/{}{suffix}",
-                pol.namespace, pol.name
-            ),
-            &payload,
-        )?;
-        collect_warnings(&reply, &mut warnings);
-    }
-    for role in &manifest.roles {
-        let payload = serde_json::json!({
-            "description": role.description,
-            "trust_policy_json": role.trust_policy.to_json_string()?,
-            "attached_policies": role.attached_policies,
-            "inline_policy_json": role.inline_policy.as_ref().map(PolicyDocInput::to_json_string).transpose()?,
-            "permission_boundary": role.permission_boundary,
-            "max_session_secs": role.max_session_secs,
-            "allow_console_admin": role.allow_console_admin,
-            "enabled": role.enabled,
-        });
-        let reply = put_json(
-            &client,
-            &format!(
-                "/auth/v1/authz/roles/{}/{}{suffix}",
-                role.namespace, role.name
-            ),
-            &payload,
-        )?;
-        collect_warnings(&reply, &mut warnings);
-    }
-    for rp in &manifest.resource_policies {
-        let payload = serde_json::json!({
-            "authoring_namespace": rp.authoring_namespace,
-            "policy_json": rp.policy.to_json_string()?,
-        });
-        let reply = put_json(
-            &client,
-            &format!("/auth/v1/authz/resource-policies/s3/{}{suffix}", rp.bucket),
-            &payload,
-        )?;
-        collect_warnings(&reply, &mut warnings);
+    let resolved_addr = id_vault_addr
+        .or_else(|| env_non_empty(model::env::ID_VAULT_URL))
+        .or_else(|| env_non_empty(model::env::VAULT_ADDR))
+        .ok_or_else(|| {
+            Error::InvalidArgument(
+                "gamja authz apply requires --controller <https://host:7443> --pki-dir <dir> (GAMJA_CONTROLLER), --agent <host:port> --tls-dir <dir> (GAMJA_AGENT), or --addr <http://host:8084> (GAMJA_ID_VAULT_URL)"
+                    .into(),
+            )
+        })?;
+
+    if !dry_run {
+        apply_via_id_vault(&resolved_addr, token.as_deref(), &manifest)?;
     }
 
     format.present(&ApplySummary {
@@ -236,14 +205,111 @@ fn run_apply(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) ->
         policies_applied: manifest.policies.len(),
         roles_applied: manifest.roles.len(),
         resource_policies_applied: manifest.resource_policies.len(),
+        skipped_unchanged: None,
+        epoch: None,
         dry_run,
         warnings,
     })
 }
 
-fn collect_warnings(reply: &Value, warnings: &mut Vec<Value>) {
-    if let Some(arr) = reply.get("warnings").and_then(Value::as_array) {
-        warnings.extend(arr.iter().cloned());
+fn apply_via_id_vault(addr: &str, token: Option<&str>, manifest: &AuthzManifest) -> Result<()> {
+    let origin = origin_of(addr)?;
+    let path = "/v1/sys/authz/manifest";
+    let url = format!("{origin}{path}");
+    let body = serde_json::to_vec(manifest).map_err(Error::backend)?;
+
+    let effective_token = token
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| env_non_empty(model::env::VAULT_TOKEN));
+
+    let resp = if let Some(tok) = effective_token {
+        http_request(
+            "POST",
+            &url,
+            &[
+                ("Content-Type", "application/json"),
+                ("X-Vault-Token", tok.as_str()),
+            ],
+            &body,
+            AUTHZ_HTTP_TIMEOUT,
+        )?
+    } else {
+        let access_key = env_non_empty("AWS_ACCESS_KEY_ID").ok_or_else(|| {
+            Error::InvalidArgument(
+                "gamja-id authz apply requires AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY (SigV4) or --token/GAMJA_VAULT_TOKEN"
+                    .into(),
+            )
+        })?;
+        let secret_key = env_non_empty("AWS_SECRET_ACCESS_KEY").ok_or_else(|| {
+            Error::InvalidArgument(
+                "gamja-id authz apply requires AWS_SECRET_ACCESS_KEY for SigV4 signing".into(),
+            )
+        })?;
+        let session_token = env_non_empty("AWS_SESSION_TOKEN");
+        let region = env_non_empty("AWS_REGION")
+            .or_else(|| env_non_empty("AWS_DEFAULT_REGION"))
+            .unwrap_or_else(|| "us-east-1".to_owned());
+        let parsed = parse_http_url(&url)?;
+        let host = parsed.authority;
+        let amz_date = model::time::format_amz_date_utc(model::time::now_secs());
+        let payload_hash = sha256_hex(&body);
+
+        let mut signed_headers: Vec<(&str, &str)> = vec![
+            ("host", host.as_str()),
+            (
+                contracts::headers::amz::CONTENT_SHA256,
+                payload_hash.as_str(),
+            ),
+            (contracts::headers::amz::DATE, amz_date.as_str()),
+        ];
+        if let Some(st) = session_token.as_deref() {
+            signed_headers.push((contracts::headers::amz::SECURITY_TOKEN, st));
+        }
+        signed_headers.sort_by_key(|(k, _)| *k);
+
+        let authorization = sign_v4(
+            SigV4Credentials {
+                access_key: &access_key,
+                secret_key: &secret_key,
+                region: &region,
+                service: "iam",
+            },
+            "POST",
+            path,
+            "",
+            &signed_headers,
+            &amz_date,
+            &payload_hash,
+        );
+
+        let mut hdrs: Vec<(&str, &str)> = vec![
+            ("Content-Type", "application/json"),
+            ("X-Amz-Date", &amz_date),
+            ("X-Amz-Content-Sha256", &payload_hash),
+            ("Authorization", &authorization),
+        ];
+        if let Some(st) = session_token.as_deref() {
+            hdrs.push(("X-Amz-Security-Token", st));
+        }
+        http_request("POST", &url, &hdrs, &body, AUTHZ_HTTP_TIMEOUT)?
+    };
+
+    match resp.status {
+        200..=299 => Ok(()),
+        401 | 403 => Err(Error::Unauthorized),
+        404 => Err(Error::NotFound),
+        409 => Err(Error::Conflict(
+            String::from_utf8_lossy(&resp.body).into_owned().into(),
+        )),
+        400 => Err(Error::InvalidArgument(
+            String::from_utf8_lossy(&resp.body).into_owned().into(),
+        )),
+        status => Err(Error::backend_message(format!(
+            "gamja-id returned HTTP {status}: {}",
+            String::from_utf8_lossy(&resp.body)
+        ))),
     }
 }
 
@@ -253,17 +319,17 @@ fn run_explain(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) 
     let mut session_name: Option<String> = None;
     let mut action: Option<String> = None;
     let mut resource: Option<String> = None;
-    let mut source_ip: Option<std::net::IpAddr> = None;
+    let mut source_ip: Option<IpAddr> = None;
     let mut secure_transport: Option<bool> = None;
     let mut tags = BTreeMap::new();
     let mut claims: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut auth = AuthOpts::default();
     let mut cursor = ArgCursor::new(args);
     while let Some(flag) = cursor.next_flag()? {
-        if parse_auth_flag(flag, &mut cursor, &mut auth)? {
-            continue;
-        }
         match flag {
+            "--help" | "-h" => {
+                println!("{AUTHZ_USAGE}");
+                return Ok(());
+            }
             "--role" | "--role-arn" => {
                 role_arn = Some(cursor.next_string("--role requires an ARN")?);
             }
@@ -310,49 +376,34 @@ fn run_explain(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) 
     let action = action.ok_or_else(|| Error::InvalidArgument("missing --action".into()))?;
     let resource = resource.ok_or_else(|| Error::InvalidArgument("missing --resource".into()))?;
 
-    let client = resolve_client(conn, &auth)?;
-    let payload = serde_json::json!({
-        "role_arn": role_arn,
-        "principal_arn": principal_arn,
-        "session_name": session_name,
-        "action": action,
-        "resource": resource,
-        "source_ip": source_ip,
-        "secure_transport": secure_transport,
-        "tags": tags,
-        "claims": claims,
-    });
-    let resp = client.post_json("/auth/v1/authz/explain", &payload)?;
-    let val = parse_http_reply(resp.status, &resp.body)?;
-    format.present(&val)
-}
-
-fn put_json<T: Serialize>(
-    client: &CliSessionClient,
-    path_and_query: &str,
-    payload: &T,
-) -> Result<Value> {
-    let resp = client.put_json(path_and_query, payload)?;
-    parse_http_reply(resp.status, &resp.body)
-}
-
-fn parse_http_reply(status: u16, body: &[u8]) -> Result<Value> {
-    match status {
-        200..=299 => serde_json::from_slice(body)
-            .map_err(|_| Error::Corruption("invalid authz HTTP JSON response".into())),
-        401 | 403 => Err(Error::Unauthorized),
-        404 => Err(Error::NotFound),
-        409 => Err(Error::Conflict(
-            String::from_utf8_lossy(body).into_owned().into(),
+    let pool = conn.connect_agent_pool()?;
+    let store = Arc::new(AuthzStore::new(
+        pool.platform_tables(),
+        AuthzQuotas::default(),
+    )?);
+    let authorizer = Authorizer::new(
+        store,
+        Arc::new(QuarantineSet::default()),
+        Arc::new(DenialEmitter::new(
+            Duration::from_secs(DEFAULT_DENIAL_EVENT_TTL_SECS),
+            None,
         )),
-        400 => Err(Error::InvalidArgument(
-            String::from_utf8_lossy(body).into_owned().into(),
-        )),
-        _ => Err(Error::backend_message(format!(
-            "authz server returned HTTP {status}: {}",
-            String::from_utf8_lossy(body)
-        ))),
-    }
+        DEFAULT_SECURITY_MAX_STALENESS_SECS.saturating_mul(1000),
+        DEFAULT_EFFECTIVE_CACHE_BYTES,
+    );
+    let principal = resolve_explain_principal(
+        None,
+        role_arn.as_deref(),
+        principal_arn.as_deref(),
+        session_name.as_deref(),
+        tags,
+        claims,
+    )?;
+    let mut req = AuthzRequest::new(&action, &resource);
+    req.source_ip = source_ip;
+    req.secure_transport = secure_transport;
+    let explained = authorizer.explain(&principal, &req)?;
+    format.present(&explained)
 }
 
 #[cfg(test)]
@@ -377,7 +428,7 @@ namespaces:
 policies:
   - namespace: analytics
     name: read-data
-    policy_json:
+    policy:
       Version: "2012-10-17"
       Statement:
         - Effect: Allow
@@ -387,7 +438,7 @@ roles:
   - namespace: analytics
     name: runner
     max_session_secs: 600
-    trust_policy_json:
+    trust_policy:
       Version: "2012-10-17"
       Statement:
         - Effect: Allow
@@ -401,41 +452,35 @@ roles:
         assert_eq!(parsed.policies.len(), 1);
         assert_eq!(parsed.roles.len(), 1);
         assert_eq!(parsed.roles[0].max_session_secs, 600);
+        let warnings = validate_and_lint_manifest(&parsed, true)?;
+        assert_eq!(warnings.len(), 1, "unexpected warnings: {warnings:?}");
+        assert_eq!(warnings[0]["code"], "unconditional_wildcard_principal");
         Ok(())
     }
 
     #[test]
-    fn cli_apply_and_explain_send_expected_http_requests() -> Result<()> {
+    fn id_vault_apply_posts_manifest_with_vault_token() -> Result<()> {
         use parking_lot::Mutex;
         use std::io::{Read, Write};
         use std::net::TcpListener;
-        use std::sync::Arc;
 
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let addr = listener.local_addr()?;
-        let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
         let seen_srv = Arc::clone(&seen);
 
-        // Expect 4 requests: PUT namespace, PUT policy, PUT role, POST explain.
         let srv = std::thread::spawn(move || {
-            for _ in 0..4 {
-                if let Ok((mut stream, _)) = listener.accept() {
-                    let mut buf = [0_u8; 8192];
-                    let n = stream.read(&mut buf).unwrap_or(0);
-                    let req_head = String::from_utf8_lossy(&buf[..n])
-                        .lines()
-                        .next()
-                        .unwrap_or("")
-                        .to_owned();
-                    seen_srv.lock().push(req_head);
-                    let body = br#"{"decision":"allow","warnings":[]}"#;
-                    let reply = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    );
-                    let _ = stream.write_all(reply.as_bytes());
-                    let _ = stream.write_all(body);
-                }
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0_u8; 8192];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                *seen_srv.lock() = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let body = br#"{"applied":true}"#;
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(reply.as_bytes());
+                let _ = stream.write_all(body);
             }
         });
 
@@ -469,10 +514,7 @@ roles:
             None,
         )?;
 
-        let conn = ConnectionFlags {
-            console_url: Some(format!("http://{addr}")),
-            ..Default::default()
-        };
+        let conn = ConnectionFlags::default();
         run(
             &conn,
             &[
@@ -480,38 +522,25 @@ roles:
                 OsString::from("-f"),
                 tmp.path().as_os_str().to_os_string(),
                 OsString::from("--validate"),
-                OsString::from("--cookie"),
-                OsString::from("gamja_session=test"),
-                OsString::from("--csrf"),
-                OsString::from("csrf-1"),
-            ],
-            OutputFormat::Json,
-        )?;
-        run(
-            &conn,
-            &[
-                OsString::from("explain"),
-                OsString::from("--role"),
-                OsString::from("arn:gamja:iam::app:role/runner"),
-                OsString::from("--action"),
-                OsString::from("s3:GetObject"),
-                OsString::from("--resource"),
-                OsString::from("arn:aws:s3:::app/k"),
-                OsString::from("--cookie"),
-                OsString::from("gamja_session=test"),
-                OsString::from("--csrf"),
-                OsString::from("csrf-1"),
+                OsString::from("--addr"),
+                OsString::from(format!("http://{addr}")),
+                OsString::from("--token"),
+                OsString::from("vault-root-tok"),
             ],
             OutputFormat::Json,
         )?;
         srv.join().expect("server thread");
 
-        let recorded = seen.lock();
-        assert_eq!(recorded.len(), 4);
-        assert!(recorded[0].starts_with("PUT /auth/v1/authz/namespaces/app?validate=true"));
-        assert!(recorded[1].starts_with("PUT /auth/v1/authz/policies/app/ro?validate=true"));
-        assert!(recorded[2].starts_with("PUT /auth/v1/authz/roles/app/runner?validate=true"));
-        assert!(recorded[3].starts_with("POST /auth/v1/authz/explain"));
+        let req = seen.lock().clone();
+        assert!(
+            req.starts_with("POST /v1/sys/authz/manifest HTTP/1.1"),
+            "{req}"
+        );
+        assert!(
+            req.to_ascii_lowercase()
+                .contains("x-vault-token: vault-root-tok"),
+            "{req}"
+        );
         Ok(())
     }
 }

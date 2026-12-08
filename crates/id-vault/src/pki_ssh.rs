@@ -21,7 +21,7 @@ use zeroize::Zeroizing;
 const PK_PKI_CA: &str = "PKI#CA#";
 const PK_SSH_CA: &str = "SSH#CA#";
 const SK_META: &str = "META";
-const SYSTEM_TENANT: &str = "__system__";
+use crate::tables::SYSTEM_TENANT;
 const DEFAULT_PKI_TTL_SECS: u64 = 24 * 3600;
 const DEFAULT_SSH_TTL_SECS: u64 = 8 * 3600;
 

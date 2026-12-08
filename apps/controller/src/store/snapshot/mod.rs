@@ -17,8 +17,9 @@ pub(in crate::store) use security::SecuritySnapshotDelta;
 pub(in crate::store) use topology::TopologySnapshotDelta;
 use topology::{EphemeralDeltaRing, TopologySnapshot};
 
-use super::{catchup::CatchupLog, commands::RaftMeta};
+use super::{commands::RaftMeta, replication::log_last_cursor};
 use contracts::ops::ClusterFeatureGate;
+use replication::CatchupLog;
 
 pub fn default_cluster_feature_gate() -> ClusterFeatureGate {
     ClusterFeatureGate {
@@ -67,8 +68,8 @@ impl ControllerReadSnapshot {
     pub(in crate::store) fn with_cursor_and_meta(&self, meta: &RaftMeta, log: &CatchupLog) -> Self {
         let mut next = self.clone();
         next.topology.meta = meta.clone();
-        next.topology.last_cursor = log.last_cursor(meta.applied_order, meta.applied_term);
-        next.topology.earliest_order = log.earliest_order();
+        next.topology.last_cursor = log_last_cursor(log, meta.applied_order, meta.applied_term);
+        next.topology.earliest_order = log.earliest_retained_order();
         next
     }
 

@@ -13,18 +13,19 @@ pub(crate) use pin_cache::{
 };
 #[cfg(test)]
 pub(crate) use pin_cache::{STATE_ABSENT, STATE_PRESENT, STATE_UNKNOWN};
+pub(crate) use query::has_scoped_branch_snap;
 pub(super) use query::{
     has_active_child_branch_snap, read_internal_state_snap, read_main_last_write_gen_snap,
 };
 
-use super::{
-    commit::{BranchDurabilityBridge, NoopBranchBridge, PoolApprovalBranchBridge},
-    overlay::BranchOverlayView,
-};
+use super::overlay::BranchOverlayView;
 use crate::approval::Runtime;
-use contracts::branch::{
-    AsOfPoint, BranchDiffEntry, BranchId, BranchPort, BranchRef, BranchScope, CreateBranchReq,
-    DeleteBranchReq, DiffBranchReq, MergeBranchReq, MergeReport,
+use contracts::{
+    branch::{
+        AsOfPoint, BranchDiffEntry, BranchId, BranchPort, BranchRef, BranchScope, CreateBranchReq,
+        DeleteBranchReq, DiffBranchReq, MergeBranchReq, MergeReport,
+    },
+    storage::{KvDurabilityPort, NoopKvDurabilityPort},
 };
 use model::{Result, time::now_ms};
 use std::sync::Arc;
@@ -35,23 +36,23 @@ use volume::Store;
 pub struct BranchStore {
     store: Arc<Store>,
     pin_cache: Arc<BranchPinPresenceCache>,
-    bridge: Arc<dyn BranchDurabilityBridge>,
+    bridge: Arc<dyn KvDurabilityPort>,
     clock_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
 
 impl BranchStore {
     /// Open a branch store over an existing `volume::Store` using system wall-clock milliseconds.
     pub fn new(store: Arc<Store>) -> Self {
-        Self::with_bridge(store, Arc::new(NoopBranchBridge))
+        Self::with_bridge(store, Arc::new(NoopKvDurabilityPort))
     }
 
     /// Open a branch store wired to `pool::approval::Runtime` for Tier-1 fencing and replication.
     pub fn with_runtime(store: Arc<Store>, runtime: Arc<Runtime>) -> Self {
-        Self::with_bridge(store, Arc::new(PoolApprovalBranchBridge::new(runtime)))
+        Self::with_bridge(store, runtime)
     }
 
-    /// Open a branch store with an explicit [`BranchDurabilityBridge`].
-    pub fn with_bridge(store: Arc<Store>, bridge: Arc<dyn BranchDurabilityBridge>) -> Self {
+    /// Open a branch store with an explicit [`KvDurabilityPort`].
+    pub fn with_bridge(store: Arc<Store>, bridge: Arc<dyn KvDurabilityPort>) -> Self {
         let pin_cache = pin_cache::for_store(store.id());
         Self {
             store,
@@ -67,20 +68,20 @@ impl BranchStore {
         Self {
             store,
             pin_cache,
-            bridge: Arc::new(NoopBranchBridge),
+            bridge: Arc::new(NoopKvDurabilityPort),
             clock_ms,
         }
     }
 
-    /// Attach a [`BranchDurabilityBridge`] (builder-style).
-    pub fn with_durability(mut self, bridge: Arc<dyn BranchDurabilityBridge>) -> Self {
+    /// Attach a [`KvDurabilityPort`] (builder-style).
+    pub fn with_durability(mut self, bridge: Arc<dyn KvDurabilityPort>) -> Self {
         self.bridge = bridge;
         self
     }
 
     /// Attach a `pool::approval::Runtime` for Tier-1 fencing and replication (builder-style).
     pub fn with_approval_runtime(self, runtime: Arc<Runtime>) -> Self {
-        self.with_durability(Arc::new(PoolApprovalBranchBridge::new(runtime)))
+        self.with_durability(runtime)
     }
 
     /// Borrow the underlying `volume::Store`.
@@ -88,8 +89,8 @@ impl BranchStore {
         &self.store
     }
 
-    /// Borrow the configured [`BranchDurabilityBridge`].
-    pub(super) fn bridge(&self) -> &dyn BranchDurabilityBridge {
+    /// Borrow the configured [`KvDurabilityPort`].
+    pub(super) fn bridge(&self) -> &dyn KvDurabilityPort {
         self.bridge.as_ref()
     }
 

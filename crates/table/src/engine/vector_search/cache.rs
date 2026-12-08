@@ -175,22 +175,22 @@ impl CachedSpfreshIndex {
         let mut slab_ptrs = Vec::new();
         for list_id in missing {
             let list_key = keys::vec_list_extent_key(table_id, vidx_id, list_id)?;
-            let Some(raw_list_val) = snap.get(&list_key)? else {
+            let Some(payload) = snap.get_with(&list_key, |raw_list_val| {
+                Ok(match raw_list_val.first().copied() {
+                    Some(ROW_TAG_SLAB) => {
+                        let idx = slab_ptrs.len();
+                        slab_ptrs.push(ExtentPtr::decode(&raw_list_val[1..])?);
+                        PendingListPayload::Slab(idx)
+                    }
+                    Some(ROW_TAG_SLAB_MULTI) => PendingListPayload::Multi(raw_list_val.to_vec()),
+                    _ => PendingListPayload::Inline(raw_list_val.to_vec()),
+                })
+            })?
+            else {
                 continue;
             };
             let raw_key = keys::vec_raw_extent_key(table_id, vidx_id, list_id)?;
-            let raw_stored = snap.get(&raw_key)?.map(|v| v.as_slice().to_vec());
-            let payload = match raw_list_val.first().copied() {
-                Some(ROW_TAG_SLAB) => {
-                    let idx = slab_ptrs.len();
-                    slab_ptrs.push(ExtentPtr::decode(&raw_list_val[1..])?);
-                    PendingListPayload::Slab(idx)
-                }
-                Some(ROW_TAG_SLAB_MULTI) => {
-                    PendingListPayload::Multi(raw_list_val.as_slice().to_vec())
-                }
-                _ => PendingListPayload::Inline(raw_list_val.as_slice().to_vec()),
-            };
+            let raw_stored = snap.get_with(&raw_key, |v| Ok(v.to_vec()))?;
             meta.push(PendingListMeta {
                 list_id,
                 payload,

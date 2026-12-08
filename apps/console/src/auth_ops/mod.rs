@@ -16,8 +16,7 @@ pub use backend::AuthConfigBackend;
 
 use auth::{
     Authority, ExternalAuthState, OidcConfig, RedactedOidcSnapshot, RedactedSamlSnapshot,
-    RedactedScimSnapshot, RedactedSnapshot, RedactedWorkloadOidcSnapshot, ScimConfig,
-    WorkloadOidcConfig, parse_saml_idp_metadata_xml,
+    RedactedScimSnapshot, RedactedSnapshot, ScimConfig, parse_saml_idp_metadata_xml,
 };
 use backend::{AuthSecretCache, ControllerAuthConfigBackend, UnavailableAuthConfigBackend};
 use contracts::{
@@ -25,7 +24,7 @@ use contracts::{
     ops::{
         ExternalAuthConfig, ExternalAuthRuntimeConfig, ExternalAuthUpsertReq, OidcDiscoveryTestReq,
         OidcDiscoveryTestResp, OidcExternalAuthConfig, OidcPreset, SamlExternalAuthConfig,
-        ScimExternalAuthConfig, ScimRotateTokenResp, WorkloadOidcIssuerConfig,
+        ScimExternalAuthConfig, ScimRotateTokenResp,
     },
 };
 use model::{Error, Result};
@@ -147,21 +146,14 @@ impl ConsoleAuthService {
 
     pub async fn get_config(&self) -> Result<ExternalAuthConfig> {
         let mut cfg = self.backend.get_config().await?;
-        if cfg.updated_at_ms == 0
-            && !cfg.oidc.enabled
-            && !cfg.saml.enabled
-            && !cfg.scim.enabled
-            && cfg.workload_oidc_issuers.is_empty()
-        {
+        let issuers = self.authority.list_workload_oidc_issuers().await?;
+        if cfg.updated_at_ms == 0 && !cfg.oidc.enabled && !cfg.saml.enabled && !cfg.scim.enabled {
             let active = self.authority.active_external_auth();
-            if active.oidc.is_some()
-                || active.saml.is_some()
-                || active.scim.enabled
-                || !active.workload_oidc.is_empty()
-            {
+            if active.oidc.is_some() || active.saml.is_some() || active.scim.enabled {
                 cfg = build_config_from_authority(&active, &self.public_origin);
             }
         }
+        cfg.workload_oidc_issuers = issuers;
         self.apply_endpoints(&mut cfg);
         Ok(cfg)
     }
@@ -172,6 +164,10 @@ impl ConsoleAuthService {
     ) -> Result<ExternalAuthConfig> {
         let _gate = self.sync_gate.lock().await;
         req.validate()?;
+        let incoming_workload_issuers = auth::oidc::validate_workload_issuer_list(
+            &req.workload_oidc_issuers,
+            self.allow_insecure_loopback,
+        )?;
         let incoming_secret = req
             .oidc
             .client_secret
@@ -203,30 +199,29 @@ impl ConsoleAuthService {
         scim_cfg.enabled = req.scim.enabled;
         scim_cfg.static_bearer_token = current_scim_token.clone();
 
-        let workload_oidc = req
-            .workload_oidc_issuers
-            .iter()
-            .map(WorkloadOidcConfig::try_from)
-            .collect::<Result<Vec<_>>>()?;
-
         let next_state = ExternalAuthState {
             oidc: oidc_cfg,
             saml: saml_cfg,
             scim: scim_cfg,
-            workload_oidc,
         };
         next_state.validate(self.allow_insecure_loopback)?;
 
-        // Restore incoming secret into request for backend persistence.
+        // Restore incoming secret into request for backend persistence; workload OIDC issuers
+        // are persisted solely in canonical `_gamja.idp.oidc` (never duplicated in Controller Raft).
         req.oidc.client_secret = incoming_secret
             .as_ref()
             .map(|s| SecretString::new(s.as_str()));
+        req.workload_oidc_issuers.clear();
 
         let mut saved = self
             .backend
             .upsert_config(req, effective_secret.clone())
             .await?;
 
+        let saved_issuers = self
+            .authority
+            .replace_workload_oidc_issuers(incoming_workload_issuers)
+            .await?;
         self.authority.reload_external_auth(next_state).await?;
         self.secrets.set_oidc_secret(effective_secret.clone());
         *self.last_synced.lock() = Some(ExternalAuthRuntimeConfig {
@@ -238,6 +233,7 @@ impl ConsoleAuthService {
                 .as_deref()
                 .map(|s| SecretString::new(s.as_str())),
         });
+        saved.workload_oidc_issuers = saved_issuers;
         self.apply_endpoints(&mut saved);
         Ok(saved)
     }
@@ -300,16 +296,7 @@ impl ConsoleAuthService {
         let mut scim = ScimConfig::new();
         scim.enabled = cfg.scim.enabled;
         scim.static_bearer_token = scim_token.clone();
-        let state = ExternalAuthState {
-            oidc,
-            saml,
-            scim,
-            workload_oidc: cfg
-                .workload_oidc_issuers
-                .iter()
-                .map(WorkloadOidcConfig::try_from)
-                .collect::<Result<Vec<_>>>()?,
-        };
+        let state = ExternalAuthState { oidc, saml, scim };
         state.validate(self.allow_insecure_loopback)?;
         Ok((state, oidc_secret, scim_token))
     }
@@ -382,7 +369,6 @@ pub(super) fn build_config_from_authority(
                 max_groups: _,
                 max_tokens: _,
             },
-        workload_oidc,
     } = active.redacted_snapshot();
     ExternalAuthConfig {
         oidc: match oidc {
@@ -428,29 +414,7 @@ pub(super) fn build_config_from_authority(
             token_masked: static_bearer_token_masked,
             scim_endpoint: Some(format!("{base}/scim/v2")),
         },
-        workload_oidc_issuers: workload_oidc
-            .into_iter()
-            .map(
-                |RedactedWorkloadOidcSnapshot {
-                     name,
-                     issuer,
-                     audiences,
-                     allowed_algorithms,
-                     jwks_uri_override,
-                     approved_endpoint_origins: _,
-                     cache_ttl_secs: _,
-                     refresh_cooldown_secs: _,
-                     enabled,
-                 }| WorkloadOidcIssuerConfig {
-                    name,
-                    issuer_url: issuer,
-                    audiences,
-                    allowed_algorithms,
-                    jwks_uri_override,
-                    enabled,
-                },
-            )
-            .collect(),
+        workload_oidc_issuers: Vec::new(),
         updated_at_ms: 0,
     }
 }

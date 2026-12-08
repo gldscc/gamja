@@ -5,9 +5,10 @@ use super::{
     AgentSnapshotRuntime, ScheduleEvalContext, SnapshotTickReport, exec::SnapshotCaptureLimits,
 };
 use crate::lifecycle::dataset::{
-    LIFECYCLE_WRITE_WAIT, SCHEDULED_SNAPSHOT_SEALED_BY, scheduled_principal_id,
-    scheduled_snapshot_id, snap_sched_state_key, to_pool_schedule_policy,
+    SCHEDULED_SNAPSHOT_SEALED_BY, scheduled_principal_id, scheduled_snapshot_id,
+    snap_sched_state_key, to_pool_schedule_policy,
 };
+use contracts::storage::{KvBatchOp, encode_tkv1_ops};
 use model::{Error, Result, binary::read_u64_be};
 use pool::{SnapshotRecord, SnapshotScheduleEvaluator, SnapshotSchedulePolicy, WormLockStore};
 
@@ -162,19 +163,20 @@ impl AgentSnapshotRuntime {
         dataset: model::DatasetId,
         schedule_key: &str,
     ) -> Result<Option<ScheduleRunState>> {
-        let storage = self.storage_for_dataset(dataset)?;
+        let store = self.store_for_dataset(dataset)?;
         let key = snap_sched_state_key(schedule_key);
-        let Some(raw) = storage.get(&key)? else {
+        let Some(raw) = store.get(&key)? else {
             return Ok(None);
         };
-        if raw.len() != SNAP_SCHED_STATE_LEN {
+        let bytes = raw.as_slice();
+        if bytes.len() != SNAP_SCHED_STATE_LEN {
             return Err(Error::Corruption(
                 "corrupt snapshot schedule run state".into(),
             ));
         }
         Ok(Some(ScheduleRunState {
-            last_run_ms: read_u64_be(&raw[..8])?,
-            last_window_id: read_u64_be(&raw[8..16])?,
+            last_run_ms: read_u64_be(&bytes[..8])?,
+            last_window_id: read_u64_be(&bytes[8..16])?,
         }))
     }
 
@@ -184,11 +186,15 @@ impl AgentSnapshotRuntime {
         schedule_key: &str,
         state: ScheduleRunState,
     ) -> Result<()> {
-        let storage = self.storage_for_dataset(dataset)?;
+        let shard = self.router.shard_for_dataset_healthy(dataset)?;
         let key = snap_sched_state_key(schedule_key);
         let mut buf = [0u8; SNAP_SCHED_STATE_LEN];
         buf[..8].copy_from_slice(&state.last_run_ms.to_be_bytes());
         buf[8..16].copy_from_slice(&state.last_window_id.to_be_bytes());
-        storage.write_tx_wait(LIFECYCLE_WRITE_WAIT, &mut |tx| tx.put(&key, &buf))
+        let durability = shard.kv_durability();
+        durability.before_write(dataset.0)?;
+        let encoded = encode_tkv1_ops([KvBatchOp::Put(&key, &buf)], 64)?;
+        let _ = durability.commit_kv_ops(dataset.0, &encoded)?;
+        Ok(())
     }
 }

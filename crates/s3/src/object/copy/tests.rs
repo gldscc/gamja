@@ -290,9 +290,13 @@ impl ObjectService for CountingCloneStore {
 }
 
 fn build_gateway(store: Arc<CountingCloneStore>, _dir: &std::path::Path) -> Gateway {
-    let mut cfg = Config::new(crate::test_support::in_memory_persistent_state());
-    cfg.security.buckets.insert("bucket-a".into(), DatasetId(1));
-    cfg.security.buckets.insert("bucket-b".into(), DatasetId(2));
+    let mut cfg = Config::new(
+        crate::test_support::in_memory_persistent_state(),
+        crate::test_support::StaticBucketDirectory::new([
+            ("bucket-a", DatasetId(1)),
+            ("bucket-b", DatasetId(2)),
+        ]),
+    );
     cfg.security.credential_provider =
         Some(crate::test_support::AllowAllTestProvider::arc("ak", "sk"));
     Gateway::new(store, cfg).unwrap()
@@ -325,6 +329,7 @@ fn sample_meta(body: &[u8]) -> ObjectMeta {
         content_encoding: Some("gzip".into()),
         metadata: BTreeMap::from([("orig".into(), "value".into())]),
         modified: 1_700_000_000,
+        sse_kms: None,
         checksums: BTreeMap::new(),
     }
 }

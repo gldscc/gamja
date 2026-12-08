@@ -184,6 +184,8 @@ define_magics! {
     PoolBlockApprovalRef => b"BAR1",
     /// Pool files Tier 1 approval mutation tag (`crates/pool/src/owner/files_approval/range.rs`).
     PoolFilesApproval => b"NFS2",
+    /// Pool multi-shard Tier 1 approval routing envelope (`crates/contracts/src/replication/quorum.rs`).
+    PoolShardRoute => b"GJS1",
     /// Pool native blob stage v2 shared-manifest record (`crates/pool/src/blob/format.rs`).
     PoolBlobStageV2 => b"NBS2",
     /// Pool GC mark bitmap page header (`crates/pool/src/gc/mark/mod.rs`).
@@ -222,6 +224,8 @@ define_magics! {
     RpcResponse => b"GJRPCRSP",
     /// Transport RPC stream envelope header (`crates/transport/src/wire/mod.rs`).
     RpcStream => b"GJRPCSTM",
+    /// Transport `:7000` binary files-stream `FilesError` trailer frame (`crates/transport/src/wire/files.rs`).
+    FilesStreamError => b"GJFE01",
     /// Transport table split wire payload header (`crates/transport/src/wire/table.rs`).
     TransportTableSplitWire => b"GJTBS1",
     /// Branch control `:7000` RPC wire header (`crates/contracts/src/branch_rpc.rs`).
@@ -248,6 +252,8 @@ define_magics! {
     RdbTupleV1 => b"GJRDT1",
     /// RDB sealed binary catalog record header (`crates/rdb/src/catalog/codec.rs`).
     RdbCatalogV1 => b"GJRDC1",
+    /// RDB sealed transactional SQS outbox record header (`crates/rdb/src/mvcc/outbox.rs`).
+    RdbOutboxV1 => b"GJRDO1",
 
     // --- MSA binaries (apps/controller, apps/csi) ---
     /// Controller catchup log frame header (`apps/controller/src/store/catchup.rs`).
@@ -365,7 +371,7 @@ mod tests {
                 "duplicate byte sequence for {magic:?}"
             );
         }
-        assert_eq!(Magic::ALL.len(), 100);
+        assert_eq!(Magic::ALL.len(), 103);
     }
 
     #[test]

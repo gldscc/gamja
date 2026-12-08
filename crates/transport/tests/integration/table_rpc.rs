@@ -561,10 +561,12 @@ fn table_binary_rpc_rbac_memory_reserve_and_metrics() -> Result<()> {
         .prepared
     );
     gw.commit_transact(&CommitTransactReq {
+        table_id: tid,
         tx_id: TransactId([3; 16]),
         partition_id: PartitionId(1),
     })?;
     gw.abort_transact(&AbortTransactReq {
+        table_id: tid,
         tx_id: TransactId([4; 16]),
         partition_id: PartitionId(1),
     })?;

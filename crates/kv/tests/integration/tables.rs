@@ -454,3 +454,102 @@ fn kvt1_registry_wire_codec_and_budget_guards() {
     drop(rngs);
     assert!(denied && st.budget_stats().used_bytes < ret);
 }
+
+#[test]
+fn sharded_multi_table_commits_scale_with_exact_row_counts_and_zero_copy_get_with() {
+    const TABLE_A: TableDefinition<u64, u64> = TableDefinition::new("sharded_a");
+    const TABLE_B: TableDefinition<u64, &str> = TableDefinition::new("sharded_b");
+
+    let root = tempfile::tempdir().unwrap();
+    let (db, store) = db_open(root.path(), true);
+    let db = Arc::new(db);
+
+    // Run 8 concurrent sharded writers across both shared and disjoint tables.
+    std::thread::scope(|s| {
+        for shard in 0..8u64 {
+            let db = Arc::clone(&db);
+            s.spawn(move || {
+                for i in 0..16u64 {
+                    let key = shard * 100 + i;
+                    let tx = db.begin_write_for(shard).unwrap();
+                    if shard % 2 == 0 {
+                        tx.open_table(TABLE_A)
+                            .unwrap()
+                            .insert(key, key * 3)
+                            .unwrap();
+                    } else {
+                        let val = format!("v-{key}");
+                        tx.open_table(TABLE_B)
+                            .unwrap()
+                            .insert(key, val.as_str())
+                            .unwrap();
+                    }
+                    // Also concurrently mutate TABLE_A from all 8 shards to verify per-shard deltas.
+                    tx.open_table(TABLE_A)
+                        .unwrap()
+                        .insert(10_000 + key, key)
+                        .unwrap();
+                    tx.commit().unwrap();
+                }
+            });
+        }
+    });
+
+    // Verify exact row counts and zero-copy `ReadOnlyTable::get_with` across all shards.
+    let rd = db.begin_read().unwrap();
+    let ta = rd.open_table(TABLE_A).unwrap();
+    let tb = rd.open_table(TABLE_B).unwrap();
+    assert_eq!(ta.len().unwrap(), 4 * 16 + 8 * 16);
+    assert_eq!(tb.len().unwrap(), 4 * 16);
+    assert_eq!(ta.get_with(200, |v| Ok(v + 1)).unwrap(), Some(601));
+    assert_eq!(
+        tb.get_with(105, |s| Ok(s.to_owned())).unwrap().as_deref(),
+        Some("v-105")
+    );
+    assert_eq!(tb.get_with(999_999, |s| Ok(s.len())).unwrap(), None);
+    drop((ta, tb, rd));
+
+    // Delete every row via sharded writers and assert Exact Zero Residual (0 rows and 0 delta keys).
+    for shard in 0..8u64 {
+        let tx = db.begin_write_for(shard).unwrap();
+        let mut ta = tx.open_table(TABLE_A).unwrap();
+        let mut tb = tx.open_table(TABLE_B).unwrap();
+        for i in 0..16u64 {
+            let key = shard * 100 + i;
+            if shard % 2 == 0 {
+                assert!(ta.remove(key).unwrap().is_some());
+            } else {
+                assert!(tb.remove(key).unwrap().is_some());
+            }
+            assert!(ta.remove(10_000 + key).unwrap().is_some());
+        }
+        drop((ta, tb));
+        tx.commit().unwrap();
+    }
+
+    let rd = db.begin_read().unwrap();
+    assert_eq!(rd.open_table(TABLE_A).unwrap().len().unwrap(), 0);
+    assert_eq!(rd.open_table(TABLE_B).unwrap().len().unwrap(), 0);
+    drop(rd);
+
+    // Reopen from disk and confirm row counts survive restart with zero leftover delta keys.
+    drop((db, store));
+    let (db2, store2) = db_open(root.path(), false);
+    let rd2 = db2.begin_read().unwrap();
+    assert_eq!(rd2.open_table(TABLE_A).unwrap().len().unwrap(), 0);
+    assert_eq!(rd2.open_table(TABLE_B).unwrap().len().unwrap(), 0);
+    let snap2 = store2.snapshot().unwrap();
+    let mut delta_prefix = b"KV01".to_vec();
+    delta_prefix.extend_from_slice(&(4u16).to_be_bytes());
+    delta_prefix.extend_from_slice(b"test");
+    delta_prefix.push(2);
+    let leftover_deltas: Vec<_> = snap2
+        .scan_prefix_iter(&delta_prefix, 64)
+        .collect::<kv::Result<Vec<_>>>()
+        .unwrap();
+    assert!(
+        leftover_deltas.is_empty(),
+        "expected 0 leftover shard delta keys after full delete, got {}",
+        leftover_deltas.len()
+    );
+}

@@ -92,7 +92,7 @@ fn quic_mtls_primary_tcp_fallback_and_streaming_integrity() -> Result<()> {
         cfg,
         MultiplexServices::default()
             .with_objects(ObjectServices::single(
-                pool.user_objects(),
+                pool.offline_user_objects(),
                 NonZeroU64::new(1).unwrap(),
             ))
             .with_control(Arc::new(|_| Ok(()))),

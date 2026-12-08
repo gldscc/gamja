@@ -94,7 +94,7 @@ fn object_server() -> (
     ObjectClient,
 ) {
     let (dir, p) = mk_pool();
-    let svc = p.user_objects();
+    let svc = p.offline_user_objects();
     let s = start_objects(config(), svc.clone(), 1).unwrap();
     let c = ObjectClient::with_config(ClientConfig::new(s.address(), TOKEN), 1).unwrap();
     (dir, svc, s, c)

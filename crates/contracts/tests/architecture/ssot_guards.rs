@@ -2122,7 +2122,7 @@ fn a13_ssot_guard_detectors_catch_synthetic_violations_and_ignore_comments_and_t
 
     let overlay_sample = r#"
         // overlay_guard.commit_kv_ops(&kv_ops, WRITE_WAIT) in comments is ignored.
-        fn write_overlay(store: &Store, bridge: &dyn BranchDurabilityBridge) {
+        fn write_overlay(store: &Store, bridge: &dyn KvDurabilityPort) {
             let _ = "overlay_guard.commit_kv_ops(";
             let g = store.begin_overlay_write_wait(W).unwrap();
             let _ = g.commit_kv_ops(&ops, W);
@@ -4489,5 +4489,2419 @@ fn wave12a_controller_autopilot_guards() {
     assert_eq!(
         scan_wave12a_deploy_text("deploy/helm/values.yaml", bad_deploy).len(),
         2
+    );
+}
+
+const WAVE12B_PURGED_PATHS: &[&str] = &[
+    "crates/auth/src/oidc/workload.rs",
+    "apps/gw-s3/src/shield.rs",
+    "apps/gw-s3/tests/suite/sts_service_account.rs",
+];
+
+const WAVE12B_GLOBAL_FORBIDDEN_TOKENS: &[&str] = &[
+    "GatewayShieldDetector",
+    "RecentWriterTracker",
+    "assume_role_sigv4",
+    "auth/v1/scim/",
+];
+
+const WAVE12B_ID_VAULT_STS_REL: &str = "crates/id-vault/src/sts.rs";
+
+fn scan_wave12b_rust_source(rel: &str, content: &str) -> Vec<String> {
+    let lines: Vec<(usize, &str)> = content
+        .lines()
+        .enumerate()
+        .map(|(i, l)| (i + 1, l))
+        .collect();
+    let cleaned = strip_rust_comments(&lines);
+    let mut violations = Vec::new();
+    let allow_sts_method = rel == WAVE12B_ID_VAULT_STS_REL;
+    for (line_no, code) in cleaned {
+        for token in WAVE12B_GLOBAL_FORBIDDEN_TOKENS {
+            if code.contains(token) {
+                violations.push(format!(
+                    "{rel}:{line_no}: forbidden Wave 12B purged token `{token}`"
+                ));
+            }
+        }
+        if !allow_sts_method && code.contains("assume_role_with_web_identity") {
+            violations.push(format!(
+                "{rel}:{line_no}: `assume_role_with_web_identity` is forbidden outside `{WAVE12B_ID_VAULT_STS_REL}` (use `gamja-id` STS or `Authority::verify_external_workload_token` + `issue_verified_web_identity`)"
+            ));
+        }
+    }
+    violations
+}
+
+#[test]
+fn wave12b_oidc_shield_event_guards() {
+    let root = workspace_root();
+    for removed in WAVE12B_PURGED_PATHS {
+        assert!(
+            !root.join(removed).exists(),
+            "{removed}: purged Wave 12B legacy workload-OIDC/shield/STS path must not be reintroduced"
+        );
+    }
+
+    let mut rs_paths = Vec::new();
+    for dir in ["crates", "apps"] {
+        collect_rs_files(&root.join(dir), &mut rs_paths);
+    }
+    let mut violations = Vec::new();
+    for path in &rs_paths {
+        let rel = path
+            .strip_prefix(&root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel == SSOT_GUARDS_REL || rel.starts_with("crates/dashboard/web/") {
+            continue;
+        }
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        violations.extend(scan_wave12b_rust_source(&rel, &content));
+    }
+
+    assert!(
+        violations.is_empty(),
+        "Wave 12B OIDC/SCIM/Shield/Event SSOT guard violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+
+    // Self-check: detector catches all banned tokens, ignores comments, and allows canonical id-vault STS handler.
+    let bad_rust = r#"
+        // GatewayShieldDetector RecentWriterTracker assume_role_sigv4 assume_role_with_web_identity auth/v1/scim/
+        fn bad() {
+            let _ = (GatewayShieldDetector, RecentWriterTracker);
+            let _ = assume_role_sigv4();
+            let _ = assume_role_with_web_identity();
+            let _ = "auth/v1/scim/user/";
+        }
+    "#;
+    assert_eq!(
+        scan_wave12b_rust_source("apps/gw-s3/src/gateway.rs", bad_rust).len(),
+        5
+    );
+    assert_eq!(
+        scan_wave12b_rust_source(
+            WAVE12B_ID_VAULT_STS_REL,
+            "async fn assume_role_with_web_identity(&self) {}"
+        )
+        .len(),
+        0
+    );
+}
+
+fn scan_wave13a_rust_source(rel: &str, content: &str, check_amz_date_now: bool) -> Vec<String> {
+    let prod_lines = extract_production_lines(content);
+    let cleaned = strip_rust_comments(&prod_lines);
+    let mut violations = Vec::new();
+    for (line_no, code) in cleaned {
+        let masked = mask_rust_string_literals(&code);
+        let trimmed = masked.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let idents = rust_identifiers(trimmed);
+        if rel.starts_with("apps/gw-rdb/") && idents.contains(&"TxRegistry") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden pod-local `TxRegistry` in apps/gw-rdb (use stateless HMAC `StatelessTxToken`)"
+            ));
+        }
+        if rel.starts_with("apps/gw-rdb/src/pgwire/")
+            && idents.contains(&"allows_insecure_loopback")
+        {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden passwordless `allows_insecure_loopback` bypass in pgwire auth_flow"
+            ));
+        }
+        if rel.starts_with("crates/auth/") && trimmed.contains("fn hex_decode_32") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden duplicate `fn hex_decode_32` in crates/auth (use `model::hex::decode_array_exact::<32>`)"
+            ));
+        }
+        if check_amz_date_now && trimmed.contains("fn amz_date_now") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden duplicate `fn amz_date_now` (use `model::time::format_amz_date_utc(model::time::now_secs())`)"
+            ));
+        }
+    }
+    violations
+}
+
+#[test]
+fn wave13a_rdb_mvcc_auth_guards() {
+    let root = workspace_root();
+    let prod_files = collect_production_rs_files(&root);
+    assert!(
+        prod_files.len() > 100,
+        "expected >100 production Rust files, found {}",
+        prod_files.len()
+    );
+
+    let mut violations = Vec::new();
+    for (rel, path) in &prod_files {
+        if rel == SSOT_GUARDS_REL || rel.starts_with("crates/dashboard/web/") {
+            continue;
+        }
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        violations.extend(scan_wave13a_rust_source(rel, &content, true));
+    }
+
+    assert!(
+        violations.is_empty(),
+        "Wave 13A RDB MVCC/Stateless-Tx/Auth SSOT guard violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+
+    // Self-check: detector catches all four banned patterns and ignores comments / string literals / #[cfg(test)].
+    let bad_gw_rdb = r#"
+        // TxRegistry in comment is ignored.
+        struct TxRegistry;
+        fn use_it() { let _ = "TxRegistry in string"; }
+        #[cfg(test)]
+        fn ok_test() { struct TxRegistry; }
+    "#;
+    assert_eq!(
+        scan_wave13a_rust_source("apps/gw-rdb/src/data_api/mod.rs", bad_gw_rdb, true).len(),
+        1
+    );
+
+    let bad_pgwire = r#"
+        // allows_insecure_loopback in comment is ignored.
+        fn auth() {
+            if ctx.iam_verifier.allows_insecure_loopback() {
+                let _ = "allows_insecure_loopback";
+            }
+        }
+    "#;
+    assert_eq!(
+        scan_wave13a_rust_source("apps/gw-rdb/src/pgwire/auth_flow.rs", bad_pgwire, true).len(),
+        1
+    );
+
+    let bad_auth = r#"
+        // fn hex_decode_32 in comment is ignored.
+        pub fn hex_decode_32(_s: &str) -> [u8; 32] { [0; 32] }
+    "#;
+    assert_eq!(
+        scan_wave13a_rust_source("crates/auth/src/sigv4/crypto.rs", bad_auth, true).len(),
+        1
+    );
+
+    let bad_amz_date = r#"
+        // fn amz_date_now in comment is ignored.
+        fn amz_date_now() -> String { String::new() }
+    "#;
+    assert_eq!(
+        scan_wave13a_rust_source("apps/gw-s3/src/kms.rs", bad_amz_date, true).len(),
+        1
+    );
+}
+
+const WAVE13B_PURGED_PATHS: &[&str] = &["crates/auth/src/user/remote_files/delegate.rs"];
+const WAVE13B_GLOBAL_FORBIDDEN_TOKENS: &[&str] = &["\"__cu_", "\"__gamja_sse_", "delegate_remote_"];
+const WAVE13B_SYSTEM_TENANT_SSOT_REL: &str = "crates/id-vault/src/tables.rs";
+const WAVE13B_FORM_PARSE_GUARDED_PREFIXES: &[&str] = &[
+    "apps/console/src/",
+    "crates/id-vault/src/",
+    "apps/gw-sqs/src/",
+    "crates/auth/src/",
+    "crates/registry/src/",
+];
+
+fn scan_wave13b_rust_source(rel: &str, content: &str) -> Vec<String> {
+    let lines: Vec<(usize, &str)> = content
+        .lines()
+        .enumerate()
+        .map(|(i, l)| (i + 1, l))
+        .collect();
+    let cleaned = strip_rust_comments(&lines);
+    let mut violations = Vec::new();
+    let prod_lines = extract_production_lines(content);
+    let prod_cleaned = strip_rust_comments(&prod_lines);
+
+    for (line_no, code) in &cleaned {
+        for token in WAVE13B_GLOBAL_FORBIDDEN_TOKENS {
+            if code.contains(token) {
+                violations.push(format!(
+                    "{rel}:{line_no}: forbidden Wave 13B purged token `{token}`"
+                ));
+            }
+        }
+        if rel.starts_with("crates/s3/") && code.contains("\"__gamja_") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden `\"__gamja_` metadata smuggling inside `crates/s3` (use typed `contracts::object_meta::ObjectMeta` fields)"
+            ));
+        }
+        if rel.starts_with("crates/id-vault/src/") && rel != WAVE13B_SYSTEM_TENANT_SSOT_REL {
+            if code.contains("const SYSTEM_TENANT") {
+                violations.push(format!(
+                    "{rel}:{line_no}: duplicate `const SYSTEM_TENANT` in `crates/id-vault` (import `crate::tables::SYSTEM_TENANT`)"
+                ));
+            }
+            if code.contains("\"__system__\"") {
+                violations.push(format!(
+                    "{rel}:{line_no}: hardcoded `\"__system__\"` literal in `crates/id-vault` (use `crate::tables::SYSTEM_TENANT`)"
+                ));
+            }
+        }
+        if rel.starts_with("apps/autopilot/src/") && code.contains("card_windows") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden volatile `card_windows` map in `apps/autopilot` (evaluate cooldown strictly from persisted `card.created_at_ms`)"
+            ));
+        }
+    }
+
+    if WAVE13B_FORM_PARSE_GUARDED_PREFIXES
+        .iter()
+        .any(|prefix| rel.starts_with(prefix))
+    {
+        for (line_no, code) in &prod_cleaned {
+            if code.contains("url::form_urlencoded::parse") {
+                violations.push(format!(
+                    "{rel}:{line_no}: duplicate `url::form_urlencoded::parse` (use `model::encoding::parse_urlencoded_map` / `parse_urlencoded_map_strict`)"
+                ));
+            }
+        }
+    }
+
+    violations
+}
+
+#[test]
+fn wave13b_smuggling_vault_http_guards() {
+    let root = workspace_root();
+    for removed in WAVE13B_PURGED_PATHS {
+        assert!(
+            !root.join(removed).exists(),
+            "{removed}: purged Wave 13B wrapper macro path must not be reintroduced"
+        );
+    }
+
+    let mut rs_paths = Vec::new();
+    for dir in ["crates", "apps"] {
+        collect_rs_files(&root.join(dir), &mut rs_paths);
+    }
+    let mut violations = Vec::new();
+    for path in &rs_paths {
+        let rel = path
+            .strip_prefix(&root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel == SSOT_GUARDS_REL || rel.starts_with("crates/dashboard/web/") {
+            continue;
+        }
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        violations.extend(scan_wave13b_rust_source(&rel, &content));
+    }
+
+    assert!(
+        violations.is_empty(),
+        "Wave 13B key-smuggling / vault / HTTP SSOT guard violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+
+    // Self-check: detector catches all Wave 13B violations, ignores comments, and allows SSOT owners.
+    let bad_s3 = r#"
+        // "__cu_table_owner" "__gamja_sse_alg" "__gamja_internal" delegate_remote_files_storage!
+        fn bad() {
+            let _ = "__cu_table_owner";
+            let _ = "__gamja_sse_alg";
+            let _ = "__gamja_extra";
+            delegate_remote_files_storage!(Foo => bar);
+        }
+    "#;
+    assert_eq!(
+        scan_wave13b_rust_source("crates/s3/src/bad.rs", bad_s3).len(),
+        5
+    );
+    let bad_vault = r#"
+        const SYSTEM_TENANT: &str = "__system__";
+        fn bad(b: &[u8]) { let _ = url::form_urlencoded::parse(b); }
+    "#;
+    assert_eq!(
+        scan_wave13b_rust_source("crates/id-vault/src/bad.rs", bad_vault).len(),
+        3
+    );
+    assert_eq!(
+        scan_wave13b_rust_source(
+            WAVE13B_SYSTEM_TENANT_SSOT_REL,
+            "pub(crate) const SYSTEM_TENANT: &str = \"__system__\";"
+        )
+        .len(),
+        0
+    );
+    assert_eq!(
+        scan_wave13b_rust_source(
+            "apps/autopilot/src/service.rs",
+            "struct S { card_windows: usize }"
+        )
+        .len(),
+        1
+    );
+}
+
+const WAVE13C_PURGED_PATHS: &[&str] = &["apps/cli/src/branch/http.rs"];
+
+const WAVE13C_GLOBAL_RUST_FORBIDDEN_TOKENS: &[&str] = &[
+    "CliSessionClient",
+    "CliSessionClientBuilder",
+    "\"GAMJA_CONSOLE\"",
+    "GAMJA_CONSOLE_USER",
+    "GAMJA_CONSOLE_COOKIE",
+    "GAMJA_CONSOLE_CSRF",
+];
+
+const WAVE13C_CLI_ALL_FORBIDDEN_TOKENS: &[&str] = &[
+    "ConsoleSession",
+    "GAMJA_CONSOLE_PASSWORD",
+    "/console/api/login",
+    "/console/api/admin/branches",
+    "/console/api/user/branches",
+    "/console/api/admin/projections",
+    "/console/api/user/projections",
+    "/console/api/admin/autorag",
+    "/console/api/user/autorag",
+    "/console/api/admin/shield",
+    "/console/api/hooks/test",
+    "/console/api/autopilot/ask",
+];
+
+const WAVE13C_CLI_SRC_FORBIDDEN_TOKENS: &[&str] = &["\"--console\"", "\"--console-url\""];
+
+const WAVE13C_DEPLOY_FORBIDDEN_TOKENS: &[&str] = &["/var/spool/gamja/", "spoolSizeLimit"];
+
+const WAVE13C_CONFIGMAP_FORBIDDEN_TOKENS: &[&str] = &[
+    "work_directory",
+    "multipart_dir",
+    "service_account",
+    "embedded_sts",
+    "/var/spool/gamja/",
+];
+
+fn scan_wave13c_rust_source(rel: &str, content: &str) -> Vec<String> {
+    let lines: Vec<(usize, &str)> = content
+        .lines()
+        .enumerate()
+        .map(|(i, l)| (i + 1, l))
+        .collect();
+    let cleaned = strip_rust_comments(&lines);
+    let mut violations = Vec::new();
+    let is_cli_src = rel.starts_with("apps/cli/src/");
+    let is_cli_scope = is_cli_src || rel == "apps/cli/tests/integration.rs";
+    for (line_no, code) in cleaned {
+        for token in WAVE13C_GLOBAL_RUST_FORBIDDEN_TOKENS {
+            if code.contains(token) {
+                violations.push(format!(
+                    "{rel}:{line_no}: forbidden Wave 13C purged CLI console/session token `{token}`"
+                ));
+            }
+        }
+        if is_cli_scope {
+            for token in WAVE13C_CLI_ALL_FORBIDDEN_TOKENS {
+                if code.contains(token) {
+                    violations.push(format!(
+                        "{rel}:{line_no}: forbidden Wave 13C Console Web-UI scraping token `{token}` in CLI (use cluster mTLS or gamja-id IAM)"
+                    ));
+                }
+            }
+        }
+        if is_cli_src {
+            for token in WAVE13C_CLI_SRC_FORBIDDEN_TOKENS {
+                if code.contains(token) {
+                    violations.push(format!(
+                        "{rel}:{line_no}: forbidden Wave 13C purged CLI flag `{token}` in apps/cli/src"
+                    ));
+                }
+            }
+        }
+    }
+    violations
+}
+
+fn scan_wave13c_deploy_text(rel: &str, content: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+    let is_configmap = rel == "deploy/helm/templates/configmap.yaml";
+    for (idx, line) in content.lines().enumerate() {
+        for token in WAVE13C_DEPLOY_FORBIDDEN_TOKENS {
+            if line.contains(token) {
+                violations.push(format!(
+                    "{rel}:{}: forbidden Wave 13C purged spool token `{token}`",
+                    idx + 1
+                ));
+            }
+        }
+        if is_configmap {
+            for token in WAVE13C_CONFIGMAP_FORBIDDEN_TOKENS {
+                if line.contains(token) {
+                    violations.push(format!(
+                        "{rel}:{}: forbidden Wave 13C legacy spool/embedded-STS key `{token}` in Helm configmap",
+                        idx + 1
+                    ));
+                }
+            }
+        }
+    }
+    violations
+}
+
+#[test]
+fn wave13c_cli_mtls_guards() {
+    let root = workspace_root();
+    for removed in WAVE13C_PURGED_PATHS {
+        assert!(
+            !root.join(removed).exists(),
+            "{removed}: purged Wave 13C Console HTTP CLI helper must not be reintroduced"
+        );
+    }
+
+    let mut rs_paths = Vec::new();
+    for dir in ["crates", "apps"] {
+        collect_rs_files(&root.join(dir), &mut rs_paths);
+    }
+    let mut violations = Vec::new();
+    for path in &rs_paths {
+        let rel = path
+            .strip_prefix(&root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel == SSOT_GUARDS_REL || rel.starts_with("crates/dashboard/web/") {
+            continue;
+        }
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        violations.extend(scan_wave13c_rust_source(&rel, &content));
+    }
+
+    let mut deploy_files = Vec::new();
+    collect_deploy_files(&root.join("deploy"), &root, &mut deploy_files);
+    for (rel, path) in &deploy_files {
+        // `deploy/helm/tests/check.py` explicitly verifies schema rejection of purged `spoolSizeLimit`.
+        if rel == "deploy/helm/tests/check.py" {
+            continue;
+        }
+        let Ok(content) = model::fs::read_text(path, MAX_SOURCE_BYTES) else {
+            continue;
+        };
+        violations.extend(scan_wave13c_deploy_text(rel, &content));
+    }
+
+    assert!(
+        violations.is_empty(),
+        "Wave 13C pure mTLS CLI & deploy spool/STS SSOT guard violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+
+    // Self-check: detector catches synthetic regressions across Rust and deploy files and ignores comments.
+    let bad_cli = r#"
+        // CliSessionClient ConsoleSession GAMJA_CONSOLE /console/api/login "--console"
+        struct Bad(CliSessionClient, ConsoleSession);
+        fn bad() {
+            let _ = ("GAMJA_CONSOLE", "GAMJA_CONSOLE_USER", "/console/api/login", "--console");
+        }
+    "#;
+    assert_eq!(
+        scan_wave13c_rust_source("apps/cli/src/http_client.rs", bad_cli).len(),
+        6
+    );
+    // `crates/auth` owns real server-side `ConsoleSession` (not CLI), so it must remain allowed there.
+    assert_eq!(
+        scan_wave13c_rust_source(
+            "crates/auth/src/session/mod.rs",
+            "pub struct ConsoleSession {}"
+        )
+        .len(),
+        0
+    );
+    let bad_deploy = "spoolSizeLimit: 20Gi\nmountPath: /var/spool/gamja/registry\n";
+    assert_eq!(
+        scan_wave13c_deploy_text("deploy/helm/values.yaml", bad_deploy).len(),
+        2
+    );
+    let bad_cm = "work_directory = \"/var/spool/gamja/registry\"\nembedded_sts = true\nservice_account = \"sa\"\n";
+    assert_eq!(
+        scan_wave13c_deploy_text("deploy/helm/templates/configmap.yaml", bad_cm).len(),
+        5
+    );
+}
+
+fn scan_wave14c_source(rel: &str, content: &str) -> Vec<String> {
+    let prod_lines = extract_production_lines(content);
+    let cleaned = strip_rust_comments(&prod_lines);
+    let mut violations = Vec::new();
+    for (line_no, code) in cleaned {
+        let masked = mask_rust_string_literals(&code);
+        let trimmed = masked.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let idents = rust_identifiers(trimmed);
+        if rel.starts_with("crates/sqs/src/") && idents.contains(&"ScanReq") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden `ScanReq` in `crates/sqs/src/` (use composite-key `QueryReq` on `_gamja.sqs.*`): {trimmed}"
+            ));
+        }
+        if rel.starts_with("crates/kv/src/") && idents.contains(&"registry_commit_lock") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden global `registry_commit_lock` in `crates/kv/src/` (use lock-free per-shard row-count deltas): {trimmed}"
+            ));
+        }
+        if (rel.starts_with("crates/transport/src/server/files/")
+            || rel.starts_with("crates/transport/src/client/files/"))
+            && (trimmed.contains("serde_json::to_vec")
+                || trimmed.contains("serde_json::from_slice"))
+        {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden JSON `FilesError` stream framing in `:7000` files transport (use `GJFE01` binary codec): {trimmed}"
+            ));
+        }
+        if rel == "crates/pool/src/scan.rs" && trimmed.contains("struct PageCursorIter") {
+            violations.push(format!(
+                "{rel}:{line_no}: duplicate `struct PageCursorIter` in `crates/pool` (must re-export canonical `volume::PageCursorIter`): {trimmed}"
+            ));
+        }
+    }
+    violations
+}
+
+#[test]
+fn wave14c_kv_sqs_scan_rpc_guards() {
+    let root = workspace_root();
+    let files = collect_production_rs_files(&root);
+    let mut violations = Vec::new();
+    let mut saw_sqs = false;
+    let mut saw_kv = false;
+    let mut saw_transport_files = false;
+    let mut saw_volume_scan = false;
+
+    for (rel, path) in &files {
+        if rel.starts_with("crates/sqs/src/") {
+            saw_sqs = true;
+        } else if rel.starts_with("crates/kv/src/") {
+            saw_kv = true;
+        } else if rel.starts_with("crates/transport/src/server/files/")
+            || rel.starts_with("crates/transport/src/client/files/")
+        {
+            saw_transport_files = true;
+        } else if rel == "crates/volume/src/scan.rs" {
+            saw_volume_scan = true;
+            let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+                .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+            assert!(
+                content.contains("pub struct PageCursorIter"),
+                "{rel}: canonical `pub struct PageCursorIter` must live in `crates/volume`"
+            );
+            continue;
+        } else if rel != "crates/pool/src/scan.rs" {
+            continue;
+        }
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        violations.extend(scan_wave14c_source(rel, &content));
+    }
+
+    assert!(saw_sqs && saw_kv && saw_transport_files && saw_volume_scan);
+    assert!(
+        violations.is_empty(),
+        "Wave 14C KV/SQS/Scan/Binary-RPC SSOT guard violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+
+    // Self-check: synthetic regressions fire and comments are ignored.
+    assert_eq!(
+        scan_wave14c_source(
+            "crates/sqs/src/catalog/mod.rs",
+            "// ScanReq\nlet _ = ScanReq { limit: 1 };"
+        )
+        .len(),
+        1
+    );
+    assert_eq!(
+        scan_wave14c_source(
+            "crates/kv/src/transaction/mod.rs",
+            "// registry_commit_lock\nlet registry_commit_lock = 1;"
+        )
+        .len(),
+        1
+    );
+    assert_eq!(
+        scan_wave14c_source(
+            "crates/transport/src/server/files/io.rs",
+            "// serde_json::to_vec\nlet _ = serde_json::to_vec(&err);"
+        )
+        .len(),
+        1
+    );
+    assert_eq!(
+        scan_wave14c_source(
+            "crates/transport/src/client/files/stream.rs",
+            "let _: FilesError = serde_json::from_slice(&buf)?;"
+        )
+        .len(),
+        1
+    );
+    assert_eq!(
+        scan_wave14c_source("crates/pool/src/scan.rs", "pub struct PageCursorIter {}").len(),
+        1
+    );
+}
+
+const POOL_BLOB_MOD_REL: &str = "crates/pool/src/blob/mod.rs";
+const RDB_SRC_PREFIX: &str = "crates/rdb/src/";
+const TABLE_SRC_PREFIX: &str = "crates/table/src/";
+
+fn scan_wave14b_rust_source(rel: &str, content: &str) -> Vec<String> {
+    let prod_lines = extract_production_lines(content);
+    let cleaned = strip_rust_comments(&prod_lines);
+    let mut violations = Vec::new();
+    for (line_no, code) in cleaned {
+        let masked = mask_rust_string_literals(&code);
+        let idents = rust_identifiers(&masked);
+        if rel == POOL_BLOB_MOD_REL && idents.contains(&"default_local_slab") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden production `default_local_slab` in `NativeBlob` (mandatory explicit `Arc<dyn SlabPort>` / `Arc<SlabFabric>`; temp-dir slab helper is strictly `#[cfg(test)]`)"
+            ));
+        }
+        if rel.starts_with(RDB_SRC_PREFIX) {
+            for forbidden in ["RDB_HIST_PREFIX", "RDB_TS_PREFIX"] {
+                if idents.contains(&forbidden) {
+                    violations.push(format!(
+                        "{rel}:{line_no}: forbidden bespoke RDB history prefix `{forbidden}` (unify onto canonical `crates/branch` SSOT)"
+                    ));
+                }
+            }
+        }
+        if rel.starts_with(TABLE_SRC_PREFIX) && idents.contains(&"SlabCommitGuard") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden duplicate `SlabCommitGuard` in `crates/table` (use canonical `contracts::slab::ScopedSlabWrite` / `StagedExtents`)"
+            ));
+        }
+    }
+    violations
+}
+
+#[test]
+fn wave14b_rdb_branch_slab_gc_guards() {
+    let root = workspace_root();
+
+    // Positive SSOT presence checks.
+    for required in [
+        "crates/contracts/src/slab/guard.rs",
+        "crates/contracts/src/slab/roots.rs",
+        "crates/branch/src/pin_cache.rs",
+        "crates/rdb/src/storage/gc_roots.rs",
+        "crates/rdb/src/exec/ddl/reclaim.rs",
+        "crates/table/src/engine/gc_roots.rs",
+        "crates/pool/src/gc/trace/extent_roots.rs",
+    ] {
+        assert!(
+            root.join(required).exists(),
+            "{required}: expected Wave 14B canonical SSOT module to exist"
+        );
+    }
+
+    let files = collect_production_rs_files(&root);
+    let mut saw_pool_blob_mod = false;
+    let mut rdb_files = 0usize;
+    let mut table_files = 0usize;
+    let mut violations = Vec::new();
+    for (rel, path) in &files {
+        if rel == POOL_BLOB_MOD_REL {
+            saw_pool_blob_mod = true;
+        }
+        if rel.starts_with(RDB_SRC_PREFIX) {
+            rdb_files += 1;
+        }
+        if rel.starts_with(TABLE_SRC_PREFIX) {
+            table_files += 1;
+        }
+        if rel == POOL_BLOB_MOD_REL
+            || rel.starts_with(RDB_SRC_PREFIX)
+            || rel.starts_with(TABLE_SRC_PREFIX)
+        {
+            let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+                .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+            violations.extend(scan_wave14b_rust_source(rel, &content));
+        }
+    }
+
+    assert!(saw_pool_blob_mod, "missing `{POOL_BLOB_MOD_REL}`");
+    assert!(
+        rdb_files >= 10,
+        "expected >= 10 production files under `{RDB_SRC_PREFIX}`"
+    );
+    assert!(
+        table_files >= 10,
+        "expected >= 10 production files under `{TABLE_SRC_PREFIX}`"
+    );
+    assert!(
+        violations.is_empty(),
+        "Wave 14B RDB branch / mandatory SlabPort / ScopedSlabWrite SSOT guard violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+
+    // Self-check: detector catches synthetic regressions in production lines and ignores comments/strings/tests.
+    let bad_blob = r#"
+        // default_local_slab in comments must be ignored.
+        pub fn initialize(store: Arc<Store>) -> Result<Self> {
+            let _ = "default_local_slab";
+            let slab = default_local_slab(&store)?;
+            Ok(slab)
+        }
+        #[cfg(test)]
+        fn default_local_slab(store: &Store) {}
+    "#;
+    assert_eq!(
+        scan_wave14b_rust_source(POOL_BLOB_MOD_REL, bad_blob).len(),
+        1
+    );
+
+    let bad_rdb = r#"
+        // RDB_HIST_PREFIX and RDB_TS_PREFIX in comments are ignored.
+        const RDB_HIST_PREFIX: &[u8] = b"\x83rdb_hist/";
+        const RDB_TS_PREFIX: &[u8] = b"\x83rdb_ts/";
+        #[cfg(test)]
+        mod tests {
+            const RDB_HIST_PREFIX: &[u8] = b"test";
+        }
+    "#;
+    assert_eq!(
+        scan_wave14b_rust_source("crates/rdb/src/storage/branch_io/mod.rs", bad_rdb).len(),
+        2
+    );
+
+    let bad_table = r#"
+        // SlabCommitGuard in comments is ignored.
+        struct SlabCommitGuard<'a>(&'a dyn SlabPort);
+        #[cfg(test)]
+        mod tests {
+            struct SlabCommitGuard;
+        }
+    "#;
+    assert_eq!(
+        scan_wave14b_rust_source("crates/table/src/engine/vector_tiering/mod.rs", bad_table).len(),
+        1
+    );
+}
+
+const WAVE14A_FORBIDDEN_PROD_IDENTS: &[&str] = &[
+    "BranchDurabilityBridge",
+    "PoolStorageAccess",
+    "IntoPoolStorageAccess",
+    "create_segmented_pair_with_binding",
+    "ApprovalBlockBinding",
+];
+
+fn scan_wave14a_source(rel: &str, content: &str) -> Vec<String> {
+    let prod_lines = extract_production_lines(content);
+    let cleaned = strip_rust_comments(&prod_lines);
+    let mut violations = Vec::new();
+    for (line_no, code) in cleaned {
+        let masked = mask_rust_string_literals(&code);
+        let trimmed = masked.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let idents = rust_identifiers(trimmed);
+        for &forbidden in WAVE14A_FORBIDDEN_PROD_IDENTS {
+            if idents.contains(&forbidden) {
+                violations.push(format!(
+                    "{rel}:{line_no}: forbidden Wave 14A purged symbol `{forbidden}`"
+                ));
+            }
+        }
+        if idents.contains(&"encode_tkv1_from_kv_ops") && !rel.starts_with("crates/contracts/") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden duplicate `encode_tkv1_from_kv_ops` outside `crates/contracts` (use `contracts::storage::encode_tkv1_ops`)"
+            ));
+        }
+        let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+        if compact.contains("Option<Arc<BlockContainer>>")
+            || compact.contains("Option<Arc<volume::BlockContainer>>")
+            || compact.contains("Option<Arc<volume::block_container::BlockContainer>>")
+        {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden optional `Option<Arc<BlockContainer>>` (4-region BlockContainer is mandatory)"
+            ));
+        }
+        if compact.contains("PoolDurabilityBridge::for_store") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden un-replicated fallback `PoolDurabilityBridge::for_store`"
+            ));
+        }
+        if (rel.starts_with("apps/agent/src/") || rel.starts_with("crates/pool/src/microstore/"))
+            && (idents.contains(&"offline_user_objects") || idents.contains(&"offline_block_owner"))
+        {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden offline Pool bypass in live serving path (route through `approval::Owner`)"
+            ));
+        }
+    }
+    violations
+}
+
+#[test]
+fn wave14a_owner_repl_container_guards() {
+    let root = workspace_root();
+    let files = collect_production_rs_files(&root);
+    let mut violations = Vec::new();
+    for (rel, path) in &files {
+        if rel == SSOT_GUARDS_REL {
+            continue;
+        }
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        violations.extend(scan_wave14a_source(rel, &content));
+    }
+    assert!(
+        violations.is_empty(),
+        "Wave 14A Owner / KvDurabilityPort / BlockContainer SSOT guard violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+
+    // Self-check: detector catches all forbidden regressions in prod code and ignores comments/tests.
+    let bad_sample = r#"
+        // BranchDurabilityBridge PoolStorageAccess Option<Arc<BlockContainer>> ignored in comments
+        struct Bad {
+            c: Option<Arc<BlockContainer>>,
+            b: Box<dyn BranchDurabilityBridge>,
+            s: Box<dyn PoolStorageAccess>,
+            a: ApprovalBlockBinding,
+        }
+        fn bad() {
+            let _ = encode_tkv1_from_kv_ops();
+            let _ = create_segmented_pair_with_binding();
+            let _ = PoolDurabilityBridge::for_store();
+            let _ = pool.offline_user_objects();
+        }
+        #[cfg(test)]
+        mod tests {
+            fn ok_in_test() {
+                let _ = pool.offline_user_objects();
+            }
+        }
+    "#;
+    assert_eq!(
+        scan_wave14a_source("apps/agent/src/runtime/bad.rs", bad_sample).len(),
+        8
+    );
+    assert_eq!(
+        scan_wave14a_source(
+            "crates/contracts/src/storage.rs",
+            "pub fn encode_tkv1_ops() {}"
+        )
+        .len(),
+        0
+    );
+}
+
+const WAVE15A_FORBIDDEN_QOS_IDENTS: &[&str] =
+    &["coordinated_io", "COORDINATED_IO", "enable_commit_queue"];
+const WAVE15A_FORBIDDEN_CTRL_CATCHUP_IDENTS: &[&str] = &[
+    "compact_and_rewrite",
+    "rewrite_file",
+    "replay_log_file",
+    "MAX_CATCHUP_LOG_FILE_BYTES",
+];
+const WAVE15A_FORBIDDEN_CTRL_ELECTION_IDENTS: &[&str] = &["random_duration_ms"];
+
+fn scan_wave15a_rust_source(rel: &str, content: &str) -> Vec<String> {
+    let prod_lines = extract_production_lines(content);
+    let cleaned = strip_rust_comments(&prod_lines);
+    let mut violations = Vec::new();
+    for (line_no, code) in cleaned {
+        let masked = mask_rust_string_literals(&code);
+        let trimmed = masked.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let idents = rust_identifiers(trimmed);
+        for &forbidden in WAVE15A_FORBIDDEN_QOS_IDENTS {
+            if idents.contains(&forbidden) {
+                violations.push(format!(
+                    "{rel}:{line_no}: forbidden Wave 15A dual-backend QoS toggle `{forbidden}` (use unconditional `volume::StoreRuntimeProfile`)"
+                ));
+            }
+        }
+        if rel.starts_with(CONTROLLER_SRC_PREFIX) {
+            if trimmed.contains("struct CatchupLog") {
+                violations.push(format!(
+                    "{rel}:{line_no}: forbidden duplicate monolithic `struct CatchupLog` in controller (use canonical `replication::CatchupLog`)"
+                ));
+            }
+            for &forbidden in WAVE15A_FORBIDDEN_CTRL_CATCHUP_IDENTS {
+                if idents.contains(&forbidden) {
+                    violations.push(format!(
+                        "{rel}:{line_no}: forbidden monolithic controller CatchupLog helper `{forbidden}` (use `replication::CatchupLog`)"
+                    ));
+                }
+            }
+        }
+        if rel.starts_with("apps/controller/src/consensus/") {
+            for &forbidden in WAVE15A_FORBIDDEN_CTRL_ELECTION_IDENTS {
+                if idents.contains(&forbidden) {
+                    violations.push(format!(
+                        "{rel}:{line_no}: forbidden duplicate controller election timer `{forbidden}` (use `replication::random_election_timeout`)"
+                    ));
+                }
+            }
+            let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+            if compact.contains("(req.last_term,req.last_order)>=")
+                || compact.contains("(request.last_term,request.last_order)>=")
+            {
+                violations.push(format!(
+                    "{rel}:{line_no}: forbidden duplicate Raft log-up-to-date vote comparison in controller (use `replication::evaluate_vote_request`)"
+                ));
+            }
+        }
+    }
+    violations
+}
+
+fn scan_wave15a_deploy_text(rel: &str, content: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+    for (idx, line) in content.lines().enumerate() {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("coordinated_io") || lower.contains("coordinatedio") {
+            violations.push(format!(
+                "{rel}:{}: forbidden purged `coordinated_io` / `coordinatedIo` toggle in deploy manifest",
+                idx + 1
+            ));
+        }
+    }
+    violations
+}
+
+fn collect_deploy_text_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_deploy_text_files(&path, out);
+        } else if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| matches!(e, "yaml" | "yml" | "json" | "toml" | "tpl" | "sh"))
+        {
+            out.push(path);
+        }
+    }
+}
+
+#[test]
+fn wave15a_volume_qos_consensus_guards() {
+    let root = workspace_root();
+
+    // Positive SSOT presence checks.
+    assert!(
+        root.join("crates/volume/src/transaction/profile.rs")
+            .exists(),
+        "expected canonical `crates/volume/src/transaction/profile.rs` (`StoreRuntimeProfile`)"
+    );
+    assert!(
+        !root.join("apps/controller/src/store/catchup.rs").exists(),
+        "monolithic `apps/controller/src/store/catchup.rs` must remain physically deleted"
+    );
+    let provision_src = model::fs::read_text(
+        &root.join("crates/pool/src/microstore/provision.rs"),
+        MAX_SOURCE_BYTES,
+    )
+    .expect("provision.rs must be readable");
+    assert!(
+        provision_src.contains("open_for_serving_with_profile")
+            && provision_src.contains("runtime_profile"),
+        "crates/pool/src/microstore/provision.rs must open every MicroStoreShard with `StoreRuntimeProfile`"
+    );
+    let ctrl_store_src = model::fs::read_text(
+        &root.join("apps/controller/src/store/mod.rs"),
+        MAX_SOURCE_BYTES,
+    )
+    .expect("controller store/mod.rs must be readable");
+    assert!(
+        ctrl_store_src.contains("::replication::CatchupLog"),
+        "apps/controller/src/store/mod.rs must use canonical `replication::CatchupLog`"
+    );
+    let ctrl_rpc_src = model::fs::read_text(
+        &root.join("apps/controller/src/consensus/rpc.rs"),
+        MAX_SOURCE_BYTES,
+    )
+    .expect("controller consensus/rpc.rs must be readable");
+    assert!(
+        ctrl_rpc_src.contains("evaluate_vote_request"),
+        "apps/controller/src/consensus/rpc.rs must delegate vote evaluation to `replication::evaluate_vote_request`"
+    );
+    let ctrl_election_src = model::fs::read_text(
+        &root.join("apps/controller/src/consensus/election.rs"),
+        MAX_SOURCE_BYTES,
+    )
+    .expect("controller consensus/election.rs must be readable");
+    assert!(
+        ctrl_election_src.contains("VoteTally"),
+        "apps/controller/src/consensus/election.rs must use canonical `replication::VoteTally`"
+    );
+
+    // Scan all production Rust files across crates/ and apps/.
+    let files = collect_production_rs_files(&root);
+    let mut violations = Vec::new();
+    for (rel, path) in &files {
+        if rel == SSOT_GUARDS_REL {
+            continue;
+        }
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        violations.extend(scan_wave15a_rust_source(rel, &content));
+    }
+
+    // Scan all deploy/ manifests, schemas, and templates.
+    let mut deploy_files = Vec::new();
+    collect_deploy_text_files(&root.join("deploy"), &mut deploy_files);
+    deploy_files.sort();
+    assert!(
+        !deploy_files.is_empty(),
+        "expected deploy files under `deploy/`"
+    );
+    for path in &deploy_files {
+        let rel = path
+            .strip_prefix(&root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        violations.extend(scan_wave15a_deploy_text(&rel, &content));
+    }
+
+    assert!(
+        violations.is_empty(),
+        "Wave 15A Volume QoS & Consensus SSOT guard violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+
+    // Synthetic self-check: catches regressions in prod Rust & deploy files while ignoring comments/tests.
+    let bad_rust = r#"
+        // coordinated_io and enable_commit_queue in comments must be ignored.
+        pub struct Settings {
+            pub coordinated_io: bool,
+        }
+        fn bad(store: &Store) {
+            let _ = "coordinated_io";
+            let _ = store.enable_commit_queue();
+        }
+        #[cfg(test)]
+        mod tests {
+            fn ok_in_test() {
+                let coordinated_io = false;
+                let _ = coordinated_io;
+            }
+        }
+    "#;
+    assert_eq!(
+        scan_wave15a_rust_source("apps/agent/src/config/settings/mod.rs", bad_rust).len(),
+        2
+    );
+
+    let bad_ctrl = r#"
+        // struct CatchupLog and compact_and_rewrite ignored in comments.
+        struct CatchupLog;
+        fn compact_and_rewrite() {}
+        fn rewrite_file() {}
+        fn replay_log_file() {}
+        fn random_duration_ms() {}
+        fn vote(req: VoteRequest) {
+            let _ = (req.last_term, req.last_order) >= (my_term, my_order);
+        }
+    "#;
+    assert_eq!(
+        scan_wave15a_rust_source("apps/controller/src/consensus/rpc.rs", bad_ctrl).len(),
+        6
+    );
+
+    let bad_deploy = "storageSettings:\n  coordinatedIo: false\n  coordinated_io = true\n";
+    assert_eq!(
+        scan_wave15a_deploy_text("deploy/helm/values.yaml", bad_deploy).len(),
+        2
+    );
+}
+
+const MICROSTORE_ROUTING_PREFIX: &str = "apps/agent/src/runtime/microstore_routing/";
+const TABLE_RUNTIME_PREFIX: &str = "apps/agent/src/table_runtime/";
+const TABLE_POOLED_PREFIX: &str = "crates/transport/src/client/table_pooled/";
+
+fn scan_wave15b_source(rel: &str, content: &str) -> Vec<String> {
+    let prod_lines = extract_production_lines(content);
+    let cleaned = strip_rust_comments(&prod_lines);
+    let mut violations = Vec::new();
+
+    for (line_no, code) in &cleaned {
+        let masked = mask_rust_string_literals(code);
+        let trimmed = masked.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let idents = rust_identifiers(trimmed);
+
+        if rel.starts_with(MICROSTORE_ROUTING_PREFIX) {
+            for forbidden in ["tx_shards", "cross_shard_tokens", "LocalGsiRecordSink"] {
+                if idents.contains(&forbidden) {
+                    violations.push(format!(
+                        "{rel}:{line_no}: forbidden Wave 15B purged symbol `{forbidden}` in microstore routing (use canonical `Table2pcCoordinator`, `TableId`-addressed Commit/Abort, and `RoutedGsiRecordSink`)"
+                    ));
+                }
+            }
+        }
+
+        if rel.starts_with(TABLE_RUNTIME_PREFIX) && idents.contains(&"LocalGsiRecordSink") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden co-located `LocalGsiRecordSink` in `table_runtime` (use partition-aware `RoutedGsiRecordSink`)"
+            ));
+        }
+
+        if rel.starts_with(TABLE_SRC_PREFIX) && idents.contains(&"sweep_expired_2pc_locks_once") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden legacy `sweep_expired_2pc_locks_once` (use unified `sweep_expired_2pc_state_once`)"
+            ));
+        }
+    }
+
+    if rel.starts_with(TABLE_POOLED_PREFIX) {
+        let compact_all: String = cleaned
+            .iter()
+            .map(|(_, line)| mask_rust_string_literals(line))
+            .collect::<String>()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        if compact_all.contains("ifis_gsi{returnOk((0..partitions.len()).collect());}") {
+            violations.push(format!(
+                "{rel}: forbidden unconditional all-partition GSI scatter (`if is_gsi {{ return Ok((0..partitions.len()).collect()); }}`); route GSI queries in O(1) via `gsi_partition_index`"
+            ));
+        }
+    }
+
+    violations
+}
+
+#[test]
+fn wave15b_table_2pc_gsi_guards() {
+    let root = workspace_root();
+
+    // Positive canonical SSOT presence checks.
+    for required in [
+        "crates/transport/src/table_2pc/mod.rs",
+        "crates/transport/src/table_2pc/phases.rs",
+        "crates/table/src/engine/tx_2pc/gc.rs",
+        "apps/agent/src/table_runtime/gsi_router.rs",
+    ] {
+        assert!(
+            root.join(required).exists(),
+            "{required}: expected Wave 15B canonical SSOT module to exist"
+        );
+    }
+
+    let workers_rel = "apps/agent/src/table_runtime/workers.rs";
+    let workers_src = model::fs::read_text(&root.join(workers_rel), MAX_SOURCE_BYTES)
+        .unwrap_or_else(|e| panic!("failed to read {workers_rel}: {e}"));
+    assert!(
+        workers_src.contains("sweep_expired_2pc_state_once"),
+        "{workers_rel}: background maintenance loop must invoke `sweep_expired_2pc_state_once`"
+    );
+
+    let fanout_rel = "crates/transport/src/client/table_pooled/fanout/mod.rs";
+    let fanout_src = model::fs::read_text(&root.join(fanout_rel), MAX_SOURCE_BYTES)
+        .unwrap_or_else(|e| panic!("failed to read {fanout_rel}: {e}"));
+    assert!(
+        fanout_src.contains("gsi_partition_index"),
+        "{fanout_rel}: GSI QueryReq routing must use canonical `gsi_partition_index`"
+    );
+
+    let files = collect_production_rs_files(&root);
+    let mut saw_microstore = 0usize;
+    let mut saw_table_rt = 0usize;
+    let mut saw_table_pooled = 0usize;
+    let mut violations = Vec::new();
+    for (rel, path) in &files {
+        if rel.starts_with(MICROSTORE_ROUTING_PREFIX) {
+            saw_microstore += 1;
+        }
+        if rel.starts_with(TABLE_RUNTIME_PREFIX) {
+            saw_table_rt += 1;
+        }
+        if rel.starts_with(TABLE_POOLED_PREFIX) {
+            saw_table_pooled += 1;
+        }
+        if rel.starts_with(MICROSTORE_ROUTING_PREFIX)
+            || rel.starts_with(TABLE_RUNTIME_PREFIX)
+            || rel.starts_with(TABLE_POOLED_PREFIX)
+            || rel.starts_with(TABLE_SRC_PREFIX)
+        {
+            let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+                .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+            violations.extend(scan_wave15b_source(rel, &content));
+        }
+    }
+
+    assert!(saw_microstore >= 4, "expected >=4 microstore_routing files");
+    assert!(saw_table_rt >= 4, "expected >=4 table_runtime files");
+    assert!(saw_table_pooled >= 3, "expected >=3 table_pooled files");
+    assert!(
+        violations.is_empty(),
+        "Wave 15B 2PC / GSI SSOT guard violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+
+    // Synthetic self-check: regressions fire in production code and comments/strings/tests are ignored.
+    let bad_routing = r#"
+        // tx_shards and cross_shard_tokens in comments must be ignored.
+        struct BadRouter {
+            tx_shards: ShardedCache<(TransactId, PartitionId), u32>,
+            cross_shard_tokens: ShardedCache<String, ([u8; 32], u64)>,
+        }
+        fn bad() {
+            let _ = "tx_shards cross_shard_tokens";
+            let _ = LocalGsiRecordSink::new(engine);
+        }
+        #[cfg(test)]
+        mod tests {
+            fn ok_in_test() {
+                let _ = tx_shards;
+            }
+        }
+    "#;
+    assert_eq!(
+        scan_wave15b_source(
+            "apps/agent/src/runtime/microstore_routing/table.rs",
+            bad_routing
+        )
+        .len(),
+        3
+    );
+
+    let bad_table_rt = r#"
+        // LocalGsiRecordSink in comments is ignored.
+        pub struct LocalGsiRecordSink { engine: TableEngine }
+        #[cfg(test)]
+        mod tests {
+            struct LocalGsiRecordSink;
+        }
+    "#;
+    assert_eq!(
+        scan_wave15b_source("apps/agent/src/table_runtime/workers.rs", bad_table_rt).len(),
+        1
+    );
+
+    let bad_fanout = r#"
+        fn ordered_query_partitions(is_gsi: bool, partitions: &[usize]) -> Result<Vec<usize>> {
+            if is_gsi {
+                return Ok((0..partitions.len()).collect());
+            }
+            Ok(vec![0])
+        }
+    "#;
+    assert_eq!(
+        scan_wave15b_source(
+            "crates/transport/src/client/table_pooled/fanout/mod.rs",
+            bad_fanout
+        )
+        .len(),
+        1
+    );
+
+    let good_fanout = r#"
+        // if is_gsi { return Ok((0..partitions.len()).collect()); } in comment is ignored.
+        fn ordered_query_partitions(req: &QueryReq, partitions: &[usize]) -> Result<Vec<usize>> {
+            let _ = gsi_partition_index("idx", b"pk", partitions.len())?;
+            Ok(vec![0])
+        }
+    "#;
+    assert_eq!(
+        scan_wave15b_source(
+            "crates/transport/src/client/table_pooled/fanout/mod.rs",
+            good_fanout
+        )
+        .len(),
+        0
+    );
+}
+
+const WAVE15C_PROTOCOL_PREFIXES: &[&str] = &[
+    "crates/s3/src/",
+    "crates/registry/src/",
+    "crates/sqs/src/",
+    "crates/webdav/src/",
+    "crates/nfs/src/",
+    "crates/id-vault/src/",
+    "crates/rdb/src/",
+];
+
+const WAVE15C_FORBIDDEN_SENTINELS: &[&str] = &[
+    "\"__quota__\"",
+    "\"__intent__\"",
+    "\"__gc__\"",
+    "\"__web__\"",
+    "\"__ttl__\"",
+    "\"__repo__\"",
+    "\"__meta\"",
+];
+
+fn is_wave15c_protocol_prod(rel: &str) -> bool {
+    WAVE15C_PROTOCOL_PREFIXES.iter().any(|p| rel.starts_with(p))
+        && !rel.ends_with("/test_support.rs")
+        && !rel.ends_with("/tests.rs")
+        && !rel.contains("/tests/")
+}
+
+fn scan_wave15c_source(rel: &str, content: &str) -> Vec<String> {
+    let prod_lines = extract_production_lines(content);
+    let cleaned = strip_rust_comments(&prod_lines);
+    let mut violations = Vec::new();
+    let is_protocol = is_wave15c_protocol_prod(rel);
+
+    for (line_no, code) in cleaned {
+        let masked = mask_rust_string_literals(&code);
+        if is_protocol
+            && (masked.contains(".scan(&ScanReq") || rust_identifiers(&masked).contains(&"ScanReq"))
+        {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden operational `ScanReq` in protocol crate (use composite PK/SK or GSI `QueryReq`)"
+            ));
+        }
+        if is_protocol {
+            for sentinel in WAVE15C_FORBIDDEN_SENTINELS {
+                if code.contains(sentinel) {
+                    violations.push(format!(
+                        "{rel}:{line_no}: forbidden magic-key table smuggling sentinel `{sentinel}` (use dedicated platform table or striped quota key)"
+                    ));
+                }
+            }
+        }
+        if rel == "crates/metadata/src/database/mod.rs" && masked.contains("std::sync::Mutex") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden raw `std::sync::Mutex` in `MetadataStore` (use bounded `model::cache::ShardedCache`)"
+            ));
+        }
+    }
+    violations
+}
+
+#[test]
+fn wave15c_protocol_retire_bounds_guards() {
+    let root = workspace_root();
+    let files = collect_production_rs_files(&root);
+    let mut violations = Vec::new();
+    let mut matched_protocols = std::collections::BTreeSet::new();
+
+    for (rel, path) in &files {
+        if rel == SSOT_GUARDS_REL {
+            continue;
+        }
+        for pfx in WAVE15C_PROTOCOL_PREFIXES {
+            if rel.starts_with(pfx) {
+                matched_protocols.insert(*pfx);
+            }
+        }
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        violations.extend(scan_wave15c_source(rel, &content));
+    }
+
+    assert_eq!(
+        matched_protocols.len(),
+        WAVE15C_PROTOCOL_PREFIXES.len(),
+        "expected to audit all protocol crates, only saw {matched_protocols:?}"
+    );
+    assert!(
+        violations.is_empty(),
+        "Wave 15C Protocol/Retire/Bounds SSOT guard violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+
+    // Self-check: detector catches operational ScanReq + all 7 smuggling sentinels + MetadataStore std::sync::Mutex
+    // in production code, while ignoring comments and #[cfg(test)] modules.
+    let bad_proto = r#"
+        // .scan(&ScanReq { }) "__quota__" "__intent__" "__gc__" "__web__" "__ttl__" "__repo__" "__meta"
+        fn bad() {
+            let _ = table.scan(&ScanReq { limit: 1 });
+            let _ = "__quota__";
+            let _ = "__intent__";
+            let _ = "__gc__";
+            let _ = "__web__";
+            let _ = "__ttl__";
+            let _ = "__repo__";
+            let _ = "__meta";
+        }
+        #[cfg(test)]
+        mod tests {
+            fn ok_in_test() {
+                let _ = table.scan(&ScanReq { limit: 1 });
+                let _ = "__quota__";
+            }
+        }
+    "#;
+    assert_eq!(
+        scan_wave15c_source("crates/s3/src/multipart/bad.rs", bad_proto).len(),
+        8
+    );
+    assert_eq!(
+        scan_wave15c_source(
+            "crates/metadata/src/database/mod.rs",
+            "struct S { m: std::sync::Mutex<u64> }"
+        )
+        .len(),
+        1
+    );
+    assert_eq!(
+        scan_wave15c_source(
+            "crates/registry/src/storage/uploads.rs",
+            "let _ = tables.query(&QueryReq { limit: 1 });"
+        )
+        .len(),
+        0
+    );
+}
+
+const WAVE16B_TABLE_SPLIT_REL: &str = "crates/table/src/engine/split.rs";
+const WAVE16B_AUTORAG_RPC_REL: &str = "apps/agent/src/table_runtime/auto_rag/rpc_handler.rs";
+const WAVE16B_FORBIDDEN_KEYS_HYBRID_REL: &str = "crates/table/src/keys_hybrid.rs";
+
+fn scan_wave16b_source(rel: &str, content: &str) -> Vec<String> {
+    let prod_lines = extract_production_lines(content);
+    let cleaned = strip_rust_comments(&prod_lines);
+    let mut violations = Vec::new();
+
+    for (line_no, code) in cleaned {
+        let masked = mask_rust_string_literals(&code);
+        let compact: String = masked.chars().filter(|c| !c.is_whitespace()).collect();
+        if rel.starts_with(TABLE_SRC_PREFIX) && compact.contains("emit_cdc:true") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden unconditional `emit_cdc: true` bypass (use demand-gated `CdcEmission::DemandGated`)"
+            ));
+        }
+        if rel.starts_with(TABLE_SRC_PREFIX) && rust_identifiers(&masked).contains(&"keys_hybrid") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden legacy `keys_hybrid` trampoline reference (use `crate::keys::hybrid`)"
+            ));
+        }
+        if rel == WAVE16B_TABLE_SPLIT_REL
+            && (compact.contains("slab_port().pin_batch(")
+                || compact.contains("slab.pin_batch(")
+                || compact.contains("slab_port.pin_batch("))
+        {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden unguarded `pin_batch` in `split.rs` (use RAII `ScopedSlabPin::pin_batch`)"
+            ));
+        }
+        if rel == WAVE16B_AUTORAG_RPC_REL && compact.contains("all_shard_engines(") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden per-event/CRUD `all_shard_engines(` fan-out in `AgentAutoRagRpc` (anchor policies on canonical authority shard + `O(1)` bucket-prefix matcher)"
+            ));
+        }
+    }
+    violations
+}
+
+#[test]
+fn wave16b_table_cdc_split_autorag_guards() {
+    let root = workspace_root();
+    assert!(
+        !root.join(WAVE16B_FORBIDDEN_KEYS_HYBRID_REL).exists(),
+        "forbidden legacy trampoline file `{WAVE16B_FORBIDDEN_KEYS_HYBRID_REL}` must remain deleted"
+    );
+
+    let files = collect_production_rs_files(&root);
+    let mut violations = Vec::new();
+    let mut saw_split = false;
+    let mut saw_autorag_rpc = false;
+    let mut saw_cdc_gate = false;
+
+    for (rel, path) in &files {
+        if rel == SSOT_GUARDS_REL {
+            continue;
+        }
+        if rel == WAVE16B_TABLE_SPLIT_REL {
+            saw_split = true;
+        }
+        if rel == WAVE16B_AUTORAG_RPC_REL {
+            saw_autorag_rpc = true;
+        }
+        if rel == "crates/table/src/engine/cdc_gate.rs" {
+            saw_cdc_gate = true;
+        }
+        if rel.starts_with(TABLE_SRC_PREFIX) || rel == WAVE16B_AUTORAG_RPC_REL {
+            let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+                .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+            violations.extend(scan_wave16b_source(rel, &content));
+            if rel == WAVE16B_TABLE_SPLIT_REL && !content.contains("ScopedSlabPin") {
+                violations.push(format!(
+                    "{WAVE16B_TABLE_SPLIT_REL}: missing canonical RAII `ScopedSlabPin` guard"
+                ));
+            }
+        }
+    }
+
+    assert!(saw_split, "missing `{WAVE16B_TABLE_SPLIT_REL}`");
+    assert!(saw_autorag_rpc, "missing `{WAVE16B_AUTORAG_RPC_REL}`");
+    assert!(
+        saw_cdc_gate,
+        "missing `crates/table/src/engine/cdc_gate.rs`"
+    );
+    assert!(
+        violations.is_empty(),
+        "Wave 16B Table CDC / Split Slab / Auto-RAG / Hybrid Keys SSOT guard violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+
+    // Self-check: regressions fire in production code while comments/strings/tests are ignored.
+    let bad_table = r#"
+        // emit_cdc: true and keys_hybrid in comments are ignored.
+        mod keys_hybrid;
+        fn bad() {
+            let _ = ItemTransition { emit_cdc: true };
+            let _ = "emit_cdc: true";
+        }
+        #[cfg(test)]
+        mod tests {
+            fn ok_in_test() {
+                let _ = ItemTransition { emit_cdc: true };
+            }
+        }
+    "#;
+    assert_eq!(
+        scan_wave16b_source("crates/table/src/engine/pipeline.rs", bad_table).len(),
+        2
+    );
+
+    let bad_split = r#"
+        // tx.slab_port().pin_batch(&ptrs) in comment is ignored.
+        fn bad(tx: &TableWriteTx, ptrs: &[ExtentPtr]) {
+            let _ = tx.slab_port().pin_batch(ptrs);
+        }
+    "#;
+    assert_eq!(
+        scan_wave16b_source(WAVE16B_TABLE_SPLIT_REL, bad_split).len(),
+        1
+    );
+
+    let bad_rpc = r#"
+        fn bad(&self) {
+            let _ = self.table_router.all_shard_engines();
+        }
+    "#;
+    assert_eq!(
+        scan_wave16b_source(WAVE16B_AUTORAG_RPC_REL, bad_rpc).len(),
+        1
+    );
+
+    let good_split = r#"
+        fn good(slab: &dyn SlabPort, ptrs: &[ExtentPtr]) -> Result<()> {
+            let _guard = ScopedSlabPin::pin_batch(slab, ptrs)?;
+            Ok(())
+        }
+    "#;
+    assert_eq!(
+        scan_wave16b_source(WAVE16B_TABLE_SPLIT_REL, good_split).len(),
+        0
+    );
+}
+
+const WAVE16C_FORBIDDEN_VOLUME_JOURNAL_IDENTS: &[&str] = &[
+    "create_segmented",
+    "open_settled",
+    "prepare_instance_path",
+    "create_directory",
+    "open_journal_file",
+    "attach_journal_io_file",
+    "fs_ops",
+];
+
+const WAVE16C_FORBIDDEN_VOLUME_WAL_IDENTS: &[&str] =
+    &["resolve_wal_path", "wal_enabled", "is_wal_enabled"];
+
+fn scan_wave16c_source(rel: &str, content: &str) -> Vec<String> {
+    let prod_lines = extract_production_lines(content);
+    let cleaned = strip_rust_comments(&prod_lines);
+    let mut violations = Vec::new();
+
+    for (line_no, code) in cleaned {
+        let masked = mask_rust_string_literals(&code);
+        let trimmed = masked.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let idents = rust_identifiers(trimmed);
+        let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+
+        if rel.starts_with("crates/volume/src/") {
+            if code.contains(".overlay.wal") {
+                violations.push(format!(
+                    "{rel}:{line_no}: forbidden external `.overlay.wal` sidecar reference (use embedded Region-2 `RingLane::OverlayWal`)"
+                ));
+            }
+            for &forbidden in WAVE16C_FORBIDDEN_VOLUME_WAL_IDENTS {
+                if idents.contains(&forbidden) {
+                    violations.push(format!(
+                        "{rel}:{line_no}: forbidden Wave 16C OverlayWal sidecar/toggle symbol `{forbidden}`"
+                    ));
+                }
+            }
+            for &forbidden in WAVE16C_FORBIDDEN_VOLUME_JOURNAL_IDENTS {
+                if idents.contains(&forbidden) {
+                    violations.push(format!(
+                        "{rel}:{line_no}: forbidden Wave 16C external journal fs_ops symbol `{forbidden}` (use embedded Region-2 `Shard::create_embedded*`/`open_embedded`)"
+                    ));
+                }
+            }
+        }
+
+        if rel.starts_with("crates/nfs/src/") {
+            if code.contains("recovery-values/") {
+                violations.push(format!(
+                    "{rel}:{line_no}: forbidden monolithic NFS `recovery-values/` overflow blob key (use per-client `client/<id_hex>` rows)"
+                ));
+            }
+            if rel == "crates/nfs/src/state/persistence.rs" {
+                if idents.contains(&"RefCell") {
+                    violations.push(format!(
+                        "{rel}:{line_no}: forbidden pod-local non-`Sync` `RefCell` revision cache in NFS `Persistence` (use stateless reload+CAS retry)"
+                    ));
+                }
+                if code.contains("\"recovery\"") {
+                    violations.push(format!(
+                        "{rel}:{line_no}: forbidden monolithic `\"recovery\"` row key in NFS `Persistence` (use `meta/epoch` + `client/<id_hex>`)"
+                    ));
+                }
+            }
+        }
+
+        if rel.starts_with("crates/s3/src/") {
+            if compact.contains("bucket_directory:Option<") {
+                violations.push(format!(
+                    "{rel}:{line_no}: forbidden optional `bucket_directory: Option<...>` in `crates/s3` (`Directory` port is mandatory)"
+                ));
+            }
+            if rel == "crates/s3/src/server/config.rs" && compact.contains("pubbuckets:") {
+                violations.push(format!(
+                    "{rel}:{line_no}: forbidden static `S3SecurityConfig::buckets` map (use mandatory `bucket_directory: Arc<dyn Directory>`)"
+                ));
+            }
+        }
+    }
+    violations
+}
+
+#[test]
+fn wave16c_wal_journal_nfs_s3_guards() {
+    let root = workspace_root();
+    assert!(
+        !root.join("crates/volume/src/journal/fs_ops.rs").exists(),
+        "crates/volume/src/journal/fs_ops.rs must remain physically deleted"
+    );
+    let persistence_src = model::fs::read_text(
+        &root.join("crates/nfs/src/state/persistence.rs"),
+        MAX_SOURCE_BYTES,
+    )
+    .expect("read crates/nfs/src/state/persistence.rs");
+    assert!(
+        persistence_src.contains("verify_blake3_frame")
+            && persistence_src.contains("Magic::NfsStatePersistence"),
+        "crates/nfs/src/state/persistence.rs must enforce strict Magic::NfsStatePersistence framing"
+    );
+
+    let files = collect_production_rs_files(&root);
+    let mut violations = Vec::new();
+    for (rel, path) in &files {
+        if rel == SSOT_GUARDS_REL {
+            continue;
+        }
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        violations.extend(scan_wave16c_source(rel, &content));
+    }
+    assert!(
+        violations.is_empty(),
+        "Wave 16C Embedded WAL/Journal & NFS/S3 SSOT guard violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+
+    // Self-check: catches synthetic regressions in prod lines and ignores comments/tests.
+    let bad_volume = r#"
+        // .overlay.wal resolve_wal_path create_segmented fs_ops ignored in comments
+        mod fs_ops;
+        fn bad() {
+            let _ = ".overlay.wal";
+            let _ = resolve_wal_path();
+            let _ = create_segmented();
+            let _ = open_journal_file();
+        }
+        #[cfg(test)]
+        mod tests {
+            fn ok() { let _ = create_segmented(); }
+        }
+    "#;
+    assert_eq!(
+        scan_wave16c_source("crates/volume/src/journal/bad.rs", bad_volume).len(),
+        5
+    );
+
+    let bad_nfs = r#"
+        // recovery-values/ RefCell "recovery" ignored in comments
+        struct Persistence { rev: RefCell<Option<u64>> }
+        fn bad() {
+            let _ = "recovery-values/abc";
+            let _ = "recovery";
+        }
+        #[cfg(test)]
+        mod tests {
+            fn ok() { let _ = "recovery-values/abc"; }
+        }
+    "#;
+    assert_eq!(
+        scan_wave16c_source("crates/nfs/src/state/persistence.rs", bad_nfs).len(),
+        3
+    );
+
+    let bad_s3 = r#"
+        // bucket_directory: Option<Arc<dyn Directory>> pub buckets: ignored in comments
+        pub struct S3SecurityConfig {
+            pub buckets: BTreeMap<String, DatasetId>,
+            pub bucket_directory: Option<Arc<dyn Directory>>,
+        }
+    "#;
+    assert_eq!(
+        scan_wave16c_source("crates/s3/src/server/config.rs", bad_s3).len(),
+        2
+    );
+}
+
+const WAVE16A_START_PREFIX: &str = "apps/agent/src/runtime/start/";
+const WAVE16A_ADMIN_PREFIX: &str = "apps/agent/src/runtime/admin/";
+const WAVE16A_CLUSTER_PREFIX: &str = "apps/agent/src/lifecycle/cluster/";
+const WAVE16A_SNAPSHOT_PREFIX: &str = "apps/agent/src/lifecycle/snapshot_worker/";
+const WAVE16A_ILM_PREFIX: &str = "apps/agent/src/lifecycle/ilm_worker/";
+const WAVE16A_BRANCH_RPC_REL: &str = "apps/agent/src/catalog/branch_rpc.rs";
+const WAVE16A_PROJECTION_RPC_REL: &str = "apps/agent/src/runtime/projection_rpc.rs";
+const WAVE16A_MICROSTORE_PROVISION_REL: &str = "crates/pool/src/microstore/provision.rs";
+
+fn scan_wave16a_source(rel: &str, content: &str) -> Vec<String> {
+    let prod_lines = extract_production_lines(content);
+    let cleaned = strip_rust_comments(&prod_lines);
+    let mut violations = Vec::new();
+
+    for (line_no, code) in &cleaned {
+        let masked = mask_rust_string_literals(code);
+        let trimmed = masked.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let idents = rust_identifiers(trimmed);
+        let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+
+        if rel.starts_with(WAVE16A_START_PREFIX) {
+            if idents.contains(&"raw_store") {
+                violations.push(format!(
+                    "{rel}:{line_no}: forbidden zombie `raw_store` in agent startup (`MicroStoreRouter` is the sole local storage owner)"
+                ));
+            }
+            if compact.contains("pub(super)owner:") || compact.contains("StoragePlane::owner") {
+                violations.push(format!(
+                    "{rel}:{line_no}: forbidden zombie `StoragePlane::owner` field outside `MicroStoreRouter`"
+                ));
+            }
+            if idents.contains(&"install_shard_replication_router")
+                || idents.contains(&"attach_quorum_all")
+            {
+                violations.push(format!(
+                    "{rel}:{line_no}: forbidden single-shard-only replication wiring in agent startup (use per-shard `ReplicationCluster` lanes)"
+                ));
+            }
+        }
+
+        if rel.starts_with(WAVE16A_ADMIN_PREFIX)
+            && (idents.contains(&"raw_store") || compact.contains("self.store."))
+        {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden single-store `raw_store`/`self.store` access in `AgentAdminService` (derive fencing & telemetry from `MicroStoreRouter`)"
+            ));
+        }
+
+        if rel.starts_with(WAVE16A_CLUSTER_PREFIX)
+            && (idents.contains(&"install_shard_replication_router")
+                || idents.contains(&"attach_quorum_all")
+                || compact.contains("self.engines.applier"))
+        {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden single-shard-only replication wiring in `ReplicationCluster` (manage per-shard lanes `0..K-1` via `MultiShardQuorumReplica`)"
+            ));
+        }
+
+        if rel == WAVE16A_BRANCH_RPC_REL
+            && (idents.contains(&"raw_store") || compact.contains("BranchStore::new("))
+        {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden single-store `BranchStore::new`/`raw_store` in `AgentBranchRpc` (route via `MicroStoreBranchRouter`)"
+            ));
+        }
+
+        if rel == WAVE16A_PROJECTION_RPC_REL && compact.contains("unwrap_or(DatasetId::SYSTEM)") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden `unwrap_or(DatasetId::SYSTEM)` fallback in `AgentProjectionRpc` (fail closed with `Error::NotFound`)"
+            ));
+        }
+
+        if (rel.starts_with(WAVE16A_SNAPSHOT_PREFIX) || rel.starts_with(WAVE16A_ILM_PREFIX))
+            && (compact.contains("transaction_wait(")
+                || compact.contains("WormLockStore::new(")
+                || compact.contains("WormLockStore::with_slab("))
+        {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden unreplicated direct store write / unwired `WormLockStore` in lifecycle worker (use `shard.kv_durability()` / `shard.worm_lock_store()`)"
+            ));
+        }
+    }
+
+    if rel == WAVE16A_MICROSTORE_PROVISION_REL
+        && let Some(body) = extract_fn_body_from_prod(&cleaned, "open_disk_shards")
+        && !body.contains("with_shared_budget(")
+    {
+        violations.push(format!(
+            "{rel}: `open_disk_shards` must bind every shard to the single node-wide `Arc<MemoryBudget>` via `with_shared_budget(`"
+        ));
+    }
+
+    violations
+}
+
+#[test]
+fn wave16a_multishard_repl_budget_branch_guards() {
+    let root = workspace_root();
+
+    // Positive canonical SSOT presence checks.
+    for (rel, required_tokens) in [
+        (
+            "crates/volume/src/budget/scoped.rs",
+            &["with_shared_budget"][..],
+        ),
+        (
+            "crates/replication/src/multi_shard.rs",
+            &["derive_shard_group_id", "MultiShardQuorumReplica"][..],
+        ),
+        (
+            "apps/agent/src/catalog/branch_router.rs",
+            &["MicroStoreBranchRouter", "shard_for_scope"][..],
+        ),
+        (
+            "apps/agent/src/runtime/start/storage.rs",
+            &["MemoryBudget::new(", "open_primary_shard_store("][..],
+        ),
+        (
+            "apps/agent/src/runtime/start/runtime.rs",
+            &["all_shards_fenced(", "memory_budget("][..],
+        ),
+        (
+            "apps/agent/src/lifecycle/cluster/bootstrap.rs",
+            &["MultiShardQuorumReplica::new(", "derive_shard_group_id("][..],
+        ),
+        (
+            "apps/agent/src/runtime/quota/ledger.rs",
+            &["QUOTA_DATASET_BYTES_PREFIX", "evict_dataset("][..],
+        ),
+        (
+            "apps/agent/src/runtime/projection_rpc.rs",
+            &["shard_for_projection"][..],
+        ),
+    ] {
+        let content = model::fs::read_text(&root.join(rel), MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        for token in required_tokens {
+            assert!(
+                content.contains(token),
+                "{rel}: expected Wave 16A canonical SSOT symbol `{token}`"
+            );
+        }
+    }
+
+    let files = collect_production_rs_files(&root);
+    let mut violations = Vec::new();
+    let mut checked = 0usize;
+    for (rel, path) in &files {
+        if rel.starts_with(WAVE16A_START_PREFIX)
+            || rel.starts_with(WAVE16A_ADMIN_PREFIX)
+            || rel.starts_with(WAVE16A_CLUSTER_PREFIX)
+            || rel.starts_with(WAVE16A_SNAPSHOT_PREFIX)
+            || rel.starts_with(WAVE16A_ILM_PREFIX)
+            || rel == WAVE16A_BRANCH_RPC_REL
+            || rel == WAVE16A_PROJECTION_RPC_REL
+            || rel == WAVE16A_MICROSTORE_PROVISION_REL
+        {
+            checked += 1;
+            let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+                .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+            violations.extend(scan_wave16a_source(rel, &content));
+        }
+    }
+
+    assert!(
+        checked >= 15,
+        "expected >=15 audited Wave 16A files, found {checked}"
+    );
+    assert!(
+        violations.is_empty(),
+        "Wave 16A multi-shard consensus/budget/branch/ops SSOT guard violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+
+    // Self-check: regressions fire in production code and comments/strings/tests are ignored.
+    let bad_start = r#"
+        // raw_store and pub(super) owner: in comments are ignored.
+        struct StoragePlane {
+            pub(super) owner: Arc<Owner>,
+        }
+        fn open() {
+            let raw_store = pool::Pool::open_store();
+            let _ = "raw_store";
+            router.install_shard_replication_router();
+        }
+        #[cfg(test)]
+        mod tests {
+            fn ok_in_test() { let raw_store = 1; let _ = raw_store; }
+        }
+    "#;
+    assert_eq!(
+        scan_wave16a_source("apps/agent/src/runtime/start/storage.rs", bad_start).len(),
+        3
+    );
+
+    let bad_cluster = r#"
+        fn bad() {
+            router.attach_quorum_all(&coord);
+            self.engines.applier.applied_order();
+        }
+    "#;
+    assert_eq!(
+        scan_wave16a_source("apps/agent/src/lifecycle/cluster/bootstrap.rs", bad_cluster).len(),
+        2
+    );
+
+    let bad_proj = r#"
+        fn bad() {
+            let ds = self.catalog.bucket(b).unwrap_or(DatasetId::SYSTEM);
+        }
+    "#;
+    assert_eq!(
+        scan_wave16a_source(WAVE16A_PROJECTION_RPC_REL, bad_proj).len(),
+        1
+    );
+
+    let bad_provision = r#"
+        pub(super) fn open_disk_shards() {
+            let _ = open_or_create_owner();
+        }
+    "#;
+    assert_eq!(
+        scan_wave16a_source(WAVE16A_MICROSTORE_PROVISION_REL, bad_provision).len(),
+        1
+    );
+
+    let bad_ops = r#"
+        fn bad() {
+            let _ = WormLockStore::new(store);
+            store.transaction_wait(t, |tx| tx.put(k, v));
+        }
+    "#;
+    assert_eq!(
+        scan_wave16a_source(
+            "apps/agent/src/lifecycle/snapshot_worker/retention.rs",
+            bad_ops
+        )
+        .len(),
+        2
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Wave 17C: multi-stripe block cold tiering, volume-scoped pin reclamation, replicated object
+// branches, and the single `OnlineGcEngine` GC authority.
+// ---------------------------------------------------------------------------
+
+const WAVE17C_BLOCK_PREFIX: &str = "crates/pool/src/block/";
+const WAVE17C_BLOCK_ROUTER_REL: &str = "apps/agent/src/runtime/microstore_routing/block.rs";
+const WAVE17C_AGENT_BRANCH_REL: &str = "apps/agent/src/catalog/branch.rs";
+const WAVE17C_AGENT_PREFIX: &str = "apps/agent/src/";
+const WAVE17C_DELETED_OFFLINE_GC_FILES: &[&str] = &[
+    "crates/pool/src/gc/prune.rs",
+    "crates/pool/src/gc/rewrite.rs",
+    "crates/pool/src/gc/repack.rs",
+];
+
+fn scan_wave17c_source(rel: &str, content: &str) -> Vec<String> {
+    let prod_lines = extract_production_lines(content);
+    let cleaned = strip_rust_comments(&prod_lines);
+    let mut violations = Vec::new();
+
+    for (line_no, code) in &cleaned {
+        let masked = mask_rust_string_literals(code);
+        let trimmed = masked.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let idents = rust_identifiers(trimmed);
+        let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+
+        if rel.starts_with(WAVE17C_BLOCK_PREFIX) && idents.contains(&"ExtentGuard") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden local `ExtentGuard` duplicate (use canonical `contracts::slab::ScopedSlabWrite`)"
+            ));
+        }
+        if idents.contains(&"has_any_pins_fast") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden shard-wide `has_any_pins_fast` cold-extent retention (scope branch retention to the exact block `VolumeId`)"
+            ));
+        }
+        if idents.contains(&"with_branch_store") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden dead `FileObjects::with_branch_store` (branched objects route through `BranchObjectRouter`)"
+            ));
+        }
+        if idents.contains(&"CHUNK_RETIRED") || compact.contains("starts_with(CHUNK_RETIRED)") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden string-prefix retired-chunk conflict matching (use structured `ChunkRetired` classification)"
+            ));
+        }
+        if compact.contains("gc::collect(")
+            || idents.contains(&"collect_shared")
+            || idents.contains(&"repack_indexed")
+            || idents.contains(&"collect_offline")
+            || idents.contains(&"collect_with_publish_hook")
+        {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden legacy stop-the-world offline GC (`OnlineGcEngine` is the sole GC authority)"
+            ));
+        }
+        if rel == WAVE17C_BLOCK_ROUTER_REL
+            && (compact.contains("config.shard_id")
+                || compact.contains("pubshard_id:ShardId")
+                || idents.contains(&"ApprovalBlockBinding"))
+        {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden single-stripe `config.shard_id` coupling in `MicroStoreBlockRouter` (route every `(VolumeId, ShardId)`)"
+            ));
+        }
+        if rel == WAVE17C_AGENT_BRANCH_REL
+            && (compact.contains("shard.store")
+                || compact.contains("BranchStore::new(")
+                || compact.contains("PoolObjectBranchStore::new("))
+        {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden raw-store `PoolObjectBranchStore` (bind via `PoolObjectBranchStore::for_shard` -> replicated `shard.branch_store()`)"
+            ));
+        }
+        if rel.starts_with(WAVE17C_AGENT_PREFIX) && idents.contains(&"BlockHandle") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden redundant top-level `BlockHandle` (the multi-stripe `MicroStoreBlockRouter` is the sole block owner)"
+            ));
+        }
+    }
+    violations
+}
+
+#[test]
+fn wave17c_block_tiering_branch_online_gc_guards() {
+    let root = workspace_root();
+
+    for rel in WAVE17C_DELETED_OFFLINE_GC_FILES {
+        assert!(
+            !root.join(rel).exists(),
+            "{rel}: legacy offline GC module must stay physically deleted"
+        );
+    }
+
+    // Positive canonical SSOT presence checks.
+    for (rel, required_tokens) in [
+        (
+            WAVE17C_BLOCK_ROUTER_REL,
+            &[
+                "fn has_background_checkpoint",
+                "fn background_checkpoint_interval",
+                "fn checkpoint_background",
+                "active_block_shards(",
+                "max_io_bytes_for(",
+                "MicroStoreBlockStripeAdmin",
+            ][..],
+        ),
+        (
+            "crates/pool/src/block/tier_sweep.rs",
+            &["ScopedSlabWrite", "volume_has_branches("][..],
+        ),
+        (
+            "crates/pool/src/block/admin.rs",
+            &["volume_has_branches("][..],
+        ),
+        (
+            "crates/pool/src/block/mod.rs",
+            &[
+                "fn volume_has_branches",
+                "pub fn active_block_shards",
+                "pub fn max_io_bytes_for",
+            ][..],
+        ),
+        (
+            WAVE17C_AGENT_BRANCH_REL,
+            &["PoolObjectBranchStore::for_shard(", "shard.branch_store()"][..],
+        ),
+        ("crates/pool/src/gc/mod.rs", &["OnlineGcEngine"][..]),
+        ("crates/pool/src/blob/gc.rs", &["ChunkRetired"][..]),
+    ] {
+        let content = model::fs::read_text(&root.join(rel), MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        for token in required_tokens {
+            assert!(
+                content.contains(token),
+                "{rel}: expected Wave 17C canonical SSOT symbol `{token}`"
+            );
+        }
+    }
+
+    let files = collect_production_rs_files(&root);
+    let mut violations = Vec::new();
+    let mut checked = 0usize;
+    for (rel, path) in &files {
+        if rel == SSOT_GUARDS_REL {
+            continue;
+        }
+        checked += 1;
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        violations.extend(scan_wave17c_source(rel, &content));
+    }
+    assert!(
+        checked >= 500,
+        "expected >=500 audited production files, found {checked}"
+    );
+    assert!(
+        violations.is_empty(),
+        "Wave 17C block tiering / branch replication / online GC SSOT guard violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+
+    // Self-check: regressions fire in production code; comments, strings and tests are ignored.
+    let bad_block = r#"
+        // struct ExtentGuard and has_any_pins_fast in comments are ignored.
+        struct ExtentGuard<'a> { slab: &'a dyn SlabPort }
+        fn delete() {
+            let _ = "has_any_pins_fast";
+            let pinned = self.has_any_pins_fast()?;
+        }
+        #[cfg(test)]
+        mod tests {
+            fn ok_in_test() { let _ = owner.has_any_pins_fast(); }
+        }
+    "#;
+    assert_eq!(
+        scan_wave17c_source("crates/pool/src/block/tier_sweep.rs", bad_block).len(),
+        2
+    );
+
+    let bad_gc = r#"
+        fn bad() {
+            let _ = pool::gc::collect(&pool, options)?;
+            let _ = pool::gc::repack_indexed(&pool)?;
+            crate::gc::collect_shared(&pool, exec, options, timeout)?;
+            matches!(error, Error::Conflict(m) if m.starts_with(CHUNK_RETIRED));
+            let fo = FileObjects::new(fs)?.with_branch_store(bs);
+        }
+    "#;
+    assert_eq!(
+        scan_wave17c_source("apps/cli/src/storage/mod.rs", bad_gc).len(),
+        5
+    );
+
+    let bad_router = r#"
+        pub struct MicroStoreBlockRouterConfig { pub shard_id: ShardId }
+        fn admin(&self) { self.owner_for(volume, self.config.shard_id) }
+        fn handle(h: BlockHandle) {}
+    "#;
+    assert_eq!(
+        scan_wave17c_source(WAVE17C_BLOCK_ROUTER_REL, bad_router).len(),
+        3
+    );
+
+    let bad_branch = r#"
+        fn resolve(shard: &MicroStoreShard) {
+            let s = PoolObjectBranchStore::new(Arc::clone(&shard.store), durability);
+        }
+    "#;
+    assert_eq!(
+        scan_wave17c_source(WAVE17C_AGENT_BRANCH_REL, bad_branch).len(),
+        1
+    );
+}
+
+const WAVE17A_RDB_PREFIX: &str = "crates/rdb/src/";
+
+fn scan_wave17a_rdb_source(rel: &str, content: &str) -> Vec<String> {
+    if !rel.starts_with(WAVE17A_RDB_PREFIX) {
+        return Vec::new();
+    }
+    let prod_lines = extract_production_lines(content);
+    let cleaned = strip_rust_comments(&prod_lines);
+    let mut violations = Vec::new();
+
+    for &(line_no, ref code) in &cleaned {
+        let masked = mask_rust_string_literals(code);
+        let idents = rust_identifiers(&masked);
+        if idents.contains(&"store_for_table") || idents.contains(&"shard_key_for_table") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden per-table shard split (`store_for_table` / `shard_key_for_table`); route database families via `shard_key_for_database` / `store_for_database`"
+            ));
+        }
+        if idents.contains(&"collect_unique_column_sets") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden O(N) full-table unique scan `collect_unique_column_sets` (synthesize backing unique B-tree `IndexMeta` on CREATE/ALTER TABLE)"
+            ));
+        }
+        if idents.contains(&"scan_table_rows_in_tx") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden un-streamed full-table `scan_table_rows_in_tx` (use `RdbAccessPlan` / `execute_access_plan` or `visit_table_rows_stream`)"
+            ));
+        }
+    }
+    violations
+}
+
+#[test]
+fn wave17a_rdb_planner_tx_guards() {
+    let root = workspace_root();
+
+    // Positive canonical SSOT presence checks.
+    for (rel, required_tokens) in [
+        (
+            "crates/rdb/src/storage/mod.rs",
+            &["shard_key_for_database"][..],
+        ),
+        (
+            "crates/rdb/src/exec/mod.rs",
+            &[
+                "store_for_database",
+                "max_query_bytes",
+                "max_copy_out_bytes",
+            ][..],
+        ),
+        (
+            "crates/rdb/src/exec/plan/mod.rs",
+            &[
+                "enum RdbAccessPlan",
+                "PkPoint",
+                "PkRange",
+                "BTreeIndexPoint",
+                "BTreeIndexRange",
+                "VectorTopK",
+                "StreamingSeqScan",
+                "plan_table_access",
+                "plan_join_lookup",
+            ][..],
+        ),
+        (
+            "crates/rdb/src/exec/plan/scan.rs",
+            &["check_parent_key_exists", "visit_table_rows_stream"][..],
+        ),
+        (
+            "crates/rdb/src/mvcc/tx_state.rs",
+            &["staged_vector_ops", "StagedVectorOp"][..],
+        ),
+        (
+            "crates/rdb/src/storage/branch_io/ops.rs",
+            &[
+                "scan_prefix_iter",
+                "visit_prefix_stream",
+                "visit_range_stream",
+            ][..],
+        ),
+        (
+            "crates/rdb/src/exec/ddl/index.rs",
+            &["synthesize_unique_indexes_for_table"][..],
+        ),
+        (
+            "crates/rdb/src/exec/ddl/reclaim.rs",
+            &["reclaim_btree_index_storage"][..],
+        ),
+        (
+            "crates/contracts/src/rdb/error.rs",
+            &["OutOfMemory", "\"53200\""][..],
+        ),
+    ] {
+        let content = model::fs::read_text(&root.join(rel), MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        for token in required_tokens {
+            assert!(
+                content.contains(token),
+                "{rel}: expected Wave 17A canonical SSOT symbol `{token}`"
+            );
+        }
+    }
+
+    let files = collect_production_rs_files(&root);
+    let mut violations = Vec::new();
+    let mut checked = 0usize;
+    for (rel, path) in &files {
+        if rel.starts_with(WAVE17A_RDB_PREFIX) {
+            checked += 1;
+            let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+                .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+            violations.extend(scan_wave17a_rdb_source(rel, &content));
+        }
+    }
+
+    assert!(
+        checked >= 20,
+        "expected >=20 audited Wave 17A RDB files, found {checked}"
+    );
+    assert!(
+        violations.is_empty(),
+        "Wave 17A RDB multi-shard TX/planner/streaming SSOT guard violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+
+    // Self-check: regressions fire in production code while comments, strings, and tests are ignored.
+    let bad_rdb = r#"
+        // store_for_table, shard_key_for_table, collect_unique_column_sets in comments are ignored.
+        fn bad_exec() {
+            let _ = "store_for_table collect_unique_column_sets scan_table_rows_in_tx";
+            let _ = self.store_for_table(root_db_id, tbl.table_oid);
+            let _ = shard_key_for_table(root_db_id, 1);
+            let _ = collect_unique_column_sets(tbl);
+            let _ = self.scan_table_rows_in_tx(None, db, root_db_id, tbl, None);
+        }
+        #[cfg(test)]
+        mod tests {
+            fn ok_in_test() {
+                let _ = store_for_table(1, 2);
+                let _ = collect_unique_column_sets(tbl);
+            }
+        }
+    "#;
+    assert_eq!(
+        scan_wave17a_rdb_source("crates/rdb/src/exec/mod.rs", bad_rdb).len(),
+        4
     );
 }

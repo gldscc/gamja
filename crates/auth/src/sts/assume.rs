@@ -7,7 +7,7 @@ use crate::{
     Authority,
     authz::{DEFAULT_SESSION_SECS, MAX_SESSION_SECS, MIN_SESSION_SECS, RoleRecord},
     identity::{Identity, IdentityProvider},
-    sigv4::{SigV4Request, SigV4Verifier},
+    sigv4::{SigV4PresignedRequest, SigV4Request, SigV4Verifier},
 };
 use contracts::authz::{
     PolicyKind, canonical_role_key, compile_policy, format_assumed_role_user_arn,
@@ -71,18 +71,6 @@ pub struct CallerIdentity {
 }
 
 impl Authority {
-    /// Authenticate a SigV4 `service="sts"` request, enforce live expiry and quarantine,
-    /// and verify `sts:AssumeRole` trust/chaining/policy rules before issuing temporary credentials.
-    pub async fn assume_role_sigv4(
-        &self,
-        request: SigV4Request<'_>,
-        params: AssumeRoleRequest<'_>,
-    ) -> Result<AssumedRoleCredentials> {
-        let _permit = self.enter()?;
-        let now = crate::now()?;
-        self.assume_role_sigv4_at(request, params, now).await
-    }
-
     /// Verify a SigV4 request against any allowed AWS service(s) (`sts`, `secretsmanager`, `kms`, etc.)
     /// using the unified `_gamja.auth.sessions` (`ASIA...` STS + `AKIA...` static IAM keys) store.
     pub async fn verify_sigv4_session(
@@ -119,8 +107,33 @@ impl Authority {
         .await
     }
 
+    /// Verify a query-string presigned SigV4 request (e.g. AWS RDS `rds-db:connect` auth token)
+    /// against `_gamja.auth.sessions` (`ASIA...` STS + `AKIA...` static IAM keys).
+    pub async fn verify_presigned_sigv4_session_detailed(
+        &self,
+        request: SigV4PresignedRequest<'_>,
+        region: &str,
+        allowed_services: &[&str],
+        max_clock_skew_secs: u64,
+        now_secs: u64,
+    ) -> std::result::Result<(String, SigningSession), SigV4SessionError> {
+        let _permit = self.enter().map_err(SigV4SessionError::Backend)?;
+        let verifier = SigV4Verifier::new(region, allowed_services, max_clock_skew_secs);
+        let validated = verifier
+            .parse_and_validate_presigned_at(request, now_secs)
+            .map_err(SigV4SessionError::SigV4)?;
+        let access_key = validated.access_key().to_owned();
+        let session = self
+            .load_and_check_sigv4_session(&access_key, validated.session_token(), now_secs)
+            .await?;
+        validated
+            .verify_signature(session.credential.secret_key.expose_secret())
+            .map_err(SigV4SessionError::SigV4)?;
+        Ok((access_key, session))
+    }
+
     /// Assume a target IAM role using an already-authenticated [`SigningSession`]
-    /// (shared by both `Authority::assume_role_sigv4` and `gamja-id` `StsService`).
+    /// (invoked by `gamja-id` `StsService`).
     pub async fn assume_role_with_session(
         &self,
         caller_access_key: &str,
@@ -249,19 +262,6 @@ impl Authority {
         })
     }
 
-    pub(crate) async fn assume_role_sigv4_at(
-        &self,
-        request: SigV4Request<'_>,
-        params: AssumeRoleRequest<'_>,
-        now_secs: u64,
-    ) -> Result<AssumedRoleCredentials> {
-        let (caller_access_key, caller) = self
-            .authenticate_sts_caller_at(request, contracts::iam_actions::sts::ASSUME_ROLE, now_secs)
-            .await?;
-        self.assume_role_with_session_at(&caller_access_key, &caller, params, now_secs)
-            .await
-    }
-
     async fn assume_role_with_session_at(
         &self,
         caller_access_key: &str,
@@ -297,11 +297,11 @@ impl Authority {
             .authz_store
             .resolve_role_by_arn(params.role_arn)?
             .ok_or(Error::Unauthorized)?;
-        self.assume_role_sigv4_authz(caller_access_key, caller, params, now_secs, role)
+        self.assume_role_with_session_authz(caller_access_key, caller, params, now_secs, role)
             .await
     }
 
-    async fn assume_role_sigv4_authz(
+    async fn assume_role_with_session_authz(
         &self,
         caller_access_key: &str,
         caller: &SigningSession,
@@ -469,7 +469,22 @@ impl Authority {
         )?;
         let access_key = validated.access_key().to_owned();
         let session = self
-            .signing_session_inner(&access_key)
+            .load_and_check_sigv4_session(&access_key, supplied_token, now_secs)
+            .await?;
+        validated
+            .verify_signature(session.credential.secret_key.expose_secret())
+            .map_err(SigV4SessionError::SigV4)?;
+        Ok((access_key, session))
+    }
+
+    async fn load_and_check_sigv4_session(
+        &self,
+        access_key: &str,
+        supplied_token: Option<&str>,
+        now_secs: u64,
+    ) -> std::result::Result<SigningSession, SigV4SessionError> {
+        let session = self
+            .signing_session_inner(access_key)
             .await
             .map_err(SigV4SessionError::Backend)?
             .ok_or(SigV4SessionError::UnknownAccessKey)?;
@@ -485,10 +500,7 @@ impl Authority {
             (None, None) => {}
             _ => return Err(SigV4SessionError::InvalidSecurityToken),
         }
-        validated
-            .verify_signature(session.credential.secret_key.expose_secret())
-            .map_err(SigV4SessionError::SigV4)?;
-        Ok((access_key, session))
+        Ok(session)
     }
 
     async fn verify_sigv4_session_at(
@@ -591,7 +603,7 @@ mod tests {
     use crate::{
         authz::{ActorAuthority, UpsertNamespaceInput, UpsertRoleInput},
         records,
-        sts::{AssumeWebIdentityParams, CachedSigningSession, key as sts_key},
+        sts::{CachedSigningSession, VerifiedWebIdentityInput, key as sts_key},
         test_support::{MockOidcIdp, loopback_cfg, mem_tables, signed_sts_headers},
     };
     use contracts::security_shield::QuarantinedPrincipal;
@@ -647,17 +659,51 @@ mod tests {
     ) -> Result<AssumedRoleCredentials> {
         let body = b"Action=AssumeRole&Version=2011-06-15";
         let hdrs = signed_sts_headers(c.0, c.1, c.2, body);
-        auth.assume_role_sigv4(
-            SigV4Request {
-                method: "POST",
-                path: "/sts",
-                query: "",
-                headers: &hdrs,
-                body,
-            },
-            params,
-        )
-        .await
+        let (ak, sess) = auth
+            .verify_sigv4_session(
+                SigV4Request {
+                    method: "POST",
+                    path: "/sts",
+                    query: "",
+                    headers: &hdrs,
+                    body,
+                },
+                STS_SIGV4_REGION,
+                &["sts"],
+            )
+            .await?;
+        auth.assume_role_with_session(&ak, &sess, params).await
+    }
+
+    async fn call_web_id(
+        auth: &Authority,
+        token: &str,
+        role_arn: &str,
+        session_name: &str,
+        duration_seconds: Option<u64>,
+        session_policy_json: Option<&str>,
+    ) -> Result<TemporaryCredentials> {
+        let (identity, token_exp) = auth.verify_external_workload_token(token).await?;
+        let email_verified = identity
+            .claims
+            .get("email_verified")
+            .and_then(|v| v.first())
+            .and_then(|s| s.parse::<bool>().ok());
+        Ok(auth
+            .issue_verified_web_identity(VerifiedWebIdentityInput {
+                identity,
+                token_exp,
+                email_verified,
+                role_arn,
+                session_name,
+                duration_seconds,
+                session_policy_json,
+                tags: &[],
+                transitive_tag_keys: &[],
+                source_identity: None,
+            })
+            .await?
+            .credentials)
     }
 
     async fn call_gci(auth: &Authority, c: Creds<'_>) -> Result<CallerIdentity> {
@@ -731,15 +777,7 @@ mod tests {
         // 1. AssumeRoleWithWebIdentity + narrowing Policy -> AWS-standard ASIA... key.
         let epol = json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject","sts:AssumeRole"],"Resource":"*"}]}).to_string();
         let jwt0 = idp.sign_jwt("alice", &["devs"]);
-        let w0 = auth
-            .assume_web_identity_params(AssumeWebIdentityParams {
-                token: &jwt0,
-                role_arn: ENTRY,
-                session_name: "web-entry",
-                duration_seconds: Some(1800),
-                session_policy_json: Some(&epol),
-                ..Default::default()
-            })
+        let w0 = call_web_id(&auth, &jwt0, ENTRY, "web-entry", Some(1800), Some(&epol))
             .await
             .unwrap();
         assert!(crate::sts::is_sts_access_key(&w0.access_key_id));
@@ -1023,38 +1061,35 @@ mod tests {
             r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"arn:gamja:sts::root:assumed-role/entry-app/*"},"Action":"sts:AssumeRole"}]}"#,
             r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["dynamodb:*","gamjavector:*","s3:GetObject"],"Resource":"*"},{"Effect":"Deny","Action":"dynamodb:DeleteTable","Resource":"arn:aws:dynamodb:*:*:table/locked"}]}"#,
         );
-        let entry = auth
-            .assume_role_with_web_identity(&idp.sign_jwt("alice", &["devs"]), ENTRY, "e1", 900)
-            .await
-            .unwrap();
-        let body = b"Action=AssumeRole&Version=2011-06-15";
-        let headers = signed_sts_headers(
-            &entry.access_key_id,
-            entry.secret_access_key.expose_secret(),
-            Some(&entry.session_token),
-            body,
-        );
+        let entry = call_web_id(
+            &auth,
+            &idp.sign_jwt("alice", &["devs"]),
+            ENTRY,
+            "e1",
+            Some(900),
+            None,
+        )
+        .await
+        .unwrap();
         let narrow = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["dynamodb:GetItem","dynamodb:PutItem","gamjavector:QueryVectors","gamjavector:CompactVectors"],"Resource":"*"}]}"#;
-        let data = auth
-            .assume_role_sigv4(
-                SigV4Request {
-                    method: "POST",
-                    path: "/sts",
-                    query: "",
-                    headers: &headers,
-                    body,
-                },
-                AssumeRoleRequest {
-                    role_arn: DATA,
-                    role_session_name: "w1",
-                    duration_seconds: Some(900),
-                    policy_json: Some(narrow),
-                    external_id: None,
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
+        let data = call_assume(
+            &auth,
+            (
+                &entry.access_key_id,
+                entry.secret_access_key.expose_secret(),
+                Some(&entry.session_token),
+            ),
+            AssumeRoleRequest {
+                role_arn: DATA,
+                role_session_name: "w1",
+                duration_seconds: Some(900),
+                policy_json: Some(narrow),
+                external_id: None,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
         let sess = auth
             .signing_session(&data.credentials.access_key_id)
             .await

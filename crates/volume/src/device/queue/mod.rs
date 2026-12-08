@@ -64,7 +64,15 @@ impl Store {
 
     /// Stores on the same device may partition views while sharing the original node I/O queue.
     pub fn enable_device_queue_with_limits(&self, limits: &crate::Limits) -> Result<()> {
-        let limits = IoLimits::new(limits.max_read_views, limits.max_transfer_bytes)?;
+        self.enable_device_queue_with_queue_limits(crate::DeviceQueueLimits::from_limits(limits))
+    }
+
+    /// Configure the shared backing-device QoS queue from explicit [`crate::DeviceQueueLimits`].
+    pub fn enable_device_queue_with_queue_limits(
+        &self,
+        limits: crate::DeviceQueueLimits,
+    ) -> Result<()> {
+        let limits = IoLimits::new(limits.max_inflight, limits.max_transfer_bytes)?;
         {
             let group = self
                 .inner
@@ -75,31 +83,6 @@ impl Store {
         }
         for segments in self.inner.journal.segments.iter().filter_map(OnceLock::get) {
             segments.enable_io_queue(limits)?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn attach_journal_io_file(&self, file: &mut IoFile) -> Result<()> {
-        if let Some(expected) = self.inner.journal.approved_backings.get() {
-            if !file.metadata()?.is_dir()
-                || !file
-                    .stable_backing_id()
-                    .is_some_and(|id| expected.contains(&id))
-            {
-                return Err(Error::Conflict(
-                    "journal directory is outside the approved Store backing devices".into(),
-                ));
-            }
-            file.restrict_members();
-        }
-        let limits = self
-            .inner
-            .group
-            .lock()
-            .map_err(|_| Error::Corruption("device group lock poisoned".into()))?
-            .io_limits();
-        if let Some(limits) = limits {
-            file.enable_queue(limits)?;
         }
         Ok(())
     }

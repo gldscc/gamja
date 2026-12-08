@@ -41,15 +41,12 @@ pub struct WriteTransaction<'db> {
 
 pub(crate) struct RawWriter<'db> {
     pub backend: RefCell<WriterBackend<'db>>,
-    store: Option<&'db volume::Store>,
     pub namespace: Vec<u8>,
     pub tables: RefCell<Vec<TableState>>,
     pub failed: Cell<bool>,
     #[allow(clippy::disallowed_types)] // Shared bounded table schema cache from Database.
     table_schemas: Option<Arc<std::sync::RwLock<HashMap<String, CachedTable>>>>,
-    #[allow(clippy::disallowed_types)] // Serializes registry commits fail-closed across writers.
-    registry_commit_lock: Option<Arc<std::sync::Mutex<()>>>,
-    sharded: bool,
+    shard_idx: Option<usize>,
     // Drop the writer backend and guards before releasing exclusive/shard write locks.
     #[allow(clippy::disallowed_types)]
     _shard_guard: Option<std::sync::MutexGuard<'db, ()>>,
@@ -61,13 +58,10 @@ pub(crate) struct RawWriter<'db> {
 
 struct WriterParts<'db> {
     backend: WriterBackend<'db>,
-    store: Option<&'db volume::Store>,
     namespace: Vec<u8>,
     #[allow(clippy::disallowed_types)] // Shared bounded table schema cache from Database.
     table_schemas: Option<Arc<std::sync::RwLock<HashMap<String, CachedTable>>>>,
-    #[allow(clippy::disallowed_types)] // Serializes registry commits fail-closed across writers.
-    registry_commit_lock: Option<Arc<std::sync::Mutex<()>>>,
-    sharded: bool,
+    shard_idx: Option<usize>,
     #[allow(clippy::disallowed_types)] // Shard write lock guard transferred to RawWriter.
     shard_guard: Option<std::sync::MutexGuard<'db, ()>>,
     #[allow(clippy::disallowed_types)] // Shared CoW lock guard transferred to RawWriter.
@@ -80,10 +74,11 @@ pub(crate) struct TableState {
     pub name: String,
     pub prefix: Vec<u8>,
     pub registry_key: Vec<u8>,
+    pub delta_prefix: Vec<u8>,
+    pub stale_delta_keys: Vec<Vec<u8>>,
     pub initial_rows: u64,
     pub registry: Registry,
     pub dirty: bool,
-    pub created: bool,
     pub opened: bool,
 }
 
@@ -146,11 +141,9 @@ impl Database {
         Ok(WriteTransaction {
             writer: Box::new(RawWriter::new(WriterParts {
                 backend: WriterBackend::Overlay(overlay),
-                store: Some(&self.store),
                 namespace: self.namespace.clone(),
                 table_schemas: Some(self.table_schemas.clone()),
-                registry_commit_lock: Some(self.registry_commit_lock.clone()),
-                sharded: true,
+                shard_idx: Some(shard_idx),
                 shard_guard: Some(shard_guard),
                 shared_guard: Some(shared_guard),
                 exclusive_guard: None,
@@ -170,11 +163,9 @@ impl Database {
         Ok(WriteTransaction {
             writer: Box::new(RawWriter::new(WriterParts {
                 backend: WriterBackend::Overlay(overlay),
-                store: Some(&self.store),
                 namespace: self.namespace.clone(),
                 table_schemas: Some(self.table_schemas.clone()),
-                registry_commit_lock: Some(self.registry_commit_lock.clone()),
-                sharded: false,
+                shard_idx: None,
                 shard_guard: None,
                 shared_guard: None,
                 exclusive_guard: Some(guard),
@@ -193,11 +184,9 @@ impl Database {
         Ok(WriteTransaction {
             writer: Box::new(RawWriter::new(WriterParts {
                 backend: WriterBackend::Native(tx),
-                store: Some(&self.store),
                 namespace: self.namespace.clone(),
                 table_schemas: Some(self.table_schemas.clone()),
-                registry_commit_lock: Some(self.registry_commit_lock.clone()),
-                sharded: false,
+                shard_idx: None,
                 shard_guard: None,
                 shared_guard: None,
                 exclusive_guard: Some(guard),
@@ -218,11 +207,9 @@ impl Database {
         Ok(WriteTransaction {
             writer: Box::new(RawWriter::new(WriterParts {
                 backend: WriterBackend::Native(tx),
-                store: None,
                 namespace: self.namespace.clone(),
                 table_schemas: Some(self.table_schemas.clone()),
-                registry_commit_lock: None,
-                sharded: false,
+                shard_idx: None,
                 shard_guard: None,
                 shared_guard: None,
                 exclusive_guard: None,
@@ -259,6 +246,7 @@ impl ReadTransaction {
                 self.context.clone(),
                 Arc::clone(&cached.registry_key),
                 prefix,
+                Arc::clone(&cached.delta_prefix),
                 cached.schema.clone(),
             ));
         }
@@ -270,11 +258,14 @@ impl ReadTransaction {
         let registry = self
             .context
             .snapshot
-            .get(&registry_key)?
+            .get_with(&registry_key, Registry::decode)?
             .ok_or_else(|| Error::corruption("native table does not exist"))?;
-        let registry = Registry::decode(registry.as_slice())?;
         registry.verify::<K, V>()?;
         let raw_prefix = encoding::table_prefix(&self.context.namespace, definition.name(), false)?;
+        let delta_prefix = Arc::new(encoding::table_delta_prefix(
+            &self.context.namespace,
+            definition.name(),
+        )?);
         let prefix = Arc::new(self.context.snapshot.retain_bytes(&raw_prefix)?);
         if let Some(schemas) = &self.context.table_schemas
             && let Ok(mut guard) = schemas.write()
@@ -284,6 +275,7 @@ impl ReadTransaction {
                 CachedTable {
                     registry_key: Arc::clone(&registry_key),
                     prefix: Arc::new(raw_prefix),
+                    delta_prefix: Arc::clone(&delta_prefix),
                     schema: registry.clone(),
                     verified_cow_gen: cow_gen,
                 },
@@ -293,6 +285,7 @@ impl ReadTransaction {
             self.context.clone(),
             registry_key,
             prefix,
+            delta_prefix,
             registry,
         ))
     }
@@ -363,9 +356,12 @@ impl<'db> WriteTransaction<'db> {
                 .iter()
                 .filter(|state| state.dirty)
                 .fold(WriteCost::default(), |cost, state| {
+                    let delta_bytes: usize = state.stale_delta_keys.iter().map(Vec::len).sum();
                     cost + WriteCost {
-                        operations: 1,
-                        bytes: state.registry_key.len() + state.registry.encoded_len(),
+                        operations: 1 + state.stale_delta_keys.len(),
+                        bytes: state.registry_key.len()
+                            + state.registry.encoded_len()
+                            + delta_bytes,
                     }
                 });
         let (used, limit) = backend.write_budget();
@@ -377,13 +373,11 @@ impl<'db> RawWriter<'db> {
     fn new(parts: WriterParts<'db>) -> Self {
         Self {
             backend: RefCell::new(parts.backend),
-            store: parts.store,
             namespace: parts.namespace,
             tables: RefCell::new(Vec::new()),
             failed: Cell::new(false),
             table_schemas: parts.table_schemas,
-            registry_commit_lock: parts.registry_commit_lock,
-            sharded: parts.sharded,
+            shard_idx: parts.shard_idx,
             _shard_guard: parts.shard_guard,
             _shared_guard: parts.shared_guard,
             _exclusive_guard: parts.exclusive_guard,
@@ -395,6 +389,34 @@ impl<'db> RawWriter<'db> {
             if state.dirty {
                 let encoded = state.registry.encode()?;
                 backend.put(&state.registry_key, &encoded)?;
+                for delta_key in &state.stale_delta_keys {
+                    backend.delete(delta_key)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn stage_sharded_row_deltas(
+        backend: &mut dyn KvWriteOps,
+        tables: &[TableState],
+        shard_idx: usize,
+    ) -> Result<()> {
+        for state in tables {
+            let delta = state.registry.rows as i128 - state.initial_rows as i128;
+            if delta == 0 {
+                continue;
+            }
+            let delta_key = encoding::shard_delta_key(&state.delta_prefix, shard_idx);
+            let prev = backend.read_shard_delta(&delta_key)?;
+            let next = (prev as i128)
+                .checked_add(delta)
+                .and_then(|v| i64::try_from(v).ok())
+                .ok_or_else(|| Error::corruption("native shard row count overflow"))?;
+            if next == 0 {
+                backend.delete(&delta_key)?;
+            } else {
+                backend.put(&delta_key, &next.to_be_bytes())?;
             }
         }
         Ok(())
@@ -403,57 +425,25 @@ impl<'db> RawWriter<'db> {
     fn commit(self) -> Result<()> {
         let Self {
             backend,
-            store,
             tables,
             failed,
             table_schemas,
-            registry_commit_lock,
-            sharded,
+            shard_idx,
             _shard_guard,
             _shared_guard,
             _exclusive_guard,
             ..
         } = self;
         let mut backend = backend.into_inner();
-        let mut tables = tables.into_inner();
+        let tables = tables.into_inner();
         if failed.get() {
             return backend.abort_failed();
         }
-        let has_dirty = tables.iter().any(|state| state.dirty || state.created);
-        let _reg_guard = if sharded && has_dirty {
-            Some(
-                registry_commit_lock
-                    .as_ref()
-                    .map(|lock| lock.lock())
-                    .transpose()
-                    .map_err(|_| {
-                        Error::Conflict("native database registry lock poisoned".into())
-                    })?,
-            )
+        if let Some(shard_idx) = shard_idx {
+            Self::stage_sharded_row_deltas(&mut *backend, &tables, shard_idx)?;
         } else {
-            None
-        };
-        if _reg_guard.is_some() {
-            backend.release_overlay_read_view();
-            let store = store.ok_or_else(|| {
-                Error::Conflict("sharded native writer missing backing store".into())
-            })?;
-            for state in &mut tables {
-                if state.dirty && !state.created {
-                    let live_raw = store
-                        .get(&state.registry_key)?
-                        .ok_or_else(|| Error::corruption("native table registry missing"))?;
-                    let live_registry = Registry::decode(live_raw.as_slice())?;
-                    let delta = state.registry.rows as i128 - state.initial_rows as i128;
-                    let next_rows = live_registry.rows as i128 + delta;
-                    if next_rows < 0 || next_rows > u64::MAX as i128 {
-                        return Err(Error::corruption("native row count overflow"));
-                    }
-                    state.registry.rows = next_rows as u64;
-                }
-            }
+            Self::stage_dirty_registries(&mut *backend, &tables)?;
         }
-        Self::stage_dirty_registries(&mut *backend, &tables)?;
         let cow_gen = backend.commit_backend()?;
         if let Some(schemas) = &table_schemas
             && !tables.is_empty()
@@ -463,12 +453,12 @@ impl<'db> RawWriter<'db> {
                 guard.entry(state.name).or_insert_with(|| CachedTable {
                     registry_key: Arc::new(state.registry_key),
                     prefix: Arc::new(state.prefix),
+                    delta_prefix: Arc::new(state.delta_prefix),
                     schema: state.registry,
                     verified_cow_gen: cow_gen,
                 });
             }
         }
-        drop(_reg_guard);
         drop(_shard_guard);
         drop(_shared_guard);
         drop(_exclusive_guard);
@@ -532,42 +522,49 @@ impl<'db> RawWriter<'db> {
                 .get(name)
                 .map(|c| {
                     c.schema.verify::<K, V>()?;
-                    Ok::<_, Error>(((*c.registry_key).clone(), (*c.prefix).clone()))
+                    Ok::<_, Error>((
+                        (*c.registry_key).clone(),
+                        (*c.prefix).clone(),
+                        (*c.delta_prefix).clone(),
+                    ))
                 })
                 .transpose()?
         } else {
             None
         };
-        let (registry_key, prefix, already_verified) = match cached_paths {
-            Some((rk, p)) => (rk, p, true),
+        let (registry_key, prefix, delta_prefix, already_verified) = match cached_paths {
+            Some((rk, p, dp)) => (rk, p, dp, true),
             None => (
                 encoding::table_prefix(&self.namespace, name, true)?,
                 encoding::table_prefix(&self.namespace, name, false)?,
+                encoding::table_delta_prefix(&self.namespace, name)?,
                 false,
             ),
         };
-        let existing = backend.get(&registry_key)?;
-        let (registry, created) = if let Some(value) = existing {
-            let registry = Registry::decode(value.as_slice())?;
-            if !already_verified {
-                registry.verify::<K, V>()?;
-            }
-            (registry, false)
-        } else {
-            let registry = Registry::new::<K, V>()?;
-            let encoded = registry.encode()?;
-            backend.put(&registry_key, &encoded)?;
-            (registry, true)
-        };
+        let (registry, stale_delta_keys) =
+            if let Some(mut registry) = backend.read_registry(&registry_key)? {
+                if !already_verified {
+                    registry.verify::<K, V>()?;
+                }
+                let (delta_sum, stale_delta_keys) = backend.load_shard_deltas(&delta_prefix)?;
+                registry.rows = encoding::combine_row_count(registry.rows, delta_sum)?;
+                (registry, stale_delta_keys)
+            } else {
+                let registry = Registry::new::<K, V>()?;
+                let encoded = registry.encode()?;
+                backend.put(&registry_key, &encoded)?;
+                (registry, Vec::new())
+            };
         let index = tables.len();
         tables.push(TableState {
             name: name.to_owned(),
             prefix,
             registry_key,
+            delta_prefix,
+            stale_delta_keys,
             initial_rows: registry.rows,
             registry,
             dirty: false,
-            created,
             opened: true,
         });
         Ok(index)

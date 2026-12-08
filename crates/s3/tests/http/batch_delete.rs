@@ -117,10 +117,10 @@ async fn http_delete_objects_xml_quiet_validation_and_per_key_iam() {
     srv.stop().await;
 
     // Provider-backed per-key IAM deny returns AccessDenied only for denied keys over HTTP.
-    let mut cfg = Config::new(memory_persistent_state());
-    cfg.security
-        .buckets
-        .insert("test-bucket".into(), DatasetId(1));
+    let mut cfg = Config::new(
+        memory_persistent_state(),
+        StaticDirectory::new([("test-bucket", DatasetId(1))]),
+    );
     cfg.security.credential_provider = Some(Arc::new(PrefixDeleteProvider));
     let srv = Running::serve_config(Arc::new(MemoryStore::default()), cfg).await;
     assert_eq!(srv.put("/test-bucket/public/one", b"1").await, 200);

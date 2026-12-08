@@ -38,7 +38,8 @@ pub(super) fn start_rpc_and_metrics(
     let (ca, cert, key) = storage.tls_tuple().ok_or(Error::InvalidArgument(
         "gamja-agent requires mTLS (GAMJA_CONTROLLER or GAMJA_TLS_DIR)".into(),
     ))?;
-    let store_for_mem = storage.owner.raw_store();
+    let router_for_mem = Arc::clone(&storage.microstore_router);
+    let node_budget = Arc::clone(storage.microstore_router.memory_budget());
     let mut server_cfg = ServerConfig::mtls(config.network.rpc_bind);
     server_cfg.allow_console_admin = config.security.allow_console_admin;
     server_cfg.max_workers = (config.network.max_blocking_workers * 2)
@@ -48,19 +49,28 @@ pub(super) fn start_rpc_and_metrics(
     server_cfg.node_credits = credits;
     const DRAINING_ADMIN_FRAME_CAP_BYTES: usize = 64 * 1024;
     server_cfg.memory_reserve = Some(Arc::new(move |bytes| {
-        match store_for_mem.reserve_memory(bytes) {
-            Ok(lease) => Ok(Box::new(lease)),
-            Err(_)
-                if store_for_mem.is_draining()
-                    && !store_for_mem.is_fenced()
-                    && bytes <= DRAINING_ADMIN_FRAME_CAP_BYTES =>
-            {
+        if router_for_mem.all_shards_fenced() {
+            if bytes <= DRAINING_ADMIN_FRAME_CAP_BYTES {
+                // Keep bounded control-plane admin RPCs (status/telemetry) reachable so
+                // operators/controllers observe `NodeState::Fenced`; all data-plane ops
+                // fail closed at every fenced shard.
+                return Ok(Box::new(()));
+            }
+            return Err(Error::OutcomeUnknown(
+                "all local micro-store shards are fenced".into(),
+            ));
+        }
+        if router_for_mem.all_shards_draining() {
+            if bytes <= DRAINING_ADMIN_FRAME_CAP_BYTES {
                 // Keep bounded control-plane admin RPCs (status/telemetry/node_state)
                 // reachable after Store drain; data-plane ops still fail closed at Store.
-                Ok(Box::new(()))
+                return Ok(Box::new(()));
             }
-            Err(err) => Err(err),
+            return Err(Error::ResourceExhausted("raw store is draining".into()));
         }
+        Ok(Box::new(
+            node_budget.reserve(bytes, volume::budget::Class::General)?,
+        ))
     }));
 
     if let Some(repl) = &repl_shield.replication {
@@ -89,20 +99,28 @@ pub(super) fn start_rpc_and_metrics(
 
     let metrics = if let Some(metrics_bind) = config.network.metrics_bind {
         let admin_for_metrics = repl_shield.admin.clone();
-        let store_for_metrics = storage.owner.raw_store();
+        let router_for_metrics = Arc::clone(&storage.microstore_router);
         let rpc_for_metrics = rpc_metrics.clone();
         let table_for_metrics = data.table_router.clone();
         let handle = start_metrics_server(
             metrics_bind,
             Arc::new(move || {
                 let telemetry = admin_for_metrics.telemetry().ok();
-                let fenced = store_for_metrics.is_fenced()
+                let fenced = router_for_metrics.all_shards_fenced()
                     || telemetry
                         .as_ref()
                         .and_then(|t| t.status.replication.as_ref())
                         .is_some_and(|r| r.fenced);
                 let node_state = telemetry.as_ref().map_or_else(
-                    || admin_for_metrics.current_node_state(),
+                    || {
+                        if fenced {
+                            NodeState::Fenced
+                        } else if router_for_metrics.any_shard_fenced() {
+                            NodeState::Degraded
+                        } else {
+                            admin_for_metrics.current_node_state()
+                        }
+                    },
                     |t| t.status.node_state,
                 );
                 let table =
@@ -139,29 +157,30 @@ pub(super) fn spawn_background_workers(
     repl_shield: &ReplicationAndShield,
 ) -> Result<TaskSupervisor> {
     let workers = TaskSupervisor::new();
-    let raw_store = storage.owner.raw_store();
+    let node_budget = storage.microstore_router.memory_budget();
 
     if let Some(repl) = &repl_shield.replication {
         if let Some(interval) = repl.sweep_interval() {
             workers.register(
-                HealerWorker::start(repl.clone(), &raw_store, interval)?.into_supervised()?,
+                HealerWorker::start(repl.clone(), node_budget, interval)?.into_supervised()?,
             );
         }
         if let Some(interval) = repl.orphan_scrub_interval() {
             workers.register(
-                OrphanGcWorker::start(repl.clone(), &raw_store, interval)?.into_supervised()?,
+                OrphanGcWorker::start(repl.clone(), node_budget, interval)?.into_supervised()?,
             );
         }
         if let Some(interval) = repl.auto_seal_interval() {
             workers.register(
-                AutoSealWorker::start(repl.clone(), &raw_store, interval)?.into_supervised()?,
+                AutoSealWorker::start(repl.clone(), node_budget, interval)?.into_supervised()?,
             );
         }
     }
 
     // Bounded background non-blocking epoch-guarded online GC thread (`gamja-online-gc`).
     if config.gc.interval_secs > 0 {
-        let gc_lease = raw_store.reserve_memory(ONLINE_GC_WORKER_STATE_BYTES)?;
+        let gc_lease =
+            node_budget.reserve(ONLINE_GC_WORKER_STATE_BYTES, volume::budget::Class::General)?;
         let gc_housekeeping = data.housekeeping.clone();
         let gc_for_stop = data.housekeeping.clone();
         let gc_maint = storage.maintenance.clone();
@@ -179,7 +198,8 @@ pub(super) fn spawn_background_workers(
 
     // Bounded `P2` idle bit-rot scrubber worker (`gamja-scrubber`).
     if config.gc.scrub_interval_secs > 0 {
-        let scrub_lease = raw_store.reserve_memory(ONLINE_GC_WORKER_STATE_BYTES)?;
+        let scrub_lease =
+            node_budget.reserve(ONLINE_GC_WORKER_STATE_BYTES, volume::budget::Class::General)?;
         let scrub_housekeeping = data.housekeeping.clone();
         let scrub_fabric = storage.slab_plane.fabric.clone();
         let scrub_maint = storage.maintenance.clone();
@@ -210,12 +230,39 @@ pub(super) fn spawn_background_workers(
     // Supervised table background workers (`TtlReaper`, `SpfreshMaintainer`, `GsiApplier`, `AutoRagWorker`).
     data.table_router.spawn_workers(&workers)?;
 
+    // Supervised RDB maintenance worker: reaps idle-in-transaction sessions (releasing row locks
+    // and TOAST extents) and drains committed undelivered SQS outbox records on startup + periodically.
+    let rdb_ref = Arc::clone(&data.rdb_engine);
+    let rdb_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| model::Error::backend_message(format!("rdb maint runtime: {e}")))?;
+    workers.spawn_periodic("gamja-rdb-maint", Duration::from_secs(2), move || {
+        let _ = rdb_ref.reap_idle_transactions();
+        let _ = rdb_rt.block_on(rdb_ref.drain_pending_outbox());
+        Ok(())
+    })?;
+
     // Background 5s heartbeat thread + k=32 tree topology & quota sync when enrolled with gamja-controller.
     if let Some(ctrl) = storage
         .bootstrap_handle
         .as_ref()
         .and_then(|h| h.controller().cloned())
     {
+        let local_group_id = config
+            .replication
+            .as_ref()
+            .map_or(contracts::replication::ReplicaGroupId([1; 16]), |r| {
+                r.group_id
+            });
+        let gsi_router: Arc<dyn crate::table_runtime::GsiPartitionRouter> =
+            Arc::new(crate::table_runtime::ClusterGsiPartitionRouter::new(
+                contracts::table::PartitionId(1),
+                local_group_id,
+                ctrl.clone(),
+                storage.slab_plane.peer_pool(),
+            ));
+        data.table_router.attach_gsi_router(gsi_router);
         spawn_controller_loops(ControllerLoopContext {
             controller: ctrl,
             admin: &repl_shield.admin,

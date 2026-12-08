@@ -70,7 +70,7 @@ impl Gateway {
                 .map_err(storage_error)?;
             let meta = read_meta(&read.object)?;
             req.condition.evaluate_read(&meta.etag)?;
-            let is_sse_kms = meta.metadata.contains_key(crate::kms::META_SSE_ALG);
+            let is_sse_kms = meta.sse_kms.is_some();
             let full_size = read.object.size;
             let range = if is_sse_kms {
                 0..full_size

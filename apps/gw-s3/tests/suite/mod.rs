@@ -1,9 +1,9 @@
 mod shield_and_outbox;
-mod sts_service_account;
 
 use crate::{S3GatewayConfig, S3GatewayNode, config::BootstrapSettings};
 use auth::sigv4::{SigV4Credentials, sha256_hex, sign_v4};
 use contracts::{
+    ObjectService,
     auto_rag::rpc::{AutoRagRpcReq, AutoRagRpcResp},
     containers::{Container, Create, Directory, Kind as ContainerKind},
     events::CloudEvent,
@@ -195,24 +195,6 @@ fn now_secs() -> u64 {
     model::time::now_secs()
 }
 
-fn amz_date_now() -> String {
-    let s = now_secs();
-    let (days, rem) = ((s / 86_400) as i64, s % 86_400);
-    let (h, m, sc) = (rem / 3600, (rem % 3600) / 60, rem % 60);
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let (d, mo) = (
-        doy - (153 * mp + 2) / 5 + 1,
-        if mp < 10 { mp + 3 } else { mp - 9 },
-    );
-    let yr = yoe as i64 + era * 400 + i64::from(mo <= 2);
-    format!("{yr:04}{mo:02}{d:02}T{h:02}{m:02}{sc:02}Z")
-}
-
 fn xml_tag<'a>(xml: &'a str, tag: &str) -> &'a str {
     let open = format!("<{tag}>");
     let start = xml.find(&open).unwrap() + open.len();
@@ -231,7 +213,10 @@ async fn send_signed(
     (ak, sk, tok): (&str, &str, Option<&str>),
 ) -> transport::http_client::HttpResponse {
     let host = addr.to_string();
-    let (date, hash) = (amz_date_now(), sha256_hex(body));
+    let (date, hash) = (
+        model::time::format_amz_date_utc(now_secs()),
+        sha256_hex(body),
+    );
     let mut hdrs = vec![
         ("host", host.as_str()),
         (contracts::headers::amz::CONTENT_SHA256, &hash),
@@ -278,17 +263,113 @@ async fn send_signed(
     client.send(req).await.unwrap()
 }
 
+#[derive(Default)]
+struct PrincipalRecordingObjects {
+    inner: MemObjects,
+    principals: Mutex<Vec<Option<String>>>,
+}
+
+impl PrincipalRecordingObjects {
+    fn new() -> Self {
+        Self {
+            inner: MemObjects::default(),
+            principals: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn recorded(&self) -> Vec<Option<String>> {
+        self.principals.lock().unwrap().clone()
+    }
+}
+
+impl contracts::ObjectService for PrincipalRecordingObjects {
+    contracts::delegate_object_service!(self => self.inner;
+        shard,
+        open_read,
+        cloning,
+        verified_frames,
+        publication_as_self,
+        head_object,
+        get_range,
+        list_objects,
+        rename_object,
+        put_verified_buffered,
+    );
+
+    fn put_object(
+        &self,
+        dataset: DatasetId,
+        key: &str,
+        input: &mut dyn std::io::Read,
+        condition: model::ObjectCondition,
+        metadata: &[u8],
+    ) -> Result<model::ObjectInfo> {
+        self.principals
+            .lock()
+            .unwrap()
+            .push(contracts::shield::current_caller_principal());
+        self.inner
+            .put_object(dataset, key, input, condition, metadata)
+    }
+
+    fn put_object_bytes(
+        &self,
+        dataset: DatasetId,
+        key: &str,
+        input: &[u8],
+        condition: model::ObjectCondition,
+        metadata: &[u8],
+    ) -> Result<model::ObjectInfo> {
+        self.principals
+            .lock()
+            .unwrap()
+            .push(contracts::shield::current_caller_principal());
+        self.inner
+            .put_object_bytes(dataset, key, input, condition, metadata)
+    }
+
+    fn delete_object(
+        &self,
+        dataset: DatasetId,
+        key: &str,
+        condition: model::ObjectCondition,
+    ) -> Result<()> {
+        self.principals
+            .lock()
+            .unwrap()
+            .push(contracts::shield::current_caller_principal());
+        self.inner.delete_object(dataset, key, condition)
+    }
+}
+
+impl contracts::ObjectPublication for PrincipalRecordingObjects {
+    contracts::delegate_object_publication!(
+        self => self.inner, "publication service unavailable".into();
+        lookup_publication,
+    );
+
+    fn put_object_once(
+        &self,
+        request: &model::PublicationRequest,
+        input: &mut dyn std::io::Read,
+    ) -> Result<model::ObjectInfo> {
+        self.principals
+            .lock()
+            .unwrap()
+            .push(contracts::shield::current_caller_principal());
+        self.inner.put_object_once(request, input)
+    }
+}
+
 fn start_agent_with_tables(
     buckets: &[&str],
     tables: Arc<MemTable>,
     outbox: Arc<MemAutoRag>,
+    objects: Arc<PrincipalRecordingObjects>,
     mtls: &TestMtls,
 ) -> Result<ServerHandle> {
     let objs = ObjectServices::scoped()
-        .with_scope(
-            "user",
-            Arc::new(MemObjects::new().with_branch_envelopes(true)),
-        )
+        .with_scope("user", objects as Arc<dyn contracts::ObjectService>)
         .with_scope("tenant:s3-parts", Arc::new(MemObjects::default()));
     let mut table_svc = TableServices::new(Arc::clone(&tables) as Arc<dyn TablePort>);
     table_svc.directory = Some(Arc::clone(&tables) as Arc<dyn PartitionDirectoryPort>);
@@ -314,6 +395,7 @@ struct Harness {
     seed_auth: Arc<auth::Authority>,
     client: transport::http_client::HttpClient,
     outbox: Arc<MemAutoRag>,
+    objects: Arc<PrincipalRecordingObjects>,
     tables: Arc<MemTable>,
     ak: String,
     sk: String,
@@ -330,6 +412,7 @@ impl Harness {
         let tables = Arc::new(MemTable::new());
         let platform = PlatformTableClient::from_unified(Arc::clone(&tables));
         let outbox = Arc::new(MemAutoRag::with_delay(delay));
+        let objects = Arc::new(PrincipalRecordingObjects::new());
         let mut seed_cfg = auth::Config::new("http://127.0.0.1:8080")?;
         seed_cfg.network.allow_insecure_loopback = true;
         seed_cfg.providers.bootstrap_admin_password =
@@ -342,8 +425,13 @@ impl Harness {
         )
         .await;
         let mtls = test_mtls_bundle(dir.path())?;
-        let agent =
-            start_agent_with_tables(buckets, Arc::clone(&tables), Arc::clone(&outbox), &mtls)?;
+        let agent = start_agent_with_tables(
+            buckets,
+            Arc::clone(&tables),
+            Arc::clone(&outbox),
+            Arc::clone(&objects),
+            &mtls,
+        )?;
         let mut cfg = base_cfg(
             &dir.path().join("spool"),
             agent.address(),
@@ -359,6 +447,7 @@ impl Harness {
             seed_auth,
             client: transport::http_client::HttpClient::new(Default::default()).unwrap(),
             outbox,
+            objects,
             tables,
             ak,
             sk,

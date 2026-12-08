@@ -26,6 +26,19 @@ pub const MAX_HOOK_DEDUP_WINDOW_SECS: u64 = 86_400;
 /// Maximum outbox replay batch limit.
 pub const MAX_OUTBOX_REPLAY_LIMIT: usize = 4096;
 
+/// Canonical data-plane CloudEvent `type` strings shared across gateways, Auto-RAG, and webhooks.
+pub mod data_plane_events {
+    pub const OBJECT_CREATED: &str = "object.created";
+    pub const OBJECT_DELETED: &str = "object.deleted";
+    pub const FILE_WRITTEN: &str = "file.written";
+    pub const FILE_DELETED: &str = "file.deleted";
+    pub const TABLE_ITEM_PUT: &str = "table.item.put";
+    pub const TABLE_ITEM_DELETED: &str = "table.item.deleted";
+    pub const REGISTRY_IMAGE_PUSHED: &str = "registry.image.pushed";
+    pub const VOLUME_CREATED: &str = "volume.created";
+    pub const SNAPSHOT_CREATED: &str = "snapshot.created";
+}
+
 const fn default_specversion() -> String {
     String::new()
 }
@@ -153,7 +166,6 @@ pub enum HookTargetPreset {
     Slack,
     Discord,
     Teams,
-    #[serde(alias = "pagerduty")]
     PagerDuty,
     Opsgenie,
 }

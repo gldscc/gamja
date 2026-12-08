@@ -1,5 +1,7 @@
 mod gc;
 mod manifests;
+mod quota_stripes;
+mod repos;
 mod uploads;
 
 use crate::{
@@ -13,15 +15,15 @@ use std::collections::BTreeMap;
 
 pub(crate) use gc::{delete_manifest_gc, list_manifest_gc, put_manifest_gc};
 pub(crate) use manifests::{
-    batch_get_manifests, create_repo_strict, delete_manifest_tx, delete_tag_if_rev, list_manifests,
-    list_referrers, list_repos, list_tags, load_manifest, load_tag, mark_repo, put_manifest_bundle,
-    repo_exists,
+    batch_get_manifests, delete_manifest_tx, delete_tag_if_rev, list_manifests, list_referrers,
+    list_tags, load_manifest, load_tag, put_manifest_bundle,
 };
+pub(crate) use quota_stripes::{load_counters, release_spool_bytes, reserve_spool_bytes};
+pub(crate) use repos::{create_repo_strict, list_repos, mark_repo, repo_exists};
 pub(crate) use uploads::{
     AppendPartCommit, cleanup_part_tx, clear_gc_marker, commit_append_part, create_upload_tx,
-    delete_intent, list_uploads_prefix, load_counters, load_upload_kv, put_intent,
-    put_upload_kv_rev, release_spool_bytes, remove_upload_expired, reserve_spool_bytes,
-    terminal_upload_tx,
+    delete_intent, list_uploads_prefix, load_upload_kv, put_intent, put_upload_kv_rev,
+    remove_upload_expired, terminal_upload_tx,
 };
 
 #[derive(Clone)]
@@ -35,6 +37,8 @@ impl RegistryTables {
             contracts::table::platform_specs::registry_manifests_spec(),
             contracts::table::platform_specs::registry_tags_spec(),
             contracts::table::platform_specs::registry_uploads_spec(),
+            contracts::table::platform_specs::registry_repos_spec(),
+            contracts::table::platform_specs::registry_gc_spec(),
         ])?;
         Ok(Self { client })
     }
@@ -58,6 +62,16 @@ impl RegistryTables {
             .ensure_or_resolve(&contracts::table::platform_specs::registry_uploads_spec())
     }
 
+    pub fn repos_opt(&self) -> model::Result<Option<TableId>> {
+        self.client
+            .ensure_or_resolve(&contracts::table::platform_specs::registry_repos_spec())
+    }
+
+    pub fn gc_opt(&self) -> model::Result<Option<TableId>> {
+        self.client
+            .ensure_or_resolve(&contracts::table::platform_specs::registry_gc_spec())
+    }
+
     pub fn manifests(&self) -> model::Result<TableId> {
         self.client
             .ensure_table(&contracts::table::platform_specs::registry_manifests_spec())
@@ -71,6 +85,16 @@ impl RegistryTables {
     pub fn uploads(&self) -> model::Result<TableId> {
         self.client
             .ensure_table(&contracts::table::platform_specs::registry_uploads_spec())
+    }
+
+    pub fn repos(&self) -> model::Result<TableId> {
+        self.client
+            .ensure_table(&contracts::table::platform_specs::registry_repos_spec())
+    }
+
+    pub fn gc(&self) -> model::Result<TableId> {
+        self.client
+            .ensure_table(&contracts::table::platform_specs::registry_gc_spec())
     }
 }
 

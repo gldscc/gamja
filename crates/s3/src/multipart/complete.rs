@@ -397,9 +397,10 @@ fn finish(
     });
     upload.value.phase = Phase::Done;
     upload.value.session.touched = now();
-    let (gc_item, _) = build_bucket_item(BUCKET_GC, &upload.value.id, upload.value.id.as_bytes())?;
+    let (gc_item, _) =
+        build_multipart_item(MP_PK_GC, &upload.value.id, upload.value.id.as_bytes(), None)?;
     let work = contracts::table::TransactWriteAction::Put {
-        table_id: state.s3_tables.buckets,
+        table_id: state.s3_tables.multipart,
         item: gc_item,
         condition: None,
     };
@@ -781,8 +782,10 @@ mod tests {
             tables: mem_tables(),
             parts,
         };
-        let mut cfg = Config::new(persistent);
-        cfg.security.buckets.insert("bucket".into(), DatasetId(1));
+        let mut cfg = Config::new(
+            persistent,
+            crate::test_support::StaticBucketDirectory::new([("bucket", DatasetId(1))]),
+        );
         cfg.security.credential_provider = Some(AllowAllTestProvider::arc("key", "secret"));
         Gateway::build(storage, cfg, false).unwrap()
     }

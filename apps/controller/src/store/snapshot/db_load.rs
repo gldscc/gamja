@@ -19,8 +19,8 @@ use crate::{
                 OPS_WORM_LOCK_PREFIX,
             },
         },
-        catchup::CatchupLog,
         commands::RaftMeta,
+        replication::log_last_cursor,
     },
 };
 use contracts::{
@@ -30,6 +30,7 @@ use contracts::{
 };
 use kv::{Database, ReadTransaction};
 use model::Result;
+use replication::CatchupLog;
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::Arc,
@@ -87,8 +88,8 @@ fn load_topology_snapshot(
 
     let mut topology = TopologySnapshot {
         meta: meta.clone(),
-        last_cursor: log.last_cursor(meta.applied_order, meta.applied_term),
-        earliest_order: log.earliest_order(),
+        last_cursor: log_last_cursor(log, meta.applied_order, meta.applied_term),
+        earliest_order: log.earliest_retained_order(),
         ca_root,
         join_tokens: Arc::new(join_tokens),
         join_token_summaries: Arc::new(Vec::new()),

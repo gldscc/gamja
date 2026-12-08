@@ -26,14 +26,7 @@ pub(crate) fn to_val<T: Serialize>(v: T) -> Result<serde_json::Value> {
 }
 
 pub(crate) fn parse_query(query: &str) -> BTreeMap<String, String> {
-    let mut map = BTreeMap::new();
-    for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
-        if map.len() >= 16 {
-            break;
-        }
-        map.insert(k.into_owned(), v.into_owned());
-    }
-    map
+    model::encoding::parse_urlencoded_map(query.as_bytes(), 16)
 }
 
 pub(crate) fn query_param<'a>(params: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {

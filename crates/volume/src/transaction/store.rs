@@ -136,20 +136,12 @@ impl Store {
         Ok(())
     }
 
-    pub fn new(group: Group, limits: Limits) -> Result<Self> {
-        Self::new_with_wal_dir(group, limits, None)
-    }
-
-    pub fn new_with_wal_dir(
-        mut group: Group,
-        limits: Limits,
-        wal_dir: Option<&std::path::Path>,
-    ) -> Result<Self> {
+    pub fn new(mut group: Group, limits: Limits) -> Result<Self> {
         if group.is_fenced() {
             return Err(fenced());
         }
         let id = group.id();
-        let block_container = group.block_container();
+        let block_container = Arc::clone(group.block_container());
         let budget = Budget::new(limits)?;
         let cache = cache::Cache::new(&budget)?;
         let metadata_pair_lease = Self::try_enable_metadata_pair(&mut group, &budget)?;
@@ -161,7 +153,6 @@ impl Store {
             budget.limits(),
             &budget,
             lock_domain,
-            wal_dir,
         )?;
         let published = group.snapshot_reader()?;
         let reserve_exhausted = group.is_kv_reserve_exhausted()?;
@@ -271,8 +262,8 @@ impl Store {
         self.inner.id
     }
 
-    pub fn block_container(&self) -> Option<Arc<crate::block_container::BlockContainer>> {
-        self.inner.block_container.clone()
+    pub fn block_container(&self) -> &Arc<crate::block_container::BlockContainer> {
+        &self.inner.block_container
     }
 
     pub fn generation(&self) -> Result<u64> {
@@ -344,17 +335,12 @@ impl Store {
         match kind {
             Kind::Writer => {
                 // A nonblocking writer must not take a released slot ahead of queued writers.
-                let blocked = admission.writers != 0
-                    || (admission.waiters != 0
-                        && (admission.queue.is_some()
-                            || model::io::current() == model::io::Class::Background));
-                if let Some(queue) = &mut admission.queue {
-                    let class = model::io::current();
-                    if blocked {
-                        queue.deny(class);
-                    } else {
-                        queue.start(class);
-                    }
+                let blocked = admission.writers != 0 || admission.waiters != 0;
+                let class = model::io::current();
+                if blocked {
+                    admission.queue.deny(class);
+                } else {
+                    admission.queue.start(class);
                 }
                 if blocked {
                     return Err(Self::raw_writer_contention(Self::RAW_WRITER_BUSY));

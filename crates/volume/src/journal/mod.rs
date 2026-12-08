@@ -1,9 +1,9 @@
-//! Shard-local append and durability. Namespace materialization is a separate COW transaction.
+//! Shard-local append and durability on embedded Region-2 approval lanes.
+//! Namespace materialization is a separate COW transaction.
 pub mod approval;
 mod batch;
 mod embedded;
 mod format;
-mod fs_ops;
 mod proof;
 mod recovery;
 mod segments;
@@ -12,10 +12,6 @@ mod trim;
 use crate::device::frame_io as frames;
 use format::{Cursor, HEADER, Identity, Page};
 pub use format::{Extent, MAX_MUTATION_BYTES, Record, RecordData};
-use fs_ops::{
-    create_directory, lock, next_owner, offsets, open_file, page_at, prepare_instance_path,
-    proof_slot, sync_created_parent, sync_parent,
-};
 pub use segments::is_segment_address;
 pub(crate) use segments::{DEVICES, Segments};
 
@@ -24,22 +20,40 @@ use crate::transaction::Kind;
 use crate::{
     Error, PAGE_BYTES, Result, Store, Transaction,
     budget::MemoryLease,
-    device::{AlignedPool, IoFile, JournalPhase, direct_io},
+    device::{AlignedPage, AlignedPool, IoFile, JournalPhase},
     transaction::Permit,
 };
 use model::lock_order::{OrderedMutex, OrderedMutexGuard};
 #[allow(clippy::disallowed_types)]
 // Deliberate fail-closed panic fence for journal shard writer serialization.
 use std::{
-    fs::{self, File},
     ops::Deref,
-    os::unix::fs::DirBuilderExt,
-    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
+
+pub(in crate::journal) fn page_at(file: &IoFile, offset: u64) -> Result<Page> {
+    let mut page = AlignedPage::zeroed();
+    file.read_exact_at(page.as_mut_slice(), offset)?;
+    Ok(page.into_inner())
+}
+
+pub(in crate::journal) fn offsets(sequence: u64) -> [u64; 2] {
+    let start = 1 + 2 * proof_slot(sequence);
+    [start * PAGE_BYTES as u64, (start + 1) * PAGE_BYTES as u64]
+}
+
+pub(in crate::journal) fn proof_slot(sequence: u64) -> u64 {
+    (sequence - 1) % SLOTS
+}
+
+pub(in crate::journal) fn next_owner() -> Result<u64> {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .map_err(|_| Error::ResourceExhausted("shard owner identities exhausted".into()))
+}
 
 const LOG_MAGIC: &[u8; 8] = &model::binary::Magic::VolumeJournalLog.as_8();
 pub const SLOTS: u64 = 64;
@@ -138,77 +152,6 @@ impl Shard {
         Ok(store.get(&Identity::checkpoint_key_for(shard))?.is_some())
     }
 
-    pub fn create_segmented(directory: &Path, store: Arc<Store>, shard: u16) -> Result<Self> {
-        if Self::has_binding(&store, shard)? {
-            return Err(Error::Conflict(
-                "Pool already has this shard checkpoint".into(),
-            ));
-        }
-        let prepared = Self::prepare_payload(directory, store.clone(), shard)?;
-        let [shard] = Self::bind_prepared([prepared], &store, |_| Ok(()))?;
-        Ok(shard)
-    }
-
-    /// Prepare two private lanes, then publish both zero cursors and the application binding.
-    /// The callback only stages records in the supplied transaction and receives the durable path.
-    pub fn create_segmented_pair_with_binding(
-        anchor: &Path,
-        store: Arc<Store>,
-        shards: [u16; 2],
-        bind: impl FnOnce(&mut Transaction<'_>, &Path) -> Result<()>,
-    ) -> Result<[Self; 2]> {
-        if !anchor.is_absolute()
-            || shards[0] == shards[1]
-            || !shards.into_iter().all(Segments::supports_shard)
-        {
-            return Err(Error::InvalidArgument(
-                "invalid segmented journal pair".into(),
-            ));
-        }
-        let snapshot = store.snapshot()?;
-        for shard in shards {
-            if store.inner.journal.segments[usize::from(shard)]
-                .get()
-                .is_some()
-            {
-                return Err(Error::Conflict(
-                    "Pool already has this shard address space".into(),
-                ));
-            }
-            if snapshot
-                .get(&Identity::checkpoint_key_for(shard))?
-                .is_some()
-            {
-                return Err(Error::Conflict(
-                    "Pool already has this shard binding".into(),
-                ));
-            }
-        }
-        drop(snapshot);
-
-        let (_, directory) = prepare_instance_path(anchor)?;
-        let mut builder = fs::DirBuilder::new();
-        builder.mode(0o700);
-        builder.create(&directory)?;
-        sync_parent(&directory)?;
-
-        let prepare = |lane: usize| {
-            Self::prepare_payload(
-                &directory.join(lane.to_string()),
-                store.clone(),
-                shards[lane],
-            )
-        };
-        Self::bind_prepared([prepare(0)?, prepare(1)?], &store, |tx| {
-            bind(tx, &directory)
-        })
-    }
-
-    /// Resolve the exact instance published by the application binding.
-    pub fn instance_directory(anchor: &Path, instance: u128) -> PathBuf {
-        anchor.join(format!("instance-{instance:032x}"))
-    }
-
     fn bind_prepared<const N: usize>(
         prepared: [Self; N],
         store: &Store,
@@ -237,130 +180,6 @@ impl Shard {
                 .bind_journal_segments(shard.io.segments.clone())?;
         }
         Ok(prepared)
-    }
-
-    fn prepare_payload(directory: &Path, store: Arc<Store>, shard: u16) -> Result<Self> {
-        direct_io::verify_io_backend()?;
-        if !Segments::supports_shard(shard) {
-            return Err(Error::InvalidArgument(
-                "journal shard has no segment address space".into(),
-            ));
-        }
-        let mut incarnation = [0; 16];
-        getrandom::fill(&mut incarnation)
-            .map_err(|e| Error::Io(std::io::Error::other(e.to_string())))?;
-        let identity = Identity {
-            pool: store.id(),
-            incarnation,
-            shard,
-        };
-        let (io_directory, parent) = create_directory(directory, &store)?;
-        let log_path = directory.join("publication");
-        let mut log = open_file(&log_path, true, &io_directory)?;
-        lock(&mut log)?;
-        log.set_len(LOG_LENGTH)?;
-        // Pre-allocate all 2 * SLOTS proof pages so first-cycle writes never allocate extents.
-        let header = identity.encode(LOG_MAGIC);
-        frames::write(
-            &log,
-            0,
-            std::iter::once(header.as_slice()).chain(std::iter::repeat_n(
-                ZERO_PAGE.as_slice(),
-                (2 * SLOTS) as usize,
-            )),
-        )?;
-        log.sync_all()?;
-        io_directory.sync_all()?;
-        sync_created_parent(directory, parent)?;
-        let zero = Cursor::EMPTY;
-        let segments = Arc::new(Segments::open(directory, identity, io_directory)?);
-        Ok(Self {
-            identity,
-            io: ShardIo {
-                segments,
-                log,
-                aligned_pool: AlignedPool::new(2, 2 * 1024 * 1024),
-            },
-            sync: ShardSync {
-                #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for journal shard writer.
-                writer: Mutex::new(()),
-                state: OrderedMutex::new(State {
-                    committed: zero,
-                    checkpointed: zero,
-                }),
-                fenced: AtomicBool::new(false),
-            },
-            barriers: ShardBarriers::new(),
-            store,
-        })
-    }
-
-    /// Reopen with the checkpoint cursor selected by the Pool's own durable COW root.
-    pub fn open(directory: &Path, store: Arc<Store>, shard: u16) -> Result<Self> {
-        Self::open_inner(directory, store, shard, true)
-    }
-
-    /// Reopen a settled shard without repairing or mutating files; fails closed if
-    /// any uncheckpointed or torn publication record exists beyond the COW checkpoint.
-    pub fn open_settled(directory: &Path, store: Arc<Store>, shard: u16) -> Result<Self> {
-        Self::open_inner(directory, store, shard, false)
-    }
-
-    fn open_inner(directory: &Path, store: Arc<Store>, shard: u16, repair: bool) -> Result<Self> {
-        direct_io::verify_io_backend()?;
-        let _memory = store.reserve_memory(BUFFER_CHARGE)?;
-        let mut io_directory = IoFile::new(File::open(directory)?);
-        store.attach_journal_io_file(&mut io_directory)?;
-        let log_path = directory.join("publication");
-        let mut log = open_file(&log_path, false, &io_directory)?;
-        lock(&mut log)?;
-        let header = page_at(&log, 0)?;
-        let identity = Identity::decode(&header, LOG_MAGIC)?;
-        if identity.pool != store.id()
-            || identity.shard != shard
-            || log.metadata()?.len() != LOG_LENGTH
-        {
-            return Err(Error::corruption("shard journal geometry or Pool mismatch"));
-        }
-        let marker = store
-            .get(&identity.checkpoint_key())?
-            .ok_or_else(|| Error::corruption("Pool has no durable binding for this shard"))?;
-        let checkpointed = identity.read_cursor(Some(&marker))?;
-        let segments = Arc::new(Segments::open(directory, identity, io_directory)?);
-        let mut this = Self {
-            identity,
-            io: ShardIo {
-                segments,
-                log,
-                aligned_pool: AlignedPool::new(2, 2 * 1024 * 1024),
-            },
-            sync: ShardSync {
-                #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for journal shard writer.
-                writer: Mutex::new(()),
-                state: OrderedMutex::new(State {
-                    committed: checkpointed,
-                    checkpointed,
-                }),
-                fenced: AtomicBool::new(false),
-            },
-            barriers: ShardBarriers::new(),
-            store,
-        };
-        if repair {
-            let committed = this.recover(checkpointed)?;
-            let Ok(state) = this.sync.state.get_mut() else {
-                this.fence();
-                return Err(Error::OutcomeUnknown(
-                    "shard state lock poisoned; journal fenced".into(),
-                ));
-            };
-            state.committed = committed;
-        } else {
-            this.verify_settled(checkpointed)?;
-            this.io.segments.publish(checkpointed.tail);
-        }
-        this.store.bind_journal_segments(this.io.segments.clone())?;
-        Ok(this)
     }
 
     fn state(&self) -> Result<OrderedMutexGuard<'_, SHARD_STATE_LOCK_LEVEL, State>> {
@@ -437,10 +256,7 @@ impl Shard {
             ));
         }
         if !out.is_empty() {
-            self.io
-                .segments
-                .read(extent.offset + offset, out)
-                .map_err(segments::missing_segment)?;
+            self.io.segments.read(extent.offset + offset, out)?;
         }
         Ok(())
     }

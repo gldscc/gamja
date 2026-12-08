@@ -1,8 +1,6 @@
 //! Sharded bounded CLOCK (`RwLock<ClockCache>`) directory/schema cache (`CachePadded`).
 
-use contracts::table::{
-    PartitionDirectorySnapshot, PartitionId, ReplicaGroupId, TableId, TableSchema,
-};
+use contracts::table::{PartitionDirectorySnapshot, TableId, TableSchema};
 use model::{
     CachePadded, Result,
     cache::{ClockCache, ShardedCache},
@@ -107,43 +105,12 @@ impl<V> ShardedBoundedLru<V> {
     }
 }
 
-pub(super) struct PartitionOwnerCache {
-    owners: RwLock<ClockCache<PartitionId, (TableId, ReplicaGroupId)>>,
-}
-
-impl PartitionOwnerCache {
-    pub(super) fn new(directory_capacity: usize) -> Self {
-        let cap = directory_capacity
-            .saturating_mul(4)
-            .clamp(64, DEFAULT_LRU_CAP * 4);
-        Self {
-            owners: RwLock::new(ClockCache::new(cap)),
-        }
-    }
-
-    pub(super) fn record_directory(&self, dir: &PartitionDirectorySnapshot) {
-        let mut guard = self.owners.write();
-        for part in &dir.partitions {
-            guard.insert(part.id, (dir.table_id, part.group_id));
-        }
-    }
-
-    pub(super) fn get(&self, pid: PartitionId) -> Option<(TableId, ReplicaGroupId)> {
-        self.owners.read().get(&pid).copied()
-    }
-
-    pub(super) fn clear(&self) {
-        self.owners.write().clear();
-    }
-}
-
 /// Bounded sharded directory + schema cache maintaining atomic pairing between
 /// `TableId -> Arc<TableSchema>` and `TableName -> TableId`.
 pub(super) struct TableDirectoryCache {
     directories: ShardedBoundedLru<Arc<PartitionDirectorySnapshot>>,
     schemas: ShardedBoundedLru<Arc<TableSchema>>,
     schema_ids_by_name: ShardedCache<Arc<str>, TableId>,
-    partition_owners: PartitionOwnerCache,
     schema_write_lock: Mutex<()>,
 }
 
@@ -154,7 +121,6 @@ impl TableDirectoryCache {
             directories: ShardedBoundedLru::new(cap),
             schemas: ShardedBoundedLru::new(cap),
             schema_ids_by_name: ShardedCache::new(cap),
-            partition_owners: PartitionOwnerCache::new(cap),
             schema_write_lock: Mutex::new(()),
         }
     }
@@ -184,17 +150,12 @@ impl TableDirectoryCache {
     }
 
     pub(super) fn put_directory(&self, directory: PartitionDirectorySnapshot) {
-        self.partition_owners.record_directory(&directory);
         self.directories
             .insert(directory.table_id, Arc::new(directory));
     }
 
     pub(super) fn invalidate_directory(&self, table_id: TableId) {
         self.directories.remove(table_id);
-    }
-
-    pub(super) fn partition_owner(&self, pid: PartitionId) -> Option<(TableId, ReplicaGroupId)> {
-        self.partition_owners.get(pid)
     }
 
     pub(super) fn get_schema(&self, table_id: TableId) -> Option<Arc<TableSchema>> {
@@ -254,7 +215,6 @@ impl TableDirectoryCache {
         self.directories.clear();
         self.schemas.clear();
         self.schema_ids_by_name.clear();
-        self.partition_owners.clear();
     }
 }
 
@@ -262,7 +222,8 @@ impl TableDirectoryCache {
 mod tests {
     use super::*;
     use contracts::table::{
-        AttributeType, KeyAttribute, KeySchema, PartitionRange, ProvisionedThroughput,
+        AttributeType, KeyAttribute, KeySchema, PartitionId, PartitionRange, ProvisionedThroughput,
+        ReplicaGroupId,
     };
 
     fn test_schema(id: u64, name: &str) -> Arc<TableSchema> {
@@ -384,6 +345,5 @@ mod tests {
             ),
             (0, 0, 0)
         );
-        assert!(cache.partition_owner(PartitionId(40)).is_none());
     }
 }
