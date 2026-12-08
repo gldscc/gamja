@@ -23,7 +23,7 @@ use tokio::{
     time::{Instant, timeout, timeout_at},
 };
 
-const BODY_PERMIT_BYTES: usize = 64 * 1024;
+pub(crate) const BODY_PERMIT_BYTES: usize = 64 * 1024;
 const MIN_BODY_BUDGET_BYTES: usize = 128 * 1024 * 1024;
 
 pub struct LambdaGatewayApp {
@@ -43,10 +43,17 @@ impl LambdaGatewayApp {
         config: &LambdaGatewayConfig,
     ) -> Result<Arc<Self>> {
         let request_timeout = Duration::from_secs(config.request_timeout_seconds);
+        let body_budget = Arc::new(Semaphore::new(
+            config
+                .max_body_bytes
+                .max(MIN_BODY_BUDGET_BYTES)
+                .div_ceil(BODY_PERMIT_BYTES),
+        ));
         let s3_client = S3CodeClient::new(
             config.region.clone(),
             config.internal_gateways.s3_endpoint.as_deref(),
             request_timeout,
+            Arc::clone(&body_budget),
         )?;
         Ok(Arc::new(Self {
             service,
@@ -55,12 +62,7 @@ impl LambdaGatewayApp {
             active: Arc::new(Semaphore::new(config.max_active_requests)),
             max_active_requests: config.max_active_requests as u32,
             request_timeout,
-            body_budget: Arc::new(Semaphore::new(
-                config
-                    .max_body_bytes
-                    .max(MIN_BODY_BUDGET_BYTES)
-                    .div_ceil(BODY_PERMIT_BYTES),
-            )),
+            body_budget,
         }))
     }
 

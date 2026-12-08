@@ -48,6 +48,19 @@ pub(crate) async fn authorize(
     }
 
     if let Some(s3_arn) = route.s3_code_arn {
+        let bucket = s3_arn
+            .strip_prefix("arn:aws:s3:::")
+            .and_then(|rest| rest.split_once('/').map(|(b, _)| b))
+            .ok_or_else(|| LambdaError::invalid("invalid S3 code resource ARN"))?;
+        let owner_namespace = session
+            .bucket_owner_namespace(bucket)
+            .await
+            .map_err(map_error)?;
+        if owner_namespace != session.namespace() {
+            return Err(LambdaError::AccessDenied(
+                "cross-namespace S3 bucket access is not allowed".into(),
+            ));
+        }
         authorizer
             .authorize_session(
                 session,

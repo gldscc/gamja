@@ -1,6 +1,6 @@
 use auth::{
     Authority, Config,
-    authz::{ActorAuthority, UpsertNamespaceInput, UpsertRoleInput},
+    authz::{ActorAuthority, UpsertNamespaceInput, UpsertResourcePolicyInput, UpsertRoleInput},
     sigv4::{SigV4Credentials, SigV4Request, sha256_hex, sign_v4},
     static_key::{CreateStaticKeyRequest, StaticKeyCreated},
 };
@@ -105,6 +105,7 @@ pub struct Fixture {
     pub sqs_denied: Arc<parking_lot::Mutex<Vec<String>>>,
     pub async_queue: Arc<dyn AsyncInvocationQueue>,
     s3_state: Arc<MockS3State>,
+    authority: Arc<Authority>,
     client: HttpClient,
     key: StaticKeyCreated,
     table: Arc<MemTable>,
@@ -141,13 +142,13 @@ impl Fixture {
 
     pub async fn start_in_namespace(
         namespace: &str,
-        boundary_policy: Value,
+        boundary_policy: Option<Value>,
         s3_resources: &[&str],
     ) -> Self {
         Self::start_with_caller(
             PassRole::Lambda,
             namespace,
-            Some(boundary_policy),
+            boundary_policy,
             s3_resources,
             None,
         )
@@ -217,7 +218,8 @@ impl Fixture {
                 error_backoff: Duration::from_millis(50),
             },
         );
-        let verifier = GatewaySigV4Authorizer::new(REGION, &["lambda"], 300, Some(authority));
+        let verifier =
+            GatewaySigV4Authorizer::new(REGION, &["lambda"], 300, Some(authority.clone()));
         let app = LambdaGatewayApp::new(service, verifier, &config).unwrap();
         let (stop, stopping) = watch::channel(false);
         let task = tokio::spawn(serve_http(
@@ -238,6 +240,7 @@ impl Fixture {
             sqs_denied,
             async_queue,
             s3_state,
+            authority,
             client: HttpClient::new(Default::default()).unwrap(),
             key,
             table,
@@ -247,6 +250,45 @@ impl Fixture {
 
     pub fn take_workers(&mut self) -> Option<AsyncWorkerPool> {
         self.workers.take()
+    }
+
+    /// Register a bucket's authoritative owning namespace in `AuthzStore` with an open
+    /// `s3:GetObject` resource policy so tests can verify namespace enforcement independently
+    /// of IAM policy allowances.
+    pub fn register_bucket_owner(&self, bucket: &str, owner_namespace: &str) {
+        let root = ActorAuthority::root();
+        let store = self.authority.authz_store();
+        store
+            .upsert_namespace(
+                &root,
+                UpsertNamespaceInput {
+                    namespace: owner_namespace.into(),
+                    display_name: None,
+                    description: None,
+                    boundary_policy_json: None,
+                },
+            )
+            .unwrap();
+        store
+            .put_resource_policy(
+                &root,
+                UpsertResourcePolicyInput {
+                    bucket: bucket.into(),
+                    authoring_namespace: owner_namespace.into(),
+                    policy_json: json!({
+                        "Version": "2012-10-17",
+                        "Statement": [{
+                            "Effect": "Allow",
+                            "Principal": "*",
+                            "Action": "s3:GetObject",
+                            "Resource": format!("arn:aws:s3:::{bucket}/*"),
+                        }]
+                    })
+                    .to_string(),
+                },
+            )
+            .unwrap();
+        self.authority.authorizer().invalidate_cache();
     }
 
     pub async fn put_s3_object(&self, bucket: &str, key: &str, object: MockS3Object) {

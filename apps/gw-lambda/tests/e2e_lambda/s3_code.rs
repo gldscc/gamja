@@ -44,33 +44,82 @@ async fn s3_code_requires_caller_get_object_permission_before_any_bundle_write()
 }
 
 #[tokio::test]
-async fn s3_code_rejects_cross_namespace_bucket_access_with_403() {
-    let boundary = json!({
-        "Version": "2012-10-17",
-        "Statement": [
-            { "Effect": "Allow", "Action": "lambda:*", "Resource": "*" },
-            { "Effect": "Allow", "Action": "iam:PassRole", "Resource": "arn:gamja:iam::team-a:role/*" },
-            { "Effect": "Allow", "Action": "s3:GetObject", "Resource": "arn:aws:s3:::team-a-*/*" },
-        ],
-    });
-    let fixture = Fixture::start_in_namespace("team-a", boundary, &["arn:aws:s3:::*/*"]).await;
+async fn s3_code_rejects_cross_namespace_bucket_access_even_with_wildcard_caller_policy() {
+    // Caller is in namespace `team-a` with wildcard `s3:GetObject` on `*/*` and NO restrictive
+    // namespace boundary, so policy evaluation alone would allow reading any bucket.
+    let fixture = Fixture::start_in_namespace("team-a", None, &["arn:aws:s3:::*/*"]).await;
+    fixture.register_bucket_owner("team-a-bucket", "team-a");
+    fixture.register_bucket_owner("team-b-bucket", "team-b");
+
+    let bundle = zip_bytes(&[("index.js", "exports.handler = () => 'ok';")]);
     fixture
-        .put_s3_plaintext(
-            "team-b-bucket",
-            "fn.zip",
-            zip_bytes(&[("index.js", "exports.handler = () => 'secret';")]),
-        )
+        .put_s3_plaintext("team-a-bucket", "fn.zip", bundle.clone())
+        .await;
+    fixture
+        .put_s3_plaintext("team-b-bucket", "fn.zip", bundle.clone())
+        .await;
+    // Unregistered bucket defaults to `root` namespace ownership.
+    fixture
+        .put_s3_plaintext("root-bucket", "fn.zip", bundle.clone())
         .await;
 
+    for (name, bucket) in [
+        ("cross-ns-team-b", "team-b-bucket"),
+        ("cross-ns-root", "root-bucket"),
+    ] {
+        let response = fixture
+            .request(
+                Method::POST,
+                FUNCTIONS,
+                Some(json!({
+                    "FunctionName": name,
+                    "Runtime": "nodejs22.x",
+                    "Handler": "index.handler",
+                    "Role": "arn:gamja:iam::team-a:role/lambda-exec",
+                    "Code": { "S3Bucket": bucket, "S3Key": "fn.zip" },
+                })),
+                &[],
+            )
+            .await;
+        assert_status(&response, StatusCode::FORBIDDEN);
+        assert_eq!(response.headers[X_AMZN_ERROR_TYPE], "AccessDeniedException");
+    }
+    assert_eq!(fixture.s3_get_count(), 0);
+    fixture.assert_no_lambda_rows_or_blobs();
+
+    // Same-namespace bucket succeeds for the same caller.
     let response = fixture
         .request(
             Method::POST,
             FUNCTIONS,
             Some(json!({
-                "FunctionName": "cross-ns",
+                "FunctionName": "same-ns-ok",
                 "Runtime": "nodejs22.x",
                 "Handler": "index.handler",
                 "Role": "arn:gamja:iam::team-a:role/lambda-exec",
+                "Code": { "S3Bucket": "team-a-bucket", "S3Key": "fn.zip" },
+            })),
+            &[],
+        )
+        .await;
+    assert_status(&response, StatusCode::CREATED);
+    assert_eq!(fixture.s3_get_count(), 1);
+
+    // Root caller with wildcard policy is also rejected when accessing a `team-b` bucket.
+    let root_fixture = Fixture::start_with_s3_access(PassRole::Lambda, &["arn:aws:s3:::*/*"]).await;
+    root_fixture.register_bucket_owner("team-b-bucket", "team-b");
+    root_fixture
+        .put_s3_plaintext("team-b-bucket", "fn.zip", bundle)
+        .await;
+    let response = root_fixture
+        .request(
+            Method::POST,
+            FUNCTIONS,
+            Some(json!({
+                "FunctionName": "root-to-team-b",
+                "Runtime": "nodejs22.x",
+                "Handler": "index.handler",
+                "Role": ROLE,
                 "Code": { "S3Bucket": "team-b-bucket", "S3Key": "fn.zip" },
             })),
             &[],
@@ -78,8 +127,8 @@ async fn s3_code_rejects_cross_namespace_bucket_access_with_403() {
         .await;
     assert_status(&response, StatusCode::FORBIDDEN);
     assert_eq!(response.headers[X_AMZN_ERROR_TYPE], "AccessDeniedException");
-    assert_eq!(fixture.s3_get_count(), 0);
-    fixture.assert_no_lambda_rows_or_blobs();
+    assert_eq!(root_fixture.s3_get_count(), 0);
+    root_fixture.assert_no_lambda_rows_or_blobs();
 }
 
 #[tokio::test]
@@ -312,4 +361,140 @@ async fn s3_code_aborts_oversized_objects_with_413_and_maps_missing_to_400() {
     );
     fixture.assert_no_lambda_rows_or_blobs();
     chunked_fixture.assert_no_lambda_rows_or_blobs();
+}
+
+#[tokio::test]
+async fn s3_code_concurrent_downloads_respect_shared_body_budget_and_release_permits() {
+    use gateway_kit::http::{Http1ServerConfig, serve_http1};
+    use http::Response;
+    use http_body_util::Full;
+    use std::{
+        sync::{Arc, atomic::AtomicUsize},
+        time::Duration,
+    };
+    use tokio::{
+        net::TcpListener,
+        sync::{Notify, watch},
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let arrived = Arc::new(AtomicUsize::new(0));
+    let two_arrived = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let valid_zip = zip_bytes(&[("index.js", "exports.handler = () => 'ok';")]);
+    let (stop, stopping) = watch::channel(false);
+
+    let s3_arrived = Arc::clone(&arrived);
+    let s3_two_arrived = Arc::clone(&two_arrived);
+    let s3_release = Arc::clone(&release);
+    let s3_zip = valid_zip.clone();
+    let server = tokio::spawn(serve_http1(
+        listener,
+        Http1ServerConfig {
+            max_connections: 8,
+            header_timeout: Duration::from_secs(5),
+            drain_timeout: Duration::from_secs(5),
+        },
+        stopping,
+        move |req, _| {
+            let arrived = Arc::clone(&s3_arrived);
+            let two_arrived = Arc::clone(&s3_two_arrived);
+            let release = Arc::clone(&s3_release);
+            let zip = s3_zip.clone();
+            async move {
+                let path = req.uri().path().to_owned();
+                if path.ends_with("/held-ok.zip") || path.ends_with("/held-404.zip") {
+                    let count = arrived.fetch_add(1, Ordering::SeqCst) + 1;
+                    if count == 2 {
+                        two_arrived.notify_one();
+                    }
+                    release.notified().await;
+                } else {
+                    arrived.fetch_add(1, Ordering::SeqCst);
+                }
+                if path.ends_with("/held-404.zip") {
+                    let mut resp =
+                        Response::new(Full::new(bytes::Bytes::from_static(b"NoSuchKey")));
+                    *resp.status_mut() = StatusCode::NOT_FOUND;
+                    resp
+                } else {
+                    Response::new(Full::new(zip))
+                }
+            }
+        },
+    ));
+
+    let fixture = Arc::new(
+        Fixture::start_with_custom_s3_endpoint(
+            &["arn:aws:s3:::deploy-bucket/*"],
+            format!("http://{addr}"),
+        )
+        .await,
+    );
+
+    let create_req = |fixture: Arc<Fixture>, name: &'static str, key: &'static str| {
+        tokio::spawn(async move {
+            fixture
+                .request(
+                    Method::POST,
+                    FUNCTIONS,
+                    Some(json!({
+                        "FunctionName": name,
+                        "Runtime": "nodejs22.x",
+                        "Handler": "index.handler",
+                        "Role": ROLE,
+                        "Code": { "S3Bucket": "deploy-bucket", "S3Key": key },
+                    })),
+                    &[],
+                )
+                .await
+        })
+    };
+
+    // Two concurrent 50 MiB S3 reservations consume 100 MiB of the 128 MiB gateway body budget.
+    let first = create_req(Arc::clone(&fixture), "budget-1", "held-ok.zip");
+    let second = create_req(Arc::clone(&fixture), "budget-2", "held-404.zip");
+    tokio::time::timeout(Duration::from_secs(5), two_arrived.notified())
+        .await
+        .expect("both in-flight S3 downloads must reach gw-s3");
+
+    // A third concurrent S3 download exceeds the 128 MiB aggregate budget -> 429 before hitting S3.
+    let third = fixture
+        .request(
+            Method::POST,
+            FUNCTIONS,
+            Some(json!({
+                "FunctionName": "budget-3",
+                "Runtime": "nodejs22.x",
+                "Handler": "index.handler",
+                "Role": ROLE,
+                "Code": { "S3Bucket": "deploy-bucket", "S3Key": "fast.zip" },
+            })),
+            &[],
+        )
+        .await;
+    assert_status(&third, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(third.headers[X_AMZN_ERROR_TYPE], "TooManyRequestsException");
+    assert_eq!(
+        arrived.load(Ordering::SeqCst),
+        2,
+        "budget-rejected download must not reach gw-s3"
+    );
+
+    // Release both in-flight downloads (one succeeds with 201, one fails with 400).
+    release.notify_waiters();
+    assert_status(&first.await.unwrap(), StatusCode::CREATED);
+    assert_status(&second.await.unwrap(), StatusCode::BAD_REQUEST);
+
+    // All permits (from both completed and failed fetches) must be released cleanly.
+    let (fourth, fifth) = tokio::join!(
+        create_req(Arc::clone(&fixture), "budget-4", "fast.zip"),
+        create_req(Arc::clone(&fixture), "budget-5", "fast.zip"),
+    );
+    assert_status(&fourth.unwrap(), StatusCode::CREATED);
+    assert_status(&fifth.unwrap(), StatusCode::CREATED);
+
+    let _ = stop.send(true);
+    server.abort();
 }

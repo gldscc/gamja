@@ -1,7 +1,11 @@
 //! Streaming HTTP `S3CodeFetcher` adapter targeting `gw-s3` (`internal_gateways.s3_endpoint`).
 
+use crate::gateway::BODY_PERMIT_BYTES;
 use async_trait::async_trait;
-use auth::sigv4::{SigV4Credentials, sha256_hex, sign_v4};
+use auth::{
+    authz::AuthzStore,
+    sigv4::{SigV4Credentials, sha256_hex, sign_v4},
+};
 use bytes::Bytes;
 use contracts::{SecretString, headers::amz};
 use function::{LambdaError, LambdaResult, ports::S3CodeFetcher, runtime::parse_internal_endpoint};
@@ -11,18 +15,22 @@ use http::{
     header::{AUTHORIZATION, HOST},
 };
 use model::{Error, Result, encoding::uri_encode};
+use parking_lot::Mutex;
 use std::{sync::Arc, time::Duration};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use transport::http_client::{
     HttpClient, HttpClientConfig, HttpClientError, HttpRequest, ParsedUrl,
 };
 
-/// Shared `gw-s3` HTTP client factory bound to `internal_gateways.s3_endpoint`.
+/// Shared `gw-s3` HTTP client factory bound to `internal_gateways.s3_endpoint` and the gateway's
+/// shared in-flight body memory budget.
 #[derive(Clone)]
 pub(crate) struct S3CodeClient {
     region: String,
     endpoint: Option<ParsedUrl>,
     client: HttpClient,
     timeout: Duration,
+    body_budget: Arc<Semaphore>,
 }
 
 impl S3CodeClient {
@@ -30,6 +38,7 @@ impl S3CodeClient {
         region: String,
         s3_endpoint: Option<&str>,
         timeout: Duration,
+        body_budget: Arc<Semaphore>,
     ) -> Result<Self> {
         let endpoint = s3_endpoint
             .map(|url| {
@@ -43,6 +52,7 @@ impl S3CodeClient {
             endpoint,
             client,
             timeout,
+            body_budget,
         })
     }
 
@@ -57,9 +67,13 @@ impl S3CodeClient {
             endpoint,
             client: self.client.clone(),
             timeout: self.timeout,
+            body_budget: Arc::clone(&self.body_budget),
+            authz_store: session.authz_store(),
+            caller_namespace: session.namespace().to_owned(),
             access_key: session.access_key.clone(),
             secret_key: session.session.credential.secret_key.clone(),
             session_token: session.session.credential.session_token.clone(),
+            held_permit: Mutex::new(None),
         }))
     }
 }
@@ -69,20 +83,34 @@ struct GatewayS3CodeFetcher {
     endpoint: ParsedUrl,
     client: HttpClient,
     timeout: Duration,
+    body_budget: Arc<Semaphore>,
+    authz_store: Arc<AuthzStore>,
+    caller_namespace: String,
     access_key: String,
     secret_key: SecretString,
     session_token: Option<String>,
+    /// Retained until this per-request fetcher drops after the downloaded bundle is persisted or
+    /// discarded, keeping buffered bundle bytes accounted for in the shared gateway body budget.
+    held_permit: Mutex<Option<OwnedSemaphorePermit>>,
 }
 
 #[async_trait]
 impl S3CodeFetcher for GatewayS3CodeFetcher {
     async fn fetch_zip(
         &self,
-        _namespace: &str,
+        namespace: &str,
         bucket: &str,
         key: &str,
         max_bytes: usize,
     ) -> LambdaResult<Bytes> {
+        self.verify_bucket_namespace(namespace, bucket).await?;
+        let reserved_permits = permits_for_bytes(max_bytes);
+        let mut permit = Arc::clone(&self.body_budget)
+            .try_acquire_many_owned(reserved_permits)
+            .map_err(|_| {
+                LambdaError::TooManyRequests("Gateway in-flight body budget exhausted".into())
+            })?;
+
         let path = encode_s3_path(bucket, key);
         let url = format!("{}{}", self.endpoint.origin, path);
         let headers = self.signed_get_headers(&path)?;
@@ -100,7 +128,18 @@ impl S3CodeFetcher for GatewayS3CodeFetcher {
             .map_err(|err| map_http_error(err, max_bytes))?;
 
         match response.status {
-            StatusCode::OK => Ok(response.body),
+            StatusCode::OK => {
+                // Release unused reservation immediately and retain permits for the buffered
+                // payload until the request completes and drops this fetcher.
+                let actual_permits = permits_for_bytes(response.body.len());
+                let retained = if actual_permits == 0 {
+                    None
+                } else {
+                    permit.split(actual_permits as usize)
+                };
+                *self.held_permit.lock() = retained;
+                Ok(response.body)
+            }
             StatusCode::NOT_FOUND => Err(LambdaError::invalid(format!(
                 "Error occurred while GetObject. S3 Error Code: NoSuchKey. Object s3://{bucket}/{key} was not found"
             ))),
@@ -116,6 +155,28 @@ impl S3CodeFetcher for GatewayS3CodeFetcher {
 }
 
 impl GatewayS3CodeFetcher {
+    async fn verify_bucket_namespace(&self, namespace: &str, bucket: &str) -> LambdaResult<()> {
+        if namespace != self.caller_namespace {
+            return Err(LambdaError::AccessDenied(
+                "cross-namespace S3 bucket access is not allowed".into(),
+            ));
+        }
+        let store = Arc::clone(&self.authz_store);
+        let bucket = bucket.to_owned();
+        let owner_namespace =
+            tokio::task::spawn_blocking(move || store.get_resource_policy(&bucket))
+                .await
+                .map_err(|_| LambdaError::Service("bucket namespace lookup worker failed".into()))?
+                .map_err(LambdaError::from)?
+                .map_or_else(|| "root".to_owned(), |record| record.authoring_namespace);
+        if owner_namespace != namespace {
+            return Err(LambdaError::AccessDenied(
+                "cross-namespace S3 bucket access is not allowed".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn signed_get_headers(&self, path: &str) -> LambdaResult<HeaderMap> {
         let date = model::time::format_amz_date(model::time::now_secs());
         let payload_hash = sha256_hex(&[]);
@@ -156,6 +217,10 @@ impl GatewayS3CodeFetcher {
     }
 }
 
+fn permits_for_bytes(bytes: usize) -> u32 {
+    bytes.div_ceil(BODY_PERMIT_BYTES) as u32
+}
+
 fn encode_s3_path(bucket: &str, key: &str) -> String {
     let mut path = String::with_capacity(bucket.len() + key.len() + 2);
     path.push('/');
@@ -181,7 +246,12 @@ fn map_http_error(err: HttpClientError, max_bytes: usize) -> LambdaError {
 
 #[cfg(test)]
 mod tests {
-    use super::encode_s3_path;
+    use super::*;
+    use contracts::{table::PlatformTableClient, test_support::MemTable};
+    use gateway_kit::http::{Http1ServerConfig, serve_http1};
+    use http::Response;
+    use http_body_util::Full;
+    use tokio::{net::TcpListener, sync::watch};
 
     #[test]
     fn encodes_s3_key_segments_preserving_slashes() {
@@ -189,5 +259,67 @@ mod tests {
             encode_s3_path("my-bucket", "releases/v1/my fn+1.zip"),
             "/my-bucket/releases/v1/my%20fn%2B1.zip"
         );
+    }
+
+    #[tokio::test]
+    async fn retains_actual_download_permits_until_fetcher_drops() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, stopping) = watch::channel(false);
+        let payload = vec![b'P'; 2 * BODY_PERMIT_BYTES];
+        let payload_bytes = Bytes::from(payload);
+        let server_payload = payload_bytes.clone();
+        let server = tokio::spawn(serve_http1(
+            listener,
+            Http1ServerConfig {
+                max_connections: 4,
+                header_timeout: Duration::from_secs(5),
+                drain_timeout: Duration::from_secs(5),
+            },
+            stopping,
+            move |_req, _| {
+                let body = server_payload.clone();
+                async move { Response::new(Full::new(body)) }
+            },
+        ));
+
+        let tables = PlatformTableClient::from_unified(Arc::new(MemTable::new()));
+        let authz_store = Arc::new(AuthzStore::new(tables, Default::default()).unwrap());
+        let budget = Arc::new(Semaphore::new(16));
+        let fetcher = GatewayS3CodeFetcher {
+            region: "us-east-1".into(),
+            endpoint: parse_internal_endpoint(&format!("http://{addr}")).unwrap(),
+            client: HttpClient::new(HttpClientConfig::default()).unwrap(),
+            timeout: Duration::from_secs(5),
+            body_budget: Arc::clone(&budget),
+            authz_store,
+            caller_namespace: "root".into(),
+            access_key: "AKIAUNITTEST".into(),
+            secret_key: "secret".to_owned().into(),
+            session_token: None,
+            held_permit: Mutex::new(None),
+        };
+
+        // Reserve up to 8 permits (512 KiB) during download, shrink to 2 permits (128 KiB) on 200 OK.
+        let fetched = fetcher
+            .fetch_zip("root", "deploy-bucket", "fn.zip", 8 * BODY_PERMIT_BYTES)
+            .await
+            .unwrap();
+        assert_eq!(fetched.len(), payload_bytes.len());
+        assert_eq!(
+            budget.available_permits(),
+            14,
+            "actual downloaded bytes must remain accounted for until fetcher drops"
+        );
+
+        drop(fetcher);
+        assert_eq!(
+            budget.available_permits(),
+            16,
+            "all permits must be released on drop"
+        );
+
+        let _ = stop.send(true);
+        server.abort();
     }
 }

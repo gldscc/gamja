@@ -52,6 +52,25 @@ impl VerifiedSigV4Session {
             .authz_principal()
             .map_or("root", Principal::namespace)
     }
+
+    /// Shared authorization store backing this verified session.
+    pub fn authz_store(&self) -> Arc<auth::authz::AuthzStore> {
+        Arc::clone(self.authority.authz_store())
+    }
+
+    /// Resolve an S3 bucket's owning namespace from the authoritative `AuthzStore`
+    /// (`authoring_namespace` of its resource policy, defaulting to `"root"` when unset).
+    pub async fn bucket_owner_namespace(&self, bucket: &str) -> Result<String, GatewaySigV4Error> {
+        let store = self.authz_store();
+        let bucket = bucket.to_owned();
+        let record = tokio::task::spawn_blocking(move || store.get_resource_policy(&bucket))
+            .await
+            .map_err(|_| {
+                GatewaySigV4Error::Backend("bucket namespace lookup worker failed".into())
+            })?
+            .map_err(|e| GatewaySigV4Error::Backend(e.to_string()))?;
+        Ok(record.map_or_else(|| "root".to_owned(), |r| r.authoring_namespace))
+    }
 }
 
 /// Owned per-request IAM authorization context for [`GatewaySigV4Authorizer::authorize_session`]

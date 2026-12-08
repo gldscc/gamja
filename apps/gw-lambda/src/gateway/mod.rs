@@ -4,6 +4,7 @@ mod async_worker;
 mod handler;
 mod service;
 pub use async_worker::{AsyncWorkerConfig, AsyncWorkerPool};
+pub(crate) use handler::BODY_PERMIT_BYTES;
 pub use handler::{LambdaGatewayApp, serve_http};
 pub use service::build_service;
 
