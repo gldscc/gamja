@@ -9,8 +9,8 @@ pub mod outbox;
 mod tx_state;
 
 use conflicts::{
-    CommittedTxRecord, LockEntry, release_locks_inner, release_unique_reservations_keys,
-    validate_mvcc_conflicts,
+    CommittedTxRecord, LockEntry, publish_tx_locked, release_locks_inner,
+    release_unique_reservations_keys, validate_mvcc_conflicts,
 };
 
 pub use outbox::{
@@ -24,9 +24,8 @@ pub use tx_state::{
 
 use crate::{
     storage::branch_io::{
-        BranchCommitRequest, CommitOutcome, LogicalMutation, StoreCommitGuard,
-        commit_branch_mutations_locked, read_persisted_commit_seq, store_commit_lock,
-        superseded_intra_tx_toast,
+        BranchCommitRequest, CommitOutcome, LogicalMutation, commit_branch_mutations_locked,
+        read_persisted_commit_seq, store_commit_lock, superseded_intra_tx_toast,
     },
     vector_idx::VectorIndexRegistry,
 };
@@ -40,7 +39,6 @@ use model::{
     cache::ShardedCache,
     time::{Clock, SystemClock},
 };
-use outbox::{encode_outbox_key, encode_outbox_record};
 use parking_lot::Mutex;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -562,48 +560,6 @@ impl TxManager {
         drop(tx);
         Ok(())
     }
-}
-
-type OutboxKvRecords = Vec<(Vec<u8>, Vec<u8>)>;
-
-fn publish_tx_locked(
-    store_guard: &StoreCommitGuard<'_>,
-    tx: &TxState,
-    new_seq: u64,
-) -> RdbResult<(OutboxKvRecords, CommitOutcome)> {
-    if tx.writes.is_empty() && tx.outbox.is_empty() {
-        return Ok((Vec::new(), CommitOutcome::default()));
-    }
-    let mutations: Vec<LogicalMutation> = tx
-        .writes
-        .iter()
-        .map(|(k, v)| match v {
-            Some(bytes) => LogicalMutation::Put(k.clone(), bytes.clone()),
-            None => LogicalMutation::Delete(k.clone()),
-        })
-        .collect();
-
-    let mut outbox_kv: OutboxKvRecords = Vec::with_capacity(tx.outbox.len());
-    for (idx, msg) in tx.outbox.iter().enumerate() {
-        let key = encode_outbox_key(new_seq, tx.tx_id.0, idx as u32);
-        let encoded = encode_outbox_record(msg).map_err(RdbError::from_model_error)?;
-        outbox_kv.push((key, encoded));
-    }
-
-    let outcome = commit_branch_mutations_locked(
-        store_guard,
-        BranchCommitRequest {
-            store: &tx.store,
-            durability: tx.durability.as_ref(),
-            scope_id: tx.tx_id.0,
-            branch_name: tx.branch.as_deref(),
-            commit_seq: new_seq,
-            mutations: &mutations,
-            outbox_records: &outbox_kv,
-        },
-    )
-    .map_err(RdbError::from_model_error)?;
-    Ok((outbox_kv, outcome))
 }
 
 fn reap_idle_locked(guard: &mut TxManagerInner, now_ms: u64, idle_timeout_ms: u64) -> Vec<TxState> {

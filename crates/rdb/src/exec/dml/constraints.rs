@@ -278,10 +278,6 @@ impl RdbEngine {
         dctx: &DmlTableCtx<'_>,
         inp: ReplaceRowInput<'_>,
     ) -> RdbResult<()> {
-        // Reserve and revalidate the existing row key FIRST so full-row updates cannot race with
-        // concurrent unique-key changes or stage mutations from a stale scan.
-        self.reserve_and_revalidate_row(dctx, inp.old_row_key, inp.old_bytes)?;
-
         let new_pk = if !dctx.tbl.primary_key_cols.is_empty() {
             let pk_vals: Vec<RdbValue> = dctx
                 .tbl
@@ -295,6 +291,18 @@ impl RdbEngine {
         };
         let new_row_key = table_row_key(dctx.root_db_id, dctx.tbl.table_oid, &new_pk);
         let pk_changed = new_row_key != inp.old_row_key;
+        let has_btree_index = dctx
+            .indexes
+            .iter()
+            .any(|ix| ix.method == IndexMethod::BTree);
+
+        // When the table has any secondary B-tree index (unique or non-unique) or the PK changes,
+        // reserve and revalidate `old_row_key` FIRST so full-row updates cannot race with
+        // concurrent unique-key changes or stage mutations from a stale scan. PK-only tables with
+        // unchanged PK preserve `READ COMMITTED` last-writer-wins serialization at commit.
+        if pk_changed || has_btree_index {
+            self.reserve_and_revalidate_row(dctx, inp.old_row_key, inp.old_bytes)?;
+        }
 
         let mut freed_unique_keys: Vec<(Vec<u8>, String)> = Vec::new();
         let mut claimed_unique_keys: Vec<(Vec<u8>, String)> = Vec::new();
@@ -374,15 +382,21 @@ impl RdbEngine {
         old_bytes: &[u8],
         old_vals: &[RdbValue],
     ) -> RdbResult<()> {
-        // Reserve and revalidate the row BEFORE reserving/deleting unique index entries so a
-        // stale scan cannot delete an outdated index key and leave a peer's new entry orphaned.
-        self.reserve_and_revalidate_row(dctx, row_key, old_bytes)?;
-        let unique_keys = collect_unique_btree_keys(dctx, old_vals, &BTreeSet::new());
-        self.tx_manager.reserve_unique_keys(
-            dctx.tx_id,
-            &unique_keys,
-            UniqueConflictPolicy::SerializationFailure,
-        )?;
+        let has_btree_index = dctx
+            .indexes
+            .iter()
+            .any(|ix| ix.method == IndexMethod::BTree);
+        if has_btree_index {
+            // Reserve and revalidate the row BEFORE reserving/deleting unique index entries so a
+            // stale scan cannot delete an outdated index key and leave a peer's new entry orphaned.
+            self.reserve_and_revalidate_row(dctx, row_key, old_bytes)?;
+            let unique_keys = collect_unique_btree_keys(dctx, old_vals, &BTreeSet::new());
+            self.tx_manager.reserve_unique_keys(
+                dctx.tx_id,
+                &unique_keys,
+                UniqueConflictPolicy::SerializationFailure,
+            )?;
+        }
         self.tx_manager.with_tx_mut(dctx.tx_id, |tx| {
             tx.stage_delete(row_key.to_vec());
             Ok(())

@@ -1,8 +1,57 @@
 //! SI write-write and SSI rw-antidependency conflict validation for committed MVCC history.
 
-use super::{TxState, UniqueReservationKey};
+use super::{
+    TxState, UniqueReservationKey,
+    outbox::{encode_outbox_key, encode_outbox_record},
+};
+use crate::storage::branch_io::{
+    BranchCommitRequest, CommitOutcome, LogicalMutation, StoreCommitGuard,
+    commit_branch_mutations_locked,
+};
 use contracts::rdb::{RdbError, RdbIsolationLevel, RdbResult, RdbTxId};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+pub(super) type OutboxKvRecords = Vec<(Vec<u8>, Vec<u8>)>;
+
+pub(super) fn publish_tx_locked(
+    store_guard: &StoreCommitGuard<'_>,
+    tx: &TxState,
+    new_seq: u64,
+) -> RdbResult<(OutboxKvRecords, CommitOutcome)> {
+    if tx.writes.is_empty() && tx.outbox.is_empty() {
+        return Ok((Vec::new(), CommitOutcome::default()));
+    }
+    let mutations: Vec<LogicalMutation> = tx
+        .writes
+        .iter()
+        .map(|(k, v)| match v {
+            Some(bytes) => LogicalMutation::Put(k.clone(), bytes.clone()),
+            None => LogicalMutation::Delete(k.clone()),
+        })
+        .collect();
+
+    let mut outbox_kv: OutboxKvRecords = Vec::with_capacity(tx.outbox.len());
+    for (idx, msg) in tx.outbox.iter().enumerate() {
+        let key = encode_outbox_key(new_seq, tx.tx_id.0, idx as u32);
+        let encoded = encode_outbox_record(msg).map_err(RdbError::from_model_error)?;
+        outbox_kv.push((key, encoded));
+    }
+
+    let outcome = commit_branch_mutations_locked(
+        store_guard,
+        BranchCommitRequest {
+            store: &tx.store,
+            durability: tx.durability.as_ref(),
+            scope_id: tx.tx_id.0,
+            branch_name: tx.branch.as_deref(),
+            commit_seq: new_seq,
+            mutations: &mutations,
+            outbox_records: &outbox_kv,
+        },
+    )
+    .map_err(RdbError::from_model_error)?;
+    Ok((outbox_kv, outcome))
+}
 
 #[derive(Default)]
 pub(super) struct LockEntry {
