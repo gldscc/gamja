@@ -11,7 +11,7 @@ use http_body_util::BodyExt;
 use hyper::{Request, body::Incoming, service::service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use model::{CachePadded, DatasetId, Result as DomainResult};
-use parking_lot::{Mutex, MutexGuard, RwLock};
+use parking_lot::{Mutex, MutexGuard, RwLock, RwLockReadGuard};
 use std::{
     sync::{
         Arc,
@@ -38,6 +38,8 @@ pub(crate) struct State {
     spool_lease_lock: RwLock<()>,
     #[cfg(test)]
     mid_flush_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
+    spool_read_contended_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     closed: AtomicBool,
     uploads: [CachePadded<Mutex<()>>; 64],
     repositories: [CachePadded<Mutex<()>>; 64],
@@ -61,8 +63,18 @@ impl State {
         self.leased_spool_bytes.load(Ordering::Acquire)
     }
 
+    fn read_spool_lease(&self) -> RwLockReadGuard<'_, ()> {
+        #[cfg(test)]
+        if let Some(guard) = self.spool_lease_lock.try_read() {
+            return guard;
+        } else if let Some(hook) = self.spool_read_contended_hook.lock().clone() {
+            hook();
+        }
+        self.spool_lease_lock.read()
+    }
+
     pub(crate) fn durable_spool_counters(&self) -> Result<(u64, u64)> {
-        let _lease = self.spool_lease_lock.read();
+        let _lease = self.read_spool_lease();
         let counters = storage::counters(self)?;
         Ok((
             counters.uploads,
@@ -146,6 +158,11 @@ impl State {
     #[cfg(test)]
     fn set_mid_flush_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
         *self.mid_flush_hook.lock() = hook;
+    }
+
+    #[cfg(test)]
+    fn set_spool_read_contended_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.spool_read_contended_hook.lock() = hook;
     }
 
     pub(crate) fn flush_spool_lease(&self) -> Result<()> {
@@ -269,6 +286,8 @@ pub(crate) fn init_state(
         spool_lease_lock: RwLock::new(()),
         #[cfg(test)]
         mid_flush_hook: Mutex::new(None),
+        #[cfg(test)]
+        spool_read_contended_hook: Mutex::new(None),
         closed: AtomicBool::new(false),
         uploads: std::array::from_fn(|_| CachePadded::new(Mutex::new(()))),
         repositories: std::array::from_fn(|_| CachePadded::new(Mutex::new(()))),
@@ -368,10 +387,7 @@ impl Gateway {
         let mut sorted: Vec<&Self> = gateways.to_vec();
         sorted.sort_by_key(|g| Arc::as_ptr(&g.state) as usize);
         sorted.dedup_by_key(|g| Arc::as_ptr(&g.state) as usize);
-        let _guards: Vec<_> = sorted
-            .iter()
-            .map(|g| g.state.spool_lease_lock.read())
-            .collect();
+        let _guards: Vec<_> = sorted.iter().map(|g| g.state.read_spool_lease()).collect();
         let Some(first) = sorted.first() else {
             return Err(model::Error::invalid_input(
                 "durable_spool_counters_across",
@@ -454,6 +470,8 @@ mod tests {
             spool_lease_lock: RwLock::new(()),
             #[cfg(test)]
             mid_flush_hook: Mutex::new(None),
+            #[cfg(test)]
+            spool_read_contended_hook: Mutex::new(None),
             closed: AtomicBool::new(false),
             uploads: std::array::from_fn(|_| CachePadded::new(Mutex::new(()))),
             repositories: std::array::from_fn(|_| CachePadded::new(Mutex::new(()))),
@@ -525,23 +543,28 @@ mod tests {
             "lease should already be decremented while flush is paused"
         );
 
-        let (reader_started_tx, reader_started_rx) = std::sync::mpsc::channel();
+        let (contended_tx, contended_rx) = std::sync::mpsc::channel();
+        state.set_spool_read_contended_hook(Some(Arc::new(move || {
+            contended_tx.send(()).unwrap();
+        })));
+
         let (reader_done_tx, reader_done_rx) = std::sync::mpsc::channel();
         let reader = std::thread::spawn(move || {
-            reader_started_tx.send(()).unwrap();
             let snapshot = read_counters();
             reader_done_tx.send(snapshot).unwrap();
         });
 
-        reader_started_rx
+        contended_rx
             .recv_timeout(Duration::from_secs(5))
-            .expect("reader thread should start");
+            .expect(
+                "concurrent counter reader must observe spool_lease_lock contention while flush is paused",
+            );
         assert!(
             matches!(
-                reader_done_rx.recv_timeout(Duration::from_millis(50)),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                reader_done_rx.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Empty)
             ),
-            "concurrent counter reader must block until in-flight flush completes"
+            "concurrent counter reader must remain blocked until in-flight flush completes"
         );
 
         release_tx.send(()).unwrap();
@@ -552,6 +575,7 @@ mod tests {
 
         flusher.join().unwrap();
         reader.join().unwrap();
+        state.set_spool_read_contended_hook(None);
         state.set_mid_flush_hook(None);
         assert_eq!(state.durable_spool_counters().unwrap(), (0, 0));
     }
