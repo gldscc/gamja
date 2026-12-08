@@ -418,6 +418,11 @@ impl KeyScalar {
             )),
         }
     }
+
+    /// Return whether two `KeyScalar` values denote the same canonical key.
+    pub fn eq_canonical(&self, other: &Self) -> Result<bool> {
+        Ok(self.cmp_canonical(other)? == Ordering::Equal)
+    }
 }
 
 /// Primary or secondary key pair `(pk, optional sk)`.
