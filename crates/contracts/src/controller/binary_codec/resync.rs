@@ -227,15 +227,7 @@ impl FullResyncAssembler {
             ));
         }
 
-        let target = match &mut self.assembled {
-            None => self.assembled.insert(ClusterMapEpoch {
-                epoch: page.epoch,
-                revision: page.revision,
-                min_term: page.min_term,
-                agents: Vec::new(),
-                replica_groups: Vec::new(),
-                unavailable_replicas: Vec::new(),
-            }),
+        let (base_agents, base_groups, base_unavailable) = match &self.assembled {
             Some(existing) => {
                 if existing.revision != page.revision
                     || existing.epoch != page.epoch
@@ -245,37 +237,32 @@ impl FullResyncAssembler {
                         "full-resync page metadata drifted across pages".into(),
                     ));
                 }
-                existing
+                (
+                    existing.agents.len(),
+                    existing.replica_groups.len(),
+                    existing.unavailable_replicas.len(),
+                )
             }
+            None => (0, 0, 0),
         };
 
-        if target.agents.len().saturating_add(page.agents.len()) > MAX_FULL_RESYNC_RECORDS
-            || target
-                .replica_groups
-                .len()
-                .saturating_add(page.replica_groups.len())
-                > MAX_FULL_RESYNC_RECORDS
-            || target
-                .unavailable_replicas
-                .len()
-                .saturating_add(page.unavailable_replicas.len())
-                > MAX_FULL_RESYNC_RECORDS
+        let next_agents = base_agents.saturating_add(page.agents.len());
+        let next_groups = base_groups.saturating_add(page.replica_groups.len());
+        let next_unavailable = base_unavailable.saturating_add(page.unavailable_replicas.len());
+        if next_agents > MAX_FULL_RESYNC_RECORDS
+            || next_groups > MAX_FULL_RESYNC_RECORDS
+            || next_unavailable > MAX_FULL_RESYNC_RECORDS
         {
             return Err(Error::Corruption(
                 "full-resync assembled record count exceeds MAX_FULL_RESYNC_RECORDS".into(),
             ));
         }
-        target.agents.extend(page.agents);
-        target.replica_groups.extend(page.replica_groups);
-        target
-            .unavailable_replicas
-            .extend(page.unavailable_replicas);
 
         if let Some(next_cursor) = reply.next_snapshot_cursor {
-            if next_cursor.snapshot_revision != target.revision
-                || (next_cursor.agent_offset as usize) != target.agents.len()
-                || (next_cursor.group_offset as usize) != target.replica_groups.len()
-                || (next_cursor.unavailable_offset as usize) != target.unavailable_replicas.len()
+            if next_cursor.snapshot_revision != page.revision
+                || (next_cursor.agent_offset as usize) != next_agents
+                || (next_cursor.group_offset as usize) != next_groups
+                || (next_cursor.unavailable_offset as usize) != next_unavailable
             {
                 return Err(Error::Corruption(
                     "full-resync next_snapshot_cursor does not match accumulated counts".into(),
@@ -288,6 +275,23 @@ impl FullResyncAssembler {
                     "full-resync next_snapshot_cursor made no forward progress".into(),
                 ));
             }
+        }
+
+        let target = self.assembled.get_or_insert_with(|| ClusterMapEpoch {
+            epoch: page.epoch,
+            revision: page.revision,
+            min_term: page.min_term,
+            agents: Vec::new(),
+            replica_groups: Vec::new(),
+            unavailable_replicas: Vec::new(),
+        });
+        target.agents.extend(page.agents);
+        target.replica_groups.extend(page.replica_groups);
+        target
+            .unavailable_replicas
+            .extend(page.unavailable_replicas);
+
+        if let Some(next_cursor) = reply.next_snapshot_cursor {
             self.expected_cursor = Some(next_cursor);
             return Ok(None);
         }

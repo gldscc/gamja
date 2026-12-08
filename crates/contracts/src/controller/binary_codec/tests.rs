@@ -821,3 +821,201 @@ fn paginated_full_resync_100k_agents_and_groups_within_frame_bound() {
         expected.replica_groups[SCALE_GROUPS - 1]
     );
 }
+
+#[test]
+fn full_resync_assembler_leaves_state_unchanged_on_rejected_continuation() {
+    let make_agent = |id: u8| AgentRecord {
+        replica_id: replica_id(id),
+        pool_id: "p1".into(),
+        node_id: format!("n-{id}"),
+        rack: "r1".into(),
+        rpc_addr: format!("10.0.0.{id}:8080"),
+        metrics_addr: None,
+        role: ReplicaRole::Follower,
+        node_state: NodeState::Active,
+        last_heartbeat_ms: 1_700_000_000_000,
+        last_status: None,
+        zone: None,
+        media_class: None,
+        tier_role: None,
+        labels: BTreeMap::new(),
+        primary_affinity: None,
+    };
+    let make_group = |id: u8, leader: ReplicaId| ReplicaGroupRecord {
+        group_id: ReplicaGroupId([id; 16]),
+        leader_replica: leader,
+        term: AuthorityTerm(2),
+        members: vec![leader],
+        erasure: None,
+        last_promotion_ms: 1_700_000_000_000,
+        sub_quorum_fail_closed: false,
+    };
+    let make_reply = |revision: u64,
+                      epoch: u64,
+                      agents: Vec<AgentRecord>,
+                      replica_groups: Vec<ReplicaGroupRecord>,
+                      unavailable_replicas: Vec<ReplicaId>,
+                      next_snapshot_cursor: Option<SnapshotResyncCursor>| {
+        WatchTopologyDeltaReply {
+            revision,
+            epoch,
+            leader_id: replica_id(1),
+            leader_addr: "https://127.0.0.1:7443".into(),
+            delta: None,
+            full_snapshot: Some(ClusterMapEpoch {
+                epoch,
+                revision,
+                min_term: epoch,
+                agents,
+                replica_groups,
+                unavailable_replicas,
+            }),
+            next_snapshot_cursor,
+        }
+    };
+
+    let source = ClusterMapEpoch {
+        epoch: 7,
+        revision: 120,
+        min_term: 7,
+        agents: vec![make_agent(1), make_agent(2), make_agent(3)],
+        replica_groups: vec![make_group(10, replica_id(1)), make_group(11, replica_id(2))],
+        unavailable_replicas: vec![replica_id(2), replica_id(3)],
+    };
+
+    let mut assembler = FullResyncAssembler::new();
+
+    // Rejecting the first page on invalid continuation cursor must not initialize assembly state.
+    let bad_first_page = make_reply(
+        999,
+        99,
+        vec![make_agent(9)],
+        Vec::new(),
+        Vec::new(),
+        Some(SnapshotResyncCursor {
+            snapshot_revision: 999,
+            agent_offset: 2,
+            group_offset: 0,
+            unavailable_offset: 0,
+        }),
+    );
+    assert!(matches!(
+        assembler.push_reply(bad_first_page),
+        Err(Error::Corruption(_))
+    ));
+
+    // Page 1 succeeds with a different revision/epoch, proving the failed first page left no state.
+    let page1_cursor = SnapshotResyncCursor {
+        snapshot_revision: source.revision,
+        agent_offset: 2,
+        group_offset: 0,
+        unavailable_offset: 0,
+    };
+    let page1 = make_reply(
+        source.revision,
+        source.epoch,
+        source.agents[0..2].to_vec(),
+        Vec::new(),
+        Vec::new(),
+        Some(page1_cursor),
+    );
+    assert_eq!(assembler.push_reply(page1).unwrap(), None);
+
+    // Rejected Page 2 variants must leave the accumulator untouched:
+    // (a) continuation cursor count mismatch
+    let bad_count_page2 = make_reply(
+        source.revision,
+        source.epoch,
+        source.agents[2..3].to_vec(),
+        source.replica_groups[0..1].to_vec(),
+        Vec::new(),
+        Some(SnapshotResyncCursor {
+            snapshot_revision: source.revision,
+            agent_offset: 3,
+            group_offset: 99,
+            unavailable_offset: 0,
+        }),
+    );
+    assert!(matches!(
+        assembler.push_reply(bad_count_page2),
+        Err(Error::Corruption(_))
+    ));
+
+    // (b) continuation cursor revision mismatch
+    let bad_rev_page2 = make_reply(
+        source.revision,
+        source.epoch,
+        source.agents[2..3].to_vec(),
+        source.replica_groups[0..1].to_vec(),
+        Vec::new(),
+        Some(SnapshotResyncCursor {
+            snapshot_revision: source.revision + 1,
+            agent_offset: 3,
+            group_offset: 1,
+            unavailable_offset: 0,
+        }),
+    );
+    assert!(matches!(
+        assembler.push_reply(bad_rev_page2),
+        Err(Error::Corruption(_))
+    ));
+
+    // (c) zero forward progress
+    let no_progress_page2 = make_reply(
+        source.revision,
+        source.epoch,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Some(page1_cursor),
+    );
+    assert!(matches!(
+        assembler.push_reply(no_progress_page2),
+        Err(Error::Corruption(_))
+    ));
+
+    // (d) overflowing MAX_FULL_RESYNC_RECORDS
+    let overflow_page2 = make_reply(
+        source.revision,
+        source.epoch,
+        Vec::new(),
+        Vec::new(),
+        vec![replica_id(9); crate::controller::MAX_FULL_RESYNC_RECORDS + 1],
+        None,
+    );
+    assert!(matches!(
+        assembler.push_reply(overflow_page2),
+        Err(Error::Corruption(_))
+    ));
+
+    // Retry Page 2 with the valid continuation cursor; this fails if any rejected page mutated state.
+    let valid_page2 = make_reply(
+        source.revision,
+        source.epoch,
+        source.agents[2..3].to_vec(),
+        source.replica_groups[0..1].to_vec(),
+        Vec::new(),
+        Some(SnapshotResyncCursor {
+            snapshot_revision: source.revision,
+            agent_offset: 3,
+            group_offset: 1,
+            unavailable_offset: 0,
+        }),
+    );
+    assert_eq!(assembler.push_reply(valid_page2).unwrap(), None);
+
+    // Final Page 3 completes the snapshot and matches the source exactly.
+    let final_page3 = make_reply(
+        source.revision,
+        source.epoch,
+        Vec::new(),
+        source.replica_groups[1..2].to_vec(),
+        source.unavailable_replicas.clone(),
+        None,
+    );
+    let reassembled = assembler
+        .push_reply(final_page3)
+        .unwrap()
+        .expect("final page completes full resync");
+    assert_eq!(reassembled, source);
+}
