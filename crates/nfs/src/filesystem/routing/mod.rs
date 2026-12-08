@@ -61,6 +61,10 @@ impl<R: MountRouter> RoutedFileSystem<R> {
         }
     }
 
+    pub(crate) fn router(&self) -> &R {
+        &self.router
+    }
+
     pub(super) fn run<T>(
         &self,
         inode: u64,
