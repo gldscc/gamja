@@ -166,6 +166,9 @@ jobs:
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    permissions:
+      contents: read
+      pull-requests: write
     env:
       RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
       RUSTC_WRAPPER: sccache
@@ -242,6 +245,110 @@ jobs:
         name: Build workspace tests and 15 MSA binaries
         run: cargo build --locked --workspace --bins --tests
 
+      - id: collect-ci-metrics
+        name: Collect deterministic CI metrics
+        if: ${{ !cancelled() && steps.build-workspace.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          ./target/debug/gamja-ci-metrics --json-out "$RUNNER_TEMP/hotpath-metrics.json"
+          python3 scripts/ci/metrics.py collect \
+            --hotpath "$RUNNER_TEMP/hotpath-metrics.json" \
+            --bin-dir "$PWD/target/debug" \
+            --cargo-lock Cargo.lock \
+            --commit "$GITHUB_SHA" \
+            --out "$RUNNER_TEMP/metrics-current.json"
+
+      - id: stage-metrics-baseline
+        name: Stage main CI metrics baseline
+        if: ${{ !cancelled() && steps.collect-ci-metrics.outcome == 'success' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/metrics-baseline"
+          cp "$RUNNER_TEMP/metrics-current.json" "$RUNNER_TEMP/metrics-baseline/metrics-baseline.json"
+
+      - name: Save main CI metrics baseline to cache
+        if: ${{ !cancelled() && steps.stage-metrics-baseline.outcome == 'success' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/metrics-baseline
+          key: ci-metrics-baseline-${{ runner.os }}-${{ github.sha }}
+
+      - name: Upload main CI metrics baseline artifact
+        if: ${{ !cancelled() && steps.stage-metrics-baseline.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ci-metrics-baseline
+          path: ${{ runner.temp }}/metrics-baseline/metrics-baseline.json
+          if-no-files-found: error
+          retention-days: 7
+
+      - id: restore-metrics-baseline
+        name: Restore main CI metrics baseline from cache
+        if: ${{ !cancelled() && steps.collect-ci-metrics.outcome == 'success' && github.event_name == 'pull_request' }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/metrics-baseline
+          key: ci-metrics-baseline-${{ runner.os }}-${{ github.event.pull_request.base.sha }}
+          restore-keys: |
+            ci-metrics-baseline-${{ runner.os }}-
+
+      - id: compare-ci-metrics
+        name: Compare CI metrics against main baseline
+        if: ${{ !cancelled() && steps.collect-ci-metrics.outcome == 'success' && github.event_name == 'pull_request' }}
+        run: |
+          set -euo pipefail
+          compare_args=(
+            --current "$RUNNER_TEMP/metrics-current.json"
+            --markdown-out "$RUNNER_TEMP/metrics-report.md"
+          )
+          if [[ -f "$RUNNER_TEMP/metrics-baseline/metrics-baseline.json" ]]; then
+            compare_args+=(--baseline "$RUNNER_TEMP/metrics-baseline/metrics-baseline.json")
+          fi
+          python3 scripts/ci/metrics.py compare "${compare_args[@]}"
+          cat "$RUNNER_TEMP/metrics-report.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upsert sticky CI metrics PR comment
+        if: ${{ !cancelled() && steps.compare-ci-metrics.outcome == 'success' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+        continue-on-error: true
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const fs = require('fs');
+            const path = require('path');
+            const marker = '<!-- gamja-ci-metrics -->';
+            const reportPath = path.join(process.env.RUNNER_TEMP, 'metrics-report.md');
+            const body = fs.readFileSync(reportPath, 'utf8');
+            const { owner, repo } = context.repo;
+            const issue_number = context.issue.number;
+
+            const comments = await github.paginate(
+              github.rest.issues.listComments,
+              { owner, repo, issue_number, per_page: 100 }
+            );
+            const existing = comments.find(
+              (c) =>
+                c.user &&
+                c.user.type === 'Bot' &&
+                typeof c.body === 'string' &&
+                c.body.includes(marker)
+            );
+
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner,
+                repo,
+                comment_id: existing.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number,
+                body,
+              });
+            }
+
       - name: Run fast workspace test suite
         if: ${{ !cancelled() && steps.build-workspace.outcome == 'success' }}
         run: |
@@ -273,6 +380,7 @@ jobs:
         run: |
           bash scripts/ci/run.sh --help >/dev/null
           python3 scripts/ci/affected.py list --json >/dev/null
+          python3 -m unittest scripts/ci/test_metrics.py
           GAMJA_BIN_DIR="$PWD/target/debug" python3 scripts/ci/deploy.py
 
       - name: Show sccache statistics
