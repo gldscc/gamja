@@ -1005,6 +1005,7 @@ impl ContainerDirectory for MockContainers {
             revision: 1,
             slot: 0,
             read_only: r.read_only,
+            creation_token: None,
         })
     }
     fn delete(&self, _: Kind, _: &str, _: u64) -> Result<()> {

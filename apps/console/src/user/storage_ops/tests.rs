@@ -115,6 +115,7 @@ impl Directory for StaticBuckets {
                 revision: 1,
                 slot: 0,
                 read_only: false,
+                creation_token: None,
             },
             Container {
                 kind: Kind::Bucket,
@@ -124,6 +125,7 @@ impl Directory for StaticBuckets {
                 revision: 1,
                 slot: 0,
                 read_only: false,
+                creation_token: None,
             },
         ])
     }

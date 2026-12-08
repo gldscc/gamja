@@ -156,6 +156,7 @@ impl MemCatalog {
             slot,
             revision: 1,
             read_only: false,
+            creation_token: None,
         }
     }
 }
@@ -185,6 +186,7 @@ impl Directory for MemCatalog {
             slot: g.len() as u32 + 1,
             revision: 1,
             read_only: r.read_only,
+            creation_token: None,
         };
         g.push(c.clone());
         Ok(c)

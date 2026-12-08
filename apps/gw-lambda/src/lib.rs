@@ -4,6 +4,7 @@
 mod auth_sigv4;
 mod config;
 pub mod gateway;
+mod s3_code;
 
 pub use config::LambdaGatewayConfig;
 use gateway::LambdaGatewayNode;

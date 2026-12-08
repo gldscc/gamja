@@ -501,7 +501,7 @@ async fn dispatch_request<C: CodeBundleStore>(
             Bytes::from(body.to_string())
         },
     };
-    dispatch(service, &request, NS, |_| async { Ok(()) }).await
+    dispatch(service, &request, NS, None, |_| async { Ok(()) }).await
 }
 
 #[derive(Default)]

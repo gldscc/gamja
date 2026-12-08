@@ -79,6 +79,7 @@ impl ConsoleHttpHandler {
                         uid: command.uid,
                         gid: command.gid,
                         mode: command.mode,
+                        creation_token: None,
                     })?;
                     Ok(serde_json::json!({"container": container}))
                 }

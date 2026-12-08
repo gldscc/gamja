@@ -215,6 +215,7 @@ fn share(name: &str, dataset: u64, slot: u32) -> Container {
         revision: 1,
         slot,
         read_only: false,
+        creation_token: None,
     }
 }
 

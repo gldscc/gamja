@@ -419,6 +419,7 @@ fn standalone_agent_multiplexes_owner_services_admin_and_prometheus_metrics() ->
         uid: None,
         gid: None,
         mode: None,
+        creation_token: None,
     })?;
     assert!(
         cat.containers(ContainerKind::Bucket)?[0].name == "photos"
@@ -431,6 +432,7 @@ fn standalone_agent_multiplexes_owner_services_admin_and_prometheus_metrics() ->
         uid: None,
         gid: None,
         mode: None,
+        creation_token: None,
     })?;
     let objs = pki.objects(rpc, 1, "user")?;
     let put = objs.put_object_bytes(
@@ -590,6 +592,7 @@ fn static_mtls_agent_enforces_spiffe_role_rbac_and_config_guards() -> Result<()>
             uid: None,
             gid: None,
             mode: None,
+            creation_token: None,
         })?
         .dataset,
     );
@@ -677,6 +680,7 @@ fn online_gc_rpc_prometheus_metrics_and_env_overrides() -> Result<()> {
                 uid: None,
                 gid: None,
                 mode: None,
+                creation_token: None,
             })?
             .dataset,
     );

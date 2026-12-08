@@ -61,12 +61,12 @@ fn incremental_backup_dedups_delta_verifies_and_fails_closed_on_corruption() -> 
         "snap-1",
         None,
         1_000,
-        &[BackupObjectInput {
-            dataset_id: 1,
-            key: "db/data.bin".into(),
-            generation: 1,
-            payload: payload_v1.clone(),
-        }],
+        [Ok(BackupObjectInput::from_bytes(
+            1,
+            "db/data.bin",
+            1,
+            payload_v1.clone(),
+        ))],
     )?;
     assert_eq!(
         (
@@ -83,12 +83,12 @@ fn incremental_backup_dedups_delta_verifies_and_fails_closed_on_corruption() -> 
         "snap-2",
         Some("snap-1"),
         2_000,
-        &[BackupObjectInput {
-            dataset_id: 1,
-            key: "db/data.bin".into(),
-            generation: 2,
-            payload: payload_v2.clone(),
-        }],
+        [Ok(BackupObjectInput::from_bytes(
+            1,
+            "db/data.bin",
+            2,
+            payload_v2.clone(),
+        ))],
     )?;
     assert_eq!(
         (
@@ -106,10 +106,20 @@ fn incremental_backup_dedups_delta_verifies_and_fails_closed_on_corruption() -> 
         (1_500, "snap-1", &payload_v1),
         (2_500, "snap-2", &payload_v2),
     ] {
-        let r = engine.restore_pitr(PitrTarget::TimestampMs(ts))?;
+        let mut restored_payload = Vec::new();
+        let r = engine.restore_pitr(PitrTarget::TimestampMs(ts), |_meta, stream| {
+            restored_payload.clear();
+            stream.write_to(&mut restored_payload)?;
+            Ok(())
+        })?;
         assert_eq!(
-            (r.snapshot_id.as_str(), &r.objects[0].payload),
-            (id, expected)
+            (
+                r.snapshot_id.as_str(),
+                r.restored_objects,
+                r.restored_bytes,
+                &restored_payload
+            ),
+            (id, 1, expected.len() as u64, expected)
         );
     }
 
@@ -123,8 +133,278 @@ fn incremental_backup_dedups_delta_verifies_and_fails_closed_on_corruption() -> 
         Err(Error::Corruption(_))
     ));
     assert!(matches!(
-        engine.restore_pitr(PitrTarget::SnapshotId("snap-2".into())),
+        engine.restore_pitr(PitrTarget::SnapshotId("snap-2".into()), |_, _| Ok(())),
         Err(Error::Corruption(_))
     ));
+    Ok(())
+}
+
+#[test]
+fn streaming_backup_and_restore_bound_peak_payload_memory_across_many_objects() -> Result<()> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    const BLOCK_SIZE: usize = 1024;
+    const PER_OBJECT_BYTES: usize = 4 * 1024;
+    const PAYLOAD_MEMORY_BUDGET: usize = 16 * 1024;
+    const OBJECT_COUNT: usize = 32; // 128 KiB aggregate = 8x PAYLOAD_MEMORY_BUDGET
+
+    struct BudgetedReader {
+        data: Vec<u8>,
+        pos: usize,
+        live_objects: Arc<AtomicUsize>,
+        live_bytes: Arc<AtomicUsize>,
+        max_read_buf: Arc<AtomicUsize>,
+    }
+
+    impl BudgetedReader {
+        fn new(
+            data: Vec<u8>,
+            live_objects: Arc<AtomicUsize>,
+            peak_live_objects: &AtomicUsize,
+            live_bytes: Arc<AtomicUsize>,
+            peak_live_bytes: &AtomicUsize,
+            max_read_buf: Arc<AtomicUsize>,
+        ) -> Self {
+            let cur_objs = live_objects.fetch_add(1, Ordering::SeqCst) + 1;
+            peak_live_objects.fetch_max(cur_objs, Ordering::SeqCst);
+            let cur_bytes = live_bytes.fetch_add(data.len(), Ordering::SeqCst) + data.len();
+            peak_live_bytes.fetch_max(cur_bytes, Ordering::SeqCst);
+            Self {
+                data,
+                pos: 0,
+                live_objects,
+                live_bytes,
+                max_read_buf,
+            }
+        }
+    }
+
+    impl Drop for BudgetedReader {
+        fn drop(&mut self) {
+            self.live_objects.fetch_sub(1, Ordering::SeqCst);
+            self.live_bytes.fetch_sub(self.data.len(), Ordering::SeqCst);
+        }
+    }
+
+    impl Read for BudgetedReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.max_read_buf.fetch_max(buf.len(), Ordering::SeqCst);
+            if self.pos >= self.data.len() {
+                return Ok(0);
+            }
+            // Deliberately return short reads (<= 333 B) to prove deterministic chunk reassembly.
+            let n = (self.data.len() - self.pos).min(buf.len()).min(333);
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    struct BoundedWriteSink {
+        hasher: blake3::Hasher,
+        written: u64,
+        max_chunk_write: usize,
+    }
+
+    impl Write for BoundedWriteSink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.max_chunk_write = self.max_chunk_write.max(buf.len());
+            self.hasher.update(buf);
+            self.written += buf.len() as u64;
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let make_payload = |idx: usize, rev: u8| -> Vec<u8> {
+        let mut buf = vec![0u8; PER_OBJECT_BYTES];
+        // First 2 KiB shared across all objects -> exercises intra-snapshot and delta dedup.
+        buf[..BLOCK_SIZE].fill(0x5A);
+        buf[BLOCK_SIZE..2 * BLOCK_SIZE].fill(0xA5);
+        // Remaining 2 KiB unique per object, block position, and revision.
+        buf[2 * BLOCK_SIZE..3 * BLOCK_SIZE].fill(0x10);
+        buf[2 * BLOCK_SIZE] = idx as u8;
+        buf[2 * BLOCK_SIZE + 1] = rev;
+        buf[3 * BLOCK_SIZE..].fill(0x20);
+        buf[3 * BLOCK_SIZE] = idx as u8;
+        buf[3 * BLOCK_SIZE + 1] = rev;
+        buf
+    };
+
+    let dir = tempfile::tempdir()?;
+    let engine = IncrementalBackupEngine::open(dir.path(), BLOCK_SIZE)?;
+
+    let live_objects = Arc::new(AtomicUsize::new(0));
+    let peak_live_objects = Arc::new(AtomicUsize::new(0));
+    let live_bytes = Arc::new(AtomicUsize::new(0));
+    let peak_live_bytes = Arc::new(AtomicUsize::new(0));
+    let max_read_buf = Arc::new(AtomicUsize::new(0));
+
+    let stream_v1 = (0..OBJECT_COUNT).map(|idx| {
+        let payload = make_payload(idx, 1);
+        Ok(BackupObjectInput {
+            dataset_id: 1,
+            key: format!("shard-{:03}/obj-{:03}.bin", idx / 8, idx),
+            generation: 1,
+            payload: BudgetedReader::new(
+                payload,
+                Arc::clone(&live_objects),
+                &peak_live_objects,
+                Arc::clone(&live_bytes),
+                &peak_live_bytes,
+                Arc::clone(&max_read_buf),
+            ),
+        })
+    });
+
+    let m1 = engine.create_backup("snap-full", None, 10_000, stream_v1)?;
+    let aggregate_bytes = (OBJECT_COUNT * PER_OBJECT_BYTES) as u64;
+    assert!(aggregate_bytes > PAYLOAD_MEMORY_BUDGET as u64);
+    assert_eq!(live_objects.load(Ordering::SeqCst), 0);
+    assert_eq!(live_bytes.load(Ordering::SeqCst), 0);
+    assert_eq!(peak_live_objects.load(Ordering::SeqCst), 1);
+    assert!(peak_live_bytes.load(Ordering::SeqCst) <= PAYLOAD_MEMORY_BUDGET);
+    assert!(max_read_buf.load(Ordering::SeqCst) <= BLOCK_SIZE);
+
+    // Deterministic sorted manifest order and chunk deduplication.
+    let expected_keys: Vec<String> = (0..OBJECT_COUNT)
+        .map(|idx| format!("shard-{:03}/obj-{:03}.bin", idx / 8, idx))
+        .collect();
+    let actual_keys: Vec<&str> = m1.objects.iter().map(|o| o.key.as_str()).collect();
+    assert_eq!(actual_keys, expected_keys);
+    assert_eq!(m1.copied_chunk_count, 2 + (OBJECT_COUNT as u64 * 2));
+    assert_eq!(m1.inherited_chunk_count, 0);
+
+    // Incremental snapshot changing only the last object must inherit all unchanged chunks.
+    let stream_v2 = (0..OBJECT_COUNT).map(|idx| {
+        let rev = if idx + 1 == OBJECT_COUNT { 2 } else { 1 };
+        Ok(BackupObjectInput::from_bytes(
+            1,
+            format!("shard-{:03}/obj-{:03}.bin", idx / 8, idx),
+            u64::from(rev),
+            make_payload(idx, rev),
+        ))
+    });
+    let m2 = engine.create_backup("snap-inc", Some("snap-full"), 20_000, stream_v2)?;
+    assert_eq!(m2.copied_chunk_count, 2);
+    assert_eq!(m2.inherited_chunk_count, (OBJECT_COUNT as u64 * 4) - 2);
+
+    let report = engine.verify_backup("snap-inc")?;
+    assert_eq!(report.verified_snapshots, 2);
+
+    // Streaming restore must deliver objects one-by-one in sorted order with <= BLOCK_SIZE writes.
+    let mut restored_keys = Vec::new();
+    let mut max_write_slice = 0usize;
+    let summary =
+        engine.restore_pitr(PitrTarget::SnapshotId("snap-inc".into()), |meta, stream| {
+            let idx = restored_keys.len();
+            let rev = if idx + 1 == OBJECT_COUNT { 2 } else { 1 };
+            let expected = make_payload(idx, rev);
+            let expected_hash = blake3::hash(&expected);
+
+            let mut sink = BoundedWriteSink {
+                hasher: blake3::Hasher::new(),
+                written: 0,
+                max_chunk_write: 0,
+            };
+            let n = stream.write_to(&mut sink)?;
+            assert_eq!(n, expected.len() as u64);
+            assert_eq!(sink.written, meta.total_bytes);
+            assert_eq!(sink.hasher.finalize(), expected_hash);
+            max_write_slice = max_write_slice.max(sink.max_chunk_write);
+            restored_keys.push(meta.key.to_owned());
+            Ok(())
+        })?;
+
+    assert_eq!(restored_keys, expected_keys);
+    assert_eq!(summary.restored_objects, OBJECT_COUNT);
+    assert_eq!(summary.restored_bytes, aggregate_bytes);
+    assert!(max_write_slice <= BLOCK_SIZE);
+
+    // Unsorted and duplicate streaming inputs must fail closed.
+    assert!(matches!(
+        engine.create_backup(
+            "snap-unsorted",
+            None,
+            30_000,
+            [
+                Ok(BackupObjectInput::from_bytes(1, "b", 1, vec![1])),
+                Ok(BackupObjectInput::from_bytes(1, "a", 1, vec![2])),
+            ],
+        ),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        engine.create_backup(
+            "snap-dup",
+            None,
+            30_000,
+            [
+                Ok(BackupObjectInput::from_bytes(1, "a", 1, vec![1])),
+                Ok(BackupObjectInput::from_bytes(1, "a", 2, vec![2])),
+            ],
+        ),
+        Err(Error::InvalidArgument(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn restore_pitr_preflights_all_objects_before_delivering_any_output() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let engine = IncrementalBackupEngine::open(dir.path(), 1024)?;
+    engine.create_backup(
+        "snap-corrupt-later",
+        None,
+        5_000,
+        [
+            Ok(BackupObjectInput::from_bytes(
+                1,
+                "a-first.bin",
+                1,
+                vec![0x11; 2048],
+            )),
+            Ok(BackupObjectInput::from_bytes(
+                1,
+                "b-second.bin",
+                1,
+                vec![0x22; 2048],
+            )),
+        ],
+    )?;
+
+    // Re-seal the manifest with a corrupted content digest on the second object while keeping
+    // the bundle and first object intact.
+    let manifest_path = engine
+        .snapshot_dir("snap-corrupt-later")
+        .join("manifest.json");
+    let mut manifest: BackupManifest = serde_json::from_slice(&fs::read(&manifest_path)?).unwrap();
+    manifest.objects[1].content_blake3_hex = "0".repeat(64);
+    manifest.seal()?;
+    fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )?;
+
+    let mut delivered = 0usize;
+    let res = engine.restore_pitr(
+        PitrTarget::SnapshotId("snap-corrupt-later".into()),
+        |_meta, stream| {
+            delivered += 1;
+            stream.write_to(&mut std::io::sink())?;
+            Ok(())
+        },
+    );
+    assert!(matches!(res, Err(Error::Corruption(_))));
+    assert_eq!(
+        delivered, 0,
+        "callback must not run when any later object in the snapshot fails verification"
+    );
     Ok(())
 }

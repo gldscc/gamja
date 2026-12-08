@@ -1,6 +1,6 @@
 //! AWS Lambda REST-JSON request and response shapes.
 //!
-//! Requests deny unknown members so an unsupported Lambda feature (VPC, layers, S3 or image code
+//! Requests deny unknown members so an unsupported Lambda feature (VPC, layers, image code
 //! sources, ...) fails with a 400 instead of being silently dropped.
 
 use serde::{Deserialize, Serialize};
@@ -113,6 +113,12 @@ pub struct CreateFunctionRequest {
 pub struct FunctionCodeInput {
     /// Base64-encoded ZIP bundle.
     pub zip_file: Option<String>,
+    /// S3 bucket containing the ZIP bundle.
+    pub s3_bucket: Option<String>,
+    /// S3 object key of the ZIP bundle.
+    pub s3_key: Option<String>,
+    /// S3 object version (unsupported; only omitted or `"null"` is accepted).
+    pub s3_object_version: Option<String>,
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -120,6 +126,12 @@ pub struct FunctionCodeInput {
 pub struct UpdateFunctionCodeRequest {
     /// Base64-encoded ZIP bundle.
     pub zip_file: Option<String>,
+    /// S3 bucket containing the ZIP bundle.
+    pub s3_bucket: Option<String>,
+    /// S3 object key of the ZIP bundle.
+    pub s3_key: Option<String>,
+    /// S3 object version (unsupported; only omitted or `"null"` is accepted).
+    pub s3_object_version: Option<String>,
     #[serde(default)]
     pub publish: bool,
     pub revision_id: Option<String>,

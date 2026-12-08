@@ -1,7 +1,9 @@
 use auth::sigv4::SigV4ErrorKind;
 use function::{
     LambdaError, LambdaResult,
-    aws::router::{LAMBDA_SERVICE_PRINCIPAL, PASS_ROLE_ACTION, RouteAuthorization},
+    aws::router::{
+        LAMBDA_SERVICE_PRINCIPAL, PASS_ROLE_ACTION, RouteAuthorization, S3_GET_OBJECT_ACTION,
+    },
 };
 use gateway_kit::{
     security::FrontDoorTransport,
@@ -38,6 +40,35 @@ pub(crate) async fn authorize(
                     passed_to_service: Some(LAMBDA_SERVICE_PRINCIPAL.into()),
                     transport,
                     deny_message: "caller policy denies passing this role to Lambda",
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(map_error)?;
+    }
+
+    if let Some(s3_arn) = route.s3_code_arn {
+        let bucket = s3_arn
+            .strip_prefix("arn:aws:s3:::")
+            .and_then(|rest| rest.split_once('/').map(|(b, _)| b))
+            .ok_or_else(|| LambdaError::invalid("invalid S3 code resource ARN"))?;
+        let owner_namespace = session
+            .bucket_owner_namespace(bucket)
+            .await
+            .map_err(map_error)?;
+        if owner_namespace.as_deref() != Some(session.namespace()) {
+            return Err(LambdaError::AccessDenied(
+                "cross-namespace S3 bucket access is not allowed".into(),
+            ));
+        }
+        authorizer
+            .authorize_session(
+                session,
+                SigV4AuthzInput {
+                    action: S3_GET_OBJECT_ACTION.into(),
+                    resource_arn: s3_arn,
+                    transport,
+                    deny_message: "caller policy denies reading function code from S3",
                     ..Default::default()
                 },
             )

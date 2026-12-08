@@ -114,6 +114,7 @@ fn remote_export_and_mount_router_roundtrip_and_zero_copy_slices() {
         revision: 2,
         slot,
         read_only,
+        creation_token: None,
     };
     let dir = Arc::new(StaticDir(vec![
         mk("data", 10, 1, false),

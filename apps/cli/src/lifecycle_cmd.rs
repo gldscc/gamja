@@ -12,7 +12,8 @@ use pool::{
 use serde_json::json;
 use std::{
     ffi::OsString,
-    fs,
+    fs::{self, File},
+    io::{BufWriter, Read, Write},
     path::{Component, Path, PathBuf},
 };
 
@@ -78,9 +79,18 @@ fn cmd_backup_run(args: &[OsString], format: OutputFormat) -> Result<()> {
     ))?;
     let input_dir =
         input_dir.ok_or(Error::InvalidArgument("backup run requires --input".into()))?;
-    let objects = collect_backup_objects(&input_dir, dataset_id)?;
+    let entries = collect_backup_entries(&input_dir)?;
     let engine = IncrementalBackupEngine::open(&backup_dir, block_size)?;
-    let manifest = engine.create_backup(&snapshot_id, base_id.as_deref(), now_ms(), &objects)?;
+    let objects = entries.into_iter().map(|entry| {
+        let reader = BoundedFileReader::open(&entry.path, MAX_BACKUP_OBJECT_BYTES)?;
+        Ok(BackupObjectInput {
+            dataset_id,
+            key: entry.key,
+            generation: 1,
+            payload: reader,
+        })
+    });
+    let manifest = engine.create_backup(&snapshot_id, base_id.as_deref(), now_ms(), objects)?;
     format.present(&manifest)
 }
 
@@ -147,23 +157,25 @@ fn cmd_backup_restore(args: &[OsString], format: OutputFormat) -> Result<()> {
         }
     };
     let engine = IncrementalBackupEngine::open(&backup_dir, DEFAULT_BACKUP_BLOCK_SIZE)?;
-    let restored = engine.restore_pitr(target)?;
-    fs::create_dir_all(&out_dir)?;
-    let mut total_bytes = 0u64;
-    for obj in &restored.objects {
-        let rel = sanitize_relative_path(&obj.key)?;
+    let restored = engine.restore_pitr(target, |meta, stream| {
+        let rel = sanitize_relative_path(meta.key)?;
         let dst = out_dir.join(rel);
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent)?;
         }
-        model::fs::atomic_write(&dst, &obj.payload, None)?;
-        total_bytes = total_bytes.saturating_add(obj.payload.len() as u64);
-    }
+        model::fs::atomic_write_with(&dst, None, |file| {
+            let mut writer = BufWriter::new(file);
+            stream.write_to(&mut writer)?;
+            writer.flush()?;
+            Ok(())
+        })
+    })?;
+    fs::create_dir_all(&out_dir)?;
     format.present(&json!({
         "snapshot_id": restored.snapshot_id,
         "created_at_ms": restored.created_at_ms,
-        "restored_objects": restored.objects.len(),
-        "restored_bytes": total_bytes,
+        "restored_objects": restored.restored_objects,
+        "restored_bytes": restored.restored_bytes,
         "out_dir": out_dir,
     }))
 }
@@ -364,42 +376,78 @@ fn parse_ilm_rule_spec(spec: &str) -> Result<IlmRule> {
     Ok(rule)
 }
 
-fn collect_backup_objects(root: &Path, dataset_id: u64) -> Result<Vec<BackupObjectInput>> {
+struct BackupFileEntry {
+    key: String,
+    path: PathBuf,
+}
+
+struct BoundedFileReader {
+    file: File,
+    path: PathBuf,
+    max_bytes: usize,
+    read_bytes: u64,
+}
+
+impl BoundedFileReader {
+    fn open(path: &Path, max_bytes: usize) -> Result<Self> {
+        let file = File::open(path)?;
+        if file.metadata()?.len() > max_bytes as u64 {
+            return Err(Error::ResourceExhausted(
+                format!("file '{}' exceeds {max_bytes}-byte limit", path.display()).into(),
+            ));
+        }
+        Ok(Self {
+            file,
+            path: path.to_path_buf(),
+            max_bytes,
+            read_bytes: 0,
+        })
+    }
+}
+
+impl Read for BoundedFileReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let remaining = (self.max_bytes as u64).saturating_sub(self.read_bytes);
+        let cap = usize::try_from(remaining.saturating_add(1)).unwrap_or(buf.len());
+        let to_read = buf.len().min(cap);
+        let n = self.file.read(&mut buf[..to_read])?;
+        self.read_bytes = self.read_bytes.saturating_add(n as u64);
+        if self.read_bytes > self.max_bytes as u64 {
+            return Err(std::io::Error::other(format!(
+                "file '{}' exceeds {}-byte limit",
+                self.path.display(),
+                self.max_bytes
+            )));
+        }
+        Ok(n)
+    }
+}
+
+fn collect_backup_entries(root: &Path) -> Result<Vec<BackupFileEntry>> {
     if !root.is_dir() {
         return Err(Error::InvalidArgument(
             "backup --input must be an existing directory".into(),
         ));
     }
     let mut files = Vec::new();
-    visit_dir(root, root, dataset_id, &mut files)?;
+    visit_dir(root, root, &mut files)?;
     files.sort_by(|a, b| a.key.cmp(&b.key));
     Ok(files)
 }
 
-fn visit_dir(
-    root: &Path,
-    cur: &Path,
-    dataset_id: u64,
-    out: &mut Vec<BackupObjectInput>,
-) -> Result<()> {
+fn visit_dir(root: &Path, cur: &Path, out: &mut Vec<BackupFileEntry>) -> Result<()> {
     for entry in fs::read_dir(cur)? {
         let entry = entry?;
         let path = entry.path();
         let ty = entry.file_type()?;
         if ty.is_dir() {
-            visit_dir(root, &path, dataset_id, out)?;
+            visit_dir(root, &path, out)?;
         } else if ty.is_file() {
             let rel = path
                 .strip_prefix(root)
                 .map_err(|e| Error::invalid_input("invalid backup input path", e))?;
             let key = rel.to_string_lossy().replace('\\', "/");
-            let payload = model::fs::read_bounded(&path, MAX_BACKUP_OBJECT_BYTES)?;
-            out.push(BackupObjectInput {
-                dataset_id,
-                key,
-                generation: 1,
-                payload,
-            });
+            out.push(BackupFileEntry { key, path });
         }
     }
     Ok(())
@@ -422,4 +470,160 @@ fn sanitize_relative_path(key: &str) -> Result<PathBuf> {
         return Err(Error::InvalidArgument("empty restored object key".into()));
     }
     Ok(clean)
+}
+
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_file_reader_enforces_per_file_cap_without_preallocating_whole_tree() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let ok_file = dir.path().join("exact.bin");
+        fs::write(&ok_file, vec![0xAB; 256])?;
+        let mut reader = BoundedFileReader::open(&ok_file, 256)?;
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out)?;
+        assert_eq!(out, vec![0xAB; 256]);
+
+        let big_file = dir.path().join("too-big.bin");
+        fs::write(&big_file, vec![0xCD; 257])?;
+        assert!(matches!(
+            BoundedFileReader::open(&big_file, 256),
+            Err(Error::ResourceExhausted(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn cli_backup_and_restore_stream_sorted_multi_file_tree_with_dedup_and_verification()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let input_dir = dir.path().join("input");
+        let backup_dir = dir.path().join("backup");
+        let out_dir = dir.path().join("restored");
+        fs::create_dir_all(input_dir.join("z-dir"))?;
+        fs::create_dir_all(input_dir.join("a-dir/nested"))?;
+
+        // Write 24 files in deliberately reverse/mixed order with shared 1 KiB prefix blocks.
+        let mut expected_files = Vec::new();
+        for idx in (0..24usize).rev() {
+            let rel = if idx % 2 == 0 {
+                format!("z-dir/file-{idx:02}.bin")
+            } else {
+                format!("a-dir/nested/file-{idx:02}.bin")
+            };
+            let mut payload = vec![0x42u8; 2048];
+            payload[1024..].fill(idx as u8);
+            fs::write(input_dir.join(&rel), &payload)?;
+            expected_files.push((rel, payload));
+        }
+        expected_files.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let os = |s: &str| OsString::from(s);
+        let run_args = vec![
+            os("--backup-dir"),
+            backup_dir.as_os_str().to_owned(),
+            os("--snapshot-id"),
+            os("snap-cli-stream"),
+            os("--input"),
+            input_dir.as_os_str().to_owned(),
+            os("--block-size"),
+            os("1024"),
+        ];
+        cmd_backup_run(&run_args, OutputFormat::Json)?;
+
+        let engine = IncrementalBackupEngine::open(&backup_dir, 1024)?;
+        let report = engine.verify_backup("snap-cli-stream")?;
+        // 1 shared prefix chunk + 24 unique suffix chunks = 25 deduplicated chunks.
+        assert_eq!((report.verified_snapshots, report.verified_chunks), (1, 25));
+
+        let restore_args = vec![
+            os("--backup-dir"),
+            backup_dir.as_os_str().to_owned(),
+            os("--snapshot-id"),
+            os("snap-cli-stream"),
+            os("--out"),
+            out_dir.as_os_str().to_owned(),
+        ];
+        cmd_backup_restore(&restore_args, OutputFormat::Json)?;
+
+        for (rel, expected_bytes) in &expected_files {
+            let actual = fs::read(out_dir.join(rel))?;
+            assert_eq!(&actual, expected_bytes, "mismatch for {rel}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cli_restore_leaves_existing_files_untouched_when_later_object_fails_verification()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let input_dir = dir.path().join("input");
+        let backup_dir = dir.path().join("backup");
+        let out_dir = dir.path().join("restored");
+        fs::create_dir_all(&input_dir)?;
+        fs::create_dir_all(&out_dir)?;
+
+        fs::write(input_dir.join("01-first.bin"), vec![0xAAu8; 2048])?;
+        fs::write(input_dir.join("02-second.bin"), vec![0xBBu8; 2048])?;
+
+        // Pre-existing destination file for the first object must survive a failed restore.
+        let existing_first = out_dir.join("01-first.bin");
+        fs::write(&existing_first, b"pre-existing-untouched-content")?;
+
+        let os = |s: &str| OsString::from(s);
+        cmd_backup_run(
+            &[
+                os("--backup-dir"),
+                backup_dir.as_os_str().to_owned(),
+                os("--snapshot-id"),
+                os("snap-bad-second"),
+                os("--input"),
+                input_dir.as_os_str().to_owned(),
+                os("--block-size"),
+                os("1024"),
+            ],
+            OutputFormat::Json,
+        )?;
+
+        // Corrupt the second object's whole-object digest and re-seal the manifest checksum so
+        // the manifest and bundle pass initial checks, isolating per-object verification failure.
+        let manifest_path = backup_dir
+            .join("snapshots")
+            .join("snap-bad-second")
+            .join("manifest.json");
+        let mut manifest: pool::BackupManifest =
+            serde_json::from_slice(&fs::read(&manifest_path)?).unwrap();
+        manifest.objects[1].content_blake3_hex = "f".repeat(64);
+        manifest.manifest_checksum_hex.clear();
+        let canonical = serde_json::to_vec(&manifest).unwrap();
+        manifest.manifest_checksum_hex =
+            model::hex::encode(&model::ChunkId::from_bytes(&canonical).0);
+        fs::write(
+            &manifest_path,
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )?;
+
+        let res = cmd_backup_restore(
+            &[
+                os("--backup-dir"),
+                backup_dir.as_os_str().to_owned(),
+                os("--snapshot-id"),
+                os("snap-bad-second"),
+                os("--out"),
+                out_dir.as_os_str().to_owned(),
+            ],
+            OutputFormat::Json,
+        );
+        assert!(matches!(res, Err(Error::Corruption(_))));
+        assert_eq!(
+            fs::read(&existing_first)?,
+            b"pre-existing-untouched-content",
+            "failed restore must not overwrite pre-existing destination files"
+        );
+        assert!(!out_dir.join("02-second.bin").exists());
+        Ok(())
+    }
 }

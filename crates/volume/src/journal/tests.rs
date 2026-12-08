@@ -14,12 +14,26 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(super) fn approve_store(store: &Store) {
+    let backings = store
+        .stable_backing_ids()
+        .expect("inspect backing ids")
+        .expect("image store has stable backing id");
+    store
+        .approve_backings(&backings)
+        .expect("approve store backings");
+}
+
 pub(super) fn create_pool(root: &Path) -> Arc<Store> {
-    create_store(root, "pool", 64 << 20, Limits::default())
+    let store = create_store(root, "pool", 64 << 20, Limits::default());
+    approve_store(&store);
+    store
 }
 
 pub(super) fn reopen_pool(root: &Path) -> Arc<Store> {
-    open_store(root, "pool", Limits::default())
+    let store = open_store(root, "pool", Limits::default());
+    approve_store(&store);
+    store
 }
 
 fn assert_only_pool_image(dir: &Path) -> Result<()> {
@@ -254,6 +268,7 @@ fn journal_admission_borrowing_fairness_drain_and_fence_survival() -> Result<()>
                 ..Limits::default()
             },
         );
+        approve_store(&store);
         let shard = Shard::create_embedded(store.block_container(), store.clone(), 0)?;
         let queue = store.create_node_journal_admission(2, Duration::from_secs(2))?;
         store.attach_node_journal_admission(queue)?;
@@ -1005,5 +1020,162 @@ fn shard_state_and_writer_poison_fail_closed_with_fencing() -> Result<()> {
             && shard2.sync.fenced.load(Ordering::Acquire)
     );
     assert!(matches!(shard2.healthy(), Err(Error::OutcomeUnknown(_))));
+    Ok(())
+}
+
+fn read_lane_log_bytes(
+    container: &crate::block_container::BlockContainer,
+    lane: crate::block_container::RingLane,
+) -> Result<Vec<u8>> {
+    let bounds = container.layout().lane_bounds(lane);
+    let log = container.file().with_window(bounds.offset, LOG_LENGTH)?;
+    let mut bytes = vec![0u8; LOG_LENGTH as usize];
+    log.read_exact_at(&mut bytes, 0)?;
+    Ok(bytes)
+}
+
+#[test]
+fn embedded_journal_rejects_missing_backing_approval_without_mutation() -> Result<()> {
+    use crate::block_container::RingLane;
+
+    let dir = tempfile::tempdir()?;
+    let store = create_store(dir.path(), "unapproved", 64 << 20, Limits::default());
+    let container = Arc::clone(store.block_container());
+    let before_gen = store.generation()?;
+    let lane0_before = read_lane_log_bytes(&container, RingLane::ApprovalLane0)?;
+    let lane1_before = read_lane_log_bytes(&container, RingLane::ApprovalLane1)?;
+
+    assert!(matches!(
+        Shard::create_embedded(&container, store.clone(), 0),
+        Err(Error::Conflict(_))
+    ));
+    assert!(matches!(
+        Shard::create_embedded_pair_with_binding(&container, store.clone(), [0, 1], |tx, inst| {
+            tx.put(b"should-not-commit", &inst.to_be_bytes())
+        }),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(
+        read_lane_log_bytes(&container, RingLane::ApprovalLane0)?,
+        lane0_before
+    );
+    assert_eq!(
+        read_lane_log_bytes(&container, RingLane::ApprovalLane1)?,
+        lane1_before
+    );
+    assert_eq!(store.generation()?, before_gen);
+    assert!(!Shard::has_binding(&store, 0)?);
+    assert!(!Shard::has_binding(&store, 1)?);
+    assert!(store.get(b"should-not-commit")?.is_none());
+    assert!(store.inner.journal.segments[0].get().is_none());
+    assert!(store.inner.journal.segments[1].get().is_none());
+
+    // Approve and create a valid embedded shard, then verify reopen also requires approval.
+    approve_store(&store);
+    let shard = Shard::create_embedded(&container, store.clone(), 0)?;
+    let record = shard
+        .append(b"approved-payload")?
+        .publish(b"approved-mut")?;
+    let extent = record.extent();
+    drop((record, shard, container, store));
+
+    let reopened = open_store(dir.path(), "unapproved", Limits::default());
+    let reopened_container = Arc::clone(reopened.block_container());
+    let reopened_gen = reopened.generation()?;
+    let reopened_lane0_before = read_lane_log_bytes(&reopened_container, RingLane::ApprovalLane0)?;
+
+    for repair in [false, true] {
+        assert!(matches!(
+            Shard::open_embedded(&reopened_container, reopened.clone(), 0, repair),
+            Err(Error::Conflict(_))
+        ));
+    }
+    assert_eq!(
+        read_lane_log_bytes(&reopened_container, RingLane::ApprovalLane0)?,
+        reopened_lane0_before
+    );
+    assert_eq!(reopened.generation()?, reopened_gen);
+    assert!(reopened.inner.journal.segments[0].get().is_none());
+
+    approve_store(&reopened);
+    let opened = Shard::open_embedded(&reopened_container, reopened.clone(), 0, true)?;
+    assert!(opened.has_pending()?);
+    let mut payload = [0u8; 16];
+    opened.read_payload(extent, &mut payload)?;
+    assert_eq!(&payload, b"approved-payload");
+    Ok(())
+}
+
+#[test]
+fn embedded_journal_rejects_mismatched_container_and_succeeds_for_approved_container() -> Result<()>
+{
+    use crate::block_container::RingLane;
+
+    let dir = tempfile::tempdir()?;
+    let store_a = create_store(dir.path(), "pool-a", 64 << 20, Limits::default());
+    approve_store(&store_a);
+    let store_b = create_store(dir.path(), "pool-b", 64 << 20, Limits::default());
+    let container_b = Arc::clone(store_b.block_container());
+
+    let gen_a_before = store_a.generation()?;
+    let lane0_b_before = read_lane_log_bytes(&container_b, RingLane::ApprovalLane0)?;
+    let lane1_b_before = read_lane_log_bytes(&container_b, RingLane::ApprovalLane1)?;
+
+    assert!(matches!(
+        Shard::create_embedded(&container_b, store_a.clone(), 0),
+        Err(Error::Conflict(_))
+    ));
+    assert!(matches!(
+        Shard::create_embedded_pair_with_binding(
+            &container_b,
+            store_a.clone(),
+            [0, 1],
+            |tx, inst| tx.put(b"mismatched-bind", &inst.to_be_bytes()),
+        ),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(
+        read_lane_log_bytes(&container_b, RingLane::ApprovalLane0)?,
+        lane0_b_before
+    );
+    assert_eq!(
+        read_lane_log_bytes(&container_b, RingLane::ApprovalLane1)?,
+        lane1_b_before
+    );
+    assert_eq!(store_a.generation()?, gen_a_before);
+    assert!(!Shard::has_binding(&store_a, 0)?);
+    assert!(!Shard::has_binding(&store_a, 1)?);
+    assert!(store_a.get(b"mismatched-bind")?.is_none());
+    assert!(store_a.inner.journal.segments[0].get().is_none());
+    assert!(store_a.inner.journal.segments[1].get().is_none());
+
+    // Valid approved Store A container succeeds end-to-end.
+    let shard_a = Shard::create_embedded(store_a.block_container(), store_a.clone(), 0)?;
+    let published = shard_a.append(b"store-a-body")?.publish(b"store-a-mut")?;
+    let extent = published.extent();
+    drop((published, shard_a, store_a));
+
+    let reopened_a = open_store(dir.path(), "pool-a", Limits::default());
+    approve_store(&reopened_a);
+    let lane0_b_before_open = read_lane_log_bytes(&container_b, RingLane::ApprovalLane0)?;
+
+    for repair in [false, true] {
+        assert!(matches!(
+            Shard::open_embedded(&container_b, reopened_a.clone(), 0, repair),
+            Err(Error::Conflict(_))
+        ));
+    }
+    assert_eq!(
+        read_lane_log_bytes(&container_b, RingLane::ApprovalLane0)?,
+        lane0_b_before_open
+    );
+    assert!(reopened_a.inner.journal.segments[0].get().is_none());
+
+    let reopened_shard_a =
+        Shard::open_embedded(reopened_a.block_container(), reopened_a.clone(), 0, true)?;
+    assert!(reopened_shard_a.has_pending()?);
+    let mut recovered = [0u8; 12];
+    reopened_shard_a.read_payload(extent, &mut recovered)?;
+    assert_eq!(&recovered, b"store-a-body");
     Ok(())
 }
