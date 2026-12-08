@@ -1468,9 +1468,14 @@ fn canonical_service_alias_ssot_and_typed_constructor_roundtrips() {
             "arn:aws:s3:::my-bucket",
         ),
         (
-            Arn::s3_object("my-bucket", "/dir/file.txt"),
+            Arn::s3_object("my-bucket", "dir/file.txt"),
             "arn:gamja:s3:::my-bucket/dir/file.txt",
             "arn:aws:s3:::my-bucket/dir/file.txt",
+        ),
+        (
+            Arn::s3_object("my-bucket", "/dir/file.txt"),
+            "arn:gamja:s3:::my-bucket//dir/file.txt",
+            "arn:aws:s3:::my-bucket//dir/file.txt",
         ),
         (
             Arn::sqs_queue("us-east-1", "000000000000", "orders.fifo"),
@@ -1540,6 +1545,15 @@ fn canonical_service_alias_ssot_and_typed_constructor_roundtrips() {
         assert_eq!(from_gamja.to_aws_arn(), expected_aws);
         assert_eq!(from_aws.to_aws_arn(), expected_aws);
     }
+
+    // S3 object keys with leading slashes must remain distinct from keys without leading slashes.
+    let leading_slash = Arn::s3_object("my-bucket", "/dir/file.txt");
+    let no_leading_slash = Arn::s3_object("my-bucket", "dir/file.txt");
+    assert_ne!(
+        leading_slash.to_gamja_arn(),
+        no_leading_slash.to_gamja_arn()
+    );
+    assert_ne!(leading_slash.to_aws_arn(), no_leading_slash.to_aws_arn());
 }
 
 #[test]
@@ -1801,6 +1815,118 @@ fn unified_service_alias_and_registry_scope_matching_across_resource_conditions_
         "arn:gamja:registry:us-east-1:root:repository/app",
         true,
     ));
+
+    // Strict AWS ECR empty-scope boundary: only legacy `arn:gamja:registry:::...` widens across
+    // regions/namespaces; `arn:aws:ecr:::...`, `arn:aws:registry:::...`, and `arn:gamja:ecr:::...`
+    // must NOT bypass region/account isolation.
+    for non_legacy_pattern in [
+        "arn:aws:ecr:::repository/app",
+        "arn:aws:registry:::repository/app",
+        "arn:gamja:ecr:::repository/app",
+    ] {
+        for scoped_runtime_arn in [
+            "arn:gamja:registry:us-east-1:root:repository/app",
+            "arn:aws:ecr:us-east-1:000000000000:repository/app",
+            "arn:aws:ecr:us-west-2:acme:repository/app",
+        ] {
+            assert!(
+                !match_arn(non_legacy_pattern, scoped_runtime_arn, true),
+                "{non_legacy_pattern} must not match scoped ARN {scoped_runtime_arn}"
+            );
+        }
+    }
+    let aws_unscoped_ecr_eff = EffectiveSet::build(EffectiveSetInput {
+        identity_docs: vec![doc(
+            "aws-unscoped-ecr",
+            "root",
+            PolicyKind::Managed,
+            r#"{"Version":"2012-10-17","Statement":[{
+                "Effect":"Allow",
+                "Action":"registry:Pull",
+                "Resource":"arn:aws:ecr:::repository/app"
+            }]}"#,
+        )],
+        namespace_boundaries: BTreeMap::new(),
+        permission_boundary: None,
+        session_policy: None,
+        resource_policy: None,
+    })
+    .unwrap();
+    for scoped_runtime_arn in [
+        "arn:gamja:registry:us-east-1:root:repository/app",
+        "arn:aws:ecr:us-east-1:000000000000:repository/app",
+        "arn:aws:ecr:us-west-2:acme:repository/app",
+    ] {
+        let req = RequestContext::new(&caller, "registry:Pull", scoped_runtime_arn, 1_700_000_000);
+        assert_eq!(
+            evaluate(&aws_unscoped_ecr_eff, &req, &mut NoTrace),
+            Decision::Deny(DenyReason::ImplicitDeny),
+            "empty-scoped AWS ECR policy must reject {scoped_runtime_arn}"
+        );
+    }
+
+    // 2b. Service-glob patterns match both canonical and AWS-wire service spellings, including in
+    // explicit Deny statements paired with a broader Allow.
+    assert!(match_arn(
+        "arn:aws:dynamo*:*:*:table/prod-*",
+        "arn:gamja:table:us-east-1:root:table/prod-orders",
+        true,
+    ));
+    assert!(match_arn(
+        "arn:gamja:tab*:*:*:table/prod-*",
+        "arn:aws:dynamodb:us-east-1:000000000000:table/prod-orders",
+        true,
+    ));
+    assert!(!match_arn(
+        "arn:aws:dynamo*:*:*:table/prod-orders",
+        "arn:gamja:table:us-east-1:root:table/prod-orders",
+        false,
+    ));
+    let service_glob_deny_eff = EffectiveSet::build(EffectiveSetInput {
+        identity_docs: vec![doc(
+            "glob-deny-table",
+            "root",
+            PolicyKind::Managed,
+            r#"{"Version":"2012-10-17","Statement":[
+                {
+                    "Effect":"Allow",
+                    "Action":"dynamodb:*",
+                    "Resource":"*"
+                },
+                {
+                    "Effect":"Deny",
+                    "Action":"dynamodb:*",
+                    "Resource":"arn:aws:dynamo*:*:*:table/prod-*"
+                }
+            ]}"#,
+        )],
+        namespace_boundaries: BTreeMap::new(),
+        permission_boundary: None,
+        session_policy: None,
+        resource_policy: None,
+    })
+    .unwrap();
+    for denied_arn in [
+        "arn:gamja:table:us-east-1:root:table/prod-orders",
+        "arn:aws:dynamodb:us-east-1:000000000000:table/prod-orders",
+    ] {
+        let req = RequestContext::new(&caller, "dynamodb:DeleteTable", denied_arn, 1_700_000_000);
+        assert_eq!(
+            evaluate(&service_glob_deny_eff, &req, &mut NoTrace),
+            Decision::Deny(DenyReason::ExplicitDeny),
+            "service-glob Deny (dynamo*) must explicitly deny {denied_arn}"
+        );
+    }
+    let allowed_dev = RequestContext::new(
+        &caller,
+        "dynamodb:GetItem",
+        "arn:gamja:table:us-east-1:root:table/dev-orders",
+        1_700_000_000,
+    );
+    assert_eq!(
+        evaluate(&service_glob_deny_eff, &allowed_dev, &mut NoTrace),
+        Decision::Allow
+    );
 
     // 3. Principal.AWS <-> Principal.Gamja dual-partition & root alias matching.
     let res_pol_aws_principal = doc(

@@ -162,14 +162,11 @@ impl Arn {
     }
 
     /// Construct a canonical S3 object ARN (`arn:gamja:s3:::<bucket>/<key>`).
+    ///
+    /// Preserves `key` verbatim (including any leading `'/'`) so `/dir/file.txt`
+    /// and `dir/file.txt` remain distinct ARNs, matching S3 authorization semantics.
     pub fn s3_object(bucket: &str, key: &str) -> Self {
-        let trimmed = key.trim_start_matches('/');
-        let resource = if trimmed.is_empty() {
-            bucket.to_owned()
-        } else {
-            format!("{bucket}/{trimmed}")
-        };
-        Self::gamja("s3", "", "", resource)
+        Self::gamja("s3", "", "", format!("{bucket}/{key}"))
     }
 
     /// Construct a canonical SQS queue ARN (`arn:gamja:sqs:<region>:<ns>:<queue>`).
@@ -376,11 +373,24 @@ fn section_matches(pat: &str, cand: &str, allow_wildcards: bool) -> bool {
     }
 }
 
+fn service_matches(pat: &str, cand: &str, allow_wildcards: bool) -> bool {
+    let svc_pat = canonical_service(pat);
+    let svc_cand = canonical_service(cand);
+    if !allow_wildcards {
+        return svc_pat == svc_cand;
+    }
+    if glob_match(svc_pat, svc_cand) {
+        return true;
+    }
+    let wire_cand = aws_wire_service(svc_cand);
+    wire_cand != svc_cand && glob_match(svc_pat, wire_cand)
+}
+
 /// Match the 5-section ARN header (`arn:partition:service:region:account`) with:
 /// - dual `aws`/`gamja` partition equivalence,
-/// - canonical service-alias normalization (`canonical_service`),
+/// - canonical service-alias normalization (`canonical_service`) and dual canonical/AWS-wire glob matching,
 /// - `000000000000`/`root` namespace normalization,
-/// - legacy empty-region & empty-account registry interoperability
+/// - legacy empty-region & empty-account native Gamja registry interoperability
 ///   (`arn:gamja:registry:::repository/<repo>` matching regional/namespaced runtime ARNs).
 pub(super) fn match_arn_header(
     pat_sections: [&str; 5],
@@ -393,13 +403,12 @@ pub(super) fn match_arn_header(
     if !partition_matches(pat_sections[1], cand_sections[1], allow_wildcards) {
         return false;
     }
-    let svc_pat = canonical_service(pat_sections[2]);
-    let svc_cand = canonical_service(cand_sections[2]);
-    if !section_matches(svc_pat, svc_cand, allow_wildcards) {
+    if !service_matches(pat_sections[2], cand_sections[2], allow_wildcards) {
         return false;
     }
-    let legacy_registry_unscoped = svc_pat == "registry"
-        && svc_cand == "registry"
+    let legacy_registry_unscoped = pat_sections[1] == "gamja"
+        && pat_sections[2] == "registry"
+        && canonical_service(cand_sections[2]) == "registry"
         && pat_sections[3].is_empty()
         && pat_sections[4].is_empty();
     if legacy_registry_unscoped {
