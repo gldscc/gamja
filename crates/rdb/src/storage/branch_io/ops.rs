@@ -11,8 +11,8 @@ use contracts::{
     slab::ExtentPtr,
     storage::{KvDurabilityPort, NoopKvDurabilityPort},
 };
-use model::{Result, time::now_ms};
-use std::sync::Arc;
+use model::{Error, Result, time::now_ms};
+use std::{ops::ControlFlow, sync::Arc};
 use volume::{KvOp, Snapshot, Store};
 
 /// Clamp an RDB `AS OF SYSTEM TIME` generation to `Latest` when it is at or beyond the latest
@@ -57,34 +57,44 @@ pub fn read_key(
     Ok(view.get_key(snapshot, key)?.map(|b| b.to_vec()))
 }
 
-/// Scan all keys matching `prefix` through optional COW branch overlay + `as_of` history via `crates/branch`.
-pub fn scan_prefix_all(
-    store: &Arc<Store>,
+/// Bounds for a streaming ordered KV range scan.
+#[derive(Clone, Copy, Debug)]
+pub struct RangeScanSpec<'a> {
+    pub branch_name: Option<&'a str>,
+    pub as_of: Option<AsOfPoint>,
+    pub start_key: &'a [u8],
+    pub start_inclusive: bool,
+    pub end_key: Option<&'a [u8]>,
+    pub end_inclusive: bool,
+    pub page_size: usize,
+}
+
+fn in_upper_bound(key: &[u8], end: Option<&[u8]>, inclusive: bool) -> bool {
+    match end {
+        None => true,
+        Some(bound) if inclusive => key <= bound,
+        Some(bound) => key < bound,
+    }
+}
+
+/// Stream all KV entries matching `prefix` via `volume::Snapshot::scan_prefix_iter`
+/// (or `crates/branch::View::scan_merged_range` for COW branches / time travel),
+/// terminating immediately when `visit` returns `ControlFlow::Break(())`.
+pub fn visit_prefix_stream(
     snapshot: &Snapshot,
     branch_name: Option<&str>,
     as_of: Option<AsOfPoint>,
     prefix: &[u8],
-) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    page_size: usize,
+    mut visit: impl FnMut(&[u8], &[u8]) -> Result<ControlFlow<()>>,
+) -> Result<()> {
     let as_of = clamp_rdb_as_of(snapshot, as_of)?;
     let is_main = branch_name.is_none();
     let is_latest = as_of.is_none_or(AsOfPoint::is_latest);
     if is_main && is_latest {
-        let view = BranchView::open(store, snapshot, None, None)?;
-        let mut out = Vec::new();
-        let mut cursor: Option<Vec<u8>> = None;
-        loop {
-            let page = view.scan_prefix(prefix, cursor.as_deref(), volume::tree::MAX_SCAN)?;
-            if page.is_empty() {
-                break;
-            }
-            let page_len = page.len();
-            cursor = page.last().map(|(k, _)| k.clone());
-            out.extend(page);
-            if page_len < volume::tree::MAX_SCAN {
-                break;
-            }
-        }
-        return Ok(out);
+        let mut iter = snapshot.scan_prefix_iter(prefix, page_size);
+        let _ = iter.visit_until(|k, v| visit(k, v))?;
+        return Ok(());
     }
 
     let bid = match branch_name {
@@ -93,11 +103,111 @@ pub fn scan_prefix_all(
     };
     let view = View::open_branch(snapshot, &bid, as_of)?;
     let end = bkeys::prefix_end(prefix);
-    let mut out = Vec::new();
     view.scan_merged_range(snapshot, prefix, end.as_deref(), None, true, |k, v| {
-        out.push((k.to_vec(), v.to_vec()));
-        Ok(true)
-    })?;
+        Ok(matches!(visit(k, v)?, ControlFlow::Continue(())))
+    })
+}
+
+/// Stream KV entries in `[start_key, end_key]` (respecting inclusive/exclusive flags) in
+/// ascending key order, terminating immediately when `visit` returns `ControlFlow::Break(())`.
+pub fn visit_range_stream(
+    snapshot: &Snapshot,
+    spec: RangeScanSpec<'_>,
+    mut visit: impl FnMut(&[u8], &[u8]) -> Result<ControlFlow<()>>,
+) -> Result<()> {
+    let as_of = clamp_rdb_as_of(snapshot, spec.as_of)?;
+    let is_main = spec.branch_name.is_none();
+    let is_latest = as_of.is_none_or(AsOfPoint::is_latest);
+    if is_main && is_latest {
+        if spec.start_inclusive {
+            if !in_upper_bound(spec.start_key, spec.end_key, spec.end_inclusive) {
+                return Ok(());
+            }
+            if let Some(ControlFlow::Break(())) =
+                snapshot.get_with(spec.start_key, |v| visit(spec.start_key, v))?
+            {
+                return Ok(());
+            }
+        }
+        let limit = spec.page_size.clamp(1, volume::tree::MAX_SCAN);
+        let mut cursor = spec.start_key.to_vec();
+        loop {
+            let page = snapshot.scan(Some(cursor.as_slice()), limit)?;
+            if page.entries.is_empty() {
+                break;
+            }
+            for (k, v) in &page.entries {
+                if !in_upper_bound(k, spec.end_key, spec.end_inclusive) {
+                    return Ok(());
+                }
+                if matches!(visit(k, v)?, ControlFlow::Break(())) {
+                    return Ok(());
+                }
+            }
+            match page.next_cursor.as_ref() {
+                Some(next) if next.as_slice() > cursor.as_slice() => cursor = next.clone(),
+                Some(_) => {
+                    return Err(Error::Corruption("non-advancing range scan cursor".into()));
+                }
+                None => break,
+            }
+        }
+        return Ok(());
+    }
+
+    let bid = match spec.branch_name {
+        Some(name) => BranchId::parse(name)?,
+        None => BranchId::main(),
+    };
+    let view = View::open_branch(snapshot, &bid, as_of)?;
+    let end_excl = match (spec.end_key, spec.end_inclusive) {
+        (Some(e), false) => Some(e.to_vec()),
+        (Some(e), true) => bkeys::prefix_end(e),
+        (None, _) => None,
+    };
+    let after_excl = if spec.start_inclusive {
+        None
+    } else {
+        Some(spec.start_key)
+    };
+    view.scan_merged_range(
+        snapshot,
+        spec.start_key,
+        end_excl.as_deref(),
+        after_excl,
+        true,
+        |k, v| {
+            if !spec.start_inclusive && k <= spec.start_key {
+                return Ok(true);
+            }
+            if !in_upper_bound(k, spec.end_key, spec.end_inclusive) {
+                return Ok(false);
+            }
+            Ok(matches!(visit(k, v)?, ControlFlow::Continue(())))
+        },
+    )
+}
+
+/// Scan all keys matching `prefix` through optional COW branch overlay + `as_of` history via `crates/branch`.
+pub fn scan_prefix_all(
+    _store: &Arc<Store>,
+    snapshot: &Snapshot,
+    branch_name: Option<&str>,
+    as_of: Option<AsOfPoint>,
+    prefix: &[u8],
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    let mut out = Vec::new();
+    visit_prefix_stream(
+        snapshot,
+        branch_name,
+        as_of,
+        prefix,
+        volume::tree::MAX_SCAN,
+        |k, v| {
+            out.push((k.to_vec(), v.to_vec()));
+            Ok(ControlFlow::Continue(()))
+        },
+    )?;
     Ok(out)
 }
 

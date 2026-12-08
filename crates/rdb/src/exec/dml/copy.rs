@@ -1,0 +1,108 @@
+//! `COPY ... FROM STDIN` and bounded streaming `COPY ... TO STDOUT` execution.
+
+use crate::{
+    exec::RdbEngine,
+    sql::ast::{Expr, InsertStmt},
+};
+use contracts::rdb::{
+    RdbCommandTag, RdbCopyOutResp, RdbError, RdbQueryResult, RdbResult, RdbSessionContext, RdbValue,
+};
+use std::ops::ControlFlow;
+
+impl RdbEngine {
+    pub(in crate::exec) async fn exec_copy_in(
+        &self,
+        session: &RdbSessionContext,
+        schema: Option<String>,
+        table: String,
+        columns: Option<Vec<String>>,
+        delimiter: char,
+        payload: &[u8],
+    ) -> RdbResult<RdbQueryResult> {
+        let text = std::str::from_utf8(payload)
+            .map_err(|_| RdbError::invalid_text_rep("COPY payload must be valid UTF-8"))?;
+        let mut rows = Vec::new();
+        for line in text.lines() {
+            if line.is_empty() || line == "\\." {
+                continue;
+            }
+            let fields: Vec<Expr> = line
+                .split(delimiter)
+                .map(|field| {
+                    if field == "\\N" {
+                        Expr::Literal(RdbValue::Null)
+                    } else {
+                        Expr::Literal(RdbValue::Text(field.to_owned()))
+                    }
+                })
+                .collect();
+            rows.push(fields);
+        }
+        let insert = InsertStmt {
+            schema,
+            table,
+            columns,
+            rows,
+            on_conflict: None,
+            returning: Vec::new(),
+        };
+        let mut res = self.exec_insert(session, insert, &[]).await?;
+        res.command_tag = RdbCommandTag::Copy(res.rows_affected);
+        Ok(res)
+    }
+
+    pub(in crate::exec) fn exec_copy_out(
+        &self,
+        session: &RdbSessionContext,
+        schema: Option<String>,
+        table: String,
+        columns: Option<Vec<String>>,
+        delimiter: char,
+    ) -> RdbResult<RdbCopyOutResp> {
+        let (db, tbl, _) = self.resolve_table_and_indexes(session, schema.as_deref(), &table)?;
+        let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
+        let col_indices: Vec<usize> = match columns {
+            Some(names) => names
+                .iter()
+                .map(|n| {
+                    tbl.column_index(n).ok_or_else(|| {
+                        RdbError::undefined_column(format!("column \"{n}\" does not exist"))
+                    })
+                })
+                .collect::<RdbResult<Vec<_>>>()?,
+            None => (0..tbl.columns.len()).collect(),
+        };
+        let max_bytes = self.config.max_copy_out_bytes;
+        let mut out: Vec<u8> = Vec::new();
+        let mut rows_exported = 0u64;
+        let delim = delimiter.to_string();
+        self.visit_table_rows_stream(
+            session.tx_id,
+            &db,
+            root_db_id,
+            &tbl,
+            session.as_of,
+            |_, vals| {
+                let line: Vec<String> = col_indices
+                    .iter()
+                    .map(|&i| vals[i].to_pg_text().unwrap_or_else(|| "\\N".into()))
+                    .collect();
+                let joined = line.join(&delim);
+                let next_len = out.len().saturating_add(joined.len()).saturating_add(1);
+                if next_len > max_bytes {
+                    return Err(RdbError::out_of_memory(format!(
+                        "COPY TO STDOUT export buffer exceeded {max_bytes} byte ceiling"
+                    )));
+                }
+                out.extend_from_slice(joined.as_bytes());
+                out.push(b'\n');
+                rows_exported += 1;
+                Ok(ControlFlow::Continue(()))
+            },
+        )?;
+        Ok(RdbCopyOutResp {
+            payload: out,
+            rows_exported,
+        })
+    }
+}

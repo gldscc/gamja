@@ -215,7 +215,7 @@ impl RdbEngine {
                 match existing {
                     Some(ix) => {
                         let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
-                        let store = self.store_for_table(root_db_id, ix.table_oid)?;
+                        let store = self.store_for_database(root_db_id)?;
                         if matches!(
                             ix.method,
                             crate::catalog::IndexMethod::Hnsw
@@ -367,26 +367,16 @@ impl RdbEngine {
             let src = self.catalog.require_database(cluster, src_name)?;
             let root_db_id = src.parent_db_id.unwrap_or(src.db_id);
             let branch_name = format!("rdb/{name}");
-            let mut stores = self.store_router.all_stores();
-            let default_st = self.store_for_table(root_db_id, 0)?;
-            if !stores
-                .iter()
-                .any(|s| std::sync::Arc::ptr_eq(s, &default_st))
-            {
-                stores.push(default_st);
-            }
-            for tbl in self.catalog.list_tables(src.db_id)? {
-                let st = self.store_for_table(root_db_id, tbl.table_oid)?;
-                if !stores.iter().any(|s| std::sync::Arc::ptr_eq(s, &st)) {
-                    stores.push(st);
-                }
-            }
+            let store = self.store_for_database(root_db_id)?;
             let base_seq = self.tx_manager.current_commit_seq();
-            for st in &stores {
-                let _ =
-                    create_cow_branch(st, &branch_name, src.branch_id.as_deref(), name, base_seq)
-                        .map_err(RdbError::from_model_error)?;
-            }
+            let _ = create_cow_branch(
+                &store,
+                &branch_name,
+                src.branch_id.as_deref(),
+                name,
+                base_seq,
+            )
+            .map_err(RdbError::from_model_error)?;
             let dst = DatabaseMeta {
                 db_id,
                 cluster_id: cluster.clone(),
@@ -487,6 +477,7 @@ impl RdbEngine {
             created_at_ms: now_ms(),
         };
         self.catalog.put_table(cluster, &meta)?;
+        self.synthesize_unique_indexes_for_table(cluster, &db, &meta)?;
         Ok(empty_result(RdbCommandTag::CreateTable, session.tx_id))
     }
 
@@ -507,6 +498,7 @@ impl RdbEngine {
                 RdbError::undefined_table(format!("table \"{s}.{name}\" does not exist"))
             })?;
         let old_name = tbl.name.clone();
+        let mut pending_unique: Option<(Option<String>, Vec<String>)> = None;
         match action {
             AlterTableAction::AddColumn(col) => {
                 if tbl.column_index(&col.name).is_some() {
@@ -514,6 +506,9 @@ impl RdbEngine {
                         "column \"{}\" already exists",
                         col.name
                     )));
+                }
+                if col.is_unique && !col.is_primary_key {
+                    pending_unique = Some((None, vec![col.name.clone()]));
                 }
                 tbl.columns.push(col);
             }
@@ -539,8 +534,19 @@ impl RdbEngine {
                 tbl.name = new_name;
             }
             AlterTableAction::AddConstraint(con) => {
+                if let TableConstraint::Unique {
+                    name: cname,
+                    columns: cols,
+                } = &con
+                {
+                    let hint = (!cname.is_empty()).then(|| cname.clone());
+                    pending_unique = Some((hint, cols.clone()));
+                }
                 tbl.constraints.push(con);
             }
+        }
+        if let Some((hint_name, cols)) = pending_unique {
+            self.create_backing_unique_index(cluster, &db, &tbl, hint_name.as_deref(), cols)?;
         }
         tbl.schema_version = tbl.schema_version.saturating_add(1);
         if tbl.name != old_name {

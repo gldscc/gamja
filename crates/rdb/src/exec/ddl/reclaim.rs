@@ -7,9 +7,10 @@ use crate::{
     exec::RdbEngine,
     storage::{
         branch_io::{
-            LogicalMutation, commit_branch_mutations, delete_cow_branch,
+            LogicalMutation, commit_branch_mutations_durable, delete_cow_branch,
             prune_unpinned_rdb_history, scan_prefix_all,
         },
+        commit_rdb_kv_ops_durable,
         keys::{
             db_index_prefix, db_row_prefix, db_sequence_prefix, index_prefix, is_rdb_row_key,
             table_all_indexes_prefix, table_row_prefix, table_sequence_prefix,
@@ -21,9 +22,10 @@ use branch::{keys as bkeys, pin_cache_for_store};
 use contracts::{
     rdb::{RdbColumnType, RdbError, RdbResult},
     slab::{ExtentPtr, SlabPort},
+    storage::KvDurabilityPort,
 };
 use std::sync::Arc;
-use volume::{DEFAULT_KV_COMMIT_TIMEOUT, KvOp, Store};
+use volume::{KvOp, Store};
 
 const RECLAIM_BATCH_LIMIT: usize = volume::tree::MAX_SCAN;
 
@@ -38,7 +40,7 @@ impl RdbEngine {
         reinit_vector_indexes: bool,
     ) -> RdbResult<()> {
         let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
-        let store = self.store_for_table(root_db_id, tbl.table_oid)?;
+        let store = self.store_for_database(root_db_id)?;
         let indexes = self
             .catalog
             .list_indexes_for_table(db.db_id, tbl.table_oid)?;
@@ -90,7 +92,7 @@ impl RdbEngine {
         index_oid: u32,
     ) -> RdbResult<()> {
         let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
-        let store = self.store_for_table(root_db_id, table_oid)?;
+        let store = self.store_for_database(root_db_id)?;
         let pfx = index_prefix(root_db_id, table_oid, index_oid);
         if let Some(branch_name) = db.branch_id.as_deref() {
             self.tombstone_branch_prefixes(&store, branch_name, &[pfx])
@@ -108,25 +110,11 @@ impl RdbEngine {
         let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
         let tables = self.catalog.list_tables(db.db_id)?;
         let indexes = self.catalog.list_indexes(db.db_id)?;
-
-        // Collect every shard store touched by this database (plus all mounted stores so
-        // empty/previously-dropped table shards never retain dangling branch pins or keys).
-        let mut stores = self.store_router.all_stores();
-        for tbl in &tables {
-            let st = self.store_for_table(root_db_id, tbl.table_oid)?;
-            if !stores.iter().any(|s| Arc::ptr_eq(s, &st)) {
-                stores.push(st);
-            }
-        }
-        let default_st = self.store_for_table(root_db_id, 0)?;
-        if !stores.iter().any(|s| Arc::ptr_eq(s, &default_st)) {
-            stores.push(default_st);
-        }
+        let store = self.store_for_database(root_db_id)?;
 
         // Drop persisted vector indexes owned by this database first.
         for ix in &indexes {
             if matches!(ix.method, IndexMethod::Hnsw | IndexMethod::Spfresh) {
-                let store = self.store_for_table(root_db_id, ix.table_oid)?;
                 self.vector_indexes.drop_index(
                     (db.db_id, ix.index_oid),
                     &store,
@@ -137,21 +125,17 @@ impl RdbEngine {
 
         if let Some(branch_name) = db.branch_id.as_deref() {
             // COW branch database: remove branch overlays, pins, metadata, and prune unpinned history.
-            for store in &stores {
-                let _ = delete_cow_branch(store, branch_name, self.slab.as_ref())
-                    .map_err(RdbError::from_model_error)?;
-            }
+            let _ = delete_cow_branch(&store, branch_name, self.slab.as_ref())
+                .map_err(RdbError::from_model_error)?;
         } else {
             // Root/primary database: reclaim all rows, secondary indexes, sequences, and history
-            // across every shard store.
+            // on the database family's authoritative shard store.
             let db_prefixes = [
                 db_row_prefix(root_db_id),
                 db_index_prefix(root_db_id),
                 db_sequence_prefix(root_db_id),
             ];
-            for store in &stores {
-                self.reclaim_main_prefixes(store, &db_prefixes)?;
-            }
+            self.reclaim_main_prefixes(&store, &db_prefixes)?;
         }
 
         // Clean up catalog rows belonging to this database.
@@ -170,6 +154,10 @@ impl RdbEngine {
     }
 
     fn reclaim_main_prefixes(&self, store: &Arc<Store>, prefixes: &[Vec<u8>]) -> RdbResult<()> {
+        let durability = self
+            .store_router
+            .durability_for_store(store)
+            .map_err(RdbError::from_model_error)?;
         let pin_cache = pin_cache_for_store(store.id());
         let snap = store.snapshot().map_err(RdbError::from_model_error)?;
         let pins_active = pin_cache
@@ -179,7 +167,7 @@ impl RdbEngine {
 
         if pins_active {
             // Active COW branch pin exists: preserve pre-images in `\x82branch_hist/` via
-            // `commit_branch_mutations` and retain TOAST pointers until the branch is dropped!
+            // `commit_branch_mutations_durable` and retain TOAST pointers until the branch is dropped!
             for prefix in prefixes {
                 loop {
                     let snap = store.snapshot().map_err(RdbError::from_model_error)?;
@@ -200,8 +188,16 @@ impl RdbEngine {
                     drop(page);
                     drop(snap);
                     let seq = self.tx_manager.next_ddl_commit_seq();
-                    let outcome = commit_branch_mutations(store, None, seq, &mutations, &[])
-                        .map_err(RdbError::from_model_error)?;
+                    let outcome = commit_branch_mutations_durable(
+                        store,
+                        durability.as_ref(),
+                        seq,
+                        None,
+                        seq,
+                        &mutations,
+                        &[],
+                    )
+                    .map_err(RdbError::from_model_error)?;
                     if !outcome.retired_toast_to_release.is_empty() {
                         let _ = self.slab.release_batch(&outcome.retired_toast_to_release);
                     }
@@ -213,7 +209,7 @@ impl RdbEngine {
         // Zero active branch pins: reclaim keys directly in bounded batches and release every
         // TOAST extent referenced by deleted primary rows.
         for prefix in prefixes {
-            delete_main_prefix_and_toast(store, prefix, self.slab.as_ref())?;
+            delete_main_prefix_and_toast(store, durability.as_ref(), prefix, self.slab.as_ref())?;
         }
         // Also prune any residual unpinned RDB history keys + TOAST extents.
         let _ = prune_unpinned_rdb_history(store, self.slab.as_ref())
@@ -227,6 +223,10 @@ impl RdbEngine {
         branch_name: &str,
         prefixes: &[Vec<u8>],
     ) -> RdbResult<()> {
+        let durability = self
+            .store_router
+            .durability_for_store(store)
+            .map_err(RdbError::from_model_error)?;
         for prefix in prefixes {
             let snap = store.snapshot().map_err(RdbError::from_model_error)?;
             let visible = scan_prefix_all(store, &snap, Some(branch_name), None, prefix)
@@ -238,9 +238,16 @@ impl RdbEngine {
                     .map(|(k, _)| LogicalMutation::Delete(k.clone()))
                     .collect();
                 let seq = self.tx_manager.next_ddl_commit_seq();
-                let outcome =
-                    commit_branch_mutations(store, Some(branch_name), seq, &mutations, &[])
-                        .map_err(RdbError::from_model_error)?;
+                let outcome = commit_branch_mutations_durable(
+                    store,
+                    durability.as_ref(),
+                    seq,
+                    Some(branch_name),
+                    seq,
+                    &mutations,
+                    &[],
+                )
+                .map_err(RdbError::from_model_error)?;
                 if !outcome.retired_toast_to_release.is_empty() {
                     let _ = self.slab.release_batch(&outcome.retired_toast_to_release);
                 }
@@ -252,6 +259,7 @@ impl RdbEngine {
 
 fn delete_main_prefix_and_toast(
     store: &Store,
+    durability: &dyn KvDurabilityPort,
     prefix: &[u8],
     slab: &dyn SlabPort,
 ) -> RdbResult<()> {
@@ -281,8 +289,7 @@ fn delete_main_prefix_and_toast(
             .iter()
             .map(|k| KvOp::Delete(k.as_slice()))
             .collect();
-        store
-            .commit_kv_ops(&ops, DEFAULT_KV_COMMIT_TIMEOUT)
+        commit_rdb_kv_ops_durable(store, durability, 0, &ops)
             .map_err(RdbError::from_model_error)?;
         if !freed_toast.is_empty() {
             let _ = slab.release_batch(&freed_toast);
@@ -323,8 +330,7 @@ fn delete_main_prefix_and_toast(
             .iter()
             .map(|k| KvOp::Delete(k.as_slice()))
             .collect();
-        store
-            .commit_kv_ops(&ops, DEFAULT_KV_COMMIT_TIMEOUT)
+        commit_rdb_kv_ops_durable(store, durability, 0, &ops)
             .map_err(RdbError::from_model_error)?;
         if !freed_toast.is_empty() {
             let _ = slab.release_batch(&freed_toast);

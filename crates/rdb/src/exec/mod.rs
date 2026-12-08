@@ -3,6 +3,7 @@
 pub mod ddl;
 pub mod dml;
 pub mod pg_catalog;
+pub(crate) mod plan;
 mod projection;
 pub mod query;
 
@@ -15,13 +16,7 @@ use crate::{
         drain_outbox_for_store_durable,
     },
     sql::{Statement, parse_sql},
-    storage::{
-        RdbStoreRouter,
-        branch_io::{read_key, scan_prefix_all},
-        keys::table_row_prefix,
-        shard_key_for_table,
-        tuple::decode_tuple,
-    },
+    storage::{RdbStoreRouter, branch_io::read_key, shard_key_for_database},
     vector_idx::VectorIndexRegistry,
 };
 use contracts::{
@@ -36,8 +31,13 @@ use contracts::{
     table::PlatformTableClient,
 };
 use model::time::{Clock, SystemClock};
-use std::{collections::BTreeMap, sync::Arc};
+use std::sync::Arc;
 use volume::Store;
+
+/// Default ceiling on materialized query working memory per statement (`64 MiB`).
+pub const DEFAULT_MAX_QUERY_BYTES: usize = 64 * 1024 * 1024;
+/// Default ceiling on `COPY ... TO STDOUT` export payload buffer (`64 MiB`).
+pub const DEFAULT_MAX_COPY_OUT_BYTES: usize = 64 * 1024 * 1024;
 
 /// Runtime configuration for [`RdbEngine`].
 #[derive(Clone, Debug)]
@@ -47,6 +47,8 @@ pub struct RdbConfig {
     pub max_active_txs: usize,
     pub idle_in_transaction_timeout_ms: u64,
     pub bootstrap_scram_verifier: Option<String>,
+    pub max_query_bytes: usize,
+    pub max_copy_out_bytes: usize,
 }
 
 impl Default for RdbConfig {
@@ -57,6 +59,8 @@ impl Default for RdbConfig {
             max_active_txs: MAX_ACTIVE_TXS,
             idle_in_transaction_timeout_ms: DEFAULT_IDLE_IN_TX_TIMEOUT_MS,
             bootstrap_scram_verifier: None,
+            max_query_bytes: DEFAULT_MAX_QUERY_BYTES,
+            max_copy_out_bytes: DEFAULT_MAX_COPY_OUT_BYTES,
         }
     }
 }
@@ -202,7 +206,7 @@ impl RdbEngine {
                 ) {
                     continue;
                 }
-                let store = self.store_for_table(root_db_id, ix.table_oid)?;
+                let store = self.store_for_database(root_db_id)?;
                 if self.vector_indexes.hydrate_index(
                     (db.db_id, ix.index_oid),
                     &store,
@@ -220,8 +224,9 @@ impl RdbEngine {
         self.tx_manager.current_commit_seq()
     }
 
-    pub(crate) fn store_for_table(&self, root_db_id: u32, table_oid: u32) -> RdbResult<Arc<Store>> {
-        let key = shard_key_for_table(root_db_id, table_oid);
+    /// Resolve the single authoritative shard [`Store`] owning root database family `root_db_id`.
+    pub(crate) fn store_for_database(&self, root_db_id: u32) -> RdbResult<Arc<Store>> {
+        let key = shard_key_for_database(root_db_id);
         self.store_router
             .store_for_shard(&key)
             .map_err(RdbError::from_model_error)
@@ -269,7 +274,6 @@ impl RdbEngine {
         tx_id: Option<RdbTxId>,
         db: &DatabaseMeta,
         root_db_id: u32,
-        table_oid: u32,
         key: &[u8],
         as_of: Option<AsOfPoint>,
     ) -> RdbResult<Option<Vec<u8>>> {
@@ -282,57 +286,10 @@ impl RdbEngine {
                 return Ok(opt_val);
             }
         }
-        let store = self.store_for_table(root_db_id, table_oid)?;
+        let store = self.store_for_database(root_db_id)?;
         let snap = store.snapshot().map_err(RdbError::from_model_error)?;
         read_key(&store, &snap, db.branch_id.as_deref(), as_of, key)
             .map_err(RdbError::from_model_error)
-    }
-
-    /// Scan all live decoded rows of `tbl`, merging uncommitted transaction writes on top of
-    /// COW branch overlay / `AS OF SYSTEM TIME` snapshot.
-    pub(crate) fn scan_table_rows_in_tx(
-        &self,
-        tx_id: Option<RdbTxId>,
-        db: &DatabaseMeta,
-        root_db_id: u32,
-        tbl: &TableMeta,
-        as_of: Option<AsOfPoint>,
-    ) -> RdbResult<Vec<ScannedRow>> {
-        let prefix = table_row_prefix(root_db_id, tbl.table_oid);
-        let store = self.store_for_table(root_db_id, tbl.table_oid)?;
-        let snap = store.snapshot().map_err(RdbError::from_model_error)?;
-        let base_entries = scan_prefix_all(&store, &snap, db.branch_id.as_deref(), as_of, &prefix)
-            .map_err(RdbError::from_model_error)?;
-
-        let mut merged: BTreeMap<Vec<u8>, Vec<u8>> = base_entries.into_iter().collect();
-        if let Some(tid) = tx_id {
-            self.tx_manager.with_tx_mut(tid, |tx| {
-                tx.record_read_prefix(&prefix);
-                for (k, v) in &tx.writes {
-                    if k.starts_with(&prefix) {
-                        match v {
-                            Some(bytes) => {
-                                merged.insert(k.clone(), bytes.clone());
-                            }
-                            None => {
-                                merged.remove(k);
-                            }
-                        }
-                    }
-                }
-                Ok(())
-            })?;
-        }
-
-        let col_types: Vec<RdbColumnType> =
-            tbl.columns.iter().map(|c| c.col_type.clone()).collect();
-        let mut out = Vec::with_capacity(merged.len());
-        for (k, raw) in merged {
-            let vals = decode_tuple(&raw, &col_types, self.slab.as_ref())
-                .map_err(RdbError::from_model_error)?;
-            out.push((k, raw, vals));
-        }
-        Ok(out)
     }
 
     async fn exec_statement_inner(
@@ -356,7 +313,12 @@ impl RdbEngine {
             Statement::Commit => {
                 if let Some(tx_id) = session.tx_id {
                     self.tx_manager
-                        .commit(tx_id, self.slab.as_ref(), self.sqs.as_ref())
+                        .commit(
+                            tx_id,
+                            self.slab.as_ref(),
+                            self.sqs.as_ref(),
+                            &self.vector_indexes,
+                        )
                         .await?;
                 }
                 Ok(empty_result(RdbCommandTag::Commit, None))
@@ -398,7 +360,7 @@ impl RdbEngine {
             Statement::Delete(del) => self.exec_delete(session, del, params).await,
             Statement::Select(sel) => self.exec_select(session, *sel, params).await,
             Statement::Explain(inner) => {
-                let plan_line = format!("GamjaRdbPlan: {inner:?}");
+                let plan_line = self.explain_statement(session, &inner, params)?;
                 Ok(RdbQueryResult {
                     columns: vec![RdbColumnMeta::simple(
                         "QUERY PLAN",
@@ -456,7 +418,7 @@ impl RdbEngine {
             .catalog
             .require_database(&session.cluster, &session.database)?;
         let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
-        let store = self.store_for_table(root_db_id, 0)?;
+        let store = self.store_for_database(root_db_id)?;
         let durability = self
             .store_router
             .durability_for_store(&store)
@@ -517,7 +479,12 @@ impl RdbPort for RdbEngine {
             let _ = self.reap_idle_transactions();
             let _ = self
                 .tx_manager
-                .commit(tx_id, self.slab.as_ref(), self.sqs.as_ref())
+                .commit(
+                    tx_id,
+                    self.slab.as_ref(),
+                    self.sqs.as_ref(),
+                    &self.vector_indexes,
+                )
                 .await?;
             Ok(())
         })
