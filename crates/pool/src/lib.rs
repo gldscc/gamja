@@ -27,8 +27,8 @@ pub(crate) mod test_support;
 
 use std::time::Duration;
 
-/// Canonical bounded page size for internal B+Tree prefix scans inside `pool`.
-pub(crate) const SCAN_PAGE: usize = volume::tree::MAX_SCAN;
+use volume::SCAN_PAGE;
+
 /// Canonical writer admission timeout for synchronous metadata transactions inside `pool`.
 pub(crate) const WRITE_WAIT: Duration = Duration::from_secs(2);
 
