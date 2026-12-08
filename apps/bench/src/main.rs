@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 mod backend;
 mod kv;
-mod memory;
 mod metrics;
 mod settings;
 mod suite;
@@ -9,6 +8,7 @@ mod vector;
 mod workload;
 
 use backend::Backend;
+use bench::memory;
 use metrics::{Row, Series};
 use model::{DatasetId, OperationId, UploadRequest};
 use pool::Finalization;
