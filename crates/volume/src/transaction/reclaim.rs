@@ -1,4 +1,7 @@
-use std::{sync::atomic::Ordering, time::Duration};
+use std::{
+    sync::atomic::Ordering,
+    time::{Duration, Instant},
+};
 
 use super::{Store, fenced, reserve_working};
 use crate::{
@@ -145,41 +148,71 @@ impl Store {
             return Ok(OnlineReclaimStats::default());
         }
 
-        // Fast pre-check before taking writer admission: skip if no entry is epoch-eligible.
-        {
+        // Fast pre-check before taking writer admission: snapshot the starting eligible backlog
+        // so concurrent retirements cannot keep this sweep looping beyond its initial queue.
+        let starting_eligible = {
             let min_reader = self.min_active_reader_gen_checked()?;
             let queue = self.inner.lock_pending_free()?;
-            let any_eligible = queue
+            queue
                 .values()
-                .any(|&retired_at| min_reader.is_none_or(|g| g > retired_at));
-            if !any_eligible {
-                return Ok(OnlineReclaimStats::default());
-            }
+                .filter(|&&retired_at| min_reader.is_none_or(|g| g > retired_at))
+                .count()
+        };
+        if starting_eligible == 0 {
+            return Ok(OnlineReclaimStats::default());
         }
 
         let batch_limit = max_batch_segments.max(1);
-        let _permit = self.wait_writer_permit(timeout)?;
-        let _working = reserve_working(&self.inner)?;
-        let mut group = self.inner.lock_group()?;
-        if group.is_fenced() {
-            self.inner.fenced.store(true, Ordering::Release);
-            return Err(fenced());
-        }
-
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or_else(|| Error::InvalidArgument("reclaim timeout overflow".into()))?;
+        let mut remaining_budget = starting_eligible;
+        let mut batches_completed = 0usize;
         let mut total = OnlineReclaimStats::default();
         let mut batch: Vec<SegmentRef> = Vec::new();
 
-        loop {
+        while remaining_budget > 0 {
+            let remaining_wait = if batches_completed == 0 {
+                timeout
+            } else {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                left
+            };
+
+            // Acquire and release the writer permit and group lock per batch so waiting
+            // foreground writers in `CommitQueue` can make progress between bank rewrites.
+            let _permit = match self.wait_writer_permit(remaining_wait) {
+                Ok(permit) => permit,
+                Err(error)
+                    if batches_completed > 0
+                        && !self.is_fenced()
+                        && matches!(error, Error::ResourceExhausted(_)) =>
+                {
+                    break;
+                }
+                Err(error) => return Err(error),
+            };
+            let _working = reserve_working(&self.inner)?;
+            let mut group = self.inner.lock_group()?;
+            if group.is_fenced() {
+                self.inner.fenced.store(true, Ordering::Release);
+                return Err(fenced());
+            }
+
             let pre_min_reader = self.min_active_reader_gen_checked()?;
             if pre_min_reader.is_some_and(|g| g < group.last_bank_swap_gen()) {
                 break;
             }
 
             let active_cursors = group.active_cursor_segments();
+            let this_batch_limit = batch_limit.min(remaining_budget);
             let (max_batch_retired, mut has_more) = self.collect_eligible_batch(
                 pre_min_reader,
                 &active_cursors,
-                batch_limit,
+                this_batch_limit,
                 &mut batch,
             )?;
             if batch.is_empty() {
@@ -203,7 +236,7 @@ impl Store {
                     let (_, refilled_has_more) = self.collect_eligible_batch(
                         post_min_reader,
                         &active_cursors,
-                        batch_limit,
+                        this_batch_limit,
                         &mut batch,
                     )?;
                     has_more = refilled_has_more;
@@ -249,6 +282,9 @@ impl Store {
                     .pending_free_count
                     .store(queue.len() as u64, Ordering::Release);
             }
+
+            remaining_budget = remaining_budget.saturating_sub(batch.len());
+            batches_completed += 1;
 
             if !has_more {
                 break;
@@ -549,6 +585,127 @@ mod tests {
         );
         assert_eq!(stats.reclaimed_segments, 0);
         assert_eq!(store.queued_pending_free_segments(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_reclaim_yields_writer_permit_between_batches_for_foreground_writers() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let limits = Limits::for_memory_budget(8 * 1024 * 1024)?;
+        let store = create_store(
+            dir.path(),
+            "bounded-reclaim-fg-progress.img",
+            8 * 1024 * 1024 * 1024,
+            limits,
+        );
+
+        let refs = allocate_closed_segments(&store, 9)?;
+        let retire_gen = store.generation()?;
+        assert_eq!(store.retire_closed_segments(&refs, retire_gen)?, 9);
+
+        let batch1_started = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let fg_store = store.clone();
+        let fg_barrier = batch1_started.clone();
+        let fg_handle = std::thread::spawn(move || -> Result<()> {
+            fg_barrier.wait();
+            fg_store.transaction_wait(Duration::from_secs(5), |tx| {
+                tx.put(b"fg_write", b"committed_mid_sweep")
+            })?;
+            Ok(())
+        });
+
+        let mut batch_sizes = Vec::new();
+        let mut fg_seen_before_batch2 = false;
+        let stats =
+            store.reclaim_eligible_segments_with(Duration::from_secs(5), 3, |group, batch| {
+                batch_sizes.push(batch.len());
+                if batch_sizes.len() == 1 {
+                    // Wake the foreground writer while Batch 1 holds the writer permit and wait
+                    // until it is parked in `CommitQueue` behind Batch 1.
+                    batch1_started.wait();
+                    let wait_deadline = Instant::now() + Duration::from_secs(2);
+                    while Instant::now() < wait_deadline {
+                        if store.inner.lock_admission()?.waiters > 0 {
+                            break;
+                        }
+                        std::thread::yield_now();
+                    }
+                    assert!(
+                        store.inner.lock_admission()?.waiters > 0,
+                        "foreground writer should be queued behind batch 1"
+                    );
+                } else if batch_sizes.len() == 2 {
+                    fg_seen_before_batch2 = store.get(b"fg_write")?.as_deref()
+                        == Some(b"committed_mid_sweep".as_slice());
+                }
+                group.reclaim_closed_segments_online(batch)
+            })?;
+
+        fg_handle
+            .join()
+            .expect("foreground writer thread panicked")?;
+        assert!(
+            fg_seen_before_batch2,
+            "foreground writer must make forward progress between batch 1 and batch 2"
+        );
+        assert_eq!(batch_sizes, vec![3, 3, 3]);
+        assert_eq!(stats.reclaimed_segments, 9);
+        assert_eq!(stats.reclaimed_bytes, 9 * SEGMENT_BYTES);
+        assert_eq!(store.queued_pending_free_segments(), 0);
+        assert_eq!(store.reusable_free_segments(), 9);
+        assert_eq!(
+            store.get(b"fg_write")?.as_deref(),
+            Some(b"committed_mid_sweep".as_slice())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_reclaim_caps_work_to_starting_backlog_under_concurrent_retirements() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let limits = Limits::for_memory_budget(8 * 1024 * 1024)?;
+        let store = create_store(
+            dir.path(),
+            "bounded-reclaim-replenish-cap.img",
+            8 * 1024 * 1024 * 1024,
+            limits,
+        );
+
+        let initial_refs = allocate_closed_segments(&store, 6)?;
+        let extra_refs = allocate_closed_segments(&store, 4)?;
+        let retire_gen = store.generation()?;
+        assert_eq!(store.retire_closed_segments(&initial_refs, retire_gen)?, 6);
+
+        let mut first_pass_batches = Vec::new();
+        let mut replenished = false;
+        let first_stats =
+            store.reclaim_eligible_segments_with(Duration::from_secs(5), 3, |group, batch| {
+                first_pass_batches.push(batch.len());
+                if !replenished {
+                    replenished = true;
+                    // Replenish the pending-free queue while the sweep is in progress.
+                    assert_eq!(store.retire_closed_segments(&extra_refs, retire_gen)?, 4);
+                }
+                group.reclaim_closed_segments_online(batch)
+            })?;
+
+        // First pass must stop after its starting backlog (6 entries) rather than chasing newly
+        // retired entries indefinitely.
+        assert_eq!(first_pass_batches, vec![3, 3]);
+        assert_eq!(first_stats.reclaimed_segments, 6);
+        assert_eq!(store.queued_pending_free_segments(), 4);
+
+        // Next pass drains the remaining 4 concurrently-retired segments cleanly.
+        let mut second_pass_batches = Vec::new();
+        let second_stats =
+            store.reclaim_eligible_segments_with(Duration::from_secs(5), 3, |group, batch| {
+                second_pass_batches.push(batch.len());
+                group.reclaim_closed_segments_online(batch)
+            })?;
+        assert_eq!(second_pass_batches, vec![3, 1]);
+        assert_eq!(second_stats.reclaimed_segments, 4);
+        assert_eq!(store.queued_pending_free_segments(), 0);
+        assert_eq!(store.reusable_free_segments(), 10);
         Ok(())
     }
 }
