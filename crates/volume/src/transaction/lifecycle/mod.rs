@@ -46,11 +46,7 @@ impl Store {
         match result {
             Ok(result) => {
                 if let Ok(stats) = &result {
-                    self.inner.lock_pending_free()?.clear();
-                    self.inner
-                        .reclaim
-                        .pending_free_count
-                        .store(0, Ordering::Release);
+                    self.inner.clear_pending_free()?;
                     self.inner
                         .reclaim
                         .last_pending_free_segments
@@ -122,11 +118,7 @@ impl Store {
         }));
         let (result, remember) = match attempt {
             Ok(Ok(stats)) => {
-                self.inner.lock_pending_free()?.clear();
-                self.inner
-                    .reclaim
-                    .pending_free_count
-                    .store(0, Ordering::Release);
+                self.inner.clear_pending_free()?;
                 self.inner
                     .reclaim
                     .last_pending_free_segments

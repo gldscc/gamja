@@ -1,7 +1,7 @@
 //! `Store::Inner`, verified lock-order hierarchy, admission state, and RAII permits.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     sync::{
         Arc, Condvar, OnceLock, TryLockError,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -14,7 +14,7 @@ use model::{OrderedMutex, OrderedMutexGuard};
 use crate::{
     Error, Result,
     budget::{Budget, Class},
-    device::{Group, SegmentRef, SnapshotReader},
+    device::{Group, SnapshotReader},
 };
 
 use super::{
@@ -23,6 +23,7 @@ use super::{
     epoch::{EPOCH_SHARDS, PaddedEpochShard, ReadViewRegistry},
     pins::{PinHandle, SnapshotPinPolicy},
     queue,
+    reclaim::PendingFreeQueue,
 };
 
 /// Verified strictly-ascending lock-order hierarchy for `Store::Inner`.
@@ -57,9 +58,13 @@ pub(crate) struct ReadState {
 
 pub(crate) struct ReclaimState {
     /// Closed segments verified unreachable at `retired_at` generation, awaiting epoch advancement.
-    pub(crate) pending_free: OrderedMutex<LOCK_LEVEL_PENDING_FREE, BTreeMap<SegmentRef, u64>>,
+    pub(crate) pending_free: OrderedMutex<LOCK_LEVEL_PENDING_FREE, PendingFreeQueue>,
     pub(crate) pending_free_count: AtomicU64,
+    /// Minimum `retired_at` generation currently present in `pending_free`, or `0` when empty.
+    pub(crate) min_retired_at: AtomicU64,
     pub(crate) last_pending_free_segments: AtomicU64,
+    #[cfg(test)]
+    pub(crate) eligibility_scan_steps: AtomicU64,
 }
 
 pub(crate) struct Inner {
@@ -123,11 +128,19 @@ impl Inner {
 
     pub(crate) fn lock_pending_free(
         &self,
-    ) -> Result<OrderedMutexGuard<'_, LOCK_LEVEL_PENDING_FREE, BTreeMap<SegmentRef, u64>>> {
+    ) -> Result<OrderedMutexGuard<'_, LOCK_LEVEL_PENDING_FREE, PendingFreeQueue>> {
         self.reclaim.pending_free.lock().map_err(|_| {
             self.fenced.store(true, Ordering::Release);
             lock_error()
         })
+    }
+
+    pub(crate) fn clear_pending_free(&self) -> Result<()> {
+        let mut queue = self.lock_pending_free()?;
+        queue.clear();
+        self.reclaim.pending_free_count.store(0, Ordering::Release);
+        self.reclaim.min_retired_at.store(0, Ordering::Release);
+        Ok(())
     }
 
     pub(crate) fn lock_pin_policy(

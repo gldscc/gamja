@@ -130,7 +130,8 @@ impl OnlineGcEngine {
         batch_limit: usize,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<ReclaimSummary> {
-        let mut cursor = ClosedSegmentCursor::default();
+        let start_cursor = self.state.lock().phase3_cursor;
+        let mut cursor = start_cursor;
         let mut scratch = ClosedSegmentScratch::new(batch_limit)?;
         let mut newly_retired = 0usize;
         let mut retained_segments = 0u64;
@@ -140,14 +141,20 @@ impl OnlineGcEngine {
         let mut final_gen = 0u64;
         let mut expired_checked = false;
         let mut reclaimed_any_pass = false;
+        let mut reclaim_blocked = false;
+        let mut wrapped = false;
+        let mut processed_any_batch = false;
+        #[cfg(test)]
+        let mut reclaim_calls = 0usize;
 
         loop {
             check()?;
             let snap_verify = self.store.snapshot()?;
             let g_retire = snap_verify.generation();
+            let mut next_cursor = cursor;
             let has_more = snap_verify.allocated_closed_segments_batch(
                 g_mark,
-                &mut cursor,
+                &mut next_cursor,
                 scratch.max_batch(),
                 &mut scratch.candidates,
             )?;
@@ -159,6 +166,10 @@ impl OnlineGcEngine {
             }
             // Drop `snap_verify` BEFORE retiring & reclaiming so `snap_verify` never self-pins!
             drop(snap_verify);
+
+            if !scratch.candidates.is_empty() {
+                processed_any_batch = true;
+            }
 
             if !scratch.unreachable.is_empty() {
                 newly_retired = newly_retired.saturating_add(
@@ -174,19 +185,45 @@ impl OnlineGcEngine {
                             .fetch_add(expired, Ordering::Relaxed);
                     }
                 }
-                let batch_reclaim = self
-                    .store
-                    .reclaim_eligible_segments_wait(self.config.tx_wait_timeout)?;
-                reclaimed_any_pass = true;
-                reclaimed_segments =
-                    reclaimed_segments.saturating_add(batch_reclaim.reclaimed_segments);
-                reclaimed_bytes = reclaimed_bytes.saturating_add(batch_reclaim.reclaimed_bytes);
-                if batch_reclaim.generation != 0 {
-                    final_gen = batch_reclaim.generation;
+                if !reclaim_blocked {
+                    #[cfg(test)]
+                    {
+                        reclaim_calls += 1;
+                    }
+                    let batch_reclaim = self
+                        .store
+                        .reclaim_eligible_segments_wait(self.config.tx_wait_timeout)?;
+                    reclaimed_any_pass = true;
+                    reclaimed_segments =
+                        reclaimed_segments.saturating_add(batch_reclaim.reclaimed_segments);
+                    reclaimed_bytes = reclaimed_bytes.saturating_add(batch_reclaim.reclaimed_bytes);
+                    if batch_reclaim.generation != 0 {
+                        final_gen = batch_reclaim.generation;
+                    }
+                    if batch_reclaim.reclaimed_segments == 0 {
+                        reclaim_blocked = true;
+                    }
                 }
             }
 
+            // Persist the resume cursor only after the batch has finished fresh verification and
+            // retirement. If a subsequent batch exhausts the cycle deadline, the next cycle
+            // resumes here rather than restarting at position 0 behind a retained prefix.
+            cursor = if has_more {
+                next_cursor
+            } else {
+                ClosedSegmentCursor::default()
+            };
+            self.state.lock().phase3_cursor = cursor;
+
             if !has_more {
+                if !wrapped
+                    && start_cursor != ClosedSegmentCursor::default()
+                    && !processed_any_batch
+                {
+                    wrapped = true;
+                    continue;
+                }
                 break;
             }
         }
@@ -199,7 +236,11 @@ impl OnlineGcEngine {
                     .fetch_add(expired, Ordering::Relaxed);
             }
         }
-        if !reclaimed_any_pass {
+        if !reclaimed_any_pass || reclaim_blocked {
+            #[cfg(test)]
+            {
+                reclaim_calls += 1;
+            }
             let post_reclaim = self
                 .store
                 .reclaim_eligible_segments_wait(self.config.tx_wait_timeout)?;
@@ -220,6 +261,8 @@ impl OnlineGcEngine {
             reclaimed_bytes,
             expired_pins,
             final_gen,
+            #[cfg(test)]
+            reclaim_calls,
         })
     }
 }

@@ -62,39 +62,51 @@ impl ClosedSegmentScratch {
 
         self.live_flags.clear();
         self.live_flags.resize(self.candidates.len(), false);
+        let mut remaining_unknown = self.candidates.len();
 
         if let Some(max_branch_pin) = max_pinned_generation(snap_verify)? {
             for (idx, seg) in self.candidates.iter().enumerate() {
                 if seg.generation <= max_branch_pin {
                     self.live_flags[idx] = true;
+                    remaining_unknown -= 1;
                 }
             }
         }
+        if remaining_unknown == 0 {
+            return Ok(self.candidates.len() as u64);
+        }
+
         Tree::new(snap_verify.root()).visit_pages(snap_verify, &mut |addr| {
             check()?;
             if let Ok(idx) = self
                 .candidates
                 .binary_search(&SegmentRef::from_address(addr))
+                && !self.live_flags[idx]
             {
                 self.live_flags[idx] = true;
+                remaining_unknown -= 1;
             }
             Ok(())
         })?;
-        crate::gc::visit_group_payloads_checked(
-            snap_verify,
-            snap_verify.root(),
-            check,
-            &mut |addr, _| {
-                if !volume::journal::is_segment_address(addr)
-                    && let Ok(idx) = self
-                        .candidates
-                        .binary_search(&SegmentRef::from_address(addr))
-                {
-                    self.live_flags[idx] = true;
-                }
-                Ok(())
-            },
-        )?;
+        if remaining_unknown > 0 {
+            crate::gc::visit_group_payloads_checked(
+                snap_verify,
+                snap_verify.root(),
+                check,
+                &mut |addr, _| {
+                    if !volume::journal::is_segment_address(addr)
+                        && let Ok(idx) = self
+                            .candidates
+                            .binary_search(&SegmentRef::from_address(addr))
+                        && !self.live_flags[idx]
+                    {
+                        self.live_flags[idx] = true;
+                        remaining_unknown -= 1;
+                    }
+                    Ok(())
+                },
+            )?;
+        }
 
         let mut retained = 0u64;
         for (&seg, &is_live) in self.candidates.iter().zip(&self.live_flags) {

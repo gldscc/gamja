@@ -77,6 +77,7 @@ impl OnlineGcEngine {
                 adaptive_threshold_tier: initial_tier,
                 disk_usage_pct: initial_pct,
                 last_report: None,
+                phase3_cursor: volume::ClosedSegmentCursor::default(),
             }),
         })
     }

@@ -1,4 +1,5 @@
 use std::{
+    collections::{BTreeMap, btree_map},
     sync::atomic::Ordering,
     time::{Duration, Instant},
 };
@@ -13,6 +14,90 @@ use crate::{
 /// batch. Bounds peak scratch memory in [`Store::reclaim_eligible_segments`] and
 /// [`Group::reclaim_closed_segments_online`] regardless of total pending-free queue depth.
 pub const MAX_RECLAIM_BATCH_SEGMENTS: usize = 1024;
+
+/// Epoch-deferred closed-segment retirement queue indexed by both physical segment order and
+/// retirement generation histogram so pinned-reader eligibility checks are O(1) instead of
+/// rescanning the full queue on every batch.
+#[derive(Default)]
+pub(crate) struct PendingFreeQueue {
+    entries: BTreeMap<SegmentRef, u64>,
+    gen_counts: BTreeMap<u64, usize>,
+}
+
+impl PendingFreeQueue {
+    pub(crate) fn insert(&mut self, seg: SegmentRef, retired_at_gen: u64) -> bool {
+        match self.entries.entry(seg) {
+            btree_map::Entry::Vacant(slot) => {
+                slot.insert(retired_at_gen);
+                *self.gen_counts.entry(retired_at_gen).or_insert(0) += 1;
+                true
+            }
+            btree_map::Entry::Occupied(mut slot) => {
+                let old_gen = *slot.get();
+                if retired_at_gen < old_gen {
+                    *slot.get_mut() = retired_at_gen;
+                    self.decrement_gen(old_gen);
+                    *self.gen_counts.entry(retired_at_gen).or_insert(0) += 1;
+                }
+                false
+            }
+        }
+    }
+
+    pub(crate) fn remove(&mut self, seg: &SegmentRef) -> bool {
+        let Some(old_gen) = self.entries.remove(seg) else {
+            return false;
+        };
+        self.decrement_gen(old_gen);
+        true
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.gen_counts.clear();
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub(crate) fn min_retired_at(&self) -> u64 {
+        self.gen_counts.keys().next().copied().unwrap_or(0)
+    }
+
+    pub(crate) fn count_eligible(&self, min_reader: Option<u64>) -> (usize, u64) {
+        match min_reader {
+            None => (self.entries.len(), 0),
+            Some(g) => {
+                let mut eligible = 0usize;
+                let mut steps = 0u64;
+                for (_, &count) in self.gen_counts.range(..g) {
+                    eligible = eligible.saturating_add(count);
+                    steps = steps.saturating_add(1);
+                }
+                (eligible, steps)
+            }
+        }
+    }
+
+    pub(crate) fn iter(&self) -> btree_map::Iter<'_, SegmentRef, u64> {
+        self.entries.iter()
+    }
+
+    fn decrement_gen(&mut self, retired_at_gen: u64) {
+        if let btree_map::Entry::Occupied(mut slot) = self.gen_counts.entry(retired_at_gen) {
+            if *slot.get() <= 1 {
+                slot.remove();
+            } else {
+                *slot.get_mut() -= 1;
+            }
+        }
+    }
+}
 
 impl Store {
     /// Enqueue verified unreachable closed physical segments into the epoch-deferred `pending_free`
@@ -57,22 +142,18 @@ impl Store {
             {
                 continue;
             }
-            match queue.entry(seg) {
-                std::collections::btree_map::Entry::Vacant(slot) => {
-                    slot.insert(retired_at_gen);
-                    newly_queued += 1;
-                }
-                std::collections::btree_map::Entry::Occupied(mut slot) => {
-                    if retired_at_gen < *slot.get() {
-                        *slot.get_mut() = retired_at_gen;
-                    }
-                }
+            if queue.insert(seg, retired_at_gen) {
+                newly_queued += 1;
             }
         }
         self.inner
             .reclaim
             .pending_free_count
             .store(queue.len() as u64, Ordering::Release);
+        self.inner
+            .reclaim
+            .min_retired_at
+            .store(queue.min_retired_at(), Ordering::Release);
         Ok(newly_queued)
     }
 
@@ -107,6 +188,11 @@ impl Store {
         // so streaming into `batch` preserves `(device, segment)` order for the 1-page bitmap cache
         // without copying or sorting the full queue.
         for (&seg, &retired_at) in queue.iter() {
+            #[cfg(test)]
+            self.inner
+                .reclaim
+                .eligibility_scan_steps
+                .fetch_add(1, Ordering::Relaxed);
             if min_reader.is_some_and(|g| g <= retired_at) {
                 continue;
             }
@@ -148,15 +234,31 @@ impl Store {
             return Ok(OnlineReclaimStats::default());
         }
 
+        // Lock-free O(1) pre-check: when an active reader pins at or below the minimum
+        // `retired_at` generation in `pending_free`, zero entries can be eligible, so avoid
+        // locking or scanning the queue at all.
+        let min_reader = self.min_active_reader_gen_checked()?;
+        let min_retired_at = self.inner.reclaim.min_retired_at.load(Ordering::Acquire);
+        if min_retired_at == 0 || min_reader.is_some_and(|g| g <= min_retired_at) {
+            return Ok(OnlineReclaimStats::default());
+        }
+
         // Fast pre-check before taking writer admission: snapshot the starting eligible backlog
-        // so concurrent retirements cannot keep this sweep looping beyond its initial queue.
+        // via the generation histogram so concurrent retirements cannot keep this sweep looping
+        // beyond its initial queue and pinned queues never trigger full queue scans.
         let starting_eligible = {
-            let min_reader = self.min_active_reader_gen_checked()?;
             let queue = self.inner.lock_pending_free()?;
-            queue
-                .values()
-                .filter(|&&retired_at| min_reader.is_none_or(|g| g > retired_at))
-                .count()
+            let (eligible, steps) = queue.count_eligible(min_reader);
+            #[cfg(test)]
+            if steps > 0 {
+                self.inner
+                    .reclaim
+                    .eligibility_scan_steps
+                    .fetch_add(steps, Ordering::Relaxed);
+            }
+            #[cfg(not(test))]
+            let _ = steps;
+            eligible
         };
         if starting_eligible == 0 {
             return Ok(OnlineReclaimStats::default());
@@ -281,6 +383,10 @@ impl Store {
                     .reclaim
                     .pending_free_count
                     .store(queue.len() as u64, Ordering::Release);
+                self.inner
+                    .reclaim
+                    .min_retired_at
+                    .store(queue.min_retired_at(), Ordering::Release);
             }
 
             remaining_budget = remaining_budget.saturating_sub(batch.len());
@@ -706,6 +812,58 @@ mod tests {
         assert_eq!(second_stats.reclaimed_segments, 4);
         assert_eq!(store.queued_pending_free_segments(), 0);
         assert_eq!(store.reusable_free_segments(), 10);
+        Ok(())
+    }
+
+    #[test]
+    fn pinned_multi_batch_backlog_avoids_quadratic_queue_scans() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let limits = Limits::for_memory_budget(8 * 1024 * 1024)?;
+        let store = create_store(
+            dir.path(),
+            "pinned-multi-batch-reclaim.img",
+            16 * 1024 * 1024 * 1024,
+            limits,
+        );
+
+        let all_refs = allocate_closed_segments(&store, 24)?;
+        // Hold a reader snapshot strictly at or below every retirement generation below so
+        // every batch remains queued in `pending_free`.
+        let pinned_reader = store.snapshot()?;
+        store
+            .inner
+            .reclaim
+            .eligibility_scan_steps
+            .store(0, Ordering::Relaxed);
+
+        let mut retired_total = 0usize;
+        for chunk in all_refs.chunks(4) {
+            let retire_gen = store.generation()?;
+            retired_total += store.retire_closed_segments(chunk, retire_gen)?;
+            let stats = store.reclaim_eligible_segments_wait(Duration::from_secs(1))?;
+            assert_eq!(
+                stats.reclaimed_segments, 0,
+                "pinned reader must prevent reclaiming queued segments"
+            );
+        }
+        assert_eq!(retired_total, 24);
+        assert_eq!(store.queued_pending_free_segments(), 24);
+        assert_eq!(
+            store
+                .inner
+                .reclaim
+                .eligibility_scan_steps
+                .load(Ordering::Relaxed),
+            0,
+            "pinned multi-batch reclaim must stay O(1) with zero pending_free queue scans"
+        );
+
+        // Once the pinned reader drops, all 24 queued segments reclaim cleanly in bounded batches.
+        drop(pinned_reader);
+        let stats = store.reclaim_eligible_segments_wait(Duration::from_secs(5))?;
+        assert_eq!(stats.reclaimed_segments, 24);
+        assert_eq!(store.queued_pending_free_segments(), 0);
+        assert_eq!(store.reusable_free_segments(), 24);
         Ok(())
     }
 }

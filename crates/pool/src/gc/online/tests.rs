@@ -395,3 +395,171 @@ fn online_gc_bounded_reclaim_preserves_reader_snapshot_pin_without_self_pinning(
     );
     Ok(())
 }
+
+#[test]
+fn online_gc_phase3_resumes_past_retained_prefix_under_limited_budget() -> Result<()> {
+    use crate::Pool;
+    use std::cell::Cell;
+    use volume::{Limits, SEGMENT_BYTES, format};
+
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("phase3-resume-retained-prefix.img");
+    let pool = Pool::create_image(
+        &img,
+        8 * (format::DATA_START + 64 * SEGMENT_BYTES),
+        Limits::default(),
+    )?;
+    let store = pool.raw_store();
+
+    // Build a stable live retained prefix (12 closed segments referenced by live KV rows,
+    // spanning 4 batches at `batch_limit = 3`), NOT branch-pinned so each batch must perform
+    // real tree/payload verification walks.
+    let mut live_keys = Vec::new();
+    for i in 0..12u8 {
+        let key = format!("retained-prefix-key-{i:02}").into_bytes();
+        let val = vec![0x40 + i; 24 * 1024];
+        store.transaction(|tx| tx.put(&key, &val))?;
+        store.flush_delta_overlay()?;
+        store.seal_active_data_segments()?;
+        live_keys.push((key, val));
+    }
+
+    // Follow the retained prefix with 9 unreachable closed segments later in physical order.
+    for i in 0..9u8 {
+        store.transaction(|tx| {
+            tx.append_bytes(&[0xE0 + i; 128])?;
+            tx.put(b"tail-dead-seg", &[i])
+        })?;
+        store.seal_active_data_segments()?;
+    }
+    store.transaction(|tx| tx.put(b"resume-cutoff", b"1"))?;
+    let g_mark = store.generation()?;
+
+    let batch_limit = 3usize;
+    let engine = OnlineGcEngine::for_pool(&pool, OnlineGcConfig::default())?;
+
+    // Measure exact `check()` calls required for a single live prefix batch so our per-cycle
+    // work budget can finish at least 1 batch but NEVER the entire 12-segment prefix in one run.
+    let single_batch_checks = {
+        let probe_calls = Cell::new(0usize);
+        let snap = store.snapshot()?;
+        let mut cursor = volume::ClosedSegmentCursor::default();
+        let mut scratch = crate::gc::online::plan::ClosedSegmentScratch::new(batch_limit)?;
+        let has_more = snap.allocated_closed_segments_batch(
+            g_mark,
+            &mut cursor,
+            batch_limit,
+            &mut scratch.candidates,
+        )?;
+        assert!(has_more);
+        let _ = scratch.classify_batch(&snap, &|| {
+            probe_calls.set(probe_calls.get() + 1);
+            Ok(())
+        })?;
+        drop(snap);
+        probe_calls.get()
+    };
+    assert!(single_batch_checks > 0);
+    // Allow enough work for ~1.5 batches per cycle (1 loop check + 1 full batch + partial next).
+    let per_cycle_budget = single_batch_checks + (single_batch_checks / 2).max(2);
+    let reusable_before = store.reusable_free_segments();
+
+    let mut deadline_hits = 0usize;
+    let mut completed_sweep = false;
+    for _cycle in 0..16 {
+        let used = Cell::new(0usize);
+        let check = || -> Result<()> {
+            let next = used.get() + 1;
+            used.set(next);
+            if next > per_cycle_budget {
+                return Err(Error::ResourceExhausted(
+                    "deterministic Phase 3 work budget exhausted".into(),
+                ));
+            }
+            Ok(())
+        };
+        match engine.reclaim_unreachable_segments_bounded(g_mark, 0, batch_limit, &check) {
+            Ok(_summary) => {
+                completed_sweep = true;
+                break;
+            }
+            Err(Error::ResourceExhausted(_)) => {
+                deadline_hits += 1;
+            }
+            Err(other) => return Err(other),
+        }
+    }
+
+    assert!(
+        deadline_hits >= 2,
+        "expected limited per-cycle budget to interrupt the retained prefix across multiple cycles, got {deadline_hits} interrupts"
+    );
+    assert!(
+        completed_sweep,
+        "Phase 3 must resume past the retained prefix and complete within bounded cycles"
+    );
+    // Any segments retired in interrupted cycles plus the final cycle must all be reclaimed.
+    let _ = store.reclaim_eligible_segments()?;
+    let newly_reusable = store
+        .reusable_free_segments()
+        .saturating_sub(reusable_before);
+    assert!(
+        newly_reusable >= 9,
+        "expected >= 9 unreachable tail segments reclaimed behind retained prefix, got {newly_reusable}"
+    );
+    assert_eq!(store.queued_pending_free_segments(), 0);
+
+    // Every live key in the retained prefix must survive intact.
+    let snap_after = store.snapshot()?;
+    for (key, expected) in &live_keys {
+        let got = snap_after
+            .get(key)?
+            .expect("retained prefix key must survive resumed Phase 3 sweep");
+        assert_eq!(got.as_ref(), expected.as_slice());
+    }
+    Ok(())
+}
+
+#[test]
+fn online_gc_pinned_multi_batch_backlog_bounds_reclaim_calls() -> Result<()> {
+    use crate::Pool;
+    use volume::{Limits, SEGMENT_BYTES, format};
+
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("pinned-multi-batch-gc.img");
+    let pool = Pool::create_image(
+        &img,
+        8 * (format::DATA_START + 64 * SEGMENT_BYTES),
+        Limits::default(),
+    )?;
+    let store = pool.raw_store();
+
+    for i in 0..24u8 {
+        store.transaction(|tx| {
+            tx.append_bytes(&[0xF0 + (i % 16); 128])?;
+            tx.put(b"pinned-dead-seg", &[i])
+        })?;
+        store.seal_active_data_segments()?;
+    }
+    store.transaction(|tx| tx.put(b"pinned-cutoff", b"1"))?;
+    let g_mark = store.generation()?;
+
+    let pinned_reader = store.snapshot()?;
+    let engine = OnlineGcEngine::for_pool(&pool, OnlineGcConfig::default())?;
+    let summary = engine.reclaim_unreachable_segments_bounded(g_mark, 0, 3, &|| Ok(()))?;
+    assert_eq!(summary.newly_retired, 24);
+    assert_eq!(summary.reclaimed_segments, 0);
+    assert_eq!(store.queued_pending_free_segments(), 24);
+    assert!(
+        summary.reclaim_calls <= 2,
+        "pinned 8-batch backlog must amortize reclaim calls to O(1) (<= 2), got {}",
+        summary.reclaim_calls
+    );
+
+    drop(pinned_reader);
+    let after_unpin = engine.reclaim_unreachable_segments_bounded(g_mark, 0, 3, &|| Ok(()))?;
+    assert_eq!(after_unpin.reclaimed_segments, 24);
+    assert_eq!(store.queued_pending_free_segments(), 0);
+    assert!(store.reusable_free_segments() >= 24);
+    Ok(())
+}
