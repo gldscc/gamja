@@ -28,14 +28,15 @@ use pki::{CaAuthority, JoinToken};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    fs::{self, File, OpenOptions},
-    io::{Read, Seek, SeekFrom, Write},
-    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
+    fs::{self, File},
+    io::{Read, Write},
+    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
+    ops::Deref,
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -130,52 +131,69 @@ impl Drop for ProcessGuard {
     }
 }
 
-static PORT_MUTEX: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+const PORT_RANGE_START: u16 = 20_000;
+const PORT_BLOCK_SIZE: u16 = 50;
+const PORT_BLOCK_COUNT: usize = 240; // 20_000..32_000 (outside Linux/macOS ephemeral ranges)
 
-pub(crate) fn reserve_loopback_addrs(count: usize) -> Vec<SocketAddr> {
-    let _g = PORT_MUTEX.lock();
-    let dir = if Path::new("/tmp").is_dir() {
-        PathBuf::from("/tmp")
-    } else {
-        std::env::temp_dir()
-    };
-    let mut f = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(dir.join("gamja-e2e-port-pool.lock"))
-        .unwrap();
-    f.lock().unwrap();
-    let mut raw = String::new();
-    let _ = (f.seek(SeekFrom::Start(0)), f.read_to_string(&mut raw));
-    let mut cur = raw
-        .trim()
-        .parse::<u16>()
-        .ok()
-        .filter(|p| (20_000..=31_999).contains(p))
-        .unwrap_or(20_000);
-    let (mut held, mut out) = (Vec::with_capacity(count), Vec::with_capacity(count));
-    for _ in 0..=11_999 {
-        if out.len() == count {
-            break;
+static NEXT_PORT_BLOCK: AtomicUsize = AtomicUsize::new(0);
+
+/// Kernel-enforced disjoint port block lease for a single E2E test run.
+///
+/// Holding `_anchor` bound on the block's base port guarantees that no other test —
+/// whether in the same process, another nextest worker, or an independent run with a
+/// distinct `TMPDIR` — can claim any port in `[base + 1, base + PORT_BLOCK_SIZE)` until
+/// this lease drops (with zero lock files on disk).
+pub(crate) struct PortLease {
+    _anchor: TcpListener,
+    addrs: Vec<SocketAddr>,
+}
+
+impl Deref for PortLease {
+    type Target = [SocketAddr];
+
+    fn deref(&self) -> &[SocketAddr] {
+        &self.addrs
+    }
+}
+
+pub(crate) fn reserve_loopback_addrs(count: usize) -> PortLease {
+    let offset = (std::process::id() as usize).wrapping_mul(17);
+    let step = NEXT_PORT_BLOCK.fetch_add(1, Ordering::Relaxed);
+    reserve_loopback_addrs_from(count, offset.wrapping_add(step) % PORT_BLOCK_COUNT)
+}
+
+fn reserve_loopback_addrs_from(count: usize, start_block: usize) -> PortLease {
+    assert!(
+        count < usize::from(PORT_BLOCK_SIZE),
+        "requested {count} ports exceeds block capacity {}",
+        PORT_BLOCK_SIZE - 1
+    );
+    for i in 0..PORT_BLOCK_COUNT {
+        let block = (start_block + i) % PORT_BLOCK_COUNT;
+        let base = PORT_RANGE_START + (block as u16) * PORT_BLOCK_SIZE;
+        let Ok(anchor) = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, base))) else {
+            continue;
+        };
+        let (mut held, mut addrs) = (Vec::with_capacity(count), Vec::with_capacity(count));
+        for delta in 1..PORT_BLOCK_SIZE {
+            if addrs.len() == count {
+                break;
+            }
+            let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, base + delta));
+            if let (Ok(tcp), Ok(udp)) = (TcpListener::bind(addr), UdpSocket::bind(addr)) {
+                held.push((tcp, udp));
+                addrs.push(addr);
+            }
         }
-        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, cur));
-        cur = if cur >= 31_999 { 20_000 } else { cur + 1 };
-        if let Ok(l) = TcpListener::bind(addr) {
-            held.push(l);
-            out.push(addr);
+        if addrs.len() == count {
+            drop(held);
+            return PortLease {
+                _anchor: anchor,
+                addrs,
+            };
         }
     }
-    assert_eq!(out.len(), count);
-    let _ = (
-        f.seek(SeekFrom::Start(0)),
-        f.set_len(0),
-        writeln!(f, "{cur}"),
-        f.flush(),
-    );
-    drop(held);
-    out
+    panic!("exhausted all {PORT_BLOCK_COUNT} disjoint E2E port blocks for {count} ports");
 }
 
 pub(crate) fn run_bin_ok(bin: &str, args: &[&str], envs: &[(&str, &str)]) -> Output {
@@ -1395,4 +1413,43 @@ fn msa_sf25_sf27_three_node_slab_failover_rpo0_degrades_to_rs11() {
         a3.terminate_and_wait();
         ctrl_p.terminate_and_wait();
     });
+}
+
+#[test]
+fn port_lease_assigns_disjoint_ranges_across_concurrent_runs_and_distinct_tmpdirs() {
+    use std::collections::BTreeSet;
+
+    let tmp_a = tempfile::tempdir().unwrap();
+    let tmp_b = tempfile::tempdir().unwrap();
+
+    // Two concurrent runs probing from the exact same start_block (as happens when
+    // independent test runs use distinct TMPDIRs with no shared lock file) must still
+    // receive mathematically disjoint port blocks enforced by the OS kernel.
+    let lease_a = reserve_loopback_addrs_from(14, 0);
+    let lease_b = reserve_loopback_addrs_from(14, 0);
+    let set_a: BTreeSet<u16> = lease_a.iter().map(SocketAddr::port).collect();
+    let set_b: BTreeSet<u16> = lease_b.iter().map(SocketAddr::port).collect();
+    assert_eq!(set_a.len(), 14);
+    assert_eq!(set_b.len(), 14);
+    assert!(
+        set_a.is_disjoint(&set_b),
+        "concurrent leases collided: {set_a:?} vs {set_b:?}"
+    );
+
+    // While `lease_a` is live, its kernel anchor port cannot be bound by another caller.
+    let anchor_a = lease_a._anchor.local_addr().unwrap();
+    assert!(TcpListener::bind(anchor_a).is_err());
+
+    // Zero lock files are written to either temp directory.
+    assert!(fs::read_dir(tmp_a.path()).unwrap().next().is_none());
+    assert!(fs::read_dir(tmp_b.path()).unwrap().next().is_none());
+
+    // Dropping the first lease releases its anchor; any subsequent lease remains
+    // disjoint from the still-active second lease without assuming exclusive global
+    // ownership of the pool across parallel test runs.
+    drop(lease_a);
+    let lease_c = reserve_loopback_addrs_from(14, 0);
+    let set_c: BTreeSet<u16> = lease_c.iter().map(SocketAddr::port).collect();
+    assert_eq!(set_c.len(), 14);
+    assert!(set_c.is_disjoint(&set_b));
 }

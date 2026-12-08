@@ -7,8 +7,7 @@ use crate::{
     exec::RdbEngine,
     storage::{
         branch_io::{
-            LogicalMutation, commit_branch_mutations_durable, delete_cow_branch,
-            prune_unpinned_rdb_history, scan_prefix_all,
+            LogicalMutation, delete_cow_branch, prune_unpinned_rdb_history, scan_prefix_all,
         },
         commit_rdb_kv_ops_durable,
         keys::{
@@ -167,7 +166,7 @@ impl RdbEngine {
 
         if pins_active {
             // Active COW branch pin exists: preserve pre-images in `\x82branch_hist/` via
-            // `commit_branch_mutations_durable` and retain TOAST pointers until the branch is dropped!
+            // `commit_ddl_mutations` and retain TOAST pointers until the branch is dropped!
             for prefix in prefixes {
                 loop {
                     let snap = store.snapshot().map_err(RdbError::from_model_error)?;
@@ -187,17 +186,13 @@ impl RdbEngine {
                         .collect();
                     drop(page);
                     drop(snap);
-                    let seq = self.tx_manager.next_ddl_commit_seq();
-                    let outcome = commit_branch_mutations_durable(
+                    let outcome = self.tx_manager.commit_ddl_mutations(
                         store,
                         durability.as_ref(),
-                        seq,
                         None,
-                        seq,
+                        None,
                         &mutations,
-                        &[],
-                    )
-                    .map_err(RdbError::from_model_error)?;
+                    )?;
                     if !outcome.retired_toast_to_release.is_empty() {
                         let _ = self.slab.release_batch(&outcome.retired_toast_to_release);
                     }
@@ -237,17 +232,13 @@ impl RdbEngine {
                     .iter()
                     .map(|(k, _)| LogicalMutation::Delete(k.clone()))
                     .collect();
-                let seq = self.tx_manager.next_ddl_commit_seq();
-                let outcome = commit_branch_mutations_durable(
+                let outcome = self.tx_manager.commit_ddl_mutations(
                     store,
                     durability.as_ref(),
-                    seq,
+                    None,
                     Some(branch_name),
-                    seq,
                     &mutations,
-                    &[],
-                )
-                .map_err(RdbError::from_model_error)?;
+                )?;
                 if !outcome.retired_toast_to_release.is_empty() {
                     let _ = self.slab.release_batch(&outcome.retired_toast_to_release);
                 }

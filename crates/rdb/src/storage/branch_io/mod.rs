@@ -2,12 +2,14 @@
 //! unified onto canonical `crates/branch` (`BranchView`, `View`, `BranchSelector`,
 //! `pin_cache_for_store`, `\x82branch*` / `\x82br/`) with branch-safe TOAST lifecycle.
 
+mod commit_lock;
 mod ops;
 
+pub use commit_lock::{StoreCommitGuard, StoreCommitLock, store_commit_lock};
 pub(crate) use ops::superseded_intra_tx_toast;
 pub use ops::{
-    CommitOutcome, LogicalMutation, RangeScanSpec, commit_branch_mutations,
-    commit_branch_mutations_durable, read_key, scan_prefix_all, visit_prefix_stream,
+    BranchCommitRequest, CommitOutcome, LogicalMutation, RangeScanSpec,
+    commit_branch_mutations_locked, read_key, scan_prefix_all, visit_prefix_stream,
     visit_range_stream,
 };
 
@@ -100,6 +102,8 @@ pub fn create_cow_branch(
 ) -> Result<BranchRef> {
     let branch_id = BranchId::parse(branch_name)?;
     let parent_id = parent_branch.map(BranchId::parse).transpose()?;
+    let store_lock = store_commit_lock(store);
+    let _store_guard = store_lock.lock();
     let now = now_ms();
     let pre_snap = store.snapshot()?;
     let base_main_write_gen = read_main_last_gen_snap(&pre_snap)?.max(base_commit_seq);
@@ -157,6 +161,12 @@ pub fn create_cow_branch(
 /// so subsequent mutations on `main` retain pre-images until unpinned.
 pub fn pin_time_travel_point(store: &Arc<Store>, pin_name: &str, commit_seq: u64) -> Result<()> {
     let bid = BranchId::parse(pin_name)?;
+    let store_lock = store_commit_lock(store);
+    let _store_guard = store_lock.lock();
+    let pre_snap = store.snapshot()?;
+    let main_last_gen = read_main_last_gen_snap(&pre_snap)?.max(commit_seq);
+    drop(pre_snap);
+
     let now = now_ms();
     let pin_key = bkeys::branch_pin_key(commit_seq, &bid);
     let state = State {
@@ -167,6 +177,7 @@ pub fn pin_time_travel_point(store: &Arc<Store>, pin_name: &str, commit_seq: u64
     let encoded_state = state.encode();
     let ts_key = bkeys::branch_ts_key(now, commit_seq);
     let seq_be = commit_seq.to_be_bytes();
+    let main_last_be = main_last_gen.to_be_bytes();
 
     let pin_cache = pin_cache_for_store(store.id());
     pin_cache.note_pin_created();
@@ -174,7 +185,7 @@ pub fn pin_time_travel_point(store: &Arc<Store>, pin_name: &str, commit_seq: u64
         &[
             KvOp::Put(&pin_key, &encoded_state),
             KvOp::Put(&ts_key, &seq_be),
-            KvOp::Put(bkeys::MAIN_LAST_GEN, &seq_be),
+            KvOp::Put(bkeys::MAIN_LAST_GEN, &main_last_be),
         ],
         DEFAULT_KV_COMMIT_TIMEOUT,
     );

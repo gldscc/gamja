@@ -7,7 +7,7 @@ use crate::{
         VectorOpClass,
     },
     storage::{
-        branch_io::{LogicalMutation, commit_branch_mutations_durable, scan_prefix_all},
+        branch_io::{LogicalMutation, scan_prefix_all},
         keys::{encode_order_key, index_entry_key, table_row_prefix},
         tuple::decode_tuple,
     },
@@ -320,17 +320,13 @@ impl RdbEngine {
             mutations.push(LogicalMutation::Put(ik, pk_bytes));
         }
         if !mutations.is_empty() {
-            let seq = self.tx_manager.next_ddl_commit_seq();
-            commit_branch_mutations_durable(
+            self.tx_manager.commit_ddl_mutations(
                 ctx.store,
                 ctx.durability,
-                u64::from(ctx.meta.index_oid),
+                Some(u64::from(ctx.meta.index_oid)),
                 ctx.db.branch_id.as_deref(),
-                seq,
                 &mutations,
-                &[],
-            )
-            .map_err(RdbError::from_model_error)?;
+            )?;
         }
         Ok(())
     }

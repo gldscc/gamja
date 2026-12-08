@@ -15,6 +15,7 @@ use super::*;
 pub(crate) const QUOTA_STRIPES: usize = 64;
 pub(crate) const QUOTA_SK: &str = "counters";
 pub(crate) const MP_PK_INTENT: &str = "intent";
+pub(crate) const MP_PK_CHARGE: &str = "charge";
 pub(crate) const MP_PK_GC: &str = "gc";
 pub(crate) const MP_PK_WEB: &str = "web";
 pub(crate) const MP_PK_TTL: &str = "ttl";
@@ -317,6 +318,28 @@ pub(super) fn load_intent(
         })
         .map_err(error)?;
     resp.item.as_ref().map(decode_item::<Intent>).transpose()
+}
+
+pub(super) fn load_charge_reservation(
+    state: &crate::server::State,
+    id: &str,
+) -> S3Result<Option<Loaded<ChargeReservation>>> {
+    let resp = state
+        .s3_tables
+        .client
+        .tables()
+        .get_item(&GetItemReq {
+            table_id: state.s3_tables.multipart,
+            key: multipart_key(MP_PK_CHARGE, id),
+            consistent_read: true,
+            projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
+        })
+        .map_err(error)?;
+    resp.item
+        .as_ref()
+        .map(decode_item::<ChargeReservation>)
+        .transpose()
 }
 
 pub(super) fn query_multipart_keys(

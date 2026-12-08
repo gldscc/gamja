@@ -197,6 +197,7 @@ fn register_part(
             modified: 1_700_000_000,
             checksums: BTreeMap::new(),
         },
+        refunded: RefundProgress::default(),
     };
     let tid = tables.ensure_table(&s3_parts_spec()).unwrap();
     let (item, _) = build_part_item(upload, &record, 1_800_000_000).unwrap();

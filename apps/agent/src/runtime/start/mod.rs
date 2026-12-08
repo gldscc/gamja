@@ -8,11 +8,29 @@ use super::node::{AgentIdentity, AgentNode, DataPlaneHandles, RuntimeSupervision
 use crate::config::AgentConfig;
 use model::Result;
 use std::time::Duration;
+use transport::PreboundListener;
 
 impl AgentNode {
     /// Open local storage without implicit formatting, enroll/load mTLS credentials, mount all
     /// owner services onto a single `:7000` multiplexed listener, and start `:9090` probes/metrics.
     pub fn start(config: AgentConfig) -> Result<Self> {
+        Self::start_internal(config, None)
+    }
+
+    /// Start an agent using a pre-bound RPC listener so callers can register peer addresses
+    /// before startup without a bind-drop-rebind TOCTOU race.
+    pub fn start_with_listener(
+        mut config: AgentConfig,
+        listener: PreboundListener,
+    ) -> Result<Self> {
+        config.network.rpc_bind = listener.addr();
+        Self::start_internal(config, Some(listener))
+    }
+
+    fn start_internal(
+        config: AgentConfig,
+        prebound_listener: Option<PreboundListener>,
+    ) -> Result<Self> {
         let mut storage = storage::open_storage_plane(&config)?;
         let (data, mux_services) = services::init_data_services(&config, &storage)?;
         let (repl_shield, mux_services) =
@@ -23,6 +41,7 @@ impl AgentNode {
             &data,
             &repl_shield,
             mux_services,
+            prebound_listener,
         )?;
         let workers = runtime::spawn_background_workers(&config, &storage, &data, &repl_shield)?;
 

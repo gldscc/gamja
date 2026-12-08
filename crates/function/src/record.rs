@@ -13,6 +13,15 @@ use std::{collections::BTreeMap, fmt, str::FromStr};
 
 /// Wire name of the mutable, unpublished version.
 pub const LATEST: &str = "$LATEST";
+/// Default async retry attempts when no `EventInvokeConfig` is set.
+pub const DEFAULT_MAX_RETRY_ATTEMPTS: u32 = 2;
+/// Maximum allowed `MaximumRetryAttempts`.
+pub const MAX_RETRY_ATTEMPTS: u32 = 2;
+/// Minimum allowed `MaximumEventAgeInSeconds`.
+pub const MIN_EVENT_AGE_SECS: u32 = 60;
+/// Maximum and default allowed `MaximumEventAgeInSeconds` (6 hours).
+pub const MAX_EVENT_AGE_SECS: u32 = 21_600;
+pub const DEFAULT_MAX_EVENT_AGE_SECS: u32 = MAX_EVENT_AGE_SECS;
 
 /// `$LATEST` or a published version number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -145,6 +154,58 @@ pub struct AliasRecord {
     pub target: VersionRef,
     pub description: String,
     pub revision_id: String,
+}
+
+/// Destination ARN target for async invocation `OnSuccess` or `OnFailure`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
+pub struct DestinationTarget {
+    pub destination: String,
+}
+
+/// Async invocation destination configuration.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
+pub struct DestinationConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_success: Option<DestinationTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_failure: Option<DestinationTarget>,
+}
+
+/// Per-qualifier asynchronous invocation configuration, keyed by `(namespace/function_name, qualifier)`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventInvokeConfigRecord {
+    pub namespace: String,
+    pub function_name: String,
+    /// `"$LATEST"`, published version number, or alias name.
+    pub qualifier: String,
+    pub maximum_retry_attempts: u32,
+    pub maximum_event_age_in_seconds: u32,
+    pub destination_config: DestinationConfig,
+    pub revision_id: String,
+    pub last_modified_ms: u64,
+}
+
+impl EventInvokeConfigRecord {
+    pub fn check_revision(&self, expected: &str) -> LambdaResult<()> {
+        check_revision(&self.revision_id, expected)
+    }
+}
+
+/// Durable envelope enqueued into `_gamja.lambda.async` for `InvocationType=Event`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AsyncInvocationEnvelope {
+    pub request_id: String,
+    pub namespace: String,
+    pub function_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qualifier: Option<String>,
+    /// Validated UTF-8 JSON event payload (`<= 256 KiB`).
+    pub payload: String,
+    pub enqueued_at_ms: u64,
+    #[serde(default)]
+    pub attempt: u32,
 }
 
 /// Replacement `$LATEST` code.

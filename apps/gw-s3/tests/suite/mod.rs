@@ -8,8 +8,8 @@ use contracts::{
     containers::{Container, Create, Directory, Kind as ContainerKind},
     events::CloudEvent,
     table::{
-        PartitionDirectoryPort, PlatformTableClient, PlatformTableEnsurePort, PutItemReq,
-        ReturnValues, TablePort, platform_specs::shield_quarantine_spec,
+        PartitionDirectoryPort, PlatformTableClient, PlatformTableEnsurePort, TablePort,
+        platform_specs::shield_quarantine_spec,
     },
     test_support::{MemObjects, MemTable},
 };
@@ -460,12 +460,10 @@ impl Harness {
     ) -> Result<()> {
         let tid = PlatformTableClient::from_unified(Arc::clone(&self.tables))
             .ensure_table(&shield_quarantine_spec())?;
-        self.tables.put_item(&PutItemReq {
-            table_id: tid,
-            item: contracts::shield::quarantine_record_item(item, None)?,
-            condition: None,
-            return_values: ReturnValues::None,
-        })?;
+        self.tables
+            .transact_write(&contracts::shield::put_quarantine_record_transact(
+                tid, item, None,
+            )?)?;
         Ok(())
     }
     async fn call(

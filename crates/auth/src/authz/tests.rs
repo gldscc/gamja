@@ -1109,11 +1109,8 @@ async fn web_identity_oidc_tags_300s_ttl_dual_arn_tag_session_and_sigv4_chaining
 
 #[test]
 fn bootstrap_yaml_idempotent_with_epoch_stamping() -> Result<()> {
-    let tmp_path = std::env::temp_dir().join(format!(
-        "gamja_authz_bootstrap_{}_{}.yaml",
-        std::process::id(),
-        model::time::now_ms()
-    ));
+    let tmp_dir = tempfile::tempdir()?;
+    let tmp_path = tmp_dir.path().join("authz_bootstrap.yaml");
     model::fs::atomic_write(
         &tmp_path,
         br#"
@@ -1146,7 +1143,6 @@ roles:
     let store = AuthzStore::new(mem_tables(), AuthzQuotas::default())?;
     let r1 = bootstrap_from_file(&store, &tmp_path)?;
     let r2 = bootstrap_from_file(&store, &tmp_path)?;
-    let _ = std::fs::remove_file(&tmp_path);
     assert!(r1.epoch > 0);
     assert!(r2.epoch > r1.epoch);
     assert_eq!(store.namespace_count()?, 1);
