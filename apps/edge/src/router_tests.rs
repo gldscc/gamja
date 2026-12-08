@@ -310,13 +310,16 @@ fn data_role_routes_all_data_services_and_denies_control() {
     );
     for (m, p) in [
         ("POST", "/sts"),
+        ("GET", "/verify-email"),
         ("GET", "/.well-known/openid-configuration"),
         ("POST", "/oauth/token"),
+        ("POST", "/oauth2/token"),
         ("GET", "/v1/secret/data/db"),
         ("POST", "/v1/auth/kubernetes/login"),
         ("POST", "/v1/auth/jwt/login"),
         ("POST", "/v1/pki/issue/web"),
         ("POST", "/v1/ssh/sign/ops"),
+        ("POST", "/v1/idp/email/send-verification"),
         ("POST", "/v1/idp/email/verify"),
     ] {
         assert_eq!(

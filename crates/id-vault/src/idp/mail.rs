@@ -7,7 +7,7 @@ use crate::{
     tables::VaultStore,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use contracts::ssrf::{is_loopback_ip, is_obfuscated_numeric_host, verify_resolved_ip};
+use contracts::ssrf::{is_loopback_ip, is_obfuscated_numeric_host};
 use model::{Error, Result, time::now_ms};
 use parking_lot::Mutex;
 use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
@@ -320,33 +320,35 @@ fn webpki_tls_config() -> Result<Arc<ClientConfig>> {
     Ok(Arc::new(cfg))
 }
 
+const MAX_SMTP_LINE_BYTES: usize = 4096;
+const MAX_SMTP_REPLY_LINES: usize = 64;
+const MAX_SMTP_REPLY_BYTES: usize = 32 * 1024;
+
 async fn resolve_smtp_addr(host: &str, port: u16, allow_loopback: bool) -> Result<SocketAddr> {
     if is_obfuscated_numeric_host(host) {
         return Err(Error::InvalidArgument(
             "obfuscated SMTP host rejected".into(),
         ));
     }
-    let mut addrs = tokio::net::lookup_host((host, port))
+    let resolver = transport::http_client::SsrfSafeResolver::new(allow_loopback);
+    let addrs = transport::http_client::HostResolver::resolve(&resolver, host, port, true)
         .await
-        .map_err(Error::Io)?;
-    if let Some(addr) = addrs.next() {
-        verify_resolved_ip(addr.ip(), true, allow_loopback)?;
-        return Ok(addr);
-    }
-    Err(Error::Io(std::io::Error::new(
-        std::io::ErrorKind::NotFound,
-        "SMTP host resolved to no addresses",
-    )))
+        .map_err(|_| Error::Unauthorized)?;
+    addrs.into_iter().next().ok_or_else(|| {
+        Error::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "SMTP host resolved to no addresses",
+        ))
+    })
 }
 
-async fn read_smtp_reply<R: AsyncRead + Unpin>(
+async fn read_bounded_smtp_line<R: AsyncRead + Unpin>(
     reader: &mut BufReader<R>,
-    expected_prefix: &str,
-) -> Result<String> {
-    let mut full = String::new();
+    deadline: tokio::time::Instant,
+) -> Result<Option<String>> {
+    let mut buf = Vec::new();
     loop {
-        let mut line = String::new();
-        let n = tokio::time::timeout(SMTP_TIMEOUT, reader.read_line(&mut line))
+        let avail = tokio::time::timeout_at(deadline, reader.fill_buf())
             .await
             .map_err(|_| {
                 Error::Io(std::io::Error::new(
@@ -355,21 +357,74 @@ async fn read_smtp_reply<R: AsyncRead + Unpin>(
                 ))
             })?
             .map_err(Error::Io)?;
-        if n == 0 {
+        if avail.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if buf.len().saturating_add(take) > MAX_SMTP_LINE_BYTES {
+                return Err(Error::InvalidArgument(
+                    "SMTP response line exceeds limit".into(),
+                ));
+            }
+            buf.extend_from_slice(&avail[..take]);
+            reader.consume(take);
+            break;
+        }
+        let len = avail.len();
+        if buf.len().saturating_add(len) > MAX_SMTP_LINE_BYTES {
+            return Err(Error::InvalidArgument(
+                "SMTP response line exceeds limit".into(),
+            ));
+        }
+        buf.extend_from_slice(avail);
+        reader.consume(len);
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|_| Error::InvalidArgument("non-UTF8 SMTP response".into()))
+}
+
+pub(crate) async fn read_smtp_reply<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+    expected_prefix: &str,
+) -> Result<String> {
+    read_smtp_reply_with_timeout(reader, expected_prefix, SMTP_TIMEOUT).await
+}
+
+pub(crate) async fn read_smtp_reply_with_timeout<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+    expected_prefix: &str,
+    timeout: Duration,
+) -> Result<String> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut full = String::new();
+    for _ in 0..MAX_SMTP_REPLY_LINES {
+        let Some(line) = read_bounded_smtp_line(reader, deadline).await? else {
             return Err(Error::Io(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
                 "SMTP peer closed connection",
             )));
+        };
+        if full.len().saturating_add(line.len()) > MAX_SMTP_REPLY_BYTES {
+            return Err(Error::InvalidArgument(
+                "SMTP response exceeds size limit".into(),
+            ));
         }
         full.push_str(&line);
         if line.len() < 4 || line.as_bytes()[3] == b' ' {
-            break;
+            if !full.starts_with(expected_prefix) {
+                return Err(Error::backend_message("SMTP server rejected command"));
+            }
+            return Ok(full);
         }
     }
-    if !full.starts_with(expected_prefix) {
-        return Err(Error::backend_message("SMTP server rejected command"));
-    }
-    Ok(full)
+    Err(Error::InvalidArgument(
+        "SMTP response exceeds line limit".into(),
+    ))
 }
 
 async fn send_smtp_commands<S: AsyncRead + AsyncWrite + Unpin>(
@@ -455,19 +510,7 @@ impl MailSender for SmtpTlsSender {
                 .await
                 .map_err(Error::Io)?;
             let mut reader = BufReader::new(tls_stream);
-            let mut greeting = String::new();
-            tokio::time::timeout(SMTP_TIMEOUT, reader.read_line(&mut greeting))
-                .await
-                .map_err(|_| {
-                    Error::Io(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "SMTP greeting",
-                    ))
-                })?
-                .map_err(Error::Io)?;
-            if !greeting.starts_with("220") {
-                return Err(Error::backend_message("SMTP TLS greeting rejected"));
-            }
+            read_smtp_reply(&mut reader, "220").await?;
             return send_smtp_commands(reader.into_inner(), self, msg, true).await;
         }
 
@@ -514,7 +557,9 @@ impl HttpWebhookMailSender {
             connect_timeout: Duration::from_secs(5),
             request_timeout: Duration::from_secs(10),
             max_response_bytes: 256 * 1024,
-            resolver: None,
+            resolver: Some(Arc::new(transport::http_client::SsrfSafeResolver::new(
+                allow_loopback,
+            ))),
             ..HttpClientConfig::default()
         };
         let client = HttpClient::new(cfg)?;

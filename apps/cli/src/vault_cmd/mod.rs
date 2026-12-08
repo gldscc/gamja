@@ -42,7 +42,7 @@ pub fn run(args: &[OsString], format: OutputFormat) -> Result<()> {
 }
 
 fn usage() -> &'static str {
-    "Usage:\n  gamja vault init [--threshold <k>] [--shares <n>] [--addr <url>]\n  gamja vault unseal <idx:b64_share> [--addr <url>]\n  gamja vault login [--role <role> --jwt <token> | --username <u> --password <p>] [--no-save] [--addr <url>]\n  gamja vault get <path> [--key <field>] [--addr <url>] [--token <tok>]\n  gamja vault put <path> <k=v>... [--json <json>] [--addr <url>] [--token <tok>]\n  gamja vault run --path <path> [--path <path>...] [--addr <url>] [--token <tok>] -- <cmd> [args...]"
+    "Usage:\n  gamja vault init [--threshold <k>] [--shares <n>] [--addr <url>] [--token <tok>]\n  gamja vault unseal <idx:b64_share> [--addr <url>] [--token <tok>]\n  gamja vault login [--role <role> --jwt <token> | --username <u> --password <p>] [--no-save] [--addr <url>]\n  gamja vault get <path> [--key <field>] [--addr <url>] [--token <tok>]\n  gamja vault put <path> <k=v>... [--json <json>] [--addr <url>] [--token <tok>]\n  gamja vault run --path <path> [--path <path>...] [--addr <url>] [--token <tok>] -- <cmd> [args...]"
 }
 
 #[derive(Default)]
@@ -144,10 +144,11 @@ fn cmd_init(args: &[OsString], format: OutputFormat) -> Result<()> {
         }
         i += 1;
     }
+    let token = opts.resolve_token()?;
     let url = format!("{}/v1/sys/init", opts.resolve_addr());
     let resp = http_post_json(
         &url,
-        &[],
+        &[("X-Vault-Token", token.as_str())],
         &json!({ "secret_threshold": threshold, "secret_shares": shares }),
         HTTP_TIMEOUT,
     )?;
@@ -182,8 +183,14 @@ fn cmd_unseal(args: &[OsString], format: OutputFormat) -> Result<()> {
     }
     let key = share_key
         .ok_or_else(|| Error::InvalidArgument("unseal requires <idx:b64_share>".into()))?;
+    let token = opts.resolve_token()?;
     let url = format!("{}/v1/sys/unseal", opts.resolve_addr());
-    let resp = http_post_json(&url, &[], &json!({ "key": key }), HTTP_TIMEOUT)?;
+    let resp = http_post_json(
+        &url,
+        &[("X-Vault-Token", token.as_str())],
+        &json!({ "key": key }),
+        HTTP_TIMEOUT,
+    )?;
     let val = parse_vault_json_resp(&resp)?;
     print_value(&val, format)
 }
@@ -518,63 +525,4 @@ fn req_text<'a>(raw: Option<&'a OsString>, flag: &str) -> Result<&'a str> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::{
-        io::{Read, Write},
-        net::TcpListener,
-        thread,
-    };
-
-    #[test]
-    fn vault_run_injects_secrets_zero_disk_into_child_env() {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock vault");
-        let port = listener.local_addr().expect("addr").port();
-        let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept");
-            let mut buf = [0u8; 2048];
-            let n = stream.read(&mut buf).expect("read req");
-            let req = String::from_utf8_lossy(&buf[..n]);
-            assert!(req.contains("GET /v1/secret/data/app/db HTTP/1.1"), "{req}");
-            assert!(
-                req.to_ascii_lowercase()
-                    .contains("x-vault-token: tok-zero-disk"),
-                "{req}"
-            );
-            let body = r#"{"data":{"data":{"DB_PASS":"s3cr3t-pass","DB_PORT":5432}}}"#;
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            stream.write_all(resp.as_bytes()).expect("write resp");
-        });
-
-        let args = [
-            "--addr",
-            &format!("http://127.0.0.1:{port}"),
-            "--token",
-            "tok-zero-disk",
-            "--path",
-            "app/db",
-            "--",
-            "/bin/sh",
-            "-c",
-            "test \"$DB_PASS\" = \"s3cr3t-pass\" && test \"$DB_PORT\" = \"5432\"",
-        ]
-        .into_iter()
-        .map(OsString::from)
-        .collect::<Vec<_>>();
-
-        cmd_run(&args).expect("vault run child succeeded with injected env");
-        server.join().expect("server thread");
-    }
-
-    #[test]
-    fn vault_put_and_get_reject_missing_args() {
-        let err = cmd_put(&[OsString::from("app/db")], OutputFormat::Json).unwrap_err();
-        assert!(matches!(err, Error::InvalidArgument(_)));
-        let err = cmd_run(&[OsString::from("--path"), OsString::from("a")]).unwrap_err();
-        assert!(matches!(err, Error::InvalidArgument(_)));
-    }
-}
+mod tests;

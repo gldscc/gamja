@@ -370,6 +370,12 @@ def check_helm_id_vault(bin_dir: Path):
     ing = enabled_by_id[("Ingress", "test-gamja")]["spec"]
     if "test-gamja-id-vault" not in json.dumps(ing):
         raise SystemExit("Helm Ingress must route ingress.idVaultHost to test-gamja-id-vault")
+    id_rule = next((r for r in ing["rules"] if r.get("host") == "id.gamja.example.invalid"), None)
+    if id_rule is None:
+        raise SystemExit("Helm Ingress missing rule for ingress.idVaultHost")
+    id_paths = {(p["path"], p["pathType"]) for p in id_rule["http"]["paths"]}
+    if ("/verify-email", "Exact") not in id_paths or ("/v1/idp/email/", "Prefix") not in id_paths:
+        raise SystemExit(f"Helm Ingress idVaultHost must expose /verify-email (Exact) and /v1/idp/email/ (Prefix), got {id_paths}")
     enabled_cm = next(d["data"] for d in enabled_docs if d["kind"] == "ConfigMap" and d["metadata"]["name"].endswith("-config"))
     if "data_dir" in enabled_cm["id-vault.toml"]:
         raise SystemExit("Helm id-vault.toml must use cluster BootstrapConfig, never standalone data_dir")

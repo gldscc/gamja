@@ -155,6 +155,51 @@ impl VaultStore {
         Ok(())
     }
 
+    pub fn put_json_if<T: Serialize>(
+        &self,
+        table_id: TableId,
+        pk: &str,
+        sk: &str,
+        value: &T,
+        condition: ConditionExpr,
+        extra: impl FnOnce(&mut Item),
+    ) -> Result<()> {
+        let json = serde_json::to_string(value).map_err(Error::backend)?;
+        let mut item = BTreeMap::new();
+        item.insert("pk".to_owned(), AttributeValue::S(pk.to_owned()));
+        item.insert("sk".to_owned(), AttributeValue::S(sk.to_owned()));
+        item.insert("payload".to_owned(), AttributeValue::S(json));
+        extra(&mut item);
+        let req = PutItemReq {
+            table_id,
+            item,
+            condition: Some(condition),
+            return_values: ReturnValues::None,
+        };
+        req.validate_with_limit(MAX_PLATFORM_ITEM_BYTES)?;
+        self.table.put_item(&req)?;
+        Ok(())
+    }
+
+    pub fn delete_item_if_returning_old<T: DeserializeOwned>(
+        &self,
+        table_id: TableId,
+        pk: &str,
+        sk: &str,
+        condition: ConditionExpr,
+    ) -> Result<Option<T>> {
+        let resp = self.table.delete_item(&DeleteItemReq {
+            table_id,
+            key: TableKey {
+                pk: KeyScalar::String(pk.to_owned()),
+                sk: Some(KeyScalar::String(sk.to_owned())),
+            },
+            condition: Some(condition),
+            return_values: ReturnValues::AllOld,
+        })?;
+        resp.attributes.as_ref().map(decode_payload).transpose()
+    }
+
     pub fn get_item(&self, table_id: TableId, pk: &str, sk: &str) -> Result<Option<Item>> {
         let resp = self.table.get_item(&GetItemReq {
             table_id,
@@ -179,6 +224,24 @@ impl VaultStore {
             return Ok(None);
         };
         decode_payload(&item).map(Some)
+    }
+
+    pub fn get_json_with_raw<T: DeserializeOwned>(
+        &self,
+        table_id: TableId,
+        pk: &str,
+        sk: &str,
+    ) -> Result<Option<(T, String)>> {
+        let Some(item) = self.get_item(table_id, pk, sk)? else {
+            return Ok(None);
+        };
+        let raw = match item.get("payload") {
+            Some(AttributeValue::S(s)) => s.clone(),
+            _ => return Err(Error::corruption("missing JSON payload attribute")),
+        };
+        let decoded = serde_json::from_str(&raw)
+            .map_err(|e| Error::corruption(format!("corrupt JSON payload: {e}")))?;
+        Ok(Some((decoded, raw)))
     }
 
     pub fn delete_item(&self, table_id: TableId, pk: &str, sk: &str) -> Result<()> {

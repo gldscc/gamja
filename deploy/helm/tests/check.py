@@ -480,6 +480,14 @@ def main():
     assert backend_services == {
         "test-gamja-console", "test-gamja-gw-s3", "test-gamja-gw-registry", "test-gamja-gw-webdav", "test-gamja-gw-table", "test-gamja-gw-sqs", "test-gamja-gw-function", "test-gamja-gw-rdb", "test-gamja-id-vault",
     }
+    id_vault_rule = next(r for r in ing["rules"] if r["host"] == "id.gamja.example.com")
+    id_vault_paths = {(p["path"], p["pathType"]) for p in id_vault_rule["http"]["paths"]}
+    assert ("/verify-email", "Exact") in id_vault_paths, id_vault_paths
+    assert ("/v1/idp/email/", "Prefix") in id_vault_paths, id_vault_paths
+    assert not any(
+        p.startswith("/v1/sys") or p in ("/v1/idp/", "/v1/idp/users", "/v1/idp/settings/")
+        for p, _ in id_vault_paths
+    ), id_vault_paths
     # Verify 2-Zone NetworkPolicy: agent-internal NEVER allows ingress-system!
     agent_np = one(production, "NetworkPolicy", suffix="-agent-internal")["spec"]
     assert all(

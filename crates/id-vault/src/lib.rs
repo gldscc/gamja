@@ -76,6 +76,7 @@ pub struct IdVaultService {
     pub secrets: Arc<SecretsManager>,
     pub kms: Arc<KmsService>,
     pub pki_ssh: Arc<PkiSshService>,
+    pub password_guard: Arc<idp::password_guard::PasswordGuard>,
     pub admin_token: Option<Zeroizing<String>>,
     pub ready_flag: Arc<AtomicBool>,
 }
@@ -148,6 +149,7 @@ impl IdVaultService {
             secrets,
             kms,
             pki_ssh,
+            password_guard: Arc::new(idp::password_guard::PasswordGuard::default()),
             admin_token: cfg.admin_token,
             ready_flag: Arc::new(AtomicBool::new(true)),
         })
@@ -175,3 +177,9 @@ impl IdVaultService {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_security;
+#[cfg(test)]
+mod tests_security_round2;
+#[cfg(test)]
+mod tests_verify_email;

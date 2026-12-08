@@ -143,7 +143,42 @@ spec:
     - host: {{ .Values.ingress.idVaultHost | quote }}
       http:
         paths:
-          - path: /
+          # Only expose public OIDC/OAuth2/STS and self-service email verification endpoints
+          # on public ingress. Vault lifecycle (/v1/sys/*, including /v1/sys/init, /v1/sys/seal)
+          # and IdP directory/settings management (/v1/idp/tenants, /v1/idp/users, /v1/idp/groups,
+          # /v1/idp/clients, /v1/idp/settings/*, /v1/idp/jwks/rotate, /v1/idp/simulate-token)
+          # remain internal-only behind the cluster service.
+          - path: /.well-known/
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ $fullname }}-id-vault
+                port: {name: http}
+          - path: /oauth2/
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ $fullname }}-id-vault
+                port: {name: http}
+          - path: /sts
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ $fullname }}-id-vault
+                port: {name: http}
+          - path: /v1/auth/
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ $fullname }}-id-vault
+                port: {name: http}
+          - path: /verify-email
+            pathType: Exact
+            backend:
+              service:
+                name: {{ $fullname }}-id-vault
+                port: {name: http}
+          - path: /v1/idp/email/
             pathType: Prefix
             backend:
               service:

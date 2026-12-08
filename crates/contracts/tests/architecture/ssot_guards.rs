@@ -3055,6 +3055,10 @@ fn wave7f_track2_k8s_enroll_and_deploy_guards() {
         "{caddy_rel} must route to gamja-id:8084"
     );
     assert!(
+        caddy.contains("/verify-email") && caddy.contains("/v1/idp/email/*"),
+        "{caddy_rel} must route /verify-email and /v1/idp/email/* to gamja-id:8084"
+    );
+    assert!(
         !caddy.contains("header X-Amz-Target *")
             && !caddy.contains("@table_vec")
             && !caddy.contains("/v1/tables/*"),

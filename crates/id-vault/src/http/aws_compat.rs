@@ -215,17 +215,21 @@ fn handle_vault_jwt_login(svc: &IdVaultService, body: &Bytes) -> Result<Value> {
         .get("role")
         .and_then(Value::as_str)
         .ok_or_else(|| Error::InvalidArgument("missing role".into()))?;
-    let tenant = v.get("tenant").and_then(Value::as_str).unwrap_or("default");
     let claims = svc.idp.verify_access_token(jwt)?;
+    if let Some(req_tenant) = v.get("tenant").and_then(Value::as_str)
+        && req_tenant != claims.tenant
+    {
+        return Err(Error::Unauthorized);
+    }
     let resp = svc
         .idp
-        .token_exchange(jwt, role_name, "openid profile email")?;
+        .mint_vault_role_token(&svc.iam, jwt, role_name, "openid profile email")?;
     Ok(json!({
         "auth": {
             "client_token": resp.access_token,
             "lease_duration": resp.expires_in,
-            "renewable": true,
-            "metadata": { "role": role_name, "tenant": tenant, "sub": claims.sub }
+            "renewable": false,
+            "metadata": { "role": role_name, "tenant": claims.tenant, "sub": claims.sub }
         }
     }))
 }
@@ -274,28 +278,38 @@ async fn authenticate_sigv4_or_bearer(
         return verify_sigv4(svc, ctx, services).await;
     }
     let tok = bearer_or_vault_token(ctx.headers).ok_or(Error::Unauthorized)?;
-    let claims = svc.idp.verify_access_token(tok)?;
-    let mut tags = BTreeMap::new();
-    let mut trans = Vec::new();
-    if let Some(aws_tags) = &claims.aws_tags {
-        for (k, vals) in &aws_tags.principal_tags {
-            if let Some(first) = vals.first() {
-                tags.insert(k.clone(), first.clone());
-            }
-        }
-        trans = aws_tags.transitive_tag_keys.clone();
+    let claims = svc.idp.verify_vault_bearer_token(tok)?;
+    let role_name = claims
+        .vault_role
+        .as_deref()
+        .filter(|r| !r.is_empty())
+        .ok_or(Error::Unauthorized)?;
+    let user = svc
+        .dir
+        .get_user(&claims.tenant, &claims.sub)?
+        .ok_or(Error::Unauthorized)?;
+    if user.status != crate::idp::UserStatus::Active {
+        return Err(Error::Unauthorized);
     }
+    let role_arn =
+        crate::idp::vault_token::evaluate_vault_role_trust(&svc.iam, &claims, role_name)?;
+    let (tags, trans) = crate::idp::vault_token::extract_effective_tags(&claims);
+    let source_aud = claims.source_aud.clone().ok_or(Error::Unauthorized)?;
+    let session_name = format!("vault-jwt-{}", claims.sub);
     let principal = mint_principal(AuthenticatedPrincipalSpec {
         kind: PrincipalKind::RoleSession,
-        arn: format!("arn:gamja:oidc::{}:sub/{}", claims.tenant, claims.sub),
+        arn: format!(
+            "arn:gamja:sts::{}:assumed-role/{role_name}/{session_name}",
+            claims.tenant
+        ),
         namespace: claims.tenant.clone(),
         userid: claims.sub.clone(),
-        role_name: Some(claims.aud.clone()),
-        role_session_name: None,
+        role_name: Some(role_name.to_owned()),
+        role_session_name: Some(session_name),
         source_identity: None,
         issuer: Some(claims.iss),
         sub: Some(claims.sub),
-        aud: vec![claims.aud],
+        aud: vec![source_aud],
         tags,
         transitive_tag_keys: trans,
         claims: BTreeMap::new(),
@@ -311,7 +325,7 @@ async fn authenticate_sigv4_or_bearer(
     Ok(VerifiedCaller {
         account_id: account_for_ns(&claims.tenant),
         principal,
-        role_arn: None,
+        role_arn: Some(role_arn),
         inline_policy_json: None,
         session_policy_json: None,
         email_verified: claims.email_verified,

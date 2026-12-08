@@ -205,15 +205,23 @@ impl contracts::slab::SlabPort for TestMemSlab {
     }
 }
 
-struct TestVaultHandle {
+pub(crate) struct TestVaultHandle {
     _dir: TempDir,
-    engine: Arc<TableEngine>,
-    svc: Arc<IdVaultService>,
-    mail: Arc<InMemoryMailSender>,
+    pub(crate) engine: Arc<TableEngine>,
+    pub(crate) svc: Arc<IdVaultService>,
+    pub(crate) mail: Arc<InMemoryMailSender>,
     platform_tables: PlatformTableClient,
 }
 
-async fn open_test_vault(unseal: Arc<dyn UnsealProvider>) -> Result<TestVaultHandle> {
+pub(crate) async fn open_test_vault(unseal: Arc<dyn UnsealProvider>) -> Result<TestVaultHandle> {
+    open_test_vault_with_proxy(unseal, Vec::new(), None).await
+}
+
+pub(crate) async fn open_test_vault_with_proxy(
+    unseal: Arc<dyn UnsealProvider>,
+    trusted_proxy_ips: Vec<std::net::IpAddr>,
+    password_guard_cfg: Option<crate::idp::password_guard::PasswordGuardConfig>,
+) -> Result<TestVaultHandle> {
     let dir = tempfile::tempdir()?;
     let img = dir.path().join("vol.img");
     let group = Group::create_image(&img, 64 * 1024 * 1024)?;
@@ -232,10 +240,11 @@ async fn open_test_vault(unseal: Arc<dyn UnsealProvider>) -> Result<TestVaultHan
     );
     let mut auth_cfg = AuthConfig::new("https://id.gamja.test")?;
     auth_cfg.authz.security_max_staleness_secs = 3600;
+    auth_cfg.network.trusted_proxy_ips = trusted_proxy_ips;
     let authority = Authority::new(platform_tables.clone(), auth_cfg).await?;
     let vstore = VaultStore::new(table_port, ids);
     let mail = Arc::new(InMemoryMailSender::default());
-    let svc = IdVaultService::new(
+    let mut svc = IdVaultService::new(
         vstore,
         authority,
         unseal,
@@ -247,6 +256,11 @@ async fn open_test_vault(unseal: Arc<dyn UnsealProvider>) -> Result<TestVaultHan
         },
         Some(mail.clone()),
     );
+    if let Some(pw_cfg) = password_guard_cfg {
+        let mut cloned = (*svc).clone();
+        cloned.password_guard = Arc::new(crate::idp::password_guard::PasswordGuard::new(pw_cfg));
+        svc = Arc::new(cloned);
+    }
     Ok(TestVaultHandle {
         _dir: dir,
         engine,
@@ -865,10 +879,13 @@ async fn sts_secrets_kms_pki_ssh_and_audit_chain() -> Result<()> {
         true
     );
 
-    // RFC 8693 token exchange targeting role + Dynamic SSH CA via Bearer token + PKI via SigV4
-    let role_tok = svc
-        .idp
-        .token_exchange(&oidc_tok.access_token, "PlatformAdmin", "openid")?;
+    // Vault role token exchange (trust-policy evaluated) + Dynamic SSH CA via Bearer token + PKI via SigV4
+    let role_tok = svc.idp.mint_vault_role_token(
+        &svc.iam,
+        &oidc_tok.access_token,
+        "PlatformAdmin",
+        "openid",
+    )?;
     let mut bhdr = HeaderMap::new();
     bhdr.insert(
         "authorization",

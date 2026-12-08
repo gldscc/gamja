@@ -249,3 +249,14 @@ pub mod lambda {
     pub const DELETE_EVENT_SOURCE_MAPPING: &str = "lambda:DeleteEventSourceMapping";
     pub const LIST_EVENT_SOURCE_MAPPINGS: &str = "lambda:ListEventSourceMappings";
 }
+
+/// Canonical IAM directory and identity management action identifiers.
+pub mod iam {
+    pub const ALL: &str = "iam:*";
+    pub const CREATE_USER: &str = "iam:CreateUser";
+    pub const CREATE_GROUP: &str = "iam:CreateGroup";
+    pub const ADD_USER_TO_GROUP: &str = "iam:AddUserToGroup";
+    pub const CREATE_OAUTH_CLIENT: &str = "iam:CreateOAuthClient";
+    pub const MANAGE_EMAIL_SETTINGS: &str = "iam:ManageEmailSettings";
+    pub const SIMULATE_PRINCIPAL_POLICY: &str = "iam:SimulatePrincipalPolicy";
+}
