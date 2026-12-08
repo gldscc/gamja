@@ -1,0 +1,322 @@
+//! Event Source Mapping (ESM) control-plane CRUD and function-deletion hygiene.
+
+use super::{COMMIT_ATTEMPTS, FunctionService, next_marker, update_in_progress};
+use crate::{
+    aws::{
+        error::{FunctionError, FunctionResult},
+        esm_router::EsmListFilter,
+        esm_types::{
+            CreateEventSourceMappingRequest, EventSourceMappingConfiguration,
+            ListEventSourceMappingsResponse, UpdateEventSourceMappingRequest,
+            normalize_response_types, validate_esm_bounds,
+        },
+        validation::{FunctionTarget, function_arn},
+    },
+    esm::record::{
+        DEFAULT_ESM_BATCH_SIZE, ESM_RESULT_FUNCTION_NOT_FOUND, ESM_RESULT_NO_RECORDS,
+        ESM_STATE_REASON_FUNCTION_DELETED, ESM_STATE_REASON_USER, EventSourceMappingRecord,
+        EventSourceMappingState,
+    },
+    ports::{CodeBundleStore, EsmListQuery, FunctionMetadataStore, FunctionRuntime},
+};
+use model::time::now_ms;
+
+impl<M, C, R> FunctionService<M, C, R>
+where
+    M: FunctionMetadataStore,
+    C: CodeBundleStore,
+    R: FunctionRuntime,
+{
+    pub fn metadata(&self) -> &M {
+        &self.metadata
+    }
+
+    pub(crate) async fn create_event_source_mapping(
+        &self,
+        ns: &str,
+        source_arn: String,
+        target: FunctionTarget,
+        request: CreateEventSourceMappingRequest,
+    ) -> FunctionResult<EventSourceMappingConfiguration> {
+        let enabled = request.enabled.unwrap_or(true);
+        let batch_size = request.batch_size.unwrap_or(DEFAULT_ESM_BATCH_SIZE);
+        let batching_window = request.maximum_batching_window_in_seconds.unwrap_or(0);
+        let max_concurrency = request
+            .scaling_config
+            .as_ref()
+            .and_then(|cfg| cfg.maximum_concurrency);
+        validate_esm_bounds(batch_size, batching_window, max_concurrency)?;
+        let response_types = normalize_response_types(request.function_response_types);
+
+        // Verify target function (and qualifier, if any) exists.
+        self.resolve(ns, &target).await?;
+
+        let fn_arn = function_arn(
+            &self.region,
+            ns,
+            &target.name,
+            target
+                .qualifier
+                .as_ref()
+                .map(|q| q as &dyn std::fmt::Display),
+        );
+        let state = if enabled {
+            EventSourceMappingState::Enabled
+        } else {
+            EventSourceMappingState::Disabled
+        };
+        let record = EventSourceMappingRecord {
+            uuid: crate::new_uuid_v4()?,
+            namespace: ns.to_owned(),
+            event_source_arn: source_arn,
+            function_name: target.name,
+            qualifier: target.qualifier.map(|q| q.to_string()),
+            function_arn: fn_arn,
+            enabled,
+            batch_size,
+            maximum_batching_window_in_seconds: batching_window,
+            function_response_types: response_types,
+            maximum_concurrency: max_concurrency,
+            state,
+            state_transition_reason: ESM_STATE_REASON_USER.to_owned(),
+            last_processing_result: ESM_RESULT_NO_RECORDS.to_owned(),
+            last_modified_ms: now_ms(),
+            revision_id: crate::new_uuid_v4()?,
+        };
+        let saved = self.metadata.create_event_source_mapping(record).await?;
+        Ok(EventSourceMappingConfiguration::from_record(
+            &self.region,
+            saved,
+        ))
+    }
+
+    pub(crate) async fn get_event_source_mapping(
+        &self,
+        ns: &str,
+        uuid: &str,
+    ) -> FunctionResult<EventSourceMappingConfiguration> {
+        let record = self
+            .metadata
+            .get_event_source_mapping(ns, uuid)
+            .await?
+            .ok_or_else(|| esm_not_found(uuid))?;
+        Ok(EventSourceMappingConfiguration::from_record(
+            &self.region,
+            record,
+        ))
+    }
+
+    pub(crate) async fn update_event_source_mapping(
+        &self,
+        ns: &str,
+        uuid: &str,
+        target: Option<FunctionTarget>,
+        request: UpdateEventSourceMappingRequest,
+    ) -> FunctionResult<EventSourceMappingConfiguration> {
+        if let Some(t) = &target {
+            self.resolve(ns, t).await?;
+        }
+        for _ in 0..COMMIT_ATTEMPTS {
+            let current = self
+                .metadata
+                .get_event_source_mapping(ns, uuid)
+                .await?
+                .ok_or_else(|| esm_not_found(uuid))?;
+            let enabled = request.enabled.unwrap_or(current.enabled);
+            let batch_size = request.batch_size.unwrap_or(current.batch_size);
+            let batching_window = request
+                .maximum_batching_window_in_seconds
+                .unwrap_or(current.maximum_batching_window_in_seconds);
+            let max_concurrency = match &request.scaling_config {
+                Some(cfg) => cfg.maximum_concurrency,
+                None => current.maximum_concurrency,
+            };
+            validate_esm_bounds(batch_size, batching_window, max_concurrency)?;
+            let response_types = match &request.function_response_types {
+                Some(types) => normalize_response_types(Some(types.clone())),
+                None => current.function_response_types.clone(),
+            };
+            let (function_name, qualifier, fn_arn) = match &target {
+                Some(t) => (
+                    t.name.clone(),
+                    t.qualifier.as_ref().map(ToString::to_string),
+                    function_arn(
+                        &self.region,
+                        ns,
+                        &t.name,
+                        t.qualifier.as_ref().map(|q| q as &dyn std::fmt::Display),
+                    ),
+                ),
+                None => (
+                    current.function_name.clone(),
+                    current.qualifier.clone(),
+                    current.function_arn.clone(),
+                ),
+            };
+            let (state, reason) = if enabled {
+                (
+                    EventSourceMappingState::Enabled,
+                    ESM_STATE_REASON_USER.to_owned(),
+                )
+            } else {
+                (
+                    EventSourceMappingState::Disabled,
+                    ESM_STATE_REASON_USER.to_owned(),
+                )
+            };
+            let next = EventSourceMappingRecord {
+                uuid: current.uuid.clone(),
+                namespace: current.namespace.clone(),
+                event_source_arn: current.event_source_arn.clone(),
+                function_name,
+                qualifier,
+                function_arn: fn_arn,
+                enabled,
+                batch_size,
+                maximum_batching_window_in_seconds: batching_window,
+                function_response_types: response_types,
+                maximum_concurrency: max_concurrency,
+                state,
+                state_transition_reason: reason,
+                last_processing_result: current.last_processing_result.clone(),
+                last_modified_ms: now_ms(),
+                revision_id: crate::new_uuid_v4()?,
+            };
+            match self
+                .metadata
+                .update_event_source_mapping(next, &current.revision_id)
+                .await
+            {
+                Ok(saved) => {
+                    return Ok(EventSourceMappingConfiguration::from_record(
+                        &self.region,
+                        saved,
+                    ));
+                }
+                Err(FunctionError::PreconditionFailed(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Err(update_in_progress(uuid))
+    }
+
+    pub(crate) async fn delete_event_source_mapping(
+        &self,
+        ns: &str,
+        uuid: &str,
+    ) -> FunctionResult<EventSourceMappingConfiguration> {
+        let mut deleted = self.metadata.delete_event_source_mapping(ns, uuid).await?;
+        deleted.state = EventSourceMappingState::Deleting;
+        deleted.state_transition_reason = ESM_STATE_REASON_USER.to_owned();
+        deleted.last_modified_ms = now_ms();
+        Ok(EventSourceMappingConfiguration::from_record(
+            &self.region,
+            deleted,
+        ))
+    }
+
+    pub(crate) async fn list_event_source_mappings(
+        &self,
+        ns: &str,
+        filter: EsmListFilter,
+    ) -> FunctionResult<ListEventSourceMappingsResponse> {
+        let target_fn_arn = filter.function_target.as_ref().map(|t| {
+            function_arn(
+                &self.region,
+                ns,
+                &t.name,
+                t.qualifier.as_ref().map(|q| q as &dyn std::fmt::Display),
+            )
+        });
+        let target_fn_name = filter
+            .function_target
+            .as_ref()
+            .filter(|t| t.qualifier.is_none())
+            .map(|t| t.name.as_str());
+        let found = self
+            .metadata
+            .list_event_source_mappings(EsmListQuery {
+                namespace: ns,
+                event_source_arn: filter.event_source_arn.as_deref(),
+                function_arn: target_fn_arn.as_deref(),
+                function_name: target_fn_name,
+                marker: filter.page.marker.as_deref(),
+                max_items: filter.page.max_items,
+            })
+            .await?;
+        let next_marker = next_marker(found.has_more, found.items.last(), |r| r.uuid.clone());
+        Ok(ListEventSourceMappingsResponse {
+            event_source_mappings: found
+                .items
+                .into_iter()
+                .map(|r| EventSourceMappingConfiguration::from_record(&self.region, r))
+                .collect(),
+            next_marker,
+        })
+    }
+
+    /// Resolve a pinned target function snapshot for ESM queue access and invocation.
+    pub(crate) async fn resolve_esm_snapshot(
+        &self,
+        ns: &str,
+        target: &FunctionTarget,
+    ) -> FunctionResult<super::FunctionSnapshot> {
+        self.resolve(ns, target).await
+    }
+
+    /// Best-effort hygiene on `DeleteFunction`: transition enabled ESMs targeting the deleted
+    /// function to `Disabled` with `PROBLEM: Function not found` so pollers stop promptly.
+    pub(crate) async fn disable_esms_for_deleted_function(&self, ns: &str, function_name: &str) {
+        let mut marker: Option<String> = None;
+        loop {
+            let Ok(page) = self
+                .metadata
+                .list_event_source_mappings(EsmListQuery {
+                    namespace: ns,
+                    event_source_arn: None,
+                    function_arn: None,
+                    function_name: Some(function_name),
+                    marker: marker.as_deref(),
+                    max_items: 50,
+                })
+                .await
+            else {
+                return;
+            };
+            let next = if page.has_more {
+                page.items.last().map(|r| r.uuid.clone())
+            } else {
+                None
+            };
+            for current in page.items {
+                if current.state == EventSourceMappingState::Disabled
+                    && current.last_processing_result == ESM_RESULT_FUNCTION_NOT_FOUND
+                {
+                    continue;
+                }
+                let Ok(rev) = crate::new_uuid_v4() else {
+                    continue;
+                };
+                let mut updated = current.clone();
+                updated.enabled = false;
+                updated.state = EventSourceMappingState::Disabled;
+                updated.state_transition_reason = ESM_STATE_REASON_FUNCTION_DELETED.to_owned();
+                updated.last_processing_result = ESM_RESULT_FUNCTION_NOT_FOUND.to_owned();
+                updated.last_modified_ms = now_ms();
+                updated.revision_id = rev;
+                let _ = self
+                    .metadata
+                    .update_event_source_mapping(updated, &current.revision_id)
+                    .await;
+            }
+            match next {
+                Some(m) => marker = Some(m),
+                None => break,
+            }
+        }
+    }
+}
+
+fn esm_not_found(uuid: &str) -> FunctionError {
+    FunctionError::ResourceNotFound(format!("The resource you requested does not exist: {uuid}"))
+}

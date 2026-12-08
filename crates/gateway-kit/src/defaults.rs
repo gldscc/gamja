@@ -39,7 +39,7 @@ pub const fn default_timeout_secs() -> u64 {
 }
 
 /// Default authorization security-sync staleness threshold in seconds (`120`).
-pub const DEFAULT_SECURITY_MAX_STALENESS_SECS: u64 = 120;
+pub use model::DEFAULT_SECURITY_MAX_STALENESS_SECS;
 
 /// Default authorization security-sync staleness threshold in seconds (`120`).
 pub const fn default_security_max_staleness_secs() -> u64 {

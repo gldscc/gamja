@@ -2,10 +2,12 @@
 
 use contracts::table::{
     AttributeValue, ConditionExpr, EnsurePlatformTableSpec, GetItemReq, Item, KeyCondition,
-    KeyScalar, MAX_QUERY_LIMIT, PlatformTableClient, PutItemReq, QueryReq, ReturnValues, TableId,
-    TableKey, TransactWriteAction, TransactWriteReq,
+    KeyScalar, MAX_QUERY_LIMIT, PlatformTableClient, QueryReq, TableId, TableKey,
+    TransactWriteAction, TransactWriteReq,
     platform_specs::{auth_policies_spec, auth_resource_policies_spec, auth_sessions_spec},
 };
+#[cfg(test)]
+use contracts::table::{PutItemReq, ReturnValues};
 use model::{ChunkId, Error, Result};
 use std::collections::BTreeMap;
 
@@ -276,6 +278,7 @@ impl AuthTable {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn save(&self, key: &str, bytes: &[u8]) -> Result<()> {
         let table_id = self.ensure_rw()?;
         let item = self.build_item(key, bytes, None, None);

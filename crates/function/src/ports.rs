@@ -7,6 +7,7 @@ use crate::{
         types::{LogType, SupportedRuntime},
         validation::MIN_MEMORY_MB,
     },
+    esm::record::{EventSourceMappingRecord, LeasedEventSourceMapping},
     record::{
         AliasRecord, AsyncInvocationEnvelope, CodeUpdate, ConfigurationUpdate,
         EventInvokeConfigRecord, FunctionRecord, FunctionVersionRecord, VersionPublish, VersionRef,
@@ -53,7 +54,7 @@ pub struct CleanupIntent {
 ///   written, and the service then deletes the bundle it uploaded for that commit.
 /// - Markers are exclusive lower bounds. `max_items` is at least 1.
 #[async_trait]
-pub trait FunctionMetadataStore: Send + Sync + 'static {
+pub trait FunctionMetadataStore: EventSourceMappingStore + Send + Sync + 'static {
     /// Insert a new function; `ResourceConflict` if `(namespace, name)` exists.
     async fn create_function(&self, record: FunctionRecord) -> FunctionResult<()>;
 
@@ -228,6 +229,96 @@ pub trait FunctionMetadataStore: Send + Sync + 'static {
         marker: Option<&str>,
         max_items: usize,
     ) -> FunctionResult<Page<EventInvokeConfigRecord>>;
+}
+
+/// Durable Event Source Mapping (ESM) metadata and multi-replica lease persistence.
+#[async_trait]
+pub trait EventSourceMappingStore: Send + Sync + 'static {
+    /// Insert a new Event Source Mapping; `ResourceConflict` if an active mapping for the same
+    /// `(namespace, event_source_arn, function_arn)` already exists.
+    async fn create_event_source_mapping(
+        &self,
+        record: EventSourceMappingRecord,
+    ) -> FunctionResult<EventSourceMappingRecord>;
+
+    async fn get_event_source_mapping(
+        &self,
+        namespace: &str,
+        uuid: &str,
+    ) -> FunctionResult<Option<EventSourceMappingRecord>>;
+
+    /// Optimistically update an ESM using CAS on `expected_revision_id`.
+    async fn update_event_source_mapping(
+        &self,
+        record: EventSourceMappingRecord,
+        expected_revision_id: &str,
+    ) -> FunctionResult<EventSourceMappingRecord>;
+
+    /// Delete an ESM and return its last persisted record, or `ResourceNotFound` if absent.
+    async fn delete_event_source_mapping(
+        &self,
+        namespace: &str,
+        uuid: &str,
+    ) -> FunctionResult<EventSourceMappingRecord>;
+
+    /// List ESMs in a namespace matching the optional source/function filters.
+    async fn list_event_source_mappings(
+        &self,
+        query: EsmListQuery<'_>,
+    ) -> FunctionResult<Page<EventSourceMappingRecord>>;
+
+    /// List all `Enabled` ESMs across namespaces using the `by_poll_state` GSI (never `ScanReq`).
+    async fn list_enabled_event_source_mappings(
+        &self,
+        marker: Option<&str>,
+        max_items: usize,
+    ) -> FunctionResult<Page<LeasedEventSourceMapping>>;
+
+    /// Acquire or renew a multi-replica poll lease on an `Enabled` ESM row via CAS.
+    /// Returns `Ok(Some(updated_record))` when leased by `req.owner`, or `Ok(None)` when another
+    /// replica holds an unexpired lease, or the ESM is disabled/deleted.
+    async fn acquire_or_renew_esm_lease(
+        &self,
+        req: EsmLeaseRequest<'_>,
+    ) -> FunctionResult<Option<EventSourceMappingRecord>>;
+
+    /// Release a lease owned by `owner` on graceful shutdown or disable.
+    async fn release_esm_lease(
+        &self,
+        namespace: &str,
+        uuid: &str,
+        owner: &str,
+    ) -> FunctionResult<()>;
+
+    /// Record `last_processing_result` on an ESM row without altering user-configured fields.
+    async fn update_esm_processing_result(
+        &self,
+        namespace: &str,
+        uuid: &str,
+        result: &str,
+        now_ms: u64,
+    ) -> FunctionResult<()>;
+}
+
+/// Filter and pagination parameters for [`FunctionMetadataStore::list_event_source_mappings`].
+#[derive(Clone, Copy, Debug)]
+pub struct EsmListQuery<'a> {
+    pub namespace: &'a str,
+    pub event_source_arn: Option<&'a str>,
+    pub function_arn: Option<&'a str>,
+    pub function_name: Option<&'a str>,
+    pub marker: Option<&'a str>,
+    pub max_items: usize,
+}
+
+/// Parameters for [`FunctionMetadataStore::acquire_or_renew_esm_lease`].
+#[derive(Clone, Copy, Debug)]
+pub struct EsmLeaseRequest<'a> {
+    pub namespace: &'a str,
+    pub uuid: &'a str,
+    pub owner: &'a str,
+    pub now_ms: u64,
+    pub ttl_ms: u64,
 }
 
 /// One polled asynchronous invocation delivery from [`AsyncInvocationQueue`].

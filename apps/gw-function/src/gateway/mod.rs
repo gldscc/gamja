@@ -49,6 +49,7 @@ pub struct FunctionGatewayNode {
     sync_task: Option<JoinHandle<()>>,
     cleanup_task: JoinHandle<()>,
     async_workers: Option<AsyncWorkerPool>,
+    esm_supervisor: Option<function::esm::EsmSupervisor>,
     authority: Option<Arc<auth::Authority>>,
     metrics: Option<MetricsServerHandle>,
     bootstrap: Option<BootstrapHandle>,
@@ -168,6 +169,20 @@ impl FunctionGatewayNode {
                 config.runtime.max_timeout_seconds,
             ),
         ));
+        let esm_owner_id = function::new_uuid_v4().map_err(service::startup_error)?;
+        let esm_poller: Arc<dyn function::esm::EventSourcePoller> =
+            Arc::new(function::esm::SqsEventSourcePoller::new(
+                Arc::clone(&service),
+                function::esm::SqsPollerConfig::default(),
+            ));
+        let esm_supervisor = Some(function::esm::EsmSupervisor::spawn(
+            Arc::new(service.metadata().clone()),
+            vec![esm_poller],
+            function::esm::EsmSupervisorConfig::from_gateway(
+                esm_owner_id,
+                config.runtime.max_isolates,
+            ),
+        ));
         let cleanup_task = service::spawn_cleanup(service, stop.subscribe());
         let listener_app = Arc::clone(&app);
         let task = tokio::spawn(async move {
@@ -196,6 +211,7 @@ impl FunctionGatewayNode {
             sync_task,
             cleanup_task,
             async_workers,
+            esm_supervisor,
             authority: Some(authority),
             metrics,
             bootstrap: Some(bootstrap_handle),
@@ -225,6 +241,7 @@ impl FunctionGatewayNode {
         let app = self.app;
         let mut cleanup = self.cleanup_task;
         let async_workers = self.async_workers.take();
+        let esm_supervisor = self.esm_supervisor.take();
         drain_async_gateway(
             GatewayDrainSpec {
                 drain_timeout: self.drain_timeout,
@@ -237,6 +254,9 @@ impl FunctionGatewayNode {
                 bootstrap: self.bootstrap.take(),
             },
             |deadline| async move {
+                if let Some(esm) = esm_supervisor {
+                    esm.shutdown(remaining_drain(deadline)).await;
+                }
                 if let Some(workers) = async_workers {
                     workers.shutdown(remaining_drain(deadline)).await;
                 }

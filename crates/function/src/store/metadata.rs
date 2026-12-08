@@ -7,8 +7,9 @@ use contracts::table::{
     ConditionExpr, PlatformTableClient, PutItemReq, ReturnValues, TableKey, TransactWriteAction,
     TransactWriteReq,
     platform_specs::{
-        function_aliases_spec, function_event_invoke_configs_spec, function_functions_spec,
-        function_versions_spec,
+        function_aliases_spec, function_event_invoke_configs_spec,
+        function_event_source_mapping_claims_spec, function_event_source_mappings_spec,
+        function_functions_spec, function_versions_spec,
     },
 };
 
@@ -34,6 +35,8 @@ pub struct PlatformFunctionMetadataStore {
     pub(super) versions: RowTable,
     pub(super) aliases: RowTable,
     pub(super) event_invoke_configs: RowTable,
+    pub(super) event_source_mappings: RowTable,
+    pub(super) event_source_mapping_claims: RowTable,
 }
 
 pub(super) struct FunctionKey {
@@ -84,11 +87,14 @@ impl PlatformFunctionMetadataStore {
     /// Resolve and provision the canonical Function platform tables. This performs blocking I/O.
     pub fn new(client: PlatformTableClient) -> FunctionResult<Self> {
         super::verify_no_legacy_lambda_tables(&client)?;
+        let open = |spec| RowTable::new(&client, spec);
         Ok(Self {
-            functions: RowTable::new(&client, function_functions_spec())?,
-            versions: RowTable::new(&client, function_versions_spec())?,
-            aliases: RowTable::new(&client, function_aliases_spec())?,
-            event_invoke_configs: RowTable::new(&client, function_event_invoke_configs_spec())?,
+            functions: open(function_functions_spec())?,
+            versions: open(function_versions_spec())?,
+            aliases: open(function_aliases_spec())?,
+            event_invoke_configs: open(function_event_invoke_configs_spec())?,
+            event_source_mappings: open(function_event_source_mappings_spec())?,
+            event_source_mapping_claims: open(function_event_source_mapping_claims_spec())?,
             client,
         })
     }

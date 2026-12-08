@@ -8,6 +8,7 @@
 
 mod alias;
 mod cleanup;
+mod esm;
 mod event_invoke_config;
 mod invoke;
 mod version;
@@ -62,9 +63,9 @@ pub struct FunctionService<M, C, R> {
 }
 
 /// Code and settings of `$LATEST` or one published version.
-struct FunctionSnapshot {
+pub(crate) struct FunctionSnapshot {
     version: VersionRef,
-    settings: FunctionSettings,
+    pub(crate) settings: FunctionSettings,
     code: CodeArtifact,
     revision_id: String,
     last_modified_ms: u64,
@@ -415,6 +416,8 @@ where
             .await?;
         if version.is_none() {
             self.runtime.invalidate_credentials(ns, &target.name).await;
+            self.disable_esms_for_deleted_function(ns, &target.name)
+                .await;
         }
         self.try_cleanup(&deleted).await;
         Ok(())

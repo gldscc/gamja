@@ -238,6 +238,11 @@ pub const ACTION_CATALOG: &[ActionSpec] = &[
         true,
         &[],
     ),
+    spec(lambda::CREATE_EVENT_SOURCE_MAPPING, "function", false, &[]),
+    spec(lambda::GET_EVENT_SOURCE_MAPPING, "esm", true, &[]),
+    spec(lambda::UPDATE_EVENT_SOURCE_MAPPING, "esm", false, &[]),
+    spec(lambda::DELETE_EVENT_SOURCE_MAPPING, "esm", false, &[]),
+    spec(lambda::LIST_EVENT_SOURCE_MAPPINGS, "esm", true, &[]),
     // dynamodb
     spec(dynamodb::CREATE_TABLE, "table", false, TAG_REQ_KEYS),
     spec(dynamodb::DESCRIBE_TABLE, "table", true, &[]),
@@ -615,6 +620,7 @@ mod tests {
         for svc in [
             "s3",
             "sqs",
+            "lambda",
             "dynamodb",
             "vector",
             "sts",
@@ -649,6 +655,16 @@ mod tests {
         assert!(is_valid_action_pattern("*"));
         assert!(is_valid_action_pattern("s3:Get*"));
         assert!(is_valid_action_pattern("S3:?etObject"));
+        for action in [
+            lambda::CREATE_EVENT_SOURCE_MAPPING,
+            lambda::GET_EVENT_SOURCE_MAPPING,
+            lambda::UPDATE_EVENT_SOURCE_MAPPING,
+            lambda::DELETE_EVENT_SOURCE_MAPPING,
+            lambda::LIST_EVENT_SOURCE_MAPPINGS,
+        ] {
+            assert!(lookup_action(action).is_some(), "missing {action}");
+            assert!(is_valid_action_pattern(action), "invalid {action}");
+        }
         assert!(!is_valid_action_pattern("s3:BogusAction"));
         assert!(!is_valid_action_pattern("unknown:Action"));
         assert!(!is_valid_action_pattern("s3:Bogus*"));

@@ -99,9 +99,10 @@ fn workload_oidc_issuer_validation_enforces_limits_uniqueness_and_formats() {
     }
 
     let mut all_algs = issuer(0);
-    all_algs.allowed_algorithms = ["RS256", "RS384", "RS512", "ES256", "ES384", "EdDSA"]
-        .map(Into::into)
-        .to_vec();
+    all_algs.allowed_algorithms = WorkloadOidcAlgorithm::ALL
+        .iter()
+        .map(|alg| alg.as_str().to_owned())
+        .collect();
     assert!(req_with(vec![all_algs]).validate().is_ok());
     for bad_alg in ["HS256", "none", "rs256", "PS256"] {
         let mut it = issuer(0);

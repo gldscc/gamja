@@ -260,6 +260,9 @@ impl RdbEngine {
         if msgs.is_empty() {
             return Ok(());
         }
+        for m in &msgs {
+            crate::mvcc::outbox::validate_outbox_destination(&m.queue_url_or_arn)?;
+        }
         self.tx_manager.with_tx_mut(tx_id, |tx| {
             for m in msgs {
                 tx.stage_outbox(m);
