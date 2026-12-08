@@ -155,6 +155,19 @@ impl ControllerStore {
             .cloned())
     }
 
+    pub fn find_replica_group_by_replica(
+        &self,
+        replica_id: ReplicaId,
+    ) -> Option<Arc<ReplicaGroupRecord>> {
+        self.snapshot
+            .load()
+            .topology
+            .replica_groups
+            .values()
+            .find(|grp| grp.leader_replica == replica_id || grp.members.contains(&replica_id))
+            .cloned()
+    }
+
     #[cfg(test)]
     pub fn list_replica_groups(&self) -> Result<Vec<ReplicaGroupRecord>> {
         Ok(self
@@ -412,13 +425,7 @@ impl ControllerStore {
         let epoch = snap.topology.meta.cluster_epoch.max(1);
 
         if since_revision >= current_rev {
-            let empty_delta = TopologyDelta {
-                from_revision: current_rev,
-                to_revision: current_rev,
-                epoch,
-                ..TopologyDelta::default()
-            };
-            return (current_rev, epoch, Some(empty_delta), None);
+            return (current_rev, epoch, None, None);
         }
 
         let durable_agents = AgentsSnapshot::new(snap.topology.agents_sorted.clone());
@@ -442,6 +449,7 @@ impl ControllerStore {
             let mut to_revision = since_revision;
             let mut last_epoch = epoch;
             let mut taken = 0usize;
+            let mut exceeded_single_entry = false;
 
             let merged_map: BTreeMap<ReplicaId, &AgentRecord> = merged_agents
                 .iter()
@@ -458,6 +466,28 @@ impl ControllerStore {
                     continue;
                 }
                 if taken >= cap {
+                    break;
+                }
+                let would_exceed = upserted_agents
+                    .len()
+                    .saturating_add(d.upserted_agents.len())
+                    > contracts::controller::MAX_CTRL_AGENTS_PER_FRAME
+                    || removed_agents.len().saturating_add(d.removed_agents.len())
+                        > contracts::controller::MAX_CTRL_AGENTS_PER_FRAME
+                    || upserted_groups
+                        .len()
+                        .saturating_add(d.upserted_groups.len())
+                        > contracts::controller::MAX_CTRL_GROUPS_PER_FRAME
+                    || removed_groups.len().saturating_add(d.removed_groups.len())
+                        > contracts::controller::MAX_CTRL_GROUPS_PER_FRAME
+                    || unavailable_replicas
+                        .len()
+                        .saturating_add(d.unavailable_replicas.len())
+                        > contracts::controller::MAX_CTRL_UNAVAILABLE_PER_FRAME;
+                if would_exceed {
+                    if taken == 0 {
+                        exceeded_single_entry = true;
+                    }
                     break;
                 }
                 taken += 1;
@@ -487,19 +517,24 @@ impl ControllerStore {
                 }
             }
 
-            let delta = TopologyDelta {
-                from_revision: since_revision,
-                to_revision,
-                epoch: last_epoch,
-                upserted_agents: upserted_agents.into_values().collect(),
-                removed_agents: removed_agents.into_iter().collect(),
-                upserted_groups: upserted_groups.into_values().collect(),
-                removed_groups: removed_groups.into_iter().collect(),
-                unavailable_replicas: unavailable_replicas.into_iter().collect(),
-                requires_full_resync: false,
-                delta_hash: [0u8; 32],
-            };
-            return (to_revision, last_epoch, Some(delta), None);
+            if !exceeded_single_entry {
+                let mut delta = TopologyDelta {
+                    from_revision: since_revision,
+                    to_revision,
+                    epoch: last_epoch,
+                    upserted_agents: upserted_agents.into_values().collect(),
+                    removed_agents: removed_agents.into_iter().collect(),
+                    upserted_groups: upserted_groups.into_values().collect(),
+                    removed_groups: removed_groups.into_iter().collect(),
+                    unavailable_replicas: unavailable_replicas.into_iter().collect(),
+                    requires_full_resync: false,
+                    delta_hash: [0u8; 32],
+                };
+                if let Ok(hash) = delta.compute_delta_hash() {
+                    delta.delta_hash = hash;
+                }
+                return (to_revision, last_epoch, Some(delta), None);
+            }
         }
 
         // Ring overflow or initial since_revision == 0 -> full ClusterMapEpoch resync!
@@ -521,13 +556,16 @@ impl ControllerStore {
                 .collect(),
             unavailable_replicas,
         };
-        let overflow_delta = TopologyDelta {
+        let mut overflow_delta = TopologyDelta {
             from_revision: since_revision,
             to_revision: current_rev,
             epoch,
             requires_full_resync: true,
             ..TopologyDelta::default()
         };
+        if let Ok(hash) = overflow_delta.compute_delta_hash() {
+            overflow_delta.delta_hash = hash;
+        }
         (current_rev, epoch, Some(overflow_delta), Some(full))
     }
 }

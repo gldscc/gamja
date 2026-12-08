@@ -139,6 +139,20 @@ impl ControllerClient {
         self.request_payload(path, payload, timeout_override, replay)
     }
 
+    pub(super) fn ordered_seeds_and_http(&self) -> (HttpCtrlClient, Vec<String>, Duration) {
+        let guard = self.inner.read();
+        let mut order = Vec::with_capacity(guard.seeds.len() + 1);
+        if let Some(leader) = &guard.preferred_leader {
+            order.push(leader.clone());
+        }
+        for seed in &guard.seeds {
+            if !order.contains(seed) {
+                order.push(seed.clone());
+            }
+        }
+        (guard.http.clone(), order, guard.timeout)
+    }
+
     fn request_payload<Resp: DeserializeOwned>(
         &self,
         path: &str,
@@ -146,19 +160,7 @@ impl ControllerClient {
         timeout_override: Option<Duration>,
         replay: Replay,
     ) -> Result<Resp> {
-        let (http, order, base_timeout) = {
-            let guard = self.inner.read();
-            let mut order = Vec::with_capacity(guard.seeds.len() + 1);
-            if let Some(leader) = &guard.preferred_leader {
-                order.push(leader.clone());
-            }
-            for seed in &guard.seeds {
-                if !order.contains(seed) {
-                    order.push(seed.clone());
-                }
-            }
-            (guard.http.clone(), order, guard.timeout)
-        };
+        let (http, order, base_timeout) = self.ordered_seeds_and_http();
         let timeout = timeout_override.unwrap_or(base_timeout);
         let body = deliver(
             order,
@@ -175,11 +177,11 @@ impl ControllerClient {
             .map_err(|_| Error::Corruption("invalid controller JSON reply".into()))
     }
 
-    fn set_preferred(&self, origin: String) {
+    pub(super) fn set_preferred(&self, origin: String) {
         self.inner.write().preferred_leader = Some(origin);
     }
 
-    fn clear_preferred_if(&self, origin: &str) {
+    pub(super) fn clear_preferred_if(&self, origin: &str) {
         let mut guard = self.inner.write();
         if guard.preferred_leader.as_deref() == Some(origin) {
             guard.preferred_leader = None;

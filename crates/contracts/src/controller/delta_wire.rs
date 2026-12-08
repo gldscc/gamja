@@ -10,7 +10,7 @@ use super::{
 };
 use crate::{
     agent::{MaintenanceKind, NodeState},
-    replication::{ReplicaId, ReplicaRole},
+    replication::{ReconcileReport, ReplicaId, ReplicaRole},
 };
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -124,6 +124,8 @@ pub fn maintenance_mask_to_kinds(mask: u8) -> Result<Vec<MaintenanceKind>> {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeDescriptor {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<crate::replication::ReplicaGroupId>,
     pub node_id: String,
     pub pool_id: String,
     #[serde(default)]
@@ -141,10 +143,15 @@ pub struct NodeDescriptor {
     pub labels: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub primary_affinity: Option<u8>,
+    #[serde(default)]
+    pub version: String,
 }
 
 impl NodeDescriptor {
     pub fn validate(&self) -> Result<()> {
+        if let Some(group_id) = self.group_id {
+            group_id.validate()?;
+        }
         validate_node_id(&self.node_id)?;
         if self.pool_id.is_empty()
             || self.pool_id.len() > MAX_POOL_ID_BYTES
@@ -161,6 +168,11 @@ impl NodeDescriptor {
         {
             return Err(Error::InvalidArgument(
                 "invalid node descriptor metrics_addr".into(),
+            ));
+        }
+        if self.version.len() > MAX_VERSION_BYTES {
+            return Err(Error::InvalidArgument(
+                "invalid node descriptor version".into(),
             ));
         }
         validate_hierarchy_metadata(
@@ -196,6 +208,18 @@ pub struct HeartbeatItem {
     pub committed_bytes: u64,
     pub memory_used_bytes: u64,
     pub memory_budget_bytes: u64,
+    #[serde(default)]
+    pub activity_transactions: u32,
+    #[serde(default)]
+    pub activity_read_views: u32,
+    #[serde(default)]
+    pub activity_write_waiters: u32,
+    #[serde(default)]
+    pub activity_journal_waiters: u32,
+    #[serde(default)]
+    pub s3_fifo_hits_total: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconcile_report: Option<ReconcileReport>,
 }
 
 impl HeartbeatItem {

@@ -1,5 +1,6 @@
 //! Multi-seed `gamja-controller:7443` mTLS client with leader redirect & quorum failover.
 
+mod binary;
 mod delivery;
 mod enroll;
 mod rpc;
@@ -15,9 +16,10 @@ use contracts::{
     controller::{
         AdminOpReply, AdminOpRequest, AggregatedLivenessReport, AuditListReply, AuditListRequest,
         ClusterSnapshot, DiscoverReply, DiscoverRequest, DrainNodeReply, DrainNodeRequest,
-        ForceRecoverReply, ForceRecoverRequest, HeartbeatReply, HeartbeatRequest, IssuedJoinToken,
-        JoinTokenSpec, JoinTokenSummary, PlacementPolicyRecord, RevokeJoinTokenRequest,
-        WatchTopologyDeltaReply, WatchTopologyDeltaRequest, validate_node_id,
+        ForceRecoverReply, ForceRecoverRequest, HeartbeatBatchReply, HeartbeatBatchRequest,
+        HeartbeatReply, HeartbeatRequest, IssuedJoinToken, JoinTokenSpec, JoinTokenSummary,
+        PlacementPolicyRecord, RevokeJoinTokenRequest, WatchTopologyDeltaReply,
+        WatchTopologyDeltaRequest, binary_codec, validate_node_id,
     },
     events::CloudEvent,
 };
@@ -56,7 +58,30 @@ impl ControllerClient {
 
     pub fn heartbeat(&self, request: &HeartbeatRequest) -> Result<HeartbeatReply> {
         request.validate()?;
-        self.query_json("/v1/ctrl/heartbeat", request, None)
+        let batch = binary::heartbeat_request_to_batch(request)?;
+        let reply = self.heartbeat_batch(&batch)?;
+        let desired_state = reply
+            .desired_states
+            .iter()
+            .find(|d| d.replica_id == request.status.replica_id)
+            .map(|d| d.desired_state);
+        Ok(HeartbeatReply {
+            revision: reply.revision,
+            server_time_ms: reply.server_time_ms,
+            desired_state,
+            domain_revisions: reply.domain_revisions,
+        })
+    }
+
+    pub fn heartbeat_batch(&self, request: &HeartbeatBatchRequest) -> Result<HeartbeatBatchReply> {
+        request.validate()?;
+        let payload = binary_codec::encode_heartbeat_batch_request(request)?;
+        self.query_binary(
+            "/v1/ctrl/heartbeat",
+            payload,
+            None,
+            binary_codec::decode_heartbeat_batch_reply,
+        )
     }
 
     pub fn cluster_snapshot(&self) -> Result<ClusterSnapshot> {
@@ -116,8 +141,104 @@ impl ControllerClient {
         request: &WatchTopologyDeltaRequest,
     ) -> Result<WatchTopologyDeltaReply> {
         request.validate()?;
+        let first = self.watch_topology_delta_page(request)?;
+        if request.snapshot_cursor.is_some() || first.next_snapshot_cursor.is_none() {
+            return Ok(first);
+        }
+        self.assemble_paged_resync(request, first)
+    }
+
+    fn watch_topology_delta_page(
+        &self,
+        request: &WatchTopologyDeltaRequest,
+    ) -> Result<WatchTopologyDeltaReply> {
         let extra = Duration::from_millis(request.wait_timeout_ms.saturating_add(5_000));
-        self.query_json("/v1/ctrl/watch-delta", request, Some(extra))
+        let payload = binary_codec::encode_watch_topology_delta_request(request)?;
+        self.query_binary(
+            "/v1/ctrl/watch-delta",
+            payload,
+            Some(extra),
+            binary_codec::decode_watch_topology_delta_reply,
+        )
+    }
+
+    fn assemble_paged_resync(
+        &self,
+        original: &WatchTopologyDeltaRequest,
+        first_page: WatchTopologyDeltaReply,
+    ) -> Result<WatchTopologyDeltaReply> {
+        const MAX_FULL_RESYNC_PAGES: usize = 256;
+        const MAX_RESYNC_RESTARTS: usize = 4;
+
+        let mut assembler = binary_codec::FullResyncAssembler::new();
+        let mut active_revision = first_page.revision;
+        let mut first_delta = first_page.delta.clone();
+        let mut next_cursor = first_page.next_snapshot_cursor;
+        let mut last_meta = (
+            first_page.revision,
+            first_page.epoch,
+            first_page.leader_id,
+            first_page.leader_addr.clone(),
+        );
+        if let Some(full) = assembler.push_reply(first_page)? {
+            return Ok(WatchTopologyDeltaReply {
+                revision: last_meta.0,
+                epoch: last_meta.1,
+                leader_id: last_meta.2,
+                leader_addr: last_meta.3,
+                delta: first_delta,
+                full_snapshot: Some(full),
+                next_snapshot_cursor: None,
+            });
+        }
+
+        let mut restarts = 0usize;
+        for _ in 0..MAX_FULL_RESYNC_PAGES {
+            let Some(cursor) = next_cursor else {
+                return Err(model::Error::Corruption(
+                    "full-resync loop exited without completing snapshot".into(),
+                ));
+            };
+            let page_req = WatchTopologyDeltaRequest {
+                since_revision: original.since_revision,
+                wait_timeout_ms: 0,
+                max_delta_entries: original.max_delta_entries,
+                snapshot_cursor: Some(cursor),
+            };
+            let page = self.watch_topology_delta_page(&page_req)?;
+            if page.revision != active_revision {
+                restarts += 1;
+                if restarts > MAX_RESYNC_RESTARTS {
+                    return Err(model::Error::OutcomeUnknown(
+                        "full-resync snapshot revision drifted across too many pages".into(),
+                    ));
+                }
+                assembler = binary_codec::FullResyncAssembler::new();
+                active_revision = page.revision;
+                first_delta = page.delta.clone();
+            }
+            next_cursor = page.next_snapshot_cursor;
+            last_meta = (
+                page.revision,
+                page.epoch,
+                page.leader_id,
+                page.leader_addr.clone(),
+            );
+            if let Some(full) = assembler.push_reply(page)? {
+                return Ok(WatchTopologyDeltaReply {
+                    revision: last_meta.0,
+                    epoch: last_meta.1,
+                    leader_id: last_meta.2,
+                    leader_addr: last_meta.3,
+                    delta: first_delta,
+                    full_snapshot: Some(full),
+                    next_snapshot_cursor: None,
+                });
+            }
+        }
+        Err(model::Error::Corruption(
+            "full-resync exceeded maximum page count".into(),
+        ))
     }
 
     pub fn report_liveness_delta(
@@ -125,7 +246,13 @@ impl ControllerClient {
         request: &AggregatedLivenessReport,
     ) -> Result<LivenessDeltaReply> {
         request.validate()?;
-        self.query_json("/v1/ctrl/liveness-delta", request, None)
+        let payload = binary_codec::encode_liveness_delta_request(request)?;
+        self.query_binary(
+            "/v1/ctrl/liveness-delta",
+            payload,
+            None,
+            binary_codec::decode_liveness_delta_reply,
+        )
     }
 
     pub fn advance_drain(&self, request: &DrainNodeRequest) -> Result<DrainNodeReply> {

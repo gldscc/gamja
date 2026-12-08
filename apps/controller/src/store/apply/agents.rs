@@ -15,6 +15,19 @@ use contracts::{
 };
 use std::collections::HashSet;
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_AGENT_RECORD_LIMIT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+fn agent_record_limit() -> u64 {
+    #[cfg(test)]
+    if let Some(limit) = TEST_AGENT_RECORD_LIMIT.with(std::cell::Cell::get) {
+        return limit;
+    }
+    MAX_RECORDS
+}
+
 pub(super) fn apply_upsert_agent(
     tx: &kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
@@ -26,7 +39,7 @@ pub(super) fn apply_upsert_agent(
         let prev = AGENTS_TABLE
             .get_from(&tbl, record.replica_id.as_bytes().as_slice())?
             .map(|r| r.node_state);
-        if prev.is_none() && tbl.len()? >= MAX_RECORDS {
+        if prev.is_none() && tbl.len()? >= agent_record_limit() {
             return Ok((
                 ApplyOutcome::Rejected {
                     kind: RejectedKind::ResourceExhausted,
@@ -578,5 +591,67 @@ mod tests {
                 .iter()
                 .any(|e| e.event.event_type == "io.gamja.failover.completed")
         );
+    }
+
+    #[test]
+    fn mixed_outcome_batch_at_agent_record_limit_propagates_rejection_and_protects_group() {
+        let dir = tempdir().unwrap();
+        let gid = ReplicaGroupId([0x44; 16]);
+        let store = ControllerStore::open(dir.path(), gid, ReplicaId([1; 16])).unwrap();
+
+        // Seed one valid Primary agent so the replica group exists and we have an existing agent
+        // that can still be updated at the table limit.
+        apply_cmd(
+            &store,
+            &ControllerCommand::UpsertAgent {
+                record: agent_record(1, "primary", "active", gid, 1, 100),
+            },
+        );
+
+        // Cap AGENTS_TABLE at 1 record (the existing Primary) so the new Follower is rejected
+        // with ResourceExhausted while the existing Primary update succeeds in the same Batch.
+        TEST_AGENT_RECORD_LIMIT.with(|c| c.set(Some(1)));
+        let staged = store
+            .stage_leader_batch(
+                AuthorityTerm(1),
+                &ControllerCommand::Batch {
+                    commands: vec![
+                        ControllerCommand::UpsertAgent {
+                            record: agent_record(2, "follower", "active", gid, 1, 200),
+                        },
+                        ControllerCommand::UpsertAgent {
+                            record: agent_record(1, "primary", "active", gid, 1, 250),
+                        },
+                    ],
+                },
+            )
+            .unwrap();
+        let outcomes = store.apply_committed_up_to(staged.last_order()).unwrap();
+        TEST_AGENT_RECORD_LIMIT.with(|c| c.set(None));
+        let (_, outcome) = outcomes.into_iter().last().unwrap();
+
+        // Child 0 was Rejected, child 1 was Ok; `into_result()` must NOT swallow child 0.
+        match &outcome {
+            ApplyOutcome::Batch(children) => {
+                assert_eq!(children.len(), 2);
+                assert!(matches!(
+                    children[0],
+                    ApplyOutcome::Rejected {
+                        kind: RejectedKind::ResourceExhausted,
+                        ..
+                    }
+                ));
+                assert!(matches!(children[1], ApplyOutcome::Ok { .. }));
+            }
+            other => panic!("expected Batch outcome, got {other:?}"),
+        }
+        assert!(matches!(
+            outcome.into_result(),
+            Err(model::Error::ResourceExhausted(_))
+        ));
+
+        // Dependent replica group must NOT contain the rejected agent 2.
+        let grp = store.find_replica_group(gid).unwrap().unwrap();
+        assert_eq!(grp.members, vec![ReplicaId([1; 16])]);
     }
 }

@@ -29,6 +29,51 @@ pub(crate) async fn run_blocking(
         .unwrap_or_else(|_| outcome_unknown_response(worker_label))
 }
 
+pub(crate) fn require_binary_content_type(
+    req: &ControllerHttpRequest,
+) -> std::result::Result<(), ControllerHttpResponse> {
+    if !req
+        .content_type
+        .eq_ignore_ascii_case(contracts::controller::CTRL_BINARY_CONTENT_TYPE)
+    {
+        return Err(error_json(
+            415,
+            "controller hot-path API requires application/vnd.gamja.ctrl+bin content type",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn parse_binary_body<Req>(
+    req: &ControllerHttpRequest,
+    decode: fn(&[u8]) -> model::Result<Req>,
+) -> std::result::Result<Req, ControllerHttpResponse> {
+    require_binary_content_type(req)?;
+    decode(&req.body).map_err(error_response)
+}
+
+pub(crate) async fn dispatch_binary_with_roles<Req, F>(
+    req: ControllerHttpRequest,
+    allowed_roles: &[PeerRole],
+    worker_label: &'static str,
+    decode: fn(&[u8]) -> model::Result<Req>,
+    handler: F,
+) -> ControllerHttpResponse
+where
+    Req: Send + 'static,
+    F: FnOnce(PeerPrincipal, Req) -> ControllerHttpResponse + Send + 'static,
+{
+    let peer = match require_roles(req.peer.as_ref(), allowed_roles) {
+        Ok(p) => p.clone(),
+        Err(resp) => return resp,
+    };
+    let body = match parse_binary_body(&req, decode) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    run_blocking(worker_label, move || handler(peer, body)).await
+}
+
 pub(crate) async fn dispatch_with_roles<Req, F>(
     req: ControllerHttpRequest,
     allowed_roles: &[PeerRole],
@@ -122,6 +167,21 @@ where
 fn json_status_response<T: Serialize>(status: u16, value: &T) -> ControllerHttpResponse {
     let bytes = http_json::encode_json_bytes(value).unwrap_or_default();
     ControllerHttpResponse::json(status, bytes)
+}
+
+pub(crate) fn ok_binary<T>(
+    value: &T,
+    encode: fn(&T) -> model::Result<Vec<u8>>,
+) -> ControllerHttpResponse {
+    match encode(value) {
+        Ok(bytes) => ControllerHttpResponse::binary(200, bytes),
+        // The handler already ran; only its reply was lost.
+        Err(err) => outcome_unknown_response(&format!("failed to encode binary reply: {err}")),
+    }
+}
+
+pub(crate) fn ok_binary_bytes(bytes: Vec<u8>) -> ControllerHttpResponse {
+    ControllerHttpResponse::binary(200, bytes)
 }
 
 pub(crate) fn ok_json<T: Serialize>(value: &T) -> ControllerHttpResponse {

@@ -54,6 +54,18 @@ enum Step {
 pub(super) fn deliver(
     seeds: Vec<String>,
     replay: Replay,
+    send: impl FnMut(&str) -> std::result::Result<HttpCtrlResponse, HttpClientError>,
+    observe: impl FnMut(SeedEvent<'_>),
+) -> Result<Vec<u8>> {
+    deliver_with_content_type(seeds, replay, None, send, observe)
+}
+
+/// Deliver one request across `seeds`, optionally enforcing an expected `200` `Content-Type`
+/// media type fail-closed (e.g., `application/vnd.gamja.ctrl+bin` on binary control routes).
+pub(super) fn deliver_with_content_type(
+    seeds: Vec<String>,
+    replay: Replay,
+    expected_content_type: Option<&'static str>,
     mut send: impl FnMut(&str) -> std::result::Result<HttpCtrlResponse, HttpClientError>,
     mut observe: impl FnMut(SeedEvent<'_>),
 ) -> Result<Vec<u8>> {
@@ -66,7 +78,7 @@ pub(super) fn deliver(
         let origin = queue[idx].clone();
         idx += 1;
         let step = match send(&origin) {
-            Ok(resp) => classify_reply(resp),
+            Ok(resp) => classify_reply(resp, expected_content_type),
             Err(err) => classify_failure(err),
         };
         match step {
@@ -103,9 +115,25 @@ pub(super) fn deliver(
         .unwrap_or_else(|| Error::ResourceExhausted("gamja-controller quorum unavailable".into())))
 }
 
-fn classify_reply(resp: HttpCtrlResponse) -> Step {
+fn classify_reply(resp: HttpCtrlResponse, expected_content_type: Option<&'static str>) -> Step {
     match resp.status {
-        200 => Step::Done(resp.body),
+        200 => {
+            if let Some(expected) = expected_content_type
+                && !resp
+                    .content_type
+                    .as_deref()
+                    .is_some_and(|ct| ct.eq_ignore_ascii_case(expected))
+            {
+                return Step::Stop(Error::Corruption(
+                    format!(
+                        "controller reply content-type mismatch: expected {expected}, got {:?}",
+                        resp.content_type
+                    )
+                    .into(),
+                ));
+            }
+            Step::Done(resp.body)
+        }
         421 => {
             let error = serde_json::from_slice::<LeaderRedirect>(&resp.body)
                 .ok()
@@ -169,6 +197,7 @@ mod tests {
     fn reply(status: u16, body: Vec<u8>) -> HttpCtrlResponse {
         HttpCtrlResponse {
             status,
+            content_type: None,
             leader_hint: None,
             body,
         }
@@ -356,6 +385,25 @@ mod tests {
         assert_eq!(sent, [A]);
     }
 
+    #[test]
+    fn binary_content_type_mismatch_fails_closed() {
+        let res = deliver_with_content_type(
+            vec![A.into()],
+            Replay::Idempotent,
+            Some(contracts::controller::CTRL_BINARY_CONTENT_TYPE),
+            |_| {
+                Ok(HttpCtrlResponse {
+                    status: 200,
+                    content_type: Some("application/json".into()),
+                    leader_hint: None,
+                    body: b"{}".to_vec(),
+                })
+            },
+            |_| {},
+        );
+        assert!(matches!(res, Err(Error::Corruption(_))));
+    }
+
     trait CloneAttempt {
         fn clone_attempt(&self) -> Self;
     }
@@ -365,6 +413,7 @@ mod tests {
             match self {
                 Ok(r) => Ok(HttpCtrlResponse {
                     status: r.status,
+                    content_type: r.content_type.clone(),
                     leader_hint: r.leader_hint.clone(),
                     body: r.body.clone(),
                 }),

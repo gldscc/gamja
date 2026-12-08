@@ -139,7 +139,9 @@ pub(super) async fn handle_watch_delta(
     if let Err(err) = state.consensus.require_readable_quorum() {
         return propose_error_response(err);
     }
-    wait_for_revision(&state.consensus, req.since_revision, req.wait_timeout_ms).await;
+    if req.snapshot_cursor.is_none() {
+        wait_for_revision(&state.consensus, req.since_revision, req.wait_timeout_ms).await;
+    }
     let (_, leader_id, leader_addr) = match state.consensus.require_readable_quorum() {
         Ok(v) => v,
         Err(err) => return propose_error_response(err),
@@ -147,23 +149,68 @@ pub(super) async fn handle_watch_delta(
     let consensus = state.consensus.clone();
     let ephemeral = state.ephemeral.clone();
     run_blocking("watch-delta worker failed", move || {
+        let query_since = if req.snapshot_cursor.is_some() {
+            0
+        } else {
+            req.since_revision
+        };
         let (revision, epoch, delta, full_snapshot) = match ephemeral.watch_topology_delta(
             consensus.as_ref(),
-            req.since_revision,
+            query_since,
             req.max_delta_entries,
         ) {
             Ok(res) => res,
             Err(err) => return error_response(err),
         };
-        ok_json(&WatchTopologyDeltaReply {
+        let reply = WatchTopologyDeltaReply {
             revision,
             epoch,
             leader_id,
-            leader_addr,
+            leader_addr: leader_addr.clone(),
             delta,
             full_snapshot,
             next_snapshot_cursor: None,
-        })
+        };
+        if reply.full_snapshot.is_some() {
+            let cursor = req
+                .snapshot_cursor
+                .filter(|c| c.snapshot_revision == reply.revision);
+            return match contracts::controller::binary_codec::encode_full_resync_page(
+                &reply, cursor,
+            ) {
+                Ok((frame, _)) => super::response::ok_binary_bytes(frame),
+                Err(err) => error_response(err),
+            };
+        }
+        match contracts::controller::binary_codec::encode_watch_topology_delta_reply(&reply) {
+            Ok(frame) => super::response::ok_binary_bytes(frame),
+            Err(_) if reply.delta.is_some() => {
+                // Covered incremental delta exceeded the binary frame budget; fall back cleanly
+                // to the bounded paged full-resync path instead of failing closed.
+                let (full_rev, full_epoch, full_delta, full_snap) =
+                    match ephemeral.watch_topology_delta(consensus.as_ref(), 0, None) {
+                        Ok(res) => res,
+                        Err(err) => return error_response(err),
+                    };
+                let full_reply = WatchTopologyDeltaReply {
+                    revision: full_rev,
+                    epoch: full_epoch,
+                    leader_id,
+                    leader_addr,
+                    delta: full_delta,
+                    full_snapshot: full_snap,
+                    next_snapshot_cursor: None,
+                };
+                match contracts::controller::binary_codec::encode_full_resync_page(
+                    &full_reply,
+                    None,
+                ) {
+                    Ok((frame, _)) => super::response::ok_binary_bytes(frame),
+                    Err(err) => error_response(err),
+                }
+            }
+            Err(err) => error_response(err),
+        }
     })
     .await
 }
