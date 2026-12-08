@@ -54,3 +54,5 @@ check_forbidden transport         all    gateway-kit id-vault rdb
 check_forbidden replication       all    pool branch rdb s3 nfs registry webdav auth dashboard tonic hooks autopilot id-vault
 check_forbidden branch            all    pool table rdb objects replication filesystem erasure vector s3 nfs registry webdav auth dashboard tonic hooks autopilot gateway-kit kv metadata placement pki streaming id-vault
 echo "All 15 MSA binary, function, transport-layer, replication, and branch DAG isolation checks PASSED."
+
+bash scripts/ci/sync_nextest_filters.sh --check
