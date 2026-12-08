@@ -714,8 +714,19 @@ fn policy_updated_to_zero_egress_or_deleted_during_shared_fetch_blocks_stale_egr
     Ok(())
 }
 
+fn wait_until_writer_parked_on_policy_gate(rag: &AutoRagRuntime) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while rag.policy_gate().try_read().is_some() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for policy mutation to park on policy_gate.write()"
+        );
+        std::thread::yield_now();
+    }
+}
+
 #[test]
-fn policy_updated_or_deleted_during_earlier_policy_embed_call_blocks_stale_egress() -> Result<()> {
+fn policy_updated_to_zero_egress_at_dispatch_boundary_blocks_stale_egress() -> Result<()> {
     let (_dir, _owner, tr) = open_test_runtime()?;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -738,7 +749,6 @@ fn policy_updated_or_deleted_during_earlier_policy_embed_call_blocks_stale_egres
         })),
     );
     let srv_b = MockEmbedServer::start(vec![1.0, 0.0], false);
-    let srv_c = MockEmbedServer::start(vec![0.0, 1.0], false);
 
     let pol_a = mk_policy(
         "pol-a-first",
@@ -764,45 +774,29 @@ fn policy_updated_or_deleted_during_earlier_policy_embed_call_blocks_stale_egres
             allow_local_loopback: true,
         }),
     );
-    let pol_c = mk_policy(
-        "pol-c-to-del",
-        "docs/",
-        "rag_mid_c",
-        Some(EmbedEndpointConfig {
-            endpoint_url: srv_c.url(),
-            model: "embed-stale-c".into(),
-            api_key: None,
-            dimensions: 2,
-            allow_local_loopback: true,
-        }),
-    );
 
     let tid_a = TableId(9131);
     let tid_b = TableId(9132);
-    let tid_c = TableId(9133);
     rag.ensure_table(tid_a, &pol_a)?;
     rag.ensure_table(tid_b, &pol_b)?;
-    rag.ensure_table(tid_c, &pol_c)?;
     rag.upsert_policy(&pol_a)?;
     rag.upsert_policy(&pol_b)?;
-    rag.upsert_policy(&pol_c)?;
 
     assert!(
         rag.enqueue_cloud_event(
             mk_event(
-                "evt-mid-loop-race",
+                "evt-mid-loop-update",
                 "io.gamja.storage.object.put",
                 1_700_000_030_000,
                 "docs/mid-loop.md",
             ),
             Some(
-                b"# Mid-Loop Mutation\nEarlier policy embed triggers concurrent policy updates."
+                b"# Mid-Loop Update\nEarlier policy embed serializes with concurrent policy update."
                     .to_vec()
             ),
         )?
     );
 
-    // Run drain on a worker thread so we can race policy mutations right at pol-a's dispatch boundary.
     let rag_drain = Arc::clone(rag);
     let drain_thread = std::thread::spawn(move || rag_drain.drain_pending());
 
@@ -810,50 +804,40 @@ fn policy_updated_or_deleted_during_earlier_policy_embed_call_blocks_stale_egres
     req_arrived_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("pol-a embed request should arrive at srv_a");
+    assert!(
+        rag.policy_gate().try_write().is_none(),
+        "policy_gate read guard must be held across outbound embed dispatch"
+    );
 
-    let (mut_started_tx, mut_started_rx) = std::sync::mpsc::channel::<()>();
     let (mut_done_tx, mut_done_rx) = std::sync::mpsc::channel::<()>();
     let rag_mut = Arc::clone(rag);
     let updated_b_zero = mk_policy("pol-b-to-zero", "docs/", "rag_mid_b", None);
     let mut_thread = std::thread::spawn(move || {
-        let _ = mut_started_tx.send(());
         rag_mut
             .upsert_policy(&updated_b_zero)
             .expect("update pol-b-to-zero to zero-egress");
-        rag_mut
-            .delete_policy("pol-c-to-del")
-            .expect("delete pol-c-to-del");
         let _ = mut_done_tx.send(());
     });
 
-    mut_started_rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("mutation thread started");
-    // While pol-a's authorized outbound embed is in flight, policy_gate serializes mutations behind it.
+    // Deterministically prove upsert_policy is parked on policy_gate.write() before releasing srv_a.
+    wait_until_writer_parked_on_policy_gate(rag);
     assert!(
-        matches!(
-            mut_done_rx.recv_timeout(Duration::from_millis(60)),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-        ),
-        "policy mutation must serialize behind in-flight authorized outbound embedding"
+        mut_done_rx.try_recv().is_err(),
+        "policy update must stay blocked until in-flight authorized embed completes"
     );
 
-    // Release srv_a so pol-a completes; writer-preferring policy_gate lets mutations commit before pol-b/pol-c.
+    // Release srv_a: writer-preferring policy_gate hands write lock to upsert_policy before pol-b reads.
     release_srv_tx.send(()).expect("release srv_a");
     mut_done_rx
         .recv_timeout(Duration::from_secs(5))
-        .expect("policy mutations complete once pol-a finishes");
+        .expect("policy update completes once pol-a finishes");
     mut_thread.join().expect("join mutation thread");
     assert_eq!(drain_thread.join().expect("join drain thread")?, 1);
 
     assert_eq!(srv_a.recorded().len(), 1);
     assert!(
         srv_b.recorded().is_empty(),
-        "pol-b updated to zero-egress during pol-a embed must not call stale dense endpoint"
-    );
-    assert!(
-        srv_c.recorded().is_empty(),
-        "pol-c deleted during pol-a embed must not call stale dense endpoint"
+        "pol-b updated to zero-egress at dispatch boundary must not call stale dense endpoint"
     );
 
     let items_a = query_chunks(&tr, tid_a, "kb", "docs/mid-loop.md")?;
@@ -866,8 +850,126 @@ fn policy_updated_or_deleted_during_earlier_policy_embed_call_blocks_stale_egres
         !items_b[0].contains_key("emb"),
         "pol-b updated to zero-egress must not persist dense vectors"
     );
+    Ok(())
+}
 
-    assert!(query_chunks(&tr, tid_c, "kb", "docs/mid-loop.md")?.is_empty());
+#[test]
+fn policy_deleted_at_dispatch_boundary_blocks_stale_egress() -> Result<()> {
+    let (_dir, _owner, tr) = open_test_runtime()?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let rag: &Arc<AutoRagRuntime> = tr.auto_rag();
+    rag.attach_tokio_handle(rt.handle().clone());
+
+    let vec_first = vec![0.8, 0.6];
+    let (req_arrived_tx, req_arrived_rx) = std::sync::mpsc::channel::<()>();
+    let (release_srv_tx, release_srv_rx) = std::sync::mpsc::channel::<()>();
+    let release_srv_rx = Mutex::new(release_srv_rx);
+    let srv_a = MockEmbedServer::start_with_hook(
+        vec_first.clone(),
+        false,
+        Some(Arc::new(move || {
+            let _ = req_arrived_tx.send(());
+            let _ = release_srv_rx.lock().recv();
+        })),
+    );
+    let srv_c = MockEmbedServer::start(vec![0.0, 1.0], false);
+
+    let pol_a = mk_policy(
+        "pol-a-first",
+        "docs/",
+        "rag_del_a",
+        Some(EmbedEndpointConfig {
+            endpoint_url: srv_a.url(),
+            model: "embed-first".into(),
+            api_key: None,
+            dimensions: 2,
+            allow_local_loopback: true,
+        }),
+    );
+    let pol_c = mk_policy(
+        "pol-c-to-del",
+        "docs/",
+        "rag_del_c",
+        Some(EmbedEndpointConfig {
+            endpoint_url: srv_c.url(),
+            model: "embed-stale-c".into(),
+            api_key: None,
+            dimensions: 2,
+            allow_local_loopback: true,
+        }),
+    );
+
+    let tid_a = TableId(9135);
+    let tid_c = TableId(9136);
+    rag.ensure_table(tid_a, &pol_a)?;
+    rag.ensure_table(tid_c, &pol_c)?;
+    rag.upsert_policy(&pol_a)?;
+    rag.upsert_policy(&pol_c)?;
+
+    assert!(
+        rag.enqueue_cloud_event(
+            mk_event(
+                "evt-mid-loop-delete",
+                "io.gamja.storage.object.put",
+                1_700_000_035_000,
+                "docs/mid-loop-del.md",
+            ),
+            Some(
+                b"# Mid-Loop Delete\nEarlier policy embed serializes with concurrent policy delete."
+                    .to_vec()
+            ),
+        )?
+    );
+
+    let rag_drain = Arc::clone(rag);
+    let drain_thread = std::thread::spawn(move || rag_drain.drain_pending());
+
+    req_arrived_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("pol-a embed request should arrive at srv_a");
+    assert!(
+        rag.policy_gate().try_write().is_none(),
+        "policy_gate read guard must be held across outbound embed dispatch"
+    );
+
+    let (mut_done_tx, mut_done_rx) = std::sync::mpsc::channel::<()>();
+    let rag_mut = Arc::clone(rag);
+    let mut_thread = std::thread::spawn(move || {
+        rag_mut
+            .delete_policy("pol-c-to-del")
+            .expect("delete pol-c-to-del");
+        let _ = mut_done_tx.send(());
+    });
+
+    // Deterministically prove delete_policy is parked on policy_gate.write() before releasing srv_a.
+    wait_until_writer_parked_on_policy_gate(rag);
+    assert!(
+        mut_done_rx.try_recv().is_err(),
+        "policy delete must stay blocked until in-flight authorized embed completes"
+    );
+
+    // Release srv_a: writer-preferring policy_gate hands write lock to delete_policy before pol-c reads.
+    release_srv_tx.send(()).expect("release srv_a");
+    mut_done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("policy delete completes once pol-a finishes");
+    mut_thread.join().expect("join mutation thread");
+    assert_eq!(drain_thread.join().expect("join drain thread")?, 1);
+
+    assert_eq!(srv_a.recorded().len(), 1);
+    assert!(
+        srv_c.recorded().is_empty(),
+        "pol-c deleted at dispatch boundary must not call stale dense endpoint"
+    );
+
+    let items_a = query_chunks(&tr, tid_a, "kb", "docs/mid-loop-del.md")?;
+    assert!(!items_a.is_empty());
+    assert_eq!(items_a[0].get("emb"), Some(&AttributeValue::V(vec_first)));
+    assert!(query_chunks(&tr, tid_c, "kb", "docs/mid-loop-del.md")?.is_empty());
     assert!(rag.get_policy("pol-c-to-del")?.is_none());
     assert!(rag.list_dlq(Some("pol-c-to-del"))?.is_empty());
     Ok(())
