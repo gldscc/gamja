@@ -1,7 +1,7 @@
 //! Lock-free atomic metrics for `TableRuntime` consumed by `:7000` `/v1/agent/telemetry`
 //! and `:9090` `MetricsSource`.
 
-use contracts::table::{TableMetricsSnapshot, TablePort, TableTelemetrySummary};
+use contracts::table::{TableMetricsSnapshot, TablePort, TableSchema, TableTelemetrySummary};
 use std::{
     ops::Deref,
     sync::atomic::{AtomicU64, Ordering},
@@ -10,6 +10,7 @@ use table::{
     engine::{TableEngine, codec::VecIndexManifest},
     keys,
 };
+use volume::Snapshot;
 
 const MAX_METRICS_TABLES: usize = 64;
 
@@ -155,7 +156,6 @@ impl TableRuntimeMetrics {
     pub fn record_vector_compaction(
         &self,
         compacted_vectors: u64,
-        segment_bytes: u64,
         elapsed_ns: u64,
         ok: bool,
         background: bool,
@@ -175,9 +175,6 @@ impl TableRuntimeMetrics {
                     .bg_compacted_total
                     .fetch_add(compacted_vectors, Ordering::Relaxed);
             }
-            self.vector_storage
-                .segment_bytes
-                .store(segment_bytes, Ordering::Relaxed);
         } else {
             self.ops.errors_total.fetch_add(1, Ordering::Relaxed);
         }
@@ -217,8 +214,6 @@ impl TableRuntimeMetrics {
         let mut items = 0u64;
         let mut bytes = 0u64;
         let mut cdc_pending = 0u64;
-        let mut segments = 0u64;
-        let mut segment_bytes = 0u64;
         let mut per_table = Vec::with_capacity(schemas.len().min(MAX_METRICS_TABLES));
 
         for schema in &schemas {
@@ -230,11 +225,32 @@ impl TableRuntimeMetrics {
                     per_table.push(tm);
                 }
             }
-            for vidx in &schema.vector_indexes {
-                let vidx_id = keys::deterministic_index_id(&vidx.name);
-                if let Ok(key) = VecIndexManifest::meta_key(schema.id, vidx_id)
-                    && let Ok(Some(raw)) = snap.get(&key)
-                    && let Ok(manifest) = VecIndexManifest::decode(&raw)
+        }
+        self.ops.items_total.store(items, Ordering::Relaxed);
+        self.ops.total_bytes.store(bytes, Ordering::Relaxed);
+        self.ops
+            .cdc_events_pending
+            .store(cdc_pending, Ordering::Relaxed);
+        if let Ok((segments, segment_bytes)) = Self::vector_inventory(&snap, &schemas) {
+            self.vector_storage
+                .segments_total
+                .store(segments, Ordering::Relaxed);
+            self.vector_storage
+                .segment_bytes
+                .store(segment_bytes, Ordering::Relaxed);
+        }
+        self.sync_vector_perf(engine);
+        per_table
+    }
+
+    fn vector_inventory(snap: &Snapshot, schemas: &[TableSchema]) -> model::Result<(u64, u64)> {
+        let mut segments = 0u64;
+        let mut segment_bytes = 0u64;
+        for schema in schemas {
+            for index in &schema.vector_indexes {
+                let index_id = keys::deterministic_index_id(&index.name);
+                let key = VecIndexManifest::meta_key(schema.id, index_id)?;
+                if let Some(manifest) = snap.get_with(&key, VecIndexManifest::decode)?
                     && manifest.list_count > 0
                 {
                     segments = segments.saturating_add(1);
@@ -242,21 +258,7 @@ impl TableRuntimeMetrics {
                 }
             }
         }
-        self.ops.items_total.store(items, Ordering::Relaxed);
-        self.ops.total_bytes.store(bytes, Ordering::Relaxed);
-        self.ops
-            .cdc_events_pending
-            .store(cdc_pending, Ordering::Relaxed);
-        self.vector_storage
-            .segments_total
-            .store(segments, Ordering::Relaxed);
-        if segment_bytes > 0 {
-            self.vector_storage
-                .segment_bytes
-                .store(segment_bytes, Ordering::Relaxed);
-        }
-        self.sync_vector_perf(engine);
-        per_table
+        Ok((segments, segment_bytes))
     }
 
     pub fn sync_vector_perf(&self, engine: &TableEngine) {
@@ -324,10 +326,7 @@ impl TableRuntimeMetrics {
         rpc_table.total_bytes = ops.total_bytes.load(Ordering::Relaxed);
         rpc_table.cdc_events_pending = ops.cdc_events_pending.load(Ordering::Relaxed);
         rpc_table.vector_segments = vs.segments_total.load(Ordering::Relaxed);
-        let snap_seg_bytes = vs.segment_bytes.load(Ordering::Relaxed);
-        if snap_seg_bytes > 0 {
-            rpc_table.vector_segment_bytes = snap_seg_bytes;
-        }
+        rpc_table.vector_segment_bytes = vs.segment_bytes.load(Ordering::Relaxed);
         rpc_table.vector_compacted_delta_total = rpc_table
             .vector_compacted_delta_total
             .saturating_add(vs.bg_compacted_total.load(Ordering::Relaxed));
