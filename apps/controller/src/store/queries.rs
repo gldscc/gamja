@@ -155,6 +155,19 @@ impl ControllerStore {
             .cloned())
     }
 
+    pub fn find_replica_group_by_replica(
+        &self,
+        replica_id: ReplicaId,
+    ) -> Option<Arc<ReplicaGroupRecord>> {
+        self.snapshot
+            .load()
+            .topology
+            .replica_groups
+            .values()
+            .find(|grp| grp.leader_replica == replica_id || grp.members.contains(&replica_id))
+            .cloned()
+    }
+
     #[cfg(test)]
     pub fn list_replica_groups(&self) -> Result<Vec<ReplicaGroupRecord>> {
         Ok(self
@@ -412,13 +425,7 @@ impl ControllerStore {
         let epoch = snap.topology.meta.cluster_epoch.max(1);
 
         if since_revision >= current_rev {
-            let empty_delta = TopologyDelta {
-                from_revision: current_rev,
-                to_revision: current_rev,
-                epoch,
-                ..TopologyDelta::default()
-            };
-            return (current_rev, epoch, Some(empty_delta), None);
+            return (current_rev, epoch, None, None);
         }
 
         let durable_agents = AgentsSnapshot::new(snap.topology.agents_sorted.clone());
@@ -487,7 +494,7 @@ impl ControllerStore {
                 }
             }
 
-            let delta = TopologyDelta {
+            let mut delta = TopologyDelta {
                 from_revision: since_revision,
                 to_revision,
                 epoch: last_epoch,
@@ -499,6 +506,9 @@ impl ControllerStore {
                 requires_full_resync: false,
                 delta_hash: [0u8; 32],
             };
+            if let Ok(hash) = delta.compute_delta_hash() {
+                delta.delta_hash = hash;
+            }
             return (to_revision, last_epoch, Some(delta), None);
         }
 
@@ -521,13 +531,16 @@ impl ControllerStore {
                 .collect(),
             unavailable_replicas,
         };
-        let overflow_delta = TopologyDelta {
+        let mut overflow_delta = TopologyDelta {
             from_revision: since_revision,
             to_revision: current_rev,
             epoch,
             requires_full_resync: true,
             ..TopologyDelta::default()
         };
+        if let Ok(hash) = overflow_delta.compute_delta_hash() {
+            overflow_delta.delta_hash = hash;
+        }
         (current_rev, epoch, Some(overflow_delta), Some(full))
     }
 }

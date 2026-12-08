@@ -205,6 +205,7 @@ mod tests {
     fn req_with_peer(peer: Option<PeerPrincipal>) -> ControllerHttpRequest {
         ControllerHttpRequest {
             path: "/v1/ctrl/ops/shield/status".into(),
+            content_type: "application/json".into(),
             body: Vec::new(),
             fingerprint: peer.as_ref().map(|p| p.fingerprint),
             peer,

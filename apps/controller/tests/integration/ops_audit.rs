@@ -453,6 +453,7 @@ fn external_auth_runtime_endpoint_enforces_console_only_rbac_and_persists_secret
             node.consensus().clone(),
         ))(transport::ControllerHttpRequest {
             path: "/v1/ctrl/ops/auth/runtime".into(),
+            content_type: "application/json".into(),
             body: vec![],
             peer: None,
             fingerprint: None,
@@ -563,15 +564,18 @@ fn control_plane_identity_hardening_a7_a29_a84() -> Result<()> {
         }),
         Err(Error::Unauthorized)
     ));
-    let outside_resp = api.post_json(
-        &peer(PeerRole::Agent, "rogue-agent"),
-        "/v1/ctrl/liveness-delta",
+    let outside_body = contracts::controller::binary_codec::encode_liveness_delta_request(
         &AggregatedLivenessReport {
             reported_at_ms: 10_000,
             dead_nodes: vec![],
             alive_nodes: vec!["node-0033".into()],
             degraded_nodes: vec![],
         },
+    )?;
+    let outside_resp = api.call_binary(
+        &peer(PeerRole::Agent, "rogue-agent"),
+        "/v1/ctrl/liveness-delta",
+        outside_body,
     );
     assert_eq!(outside_resp.status, 403);
 
@@ -610,9 +614,8 @@ fn control_plane_identity_hardening_a7_a29_a84() -> Result<()> {
         Err(Error::Unauthorized)
     ));
     // Controller peer cannot bypass node_id ownership on /v1/ctrl/heartbeat.
-    let ctrl_spoof = api.post_json(
+    let ctrl_spoof = api.post_heartbeat(
         &peer(PeerRole::Controller, "ctrl-1"),
-        "/v1/ctrl/heartbeat",
         &sample_heartbeat(forged_st.clone()),
     );
     assert_eq!(ctrl_spoof.status, 403);

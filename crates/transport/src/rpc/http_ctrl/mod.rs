@@ -15,8 +15,19 @@ const CTRL_MAX_IDLE_PER_ORIGIN: usize = 4;
 #[derive(Debug)]
 pub(crate) struct HttpCtrlResponse {
     pub status: u16,
+    pub content_type: Option<String>,
     pub leader_hint: Option<String>,
     pub body: Vec<u8>,
+}
+
+struct CtrlRequest<'a> {
+    method: Method,
+    origin: &'a str,
+    path: &'a str,
+    content_type: &'static str,
+    body: Vec<u8>,
+    max_reply_bytes: usize,
+    timeout: Duration,
 }
 
 /// Thread-safe `:7443` HTTPS mTLS client backed by [`HttpClient`].
@@ -48,7 +59,34 @@ impl HttpCtrlClient {
         max_reply_bytes: usize,
         timeout: Duration,
     ) -> std::result::Result<HttpCtrlResponse, HttpClientError> {
-        self.request(Method::POST, origin, path, body, max_reply_bytes, timeout)
+        self.send_request(CtrlRequest {
+            method: Method::POST,
+            origin,
+            path,
+            content_type: "application/json",
+            body,
+            max_reply_bytes,
+            timeout,
+        })
+    }
+
+    pub(crate) fn post_binary(
+        &self,
+        origin: &str,
+        path: &str,
+        body: Vec<u8>,
+        max_reply_bytes: usize,
+        timeout: Duration,
+    ) -> std::result::Result<HttpCtrlResponse, HttpClientError> {
+        self.send_request(CtrlRequest {
+            method: Method::POST,
+            origin,
+            path,
+            content_type: contracts::controller::CTRL_BINARY_CONTENT_TYPE,
+            body,
+            max_reply_bytes,
+            timeout,
+        })
     }
 
     #[cfg(test)]
@@ -75,6 +113,7 @@ impl HttpCtrlClient {
     /// from one that may have reached the controller
     /// ([`HttpClientError::maybe_delivered`]); `?` converts them through the
     /// single `From<HttpClientError>` authority.
+    #[cfg(test)]
     pub(crate) fn request(
         &self,
         method: Method,
@@ -84,19 +123,47 @@ impl HttpCtrlClient {
         max_reply_bytes: usize,
         timeout: Duration,
     ) -> std::result::Result<HttpCtrlResponse, HttpClientError> {
+        self.send_request(CtrlRequest {
+            method,
+            origin,
+            path,
+            content_type: "application/json",
+            body,
+            max_reply_bytes,
+            timeout,
+        })
+    }
+
+    fn send_request(
+        &self,
+        params: CtrlRequest<'_>,
+    ) -> std::result::Result<HttpCtrlResponse, HttpClientError> {
+        let CtrlRequest {
+            method,
+            origin,
+            path,
+            content_type,
+            body,
+            max_reply_bytes,
+            timeout,
+        } = params;
         parse_https_origin(origin)
             .map_err(|_| HttpClientError::InvalidUrl("invalid controller HTTPS origin"))?;
         let url = format!("{}{}", origin.trim_end_matches('/'), path);
         let req = HttpRequest::new(method, url)
-            .header_value(
-                CONTENT_TYPE,
-                http::HeaderValue::from_static("application/json"),
-            )
+            .header_value(CONTENT_TYPE, http::HeaderValue::from_static(content_type))
             .body(Bytes::from(body))
             .timeout(timeout)
             .max_response_bytes(max_reply_bytes);
 
         let resp = self.http.send_blocking(req)?;
+
+        let resp_content_type = resp
+            .headers
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|ct| ct.split(';').next().unwrap_or("").trim().to_owned())
+            .filter(|s| !s.is_empty());
 
         let leader_hint = resp
             .headers
@@ -107,6 +174,7 @@ impl HttpCtrlClient {
 
         Ok(HttpCtrlResponse {
             status: resp.status.as_u16(),
+            content_type: resp_content_type,
             leader_hint,
             body: resp.body.to_vec(),
         })

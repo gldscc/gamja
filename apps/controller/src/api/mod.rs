@@ -18,8 +18,9 @@ mod response;
 
 pub(crate) use guarded_op::{GuardedMutation, run_guarded_op};
 pub(crate) use response::{
-    dispatch_optional_with_roles, dispatch_with_roles, dispatch_with_roles_request_id, error_json,
-    error_response, ok_json, ok_json_arcs, propose_error_response, require_roles, run_blocking,
+    dispatch_binary_with_roles, dispatch_optional_with_roles, dispatch_with_roles,
+    dispatch_with_roles_request_id, error_json, error_response, ok_binary, ok_json, ok_json_arcs,
+    parse_binary_body, propose_error_response, require_roles, run_blocking,
 };
 
 use crate::{
@@ -37,13 +38,14 @@ use crate::{
 };
 use contracts::{
     controller::{
-        AdminOpRequest, AggregatedLivenessReport, AuditListRequest, ConsensusHeartbeat,
-        DiscoverRequest, DrainNodeRequest, EnrollK8sRequest, EnrollRequest, ForceRecoverRequest,
-        HeartbeatRequest, JoinTokenSpec, PeerRole, PlacementPolicyRecord, RenewRequest,
-        RevokeJoinTokenRequest, VoteRequest, WatchTopologyDeltaRequest,
+        AdminOpRequest, AuditListRequest, ConsensusHeartbeat, DiscoverRequest, DrainNodeRequest,
+        EnrollK8sRequest, EnrollRequest, ForceRecoverRequest, JoinTokenSpec,
+        MAX_FULL_RESYNC_RECORDS, NodeDescriptor, PeerRole, PlacementPolicyRecord, RenewRequest,
+        RevokeJoinTokenRequest, VoteRequest, binary_codec,
     },
-    replication::{QuorumReplica, ReplicatedBatch},
+    replication::{QuorumReplica, ReplicaId, ReplicatedBatch},
 };
+use model::cache::ShardedCache;
 use parking_lot::Mutex;
 use serde::de::DeserializeOwned;
 use std::sync::Arc;
@@ -76,6 +78,9 @@ pub(crate) struct ApiState {
     /// Serializes CA serial allocation + leaf signing + quorum commit so concurrent enrollments
     /// never collide on `next_serial`.
     pub(crate) ca_sign_lock: Mutex<()>,
+    /// Bounded sharded cache of static [`NodeDescriptor`] metadata keyed by `ReplicaId` +
+    /// `descriptor_hash` for steady-state binary heartbeat batches.
+    pub(crate) descriptor_cache: ShardedCache<ReplicaId, (u64, NodeDescriptor)>,
 }
 
 /// Build the async [`ControllerHandler`] mounted on `:7443`.
@@ -87,6 +92,7 @@ pub fn build_handler(consensus: Arc<ConsensusEngine>) -> Arc<ControllerHandler> 
         ephemeral,
         k8s_enroll,
         ca_sign_lock: Mutex::new(()),
+        descriptor_cache: ShardedCache::new(MAX_FULL_RESYNC_RECORDS),
     });
     Arc::new(move |req: ControllerHttpRequest| {
         let state = state.clone();
@@ -301,7 +307,10 @@ async fn handle_discovery_route(
             Err(resp) => resp,
         },
         "/v1/ctrl/watch-delta" => {
-            match parse_authenticated_json::<WatchTopologyDeltaRequest>(&req) {
+            if req.peer.is_none() {
+                return error_json(401, "mTLS SPIFFE peer certificate required");
+            }
+            match parse_binary_body(&req, binary_codec::decode_watch_topology_delta_request) {
                 Ok(body) => discovery::handle_watch_delta(state, body).await,
                 Err(resp) => resp,
             }
@@ -333,13 +342,12 @@ async fn handle_topology_and_autopilot_route(
             .await
         }
         "/v1/ctrl/liveness-delta" => {
-            dispatch_with_roles(
+            dispatch_binary_with_roles(
                 req,
                 &[PeerRole::Agent],
                 "liveness-delta worker failed",
-                move |peer, body: AggregatedLivenessReport| {
-                    tree::handle_liveness_delta(&state.consensus, &peer, body)
-                },
+                binary_codec::decode_liveness_delta_request,
+                move |peer, body| tree::handle_liveness_delta(&state.consensus, &peer, body),
             )
             .await
         }
@@ -403,13 +411,12 @@ async fn handle_topology_and_autopilot_route(
             .await
         }
         "/v1/ctrl/heartbeat" => {
-            dispatch_with_roles(
+            dispatch_binary_with_roles(
                 req,
                 &[PeerRole::Agent],
                 "heartbeat worker failed",
-                move |peer, body: HeartbeatRequest| {
-                    heartbeat::handle_agent_heartbeat(&state, peer, body)
-                },
+                binary_codec::decode_heartbeat_batch_request,
+                move |peer, body| heartbeat::handle_agent_heartbeat_batch(&state, peer, body),
             )
             .await
         }
@@ -537,6 +544,7 @@ mod tests {
         let admin_body = serde_json::to_vec(&admin_val).unwrap();
         let r1 = handler(ControllerHttpRequest {
             path: "/v1/ctrl/admin/execute".into(),
+            content_type: "application/json".into(),
             body: admin_body.clone(),
             peer: peer.clone(),
             fingerprint: Some([7; 16]),
@@ -546,6 +554,7 @@ mod tests {
         assert_eq!(r1.status, 200);
         let r2 = handler(ControllerHttpRequest {
             path: "/v1/ctrl/admin/execute".into(),
+            content_type: "application/json".into(),
             body: admin_body,
             peer: peer.clone(),
             fingerprint: Some([7; 16]),
@@ -566,6 +575,7 @@ mod tests {
         .unwrap();
         let t1 = handler(ControllerHttpRequest {
             path: "/v1/ctrl/tokens/issue".into(),
+            content_type: "application/json".into(),
             body: tok_body.clone(),
             peer: peer.clone(),
             fingerprint: Some([7; 16]),
@@ -581,6 +591,7 @@ mod tests {
 
         let t2 = handler(ControllerHttpRequest {
             path: "/v1/ctrl/tokens/issue".into(),
+            content_type: "application/json".into(),
             body: tok_body,
             peer,
             fingerprint: Some([7; 16]),

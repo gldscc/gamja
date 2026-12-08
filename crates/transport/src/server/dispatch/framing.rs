@@ -213,6 +213,15 @@ pub(crate) fn is_controller_json_path(path: &str) -> bool {
         || matches!(path, "/v1/owners" | "/v1/placements" | "/v1/authorize")
 }
 
+/// Internal control-plane hot paths hard-cut exclusively to compact binary wire
+/// (`application/vnd.gamja.ctrl+bin`) with zero JSON fallback.
+pub(crate) fn is_controller_binary_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/v1/ctrl/heartbeat" | "/v1/ctrl/watch-delta" | "/v1/ctrl/liveness-delta"
+    )
+}
+
 /// A dispatch-level refusal that the endpoint states as a bare status and text:
 /// the typed envelope's kind follows the status ([`crate::http_json::status_error_kind`]).
 fn status_error_response(status: u16, message: &str) -> Response<ResponseBody> {
@@ -253,20 +262,31 @@ pub(super) async fn dispatch_controller_json(
         body,
     } = request;
 
-    let content_type_ok = headers
+    let binary_route = is_controller_binary_path(&path);
+    let media = headers
         .get(hyper::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|ct| {
-            let media = ct.split(';').next().unwrap_or("").trim();
-            media.eq_ignore_ascii_case("application/json")
-        });
-    if !content_type_ok {
+        .map(|ct| ct.split(';').next().unwrap_or("").trim())
+        .unwrap_or("");
+    if binary_route {
+        if !media.eq_ignore_ascii_case(contracts::controller::CTRL_BINARY_CONTENT_TYPE) {
+            return reject_pre_body(
+                body,
+                status_error_response(
+                    415,
+                    "controller hot-path API requires application/vnd.gamja.ctrl+bin content type",
+                ),
+            )
+            .await;
+        }
+    } else if !media.eq_ignore_ascii_case("application/json") {
         return reject_pre_body(
             body,
             status_error_response(400, "controller API requires application/json content type"),
         )
         .await;
     }
+    let content_type = media.to_owned();
 
     let (peer, fingerprint) = extract_peer_identity(peer);
     if state.config.enforces_role_rbac()
@@ -288,14 +308,19 @@ pub(super) async fn dispatch_controller_json(
         }
     }
 
-    let body =
-        match limits::read(body, MAX_CONTROLLER_JSON_BODY, state.config.request_timeout).await {
-            Ok(bytes) => Vec::from(bytes),
-            Err(error) => return body_error_response(error),
-        };
+    let max_body = if binary_route {
+        contracts::controller::MAX_CTRL_FRAME_BYTES
+    } else {
+        MAX_CONTROLLER_JSON_BODY
+    };
+    let body = match limits::read(body, max_body, state.config.request_timeout).await {
+        Ok(bytes) => Vec::from(bytes),
+        Err(error) => return body_error_response(error),
+    };
 
     let reply = handler(ControllerHttpRequest {
         path,
+        content_type,
         body,
         peer,
         fingerprint,

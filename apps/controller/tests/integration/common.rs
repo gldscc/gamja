@@ -339,11 +339,68 @@ impl ApiCaller {
     pub fn call(&self, p: &PeerPrincipal, path: &str, body: Vec<u8>) -> ControllerHttpResponse {
         self.rt.block_on((self.handler)(ControllerHttpRequest {
             path: path.into(),
+            content_type: "application/json".into(),
             body,
             peer: Some(p.clone()),
             fingerprint: None,
             remote_addr: None,
         }))
+    }
+    pub fn call_binary(
+        &self,
+        p: &PeerPrincipal,
+        path: &str,
+        body: Vec<u8>,
+    ) -> ControllerHttpResponse {
+        self.rt.block_on((self.handler)(ControllerHttpRequest {
+            path: path.into(),
+            content_type: contracts::controller::CTRL_BINARY_CONTENT_TYPE.into(),
+            body,
+            peer: Some(p.clone()),
+            fingerprint: None,
+            remote_addr: None,
+        }))
+    }
+    pub fn post_heartbeat(
+        &self,
+        p: &PeerPrincipal,
+        req: &HeartbeatRequest,
+    ) -> ControllerHttpResponse {
+        let descriptor = contracts::controller::NodeDescriptor {
+            group_id: req.status.group_id,
+            node_id: req.status.node_id.clone(),
+            pool_id: req.status.pool_id.clone(),
+            rack: req.status.rack.clone(),
+            rpc_addr: req.status.rpc_addr.clone(),
+            metrics_addr: req.status.metrics_addr.clone(),
+            zone: req.zone.clone(),
+            media_class: req.media_class.clone(),
+            tier_role: req.tier_role.clone(),
+            labels: req.labels.clone(),
+            primary_affinity: req.primary_affinity,
+        };
+        let descriptor_hash = descriptor.descriptor_hash().unwrap();
+        let batch = contracts::controller::HeartbeatBatchRequest {
+            entries: vec![contracts::controller::HeartbeatItem {
+                replica_id: req.status.replica_id,
+                descriptor_hash,
+                descriptor: Some(descriptor),
+                node_state: req.status.node_state,
+                role: req.status.role,
+                last_term: req.status.last_term.get(),
+                durable_order: req.status.committed_order,
+                in_flight_maintenance: contracts::controller::maintenance_kinds_to_mask(
+                    &req.in_flight_maintenance,
+                ),
+                capacity_bytes: req.status.disk.capacity_bytes,
+                committed_bytes: req.status.disk.committed_bytes,
+                memory_used_bytes: req.status.memory.used_bytes,
+                memory_budget_bytes: req.status.memory.budget_bytes,
+            }],
+        };
+        let bytes = contracts::controller::binary_codec::encode_heartbeat_batch_request(&batch)
+            .expect("encode heartbeat batch");
+        self.call_binary(p, "/v1/ctrl/heartbeat", bytes)
     }
     pub fn post(&self, p: &PeerPrincipal, path: &str, raw: &str) -> ControllerHttpResponse {
         self.call(p, path, raw.as_bytes().to_vec())

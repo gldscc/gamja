@@ -853,6 +853,7 @@ fn k8s_sa_jwt_zero_touch_bootstrap_e2e_over_live_controller_tls() -> Result<()> 
         .build()?;
     let mismatched = rt.block_on(handler(transport::ControllerHttpRequest {
         path: "/v1/ctrl/enroll-k8s".into(),
+        content_type: "application/json".into(),
         body: agent_body.clone(),
         peer: None,
         fingerprint: None,
@@ -861,6 +862,7 @@ fn k8s_sa_jwt_zero_touch_bootstrap_e2e_over_live_controller_tls() -> Result<()> 
     assert_eq!(mismatched.status, 401);
     let matched = rt.block_on(handler(transport::ControllerHttpRequest {
         path: "/v1/ctrl/enroll-k8s".into(),
+        content_type: "application/json".into(),
         body: agent_body,
         peer: None,
         fingerprint: None,

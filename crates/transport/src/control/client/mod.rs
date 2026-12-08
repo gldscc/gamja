@@ -1,5 +1,6 @@
 //! Multi-seed `gamja-controller:7443` mTLS client with leader redirect & quorum failover.
 
+mod binary;
 mod delivery;
 mod enroll;
 mod rpc;
@@ -15,9 +16,10 @@ use contracts::{
     controller::{
         AdminOpReply, AdminOpRequest, AggregatedLivenessReport, AuditListReply, AuditListRequest,
         ClusterSnapshot, DiscoverReply, DiscoverRequest, DrainNodeReply, DrainNodeRequest,
-        ForceRecoverReply, ForceRecoverRequest, HeartbeatReply, HeartbeatRequest, IssuedJoinToken,
-        JoinTokenSpec, JoinTokenSummary, PlacementPolicyRecord, RevokeJoinTokenRequest,
-        WatchTopologyDeltaReply, WatchTopologyDeltaRequest, validate_node_id,
+        ForceRecoverReply, ForceRecoverRequest, HeartbeatBatchReply, HeartbeatBatchRequest,
+        HeartbeatReply, HeartbeatRequest, IssuedJoinToken, JoinTokenSpec, JoinTokenSummary,
+        PlacementPolicyRecord, RevokeJoinTokenRequest, WatchTopologyDeltaReply,
+        WatchTopologyDeltaRequest, binary_codec, validate_node_id,
     },
     events::CloudEvent,
 };
@@ -56,7 +58,30 @@ impl ControllerClient {
 
     pub fn heartbeat(&self, request: &HeartbeatRequest) -> Result<HeartbeatReply> {
         request.validate()?;
-        self.query_json("/v1/ctrl/heartbeat", request, None)
+        let batch = binary::heartbeat_request_to_batch(request)?;
+        let reply = self.heartbeat_batch(&batch)?;
+        let desired_state = reply
+            .desired_states
+            .iter()
+            .find(|d| d.replica_id == request.status.replica_id)
+            .map(|d| d.desired_state);
+        Ok(HeartbeatReply {
+            revision: reply.revision,
+            server_time_ms: reply.server_time_ms,
+            desired_state,
+            domain_revisions: reply.domain_revisions,
+        })
+    }
+
+    pub fn heartbeat_batch(&self, request: &HeartbeatBatchRequest) -> Result<HeartbeatBatchReply> {
+        request.validate()?;
+        let payload = binary_codec::encode_heartbeat_batch_request(request)?;
+        self.query_binary(
+            "/v1/ctrl/heartbeat",
+            payload,
+            None,
+            binary_codec::decode_heartbeat_batch_reply,
+        )
     }
 
     pub fn cluster_snapshot(&self) -> Result<ClusterSnapshot> {
@@ -117,7 +142,13 @@ impl ControllerClient {
     ) -> Result<WatchTopologyDeltaReply> {
         request.validate()?;
         let extra = Duration::from_millis(request.wait_timeout_ms.saturating_add(5_000));
-        self.query_json("/v1/ctrl/watch-delta", request, Some(extra))
+        let payload = binary_codec::encode_watch_topology_delta_request(request)?;
+        self.query_binary(
+            "/v1/ctrl/watch-delta",
+            payload,
+            Some(extra),
+            binary_codec::decode_watch_topology_delta_reply,
+        )
     }
 
     pub fn report_liveness_delta(
@@ -125,7 +156,13 @@ impl ControllerClient {
         request: &AggregatedLivenessReport,
     ) -> Result<LivenessDeltaReply> {
         request.validate()?;
-        self.query_json("/v1/ctrl/liveness-delta", request, None)
+        let payload = binary_codec::encode_liveness_delta_request(request)?;
+        self.query_binary(
+            "/v1/ctrl/liveness-delta",
+            payload,
+            None,
+            binary_codec::decode_liveness_delta_reply,
+        )
     }
 
     pub fn advance_drain(&self, request: &DrainNodeRequest) -> Result<DrainNodeReply> {

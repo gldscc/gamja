@@ -189,17 +189,18 @@ impl ServerConfig {
     }
 }
 
-/// HTTP/1.1 JSON-over-mTLS request passed to a mounted `gamja-controller` API handler.
+/// HTTP/1.1 JSON-or-binary-over-mTLS request passed to a mounted `gamja-controller` API handler.
 #[derive(Clone, Debug)]
 pub struct ControllerHttpRequest {
     pub path: String,
+    pub content_type: String,
     pub body: Vec<u8>,
     pub peer: Option<PeerPrincipal>,
     pub fingerprint: Option<[u8; 16]>,
     pub remote_addr: Option<SocketAddr>,
 }
 
-/// HTTP/1.1 JSON-over-mTLS response returned by a mounted `gamja-controller` API handler.
+/// HTTP/1.1 JSON-or-binary-over-mTLS response returned by a mounted `gamja-controller` API handler.
 #[derive(Clone, Debug)]
 pub struct ControllerHttpResponse {
     pub status: u16,
@@ -213,6 +214,15 @@ impl ControllerHttpResponse {
         Self {
             status,
             content_type: "application/json",
+            body,
+            leader_hint: None,
+        }
+    }
+
+    pub fn binary(status: u16, body: Vec<u8>) -> Self {
+        Self {
+            status,
+            content_type: contracts::controller::CTRL_BINARY_CONTENT_TYPE,
             body,
             leader_hint: None,
         }

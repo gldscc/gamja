@@ -43,6 +43,7 @@ fn sample_descriptor(n: u8) -> NodeDescriptor {
     labels.insert("env".into(), "prod".into());
     labels.insert("rack-slot".into(), format!("u{n}"));
     NodeDescriptor {
+        group_id: Some(ReplicaGroupId([n.saturating_add(1); 16])),
         node_id: format!("agent-{n}"),
         pool_id: format!("pool-{n}"),
         rack: format!("rack-{}", n % 4),

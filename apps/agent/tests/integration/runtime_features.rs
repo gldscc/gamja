@@ -1196,14 +1196,19 @@ fn agent_controller_console_gateway_3way_ssot_mtls_e2e() -> Result<()> {
     let ctrl_handler = Arc::new(|req: transport::ControllerHttpRequest| {
         Box::pin(async move {
             match req.path.as_str() {
-                "/v1/ctrl/heartbeat" => ControllerHttpResponse::json(
+                "/v1/ctrl/heartbeat" => ControllerHttpResponse::binary(
                     200,
-                    serde_json::to_vec(&contracts::controller::HeartbeatReply {
-                        revision: 1,
-                        server_time_ms: 1_700_000_000_000,
-                        desired_state: None,
-                        domain_revisions: contracts::controller::ControlDomainRevisions::default(),
-                    })
+                    contracts::controller::binary_codec::encode_heartbeat_batch_reply(
+                        &contracts::controller::HeartbeatBatchReply {
+                            revision: 1,
+                            epoch: 1,
+                            server_time_ms: 1_700_000_000_000,
+                            domain_revisions:
+                                contracts::controller::ControlDomainRevisions::default(),
+                            desired_states: vec![],
+                            missing_descriptors: vec![],
+                        },
+                    )
                     .unwrap(),
                 ),
                 "/v1/ctrl/discover" => ControllerHttpResponse::json(

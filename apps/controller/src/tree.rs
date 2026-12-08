@@ -171,12 +171,15 @@ pub(crate) fn handle_liveness_delta(
     }
 
     let meta = store.raft_meta();
-    ok_json(&LivenessDeltaReply {
-        revision: meta.revision,
-        epoch: meta.cluster_epoch.max(1),
-        accepted_alive,
-        transitions_committed,
-    })
+    crate::api::ok_binary(
+        &LivenessDeltaReply {
+            revision: meta.revision,
+            epoch: meta.cluster_epoch.max(1),
+            accepted_alive,
+            transitions_committed,
+        },
+        contracts::controller::binary_codec::encode_liveness_delta_reply,
+    )
 }
 
 fn compute_sorted_live_nodes_arc(agents: &crate::store::AgentsSnapshot) -> Vec<String> {

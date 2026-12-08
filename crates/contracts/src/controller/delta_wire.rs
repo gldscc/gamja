@@ -124,6 +124,8 @@ pub fn maintenance_mask_to_kinds(mask: u8) -> Result<Vec<MaintenanceKind>> {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeDescriptor {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<crate::replication::ReplicaGroupId>,
     pub node_id: String,
     pub pool_id: String,
     #[serde(default)]
@@ -145,6 +147,9 @@ pub struct NodeDescriptor {
 
 impl NodeDescriptor {
     pub fn validate(&self) -> Result<()> {
+        if let Some(group_id) = self.group_id {
+            group_id.validate()?;
+        }
         validate_node_id(&self.node_id)?;
         if self.pool_id.is_empty()
             || self.pool_id.len() > MAX_POOL_ID_BYTES

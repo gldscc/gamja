@@ -155,7 +155,7 @@ pub(super) async fn handle_watch_delta(
             Ok(res) => res,
             Err(err) => return error_response(err),
         };
-        ok_json(&WatchTopologyDeltaReply {
+        let reply = WatchTopologyDeltaReply {
             revision,
             epoch,
             leader_id,
@@ -163,7 +163,22 @@ pub(super) async fn handle_watch_delta(
             delta,
             full_snapshot,
             next_snapshot_cursor: None,
-        })
+        };
+        if reply.full_snapshot.is_some() {
+            let cursor = req
+                .snapshot_cursor
+                .filter(|c| c.snapshot_revision == reply.revision);
+            return match contracts::controller::binary_codec::encode_full_resync_page(
+                &reply, cursor,
+            ) {
+                Ok((frame, _)) => super::response::ok_binary_bytes(frame),
+                Err(err) => error_response(err),
+            };
+        }
+        super::response::ok_binary(
+            &reply,
+            contracts::controller::binary_codec::encode_watch_topology_delta_reply,
+        )
     })
     .await
 }

@@ -832,11 +832,7 @@ fn clock_skew_and_expired_lease_writer_fencing_prevents_split_brain() -> Result<
     );
     stale_claim_t1.group_id = Some(grp);
     stale_claim_t1.last_term = AuthorityTerm(1);
-    let resp1 = api.post_json(
-        &stale_peer,
-        "/v1/ctrl/heartbeat",
-        &sample_heartbeat(stale_claim_t1),
-    );
+    let resp1 = api.post_heartbeat(&stale_peer, &sample_heartbeat(stale_claim_t1));
     assert_eq!(resp1.status, 200);
 
     // Attempt 2: Split-brain rival Primary heartbeat at EQUAL term 2 after promotion -> MUST stay Follower & Fenced!
@@ -849,11 +845,7 @@ fn clock_skew_and_expired_lease_writer_fencing_prevents_split_brain() -> Result<
     );
     stale_claim_t2.group_id = Some(grp);
     stale_claim_t2.last_term = AuthorityTerm(2);
-    let resp2 = api.post_json(
-        &stale_peer,
-        "/v1/ctrl/heartbeat",
-        &sample_heartbeat(stale_claim_t2),
-    );
+    let resp2 = api.post_heartbeat(&stale_peer, &sample_heartbeat(stale_claim_t2));
     assert_eq!(resp2.status, 200);
 
     // Attempt 3: Forward clock-skewed UpsertAgent at stale term 1 -> apply::agents MUST still fence it!
@@ -907,11 +899,7 @@ fn clock_skew_and_expired_lease_writer_fencing_prevents_split_brain() -> Result<
     );
     clean_follower.group_id = Some(grp);
     clean_follower.last_term = AuthorityTerm(2);
-    let resp4 = api.post_json(
-        &stale_peer,
-        "/v1/ctrl/heartbeat",
-        &sample_heartbeat(clean_follower),
-    );
+    let resp4 = api.post_heartbeat(&stale_peer, &sample_heartbeat(clean_follower));
     assert_eq!(resp4.status, 200);
     let recovered = admin
         .discover(&DiscoverRequest::default())?

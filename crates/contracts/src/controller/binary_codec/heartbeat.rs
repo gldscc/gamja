@@ -2,9 +2,9 @@
 
 use super::{
     CTRL_WIRE_VERSION, WIRE_ENDIAN, check_decode_frame_size, check_encoded_frame_size,
-    map_validation_as_corruption, read_labels, read_node_state, read_opt_u8, read_replica_id,
-    read_replica_role, write_labels, write_node_state, write_opt_u8, write_replica_id,
-    write_replica_role,
+    map_validation_as_corruption, read_labels, read_node_state, read_opt_u8, read_replica_group_id,
+    read_replica_id, read_replica_role, write_labels, write_node_state, write_opt_u8,
+    write_replica_group_id, write_replica_id, write_replica_role,
 };
 use crate::controller::{
     ControlDomainRevisions, DesiredNodeState, HeartbeatBatchReply, HeartbeatBatchRequest,
@@ -47,6 +47,13 @@ fn write_node_descriptor(writer: &mut BinaryWriter, desc: &NodeDescriptor) -> Re
     )?;
     write_labels(writer, &desc.labels)?;
     write_opt_u8(writer, desc.primary_affinity);
+    match desc.group_id {
+        None => writer.write_u8(0),
+        Some(group_id) => {
+            writer.write_u8(1);
+            write_replica_group_id(writer, group_id);
+        }
+    }
     Ok(())
 }
 
@@ -77,7 +84,17 @@ fn read_node_descriptor(reader: &mut BinaryReader<'_>) -> Result<NodeDescriptor>
         .map(str::to_owned);
     let labels = read_labels(reader)?;
     let primary_affinity = read_opt_u8(reader)?;
+    let group_id = match reader.read_u8()? {
+        0 => None,
+        1 => Some(read_replica_group_id(reader)?),
+        other => {
+            return Err(Error::Corruption(
+                format!("corrupt NodeDescriptor: invalid group_id tag {other}").into(),
+            ));
+        }
+    };
     let desc = NodeDescriptor {
+        group_id,
         node_id,
         pool_id,
         rack,

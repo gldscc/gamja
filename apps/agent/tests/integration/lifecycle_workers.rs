@@ -6,7 +6,7 @@ use super::{base_cfg, env_cfg, sign_leaf, test_pki};
 use contracts::{
     ObjectService,
     containers::{Create, Directory, Kind as ContainerKind},
-    controller::{ControlDomainRevisions, DiscoverReply, HeartbeatReply},
+    controller::{ControlDomainRevisions, DiscoverReply},
     object_meta::{self, ObjectMeta, S3_METADATA_VERSION},
     ops::{IlmAction, IlmPolicy, IlmRule, QuotaRule, SnapshotSchedule, TenantQuota},
     replication::ReplicaId,
@@ -696,14 +696,18 @@ fn live_controller_mtls_background_ilm_and_snapshot_workers_and_outage_resilienc
                     })
                     .unwrap(),
                 ),
-                "/v1/ctrl/heartbeat" => ControllerHttpResponse::json(
+                "/v1/ctrl/heartbeat" => ControllerHttpResponse::binary(
                     200,
-                    serde_json::to_vec(&HeartbeatReply {
-                        revision: rev,
-                        server_time_ms: now * 1000,
-                        desired_state: None,
-                        domain_revisions: ControlDomainRevisions::default(),
-                    })
+                    contracts::controller::binary_codec::encode_heartbeat_batch_reply(
+                        &contracts::controller::HeartbeatBatchReply {
+                            revision: rev,
+                            epoch: 1,
+                            server_time_ms: now * 1000,
+                            domain_revisions: ControlDomainRevisions::default(),
+                            desired_states: vec![],
+                            missing_descriptors: vec![],
+                        },
+                    )
                     .unwrap(),
                 ),
                 "/v1/ctrl/ops/runtime-limits" => ControllerHttpResponse::json(
