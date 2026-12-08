@@ -488,8 +488,10 @@ fn write_secret_file(path: &Path, bytes: &[u8]) -> Result<()> {
     model::fs::atomic_write(path, bytes, Some(0o600))
 }
 
-/// Resolve a path to its effective filesystem identity by canonicalizing existing prefixes,
-/// following both existing and dangling symlinks, and lexically normalizing `.` / `..`.
+/// Resolve a directory destination to its effective filesystem identity by canonicalizing
+/// existing directory prefixes, following symlinks (with loop protection), and lexically
+/// normalizing `.` / `..`. Fails closed on any non-`NotFound` inspection error or existing
+/// non-directory component.
 fn resolve_effective_path(path: &Path) -> Result<PathBuf> {
     const MAX_SYMLINK_DEPTH: usize = 40;
     let base = if path.is_absolute() {
@@ -519,27 +521,42 @@ fn resolve_effective_path_depth(path: &Path, depth: usize, max_depth: usize) -> 
             }
             Component::Normal(seg) => {
                 resolved.push(seg);
-                match std::fs::canonicalize(&resolved) {
-                    Ok(canon) => resolved = canon,
-                    Err(_) => {
-                        if let Ok(meta) = std::fs::symlink_metadata(&resolved)
-                            && meta.file_type().is_symlink()
-                        {
-                            let target = std::fs::read_link(&resolved).map_err(|e| {
-                                Error::invalid_input(
-                                    "failed to read symlink in controller state_dir",
-                                    e,
-                                )
-                            })?;
-                            let next = if target.is_absolute() {
-                                target
-                            } else {
-                                resolved
-                                    .parent()
-                                    .map_or_else(|| target.clone(), |p| p.join(&target))
-                            };
-                            resolved = resolve_effective_path_depth(&next, depth + 1, max_depth)?;
-                        }
+                match std::fs::symlink_metadata(&resolved) {
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        return Err(Error::invalid_input(
+                            "controller destination path could not be inspected",
+                            err,
+                        ));
+                    }
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        let target = std::fs::read_link(&resolved).map_err(|e| {
+                            Error::invalid_input(
+                                "failed to read symlink in controller state_dir",
+                                e,
+                            )
+                        })?;
+                        let next = if target.is_absolute() {
+                            target
+                        } else {
+                            resolved
+                                .parent()
+                                .map_or_else(|| target.clone(), |p| p.join(&target))
+                        };
+                        resolved = resolve_effective_path_depth(&next, depth + 1, max_depth)?;
+                    }
+                    Ok(meta) if meta.is_dir() => {
+                        resolved = std::fs::canonicalize(&resolved).map_err(|e| {
+                            Error::invalid_input(
+                                "failed to canonicalize controller destination directory",
+                                e,
+                            )
+                        })?;
+                    }
+                    Ok(_) => {
+                        return Err(Error::InvalidArgument(
+                            "controller destination path component is not a directory".into(),
+                        ));
                     }
                 }
             }
@@ -955,5 +972,82 @@ mod tests {
         );
         assert!(!cfgs[0].pki_dir().join("tls.crt").exists());
         assert!(!cfgs[2].pki_dir().exists());
+    }
+
+    #[test]
+    fn unusable_destination_on_later_controller_fails_closed_before_writing_earlier_pki() {
+        // 1. Existing regular file at ctrl-3's state_dir; ctrl-1 has a pre-existing CA file,
+        //    ctrl-2 has no PKI dir yet. Neither may be modified.
+        let dir = tempfile::tempdir().unwrap();
+        let cfgs = make_three_node_ensemble(dir.path(), "c-file-state");
+        model::fs::ensure_dir(&cfgs[0].pki_dir(), "ctrl-1 pki").unwrap();
+        let ctrl1_ca = cfgs[0].pki_dir().join("ca.crt");
+        model::fs::atomic_write(&ctrl1_ca, b"UNTOUCHED-CA", None).unwrap();
+        model::fs::atomic_write(&cfgs[2].state_dir, b"not-a-directory", None).unwrap();
+
+        assert!(matches!(
+            validate_ensemble(&cfgs),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            init_cluster(&cfgs),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert_eq!(
+            model::fs::read_text(&ctrl1_ca, 1024).unwrap(),
+            "UNTOUCHED-CA"
+        );
+        assert!(!cfgs[0].pki_dir().join("tls.crt").exists());
+        assert!(!cfgs[1].pki_dir().exists());
+
+        // 2. Existing regular file at ctrl-3's pki_dir(); earlier controllers remain untouched.
+        let dir = tempfile::tempdir().unwrap();
+        let cfgs = make_three_node_ensemble(dir.path(), "c-file-pki");
+        model::fs::ensure_dir(&cfgs[2].state_dir, "ctrl-3 state").unwrap();
+        model::fs::atomic_write(&cfgs[2].pki_dir(), b"not-a-directory", None).unwrap();
+
+        assert!(matches!(
+            validate_ensemble(&cfgs),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            init_cluster(&cfgs),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(!cfgs[0].pki_dir().exists());
+        assert!(!cfgs[1].pki_dir().exists());
+        assert_eq!(
+            model::fs::read_text(&cfgs[2].pki_dir(), 1024).unwrap(),
+            "not-a-directory"
+        );
+
+        // 3. Symlink loop and symlink-to-file on a later controller fail closed before any writes.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let dir = tempfile::tempdir().unwrap();
+            let cfgs = make_three_node_ensemble(dir.path(), "c-symlink-loop");
+            symlink(&cfgs[2].state_dir, &cfgs[2].state_dir).unwrap();
+            assert!(matches!(
+                init_cluster(&cfgs),
+                Err(Error::InvalidArgument(_))
+            ));
+            assert!(!cfgs[0].pki_dir().exists());
+            assert!(!cfgs[1].pki_dir().exists());
+
+            let dir = tempfile::tempdir().unwrap();
+            let cfgs = make_three_node_ensemble(dir.path(), "c-symlink-file");
+            let blocking_file = dir.path().join("blocking-file");
+            model::fs::atomic_write(&blocking_file, b"regular-file", None).unwrap();
+            model::fs::ensure_dir(&cfgs[2].state_dir, "ctrl-3 state").unwrap();
+            symlink(&blocking_file, cfgs[2].pki_dir()).unwrap();
+            assert!(matches!(
+                init_cluster(&cfgs),
+                Err(Error::InvalidArgument(_))
+            ));
+            assert!(!cfgs[0].pki_dir().exists());
+            assert!(!cfgs[1].pki_dir().exists());
+        }
     }
 }
