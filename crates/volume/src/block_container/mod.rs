@@ -377,6 +377,10 @@ mod tests {
             group,
             crate::budget::Limits::default(),
         )?);
+        let backings = store
+            .stable_backing_ids()?
+            .expect("image store has stable backing id");
+        store.approve_backings(&backings)?;
         let [s0, s1] = crate::journal::Shard::create_embedded_pair_with_binding(
             &container,
             Arc::clone(&store),
@@ -395,6 +399,10 @@ mod tests {
             reopened,
             crate::budget::Limits::default(),
         )?);
+        let reopened_backings = reopened_store
+            .stable_backing_ids()?
+            .expect("reopened image store has stable backing id");
+        reopened_store.approve_backings(&reopened_backings)?;
         let r0 = crate::journal::Shard::open_embedded(
             &reopened_container,
             Arc::clone(&reopened_store),

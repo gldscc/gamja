@@ -262,6 +262,7 @@ impl Segments {
 
 impl Store {
     pub(super) fn bind_journal_segments(&self, segments: Arc<Segments>) -> Result<()> {
+        self.verify_approved_backing(&segments.window)?;
         self.inner.journal.segments[usize::from(segments.identity.shard)]
             .set(segments)
             .map_err(|_| Error::corruption("journal segment address space is already bound"))

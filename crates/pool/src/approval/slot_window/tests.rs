@@ -75,6 +75,10 @@ impl SlotWindowFixture {
             Group::create_image(dir.path().join("pool"), 64 << 20)?,
             Limits::default(),
         )?);
+        let backings = store
+            .stable_backing_ids()?
+            .expect("image store has stable backing id");
+        store.approve_backings(&backings)?;
         let other = Arc::new(Store::new(
             Group::create_image(dir.path().join("other"), 64 << 20)?,
             Limits::default(),

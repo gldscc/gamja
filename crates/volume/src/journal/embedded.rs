@@ -36,6 +36,7 @@ impl Shard {
         shard: u16,
     ) -> Result<Self> {
         let _ = lane_for_shard(shard)?;
+        store.verify_approved_container(container)?;
         if Self::has_binding(&store, shard)? {
             return Err(Error::Conflict(
                 "Pool already has this shard checkpoint".into(),
@@ -62,6 +63,7 @@ impl Shard {
                 "invalid embedded journal shard pair".into(),
             ));
         }
+        store.verify_approved_container(container)?;
         let snapshot = store.snapshot()?;
         for shard in shards {
             if store.inner.journal.segments[usize::from(shard)]
@@ -105,6 +107,7 @@ impl Shard {
     ) -> Result<Self> {
         direct_io::verify_io_backend()?;
         let lane = lane_for_shard(shard)?;
+        store.verify_approved_container(container)?;
         let bounds = container.layout().lane_bounds(lane);
         let mut incarnation = [0; 16];
         getrandom::fill(&mut incarnation)
@@ -157,6 +160,7 @@ impl Shard {
     ) -> Result<Self> {
         direct_io::verify_io_backend()?;
         let lane = lane_for_shard(shard)?;
+        store.verify_approved_container(container)?;
         let bounds = container.layout().lane_bounds(lane);
         let _memory = store.reserve_memory(BUFFER_CHARGE)?;
         let log = container.file().with_window(bounds.offset, LOG_LENGTH)?;

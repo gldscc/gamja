@@ -84,6 +84,7 @@ impl Pool {
             ));
         }
         let store = Arc::new(Store::new(group, limits)?);
+        approve_store_backings(&store)?;
         let fabric = match fabric {
             Some(f) => f,
             None => open_pool_slab_fabric(&store, explicit_approval_dir.as_deref())?,
@@ -149,6 +150,7 @@ impl Pool {
 
     pub fn open_store(group: Group, limits: Limits) -> Result<Arc<Store>> {
         let store = Arc::new(Store::new(group, limits)?);
+        approve_store_backings(&store)?;
         format::check(store.get(FORMAT_KEY)?.as_deref())?;
         Ok(store)
     }
@@ -159,6 +161,7 @@ impl Pool {
         profile: &volume::StoreRuntimeProfile,
     ) -> Result<Arc<Store>> {
         let store = Arc::new(Store::new_with_profile(group, limits, profile)?);
+        approve_store_backings(&store)?;
         format::check(store.get(FORMAT_KEY)?.as_deref())?;
         Ok(store)
     }
@@ -381,6 +384,13 @@ fn open_pool_slab_fabric(
         cfg,
         transport as Arc<dyn ShardTransport>,
     )?))
+}
+
+fn approve_store_backings(store: &Store) -> Result<()> {
+    let backings = store.stable_backing_ids()?.ok_or_else(|| {
+        Error::Conflict("opened Store backing devices have unknown identities".into())
+    })?;
+    store.approve_backings(&backings)
 }
 
 fn local_pool_replica_target(
