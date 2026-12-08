@@ -108,11 +108,7 @@ impl ConsoleAuthService {
         if self.last_synced.lock().as_ref() == Some(&runtime) {
             return Ok(false);
         }
-        let (next_state, oidc_secret, scim_token) = self.state_from_runtime(&runtime).await?;
-        self.authority.reload_external_auth(next_state).await?;
-        self.secrets.set_oidc_secret(oidc_secret);
-        self.secrets.set_scim_token(scim_token);
-        *self.last_synced.lock() = Some(runtime);
+        self.apply_runtime_snapshot(runtime).await?;
         Ok(true)
     }
 
@@ -200,12 +196,12 @@ impl ConsoleAuthService {
         scim_cfg.enabled = req.scim.enabled;
         scim_cfg.static_bearer_token = candidate_scim_token;
 
-        let mut next_state = ExternalAuthState {
+        let candidate_state = ExternalAuthState {
             oidc: oidc_cfg,
             saml: saml_cfg,
             scim: scim_cfg,
         };
-        next_state.validate(self.allow_insecure_loopback)?;
+        candidate_state.validate(self.allow_insecure_loopback)?;
 
         // Supply active local static secrets only as conditional bootstrap fallbacks; the
         // authoritative Controller state machine seeds them only when no value is stored yet,
@@ -231,34 +227,19 @@ impl ConsoleAuthService {
         let ctrl_req = ControllerExternalAuthUpsertReq::from_public(req, Some(bootstrap_secrets));
         ctrl_req.validate()?;
 
-        let mut saved = self.backend.upsert_config(ctrl_req).await?;
+        let _ = self.backend.upsert_config(ctrl_req).await?;
 
-        // Re-read Controller's authoritative runtime secrets so a Console with stale cached
-        // credentials immediately converges to Controller-owned rotated secrets on blank saves.
+        // Re-read Controller's authoritative runtime snapshot and apply BOTH settings and
+        // credentials from that single snapshot before marking it `last_synced`. This prevents
+        // a concurrent write from another Console between upsert and runtime read from leaving
+        // this Console serving stale request settings while skipping subsequent syncs.
         let runtime = self.backend.get_runtime_config().await?;
-        let authoritative_oidc_secret = runtime
-            .oidc_client_secret
-            .as_ref()
-            .filter(|s| !s.expose_secret().is_empty())
-            .map(|s| Zeroizing::new(s.expose_secret().to_owned()));
-        let authoritative_scim_token = runtime
-            .scim_static_bearer_token
-            .as_ref()
-            .filter(|s| !s.expose_secret().is_empty())
-            .map(|s| Zeroizing::new(s.expose_secret().to_owned()));
-        if let Some(oidc) = next_state.oidc.as_mut() {
-            oidc.client_secret = authoritative_oidc_secret.clone();
-        }
-        next_state.scim.static_bearer_token = authoritative_scim_token.clone();
-
+        let mut saved = runtime.masked();
+        self.apply_runtime_snapshot(runtime).await?;
         let saved_issuers = self
             .authority
             .replace_workload_oidc_issuers(incoming_workload_issuers)
             .await?;
-        self.authority.reload_external_auth(next_state).await?;
-        self.secrets.set_oidc_secret(authoritative_oidc_secret);
-        self.secrets.set_scim_token(authoritative_scim_token);
-        *self.last_synced.lock() = Some(runtime);
         saved.workload_oidc_issuers = saved_issuers;
         self.apply_endpoints(&mut saved);
         Ok(saved)
@@ -284,6 +265,17 @@ impl ConsoleAuthService {
         self.secrets.set_scim_token(Some(new_token));
         *self.last_synced.lock() = None;
         Ok(resp)
+    }
+
+    /// Build, validate, and apply both settings and credentials from a single authoritative
+    /// Controller runtime snapshot, then record that exact snapshot as `last_synced`.
+    async fn apply_runtime_snapshot(&self, runtime: ExternalAuthRuntimeConfig) -> Result<()> {
+        let (next_state, oidc_secret, scim_token) = self.state_from_runtime(&runtime).await?;
+        self.authority.reload_external_auth(next_state).await?;
+        self.secrets.set_oidc_secret(oidc_secret);
+        self.secrets.set_scim_token(scim_token);
+        *self.last_synced.lock() = Some(runtime);
+        Ok(())
     }
 
     async fn state_from_runtime(
