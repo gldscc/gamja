@@ -506,7 +506,7 @@ impl Uploads {
 pub fn activity(
     persistent: crate::PersistentState,
 ) -> model::Result<Arc<dyn contracts::containers::UploadActivity>> {
-    let (tables, _, _) = super::initialize(&persistent)?;
+    let (tables, _) = super::initialize(&persistent)?;
     Ok(Arc::new(Activity(Arc::new(tables))))
 }
 struct Activity(Arc<S3Tables>);

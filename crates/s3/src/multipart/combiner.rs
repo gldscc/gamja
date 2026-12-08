@@ -72,7 +72,10 @@ impl QuotaGuard {
     }
 
     fn commit(&mut self) {
-        self.armed = false;
+        if self.armed {
+            self.armed = false;
+            self.quota.commit_inflight(self.bytes);
+        }
     }
 }
 

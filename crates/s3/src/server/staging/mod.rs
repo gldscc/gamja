@@ -239,7 +239,8 @@ impl StagedBody {
 
     /// Transfer the existing local charge to a durable multipart reservation; any transient backing still drops.
     pub(crate) fn handoff(&mut self) {
-        self.bytes = 0;
+        let bytes = std::mem::take(&mut self.bytes);
+        self.quota.commit_inflight(bytes);
     }
 }
 

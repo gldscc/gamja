@@ -146,7 +146,7 @@ pub(super) fn refund_with_tx_limit<T: RefundTarget>(
                 Ok(()) => {
                     target.apply_checkpoint(drained_s, drained_b, next_rev);
                     if target.release_in_memory_quota() && drained_b > 0 {
-                        state.quota.release(drained_b);
+                        state.quota.release_durable(drained_b);
                     }
                     conflicts = 0;
                     continue;
@@ -185,7 +185,7 @@ pub(super) fn refund_with_tx_limit<T: RefundTarget>(
         match transact(state, actions) {
             Ok(()) => {
                 if target.release_in_memory_quota() && drained_b > 0 {
-                    state.quota.release(drained_b);
+                    state.quota.release_durable(drained_b);
                 }
                 return Ok(RefundOutcome::Completed);
             }

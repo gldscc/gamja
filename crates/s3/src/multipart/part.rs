@@ -285,6 +285,7 @@ pub(super) fn reserve_part_intent(
         state.quota.release(PART_CHARGE);
         return Err(failure);
     }
+    state.quota.commit_inflight(PART_CHARGE);
     Ok(intent_id)
 }
 

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 
 use contracts::table::{
     AttributeValue, KeyCondition, MAX_QUERY_LIMIT, MAX_TRANSACT_WRITE_ITEMS, QueryReq,
@@ -48,42 +48,6 @@ pub(super) fn delete_data(
     }
 }
 
-pub(super) fn seeded_charge_reservations(tables: &S3Tables) -> model::Result<HashSet<String>> {
-    let mut seeded = HashSet::new();
-    let mut cursor = None;
-    loop {
-        let resp = tables.client.tables().query(&QueryReq {
-            table_id: tables.multipart,
-            index_name: None,
-            key_condition: KeyCondition {
-                expression: "pk = :pk".to_owned(),
-                expr_attr_names: BTreeMap::new(),
-                expr_attr_values: BTreeMap::from([(
-                    ":pk".to_owned(),
-                    AttributeValue::S(MP_PK_CHARGE.to_owned()),
-                )]),
-            },
-            filter: None,
-            projection_expr: None,
-            expr_attr_names: BTreeMap::new(),
-            scan_index_forward: true,
-            consistent_read: true,
-            limit: MAX_QUERY_LIMIT.min(128),
-            exclusive_start_key: cursor,
-        })?;
-        for item in resp.items {
-            if let Some(AttributeValue::S(sk)) = item.get("sk") {
-                seeded.insert(sk.clone());
-            }
-        }
-        if resp.last_evaluated_key.is_none() {
-            break;
-        }
-        cursor = resp.last_evaluated_key;
-    }
-    Ok(seeded)
-}
-
 fn should_reclaim_charge_reservation(
     state: &crate::server::State,
     res: &ChargeReservation,
@@ -122,7 +86,6 @@ pub(super) fn recover_charge_reservation_at(
     max_tx_items: usize,
 ) -> S3Result<bool> {
     let Some(res) = load_charge_reservation(state, id)? else {
-        state.clear_seeded_charge_reservation(id);
         return Ok(false);
     };
     if res.value.id != id {
@@ -135,15 +98,12 @@ pub(super) fn recover_charge_reservation_at(
     if !should_reclaim_charge_reservation(state, &res.value, now_ms) {
         return Ok(false);
     }
-    let release_mem = state.is_seeded_charge_reservation(id);
     let mut target = ChargeReservationRefundTarget {
         state,
         res,
-        release_mem,
+        release_mem: true,
     };
-    let outcome = refund_with_tx_limit(state, &mut target, max_tx_items)?;
-    state.clear_seeded_charge_reservation(id);
-    Ok(outcome == RefundOutcome::Completed)
+    Ok(refund_with_tx_limit(state, &mut target, max_tx_items)? == RefundOutcome::Completed)
 }
 
 pub(super) fn recover_intent(state: &crate::server::State, record_key: &str) -> S3Result<bool> {

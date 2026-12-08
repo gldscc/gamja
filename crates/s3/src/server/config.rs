@@ -163,15 +163,11 @@ fn validate_limits(config: &Config, internal: bool) -> Result<()> {
 
 pub(super) fn prepare_workspace(
     config: &Config,
-) -> Result<(
-    Arc<Quota>,
-    crate::multipart::S3Tables,
-    std::collections::HashSet<String>,
-)> {
+) -> Result<(Arc<Quota>, crate::multipart::S3Tables)> {
     let mp = &config.multipart;
-    let (tables, used, seeded_charges) = crate::multipart::initialize(&mp.persistent_state)?;
+    let (tables, used) = crate::multipart::initialize(&mp.persistent_state)?;
     let quota = Arc::new(Quota::with_used(used, config.limits.max_spool_bytes)?);
-    Ok((quota, tables, seeded_charges))
+    Ok((quota, tables))
 }
 
 #[cfg(test)]

@@ -53,17 +53,10 @@ impl S3Tables {
     }
 }
 
-pub(crate) fn initialize(
-    persistent: &crate::PersistentState,
-) -> model::Result<(S3Tables, u64, std::collections::HashSet<String>)> {
+pub(crate) fn initialize(persistent: &crate::PersistentState) -> model::Result<(S3Tables, u64)> {
     let tables = S3Tables::ensure(&persistent.tables)?;
     let (_, bytes) = read_quota(&tables)?;
-    let seeded = if bytes == 0 {
-        std::collections::HashSet::new()
-    } else {
-        super::quota::seeded_charge_reservations(&tables)?
-    };
-    Ok((tables, bytes, seeded))
+    Ok((tables, bytes))
 }
 
 fn parse_stripe_index(pk: &str) -> Option<usize> {

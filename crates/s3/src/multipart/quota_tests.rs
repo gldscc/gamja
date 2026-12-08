@@ -982,6 +982,147 @@ fn cross_gateway_recovery_fences_live_charge_lease_and_reclaims_after_expiry() {
         read_quota(&gw_b.state.s3_tables).unwrap(),
         (1, charge_bytes)
     );
-    // Gateway B's own live staging quota is completely untouched.
-    assert_eq!(gw_b.state.quota.used(), gw_b_live_staging);
+    // Gateway B's own live staging quota is completely untouched, and its durable counter
+    // is reconciled to the exact cluster-wide durable stripe total.
+    assert_eq!(gw_b.state.quota.inflight(), gw_b_live_staging);
+    assert_eq!(gw_b.state.quota.durable(), charge_bytes);
+    assert_eq!(gw_b.state.quota.used(), charge_bytes + gw_b_live_staging);
+}
+
+#[test]
+fn concurrent_charge_across_initialization_never_subtracts_from_unrelated_live_staging() {
+    let mem = Arc::new(MemTable::new());
+    let parts = in_memory_persistent_state().parts;
+    let max_tx = 4;
+    let max_spool_bytes = 64 * SESSION_CHARGE;
+
+    // Seed a nonzero starting balance representing an active unrelated upload.
+    let unrelated_durable = SESSION_CHARGE + 5_000;
+    let setup_table = CrashInjectTable::new(mem.clone(), MAX_TRANSACT_WRITE_ITEMS, usize::MAX);
+    let setup_gw = build_gateway(setup_table, parts.clone(), max_spool_bytes, 64);
+    seed_stripes(&setup_gw.state, &[(0, 1, unrelated_durable)]);
+    drop(setup_gw);
+
+    // Gateway A initializes with durable == unrelated_durable.
+    let table_a = CrashInjectTable::new(mem.clone(), MAX_TRANSACT_WRITE_ITEMS, usize::MAX);
+    let gw_a = build_gateway(table_a, parts.clone(), max_spool_bytes, 64);
+    assert_eq!(gw_a.state.quota.durable(), unrelated_durable);
+    assert_eq!(gw_a.state.quota.inflight(), 0);
+
+    // Concurrently after gateway A's startup snapshot, another gateway commits chunk 1 of a
+    // multi-chunk charge and crashes before chunk 2, leaving a durable ChargeReservation
+    // whose bytes were NEVER added to gw_a's startup counter.
+    let crash_b = CrashInjectTable::new(mem.clone(), max_tx, 1);
+    let gw_b = build_gateway(crash_b, parts, max_spool_bytes, 64);
+    let orphan_upload = sample_upload(&hex_id(0xef01), Phase::Open, None);
+    let ttl = upload_ttl_secs(&orphan_upload, &gw_b.state);
+    let (o_item, _) = build_upload_item(&orphan_upload, ttl).unwrap();
+    let orphan_extra = vec![TransactWriteAction::Put {
+        table_id: gw_b.state.s3_tables.uploads,
+        item: o_item,
+        condition: Some(missing_cond("upload_id")),
+    }];
+    assert!(charge_with_tx_limit(&gw_b.state, 1, 600 * 1024, orphan_extra, max_tx).is_err());
+    drop(gw_b);
+
+    let (keys, _) = query_multipart_keys(&gw_a.state, MP_PK_CHARGE, None, None, 16).unwrap();
+    assert_eq!(keys.len(), 1);
+    let orphan_res = load_charge_reservation(&gw_a.state, &keys[0])
+        .unwrap()
+        .unwrap();
+
+    // Gateway A reserves unrelated live in-flight staging bytes.
+    let gw_a_live_staging = 200_000u64;
+    gw_a.state.quota.reserve(gw_a_live_staging).unwrap();
+    assert_eq!(gw_a.state.quota.inflight(), gw_a_live_staging);
+
+    // Once the orphan lease expires, gateway A reclaims it. Recovery must NOT subtract
+    // the orphan's bytes from gw_a's unrelated live staging usage, and must reconcile
+    // durable back to exact unrelated_durable.
+    cleanup_state_at(&gw_a.state, orphan_res.value.lease_expires_ms).unwrap();
+    let (after_keys, _) = query_multipart_keys(&gw_a.state, MP_PK_CHARGE, None, None, 16).unwrap();
+    assert!(after_keys.is_empty());
+    assert_eq!(
+        read_quota(&gw_a.state.s3_tables).unwrap(),
+        (1, unrelated_durable)
+    );
+    assert_eq!(gw_a.state.quota.inflight(), gw_a_live_staging);
+    assert_eq!(gw_a.state.quota.durable(), unrelated_durable);
+    assert_eq!(
+        gw_a.state.quota.used(),
+        unrelated_durable + gw_a_live_staging
+    );
+}
+
+#[test]
+fn cross_gateway_reclaim_of_seeded_bytes_reconciles_startup_quota() {
+    let mem = Arc::new(MemTable::new());
+    let parts = in_memory_persistent_state().parts;
+    let max_tx = 4;
+    let max_spool_bytes = 64 * SESSION_CHARGE;
+
+    // Seed an active unrelated upload plus a crashed gateway's orphaned ChargeReservation.
+    let unrelated_durable = SESSION_CHARGE;
+    let setup_table = CrashInjectTable::new(mem.clone(), MAX_TRANSACT_WRITE_ITEMS, usize::MAX);
+    let setup_gw = build_gateway(setup_table, parts.clone(), max_spool_bytes, 64);
+    seed_stripes(&setup_gw.state, &[(0, 1, unrelated_durable)]);
+    drop(setup_gw);
+
+    let crash_table = CrashInjectTable::new(mem.clone(), max_tx, 1);
+    let gw_crashed = build_gateway(crash_table, parts.clone(), max_spool_bytes, 64);
+    let orphan_upload = sample_upload(&hex_id(0xef02), Phase::Open, None);
+    let ttl = upload_ttl_secs(&orphan_upload, &gw_crashed.state);
+    let (o_item, _) = build_upload_item(&orphan_upload, ttl).unwrap();
+    let orphan_extra = vec![TransactWriteAction::Put {
+        table_id: gw_crashed.state.s3_tables.uploads,
+        item: o_item,
+        condition: Some(missing_cond("upload_id")),
+    }];
+    assert!(charge_with_tx_limit(&gw_crashed.state, 1, 600 * 1024, orphan_extra, max_tx).is_err());
+    let (keys, _) = query_multipart_keys(&gw_crashed.state, MP_PK_CHARGE, None, None, 16).unwrap();
+    assert_eq!(keys.len(), 1);
+    let orphan_res = load_charge_reservation(&gw_crashed.state, &keys[0])
+        .unwrap()
+        .unwrap();
+    let seeded_total = unrelated_durable + orphan_res.value.bytes;
+    drop(gw_crashed);
+
+    // Gateway A starts up and seeds its durable counter with unrelated_durable + orphan_bytes.
+    let table_a = CrashInjectTable::new(mem.clone(), MAX_TRANSACT_WRITE_ITEMS, usize::MAX);
+    let gw_a = build_gateway(table_a, parts.clone(), max_spool_bytes, 64);
+    assert_eq!(gw_a.state.quota.durable(), seeded_total);
+
+    let gw_a_live_staging = 150_000u64;
+    gw_a.state.quota.reserve(gw_a_live_staging).unwrap();
+    assert_eq!(gw_a.state.quota.used(), seeded_total + gw_a_live_staging);
+
+    // Another gateway (Gateway B) reclaims the expired orphaned reservation first!
+    let table_b = CrashInjectTable::new(mem.clone(), MAX_TRANSACT_WRITE_ITEMS, usize::MAX);
+    let gw_b = build_gateway(table_b, parts, max_spool_bytes, 64);
+    cleanup_state_at(&gw_b.state, orphan_res.value.lease_expires_ms).unwrap();
+    assert_eq!(
+        read_quota(&gw_b.state.s3_tables).unwrap(),
+        (1, unrelated_durable)
+    );
+
+    // When Gateway A runs cleanup_state_at, its durable counter reconciles down to
+    // unrelated_durable (no permanently leaked startup bytes), while its live inflight
+    // staging bytes remain intact.
+    cleanup_state_at(&gw_a.state, orphan_res.value.lease_expires_ms).unwrap();
+    assert_eq!(gw_a.state.quota.durable(), unrelated_durable);
+    assert_eq!(gw_a.state.quota.inflight(), gw_a_live_staging);
+    assert_eq!(
+        gw_a.state.quota.used(),
+        unrelated_durable + gw_a_live_staging
+    );
+
+    // Gateway A can now admit the full remaining spool capacity.
+    let remaining_spool = max_spool_bytes - (unrelated_durable + gw_a_live_staging);
+    gw_a.state.quota.reserve(remaining_spool).unwrap();
+    assert_eq!(gw_a.state.quota.used(), max_spool_bytes);
+    gw_a.state.quota.release(remaining_spool);
+    assert_eq!(
+        gw_a.state.quota.used(),
+        unrelated_durable + gw_a_live_staging
+    );
 }
