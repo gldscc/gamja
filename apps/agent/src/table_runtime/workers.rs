@@ -389,7 +389,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let img = dir.path().join("gsi-worker-local.img");
         drop(pool::Pool::create_image(&img, 32 << 20, Limits::default())?);
-        let owner = Arc::new(Owner::open_for_serving(&[img], None, Limits::default())?);
+        let owner = Arc::new(Owner::open_for_serving(&[img], Limits::default())?);
         let cfg = TableRuntimeConfig {
             partition_id: PartitionId(1),
             group_id: ReplicaGroupId([7; 16]),
@@ -453,7 +453,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let img = dir.path().join("gsi-worker-custom.img");
         drop(pool::Pool::create_image(&img, 32 << 20, Limits::default())?);
-        let owner = Arc::new(Owner::open_for_serving(&[img], None, Limits::default())?);
+        let owner = Arc::new(Owner::open_for_serving(&[img], Limits::default())?);
         let sink = Arc::new(RecordingSink(Mutex::new(Vec::new())));
         let cfg = TableRuntimeConfig {
             partition_id: PartitionId(1),

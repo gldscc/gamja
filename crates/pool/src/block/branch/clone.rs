@@ -19,12 +19,11 @@ use contracts::{
 };
 use model::{Error, Result};
 use std::sync::Arc;
-use volume::Store;
 
 /// Isolated zero-copy COW branch view over a block [`VolumeId`] on a [`NativeBlockShard`].
 #[derive(Clone)]
 pub struct BlockBranchVolume {
-    store: Arc<Store>,
+    branch_store: BranchStore,
     slab: Arc<dyn contracts::slab::SlabPort>,
     shard: ShardId,
     volume: VolumeId,
@@ -34,15 +33,18 @@ pub struct BlockBranchVolume {
     overlay: BranchOverlayView,
 }
 
-/// Create an O(1) zero-copy COW branch clone of `source_volume` without copying sectors.
+/// Create an O(1) zero-copy COW branch clone of `source_volume` without copying sectors,
+/// committing branch metadata through `branch_store`'s [`contracts::storage::KvDurabilityPort`].
 pub fn clone_volume_cow_branch(
-    store: Arc<Store>,
+    branch_store: BranchStore,
     shard: ShardId,
     source_volume: VolumeId,
     branch_id: BranchId,
     as_of: Option<AsOfPoint>,
     slab: Arc<dyn contracts::slab::SlabPort>,
 ) -> Result<BlockBranchVolume> {
+    branch_store.bridge().before_write(0)?;
+    let store = branch_store.store();
     let volume_locks = crate::block::volume_locks_for_store(store.id());
     let _volume_guard = volume_locks.write(source_volume);
     let scope = Scope::new(shard, source_volume)?;
@@ -55,16 +57,15 @@ pub fn clone_volume_cow_branch(
     }
     drop(snap);
 
-    let branch_store = BranchStore::new(Arc::clone(&store));
     let branch_ref = branch_store.create_branch(&CreateBranchReq {
         branch_id: branch_id.clone(),
         parent_branch: None,
         scope: BranchScope::Volume(model::hex::encode(&source_volume.0)),
         as_of,
     })?;
-    let overlay = BranchOverlayView::open(Arc::clone(&store), &branch_id, as_of)?;
+    let overlay = branch_store.open_view(&branch_id, as_of)?;
     Ok(BlockBranchVolume {
-        store,
+        branch_store,
         slab,
         shard,
         volume: source_volume,
@@ -75,9 +76,10 @@ pub fn clone_volume_cow_branch(
     })
 }
 
-/// Open an existing COW block branch volume after creation or reopen.
+/// Open an existing COW block branch volume after creation or reopen, wiring overlay and
+/// lifecycle mutations through `branch_store`'s [`contracts::storage::KvDurabilityPort`].
 pub fn open_volume_cow_branch(
-    store: Arc<Store>,
+    branch_store: BranchStore,
     shard: ShardId,
     volume: VolumeId,
     branch_id: BranchId,
@@ -85,14 +87,13 @@ pub fn open_volume_cow_branch(
     slab: Arc<dyn contracts::slab::SlabPort>,
 ) -> Result<BlockBranchVolume> {
     let scope = Scope::new(shard, volume)?;
-    let snap = store.snapshot()?;
+    let snap = branch_store.store().snapshot()?;
     let state = load(snap.get(scope.key())?)?;
     drop(snap);
-    let branch_store = BranchStore::new(Arc::clone(&store));
     let branch_ref = branch_store.get_branch(&branch_id)?;
-    let overlay = BranchOverlayView::open(Arc::clone(&store), &branch_id, as_of)?;
+    let overlay = branch_store.open_view(&branch_id, as_of)?;
     Ok(BlockBranchVolume {
-        store,
+        branch_store,
         slab,
         shard,
         volume,
@@ -112,7 +113,7 @@ impl NativeBlockShard {
         as_of: Option<AsOfPoint>,
     ) -> Result<BlockBranchVolume> {
         clone_volume_cow_branch(
-            Arc::clone(&self.store),
+            BranchStore::new(Arc::clone(&self.store)),
             self.shard,
             source_volume,
             branch_id,
@@ -129,7 +130,7 @@ impl NativeBlockShard {
         as_of: Option<AsOfPoint>,
     ) -> Result<BlockBranchVolume> {
         open_volume_cow_branch(
-            Arc::clone(&self.store),
+            BranchStore::new(Arc::clone(&self.store)),
             self.shard,
             volume,
             branch_id,
@@ -168,7 +169,7 @@ impl BlockBranchVolume {
     pub fn read(&self, offset: u64, output: &mut [u8]) -> Result<()> {
         checked_end(self.bytes, offset, output.len())?;
         let scope = Scope::new(self.shard, self.volume)?;
-        let view = self.store.snapshot()?;
+        let view = self.branch_store.store().snapshot()?;
         let mut cold = tier::ReadFrames::default();
         let first = offset / SECTOR_BYTES as u64;
         let limit = self.bytes / SECTOR_BYTES as u64;
@@ -241,8 +242,7 @@ impl BlockBranchVolume {
     /// Compute `O(|modified_sectors|)` sector diff against `target_branch` (defaults to `main`).
     pub fn diff(&self, target_branch: Option<&BranchId>) -> Result<Vec<BranchDiffEntry>> {
         let scope = Scope::new(self.shard, self.volume)?;
-        let branch_store = BranchStore::new(Arc::clone(&self.store));
-        branch_store.diff_branches(&DiffBranchReq {
+        self.branch_store.diff_branches(&DiffBranchReq {
             source_branch: self.branch_id.clone(),
             target_branch: target_branch.cloned().unwrap_or_else(BranchId::main),
             prefix_hex: Some(model::hex::encode(scope.key())),
@@ -252,8 +252,7 @@ impl BlockBranchVolume {
 
     /// Atomically restore/merge this branch's modified sectors back into `main`.
     pub fn restore_to_main(&self, strategy: MergeStrategy) -> Result<MergeReport> {
-        let branch_store = BranchStore::new(Arc::clone(&self.store));
-        branch_store.merge_branch(&MergeBranchReq {
+        self.branch_store.merge_branch(&MergeBranchReq {
             source_branch: self.branch_id.clone(),
             target_branch: BranchId::main(),
             strategy,
@@ -262,8 +261,7 @@ impl BlockBranchVolume {
 
     /// Delete this COW block branch and release its GC pins and modified sector overlays.
     pub fn delete(&self) -> Result<()> {
-        let branch_store = BranchStore::new(Arc::clone(&self.store));
-        branch_store.delete_branch(&DeleteBranchReq {
+        self.branch_store.delete_branch(&DeleteBranchReq {
             branch_id: self.branch_id.clone(),
         })
     }

@@ -80,7 +80,6 @@ fn hdd_enforces_single_shard_and_nvme_scales_single_and_multi_shard() -> Result<
 
     let multi = MicroStoreRouter::open(
         MicroStoreConfig {
-            approval_root: Some(p.join("approval")),
             nvme_shards_per_disk: 4,
             ..Default::default()
         },

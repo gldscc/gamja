@@ -85,7 +85,7 @@ pub(in crate::branch) fn read_internal_state_snap(
     Ok(State::default())
 }
 
-pub(in crate::branch) fn read_main_last_write_gen_snap(snap: &Snapshot) -> Result<u64> {
+pub(crate) fn read_main_last_write_gen_snap(snap: &Snapshot) -> Result<u64> {
     Ok(snap
         .get_with(keys::MAIN_LAST_GEN, |raw| {
             if raw.len() == 8 {

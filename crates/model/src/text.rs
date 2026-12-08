@@ -36,13 +36,16 @@ pub fn truncate_utf8_with_suffix(s: &str, max_bytes: usize, suffix: &str) -> (St
     (out, true)
 }
 
-/// Splits a comma-separated string into trimmed, non-empty owned values.
-pub fn split_csv(raw: &str) -> Vec<String> {
+/// Iterates over trimmed, non-empty comma-separated values in input order.
+pub fn csv_entries(raw: &str) -> impl Iterator<Item = &str> {
     raw.split(',')
         .map(str::trim)
         .filter(|item| !item.is_empty())
-        .map(str::to_owned)
-        .collect()
+}
+
+/// Splits a comma-separated string into trimmed, non-empty owned values.
+pub fn split_csv(raw: &str) -> Vec<String> {
+    csv_entries(raw).map(str::to_owned).collect()
 }
 
 /// Append `candidate` to `out` if non-empty and not already present (preserving insertion order).

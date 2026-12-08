@@ -4,8 +4,8 @@ use super::helpers::{
     synthetic_peer_pool_id, valid_domain_id, valid_path, validate_backing_devices,
 };
 use contracts::replication::{
-    AuthorityTerm, ErasureScheme, MAX_REPLICAS_PER_GROUP, MAX_SEGMENT_BYTES, ReconcilePolicy,
-    ReplicaGroupId, ReplicaId, ReplicaRole,
+    AuthorityTerm, MAX_REPLICAS_PER_GROUP, MAX_SEGMENT_BYTES, ReconcilePolicy, ReplicaGroupId,
+    ReplicaId, ReplicaRole,
 };
 use gateway_kit::default_true;
 use model::{Error, Result};
@@ -116,7 +116,6 @@ pub struct ReplicationConfig {
     pub role: ReplicationRole,
     #[serde(default = "default_term")]
     pub term: u64,
-    pub shard_directory: PathBuf,
     pub catchup_directory: PathBuf,
     #[serde(default = "default_max_catchup_bytes")]
     pub max_catchup_bytes: u64,
@@ -127,8 +126,6 @@ pub struct ReplicationConfig {
     #[serde(default)]
     pub peers: Vec<ReplicationPeer>,
     #[serde(default)]
-    pub erasure: ErasureScheme,
-    #[serde(default)]
     pub reconcile: ReconcilePolicy,
 }
 
@@ -138,7 +135,6 @@ impl ReplicationConfig {
     }
 
     pub(super) fn resolve_paths(&mut self, base: &Path) {
-        self.shard_directory = resolve(base, &self.shard_directory);
         self.catchup_directory = resolve(base, &self.catchup_directory);
     }
 
@@ -160,9 +156,9 @@ impl ReplicationConfig {
         if self.role == ReplicationRole::Primary {
             AuthorityTerm(self.term).validate()?;
         }
-        if !valid_path(&self.shard_directory) || !valid_path(&self.catchup_directory) {
+        if !valid_path(&self.catchup_directory) {
             return Err(Error::InvalidArgument(
-                "invalid replication shard or catchup directory path".into(),
+                "invalid replication catchup directory path".into(),
             ));
         }
         if !(MIN_CATCHUP_BYTES..=MAX_CATCHUP_BYTES).contains(&self.max_catchup_bytes)
@@ -172,21 +168,14 @@ impl ReplicationConfig {
                 "replication catchup budget or RPC timeout out of bounds".into(),
             ));
         }
-        self.erasure.validate()?;
         self.reconcile.validate()?;
 
-        let shard_dir = normalize_path(&self.shard_directory);
         let catchup_dir = normalize_path(&self.catchup_directory);
-        if paths_overlap(&shard_dir, &catchup_dir) {
-            return Err(Error::InvalidArgument(
-                "replication shard_directory and catchup_directory must not overlap".into(),
-            ));
-        }
         for dev in devices {
             let other = normalize_path(dev);
-            if paths_overlap(&shard_dir, &other) || paths_overlap(&catchup_dir, &other) {
+            if paths_overlap(&catchup_dir, &other) {
                 return Err(Error::InvalidArgument(
-                    "replication directories must not overlap storage device paths".into(),
+                    "replication catchup_directory must not overlap storage device paths".into(),
                 ));
             }
         }
@@ -240,5 +229,40 @@ impl ReplicationConfig {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::settings::EcSettings;
+
+    #[test]
+    fn rejects_purged_421_replication_and_ec_config_fields() {
+        let base_repl = r#"
+            replica_id = "01010101010101010101010101010101"
+            group_id = "02020202020202020202020202020202"
+            role = "primary"
+            catchup_directory = "/tmp/gamja-catchup"
+        "#;
+        assert!(toml::from_str::<ReplicationConfig>(base_repl).is_ok());
+
+        let with_shard_dir = format!("{base_repl}\nshard_directory = \"/tmp/gamja-shards\"\n");
+        assert!(
+            toml::from_str::<ReplicationConfig>(&with_shard_dir).is_err(),
+            "legacy shard_directory must be rejected fail-closed with zero serde aliases"
+        );
+
+        let with_erasure = format!("{base_repl}\n[erasure]\ndata_shards = 2\nparity_shards = 1\n");
+        assert!(
+            toml::from_str::<ReplicationConfig>(&with_erasure).is_err(),
+            "legacy replication.erasure must be rejected fail-closed with zero serde aliases"
+        );
+
+        assert!(toml::from_str::<EcSettings>("auto_seal_interval_secs = 60\n").is_ok());
+        assert!(
+            toml::from_str::<EcSettings>("auto_seal_bandwidth_mib_s = 64\n").is_err(),
+            "legacy ec.auto_seal_bandwidth_mib_s must be rejected fail-closed"
+        );
     }
 }

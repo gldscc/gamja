@@ -44,6 +44,11 @@ pub const CATALOG_PROTOCOL_KV_PREFIX: &[u8] = b"\x81pool/protocol/v1/\x0acontain
 pub const OPS_KEY_PREFIX: &[u8] = b"\x82ops/";
 /// Reserved `volume::Store` keyspace prefix for replicated immutable WORM lock metadata.
 pub const WORM_KEY_PREFIX: &[u8] = b"\x82worm_";
+/// Reserved `volume::Store` keyspace prefix for block volume metadata and sectors.
+pub const BLOCK_KEY_PREFIX: &[u8] = b"\x82pool/block/v1/";
+/// Exact byte length of a replicated block sector key (`PREFIX + shard(4) + volume(16) + sector(8)`).
+/// Restricting `TKV1` block writes to exact sector keys prevents forging 35-byte volume control/attachment state.
+pub const BLOCK_SECTOR_KEY_BYTES: usize = BLOCK_KEY_PREFIX.len() + 4 + 16 + 8;
 
 /// Returns `true` when `key` belongs to one of the authoritative pure-KV engine namespaces
 /// replicated through `TKV1` Tier-1 `ApprovalJournal` batches.
@@ -63,6 +68,7 @@ pub fn is_authoritative_kv_key(key: &[u8]) -> bool {
         || key.starts_with(CATALOG_PROTOCOL_KV_PREFIX)
         || key.starts_with(OPS_KEY_PREFIX)
         || key.starts_with(WORM_KEY_PREFIX)
+        || (key.starts_with(BLOCK_KEY_PREFIX) && key.len() == BLOCK_SECTOR_KEY_BYTES)
 }
 
 /// Outcome of committing a conditional `TKV1` batch through [`KvDurabilityPort`].

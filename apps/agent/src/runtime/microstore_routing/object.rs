@@ -45,7 +45,7 @@ pub struct MicroStoreObjectRouter {
 impl MicroStoreObjectRouter {
     /// Create a router for `"user"` bucket objects.
     pub fn new(router: Arc<MicroStoreRouter>) -> Self {
-        let domain_id = router.shards().first().map_or([0; 16], |s| s.store.id());
+        let domain_id = router.shards().first().map_or([0; 16], |s| s.store_id());
         Self {
             router,
             scope: MicroStoreObjectScope::User,
@@ -62,7 +62,7 @@ impl MicroStoreObjectRouter {
         if let Some(first) = router.shards().first() {
             let _ = first.tenant_protocol_objects(&scope_name)?;
         }
-        let domain_id = router.shards().first().map_or([0; 16], |s| s.store.id());
+        let domain_id = router.shards().first().map_or([0; 16], |s| s.store_id());
         Ok(Self {
             router,
             scope: MicroStoreObjectScope::TenantProtocol(scope_name),
@@ -76,7 +76,7 @@ impl MicroStoreObjectRouter {
         if let Some(first) = router.shards().first() {
             let _ = first.protocol_objects(&scope_name)?;
         }
-        let domain_id = router.shards().first().map_or([0; 16], |s| s.store.id());
+        let domain_id = router.shards().first().map_or([0; 16], |s| s.store_id());
         Ok(Self {
             router,
             scope: MicroStoreObjectScope::Protocol(scope_name),
@@ -350,7 +350,7 @@ impl ObjectPublication for MicroStoreObjectRouter {
         let pub_svc = svc
             .publication()
             .ok_or_else(|| Error::InvalidArgument("publication receiver unavailable".into()))?;
-        let shard_domain = svc.cloning().map_or(shard.store.id(), |c| c.domain_id());
+        let shard_domain = svc.cloning().map_or(shard.store_id(), |c| c.domain_id());
         self.validate_domain(domain, shard_domain, "native compose domain differs")?;
         pub_svc.put_composed_once(request, shard_domain, sources)
     }

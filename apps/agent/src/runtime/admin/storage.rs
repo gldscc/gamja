@@ -6,6 +6,7 @@ use contracts::agent::{
     NodeState, OnlineGcReport, OnlineGcRequest, StoreActivity,
 };
 use model::{Error, Result};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
@@ -14,36 +15,36 @@ const MAX_DRAIN_TIMEOUT_MS: u64 = 3_600_000;
 impl AgentAdminService {
     pub(super) fn build_telemetry(&self) -> Result<AgentTelemetry> {
         let primary = self.microstore_router.primary_shard();
-        self.build_telemetry_with_stats(primary.store.probe_stats()?)
+        self.build_telemetry_with_stats(primary.probe_stats()?)
     }
 
     pub(in crate::runtime) fn heartbeat_status(&self) -> Result<AgentStatus> {
         let primary = self.microstore_router.primary_shard();
         Ok(self
-            .build_telemetry_with_stats(primary.store.nonblocking_probe_stats()?)?
+            .build_telemetry_with_stats(primary.nonblocking_probe_stats()?)?
             .status)
     }
 
     fn build_telemetry_with_stats(&self, stats: volume::device::Stats) -> Result<AgentTelemetry> {
         let primary = self.microstore_router.primary_shard();
-        let mut mem = primary.store.memory_telemetry();
+        let mut mem = primary.memory_telemetry();
         mem.budget = self.microstore_router.memory_budget().telemetry();
-        let mut activity = primary.store.activity();
-        let mut io_raw = primary.store.telemetry();
+        let mut activity = primary.activity();
+        let mut io_raw = primary.telemetry();
         let gc_snap = self.housekeeping.online_gc_snapshot();
-        let mut reusable_free = primary.store.reusable_free_segments();
+        let mut reusable_free = primary.reusable_free_segments();
         let repl_status = self.replication.as_ref().map(|r| r.status()).transpose()?;
 
         let (devices, mut capacity_bytes, mut committed_bytes) =
             collect_device_telemetry(stats.devices);
-        let primary_id = primary.store.id();
+        let primary_id = primary.store_id();
         for shard in self.microstore_router.shards().iter() {
-            if shard.store.id() == primary_id {
+            if shard.store_id() == primary_id {
                 continue;
             }
-            let s_io = shard.store.telemetry();
-            let s_mem = shard.store.memory_telemetry();
-            let s_act = shard.store.activity();
+            let s_io = shard.telemetry();
+            let s_mem = shard.memory_telemetry();
+            let s_act = shard.activity();
             io_raw.reads = io_raw.reads.saturating_add(s_io.reads);
             io_raw.writes = io_raw.writes.saturating_add(s_io.writes);
             io_raw.read_bytes = io_raw.read_bytes.saturating_add(s_io.read_bytes);
@@ -80,8 +81,8 @@ impl AgentAdminService {
             activity.read_views = activity.read_views.saturating_add(s_act.read_views);
             activity.write_waiters = activity.write_waiters.saturating_add(s_act.write_waiters);
             activity.draining &= s_act.draining;
-            reusable_free = reusable_free.saturating_add(shard.store.reusable_free_segments());
-            if let Ok(s_stats) = shard.store.nonblocking_probe_stats() {
+            reusable_free = reusable_free.saturating_add(shard.reusable_free_segments());
+            if let Ok(s_stats) = shard.nonblocking_probe_stats() {
                 for dev in s_stats.devices {
                     capacity_bytes = capacity_bytes.saturating_add(dev.capacity);
                     committed_bytes =
@@ -195,9 +196,9 @@ impl AgentAdminService {
                 capacity_bytes,
             } => {
                 let generation = if let Some(cap) = capacity_bytes {
-                    primary.store.grow_online_image(device, cap)?
+                    primary.grow_online_image(device, cap)?
                 } else {
-                    primary.store.grow_online_device(device)?
+                    primary.grow_online_device(device)?
                 };
                 primary.pool().blob().refresh_slab_capacity();
                 Ok(DeviceOpOutcome {
@@ -220,9 +221,9 @@ impl AgentAdminService {
                     if path.exists() {
                         return Err(Error::Conflict("image creation requires a new path".into()));
                     }
-                    primary.store.join_online_image(path, cap)?
+                    primary.join_online_image(path, cap)?
                 } else {
-                    primary.store.join_online_blank_device(path)?
+                    primary.join_online_blank_device(path)?
                 };
                 primary.pool().blob().refresh_slab_capacity();
                 Ok(DeviceOpOutcome {
@@ -236,26 +237,146 @@ impl AgentAdminService {
                 None => self.drain_node(timeout_ms),
             },
             DeviceOpRequest::Replace {
-                device, candidate, ..
-            } => {
-                let path = self
-                    .join_candidates
-                    .get(candidate)
-                    .ok_or(Error::InvalidArgument(
-                        "replacement candidate is not approved".into(),
-                    ))?;
-                primary.owner.validate_device_replacement(device)?;
-                Ok(DeviceOpOutcome {
-                    detail: format!(
-                        "Device {device} replacement validated against {}; perform offline maintenance",
-                        path.display()
-                    ),
-                    analysis: None,
-                    submitted: false,
-                })
-            }
+                device,
+                candidate,
+                capacity_bytes,
+            } => self.replace_device(device, candidate, capacity_bytes),
             DeviceOpRequest::Remove { device } => self.evacuate_device(device, None),
         }
+    }
+
+    fn replace_device(
+        &self,
+        device: u32,
+        candidate: usize,
+        capacity_bytes: Option<u64>,
+    ) -> Result<DeviceOpOutcome> {
+        self.replace_device_with_timeout(device, candidate, capacity_bytes, DEFAULT_DRAIN_TIMEOUT)
+    }
+
+    pub fn replace_device_with_timeout(
+        &self,
+        device: u32,
+        candidate: usize,
+        capacity_bytes: Option<u64>,
+        timeout: Duration,
+    ) -> Result<DeviceOpOutcome> {
+        let path = self
+            .join_candidates
+            .get(candidate)
+            .ok_or(Error::InvalidArgument(
+                "replacement candidate is not approved".into(),
+            ))?;
+        let primary = self.microstore_router.primary_shard();
+        if primary.is_fenced() {
+            return Err(Error::Conflict("storage store is fenced".into()));
+        }
+        primary.owner.validate_device_replacement(device)?;
+        let devices = primary.stats()?.devices;
+        let old_path = devices
+            .iter()
+            .find(|d| d.id == device)
+            .map(|d| d.path.clone())
+            .ok_or(Error::NotFound)?;
+        if capacity_bytes.is_some() && path.exists() {
+            return Err(Error::Conflict(
+                "replacement image creation requires a new path".into(),
+            ));
+        }
+        if capacity_bytes.is_none() && !path.exists() {
+            return Err(Error::NotFound);
+        }
+        if devices.iter().any(|d| d.path == *path) {
+            return Err(Error::Conflict(
+                "replacement target is already a member".into(),
+            ));
+        }
+
+        let prev_state = self.current_node_state();
+        let was_draining = primary.is_draining();
+        let restore_if_safe = || {
+            if !was_draining && !primary.is_draining() && !primary.is_fenced() {
+                self.set_state_local(prev_state);
+            }
+        };
+
+        let _maint = self.maintenance.enter(MaintenanceKind::Rebalance);
+        self.set_state_local(NodeState::Draining);
+        let Some(deadline) = Instant::now().checked_add(timeout) else {
+            restore_if_safe();
+            return Err(Error::InvalidArgument("drain timeout overflow".into()));
+        };
+        let runtime = primary.runtime();
+        if let Err(err) = runtime.settle_pending(|| {
+            if Instant::now() >= deadline {
+                return Err(Error::ResourceExhausted(
+                    "device replacement checkpoint exceeded drain timeout".into(),
+                ));
+            }
+            Ok(runtime.pending_status()?.total > 0)
+        }) {
+            restore_if_safe();
+            return Err(err);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            restore_if_safe();
+            return Err(Error::ResourceExhausted(
+                "device replacement exceeded drain timeout".into(),
+            ));
+        }
+        if let Err(err) = primary.drain(remaining) {
+            if !was_draining && !primary.is_draining() && !primary.is_fenced() {
+                self.set_state_local(prev_state);
+                return Err(err);
+            }
+            if primary.is_fenced() {
+                self.set_state_local(NodeState::Fenced);
+            }
+            return Err(annotate_drained_replace_error(
+                err,
+                primary.is_fenced(),
+                &old_path,
+                path,
+            ));
+        }
+
+        let stats =
+            match primary
+                .pool()
+                .replace_device(device, path, capacity_bytes, |_copied, _total| {
+                    if Instant::now() >= deadline {
+                        return Err(Error::ResourceExhausted(
+                            "device replacement exceeded drain timeout".into(),
+                        ));
+                    }
+                    Ok(())
+                }) {
+                Ok(stats) => stats,
+                Err(err) => {
+                    if primary.is_fenced() {
+                        self.set_state_local(NodeState::Fenced);
+                    }
+                    return Err(annotate_drained_replace_error(
+                        err,
+                        primary.is_fenced(),
+                        &old_path,
+                        path,
+                    ));
+                }
+            };
+        Ok(DeviceOpOutcome {
+            detail: format!(
+                "Device {device} replaced with {} at generation {} ({} bytes copied); node remains Draining — update backing-path config (devices / GAMJA_DEVICES) to replace fenced {} with {} before restarting to resume serving",
+                stats.target.display(),
+                stats.generation,
+                stats.copied_bytes,
+                old_path.display(),
+                stats.target.display(),
+            ),
+            analysis: None,
+            submitted: true,
+        })
     }
 
     fn drain_node(&self, timeout_ms: Option<u64>) -> Result<DeviceOpOutcome> {
@@ -267,7 +388,7 @@ impl AgentAdminService {
         let detail = if let Some(ms) = timeout_ms {
             let mut max_gen = 0u64;
             for shard in self.microstore_router.healthy_shards() {
-                max_gen = max_gen.max(shard.store.drain(timeout)?);
+                max_gen = max_gen.max(shard.drain(timeout)?);
             }
             format!("Agent drained at generation {max_gen} (timeout_ms={ms})")
         } else {
@@ -286,7 +407,7 @@ impl AgentAdminService {
         if primary.is_fenced() {
             return Err(Error::Conflict("storage store is fenced".into()));
         }
-        let devices = primary.store.stats()?.devices;
+        let devices = primary.stats()?.devices;
         if device == 0 {
             return Err(Error::InvalidArgument(
                 "control member 0 requires replacement rather than evacuation".into(),
@@ -321,7 +442,7 @@ impl AgentAdminService {
                 "device evacuation exceeded drain timeout".into(),
             ));
         }
-        primary.store.drain(remaining)?;
+        primary.drain(remaining)?;
 
         let stats = pool::evacuation::remove_with_limit_mbps(
             primary.pool(),
@@ -345,6 +466,33 @@ impl AgentAdminService {
             analysis: None,
             submitted: true,
         })
+    }
+}
+
+fn annotate_drained_replace_error(
+    err: Error,
+    fenced: bool,
+    old_path: &Path,
+    new_path: &Path,
+) -> Error {
+    let recovery = if fenced || matches!(err, Error::OutcomeUnknown(_)) {
+        format!(
+            "backing store is fenced or replacement outcome is ambiguous; inspect member state for old {} and replacement {} — if replacement committed/fenced the old member, update backing-path config (devices / GAMJA_DEVICES) to replace {} with {} before restarting agent and running cluster recovery",
+            old_path.display(),
+            new_path.display(),
+            old_path.display(),
+            new_path.display(),
+        )
+    } else {
+        "node remains in Draining state with a drained backing store; retry replacement or restart agent to reopen storage".to_string()
+    };
+    let msg = format!("{err} ({recovery})");
+    match err {
+        Error::ResourceExhausted(_) => Error::ResourceExhausted(msg.into()),
+        Error::Conflict(_) => Error::Conflict(msg.into()),
+        Error::InvalidArgument(_) => Error::InvalidArgument(msg.into()),
+        Error::OutcomeUnknown(_) => Error::OutcomeUnknown(msg.into()),
+        _ => Error::Conflict(msg.into()),
     }
 }
 
@@ -463,3 +611,7 @@ fn process_rss_bytes() -> Option<u64> {
 fn process_rss_bytes() -> Option<u64> {
     None
 }
+
+#[cfg(test)]
+#[path = "storage_tests.rs"]
+mod tests;

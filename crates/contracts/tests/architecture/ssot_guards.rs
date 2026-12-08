@@ -7036,6 +7036,10 @@ const WAVE18B_APP_FORBIDDEN_CALLS: &[(&str, &str)] = &[
         "apps/* production code must use read-only `ReadSnapshotPort` / `StoreTelemetryView` instead of `.raw_store()`",
     ),
     (
+        ".replicated_store(",
+        "apps/* production code must use owner-scoped `MicroStoreShard` methods instead of `.replicated_store()`",
+    ),
+    (
         ".commit_kv_ops(",
         "apps/* production code must commit durable KV batches through `MicroStoreShard::commit_replicated_kv` / `KvDurabilityPort::commit_replicated_batch`",
     ),
@@ -7082,6 +7086,18 @@ fn scan_wave18b_source(rel: &str, content: &str) -> Vec<String> {
                 if compact.contains(needle) {
                     violations.push(format!("{rel}:{line_no}: forbidden `{needle}` ({hint})"));
                 }
+            }
+            if compact.contains(".engine_composition_store(")
+                && !matches!(
+                    rel,
+                    "apps/agent/src/runtime/microstore_routing/table.rs"
+                        | "apps/agent/src/runtime/rdb.rs"
+                        | "apps/agent/src/runtime/sqs.rs"
+                )
+            {
+                violations.push(format!(
+                    "{rel}:{line_no}: forbidden `.engine_composition_store(` outside the 3 L6 engine composition boundaries (`table.rs`, `rdb.rs`, `sqs.rs`)"
+                ));
             }
         }
     }

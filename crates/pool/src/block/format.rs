@@ -7,7 +7,7 @@ use volume::Value;
 
 // Sector bytes are ordinary Volume tree values. The existing tree collector follows
 // their overflow pages, so an opaque physical pointer never escapes the block store.
-pub(super) const PREFIX: &[u8] = b"\x82pool/block/v1/";
+pub(super) const PREFIX: &[u8] = contracts::storage::BLOCK_KEY_PREFIX;
 pub(super) const SHARD_PREFIX_BYTES: usize = PREFIX.len() + 4;
 pub(super) const SCOPE_BYTES: usize = SHARD_PREFIX_BYTES + 16;
 pub(super) const SECTOR_KEY_BYTES: usize = SCOPE_BYTES + 8;

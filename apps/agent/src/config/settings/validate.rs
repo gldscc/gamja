@@ -8,7 +8,6 @@ use std::net::IpAddr;
 impl EcSettings {
     pub fn validate(&self) -> Result<()> {
         if self.auto_seal_interval_secs > 86_400
-            || !(1..=4096).contains(&self.auto_seal_bandwidth_mib_s)
             || self.orphan_grace_secs > 86_400
             || self.orphan_scrub_interval_secs > 86_400
         {

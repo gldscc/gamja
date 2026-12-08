@@ -16,12 +16,11 @@ use volume::{Limits, Store, device::Group};
 use super::{
     MAX_REGISTERED_ENTRIES, Pool, ShardedWeakRegistry,
     format::{self, FORMAT, FORMAT_KEY},
-    shared_approval,
 };
 
 impl Pool {
     pub fn create_image(path: impl AsRef<Path>, capacity: u64, limits: Limits) -> Result<Self> {
-        Self::initialize_with_fabric(Group::create_image(path, capacity)?, None, limits, None)
+        Self::initialize_with_fabric(Group::create_image(path, capacity)?, limits, None)
     }
 
     pub fn create_self_contained_image(
@@ -31,7 +30,6 @@ impl Pool {
     ) -> Result<Self> {
         Self::initialize_with_fabric(
             Group::create_self_contained_image(path, capacity)?,
-            None,
             limits,
             None,
         )
@@ -39,13 +37,12 @@ impl Pool {
 
     /// Destructive self-contained raw-device formatting is explicit; callers must obtain operator authorization.
     pub fn format_device(path: impl AsRef<Path>, limits: Limits) -> Result<Self> {
-        Self::initialize_with_fabric(Group::format_self_contained_raw(path)?, None, limits, None)
+        Self::initialize_with_fabric(Group::format_self_contained_raw(path)?, limits, None)
     }
 
     pub fn format_device_if_blank(path: impl AsRef<Path>, limits: Limits) -> Result<Self> {
         Self::initialize_with_fabric(
             Group::format_self_contained_raw_if_blank(path)?,
-            None,
             limits,
             None,
         )
@@ -53,28 +50,22 @@ impl Pool {
 
     pub(crate) fn initialize_with_fabric(
         group: Group,
-        explicit_approval_dir: Option<PathBuf>,
         limits: Limits,
         fabric: Option<Arc<replication::slab::SlabFabric>>,
     ) -> Result<Self> {
-        let pool = Self::initialize_store_with_slab(group, explicit_approval_dir, limits, fabric)?;
+        let pool = Self::initialize_store_with_slab(group, limits, fabric)?;
         let lanes = pool.bind_to_shared()?;
         drop(lanes);
         Ok(pool)
     }
 
     #[cfg(test)]
-    pub(crate) fn initialize_store(
-        group: Group,
-        explicit_approval_dir: Option<PathBuf>,
-        limits: Limits,
-    ) -> Result<Self> {
-        Self::initialize_store_with_slab(group, explicit_approval_dir, limits, None)
+    pub(crate) fn initialize_store(group: Group, limits: Limits) -> Result<Self> {
+        Self::initialize_store_with_slab(group, limits, None)
     }
 
     pub fn initialize_store_with_slab(
         group: Group,
-        explicit_approval_dir: Option<PathBuf>,
         limits: Limits,
         fabric: Option<Arc<replication::slab::SlabFabric>>,
     ) -> Result<Self> {
@@ -87,7 +78,7 @@ impl Pool {
         approve_store_backings(&store)?;
         let fabric = match fabric {
             Some(f) => f,
-            None => open_pool_slab_fabric(&store, explicit_approval_dir.as_deref())?,
+            None => open_pool_slab_fabric(&store)?,
         };
         let blob = Arc::new(NativeBlob::initialize_with_fabric(
             Arc::clone(&store),
@@ -108,29 +99,17 @@ impl Pool {
             blob,
             metadata,
             system_metadata,
-            explicit_approval_dir,
         ))
     }
 
-    /// Open a settled regular-image Pool for direct COW tests and benchmarks.
-    /// Fails closed if `BINDING` is missing or any uncheckpointed approval remains.
-    pub fn open(paths: &[PathBuf], limits: Limits) -> Result<Self> {
-        Self::open_with_approval(paths, None, limits)
-    }
-
-    /// Open a settled Pool with an optional explicit approval directory.
+    /// Open a settled Pool for direct COW tests and benchmarks.
     /// Fails closed if `BINDING` is missing, approval lanes are missing, or approvals are unsettled.
-    pub fn open_with_approval(
-        paths: &[PathBuf],
-        approval_dir: Option<&Path>,
-        limits: Limits,
-    ) -> Result<Self> {
-        Self::open_with_approval_and_fabric(paths, approval_dir, limits, None)
+    pub fn open(paths: &[PathBuf], limits: Limits) -> Result<Self> {
+        Self::open_with_fabric(paths, limits, None)
     }
 
-    pub fn open_with_approval_and_fabric(
+    pub fn open_with_fabric(
         paths: &[PathBuf],
-        approval_dir: Option<&Path>,
         limits: Limits,
         fabric: Option<Arc<replication::slab::SlabFabric>>,
     ) -> Result<Self> {
@@ -141,7 +120,7 @@ impl Pool {
             ));
         }
         approve_store_backings(&store)?;
-        let pool = Self::from_open_store_with_slab(store, approval_dir, fabric)?;
+        let pool = Self::from_open_store_with_slab(store, fabric)?;
         let instance = pool.shared_binding()?;
         let lanes = pool.open_settled_lanes(instance)?;
         drop(lanes);
@@ -166,21 +145,17 @@ impl Pool {
     }
 
     #[cfg(test)]
-    pub(crate) fn from_open_store(store: Arc<Store>, approval_dir: Option<&Path>) -> Result<Self> {
-        Self::from_open_store_with_slab(store, approval_dir, None)
+    pub(crate) fn from_open_store(store: Arc<Store>) -> Result<Self> {
+        Self::from_open_store_with_slab(store, None)
     }
 
     pub fn from_open_store_with_slab(
         store: Arc<Store>,
-        approval_dir: Option<&Path>,
         fabric: Option<Arc<replication::slab::SlabFabric>>,
     ) -> Result<Self> {
-        let explicit_approval_dir = approval_dir
-            .map(|dir| shared_approval::validate_explicit_approval_dir(dir, true))
-            .transpose()?;
         let fabric = match fabric {
             Some(f) => f,
-            None => open_pool_slab_fabric(&store, explicit_approval_dir.as_deref())?,
+            None => open_pool_slab_fabric(&store)?,
         };
         let blob = Arc::new(NativeBlob::open_with_fabric(Arc::clone(&store), fabric)?);
         let allocator = Arc::clone(&blob) as Arc<dyn contracts::OperationAllocator>;
@@ -200,7 +175,6 @@ impl Pool {
             blob,
             metadata,
             system_metadata,
-            explicit_approval_dir,
         ))
     }
 
@@ -209,7 +183,6 @@ impl Pool {
         blob: Arc<NativeBlob>,
         metadata: Arc<MetadataStore>,
         system_metadata: Arc<MetadataStore>,
-        explicit_approval_dir: Option<PathBuf>,
     ) -> Self {
         let objects = Arc::new(crate::storage::Storage::new(
             Arc::clone(&metadata),
@@ -238,7 +211,6 @@ impl Pool {
             protocol_service,
             files: ShardedWeakRegistry::new(MAX_REGISTERED_ENTRIES),
             files_approval: CachePadded::new(ArcSwapOption::empty()),
-            explicit_approval_dir,
         }
     }
 
@@ -329,9 +301,9 @@ impl Pool {
     }
 
     pub fn validate_device_replacement(&self, device: u32) -> Result<()> {
-        if device == 0 && self.explicit_approval_dir.is_none() {
+        if device == 0 {
             return Err(Error::Conflict(
-                "control member replacement requires an explicit metadata directory".into(),
+                "control member 0 hosts the embedded BlockContainer (MetaWal, approval lanes, and slab region) and cannot be replaced in place; drain and rebuild the replica via cluster recovery".into(),
             ));
         }
         Ok(())
@@ -357,10 +329,7 @@ impl Pool {
         Ok(stats)
     }
 }
-fn open_pool_slab_fabric(
-    store: &Arc<Store>,
-    _approval_dir: Option<&Path>,
-) -> Result<Arc<SlabFabric>> {
+fn open_pool_slab_fabric(store: &Arc<Store>) -> Result<Arc<SlabFabric>> {
     let container = store.block_container();
     let replica = ReplicaId(container.replica_id());
     let transport = Arc::new(BlockTransport::new());

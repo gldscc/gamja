@@ -296,8 +296,8 @@ fn agent_parallel_rpo_zero_quorum_promotion_with_stale_primary_fence() -> Result
         let peers: String = (1u8..=3).filter(|&p| p != i).map(|p| format!("\n[[replication.peers]]\nreplica_id=\"{}\"\nnode=\"g1-node-{p}\"\nrack=\"rack-{p}\"\naddress=\"{}\"\nquorum=true\n", mk_rep(p).to_hex(), a[(p - 1) as usize])).collect();
         let role = if i == 1 { "primary" } else { "follower" };
         let mut cfg: AgentConfig = toml::from_str(&format!(
-            "node_id=\"g1-node-{i}\"\nrack=\"rack-{i}\"\nreplica_id=\"{}\"\ndevices=[{:?}]\nrpc_bind=\"{}\"\ntls_dir={:?}\nallow_console_admin=true\nbuckets_enabled=false\nshares_enabled=false\n[limits]\nmemory_bytes={}\n[gc]\ninterval_secs=0\nscrub_interval_secs=0\n[ec]\nauto_seal_enabled=false\nauto_seal_interval_secs=0\norphan_scrub_interval_secs=0\n[block]\nshard=1\n[replication]\nreplica_id=\"{}\"\ngroup_id=\"{}\"\nrole=\"{role}\"\nterm=1\nshard_directory={:?}\ncatchup_directory={:?}\nmax_catchup_bytes={}\nrpc_timeout_ms=1000\n[replication.reconcile]\ngrace_window_secs=0\nsweep_interval_ms=0\nverify_checksums_on_scrub=false\n{peers}",
-            mk_rep(i).to_hex(), img.to_str().unwrap(), a[(i - 1) as usize], test_pki().tls_dir_str(), 32u64 << 20, mk_rep(i).to_hex(), grp.to_hex(), root.join("shards").to_str().unwrap(), root.join("catchup").to_str().unwrap(), 16u64 << 20
+            "node_id=\"g1-node-{i}\"\nrack=\"rack-{i}\"\nreplica_id=\"{}\"\ndevices=[{:?}]\nrpc_bind=\"{}\"\ntls_dir={:?}\nallow_console_admin=true\nbuckets_enabled=false\nshares_enabled=false\n[limits]\nmemory_bytes={}\n[gc]\ninterval_secs=0\nscrub_interval_secs=0\n[ec]\nauto_seal_enabled=false\nauto_seal_interval_secs=0\norphan_scrub_interval_secs=0\n[block]\nshard=1\n[replication]\nreplica_id=\"{}\"\ngroup_id=\"{}\"\nrole=\"{role}\"\nterm=1\ncatchup_directory={:?}\nmax_catchup_bytes={}\nrpc_timeout_ms=1000\n[replication.reconcile]\ngrace_window_secs=0\nsweep_interval_ms=0\nverify_checksums_on_scrub=false\n{peers}",
+            mk_rep(i).to_hex(), img.to_str().unwrap(), a[(i - 1) as usize], test_pki().tls_dir_str(), 32u64 << 20, mk_rep(i).to_hex(), grp.to_hex(), root.join("catchup").to_str().unwrap(), 16u64 << 20
         )).unwrap();
         cfg.network.metrics_bind = None;
         let n = AgentNode::start_with_listener(cfg, listener).unwrap();
@@ -1282,7 +1282,7 @@ fn agent_controller_console_gateway_3way_ssot_mtls_e2e() -> Result<()> {
     assert_eq!(con_fetched, created);
 
     // Mutate a real key on the branch overlay and verify Controller sees real non-empty diff & merge!
-    let raw_store = Arc::clone(&node.microstore_router().primary_shard().store);
+    let raw_store = node.microstore_router().primary_shard().raw_store();
     let branch_store = pool::branch::BranchStore::new(Arc::clone(&raw_store));
     let view = branch_store.open_view(&BranchId::parse("exp/ctrl-3way")?, None)?;
     view.put(b"order/100", b"branch-value-100")?;
@@ -1507,7 +1507,7 @@ fn self_contained_multidisk_7000_routing_and_per_disk_fencing_isolation() -> Res
 
     // Both MicroStoreShards share the node-wide SlabFabric and have mandatory BlockContainers.
     for shard in router.shards().iter() {
-        assert!(shard.store.block_container().superblock().capacity > 0);
+        assert!(shard.block_container().superblock().capacity > 0);
         assert!(node.local_backend().owns_replica(shard.replica_id));
     }
 
@@ -1593,7 +1593,7 @@ fn single_disk_boot_binds_unconditional_microstore_shard_0_without_double_open()
         .read_snapshot()
         .expect("primary read snapshot must be open");
     assert_eq!(
-        shard0.store.id(),
+        shard0.store_id(),
         snap.store_id(),
         "single-disk shard 0 must bind directly to the primary Owner's Store without double-opening"
     );
@@ -1657,13 +1657,14 @@ fn multi_shard_node_applies_unified_qos_runtime_profile_across_all_shards() -> R
     let assert_all_shards = |expected_count: usize| -> Result<()> {
         let shards = router.shards();
         assert_eq!(shards.len(), expected_count);
-        let shared_admission = shards[0]
-            .store
+        let shard0_store = shards[0].raw_store();
+        let shared_admission = shard0_store
             .node_journal_admission()
             .expect("shard 0 must have shared NodeJournalAdmission attached");
         for (idx, shard) in shards.iter().enumerate() {
             assert_eq!(shard.shard_id as usize, idx);
-            let dev_stats = shard.store.device_io_stats()?;
+            let s_store = shard.raw_store();
+            let dev_stats = s_store.device_io_stats()?;
             assert!(
                 !dev_stats.is_empty(),
                 "shard {idx} must have DeviceQueue unconditionally active"
@@ -1671,11 +1672,10 @@ fn multi_shard_node_applies_unified_qos_runtime_profile_across_all_shards() -> R
             assert_eq!(dev_stats[0].max_inflight, lim.max_read_views);
             assert_eq!(dev_stats[0].max_transfer_bytes, lim.max_transfer_bytes);
             assert!(
-                shard.store.commit_queue_stats().enabled,
+                s_store.commit_queue_stats().enabled,
                 "shard {idx} must have CommitQueue unconditionally active"
             );
-            let shard_adm = shard
-                .store
+            let shard_adm = s_store
                 .node_journal_admission()
                 .expect("every shard must share NodeJournalAdmission");
             assert!(
@@ -1683,16 +1683,16 @@ fn multi_shard_node_applies_unified_qos_runtime_profile_across_all_shards() -> R
                 "shard {idx} must share the exact same NodeJournalAdmission instance as shard 0"
             );
             assert!(
-                shard.store.journal_queue_stats().enabled,
+                s_store.journal_queue_stats().enabled,
                 "shard {idx} journal queue must be enabled when journal_wait_ms > 0"
             );
             assert_eq!(
-                shard.store.overlay_flush_threshold_bytes(),
+                s_store.overlay_flush_threshold_bytes(),
                 expected_per_shard_memtable,
                 "shard {idx} must use per-shard Zero-Knob memtable budget"
             );
             assert_eq!(
-                shard.store.wal_group_commit_max(),
+                s_store.wal_group_commit_max(),
                 96,
                 "shard {idx} must use Zero-Knob wal_group_commit_max"
             );

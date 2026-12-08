@@ -25,7 +25,7 @@ struct MicroStoreRdbRouter {
 impl RdbStoreRouter for MicroStoreRdbRouter {
     fn store_for_shard(&self, shard_key: &[u8]) -> Result<Arc<Store>> {
         let shard = self.router.shard_for_key_healthy(shard_key)?;
-        Ok(Arc::clone(&shard.store))
+        Ok(shard.engine_composition_store().0)
     }
 
     fn durability_for_store(&self, store: &Store) -> Result<Arc<dyn KvDurabilityPort>> {
@@ -33,7 +33,7 @@ impl RdbStoreRouter for MicroStoreRdbRouter {
         let shards = self.router.shards();
         let shard = shards
             .iter()
-            .find(|s| s.store.id() == id)
+            .find(|s| s.store_id() == id)
             .ok_or_else(|| model::Error::Conflict("RDB shard store not found in router".into()))?;
         Ok(shard.kv_durability())
     }
@@ -42,7 +42,7 @@ impl RdbStoreRouter for MicroStoreRdbRouter {
         self.router
             .shards()
             .iter()
-            .map(|shard| Arc::clone(&shard.store))
+            .map(|shard| shard.engine_composition_store().0)
             .collect()
     }
 }

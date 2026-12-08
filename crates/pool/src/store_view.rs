@@ -372,7 +372,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let img = dir.path().join("store-view.img");
         drop(Pool::create_image(&img, 32 << 20, Limits::default())?);
-        let owner = Arc::new(Owner::open_for_serving(&[img], None, Limits::default())?);
+        let owner = Arc::new(Owner::open_for_serving(&[img], Limits::default())?);
         let router = MicroStoreRouter::for_primary_owner(Arc::clone(&owner))?;
         let shard = router.primary_shard();
 

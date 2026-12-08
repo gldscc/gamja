@@ -428,7 +428,7 @@ fn task_supervisor_runs_table_workers_and_tears_down_lifo() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let img = dir.path().join("workers.img");
     drop(pool::Pool::create_image(&img, 32 << 20, Limits::default())?);
-    let owner = Arc::new(Owner::open_for_serving(&[img], None, Limits::default())?);
+    let owner = Arc::new(Owner::open_for_serving(&[img], Limits::default())?);
     let sink = Arc::new(GsiSink(Mutex::new(Vec::new())));
     let mut cfg = TableRuntimeConfig {
         partition_id: PartitionId(1),
@@ -953,7 +953,7 @@ fn table_runtime_local_gsi_materialization_step_and_query() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let img = dir.path().join("local-gsi.img");
     drop(pool::Pool::create_image(&img, 32 << 20, Limits::default())?);
-    let owner = Arc::new(Owner::open_for_serving(&[img], None, Limits::default())?);
+    let owner = Arc::new(Owner::open_for_serving(&[img], Limits::default())?);
     let cfg = TableRuntimeConfig {
         partition_id: PartitionId(1),
         group_id: gid(1),
@@ -1191,7 +1191,6 @@ fn multi_partition_gsi_routed_write_projection_and_o1_single_partition_query() -
         drop(Pool::create_image(&img, 32 << 20, Limits::default())?);
         Ok(Arc::new(Owner::open_for_serving(
             &[img],
-            None,
             Limits::default(),
         )?))
     };

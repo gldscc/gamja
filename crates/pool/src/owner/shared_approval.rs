@@ -5,11 +5,7 @@ use super::{
 };
 use crate::approval::Shared;
 use model::{Error, Result};
-use std::{
-    fs,
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{path::PathBuf, sync::Arc};
 use volume::{
     Limits, Store,
     device::Group,
@@ -26,68 +22,6 @@ fn decode_binding(bytes: &[u8]) -> Result<u128> {
         return Err(invalid_binding());
     }
     Ok(instance)
-}
-
-pub(crate) fn validate_explicit_approval_dir(dir: &Path, must_exist: bool) -> Result<PathBuf> {
-    if dir.as_os_str().is_empty()
-        || dir.as_os_str().len() > 4096
-        || !dir.is_absolute()
-        || is_dev_path(dir)
-    {
-        return Err(Error::InvalidArgument(
-            "approval directory must be an explicit absolute persistent directory outside /dev"
-                .into(),
-        ));
-    }
-    let resolved = match fs::symlink_metadata(dir) {
-        Ok(meta) => {
-            if !meta.is_dir() {
-                return Err(Error::InvalidArgument(
-                    "approval directory path must be a real directory".into(),
-                ));
-            }
-            dir.canonicalize()?
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound && !must_exist => {
-            let parent = dir
-                .parent()
-                .filter(|path| !path.as_os_str().is_empty())
-                .ok_or(Error::InvalidArgument(
-                    "approval directory must have a parent directory".into(),
-                ))?;
-            let parent_meta = fs::metadata(parent).map_err(|_| {
-                Error::InvalidArgument("approval directory parent does not exist".into())
-            })?;
-            if !parent_meta.is_dir() {
-                return Err(Error::InvalidArgument(
-                    "approval directory parent is not a directory".into(),
-                ));
-            }
-            let name = dir.file_name().ok_or(Error::InvalidArgument(
-                "approval directory must have a valid directory name".into(),
-            ))?;
-            parent.canonicalize()?.join(name)
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Err(Error::InvalidArgument(
-                "approval directory does not exist".into(),
-            ));
-        }
-        Err(error) => return Err(error.into()),
-    };
-    if is_dev_path(&resolved) {
-        return Err(Error::InvalidArgument(
-            "approval directory must reside outside /dev".into(),
-        ));
-    }
-    Ok(resolved)
-}
-
-fn is_dev_path(path: &Path) -> bool {
-    path == Path::new("/dev")
-        || path.starts_with("/dev")
-        || path == Path::new("/private/dev")
-        || path.starts_with("/private/dev")
 }
 
 /// Owns the bound backend and its recovered execution state together.
@@ -144,24 +78,21 @@ impl Pool {
     /// Open and replay a Pool with its committed shared approval binding.
     pub fn open_shared<D, const SLOTS: usize>(
         paths: &[PathBuf],
-        approval_dir: Option<&Path>,
         limits: Limits,
     ) -> Result<SharedPool<D, SLOTS>> {
         let store = Self::open_store(Group::open(paths)?, limits)?;
         super::lifecycle::approve_store_backings(&store)?;
-        Self::open_bound_shared(store, approval_dir)
+        Self::open_bound_shared(store)
     }
 
     pub(crate) fn open_bound_shared<D, const SLOTS: usize>(
         store: Arc<Store>,
-        approval_dir: Option<&Path>,
     ) -> Result<SharedPool<D, SLOTS>> {
-        Self::open_bound_shared_with_fabric(store, approval_dir, None)
+        Self::open_bound_shared_with_fabric(store, None)
     }
 
     pub fn open_bound_shared_with_fabric<D, const SLOTS: usize>(
         store: Arc<Store>,
-        approval_dir: Option<&Path>,
         fabric: Option<Arc<replication::slab::SlabFabric>>,
     ) -> Result<SharedPool<D, SLOTS>> {
         if !Self::has_shared_binding_in(&store)? {
@@ -169,7 +100,7 @@ impl Pool {
                 "Pool has no shared approval binding".into(),
             ));
         }
-        let pool = Self::from_open_store_with_slab(store, approval_dir, fabric)?;
+        let pool = Self::from_open_store_with_slab(store, fabric)?;
         let instance = pool.shared_binding()?;
         let shared = Shared::recover(&pool, pool.open_shared_lanes(instance)?)?;
         Ok(SharedPool { pool, shared })
@@ -212,11 +143,8 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let image = dir.path().join("pool");
         let paths = [image.clone()];
-        let pool = Pool::initialize_store(
-            Group::create_image(&image, 384 << 20)?,
-            None,
-            Limits::default(),
-        )?;
+        let pool =
+            Pool::initialize_store(Group::create_image(&image, 384 << 20)?, Limits::default())?;
         let original_id = pool.id();
         let mut writer = pool.store.begin_write()?;
         writer.inject_fault(Some(FaultInjection {
@@ -228,7 +156,7 @@ mod tests {
         drop(pool);
 
         assert!(matches!(
-            Pool::open_shared::<(), 4>(&paths, None, Limits::default()),
+            Pool::open_shared::<(), 4>(&paths, Limits::default()),
             Err(Error::Conflict(_))
         ));
         assert!(matches!(
@@ -244,19 +172,18 @@ mod tests {
                     .all(|&s| !Shard::has_binding(&store, s).unwrap())
         );
         crate::owner::lifecycle::approve_store_backings(&store)?;
-        let pool = Pool::from_open_store(store, None)?;
+        let pool = Pool::from_open_store(store)?;
         let lanes = pool.bind_to_shared()?;
         drop((lanes, pool));
 
-        let SharedPool { pool, shared } =
-            Pool::open_shared::<(), 4>(&paths, None, Limits::default())?;
+        let SharedPool { pool, shared } = Pool::open_shared::<(), 4>(&paths, Limits::default())?;
         assert_eq!(pool.id(), original_id);
         let bound = pool.store.get(BINDING)?.expect("published binding");
         assert_eq!(bound.len(), 16);
         let _id = decode_binding(&bound)?;
         drop((shared, pool));
 
-        let bound = Pool::open_shared::<(), 1>(&paths, None, Limits::default())?;
+        let bound = Pool::open_shared::<(), 1>(&paths, Limits::default())?;
         let batch = crate::owner::checkpoint_batch_limit(&bound.pool.store);
         while bound.checkpoint(batch)?.count() != 0 {}
         let engine =
@@ -280,37 +207,6 @@ mod tests {
                 Err(Error::Corruption(_))
             ));
         }
-
-        let (file, real_dir, link) = (
-            dir.path().join("not-a-dir"),
-            dir.path().join("approval"),
-            dir.path().join("approval-link"),
-        );
-        fs::write(&file, b"file")?;
-        fs::create_dir(&real_dir)?;
-        std::os::unix::fs::symlink(&real_dir, &link)?;
-        for (cand, must_exist) in [
-            (Path::new("relative/approval"), false),
-            (Path::new("/dev"), false),
-            (Path::new("/dev/gamja-approval"), false),
-            (file.as_path(), false),
-            (link.as_path(), false),
-            (dir.path().join("missing-parent/child").as_path(), false),
-            (dir.path().join("not-yet-created").as_path(), true),
-        ] {
-            assert!(matches!(
-                validate_explicit_approval_dir(cand, must_exist),
-                Err(Error::InvalidArgument(_))
-            ));
-        }
-        assert!(
-            validate_explicit_approval_dir(&dir.path().join("not-yet-created"), false)?
-                .is_absolute()
-        );
-        assert_eq!(
-            validate_explicit_approval_dir(&real_dir, true)?,
-            real_dir.canonicalize()?
-        );
         Ok(())
     }
 
@@ -321,7 +217,6 @@ mod tests {
         let paths = [image.clone()];
         let created = Pool::initialize_with_fabric(
             Group::create_image(&image, 384 << 20)?,
-            None,
             Limits::default(),
             None,
         )?;
@@ -334,7 +229,7 @@ mod tests {
         // (a) Generic offline Pool::open_store leaves the Store unapproved so journal opens fail closed.
         let store = Pool::open_store(Group::open(&paths)?, Limits::default())?;
         assert!(matches!(
-            Pool::open_bound_shared::<(), 4>(store.clone(), None),
+            Pool::open_bound_shared::<(), 4>(store.clone()),
             Err(Error::Conflict(_))
         ));
         assert!(matches!(
@@ -349,13 +244,13 @@ mod tests {
             Err(Error::Conflict(_))
         ));
         assert!(matches!(
-            Pool::open_bound_shared::<(), 4>(store.clone(), None),
+            Pool::open_bound_shared::<(), 4>(store.clone()),
             Err(Error::Conflict(_))
         ));
 
         // Explicit caller approval with the matching expected set unlocks journal open cleanly.
         store.approve_backings(&expected)?;
-        let bound = Pool::open_bound_shared::<(), 4>(store, None)?;
+        let bound = Pool::open_bound_shared::<(), 4>(store)?;
         drop(bound);
 
         // Generic Pool::open_store_with_profile also stays unapproved.
@@ -365,16 +260,16 @@ mod tests {
             &volume::StoreRuntimeProfile::from_limits(&Limits::default()),
         )?;
         assert!(matches!(
-            Pool::open_bound_shared::<(), 4>(profiled, None),
+            Pool::open_bound_shared::<(), 4>(profiled),
             Err(Error::Conflict(_))
         ));
 
         // (c) Valid authorized serving / settled opens succeed cleanly.
-        let shared = Pool::open_shared::<(), 4>(&paths, None, Limits::default())?;
+        let shared = Pool::open_shared::<(), 4>(&paths, Limits::default())?;
         drop(shared);
         let settled = Pool::open(&paths, Limits::default())?;
         drop(settled);
-        let owner = crate::approval::Owner::open_for_serving(&paths, None, Limits::default())?;
+        let owner = crate::approval::Owner::open_for_serving(&paths, Limits::default())?;
         drop(owner);
         Ok(())
     }
