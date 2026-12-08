@@ -149,3 +149,47 @@ fn online_gc_prunes_multi_batch_partial_manifests_without_leaking_blocks_or_exte
     assert_eq!(blob.stats()?.unique_chunks, 0);
     Ok(())
 }
+
+#[test]
+fn online_gc_recovers_persisted_durable_release_intents_on_next_cycle() -> Result<()> {
+    use crate::Pool;
+    use volume::Limits;
+
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("p2-gc-release-intents.img");
+    let pool = Pool::create_image(&img, 128 << 20, Limits::default())?;
+    let blob = pool.blob();
+    let ptr = blob.slab().put(&vec![0xCDu8; 8 * 1024])?;
+    let (intent_key, intent_val) = contracts::slab::release_intent::build_release_intent_entry(
+        b"pool-gc-prune",
+        b"interrupted-manifest-block",
+        &[ptr],
+    )?
+    .expect("live extent produces release intent");
+    pool.raw_store().commit_kv_ops(
+        &[volume::KvOp::Put(&intent_key, &intent_val)],
+        volume::DEFAULT_KV_COMMIT_TIMEOUT,
+    )?;
+
+    // Running an online GC cycle must replay the persisted release intent via
+    // `release_idempotent_batch` and delete the intent key with 0 residual intents.
+    let engine = OnlineGcEngine::for_pool(&pool, OnlineGcConfig::default())?;
+    let report = engine.run_once(contracts::agent::OnlineGcRequest {
+        dry_run: false,
+        mark_timeout_ms: 10_000,
+    })?;
+    assert!(report.ran);
+    assert!(
+        pool.raw_store()
+            .snapshot()?
+            .scan_prefix(
+                contracts::slab::release_intent::RELEASE_INTENT_PREFIX,
+                None,
+                16,
+            )?
+            .entries
+            .is_empty(),
+        "0 leftover durable release intent keys after GC recovery"
+    );
+    Ok(())
+}

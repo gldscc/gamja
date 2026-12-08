@@ -60,23 +60,44 @@ impl SlabFabric {
         ClusterMap::build(1, cfg.targets.clone(), Default::default())
     }
 
+    /// Return the active [`ErasureProfile`] for the current cluster topology and [`PlacementPolicy`].
+    pub fn current_profile(&self) -> Result<super::format::ErasureProfile> {
+        let cfg = self.config.read();
+        let policy = cfg.placement_policy.load();
+        let plan = super::topology::plan_placement_with_policy(
+            SlabId(1),
+            &cfg.targets,
+            cfg.cluster_map.as_ref(),
+            cfg.primary_hint,
+            cfg.fault_tolerance,
+            &policy,
+        )?;
+        Ok(plan.profile)
+    }
+
     /// Retire an empty or superseded slab in `StripeDir`, `CasIndex`, and `MetaWal`.
     /// Returns `Ok(None)` if `slab_id` is currently active or already removed.
     pub fn retire_slab_for_gc(&self, slab_id: SlabId) -> Result<Option<Arc<SlabLoc>>> {
         if slab_id == self.active_slab_id() {
             return Ok(None);
         }
-        let Some(loc) = self.directory.remove_slab(slab_id) else {
-            return Ok(None);
+        let loc = if let Some(wal) = &self.wal {
+            self.checkpoint_wal_if_needed()?;
+            let Some(loc) = wal.apply_retire_slab(&self.directory, &self.cas, slab_id)? else {
+                return Ok(None);
+            };
+            self.checkpoint_wal_if_needed()?;
+            loc
+        } else {
+            let Some(loc) = self.directory.remove_slab(slab_id) else {
+                return Ok(None);
+            };
+            self.cas.mark_slab_retired(slab_id);
+            loc
         };
         self.delta_index.invalidate_slab(slab_id);
         self.slab_plans.lock().remove(&slab_id);
         self.retired_slabs.write().insert(slab_id);
-        self.cas.mark_slab_retired(slab_id);
-        if let Some(wal) = &self.wal {
-            wal.record_retire_slab(slab_id)?;
-            self.checkpoint_wal_if_needed()?;
-        }
         Ok(Some(loc))
     }
 

@@ -18,8 +18,6 @@ const CAS_SHARD_MASK: usize = CAS_SHARDS - 1;
 const SLAB_SHARDS: usize = 16;
 const SLAB_SHARD_MASK: usize = SLAB_SHARDS - 1;
 
-pub(super) type CasCheckpointSnapshot = (Vec<(SlabId, u64)>, Vec<(ExtentPtr, u64)>);
-
 /// Lifecycle state of a CAS index entry or slab segment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CasState {
@@ -28,11 +26,11 @@ pub enum CasState {
 }
 
 #[derive(Clone, Debug)]
-struct CasEntry {
-    ptr: ExtentPtr,
-    state: CasState,
-    epoch: u64,
-    refcount: u64,
+pub(super) struct CasEntry {
+    pub(super) ptr: ExtentPtr,
+    pub(super) state: CasState,
+    pub(super) epoch: u64,
+    pub(super) refcount: u64,
 }
 
 #[inline]
@@ -58,17 +56,17 @@ impl Drop for BasePin {
 }
 
 #[derive(Default)]
-struct SlabUsage {
-    total_stored_bytes: u64,
-    live_stored_bytes: AtomicU64,
-    live_extents: AtomicU64,
-    draining: AtomicBool,
-    retired: AtomicBool,
-    extents: HashMap<ContentId, ExtentPtr>,
+pub(super) struct SlabUsage {
+    pub(super) total_stored_bytes: u64,
+    pub(super) live_stored_bytes: AtomicU64,
+    pub(super) live_extents: AtomicU64,
+    pub(super) draining: AtomicBool,
+    pub(super) retired: AtomicBool,
+    pub(super) extents: HashMap<ContentId, ExtentPtr>,
 }
 
 impl SlabUsage {
-    fn is_closed(&self) -> bool {
+    pub(super) fn is_closed(&self) -> bool {
         self.draining.load(Ordering::Acquire) || self.retired.load(Ordering::Acquire)
     }
 
@@ -88,12 +86,12 @@ struct SlabReleaseDelta {
 }
 
 #[inline]
-fn entry_shard(content_id: ContentId) -> usize {
+pub(super) fn entry_shard(content_id: ContentId) -> usize {
     (content_id.0[0] as usize) & CAS_SHARD_MASK
 }
 
 #[inline]
-fn slab_shard(slab_id: SlabId) -> usize {
+pub(super) fn slab_shard(slab_id: SlabId) -> usize {
     (slab_id.0 as usize) & SLAB_SHARD_MASK
 }
 
@@ -103,12 +101,12 @@ fn slab_shard(slab_id: SlabId) -> usize {
 /// `slabs[slab_shard]` is NEVER held while acquiring `entries[shard]`, and two `slabs` shards
 /// are NEVER locked simultaneously.
 pub struct CasIndex {
-    epoch: CachePadded<AtomicU64>,
+    pub(super) epoch: CachePadded<AtomicU64>,
     dedup_hits: CachePadded<AtomicU64>,
     total_stored_bytes: CachePadded<AtomicU64>,
-    live_stored_bytes: CachePadded<AtomicU64>,
-    entries: [CachePadded<RwLock<HashMap<ContentId, CasEntry>>>; CAS_SHARDS],
-    slabs: [CachePadded<RwLock<HashMap<SlabId, SlabUsage>>>; SLAB_SHARDS],
+    pub(super) live_stored_bytes: CachePadded<AtomicU64>,
+    pub(super) entries: [CachePadded<RwLock<HashMap<ContentId, CasEntry>>>; CAS_SHARDS],
+    pub(super) slabs: [CachePadded<RwLock<HashMap<SlabId, SlabUsage>>>; SLAB_SHARDS],
     pub(super) release_tokens: Mutex<HashSet<[u8; 32]>>,
 }
 
@@ -521,34 +519,6 @@ impl CasIndex {
                 shard.remove(&cid);
             }
         }
-    }
-
-    /// Snapshot live slab totals and CAS entries for atomic WAL checkpointing (`SF-11`).
-    pub(super) fn snapshot_for_checkpoint(&self) -> CasCheckpointSnapshot {
-        let mut live_entries = Vec::new();
-        for shard in &self.entries {
-            let guard = shard.read();
-            for entry in guard.values() {
-                if entry.state == CasState::Live && entry.refcount > 0 {
-                    live_entries.push((entry.ptr, entry.refcount));
-                }
-            }
-        }
-        let mut slab_totals = Vec::new();
-        for shard in &self.slabs {
-            let guard = shard.read();
-            for (&id, u) in guard.iter() {
-                if !u.retired.load(Ordering::Acquire) && u.total_stored_bytes > 0 {
-                    slab_totals.push((id, u.total_stored_bytes));
-                }
-            }
-        }
-        (slab_totals, live_entries)
-    }
-
-    /// Restore a live entry during WAL checkpoint replay (`SF-11`).
-    pub(super) fn restore_live(&self, ptr: ExtentPtr, refcount: u64) -> Result<()> {
-        self.insert_live(ptr, None, refcount.max(1)).map(|_| ())
     }
 
     /// Sum live stored bytes across all tracked slabs in `O(1)`.

@@ -3,7 +3,13 @@ use super::*;
 use contracts::block::BlockAdmin;
 
 impl NativeBlockShard {
+    /// Replay and delete any durable slab release intents left behind by an interrupted delete.
+    pub fn drain_pending_release_intents(&self) -> Result<usize> {
+        crate::gc::drain_slab_release_intents(&self.store, self.slab.as_ref())
+    }
+
     fn delete_volume(&self, volume: VolumeId, epoch: OwnerEpoch) -> Result<()> {
+        let _ = self.drain_pending_release_intents()?;
         let scope = Scope::new(self.shard, volume)?;
         let _guard = self.volume_locks.write(volume);
         if self.store.get(scope.key())?.is_none() {
@@ -13,7 +19,13 @@ impl NativeBlockShard {
         // Cold frames stay retained only while a COW branch scoped to this exact volume can
         // still read them; unrelated dataset branches on the shard never block their release.
         let retained = self.volume_has_branches(&self.store.snapshot()?, volume)?;
-        let batch = self.store.limits().max_write_operations.min(32);
+        // Reserve 1 op in each write transaction for the atomic durable release intent record.
+        let batch = self
+            .store
+            .limits()
+            .max_write_operations
+            .saturating_sub(1)
+            .clamp(1, 32);
         let mut cursor_buf = [0u8; SECTOR_KEY_BYTES];
         let mut cursor_len = scope.key().len();
         cursor_buf[..cursor_len].copy_from_slice(scope.key());
@@ -31,9 +43,14 @@ impl NativeBlockShard {
                 return Ok(());
             }
             let mut released_ptrs = Vec::new();
+            let mut first_key: Option<Vec<u8>> = None;
             self.store.transaction_wait(WRITE_WAIT, |tx| {
                 released_ptrs.clear();
+                first_key = None;
                 for (key, value) in keys {
+                    if first_key.is_none() {
+                        first_key = Some(key.clone());
+                    }
                     if !retained
                         && let Ok(key_arr) = <[u8; SECTOR_KEY_BYTES]>::try_from(key.as_slice())
                         && let Ok(idx) = model::binary::read_u64_be(&key_arr[SCOPE_BYTES..])
@@ -51,10 +68,21 @@ impl NativeBlockShard {
                     cursor_buf[..key.len()].copy_from_slice(key);
                     cursor_len = key.len();
                 }
+                if !released_ptrs.is_empty()
+                    && let Some(source_key) = first_key.as_deref()
+                    && let Some((intent_key, intent_val)) =
+                        contracts::slab::release_intent::build_release_intent_entry(
+                            b"pool-block-delete",
+                            source_key,
+                            &released_ptrs,
+                        )?
+                {
+                    tx.put(&intent_key, &intent_val)?;
+                }
                 Ok(())
             })?;
             if !released_ptrs.is_empty() {
-                let _ = self.slab.release_batch(&released_ptrs);
+                let _ = self.drain_pending_release_intents()?;
             }
         }
     }
