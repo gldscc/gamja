@@ -1,10 +1,13 @@
 //! Manual emergency break-glass sub-quorum recovery (`POST /v1/ctrl/admin/force-recover`).
 
 use crate::{
-    admin_proxy::{build_agent_client_with_timeout, parse_agent_addr},
+    admin_proxy::{
+        build_agent_client_with_timeout, parse_agent_addr, record_after_effect_with,
+        settle_after_effect,
+    },
     audit::AuditInput,
     consensus::{ConsensusEngine, ProposeError},
-    store::{AgentRoleUpdate, ControllerCommand},
+    store::{AgentRoleUpdate, ApplyOutcome, ControllerCommand},
 };
 use contracts::{
     agent::{AgentAdmin, AgentStatus, NodeState, PromotePeer, PromoteTermRequest},
@@ -57,81 +60,126 @@ pub fn execute_force_recover(
         .unwrap_or(AuthorityTerm::ZERO)
         .max(target_status.last_term)
         .max(group.term);
-    let reply = promote_target_with_term_retry(
-        consensus,
+    let cluster_epoch = consensus.store().raft_meta().cluster_epoch;
+    promote_and_commit_force_recover(
+        ForceRecoverPlan {
+            group: &group,
+            target_agent: &target_agent,
+            caller,
+            req: &req,
+            target_last_order: target_status.last_order,
+            now_ms,
+            max_term,
+            cluster_epoch,
+            surviving_members,
+            unreachable_or_fenced: &unreachable_or_fenced,
+            promote_peers,
+        },
         &target_client,
-        &req,
-        &target_status,
-        max_term,
-        promote_peers,
+        |cmd| consensus.propose(cmd),
+    )
+}
+
+struct ForceRecoverPlan<'a> {
+    group: &'a ReplicaGroupRecord,
+    target_agent: &'a AgentRecord,
+    caller: &'a PeerPrincipal,
+    req: &'a ForceRecoverRequest,
+    target_last_order: u64,
+    now_ms: u64,
+    max_term: AuthorityTerm,
+    cluster_epoch: u64,
+    surviving_members: Vec<ReplicaId>,
+    unreachable_or_fenced: &'a [ReplicaId],
+    promote_peers: Vec<PromotePeer>,
+}
+
+fn promote_and_commit_force_recover(
+    plan: ForceRecoverPlan<'_>,
+    target_client: &dyn AgentAdmin,
+    propose: impl FnOnce(ControllerCommand) -> std::result::Result<ApplyOutcome, ProposeError>,
+) -> std::result::Result<ForceRecoverReply, ProposeError> {
+    let reply = promote_target_with_term_retry(
+        plan.cluster_epoch,
+        target_client,
+        plan.req,
+        plan.target_last_order,
+        plan.max_term,
+        plan.promote_peers,
     )?;
 
-    let recovered_group = ReplicaGroupRecord {
-        group_id: group.group_id,
-        leader_replica: req.target_replica,
-        term: reply.term,
-        members: surviving_members.clone(),
-        erasure: group.erasure,
-        last_promotion_ms: now_ms,
-        sub_quorum_fail_closed: false,
-    };
-    let agent_updates = build_force_recover_agent_updates(
-        &group,
-        req.target_replica,
-        &reply,
-        &surviving_members,
-        &unreachable_or_fenced,
-    );
+    // The target agent is already promoted at `reply.term`; every subsequent
+    // bookkeeping or consensus failure must surface as `OutcomeUnknown` so
+    // callers never treat a 421 redirect or quorum refusal as safely replayable.
+    settle_after_effect(|| {
+        let recovered_group = ReplicaGroupRecord {
+            group_id: plan.group.group_id,
+            leader_replica: plan.req.target_replica,
+            term: reply.term,
+            members: plan.surviving_members.clone(),
+            erasure: plan.group.erasure,
+            last_promotion_ms: plan.now_ms,
+            sub_quorum_fail_closed: false,
+        };
+        let agent_updates = build_force_recover_agent_updates(
+            plan.group,
+            plan.req.target_replica,
+            &reply,
+            &plan.surviving_members,
+            plan.unreachable_or_fenced,
+            plan.now_ms,
+        );
 
-    let actor = caller.node_id().to_owned();
-    let req_bytes = serde_json::to_vec(&req).map_err(Error::backend)?;
-    let confirmation_digest = model::hex::encode(&ChunkId::from_bytes(&req_bytes).0);
-    let detail = format!(
-        "manual sub-quorum force-recover promoted replica={} node={} term={} durable_order={} surviving={}/{}{}{}",
-        req.target_replica,
-        target_agent.node_id,
-        reply.term,
-        reply.durable_order,
-        surviving_members.len(),
-        group.members.len(),
-        if req.actor.trim().is_empty() {
-            String::new()
-        } else {
-            format!(" on_behalf_of={}", req.actor.trim())
-        },
-        if req.reason.is_empty() {
-            String::new()
-        } else {
-            format!(" reason={}", req.reason)
-        }
-    );
-    let audit = AuditInput {
-        timestamp_ms: now_ms,
-        actor,
-        actor_role: caller.role,
-        action: "force_recover_subquorum".into(),
-        target: format!("{}:{}", req.group_id, target_agent.node_id),
-        confirmation_digest: Some(confirmation_digest),
-        outcome: "ok".into(),
-        detail: detail.clone(),
-    };
-    let committed = consensus.propose(ControllerCommand::CommitFailoverUpdate {
-        group_update: Some(Box::new(recovered_group.clone())),
-        agent_updates,
-        audit: Some(Box::new(audit)),
-    })?;
-    let (_, entry) = committed.into_result()?;
-    let entry = entry.ok_or_else(|| {
-        Error::Corruption("missing audit entry after force-recover commit".into())
-    })?;
+        let actor = plan.caller.node_id().to_owned();
+        let req_bytes = serde_json::to_vec(plan.req).map_err(Error::backend)?;
+        let confirmation_digest = model::hex::encode(&ChunkId::from_bytes(&req_bytes).0);
+        let detail = format!(
+            "manual sub-quorum force-recover promoted replica={} node={} term={} durable_order={} surviving={}/{}{}{}",
+            plan.req.target_replica,
+            plan.target_agent.node_id,
+            reply.term,
+            reply.durable_order,
+            plan.surviving_members.len(),
+            plan.group.members.len(),
+            if plan.req.actor.trim().is_empty() {
+                String::new()
+            } else {
+                format!(" on_behalf_of={}", plan.req.actor.trim())
+            },
+            if plan.req.reason.is_empty() {
+                String::new()
+            } else {
+                format!(" reason={}", plan.req.reason)
+            }
+        );
+        let audit = AuditInput {
+            timestamp_ms: plan.now_ms,
+            actor,
+            actor_role: plan.caller.role,
+            action: "force_recover_subquorum".into(),
+            target: format!("{}:{}", plan.req.group_id, plan.target_agent.node_id),
+            confirmation_digest: Some(confirmation_digest),
+            outcome: "ok".into(),
+            detail: detail.clone(),
+        };
+        let entry = record_after_effect_with(
+            propose,
+            ControllerCommand::CommitFailoverUpdate {
+                group_update: Some(Box::new(recovered_group.clone())),
+                agent_updates,
+                audit: Some(Box::new(audit)),
+            },
+            "force-recover",
+        )?;
 
-    Ok(ForceRecoverReply {
-        ok: true,
-        group: recovered_group,
-        durable_order: reply.durable_order,
-        audit_seq: entry.seq,
-        audit_hash: entry.entry_hash,
-        detail,
+        Ok(ForceRecoverReply {
+            ok: true,
+            group: recovered_group,
+            durable_order: reply.durable_order,
+            audit_seq: entry.seq,
+            audit_hash: entry.entry_hash,
+            detail,
+        })
     })
 }
 
@@ -193,10 +241,10 @@ fn collect_surviving_peers(
 }
 
 fn promote_target_with_term_retry(
-    consensus: &ConsensusEngine,
+    cluster_epoch: u64,
     target_client: &dyn AgentAdmin,
     req: &ForceRecoverRequest,
-    target_status: &AgentStatus,
+    target_last_order: u64,
     max_term: AuthorityTerm,
     promote_peers: Vec<PromotePeer>,
 ) -> std::result::Result<contracts::agent::PromoteTermReply, ProposeError> {
@@ -204,15 +252,14 @@ fn promote_target_with_term_retry(
     match target_client.promote_term(PromoteTermRequest {
         group: req.group_id,
         new_term,
-        min_required_order: target_status.last_order,
+        min_required_order: target_last_order,
         peers: promote_peers.clone(),
         force_subquorum: true,
     }) {
         Ok(reply) => Ok(reply),
         Err(err) if PromoteTermRequest::is_stale_term_error(&err) => {
             let refreshed = target_client.status()?;
-            let cluster_epoch_term =
-                AuthorityTerm(consensus.store().raft_meta().cluster_epoch.max(1));
+            let cluster_epoch_term = AuthorityTerm(cluster_epoch.max(1));
             let retry_term = max_term
                 .max(refreshed.last_term)
                 .max(cluster_epoch_term)
@@ -235,6 +282,7 @@ fn build_force_recover_agent_updates(
     reply: &contracts::agent::PromoteTermReply,
     surviving_members: &[ReplicaId],
     unreachable_or_fenced: &[ReplicaId],
+    now_ms: u64,
 ) -> Vec<AgentRoleUpdate> {
     let mut agent_updates = Vec::with_capacity(group.members.len());
     agent_updates.push(AgentRoleUpdate {
@@ -243,7 +291,7 @@ fn build_force_recover_agent_updates(
         node_state: Some(NodeState::Active),
         term: Some(reply.term),
         durable_order: Some(reply.durable_order),
-        heartbeat_ms: Some(now_ms()),
+        heartbeat_ms: Some(now_ms),
     });
     for &member_id in &group.members {
         if member_id == target_replica {
@@ -338,4 +386,279 @@ fn probe_manual_recover_peers(
         }
     }
     (probed, unreachable_or_fenced)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{api::propose_error_response, store::RejectedKind};
+    use contracts::{
+        agent::{
+            AgentTelemetry, CapacityAnalysisDto, DeviceOpOutcome, DeviceOpRequest,
+            NodeStateRequest, OnlineGcReport, OnlineGcRequest, PromoteTermReply, SealSegmentReport,
+            SealSegmentRequest, StepDownReply, StepDownRequest,
+        },
+        controller::{AuditEntry, LeaderRedirect, PeerRole},
+        replication::{ReconcileReport, ReplicaGroupId, ReplicationStatus},
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use transport::http_json;
+
+    struct StubAgentAdmin {
+        promote_calls: AtomicUsize,
+        durable_order: u64,
+    }
+
+    impl StubAgentAdmin {
+        fn new(durable_order: u64) -> Self {
+            Self {
+                promote_calls: AtomicUsize::new(0),
+                durable_order,
+            }
+        }
+
+        fn calls(&self) -> usize {
+            self.promote_calls.load(Ordering::SeqCst)
+        }
+    }
+
+    impl AgentAdmin for StubAgentAdmin {
+        fn status(&self) -> model::Result<AgentStatus> {
+            unreachable!("stub status unused")
+        }
+        fn telemetry(&self) -> model::Result<AgentTelemetry> {
+            unreachable!("stub telemetry unused")
+        }
+        fn replication_status(&self) -> model::Result<Option<ReplicationStatus>> {
+            unreachable!("stub replication_status unused")
+        }
+        fn trigger_online_gc(&self, _: OnlineGcRequest) -> model::Result<OnlineGcReport> {
+            unreachable!("stub online_gc unused")
+        }
+        fn trigger_reconcile(&self) -> model::Result<ReconcileReport> {
+            unreachable!("stub reconcile unused")
+        }
+        fn set_node_state(&self, _: NodeStateRequest) -> model::Result<NodeState> {
+            unreachable!("stub set_node_state unused")
+        }
+        fn planned_step_down(&self, _: StepDownRequest) -> model::Result<StepDownReply> {
+            unreachable!("stub step_down unused")
+        }
+        fn promote_term(&self, req: PromoteTermRequest) -> model::Result<PromoteTermReply> {
+            assert!(req.force_subquorum);
+            self.promote_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(PromoteTermReply {
+                term: req.new_term,
+                leader: ReplicaId([3; 16]),
+                durable_order: self.durable_order,
+            })
+        }
+        fn seal_segment(&self, _: SealSegmentRequest) -> model::Result<SealSegmentReport> {
+            unreachable!("stub seal_segment unused")
+        }
+        fn analyze_capacity(&self) -> model::Result<CapacityAnalysisDto> {
+            unreachable!("stub analyze_capacity unused")
+        }
+        fn device_op(&self, _: DeviceOpRequest) -> model::Result<DeviceOpOutcome> {
+            unreachable!("stub device_op unused")
+        }
+    }
+
+    struct TestFixture {
+        group: ReplicaGroupRecord,
+        target_agent: AgentRecord,
+        caller: PeerPrincipal,
+        req: ForceRecoverRequest,
+        unreachable: Vec<ReplicaId>,
+    }
+
+    impl TestFixture {
+        fn new() -> Self {
+            let gid = ReplicaGroupId([7; 16]);
+            let r1 = ReplicaId([1; 16]);
+            let r2 = ReplicaId([2; 16]);
+            let r3 = ReplicaId([3; 16]);
+            Self {
+                group: ReplicaGroupRecord {
+                    group_id: gid,
+                    leader_replica: r1,
+                    term: AuthorityTerm(5),
+                    members: vec![r1, r2, r3],
+                    erasure: None,
+                    last_promotion_ms: 1_000,
+                    sub_quorum_fail_closed: true,
+                },
+                target_agent: AgentRecord {
+                    replica_id: r3,
+                    pool_id: "pool-0".into(),
+                    node_id: "agent-3".into(),
+                    rack: "rack-a".into(),
+                    rpc_addr: "127.0.0.1:7003".into(),
+                    metrics_addr: None,
+                    role: ReplicaRole::Follower,
+                    node_state: NodeState::Active,
+                    last_heartbeat_ms: 9_000,
+                    last_status: None,
+                    zone: None,
+                    media_class: None,
+                    tier_role: None,
+                    labels: BTreeMap::new(),
+                    primary_affinity: None,
+                },
+                caller: PeerPrincipal {
+                    fingerprint: [9; 16],
+                    role: PeerRole::Console,
+                    node_id: "ops-cli".into(),
+                },
+                req: ForceRecoverRequest {
+                    group_id: gid,
+                    target_replica: r3,
+                    confirm_subquorum_recovery: true,
+                    actor: "ops@gamja".into(),
+                    reason: "double-node outage".into(),
+                },
+                unreachable: vec![r1, r2],
+            }
+        }
+
+        fn plan(&self) -> ForceRecoverPlan<'_> {
+            ForceRecoverPlan {
+                group: &self.group,
+                target_agent: &self.target_agent,
+                caller: &self.caller,
+                req: &self.req,
+                target_last_order: 42,
+                now_ms: 10_000,
+                max_term: AuthorityTerm(5),
+                cluster_epoch: 5,
+                surviving_members: vec![self.req.target_replica],
+                unreachable_or_fenced: &self.unreachable,
+                promote_peers: Vec::new(),
+            }
+        }
+    }
+
+    fn assert_outcome_unknown_503(err: ProposeError) {
+        let resp = propose_error_response(err);
+        assert_eq!(resp.status, 503, "never a replayable 421 redirect");
+        assert!(
+            resp.leader_hint.is_none(),
+            "post-promotion OutcomeUnknown must never carry a leader hint"
+        );
+        let decoded = http_json::decode_domain_error(resp.status, &resp.body);
+        assert!(matches!(decoded, Error::OutcomeUnknown(_)), "{decoded:?}");
+    }
+
+    #[test]
+    fn post_promotion_leadership_loss_returns_503_outcome_unknown_without_leader_hint() {
+        let fixture = TestFixture::new();
+        for leader_addr in [Some("https://10.0.0.2:7443".to_owned()), None] {
+            let agent = StubAgentAdmin::new(42);
+            let err = promote_and_commit_force_recover(fixture.plan(), &agent, |_| {
+                Err(ProposeError::NotLeader(LeaderRedirect {
+                    term: AuthorityTerm(9),
+                    leader_id: Some(ReplicaId([99; 16])),
+                    leader_addr,
+                    message: "stepped down to follower".into(),
+                }))
+            })
+            .unwrap_err();
+            assert_eq!(agent.calls(), 1);
+            assert_outcome_unknown_503(err);
+        }
+    }
+
+    #[test]
+    fn post_promotion_quorum_loss_returns_503_outcome_unknown() {
+        let fixture = TestFixture::new();
+        let agent = StubAgentAdmin::new(42);
+        let err = promote_and_commit_force_recover(fixture.plan(), &agent, |_| {
+            Err(ProposeError::NoQuorum(
+                "controller quorum unavailable".into(),
+            ))
+        })
+        .unwrap_err();
+        assert_eq!(agent.calls(), 1);
+        assert_outcome_unknown_503(err);
+    }
+
+    #[test]
+    fn post_promotion_apply_and_missing_audit_failures_return_503_outcome_unknown() {
+        let fixture = TestFixture::new();
+        let failures: Vec<std::result::Result<ApplyOutcome, ProposeError>> = vec![
+            Ok(ApplyOutcome::Rejected {
+                kind: RejectedKind::Conflict,
+                message: "stale failover update".into(),
+            }),
+            Ok(ApplyOutcome::Ok {
+                revision: 12,
+                audit: None,
+            }),
+            Err(ProposeError::Other(Error::conflict(
+                "controller apply aborted",
+            ))),
+        ];
+        for outcome in failures {
+            let agent = StubAgentAdmin::new(42);
+            let err =
+                promote_and_commit_force_recover(fixture.plan(), &agent, |_| outcome).unwrap_err();
+            assert_eq!(agent.calls(), 1);
+            assert_outcome_unknown_503(err);
+        }
+    }
+
+    #[test]
+    fn successful_force_recover_returns_committed_group_and_audit_entry() {
+        let fixture = TestFixture::new();
+        let agent = StubAgentAdmin::new(88);
+        let entry_hash = [0xAB; 32];
+        let mut captured_cmd = None;
+        let reply = promote_and_commit_force_recover(fixture.plan(), &agent, |cmd| {
+            captured_cmd = Some(cmd);
+            Ok(ApplyOutcome::Ok {
+                revision: 15,
+                audit: Some(Box::new(AuditEntry {
+                    seq: 77,
+                    timestamp_ms: 10_000,
+                    actor: "ops-cli".into(),
+                    actor_role: PeerRole::Console,
+                    action: "force_recover_subquorum".into(),
+                    target: format!("{}:agent-3", fixture.group.group_id),
+                    confirmation_digest: Some("digest".into()),
+                    outcome: "ok".into(),
+                    detail: "recovered".into(),
+                    prev_hash: [0; 32],
+                    entry_hash,
+                })),
+            })
+        })
+        .unwrap();
+
+        assert_eq!(agent.calls(), 1);
+        assert!(reply.ok);
+        assert_eq!(reply.group.group_id, fixture.group.group_id);
+        assert_eq!(reply.group.leader_replica, fixture.req.target_replica);
+        assert_eq!(reply.group.term, AuthorityTerm(6));
+        assert_eq!(reply.group.members, vec![fixture.req.target_replica]);
+        assert!(!reply.group.sub_quorum_fail_closed);
+        assert_eq!(reply.durable_order, 88);
+        assert_eq!(reply.audit_seq, 77);
+        assert_eq!(reply.audit_hash, entry_hash);
+        assert!(reply.detail.contains("double-node outage"));
+        assert!(reply.detail.contains("on_behalf_of=ops@gamja"));
+
+        match captured_cmd.expect("proposal must be submitted") {
+            ControllerCommand::CommitFailoverUpdate {
+                group_update: Some(group),
+                agent_updates,
+                audit: Some(audit),
+            } => {
+                assert_eq!(*group, reply.group);
+                assert_eq!(agent_updates.len(), 3);
+                assert_eq!(audit.action, "force_recover_subquorum");
+                assert!(audit.confirmation_digest.is_some());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
 }

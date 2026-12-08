@@ -6,7 +6,10 @@
 mod agent;
 mod ops;
 
-pub(crate) use agent::{build_agent_client_with_timeout, parse_agent_addr};
+pub(crate) use agent::{
+    build_agent_client_with_timeout, parse_agent_addr, record_after_effect_with,
+    settle_after_effect,
+};
 
 use crate::{
     audit::AuditInput,
