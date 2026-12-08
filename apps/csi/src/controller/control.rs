@@ -238,12 +238,12 @@ impl Control {
                         DELETED_TOMBSTONE_TTL_MS,
                         MAX_DELETED_TOMBSTONES,
                     )?;
-                    if store.active_count() >= MAX_VOLUMES {
+                    if store.active_count()? >= MAX_VOLUMES {
                         return Err(Rejection::Limit(
                             "CSI reservation store has reached its record limit",
                         ));
                     }
-                    let routes = self.select(config::identity(&id)?, size, store.pool_used())?;
+                    let routes = self.select(config::identity(&id)?, size, store.pool_used()?)?;
                     let record = Volume {
                         name,
                         id,

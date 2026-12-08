@@ -10,12 +10,17 @@ use super::{
 };
 use contracts::routing::ShardId;
 use model::{Error, Result};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug)]
 struct Tombstone {
     deleted_at_ms: u64,
     lanes: usize,
+}
+
+struct AccountingPlan {
+    next_allocs: Option<Vec<(String, u64)>>,
+    updated_pools: Vec<(String, u64)>,
 }
 
 /// Synchronized wrapper over [`PlatformTableCsiStore`] that maintains O(1)
@@ -26,6 +31,7 @@ pub(super) struct Ledger {
     volumes: BTreeMap<String, Vec<(String, u64)>>,
     pool_used: BTreeMap<String, u64>,
     tombstones: BTreeMap<String, Tombstone>,
+    dirty: BTreeSet<String>,
 }
 
 impl Ledger {
@@ -47,6 +53,7 @@ impl Ledger {
             volumes: BTreeMap::new(),
             pool_used: BTreeMap::new(),
             tombstones: BTreeMap::new(),
+            dirty: BTreeSet::new(),
         };
         let mut loaded = Vec::new();
         ledger.store.visit(|volume| {
@@ -58,35 +65,53 @@ impl Ledger {
         })?;
         for volume in &loaded {
             let next_allocs = Self::volume_allocations(volume)?;
-            ledger.apply_accounting(volume, next_allocs)?;
+            let plan = ledger.plan_accounting(&volume.id, next_allocs)?;
+            ledger.commit_accounting(&volume.id, plan, Self::record_tombstone(volume));
         }
         Ok(ledger)
     }
 
-    pub(super) fn find(&self, id: &str) -> Result<Option<Volume>> {
-        self.store.find(id)
+    pub(super) fn find(&mut self, id: &str) -> Result<Option<Volume>> {
+        let record = self.store.find(id)?;
+        if self.dirty.contains(id) {
+            self.reconcile_record(id, record.as_ref())?;
+        }
+        Ok(record)
     }
 
-    pub(super) fn find_verified(&self, id: &str) -> Result<Option<Volume>> {
-        self.store.find_verified(id)
+    pub(super) fn find_verified(&mut self, id: &str) -> Result<Option<Volume>> {
+        let record = self.store.find_verified(id)?;
+        if self.dirty.contains(id) {
+            self.reconcile_record(id, record.as_ref())?;
+        }
+        Ok(record)
     }
 
-    pub(super) fn active_count(&self) -> usize {
-        self.volumes.len()
+    pub(super) fn active_count(&mut self) -> Result<usize> {
+        self.reconcile_dirty()?;
+        Ok(self.volumes.len())
     }
 
-    pub(super) fn pool_used(&self) -> &BTreeMap<String, u64> {
-        &self.pool_used
+    pub(super) fn pool_used(&mut self) -> Result<&BTreeMap<String, u64>> {
+        self.reconcile_dirty()?;
+        Ok(&self.pool_used)
     }
 
-    pub(super) fn pool_bytes(&self, pool: &str) -> u64 {
-        self.pool_used.get(pool).copied().unwrap_or(0)
+    pub(super) fn pool_bytes(&mut self, pool: &str) -> Result<u64> {
+        self.reconcile_dirty()?;
+        Ok(self.pool_used.get(pool).copied().unwrap_or(0))
     }
 
     pub(super) fn save(&mut self, record: &Volume) -> Result<()> {
+        self.reconcile_dirty()?;
         let next_allocs = Self::volume_allocations(record)?;
-        self.store.save(record)?;
-        self.apply_accounting(record, next_allocs)
+        let plan = self.plan_accounting(&record.id, next_allocs)?;
+        if let Err(err) = self.store.save(record) {
+            self.mark_dirty_and_try_reconcile(&record.id);
+            return Err(err);
+        }
+        self.commit_accounting(&record.id, plan, Self::record_tombstone(record));
+        Ok(())
     }
 
     pub(super) fn publish_relocation(
@@ -95,9 +120,15 @@ impl Ledger {
         lane: usize,
         owner: placement::PublishedOwner,
     ) -> Result<()> {
+        self.reconcile_dirty()?;
         let next_allocs = Self::volume_allocations(record)?;
-        self.store.publish_relocation(record, lane, owner)?;
-        self.apply_accounting(record, next_allocs)
+        let plan = self.plan_accounting(&record.id, next_allocs)?;
+        if let Err(err) = self.store.publish_relocation(record, lane, owner) {
+            self.mark_dirty_and_try_reconcile(&record.id);
+            return Err(err);
+        }
+        self.commit_accounting(&record.id, plan, Self::record_tombstone(record));
+        Ok(())
     }
 
     /// Purge expired or overflow tombstones tracked in memory without issuing
@@ -108,6 +139,7 @@ impl Ledger {
         ttl_ms: u64,
         max_tombstones: usize,
     ) -> Result<usize> {
+        self.reconcile_dirty()?;
         if self.tombstones.is_empty() {
             return Ok(0);
         }
@@ -158,13 +190,55 @@ impl Ledger {
         Ok(Some(allocs))
     }
 
-    fn apply_accounting(
-        &mut self,
-        record: &Volume,
+    fn record_tombstone(record: &Volume) -> Option<Tombstone> {
+        (record.phase == Phase::Deleted).then_some(Tombstone {
+            deleted_at_ms: record.deleted_at_ms.unwrap_or(0),
+            lanes: record.routes.len(),
+        })
+    }
+
+    fn reconcile_record(&mut self, id: &str, record: Option<&Volume>) -> Result<()> {
+        let (next_allocs, tombstone) = match record {
+            Some(volume) => (
+                Self::volume_allocations(volume)?,
+                Self::record_tombstone(volume),
+            ),
+            None => (None, None),
+        };
+        let plan = self.plan_accounting(id, next_allocs)?;
+        self.commit_accounting(id, plan, tombstone);
+        self.dirty.remove(id);
+        Ok(())
+    }
+
+    fn reconcile_volume(&mut self, id: &str) -> Result<()> {
+        let record = self.store.find(id)?;
+        self.reconcile_record(id, record.as_ref())
+    }
+
+    fn mark_dirty_and_try_reconcile(&mut self, id: &str) {
+        self.dirty.insert(id.to_owned());
+        let _ = self.reconcile_volume(id);
+    }
+
+    fn reconcile_dirty(&mut self) -> Result<()> {
+        if self.dirty.is_empty() {
+            return Ok(());
+        }
+        let ids: Vec<String> = self.dirty.iter().cloned().collect();
+        for id in ids {
+            self.reconcile_volume(&id)?;
+        }
+        Ok(())
+    }
+
+    fn plan_accounting(
+        &self,
+        id: &str,
         next_allocs: Option<Vec<(String, u64)>>,
-    ) -> Result<()> {
+    ) -> Result<AccountingPlan> {
         let mut deltas: BTreeMap<String, i128> = BTreeMap::new();
-        if let Some(old_allocs) = self.volumes.get(&record.id) {
+        if let Some(old_allocs) = self.volumes.get(id) {
             for (pool, bytes) in old_allocs {
                 *deltas.entry(pool.clone()).or_default() -= i128::from(*bytes);
             }
@@ -185,29 +259,36 @@ impl Ledger {
                 .map_err(|_| Error::Corruption("CSI reservations overflow".into()))?;
             updated_pools.push((pool, next_u64));
         }
-        for (pool, next) in updated_pools {
+        Ok(AccountingPlan {
+            next_allocs,
+            updated_pools,
+        })
+    }
+
+    fn commit_accounting(&mut self, id: &str, plan: AccountingPlan, tombstone: Option<Tombstone>) {
+        for (pool, next) in plan.updated_pools {
             if next == 0 {
                 self.pool_used.remove(&pool);
             } else {
                 self.pool_used.insert(pool, next);
             }
         }
-        match next_allocs {
+        match plan.next_allocs {
             Some(allocs) => {
-                self.volumes.insert(record.id.clone(), allocs);
-                self.tombstones.remove(&record.id);
+                self.volumes.insert(id.to_owned(), allocs);
+                self.tombstones.remove(id);
             }
             None => {
-                self.volumes.remove(&record.id);
-                self.tombstones.insert(
-                    record.id.clone(),
-                    Tombstone {
-                        deleted_at_ms: record.deleted_at_ms.unwrap_or(0),
-                        lanes: record.routes.len(),
-                    },
-                );
+                self.volumes.remove(id);
+                match tombstone {
+                    Some(tombstone) => {
+                        self.tombstones.insert(id.to_owned(), tombstone);
+                    }
+                    None => {
+                        self.tombstones.remove(id);
+                    }
+                }
             }
         }
-        Ok(())
     }
 }

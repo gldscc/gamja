@@ -62,6 +62,10 @@ struct MockCsiPlatformTable {
     put_item_calls: AtomicUsize,
     delete_item_calls: AtomicUsize,
     transact_write_calls: AtomicUsize,
+    fail_put_after_commit_countdown: AtomicUsize,
+    fail_transact_after_commit: AtomicBool,
+    fail_get_after_write_fault: AtomicBool,
+    fail_get_item: AtomicBool,
 }
 
 impl MockCsiPlatformTable {
@@ -76,7 +80,81 @@ impl MockCsiPlatformTable {
             put_item_calls: AtomicUsize::new(0),
             delete_item_calls: AtomicUsize::new(0),
             transact_write_calls: AtomicUsize::new(0),
+            fail_put_after_commit_countdown: AtomicUsize::new(0),
+            fail_transact_after_commit: AtomicBool::new(false),
+            fail_get_after_write_fault: AtomicBool::new(false),
+            fail_get_item: AtomicBool::new(false),
         })
+    }
+
+    fn fail_put_after_commit_on(&self, nth: usize, also_fail_reads: bool) {
+        self.fail_get_after_write_fault
+            .store(also_fail_reads, Ordering::Release);
+        self.fail_put_after_commit_countdown
+            .store(nth, Ordering::Release);
+    }
+
+    fn fail_next_transact_after_commit(&self, also_fail_reads: bool) {
+        self.fail_get_after_write_fault
+            .store(also_fail_reads, Ordering::Release);
+        self.fail_transact_after_commit
+            .store(true, Ordering::Release);
+    }
+
+    fn set_fail_get_item(&self, fail: bool) {
+        self.fail_get_item.store(fail, Ordering::Release);
+    }
+
+    fn should_fail_put_after_commit(&self) -> bool {
+        let mut current = self.fail_put_after_commit_countdown.load(Ordering::Acquire);
+        while current > 0 {
+            match self.fail_put_after_commit_countdown.compare_exchange(
+                current,
+                current - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return current == 1,
+                Err(actual) => current = actual,
+            }
+        }
+        false
+    }
+
+    fn has_volume(&self, cluster: &[u8; 16], volume_id: &str) -> bool {
+        let table_id = *self
+            .tables
+            .lock()
+            .unwrap()
+            .get("_gamja.csi.volumes")
+            .expect("csi volumes table exists");
+        let pk = config::hex(*cluster);
+        let sk = format!("volume/{volume_id}");
+        self.items.lock().unwrap().contains_key(&(table_id, pk, sk))
+    }
+
+    fn mutate_volume(&self, cluster: &[u8; 16], volume_id: &str, f: impl FnOnce(&mut Volume)) {
+        let table_id = *self
+            .tables
+            .lock()
+            .unwrap()
+            .get("_gamja.csi.volumes")
+            .expect("csi volumes table exists");
+        let pk = config::hex(*cluster);
+        let sk = format!("volume/{volume_id}");
+        let mut guard = self.items.lock().unwrap();
+        let item = guard
+            .get_mut(&(table_id, pk, sk))
+            .expect("volume record exists");
+        let Some(AttributeValue::B(bytes)) = item.get("payload") else {
+            panic!("missing volume payload");
+        };
+        let mut volume: Volume = serde_json::from_slice(bytes).expect("valid volume json");
+        f(&mut volume);
+        item.insert(
+            "payload".to_owned(),
+            AttributeValue::B(serde_json::to_vec(&volume).expect("serialize volume")),
+        );
     }
 
     fn reset_counts(&self) {
@@ -193,11 +271,24 @@ impl TablePort for MockCsiPlatformTable {
             return Err(Error::Conflict("ConditionalCheckFailedException".into()));
         }
         guard.insert(key, req.item.clone());
+        drop(guard);
+        if self.should_fail_put_after_commit() {
+            if self
+                .fail_get_after_write_fault
+                .swap(false, Ordering::AcqRel)
+            {
+                self.fail_get_item.store(true, Ordering::Release);
+            }
+            return Err(Error::OutcomeUnknown("RPC reply was interrupted".into()));
+        }
         Ok(PutItemResp { attributes: None })
     }
 
     fn get_item(&self, req: &GetItemReq) -> model::Result<GetItemResp> {
         self.get_item_calls.fetch_add(1, Ordering::AcqRel);
+        if self.fail_get_item.load(Ordering::Acquire) {
+            return Err(Error::backend_message("table read unavailable"));
+        }
         let (pk, sk) = Self::key_pk_sk(&req.key);
         if sk.starts_with("published-owner/") {
             self.witness_get_calls.fetch_add(1, Ordering::AcqRel);
@@ -302,6 +393,19 @@ impl TablePort for MockCsiPlatformTable {
                 }
                 _ => return Err(Error::InvalidArgument("unsupported transact action".into())),
             }
+        }
+        drop(guard);
+        if self
+            .fail_transact_after_commit
+            .swap(false, Ordering::AcqRel)
+        {
+            if self
+                .fail_get_after_write_fault
+                .swap(false, Ordering::AcqRel)
+            {
+                self.fail_get_item.store(true, Ordering::Release);
+            }
+            return Err(Error::OutcomeUnknown("RPC reply was interrupted".into()));
         }
         Ok(TransactWriteResp { committed_at_ms: 0 })
     }
@@ -2059,6 +2163,285 @@ fn route_witness_validation_triggers_on_targeted_mutation_and_recovery()
     assert!(
         matches!(restart_err, Error::Corruption(_)),
         "expected Corruption on startup recovery, got {restart_err:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn ambiguous_creating_write_reconciles_immediately_and_when_deferred()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let cluster = [24u8; 16];
+    let a = open_owner(&dir, "amb-cr-a", 1, 64 << 20)?;
+    let b = open_owner(&dir, "amb-cr-b", 2, 64 << 20)?;
+    let mock_tables = MockCsiPlatformTable::new();
+    let pool_cap = MIN_VOLUME / 2; // Exactly 1 MIN_VOLUME volume fits.
+    let control = Control::new(
+        PlatformTableCsiStore::open(mock_tables.client(), &cluster)?,
+        cluster,
+        mk_targets(
+            pool_cap,
+            [
+                (mk_route(&a, 1, 9731), a.clone() as Arc<dyn BlockAdmin>),
+                (mk_route(&b, 1, 9732), b.clone() as Arc<dyn BlockAdmin>),
+            ],
+        ),
+        None,
+        None,
+        false,
+    )?;
+
+    // 1. Immediate reconciliation: Creating row commits then returns OutcomeUnknown.
+    mock_tables.fail_put_after_commit_on(1, false);
+    let err = control
+        .create("amb-create-1".to_owned(), MIN_VOLUME, MIN_VOLUME)
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        super::control::Rejection::Backend(Error::OutcomeUnknown(_))
+    ));
+    // A different create must not over-admit into the slot already committed to amb-create-1.
+    let over = control
+        .create("amb-create-2".to_owned(), MIN_VOLUME, MIN_VOLUME)
+        .unwrap_err();
+    assert!(matches!(over, super::control::Rejection::Limit(_)));
+
+    // 2. Deferred reconciliation: immediate read also fails, suspending admission until recovery.
+    let cluster2 = [25u8; 16];
+    let mock_tables2 = MockCsiPlatformTable::new();
+    let control2 = Control::new(
+        PlatformTableCsiStore::open(mock_tables2.client(), &cluster2)?,
+        cluster2,
+        mk_targets(
+            pool_cap,
+            [
+                (mk_route(&a, 1, 9731), a.clone() as Arc<dyn BlockAdmin>),
+                (mk_route(&b, 1, 9732), b.clone() as Arc<dyn BlockAdmin>),
+            ],
+        ),
+        None,
+        None,
+        false,
+    )?;
+    mock_tables2.fail_put_after_commit_on(1, true);
+    let err2 = control2
+        .create("amb-def-1".to_owned(), MIN_VOLUME, MIN_VOLUME)
+        .unwrap_err();
+    assert!(matches!(
+        err2,
+        super::control::Rejection::Backend(Error::OutcomeUnknown(_))
+    ));
+    // While store reads fail, admission fails closed rather than trusting stale totals.
+    let suspended = control2
+        .create("amb-def-2".to_owned(), MIN_VOLUME, MIN_VOLUME)
+        .unwrap_err();
+    assert!(matches!(
+        suspended,
+        super::control::Rejection::Backend(Error::Backend(_))
+    ));
+    // Once store reads recover, reconciliation observes the committed Creating row and rejects.
+    mock_tables2.set_fail_get_item(false);
+    let after_recovery = control2
+        .create("amb-def-2".to_owned(), MIN_VOLUME, MIN_VOLUME)
+        .unwrap_err();
+    assert!(matches!(
+        after_recovery,
+        super::control::Rejection::Limit(_)
+    ));
+    Ok(())
+}
+
+#[test]
+fn ambiguous_preparing_and_publish_relocation_reconcile_capacity()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let cluster = [26u8; 16];
+    let s1_x = open_owner(&dir, "amb-mv-a", 1, 64 << 20)?;
+    let s1_y = open_owner(&dir, "amb-mv-c", 1, 64 << 20)?;
+    let (a, c) = if s1_x.pool_id() < s1_y.pool_id() {
+        (s1_x, s1_y)
+    } else {
+        (s1_y, s1_x)
+    };
+    let b = open_owner(&dir, "amb-mv-b", 2, 64 << 20)?;
+    let mock_tables = MockCsiPlatformTable::new();
+    let r_a = mk_route(&a, 1, 9741);
+    let r_b = mk_route(&b, 1, 9742);
+    let r_c = mk_route(&c, 2, 9743);
+    let lane_cap = MIN_VOLUME / 2;
+
+    let mut targets = mk_targets(
+        lane_cap,
+        [
+            (r_a.clone(), a.clone() as Arc<dyn BlockAdmin>),
+            (r_b.clone(), b.clone() as Arc<dyn BlockAdmin>),
+            (r_c.clone(), c.clone() as Arc<dyn BlockAdmin>),
+        ],
+    );
+    // Give pool B room for 2 lanes so that if pool C's staging reservation were uncounted,
+    // a second volume would over-admit onto (C, B).
+    targets.get_mut(&r_b.pool).unwrap().capacity = MIN_VOLUME;
+
+    let control = Control::new(
+        PlatformTableCsiStore::open(mock_tables.client(), &cluster)?,
+        cluster,
+        targets,
+        None,
+        None,
+        false,
+    )?;
+
+    let (v1, _) = control
+        .create("mv-v1".to_owned(), MIN_VOLUME, MIN_VOLUME)
+        .map_err(|e| format!("create v1 failed: {e:?}"))?;
+    let node = format!("node-amb-mv@{}", config::hex([7u8; 16]));
+    let grant = control
+        .publish(&v1, node.clone())
+        .map_err(|e| format!("publish v1 failed: {e:?}"))?;
+    let request = LaneRelocation {
+        id: config::hex([99u8; 16]),
+        intent: LiveRelocation {
+            change: RouteChange {
+                volume: v1.clone(),
+                source: r_a.clone(),
+                destination: r_c.clone(),
+            },
+            node,
+            generation: grant.generation,
+        },
+    };
+
+    // Commit MovingLane::Preparing with lost reply (and failed immediate read so dirty path runs).
+    mock_tables.fail_put_after_commit_on(1, true);
+    let prep_err = control.prepare_lane(request.clone(), false).unwrap_err();
+    assert!(matches!(prep_err, Error::OutcomeUnknown(_)));
+    mock_tables.set_fail_get_item(false);
+
+    // A different volume must see pool C's staging reservation and be rejected.
+    let over = control
+        .create("mv-v2".to_owned(), MIN_VOLUME, MIN_VOLUME)
+        .unwrap_err();
+    assert!(matches!(over, super::control::Rejection::Limit(_)));
+
+    // Also verify publish_relocation (transact_write) with OutcomeUnknown reconciles source/dest.
+    let cluster2 = [27u8; 16];
+    let mock_tables2 = MockCsiPlatformTable::new();
+    let s1_x2 = open_owner(&dir, "amb-rb-a", 1, 64 << 20)?;
+    let s1_y2 = open_owner(&dir, "amb-rb-c", 1, 64 << 20)?;
+    let (a2, c2) = if s1_x2.pool_id() < s1_y2.pool_id() {
+        (s1_x2, s1_y2)
+    } else {
+        (s1_y2, s1_x2)
+    };
+    let b2 = open_owner(&dir, "amb-rb-b", 2, 64 << 20)?;
+    let r_a2 = mk_route(&a2, 1, 9744);
+    let r_b2 = mk_route(&b2, 1, 9745);
+    let r_c2 = mk_route(&c2, 2, 9746);
+    let mut targets2 = mk_targets(
+        lane_cap,
+        [
+            (r_a2.clone(), a2.clone() as Arc<dyn BlockAdmin>),
+            (r_b2.clone(), b2.clone() as Arc<dyn BlockAdmin>),
+            (r_c2.clone(), c2.clone() as Arc<dyn BlockAdmin>),
+        ],
+    );
+    targets2.get_mut(&r_b2.pool).unwrap().capacity = MIN_VOLUME;
+    let control2 = Control::new(
+        PlatformTableCsiStore::open(mock_tables2.client(), &cluster2)?,
+        cluster2,
+        targets2,
+        None,
+        None,
+        false,
+    )?;
+    let (rb_v1, _) = control2
+        .create("rb-v1".to_owned(), MIN_VOLUME, MIN_VOLUME)
+        .map_err(|e| format!("create rb-v1 failed: {e:?}"))?;
+    let vid = VolumeId(config::identity(&rb_v1)?);
+    assert_eq!(
+        a2.move_volume_to(&c2, vid, OwnerEpoch(r_a2.epoch))?,
+        OwnerEpoch(r_c2.epoch)
+    );
+    mock_tables2.fail_next_transact_after_commit(true);
+    let rebind_err = control2
+        .rebind(RouteChange {
+            volume: rb_v1,
+            source: r_a2.clone(),
+            destination: r_c2.clone(),
+        })
+        .unwrap_err();
+    assert!(matches!(rebind_err, Error::OutcomeUnknown(_)));
+    mock_tables2.set_fail_get_item(false);
+
+    // After reconciling the committed relocation from A -> C, A is free and B has 1 free lane,
+    // so a second volume fits on (A, B) while a third is rejected.
+    control2
+        .create("rb-v2".to_owned(), MIN_VOLUME, MIN_VOLUME)
+        .map_err(|e| format!("create rb-v2 failed: {e:?}"))?;
+    let over2 = control2
+        .create("rb-v3".to_owned(), MIN_VOLUME, MIN_VOLUME)
+        .unwrap_err();
+    assert!(matches!(over2, super::control::Rejection::Limit(_)));
+    Ok(())
+}
+
+#[test]
+fn ambiguous_deleted_write_reclaims_capacity_and_tracks_tombstone()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let cluster = [28u8; 16];
+    let a = open_owner(&dir, "amb-del-a", 1, 64 << 20)?;
+    let b = open_owner(&dir, "amb-del-b", 2, 64 << 20)?;
+    let mock_tables = MockCsiPlatformTable::new();
+    let pool_cap = MIN_VOLUME / 2; // Exactly 1 MIN_VOLUME volume fits.
+    let control = Control::new(
+        PlatformTableCsiStore::open(mock_tables.client(), &cluster)?,
+        cluster,
+        mk_targets(
+            pool_cap,
+            [
+                (mk_route(&a, 1, 9751), a.clone() as Arc<dyn BlockAdmin>),
+                (mk_route(&b, 1, 9752), b.clone() as Arc<dyn BlockAdmin>),
+            ],
+        ),
+        None,
+        None,
+        false,
+    )?;
+
+    let (v1, _) = control
+        .create("del-v1".to_owned(), MIN_VOLUME, MIN_VOLUME)
+        .map_err(|e| format!("create v1 failed: {e:?}"))?;
+
+    // Delete writes Phase::Deleting (1st put) then Phase::Deleted (2nd put).
+    // Fail the 2nd put after commit and block immediate reads so v1 stays dirty.
+    mock_tables.fail_put_after_commit_on(2, true);
+    let del_err = control.delete(&v1).unwrap_err();
+    assert!(matches!(
+        del_err,
+        super::control::Rejection::Backend(Error::OutcomeUnknown(_))
+    ));
+    // Age the committed tombstone so purge_tombstones will delete it once tracked.
+    mock_tables.mutate_volume(&cluster, &v1, |vol| {
+        assert_eq!(vol.phase, Phase::Deleted);
+        vol.deleted_at_ms = Some(1);
+    });
+    mock_tables.set_fail_get_item(false);
+
+    // Retrying delete observes Phase::Deleted (control.rs early return) and reconciles v1.
+    control
+        .delete(&v1)
+        .map_err(|e| format!("delete retry failed: {e:?}"))?;
+    assert!(mock_tables.has_volume(&cluster, &v1));
+
+    // A different create succeeds (proving v1's capacity was not leaked) and purges v1's
+    // expired tombstone (proving v1's tombstone was tracked in the ledger).
+    control
+        .create("del-v2".to_owned(), MIN_VOLUME, MIN_VOLUME)
+        .map_err(|e| format!("create v2 after delete failed: {e:?}"))?;
+    assert!(
+        !mock_tables.has_volume(&cluster, &v1),
+        "committed Deleted tombstone must be tracked and purged"
     );
     Ok(())
 }
