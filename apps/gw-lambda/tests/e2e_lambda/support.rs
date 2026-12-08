@@ -662,7 +662,10 @@ async fn mock_s3(
                         started.notify_one();
                         release.notified().await;
                     }
-                    return full_response(StatusCode::OK, Bytes::from_static(b"secret-allowed-data"));
+                    return full_response(
+                        StatusCode::OK,
+                        Bytes::from_static(b"secret-allowed-data"),
+                    );
                 }
                 let entry = state
                     .objects
