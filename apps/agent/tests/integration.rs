@@ -686,7 +686,7 @@ fn online_gc_rpc_prometheus_metrics_and_env_overrides() -> Result<()> {
     let (rpc, metrics, store) = (
         node.rpc_addr(),
         node.metrics_addr().unwrap(),
-        node.raw_store().unwrap(),
+        std::sync::Arc::clone(&node.microstore_router().primary_shard().store),
     );
     let data_ds = DatasetId(
         pki.catalog(rpc)?

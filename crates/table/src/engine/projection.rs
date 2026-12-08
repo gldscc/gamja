@@ -131,6 +131,7 @@ pub fn apply_item_transition(tx: &mut TableWriteTx, transition: ItemTransition<'
     };
     let max_item_bytes = schema.max_item_bytes();
     let new_logical_bytes = if let Some(item) = new_item {
+        validate_platform_key_not_reserved(schema, key)?;
         let extracted = TableKey::from_item(item, &schema.key_schema)?;
         if &extracted != key {
             return Err(Error::InvalidArgument(
@@ -474,6 +475,29 @@ pub fn save_counters_tx(
 ) -> Result<()> {
     let key = keys::meta_key(table_id, b"counters")?;
     tx.put(&key, &counters.encode())
+}
+
+/// Reserved key prefix rejected on platform-managed table writes to prevent key smuggling.
+pub const PLATFORM_RESERVED_KEY_PREFIX: &str = "__";
+
+/// Fail-closed rejector for `"__*"` reserved-sentinel partition or sort keys on platform-managed
+/// tables (`schema.is_platform_managed()`).
+pub fn validate_platform_key_not_reserved(schema: &TableSchema, key: &TableKey) -> Result<()> {
+    if !schema.is_platform_managed() {
+        return Ok(());
+    }
+    if matches!(&key.pk, KeyScalar::String(s) if s.starts_with(PLATFORM_RESERVED_KEY_PREFIX)) {
+        return Err(Error::InvalidArgument(
+            "platform table partition key must not start with reserved '__' prefix".into(),
+        ));
+    }
+    if matches!(&key.sk, Some(KeyScalar::String(s)) if s.starts_with(PLATFORM_RESERVED_KEY_PREFIX))
+    {
+        return Err(Error::InvalidArgument(
+            "platform table sort key must not start with reserved '__' prefix".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Validates a `TableKey` against `KeySchema` attribute types and presence of sort key.

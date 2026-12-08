@@ -27,7 +27,7 @@ parking_lot.workspace = true
 
 [dev-dependencies]
 contracts = { path = "../contracts", features = ["test-support"] }
-pool = { path = "../pool" }
+pool = { path = "../pool", features = ["test-raw-store"] }
 volume = { path = "../volume", features = ["test-fast-sync"] }
 metadata = { path = "../metadata" }
 tempfile.workspace = true

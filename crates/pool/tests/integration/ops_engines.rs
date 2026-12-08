@@ -39,7 +39,7 @@ fn telemetry_ring_default_ceiling_and_pool_ops_namespace_coexist_with_objects_an
         (TELEMETRY_RING_CAPACITY_BYTES, 32 * 1024 * 1024)
     );
 
-    let store = pool.raw_store();
+    let store = pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire());
     let rollups = TelemetryRollupStore::new(store.clone(), ring);
     rollups
         .record_sample(TelemetrySample::point("pool_ops_bytes", 120_000, 4096))
@@ -248,7 +248,7 @@ fn rollup_store_downsamples_1m_5m_1h_prunes_ttl_and_falls_back_nonblocking() {
         volume::Limits::default(),
     )
     .unwrap();
-    let store = pool.raw_store();
+    let store = pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire());
     let ring = Arc::new(
         TelemetryRingBuffer::open_with_capacity(dir.path().join("state"), 64 * 1024).unwrap(),
     );

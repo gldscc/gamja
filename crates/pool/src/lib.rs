@@ -19,6 +19,7 @@ pub mod scan;
 pub mod scrub;
 pub mod shield;
 pub mod storage;
+pub mod store_view;
 pub mod telemetry_ring;
 pub mod telemetry_rollup;
 #[cfg(test)]
@@ -42,7 +43,7 @@ pub use microstore::{
     PrimaryMicroStoreSpec,
 };
 pub use objects::journal::approval as object_approval;
-pub use owner::{Files, Objects, OfflinePool, Pool, SharedPool, files_approval};
+pub use owner::{Files, Objects, Pool, SharedPool, files_approval};
 pub use protocol::SYSTEM_DATASET;
 pub use quota_ilm::{
     AtomicTokenBucket, IlmAction, IlmEvaluator, IlmObject, IlmPlan, IlmPlannedAction, IlmRule,
@@ -54,6 +55,7 @@ pub use scan::{AsScanPage, PageCursorIter, PageFetcher, SnapshotPageFetcher, sca
 pub use scrub::{BitRotScrubber, ScrubConfig, ScrubReport};
 pub use shield::{ShieldDetector, is_precompressed_format};
 pub use storage::{Finalization, UploadOutcome};
+pub use store_view::{ReadSnapshotPort, StoreTelemetryView};
 pub use telemetry_ring::{
     DownsampleReport, FlushReport, OPS_KEY_PREFIX, RingRecord, RingRecoveryStats, RollupBucket,
     RollupResolution, TELEMETRY_RING_CAPACITY_BYTES, TelemetryRingBuffer, TelemetryRollupStore,

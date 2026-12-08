@@ -389,7 +389,8 @@ fn tier1_fetch_log_catchup_after_restart_and_bounded_pruning_fail_closed() -> Re
 
     let small_log = CatchupLog::open(
         dir.path().join("small-clog"),
-        p.rt.pool().raw_store(),
+        p.rt.pool()
+            .raw_store_with_cap(volume::RawStoreTestCapability::acquire()),
         64 * 1024,
     )?;
     for order in 1..=8u64 {

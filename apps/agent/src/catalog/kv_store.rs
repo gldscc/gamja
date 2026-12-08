@@ -1,15 +1,15 @@
 use contracts::{
     containers::UploadActivity,
-    storage::{KvBatchOp, KvDurabilityPort, encode_tkv1_ops},
+    storage::{KvBatchOp, KvDurabilityPort},
     table::{AttributeValue, KeyCondition, PartitionDirectoryPort, QueryReq, TableName, TablePort},
 };
 use model::{ChunkId, DatasetId, Error, Result};
 use parking_lot::Mutex;
+use pool::ReadSnapshotPort;
 use std::{
     collections::BTreeMap,
     sync::{Arc, Weak},
 };
-use volume::Store;
 
 const CATALOG_KV_PREFIX: &[u8] = b"\x81pool/protocol/v1/\x0acontainers\0";
 const MAX_CATALOG_VALUE_BYTES: usize = 4096;
@@ -34,18 +34,21 @@ pub(super) fn put_kv(key: String, value: Vec<u8>) -> KvMutation {
     }
 }
 
-/// Atomic pure-KV store over shard-scoped [`KvDurabilityPort`] for cluster-durable container
-/// catalog metadata.
+/// Atomic pure-KV store over shard-scoped [`KvDurabilityPort`] and read-only [`ReadSnapshotPort`]
+/// for cluster-durable container catalog metadata.
 pub(super) struct CatalogKv {
-    store: Arc<Store>,
+    reads: Arc<dyn ReadSnapshotPort>,
     durability: Arc<dyn KvDurabilityPort>,
     write_lock: Mutex<()>,
 }
 
 impl CatalogKv {
-    pub(super) fn new(store: Arc<Store>, durability: Arc<dyn KvDurabilityPort>) -> Self {
+    pub(super) fn new(
+        reads: Arc<dyn ReadSnapshotPort>,
+        durability: Arc<dyn KvDurabilityPort>,
+    ) -> Self {
         Self {
-            store,
+            reads,
             durability,
             write_lock: Mutex::new(()),
         }
@@ -95,7 +98,7 @@ impl CatalogKv {
 
     pub(super) fn load(&self, key: &str) -> Result<Option<Vec<u8>>> {
         let full = Self::full_key(key)?;
-        let snapshot = self.store.snapshot()?;
+        let snapshot = self.reads.snapshot()?;
         snapshot.get_with(&full, Self::decode_inline)
     }
 
@@ -115,7 +118,7 @@ impl CatalogKv {
             Self::full_key(prefix)?
         };
         let full_after = after.map(Self::full_key).transpose()?;
-        let snapshot = self.store.snapshot()?;
+        let snapshot = self.reads.snapshot()?;
         let page = snapshot.scan_prefix(&full_prefix, full_after.as_deref(), limit)?;
         let mut keys = Vec::with_capacity(page.entries.len());
         for (raw_key, _) in &page.entries {
@@ -138,7 +141,7 @@ impl CatalogKv {
         let _guard = self.write_lock.lock();
         self.durability.before_write(DatasetId::SYSTEM.0)?;
         let mut encoded = Vec::with_capacity(changes.len());
-        let snapshot = self.store.snapshot()?;
+        let snapshot = self.reads.snapshot()?;
         for change in changes {
             let full = Self::full_key(&change.key)?;
             if change.condition == KvCondition::Missing
@@ -160,20 +163,10 @@ impl CatalogKv {
                 None => KvBatchOp::Delete(k.as_slice()),
             })
             .collect();
-        let batch = encode_tkv1_ops(ops, 128)?;
-        if !self.durability.commit_kv_ops(DatasetId::SYSTEM.0, &batch)? {
-            let kv_ops: Vec<volume::KvOp<'_>> = encoded
-                .iter()
-                .map(|(k, v)| match v {
-                    Some(bytes) => volume::KvOp::Put(k.as_slice(), bytes.as_slice()),
-                    None => volume::KvOp::Delete(k.as_slice()),
-                })
-                .collect();
-            self.store
-                .commit_kv_ops(&kv_ops, std::time::Duration::from_secs(10))?;
-        }
         self.durability
-            .after_commit(DatasetId::SYSTEM.0, self.store.generation()?)
+            .commit_replicated_batch(DatasetId::SYSTEM.0, &ops, 128)?;
+        self.durability
+            .after_commit(DatasetId::SYSTEM.0, self.reads.generation()?)
     }
 }
 

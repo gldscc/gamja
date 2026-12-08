@@ -90,6 +90,24 @@ pub trait KvDurabilityPort: Send + Sync {
         let _ = (scope_id, generation);
         Ok(())
     }
+
+    /// Encode and commit a pure-KV batch through writer fencing (`before_write`) and Tier-1
+    /// quorum replication, failing closed if the backing durability port declines the commit.
+    fn commit_replicated_batch(
+        &self,
+        scope_id: u64,
+        ops: &[KvBatchOp<'_>],
+        capacity_hint: usize,
+    ) -> Result<()> {
+        self.before_write(scope_id)?;
+        let encoded = encode_tkv1_ops(ops.iter().copied(), capacity_hint)?;
+        if !self.commit_kv_ops(scope_id, &encoded)? {
+            return Err(Error::Conflict(
+                "replicated KV durability port declined batch commit".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Standalone local [`KvDurabilityPort`] for unit tests without a Tier-1 approval runtime.

@@ -64,7 +64,7 @@ impl SmallObjects {
         condition: ObjectCondition,
         metadata: &[u8],
     ) -> Result<()> {
-        validate_meta(metadata)?;
+        contracts::object_meta::validate_application_metadata(metadata)?;
         if key.is_empty() || key.len() > 4096 {
             return Err(Error::InvalidArgument(
                 "key must contain 1..=4096 UTF-8 bytes".into(),

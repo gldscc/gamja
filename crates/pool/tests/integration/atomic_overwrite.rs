@@ -64,7 +64,10 @@ fn overwrite_overlay_and_prepared_write_groups_preserve_atomicity_checks_and_pin
         fs.write(inode, 0, &vec![7; BLOCK]).unwrap();
         let mut receipt = None;
         {
-            let snap = pool.raw_store().snapshot().unwrap();
+            let snap = pool
+                .raw_store_with_cap(volume::RawStoreTestCapability::acquire())
+                .snapshot()
+                .unwrap();
             pool::roots::visit_live_receipts(&snap, &mut |r| {
                 if r.receipt.dataset_id == DatasetId(7) {
                     receipt = Some(r.receipt);
@@ -84,7 +87,7 @@ fn overwrite_overlay_and_prepared_write_groups_preserve_atomicity_checks_and_pin
 
         let ptr = ptrs[0];
         let slot_offset = pool
-            .raw_store()
+            .raw_store_with_cap(volume::RawStoreTestCapability::acquire())
             .block_container()
             .slab_region()
             .slot_physical_offset(ptr.slab_id.0, 0)
@@ -114,10 +117,17 @@ fn overwrite_overlay_and_prepared_write_groups_preserve_atomicity_checks_and_pin
         file.sync_all().unwrap();
         drop(file);
 
-        let before = pool.raw_store().generation().unwrap();
+        let before = pool
+            .raw_store_with_cap(volume::RawStoreTestCapability::acquire())
+            .generation()
+            .unwrap();
         assert!(
             fs.write(inode, 1, b"partial").is_err()
-                && pool.raw_store().generation().unwrap() == before
+                && pool
+                    .raw_store_with_cap(volume::RawStoreTestCapability::acquire())
+                    .generation()
+                    .unwrap()
+                    == before
         );
         assert_eq!(fs.write(inode, 0, &vec![9; BLOCK]).unwrap(), BLOCK);
         drop((fs, pool));
@@ -136,7 +146,7 @@ fn overwrite_overlay_and_prepared_write_groups_preserve_atomicity_checks_and_pin
     {
         let image = create_image(dir.path(), "groups.img", 768 << 20, limits.clone()).unwrap();
         let pool = Pool::open(std::slice::from_ref(&image), limits.clone()).unwrap();
-        let store = pool.raw_store();
+        let store = pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire());
         let fs = pool.filesystem(DatasetId(7), true).unwrap();
         assert_eq!(fs.max_atomic_write_blocks(), Some(4));
 
@@ -368,7 +378,7 @@ fn four_block_root_failures_fence_and_reopen_all_blocks_together() {
             fs.write(i, 0, &vec![7; 2 * BLOCK]).unwrap();
             i
         });
-        let raw = pool.raw_store();
+        let raw = pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire());
         let mut tx = raw.begin_write().unwrap();
         tx.inject_fault(None).unwrap();
         tx.abort().unwrap();
@@ -387,7 +397,7 @@ fn four_block_root_failures_fence_and_reopen_all_blocks_together() {
     drop(fs);
     pool.drain(std::time::Duration::from_secs(1)).unwrap();
     let events = pool
-        .raw_store()
+        .raw_store_with_cap(volume::RawStoreTestCapability::acquire())
         .maintenance(|s| Ok(s.group().io_events()))
         .unwrap()
         - 5;
@@ -406,14 +416,19 @@ fn four_block_root_failures_fence_and_reopen_all_blocks_together() {
         assert_eq!(reopened, inodes);
         let before = inodes.map(|i| fs.getattr(i).unwrap());
         {
-            let raw = pool.raw_store();
+            let raw = pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire());
             let mut tx = raw.begin_write().unwrap();
             tx.inject_fault(Some(FaultInjection { event, action }))
                 .unwrap();
             tx.abort().unwrap();
         }
         let res = fs.publish_prepared(fs.prepare_write_group(&writes).unwrap().unwrap());
-        assert!(res.is_err() && pool.raw_store().is_fenced());
+        assert!(
+            res.is_err()
+                && pool
+                    .raw_store_with_cap(volume::RawStoreTestCapability::acquire())
+                    .is_fenced()
+        );
         if witness {
             assert!(matches!(
                 res,

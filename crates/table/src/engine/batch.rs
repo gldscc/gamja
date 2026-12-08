@@ -8,6 +8,7 @@ use crate::{
         projection::{
             ItemTransition, apply_item_transition, check_split_range, enforce_split_range_tx,
             load_split_state_snapshot, validate_key_against_schema,
+            validate_platform_key_not_reserved,
         },
         tx_2pc::enforce_no_active_2pc_lock,
         write_tx::TableWriteTx,
@@ -280,6 +281,9 @@ impl TableEngine {
             validate_item_with_limit(item, schema.max_item_bytes())?;
         }
         let (key, new_item) = resolve_batch_op(op, &schema.key_schema)?;
+        if new_item.is_some() {
+            validate_platform_key_not_reserved(schema, &key)?;
+        }
         let r_key = keys::row_key(table_id, &key)?;
         if seen_keys.contains(&r_key) {
             return Err(Error::InvalidArgument(

@@ -18,13 +18,9 @@ pub mod files_approval;
 mod files_move;
 pub(crate) mod format;
 mod lifecycle;
-mod object_copy;
-mod offline;
 mod protocols;
 mod retire;
 mod shared_approval;
-mod sparse_copy;
-pub use offline::OfflinePool;
 pub use shared_approval::SharedPool;
 
 pub type Files = filesystem::FileSystem<MetadataStore, NativeBlob>;

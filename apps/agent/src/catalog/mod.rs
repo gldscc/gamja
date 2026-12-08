@@ -124,7 +124,10 @@ impl Catalog {
         root_nfs_files: Option<Arc<pool::Files>>,
         uploads: Arc<dyn UploadActivity>,
     ) -> Result<Arc<Self>> {
-        let records = CatalogKv::new(pool.raw_store(), pool.runtime().clone());
+        let records = CatalogKv::new(
+            Arc::clone(pool.runtime()) as Arc<dyn pool::ReadSnapshotPort>,
+            Arc::clone(pool.runtime()) as Arc<dyn contracts::storage::KvDurabilityPort>,
+        );
         let is_follower = pool.runtime().is_follower();
         let control = load_or_init_control(&records, config, is_follower)?;
         let objects: Arc<dyn ObjectService> =

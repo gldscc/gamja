@@ -156,7 +156,10 @@ fn worm_lock_fail_closed_immutability_tamper_detection_and_reopen_durability() {
         )
     );
 
-    let snap = pool.raw_store().snapshot().unwrap();
+    let snap = pool
+        .raw_store_with_cap(volume::RawStoreTestCapability::acquire())
+        .snapshot()
+        .unwrap();
     let lock_raw = snap.get(b"\x82worm_lock/worm-inc-1").unwrap().unwrap();
     assert_eq!(&lock_raw.as_slice()[..4], b"WML1");
     let snap_hdr_raw = snap.get(b"\x82worm_snap/worm-inc-1").unwrap().unwrap();
@@ -171,7 +174,7 @@ fn worm_lock_fail_closed_immutability_tamper_detection_and_reopen_durability() {
         snap.scan_prefix(b"\x82worm_obj/", None, 4).unwrap().entries[0].clone();
     drop(snap);
     obj_val[0] ^= 0xFF;
-    pool.raw_store()
+    pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire())
         .transaction(|tx| tx.put(&obj_key, &obj_val))
         .unwrap();
     assert!(matches!(
@@ -180,7 +183,7 @@ fn worm_lock_fail_closed_immutability_tamper_detection_and_reopen_durability() {
     ));
 
     // Legacy JSON or corrupted BLAKE3 trailer under WORM lock key must fail closed (hard-cut).
-    pool.raw_store()
+    pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire())
         .transaction(|tx| {
             tx.put(
                 b"\x82worm_lock/legacy-json",
@@ -194,7 +197,7 @@ fn worm_lock_fail_closed_immutability_tamper_detection_and_reopen_durability() {
     ));
     let mut corrupt_lock = lock_raw.as_slice().to_vec();
     *corrupt_lock.last_mut().unwrap() ^= 0x80;
-    pool.raw_store()
+    pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire())
         .transaction(|tx| tx.put(b"\x82worm_lock/corrupt-trailer", &corrupt_lock))
         .unwrap();
     assert!(matches!(
@@ -225,7 +228,8 @@ fn worm_lock_protects_receipts_and_branches_from_offline_and_online_gc_until_exp
     let worm = pool.worm_lock_store();
     let base_gen = worm.capture_baseline_snapshot().unwrap();
 
-    let branch_store = BranchStore::new(pool.raw_store());
+    let branch_store =
+        BranchStore::new(pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire()));
     let recovery_branch = BranchId::parse("worm/pre-attack").unwrap();
     branch_store
         .create_branch(&CreateBranchReq {
@@ -293,7 +297,10 @@ fn worm_lock_protects_receipts_and_branches_from_offline_and_online_gc_until_exp
         .unwrap();
     assert_eq!(read_back, clean_payload);
 
-    let (worm, branch_store) = (pool.worm_lock_store(), BranchStore::new(pool.raw_store()));
+    let (worm, branch_store) = (
+        pool.worm_lock_store(),
+        BranchStore::new(pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire())),
+    );
     assert!(matches!(
         worm.delete_or_expire_worm_lock("worm-gc-1", 69_999),
         Err(Error::Unauthorized)

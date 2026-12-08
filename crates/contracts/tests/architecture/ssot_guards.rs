@@ -3494,8 +3494,6 @@ fn scan_wave10c_rust_source(rel: &str, content: &str) -> Vec<String> {
         .collect();
     let cleaned = strip_rust_comments(&lines);
     let mut violations = Vec::new();
-    let check_offline_pool =
-        rel.starts_with("apps/cli/src/") && !rel.starts_with("apps/cli/src/storage/");
     for (line_no, code) in cleaned {
         for token in WAVE10C_RUST_FORBIDDEN_TOKENS {
             if code.contains(token) {
@@ -3504,9 +3502,9 @@ fn scan_wave10c_rust_source(rel: &str, content: &str) -> Vec<String> {
                 ));
             }
         }
-        if check_offline_pool && code.contains("OfflinePool") {
+        if code.contains("OfflinePool") {
             violations.push(format!(
-                "{rel}:{line_no}: `OfflinePool` is restricted strictly to `apps/cli/src/storage/` (domain commands must use remote RPC/HTTP)"
+                "{rel}:{line_no}: `OfflinePool` is permanently purged workspace-wide (use `:7000` mTLS `AgentAdmin`)"
             ));
         }
     }
@@ -3603,7 +3601,7 @@ fn wave10c_guard_detector_catches_violations_and_allows_cli_storage() {
             "let _ = OfflinePool::open();"
         )
         .len(),
-        0
+        1
     );
     let bad_doc =
         "Use GJSA or GJAS via /auth/service-accounts with GAMJA_AGENT_TOKEN (MtlsAndBearer)";
@@ -7014,5 +7012,151 @@ fn wave17b_slab_embed_peer_pool_guards() {
     assert_eq!(
         scan_wave17b_source("crates/replication/src/slab/wal.rs", bad).len(),
         7
+    );
+}
+
+// ============================================================================
+// Wave 18B Permanent Regression Guards:
+//   - Complete deletion of `OfflinePool` (`offline.rs`, `object_copy.rs`) with
+//     ZERO workspace directory exceptions
+//   - Type-level `volume::Store` raw-mutation capability sealing in `apps/*`
+//     (zero `.raw_store()`, `.commit_kv_ops(`, `.transaction(`, `.transaction_wait(`
+//     calls in `apps/*/src/**`, excluding `apps/bench/` and `#[cfg(test)]`)
+// ============================================================================
+
+const WAVE18B_PURGED_PATHS: &[&str] = &[
+    "crates/pool/src/owner/offline.rs",
+    "crates/pool/src/owner/object_copy.rs",
+    "crates/pool/src/owner/sparse_copy.rs",
+];
+
+const WAVE18B_APP_FORBIDDEN_CALLS: &[(&str, &str)] = &[
+    (
+        ".raw_store()",
+        "apps/* production code must use read-only `ReadSnapshotPort` / `StoreTelemetryView` instead of `.raw_store()`",
+    ),
+    (
+        ".commit_kv_ops(",
+        "apps/* production code must commit durable KV batches through `MicroStoreShard::commit_replicated_kv` / `KvDurabilityPort::commit_replicated_batch`",
+    ),
+    (
+        ".transaction(",
+        "apps/* production code must not invoke raw `volume::Store::transaction` directly",
+    ),
+    (
+        ".transaction_wait(",
+        "apps/* production code must not invoke raw `volume::Store::transaction_wait` directly",
+    ),
+];
+
+fn is_wave18b_app_prod_rs(rel: &str) -> bool {
+    rel.starts_with("apps/")
+        && !rel.starts_with("apps/bench/")
+        && rel.contains("/src/")
+        && !rel.ends_with("/tests.rs")
+        && !rel.ends_with("_tests.rs")
+        && !rel.contains("/tests/")
+}
+
+fn scan_wave18b_source(rel: &str, content: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+    let all_lines: Vec<(usize, &str)> = content
+        .lines()
+        .enumerate()
+        .map(|(idx, line)| (idx + 1, line))
+        .collect();
+    for (line_no, code) in strip_rust_comments(&all_lines) {
+        if code.contains("OfflinePool") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden `OfflinePool` reference (permanently deleted; route operational maintenance via `:7000` mTLS `AgentAdmin`)"
+            ));
+        }
+    }
+
+    if is_wave18b_app_prod_rs(rel) {
+        let prod_lines = extract_production_lines(content);
+        for (line_no, code) in strip_rust_comments(&prod_lines) {
+            let masked = mask_rust_string_literals(&code);
+            let compact: String = masked.chars().filter(|c| !c.is_whitespace()).collect();
+            for (needle, hint) in WAVE18B_APP_FORBIDDEN_CALLS {
+                if compact.contains(needle) {
+                    violations.push(format!("{rel}:{line_no}: forbidden `{needle}` ({hint})"));
+                }
+            }
+        }
+    }
+    violations
+}
+
+#[test]
+fn wave18b_raw_store_offline_sentinel_guards() {
+    let root = workspace_root();
+    for removed in WAVE18B_PURGED_PATHS {
+        assert!(
+            !root.join(removed).exists(),
+            "{removed}: purged Wave 18B `OfflinePool` source file must not be reintroduced"
+        );
+    }
+
+    let mut rs_paths = Vec::new();
+    for dir in ["crates", "apps"] {
+        collect_rs_files(&root.join(dir), &mut rs_paths);
+    }
+
+    let mut violations = Vec::new();
+    for path in &rs_paths {
+        let rel = path
+            .strip_prefix(&root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel == SSOT_GUARDS_REL || rel.starts_with("crates/dashboard/web/") {
+            continue;
+        }
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        violations.extend(scan_wave18b_source(&rel, &content));
+    }
+
+    assert!(
+        violations.is_empty(),
+        "Wave 18B raw_store sealing & OfflinePool purge guard violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+
+    // Self-check: detector catches all 5 forbidden patterns and ignores comments, tests, and apps/bench.
+    let bad_app = r#"
+        // .raw_store() .commit_kv_ops( .transaction( .transaction_wait( OfflinePool
+        fn bad() {
+            let _ = pool.raw_store();
+            let _ = store.commit_kv_ops(&ops, d);
+            let _ = store.transaction(|tx| Ok(()));
+            let _ = store.transaction_wait(d, |tx| Ok(()));
+            let _ = OfflinePool::open();
+        }
+        #[cfg(test)]
+        mod tests {
+            fn allowed_in_unit_test() {
+                let _ = pool.raw_store();
+                let _ = store.transaction(|tx| Ok(()));
+            }
+        }
+    "#;
+    assert_eq!(
+        scan_wave18b_source("apps/agent/src/catalog/kv_store.rs", bad_app).len(),
+        5
+    );
+    assert_eq!(
+        scan_wave18b_source(
+            "apps/cli/src/storage/ops.rs",
+            "let _ = OfflinePool::open();"
+        )
+        .len(),
+        1
+    );
+    assert_eq!(
+        scan_wave18b_source("apps/bench/src/backend/mod.rs", "let _ = pool.raw_store();").len(),
+        0
     );
 }
