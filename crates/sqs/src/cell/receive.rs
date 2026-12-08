@@ -1,12 +1,13 @@
 //! ReceiveMessage, DeleteMessage, and ChangeMessageVisibility operations over sharded queue cells.
 
 use super::{
-    CellShard, MsgState, NUM_CELLS, QueueRuntime, codec::StoredMessageRecord,
+    CellShard, MsgState, NUM_CELLS, QueueRuntime, TentativePopGuard, codec::StoredMessageRecord,
     enqueue_ready_in_shard, wheel::TimerKind,
 };
 use crate::catalog::QueueRecord;
 use contracts::sqs::{
-    ReceiveMessageReq, SqsError, SqsErrorCode, SqsMessage, SqsMessageAttributeValue, SqsResult,
+    ReceiveMessageReq, ReceiveResponseBudget, SqsError, SqsErrorCode, SqsMessage,
+    SqsMessageAttributeValue, SqsResult,
 };
 use std::{
     collections::{BTreeMap, HashSet},
@@ -33,6 +34,7 @@ impl QueueRuntime {
         let vis_deadline = now.saturating_add(u64::from(vis_timeout) * 1000);
         let start_cell = self.rr_cell.fetch_add(1, Ordering::Relaxed) % NUM_CELLS;
         let mut out = Vec::with_capacity(max);
+        let mut budget = ReceiveResponseBudget::default();
 
         for offset in 0..NUM_CELLS {
             if out.len() >= max {
@@ -43,26 +45,37 @@ impl QueueRuntime {
                 let mut shard = self.cells[cell_idx].lock();
                 let items = pop_from_shard(&mut shard, queue.fifo, max - out.len());
                 if !items.is_empty() {
+                    shard.tentative_pop_count =
+                        shard.tentative_pop_count.saturating_add(items.len());
                     self.ready_count.fetch_sub(items.len(), Ordering::Relaxed);
                     self.inflight_count
                         .fetch_add(items.len(), Ordering::Relaxed);
                 }
+                let can_refill = shard.non_inflight_count() < self.max_resident_per_cell
+                    || shard.msgs.values().any(|m| m.state == MsgState::Delayed);
                 let need = items.len() < (max - out.len())
+                    && can_refill
                     && (shard.spill_cursor_seq.is_some() || shard.has_due_delayed_retry(now));
                 (items, need)
             };
+            let mut reservation = TentativePopGuard::new(self, cell_idx, popped.len());
             if needs_refill {
-                self.refill_cell_from_store(queue, cell_idx)?;
+                if let Err(err) = self.refill_cell_from_store(queue, cell_idx) {
+                    self.requeue_uncommitted(cell_idx, queue.fifo, &popped, &mut reservation);
+                    return Err(err);
+                }
                 let mut shard = self.cells[cell_idx].lock();
                 let more = pop_from_shard(&mut shard, queue.fifo, max - out.len() - popped.len());
                 if !more.is_empty() {
+                    shard.tentative_pop_count =
+                        shard.tentative_pop_count.saturating_add(more.len());
+                    reservation.add(more.len());
                     self.ready_count.fetch_sub(more.len(), Ordering::Relaxed);
                     self.inflight_count.fetch_add(more.len(), Ordering::Relaxed);
                     popped.extend(more);
                 }
             }
-            let mut popped_iter = popped.into_iter();
-            while let Some((seq, mut receipt_gen, group_id)) = popped_iter.next() {
+            for (idx_pos, (seq, mut receipt_gen, group_id)) in popped.iter().cloned().enumerate() {
                 let Some(mut stored) =
                     self.durable
                         .get_message(&self.qhash, cell_idx as u16, seq)?
@@ -75,6 +88,7 @@ impl QueueRuntime {
                     {
                         lane.inflight_count = lane.inflight_count.saturating_sub(1);
                     }
+                    reservation.release_in_shard(&mut shard, 1);
                     self.inflight_count.fetch_sub(1, Ordering::Relaxed);
                     continue;
                 };
@@ -85,33 +99,12 @@ impl QueueRuntime {
                     {
                         // Preserve retry state without releasing the slab payload: restore this
                         // expired message and any remaining popped messages back to Ready.
-                        let mut shard = self.cells[cell_idx].lock();
-                        let mut restored = 0usize;
-                        for (r_seq, _, r_group) in
-                            std::iter::once((seq, receipt_gen, group_id)).chain(popped_iter)
-                        {
-                            if let Some(idx) = shard.msgs.get_mut(&r_seq) {
-                                idx.state = MsgState::Ready;
-                                enqueue_ready_in_shard(
-                                    &mut shard,
-                                    queue.fifo,
-                                    r_seq,
-                                    r_group.as_deref(),
-                                );
-                                if queue.fifo
-                                    && let Some(ref g) = r_group
-                                    && let Some(lane) = shard.fifo_groups.get_mut(g)
-                                {
-                                    lane.inflight_count = lane.inflight_count.saturating_sub(1);
-                                }
-                                restored += 1;
-                            }
-                        }
-                        drop(shard);
-                        if restored > 0 {
-                            self.inflight_count.fetch_sub(restored, Ordering::Relaxed);
-                            self.ready_count.fetch_add(restored, Ordering::Relaxed);
-                        }
+                        self.requeue_uncommitted(
+                            cell_idx,
+                            queue.fifo,
+                            &popped[idx_pos..],
+                            &mut reservation,
+                        );
                         return Err(err);
                     }
                     self.durable.release_payload(&stored.payload);
@@ -124,22 +117,65 @@ impl QueueRuntime {
                         {
                             lane.inflight_count = lane.inflight_count.saturating_sub(1);
                         }
+                        reservation.release_in_shard(&mut shard, 1);
                     }
                     self.inflight_count.fetch_sub(1, Ordering::Relaxed);
                     continue;
                 }
+                let body = self.durable.load_payload(&stored.payload)?;
                 stored.receive_count = stored.receive_count.saturating_add(1);
                 if stored.first_receive_ts_ms.is_none() {
                     stored.first_receive_ts_ms = Some(now);
                 }
                 stored.visible_at_ms = vis_deadline;
-                self.durable.update_message(&self.qhash, &stored)?;
 
-                let body = self.durable.load_payload(&stored.payload)?;
                 let mut attrs = build_system_attributes(&stored, queue.fifo);
                 filter_requested_attrs(&mut attrs, req);
                 let mut msg_attrs = stored.message_attributes.clone();
                 filter_requested_msg_attrs(&mut msg_attrs, &req.message_attribute_names);
+
+                let prospective_gen = if vis_timeout == 0 {
+                    receipt_gen.saturating_add(1)
+                } else {
+                    receipt_gen
+                };
+                let mut candidate = SqsMessage {
+                    message_id: stored.message_id.clone(),
+                    receipt_handle: encode_receipt_handle(
+                        &self.pk,
+                        cell_idx as u16,
+                        seq,
+                        prospective_gen,
+                    ),
+                    md5_of_body: stored.md5_of_body.clone(),
+                    body,
+                    attributes: attrs,
+                    md5_of_message_attributes: stored.md5_of_attributes.clone(),
+                    message_attributes: msg_attrs,
+                };
+
+                // Enforce the canonical RPC wire + decoded-memory admissibility bound BEFORE
+                // persisting `receive_count` so a deferred or oversized message never advances
+                // toward redrive/DLQ without a delivered receipt handle.
+                if !budget
+                    .try_admit(&candidate)
+                    .map_err(SqsError::from_model_error)?
+                {
+                    self.requeue_uncommitted(
+                        cell_idx,
+                        queue.fifo,
+                        &popped[idx_pos..],
+                        &mut reservation,
+                    );
+                    if out.is_empty() {
+                        return Err(SqsError::over_limit(
+                            "SQS message exceeds ReceiveMessage RPC response memory/wire budget",
+                        ));
+                    }
+                    return Ok(out);
+                }
+
+                self.durable.update_message(&self.qhash, &stored)?;
 
                 if vis_timeout == 0 {
                     let mut shard = self.cells[cell_idx].lock();
@@ -155,9 +191,14 @@ impl QueueRuntime {
                         }
                     }
                     enqueue_ready_in_shard(&mut shard, queue.fifo, seq, group_id.as_deref());
+                    reservation.release_in_shard(&mut shard, 1);
                     self.inflight_count.fetch_sub(1, Ordering::Relaxed);
                     self.ready_count.fetch_add(1, Ordering::Relaxed);
                     self.waiters.notify_waiters();
+                    if receipt_gen != prospective_gen {
+                        candidate.receipt_handle =
+                            encode_receipt_handle(&self.pk, cell_idx as u16, seq, receipt_gen);
+                    }
                 } else {
                     let mut w = self.wheel.lock();
                     let tid = w.schedule(
@@ -173,26 +214,55 @@ impl QueueRuntime {
                     if let Some(idx) = shard.msgs.get_mut(&seq) {
                         idx.visibility_timer_id = Some(tid);
                     }
+                    reservation.release_in_shard(&mut shard, 1);
                     self.wheel_wake.notify_one();
                 }
 
-                out.push(SqsMessage {
-                    message_id: stored.message_id,
-                    receipt_handle: encode_receipt_handle(
-                        &self.pk,
-                        cell_idx as u16,
-                        seq,
-                        receipt_gen,
-                    ),
-                    md5_of_body: stored.md5_of_body,
-                    body,
-                    attributes: attrs,
-                    md5_of_message_attributes: stored.md5_of_attributes,
-                    message_attributes: msg_attrs,
-                });
+                out.push(candidate);
             }
         }
         Ok(out)
+    }
+
+    fn requeue_uncommitted(
+        &self,
+        cell_idx: usize,
+        fifo: bool,
+        items: &[(u64, u64, Option<String>)],
+        reservation: &mut TentativePopGuard<'_>,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        let mut restored = 0usize;
+        {
+            let mut shard = self.cells[cell_idx].lock();
+            reservation.release_all_in_shard(&mut shard);
+            for (seq, _, group_id) in items.iter().rev() {
+                if let Some(idx) = shard.msgs.get_mut(seq)
+                    && idx.state == MsgState::Inflight
+                {
+                    idx.state = MsgState::Ready;
+                    if fifo && let Some(g) = group_id {
+                        let is_new = !shard.fifo_groups.contains_key(g);
+                        let lane = shard.fifo_groups.entry(g.clone()).or_default();
+                        lane.inflight_count = lane.inflight_count.saturating_sub(1);
+                        lane.ready.push_front(*seq);
+                        if is_new {
+                            shard.fifo_group_order.push_front(g.clone());
+                        }
+                    } else {
+                        shard.standard_ready.push_front(*seq);
+                    }
+                    restored += 1;
+                }
+            }
+        }
+        if restored > 0 {
+            self.inflight_count.fetch_sub(restored, Ordering::Relaxed);
+            self.ready_count.fetch_add(restored, Ordering::Relaxed);
+            self.waiters.notify_waiters();
+        }
     }
 
     pub fn delete_message(&self, queue: &QueueRecord, receipt_handle: &str) -> SqsResult<()> {

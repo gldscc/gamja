@@ -61,6 +61,7 @@ pub use rpc::http_json::{
     self, BoxHttpBody, JSON_CONTENT_TYPE, apply_default_security_headers, encode_json_bytes,
     json_response, parse_json_body, parse_optional_json_body, read_bounded_body, read_bounded_json,
 };
+pub use rpc::runtime::scope_rpc_lifetime;
 pub use server::{
     AuthMode, BlockAdminPeer, BlockServices, CatalogServices, ControlPlaneServices,
     ControllerHandler, ControllerHttpRequest, ControllerHttpResponse, CustomRouteFuture,

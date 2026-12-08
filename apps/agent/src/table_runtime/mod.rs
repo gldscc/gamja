@@ -420,12 +420,9 @@ impl VectorSearchPort for TableRuntime {
     fn compact_vectors(&self, req: &CompactVectorsReq) -> Result<CompactVectorsResp> {
         let started = Instant::now();
         let res = self.engine.compact_vectors(req);
-        let (compacted, seg_bytes) = res
-            .as_ref()
-            .map_or((0, 0), |r| (r.compacted_vectors, r.segment_bytes));
+        let compacted = res.as_ref().map_or(0, |r| r.compacted_vectors);
         self.metrics.record_vector_compaction(
             compacted,
-            seg_bytes,
             started.elapsed().as_nanos() as u64,
             res.is_ok(),
             false,

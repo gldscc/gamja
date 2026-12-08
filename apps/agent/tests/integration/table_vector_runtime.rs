@@ -2,19 +2,22 @@
 //! TaskSupervisor workers, Tier 1 TKV1 durability bridge, and online partition split.
 
 use super::{
-    asymmetric_replication::QuorumTcpCluster, base_cfg, gid, http_get, j, make_target, rid,
-    test_pki,
+    asymmetric_replication::QuorumTcpCluster,
+    base_cfg, gid, http_get, j,
+    k4_harness::{K4ReplicatedAgentPair, assert_zero_residual_storage},
+    make_target, rid, test_pki,
 };
 use contracts::{
     agent::AgentAdmin,
     replication::{AuthorityTerm, QuorumReplica, ReadFenceRequest, ReplicaId},
     slab::SlabPort,
+    storage::{KvBatchOp, encode_tkv1_ops},
     table::{
         AckCdcReq, AttributeValue, BatchWriteOp, BatchWriteReq, BatchWriteTableOps,
         CompactVectorsReq, ExecutionPath, FusionStrategy, GetItemReq, HybridQueryReq, Item,
         KeyScalar, PartitionId, PayloadPredicate, PollCdcReq, PutItemReq, ReturnValues, ScanReq,
         StreamConsumerPort, TableId, TableKey, TablePort, TableScanPort, TableSchema,
-        TableStreamRecord, VectorQueryReq, VectorSearchPort,
+        TableStreamRecord, TableTelemetrySummary, VectorQueryReq, VectorSearchPort,
     },
 };
 use gamja_agent::{
@@ -39,9 +42,12 @@ use std::{
 };
 use table::{
     engine::{
-        TableEngine, codec::decode_raw_or_slab, hybrid::codec::ColdSparseManifest,
+        TableEngine,
+        codec::{VecIndexManifest, decode_raw_or_slab},
+        hybrid::codec::ColdSparseManifest,
         vector_tiering::ColdVectorManifest,
     },
+    keys,
     workers::SpfreshMaintainer,
 };
 use transport::TableSplitPort;
@@ -186,6 +192,83 @@ fn mk_doc(pk: &str, sk: i64, emb: Vec<f32>, body: &str, cat: &str, tags: &[&str]
             AttributeValue::MultiVector(vec![emb, vec![0.0, 0.0, 1.0, 0.0]]),
         ),
     ])
+}
+
+#[test]
+fn vector_segment_inventory_retains_failed_reads_and_clears_after_delete() -> Result<()> {
+    let mut pair = K4ReplicatedAgentPair::start("vector-inventory", 58)?;
+    let tid = TableId(901);
+    let prefix = keys::table_prefix(tid)?;
+    let table_telemetry = |node: &AgentNode| -> Result<TableTelemetrySummary> {
+        Ok(test_pki()
+            .admin(node.rpc_addr())?
+            .telemetry()?
+            .table
+            .expect("agent telemetry must include a table summary"))
+    };
+    let segment_totals = |node: &AgentNode| -> Result<(u64, u64)> {
+        let summary = table_telemetry(node)?;
+        Ok((summary.vector_segments, summary.vector_segment_bytes))
+    };
+
+    {
+        let primary = pair.primary();
+        let router = primary.table_router().unwrap();
+        let shard = primary.microstore_shard_for_key(&tid.0.to_be_bytes());
+        router.create_table(&base_schema(tid.0, "vector-inventory", false))?;
+        let cli = test_pki().table(primary.rpc_addr())?;
+        cli.put_item(&put_req(
+            tid,
+            mk_item("doc", 1, 1, "test", [1.0, 0.0, 0.0, 0.0], None),
+        ))?;
+        let compacted = cli.compact_vectors(&cmp_req(tid, "vec_idx"))?;
+        assert!(compacted.segment_bytes > 0);
+        let expected = (1, compacted.segment_bytes);
+        assert_eq!(segment_totals(primary)?, expected);
+        shard.runtime().read_fence()?;
+        assert_eq!(segment_totals(pair.follower())?, expected);
+
+        let key = VecIndexManifest::meta_key(tid, keys::deterministic_index_id("vec_idx"))?;
+        let saved = shard.snapshot()?.get(&key)?.unwrap();
+        // Force a manifest decode failure, then restore it before deleting the table.
+        for raw in [b"corrupt manifest".as_slice(), saved.as_ref()] {
+            let encoded = encode_tkv1_ops([KvBatchOp::Put(&key, raw)], 0)?;
+            assert!(shard.kv_durability().commit_kv_ops(tid.0, &encoded)?);
+            assert_eq!(segment_totals(primary)?, expected);
+        }
+
+        let rt = router.engine_for_table(tid)?;
+        router.delete_table(tid)?;
+        let metrics = rt.metrics_snapshot();
+        assert_eq!(
+            (metrics.vector_segments, metrics.vector_segment_bytes),
+            (0, 0)
+        );
+        assert_eq!(segment_totals(primary)?, (0, 0));
+        shard.runtime().read_fence()?;
+        assert_eq!(segment_totals(pair.follower())?, (0, 0));
+        assert_zero_residual_storage(primary, &[&prefix])?;
+
+        for shard in primary.microstore_router().shards().iter() {
+            assert!(shard.fence("exercise cached vector inventory telemetry"));
+        }
+        assert!(router.all_shard_engines()?.is_empty());
+        let fallback = table_telemetry(primary)?;
+        assert_eq!(
+            (fallback.vector_segments, fallback.vector_segment_bytes),
+            (0, 0)
+        );
+        assert_eq!(
+            fallback.vector_compacted_delta_total,
+            compacted.compacted_vectors
+        );
+        assert!(fallback.write_ops_total > 0);
+    }
+
+    pair.failover_restart_follower()?;
+    assert_eq!(segment_totals(pair.follower())?, (0, 0));
+    assert_zero_residual_storage(pair.follower(), &[&prefix])?;
+    pair.shutdown()
 }
 
 #[test]

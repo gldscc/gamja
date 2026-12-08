@@ -177,7 +177,6 @@ impl TableRuntime {
                                 compacted_total.saturating_add(resp.compacted_vectors);
                             self.metrics.record_vector_compaction(
                                 resp.compacted_vectors,
-                                resp.segment_bytes,
                                 started.elapsed().as_nanos() as u64,
                                 true,
                                 true,

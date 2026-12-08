@@ -149,11 +149,11 @@ impl MicroStoreTableRouter {
 
     /// Aggregate `:9090` / `/v1/agent/telemetry` [`TableTelemetryMetrics`] across all healthy shards.
     pub fn telemetry_snapshot(&self, rpc_table: TableTelemetryMetrics) -> TableTelemetryMetrics {
-        let Ok(engines) = self.all_shard_engines() else {
-            return rpc_table;
-        };
-        let mut iter = engines.into_iter();
+        let mut iter = self.all_shard_engines().unwrap_or_default().into_iter();
         let Some(first) = iter.next() else {
+            let mut rpc_table = rpc_table;
+            (rpc_table.vector_segments, rpc_table.vector_segment_bytes) =
+                self.cached_vector_inventory();
             return rpc_table;
         };
         let mut combined = first.telemetry_snapshot(rpc_table);
@@ -162,6 +162,24 @@ impl MicroStoreTableRouter {
             merge_table_telemetry(&mut combined, part);
         }
         combined
+    }
+
+    fn cached_vector_inventory(&self) -> (u64, u64) {
+        let engines = self.engines.lock();
+        self.router
+            .shards()
+            .iter()
+            .filter_map(|shard| engines.get(&shard.shard_id))
+            .map(|rt| rt.metrics().vector_inventory_totals())
+            .fold(
+                (0u64, 0u64),
+                |(segments, bytes), (shard_segments, shard_bytes)| {
+                    (
+                        segments.saturating_add(shard_segments),
+                        bytes.saturating_add(shard_bytes),
+                    )
+                },
+            )
     }
 }
 

@@ -1,11 +1,13 @@
 //! Dual wire HTTP/1.1 router auto-negotiating `X-Amz-Target: AmazonSQS.<Op>` (`awsJson1_0`)
 //! and `2012-11-05` `AWS Query` XML (`application/x-www-form-urlencoded`).
 
+use super::response::{encode_response, response_budget_exhausted};
 use crate::{
     auth_sigv4::{SigV4Request, SigV4Verifier, SqsAuthContext},
+    config::receive_admission_bytes,
     error::{SqsWireFormat, body_collect_error_response, to_http_error},
-    wire_json::{decode_json_request, encode_json_response},
-    wire_xml::{decode_query_request, encode_xml_response},
+    wire_json::decode_json_request,
+    wire_xml::decode_query_request,
 };
 use bytes::Bytes;
 use contracts::{
@@ -22,6 +24,7 @@ use http::{Request, Response, StatusCode, header};
 use http_body_util::Full;
 use hyper::body::Incoming;
 use model::Result;
+use parking_lot::Mutex;
 use std::{
     net::SocketAddr,
     sync::{
@@ -41,6 +44,7 @@ pub struct SqsGatewayLimits {
     pub max_active_requests: usize,
     pub max_body_bytes: usize,
     pub max_inflight_body_bytes: usize,
+    pub max_inflight_response_bytes: usize,
     pub body_read_timeout: Duration,
     pub request_timeout: Duration,
 }
@@ -51,6 +55,7 @@ pub struct SqsGatewayApp {
     verifier: Arc<SigV4Verifier>,
     active_limit: Arc<Semaphore>,
     body_budget: Arc<BodyByteBudget>,
+    response_budget: Arc<BodyByteBudget>,
     max_body_bytes: usize,
     body_read_timeout: Duration,
     request_timeout: Duration,
@@ -69,6 +74,7 @@ impl SqsGatewayApp {
             verifier,
             active_limit: Arc::new(Semaphore::new(limits.max_active_requests.max(1))),
             body_budget: Arc::new(BodyByteBudget::new(inflight_limit)),
+            response_budget: Arc::new(BodyByteBudget::new(limits.max_inflight_response_bytes)),
             max_body_bytes: limits.max_body_bytes,
             body_read_timeout: limits.body_read_timeout,
             request_timeout: limits.request_timeout,
@@ -86,6 +92,12 @@ impl SqsGatewayApp {
     #[cfg(test)]
     pub(crate) fn inflight_body_bytes(&self) -> usize {
         self.body_budget.in_use()
+    }
+
+    /// Current aggregate buffered response bytes reserved across in-flight receives.
+    #[cfg(test)]
+    pub(crate) fn inflight_response_bytes(&self) -> usize {
+        self.response_budget.in_use()
     }
 
     pub async fn handle_http(self: Arc<Self>, req: Request<Incoming>) -> Response<Full<Bytes>> {
@@ -190,30 +202,56 @@ impl SqsGatewayApp {
         drop(body_bytes);
 
         let final_req = bind_caller_namespace(parsed, &identity.namespace);
+        self.execute_request(final_req, &op_name, fmt, &req_id)
+            .await
+    }
+
+    pub(crate) async fn execute_request(
+        &self,
+        request: SqsRpcRequest,
+        op_name: &str,
+        fmt: SqsWireFormat,
+        req_id: &str,
+    ) -> Response<Full<Bytes>> {
+        let shared_lease = if matches!(request, SqsRpcRequest::ReceiveMessage(_)) {
+            let Some(lease) = self
+                .response_budget
+                .try_reserve(receive_admission_bytes(fmt))
+            else {
+                return to_http_error(&response_budget_exhausted(), fmt, req_id);
+            };
+            Some(Arc::new(Mutex::new(Some(lease))))
+        } else {
+            None
+        };
         let wait_timeout = self.request_timeout.max(Duration::from_secs(25));
-        let result =
-            tokio::time::timeout(wait_timeout, execute_sqs(self.backend.as_ref(), final_req))
-                .await
-                .unwrap_or_else(|_| Err(SqsError::internal("SQS request timed out")));
+        let rpc_fut =
+            tokio::time::timeout(wait_timeout, execute_sqs(self.backend.as_ref(), request));
+        let rpc_result = match shared_lease.as_ref() {
+            Some(token) => transport::scope_rpc_lifetime(Arc::clone(token), rpc_fut).await,
+            None => rpc_fut.await,
+        }
+        .unwrap_or_else(|_| Err(SqsError::internal("SQS request timed out")));
+
+        let result = rpc_result.and_then(|response| {
+            let lease = shared_lease.as_ref().and_then(|slot| slot.lock().take());
+            encode_response(response, fmt, op_name, req_id, &self.response_budget, lease)
+        });
 
         match result {
-            Ok(ok_resp) => {
-                let bytes = match fmt {
-                    SqsWireFormat::Json10 => encode_json_response(&ok_resp),
-                    SqsWireFormat::QueryXml => encode_xml_response(&op_name, &ok_resp, &req_id),
-                };
-                let mut resp = Response::new(Full::new(Bytes::from(bytes)));
+            Ok(bytes) => {
+                let mut resp = Response::new(Full::new(bytes));
                 *resp.status_mut() = StatusCode::OK;
                 resp.headers_mut().insert(
                     header::CONTENT_TYPE,
                     header::HeaderValue::from_static(fmt.content_type()),
                 );
-                if let Ok(v) = header::HeaderValue::from_str(&req_id) {
+                if let Ok(v) = header::HeaderValue::from_str(req_id) {
                     resp.headers_mut().insert("x-amzn-requestid", v);
                 }
                 resp
             }
-            Err(err) => to_http_error(&err, fmt, &req_id),
+            Err(err) => to_http_error(&err, fmt, req_id),
         }
     }
 }
