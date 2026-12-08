@@ -1,7 +1,7 @@
 //! Tokio runtime construction, OS shutdown signal handling, and async/sync gateway runners.
 
 use crate::config::GatewayConfig;
-use model::{Error, Result, env};
+use model::{Error, JitterSchedule, Result, env};
 use std::{future::Future, net::SocketAddr, pin::Pin, sync::Arc, time::Duration};
 use tokio::{
     sync::{oneshot, watch},
@@ -403,6 +403,25 @@ pub fn spawn_periodic_blocking_task<F>(
     component: &'static str,
     task_name: &'static str,
     interval: Duration,
+    stopping: watch::Receiver<bool>,
+    tick: F,
+) -> JoinHandle<()>
+where
+    F: Fn() -> Result<()> + Send + Sync + 'static,
+{
+    spawn_periodic_blocking_task_with_schedule(
+        component,
+        task_name,
+        JitterSchedule::new_default(interval),
+        stopping,
+        tick,
+    )
+}
+
+fn spawn_periodic_blocking_task_with_schedule<F>(
+    component: &'static str,
+    task_name: &'static str,
+    mut schedule: JitterSchedule,
     mut stopping: watch::Receiver<bool>,
     tick: F,
 ) -> JoinHandle<()>
@@ -411,6 +430,7 @@ where
 {
     let tick = Arc::new(tick);
     tokio::spawn(async move {
+        let mut first_wait = true;
         loop {
             if *stopping.borrow() {
                 break;
@@ -431,6 +451,12 @@ where
             if *stopping.borrow() {
                 break;
             }
+            let wait_dur = if first_wait {
+                first_wait = false;
+                schedule.initial_phase()
+            } else {
+                schedule.next_interval()
+            };
             tokio::select! {
                 biased;
                 changed = stopping.changed() => {
@@ -438,7 +464,7 @@ where
                         break;
                     }
                 }
-                () = tokio::time::sleep(interval) => {}
+                () = tokio::time::sleep(wait_dur) => {}
             }
         }
     })
@@ -598,5 +624,54 @@ mod tests {
             .await
             .expect("ok read");
         assert_eq!(ok_read, 7);
+    }
+
+    #[tokio::test]
+    async fn spawn_periodic_blocking_task_uses_deterministic_jitter_schedule() {
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let (first_tx, first_rx) = oneshot::channel::<()>();
+        let (done_tx, done_rx) = oneshot::channel::<()>();
+        let first_slot = Arc::new(parking_lot::Mutex::new(Some(first_tx)));
+        let done_slot = Arc::new(parking_lot::Mutex::new(Some(done_tx)));
+        let ticks_ref = Arc::clone(&ticks);
+
+        let schedule =
+            JitterSchedule::from_seed(Duration::from_millis(20), model::DEFAULT_JITTER_BPS, 7);
+        let handle = spawn_periodic_blocking_task_with_schedule(
+            "test-gw",
+            "jitter-sync",
+            schedule,
+            stop_rx,
+            move || {
+                let n = ticks_ref.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1
+                    && let Some(tx) = first_slot.lock().take()
+                {
+                    let _ = tx.send(());
+                }
+                if n == 3
+                    && let Some(tx) = done_slot.lock().take()
+                {
+                    let _ = tx.send(());
+                }
+                Ok(())
+            },
+        );
+
+        tokio::time::timeout(Duration::from_secs(1), first_rx)
+            .await
+            .expect("initial boot tick must execute immediately")
+            .expect("first tick signal");
+        tokio::time::timeout(Duration::from_secs(2), done_rx)
+            .await
+            .expect("deterministic jittered ticks should reach 3")
+            .expect("third tick signal");
+        let _ = stop_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .expect("jittered task must exit promptly on stop")
+            .expect("task join");
+        assert!(ticks.load(Ordering::SeqCst) >= 3);
     }
 }

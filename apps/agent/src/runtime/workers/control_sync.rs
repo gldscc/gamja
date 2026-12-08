@@ -4,6 +4,7 @@ use super::super::{
 };
 use contracts::controller::{ControlDomainRevisions, DiscoverRequest};
 use gateway_kit::{ShutdownSignal, WaitOutcome};
+use model::JitterSchedule;
 use std::{
     sync::{
         Arc,
@@ -170,10 +171,22 @@ pub(super) struct ControlSyncLoopContext<B: ControlSyncBackend> {
 }
 
 pub(super) fn control_sync_loop<B: ControlSyncBackend>(
+    ctx: ControlSyncLoopContext<B>,
+    signal: ShutdownSignal,
+) {
+    let retry_schedule = JitterSchedule::new_default(ctx.retry_interval);
+    let fallback_schedule = JitterSchedule::new_default(ctx.fallback_interval);
+    control_sync_loop_with_schedules(ctx, retry_schedule, fallback_schedule, signal);
+}
+
+fn control_sync_loop_with_schedules<B: ControlSyncBackend>(
     mut ctx: ControlSyncLoopContext<B>,
+    mut retry_schedule: JitterSchedule,
+    mut fallback_schedule: JitterSchedule,
     signal: ShutdownSignal,
 ) {
     let mut applied = ctx.initial_applied;
+    let mut first_fallback = true;
     loop {
         if signal.is_stopped() {
             break;
@@ -186,9 +199,12 @@ pub(super) fn control_sync_loop<B: ControlSyncBackend>(
             continue;
         }
         let wait_dur = if any_failed {
-            ctx.retry_interval
+            retry_schedule.next_interval()
+        } else if first_fallback {
+            first_fallback = false;
+            fallback_schedule.initial_phase()
         } else {
-            ctx.fallback_interval
+            fallback_schedule.next_interval()
         };
         match signal.wait_timeout(wait_dur) {
             WaitOutcome::Shutdown => break,

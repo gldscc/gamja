@@ -572,3 +572,35 @@ fn k8s_sa_enroll_env_parsing_and_live_controller_tls_e2e() -> Result<()> {
 
     srv.shutdown()
 }
+
+#[test]
+fn bootstrap_worker_jitter_helpers_produce_bounded_non_constant_schedules() {
+    use model::{DEFAULT_JITTER_BPS, JitterSchedule};
+
+    let mut disc_a = JitterSchedule::from_seed(Duration::from_millis(500), DEFAULT_JITTER_BPS, 101);
+    let mut disc_b = JitterSchedule::from_seed(Duration::from_millis(500), DEFAULT_JITTER_BPS, 202);
+    let seq_a: Vec<u64> = (0..16)
+        .map(|_| strategy::next_discover_wait_ms(&mut disc_a))
+        .collect();
+    let seq_b: Vec<u64> = (0..16)
+        .map(|_| strategy::next_discover_wait_ms(&mut disc_b))
+        .collect();
+    assert!(seq_a.iter().all(|&ms| (400..=600).contains(&ms)));
+    assert_ne!(seq_a, seq_b);
+    assert!(seq_a.iter().any(|&ms| ms != seq_a[0]));
+
+    let mut renew = JitterSchedule::from_seed(Duration::from_secs(5), DEFAULT_JITTER_BPS, 303);
+    let mut first_wait = true;
+    let phase = strategy::next_renewal_wait(&mut renew, &mut first_wait);
+    assert!(!first_wait);
+    assert!(phase < Duration::from_secs(5));
+    let ticks: Vec<Duration> = (0..16)
+        .map(|_| strategy::next_renewal_wait(&mut renew, &mut first_wait))
+        .collect();
+    assert!(
+        ticks
+            .iter()
+            .all(|d| (Duration::from_secs(4)..=Duration::from_secs(6)).contains(d))
+    );
+    assert!(ticks.iter().any(|&d| d != ticks[0]));
+}
