@@ -242,14 +242,16 @@ impl Segments {
         let end_lap = (tail - HEADER) / self.capacity;
         let mut next_reclaimed = reclaimed;
         let mut count = 0u64;
+        let mut stopped = false;
         for lap in start_lap..end_lap {
             if keep(self.address(lap, HEADER as u32))? {
+                stopped = true;
                 break;
             }
             next_reclaimed = HEADER + (lap + 1) * self.capacity;
             count += 1;
         }
-        if end_lap == start_lap && !keep(self.address(start_lap, HEADER as u32))? {
+        if !stopped && tail > next_reclaimed && !keep(self.address(end_lap, HEADER as u32))? {
             next_reclaimed = tail;
             count += 1;
         }

@@ -1179,3 +1179,126 @@ fn embedded_journal_rejects_mismatched_container_and_succeeds_for_approved_conta
     assert_eq!(&recovered, b"store-a-body");
     Ok(())
 }
+
+fn checkpoint_shard(store: &Store, shard: &Shard) -> Result<()> {
+    let (start, committed) = {
+        let s = shard.state()?;
+        (s.checkpointed, s.committed)
+    };
+    store.transaction(|tx| shard.stage_checkpoint_cursor(tx, start, committed))?;
+    shard.state()?.checkpointed = committed;
+    Ok(())
+}
+
+fn seed_complete_laps_and_trailing_partial_lap(
+    root: &Path,
+    complete_laps: u64,
+    chunk: &[u8],
+) -> Result<(u64, crate::Address)> {
+    let store = create_pool(root);
+    let shard = Shard::create_embedded(store.block_container(), store.clone(), 1)?;
+    let cap = shard.io.segments.capacity();
+    let chunk_len = chunk.len() as u64;
+    let chunks_per_lap = cap / chunk_len;
+    assert!(chunks_per_lap >= 2);
+
+    for _ in 0..complete_laps {
+        for _ in 0..chunks_per_lap {
+            shard.append(chunk)?.publish(b"lap-chunk")?;
+        }
+        checkpoint_shard(&store, &shard)?;
+        assert!(shard.io.segments.reclaim(&mut |_| Ok(false))? >= 1);
+    }
+
+    let trailing = shard.append(chunk)?.publish(b"trailing-partial")?;
+    let trailing_addr = shard.segment_address(trailing.extent(), 0, chunk.len())?;
+    assert_eq!(
+        (trailing_addr.segment, u64::from(trailing_addr.offset)),
+        (complete_laps, HEADER)
+    );
+    checkpoint_shard(&store, &shard)?;
+    Ok((chunks_per_lap, trailing_addr))
+}
+
+#[test]
+fn reclaim_single_pass_frees_complete_laps_and_unreferenced_trailing_partial_lap() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let chunk = vec![0x5a; 512 * 1024];
+    let (chunks_per_lap, _) = seed_complete_laps_and_trailing_partial_lap(dir.path(), 2, &chunk)?;
+
+    // Reopening resets `reclaimed_tail` to `HEADER` while `tail` sits in lap 2,
+    // leaving 2 complete laps (0, 1) followed by an unreferenced trailing partial lap (2).
+    let store = reopen_pool(dir.path());
+    let shard = Shard::open_embedded(store.block_container(), store.clone(), 1, true)?;
+    let mut seen = Vec::new();
+    let reclaimed = shard.io.segments.reclaim(&mut |addr| {
+        seen.push(addr.segment);
+        Ok(false)
+    })?;
+    assert_eq!(seen, vec![0, 1, 2]);
+    assert_eq!(reclaimed, 3);
+
+    // A full ring capacity of subsequent appends must succeed without NEEDS_CHECKPOINT.
+    for _ in 0..chunks_per_lap {
+        shard.append(&chunk)?.publish(b"post-reclaim")?;
+    }
+    assert!(matches!(
+        shard.append(&chunk),
+        Err(Error::ResourceExhausted(msg)) if msg == Shard::NEEDS_CHECKPOINT
+    ));
+    Ok(())
+}
+
+#[test]
+fn reclaim_stops_at_kept_trailing_or_intermediate_lap_boundary() -> Result<()> {
+    let chunk = vec![0x6b; 512 * 1024];
+
+    // Case 1: Complete laps (0, 1) are unreferenced, trailing partial lap (2) is kept.
+    {
+        let dir = tempfile::tempdir()?;
+        let (chunks_per_lap, trailing_addr) =
+            seed_complete_laps_and_trailing_partial_lap(dir.path(), 2, &chunk)?;
+
+        let store = reopen_pool(dir.path());
+        let shard = Shard::open_embedded(store.block_container(), store.clone(), 1, true)?;
+        let mut seen = Vec::new();
+        let reclaimed = shard.io.segments.reclaim(&mut |addr| {
+            seen.push(addr.segment);
+            Ok(addr.segment == 2)
+        })?;
+        assert_eq!(seen, vec![0, 1, 2]);
+        assert_eq!(reclaimed, 2);
+
+        // Only the remaining room in lap 2 (`chunks_per_lap - 1`) is available; wrapping
+        // onto the kept trailing lap must stop with NEEDS_CHECKPOINT.
+        for _ in 0..(chunks_per_lap - 1) {
+            shard.append(&chunk)?.publish(b"fill-lap-2")?;
+        }
+        assert!(matches!(
+            shard.append(&chunk),
+            Err(Error::ResourceExhausted(msg)) if msg == Shard::NEEDS_CHECKPOINT
+        ));
+
+        let mut out = vec![0u8; chunk.len()];
+        store.snapshot()?.read_bytes(trailing_addr, &mut out)?;
+        assert_eq!(out, chunk);
+    }
+
+    // Case 2: An intermediate complete lap (1) is kept; reclamation stops before lap 2.
+    {
+        let dir = tempfile::tempdir()?;
+        seed_complete_laps_and_trailing_partial_lap(dir.path(), 2, &chunk)?;
+
+        let store = reopen_pool(dir.path());
+        let shard = Shard::open_embedded(store.block_container(), store.clone(), 1, true)?;
+        let mut seen = Vec::new();
+        let reclaimed = shard.io.segments.reclaim(&mut |addr| {
+            seen.push(addr.segment);
+            Ok(addr.segment == 1)
+        })?;
+        assert_eq!(seen, vec![0, 1]);
+        assert_eq!(reclaimed, 1);
+    }
+
+    Ok(())
+}
