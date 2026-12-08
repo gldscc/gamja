@@ -52,19 +52,18 @@ impl TrackingSlab {
         self.blobs.lock().values().map(|(rc, _)| *rc).sum()
     }
 
-    fn pin_first_live_extent(&self) -> ExtentPtr {
-        let mut g = self.blobs.lock();
-        let (&cid, (rc, data)) = g.iter_mut().next().expect("at least one live slab blob");
-        *rc += 1;
-        ExtentPtr {
-            content_id: ContentId(cid),
-            slab_id: SlabId(1),
-            byte_offset: 0,
-            stored_len: data.len() as u32,
-            raw_len: data.len() as u32,
-            codec: Codec::Raw,
-            delta_base: None,
-        }
+    fn pin_row_extent(
+        engine: &TableEngine,
+        table_id: TableId,
+        key: &TableKey,
+        slab: &TrackingSlab,
+    ) -> ExtentPtr {
+        let snap = engine.store.snapshot().unwrap();
+        let rk = keys::row_key(table_id, key).unwrap();
+        let raw = snap.get(&rk).unwrap().expect("seeded slab-spilled row");
+        let ptrs = codec::decode_slab_row_ptrs(&raw).unwrap();
+        assert_eq!(ptrs.len(), 1, "expected single slab extent for seeded row");
+        slab.pin(&ptrs[0]).unwrap()
     }
 }
 
@@ -893,7 +892,15 @@ fn sqs_tables_migration_intent_drain_crash_and_error_preserve_shared_extent() {
         let (queues_id, move_id, shared_holder_ptr) = {
             let engine = open_disk_engine(&dir, Arc::clone(&slab));
             let (q_id, m_id) = seed_legacy_sqs_tables(&engine);
-            let shared_ptr = slab.pin_first_live_extent();
+            let shared_ptr = TrackingSlab::pin_row_extent(
+                &engine,
+                q_id,
+                &TableKey {
+                    pk: KeyScalar::String("root/orders".into()),
+                    sk: None,
+                },
+                &slab,
+            );
 
             let req = platform_table_specs();
             let q_existing = engine
@@ -962,7 +969,15 @@ fn sqs_tables_migration_intent_drain_crash_and_error_preserve_shared_extent() {
         let slab = Arc::new(TrackingSlab::default());
         let engine = open_disk_engine(&dir, Arc::clone(&slab));
         let (queues_id, move_id) = seed_legacy_sqs_tables(&engine);
-        let shared_ptr = slab.pin_first_live_extent();
+        let shared_ptr = TrackingSlab::pin_row_extent(
+            &engine,
+            queues_id,
+            &TableKey {
+                pk: KeyScalar::String("root/orders".into()),
+                sk: None,
+            },
+            &slab,
+        );
 
         slab.fail_next_release.store(true, Ordering::Release);
         assert!(
@@ -1003,4 +1018,116 @@ fn sqs_tables_migration_intent_drain_crash_and_error_preserve_shared_extent() {
         slab.release(&shared_ptr).unwrap();
         assert_migrated_state(&engine, queues_id, move_id, &slab);
     }
+}
+
+/// Minimal `SlabPort` adapter that deliberately inherits the default fail-closed
+/// `release_idempotent_batch` implementation to verify zero decrements occur when unsupported.
+struct UnsupportedIdempotentSlab {
+    inner: Arc<TrackingSlab>,
+    release_calls: AtomicU64,
+}
+
+impl SlabPort for UnsupportedIdempotentSlab {
+    fn put(&self, raw: &[u8]) -> Result<ExtentPtr> {
+        self.inner.put(raw)
+    }
+
+    fn put_batch(&self, chunks: &[(&[u8], Sketch)]) -> Result<Vec<ExtentPtr>> {
+        self.inner.put_batch(chunks)
+    }
+
+    fn put_stream(&self, input: &mut dyn Read) -> Result<Vec<ExtentPtr>> {
+        self.inner.put_stream(input)
+    }
+
+    fn put_aligned(&self, raw: &[u8], frame_bytes: usize) -> Result<Vec<ExtentPtr>> {
+        self.inner.put_aligned(raw, frame_bytes)
+    }
+
+    fn pin(&self, ptr: &ExtentPtr) -> Result<ExtentPtr> {
+        self.inner.pin(ptr)
+    }
+
+    fn get(&self, ptr: &ExtentPtr) -> Result<bytes::Bytes> {
+        self.inner.get(ptr)
+    }
+
+    fn get_batch(&self, ptrs: &[ExtentPtr]) -> Result<Vec<bytes::Bytes>> {
+        self.inner.get_batch(ptrs)
+    }
+
+    fn release(&self, ptr: &ExtentPtr) -> Result<()> {
+        self.release_calls.fetch_add(1, Ordering::Relaxed);
+        self.inner.release(ptr)
+    }
+
+    fn compact(&self) -> Result<CompactReport> {
+        self.inner.compact()
+    }
+}
+
+#[test]
+fn sqs_tables_migration_fails_closed_without_decrement_on_unsupported_slab_adapter() {
+    let dir = tempfile::tempdir().unwrap();
+    let inner = Arc::new(TrackingSlab::default());
+    let adapter = Arc::new(UnsupportedIdempotentSlab {
+        inner: Arc::clone(&inner),
+        release_calls: AtomicU64::new(0),
+    });
+
+    let img = dir.path().join("unsupported-slab.img");
+    let store = Arc::new(
+        Store::new(
+            Group::create_image(img, 32 << 20).unwrap(),
+            Limits::default(),
+        )
+        .unwrap(),
+    );
+    let engine = TableEngine::new(store, adapter.clone());
+    let (queues_id, _move_id) = seed_legacy_sqs_tables(&engine);
+    let _shared_ptr = TrackingSlab::pin_row_extent(
+        &engine,
+        queues_id,
+        &TableKey {
+            pk: KeyScalar::String("root/orders".into()),
+            sk: None,
+        },
+        &inner,
+    );
+    let rc_before_migration = inner.total_refcount();
+
+    let err = engine
+        .ensure_platform_tables(&platform_table_specs())
+        .expect_err("adapter without replay-safe idempotent release must fail closed");
+    assert!(
+        matches!(err, Error::InvalidArgument(_)),
+        "expected InvalidArgument unsupported error, got {err:?}"
+    );
+    // Zero `release()` calls must have executed, and refcount must never be decremented.
+    assert_eq!(adapter.release_calls.load(Ordering::Acquire), 0);
+    assert!(
+        inner.total_refcount() >= rc_before_migration,
+        "unsupported adapter must not decrement any existing slab refcount"
+    );
+
+    // Durable `/mig_rel/` intents and checkpoint remain intact in KV.
+    let snap = engine.store.snapshot().unwrap();
+    let mut pending_rel = 0usize;
+    store_io::scan_snapshot_prefix(
+        &snap,
+        &keys::mig_release_prefix(queues_id).unwrap(),
+        None,
+        true,
+        |_, _| {
+            pending_rel += 1;
+            Ok(true)
+        },
+    )
+    .unwrap();
+    assert!(pending_rel > 0);
+    assert!(
+        snap.get(&keys::meta_key(queues_id, MIGRATION_META_SUFFIX).unwrap())
+            .unwrap()
+            .is_some()
+    );
 }

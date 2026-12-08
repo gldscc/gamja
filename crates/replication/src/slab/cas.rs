@@ -73,13 +73,10 @@ impl SlabUsage {
     }
 
     fn live_ratio_pct(&self) -> u64 {
-        if self.total_stored_bytes == 0 {
-            return 0;
-        }
-        self.live_stored_bytes
-            .load(Ordering::Acquire)
-            .saturating_mul(100)
-            / self.total_stored_bytes
+        let live = self.live_stored_bytes.load(Ordering::Acquire);
+        live.saturating_mul(100)
+            .checked_div(self.total_stored_bytes)
+            .unwrap_or(0)
     }
 }
 

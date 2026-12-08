@@ -2,7 +2,7 @@
 
 use super::{ExtentPtr, SlabId};
 use bytes::Bytes;
-use model::{Result, cdc::Sketch};
+use model::{Error, Result, cdc::Sketch};
 use serde::{Deserialize, Serialize};
 use std::io::Read;
 
@@ -95,10 +95,13 @@ pub trait SlabPort: Send + Sync {
     ///
     /// Durable implementations (such as `SlabFabric`) record each `release_token` atomically
     /// with the refcount decrement so replaying the same token after a crash or retry is a
-    /// guaranteed no-op that never double-releases a shared extent.
+    /// guaranteed no-op that never double-releases a shared extent. Adapters that do not
+    /// implement replay-safe token deduplication fail closed without decrementing any extent.
     fn release_idempotent_batch(&self, items: &[([u8; 32], ExtentPtr)]) -> Result<()> {
-        let ptrs: Vec<ExtentPtr> = items.iter().map(|(_, ptr)| *ptr).collect();
-        self.release_batch(&ptrs)
+        let _ = items;
+        Err(Error::InvalidArgument(
+            "SlabPort adapter does not support replay-safe idempotent release".into(),
+        ))
     }
 
     /// Compact slabs with `< 50%` live bytes using non-cache-polluting reads.

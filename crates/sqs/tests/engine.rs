@@ -38,6 +38,7 @@ use volume::{Limits, Store, device::Group};
 #[derive(Default)]
 struct SlabState {
     blobs: HashMap<[u8; 32], (usize, Bytes)>,
+    applied_tokens: std::collections::HashSet<[u8; 32]>,
     puts: usize,
     pins: usize,
     releases: usize,
@@ -127,6 +128,23 @@ impl SlabPort for TestSlab {
                 g.blobs.remove(&ptr.content_id.0);
             } else {
                 *rc -= 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn release_idempotent_batch(&self, items: &[([u8; 32], ExtentPtr)]) -> Result<()> {
+        let mut g = self.state.lock();
+        for &(token, ptr) in items {
+            if g.applied_tokens.insert(token) {
+                g.releases += 1;
+                if let Some((rc, _)) = g.blobs.get_mut(&ptr.content_id.0) {
+                    if *rc <= 1 {
+                        g.blobs.remove(&ptr.content_id.0);
+                    } else {
+                        *rc -= 1;
+                    }
+                }
             }
         }
         Ok(())

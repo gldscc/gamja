@@ -194,8 +194,11 @@ impl SlabPort for SlabFabric {
         for (_, ptr) in items {
             ptr.validate()?;
         }
-        // Hold `release_tokens` across WAL sync + CAS decrement so concurrent replays of the
-        // same token serialize cleanly and never double-release a shared extent.
+        if let Some(wal) = &self.wal {
+            // Canonical lock order (`wal.state` -> `cas.release_tokens`) matches
+            // `checkpoint_if_needed`, making WAL checkpointing + release deadlock-free.
+            return wal.apply_idempotent_releases(&self.cas, items);
+        }
         let mut applied = self.cas.release_tokens.lock();
         let mut batch_seen = std::collections::HashSet::with_capacity(items.len());
         let mut to_apply: Vec<([u8; 32], ExtentPtr)> = Vec::with_capacity(items.len());
@@ -206,10 +209,6 @@ impl SlabPort for SlabFabric {
         }
         if to_apply.is_empty() {
             return Ok(());
-        }
-        // Persist WAL before mutating CAS so a WAL error leaves CAS untouched for retry.
-        if let Some(wal) = &self.wal {
-            wal.record_idempotent_releases(&to_apply)?;
         }
         let ptrs: Vec<ExtentPtr> = to_apply.iter().map(|(_, p)| *p).collect();
         self.cas.release_batch(&ptrs)?;
