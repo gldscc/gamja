@@ -66,6 +66,38 @@ pub enum KvOp<'a> {
     Delete(&'a [u8]),
 }
 
+/// Atomic precondition checked against committed state before applying [`KvOp`] mutations in
+/// [`crate::Store::commit_kv_ops_checked`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KvGuard<'a> {
+    /// Key must not exist in the committed store.
+    Absent(&'a [u8]),
+    /// Key's committed value must equal the given bytes.
+    Equal(&'a [u8], &'a [u8]),
+}
+
+impl<'a> KvGuard<'a> {
+    pub(super) fn key(self) -> &'a [u8] {
+        match self {
+            Self::Absent(key) | Self::Equal(key, _) => key,
+        }
+    }
+
+    pub(super) fn validate(self) -> Result<()> {
+        if self.key().len() > tree::MAX_KEY_BYTES {
+            return Err(Error::InvalidArgument("kv key exceeds 8192 bytes".into()));
+        }
+        if let Self::Equal(_, value) = self
+            && value.len() > tree::MAX_VALUE_BYTES
+        {
+            return Err(Error::InvalidArgument(
+                "kv value exceeds 65536 bytes".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl<'a> KvOp<'a> {
     pub(super) fn key(self) -> &'a [u8] {
         match self {

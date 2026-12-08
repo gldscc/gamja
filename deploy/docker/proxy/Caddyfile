@@ -70,6 +70,13 @@ https://{$GAMJA_PUBLIC_HOST:localhost}:8443 {
 				header_up X-Forwarded-Proto https
 			}
 		}
+		@lambda_signed header_regexp lambda_auth Authorization "Credential=[^ ,]+/lambda/aws4_request[, ]"
+		handle @lambda_signed {
+			reverse_proxy gamja-gw-lambda:8087 {
+				header_up Host {http.request.hostport}
+				header_up X-Forwarded-Proto https
+			}
+		}
 		@rdb_data_signed header_regexp rdb_auth Authorization "Credential=[^ ,]+/rds-data/aws4_request[, ]"
 		handle @rdb_data_signed {
 			reverse_proxy gamja-gw-rdb:8086 {

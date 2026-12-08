@@ -135,21 +135,33 @@ impl Runtime {
         Ok(())
     }
 
-    /// Atomically commit a `TKV1` raw-KV table/vector mutation batch (`\x82tbl/` namespace only).
-    ///
-    /// In `QuorumMode::Standalone`, applies directly inside `pool.store.transaction_wait`.
-    /// In `QuorumMode::Primary`, routes through Tier 1 `ApprovalJournal` (`GJA2`) + 3-copy quorum
-    /// replication before projecting onto `pool.store`.
+    /// Atomically commit a `TKV1` raw-KV mutation batch.
     pub fn commit_table_kv_batch(&self, table_id: u64, encoded_ops: Bytes) -> Result<()> {
+        let _ = self.commit_table_kv_batch_conditional(table_id, encoded_ops)?;
+        Ok(())
+    }
+
+    /// Atomically commit a conditional `TKV1` raw-KV batch, evaluating any `AssertAbsent` /
+    /// `AssertEq` preconditions at exact quorum commit order (or `Store` epoch order in
+    /// `QuorumMode::Standalone`).
+    ///
+    /// Returns `Ok(true)` when all preconditions held and mutations were applied, or `Ok(false)`
+    /// when a precondition failed at commit order (zero mutations applied on Primary and Followers).
+    pub fn commit_table_kv_batch_conditional(
+        &self,
+        table_id: u64,
+        encoded_ops: Bytes,
+    ) -> Result<bool> {
         self.require_writable()?;
         let ops = crate::approval::table_kv::decode_tkv1(&self.bound.pool.store, &encoded_ops)?;
         if ops.is_empty() {
-            return Ok(());
+            return Ok(true);
         }
         if matches!(self.quorum_mode()?, QuorumMode::Standalone) {
             return crate::approval::table_kv::apply_ops_to_store(&self.bound.pool.store, &ops);
         }
         drop(ops);
+        let applied = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let footprint = Footprint::Single([volume::journal::approval::Access {
             resource: Resource::TableKv(table_id),
             start: 0,
@@ -158,8 +170,12 @@ impl Runtime {
         }]);
         let pending = self.admit(footprint, None, encoded_ops.len())?;
         pending
-            .submit(Action::TableKvBatch(table_id, encoded_ops), 0)?
-            .blocking_wait()
+            .submit(
+                Action::TableKvBatch(table_id, encoded_ops, Arc::clone(&applied)),
+                0,
+            )?
+            .blocking_wait()?;
+        Ok(applied.load(std::sync::atomic::Ordering::Acquire))
     }
 }
 
@@ -180,6 +196,20 @@ impl contracts::storage::KvDurabilityPort for Runtime {
     fn commit_kv_ops(&self, scope_id: u64, encoded_ops: &[u8]) -> Result<bool> {
         self.commit_table_kv_batch(scope_id, Bytes::copy_from_slice(encoded_ops))?;
         Ok(true)
+    }
+
+    fn commit_conditional_kv_ops(
+        &self,
+        scope_id: u64,
+        encoded_ops: &[u8],
+    ) -> Result<contracts::storage::KvCommitStatus> {
+        let applied =
+            self.commit_table_kv_batch_conditional(scope_id, Bytes::copy_from_slice(encoded_ops))?;
+        Ok(if applied {
+            contracts::storage::KvCommitStatus::Committed
+        } else {
+            contracts::storage::KvCommitStatus::ConditionFailed
+        })
     }
 }
 

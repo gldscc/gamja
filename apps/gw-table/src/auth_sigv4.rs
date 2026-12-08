@@ -141,6 +141,7 @@ impl SigV4Verifier {
             .authorize_session_with_loader(
                 &verified,
                 SigV4AuthzInput {
+                    passed_to_service: None,
                     action: action.to_owned(),
                     resource_arn: self.resource_arn(table_name),
                     resource_policy_json: None,

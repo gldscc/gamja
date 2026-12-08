@@ -1,0 +1,23 @@
+{{- if and .Values.daemon.enabled .Values.lambda.enabled }}
+{{- $fullname := include "gamja.fullname" . }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}-gw-lambda
+  labels:
+    {{- include "gamja.componentLabels" (list . "gw-lambda") | nindent 4 }}
+    gamja.io/metrics: "true"
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "gamja.componentSelector" (list . "gw-lambda") | nindent 4 }}
+  ports:
+    - name: lambda
+      port: {{ int .Values.lambda.port }}
+      targetPort: lambda
+      protocol: TCP
+    - name: metrics
+      port: {{ int .Values.lambda.metricsPort }}
+      targetPort: metrics
+      protocol: TCP
+{{- end }}

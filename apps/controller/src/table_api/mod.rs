@@ -34,6 +34,7 @@ const TABLE_READ_ROLES: &[PeerRole] = &[
     PeerRole::GatewayWebdav,
     PeerRole::GatewaySqs,
     PeerRole::GatewayRdb,
+    PeerRole::GatewayLambda,
     PeerRole::CsiController,
     PeerRole::CsiNode,
 ];
@@ -67,6 +68,7 @@ const PLATFORM_ENSURE_ROLES: &[PeerRole] = &[
     PeerRole::GatewayWebdav,
     PeerRole::GatewaySqs,
     PeerRole::GatewayRdb,
+    PeerRole::GatewayLambda,
 ];
 
 pub(crate) async fn handle_request(
