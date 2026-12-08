@@ -1,4 +1,8 @@
 use super::*;
+use contracts::{
+    controller::DiscoverReply,
+    replication::{AuthorityTerm, ReplicaGroupId, ReplicaId},
+};
 use model::env;
 use pki::{
     CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, PeerRole, generate_keypair_and_pop, now_secs,
@@ -109,7 +113,6 @@ fn bootstrap_config_pinned_verifier_and_group_endpoints() -> Result<()> {
             .is_err()
     );
 
-    use contracts::replication::{AuthorityTerm, ReplicaGroupId, ReplicaId};
     let (r1, r2, r3) = (ReplicaId([1; 16]), ReplicaId([2; 16]), ReplicaId([3; 16]));
     let mk = |replica_id, node_id: &str, port: u16, role| AgentRecord {
         replica_id,
@@ -152,6 +155,207 @@ fn bootstrap_config_pinned_verifier_and_group_endpoints() -> Result<()> {
             .all(|ep| !ep.is_primary)
     );
     Ok(())
+}
+
+const DISCOVERY_GROUP_COUNT: u16 = 1024;
+
+fn discovery_snapshot(group_count: u16) -> DiscoverReply {
+    let mut agents = Vec::new();
+    let mut replica_groups = Vec::new();
+    for group in 1..=group_count {
+        let mut members = Vec::new();
+        for (offset, role, node_state) in [
+            (0, ReplicaRole::Primary, NodeState::Active),
+            (1, ReplicaRole::Follower, NodeState::Cordoned),
+            (2, ReplicaRole::Follower, NodeState::Draining),
+        ] {
+            let port = 6000 + group * 3 + offset;
+            let replica_id = ReplicaId(u128::from(port).to_be_bytes());
+            members.push(replica_id);
+            agents.push(AgentRecord {
+                replica_id,
+                node_id: format!("agent-{port}"),
+                pool_id: "01".repeat(16),
+                rack: "rack-1".into(),
+                rpc_addr: format!("127.0.0.1:{port}"),
+                metrics_addr: None,
+                role,
+                node_state,
+                last_heartbeat_ms: 1000,
+                last_status: None,
+                zone: None,
+                media_class: None,
+                tier_role: None,
+                labels: Default::default(),
+                primary_affinity: None,
+            });
+        }
+        replica_groups.push(ReplicaGroupRecord {
+            group_id: ReplicaGroupId(u128::from(group).to_be_bytes()),
+            leader_replica: members[1],
+            term: AuthorityTerm(2),
+            members,
+            erasure: None,
+            last_promotion_ms: 2000,
+            sub_quorum_fail_closed: false,
+        });
+    }
+    agents.reverse();
+    DiscoverReply {
+        revision: 7,
+        leader_id: ReplicaId([1; 16]),
+        leader_addr: "https://127.0.0.1:7443".into(),
+        controller_seeds: vec![],
+        agents,
+        replica_groups,
+    }
+}
+
+#[test]
+fn discovery_mapping_sorts_thousands_of_endpoints() {
+    let reply = discovery_snapshot(DISCOVERY_GROUP_COUNT);
+    let endpoints = agents_to_endpoints_with_groups(&reply.agents, &reply.replica_groups);
+    assert_eq!(endpoints.len(), reply.agents.len());
+
+    // Controller group leaders are first, followed by the old primaries and then
+    // the draining followers. Each tier is ordered by node ID.
+    for (tier, (member_index, is_primary, ready)) in
+        [(1, true, true), (0, false, true), (2, false, false)]
+            .into_iter()
+            .enumerate()
+    {
+        let group_count = reply.replica_groups.len();
+        let tier_endpoints = &endpoints[tier * group_count..][..group_count];
+        for (endpoint, group) in tier_endpoints.iter().zip(&reply.replica_groups) {
+            assert_eq!(endpoint.replica_id, Some(group.members[member_index]));
+            assert_eq!((endpoint.is_primary, endpoint.ready), (is_primary, ready));
+        }
+    }
+}
+
+#[test]
+fn discovery_mapping_preserves_first_membership_and_role_fallback() {
+    let mut reply = discovery_snapshot(3);
+    let first_leader = reply.replica_groups[0].leader_replica;
+    let stale_primary = reply.replica_groups[0].members[0];
+    let second_leader = reply.replica_groups[1].leader_replica;
+    reply.replica_groups[0].sub_quorum_fail_closed = true;
+    let mut overlapping_group = reply.replica_groups.pop().unwrap();
+    overlapping_group.members = vec![first_leader];
+    overlapping_group.leader_replica = first_leader;
+    reply.replica_groups.push(overlapping_group);
+
+    // Agents from the removed group have no membership and use their reported role.
+    reply.agents[0].role = ReplicaRole::Standalone;
+    reply
+        .agents
+        .iter_mut()
+        .find(|agent| agent.replica_id == second_leader)
+        .unwrap()
+        .node_state = NodeState::Fenced;
+
+    let endpoints = agents_to_endpoints_with_groups(&reply.agents, &reply.replica_groups);
+    let flags = |replica_id| {
+        let endpoint = endpoints
+            .iter()
+            .find(|endpoint| endpoint.replica_id == Some(replica_id))
+            .unwrap();
+        (endpoint.is_primary, endpoint.ready)
+    };
+    assert_eq!(flags(first_leader), (false, true));
+    assert_eq!(flags(stale_primary), (false, true));
+    assert_eq!(flags(second_leader), (true, false));
+    assert_eq!(flags(reply.agents[0].replica_id), (true, false)); // Standalone
+    assert_eq!(flags(reply.agents[1].replica_id), (false, true)); // Follower
+    assert_eq!(flags(reply.agents[2].replica_id), (true, true)); // Primary
+}
+
+#[test]
+fn table_directory_cache_miss_applies_large_discovery_snapshot() -> Result<()> {
+    use crate::{
+        AgentPoolConfig, ControllerHandler, ControllerHttpRequest, ControllerHttpResponse,
+        MultiplexServices, PooledTableClient, ServerConfig, control::TableDirectoryRequest,
+        start_controller_tls, tests::mtls_pair,
+    };
+    use contracts::table::{
+        PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionId, PartitionRange, TableId,
+    };
+    use std::sync::atomic::AtomicUsize;
+
+    let reply = discovery_snapshot(DISCOVERY_GROUP_COUNT);
+    let discovery_body = serde_json::to_vec(&reply).unwrap();
+    let table_id = TableId(42);
+    let partition = PartitionRange {
+        table_id,
+        id: PartitionId(1),
+        group_id: reply.replica_groups[0].group_id,
+        start_key: vec![],
+        end_key: None,
+        epoch: 1,
+    };
+    let directory_body = serde_json::to_vec(&PartitionDirectorySnapshot {
+        table_id,
+        epoch: partition.epoch,
+        partitions: vec![partition.clone()],
+    })
+    .unwrap();
+
+    let requests = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&requests);
+    let handler: Arc<ControllerHandler> = Arc::new(move |req: ControllerHttpRequest| {
+        let body = match (observed.fetch_add(1, Ordering::Relaxed), req.path.as_str()) {
+            (0, "/v1/ctrl/discover") => {
+                let request: DiscoverRequest = serde_json::from_slice(&req.body).unwrap();
+                assert_eq!(request, DiscoverRequest::default());
+                discovery_body.clone()
+            }
+            (1, "/v1/ctrl/tables/directory") => {
+                let request: TableDirectoryRequest = serde_json::from_slice(&req.body).unwrap();
+                assert_eq!(request, TableDirectoryRequest::by_id(table_id));
+                directory_body.clone()
+            }
+            (_, path) => panic!("unexpected controller request: {path}"),
+        };
+        Box::pin(async move { ControllerHttpResponse::json(200, body) })
+    });
+
+    let tls = mtls_pair(
+        "discovery-cache-miss",
+        PeerRole::Controller,
+        PeerRole::GatewayTable,
+    )?;
+    let srv = start_controller_tls(
+        ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+        MultiplexServices::default().with_controller_api(handler),
+        &tls.srv_cert,
+        &tls.srv_key,
+        &tls.ca_pem,
+    )?;
+    let ctrl = ControllerClient::connect_mtls(
+        vec![format!("https://{}", srv.address())],
+        &tls.ca_pem,
+        &tls.cli_cert,
+        &tls.cli_key,
+    )?;
+    let config = AgentPoolConfig::mtls(&tls.ca_pem, &tls.cli_cert, &tls.cli_key)?;
+    let pool = AgentPool::new(agents_to_endpoints(&reply.agents[..1]), config)?;
+    let client = PooledTableClient::with_capacity(pool.clone(), Some(ctrl), 1);
+
+    assert!(client.cached_directory(table_id).is_none());
+    assert_eq!(client.route_key(table_id, b"key")?, partition);
+    assert_eq!(pool.revision(), reply.revision);
+    let endpoints = pool.endpoints();
+    assert_eq!(endpoints.len(), reply.agents.len());
+    assert_eq!(
+        endpoints[0].replica_id,
+        Some(reply.replica_groups[0].leader_replica)
+    );
+    assert!(endpoints[0].is_primary && endpoints[0].ready);
+
+    assert!(client.cached_directory(table_id).is_some());
+    assert_eq!(client.route_key(table_id, b"key")?, partition);
+    assert_eq!(requests.load(Ordering::Relaxed), 2);
+    srv.shutdown()
 }
 
 #[test]

@@ -27,6 +27,7 @@ use contracts::{
 use model::{Error, Result};
 use parking_lot::RwLock;
 use std::{
+    collections::HashMap,
     net::{SocketAddr, ToSocketAddrs},
     sync::{
         Arc,
@@ -217,6 +218,14 @@ pub fn agents_to_endpoints_with_groups(
     agents: &[AgentRecord],
     replica_groups: &[ReplicaGroupRecord],
 ) -> Vec<AgentEndpoint> {
+    let mut group_by_replica = HashMap::new();
+    for group in replica_groups {
+        for &member in &group.members {
+            // Preserve the first matching group in discovery order.
+            group_by_replica.entry(member).or_insert(group);
+        }
+    }
+
     let mut endpoints = Vec::with_capacity(agents.len());
     for rec in agents {
         let addr = rec.rpc_addr.parse::<SocketAddr>().ok().or_else(|| {
@@ -228,10 +237,7 @@ pub fn agents_to_endpoints_with_groups(
         let Some(address) = addr else {
             continue;
         };
-        let group = replica_groups
-            .iter()
-            .find(|g| g.members.contains(&rec.replica_id));
-        let is_primary = match group {
+        let is_primary = match group_by_replica.get(&rec.replica_id) {
             Some(g) => !g.sub_quorum_fail_closed && g.leader_replica == rec.replica_id,
             None => !matches!(rec.role, ReplicaRole::Follower),
         };
