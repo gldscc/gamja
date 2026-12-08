@@ -9,8 +9,11 @@
 
 mod health;
 mod provision;
+mod quorum_sync;
 #[cfg(test)]
 mod tests;
+
+pub use provision::open_primary_shard_store;
 
 use crate::{
     Pool,
@@ -33,7 +36,9 @@ use std::{
         atomic::{AtomicU32, Ordering},
     },
 };
-use volume::{Limits, Store, StoreRuntimeProfile, block_container::BlockSlabRegion};
+use volume::{
+    Limits, Store, StoreRuntimeProfile, block_container::BlockSlabRegion, budget::MemoryBudget,
+};
 
 /// Parameters for binding Shard `0` directly to an already-open primary [`crate::approval::Owner`]
 /// alongside optional additional independent physical disks.
@@ -45,6 +50,20 @@ pub struct PrimaryMicroStoreSpec {
     pub extra_disks: Vec<DiskSpec>,
     pub image_capacity: u64,
     pub fabric: Option<Arc<SlabFabric>>,
+}
+
+/// Parameters for opening a unified [`MicroStoreRouter`] anchored on Shard `0`'s already-open
+/// [`Owner`], any remaining shards `1..count-1` on `primary_disk`, `extra_disks`, and one shared
+/// node-wide [`MemoryBudget`].
+pub struct PrimaryDiskMicroStoreSpec {
+    pub config: MicroStoreConfig,
+    pub primary_owner: Arc<crate::approval::Owner>,
+    pub primary_disk: DiskSpec,
+    pub primary_replica_id: Option<ReplicaId>,
+    pub extra_disks: Vec<DiskSpec>,
+    pub image_capacity: u64,
+    pub fabric: Option<Arc<SlabFabric>>,
+    pub memory_budget: Arc<MemoryBudget>,
 }
 
 /// Default image capacity (64 MiB sparse) when provisioning new Micro-Store shard images.
@@ -210,6 +229,16 @@ impl MicroStoreShard {
             Arc::clone(self.owner.runtime()),
         )
     }
+
+    /// Open a shard-scoped [`crate::backup::WormLockStore`] wired to this shard's [`SlabPort`]
+    /// and replicated [`KvDurabilityPort`].
+    pub fn worm_lock_store(&self) -> crate::backup::WormLockStore {
+        crate::backup::WormLockStore::with_slab(
+            Arc::clone(&self.store),
+            Arc::clone(self.pool().blob().slab()),
+        )
+        .with_durability(self.kv_durability())
+    }
 }
 
 /// Borrowed guard exposing the currently mounted [`MicroStoreShard`] slice without incrementing `Arc` refcounts.
@@ -225,10 +254,11 @@ impl Deref for ShardSliceGuard {
 }
 
 /// Consistent BLAKE3 router across physical-disk-backed [`MicroStoreShard`] instances with
-/// live hot-disk addition and per-shard health isolation.
+/// live hot-disk addition, single node-wide [`MemoryBudget`], and per-shard health isolation.
 pub struct MicroStoreRouter {
     shards: CachePadded<ArcSwap<Vec<Arc<MicroStoreShard>>>>,
     config: MicroStoreConfig,
+    memory_budget: Arc<MemoryBudget>,
     image_capacity: u64,
     shared_fabric: Option<Arc<SlabFabric>>,
     next_shard_id: CachePadded<AtomicU32>,
@@ -268,6 +298,7 @@ impl MicroStoreRouter {
                 "micro-store router requires at least one DiskSpec".into(),
             ));
         }
+        let memory_budget = Arc::new(MemoryBudget::new(config.limits.clone())?);
         let mut initial_shards = Vec::new();
         let mut seen_disks = BTreeSet::new();
         let mut next_id = 0u32;
@@ -284,13 +315,16 @@ impl MicroStoreRouter {
                 disk,
                 image_capacity,
                 fabric.as_ref(),
+                &memory_budget,
                 &mut next_id,
+                false,
             )?);
         }
 
         Ok(Self {
             shards: CachePadded::new(ArcSwap::from_pointee(initial_shards)),
             config,
+            memory_budget,
             image_capacity,
             shared_fabric: fabric,
             next_shard_id: CachePadded::new(AtomicU32::new(next_id)),
@@ -303,31 +337,56 @@ impl MicroStoreRouter {
 
     /// Open a router whose Shard `0` binds directly to an already-open primary
     /// [`crate::approval::Owner`] (zero double-opening of Disk 0), optionally accompanied by
-    /// additional independent physical `extra_disks` sharing `fabric`.
+    /// additional independent physical `extra_disks` sharing `fabric` and one node-wide [`MemoryBudget`].
     pub fn open_with_primary_and_fabric(spec: PrimaryMicroStoreSpec) -> Result<Self> {
-        let PrimaryMicroStoreSpec {
+        let memory_budget = Arc::new(MemoryBudget::new(spec.config.limits.clone())?);
+        let primary_disk = DiskSpec {
+            disk_id: spec.primary_disk_id,
+            control_path: PathBuf::from("/"),
+            devices: Vec::new(),
+            media_class: spec.primary_media_class,
+            shards_override: Some(1),
+        };
+        Self::open_with_primary_disk(PrimaryDiskMicroStoreSpec {
+            config: spec.config,
+            primary_owner: spec.primary_owner,
+            primary_disk,
+            primary_replica_id: None,
+            extra_disks: spec.extra_disks,
+            image_capacity: spec.image_capacity,
+            fabric: spec.fabric,
+            memory_budget,
+        })
+    }
+
+    /// Open a unified multi-shard router anchored on Shard `0`'s already-open [`Owner`], opening
+    /// any remaining shards `1..count-1` on `primary_disk` plus `extra_disks` under the shared
+    /// node-wide `memory_budget` (1.0x `limits.memory_bytes` across all `K` shards).
+    pub fn open_with_primary_disk(spec: PrimaryDiskMicroStoreSpec) -> Result<Self> {
+        let PrimaryDiskMicroStoreSpec {
             config,
             primary_owner,
-            primary_disk_id,
-            primary_media_class,
+            primary_disk,
+            primary_replica_id,
             extra_disks,
             image_capacity,
             fabric,
+            memory_budget,
         } = spec;
         config.validate()?;
-        validate_disk_id(&primary_disk_id)?;
+        validate_disk_spec(&primary_disk)?;
         let store = primary_owner.raw_store();
         primary_owner.runtime().set_shard_id(0);
         let container = store.block_container();
-        let replica_id = ReplicaId(container.replica_id());
+        let replica_id = primary_replica_id.unwrap_or_else(|| ReplicaId(container.replica_id()));
         let slab_region = Arc::clone(container.slab_region());
 
         let mut seen_disks = BTreeSet::new();
-        seen_disks.insert(primary_disk_id.clone());
+        seen_disks.insert(primary_disk.disk_id.clone());
         let mut initial_shards = vec![Arc::new(MicroStoreShard {
             shard_id: 0,
-            disk_id: primary_disk_id,
-            media_class: primary_media_class,
+            disk_id: primary_disk.disk_id.clone(),
+            media_class: primary_disk.media_class,
             replica_id,
             slab_region,
             store,
@@ -336,11 +395,23 @@ impl MicroStoreRouter {
         })];
         let mut next_id = 1u32;
 
+        if config.shard_count_for(&primary_disk)? > 1 {
+            initial_shards.extend(open_disk_shards(
+                &config,
+                primary_disk,
+                image_capacity,
+                fabric.as_ref(),
+                &memory_budget,
+                &mut next_id,
+                true,
+            )?);
+        }
+
         for disk in extra_disks {
             validate_disk_spec(&disk)?;
             if !seen_disks.insert(disk.disk_id.clone()) {
                 return Err(Error::InvalidArgument(
-                    "duplicate disk_id in MicroStoreRouter::open_with_primary_and_fabric".into(),
+                    "duplicate disk_id in MicroStoreRouter::open_with_primary_disk".into(),
                 ));
             }
             initial_shards.extend(open_disk_shards(
@@ -348,13 +419,16 @@ impl MicroStoreRouter {
                 disk,
                 image_capacity,
                 fabric.as_ref(),
+                &memory_budget,
                 &mut next_id,
+                false,
             )?);
         }
 
         Ok(Self {
             shards: CachePadded::new(ArcSwap::from_pointee(initial_shards)),
             config,
+            memory_budget,
             image_capacity,
             shared_fabric: fabric,
             next_shard_id: CachePadded::new(AtomicU32::new(next_id)),
@@ -382,6 +456,11 @@ impl MicroStoreRouter {
         &self.config
     }
 
+    /// Borrow the single node-wide [`MemoryBudget`] shared across all `MicroStoreShard`s.
+    pub fn memory_budget(&self) -> &Arc<MemoryBudget> {
+        &self.memory_budget
+    }
+
     /// Borrow the currently mounted [`MicroStoreShard`] slice via wait-free `ArcSwap::load()`.
     pub fn shards(&self) -> impl Deref<Target = [Arc<MicroStoreShard>]> + '_ {
         ShardSliceGuard(self.shards.load())
@@ -406,88 +485,6 @@ impl MicroStoreRouter {
             .iter()
             .find(|s| s.shard_id == shard_id)
             .cloned()
-    }
-
-    /// Install the multi-shard `GJS1` projection hook on Shard `0`'s [`Runtime`] using a `Weak`
-    /// back-reference (zero `Arc` cycle) so committed secondary-shard Raft entries project
-    /// deterministically onto `shard_by_id(shard_id)`.
-    pub fn install_shard_replication_router(self: &Arc<Self>) {
-        let weak = Arc::downgrade(self);
-        let hook: crate::approval::ShardProjectHook = Arc::new(move |shard_id, entry| {
-            let router = weak.upgrade().ok_or_else(|| {
-                Error::OutcomeUnknown("MicroStoreRouter closed during shard projection".into())
-            })?;
-            let shard = router.shard_by_id(shard_id).ok_or_else(|| {
-                Error::Conflict(
-                    format!("routed Tier-1 entry targets unknown MicroStoreShard {shard_id}")
-                        .into(),
-                )
-            })?;
-            shard.owner.runtime().apply_routed_entry(entry)
-        });
-        self.primary_shard()
-            .owner
-            .runtime()
-            .set_shard_project_hook(hook);
-    }
-
-    /// Project any committed unprojected local tail on secondary shards (`shard_id > 0`) after
-    /// restart (secondary shards only ever persist entries already committed by Raft).
-    pub fn project_secondary_tails(&self) -> Result<()> {
-        for shard in self.shards.load().iter() {
-            if shard.shard_id > 0 {
-                let rt = shard.owner.runtime();
-                let last = rt.last_order();
-                if last > rt.projected_order() {
-                    rt.project_through(last)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Fence all shards (`0..K-1`) into Tier-1 Follower mode.
-    pub fn set_all_follower_mode(&self) {
-        for shard in self.shards.load().iter() {
-            shard.owner.runtime().set_follower_mode();
-        }
-    }
-
-    /// Attach a Tier-1 Primary [`replication::QuorumCoordinator`] to every shard (`0..K-1`).
-    pub fn attach_quorum_all(&self, coord: &Arc<replication::QuorumCoordinator>) -> Result<()> {
-        for shard in self.shards.load().iter() {
-            shard.owner.runtime().attach_quorum(Arc::clone(coord))?;
-        }
-        Ok(())
-    }
-
-    /// Atomically install/hot-swap `coord` across all shards (`0..K-1`), returning Shard `0`'s
-    /// previous coordinator if any.
-    pub fn replace_quorum_all(
-        &self,
-        coord: &Arc<replication::QuorumCoordinator>,
-    ) -> Option<Arc<replication::QuorumCoordinator>> {
-        let mut prev_primary = None;
-        for shard in self.shards.load().iter() {
-            let old = shard.owner.runtime().replace_quorum(Arc::clone(coord));
-            if shard.shard_id == 0 {
-                prev_primary = old;
-            }
-        }
-        prev_primary
-    }
-
-    /// Demote all shards (`0..K-1`) to Tier-1 Follower mode, returning Shard `0`'s previous
-    /// coordinator if any.
-    pub fn demote_all_to_follower(&self) -> Option<Arc<replication::QuorumCoordinator>> {
-        let mut prev_primary = None;
-        for shard in self.shards.load().iter() {
-            let old = shard.owner.runtime().demote_to_follower();
-            if shard.shard_id == 0 {
-                prev_primary = old;
-            }
-        }
-        prev_primary
     }
 
     /// Deterministically route an arbitrary byte `key` via BLAKE3 rendezvous hashing.
@@ -531,7 +528,9 @@ impl MicroStoreRouter {
             disk,
             self.image_capacity,
             self.shared_fabric.as_ref(),
+            &self.memory_budget,
             &mut candidate_next_id,
+            false,
         )?;
         let added_ids: Vec<u32> = new_shards.iter().map(|s| s.shard_id).collect();
         let primary_rt = self.primary_shard().owner.runtime().clone();

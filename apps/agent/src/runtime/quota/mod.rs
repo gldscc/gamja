@@ -17,7 +17,7 @@ pub use files_port::QuotaFilesPort;
 pub use object_service::QuotaObjectService;
 pub use policy::parse_quota_scope;
 
-use ledger::signed_delta;
+use ledger::{seed_durable_dataset_bytes, signed_delta};
 use policy::QuotaCountingReader;
 
 use crate::catalog::Catalog;
@@ -70,6 +70,7 @@ impl AgentQuotaRuntime {
                 initial_shares.insert(DatasetId(entry.dataset), entry.name);
             }
         }
+        let seeded_bytes = seed_durable_dataset_bytes(&router, &initial_buckets);
         Self {
             enforcer: Arc::new(QuotaEnforcer::new()),
             router,
@@ -77,7 +78,7 @@ impl AgentQuotaRuntime {
             bucket_cache: ArcSwap::from_pointee(initial_buckets),
             share_cache: ArcSwap::from_pointee(initial_shares),
             cache_write: Mutex::new(()),
-            dataset_bytes: ArcSwap::from_pointee(BTreeMap::new()),
+            dataset_bytes: ArcSwap::from_pointee(seeded_bytes),
             dataset_bytes_write: Mutex::new(()),
             soft_warnings_total: AtomicU64::new(0),
             hard_rejections_total: AtomicU64::new(0),

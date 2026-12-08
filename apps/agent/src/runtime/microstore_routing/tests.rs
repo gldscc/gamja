@@ -23,9 +23,8 @@ use contracts::{
 use model::{DatasetId, Error, ObjectCondition, Result};
 use placement::MediaClass;
 use pool::{
-    BitRotScrubber, DiskSpec, MicroStoreConfig, MicroStoreRouter, ScrubConfig,
-    branch::BranchStore,
-    gc::{OnlineGcConfig, OnlineGcEngine},
+    DiskSpec, MicroStoreConfig, MicroStoreRouter, ScrubConfig, branch::BranchStore,
+    gc::OnlineGcConfig,
 };
 use std::{
     collections::BTreeMap,
@@ -661,23 +660,12 @@ fn multidisk_housekeeping_gc_and_scrub_run_across_all_shards() -> Result<()> {
     obj_router.put_object_bytes(ds1, "live", b"hello-shard-1", ObjectCondition::Any, b"")?;
 
     let gc_config = OnlineGcConfig::default();
-    let primary_gc = Arc::new(OnlineGcEngine::for_runtime(
-        fx.owner.runtime().clone(),
-        gc_config.clone(),
-    )?);
     let scrub_iops_limit = Arc::new(AtomicU32::new(0));
     let scrub_config = ScrubConfig {
         source: "test-agent".into(),
         ..ScrubConfig::default()
     };
-    let primary_scrubber = Arc::new(
-        BitRotScrubber::with_config(fx.owner.raw_store(), scrub_config.clone())?
-            .with_dynamic_iops_limit(Arc::clone(&scrub_iops_limit)),
-    );
     let housekeeping = NodeHousekeeping::new(NodeHousekeepingParams {
-        primary_store_id: fx.owner.raw_store().id(),
-        primary_gc,
-        primary_scrubber,
         router: Arc::clone(&fx.router),
         gc_config,
         scrub_config,
@@ -686,8 +674,11 @@ fn multidisk_housekeeping_gc_and_scrub_run_across_all_shards() -> Result<()> {
 
     let gc_report = housekeeping.run_gc_once(OnlineGcRequest::default())?;
     assert!(gc_report.ran);
-    // Primary + 2 MicroStoreShards = 3 independent GC engines executed.
-    assert_eq!(housekeeping.online_gc_snapshot().runs_total, 3);
+    // Driven strictly from MicroStoreRouter::shards() (2 independent GC engines executed, zero zombie raw_store).
+    assert_eq!(
+        housekeeping.online_gc_snapshot().runs_total,
+        fx.router.shards().len() as u64
+    );
 
     let scrub_report = housekeeping.scrub_once(None)?;
     assert_eq!(scrub_report.corruptions_detected, 0);
@@ -1139,21 +1130,12 @@ fn multidisk_autorag_and_telemetry_aggregate_across_all_shards() -> Result<()> {
     };
     assert_eq!(status.stats.indexed_objects, 1);
 
-    // AgentTelemetryEngine aggregates total/used/available disk bytes across ALL shards!
+    // AgentTelemetryEngine aggregates total/used/available disk bytes strictly across MicroStoreRouter shards!
     let mut tcfg = cfg;
     tcfg.datasets.metadata_directory = Some(fx._dir.path().join("telem"));
     std::fs::create_dir_all(tcfg.datasets.metadata_directory.as_ref().unwrap())?;
-    let telemetry =
-        AgentTelemetryEngine::open(&tcfg, fx.owner.raw_store(), Arc::clone(&fx.router))?;
+    let telemetry = AgentTelemetryEngine::open(&tcfg, Arc::clone(&fx.router))?;
     let agg = telemetry.aggregate_disk_bytes()?;
-    let primary_cap: u64 = fx
-        .owner
-        .raw_store()
-        .nonblocking_probe_stats()?
-        .devices
-        .iter()
-        .map(|d| d.capacity)
-        .sum();
     let shards_cap: u64 = fx
         .router
         .shards()
@@ -1168,7 +1150,7 @@ fn multidisk_autorag_and_telemetry_aggregate_across_all_shards() -> Result<()> {
                 .sum::<u64>()
         })
         .sum();
-    assert_eq!(agg.total_bytes, primary_cap + shards_cap);
+    assert_eq!(agg.total_bytes, shards_cap);
     assert_eq!(agg.total_bytes, agg.used_bytes + agg.available_bytes);
     assert!(telemetry.sample_once()?.flushed_1m > 0);
     Ok(())

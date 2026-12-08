@@ -33,7 +33,8 @@ impl AgentAdminService {
                 applied_order: r.applied_order,
             }
         } else {
-            let runtime = self.pool.runtime();
+            let primary = self.microstore_router.primary_owner();
+            let runtime = primary.runtime();
             let last_order = runtime.last_order();
             ReplicationView {
                 role: ReplicaRole::Standalone,
@@ -59,7 +60,7 @@ impl AgentAdminService {
 
     pub(super) fn set_node_state_inner(&self, request: NodeStateRequest) -> Result<NodeState> {
         request.validate()?;
-        if self.store.is_fenced() && request.state != NodeState::Fenced {
+        if self.microstore_router.all_shards_fenced() && request.state != NodeState::Fenced {
             return Err(Error::Conflict(
                 "fenced storage store cannot return to active state without recovery".into(),
             ));
@@ -88,9 +89,13 @@ impl AgentAdminService {
             "replication is not configured".into(),
         ))?;
         let reply = repl.promote_term(request)?;
-        if !self.store.is_fenced() && self.current_node_state() == NodeState::Fenced {
+        if !self.microstore_router.all_shards_fenced()
+            && self.current_node_state() == NodeState::Fenced
+        {
             let _guard = self.node_state_lock.lock();
-            if !self.store.is_fenced() && **self.node_state.load() == NodeState::Fenced {
+            if !self.microstore_router.all_shards_fenced()
+                && **self.node_state.load() == NodeState::Fenced
+            {
                 self.node_state.store(Arc::new(NodeState::Active));
             }
         }

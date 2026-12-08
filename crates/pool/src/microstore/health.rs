@@ -111,6 +111,33 @@ impl MicroStoreRouter {
             .collect()
     }
 
+    /// Return `true` when every mounted [`MicroStoreShard`] is fenced (or no shards exist).
+    pub fn all_shards_fenced(&self) -> bool {
+        let shards = self.shards.load();
+        shards.is_empty() || shards.iter().all(|s| s.is_fenced())
+    }
+
+    /// Return `true` when at least one mounted [`MicroStoreShard`] is fenced.
+    pub fn any_shard_fenced(&self) -> bool {
+        self.shards.load().iter().any(|s| s.is_fenced())
+    }
+
+    /// Return the number of currently fenced [`MicroStoreShard`]s.
+    pub fn fenced_shard_count(&self) -> usize {
+        self.shards.load().iter().filter(|s| s.is_fenced()).count()
+    }
+
+    /// Return `true` when every mounted [`MicroStoreShard`] `Store` is draining.
+    pub fn all_shards_draining(&self) -> bool {
+        let shards = self.shards.load();
+        !shards.is_empty() && shards.iter().all(|s| s.store.is_draining())
+    }
+
+    /// Return `true` when any mounted [`MicroStoreShard`] `Store` is draining.
+    pub fn any_shard_draining(&self) -> bool {
+        self.shards.load().iter().any(|s| s.store.is_draining())
+    }
+
     /// Route a [`DatasetId`] across currently healthy (unfenced) shards only.
     pub fn shard_for_dataset_healthy(&self, id: DatasetId) -> Result<Arc<MicroStoreShard>> {
         let shards = self.shards.load();

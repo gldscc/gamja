@@ -6290,3 +6290,249 @@ fn wave16c_wal_journal_nfs_s3_guards() {
         2
     );
 }
+
+const WAVE16A_START_PREFIX: &str = "apps/agent/src/runtime/start/";
+const WAVE16A_ADMIN_PREFIX: &str = "apps/agent/src/runtime/admin/";
+const WAVE16A_CLUSTER_PREFIX: &str = "apps/agent/src/lifecycle/cluster/";
+const WAVE16A_SNAPSHOT_PREFIX: &str = "apps/agent/src/lifecycle/snapshot_worker/";
+const WAVE16A_ILM_PREFIX: &str = "apps/agent/src/lifecycle/ilm_worker/";
+const WAVE16A_BRANCH_RPC_REL: &str = "apps/agent/src/catalog/branch_rpc.rs";
+const WAVE16A_PROJECTION_RPC_REL: &str = "apps/agent/src/runtime/projection_rpc.rs";
+const WAVE16A_MICROSTORE_PROVISION_REL: &str = "crates/pool/src/microstore/provision.rs";
+
+fn scan_wave16a_source(rel: &str, content: &str) -> Vec<String> {
+    let prod_lines = extract_production_lines(content);
+    let cleaned = strip_rust_comments(&prod_lines);
+    let mut violations = Vec::new();
+
+    for (line_no, code) in &cleaned {
+        let masked = mask_rust_string_literals(code);
+        let trimmed = masked.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let idents = rust_identifiers(trimmed);
+        let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+
+        if rel.starts_with(WAVE16A_START_PREFIX) {
+            if idents.contains(&"raw_store") {
+                violations.push(format!(
+                    "{rel}:{line_no}: forbidden zombie `raw_store` in agent startup (`MicroStoreRouter` is the sole local storage owner)"
+                ));
+            }
+            if compact.contains("pub(super)owner:") || compact.contains("StoragePlane::owner") {
+                violations.push(format!(
+                    "{rel}:{line_no}: forbidden zombie `StoragePlane::owner` field outside `MicroStoreRouter`"
+                ));
+            }
+            if idents.contains(&"install_shard_replication_router")
+                || idents.contains(&"attach_quorum_all")
+            {
+                violations.push(format!(
+                    "{rel}:{line_no}: forbidden single-shard-only replication wiring in agent startup (use per-shard `ReplicationCluster` lanes)"
+                ));
+            }
+        }
+
+        if rel.starts_with(WAVE16A_ADMIN_PREFIX)
+            && (idents.contains(&"raw_store") || compact.contains("self.store."))
+        {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden single-store `raw_store`/`self.store` access in `AgentAdminService` (derive fencing & telemetry from `MicroStoreRouter`)"
+            ));
+        }
+
+        if rel.starts_with(WAVE16A_CLUSTER_PREFIX)
+            && (idents.contains(&"install_shard_replication_router")
+                || idents.contains(&"attach_quorum_all")
+                || compact.contains("self.engines.applier"))
+        {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden single-shard-only replication wiring in `ReplicationCluster` (manage per-shard lanes `0..K-1` via `MultiShardQuorumReplica`)"
+            ));
+        }
+
+        if rel == WAVE16A_BRANCH_RPC_REL
+            && (idents.contains(&"raw_store") || compact.contains("BranchStore::new("))
+        {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden single-store `BranchStore::new`/`raw_store` in `AgentBranchRpc` (route via `MicroStoreBranchRouter`)"
+            ));
+        }
+
+        if rel == WAVE16A_PROJECTION_RPC_REL && compact.contains("unwrap_or(DatasetId::SYSTEM)") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden `unwrap_or(DatasetId::SYSTEM)` fallback in `AgentProjectionRpc` (fail closed with `Error::NotFound`)"
+            ));
+        }
+
+        if (rel.starts_with(WAVE16A_SNAPSHOT_PREFIX) || rel.starts_with(WAVE16A_ILM_PREFIX))
+            && (compact.contains("transaction_wait(")
+                || compact.contains("WormLockStore::new(")
+                || compact.contains("WormLockStore::with_slab("))
+        {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden unreplicated direct store write / unwired `WormLockStore` in lifecycle worker (use `shard.kv_durability()` / `shard.worm_lock_store()`)"
+            ));
+        }
+    }
+
+    if rel == WAVE16A_MICROSTORE_PROVISION_REL
+        && let Some(body) = extract_fn_body_from_prod(&cleaned, "open_disk_shards")
+        && !body.contains("with_shared_budget(")
+    {
+        violations.push(format!(
+            "{rel}: `open_disk_shards` must bind every shard to the single node-wide `Arc<MemoryBudget>` via `with_shared_budget(`"
+        ));
+    }
+
+    violations
+}
+
+#[test]
+fn wave16a_multishard_repl_budget_branch_guards() {
+    let root = workspace_root();
+
+    // Positive canonical SSOT presence checks.
+    for (rel, required_tokens) in [
+        (
+            "crates/volume/src/budget/scoped.rs",
+            &["with_shared_budget"][..],
+        ),
+        (
+            "crates/replication/src/multi_shard.rs",
+            &["derive_shard_group_id", "MultiShardQuorumReplica"][..],
+        ),
+        (
+            "apps/agent/src/catalog/branch_router.rs",
+            &["MicroStoreBranchRouter", "shard_for_scope"][..],
+        ),
+        (
+            "apps/agent/src/runtime/start/storage.rs",
+            &["MemoryBudget::new(", "open_primary_shard_store("][..],
+        ),
+        (
+            "apps/agent/src/runtime/start/runtime.rs",
+            &["all_shards_fenced(", "memory_budget("][..],
+        ),
+        (
+            "apps/agent/src/lifecycle/cluster/bootstrap.rs",
+            &["MultiShardQuorumReplica::new(", "derive_shard_group_id("][..],
+        ),
+        (
+            "apps/agent/src/runtime/quota/ledger.rs",
+            &["QUOTA_DATASET_BYTES_PREFIX", "evict_dataset("][..],
+        ),
+        (
+            "apps/agent/src/runtime/projection_rpc.rs",
+            &["shard_for_projection"][..],
+        ),
+    ] {
+        let content = model::fs::read_text(&root.join(rel), MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        for token in required_tokens {
+            assert!(
+                content.contains(token),
+                "{rel}: expected Wave 16A canonical SSOT symbol `{token}`"
+            );
+        }
+    }
+
+    let files = collect_production_rs_files(&root);
+    let mut violations = Vec::new();
+    let mut checked = 0usize;
+    for (rel, path) in &files {
+        if rel.starts_with(WAVE16A_START_PREFIX)
+            || rel.starts_with(WAVE16A_ADMIN_PREFIX)
+            || rel.starts_with(WAVE16A_CLUSTER_PREFIX)
+            || rel.starts_with(WAVE16A_SNAPSHOT_PREFIX)
+            || rel.starts_with(WAVE16A_ILM_PREFIX)
+            || rel == WAVE16A_BRANCH_RPC_REL
+            || rel == WAVE16A_PROJECTION_RPC_REL
+            || rel == WAVE16A_MICROSTORE_PROVISION_REL
+        {
+            checked += 1;
+            let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+                .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+            violations.extend(scan_wave16a_source(rel, &content));
+        }
+    }
+
+    assert!(
+        checked >= 15,
+        "expected >=15 audited Wave 16A files, found {checked}"
+    );
+    assert!(
+        violations.is_empty(),
+        "Wave 16A multi-shard consensus/budget/branch/ops SSOT guard violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+
+    // Self-check: regressions fire in production code and comments/strings/tests are ignored.
+    let bad_start = r#"
+        // raw_store and pub(super) owner: in comments are ignored.
+        struct StoragePlane {
+            pub(super) owner: Arc<Owner>,
+        }
+        fn open() {
+            let raw_store = pool::Pool::open_store();
+            let _ = "raw_store";
+            router.install_shard_replication_router();
+        }
+        #[cfg(test)]
+        mod tests {
+            fn ok_in_test() { let raw_store = 1; let _ = raw_store; }
+        }
+    "#;
+    assert_eq!(
+        scan_wave16a_source("apps/agent/src/runtime/start/storage.rs", bad_start).len(),
+        3
+    );
+
+    let bad_cluster = r#"
+        fn bad() {
+            router.attach_quorum_all(&coord);
+            self.engines.applier.applied_order();
+        }
+    "#;
+    assert_eq!(
+        scan_wave16a_source("apps/agent/src/lifecycle/cluster/bootstrap.rs", bad_cluster).len(),
+        2
+    );
+
+    let bad_proj = r#"
+        fn bad() {
+            let ds = self.catalog.bucket(b).unwrap_or(DatasetId::SYSTEM);
+        }
+    "#;
+    assert_eq!(
+        scan_wave16a_source(WAVE16A_PROJECTION_RPC_REL, bad_proj).len(),
+        1
+    );
+
+    let bad_provision = r#"
+        pub(super) fn open_disk_shards() {
+            let _ = open_or_create_owner();
+        }
+    "#;
+    assert_eq!(
+        scan_wave16a_source(WAVE16A_MICROSTORE_PROVISION_REL, bad_provision).len(),
+        1
+    );
+
+    let bad_ops = r#"
+        fn bad() {
+            let _ = WormLockStore::new(store);
+            store.transaction_wait(t, |tx| tx.put(k, v));
+        }
+    "#;
+    assert_eq!(
+        scan_wave16a_source(
+            "apps/agent/src/lifecycle/snapshot_worker/retention.rs",
+            bad_ops
+        )
+        .len(),
+        2
+    );
+}

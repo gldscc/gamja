@@ -318,3 +318,31 @@ fn auto_sizing_policy_covers_cgroup_floor_clamp_and_host_ceiling() {
     limits.validate().unwrap();
     assert!(limits.memory_bytes >= Limits::min_memory_bytes());
 }
+
+#[test]
+fn with_shared_budget_shares_state_enforces_single_ceiling_and_rejects_mismatch() {
+    let limits = Limits::for_memory_budget(24 * 1024 * 1024).unwrap();
+    let shared = Arc::new(MemoryBudget::new(limits.clone()).unwrap());
+
+    let (b1, b2) = with_shared_budget(&shared, || {
+        (
+            MemoryBudget::new(limits.clone()).unwrap(),
+            MemoryBudget::new(limits.clone()).unwrap(),
+        )
+    });
+    assert!(shared.ptr_eq(&b1));
+    assert!(b1.ptr_eq(&b2));
+
+    let lease_a = b1.reserve(16 * 1024 * 1024, Class::General).unwrap();
+    assert!(shared.owns(&lease_a));
+    assert!(b2.owns(&lease_a));
+    assert_eq!(shared.stats().used_bytes, 16 * 1024 * 1024);
+    assert!(b2.reserve(12 * 1024 * 1024, Class::General).is_err());
+
+    let other_limits = Limits::for_memory_budget(32 * 1024 * 1024).unwrap();
+    let mismatch = with_shared_budget(&shared, || MemoryBudget::new(other_limits));
+    assert!(matches!(mismatch, Err(Error::InvalidArgument(_))));
+
+    drop(lease_a);
+    assert_eq!(shared.stats().used_bytes, 0);
+}

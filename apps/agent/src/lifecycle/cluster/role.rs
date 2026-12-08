@@ -1,16 +1,13 @@
-use super::{ActiveRoleState, PeerEndpoint, ReplicationCluster};
+use super::{ActiveRoleState, PeerEndpoint, ReplicationCluster, ShardConsensusLane};
 use crate::config::ReplicationRole;
 use contracts::replication::{AuthorityTerm, PeerStatus, ReplicationStatus};
 use model::{Error, Result};
 use replication::QuorumCoordinator;
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 fn should_demote_primary(state: &ActiveRoleState, higher_term: AuthorityTerm) -> bool {
     state.role == ReplicationRole::Primary
-        && state
-            .coordinator
-            .as_ref()
-            .is_some_and(|c| higher_term > c.term())
+        && state.coordinators.values().any(|c| higher_term > c.term())
 }
 
 fn non_quorum_peer_status(peer: &PeerEndpoint) -> PeerStatus {
@@ -35,7 +32,7 @@ impl ReplicationCluster {
         if !should_demote_primary(&self.role.role_state.load(), higher_term) {
             return;
         }
-        let detached = {
+        let detached: Vec<Arc<QuorumCoordinator>> = {
             let _write = self.role.role_state_lock.lock();
             let current = self.role.role_state.load();
             if !should_demote_primary(&current, higher_term) {
@@ -43,16 +40,21 @@ impl ReplicationCluster {
             }
             let mut next = (**current).clone();
             next.role = ReplicationRole::Follower;
-            let taken = next.coordinator.take();
+            let taken = std::mem::take(&mut next.coordinators)
+                .into_values()
+                .collect();
             self.role.role_state.store(Arc::new(next));
             taken
         };
-        let rt_old = self.engines.microstore_router.demote_all_to_follower();
-        if let Some(coord) = detached {
+        let rt_old = self
+            .engines
+            .microstore_router
+            .demote_all_shards_to_follower();
+        for coord in detached {
             coord.step_down(higher_term);
             self.retire_coordinator(coord);
         }
-        if let Some(coord) = rt_old {
+        for (_, coord) in rt_old {
             coord.step_down(higher_term);
             self.retire_coordinator(coord);
         }
@@ -63,10 +65,11 @@ impl ReplicationCluster {
         let deposed_term = {
             let guard = self.role.role_state.load();
             guard
-                .coordinator
-                .as_ref()
+                .coordinators
+                .values()
                 .filter(|c| c.is_deposed_by_higher_term())
                 .map(|c| c.current_term())
+                .max()
         };
         if let Some(higher_term) = deposed_term {
             self.demote_to_follower_on_higher_term(higher_term);
@@ -89,68 +92,43 @@ impl ReplicationCluster {
         if quorum_peers.is_empty() {
             return Ok(());
         }
-        let mut pruned_conflict: Option<Error> = None;
-        for _round in 0..quorum_peers.len() {
-            let before = self.engines.applier.applied_order();
-            pruned_conflict = None;
-            for peer in &quorum_peers {
-                match self.engines.applier.catch_up_from(peer.client.as_ref()) {
-                    Ok(report) => {
-                        if report.applied_entries > 0 {
-                            model::log::info(
-                                "gamja-agent",
-                                "follower caught up",
-                                &[
-                                    model::log::Field::str("peer", &peer.config.node),
-                                    model::log::Field::display("entries", &report.applied_entries),
-                                    model::log::Field::display("order", &report.durable_order),
-                                    model::log::Field::display("term", &report.term),
-                                ],
-                            );
-                        }
-                    }
-                    Err(error) if replication::CatchupLog::is_log_gap_pruned(&error) => {
-                        if pruned_conflict.is_none() {
-                            pruned_conflict = Some(error);
-                        }
-                    }
-                    Err(_) => {}
-                }
-            }
-            if pruned_conflict.is_none() || self.engines.applier.applied_order() == before {
-                break;
-            }
-        }
-        if let Some(conflict) = pruned_conflict {
-            return Err(conflict);
+        for lane in &self.engines.lanes {
+            catch_up_lane_from_peers(lane, &quorum_peers)?;
         }
         Ok(())
     }
 
     fn build_role_status_fields(
         &self,
-        coordinator: Option<&Arc<QuorumCoordinator>>,
+        coordinators: &BTreeMap<u32, Arc<QuorumCoordinator>>,
         peers_snapshot: &[PeerEndpoint],
     ) -> Result<(AuthorityTerm, u64, bool, Vec<PeerStatus>)> {
-        if let Some(coord) = coordinator {
+        let any_unhealthy = self
+            .engines
+            .lanes
+            .iter()
+            .any(|l| l.runtime.require_healthy().is_err())
+            || self.engines.microstore_router.all_shards_fenced();
+        if let Some(coord) = coordinators.get(&0) {
             let mut statuses = coord.peer_statuses();
             for peer in peers_snapshot {
                 if !peer.config.quorum {
                     statuses.push(non_quorum_peer_status(peer));
                 }
             }
+            let any_stepped_down = coordinators.values().any(|c| c.is_stepped_down());
             return Ok((
                 coord.current_term(),
                 coord.committed_order(),
-                coord.is_stepped_down() || self.engines.runtime.require_healthy().is_err(),
+                any_stepped_down || any_unhealthy,
                 statuses,
             ));
         }
-        let term = self.engines.applier.current_term()?;
-        let committed_order = self.engines.applier.committed_order();
-        let fenced = self.engines.runtime.require_healthy().is_err();
+        let primary = self.primary_lane();
+        let term = primary.applier.current_term()?;
+        let committed_order = primary.applier.committed_order();
         let peers = peers_snapshot.iter().map(non_quorum_peer_status).collect();
-        Ok((term, committed_order, fenced, peers))
+        Ok((term, committed_order, any_unhealthy, peers))
     }
 
     pub fn status(&self) -> Result<ReplicationStatus> {
@@ -163,13 +141,13 @@ impl ReplicationCluster {
         let stripe_manifests =
             u64::try_from(self.engines.slab_fabric.directory().slab_count()).unwrap_or(u64::MAX);
         let last_reconcile = self.repair.healer.last_report();
-        let applied_order = self.engines.applier.applied_order();
-        let (role, coordinator, peers_snapshot) = {
+        let applied_order = self.primary_lane().applier.applied_order();
+        let (role, coordinators, peers_snapshot) = {
             let guard = self.role.role_state.load();
-            (guard.role, guard.coordinator.clone(), guard.peers.clone())
+            (guard.role, guard.coordinators.clone(), guard.peers.clone())
         };
         let (term, committed_order, fenced, peers) =
-            self.build_role_status_fields(coordinator.as_ref(), &peers_snapshot)?;
+            self.build_role_status_fields(&coordinators, &peers_snapshot)?;
         Ok(ReplicationStatus {
             role: role.to_contract(),
             group: self.meta.config.group_id,
@@ -189,19 +167,21 @@ impl ReplicationCluster {
     }
 
     pub fn shutdown_coordinator(&self) {
-        let active = {
+        let active: Vec<Arc<QuorumCoordinator>> = {
             let _write = self.role.role_state_lock.lock();
             let current = self.role.role_state.load();
-            if current.coordinator.is_some() {
+            if !current.coordinators.is_empty() {
                 let mut next = (**current).clone();
-                let taken = next.coordinator.take();
+                let taken = std::mem::take(&mut next.coordinators)
+                    .into_values()
+                    .collect();
                 self.role.role_state.store(Arc::new(next));
                 taken
             } else {
-                None
+                Vec::new()
             }
         };
-        if let Some(coord) = active {
+        for coord in active {
             coord.shutdown();
         }
         let retired = {
@@ -213,27 +193,72 @@ impl ReplicationCluster {
         }
     }
 
-    pub(in crate::lifecycle) fn require_active_primary(&self) -> Result<Arc<QuorumCoordinator>> {
+    pub(in crate::lifecycle) fn require_active_primary(
+        &self,
+    ) -> Result<BTreeMap<u32, Arc<QuorumCoordinator>>> {
         self.reconcile_deposed();
-        let coord = {
+        let coords = {
             let guard = self.role.role_state.load();
-            if guard.role != ReplicationRole::Primary {
+            if guard.role != ReplicationRole::Primary || guard.coordinators.is_empty() {
                 return Err(Error::Conflict(
                     "operation requires an active primary replication role".into(),
                 ));
             }
-            guard.coordinator.clone().ok_or_else(|| {
-                Error::Conflict("operation requires an active primary replication role".into())
-            })?
+            guard.coordinators.clone()
         };
-        if coord.is_stepped_down() {
+        if coords.values().any(|c| c.is_stepped_down()) {
             return Err(Error::Conflict(
                 "primary replica has stepped down due to a higher authority term".into(),
             ));
         }
-        self.engines.runtime.require_healthy()?;
-        Ok(coord)
+        for lane in &self.engines.lanes {
+            lane.runtime.require_healthy()?;
+        }
+        Ok(coords)
     }
+}
+
+fn catch_up_lane_from_peers(
+    lane: &ShardConsensusLane,
+    quorum_peers: &[PeerEndpoint],
+) -> Result<()> {
+    let mut pruned_conflict: Option<Error> = None;
+    for _round in 0..quorum_peers.len() {
+        let before = lane.applier.applied_order();
+        pruned_conflict = None;
+        for peer in quorum_peers {
+            match lane.applier.catch_up_from(peer.client.as_ref()) {
+                Ok(report) => {
+                    if report.applied_entries > 0 {
+                        model::log::info(
+                            "gamja-agent",
+                            "follower caught up",
+                            &[
+                                model::log::Field::u64("shard_id", u64::from(lane.shard_id)),
+                                model::log::Field::str("peer", &peer.config.node),
+                                model::log::Field::display("entries", &report.applied_entries),
+                                model::log::Field::display("order", &report.durable_order),
+                                model::log::Field::display("term", &report.term),
+                            ],
+                        );
+                    }
+                }
+                Err(error) if replication::CatchupLog::is_log_gap_pruned(&error) => {
+                    if pruned_conflict.is_none() {
+                        pruned_conflict = Some(error);
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        if pruned_conflict.is_none() || lane.applier.applied_order() == before {
+            break;
+        }
+    }
+    if let Some(conflict) = pruned_conflict {
+        return Err(conflict);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

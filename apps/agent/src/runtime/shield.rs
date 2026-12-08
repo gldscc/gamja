@@ -16,7 +16,7 @@ use contracts::{
 };
 use model::{DatasetId, Error, ObjectInfo, ObjectReference, Result, time::now_ms};
 use parking_lot::{Condvar, Mutex};
-use pool::{MicroStoreRouter, WormLockStore, blob::NativeBlob, shield::ShieldDetector};
+use pool::{MicroStoreRouter, blob::NativeBlob, shield::ShieldDetector};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
@@ -201,7 +201,8 @@ impl AgentShieldRuntime {
         let mut seen = BTreeSet::new();
         let mut active_worm_locks = Vec::new();
         for shard in self.router.healthy_shards() {
-            let locks = WormLockStore::new(Arc::clone(&shard.store))
+            let locks = shard
+                .worm_lock_store()
                 .list_worm_locks()
                 .unwrap_or_default();
             for lock in locks {

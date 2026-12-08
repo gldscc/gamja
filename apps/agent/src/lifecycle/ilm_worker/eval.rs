@@ -157,12 +157,15 @@ impl AgentIlmRuntime {
             });
         }
 
-        let target_store = self.store_for_dataset(target.dataset_id)?;
-        if target_store.is_fenced() || target_store.is_draining() {
+        let target_shard = self.router.shard_for_dataset_healthy(target.dataset_id)?;
+        if target_shard.runtime().is_follower()
+            || target_shard.store.is_fenced()
+            || target_shard.store.is_draining()
+        {
             return Ok(false);
         }
         let plan =
-            IlmEvaluator::evaluate_for_store(&target_store, pool_rules, &candidates, now_ms)?;
+            IlmEvaluator::evaluate_for_store(&target_shard.store, pool_rules, &candidates, now_ms)?;
         report.skipped_internal += plan.skipped_internal;
 
         self.execute_expirations(policy, target, &plan.to_expire, &versions, report);

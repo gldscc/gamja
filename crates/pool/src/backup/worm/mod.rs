@@ -26,6 +26,7 @@ use contracts::{
     ObjectService,
     security_shield::{WormLockRecord, WormLockTarget},
     slab::{CompactReport, ExtentPtr, SlabPort},
+    storage::{KvBatchOp, KvDurabilityPort, NoopKvDurabilityPort, encode_tkv1_ops},
 };
 use model::{ChunkId, Error, ObjectInfo, ObjectReference, PreparedReceipt, Result, cdc::Sketch};
 use parking_lot::Mutex;
@@ -34,7 +35,7 @@ use std::{
     io::Read,
     sync::Arc,
 };
-use volume::{Snapshot, Store};
+use volume::{KvOp, Snapshot, Store};
 
 /// Zero-copy object reference and metadata entry passed to [`SealWormSnapshotReq`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -163,6 +164,7 @@ impl SlabPort for UnwiredWormSlab {
 pub struct WormLockStore {
     store: Arc<Store>,
     slab: Arc<dyn SlabPort>,
+    durability: Arc<dyn KvDurabilityPort>,
     /// Temporary pre-infection `Snapshot` handles captured before sealing and released on seal.
     pinned_snapshots: Mutex<BTreeMap<u64, Arc<Snapshot>>>,
     /// Serializes seal/expire mutations in-process to prevent concurrent staging races.
@@ -180,9 +182,34 @@ impl WormLockStore {
         Self {
             store,
             slab,
+            durability: Arc::new(NoopKvDurabilityPort),
             pinned_snapshots: Mutex::new(BTreeMap::new()),
             seal_mutex: Mutex::new(()),
         }
+    }
+
+    /// Attach a shard-scoped replicated [`KvDurabilityPort`] for Tier-1 fencing and replication.
+    pub fn with_durability(mut self, durability: Arc<dyn KvDurabilityPort>) -> Self {
+        self.durability = durability;
+        self
+    }
+
+    fn commit_kv_ops_replicated(&self, ops: &[KvOp<'_>]) -> Result<()> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        self.durability.before_write(0)?;
+        let encoded = encode_tkv1_ops(
+            ops.iter().map(|op| match *op {
+                KvOp::Put(k, v) => KvBatchOp::Put(k, v),
+                KvOp::Delete(k) => KvBatchOp::Delete(k),
+            }),
+            ops.len().saturating_mul(64),
+        )?;
+        if !self.durability.commit_kv_ops(0, &encoded)? {
+            self.store.commit_kv_ops(ops, WRITE_WAIT)?;
+        }
+        self.durability.after_commit(0, self.store.generation()?)
     }
 
     /// Clone the underlying `volume::Store` handle.
@@ -406,17 +433,16 @@ impl WormLockStore {
         lock_id: &str,
         seal_entries: &[(Vec<u8>, Vec<u8>)],
     ) -> Result<()> {
-        self.store.transaction_wait(WRITE_WAIT, |tx| {
-            if tx.get(lock_key)?.is_some() {
-                return Err(Error::Conflict(
-                    format!("WORM lock '{lock_id}' already exists and is immutable").into(),
-                ));
-            }
-            for (k, v) in seal_entries {
-                tx.put(k, v)?;
-            }
-            Ok(())
-        })
+        if self.store.get(lock_key)?.is_some() {
+            return Err(Error::Conflict(
+                format!("WORM lock '{lock_id}' already exists and is immutable").into(),
+            ));
+        }
+        let ops: Vec<KvOp<'_>> = seal_entries
+            .iter()
+            .map(|(k, v)| KvOp::Put(k.as_slice(), v.as_slice()))
+            .collect();
+        self.commit_kv_ops_replicated(&ops)
     }
 
     /// Fetch a persisted [`WormLockRecord`] by `lock_id`.
@@ -438,27 +464,21 @@ impl WormLockStore {
     ///
     /// Fails closed with [`Error::Unauthorized`] whenever `now_ms < retain_until_ms`.
     pub fn delete_or_expire_worm_lock(&self, lock_id: &str, now_ms: u64) -> Result<WormLockRecord> {
+        let _seal_guard = self.seal_mutex.lock();
         let record = self.get_worm_lock(lock_id)?;
         if !record.can_expire_at(now_ms) {
             return Err(Error::Unauthorized);
         }
 
         let inline_extents_to_release = self.collect_inline_extents_for_lock(lock_id)?;
-
-        self.store.transaction_wait(WRITE_WAIT, |tx| {
-            let lock_key = worm_lock_key(lock_id);
-            let Some(raw) = tx.get(&lock_key)? else {
-                return Err(Error::NotFound);
-            };
-            let current = decode_worm_lock(&raw)?;
-            if !current.can_expire_at(now_ms) {
-                return Err(Error::Unauthorized);
-            }
-            tx.delete(&lock_key)?;
-            tx.delete(&worm_pin_key(current.target.base_generation, lock_id))?;
-            tx.delete(&worm_snap_key(lock_id))?;
-            Ok(())
-        })?;
+        let lock_key = worm_lock_key(lock_id);
+        let pin_key = worm_pin_key(record.target.base_generation, lock_id);
+        let snap_key = worm_snap_key(lock_id);
+        self.commit_kv_ops_replicated(&[
+            KvOp::Delete(&lock_key),
+            KvOp::Delete(&pin_key),
+            KvOp::Delete(&snap_key),
+        ])?;
 
         for prefix in [worm_rcpt_prefix(lock_id), worm_obj_prefix(lock_id)] {
             self.delete_prefix_batches(&prefix)?;
@@ -516,13 +536,11 @@ impl WormLockStore {
                 batch_bytes = batch_bytes.saturating_add(row_bytes);
                 end += 1;
             }
-            let slice = &entries[start..end];
-            self.store.transaction_wait(WRITE_WAIT, |tx| {
-                for (k, v) in slice {
-                    tx.put(k, v)?;
-                }
-                Ok(())
-            })?;
+            let ops: Vec<KvOp<'_>> = entries[start..end]
+                .iter()
+                .map(|(k, v)| KvOp::Put(k.as_slice(), v.as_slice()))
+                .collect();
+            self.commit_kv_ops_replicated(&ops)?;
             start = end;
         }
         Ok(())
@@ -548,12 +566,11 @@ impl WormLockStore {
         while let Some(page) = pages.next_page()? {
             let keys_to_del: Vec<Vec<u8>> = page.entries.iter().map(|(k, _)| k.clone()).collect();
             drop(page);
-            self.store.transaction_wait(WRITE_WAIT, |tx| {
-                for key in &keys_to_del {
-                    tx.delete(key)?;
-                }
-                Ok(())
-            })?;
+            let ops: Vec<KvOp<'_>> = keys_to_del
+                .iter()
+                .map(|k| KvOp::Delete(k.as_slice()))
+                .collect();
+            self.commit_kv_ops_replicated(&ops)?;
         }
         Ok(())
     }

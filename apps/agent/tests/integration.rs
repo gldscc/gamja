@@ -28,6 +28,8 @@ mod shield_sync;
 mod sqs_rpc;
 #[path = "integration/table_vector_runtime.rs"]
 mod table_vector_runtime;
+#[path = "integration/wave16a_multishard.rs"]
+mod wave16a_multishard;
 
 use contracts::{
     ObjectService,

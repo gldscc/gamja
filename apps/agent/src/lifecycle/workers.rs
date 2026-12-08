@@ -3,7 +3,7 @@ use gateway_kit::{BackgroundWorker, ShutdownSignal, SupervisedWorker};
 use model::{Error, Result};
 use replication::{ReverseScrubReport, SweepPendingDeletesReport};
 use std::{sync::Arc, time::Duration};
-use volume::budget::MemoryLease;
+use volume::budget::{Class as BudgetClass, MemoryBudget, MemoryLease};
 
 const HEALER_STATE_BYTES: usize = 4096;
 const AUTO_SEAL_STATE_BYTES: usize = 4096;
@@ -40,12 +40,12 @@ impl BackgroundWorker for ClusterPeriodicTask {
 fn spawn_cluster_worker(
     name: &'static str,
     cluster: Arc<ReplicationCluster>,
-    store: &volume::Store,
+    budget: &MemoryBudget,
     state_bytes: usize,
     interval: Duration,
     tick: impl FnMut(&ReplicationCluster) + Send + 'static,
 ) -> Result<SupervisedWorker> {
-    let lease = store.reserve_memory(state_bytes)?;
+    let lease = budget.reserve(state_bytes, BudgetClass::General)?;
     SupervisedWorker::spawn_worker(ClusterPeriodicTask {
         name,
         interval,
@@ -62,13 +62,13 @@ pub struct HealerWorker {
 impl HealerWorker {
     pub fn start(
         cluster: Arc<ReplicationCluster>,
-        store: &volume::Store,
+        budget: &MemoryBudget,
         interval: Duration,
     ) -> Result<Self> {
         let worker = spawn_cluster_worker(
             "gamja-repl-healer",
             cluster,
-            store,
+            budget,
             HEALER_STATE_BYTES,
             interval,
             |cluster| {
@@ -115,13 +115,13 @@ pub struct AutoSealWorker {
 impl AutoSealWorker {
     pub fn start(
         cluster: Arc<ReplicationCluster>,
-        store: &volume::Store,
+        budget: &MemoryBudget,
         interval: Duration,
     ) -> Result<Self> {
         let worker = spawn_cluster_worker(
             "gamja-ec-auto-seal",
             cluster,
-            store,
+            budget,
             AUTO_SEAL_STATE_BYTES,
             interval,
             |cluster| {
@@ -165,13 +165,13 @@ pub struct OrphanGcWorker {
 impl OrphanGcWorker {
     pub fn start(
         cluster: Arc<ReplicationCluster>,
-        store: &volume::Store,
+        budget: &MemoryBudget,
         interval: Duration,
     ) -> Result<Self> {
         let worker = spawn_cluster_worker(
             "gamja-orphan-gc",
             cluster,
-            store,
+            budget,
             ORPHAN_GC_STATE_BYTES,
             interval,
             |cluster| {
