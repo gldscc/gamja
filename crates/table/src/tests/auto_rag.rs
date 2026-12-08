@@ -732,3 +732,209 @@ fn auto_rag_metadata_mutations_invoke_bridge_and_fail_closed_when_fenced() -> Re
     assert!(healthy.get_policy(&pol2.policy_id)?.is_none());
     Ok(())
 }
+
+#[test]
+fn process_event_for_policy_scopes_strictly_to_target_policy() -> Result<()> {
+    let (_d, _s, engine) = temp_engine("rag-policy-scoped.img")?;
+    let pol_a = mk_pol(
+        "pol-a",
+        "kb",
+        "docs/",
+        "rag_scoped_a",
+        64,
+        8,
+        Some(EmbedEndpointConfig {
+            endpoint_url: "http://127.0.0.1:18081/v1/embeddings".into(),
+            model: "model-a".into(),
+            api_key: None,
+            dimensions: 4,
+            allow_local_loopback: true,
+        }),
+    );
+    let pol_b = mk_pol(
+        "pol-b",
+        "kb",
+        "docs/",
+        "rag_scoped_b",
+        64,
+        8,
+        Some(EmbedEndpointConfig {
+            endpoint_url: "http://127.0.0.1:18082/v1/embeddings".into(),
+            model: "model-b".into(),
+            api_key: None,
+            dimensions: 3,
+            allow_local_loopback: true,
+        }),
+    );
+    let pol_zero = mk_pol("pol-zero", "kb", "docs/", "rag_scoped_zero", 64, 8, None);
+    let pol_other = mk_pol("pol-other", "kb", "other/", "rag_scoped_other", 64, 8, None);
+
+    ensure_rag_table(&engine, TableId(861), &pol_a)?;
+    ensure_rag_table(&engine, TableId(862), &pol_b)?;
+    ensure_rag_table(&engine, TableId(863), &pol_zero)?;
+    ensure_rag_table(&engine, TableId(864), &pol_other)?;
+
+    let emb_a = Arc::new(MockEmbedder::new(4, false));
+    let emb_b = Arc::new(MockEmbedder::new(3, false));
+    let worker_a = AutoRagWorker::new(engine.clone(), emb_a.clone());
+    let worker_b = AutoRagWorker::new(engine.clone(), emb_b.clone());
+    let worker_zero = AutoRagWorker::zero_egress(engine.clone());
+
+    worker_zero.upsert_policy(&pol_a)?;
+    worker_zero.upsert_policy(&pol_b)?;
+    worker_zero.upsert_policy(&pol_zero)?;
+    worker_zero.upsert_policy(&pol_other)?;
+
+    let evt = contracts::auto_rag::AutoRagObjectEvent::from_cloud_event(
+        &s3_ev(
+            "evt-scoped-1",
+            "object.put",
+            1_700_000_070_000,
+            "kb",
+            "docs/spec.md",
+            Some("et-scoped"),
+        ),
+        Some(b"# Spec\nPolicy-scoped Auto-RAG indexing test document.".to_vec()),
+    )?;
+
+    // Non-matching policy returns Ok(None) and invokes zero embeddings.
+    assert!(
+        worker_a
+            .process_event_for_policy(&pol_other, &evt)?
+            .is_none()
+    );
+    assert_eq!(emb_a.2.load(Ordering::Relaxed), 0);
+
+    // Processing pol_a with worker_a touches ONLY pol_a (never pol_b or pol_zero).
+    let out_a = worker_a
+        .process_event_for_policy(&pol_a, &evt)?
+        .expect("matching pol_a outcome");
+    assert!(out_a.succeeded && out_a.indexed_chunks >= 1);
+    assert_eq!(out_a.policy_id, "pol-a");
+    assert!(emb_a.2.load(Ordering::Relaxed) >= 1);
+    assert_eq!(emb_b.2.load(Ordering::Relaxed), 0);
+    assert_eq!(worker_zero.stats("pol-a")?.indexed_objects, 1);
+    assert_eq!(worker_zero.stats("pol-b")?.indexed_objects, 0);
+    assert_eq!(worker_zero.stats("pol-zero")?.indexed_objects, 0);
+
+    // Processing pol_b with worker_b touches ONLY pol_b with 3-dim embeddings.
+    let out_b = worker_b
+        .process_event_for_policy(&pol_b, &evt)?
+        .expect("matching pol_b outcome");
+    assert!(out_b.succeeded && out_b.indexed_chunks >= 1);
+    assert_eq!(out_b.policy_id, "pol-b");
+    assert!(emb_b.2.load(Ordering::Relaxed) >= 1);
+    assert_eq!(worker_zero.stats("pol-b")?.indexed_objects, 1);
+    assert_eq!(worker_zero.stats("pol-zero")?.indexed_objects, 0);
+
+    // Processing pol_zero with zero-egress worker succeeds without calling any dense embedder.
+    let emb_a_before = emb_a.2.load(Ordering::Relaxed);
+    let emb_b_before = emb_b.2.load(Ordering::Relaxed);
+    let out_zero = worker_zero
+        .process_event_for_policy(&pol_zero, &evt)?
+        .expect("matching pol_zero outcome");
+    assert!(out_zero.succeeded && out_zero.indexed_chunks >= 1);
+    assert_eq!(emb_a.2.load(Ordering::Relaxed), emb_a_before);
+    assert_eq!(emb_b.2.load(Ordering::Relaxed), emb_b_before);
+    assert_eq!(worker_zero.stats("pol-zero")?.indexed_objects, 1);
+    Ok(())
+}
+
+struct FixedErrorEmbedder {
+    superseded: bool,
+}
+
+impl ChunkEmbedder for FixedErrorEmbedder {
+    fn embed_batch(&self, _texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        if self.superseded {
+            Err(crate::auto_rag::PolicyRevisionSuperseded.into_error())
+        } else {
+            Err(Error::conflict("ordinary storage conflict"))
+        }
+    }
+}
+
+#[test]
+fn ordinary_conflict_error_still_records_dlq_and_retry_count() -> Result<()> {
+    let (_d, _s, engine) = temp_engine("rag-ordinary-conflict.img")?;
+    let pol = mk_pol(
+        "pol-conflict",
+        "kb",
+        "docs/",
+        "rag_conflict_tbl",
+        64,
+        8,
+        Some(EmbedEndpointConfig {
+            endpoint_url: "http://127.0.0.1:18089/v1/embeddings".into(),
+            model: "model-conflict".into(),
+            api_key: None,
+            dimensions: 4,
+            allow_local_loopback: true,
+        }),
+    );
+    ensure_rag_table(&engine, TableId(869), &pol)?;
+
+    let conflict_worker = AutoRagWorker::new(
+        engine.clone(),
+        Arc::new(FixedErrorEmbedder { superseded: false }),
+    );
+    conflict_worker.upsert_policy(&pol)?;
+
+    let evt = contracts::auto_rag::AutoRagObjectEvent::from_cloud_event(
+        &s3_ev(
+            "evt-conflict-1",
+            "object.put",
+            1_700_000_080_000,
+            "kb",
+            "docs/conflict.md",
+            Some("et-conflict"),
+        ),
+        Some(b"# Conflict\nOrdinary Error::Conflict must land in DLQ.".to_vec()),
+    )?;
+
+    // 1. Ordinary Error::Conflict records DLQ entry and increments failed_events / dlq_count.
+    let outcome = conflict_worker
+        .process_event_for_policy(&pol, &evt)?
+        .expect("matching policy outcome");
+    assert!(!outcome.succeeded);
+    assert!(outcome.dlq_entry_id.is_some());
+    assert!(
+        outcome
+            .error
+            .as_deref()
+            .is_some_and(|msg| msg.contains("ordinary storage conflict"))
+    );
+    let stats = conflict_worker.stats("pol-conflict")?;
+    assert_eq!(stats.failed_events, 1);
+    assert_eq!(stats.dlq_count, 1);
+    let dlq = conflict_worker.list_dlq(Some("pol-conflict"))?;
+    assert_eq!(dlq.len(), 1);
+    assert_eq!(dlq[0].retry_count, 0);
+
+    // 2. Replaying DLQ under ordinary Error::Conflict updates retry_count and keeps entry in DLQ.
+    let rep = conflict_worker.replay_dlq(Some("pol-conflict"), 10)?;
+    assert_eq!(rep.attempted, 1);
+    assert_eq!(rep.recovered, 0);
+    assert_eq!(rep.still_failing, 1);
+    let dlq_after = conflict_worker.list_dlq(Some("pol-conflict"))?;
+    assert_eq!(dlq_after.len(), 1);
+    assert_eq!(dlq_after[0].retry_count, 1);
+
+    // 3. PolicyRevisionSuperseded propagates without adding DLQ entries or mutating retry_count.
+    let superseded_worker =
+        AutoRagWorker::new(engine, Arc::new(FixedErrorEmbedder { superseded: true }));
+    let sup_res = superseded_worker.process_event_for_policy(&pol, &evt);
+    assert!(matches!(
+        sup_res,
+        Err(ref err) if crate::auto_rag::PolicyRevisionSuperseded::is_err(err)
+    ));
+    let sup_rep = superseded_worker.replay_dlq(Some("pol-conflict"), 10);
+    assert!(matches!(
+        sup_rep,
+        Err(ref err) if crate::auto_rag::PolicyRevisionSuperseded::is_err(err)
+    ));
+    let dlq_final = superseded_worker.list_dlq(Some("pol-conflict"))?;
+    assert_eq!(dlq_final.len(), 1);
+    assert_eq!(dlq_final[0].retry_count, 1);
+    Ok(())
+}

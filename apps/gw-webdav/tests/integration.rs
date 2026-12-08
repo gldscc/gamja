@@ -106,6 +106,7 @@ async fn webdav_remote_storage_and_gateway_serve_over_remote_agent() -> Result<(
         revision: 1,
         slot: 1,
         read_only: false,
+        creation_token: None,
     };
     let files = Arc::new(
         MemFiles::new(30)
@@ -269,6 +270,7 @@ async fn webdav_gateway_role_first_jwt_isolates_tenant_shares_via_principal_tag(
         revision: 1,
         slot: 1,
         read_only: false,
+        creation_token: None,
     };
     let beta_share = Container {
         kind: ContainerKind::Share,
@@ -278,6 +280,7 @@ async fn webdav_gateway_role_first_jwt_isolates_tenant_shares_via_principal_tag(
         revision: 1,
         slot: 1,
         read_only: false,
+        creation_token: None,
     };
     let mem_tables = Arc::new(MemTable::new());
     let svcs = MultiplexServices::default()
@@ -441,6 +444,7 @@ async fn webdav_gateway_syncs_quarantine_from_agent_and_rejects_writes_with_403(
         revision: 1,
         slot: 1,
         read_only: false,
+        creation_token: None,
     };
     let files = Arc::new(
         MemFiles::new(31)

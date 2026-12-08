@@ -122,6 +122,7 @@ fn device_drain_and_remove_validate_device_and_evacuate_extents() -> Result<()> 
                 uid: None,
                 gid: None,
                 mode: None,
+                creation_token: None,
             })?
             .dataset,
     );

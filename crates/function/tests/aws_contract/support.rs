@@ -626,7 +626,7 @@ impl Harness {
     }
 
     pub async fn send(&self, req: LambdaHttpRequest) -> LambdaHttpResponse {
-        dispatch(&self.service, &req, NS, |_| async { Ok(()) }).await
+        dispatch(&self.service, &req, NS, None, |_| async { Ok(()) }).await
     }
 
     /// Send a JSON request and return the body, asserting the status.

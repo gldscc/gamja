@@ -5,6 +5,8 @@
 mod async_invoke;
 #[path = "e2e_lambda/defenses.rs"]
 mod defenses;
+#[path = "e2e_lambda/s3_code.rs"]
+mod s3_code;
 #[path = "e2e_lambda/support.rs"]
 mod support;
 

@@ -235,7 +235,7 @@ fn unknown_operations_are_not_found() {
 async fn denied_requests_never_execute() {
     let h = Harness::new();
     let req = request(Method::POST, FUNCTIONS, create_body("fn", "v1"));
-    let response = dispatch(&h.service, &req, NS, |authz| async move {
+    let response = dispatch(&h.service, &req, NS, None, |authz| async move {
         assert_eq!(authz.pass_role_arn.as_deref(), Some(ROLE));
         Err(LambdaError::AccessDenied("not authorized".into()))
     })

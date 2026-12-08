@@ -108,6 +108,7 @@ mod tests {
                 revision: 1,
                 slot: i as u32,
                 read_only: false,
+                creation_token: None,
             })
             .collect();
         cache.record_containers(Kind::Share, &containers);

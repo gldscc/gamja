@@ -26,6 +26,7 @@ mod tests {
                 revision: 1,
                 slot: 1,
                 read_only: false,
+                creation_token: None,
             }])
         }
         fn enter(&self, _: DatasetId) -> Result<Box<dyn Send + Sync>> {

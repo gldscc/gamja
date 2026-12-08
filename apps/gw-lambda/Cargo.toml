@@ -13,10 +13,12 @@ function = { path = "../../crates/function" }
 model = { path = "../../crates/model" }
 streaming = { path = "../../crates/streaming", features = ["http"] }
 transport = { path = "../../crates/transport" }
+async-trait.workspace = true
 bytes.workspace = true
 http.workspace = true
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["http1", "server"] }
+parking_lot.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 tokio = { workspace = true, features = ["fs", "rt", "net", "time", "signal", "sync", "macros"] }

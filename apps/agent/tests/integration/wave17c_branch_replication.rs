@@ -119,6 +119,7 @@ fn wave17c_k4_branched_s3_overlays_replicate_via_kv_durability_and_survive_failo
             uid: None,
             gid: None,
             mode: None,
+            creation_token: None,
         })?;
         let ds = DatasetId(created.dataset);
         let shard = p_router.shard_for_dataset_healthy(ds)?.shard_id;

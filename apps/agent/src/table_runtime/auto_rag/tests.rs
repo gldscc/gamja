@@ -1,0 +1,1031 @@
+use super::{AutoRagObjectReader, AutoRagRuntime};
+use crate::table_runtime::{TableRuntime, TableRuntimeConfig};
+use contracts::{
+    SecretString,
+    auto_rag::{AutoRagPolicy, CreateAutoRagPolicyReq, EmbedEndpointConfig},
+    events::{CloudEvent, EventSeverity},
+    replication::ReplicaGroupId,
+    table::{AttributeValue, KeyCondition, PartitionId, QueryReq, TableId, TablePort},
+};
+use model::{DatasetId, Result};
+use parking_lot::Mutex;
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    io::{Read, Write},
+    net::{SocketAddr, TcpListener, TcpStream},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    thread::JoinHandle,
+    time::Duration,
+};
+use table::auto_rag::object_partition_key;
+use volume::Limits;
+
+#[derive(Clone, Debug)]
+struct RecordedEmbedReq {
+    auth_header: Option<String>,
+    model: String,
+    dimensions: usize,
+    inputs: Vec<String>,
+}
+
+struct MockEmbedServer {
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    fail_http_503: Arc<AtomicBool>,
+    requests: Arc<Mutex<Vec<RecordedEmbedReq>>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl MockEmbedServer {
+    fn start(fixed_vector: Vec<f32>, fail_http_503: bool) -> Self {
+        Self::start_with_hook(fixed_vector, fail_http_503, None)
+    }
+
+    fn start_with_hook(
+        fixed_vector: Vec<f32>,
+        fail_http_503: bool,
+        on_request: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback embed mock");
+        let addr = listener.local_addr().expect("local addr");
+        let stop = Arc::new(AtomicBool::new(false));
+        let fail_flag = Arc::new(AtomicBool::new(fail_http_503));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+
+        let stop_bg = Arc::clone(&stop);
+        let fail_bg = Arc::clone(&fail_flag);
+        let reqs_bg = Arc::clone(&requests);
+        let thread = std::thread::spawn(move || {
+            for incoming in listener.incoming() {
+                if stop_bg.load(Ordering::Acquire) {
+                    break;
+                }
+                let Ok(mut stream) = incoming else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                handle_embed_conn(
+                    &mut stream,
+                    &fixed_vector,
+                    &fail_bg,
+                    &reqs_bg,
+                    on_request.as_deref(),
+                );
+            }
+        });
+        Self {
+            addr,
+            stop,
+            fail_http_503: fail_flag,
+            requests,
+            thread: Some(thread),
+        }
+    }
+
+    fn url(&self) -> String {
+        format!("http://{}/v1/embeddings", self.addr)
+    }
+
+    fn recorded(&self) -> Vec<RecordedEmbedReq> {
+        self.requests.lock().clone()
+    }
+
+    fn set_fail_503(&self, fail: bool) {
+        self.fail_http_503.store(fail, Ordering::Release);
+    }
+}
+
+impl Drop for MockEmbedServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = TcpStream::connect(self.addr);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn handle_embed_conn(
+    stream: &mut TcpStream,
+    fixed_vector: &[f32],
+    fail_http_503: &AtomicBool,
+    requests: &Mutex<Vec<RecordedEmbedReq>>,
+    on_request: Option<&(dyn Fn() + Send + Sync)>,
+) {
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 4096];
+    let mut header_end = None;
+    let mut content_len = 0usize;
+    while let Ok(n) = stream.read(&mut buf) {
+        if n == 0 {
+            break;
+        }
+        raw.extend_from_slice(&buf[..n]);
+        if header_end.is_none()
+            && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+        {
+            header_end = Some(pos + 4);
+            content_len = String::from_utf8_lossy(&raw[..pos])
+                .split("\r\n")
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+        }
+        if header_end.is_some_and(|e| raw.len() >= e + content_len) {
+            break;
+        }
+    }
+    let Some(end) = header_end else {
+        return;
+    };
+    let head = String::from_utf8_lossy(&raw[..end - 4]);
+    let auth_header = head.split("\r\n").find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        k.eq_ignore_ascii_case("authorization")
+            .then(|| v.trim().to_owned())
+    });
+    let body_bytes = &raw[end..raw.len().min(end + content_len)];
+    let parsed: Value = serde_json::from_slice(body_bytes).unwrap_or_else(|_| json!({}));
+    let model = parsed
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let dimensions = parsed
+        .get("dimensions")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    let inputs: Vec<String> = parsed
+        .get("input")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    requests.lock().push(RecordedEmbedReq {
+        auth_header,
+        model,
+        dimensions,
+        inputs: inputs.clone(),
+    });
+    if let Some(hook) = on_request {
+        hook();
+    }
+
+    if fail_http_503.load(Ordering::Acquire) {
+        let body = r#"{"error":"embedder unavailable"}"#;
+        let _ = write!(
+            stream,
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.flush();
+        return;
+    }
+
+    let data: Vec<Value> = inputs
+        .iter()
+        .enumerate()
+        .map(|(idx, _)| json!({"index": idx, "embedding": fixed_vector}))
+        .collect();
+    let body = serde_json::to_string(&json!({"data": data})).expect("serialize embed response");
+    let _ = write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.flush();
+}
+
+struct CountingObjectReader {
+    payload: Vec<u8>,
+    reads: AtomicUsize,
+}
+
+impl CountingObjectReader {
+    fn new(payload: &[u8]) -> Self {
+        Self {
+            payload: payload.to_vec(),
+            reads: AtomicUsize::new(0),
+        }
+    }
+
+    fn read_count(&self) -> usize {
+        self.reads.load(Ordering::Acquire)
+    }
+}
+
+impl AutoRagObjectReader for CountingObjectReader {
+    fn read_object(
+        &self,
+        _bucket: &str,
+        _object_key: &str,
+        _dataset_hint: Option<DatasetId>,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>> {
+        self.reads.fetch_add(1, Ordering::AcqRel);
+        if (self.payload.len() as u64) > max_bytes {
+            return Err(model::Error::InvalidArgument(
+                "payload exceeds max_bytes".into(),
+            ));
+        }
+        Ok(self.payload.clone())
+    }
+}
+
+fn open_test_runtime() -> Result<(
+    tempfile::TempDir,
+    Arc<pool::approval::Owner>,
+    Arc<TableRuntime>,
+)> {
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("auto-rag-runtime-test.img");
+    drop(pool::Pool::create_image(&img, 32 << 20, Limits::default())?);
+    let owner = Arc::new(pool::approval::Owner::open_for_serving(
+        &[img],
+        None,
+        Limits::default(),
+    )?);
+    let cfg = TableRuntimeConfig {
+        partition_id: PartitionId(1),
+        group_id: ReplicaGroupId([9; 16]),
+        ..TableRuntimeConfig::default()
+    };
+    let tr = TableRuntime::open(owner.raw_store(), owner.runtime().clone(), cfg)?;
+    Ok((dir, owner, tr))
+}
+
+fn mk_policy(
+    id: &str,
+    prefix: &str,
+    target_table: &str,
+    dense: Option<EmbedEndpointConfig>,
+) -> AutoRagPolicy {
+    CreateAutoRagPolicyReq {
+        policy_id: id.into(),
+        source_bucket: "kb".into(),
+        prefix_filter: prefix.into(),
+        target_table: target_table.into(),
+        vector_index_name: dense.as_ref().map(|_| "rag_vec".into()),
+        sparse_index_name: Some("rag_bm25".into()),
+        chunk_tokens: 64,
+        chunk_overlap: 8,
+        sparse_bm25: true,
+        dense_embed: dense,
+        max_object_bytes: 1 << 20,
+        enabled: true,
+    }
+    .into_policy(1_700_000_000_000)
+    .expect("valid policy")
+}
+
+fn mk_event(id: &str, event_type: &str, ts: u64, key: &str) -> CloudEvent {
+    CloudEvent::new(
+        id,
+        "gamja/gw-s3",
+        event_type,
+        ts,
+        format!("kb/{key}"),
+        EventSeverity::Info,
+        json!({
+            "bucket": "kb",
+            "key": key,
+            "etag": "etag-multi-1",
+            "content_type": "text/markdown"
+        }),
+    )
+}
+
+fn query_chunks(
+    tr: &TableRuntime,
+    table_id: TableId,
+    bucket: &str,
+    key: &str,
+) -> Result<Vec<contracts::table::Item>> {
+    let pk = object_partition_key(bucket, key);
+    let resp = tr.query(&QueryReq {
+        table_id,
+        index_name: None,
+        key_condition: KeyCondition {
+            expression: "#pk = :pk".into(),
+            expr_attr_names: BTreeMap::from([("#pk".into(), "pk".into())]),
+            expr_attr_values: BTreeMap::from([(":pk".into(), AttributeValue::S(pk))]),
+        },
+        filter: None,
+        projection_expr: None,
+        expr_attr_names: BTreeMap::new(),
+        consistent_read: true,
+        scan_index_forward: true,
+        limit: 64,
+        exclusive_start_key: None,
+    })?;
+    Ok(resp.items)
+}
+
+#[test]
+fn multi_policy_event_honors_per_policy_embedder_and_zero_egress_isolation() -> Result<()> {
+    let (_dir, _owner, tr) = open_test_runtime()?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let rag: &Arc<AutoRagRuntime> = tr.auto_rag();
+    rag.attach_tokio_handle(rt.handle().clone());
+
+    let vec_a = vec![0.5, 0.5, 0.5, 0.5];
+    let vec_b = vec![0.0, 1.0, 0.0];
+    let srv_a = MockEmbedServer::start(vec_a.clone(), false);
+    let srv_b = MockEmbedServer::start(vec_b.clone(), false);
+
+    let reader = Arc::new(CountingObjectReader::new(
+        b"# Multi-Policy Auto-RAG\nEach policy must use only its own configured embedding endpoint.",
+    ));
+    rag.attach_object_reader(reader.clone());
+
+    let pol_a = mk_policy(
+        "pol-dense-a",
+        "docs/",
+        "rag_multi_a",
+        Some(EmbedEndpointConfig {
+            endpoint_url: srv_a.url(),
+            model: "embed-model-a".into(),
+            api_key: Some(SecretString::from("key-a")),
+            dimensions: 4,
+            allow_local_loopback: true,
+        }),
+    );
+    let pol_b = mk_policy(
+        "pol-dense-b",
+        "docs/",
+        "rag_multi_b",
+        Some(EmbedEndpointConfig {
+            endpoint_url: srv_b.url(),
+            model: "embed-model-b".into(),
+            api_key: Some(SecretString::from("key-b")),
+            dimensions: 3,
+            allow_local_loopback: true,
+        }),
+    );
+    let pol_zero = mk_policy("pol-zero-egress", "docs/", "rag_multi_zero", None);
+    let pol_other = mk_policy(
+        "pol-unmatched",
+        "other/",
+        "rag_multi_other",
+        Some(EmbedEndpointConfig {
+            endpoint_url: srv_a.url(),
+            model: "embed-model-unmatched".into(),
+            api_key: Some(SecretString::from("key-other")),
+            dimensions: 4,
+            allow_local_loopback: true,
+        }),
+    );
+
+    let tid_a = TableId(9101);
+    let tid_b = TableId(9102);
+    let tid_zero = TableId(9103);
+    let tid_other = TableId(9104);
+    rag.ensure_table(tid_a, &pol_a)?;
+    rag.ensure_table(tid_b, &pol_b)?;
+    rag.ensure_table(tid_zero, &pol_zero)?;
+    rag.ensure_table(tid_other, &pol_other)?;
+    rag.upsert_policy(&pol_a)?;
+    rag.upsert_policy(&pol_b)?;
+    rag.upsert_policy(&pol_zero)?;
+    rag.upsert_policy(&pol_other)?;
+
+    assert!(rag.enqueue_cloud_event(
+        mk_event(
+            "evt-put-1",
+            "io.gamja.storage.object.put",
+            1_700_000_001_000,
+            "docs/guide.md"
+        ),
+        None,
+    )?);
+    assert_eq!(rag.drain_pending()?, 1);
+
+    // Payload fetched once and shared across all 3 matching policies.
+    assert_eq!(reader.read_count(), 1);
+
+    // Server A was called strictly for pol-dense-a.
+    let reqs_a = srv_a.recorded();
+    assert_eq!(reqs_a.len(), 1);
+    assert_eq!(reqs_a[0].model, "embed-model-a");
+    assert_eq!(reqs_a[0].dimensions, 4);
+    assert_eq!(reqs_a[0].auth_header.as_deref(), Some("Bearer key-a"));
+    assert!(!reqs_a[0].inputs.is_empty());
+
+    // Server B was called strictly for pol-dense-b.
+    let reqs_b = srv_b.recorded();
+    assert_eq!(reqs_b.len(), 1);
+    assert_eq!(reqs_b[0].model, "embed-model-b");
+    assert_eq!(reqs_b[0].dimensions, 3);
+    assert_eq!(reqs_b[0].auth_header.as_deref(), Some("Bearer key-b"));
+    assert!(!reqs_b[0].inputs.is_empty());
+
+    // Verify each target table received only its own policy's chunks & vectors.
+    let items_a = query_chunks(&tr, tid_a, "kb", "docs/guide.md")?;
+    assert!(!items_a.is_empty());
+    for item in &items_a {
+        assert_eq!(
+            item.get("policy_id"),
+            Some(&AttributeValue::S("pol-dense-a".into()))
+        );
+        assert_eq!(item.get("emb"), Some(&AttributeValue::V(vec_a.clone())));
+    }
+
+    let items_b = query_chunks(&tr, tid_b, "kb", "docs/guide.md")?;
+    assert!(!items_b.is_empty());
+    for item in &items_b {
+        assert_eq!(
+            item.get("policy_id"),
+            Some(&AttributeValue::S("pol-dense-b".into()))
+        );
+        assert_eq!(item.get("emb"), Some(&AttributeValue::V(vec_b.clone())));
+    }
+
+    let items_zero = query_chunks(&tr, tid_zero, "kb", "docs/guide.md")?;
+    assert!(!items_zero.is_empty());
+    for item in &items_zero {
+        assert_eq!(
+            item.get("policy_id"),
+            Some(&AttributeValue::S("pol-zero-egress".into()))
+        );
+        assert!(
+            !item.contains_key("emb"),
+            "zero-egress policy must not store dense vectors"
+        );
+    }
+
+    assert!(query_chunks(&tr, tid_other, "kb", "docs/guide.md")?.is_empty());
+    assert_eq!(rag.stats("pol-dense-a")?.indexed_objects, 1);
+    assert_eq!(rag.stats("pol-dense-b")?.indexed_objects, 1);
+    assert_eq!(rag.stats("pol-zero-egress")?.indexed_objects, 1);
+    assert_eq!(rag.stats("pol-unmatched")?.indexed_objects, 0);
+    assert_eq!(rag.queue_stats().processed_events_total, 1);
+    assert_eq!(rag.queue_stats().failed_events_total, 0);
+
+    // Delete cleans up all 3 matching tables without invoking either embedding server.
+    assert!(rag.enqueue_cloud_event(
+        mk_event(
+            "evt-del-1",
+            "io.gamja.storage.object.delete",
+            1_700_000_002_000,
+            "docs/guide.md",
+        ),
+        None,
+    )?);
+    assert_eq!(rag.drain_pending()?, 1);
+    assert_eq!(srv_a.recorded().len(), 1);
+    assert_eq!(srv_b.recorded().len(), 1);
+    assert!(query_chunks(&tr, tid_a, "kb", "docs/guide.md")?.is_empty());
+    assert!(query_chunks(&tr, tid_b, "kb", "docs/guide.md")?.is_empty());
+    assert!(query_chunks(&tr, tid_zero, "kb", "docs/guide.md")?.is_empty());
+    assert_eq!(rag.stats("pol-dense-a")?.deleted_objects, 1);
+    assert_eq!(rag.stats("pol-dense-b")?.deleted_objects, 1);
+    assert_eq!(rag.stats("pol-zero-egress")?.deleted_objects, 1);
+    Ok(())
+}
+
+#[test]
+fn multi_policy_partial_embedder_failure_isolates_dlq_and_preserves_other_policies() -> Result<()> {
+    let (_dir, _owner, tr) = open_test_runtime()?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let rag: &Arc<AutoRagRuntime> = tr.auto_rag();
+
+    let vec_ok = vec![1.0, 0.0];
+    let srv_flaky = MockEmbedServer::start(vec_ok.clone(), true);
+
+    let pol_dense = mk_policy(
+        "pol-flaky-dense",
+        "docs/",
+        "rag_partial_dense",
+        Some(EmbedEndpointConfig {
+            endpoint_url: srv_flaky.url(),
+            model: "embed-flaky".into(),
+            api_key: None,
+            dimensions: 2,
+            allow_local_loopback: true,
+        }),
+    );
+    let pol_zero = mk_policy("pol-safe-zero", "docs/", "rag_partial_zero", None);
+
+    let tid_dense = TableId(9111);
+    let tid_zero = TableId(9112);
+    rag.ensure_table(tid_dense, &pol_dense)?;
+    rag.ensure_table(tid_zero, &pol_zero)?;
+    rag.upsert_policy(&pol_dense)?;
+    rag.upsert_policy(&pol_zero)?;
+
+    // 1. Even with Tokio handle detached (worker_for_policy fails for dense policy),
+    //    the matching zero-egress policy still succeeds while dense policy lands in DLQ.
+    let payload =
+        b"# Resilience\nZero-egress policy stays healthy when dense setup fails.".to_vec();
+    assert!(rag.enqueue_cloud_event(
+        mk_event(
+            "evt-no-rt",
+            "io.gamja.storage.object.put",
+            1_700_000_010_000,
+            "docs/resilience.md",
+        ),
+        Some(payload.clone()),
+    )?);
+    assert_eq!(rag.drain_pending()?, 1);
+
+    assert_eq!(rag.stats("pol-safe-zero")?.indexed_objects, 1);
+    assert_eq!(rag.stats("pol-safe-zero")?.dlq_count, 0);
+    assert_eq!(rag.stats("pol-flaky-dense")?.indexed_objects, 0);
+    assert_eq!(rag.stats("pol-flaky-dense")?.failed_events, 1);
+    assert_eq!(rag.stats("pol-flaky-dense")?.dlq_count, 1);
+    assert_eq!(rag.queue_stats().failed_events_total, 1);
+    assert!(srv_flaky.recorded().is_empty());
+
+    // 2. Attach Tokio handle while embedder still returns HTTP 503 -> DLQ replay stays failing.
+    rag.attach_tokio_handle(rt.handle().clone());
+    let rep_fail = rag.replay_dlq(Some("pol-flaky-dense"), 10)?;
+    assert_eq!(rep_fail.attempted, 1);
+    assert_eq!(rep_fail.recovered, 0);
+    assert_eq!(rep_fail.still_failing, 1);
+    assert_eq!(srv_flaky.recorded().len(), 1);
+
+    // 3. Heal embedder -> DLQ replay recovers pol-flaky-dense and writes its vectors.
+    srv_flaky.set_fail_503(false);
+    let rep_ok = rag.replay_dlq(Some("pol-flaky-dense"), 10)?;
+    assert_eq!(rep_ok.attempted, 1);
+    assert_eq!(rep_ok.recovered, 1);
+    assert_eq!(rep_ok.still_failing, 0);
+    assert_eq!(rag.stats("pol-flaky-dense")?.indexed_objects, 1);
+    assert_eq!(rag.stats("pol-flaky-dense")?.dlq_count, 0);
+    let items = query_chunks(&tr, tid_dense, "kb", "docs/resilience.md")?;
+    assert!(!items.is_empty());
+    assert_eq!(items[0].get("emb"), Some(&AttributeValue::V(vec_ok)));
+    Ok(())
+}
+
+struct HookedObjectReader {
+    payload: Vec<u8>,
+    on_read: Box<dyn Fn() + Send + Sync>,
+}
+
+impl AutoRagObjectReader for HookedObjectReader {
+    fn read_object(
+        &self,
+        _bucket: &str,
+        _object_key: &str,
+        _dataset_hint: Option<DatasetId>,
+        _max_bytes: u64,
+    ) -> Result<Vec<u8>> {
+        (self.on_read)();
+        Ok(self.payload.clone())
+    }
+}
+
+#[test]
+fn policy_updated_to_zero_egress_or_deleted_during_shared_fetch_blocks_stale_egress() -> Result<()>
+{
+    let (_dir, _owner, tr) = open_test_runtime()?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let rag: &Arc<AutoRagRuntime> = tr.auto_rag();
+    rag.attach_tokio_handle(rt.handle().clone());
+
+    let vec_stay = vec![0.6, 0.8];
+    let srv_stay = MockEmbedServer::start(vec_stay.clone(), false);
+    let srv_zero = MockEmbedServer::start(vec![1.0, 0.0], false);
+    let srv_del = MockEmbedServer::start(vec![0.0, 1.0], false);
+
+    let pol_stay = mk_policy(
+        "pol-1-stay",
+        "docs/",
+        "rag_fetch_stay",
+        Some(EmbedEndpointConfig {
+            endpoint_url: srv_stay.url(),
+            model: "embed-stay".into(),
+            api_key: None,
+            dimensions: 2,
+            allow_local_loopback: true,
+        }),
+    );
+    let pol_to_zero = mk_policy(
+        "pol-2-to-zero",
+        "docs/",
+        "rag_fetch_zero",
+        Some(EmbedEndpointConfig {
+            endpoint_url: srv_zero.url(),
+            model: "embed-stale-zero".into(),
+            api_key: None,
+            dimensions: 2,
+            allow_local_loopback: true,
+        }),
+    );
+    let pol_to_del = mk_policy(
+        "pol-3-to-del",
+        "docs/",
+        "rag_fetch_del",
+        Some(EmbedEndpointConfig {
+            endpoint_url: srv_del.url(),
+            model: "embed-stale-del".into(),
+            api_key: None,
+            dimensions: 2,
+            allow_local_loopback: true,
+        }),
+    );
+
+    let tid_stay = TableId(9121);
+    let tid_zero = TableId(9122);
+    let tid_del = TableId(9123);
+    rag.ensure_table(tid_stay, &pol_stay)?;
+    rag.ensure_table(tid_zero, &pol_to_zero)?;
+    rag.ensure_table(tid_del, &pol_to_del)?;
+    rag.upsert_policy(&pol_stay)?;
+    rag.upsert_policy(&pol_to_zero)?;
+    rag.upsert_policy(&pol_to_del)?;
+
+    let rag_hook = Arc::clone(rag);
+    let updated_zero = mk_policy("pol-2-to-zero", "docs/", "rag_fetch_zero", None);
+    rag.attach_object_reader(Arc::new(HookedObjectReader {
+        payload: b"# Fetch Race\nPolicy switched to zero-egress or deleted during fetch.".to_vec(),
+        on_read: Box::new(move || {
+            rag_hook
+                .upsert_policy(&updated_zero)
+                .expect("update pol-2-to-zero to zero-egress during fetch");
+            rag_hook
+                .delete_policy("pol-3-to-del")
+                .expect("delete pol-3-to-del during fetch");
+        }),
+    }));
+
+    assert!(rag.enqueue_cloud_event(
+        mk_event(
+            "evt-fetch-race",
+            "io.gamja.storage.object.put",
+            1_700_000_020_000,
+            "docs/fetch-race.md",
+        ),
+        None,
+    )?);
+    assert_eq!(rag.drain_pending()?, 1);
+
+    // Only pol-1-stay calls its dense endpoint; superseded dense endpoints receive 0 calls.
+    assert_eq!(srv_stay.recorded().len(), 1);
+    assert!(
+        srv_zero.recorded().is_empty(),
+        "policy updated to zero-egress during fetch must not call stale dense endpoint"
+    );
+    assert!(
+        srv_del.recorded().is_empty(),
+        "policy deleted during fetch must not call stale dense endpoint"
+    );
+
+    let items_stay = query_chunks(&tr, tid_stay, "kb", "docs/fetch-race.md")?;
+    assert!(!items_stay.is_empty());
+    assert_eq!(items_stay[0].get("emb"), Some(&AttributeValue::V(vec_stay)));
+
+    let items_zero = query_chunks(&tr, tid_zero, "kb", "docs/fetch-race.md")?;
+    assert!(!items_zero.is_empty());
+    assert!(
+        !items_zero[0].contains_key("emb"),
+        "updated zero-egress policy must not write dense vectors"
+    );
+
+    assert!(query_chunks(&tr, tid_del, "kb", "docs/fetch-race.md")?.is_empty());
+    assert!(rag.get_policy("pol-3-to-del")?.is_none());
+    assert!(rag.list_dlq(Some("pol-3-to-del"))?.is_empty());
+    Ok(())
+}
+
+fn wait_until_writer_parked_on_policy_gate(rag: &AutoRagRuntime) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while rag.policy_gate().try_read().is_some() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for policy mutation to park on policy_gate.write()"
+        );
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn policy_updated_to_zero_egress_at_dispatch_boundary_blocks_stale_egress() -> Result<()> {
+    let (_dir, _owner, tr) = open_test_runtime()?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let rag: &Arc<AutoRagRuntime> = tr.auto_rag();
+    rag.attach_tokio_handle(rt.handle().clone());
+
+    let vec_first = vec![0.8, 0.6];
+    let (req_arrived_tx, req_arrived_rx) = std::sync::mpsc::channel::<()>();
+    let (release_srv_tx, release_srv_rx) = std::sync::mpsc::channel::<()>();
+    let release_srv_rx = Mutex::new(release_srv_rx);
+    let srv_a = MockEmbedServer::start_with_hook(
+        vec_first.clone(),
+        false,
+        Some(Arc::new(move || {
+            let _ = req_arrived_tx.send(());
+            let _ = release_srv_rx.lock().recv();
+        })),
+    );
+    let srv_b = MockEmbedServer::start(vec![1.0, 0.0], false);
+
+    let pol_a = mk_policy(
+        "pol-a-first",
+        "docs/",
+        "rag_mid_a",
+        Some(EmbedEndpointConfig {
+            endpoint_url: srv_a.url(),
+            model: "embed-first".into(),
+            api_key: None,
+            dimensions: 2,
+            allow_local_loopback: true,
+        }),
+    );
+    let pol_b = mk_policy(
+        "pol-b-to-zero",
+        "docs/",
+        "rag_mid_b",
+        Some(EmbedEndpointConfig {
+            endpoint_url: srv_b.url(),
+            model: "embed-stale-b".into(),
+            api_key: None,
+            dimensions: 2,
+            allow_local_loopback: true,
+        }),
+    );
+
+    let tid_a = TableId(9131);
+    let tid_b = TableId(9132);
+    rag.ensure_table(tid_a, &pol_a)?;
+    rag.ensure_table(tid_b, &pol_b)?;
+    rag.upsert_policy(&pol_a)?;
+    rag.upsert_policy(&pol_b)?;
+
+    assert!(
+        rag.enqueue_cloud_event(
+            mk_event(
+                "evt-mid-loop-update",
+                "io.gamja.storage.object.put",
+                1_700_000_030_000,
+                "docs/mid-loop.md",
+            ),
+            Some(
+                b"# Mid-Loop Update\nEarlier policy embed serializes with concurrent policy update."
+                    .to_vec()
+            ),
+        )?
+    );
+
+    let rag_drain = Arc::clone(rag);
+    let drain_thread = std::thread::spawn(move || rag_drain.drain_pending());
+
+    // Wait until pol-a is actively inside PolicyFencedEmbedder::embed_batch holding policy_gate.read().
+    req_arrived_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("pol-a embed request should arrive at srv_a");
+    assert!(
+        rag.policy_gate().try_write().is_none(),
+        "policy_gate read guard must be held across outbound embed dispatch"
+    );
+
+    let (mut_done_tx, mut_done_rx) = std::sync::mpsc::channel::<()>();
+    let rag_mut = Arc::clone(rag);
+    let updated_b_zero = mk_policy("pol-b-to-zero", "docs/", "rag_mid_b", None);
+    let mut_thread = std::thread::spawn(move || {
+        rag_mut
+            .upsert_policy(&updated_b_zero)
+            .expect("update pol-b-to-zero to zero-egress");
+        let _ = mut_done_tx.send(());
+    });
+
+    // Deterministically prove upsert_policy is parked on policy_gate.write() before releasing srv_a.
+    wait_until_writer_parked_on_policy_gate(rag);
+    assert!(
+        mut_done_rx.try_recv().is_err(),
+        "policy update must stay blocked until in-flight authorized embed completes"
+    );
+
+    // Release srv_a: writer-preferring policy_gate hands write lock to upsert_policy before pol-b reads.
+    release_srv_tx.send(()).expect("release srv_a");
+    mut_done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("policy update completes once pol-a finishes");
+    mut_thread.join().expect("join mutation thread");
+    assert_eq!(drain_thread.join().expect("join drain thread")?, 1);
+
+    assert_eq!(srv_a.recorded().len(), 1);
+    assert!(
+        srv_b.recorded().is_empty(),
+        "pol-b updated to zero-egress at dispatch boundary must not call stale dense endpoint"
+    );
+
+    let items_a = query_chunks(&tr, tid_a, "kb", "docs/mid-loop.md")?;
+    assert!(!items_a.is_empty());
+    assert_eq!(items_a[0].get("emb"), Some(&AttributeValue::V(vec_first)));
+
+    let items_b = query_chunks(&tr, tid_b, "kb", "docs/mid-loop.md")?;
+    assert!(!items_b.is_empty());
+    assert!(
+        !items_b[0].contains_key("emb"),
+        "pol-b updated to zero-egress must not persist dense vectors"
+    );
+    Ok(())
+}
+
+#[test]
+fn policy_deleted_at_dispatch_boundary_blocks_stale_egress() -> Result<()> {
+    let (_dir, _owner, tr) = open_test_runtime()?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let rag: &Arc<AutoRagRuntime> = tr.auto_rag();
+    rag.attach_tokio_handle(rt.handle().clone());
+
+    let vec_first = vec![0.8, 0.6];
+    let (req_arrived_tx, req_arrived_rx) = std::sync::mpsc::channel::<()>();
+    let (release_srv_tx, release_srv_rx) = std::sync::mpsc::channel::<()>();
+    let release_srv_rx = Mutex::new(release_srv_rx);
+    let srv_a = MockEmbedServer::start_with_hook(
+        vec_first.clone(),
+        false,
+        Some(Arc::new(move || {
+            let _ = req_arrived_tx.send(());
+            let _ = release_srv_rx.lock().recv();
+        })),
+    );
+    let srv_c = MockEmbedServer::start(vec![0.0, 1.0], false);
+
+    let pol_a = mk_policy(
+        "pol-a-first",
+        "docs/",
+        "rag_del_a",
+        Some(EmbedEndpointConfig {
+            endpoint_url: srv_a.url(),
+            model: "embed-first".into(),
+            api_key: None,
+            dimensions: 2,
+            allow_local_loopback: true,
+        }),
+    );
+    let pol_c = mk_policy(
+        "pol-c-to-del",
+        "docs/",
+        "rag_del_c",
+        Some(EmbedEndpointConfig {
+            endpoint_url: srv_c.url(),
+            model: "embed-stale-c".into(),
+            api_key: None,
+            dimensions: 2,
+            allow_local_loopback: true,
+        }),
+    );
+
+    let tid_a = TableId(9135);
+    let tid_c = TableId(9136);
+    rag.ensure_table(tid_a, &pol_a)?;
+    rag.ensure_table(tid_c, &pol_c)?;
+    rag.upsert_policy(&pol_a)?;
+    rag.upsert_policy(&pol_c)?;
+
+    assert!(
+        rag.enqueue_cloud_event(
+            mk_event(
+                "evt-mid-loop-delete",
+                "io.gamja.storage.object.put",
+                1_700_000_035_000,
+                "docs/mid-loop-del.md",
+            ),
+            Some(
+                b"# Mid-Loop Delete\nEarlier policy embed serializes with concurrent policy delete."
+                    .to_vec()
+            ),
+        )?
+    );
+
+    let rag_drain = Arc::clone(rag);
+    let drain_thread = std::thread::spawn(move || rag_drain.drain_pending());
+
+    req_arrived_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("pol-a embed request should arrive at srv_a");
+    assert!(
+        rag.policy_gate().try_write().is_none(),
+        "policy_gate read guard must be held across outbound embed dispatch"
+    );
+
+    let (mut_done_tx, mut_done_rx) = std::sync::mpsc::channel::<()>();
+    let rag_mut = Arc::clone(rag);
+    let mut_thread = std::thread::spawn(move || {
+        rag_mut
+            .delete_policy("pol-c-to-del")
+            .expect("delete pol-c-to-del");
+        let _ = mut_done_tx.send(());
+    });
+
+    // Deterministically prove delete_policy is parked on policy_gate.write() before releasing srv_a.
+    wait_until_writer_parked_on_policy_gate(rag);
+    assert!(
+        mut_done_rx.try_recv().is_err(),
+        "policy delete must stay blocked until in-flight authorized embed completes"
+    );
+
+    // Release srv_a: writer-preferring policy_gate hands write lock to delete_policy before pol-c reads.
+    release_srv_tx.send(()).expect("release srv_a");
+    mut_done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("policy delete completes once pol-a finishes");
+    mut_thread.join().expect("join mutation thread");
+    assert_eq!(drain_thread.join().expect("join drain thread")?, 1);
+
+    assert_eq!(srv_a.recorded().len(), 1);
+    assert!(
+        srv_c.recorded().is_empty(),
+        "pol-c deleted at dispatch boundary must not call stale dense endpoint"
+    );
+
+    let items_a = query_chunks(&tr, tid_a, "kb", "docs/mid-loop-del.md")?;
+    assert!(!items_a.is_empty());
+    assert_eq!(items_a[0].get("emb"), Some(&AttributeValue::V(vec_first)));
+    assert!(query_chunks(&tr, tid_c, "kb", "docs/mid-loop-del.md")?.is_empty());
+    assert!(rag.get_policy("pol-c-to-del")?.is_none());
+    assert!(rag.list_dlq(Some("pol-c-to-del"))?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn revision_fence_blocks_superseded_embedder_before_egress() -> Result<()> {
+    let (_dir, _owner, tr) = open_test_runtime()?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let rag: &Arc<AutoRagRuntime> = tr.auto_rag();
+    rag.attach_tokio_handle(rt.handle().clone());
+
+    let srv = MockEmbedServer::start(vec![1.0, 0.0], false);
+    let pol = mk_policy(
+        "pol-fenced",
+        "docs/",
+        "rag_fenced",
+        Some(EmbedEndpointConfig {
+            endpoint_url: srv.url(),
+            model: "embed-fenced".into(),
+            api_key: None,
+            dimensions: 2,
+            allow_local_loopback: true,
+        }),
+    );
+    let tid = TableId(9141);
+    rag.ensure_table(tid, &pol)?;
+    rag.upsert_policy(&pol)?;
+
+    // Build a worker pinned to the pre-mutation epoch, then mutate the policy to zero-egress.
+    let stale_epoch = rag.policy_epoch();
+    let stale_worker = rag.worker_for_policy(&pol, stale_epoch)?;
+    rag.upsert_policy(&mk_policy("pol-fenced", "docs/", "rag_fenced", None))?;
+
+    let evt = contracts::auto_rag::AutoRagObjectEvent::from_cloud_event(
+        &mk_event(
+            "evt-fenced",
+            "io.gamja.storage.object.put",
+            1_700_000_040_000,
+            "docs/fenced.md",
+        ),
+        Some(b"# Fenced\nMust not send to stale dense endpoint.".to_vec()),
+    )?;
+    let res = stale_worker.process_event_for_policy(&pol, &evt);
+    assert!(
+        matches!(res, Err(ref err) if table::auto_rag::PolicyRevisionSuperseded::is_err(err)),
+        "expected PolicyRevisionSuperseded, got {res:?}"
+    );
+    assert!(
+        srv.recorded().is_empty(),
+        "fenced embedder must abort before any outbound HTTP call"
+    );
+    assert!(rag.list_dlq(Some("pol-fenced"))?.is_empty());
+    Ok(())
+}

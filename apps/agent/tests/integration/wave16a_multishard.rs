@@ -340,6 +340,7 @@ fn wave16a_k4_multishard_cow_branch_create_write_diff_merge_delete() -> Result<(
             uid: None,
             gid: None,
             mode: None,
+            creation_token: None,
         })?;
         let ds = DatasetId(created.dataset);
         let shard = router.shard_for_dataset_healthy(ds)?;
@@ -506,6 +507,7 @@ fn wave16a_k4_restart_persistent_quota_ledger_and_retirement_eviction() -> Resul
             uid: None,
             gid: None,
             mode: None,
+            creation_token: None,
         })?;
         let ds = DatasetId(created.dataset);
         node.quota_runtime()
@@ -648,6 +650,7 @@ fn wave16a_k4_projection_fail_closed_and_o1_routing_plus_replicated_ops() -> Res
         uid: None,
         gid: None,
         mode: None,
+        creation_token: None,
     })?;
     let ds = DatasetId(created_bucket.dataset);
 

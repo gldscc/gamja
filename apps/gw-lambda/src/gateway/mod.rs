@@ -4,6 +4,7 @@ mod async_worker;
 mod handler;
 mod service;
 pub use async_worker::{AsyncWorkerConfig, AsyncWorkerPool};
+pub(crate) use handler::BODY_PERMIT_BYTES;
 pub use handler::{LambdaGatewayApp, serve_http};
 pub use service::build_service;
 
@@ -121,7 +122,7 @@ impl LambdaGatewayNode {
             Some(Arc::clone(&authority)),
         )
         .with_sync_tracker(Arc::clone(&sync_tracker));
-        let app = LambdaGatewayApp::new(Arc::clone(&service), verifier, &config);
+        let app = LambdaGatewayApp::new(Arc::clone(&service), verifier, &config)?;
 
         let listener = TcpListener::bind(config.bind).await?;
         let http_addr = listener.local_addr()?;

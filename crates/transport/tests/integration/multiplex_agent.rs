@@ -128,6 +128,7 @@ impl Directory for MockCatalog {
             revision: 1,
             slot: 0,
             read_only: r.read_only,
+            creation_token: None,
         };
         l.push(c.clone());
         Ok(c)
@@ -316,6 +317,7 @@ fn share(name: &str, ds: u64, slot: u32, ro: bool) -> Container {
         revision: 1,
         slot,
         read_only: ro,
+        creation_token: None,
     }
 }
 fn mk_create(kind: ContainerKind, name: &str) -> Create {
@@ -326,6 +328,7 @@ fn mk_create(kind: ContainerKind, name: &str) -> Create {
         uid: None,
         gid: None,
         mode: None,
+        creation_token: None,
     }
 }
 
