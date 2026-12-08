@@ -281,11 +281,12 @@ pub(super) fn reserve_part_intent(
             condition: Some(missing_cond("pk")),
         },
     ];
+    let _durable_op = state.quota.begin_durable_op();
     if let Err(failure) = quota::charge(state, 0, charge, reserved) {
         state.quota.release(PART_CHARGE);
         return Err(failure);
     }
-    state.quota.commit_inflight(PART_CHARGE);
+    state.quota.commit_inflight(charge);
     Ok(intent_id)
 }
 

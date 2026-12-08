@@ -368,6 +368,7 @@ fn prepare_create(
 fn execute_single(state: &State, item: PendingItem) -> S3Result<CreateResult> {
     let mut mutations = Vec::with_capacity(MUTATIONS_PER_CREATE);
     let mut prepared = prepare_create(state, item, &mut mutations)?;
+    let _durable_op = state.quota.begin_durable_op();
     quota::charge(state, 1, SESSION_CHARGE, mutations)?;
     prepared.quota_guard.commit();
     Ok(prepared.result)
@@ -425,6 +426,7 @@ fn commit_prepared(
     if k == 0 {
         return Err(s3s::s3_error!(InternalError));
     }
+    let _durable_op = state.quota.begin_durable_op();
     match quota::charge(
         state,
         k as u64,

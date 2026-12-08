@@ -89,15 +89,20 @@ pub(super) fn cleanup_state_at(state: &crate::server::State, now_ms: u64) -> S3R
     cleanup_at(state, 128, now_ms)
 }
 
+pub(super) fn reconcile_durable_quota(state: &crate::server::State) -> bool {
+    let Some(epoch) = state.quota.begin_reconcile() else {
+        return false;
+    };
+    let Ok((_, durable_bytes)) = read_quota(&state.s3_tables) else {
+        return false;
+    };
+    state.quota.finish_reconcile(epoch, durable_bytes)
+}
+
 fn cleanup_at(state: &crate::server::State, limit: usize, now_ms: u64) -> S3Result<usize> {
     let mut remaining = limit.clamp(1, 128);
     let mut removed = 0;
     let cursors = state.cleanup_cursors();
-    let reconcile = || {
-        if let Ok((_, durable_bytes)) = read_quota(&state.s3_tables) {
-            state.quota.reconcile_durable(durable_bytes);
-        }
-    };
     recover_pending_charges(
         state,
         cursors.pending_charges.as_deref(),
@@ -105,21 +110,21 @@ fn cleanup_at(state: &crate::server::State, limit: usize, now_ms: u64) -> S3Resu
         now_ms,
     )?;
     if remaining == 0 {
-        reconcile();
+        reconcile_durable_quota(state);
         return Ok(removed);
     }
     recover_pending_intents(state, cursors.pending_intents.as_deref(), &mut remaining)?;
     if remaining == 0 {
-        reconcile();
+        reconcile_durable_quota(state);
         return Ok(removed);
     }
     removed += reap_gc_jobs(state, cursors.gc_jobs.as_deref(), &mut remaining)?;
     if remaining == 0 {
-        reconcile();
+        reconcile_durable_quota(state);
         return Ok(removed);
     }
     removed += expire_stale_uploads(state, cursors.ttl_uploads.as_deref(), &mut remaining)?;
-    reconcile();
+    reconcile_durable_quota(state);
     Ok(removed)
 }
 

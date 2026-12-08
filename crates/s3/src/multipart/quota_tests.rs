@@ -28,7 +28,7 @@ use super::{
     },
     quota_stripes::charge_with_tx_limit,
     records::*,
-    session::cleanup_state_at,
+    session::{cleanup_state_at, reconcile_durable_quota},
     *,
 };
 use crate::{
@@ -51,6 +51,7 @@ struct CrashInjectTable {
     committed_txs: AtomicUsize,
     fail_from_tx: AtomicUsize,
     pause_on_commit: parking_lot::Mutex<Option<CommitPause>>,
+    pause_on_batch_get: parking_lot::Mutex<Option<(Arc<Barrier>, Arc<Barrier>)>>,
 }
 
 impl CrashInjectTable {
@@ -61,6 +62,7 @@ impl CrashInjectTable {
             committed_txs: AtomicUsize::new(0),
             fail_from_tx: AtomicUsize::new(fail_from_tx),
             pause_on_commit: parking_lot::Mutex::new(None),
+            pause_on_batch_get: parking_lot::Mutex::new(None),
         })
     }
 
@@ -78,6 +80,10 @@ impl CrashInjectTable {
             reached,
             resume,
         });
+    }
+
+    fn pause_after_next_batch_get(&self, reached: Arc<Barrier>, resume: Arc<Barrier>) {
+        *self.pause_on_batch_get.lock() = Some((reached, resume));
     }
 }
 
@@ -99,7 +105,13 @@ impl TablePort for CrashInjectTable {
     }
 
     fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
-        self.inner.batch_get(req)
+        let resp = self.inner.batch_get(req)?;
+        let pause = self.pause_on_batch_get.lock().take();
+        if let Some((reached, resume)) = pause {
+            reached.wait();
+            resume.wait();
+        }
+        Ok(resp)
     }
 
     fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
@@ -1125,4 +1137,125 @@ fn cross_gateway_reclaim_of_seeded_bytes_reconciles_startup_quota() {
         gw_a.state.quota.used(),
         unrelated_durable + gw_a_live_staging
     );
+}
+
+#[test]
+fn reconcile_snapshot_before_local_commit_does_not_overwrite_newer_durable_counter() {
+    let mem = Arc::new(MemTable::new());
+    let parts = in_memory_persistent_state().parts;
+    let max_spool_bytes = 64 * SESSION_CHARGE;
+
+    let initial_durable = SESSION_CHARGE;
+    let setup_table = CrashInjectTable::new(mem.clone(), MAX_TRANSACT_WRITE_ITEMS, usize::MAX);
+    let setup_gw = build_gateway(setup_table, parts.clone(), max_spool_bytes, 64);
+    seed_stripes(&setup_gw.state, &[(0, 1, initial_durable)]);
+    drop(setup_gw);
+
+    let table = CrashInjectTable::new(mem, MAX_TRANSACT_WRITE_ITEMS, usize::MAX);
+    let gw = Arc::new(build_gateway(table.clone(), parts, max_spool_bytes, 64));
+    assert_eq!(gw.state.quota.durable(), initial_durable);
+
+    // Pause cleanup reconciliation right AFTER read_quota (batch_get) returns initial_durable
+    // and BEFORE finish_reconcile runs.
+    let reached = Arc::new(Barrier::new(2));
+    let resume = Arc::new(Barrier::new(2));
+    table.pause_after_next_batch_get(reached.clone(), resume.clone());
+
+    let gw_rec = gw.clone();
+    let reconciler = std::thread::spawn(move || reconcile_durable_quota(&gw_rec.state));
+
+    reached.wait();
+
+    // While reconciler holds the stale snapshot (initial_durable), a local charge commits
+    // and transfers commit_bytes from inflight to durable.
+    let commit_bytes = 128 * 1024;
+    gw.state.quota.reserve(commit_bytes).unwrap();
+    {
+        let _durable_op = gw.state.quota.begin_durable_op();
+        charge_with_tx_limit(
+            &gw.state,
+            0,
+            commit_bytes,
+            Vec::new(),
+            MAX_TRANSACT_WRITE_ITEMS,
+        )
+        .unwrap();
+        gw.state.quota.commit_inflight(commit_bytes);
+    }
+    assert_eq!(gw.state.quota.durable(), initial_durable + commit_bytes);
+    assert_eq!(gw.state.quota.inflight(), 0);
+
+    // Resume reconciler: its stale snapshot MUST be rejected so the local increment is not lost.
+    resume.wait();
+    assert!(
+        !reconciler.join().unwrap(),
+        "stale reconcile snapshot must be rejected after local commit"
+    );
+    assert_eq!(gw.state.quota.durable(), initial_durable + commit_bytes);
+    assert_eq!(gw.state.quota.used(), initial_durable + commit_bytes);
+
+    // Combined limit enforcement must reflect the committed bytes (no over-admission).
+    let remaining = max_spool_bytes - (initial_durable + commit_bytes);
+    assert_eq!(
+        gw.state.quota.reserve(remaining + 1).unwrap_err().code(),
+        &S3ErrorCode::SlowDown
+    );
+    gw.state.quota.reserve(remaining).unwrap();
+    gw.state.quota.release(remaining);
+}
+
+#[test]
+fn reconcile_during_local_commit_before_handoff_does_not_double_count() {
+    let mem = Arc::new(MemTable::new());
+    let parts = in_memory_persistent_state().parts;
+    let max_spool_bytes = 64 * SESSION_CHARGE;
+
+    let initial_durable = SESSION_CHARGE;
+    let setup_table = CrashInjectTable::new(mem.clone(), MAX_TRANSACT_WRITE_ITEMS, usize::MAX);
+    let setup_gw = build_gateway(setup_table, parts.clone(), max_spool_bytes, 64);
+    seed_stripes(&setup_gw.state, &[(0, 1, initial_durable)]);
+    drop(setup_gw);
+
+    let table = CrashInjectTable::new(mem, MAX_TRANSACT_WRITE_ITEMS, usize::MAX);
+    let gw = build_gateway(table, parts, max_spool_bytes, 64);
+    assert_eq!(gw.state.quota.durable(), initial_durable);
+
+    // Capture a pre-commit reconcile epoch to also verify the case where begin_reconcile ran
+    // before begin_durable_op but observed the post-commit stripes before handoff.
+    let pre_commit_epoch = gw.state.quota.begin_reconcile().unwrap();
+
+    // Begin local durable op, commit stripes (+commit_bytes), and pause BEFORE commit_inflight.
+    let commit_bytes = 128 * 1024;
+    gw.state.quota.reserve(commit_bytes).unwrap();
+    let durable_op = gw.state.quota.begin_durable_op();
+    charge_with_tx_limit(
+        &gw.state,
+        0,
+        commit_bytes,
+        Vec::new(),
+        MAX_TRANSACT_WRITE_ITEMS,
+    )
+    .unwrap();
+    let (_, observed_post_commit) = read_quota(&gw.state.s3_tables).unwrap();
+    assert_eq!(observed_post_commit, initial_durable + commit_bytes);
+
+    // Both a fresh reconcile and a pre-commit reconcile must be fenced while handoff is pending.
+    assert!(!reconcile_durable_quota(&gw.state));
+    assert!(
+        !gw.state
+            .quota
+            .finish_reconcile(pre_commit_epoch, observed_post_commit)
+    );
+
+    // Now complete local handoff and drop the DurableOpGuard: durable must equal exact
+    // initial_durable + commit_bytes (zero double count!).
+    gw.state.quota.commit_inflight(commit_bytes);
+    drop(durable_op);
+    assert_eq!(gw.state.quota.durable(), initial_durable + commit_bytes);
+    assert_eq!(gw.state.quota.inflight(), 0);
+    assert_eq!(gw.state.quota.used(), initial_durable + commit_bytes);
+
+    // Once quiescent, reconciliation succeeds and keeps the exact durable balance.
+    assert!(reconcile_durable_quota(&gw.state));
+    assert_eq!(gw.state.quota.durable(), initial_durable + commit_bytes);
 }

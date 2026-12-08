@@ -1,12 +1,15 @@
 //! Pure in-memory byte quota separating local in-flight staging from reconciled durable stripes.
 //!
 //! Keeping `inflight` (uncommitted local staging/reservations on this gateway) strictly separate
-//! from `durable` (cluster-wide bytes committed on `quota#00..63` stripes) guarantees that:
+//! from `durable` (cluster-wide bytes committed on `quota#00..63` stripes) — and ordering
+//! periodic durable stripe reconciliation against local durable commits/refunds via
+//! `durable_epoch` + `pending_durable_ops` — guarantees that:
 //! - Durable refunds and cross-gateway stripe reconciliations never subtract from live local
 //!   in-flight staging bytes.
-//! - Startup needs only a single `read_quota` snapshot (no separate reservation scan race).
-//! - Any durable bytes reclaimed by another gateway are reconciled cleanly on cleanup without
-//!   permanently leaking into the startup counter.
+//! - A stale `read_quota` snapshot taken before a local commit cannot overwrite the newer
+//!   `durable` counter (no lost increment).
+//! - A `read_quota` snapshot taken while a local commit has updated stripes but not yet run
+//!   `commit_inflight` cannot apply and cause a double count.
 
 use parking_lot::Mutex;
 use s3s::S3Result;
@@ -15,6 +18,26 @@ use s3s::S3Result;
 struct QuotaCounters {
     durable: u64,
     inflight: u64,
+    /// Monotonically incremented whenever a local durable commit/refund begins or ends.
+    durable_epoch: u64,
+    /// Number of in-progress local durable stripe mutations awaiting local counter handoff.
+    pending_durable_ops: usize,
+}
+
+/// RAII guard marking a local durable stripe mutation + counter handoff window.
+///
+/// While any `DurableOpGuard` is live, periodic `reconcile_durable` snapshots are fenced
+/// from overwriting `durable`, preventing both lost increments and double-counting.
+pub(crate) struct DurableOpGuard<'a> {
+    quota: &'a Quota,
+}
+
+impl Drop for DurableOpGuard<'_> {
+    fn drop(&mut self) {
+        let mut c = self.quota.counters.lock();
+        c.pending_durable_ops = c.pending_durable_ops.saturating_sub(1);
+        c.durable_epoch = c.durable_epoch.wrapping_add(1);
+    }
 }
 
 pub(crate) struct Quota {
@@ -35,6 +58,8 @@ impl Quota {
             counters: Mutex::new(QuotaCounters {
                 durable: durable_bytes,
                 inflight: 0,
+                durable_epoch: 0,
+                pending_durable_ops: 0,
             }),
             limit,
         })
@@ -84,24 +109,46 @@ impl Quota {
         c.inflight = c.inflight.saturating_sub(bytes);
     }
 
+    /// Begin a local durable stripe mutation + handoff window.
+    pub(crate) fn begin_durable_op(&self) -> DurableOpGuard<'_> {
+        let mut c = self.counters.lock();
+        c.pending_durable_ops += 1;
+        c.durable_epoch = c.durable_epoch.wrapping_add(1);
+        DurableOpGuard { quota: self }
+    }
+
     /// Atomically transfer committed local in-flight bytes to the durable counter.
     pub(crate) fn commit_inflight(&self, bytes: u64) {
         let mut c = self.counters.lock();
         let moved = bytes.min(c.inflight);
         c.inflight -= moved;
         c.durable = c.durable.saturating_add(moved);
+        c.durable_epoch = c.durable_epoch.wrapping_add(1);
     }
 
     /// Release durable bytes after a committed stripe decrement (never touches `inflight`).
     pub(crate) fn release_durable(&self, bytes: u64) {
         let mut c = self.counters.lock();
         c.durable = c.durable.saturating_sub(bytes);
+        c.durable_epoch = c.durable_epoch.wrapping_add(1);
     }
 
-    /// Reconcile the durable counter with an authoritative `read_quota` stripe snapshot
-    /// (never touches `inflight`).
-    pub(crate) fn reconcile_durable(&self, observed_durable: u64) {
+    /// Capture the current `durable_epoch` before reading durable stripes, or return `None`
+    /// if a local durable mutation is currently in progress.
+    pub(crate) fn begin_reconcile(&self) -> Option<u64> {
+        let c = self.counters.lock();
+        (c.pending_durable_ops == 0).then_some(c.durable_epoch)
+    }
+
+    /// Apply an authoritative `read_quota` snapshot ONLY if no local durable mutation ran
+    /// since `begin_reconcile()` captured `start_epoch` (never touches `inflight`).
+    pub(crate) fn finish_reconcile(&self, start_epoch: u64, observed_durable: u64) -> bool {
         let mut c = self.counters.lock();
-        c.durable = observed_durable;
+        if c.pending_durable_ops == 0 && c.durable_epoch == start_epoch {
+            c.durable = observed_durable;
+            true
+        } else {
+            false
+        }
     }
 }

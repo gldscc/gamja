@@ -142,6 +142,7 @@ pub(super) fn refund_with_tx_limit<T: RefundTarget>(
             actions.push(checkpoint);
             debug_assert!(actions.len() <= max_tx_items);
 
+            let _durable_op = state.quota.begin_durable_op();
             match transact(state, actions) {
                 Ok(()) => {
                     target.apply_checkpoint(drained_s, drained_b, next_rev);
@@ -182,6 +183,7 @@ pub(super) fn refund_with_tx_limit<T: RefundTarget>(
         actions.extend(finalize_actions);
         debug_assert!(actions.len() <= max_tx_items);
 
+        let _durable_op = state.quota.begin_durable_op();
         match transact(state, actions) {
             Ok(()) => {
                 if target.release_in_memory_quota() && drained_b > 0 {
