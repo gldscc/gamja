@@ -1,7 +1,7 @@
 //! IAM JSON policy document kinds, bounds, AST types, and compiled structures.
 
 use super::{
-    arn::{AWS_ROOT_ACCOUNT_ALIAS, match_arn},
+    arn::{AWS_ROOT_ACCOUNT_ALIAS, Arn, match_arn},
     condition::CompiledCondition,
     principal::{AuthMethod, Principal, PrincipalKind},
     vars::VarTemplate,
@@ -204,7 +204,7 @@ fn matches_gamja_or_aws(patterns: &[String], principal: &Principal) -> bool {
     }
     let role_arn = principal
         .role_name()
-        .map(|role| format!("arn:gamja:iam::{}:role/{role}", principal.namespace()));
+        .map(|role| Arn::iam_role(principal.namespace(), role).to_gamja_arn());
     patterns.iter().any(|pat| {
         if pat == "*" {
             return true;

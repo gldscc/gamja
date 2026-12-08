@@ -80,6 +80,8 @@ fn dual_aws_and_gamja_arn_parsing_and_formatting() {
         "arn:gamja:rds-db:us-east-1:acme:dbuser:cluster-1/readonly",
         "arn:aws:rds:us-east-1:000000000000:cluster:prod-cluster",
         "arn:gamja:rds:us-east-1:acme:cluster:cluster-1",
+        "arn:aws:rds:us-east-1:000000000000:db:prod-db",
+        "arn:gamja:rdb:us-east-1:acme:subgrp:default-sg",
     ] {
         assert!(parse_arn(valid).is_ok(), "failed to parse {valid}");
     }
@@ -96,7 +98,7 @@ fn dual_aws_and_gamja_arn_parsing_and_formatting() {
         "arn:aws:rds-db:us-east-1:000000000000:dbuser:/app_user",
         "arn:aws:rds-db:us-east-1:000000000000:dbuser:prod-cluster/a/b",
         "arn:aws:rds-db:us-east-1:000000000000:cluster:prod-cluster",
-        "arn:aws:rds:us-east-1:000000000000:db:not-a-cluster",
+        "arn:aws:rds:us-east-1:000000000000:snapshot:not-supported",
         "arn:aws:rds:us-east-1:000000000000:cluster:",
     ] {
         assert!(parse_arn(invalid).is_err(), "must reject {invalid}");
@@ -1436,4 +1438,435 @@ fn iam_passed_to_service_condition_and_lambda_actions_and_arns() {
         evaluate(&effective, &deny_pass, &mut NoTrace),
         Decision::Deny(DenyReason::ImplicitDeny)
     );
+}
+
+#[test]
+fn canonical_service_alias_ssot_and_typed_constructor_roundtrips() {
+    for (aws, gamja) in [
+        ("ecr", "registry"),
+        ("lambda", "function"),
+        ("dynamodb", "table"),
+        ("rds", "rdb"),
+        ("gamjavector", "vector"),
+    ] {
+        assert_eq!(canonical_service(aws), gamja);
+        assert_eq!(canonical_service(gamja), gamja);
+        assert_eq!(canonical_service(&aws.to_ascii_uppercase()), gamja);
+        assert_eq!(aws_wire_service(gamja), aws);
+        assert_eq!(aws_wire_service(aws), aws);
+        assert_eq!(aws_wire_service(&gamja.to_ascii_uppercase()), aws);
+    }
+    for unchanged in ["s3", "sqs", "iam", "sts", "kms", "secretsmanager", "rds-db"] {
+        assert_eq!(canonical_service(unchanged), unchanged);
+        assert_eq!(aws_wire_service(unchanged), unchanged);
+    }
+
+    let cases = [
+        (
+            Arn::s3_bucket("my-bucket"),
+            "arn:gamja:s3:::my-bucket",
+            "arn:aws:s3:::my-bucket",
+        ),
+        (
+            Arn::s3_object("my-bucket", "/dir/file.txt"),
+            "arn:gamja:s3:::my-bucket/dir/file.txt",
+            "arn:aws:s3:::my-bucket/dir/file.txt",
+        ),
+        (
+            Arn::sqs_queue("us-east-1", "000000000000", "orders.fifo"),
+            "arn:gamja:sqs:us-east-1:root:orders.fifo",
+            "arn:aws:sqs:us-east-1:000000000000:orders.fifo",
+        ),
+        (
+            Arn::table("us-east-1", "root", "orders"),
+            "arn:gamja:table:us-east-1:root:table/orders",
+            "arn:aws:dynamodb:us-east-1:000000000000:table/orders",
+        ),
+        (
+            Arn::function("us-east-1", "root", "my-fn", None),
+            "arn:gamja:function:us-east-1:root:function:my-fn",
+            "arn:aws:lambda:us-east-1:000000000000:function:my-fn",
+        ),
+        (
+            Arn::function("us-east-1", "acme", "my-fn", Some("prod")),
+            "arn:gamja:function:us-east-1:acme:function:my-fn:prod",
+            "arn:aws:lambda:us-east-1:acme:function:my-fn:prod",
+        ),
+        (
+            Arn::registry_repo("us-east-1", "root", "team/app"),
+            "arn:gamja:registry:us-east-1:root:repository/team/app",
+            "arn:aws:ecr:us-east-1:000000000000:repository/team/app",
+        ),
+        (
+            Arn::registry_catalog("us-east-1", "root"),
+            "arn:gamja:registry:us-east-1:root:catalog",
+            "arn:aws:ecr:us-east-1:000000000000:catalog",
+        ),
+        (
+            Arn::rdb_cluster("us-east-1", "root", "prod-cluster"),
+            "arn:gamja:rdb:us-east-1:root:cluster:prod-cluster",
+            "arn:aws:rds:us-east-1:000000000000:cluster:prod-cluster",
+        ),
+        (
+            Arn::rdb_dbuser("us-east-1", "root", "prod-cluster", "app_user"),
+            "arn:gamja:rds-db:us-east-1:root:dbuser:prod-cluster/app_user",
+            "arn:aws:rds-db:us-east-1:000000000000:dbuser:prod-cluster/app_user",
+        ),
+        (
+            Arn::iam_role("root", "reader"),
+            "arn:gamja:iam::root:role/reader",
+            "arn:aws:iam::000000000000:role/reader",
+        ),
+        (
+            Arn::sts_assumed_role("root", "reader", "sess-1"),
+            "arn:gamja:sts::root:assumed-role/reader/sess-1",
+            "arn:aws:sts::000000000000:assumed-role/reader/sess-1",
+        ),
+    ];
+
+    for (built, expected_gamja, expected_aws) in cases {
+        assert_eq!(built.to_gamja_arn(), expected_gamja);
+        assert_eq!(built.to_aws_arn(), expected_aws);
+
+        let from_gamja = parse_arn(expected_gamja)
+            .unwrap_or_else(|e| panic!("failed to parse {expected_gamja}: {e}"));
+        let from_aws = parse_arn(expected_aws)
+            .unwrap_or_else(|e| panic!("failed to parse {expected_aws}: {e}"));
+
+        assert_eq!(from_gamja.canonical_service(), from_aws.canonical_service());
+        assert_eq!(from_gamja.aws_wire_service(), from_aws.aws_wire_service());
+        assert_eq!(from_gamja.to_gamja_arn(), expected_gamja);
+        assert_eq!(from_aws.to_gamja_arn(), expected_gamja);
+        assert_eq!(from_gamja.to_aws_arn(), expected_aws);
+        assert_eq!(from_aws.to_aws_arn(), expected_aws);
+    }
+}
+
+#[test]
+fn structural_arn_validation_for_canonical_and_aws_aliased_services() {
+    for valid in [
+        "arn:aws:ecr:us-east-1:000000000000:repository/team/app",
+        "arn:gamja:registry:us-east-1:root:repository/team/app",
+        "arn:aws:ecr:us-east-1:000000000000:catalog",
+        "arn:gamja:registry:us-east-1:root:catalog",
+        "arn:gamja:registry:::repository/app",
+        "arn:aws:sqs:us-east-1:000000000000:orders",
+        "arn:gamja:sqs:us-east-1:root:orders.fifo",
+        "arn:gamja:sqs:us-east-1:acme:orders_v2.fifo",
+        "arn:gamja:function:us-east-1:root:function:worker",
+        "arn:gamja:function:us-east-1:acme:function:worker:$LATEST",
+        "arn:aws:lambda:us-east-1:000000000000:function:worker:prod",
+        "arn:gamja:table:us-east-1:root:table/orders",
+        "arn:gamja:table:us-east-1:root:table/orders/index/by_status",
+        "arn:aws:dynamodb:us-east-1:000000000000:table/orders/stream/2025-01-01T00:00:00.000",
+        "arn:gamja:rdb:us-east-1:root:cluster:prod",
+        "arn:gamja:rdb:us-east-1:acme:db:analytics",
+        "arn:aws:rds:us-east-1:000000000000:subgrp:default",
+        "arn:aws:gamjavector:us-east-1:000000000000:index/docs",
+        "arn:gamja:vector:us-east-1:root:table/docs",
+    ] {
+        assert!(parse_arn(valid).is_ok(), "expected valid ARN: {valid}");
+    }
+
+    for invalid in [
+        "arn:aws:ecr:us-east-1:000000000000:repository/",
+        "arn:aws:ecr:us-east-1:000000000000:image/app",
+        "arn:gamja:registry:us-east-1:root:repository/../evil",
+        "arn:aws:sqs:us-east-1:000000000000:",
+        "arn:gamja:sqs:us-east-1:root:bad/queue",
+        "arn:gamja:sqs:us-east-1:root:bad:queue",
+        "arn:gamja:sqs:us-east-1:root:bad queue",
+        "arn:gamja:sqs:us-east-1:root:..",
+        "arn:gamja:function:us-east-1:root:layer:my-layer",
+        "arn:gamja:function:us-east-1:root:function:",
+        "arn:gamja:function:us-east-1:root:function:fn:1:extra",
+        "arn:gamja:table:us-east-1:root:table/",
+        "arn:gamja:table:us-east-1:root:table/orders/index",
+        "arn:gamja:table:us-east-1:root:table/orders/index/gsi1/extra",
+        "arn:aws:dynamodb:us-east-1:000000000000:table/orders/other/x",
+        "arn:gamja:rdb:us-east-1:root:cluster:",
+        "arn:gamja:rdb:us-east-1:root:db:",
+        "arn:gamja:rdb:us-east-1:root:subgrp:",
+        "arn:gamja:rdb:us-east-1:root:snapshot:s1",
+        "arn:gamja:rdb:us-east-1:root:cluster:a/b",
+        "arn:aws:gamjavector:us-east-1:000000000000:repo/docs",
+    ] {
+        assert!(parse_arn(invalid).is_err(), "must reject ARN: {invalid}");
+    }
+}
+
+#[test]
+fn unified_service_alias_and_registry_scope_matching_across_resource_conditions_and_principal() {
+    let caller = role_principal("root", "dev", "s1");
+
+    // 1. All 5 service alias pairs + dual partition + 000000000000 <-> root in Resource, ArnEquals, ArnLike.
+    let alias_cases = [
+        (
+            "registry:Pull",
+            "arn:aws:ecr:us-east-1:000000000000:repository/app",
+            "arn:gamja:registry:us-east-1:root:repository/app",
+            "arn:gamja:registry:us-west-2:root:repository/app",
+        ),
+        (
+            "lambda:InvokeFunction",
+            "arn:aws:lambda:us-east-1:000000000000:function:worker:prod",
+            "arn:gamja:function:us-east-1:root:function:worker:prod",
+            "arn:gamja:function:us-east-1:acme:function:worker:prod",
+        ),
+        (
+            "dynamodb:GetItem",
+            "arn:aws:dynamodb:us-east-1:000000000000:table/orders",
+            "arn:gamja:table:us-east-1:root:table/orders",
+            "arn:gamja:table:us-east-1:root:table/other",
+        ),
+        (
+            "rds-data:ExecuteStatement",
+            "arn:aws:rds:us-east-1:000000000000:cluster:prod",
+            "arn:gamja:rdb:us-east-1:root:cluster:prod",
+            "arn:gamja:rdb:us-west-2:root:cluster:prod",
+        ),
+        (
+            "gamjavector:Query",
+            "arn:aws:gamjavector:us-east-1:000000000000:index/docs",
+            "arn:gamja:vector:us-east-1:root:index/docs",
+            "arn:gamja:vector:us-east-1:acme:index/docs",
+        ),
+    ];
+
+    for (action, aws_arn, gamja_arn, mismatch_arn) in alias_cases {
+        // Direct match_arn both directions (ArnEquals + ArnLike modes)
+        assert!(match_arn(aws_arn, gamja_arn, false));
+        assert!(match_arn(gamja_arn, aws_arn, false));
+        assert!(match_arn(aws_arn, gamja_arn, true));
+        assert!(!match_arn(aws_arn, mismatch_arn, true));
+
+        // Resource + ArnEquals + ArnLike policy evaluation
+        let pol_json = format!(
+            r#"{{
+              "Version":"2012-10-17",
+              "Statement":[{{
+                "Effect":"Allow",
+                "Action":"{action}",
+                "Resource":"{aws_arn}",
+                "Condition":{{
+                  "ArnEquals":{{"aws:ResourceTag/source_arn":"{aws_arn}"}},
+                  "ArnLike":{{"aws:ResourceTag/source_arn":"{gamja_arn}"}}
+                }}
+              }}]
+            }}"#
+        );
+        let eff = EffectiveSet::build(EffectiveSetInput {
+            identity_docs: vec![doc("alias-pol", "root", PolicyKind::Managed, &pol_json)],
+            namespace_boundaries: BTreeMap::new(),
+            permission_boundary: None,
+            session_policy: None,
+            resource_policy: None,
+        })
+        .unwrap();
+
+        let ok_tags = BTreeMap::from([("source_arn".to_owned(), gamja_arn.to_owned())]);
+        let bad_tags = BTreeMap::from([("source_arn".to_owned(), mismatch_arn.to_owned())]);
+
+        let ok_req = RequestContext::new(&caller, action, gamja_arn, 1_700_000_000)
+            .with_resource_tags(&ok_tags);
+        assert_eq!(
+            evaluate(&eff, &ok_req, &mut NoTrace),
+            Decision::Allow,
+            "expected Allow for {aws_arn} <-> {gamja_arn}"
+        );
+
+        let bad_res_req = RequestContext::new(&caller, action, mismatch_arn, 1_700_000_000)
+            .with_resource_tags(&ok_tags);
+        assert_eq!(
+            evaluate(&eff, &bad_res_req, &mut NoTrace),
+            Decision::Deny(DenyReason::ImplicitDeny),
+            "expected Deny for mismatched resource {mismatch_arn}"
+        );
+
+        let bad_cond_req = RequestContext::new(&caller, action, gamja_arn, 1_700_000_000)
+            .with_resource_tags(&bad_tags);
+        assert_eq!(
+            evaluate(&eff, &bad_cond_req, &mut NoTrace),
+            Decision::Deny(DenyReason::ImplicitDeny),
+            "expected Deny for mismatched ArnEquals/ArnLike {mismatch_arn}"
+        );
+    }
+
+    // 2. Registry region/account isolation vs legacy empty-region/account policies.
+    let explicit_eff = EffectiveSet::build(EffectiveSetInput {
+        identity_docs: vec![doc(
+            "explicit-ecr",
+            "root",
+            PolicyKind::Managed,
+            r#"{"Version":"2012-10-17","Statement":[{
+                "Effect":"Allow",
+                "Action":"registry:Pull",
+                "Resource":"arn:aws:ecr:us-east-1:000000000000:repository/app"
+            }]}"#,
+        )],
+        namespace_boundaries: BTreeMap::new(),
+        permission_boundary: None,
+        session_policy: None,
+        resource_policy: None,
+    })
+    .unwrap();
+
+    assert_eq!(
+        evaluate(
+            &explicit_eff,
+            &RequestContext::new(
+                &caller,
+                "registry:Pull",
+                "arn:gamja:registry:us-east-1:root:repository/app",
+                1_700_000_000,
+            ),
+            &mut NoTrace,
+        ),
+        Decision::Allow
+    );
+    for isolated in [
+        "arn:gamja:registry:us-west-2:root:repository/app",
+        "arn:gamja:registry:us-east-1:acme:repository/app",
+        "arn:gamja:registry:::repository/app",
+    ] {
+        assert_eq!(
+            evaluate(
+                &explicit_eff,
+                &RequestContext::new(&caller, "registry:Pull", isolated, 1_700_000_000),
+                &mut NoTrace,
+            ),
+            Decision::Deny(DenyReason::ImplicitDeny),
+            "explicit ECR policy must reject {isolated}"
+        );
+    }
+
+    // Legacy native Gamja policy with empty region & empty account matches regional/namespaced runtime ARNs.
+    let legacy_eff = EffectiveSet::build(EffectiveSetInput {
+        identity_docs: vec![doc(
+            "legacy-reg",
+            "root",
+            PolicyKind::Managed,
+            r#"{"Version":"2012-10-17","Statement":[{
+                "Effect":"Allow",
+                "Action":"registry:Pull",
+                "Resource":"arn:gamja:registry:::repository/app",
+                "Condition":{"ArnEquals":{"aws:ResourceTag/source_arn":"arn:gamja:registry:::repository/app"}}
+            }]}"#,
+        )],
+        namespace_boundaries: BTreeMap::new(),
+        permission_boundary: None,
+        session_policy: None,
+        resource_policy: None,
+    })
+    .unwrap();
+
+    for runtime_arn in [
+        "arn:gamja:registry:us-east-1:root:repository/app",
+        "arn:aws:ecr:us-west-2:acme:repository/app",
+        "arn:gamja:registry:::repository/app",
+    ] {
+        let tags = BTreeMap::from([("source_arn".to_owned(), runtime_arn.to_owned())]);
+        let req = RequestContext::new(&caller, "registry:Pull", runtime_arn, 1_700_000_000)
+            .with_resource_tags(&tags);
+        assert_eq!(
+            evaluate(&legacy_eff, &req, &mut NoTrace),
+            Decision::Allow,
+            "legacy registry policy must allow {runtime_arn}"
+        );
+    }
+    let wrong_tags = BTreeMap::from([(
+        "source_arn".to_owned(),
+        "arn:gamja:registry:us-east-1:root:repository/other".to_owned(),
+    )]);
+    let wrong_repo = RequestContext::new(
+        &caller,
+        "ecr:BatchGetImage",
+        "arn:gamja:registry:us-east-1:root:repository/other",
+        1_700_000_000,
+    )
+    .with_resource_tags(&wrong_tags);
+    assert_eq!(
+        evaluate(&legacy_eff, &wrong_repo, &mut NoTrace),
+        Decision::Deny(DenyReason::ImplicitDeny)
+    );
+
+    // Partial-empty registry patterns must NOT bypass region/account isolation.
+    assert!(!match_arn(
+        "arn:gamja:registry:us-east-1::repository/app",
+        "arn:gamja:registry:us-east-1:root:repository/app",
+        true,
+    ));
+    assert!(!match_arn(
+        "arn:gamja:registry::root:repository/app",
+        "arn:gamja:registry:us-east-1:root:repository/app",
+        true,
+    ));
+
+    // 3. Principal.AWS <-> Principal.Gamja dual-partition & root alias matching.
+    let res_pol_aws_principal = doc(
+        "res-pol-aws",
+        "root",
+        PolicyKind::Resource,
+        r#"{"Version":"2012-10-17","Statement":[{
+            "Effect":"Allow",
+            "Principal":{"AWS":"arn:aws:iam::000000000000:role/dev"},
+            "Action":"s3:GetObject",
+            "Resource":"arn:aws:s3:::shared/*"
+        }]}"#,
+    );
+    let res_pol_gamja_principal = doc(
+        "res-pol-gamja",
+        "root",
+        PolicyKind::Resource,
+        r#"{"Version":"2012-10-17","Statement":[{
+            "Effect":"Allow",
+            "Principal":{"Gamja":"arn:gamja:sts::root:assumed-role/dev/*"},
+            "Action":"s3:GetObject",
+            "Resource":"arn:gamja:s3:::shared/*"
+        }]}"#,
+    );
+    let aws_caller = Principal::authenticated(AuthenticatedPrincipalSpec {
+        kind: PrincipalKind::RoleSession,
+        arn: "arn:aws:sts::000000000000:assumed-role/dev/s1".into(),
+        namespace: "root".into(),
+        userid: "dev:s1".into(),
+        role_name: Some("dev".into()),
+        role_session_name: Some("s1".into()),
+        source_identity: None,
+        issuer: None,
+        sub: None,
+        aud: Vec::new(),
+        tags: BTreeMap::new(),
+        transitive_tag_keys: Vec::new(),
+        claims: BTreeMap::new(),
+        auth_method: AuthMethod::SigV4,
+        expires_at: None,
+        revocation_epoch: None,
+        scim_active: true,
+        access_key_id: None,
+        service_account_id: None,
+        peer_node_id: None,
+    })
+    .unwrap();
+
+    for (res_doc, principal) in [
+        (res_pol_aws_principal, &caller),
+        (res_pol_gamja_principal, &aws_caller),
+    ] {
+        let eff = EffectiveSet::build(EffectiveSetInput {
+            identity_docs: Vec::new(),
+            namespace_boundaries: BTreeMap::new(),
+            permission_boundary: None,
+            session_policy: None,
+            resource_policy: Some(res_doc),
+        })
+        .unwrap();
+        let req = RequestContext::new(
+            principal,
+            "s3:GetObject",
+            "arn:gamja:s3:::shared/file.txt",
+            1_700_000_000,
+        );
+        assert_eq!(evaluate(&eff, &req, &mut NoTrace), Decision::Allow);
+    }
 }

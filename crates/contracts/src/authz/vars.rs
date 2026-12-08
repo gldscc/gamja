@@ -1,6 +1,5 @@
 //! Anti-traversal, fail-closed IAM policy variable compilation and literal substitution.
 
-use super::arn::normalize_account_to_namespace;
 use super::principal::Principal;
 use model::{Error, Result};
 
@@ -332,14 +331,6 @@ pub fn match_tokens(
     match_tokens_at(tokens, candidate, allow_wildcards, ignore_ascii_case)
 }
 
-fn eq_str(a: &str, b: &str, ignore_ascii_case: bool) -> bool {
-    if ignore_ascii_case {
-        a.eq_ignore_ascii_case(b)
-    } else {
-        a == b
-    }
-}
-
 fn strip_prefix_str<'a>(text: &'a str, prefix: &str, ignore_ascii_case: bool) -> Option<&'a str> {
     if ignore_ascii_case {
         (text.len() >= prefix.len()
@@ -421,7 +412,8 @@ fn match_tokens_at(
     t_idx == tokens.len()
 }
 
-/// Match a resolved token pattern against a candidate ARN with section-aware dual partition/root normalization.
+/// Match a resolved token pattern against a candidate ARN with section-aware dual partition,
+/// canonical service-alias, root namespace, and legacy registry empty-scope normalization.
 pub fn match_arn_tokens(
     tokens: &[ResolvedToken<'_>],
     candidate: &str,
@@ -436,60 +428,15 @@ pub fn match_arn_tokens(
     let Some(split) = split_arn_tokens(tokens) else {
         return match_tokens(tokens, candidate, allow_wildcards, false);
     };
-    if split.sections[0] != "arn" {
-        return false;
-    }
-    let part_ok = if (allow_wildcards && split.sections[1] == "*")
-        || (matches!(split.sections[1].as_str(), "aws" | "gamja")
-            && matches!(c_parts[1], "aws" | "gamja"))
-    {
-        true
-    } else if split.sections[1].contains(['*', '?']) && allow_wildcards {
-        model::pattern::glob_match(&split.sections[1], c_parts[1])
-    } else {
-        eq_str(&split.sections[1], c_parts[1], false)
-    };
-    if !part_ok {
-        return false;
-    }
-    let svc_pat = if split.sections[2].eq_ignore_ascii_case("vector")
-        || split.sections[2].eq_ignore_ascii_case("gamjavector")
-    {
-        "vector"
-    } else {
-        split.sections[2].as_str()
-    };
-    let svc_cand = if c_parts[2].eq_ignore_ascii_case("vector")
-        || c_parts[2].eq_ignore_ascii_case("gamjavector")
-    {
-        "vector"
-    } else {
-        c_parts[2]
-    };
-    let svc_ok = if allow_wildcards {
-        model::pattern::glob_match(svc_pat, svc_cand)
-    } else {
-        svc_pat == svc_cand
-    };
-    if !svc_ok {
-        return false;
-    }
-    let reg_ok = if allow_wildcards {
-        model::pattern::glob_match(&split.sections[3], c_parts[3])
-    } else {
-        split.sections[3] == c_parts[3]
-    };
-    if !reg_ok {
-        return false;
-    }
-    let acct_pat = normalize_account_to_namespace(&split.sections[4]);
-    let acct_cand = normalize_account_to_namespace(c_parts[4]);
-    let acct_ok = if allow_wildcards {
-        model::pattern::glob_match(acct_pat, acct_cand)
-    } else {
-        acct_pat == acct_cand
-    };
-    if !acct_ok {
+    let pat_header = [
+        split.sections[0].as_str(),
+        split.sections[1].as_str(),
+        split.sections[2].as_str(),
+        split.sections[3].as_str(),
+        split.sections[4].as_str(),
+    ];
+    let cand_header = [c_parts[0], c_parts[1], c_parts[2], c_parts[3], c_parts[4]];
+    if !super::arn::match_arn_header(pat_header, cand_header, allow_wildcards) {
         return false;
     }
     match_tokens(&split.resource, c_parts[5], allow_wildcards, false)
