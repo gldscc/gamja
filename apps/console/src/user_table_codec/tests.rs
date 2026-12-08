@@ -14,9 +14,10 @@ use contracts::table::{
 };
 use model::{Error, Result};
 use std::collections::BTreeMap;
+use std::hint::black_box;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 use transport::{
     AgentEndpoint, AgentPool, MultiplexServices, ServerHandle, TableClient, TableServices,
 };
@@ -285,8 +286,13 @@ fn client_for_key_falls_back_when_group_client_unavailable() -> Result<()> {
     let split1 = encode_str_pk("g");
     let split2 = encode_str_pk("r");
 
-    // Partition 1 points to an unavailable group -> falls back to primary_table_client (g0).
-    let dir = PartitionDirectorySnapshot {
+    // Fixture 1: Multi-partition directory where the target partition's group is unmapped,
+    // while partition 0 is on a distinct available group (g1 != pool primary g0).
+    // Path exercised: client_for_key -> d.locate("m") -> Partition 2 (missing_group) ->
+    // pool.table_client_for_group(missing_group) -> AgentPool::group_endpoint falls back to
+    // the pool primary (g0). Because partition 0 is on g1, observing g0 proves the fallback
+    // came from AgentPool::group_endpoint rather than primary_table_client via partition 0.
+    let dir_unmapped_target = PartitionDirectorySnapshot {
         table_id: tid,
         epoch: 1,
         partitions: vec![
@@ -295,13 +301,13 @@ fn client_for_key_falls_back_when_group_client_unavailable() -> Result<()> {
                 table_id: tid,
                 start_key: vec![],
                 end_key: Some(split1.clone()),
-                group_id: groups[0],
+                group_id: groups[1],
                 epoch: 1,
             },
             PartitionRange {
                 id: PartitionId(2),
                 table_id: tid,
-                start_key: split1.clone(),
+                start_key: split1,
                 end_key: Some(split2.clone()),
                 group_id: missing_group,
                 epoch: 1,
@@ -309,69 +315,74 @@ fn client_for_key_falls_back_when_group_client_unavailable() -> Result<()> {
             PartitionRange {
                 id: PartitionId(3),
                 table_id: tid,
-                start_key: split2.clone(),
+                start_key: split2,
                 end_key: None,
                 group_id: groups[1],
                 epoch: 1,
             },
         ],
     };
-    dir.validate()?;
+    dir_unmapped_target.validate()?;
+
+    let key_part0 = str_key("a");
+    let part0_client = client_for_key(&pool, Some(&dir_unmapped_target), tid, &key_part0)?;
+    assert_eq!(routed_group(&part0_client, tid, &key_part0), "g1");
 
     let key_missing = str_key("m");
-    let fallback_client = client_for_key(&pool, Some(&dir), tid, &key_missing)?;
+    let fallback_client = client_for_key(&pool, Some(&dir_unmapped_target), tid, &key_missing)?;
     assert_eq!(routed_group(&fallback_client, tid, &key_missing), "g0");
 
-    // When both the target group and partition 0's group are unavailable, fall back to pool default.
-    let dir_all_missing = PartitionDirectorySnapshot {
+    // Fixture 2: Single-partition directory placed on g1 (non-primary).
+    // Path exercised: d.partitions.len() <= 1 skips d.locate and enters
+    // primary_table_client(pool, Some(&dir_single)), which resolves partition 0's group (g1).
+    let dir_single = PartitionDirectorySnapshot {
         table_id: tid,
         epoch: 1,
-        partitions: vec![
-            PartitionRange {
-                id: PartitionId(1),
-                table_id: tid,
-                start_key: vec![],
-                end_key: Some(split1.clone()),
-                group_id: missing_group,
-                epoch: 1,
-            },
-            PartitionRange {
-                id: PartitionId(2),
-                table_id: tid,
-                start_key: split1,
-                end_key: None,
-                group_id: missing_group,
-                epoch: 1,
-            },
-        ],
+        partitions: vec![PartitionRange {
+            id: PartitionId(1),
+            table_id: tid,
+            start_key: vec![],
+            end_key: None,
+            group_id: groups[1],
+            epoch: 1,
+        }],
     };
-    dir_all_missing.validate()?;
-    let default_client = client_for_key(&pool, Some(&dir_all_missing), tid, &key_missing)?;
+    dir_single.validate()?;
+    let single_client = client_for_key(&pool, Some(&dir_single), tid, &key_missing)?;
+    assert_eq!(routed_group(&single_client, tid, &key_missing), "g1");
+
+    // Fixture 3: Empty directory snapshot.
+    // Path exercised: primary_table_client sees partitions.first() == None and falls back
+    // directly to pool.table_client() (pool primary g0).
+    let dir_empty = PartitionDirectorySnapshot {
+        table_id: tid,
+        epoch: 1,
+        partitions: vec![],
+    };
+    let default_client = client_for_key(&pool, Some(&dir_empty), tid, &key_missing)?;
     assert_eq!(routed_group(&default_client, tid, &key_missing), "g0");
 
-    // When dir is None, route_key RPC on primary client routes to g1.
+    // Fixture 4: No directory snapshot (dir == None).
+    // Path exercised: primary_table_client(pool, None) returns pool primary (g0), then
+    // client_for_key calls route_key RPC on g0 and resolves the returned g1 hint to g1.
     let remote_routed = client_for_key(&pool, None, tid, &key_missing)?;
     assert_eq!(routed_group(&remote_routed, tid, &key_missing), "g1");
     Ok(())
 }
 
-#[test]
-fn client_for_key_routes_4096_partitions_via_binary_search() -> Result<()> {
-    let (pool, groups, _handles) = build_pool(vec![
-        Arc::new(RoutingStubPort::new("g0")),
-        Arc::new(RoutingStubPort::new("g1")),
-        Arc::new(RoutingStubPort::new("g2")),
-        Arc::new(RoutingStubPort::new("g3")),
-    ])?;
-    let tid = TableId(662);
-    let mut partitions = Vec::with_capacity(MAX_PARTITIONS_PER_TABLE);
-    for idx in 0..MAX_PARTITIONS_PER_TABLE {
+fn build_ordered_directory(
+    tid: TableId,
+    partition_count: usize,
+    groups: &[ReplicaGroupId],
+) -> Result<PartitionDirectorySnapshot> {
+    let mut partitions = Vec::with_capacity(partition_count);
+    for idx in 0..partition_count {
         let start_key = if idx == 0 {
             vec![]
         } else {
             encode_str_pk(&format!("k{idx:04}"))
         };
-        let end_key = if idx + 1 == MAX_PARTITIONS_PER_TABLE {
+        let end_key = if idx + 1 == partition_count {
             None
         } else {
             Some(encode_str_pk(&format!("k{:04}", idx + 1)))
@@ -391,79 +402,87 @@ fn client_for_key_routes_4096_partitions_via_binary_search() -> Result<()> {
         partitions,
     };
     dir.validate()?;
+    Ok(dir)
+}
 
-    // Verify canonical locate() across all 4,096 partitions and bounded O(log P) comparisons.
-    let max_binary_probes = (MAX_PARTITIONS_PER_TABLE + 1).ilog2() as usize + 1;
+#[test]
+fn client_for_key_routes_4096_partitions_via_binary_search() -> Result<()> {
+    let (pool, groups, _handles) = build_pool(vec![
+        Arc::new(RoutingStubPort::new("g0")),
+        Arc::new(RoutingStubPort::new("g1")),
+        Arc::new(RoutingStubPort::new("g2")),
+        Arc::new(RoutingStubPort::new("g3")),
+    ])?;
+    let tid = TableId(662);
+    let dir_small = build_ordered_directory(tid, 4, &groups)?;
+    let dir_large = build_ordered_directory(tid, MAX_PARTITIONS_PER_TABLE, &groups)?;
+
+    // Verify canonical locate() across all 4,096 valid ordered partitions.
     for idx in 0..MAX_PARTITIONS_PER_TABLE {
-        let pk_str = format!("k{idx:04}");
-        let pk_bytes = encode_str_pk(&pk_str);
-        let located = dir.locate(&pk_bytes)?;
+        let pk_bytes = encode_str_pk(&format!("k{idx:04}"));
+        let located = dir_large.locate(&pk_bytes)?;
         assert_eq!(located.id, PartitionId((idx + 1) as u64));
         assert_eq!(located.group_id, groups[idx % groups.len()]);
-
-        let probes = AtomicUsize::new(0);
-        let pos = dir.partitions.partition_point(|part| {
-            probes.fetch_add(1, Ordering::Relaxed);
-            part.start_key.as_slice() <= pk_bytes.as_slice()
-        });
-        assert_eq!(pos, idx + 1);
-        assert!(
-            probes.load(Ordering::Relaxed) <= max_binary_probes,
-            "idx={idx} exceeded O(log P) probe bound ({max_binary_probes})"
-        );
     }
 
     // Verify end-to-end client_for_key routing across first, interior, and final partitions.
     for idx in [0, 1, 2, 511, 1024, 2047, 2048, 3072, 4094, 4095] {
         let key = str_key(&format!("k{idx:04}"));
-        let client = client_for_key(&pool, Some(&dir), tid, &key)?;
+        let client = client_for_key(&pool, Some(&dir_large), tid, &key)?;
         let expected = format!("g{}", idx % groups.len());
         assert_eq!(routed_group(&client, tid, &key), expected, "idx={idx}");
     }
 
-    // Deterministic proof that client_for_key delegates to PartitionDirectorySnapshot::locate
-    // (binary search) rather than linear scanning: for an unsorted snapshot
-    // [("", "m", g0), ("z", None, g1), ("m", "z", g2)], linear scan would match index 2 (g2),
-    // while binary search probes index 1 ("z" > "n"), lands on index 0 ("", "m"), returns
-    // Err(NotFound), and falls back to primary_table_client (g0).
-    let unsorted_dir = PartitionDirectorySnapshot {
-        table_id: tid,
-        epoch: 1,
-        partitions: vec![
-            PartitionRange {
-                id: PartitionId(1),
-                table_id: tid,
-                start_key: vec![],
-                end_key: Some(encode_str_pk("m")),
-                group_id: groups[0],
-                epoch: 1,
-            },
-            PartitionRange {
-                id: PartitionId(2),
-                table_id: tid,
-                start_key: encode_str_pk("z"),
-                end_key: None,
-                group_id: groups[1],
-                epoch: 1,
-            },
-            PartitionRange {
-                id: PartitionId(3),
-                table_id: tid,
-                start_key: encode_str_pk("m"),
-                end_key: Some(encode_str_pk("z")),
-                group_id: groups[2],
-                epoch: 1,
-            },
-        ],
-    };
-    let probe_key = str_key("n");
-    assert!(
-        unsorted_dir
-            .locate(&probe_key.encode_partition_key()?)
-            .is_err()
+    // Sub-linear complexity regression check directly on production client_for_key across valid
+    // ordered directories of size 4 vs 4,096 (MAX_PARTITIONS_PER_TABLE). Looking up the final
+    // partition key is worst-case for a linear scan (1,024x more partition comparisons) while
+    // binary search via PartitionDirectorySnapshot::locate grows from 2 to 12 comparisons.
+    let small_tail = str_key("k0003");
+    let large_tail = str_key(&format!("k{:04}", MAX_PARTITIONS_PER_TABLE - 1));
+    assert_eq!(
+        routed_group(
+            &client_for_key(&pool, Some(&dir_small), tid, &small_tail)?,
+            tid,
+            &small_tail,
+        ),
+        "g3"
     );
-    let routed = client_for_key(&pool, Some(&unsorted_dir), tid, &probe_key)?;
-    assert_eq!(routed_group(&routed, tid, &probe_key), "g0");
+    assert_eq!(
+        routed_group(
+            &client_for_key(&pool, Some(&dir_large), tid, &large_tail)?,
+            tid,
+            &large_tail,
+        ),
+        "g3"
+    );
+
+    const TRIALS: usize = 7;
+    const ITERS_PER_TRIAL: usize = 256;
+    let mut small_samples = Vec::with_capacity(TRIALS);
+    let mut large_samples = Vec::with_capacity(TRIALS);
+    for _ in 0..TRIALS {
+        let t0 = Instant::now();
+        for _ in 0..ITERS_PER_TRIAL {
+            let client = client_for_key(&pool, Some(&dir_small), tid, black_box(&small_tail))?;
+            black_box(client);
+        }
+        small_samples.push(t0.elapsed());
+
+        let t1 = Instant::now();
+        for _ in 0..ITERS_PER_TRIAL {
+            let client = client_for_key(&pool, Some(&dir_large), tid, black_box(&large_tail))?;
+            black_box(client);
+        }
+        large_samples.push(t1.elapsed());
+    }
+    small_samples.sort_unstable();
+    large_samples.sort_unstable();
+    let small_median: Duration = small_samples[TRIALS / 2];
+    let large_median: Duration = large_samples[TRIALS / 2];
+    assert!(
+        large_median <= small_median.saturating_mul(12),
+        "client_for_key tail lookup regressed super-logarithmically: P=4 median={small_median:?}, P={MAX_PARTITIONS_PER_TABLE} median={large_median:?}"
+    );
     Ok(())
 }
 
