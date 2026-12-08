@@ -23,11 +23,26 @@ async fn pgwire_scram_and_rds_iam_auth_conformance() {
     let stack = LiveRdbStack::start().await;
     let pg_addr = stack.gw.pg_addr();
 
-    // 0. Passwordless loopback bypass is permanently deleted: zero-password postgres MUST fail closed!
-    let no_pw_err = PgTestClient::connect_plain(pg_addr, "postgres", "postgres", None)
+    // 0a. Edge mTLS listener rejects plaintext startup before database authentication.
+    let plain_err = PgTestClient::connect_plain(pg_addr, "postgres", "postgres", None)
         .await
         .err()
-        .expect("passwordless loopback postgres login must fail closed");
+        .expect("plaintext startup must fail closed in edge_mtls mode");
+    assert_eq!(plain_err.0, "28000");
+
+    // 0b. Passwordless loopback bypass is permanently deleted: zero-password postgres MUST fail closed!
+    let no_pw_err = PgTestClient::connect_tls(
+        pg_addr,
+        &stack.ca_pem,
+        &stack.edge_cert_pem,
+        &stack.edge_key_pem,
+        "postgres",
+        "postgres",
+        None,
+    )
+    .await
+    .err()
+    .expect("passwordless loopback postgres login must fail closed");
     assert_eq!(no_pw_err.0, "28P01");
 
     // Bootstrap roles via authenticated IAM SigV4 `postgres` superuser over TLS.
@@ -41,19 +56,34 @@ async fn pgwire_scram_and_rds_iam_auth_conformance() {
         .await;
     assert!(r1.error_sqlstate.is_none(), "setup failed: {r1:?}");
 
-    // 1. SCRAM-SHA-256 valid password succeeds over TCP :5432.
-    let mut scram_ok =
-        PgTestClient::connect_plain(pg_addr, "scram_user", "postgres", Some("super-secret-pw"))
-            .await
-            .expect("SCRAM-SHA-256 valid login");
+    // 1. SCRAM-SHA-256 valid password succeeds over Edge mTLS TCP :5432.
+    let mut scram_ok = PgTestClient::connect_tls(
+        pg_addr,
+        &stack.ca_pem,
+        &stack.edge_cert_pem,
+        &stack.edge_key_pem,
+        "scram_user",
+        "postgres",
+        Some("super-secret-pw"),
+    )
+    .await
+    .expect("SCRAM-SHA-256 valid login");
     let ping = scram_ok.simple_query("SELECT 42 AS answer").await;
     assert_eq!(ping.rows, vec![vec![Some("42".into())]]);
 
     // 2. SCRAM-SHA-256 invalid password fails closed with SQLSTATE 28P01.
-    let bad_pw = PgTestClient::connect_plain(pg_addr, "scram_user", "postgres", Some("wrong-pw"))
-        .await
-        .err()
-        .expect("wrong SCRAM password must fail");
+    let bad_pw = PgTestClient::connect_tls(
+        pg_addr,
+        &stack.ca_pem,
+        &stack.edge_cert_pem,
+        &stack.edge_key_pem,
+        "scram_user",
+        "postgres",
+        Some("wrong-pw"),
+    )
+    .await
+    .err()
+    .expect("wrong SCRAM password must fail");
     assert_eq!(bad_pw.0, "28P01");
 
     // 3. AWS RDS IAM Auth (`rds-db:connect`) over TLS (`SSLRequest` -> 'S'):

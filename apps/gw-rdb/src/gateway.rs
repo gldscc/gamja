@@ -95,6 +95,7 @@ impl RdbGatewayNode {
             Arc::clone(&backend),
             iam_verifier,
             config.cluster.clone(),
+            config.pg_tls.mode,
             pg_tls,
             PgWireLimits::new(req_timeout),
         );

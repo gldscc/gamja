@@ -241,7 +241,19 @@ async fn start_test_server(
     let backend: Arc<dyn RdbPort> = Arc::new(MockRdbBackend::new("test-secret"));
     let iam_verifier = Arc::new(RdsIamVerifier::new("us-east-1", "default", 300, true, None));
     let limits = PgWireLimits::new(handshake_timeout).with_preauth_memory_budget(budget);
-    let server = PgWireServer::new(backend, iam_verifier, "default", tls_acceptor, limits);
+    let tls_mode = if tls_acceptor.is_some() {
+        PgTlsMode::EdgeMtls
+    } else {
+        PgTlsMode::Direct
+    };
+    let server = PgWireServer::new(
+        backend,
+        iam_verifier,
+        "default",
+        tls_mode,
+        tls_acceptor,
+        limits,
+    );
     let (stop_tx, stop_rx) = watch::channel(false);
     let handle = tokio::spawn(async move {
         serve_pgwire(
