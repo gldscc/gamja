@@ -27,14 +27,34 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
+      - id: toolchain
+        uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
         with:
           components: rustfmt
 
       - name: Check Rust formatting
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         run: cargo fmt --all --check
+
+      - id: install-cargo-audit
+        name: Install cargo-audit
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        with:
+          tool: cargo-audit
+
+      - name: Audit Cargo.lock against RustSec
+        if: ${{ !cancelled() && steps.install-cargo-audit.outcome == 'success' }}
+        run: cargo audit
+
+      - name: Run cargo-deny (advisories, licenses, bans, sources)
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check advisories licenses bans sources
 
   web:
     name: Console Web (typecheck, build, test)
@@ -42,27 +62,39 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - id: setup-node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "22"
           cache: npm
           cache-dependency-path: crates/dashboard/web/package-lock.json
 
-      - name: Install dashboard web dependencies
+      - id: install-web-deps
+        name: Install dashboard web dependencies
         run: npm --prefix crates/dashboard/web ci --prefer-offline --no-audit --no-fund
 
       - name: Typecheck dashboard web
+        if: ${{ !cancelled() && steps.install-web-deps.outcome == 'success' }}
         run: npm --prefix crates/dashboard/web run typecheck
 
-      - name: Build dashboard web dist
+      - id: build-web
+        name: Build dashboard web dist
+        if: ${{ !cancelled() && steps.install-web-deps.outcome == 'success' }}
         run: npm --prefix crates/dashboard/web run build
 
       - name: Run dashboard web Vitest suite
+        if: ${{ !cancelled() && steps.install-web-deps.outcome == 'success' }}
         run: npm --prefix crates/dashboard/web run test
 
+      - name: Audit crates/dashboard/web lockfile (--audit-level=high)
+        if: ${{ !cancelled() && steps.setup-node.outcome == 'success' }}
+        run: npm --prefix crates/dashboard/web audit --audit-level=high
+
       - name: Upload built dashboard UI assets
+        if: ${{ !cancelled() && steps.build-web.outcome == 'success' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: dashboard-ui-dist
@@ -128,12 +160,12 @@ jobs:
             sccache --show-stats
           fi
 
-  build-tests:
-    name: Build Test Archive & 11 MSA Binaries
+  test-and-deploy:
+    name: Test & Deploy (fast, durability, helm, compose)
     needs: [web]
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
       RUSTC_WRAPPER: sccache
@@ -159,10 +191,20 @@ jobs:
           name: dashboard-ui-dist
           path: crates/dashboard/ui/dist
 
-      - name: Install lld linker
+      - name: Install system tools (lld, ruby)
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends lld
+          sudo apt-get install -y --no-install-recommends lld ruby
+
+      - name: Install Helm v4.3.1
+        run: |
+          set -euo pipefail
+          helm_tar="${RUNNER_TEMP}/helm-v4.3.1-linux-amd64.tar.gz"
+          curl -fsSL "https://get.helm.sh/helm-v4.3.1-linux-amd64.tar.gz" -o "${helm_tar}"
+          echo "0403a88ae20913d11b10a2467b50087721fea7581736da6b9d3992f5357fe54b  ${helm_tar}" | sha256sum -c -
+          sudo tar -xzf "${helm_tar}" --strip-components=1 -C /usr/local/bin linux-amd64/helm
+          rm -f "${helm_tar}"
+          sudo chmod 0755 /usr/local/bin/helm
 
       - uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
 
@@ -191,201 +233,53 @@ jobs:
           df -hT "$RUNNER_TEMP" "$GITHUB_WORKSPACE"
           rustc --version
           cargo nextest --version
+          helm version
+          docker compose version
+          ruby --version
+          python3 --version
 
-      - name: Build workspace tests and 11 MSA binaries
+      - id: build-workspace
+        name: Build workspace tests and 11 MSA binaries
         run: cargo build --locked --workspace --bins --tests
 
-      - name: Archive workspace tests and 11 MSA binaries
+      - name: Run fast workspace test suite
+        if: ${{ !cancelled() && steps.build-workspace.outcome == 'success' }}
         run: |
-          cargo nextest archive \
-            --config-file .config/nextest.toml \
-            --locked \
-            --workspace \
-            --archive-file "$RUNNER_TEMP/gamja-tests.tar.zst"
-          ls -lh "$RUNNER_TEMP/gamja-tests.tar.zst"
+          rm -rf "$RUNNER_TEMP/gamja-fast" && mkdir -p "$RUNNER_TEMP/gamja-fast"
+          GAMJA_TEST_FAST_SYNC=1 TMPDIR="$RUNNER_TEMP/gamja-fast" \
+            cargo nextest run \
+              --config-file .config/nextest.toml \
+              --locked \
+              --workspace \
+              --profile fast \
+              --no-fail-fast
+          rm -rf "$RUNNER_TEMP/gamja-fast"
 
-      - name: Verify E2E nextest profile discovery
+      - name: Run real-sync durability and MSA E2E test suite
+        if: ${{ !cancelled() && steps.build-workspace.outcome == 'success' }}
         run: |
-          cargo nextest list \
-            --no-pager \
-            --config-file .config/nextest.toml \
-            --archive-file "$RUNNER_TEMP/gamja-tests.tar.zst" \
-            --workspace-remap . \
-            --profile e2e >/dev/null
+          rm -rf "$RUNNER_TEMP/gamja-durability" && mkdir -p "$RUNNER_TEMP/gamja-durability"
+          GAMJA_TEST_FAST_SYNC=0 TMPDIR="$RUNNER_TEMP/gamja-durability" \
+            cargo nextest run \
+              --config-file .config/nextest.toml \
+              --locked \
+              --workspace \
+              --profile durability \
+              --no-fail-fast
+          rm -rf "$RUNNER_TEMP/gamja-durability"
 
-      - name: Upload test archive
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: gamja-test-archive
-          path: ${{ runner.temp }}/gamja-tests.tar.zst
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 1
+      - name: Run MSA deploy render checks and CLI/script smoke
+        if: ${{ !cancelled() && steps.build-workspace.outcome == 'success' }}
+        run: |
+          bash scripts/ci/run.sh --help >/dev/null
+          python3 scripts/ci/affected.py list --json >/dev/null
+          GAMJA_BIN_DIR="$PWD/target/debug" python3 scripts/ci/deploy.py
 
       - name: Show sccache statistics
         if: always()
         run: |
           if command -v sccache >/dev/null 2>&1; then
             sccache --show-stats
-          fi
-
-  deploy-check:
-    name: Deploy Checks (helm, compose, scripts)
-    needs: [build-tests]
-    if: github.event_name != 'schedule'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install system tools (ruby, zstd)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ruby zstd
-
-      - name: Install Helm v4.3.1
-        run: |
-          set -euo pipefail
-          helm_tar="${RUNNER_TEMP}/helm-v4.3.1-linux-amd64.tar.gz"
-          curl -fsSL "https://get.helm.sh/helm-v4.3.1-linux-amd64.tar.gz" -o "${helm_tar}"
-          echo "0403a88ae20913d11b10a2467b50087721fea7581736da6b9d3992f5357fe54b  ${helm_tar}" | sha256sum -c -
-          sudo tar -xzf "${helm_tar}" --strip-components=1 -C /usr/local/bin linux-amd64/helm
-          rm -f "${helm_tar}"
-          sudo chmod 0755 /usr/local/bin/helm
-
-      - uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
-
-      - name: Download test archive
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: gamja-test-archive
-          path: ${{ runner.temp }}/archive
-
-      - name: Extract 11 MSA binaries from test archive
-        run: |
-          mkdir -p "$RUNNER_TEMP/msa-bins"
-          tar --zstd -xf "$RUNNER_TEMP/archive/gamja-tests.tar.zst" -C "$RUNNER_TEMP/msa-bins" \
-            target/debug/gamja \
-            target/debug/gamja-controller \
-            target/debug/gamja-agent \
-            target/debug/gamja-console \
-            target/debug/gamja-autopilot \
-            target/debug/gamja-gw-s3 \
-            target/debug/gamja-gw-nfs \
-            target/debug/gamja-gw-registry \
-            target/debug/gamja-gw-webdav \
-            target/debug/gamja-gw-table \
-            target/debug/gamja-gw-sqs \
-            target/debug/gamja-gw-rdb \
-            target/debug/gamja-id \
-            target/debug/gamja-csi
-          rm -f "$RUNNER_TEMP/archive/gamja-tests.tar.zst"
-
-      - name: Environment diagnostics
-        run: |
-          helm version
-          docker compose version
-          ruby --version
-          python3 --version
-
-      - name: Run MSA deploy render checks and CLI/script smoke
-        run: |
-          bash scripts/ci/run.sh --help >/dev/null
-          python3 scripts/ci/affected.py list --json >/dev/null
-          GAMJA_BIN_DIR="$RUNNER_TEMP/msa-bins/target/debug" python3 scripts/ci/deploy.py
-
-  test-shard:
-    name: Test Shard (${{ matrix.shard }}/5)
-    needs: [build-tests]
-    if: github.event_name != 'schedule'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3, 4, 5]
-    steps:
-      - name: Free preinstalled runner disk space (conditional)
-        run: |
-          avail_kb="$(df -Pk "$RUNNER_TEMP" | awk 'NR==2 {print $4}')"
-          if [[ "${avail_kb:-0}" -lt $((10 * 1024 * 1024)) ]]; then
-            echo "Available space on $RUNNER_TEMP is ${avail_kb} KiB (< 10 GiB); removing /usr/local/lib/android"
-            sudo rm -rf /usr/local/lib/android
-          else
-            echo "Available space on $RUNNER_TEMP is ${avail_kb} KiB (>= 10 GiB); skipping disk cleanup"
-          fi
-          df -hT "$RUNNER_TEMP" "$GITHUB_WORKSPACE"
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Download built dashboard UI assets
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: dashboard-ui-dist
-          path: crates/dashboard/ui/dist
-
-      - uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
-
-      - name: Install cargo-nextest v0.9.152
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
-        with:
-          tool: cargo-nextest@0.9.152
-
-      - name: Download test archive
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: gamja-test-archive
-          path: ${{ runner.temp }}/archive
-
-      - name: Run fast workspace & MSA E2E test shard (${{ matrix.shard }}/5)
-        run: |
-          rm -rf "$RUNNER_TEMP/gamja-fast" && mkdir -p "$RUNNER_TEMP/gamja-fast"
-          GAMJA_TEST_FAST_SYNC=1 TMPDIR="$RUNNER_TEMP/gamja-fast" \
-            cargo nextest run \
-              --config-file .config/nextest.toml \
-              --archive-file "$RUNNER_TEMP/archive/gamja-tests.tar.zst" \
-              --extract-to . \
-              --extract-overwrite \
-              --workspace-remap . \
-              --profile fast \
-              --test-threads num-cpus \
-              --partition "hash:${{ matrix.shard }}/5"
-          rm -rf "$RUNNER_TEMP/gamja-fast"
-
-      - name: Run real-sync durability test shard (${{ matrix.shard }}/5)
-        run: |
-          rm -rf "$RUNNER_TEMP/gamja-durability" && mkdir -p "$RUNNER_TEMP/gamja-durability"
-          GAMJA_TEST_FAST_SYNC=0 TMPDIR="$RUNNER_TEMP/gamja-durability" \
-            cargo nextest run \
-              --config-file .config/nextest.toml \
-              --archive-file "$RUNNER_TEMP/archive/gamja-tests.tar.zst" \
-              --extract-to . \
-              --extract-overwrite \
-              --workspace-remap . \
-              --profile durability \
-              --test-threads num-cpus \
-              --partition "hash:${{ matrix.shard }}/5"
-          rm -rf "$RUNNER_TEMP/gamja-durability"
-
-  test-and-deploy:
-    name: Test & Deploy (fast, durability, helm, compose)
-    needs: [deploy-check, build-tests, test-shard]
-    if: always() && !cancelled() && github.event_name != 'schedule'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - name: Verify all test shards and deploy checks succeeded
-        env:
-          DEPLOY_RESULT: ${{ needs.deploy-check.result }}
-          BUILD_RESULT: ${{ needs.build-tests.result }}
-          SHARD_RESULT: ${{ needs.test-shard.result }}
-        run: |
-          echo "deploy-check: ${DEPLOY_RESULT}"
-          echo "build-tests:  ${BUILD_RESULT}"
-          echo "test-shard:   ${SHARD_RESULT}"
-          if [[ "${DEPLOY_RESULT}" != "success" || "${BUILD_RESULT}" != "success" || "${SHARD_RESULT}" != "success" ]]; then
-            echo "::error::One or more required test/deploy jobs did not succeed."
-            exit 1
           fi
 
   heavy-nightly:
