@@ -11,6 +11,7 @@ mod tests;
 pub use schedule::{
     ScheduleEvaluation, SnapshotRecord, SnapshotScheduleEvaluator, SnapshotSchedulePolicy,
 };
+pub use verify::RestoredObjectStream;
 pub use worm::{
     RestoredWormSnapshot, SealWormSnapshotReq, WORM_PIN_PREFIX, WORM_RCPT_PREFIX, WormLockStore,
     WormObjectInput, is_branch_worm_locked, max_worm_pin_generation, visit_worm_live_receipts,
@@ -37,13 +38,30 @@ const BUNDLE_MAGIC: &[u8; 8] = &model::binary::Magic::PoolBackupBundle.as_8();
 const CHUNK_RECORD_HEADER_BYTES: usize = 32 + 4; // blake3[32] + len[u32 le]
 const MAX_ID_BYTES: usize = 128;
 
-/// Input object/blob passed to [`IncrementalBackupEngine::create_backup`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BackupObjectInput {
+/// Streaming input object/blob passed to [`IncrementalBackupEngine::create_backup`].
+#[derive(Debug)]
+pub struct BackupObjectInput<R = std::io::Cursor<Vec<u8>>> {
     pub dataset_id: u64,
     pub key: String,
     pub generation: u64,
-    pub payload: Vec<u8>,
+    pub payload: R,
+}
+
+impl BackupObjectInput<std::io::Cursor<Vec<u8>>> {
+    /// Construct an in-memory streaming backup input from owned bytes.
+    pub fn from_bytes(
+        dataset_id: u64,
+        key: impl Into<String>,
+        generation: u64,
+        payload: Vec<u8>,
+    ) -> Self {
+        Self {
+            dataset_id,
+            key: key.into(),
+            generation,
+            payload: std::io::Cursor::new(payload),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -140,11 +158,24 @@ pub struct RestoredObject {
     pub application_metadata: Vec<u8>,
 }
 
+/// Metadata for a single object yielded during [`IncrementalBackupEngine::restore_pitr`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RestoredObjectMeta<'a> {
+    pub dataset_id: u64,
+    pub key: &'a str,
+    pub generation: u64,
+    pub total_bytes: u64,
+    pub content_blake3_hex: &'a str,
+}
+
+/// Summary returned by [`IncrementalBackupEngine::restore_pitr`] after all objects are
+/// cryptographically verified and streamed to the caller's sink.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RestoredSnapshot {
     pub snapshot_id: String,
     pub created_at_ms: u64,
-    pub objects: Vec<RestoredObject>,
+    pub restored_objects: usize,
+    pub restored_bytes: u64,
 }
 
 struct BundleWriter {
@@ -217,16 +248,24 @@ impl IncrementalBackupEngine {
         self.root_dir.join("snapshots").join(snapshot_id)
     }
 
-    /// Create a full (`base_snapshot_id = None`) or incremental delta backup.
+    /// Create a full (`base_snapshot_id = None`) or incremental delta backup by streaming
+    /// pre-sorted `(dataset_id, key)` objects through a single bounded `block_size` buffer.
+    ///
+    /// Inputs must be yielded in strictly ascending `(dataset_id, key)` order; out-of-order or
+    /// duplicate keys fail closed with [`Error::InvalidArgument`].
     /// When `base_snapshot_id` is provided, blocks already verified in the base snapshot chain
     /// are referenced by BLAKE3 extent without copying their bytes into the new chunk bundle.
-    pub fn create_backup(
+    pub fn create_backup<I, R>(
         &self,
         snapshot_id: &str,
         base_snapshot_id: Option<&str>,
         created_at_ms: u64,
-        objects: &[BackupObjectInput],
-    ) -> Result<BackupManifest> {
+        objects: I,
+    ) -> Result<BackupManifest>
+    where
+        I: IntoIterator<Item = Result<BackupObjectInput<R>>>,
+        R: Read,
+    {
         validate_snapshot_id(snapshot_id)?;
         let snap_dir = self.snapshot_dir(snapshot_id);
         if snap_dir.exists() {
@@ -251,20 +290,6 @@ impl IncrementalBackupEngine {
             }
         }
 
-        let mut sorted_objects: Vec<&BackupObjectInput> = objects.iter().collect();
-        sorted_objects.sort_by(|a, b| {
-            a.dataset_id
-                .cmp(&b.dataset_id)
-                .then_with(|| a.key.cmp(&b.key))
-        });
-        for pair in sorted_objects.windows(2) {
-            if pair[0].dataset_id == pair[1].dataset_id && pair[0].key == pair[1].key {
-                return Err(Error::InvalidArgument(
-                    "duplicate (dataset_id, key) in backup snapshot input".into(),
-                ));
-            }
-        }
-
         let tmp_dir = self
             .root_dir
             .join("snapshots")
@@ -279,7 +304,7 @@ impl IncrementalBackupEngine {
             snapshot_id,
             base_snapshot_id,
             created_at_ms,
-            &sorted_objects,
+            objects,
             &known_base_chunks,
         );
         match result {
@@ -294,15 +319,19 @@ impl IncrementalBackupEngine {
         }
     }
 
-    fn write_backup_dir(
+    fn write_backup_dir<I, R>(
         &self,
         dir: &Path,
         snapshot_id: &str,
         base_snapshot_id: Option<&str>,
         created_at_ms: u64,
-        sorted_objects: &[&BackupObjectInput],
+        objects: I,
         known_base_chunks: &HashSet<[u8; 32]>,
-    ) -> Result<BackupManifest> {
+    ) -> Result<BackupManifest>
+    where
+        I: IntoIterator<Item = Result<BackupObjectInput<R>>>,
+        R: Read,
+    {
         let bundle_path = dir.join("chunks.bundle");
         let mut bundle = BundleWriter::create(&bundle_path)?;
         bundle.write_all(BUNDLE_MAGIC)?;
@@ -310,16 +339,42 @@ impl IncrementalBackupEngine {
 
         let mut new_chunks_seen = HashSet::<[u8; 32]>::new();
         let mut bundled_chunks = Vec::new();
-        let mut object_entries = Vec::with_capacity(sorted_objects.len());
+        let mut object_entries = Vec::new();
         let mut inherited_chunk_count = 0u64;
         let mut copied_chunk_count = 0u64;
         let mut copied_bytes = 0u64;
+        let mut chunk_buf = vec![0u8; self.block_size];
+        let mut prev_id: Option<(u64, String)> = None;
 
-        for obj in sorted_objects {
-            let content_hash = blake3::hash(&obj.payload);
+        for obj_res in objects {
+            let mut obj = obj_res?;
+            if let Some((prev_ds, prev_key)) = &prev_id {
+                match (obj.dataset_id, obj.key.as_str()).cmp(&(*prev_ds, prev_key.as_str())) {
+                    std::cmp::Ordering::Equal => {
+                        return Err(Error::InvalidArgument(
+                            "duplicate (dataset_id, key) in backup snapshot input".into(),
+                        ));
+                    }
+                    std::cmp::Ordering::Less => {
+                        return Err(Error::InvalidArgument(
+                            "backup snapshot input must be strictly sorted by (dataset_id, key)"
+                                .into(),
+                        ));
+                    }
+                    std::cmp::Ordering::Greater => {}
+                }
+            }
+
+            let mut content_hasher = blake3::Hasher::new();
             let mut extents = Vec::new();
             let mut offset = 0u64;
-            for block in obj.payload.chunks(self.block_size) {
+            loop {
+                let filled = read_full_chunk(&mut obj.payload, &mut chunk_buf)?;
+                if filled == 0 {
+                    break;
+                }
+                let block = &chunk_buf[..filled];
+                content_hasher.update(block);
                 let hash = blake3::hash(block);
                 let hash_bytes = *hash.as_bytes();
                 let hash_hex = model::hex::encode(&hash_bytes);
@@ -329,7 +384,9 @@ impl IncrementalBackupEngine {
                     len,
                     blake3_hex: hash_hex.clone(),
                 });
-                offset += u64::from(len);
+                offset = offset
+                    .checked_add(u64::from(len))
+                    .ok_or_else(|| Error::InvalidArgument("backup object size overflow".into()))?;
 
                 if known_base_chunks.contains(&hash_bytes) {
                     inherited_chunk_count += 1;
@@ -347,12 +404,13 @@ impl IncrementalBackupEngine {
                     copied_bytes += u64::from(len);
                 }
             }
+            prev_id = Some((obj.dataset_id, obj.key.clone()));
             object_entries.push(BackupObjectEntry {
                 dataset_id: obj.dataset_id,
-                key: obj.key.clone(),
+                key: obj.key,
                 generation: obj.generation,
-                total_bytes: obj.payload.len() as u64,
-                content_blake3_hex: model::hex::encode(content_hash.as_bytes()),
+                total_bytes: offset,
+                content_blake3_hex: model::hex::encode(content_hasher.finalize().as_bytes()),
                 extents,
             });
         }
@@ -380,9 +438,15 @@ impl IncrementalBackupEngine {
         Ok(manifest)
     }
 
-    /// Point-in-time restore (`SnapshotId` or latest snapshot `<= TimestampMs`).
-    /// Verifies every manifest, bundle, chunk BLAKE3, and whole-object digest; fails closed on any corruption.
-    pub fn restore_pitr(&self, target: PitrTarget) -> Result<RestoredSnapshot> {
+    /// Point-in-time streaming restore (`SnapshotId` or latest snapshot `<= TimestampMs`).
+    ///
+    /// Verifies every manifest, bundle, chunk BLAKE3, and whole-object digest using a single
+    /// bounded chunk buffer and delivers each object sequentially to `on_object` before reading
+    /// the next object; fails closed on any corruption.
+    pub fn restore_pitr<F>(&self, target: PitrTarget, mut on_object: F) -> Result<RestoredSnapshot>
+    where
+        F: FnMut(RestoredObjectMeta<'_>, &mut RestoredObjectStream<'_>) -> Result<()>,
+    {
         let target_id = match target {
             PitrTarget::SnapshotId(id) => {
                 validate_snapshot_id(&id)?;
@@ -411,72 +475,45 @@ impl IncrementalBackupEngine {
             }
         }
 
-        let mut restored_objects = Vec::with_capacity(target_manifest.objects.len());
+        let mut chunk_buf = Vec::new();
+        let mut restored_bytes = 0u64;
         for obj in &target_manifest.objects {
-            let total_bytes = usize::try_from(obj.total_bytes).map_err(|_| {
-                Error::InvalidArgument("restored object size exceeds address space".into())
-            })?;
-            let mut buf = Vec::with_capacity(total_bytes);
-            let mut expected_offset = 0u64;
-            for ext in &obj.extents {
-                if ext.offset != expected_offset {
-                    return Err(Error::Corruption(
-                        format!("non-contiguous extent offset in '{}'", obj.key).into(),
-                    ));
-                }
-                let ext_hash = decode_hash_hex(&ext.blake3_hex, "backup extent")?;
-                let &(snap_idx, meta_len, bundle_offset) =
-                    chunk_locations.get(&ext_hash).ok_or_else(|| {
-                        Error::Corruption(
-                            format!(
-                                "missing verified chunk {} for '{}'",
-                                ext.blake3_hex, obj.key
-                            )
-                            .into(),
-                        )
-                    })?;
-                if meta_len != ext.len {
-                    return Err(Error::Corruption(
-                        format!("chunk length mismatch for '{}'", obj.key).into(),
-                    ));
-                }
-                let start = buf.len();
-                buf.resize(start + ext.len as usize, 0);
-                verify::read_and_verify_chunk_at(
-                    &bundle_files[snap_idx],
-                    &ext_hash,
-                    ext.len,
-                    bundle_offset,
-                    &mut buf[start..],
-                )?;
-                expected_offset += u64::from(ext.len);
-            }
-            if buf.len() as u64 != obj.total_bytes {
-                return Err(Error::Corruption(
-                    format!("restored object '{}' byte length mismatch", obj.key).into(),
-                ));
-            }
-            let expected_content = decode_hash_hex(&obj.content_blake3_hex, "object content")?;
-            if !ct_eq(blake3::hash(&buf).as_bytes(), &expected_content) {
-                return Err(Error::Corruption(
-                    format!("restored object '{}' content BLAKE3 mismatch", obj.key).into(),
-                ));
-            }
-            restored_objects.push(RestoredObject {
+            let meta = RestoredObjectMeta {
                 dataset_id: obj.dataset_id,
-                key: obj.key.clone(),
+                key: &obj.key,
                 generation: obj.generation,
-                payload: buf,
-                application_metadata: Vec::new(),
-            });
+                total_bytes: obj.total_bytes,
+                content_blake3_hex: &obj.content_blake3_hex,
+            };
+            let mut stream =
+                RestoredObjectStream::new(obj, &bundle_files, &chunk_locations, &mut chunk_buf);
+            on_object(meta, &mut stream)?;
+            if !stream.is_verified() {
+                stream.write_to(&mut std::io::sink())?;
+            }
+            restored_bytes = restored_bytes.saturating_add(obj.total_bytes);
         }
 
         Ok(RestoredSnapshot {
             snapshot_id: target_manifest.snapshot_id.clone(),
             created_at_ms: target_manifest.created_at_ms,
-            objects: restored_objects,
+            restored_objects: target_manifest.objects.len(),
+            restored_bytes,
         })
     }
+}
+
+fn read_full_chunk(reader: &mut impl Read, buf: &mut [u8]) -> Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(filled)
 }
 
 pub(super) fn decode_hash_hex(hex_str: &str, label: &'static str) -> Result<[u8; 32]> {
