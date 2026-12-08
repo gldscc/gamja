@@ -3,7 +3,9 @@ use super::{
     resolve_table_branch_context,
 };
 use crate::user_table_codec::decode_cursor;
-use contracts::table::{Item, KeyScalar, TableKey, TablePort, TableScanPort, TableSchema};
+use contracts::table::{
+    Item, KeyScalar, MAX_PARTITION_KEY_BYTES, TableKey, TablePort, TableScanPort, TableSchema,
+};
 use model::{Error, Result};
 use std::collections::BTreeMap;
 use transport::AgentPool;
@@ -174,7 +176,8 @@ fn run_scan_items_traverses_and_paginates_across_split_partitions() -> Result<()
         }
     }
 
-    let p0 = Arc::new(SplitScanPort::new(&["alpha", "beta"]));
+    let boundary_pk = format!("b{}", "\0".repeat(MAX_PARTITION_KEY_BYTES - 1));
+    let p0 = Arc::new(SplitScanPort::new(&["alpha", &boundary_pk]));
     let p1 = Arc::new(SplitScanPort::new(&["mango", "zeta"]));
     let mtls = crate::test_mtls::get();
     let srv0 =
@@ -292,7 +295,7 @@ fn run_scan_items_traverses_and_paginates_across_split_partitions() -> Result<()
         .iter()
         .map(|v| v["pk"].as_str().unwrap())
         .collect();
-    assert_eq!(all_pks, vec!["alpha", "beta", "mango", "zeta"]);
+    assert_eq!(all_pks, vec!["alpha", &boundary_pk, "mango", "zeta"]);
     assert_eq!(all.count, 4);
     assert!(all.next_cursor.is_none());
 
@@ -313,7 +316,7 @@ fn run_scan_items_traverses_and_paginates_across_split_partitions() -> Result<()
             .iter()
             .map(|v| v["pk"].as_str().unwrap())
             .collect::<Vec<_>>(),
-        vec!["alpha", "beta"]
+        vec!["alpha", &boundary_pk]
     );
     let cursor = page1.next_cursor.as_deref().expect("boundary cursor");
     let page2 = run_scan_items(
