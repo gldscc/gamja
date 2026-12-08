@@ -2,10 +2,12 @@
 
 use bytes::Bytes;
 use contracts::table::TableConflictReason;
+use gateway_kit::http::BodyCollectError;
 use http::{Response, StatusCode, header};
 use http_body_util::Full;
 use model::Error;
 use serde::Serialize;
+use streaming::http::BodyReadError;
 
 pub const DYNAMO_JSON_CONTENT_TYPE: &str = "application/x-amz-json-1.0";
 const DYNAMO_TYPE_PREFIX: &str = "com.amazonaws.dynamodb.v20120810#";
@@ -260,9 +262,41 @@ impl DynamoErrorMapper {
     }
 
     pub fn to_http_response(err: &DynamoError, request_id: &str) -> Response<Full<Bytes>> {
+        Self::to_http_response_with_status(err, err.code.http_status(), request_id)
+    }
+
+    /// Map a pre-admission [`BodyCollectError`] to a DynamoDB JSON 1.0 response using canonical
+    /// HTTP status codes (`408`, `413`, `400`, `429`).
+    pub fn body_collect_error_response(
+        err: BodyCollectError,
+        request_id: &str,
+    ) -> Response<Full<Bytes>> {
+        let status = StatusCode::from_u16(err.request_status()).unwrap_or(StatusCode::BAD_REQUEST);
+        let dynamo_err = match err {
+            BodyCollectError::Read(BodyReadError::TimedOut) => {
+                DynamoError::throughput_exceeded("request body read timed out")
+            }
+            BodyCollectError::Read(BodyReadError::TooLarge) => {
+                DynamoError::validation("request body exceeds max_body_bytes")
+            }
+            BodyCollectError::Read(BodyReadError::StreamFailed) => {
+                DynamoError::validation("failed to read request body")
+            }
+            BodyCollectError::BudgetExhausted => DynamoError::throughput_exceeded(
+                "gateway in-flight request body memory budget exhausted",
+            ),
+        };
+        Self::to_http_response_with_status(&dynamo_err, status, request_id)
+    }
+
+    fn to_http_response_with_status(
+        err: &DynamoError,
+        status: StatusCode,
+        request_id: &str,
+    ) -> Response<Full<Bytes>> {
         let payload = Self::to_json_bytes(err);
         let mut resp = Response::new(Full::new(Bytes::from(payload)));
-        *resp.status_mut() = err.code.http_status();
+        *resp.status_mut() = status;
         resp.headers_mut().insert(
             header::CONTENT_TYPE,
             header::HeaderValue::from_static(DYNAMO_JSON_CONTENT_TYPE),
