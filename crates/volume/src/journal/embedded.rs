@@ -5,7 +5,7 @@ use super::{
     BUFFER_CHARGE, LOG_LENGTH, LOG_MAGIC, SLOTS, Shard, ShardBarriers, ShardIo, ShardSync, State,
     ZERO_PAGE,
     format::{Cursor, Identity},
-    fs_ops::page_at,
+    page_at,
     segments::Segments,
 };
 use crate::{
@@ -29,6 +29,23 @@ fn lane_for_shard(shard: u16) -> Result<RingLane> {
 }
 
 impl Shard {
+    /// Prepare and bind one embedded approval lane inside a self-contained [`BlockContainer`].
+    pub fn create_embedded(
+        container: &Arc<BlockContainer>,
+        store: Arc<Store>,
+        shard: u16,
+    ) -> Result<Self> {
+        let _ = lane_for_shard(shard)?;
+        if Self::has_binding(&store, shard)? {
+            return Err(Error::Conflict(
+                "Pool already has this shard checkpoint".into(),
+            ));
+        }
+        let prepared = Self::prepare_embedded_payload(container, Arc::clone(&store), shard)?;
+        let [shard] = Self::bind_prepared([prepared], &store, |_| Ok(()))?;
+        Ok(shard)
+    }
+
     /// Prepare and bind two embedded approval lanes inside a self-contained [`BlockContainer`].
     pub fn create_embedded_pair_with_binding(
         container: &Arc<BlockContainer>,

@@ -195,18 +195,13 @@ async fn presign_object_issues_sts_sigv4_urls_verified_natively_by_s3_gateway() 
 
     // Start a live S3 gateway using Authority as its credential provider.
     let objects = Arc::new(MemObjects::default());
-    let mut s3_cfg = s3::Config::new(s3::PersistentState {
-        tables: test_tables(),
-        parts: objects.clone(),
-    });
-    s3_cfg
-        .security
-        .buckets
-        .insert("bucket-a".into(), DatasetId(11));
-    s3_cfg
-        .security
-        .buckets
-        .insert("bucket-b".into(), DatasetId(22));
+    let mut s3_cfg = s3::Config::new(
+        s3::PersistentState {
+            tables: test_tables(),
+            parts: objects.clone(),
+        },
+        Arc::new(StaticBuckets),
+    );
     s3_cfg.security.credential_provider =
         Some(Arc::new(AuthorityS3Provider(Arc::clone(&authority))));
     let gw = s3::Gateway::new(objects.clone(), s3_cfg).unwrap();

@@ -63,11 +63,13 @@ async fn start(
     prov: Arc<Provider>,
     pers: PersistentState,
 ) -> Running {
-    let mut cfg = Config::new(pers);
-    cfg.security.buckets.extend([
-        ("test-bucket".into(), DatasetId(1)),
-        ("hidden-bucket".into(), DatasetId(2)),
-    ]);
+    let mut cfg = Config::new(
+        pers,
+        StaticDirectory::new([
+            ("test-bucket", DatasetId(1)),
+            ("hidden-bucket", DatasetId(2)),
+        ]),
+    );
     cfg.security.credential_provider = Some(prov);
     (cfg.limits.max_object_bytes, cfg.limits.max_spool_bytes) = (8 << 20, 64 << 20);
     cfg.limits.request_timeout = Duration::from_secs(10);
@@ -298,13 +300,11 @@ async fn temp_creds_presign_actions_dynamic_buckets_and_multipart_renewal() {
     }
     let store = Arc::new(MemoryStore::default());
     let prov = Arc::new(Provider::default());
-    let mut cfg = Config::new(memory_persistent_state());
+    let mut cfg = Config::new(
+        memory_persistent_state(),
+        Arc::new(Buckets(Mutex::default(), store.clone(), AtomicU64::new(0))),
+    );
     cfg.security.credential_provider = Some(prov.clone());
-    cfg.security.bucket_directory = Some(Arc::new(Buckets(
-        Mutex::default(),
-        store.clone(),
-        AtomicU64::new(0),
-    )));
     let srv = Running::serve_config(store, cfg).await;
     *prov.denied.lock().unwrap() = Some("s3:CreateBucket".into());
     assert_eq!(srv.st("PUT", "/test-bucket", &[], &tok).await, 403);

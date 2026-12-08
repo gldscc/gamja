@@ -434,6 +434,55 @@ fn matches_cond(c: ObjectCondition, prev: Option<&ObjectInfo>) -> bool {
     }
 }
 
+struct StaticDirectory(BTreeMap<String, DatasetId>);
+
+impl StaticDirectory {
+    fn new(entries: impl IntoIterator<Item = (&'static str, DatasetId)>) -> Arc<Self> {
+        Arc::new(Self(
+            entries
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v))
+                .collect(),
+        ))
+    }
+}
+
+impl contracts::containers::Directory for StaticDirectory {
+    fn containers(
+        &self,
+        kind: contracts::containers::Kind,
+    ) -> Result<Vec<contracts::containers::Container>> {
+        if kind != contracts::containers::Kind::Bucket {
+            return Ok(Vec::new());
+        }
+        Ok(self
+            .0
+            .iter()
+            .map(|(name, ds)| contracts::containers::Container {
+                kind: contracts::containers::Kind::Bucket,
+                id: name.clone(),
+                name: name.clone(),
+                dataset: ds.0,
+                revision: 1,
+                slot: 0,
+                read_only: false,
+            })
+            .collect())
+    }
+    fn create(&self, _: contracts::containers::Create) -> Result<contracts::containers::Container> {
+        Err(Error::InvalidArgument("static test directory".into()))
+    }
+    fn delete(&self, _: contracts::containers::Kind, _: &str, _: u64) -> Result<()> {
+        Err(Error::InvalidArgument("static test directory".into()))
+    }
+    fn enter(&self, _: DatasetId) -> Result<Box<dyn Send + Sync>> {
+        Ok(Box::new(()))
+    }
+    fn bucket(&self, name: &str) -> Result<DatasetId> {
+        self.0.get(name).copied().ok_or(Error::NotFound)
+    }
+}
+
 struct Running {
     gateway: Gateway,
     address: SocketAddr,
@@ -457,10 +506,10 @@ impl Running {
         _path: &Path,
         adj: impl FnOnce(&mut Config),
     ) -> Self {
-        let mut cfg = Config::new(memory_persistent_state());
-        cfg.security
-            .buckets
-            .insert("test-bucket".into(), DatasetId(1));
+        let mut cfg = Config::new(
+            memory_persistent_state(),
+            StaticDirectory::new([("test-bucket", DatasetId(1))]),
+        );
         (cfg.limits.max_object_bytes, cfg.limits.max_spool_bytes) = (8 << 20, 64 << 20);
         cfg.limits.request_timeout = Duration::from_secs(10);
         (cfg.limits.max_active_requests, cfg.limits.max_connections) = (4, 64);
@@ -496,7 +545,14 @@ impl Running {
                     }))
                 }
             }
-            let buckets = cfg.security.buckets.keys().cloned().collect();
+            let buckets = cfg
+                .security
+                .bucket_directory
+                .containers(contracts::containers::Kind::Bucket)
+                .unwrap()
+                .into_iter()
+                .map(|c| c.name)
+                .collect();
             cfg.security.credential_provider = Some(Arc::new(ConfiguredBucketsProvider(buckets)));
         }
         Self::serve_config(store, cfg).await

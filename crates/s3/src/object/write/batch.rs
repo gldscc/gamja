@@ -359,8 +359,10 @@ mod tests {
         _dir: &std::path::Path,
         policy_json: Option<&str>,
     ) -> (Gateway, Arc<AtomicUsize>) {
-        let mut cfg = Config::new(crate::test_support::in_memory_persistent_state());
-        cfg.security.buckets.insert("bucket-a".into(), DatasetId(1));
+        let mut cfg = Config::new(
+            crate::test_support::in_memory_persistent_state(),
+            crate::test_support::StaticBucketDirectory::new([("bucket-a", DatasetId(1))]),
+        );
         cfg.security.credential_provider =
             Some(crate::test_support::AllowAllTestProvider::arc("ak", "sk"));
         let authorize_context_calls = Arc::new(AtomicUsize::new(0));

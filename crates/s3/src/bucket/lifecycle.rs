@@ -8,13 +8,7 @@ pub(crate) async fn create(
     if r.input.create_bucket_configuration.is_some() {
         return Err(s3s::s3_error!(InvalidLocationConstraint));
     }
-    let dir = g
-        .state
-        .config
-        .security
-        .bucket_directory
-        .clone()
-        .ok_or_else(|| s3s::s3_error!(NotImplemented))?;
+    let dir = std::sync::Arc::clone(&g.state.config.security.bucket_directory);
     let name = r.input.bucket;
     g.blocking(move || {
         dir.create(Create {
@@ -35,13 +29,7 @@ pub(crate) async fn delete(
     g: &Gateway,
     r: S3Request<DeleteBucketInput>,
 ) -> S3Result<S3Response<DeleteBucketOutput>> {
-    let dir = g
-        .state
-        .config
-        .security
-        .bucket_directory
-        .clone()
-        .ok_or_else(|| s3s::s3_error!(NotImplemented))?;
+    let dir = std::sync::Arc::clone(&g.state.config.security.bucket_directory);
     let name = r.input.bucket;
     g.blocking(move || {
         let c = dir

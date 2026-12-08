@@ -167,7 +167,10 @@ fn setup_parts_state(
         tables,
         parts: parts.clone(),
     };
-    let cfg = Config::new(persistent);
+    let cfg = Config::new(
+        persistent,
+        crate::test_support::StaticBucketDirectory::empty(),
+    );
     Gateway::build(parts, cfg, true).unwrap().state
 }
 

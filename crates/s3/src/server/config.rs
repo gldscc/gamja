@@ -1,9 +1,9 @@
 //! S3 gateway configuration, validation, and multipart workspace initialization.
 
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use contracts::{ObjectService, table::PlatformTableClient};
-use model::{DatasetId, Error, Result};
+use model::{Error, Result};
 
 use super::staging::Quota;
 
@@ -17,10 +17,9 @@ pub struct PersistentState {
     pub parts: Arc<dyn ObjectService>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct S3SecurityConfig {
-    pub buckets: BTreeMap<String, DatasetId>,
-    pub bucket_directory: Option<Arc<dyn contracts::containers::Directory>>,
+    pub bucket_directory: Arc<dyn contracts::containers::Directory>,
     pub credential_provider: Option<Arc<dyn crate::CredentialProvider>>,
     pub authorizer: Option<Arc<auth::authz::Authorizer>>,
     pub notification_store: Option<Arc<dyn crate::notification::NotificationConfigStore>>,
@@ -28,6 +27,21 @@ pub struct S3SecurityConfig {
     pub sse_kms: Option<Arc<dyn crate::SseKmsPort>>,
     pub trusted_proxy_ips: Vec<std::net::IpAddr>,
     pub trusted_proxy_cidrs: Vec<String>,
+}
+
+impl S3SecurityConfig {
+    pub fn new(bucket_directory: Arc<dyn contracts::containers::Directory>) -> Self {
+        Self {
+            bucket_directory,
+            credential_provider: None,
+            authorizer: None,
+            notification_store: None,
+            notification_sink: None,
+            sse_kms: None,
+            trusted_proxy_ips: Vec::new(),
+            trusted_proxy_cidrs: Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -99,9 +113,12 @@ pub struct Config {
 }
 
 impl Config {
-    pub fn new(persistent_state: PersistentState) -> Self {
+    pub fn new(
+        persistent_state: PersistentState,
+        bucket_directory: Arc<dyn contracts::containers::Directory>,
+    ) -> Self {
         Self {
-            security: S3SecurityConfig::default(),
+            security: S3SecurityConfig::new(bucket_directory),
             multipart: S3MultipartConfig::new(persistent_state),
             limits: S3LimitsConfig::default(),
             admission: S3AdmissionConfig::default(),
@@ -111,7 +128,6 @@ impl Config {
 
 pub(super) fn validate(config: &Config, internal: bool) -> Result<()> {
     validate_limits(config, internal)?;
-    validate_buckets(config)?;
     for cidr in &config.security.trusted_proxy_cidrs {
         contracts::authz::CidrBlock::parse(cidr)?;
     }
@@ -122,9 +138,7 @@ fn validate_limits(config: &Config, internal: bool) -> Result<()> {
     let sec = &config.security;
     let lim = &config.limits;
     let mp = &config.multipart;
-    if (!internal && sec.buckets.is_empty() && sec.bucket_directory.is_none())
-        || sec.buckets.len() > 128
-        || (!internal && sec.credential_provider.is_none())
+    if (!internal && sec.credential_provider.is_none())
         || lim.max_connections == 0
         || lim.max_active_requests == 0
         || lim.storage_workers == 0
@@ -141,17 +155,8 @@ fn validate_limits(config: &Config, internal: bool) -> Result<()> {
         || mp.multipart_ttl.is_zero()
     {
         return Err(Error::InvalidArgument(
-            "invalid S3 limits, bucket map, or credential configuration".into(),
+            "invalid S3 limits or credential configuration".into(),
         ));
-    }
-    Ok(())
-}
-
-fn validate_buckets(config: &Config) -> Result<()> {
-    for bucket in config.security.buckets.keys() {
-        if !s3s::path::check_bucket_name(bucket) {
-            return Err(Error::InvalidArgument("invalid S3 bucket name".into()));
-        }
     }
     Ok(())
 }
@@ -163,4 +168,29 @@ pub(super) fn prepare_workspace(
     let (tables, used) = crate::multipart::initialize(&mp.persistent_state)?;
     let quota = Arc::new(Quota::with_used(used, config.limits.max_spool_bytes)?);
     Ok((quota, tables))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{
+        AllowAllTestProvider, StaticBucketDirectory, in_memory_persistent_state,
+    };
+    use model::DatasetId;
+
+    #[test]
+    fn mandatory_bucket_directory_resolves_live_buckets_and_rejects_missing() {
+        let dir = StaticBucketDirectory::new([("alpha", DatasetId(10))]);
+        let mut cfg = Config::new(in_memory_persistent_state(), dir);
+        cfg.security.credential_provider = Some(AllowAllTestProvider::arc("ak", "sk"));
+        let persistent = in_memory_persistent_state();
+        let gw = crate::Gateway::new(persistent.parts, cfg).unwrap();
+
+        assert_eq!(
+            crate::authentication::resolve_bucket(&gw.state, "alpha").unwrap(),
+            DatasetId(10)
+        );
+        let err = crate::authentication::resolve_bucket(&gw.state, "missing").unwrap_err();
+        assert_eq!(err.code(), &s3s::S3ErrorCode::NoSuchBucket);
+    }
 }

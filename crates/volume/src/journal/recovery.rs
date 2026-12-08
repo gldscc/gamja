@@ -1,6 +1,6 @@
 //! Startup proof-ring verification, torn-tail cleanup, and payload digest recovery for journal shards.
 
-use super::{Record, SLOTS, Shard, format::Cursor, fs_ops::offsets, proof, segments};
+use super::{Record, SLOTS, Shard, format::Cursor, offsets, proof};
 use crate::{Error, PAGE_BYTES, Result};
 
 enum BatchStep {
@@ -215,7 +215,6 @@ impl Shard {
             self.io
                 .segments
                 .read(record.offset + read, &mut scratch[..n])
-                .map_err(segments::missing_segment)
                 .map_err(|e| match e {
                     Error::Io(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
                         Error::corruption("published payload is truncated")

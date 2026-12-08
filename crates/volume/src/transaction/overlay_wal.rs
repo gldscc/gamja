@@ -45,10 +45,6 @@ pub(super) struct OverlayWal {
 }
 
 impl OverlayWal {
-    pub(super) fn is_enabled(&self) -> bool {
-        true
-    }
-
     pub(super) fn ring_capacity(&self) -> u64 {
         self.ring.data_capacity()
     }
@@ -206,6 +202,13 @@ mod tests {
         drop(store);
 
         let img_path = dir.path().join("wal-unit.img");
+        for entry in fs::read_dir(dir.path())? {
+            let name = entry?.file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.ends_with(".overlay.wal") && !name.ends_with(".wal"),
+                "unexpected external WAL sidecar created: {name}"
+            );
+        }
         let reopened = open_store(dir.path(), "wal-unit.img", limits.clone());
         assert_eq!(
             (

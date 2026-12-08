@@ -481,23 +481,16 @@ pub(crate) async fn buckets(
     }
     let mut buckets = Vec::new();
     let mut next = None;
-    let names = if let Some(directory) = &gateway.state.config.security.bucket_directory {
-        directory
-            .containers(contracts::containers::Kind::Bucket)
-            .map_err(crate::object::storage_error)?
-            .into_iter()
-            .map(|c| c.name)
-            .collect::<Vec<_>>()
-    } else {
-        gateway
-            .state
-            .config
-            .security
-            .buckets
-            .keys()
-            .cloned()
-            .collect()
-    };
+    let names: Vec<String> = gateway
+        .state
+        .config
+        .security
+        .bucket_directory
+        .containers(contracts::containers::Kind::Bucket)
+        .map_err(crate::object::storage_error)?
+        .into_iter()
+        .map(|c| c.name)
+        .collect();
     for bucket in names
         .iter()
         .filter(|bucket| bucket.starts_with(&prefix) && bucket.as_str() > after.as_str())

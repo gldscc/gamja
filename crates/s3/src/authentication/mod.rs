@@ -162,18 +162,15 @@ async fn resolve_and_enter_bucket(
     op: &str,
 ) -> S3Result<(Option<DatasetId>, Option<Arc<dyn Send + Sync>>)> {
     let is_lifecycle = op == "CreateBucket" || op == "DeleteBucket";
-    if let Some(directory) = &state.config.security.bucket_directory {
-        if !is_lifecycle {
-            let directory = Arc::clone(directory);
-            let bucket_name = bucket.to_owned();
-            let (dataset, lease) = tokio::task::spawn_blocking(move || {
-                enter_bucket_directory(directory.as_ref(), &bucket_name)
-            })
-            .await
-            .map_err(|_| s3s::s3_error!(ServiceUnavailable))??;
-            return Ok((Some(dataset), Some(lease)));
-        }
-        return Ok((None, None));
+    if !is_lifecycle {
+        let directory = Arc::clone(&state.config.security.bucket_directory);
+        let bucket_name = bucket.to_owned();
+        let (dataset, lease) = tokio::task::spawn_blocking(move || {
+            enter_bucket_directory(directory.as_ref(), &bucket_name)
+        })
+        .await
+        .map_err(|_| s3s::s3_error!(ServiceUnavailable))??;
+        return Ok((Some(dataset), Some(lease)));
     }
     Ok((None, None))
 }
@@ -526,27 +523,18 @@ pub(crate) fn provider_error(error: model::Error) -> s3s::S3Error {
 }
 
 pub(crate) fn resolve_bucket(state: &State, bucket: &str) -> S3Result<DatasetId> {
-    if let Some(directory) = &state.config.security.bucket_directory {
-        let lookup = || {
-            directory.bucket(bucket).map_err(|e| match e {
-                model::Error::NotFound => s3s::s3_error!(NoSuchBucket),
-                e => crate::object::storage_error(e),
-            })
-        };
-        match tokio::runtime::Handle::try_current() {
-            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-                tokio::task::block_in_place(lookup)
-            }
-            _ => lookup(),
+    let directory = &state.config.security.bucket_directory;
+    let lookup = || {
+        directory.bucket(bucket).map_err(|e| match e {
+            model::Error::NotFound => s3s::s3_error!(NoSuchBucket),
+            e => crate::object::storage_error(e),
+        })
+    };
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(lookup)
         }
-    } else {
-        state
-            .config
-            .security
-            .buckets
-            .get(bucket)
-            .copied()
-            .ok_or_else(|| s3s::s3_error!(NoSuchBucket))
+        _ => lookup(),
     }
 }
 pub(crate) fn lease<T>(request: &S3Request<T>) -> Option<Arc<dyn Send + Sync>> {
@@ -700,8 +688,7 @@ mod tests {
 
     fn make_state(dir: Arc<TestDir>) -> (tempfile::TempDir, Arc<State>) {
         let tmp = tempfile::tempdir().unwrap();
-        let mut cfg = crate::Config::new(crate::test_support::in_memory_persistent_state());
-        cfg.security.bucket_directory = Some(dir);
+        let mut cfg = crate::Config::new(crate::test_support::in_memory_persistent_state(), dir);
         cfg.security.credential_provider = Some(Arc::new(DummyProv));
         (
             tmp,

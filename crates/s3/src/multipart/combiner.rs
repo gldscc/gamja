@@ -638,7 +638,10 @@ mod tests {
             tables: PlatformTableClient::from_unified(counting.clone()),
             parts: base.parts.clone(),
         };
-        let mut cfg = Config::new(persistent);
+        let mut cfg = Config::new(
+            persistent,
+            crate::test_support::StaticBucketDirectory::empty(),
+        );
         cfg.multipart.max_multipart_uploads = max_uploads;
         cfg.limits.max_object_bytes = 1024;
         cfg.limits.max_spool_bytes = max_spool_bytes;
