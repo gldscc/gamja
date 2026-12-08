@@ -59,7 +59,8 @@ pub(super) fn list_branches_from_snapshot(
     let mut out = Vec::new();
     crate::scan_prefix_paged(snap, keys::META).visit(|_, value| {
         let item = decode_ref(value)?;
-        if scope.is_none_or(|wanted| &item.scope == wanted) {
+        if item.status != BranchStatus::Deleted && scope.is_none_or(|wanted| &item.scope == wanted)
+        {
             out.push(item);
         }
         Ok(())

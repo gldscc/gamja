@@ -23,6 +23,7 @@ mod schema_cache;
 pub mod sparse;
 pub mod split;
 mod split_codec;
+mod split_reconcile;
 pub mod store_io;
 pub mod tx_2pc;
 pub mod vector_search;

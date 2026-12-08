@@ -99,7 +99,11 @@ fn tkv1_overlay_overflow_delete_and_split_range_read_fencing() -> Result<()> {
         )?;
     }
     let split = KeyScalar::String("m".into()).encode_order_key()?;
-    eng2.seal_split_range(tid2, &[], Some(&split))?;
+    eng2.seal_split_range(&contracts::table::SplitSealReq::unconditional(
+        tid2,
+        vec![],
+        Some(split),
+    ))?;
     let out = tkey("z", None);
     assert!(matches!(
         get(&eng2, tid2, out.clone(), false),

@@ -179,6 +179,10 @@ impl ControllerNode {
         &self.consensus
     }
 
+    pub fn reconcile_table_splits(&self) -> std::result::Result<usize, consensus::ProposeError> {
+        table_split::reconcile_all_table_splits(&self.consensus)
+    }
+
     /// Explicit [`DurableControlPlane`] facade for Raft-replicated state and proposals.
     pub fn durable(&self) -> &dyn DurableControlPlane {
         self.consensus.as_ref()

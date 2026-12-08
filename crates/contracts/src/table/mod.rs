@@ -53,7 +53,8 @@ pub use codec::{
 pub use conflict::{
     ConditionCheck, PARTITION_OUT_OF_SPLIT_RANGE, TableConflict, TableConflictReason,
     branch_not_active, directory_epoch_mismatch_message, is_partition_moved_error,
-    partition_out_of_split_range, table_id_exists_message, table_name_exists_message,
+    partition_out_of_split_range, split_fence_token_mismatch_error, table_id_exists_message,
+    table_name_exists_message,
 };
 pub use dto::{
     AbortTransactReq, AckCdcReq, BatchGetReq, BatchGetResp, BatchGetTableItems, BatchGetTableKeys,
@@ -87,7 +88,8 @@ pub use item::{
 };
 pub use order_key::{encode_escaped_bytes, ordered_f64, ordered_i64};
 pub use partition::{
-    PartitionDirectorySnapshot, PartitionId, PartitionRange, ReplicaGroupId, gsi_partition_index,
+    PartitionDirectorySnapshot, PartitionId, PartitionRange, ReplicaGroupId, SplitPurgePage,
+    SplitPurgeReq, SplitSealReq, gsi_partition_index,
 };
 pub use platform_client::PlatformTableClient;
 pub use ports::{

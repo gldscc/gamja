@@ -52,21 +52,16 @@ impl TableSplitPort for TableRuntime {
         })
     }
 
-    fn import_range_snapshot(&self, bytes: &[u8]) -> Result<usize> {
-        let res = self.timed_write(|| self.engine.import_range_snapshot(bytes));
+    fn import_range_snapshot(&self, bytes: &[u8], op_id: u64) -> Result<usize> {
+        let res = self.timed_write(|| self.engine.import_range_snapshot_for_op(bytes, op_id));
         if res.is_ok() {
             self.metrics.refresh_inventory(&self.engine);
         }
         res
     }
 
-    fn seal_split_range(
-        &self,
-        table_id: TableId,
-        start_pk: &[u8],
-        end_pk: Option<&[u8]>,
-    ) -> Result<u64> {
-        let res = self.timed_write(|| self.engine.seal_split_range(table_id, start_pk, end_pk));
+    fn seal_split_range(&self, req: &contracts::table::SplitSealReq) -> Result<u64> {
+        let res = self.timed_write(|| self.engine.seal_split_range(req));
         if res.is_ok() {
             self.metrics.record_split();
         }
@@ -75,14 +70,9 @@ impl TableSplitPort for TableRuntime {
 
     fn purge_fenced_out_split_range(
         &self,
-        table_id: TableId,
-        keep_start_pk: &[u8],
-        keep_end_pk: Option<&[u8]>,
-    ) -> Result<u64> {
-        let res = self.timed_write(|| {
-            self.engine
-                .purge_fenced_out_split_range(table_id, keep_start_pk, keep_end_pk)
-        });
+        req: &contracts::table::SplitPurgeReq,
+    ) -> Result<contracts::table::SplitPurgePage> {
+        let res = self.timed_write(|| self.engine.purge_fenced_out_split_range(req));
         if res.is_ok() {
             self.metrics.refresh_inventory(&self.engine);
         }
