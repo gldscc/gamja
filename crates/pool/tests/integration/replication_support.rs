@@ -39,10 +39,17 @@ pub fn open_shared_runtime(image: &Path) -> Result<Arc<Runtime>> {
 }
 
 pub fn make_cluster_slab(root: &Path) -> Result<Arc<replication::slab::SlabFabric>> {
-    let transport = Arc::new(replication::slab::LocalTransport::open(root)?);
+    let img = root.join("cluster-slab.img");
+    let transport = Arc::new(replication::slab::BlockTransport::new());
+    let ring = transport.open_or_format_disk(
+        rep_id(1),
+        &img,
+        volume::block_container::MIN_CONTAINER_CAPACITY,
+        "disk-01",
+    )?;
     let mut cfg = replication::slab::SlabConfig::new(vec![make_target(1, "rack-0")]);
     cfg.fault_tolerance = 0;
-    cfg.meta_root = Some(root.to_path_buf());
+    cfg.meta_ring = Some(ring);
     Ok(Arc::new(replication::slab::SlabFabric::new(
         cfg, transport,
     )?))

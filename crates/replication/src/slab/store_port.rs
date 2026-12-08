@@ -140,6 +140,7 @@ impl SlabPort for SlabFabric {
                 && let Some(wal) = &self.wal
             {
                 wal.record_pins(&wal_pins)?;
+                self.checkpoint_wal_if_needed()?;
             }
             Ok(())
         })();
@@ -181,6 +182,7 @@ impl SlabPort for SlabFabric {
         self.cas.release_batch(ptrs)?;
         if let Some(wal) = &self.wal {
             wal.record_releases(ptrs)?;
+            self.checkpoint_wal_if_needed()?;
         }
         Ok(())
     }

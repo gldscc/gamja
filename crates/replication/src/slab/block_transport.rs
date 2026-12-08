@@ -3,21 +3,29 @@
 
 use super::{
     format::{SegmentHeader, SlabDescribePayload, SlabShardStripeFrame, SlabShardStripeLocation},
+    store::{SlabConfig, SlabFabric},
     transport::{LocalSlabShard, ShardAppendItem, ShardTransport},
 };
 use arc_swap::ArcSwap;
 use contracts::{replication::ReplicaId, slab::SlabId};
 use model::{Error, ErrorKind, Result};
 use parking_lot::Mutex;
+use placement::{MediaClass, TierRole, replication::ReplicaTarget};
 use std::{
     collections::{BTreeMap, HashMap},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
 };
-use volume::block_container::{BlockSlabAppendItem, BlockSlabRegion};
+use volume::{
+    Store,
+    block_container::{
+        BlockContainer, BlockContainerFormat, BlockSlabAppendItem, BlockSlabRegion,
+        MIN_CONTAINER_CAPACITY, RingLane, RingWal,
+    },
+};
 
 /// Callback invoked once when a registered local disk transitions into the fenced state.
 pub type DiskFencedHook = Arc<dyn Fn(ReplicaId, &str) + Send + Sync>;
@@ -79,6 +87,32 @@ impl BlockTransport {
         let mut next = (**current).clone();
         next.insert(replica, entry);
         self.disks.store(Arc::new(next));
+    }
+
+    /// Register an already-opened [`BlockContainer`]'s Region 4 [`BlockSlabRegion`] under `replica`.
+    pub fn register_container(&self, replica: ReplicaId, container: &BlockContainer) {
+        self.register_disk(
+            replica,
+            Arc::clone(container.slab_region()),
+            container.disk_id(),
+        );
+    }
+
+    /// Open an existing self-contained [`BlockContainer`] image at `path` or format a new one
+    /// with at least [`MIN_CONTAINER_CAPACITY`] bytes, register its Region 4 slab store under
+    /// `replica`, and return its Region 2 [`RingLane::MetaWal`] handle.
+    pub fn open_or_format_disk(
+        &self,
+        replica: ReplicaId,
+        path: impl AsRef<Path>,
+        capacity_bytes: u64,
+        disk_id: impl Into<String>,
+    ) -> Result<Arc<RingWal>> {
+        let path = path.as_ref();
+        let disk_id = disk_id.into();
+        let container = open_or_format_container(path, capacity_bytes, replica, &disk_id)?;
+        self.register_container(replica, &container);
+        Ok(Arc::clone(container.ring_wal(RingLane::MetaWal)))
     }
 
     pub fn owns_replica(&self, replica: ReplicaId) -> bool {
@@ -160,18 +194,16 @@ impl BlockTransport {
         })?;
         let seg_len = u32::from_be_bytes([len_buf[0], len_buf[1], len_buf[2], len_buf[3]]) as usize;
         if seg_len == 0 || seg_len > 4096 {
-            let err = Error::Corruption("invalid block slab segment header length".into());
-            self.fence_disk(replica, &err.to_string());
-            return Err(err);
+            return Err(Error::Corruption(
+                "invalid block slab segment header length".into(),
+            ));
         }
         let seg_buf = self.run_disk_op(&entry, || {
             entry
                 .slab_region
                 .read_slot_bytes(slab_id.0, shard_index, 4, seg_len)
         })?;
-        SegmentHeader::decode(&seg_buf).inspect_err(|err| {
-            self.maybe_fence(replica, err);
-        })
+        SegmentHeader::decode(&seg_buf)
     }
 
     fn healthy_entry(&self, replica: ReplicaId) -> Result<Arc<BlockDiskEntry>> {
@@ -416,5 +448,85 @@ impl BlockTransport {
             Err(Error::NotFound) => Ok(None),
             Err(err) => Err(err),
         }
+    }
+}
+
+fn open_or_format_container(
+    path: &Path,
+    capacity_bytes: u64,
+    replica: ReplicaId,
+    disk_id: &str,
+) -> Result<BlockContainer> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        model::fs::private_dir(parent)?;
+    }
+    if path.exists() && std::fs::metadata(path).is_ok_and(|m| m.len() > 0) {
+        BlockContainer::open(path)
+    } else {
+        BlockContainer::format_file(
+            path,
+            capacity_bytes.max(MIN_CONTAINER_CAPACITY),
+            BlockContainerFormat {
+                pool_id: replica.0,
+                replica_id: replica.0,
+                disk_id: disk_id.to_owned(),
+                slab_slot_bytes: None,
+            },
+        )
+    }
+}
+
+impl SlabFabric {
+    /// Open a single-node embedded [`SlabFabric`] directly bound to an existing [`BlockContainer`]'s
+    /// Region 4 [`BlockSlabRegion`] and Region 2 [`RingLane::MetaWal`].
+    pub fn open_embedded_container(
+        container: &BlockContainer,
+        volume_store: Option<Arc<Store>>,
+    ) -> Result<Self> {
+        let sb = container.superblock();
+        let replica = if sb.replica_id == [0u8; 16] {
+            ReplicaId([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+        } else {
+            ReplicaId(sb.replica_id)
+        };
+        let transport = Arc::new(BlockTransport::new());
+        transport.register_container(replica, container);
+        let target = ReplicaTarget {
+            replica,
+            pool: model::hex::encode(&sb.pool_id),
+            node: "local-node".into(),
+            zone: None,
+            rack: None,
+            backing_devices: vec![container.disk_id().to_owned()],
+            capacity_bytes: sb.capacity.max(1),
+            unavailable_bytes: 0,
+            weight: 1,
+            media_class: MediaClass::Nvme,
+            tier_role: TierRole::Hot,
+            labels: Default::default(),
+            primary_affinity: 1,
+            draining: false,
+            unhealthy: false,
+        };
+        let mut cfg = SlabConfig::new(vec![target]);
+        cfg.primary_hint = Some(replica);
+        cfg.fault_tolerance = 0;
+        cfg.meta_ring = Some(Arc::clone(container.ring_wal(RingLane::MetaWal)));
+        cfg.volume_store = volume_store;
+        Self::new(cfg, transport)
+    }
+
+    /// Open or format a standalone self-contained [`BlockContainer`] image file at `path`
+    /// (with zero external `.slab` or WAL files) and bind a [`SlabFabric`] to it.
+    pub fn open_embedded_image(
+        path: impl AsRef<Path>,
+        capacity_bytes: u64,
+        volume_store: Option<Arc<Store>>,
+    ) -> Result<Self> {
+        let replica = ReplicaId([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        let container = open_or_format_container(path.as_ref(), capacity_bytes, replica, "slab-0")?;
+        Self::open_embedded_container(&container, volume_store)
     }
 }

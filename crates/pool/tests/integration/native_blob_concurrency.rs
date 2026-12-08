@@ -89,8 +89,12 @@ fn stream_concurrency_and_memory_pressure_enforce_admission_without_holding_writ
     for release in releases {
         release.send(()).unwrap();
     }
-    for (index, task) in threads.into_iter().enumerate() {
-        let receipt = match task.join().unwrap() {
+    let outcomes: Vec<_> = threads
+        .into_iter()
+        .map(|task| task.join().unwrap())
+        .collect();
+    for (index, outcome) in outcomes.into_iter().enumerate() {
+        let receipt = match outcome {
             Ok(receipt) => receipt,
             Err(Error::ResourceExhausted(_)) => receipt(&blob, index as u128 + 1, b"same")?,
             Err(error) => return Err(error),

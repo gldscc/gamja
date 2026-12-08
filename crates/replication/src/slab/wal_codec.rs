@@ -1,4 +1,4 @@
-//! Binary frame encoding and decoding for unified `slab_meta.wal` (`Magic::SlabMetaWal`).
+//! Binary frame encoding and decoding for embedded `RingLane::MetaWal` (`Magic::SlabMetaWal`).
 #![forbid(unsafe_code)]
 
 use super::{

@@ -62,8 +62,9 @@ impl MultiDiskFixture {
             None,
             limits.clone(),
         )?);
-        let fabric = Arc::new(replication::slab::SlabFabric::open_local_dir(
-            dir.path().join("slabs"),
+        let fabric = Arc::new(replication::slab::SlabFabric::open_embedded_image(
+            dir.path().join("slabs.img"),
+            volume::block_container::MIN_CONTAINER_CAPACITY,
             None,
         )?);
         let slab: Arc<dyn SlabPort> = Arc::clone(&fabric) as Arc<dyn SlabPort>;

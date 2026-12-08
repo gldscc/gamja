@@ -7,10 +7,14 @@
 //! cache-line-padded [`model::cache::ShardedCache`] tables keyed by TLS
 //! generation, endpoint, and timeout.
 
-use crate::client::{
-    AgentClient, ClientConfig, RdbPeerClient, SlabClient, SqsRpcClient, TableClient,
+use crate::{
+    client::{
+        AgentClient, ClientConfig, Connection, RdbPeerClient, SlabClient, SqsRpcClient, TableClient,
+    },
+    replication::ReplicationClient,
 };
 use arc_swap::ArcSwap;
+use contracts::replication::{MAX_SEGMENT_BYTES, ReplicaId};
 use model::{Error, Result, cache::ShardedCache};
 use parking_lot::Mutex;
 use pki::tls::ClientTlsConfig;
@@ -41,6 +45,7 @@ enum PeerClientKind {
     Slab,
     Sqs,
     Rdb,
+    Replication,
 }
 
 #[derive(Default)]
@@ -50,11 +55,11 @@ struct EndpointIndex {
     slab_keys: HashSet<PeerCacheKey>,
     sqs_keys: HashSet<PeerCacheKey>,
     rdb_keys: HashSet<PeerCacheKey>,
+    replication_keys: HashSet<PeerCacheKey>,
 }
 
 struct DirectPeerPoolInner {
     capacity: usize,
-    plaintext_token: String,
     tls: ArcSwap<TlsGeneration>,
     reload_lock: Mutex<()>,
     agent_cache: ShardedCache<PeerCacheKey, AgentClient>,
@@ -62,6 +67,7 @@ struct DirectPeerPoolInner {
     slab_cache: ShardedCache<PeerCacheKey, SlabClient>,
     sqs_cache: ShardedCache<PeerCacheKey, SqsRpcClient>,
     rdb_cache: ShardedCache<PeerCacheKey, RdbPeerClient>,
+    replication_cache: ShardedCache<PeerCacheKey, Connection>,
     endpoint_keys: ShardedCache<SocketAddr, Arc<Mutex<EndpointIndex>>>,
 }
 
@@ -79,34 +85,19 @@ impl DirectPeerPool {
         Ok(Self::with_capacity(
             DEFAULT_PEER_CACHE_CAPACITY,
             Some(config),
-            PLAINTEXT_LOOPBACK_TOKEN.to_owned(),
         ))
     }
 
     /// Construct a loopback-only plaintext peer pool for local and unit tests.
     pub fn new_plaintext() -> Self {
-        Self::with_capacity(
-            DEFAULT_PEER_CACHE_CAPACITY,
-            None,
-            PLAINTEXT_LOOPBACK_TOKEN.to_owned(),
-        )
+        Self::with_capacity(DEFAULT_PEER_CACHE_CAPACITY, None)
     }
 
-    /// Construct a loopback-only plaintext peer pool authenticated with a caller-chosen bearer token.
-    pub fn new_plaintext_with_token(token: impl Into<String>) -> Self {
-        Self::with_capacity(DEFAULT_PEER_CACHE_CAPACITY, None, token.into())
-    }
-
-    fn with_capacity(
-        capacity: usize,
-        config: Option<ClientTlsConfig>,
-        plaintext_token: String,
-    ) -> Self {
+    fn with_capacity(capacity: usize, config: Option<ClientTlsConfig>) -> Self {
         let cap = capacity.max(1);
         Self {
             inner: Arc::new(DirectPeerPoolInner {
                 capacity: cap,
-                plaintext_token,
                 tls: ArcSwap::from_pointee(TlsGeneration {
                     generation: 1,
                     config,
@@ -117,6 +108,7 @@ impl DirectPeerPool {
                 slab_cache: ShardedCache::new(cap),
                 sqs_cache: ShardedCache::new(cap),
                 rdb_cache: ShardedCache::new(cap),
+                replication_cache: ShardedCache::new(cap),
                 endpoint_keys: ShardedCache::new(cap),
             }),
         }
@@ -144,6 +136,7 @@ impl DirectPeerPool {
         self.inner.slab_cache.clear();
         self.inner.sqs_cache.clear();
         self.inner.rdb_cache.clear();
+        self.inner.replication_cache.clear();
         self.inner.endpoint_keys.clear();
         Ok(())
     }
@@ -207,6 +200,27 @@ impl DirectPeerPool {
             timeout,
             RdbPeerClient::with_tls_config,
         )
+    }
+
+    /// Return a pooled keep-alive [`ReplicationClient`] for Tier 1 quorum replication RPCs.
+    pub fn replication_client(
+        &self,
+        replica: ReplicaId,
+        addr: SocketAddr,
+        timeout: Duration,
+    ) -> Result<ReplicationClient> {
+        replica.validate()?;
+        let conn = self.cached_peer_client(
+            PeerClientKind::Replication,
+            &self.inner.replication_cache,
+            addr,
+            timeout,
+            |mut cfg, tls| {
+                cfg.max_stream_bytes = MAX_SEGMENT_BYTES;
+                Connection::replication_peer(cfg, tls)
+            },
+        )?;
+        ReplicationClient::from_connection(replica, conn)
     }
 
     /// Return a pooled keep-alive [`crate::BranchClient`] sharing the cached peer connection.
@@ -299,12 +313,7 @@ impl DirectPeerPool {
         }
         let mut inserted = false;
         let client = cache.get_or_try_insert_with(&key, || {
-            let cfg = client_config_for(
-                addr,
-                timeout,
-                tls_gen.config.is_some(),
-                &self.inner.plaintext_token,
-            );
+            let cfg = client_config_for(addr, timeout, tls_gen.config.is_some());
             let client = build(cfg, tls_gen.config.clone())?;
             inserted = true;
             Ok::<_, Error>(client)
@@ -322,7 +331,7 @@ impl DirectPeerPool {
         let Some(entry) = self.inner.endpoint_keys.remove(&addr) else {
             return;
         };
-        let (agent_keys, table_keys, slab_keys, sqs_keys, rdb_keys) = {
+        let (agent_keys, table_keys, slab_keys, sqs_keys, rdb_keys, replication_keys) = {
             let mut guard = entry.lock();
             (
                 std::mem::take(&mut guard.agent_keys),
@@ -330,6 +339,7 @@ impl DirectPeerPool {
                 std::mem::take(&mut guard.slab_keys),
                 std::mem::take(&mut guard.sqs_keys),
                 std::mem::take(&mut guard.rdb_keys),
+                std::mem::take(&mut guard.replication_keys),
             )
         };
         for key in agent_keys {
@@ -347,6 +357,9 @@ impl DirectPeerPool {
         for key in rdb_keys {
             self.inner.rdb_cache.remove(&key);
         }
+        for key in replication_keys {
+            self.inner.replication_cache.remove(&key);
+        }
     }
 
     fn record_peer_key(&self, kind: PeerClientKind, key: PeerCacheKey) {
@@ -361,6 +374,7 @@ impl DirectPeerPool {
             PeerClientKind::Slab => &mut guard.slab_keys,
             PeerClientKind::Sqs => &mut guard.sqs_keys,
             PeerClientKind::Rdb => &mut guard.rdb_keys,
+            PeerClientKind::Replication => &mut guard.replication_keys,
         };
         if set.len() >= self.inner.capacity {
             set.clear();
@@ -388,16 +402,11 @@ fn validated_timeout_ms(timeout: Duration) -> Result<u64> {
     Ok(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX))
 }
 
-fn client_config_for(
-    addr: SocketAddr,
-    timeout: Duration,
-    has_tls: bool,
-    plaintext_token: &str,
-) -> ClientConfig {
+fn client_config_for(addr: SocketAddr, timeout: Duration, has_tls: bool) -> ClientConfig {
     let mut cfg = if has_tls {
         ClientConfig::mtls(addr)
     } else {
-        ClientConfig::new(addr, plaintext_token)
+        ClientConfig::new(addr, PLAINTEXT_LOOPBACK_TOKEN)
     };
     cfg.timeout = timeout;
     cfg
@@ -476,7 +485,7 @@ mod tests {
 
     #[test]
     fn bounded_eviction_respects_clock_cache_capacity() -> Result<()> {
-        let small = DirectPeerPool::with_capacity(2, None, PLAINTEXT_LOOPBACK_TOKEN.to_owned());
+        let small = DirectPeerPool::with_capacity(2, None);
         let timeout = Duration::from_secs(5);
         let a1 = loopback(17_201);
         let a2 = loopback(17_202);

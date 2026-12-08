@@ -559,8 +559,8 @@ pub fn run(args: &Args) -> Result<VectorBenchReport> {
     let mut limits = args.settings.native_limits()?;
     limits.max_read_views = limits.max_read_views.max(64);
     let store = Arc::new(Store::new(group, limits)?);
-    let slab = Arc::new(replication::slab::SlabFabric::open_local_dir(
-        args.directory.join("slabs"),
+    let slab = Arc::new(replication::slab::SlabFabric::open_embedded_container(
+        store.block_container(),
         Some(Arc::clone(&store)),
     )?);
     let engine = Arc::new(TableEngine::new(store, slab));

@@ -64,8 +64,9 @@ fn open_k4_router(
     Arc<MicroStoreTableRouter>,
     Arc<AgentAutoRagRpc>,
 )> {
-    let fabric = Arc::new(replication::slab::SlabFabric::open_local_dir(
-        root.join("slabs"),
+    let fabric = Arc::new(replication::slab::SlabFabric::open_embedded_image(
+        root.join("slabs.img"),
+        volume::block_container::MIN_CONTAINER_CAPACITY,
         None,
     )?);
     let slab: Arc<dyn SlabPort> = Arc::clone(&fabric) as Arc<dyn SlabPort>;

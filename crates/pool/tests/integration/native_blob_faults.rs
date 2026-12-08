@@ -3,8 +3,7 @@ use contracts::BlobPort;
 use model::{DatasetId, Error, OperationId, Result};
 use pool::blob::NativeBlob;
 use std::{
-    fs::OpenOptions,
-    io::{self, Read, Seek, SeekFrom, Write},
+    io::{self, Read},
     sync::Arc,
 };
 use volume::{
@@ -38,33 +37,25 @@ fn payload_corruption_bounds_hash_index_range_isolation_and_cleanup_hooks() -> R
             Ok(())
         })?;
         let first_ptr = ptrs[0];
-        let mut slab_root = f.path.as_os_str().to_os_string();
-        slab_root.push(".slab");
-        let replica_hex = model::hex::encode(&f.store.id());
-        let shard_path = std::path::PathBuf::from(slab_root).join(format!(
-            "{replica_hex}/slab-{:016x}-00.slab",
-            first_ptr.slab_id.0
-        ));
-
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&shard_path)?;
-        let mut prefix_len_buf = [0u8; 4];
-        file.read_exact(&mut prefix_len_buf)?;
-        let seg_len = u64::from(u32::from_be_bytes(prefix_len_buf));
-        file.seek(SeekFrom::Start(4 + seg_len))?;
-        file.read_exact(&mut prefix_len_buf)?;
-        let stripe_len = u64::from(u32::from_be_bytes(prefix_len_buf));
-        let header_len = 8 + seg_len + stripe_len;
-        let offset = header_len + u64::from(first_ptr.byte_offset);
-        let mut first = [0];
-        file.seek(SeekFrom::Start(offset))?;
-        file.read_exact(&mut first)?;
+        let region = f.store.block_container().slab_region();
+        let seg_len_buf = region.read_slot_bytes(first_ptr.slab_id.0, 0, 0, 4)?;
+        let seg_len = u64::from(u32::from_be_bytes([
+            seg_len_buf[0],
+            seg_len_buf[1],
+            seg_len_buf[2],
+            seg_len_buf[3],
+        ]));
+        let stripe_len_buf = region.read_slot_bytes(first_ptr.slab_id.0, 0, 4 + seg_len, 4)?;
+        let stripe_len = u64::from(u32::from_be_bytes([
+            stripe_len_buf[0],
+            stripe_len_buf[1],
+            stripe_len_buf[2],
+            stripe_len_buf[3],
+        ]));
+        let offset = 8 + seg_len + stripe_len + u64::from(first_ptr.byte_offset);
+        let mut first = region.read_range(first_ptr.slab_id.0, 0, offset, 1)?;
         first[0] ^= 0x40;
-        file.seek(SeekFrom::Start(offset))?;
-        file.write_all(&first)?;
-        file.sync_all()?;
+        region.repair_range(first_ptr.slab_id.0, 0, offset, &first)?;
 
         let mut tail = Vec::new();
         f.blob

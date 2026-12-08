@@ -324,6 +324,7 @@ impl ReplicationCluster {
                 retired_coordinators: Mutex::new(Vec::new()),
             },
             control: ClusterControlState {
+                peer_pool: ArcSwapOption::empty(),
                 tls: ArcSwapOption::new(peer_tls.map(Arc::new)),
                 bearer: bearer.map(|b| Zeroizing::new(b.to_owned())),
                 heartbeat_wake,
