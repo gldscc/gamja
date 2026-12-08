@@ -56,5 +56,5 @@ pub use topology::{
     PlacementPlan, parse_manual_erasure_profile, plan_placement, plan_placement_with_policy,
     select_profile,
 };
-pub use transport::{LocalSlabShard, LocalTransport, ShardAppendItem, ShardTransport};
+pub use transport::{LocalSlabShard, ShardAppendItem, ShardTransport};
 pub use writer::{StripeDir, StripeRecord, write_packed_stripe};

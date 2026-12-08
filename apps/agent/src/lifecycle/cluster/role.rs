@@ -440,9 +440,11 @@ mod tests {
             erasure: ErasureScheme::RS_2_1,
             reconcile: ReconcilePolicy::default(),
         };
-        let f_local = Arc::new(replication::LocalTransport::open(
-            dir.path().join("f-slabs"),
-        )?);
+        let f_local = Arc::new(replication::BlockTransport::new());
+        f_local.register_container(
+            follower_id,
+            f_router.primary_shard().store.block_container(),
+        );
         let f_target = placement::replication::ReplicaTarget {
             replica: follower_id,
             pool: "pool".into(),

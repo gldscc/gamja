@@ -1,28 +1,55 @@
 use super::*;
 use crate::{
     Pool,
-    test_support::{
-        create_image, make_target, pattern_bytes, rep_id, replication::flip_bit_on_disk,
-    },
+    test_support::{create_image, make_target, pattern_bytes, rep_id},
 };
 use contracts::replication::ReplicaId;
 use contracts::slab::{SlabId, SlabPort};
 use model::{DatasetId, ObjectCondition, exec::global_fanout_pool};
 use parking_lot::Condvar;
 use placement::PlacementPolicy;
-use replication::{LocalTransport, ShardTransport, SlabConfig, SlabFabric};
+use replication::{BlockTransport, ShardTransport, SlabConfig, SlabFabric};
 use std::{
     sync::atomic::{AtomicBool, AtomicUsize},
     time::{Duration, Instant},
 };
+
+fn open_embedded_block_transport(
+    dir: &std::path::Path,
+    prefix: &str,
+    nodes: u8,
+) -> Result<Arc<BlockTransport>> {
+    let local = Arc::new(BlockTransport::new());
+    for i in 1..=nodes {
+        local.open_or_format_disk(
+            rep_id(i),
+            dir.join(format!("{prefix}-disk-{i}.img")),
+            volume::block_container::MIN_CONTAINER_CAPACITY,
+            format!("{prefix}-disk-{i}"),
+        )?;
+    }
+    Ok(local)
+}
+
+fn flip_shard_bit(
+    tx: &dyn ShardTransport,
+    replica: ReplicaId,
+    slab_id: SlabId,
+    shard_index: u8,
+    offset: u64,
+) -> Result<()> {
+    let mut b = tx.read_range(replica, slab_id, shard_index, offset, 1)?;
+    b[0] ^= 0x80;
+    tx.repair_range(replica, slab_id, shard_index, offset, &b)
+}
 
 fn build_slab_fabric(
     dir: &std::path::Path,
     nodes: u8,
     erasure_tag: &str,
     transport: Option<Arc<dyn ShardTransport>>,
-) -> Result<(Arc<LocalTransport>, Arc<SlabFabric>)> {
-    let local = Arc::new(LocalTransport::open(dir.join("slabs"))?);
+) -> Result<(Arc<BlockTransport>, Arc<SlabFabric>)> {
+    let local = open_embedded_block_transport(dir, "slabs", nodes)?;
     let targets: Vec<_> = (1..=nodes)
         .map(|i| make_target(i, &format!("rack-{}", (i - 1) % 4)))
         .collect();
@@ -83,8 +110,11 @@ fn run_repair(
 
     let victim_loc = &stripes[0].location.shards[victim_idx];
     let victim_off = stripes[0].shard_disk_offsets[victim_idx].unwrap() + offset;
-    flip_bit_on_disk(
-        &local.shard_path(ReplicaId(victim_loc.replica), slab_id, victim_loc.index),
+    flip_shard_bit(
+        local.as_ref(),
+        ReplicaId(victim_loc.replica),
+        slab_id,
+        victim_loc.index,
         victim_off,
     )?;
 
@@ -433,7 +463,7 @@ impl Drop for InFlightGuard<'_> {
 }
 
 struct InstrumentedSlabTransport {
-    inner: Arc<LocalTransport>,
+    inner: Arc<BlockTransport>,
     stats: Arc<ParallelProbeStats>,
     unavailable_replica: Option<ReplicaId>,
     wait_replica: Option<ReplicaId>,
@@ -446,7 +476,7 @@ struct InstrumentedSlabTransport {
 
 impl InstrumentedSlabTransport {
     fn new(
-        inner: Arc<LocalTransport>,
+        inner: Arc<BlockTransport>,
         stats: Arc<ParallelProbeStats>,
         unavailable_replica: Option<ReplicaId>,
         wait_replica: Option<ReplicaId>,
@@ -564,7 +594,7 @@ fn tier2_scrub_verifies_shards_concurrently_and_repairs_in_deterministic_order()
     let store = pool.raw_store();
 
     let total_shards = 7usize;
-    let local = Arc::new(LocalTransport::open(dir.path().join("slabs"))?);
+    let local = open_embedded_block_transport(dir.path(), "parallel", 7)?;
     let expected_concurrency = (global_fanout_pool().active_workers() + 1).min(total_shards);
     assert!(
         expected_concurrency >= 2,
@@ -573,7 +603,8 @@ fn tier2_scrub_verifies_shards_concurrently_and_repairs_in_deterministic_order()
 
     let stats = Arc::new(ParallelProbeStats::new(expected_concurrency));
     let signal = Arc::new(OneShotSignal::new());
-    let (_, fab_probe) = build_slab_fabric(dir.path(), 7, "rs_4_3", None)?;
+    let probe_dir = dir.path().join("probe");
+    let (_, fab_probe) = build_slab_fabric(&probe_dir, 7, "rs_4_3", None)?;
     let payload = pattern_bytes(60 * 1024, 42);
     let _ptr0 = fab_probe.put(&payload)?;
     let slab0 = fab_probe.seal_active_slab()?;
@@ -591,7 +622,8 @@ fn tier2_scrub_verifies_shards_concurrently_and_repairs_in_deterministic_order()
         Some(rep4),
         Some(signal),
     ));
-    let (_, fabric) = build_slab_fabric(dir.path(), 7, "rs_4_3", Some(tx.clone()))?;
+    let run_dir = dir.path().join("run");
+    let (_, fabric) = build_slab_fabric(&run_dir, 7, "rs_4_3", Some(tx.clone()))?;
     let ptr = fabric.put(&payload)?;
     let slab_id = fabric.seal_active_slab()?;
     let stripes = fabric.directory().slab_stripes(slab_id);
@@ -600,8 +632,11 @@ fn tier2_scrub_verifies_shards_concurrently_and_repairs_in_deterministic_order()
     for victim_idx in [1usize, 4usize] {
         let victim = &stripes[0].location.shards[victim_idx];
         let off = stripes[0].shard_disk_offsets[victim_idx].unwrap() + 128;
-        flip_bit_on_disk(
-            &local.shard_path(ReplicaId(victim.replica), slab_id, victim.index),
+        flip_shard_bit(
+            local.as_ref(),
+            ReplicaId(victim.replica),
+            slab_id,
+            victim.index,
             off,
         )?;
     }

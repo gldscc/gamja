@@ -22,7 +22,7 @@ use std::{
     sync::{Arc, atomic::AtomicU32},
     time::Duration,
 };
-use transport::ReplicationClient;
+use transport::{DirectPeerPool, ReplicationClient};
 use zeroize::Zeroizing;
 
 #[derive(Clone)]
@@ -88,6 +88,7 @@ pub(super) struct RoleCoordinatorState {
 
 /// Peer transport credentials, heartbeat wakeup, and maintenance tracker handles.
 pub(super) struct ClusterControlState {
+    pub(super) peer_pool: ArcSwapOption<DirectPeerPool>,
     pub(super) tls: ArcSwapOption<PeerTls>,
     pub(super) bearer: Option<Zeroizing<String>>,
     pub(super) heartbeat_wake: ShutdownSignal,
@@ -143,6 +144,38 @@ impl ReplicationCluster {
             cert: cert.to_vec(),
             key: Zeroizing::new(key.to_vec()),
         })));
+    }
+
+    /// Attach the shared node-wide [`DirectPeerPool`] SSOT so replication peer clients
+    /// reuse pre-parsed mTLS credentials and keep-alive connections across the agent.
+    pub fn attach_peer_pool(&self, pool: Arc<DirectPeerPool>) -> model::Result<()> {
+        self.control.peer_pool.store(Some(Arc::clone(&pool)));
+        let _write = self.role.role_state_lock.lock();
+        let current = self.role.role_state.load();
+        if current.coordinators.is_empty() && !current.peers.is_empty() {
+            let timeout = self.meta.config.rpc_timeout();
+            let mut next = (**current).clone();
+            let mut rebuilt = Vec::with_capacity(current.peers.len());
+            for peer in &current.peers {
+                let client = Arc::new(pool.replication_client(
+                    peer.config.replica_id,
+                    peer.config.address,
+                    timeout,
+                )?);
+                rebuilt.push(PeerEndpoint {
+                    config: peer.config.clone(),
+                    client,
+                });
+            }
+            next.peers = rebuilt;
+            self.role.role_state.store(Arc::new(next));
+        }
+        Ok(())
+    }
+
+    /// Return the attached node-wide [`DirectPeerPool`] SSOT, if bound.
+    pub fn peer_pool(&self) -> Option<Arc<DirectPeerPool>> {
+        self.control.peer_pool.load_full()
     }
 
     pub fn set_maintenance_tracker(&self, tracker: Arc<ActiveMaintenanceTracker>) {

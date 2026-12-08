@@ -1,5 +1,5 @@
 //! Tier 2 orphan shard auto-scrub and grace-windowed `delete_shard` garbage collector
-//! operating natively on [`SlabFabric`], `StripeDir`, and [`LocalTransport`].
+//! operating natively on [`SlabFabric`], `StripeDir`, and [`ShardTransport`].
 //!
 //! Protects in-flight readers holding prior `SlabLoc` epochs by deferring remote
 //! `delete_shard` execution and local reverse-scrub deletions past a configurable grace window
@@ -12,7 +12,7 @@
 //!    `ShardTransport::delete_shard` only once `now_ms >= grace_until_ms`; removes queue entries on
 //!    `Ok(())` or `Error::NotFound`, and retains entries for retry on transient failures.
 //! 3. **Fail-closed local reverse-scrub** ([`OrphanShardGc::reverse_scrub_local`]): scans
-//!    [`LocalTransport::list_local_shards`] against `SlabFabric::directory()` (and peer
+//!    [`ShardTransport::list_local_shards`] against `SlabFabric::directory()` (and peer
 //!    `describe_slab` for peer-created slabs) and deletes ONLY shards that are BOTH unreferenced
 //!    AND older than `grace_window_ms`. If ANY peer reference check fails, deletes NOTHING.
 
@@ -27,7 +27,7 @@ use contracts::{
 };
 use model::{Error, Result, io};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -255,6 +255,7 @@ impl OrphanShardGc {
                 .state
                 .list_shard_deletes(MAX_PENDING_DELETE_SCAN_LIMIT)?;
             let mut processed_rpcs = 0usize;
+            let mut touched_slabs: HashSet<SlabId> = HashSet::new();
 
             for (entry, shard_bytes) in pending {
                 report.inspected += 1;
@@ -299,6 +300,7 @@ impl OrphanShardGc {
                             entry.shard_index,
                             entry.target_replica,
                         )?;
+                        touched_slabs.insert(entry.slab_id);
                         report.deleted += 1;
                         report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(shard_bytes);
                         self.deleted_remote_shards_total
@@ -311,11 +313,18 @@ impl OrphanShardGc {
                     }
                 }
             }
+            for slab_id in touched_slabs {
+                if fabric.directory().locate_arc(slab_id).is_none()
+                    && !self.state.has_pending_shard_deletes_for_slab(slab_id)?
+                {
+                    fabric.prune_retired_slab(slab_id);
+                }
+            }
             Ok(report)
         })
     }
 
-    /// Periodic fail-closed reverse-scrub of [`LocalTransport`] against `SlabFabric::directory()`.
+    /// Periodic fail-closed reverse-scrub of local [`ShardTransport`] against `SlabFabric::directory()`.
     ///
     /// Executes in two strict phases:
     /// - **Phase 1 (Read-Only Classification)**: verifies EVERY local shard against local
@@ -393,10 +402,27 @@ impl OrphanShardGc {
             }
 
             // Phase 2: delete only confirmed aged unreferenced orphan shards.
+            let mut deleted_slabs: HashSet<SlabId> = HashSet::new();
             for orphan in to_delete {
                 local.delete_shard(orphan.replica, orphan.slab_id, orphan.shard_index)?;
+                deleted_slabs.insert(orphan.slab_id);
                 report.deleted_orphans += 1;
                 report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(orphan.size_bytes);
+            }
+            if !deleted_slabs.is_empty() {
+                let remaining_local: HashSet<SlabId> = local
+                    .list_local_shards()?
+                    .into_iter()
+                    .map(|s| s.slab_id)
+                    .collect();
+                for slab_id in deleted_slabs {
+                    if !remaining_local.contains(&slab_id)
+                        && fabric.directory().locate_arc(slab_id).is_none()
+                        && !self.state.has_pending_shard_deletes_for_slab(slab_id)?
+                    {
+                        fabric.prune_retired_slab(slab_id);
+                    }
+                }
             }
 
             if report.deleted_orphans > 0 {

@@ -6905,3 +6905,114 @@ fn wave17a_rdb_planner_tx_guards() {
         4
     );
 }
+
+// ============================================================================
+// Wave 17B Permanent Regression Guards:
+//   - 100% Embedded `SlabFabric` (`BlockTransport` + `RingLane::MetaWal`):
+//     permanently ban `LocalTransport`, `LocalSlabBackend::mixed`,
+//     `LocalSlabBackend::from_file`, `WalBackend::File`, and `slab_meta.wal`
+//   - mTLS-only Node-Wide `DirectPeerPool` SSOT:
+//     permanently ban `DirectPeerPool::new_mtls_with_token` and
+//     `DirectPeerPool::new_plaintext_with_token`
+// ============================================================================
+
+const WAVE17B_FORBIDDEN_TOKENS: &[(&str, &str)] = &[
+    (
+        "LocalTransport",
+        "external directory `.slab` `LocalTransport` is permanently purged; use embedded `BlockTransport`",
+    ),
+    (
+        "LocalSlabBackend::mixed",
+        "mixed file/block `LocalSlabBackend::mixed` is permanently purged; use embedded `LocalSlabBackend::from_block`",
+    ),
+    (
+        "LocalSlabBackend::from_file",
+        "file-backed `LocalSlabBackend::from_file` is permanently purged; use embedded `LocalSlabBackend::from_block`",
+    ),
+    (
+        "WalBackend::File",
+        "external file-backed `WalBackend::File` is permanently purged; use embedded `RingLane::MetaWal`",
+    ),
+    (
+        "slab_meta.wal",
+        "external `slab_meta.wal` file is permanently purged; persist MetaWal inside `BlockContainer` `RingLane::MetaWal`",
+    ),
+    (
+        "DirectPeerPool::new_mtls_with_token",
+        "legacy bearer-token `DirectPeerPool::new_mtls_with_token` is permanently purged; use mTLS-only `DirectPeerPool::new_mtls`",
+    ),
+    (
+        "DirectPeerPool::new_plaintext_with_token",
+        "legacy bearer-token `DirectPeerPool::new_plaintext_with_token` is permanently purged; use mTLS-only `DirectPeerPool::new_mtls`",
+    ),
+];
+
+fn scan_wave17b_source(rel: &str, content: &str) -> Vec<String> {
+    let lines: Vec<(usize, &str)> = content
+        .lines()
+        .enumerate()
+        .map(|(idx, line)| (idx + 1, line))
+        .collect();
+    let cleaned = strip_rust_comments(&lines);
+    let mut violations = Vec::new();
+    for (line_no, code) in cleaned {
+        if code.trim().is_empty() {
+            continue;
+        }
+        for (token, hint) in WAVE17B_FORBIDDEN_TOKENS {
+            if code.contains(token) {
+                violations.push(format!("{rel}:{line_no}: forbidden `{token}` ({hint})"));
+            }
+        }
+    }
+    violations
+}
+
+#[test]
+fn wave17b_slab_embed_peer_pool_guards() {
+    let root = workspace_root();
+    let mut rs_paths = Vec::new();
+    for dir in ["crates", "apps"] {
+        collect_rs_files(&root.join(dir), &mut rs_paths);
+    }
+
+    let mut violations = Vec::new();
+    for path in &rs_paths {
+        let rel = path
+            .strip_prefix(&root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel == SSOT_GUARDS_REL || rel.starts_with("crates/dashboard/web/") {
+            continue;
+        }
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        violations.extend(scan_wave17b_source(&rel, &content));
+    }
+
+    assert!(
+        violations.is_empty(),
+        "Wave 17B embedded SlabFabric / DirectPeerPool SSOT guard violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+
+    // Self-check: detector catches all 7 banned tokens and ignores comments.
+    let bad = r#"
+        // LocalTransport WalBackend::File slab_meta.wal DirectPeerPool::new_mtls_with_token
+        fn bad() {
+            let _ = LocalTransport::open;
+            let _ = LocalSlabBackend::mixed;
+            let _ = LocalSlabBackend::from_file;
+            let _ = WalBackend::File;
+            let _ = "slab_meta.wal";
+            let _ = DirectPeerPool::new_mtls_with_token;
+            let _ = DirectPeerPool::new_plaintext_with_token;
+        }
+    "#;
+    assert_eq!(
+        scan_wave17b_source("crates/replication/src/slab/wal.rs", bad).len(),
+        7
+    );
+}

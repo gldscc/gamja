@@ -125,10 +125,12 @@ impl SlabFabric {
         if miss_indices.is_empty() {
             if !pinned_hits.is_empty()
                 && let Some(wal) = &self.wal
-                && let Err(err) = wal.record_pins(&pinned_hits)
             {
-                self.rollback_pinned(&rollback_pins);
-                return Err(err);
+                if let Err(err) = wal.record_pins(&pinned_hits) {
+                    self.rollback_pinned(&rollback_pins);
+                    return Err(err);
+                }
+                self.checkpoint_wal_if_needed()?;
             }
             return collect_order_results(order, &resolved);
         }

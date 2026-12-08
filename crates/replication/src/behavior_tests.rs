@@ -1,6 +1,6 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 use crate::{
-    ApprovalApplyPort, Clock, DEFAULT_ORPHAN_DELETE_GRACE_MS, LocalTransport, OrphanShardGc,
+    ApprovalApplyPort, BlockTransport, Clock, DEFAULT_ORPHAN_DELETE_GRACE_MS, OrphanShardGc,
     OrphanShardGcConfig, QuorumConfig, QuorumCoordinator, QuorumPeer, ReplState, SelfHealer,
     SlabConfig, SlabFabric,
     slab::ShardTransport,
@@ -14,28 +14,58 @@ use contracts::replication::{
     AuthorityTerm, BrakeReason, FetchLogReply, FetchLogRequest, QuorumReplica, ReadFenceReply,
     ReadFenceRequest, ReconcilePolicy, ReplicaId, ReplicateReply, ReplicatedBatch, StripeHealth,
 };
-use contracts::slab::SlabPort;
+use contracts::slab::{SlabId, SlabPort};
 use model::{Error, Result};
 use std::{
-    fs::OpenOptions,
-    io::{Read, Seek, SeekFrom, Write},
     path::Path,
     sync::{Arc, Condvar, Mutex},
     thread,
     time::Duration,
 };
-use volume::Limits;
+use volume::{
+    Limits,
+    block_container::{MIN_CONTAINER_CAPACITY, RingWal},
+};
 
-fn flip_bit_on_disk(path: &Path, offset: u64) -> Result<()> {
-    let mut f = OpenOptions::new().read(true).write(true).open(path)?;
-    f.seek(SeekFrom::Start(offset))?;
-    let mut b = [0u8; 1];
-    f.read_exact(&mut b)?;
+fn open_embedded_cluster_transport(
+    dir: &Path,
+    nodes: u8,
+) -> Result<(Arc<BlockTransport>, Arc<RingWal>)> {
+    let local = Arc::new(BlockTransport::new());
+    let mut ring = None;
+    for i in 1..=nodes {
+        let r = local.open_or_format_disk(
+            rep_id(i),
+            dir.join(format!("disk-{i}.img")),
+            MIN_CONTAINER_CAPACITY,
+            format!("disk-{i}"),
+        )?;
+        if i == 1 {
+            ring = Some(r);
+        }
+    }
+    let ring = ring.ok_or_else(|| Error::InvalidArgument("at least one node required".into()))?;
+    Ok((local, ring))
+}
+
+fn flip_shard_bit(
+    tx: &dyn ShardTransport,
+    replica: ReplicaId,
+    slab_id: SlabId,
+    shard_index: u8,
+    offset: u64,
+) -> Result<()> {
+    let mut b = tx.read_range(replica, slab_id, shard_index, offset, 1)?;
     b[0] ^= 0x01;
-    f.seek(SeekFrom::Start(offset))?;
-    f.write_all(&b)?;
-    f.sync_all()?;
-    Ok(())
+    tx.repair_range(replica, slab_id, shard_index, offset, &b)
+}
+
+fn has_shard(tx: &BlockTransport, replica: ReplicaId, slab_id: SlabId, shard_index: u8) -> bool {
+    tx.list_local_shards().is_ok_and(|shards| {
+        shards
+            .iter()
+            .any(|s| s.replica == replica && s.slab_id == slab_id && s.shard_index == shard_index)
+    })
 }
 
 #[test]
@@ -142,7 +172,7 @@ fn tier1_planned_step_down_times_out_when_in_flight_batch_blocks() -> Result<()>
 fn self_healer_bitrot_immediate_heal_relocation_and_orphan_gc() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let store = create_store(dir.path(), "heal.img", 64 << 20, Limits::default())?;
-    let local = Arc::new(LocalTransport::open(dir.path().join("slabs"))?);
+    let (local, ring) = open_embedded_cluster_transport(dir.path(), 4)?;
     let targets = vec![
         make_target(1, "rack-1"),
         make_target(2, "rack-2"),
@@ -152,7 +182,7 @@ fn self_healer_bitrot_immediate_heal_relocation_and_orphan_gc() -> Result<()> {
     let mut cfg = SlabConfig::new(targets.clone());
     cfg.fault_tolerance = 1;
     cfg.primary_hint = Some(rep_id(1));
-    cfg.meta_root = Some(dir.path().join("slab-meta"));
+    cfg.meta_ring = Some(ring);
     let fabric = Arc::new(SlabFabric::new(
         cfg,
         Arc::clone(&local) as Arc<dyn ShardTransport>,
@@ -189,7 +219,7 @@ fn self_healer_bitrot_immediate_heal_relocation_and_orphan_gc() -> Result<()> {
     let loc_before = Arc::clone(&stripes[0].location);
     let shard1_rep = ReplicaId(loc_before.shards[1].replica);
     let shard1_off = stripes[0].shard_disk_offsets[1].unwrap();
-    flip_bit_on_disk(&local.shard_path(shard1_rep, sealed_slab, 1), shard1_off)?;
+    flip_shard_bit(local.as_ref(), shard1_rep, sealed_slab, 1, shard1_off)?;
 
     assert!(matches!(
         healer.inspect_slab_health(sealed_slab)?,
@@ -231,23 +261,23 @@ fn self_healer_bitrot_immediate_heal_relocation_and_orphan_gc() -> Result<()> {
     // Before OrphanShardGc grace elapses -> deferred; after grace elapses -> deleted!
     let before_grace = orphan_gc.sweep_pending_deletes(&fabric, clock.now_ms())?;
     assert_eq!(before_grace.deferred_grace, 1);
-    assert!(local.shard_path(shard2_rep, sealed_slab, 2).exists());
+    assert!(has_shard(&local, shard2_rep, sealed_slab, 2));
 
     let after_grace = orphan_gc
         .sweep_pending_deletes(&fabric, clock.now_ms() + DEFAULT_ORPHAN_DELETE_GRACE_MS + 1)?;
     assert_eq!(after_grace.deleted, 1);
-    assert!(!local.shard_path(shard2_rep, sealed_slab, 2).exists());
+    assert!(!has_shard(&local, shard2_rep, sealed_slab, 2));
 
-    // Retire slab via OrphanShardGc: shard files stay on disk during grace window, then are
+    // Retire slab via OrphanShardGc: shards stay on disk during grace window, then are
     // deleted once sweep_pending_deletes sweeps past grace_window_ms.
     let rep_retire = orphan_gc.retire_slab(&fabric, sealed_slab, clock.now_ms())?;
     assert!(rep_retire.retired);
     assert_eq!(rep_retire.enqueued_shards, 3);
-    assert!(local.shard_path(unused_rep, sealed_slab, 2).exists());
+    assert!(has_shard(&local, unused_rep, sealed_slab, 2));
     let after_retire = orphan_gc
         .sweep_pending_deletes(&fabric, clock.now_ms() + DEFAULT_ORPHAN_DELETE_GRACE_MS + 1)?;
     assert_eq!(after_retire.deleted, 3);
-    assert!(!local.shard_path(unused_rep, sealed_slab, 2).exists());
+    assert!(!has_shard(&local, unused_rep, sealed_slab, 2));
     assert!(fabric.get_extent_bypass_cache(&ptr).is_err());
 
     // Fail-closed local reverse-scrub deletes aged orphan shard not in StripeDir.
@@ -276,7 +306,7 @@ fn self_healer_bitrot_immediate_heal_relocation_and_orphan_gc() -> Result<()> {
 fn self_healer_safety_brakes_down_ratio_grace_and_bandwidth_budget() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let store = create_store(dir.path(), "brakes.img", 64 << 20, Limits::default())?;
-    let local = Arc::new(LocalTransport::open(dir.path().join("slabs"))?);
+    let (local, _) = open_embedded_cluster_transport(dir.path(), 3)?;
     let targets = vec![
         make_target(1, "rack-1"),
         make_target(2, "rack-2"),
@@ -334,7 +364,7 @@ fn self_healer_safety_brakes_down_ratio_grace_and_bandwidth_budget() -> Result<(
         let st = fabric.directory().slab_stripes(sid);
         let off = st[0].shard_disk_offsets[1].unwrap();
         let rep = ReplicaId(st[0].location.shards[1].replica);
-        flip_bit_on_disk(&local.shard_path(rep, sid, 1), off)?;
+        flip_shard_bit(local.as_ref(), rep, sid, 1, off)?;
     }
 
     let tight_bw = SelfHealer::new(
@@ -362,7 +392,7 @@ fn self_healer_safety_brakes_down_ratio_grace_and_bandwidth_budget() -> Result<(
 fn self_healer_grace_tracker_prunes_retired_and_stays_bounded() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let store = create_store(dir.path(), "grace-prune.img", 64 << 20, Limits::default())?;
-    let local = Arc::new(LocalTransport::open(dir.path().join("slabs"))?);
+    let (local, _) = open_embedded_cluster_transport(dir.path(), 3)?;
     let targets = vec![
         make_target(1, "rack-1"),
         make_target(2, "rack-2"),
@@ -420,5 +450,68 @@ fn self_healer_grace_tracker_prunes_retired_and_stays_bounded() -> Result<()> {
     clock.0.store(20_000, std::sync::atomic::Ordering::Release);
     let _ = healer.sweep()?;
     assert!(healer.tracked_grace_count() <= 4096);
+    Ok(())
+}
+
+#[test]
+fn wave17b_orphan_gc_prunes_retired_slabs_to_zero_after_physical_deletion() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = create_store(dir.path(), "retire-prune.img", 32 << 20, Limits::default())?;
+    let (local, ring) = open_embedded_cluster_transport(dir.path(), 3)?;
+    let targets = vec![
+        make_target(1, "rack-1"),
+        make_target(2, "rack-2"),
+        make_target(3, "rack-3"),
+    ];
+    let mut cfg = SlabConfig::new(targets);
+    cfg.fault_tolerance = 1;
+    cfg.primary_hint = Some(rep_id(1));
+    cfg.meta_ring = Some(ring);
+    let fabric = Arc::new(SlabFabric::new(
+        cfg,
+        Arc::clone(&local) as Arc<dyn ShardTransport>,
+    )?);
+
+    let _ = fabric.put(&pattern_bytes(64 * 1024, 0x1701))?;
+    let slab1 = fabric.seal_active_slab()?;
+    let _ = fabric.put(&pattern_bytes(64 * 1024, 0x1702))?;
+    let slab2 = fabric.seal_active_slab()?;
+
+    let orphan_gc = Arc::new(OrphanShardGc::new(
+        Arc::new(ReplState::new(store)),
+        OrphanShardGcConfig {
+            grace_window_ms: DEFAULT_ORPHAN_DELETE_GRACE_MS,
+            max_deletes_per_sweep: 2,
+        },
+    )?);
+    let now_ms = 50_000u64;
+
+    let r1 = orphan_gc.retire_slab(&fabric, slab1, now_ms)?;
+    let r2 = orphan_gc.retire_slab(&fabric, slab2, now_ms)?;
+    assert_eq!((r1.enqueued_shards, r2.enqueued_shards), (3, 3));
+    assert_eq!(fabric.retired_slab_count(), 2);
+
+    // Before grace window expires -> nothing deleted and both retired slabs stay tracked.
+    let early = orphan_gc.sweep_pending_deletes(&fabric, now_ms + 1_000)?;
+    assert_eq!(early.deleted, 0);
+    assert_eq!(fabric.retired_slab_count(), 2);
+
+    let past_grace = now_ms + DEFAULT_ORPHAN_DELETE_GRACE_MS + 1;
+    // Sweep 1 (max 2 deletes): slab1 still has 1 shard pending -> still tracked (count == 2).
+    let s1 = orphan_gc.sweep_pending_deletes(&fabric, past_grace)?;
+    assert_eq!(s1.deleted, 2);
+    assert_eq!(fabric.retired_slab_count(), 2);
+
+    // Sweep 2 (2 deletes): completes slab1's 3rd shard + 1st shard of slab2 -> slab1 pruned (count == 1).
+    let s2 = orphan_gc.sweep_pending_deletes(&fabric, past_grace)?;
+    assert_eq!(s2.deleted, 2);
+    assert_eq!(fabric.retired_slab_count(), 1);
+
+    // Sweep 3 (2 deletes): completes slab2 -> retired_slabs pruned to exact 0.
+    let s3 = orphan_gc.sweep_pending_deletes(&fabric, past_grace)?;
+    assert_eq!(s3.deleted, 2);
+    assert_eq!(fabric.retired_slab_count(), 0);
+    assert_eq!(orphan_gc.stats()?.pending_deletes, 0);
+    assert_eq!(fabric.meta_wal_logged_slab_count(), 0);
     Ok(())
 }

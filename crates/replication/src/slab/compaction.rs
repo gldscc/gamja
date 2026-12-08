@@ -222,10 +222,11 @@ impl SlabFabric {
             }
         }
         self.slab_plans.lock().remove(&old_slab_id);
+        self.prune_retired_slab(old_slab_id);
         self.cas.mark_slab_retired(old_slab_id);
         if let Some(wal) = &self.wal {
             wal.record_compaction_commit(&new_stripes, &relocations, old_slab_id)?;
-            wal.checkpoint_if_needed(&self.directory, &self.cas)?;
+            self.checkpoint_wal_if_needed()?;
         }
         report.compacted_slabs += 1;
         report.reclaimed_bytes = report

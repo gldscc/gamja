@@ -177,8 +177,15 @@ impl ReplicationCluster {
                 draining: false,
                 unhealthy: false,
             };
-            let client =
-                Arc::new(peer_cfg.connect(self.meta.config.rpc_timeout(), tls_tuple, bearer)?);
+            let client = if let Some(pool) = self.control.peer_pool.load_full() {
+                Arc::new(pool.replication_client(
+                    peer_cfg.replica_id,
+                    peer_cfg.address,
+                    self.meta.config.rpc_timeout(),
+                )?)
+            } else {
+                Arc::new(peer_cfg.connect(self.meta.config.rpc_timeout(), tls_tuple, bearer)?)
+            };
             out.push(PeerEndpoint {
                 config: peer_cfg,
                 client,
