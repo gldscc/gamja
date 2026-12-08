@@ -293,7 +293,9 @@ mod tests {
     }
 
     impl CountingSchemaExecutor {
-        fn new(schemas: Vec<TableSchema>) -> (Arc<dyn PartitionExecutor>, Arc<AtomicUsize>) {
+        fn with_schemas(
+            schemas: Vec<TableSchema>,
+        ) -> (Arc<dyn PartitionExecutor>, Arc<AtomicUsize>) {
             let resolve_calls = Arc::new(AtomicUsize::new(0));
             let map = schemas
                 .into_iter()
@@ -419,7 +421,7 @@ mod tests {
     async fn multi_table_auth_shares_parsed_body_without_deep_clone_and_stays_lazy() {
         let policy = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"dynamodb:BatchGetItem","Resource":"*"}]}"#;
         let (verifier, access_key, secret_key) = make_auth_verifier(Some(policy)).await;
-        let (executor, resolve_calls) = CountingSchemaExecutor::new(vec![
+        let (executor, resolve_calls) = CountingSchemaExecutor::with_schemas(vec![
             make_schema(10, "orders", false, 0, 0),
             make_schema(20, "users", false, 0, 0),
         ]);
@@ -491,7 +493,7 @@ mod tests {
             ]
         }"#;
         let (verifier, access_key, secret_key) = make_auth_verifier(Some(policy)).await;
-        let (executor, resolve_calls) = CountingSchemaExecutor::new(vec![
+        let (executor, resolve_calls) = CountingSchemaExecutor::with_schemas(vec![
             make_schema(10, "orders", false, 0, 0),
             make_schema(20, "users", false, 0, 0),
         ]);
