@@ -2,9 +2,12 @@
 
 use crate::{error::SqsWireFormat, wire_json::encode_json_response, wire_xml::encode_xml_response};
 use bytes::Bytes;
-use contracts::sqs::{SqsError, SqsResult, SqsRpcResponse};
+use contracts::sqs::{SqsError, SqsMessage, SqsMessageAttributeValue, SqsResult, SqsRpcResponse};
 use gateway_kit::http::{BodyBudgetGuard, BodyByteBudget};
-use std::io::{self, Write};
+use std::{
+    io::{self, Write},
+    mem::size_of,
+};
 
 pub(super) fn response_budget_exhausted() -> SqsError {
     SqsError::over_limit("Gateway in-flight ReceiveMessage response memory budget exhausted")
@@ -27,20 +30,25 @@ pub(super) fn encode_response(
     let payload = response;
 
     // Count with the same encoder so XML entities, JSON escapes and base64 are all charged.
-    // Allocate once after reserving those bytes, while the RPC result remains charged.
+    // The upfront lease already reserves decoded + encoded worst-case bytes so real RPC replies
+    // never compete with `budget.available()` after `receive_count` has been committed.
+    let payload_bytes = estimated_decoded_response_bytes(&payload);
+    let reserved_output_headroom = lease.reserved().saturating_sub(payload_bytes);
     let mut size = ResponseSize {
         len: 0,
-        limit: budget.available(),
+        limit: reserved_output_headroom.saturating_add(budget.available()),
     };
     write_response(&mut size, &payload, fmt, op, req_id).map_err(encoding_error)?;
-    if !lease.try_grow(size.len) {
+    let extra_for_len = size.len.saturating_sub(reserved_output_headroom);
+    if extra_for_len > 0 && !lease.try_grow(extra_for_len) {
         return Err(response_budget_exhausted());
     }
     let mut bytes = Vec::new();
     bytes
         .try_reserve_exact(size.len)
         .map_err(|_| response_budget_exhausted())?;
-    if bytes.capacity() > size.len && !lease.try_grow(bytes.capacity() - size.len) {
+    let extra_for_cap = bytes.capacity().saturating_sub(reserved_output_headroom);
+    if extra_for_cap > extra_for_len && !lease.try_grow(extra_for_cap - extra_for_len) {
         return Err(response_budget_exhausted());
     }
     write_response(&mut ReservedOutput(&mut bytes), &payload, fmt, op, req_id)
@@ -54,6 +62,61 @@ pub(super) fn encode_response(
         bytes,
         _lease: lease,
     }))
+}
+
+fn estimated_decoded_response_bytes(response: &SqsRpcResponse) -> usize {
+    let SqsRpcResponse::ReceiveMessage(resp) = response else {
+        return 0;
+    };
+    let mut total = resp
+        .messages
+        .capacity()
+        .saturating_mul(size_of::<SqsMessage>());
+    for m in &resp.messages {
+        total = total
+            .saturating_add(m.message_id.capacity())
+            .saturating_add(m.receipt_handle.capacity())
+            .saturating_add(m.md5_of_body.capacity())
+            .saturating_add(m.body.capacity())
+            .saturating_add(
+                m.md5_of_message_attributes
+                    .as_ref()
+                    .map_or(0, String::capacity),
+            );
+        for (k, v) in &m.attributes {
+            total = total
+                .saturating_add(k.capacity())
+                .saturating_add(v.capacity())
+                .saturating_add(2 * (2 * size_of::<String>() + 32));
+        }
+        for (k, v) in &m.message_attributes {
+            total = total
+                .saturating_add(k.capacity())
+                .saturating_add(
+                    2 * (size_of::<String>() + size_of::<SqsMessageAttributeValue>() + 32),
+                )
+                .saturating_add(v.data_type.capacity())
+                .saturating_add(v.string_value.as_ref().map_or(0, String::capacity))
+                .saturating_add(v.binary_value.as_ref().map_or(0, Vec::capacity))
+                .saturating_add(
+                    v.string_list_values
+                        .capacity()
+                        .saturating_mul(size_of::<String>()),
+                )
+                .saturating_add(
+                    v.binary_list_values
+                        .capacity()
+                        .saturating_mul(size_of::<Vec<u8>>()),
+                );
+            for s in &v.string_list_values {
+                total = total.saturating_add(s.capacity());
+            }
+            for b in &v.binary_list_values {
+                total = total.saturating_add(b.capacity());
+            }
+        }
+    }
+    total
 }
 
 fn write_response(

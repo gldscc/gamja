@@ -1,6 +1,7 @@
 //! Configuration for stateless `gamja-gw-sqs` (TOML + environment overrides).
 
-use contracts::sqs::MAX_SQS_WIRE_FRAME_BYTES;
+use crate::error::SqsWireFormat;
+use contracts::sqs::{MAX_SQS_DECODED_BYTES, MAX_SQS_WIRE_FRAME_BYTES};
 use gateway_kit::{
     BaseConfig, BaseSpec, BaseView, BaseViewMut, EnvReader, RuntimeLimits, default_agent_wait_secs,
     default_connections, default_drain_secs, default_metrics_bind, default_timeout_secs, load_env,
@@ -36,10 +37,44 @@ pub const MAX_BODY_BYTES_CEILING: usize = 64 * 1024 * 1024;
 pub const DEFAULT_MAX_INFLIGHT_BODY_BYTES: usize = 64 * 1024 * 1024;
 /// Hard ceiling for process-wide aggregate buffered request body memory (256 MiB).
 pub const MAX_INFLIGHT_BODY_BYTES_CEILING: usize = 256 * 1024 * 1024;
-/// Allow two frame sizes each for reader and decoder scratch capacity and one for owned payload.
-pub(crate) const RECEIVE_RPC_BYTES: usize = 5 * MAX_SQS_WIRE_FRAME_BYTES;
-pub(crate) const MIN_INFLIGHT_RESPONSE_BYTES: usize = RECEIVE_RPC_BYTES + MAX_SQS_WIRE_FRAME_BYTES;
+/// Bounded raw RPC receive buffer (`2 * 24 MiB`: frame + copy/stream headroom).
+const RAW_RPC_BUFFER_BYTES: usize = 2 * MAX_SQS_WIRE_FRAME_BYTES;
+/// Bounded `serde_json` string-unescape scratch capacity for one 24 MiB frame.
+const JSON_SCRATCH_BYTES: usize = 2 * MAX_SQS_WIRE_FRAME_BYTES;
+/// Peak RPC read + decode memory: raw buffer + JSON scratch + decoded representation cap.
+pub(crate) const RECEIVE_RPC_BYTES: usize =
+    RAW_RPC_BUFFER_BYTES + JSON_SCRATCH_BYTES + MAX_SQS_DECODED_BYTES;
+/// Worst-case JSON HTTP encoding size for a 24 MiB `GJSQ01` frame.
+const MAX_ENCODED_JSON_RESPONSE_BYTES: usize = 2 * MAX_SQS_WIRE_FRAME_BYTES;
+/// Worst-case Query XML HTTP encoding size for a 24 MiB `GJSQ01` frame (6x entity / `<Attribute>` expansion).
+const MAX_ENCODED_XML_RESPONSE_BYTES: usize = 9 * MAX_SQS_WIRE_FRAME_BYTES;
+/// Upfront admission budget for JSON ReceiveMessage (covers both RPC and encode phases).
+pub(crate) const RECEIVE_JSON_ADMISSION_BYTES: usize =
+    if RECEIVE_RPC_BYTES >= MAX_SQS_DECODED_BYTES + MAX_ENCODED_JSON_RESPONSE_BYTES {
+        RECEIVE_RPC_BYTES
+    } else {
+        MAX_SQS_DECODED_BYTES + MAX_ENCODED_JSON_RESPONSE_BYTES
+    };
+/// Upfront admission budget for Query XML ReceiveMessage (covers both RPC and encode phases).
+pub(crate) const RECEIVE_XML_ADMISSION_BYTES: usize =
+    if RECEIVE_RPC_BYTES >= MAX_SQS_DECODED_BYTES + MAX_ENCODED_XML_RESPONSE_BYTES {
+        RECEIVE_RPC_BYTES
+    } else {
+        MAX_SQS_DECODED_BYTES + MAX_ENCODED_XML_RESPONSE_BYTES
+    };
+pub(crate) const MIN_INFLIGHT_RESPONSE_BYTES: usize = RECEIVE_XML_ADMISSION_BYTES;
 pub(crate) const MAX_INFLIGHT_RESPONSE_BYTES_CEILING: usize = 2 * 1024 * 1024 * 1024;
+
+/// Upfront admission bytes reserved before executing a `ReceiveMessage` RPC for `fmt`.
+///
+/// Covers both peak RPC decode memory and peak HTTP response encoding memory so admission
+/// rejects before `receive_count` is committed and encoding never fails under contention.
+pub(crate) const fn receive_admission_bytes(fmt: SqsWireFormat) -> usize {
+    match fmt {
+        SqsWireFormat::Json10 => RECEIVE_JSON_ADMISSION_BYTES,
+        SqsWireFormat::QueryXml => RECEIVE_XML_ADMISSION_BYTES,
+    }
+}
 /// Default pre-auth request body read deadline in seconds.
 pub const DEFAULT_BODY_READ_TIMEOUT_SECS: u64 = 10;
 

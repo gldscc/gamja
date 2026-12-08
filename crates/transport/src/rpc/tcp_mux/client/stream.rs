@@ -134,7 +134,9 @@ struct PumpCtx {
 }
 
 fn spawn_response_pump(mut ctx: PumpCtx) {
+    let lifetime_token = crate::rpc::runtime::current_rpc_lifetime_token();
     tokio::spawn(async move {
+        let _lifetime_token = lifetime_token;
         let _guard = ctx.guard;
         let _upload_guard = ctx.upload_guard;
         loop {

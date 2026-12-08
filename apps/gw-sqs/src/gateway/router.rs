@@ -4,7 +4,7 @@
 use super::response::{encode_response, response_budget_exhausted};
 use crate::{
     auth_sigv4::{SigV4Request, SigV4Verifier, SqsAuthContext},
-    config::RECEIVE_RPC_BYTES,
+    config::receive_admission_bytes,
     error::{SqsWireFormat, body_collect_error_response, to_http_error},
     wire_json::decode_json_request,
     wire_xml::decode_query_request,
@@ -24,6 +24,7 @@ use http::{Request, Response, StatusCode, header};
 use http_body_util::Full;
 use hyper::body::Incoming;
 use model::Result;
+use parking_lot::Mutex;
 use std::{
     net::SocketAddr,
     sync::{
@@ -91,6 +92,12 @@ impl SqsGatewayApp {
     #[cfg(test)]
     pub(crate) fn inflight_body_bytes(&self) -> usize {
         self.body_budget.in_use()
+    }
+
+    /// Current aggregate buffered response bytes reserved across in-flight receives.
+    #[cfg(test)]
+    pub(crate) fn inflight_response_bytes(&self) -> usize {
+        self.response_budget.in_use()
     }
 
     pub async fn handle_http(self: Arc<Self>, req: Request<Incoming>) -> Response<Full<Bytes>> {
@@ -206,22 +213,30 @@ impl SqsGatewayApp {
         fmt: SqsWireFormat,
         req_id: &str,
     ) -> Response<Full<Bytes>> {
-        let lease = if matches!(request, SqsRpcRequest::ReceiveMessage(_)) {
-            let Some(lease) = self.response_budget.try_reserve(RECEIVE_RPC_BYTES) else {
+        let shared_lease = if matches!(request, SqsRpcRequest::ReceiveMessage(_)) {
+            let Some(lease) = self
+                .response_budget
+                .try_reserve(receive_admission_bytes(fmt))
+            else {
                 return to_http_error(&response_budget_exhausted(), fmt, req_id);
             };
-            Some(lease)
+            Some(Arc::new(Mutex::new(Some(lease))))
         } else {
             None
         };
         let wait_timeout = self.request_timeout.max(Duration::from_secs(25));
-        let result =
-            tokio::time::timeout(wait_timeout, execute_sqs(self.backend.as_ref(), request))
-                .await
-                .unwrap_or_else(|_| Err(SqsError::internal("SQS request timed out")))
-                .and_then(|response| {
-                    encode_response(response, fmt, op_name, req_id, &self.response_budget, lease)
-                });
+        let rpc_fut =
+            tokio::time::timeout(wait_timeout, execute_sqs(self.backend.as_ref(), request));
+        let rpc_result = match shared_lease.as_ref() {
+            Some(token) => transport::scope_rpc_lifetime(Arc::clone(token), rpc_fut).await,
+            None => rpc_fut.await,
+        }
+        .unwrap_or_else(|_| Err(SqsError::internal("SQS request timed out")));
+
+        let result = rpc_result.and_then(|response| {
+            let lease = shared_lease.as_ref().and_then(|slot| slot.lock().take());
+            encode_response(response, fmt, op_name, req_id, &self.response_budget, lease)
+        });
 
         match result {
             Ok(bytes) => {

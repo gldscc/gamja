@@ -1,6 +1,7 @@
 //! Shared SQS contracts: DTOs, error taxonomy, validation, platform table schemas,
 //! `SqsPort`, and `GJSQ01` binary wire codecs.
 
+mod budget_de;
 pub mod codec;
 pub mod error;
 pub mod ports;
@@ -8,8 +9,9 @@ pub mod types;
 pub mod validation;
 
 pub use codec::{
-    MAX_SQS_WIRE_FRAME_BYTES, SQS_WIRE_MAGIC, SqsRpcRequest, SqsRpcResponse, decode_rpc_request,
-    decode_rpc_response, encode_rpc_request, encode_rpc_response,
+    MAX_SQS_DECODED_BYTES, MAX_SQS_WIRE_FRAME_BYTES, SQS_WIRE_MAGIC, SqsRpcRequest, SqsRpcResponse,
+    decode_rpc_request, decode_rpc_response, decode_rpc_response_with_limit, encode_rpc_request,
+    encode_rpc_response,
 };
 pub use error::{SqsError, SqsErrorCode, SqsResult};
 pub use ports::{SqsFuture, SqsPort};

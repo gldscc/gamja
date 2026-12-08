@@ -685,9 +685,23 @@ async fn receive_budget_admits_before_backend_and_tracks_emitted_bytes() {
         .unwrap();
     assert!(bytes.len() > 18 * 1024 * 1024);
 
-    let rejected = receive(SqsWireFormat::Json10).await;
+    let rejected = receive(SqsWireFormat::QueryXml).await;
     assert_eq!(rejected.status(), StatusCode::FORBIDDEN);
-    assert_eq!(rejected.headers()["x-amzn-query-error"], "OverLimit;Sender");
+    let err_xml = rejected
+        .into_body()
+        .frame()
+        .await
+        .unwrap()
+        .unwrap()
+        .into_data()
+        .unwrap();
+    assert!(
+        std::str::from_utf8(&err_xml)
+            .unwrap()
+            .contains("<Code>OverLimit</Code>")
+    );
+    // Rejection happened before calling the backend, so both remaining messages are preserved.
+    assert_eq!(backend.queues.lock()[&queue_key].msgs.len(), 2);
 
     drop(bytes);
     let json = receive(SqsWireFormat::Json10).await;
@@ -701,7 +715,7 @@ async fn receive_budget_admits_before_backend_and_tracks_emitted_bytes() {
         .into_data()
         .unwrap();
     assert!(bytes.len() > 8 * 1024 * 1024);
-    assert!(backend.queues.lock()[&queue_key].msgs.is_empty());
+    assert_eq!(backend.queues.lock()[&queue_key].msgs.len(), 1);
 }
 
 #[tokio::test]
