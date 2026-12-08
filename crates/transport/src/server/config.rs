@@ -1,5 +1,5 @@
 use super::{MultiplexServices, PreboundListener, auth, block, catalog, rbac::AuthMode};
-use crate::{metrics::RpcMetrics, wire};
+use crate::{metrics::RpcMetrics, rpc::quic::QuicProfile, wire};
 use bytes::Bytes;
 use contracts::block::BlockAdmin;
 use http_body_util::combinators::UnsyncBoxBody;
@@ -29,6 +29,8 @@ pub struct ServerConfig {
     pub io_worker_threads: Option<usize>,
     pub max_stream_bytes: u64,
     pub request_timeout: Duration,
+    /// Workload profile controlling per-connection QUIC flow-control windows and stream limits.
+    pub quic_profile: QuicProfile,
     pub node_credits: Option<Arc<contracts::admission::Credits>>,
     pub memory_reserve: Option<Arc<MemoryReserve>>,
     /// Durable ownership proof exposed by the Objects listener's authenticated probe.
@@ -74,6 +76,7 @@ impl ServerConfig {
             io_worker_threads: None,
             max_stream_bytes: 64 * 1024 * 1024 * 1024,
             request_timeout: Duration::from_secs(30),
+            quic_profile: QuicProfile::BulkData,
             node_credits: None,
             memory_reserve: None,
             object_activation_digest: None,
@@ -95,12 +98,19 @@ impl ServerConfig {
             io_worker_threads: None,
             max_stream_bytes: 64 * 1024 * 1024 * 1024,
             request_timeout: Duration::from_secs(30),
+            quic_profile: QuicProfile::BulkData,
             node_credits: None,
             memory_reserve: None,
             object_activation_digest: None,
             block_admin: None,
             prebound_listener: None,
         }
+    }
+
+    /// Select the QUIC flow-control workload profile for this listener.
+    pub const fn with_quic_profile(mut self, quic_profile: QuicProfile) -> Self {
+        self.quic_profile = quic_profile;
+        self
     }
 
     pub(crate) fn requires_bearer(&self) -> bool {

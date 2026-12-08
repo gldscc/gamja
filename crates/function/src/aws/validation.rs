@@ -384,17 +384,55 @@ pub fn validate_zip_bytes(bytes: Bytes) -> FunctionResult<Bytes> {
     Ok(bytes)
 }
 
-/// Decode a base64 `ZipFile`, rejecting oversized input before it is decoded.
-pub fn decode_zip_file(encoded: &str) -> FunctionResult<Bytes> {
-    if encoded.len() > MAX_ZIP_BYTES.div_ceil(3) * 4 {
-        return Err(FunctionError::RequestTooLarge(format!(
-            "Zipped size must be smaller than {MAX_ZIP_BYTES} bytes"
-        )));
+/// Maximum base64-encoded length that can represent [`MAX_ZIP_BYTES`].
+pub const MAX_ENCODED_ZIP_BYTES: usize = MAX_ZIP_BYTES.div_ceil(3) * 4;
+
+fn zip_too_large_err() -> FunctionError {
+    FunctionError::RequestTooLarge(format!(
+        "Zipped size must be smaller than {MAX_ZIP_BYTES} bytes"
+    ))
+}
+
+/// Decode a base64 `ZipFile` in place without allocating a second full-size buffer,
+/// rejecting oversized inputs before decoding and enforcing [`MAX_ZIP_BYTES`] during decode.
+pub fn decode_zip_file(encoded: String) -> FunctionResult<Bytes> {
+    let mut buf = encoded.into_bytes();
+    let total_len = buf.len();
+    if total_len > MAX_ENCODED_ZIP_BYTES {
+        return Err(zip_too_large_err());
     }
-    let decoded = STANDARD
-        .decode(encoded)
-        .map_err(|_| FunctionError::invalid("'ZipFile' must be base64-encoded"))?;
-    validate_zip_bytes(decoded.into())
+    if !total_len.is_multiple_of(4) {
+        return Err(FunctionError::invalid("'ZipFile' must be base64-encoded"));
+    }
+
+    const CHUNK_ENCODED: usize = 4 * 1024;
+    let mut scratch = [0u8; CHUNK_ENCODED];
+    let mut read_pos = 0usize;
+    let mut write_pos = 0usize;
+
+    while read_pos < total_len {
+        let chunk_len = (total_len - read_pos).min(CHUNK_ENCODED);
+        let is_last = read_pos + chunk_len == total_len;
+        scratch[..chunk_len].copy_from_slice(&buf[read_pos..read_pos + chunk_len]);
+        if !is_last && scratch[..chunk_len].contains(&b'=') {
+            return Err(FunctionError::invalid("'ZipFile' must be base64-encoded"));
+        }
+        let max_out = (chunk_len / 4) * 3;
+        let written = STANDARD
+            .decode_slice(
+                &scratch[..chunk_len],
+                &mut buf[write_pos..write_pos + max_out],
+            )
+            .map_err(|_| FunctionError::invalid("'ZipFile' must be base64-encoded"))?;
+        write_pos += written;
+        if write_pos > MAX_ZIP_BYTES {
+            return Err(zip_too_large_err());
+        }
+        read_pos += chunk_len;
+    }
+
+    buf.truncate(write_pos);
+    validate_zip_bytes(buf.into())
 }
 
 /// Parse `MaxItems`, clamping valid values to [`MAX_PAGE_ITEMS`].
@@ -474,4 +512,83 @@ fn validate_destination_target(
     Ok(Some(crate::record::DestinationTarget {
         destination: dest.to_owned(),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encoded_zip_of_size(size: usize) -> String {
+        let mut raw = vec![0u8; size];
+        if size >= ZIP_LOCAL_HEADER.len() {
+            raw[..ZIP_LOCAL_HEADER.len()].copy_from_slice(ZIP_LOCAL_HEADER);
+        }
+        STANDARD.encode(&raw)
+    }
+
+    #[test]
+    fn decode_zip_file_in_place_reuses_input_buffer() {
+        let mut raw = ZIP_LOCAL_HEADER.to_vec();
+        raw.extend_from_slice(&vec![0xAB; 12_345]);
+        let encoded = STANDARD.encode(&raw);
+        let orig_ptr = encoded.as_ptr();
+
+        let decoded = decode_zip_file(encoded).unwrap();
+        assert_eq!(decoded.as_ref(), raw.as_slice());
+        assert_eq!(
+            decoded.as_ptr(),
+            orig_ptr,
+            "decode_zip_file must decode in-place without allocating a second full buffer"
+        );
+    }
+
+    #[test]
+    fn decode_zip_file_exact_50_mib_and_overflow_boundaries() {
+        // Exact MAX_ZIP_BYTES (50 MiB) succeeds in-place.
+        let exact = encoded_zip_of_size(MAX_ZIP_BYTES);
+        assert_eq!(exact.len(), MAX_ENCODED_ZIP_BYTES);
+        let orig_ptr = exact.as_ptr();
+        let decoded = decode_zip_file(exact).unwrap();
+        assert_eq!(decoded.len(), MAX_ZIP_BYTES);
+        assert_eq!(decoded.as_ptr(), orig_ptr);
+        assert!(decoded.starts_with(ZIP_LOCAL_HEADER));
+
+        // MAX_ZIP_BYTES + 1 shares MAX_ENCODED_ZIP_BYTES encoded length and must fail mid-decode.
+        let over_one = encoded_zip_of_size(MAX_ZIP_BYTES + 1);
+        assert_eq!(over_one.len(), MAX_ENCODED_ZIP_BYTES);
+        assert!(matches!(
+            decode_zip_file(over_one),
+            Err(FunctionError::RequestTooLarge(_))
+        ));
+
+        // Encoded input exceeding MAX_ENCODED_ZIP_BYTES fails closed before decoding.
+        let over_encoded = "A".repeat(MAX_ENCODED_ZIP_BYTES + 4);
+        assert!(matches!(
+            decode_zip_file(over_encoded),
+            Err(FunctionError::RequestTooLarge(_))
+        ));
+    }
+
+    #[test]
+    fn decode_zip_file_rejects_invalid_base64_and_non_zip() {
+        for bad in [
+            "not base64!",
+            "abc",
+            // Valid base64 in chunk 1 with premature '=' padding before a second 4 KiB chunk.
+            &format!("{}=={}", "A".repeat(4094), "A".repeat(4096)),
+        ] {
+            let err = decode_zip_file(bad.to_owned()).unwrap_err();
+            assert!(
+                matches!(err, FunctionError::InvalidParameterValue(_)),
+                "expected InvalidParameterValue for {bad:?}, got {err:?}"
+            );
+            assert_eq!(err.code(), "InvalidParameterValueException");
+        }
+
+        // Valid base64 but not a ZIP archive.
+        let non_zip = STANDARD.encode(b"not a zip archive");
+        let err = decode_zip_file(non_zip).unwrap_err();
+        assert!(matches!(err, FunctionError::InvalidParameterValue(_)));
+        assert_eq!(err.code(), "InvalidParameterValueException");
+    }
 }

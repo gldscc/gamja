@@ -12,7 +12,8 @@ use super::{
             next_upload_first_frame, open_response_stream,
         },
     },
-    QuicConnectFailure, quic_priority, read_quic_frame, transport_config, write_quic_frame_parts,
+    QuicConnectFailure, QuicProfile, quic_priority, read_quic_frame, transport_config,
+    write_quic_frame_parts,
 };
 use bytes::{Bytes, BytesMut};
 use model::{Error, Result};
@@ -28,11 +29,12 @@ const QUIC_HANDSHAKE_MAX_WAIT: Duration = Duration::from_millis(500);
 pub(crate) fn build_client_config(
     tls: Arc<rustls::ClientConfig>,
     idle_timeout: Duration,
+    profile: QuicProfile,
 ) -> Result<quinn::ClientConfig> {
     let quic_tls = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
         .map_err(|_| Error::InvalidArgument("invalid QUIC client TLS config".into()))?;
     let mut client = quinn::ClientConfig::new(Arc::new(quic_tls));
-    client.transport_config(Arc::new(transport_config(idle_timeout)));
+    client.transport_config(Arc::new(transport_config(idle_timeout, profile)));
     Ok(client)
 }
 
@@ -41,6 +43,7 @@ pub(crate) async fn connect_client(
     server_name: &str,
     tls: Arc<rustls::ClientConfig>,
     timeout: Duration,
+    profile: QuicProfile,
 ) -> std::result::Result<(quinn::Endpoint, quinn::Connection), QuicConnectFailure> {
     let bind_addr = match addr.ip() {
         IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
@@ -49,7 +52,7 @@ pub(crate) async fn connect_client(
     let Ok(mut endpoint) = quinn::Endpoint::client(bind_addr) else {
         return Err(QuicConnectFailure::Unreachable);
     };
-    let Ok(client_cfg) = build_client_config(tls, timeout) else {
+    let Ok(client_cfg) = build_client_config(tls, timeout, profile) else {
         return Err(QuicConnectFailure::Unreachable);
     };
     endpoint.set_default_client_config(client_cfg);

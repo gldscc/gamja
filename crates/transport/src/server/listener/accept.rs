@@ -148,6 +148,7 @@ async fn run_server_loop(
         ctx.quic_tls.take(),
         &ctx.shared_quic,
         ctx.state.config.request_timeout,
+        ctx.state.config.quic_profile,
     ) {
         Ok(ep) => {
             on_ready(Ok(()));
@@ -241,11 +242,12 @@ fn init_quic_endpoint(
     quic_tls: Option<Arc<rustls::ServerConfig>>,
     shared_quic: &ArcSwapOption<quinn::Endpoint>,
     request_timeout: Duration,
+    quic_profile: quic::QuicProfile,
 ) -> Result<Option<quinn::Endpoint>> {
     let (Some(udp), Some(q_tls)) = (udp_socket, quic_tls) else {
         return Ok(None);
     };
-    let endpoint = quic::bind_server_endpoint(udp, q_tls, request_timeout)?;
+    let endpoint = quic::bind_server_endpoint(udp, q_tls, request_timeout, quic_profile)?;
     shared_quic.store(Some(Arc::new(endpoint.clone())));
     Ok(Some(endpoint))
 }
