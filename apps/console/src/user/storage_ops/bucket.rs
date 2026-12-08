@@ -20,6 +20,7 @@ pub struct BucketIlmRuleSummary {
     pub enabled: bool,
 }
 
+/// Usage totals require full object-read access and a complete bounded scan.
 #[derive(Clone, Debug, Serialize)]
 pub struct BucketQuotaIlmSummary {
     pub bucket: String,
@@ -63,14 +64,9 @@ impl UserOpsService {
             .authorize_authz(auth, "s3:GetObject", &format!("arn:aws:s3:::{bucket}/*"))
             .await
             .unwrap_or(false);
-        let space = spaces.into_iter().next();
-        let (used_bytes, object_count) = if full_read {
-            (
-                space.as_ref().and_then(|s| s.logical_bytes),
-                space.as_ref().and_then(|s| s.item_count),
-            )
-        } else {
-            (None, None)
+        let (used_bytes, object_count) = match spaces.into_iter().next() {
+            Some(space) if full_read && !space.truncated => (space.logical_bytes, space.item_count),
+            _ => (None, None),
         };
 
         let ops = Arc::clone(&self.ops);
