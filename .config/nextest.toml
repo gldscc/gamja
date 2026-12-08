@@ -249,6 +249,14 @@ default-filter = """
 | (package(gamja) & binary(integration) & (test(/^msa_e2e::/) | test(/^table_vector_e2e::/)))
 """
 
+[[profile.durability.overrides]]
+# Sustained 20k real-fsync WAL commit test takes ~267s on macOS APFS F_FULLFSYNC under
+# GAMJA_TEST_FAST_SYNC=0. Give it a dedicated 420s ceiling and 2 thread slots so it does
+# not time out at 180s or contend heavily on disk sync I/O, without loosening other tests.
+filter = "package(volume) & binary(integration) & test(=transaction_store::delta_overlay_sustained_20k_ops_bg_flush_drop_join_and_rpo0_recovery)"
+threads-required = 2
+slow-timeout = { period = "30s", terminate-after = 14 }
+
 [profile.heavy]
 slow-timeout = { period = "30s", terminate-after = 10 }
 default-filter = """

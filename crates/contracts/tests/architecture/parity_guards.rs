@@ -1,15 +1,17 @@
 //! Cross-boundary SSOT parity CI meta-guards:
-//! 2. Web <-> Rust `x-gamja-*` HTTP header parity (`crates/dashboard/web/src` <-> `crates/contracts/src/headers.rs`)
+//! 1. Web <-> Rust `x-gamja-*` HTTP header parity (`crates/dashboard/web/src` <-> `crates/contracts/src/headers.rs`)
+//! 2. `.config/nextest.toml` `profile.fast` <-> `profile.durability` exact complement & scheduling invariants
 
 use super::{MAX_SOURCE_BYTES, extract_production_lines, strip_rust_comments, workspace_root};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
 };
 
 const HEADERS_SSOT_REL: &str = "crates/contracts/src/headers.rs";
 const WEB_SRC_REL: &str = "crates/dashboard/web/src";
+const NEXTEST_CONFIG_REL: &str = ".config/nextest.toml";
 
 /// Parse every `pub const ...: &str = "x-gamja-...";` value from `crates/contracts/src/headers.rs`.
 fn parse_canonical_gamja_headers(headers_src: &str) -> BTreeSet<String> {
@@ -260,4 +262,243 @@ fn parity_guard_detectors_catch_synthetic_drift_and_ignore_comments() {
         .map(|(_, h)| h.as_str())
         .collect();
     assert_eq!(missing, vec!["x-gamja-as-of-ms", "X-Gamja-Bogus"]);
+}
+
+fn strip_toml_line_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_double {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+        } else if b == b'"' {
+            in_double = true;
+        } else if b == b'\'' {
+            in_single = true;
+        } else if b == b'#' {
+            return &line[..i];
+        }
+        i += 1;
+    }
+    line
+}
+
+fn parse_nextest_toml_fields(src: &str) -> BTreeMap<(String, String), Vec<String>> {
+    let mut out: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
+    let mut section = String::new();
+    let lines: Vec<&str> = src.lines().collect();
+    let mut i = 0;
+
+    while i < lines.len() {
+        let raw = strip_toml_line_comment(lines[i]).trim();
+        i += 1;
+        if raw.is_empty() {
+            continue;
+        }
+        if raw.starts_with('[') && raw.ends_with(']') {
+            section = raw.trim_matches(|c| c == '[' || c == ']').trim().to_owned();
+            continue;
+        }
+        let Some((key_raw, val_raw)) = raw.split_once('=') else {
+            continue;
+        };
+        let key = key_raw.trim().to_owned();
+        let val = val_raw.trim();
+
+        let parsed = if let Some(delim) = ["\"\"\"", "'''"].into_iter().find(|d| val.starts_with(d))
+        {
+            let rest = &val[delim.len()..];
+            if let Some(end) = rest.find(delim) {
+                rest[..end].to_owned()
+            } else {
+                let mut buf = String::from(rest);
+                while i < lines.len() {
+                    let next_line = lines[i];
+                    i += 1;
+                    if let Some(end) = next_line.find(delim) {
+                        if !buf.is_empty() {
+                            buf.push('\n');
+                        }
+                        buf.push_str(&next_line[..end]);
+                        break;
+                    }
+                    if !buf.is_empty() {
+                        buf.push('\n');
+                    }
+                    buf.push_str(next_line);
+                }
+                buf
+            }
+        } else if (val.starts_with('"') && val.ends_with('"') && val.len() >= 2)
+            || (val.starts_with('\'') && val.ends_with('\'') && val.len() >= 2)
+        {
+            val[1..val.len() - 1].to_owned()
+        } else {
+            val.to_owned()
+        };
+
+        out.entry((section.clone(), key)).or_default().push(parsed);
+    }
+    out
+}
+
+fn normalize_filter_ws(filter: &str) -> String {
+    filter.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn validate_nextest_config(src: &str) -> Vec<String> {
+    let fields = parse_nextest_toml_fields(src);
+    let mut violations = Vec::new();
+
+    let durability_filter = fields
+        .get(&("profile.durability".to_owned(), "default-filter".to_owned()))
+        .and_then(|vals| vals.last())
+        .map(|s| normalize_filter_ws(s))
+        .unwrap_or_default();
+    let fast_filter = fields
+        .get(&("profile.fast".to_owned(), "default-filter".to_owned()))
+        .and_then(|vals| vals.last())
+        .map(|s| normalize_filter_ws(s))
+        .unwrap_or_default();
+
+    if durability_filter.is_empty() {
+        violations.push("profile.durability.default-filter is missing or empty".to_owned());
+    }
+    if fast_filter.is_empty() {
+        violations.push("profile.fast.default-filter is missing or empty".to_owned());
+    }
+    if !durability_filter.is_empty() && !fast_filter.is_empty() {
+        let fast_inner = fast_filter
+            .strip_prefix("all() - (")
+            .and_then(|rest| rest.strip_suffix(')'))
+            .map(str::trim);
+        if fast_inner != Some(durability_filter.as_str()) {
+            violations.push(
+                "profile.fast.default-filter must be exact `all() - (<profile.durability.default-filter>)` (one-sided drift detected)".to_owned(),
+            );
+        }
+    }
+
+    let default_retries = fields
+        .get(&("profile.default".to_owned(), "retries".to_owned()))
+        .and_then(|vals| vals.last())
+        .map(String::as_str);
+    if default_retries != Some("0") {
+        violations.push(format!(
+            "profile.default.retries must be explicitly `0`, found {default_retries:?}"
+        ));
+    }
+
+    for ((section, key), vals) in &fields {
+        if key == "retries" {
+            for v in vals {
+                if v.trim() != "0" {
+                    violations.push(format!("[{section}] retries must be 0, found `{v}`"));
+                }
+            }
+        }
+        if section.starts_with("test-groups.") && key == "max-threads" {
+            for v in vals {
+                if v.trim() == "1" {
+                    violations.push(format!(
+                        "[{section}] max-threads must never be 1 (no blanket serialization)"
+                    ));
+                }
+            }
+        }
+    }
+
+    for required_group in ["test-groups.msa-e2e", "test-groups.multi-node-durability"] {
+        if !fields.contains_key(&(required_group.to_owned(), "max-threads".to_owned())) {
+            violations.push(format!(
+                "required test group [{required_group}] with max-threads is missing"
+            ));
+        }
+    }
+
+    violations
+}
+
+#[test]
+fn nextest_fast_durability_partition_and_scheduling_invariants() {
+    let root = workspace_root();
+    let src = model::fs::read_text(&root.join(NEXTEST_CONFIG_REL), MAX_SOURCE_BYTES)
+        .unwrap_or_else(|e| panic!("failed to read {NEXTEST_CONFIG_REL}: {e}"));
+    let violations = validate_nextest_config(&src);
+    assert!(
+        violations.is_empty(),
+        "{NEXTEST_CONFIG_REL} invariant violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+}
+
+#[test]
+fn nextest_parity_guard_catches_synthetic_drift_retries_and_serial_groups() {
+    let valid = r#"
+[test-groups.msa-e2e]
+max-threads = 4
+
+[test-groups.multi-node-durability]
+max-threads = 4
+
+[profile.default]
+retries = 0
+
+[profile.fast]
+default-filter = """
+all() - (
+  package(volume) & test(/^commit_metrics::/)
+)
+"""
+
+[profile.durability]
+default-filter = """
+package(volume) & test(/^commit_metrics::/)
+"""
+"#;
+    assert!(
+        validate_nextest_config(valid).is_empty(),
+        "valid synthetic nextest config should pass"
+    );
+
+    let drifted = valid.replace(
+        "all() - (\n  package(volume) & test(/^commit_metrics::/)\n)",
+        "all() - (\n  package(volume) & test(/^other::/)\n)",
+    );
+    let drift_violations = validate_nextest_config(&drifted);
+    assert!(
+        drift_violations
+            .iter()
+            .any(|v| v.contains("one-sided drift detected")),
+        "expected drift violation, got {drift_violations:?}"
+    );
+
+    let bad_retries = valid.replace("retries = 0", "retries = 2");
+    let retry_violations = validate_nextest_config(&bad_retries);
+    assert!(
+        retry_violations.iter().any(|v| v.contains("retries")),
+        "expected retries violation, got {retry_violations:?}"
+    );
+
+    let serial_group = valid.replace("max-threads = 4", "max-threads = 1");
+    let serial_violations = validate_nextest_config(&serial_group);
+    assert!(
+        serial_violations
+            .iter()
+            .any(|v| v.contains("max-threads must never be 1")),
+        "expected serial group violation, got {serial_violations:?}"
+    );
 }
