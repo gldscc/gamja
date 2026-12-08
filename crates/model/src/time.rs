@@ -7,6 +7,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Number of seconds in a standard UTC calendar day.
 pub const SECONDS_PER_DAY: u64 = 86_400;
 
+/// Unix epoch milliseconds at the RFC 3339 four-digit year limit (`9999-12-31T23:59:59.999Z`).
+pub(crate) const RFC3339_MAX_UNIX_MS: u64 = 253_402_300_799_999;
+
 /// Convert a [`SystemTime`] to seconds since `UNIX_EPOCH`, saturating pre-epoch timestamps to `0`.
 pub fn to_unix_secs(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
