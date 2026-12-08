@@ -3,7 +3,10 @@ mod catalog;
 mod db_load;
 mod delta_helpers;
 mod ops;
+pub(crate) mod persistent_map;
 mod security;
+#[cfg(test)]
+mod tests;
 mod topology;
 
 use catalog::CatalogSnapshot;
@@ -12,6 +15,7 @@ pub use catalog::{PartitionDirectory, TableCatalog};
 pub(in crate::store) use db_load::build_snapshot_from_db;
 use ops::OpsSnapshot;
 pub(in crate::store) use ops::OpsSnapshotDelta;
+pub use persistent_map::PersistentMap;
 use security::SecuritySnapshot;
 pub(in crate::store) use security::SecuritySnapshotDelta;
 pub(in crate::store) use topology::TopologySnapshotDelta;
@@ -36,8 +40,9 @@ pub fn default_cluster_feature_gate() -> ClusterFeatureGate {
 }
 
 /// Immutable wait-free read projection published atomically via `ArcSwap` after committed mutations.
-/// All collection fields and entries use `Arc` structural sharing (`Arc::make_mut`) so untouched
-/// maps, rings, and records incur zero deep-copy heap allocations on commit.
+/// All collection fields use persistent copy-on-write B+trees (`PersistentMap`) with `Arc`
+/// structural sharing so single-record deltas copy only `O(log N)` touched nodes and leave all
+/// unaffected subtrees and records shared across snapshot versions.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(in crate::store) struct ControllerReadSnapshot {
     pub(in crate::store) topology: TopologySnapshot,

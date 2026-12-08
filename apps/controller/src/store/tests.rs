@@ -536,17 +536,20 @@ fn external_auth_masking_scim_rotate_reopen_and_delta_merge_equivalence() {
         base.clone(),
         base.clone(),
     );
-    Arc::make_mut(&mut wr.topology.delta_ring.entries).push_back(Arc::new(TopologyDelta {
-        from_revision: 0,
-        to_revision: 1,
-        epoch: 1,
-        ..Default::default()
-    }));
+    wr.topology.delta_ring.entries.insert(
+        1,
+        Arc::new(TopologyDelta {
+            from_revision: 0,
+            to_revision: 1,
+            epoch: 1,
+            ..Default::default()
+        }),
+    );
     dt.topology.issued_certs_count = 42;
     Arc::make_mut(&mut dc.catalog.table_catalog)
         .table_ids
         .insert(TableId(1), "t1".into());
-    Arc::make_mut(&mut dop.ops.scrub_iops_limits).insert(
+    dop.ops.scrub_iops_limits.insert(
         Arc::from("node-diff"),
         Arc::new(de(
             r#"{"target_node_id":"node-diff","iops_limit":300,"updated_at_ms":1000}"#,

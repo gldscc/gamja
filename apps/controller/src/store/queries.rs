@@ -59,7 +59,7 @@ impl ControllerStore {
             .load()
             .topology
             .join_token_summaries
-            .iter()
+            .values()
             .cloned()
             .collect())
     }
@@ -71,13 +71,19 @@ impl ControllerStore {
             .load()
             .topology
             .agents_sorted
-            .iter()
+            .values()
             .map(|a| (**a).clone())
             .collect())
     }
 
-    pub fn list_agents_arc(&self) -> Arc<Vec<Arc<AgentRecord>>> {
-        Arc::clone(&self.snapshot.load().topology.agents_sorted)
+    pub fn list_agents_arc(&self) -> Vec<Arc<AgentRecord>> {
+        self.snapshot
+            .load()
+            .topology
+            .agents_sorted
+            .values()
+            .cloned()
+            .collect()
     }
 
     pub fn find_agent_by_node_id(&self, node_id: &str) -> Result<Option<Arc<AgentRecord>>> {
@@ -188,7 +194,7 @@ impl ControllerStore {
             .table_catalog
             .tables
             .get(name)
-            .cloned())
+            .map(|s| (**s).clone()))
     }
 
     pub fn get_table_by_id(&self, table_id: TableId) -> Result<Option<TableSchema>> {
@@ -198,8 +204,8 @@ impl ControllerStore {
             .table_catalog
             .table_ids
             .get(&table_id)
-            .and_then(|name| snap.catalog.table_catalog.tables.get(name))
-            .cloned())
+            .and_then(|name| snap.catalog.table_catalog.tables.get(name.as_ref()))
+            .map(|s| (**s).clone()))
     }
 
     pub fn list_tables(&self) -> Result<Vec<TableSchema>> {
@@ -210,7 +216,7 @@ impl ControllerStore {
             .table_catalog
             .tables
             .values()
-            .cloned()
+            .map(|s| (**s).clone())
             .collect())
     }
 
@@ -221,7 +227,11 @@ impl ControllerStore {
         scope: transport::ListTablesScope,
     ) -> Result<(Vec<TableSchema>, bool)> {
         let snap = self.snapshot.load();
-        let mut iter = snap.catalog.table_catalog.tables.values().filter(|t| {
+        let base_iter = match exclusive_start {
+            Some(start) => snap.catalog.table_catalog.tables.range_from(start),
+            None => snap.catalog.table_catalog.tables.iter(),
+        };
+        let mut iter = base_iter.map(|(_, t)| t).filter(|t| {
             let in_scope = match scope {
                 transport::ListTablesScope::UserOnly => !t.is_platform_managed(),
                 transport::ListTablesScope::PlatformOnly => t.is_platform_managed(),
@@ -229,7 +239,7 @@ impl ControllerStore {
             };
             in_scope && exclusive_start.is_none_or(|start| t.name.as_str() > start)
         });
-        let page: Vec<TableSchema> = iter.by_ref().take(limit).cloned().collect();
+        let page: Vec<TableSchema> = iter.by_ref().take(limit).map(|t| (**t).clone()).collect();
         let has_more = iter.next().is_some();
         Ok((page, has_more))
     }
@@ -245,7 +255,7 @@ impl ControllerStore {
             .partition_directory
             .partitions
             .get(&table_id)
-            .cloned())
+            .map(|d| (**d).clone()))
     }
 
     pub fn allocate_table_id(&self) -> TableId {
@@ -254,9 +264,8 @@ impl ControllerStore {
             .catalog
             .table_catalog
             .table_ids
-            .keys()
-            .next_back()
-            .map_or(0, |id| id.get());
+            .last_key_value()
+            .map_or(0, |(id, _)| id.get());
         TableId(
             snap.topology
                 .meta
@@ -352,8 +361,8 @@ impl ControllerStore {
             .topology
             .delta_ring
             .entries
-            .front()
-            .map(|d| d.from_revision);
+            .first_key_value()
+            .map(|(_, d)| d.from_revision);
         let ring_covers = since_revision > 0 && oldest_from.is_some_and(|f| since_revision >= f);
 
         if ring_covers {
@@ -372,7 +381,12 @@ impl ControllerStore {
                 .map(|a| (a.replica_id, a.as_ref()))
                 .collect();
 
-            for d in snap.topology.delta_ring.entries.iter() {
+            for (_, d) in snap
+                .topology
+                .delta_ring
+                .entries
+                .range_from(&(since_revision.saturating_add(1)))
+            {
                 if d.to_revision <= since_revision {
                     continue;
                 }
