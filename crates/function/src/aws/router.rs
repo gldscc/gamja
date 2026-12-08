@@ -1,0 +1,503 @@
+//! Side-effect-free Lambda REST route and IAM classification.
+//!
+//! [`classify_request`] parses a request exactly once into a typed [`LambdaRoute`] plus the IAM
+//! checks it needs. The gateway authorizes [`ClassifiedLambdaRequest::authorization`] before
+//! handing the same value to [`super::execute::execute`].
+
+use super::{
+    error::{LambdaError, LambdaResult},
+    types::{
+        CreateAliasRequest, CreateFunctionRequest, InvocationType, LogType, PublishVersionRequest,
+        TagResourceRequest, UpdateAliasRequest, UpdateFunctionCodeRequest,
+        UpdateFunctionConfigurationRequest,
+    },
+    validation::{
+        FunctionTarget, Qualifier, function_arn, parse_function_target, parse_max_items,
+        validate_alias_name, validate_function_name, validate_role_arn,
+    },
+    wire::{
+        LambdaHttpRequest, Query, X_AMZ_CLIENT_CONTEXT, X_AMZ_INVOCATION_TYPE, X_AMZ_LOG_TYPE,
+        header_str, parse_body,
+    },
+};
+use crate::{record::VersionRef, service::InvokeInput};
+use contracts::iam_actions::lambda as action;
+use http::Method;
+use model::encoding::percent_decode_utf8;
+
+/// IAM action checked against the role handed to a function.
+pub const PASS_ROLE_ACTION: &str = "iam:PassRole";
+/// `iam:PassedToService` value, and the service principal that assumes execution roles.
+pub const LAMBDA_SERVICE_PRINCIPAL: &str = "lambda.amazonaws.com";
+
+const FUNCTIONS_PREFIX: &str = "/2015-03-31/functions";
+const TAGS_PREFIX: &str = "/2017-03-31/tags";
+
+/// IAM checks that must all pass before a request executes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RouteAuthorization {
+    pub action: &'static str,
+    pub resource_arn: String,
+    /// Role also requiring [`PASS_ROLE_ACTION`] with `iam:PassedToService` set to
+    /// [`LAMBDA_SERVICE_PRINCIPAL`].
+    pub pass_role_arn: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListPage<M> {
+    pub marker: Option<M>,
+    pub max_items: usize,
+}
+
+/// Parsed Lambda operation.
+pub enum LambdaRoute {
+    CreateFunction {
+        name: String,
+        role: String,
+        request: Box<CreateFunctionRequest>,
+    },
+    ListFunctions(ListPage<String>),
+    GetFunction(FunctionTarget),
+    GetFunctionConfiguration(FunctionTarget),
+    UpdateFunctionCode {
+        name: String,
+        request: UpdateFunctionCodeRequest,
+    },
+    UpdateFunctionConfiguration {
+        name: String,
+        request: Box<UpdateFunctionConfigurationRequest>,
+    },
+    DeleteFunction(FunctionTarget),
+    PublishVersion {
+        name: String,
+        request: PublishVersionRequest,
+    },
+    ListVersionsByFunction {
+        name: String,
+        page: ListPage<VersionRef>,
+    },
+    CreateAlias {
+        name: String,
+        request: CreateAliasRequest,
+    },
+    ListAliases {
+        name: String,
+        target: Option<VersionRef>,
+        page: ListPage<String>,
+    },
+    GetAlias {
+        name: String,
+        alias: String,
+    },
+    UpdateAlias {
+        name: String,
+        alias: String,
+        request: UpdateAliasRequest,
+    },
+    DeleteAlias {
+        name: String,
+        alias: String,
+    },
+    Invoke {
+        target: FunctionTarget,
+        input: InvokeInput,
+    },
+    TagResource {
+        name: String,
+        request: TagResourceRequest,
+    },
+    UntagResource {
+        name: String,
+        tag_keys: Vec<String>,
+    },
+    ListTags {
+        name: String,
+    },
+}
+
+impl LambdaRoute {
+    /// Whether the route commits metadata or bundle changes.
+    pub(super) const fn is_mutation(&self) -> bool {
+        match self {
+            Self::CreateFunction { .. }
+            | Self::UpdateFunctionCode { .. }
+            | Self::UpdateFunctionConfiguration { .. }
+            | Self::DeleteFunction(_)
+            | Self::PublishVersion { .. }
+            | Self::CreateAlias { .. }
+            | Self::UpdateAlias { .. }
+            | Self::DeleteAlias { .. }
+            | Self::TagResource { .. }
+            | Self::UntagResource { .. } => true,
+            Self::ListFunctions(_)
+            | Self::GetFunction(_)
+            | Self::GetFunctionConfiguration(_)
+            | Self::ListVersionsByFunction { .. }
+            | Self::ListAliases { .. }
+            | Self::GetAlias { .. }
+            | Self::Invoke { .. }
+            | Self::ListTags { .. } => false,
+        }
+    }
+}
+
+/// Request parsed by [`classify_request`], bound to the namespace it was classified for.
+pub struct ClassifiedLambdaRequest {
+    pub(super) request_id: String,
+    pub(super) namespace: String,
+    pub(super) body_len: usize,
+    pub(super) authorization: RouteAuthorization,
+    pub(super) route: LambdaRoute,
+}
+
+impl ClassifiedLambdaRequest {
+    pub fn authorization(&self) -> &RouteAuthorization {
+        &self.authorization
+    }
+
+    pub fn route(&self) -> &LambdaRoute {
+        &self.route
+    }
+}
+
+/// Maximum HTTP body bytes allowed for the method and path before request parsing.
+pub fn request_body_limit(method: &Method, path: &str, code: usize, invoke: usize) -> usize {
+    let path = path.strip_suffix('/').unwrap_or(path);
+    match (method.as_str(), decode_segments(path, FUNCTIONS_PREFIX)) {
+        ("POST", Ok(Some(segments))) if segments.is_empty() => code,
+        ("PUT", Ok(Some(segments))) if segments.len() == 2 && segments[1] == "code" => code,
+        ("POST", Ok(Some(segments))) if segments.len() == 2 && segments[1] == "invocations" => {
+            invoke
+        }
+        _ => 262_144,
+    }
+}
+
+/// Resolve a request's operation, IAM action, and target ARN for a caller in `namespace`.
+pub fn classify_request(
+    req: &LambdaHttpRequest,
+    region: &str,
+    namespace: &str,
+) -> LambdaResult<ClassifiedLambdaRequest> {
+    let path = req.path.strip_suffix('/').unwrap_or(&req.path);
+    let query = Query::parse(&req.query)?;
+    let parser = RouteParser {
+        req,
+        query: &query,
+        region,
+        namespace,
+    };
+    let (action, resource_arn, pass_role_arn, route) =
+        if let Some(segments) = decode_segments(path, FUNCTIONS_PREFIX)? {
+            parser.function_route(&segments)?
+        } else if let Some(segments) = decode_segments(path, TAGS_PREFIX)? {
+            parser.tag_route(&segments)?
+        } else {
+            return Err(unknown_operation());
+        };
+    Ok(ClassifiedLambdaRequest {
+        request_id: req.request_id.clone(),
+        namespace: namespace.to_owned(),
+        body_len: req.body.len(),
+        authorization: RouteAuthorization {
+            action,
+            resource_arn,
+            pass_role_arn,
+        },
+        route,
+    })
+}
+
+/// Action, resource ARN, passed role ARN, and route.
+type ParsedRoute = (&'static str, String, Option<String>, LambdaRoute);
+
+fn unknown_operation() -> LambdaError {
+    LambdaError::ResourceNotFound("Unknown Lambda API operation".into())
+}
+
+/// Split the path below `prefix` into decoded segments, or `None` outside `prefix`.
+fn decode_segments(path: &str, prefix: &str) -> LambdaResult<Option<Vec<String>>> {
+    let Some(rest) = path.strip_prefix(prefix) else {
+        return Ok(None);
+    };
+    if rest.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    let Some(rest) = rest.strip_prefix('/') else {
+        return Ok(None);
+    };
+    let segments = rest
+        .split('/')
+        .map(|seg| percent_decode_utf8(seg).map_err(LambdaError::from))
+        .collect::<LambdaResult<_>>()?;
+    Ok(Some(segments))
+}
+
+struct RouteParser<'a> {
+    req: &'a LambdaHttpRequest,
+    query: &'a Query,
+    region: &'a str,
+    namespace: &'a str,
+}
+
+impl RouteParser<'_> {
+    fn function_route(&self, segments: &[String]) -> LambdaResult<ParsedRoute> {
+        let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
+        match (self.req.method.as_str(), segments.as_slice()) {
+            ("POST", []) => self.create_function(),
+            ("GET", []) => {
+                if self.query.get("FunctionVersion")?.is_some() {
+                    return Err(LambdaError::invalid(
+                        "Listing all versions with 'FunctionVersion' is not supported; use ListVersionsByFunction",
+                    ));
+                }
+                let page = self.page(|m| validate_function_name(m).map(|()| m.to_owned()))?;
+                Ok((
+                    action::LIST_FUNCTIONS,
+                    self.arn("*", None),
+                    None,
+                    LambdaRoute::ListFunctions(page),
+                ))
+            }
+            ("GET", [name]) => self.qualified(action::GET_FUNCTION, name, LambdaRoute::GetFunction),
+            ("DELETE", [name]) => {
+                self.qualified(action::DELETE_FUNCTION, name, LambdaRoute::DeleteFunction)
+            }
+            ("GET", [name, "configuration"]) => self.qualified(
+                action::GET_FUNCTION_CONFIGURATION,
+                name,
+                LambdaRoute::GetFunctionConfiguration,
+            ),
+            ("PUT", [name, "configuration"]) => {
+                let request: UpdateFunctionConfigurationRequest = parse_body(&self.req.body)?;
+                if let Some(role) = &request.role {
+                    validate_role_arn(role, self.namespace)?;
+                }
+                let role = request.role.clone();
+                let (action, arn, _, route) =
+                    self.unqualified(action::UPDATE_FUNCTION_CONFIGURATION, name, |name| {
+                        LambdaRoute::UpdateFunctionConfiguration {
+                            name,
+                            request: Box::new(request),
+                        }
+                    })?;
+                Ok((action, arn, role, route))
+            }
+            ("PUT", [name, "code"]) => {
+                let request = parse_body(&self.req.body)?;
+                self.unqualified(action::UPDATE_FUNCTION_CODE, name, |name| {
+                    LambdaRoute::UpdateFunctionCode { name, request }
+                })
+            }
+            ("POST", [name, "versions"]) => {
+                let request = parse_body(&self.req.body)?;
+                self.unqualified(action::PUBLISH_VERSION, name, |name| {
+                    LambdaRoute::PublishVersion { name, request }
+                })
+            }
+            ("GET", [name, "versions"]) => {
+                let page = self.page(str::parse)?;
+                self.unqualified(action::LIST_VERSIONS_BY_FUNCTION, name, |name| {
+                    LambdaRoute::ListVersionsByFunction { name, page }
+                })
+            }
+            ("POST", [name, "invocations"]) => {
+                let input = self.invoke_input()?;
+                self.qualified(action::INVOKE_FUNCTION, name, |target| {
+                    LambdaRoute::Invoke { target, input }
+                })
+            }
+            (_, [name, "aliases", rest @ ..]) => self.alias_route(name, rest),
+            _ => Err(unknown_operation()),
+        }
+    }
+
+    fn alias_route(&self, name: &str, rest: &[&str]) -> LambdaResult<ParsedRoute> {
+        match (self.req.method.as_str(), rest) {
+            ("POST", []) => {
+                let request = parse_body(&self.req.body)?;
+                self.unqualified(action::CREATE_ALIAS, name, |name| {
+                    LambdaRoute::CreateAlias { name, request }
+                })
+            }
+            ("GET", []) => {
+                let target = self
+                    .query
+                    .get("FunctionVersion")?
+                    .map(str::parse)
+                    .transpose()?;
+                let page = self.page(|m| validate_alias_name(m).map(|()| m.to_owned()))?;
+                self.unqualified(action::LIST_ALIASES, name, |name| {
+                    LambdaRoute::ListAliases { name, target, page }
+                })
+            }
+            (method @ ("GET" | "PUT" | "DELETE"), [alias]) => {
+                validate_alias_name(alias)?;
+                let alias = (*alias).to_owned();
+                match method {
+                    "GET" => self.unqualified(action::GET_ALIAS, name, |name| {
+                        LambdaRoute::GetAlias { name, alias }
+                    }),
+                    "PUT" => {
+                        let request = parse_body(&self.req.body)?;
+                        self.unqualified(action::UPDATE_ALIAS, name, |name| {
+                            LambdaRoute::UpdateAlias {
+                                name,
+                                alias,
+                                request,
+                            }
+                        })
+                    }
+                    _ => self.unqualified(action::DELETE_ALIAS, name, |name| {
+                        LambdaRoute::DeleteAlias { name, alias }
+                    }),
+                }
+            }
+            _ => Err(unknown_operation()),
+        }
+    }
+
+    fn tag_route(&self, segments: &[String]) -> LambdaResult<ParsedRoute> {
+        let [arn] = segments else {
+            return Err(unknown_operation());
+        };
+        if !arn.starts_with("arn:") {
+            return Err(LambdaError::invalid("Expected a Lambda function ARN"));
+        }
+        match self.req.method {
+            Method::POST => {
+                let request = parse_body(&self.req.body)?;
+                self.unqualified(action::TAG_RESOURCE, arn, |name| LambdaRoute::TagResource {
+                    name,
+                    request,
+                })
+            }
+            Method::DELETE => {
+                let tag_keys: Vec<String> = self.query.all("tagKeys").map(str::to_owned).collect();
+                if tag_keys.is_empty() {
+                    return Err(LambdaError::invalid("'tagKeys' must not be empty"));
+                }
+                self.unqualified(action::UNTAG_RESOURCE, arn, |name| {
+                    LambdaRoute::UntagResource { name, tag_keys }
+                })
+            }
+            Method::GET => self.unqualified(action::LIST_TAGS, arn, |name| LambdaRoute::ListTags {
+                name,
+            }),
+            _ => Err(unknown_operation()),
+        }
+    }
+
+    fn create_function(&self) -> LambdaResult<ParsedRoute> {
+        let request: CreateFunctionRequest = parse_body(&self.req.body)?;
+        let raw_name = request
+            .function_name
+            .as_deref()
+            .ok_or_else(|| missing_member("functionName"))?;
+        let role = request.role.clone().ok_or_else(|| missing_member("role"))?;
+        validate_role_arn(&role, self.namespace)?;
+        let pass_role = role.clone();
+        let raw_name = raw_name.to_owned();
+        let (action, arn, _, route) =
+            self.unqualified(action::CREATE_FUNCTION, &raw_name, |name| {
+                LambdaRoute::CreateFunction {
+                    name,
+                    role,
+                    request: Box::new(request),
+                }
+            })?;
+        Ok((action, arn, Some(pass_role), route))
+    }
+
+    fn invoke_input(&self) -> LambdaResult<InvokeInput> {
+        let headers = &self.req.headers;
+        if headers.contains_key(X_AMZ_CLIENT_CONTEXT) {
+            return Err(LambdaError::invalid(
+                "'X-Amz-Client-Context' is not supported",
+            ));
+        }
+        let invocation_type = match header_str(headers, &X_AMZ_INVOCATION_TYPE)? {
+            None => InvocationType::default(),
+            Some(raw) => InvocationType::parse(raw).ok_or_else(|| {
+                LambdaError::invalid(
+                    "Value at 'invocationType' failed to satisfy constraint: Member must satisfy enum value set: [Event, RequestResponse, DryRun]",
+                )
+            })?,
+        };
+        let log_type = match header_str(headers, &X_AMZ_LOG_TYPE)? {
+            None => LogType::default(),
+            Some(raw) => LogType::parse(raw).ok_or_else(|| {
+                LambdaError::invalid(
+                    "Value at 'logType' failed to satisfy constraint: Member must satisfy enum value set: [None, Tail]",
+                )
+            })?,
+        };
+        Ok(InvokeInput {
+            request_id: self.req.request_id.clone(),
+            invocation_type,
+            log_type,
+            payload: self.req.body.clone(),
+        })
+    }
+
+    fn arn(&self, name: &str, qualifier: Option<&Qualifier>) -> String {
+        function_arn(
+            self.region,
+            self.namespace,
+            name,
+            qualifier.map(|q| q as &dyn std::fmt::Display),
+        )
+    }
+
+    /// Route that accepts a qualifier, which then becomes part of the authorized ARN.
+    fn qualified(
+        &self,
+        action: &'static str,
+        raw_name: &str,
+        build: impl FnOnce(FunctionTarget) -> LambdaRoute,
+    ) -> LambdaResult<ParsedRoute> {
+        let mut target = parse_function_target(raw_name, self.region, self.namespace)?;
+        if let Some(raw) = self.query.get("Qualifier")? {
+            let qualifier = Qualifier::parse(raw)?;
+            if target.qualifier.as_ref().is_some_and(|q| *q != qualifier) {
+                return Err(LambdaError::invalid(
+                    "The derived qualifier from the function name does not match the specified qualifier.",
+                ));
+            }
+            target.qualifier = Some(qualifier);
+        }
+        let arn = self.arn(&target.name, target.qualifier.as_ref());
+        Ok((action, arn, None, build(target)))
+    }
+
+    /// Route on the function as a whole; qualified references are rejected.
+    fn unqualified(
+        &self,
+        action: &'static str,
+        raw_name: &str,
+        build: impl FnOnce(String) -> LambdaRoute,
+    ) -> LambdaResult<ParsedRoute> {
+        let target = parse_function_target(raw_name, self.region, self.namespace)?;
+        if target.qualifier.is_some() {
+            return Err(LambdaError::invalid(
+                "This operation does not accept a function version or alias",
+            ));
+        }
+        let arn = self.arn(&target.name, None);
+        Ok((action, arn, None, build(target.name)))
+    }
+
+    fn page<M>(&self, parse: impl FnOnce(&str) -> LambdaResult<M>) -> LambdaResult<ListPage<M>> {
+        Ok(ListPage {
+            marker: self.query.get("Marker")?.map(parse).transpose()?,
+            max_items: parse_max_items(self.query.get("MaxItems")?)?,
+        })
+    }
+}
+
+/// AWS-style error for an absent required member.
+pub(crate) fn missing_member(member: &str) -> LambdaError {
+    LambdaError::invalid(format!(
+        "1 validation error detected: Value null at '{member}' failed to satisfy constraint: Member must not be null"
+    ))
+}

@@ -1,0 +1,32 @@
+[package]
+name = "gamja-gw-lambda"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+auth = { path = "../../crates/auth" }
+contracts = { path = "../../crates/contracts", features = ["object", "table", "control"] }
+gateway-kit = { path = "../../crates/gateway-kit", features = ["sigv4", "http-server"] }
+function = { path = "../../crates/function" }
+model = { path = "../../crates/model" }
+streaming = { path = "../../crates/streaming", features = ["http"] }
+transport = { path = "../../crates/transport" }
+bytes.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["http1", "server"] }
+serde = { workspace = true, features = ["derive"] }
+tokio = { workspace = true, features = ["fs", "rt", "net", "time", "signal", "sync", "macros"] }
+toml.workspace = true
+
+[dev-dependencies]
+base64.workspace = true
+serde_json.workspace = true
+rawzip.workspace = true
+contracts = { path = "../../crates/contracts", features = ["test-support"] }
+tempfile.workspace = true
+
+[lints]
+workspace = true

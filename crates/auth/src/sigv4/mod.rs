@@ -20,6 +20,13 @@ use model::crypto::{ct_eq_32, hmac_sha256};
 use std::fmt;
 use zeroize::Zeroizing;
 
+/// Extract the access key from the single SigV4 Authorization header, if present.
+pub fn authorization_access_key(headers: &HeaderMap) -> Result<Option<&str>, SigV4Error> {
+    canonical::single_header_str(headers, http::header::AUTHORIZATION)?
+        .map(|raw| parse_authorization(raw).map(|parsed| parsed.access_key))
+        .transpose()
+}
+
 /// SigV4 signing algorithm identifier.
 pub const SIGV4_ALGORITHM: &str = "AWS4-HMAC-SHA256";
 /// Special `x-amz-content-sha256` value indicating an unsigned payload.

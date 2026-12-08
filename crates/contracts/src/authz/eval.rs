@@ -315,7 +315,7 @@ fn statement_matches(
         return false;
     }
     if let Some(ref pm) = stmt.principal {
-        let p_ok = pm.matches(req.principal);
+        let p_ok = pm.matches(req.principal, stmt.effect);
         let effective_p_ok = if stmt.negated_principal { !p_ok } else { p_ok };
         if !effective_p_ok {
             return false;

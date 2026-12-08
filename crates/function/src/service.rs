@@ -1,0 +1,552 @@
+//! Lambda lifecycle orchestration over the metadata, bundle, and runtime ports.
+//!
+//! Bundle ownership is 1:1. Each function or version record owns the blob
+//! `code/{namespace}/{function_name}/{revision_id}`, so publishing copies the `$LATEST` bundle and
+//! deleting a record frees exactly its own blob. Bundles are written before the metadata that
+//! references them and removed only once nothing does, so a crash can leave an unreferenced blob
+//! but never a record whose code is missing.
+
+mod alias;
+mod cleanup;
+mod invoke;
+mod version;
+
+pub use invoke::{InvokeInput, InvokeOutput};
+
+use crate::{
+    aws::{
+        error::{LambdaError, LambdaResult},
+        router::{ListPage, missing_member},
+        types::{
+            CreateFunctionRequest, Environment, FunctionCodeLocation, FunctionConfiguration,
+            FunctionState, GetFunctionResponse, LastUpdateStatus, ListFunctionsResponse,
+            ListTagsResponse, PackageType, TagResourceRequest, UpdateFunctionCodeRequest,
+            UpdateFunctionConfigurationRequest,
+        },
+        validation::{
+            DEFAULT_MEMORY_MB, DEFAULT_TIMEOUT_SECS, FunctionTarget, Qualifier, decode_zip_file,
+            function_arn, parse_handler, parse_runtime, validate_description, validate_environment,
+            validate_memory, validate_tags, validate_timeout,
+        },
+    },
+    ports::{
+        CleanupIntent, CodeBundleStore, FunctionMetadataStore, FunctionRuntime, RuntimePolicyConfig,
+    },
+    record::{
+        CodeArtifact, CodeUpdate, ConfigurationUpdate, FunctionRecord, FunctionSettings,
+        FunctionVersionRecord, VersionRef, code_blob_key,
+    },
+};
+use bytes::Bytes;
+use model::time::{format_rfc3339_utc, now_ms};
+use std::{collections::BTreeMap, fmt};
+
+/// Attempts at an optimistic commit, or a read racing one, before giving up.
+const COMMIT_ATTEMPTS: usize = 8;
+/// Attempts at deleting unreferenced bundles.
+const RECLAIM_ATTEMPTS: usize = 3;
+
+/// AWS Lambda operations for functions in one region.
+pub struct LambdaService<M, C, R> {
+    metadata: M,
+    bundles: C,
+    runtime: R,
+    policy: RuntimePolicyConfig,
+    region: String,
+    cleanup_cursor: tokio::sync::Mutex<Option<String>>,
+}
+
+/// Code and settings of `$LATEST` or one published version.
+struct FunctionSnapshot {
+    version: VersionRef,
+    settings: FunctionSettings,
+    code: CodeArtifact,
+    revision_id: String,
+    last_modified_ms: u64,
+}
+
+impl From<FunctionRecord> for FunctionSnapshot {
+    fn from(record: FunctionRecord) -> Self {
+        Self {
+            version: VersionRef::Latest,
+            settings: record.settings,
+            code: record.code,
+            revision_id: record.revision_id,
+            last_modified_ms: record.last_modified_ms,
+        }
+    }
+}
+
+impl From<FunctionVersionRecord> for FunctionSnapshot {
+    fn from(record: FunctionVersionRecord) -> Self {
+        Self {
+            version: VersionRef::Published(record.version),
+            settings: record.settings,
+            code: record.code,
+            revision_id: record.revision_id,
+            last_modified_ms: record.last_modified_ms,
+        }
+    }
+}
+
+impl<M, C, R> LambdaService<M, C, R>
+where
+    M: FunctionMetadataStore,
+    C: CodeBundleStore,
+    R: FunctionRuntime,
+{
+    pub fn new(
+        region: impl Into<String>,
+        policy: RuntimePolicyConfig,
+        metadata: M,
+        bundles: C,
+        runtime: R,
+    ) -> model::Result<Self> {
+        policy.validate()?;
+        Ok(Self {
+            metadata,
+            bundles,
+            runtime,
+            policy,
+            region: region.into(),
+            cleanup_cursor: Default::default(),
+        })
+    }
+
+    pub fn region(&self) -> &str {
+        &self.region
+    }
+
+    pub fn policy(&self) -> &RuntimePolicyConfig {
+        &self.policy
+    }
+
+    pub(crate) async fn create_function(
+        &self,
+        ns: &str,
+        name: String,
+        role_arn: String,
+        request: CreateFunctionRequest,
+    ) -> LambdaResult<FunctionConfiguration> {
+        let PackageType::Zip = request.package_type;
+        let settings = FunctionSettings {
+            runtime: parse_runtime(
+                request
+                    .runtime
+                    .as_deref()
+                    .ok_or_else(|| missing_member("runtime"))?,
+            )?,
+            role_arn,
+            handler: request.handler.ok_or_else(|| missing_member("handler"))?,
+            description: request.description.unwrap_or_default(),
+            memory_mb: request.memory_size.unwrap_or(DEFAULT_MEMORY_MB),
+            timeout_secs: request.timeout.unwrap_or(DEFAULT_TIMEOUT_SECS),
+            environment: request.environment.unwrap_or_default().variables,
+            architecture: match request.architectures.as_deref() {
+                None => Default::default(),
+                Some([architecture]) => *architecture,
+                Some(_) => {
+                    return Err(LambdaError::invalid(
+                        "'Architectures' must contain exactly one value",
+                    ));
+                }
+            },
+        };
+        self.validate_settings(&settings)?;
+        let tags = request.tags.unwrap_or_default();
+        validate_tags(&tags)?;
+        let bundle = decode_zip_file(
+            &request
+                .code
+                .and_then(|code| code.zip_file)
+                .ok_or_else(|| missing_member("code.zipFile"))?,
+        )?;
+        if self.metadata.get_function(ns, &name).await?.is_some() {
+            return Err(LambdaError::ResourceConflict(format!(
+                "Function already exist: {name}"
+            )));
+        }
+
+        let revision_id = crate::new_uuid_v4()?;
+        let mut record = FunctionRecord {
+            code: CodeArtifact {
+                blob_key: code_blob_key(ns, &name, &revision_id),
+                sha256_base64: String::new(),
+                code_size: 0,
+            },
+            namespace: ns.to_owned(),
+            name: name.clone(),
+            settings,
+            tags: BTreeMap::new(),
+            revision_id,
+            last_modified_ms: now_ms(),
+            last_version: 0,
+            published_revision_id: None,
+        };
+        record.apply_tags(tags)?;
+        record.code = self.store_bundle(record.code.blob_key, bundle).await?;
+        let blob_key = record.code.blob_key.clone();
+        let created = self.metadata.create_function(record.clone()).await;
+        self.discard_if_rejected(created, blob_key).await?;
+        if request.publish {
+            return self.publish_committed(&record).await;
+        }
+        Ok(self.configuration(ns, &name, None, record.into()))
+    }
+
+    pub(crate) async fn get_function(
+        &self,
+        ns: &str,
+        target: &FunctionTarget,
+    ) -> LambdaResult<GetFunctionResponse> {
+        let configuration = self.get_function_configuration(ns, target).await?;
+        Ok(GetFunctionResponse {
+            configuration,
+            code: FunctionCodeLocation {
+                repository_type: "S3",
+                location: None,
+            },
+            tags: self.metadata.list_tags(ns, &target.name).await?,
+        })
+    }
+
+    pub(crate) async fn get_function_configuration(
+        &self,
+        ns: &str,
+        target: &FunctionTarget,
+    ) -> LambdaResult<FunctionConfiguration> {
+        let snapshot = self.resolve(ns, target).await?;
+        let qualifier = target.qualifier.as_ref().map(|q| q as &dyn fmt::Display);
+        Ok(self.configuration(ns, &target.name, qualifier, snapshot))
+    }
+
+    pub(crate) async fn list_functions(
+        &self,
+        ns: &str,
+        page: ListPage<String>,
+    ) -> LambdaResult<ListFunctionsResponse> {
+        let found = self
+            .metadata
+            .list_functions(ns, page.marker.as_deref(), page.max_items)
+            .await?;
+        let next_marker = next_marker(found.has_more, found.items.last(), |f| f.name.clone());
+        Ok(ListFunctionsResponse {
+            functions: found
+                .items
+                .into_iter()
+                .map(|record| {
+                    let name = record.name.clone();
+                    self.configuration(ns, &name, None, record.into())
+                })
+                .collect(),
+            next_marker,
+        })
+    }
+
+    pub(crate) async fn update_function_code(
+        &self,
+        ns: &str,
+        name: &str,
+        request: UpdateFunctionCodeRequest,
+    ) -> LambdaResult<FunctionConfiguration> {
+        let bundle = decode_zip_file(
+            request
+                .zip_file
+                .as_deref()
+                .ok_or_else(|| missing_member("zipFile"))?,
+        )?;
+        let expected = request.revision_id.as_deref();
+        // Reject a missing function or stale revision before uploading anything.
+        self.load_at_revision(ns, name, expected).await?;
+
+        let revision_id = crate::new_uuid_v4()?;
+        let code = self
+            .store_bundle(code_blob_key(ns, name, &revision_id), bundle)
+            .await?;
+        let blob_key = code.blob_key.clone();
+        let update = CodeUpdate {
+            code,
+            revision_id,
+            last_modified_ms: now_ms(),
+        };
+        let committed = self.commit_code(ns, name, expected, update).await;
+        let (record, replaced) = self.discard_if_rejected(committed, blob_key).await?;
+        self.try_cleanup(&CleanupIntent {
+            id: record.revision_id.clone(),
+            namespace: ns.to_owned(),
+            function_name: name.to_owned(),
+            deleted_blob_keys: vec![replaced],
+            versions: Vec::new(),
+        })
+        .await;
+        if request.publish {
+            return self.publish_committed(&record).await;
+        }
+        Ok(self.configuration(ns, name, None, record.into()))
+    }
+
+    /// Swap in new code, returning the updated record and the blob key it stopped referencing.
+    async fn commit_code(
+        &self,
+        ns: &str,
+        name: &str,
+        expected: Option<&str>,
+        update: CodeUpdate,
+    ) -> LambdaResult<(FunctionRecord, String)> {
+        for _ in 0..COMMIT_ATTEMPTS {
+            let current = self.load_at_revision(ns, name, expected).await?;
+            match self
+                .metadata
+                .update_function_code(ns, name, update.clone(), &current.revision_id)
+                .await
+            {
+                Ok(record) => return Ok((record, current.code.blob_key)),
+                Err(LambdaError::PreconditionFailed(_)) if expected.is_none() => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Err(update_in_progress(name))
+    }
+
+    pub(crate) async fn update_function_configuration(
+        &self,
+        ns: &str,
+        name: &str,
+        request: UpdateFunctionConfigurationRequest,
+    ) -> LambdaResult<FunctionConfiguration> {
+        let runtime = request.runtime.as_deref().map(parse_runtime).transpose()?;
+        let expected = request.revision_id.as_deref();
+        for _ in 0..COMMIT_ATTEMPTS {
+            let current = self.load_at_revision(ns, name, expected).await?;
+            let old = current.settings;
+            let settings = FunctionSettings {
+                runtime: runtime.unwrap_or(old.runtime),
+                role_arn: request.role.clone().unwrap_or(old.role_arn),
+                handler: request.handler.clone().unwrap_or(old.handler),
+                description: request.description.clone().unwrap_or(old.description),
+                memory_mb: request.memory_size.unwrap_or(old.memory_mb),
+                timeout_secs: request.timeout.unwrap_or(old.timeout_secs),
+                environment: request
+                    .environment
+                    .clone()
+                    .map_or(old.environment, |env| env.variables),
+                architecture: old.architecture,
+            };
+            self.validate_settings(&settings)?;
+            let update = ConfigurationUpdate {
+                settings,
+                revision_id: crate::new_uuid_v4()?,
+                last_modified_ms: now_ms(),
+            };
+            match self
+                .metadata
+                .update_function_configuration(ns, name, update, &current.revision_id)
+                .await
+            {
+                Ok(record) => return Ok(self.configuration(ns, name, None, record.into())),
+                Err(LambdaError::PreconditionFailed(_)) if expected.is_none() => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Err(update_in_progress(name))
+    }
+
+    pub(crate) async fn delete_function(
+        &self,
+        ns: &str,
+        target: &FunctionTarget,
+    ) -> LambdaResult<()> {
+        let version = match &target.qualifier {
+            None => None,
+            Some(Qualifier::Version(VersionRef::Published(version))) => Some(*version),
+            Some(Qualifier::Version(VersionRef::Latest)) => {
+                return Err(LambdaError::invalid(
+                    "$LATEST version cannot be deleted without deleting the function.",
+                ));
+            }
+            Some(Qualifier::Alias(_)) => {
+                return Err(LambdaError::invalid(
+                    "Deletion of aliases is not currently supported. Use DeleteAlias.",
+                ));
+            }
+        };
+        let deleted = self
+            .metadata
+            .delete_function(ns, &target.name, version)
+            .await?;
+        self.try_cleanup(&deleted).await;
+        Ok(())
+    }
+
+    pub(crate) async fn tag_resource(
+        &self,
+        ns: &str,
+        name: &str,
+        request: TagResourceRequest,
+    ) -> LambdaResult<()> {
+        let tags = request.tags.ok_or_else(|| missing_member("tags"))?;
+        validate_tags(&tags)?;
+        self.metadata.tag_resource(ns, name, tags).await
+    }
+
+    pub(crate) async fn untag_resource(
+        &self,
+        ns: &str,
+        name: &str,
+        tag_keys: &[String],
+    ) -> LambdaResult<()> {
+        self.metadata.untag_resource(ns, name, tag_keys).await
+    }
+
+    pub(crate) async fn list_tags(&self, ns: &str, name: &str) -> LambdaResult<ListTagsResponse> {
+        Ok(ListTagsResponse {
+            tags: self.metadata.list_tags(ns, name).await?,
+        })
+    }
+
+    async fn load(&self, ns: &str, name: &str) -> LambdaResult<FunctionRecord> {
+        self.metadata
+            .get_function(ns, name)
+            .await?
+            .ok_or_else(|| self.not_found(ns, name, None))
+    }
+
+    async fn load_at_revision(
+        &self,
+        ns: &str,
+        name: &str,
+        expected: Option<&str>,
+    ) -> LambdaResult<FunctionRecord> {
+        let record = self.load(ns, name).await?;
+        if let Some(expected) = expected {
+            record.check_revision(expected)?;
+        }
+        Ok(record)
+    }
+
+    /// Resolve an optional version or alias qualifier to the code and settings it selects.
+    async fn resolve(&self, ns: &str, target: &FunctionTarget) -> LambdaResult<FunctionSnapshot> {
+        let name = &target.name;
+        let version = match &target.qualifier {
+            None => VersionRef::Latest,
+            Some(Qualifier::Version(version)) => *version,
+            Some(Qualifier::Alias(alias)) => self.load_alias(ns, name, alias).await?.target,
+        };
+        match version {
+            VersionRef::Latest => Ok(self.load(ns, name).await?.into()),
+            VersionRef::Published(number) => self
+                .metadata
+                .get_version(ns, name, number)
+                .await?
+                .map(Into::into)
+                .ok_or_else(|| self.not_found(ns, name, Some(&version))),
+        }
+    }
+
+    fn not_found(&self, ns: &str, name: &str, qualifier: Option<&dyn fmt::Display>) -> LambdaError {
+        LambdaError::ResourceNotFound(format!(
+            "Function not found: {}",
+            function_arn(&self.region, ns, name, qualifier)
+        ))
+    }
+
+    fn validate_settings(&self, settings: &FunctionSettings) -> LambdaResult<()> {
+        parse_handler(&settings.handler)?;
+        validate_description(&settings.description)?;
+        validate_memory(settings.memory_mb, &self.policy)?;
+        validate_timeout(settings.timeout_secs, &self.policy)?;
+        validate_environment(&settings.environment)
+    }
+
+    async fn store_bundle(&self, blob_key: String, bundle: Bytes) -> LambdaResult<CodeArtifact> {
+        let meta = self.bundles.put_bundle(&blob_key, bundle).await?;
+        Ok(CodeArtifact {
+            blob_key,
+            sha256_base64: meta.sha256_base64,
+            code_size: meta.code_size,
+        })
+    }
+
+    /// Remove a freshly written bundle if its metadata commit was rejected. After an ambiguous
+    /// failure the commit may have landed, so the bundle is kept.
+    async fn discard_if_rejected<T>(
+        &self,
+        result: LambdaResult<T>,
+        blob_key: String,
+    ) -> LambdaResult<T> {
+        if let Err(error) = &result
+            && error.is_definite_rejection()
+        {
+            self.reclaim(&[blob_key]).await;
+        }
+        result
+    }
+
+    /// Delete unreferenced bundles. The metadata commit already decided the request's outcome, so a
+    /// persistent failure is logged with the leaked keys rather than returned.
+    async fn reclaim(&self, blob_keys: &[String]) {
+        let mut attempt = 1;
+        while let Err(error) = self.bundles.delete_bundles(blob_keys).await {
+            if attempt == RECLAIM_ATTEMPTS {
+                model::log::error(
+                    "lambda",
+                    "unreferenced code bundles were not deleted",
+                    &[
+                        model::log::Field::str("blob_keys", &blob_keys.join(",")),
+                        model::log::Field::str("error", error.detail()),
+                    ],
+                );
+                return;
+            }
+            attempt += 1;
+        }
+    }
+
+    fn configuration(
+        &self,
+        ns: &str,
+        name: &str,
+        qualifier: Option<&dyn fmt::Display>,
+        snapshot: FunctionSnapshot,
+    ) -> FunctionConfiguration {
+        let settings = snapshot.settings;
+        FunctionConfiguration {
+            function_name: name.to_owned(),
+            function_arn: function_arn(&self.region, ns, name, qualifier),
+            runtime: settings.runtime,
+            role: settings.role_arn,
+            handler: settings.handler,
+            code_size: snapshot.code.code_size,
+            description: settings.description,
+            timeout: settings.timeout_secs,
+            memory_size: settings.memory_mb,
+            last_modified: format_last_modified(snapshot.last_modified_ms),
+            code_sha256: snapshot.code.sha256_base64,
+            version: snapshot.version.to_string(),
+            environment: (!settings.environment.is_empty()).then_some(Environment {
+                variables: settings.environment,
+            }),
+            revision_id: snapshot.revision_id,
+            state: FunctionState::Active,
+            last_update_status: LastUpdateStatus::Successful,
+            package_type: PackageType::Zip,
+            architectures: [settings.architecture],
+        }
+    }
+}
+
+fn next_marker<T>(has_more: bool, last: Option<&T>, key: impl Fn(&T) -> String) -> Option<String> {
+    last.filter(|_| has_more).map(key)
+}
+
+fn update_in_progress(name: &str) -> LambdaError {
+    LambdaError::ResourceConflict(format!(
+        "The operation cannot be performed at this time. An update is in progress for resource: {name}"
+    ))
+}
+
+/// Lambda timestamp format, e.g. `2026-12-08T03:39:38.123+0000`.
+fn format_last_modified(unix_ms: u64) -> String {
+    let utc = format_rfc3339_utc(unix_ms / 1_000);
+    format!("{}.{:03}+0000", utc.trim_end_matches('Z'), unix_ms % 1_000)
+}

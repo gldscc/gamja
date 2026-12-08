@@ -216,3 +216,26 @@ pub mod rds_data {
     pub const COMMIT_TRANSACTION: &str = "rds-data:CommitTransaction";
     pub const ROLLBACK_TRANSACTION: &str = "rds-data:RollbackTransaction";
 }
+
+/// Canonical AWS Lambda IAM action identifiers.
+pub mod lambda {
+    pub const ALL: &str = "lambda:*";
+    pub const CREATE_FUNCTION: &str = "lambda:CreateFunction";
+    pub const GET_FUNCTION: &str = "lambda:GetFunction";
+    pub const GET_FUNCTION_CONFIGURATION: &str = "lambda:GetFunctionConfiguration";
+    pub const LIST_FUNCTIONS: &str = "lambda:ListFunctions";
+    pub const UPDATE_FUNCTION_CODE: &str = "lambda:UpdateFunctionCode";
+    pub const UPDATE_FUNCTION_CONFIGURATION: &str = "lambda:UpdateFunctionConfiguration";
+    pub const DELETE_FUNCTION: &str = "lambda:DeleteFunction";
+    pub const INVOKE_FUNCTION: &str = "lambda:InvokeFunction";
+    pub const PUBLISH_VERSION: &str = "lambda:PublishVersion";
+    pub const LIST_VERSIONS_BY_FUNCTION: &str = "lambda:ListVersionsByFunction";
+    pub const CREATE_ALIAS: &str = "lambda:CreateAlias";
+    pub const GET_ALIAS: &str = "lambda:GetAlias";
+    pub const LIST_ALIASES: &str = "lambda:ListAliases";
+    pub const UPDATE_ALIAS: &str = "lambda:UpdateAlias";
+    pub const DELETE_ALIAS: &str = "lambda:DeleteAlias";
+    pub const TAG_RESOURCE: &str = "lambda:TagResource";
+    pub const UNTAG_RESOURCE: &str = "lambda:UntagResource";
+    pub const LIST_TAGS: &str = "lambda:ListTags";
+}
