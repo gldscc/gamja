@@ -1136,3 +1136,142 @@ fn projection_tree_builder_deep_tree_is_linear_and_materializes_exact_paths() ->
     assert_eq!(mounted_leaf.size_bytes, 0);
     Ok(())
 }
+
+#[test]
+fn projection_late_encode_failure_cleans_staged_rows_and_retry_is_clean() -> Result<()> {
+    use contracts::storage::{KvBatchOp, KvDurabilityPort, Tkv1Limits, decode_tkv1_ops};
+    use std::sync::atomic::AtomicUsize;
+
+    struct CountingDurability {
+        put_batches: AtomicUsize,
+        delete_batches: AtomicUsize,
+    }
+
+    impl KvDurabilityPort for CountingDurability {
+        fn commit_kv_ops(&self, _scope_id: u64, encoded_ops: &[u8]) -> Result<bool> {
+            let ops = decode_tkv1_ops(encoded_ops, &Tkv1Limits::default(), |_| true)?;
+            if ops.iter().any(|op| matches!(op, KvBatchOp::Put(_, _))) {
+                self.put_batches.fetch_add(1, Ordering::Relaxed);
+            }
+            if ops.iter().any(|op| matches!(op, KvBatchOp::Delete(_))) {
+                self.delete_batches.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(false)
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("late-encode-fail.img");
+    let pool = Pool::create_image(&img, 128 << 20, Limits::default())?;
+    let durability = Arc::new(CountingDurability {
+        put_batches: AtomicUsize::new(0),
+        delete_batches: AtomicUsize::new(0),
+    });
+    let proj = pool
+        .projection_store()
+        .with_durability(Arc::clone(&durability) as Arc<dyn KvDurabilityPort>);
+
+    // Exceed max_write_operations so at least one staged inode batch flushes to KV before
+    // the encoder reaches a late inode whose encoded payload exceeds MAX_VALUE_BYTES.
+    let entry_count = pool.raw_store().limits().max_write_operations + 64;
+    let mut entries: Vec<ProjectedSourceObject> = (0..entry_count)
+        .map(|i| entry(&format!("stale_dir/f{i:04}.bin"), 0, Vec::new()))
+        .collect();
+    let template_span = prepare_span(&pool, DatasetId(19), 0x704, 0, b"x")?;
+    let per_span_bytes = 50 + template_span.receipt_bytes.len();
+    let span_count = (volume::tree::MAX_VALUE_BYTES / per_span_bytes) + 8;
+    let oversized_spans: Vec<ProjectedChunkSpan> = (0..span_count)
+        .map(|i| {
+            let mut span = template_span.clone();
+            span.logical_offset = i as u64;
+            span
+        })
+        .collect();
+    entries.push(entry("zzz_late_oversized.bin", span_count, oversized_spans));
+
+    let pid = ProjectionId::parse("late-encode-fail")?;
+    let bad_req = mount_spec(
+        "late-encode-fail",
+        "/late-encode-fail",
+        ProjectionMode::ReadOnly,
+        false,
+        entries,
+    );
+    let err = proj.create_projection(&bad_req).unwrap_err();
+    assert!(
+        matches!(err, Error::InvalidArgument(ref msg) if msg.contains("exceeds volume value limit")),
+        "expected InvalidArgument for oversized encoded inode, got {err:?}"
+    );
+    assert!(
+        durability.put_batches.load(Ordering::Relaxed) >= 1,
+        "expected at least one staged put batch to commit before the late encode failure"
+    );
+    assert!(
+        durability.delete_batches.load(Ordering::Relaxed) >= 1,
+        "expected staged-key cleanup to delete previously flushed rows"
+    );
+    assert!(matches!(proj.get_projection(&pid), Err(Error::NotFound)));
+    assert!(
+        pool.raw_store()
+            .snapshot()?
+            .scan_prefix(&keys::proj_inode_prefix(&pid), None, 64)?
+            .entries
+            .is_empty(),
+        "failed multi-batch create must leave zero staged inode/dentry keys behind"
+    );
+
+    // Retrying under the same projection_id must succeed cleanly without inheriting stale rows.
+    let clean_req = mount_spec(
+        "late-encode-fail",
+        "/late-encode-fail",
+        ProjectionMode::ReadOnly,
+        false,
+        vec![entry("fresh/ok.txt", 0, Vec::new())],
+    );
+    let created = proj.create_projection(&clean_req)?;
+    assert_eq!(created.file_count, 1);
+    assert_eq!(created.dir_count, 2);
+
+    let root_entries = proj.readdir(&pid, 1, "alice", &[])?;
+    let root_names: Vec<&str> = root_entries.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(root_names, vec!["fresh"]);
+    assert!(matches!(
+        proj.lookup(&pid, 1, "stale_dir", "alice", &[]),
+        Err(Error::NotFound)
+    ));
+    let fresh_dir = proj.lookup(&pid, 1, "fresh", "alice", &[])?;
+    let ok_file = proj.lookup(&pid, fresh_dir.inode, "ok.txt", "alice", &[])?;
+    assert_eq!(ok_file.full_path, "/fresh/ok.txt");
+
+    // Exact KV key count: 3 inodes (root, fresh, ok.txt) + 2 dentries + 1 next_inode = 6.
+    let kv_scan =
+        pool.raw_store()
+            .snapshot()?
+            .scan_prefix(&keys::proj_inode_prefix(&pid), None, 64)?;
+    assert_eq!(kv_scan.entries.len(), 6);
+
+    // Even if a hard crash left orphaned staged keys without a catalog meta entry,
+    // retrying under the same projection_id reconciles them before committing.
+    proj.delete_projection(&DeleteProjectionReq {
+        projection_id: pid.clone(),
+    })?;
+    let orphan_key = keys::proj_inode_key(&pid, 999);
+    let raw_store = pool.raw_store();
+    let guard = raw_store.begin_overlay_write_wait(crate::WRITE_WAIT)?;
+    guard.commit_kv_ops(
+        &[volume::KvOp::Put(&orphan_key, b"stale")],
+        crate::WRITE_WAIT,
+    )?;
+
+    proj.create_projection(&clean_req)?;
+    let post_retry =
+        pool.raw_store()
+            .snapshot()?
+            .scan_prefix(&keys::proj_inode_prefix(&pid), None, 64)?;
+    assert_eq!(post_retry.entries.len(), 6);
+    assert!(
+        post_retry.entries.iter().all(|(k, _)| k != &orphan_key),
+        "orphaned staged key must be reconciled before retry commits"
+    );
+    Ok(())
+}

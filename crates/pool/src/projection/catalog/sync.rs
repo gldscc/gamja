@@ -87,6 +87,11 @@ impl ProjectionStore {
             ));
         }
 
+        // Reconcile any orphaned staged inode keys left by an interrupted prior create
+        // (e.g. process crash mid-staging before meta_key was written) so a retry under
+        // the same projection_id can never inherit stale rows.
+        self.delete_inode_keys(&spec.projection_id)?;
+
         let encoded_ref = keys::encode_projection_ref(&projection_ref)?;
 
         let limits = self.store.limits();
@@ -115,20 +120,20 @@ impl ProjectionStore {
             ops.push(KvOp::Put(meta_key.as_slice(), encoded_ref.as_slice()));
             self.commit_durable_kv_ops(&ops)?;
         } else {
-            loop {
-                if !batch.is_empty() {
-                    let ops: Vec<KvOp<'_>> = batch
-                        .iter()
-                        .map(|(k, v)| KvOp::Put(k.as_slice(), v.as_slice()))
-                        .collect();
-                    self.commit_durable_kv_ops(&ops)?;
+            let staged_commit = (|| -> Result<()> {
+                loop {
+                    if !batch.is_empty() {
+                        let ops: Vec<KvOp<'_>> = batch
+                            .iter()
+                            .map(|(k, v)| KvOp::Put(k.as_slice(), v.as_slice()))
+                            .collect();
+                        self.commit_durable_kv_ops(&ops)?;
+                    }
+                    if encoder.is_done() {
+                        break;
+                    }
+                    encoder.next_batch(max_ops, max_bytes, &mut batch)?;
                 }
-                if encoder.is_done() {
-                    break;
-                }
-                encoder.next_batch(max_ops, max_bytes, &mut batch)?;
-            }
-            let meta_commit = (|| -> Result<()> {
                 let snap = self.store.snapshot()?;
                 if snap.get_with(&meta_key, |_| Ok(()))?.is_some() {
                     return Err(Error::Conflict(
@@ -141,17 +146,24 @@ impl ProjectionStore {
                     encoded_ref.as_slice(),
                 )])
             })();
-            if let Err(err) = meta_commit {
+            if let Err(err) = staged_commit {
                 if let Err(cleanup_err) = self.delete_inode_keys(&spec.projection_id) {
                     model::log::warn(
                         "gamja-pool",
-                        "failed to clean up staged projection inode keys after meta commit error",
+                        "failed to clean up staged projection inode keys after create error",
                         &[
                             model::log::Field::display("projection_id", &spec.projection_id),
                             model::log::Field::display("cause", &err),
                             model::log::Field::display("error", &cleanup_err),
                         ],
                     );
+                    return Err(Error::OutcomeUnknown(
+                        format!(
+                            "projection '{}' create failed ({err}) and staged cleanup failed ({cleanup_err})",
+                            spec.projection_id
+                        )
+                        .into(),
+                    ));
                 }
                 return Err(err);
             }
