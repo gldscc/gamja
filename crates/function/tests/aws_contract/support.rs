@@ -7,12 +7,13 @@ use function::{
     LambdaError, LambdaResult, LambdaService,
     aws::{LambdaHttpRequest, LambdaHttpResponse, dispatch},
     ports::{
-        CleanupIntent, CodeBundleStore, FunctionMetadataStore, FunctionRuntime, InvocationOutcome,
-        InvocationRequest, Page, RuntimePolicyConfig, StoredBundleMeta,
+        AsyncInvocationDelivery, AsyncInvocationQueue, CleanupIntent, CodeBundleStore,
+        FunctionMetadataStore, FunctionRuntime, InvocationOutcome, InvocationRequest, Page,
+        RuntimePolicyConfig, StoredBundleMeta,
     },
     record::{
-        AliasRecord, CodeUpdate, ConfigurationUpdate, FunctionRecord, FunctionVersionRecord,
-        VersionPublish, VersionRef,
+        AliasRecord, AsyncInvocationEnvelope, CodeUpdate, ConfigurationUpdate,
+        EventInvokeConfigRecord, FunctionRecord, FunctionVersionRecord, VersionPublish, VersionRef,
     },
 };
 use http::{HeaderMap, HeaderName, HeaderValue, Method};
@@ -32,6 +33,7 @@ pub struct Tables {
     pub functions: BTreeMap<FunctionKey, FunctionRecord>,
     pub versions: BTreeMap<(FunctionKey, u64), FunctionVersionRecord>,
     pub aliases: BTreeMap<(FunctionKey, String), AliasRecord>,
+    pub event_invoke_configs: BTreeMap<(FunctionKey, String), EventInvokeConfigRecord>,
     /// Number of upcoming function commits that lose a race to a concurrent configuration change.
     pub lose_races: usize,
     /// Commit the next code update, then report an ambiguous failure.
@@ -369,6 +371,91 @@ impl FunctionMetadataStore for MemMetadata {
         self.0.lock().cleanups.remove(id);
         Ok(())
     }
+
+    async fn put_event_invoke_config(
+        &self,
+        record: EventInvokeConfigRecord,
+    ) -> LambdaResult<EventInvokeConfigRecord> {
+        let mut tables = self.0.lock();
+        let fk = key(&record.namespace, &record.function_name);
+        if !tables.functions.contains_key(&fk) {
+            return Err(missing("Function"));
+        }
+        tables
+            .event_invoke_configs
+            .insert((fk, record.qualifier.clone()), record.clone());
+        Ok(record)
+    }
+
+    async fn get_event_invoke_config(
+        &self,
+        namespace: &str,
+        function_name: &str,
+        qualifier: &str,
+    ) -> LambdaResult<Option<EventInvokeConfigRecord>> {
+        Ok(self
+            .0
+            .lock()
+            .event_invoke_configs
+            .get(&(key(namespace, function_name), qualifier.to_owned()))
+            .cloned())
+    }
+
+    async fn update_event_invoke_config(
+        &self,
+        record: EventInvokeConfigRecord,
+        expected_revision_id: &str,
+    ) -> LambdaResult<EventInvokeConfigRecord> {
+        let mut tables = self.0.lock();
+        let k = (
+            key(&record.namespace, &record.function_name),
+            record.qualifier.clone(),
+        );
+        let current = tables
+            .event_invoke_configs
+            .get(&k)
+            .ok_or_else(|| missing("EventInvokeConfig"))?;
+        current.check_revision(expected_revision_id)?;
+        tables.event_invoke_configs.insert(k, record.clone());
+        Ok(record)
+    }
+
+    async fn delete_event_invoke_config(
+        &self,
+        namespace: &str,
+        function_name: &str,
+        qualifier: &str,
+    ) -> LambdaResult<()> {
+        let mut tables = self.0.lock();
+        let k = (key(namespace, function_name), qualifier.to_owned());
+        tables
+            .event_invoke_configs
+            .remove(&k)
+            .ok_or_else(|| missing("EventInvokeConfig"))?;
+        Ok(())
+    }
+
+    async fn list_event_invoke_configs(
+        &self,
+        namespace: &str,
+        function_name: &str,
+        marker: Option<&str>,
+        max_items: usize,
+    ) -> LambdaResult<Page<EventInvokeConfigRecord>> {
+        let tables = self.0.lock();
+        let fk = key(namespace, function_name);
+        if !tables.functions.contains_key(&fk) {
+            return Err(missing("Function"));
+        }
+        Ok(page(
+            tables
+                .event_invoke_configs
+                .iter()
+                .filter(|((k, q), _)| *k == fk && marker.is_none_or(|m| q.as_str() > m))
+                .map(|(_, v)| v.clone()),
+            max_items,
+        ))
+    }
 }
 
 #[derive(Clone, Default)]
@@ -435,6 +522,7 @@ pub struct FakeRuntime {
     pub slots: Option<Arc<tokio::sync::Semaphore>>,
     pub calls: Arc<Mutex<Vec<InvocationRequest>>>,
     pub next: Arc<Mutex<Option<LambdaResult<InvocationOutcome>>>>,
+    pub invalidated: Arc<Mutex<Vec<(String, String)>>>,
 }
 
 #[async_trait]
@@ -465,12 +553,44 @@ impl FunctionRuntime for FakeRuntime {
             executed_version: req.executed_version,
         }))
     }
+
+    async fn invalidate_credentials(&self, namespace: &str, function_name: &str) {
+        self.invalidated
+            .lock()
+            .push((namespace.to_owned(), function_name.to_owned()));
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct FakeAsyncQueue {
+    pub enqueued: Arc<Mutex<Vec<AsyncInvocationEnvelope>>>,
+}
+
+#[async_trait]
+impl AsyncInvocationQueue for FakeAsyncQueue {
+    async fn enqueue(&self, envelope: AsyncInvocationEnvelope) -> LambdaResult<()> {
+        self.enqueued.lock().push(envelope);
+        Ok(())
+    }
+
+    async fn poll(&self, _: usize, _: u32, _: u32) -> LambdaResult<Vec<AsyncInvocationDelivery>> {
+        Ok(Vec::new())
+    }
+
+    async fn ack(&self, _: &str) -> LambdaResult<()> {
+        Ok(())
+    }
+
+    async fn nack_with_delay(&self, _: &str, _: u32) -> LambdaResult<()> {
+        Ok(())
+    }
 }
 
 pub struct Harness {
     pub metadata: MemMetadata,
     pub bundles: MemBundles,
     pub runtime: FakeRuntime,
+    pub async_queue: Arc<FakeAsyncQueue>,
     pub service: Arc<LambdaService<MemMetadata, MemBundles, FakeRuntime>>,
 }
 
@@ -486,18 +606,21 @@ impl Harness {
             slots: Some(Arc::new(tokio::sync::Semaphore::new(policy.max_isolates))),
             ..FakeRuntime::default()
         };
+        let async_queue = Arc::new(FakeAsyncQueue::default());
         let service = LambdaService::new(
             REGION,
             policy,
             metadata.clone(),
             bundles.clone(),
             runtime.clone(),
+            async_queue.clone(),
         )
         .unwrap();
         Self {
             metadata,
             bundles,
             runtime,
+            async_queue,
             service: Arc::new(service),
         }
     }

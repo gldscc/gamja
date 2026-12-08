@@ -32,6 +32,7 @@ impl Owner {
         fabric: Option<Arc<replication::slab::SlabFabric>>,
     ) -> Result<Self> {
         let store = Pool::open_store(Group::open(paths)?, limits)?;
+        crate::owner::lifecycle::approve_store_backings(&store)?;
         Self::open_bound_store_with_fabric(store, approval_dir, fabric)
     }
 
@@ -46,6 +47,7 @@ impl Owner {
         profile: &volume::StoreRuntimeProfile,
     ) -> Result<Self> {
         let store = Pool::open_store_with_profile(Group::open(paths)?, limits, profile)?;
+        crate::owner::lifecycle::approve_store_backings(&store)?;
         Self::open_bound_store_with_fabric(store, approval_dir, fabric)
     }
 

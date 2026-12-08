@@ -154,12 +154,28 @@ impl IoFile {
         }
     }
 
-    pub(in crate::device) fn stable_backing_id(&self) -> Option<String> {
-        #[cfg(target_os = "linux")]
+    pub(crate) fn stable_backing_id(&self) -> Option<String> {
+        #[cfg(unix)]
         {
-            let device = crate::device::backing::linux_device(self.backing_id)?;
-            if device.domain == self.queue.domain() {
-                return device.stable_id();
+            use std::os::unix::fs::MetadataExt;
+            let metadata = self.file.metadata().ok()?;
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::fs::FileTypeExt;
+                if metadata.file_type().is_block_device() {
+                    let device = crate::device::backing::linux_device(self.backing_id)?;
+                    if device.domain == self.queue.domain() {
+                        return device.stable_id();
+                    }
+                    return None;
+                }
+            }
+            if metadata.is_file() {
+                return Some(format!(
+                    "file-{:016x}-{:016x}",
+                    metadata.dev(),
+                    metadata.ino()
+                ));
             }
         }
         None

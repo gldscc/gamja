@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::ops::Range;
+use std::{ops::Range, sync::Arc};
 
 use model::{Result, STRIPE_CHUNK_BYTES, exec::global_fanout_pool};
 
@@ -11,80 +11,118 @@ use crate::simd;
 
 pub(crate) const PARALLEL_STRIPE_MIN_BYTES: usize = 256 * 1024;
 pub(crate) const MAX_STRIPE_WORKERS: usize = 4;
+pub(crate) const FANOUT_CHUNK_BYTES: usize = STRIPE_CHUNK_BYTES;
 
-pub(crate) fn stripe_worker_ranges(shard_len: usize) -> Vec<Range<usize>> {
+pub(crate) fn stripe_worker_count_for(shard_len: usize, max_workers: usize) -> usize {
     if shard_len < PARALLEL_STRIPE_MIN_BYTES {
-        return Vec::new();
+        return 1;
     }
-    let num_chunks = shard_len.div_ceil(STRIPE_CHUNK_BYTES);
-    let workers = std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .min(MAX_STRIPE_WORKERS)
-        .min(num_chunks);
-    if workers <= 1 {
-        return Vec::new();
-    }
-    let chunks_per_worker = num_chunks / workers;
-    let extra = num_chunks % workers;
-    let mut ranges = Vec::with_capacity(workers);
-    let mut offset = 0usize;
-    for w in 0..workers {
-        let count = chunks_per_worker + usize::from(w < extra);
-        let end = (offset + count * STRIPE_CHUNK_BYTES).min(shard_len);
-        ranges.push(offset..end);
-        offset = end;
-    }
-    ranges
+    let num_chunks = shard_len.div_ceil(FANOUT_CHUNK_BYTES);
+    max_workers.clamp(1, MAX_STRIPE_WORKERS).min(num_chunks)
 }
 
-/// Runs a stripe encode/repair pass across `ranges`, executing `ranges[0]` inline on the
-/// caller's slices without copying and fanning `ranges[1..]` across [`global_fanout_pool`].
+pub(crate) fn stripe_worker_count(shard_len: usize) -> usize {
+    let available = std::thread::available_parallelism().map_or(1, |n| n.get());
+    stripe_worker_count_for(shard_len, available)
+}
+
+struct EncodeScratch {
+    inputs: Vec<Vec<u8>>,
+    outputs: Vec<Vec<u8>>,
+}
+
+impl EncodeScratch {
+    fn new(input_count: usize, output_count: usize) -> Self {
+        Self {
+            inputs: (0..input_count)
+                .map(|_| vec![0u8; FANOUT_CHUNK_BYTES])
+                .collect(),
+            outputs: (0..output_count)
+                .map(|_| vec![0u8; FANOUT_CHUNK_BYTES])
+                .collect(),
+        }
+    }
+}
+
+/// Runs a stripe encode/repair pass across `0..shard_len` in bounded windows of
+/// `workers * FANOUT_CHUNK_BYTES`, executing the first chunk of each window inline on
+/// the caller's slices without copying and fanning the remaining chunks across
+/// [`global_fanout_pool`] using fixed-size per-worker scratch buffers reused across
+/// every window.
 pub(crate) fn run_stripe_encode<D, P, FL, FR>(
     inputs: &[D],
     outputs: &mut [P],
-    ranges: &[Range<usize>],
-    run_local: FL,
+    shard_len: usize,
+    workers: usize,
+    mut run_local: FL,
     run_remote: FR,
 ) -> Result<()>
 where
     D: AsRef<[u8]>,
     P: AsMut<[u8]>,
-    FL: FnOnce(Range<usize>, &[D], &mut [P]),
-    FR: Fn(Vec<Vec<u8>>, usize) -> Vec<Vec<u8>> + Send + Sync + 'static,
+    FL: FnMut(Range<usize>, &[D], &mut [P]),
+    FR: Fn(&[Vec<u8>], &mut [Vec<u8>], usize) + Send + Sync + 'static,
 {
-    let Some((first_range, rest_ranges)) = ranges.split_first() else {
+    if shard_len == 0 {
         return Ok(());
-    };
-    if rest_ranges.is_empty() {
-        run_local(first_range.clone(), inputs, outputs);
+    }
+    let workers = workers.min(MAX_STRIPE_WORKERS);
+    if workers <= 1 {
+        run_local(0..shard_len, inputs, outputs);
         return Ok(());
     }
 
-    let tasks: Vec<(Vec<Vec<u8>>, usize)> = rest_ranges
-        .iter()
-        .map(|range| {
-            let chunk_inputs = inputs
-                .iter()
-                .map(|src| src.as_ref()[range.clone()].to_vec())
-                .collect();
-            (chunk_inputs, range.len())
-        })
+    let remote_workers = workers - 1;
+    let mut scratch_pool: Vec<EncodeScratch> = (0..remote_workers)
+        .map(|_| EncodeScratch::new(inputs.len(), outputs.len()))
         .collect();
-
+    let run_remote = Arc::new(run_remote);
     let pool = global_fanout_pool();
-    let ((), remote_res) = pool.join(
-        || run_local(first_range.clone(), inputs, outputs),
-        move || {
-            pool.map(tasks, move |(chunk_inputs, len)| {
-                run_remote(chunk_inputs, len)
-            })
-        },
-    )?;
-    let remote_outputs = remote_res?;
+    let window_bytes = workers * FANOUT_CHUNK_BYTES;
 
-    for (range, part_outputs) in rest_ranges.iter().zip(remote_outputs.iter()) {
-        for (dst, src) in outputs.iter_mut().zip(part_outputs.iter()) {
-            dst.as_mut()[range.clone()].copy_from_slice(src);
+    for window_start in (0..shard_len).step_by(window_bytes) {
+        let window_end = (window_start + window_bytes).min(shard_len);
+        let window_len = window_end - window_start;
+        if window_len <= FANOUT_CHUNK_BYTES {
+            run_local(window_start..window_end, inputs, outputs);
+            continue;
+        }
+
+        let active_workers = window_len.div_ceil(FANOUT_CHUNK_BYTES).min(workers);
+        let remote_count = active_workers - 1;
+        let local_range = window_start..(window_start + FANOUT_CHUNK_BYTES);
+
+        let mut remote_ranges = [const { 0..0 }; MAX_STRIPE_WORKERS - 1];
+        let mut tasks = Vec::with_capacity(remote_count);
+        for (slot, mut scratch) in scratch_pool.drain(..remote_count).enumerate() {
+            let start = window_start + (slot + 1) * FANOUT_CHUNK_BYTES;
+            let end = (start + FANOUT_CHUNK_BYTES).min(window_end);
+            let len = end - start;
+            for (dst_buf, src) in scratch.inputs.iter_mut().zip(inputs.iter()) {
+                dst_buf[..len].copy_from_slice(&src.as_ref()[start..end]);
+            }
+            remote_ranges[slot] = start..end;
+            tasks.push((scratch, len));
+        }
+
+        let run_remote_window = Arc::clone(&run_remote);
+        let ((), remote_res) = pool.join(
+            || run_local(local_range, inputs, outputs),
+            move || {
+                pool.map(tasks, move |(mut scratch, len)| {
+                    run_remote_window(&scratch.inputs, &mut scratch.outputs, len);
+                    scratch
+                })
+            },
+        )?;
+        let completed = remote_res?;
+
+        for (range, scratch) in remote_ranges[..remote_count].iter().zip(completed) {
+            let len = range.len();
+            for (dst, src_buf) in outputs.iter_mut().zip(scratch.outputs.iter()) {
+                dst.as_mut()[range.clone()].copy_from_slice(&src_buf[..len]);
+            }
+            scratch_pool.push(scratch);
         }
     }
     Ok(())
@@ -93,68 +131,107 @@ where
 pub(crate) struct StripeReconstructSpec<'a> {
     pub(crate) read_indices: &'a [usize],
     pub(crate) write_indices: &'a [usize],
-    pub(crate) ranges: &'a [Range<usize>],
+    pub(crate) shard_len: usize,
+    pub(crate) workers: usize,
 }
 
-/// Runs an in-place stripe reconstruction across `spec.ranges`, executing `ranges[0]` inline
-/// on the caller's shard buffers without copying and fanning `ranges[1..]` across
-/// [`global_fanout_pool`], copying only `read_indices` in and `write_indices` back out.
+fn new_reconstruct_scratch(
+    total_shards: usize,
+    read_indices: &[usize],
+    write_indices: &[usize],
+) -> Vec<Vec<u8>> {
+    let mut part_shards = vec![Vec::new(); total_shards];
+    for &idx in read_indices {
+        if part_shards[idx].is_empty() {
+            part_shards[idx] = vec![0u8; FANOUT_CHUNK_BYTES];
+        }
+    }
+    for &idx in write_indices {
+        if part_shards[idx].is_empty() {
+            part_shards[idx] = vec![0u8; FANOUT_CHUNK_BYTES];
+        }
+    }
+    part_shards
+}
+
+/// Runs an in-place stripe reconstruction across `0..spec.shard_len` in bounded
+/// windows of `spec.workers * FANOUT_CHUNK_BYTES`, executing the first chunk of each
+/// window inline on the caller's shard buffers without copying and fanning the
+/// remaining chunks across [`global_fanout_pool`] using fixed-size per-worker scratch
+/// buffers reused across every window.
 pub(crate) fn run_stripe_reconstruct<S, FL, FR>(
     shards: &mut [S],
     spec: StripeReconstructSpec<'_>,
-    run_local: FL,
+    mut run_local: FL,
     run_remote: FR,
 ) -> Result<()>
 where
     S: AsMut<[u8]>,
-    FL: FnOnce(Range<usize>, &mut [S]),
+    FL: FnMut(Range<usize>, &mut [S]),
     FR: Fn(&mut [Vec<u8>], usize) + Send + Sync + 'static,
 {
-    let Some((first_range, rest_ranges)) = spec.ranges.split_first() else {
+    if spec.shard_len == 0 {
         return Ok(());
-    };
-    if rest_ranges.is_empty() {
-        run_local(first_range.clone(), shards);
+    }
+    let workers = spec.workers.min(MAX_STRIPE_WORKERS);
+    if workers <= 1 {
+        run_local(0..spec.shard_len, shards);
         return Ok(());
     }
 
+    let remote_workers = workers - 1;
     let total_shards = shards.len();
-    let tasks: Vec<(Vec<Vec<u8>>, usize)> = rest_ranges
-        .iter()
-        .map(|range| {
-            let len = range.len();
-            let mut part_shards = vec![Vec::new(); total_shards];
-            for &idx in spec.read_indices {
-                part_shards[idx] = shards[idx].as_mut()[range.clone()].to_vec();
-            }
-            for &idx in spec.write_indices {
-                if part_shards[idx].is_empty() {
-                    part_shards[idx] = vec![0u8; len];
-                }
-            }
-            (part_shards, len)
-        })
+    let mut scratch_pool: Vec<Vec<Vec<u8>>> = (0..remote_workers)
+        .map(|_| new_reconstruct_scratch(total_shards, spec.read_indices, spec.write_indices))
         .collect();
-
-    let write_out = spec.write_indices.to_vec();
+    let run_remote = Arc::new(run_remote);
     let pool = global_fanout_pool();
-    let ((), remote_res) = pool.join(
-        || run_local(first_range.clone(), shards),
-        move || {
-            pool.map(tasks, move |(mut part_shards, len)| {
-                run_remote(&mut part_shards, len);
-                write_out
-                    .iter()
-                    .map(|&idx| std::mem::take(&mut part_shards[idx]))
-                    .collect::<Vec<Vec<u8>>>()
-            })
-        },
-    )?;
-    let remote_written = remote_res?;
+    let window_bytes = workers * FANOUT_CHUNK_BYTES;
 
-    for (range, written_parts) in rest_ranges.iter().zip(remote_written.iter()) {
-        for (&dst_idx, src) in spec.write_indices.iter().zip(written_parts.iter()) {
-            shards[dst_idx].as_mut()[range.clone()].copy_from_slice(src);
+    for window_start in (0..spec.shard_len).step_by(window_bytes) {
+        let window_end = (window_start + window_bytes).min(spec.shard_len);
+        let window_len = window_end - window_start;
+        if window_len <= FANOUT_CHUNK_BYTES {
+            run_local(window_start..window_end, shards);
+            continue;
+        }
+
+        let active_workers = window_len.div_ceil(FANOUT_CHUNK_BYTES).min(workers);
+        let remote_count = active_workers - 1;
+        let local_range = window_start..(window_start + FANOUT_CHUNK_BYTES);
+
+        let mut remote_ranges = [const { 0..0 }; MAX_STRIPE_WORKERS - 1];
+        let mut tasks = Vec::with_capacity(remote_count);
+        for (slot, mut part_shards) in scratch_pool.drain(..remote_count).enumerate() {
+            let start = window_start + (slot + 1) * FANOUT_CHUNK_BYTES;
+            let end = (start + FANOUT_CHUNK_BYTES).min(window_end);
+            let len = end - start;
+            for &idx in spec.read_indices {
+                part_shards[idx][..len].copy_from_slice(&shards[idx].as_mut()[start..end]);
+            }
+            remote_ranges[slot] = start..end;
+            tasks.push((part_shards, len));
+        }
+
+        let run_remote_window = Arc::clone(&run_remote);
+        let ((), remote_res) = pool.join(
+            || run_local(local_range, shards),
+            move || {
+                pool.map(tasks, move |(mut part_shards, len)| {
+                    run_remote_window(&mut part_shards, len);
+                    part_shards
+                })
+            },
+        )?;
+        let completed = remote_res?;
+
+        for (range, part_shards) in remote_ranges[..remote_count].iter().zip(completed) {
+            let len = range.len();
+            for &dst_idx in spec.write_indices {
+                shards[dst_idx].as_mut()[range.clone()]
+                    .copy_from_slice(&part_shards[dst_idx][..len]);
+            }
+            scratch_pool.push(part_shards);
         }
     }
     Ok(())
@@ -225,5 +302,110 @@ pub(crate) fn borrow_dst_src<S: AsMut<[u8]>>(
     } else {
         let (left, right) = shards.split_at_mut(dst_idx);
         (right[0].as_mut(), left[src_idx].as_mut())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn patterned_bytes(seed: u8, len: usize) -> Vec<u8> {
+        (0..len)
+            .map(|i| seed.wrapping_add((i as u8).wrapping_mul(31)) ^ ((i >> 8) as u8))
+            .collect()
+    }
+
+    #[test]
+    fn bounded_window_fanout_encode_and_reconstruct_cover_all_worker_counts_and_tails() {
+        let lens = [
+            0,
+            137,
+            FANOUT_CHUNK_BYTES,
+            FANOUT_CHUNK_BYTES + 1,
+            2 * FANOUT_CHUNK_BYTES + 7,
+            4 * FANOUT_CHUNK_BYTES,
+            5 * FANOUT_CHUNK_BYTES + 137,
+            6 * FANOUT_CHUNK_BYTES + 137,
+        ];
+
+        for &shard_len in &lens {
+            let inputs = vec![
+                patterned_bytes(0x11, shard_len),
+                patterned_bytes(0x37, shard_len),
+                patterned_bytes(0x73, shard_len),
+            ];
+            let mut expected = vec![vec![0u8; shard_len]; 2];
+            for i in 0..shard_len {
+                expected[0][i] = inputs[0][i] ^ inputs[1][i] ^ inputs[2][i];
+                expected[1][i] = inputs[0][i] ^ inputs[2][i];
+            }
+
+            for workers in 1..=MAX_STRIPE_WORKERS {
+                let mut out = vec![vec![0xAAu8; shard_len]; 2];
+                run_stripe_encode(
+                    &inputs,
+                    &mut out,
+                    shard_len,
+                    workers,
+                    |range, src, dst| {
+                        for i in range {
+                            dst[0][i] = src[0][i] ^ src[1][i] ^ src[2][i];
+                            dst[1][i] = src[0][i] ^ src[2][i];
+                        }
+                    },
+                    |src, dst, len| {
+                        for i in 0..len {
+                            dst[0][i] = src[0][i] ^ src[1][i] ^ src[2][i];
+                            dst[1][i] = src[0][i] ^ src[2][i];
+                        }
+                    },
+                )
+                .unwrap();
+                assert_eq!(
+                    out, expected,
+                    "encode mismatch for shard_len={shard_len}, workers={workers}"
+                );
+
+                // Reconstruct shard 1 from shards 0, 2, 3 (where shard 3 == expected[0]).
+                let mut shards = vec![
+                    inputs[0].clone(),
+                    vec![0x55u8; shard_len],
+                    inputs[2].clone(),
+                    expected[0].clone(),
+                ];
+                run_stripe_reconstruct(
+                    &mut shards,
+                    StripeReconstructSpec {
+                        read_indices: &[0, 2, 3],
+                        write_indices: &[1],
+                        shard_len,
+                        workers,
+                    },
+                    |range, local| {
+                        let (s0, rest) = local.split_at_mut(1);
+                        let (s1, rest) = rest.split_at_mut(1);
+                        let (s2, s3) = rest.split_at_mut(1);
+                        let dst = &mut s1[0][range.clone()];
+                        dst.copy_from_slice(&s0[0][range.clone()]);
+                        simd::xor_slices(dst, &s2[0][range.clone()]);
+                        simd::xor_slices(dst, &s3[0][range]);
+                    },
+                    |remote, len| {
+                        let (s0, rest) = remote.split_at_mut(1);
+                        let (s1, rest) = rest.split_at_mut(1);
+                        let (s2, s3) = rest.split_at_mut(1);
+                        let dst = &mut s1[0][..len];
+                        dst.copy_from_slice(&s0[0][..len]);
+                        simd::xor_slices(dst, &s2[0][..len]);
+                        simd::xor_slices(dst, &s3[0][..len]);
+                    },
+                )
+                .unwrap();
+                assert_eq!(
+                    shards[1], inputs[1],
+                    "reconstruct mismatch for shard_len={shard_len}, workers={workers}"
+                );
+            }
+        }
     }
 }

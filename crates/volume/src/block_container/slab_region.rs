@@ -9,6 +9,13 @@ use model::time::now_ms;
 use parking_lot::{Mutex, RwLock};
 use std::{collections::BTreeMap, sync::Arc};
 
+/// Maximum temporary coalescing scratch window for [`BlockSlabRegion::append_batch`].
+///
+/// Keeps temporary payload copy memory strictly `O(1)` independently of total batch
+/// payload bytes while coalescing small headers/payloads and preserving 4 KiB alignment
+/// on `O_DIRECT` devices.
+const SLAB_BATCH_WRITE_WINDOW_BYTES: usize = 64 * 1024;
+
 /// One append request for [`BlockSlabRegion::append_batch`].
 #[derive(Clone, Copy, Debug)]
 pub struct BlockSlabAppendItem<'a> {
@@ -17,6 +24,102 @@ pub struct BlockSlabAppendItem<'a> {
     pub segment_header: &'a [u8],
     pub stripe_header: &'a [u8],
     pub data: &'a [u8],
+}
+
+#[derive(Clone, Copy)]
+struct PlannedAppend {
+    item_index: usize,
+    slot_index: u32,
+    slot_offset: u64,
+    seg_len: u32,
+    stripe_len: u32,
+    write_seg: bool,
+}
+
+struct BoundedSlotWriter<'a> {
+    file: &'a IoFile,
+    window_bytes: usize,
+    scratch: Vec<u8>,
+    base_phys: u64,
+    next_phys: u64,
+    #[cfg(test)]
+    peak_scratch_cap: usize,
+}
+
+impl<'a> BoundedSlotWriter<'a> {
+    fn new(file: &'a IoFile, initial_cap: usize) -> Self {
+        let cap = initial_cap.min(SLAB_BATCH_WRITE_WINDOW_BYTES);
+        Self {
+            file,
+            window_bytes: SLAB_BATCH_WRITE_WINDOW_BYTES,
+            scratch: Vec::with_capacity(cap),
+            base_phys: 0,
+            next_phys: 0,
+            #[cfg(test)]
+            peak_scratch_cap: cap,
+        }
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        if !self.scratch.is_empty() {
+            self.file.write_all_at(&self.scratch, self.base_phys)?;
+            self.scratch.clear();
+            self.base_phys = self.next_phys;
+        }
+        Ok(())
+    }
+
+    fn seek(&mut self, phys: u64) -> Result<()> {
+        if !self.scratch.is_empty() && self.next_phys != phys {
+            self.flush()?;
+        }
+        if self.scratch.is_empty() {
+            self.base_phys = phys;
+            self.next_phys = phys;
+        }
+        Ok(())
+    }
+
+    fn write_slice(&mut self, mut bytes: &[u8]) -> Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let space = self.window_bytes - self.scratch.len();
+        if bytes.len() <= space {
+            self.scratch.extend_from_slice(bytes);
+            self.next_phys += bytes.len() as u64;
+            #[cfg(test)]
+            {
+                self.peak_scratch_cap = self.peak_scratch_cap.max(self.scratch.capacity());
+            }
+            return Ok(());
+        }
+        if !self.scratch.is_empty() {
+            if space > 0 {
+                self.scratch.extend_from_slice(&bytes[..space]);
+                self.next_phys += space as u64;
+                bytes = &bytes[space..];
+            }
+            #[cfg(test)]
+            {
+                self.peak_scratch_cap = self.peak_scratch_cap.max(self.scratch.capacity());
+            }
+            self.flush()?;
+        }
+        if bytes.len() >= self.window_bytes {
+            self.file.write_all_at(bytes, self.next_phys)?;
+            self.next_phys += bytes.len() as u64;
+            self.base_phys = self.next_phys;
+        } else if !bytes.is_empty() {
+            self.scratch.extend_from_slice(bytes);
+            self.next_phys += bytes.len() as u64;
+            #[cfg(test)]
+            {
+                self.peak_scratch_cap = self.peak_scratch_cap.max(self.scratch.capacity());
+            }
+        }
+        Ok(())
+    }
 }
 
 struct IndexState {
@@ -154,8 +257,21 @@ impl BlockSlabRegion {
     }
 
     pub fn append_batch(&self, items: &[BlockSlabAppendItem<'_>]) -> Result<Vec<u64>> {
+        let (offsets, _peak_scratch) = self.append_batch_inner(items)?;
+        Ok(offsets)
+    }
+
+    #[cfg(test)]
+    fn append_batch_measured(
+        &self,
+        items: &[BlockSlabAppendItem<'_>],
+    ) -> Result<(Vec<u64>, usize)> {
+        self.append_batch_inner(items)
+    }
+
+    fn append_batch_inner(&self, items: &[BlockSlabAppendItem<'_>]) -> Result<(Vec<u64>, usize)> {
         if items.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0));
         }
         let _write_guard = self.write_lock.lock();
         let (mut staged_entries, mut staged_used, next_gen) = {
@@ -168,13 +284,15 @@ impl BlockSlabRegion {
         };
 
         let mut data_offsets = vec![0u64; items.len()];
-        let mut grouped: BTreeMap<(u64, u8), (u32, u64, Vec<u8>)> = BTreeMap::new();
+        let mut planned = Vec::with_capacity(items.len());
+        let mut total_write_bytes = 0usize;
         let modified_ms = now_ms();
 
+        // Phase 1: Validate all items and compute slot assignments/offsets before any disk write.
         for (i, item) in items.iter().enumerate() {
             let key = (item.slab_id, item.shard_index);
-            let seg_len_u32 = checked_u32_len(item.segment_header.len(), "segment_header")?;
-            let stripe_len_u32 = checked_u32_len(item.stripe_header.len(), "stripe_header")?;
+            let seg_len = checked_u32_len(item.segment_header.len(), "segment_header")?;
+            let stripe_len = checked_u32_len(item.stripe_header.len(), "stripe_header")?;
 
             let entry = if let Some(existing) = staged_entries.get_mut(&key) {
                 existing
@@ -195,10 +313,6 @@ impl BlockSlabRegion {
                 })
             };
 
-            let (_, start_offset, buf) = grouped
-                .entry(key)
-                .or_insert_with(|| (entry.slot_index, entry.written_bytes, Vec::new()));
-
             let cur_len = entry.written_bytes;
             let write_seg = cur_len == 0 && !item.segment_header.is_empty();
             let mut prefix_len = 4u64 + item.stripe_header.len() as u64;
@@ -216,32 +330,52 @@ impl BlockSlabRegion {
                     "slab shard append exceeds slot capacity".into(),
                 ));
             }
-            if write_seg {
-                buf.extend_from_slice(&seg_len_u32.to_be_bytes());
-                buf.extend_from_slice(item.segment_header);
-            }
-            buf.extend_from_slice(&stripe_len_u32.to_be_bytes());
-            buf.extend_from_slice(item.stripe_header);
-            buf.extend_from_slice(item.data);
 
+            let item_bytes = usize::try_from(new_end - cur_len).unwrap_or(usize::MAX);
+            total_write_bytes = total_write_bytes.saturating_add(item_bytes);
+            planned.push(PlannedAppend {
+                item_index: i,
+                slot_index: entry.slot_index,
+                slot_offset: cur_len,
+                seg_len,
+                stripe_len,
+                write_seg,
+            });
             entry.written_bytes = new_end;
             entry.modified_ms = modified_ms;
             data_offsets[i] = data_offset;
-            let _ = start_offset;
         }
 
-        for (slot_index, base_offset, buf) in grouped.into_values() {
-            let phys = self.slot_phys_offset(slot_index) + base_offset;
-            self.file.write_all_at(&buf, phys)?;
+        // Phase 2: Sort lightweight descriptors by `(slot_index, slot_offset)` so consecutive
+        // appends to the same slot stream sequentially through a single bounded scratch window.
+        planned.sort_unstable_by_key(|p| (p.slot_index, p.slot_offset));
+        let mut writer = BoundedSlotWriter::new(&self.file, total_write_bytes);
+        for plan in planned {
+            let item = &items[plan.item_index];
+            let phys = self.slot_phys_offset(plan.slot_index) + plan.slot_offset;
+            writer.seek(phys)?;
+            if plan.write_seg {
+                writer.write_slice(&plan.seg_len.to_be_bytes())?;
+                writer.write_slice(item.segment_header)?;
+            }
+            writer.write_slice(&plan.stripe_len.to_be_bytes())?;
+            writer.write_slice(item.stripe_header)?;
+            writer.write_slice(item.data)?;
         }
+        writer.flush()?;
+        #[cfg(test)]
+        let peak_scratch_cap = writer.peak_scratch_cap;
+        #[cfg(not(test))]
+        let peak_scratch_cap = 0;
+
+        // Data-before-index durability ordering: sync all slot writes before publishing index.
         self.file.sync_data()?;
-
         self.persist_index(next_gen, &staged_entries)?;
         let mut idx = self.index.write();
         idx.generation = next_gen;
         idx.entries = staged_entries;
         idx.used_slots = staged_used;
-        Ok(data_offsets)
+        Ok((data_offsets, peak_scratch_cap))
     }
 
     pub fn read_range(
@@ -437,6 +571,208 @@ mod tests {
             reopened.read_range(10, 0, off, 10),
             Err(Error::NotFound)
         ));
+        Ok(())
+    }
+
+    fn open_test_region(
+        slot_count: u64,
+        slab_slot_bytes: u64,
+    ) -> Result<(
+        tempfile::TempDir,
+        Arc<IoFile>,
+        RegionBounds,
+        RegionBounds,
+        BlockSlabRegion,
+    )> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("slab-batch.img");
+        let index_region = RegionBounds {
+            offset: 0,
+            len: 2 * SLAB_INDEX_SLOT_BYTES,
+        };
+        let slab_region = RegionBounds {
+            offset: 64 * 1024,
+            len: slot_count * slab_slot_bytes,
+        };
+        let raw = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&path)?;
+        raw.set_len(slab_region.end())?;
+        let file = Arc::new(IoFile::new(raw));
+        let region = BlockSlabRegion::format_region(
+            Arc::clone(&file),
+            slab_region,
+            index_region,
+            slab_slot_bytes,
+        )?;
+        Ok((dir, file, slab_region, index_region, region))
+    }
+
+    #[test]
+    fn slab_region_append_batch_bounds_scratch_memory_and_roundtrips_across_reopen() -> Result<()> {
+        let slot_bytes = 512 * 1024;
+        let (_dir, file, slab_region, index_region, region) = open_test_region(8, slot_bytes)?;
+
+        let keys: [(u64, u8); 6] = [(10, 0), (10, 1), (11, 0), (11, 2), (12, 0), (12, 3)];
+        let stripe_sizes: [usize; 4] = [20 * 1024, 96 * 1024, 0, 72 * 1024];
+        let seg_headers: Vec<Vec<u8>> = keys
+            .iter()
+            .map(|(slab, shard)| format!("seg-{slab}-{shard}").into_bytes())
+            .collect();
+
+        // Interleave keys across stripes so items for the same slot are non-adjacent in input.
+        let mut owned_stripes: Vec<(usize, Vec<u8>, Vec<u8>)> = Vec::new();
+        let mut total_payload_bytes = 0usize;
+        for (stripe_idx, &payload_len) in stripe_sizes.iter().enumerate() {
+            for (key_idx, &(slab_id, shard_index)) in keys.iter().enumerate() {
+                let stripe_hdr =
+                    format!("stripe-{slab_id}-{shard_index}-{stripe_idx}").into_bytes();
+                let mut data = vec![0u8; payload_len];
+                for (pos, byte) in data.iter_mut().enumerate() {
+                    *byte = ((key_idx * 31 + stripe_idx * 17 + pos) & 0xff) as u8;
+                }
+                total_payload_bytes += payload_len;
+                owned_stripes.push((key_idx, stripe_hdr, data));
+            }
+        }
+        assert!(
+            total_payload_bytes > 16 * SLAB_BATCH_WRITE_WINDOW_BYTES,
+            "test batch must far exceed the scratch window"
+        );
+
+        let items: Vec<BlockSlabAppendItem<'_>> = owned_stripes
+            .iter()
+            .map(|(key_idx, stripe_hdr, data)| {
+                let (slab_id, shard_index) = keys[*key_idx];
+                BlockSlabAppendItem {
+                    slab_id,
+                    shard_index,
+                    segment_header: &seg_headers[*key_idx],
+                    stripe_header: stripe_hdr,
+                    data,
+                }
+            })
+            .collect();
+
+        let (offsets, peak_scratch_cap) = region.append_batch_measured(&items)?;
+        assert_eq!(offsets.len(), items.len());
+        assert!(
+            peak_scratch_cap <= SLAB_BATCH_WRITE_WINDOW_BYTES,
+            "peak scratch capacity {peak_scratch_cap} exceeded window {SLAB_BATCH_WRITE_WINDOW_BYTES}"
+        );
+
+        // Verify exact byte-for-byte readback of both payloads and raw slot framing.
+        let verify = |store: &BlockSlabRegion| -> Result<()> {
+            for ((key_idx, _stripe_hdr, data), &data_off) in owned_stripes.iter().zip(&offsets) {
+                let (slab_id, shard_index) = keys[*key_idx];
+                let got = store.read_range(slab_id, shard_index, data_off, data.len())?;
+                assert_eq!(got, *data);
+            }
+            for (key_idx, &(slab_id, shard_index)) in keys.iter().enumerate() {
+                let mut expected_slot = Vec::new();
+                let seg_hdr = &seg_headers[key_idx];
+                expected_slot.extend_from_slice(&(seg_hdr.len() as u32).to_be_bytes());
+                expected_slot.extend_from_slice(seg_hdr);
+                for (item_key_idx, stripe_hdr, data) in &owned_stripes {
+                    if *item_key_idx == key_idx {
+                        expected_slot.extend_from_slice(&(stripe_hdr.len() as u32).to_be_bytes());
+                        expected_slot.extend_from_slice(stripe_hdr);
+                        expected_slot.extend_from_slice(data);
+                    }
+                }
+                assert_eq!(
+                    store.slot_written_bytes(slab_id, shard_index),
+                    Some(expected_slot.len() as u64)
+                );
+                let raw = store.read_slot_bytes(slab_id, shard_index, 0, expected_slot.len())?;
+                assert_eq!(raw, expected_slot);
+            }
+            Ok(())
+        };
+
+        verify(&region)?;
+        drop(region);
+
+        let reopened = BlockSlabRegion::open_region(file, slab_region, index_region, slot_bytes)?;
+        verify(&reopened)?;
+        Ok(())
+    }
+
+    #[test]
+    fn slab_region_append_batch_validation_failure_is_fail_closed() -> Result<()> {
+        let slot_bytes = 64 * 1024;
+        let (_dir, file, slab_region, index_region, region) = open_test_region(2, slot_bytes)?;
+
+        let init_off = region.append_stripe(1, 0, b"seg1", b"hdr0", b"initial-data")?;
+        let init_written = region.slot_written_bytes(1, 0).expect("slot exists");
+
+        // Item 0 & 1 are valid (including a new slot allocation), but item 2 exceeds slot capacity.
+        let oversized = vec![0xABu8; slot_bytes as usize];
+        let err = region
+            .append_batch(&[
+                BlockSlabAppendItem {
+                    slab_id: 2,
+                    shard_index: 0,
+                    segment_header: b"seg2",
+                    stripe_header: b"hdr1",
+                    data: b"new-slot-payload",
+                },
+                BlockSlabAppendItem {
+                    slab_id: 1,
+                    shard_index: 0,
+                    segment_header: b"seg1",
+                    stripe_header: b"hdr2",
+                    data: b"more-data",
+                },
+                BlockSlabAppendItem {
+                    slab_id: 2,
+                    shard_index: 0,
+                    segment_header: b"seg2",
+                    stripe_header: b"hdr3",
+                    data: &oversized,
+                },
+            ])
+            .unwrap_err();
+        assert!(matches!(err, Error::ResourceExhausted(_)));
+
+        // Pre-existing state must be untouched and slot (2, 0) must not be allocated.
+        assert_eq!(region.slot_written_bytes(1, 0), Some(init_written));
+        assert_eq!(region.read_range(1, 0, init_off, 12)?, b"initial-data");
+        assert_eq!(region.slot_written_bytes(2, 0), None);
+        assert_eq!(region.list_shards().len(), 1);
+
+        // Exhausting free slots on a later item must also fail closed without mutating state.
+        let err = region
+            .append_batch(&[
+                BlockSlabAppendItem {
+                    slab_id: 2,
+                    shard_index: 0,
+                    segment_header: b"seg2",
+                    stripe_header: b"hdr1",
+                    data: b"slot-two",
+                },
+                BlockSlabAppendItem {
+                    slab_id: 3,
+                    shard_index: 0,
+                    segment_header: b"seg3",
+                    stripe_header: b"hdr2",
+                    data: b"no-third-slot",
+                },
+            ])
+            .unwrap_err();
+        assert!(matches!(err, Error::ResourceExhausted(_)));
+        assert_eq!(region.slot_written_bytes(1, 0), Some(init_written));
+        assert_eq!(region.slot_written_bytes(2, 0), None);
+        assert_eq!(region.slot_written_bytes(3, 0), None);
+        drop(region);
+
+        let reopened = BlockSlabRegion::open_region(file, slab_region, index_region, slot_bytes)?;
+        assert_eq!(reopened.list_shards().len(), 1);
+        assert_eq!(reopened.slot_written_bytes(1, 0), Some(init_written));
+        assert_eq!(reopened.read_range(1, 0, init_off, 12)?, b"initial-data");
         Ok(())
     }
 }

@@ -84,6 +84,7 @@ impl Pool {
             ));
         }
         let store = Arc::new(Store::new(group, limits)?);
+        approve_store_backings(&store)?;
         let fabric = match fabric {
             Some(f) => f,
             None => open_pool_slab_fabric(&store, explicit_approval_dir.as_deref())?,
@@ -139,6 +140,7 @@ impl Pool {
                 "Pool has no shared approval binding".into(),
             ));
         }
+        approve_store_backings(&store)?;
         let pool = Self::from_open_store_with_slab(store, approval_dir, fabric)?;
         let instance = pool.shared_binding()?;
         let lanes = pool.open_settled_lanes(instance)?;
@@ -381,6 +383,13 @@ fn open_pool_slab_fabric(
         cfg,
         transport as Arc<dyn ShardTransport>,
     )?))
+}
+
+pub(crate) fn approve_store_backings(store: &Store) -> Result<()> {
+    let backings = store.stable_backing_ids()?.ok_or_else(|| {
+        Error::Conflict("opened Store backing devices have unknown identities".into())
+    })?;
+    store.approve_backings(&backings)
 }
 
 fn local_pool_replica_target(

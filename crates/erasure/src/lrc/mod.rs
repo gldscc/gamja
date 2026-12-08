@@ -27,7 +27,8 @@ use crate::{
     simd,
     stripe::{
         StripeReconstructSpec, borrow_dst_src, gf_mul_acc_indexed, gf_mul_acc_parity,
-        gf_mul_acc_slices, run_stripe_encode, run_stripe_reconstruct, stripe_worker_ranges,
+        gf_mul_acc_slices, run_stripe_encode, run_stripe_reconstruct, stripe_worker_count,
+        stripe_worker_count_for,
     },
 };
 #[cfg(test)]
@@ -181,7 +182,17 @@ impl LocalReconstructionCode {
         data: &[D],
         parity: &mut [P],
     ) -> Result<()> {
-        self.encode_inner(data, parity, true)
+        self.encode_inner(data, parity, None)
+    }
+
+    #[doc(hidden)]
+    pub fn encode_with_workers<D: AsRef<[u8]>, P: AsMut<[u8]>>(
+        &self,
+        data: &[D],
+        parity: &mut [P],
+        workers: usize,
+    ) -> Result<()> {
+        self.encode_inner(data, parity, Some(workers))
     }
 
     #[cfg(test)]
@@ -190,14 +201,14 @@ impl LocalReconstructionCode {
         data: &[D],
         parity: &mut [P],
     ) -> Result<()> {
-        self.encode_inner(data, parity, false)
+        self.encode_inner(data, parity, Some(1))
     }
 
     fn encode_inner<D: AsRef<[u8]>, P: AsMut<[u8]>>(
         &self,
         data: &[D],
         parity: &mut [P],
-        allow_parallel: bool,
+        forced_workers: Option<usize>,
     ) -> Result<()> {
         if data.len() != self.data_shards {
             return Err(Error::InvalidArgument(
@@ -222,12 +233,11 @@ impl LocalReconstructionCode {
             return Ok(());
         }
 
-        let ranges = if allow_parallel {
-            stripe_worker_ranges(shard_len)
-        } else {
-            Vec::new()
+        let workers = match forced_workers {
+            Some(max_workers) => stripe_worker_count_for(shard_len, max_workers),
+            None => stripe_worker_count(shard_len),
         };
-        if ranges.is_empty() {
+        if workers <= 1 {
             self.encode_range(data, parity, 0..shard_len);
             return Ok(());
         }
@@ -236,12 +246,11 @@ impl LocalReconstructionCode {
         run_stripe_encode(
             data,
             parity,
-            &ranges,
-            |first_range, d, p| self.encode_range(d, p, first_range),
-            move |data_part, len| {
-                let mut parity_part = vec![vec![0u8; len]; codec.parity_shards()];
-                codec.encode_range(&data_part, &mut parity_part, 0..len);
-                parity_part
+            shard_len,
+            workers,
+            |range, d, p| self.encode_range(d, p, range),
+            move |data_part, parity_part, len| {
+                codec.encode_range(data_part, parity_part, 0..len);
             },
         )
     }
@@ -284,7 +293,18 @@ impl LocalReconstructionCode {
         peer_shards: &[S],
         dst: &mut [u8],
     ) -> Result<()> {
-        self.reconstruct_local_inner(missing_shard, peer_shards, dst, true)
+        self.reconstruct_local_inner(missing_shard, peer_shards, dst, None)
+    }
+
+    #[doc(hidden)]
+    pub fn reconstruct_local_with_workers<S: AsRef<[u8]>>(
+        &self,
+        missing_shard: usize,
+        peer_shards: &[S],
+        dst: &mut [u8],
+        workers: usize,
+    ) -> Result<()> {
+        self.reconstruct_local_inner(missing_shard, peer_shards, dst, Some(workers))
     }
 
     #[cfg(test)]
@@ -294,7 +314,7 @@ impl LocalReconstructionCode {
         peer_shards: &[S],
         dst: &mut [u8],
     ) -> Result<()> {
-        self.reconstruct_local_inner(missing_shard, peer_shards, dst, false)
+        self.reconstruct_local_inner(missing_shard, peer_shards, dst, Some(1))
     }
 
     fn reconstruct_local_inner<S: AsRef<[u8]>>(
@@ -302,7 +322,7 @@ impl LocalReconstructionCode {
         missing_shard: usize,
         peer_shards: &[S],
         dst: &mut [u8],
-        allow_parallel: bool,
+        forced_workers: Option<usize>,
     ) -> Result<()> {
         if self.local_group(missing_shard).is_none() {
             return Err(Error::InvalidArgument(
@@ -324,12 +344,11 @@ impl LocalReconstructionCode {
             return Ok(());
         }
 
-        let ranges = if allow_parallel {
-            stripe_worker_ranges(shard_len)
-        } else {
-            Vec::new()
+        let workers = match forced_workers {
+            Some(max_workers) => stripe_worker_count_for(shard_len, max_workers),
+            None => stripe_worker_count(shard_len),
         };
-        if ranges.is_empty() {
+        if workers <= 1 {
             xor_peers_range(peer_shards, dst, 0..shard_len);
             return Ok(());
         }
@@ -338,12 +357,11 @@ impl LocalReconstructionCode {
         run_stripe_encode(
             peer_shards,
             &mut dst_slice,
-            &ranges,
-            |first_range, peers, out| xor_peers_range(peers, out[0], first_range),
-            |peer_chunks, len| {
-                let mut out = vec![0u8; len];
-                xor_peers_range(&peer_chunks, &mut out, 0..len);
-                vec![out]
+            shard_len,
+            workers,
+            |range, peers, out| xor_peers_range(peers, out[0], range),
+            |peer_chunks, out_chunks, len| {
+                xor_peers_range(peer_chunks, &mut out_chunks[0], 0..len);
             },
         )
     }
@@ -411,7 +429,17 @@ impl LocalReconstructionCode {
         plan: &LrcDecodePlan,
         shards: &mut [S],
     ) -> Result<()> {
-        self.reconstruct_with_plan_inner(plan, shards, true)
+        self.reconstruct_with_plan_inner(plan, shards, None)
+    }
+
+    #[doc(hidden)]
+    pub fn reconstruct_with_plan_workers<S: AsMut<[u8]>>(
+        &self,
+        plan: &LrcDecodePlan,
+        shards: &mut [S],
+        workers: usize,
+    ) -> Result<()> {
+        self.reconstruct_with_plan_inner(plan, shards, Some(workers))
     }
 
     #[cfg(test)]
@@ -420,14 +448,14 @@ impl LocalReconstructionCode {
         plan: &LrcDecodePlan,
         shards: &mut [S],
     ) -> Result<()> {
-        self.reconstruct_with_plan_inner(plan, shards, false)
+        self.reconstruct_with_plan_inner(plan, shards, Some(1))
     }
 
     fn reconstruct_with_plan_inner<S: AsMut<[u8]>>(
         &self,
         plan: &LrcDecodePlan,
         shards: &mut [S],
-        allow_parallel: bool,
+        forced_workers: Option<usize>,
     ) -> Result<()> {
         if !plan.matches_codec(self.data_shards, self.local_parities, self.global_parities) {
             return Err(Error::InvalidArgument(
@@ -450,12 +478,11 @@ impl LocalReconstructionCode {
             return Ok(());
         }
 
-        let ranges = if allow_parallel {
-            stripe_worker_ranges(shard_len)
-        } else {
-            Vec::new()
+        let workers = match forced_workers {
+            Some(max_workers) => stripe_worker_count_for(shard_len, max_workers),
+            None => stripe_worker_count(shard_len),
         };
-        if ranges.is_empty() {
+        if workers <= 1 {
             self.reconstruct_chunk_range(plan, shards, 0..shard_len);
             return Ok(());
         }
@@ -468,10 +495,11 @@ impl LocalReconstructionCode {
             StripeReconstructSpec {
                 read_indices: plan.shards_read(),
                 write_indices: &write_indices,
-                ranges: &ranges,
+                shard_len,
+                workers,
             },
-            |first_range, local_shards| {
-                self.reconstruct_chunk_range(plan, local_shards, first_range);
+            |range, local_shards| {
+                self.reconstruct_chunk_range(plan, local_shards, range);
             },
             move |remote_shards, len| {
                 codec.reconstruct_chunk_range(&plan_owned, remote_shards, 0..len);
