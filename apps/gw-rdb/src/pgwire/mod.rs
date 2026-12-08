@@ -10,13 +10,14 @@ pub mod types;
 
 pub use preauth::{
     DEFAULT_PREAUTH_MEMORY_BUDGET_BYTES, MAX_AUTH_FRAME_BYTES, MAX_STARTUP_PACKET_BYTES,
-    PgWireLimits, PreAuthMemoryBudget,
+    PgWireLimits, PreAuthBytes, PreAuthLease, PreAuthMemoryBudget,
 };
 
 use crate::auth::RdsIamVerifier;
 use codec::{StartupPacket, read_startup_packet};
 use contracts::rdb::RdbPort;
 use model::Result;
+use preauth::run_before_deadline;
 use session::{PgConnContext, run_session};
 use std::{
     net::IpAddr,
@@ -30,7 +31,7 @@ use tokio::{
     io::AsyncWriteExt,
     net::{TcpListener, TcpStream},
     sync::{Semaphore, watch},
-    time::{Instant, timeout_at},
+    time::Instant,
 };
 use tokio_rustls::TlsAcceptor;
 
@@ -143,7 +144,9 @@ async fn handle_connection(mut stream: TcpStream, server: Arc<PgWireServer>) {
     let deadline = Instant::now() + server.limits.handshake_timeout;
     let budget = &server.limits.preauth_memory_budget;
 
-    let Ok(Ok(first)) = timeout_at(deadline, read_startup_packet(&mut stream, budget)).await else {
+    let Some(Ok(first)) =
+        run_before_deadline(deadline, read_startup_packet(&mut stream, budget)).await
+    else {
         return;
     };
 
@@ -151,46 +154,48 @@ async fn handle_connection(mut stream: TcpStream, server: Arc<PgWireServer>) {
         StartupPacket::CancelRequest { .. } => {}
         StartupPacket::SslRequest => {
             if let Some(ref acceptor) = server.tls_acceptor {
-                let write_res = timeout_at(deadline, async {
+                let write_res = run_before_deadline(deadline, async {
                     stream.write_all(b"S").await?;
                     stream.flush().await
                 })
                 .await;
-                if !matches!(write_res, Ok(Ok(()))) {
+                if !matches!(write_res, Some(Ok(()))) {
                     return;
                 }
-                let Ok(Ok(mut tls_stream)) = timeout_at(deadline, acceptor.accept(stream)).await
+                let Some(Ok(mut tls_stream)) =
+                    run_before_deadline(deadline, acceptor.accept(stream)).await
                 else {
                     return;
                 };
-                let Ok(Ok(StartupPacket::Startup { params })) =
-                    timeout_at(deadline, read_startup_packet(&mut tls_stream, budget)).await
+                let Some(Ok(StartupPacket::Startup { params, lease })) =
+                    run_before_deadline(deadline, read_startup_packet(&mut tls_stream, budget))
+                        .await
                 else {
                     return;
                 };
                 let ctx = server.conn_context(peer_ip, true);
-                run_session(tls_stream, ctx, params, deadline).await;
+                run_session(tls_stream, ctx, params, lease, deadline).await;
             } else {
-                let write_res = timeout_at(deadline, async {
+                let write_res = run_before_deadline(deadline, async {
                     stream.write_all(b"N").await?;
                     stream.flush().await
                 })
                 .await;
-                if !matches!(write_res, Ok(Ok(()))) {
+                if !matches!(write_res, Some(Ok(()))) {
                     return;
                 }
-                let Ok(Ok(StartupPacket::Startup { params })) =
-                    timeout_at(deadline, read_startup_packet(&mut stream, budget)).await
+                let Some(Ok(StartupPacket::Startup { params, lease })) =
+                    run_before_deadline(deadline, read_startup_packet(&mut stream, budget)).await
                 else {
                     return;
                 };
                 let ctx = server.conn_context(peer_ip, false);
-                run_session(stream, ctx, params, deadline).await;
+                run_session(stream, ctx, params, lease, deadline).await;
             }
         }
-        StartupPacket::Startup { params } => {
+        StartupPacket::Startup { params, lease } => {
             let ctx = server.conn_context(peer_ip, false);
-            run_session(stream, ctx, params, deadline).await;
+            run_session(stream, ctx, params, lease, deadline).await;
         }
     }
 }

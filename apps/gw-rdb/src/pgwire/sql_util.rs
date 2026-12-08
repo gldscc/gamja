@@ -121,31 +121,32 @@ pub fn is_describable_query(sql: &str) -> bool {
 
 /// Apply PostgreSQL startup parameters (including `database`, `user`, `application_name`,
 /// `options` like `-c branch=pr_123 -c as_of=42`, or direct `branch` / `as_of` params).
-pub fn apply_startup_params(params: &BTreeMap<String, String>, session: &mut RdbSessionContext) {
-    if let Some(user) = params.get("user")
-        && !user.is_empty()
-    {
-        session.user = user.clone();
-    }
-    if let Some(db) = params.get("database")
-        && !db.is_empty()
-    {
-        session.database = db.clone();
-    } else if !session.user.is_empty() {
-        session.database = "postgres".to_owned();
-    }
+pub fn apply_startup_params(params: BTreeMap<String, String>, session: &mut RdbSessionContext) {
     for (k, v) in params {
-        if k == "branch" && !v.is_empty() {
-            session.branch = Some(v.clone());
-        } else if k == "as_of"
-            && let Ok(seq) = v.parse::<u64>()
-        {
-            session.as_of = Some(AsOfPoint::Generation(seq));
+        if k == "user" {
+            if !v.is_empty() {
+                session.user = v;
+            }
+        } else if k == "database" {
+            if !v.is_empty() {
+                session.database = v;
+            }
+        } else if k == "branch" {
+            if !v.is_empty() {
+                session.branch = Some(v);
+            }
+        } else if k == "as_of" {
+            if let Ok(seq) = v.parse::<u64>() {
+                session.as_of = Some(AsOfPoint::Generation(seq));
+            }
         } else if k == "options" {
-            parse_pg_options(v, session);
-        } else if k != "user" && k != "database" {
-            session.params.insert(k.clone(), v.clone());
+            parse_pg_options(&v, session);
+        } else {
+            session.params.insert(k, v);
         }
+    }
+    if session.database.is_empty() && !session.user.is_empty() {
+        session.database = "postgres".to_owned();
     }
 }
 

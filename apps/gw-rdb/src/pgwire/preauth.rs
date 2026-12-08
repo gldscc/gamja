@@ -2,13 +2,18 @@
 
 use contracts::rdb::{RdbError, RdbResult};
 use std::{
+    future::Future,
+    ops::Deref,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
 };
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt},
+    time::{Instant, timeout_at},
+};
 
 /// Maximum total byte length (including the 8-byte header) of an unauthenticated
 /// PostgreSQL v3 `StartupMessage`.
@@ -69,22 +74,27 @@ impl PreAuthMemoryBudget {
         self.used.load(Ordering::Acquire)
     }
 
-    pub const fn guard(&self) -> PreAuthMemoryGuard<'_> {
-        PreAuthMemoryGuard {
-            budget: self,
+    pub fn lease(self: &Arc<Self>) -> PreAuthLease {
+        PreAuthLease {
+            budget: Arc::clone(self),
             reserved: 0,
         }
     }
 }
 
-/// RAII reservation against a [`PreAuthMemoryBudget`]; releases all reserved bytes on drop.
+/// Owned RAII reservation against a [`PreAuthMemoryBudget`]; releases all remaining
+/// reserved bytes on drop.
 #[derive(Debug)]
-pub struct PreAuthMemoryGuard<'a> {
-    budget: &'a PreAuthMemoryBudget,
+pub struct PreAuthLease {
+    budget: Arc<PreAuthMemoryBudget>,
     reserved: usize,
 }
 
-impl PreAuthMemoryGuard<'_> {
+impl PreAuthLease {
+    pub fn reserved(&self) -> usize {
+        self.reserved
+    }
+
     pub fn try_reserve(&mut self, bytes: usize) -> bool {
         if bytes == 0 {
             return true;
@@ -103,9 +113,17 @@ impl PreAuthMemoryGuard<'_> {
             false
         }
     }
+
+    pub fn release(&mut self, bytes: usize) {
+        let to_release = bytes.min(self.reserved);
+        if to_release > 0 {
+            self.reserved -= to_release;
+            self.budget.used.fetch_sub(to_release, Ordering::AcqRel);
+        }
+    }
 }
 
-impl Drop for PreAuthMemoryGuard<'_> {
+impl Drop for PreAuthLease {
     fn drop(&mut self) {
         if self.reserved > 0 {
             self.budget.used.fetch_sub(self.reserved, Ordering::AcqRel);
@@ -113,17 +131,74 @@ impl Drop for PreAuthMemoryGuard<'_> {
     }
 }
 
+/// Owned pre-auth payload bytes paired with their live [`PreAuthLease`].
+#[derive(Debug)]
+pub struct PreAuthBytes {
+    bytes: Vec<u8>,
+    lease: PreAuthLease,
+}
+
+impl PreAuthBytes {
+    pub fn as_slice(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub fn reserved_bytes(&self) -> usize {
+        self.lease.reserved()
+    }
+}
+
+impl Deref for PreAuthBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        &self.bytes
+    }
+}
+
+impl AsRef<[u8]> for PreAuthBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+/// Return `true` when `deadline` has already been reached or passed.
+pub fn handshake_deadline_expired(deadline: Instant) -> bool {
+    Instant::now() >= deadline
+}
+
+/// Run `fut` bounded by `deadline`, returning `None` if `deadline` is already expired
+/// before polling or has expired by the time `fut` completes.
+///
+/// Unlike bare [`timeout_at`] (which polls `fut` before checking the timer and therefore
+/// accepts an already-ready future after `deadline`), this enforces the shared deadline
+/// strictly before polling and upon completion.
+pub async fn run_before_deadline<F: Future>(deadline: Instant, fut: F) -> Option<F::Output> {
+    if handshake_deadline_expired(deadline) {
+        return None;
+    }
+    let output = timeout_at(deadline, fut).await.ok()?;
+    if handshake_deadline_expired(deadline) {
+        return None;
+    }
+    Some(output)
+}
+
 /// Read `exact_len` untrusted pre-auth bytes incrementally in bounded chunks,
-/// accounting every buffered byte against `budget` before extending heap storage.
-pub async fn read_bounded_preauth_body<'a, R: AsyncRead + Unpin>(
+/// accounting every buffered byte against `budget` before extending heap storage
+/// and returning the live lease attached to the returned buffer.
+pub async fn read_bounded_preauth_body<R: AsyncRead + Unpin>(
     reader: &mut R,
     exact_len: usize,
-    budget: &'a PreAuthMemoryBudget,
+    budget: &Arc<PreAuthMemoryBudget>,
     err_ctx: &str,
-) -> RdbResult<(Vec<u8>, PreAuthMemoryGuard<'a>)> {
-    let mut guard = budget.guard();
+) -> RdbResult<PreAuthBytes> {
+    let mut lease = budget.lease();
     if exact_len == 0 {
-        return Ok((Vec::new(), guard));
+        return Ok(PreAuthBytes {
+            bytes: Vec::new(),
+            lease,
+        });
     }
 
     let mut body = Vec::new();
@@ -137,11 +212,11 @@ pub async fn read_bounded_preauth_body<'a, R: AsyncRead + Unpin>(
         if n == 0 {
             return Err(RdbError::internal(format!("{err_ctx}: unexpected EOF")));
         }
-        if !guard.try_reserve(n) {
+        if !lease.try_reserve(n) {
             return Err(RdbError::internal("pgwire pre-auth memory budget exceeded"));
         }
         body.reserve_exact(n);
         body.extend_from_slice(&chunk[..n]);
     }
-    Ok((body, guard))
+    Ok(PreAuthBytes { bytes: body, lease })
 }

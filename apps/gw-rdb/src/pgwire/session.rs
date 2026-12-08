@@ -4,7 +4,7 @@ use super::{
     auth_flow::authenticate_connection,
     codec::{BackendBuf, FrontendMessage, read_frontend_message, resolve_format},
     extended::ExtendedState,
-    preauth::PreAuthMemoryBudget,
+    preauth::{PreAuthLease, PreAuthMemoryBudget, handshake_deadline_expired, run_before_deadline},
     sql_util::{
         CopyDirection, apply_set_statement, apply_startup_params, classify_copy,
         is_describable_query, split_sql_statements,
@@ -19,7 +19,7 @@ use contracts::rdb::{
 use std::{collections::BTreeMap, net::IpAddr, sync::Arc};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    time::{Instant, timeout_at},
+    time::Instant,
 };
 
 const MAX_COPY_IN_BYTES: usize = 20 * 1024 * 1024;
@@ -56,18 +56,20 @@ struct PgSession {
 }
 
 /// Run an already-accepted PostgreSQL v3 session after `StartupMessage` has been read,
-/// completing authentication before `handshake_deadline`.
+/// completing authentication before `handshake_deadline` while keeping `startup_lease`
+/// accounted until the session transitions past authentication.
 pub async fn run_session<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     ctx: PgConnContext,
     startup_params: BTreeMap<String, String>,
+    startup_lease: PreAuthLease,
     handshake_deadline: Instant,
 ) {
     let mut sess_ctx = RdbSessionContext {
         cluster: ctx.cluster.clone(),
         ..Default::default()
     };
-    apply_startup_params(&startup_params, &mut sess_ctx);
+    apply_startup_params(startup_params, &mut sess_ctx);
 
     let mut session = PgSession {
         ctx,
@@ -78,7 +80,11 @@ pub async fn run_session<S: AsyncRead + AsyncWrite + Unpin>(
         out: BackendBuf::new(),
     };
 
-    match timeout_at(
+    if handshake_deadline_expired(handshake_deadline) {
+        return;
+    }
+
+    let Some(auth_res) = run_before_deadline(
         handshake_deadline,
         authenticate_connection(
             &mut stream,
@@ -88,23 +94,37 @@ pub async fn run_session<S: AsyncRead + AsyncWrite + Unpin>(
         ),
     )
     .await
-    {
-        Ok(Ok(is_su)) => session.is_superuser = is_su,
-        Ok(Err(err)) => {
+    else {
+        return;
+    };
+
+    match auth_res {
+        Ok(is_su) => session.is_superuser = is_su,
+        Err(err) => {
             session.out.error_response(&err);
-            let _ = timeout_at(handshake_deadline, session.out.flush_to(&mut stream)).await;
+            let _ =
+                run_before_deadline(handshake_deadline, session.out.flush_to(&mut stream)).await;
             return;
         }
-        Err(_) => return,
+    }
+
+    if handshake_deadline_expired(handshake_deadline) {
+        return;
     }
 
     session.send_startup_ready();
     if !matches!(
-        timeout_at(handshake_deadline, session.out.flush_to(&mut stream)).await,
-        Ok(Ok(()))
+        run_before_deadline(handshake_deadline, session.out.flush_to(&mut stream)).await,
+        Some(Ok(()))
     ) {
         return;
     }
+
+    if handshake_deadline_expired(handshake_deadline) {
+        return;
+    }
+
+    drop(startup_lease);
 
     loop {
         let msg = match read_frontend_message(&mut stream).await {

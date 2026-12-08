@@ -1,11 +1,12 @@
 //! PostgreSQL v3 wire protocol (`:5432`) frame reader and writer.
 
 use super::preauth::{
-    MAX_AUTH_FRAME_BYTES, MAX_STARTUP_PACKET_BYTES, PreAuthMemoryBudget, read_bounded_preauth_body,
+    MAX_AUTH_FRAME_BYTES, MAX_STARTUP_PACKET_BYTES, PreAuthBytes, PreAuthLease,
+    PreAuthMemoryBudget, read_bounded_preauth_body,
 };
 use bytes::{BufMut, BytesMut};
 use contracts::rdb::{RdbColumnMeta, RdbError, RdbErrorCode, RdbResult};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const PG_PROTOCOL_V3: i32 = 196_608;
@@ -14,11 +15,17 @@ pub const PG_CANCEL_REQUEST: i32 = 80_877_102;
 const MAX_PG_FRAME_BYTES: usize = 32 * 1024 * 1024;
 
 /// Initial untagged packet sent by a PostgreSQL client upon TCP connect.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum StartupPacket {
     SslRequest,
-    CancelRequest { pid: i32, secret: i32 },
-    Startup { params: BTreeMap<String, String> },
+    CancelRequest {
+        pid: i32,
+        secret: i32,
+    },
+    Startup {
+        params: BTreeMap<String, String>,
+        lease: PreAuthLease,
+    },
 }
 
 /// Tagged frontend message sent after startup completes.
@@ -61,10 +68,11 @@ pub enum FrontendMessage {
 /// Read the untagged startup packet (`SSLRequest`, `CancelRequest`, or `StartupMessage`).
 ///
 /// Validates the packet code and exact/bounded length before allocating any payload buffer,
-/// and accounts all buffered startup bytes against `budget`.
+/// accounts both raw input and owned parsed parameters against `budget`, and keeps the
+/// parameter lease attached to `StartupPacket::Startup`.
 pub async fn read_startup_packet<R: AsyncRead + Unpin>(
     reader: &mut R,
-    budget: &PreAuthMemoryBudget,
+    budget: &Arc<PreAuthMemoryBudget>,
 ) -> RdbResult<StartupPacket> {
     let len = reader
         .read_i32()
@@ -103,7 +111,7 @@ pub async fn read_startup_packet<R: AsyncRead + Unpin>(
                     "PostgreSQL startup packet exceeds maximum length",
                 ));
             }
-            let (body, _guard) = read_bounded_preauth_body(
+            let body = read_bounded_preauth_body(
                 reader,
                 total_len - 8,
                 budget,
@@ -111,14 +119,26 @@ pub async fn read_startup_packet<R: AsyncRead + Unpin>(
             )
             .await?;
             let mut params = BTreeMap::new();
+            let mut params_lease = budget.lease();
             let mut pos = 0;
             while pos < body.len() && body[pos] != 0 {
-                let (k, next) = read_cstr(&body, pos)?;
-                let (v, after) = read_cstr(&body, next)?;
-                params.insert(k, v);
+                let (k, next) = read_cstr_slice(&body, pos)?;
+                let (v, after) = read_cstr_slice(&body, next)?;
+                let entry_bytes = k.len() + v.len();
+                if !params_lease.try_reserve(entry_bytes) {
+                    return Err(RdbError::internal("pgwire pre-auth memory budget exceeded"));
+                }
+                let key_len = k.len();
+                if let Some(prev) = params.insert(k.to_owned(), v.to_owned()) {
+                    params_lease.release(key_len + prev.len());
+                }
                 pos = after;
             }
-            Ok(StartupPacket::Startup { params })
+            drop(body);
+            Ok(StartupPacket::Startup {
+                params,
+                lease: params_lease,
+            })
         }
         other => Err(RdbError::feature_not_supported(format!(
             "unsupported PostgreSQL protocol version {other}"
@@ -126,12 +146,13 @@ pub async fn read_startup_packet<R: AsyncRead + Unpin>(
     }
 }
 
-/// Read an unauthenticated password/SASL (`'p'`) message with strict frame and budget bounds.
+/// Read an unauthenticated password/SASL (`'p'`) message with strict frame and budget bounds,
+/// returning owned bytes paired with their live [`PreAuthLease`].
 pub async fn read_auth_password_message<R: AsyncRead + Unpin>(
     reader: &mut R,
-    budget: &PreAuthMemoryBudget,
+    budget: &Arc<PreAuthMemoryBudget>,
     expected_label: &str,
-) -> RdbResult<Vec<u8>> {
+) -> RdbResult<PreAuthBytes> {
     let mut tag_buf = [0u8; 1];
     match reader.read(&mut tag_buf).await {
         Ok(0) => {
@@ -158,14 +179,13 @@ pub async fn read_auth_password_message<R: AsyncRead + Unpin>(
             "invalid PostgreSQL authentication message length",
         ));
     }
-    let (body, _guard) = read_bounded_preauth_body(
+    read_bounded_preauth_body(
         reader,
         (len as usize) - 4,
         budget,
         "PG auth payload read error",
     )
-    .await?;
-    Ok(body)
+    .await
 }
 
 /// Read the next tagged frontend message, returning `Ok(None)` on clean EOF.
@@ -303,11 +323,11 @@ fn parse_bind_message(body: &[u8]) -> RdbResult<FrontendMessage> {
 }
 
 /// Parse a `SASLInitialResponse` body (`'p'` payload): `(mechanism, client_first_bytes)`.
-pub fn parse_sasl_initial_response(body: &[u8]) -> RdbResult<(String, Vec<u8>)> {
-    let (mech, mut pos) = read_cstr(body, 0)?;
+pub fn parse_sasl_initial_response(body: &[u8]) -> RdbResult<(&str, &[u8])> {
+    let (mech, mut pos) = read_cstr_slice(body, 0)?;
     let len = read_i32(body, &mut pos)?;
     if len < 0 {
-        return Ok((mech, Vec::new()));
+        return Ok((mech, &[]));
     }
     let end = pos.saturating_add(len as usize);
     if end > body.len() {
@@ -316,16 +336,16 @@ pub fn parse_sasl_initial_response(body: &[u8]) -> RdbResult<(String, Vec<u8>)> 
             "truncated SASLInitialResponse",
         ));
     }
-    Ok((mech, body[pos..end].to_vec()))
+    Ok((mech, &body[pos..end]))
 }
 
 /// Extract a C-string password from a `PasswordMessage` (`'p'`) body.
-pub fn parse_cleartext_password(body: &[u8]) -> RdbResult<String> {
-    let (pw, _) = read_cstr(body, 0)?;
+pub fn parse_cleartext_password(body: &[u8]) -> RdbResult<&str> {
+    let (pw, _) = read_cstr_slice(body, 0)?;
     Ok(pw)
 }
 
-fn read_cstr(buf: &[u8], start: usize) -> RdbResult<(String, usize)> {
+fn read_cstr_slice(buf: &[u8], start: usize) -> RdbResult<(&str, usize)> {
     if start > buf.len() {
         return Err(RdbError::syntax("truncated PostgreSQL string"));
     }
@@ -335,7 +355,12 @@ fn read_cstr(buf: &[u8], start: usize) -> RdbResult<(String, usize)> {
         .ok_or_else(|| RdbError::syntax("unterminated PostgreSQL C-string"))?;
     let s = std::str::from_utf8(&buf[start..start + rel])
         .map_err(|_| RdbError::invalid_text_rep("invalid UTF-8 in PostgreSQL message"))?;
-    Ok((s.to_owned(), start + rel + 1))
+    Ok((s, start + rel + 1))
+}
+
+fn read_cstr(buf: &[u8], start: usize) -> RdbResult<(String, usize)> {
+    let (s, next) = read_cstr_slice(buf, start)?;
+    Ok((s.to_owned(), next))
 }
 
 fn read_i16(buf: &[u8], pos: &mut usize) -> RdbResult<i16> {

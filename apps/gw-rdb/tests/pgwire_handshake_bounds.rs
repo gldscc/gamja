@@ -23,6 +23,7 @@ use gamja_gw_rdb::{
             read_auth_password_message, read_startup_packet,
         },
         serve_pgwire,
+        session::{PgConnContext, run_session},
     },
     tls::load_pg_tls,
 };
@@ -32,12 +33,22 @@ use rustls::{
     ClientConfig, RootCertStore,
     pki_types::{CertificateDer, ServerName, pem::PemObject},
 };
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    net::SocketAddr,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    task::{Context, Poll},
+    time::Duration,
+};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, duplex},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, duplex},
     net::{TcpListener, TcpStream},
     sync::watch,
-    time::timeout,
+    time::{Instant, Sleep, sleep_until, timeout},
 };
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use transport::bootstrap::write_pki_files_atomic;
@@ -258,19 +269,11 @@ async fn write_frontend_frame<S: AsyncWrite + Unpin>(stream: &mut S, tag: u8, bo
     stream.flush().await.unwrap();
 }
 
-async fn complete_scram_handshake<S: AsyncRead + AsyncWrite + Unpin>(
+async fn finish_scram_after_auth_sasl<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     user: &str,
     password: &str,
 ) {
-    let startup = encode_startup_packet(&[("user", user), ("database", "postgres")]);
-    stream.write_all(&startup).await.unwrap();
-    stream.flush().await.unwrap();
-
-    let (tag, body) = read_backend_frame(stream).await;
-    assert_eq!(tag, b'R');
-    assert_eq!(i32::from_be_bytes(body[0..4].try_into().unwrap()), 10);
-
     let client_first_bare = format!("n={user},r=boundsNonce123456");
     let client_first = format!("n,,{client_first_bare}");
     let mut init = BytesMut::new();
@@ -319,6 +322,21 @@ async fn complete_scram_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
+async fn complete_scram_handshake<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    user: &str,
+    password: &str,
+) {
+    let startup = encode_startup_packet(&[("user", user), ("database", "postgres")]);
+    stream.write_all(&startup).await.unwrap();
+    stream.flush().await.unwrap();
+
+    let (tag, body) = read_backend_frame(stream).await;
+    assert_eq!(tag, b'R');
+    assert_eq!(i32::from_be_bytes(body[0..4].try_into().unwrap()), 10);
+    finish_scram_after_auth_sasl(stream, user, password).await;
+}
+
 async fn assert_peer_closed(stream: &mut TcpStream, wait: Duration) {
     let mut buf = [0u8; 16];
     let res = timeout(wait, stream.read(&mut buf))
@@ -332,7 +350,7 @@ async fn assert_peer_closed(stream: &mut TcpStream, wait: Duration) {
 
 #[tokio::test]
 async fn rejects_invalid_ssl_cancel_unknown_and_oversized_startup_before_allocating() {
-    let budget = PreAuthMemoryBudget::new(1024 * 1024);
+    let budget = Arc::new(PreAuthMemoryBudget::new(1024 * 1024));
 
     // 1. SSLRequest with invalid lengths (including 32 MiB) fails immediately from the 8-byte header alone.
     for bad_len in [9i32, 16, 32 * 1024 * 1024] {
@@ -447,10 +465,10 @@ async fn rejects_invalid_ssl_cancel_unknown_and_oversized_startup_before_allocat
         let (mut client, mut server) = duplex(64);
         client.write_i32(8).await.unwrap();
         client.write_i32(PG_SSL_REQUEST).await.unwrap();
-        assert_eq!(
+        assert!(matches!(
             read_startup_packet(&mut server, &budget).await.unwrap(),
             StartupPacket::SslRequest
-        );
+        ));
         assert_eq!(budget.used(), 0);
     }
     {
@@ -459,13 +477,13 @@ async fn rejects_invalid_ssl_cancel_unknown_and_oversized_startup_before_allocat
         client.write_i32(PG_CANCEL_REQUEST).await.unwrap();
         client.write_i32(42).await.unwrap();
         client.write_i32(99).await.unwrap();
-        assert_eq!(
+        assert!(matches!(
             read_startup_packet(&mut server, &budget).await.unwrap(),
             StartupPacket::CancelRequest {
                 pid: 42,
                 secret: 99
             }
-        );
+        ));
         assert_eq!(budget.used(), 0);
     }
     {
@@ -473,10 +491,13 @@ async fn rejects_invalid_ssl_cancel_unknown_and_oversized_startup_before_allocat
         let raw = encode_startup_packet(&[("user", "alice"), ("database", "mydb")]);
         client.write_all(&raw).await.unwrap();
         let pkt = read_startup_packet(&mut server, &budget).await.unwrap();
+        let expected_param_bytes = "user".len() + "alice".len() + "database".len() + "mydb".len();
         match pkt {
-            StartupPacket::Startup { params } => {
+            StartupPacket::Startup { params, lease } => {
                 assert_eq!(params.get("user").map(String::as_str), Some("alice"));
                 assert_eq!(params.get("database").map(String::as_str), Some("mydb"));
+                assert_eq!(lease.reserved(), expected_param_bytes);
+                assert_eq!(budget.used(), expected_param_bytes);
             }
             other => panic!("expected Startup, got {other:?}"),
         }
@@ -726,4 +747,453 @@ async fn valid_cancel_request_and_plaintext_ssl_refusal_work_cleanly() {
 
     let _ = stop_tx.send(true);
     handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn preauth_leases_account_coexisting_copies_and_persist_while_auth_is_paused() {
+    let padding = "x".repeat(4000);
+    let raw_startup =
+        encode_startup_packet(&[("user", "scram_user"), ("application_name", &padding)]);
+    let raw_body_len = raw_startup.len() - 8;
+
+    // 1. Startup parsing accounts for coexisting raw body + owned parameter copies.
+    let tight_budget = Arc::new(PreAuthMemoryBudget::new(raw_body_len + 128));
+    {
+        let (mut client, mut server) = duplex(16 * 1024);
+        client.write_all(&raw_startup).await.unwrap();
+        let err = read_startup_packet(&mut server, &tight_budget)
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("budget"), "unexpected error: {err:?}");
+        assert_eq!(tight_budget.used(), 0);
+    }
+
+    // 2. Password reader keeps its lease attached to the returned PreAuthBytes until drop.
+    let pw_budget = Arc::new(PreAuthMemoryBudget::new(8 * 1024));
+    {
+        let (mut client, mut server) = duplex(8 * 1024);
+        let pw_payload = format!("{}\0", "p".repeat(1024));
+        write_frontend_frame(&mut client, b'p', pw_payload.as_bytes()).await;
+        let auth_bytes = read_auth_password_message(&mut server, &pw_budget, "PasswordMessage")
+            .await
+            .unwrap();
+        assert_eq!(auth_bytes.len(), pw_payload.len());
+        assert_eq!(auth_bytes.reserved_bytes(), pw_payload.len());
+        assert_eq!(pw_budget.used(), pw_payload.len());
+        drop(auth_bytes);
+        assert_eq!(pw_budget.used(), 0);
+    }
+
+    // 3. Concurrent server regression: budget stays reserved while auth is paused after startup parsing.
+    let app_pad = "a".repeat(8000);
+    let conn_startup = encode_startup_packet(&[
+        ("user", "scram_user"),
+        ("database", "postgres"),
+        ("application_name", &app_pad),
+    ]);
+    let conn_body_len = conn_startup.len() - 8;
+    let conn_param_bytes = "user".len()
+        + "scram_user".len()
+        + "database".len()
+        + "postgres".len()
+        + "application_name".len()
+        + app_pad.len();
+    // Exact peak for c1 live params + c2 raw body + c2 parsed params, so c3 exceeds the budget.
+    let shared_budget = Arc::new(PreAuthMemoryBudget::new(
+        conn_param_bytes * 2 + conn_body_len,
+    ));
+    let (addr, stop_tx, handle) =
+        start_test_server(4, Duration::from_secs(5), None, Arc::clone(&shared_budget)).await;
+
+    let mut c1 = TcpStream::connect(addr).await.unwrap();
+    c1.write_all(&conn_startup).await.unwrap();
+    let (tag1, body1) = read_backend_frame(&mut c1).await;
+    assert_eq!(tag1, b'R');
+    assert_eq!(i32::from_be_bytes(body1[0..4].try_into().unwrap()), 10);
+    assert_eq!(shared_budget.used(), conn_param_bytes);
+
+    let mut c2 = TcpStream::connect(addr).await.unwrap();
+    c2.write_all(&conn_startup).await.unwrap();
+    let (tag2, body2) = read_backend_frame(&mut c2).await;
+    assert_eq!(tag2, b'R');
+    assert_eq!(i32::from_be_bytes(body2[0..4].try_into().unwrap()), 10);
+    assert_eq!(shared_budget.used(), conn_param_bytes * 2);
+
+    // A 3rd concurrent connection exceeds the shared budget while c1 and c2 are paused in auth.
+    let mut c3 = TcpStream::connect(addr).await.unwrap();
+    c3.write_all(&conn_startup).await.unwrap();
+    assert_peer_closed(&mut c3, Duration::from_secs(2)).await;
+    assert_eq!(shared_budget.used(), conn_param_bytes * 2);
+
+    // Completing authentication on c1 transitions it to the authenticated session and releases its lease.
+    finish_scram_after_auth_sasl(&mut c1, "scram_user", "test-secret").await;
+    timeout(Duration::from_secs(1), async {
+        while shared_budget.used() != conn_param_bytes {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("completing auth on c1 must release only c1's startup lease");
+    assert_eq!(shared_budget.used(), conn_param_bytes);
+
+    // Closing c2 while paused in auth releases the remaining lease.
+    drop(c2);
+    timeout(Duration::from_secs(1), async {
+        while shared_budget.used() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("closing paused c2 must return shared budget to 0");
+    drop(c1);
+
+    let _ = stop_tx.send(true);
+    handle.await.unwrap().unwrap();
+    assert_eq!(shared_budget.used(), 0);
+}
+
+struct ControlledAuthBackend {
+    scram_verifier: String,
+    role_delay_until: Option<Instant>,
+    role_lookups: Arc<AtomicUsize>,
+    query_executions: Arc<AtomicUsize>,
+}
+
+impl ControlledAuthBackend {
+    fn new(
+        password: &str,
+        role_delay_until: Option<Instant>,
+        role_lookups: Arc<AtomicUsize>,
+        query_executions: Arc<AtomicUsize>,
+    ) -> Self {
+        let verifier = ScramVerifier::from_password_with_salt(password, b"0123456789abcdef", 64);
+        Self {
+            scram_verifier: verifier.format(),
+            role_delay_until,
+            role_lookups,
+            query_executions,
+        }
+    }
+}
+
+impl RdbPort for ControlledAuthBackend {
+    fn execute_statement<'a>(
+        &'a self,
+        _session: &'a RdbSessionContext,
+        _sql: &'a str,
+        _params: &'a [RdbValue],
+    ) -> RdbFuture<'a, RdbQueryResult> {
+        self.query_executions.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async {
+            Ok(RdbQueryResult {
+                columns: Vec::new(),
+                rows: Vec::new(),
+                rows_affected: 0,
+                command_tag: RdbCommandTag::Select(1),
+                tx_id: None,
+            })
+        })
+    }
+
+    fn batch_execute<'a>(
+        &'a self,
+        _session: &'a RdbSessionContext,
+        _sql: &'a str,
+        _param_sets: &'a [Vec<RdbValue>],
+    ) -> RdbFuture<'a, RdbBatchExecuteResp> {
+        Box::pin(async { Err(RdbError::internal("unused")) })
+    }
+
+    fn begin_tx<'a>(
+        &'a self,
+        _session: &'a RdbSessionContext,
+        _isolation: RdbIsolationLevel,
+        _read_only: bool,
+    ) -> RdbFuture<'a, RdbBeginTxResp> {
+        Box::pin(async { Err(RdbError::internal("unused")) })
+    }
+
+    fn commit_tx<'a>(
+        &'a self,
+        _session: &'a RdbSessionContext,
+        _tx_id: RdbTxId,
+    ) -> RdbFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn rollback_tx<'a>(
+        &'a self,
+        _session: &'a RdbSessionContext,
+        _tx_id: RdbTxId,
+    ) -> RdbFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn copy_in<'a>(
+        &'a self,
+        _session: &'a RdbSessionContext,
+        _sql: &'a str,
+        _payload: &'a [u8],
+    ) -> RdbFuture<'a, RdbQueryResult> {
+        Box::pin(async { Err(RdbError::internal("unused")) })
+    }
+
+    fn copy_out<'a>(
+        &'a self,
+        _session: &'a RdbSessionContext,
+        _sql: &'a str,
+    ) -> RdbFuture<'a, RdbCopyOutResp> {
+        Box::pin(async { Err(RdbError::internal("unused")) })
+    }
+
+    fn get_role_auth_info<'a>(
+        &'a self,
+        _cluster: &'a str,
+        role_name: &'a str,
+    ) -> RdbFuture<'a, RdbRoleAuthInfo> {
+        self.role_lookups.fetch_add(1, Ordering::SeqCst);
+        let scram = self.scram_verifier.clone();
+        let role = role_name.to_owned();
+        let delay = self.role_delay_until;
+        Box::pin(async move {
+            if let Some(until) = delay {
+                sleep_until(until).await;
+            }
+            Ok(RdbRoleAuthInfo {
+                role_name: role,
+                can_login: true,
+                is_superuser: false,
+                has_rds_iam: true,
+                scram_verifier: Some(scram),
+            })
+        })
+    }
+}
+
+struct FlushAtDeadlineStream<S> {
+    inner: S,
+    flush_count: usize,
+    delay_on_flush: usize,
+    delay: Option<Pin<Box<Sleep>>>,
+}
+
+impl<S> FlushAtDeadlineStream<S> {
+    fn new(inner: S, delay_on_flush: usize, until: Instant) -> Self {
+        Self {
+            inner,
+            flush_count: 0,
+            delay_on_flush,
+            delay: Some(Box::pin(sleep_until(until))),
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for FlushAtDeadlineStream<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for FlushAtDeadlineStream<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        if self.flush_count + 1 == self.delay_on_flush
+            && let Some(sleep) = self.delay.as_mut()
+        {
+            if sleep.as_mut().poll(cx).is_pending() {
+                return Poll::Pending;
+            }
+            self.delay = None;
+        }
+        let res = Pin::new(&mut self.inner).poll_flush(cx);
+        if res.is_ready() {
+            self.flush_count += 1;
+        }
+        res
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+fn make_test_conn_ctx(
+    backend: Arc<dyn RdbPort>,
+    budget: Arc<PreAuthMemoryBudget>,
+) -> PgConnContext {
+    PgConnContext {
+        backend,
+        iam_verifier: Arc::new(RdsIamVerifier::new("us-east-1", "default", 300, true, None)),
+        preauth_memory_budget: budget,
+        cluster: "default".to_owned(),
+        peer_ip: None,
+        is_tls: false,
+        pid: 1001,
+        secret: 42,
+    }
+}
+
+async fn write_pipelined_cleartext_auth_and_query<S: AsyncWrite + Unpin>(
+    client: &mut S,
+    password: &str,
+) {
+    let pw = format!("{password}\0");
+    write_frontend_frame(client, b'p', pw.as_bytes()).await;
+    write_frontend_frame(client, b'Q', b"SELECT 1\0").await;
+    write_frontend_frame(client, b'X', &[]).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn handshake_deadline_rejects_ready_at_expiry_before_auth_after_auth_and_at_session_transition()
+ {
+    let budget = Arc::new(PreAuthMemoryBudget::new(64 * 1024));
+
+    // Control: completing strictly before deadline enters the authenticated session and runs SELECT 1.
+    {
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let queries = Arc::new(AtomicUsize::new(0));
+        let backend: Arc<dyn RdbPort> = Arc::new(ControlledAuthBackend::new(
+            "test-secret",
+            None,
+            Arc::clone(&lookups),
+            Arc::clone(&queries),
+        ));
+        let (mut client, server) = duplex(4096);
+        write_pipelined_cleartext_auth_and_query(&mut client, "test-secret").await;
+
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let mut lease = budget.lease();
+        assert!(lease.try_reserve(16));
+        let params = BTreeMap::from([("user".to_owned(), "iam_user".to_owned())]);
+        run_session(
+            server,
+            make_test_conn_ctx(backend, Arc::clone(&budget)),
+            params,
+            lease,
+            deadline,
+        )
+        .await;
+
+        assert_eq!(lookups.load(Ordering::SeqCst), 1);
+        assert_eq!(queries.load(Ordering::SeqCst), 1);
+        assert_eq!(budget.used(), 0);
+    }
+
+    // Case 1: Deadline already reached before starting authentication, with ready pipelined auth + query.
+    {
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let queries = Arc::new(AtomicUsize::new(0));
+        let backend: Arc<dyn RdbPort> = Arc::new(ControlledAuthBackend::new(
+            "test-secret",
+            None,
+            Arc::clone(&lookups),
+            Arc::clone(&queries),
+        ));
+        let (mut client, server) = duplex(4096);
+        write_pipelined_cleartext_auth_and_query(&mut client, "test-secret").await;
+
+        let deadline = Instant::now() + Duration::from_millis(100);
+        tokio::time::advance(Duration::from_millis(100)).await;
+
+        let mut lease = budget.lease();
+        assert!(lease.try_reserve(16));
+        let params = BTreeMap::from([("user".to_owned(), "iam_user".to_owned())]);
+        run_session(
+            server,
+            make_test_conn_ctx(backend, Arc::clone(&budget)),
+            params,
+            lease,
+            deadline,
+        )
+        .await;
+
+        assert_eq!(lookups.load(Ordering::SeqCst), 0);
+        assert_eq!(queries.load(Ordering::SeqCst), 0);
+        let mut out = Vec::new();
+        client.read_to_end(&mut out).await.unwrap();
+        assert!(out.is_empty(), "expired pre-auth must not write frames");
+        assert_eq!(budget.used(), 0);
+    }
+
+    // Case 2: Authentication resolves synchronously right at deadline expiry (same poll as timer).
+    {
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let queries = Arc::new(AtomicUsize::new(0));
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let backend: Arc<dyn RdbPort> = Arc::new(ControlledAuthBackend::new(
+            "test-secret",
+            Some(deadline),
+            Arc::clone(&lookups),
+            Arc::clone(&queries),
+        ));
+        let (mut client, server) = duplex(4096);
+        write_pipelined_cleartext_auth_and_query(&mut client, "test-secret").await;
+
+        let mut lease = budget.lease();
+        assert!(lease.try_reserve(16));
+        let params = BTreeMap::from([("user".to_owned(), "iam_user".to_owned())]);
+        run_session(
+            server,
+            make_test_conn_ctx(backend, Arc::clone(&budget)),
+            params,
+            lease,
+            deadline,
+        )
+        .await;
+
+        assert_eq!(lookups.load(Ordering::SeqCst), 1);
+        assert_eq!(queries.load(Ordering::SeqCst), 0);
+        assert_eq!(budget.used(), 0);
+        // Must not have sent ReadyForQuery ('Z') or entered the session loop.
+        let mut out = Vec::new();
+        client.read_to_end(&mut out).await.unwrap();
+        assert!(
+            !out.contains(&b'Z'),
+            "ready-at-expiry auth must not send ReadyForQuery"
+        );
+    }
+
+    // Case 3: Startup-ready flush completes right at deadline expiry -> must not enter session loop.
+    {
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let queries = Arc::new(AtomicUsize::new(0));
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let backend: Arc<dyn RdbPort> = Arc::new(ControlledAuthBackend::new(
+            "test-secret",
+            None,
+            Arc::clone(&lookups),
+            Arc::clone(&queries),
+        ));
+        let (mut client, server) = duplex(4096);
+        write_pipelined_cleartext_auth_and_query(&mut client, "test-secret").await;
+        // Flush #1 is AuthCleartext; flush #2 is send_startup_ready().
+        let delayed_server = FlushAtDeadlineStream::new(server, 2, deadline);
+
+        let mut lease = budget.lease();
+        assert!(lease.try_reserve(16));
+        let params = BTreeMap::from([("user".to_owned(), "iam_user".to_owned())]);
+        run_session(
+            delayed_server,
+            make_test_conn_ctx(backend, Arc::clone(&budget)),
+            params,
+            lease,
+            deadline,
+        )
+        .await;
+
+        assert_eq!(lookups.load(Ordering::SeqCst), 1);
+        assert_eq!(queries.load(Ordering::SeqCst), 0);
+        assert_eq!(budget.used(), 0);
+    }
 }
