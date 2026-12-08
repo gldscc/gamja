@@ -11,7 +11,8 @@ const PHYSICAL_RANGE_ENTRY_OVERHEAD: usize =
     std::mem::size_of::<Vec<u8>>() + std::mem::size_of::<(Address, &mut [u8])>();
 
 /// Per-request queue slot overhead in `read_bytes_batch`.
-const BATCH_QUEUE_ENTRY_BYTES: usize = std::mem::size_of::<(Address, &mut [u8])>();
+pub(in crate::transaction) const BATCH_QUEUE_ENTRY_BYTES: usize =
+    std::mem::size_of::<(Address, &mut [u8])>();
 
 /// Total per-request metadata overhead for a queued `read_bytes_batch` chunk:
 /// one queue descriptor plus one `ValidatedReq` in `device::read::batch`.
@@ -19,7 +20,8 @@ const BATCH_CHUNK_REQUEST_OVERHEAD: usize =
     BATCH_QUEUE_ENTRY_BYTES + crate::device::BATCH_VALIDATED_REQ_BYTES;
 
 /// Hard ceiling on requests queued in a single `read_bytes_batch` chunk before flushing.
-const MAX_BATCH_CHUNK_REQUESTS: usize = crate::device::direct_io::MAX_BATCH_OPS * 4;
+pub(in crate::transaction) const MAX_BATCH_CHUNK_REQUESTS: usize =
+    crate::device::direct_io::MAX_BATCH_OPS * 4;
 
 impl Snapshot {
     pub fn read_batch_into(&self, requests: &mut [(Address, &mut [u8])]) -> Result<()> {
@@ -96,22 +98,20 @@ impl Snapshot {
                 .ok_or_else(crate::budget::exhausted)?;
             let _batch_lease = self.inner.reserve(batch_queue_bytes, Class::General)?;
             let mut batch: Vec<(Address, &mut [u8])> = Vec::with_capacity(batch_cap);
+            let mut batch_non_empty = 0usize;
             let mut batch_aligned_bytes = 0usize;
 
             let flush_batch = |batch: &mut Vec<(Address, &mut [u8])>,
+                               batch_non_empty: &mut usize,
                                batch_aligned_bytes: &mut usize|
              -> Result<()> {
-                let validated_bytes = batch
-                    .len()
-                    .checked_mul(crate::device::BATCH_VALIDATED_REQ_BYTES)
-                    .ok_or_else(crate::budget::exhausted)?;
-                let chunk_working = batch_aligned_bytes
-                    .checked_add(validated_bytes)
-                    .and_then(|n| n.checked_add(PAGE_BYTES + ALLOCATION_OVERHEAD))
-                    .ok_or_else(crate::budget::exhausted)?;
+                let chunk_working =
+                    crate::device::batch_workspace_bytes(*batch_non_empty, *batch_aligned_bytes)
+                        .ok_or_else(crate::budget::exhausted)?;
                 let _working = self.inner.reserve(chunk_working, Class::General)?;
                 self.reader.read_batch(batch)?;
                 batch.clear();
+                *batch_non_empty = 0;
                 *batch_aligned_bytes = 0;
                 Ok(())
             };
@@ -141,25 +141,30 @@ impl Snapshot {
                             "batched read alignment overflow".into(),
                         ))?
                 };
-                let next_chunk_bytes = batch_aligned_bytes
-                    .saturating_add(aligned_len)
-                    .saturating_add(
-                        batch
-                            .len()
-                            .saturating_add(1)
-                            .saturating_mul(BATCH_CHUNK_REQUEST_OVERHEAD),
-                    );
+                let next_non_empty =
+                    batch_non_empty.saturating_add(usize::from(!output.is_empty()));
+                let next_aligned = batch_aligned_bytes.saturating_add(aligned_len);
+                let next_queue_bytes = batch
+                    .len()
+                    .saturating_add(1)
+                    .saturating_mul(BATCH_QUEUE_ENTRY_BYTES)
+                    .saturating_add(ALLOCATION_OVERHEAD);
+                let next_chunk_bytes =
+                    crate::device::batch_workspace_bytes(next_non_empty, next_aligned)
+                        .and_then(|w| w.checked_add(next_queue_bytes))
+                        .unwrap_or(usize::MAX);
                 if !batch.is_empty()
                     && (batch.len() >= max_chunk_requests || next_chunk_bytes > max_chunk_bytes)
                 {
-                    flush_batch(&mut batch, &mut batch_aligned_bytes)?;
+                    flush_batch(&mut batch, &mut batch_non_empty, &mut batch_aligned_bytes)?;
                 }
                 total_bytes = total_bytes.saturating_add(output.len() as u64);
+                batch_non_empty = batch_non_empty.saturating_add(usize::from(!output.is_empty()));
                 batch_aligned_bytes = batch_aligned_bytes.saturating_add(aligned_len);
                 batch.push((*address, &mut **output));
             }
             if !batch.is_empty() {
-                flush_batch(&mut batch, &mut batch_aligned_bytes)?;
+                flush_batch(&mut batch, &mut batch_non_empty, &mut batch_aligned_bytes)?;
             }
             Ok(())
         })();

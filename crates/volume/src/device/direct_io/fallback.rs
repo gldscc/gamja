@@ -17,6 +17,17 @@ use std::{
 
 const MAX_COALESCED_READ_BYTES: usize = 256 * 1024;
 
+#[derive(Clone, Copy)]
+struct ReadEntry {
+    run_idx: usize,
+    fd: i32,
+    offset: u64,
+    len: usize,
+    max_transfer: usize,
+}
+
+pub(super) const BATCH_SUBMIT_ENTRY_BYTES: usize = std::mem::size_of::<ReadEntry>();
+
 #[cfg(test)]
 static FALLBACK_READ_OPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -89,15 +100,6 @@ fn pwrite_full(raw: &File, offset: u64, buf: &[u8]) -> io::Result<usize> {
 }
 
 fn execute_coalesced_read_run(run: &mut [DirectOp<'_>], codes: &mut [i32]) -> io::Result<()> {
-    #[derive(Clone, Copy)]
-    struct ReadEntry {
-        run_idx: usize,
-        fd: i32,
-        offset: u64,
-        len: usize,
-        max_transfer: usize,
-    }
-
     let mut entries = Vec::with_capacity(run.len());
     for (run_idx, op) in run.iter().enumerate() {
         if let DirectOp::Read {
