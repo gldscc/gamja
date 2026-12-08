@@ -46,7 +46,7 @@ pub(crate) fn lsi_query_start_after(
     let Some(k) = exclusive_start_key else {
         return Ok(None);
     };
-    if &k.pk != pk {
+    if !k.pk.eq_canonical(pk)? {
         return Err(Error::InvalidArgument(
             "exclusive_start_key partition key mismatches KeyCondition".into(),
         ));
@@ -73,7 +73,7 @@ pub(crate) fn gsi_query_start_after(
         return Ok(None);
     };
     validate_key_against_schema(k, &gsi.key_schema)?;
-    if &k.pk != pk {
+    if !k.pk.eq_canonical(pk)? {
         return Err(Error::InvalidArgument(
             "exclusive_start_key partition key mismatches KeyCondition".into(),
         ));

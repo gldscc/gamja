@@ -102,6 +102,10 @@ impl TargetOp {
     pub const COUNT: usize = 18;
 }
 
+/// Function pointer type for operation-specific `dynamodb:LeadingKeys` extractors.
+pub type LeadingKeysExtractor =
+    fn(&Map<String, Value>, &str, &TableSchema, &mut BTreeSet<String>) -> model::Result<()>;
+
 /// Canonical operation metadata, validation, key extraction, and dispatch descriptor (`TableOpSpec`).
 #[derive(Clone, Copy)]
 pub struct TargetSpec {
@@ -112,7 +116,7 @@ pub struct TargetSpec {
     pub table_scope: TableScope,
     pub max_item_bytes: Option<usize>,
     pub validate_items: fn(&Value, usize) -> Result<(), DynamoError>,
-    pub leading_keys: fn(&Map<String, Value>, &str, &TableSchema, &mut BTreeSet<String>),
+    pub leading_keys: LeadingKeysExtractor,
     pub dispatch: fn(&DispatchContext<'_>, &Value) -> Result<Value, DynamoError>,
 }
 
@@ -164,8 +168,8 @@ impl TargetSpec {
         table_name: &str,
         schema: &TableSchema,
         out: &mut BTreeSet<String>,
-    ) {
-        (self.leading_keys)(obj, table_name, schema, out);
+    ) -> model::Result<()> {
+        (self.leading_keys)(obj, table_name, schema, out)
     }
 
     /// Validate item sizes and dispatch the operation through its descriptor handler.
