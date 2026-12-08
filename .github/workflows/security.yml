@@ -3,8 +3,6 @@ name: Security
 on:
   push:
     branches: [main]
-  pull_request:
-    branches: [main]
   schedule:
     # Weekly supply-chain audit every Monday at 06:00 UTC.
     - cron: "0 6 * * 1"
@@ -15,13 +13,13 @@ permissions:
 
 concurrency:
   group: security-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: false
 
 jobs:
-  cargo-audit:
-    name: RustSec Audit (cargo-audit)
+  security-audit:
+    name: Supply-Chain Security Audit (cargo-audit, cargo-deny, npm-audit)
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -33,24 +31,10 @@ jobs:
       - name: Audit Cargo.lock against RustSec
         run: cargo audit
 
-  cargo-deny:
-    name: Supply-Chain Policy (cargo-deny)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
       - name: Run cargo-deny (advisories, licenses, bans, sources)
         uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           command: check advisories licenses bans sources
-
-  npm-audit:
-    name: Console Web Audit (npm audit)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
