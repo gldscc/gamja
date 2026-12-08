@@ -1114,7 +1114,7 @@ async fn pk_only_table_serializes_in_place_update_with_pk_changing_update() {
     engine
         .execute_statement(
             &base,
-            "INSERT INTO pk_only VALUES (1, 'v1', 'small'), (10, 'v10', $1)",
+            "INSERT INTO pk_only VALUES (1, 'v1', 'small'), (10, 'v10', $1), (30, 'v30', $1)",
             &[RdbValue::Text(toast_payload)],
         )
         .await
@@ -1235,7 +1235,7 @@ async fn pk_only_table_serializes_in_place_update_with_pk_changing_update() {
     let rows_10_20 = engine
         .execute_statement(
             &base,
-            "SELECT id, val FROM pk_only WHERE id >= 10 ORDER BY id",
+            "SELECT id, val FROM pk_only WHERE id >= 10 AND id <= 20 ORDER BY id",
             &[],
         )
         .await
@@ -1244,6 +1244,66 @@ async fn pk_only_table_serializes_in_place_update_with_pk_changing_update() {
     assert_eq!(
         rows_10_20.rows[0].values,
         vec![RdbValue::Int4(20), RdbValue::Text("v10".into())]
+    );
+
+    // 3. Stale in-place UPDATE scan with PK key reuse: peer moves row 30 -> 31 AND inserts a
+    //    replacement row at id = 30 between scan and shared reservation. Revalidating exact row
+    //    bytes under the shared reservation must fail closed (40001) and leave the replacement
+    //    row at id = 30 intact.
+    let reuse_gate = ScanPauseGate::new();
+    slab.arm_pause_next_get(Arc::clone(&reuse_gate));
+
+    let eng_reuse = Arc::clone(&engine);
+    let sess_reuse = base.clone();
+    let reuse_task = tokio::spawn(async move {
+        eng_reuse
+            .execute_statement(
+                &sess_reuse,
+                "UPDATE pk_only SET val = 'stale-overwrite' WHERE id = 30",
+                &[],
+            )
+            .await
+    });
+
+    {
+        let _release_guard = reuse_gate.wait_entered_guarded();
+        engine
+            .execute_statement(&base, "UPDATE pk_only SET id = 31 WHERE id = 30", &[])
+            .await
+            .unwrap();
+        engine
+            .execute_statement(
+                &base,
+                "INSERT INTO pk_only VALUES (30, 'replacement', 'fresh')",
+                &[],
+            )
+            .await
+            .unwrap();
+    }
+
+    let reuse_err = reuse_task.await.unwrap().unwrap_err();
+    assert_eq!(
+        reuse_err.code,
+        RdbErrorCode::SerializationFailure,
+        "stale PK-only in-place UPDATE after key reuse must fail closed with 40001, got: {reuse_err:?}"
+    );
+
+    let rows_30_31 = engine
+        .execute_statement(
+            &base,
+            "SELECT id, val FROM pk_only WHERE id >= 30 ORDER BY id",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows_30_31.rows.len(), 2);
+    assert_eq!(
+        rows_30_31.rows[0].values,
+        vec![RdbValue::Int4(30), RdbValue::Text("replacement".into())]
+    );
+    assert_eq!(
+        rows_30_31.rows[1].values,
+        vec![RdbValue::Int4(31), RdbValue::Text("v30".into())]
     );
 
     assert_eq!(engine.tx_manager().active_unique_reservation_count(), 0);

@@ -245,19 +245,21 @@ impl RdbEngine {
         Ok(None)
     }
 
-    /// Reserve `old_row_key` exclusively and verify that the authoritative row bytes still match
-    /// `expected_bytes` so stale `UPDATE` / `DELETE` scans cannot corrupt rows or unique indexes.
+    /// Reserve `old_row_key` (`Exclusive` or `Shared`) and verify that the authoritative row bytes
+    /// still match `expected_bytes` so stale `UPDATE` / `DELETE` scans cannot corrupt rows,
+    /// overwrite a replacement row after key reuse, or orphan unique index entries.
     fn reserve_and_revalidate_row(
         &self,
         dctx: &DmlTableCtx<'_>,
         old_row_key: &[u8],
         expected_bytes: &[u8],
+        mode: ReservationMode,
     ) -> RdbResult<()> {
         let pkey_name = format!("{}_pkey", dctx.tbl.name);
         self.tx_manager.reserve_unique_keys(
             dctx.tx_id,
             &[(old_row_key.to_vec(), pkey_name)],
-            ReservationMode::Exclusive,
+            mode,
             UniqueConflictPolicy::SerializationFailure,
         )?;
         let current = self.read_kv_in_tx(
@@ -268,37 +270,6 @@ impl RdbEngine {
             None,
         )?;
         if current.as_deref() != Some(expected_bytes) {
-            return Err(RdbError::serialization_failure(
-                "could not serialize access due to concurrent update or delete",
-            ));
-        }
-        Ok(())
-    }
-
-    /// Reserve `old_row_key` in `Shared` mode for an in-place PK-unchanged `UPDATE` on a PK-only
-    /// table and verify the row still exists at `old_row_key`. Compatible with concurrent in-place
-    /// `READ COMMITTED` updates, but mutually exclusive with any PK-changing `UPDATE` or `DELETE`
-    /// so a moved/deleted row can never be recreated at its old key.
-    fn reserve_shared_row_identity(
-        &self,
-        dctx: &DmlTableCtx<'_>,
-        old_row_key: &[u8],
-    ) -> RdbResult<()> {
-        let pkey_name = format!("{}_pkey", dctx.tbl.name);
-        self.tx_manager.reserve_unique_keys(
-            dctx.tx_id,
-            &[(old_row_key.to_vec(), pkey_name)],
-            ReservationMode::Shared,
-            UniqueConflictPolicy::SerializationFailure,
-        )?;
-        let current = self.read_kv_in_tx(
-            Some(dctx.tx_id),
-            dctx.db,
-            dctx.root_db_id,
-            old_row_key,
-            None,
-        )?;
-        if current.is_none() {
             return Err(RdbError::serialization_failure(
                 "could not serialize access due to concurrent update or delete",
             ));
@@ -329,17 +300,19 @@ impl RdbEngine {
             .iter()
             .any(|ix| ix.method == IndexMethod::BTree);
 
-        // Every full-row UPDATE participates in the shared row-mutation boundary:
-        // - Tables with secondary B-tree indexes or PK changes take an Exclusive reservation and
-        //   revalidate exact row bytes.
-        // - In-place PK-unchanged UPDATEs on PK-only tables take a Shared reservation and verify
-        //   row existence so they serialize with PK-changing UPDATEs / DELETEs while allowing
-        //   concurrent in-place READ COMMITTED updates to serialize at StoreCommitGuard.
-        if pk_changed || has_btree_index {
-            self.reserve_and_revalidate_row(dctx, inp.old_row_key, inp.old_bytes)?;
+        // Every full-row UPDATE participates in the shared row-mutation boundary and revalidates
+        // the exact scanned row bytes under its held reservation:
+        // - Tables with secondary B-tree indexes or PK changes take an Exclusive reservation.
+        // - In-place PK-unchanged UPDATEs on PK-only tables take a Shared reservation so they
+        //   serialize with PK-changing UPDATEs / DELETEs and reject stale scans (including key
+        //   reuse) while allowing concurrent in-place READ COMMITTED updates to serialize at
+        //   StoreCommitGuard.
+        let row_mode = if pk_changed || has_btree_index {
+            ReservationMode::Exclusive
         } else {
-            self.reserve_shared_row_identity(dctx, inp.old_row_key)?;
-        }
+            ReservationMode::Shared
+        };
+        self.reserve_and_revalidate_row(dctx, inp.old_row_key, inp.old_bytes, row_mode)?;
 
         let mut freed_unique_keys: Vec<(Vec<u8>, String)> = Vec::new();
         let mut claimed_unique_keys: Vec<(Vec<u8>, String)> = Vec::new();
@@ -424,7 +397,7 @@ impl RdbEngine {
         // Always reserve `row_key` exclusively and revalidate the scanned row bytes so DELETE
         // serializes with concurrent PK-unchanged / PK-changing UPDATEs and never leaves stale
         // secondary unique index entries behind.
-        self.reserve_and_revalidate_row(dctx, row_key, old_bytes)?;
+        self.reserve_and_revalidate_row(dctx, row_key, old_bytes, ReservationMode::Exclusive)?;
         let unique_keys = collect_unique_btree_keys(dctx, old_vals, &BTreeSet::new());
         self.tx_manager.reserve_unique_keys(
             dctx.tx_id,
