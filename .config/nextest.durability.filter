@@ -1,0 +1,75 @@
+# Canonical Single Source of Truth (SSOT) for Gamja's real-sync durability test suite.
+#
+# Both `profile.durability.default-filter` and `profile.fast.default-filter` (`all() - (<this>)`)
+# in `.config/nextest.toml` are generated mechanically from this file.
+# After editing this file, regenerate `.config/nextest.toml` with:
+#   bash scripts/ci/sync_nextest_filters.sh --write
+(package(volume) & binary(integration) & (
+    test(/^commit_metrics::/)
+  | test(/^device_faults::/)
+  | test(/^device_gc::/)
+  | test(/^device_replacement::/)
+  | test(/^device_queue::/)
+  | test(/^online_geometry::/)
+  | test(/^transaction_batch::/)
+  | test(/^transaction_store::/)
+))
+| (package(volume) & kind(lib) & (
+    test(/^device::commit::/)
+  | test(/^device::direct_io::/)
+  | test(/^device::lifecycle::open::/)
+  | test(/^device::metadata_pair::/)
+  | test(/^journal::tests::/)
+  | test(/^journal::approval::tests::/)
+  | test(/^journal::approval::executor::tests::/)
+))
+| (package(pool) & binary(integration) & (
+    test(/^device_evacuation::/)
+  | test(/^native_blob_faults::/)
+  | test(/^native_blob_finalize::/)
+  | test(/^small_objects::/)
+  | test(/^atomic_overwrite::/)
+  | test(/^gc::/)
+))
+| (package(replication) & kind(lib) & (
+    test(/^catchup::tests::/)
+  | test(/^quorum::state::tests::/)
+  | test(/^state::tests::/)
+))
+| (package(pool) & kind(lib) & (
+    test(/^block::approval::tests::/)
+  | test(/^block::migration::tests::/)
+  | test(/^block::tests::/)
+  | test(/^owner::files_approval::tests::/)
+  | test(/^gc::tests::/)
+  | test(/^gc::online::tests::/)
+))
+| (package(filesystem) & binary(integration) & (
+    test(/^recovery::/)
+  | test(/^safety::/)
+))
+| (package(kv) & binary(integration) & test(=native::native_hook_errors_fault_fencing_and_snapshot_isolation))
+| (package(transport) & binary(integration) & (
+    test(/^block_import::/)
+  | test(=owner_paths::multi_owner_block_routing_fencing_and_flush_uncertainty)
+))
+| (package(nfs) & binary(integration) & (
+    test(/^native_handoff::/)
+  | test(/^read_replay::/)
+))
+| (package(nfs) & kind(lib) & (
+    test(/^server::pair::tests::/)
+  | test(/^server::batch::tests::/)
+))
+| (package(gamja-controller) & binary(integration) & (
+    test(/^integration::failover::/)
+  | test(/^integration::fault_skew::/)
+  | test(/^integration::ops_audit::/)
+  | test(/^integration::pki_quorum::/)
+))
+| (package(gamja-agent) & binary(integration) & (
+    test(/^asymmetric_replication::/)
+  | test(/^shared_approval::/)
+  | test(=online_gc_rpc_prometheus_metrics_and_env_overrides)
+))
+| (package(gamja) & binary(integration) & (test(/^msa_e2e::/) | test(/^table_vector_e2e::/)))
