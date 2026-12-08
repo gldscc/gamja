@@ -114,13 +114,7 @@ pub fn parse_bool_env(raw: &str) -> Result<bool> {
     env::parse_bool(raw).ok_or_else(|| Error::InvalidArgument("invalid boolean env value".into()))
 }
 
-/// Split a comma-separated string into trimmed, non-empty owned entries.
-pub fn split_csv_entries(raw: &str) -> Vec<String> {
-    raw.split(',')
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .collect()
-}
+pub use model::text::split_csv as split_csv_entries;
 
 /// Declarative environment-variable reader for daemon configuration structs.
 pub struct EnvReader<F> {
@@ -395,6 +389,32 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn set_csv_preserves_defaults_for_missing_or_blank_values() {
+        let env = EnvReader::new(|key| (key == "BLANK").then(|| " \t ".to_owned()));
+        let mut entries = vec!["default".to_owned()];
+
+        env.set_csv("MISSING", &mut entries);
+        assert_eq!(entries, ["default"]);
+        env.set_csv("BLANK", &mut entries);
+        assert_eq!(entries, ["default"]);
+    }
+
+    #[test]
+    fn set_csv_replaces_defaults_with_trimmed_nonempty_entries() {
+        let env = EnvReader::new(|key| match key {
+            "EMPTY_ENTRIES" => Some(" , , ".to_owned()),
+            "ENTRIES" => Some(" alpha, ,beta, alpha, ".to_owned()),
+            _ => None,
+        });
+        let mut entries = vec!["default".to_owned()];
+
+        env.set_csv("EMPTY_ENTRIES", &mut entries);
+        assert!(entries.is_empty());
+        env.set_csv("ENTRIES", &mut entries);
+        assert_eq!(entries, ["alpha", "beta", "alpha"]);
+    }
 
     #[test]
     fn defaults_env_reader_and_port_validation() -> Result<()> {
