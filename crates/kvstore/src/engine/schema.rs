@@ -343,6 +343,9 @@ pub fn table_key(pk: impl Into<String>, sk: impl Into<String>) -> TableKey {
 }
 
 /// Build an optimistic CAS `ConditionExpr` guarding metadata root `sk = "M"`.
+///
+/// When `prev` is `Some`, fences `(r, v, t, exp_ms)` so a concurrent delete + recreate
+/// that reuses the same generation/revision (ABA) cannot satisfy a stale fence.
 pub fn meta_cas_condition(prev: Option<&KeyMeta>) -> ConditionExpr {
     match prev {
         None => attr_not_exists_condition(),
@@ -352,8 +355,28 @@ pub fn meta_cas_condition(prev: Option<&KeyMeta>) -> ConditionExpr {
                 ":expected_rev".to_owned(),
                 AttributeValue::N(m.rev.to_string()),
             );
+            values.insert(
+                ":expected_ver".to_owned(),
+                AttributeValue::N(m.version.to_string()),
+            );
+            values.insert(
+                ":expected_type".to_owned(),
+                AttributeValue::S(m.kind.as_tag().to_owned()),
+            );
+            let exp_clause = match m.exp_ms {
+                Some(exp_ms) => {
+                    values.insert(
+                        ":expected_exp".to_owned(),
+                        AttributeValue::N(exp_ms.to_string()),
+                    );
+                    format!("{ATTR_EXP_MS} = :expected_exp")
+                }
+                None => format!("attribute_not_exists({ATTR_EXP_MS})"),
+            };
             ConditionExpr {
-                expression: format!("{ATTR_REV} = :expected_rev"),
+                expression: format!(
+                    "{ATTR_REV} = :expected_rev AND {ATTR_VERSION} = :expected_ver AND {ATTR_TYPE} = :expected_type AND {exp_clause}"
+                ),
                 expr_attr_names: BTreeMap::new(),
                 expr_attr_values: values,
             }

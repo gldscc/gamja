@@ -71,6 +71,9 @@ pub struct InMemoryTablePort {
     /// Optional one-shot hook invoked right before applying a `put_item`/`transact_write`
     /// to deterministically test cross-session interleavings.
     before_write_hook: Mutex<Option<WriteHook>>,
+    /// Optional one-shot hook invoked right before executing a `query`
+    /// to deterministically pause cleanup after tombstone publication.
+    before_query_hook: Mutex<Option<WriteHook>>,
 }
 
 impl InMemoryTablePort {
@@ -78,6 +81,7 @@ impl InMemoryTablePort {
         Self::default()
     }
 
+    #[allow(dead_code)]
     pub fn row_count(&self) -> usize {
         self.rows.read().len()
     }
@@ -126,8 +130,21 @@ impl InMemoryTablePort {
         *self.before_write_hook.lock() = Some(hook);
     }
 
+    /// Install a one-shot hook invoked right before the next `query`.
+    #[allow(dead_code)]
+    pub fn set_before_query_hook(&self, hook: WriteHook) {
+        *self.before_query_hook.lock() = Some(hook);
+    }
+
     fn run_before_write_hook(&self) {
         let hook = self.before_write_hook.lock().take();
+        if let Some(h) = hook {
+            h();
+        }
+    }
+
+    fn run_before_query_hook(&self) {
+        let hook = self.before_query_hook.lock().take();
         if let Some(h) = hook {
             h();
         }
@@ -168,28 +185,34 @@ impl InMemoryTablePort {
 
     fn check_condition(existing: Option<&Item>, cond: &ConditionExpr) -> Result<()> {
         let expr = cond.expression.trim();
-        let ok = if expr == "attribute_not_exists(pk)" {
-            existing.is_none()
-        } else if let Some((attr, val_placeholder)) = expr.split_once('=') {
-            let attr = attr.trim();
-            let val_placeholder = val_placeholder.trim();
-            let expected = cond.expr_attr_values.get(val_placeholder);
-            match (existing.and_then(|i| i.get(attr)), expected) {
-                (Some(actual), Some(exp)) => actual == exp,
-                _ => false,
+        for clause in expr.split(" AND ") {
+            let clause = clause.trim();
+            let ok = if let Some(inner) = clause
+                .strip_prefix("attribute_not_exists(")
+                .and_then(|s| s.strip_suffix(')'))
+            {
+                let attr = inner.trim();
+                existing.and_then(|i| i.get(attr)).is_none()
+            } else if let Some((attr, val_placeholder)) = clause.split_once('=') {
+                let attr = attr.trim();
+                let val_placeholder = val_placeholder.trim();
+                let expected = cond.expr_attr_values.get(val_placeholder);
+                match (existing.and_then(|i| i.get(attr)), expected) {
+                    (Some(actual), Some(exp)) => actual == exp,
+                    _ => false,
+                }
+            } else {
+                return Err(Error::InvalidArgument(
+                    format!("unsupported condition expression in mock: {clause}").into(),
+                ));
+            };
+            if !ok {
+                return Err(Error::Conflict(
+                    format!("condition check failed: {expr}").into(),
+                ));
             }
-        } else {
-            return Err(Error::InvalidArgument(
-                format!("unsupported condition expression in mock: {expr}").into(),
-            ));
-        };
-        if ok {
-            Ok(())
-        } else {
-            Err(Error::Conflict(
-                format!("condition check failed: {expr}").into(),
-            ))
         }
+        Ok(())
     }
 }
 
@@ -230,6 +253,7 @@ impl TablePort for InMemoryTablePort {
     }
 
     fn query(&self, req: &QueryReq) -> Result<QueryResp> {
+        self.run_before_query_hook();
         self.query_calls.fetch_add(1, Ordering::SeqCst);
         let Some(AttributeValue::S(target_pk)) = req.key_condition.expr_attr_values.get(":pk")
         else {

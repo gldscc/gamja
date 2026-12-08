@@ -6,9 +6,9 @@ use std::collections::BTreeMap;
 use contracts::table::{
     AttributeValue, BatchGetReq, BatchGetTableKeys, BatchWriteOp, BatchWriteReq,
     BatchWriteTableOps, ConditionExpr, DeleteItemReq, GetItemReq, Item, KeyCondition,
-    MAX_BATCH_GET_ITEMS, MAX_BATCH_WRITE_ITEMS, MAX_QUERY_LIMIT, PutItemReq, QueryReq, QueryResp,
-    ReturnValues, TableKey, TableRpcRequest, TransactWriteAction, TransactWriteReq,
-    encode_rpc_request, validate_item,
+    MAX_BATCH_GET_ITEMS, MAX_BATCH_WRITE_ITEMS, MAX_QUERY_LIMIT, MAX_TRANSACT_WRITE_ITEMS,
+    PutItemReq, QueryReq, QueryResp, ReturnValues, TableKey, TableRpcRequest, TransactWriteAction,
+    TransactWriteReq, encode_rpc_request, validate_item,
 };
 use model::ErrorKind;
 
@@ -26,6 +26,38 @@ const MAX_UNPROCESSED_RETRIES: usize = 8;
 pub(crate) enum WriteErr {
     Conflict,
     Fatal(RespValue),
+}
+
+/// Generation bound for classifying retired collection sub-rows during cleanup.
+#[derive(Debug, Clone, Copy)]
+enum RetiredBound {
+    /// Key is live at `live_v`: only strictly older generations (`row_v < live_v`) are retired.
+    StrictlyBefore(u64),
+    /// Key is dead (tombstoned or expired) at `dead_v`: generations `row_v <= dead_v` are retired.
+    UpTo(u64),
+    /// Metadata root `M` is physically absent: versioned sub-rows are orphaned while `M` stays absent.
+    AllVersionedWhileAbsent,
+}
+
+impl RetiredBound {
+    fn from_state(raw_meta: Option<&KeyMeta>, live_version: Option<u64>) -> Self {
+        match (live_version, raw_meta) {
+            (Some(live_v), _) => Self::StrictlyBefore(live_v),
+            (None, Some(meta)) => Self::UpTo(meta.version),
+            (None, None) => Self::AllVersionedWhileAbsent,
+        }
+    }
+
+    fn is_retired(self, sk: &str) -> bool {
+        let Some(row_v) = schema::parse_subrow_version(sk) else {
+            return false;
+        };
+        match self {
+            Self::StrictlyBefore(live_v) => row_v < live_v,
+            Self::UpTo(dead_v) => row_v <= dead_v,
+            Self::AllVersionedWhileAbsent => true,
+        }
+    }
 }
 
 impl KvEngine {
@@ -135,9 +167,14 @@ impl KvEngine {
         live_version: Option<u64>,
         max_deletes: usize,
     ) -> Result<usize, RespValue> {
-        let mut to_delete: Vec<BatchWriteOp> = Vec::new();
+        if max_deletes == 0 {
+            return Ok(0);
+        }
+        let bound = RetiredBound::from_state(raw_meta, live_version);
+        let mut to_delete: Vec<TableKey> = Vec::new();
         let mut start_key = None;
         let mut hit_cap = false;
+        let mut has_non_retired = false;
 
         loop {
             let resp = self.query_pk(pk, QuerySkFilter::All, MAX_QUERY_LIMIT, start_key)?;
@@ -148,20 +185,14 @@ impl KvEngine {
                 if sk == META_SK {
                     continue;
                 }
-                let is_retired = match (live_version, schema::parse_subrow_version(sk)) {
-                    (None, _) => true,
-                    (Some(live_v), Some(row_v)) => row_v < live_v,
-                    (Some(_), None) => false,
-                };
-                if is_retired {
-                    to_delete.push(BatchWriteOp::Delete(schema::table_key(
-                        pk.to_owned(),
-                        sk.clone(),
-                    )));
+                if bound.is_retired(sk) {
+                    to_delete.push(schema::table_key(pk.to_owned(), sk.clone()));
                     if to_delete.len() >= max_deletes {
                         hit_cap = true;
                         break;
                     }
+                } else {
+                    has_non_retired = true;
                 }
             }
             if hit_cap {
@@ -173,27 +204,128 @@ impl KvEngine {
             }
         }
 
-        let reclaimed = to_delete.len();
-        if !to_delete.is_empty() {
-            self.batch_write_chunked(to_delete)?;
+        let fence_cond = schema::meta_cas_condition(raw_meta);
+        let delete_tombstone =
+            !hit_cap && !has_non_retired && live_version.is_none() && raw_meta.is_some();
+        let meta_key = schema::table_key(pk.to_owned(), META_SK);
+
+        if to_delete.is_empty() {
+            if delete_tombstone {
+                let req = DeleteItemReq {
+                    table_id: self.table_id,
+                    key: meta_key,
+                    condition: Some(fence_cond),
+                    return_values: ReturnValues::None,
+                };
+                match self.table.delete_item(&req).map_err(map_write_err) {
+                    Ok(_) | Err(WriteErr::Conflict) => {}
+                    Err(WriteErr::Fatal(e)) => return Err(e),
+                }
+            }
+            return Ok(0);
         }
 
-        // If the key is dead and no sub-rows remain, conditionally drop the tombstone row.
-        if !hit_cap
-            && live_version.is_none()
-            && let Some(meta) = raw_meta
-        {
-            let req = DeleteItemReq {
-                table_id: self.table_id,
-                key: schema::table_key(pk.to_owned(), META_SK),
-                condition: Some(schema::meta_cas_condition(Some(meta))),
-                return_values: ReturnValues::None,
-            };
-            // Ignore CAS conflict here: a concurrent writer recreated the key.
-            let _ = self.table.delete_item(&req);
+        let chunks = self.plan_fenced_delete_chunks(&meta_key, &fence_cond, to_delete)?;
+        let last_idx = chunks.len().saturating_sub(1);
+        let mut reclaimed = 0usize;
+
+        for (idx, chunk) in chunks.into_iter().enumerate() {
+            let chunk_len = chunk.len();
+            let actions = self.build_fenced_delete_actions(
+                &meta_key,
+                &fence_cond,
+                chunk,
+                idx == last_idx && delete_tombstone,
+            );
+            match self.transact_write_cond(actions) {
+                Ok(()) => reclaimed += chunk_len,
+                // Concurrent writer mutated, recreated, or reaped `M`; stop immediately.
+                Err(WriteErr::Conflict) => break,
+                Err(WriteErr::Fatal(e)) => return Err(e),
+            }
         }
 
         Ok(reclaimed)
+    }
+
+    fn build_fenced_delete_actions(
+        &self,
+        meta_key: &TableKey,
+        fence_cond: &ConditionExpr,
+        subrow_keys: Vec<TableKey>,
+        delete_meta: bool,
+    ) -> Vec<TransactWriteAction> {
+        let mut actions = Vec::with_capacity(subrow_keys.len() + 1);
+        if delete_meta {
+            actions.push(TransactWriteAction::Delete {
+                table_id: self.table_id,
+                key: meta_key.clone(),
+                condition: Some(fence_cond.clone()),
+            });
+        } else {
+            actions.push(TransactWriteAction::ConditionCheck {
+                table_id: self.table_id,
+                key: meta_key.clone(),
+                condition: fence_cond.clone(),
+            });
+        }
+        for key in subrow_keys {
+            actions.push(TransactWriteAction::Delete {
+                table_id: self.table_id,
+                key,
+                condition: None,
+            });
+        }
+        actions
+    }
+
+    fn plan_fenced_delete_chunks(
+        &self,
+        meta_key: &TableKey,
+        fence_cond: &ConditionExpr,
+        keys: Vec<TableKey>,
+    ) -> Result<Vec<Vec<TableKey>>, RespValue> {
+        let max_per_tx = MAX_TRANSACT_WRITE_ITEMS.saturating_sub(1);
+        let mut chunks: Vec<Vec<TableKey>> = Vec::new();
+        let mut cur: Vec<TableKey> = Vec::new();
+        for key in keys {
+            if cur.len() >= max_per_tx {
+                chunks.push(std::mem::take(&mut cur));
+            }
+            cur.push(key);
+            let req = TransactWriteReq {
+                client_request_token: None,
+                items: self.build_fenced_delete_actions(meta_key, fence_cond, cur.clone(), true),
+            };
+            if preflight_rpc(&TableRpcRequest::TransactWrite(req)).is_err() {
+                let Some(last) = cur.pop() else {
+                    return Err(RespValue::error(
+                        "ERR write operation exceeds TablePort frame budget",
+                    ));
+                };
+                if cur.is_empty() {
+                    return Err(RespValue::error(
+                        "ERR write operation exceeds TablePort frame budget",
+                    ));
+                }
+                chunks.push(std::mem::take(&mut cur));
+                cur.push(last);
+                let single = TransactWriteReq {
+                    client_request_token: None,
+                    items: self.build_fenced_delete_actions(
+                        meta_key,
+                        fence_cond,
+                        cur.clone(),
+                        true,
+                    ),
+                };
+                preflight_rpc(&TableRpcRequest::TransactWrite(single))?;
+            }
+        }
+        if !cur.is_empty() {
+            chunks.push(cur);
+        }
+        Ok(chunks)
     }
 
     /// Chunked `BatchGetReq` in slices of `MAX_BATCH_GET_ITEMS` (100), explicitly
