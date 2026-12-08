@@ -26,11 +26,17 @@ pub const MAX_AUTH_FRAME_BYTES: usize = 64 * 1024;
 /// Process-wide aggregate pre-auth buffering cap across all concurrent accepted pgwire sockets.
 pub const DEFAULT_PREAUTH_MEMORY_BUDGET_BYTES: usize = 4 * 1024 * 1024;
 
+/// Base heap allocation for a non-empty `BTreeMap<String, String>`: Rust's B-tree
+/// (`B = 6`, leaf capacity `2 * B - 1 = 11`) allocates a full 11-slot `LeafNode`
+/// plus node header and allocator metadata on the very first insert.
+pub const STARTUP_PARAM_MAP_BASE_OVERHEAD_BYTES: usize =
+    11 * std::mem::size_of::<(String, String)>() + 64;
+
 /// Conservative per-entry memory overhead for a parsed `BTreeMap<String, String>` startup
-/// parameter: accounts for both `String` structs inside a ~50%-filled B-tree leaf node,
-/// internal node pointers/headers, and per-string allocator metadata.
+/// parameter: accounts for amortized 50%-filled B-tree leaf/internal node growth plus
+/// per-string allocator metadata.
 pub const STARTUP_PARAM_ENTRY_OVERHEAD_BYTES: usize =
-    std::mem::size_of::<(String, String)>() * 2 + 32;
+    std::mem::size_of::<(String, String)>() * 3 + 32;
 
 const PREAUTH_READ_CHUNK_BYTES: usize = 4096;
 
@@ -39,6 +45,24 @@ pub const fn startup_param_entry_bytes(key_bytes: usize, val_bytes: usize) -> us
     STARTUP_PARAM_ENTRY_OVERHEAD_BYTES
         .saturating_add(key_bytes)
         .saturating_add(val_bytes)
+}
+
+/// Estimate the total heap + map storage bytes accounted for a `BTreeMap<String, String>`
+/// of parsed startup parameters with the given `(key_bytes, val_bytes)` lengths.
+pub fn startup_param_map_bytes<I>(entries: I) -> usize
+where
+    I: IntoIterator<Item = (usize, usize)>,
+{
+    let mut total = 0usize;
+    let mut non_empty = false;
+    for (k, v) in entries {
+        non_empty = true;
+        total = total.saturating_add(startup_param_entry_bytes(k, v));
+    }
+    if non_empty {
+        total = total.saturating_add(STARTUP_PARAM_MAP_BASE_OVERHEAD_BYTES);
+    }
+    total
 }
 
 /// Handshake resource limits applied to every accepted unauthenticated pgwire connection.

@@ -61,7 +61,7 @@ struct PgSession {
 pub async fn run_session<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     ctx: PgConnContext,
-    startup_params: BTreeMap<String, String>,
+    mut startup_params: BTreeMap<String, String>,
     startup_lease: PreAuthLease,
     handshake_deadline: Instant,
 ) {
@@ -69,7 +69,14 @@ pub async fn run_session<S: AsyncRead + AsyncWrite + Unpin>(
         cluster: ctx.cluster.clone(),
         ..Default::default()
     };
-    apply_startup_params(startup_params, &mut sess_ctx);
+    // Extract only `user` in-place for authentication; defer full session parameter
+    // conversion (and `options` parsing) until authentication succeeds so unauthenticated
+    // connections never allocate overlapping map storage or expand `options`.
+    if let Some(user) = startup_params.remove("user")
+        && !user.is_empty()
+    {
+        sess_ctx.user = user;
+    }
 
     let mut session = PgSession {
         ctx,
@@ -112,6 +119,7 @@ pub async fn run_session<S: AsyncRead + AsyncWrite + Unpin>(
         return;
     }
 
+    apply_startup_params(startup_params, &mut session.session);
     session.send_startup_ready();
     if !matches!(
         run_before_deadline(handshake_deadline, session.out.flush_to(&mut stream)).await,

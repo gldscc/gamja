@@ -121,29 +121,38 @@ pub fn is_describable_query(sql: &str) -> bool {
 
 /// Apply PostgreSQL startup parameters (including `database`, `user`, `application_name`,
 /// `options` like `-c branch=pr_123 -c as_of=42`, or direct `branch` / `as_of` params).
-pub fn apply_startup_params(params: BTreeMap<String, String>, session: &mut RdbSessionContext) {
-    for (k, v) in params {
-        if k == "user" {
-            if !v.is_empty() {
-                session.user = v;
-            }
-        } else if k == "database" {
-            if !v.is_empty() {
-                session.database = v;
-            }
-        } else if k == "branch" {
-            if !v.is_empty() {
-                session.branch = Some(v);
-            }
-        } else if k == "as_of" {
-            if let Ok(seq) = v.parse::<u64>() {
-                session.as_of = Some(AsOfPoint::Generation(seq));
-            }
-        } else if k == "options" {
-            parse_pg_options(&v, session);
-        } else {
-            session.params.insert(k, v);
-        }
+///
+/// Moves the remaining parameter map directly into `session.params` when empty so no
+/// overlapping `BTreeMap` allocation occurs during session conversion.
+pub fn apply_startup_params(mut params: BTreeMap<String, String>, session: &mut RdbSessionContext) {
+    if let Some(v) = params.remove("user")
+        && !v.is_empty()
+    {
+        session.user = v;
+    }
+    if let Some(v) = params.remove("database")
+        && !v.is_empty()
+    {
+        session.database = v;
+    }
+    if let Some(v) = params.remove("branch")
+        && !v.is_empty()
+    {
+        session.branch = Some(v);
+    }
+    if let Some(v) = params.remove("as_of")
+        && let Ok(seq) = v.parse::<u64>()
+    {
+        session.as_of = Some(AsOfPoint::Generation(seq));
+    }
+    let options = params.remove("options");
+    if session.params.is_empty() {
+        session.params = params;
+    } else {
+        session.params.extend(params);
+    }
+    if let Some(v) = options {
+        parse_pg_options(&v, session);
     }
     if session.database.is_empty() && !session.user.is_empty() {
         session.database = "postgres".to_owned();
