@@ -273,25 +273,59 @@ async fn host_calls_and_environment_cross_the_process_boundary() {
     assert_eq!(calls[0].credentials.access_key_id, "ASIA0000000000000001");
 }
 
-fn shell(script: &str) -> SandboxWorkerSpec {
-    SandboxWorkerSpec {
-        program: PathBuf::from("/bin/sh"),
-        args: vec!["-c".into(), script.into()],
-        denied_read_paths: Vec::new(),
-        extra_env: vec![("ONLY".into(), "this".into())],
+const TEST_MODE: &str = "GAMJA_SANDBOX_TEST_MODE";
+
+fn test_worker(mode: &str) -> SandboxWorkerSpec {
+    let mut worker = super::support::sandbox_worker();
+    worker.args = vec![
+        "--exact".into(),
+        "sandbox::sandbox_test_worker_entry".into(),
+        "--nocapture".into(),
+    ];
+    worker.extra_env = vec![(TEST_MODE.into(), mode.into())];
+    worker
+}
+
+#[test]
+fn sandbox_test_worker_entry() {
+    use std::io::Write;
+    let Ok(mode) = std::env::var(TEST_MODE) else {
+        return;
+    };
+    match mode.as_str() {
+        "before-ready" => return,
+        "before-ready-hang" => loop {
+            std::thread::park();
+        },
+        "environment" => {
+            assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_none());
+            assert!(std::env::var_os("HOME").is_none());
+        }
+        _ => {}
+    }
+    let mut stdout = std::io::stdout().lock();
+    stdout.write_all(b"\0gamja-sandbox-worker/1\n").unwrap();
+    stdout.flush().unwrap();
+    match mode.as_str() {
+        "environment" => {
+            stdout
+                .write_all(b"\x11\0\0\0\x04\0\0\0{\"Finished\":null}true")
+                .unwrap();
+            stdout.flush().unwrap();
+            std::thread::park();
+        }
+        "abort" => std::process::abort(),
+        "invalid-frame" => stdout.write_all(&[b'0'; 80]).unwrap(),
+        _ => {}
     }
 }
 
 #[tokio::test]
 async fn worker_process_inherits_no_environment() {
-    // The "worker" succeeds only if the OS-level environment it was given is clean.
-    // It then sends a ready marker and a finished frame: 17 bytes of head, 4 of payload.
-    let script = r#"[ "$ONLY" = this ] && [ -z "${CARGO_MANIFEST_DIR+set}" ] && [ -z "${HOME+set}" ] &&
-        printf '\000gamja-sandbox-worker/1\n\021\000\000\000\004\000\000\000{"Finished":null}true'"#;
     let runtime = runtime_with_worker(
         RuntimePolicyConfig::default(),
         Arc::new(MockBridge::default()),
-        shell(&format!("{script}; while :; do :; done")),
+        test_worker("environment"),
     );
     let outcome = runtime.invoke(request("")).await.unwrap();
     assert_eq!(outcome.function_error, None, "{}", value(&outcome));
@@ -308,11 +342,11 @@ async fn broken_workers_are_contained() {
     let missing = SandboxWorkerSpec {
         program: PathBuf::from("/nonexistent/worker"),
         args: vec![],
-        denied_read_paths: Vec::new(),
         extra_env: vec![],
+        denied_read_paths: Vec::new(),
     };
     // A worker that never starts is a platform fault, and must not consume the only permit.
-    for spec in [missing, shell("exit 0")] {
+    for spec in [missing, test_worker("before-ready")] {
         let runtime = start(spec);
         for _ in 0..2 {
             assert!(matches!(
@@ -321,20 +355,14 @@ async fn broken_workers_are_contained() {
             ));
         }
     }
-    let ready = r"printf '\000gamja-sandbox-worker/1\n'";
-    for crash in [
-        "kill -ABRT $$",
-        "kill -KILL $$",
-        "exit 0",
-        "printf '%080d' 0",
-    ] {
-        let runtime = start(shell(&format!("{ready}; {crash}")));
+    for mode in ["abort", "close", "invalid-frame"] {
+        let runtime = start(test_worker(mode));
         for _ in 0..2 {
             let outcome = runtime.invoke(request("")).await.unwrap();
             failed(outcome, "Sandbox.OutOfMemory");
         }
     }
-    let runtime = start(shell("while :; do :; done"));
+    let runtime = start(test_worker("before-ready-hang"));
     let mut req = request("");
     req.deadline = Instant::now() + Duration::from_millis(200);
     failed(runtime.invoke(req).await.unwrap(), "Sandbox.Timedout");
