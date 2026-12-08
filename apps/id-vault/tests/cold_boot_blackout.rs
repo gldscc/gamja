@@ -352,7 +352,7 @@ async fn reverse_order_cold_boot_blackout_converges_and_serves_full_stack() -> R
         &client,
         Method::POST,
         &format!("{id_base}/v1/idp/users"),
-        &[("content-type", "application/json")],
+        &adm_hdr,
         serde_json::to_vec(&json!({
             "tenant": "acme",
             "user_id": "svc-1",
@@ -369,7 +369,7 @@ async fn reverse_order_cold_boot_blackout_converges_and_serves_full_stack() -> R
         &client,
         Method::POST,
         &format!("{id_base}/v1/idp/clients"),
-        &[("content-type", "application/json")],
+        &adm_hdr,
         serde_json::to_vec(&json!({
             "tenant": "acme",
             "client_id": "app-cli",
@@ -652,7 +652,7 @@ async fn cluster_shamir_init_and_unseal_flow() -> Result<()> {
         auto_unseal_key_file: None,
         shamir_threshold: 2,
         shamir_shares: 3,
-        admin_token: None,
+        admin_token: Some("shamir-admin-token".to_owned()),
         allow_loopback_webhooks: true,
         bootstrap: Some(BootstrapSettings {
             controller_seeds: vec![ctrl_seed],
@@ -691,11 +691,15 @@ async fn cluster_shamir_init_and_unseal_flow() -> Result<()> {
     .await?;
     assert_eq!(mrst, 503);
 
+    let shamir_adm = [
+        ("content-type", "application/json"),
+        ("x-vault-token", "shamir-admin-token"),
+    ];
     let (ist, ib) = http_call(
         &client,
         Method::POST,
         &format!("{base}/v1/sys/init"),
-        &[("content-type", "application/json")],
+        &shamir_adm,
         serde_json::to_vec(&json!({ "secret_threshold": 2, "secret_shares": 3 })).expect("i"),
     )
     .await?;
@@ -709,7 +713,7 @@ async fn cluster_shamir_init_and_unseal_flow() -> Result<()> {
         &client,
         Method::POST,
         &format!("{base}/v1/sys/seal"),
-        &[],
+        &[("x-vault-token", "shamir-admin-token")],
         vec![],
     )
     .await?;
@@ -730,7 +734,7 @@ async fn cluster_shamir_init_and_unseal_flow() -> Result<()> {
             &client,
             Method::POST,
             &format!("{base}/v1/sys/unseal"),
-            &[("content-type", "application/json")],
+            &shamir_adm,
             serde_json::to_vec(&json!({ "key": key })).expect("u"),
         )
         .await?;

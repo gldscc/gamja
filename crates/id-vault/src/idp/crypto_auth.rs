@@ -162,6 +162,7 @@ pub struct PasskeyAssertion<'a> {
     pub alg: &'a str,
     pub pubkey_b64: &'a str,
     pub rp_id: &'a str,
+    pub expected_origin: &'a str,
     pub expected_challenge: &'a str,
     pub client_data_json_b64: &'a str,
     pub authenticator_data_b64: &'a str,
@@ -187,6 +188,13 @@ pub fn verify_passkey_assertion(input: &PasskeyAssertion<'_>) -> Result<u32> {
     if !ct_eq(challenge.as_bytes(), input.expected_challenge.as_bytes()) {
         return Err(Error::Unauthorized);
     }
+    let origin = client_json
+        .get("origin")
+        .and_then(|v| v.as_str())
+        .ok_or(Error::Unauthorized)?;
+    if !ct_eq(origin.as_bytes(), input.expected_origin.as_bytes()) {
+        return Err(Error::Unauthorized);
+    }
     let auth_data = URL_SAFE_NO_PAD
         .decode(input.authenticator_data_b64.trim())
         .or_else(|_| STANDARD.decode(input.authenticator_data_b64.trim()))
@@ -204,7 +212,7 @@ pub fn verify_passkey_assertion(input: &PasskeyAssertion<'_>) -> Result<u32> {
     }
     let sign_count =
         u32::from_be_bytes([auth_data[33], auth_data[34], auth_data[35], auth_data[36]]);
-    if input.prev_sign_count > 0 && sign_count <= input.prev_sign_count {
+    if (sign_count > 0 || input.prev_sign_count > 0) && sign_count <= input.prev_sign_count {
         return Err(Error::Unauthorized);
     }
     let client_hash = Sha256::digest(&client_data_raw);

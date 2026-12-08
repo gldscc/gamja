@@ -10,22 +10,21 @@ use crate::{
         device,
         directory::DirectoryService,
         domain::is_email_allowed,
-        jwks::{self, ClaimsInput, DEFAULT_TOKEN_TTL_SECS, OidcClaims, build_claims_struct},
-        simulate,
-        types::{
-            DeviceAuthReply, SimulateTokenReq, SimulateTokenResp, TokenResponse, UserRecord,
-            UserStatus,
+        jwks::{
+            self, ClaimsInput, DEFAULT_TOKEN_TTL_SECS, OidcClaims, TOKEN_USE_ACCESS,
+            VAULT_BEARER_AUDIENCE, build_claims_struct,
         },
+        simulate,
+        types::{DeviceAuthReply, SimulateTokenReq, SimulateTokenResp, TokenResponse, UserStatus},
     },
     tables::{VaultStore, set_ttl},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use contracts::table::AttributeValue;
+use contracts::table::{AttributeValue, ConditionExpr};
 use model::{Error, Result, crypto::ct_eq, time::now_secs};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
-use transport::http_client::{HttpClient, HttpClientConfig, HttpRequest, Method, TlsMode};
+use std::{collections::BTreeMap, sync::Arc};
 use zeroize::Zeroizing;
 
 const PK_AUTHCODE_PREFIX: &str = "OIDC#CODE#";
@@ -186,8 +185,9 @@ impl OidcIdp {
         };
         let pk = format!("{PK_AUTHCODE_PREFIX}{code}");
         self.store
-            .put_json(self.store.ids.idp_tokens, &pk, SK_META, &rec, |item| {
+            .put_json_if_absent(self.store.ids.idp_tokens, &pk, SK_META, &rec, |item| {
                 set_ttl(item, Some(exp));
+                item.insert("used".to_owned(), AttributeValue::Bool(false));
             })?;
         Ok(code)
     }
@@ -212,10 +212,11 @@ impl OidcIdp {
     pub fn approve_device_code(
         &self,
         device_code: &str,
+        tenant: &str,
         user_id: &str,
         approve: bool,
     ) -> Result<()> {
-        device::approve_device_code(&self.store, device_code, user_id, approve)
+        device::approve_device_code(&self.store, device_code, tenant, user_id, approve)
     }
 
     pub fn exchange_auth_code(
@@ -244,9 +245,22 @@ impl OidcIdp {
         }
         rec.used = true;
         let exp = Some(rec.expires_at_sec);
+        let cond = unused_condition();
         self.store
-            .put_json(self.store.ids.idp_tokens, &pk, SK_META, &rec, |item| {
-                set_ttl(item, exp);
+            .put_json_if(
+                self.store.ids.idp_tokens,
+                &pk,
+                SK_META,
+                &rec,
+                cond,
+                |item| {
+                    set_ttl(item, exp);
+                    item.insert("used".to_owned(), AttributeValue::Bool(true));
+                },
+            )
+            .map_err(|e| match e {
+                Error::Conflict(_) => Error::Unauthorized,
+                other => other,
             })?;
         self.mint_user_tokens(&MintUserReq {
             tenant: &rec.tenant,
@@ -296,11 +310,23 @@ impl OidcIdp {
         if !verify_password(hash, client_secret) {
             return Err(Error::Unauthorized);
         }
+        self.mint_client_credentials_token(tenant, client_id, &client, scope)
+    }
+
+    pub(crate) fn mint_client_credentials_token(
+        &self,
+        tenant: &str,
+        client_id: &str,
+        client: &crate::idp::types::OAuthClientRecord,
+        scope: &str,
+    ) -> Result<TokenResponse> {
         let claims = build_claims_struct(&ClaimsInput {
             issuer: &self.issuer,
             tenant,
             sub: &format!("spiffe://gamja.local/client/{client_id}"),
             aud: client_id,
+            token_use: TOKEN_USE_ACCESS,
+            vault_role: None,
             email: None,
             email_verified: None,
             groups: Vec::new(),
@@ -360,11 +386,32 @@ impl OidcIdp {
         rec.used = true;
         let exp = Some(rec.expires_at_sec);
         let fid = rec.family_id.clone();
-        self.store
-            .put_json(self.store.ids.idp_tokens, &pk, SK_META, &rec, |item| {
+        let cond = unused_condition();
+        if let Err(err) = self.store.put_json_if(
+            self.store.ids.idp_tokens,
+            &pk,
+            SK_META,
+            &rec,
+            cond,
+            |item| {
                 set_ttl(item, exp);
+                item.insert("used".to_owned(), AttributeValue::Bool(true));
                 item.insert("gsi_family_id_pk".to_owned(), AttributeValue::S(fid));
-            })?;
+            },
+        ) {
+            if matches!(err, Error::Conflict(_)) {
+                self.kill_refresh_family(&rec.family_id)?;
+                let _ = self.audit.record(AuditInput {
+                    tenant: &rec.tenant,
+                    actor: &rec.user_id,
+                    action: "oidc:RefreshReplayKilledFamily",
+                    target: &rec.family_id,
+                    outcome: "denied",
+                });
+                return Err(Error::Unauthorized);
+            }
+            return Err(err);
+        }
         self.mint_user_tokens(&MintUserReq {
             tenant: &rec.tenant,
             user_id: &rec.user_id,
@@ -403,14 +450,23 @@ impl OidcIdp {
         Ok(())
     }
 
-    /// RFC 8693 Token Exchange (`subject_token` -> new scoped token).
+    /// RFC 8693 Token Exchange (`subject_token` -> new scoped token for a registered OAuth client).
     pub fn token_exchange(
         &self,
         subject_token: &str,
         audience: &str,
         scope: &str,
     ) -> Result<TokenResponse> {
+        if audience.is_empty() || audience == VAULT_BEARER_AUDIENCE {
+            return Err(Error::Unauthorized);
+        }
         let claims = self.verify_access_token(subject_token)?;
+        // Audience must be an enabled registered OAuth client in the same tenant.
+        let _client = self
+            .dir
+            .get_client(&claims.tenant, audience)?
+            .filter(|c| c.enabled)
+            .ok_or(Error::Unauthorized)?;
         let user = self
             .dir
             .get_user(&claims.tenant, &claims.sub)?
@@ -432,50 +488,7 @@ impl OidcIdp {
     }
 
     pub fn verify_access_token(&self, token: &str) -> Result<OidcClaims> {
-        jwks::verify_access_token(&self.store, &self.issuer, token)
-    }
-
-    /// Suspend user and dispatch outbound SCIM/revocation webhook if configured.
-    pub async fn suspend_user_and_notify(
-        &self,
-        tenant: &str,
-        user_id: &str,
-        webhook_url: Option<&str>,
-    ) -> Result<UserRecord> {
-        let user = self
-            .dir
-            .set_user_status(tenant, user_id, UserStatus::Suspended)?;
-        self.audit.record(AuditInput {
-            tenant,
-            actor: "admin",
-            action: "idp:SuspendUser",
-            target: user_id,
-            outcome: "ok",
-        })?;
-        if let Some(url) = webhook_url {
-            contracts::ssrf::validate_external_url(url, self.allow_loopback_webhooks)?;
-            let client = HttpClient::new(HttpClientConfig {
-                https_only: !self.allow_loopback_webhooks,
-                tls: TlsMode::WebPki,
-                connect_timeout: Duration::from_secs(3),
-                request_timeout: Duration::from_secs(5),
-                max_response_bytes: 64 * 1024,
-                resolver: None,
-                ..HttpClientConfig::default()
-            })?;
-            let body = serde_json::to_vec(&serde_json::json!({
-                "event": "user.suspended",
-                "tenant": tenant,
-                "user_id": user_id,
-                "active": false,
-            }))
-            .map_err(Error::backend)?;
-            let req = HttpRequest::new(Method::POST, url.to_owned())
-                .header("content-type", "application/json")?
-                .body(body);
-            let _ = client.send(req).await;
-        }
-        Ok(user)
+        jwks::verify_access_token(&self.store, &self.dir, &self.issuer, token)
     }
 
     pub fn simulate_token(
@@ -513,6 +526,8 @@ impl OidcIdp {
             tenant: req.tenant,
             sub: &user.user_id,
             aud: req.client_id,
+            token_use: TOKEN_USE_ACCESS,
+            vault_role: None,
             email: Some(user.email.clone()),
             email_verified: Some(user.email_verified),
             groups,
@@ -543,8 +558,9 @@ impl OidcIdp {
         };
         let rpk = format!("{PK_REFRESH_PREFIX}{refresh}");
         self.store
-            .put_json(self.store.ids.idp_tokens, &rpk, SK_META, &rrec, |item| {
+            .put_json_if_absent(self.store.ids.idp_tokens, &rpk, SK_META, &rrec, |item| {
                 set_ttl(item, Some(exp));
+                item.insert("used".to_owned(), AttributeValue::Bool(false));
                 item.insert("gsi_family_id_pk".to_owned(), AttributeValue::S(family_id));
             })?;
 
@@ -565,5 +581,15 @@ impl OidcIdp {
             scope: Some(req.scope.to_owned()),
             issued_token_type: None,
         })
+    }
+}
+
+fn unused_condition() -> ConditionExpr {
+    let mut expr_attr_values = BTreeMap::new();
+    expr_attr_values.insert(":false".to_owned(), AttributeValue::Bool(false));
+    ConditionExpr {
+        expression: "attribute_exists(pk) AND used = :false".to_owned(),
+        expr_attr_names: BTreeMap::new(),
+        expr_attr_values,
     }
 }

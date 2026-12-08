@@ -47,6 +47,8 @@ pub fn simulate_token(
         tenant: &req.tenant,
         sub: &user.user_id,
         aud: req.client_id.as_deref().unwrap_or("simulator"),
+        token_use: crate::idp::jwks::TOKEN_USE_ACCESS,
+        vault_role: None,
         email: Some(user.email.clone()),
         email_verified: Some(user.email_verified),
         groups: groups.clone(),

@@ -178,6 +178,10 @@ impl EmailVerifier {
         self.store
             .put_json(self.store.ids.idp_tokens, &pk, SK_META, &rec, |item| {
                 set_ttl(item, Some(exp));
+                item.insert(
+                    "consumed".to_owned(),
+                    contracts::table::AttributeValue::Bool(false),
+                );
             })?;
 
         let settings = load_email_settings(&self.store, &req.tenant)?;
@@ -232,7 +236,12 @@ impl EmailVerifier {
             .store
             .get_json(self.store.ids.idp_tokens, &pk, SK_META)?
             .ok_or(Error::Unauthorized)?;
-        if rec.consumed || rec.expires_at_sec <= now_secs() || rec.attempts >= MAX_VERIFY_ATTEMPTS {
+        if rec.consumed
+            || rec.expires_at_sec <= now_secs()
+            || rec.attempts >= MAX_VERIFY_ATTEMPTS
+            || rec.tenant != req.tenant
+            || rec.user_id != req.user_id
+        {
             return Err(Error::Unauthorized);
         }
 
@@ -259,24 +268,62 @@ impl EmailVerifier {
                 rec.consumed = true;
             }
             let exp = Some(rec.expires_at_sec);
+            let is_consumed = rec.consumed;
             self.store
                 .put_json(self.store.ids.idp_tokens, &pk, SK_META, &rec, |item| {
                     set_ttl(item, exp);
+                    item.insert(
+                        "consumed".to_owned(),
+                        contracts::table::AttributeValue::Bool(is_consumed),
+                    );
                 })?;
             return Err(Error::Unauthorized);
         }
-
-        rec.consumed = true;
-        let exp = Some(rec.expires_at_sec);
-        self.store
-            .put_json(self.store.ids.idp_tokens, &pk, SK_META, &rec, |item| {
-                set_ttl(item, exp);
-            })?;
 
         let mut user = self
             .dir
             .get_user(&req.tenant, &req.user_id)?
             .ok_or(Error::NotFound)?;
+        // Enforce strict binding between the verification token and the account's current or
+        // pending email address.
+        if rec.target_email != user.email
+            && user.pending_email.as_deref() != Some(rec.target_email.as_str())
+        {
+            return Err(Error::Unauthorized);
+        }
+
+        rec.consumed = true;
+        let exp = Some(rec.expires_at_sec);
+        let mut expr_attr_values = std::collections::BTreeMap::new();
+        expr_attr_values.insert(
+            ":false".to_owned(),
+            contracts::table::AttributeValue::Bool(false),
+        );
+        let cond = contracts::table::ConditionExpr {
+            expression: "attribute_exists(pk) AND consumed = :false".to_owned(),
+            expr_attr_names: std::collections::BTreeMap::new(),
+            expr_attr_values,
+        };
+        self.store
+            .put_json_if(
+                self.store.ids.idp_tokens,
+                &pk,
+                SK_META,
+                &rec,
+                cond,
+                |item| {
+                    set_ttl(item, exp);
+                    item.insert(
+                        "consumed".to_owned(),
+                        contracts::table::AttributeValue::Bool(true),
+                    );
+                },
+            )
+            .map_err(|e| match e {
+                Error::Conflict(_) => Error::Unauthorized,
+                other => other,
+            })?;
+
         let verified_at = now_ms();
         if user.pending_email.as_deref() == Some(&rec.target_email) {
             user.email = rec.target_email.clone();

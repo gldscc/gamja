@@ -7,9 +7,12 @@ pub mod domain;
 pub mod jwks;
 pub mod mail;
 pub mod oauth;
+pub mod password_guard;
 pub mod simulate;
 pub mod types;
+pub mod vault_token;
 pub mod verify_email;
+pub mod webauthn;
 
 pub use directory::DirectoryService;
 pub use jwks::{AwsTagsClaim, OidcClaims};

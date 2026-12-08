@@ -205,15 +205,15 @@ impl contracts::slab::SlabPort for TestMemSlab {
     }
 }
 
-struct TestVaultHandle {
+pub(crate) struct TestVaultHandle {
     _dir: TempDir,
     engine: Arc<TableEngine>,
-    svc: Arc<IdVaultService>,
-    mail: Arc<InMemoryMailSender>,
+    pub(crate) svc: Arc<IdVaultService>,
+    pub(crate) mail: Arc<InMemoryMailSender>,
     platform_tables: PlatformTableClient,
 }
 
-async fn open_test_vault(unseal: Arc<dyn UnsealProvider>) -> Result<TestVaultHandle> {
+pub(crate) async fn open_test_vault(unseal: Arc<dyn UnsealProvider>) -> Result<TestVaultHandle> {
     let dir = tempfile::tempdir()?;
     let img = dir.path().join("vol.img");
     let group = Group::create_image(&img, 64 * 1024 * 1024)?;
@@ -865,10 +865,13 @@ async fn sts_secrets_kms_pki_ssh_and_audit_chain() -> Result<()> {
         true
     );
 
-    // RFC 8693 token exchange targeting role + Dynamic SSH CA via Bearer token + PKI via SigV4
-    let role_tok = svc
-        .idp
-        .token_exchange(&oidc_tok.access_token, "PlatformAdmin", "openid")?;
+    // Vault role token exchange (trust-policy evaluated) + Dynamic SSH CA via Bearer token + PKI via SigV4
+    let role_tok = svc.idp.mint_vault_role_token(
+        &svc.iam,
+        &oidc_tok.access_token,
+        "PlatformAdmin",
+        "openid",
+    )?;
     let mut bhdr = HeaderMap::new();
     bhdr.insert(
         "authorization",
