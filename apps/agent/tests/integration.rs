@@ -30,6 +30,8 @@ mod sqs_rpc;
 mod table_vector_runtime;
 #[path = "integration/wave16a_multishard.rs"]
 mod wave16a_multishard;
+#[path = "integration/wave17c_branch_replication.rs"]
+mod wave17c_branch_replication;
 
 use contracts::{
     ObjectService,

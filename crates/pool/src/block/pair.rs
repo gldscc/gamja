@@ -31,7 +31,7 @@ pub(super) fn write_cow_offered(
     };
 
     let first_guard = owner.volume_locks.read(first.access.volume);
-    let initially_pinned = match owner.has_any_pins_fast() {
+    let initially_pinned = match owner.store_generation_pinned() {
         Ok(pinned) => pinned,
         Err(error) => {
             let second = take().map(|_| Err(shared_approval_error(&error)));

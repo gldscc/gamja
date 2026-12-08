@@ -10,6 +10,9 @@ impl NativeBlockShard {
             return Ok(());
         }
         self.retire_locked(&scope, epoch, true)?;
+        // Cold frames stay retained only while a COW branch scoped to this exact volume can
+        // still read them; unrelated dataset branches on the shard never block their release.
+        let retained = self.volume_has_branches(&self.store.snapshot()?, volume)?;
         let batch = self.store.limits().max_write_operations.min(32);
         let mut cursor_buf = [0u8; SECTOR_KEY_BYTES];
         let mut cursor_len = scope.key().len();
@@ -27,12 +30,11 @@ impl NativeBlockShard {
             if keys.peek().is_none() {
                 return Ok(());
             }
-            let has_pins = self.has_any_pins_fast()?;
             let mut released_ptrs = Vec::new();
             self.store.transaction_wait(WRITE_WAIT, |tx| {
                 released_ptrs.clear();
                 for (key, value) in keys {
-                    if !has_pins
+                    if !retained
                         && let Ok(key_arr) = <[u8; SECTOR_KEY_BYTES]>::try_from(key.as_slice())
                         && let Ok(idx) = model::binary::read_u64_be(&key_arr[SCOPE_BYTES..])
                         && idx & tier::FRAME_FLAG != 0

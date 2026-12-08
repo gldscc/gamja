@@ -3,7 +3,9 @@ use super::{
     capture,
     housekeeping::NodeHousekeeping,
     maintenance::ActiveMaintenanceTracker,
-    microstore_routing::{MicroStoreBlockRouter, MicroStoreTableRouter},
+    microstore_routing::{
+        MicroStoreBlockRouter, MicroStoreBlockStripeAdmin, MicroStoreTableRouter,
+    },
     quota::AgentQuotaRuntime,
     shield::AgentShieldRuntime,
     slab::SlabPlane,
@@ -11,7 +13,6 @@ use super::{
     tree::TreeSyncState,
 };
 use crate::{
-    block::BlockHandle,
     catalog::Catalog,
     config::encode_hex,
     lifecycle::{
@@ -51,7 +52,7 @@ pub(super) struct DataPlaneHandles {
     pub(super) microstore: Arc<MicroStoreRouter>,
     pub(super) catalog: Option<Arc<Catalog>>,
     pub(super) root_files: Option<Arc<pool::Files>>,
-    pub(super) block_handle: Option<BlockHandle>,
+    pub(super) block_admin: Option<Arc<MicroStoreBlockStripeAdmin>>,
     pub(super) block_router: Option<Arc<MicroStoreBlockRouter>>,
     pub(super) table_router: Option<Arc<MicroStoreTableRouter>>,
     pub(super) quota: Arc<AgentQuotaRuntime>,
@@ -93,14 +94,17 @@ impl AgentNode {
             .ok_or_else(|| Error::Conflict("replication is not enabled on this agent".into()))
     }
 
-    fn block_and_store(&self) -> Result<(Arc<volume::Store>, &BlockHandle)> {
-        let store = self
-            .raw_store()
-            .ok_or_else(|| Error::Conflict("agent pool store is stopped".into()))?;
-        let block = self.data.block_handle.as_ref().ok_or_else(|| {
-            Error::Conflict("block handle is not configured on this agent".into())
-        })?;
-        Ok((store, block))
+    /// The mounted multi-stripe router and the configured stripe authority, while running.
+    fn block_plane(&self) -> Result<(&Arc<MicroStoreBlockRouter>, &MicroStoreBlockStripeAdmin)> {
+        if self.runtime.shut_down {
+            return Err(Error::Conflict("agent pool store is stopped".into()));
+        }
+        match (&self.data.block_router, &self.data.block_admin) {
+            (Some(router), Some(admin)) => Ok((router, admin)),
+            _ => Err(Error::Conflict(
+                "block service is not configured on this agent".into(),
+            )),
+        }
     }
 
     pub fn node_id(&self) -> &str {
@@ -148,9 +152,9 @@ impl AgentNode {
 
     pub fn cold_stats(&self) -> Option<pool::block::ColdStats> {
         self.data
-            .block_handle
+            .block_router
             .as_ref()
-            .and_then(BlockHandle::cold_stats)
+            .and_then(|router| router.cold_stats())
     }
 
     pub fn auto_seal_stats(&self) -> Option<contracts::replication::AutoSealStats> {
@@ -250,23 +254,17 @@ impl AgentNode {
     }
 
     pub fn block_owner(&self) -> Option<Arc<dyn contracts::block::BlockOwner>> {
-        if let Some(router) = &self.data.block_router {
-            return Some(Arc::clone(router) as Arc<dyn contracts::block::BlockOwner>);
-        }
         self.data
-            .block_handle
+            .block_router
             .as_ref()
-            .map(BlockHandle::block_owner)
+            .map(|router| Arc::clone(router) as Arc<dyn contracts::block::BlockOwner>)
     }
 
     pub fn block_admin(&self) -> Option<Arc<dyn contracts::block::BlockAdmin>> {
-        if let Some(router) = &self.data.block_router {
-            return Some(Arc::clone(router) as Arc<dyn contracts::block::BlockAdmin>);
-        }
         self.data
-            .block_handle
+            .block_admin
             .as_ref()
-            .map(BlockHandle::block_admin)
+            .map(|admin| Arc::clone(admin) as Arc<dyn contracts::block::BlockAdmin>)
     }
 
     pub fn table_router(&self) -> Option<Arc<MicroStoreTableRouter>> {
@@ -283,12 +281,13 @@ impl AgentNode {
         branch_id: contracts::branch::BranchId,
         as_of: Option<contracts::branch::AsOfPoint>,
     ) -> Result<pool::block::BlockBranchVolume> {
-        let (default_store, block) = self.block_and_store()?;
-        let store = match &self.data.block_router {
-            Some(router) => router.store_for_volume(volume)?,
-            None => default_store,
-        };
-        block.clone_volume_cow_branch(store, volume, branch_id, as_of)
+        let (router, admin) = self.block_plane()?;
+        router.clone_volume_cow_branch(
+            volume,
+            contracts::block::BlockAdmin::shard(admin),
+            branch_id,
+            as_of,
+        )
     }
 
     pub fn open_volume_cow_branch(
@@ -297,12 +296,13 @@ impl AgentNode {
         branch_id: contracts::branch::BranchId,
         as_of: Option<contracts::branch::AsOfPoint>,
     ) -> Result<pool::block::BlockBranchVolume> {
-        let (default_store, block) = self.block_and_store()?;
-        let store = match &self.data.block_router {
-            Some(router) => router.store_for_volume(volume)?,
-            None => default_store,
-        };
-        block.open_volume_cow_branch(store, volume, branch_id, as_of)
+        let (router, admin) = self.block_plane()?;
+        router.open_volume_cow_branch(
+            volume,
+            contracts::block::BlockAdmin::shard(admin),
+            branch_id,
+            as_of,
+        )
     }
 
     pub fn replication_cluster(&self) -> Option<&Arc<ReplicationCluster>> {
@@ -455,8 +455,8 @@ impl AgentNode {
         if let Some(table_router) = self.data.table_router.take() {
             table_router.shutdown();
         }
+        drop(self.data.block_admin.take());
         drop(self.data.block_router.take());
-        drop(self.data.block_handle.take());
         drop(self.data.root_files.take());
         drop(self.data.catalog.take());
 

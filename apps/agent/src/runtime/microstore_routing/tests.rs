@@ -513,15 +513,15 @@ fn multidisk_batch_and_transact_write_span_shards_atomically() -> Result<()> {
 fn multidisk_block_admin_owner_and_import_route_to_non_primary_shard() -> Result<()> {
     let fx = MultiDiskFixture::open(3)?;
     let block_shard = ShardId(1);
-    let block_router = MicroStoreBlockRouter::new(
+    let block_router = Arc::new(MicroStoreBlockRouter::new(
         Arc::clone(&fx.router),
         MicroStoreBlockRouterConfig {
-            shard_id: block_shard,
             pool_id: fx.owner.raw_store().id(),
             cold: None,
             standalone_attachment_recovery: true,
         },
-    );
+    ));
+    let block_admin = block_router.stripe_admin(block_shard);
 
     let vol0 = fx.find_volume_id_for_shard(0, 0x10);
     let vol1 = fx.find_volume_id_for_shard(1, 0x20);
@@ -533,10 +533,10 @@ fn multidisk_block_admin_owner_and_import_route_to_non_primary_shard() -> Result
     };
     let cap = (SECTOR_BYTES * 8) as u64;
 
-    block_router.create(vol0, epoch, cap)?;
-    block_router.grant(vol0, epoch, att)?;
-    block_router.create(vol1, epoch, cap)?;
-    block_router.grant(vol1, epoch, att)?;
+    block_admin.create(vol0, epoch, cap)?;
+    block_admin.grant(vol0, epoch, att)?;
+    block_admin.create(vol1, epoch, cap)?;
+    block_admin.grant(vol1, epoch, att)?;
 
     let access1 = Access {
         volume: vol1,
@@ -583,9 +583,9 @@ fn multidisk_block_admin_owner_and_import_route_to_non_primary_shard() -> Result
         bytes: cap,
         attachment: att,
     };
-    let ticket = block_router.begin_import(import, false)?;
+    let ticket = block_admin.begin_import(import, false)?;
     let sector = [0x77u8; SECTOR_BYTES];
-    block_router.import_batch(
+    block_admin.import_batch(
         import,
         ticket.revision,
         1,
@@ -594,8 +594,8 @@ fn multidisk_block_admin_owner_and_import_route_to_non_primary_shard() -> Result
             data: Some(&sector),
         }],
     )?;
-    block_router.check_import(import, ticket.revision, 1)?;
-    block_router.publish_import(import, ticket.revision, 1)?;
+    block_admin.check_import(import, ticket.revision, 1)?;
+    block_admin.publish_import(import, ticket.revision, 1)?;
     assert!(pool::block::get_block_volume(&shards[2].store, Some(block_shard), vol_imp)?.is_some());
     assert!(pool::block::get_block_volume(&shards[0].store, Some(block_shard), vol_imp)?.is_none());
     Ok(())
@@ -1155,3 +1155,6 @@ fn multidisk_autorag_and_telemetry_aggregate_across_all_shards() -> Result<()> {
     assert!(telemetry.sample_once()?.flushed_1m > 0);
     Ok(())
 }
+
+#[path = "block_tests.rs"]
+mod block_tests;
