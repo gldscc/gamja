@@ -3,7 +3,9 @@
 
 pub mod codec;
 pub mod receive;
+mod refill;
 pub mod store;
+mod store_scan;
 mod timers;
 pub mod wheel;
 
@@ -23,13 +25,16 @@ use std::{
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
-use store::{CellDurableStore, dedup_key, msg_key, queue_hash};
+use store::{CellDurableStore, dedup_key};
 use tokio::sync::Notify;
 use wheel::{TimerKind, TimingWheel};
 
 pub const NUM_CELLS: usize = 16;
+/// Default maximum non-inflight resident message index entries kept in RAM per cell shard.
+pub const DEFAULT_MAX_RESIDENT_PER_CELL: usize = 256;
 const FIFO_DEDUP_WINDOW_MS: u64 = 300_000;
 const MAX_DEDUP_CAS_ATTEMPTS: usize = 16;
+pub(crate) const EXPIRED_DELETE_BATCH_SIZE: usize = 256;
 
 #[derive(Clone, Debug)]
 pub(crate) struct MsgIndex {
@@ -37,7 +42,7 @@ pub(crate) struct MsgIndex {
     pub(crate) state: MsgState,
     pub(crate) receipt_gen: u64,
     pub(crate) visibility_timer_id: Option<u64>,
-    pub(crate) retention_timer_id: Option<u64>,
+    pub(crate) visible_at_ms: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,6 +64,57 @@ pub(crate) struct CellShard {
     pub(crate) standard_ready: VecDeque<u64>,
     pub(crate) fifo_groups: HashMap<String, FifoGroupLane>,
     pub(crate) fifo_group_order: VecDeque<String>,
+    /// Lowest durable `seq` in this cell not currently loaded in `msgs`.
+    pub(crate) spill_cursor_seq: Option<u64>,
+    /// Lowest durable `seq` of an unloaded delayed message waiting for `earliest_spilled_delay_ms`.
+    pub(crate) delayed_retry_seq: Option<u64>,
+    /// Lowest `seq` spilled by concurrent sends while a refill scan is in flight.
+    pub(crate) pending_spill_seq: Option<u64>,
+    /// Single coalesced timer for the earliest spilled delayed message in this cell.
+    pub(crate) refill_timer_id: Option<u64>,
+    pub(crate) earliest_spilled_delay_ms: Option<u64>,
+}
+
+impl CellShard {
+    pub(crate) fn non_inflight_count(&self) -> usize {
+        self.msgs
+            .values()
+            .filter(|m| m.state != MsgState::Inflight)
+            .count()
+    }
+
+    pub(crate) fn record_spill(&mut self, seq: u64) {
+        self.spill_cursor_seq = Some(self.spill_cursor_seq.map_or(seq, |cur| cur.min(seq)));
+        self.pending_spill_seq = Some(self.pending_spill_seq.map_or(seq, |cur| cur.min(seq)));
+    }
+
+    pub(crate) fn record_delayed_retry(&mut self, seq: u64) {
+        self.delayed_retry_seq = Some(self.delayed_retry_seq.map_or(seq, |cur| cur.min(seq)));
+    }
+
+    pub(crate) fn has_due_delayed_retry(&self, now_ms: u64) -> bool {
+        self.delayed_retry_seq.is_some()
+            && self.earliest_spilled_delay_ms.is_none_or(|d| d <= now_ms)
+    }
+
+    pub(crate) fn promote_delayed_retry(&mut self) {
+        if let Some(seq) = self.delayed_retry_seq.take() {
+            self.spill_cursor_seq = Some(self.spill_cursor_seq.map_or(seq, |cur| cur.min(seq)));
+        }
+    }
+
+    /// Evict the latest-due resident `Delayed` entry back to durable KV so an immediately
+    /// visible message can enter the working set without exceeding `max_resident_per_cell`.
+    pub(crate) fn evict_delayed_for_ready(&mut self) -> Option<(u64, u64, Option<u64>)> {
+        let victim_seq = self
+            .msgs
+            .iter()
+            .filter(|(_, idx)| idx.state == MsgState::Delayed)
+            .max_by_key(|&(seq, idx)| (idx.visible_at_ms, *seq))
+            .map(|(&seq, _)| seq)?;
+        let idx = self.msgs.remove(&victim_seq)?;
+        Some((victim_seq, idx.visible_at_ms, idx.visibility_timer_id))
+    }
 }
 
 /// Sharded in-memory + durable cell runtime for a single SQS queue.
@@ -71,8 +127,9 @@ pub struct QueueRuntime {
     pub(crate) wheel_wake: Arc<Notify>,
     pub(crate) clock: Arc<dyn Clock>,
     pub waiters: Arc<Notify>,
-    next_seq: AtomicU64,
-    next_fifo_seq: AtomicU64,
+    pub(crate) max_resident_per_cell: usize,
+    pub(crate) next_seq: AtomicU64,
+    pub(crate) next_fifo_seq: AtomicU64,
     pub(crate) rr_cell: AtomicUsize,
     pub(crate) ready_count: AtomicUsize,
     pub(crate) inflight_count: AtomicUsize,
@@ -94,127 +151,18 @@ impl QueueRuntime {
         wheel_wake: Arc<Notify>,
         clock: Arc<dyn Clock>,
     ) -> SqsResult<Self> {
-        let qhash = queue_hash(&queue.pk);
-        let (msgs, dedups) = durable.scan_queue_records(&qhash)?;
-        let now = clock.now_ms();
-        let retention_ms = u64::from(queue.message_retention_period) * 1000;
-
-        let cells: Vec<Mutex<CellShard>> = (0..NUM_CELLS)
-            .map(|_| Mutex::new(CellShard::default()))
-            .collect();
-        let mut max_seq = 0u64;
-        let mut max_fifo_seq = 0u64;
-        let mut expired_keys = Vec::new();
-        let mut expired_ptrs = Vec::new();
-        let mut ready_cnt = 0usize;
-        let mut inflight_cnt = 0usize;
-        let mut delayed_cnt = 0usize;
-
-        for (dkey, drec) in dedups {
-            if drec.expires_at_ms <= now {
-                expired_keys.push(dkey);
-            }
-        }
-
-        let mut w = wheel.lock();
-        for mut msg in msgs {
-            max_seq = max_seq.max(msg.seq);
-            if let Some(ref seq_str) = msg.sequence_number
-                && let Ok(n) = seq_str.parse::<u64>()
-            {
-                max_fifo_seq = max_fifo_seq.max(n);
-            }
-            if msg.sent_ts_ms.saturating_add(retention_ms) <= now {
-                expired_keys.push(msg_key(&qhash, msg.cell, msg.seq));
-                expired_ptrs.push(msg.payload);
-                continue;
-            }
-            let cell_idx = (msg.cell as usize) % NUM_CELLS;
-            let mut shard = cells[cell_idx].lock();
-            let retention_timer_id = Some(w.schedule(
-                msg.sent_ts_ms.saturating_add(retention_ms),
-                queue.pk.clone(),
-                msg.cell,
-                msg.seq,
-                1,
-                TimerKind::RetentionExpire,
-            ));
-
-            let (state, vis_timer) = if msg.visible_at_ms <= now {
-                if msg.receive_count > 0 && msg.first_receive_ts_ms.is_some() {
-                    msg.visible_at_ms = now;
-                }
-                enqueue_ready_in_shard(&mut shard, queue.fifo, msg.seq, msg.group_id.as_deref());
-                ready_cnt += 1;
-                (MsgState::Ready, None)
-            } else if msg.receive_count == 0 {
-                let tid = w.schedule(
-                    msg.visible_at_ms,
-                    queue.pk.clone(),
-                    msg.cell,
-                    msg.seq,
-                    1,
-                    TimerKind::DelayPromote,
-                );
-                delayed_cnt += 1;
-                (MsgState::Delayed, Some(tid))
-            } else {
-                let tid = w.schedule(
-                    msg.visible_at_ms,
-                    queue.pk.clone(),
-                    msg.cell,
-                    msg.seq,
-                    1,
-                    TimerKind::VisibilityExpire,
-                );
-                if queue.fifo
-                    && let Some(ref g) = msg.group_id
-                {
-                    shard
-                        .fifo_groups
-                        .entry(g.clone())
-                        .or_default()
-                        .inflight_count += 1;
-                }
-                inflight_cnt += 1;
-                (MsgState::Inflight, Some(tid))
-            };
-            shard.msgs.insert(
-                msg.seq,
-                MsgIndex {
-                    group_id: msg.group_id,
-                    state,
-                    receipt_gen: 1,
-                    visibility_timer_id: vis_timer,
-                    retention_timer_id,
-                },
-            );
-        }
-        drop(w);
-
-        if !expired_keys.is_empty() {
-            let _ = durable.delete_keys_batch(&expired_keys);
-            for p in expired_ptrs {
-                durable.release_payload(&p);
-            }
-        }
-
-        Ok(Self {
-            pk: queue.pk.clone(),
-            qhash,
+        Self::open_with_resident_cap(
+            queue,
             durable,
-            cells,
             wheel,
             wheel_wake,
             clock,
-            waiters: Arc::new(Notify::new()),
-            next_seq: AtomicU64::new(max_seq.saturating_add(1)),
-            next_fifo_seq: AtomicU64::new(max_fifo_seq.saturating_add(1)),
-            rr_cell: AtomicUsize::new(0),
-            ready_count: AtomicUsize::new(ready_cnt),
-            inflight_count: AtomicUsize::new(inflight_cnt),
-            delayed_count: AtomicUsize::new(delayed_cnt),
-        })
+            DEFAULT_MAX_RESIDENT_PER_CELL,
+        )
+    }
+
+    pub fn resident_message_count(&self) -> usize {
+        self.cells.iter().map(|c| c.lock().msgs.len()).sum()
     }
 
     pub fn approximate_counts(&self) -> (usize, usize, usize) {
@@ -381,18 +329,53 @@ impl QueueRuntime {
 
             let _ = slab_guard.disarm_after_kv_commit();
 
-            let retention_ms = u64::from(queue.message_retention_period) * 1000;
-            let mut w = self.wheel.lock();
-            let retention_timer_id = Some(w.schedule(
-                now.saturating_add(retention_ms),
-                self.pk.clone(),
-                cell,
-                seq,
-                1,
-                TimerKind::RetentionExpire,
-            ));
-            let (state, vis_timer) = if delay_secs > 0 {
-                let tid = w.schedule(
+            let mut schedule_delay_timer = false;
+            let mut schedule_refill_at: Option<u64> = None;
+            let mut old_refill_timer: Option<u64> = None;
+            {
+                let mut shard = self.cells[cell_idx].lock();
+                if shard.spill_cursor_seq.is_none()
+                    && shard.non_inflight_count() < self.max_resident_per_cell
+                {
+                    let state = if delay_secs > 0 {
+                        schedule_delay_timer = true;
+                        self.delayed_count.fetch_add(1, Ordering::Relaxed);
+                        MsgState::Delayed
+                    } else {
+                        enqueue_ready_in_shard(&mut shard, queue.fifo, seq, group_id.as_deref());
+                        self.ready_count.fetch_add(1, Ordering::Relaxed);
+                        MsgState::Ready
+                    };
+                    shard.msgs.insert(
+                        seq,
+                        MsgIndex {
+                            group_id,
+                            state,
+                            receipt_gen: 1,
+                            visibility_timer_id: None,
+                            visible_at_ms,
+                        },
+                    );
+                } else {
+                    shard.record_spill(seq);
+                    if delay_secs > 0 {
+                        self.delayed_count.fetch_add(1, Ordering::Relaxed);
+                        let is_earlier = shard
+                            .earliest_spilled_delay_ms
+                            .is_none_or(|cur| visible_at_ms < cur);
+                        if is_earlier {
+                            shard.earliest_spilled_delay_ms = Some(visible_at_ms);
+                            old_refill_timer = shard.refill_timer_id.take();
+                            schedule_refill_at = Some(visible_at_ms);
+                        }
+                    } else {
+                        self.ready_count.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+
+            if schedule_delay_timer {
+                let tid = self.wheel.lock().schedule(
                     visible_at_ms,
                     self.pk.clone(),
                     cell,
@@ -400,36 +383,25 @@ impl QueueRuntime {
                     1,
                     TimerKind::DelayPromote,
                 );
-                (MsgState::Delayed, Some(tid))
-            } else {
-                (MsgState::Ready, None)
-            };
-            drop(w);
-
-            {
                 let mut shard = self.cells[cell_idx].lock();
-                if state == MsgState::Ready {
-                    enqueue_ready_in_shard(&mut shard, queue.fifo, seq, group_id.as_deref());
-                    self.ready_count.fetch_add(1, Ordering::Relaxed);
-                } else {
-                    self.delayed_count.fetch_add(1, Ordering::Relaxed);
+                if let Some(idx) = shard.msgs.get_mut(&seq) {
+                    idx.visibility_timer_id = Some(tid);
                 }
-                shard.msgs.insert(
-                    seq,
-                    MsgIndex {
-                        group_id,
-                        state,
-                        receipt_gen: 1,
-                        visibility_timer_id: vis_timer,
-                        retention_timer_id,
-                    },
-                );
+                self.wheel_wake.notify_one();
+            } else if let Some(deadline) = schedule_refill_at {
+                let mut w = self.wheel.lock();
+                if let Some(old) = old_refill_timer {
+                    w.cancel(old);
+                }
+                let tid = w.schedule(deadline, self.pk.clone(), cell, 0, 0, TimerKind::CellRefill);
+                drop(w);
+                self.cells[cell_idx].lock().refill_timer_id = Some(tid);
+                self.wheel_wake.notify_one();
             }
 
-            if state == MsgState::Ready {
+            if delay_secs == 0 {
                 self.waiters.notify_waiters();
             }
-            self.wheel_wake.notify_one();
 
             return Ok(SendMessageResp {
                 message_id,
@@ -462,13 +434,17 @@ impl QueueRuntime {
                 if let Some(t) = idx.visibility_timer_id {
                     timers.push(t);
                 }
-                if let Some(t) = idx.retention_timer_id {
-                    timers.push(t);
-                }
+            }
+            if let Some(t) = shard.refill_timer_id.take() {
+                timers.push(t);
             }
             shard.standard_ready.clear();
             shard.fifo_groups.clear();
             shard.fifo_group_order.clear();
+            shard.spill_cursor_seq = None;
+            shard.delayed_retry_seq = None;
+            shard.pending_spill_seq = None;
+            shard.earliest_spilled_delay_ms = None;
         }
         {
             let mut w = self.wheel.lock();
@@ -480,18 +456,7 @@ impl QueueRuntime {
         self.inflight_count.store(0, Ordering::Relaxed);
         self.delayed_count.store(0, Ordering::Relaxed);
 
-        let (msgs, dedups) = self.durable.scan_queue_records(&self.qhash)?;
-        let mut keys = Vec::with_capacity(msgs.len() + dedups.len());
-        for m in &msgs {
-            keys.push(msg_key(&self.qhash, m.cell, m.seq));
-        }
-        for (dk, _) in dedups {
-            keys.push(dk);
-        }
-        self.durable.delete_keys_batch(&keys)?;
-        for m in msgs {
-            self.durable.release_payload(&m.payload);
-        }
+        self.durable.purge_queue_records(&self.qhash)?;
         Ok(())
     }
 

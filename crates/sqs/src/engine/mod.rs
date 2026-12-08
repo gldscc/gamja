@@ -53,6 +53,9 @@ impl Default for SqsConfig {
     }
 }
 
+/// Maximum resident queue runtimes retained concurrently before evicting idle runtimes.
+pub const MAX_RESIDENT_QUEUES: usize = 256;
+
 /// Complete Gamja SQS storage-side engine.
 pub struct SqsEngine {
     pub(crate) config: SqsConfig,
@@ -198,11 +201,31 @@ impl SqsEngine {
             Arc::clone(&self.wheel_wake),
             Arc::clone(&self.clock),
         )?);
-        let mut guard = self.runtimes.lock();
-        let entry = guard
-            .entry(queue.pk.clone())
-            .or_insert_with(|| Arc::clone(&rt));
-        Ok(Arc::clone(entry))
+        let mut evicted: Vec<Arc<QueueRuntime>> = Vec::new();
+        let out = {
+            let mut guard = self.runtimes.lock();
+            if guard.len() >= MAX_RESIDENT_QUEUES && !guard.contains_key(&queue.pk) {
+                let idle_keys: Vec<String> = guard
+                    .iter()
+                    .filter(|(_, r)| r.approximate_counts().1 == 0 && Arc::strong_count(r) == 1)
+                    .take((guard.len() + 1).saturating_sub(MAX_RESIDENT_QUEUES))
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for k in idle_keys {
+                    if let Some(old) = guard.remove(&k) {
+                        evicted.push(old);
+                    }
+                }
+            }
+            let entry = guard
+                .entry(queue.pk.clone())
+                .or_insert_with(|| Arc::clone(&rt));
+            Arc::clone(entry)
+        };
+        for old in evicted {
+            old.cancel_all_timers();
+        }
+        Ok(out)
     }
 
     pub(crate) fn resolve_queue(

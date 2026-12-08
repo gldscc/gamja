@@ -1,6 +1,7 @@
 //! `:5432` PostgreSQL v3 `pgwire` TCP listener with optional TLS (`SSLRequest`) upgrade.
 
 pub mod auth_flow;
+pub mod backend_buf;
 pub mod codec;
 pub mod extended;
 pub mod preauth;

@@ -565,3 +565,112 @@ async fn copy_object_rejects_control_separator_in_copy_source_before_routing() {
         );
     }
 }
+
+#[tokio::test]
+async fn sse_kms_copy_allows_exact_plaintext_limit_and_rejects_above_limit() {
+    struct StaticTestKms;
+    #[async_trait::async_trait]
+    impl crate::kms::SseKmsPort for StaticTestKms {
+        async fn generate_data_key(
+            &self,
+            key_id: Option<&str>,
+            _ctx: &BTreeMap<String, String>,
+        ) -> Result<crate::kms::GeneratedDataKey> {
+            Ok(crate::kms::GeneratedDataKey {
+                key_id: key_id.unwrap_or("key-copy").to_owned(),
+                plaintext: zeroize::Zeroizing::new(vec![0x5a; 32]),
+                ciphertext_blob: vec![0xa5; 32],
+            })
+        }
+        async fn decrypt(
+            &self,
+            _key_id: Option<&str>,
+            _blob: &[u8],
+            _ctx: &BTreeMap<String, String>,
+        ) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+            Ok(zeroize::Zeroizing::new(vec![0x5a; 32]))
+        }
+    }
+
+    let limit = (crate::kms::SSE_KMS_CHUNK_BYTES + 128) as u64;
+    let store = Arc::new(CountingCloneStore::new(false, 1024));
+    let mut cfg = Config::new(
+        crate::test_support::in_memory_persistent_state(),
+        crate::test_support::StaticBucketDirectory::new([("bucket-a", DatasetId(1))]),
+    );
+    cfg.security.credential_provider =
+        Some(crate::test_support::AllowAllTestProvider::arc("ak", "sk"));
+    cfg.security.sse_kms = Some(Arc::new(StaticTestKms));
+    cfg.limits.max_object_bytes = limit;
+    let gw = Gateway::new(store.clone(), cfg).unwrap();
+
+    let spec = crate::kms::SseKmsRequestSpec {
+        key_id: Some("key-copy".into()),
+        context: BTreeMap::new(),
+    };
+    let exact_plain = vec![0x33u8; limit as usize];
+    let (cipher, sse_meta) = crate::kms::encrypt_sse_kms_payload(
+        &StaticTestKms,
+        "bucket-a",
+        "exact.bin",
+        &spec,
+        exact_plain.clone(),
+    )
+    .await
+    .unwrap();
+    assert!(cipher.len() as u64 > limit);
+    let mut meta = sample_meta(&exact_plain);
+    meta.sse_kms = Some(sse_meta);
+    store.seed(DatasetId(1), "exact.bin", &cipher, &meta);
+
+    let copy = CopyObjectInput::builder()
+        .bucket("bucket-a".into())
+        .key("copied.bin".into())
+        .copy_source(CopySource::Bucket {
+            bucket: "bucket-a".into(),
+            key: "exact.bin".into(),
+            version_id: None,
+        })
+        .build()
+        .unwrap();
+    gw.copy_object(copy_req(copy)).await.unwrap();
+    let (dst_info, dst_cipher) = store.read_stored(DatasetId(1), "copied.bin");
+    let dst_sse = read_meta(&dst_info).unwrap().sse_kms.unwrap();
+    let decrypted = crate::kms::decrypt_sse_kms_payload(
+        &StaticTestKms,
+        "bucket-a",
+        "copied.bin",
+        &dst_sse,
+        &dst_cipher,
+    )
+    .await
+    .unwrap();
+    assert_eq!(&*decrypted, &exact_plain);
+
+    // Source whose plaintext exceeds max_object_bytes by 1 byte must be rejected.
+    let over_plain = vec![0x44u8; (limit + 1) as usize];
+    let mut over_meta = sample_meta(&over_plain);
+    let (over_cipher, over_sse) = crate::kms::encrypt_sse_kms_payload(
+        &StaticTestKms,
+        "bucket-a",
+        "over.bin",
+        &spec,
+        over_plain,
+    )
+    .await
+    .unwrap();
+    over_meta.sse_kms = Some(over_sse);
+    store.seed(DatasetId(1), "over.bin", &over_cipher, &over_meta);
+    let over_copy = CopyObjectInput::builder()
+        .bucket("bucket-a".into())
+        .key("over-dst.bin".into())
+        .copy_source(CopySource::Bucket {
+            bucket: "bucket-a".into(),
+            key: "over.bin".into(),
+            version_id: None,
+        })
+        .build()
+        .unwrap();
+    let err = gw.copy_object(copy_req(over_copy)).await.unwrap_err();
+    assert_eq!(err.code(), &s3s::S3ErrorCode::EntityTooLarge);
+}
