@@ -417,3 +417,15 @@ fn branch_context_validation_and_mapper_vector_isolation() {
         Duration::from_secs(5),
     );
 }
+
+#[test]
+fn live_table_backend_branch_adapter_has_zero_request_clones() {
+    let src = include_str!("branch.rs");
+    let (_, impl_block) = src
+        .split_once("impl TableBranchPort for LiveTableBackend")
+        .expect("LiveTableBackend TableBranchPort impl must exist");
+    assert!(
+        !impl_block.contains(".clone()"),
+        "LiveTableBackend branch RPC adapters must borrow requests via BranchTableRpcReqRef without cloning"
+    );
+}

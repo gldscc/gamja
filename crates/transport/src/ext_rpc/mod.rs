@@ -16,7 +16,7 @@ use contracts::{
     rpc_wire::{MAX_EXT_RPC_WIRE_BYTES, decode_rpc_wire, encode_rpc_wire},
     security_shield::{QuarantinedPrincipal, ShieldPolicy, ShieldStatusReply},
     table::{
-        BranchTableRpcReq, BranchTableRpcResp, PATH_BRANCH_TABLE_CALL,
+        BranchTableRpcReqRef, BranchTableRpcResp, PATH_BRANCH_TABLE_CALL,
         decode_branch_table_rpc_resp, encode_branch_table_rpc_req,
     },
 };
@@ -193,12 +193,13 @@ impl BranchTableClient {
         }
     }
 
-    pub fn call(&self, req: &BranchTableRpcReq) -> Result<BranchTableRpcResp> {
+    pub fn call<'a>(&self, req: impl Into<BranchTableRpcReqRef<'a>>) -> Result<BranchTableRpcResp> {
+        let req = req.into();
         binary_call(
             &self.target,
             PATH_BRANCH_TABLE_CALL,
-            req,
-            encode_branch_table_rpc_req,
+            &req,
+            |r| encode_branch_table_rpc_req(*r),
             decode_branch_table_rpc_resp,
         )
     }
