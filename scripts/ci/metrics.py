@@ -9,13 +9,14 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 import json
 import math
 import os
 from pathlib import Path
 import sys
 import tempfile
-from typing import Any
+from typing import Any, Union
 
 _SCRIPT_DIR = Path(__file__).resolve().parent
 if str(_SCRIPT_DIR) not in sys.path:
@@ -29,29 +30,53 @@ NO_BASELINE_NOTE = "No main baseline cached yet — this PR establishes/awaits t
 MIB = 1024 * 1024
 KIB = 1024
 
-DEFAULT_RSS_WARN_PCT = 5.0
-DEFAULT_ALLOC_WARN_PCT = 10.0
-DEFAULT_BINARY_WARN_PCT = 5.0
+DEFAULT_RSS_WARN_PCT = Decimal("5.0")
+DEFAULT_ALLOC_WARN_PCT = Decimal("10.0")
+DEFAULT_BINARY_WARN_PCT = Decimal("5.0")
+
+ThresholdValue = Union[Decimal, int, float, str]
 
 
 class MetricsError(ValueError):
     """Fail-closed validation or I/O error raised by metrics subcommands."""
 
 
+def _to_decimal(value: ThresholdValue, name: str) -> Decimal:
+    if isinstance(value, bool):
+        raise MetricsError(f"{name} must be a finite number >= 0.0, got {value!r}")
+    if isinstance(value, Decimal):
+        dec = value
+    elif isinstance(value, (int, float)):
+        if not math.isfinite(value):
+            raise MetricsError(f"{name} must be a finite number >= 0.0, got {value!r}")
+        dec = Decimal(str(value))
+    elif isinstance(value, str):
+        try:
+            dec = Decimal(value.strip())
+        except InvalidOperation as exc:
+            raise MetricsError(f"{name} must be a finite number >= 0.0, got {value!r}") from exc
+    else:
+        raise MetricsError(f"{name} must be a finite number >= 0.0, got {value!r}")
+    if not dec.is_finite() or dec < Decimal(0):
+        raise MetricsError(f"{name} must be a finite number >= 0.0, got {value!r}")
+    return dec
+
+
 @dataclass(frozen=True)
 class Thresholds:
-    rss_warn_pct: float = DEFAULT_RSS_WARN_PCT
-    alloc_warn_pct: float = DEFAULT_ALLOC_WARN_PCT
-    binary_warn_pct: float = DEFAULT_BINARY_WARN_PCT
+    rss_warn_pct: ThresholdValue = DEFAULT_RSS_WARN_PCT
+    alloc_warn_pct: ThresholdValue = DEFAULT_ALLOC_WARN_PCT
+    binary_warn_pct: ThresholdValue = DEFAULT_BINARY_WARN_PCT
+
+    def normalized(self) -> tuple[Decimal, Decimal, Decimal]:
+        return (
+            _to_decimal(self.rss_warn_pct, "--rss-warn-pct"),
+            _to_decimal(self.alloc_warn_pct, "--alloc-warn-pct"),
+            _to_decimal(self.binary_warn_pct, "--binary-warn-pct"),
+        )
 
     def validate(self) -> None:
-        for name, value in (
-            ("--rss-warn-pct", self.rss_warn_pct),
-            ("--alloc-warn-pct", self.alloc_warn_pct),
-            ("--binary-warn-pct", self.binary_warn_pct),
-        ):
-            if not math.isfinite(value) or value < 0.0:
-                raise MetricsError(f"{name} must be a finite number >= 0.0, got {value!r}")
+        self.normalized()
 
 
 @dataclass(frozen=True)
@@ -349,19 +374,21 @@ def load_optional_baseline(baseline_path: Path | None) -> dict[str, Any] | None:
 
 
 def compute_delta(
-    current: int | None, baseline: int | None, warn_pct: float | None
+    current: int | None, baseline: int | None, warn_pct: ThresholdValue | None
 ) -> DeltaResult:
-    """Compute signed delta, percentage delta, and regression/improvement flags."""
+    """Compute signed delta, percentage delta, and exact-arithmetic regression/improvement flags."""
     if current is None or baseline is None:
         return DeltaResult(diff=None, pct=None, regressed=False, improved=False)
+    warn_dec = _to_decimal(warn_pct, "warn_pct") if warn_pct is not None else None
     diff = current - baseline
     if baseline == 0:
         if current == 0:
             return DeltaResult(diff=0, pct=0.0, regressed=False, improved=False)
-        regressed = warn_pct is not None
+        regressed = warn_dec is not None
         return DeltaResult(diff=diff, pct=math.inf, regressed=regressed, improved=False)
     pct = (diff / baseline) * 100.0
-    regressed = warn_pct is not None and pct > warn_pct
+    # Exact rational comparison: (diff / baseline) * 100 > warn_dec  <=>  diff * 100 > baseline * warn_dec
+    regressed = warn_dec is not None and Decimal(diff * 100) > Decimal(baseline) * warn_dec
     improved = diff < 0
     return DeltaResult(diff=diff, pct=pct, regressed=regressed, improved=improved)
 
@@ -427,21 +454,31 @@ def format_inline_delta(
     current: int | None,
     baseline: int | None,
     *,
-    warn_pct: float | None,
+    warn_pct: ThresholdValue | None,
     is_bytes: bool,
 ) -> tuple[str, bool]:
     val_str = format_bytes(current) if is_bytes else (f"{current:,}" if current is not None else "N/A")
     if baseline is None:
         return f"{val_str} (new)", False
     delta = compute_delta(current, baseline, warn_pct)
+    if delta.diff is None:
+        return f"{val_str} (N/A)", False
+    abs_delta_str = format_signed_bytes(delta.diff) if is_bytes else format_signed_int(delta.diff)
     pct_str = format_pct(delta.pct)
     marker = " ⚠️" if delta.regressed else (" ✅" if delta.improved else "")
-    return f"{val_str} ({pct_str}{marker})", delta.regressed
+    return f"{val_str} ({abs_delta_str}, {pct_str}{marker})", delta.regressed
 
 
-def _sum_scenarios(snapshot: dict[str, Any]) -> tuple[int, int]:
-    total_alloc_bytes = sum(s["alloc_bytes"] for s in snapshot["scenarios"])
-    total_alloc_count = sum(s["alloc_count"] for s in snapshot["scenarios"])
+def _sum_scenarios(
+    snapshot: dict[str, Any], allowed_names: set[str] | None = None
+) -> tuple[int, int]:
+    selected = (
+        snapshot["scenarios"]
+        if allowed_names is None
+        else [s for s in snapshot["scenarios"] if s["name"] in allowed_names]
+    )
+    total_alloc_bytes = sum(s["alloc_bytes"] for s in selected)
+    total_alloc_count = sum(s["alloc_count"] for s in selected)
     return total_alloc_bytes, total_alloc_count
 
 
@@ -505,41 +542,79 @@ def _render_comparison_report(
     baseline: dict[str, Any],
     thresholds: Thresholds,
 ) -> tuple[str, list[str]]:
+    rss_warn, alloc_warn, binary_warn = thresholds.normalized()
     regressions: list[str] = []
 
-    cur_alloc_bytes, cur_alloc_count = _sum_scenarios(current)
-    base_alloc_bytes, base_alloc_count = _sum_scenarios(baseline)
+    cur_scenarios = {s["name"]: s for s in current["scenarios"]}
+    base_scenarios = {s["name"]: s for s in baseline["scenarios"]}
+
+    comparable_names: set[str] = set()
+    added_names: list[str] = []
+    removed_names: list[str] = []
+    ops_changed: list[tuple[str, int, int]] = []
+
+    for scenario in current["scenarios"]:
+        name = scenario["name"]
+        base_s = base_scenarios.get(name)
+        if base_s is None:
+            added_names.append(name)
+        elif scenario["ops"] != base_s["ops"]:
+            ops_changed.append((name, base_s["ops"], scenario["ops"]))
+        else:
+            comparable_names.add(name)
+
+    for scenario in baseline["scenarios"]:
+        name = scenario["name"]
+        if name not in cur_scenarios:
+            removed_names.append(name)
+
+    has_workload_changes = bool(added_names or removed_names or ops_changed)
+    if comparable_names:
+        cur_alloc_bytes: int | None
+        cur_alloc_count: int | None
+        base_alloc_bytes: int | None
+        base_alloc_count: int | None
+        cur_alloc_bytes, cur_alloc_count = _sum_scenarios(current, comparable_names)
+        base_alloc_bytes, base_alloc_count = _sum_scenarios(baseline, comparable_names)
+    else:
+        cur_alloc_bytes = cur_alloc_count = None
+        base_alloc_bytes = base_alloc_count = None
+
+    comparable_suffix = (
+        f" ({len(comparable_names)} comparable)" if has_workload_changes else ""
+    )
+
     cur_bins: dict[str, dict[str, Any]] = current["binaries"]["items"]
     base_bins: dict[str, dict[str, Any]] = baseline["binaries"]["items"]
     bin_count = len(cur_bins)
 
-    kpi_specs = [
+    kpi_specs: list[tuple[str, int | None, int | None, Decimal | None, str]] = [
         (
             "Process Peak RSS (`VmHWM`)",
             current["process"]["os_peak_rss_bytes"],
             baseline["process"]["os_peak_rss_bytes"],
-            thresholds.rss_warn_pct,
+            rss_warn,
             "mib",
         ),
         (
-            "Total Hot-Path Alloc Bytes",
+            f"Total Hot-Path Alloc Bytes{comparable_suffix}",
             cur_alloc_bytes,
             base_alloc_bytes,
-            thresholds.alloc_warn_pct,
+            alloc_warn,
             "bytes",
         ),
         (
-            "Total Hot-Path Alloc Count",
+            f"Total Hot-Path Alloc Count{comparable_suffix}",
             cur_alloc_count,
             base_alloc_count,
-            thresholds.alloc_warn_pct,
+            alloc_warn,
             "int",
         ),
         (
             f"Total MSA Binary Size ({bin_count} bins)",
             current["binaries"]["total_binary_bytes"],
             baseline["binaries"]["total_binary_bytes"],
-            thresholds.binary_warn_pct,
+            binary_warn,
             "mib",
         ),
         (
@@ -554,7 +629,7 @@ def _render_comparison_report(
     kpi_rows: list[str] = []
     for label, cur_val, base_val, warn_pct, unit in kpi_specs:
         delta = compute_delta(cur_val, base_val, warn_pct)
-        if delta.regressed:
+        if delta.regressed and warn_pct is not None:
             regressions.append(f"{label}: {format_pct(delta.pct)} (> +{warn_pct:.1f}%)")
         if unit == "mib":
             cur_s = format_mib(cur_val)
@@ -582,27 +657,44 @@ def _render_comparison_report(
             )
         kpi_rows.append(f"| {label} | {cur_s} | {base_s} | {diff_s} | {format_status(delta)} |")
 
-    base_scenarios = {s["name"]: s for s in baseline["scenarios"]}
     scenario_rows: list[str] = []
     for scenario in current["scenarios"]:
         name = scenario["name"]
         base_s = base_scenarios.get(name)
+        if base_s is not None and scenario["ops"] != base_s["ops"]:
+            ab_cell = (
+                f"{format_bytes(scenario['alloc_bytes'])} "
+                f"(base {format_bytes(base_s['alloc_bytes'])}, incomparable)"
+            )
+            ac_cell = (
+                f"{scenario['alloc_count']:,} "
+                f"(base {base_s['alloc_count']:,}, incomparable)"
+            )
+            pl_cell = (
+                f"{format_bytes(scenario['peak_live_bytes'])} "
+                f"(base {format_bytes(base_s['peak_live_bytes'])}, incomparable)"
+            )
+            scenario_rows.append(
+                f"| `{name}` (ops {base_s['ops']:,} → {scenario['ops']:,}) | {ab_cell} | {ac_cell} | {pl_cell} |"
+            )
+            continue
+
         ab_cell, ab_reg = format_inline_delta(
             scenario["alloc_bytes"],
             base_s["alloc_bytes"] if base_s else None,
-            warn_pct=thresholds.alloc_warn_pct,
+            warn_pct=alloc_warn,
             is_bytes=True,
         )
         ac_cell, ac_reg = format_inline_delta(
             scenario["alloc_count"],
             base_s["alloc_count"] if base_s else None,
-            warn_pct=thresholds.alloc_warn_pct,
+            warn_pct=alloc_warn,
             is_bytes=False,
         )
         pl_cell, pl_reg = format_inline_delta(
             scenario["peak_live_bytes"],
             base_s["peak_live_bytes"] if base_s else None,
-            warn_pct=thresholds.alloc_warn_pct,
+            warn_pct=alloc_warn,
             is_bytes=True,
         )
         if ab_reg:
@@ -613,6 +705,15 @@ def _render_comparison_report(
             regressions.append(f"scenario.{name}.peak_live_bytes")
         scenario_rows.append(f"| `{name}` | {ab_cell} | {ac_cell} | {pl_cell} |")
 
+    for name in removed_names:
+        base_s = base_scenarios[name]
+        scenario_rows.append(
+            f"| `{name}` (removed) "
+            f"| removed (was {format_bytes(base_s['alloc_bytes'])}) "
+            f"| removed (was {base_s['alloc_count']:,}) "
+            f"| removed (was {format_bytes(base_s['peak_live_bytes'])}) |"
+        )
+
     binary_rows: list[str] = []
     binary_regressions = 0
     for name, info in cur_bins.items():
@@ -622,11 +723,11 @@ def _render_comparison_report(
             binary_rows.append(f"| `{name}` | {format_mib(cur_b)} | N/A | new | — |")
             continue
         base_b = base_info["bytes"]
-        delta = compute_delta(cur_b, base_b, thresholds.binary_warn_pct)
+        delta = compute_delta(cur_b, base_b, binary_warn)
         if delta.regressed:
             binary_regressions += 1
             regressions.append(
-                f"binary.{name}: {format_pct(delta.pct)} (> +{thresholds.binary_warn_pct:.1f}%)"
+                f"binary.{name}: {format_pct(delta.pct)} (> +{binary_warn:.1f}%)"
             )
         diff_s = (
             f"{format_signed_mib(delta.diff)} ({format_pct(delta.pct)})"
@@ -640,21 +741,32 @@ def _render_comparison_report(
     if regressions:
         banner = (
             f"> ⚠️ **{len(regressions)} metric(s) exceeded warning thresholds** "
-            f"(RSS > +{thresholds.rss_warn_pct:.1f}%, "
-            f"Alloc > +{thresholds.alloc_warn_pct:.1f}%, "
-            f"Binary > +{thresholds.binary_warn_pct:.1f}%)."
+            f"(RSS > +{rss_warn:.1f}%, "
+            f"Alloc > +{alloc_warn:.1f}%, "
+            f"Binary > +{binary_warn:.1f}%)."
         )
     else:
         banner = (
             f"> ✅ All tracked metrics are within warning thresholds "
-            f"(RSS ≤ +{thresholds.rss_warn_pct:.1f}%, "
-            f"Alloc ≤ +{thresholds.alloc_warn_pct:.1f}%, "
-            f"Binary ≤ +{thresholds.binary_warn_pct:.1f}%)."
+            f"(RSS ≤ +{rss_warn:.1f}%, "
+            f"Alloc ≤ +{alloc_warn:.1f}%, "
+            f"Binary ≤ +{binary_warn:.1f}%)."
+        )
+
+    workload_notes: list[str] = []
+    if added_names:
+        workload_notes.append("added: " + ", ".join(f"`{n}`" for n in added_names))
+    if removed_names:
+        workload_notes.append("removed: " + ", ".join(f"`{n}`" for n in removed_names))
+    if ops_changed:
+        workload_notes.append(
+            "ops changed: "
+            + ", ".join(f"`{n}` ({old:,} → {new:,})" for n, old, new in ops_changed)
         )
 
     details_summary = f"MSA Binary Size Breakdown ({bin_count} binaries)"
     if binary_regressions:
-        details_summary += f" — ⚠️ {binary_regressions} over +{thresholds.binary_warn_pct:.1f}%"
+        details_summary += f" — ⚠️ {binary_regressions} over +{binary_warn:.1f}%"
 
     lines = [
         STICKY_MARKER,
@@ -663,29 +775,42 @@ def _render_comparison_report(
         f"Commit: `{_short_sha(current['commit'])}` vs baseline `{_short_sha(baseline['commit'])}`",
         "",
         banner,
-        "",
-        "### Summary KPIs",
-        "",
-        "| Metric | Current | Baseline | Delta | Status |",
-        "| --- | ---: | ---: | ---: | :---: |",
-        *kpi_rows,
-        "",
-        "### Hot-Path Breakdown",
-        "",
-        "| Scenario | Alloc Bytes | Alloc Count | Peak Live Bytes |",
-        "| --- | ---: | ---: | ---: |",
-        *scenario_rows,
-        "",
-        "<details>",
-        f"<summary>{details_summary}</summary>",
-        "",
-        "| Binary | Current | Baseline | Delta | Status |",
-        "| --- | ---: | ---: | ---: | :---: |",
-        *binary_rows,
-        "",
-        "</details>",
-        "",
     ]
+    if workload_notes:
+        lines.extend(
+            [
+                "",
+                "> ℹ️ Workload changes excluded from aggregate & regression deltas: "
+                + "; ".join(workload_notes)
+                + ".",
+            ]
+        )
+    lines.extend(
+        [
+            "",
+            "### Summary KPIs",
+            "",
+            "| Metric | Current | Baseline | Delta | Status |",
+            "| --- | ---: | ---: | ---: | :---: |",
+            *kpi_rows,
+            "",
+            "### Hot-Path Breakdown",
+            "",
+            "| Scenario | Alloc Bytes | Alloc Count | Peak Live Bytes |",
+            "| --- | ---: | ---: | ---: |",
+            *scenario_rows,
+            "",
+            "<details>",
+            f"<summary>{details_summary}</summary>",
+            "",
+            "| Binary | Current | Baseline | Delta | Status |",
+            "| --- | ---: | ---: | ---: | :---: |",
+            *binary_rows,
+            "",
+            "</details>",
+            "",
+        ]
+    )
     return "\n".join(lines), regressions
 
 
@@ -743,20 +868,20 @@ def build_parser() -> argparse.ArgumentParser:
     )
     compare_p.add_argument(
         "--rss-warn-pct",
-        type=float,
-        default=DEFAULT_RSS_WARN_PCT,
+        type=str,
+        default=str(DEFAULT_RSS_WARN_PCT),
         help=f"Warning threshold %% for Process Peak RSS (default: {DEFAULT_RSS_WARN_PCT})",
     )
     compare_p.add_argument(
         "--alloc-warn-pct",
-        type=float,
-        default=DEFAULT_ALLOC_WARN_PCT,
+        type=str,
+        default=str(DEFAULT_ALLOC_WARN_PCT),
         help=f"Warning threshold %% for hot-path allocations (default: {DEFAULT_ALLOC_WARN_PCT})",
     )
     compare_p.add_argument(
         "--binary-warn-pct",
-        type=float,
-        default=DEFAULT_BINARY_WARN_PCT,
+        type=str,
+        default=str(DEFAULT_BINARY_WARN_PCT),
         help=f"Warning threshold %% for MSA binary sizes (default: {DEFAULT_BINARY_WARN_PCT})",
     )
     compare_p.add_argument(

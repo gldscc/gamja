@@ -323,6 +323,11 @@ class CompareMetricsTests(unittest.TestCase):
             self.assertIn("⚠️", report)
             self.assertIn("+12.5%", report)
             self.assertIn("+20.0%", report)
+            # Per-scenario cells must include signed absolute AND percentage deltas for all 3 metrics.
+            self.assertIn(
+                "| `codec` | 307.20 KiB (+51.20 KiB, +20.0% ⚠️) | 1,440 (+240, +20.0% ⚠️) | 19.20 KiB (+3.20 KiB, +20.0% ⚠️) |",
+                report,
+            )
             self.assertIn("`gamja-gw-s3`", report)
             self.assertIn("1 over +5.0%", report)
             self.assertIn("+3 (+3.0%)", report)
@@ -376,6 +381,10 @@ class CompareMetricsTests(unittest.TestCase):
             self.assertIn("✅", report_imp)
             self.assertIn("-10.0%", report_imp)
             self.assertIn("-15.0%", report_imp)
+            self.assertIn(
+                "| `codec` | 217.60 KiB (-38.40 KiB, -15.0% ✅) | 1,020 (-180, -15.0% ✅) | 13.60 KiB (-2.40 KiB, -15.0% ✅) |",
+                report_imp,
+            )
 
             report_same, reg_same = metrics.compare_metrics(
                 current_path=baseline_path,
@@ -386,6 +395,10 @@ class CompareMetricsTests(unittest.TestCase):
             self.assertEqual(reg_same, [])
             self.assertNotIn("⚠️", report_same)
             self.assertIn("0.0%", report_same)
+            self.assertIn(
+                "| `codec` | 256.00 KiB (0 B, 0.0%) | 1,200 (0, 0.0%) | 16.00 KiB (0 B, 0.0%) |",
+                report_same,
+            )
 
     def test_compare_handles_null_rss_and_zero_baseline_and_new_scenario(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -431,6 +444,124 @@ class CompareMetricsTests(unittest.TestCase):
             self.assertFalse(exact.regressed)
             above = metrics.compute_delta(106, 100, 5.0)
             self.assertTrue(above.regressed)
+
+    def test_compare_exact_threshold_boundary_107_vs_100_at_7_pct(self) -> None:
+        # In IEEE-754 float: (107 - 100) / 100 * 100 == 7.000000000000001 > 7.0.
+        # Exact arithmetic must treat 107 vs 100 at 7.0% as NOT regressed and 108 vs 100 as regressed.
+        self.assertFalse(metrics.compute_delta(107, 100, "7.0").regressed)
+        self.assertFalse(metrics.compute_delta(107, 100, 7.0).regressed)
+        self.assertTrue(metrics.compute_delta(108, 100, "7.0").regressed)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base_path = self._collect_snapshot(
+                root, "base", commit="aaaa0000", os_peak_rss_bytes=100
+            )
+            exact_doc = json.loads(base_path.read_text(encoding="utf-8"))
+            exact_doc["commit"] = "bbbb1111"
+            exact_doc["process"]["os_peak_rss_bytes"] = 107
+            exact_doc["scenarios"][0]["alloc_count"] = 100
+            base_doc = json.loads(base_path.read_text(encoding="utf-8"))
+            base_doc["scenarios"][0]["alloc_count"] = 100
+            base_path.write_text(json.dumps(base_doc), encoding="utf-8")
+            exact_doc["scenarios"][0]["alloc_count"] = 107
+            exact_path = root / "exact.json"
+            exact_path.write_text(json.dumps(exact_doc), encoding="utf-8")
+
+            buf_exact = io.StringIO()
+            with patch("sys.stdout", buf_exact):
+                rc_exact = metrics.main(
+                    [
+                        "compare",
+                        "--current",
+                        str(exact_path),
+                        "--baseline",
+                        str(base_path),
+                        "--rss-warn-pct",
+                        "7.0",
+                        "--alloc-warn-pct",
+                        "7.0",
+                        "--binary-warn-pct",
+                        "7.0",
+                        "--fail-on-regression",
+                    ]
+                )
+            self.assertEqual(rc_exact, 0)
+            self.assertNotIn("⚠️", buf_exact.getvalue())
+
+            breach_doc = copy.deepcopy(exact_doc)
+            breach_doc["process"]["os_peak_rss_bytes"] = 108
+            breach_path = root / "breach.json"
+            breach_path.write_text(json.dumps(breach_doc), encoding="utf-8")
+
+            buf_breach = io.StringIO()
+            with patch("sys.stdout", buf_breach):
+                rc_breach = metrics.main(
+                    [
+                        "compare",
+                        "--current",
+                        str(breach_path),
+                        "--baseline",
+                        str(base_path),
+                        "--rss-warn-pct",
+                        "7.0",
+                        "--alloc-warn-pct",
+                        "7.0",
+                        "--binary-warn-pct",
+                        "7.0",
+                        "--fail-on-regression",
+                    ]
+                )
+            self.assertEqual(rc_breach, 1)
+            self.assertIn("⚠️", buf_breach.getvalue())
+
+    def test_compare_excludes_removed_and_ops_changed_scenarios_from_verdicts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base_path = self._collect_snapshot(root, "base", commit="1111aaaa")
+            cur_doc = json.loads(base_path.read_text(encoding="utf-8"))
+            cur_doc["commit"] = "2222bbbb"
+
+            # Remove `rdb` scenario (previously would lower whole-suite total and falsely show ✅).
+            cur_doc["scenarios"] = [s for s in cur_doc["scenarios"] if s["name"] != "rdb"]
+            # Double `codec` ops and allocs (previously would falsely trigger ⚠️ regression).
+            for scenario in cur_doc["scenarios"]:
+                if scenario["name"] == "codec":
+                    scenario["ops"] *= 2
+                    scenario["alloc_bytes"] *= 2
+                    scenario["alloc_count"] *= 2
+                    scenario["peak_live_bytes"] *= 2
+            cur_path = root / "cur.json"
+            cur_path.write_text(json.dumps(cur_doc), encoding="utf-8")
+
+            buf = io.StringIO()
+            with patch("sys.stdout", buf):
+                rc = metrics.main(
+                    [
+                        "compare",
+                        "--current",
+                        str(cur_path),
+                        "--baseline",
+                        str(base_path),
+                        "--fail-on-regression",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            report = buf.getvalue()
+            # Neither removed scenario nor ops-changed scenario triggers ⚠️ or false improvement on totals.
+            self.assertNotIn("⚠️", report)
+            self.assertIn("removed: `rdb`", report)
+            self.assertIn("ops changed: `codec` (1,000 → 2,000)", report)
+            self.assertIn("Total Hot-Path Alloc Bytes (4 comparable)", report)
+            self.assertIn("Total Hot-Path Alloc Count (4 comparable)", report)
+            self.assertIn("| `rdb` (removed) | removed (was 768.00 KiB) | removed (was 2,600) | removed (was 48.00 KiB) |", report)
+            self.assertIn("| `codec` (ops 1,000 → 2,000) |", report)
+            self.assertIn("incomparable", report)
+            # Comparable totals remain 0.0% (no false ✅ improvement from dropping rdb).
+            for line in report.splitlines():
+                if line.startswith("| Total Hot-Path Alloc "):
+                    self.assertIn("(0.0%)", line)
+                    self.assertNotIn("✅", line)
 
     def test_compare_fails_closed_on_corrupt_baseline_or_invalid_threshold(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
