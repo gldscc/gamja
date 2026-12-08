@@ -19,6 +19,7 @@ use std::{fs::File, io, path::Path};
 
 pub(crate) const DIRECT_ALIGN: usize = PAGE_BYTES;
 pub(crate) const MAX_BATCH_OPS: usize = 64;
+pub(crate) const BATCH_SUBMIT_ENTRY_BYTES: usize = platform::BATCH_SUBMIT_ENTRY_BYTES;
 
 #[cfg(not(target_os = "linux"))]
 use fallback as platform;

@@ -4,7 +4,7 @@ use super::{
     *,
 };
 use crate::{
-    Address, Error, Result, SegmentRef,
+    Address, Error, PAGE_BYTES, Result, SegmentRef,
     budget::{Budget, Limits},
     device::Group,
     test_support::{create_store, open_store},
@@ -393,6 +393,293 @@ fn snapshot_read_bytes_batch_handles_aligned_unaligned_multichunk_and_bounds() -
     for (pos, &orig_idx) in shuffled_idx.iter().enumerate() {
         assert_eq!(into_bufs[pos], records[orig_idx].1);
     }
+    Ok(())
+}
+
+#[test]
+fn snapshot_batch_reads_bound_request_count_metadata_and_preserve_order() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut tight_limits = Limits::for_memory_budget(Limits::min_memory_bytes())?;
+    tight_limits.max_result_bytes = 8 * 1024;
+    tight_limits.validate()?;
+    let store = create_store(
+        dir.path(),
+        "batch-bounds.img",
+        32 << 20,
+        tight_limits.clone(),
+    );
+
+    let mut one_byte_records = Vec::new();
+    store.transaction(|tx| {
+        for i in 0..32u8 {
+            let payload = [i.wrapping_mul(7).wrapping_add(13)];
+            let addr = tx.append_bytes(&payload)?;
+            one_byte_records.push((addr, payload[0]));
+        }
+        Ok(())
+    })?;
+
+    let snap = store.snapshot()?;
+    let valid_addr = one_byte_records[0].0;
+
+    // 1. High-cardinality zero-length `read_physical_ranges_batch` must fail closed
+    // before allocating outputs/reqs when per-request metadata exceeds `max_result_bytes`.
+    let too_many_empty = vec![(valid_addr, 0u32); 512];
+    assert!(matches!(
+        snap.read_physical_ranges_batch(&too_many_empty),
+        Err(Error::ResourceExhausted(_))
+    ));
+    let fits_empty = vec![(valid_addr, 0u32); 64];
+    let empty_outputs = snap.read_physical_ranges_batch(&fits_empty)?;
+    assert_eq!(empty_outputs.len(), 64);
+    assert!(empty_outputs.iter().all(|buf| buf.is_empty()));
+
+    // 2. High-cardinality 1-byte `read_physical_ranges_batch` must budget metadata +
+    // allocator overhead per entry, rejecting batches whose payload alone is tiny (120 B).
+    let too_many_tiny: Vec<(Address, u32)> = (0..120usize)
+        .map(|i| (one_byte_records[i % one_byte_records.len()].0, 1u32))
+        .collect();
+    assert!(matches!(
+        snap.read_physical_ranges_batch(&too_many_tiny),
+        Err(Error::ResourceExhausted(_))
+    ));
+    let fits_tiny: Vec<(Address, u32)> = (0..40usize)
+        .map(|i| {
+            (
+                one_byte_records[(40 - 1 - i) % one_byte_records.len()].0,
+                1u32,
+            )
+        })
+        .collect();
+    let tiny_outputs = snap.read_physical_ranges_batch(&fits_tiny)?;
+    assert_eq!(tiny_outputs.len(), 40);
+    for (i, buf) in tiny_outputs.iter().enumerate() {
+        let expected = one_byte_records[(40 - 1 - i) % one_byte_records.len()].1;
+        assert_eq!(
+            buf.as_slice(),
+            &[expected],
+            "tiny range order mismatch at {i}"
+        );
+    }
+
+    // 3. High-cardinality zero-length `read_bytes_batch` (4x chunk request ceiling)
+    // chunks by request count, stays within `Limits`, and still validates later chunks.
+    let mut empty_bufs = vec![Vec::<u8>::new(); 1024];
+    crate::device::reset_batch_read_stats();
+    {
+        let mut reqs: Vec<(Address, &mut [u8])> = empty_bufs
+            .iter_mut()
+            .enumerate()
+            .map(|(i, buf)| {
+                (
+                    one_byte_records[i % one_byte_records.len()].0,
+                    buf.as_mut_slice(),
+                )
+            })
+            .collect();
+        snap.read_bytes_batch(&mut reqs)?;
+    }
+    let (empty_flushes, empty_max_reqs) = crate::device::batch_read_stats();
+    assert!(
+        empty_max_reqs > 0 && empty_max_reqs <= read::MAX_BATCH_CHUNK_REQUESTS,
+        "device flush delivered {empty_max_reqs} requests, exceeding ceiling {}",
+        read::MAX_BATCH_CHUNK_REQUESTS
+    );
+    assert!(
+        empty_flushes >= 1024 / read::MAX_BATCH_CHUNK_REQUESTS,
+        "expected at least {} device flushes for 1024 empty requests, observed {empty_flushes}",
+        1024 / read::MAX_BATCH_CHUNK_REQUESTS
+    );
+    assert!(
+        store.budget_stats().peak_bytes <= tight_limits.memory_bytes,
+        "peak budget exceeded limits during 1024 zero-length batch reads"
+    );
+
+    // Corrupt address in a later request-count chunk must still fail closed.
+    let bad_addr = Address {
+        generation: snap.generation() + 1,
+        ..valid_addr
+    };
+    {
+        let mut reqs: Vec<(Address, &mut [u8])> = empty_bufs
+            .iter_mut()
+            .enumerate()
+            .map(|(i, buf)| {
+                let addr = if i == 600 { bad_addr } else { valid_addr };
+                (addr, buf.as_mut_slice())
+            })
+            .collect();
+        assert!(matches!(
+            snap.read_bytes_batch(&mut reqs),
+            Err(Error::Corruption(_))
+        ));
+    }
+
+    // 4. High-cardinality mixed 0-byte and 1-byte `read_bytes_batch` across multiple
+    // request-count chunks preserves exact output ordering under tight `min_memory_bytes`.
+    let total_mixed = 1024usize;
+    let mut mixed_bufs: Vec<Vec<u8>> = (0..total_mixed)
+        .map(|i| if i % 3 == 0 { Vec::new() } else { vec![0u8; 1] })
+        .collect();
+    crate::device::reset_batch_read_stats();
+    {
+        let mut reqs: Vec<(Address, &mut [u8])> = mixed_bufs
+            .iter_mut()
+            .enumerate()
+            .map(|(i, buf)| {
+                let rec_idx = (total_mixed - 1 - i) % one_byte_records.len();
+                (one_byte_records[rec_idx].0, buf.as_mut_slice())
+            })
+            .collect();
+        snap.read_bytes_batch(&mut reqs)?;
+    }
+    let (mixed_flushes, mixed_max_reqs) = crate::device::batch_read_stats();
+    assert!(
+        mixed_max_reqs > 0 && mixed_max_reqs <= read::MAX_BATCH_CHUNK_REQUESTS,
+        "mixed device flush delivered {mixed_max_reqs} requests, exceeding ceiling {}",
+        read::MAX_BATCH_CHUNK_REQUESTS
+    );
+    assert!(
+        mixed_flushes >= total_mixed / read::MAX_BATCH_CHUNK_REQUESTS,
+        "expected at least {} device flushes for {total_mixed} mixed requests, observed {mixed_flushes}",
+        total_mixed / read::MAX_BATCH_CHUNK_REQUESTS
+    );
+    for (i, buf) in mixed_bufs.iter().enumerate() {
+        if i % 3 == 0 {
+            assert!(buf.is_empty(), "expected empty output at {i}");
+        } else {
+            let rec_idx = (total_mixed - 1 - i) % one_byte_records.len();
+            assert_eq!(
+                buf.as_slice(),
+                &[one_byte_records[rec_idx].1],
+                "mixed chunked batch order mismatch at {i}"
+            );
+        }
+    }
+    assert!(
+        store.budget_stats().peak_bytes <= tight_limits.memory_bytes,
+        "peak budget exceeded limits during 1024 mixed batch reads"
+    );
+    Ok(())
+}
+
+#[test]
+fn snapshot_batch_reads_reserve_full_disjoint_span_workspace() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let limits = Limits::for_memory_budget(4 << 20)?;
+    let store = create_store(
+        dir.path(),
+        "batch-disjoint-spans.img",
+        32 << 20,
+        limits.clone(),
+    );
+
+    // Append 128 distinct one-page records so even-indexed pages are separated by
+    // a full page and cannot coalesce into fewer than 64 live spans.
+    let span_count = crate::device::direct_io::MAX_BATCH_OPS;
+    let mut disjoint_pages = Vec::with_capacity(span_count);
+    store.transaction(|tx| {
+        for i in 0..(span_count * 2) {
+            let fill = (i as u8).wrapping_mul(11).wrapping_add(3);
+            let mut page = vec![fill; PAGE_BYTES];
+            page[0] = (i & 0xff) as u8;
+            page[PAGE_BYTES - 1] = ((i >> 8) & 0xff) as u8;
+            let addr = tx.append_bytes(&page)?;
+            if i % 2 == 0 {
+                assert_eq!(
+                    (addr.offset as usize) & (PAGE_BYTES - 1),
+                    0,
+                    "expected page-aligned disjoint span at index {i}"
+                );
+                disjoint_pages.push((addr, page));
+            }
+        }
+        Ok(())
+    })?;
+    drop(store);
+
+    // Reopen cleanly so page cache usage is zero and remaining budget is exact.
+    let store = open_store(dir.path(), "batch-disjoint-spans.img", limits.clone());
+    let snap = store.snapshot()?;
+    // Drain all evictable page-cache entries so remaining budget headroom is exact.
+    let _ = store
+        .inner
+        .budget
+        .reserve(limits.memory_bytes, crate::budget::Class::General);
+    let stats = store.budget_stats();
+
+    let payload_bytes = span_count * PAGE_BYTES;
+    let queue_bytes = span_count * read::BATCH_QUEUE_ENTRY_BYTES + read::ALLOCATION_OVERHEAD;
+    let full_workspace = crate::device::batch_workspace_bytes(span_count, payload_bytes)
+        .expect("workspace bound must not overflow");
+    let undercounted_workspace = payload_bytes
+        + span_count * crate::device::BATCH_VALIDATED_REQ_BYTES
+        + PAGE_BYTES
+        + read::ALLOCATION_OVERHEAD;
+    assert!(
+        full_workspace > undercounted_workspace,
+        "full device batch workspace ({full_workspace}) must exceed payload + ValidatedReq + fixed slack ({undercounted_workspace})"
+    );
+
+    let available = limits.memory_bytes.saturating_sub(stats.used_bytes);
+    assert!(
+        available >= queue_bytes + full_workspace,
+        "test budget too small for 64 disjoint one-page spans"
+    );
+
+    // Pin remaining budget to the old undercounted reservation: must fail closed
+    // before issuing any device read because live CoalescedSpan/DirectOp/submit
+    // vectors would exceed the remaining budget.
+    let mut outputs = vec![vec![0u8; PAGE_BYTES]; span_count];
+    {
+        let _filler = store.inner.budget.reserve(
+            available - (queue_bytes + undercounted_workspace),
+            crate::budget::Class::General,
+        )?;
+        crate::device::reset_batch_read_stats();
+        let mut reqs: Vec<(Address, &mut [u8])> = disjoint_pages
+            .iter()
+            .zip(outputs.iter_mut())
+            .map(|((addr, _), buf)| (*addr, buf.as_mut_slice()))
+            .collect();
+        assert!(matches!(
+            snap.read_bytes_batch(&mut reqs),
+            Err(Error::ResourceExhausted(_))
+        ));
+        assert_eq!(
+            crate::device::batch_read_stats(),
+            (0, 0),
+            "rejected batch must not issue any device read"
+        );
+    }
+
+    // Pin remaining budget to the exact full workspace bound: must succeed in a
+    // single 64-span flush and preserve every page's bytes.
+    {
+        let _filler = store.inner.budget.reserve(
+            available - (queue_bytes + full_workspace),
+            crate::budget::Class::General,
+        )?;
+        crate::device::reset_batch_read_stats();
+        let mut reqs: Vec<(Address, &mut [u8])> = disjoint_pages
+            .iter()
+            .zip(outputs.iter_mut())
+            .map(|((addr, _), buf)| (*addr, buf.as_mut_slice()))
+            .collect();
+        snap.read_bytes_batch(&mut reqs)?;
+        assert_eq!(
+            crate::device::batch_read_stats(),
+            (1, span_count),
+            "expected a single 64-span device flush"
+        );
+    }
+    for (i, ((_, expected), actual)) in disjoint_pages.iter().zip(outputs.iter()).enumerate() {
+        assert_eq!(actual, expected, "disjoint page mismatch at span {i}");
+    }
+    assert!(
+        store.budget_stats().peak_bytes <= limits.memory_bytes,
+        "peak budget exceeded limits during tight-budget 64-span batch read"
+    );
     Ok(())
 }
 
