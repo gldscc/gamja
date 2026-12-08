@@ -1,8 +1,8 @@
 //! Request/response DTOs, metrics, and alert normalization for standalone `gamja-autopilot`.
 
 use autopilot::{
-    AlertEvent, AuditEntry, CircuitBreakerStatus, CoalescedIncident, DecisionPrescription,
-    HumanApprovalCard, LlmProvider, Tier2ApprovalMode, now_ms,
+    AlertEvent, AuditChainSummary, AuditEntry, CircuitBreakerStatus, CoalescedIncident,
+    DecisionPrescription, HumanApprovalCard, LlmProvider, Tier2ApprovalMode, now_ms,
 };
 use contracts::events::{CloudEvent, EventSeverity};
 use serde::{Deserialize, Serialize};
@@ -279,6 +279,17 @@ pub struct SetModeReply {
     pub circuit_breaker: CircuitBreakerStatus,
 }
 
+fn serialize_arc_slice<S, T>(
+    entries: &Arc<[T]>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+    T: Serialize,
+{
+    entries.as_ref().serialize(serializer)
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct AutopilotStatusReply {
     pub configured: bool,
@@ -297,7 +308,9 @@ pub struct AutopilotStatusReply {
     pub prescriptions: Vec<DecisionPrescription>,
     pub prescriptions_count: usize,
     pub pending_count: usize,
-    pub audit_entries: Vec<AuditEntry>,
+    #[serde(serialize_with = "serialize_arc_slice")]
+    pub audit_entries: Arc<[AuditEntry]>,
+    pub audit_summary: AuditChainSummary,
     pub audit_head_hash: String,
     pub chain_valid: bool,
 }

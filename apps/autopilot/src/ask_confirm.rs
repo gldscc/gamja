@@ -208,7 +208,7 @@ async fn execute_confirm_directive(
             now_ms,
         )?;
         service.sync_after_card_decision(engine);
-        let audit_seq = engine.audit_log().entries().last().map(|e| e.seq);
+        let audit_seq = engine.audit_log().head_seq();
         return build_directive_response(
             engine,
             format!(
@@ -239,7 +239,7 @@ async fn execute_confirm_directive(
         }
     };
     service.sync_after_card_decision(engine);
-    let local_seq = engine.audit_log().entries().last().map(|e| e.seq);
+    let local_seq = engine.audit_log().head_seq();
     let ctrl_seq = exec
         .execution_result
         .get("audit_seq")
@@ -270,7 +270,7 @@ fn execute_reject_directive(
 ) -> Result<serde_json::Value> {
     let rejected = engine.reject_card(&card.card_id, actor_name, reason, now_ms)?;
     service.sync_after_card_decision(engine);
-    let audit_seq = engine.audit_log().entries().last().map(|e| e.seq);
+    let audit_seq = engine.audit_log().head_seq();
     build_directive_response(
         engine,
         format!(

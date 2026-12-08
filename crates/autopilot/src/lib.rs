@@ -20,7 +20,8 @@ pub mod provider;
 pub mod scrubber;
 
 pub use audit::{
-    AuditEntry, AuditIntegrityError, AuditLog, GENESIS_PREV_HASH, MAX_IN_MEMORY_AUDIT_ENTRIES,
+    AuditChainSummary, AuditCheckpoint, AuditEntry, AuditIntegrityError, AuditLog,
+    DEFAULT_MAX_AUDIT_ENTRIES, GENESIS_PREV_HASH,
 };
 pub use coalescer::{
     AlertEvent, CoalesceDecision, CoalescedIncident, IncidentCoalescer, MAX_ACTIVE_INCIDENTS,

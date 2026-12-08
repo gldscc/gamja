@@ -1,7 +1,11 @@
 //! Durable `_gamja.autopilot.*` platform-table state persistence, outbox cursor tracking,
 //! and CAS-fenced multi-replica active-passive leader election for Autopilot.
 
-use crate::{audit::AuditEntry, decision::DecisionPrescription, policy::HumanApprovalCard};
+use crate::{
+    audit::{AuditCheckpoint, AuditEntry},
+    decision::DecisionPrescription,
+    policy::HumanApprovalCard,
+};
 use contracts::table::{
     AttributeValue, ConditionExpr, GetItemReq, Item, KeyScalar, PlatformTableClient, PutItemReq,
     ReturnValues, TableId, TableKey,
@@ -38,6 +42,8 @@ pub struct PersistedEngineState {
     pub prescriptions: Vec<DecisionPrescription>,
     #[serde(default)]
     pub audit_entries: Vec<AuditEntry>,
+    #[serde(default)]
+    pub audit_checkpoint: AuditCheckpoint,
 }
 
 /// Outcome of attempting to acquire or renew the active Autopilot replica lease.
@@ -873,5 +879,109 @@ mod tests {
             Err(crate::AutopilotError::CardAlreadyDecided(_))
         ));
         assert_eq!(backend.calls.load(AtomicOrdering::Acquire), 1);
+    }
+
+    #[tokio::test]
+    async fn audit_checkpoint_persists_across_eviction_and_rejects_tamper_on_restart() {
+        use crate::{
+            AlertEvent, AutopilotConfig, AutopilotEngine,
+            playbooks::{BoxFuture, ClusterBackend, ExecutionContext},
+            policy::{Tier0Tool, Tier1Action, Tier2Action},
+        };
+        use contracts::events::EventSeverity;
+        use std::sync::Arc;
+
+        struct NoopBackend;
+        impl ClusterBackend for NoopBackend {
+            fn execute_tier0<'a>(
+                &'a self,
+                _: &'a Tier0Tool,
+            ) -> BoxFuture<'a, std::result::Result<serde_json::Value, String>> {
+                Box::pin(async { Ok(serde_json::json!({ "ok": true })) })
+            }
+            fn execute_tier1<'a>(
+                &'a self,
+                _: &'a Tier1Action,
+                _: &'a ExecutionContext,
+            ) -> BoxFuture<'a, std::result::Result<serde_json::Value, String>> {
+                Box::pin(async { Ok(serde_json::json!({ "ok": true })) })
+            }
+            fn execute_tier2_approved<'a>(
+                &'a self,
+                _: &'a Tier2Action,
+                _: &'a ExecutionContext,
+            ) -> BoxFuture<'a, std::result::Result<serde_json::Value, String>> {
+                Box::pin(async { Ok(serde_json::json!({ "ok": true })) })
+            }
+        }
+
+        let mock = MockCasPlatformTable::new();
+        let store1 =
+            Arc::new(PlatformTableAutopilotStore::open(mock.client(), "ap-1", 10_000).unwrap());
+        store1.try_become_leader(now_ms()).unwrap();
+        let backend = Arc::new(NoopBackend);
+        let mut eng = AutopilotEngine::with_durability(
+            AutopilotConfig::default(),
+            backend.clone(),
+            store1.clone(),
+        )
+        .unwrap();
+        eng.set_audit_max_entries(2);
+
+        for i in 1..=5u64 {
+            let eval = eng
+                .decide_now(AlertEvent {
+                    event_id: format!("ev-ckpt-{i}"),
+                    cluster: "prod".into(),
+                    zone: "az-a".into(),
+                    subject: format!("node-{i:02}"),
+                    event_type: "io.gamja.cluster.node_degraded".into(),
+                    severity: EventSeverity::Critical,
+                    timestamp_ms: 1_700_000_000_000 + i * 1_000,
+                    summary: format!("node-{i:02} degraded"),
+                    details: serde_json::json!({ "offline_nodes": 1 }),
+                })
+                .await
+                .unwrap();
+            let card_id = eval.blocked_cards[0].card_id.clone();
+            eng.reject_card(&card_id, "sre-alice", "ack", 1_700_000_000_500 + i * 1_000)
+                .unwrap();
+        }
+        let expected_ckpt = eng.audit_log().checkpoint();
+        let expected_head = eng.audit_log().head_hash().to_owned();
+        let expected_head_seq = eng.audit_log().head_seq();
+        assert!(expected_ckpt.evicted_count >= 3);
+        assert_eq!(eng.audit_log().len(), 2);
+        assert!(eng.audit_log().is_chain_valid());
+        drop(eng);
+        store1.release_lease().unwrap();
+
+        // Clean restart verifies retained window against persisted AuditCheckpoint.
+        let store2 =
+            Arc::new(PlatformTableAutopilotStore::open(mock.client(), "ap-2", 10_000).unwrap());
+        store2.try_become_leader(now_ms()).unwrap();
+        let restarted = AutopilotEngine::with_durability(
+            AutopilotConfig::default(),
+            backend.clone(),
+            store2.clone(),
+        )
+        .unwrap();
+        assert_eq!(restarted.audit_log().checkpoint(), expected_ckpt);
+        assert_eq!(restarted.audit_log().head_hash(), expected_head);
+        assert_eq!(restarted.audit_log().head_seq(), expected_head_seq);
+        assert!(restarted.audit_log().is_chain_valid());
+        assert!(restarted.audit_log().verify_chain().is_ok());
+
+        // Tamper the persisted checkpoint anchor_hash and prove restart fails closed.
+        let mut tampered_state = store2.load_engine_state().unwrap().unwrap();
+        tampered_state.audit_checkpoint.anchor_hash[0] ^= 0x01;
+        store2.save_engine_state(&tampered_state).unwrap();
+        let err = AutopilotEngine::with_durability(AutopilotConfig::default(), backend, store2)
+            .err()
+            .expect("tampered persisted checkpoint must fail restart");
+        assert!(
+            err.to_string().contains("corrupt persisted audit log"),
+            "unexpected error: {err}"
+        );
     }
 }

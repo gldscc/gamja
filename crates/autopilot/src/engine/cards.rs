@@ -30,6 +30,14 @@ impl AutopilotEngine {
         let Some(state) = store.load_engine_state().map_err(AutopilotError::Backend)? else {
             return Ok(());
         };
+        let restored = AuditLog::from_persisted(
+            state.audit_entries,
+            state.audit_checkpoint,
+            self.audit.max_entries(),
+        );
+        restored
+            .verify_chain()
+            .map_err(|e| AutopilotError::Backend(format!("corrupt persisted audit log: {e}")))?;
         let min_next_seq = state
             .cards
             .iter()
@@ -40,13 +48,7 @@ impl AutopilotEngine {
         self.cards = state.cards;
         self.next_card_seq = state.next_card_seq.max(min_next_seq).max(1);
         self.decision.restore_history(state.prescriptions);
-        if !state.audit_entries.is_empty() {
-            let restored = AuditLog::from_entries(state.audit_entries);
-            restored.verify_chain().map_err(|e| {
-                AutopilotError::Backend(format!("corrupt persisted audit log: {e}"))
-            })?;
-            self.audit = restored;
-        }
+        self.audit = restored;
         Ok(())
     }
 
@@ -58,7 +60,8 @@ impl AutopilotEngine {
             cards: self.cards.clone(),
             next_card_seq: self.next_card_seq,
             prescriptions: self.decision.list_prescriptions(),
-            audit_entries: self.audit.entries().to_vec(),
+            audit_entries: self.audit.entries().iter().cloned().collect(),
+            audit_checkpoint: self.audit.checkpoint(),
         })
     }
 
@@ -147,7 +150,7 @@ impl AutopilotEngine {
 
         let prev_card = self.cards[idx].clone();
         let prev_rx_status = self.decision.card_prescription_status(params.card_id);
-        let audit_ckpt = self.audit.checkpoint();
+        let audit_ckpt = self.audit.rollback_checkpoint();
         let in_flight_detail = Self::format_action_audit_detail(
             &action,
             params.decided_by,
@@ -389,5 +392,189 @@ impl AutopilotEngine {
             );
         }
         format!("reasoning={fallback_reason}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        audit::{AuditCheckpoint, DEFAULT_MAX_AUDIT_ENTRIES},
+        config::AutopilotConfig,
+        persistence::AutopilotDurabilityPort,
+        playbooks::{BoxFuture, ClusterBackend},
+        policy::{Tier0Tool, Tier1Action, Tier2Action},
+    };
+    use contracts::audit::GENESIS_HASH;
+    use std::sync::Arc;
+
+    struct NoopBackend;
+    impl ClusterBackend for NoopBackend {
+        fn execute_tier0<'a>(
+            &'a self,
+            _: &'a Tier0Tool,
+        ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
+            Box::pin(async { Ok(serde_json::json!({ "ok": true })) })
+        }
+        fn execute_tier1<'a>(
+            &'a self,
+            _: &'a Tier1Action,
+            _: &'a ExecutionContext,
+        ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
+            Box::pin(async { Ok(serde_json::json!({ "ok": true })) })
+        }
+        fn execute_tier2_approved<'a>(
+            &'a self,
+            _: &'a Tier2Action,
+            _: &'a ExecutionContext,
+        ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
+            Box::pin(async { Ok(serde_json::json!({ "ok": true })) })
+        }
+    }
+
+    struct StubDurability {
+        state: Option<PersistedEngineState>,
+        fail_save: bool,
+    }
+
+    impl AutopilotDurabilityPort for StubDurability {
+        fn load_engine_state(&self) -> Result<Option<PersistedEngineState>, String> {
+            Ok(self.state.clone())
+        }
+        fn save_engine_state(&self, _state: &PersistedEngineState) -> Result<(), String> {
+            if self.fail_save {
+                return Err("injected persistence failure".into());
+            }
+            Ok(())
+        }
+        fn verify_replica_fence(&self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    fn sample_pending_card(card_id: &str) -> HumanApprovalCard {
+        HumanApprovalCard {
+            card_id: card_id.into(),
+            incident_id: None,
+            action: Tier2Action::ForceFailover {
+                group_id: "rg-1".into(),
+                target_replica_id: "node-2".into(),
+                reason: "quorum loss".into(),
+            },
+            action_name: "ForceFailover".into(),
+            blast_radius: "single group".into(),
+            rollback_hint: "failback".into(),
+            evidence_summary: "test".into(),
+            status: ApprovalCardStatus::Pending,
+            created_at_ms: 1_700_000_000_000,
+            decided_at_ms: None,
+            decided_by: None,
+            decision_reason: None,
+            dossier: None,
+            ai_review: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_restore_and_failed_approval_save_rolls_back_cleanly() {
+        // Simulate a valid pre-upgrade state with 5,000 genesis-linked entries (> 4,096 default cap).
+        let total = 5_000u64;
+        let mut legacy = AuditLog::with_max_entries(total as usize);
+        for i in 1..=total {
+            legacy.append(
+                1_700_000_000_000 + i,
+                "autopilot:native",
+                ActionTier::Tier0ReadOnly,
+                "heartbeat",
+                "ok",
+            );
+        }
+        let persisted = PersistedEngineState {
+            cards: vec![sample_pending_card("card-1")],
+            next_card_seq: 2,
+            prescriptions: Vec::new(),
+            audit_entries: legacy.entries().iter().cloned().collect(),
+            audit_checkpoint: AuditCheckpoint::default(),
+        };
+        let store = Arc::new(StubDurability {
+            state: Some(persisted),
+            fail_save: true,
+        });
+
+        let mut engine = AutopilotEngine::with_durability(
+            AutopilotConfig::default(),
+            Arc::new(NoopBackend),
+            store,
+        )
+        .expect("valid oversized pre-upgrade audit log must reload and trim");
+
+        assert_eq!(engine.audit_log().len(), DEFAULT_MAX_AUDIT_ENTRIES);
+        assert_eq!(
+            engine.audit_log().checkpoint().evicted_count,
+            total - DEFAULT_MAX_AUDIT_ENTRIES as u64
+        );
+        assert_eq!(engine.audit_log().head_seq(), Some(total));
+        assert!(engine.audit_log().is_chain_valid());
+        assert!(engine.audit_log().verify_chain().is_ok());
+
+        let audit_before = engine.audit_log().clone();
+        let err = engine
+            .approve_card("card-1", "alice", 1_700_000_010_000)
+            .await
+            .expect_err("injected save failure must fail approval");
+        assert!(err.to_string().contains("injected persistence failure"));
+
+        assert_eq!(
+            engine.approval_cards()[0].status,
+            ApprovalCardStatus::Pending
+        );
+        assert_eq!(engine.audit_log(), &audit_before);
+        assert!(engine.audit_log().is_chain_valid());
+        assert!(engine.audit_log().verify_chain().is_ok());
+    }
+
+    #[test]
+    fn reload_rejects_empty_window_with_non_genesis_or_checkpoint_only_history() {
+        let cases = [
+            AuditCheckpoint {
+                evicted_count: 0,
+                anchor_seq: 1,
+                anchor_hash: GENESIS_HASH,
+            },
+            AuditCheckpoint {
+                evicted_count: 0,
+                anchor_seq: 0,
+                anchor_hash: [0x11; 32],
+            },
+            AuditCheckpoint {
+                evicted_count: 4,
+                anchor_seq: 4,
+                anchor_hash: [0x22; 32],
+            },
+        ];
+
+        for bad_checkpoint in cases {
+            let store = Arc::new(StubDurability {
+                state: Some(PersistedEngineState {
+                    cards: Vec::new(),
+                    next_card_seq: 1,
+                    prescriptions: Vec::new(),
+                    audit_entries: Vec::new(),
+                    audit_checkpoint: bad_checkpoint,
+                }),
+                fail_save: false,
+            });
+            let Err(err) = AutopilotEngine::with_durability(
+                AutopilotConfig::default(),
+                Arc::new(NoopBackend),
+                store,
+            ) else {
+                panic!("malformed empty-window checkpoint must fail reload: {bad_checkpoint:?}");
+            };
+            assert!(
+                err.to_string().contains("corrupt persisted audit log"),
+                "unexpected error for {bad_checkpoint:?}: {err}"
+            );
+        }
     }
 }
