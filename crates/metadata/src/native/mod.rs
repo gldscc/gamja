@@ -131,15 +131,10 @@ impl MetadataStore {
         let fingerprint = request.fingerprint()?;
         self.check_native_owner(owner)?;
         let tx = self.begin_native_or_overlay(request.dataset_id)?;
-        if let Some(existing) =
+        let reserved = if let Some(existing) =
             crate::namespace::publication::pending_in(&tx, request, fingerprint)?
         {
-            if existing.request.key != request.key
-                || (matches!(existing.outcome, Outcome::Committed { .. })
-                    && existing.application_metadata != request.application_metadata)
-            {
-                return Err(Error::corruption("publication key mismatch"));
-            }
+            crate::namespace::publication::validate_record(&existing, request)?;
             match existing.outcome {
                 Outcome::Committed { .. } => {
                     return Ok(NativeCommit::Published(existing.committed_object()?));
@@ -147,23 +142,79 @@ impl MetadataStore {
                 Outcome::Aborted => {
                     return Err(Error::conflict("publication operation was aborted"));
                 }
-                Outcome::Pending => {}
+                Outcome::Pending => Some(existing),
             }
-        }
+        } else {
+            None
+        };
         let previous = target.previous_generation(&tx, &encoded)?;
+        if let Some(existing) = &reserved
+            && existing.request.expected_generation != previous
+        {
+            return Err(Error::conflict("namespace generation changed"));
+        }
         let receipt = prepare(&tx)?;
         let op_id = receipt.operation_id;
-        let result = target.publish_in(&tx, &encoded, previous, receipt)?;
+        // Re-validate the publication mapping and target generation atomically inside the
+        // write transaction after `prepare` so a re-entrant or concurrent mutation can never
+        // overwrite an existing request-ID mapping or double-publish.
+        let post_existing = crate::namespace::publication::pending_in(&tx, request, fingerprint)?;
+        let post_previous = target.previous_generation(&tx, &encoded)?;
+        let (reserved_for_publish, insert_mapping) = match (reserved, post_existing) {
+            (None, None) => (None, true),
+            (Some(_), None) => {
+                return Err(Error::conflict(
+                    "publication reservation disappeared during prepare",
+                ));
+            }
+            (pre, Some(existing)) => {
+                crate::namespace::publication::validate_record(&existing, request)?;
+                match existing.outcome {
+                    Outcome::Committed { .. } => {
+                        return Err(Error::conflict("publication was already committed"));
+                    }
+                    Outcome::Aborted => {
+                        return Err(Error::conflict("publication operation was aborted"));
+                    }
+                    Outcome::Pending => {
+                        if let Some(pre_record) = &pre
+                            && pre_record.request.operation_id != existing.request.operation_id
+                        {
+                            return Err(Error::conflict(
+                                "publication reservation changed during prepare",
+                            ));
+                        }
+                        if op_id != existing.request.operation_id {
+                            return Err(if pre.is_some() {
+                                Error::InvalidArgument(
+                                    "prepared receipt operation ID does not match reserved publication"
+                                        .into(),
+                                )
+                            } else {
+                                Error::conflict("publication mapping changed during prepare")
+                            });
+                        }
+                        if existing.request.expected_generation != post_previous {
+                            return Err(Error::conflict("namespace generation changed"));
+                        }
+                        (Some(existing), false)
+                    }
+                }
+            }
+        };
+        let result =
+            target.publish_in(&tx, &encoded, post_previous, receipt, reserved_for_publish)?;
         if matches!(result, NativeCommit::Published(_)) {
-            let mut mapping = Vec::with_capacity(49);
-            mapping.push(1);
-            mapping.extend_from_slice(&fingerprint.0);
-            mapping.extend_from_slice(&op_id.0.to_be_bytes());
-            tx.open_table(crate::namespace::publication::PUBLICATIONS)?
-                .insert(
-                    crate::namespace::publication::key(request).as_slice(),
-                    mapping.as_slice(),
-                )?;
+            if insert_mapping {
+                let pub_key = crate::namespace::publication::key(request);
+                let mut publications =
+                    tx.open_table(crate::namespace::publication::PUBLICATIONS)?;
+                if publications.get(pub_key.as_slice())?.is_some() {
+                    return Err(Error::conflict("publication mapping already exists"));
+                }
+                let mapping = crate::namespace::publication::encode_mapping(fingerprint, op_id);
+                publications.insert(pub_key.as_slice(), mapping.as_slice())?;
+            }
             tx.commit()?;
         }
         Ok(result)
@@ -196,7 +247,7 @@ impl MetadataStore {
         }
         let previous = target.previous_generation(&tx, &encoded)?;
         let receipt = prepare(&tx)?;
-        let result = target.publish_in(&tx, &encoded, previous, receipt)?;
+        let result = target.publish_in(&tx, &encoded, previous, receipt, None)?;
         if matches!(result, NativeCommit::Published(_)) {
             tx.commit()?;
         }
@@ -245,7 +296,7 @@ impl MetadataStore {
                 ));
             }
             if !matches!(
-                target.publish_in(tx, &encoded, previous, receipt)?,
+                target.publish_in(tx, &encoded, previous, receipt, None)?,
                 NativeCommit::Published(_)
             ) {
                 return Err(Error::Corruption(
@@ -312,6 +363,7 @@ impl NativeObjectTarget<'_> {
         encoded: &[u8],
         previous: u64,
         receipt: PreparedReceipt,
+        reserved: Option<OperationRecord>,
     ) -> Result<NativeCommit> {
         let Self {
             dataset,
@@ -328,27 +380,61 @@ impl NativeObjectTarget<'_> {
             ));
         }
         let operation = operation_key(dataset, receipt.operation_id);
-        {
-            let operations = tx.open_table(OPERATIONS)?;
-            if let Some(value) = operations.get(operation.as_slice())? {
-                decode_operation(value.value(), dataset, receipt.operation_id)?;
-                return Ok(NativeCommit::OperationCollision(receipt.operation_id));
+        let record = if let Some(mut existing) = reserved {
+            if !matches!(existing.outcome, Outcome::Pending) {
+                return Err(Error::conflict("reserved publication is no longer pending"));
             }
-        }
-        let request = UploadRequest {
-            dataset_id: dataset,
-            operation_id: receipt.operation_id,
-            key: key.to_owned(),
-            expected_generation: previous,
-        };
-        request.validate()?;
-        let record = OperationRecord {
-            request,
-            outcome: Outcome::Committed {
+            if existing.request.dataset_id != dataset
+                || existing.request.operation_id != receipt.operation_id
+                || existing.request.key != key
+            {
+                return Err(Error::InvalidArgument(
+                    "prepared receipt does not match reserved publication".into(),
+                ));
+            }
+            if existing.request.expected_generation != previous {
+                return Err(Error::conflict("namespace generation changed"));
+            }
+            {
+                let operations = tx.open_table(OPERATIONS)?;
+                let value = operations
+                    .get(operation.as_slice())?
+                    .ok_or_else(|| Error::corruption("reserved publication operation missing"))?;
+                let stored = decode_operation(value.value(), dataset, receipt.operation_id)?;
+                stored.check_request(&existing.request)?;
+                if !matches!(stored.outcome, Outcome::Pending) {
+                    return Err(Error::conflict("reserved publication is no longer pending"));
+                }
+            }
+            existing.outcome = Outcome::Committed {
                 generation,
                 receipt,
-            },
-            application_metadata: metadata.to_vec(),
+            };
+            existing.application_metadata = metadata.to_vec();
+            existing
+        } else {
+            {
+                let operations = tx.open_table(OPERATIONS)?;
+                if let Some(value) = operations.get(operation.as_slice())? {
+                    decode_operation(value.value(), dataset, receipt.operation_id)?;
+                    return Ok(NativeCommit::OperationCollision(receipt.operation_id));
+                }
+            }
+            let request = UploadRequest {
+                dataset_id: dataset,
+                operation_id: receipt.operation_id,
+                key: key.to_owned(),
+                expected_generation: previous,
+            };
+            request.validate()?;
+            OperationRecord {
+                request,
+                outcome: Outcome::Committed {
+                    generation,
+                    receipt,
+                },
+                application_metadata: metadata.to_vec(),
+            }
         };
         let object = record.committed_object()?;
         let bytes = record.encode()?;
