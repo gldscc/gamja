@@ -16,7 +16,7 @@ pub const MAX_LIVENESS_NODES: usize = 65_536;
 /// Maximum drain timeout accepted for `DrainNodeRequest` (1 hour).
 pub const MAX_DRAIN_NODE_TIMEOUT_MS: u64 = 3_600_000;
 
-fn validate_hierarchy_metadata(
+pub(super) fn validate_hierarchy_metadata(
     zone: Option<&str>,
     media_class: Option<&str>,
     tier_role: Option<&str>,
@@ -297,6 +297,8 @@ pub struct ClusterMapEpoch {
     #[serde(default)]
     pub agents: Vec<AgentRecord>,
     #[serde(default)]
+    pub replica_groups: Vec<ReplicaGroupRecord>,
+    #[serde(default)]
     pub unavailable_replicas: Vec<ReplicaId>,
 }
 
@@ -304,6 +306,9 @@ impl ClusterMapEpoch {
     pub fn validate(&self) -> Result<()> {
         for agent in &self.agents {
             agent.validate()?;
+        }
+        for group in &self.replica_groups {
+            group.validate()?;
         }
         for replica in &self.unavailable_replicas {
             replica.validate()?;
@@ -331,9 +336,34 @@ pub struct TopologyDelta {
     pub unavailable_replicas: Vec<ReplicaId>,
     #[serde(default)]
     pub requires_full_resync: bool,
+    /// Deterministic BLAKE3 digest over the canonical binary-encoded delta payload.
+    #[serde(default, with = "hex32_serde")]
+    pub delta_hash: [u8; 32],
 }
 
 impl TopologyDelta {
+    /// Compute the canonical BLAKE3 digest over this delta's payload fields (excluding `delta_hash`).
+    pub fn compute_delta_hash(&self) -> Result<[u8; 32]> {
+        super::binary_codec::compute_topology_delta_hash(self)
+    }
+
+    /// Return a copy of this delta with `delta_hash` populated from its canonical binary payload.
+    pub fn with_computed_hash(mut self) -> Result<Self> {
+        self.delta_hash = self.compute_delta_hash()?;
+        Ok(self)
+    }
+
+    /// Verify that `delta_hash` matches the canonical BLAKE3 digest of this delta's payload.
+    pub fn verify_delta_hash(&self) -> Result<()> {
+        let expected = self.compute_delta_hash()?;
+        if !model::crypto::ct_eq(&self.delta_hash, &expected) {
+            return Err(Error::Corruption(
+                "topology delta BLAKE3 delta_hash mismatch".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.to_revision < self.from_revision {
             return Err(Error::InvalidArgument(

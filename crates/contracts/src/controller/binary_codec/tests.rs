@@ -1,0 +1,576 @@
+use super::*;
+use crate::{
+    agent::{
+        AgentStatus, DiskGcStats, ElasticMemoryStats, MaintenanceKind, NodeState, StoreActivity,
+    },
+    controller::{
+        AgentRecord, AggregatedLivenessReport, CTRL_BINARY_CONTENT_TYPE, ClusterMapEpoch,
+        ControlDomainRevisions, DesiredNodeState, HeartbeatBatchReply, HeartbeatBatchRequest,
+        HeartbeatItem, LivenessDeltaReply, MAX_CTRL_AGENTS_PER_FRAME, MAX_HEARTBEAT_BATCH,
+        MAX_LIVENESS_NODES, NodeDescriptor, ReplicaGroupRecord, TopologyDelta,
+        WatchTopologyDeltaReply, WatchTopologyDeltaRequest, maintenance_kinds_to_mask,
+        maintenance_mask_to_kinds,
+    },
+    replication::{
+        AuthorityTerm, AutoSealStats, BrakeReason, ErasureScheme, OrphanShardGcStats, PeerStatus,
+        ReconcileReport, ReplicaGroupId, ReplicaId, ReplicaRole, ReplicationStatus,
+    },
+};
+use model::{
+    Error,
+    binary::{
+        BinaryWriter, Magic, assert_rejects_legacy_json, assert_sealed_codec_contract,
+        seal_versioned_frame,
+    },
+};
+use std::collections::BTreeMap;
+
+fn replica_id(n: u8) -> ReplicaId {
+    let mut bytes = [0u8; 16];
+    bytes[15] = n.max(1);
+    ReplicaId(bytes)
+}
+
+fn group_id(n: u8) -> ReplicaGroupId {
+    let mut bytes = [0u8; 16];
+    bytes[0] = 0xAA;
+    bytes[15] = n.max(1);
+    ReplicaGroupId(bytes)
+}
+
+fn sample_descriptor(n: u8) -> NodeDescriptor {
+    let mut labels = BTreeMap::new();
+    labels.insert("env".into(), "prod".into());
+    labels.insert("rack-slot".into(), format!("u{n}"));
+    NodeDescriptor {
+        node_id: format!("agent-{n}"),
+        pool_id: format!("pool-{n}"),
+        rack: format!("rack-{}", n % 4),
+        rpc_addr: format!("10.0.0.{n}:7000"),
+        metrics_addr: Some(format!("10.0.0.{n}:9100")),
+        zone: Some("us-east-1a".into()),
+        media_class: Some("nvme".into()),
+        tier_role: Some("hot".into()),
+        labels,
+        primary_affinity: Some(100),
+    }
+}
+
+fn sample_heartbeat_item(n: u8, include_descriptor: bool) -> HeartbeatItem {
+    let desc = sample_descriptor(n);
+    let descriptor_hash = desc.descriptor_hash().expect("descriptor hash");
+    HeartbeatItem {
+        replica_id: replica_id(n),
+        descriptor_hash,
+        descriptor: include_descriptor.then_some(desc),
+        node_state: if n.is_multiple_of(3) {
+            NodeState::Degraded
+        } else {
+            NodeState::Active
+        },
+        role: if n.is_multiple_of(2) {
+            ReplicaRole::Primary
+        } else {
+            ReplicaRole::Follower
+        },
+        last_term: 10 + u64::from(n),
+        durable_order: 5_000 + u64::from(n),
+        in_flight_maintenance: maintenance_kinds_to_mask(&[
+            MaintenanceKind::Scrub,
+            MaintenanceKind::AutoSealer,
+        ]),
+        capacity_bytes: 16 * 1024 * 1024 * 1024,
+        committed_bytes: 4 * 1024 * 1024 * 1024,
+        memory_used_bytes: 512 * 1024 * 1024,
+        memory_budget_bytes: 2 * 1024 * 1024 * 1024,
+    }
+}
+
+fn sample_agent_record(n: u8, with_status: bool) -> AgentRecord {
+    let mut labels = BTreeMap::new();
+    labels.insert("tier".into(), "nvme".into());
+    let last_status = with_status.then(|| AgentStatus {
+        replica_id: replica_id(n),
+        pool_id: format!("pool-{n}"),
+        node_id: format!("agent-{n}"),
+        rack: "rack-a".into(),
+        node_state: NodeState::Active,
+        role: ReplicaRole::Primary,
+        group_id: Some(group_id(1)),
+        last_term: AuthorityTerm(7),
+        last_order: 100,
+        committed_order: 99,
+        applied_order: 98,
+        generation: 3,
+        uptime_secs: 86_400,
+        version: "0.6.0".into(),
+        disk: DiskGcStats {
+            capacity_bytes: 1_000_000,
+            committed_bytes: 500_000,
+            reusable_bytes: 100_000,
+            unallocated_bytes: 400_000,
+            append_only: false,
+            oldest_pinned_snapshot_age_secs: 60,
+            pending_free_segments: 2,
+            gc_runs_total: 10,
+            gc_reclaimed_bytes_total: 250_000,
+            gc_adaptive_threshold_percent: 75,
+        },
+        memory: ElasticMemoryStats {
+            budget_bytes: 1_048_576,
+            used_bytes: 524_288,
+            peak_bytes: 600_000,
+            cache_bytes: 262_144,
+            rss_bytes: Some(700_000),
+            s3_fifo_small_entries: 10,
+            s3_fifo_main_entries: 50,
+            s3_fifo_ghost_entries: 20,
+            s3_fifo_hits_total: 900,
+            s3_fifo_misses_total: 100,
+            s3_fifo_promotions_total: 40,
+            elastic_reclaims_total: 2,
+            elastic_reclaimed_bytes_total: 65_536,
+            memory_denials_total: 0,
+        },
+        replication: Some(ReplicationStatus {
+            role: ReplicaRole::Primary,
+            group: group_id(1),
+            replica: replica_id(n),
+            term: AuthorityTerm(7),
+            committed_order: 99,
+            applied_order: 98,
+            fenced: false,
+            peers: vec![PeerStatus {
+                replica: replica_id(n + 1),
+                node: format!("agent-{}", n + 1),
+                reachable: true,
+                durable_order: 99,
+            }],
+            local_shards: 12,
+            local_shard_bytes: 4_096,
+            stripe_manifests: 4,
+            last_reconcile: Some(ReconcileReport {
+                stripes_scanned: 4,
+                stripes_healthy: 4,
+                stripes_degraded: 0,
+                stripes_unrecoverable: 0,
+                stripes_repaired: 0,
+                shards_repaired: 0,
+                corrupt_shards_healed: 0,
+                bytes_repaired: 0,
+                brake_triggered: Some(BrakeReason::ClusterUnhealthyRatioExceeded {
+                    unhealthy_nodes: 2,
+                    total_nodes: 3,
+                    limit_bps: 3334,
+                }),
+            }),
+            auto_seal: AutoSealStats {
+                sealed_segments_total: 5,
+                sealed_bytes_total: 320_000,
+                skipped_insufficient_domains_total: 0,
+                errors_total: 0,
+                last_seal_unix_ms: 1_700_000_000_000,
+            },
+            orphan_gc: OrphanShardGcStats {
+                pending_deletes: 1,
+                deleted_remote_shards_total: 3,
+                deleted_local_orphans_total: 2,
+                reclaimed_shard_bytes_total: 16_384,
+                reverse_scrub_runs_total: 4,
+            },
+        }),
+        activity: StoreActivity {
+            transactions: 4,
+            journal_appends: 2,
+            journal_waiters: 1,
+            read_views: 8,
+            write_waiters: 0,
+            draining: false,
+        },
+        rpc_addr: format!("10.0.0.{n}:7000"),
+        metrics_addr: Some(format!("10.0.0.{n}:9100")),
+        in_flight_maintenance: vec![MaintenanceKind::Scrub],
+    });
+    AgentRecord {
+        replica_id: replica_id(n),
+        pool_id: format!("pool-{n}"),
+        node_id: format!("agent-{n}"),
+        rack: "rack-a".into(),
+        rpc_addr: format!("10.0.0.{n}:7000"),
+        metrics_addr: Some(format!("10.0.0.{n}:9100")),
+        role: ReplicaRole::Primary,
+        node_state: NodeState::Active,
+        last_heartbeat_ms: 1_700_000_000_000,
+        last_status,
+        zone: Some("us-east-1a".into()),
+        media_class: Some("nvme".into()),
+        tier_role: Some("hot".into()),
+        labels,
+        primary_affinity: Some(100),
+    }
+}
+
+fn sample_group_record(n: u8, erasure: Option<ErasureScheme>) -> ReplicaGroupRecord {
+    ReplicaGroupRecord {
+        group_id: group_id(n),
+        leader_replica: replica_id(1),
+        term: AuthorityTerm(5),
+        members: vec![replica_id(1), replica_id(2), replica_id(3)],
+        erasure,
+        last_promotion_ms: 1_700_000_000_123,
+        sub_quorum_fail_closed: true,
+    }
+}
+
+#[test]
+fn ctrl_binary_content_type_matches_contract() {
+    assert_eq!(CTRL_BINARY_CONTENT_TYPE, "application/vnd.gamja.ctrl+bin");
+}
+
+#[test]
+fn maintenance_bitmask_roundtrip_and_fail_closed() {
+    let kinds = [
+        MaintenanceKind::AutoSealer,
+        MaintenanceKind::Scrub,
+        MaintenanceKind::VectorCompact,
+    ];
+    let mask = maintenance_kinds_to_mask(&kinds);
+    assert_eq!(maintenance_mask_to_kinds(mask).unwrap(), kinds);
+    assert!(matches!(
+        maintenance_mask_to_kinds(0b1000_0000),
+        Err(Error::Corruption(_))
+    ));
+}
+
+#[test]
+fn heartbeat_batch_request_contract_k1_and_k64() {
+    let single_with_desc = HeartbeatBatchRequest {
+        entries: vec![sample_heartbeat_item(1, true)],
+    };
+    assert_sealed_codec_contract(
+        &single_with_desc,
+        Magic::CtrlHeartbeatBatchReq,
+        encode_heartbeat_batch_request,
+        decode_heartbeat_batch_request,
+    );
+    assert_rejects_legacy_json(decode_heartbeat_batch_request);
+
+    let single_steady = HeartbeatBatchRequest {
+        entries: vec![sample_heartbeat_item(1, false)],
+    };
+    assert_sealed_codec_contract(
+        &single_steady,
+        Magic::CtrlHeartbeatBatchReq,
+        encode_heartbeat_batch_request,
+        decode_heartbeat_batch_request,
+    );
+
+    let batch_64 = HeartbeatBatchRequest {
+        entries: (1..=64u8)
+            .map(|i| sample_heartbeat_item(i, i.is_multiple_of(8)))
+            .collect(),
+    };
+    assert_sealed_codec_contract(
+        &batch_64,
+        Magic::CtrlHeartbeatBatchReq,
+        encode_heartbeat_batch_request,
+        decode_heartbeat_batch_request,
+    );
+}
+
+#[test]
+fn heartbeat_batch_reply_contract() {
+    let reply = HeartbeatBatchReply {
+        revision: 420,
+        epoch: 12,
+        server_time_ms: 1_700_000_001_000,
+        domain_revisions: ControlDomainRevisions {
+            topology: 420,
+            limits: 11,
+            policy: 22,
+            quota: 33,
+            shield: 44,
+            hooks: 55,
+        },
+        desired_states: vec![DesiredNodeState {
+            replica_id: replica_id(2),
+            desired_state: NodeState::Draining,
+        }],
+        missing_descriptors: vec![replica_id(3), replica_id(4)],
+    };
+    assert_sealed_codec_contract(
+        &reply,
+        Magic::CtrlHeartbeatBatchRep,
+        encode_heartbeat_batch_reply,
+        decode_heartbeat_batch_reply,
+    );
+    assert_rejects_legacy_json(decode_heartbeat_batch_reply);
+}
+
+#[test]
+fn watch_topology_delta_request_and_reply_contracts() {
+    let req = WatchTopologyDeltaRequest {
+        since_revision: 99,
+        wait_timeout_ms: 5_000,
+        max_delta_entries: Some(256),
+    };
+    assert_sealed_codec_contract(
+        &req,
+        Magic::CtrlWatchDeltaReq,
+        encode_watch_topology_delta_request,
+        decode_watch_topology_delta_request,
+    );
+    assert_rejects_legacy_json(decode_watch_topology_delta_request);
+
+    let unchanged_reply = WatchTopologyDeltaReply {
+        revision: 99,
+        epoch: 4,
+        leader_id: replica_id(1),
+        leader_addr: String::new(),
+        delta: None,
+        full_snapshot: None,
+    };
+    let unchanged_bytes = encode_watch_topology_delta_reply(&unchanged_reply).unwrap();
+    assert!(
+        unchanged_bytes.len() <= 80,
+        "unchanged WatchTopologyDeltaReply must be <= 80 bytes, got {}",
+        unchanged_bytes.len()
+    );
+    assert_sealed_codec_contract(
+        &unchanged_reply,
+        Magic::CtrlWatchDeltaRep,
+        encode_watch_topology_delta_reply,
+        decode_watch_topology_delta_reply,
+    );
+    assert_rejects_legacy_json(decode_watch_topology_delta_reply);
+
+    let delta = TopologyDelta {
+        from_revision: 99,
+        to_revision: 100,
+        epoch: 4,
+        upserted_agents: vec![sample_agent_record(1, true)],
+        removed_agents: vec![replica_id(9)],
+        upserted_groups: vec![
+            sample_group_record(1, Some(ErasureScheme::RS_2_1)),
+            sample_group_record(2, Some(ErasureScheme::LRC_12_2_2)),
+        ],
+        removed_groups: vec![group_id(9)],
+        unavailable_replicas: vec![replica_id(8)],
+        requires_full_resync: false,
+        delta_hash: [0u8; 32],
+    }
+    .with_computed_hash()
+    .unwrap();
+    let delta_reply = WatchTopologyDeltaReply {
+        revision: 100,
+        epoch: 4,
+        leader_id: replica_id(1),
+        leader_addr: "https://ctrl-1:7443".into(),
+        delta: Some(delta),
+        full_snapshot: None,
+    };
+    assert_sealed_codec_contract(
+        &delta_reply,
+        Magic::CtrlWatchDeltaRep,
+        encode_watch_topology_delta_reply,
+        decode_watch_topology_delta_reply,
+    );
+
+    let full_reply = WatchTopologyDeltaReply {
+        revision: 100,
+        epoch: 4,
+        leader_id: replica_id(1),
+        leader_addr: "https://ctrl-1:7443".into(),
+        delta: Some(
+            TopologyDelta {
+                from_revision: 0,
+                to_revision: 100,
+                epoch: 4,
+                requires_full_resync: true,
+                ..TopologyDelta::default()
+            }
+            .with_computed_hash()
+            .unwrap(),
+        ),
+        full_snapshot: Some(ClusterMapEpoch {
+            epoch: 4,
+            revision: 100,
+            min_term: 4,
+            agents: vec![sample_agent_record(1, false)],
+            replica_groups: vec![sample_group_record(1, None)],
+            unavailable_replicas: vec![replica_id(5)],
+        }),
+    };
+    assert_sealed_codec_contract(
+        &full_reply,
+        Magic::CtrlWatchDeltaRep,
+        encode_watch_topology_delta_reply,
+        decode_watch_topology_delta_reply,
+    );
+}
+
+#[test]
+fn liveness_delta_request_and_reply_contracts() {
+    let report = AggregatedLivenessReport {
+        reported_at_ms: 1_700_000_002_000,
+        dead_nodes: vec!["agent-dead-1".into()],
+        alive_nodes: vec!["agent-1".into(), "agent-2".into()],
+        degraded_nodes: vec!["agent-3".into()],
+    };
+    assert_sealed_codec_contract(
+        &report,
+        Magic::CtrlLivenessDeltaReq,
+        encode_liveness_delta_request,
+        decode_liveness_delta_request,
+    );
+    assert_rejects_legacy_json(decode_liveness_delta_request);
+
+    let reply = LivenessDeltaReply {
+        revision: 101,
+        epoch: 5,
+        accepted_alive: 2,
+        transitions_committed: 1,
+    };
+    assert_sealed_codec_contract(
+        &reply,
+        Magic::CtrlLivenessDeltaRep,
+        encode_liveness_delta_reply,
+        decode_liveness_delta_reply,
+    );
+    assert_rejects_legacy_json(decode_liveness_delta_reply);
+}
+
+#[test]
+fn topology_delta_hash_determinism_and_tamper_rejection() {
+    let delta_a = TopologyDelta {
+        from_revision: 10,
+        to_revision: 11,
+        epoch: 2,
+        upserted_agents: vec![sample_agent_record(1, false)],
+        ..TopologyDelta::default()
+    }
+    .with_computed_hash()
+    .unwrap();
+    let delta_b = delta_a.clone().with_computed_hash().unwrap();
+    assert_eq!(delta_a.delta_hash, delta_b.delta_hash);
+    assert_ne!(delta_a.delta_hash, [0u8; 32]);
+    delta_a.verify_delta_hash().unwrap();
+
+    let mut tampered = delta_a.clone();
+    tampered.epoch = 3;
+    assert!(matches!(
+        tampered.verify_delta_hash(),
+        Err(Error::Corruption(_))
+    ));
+    let bad_reply = WatchTopologyDeltaReply {
+        revision: 11,
+        epoch: 3,
+        leader_id: replica_id(1),
+        leader_addr: String::new(),
+        delta: Some(tampered),
+        full_snapshot: None,
+    };
+    assert!(matches!(
+        encode_watch_topology_delta_reply(&bad_reply),
+        Err(Error::InvalidArgument(_))
+    ));
+}
+
+#[test]
+fn wrong_magic_and_oversized_counts_fail_closed() {
+    let hb_bytes = encode_heartbeat_batch_request(&HeartbeatBatchRequest {
+        entries: vec![sample_heartbeat_item(1, false)],
+    })
+    .unwrap();
+    assert!(matches!(
+        decode_heartbeat_batch_reply(&hb_bytes),
+        Err(Error::Corruption(_))
+    ));
+    assert!(matches!(
+        decode_watch_topology_delta_request(&hb_bytes),
+        Err(Error::Corruption(_))
+    ));
+    assert!(matches!(
+        decode_liveness_delta_request(&hb_bytes),
+        Err(Error::Corruption(_))
+    ));
+
+    // Forge a valid BLAKE3-sealed frame claiming MAX_HEARTBEAT_BATCH + 1 entries.
+    let oversized_hb = seal_versioned_frame(
+        Magic::CtrlHeartbeatBatchReq.as_bytes(),
+        CTRL_WIRE_VERSION,
+        WIRE_ENDIAN,
+        16,
+        |w: &mut BinaryWriter| {
+            w.write_u32((MAX_HEARTBEAT_BATCH + 1) as u32, WIRE_ENDIAN);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        decode_heartbeat_batch_request(&oversized_hb),
+        Err(Error::Corruption(_))
+    ));
+
+    // Forge a valid BLAKE3-sealed frame claiming 0 heartbeat entries.
+    let empty_hb = seal_versioned_frame(
+        Magic::CtrlHeartbeatBatchReq.as_bytes(),
+        CTRL_WIRE_VERSION,
+        WIRE_ENDIAN,
+        16,
+        |w: &mut BinaryWriter| {
+            w.write_u32(0, WIRE_ENDIAN);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        decode_heartbeat_batch_request(&empty_hb),
+        Err(Error::Corruption(_))
+    ));
+
+    // Forge a valid BLAKE3-sealed liveness request exceeding MAX_LIVENESS_NODES.
+    let oversized_liveness = seal_versioned_frame(
+        Magic::CtrlLivenessDeltaReq.as_bytes(),
+        CTRL_WIRE_VERSION,
+        WIRE_ENDIAN,
+        32,
+        |w: &mut BinaryWriter| {
+            w.write_u64(1_700_000_000_000, WIRE_ENDIAN);
+            w.write_u32((MAX_LIVENESS_NODES + 1) as u32, WIRE_ENDIAN);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        decode_liveness_delta_request(&oversized_liveness),
+        Err(Error::Corruption(_))
+    ));
+
+    // Forge a valid BLAKE3-sealed watch delta request exceeding MAX_CTRL_AGENTS_PER_FRAME.
+    let oversized_watch_req = seal_versioned_frame(
+        Magic::CtrlWatchDeltaReq.as_bytes(),
+        CTRL_WIRE_VERSION,
+        WIRE_ENDIAN,
+        32,
+        |w: &mut BinaryWriter| {
+            w.write_u64(1, WIRE_ENDIAN);
+            w.write_u64(1_000, WIRE_ENDIAN);
+            w.write_u8(1);
+            w.write_u32((MAX_CTRL_AGENTS_PER_FRAME + 1) as u32, WIRE_ENDIAN);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        decode_watch_topology_delta_request(&oversized_watch_req),
+        Err(Error::Corruption(_))
+    ));
+}
+
+#[test]
+fn descriptor_hash_mismatch_rejected() {
+    let mut item = sample_heartbeat_item(1, true);
+    item.descriptor_hash ^= 1;
+    assert!(matches!(item.validate(), Err(Error::InvalidArgument(_))));
+}

@@ -478,6 +478,7 @@ impl ControllerStore {
                 removed_groups: removed_groups.into_iter().collect(),
                 unavailable_replicas: unavailable_replicas.into_iter().collect(),
                 requires_full_resync: false,
+                delta_hash: [0u8; 32],
             };
             return (to_revision, last_epoch, Some(delta), None);
         }
@@ -493,6 +494,12 @@ impl ControllerStore {
             revision: current_rev,
             min_term: epoch,
             agents: merged_agents.iter().map(|a| (**a).clone()).collect(),
+            replica_groups: snap
+                .topology
+                .replica_groups
+                .values()
+                .map(|g| (**g).clone())
+                .collect(),
             unavailable_replicas,
         };
         let overflow_delta = TopologyDelta {

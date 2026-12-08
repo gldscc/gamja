@@ -193,6 +193,7 @@ fn controller_and_scale_dtos_validate_and_roundtrip() -> Result<()> {
         revision: 99,
         min_term: 2,
         agents: vec![agent.clone()],
+        replica_groups: vec![],
         unavailable_replicas: vec![ReplicaId([3; 16])],
     }
     .validate()?;
@@ -207,6 +208,7 @@ fn controller_and_scale_dtos_validate_and_roundtrip() -> Result<()> {
         removed_groups: vec![],
         unavailable_replicas: vec![],
         requires_full_resync: false,
+        delta_hash: [0u8; 32],
     };
     delta.validate()?;
     WatchTopologyDeltaRequest {

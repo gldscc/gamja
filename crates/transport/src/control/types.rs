@@ -70,15 +70,7 @@ pub fn read_file(path: &Path, bound: usize) -> Result<Zeroizing<Vec<u8>>> {
     Ok(Zeroizing::new(bytes))
 }
 
-/// Controller acknowledgment for tree-aggregated `POST /v1/ctrl/liveness-delta`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct LivenessDeltaReply {
-    pub revision: u64,
-    pub epoch: u64,
-    pub accepted_alive: usize,
-    pub transitions_committed: usize,
-}
+pub use contracts::controller::LivenessDeltaReply;
 
 /// Per-group RPO=0 self-promotion summary reported by surviving agents after `ClusterMapEpoch` advance.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
