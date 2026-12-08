@@ -456,7 +456,7 @@ fn external_auth_masking_scim_rotate_reopen_and_delta_merge_equivalence() {
     let (gid, rid) = (ReplicaGroupId([2; 16]), ReplicaId([2; 16]));
     let store = ControllerStore::open(dir.path(), gid, rid).unwrap();
     let mut req: ExternalAuthUpsertReq = de(
-        r#"{"oidc":{"enabled":true,"preset":"okta","issuer_url":"https://idp.example.com","client_id":"console-app","client_secret":"super-secret-oidc-key-9999","admin_claim":"groups","admin_value":"cluster-admins"},"saml":{"enabled":true,"idp_metadata_url":null,"idp_metadata_xml":"<EntityDescriptor entityID=\"urn:idp\"/>","sp_entity_id":"urn:gamja:sp"},"scim":{"enabled":true},"workload_oidc_issuers":[{"name":"k8s-sa","issuer_url":"https://kubernetes.default.svc.cluster.local","audiences":["sts.gamja.internal"],"allowed_algorithms":["RS256","EdDSA"],"jwks_uri_override":"   ","enabled":true}]}"#,
+        r#"{"oidc":{"enabled":true,"preset":"okta","issuer_url":"https://idp.example.com","client_id":"console-app","client_secret":"super-secret-oidc-key-9999","admin_claim":"groups","admin_value":"cluster-admins"},"saml":{"enabled":true,"idp_metadata_url":null,"idp_metadata_xml":"<EntityDescriptor entityID=\"urn:idp\"/>","sp_entity_id":"urn:gamja:sp"},"scim":{"enabled":true,"static_bearer_token":"scim_static_initial_token_7777"},"workload_oidc_issuers":[{"name":"k8s-sa","issuer_url":"https://kubernetes.default.svc.cluster.local","audiences":["sts.gamja.internal"],"allowed_algorithms":["RS256","EdDSA"],"jwks_uri_override":"   ","enabled":true}]}"#,
     );
     apply(
         &store,
@@ -470,12 +470,22 @@ fn external_auth_masking_scim_rotate_reopen_and_delta_merge_equivalence() {
         },
     );
     let v1 = store.external_auth_config();
+    let v1_runtime = store.external_auth_runtime_config();
     assert!(
         v1.oidc.enabled
             && v1.oidc.client_secret_masked.as_deref() == Some("****9999")
+            && v1.scim.enabled
+            && v1.scim.token_masked.as_deref() == Some("****7777")
+            && v1_runtime
+                .scim_static_bearer_token
+                .as_ref()
+                .map(|s| s.expose_secret())
+                == Some("scim_static_initial_token_7777")
             && v1.workload_oidc_issuers[0].jwks_uri_override.is_none()
             && !format!("{:?}", store.external_auth_internal())
                 .contains("super-secret-oidc-key-9999")
+            && !format!("{:?}", store.external_auth_internal())
+                .contains("scim_static_initial_token_7777")
     );
 
     let hash = "ab".repeat(32);
@@ -491,6 +501,7 @@ fn external_auth_masking_scim_rotate_reopen_and_delta_merge_equivalence() {
         })),
     );
     req.oidc.client_secret = None;
+    req.scim.static_bearer_token = None;
     req.oidc.admin_value = "platform-admins".into();
     apply(
         &store,

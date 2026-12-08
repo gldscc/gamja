@@ -220,11 +220,17 @@ pub struct SamlExternalAuthUpsertReq {
 }
 
 /// Upsert payload for SCIM 2.0 configuration.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScimExternalAuthUpsertReq {
     #[serde(default)]
     pub enabled: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "crate::secret::serialize_option_exposed"
+    )]
+    pub static_bearer_token: Option<SecretString>,
 }
 
 /// Combined upsert payload for `PUT /console/api/admin/auth/config` and `/v1/ctrl/ops/auth/upsert`.
@@ -294,6 +300,16 @@ impl ExternalAuthUpsertReq {
             if !has_url && !has_xml {
                 return Err(Error::InvalidArgument(
                     "enabled SAML requires idp_metadata_url or idp_metadata_xml".into(),
+                ));
+            }
+        }
+        if let Some(tok) = &self.scim.static_bearer_token {
+            let raw = tok.expose_secret();
+            if !raw.is_empty()
+                && (raw.len() < 16 || raw.len() > 256 || raw.chars().any(char::is_control))
+            {
+                return Err(Error::InvalidArgument(
+                    "SCIM static_bearer_token must be 16..=256 non-control bytes".into(),
                 ));
             }
         }
@@ -617,5 +633,33 @@ mod tests {
         blank_jwks.jwks_uri_override =
             Some("https://keys.example.com/.well-known/jwks.json".into());
         assert!(req_with(vec![blank_jwks]).validate().is_ok());
+    }
+
+    #[test]
+    fn scim_upsert_static_token_is_optional_redacted_and_bounded() {
+        let from_ui: ExternalAuthUpsertReq =
+            serde_json::from_str(r#"{"scim":{"enabled":true}}"#).unwrap();
+        assert!(from_ui.scim.enabled);
+        assert!(from_ui.scim.static_bearer_token.is_none());
+        assert!(from_ui.validate().is_ok());
+
+        let mut with_tok = from_ui;
+        with_tok.scim.static_bearer_token = Some(SecretString::new("scim_static_token_0123456789"));
+        assert!(with_tok.validate().is_ok());
+        assert!(
+            !format!("{with_tok:?}").contains("scim_static_token_0123456789"),
+            "Debug must redact SCIM static bearer token"
+        );
+        let wire = serde_json::to_string(&with_tok).unwrap();
+        assert!(wire.contains("scim_static_token_0123456789"));
+
+        let mut too_short = with_tok.clone();
+        too_short.scim.static_bearer_token = Some(SecretString::new("short"));
+        assert!(too_short.validate().is_err());
+
+        let mut with_ctrl = with_tok;
+        with_ctrl.scim.static_bearer_token =
+            Some(SecretString::new("scim_token_with_\nnewline_1234"));
+        assert!(with_ctrl.validate().is_err());
     }
 }

@@ -2222,9 +2222,19 @@ impl TlsClusterHarness {
                             sp_entity_id: up.saml.sp_entity_id.clone(),
                             acs_url: None,
                         };
+                        let next_scim_token = up
+                            .scim
+                            .static_bearer_token
+                            .clone()
+                            .filter(|s| !s.expose_secret().is_empty())
+                            .or_else(|| g.scim_static_bearer_token.clone());
+                        let scim_masked = next_scim_token
+                            .as_ref()
+                            .map(|s| contracts::events::mask_secret(s.expose_secret()))
+                            .or_else(|| g.config.scim.token_masked.clone());
                         let scim = contracts::ops::ScimExternalAuthConfig {
                             enabled: up.scim.enabled,
-                            token_masked: g.config.scim.token_masked.clone(),
+                            token_masked: scim_masked,
                             scim_endpoint: None,
                         };
                         let cfg = contracts::ops::ExternalAuthConfig {
@@ -2240,6 +2250,7 @@ impl TlsClusterHarness {
                         };
                         g.config = cfg.clone();
                         g.oidc_client_secret = next_secret;
+                        g.scim_static_bearer_token = next_scim_token;
                         ok(&cfg)
                     }
                     "/v1/ctrl/ops/auth/scim/rotate" => {

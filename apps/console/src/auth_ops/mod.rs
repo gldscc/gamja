@@ -175,10 +175,19 @@ impl ConsoleAuthService {
             .filter(|s| !s.expose_secret().is_empty())
             .map(|s| Zeroizing::new(s.expose_secret().to_owned()));
 
+        let incoming_scim_token = req
+            .scim
+            .static_bearer_token
+            .take()
+            .filter(|s| !s.expose_secret().is_empty())
+            .map(|s| Zeroizing::new(s.expose_secret().to_owned()));
+
         let effective_secret = incoming_secret
             .clone()
             .or_else(|| self.secrets.oidc_secret());
-        let current_scim_token = self.secrets.scim_token();
+        let effective_scim_token = incoming_scim_token
+            .clone()
+            .or_else(|| self.secrets.scim_token());
 
         let oidc_cfg = build_oidc_config(
             req.oidc.enabled,
@@ -197,7 +206,7 @@ impl ConsoleAuthService {
 
         let mut scim_cfg = ScimConfig::new();
         scim_cfg.enabled = req.scim.enabled;
-        scim_cfg.static_bearer_token = current_scim_token.clone();
+        scim_cfg.static_bearer_token = effective_scim_token.clone();
 
         let next_state = ExternalAuthState {
             oidc: oidc_cfg,
@@ -206,17 +215,19 @@ impl ConsoleAuthService {
         };
         next_state.validate(self.allow_insecure_loopback)?;
 
-        // Restore incoming secret into request for backend persistence; workload OIDC issuers
+        // Persist effective active secrets so the first Controller-backed save preserves
+        // static OIDC/SCIM credentials when form fields are left blank; workload OIDC issuers
         // are persisted solely in canonical `_gamja.idp.oidc` (never duplicated in Controller Raft).
-        req.oidc.client_secret = incoming_secret
+        req.oidc.client_secret = effective_secret
+            .as_ref()
+            .map(|s| SecretString::new(s.as_str()));
+        req.scim.static_bearer_token = effective_scim_token
             .as_ref()
             .map(|s| SecretString::new(s.as_str()));
         req.workload_oidc_issuers.clear();
+        req.validate()?;
 
-        let mut saved = self
-            .backend
-            .upsert_config(req, effective_secret.clone())
-            .await?;
+        let mut saved = self.backend.upsert_config(req).await?;
 
         let saved_issuers = self
             .authority
@@ -224,12 +235,13 @@ impl ConsoleAuthService {
             .await?;
         self.authority.reload_external_auth(next_state).await?;
         self.secrets.set_oidc_secret(effective_secret.clone());
+        self.secrets.set_scim_token(effective_scim_token.clone());
         *self.last_synced.lock() = Some(ExternalAuthRuntimeConfig {
             config: saved.clone(),
             oidc_client_secret: effective_secret
                 .as_deref()
                 .map(|s| SecretString::new(s.as_str())),
-            scim_static_bearer_token: current_scim_token
+            scim_static_bearer_token: effective_scim_token
                 .as_deref()
                 .map(|s| SecretString::new(s.as_str())),
         });

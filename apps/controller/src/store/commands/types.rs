@@ -125,6 +125,22 @@ impl StoredExternalAuthConfig {
             Some(s) if !s.expose_secret().is_empty() => Some(s.clone()),
             _ => prev.oidc.client_secret.clone(),
         };
+        let (scim_token_hash, scim_token_masked, scim_static_bearer_token) =
+            match &req.scim.static_bearer_token {
+                Some(tok) if !tok.expose_secret().is_empty() => {
+                    let raw = tok.expose_secret();
+                    (
+                        Some(blake3::hash(raw.as_bytes()).to_hex().to_string()),
+                        Some(mask_secret(raw)),
+                        Some(tok.clone()),
+                    )
+                }
+                _ => (
+                    prev.scim.token_hash.clone(),
+                    prev.scim.token_masked.clone(),
+                    prev.scim.static_bearer_token.clone(),
+                ),
+            };
         Self {
             oidc: OidcExternalAuthUpsertReq {
                 enabled: req.oidc.enabled,
@@ -162,9 +178,9 @@ impl StoredExternalAuthConfig {
             },
             scim: StoredScimAuthConfig {
                 enabled: req.scim.enabled,
-                token_hash: prev.scim.token_hash.clone(),
-                token_masked: prev.scim.token_masked.clone(),
-                static_bearer_token: prev.scim.static_bearer_token.clone(),
+                token_hash: scim_token_hash,
+                token_masked: scim_token_masked,
+                static_bearer_token: scim_static_bearer_token,
             },
             workload_oidc_issuers: req
                 .workload_oidc_issuers
