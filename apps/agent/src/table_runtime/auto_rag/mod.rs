@@ -5,6 +5,8 @@
 mod reader;
 mod rpc_handler;
 mod runtime;
+#[cfg(test)]
+mod tests;
 
 pub use reader::{AutoRagObjectReader, CatalogAutoRagObjectReader};
 pub use rpc_handler::AgentAutoRagRpc;
