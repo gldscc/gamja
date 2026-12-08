@@ -103,6 +103,7 @@ struct RpcClientInner {
     tls: Option<ClientTlsConfig>,
     timeout: Duration,
     prefer_quic: bool,
+    quic_profile: quic::QuicProfile,
     lanes: Box<[RpcLane]>,
     next_lane: AtomicUsize,
 }
@@ -120,12 +121,19 @@ async fn connect_session_async(
     server_name: String,
     tls: Option<ClientTlsConfig>,
     prefer_quic: bool,
+    quic_profile: quic::QuicProfile,
     timeout: Duration,
 ) -> Result<ActiveSession> {
     if let Some(tls_cfg) = tls {
         if prefer_quic {
-            match quic::connect_client(target, &server_name, tls_cfg.rpc_config.clone(), timeout)
-                .await
+            match quic::connect_client(
+                target,
+                &server_name,
+                tls_cfg.rpc_config.clone(),
+                timeout,
+                quic_profile,
+            )
+            .await
             {
                 Ok((endpoint, conn)) => {
                     return Ok(ActiveSession::Quic {
@@ -152,22 +160,58 @@ async fn connect_session_async(
 }
 
 impl RpcClient {
+    #[cfg(test)]
     pub(crate) fn new(
         target: SocketAddr,
         server_name: String,
         tls: Option<ClientTlsConfig>,
         timeout: Duration,
     ) -> Self {
-        let lane_count = default_rpc_lanes(tls.is_some());
-        Self::with_lanes(target, server_name, tls, timeout, lane_count)
+        Self::with_profile(
+            target,
+            server_name,
+            tls,
+            timeout,
+            quic::QuicProfile::BulkData,
+        )
     }
 
+    pub(crate) fn with_profile(
+        target: SocketAddr,
+        server_name: String,
+        tls: Option<ClientTlsConfig>,
+        timeout: Duration,
+        quic_profile: quic::QuicProfile,
+    ) -> Self {
+        let lane_count = default_rpc_lanes(tls.is_some());
+        Self::with_lanes_and_profile(target, server_name, tls, timeout, lane_count, quic_profile)
+    }
+
+    #[cfg(test)]
     pub(crate) fn with_lanes(
         target: SocketAddr,
         server_name: String,
         tls: Option<ClientTlsConfig>,
         timeout: Duration,
         lane_count: usize,
+    ) -> Self {
+        Self::with_lanes_and_profile(
+            target,
+            server_name,
+            tls,
+            timeout,
+            lane_count,
+            quic::QuicProfile::BulkData,
+        )
+    }
+
+    pub(crate) fn with_lanes_and_profile(
+        target: SocketAddr,
+        server_name: String,
+        tls: Option<ClientTlsConfig>,
+        timeout: Duration,
+        lane_count: usize,
+        quic_profile: quic::QuicProfile,
     ) -> Self {
         let count = lane_count.clamp(1, 16);
         let lanes = (0..count)
@@ -181,6 +225,7 @@ impl RpcClient {
                 tls,
                 timeout,
                 prefer_quic: true,
+                quic_profile,
                 lanes,
                 next_lane: AtomicUsize::new(0),
             }),
@@ -233,11 +278,13 @@ impl RpcClient {
         let server_name = self.inner.server_name.clone();
         let tls = self.inner.tls.clone();
         let prefer_quic = self.inner.prefer_quic;
+        let quic_profile = self.inner.quic_profile;
         block_on_rpc(connect_session_async(
             target,
             server_name,
             tls,
             prefer_quic,
+            quic_profile,
             timeout,
         ))
     }
@@ -412,6 +459,7 @@ impl RpcClient {
                         inner.server_name.clone(),
                         inner.tls.clone(),
                         inner.prefer_quic,
+                        inner.quic_profile,
                         timeout,
                     )
                     .await?;

@@ -1246,6 +1246,7 @@ fn make_test_conn_ctx(
         iam_verifier: Arc::new(RdsIamVerifier::new("us-east-1", "default", 300, true, None)),
         preauth_memory_budget: budget,
         max_frame_bytes: gamja_gw_rdb::pgwire::codec::DEFAULT_MAX_PG_FRAME_BYTES,
+        frame_read_timeout: gamja_gw_rdb::pgwire::codec::DEFAULT_PG_FRAME_READ_TIMEOUT,
         frame_memory_budget: Arc::new(gateway_kit::http::BodyByteBudget::new(
             gamja_gw_rdb::pgwire::codec::DEFAULT_PG_FRAME_MEMORY_BUDGET_BYTES,
         )),

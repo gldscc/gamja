@@ -9,11 +9,16 @@ use pki::extract_peer_principal;
 use std::{sync::Arc, time::Duration};
 use tokio::sync::watch;
 
+pub(super) struct TlsReloadConfig {
+    pub(super) quic_profile: quic::QuicProfile,
+    pub(super) request_timeout: Duration,
+    pub(super) allow_unauthenticated_client: bool,
+}
+
 pub(super) fn reload_tls(
     slot: &ArcSwap<tokio_rustls::TlsAcceptor>,
     quic: &ArcSwapOption<quinn::Endpoint>,
-    request_timeout: Duration,
-    allow_unauthenticated_client: bool,
+    config: TlsReloadConfig,
     certificate_pem: &[u8],
     key_pem: &[u8],
     client_ca_pem: &[u8],
@@ -22,16 +27,17 @@ pub(super) fn reload_tls(
         certificate_pem,
         key_pem,
         client_ca_pem,
-        allow_unauthenticated_client,
+        config.allow_unauthenticated_client,
     )?;
     if let Some(ep) = quic.load().as_ref() {
         let rpc_cfg = pki::tls::server_rpc_config(
             certificate_pem,
             key_pem,
             client_ca_pem,
-            allow_unauthenticated_client,
+            config.allow_unauthenticated_client,
         )?;
-        let quinn_cfg = quic::build_server_config(rpc_cfg, request_timeout)?;
+        let quinn_cfg =
+            quic::build_server_config(rpc_cfg, config.request_timeout, config.quic_profile)?;
         ep.set_server_config(Some(quinn_cfg));
     }
     slot.store(Arc::new(next));
@@ -130,12 +136,20 @@ mod tests {
         let quic = ArcSwapOption::empty();
         let before = Arc::clone(&*slot.load());
 
+        let reload_cfg = TlsReloadConfig {
+            quic_profile: quic::QuicProfile::BulkData,
+            request_timeout: Duration::from_secs(5),
+            allow_unauthenticated_client: false,
+        };
         assert!(
             reload_tls(
                 &slot,
                 &quic,
-                Duration::from_secs(5),
-                false,
+                TlsReloadConfig {
+                    quic_profile: reload_cfg.quic_profile,
+                    request_timeout: reload_cfg.request_timeout,
+                    allow_unauthenticated_client: reload_cfg.allow_unauthenticated_client,
+                },
                 b"invalid",
                 b"invalid",
                 b"invalid",
@@ -147,8 +161,7 @@ mod tests {
         reload_tls(
             &slot,
             &quic,
-            Duration::from_secs(5),
-            false,
+            reload_cfg,
             leaf2.cert_pem.as_bytes(),
             kp2.key_pem.as_bytes(),
             ca2_mat.cert_pem.as_bytes(),

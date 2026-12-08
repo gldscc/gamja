@@ -75,6 +75,7 @@ pub struct PgWireLimits {
     pub handshake_timeout: Duration,
     pub preauth_memory_budget: Arc<PreAuthMemoryBudget>,
     pub max_frame_bytes: usize,
+    pub frame_read_timeout: Duration,
     pub frame_memory_budget: Arc<BodyByteBudget>,
 }
 
@@ -86,6 +87,7 @@ impl PgWireLimits {
                 DEFAULT_PREAUTH_MEMORY_BUDGET_BYTES,
             )),
             max_frame_bytes: DEFAULT_MAX_PG_FRAME_BYTES,
+            frame_read_timeout: handshake_timeout,
             frame_memory_budget: Arc::new(BodyByteBudget::new(
                 DEFAULT_PG_FRAME_MEMORY_BUDGET_BYTES,
             )),
@@ -99,6 +101,11 @@ impl PgWireLimits {
 
     pub fn with_max_frame_bytes(mut self, max_frame_bytes: usize) -> Self {
         self.max_frame_bytes = clamp_max_pg_frame_bytes(max_frame_bytes);
+        self
+    }
+
+    pub fn with_frame_read_timeout(mut self, timeout: Duration) -> Self {
+        self.frame_read_timeout = timeout;
         self
     }
 

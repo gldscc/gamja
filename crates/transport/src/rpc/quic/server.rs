@@ -23,14 +23,12 @@ use tokio::sync::{mpsc, watch};
 pub(crate) fn build_server_config(
     tls: Arc<rustls::ServerConfig>,
     idle_timeout: Duration,
+    profile: QuicProfile,
 ) -> Result<quinn::ServerConfig> {
     let quic_tls = quinn::crypto::rustls::QuicServerConfig::try_from(tls)
         .map_err(|_| Error::InvalidArgument("invalid QUIC server TLS config".into()))?;
     let mut server = quinn::ServerConfig::with_crypto(Arc::new(quic_tls));
-    server.transport_config(Arc::new(transport_config(
-        idle_timeout,
-        QuicProfile::BulkData,
-    )));
+    server.transport_config(Arc::new(transport_config(idle_timeout, profile)));
     Ok(server)
 }
 
@@ -38,8 +36,9 @@ pub(crate) fn bind_server_endpoint(
     udp_socket: UdpSocket,
     tls: Arc<rustls::ServerConfig>,
     idle_timeout: Duration,
+    profile: QuicProfile,
 ) -> Result<quinn::Endpoint> {
-    let server_cfg = build_server_config(tls, idle_timeout)?;
+    let server_cfg = build_server_config(tls, idle_timeout, profile)?;
     quinn::Endpoint::new(
         quinn::EndpointConfig::default(),
         Some(server_cfg),

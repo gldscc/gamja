@@ -6,8 +6,7 @@ use super::preauth::{
     startup_param_entry_bytes,
 };
 use contracts::rdb::{RdbError, RdbErrorCode, RdbResult};
-use gateway_kit::http::BodyByteBudget;
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 pub const PG_PROTOCOL_V3: i32 = 196_608;
@@ -23,6 +22,9 @@ pub const MAX_PG_FRAME_BYTES_CEILING: usize = 8 * 1024 * 1024;
 pub const DEFAULT_PG_FRAME_MEMORY_BUDGET_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum scratch buffer capacity retained per idle pgwire connection (`64 KiB`).
 pub const PG_FRAME_IDLE_RETAIN_BYTES: usize = 64 * 1024;
+/// Default deadline to finish receiving an in-progress post-auth pgwire frame once its
+/// first byte has arrived (`30s`).
+pub const DEFAULT_PG_FRAME_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Clamp a configured pgwire frame ceiling into `[MIN_PG_FRAME_BYTES, MAX_PG_FRAME_BYTES_CEILING]`.
 pub const fn clamp_max_pg_frame_bytes(bytes: usize) -> usize {
@@ -218,86 +220,9 @@ pub async fn read_auth_password_message<R: AsyncRead + Unpin>(
     .await
 }
 
-/// Bounded per-connection PostgreSQL v3 frame reader gated by a shared node-wide
-/// [`BodyByteBudget`], shrinking oversized scratch buffers after each frame so
-/// idle connections never retain peak-sized allocations.
-pub struct PgFrameReader {
-    max_frame_bytes: usize,
-    budget: Arc<BodyByteBudget>,
-    buf: Vec<u8>,
-}
+pub use super::frame_reader::{PgFrame, PgFrameReader};
 
-impl PgFrameReader {
-    pub fn new(max_frame_bytes: usize, budget: Arc<BodyByteBudget>) -> Self {
-        Self {
-            max_frame_bytes: clamp_max_pg_frame_bytes(max_frame_bytes),
-            budget,
-            buf: Vec::new(),
-        }
-    }
-
-    pub const fn max_frame_bytes(&self) -> usize {
-        self.max_frame_bytes
-    }
-
-    /// Read the next tagged frontend message, returning `Ok(None)` on clean EOF.
-    pub async fn read_message<R: AsyncRead + Unpin>(
-        &mut self,
-        reader: &mut R,
-    ) -> RdbResult<Option<FrontendMessage>> {
-        let mut tag_buf = [0u8; 1];
-        match reader.read(&mut tag_buf).await {
-            Ok(0) => return Ok(None),
-            Ok(_) => {}
-            Err(e) => return Err(RdbError::internal(format!("PG read error: {e}"))),
-        }
-        let tag = tag_buf[0];
-        let len = reader
-            .read_i32()
-            .await
-            .map_err(|e| RdbError::internal(format!("PG length read error: {e}")))?;
-        if len < 4 {
-            return Err(RdbError::syntax("invalid PostgreSQL message length"));
-        }
-        let frame_len = len as usize;
-        if frame_len > self.max_frame_bytes {
-            return Err(RdbError::new(
-                RdbErrorCode::OutOfMemory,
-                format!(
-                    "PostgreSQL frame length {frame_len} exceeds limit of {} bytes",
-                    self.max_frame_bytes
-                ),
-            ));
-        }
-        let body_len = frame_len - 4;
-        let _lease = self.budget.try_reserve(body_len).ok_or_else(|| {
-            RdbError::new(
-                RdbErrorCode::OutOfMemory,
-                "pgwire frame memory admission budget exceeded",
-            )
-        })?;
-        self.buf.clear();
-        self.buf.resize(body_len, 0);
-        if body_len > 0
-            && let Err(e) = reader.read_exact(&mut self.buf[..body_len]).await
-        {
-            self.shrink_idle_buffer();
-            return Err(RdbError::internal(format!("PG payload read error: {e}")));
-        }
-        let parsed = parse_frontend_message(tag, &self.buf[..body_len]).map(Some);
-        self.shrink_idle_buffer();
-        parsed
-    }
-
-    fn shrink_idle_buffer(&mut self) {
-        self.buf.clear();
-        if self.buf.capacity() > PG_FRAME_IDLE_RETAIN_BYTES {
-            self.buf = Vec::new();
-        }
-    }
-}
-
-fn parse_frontend_message(tag: u8, body: &[u8]) -> RdbResult<FrontendMessage> {
+pub(super) fn parse_frontend_message(tag: u8, body: &[u8]) -> RdbResult<FrontendMessage> {
     match tag {
         b'p' => Ok(FrontendMessage::Password(body.to_vec())),
         b'Q' => {
@@ -476,124 +401,5 @@ pub fn resolve_format(formats: &[i16], col_idx: usize) -> i16 {
         0 => 0,
         1 => formats[0],
         _ => formats.get(col_idx).copied().unwrap_or(0),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use tokio::io::AsyncWriteExt;
-
-    fn encode_query_frame(sql: &str) -> Vec<u8> {
-        let len = (4 + sql.len() + 1) as i32;
-        let mut frame = Vec::with_capacity(1 + len as usize);
-        frame.push(b'Q');
-        frame.extend_from_slice(&len.to_be_bytes());
-        frame.extend_from_slice(sql.as_bytes());
-        frame.push(0);
-        frame
-    }
-
-    #[test]
-    fn clamp_max_pg_frame_bytes_enforces_bounds() {
-        assert_eq!(clamp_max_pg_frame_bytes(0), MIN_PG_FRAME_BYTES);
-        assert_eq!(clamp_max_pg_frame_bytes(1024), MIN_PG_FRAME_BYTES);
-        assert_eq!(
-            clamp_max_pg_frame_bytes(DEFAULT_MAX_PG_FRAME_BYTES),
-            DEFAULT_MAX_PG_FRAME_BYTES
-        );
-        assert_eq!(
-            clamp_max_pg_frame_bytes(32 * 1024 * 1024),
-            MAX_PG_FRAME_BYTES_CEILING
-        );
-    }
-
-    #[tokio::test]
-    async fn pg_frame_reader_rejects_oversized_frame_with_sqlstate_53200() {
-        let budget = Arc::new(BodyByteBudget::new(DEFAULT_PG_FRAME_MEMORY_BUDGET_BYTES));
-        let mut reader = PgFrameReader::new(MIN_PG_FRAME_BYTES, Arc::clone(&budget));
-        assert_eq!(reader.max_frame_bytes(), MIN_PG_FRAME_BYTES);
-
-        let oversized_len = (MIN_PG_FRAME_BYTES + 1) as i32;
-        let mut raw = Vec::new();
-        raw.push(b'Q');
-        raw.extend_from_slice(&oversized_len.to_be_bytes());
-        let mut cursor = std::io::Cursor::new(raw);
-
-        let err = reader.read_message(&mut cursor).await.unwrap_err();
-        assert_eq!(err.code, RdbErrorCode::OutOfMemory);
-        assert_eq!(err.sqlstate(), "53200");
-        assert_eq!(budget.in_use(), 0);
-    }
-
-    #[tokio::test]
-    async fn pg_frame_reader_enforces_shared_budget_under_concurrency_and_releases() {
-        // Budget allows one 128 KiB frame at a time, not two concurrently.
-        let budget = Arc::new(BodyByteBudget::new(160 * 1024));
-        let mut reader_a = PgFrameReader::new(DEFAULT_MAX_PG_FRAME_BYTES, Arc::clone(&budget));
-        let mut reader_b = PgFrameReader::new(DEFAULT_MAX_PG_FRAME_BYTES, Arc::clone(&budget));
-
-        let payload_len = 128 * 1024;
-        let sql_a = "a".repeat(payload_len);
-        let frame_a = encode_query_frame(&sql_a);
-
-        // Stream A sends only the header first so reader_a holds its 128 KiB budget lease
-        // while awaiting the body bytes.
-        let (mut writer_a, mut stream_a) = tokio::io::duplex(256 * 1024);
-        writer_a.write_all(&frame_a[..5]).await.unwrap();
-
-        let task_a = tokio::spawn(async move {
-            let msg = reader_a.read_message(&mut stream_a).await?;
-            Ok::<_, RdbError>((msg, reader_a.buf.capacity()))
-        });
-
-        // Wait until task_a has reserved its lease against the shared budget.
-        for _ in 0..50 {
-            if budget.in_use() >= payload_len {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-        assert_eq!(budget.in_use(), payload_len + 1);
-
-        // Concurrent reader_b requesting another 128 KiB frame must fail closed with 53200.
-        let frame_b = encode_query_frame(&"b".repeat(payload_len));
-        let mut cursor_b = std::io::Cursor::new(frame_b.clone());
-        let err = reader_b.read_message(&mut cursor_b).await.unwrap_err();
-        assert_eq!(err.code, RdbErrorCode::OutOfMemory);
-        assert_eq!(err.sqlstate(), "53200");
-
-        // Complete stream A so its lease is released and oversized buffer is shrunk.
-        writer_a.write_all(&frame_a[5..]).await.unwrap();
-        let (msg_a, cap_a) = task_a.await.unwrap().unwrap();
-        assert_eq!(msg_a, Some(FrontendMessage::Query(sql_a)));
-        assert!(cap_a <= PG_FRAME_IDLE_RETAIN_BYTES);
-        assert_eq!(budget.in_use(), 0);
-
-        // Now reader_b succeeds once the shared budget is freed.
-        let mut cursor_b_retry = std::io::Cursor::new(frame_b);
-        let msg_b = reader_b.read_message(&mut cursor_b_retry).await.unwrap();
-        assert!(matches!(msg_b, Some(FrontendMessage::Query(_))));
-        assert_eq!(budget.in_use(), 0);
-    }
-
-    #[tokio::test]
-    async fn pg_frame_reader_shrinks_oversized_buffer_and_reuses_small_buffer() {
-        let budget = Arc::new(BodyByteBudget::new(DEFAULT_PG_FRAME_MEMORY_BUDGET_BYTES));
-        let mut reader = PgFrameReader::new(DEFAULT_MAX_PG_FRAME_BYTES, Arc::clone(&budget));
-
-        let large_sql = "x".repeat(256 * 1024);
-        let mut large_cursor = std::io::Cursor::new(encode_query_frame(&large_sql));
-        let msg = reader.read_message(&mut large_cursor).await.unwrap();
-        assert_eq!(msg, Some(FrontendMessage::Query(large_sql)));
-        assert_eq!(reader.buf.capacity(), 0);
-
-        let small_sql = "SELECT 1";
-        let mut small_cursor = std::io::Cursor::new(encode_query_frame(small_sql));
-        let msg = reader.read_message(&mut small_cursor).await.unwrap();
-        assert_eq!(msg, Some(FrontendMessage::Query(small_sql.into())));
-        let retained_cap = reader.buf.capacity();
-        assert!(retained_cap > 0 && retained_cap <= PG_FRAME_IDLE_RETAIN_BYTES);
-        assert_eq!(budget.in_use(), 0);
     }
 }

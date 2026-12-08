@@ -69,6 +69,14 @@ impl BodyByteBudget {
         self.limit.saturating_sub(self.in_use())
     }
 
+    /// Construct a zero-byte RAII lease bound to this budget that can grow via [`BodyBudgetGuard::try_grow`].
+    pub fn empty_guard(self: &Arc<Self>) -> BodyBudgetGuard {
+        BodyBudgetGuard {
+            budget: Arc::clone(self),
+            reserved: 0,
+        }
+    }
+
     /// Atomically reserve `bytes` from the aggregate budget, returning an RAII lease.
     pub fn try_reserve(self: &Arc<Self>, bytes: usize) -> Option<BodyBudgetGuard> {
         if !self.try_add(bytes) {

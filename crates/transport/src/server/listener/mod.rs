@@ -8,7 +8,7 @@ pub use accept::PreboundListener;
 use super::{
     BlockServices, MultiplexServices, ObjectServices, ServerConfig, ServerState, auth, block,
 };
-use crate::{metrics::RpcMetrics, wire};
+use crate::{metrics::RpcMetrics, rpc::quic::QuicProfile, wire};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use contracts::{
     ObjectService,
@@ -23,6 +23,7 @@ pub struct ServerHandle {
     address: std::net::SocketAddr,
     tls: Option<Arc<ArcSwap<tokio_rustls::TlsAcceptor>>>,
     quic: Arc<ArcSwapOption<quinn::Endpoint>>,
+    quic_profile: QuicProfile,
     request_timeout: Duration,
     allow_unauthenticated_client: bool,
     rpc_metrics: Arc<RpcMetrics>,
@@ -34,6 +35,11 @@ pub struct ServerHandle {
 impl ServerHandle {
     pub fn address(&self) -> std::net::SocketAddr {
         self.address
+    }
+
+    /// Configured QUIC flow-control workload profile for this listener.
+    pub fn quic_profile(&self) -> QuicProfile {
+        self.quic_profile
     }
 
     pub fn rpc_metrics(&self) -> Arc<RpcMetrics> {
@@ -61,8 +67,11 @@ impl ServerHandle {
         tls::reload_tls(
             slot,
             &self.quic,
-            self.request_timeout,
-            self.allow_unauthenticated_client,
+            tls::TlsReloadConfig {
+                quic_profile: self.quic_profile,
+                request_timeout: self.request_timeout,
+                allow_unauthenticated_client: self.allow_unauthenticated_client,
+            },
             certificate_pem,
             key_pem,
             client_ca_pem,
@@ -309,6 +318,7 @@ fn start_multiplex_internal_opts(
         .enable_all()
         .build()?;
     let shutdown_timeout = config.request_timeout;
+    let quic_profile = config.quic_profile;
     let checkpoint_interval = services
         .data
         .block
@@ -371,6 +381,7 @@ fn start_multiplex_internal_opts(
         address,
         tls: handle_tls,
         quic: handle_quic,
+        quic_profile,
         request_timeout: shutdown_timeout,
         allow_unauthenticated_client,
         rpc_metrics: handle_metrics,

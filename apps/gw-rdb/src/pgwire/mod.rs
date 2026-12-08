@@ -4,6 +4,7 @@ pub mod auth_flow;
 pub mod backend_buf;
 pub mod codec;
 pub mod extended;
+mod frame_reader;
 pub mod preauth;
 pub mod session;
 pub mod sql_util;
@@ -73,6 +74,7 @@ impl PgWireServer {
             iam_verifier: Arc::clone(&self.iam_verifier),
             preauth_memory_budget: Arc::clone(&self.limits.preauth_memory_budget),
             max_frame_bytes: self.limits.max_frame_bytes,
+            frame_read_timeout: self.limits.frame_read_timeout,
             frame_memory_budget: Arc::clone(&self.limits.frame_memory_budget),
             cluster: self.cluster.clone(),
             peer_ip,
