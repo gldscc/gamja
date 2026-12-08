@@ -138,6 +138,7 @@ pub enum PeerRole {
     CsiNode,
     CsiController,
     CliAdmin,
+    Edge,
 }
 
 impl PeerRole {
@@ -160,6 +161,7 @@ impl PeerRole {
             Self::CsiNode => "csi-node",
             Self::CsiController => "csi-controller",
             Self::CliAdmin => "cli-admin",
+            Self::Edge => "edge",
         }
     }
 
@@ -182,6 +184,7 @@ impl PeerRole {
             "csi-node" => Some(Self::CsiNode),
             "csi-controller" => Some(Self::CsiController),
             "cli-admin" => Some(Self::CliAdmin),
+            "edge" => Some(Self::Edge),
             _ => None,
         }
     }
@@ -197,7 +200,21 @@ impl PeerRole {
 
     /// Whether certificates issued for this role include `serverAuth` EKU in addition to `clientAuth`.
     pub const fn needs_server_auth(self) -> bool {
-        matches!(self, Self::Agent | Self::Controller | Self::Autopilot)
+        matches!(
+            self,
+            Self::Agent
+                | Self::Controller
+                | Self::Autopilot
+                | Self::Console
+                | Self::GatewayS3
+                | Self::GatewayTable
+                | Self::GatewayRegistry
+                | Self::GatewayWebdav
+                | Self::GatewaySqs
+                | Self::GatewayRdb
+                | Self::GatewayFunction
+                | Self::IdVault
+        )
     }
 }
 

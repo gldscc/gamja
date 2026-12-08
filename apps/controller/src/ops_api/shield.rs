@@ -208,6 +208,7 @@ mod tests {
             body: Vec::new(),
             fingerprint: peer.as_ref().map(|p| p.fingerprint),
             peer,
+            remote_addr: None,
         }
     }
 

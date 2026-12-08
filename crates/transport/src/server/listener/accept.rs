@@ -205,10 +205,11 @@ async fn run_server_loop(
                         stopping_rx.clone(),
                     );
                 }
-            (stream, _) = streaming::net::accept_resilient(&listener) => {
+            (stream, peer_addr) = streaming::net::accept_resilient(&listener) => {
                 spawn_tcp_connection(
                     &mut tasks,
                     stream,
+                    peer_addr,
                     AcceptConnCtx {
                         connections: &connections,
                         shared_tls: ctx.shared_tls.as_deref(),
@@ -289,6 +290,7 @@ struct AcceptConnCtx<'a> {
 fn spawn_tcp_connection(
     tasks: &mut tokio::task::JoinSet<()>,
     stream: tokio::net::TcpStream,
+    peer_addr: std::net::SocketAddr,
     ctx: AcceptConnCtx<'_>,
 ) {
     while tasks.try_join_next().is_some() {}
@@ -304,6 +306,7 @@ fn spawn_tcp_connection(
         let _permit = permit;
         serve_accepted_tcp(
             stream,
+            peer_addr,
             acceptor,
             state,
             is_http_controller,
@@ -316,6 +319,7 @@ fn spawn_tcp_connection(
 
 async fn serve_accepted_tcp(
     stream: tokio::net::TcpStream,
+    peer_addr: std::net::SocketAddr,
     acceptor: Option<tokio_rustls::TlsAcceptor>,
     state: Arc<ServerState>,
     is_http_controller: bool,
@@ -328,6 +332,7 @@ async fn serve_accepted_tcp(
     };
     accept_tls_connection(
         stream,
+        peer_addr,
         tls,
         state,
         is_http_controller,

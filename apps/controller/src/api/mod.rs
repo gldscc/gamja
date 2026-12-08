@@ -229,12 +229,13 @@ async fn handle_pki_and_audit_route(
             run_blocking("enroll worker failed", move || handle_enroll(&state, body)).await
         }
         "/v1/ctrl/enroll-k8s" => {
+            let peer_ip = req.remote_addr.map(|addr| addr.ip());
             let body: EnrollK8sRequest = match transport::http_json::parse_json_body(&req.body) {
                 Ok(v) => v,
                 Err(err) => return error_response(err),
             };
             run_blocking("enroll-k8s worker failed", move || {
-                handle_enroll_k8s(&state, body)
+                handle_enroll_k8s(&state, body, peer_ip)
             })
             .await
         }
@@ -539,6 +540,7 @@ mod tests {
             body: admin_body.clone(),
             peer: peer.clone(),
             fingerprint: Some([7; 16]),
+            remote_addr: None,
         })
         .await;
         assert_eq!(r1.status, 200);
@@ -547,6 +549,7 @@ mod tests {
             body: admin_body,
             peer: peer.clone(),
             fingerprint: Some([7; 16]),
+            remote_addr: None,
         })
         .await;
         assert_eq!(r2.status, 200);
@@ -566,6 +569,7 @@ mod tests {
             body: tok_body.clone(),
             peer: peer.clone(),
             fingerprint: Some([7; 16]),
+            remote_addr: None,
         })
         .await;
         assert_eq!(t1.status, 200);
@@ -580,6 +584,7 @@ mod tests {
             body: tok_body,
             peer,
             fingerprint: Some([7; 16]),
+            remote_addr: None,
         })
         .await;
         assert_eq!(t2.status, 409);

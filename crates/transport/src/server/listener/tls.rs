@@ -6,7 +6,7 @@ use crate::{
 use arc_swap::{ArcSwap, ArcSwapOption};
 use model::Result;
 use pki::extract_peer_principal;
-use std::{sync::Arc, time::Duration};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::sync::watch;
 
 pub(super) fn reload_tls(
@@ -40,6 +40,7 @@ pub(super) fn reload_tls(
 
 pub(super) async fn accept_tls_connection(
     stream: tokio::net::TcpStream,
+    peer_addr: SocketAddr,
     tls: tokio_rustls::TlsAcceptor,
     state: Arc<ServerState>,
     is_http_controller: bool,
@@ -78,7 +79,7 @@ pub(super) async fn accept_tls_connection(
         None => None,
     };
     if is_http_controller {
-        serve_http_connection(stream, state, peer, stopping).await;
+        serve_http_connection(stream, state, peer, Some(peer_addr), stopping).await;
     } else {
         tcp_mux::serve_connection(stream, state, peer, stopping).await;
     }

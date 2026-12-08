@@ -25,6 +25,7 @@ fn spiffe_uri_and_join_token_validation() -> Result<()> {
         PeerRole::CsiNode,
         PeerRole::CsiController,
         PeerRole::CliAdmin,
+        PeerRole::Edge,
     ] {
         let uri = role.spiffe_uri("node-01.zone_a")?;
         assert_eq!(parse_spiffe_uri(&uri)?, (role, "node-01.zone_a".to_owned()));
@@ -183,5 +184,118 @@ fn embedded_p256_ca_signs_valid_x509v3_certs_for_webpki_rustls_and_openssl() -> 
                 .success()
         );
     }
+    Ok(())
+}
+
+#[test]
+fn gateway_roles_receive_server_auth_eku_and_sans_while_edge_is_client_only() -> Result<()> {
+    let now = now_secs();
+    let (_, ca) = CaAuthority::generate("cluster-eku-test", now)?;
+    let ca_der = CertificateDer::from(ca.cert_der().to_vec());
+    let anchor = webpki::anchor_from_trusted_cert(&ca_der).unwrap();
+    let t = UnixTime::since_unix_epoch(std::time::Duration::from_secs(now));
+
+    let gateway_roles = [
+        (PeerRole::Console, "console"),
+        (PeerRole::GatewayS3, "gw-s3"),
+        (PeerRole::GatewayTable, "gw-table"),
+        (PeerRole::GatewayRegistry, "gw-registry"),
+        (PeerRole::GatewayWebdav, "gw-webdav"),
+        (PeerRole::GatewaySqs, "gw-sqs"),
+        (PeerRole::GatewayRdb, "gw-rdb"),
+        (PeerRole::GatewayFunction, "gw-function"),
+        (PeerRole::IdVault, "id-vault"),
+    ];
+
+    for (idx, (role, service)) in gateway_roles.into_iter().enumerate() {
+        assert!(role.needs_server_auth(), "{role:?} must need serverAuth");
+        let kp = generate_keypair_and_pop(|pk| pk.to_vec())?;
+        let short_dns = format!("release-{service}");
+        let fqdn_dns = format!("release-{service}.gamja.svc.cluster.local");
+        let dns = [short_dns.clone(), fqdn_dns.clone()];
+        let ips = [IpAddr::V4(Ipv4Addr::LOCALHOST)];
+        let leaf = ca.sign_leaf(&LeafCertSpec {
+            serial: 10 + idx as u64,
+            role,
+            node_id: &format!("release-{service}-0"),
+            dns_names: &dns,
+            ip_addrs: &ips,
+            pubkey_sec1: &kp.pubkey_sec1,
+            ttl_secs: LEAF_CERT_TTL_SECS,
+            now_unix_secs: now,
+        })?;
+        let leaf_der = CertificateDer::from(leaf.cert_der.clone());
+        let ee = webpki::EndEntityCert::try_from(&leaf_der).unwrap();
+        for ku in [
+            webpki::KeyUsage::server_auth(),
+            webpki::KeyUsage::client_auth(),
+        ] {
+            ee.verify_for_usage(
+                webpki::ALL_VERIFICATION_ALGS,
+                std::slice::from_ref(&anchor),
+                &[],
+                t,
+                ku,
+                None,
+                None,
+            )
+            .unwrap();
+        }
+        for name in [short_dns.as_str(), fqdn_dns.as_str(), "127.0.0.1"] {
+            ee.verify_is_valid_for_subject_name(&ServerName::try_from(name).unwrap())
+                .unwrap();
+        }
+        assert!(
+            ee.verify_is_valid_for_subject_name(
+                &ServerName::try_from("wrong.example.com").unwrap()
+            )
+            .is_err()
+        );
+    }
+
+    // PeerRole::Edge is client-only (clientAuth EKU, no serverAuth EKU).
+    assert!(!PeerRole::Edge.needs_server_auth());
+    let edge_kp = generate_keypair_and_pop(|pk| pk.to_vec())?;
+    let edge_leaf = ca.sign_leaf(&LeafCertSpec {
+        serial: 99,
+        role: PeerRole::Edge,
+        node_id: "release-edge-0",
+        dns_names: &[],
+        ip_addrs: &[],
+        pubkey_sec1: &edge_kp.pubkey_sec1,
+        ttl_secs: LEAF_CERT_TTL_SECS,
+        now_unix_secs: now,
+    })?;
+    let p = extract_peer_principal(&edge_leaf.cert_der)?;
+    assert_eq!(
+        (p.role, p.node_id.as_str()),
+        (PeerRole::Edge, "release-edge-0")
+    );
+    let edge_der = CertificateDer::from(edge_leaf.cert_der.clone());
+    let edge_ee = webpki::EndEntityCert::try_from(&edge_der).unwrap();
+    edge_ee
+        .verify_for_usage(
+            webpki::ALL_VERIFICATION_ALGS,
+            std::slice::from_ref(&anchor),
+            &[],
+            t,
+            webpki::KeyUsage::client_auth(),
+            None,
+            None,
+        )
+        .unwrap();
+    assert!(
+        edge_ee
+            .verify_for_usage(
+                webpki::ALL_VERIFICATION_ALGS,
+                std::slice::from_ref(&anchor),
+                &[],
+                t,
+                webpki::KeyUsage::server_auth(),
+                None,
+                None,
+            )
+            .is_err()
+    );
     Ok(())
 }

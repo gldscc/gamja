@@ -9,6 +9,9 @@ use rustls::{
 };
 use std::{net::IpAddr, sync::Arc};
 
+/// TLS ALPN protocol identifier for HTTP/2 (`h2`) internal mTLS upstreams.
+pub const ALPN_H2: &[u8] = b"h2";
+
 /// TLS ALPN protocol identifier for `:7443` HTTPS/1.1 controller control plane.
 pub const ALPN_HTTP11: &[u8] = b"http/1.1";
 
@@ -49,6 +52,34 @@ pub fn server(
         vec![ALPN_GJRPC01.to_vec()],
         true,
     )?;
+    Ok(tokio_rustls::TlsAcceptor::from(config))
+}
+
+/// Build a strict mTLS [`rustls::ServerConfig`] advertising `h2` preferred with `http/1.1`
+/// fallback (mandatory client certificate verification against `client_ca`).
+pub fn server_http_mtls_config(
+    certificate: &[u8],
+    key: &[u8],
+    client_ca: &[u8],
+) -> Result<Arc<ServerConfig>> {
+    server_config(
+        certificate,
+        key,
+        client_ca,
+        false,
+        vec![ALPN_H2.to_vec(), ALPN_HTTP11.to_vec()],
+        false,
+    )
+}
+
+/// Build a strict mTLS [`tokio_rustls::TlsAcceptor`] advertising `h2` preferred with `http/1.1`
+/// fallback (mandatory client certificate verification against `client_ca`).
+pub fn server_http_mtls(
+    certificate: &[u8],
+    key: &[u8],
+    client_ca: &[u8],
+) -> Result<tokio_rustls::TlsAcceptor> {
+    let config = server_http_mtls_config(certificate, key, client_ca)?;
     Ok(tokio_rustls::TlsAcceptor::from(config))
 }
 
@@ -338,5 +369,203 @@ mod tests {
             Err(Error::InvalidArgument(_))
         ));
         assert!(client_tls_webpki().is_ok());
+    }
+
+    fn drive_tls_handshake(
+        client: &mut rustls::ClientConnection,
+        server: &mut rustls::ServerConnection,
+    ) -> std::result::Result<(), rustls::Error> {
+        let mut c2s = Vec::new();
+        let mut s2c = Vec::new();
+        for _ in 0..32 {
+            c2s.clear();
+            let _ = client.write_tls(&mut c2s);
+            if !c2s.is_empty() {
+                let mut cursor = std::io::Cursor::new(&c2s);
+                let _ = server.read_tls(&mut cursor);
+                server.process_new_packets()?;
+            }
+            s2c.clear();
+            let _ = server.write_tls(&mut s2c);
+            if !s2c.is_empty() {
+                let mut cursor = std::io::Cursor::new(&s2c);
+                let _ = client.read_tls(&mut cursor);
+                client.process_new_packets()?;
+            }
+            if !client.is_handshaking() && !server.is_handshaking() {
+                return Ok(());
+            }
+        }
+        panic!("TLS handshake did not converge within 32 rounds");
+    }
+
+    fn build_client_config(
+        server_ca: &[u8],
+        client_cert_key: Option<(&[u8], &[u8])>,
+        alpn: Vec<Vec<u8>>,
+    ) -> Arc<ClientConfig> {
+        let roots = Arc::new(parse_root_cert_store(server_ca).unwrap());
+        let provider = ring_crypto_provider();
+        let builder = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots);
+        let mut cfg = match client_cert_key {
+            Some((cert, key)) => builder
+                .with_client_auth_cert(
+                    parse_cert_chain(cert).unwrap(),
+                    PrivateKeyDer::from_pem_slice(key).unwrap(),
+                )
+                .unwrap(),
+            None => builder.with_no_client_auth(),
+        };
+        cfg.alpn_protocols = alpn;
+        Arc::new(cfg)
+    }
+
+    #[test]
+    fn server_http_mtls_negotiates_h2_and_http11_and_enforces_client_auth() {
+        use crate::{
+            CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, PeerRole, generate_keypair_and_pop,
+            now_secs,
+        };
+
+        let now = now_secs();
+        let (_, ca) = CaAuthority::generate("cluster-h2-test", now).unwrap();
+        let (_, rogue_ca) = CaAuthority::generate("cluster-rogue", now).unwrap();
+
+        let srv_kp = generate_keypair_and_pop(|pk| pk.to_vec()).unwrap();
+        let srv_dns = ["gamja-gw-s3.gamja.svc.cluster.local".to_owned()];
+        let srv_leaf = ca
+            .sign_leaf(&LeafCertSpec {
+                serial: 2,
+                role: PeerRole::GatewayS3,
+                node_id: "gw-s3-0",
+                dns_names: &srv_dns,
+                ip_addrs: &[],
+                pubkey_sec1: &srv_kp.pubkey_sec1,
+                ttl_secs: LEAF_CERT_TTL_SECS,
+                now_unix_secs: now,
+            })
+            .unwrap();
+
+        let edge_kp = generate_keypair_and_pop(|pk| pk.to_vec()).unwrap();
+        let edge_leaf = ca
+            .sign_leaf(&LeafCertSpec {
+                serial: 3,
+                role: PeerRole::Edge,
+                node_id: "edge-0",
+                dns_names: &[],
+                ip_addrs: &[],
+                pubkey_sec1: &edge_kp.pubkey_sec1,
+                ttl_secs: LEAF_CERT_TTL_SECS,
+                now_unix_secs: now,
+            })
+            .unwrap();
+
+        let rogue_kp = generate_keypair_and_pop(|pk| pk.to_vec()).unwrap();
+        let rogue_leaf = rogue_ca
+            .sign_leaf(&LeafCertSpec {
+                serial: 4,
+                role: PeerRole::Edge,
+                node_id: "rogue-0",
+                dns_names: &[],
+                ip_addrs: &[],
+                pubkey_sec1: &rogue_kp.pubkey_sec1,
+                ttl_secs: LEAF_CERT_TTL_SECS,
+                now_unix_secs: now,
+            })
+            .unwrap();
+
+        // Both TlsAcceptor wrapper and underlying ServerConfig build cleanly.
+        assert!(
+            server_http_mtls(
+                srv_leaf.cert_pem.as_bytes(),
+                srv_kp.key_pem.as_bytes(),
+                ca.cert_pem().as_bytes(),
+            )
+            .is_ok()
+        );
+        let srv_cfg = server_http_mtls_config(
+            srv_leaf.cert_pem.as_bytes(),
+            srv_kp.key_pem.as_bytes(),
+            ca.cert_pem().as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            srv_cfg.alpn_protocols,
+            vec![ALPN_H2.to_vec(), ALPN_HTTP11.to_vec()]
+        );
+
+        // 1. Client offering ["h2", "http/1.1"] with valid cluster CA cert negotiates h2.
+        let h2_client_cfg = build_client_config(
+            ca.cert_pem().as_bytes(),
+            Some((edge_leaf.cert_pem.as_bytes(), edge_kp.key_pem.as_bytes())),
+            vec![ALPN_H2.to_vec(), ALPN_HTTP11.to_vec()],
+        );
+        let mut client = rustls::ClientConnection::new(
+            h2_client_cfg,
+            parse_server_name("gamja-gw-s3.gamja.svc.cluster.local").unwrap(),
+        )
+        .unwrap();
+        let mut server = rustls::ServerConnection::new(srv_cfg.clone()).unwrap();
+        drive_tls_handshake(&mut client, &mut server).unwrap();
+        assert_eq!(server.alpn_protocol(), Some(ALPN_H2));
+        assert_eq!(client.alpn_protocol(), Some(ALPN_H2));
+
+        // 2. Client offering only ["http/1.1"] with valid cluster CA cert negotiates http/1.1.
+        let h1_client_cfg = build_client_config(
+            ca.cert_pem().as_bytes(),
+            Some((edge_leaf.cert_pem.as_bytes(), edge_kp.key_pem.as_bytes())),
+            vec![ALPN_HTTP11.to_vec()],
+        );
+        let mut client = rustls::ClientConnection::new(
+            h1_client_cfg,
+            parse_server_name("gamja-gw-s3.gamja.svc.cluster.local").unwrap(),
+        )
+        .unwrap();
+        let mut server = rustls::ServerConnection::new(srv_cfg.clone()).unwrap();
+        drive_tls_handshake(&mut client, &mut server).unwrap();
+        assert_eq!(server.alpn_protocol(), Some(ALPN_HTTP11));
+        assert_eq!(client.alpn_protocol(), Some(ALPN_HTTP11));
+
+        // 3. Unauthenticated client (no client certificate) is rejected fail-closed.
+        let no_auth_cfg = build_client_config(
+            ca.cert_pem().as_bytes(),
+            None,
+            vec![ALPN_H2.to_vec(), ALPN_HTTP11.to_vec()],
+        );
+        let mut client = rustls::ClientConnection::new(
+            no_auth_cfg,
+            parse_server_name("gamja-gw-s3.gamja.svc.cluster.local").unwrap(),
+        )
+        .unwrap();
+        let mut server = rustls::ServerConnection::new(srv_cfg.clone()).unwrap();
+        assert!(drive_tls_handshake(&mut client, &mut server).is_err());
+
+        // 4. Client presenting a certificate from an untrusted CA is rejected fail-closed.
+        let rogue_cfg = build_client_config(
+            ca.cert_pem().as_bytes(),
+            Some((rogue_leaf.cert_pem.as_bytes(), rogue_kp.key_pem.as_bytes())),
+            vec![ALPN_H2.to_vec()],
+        );
+        let mut client = rustls::ClientConnection::new(
+            rogue_cfg,
+            parse_server_name("gamja-gw-s3.gamja.svc.cluster.local").unwrap(),
+        )
+        .unwrap();
+        let mut server = rustls::ServerConnection::new(srv_cfg).unwrap();
+        assert!(drive_tls_handshake(&mut client, &mut server).is_err());
+
+        // 5. ALPN_GJRPC01 and server_rpc_config remain untouched.
+        assert_eq!(ALPN_GJRPC01, b"gamja-gjrpc01");
+        let rpc_cfg = server_rpc_config(
+            srv_leaf.cert_pem.as_bytes(),
+            srv_kp.key_pem.as_bytes(),
+            ca.cert_pem().as_bytes(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(rpc_cfg.alpn_protocols, vec![ALPN_GJRPC01.to_vec()]);
     }
 }

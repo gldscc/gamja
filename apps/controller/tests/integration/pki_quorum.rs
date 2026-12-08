@@ -719,11 +719,35 @@ fn k8s_sa_jwt_zero_touch_bootstrap_e2e_over_live_controller_tls() -> Result<()> 
             init.ca_sha256_pin,
             &evil_sa_jwt,
             "fallback",
-            vec!["localhost".into()],
+            vec!["gamja-gw-s3.storage.svc.cluster.local".into()],
             vec!["127.0.0.1".into()],
         ),
         Err(Error::Unauthorized)
     ));
+    // Unrelated service DNS SAN, localhost, and non-loopback IP SAN are rejected fail-closed.
+    for (bad_dns, bad_ips) in [
+        (
+            vec!["gamja-controller.storage.svc.cluster.local".into()],
+            vec![],
+        ),
+        (vec!["localhost".into()], vec![]),
+        (
+            vec!["gamja-gw-s3.storage.svc.cluster.local".into()],
+            vec!["10.96.0.1".into()],
+        ),
+    ] {
+        assert!(matches!(
+            ControllerClient::enroll_with_k8s_sa(
+                &seeds,
+                init.ca_sha256_pin,
+                &valid_jwt,
+                "fallback",
+                bad_dns,
+                bad_ips,
+            ),
+            Err(Error::Unauthorized)
+        ));
+    }
 
     // 2. Full zero-touch K8s SA bootstrap without any prior client cert or join token.
     let token_file = dir.path().join("sa-token");
@@ -740,7 +764,7 @@ fn k8s_sa_jwt_zero_touch_bootstrap_e2e_over_live_controller_tls() -> Result<()> 
                 ca_sha256_pin: init.ca_sha256_pin,
                 pki_dir: pki_dir.clone(),
                 node_id: "fallback-node".into(),
-                dns_names: vec!["localhost".into()],
+                dns_names: vec!["gamja-gw-s3.storage.svc.cluster.local".into()],
                 ip_addrs: vec!["127.0.0.1".into()],
                 renew_before_secs: 60,
                 discover_wait_ms: 400,
@@ -795,7 +819,7 @@ fn k8s_sa_jwt_zero_touch_bootstrap_e2e_over_live_controller_tls() -> Result<()> 
                 ca_sha256_pin: init.ca_sha256_pin,
                 pki_dir,
                 node_id: "fallback-node".into(),
-                dns_names: vec!["localhost".into()],
+                dns_names: vec!["gamja-gw-s3.storage.svc.cluster.local".into()],
                 ip_addrs: vec!["127.0.0.1".into()],
                 renew_before_secs: 60,
                 discover_wait_ms: 400,
@@ -806,5 +830,48 @@ fn k8s_sa_jwt_zero_touch_bootstrap_e2e_over_live_controller_tls() -> Result<()> 
     )?;
     restarted_handle.sync_discovery_now()?;
     restarted_handle.shutdown();
+
+    // 6. Helm Agent StatefulSet effective enrollment inputs (GAMJA_CERT_IPS=status.podIP,
+    //    GAMJA_NODE_ID=metadata.name, agent.toml dns_names) succeed iff remote_addr matches podIP.
+    let agent_jwt = sign_sa(
+        "system:serviceaccount:storage:gamja-agent",
+        DEFAULT_K8S_ENROLL_AUDIENCE,
+        "gamja-agent-0",
+    );
+    let agent_kp = pki::generate_keypair_and_pop(|pk| pki::enroll_k8s_pop_message(&agent_jwt, pk))?;
+    let agent_body = serde_json::to_vec(&contracts::controller::EnrollK8sRequest {
+        jwt: agent_jwt,
+        node_id: "gamja-agent-0".into(),
+        dns_names: vec!["gamja-agent".into(), "gamja-agent-headless".into()],
+        ip_addrs: vec!["10.244.1.17".into()],
+        pubkey_sec1: agent_kp.pubkey_sec1,
+        pop_signature: agent_kp.pop_signature,
+    })
+    .expect("serialize agent enroll request");
+    let handler = gamja_controller::api::build_handler(node.consensus().clone());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let mismatched = rt.block_on(handler(transport::ControllerHttpRequest {
+        path: "/v1/ctrl/enroll-k8s".into(),
+        body: agent_body.clone(),
+        peer: None,
+        fingerprint: None,
+        remote_addr: Some("10.244.1.18:41234".parse().unwrap()),
+    }));
+    assert_eq!(mismatched.status, 401);
+    let matched = rt.block_on(handler(transport::ControllerHttpRequest {
+        path: "/v1/ctrl/enroll-k8s".into(),
+        body: agent_body,
+        peer: None,
+        fingerprint: None,
+        remote_addr: Some("10.244.1.17:41234".parse().unwrap()),
+    }));
+    assert_eq!(matched.status, 200);
+    let agent_reply: contracts::controller::EnrollReply =
+        serde_json::from_slice(&matched.body).expect("parse agent enroll reply");
+    assert_eq!(agent_reply.role, PeerRole::Agent);
+    assert_eq!(agent_reply.node_id, "gamja-agent-0");
+
     node.shutdown()
 }

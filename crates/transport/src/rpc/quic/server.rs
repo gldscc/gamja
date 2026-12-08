@@ -245,6 +245,7 @@ async fn serve_quic_stream(
         path: req_head.path,
         headers,
         peer,
+        remote_addr: None,
         body,
     };
     let response = dispatch::handle_rpc(rpc_req, state).await;
