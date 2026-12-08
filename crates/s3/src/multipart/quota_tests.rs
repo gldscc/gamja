@@ -1180,7 +1180,7 @@ fn reconcile_snapshot_before_local_commit_does_not_overwrite_newer_durable_count
             MAX_TRANSACT_WRITE_ITEMS,
         )
         .unwrap();
-        gw.state.quota.commit_inflight(commit_bytes);
+        gw.state.quota.commit_durable(commit_bytes, commit_bytes);
     }
     assert_eq!(gw.state.quota.durable(), initial_durable + commit_bytes);
     assert_eq!(gw.state.quota.inflight(), 0);
@@ -1249,7 +1249,7 @@ fn reconcile_during_local_commit_before_handoff_does_not_double_count() {
 
     // Now complete local handoff and drop the DurableOpGuard: durable must equal exact
     // initial_durable + commit_bytes (zero double count!).
-    gw.state.quota.commit_inflight(commit_bytes);
+    gw.state.quota.commit_durable(commit_bytes, commit_bytes);
     drop(durable_op);
     assert_eq!(gw.state.quota.durable(), initial_durable + commit_bytes);
     assert_eq!(gw.state.quota.inflight(), 0);

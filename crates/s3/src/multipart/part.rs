@@ -214,6 +214,7 @@ fn prepare_part_commit(state: &State, meta: &PartCommitMeta) -> S3Result<Reserve
             &mut upload,
             meta.part_number,
             meta.bytes,
+            meta.bytes,
             &previous,
             &meta.data,
         )?;
@@ -231,6 +232,7 @@ pub(super) fn reserve_part_intent(
     upload: &mut Loaded<Upload>,
     part_number: i32,
     bytes: u64,
+    staged_payload_bytes: u64,
     previous: &Option<Loaded<PartRecord>>,
     data: &str,
 ) -> S3Result<String> {
@@ -239,6 +241,10 @@ pub(super) fn reserve_part_intent(
     let charge = bytes
         .checked_add(PART_CHARGE)
         .ok_or_else(|| s3s::s3_error!(EntityTooLarge))?;
+    let owned_inflight = staged_payload_bytes
+        .checked_add(PART_CHARGE)
+        .filter(|owned| *owned <= charge)
+        .ok_or_else(|| s3s::s3_error!(InternalError))?;
     let intent = Intent {
         id: intent_id.clone(),
         upload: id.clone(),
@@ -286,7 +292,7 @@ pub(super) fn reserve_part_intent(
         state.quota.release(PART_CHARGE);
         return Err(failure);
     }
-    state.quota.commit_inflight(charge);
+    state.quota.commit_durable(owned_inflight, charge);
     Ok(intent_id)
 }
 

@@ -9,7 +9,7 @@
 //! - A stale `read_quota` snapshot taken before a local commit cannot overwrite the newer
 //!   `durable` counter (no lost increment).
 //! - A `read_quota` snapshot taken while a local commit has updated stripes but not yet run
-//!   `commit_inflight` cannot apply and cause a double count.
+//!   `commit_durable` cannot apply and cause a double count.
 
 use parking_lot::Mutex;
 use s3s::S3Result;
@@ -117,12 +117,15 @@ impl Quota {
         DurableOpGuard { quota: self }
     }
 
-    /// Atomically transfer committed local in-flight bytes to the durable counter.
-    pub(crate) fn commit_inflight(&self, bytes: u64) {
+    /// Atomically transfer `from_inflight` caller-owned bytes out of `inflight` and add
+    /// `total_durable` bytes (`>= from_inflight`) to `durable`, without ever touching
+    /// `inflight` bytes owned by other live requests.
+    pub(crate) fn commit_durable(&self, from_inflight: u64, total_durable: u64) {
         let mut c = self.counters.lock();
-        let moved = bytes.min(c.inflight);
-        c.inflight -= moved;
-        c.durable = c.durable.saturating_add(moved);
+        debug_assert!(from_inflight <= total_durable);
+        debug_assert!(from_inflight <= c.inflight);
+        c.inflight = c.inflight.saturating_sub(from_inflight);
+        c.durable = c.durable.saturating_add(total_durable);
         c.durable_epoch = c.durable_epoch.wrapping_add(1);
     }
 

@@ -74,7 +74,7 @@ impl QuotaGuard {
     fn commit(&mut self) {
         if self.armed {
             self.armed = false;
-            self.quota.commit_inflight(self.bytes);
+            self.quota.commit_durable(self.bytes, self.bytes);
         }
     }
 }
