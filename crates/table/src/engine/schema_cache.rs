@@ -306,7 +306,7 @@ impl TableEngine {
     pub(crate) fn note_local_write_commit(&self, ctx: &WriteContext, pre_gen: Option<u64>) {
         if matches!(
             ctx.kind,
-            WriteOpKind::CreateTable | WriteOpKind::DeleteTable
+            WriteOpKind::CreateTable | WriteOpKind::DeleteTable | WriteOpKind::MigrateTable
         ) {
             return;
         }

@@ -2,7 +2,7 @@
 
 use super::{ExtentPtr, SlabId};
 use bytes::Bytes;
-use model::{Result, cdc::Sketch};
+use model::{Error, Result, cdc::Sketch};
 use serde::{Deserialize, Serialize};
 use std::io::Read;
 
@@ -90,6 +90,20 @@ pub trait SlabPort: Send + Sync {
         Ok(())
     }
 
+    /// Release logical references idempotently under caller-supplied deterministic
+    /// `(release_token, ptr)` pairs.
+    ///
+    /// Durable implementations (such as `SlabFabric`) record each `release_token` atomically
+    /// with the refcount decrement so replaying the same token after a crash or retry is a
+    /// guaranteed no-op that never double-releases a shared extent. Adapters that do not
+    /// implement replay-safe token deduplication fail closed without decrementing any extent.
+    fn release_idempotent_batch(&self, items: &[([u8; 32], ExtentPtr)]) -> Result<()> {
+        let _ = items;
+        Err(Error::InvalidArgument(
+            "SlabPort adapter does not support replay-safe idempotent release".into(),
+        ))
+    }
+
     /// Compact slabs with `< 50%` live bytes using non-cache-polluting reads.
     fn compact(&self) -> Result<CompactReport>;
 
@@ -125,6 +139,9 @@ macro_rules! delegate_slab_port {
                 fn release(&self, ptr: &ExtentPtr) -> Result<()> { (**self).release(ptr) }
                 fn release_batch(&self, ptrs: &[ExtentPtr]) -> Result<()> {
                     (**self).release_batch(ptrs)
+                }
+                fn release_idempotent_batch(&self, items: &[([u8; 32], ExtentPtr)]) -> Result<()> {
+                    (**self).release_idempotent_batch(items)
                 }
                 fn compact(&self) -> Result<CompactReport> { (**self).compact() }
                 fn locate(&self, slab_id: SlabId) -> Option<SlabLoc> { (**self).locate(slab_id) }

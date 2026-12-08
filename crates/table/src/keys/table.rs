@@ -9,6 +9,8 @@ const LSI_TAG: &[u8] = b"/lsi/";
 const GSI_TAG: &[u8] = b"/gsi/";
 const TTL_TAG: &[u8] = b"/ttl/";
 const CDC_TAG: &[u8] = b"/cdc/";
+const MIG_TAG: &[u8] = b"/mig/";
+const MIG_REL_TAG: &[u8] = b"/mig_rel/";
 
 /// Returns `\x82tbl/<table_id_be>/row/`.
 pub fn row_prefix(table_id: TableId) -> Result<Vec<u8>> {
@@ -35,6 +37,13 @@ pub fn row_key(table_id: TableId, key: &TableKey) -> Result<Vec<u8>> {
         out.extend_from_slice(&sk.encode_order_key()?);
     }
     check_key_len(out)
+}
+
+/// Returns `\x82tbl/<table_id_be>/lsi/`.
+pub fn lsi_table_prefix(table_id: TableId) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(TABLE_KEY_PREFIX.len() + 8 + LSI_TAG.len());
+    append_table_header(&mut out, table_id, LSI_TAG)?;
+    Ok(out)
 }
 
 /// Returns `\x82tbl/<table_id_be>/lsi/<lsi_id_be>/`.
@@ -68,6 +77,13 @@ pub fn lsi_key(
     out.push(b'/');
     out.extend_from_slice(&base_sk.encode_order_key()?);
     check_key_len(out)
+}
+
+/// Returns `\x82tbl/<table_id_be>/gsi/`.
+pub fn gsi_table_prefix(table_id: TableId) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(TABLE_KEY_PREFIX.len() + 8 + GSI_TAG.len());
+    append_table_header(&mut out, table_id, GSI_TAG)?;
+    Ok(out)
 }
 
 /// Returns `\x82tbl/<table_id_be>/gsi/<gsi_id_be>/`.
@@ -154,6 +170,63 @@ pub fn cdc_key(table_id: TableId, seq: u64) -> Result<Vec<u8>> {
     let mut out = cdc_prefix(table_id)?;
     out.extend_from_slice(&seq.to_be_bytes());
     Ok(out)
+}
+
+/// Returns `\x82tbl/<table_id_be>/mig/`.
+pub fn mig_prefix(table_id: TableId) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(TABLE_KEY_PREFIX.len() + 8 + MIG_TAG.len());
+    append_table_header(&mut out, table_id, MIG_TAG)?;
+    Ok(out)
+}
+
+/// Returns `\x82tbl/<table_id_be>/mig/<pk_ord>/<sk_ord>`.
+pub fn mig_key(table_id: TableId, key: &TableKey) -> Result<Vec<u8>> {
+    key.validate()?;
+    let pk_ord = key.pk.encode_order_key()?;
+    let mut out = Vec::with_capacity(TABLE_KEY_PREFIX.len() + 8 + MIG_TAG.len() + pk_ord.len() + 1);
+    append_table_header(&mut out, table_id, MIG_TAG)?;
+    out.extend_from_slice(&pk_ord);
+    out.push(b'/');
+    if let Some(sk) = &key.sk {
+        out.extend_from_slice(&sk.encode_order_key()?);
+    }
+    check_key_len(out)
+}
+
+/// Decodes `\x82tbl/<table_id_be>/mig/<pk_ord>/<sk_ord>` into `TableKey`.
+pub fn decode_mig_key(table_id: TableId, raw: &[u8]) -> Result<TableKey> {
+    let prefix = mig_prefix(table_id)?;
+    let rest = raw
+        .strip_prefix(prefix.as_slice())
+        .ok_or_else(|| Error::Corruption("mig key prefix mismatch".into()))?;
+    decode_pk_slash_sk(rest)
+}
+
+/// Returns `\x82tbl/<table_id_be>/mig_rel/`.
+pub fn mig_release_prefix(table_id: TableId) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(TABLE_KEY_PREFIX.len() + 8 + MIG_REL_TAG.len());
+    append_table_header(&mut out, table_id, MIG_REL_TAG)?;
+    Ok(out)
+}
+
+/// Returns `\x82tbl/<table_id_be>/mig_rel/<seq_be>`.
+pub fn mig_release_key(table_id: TableId, seq: u64) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(TABLE_KEY_PREFIX.len() + 8 + MIG_REL_TAG.len() + 8);
+    append_table_header(&mut out, table_id, MIG_REL_TAG)?;
+    out.extend_from_slice(&seq.to_be_bytes());
+    Ok(out)
+}
+
+/// Decodes `\x82tbl/<table_id_be>/mig_rel/<seq_be>` into its `u64` sequence number.
+pub fn decode_mig_release_key(table_id: TableId, raw: &[u8]) -> Result<u64> {
+    let prefix = mig_release_prefix(table_id)?;
+    let rest = raw
+        .strip_prefix(prefix.as_slice())
+        .ok_or_else(|| Error::Corruption("mig_rel key prefix mismatch".into()))?;
+    if rest.len() != 8 {
+        return Err(Error::Corruption("invalid mig_rel sequence length".into()));
+    }
+    model::binary::read_u64_be(rest)
 }
 
 /// Decodes `\x82tbl/<table_id_be>/row/<pk_ord>/<sk_ord>` into `TableKey`.
