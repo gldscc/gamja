@@ -4,7 +4,7 @@ use crate::{
     error::{DynamoError, DynamoErrorMapper},
     gateway::gateway_backend::LiveTableBackend,
 };
-pub use contracts::table::{BranchTableRpcReq, BranchTableRpcResp};
+pub use contracts::table::{BranchTableRpcReqRef, BranchTableRpcResp};
 use contracts::{
     branch::BranchId,
     table::{
@@ -154,9 +154,9 @@ pub trait TableBranchPort: Send + Sync {
     ) -> Result<MultiVectorQueryResp, DynamoError>;
 }
 
-pub(crate) fn send_branch_rpc(
+pub(crate) fn send_branch_rpc<'a>(
     pool: &AgentPool,
-    rpc_req: &BranchTableRpcReq,
+    rpc_req: impl Into<BranchTableRpcReqRef<'a>>,
 ) -> Result<BranchTableRpcResp, DynamoError> {
     let client = pool
         .branch_table_client()
@@ -188,13 +188,7 @@ impl TableBranchPort for LiveTableBackend {
         req: &PutItemReq,
         ctx: &TableBranchContext,
     ) -> Result<PutItemResp, DynamoError> {
-        match send_branch_rpc(
-            &self.pool,
-            &BranchTableRpcReq::PutItem {
-                req: req.clone(),
-                ctx: ctx.clone(),
-            },
-        )? {
+        match send_branch_rpc(&self.pool, BranchTableRpcReqRef::PutItem { req, ctx })? {
             BranchTableRpcResp::PutItem(r) => Ok(r),
             _ => Err(internal_err("unexpected branch PutItem response")),
         }
@@ -205,13 +199,7 @@ impl TableBranchPort for LiveTableBackend {
         req: &GetItemReq,
         ctx: &TableBranchContext,
     ) -> Result<GetItemResp, DynamoError> {
-        match send_branch_rpc(
-            &self.pool,
-            &BranchTableRpcReq::GetItem {
-                req: req.clone(),
-                ctx: ctx.clone(),
-            },
-        )? {
+        match send_branch_rpc(&self.pool, BranchTableRpcReqRef::GetItem { req, ctx })? {
             BranchTableRpcResp::GetItem(r) => Ok(r),
             _ => Err(internal_err("unexpected branch GetItem response")),
         }
@@ -222,13 +210,7 @@ impl TableBranchPort for LiveTableBackend {
         req: &UpdateItemReq,
         ctx: &TableBranchContext,
     ) -> Result<UpdateItemResp, DynamoError> {
-        match send_branch_rpc(
-            &self.pool,
-            &BranchTableRpcReq::UpdateItem {
-                req: req.clone(),
-                ctx: ctx.clone(),
-            },
-        )? {
+        match send_branch_rpc(&self.pool, BranchTableRpcReqRef::UpdateItem { req, ctx })? {
             BranchTableRpcResp::UpdateItem(r) => Ok(r),
             _ => Err(internal_err("unexpected branch UpdateItem response")),
         }
@@ -239,13 +221,7 @@ impl TableBranchPort for LiveTableBackend {
         req: &DeleteItemReq,
         ctx: &TableBranchContext,
     ) -> Result<DeleteItemResp, DynamoError> {
-        match send_branch_rpc(
-            &self.pool,
-            &BranchTableRpcReq::DeleteItem {
-                req: req.clone(),
-                ctx: ctx.clone(),
-            },
-        )? {
+        match send_branch_rpc(&self.pool, BranchTableRpcReqRef::DeleteItem { req, ctx })? {
             BranchTableRpcResp::DeleteItem(r) => Ok(r),
             _ => Err(internal_err("unexpected branch DeleteItem response")),
         }
@@ -256,13 +232,7 @@ impl TableBranchPort for LiveTableBackend {
         req: &QueryReq,
         ctx: &TableBranchContext,
     ) -> Result<QueryResp, DynamoError> {
-        match send_branch_rpc(
-            &self.pool,
-            &BranchTableRpcReq::Query {
-                req: req.clone(),
-                ctx: ctx.clone(),
-            },
-        )? {
+        match send_branch_rpc(&self.pool, BranchTableRpcReqRef::Query { req, ctx })? {
             BranchTableRpcResp::Query(r) => Ok(r),
             _ => Err(internal_err("unexpected branch Query response")),
         }
@@ -273,13 +243,7 @@ impl TableBranchPort for LiveTableBackend {
         req: &ScanReq,
         ctx: &TableBranchContext,
     ) -> Result<ScanResp, DynamoError> {
-        match send_branch_rpc(
-            &self.pool,
-            &BranchTableRpcReq::Scan {
-                req: req.clone(),
-                ctx: ctx.clone(),
-            },
-        )? {
+        match send_branch_rpc(&self.pool, BranchTableRpcReqRef::Scan { req, ctx })? {
             BranchTableRpcResp::Scan(r) => Ok(r),
             _ => Err(internal_err("unexpected branch Scan response")),
         }
@@ -290,13 +254,7 @@ impl TableBranchPort for LiveTableBackend {
         req: &VectorQueryReq,
         ctx: &TableBranchContext,
     ) -> Result<VectorQueryResp, DynamoError> {
-        match send_branch_rpc(
-            &self.pool,
-            &BranchTableRpcReq::VectorQuery {
-                req: req.clone(),
-                ctx: ctx.clone(),
-            },
-        )? {
+        match send_branch_rpc(&self.pool, BranchTableRpcReqRef::VectorQuery { req, ctx })? {
             BranchTableRpcResp::VectorQuery(r) => Ok(r),
             _ => Err(internal_err("unexpected branch VectorQuery response")),
         }
@@ -307,13 +265,7 @@ impl TableBranchPort for LiveTableBackend {
         req: &HybridQueryReq,
         ctx: &TableBranchContext,
     ) -> Result<HybridQueryResp, DynamoError> {
-        match send_branch_rpc(
-            &self.pool,
-            &BranchTableRpcReq::HybridQuery {
-                req: req.clone(),
-                ctx: ctx.clone(),
-            },
-        )? {
+        match send_branch_rpc(&self.pool, BranchTableRpcReqRef::HybridQuery { req, ctx })? {
             BranchTableRpcResp::HybridQuery(r) => Ok(r),
             _ => Err(internal_err("unexpected branch HybridQuery response")),
         }
@@ -326,10 +278,7 @@ impl TableBranchPort for LiveTableBackend {
     ) -> Result<MultiVectorQueryResp, DynamoError> {
         match send_branch_rpc(
             &self.pool,
-            &BranchTableRpcReq::MultiVectorQuery {
-                req: req.clone(),
-                ctx: ctx.clone(),
-            },
+            BranchTableRpcReqRef::MultiVectorQuery { req, ctx },
         )? {
             BranchTableRpcResp::MultiVectorQuery(r) => Ok(r),
             _ => Err(internal_err("unexpected branch MultiVectorQuery response")),
