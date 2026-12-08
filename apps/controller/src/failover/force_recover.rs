@@ -60,7 +60,6 @@ pub fn execute_force_recover(
         .unwrap_or(AuthorityTerm::ZERO)
         .max(target_status.last_term)
         .max(group.term);
-    let cluster_epoch = consensus.store().raft_meta().cluster_epoch;
     promote_and_commit_force_recover(
         ForceRecoverPlan {
             group: &group,
@@ -70,12 +69,13 @@ pub fn execute_force_recover(
             target_last_order: target_status.last_order,
             now_ms,
             max_term,
-            cluster_epoch,
             surviving_members,
             unreachable_or_fenced: &unreachable_or_fenced,
             promote_peers,
         },
         &target_client,
+        || consensus.store().raft_meta().cluster_epoch,
+        pki::now_ms,
         |cmd| consensus.propose(cmd),
     )
 }
@@ -88,7 +88,6 @@ struct ForceRecoverPlan<'a> {
     target_last_order: u64,
     now_ms: u64,
     max_term: AuthorityTerm,
-    cluster_epoch: u64,
     surviving_members: Vec<ReplicaId>,
     unreachable_or_fenced: &'a [ReplicaId],
     promote_peers: Vec<PromotePeer>,
@@ -97,10 +96,12 @@ struct ForceRecoverPlan<'a> {
 fn promote_and_commit_force_recover(
     plan: ForceRecoverPlan<'_>,
     target_client: &dyn AgentAdmin,
+    read_cluster_epoch: impl FnOnce() -> u64,
+    read_heartbeat_ms: impl FnOnce() -> u64,
     propose: impl FnOnce(ControllerCommand) -> std::result::Result<ApplyOutcome, ProposeError>,
 ) -> std::result::Result<ForceRecoverReply, ProposeError> {
     let reply = promote_target_with_term_retry(
-        plan.cluster_epoch,
+        read_cluster_epoch,
         target_client,
         plan.req,
         plan.target_last_order,
@@ -112,6 +113,7 @@ fn promote_and_commit_force_recover(
     // bookkeeping or consensus failure must surface as `OutcomeUnknown` so
     // callers never treat a 421 redirect or quorum refusal as safely replayable.
     settle_after_effect(|| {
+        let heartbeat_ms = read_heartbeat_ms();
         let recovered_group = ReplicaGroupRecord {
             group_id: plan.group.group_id,
             leader_replica: plan.req.target_replica,
@@ -127,7 +129,7 @@ fn promote_and_commit_force_recover(
             &reply,
             &plan.surviving_members,
             plan.unreachable_or_fenced,
-            plan.now_ms,
+            heartbeat_ms,
         );
 
         let actor = plan.caller.node_id().to_owned();
@@ -241,7 +243,7 @@ fn collect_surviving_peers(
 }
 
 fn promote_target_with_term_retry(
-    cluster_epoch: u64,
+    read_cluster_epoch: impl FnOnce() -> u64,
     target_client: &dyn AgentAdmin,
     req: &ForceRecoverRequest,
     target_last_order: u64,
@@ -259,7 +261,7 @@ fn promote_target_with_term_retry(
         Ok(reply) => Ok(reply),
         Err(err) if PromoteTermRequest::is_stale_term_error(&err) => {
             let refreshed = target_client.status()?;
-            let cluster_epoch_term = AuthorityTerm(cluster_epoch.max(1));
+            let cluster_epoch_term = AuthorityTerm(read_cluster_epoch().max(1));
             let retry_term = max_term
                 .max(refreshed.last_term)
                 .max(cluster_epoch_term)
@@ -282,7 +284,7 @@ fn build_force_recover_agent_updates(
     reply: &contracts::agent::PromoteTermReply,
     surviving_members: &[ReplicaId],
     unreachable_or_fenced: &[ReplicaId],
-    now_ms: u64,
+    heartbeat_ms: u64,
 ) -> Vec<AgentRoleUpdate> {
     let mut agent_updates = Vec::with_capacity(group.members.len());
     agent_updates.push(AgentRoleUpdate {
@@ -291,7 +293,7 @@ fn build_force_recover_agent_updates(
         node_state: Some(NodeState::Active),
         term: Some(reply.term),
         durable_order: Some(reply.durable_order),
-        heartbeat_ms: Some(now_ms),
+        heartbeat_ms: Some(heartbeat_ms),
     });
     for &member_id in &group.members {
         if member_id == target_replica {
@@ -394,19 +396,21 @@ mod tests {
     use crate::{api::propose_error_response, store::RejectedKind};
     use contracts::{
         agent::{
-            AgentTelemetry, CapacityAnalysisDto, DeviceOpOutcome, DeviceOpRequest,
-            NodeStateRequest, OnlineGcReport, OnlineGcRequest, PromoteTermReply, SealSegmentReport,
-            SealSegmentRequest, StepDownReply, StepDownRequest,
+            AgentTelemetry, CapacityAnalysisDto, DeviceOpOutcome, DeviceOpRequest, DiskGcStats,
+            ElasticMemoryStats, NodeStateRequest, OnlineGcReport, OnlineGcRequest,
+            PromoteTermReply, SealSegmentReport, SealSegmentRequest, StepDownReply,
+            StepDownRequest, StoreActivity,
         },
         controller::{AuditEntry, LeaderRedirect, PeerRole},
         replication::{ReconcileReport, ReplicaGroupId, ReplicationStatus},
     };
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use transport::http_json;
 
     struct StubAgentAdmin {
         promote_calls: AtomicUsize,
         durable_order: u64,
+        stale_first_attempt: Option<(Arc<AtomicU64>, u64, AuthorityTerm, u64)>,
     }
 
     impl StubAgentAdmin {
@@ -414,6 +418,26 @@ mod tests {
             Self {
                 promote_calls: AtomicUsize::new(0),
                 durable_order,
+                stale_first_attempt: None,
+            }
+        }
+
+        fn with_stale_first_attempt(
+            durable_order: u64,
+            epoch_cell: Arc<AtomicU64>,
+            advanced_epoch: u64,
+            refreshed_term: AuthorityTerm,
+            refreshed_order: u64,
+        ) -> Self {
+            Self {
+                promote_calls: AtomicUsize::new(0),
+                durable_order,
+                stale_first_attempt: Some((
+                    epoch_cell,
+                    advanced_epoch,
+                    refreshed_term,
+                    refreshed_order,
+                )),
             }
         }
 
@@ -424,7 +448,33 @@ mod tests {
 
     impl AgentAdmin for StubAgentAdmin {
         fn status(&self) -> model::Result<AgentStatus> {
-            unreachable!("stub status unused")
+            let (_, _, last_term, last_order) = self
+                .stale_first_attempt
+                .as_ref()
+                .expect("status only called during stale-term retry");
+            Ok(AgentStatus {
+                replica_id: ReplicaId([3; 16]),
+                pool_id: "pool-0".into(),
+                node_id: "agent-3".into(),
+                rack: "rack-a".into(),
+                node_state: NodeState::Active,
+                role: ReplicaRole::Follower,
+                group_id: Some(ReplicaGroupId([7; 16])),
+                last_term: *last_term,
+                last_order: *last_order,
+                committed_order: *last_order,
+                applied_order: *last_order,
+                generation: 1,
+                uptime_secs: 10,
+                version: "test".into(),
+                disk: DiskGcStats::default(),
+                memory: ElasticMemoryStats::default(),
+                replication: None,
+                activity: StoreActivity::default(),
+                rpc_addr: "127.0.0.1:7003".into(),
+                metrics_addr: None,
+                in_flight_maintenance: Vec::new(),
+            })
         }
         fn telemetry(&self) -> model::Result<AgentTelemetry> {
             unreachable!("stub telemetry unused")
@@ -446,7 +496,17 @@ mod tests {
         }
         fn promote_term(&self, req: PromoteTermRequest) -> model::Result<PromoteTermReply> {
             assert!(req.force_subquorum);
-            self.promote_calls.fetch_add(1, Ordering::SeqCst);
+            let call = self.promote_calls.fetch_add(1, Ordering::SeqCst);
+            if call == 0
+                && let Some((epoch_cell, advanced_epoch, _, _)) = &self.stale_first_attempt
+            {
+                epoch_cell.store(*advanced_epoch, Ordering::SeqCst);
+                return Err(Error::conflict(format!(
+                    "{}: term {} is stale",
+                    PromoteTermRequest::STALE_TERM_MARKER,
+                    req.new_term
+                )));
+            }
             Ok(PromoteTermReply {
                 term: req.new_term,
                 leader: ReplicaId([3; 16]),
@@ -530,11 +590,26 @@ mod tests {
                 target_last_order: 42,
                 now_ms: 10_000,
                 max_term: AuthorityTerm(5),
-                cluster_epoch: 5,
                 surviving_members: vec![self.req.target_replica],
                 unreachable_or_fenced: &self.unreachable,
                 promote_peers: Vec::new(),
             }
+        }
+    }
+
+    fn test_audit_entry(group_id: ReplicaGroupId, entry_hash: [u8; 32]) -> AuditEntry {
+        AuditEntry {
+            seq: 77,
+            timestamp_ms: 10_000,
+            actor: "ops-cli".into(),
+            actor_role: PeerRole::Console,
+            action: "force_recover_subquorum".into(),
+            target: format!("{group_id}:agent-3"),
+            confirmation_digest: Some("digest".into()),
+            outcome: "ok".into(),
+            detail: "recovered".into(),
+            prev_hash: [0; 32],
+            entry_hash,
         }
     }
 
@@ -554,14 +629,20 @@ mod tests {
         let fixture = TestFixture::new();
         for leader_addr in [Some("https://10.0.0.2:7443".to_owned()), None] {
             let agent = StubAgentAdmin::new(42);
-            let err = promote_and_commit_force_recover(fixture.plan(), &agent, |_| {
-                Err(ProposeError::NotLeader(LeaderRedirect {
-                    term: AuthorityTerm(9),
-                    leader_id: Some(ReplicaId([99; 16])),
-                    leader_addr,
-                    message: "stepped down to follower".into(),
-                }))
-            })
+            let err = promote_and_commit_force_recover(
+                fixture.plan(),
+                &agent,
+                || 5,
+                || 10_500,
+                |_| {
+                    Err(ProposeError::NotLeader(LeaderRedirect {
+                        term: AuthorityTerm(9),
+                        leader_id: Some(ReplicaId([99; 16])),
+                        leader_addr,
+                        message: "stepped down to follower".into(),
+                    }))
+                },
+            )
             .unwrap_err();
             assert_eq!(agent.calls(), 1);
             assert_outcome_unknown_503(err);
@@ -572,11 +653,17 @@ mod tests {
     fn post_promotion_quorum_loss_returns_503_outcome_unknown() {
         let fixture = TestFixture::new();
         let agent = StubAgentAdmin::new(42);
-        let err = promote_and_commit_force_recover(fixture.plan(), &agent, |_| {
-            Err(ProposeError::NoQuorum(
-                "controller quorum unavailable".into(),
-            ))
-        })
+        let err = promote_and_commit_force_recover(
+            fixture.plan(),
+            &agent,
+            || 5,
+            || 10_500,
+            |_| {
+                Err(ProposeError::NoQuorum(
+                    "controller quorum unavailable".into(),
+                ))
+            },
+        )
         .unwrap_err();
         assert_eq!(agent.calls(), 1);
         assert_outcome_unknown_503(err);
@@ -600,8 +687,14 @@ mod tests {
         ];
         for outcome in failures {
             let agent = StubAgentAdmin::new(42);
-            let err =
-                promote_and_commit_force_recover(fixture.plan(), &agent, |_| outcome).unwrap_err();
+            let err = promote_and_commit_force_recover(
+                fixture.plan(),
+                &agent,
+                || 5,
+                || 10_500,
+                |_| outcome,
+            )
+            .unwrap_err();
             assert_eq!(agent.calls(), 1);
             assert_outcome_unknown_503(err);
         }
@@ -613,25 +706,22 @@ mod tests {
         let agent = StubAgentAdmin::new(88);
         let entry_hash = [0xAB; 32];
         let mut captured_cmd = None;
-        let reply = promote_and_commit_force_recover(fixture.plan(), &agent, |cmd| {
-            captured_cmd = Some(cmd);
-            Ok(ApplyOutcome::Ok {
-                revision: 15,
-                audit: Some(Box::new(AuditEntry {
-                    seq: 77,
-                    timestamp_ms: 10_000,
-                    actor: "ops-cli".into(),
-                    actor_role: PeerRole::Console,
-                    action: "force_recover_subquorum".into(),
-                    target: format!("{}:agent-3", fixture.group.group_id),
-                    confirmation_digest: Some("digest".into()),
-                    outcome: "ok".into(),
-                    detail: "recovered".into(),
-                    prev_hash: [0; 32],
-                    entry_hash,
-                })),
-            })
-        })
+        let reply = promote_and_commit_force_recover(
+            fixture.plan(),
+            &agent,
+            || 5,
+            || 10_500,
+            |cmd| {
+                captured_cmd = Some(cmd);
+                Ok(ApplyOutcome::Ok {
+                    revision: 15,
+                    audit: Some(Box::new(test_audit_entry(
+                        fixture.group.group_id,
+                        entry_hash,
+                    ))),
+                })
+            },
+        )
         .unwrap();
 
         assert_eq!(agent.calls(), 1);
@@ -660,5 +750,86 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn post_promotion_heartbeat_uses_post_rpc_clock_timestamp() {
+        let fixture = TestFixture::new();
+        let agent = StubAgentAdmin::new(88);
+        let post_promote_ms = 16_500;
+        let mut captured_cmd = None;
+        let reply = promote_and_commit_force_recover(
+            fixture.plan(),
+            &agent,
+            || 5,
+            || {
+                assert_eq!(
+                    agent.calls(),
+                    1,
+                    "heartbeat clock must be sampled after promote_term succeeds"
+                );
+                post_promote_ms
+            },
+            |cmd| {
+                captured_cmd = Some(cmd);
+                Ok(ApplyOutcome::Ok {
+                    revision: 15,
+                    audit: Some(Box::new(test_audit_entry(
+                        fixture.group.group_id,
+                        [0xCD; 32],
+                    ))),
+                })
+            },
+        )
+        .unwrap();
+
+        assert_eq!(reply.group.last_promotion_ms, 10_000);
+        match captured_cmd.expect("proposal must be submitted") {
+            ControllerCommand::CommitFailoverUpdate { agent_updates, .. } => {
+                let target_update = agent_updates
+                    .iter()
+                    .find(|u| u.replica_id == fixture.req.target_replica)
+                    .expect("target update present");
+                assert_eq!(target_update.heartbeat_ms, Some(post_promote_ms));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn stale_term_retry_reads_fresh_cluster_epoch_at_retry_boundary() {
+        let fixture = TestFixture::new();
+        let cluster_epoch = Arc::new(AtomicU64::new(5));
+        let agent = StubAgentAdmin::with_stale_first_attempt(
+            91,
+            Arc::clone(&cluster_epoch),
+            12,
+            AuthorityTerm(5),
+            55,
+        );
+        let reply = promote_and_commit_force_recover(
+            fixture.plan(),
+            &agent,
+            || cluster_epoch.load(Ordering::SeqCst),
+            || 12_000,
+            |_| {
+                Ok(ApplyOutcome::Ok {
+                    revision: 16,
+                    audit: Some(Box::new(test_audit_entry(
+                        fixture.group.group_id,
+                        [0xEF; 32],
+                    ))),
+                })
+            },
+        )
+        .unwrap();
+
+        assert_eq!(agent.calls(), 2);
+        assert_eq!(
+            reply.group.term,
+            AuthorityTerm(13),
+            "retry term must advance past the cluster_epoch observed at retry time"
+        );
+        assert_eq!(reply.durable_order, 91);
     }
 }
