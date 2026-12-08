@@ -148,6 +148,7 @@ impl Pool {
         limits: Limits,
     ) -> Result<SharedPool<D, SLOTS>> {
         let store = Self::open_store(Group::open(paths)?, limits)?;
+        super::lifecycle::approve_store_backings(&store)?;
         Self::open_bound_shared(store, approval_dir)
     }
 
@@ -242,6 +243,7 @@ mod tests {
                     .iter()
                     .all(|&s| !Shard::has_binding(&store, s).unwrap())
         );
+        crate::owner::lifecycle::approve_store_backings(&store)?;
         let pool = Pool::from_open_store(store, None)?;
         let lanes = pool.bind_to_shared()?;
         drop((lanes, pool));
@@ -309,6 +311,71 @@ mod tests {
             validate_explicit_approval_dir(&real_dir, true)?,
             real_dir.canonicalize()?
         );
+        Ok(())
+    }
+
+    #[test]
+    fn generic_pool_open_remains_unapproved_until_explicit_or_serving_approval() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let image = dir.path().join("pool");
+        let paths = [image.clone()];
+        let created = Pool::initialize_with_fabric(
+            Group::create_image(&image, 384 << 20)?,
+            None,
+            Limits::default(),
+            None,
+        )?;
+        let expected = created
+            .store
+            .stable_backing_ids()?
+            .expect("image store has stable backing id");
+        drop(created);
+
+        // (a) Generic offline Pool::open_store leaves the Store unapproved so journal opens fail closed.
+        let store = Pool::open_store(Group::open(&paths)?, Limits::default())?;
+        assert!(matches!(
+            Pool::open_bound_shared::<(), 4>(store.clone(), None),
+            Err(Error::Conflict(_))
+        ));
+        assert!(matches!(
+            Shard::open_embedded(store.block_container(), store.clone(), SHARDS[0], false),
+            Err(Error::Conflict(_))
+        ));
+
+        // (b) Caller-supplied mismatching expected set is rejected and leaves the Store unapproved.
+        let mismatched = std::collections::BTreeSet::from(["wwid-wrong-device".to_owned()]);
+        assert!(matches!(
+            store.approve_backings(&mismatched),
+            Err(Error::Conflict(_))
+        ));
+        assert!(matches!(
+            Pool::open_bound_shared::<(), 4>(store.clone(), None),
+            Err(Error::Conflict(_))
+        ));
+
+        // Explicit caller approval with the matching expected set unlocks journal open cleanly.
+        store.approve_backings(&expected)?;
+        let bound = Pool::open_bound_shared::<(), 4>(store, None)?;
+        drop(bound);
+
+        // Generic Pool::open_store_with_profile also stays unapproved.
+        let profiled = Pool::open_store_with_profile(
+            Group::open(&paths)?,
+            Limits::default(),
+            &volume::StoreRuntimeProfile::from_limits(&Limits::default()),
+        )?;
+        assert!(matches!(
+            Pool::open_bound_shared::<(), 4>(profiled, None),
+            Err(Error::Conflict(_))
+        ));
+
+        // (c) Valid authorized serving / settled opens succeed cleanly.
+        let shared = Pool::open_shared::<(), 4>(&paths, None, Limits::default())?;
+        drop(shared);
+        let settled = Pool::open(&paths, Limits::default())?;
+        drop(settled);
+        let owner = crate::approval::Owner::open_for_serving(&paths, None, Limits::default())?;
+        drop(owner);
         Ok(())
     }
 }
