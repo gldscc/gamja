@@ -7,7 +7,6 @@ use super::{
     cache::{CacheStats, ReadCache},
     cas::CasIndex,
     codec::DeltaIndex,
-    format::ErasureProfile,
     packer::{PackedStripe, StripePacker, replica_slab_prefix},
     reader::{ReadOpts, ReadStats, Reader},
     topology::{PlacementPlan, plan_placement_with_policy},
@@ -19,13 +18,13 @@ use arc_swap::ArcSwap;
 use bytes::Bytes;
 use contracts::{
     replication::ReplicaId,
-    slab::{Codec, ContentId, ExtentPtr, SlabId},
+    slab::{Codec, ContentId, ExtentPtr, SlabId, SlabLoc},
 };
 use model::{Error, Result, cache::ClockCache, cdc::FastCdcParams};
 use parking_lot::{Mutex, RwLock};
 use placement::{ClusterMap, PlacementPolicy, replication::ReplicaTarget};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     sync::{
         Arc,
         atomic::{AtomicU32, AtomicU64, Ordering},
@@ -105,6 +104,7 @@ pub struct SlabFabric {
     pub(super) packer: Mutex<StripePacker>,
     pub(super) slab_plans: Mutex<ClockCache<SlabId, Arc<PlacementPlan>>>,
     pub(super) retired_slabs: RwLock<HashSet<SlabId>>,
+    pub(super) pending_deletes: Mutex<HashMap<SlabId, Arc<SlabLoc>>>,
     pub(super) directory: Arc<StripeDir>,
     cache: Arc<ReadCache>,
     pub(super) reader: Reader,
@@ -121,16 +121,19 @@ impl SlabFabric {
         }
         let directory = Arc::new(StripeDir::new());
         let cas = Arc::new(CasIndex::new());
-        let (wal, max_slab_id) = if let Some(ring) = &config.meta_ring {
-            let (log, max_id) = MetaWal::open_and_replay_ring(
-                Arc::clone(ring),
-                config.volume_store.as_deref(),
-                &directory,
-                &cas,
-            )?;
-            (Some(log), max_id)
-        } else {
-            (None, 0)
+        let pending_deletes = Mutex::new(HashMap::new());
+        let (wal, max_slab_id) = match &config.meta_ring {
+            Some(ring) => {
+                let (log, id) = MetaWal::open_and_replay_ring(
+                    Arc::clone(ring),
+                    config.volume_store.as_deref(),
+                    &directory,
+                    &cas,
+                    &pending_deletes,
+                )?;
+                (Some(log), id)
+            }
+            None => (None, 0),
         };
         let local_replica = config.primary_hint.unwrap_or(config.targets[0].replica);
         let replica_prefix = replica_slab_prefix(local_replica);
@@ -169,7 +172,7 @@ impl SlabFabric {
             Arc::clone(&shared_config),
         );
         let packer = StripePacker::with_shared_seq(replica_prefix, Arc::clone(&next_local_seq));
-        Ok(Self {
+        let fabric = Self {
             config: shared_config,
             cached_volume_capacity,
             replica_prefix,
@@ -181,12 +184,17 @@ impl SlabFabric {
             packer: Mutex::new(packer),
             slab_plans: Mutex::new(ClockCache::new(SLAB_PLAN_CACHE_CAPACITY)),
             retired_slabs: RwLock::new(HashSet::new()),
+            pending_deletes,
             directory,
             cache,
             reader,
             wal,
             metrics: WriteMetrics::default(),
-        })
+        };
+        // Best-effort startup replay of any physical shard deletes interrupted after MetaWal commit;
+        // transient transport failures remain queued and retry idempotently on subsequent compactions.
+        let _ = fabric.drain_pending_shard_deletes();
+        Ok(fabric)
     }
 
     pub(super) fn checkpoint_wal_if_needed(&self) -> Result<()> {
@@ -194,7 +202,12 @@ impl SlabFabric {
             return Ok(());
         };
         let store = self.config.read().volume_store.clone();
-        wal.checkpoint_if_needed(&self.directory, &self.cas, store.as_deref())
+        wal.checkpoint_if_needed(
+            &self.directory,
+            &self.cas,
+            &self.pending_deletes,
+            store.as_deref(),
+        )
     }
 
     /// Prune a retired `SlabId` once all of its physical shards have been deleted.
@@ -502,35 +515,51 @@ impl SlabFabric {
             }
         }
 
-        let outcome =
-            write_packed_stripes_batch(direct_batch, epoch, &self.transport, &self.directory);
+        type ReadyStripe = (Arc<StripeRecord>, Vec<ExtentPtr>, Vec<(u32, u32)>);
+        let outcome = write_packed_stripes_batch(direct_batch, epoch, &self.transport);
+        let mut ready: Vec<ReadyStripe> = Vec::with_capacity(
+            outcome.committed.len() + outcome.failures.len() + remap_stripes.len(),
+        );
+        ready.extend(outcome.committed);
+        for failure in outcome.failures {
+            ready.push(self.degrade_write_failure(failure, epoch)?);
+        }
+        for packed in remap_stripes {
+            ready.push(self.remap_to_fresh_slab(packed, epoch)?);
+        }
+
         let mut acc = StripeCommitAcc {
             epoch,
             resolved,
             committed_ptrs,
-            committed_records: Vec::with_capacity(outcome.committed.len() + remap_stripes.len()),
-            committed_with_refs: Vec::new(),
         };
-
-        for (record, extents, meta) in outcome.committed {
-            self.record_committed_stripe(record, extents, meta, &mut acc)?;
-        }
-        for failure in outcome.failures {
-            let (record, extents, meta) = self.degrade_write_failure(failure, epoch)?;
-            self.record_committed_stripe(record, extents, meta, &mut acc)?;
-        }
-        for packed in remap_stripes {
-            let (record, extents, meta) = self.remap_to_fresh_slab(packed, epoch)?;
-            self.record_committed_stripe(record, extents, meta, &mut acc)?;
-        }
-
         if let Some(wal) = &self.wal {
-            wal.record_stripes_and_commits(
-                &acc.committed_records,
-                &acc.committed_with_refs,
-                pinned_hits,
+            wal.apply_committed_stripes(
+                || {
+                    let mut batch_seen = HashMap::new();
+                    let mut records = Vec::with_capacity(ready.len());
+                    let mut committed = Vec::new();
+                    for (record, extents, meta) in &ready {
+                        records.push(Arc::clone(record));
+                        for (ext, &(_, refs)) in extents.iter().zip(meta.iter()) {
+                            let saved = self.cas.preview_insert_live(*ext, &mut batch_seen)?;
+                            committed.push((saved, u64::from(refs.max(1))));
+                        }
+                    }
+                    Ok((ready, records, committed, pinned_hits.to_vec()))
+                },
+                |ready| {
+                    for (record, extents, meta) in ready {
+                        self.record_committed_stripe(record, extents, meta, &mut acc)?;
+                    }
+                    Ok(())
+                },
             )?;
             self.checkpoint_wal_if_needed()?;
+        } else {
+            for (record, extents, meta) in ready {
+                self.record_committed_stripe(record, extents, meta, &mut acc)?;
+            }
         }
         Ok(())
     }
@@ -542,6 +571,7 @@ impl SlabFabric {
         meta: Vec<(u32, u32)>,
         acc: &mut StripeCommitAcc<'_>,
     ) -> Result<()> {
+        let record = self.directory.insert_arc(record);
         self.cas.register_slab_bytes(
             record.header.slab_id,
             u64::from(record.header.payload_bytes),
@@ -567,25 +597,8 @@ impl SlabFabric {
                 *slot = Some(saved);
             }
             acc.committed_ptrs.push((saved, refs_u64));
-            acc.committed_with_refs.push((saved, refs_u64));
         }
-        acc.committed_records.push(record);
         Ok(())
-    }
-
-    /// Return the active [`ErasureProfile`] for the current cluster topology and [`PlacementPolicy`].
-    pub fn current_profile(&self) -> Result<ErasureProfile> {
-        let cfg = self.config.read();
-        let policy = cfg.placement_policy.load();
-        let plan = plan_placement_with_policy(
-            SlabId(1),
-            &cfg.targets,
-            cfg.cluster_map.as_ref(),
-            cfg.primary_hint,
-            cfg.fault_tolerance,
-            &policy,
-        )?;
-        Ok(plan.profile)
     }
 }
 
@@ -595,6 +608,4 @@ struct StripeCommitAcc<'a> {
     epoch: u64,
     resolved: &'a mut [Option<ExtentPtr>],
     committed_ptrs: &'a mut Vec<(ExtentPtr, u64)>,
-    committed_records: Vec<Arc<StripeRecord>>,
-    committed_with_refs: Vec<(ExtentPtr, u64)>,
 }

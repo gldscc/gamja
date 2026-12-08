@@ -128,7 +128,9 @@ fn retire_dead_stage_batch(
     stats: &mut PruneStats,
 ) -> Result<()> {
     let mut remaining: Vec<(DatasetId, OperationId, native::Stage)> = batch.to_vec();
-    let max_ops = (engine.store.limits().max_write_operations / 2).max(2);
+    let max_ops = (engine.store.limits().max_write_operations / 2)
+        .saturating_sub(1)
+        .max(2);
 
     while !remaining.is_empty() {
         let mut committed = false;
@@ -231,11 +233,21 @@ fn retire_dead_stage_batch(
             for target in &keys_to_delete {
                 tx.delete(target.key())?;
             }
-            tx.commit()?;
-            if let Some(blob) = &engine.blob
+            if engine.blob.is_some()
                 && !released_extents.is_empty()
+                && let Some(first_key) = keys_to_delete.first().map(DeleteTarget::key)
+                && let Some((intent_key, intent_val)) =
+                    contracts::slab::release_intent::build_release_intent_entry(
+                        b"pool-gc-prune",
+                        first_key,
+                        &released_extents,
+                    )?
             {
-                let _ = blob.slab().release_batch(&released_extents);
+                tx.put(&intent_key, &intent_val)?;
+            }
+            tx.commit()?;
+            if let Some(blob) = &engine.blob {
+                let _ = crate::gc::drain_slab_release_intents(&engine.store, blob.slab().as_ref())?;
             }
             stats
                 .gc

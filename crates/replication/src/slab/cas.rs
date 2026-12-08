@@ -18,8 +18,6 @@ const CAS_SHARD_MASK: usize = CAS_SHARDS - 1;
 const SLAB_SHARDS: usize = 16;
 const SLAB_SHARD_MASK: usize = SLAB_SHARDS - 1;
 
-pub(super) type CasCheckpointSnapshot = (Vec<(SlabId, u64)>, Vec<(ExtentPtr, u64)>);
-
 /// Lifecycle state of a CAS index entry or slab segment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CasState {
@@ -28,11 +26,11 @@ pub enum CasState {
 }
 
 #[derive(Clone, Debug)]
-struct CasEntry {
-    ptr: ExtentPtr,
-    state: CasState,
-    epoch: u64,
-    refcount: u64,
+pub(super) struct CasEntry {
+    pub(super) ptr: ExtentPtr,
+    pub(super) state: CasState,
+    pub(super) epoch: u64,
+    pub(super) refcount: u64,
 }
 
 #[inline]
@@ -58,17 +56,17 @@ impl Drop for BasePin {
 }
 
 #[derive(Default)]
-struct SlabUsage {
-    total_stored_bytes: u64,
-    live_stored_bytes: AtomicU64,
-    live_extents: AtomicU64,
-    draining: AtomicBool,
-    retired: AtomicBool,
-    extents: HashMap<ContentId, ExtentPtr>,
+pub(super) struct SlabUsage {
+    pub(super) total_stored_bytes: u64,
+    pub(super) live_stored_bytes: AtomicU64,
+    pub(super) live_extents: AtomicU64,
+    pub(super) draining: AtomicBool,
+    pub(super) retired: AtomicBool,
+    pub(super) extents: HashMap<ContentId, ExtentPtr>,
 }
 
 impl SlabUsage {
-    fn is_closed(&self) -> bool {
+    pub(super) fn is_closed(&self) -> bool {
         self.draining.load(Ordering::Acquire) || self.retired.load(Ordering::Acquire)
     }
 
@@ -88,12 +86,12 @@ struct SlabReleaseDelta {
 }
 
 #[inline]
-fn entry_shard(content_id: ContentId) -> usize {
+pub(super) fn entry_shard(content_id: ContentId) -> usize {
     (content_id.0[0] as usize) & CAS_SHARD_MASK
 }
 
 #[inline]
-fn slab_shard(slab_id: SlabId) -> usize {
+pub(super) fn slab_shard(slab_id: SlabId) -> usize {
     (slab_id.0 as usize) & SLAB_SHARD_MASK
 }
 
@@ -103,12 +101,12 @@ fn slab_shard(slab_id: SlabId) -> usize {
 /// `slabs[slab_shard]` is NEVER held while acquiring `entries[shard]`, and two `slabs` shards
 /// are NEVER locked simultaneously.
 pub struct CasIndex {
-    epoch: CachePadded<AtomicU64>,
+    pub(super) epoch: CachePadded<AtomicU64>,
     dedup_hits: CachePadded<AtomicU64>,
     total_stored_bytes: CachePadded<AtomicU64>,
-    live_stored_bytes: CachePadded<AtomicU64>,
-    entries: [CachePadded<RwLock<HashMap<ContentId, CasEntry>>>; CAS_SHARDS],
-    slabs: [CachePadded<RwLock<HashMap<SlabId, SlabUsage>>>; SLAB_SHARDS],
+    pub(super) live_stored_bytes: CachePadded<AtomicU64>,
+    pub(super) entries: [CachePadded<RwLock<HashMap<ContentId, CasEntry>>>; CAS_SHARDS],
+    pub(super) slabs: [CachePadded<RwLock<HashMap<SlabId, SlabUsage>>>; SLAB_SHARDS],
     pub(super) release_tokens: Mutex<HashSet<[u8; 32]>>,
 }
 
@@ -231,6 +229,57 @@ impl CasIndex {
             .fetch_add(stored_bytes, Ordering::AcqRel);
     }
 
+    fn validate_insert_preconditions(
+        &self,
+        ptr: ExtentPtr,
+        batch_seen: Option<&HashMap<ContentId, ExtentPtr>>,
+    ) -> Result<()> {
+        ptr.validate()?;
+        if !ptr.slab_id.is_zero()
+            && self.slabs[slab_shard(ptr.slab_id)]
+                .read()
+                .get(&ptr.slab_id)
+                .is_some_and(SlabUsage::is_closed)
+        {
+            return Err(Error::Conflict(
+                "target slab transitioned to Draining during concurrent write".into(),
+            ));
+        }
+        if let Some(base) = ptr.delta_base {
+            let base_ok = batch_seen.is_some_and(|m| m.contains_key(&base.content_id)) || {
+                let base_shard = self.entries[entry_shard(base.content_id)].read();
+                let slabs = self.slabs[slab_shard(base.slab_id)].read();
+                base_shard.get(&base.content_id).is_some_and(|e| {
+                    e.state == CasState::Live
+                        && slabs.get(&e.ptr.slab_id).is_some_and(|s| !s.is_closed())
+                })
+            };
+            if !base_ok {
+                return Err(Error::Conflict(
+                    "delta base chunk is not Live at commit time".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate and resolve what [`Self::insert_live`] will commit without mutating CAS state.
+    pub(super) fn preview_insert_live(
+        &self,
+        ptr: ExtentPtr,
+        batch_seen: &mut HashMap<ContentId, ExtentPtr>,
+    ) -> Result<ExtentPtr> {
+        self.validate_insert_preconditions(ptr, Some(batch_seen))?;
+        if let Some(existing_ptr) = self.lookup_live_ptr(ptr.content_id) {
+            return Ok(existing_ptr);
+        }
+        if let Some(&staged_ptr) = batch_seen.get(&ptr.content_id) {
+            return Ok(staged_ptr);
+        }
+        batch_seen.insert(ptr.content_id, ptr);
+        Ok(ptr)
+    }
+
     /// Commit a freshly written `Live` extent into the CAS index with `refcount = 1`.
     pub fn commit_live(&self, ptr: ExtentPtr, expected_epoch: Option<u64>) -> Result<ExtentPtr> {
         self.insert_live(ptr, expected_epoch, 1)
@@ -246,33 +295,7 @@ impl CasIndex {
         refs: u64,
     ) -> Result<ExtentPtr> {
         let refs = refs.max(1);
-        ptr.validate()?;
-        if !ptr.slab_id.is_zero()
-            && self.slabs[slab_shard(ptr.slab_id)]
-                .read()
-                .get(&ptr.slab_id)
-                .is_some_and(SlabUsage::is_closed)
-        {
-            return Err(Error::Conflict(
-                "target slab transitioned to Draining during concurrent write".into(),
-            ));
-        }
-
-        if let Some(base) = ptr.delta_base {
-            let base_ok = {
-                let base_shard = self.entries[entry_shard(base.content_id)].read();
-                let slabs = self.slabs[slab_shard(base.slab_id)].read();
-                base_shard.get(&base.content_id).is_some_and(|e| {
-                    e.state == CasState::Live
-                        && slabs.get(&e.ptr.slab_id).is_some_and(|s| !s.is_closed())
-                })
-            };
-            if !base_ok {
-                return Err(Error::Conflict(
-                    "delta base chunk is not Live at commit time".into(),
-                ));
-            }
-        }
+        self.validate_insert_preconditions(ptr, None)?;
 
         let _ = expected_epoch;
         let epoch = self.epoch.load(Ordering::Acquire);
@@ -521,34 +544,6 @@ impl CasIndex {
                 shard.remove(&cid);
             }
         }
-    }
-
-    /// Snapshot live slab totals and CAS entries for atomic WAL checkpointing (`SF-11`).
-    pub(super) fn snapshot_for_checkpoint(&self) -> CasCheckpointSnapshot {
-        let mut live_entries = Vec::new();
-        for shard in &self.entries {
-            let guard = shard.read();
-            for entry in guard.values() {
-                if entry.state == CasState::Live && entry.refcount > 0 {
-                    live_entries.push((entry.ptr, entry.refcount));
-                }
-            }
-        }
-        let mut slab_totals = Vec::new();
-        for shard in &self.slabs {
-            let guard = shard.read();
-            for (&id, u) in guard.iter() {
-                if !u.retired.load(Ordering::Acquire) && u.total_stored_bytes > 0 {
-                    slab_totals.push((id, u.total_stored_bytes));
-                }
-            }
-        }
-        (slab_totals, live_entries)
-    }
-
-    /// Restore a live entry during WAL checkpoint replay (`SF-11`).
-    pub(super) fn restore_live(&self, ptr: ExtentPtr, refcount: u64) -> Result<()> {
-        self.insert_live(ptr, None, refcount.max(1)).map(|_| ())
     }
 
     /// Sum live stored bytes across all tracked slabs in `O(1)`.

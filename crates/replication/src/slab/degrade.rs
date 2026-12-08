@@ -7,35 +7,24 @@ use super::{
     packer::{PackedStripe, StripePacker},
     store::SlabFabric,
     topology::{PlacementPlan, plan_placement},
-    writer::{StripeRecord, StripeWriteFailure, write_packed_stripe_inner},
+    writer::{StagedStripe, StripeWriteFailure, write_packed_stripe_inner},
 };
-use contracts::{
-    replication::ReplicaId,
-    slab::{ExtentPtr, SlabId},
-};
+use contracts::{replication::ReplicaId, slab::SlabId};
 use model::Result;
 use placement::{ClusterMap, replication::ReplicaTarget};
 use std::sync::{Arc, atomic::Ordering};
-
-pub(super) type StripeCommitOutput = (Arc<StripeRecord>, Vec<ExtentPtr>, Vec<(u32, u32)>);
 
 impl SlabFabric {
     pub(super) fn remap_to_fresh_slab(
         &self,
         packed: PackedStripe,
         epoch: u64,
-    ) -> Result<StripeCommitOutput> {
+    ) -> Result<StagedStripe> {
         let seq = self.next_local_seq.fetch_add(1, Ordering::AcqRel).max(1);
         let new_slab_id = SlabId((u64::from(self.replica_prefix) << 32) | u64::from(seq));
         let new_plan = self.ensure_plan_for_slab(new_slab_id)?;
         let remapped = remap_packed_stripe(packed, new_slab_id, new_plan.profile)?;
-        match write_packed_stripe_inner(
-            remapped,
-            &new_plan,
-            epoch,
-            &self.transport,
-            &self.directory,
-        ) {
+        match write_packed_stripe_inner(remapped, &new_plan, epoch, &self.transport) {
             Ok(out) => Ok(out),
             Err(failure) => self.degrade_write_failure(failure, epoch),
         }
@@ -70,7 +59,7 @@ impl SlabFabric {
         &self,
         failure: StripeWriteFailure,
         epoch: u64,
-    ) -> Result<StripeCommitOutput> {
+    ) -> Result<StagedStripe> {
         if let model::Error::ResourceExhausted(ref msg) = failure.error {
             if msg.contains("slot capacity") {
                 self.retired_slabs
@@ -86,14 +75,8 @@ impl SlabFabric {
                 let new_slab_id = SlabId((u64::from(self.replica_prefix) << 32) | u64::from(seq));
                 let new_plan = self.ensure_plan_for_slab(new_slab_id)?;
                 let remapped = remap_packed_stripe(*failure.packed, new_slab_id, new_plan.profile)?;
-                return write_packed_stripe_inner(
-                    remapped,
-                    &new_plan,
-                    epoch,
-                    &self.transport,
-                    &self.directory,
-                )
-                .map_err(|f| f.error);
+                return write_packed_stripe_inner(remapped, &new_plan, epoch, &self.transport)
+                    .map_err(|f| f.error);
             }
             return Err(failure.error);
         }
@@ -131,13 +114,7 @@ impl SlabFabric {
         }
 
         let remapped = remap_packed_stripe(*failure.packed, new_slab_id, new_plan.profile)?;
-        match write_packed_stripe_inner(
-            remapped,
-            &new_plan,
-            epoch,
-            &self.transport,
-            &self.directory,
-        ) {
+        match write_packed_stripe_inner(remapped, &new_plan, epoch, &self.transport) {
             Ok(out) => Ok(out),
             Err(f) => {
                 if !f.failed_replicas.is_empty()

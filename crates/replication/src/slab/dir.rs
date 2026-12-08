@@ -42,7 +42,11 @@ impl StripeDir {
         Self::default()
     }
 
-    pub fn insert(&self, mut record: StripeRecord) -> Arc<StripeRecord> {
+    pub fn insert(&self, record: StripeRecord) -> Arc<StripeRecord> {
+        self.insert_arc(Arc::new(record))
+    }
+
+    pub fn insert_arc(&self, record: Arc<StripeRecord>) -> Arc<StripeRecord> {
         let slab_id = record.header.slab_id;
         let logical_offset = record.header.logical_offset;
         let mut guard = self.shards[dir_shard(slab_id)].write();
@@ -50,17 +54,21 @@ impl StripeDir {
             location: Arc::clone(&record.location),
             stripes: Vec::new(),
         });
-        if entry.location != record.location {
+        let arc_rec = if entry.location != record.location {
             entry.location = Arc::clone(&record.location);
             for existing in &mut entry.stripes {
                 let mut cloned = (**existing).clone();
                 cloned.location = Arc::clone(&entry.location);
                 *existing = Arc::new(cloned);
             }
+            record
+        } else if Arc::ptr_eq(&entry.location, &record.location) {
+            record
         } else {
-            record.location = Arc::clone(&entry.location);
-        }
-        let arc_rec = Arc::new(record);
+            let mut owned = Arc::unwrap_or_clone(record);
+            owned.location = Arc::clone(&entry.location);
+            Arc::new(owned)
+        };
         if entry
             .stripes
             .last()

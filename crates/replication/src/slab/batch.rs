@@ -18,7 +18,6 @@ struct UniqueBatchChunk<'a> {
     sketch: Sketch,
     cid: ContentId,
     ref_delta: u32,
-    hit_slots: Option<(usize, usize)>,
 }
 
 enum OrderSlot {
@@ -58,13 +57,11 @@ impl SlabFabric {
         let mut seen: HashMap<ContentId, usize> = HashMap::with_capacity(chunks.len());
         let mut order: Vec<OrderSlot> = Vec::with_capacity(chunks.len());
         let mut resolved: Vec<Option<ExtentPtr>> = Vec::with_capacity(chunks.len());
-        let mut pinned_hits: Vec<(ContentId, u64)> = Vec::new();
-        let mut rollback_pins: Vec<(ExtentPtr, u64)> = Vec::new();
+        let mut hit_indices: Vec<usize> = Vec::new();
         let mut miss_indices: Vec<usize> = Vec::new();
 
         for &(raw, sketch) in chunks {
             if raw.is_empty() || raw.len() > MAX_CHUNK_BYTES as usize {
-                self.rollback_pinned(&rollback_pins);
                 return Err(Error::InvalidArgument(
                     "chunk length must be 1..=MAX_CHUNK_BYTES".into(),
                 ));
@@ -77,61 +74,65 @@ impl SlabFabric {
             let cid = ContentId::from_bytes(raw);
             if let Some(&u_idx) = seen.get(&cid) {
                 unique_items[u_idx].ref_delta = unique_items[u_idx].ref_delta.saturating_add(1);
-                if let Some((pin_idx, rb_idx)) = unique_items[u_idx].hit_slots {
-                    if self.cas.pin_n(cid, 1).is_some() {
-                        pinned_hits[pin_idx].1 += 1;
-                        rollback_pins[rb_idx].1 += 1;
-                    } else {
-                        let (ptr, count) = rollback_pins[rb_idx];
-                        for _ in 0..count {
-                            let _ = self.cas.release(&ptr);
-                        }
-                        rollback_pins[rb_idx].1 = 0;
-                        pinned_hits[pin_idx].1 = 0;
-                        unique_items[u_idx].hit_slots = None;
-                        resolved[u_idx] = None;
-                        miss_indices.push(u_idx);
-                    }
-                }
                 order.push(OrderSlot::Unique(u_idx));
                 continue;
             }
             let u_idx = unique_items.len();
             seen.insert(cid, u_idx);
-            let hit_slots = if let Some(hit) = self.cas.pin_n(cid, 1) {
-                let pin_idx = pinned_hits.len();
-                pinned_hits.push((cid, 1));
-                let rb_idx = rollback_pins.len();
-                rollback_pins.push((hit, 1));
-                resolved.push(Some(hit));
-                Some((pin_idx, rb_idx))
+            resolved.push(None);
+            if self.cas.lookup_live_ptr(cid).is_some() {
+                hit_indices.push(u_idx);
             } else {
-                resolved.push(None);
                 miss_indices.push(u_idx);
-                None
-            };
+            }
             unique_items.push(UniqueBatchChunk {
                 raw,
                 sketch,
                 cid,
                 ref_delta: 1,
-                hit_slots,
             });
             order.push(OrderSlot::Unique(u_idx));
         }
-        pinned_hits.retain(|&(_, count)| count > 0);
-        rollback_pins.retain(|&(_, count)| count > 0);
+
+        let mut committed_hit_rollback: Vec<ExtentPtr> = Vec::new();
+        if !hit_indices.is_empty() {
+            let reqs: Vec<(usize, ContentId, u64)> = hit_indices
+                .iter()
+                .map(|&u_idx| {
+                    (
+                        u_idx,
+                        unique_items[u_idx].cid,
+                        u64::from(unique_items[u_idx].ref_delta),
+                    )
+                })
+                .collect();
+            let (pinned, vanished) = if let Some(wal) = &self.wal {
+                self.checkpoint_wal_if_needed()?;
+                let res = wal.apply_pin_hits(&self.cas, &reqs)?;
+                self.checkpoint_wal_if_needed()?;
+                res
+            } else {
+                let mut pinned = Vec::with_capacity(reqs.len());
+                let mut vanished = Vec::new();
+                for (u_idx, cid, count) in reqs {
+                    if let Some(ptr) = self.cas.pin_n(cid, count) {
+                        pinned.push((u_idx, ptr, count));
+                    } else {
+                        vanished.push(u_idx);
+                    }
+                }
+                (pinned, vanished)
+            };
+            for (u_idx, ptr, count) in pinned {
+                resolved[u_idx] = Some(ptr);
+                for _ in 0..count {
+                    committed_hit_rollback.push(ptr);
+                }
+            }
+            miss_indices.extend(vanished);
+        }
 
         if miss_indices.is_empty() {
-            if !pinned_hits.is_empty()
-                && let Some(wal) = &self.wal
-            {
-                if let Err(err) = wal.record_pins(&pinned_hits) {
-                    self.rollback_pinned(&rollback_pins);
-                    return Err(err);
-                }
-                self.checkpoint_wal_if_needed()?;
-            }
             return collect_order_results(order, &resolved);
         }
 
@@ -141,7 +142,9 @@ impl SlabFabric {
         let pre_encoded = match self.pre_encode_misses(&unique_items, &miss_indices) {
             Ok(v) => v,
             Err(err) => {
-                self.rollback_pinned(&rollback_pins);
+                if !committed_hit_rollback.is_empty() {
+                    let _ = contracts::slab::SlabPort::release_batch(self, &committed_hit_rollback);
+                }
                 return Err(err);
             }
         };
@@ -198,7 +201,9 @@ impl SlabFabric {
             stage_inner
         };
         if let Err(err) = stage_res {
-            self.rollback_pinned(&rollback_pins);
+            if !committed_hit_rollback.is_empty() {
+                let _ = contracts::slab::SlabPort::release_batch(self, &committed_hit_rollback);
+            }
             return Err(err);
         }
 
@@ -206,14 +211,16 @@ impl SlabFabric {
         let mut committed_ptrs: Vec<(ExtentPtr, u64)> = Vec::new();
         let commit_res = self.commit_packed_stripes_batch(
             packed_stripes,
-            &pinned_hits,
+            &[],
             epoch_at_probe,
             max_slab_bytes,
             &mut resolved,
             &mut committed_ptrs,
         );
         if let Err(err) = commit_res {
-            self.rollback_pinned(&rollback_pins);
+            if !committed_hit_rollback.is_empty() {
+                let _ = contracts::slab::SlabPort::release_batch(self, &committed_hit_rollback);
+            }
             self.rollback_pinned(&committed_ptrs);
             return Err(err);
         }

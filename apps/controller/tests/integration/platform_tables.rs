@@ -110,14 +110,18 @@ impl TableSplitPort for SyncTracker {
     ) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
         Ok((Vec::new(), None))
     }
-    fn import_range_snapshot(&self, _: &[u8]) -> Result<usize> {
+    fn import_range_snapshot(&self, _: &[u8], _: u64) -> Result<usize> {
         Ok(0)
     }
-    fn seal_split_range(&self, _: TableId, _: &[u8], _: Option<&[u8]>) -> Result<u64> {
+    fn seal_split_range(&self, _: &SplitSealReq) -> Result<u64> {
         Ok(1)
     }
-    fn purge_fenced_out_split_range(&self, _: TableId, _: &[u8], _: Option<&[u8]>) -> Result<u64> {
-        Ok(0)
+    fn purge_fenced_out_split_range(&self, _: &SplitPurgeReq) -> Result<SplitPurgePage> {
+        Ok(SplitPurgePage {
+            purged: 0,
+            next_cursor: None,
+            complete: true,
+        })
     }
     fn sync_table_schema(&self, schema: &TableSchema) -> Result<()> {
         self.0.lock().push(schema.id);
