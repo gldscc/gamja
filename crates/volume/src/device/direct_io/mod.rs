@@ -8,6 +8,8 @@ mod fallback;
 #[cfg(target_os = "linux")]
 mod linux;
 mod ops;
+#[cfg(any(target_os = "linux", test))]
+mod ring_wait;
 #[cfg(test)]
 mod tests;
 
