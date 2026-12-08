@@ -995,8 +995,22 @@ fn multidisk_sqs_store_router_shards_queue_cells_across_disks() -> Result<()> {
             Arc::clone(&shards[1].store),
             Arc::clone(&fx.slab),
         );
-        assert!(s0_store.scan_queue_records(&qhash).unwrap().0.is_empty());
-        assert_eq!(s1_store.scan_queue_records(&qhash).unwrap().0.len(), 1);
+        let mut s0_count = 0usize;
+        s0_store
+            .visit_queue_messages(&qhash, |_| {
+                s0_count += 1;
+                Ok(())
+            })
+            .unwrap();
+        let mut s1_count = 0usize;
+        s1_store
+            .visit_queue_messages(&qhash, |_| {
+                s1_count += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(s0_count, 0);
+        assert_eq!(s1_count, 1);
 
         let rx = engine
             .receive_message(&ReceiveMessageReq {

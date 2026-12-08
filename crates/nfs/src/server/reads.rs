@@ -117,8 +117,18 @@ fn serve(
     drop(state_wait);
     let mut state_held = trace.map(|trace| trace.span(super::Stage::NfsStateHeld));
     let fs = shared.fs.as_ref();
-    // Expire before preparing either read so reaping cannot close a prepared inode.
-    let serving = state.ensure_serving().and_then(|_| state.expire_if_due(fs));
+    // Expire in memory before preparing either read so reaping cannot close a prepared inode.
+    let mut pending_expiry = None;
+    let serving = match state
+        .ensure_serving()
+        .and_then(|_| state.reap_expired_in_memory(fs))
+    {
+        Ok(pending) => {
+            pending_expiry = pending;
+            Ok(())
+        }
+        Err(err) => Err(err),
+    };
     let first_reply = prepare(shape, &mut state, shared, serving);
     let second = if let Some(bytes) = second {
         let shape = Read::decode(bytes).map_err(io::Error::other)?;
@@ -135,6 +145,7 @@ fn serve(
     .then_some(state);
     if state.is_none() {
         drop(state_held.take());
+        shared.enqueue_expiry_persist(pending_expiry.take());
     }
     let body = trace.map(|trace| trace.span(super::Stage::NfsReadBody));
     let (first_reply, second_reply) = if let Some(job) = second {
@@ -164,6 +175,7 @@ fn serve(
     drop(body);
     drop(state);
     drop(state_held);
+    shared.enqueue_expiry_persist(pending_expiry);
     drop(lane);
     drop(second_request);
     drop(request);

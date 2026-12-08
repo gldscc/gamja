@@ -66,30 +66,41 @@ impl<'a> CompoundExecutor<'a> {
         }
     }
 
-    pub(in crate::server) fn execute(mut self, bytes: &[u8]) -> Vec<u8> {
+    pub(in crate::server) fn execute(self, bytes: &[u8]) -> Vec<u8> {
+        self.execute_with_expiry(bytes).0
+    }
+
+    pub(in crate::server) fn execute_with_expiry(
+        mut self,
+        bytes: &[u8],
+    ) -> (Vec<u8>, Option<crate::state::PendingExpiryPersist>) {
         let mut d = Decoder::new(bytes);
         let tag = match d.opaque(1024) {
             Ok(tag) => tag,
-            Err(_) => return response(BADXDR, b"", 0, &[]),
+            Err(_) => return (response(BADXDR, b"", 0, &[]), None),
         };
         let minor = match d.u32() {
             Ok(n) => n,
-            Err(_) => return response(BADXDR, tag, 0, &[]),
+            Err(_) => return (response(BADXDR, tag, 0, &[]), None),
         };
         if minor != 0 {
-            return response(MINOR_VERS_MISMATCH, tag, 0, &[]);
+            return (response(MINOR_VERS_MISMATCH, tag, 0, &[]), None);
         }
         let count = match d.u32() {
             Ok(n) if n <= 64 => n,
-            _ => return response(BADXDR, tag, 0, &[]),
+            _ => return (response(BADXDR, tag, 0, &[]), None),
         };
+        let mut pending_expiry = None;
         if self.strategy == AccessStrategy::ReadWrite
             && let Ok(state) = self.state.state_mut()
-            && let Err(error) = state
-                .ensure_serving()
-                .and_then(|_| state.expire_if_due(self.fs))
         {
-            return response(error.0, tag, 0, &[]);
+            match state
+                .ensure_serving()
+                .and_then(|_| state.reap_expired_in_memory(self.fs))
+            {
+                Ok(pending) => pending_expiry = pending,
+                Err(error) => return (response(error.0, tag, 0, &[]), None),
+            }
         }
 
         let mut current = None;
@@ -201,7 +212,10 @@ impl<'a> CompoundExecutor<'a> {
         {
             trace.set_status(status);
         }
-        response(status, tag, completed, &results.bytes)
+        (
+            response(status, tag, completed, &results.bytes),
+            pending_expiry,
+        )
     }
 }
 
@@ -238,6 +252,16 @@ impl CompoundExecutor<'_> {
     }
 }
 
+pub(super) fn run_with_expiry(
+    bytes: &[u8],
+    principal: &Principal,
+    state: &mut State,
+    fs: &dyn FileSystem,
+    config: &Config,
+) -> (Vec<u8>, Option<crate::state::PendingExpiryPersist>) {
+    CompoundExecutor::read_write(principal, state, fs, config, None).execute_with_expiry(bytes)
+}
+
 pub fn run(
     bytes: &[u8],
     principal: &Principal,
@@ -245,7 +269,13 @@ pub fn run(
     fs: &dyn FileSystem,
     config: &Config,
 ) -> Vec<u8> {
-    CompoundExecutor::read_write(principal, state, fs, config, None).execute(bytes)
+    let (reply, pending) = run_with_expiry(bytes, principal, state, fs, config);
+    if let Some(pending) = pending
+        && pending.persist().is_err()
+    {
+        state.mark_fenced();
+    }
+    reply
 }
 
 pub(super) fn paused(bytes: &[u8]) -> Vec<u8> {

@@ -1,4 +1,4 @@
-//! Timing-wheel event handlers (`RetentionExpire`, `DelayPromote`, `VisibilityExpire`).
+//! Timing-wheel event handlers (`CellRefill`, `DelayPromote`, `VisibilityExpire`).
 
 use super::{
     ExpiredDlqCandidate, MsgState, NUM_CELLS, QueueRuntime, enqueue_ready_in_shard,
@@ -16,52 +16,46 @@ impl QueueRuntime {
     ) -> SqsResult<Option<ExpiredDlqCandidate>> {
         let cell_idx = (entry.cell as usize) % NUM_CELLS;
         match entry.kind {
-            TimerKind::RetentionExpire => self.handle_retention_expire(queue, entry, cell_idx),
+            TimerKind::CellRefill => self.handle_cell_refill(queue, cell_idx),
             TimerKind::DelayPromote => self.handle_delay_promote(queue, entry, cell_idx),
             TimerKind::VisibilityExpire => self.handle_visibility_expire(queue, entry, cell_idx),
         }
     }
 
-    fn handle_retention_expire(
+    fn handle_cell_refill(
         &self,
         queue: &QueueRecord,
-        entry: &TimerEntry,
         cell_idx: usize,
     ) -> SqsResult<Option<ExpiredDlqCandidate>> {
-        let vis_timer = {
-            let mut shard = self.cells[cell_idx].lock();
-            let Some(idx) = shard.msgs.remove(&entry.seq) else {
-                return Ok(None);
-            };
-            match idx.state {
-                MsgState::Ready => {
-                    self.ready_count.fetch_sub(1, Ordering::Relaxed);
-                }
-                MsgState::Inflight => {
-                    self.inflight_count.fetch_sub(1, Ordering::Relaxed);
-                    if queue.fifo
-                        && let Some(ref g) = idx.group_id
-                        && let Some(lane) = shard.fifo_groups.get_mut(g)
-                    {
-                        lane.inflight_count = lane.inflight_count.saturating_sub(1);
-                    }
-                }
-                MsgState::Delayed => {
-                    self.delayed_count.fetch_sub(1, Ordering::Relaxed);
-                }
-            }
-            idx.visibility_timer_id
-        };
-        if let Some(vt) = vis_timer {
-            self.wheel.lock().cancel(vt);
-        }
-        if let Some(stored) = self
-            .durable
-            .get_message(&self.qhash, entry.cell, entry.seq)?
         {
-            self.durable
-                .delete_message(&self.qhash, entry.cell, entry.seq)?;
-            self.durable.release_payload(&stored.payload);
+            let mut shard = self.cells[cell_idx].lock();
+            shard.refill_timer_id = None;
+            shard.earliest_spilled_delay_ms = None;
+            shard.promote_delayed_retry();
+        }
+        let loaded_ready = self.refill_cell_from_store(queue, cell_idx)?;
+        if loaded_ready > 0 {
+            self.waiters.notify_waiters();
+        }
+        let next_delay = {
+            let shard = self.cells[cell_idx].lock();
+            if shard.refill_timer_id.is_none() {
+                shard.earliest_spilled_delay_ms
+            } else {
+                None
+            }
+        };
+        if let Some(deadline) = next_delay {
+            let tid = self.wheel.lock().schedule(
+                deadline,
+                self.pk.clone(),
+                cell_idx as u16,
+                0,
+                0,
+                TimerKind::CellRefill,
+            );
+            self.cells[cell_idx].lock().refill_timer_id = Some(tid);
+            self.wheel_wake.notify_one();
         }
         Ok(None)
     }
@@ -103,7 +97,7 @@ impl QueueRuntime {
             && let Some(ref stored) = stored_opt
             && stored.receive_count >= rp.max_receive_count
         {
-            let ret_timer = {
+            {
                 let mut shard = self.cells[cell_idx].lock();
                 let Some(idx) = shard.msgs.get(&entry.seq) else {
                     return Ok(None);
@@ -122,10 +116,6 @@ impl QueueRuntime {
                 {
                     lane.inflight_count = lane.inflight_count.saturating_sub(1);
                 }
-                idx.retention_timer_id
-            };
-            if let Some(rt) = ret_timer {
-                self.wheel.lock().cancel(rt);
             }
             return Ok(Some(ExpiredDlqCandidate {
                 cell: entry.cell,
