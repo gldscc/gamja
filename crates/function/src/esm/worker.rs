@@ -118,12 +118,25 @@ pub(super) async fn run_esm_worker<S: EventSourceMappingStore>(
             }
             res = poll_status_write(&mut in_flight_write), if in_flight_write.is_some() => {
                 if let Some(write) = in_flight_write.take() {
-                    finish_status_write(write, res, result_retry_delay, &mut state);
+                    complete_status_write(
+                        &store,
+                        &current.record,
+                        write,
+                        res,
+                        result_retry_delay,
+                        &mut state,
+                        &mut in_flight_write,
+                    );
                 }
             }
             Some(res) = in_flight.join_next(), if !in_flight.is_empty() => {
                 if let Ok(outcome) = res
-                    && record_outcome(outcome, &supervisor_cfg, &mut state)
+                    && record_outcome(
+                        outcome,
+                        &supervisor_cfg,
+                        &mut state,
+                        in_flight_write.is_some(),
+                    )
                 {
                     maybe_start_status_write(
                         &store,
@@ -194,12 +207,26 @@ pub(super) async fn run_esm_worker<S: EventSourceMappingStore>(
             }
             res = poll_status_write(&mut in_flight_write), if in_flight_write.is_some() => {
                 if let Some(write) = in_flight_write.take() {
-                    finish_status_write(write, res, result_retry_delay, &mut state);
+                    let record = config_rx.borrow().record.clone();
+                    complete_status_write(
+                        &store,
+                        &record,
+                        write,
+                        res,
+                        result_retry_delay,
+                        &mut state,
+                        &mut in_flight_write,
+                    );
                 }
             }
             Some(res) = in_flight.join_next() => {
                 if let Ok(outcome) = res
-                    && record_outcome(outcome, &supervisor_cfg, &mut state)
+                    && record_outcome(
+                        outcome,
+                        &supervisor_cfg,
+                        &mut state,
+                        in_flight_write.is_some(),
+                    )
                 {
                     let record = config_rx.borrow().record.clone();
                     maybe_start_status_write(&store, &record, &mut state, &mut in_flight_write);
@@ -257,7 +284,16 @@ pub(super) async fn run_esm_worker<S: EventSourceMappingStore>(
                 }
                 res = poll_status_write(&mut in_flight_write), if in_flight_write.is_some() => {
                     if let Some(write) = in_flight_write.take() {
-                        finish_status_write(write, res, result_retry_delay, &mut state);
+                        let record = config_rx.borrow().record.clone();
+                        complete_status_write(
+                            &store,
+                            &record,
+                            write,
+                            res,
+                            result_retry_delay,
+                            &mut state,
+                            &mut in_flight_write,
+                        );
                     }
                 }
             }
@@ -282,6 +318,7 @@ fn record_outcome(
     outcome: PollOutcome,
     cfg: &EsmSupervisorConfig,
     state: &mut WorkerOutcomeState,
+    write_in_flight: bool,
 ) -> bool {
     match outcome {
         PollOutcome::Idle => {
@@ -293,7 +330,7 @@ fn record_outcome(
         PollOutcome::Processed { processing_result } => {
             state.consecutive_failures = 0;
             state.backoff_until = None;
-            set_pending_result(state, processing_result);
+            set_pending_result(state, processing_result, write_in_flight);
             true
         }
         PollOutcome::Error { processing_result } => {
@@ -304,14 +341,18 @@ fn record_outcome(
                 .saturating_mul(1u32 << shift)
                 .min(cfg.max_backoff);
             state.backoff_until = Some(Instant::now() + delay);
-            set_pending_result(state, processing_result);
+            set_pending_result(state, processing_result, write_in_flight);
             true
         }
     }
 }
 
-fn set_pending_result(state: &mut WorkerOutcomeState, processing_result: String) {
-    if state.last_recorded_result == processing_result {
+fn set_pending_result(
+    state: &mut WorkerOutcomeState,
+    processing_result: String,
+    write_in_flight: bool,
+) {
+    if !write_in_flight && state.last_recorded_result == processing_result {
         state.pending_result = None;
         state.result_retry_at = None;
     } else {
@@ -325,21 +366,16 @@ fn maybe_start_status_write<'a, S: EventSourceMappingStore>(
     state: &mut WorkerOutcomeState,
     in_flight_write: &mut Option<InFlightStatusWrite<'a>>,
 ) {
+    if in_flight_write.is_some() {
+        return;
+    }
     let Some(result) = state.pending_result.as_deref() else {
-        *in_flight_write = None;
         state.result_retry_at = None;
         return;
     };
     if state.last_recorded_result == result {
         state.pending_result = None;
         state.result_retry_at = None;
-        *in_flight_write = None;
-        return;
-    }
-    if in_flight_write
-        .as_ref()
-        .is_some_and(|write| write.result == result)
-    {
         return;
     }
     state.result_retry_at = None;
@@ -373,11 +409,14 @@ async fn poll_status_write(slot: &mut Option<InFlightStatusWrite<'_>>) -> Functi
     }
 }
 
-fn finish_status_write(
+fn complete_status_write<'a, S: EventSourceMappingStore>(
+    store: &'a Arc<S>,
+    mapping: &EventSourceMappingRecord,
     write: InFlightStatusWrite<'_>,
     outcome: FunctionResult<()>,
     retry_delay: Duration,
     state: &mut WorkerOutcomeState,
+    in_flight_write: &mut Option<InFlightStatusWrite<'a>>,
 ) {
     match outcome {
         Ok(()) => {
@@ -385,6 +424,8 @@ fn finish_status_write(
             if state.pending_result.as_deref() == Some(state.last_recorded_result.as_str()) {
                 state.pending_result = None;
                 state.result_retry_at = None;
+            } else {
+                maybe_start_status_write(store, mapping, state, in_flight_write);
             }
         }
         Err(err) => {
@@ -396,7 +437,10 @@ fn finish_status_write(
                     model::log::Field::str("error", err.detail()),
                 ],
             );
-            if state.pending_result.is_some() {
+            if state.pending_result.as_deref() == Some(state.last_recorded_result.as_str()) {
+                state.pending_result = None;
+                state.result_retry_at = None;
+            } else if state.pending_result.is_some() {
                 state.result_retry_at = Some(Instant::now() + retry_delay);
             }
         }

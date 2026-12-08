@@ -1242,6 +1242,9 @@ struct Round2EsmStore {
     stall_result_writes: Arc<AtomicBool>,
     stalled_result_write_started: Arc<Notify>,
     stalled_result_write_active: Arc<AtomicUsize>,
+    delay_error_write: Arc<AtomicBool>,
+    error_write_started: Arc<Notify>,
+    release_error_write: Arc<Notify>,
     last_lease_expires_at_ms: Arc<AtomicU64>,
 }
 
@@ -1258,6 +1261,9 @@ impl Round2EsmStore {
             stall_result_writes: Arc::new(AtomicBool::new(false)),
             stalled_result_write_started: Arc::new(Notify::new()),
             stalled_result_write_active: Arc::new(AtomicUsize::new(0)),
+            delay_error_write: Arc::new(AtomicBool::new(false)),
+            error_write_started: Arc::new(Notify::new()),
+            release_error_write: Arc::new(Notify::new()),
             last_lease_expires_at_ms: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -1353,6 +1359,31 @@ impl EventSourceMappingStore for Round2EsmStore {
             let _guard = ChildGuard(Arc::clone(&self.stalled_result_write_active));
             self.stalled_result_write_started.notify_waiters();
             std::future::pending::<()>().await;
+        }
+        if self.delay_error_write.load(Ordering::SeqCst) && result.starts_with("PROBLEM:") {
+            let inner = self.inner.clone();
+            let ns = namespace.to_owned();
+            let id = uuid.to_owned();
+            let res = result.to_owned();
+            let started = Arc::clone(&self.error_write_started);
+            let release = Arc::clone(&self.release_error_write);
+            let succeeded = Arc::clone(&self.succeeded_result_writes);
+            // Spawn a detached task to mirror `spawn_blocking`: dropping the caller's
+            // future does not cancel the underlying durable commit.
+            let handle = tokio::spawn(async move {
+                started.notify_one();
+                release.notified().await;
+                let out = inner
+                    .update_esm_processing_result(&ns, &id, &res, now_ms)
+                    .await;
+                if out.is_ok() {
+                    succeeded.lock().push(res);
+                }
+                out
+            });
+            return handle
+                .await
+                .map_err(|err| FunctionError::Service(format!("detached write failed: {err}")))?;
         }
         if self.fail_result_writes.load(Ordering::SeqCst) {
             self.failed_result_writes.fetch_add(1, Ordering::SeqCst);
@@ -1876,6 +1907,121 @@ async fn round3_finding1_stalled_status_write_during_drain_still_fences_second_b
         aborted_at_ms < lease_expires_at_ms,
         "second batch must be cancelled strictly before lease expiry: aborted_at_ms={aborted_at_ms} lease_expires_at_ms={lease_expires_at_ms}"
     );
+
+    sup.shutdown(Duration::from_secs(1)).await;
+}
+
+struct DelayedErrorThenRecoveryPoller {
+    step: AtomicUsize,
+    recovery_recorded: Arc<Notify>,
+}
+
+#[async_trait]
+impl EventSourcePoller for DelayedErrorThenRecoveryPoller {
+    fn supports(&self, _: &str) -> bool {
+        true
+    }
+    async fn poll_once(
+        &self,
+        _mapping: &EventSourceMappingRecord,
+        _cancel: &CancellationToken,
+    ) -> PollOutcome {
+        match self.step.fetch_add(1, Ordering::SeqCst) {
+            0 => PollOutcome::Error {
+                processing_result: "PROBLEM: transient failure".into(),
+            },
+            1 => PollOutcome::Processed {
+                processing_result: "OK".into(),
+            },
+            2 => {
+                // With concurrency 1, poll 2 starts only after the worker has processed
+                // poll 1's `Processed("OK")` outcome.
+                self.recovery_recorded.notify_one();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                PollOutcome::Idle
+            }
+            _ => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                PollOutcome::Idle
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn round4_finding1_delayed_error_write_does_not_overwrite_newer_ok_outcome() {
+    let mem = Arc::new(MemTable::new());
+    let base = PlatformFunctionMetadataStore::new(PlatformTableClient::from_unified(mem)).unwrap();
+    base.create_function(sample_fn_record("f-order", ROLE_V1, 3))
+        .await
+        .unwrap();
+    let esm = base
+        .create_event_source_mapping(sample_esm(
+            "95555555-5555-4555-8555-555555555555",
+            "f-order",
+        ))
+        .await
+        .unwrap();
+    base.update_esm_processing_result(NS, &esm.uuid, "OK", model::time::now_ms())
+        .await
+        .unwrap();
+
+    let store = Arc::new(Round2EsmStore::new(base.clone()));
+    store.delay_error_write.store(true, Ordering::SeqCst);
+
+    let recovery_recorded = Arc::new(Notify::new());
+    let poller: Arc<dyn EventSourcePoller> = Arc::new(DelayedErrorThenRecoveryPoller {
+        step: AtomicUsize::new(0),
+        recovery_recorded: Arc::clone(&recovery_recorded),
+    });
+
+    let sup = EsmSupervisor::spawn(
+        Arc::clone(&store),
+        vec![poller],
+        EsmSupervisorConfig {
+            owner_id: "order-owner".into(),
+            reconcile_interval: Duration::from_millis(25),
+            lease_ttl: Duration::from_secs(5),
+            node_max_concurrency: 1,
+            initial_backoff: Duration::from_millis(20),
+            max_backoff: Duration::from_millis(100),
+        },
+    );
+
+    // Wait for the error status write to start in flight, then wait for the newer OK
+    // outcome to be processed by the worker while the error write is still blocked.
+    tokio::time::timeout(Duration::from_secs(2), store.error_write_started.notified())
+        .await
+        .expect("delayed error status write must start");
+    tokio::time::timeout(Duration::from_secs(2), recovery_recorded.notified())
+        .await
+        .expect("worker must process newer OK outcome while error write is still in flight");
+
+    // Release the delayed error write so its underlying store commit completes.
+    // The worker must keep it in flight and then immediately flush the newer OK status.
+    store.release_error_write.notify_one();
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if store.succeeded_result_writes.lock().len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("worker must flush newer OK status after delayed error write commits");
+
+    assert_eq!(
+        *store.succeeded_result_writes.lock(),
+        vec!["PROBLEM: transient failure".to_owned(), "OK".to_owned()]
+    );
+    let persisted = base
+        .get_event_source_mapping(NS, &esm.uuid)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(persisted.last_processing_result, "OK");
 
     sup.shutdown(Duration::from_secs(1)).await;
 }
