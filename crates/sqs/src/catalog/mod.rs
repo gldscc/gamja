@@ -18,7 +18,10 @@ use contracts::{
         PlatformTableEnsurePort, PutItemReq, QueryReq, ReturnValues, TableId, TableKey, TablePort,
     },
 };
-use model::{cache::ShardedTtlClockCache, time::now_secs};
+use model::{
+    cache::ShardedTtlClockCache,
+    time::{Clock, SystemClock},
+};
 use parking_lot::Mutex;
 use record::{apply_attributes, attributes_match_existing};
 use serde_json::{Value, json};
@@ -39,6 +42,7 @@ pub struct SqsCatalog {
     ensure: Arc<dyn PlatformTableEnsurePort>,
     region: String,
     endpoint_base: String,
+    clock: Arc<dyn Clock>,
     tables: Mutex<Option<EnsuredSqsTables>>,
     cache: ShardedTtlClockCache<String, QueueRecord>,
 }
@@ -50,11 +54,22 @@ impl SqsCatalog {
         region: impl Into<String>,
         endpoint_base: impl Into<String>,
     ) -> Self {
+        Self::with_clock(table, ensure, region, endpoint_base, Arc::new(SystemClock))
+    }
+
+    pub fn with_clock(
+        table: Arc<dyn TablePort>,
+        ensure: Arc<dyn PlatformTableEnsurePort>,
+        region: impl Into<String>,
+        endpoint_base: impl Into<String>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
         Self {
             table,
             ensure,
             region: region.into(),
             endpoint_base: endpoint_base.into().trim_end_matches('/').to_owned(),
+            clock,
             tables: Mutex::new(None),
             cache: ShardedTtlClockCache::new(CATALOG_CACHE_CAP, CATALOG_CACHE_TTL),
         }
@@ -147,7 +162,7 @@ impl SqsCatalog {
             ));
         }
 
-        let now = now_secs();
+        let now = self.clock.now_secs();
         let mut rec = QueueRecord {
             pk: pk.clone(),
             namespace: ns.to_owned(),
@@ -297,7 +312,7 @@ impl SqsCatalog {
             .get_queue_by_pk_uncached(pk)?
             .ok_or_else(SqsError::non_existent_queue)?;
         apply_attributes(&mut rec, attrs, false)?;
-        rec.last_modified_ts = now_secs();
+        rec.last_modified_ts = self.clock.now_secs();
         self.save_queue(&rec)?;
         Ok(rec)
     }
@@ -307,7 +322,7 @@ impl SqsCatalog {
             .get_queue_by_pk_uncached(pk)?
             .ok_or_else(SqsError::non_existent_queue)?;
         rec.last_purge_ms = ts_ms;
-        rec.last_modified_ts = now_secs();
+        rec.last_modified_ts = self.clock.now_secs();
         self.save_queue(&rec)
     }
 
@@ -362,7 +377,7 @@ impl SqsCatalog {
         stmts.push(stmt);
         rec.policy =
             Some(serde_json::to_string(&doc).map_err(|e| SqsError::internal(e.to_string()))?);
-        rec.last_modified_ts = now_secs();
+        rec.last_modified_ts = self.clock.now_secs();
         self.save_queue(&rec)?;
         Ok(rec)
     }
@@ -389,7 +404,7 @@ impl SqsCatalog {
         } else {
             Some(serde_json::to_string(&doc).map_err(|e| SqsError::internal(e.to_string()))?)
         };
-        rec.last_modified_ts = now_secs();
+        rec.last_modified_ts = self.clock.now_secs();
         self.save_queue(&rec)?;
         Ok(rec)
     }
@@ -402,7 +417,7 @@ impl SqsCatalog {
         if rec.tags.len() > contracts::sqs::validation::MAX_TAGS_PER_QUEUE {
             return Err(SqsError::invalid_param("Exceeded max tags per queue (50)"));
         }
-        rec.last_modified_ts = now_secs();
+        rec.last_modified_ts = self.clock.now_secs();
         self.save_queue(&rec)
     }
 
@@ -411,7 +426,7 @@ impl SqsCatalog {
         for k in keys {
             rec.tags.remove(k);
         }
-        rec.last_modified_ts = now_secs();
+        rec.last_modified_ts = self.clock.now_secs();
         self.save_queue(&rec)
     }
 
