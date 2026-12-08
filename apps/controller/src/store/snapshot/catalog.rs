@@ -1,17 +1,18 @@
+use super::PersistentMap;
 use contracts::table::{PartitionDirectorySnapshot, TableId, TableSchema};
-use std::{collections::BTreeMap, sync::Arc};
+use std::sync::Arc;
 
 /// Wait-free read projection of all quorum-committed table schemas.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TableCatalog {
-    pub tables: BTreeMap<String, TableSchema>,
-    pub table_ids: BTreeMap<TableId, String>,
+    pub tables: PersistentMap<Arc<str>, Arc<TableSchema>>,
+    pub table_ids: PersistentMap<TableId, Arc<str>>,
 }
 
 /// Wait-free read projection of all quorum-committed table partition directories.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PartitionDirectory {
-    pub partitions: BTreeMap<TableId, PartitionDirectorySnapshot>,
+    pub partitions: PersistentMap<TableId, Arc<PartitionDirectorySnapshot>>,
 }
 
 /// Table schemas, ID mappings, and partition directories.
@@ -44,12 +45,13 @@ impl CatalogSnapshot {
         if !delta.delete_tables.is_empty() || !delta.upsert_tables.is_empty() {
             let catalog = Arc::make_mut(&mut self.table_catalog);
             for (table_id, name) in delta.delete_tables {
-                catalog.tables.remove(&name);
+                catalog.tables.remove(name.as_str());
                 catalog.table_ids.remove(&table_id);
             }
             for schema in delta.upsert_tables {
-                catalog.table_ids.insert(schema.id, schema.name.clone());
-                catalog.tables.insert(schema.name.clone(), schema);
+                let name: Arc<str> = Arc::from(schema.name.as_str());
+                catalog.table_ids.insert(schema.id, Arc::clone(&name));
+                catalog.tables.insert(name, Arc::new(schema));
             }
         }
         if !delta.delete_directories.is_empty() || !delta.upsert_directories.is_empty() {
@@ -58,7 +60,7 @@ impl CatalogSnapshot {
                 dirs.partitions.remove(&table_id);
             }
             for dir in delta.upsert_directories {
-                dirs.partitions.insert(dir.table_id, dir);
+                dirs.partitions.insert(dir.table_id, Arc::new(dir));
             }
         }
     }

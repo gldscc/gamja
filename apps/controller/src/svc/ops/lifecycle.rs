@@ -21,7 +21,7 @@ pub(crate) fn build_upgrade_plan(
 ) -> Result<UpgradePlanReport> {
     let store = consensus.store();
     let gate = store.feature_gate();
-    let agents = consensus.ephemeral().merge_agents(&store.list_agents_arc());
+    let agents = consensus.ephemeral().merge_agents(&store.agents_snapshot());
     let groups = store.list_replica_groups_arc()?;
 
     let mut versions: Vec<&str> = agents
@@ -106,7 +106,7 @@ pub(crate) fn verify_and_activate_upgrade(
     let _ = consensus.require_leader()?;
     let store = consensus.store();
     let mut gate = (*store.feature_gate()).clone();
-    let agents = consensus.ephemeral().merge_agents(&store.list_agents_arc());
+    let agents = consensus.ephemeral().merge_agents(&store.agents_snapshot());
     let groups = store.list_replica_groups_arc()?;
 
     let mut issues = Vec::new();
