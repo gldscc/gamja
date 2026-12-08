@@ -169,13 +169,13 @@ mod tests {
         group.commit(None)?;
 
         // First mark s1 already free in the active bank by reclaiming just s1.
-        let pre = group.reclaim_closed_segments_online(&[SegmentRef::from_address(s1)])?;
+        let pre = group.reclaim_closed_segments_online(&mut [SegmentRef::from_address(s1)])?;
         assert_eq!(pre.reclaimed_segments, 1);
 
         // Now reclaim adjacent segments across page 0 and page 1 (including already-free s1):
         // 3 segments on ordinal 0 + 2 segments on ordinal 1 = 5 segment header reads,
         // while the 1-slot verified bank-page cache reads ordinal 0 ONCE and ordinal 1 ONCE.
-        let refs = [
+        let mut refs = [
             SegmentRef::from_address(s0),
             SegmentRef::from_address(s1),
             SegmentRef::from_address(s2),
@@ -183,7 +183,7 @@ mod tests {
             SegmentRef::from_address(sp1_1),
         ];
         let reads_before = crate::device::read_syscalls();
-        let stats = group.reclaim_closed_segments_online(&refs)?;
+        let stats = group.reclaim_closed_segments_online(&mut refs)?;
         let reads_during = crate::device::read_syscalls() - reads_before;
 
         assert_eq!(stats.reclaimed_segments, 4);
@@ -227,7 +227,7 @@ mod tests {
         group.commit(None)?;
 
         // Pre-mark one segment on each device as already free in its active bank.
-        let pre = group.reclaim_closed_segments_online(&[
+        let pre = group.reclaim_closed_segments_online(&mut [
             SegmentRef::from_address(d1_p1_free),
             SegmentRef::from_address(d0_p0_free),
         ])?;
@@ -235,7 +235,7 @@ mod tests {
 
         // Deliberately unsorted, interleaved across devices and bitmap pages, with duplicates
         // and already-free segments included.
-        let refs = [
+        let mut refs = [
             SegmentRef::from_address(d1_p1_b),
             SegmentRef::from_address(d0_p0_b),
             SegmentRef::from_address(d1_p0_a),
@@ -251,7 +251,7 @@ mod tests {
         ];
 
         let reads_before = crate::device::read_syscalls();
-        let stats = group.reclaim_closed_segments_online(&refs)?;
+        let stats = group.reclaim_closed_segments_online(&mut refs)?;
         let reads_during = crate::device::read_syscalls() - reads_before;
 
         assert_eq!(stats.reclaimed_segments, 8);
@@ -285,7 +285,7 @@ mod tests {
         }
 
         // Re-running with the same list must reclaim nothing (no skipped or double-counted segments).
-        let repeat = group.reclaim_closed_segments_online(&refs)?;
+        let repeat = group.reclaim_closed_segments_online(&mut refs)?;
         assert_eq!(repeat, OnlineReclaimStats::default());
 
         drop(group);
@@ -327,7 +327,7 @@ mod tests {
             generation: 2,
         };
 
-        let stats = group.reclaim_closed_segments_online(&[
+        let stats = group.reclaim_closed_segments_online(&mut [
             unknown_dev,
             valid_s1,
             stale_s0,

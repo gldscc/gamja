@@ -8,8 +8,8 @@ use crate::{
         validation::MIN_MEMORY_MB,
     },
     record::{
-        AliasRecord, CodeUpdate, ConfigurationUpdate, FunctionRecord, FunctionVersionRecord,
-        VersionPublish, VersionRef,
+        AliasRecord, AsyncInvocationEnvelope, CodeUpdate, ConfigurationUpdate,
+        EventInvokeConfigRecord, FunctionRecord, FunctionVersionRecord, VersionPublish, VersionRef,
     },
 };
 use async_trait::async_trait;
@@ -190,6 +190,68 @@ pub trait FunctionMetadataStore: Send + Sync + 'static {
 
     /// Acknowledge an intent only after successful idempotent object deletion.
     async fn ack_cleanup(&self, id: &str) -> LambdaResult<()>;
+
+    /// Upsert an async event invoke config for `(namespace, function_name, qualifier)`.
+    /// Returns `ResourceNotFound` if the target function or qualifier does not exist.
+    async fn put_event_invoke_config(
+        &self,
+        record: EventInvokeConfigRecord,
+    ) -> LambdaResult<EventInvokeConfigRecord>;
+
+    async fn get_event_invoke_config(
+        &self,
+        namespace: &str,
+        function_name: &str,
+        qualifier: &str,
+    ) -> LambdaResult<Option<EventInvokeConfigRecord>>;
+
+    /// Optimistically update an existing event invoke config using CAS on `expected_revision_id`.
+    async fn update_event_invoke_config(
+        &self,
+        record: EventInvokeConfigRecord,
+        expected_revision_id: &str,
+    ) -> LambdaResult<EventInvokeConfigRecord>;
+
+    /// Delete an existing event invoke config. Returns `ResourceNotFound` if absent.
+    async fn delete_event_invoke_config(
+        &self,
+        namespace: &str,
+        function_name: &str,
+        qualifier: &str,
+    ) -> LambdaResult<()>;
+
+    /// List event invoke configs for a function in ascending qualifier order.
+    async fn list_event_invoke_configs(
+        &self,
+        namespace: &str,
+        function_name: &str,
+        marker: Option<&str>,
+        max_items: usize,
+    ) -> LambdaResult<Page<EventInvokeConfigRecord>>;
+}
+
+/// One polled asynchronous invocation delivery from [`AsyncInvocationQueue`].
+#[derive(Clone, Debug)]
+pub struct AsyncInvocationDelivery {
+    pub receipt_handle: String,
+    pub envelope: AsyncInvocationEnvelope,
+}
+
+/// Durable internal queue backing `InvocationType=Event` asynchronous invocations.
+#[async_trait]
+pub trait AsyncInvocationQueue: Send + Sync + 'static {
+    async fn enqueue(&self, envelope: AsyncInvocationEnvelope) -> LambdaResult<()>;
+
+    async fn poll(
+        &self,
+        max_messages: usize,
+        wait_time_secs: u32,
+        visibility_timeout_secs: u32,
+    ) -> LambdaResult<Vec<AsyncInvocationDelivery>>;
+
+    async fn ack(&self, receipt_handle: &str) -> LambdaResult<()>;
+
+    async fn nack_with_delay(&self, receipt_handle: &str, delay_secs: u32) -> LambdaResult<()>;
 }
 
 /// Digest and size of a stored bundle.
@@ -285,6 +347,9 @@ pub trait FunctionRuntime: Send + Sync + 'static {
     async fn invoke(&self, req: InvocationRequest) -> LambdaResult<InvocationOutcome> {
         self.invoke_with_slot(self.acquire_slot()?, req).await
     }
+
+    /// Evict cached execution-role STS credentials for `(namespace, function_name)`.
+    async fn invalidate_credentials(&self, _namespace: &str, _function_name: &str) {}
 }
 
 /// Gamja gateways reachable from functions. A closed set: callers never supply a host or URL.

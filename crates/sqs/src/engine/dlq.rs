@@ -6,9 +6,9 @@ use crate::catalog::QueueRecord;
 use contracts::sqs::{
     CancelMessageMoveTaskReq, CancelMessageMoveTaskResp, ListMessageMoveTasksReq,
     ListMessageMoveTasksResp, MessageMoveTaskInfo, ReceiveMessageReq, SendMessageReq, SqsError,
-    SqsMessage, SqsResult, StartMessageMoveTaskReq, StartMessageMoveTaskResp, parse_queue_arn,
+    SqsErrorCode, SqsMessage, SqsResult, StartMessageMoveTaskReq, StartMessageMoveTaskResp,
+    is_system_queue, parse_queue_arn,
 };
-use model::time::now_ms;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -56,7 +56,7 @@ impl SqsEngine {
             }
         }
 
-        let started_ts = now_ms();
+        let started_ts = self.clock.now_ms();
         let task_id = format!("{started_ts:016x}");
         let mut h = Sha256::new();
         h.update(req.source_arn.as_bytes());
@@ -221,12 +221,19 @@ async fn execute_move_loop(
 
         let moved_in_batch = msgs.len() as u64;
         for msg in msgs {
-            let (dest_queue, dest_rt) = resolve_destination(
+            let (dest_queue, dest_rt) = match resolve_destination(
                 engine,
+                source_queue,
                 info.destination_arn.as_deref(),
                 &msg,
                 &fallback_sources,
-            )?;
+            ) {
+                Ok(dest) => dest,
+                Err(err) => {
+                    let _ = source_rt.change_visibility(source_queue, &msg.receipt_handle, 0);
+                    return Err(err);
+                }
+            };
             let mut sys_attrs = BTreeMap::new();
             let mut group_id = None;
             let mut dedup_id = None;
@@ -282,20 +289,29 @@ async fn execute_move_loop(
 
 fn resolve_destination(
     engine: &SqsEngine,
+    source_queue: &QueueRecord,
     explicit_dest: Option<&str>,
     msg: &SqsMessage,
     fallback_sources: &[String],
 ) -> SqsResult<(QueueRecord, Arc<crate::cell::QueueRuntime>)> {
-    if let Some(arn) = explicit_dest {
-        return engine.resolve_queue_by_arn(arn);
+    let (dest_queue, dest_rt) = if let Some(arn) = explicit_dest {
+        engine.resolve_queue_by_arn(arn)?
+    } else if let Some(src_arn) = msg.attributes.get("DeadLetterSourceArn") {
+        engine.resolve_queue_by_arn(src_arn)?
+    } else if let Some(url) = fallback_sources.first() {
+        engine.resolve_queue(url)?
+    } else {
+        return Err(SqsError::invalid_param(
+            "Unable to determine destination queue for DLQ message move task",
+        ));
+    };
+    if !is_system_queue(&source_queue.namespace, &source_queue.queue_name)
+        && is_system_queue(&dest_queue.namespace, &dest_queue.queue_name)
+    {
+        return Err(SqsError::new(
+            SqsErrorCode::AccessDenied,
+            "Tenant message move tasks cannot target internal system queues",
+        ));
     }
-    if let Some(src_arn) = msg.attributes.get("DeadLetterSourceArn") {
-        return engine.resolve_queue_by_arn(src_arn);
-    }
-    if let Some(url) = fallback_sources.first() {
-        return engine.resolve_queue(url);
-    }
-    Err(SqsError::invalid_param(
-        "Unable to determine destination queue for DLQ message move task",
-    ))
+    Ok((dest_queue, dest_rt))
 }
