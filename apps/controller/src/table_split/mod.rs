@@ -286,30 +286,36 @@ pub(crate) fn execute_split_partition(
             &source_client,
             &target_clients,
             req.table_id,
+            split_op.op_id,
             &split_key,
             source_range.end_key.as_deref(),
         )?;
         // 2. Conditionally fence source primary to lower half [start_key, split_key).
-        source_client.seal_split_range(&SplitSealReq::conditional(
-            req.table_id,
-            source_range.start_key.clone(),
-            Some(split_key.clone()),
-            0,
-            split_op.owner_token,
-        ))?;
+        source_client.seal_split_range(
+            &SplitSealReq::conditional(
+                req.table_id,
+                source_range.start_key.clone(),
+                Some(split_key.clone()),
+                0,
+                split_op.owner_token,
+            )
+            .with_op_id(split_op.op_id),
+        )?;
         // 3. Authoritative post-fence catch-up (B4: reconciles deletions on target) + seal targets (B6).
         stream_range_snapshot(
             &source_client,
             &target_clients,
             req.table_id,
+            split_op.op_id,
             &split_key,
             source_range.end_key.as_deref(),
         )?;
         for client in &target_clients {
-            client.seal_split_range(&SplitSealReq::unconditional(
+            client.seal_split_range(&SplitSealReq::target_seal(
                 req.table_id,
                 split_key.clone(),
                 source_range.end_key.clone(),
+                split_op.op_id,
             ))?;
         }
         Ok(())
@@ -441,6 +447,7 @@ fn stream_range_snapshot(
     source_client: &TableClient,
     target_clients: &[TableClient],
     table_id: contracts::table::TableId,
+    op_id: u64,
     start_pk: &[u8],
     end_pk: Option<&[u8]>,
 ) -> std::result::Result<(), ProposeError> {
@@ -460,7 +467,7 @@ fn stream_range_snapshot(
             SPLIT_PAGE_BYTES,
         )?;
         for client in target_clients {
-            client.import_range_snapshot(&page)?;
+            client.import_range_snapshot(&page, op_id)?;
         }
         match next {
             Some(cursor) => after_key = Some(cursor),

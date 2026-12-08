@@ -241,6 +241,7 @@ fn split_purge_write_budget_continuation_drains_full_suffix() -> Result<()> {
             keep_start_pk: vec![],
             keep_end_pk: Some(split_med.clone()),
             after_row_key: cursor,
+            op_id: 0,
         })?;
         pages += 1;
         total_purged += page.purged;
@@ -273,5 +274,124 @@ fn split_purge_write_budget_continuation_drains_full_suffix() -> Result<()> {
         assert!(pk_ord < split_med.as_slice());
     }
     let _ = BTreeMap::<String, AttributeValue>::new();
+    Ok(())
+}
+
+#[test]
+fn split_retired_op_watermark_blocks_delayed_first_seal_and_stale_target_import_purge() -> Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let src_path = dir.path().join("src-watermark.img");
+    let dst_path = dir.path().join("dst-watermark.img");
+    let src = TableEngine::new_for_test(open_store(&src_path));
+    let dst = TableEngine::new_for_test(open_store(&dst_path));
+    let tid = TableId(6124);
+    let schema = full_schema(tid, "watermark-guard", QuantizationKind::Float32, 4, 4);
+    src.create_table(&schema)?;
+    dst.create_table(&schema)?;
+
+    for k in ["a", "b", "n", "z"] {
+        put_tagged(&src, tid, k, 1, "v1")?;
+    }
+    let m = KeyScalar::String("m".into()).encode_order_key()?;
+    let s = KeyScalar::String("s".into()).encode_order_key()?;
+
+    // Finding 1: Abort/retire op 10 on unfenced source MUST persist retired_op_watermark = 10.
+    src.seal_split_range(&SplitSealReq::conditional(tid, vec![], None, 10, 0).with_op_id(10))?;
+    let state = src.split_state(tid)?;
+    assert_eq!(state.owner_token, 0);
+    assert_eq!(state.retired_op_watermark, 10);
+
+    // Delayed first source seal from former leader for op 10 MUST be rejected fail-closed.
+    assert!(matches!(
+        src.seal_split_range(
+            &SplitSealReq::conditional(tid, vec![], Some(m.clone()), 0, 10).with_op_id(10)
+        ),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(src.split_state(tid)?.end_pk, None);
+
+    // Survives restart: reopen source and verify delayed op 10 seal is STILL rejected.
+    drop(src);
+    let src = TableEngine::new_for_test(open_store(&src_path));
+    assert_eq!(src.split_state(tid)?.retired_op_watermark, 10);
+    assert!(matches!(
+        src.seal_split_range(
+            &SplitSealReq::conditional(tid, vec![], Some(m.clone()), 0, 10).with_op_id(10)
+        ),
+        Err(Error::Conflict(_))
+    ));
+
+    // Newer op 20 (> 10) CAN acquire source fence and stream snapshot to target.
+    src.seal_split_range(
+        &SplitSealReq::conditional(tid, vec![], Some(m.clone()), 0, 20).with_op_id(20),
+    )?;
+    let (page, next) = src.export_range_snapshot_page(tid, &m, None, None, 4 * 1024 * 1024)?;
+    assert!(next.is_none());
+    assert_eq!(dst.import_range_snapshot_for_op(&page, 20)?, 2);
+    dst.seal_split_range(&SplitSealReq::target_seal(tid, m.clone(), None, 20))?;
+    assert_eq!(dst.split_state(tid)?.retired_op_watermark, 20);
+
+    // Subsequent split op 30 starts on old target `dst` -> acquires owner_token = 30 on [m, s).
+    dst.seal_split_range(
+        &SplitSealReq::conditional(tid, m.clone(), Some(s.clone()), 0, 30).with_op_id(30),
+    )?;
+    assert_eq!(dst.split_state(tid)?.owner_token, 30);
+
+    // Finding 2: Delayed op 20 target seal, snapshot import, and purge MUST ALL fail closed!
+    assert!(matches!(
+        dst.seal_split_range(&SplitSealReq::target_seal(tid, m.clone(), None, 20)),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(dst.split_state(tid)?.owner_token, 30);
+    assert_eq!(dst.split_state(tid)?.end_pk, Some(s.clone()));
+
+    assert!(matches!(
+        dst.import_range_snapshot_for_op(&page, 20),
+        Err(Error::Conflict(_))
+    ));
+    assert!(matches!(
+        dst.purge_fenced_out_split_range(&SplitPurgeReq {
+            table_id: tid,
+            keep_start_pk: m.clone(),
+            keep_end_pk: None,
+            after_row_key: None,
+            op_id: 20,
+        }),
+        Err(Error::Conflict(_))
+    ));
+    // Active op 20 purge on `src` succeeds, then post-purge release retires op 20 on `src`.
+    let p = src.purge_fenced_out_split_range(&SplitPurgeReq {
+        table_id: tid,
+        keep_start_pk: vec![],
+        keep_end_pk: Some(m.clone()),
+        after_row_key: None,
+        op_id: 20,
+    })?;
+    assert!(p.complete && p.purged == 2);
+    src.seal_split_range(
+        &SplitSealReq::conditional(tid, vec![], Some(m.clone()), 20, 0).with_op_id(20),
+    )?;
+    // Once op 20 is retired on `src` and op 40 starts, delayed op 20 purge MUST fail closed.
+    src.seal_split_range(
+        &SplitSealReq::conditional(
+            tid,
+            vec![],
+            Some(KeyScalar::String("b".into()).encode_order_key()?),
+            0,
+            40,
+        )
+        .with_op_id(40),
+    )?;
+    assert!(matches!(
+        src.purge_fenced_out_split_range(&SplitPurgeReq {
+            table_id: tid,
+            keep_start_pk: vec![],
+            keep_end_pk: Some(m),
+            after_row_key: None,
+            op_id: 20,
+        }),
+        Err(Error::Conflict(_))
+    ));
     Ok(())
 }

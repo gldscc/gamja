@@ -52,8 +52,8 @@ impl TableSplitPort for TableRuntime {
         })
     }
 
-    fn import_range_snapshot(&self, bytes: &[u8]) -> Result<usize> {
-        let res = self.timed_write(|| self.engine.import_range_snapshot(bytes));
+    fn import_range_snapshot(&self, bytes: &[u8], op_id: u64) -> Result<usize> {
+        let res = self.timed_write(|| self.engine.import_range_snapshot_for_op(bytes, op_id));
         if res.is_ok() {
             self.metrics.refresh_inventory(&self.engine);
         }

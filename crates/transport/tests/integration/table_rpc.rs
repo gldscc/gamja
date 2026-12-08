@@ -383,7 +383,7 @@ impl TableSplitPort for MockTable {
             Ok((b"GJSPL1-snap".to_vec(), None))
         }
     }
-    fn import_range_snapshot(&self, b: &[u8]) -> Result<usize> {
+    fn import_range_snapshot(&self, b: &[u8], _: u64) -> Result<usize> {
         assert_eq!(b, b"GJSPL1-snap");
         Ok(7)
     }
@@ -709,13 +709,14 @@ fn table_binary_rpc_rbac_memory_reserve_and_metrics() -> Result<()> {
     assert!(c1.is_some() && c2.is_none() && p1 == snap && p2 == snap);
     assert_eq!(
         (
-            ctrl.import_range_snapshot(&snap)?,
+            ctrl.import_range_snapshot(&snap, 0)?,
             ctrl.seal_split_range(&SplitSealReq::unconditional(tid, vec![], Some(med.clone())))?,
             ctrl.purge_fenced_out_split_range(&SplitPurgeReq {
                 table_id: tid,
                 keep_start_pk: vec![],
                 keep_end_pk: Some(med),
                 after_row_key: None,
+                op_id: 0,
             })?
             .purged
         ),

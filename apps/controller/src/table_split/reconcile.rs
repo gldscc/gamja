@@ -77,6 +77,7 @@ pub(crate) fn resolve_independent_target_clients(
 pub(crate) fn drain_split_purge(
     source_client: &TableClient,
     table_id: TableId,
+    op_id: u64,
     keep_start_pk: &[u8],
     keep_end_pk: Option<&[u8]>,
 ) -> Result<u64> {
@@ -88,6 +89,7 @@ pub(crate) fn drain_split_purge(
             keep_start_pk: keep_start_pk.to_vec(),
             keep_end_pk: keep_end_pk.map(<[u8]>::to_vec),
             after_row_key,
+            op_id,
         })?;
         total = total.saturating_add(page.purged);
         if page.complete {
@@ -112,14 +114,19 @@ pub(crate) fn abort_and_unfence_split(
         abort_outcome.into_result()?;
     }
 
-    // Only unfence if source is still owned by `op.owner_token` (or already restored to steady state).
-    source_client.seal_split_range(&SplitSealReq::conditional(
-        op.table_id,
-        op.source_partition.start_key.clone(),
-        op.source_partition.end_key.clone(),
-        op.owner_token,
-        0,
-    ))?;
+    // Only unfence if source is still owned by `op.owner_token` (or unfenced on the same range),
+    // advancing `retired_op_watermark` to `op.op_id` so delayed first seals from a former leader
+    // are rejected fail-closed.
+    source_client.seal_split_range(
+        &SplitSealReq::conditional(
+            op.table_id,
+            op.source_partition.start_key.clone(),
+            op.source_partition.end_key.clone(),
+            op.owner_token,
+            0,
+        )
+        .with_op_id(op.op_id),
+    )?;
 
     let complete_outcome = consensus.propose(ControllerCommand::CompleteTableSplit {
         table_id: op.table_id,
@@ -141,10 +148,11 @@ pub(crate) fn finalize_committed_split(
 ) -> std::result::Result<(), ProposeError> {
     if ensure_targets_sealed {
         for client in target_clients {
-            client.seal_split_range(&SplitSealReq::unconditional(
+            client.seal_split_range(&SplitSealReq::target_seal(
                 op.table_id,
                 op.split_key.clone(),
                 op.source_partition.end_key.clone(),
+                op.op_id,
             ))?;
         }
     }
@@ -152,19 +160,23 @@ pub(crate) fn finalize_committed_split(
     drain_split_purge(
         source_client,
         op.table_id,
+        op.op_id,
         &op.source_partition.start_key,
         Some(&op.split_key),
     )?;
 
-    // Clear owner_token to 0 while keeping the committed lower-half range [start_key, split_key),
-    // permanently blocking any stale delayed unfence for `op.owner_token`.
-    source_client.seal_split_range(&SplitSealReq::conditional(
-        op.table_id,
-        op.source_partition.start_key.clone(),
-        Some(op.split_key.clone()),
-        op.owner_token,
-        0,
-    ))?;
+    // Clear owner_token to 0 and advance retired_op_watermark while keeping [start_key, split_key),
+    // permanently blocking any stale delayed unfence or purge for `op.op_id`.
+    source_client.seal_split_range(
+        &SplitSealReq::conditional(
+            op.table_id,
+            op.source_partition.start_key.clone(),
+            Some(op.split_key.clone()),
+            op.owner_token,
+            0,
+        )
+        .with_op_id(op.op_id),
+    )?;
 
     let complete_outcome = consensus.propose(ControllerCommand::CompleteTableSplit {
         table_id: op.table_id,

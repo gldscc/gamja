@@ -4,8 +4,8 @@ use crate::{
     engine::{
         TableEngine, WriteContext,
         cdc_gate::CdcEmission,
-        codec::{ROW_TAG_SLAB, ROW_TAG_SLAB_MULTI, decode_slab_row_ptrs},
-        projection::{ItemTransition, apply_item_transition},
+        codec::{ROW_TAG_SLAB, ROW_TAG_SLAB_MULTI, SplitFenceState, decode_slab_row_ptrs},
+        projection::{ItemTransition, apply_item_transition, load_split_state_tx},
         split_codec::row_pk_bounds,
         store_io::scan_snapshot_range,
     },
@@ -13,12 +13,146 @@ use crate::{
 };
 use contracts::{
     slab::{ExtentPtr, ScopedSlabWrite, SlabPort},
-    table::{TableId, TableKey},
+    table::{SplitPurgeReq, SplitSealReq, TableId, TableKey, split_fence_token_mismatch_error},
 };
 use model::Result;
 
+/// Verifies that an import for `op_id` is neither retired nor conflicting with another active op.
+pub(super) fn check_split_import_fence(fence: &SplitFenceState, op_id: u64) -> Result<()> {
+    if op_id == 0 {
+        return Ok(());
+    }
+    if op_id <= fence.retired_op_watermark {
+        return Err(split_fence_token_mismatch_error(
+            op_id,
+            fence.retired_op_watermark,
+        ));
+    }
+    if fence.owner_token != 0 && fence.owner_token != op_id {
+        return Err(split_fence_token_mismatch_error(op_id, fence.owner_token));
+    }
+    Ok(())
+}
+
+/// Verifies that a purge request for `req.op_id` is authorized against `fence`.
+/// Returns `Ok(true)` to execute the purge, `Ok(false)` when this exact op already retired the
+/// source fence to `[keep_start_pk, keep_end_pk)`, or `Err` if stale/superseded.
+pub(super) fn check_split_purge_fence(
+    fence: &SplitFenceState,
+    req: &SplitPurgeReq,
+) -> Result<bool> {
+    if req.op_id == 0 {
+        return Ok(true);
+    }
+    if fence.owner_token == req.op_id && req.op_id > fence.retired_op_watermark {
+        return Ok(true);
+    }
+    if fence.owner_token == 0
+        && fence.retired_op_watermark == req.op_id
+        && fence.start_pk == req.keep_start_pk
+        && fence.end_pk == req.keep_end_pk
+    {
+        return Ok(false);
+    }
+    let actual = if fence.owner_token != 0 {
+        fence.owner_token
+    } else {
+        fence.retired_op_watermark
+    };
+    Err(split_fence_token_mismatch_error(req.op_id, actual))
+}
+
+/// Applies `req` to `fence`, returning `Ok(true)` if `fence` was mutated and must be persisted,
+/// `Ok(false)` if the request is an idempotent no-op, or `Err` on stale/conflicting ownership.
+pub(super) fn apply_split_seal_transition(
+    fence: &mut SplitFenceState,
+    req: &SplitSealReq,
+) -> Result<bool> {
+    if req.op_id == 0 {
+        if let Some(expected) = req.expected_owner_token {
+            if fence.owner_token == req.owner_token
+                && fence.start_pk == req.start_pk
+                && fence.end_pk == req.end_pk
+            {
+                return Ok(false);
+            }
+            if fence.owner_token != expected {
+                return Err(split_fence_token_mismatch_error(
+                    expected,
+                    fence.owner_token,
+                ));
+            }
+        }
+        fence.epoch = fence.epoch.saturating_add(1);
+        fence.owner_token = req.owner_token;
+        fence.start_pk = req.start_pk.clone();
+        fence.end_pk = req.end_pk.clone();
+        return Ok(true);
+    }
+
+    if req.owner_token == 0 {
+        // Retiring seal: target seal, abort unfence, or post-purge source release.
+        if fence.owner_token == 0
+            && fence.retired_op_watermark == req.op_id
+            && fence.start_pk == req.start_pk
+            && fence.end_pk == req.end_pk
+        {
+            return Ok(false);
+        }
+        if req.op_id <= fence.retired_op_watermark {
+            return Err(split_fence_token_mismatch_error(
+                req.op_id,
+                fence.retired_op_watermark,
+            ));
+        }
+        let expected = req.expected_owner_token.unwrap_or(0);
+        let unsealed_same_range =
+            fence.owner_token == 0 && fence.start_pk == req.start_pk && fence.end_pk == req.end_pk;
+        if fence.owner_token != expected && !unsealed_same_range {
+            return Err(split_fence_token_mismatch_error(
+                expected,
+                fence.owner_token,
+            ));
+        }
+        fence.epoch = fence.epoch.saturating_add(1);
+        fence.owner_token = 0;
+        fence.retired_op_watermark = fence.retired_op_watermark.max(req.op_id);
+        fence.start_pk = req.start_pk.clone();
+        fence.end_pk = req.end_pk.clone();
+        return Ok(true);
+    }
+
+    // Acquiring seal (`req.owner_token > 0`): first source seal.
+    if req.op_id <= fence.retired_op_watermark {
+        return Err(split_fence_token_mismatch_error(
+            req.op_id,
+            fence.retired_op_watermark,
+        ));
+    }
+    if fence.owner_token == req.owner_token
+        && fence.start_pk == req.start_pk
+        && fence.end_pk == req.end_pk
+    {
+        return Ok(false);
+    }
+    if let Some(expected) = req.expected_owner_token
+        && fence.owner_token != expected
+    {
+        return Err(split_fence_token_mismatch_error(
+            expected,
+            fence.owner_token,
+        ));
+    }
+    fence.epoch = fence.epoch.saturating_add(1);
+    fence.owner_token = req.owner_token;
+    fence.start_pk = req.start_pk.clone();
+    fence.end_pk = req.end_pk.clone();
+    Ok(true)
+}
+
 pub(super) struct SplitReconcileWindow<'a> {
     pub(super) table_id: TableId,
+    pub(super) op_id: u64,
     pub(super) start_pk: &'a [u8],
     pub(super) end_pk: Option<&'a [u8]>,
     pub(super) after_row_key: Option<&'a [u8]>,
@@ -81,6 +215,7 @@ impl TableEngine {
             }
             let now_ms = (self.now_ms)();
             let (deleted, processed) = self.execute_write_tx(table_id, ctx, |tx| {
+                check_split_import_fence(&load_split_state_tx(tx, table_id)?, window.op_id)?;
                 let schema = self.get_table_schema_for_write(tx, table_id)?;
                 let mut deleted = 0u64;
                 let mut processed = 0usize;

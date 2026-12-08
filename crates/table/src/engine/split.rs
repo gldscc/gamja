@@ -14,14 +14,16 @@ use crate::{
             MAX_SPLIT_SNAPSHOT_BYTES, SplitSnapshotRow, append_split_snapshot_raw_row,
             append_split_snapshot_row, begin_split_snapshot, decode_split_snapshot, row_pk_bounds,
         },
-        split_reconcile::{ScopedSlabPin, SplitReconcileWindow, can_forward_slab_row_zero_copy},
+        split_reconcile::{
+            ScopedSlabPin, SplitReconcileWindow, apply_split_seal_transition,
+            can_forward_slab_row_zero_copy, check_split_import_fence, check_split_purge_fence,
+        },
         store_io::scan_snapshot_range,
     },
     keys,
 };
 use contracts::table::{
     SplitPurgePage, SplitPurgeReq, SplitSealReq, TableConflict, TableId, TableKey, TableSchema,
-    split_fence_token_mismatch_error,
 };
 use model::{Error, Result};
 use std::sync::Arc;
@@ -177,10 +179,14 @@ impl TableEngine {
         Ok(bytes)
     }
 
-    /// Imports a `GJSPL1` range snapshot page into this `TableEngine`, registering the schema if
-    /// needed and projecting Primary rows (pinning zero-copy `SlabPort` extents when forwarded)
-    /// + LSIs + TTL + `vec_delta` in bounded batches.
+    /// Imports a `GJSPL1` range snapshot page into this `TableEngine` (unguarded `op_id = 0`).
     pub fn import_range_snapshot(&self, bytes: &[u8]) -> Result<usize> {
+        self.import_range_snapshot_for_op(bytes, 0)
+    }
+
+    /// Imports a `GJSPL1` range snapshot page guarded by monotonic split `op_id`, registering the
+    /// schema if needed and projecting Primary rows + LSIs + TTL + `vec_delta` in bounded batches.
+    pub fn import_range_snapshot_for_op(&self, bytes: &[u8], op_id: u64) -> Result<usize> {
         let parsed = decode_split_snapshot(bytes)?;
         let table_id = parsed.schema.id;
         let ctx = WriteContext {
@@ -197,21 +203,26 @@ impl TableEngine {
             self.create_table(&parsed.schema)?;
         }
 
-        let new_fence = SplitFenceState {
-            epoch: parsed.epoch.max(1),
-            owner_token: 0,
-            start_pk: parsed.start_pk.clone(),
-            end_pk: parsed.end_pk.clone(),
-        };
-        let encoded_fence = new_fence.encode()?;
+        let target_epoch = parsed.epoch.max(1);
         let split_key = keys::meta_key(table_id, b"split_state")?;
         self.execute_write_tx(table_id, &ctx, |tx| {
-            let update_fence = match tx.get(&split_key)? {
-                Some(raw) => SplitFenceState::decode(&raw)?.epoch < new_fence.epoch,
-                None => true,
+            let existing_raw = tx.get(&split_key)?;
+            let existing = match existing_raw.as_deref() {
+                Some(raw) => SplitFenceState::decode(raw)?,
+                None => SplitFenceState::default(),
             };
-            if update_fence {
-                tx.put(&split_key, &encoded_fence)?;
+            check_split_import_fence(&existing, op_id)?;
+            if existing_raw.is_none()
+                || (existing.epoch < target_epoch && existing.owner_token == 0)
+            {
+                let updated = SplitFenceState {
+                    epoch: target_epoch.max(existing.epoch),
+                    owner_token: existing.owner_token,
+                    retired_op_watermark: existing.retired_op_watermark,
+                    start_pk: parsed.start_pk.clone(),
+                    end_pk: parsed.end_pk.clone(),
+                };
+                tx.put(&split_key, &updated.encode()?)?;
             }
             Ok(())
         })?;
@@ -233,6 +244,7 @@ impl TableEngine {
         let mut idx = 0usize;
         while idx < total {
             let next_idx = self.execute_write_tx(table_id, &ctx, |tx| {
+                check_split_import_fence(&load_split_state_tx(tx, table_id)?, op_id)?;
                 let schema = self.get_table_schema_for_write(tx, table_id)?;
                 let now_ms = (self.now_ms)();
                 let mut cur = idx;
@@ -299,6 +311,7 @@ impl TableEngine {
             &ctx,
             &SplitReconcileWindow {
                 table_id,
+                op_id,
                 start_pk: &parsed.start_pk,
                 end_pk: parsed.end_pk.as_deref(),
                 after_row_key: parsed.after_row_key.as_deref(),
@@ -406,6 +419,17 @@ impl TableEngine {
         let row_pfx = keys::row_prefix(table_id)?;
         let max_batch_rows = (self.store.limits().write_limit().operations / 12).clamp(1, 64);
         let snap = self.store.snapshot()?;
+        let split_key = keys::meta_key(table_id, b"split_state")?;
+        let snap_fence = snap
+            .get_with(&split_key, SplitFenceState::decode)?
+            .unwrap_or_default();
+        if !check_split_purge_fence(&snap_fence, req)? {
+            return Ok(SplitPurgePage {
+                purged: 0,
+                next_cursor: None,
+                complete: true,
+            });
+        }
         let mut batch_keys: Vec<(Vec<u8>, TableKey)> = Vec::with_capacity(max_batch_rows);
         let mut last_scanned: Option<Vec<u8>> = None;
         let mut hit_batch_cap = false;
@@ -444,6 +468,10 @@ impl TableEngine {
         let max_bytes = (self.store.limits().max_transfer_bytes / 2).max(64 * 1024);
         let now_ms = (self.now_ms)();
         let (purged_in_tx, processed) = self.execute_write_tx(table_id, &ctx, |tx| {
+            let fence = load_split_state_tx(tx, table_id)?;
+            if !check_split_purge_fence(&fence, req)? {
+                return Ok((0u64, batch_keys.len()));
+            }
             let schema = self.get_table_schema_for_write(tx, table_id)?;
             let mut count = 0u64;
             let mut processed = 0usize;
@@ -515,6 +543,7 @@ impl TableEngine {
                 keep_start_pk: keep_start_pk.to_vec(),
                 keep_end_pk: keep_end_pk.map(<[u8]>::to_vec),
                 after_row_key: cursor,
+                op_id: 0,
             })?;
             total = total.saturating_add(page.purged);
             if page.complete {
@@ -542,26 +571,10 @@ impl TableEngine {
         let new_epoch = self.execute_write_tx(req.table_id, &ctx, |tx| {
             let _schema = self.get_table_schema_for_write(tx, req.table_id)?;
             let mut fence = load_split_state_tx(tx, req.table_id)?;
-            if let Some(expected) = req.expected_owner_token {
-                if fence.owner_token == req.owner_token
-                    && fence.start_pk == req.start_pk
-                    && fence.end_pk == req.end_pk
-                {
-                    return Ok(fence.epoch);
-                }
-                if fence.owner_token != expected {
-                    return Err(split_fence_token_mismatch_error(
-                        expected,
-                        fence.owner_token,
-                    ));
-                }
+            if apply_split_seal_transition(&mut fence, req)? {
+                let key = keys::meta_key(req.table_id, b"split_state")?;
+                tx.put(&key, &fence.encode()?)?;
             }
-            fence.epoch = fence.epoch.saturating_add(1);
-            fence.owner_token = req.owner_token;
-            fence.start_pk = req.start_pk.clone();
-            fence.end_pk = req.end_pk.clone();
-            let key = keys::meta_key(req.table_id, b"split_state")?;
-            tx.put(&key, &fence.encode()?)?;
             Ok(fence.epoch)
         })?;
         self.bridge.after_commit(&ctx, self.store.generation()?)?;

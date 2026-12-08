@@ -213,21 +213,24 @@ fn jump_consistent_hash(mut key: u64, num_buckets: usize) -> usize {
     b as usize
 }
 
-/// Request to seal/fence a table partition range with optional conditional owner-token CAS.
+/// Request to seal/fence a table partition range with optional conditional owner-token CAS
+/// and monotonic split operation identity guard.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SplitSealReq {
     pub table_id: TableId,
     pub start_pk: Vec<u8>,
     pub end_pk: Option<Vec<u8>>,
     /// When `Some(expected)`, the seal succeeds only if the current persisted `owner_token`
-    /// equals `expected` (or the fence is already identically in the target state).
+    /// equals `expected` (or the fence is already identically in the target state for `op_id`).
     pub expected_owner_token: Option<u64>,
     /// Owner token to persist on the fence (`0` = steady-state unowned, `> 0` = active split op).
     pub owner_token: u64,
+    /// Monotonic split operation identity (`0` = unguarded direct test seal, `> 0` = controller op).
+    pub op_id: u64,
 }
 
 impl SplitSealReq {
-    /// Unconditional seal into steady-state (`owner_token = 0`), e.g. sealing a prepared target.
+    /// Unconditional seal into steady-state (`owner_token = 0`, `op_id = 0`) for direct unit tests.
     pub fn unconditional(table_id: TableId, start_pk: Vec<u8>, end_pk: Option<Vec<u8>>) -> Self {
         Self {
             table_id,
@@ -235,6 +238,24 @@ impl SplitSealReq {
             end_pk,
             expected_owner_token: None,
             owner_token: 0,
+            op_id: 0,
+        }
+    }
+
+    /// Guarded steady-state target seal bound to split operation `op_id` (`owner_token = 0`).
+    pub fn target_seal(
+        table_id: TableId,
+        start_pk: Vec<u8>,
+        end_pk: Option<Vec<u8>>,
+        op_id: u64,
+    ) -> Self {
+        Self {
+            table_id,
+            start_pk,
+            end_pk,
+            expected_owner_token: Some(0),
+            owner_token: 0,
+            op_id,
         }
     }
 
@@ -252,7 +273,15 @@ impl SplitSealReq {
             end_pk,
             expected_owner_token: Some(expected_owner_token),
             owner_token,
+            op_id: 0,
         }
+    }
+
+    /// Attaches a monotonic controller split operation ID to guard against stale/superseded RPCs.
+    #[must_use]
+    pub fn with_op_id(mut self, op_id: u64) -> Self {
+        self.op_id = op_id;
+        self
     }
 }
 
@@ -264,6 +293,8 @@ pub struct SplitPurgeReq {
     pub keep_end_pk: Option<Vec<u8>>,
     /// Exclusive row-key cursor from the previous [`SplitPurgePage::next_cursor`].
     pub after_row_key: Option<Vec<u8>>,
+    /// Monotonic split operation identity (`0` = unguarded direct test purge, `> 0` = controller op).
+    pub op_id: u64,
 }
 
 /// Result of one bounded write-budget batch of split range purge.

@@ -85,10 +85,10 @@ fn dispatch_split(services: &TableServices, bytes: &[u8], metrics: &RpcMetrics) 
                     },
                 ),
         ),
-        table_wire::TableSplitRequest::ImportRangeSnapshot { bytes } => (
+        table_wire::TableSplitRequest::ImportRangeSnapshot { bytes, op_id } => (
             false,
             split
-                .import_range_snapshot(&bytes)
+                .import_range_snapshot(&bytes, op_id)
                 .map(|rows| table_wire::TableSplitResponse::ImportedRows(rows as u64)),
         ),
         table_wire::TableSplitRequest::SealSplitRange(req) => (

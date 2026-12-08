@@ -44,7 +44,7 @@ pub trait TableSplitPort: Send + Sync {
         max_page_bytes: usize,
     ) -> Result<(Vec<u8>, Option<Vec<u8>>)>;
 
-    fn import_range_snapshot(&self, bytes: &[u8]) -> Result<usize>;
+    fn import_range_snapshot(&self, bytes: &[u8], op_id: u64) -> Result<usize>;
 
     fn seal_split_range(&self, req: &SplitSealReq) -> Result<u64>;
 

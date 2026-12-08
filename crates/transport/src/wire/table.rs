@@ -51,6 +51,7 @@ pub(crate) enum TableSplitRequest {
     },
     ImportRangeSnapshot {
         bytes: Vec<u8>,
+        op_id: u64,
     },
     SealSplitRange(SplitSealReq),
     PurgeFencedOutSplitRange(SplitPurgeReq),
@@ -115,13 +116,14 @@ pub(crate) fn encode_split_request(req: &TableSplitRequest) -> Result<Vec<u8>> {
             }
             out.extend_from_slice(&max_page_bytes.to_be_bytes());
         }
-        TableSplitRequest::ImportRangeSnapshot { bytes } => {
-            if bytes.is_empty() || bytes.len() > MAX_SPLIT_FRAME_BYTES - 16 {
+        TableSplitRequest::ImportRangeSnapshot { bytes, op_id } => {
+            if bytes.is_empty() || bytes.len() > MAX_SPLIT_FRAME_BYTES - 24 {
                 return Err(Error::InvalidArgument(
                     "split snapshot payload exceeds size limit".into(),
                 ));
             }
             out.push(CMD_IMPORT_SNAPSHOT);
+            out.extend_from_slice(&op_id.to_be_bytes());
             write_bytes_u32(&mut out, bytes)?;
         }
         TableSplitRequest::SealSplitRange(req) => {
@@ -135,6 +137,7 @@ pub(crate) fn encode_split_request(req: &TableSplitRequest) -> Result<Vec<u8>> {
                 }
             }
             out.extend_from_slice(&req.owner_token.to_be_bytes());
+            out.extend_from_slice(&req.op_id.to_be_bytes());
         }
         TableSplitRequest::PurgeFencedOutSplitRange(req) => {
             out.push(CMD_PURGE_SPLIT_RANGE);
@@ -151,6 +154,7 @@ pub(crate) fn encode_split_request(req: &TableSplitRequest) -> Result<Vec<u8>> {
                     write_bytes_u32(&mut out, k)?;
                 }
             }
+            out.extend_from_slice(&req.op_id.to_be_bytes());
         }
         TableSplitRequest::SyncTableSchema { schema } => {
             let encoded = encode_table_schema(schema)?;
@@ -203,13 +207,14 @@ pub(crate) fn decode_split_request(bytes: &[u8]) -> Result<TableSplitRequest> {
             }
         }
         CMD_IMPORT_SNAPSHOT => {
+            let op_id = take_u64(&mut cur)?;
             let snap = read_bytes_u32(&mut cur, MAX_SPLIT_FRAME_BYTES)?;
             if snap.is_empty() {
                 return Err(Error::InvalidArgument(
                     "split snapshot payload is empty".into(),
                 ));
             }
-            TableSplitRequest::ImportRangeSnapshot { bytes: snap }
+            TableSplitRequest::ImportRangeSnapshot { bytes: snap, op_id }
         }
         CMD_SEAL_RANGE => {
             let (table_id, start_pk, end_pk) = read_range(&mut cur)?;
@@ -223,12 +228,14 @@ pub(crate) fn decode_split_request(bytes: &[u8]) -> Result<TableSplitRequest> {
                 }
             };
             let owner_token = take_u64(&mut cur)?;
+            let op_id = take_u64(&mut cur)?;
             TableSplitRequest::SealSplitRange(SplitSealReq {
                 table_id,
                 start_pk,
                 end_pk,
                 expected_owner_token,
                 owner_token,
+                op_id,
             })
         }
         CMD_PURGE_SPLIT_RANGE => {
@@ -242,11 +249,13 @@ pub(crate) fn decode_split_request(bytes: &[u8]) -> Result<TableSplitRequest> {
                     ));
                 }
             };
+            let op_id = take_u64(&mut cur)?;
             TableSplitRequest::PurgeFencedOutSplitRange(SplitPurgeReq {
                 table_id,
                 keep_start_pk,
                 keep_end_pk,
                 after_row_key,
+                op_id,
             })
         }
         CMD_SYNC_SCHEMA => {

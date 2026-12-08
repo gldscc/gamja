@@ -266,8 +266,8 @@ impl TableSplitPort for PooledTableClient {
         })
     }
 
-    fn import_range_snapshot(&self, bytes: &[u8]) -> Result<usize> {
-        self.primary_client()?.import_range_snapshot(bytes)
+    fn import_range_snapshot(&self, bytes: &[u8], op_id: u64) -> Result<usize> {
+        self.primary_client()?.import_range_snapshot(bytes, op_id)
     }
 
     fn seal_split_range(&self, req: &contracts::table::SplitSealReq) -> Result<u64> {

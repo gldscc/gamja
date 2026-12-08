@@ -345,9 +345,10 @@ impl TableSplitPort for TableClient {
         }
     }
 
-    fn import_range_snapshot(&self, bytes: &[u8]) -> Result<usize> {
+    fn import_range_snapshot(&self, bytes: &[u8], op_id: u64) -> Result<usize> {
         match self.call_split(&table_wire::TableSplitRequest::ImportRangeSnapshot {
             bytes: bytes.to_vec(),
+            op_id,
         })? {
             table_wire::TableSplitResponse::ImportedRows(rows) => Ok(rows as usize),
             _ => Err(unexpected_resp()),

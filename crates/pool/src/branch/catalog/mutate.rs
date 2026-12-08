@@ -208,6 +208,11 @@ impl BranchStore {
 
     /// Resume and finalize any branch deletions that were durably fenced (`BranchStatus::Deleted`)
     /// before a crash or interruption (B7). Safe to call on startup and idempotent on retries.
+    ///
+    /// Enforces the exact same active WORM-lock retention guard as [`Self::delete_branch`]: any
+    /// branch protected by an active WORM lock is skipped without deletion, and an error on one
+    /// branch never halts draining remaining pending branches (the first non-WORM error is
+    /// returned after the scan finishes).
     pub fn resume_pending_deletions(&self) -> Result<usize> {
         let _catalog_guard = lock_catalog();
         let snap = self.store.snapshot()?;
@@ -225,15 +230,35 @@ impl BranchStore {
         drop(snap);
 
         let mut finalized = 0usize;
+        let mut first_err: Option<Error> = None;
         for branch_ref in pending {
             let _overlay_guard = lock_overlay(&branch_ref.branch_id);
-            self.finalize_fenced_branch_delete(&branch_ref)?;
-            finalized += 1;
+            match self.finalize_fenced_branch_delete(&branch_ref) {
+                Ok(()) => finalized += 1,
+                Err(Error::Unauthorized) => {
+                    // Active WORM retention lock: skip without deleting and continue draining
+                    // remaining non-WORM pending deletions.
+                }
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
         }
         Ok(finalized)
     }
 
     fn finalize_fenced_branch_delete(&self, branch_ref: &BranchRef) -> Result<()> {
+        let snap_check = self.store.snapshot()?;
+        if crate::backup::is_branch_worm_locked(&snap_check, branch_ref.branch_id.as_str())? {
+            return Err(Error::Unauthorized);
+        }
+        drop(snap_check);
+
         // Remove all overlay and overlay-history keys in bounded batches while GC pins remain
         // intact until empty.
         for prefix in [

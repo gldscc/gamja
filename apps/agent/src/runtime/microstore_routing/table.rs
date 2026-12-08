@@ -323,11 +323,11 @@ impl TableSplitPort for MicroStoreTableRouter {
         )
     }
 
-    fn import_range_snapshot(&self, bytes: &[u8]) -> Result<usize> {
+    fn import_range_snapshot(&self, bytes: &[u8], op_id: u64) -> Result<usize> {
         let schema = peek_split_snapshot_schema(bytes)?;
         let res = self
             .engine_for_table(schema.id)?
-            .import_range_snapshot(bytes)?;
+            .import_range_snapshot(bytes, op_id)?;
         self.name_index.insert(schema.name, schema.id);
         Ok(res)
     }
