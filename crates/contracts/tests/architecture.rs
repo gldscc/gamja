@@ -97,6 +97,7 @@ const WORKSPACE_LAYERS: &[(&str, Layer)] = &[
     ("gamja-gw-table", Layer::L6Binaries),
     ("gamja-gw-webdav", Layer::L6Binaries),
     ("gamja-id", Layer::L6Binaries),
+    ("gamja-edge", Layer::L6Binaries),
     ("bench", Layer::L6Binaries),
 ];
 
@@ -159,6 +160,7 @@ const PROTOCOL_GATEWAYS: &[&str] = &[
     "gamja-gw-registry",
     "gamja-gw-webdav",
     "gamja-gw-table",
+    "gamja-edge",
 ];
 
 const BANNED_CRATES: &[&str] = &["reqwest", "percent-encoding", "hex"];

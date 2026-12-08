@@ -1,0 +1,327 @@
+#![forbid(unsafe_code)]
+//! Edge security controls: control-plane IP CIDR allowlist, bounded per-IP token-bucket
+//! rate limiter, `X-Forwarded-*` spoofing sanitizer, and canonical `Host` preservation.
+
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::time::Instant;
+
+use ipnet::IpNet;
+use parking_lot::Mutex;
+
+/// Fail-closed IP CIDR allowlist (used on `--role control` and for `trusted_outer_cidrs`).
+#[derive(Clone, Debug, Default)]
+pub struct CidrSet {
+    nets: Vec<IpNet>,
+}
+
+impl CidrSet {
+    pub fn new(nets: Vec<IpNet>) -> Self {
+        Self { nets }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.nets.is_empty()
+    }
+
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        let normalized = normalize_ip(ip);
+        self.nets.iter().any(|net| net.contains(&normalized))
+    }
+
+    /// Control-plane allowlist check: empty list allows all; non-empty is fail-closed.
+    pub fn allows_control_client(&self, ip: Option<IpAddr>) -> bool {
+        if self.nets.is_empty() {
+            return true;
+        }
+        ip.is_some_and(|addr| self.contains(addr))
+    }
+}
+
+/// Normalize IPv4-mapped IPv6 addresses (`::ffff:127.0.0.1`) to IPv4 so CIDR checks match.
+pub fn normalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+        IpAddr::V4(_) => ip,
+    }
+}
+
+/// Configuration for the bounded per-IP token-bucket rate limiter.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RateLimitConfig {
+    /// Sustained requests per second per client IP (0 disables rate limiting).
+    pub requests_per_sec: f64,
+    /// Maximum burst capacity per client IP.
+    pub burst: f64,
+    /// Maximum tracked distinct client IPs (hard memory bound).
+    pub max_tracked_ips: usize,
+}
+
+impl Default for RateLimitConfig {
+    fn default() -> Self {
+        Self {
+            requests_per_sec: 120.0,
+            burst: 240.0,
+            max_tracked_ips: 16_384,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Bucket {
+    tokens: f64,
+    last_refill: Instant,
+}
+
+/// Sharded, memory-bounded per-IP token-bucket rate limiter.
+///
+/// Uses 64 independent shards to avoid global lock contention across cores and evicts
+/// the oldest entry in a shard when its per-shard cap is reached.
+pub struct IpRateLimiter {
+    cfg: RateLimitConfig,
+    shards: Vec<Mutex<HashMap<IpAddr, Bucket>>>,
+    per_shard_cap: usize,
+}
+
+const RATE_LIMITER_SHARDS: usize = 64;
+
+impl IpRateLimiter {
+    pub fn new(cfg: RateLimitConfig) -> Self {
+        let per_shard_cap = (cfg.max_tracked_ips / RATE_LIMITER_SHARDS).max(16);
+        let shards = (0..RATE_LIMITER_SHARDS)
+            .map(|_| Mutex::new(HashMap::new()))
+            .collect();
+        Self {
+            cfg,
+            shards,
+            per_shard_cap,
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.cfg.requests_per_sec > 0.0 && self.cfg.burst > 0.0
+    }
+
+    /// Consume 1 token for `ip` at `now`. Returns `true` if allowed, `false` if rate-limited.
+    pub fn check_at(&self, ip: IpAddr, now: Instant) -> bool {
+        if !self.is_enabled() {
+            return true;
+        }
+        let ip = normalize_ip(ip);
+        let shard_idx = shard_for_ip(ip);
+        let mut map = self.shards[shard_idx].lock();
+
+        if !map.contains_key(&ip) && map.len() >= self.per_shard_cap {
+            evict_oldest(&mut map);
+        }
+
+        let bucket = map.entry(ip).or_insert(Bucket {
+            tokens: self.cfg.burst,
+            last_refill: now,
+        });
+
+        let elapsed = now
+            .saturating_duration_since(bucket.last_refill)
+            .as_secs_f64();
+        bucket.tokens = (bucket.tokens + elapsed * self.cfg.requests_per_sec).min(self.cfg.burst);
+        bucket.last_refill = now;
+
+        if bucket.tokens >= 1.0 {
+            bucket.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn check(&self, ip: IpAddr) -> bool {
+        self.check_at(ip, Instant::now())
+    }
+}
+
+fn shard_for_ip(ip: IpAddr) -> usize {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    match ip {
+        IpAddr::V4(v4) => {
+            for b in v4.octets() {
+                hash ^= u64::from(b);
+                hash = hash.wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+        IpAddr::V6(v6) => {
+            for b in v6.octets() {
+                hash ^= u64::from(b);
+                hash = hash.wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+    }
+    (hash as usize) % RATE_LIMITER_SHARDS
+}
+
+fn evict_oldest(map: &mut HashMap<IpAddr, Bucket>) {
+    if let Some((&oldest_ip, _)) = map.iter().min_by_key(|(_, b)| b.last_refill) {
+        map.remove(&oldest_ip);
+    }
+}
+
+/// Sanitized forwarding header outputs to apply to the upstream request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SanitizedForwardHeaders {
+    pub x_forwarded_for: String,
+    pub x_forwarded_proto: String,
+    pub x_forwarded_host: Option<String>,
+    pub strip_forwarded: bool,
+}
+
+/// Compute sanitized `X-Forwarded-*` headers.
+///
+/// - If `peer_ip` is NOT in `trusted_outer_cidrs`, all client-supplied `X-Forwarded-For`,
+///   `X-Forwarded-Proto`, `X-Forwarded-Host`, and `Forwarded` headers are stripped/overwritten
+///   with the actual connecting `peer_ip`, downstream scheme (`https`/`http`), and verbatim `Host`.
+/// - If `peer_ip` IS in `trusted_outer_cidrs` (e.g. Cilium Ingress in Kubernetes), the outer
+///   proxy's `X-Forwarded-For` chain is preserved with `peer_ip` appended, and existing
+///   `X-Forwarded-Proto`/`X-Forwarded-Host` are preserved (defaulting to local values if absent).
+pub fn compute_forwarded_headers(
+    peer_ip: Option<IpAddr>,
+    trusted_outer_cidrs: &CidrSet,
+    downstream_tls: bool,
+    original_host: Option<&str>,
+    incoming_xff: Option<&str>,
+    incoming_xfp: Option<&str>,
+    incoming_xfh: Option<&str>,
+) -> SanitizedForwardHeaders {
+    let default_proto = if downstream_tls { "https" } else { "http" };
+    let peer_str = peer_ip.map(|ip| normalize_ip(ip).to_string());
+    let trusted = peer_ip.is_some_and(|ip| trusted_outer_cidrs.contains(ip));
+
+    if trusted {
+        let xff = match (
+            incoming_xff.map(str::trim).filter(|s| !s.is_empty()),
+            peer_str,
+        ) {
+            (Some(existing), Some(peer)) => format!("{existing}, {peer}"),
+            (Some(existing), None) => existing.to_string(),
+            (None, Some(peer)) => peer,
+            (None, None) => String::new(),
+        };
+        let xfp = incoming_xfp
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_proto)
+            .to_string();
+        let xfh = incoming_xfh
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(original_host)
+            .map(str::to_string);
+        SanitizedForwardHeaders {
+            x_forwarded_for: xff,
+            x_forwarded_proto: xfp,
+            x_forwarded_host: xfh,
+            strip_forwarded: false,
+        }
+    } else {
+        SanitizedForwardHeaders {
+            x_forwarded_for: peer_str.unwrap_or_default(),
+            x_forwarded_proto: default_proto.to_string(),
+            x_forwarded_host: original_host.map(str::to_string),
+            strip_forwarded: true,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn cidr_allowlist_is_fail_closed_when_configured() {
+        let set = CidrSet::new(vec!["10.0.0.0/8".parse().expect("valid cidr")]);
+        assert!(set.allows_control_client(Some(IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3)))));
+        // IPv4-mapped IPv6 matches IPv4 CIDR
+        let mapped = IpAddr::V6(Ipv4Addr::new(10, 1, 2, 3).to_ipv6_mapped());
+        assert!(set.allows_control_client(Some(mapped)));
+        // Outside CIDR -> denied
+        assert!(!set.allows_control_client(Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)))));
+        // Unknown peer IP -> fail-closed denied
+        assert!(!set.allows_control_client(None));
+    }
+
+    #[test]
+    fn rate_limiter_enforces_burst_and_refills() {
+        let limiter = IpRateLimiter::new(RateLimitConfig {
+            requests_per_sec: 2.0,
+            burst: 2.0,
+            max_tracked_ips: 64,
+        });
+        let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10));
+        let t0 = Instant::now();
+        assert!(limiter.check_at(ip, t0));
+        assert!(limiter.check_at(ip, t0));
+        assert!(!limiter.check_at(ip, t0));
+        // After 500ms at 2 req/s, 1 token has refilled
+        assert!(limiter.check_at(ip, t0 + Duration::from_millis(500)));
+        assert!(!limiter.check_at(ip, t0 + Duration::from_millis(500)));
+    }
+
+    #[test]
+    fn rate_limiter_bounds_tracked_ips() {
+        let limiter = IpRateLimiter::new(RateLimitConfig {
+            requests_per_sec: 10.0,
+            burst: 5.0,
+            max_tracked_ips: 128,
+        });
+        let t0 = Instant::now();
+        for i in 0..500u16 {
+            let ip = IpAddr::V4(Ipv4Addr::new(10, 0, (i >> 8) as u8, (i & 0xff) as u8));
+            let _ = limiter.check_at(ip, t0 + Duration::from_millis(u64::from(i)));
+        }
+        let total: usize = limiter.shards.iter().map(|s| s.lock().len()).sum();
+        assert!(total <= RATE_LIMITER_SHARDS * limiter.per_shard_cap);
+    }
+
+    #[test]
+    fn untrusted_client_forwarded_headers_are_stripped() {
+        let trusted = CidrSet::new(vec!["10.42.0.0/16".parse().expect("cidr")]);
+        let res = compute_forwarded_headers(
+            Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7))),
+            &trusted,
+            true,
+            Some("s3.gamja.local:8443"),
+            Some("127.0.0.1, 10.0.0.1"),
+            Some("http"),
+            Some("evil.example.com"),
+        );
+        assert_eq!(res.x_forwarded_for, "198.51.100.7");
+        assert_eq!(res.x_forwarded_proto, "https");
+        assert_eq!(res.x_forwarded_host.as_deref(), Some("s3.gamja.local:8443"));
+        assert!(res.strip_forwarded);
+    }
+
+    #[test]
+    fn trusted_outer_proxy_forwarded_headers_are_preserved() {
+        let trusted = CidrSet::new(vec!["10.42.0.0/16".parse().expect("cidr")]);
+        let res = compute_forwarded_headers(
+            Some(IpAddr::V4(Ipv4Addr::new(10, 42, 0, 5))),
+            &trusted,
+            false,
+            Some("console.gamja.local"),
+            Some("203.0.113.99"),
+            Some("https"),
+            Some("console.example.com"),
+        );
+        assert_eq!(res.x_forwarded_for, "203.0.113.99, 10.42.0.5");
+        assert_eq!(res.x_forwarded_proto, "https");
+        assert_eq!(res.x_forwarded_host.as_deref(), Some("console.example.com"));
+        assert!(!res.strip_forwarded);
+    }
+
+    #[test]
+    fn ipv6_loopback_normalized_cleanly() {
+        let ip = IpAddr::V6(Ipv6Addr::LOCALHOST);
+        assert_eq!(normalize_ip(ip), ip);
+    }
+}
