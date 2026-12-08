@@ -297,13 +297,12 @@ fn classify_op(
         "SetQueueAttributes" => iam::SET_QUEUE_ATTRIBUTES,
         "ListQueues" => iam::LIST_QUEUES,
         "PurgeQueue" => iam::PURGE_QUEUE,
-        "SendMessage" => iam::SEND_MESSAGE,
-        "SendMessageBatch" => iam::SEND_MESSAGE_BATCH,
+        "SendMessage" | "SendMessageBatch" => iam::SEND_MESSAGE,
         "ReceiveMessage" => iam::RECEIVE_MESSAGE,
-        "DeleteMessage" => iam::DELETE_MESSAGE,
-        "DeleteMessageBatch" => iam::DELETE_MESSAGE_BATCH,
-        "ChangeMessageVisibility" => iam::CHANGE_MESSAGE_VISIBILITY,
-        "ChangeMessageVisibilityBatch" => iam::CHANGE_MESSAGE_VISIBILITY_BATCH,
+        "DeleteMessage" | "DeleteMessageBatch" => iam::DELETE_MESSAGE,
+        "ChangeMessageVisibility" | "ChangeMessageVisibilityBatch" => {
+            iam::CHANGE_MESSAGE_VISIBILITY
+        }
         "AddPermission" => iam::ADD_PERMISSION,
         "RemovePermission" => iam::REMOVE_PERMISSION,
         "TagQueue" => iam::TAG_QUEUE,

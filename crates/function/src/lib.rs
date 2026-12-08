@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 pub mod aws;
+pub mod esm;
 pub mod ports;
 pub mod record;
 pub mod runtime;

@@ -122,6 +122,52 @@ where
 
         let slot = self.runtime.acquire_slot()?;
         let (snapshot, code_bytes) = self.load_code(ns, target).await?;
+        let input = InvokeInput { payload, ..input };
+        self.execute_snapshot(slot, ns, target, snapshot, code_bytes, input)
+            .await
+    }
+
+    /// Invoke a previously resolved [`FunctionSnapshot`] so queue polling and handler execution
+    /// are bound to the exact same authorized role and code version.
+    pub(crate) async fn invoke_snapshot(
+        &self,
+        ns: &str,
+        target: &FunctionTarget,
+        snapshot: FunctionSnapshot,
+        input: InvokeInput,
+    ) -> FunctionResult<InvokeOutput> {
+        let max_payload = self.policy.max_payload_bytes;
+        if input.payload.len() > max_payload {
+            return Err(FunctionError::RequestTooLarge(format!(
+                "{} byte payload is too large for the RequestResponse invocation type (limit {max_payload} bytes)",
+                input.payload.len()
+            )));
+        }
+        let payload = if input.payload.is_empty() {
+            Bytes::from_static(b"{}")
+        } else {
+            serde_json::from_slice::<serde::de::IgnoredAny>(&input.payload).map_err(|e| {
+                FunctionError::invalid(format!("Could not parse request body into json: {e}"))
+            })?;
+            input.payload
+        };
+        let slot = self.runtime.acquire_slot()?;
+        let code_bytes = self.bundles.get_bundle(&snapshot.code.blob_key).await?;
+        let input = InvokeInput { payload, ..input };
+        self.execute_snapshot(slot, ns, target, snapshot, code_bytes, input)
+            .await
+    }
+
+    async fn execute_snapshot(
+        &self,
+        slot: R::Slot,
+        ns: &str,
+        target: &FunctionTarget,
+        snapshot: FunctionSnapshot,
+        code_bytes: Bytes,
+        input: InvokeInput,
+    ) -> FunctionResult<InvokeOutput> {
+        let max_payload = self.policy.max_payload_bytes;
         let settings = snapshot.settings;
         let qualifier = target.qualifier.as_ref().map(|q| q as &dyn fmt::Display);
         let outcome = self
@@ -142,7 +188,7 @@ where
                     environment: settings.environment,
                     code_bytes,
                     code_sha256: snapshot.code.sha256_base64,
-                    payload,
+                    payload: input.payload,
                     log_type: input.log_type,
                     deadline: Instant::now() + Duration::from_secs(settings.timeout_secs.into()),
                 },
