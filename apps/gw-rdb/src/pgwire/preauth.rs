@@ -26,7 +26,20 @@ pub const MAX_AUTH_FRAME_BYTES: usize = 64 * 1024;
 /// Process-wide aggregate pre-auth buffering cap across all concurrent accepted pgwire sockets.
 pub const DEFAULT_PREAUTH_MEMORY_BUDGET_BYTES: usize = 4 * 1024 * 1024;
 
+/// Conservative per-entry memory overhead for a parsed `BTreeMap<String, String>` startup
+/// parameter: accounts for both `String` structs inside a ~50%-filled B-tree leaf node,
+/// internal node pointers/headers, and per-string allocator metadata.
+pub const STARTUP_PARAM_ENTRY_OVERHEAD_BYTES: usize =
+    std::mem::size_of::<(String, String)>() * 2 + 32;
+
 const PREAUTH_READ_CHUNK_BYTES: usize = 4096;
+
+/// Estimate the heap + map storage bytes accounted for one parsed startup parameter entry.
+pub const fn startup_param_entry_bytes(key_bytes: usize, val_bytes: usize) -> usize {
+    STARTUP_PARAM_ENTRY_OVERHEAD_BYTES
+        .saturating_add(key_bytes)
+        .saturating_add(val_bytes)
+}
 
 /// Handshake resource limits applied to every accepted unauthenticated pgwire connection.
 #[derive(Clone, Debug)]

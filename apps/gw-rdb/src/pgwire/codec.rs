@@ -2,7 +2,7 @@
 
 use super::preauth::{
     MAX_AUTH_FRAME_BYTES, MAX_STARTUP_PACKET_BYTES, PreAuthBytes, PreAuthLease,
-    PreAuthMemoryBudget, read_bounded_preauth_body,
+    PreAuthMemoryBudget, read_bounded_preauth_body, startup_param_entry_bytes,
 };
 use bytes::{BufMut, BytesMut};
 use contracts::rdb::{RdbColumnMeta, RdbError, RdbErrorCode, RdbResult};
@@ -124,13 +124,19 @@ pub async fn read_startup_packet<R: AsyncRead + Unpin>(
             while pos < body.len() && body[pos] != 0 {
                 let (k, next) = read_cstr_slice(&body, pos)?;
                 let (v, after) = read_cstr_slice(&body, next)?;
-                let entry_bytes = k.len() + v.len();
+                let entry_bytes = startup_param_entry_bytes(k.len(), v.len());
                 if !params_lease.try_reserve(entry_bytes) {
                     return Err(RdbError::internal("pgwire pre-auth memory budget exceeded"));
                 }
-                let key_len = k.len();
-                if let Some(prev) = params.insert(k.to_owned(), v.to_owned()) {
-                    params_lease.release(key_len + prev.len());
+                let (key, val) = (k.to_owned(), v.to_owned());
+                let extra_cap =
+                    key.capacity().saturating_sub(k.len()) + val.capacity().saturating_sub(v.len());
+                if extra_cap > 0 && !params_lease.try_reserve(extra_cap) {
+                    return Err(RdbError::internal("pgwire pre-auth memory budget exceeded"));
+                }
+                let key_cap = key.capacity();
+                if let Some(prev) = params.insert(key, val) {
+                    params_lease.release(startup_param_entry_bytes(key_cap, prev.capacity()));
                 }
                 pos = after;
             }

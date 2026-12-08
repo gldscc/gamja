@@ -17,13 +17,14 @@ use gamja_gw_rdb::{
     auth::RdsIamVerifier,
     pgwire::{
         MAX_AUTH_FRAME_BYTES, MAX_STARTUP_PACKET_BYTES, PgWireLimits, PgWireServer,
-        PreAuthMemoryBudget,
+        PreAuthMemoryBudget, STARTUP_PARAM_ENTRY_OVERHEAD_BYTES,
         codec::{
             PG_CANCEL_REQUEST, PG_PROTOCOL_V3, PG_SSL_REQUEST, StartupPacket,
             read_auth_password_message, read_startup_packet,
         },
         serve_pgwire,
         session::{PgConnContext, run_session},
+        startup_param_entry_bytes,
     },
     tls::load_pg_tls,
 };
@@ -491,7 +492,8 @@ async fn rejects_invalid_ssl_cancel_unknown_and_oversized_startup_before_allocat
         let raw = encode_startup_packet(&[("user", "alice"), ("database", "mydb")]);
         client.write_all(&raw).await.unwrap();
         let pkt = read_startup_packet(&mut server, &budget).await.unwrap();
-        let expected_param_bytes = "user".len() + "alice".len() + "database".len() + "mydb".len();
+        let expected_param_bytes = startup_param_entry_bytes("user".len(), "alice".len())
+            + startup_param_entry_bytes("database".len(), "mydb".len());
         match pkt {
             StartupPacket::Startup { params, lease } => {
                 assert_eq!(params.get("user").map(String::as_str), Some("alice"));
@@ -792,12 +794,9 @@ async fn preauth_leases_account_coexisting_copies_and_persist_while_auth_is_paus
         ("application_name", &app_pad),
     ]);
     let conn_body_len = conn_startup.len() - 8;
-    let conn_param_bytes = "user".len()
-        + "scram_user".len()
-        + "database".len()
-        + "postgres".len()
-        + "application_name".len()
-        + app_pad.len();
+    let conn_param_bytes = startup_param_entry_bytes("user".len(), "scram_user".len())
+        + startup_param_entry_bytes("database".len(), "postgres".len())
+        + startup_param_entry_bytes("application_name".len(), app_pad.len());
     // Exact peak for c1 live params + c2 raw body + c2 parsed params, so c3 exceeds the budget.
     let shared_budget = Arc::new(PreAuthMemoryBudget::new(
         conn_param_bytes * 2 + conn_body_len,
@@ -850,6 +849,84 @@ async fn preauth_leases_account_coexisting_copies_and_persist_while_auth_is_paus
     let _ = stop_tx.send(true);
     handle.await.unwrap().unwrap();
     assert_eq!(shared_budget.used(), 0);
+}
+
+#[tokio::test]
+async fn startup_param_map_overhead_bounds_many_short_parameters_and_duplicates() {
+    let owned_pairs: Vec<(String, String)> = (0..256)
+        .map(|i| (format!("k{i:03}"), "v".to_owned()))
+        .collect();
+    let pair_refs: Vec<(&str, &str)> = owned_pairs
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let raw_startup = encode_startup_packet(&pair_refs);
+    let raw_body_len = raw_startup.len() - 8;
+    let raw_string_bytes: usize = owned_pairs.iter().map(|(k, v)| k.len() + v.len()).sum();
+    let expected_map_bytes: usize = owned_pairs
+        .iter()
+        .map(|(k, v)| startup_param_entry_bytes(k.len(), v.len()))
+        .sum();
+    assert!(
+        expected_map_bytes
+            >= raw_string_bytes + owned_pairs.len() * STARTUP_PARAM_ENTRY_OVERHEAD_BYTES,
+        "map accounting must include per-entry node/String overhead"
+    );
+
+    // Budget sized only for raw body + string bytes (ignoring BTreeMap/String overhead) must fail closed.
+    let string_only_budget = Arc::new(PreAuthMemoryBudget::new(
+        raw_body_len + raw_string_bytes * 2,
+    ));
+    {
+        let (mut client, mut server) = duplex(16 * 1024);
+        client.write_all(&raw_startup).await.unwrap();
+        let err = read_startup_packet(&mut server, &string_only_budget)
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("budget"), "unexpected error: {err:?}");
+        assert_eq!(string_only_budget.used(), 0);
+    }
+
+    // Budget sized for raw body + full map overhead succeeds and accounts exact live storage until drop.
+    let sufficient_budget = Arc::new(PreAuthMemoryBudget::new(raw_body_len + expected_map_bytes));
+    {
+        let (mut client, mut server) = duplex(16 * 1024);
+        client.write_all(&raw_startup).await.unwrap();
+        let pkt = read_startup_packet(&mut server, &sufficient_budget)
+            .await
+            .unwrap();
+        match pkt {
+            StartupPacket::Startup { params, lease } => {
+                assert_eq!(params.len(), owned_pairs.len());
+                assert_eq!(lease.reserved(), expected_map_bytes);
+                assert_eq!(sufficient_budget.used(), expected_map_bytes);
+            }
+            other => panic!("expected Startup, got {other:?}"),
+        }
+        assert_eq!(sufficient_budget.used(), 0);
+    }
+
+    // Duplicate short keys release the replaced entry's map overhead and old string capacity.
+    let dup_startup =
+        encode_startup_packet(&[("user", "alice"), ("k", "1"), ("k", "22"), ("k", "333")]);
+    let dup_budget = Arc::new(PreAuthMemoryBudget::new(16 * 1024));
+    {
+        let (mut client, mut server) = duplex(1024);
+        client.write_all(&dup_startup).await.unwrap();
+        let pkt = read_startup_packet(&mut server, &dup_budget).await.unwrap();
+        let expected_unique_bytes = startup_param_entry_bytes("user".len(), "alice".len())
+            + startup_param_entry_bytes("k".len(), "333".len());
+        match pkt {
+            StartupPacket::Startup { params, lease } => {
+                assert_eq!(params.len(), 2);
+                assert_eq!(params.get("k").map(String::as_str), Some("333"));
+                assert_eq!(lease.reserved(), expected_unique_bytes);
+                assert_eq!(dup_budget.used(), expected_unique_bytes);
+            }
+            other => panic!("expected Startup, got {other:?}"),
+        }
+        assert_eq!(dup_budget.used(), 0);
+    }
 }
 
 struct ControlledAuthBackend {

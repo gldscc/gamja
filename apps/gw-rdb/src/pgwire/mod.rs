@@ -11,6 +11,7 @@ pub mod types;
 pub use preauth::{
     DEFAULT_PREAUTH_MEMORY_BUDGET_BYTES, MAX_AUTH_FRAME_BYTES, MAX_STARTUP_PACKET_BYTES,
     PgWireLimits, PreAuthBytes, PreAuthLease, PreAuthMemoryBudget,
+    STARTUP_PARAM_ENTRY_OVERHEAD_BYTES, startup_param_entry_bytes,
 };
 
 use crate::auth::RdsIamVerifier;
