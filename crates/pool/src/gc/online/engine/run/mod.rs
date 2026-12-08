@@ -28,13 +28,15 @@ pub(super) struct CompactionSummary {
     pub(super) cas_skipped: u64,
 }
 
-pub(super) struct ReclaimSummary {
-    pub(super) newly_retired: usize,
-    pub(super) retained_segments: u64,
-    pub(super) reclaimed_segments: u64,
-    pub(super) reclaimed_bytes: u64,
-    pub(super) expired_pins: u64,
-    pub(super) final_gen: u64,
+pub(in crate::gc::online) struct ReclaimSummary {
+    pub(in crate::gc::online) newly_retired: usize,
+    pub(in crate::gc::online) retained_segments: u64,
+    pub(in crate::gc::online) reclaimed_segments: u64,
+    pub(in crate::gc::online) reclaimed_bytes: u64,
+    pub(in crate::gc::online) expired_pins: u64,
+    pub(in crate::gc::online) final_gen: u64,
+    #[cfg(test)]
+    pub(in crate::gc::online) reclaim_calls: usize,
 }
 
 impl OnlineGcEngine {

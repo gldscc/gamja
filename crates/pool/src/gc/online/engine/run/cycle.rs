@@ -9,6 +9,7 @@ use crate::gc::{
             OnlineGcEngine,
             state::{compute_space_usage_pct, compute_store_disk_usage_pct},
         },
+        plan::MAX_CLOSED_SEGMENT_BATCH,
     },
     trace::max_pinned_generation,
 };
@@ -18,7 +19,7 @@ use std::{
     sync::atomic::Ordering,
     time::{Duration, Instant},
 };
-use volume::{Address, PAGE_BYTES};
+use volume::{Address, ClosedSegmentCursor, PAGE_BYTES};
 
 struct CycleTelemetry {
     tier: AdaptiveThresholdTier,
@@ -145,20 +146,32 @@ impl OnlineGcEngine {
         params: DryRunParams<'_>,
     ) -> Result<OnlineGcReport> {
         let max_branch_pin = max_pinned_generation(snap_mark)?;
-        let closed = snap_mark.allocated_closed_segments(params.g_mark)?;
+        let mut cursor = ClosedSegmentCursor::default();
+        let mut batch = Vec::with_capacity(MAX_CLOSED_SEGMENT_BATCH);
         let mut retained = params.active_cursors.len() as u64;
-        for seg in &closed {
-            let addr = Address {
-                device: seg.device,
-                segment: seg.segment,
-                generation: seg.generation,
-                offset: PAGE_BYTES as u32,
-            };
-            if max_branch_pin.is_some_and(|pin| seg.generation <= pin)
-                || marks.get(&mark::tree_segment(addr))?.is_some()
-                || marks.get(&mark::segment(addr))?.is_some()
-            {
-                retained = retained.saturating_add(1);
+        loop {
+            let has_more = snap_mark.allocated_closed_segments_batch(
+                params.g_mark,
+                &mut cursor,
+                MAX_CLOSED_SEGMENT_BATCH,
+                &mut batch,
+            )?;
+            for seg in &batch {
+                let addr = Address {
+                    device: seg.device,
+                    segment: seg.segment,
+                    generation: seg.generation,
+                    offset: PAGE_BYTES as u32,
+                };
+                if max_branch_pin.is_some_and(|pin| seg.generation <= pin)
+                    || marks.get(&mark::tree_segment(addr))?.is_some()
+                    || marks.get(&mark::segment(addr))?.is_some()
+                {
+                    retained = retained.saturating_add(1);
+                }
+            }
+            if !has_more {
+                break;
             }
         }
         Ok(OnlineGcReport {

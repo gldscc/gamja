@@ -4,13 +4,14 @@ use super::OnlineGcEngine;
 use crate::gc::online::{AdaptiveThresholdTier, OnlineGcSnapshot};
 use contracts::agent::OnlineGcReport;
 use std::sync::atomic::Ordering;
-use volume::{SEGMENT_BYTES, Store};
+use volume::{ClosedSegmentCursor, SEGMENT_BYTES, Store};
 
 #[derive(Default)]
 pub(super) struct EngineState {
     pub(super) adaptive_threshold_tier: AdaptiveThresholdTier,
     pub(super) disk_usage_pct: u8,
     pub(super) last_report: Option<OnlineGcReport>,
+    pub(super) phase3_cursor: ClosedSegmentCursor,
 }
 
 impl OnlineGcEngine {

@@ -4,12 +4,16 @@ use super::{CompactionSummary, ReclaimSummary};
 use crate::gc::{
     Stats,
     mark::{self, OnlineMarks},
-    online::{engine::OnlineGcEngine, plan::find_unreachable_segments, prune::prune_dead_metadata},
+    online::{
+        engine::OnlineGcEngine,
+        plan::{ClosedSegmentScratch, MAX_CLOSED_SEGMENT_BATCH},
+        prune::prune_dead_metadata,
+    },
     trace::{self, TracePolicy},
 };
 use model::{Error, Result};
 use std::sync::atomic::Ordering;
-use volume::{HIGH_PRESSURE_DISK_USAGE_PCT, tree::Tree};
+use volume::{ClosedSegmentCursor, HIGH_PRESSURE_DISK_USAGE_PCT, tree::Tree};
 
 impl OnlineGcEngine {
     pub(super) fn pre_mark_reclaim(
@@ -111,50 +115,154 @@ impl OnlineGcEngine {
         disk_usage_pct: u8,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<ReclaimSummary> {
-        check()?;
-        let snap_verify = self.store.snapshot()?;
-        let g_retire = snap_verify.generation();
-        let verify_cursors = snap_verify.active_cursor_segments();
-        let mut closed = snap_verify.allocated_closed_segments(g_mark)?;
-        closed.sort_unstable();
-        closed.dedup();
+        self.reclaim_unreachable_segments_bounded(
+            g_mark,
+            disk_usage_pct,
+            MAX_CLOSED_SEGMENT_BATCH,
+            check,
+        )
+    }
 
-        let (unreachable, retained_segments) =
-            find_unreachable_segments(&snap_verify, closed, &verify_cursors, check)?;
-        // Drop `snap_verify` BEFORE retiring & reclaiming so `snap_verify` never self-pins!
-        drop(snap_verify);
-
-        let newly_retired = if !unreachable.is_empty() {
-            self.store.retire_closed_segments(&unreachable, g_retire)?
-        } else {
-            0
-        };
-
+    pub(in crate::gc::online) fn reclaim_unreachable_segments_bounded(
+        &self,
+        g_mark: u64,
+        disk_usage_pct: u8,
+        batch_limit: usize,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<ReclaimSummary> {
+        let start_cursor = self.state.lock().phase3_cursor;
+        let mut cursor = start_cursor;
+        let mut scratch = ClosedSegmentScratch::new(batch_limit)?;
+        let mut newly_retired = 0usize;
+        let mut retained_segments = 0u64;
+        let mut reclaimed_segments = 0u64;
+        let mut reclaimed_bytes = 0u64;
         let mut expired_pins = 0u64;
-        if disk_usage_pct >= HIGH_PRESSURE_DISK_USAGE_PCT {
+        let mut final_gen = 0u64;
+        let mut expired_checked = false;
+        let mut reclaimed_any_pass = false;
+        let mut reclaim_blocked = false;
+        let mut wrapped = false;
+        let mut processed_any_batch = false;
+        #[cfg(test)]
+        let mut reclaim_calls = 0usize;
+
+        loop {
+            check()?;
+            let snap_verify = self.store.snapshot()?;
+            let g_retire = snap_verify.generation();
+            let mut next_cursor = cursor;
+            let has_more = snap_verify.allocated_closed_segments_batch(
+                g_mark,
+                &mut next_cursor,
+                scratch.max_batch(),
+                &mut scratch.candidates,
+            )?;
+            let batch_retained = scratch.classify_batch(&snap_verify, check)?;
+            retained_segments = retained_segments.saturating_add(batch_retained);
+            if !has_more {
+                retained_segments = retained_segments
+                    .saturating_add(snap_verify.active_cursor_segments().len() as u64);
+            }
+            // Drop `snap_verify` BEFORE retiring & reclaiming so `snap_verify` never self-pins!
+            drop(snap_verify);
+
+            if !scratch.candidates.is_empty() {
+                processed_any_batch = true;
+            }
+
+            if !scratch.unreachable.is_empty() {
+                newly_retired = newly_retired.saturating_add(
+                    self.store
+                        .retire_closed_segments(&scratch.unreachable, g_retire)?,
+                );
+                if !expired_checked && disk_usage_pct >= HIGH_PRESSURE_DISK_USAGE_PCT {
+                    expired_checked = true;
+                    let expired = self.store.expire_stale_snapshot_pins(disk_usage_pct);
+                    if expired > 0 {
+                        expired_pins = expired_pins.saturating_add(expired);
+                        self.expired_pins_total
+                            .fetch_add(expired, Ordering::Relaxed);
+                    }
+                }
+                if !reclaim_blocked {
+                    #[cfg(test)]
+                    {
+                        reclaim_calls += 1;
+                    }
+                    let batch_reclaim = self
+                        .store
+                        .reclaim_eligible_segments_wait(self.config.tx_wait_timeout)?;
+                    reclaimed_any_pass = true;
+                    reclaimed_segments =
+                        reclaimed_segments.saturating_add(batch_reclaim.reclaimed_segments);
+                    reclaimed_bytes = reclaimed_bytes.saturating_add(batch_reclaim.reclaimed_bytes);
+                    if batch_reclaim.generation != 0 {
+                        final_gen = batch_reclaim.generation;
+                    }
+                    if batch_reclaim.reclaimed_segments == 0 {
+                        reclaim_blocked = true;
+                    }
+                }
+            }
+
+            // Persist the resume cursor only after the batch has finished fresh verification and
+            // retirement. If a subsequent batch exhausts the cycle deadline, the next cycle
+            // resumes here rather than restarting at position 0 behind a retained prefix.
+            cursor = if has_more {
+                next_cursor
+            } else {
+                ClosedSegmentCursor::default()
+            };
+            self.state.lock().phase3_cursor = cursor;
+
+            if !has_more {
+                if !wrapped
+                    && start_cursor != ClosedSegmentCursor::default()
+                    && !processed_any_batch
+                {
+                    wrapped = true;
+                    continue;
+                }
+                break;
+            }
+        }
+
+        if !expired_checked && disk_usage_pct >= HIGH_PRESSURE_DISK_USAGE_PCT {
             let expired = self.store.expire_stale_snapshot_pins(disk_usage_pct);
             if expired > 0 {
-                expired_pins = expired;
+                expired_pins = expired_pins.saturating_add(expired);
                 self.expired_pins_total
                     .fetch_add(expired, Ordering::Relaxed);
             }
         }
+        if !reclaimed_any_pass || reclaim_blocked {
+            #[cfg(test)]
+            {
+                reclaim_calls += 1;
+            }
+            let post_reclaim = self
+                .store
+                .reclaim_eligible_segments_wait(self.config.tx_wait_timeout)?;
+            reclaimed_segments = reclaimed_segments.saturating_add(post_reclaim.reclaimed_segments);
+            reclaimed_bytes = reclaimed_bytes.saturating_add(post_reclaim.reclaimed_bytes);
+            if post_reclaim.generation != 0 {
+                final_gen = post_reclaim.generation;
+            }
+        }
+        if final_gen == 0 {
+            final_gen = self.store.generation()?;
+        }
 
-        let post_reclaim = self
-            .store
-            .reclaim_eligible_segments_wait(self.config.tx_wait_timeout)?;
-        let final_gen = if post_reclaim.generation != 0 {
-            post_reclaim.generation
-        } else {
-            self.store.generation()?
-        };
         Ok(ReclaimSummary {
             newly_retired,
             retained_segments,
-            reclaimed_segments: post_reclaim.reclaimed_segments,
-            reclaimed_bytes: post_reclaim.reclaimed_bytes,
+            reclaimed_segments,
+            reclaimed_bytes,
             expired_pins,
             final_gen,
+            #[cfg(test)]
+            reclaim_calls,
         })
     }
 }

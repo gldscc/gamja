@@ -1,11 +1,8 @@
 //! Public `Store` facade: construction, telemetry, admission, and snapshot-backed reads.
 
-use std::{
-    collections::BTreeMap,
-    sync::{
-        Arc, Condvar, OnceLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-    },
+use std::sync::{
+    Arc, Condvar, OnceLock,
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 use arc_swap::{ArcSwap, ArcSwapOption};
@@ -189,9 +186,15 @@ impl Store {
                 cache,
                 admission: OrderedMutex::new_in(lock_domain, Admission::new(read_views)),
                 reclaim: ReclaimState {
-                    pending_free: OrderedMutex::new_in(lock_domain, BTreeMap::new()),
+                    pending_free: OrderedMutex::new_in(
+                        lock_domain,
+                        super::reclaim::PendingFreeQueue::default(),
+                    ),
                     pending_free_count: AtomicU64::new(0),
+                    min_retired_at: AtomicU64::new(0),
                     last_pending_free_segments: AtomicU64::new(0),
+                    #[cfg(test)]
+                    eligibility_scan_steps: AtomicU64::new(0),
                 },
                 read_sample_seq: model::CachePadded::new(AtomicU64::new(0)),
                 changed: Condvar::new(),
