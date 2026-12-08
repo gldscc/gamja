@@ -246,7 +246,8 @@ pub enum BucketOwnerState {
 /// Persistent S3 bucket ownership metadata (`authz-bucket-owner/v1/s3/<bucket>`).
 ///
 /// Bound to a specific bucket instance (`bucket_id`, `generation`) via a recoverable two-phase
-/// lifecycle; independent of optional, mutable bucket resource policies.
+/// lifecycle with leased per-attempt tokens (`attempt_id`, `lease_expires_at_ms`); independent of
+/// optional, mutable bucket resource policies.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BucketOwnerRecord {
@@ -256,6 +257,10 @@ pub struct BucketOwnerRecord {
     pub bucket_id: Option<String>,
     pub generation: u64,
     pub state: BucketOwnerState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_expires_at_ms: Option<u64>,
     pub created_at: u64,
 }
 
