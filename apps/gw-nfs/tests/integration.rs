@@ -2,6 +2,7 @@
 #![allow(clippy::disallowed_types)]
 use contracts::{
     containers::{Container, Create, Directory, Kind as ContainerKind},
+    files::{FileKind, FileSetAttributes, FilesMetaPort},
     security_shield::QuarantinedPrincipal,
     table::{
         PartitionDirectoryPort, PlatformTableClient, PlatformTableEnsurePort, TablePort,
@@ -18,9 +19,13 @@ use gamja_gw_nfs::{
     NfsGatewayConfig, NfsGatewayNode, ProjectionMountContext, config::BootstrapSettings,
 };
 use model::{ChunkId, DatasetId, Error, OperationId, PreparedReceipt, Result};
+use nfs::{
+    filesystem::routing::EXPORT_ROOT,
+    wire::{EXIST, ROFS},
+};
 use nfs_v4::{
-    ArgOp, AttrRequest, CompoundArgs, CompoundRes, CreateMode4, OpenClaim4, OpenFlag4, OpenOwner4,
-    ResOpData,
+    ArgOp, AttrRequest, CompoundArgs, CompoundRes, CreateMode4, CreateType4, Fattr4, OpenClaim4,
+    OpenFlag4, OpenOwner4, ResOpData,
 };
 use onc_xdr::{Pack, Unpack};
 use std::{
@@ -790,6 +795,196 @@ fn nfs_gateway_serves_proj_exports_with_chunk_range_cow_rbac_and_quarantine() ->
     );
     assert!(gw.unquarantine_principal("alice").is_some());
     assert_eq!(rpc.call(vec![ArgOp::Putfh(cow_fh), w_op(b"OK")]).status, 0);
+
+    gw.shutdown()?;
+    agent.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn projection_mountpoint_reserves_catalog_share_name() -> Result<()> {
+    check_projection_mountpoint_collision(true)
+}
+
+#[test]
+fn projection_mountpoint_reserves_root_export_child_name() -> Result<()> {
+    check_projection_mountpoint_collision(false)
+}
+
+fn check_projection_mountpoint_collision(catalog_collision: bool) -> Result<()> {
+    let root_files = mem_files(50);
+    let backing_child = if catalog_collision {
+        None
+    } else {
+        Some(root_files.create(
+            EXPORT_ROOT,
+            "proj",
+            FileKind::Directory,
+            &FileSetAttributes {
+                mode: Some(0o777),
+                ..Default::default()
+            },
+            None,
+        )?)
+    };
+    let kept = root_files.create(
+        EXPORT_ROOT,
+        "kept",
+        FileKind::File,
+        &FileSetAttributes::default(),
+        None,
+    )?;
+    let shares = if catalog_collision {
+        vec![Container {
+            kind: ContainerKind::Share,
+            name: "proj".into(),
+            id: "proj".into(),
+            dataset: 51,
+            revision: 1,
+            slot: 1,
+            read_only: false,
+            creation_token: None,
+        }]
+    } else {
+        Vec::new()
+    };
+    let svcs = MultiplexServices::default()
+        .with_files(
+            FilesServices::new()
+                .with_dataset(DatasetId(50), root_files.clone())
+                .with_dataset(DatasetId(51), mem_files(51)),
+        )
+        .with_table(mount_tables(&Arc::new(MemTable::new())))
+        .with_catalog(CatalogServices::new(Arc::new(MemCatalog(shares))));
+    let mtls = test_mtls()?;
+    let agent = start_multiplex_tls(
+        ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+        svcs,
+        &mtls.srv_cert,
+        &mtls.srv_key,
+        &mtls.ca,
+    )?;
+    let projection =
+        ProjectionMountContext::new(Arc::new(MemProjectionPort::default()), "alice", vec![]);
+    let gw = NfsGatewayNode::start_with_projections(
+        gw_cfg(
+            agent.address(),
+            &mtls.client_tls_dir,
+            50,
+            Some(50),
+            "127.0.0.1/32",
+            false,
+        ),
+        None,
+        Some(projection),
+    )?;
+    let mut rpc = Rpc::connect(gw.nfs_addr());
+
+    let lookup = rpc.call(vec![
+        ArgOp::Putrootfh,
+        ArgOp::Lookup("proj".into()),
+        ArgOp::Getattr(AttrRequest::shell_attrs()),
+    ]);
+    let ResOpData::Getattr(attrs) = &lookup.results.last().unwrap().data else {
+        panic!("{lookup:?}");
+    };
+    assert_eq!(attrs.mode, Some(0o555));
+    let projection_inode = attrs.fileid.unwrap();
+
+    // Only one entry with FILEID fits in a 64-byte reply, so the client must resume by cookie.
+    let readdir = |cookie, cookieverf| ArgOp::Readdir {
+        cookie,
+        cookieverf,
+        dircount: 64,
+        maxcount: 64,
+        attr_request: AttrRequest {
+            words: vec![1 << 20],
+        },
+    };
+    let mut cookie = 0;
+    let mut verifier = 0;
+    for (name, inode, expected_eof) in [("kept", kept, false), ("proj", projection_inode, true)] {
+        let listing = rpc.call(vec![ArgOp::Putrootfh, readdir(cookie, verifier)]);
+        let ResOpData::Readdir {
+            entries,
+            cookieverf,
+            eof,
+        } = &listing.results.last().unwrap().data
+        else {
+            panic!("{listing:?}");
+        };
+        assert_eq!(entries.len(), 1, "{listing:?}");
+        assert_eq!(entries[0].name, name);
+        assert_eq!(entries[0].attrs.as_ref().unwrap().fileid, Some(inode));
+        assert_eq!(*eof, expected_eof);
+        cookie = entries[0].cookie;
+        verifier = u64::from_be_bytes(*cookieverf);
+    }
+    let end = rpc.call(vec![ArgOp::Putrootfh, readdir(cookie, verifier)]);
+    assert!(matches!(&end.results.last().unwrap().data,
+        ResOpData::Readdir { entries, eof: true, .. } if entries.is_empty()));
+
+    for (ops, status) in [
+        (
+            vec![
+                ArgOp::Putrootfh,
+                ArgOp::Create {
+                    objtype: CreateType4::Dir,
+                    objname: "proj".into(),
+                    createattrs: Fattr4::default(),
+                },
+            ],
+            EXIST,
+        ),
+        (
+            vec![
+                ArgOp::Putrootfh,
+                ArgOp::Remove {
+                    target: "proj".into(),
+                },
+            ],
+            ROFS,
+        ),
+        (
+            vec![
+                ArgOp::Putrootfh,
+                ArgOp::Savefh,
+                ArgOp::Rename {
+                    oldname: "proj".into(),
+                    newname: "moved".into(),
+                },
+            ],
+            ROFS,
+        ),
+        (
+            vec![
+                ArgOp::Putrootfh,
+                ArgOp::Savefh,
+                ArgOp::Rename {
+                    oldname: "kept".into(),
+                    newname: "proj".into(),
+                },
+            ],
+            ROFS,
+        ),
+        (
+            vec![
+                ArgOp::Putrootfh,
+                ArgOp::Lookup("kept".into()),
+                ArgOp::Savefh,
+                ArgOp::Putrootfh,
+                ArgOp::Link {
+                    newname: "proj".into(),
+                },
+            ],
+            EXIST,
+        ),
+    ] {
+        let response = rpc.call(ops);
+        assert_eq!(response.status, status, "{response:?}");
+    }
+    assert_eq!(root_files.lookup(EXPORT_ROOT, "proj").ok(), backing_child);
+    assert_eq!(root_files.lookup(EXPORT_ROOT, "kept")?, kept);
 
     gw.shutdown()?;
     agent.shutdown()?;

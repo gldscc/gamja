@@ -101,6 +101,49 @@ impl Directory for StaticDir {
 }
 
 #[test]
+fn root_listing_exclusion_skips_hidden_pages_and_unavailable_shares() {
+    let root = Arc::new(MemFilesPort::new(10, 0xaa));
+    let attrs = FileSetAttributes::default();
+    root.create(EXPORT_ROOT, "reserved", FileKind::Directory, &attrs, None)
+        .unwrap();
+    let visible = root
+        .create(EXPORT_ROOT, "visible", FileKind::File, &attrs, None)
+        .unwrap();
+    let directory = Arc::new(StaticDir(vec![Container {
+        kind: ContainerKind::Share,
+        name: "reserved".into(),
+        id: "reserved".into(),
+        dataset: 11,
+        revision: 1,
+        slot: 1,
+        read_only: false,
+        creation_token: None,
+    }]));
+    let routed = RemoteMountRouter::into_routed(
+        [0x11; 16],
+        directory,
+        Some(root),
+        Arc::new(|_| Err(model::Error::NotFound)),
+    )
+    .unwrap();
+
+    for plus in [false, true] {
+        let page = routed
+            .readdir_root_excluding(0, 1, plus, "reserved")
+            .unwrap();
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(page.entries[0].name, "visible");
+        assert_eq!(page.entries[0].inode, visible);
+        assert_eq!(page.entries[0].attrs.is_some(), plus);
+        assert!(!page.eof);
+        let end = routed
+            .readdir_root_excluding(page.entries[0].cookie, 1, plus, "reserved")
+            .unwrap();
+        assert!(end.entries.is_empty() && end.eof);
+    }
+}
+
+#[test]
 fn remote_export_and_mount_router_roundtrip_and_zero_copy_slices() {
     let (rw, ro) = (
         Arc::new(MemFilesPort::new(10, 0xaa)),
