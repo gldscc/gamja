@@ -65,6 +65,45 @@ fn text_formatting_renders_readable_single_line_with_fields() {
 }
 
 #[test]
+fn del_in_field_values_is_escaped_only_in_text() {
+    let fields = [
+        Field::str("value", "left\x7fright"),
+        Field::display("display", &"\"\x7f\\\x08\x00"),
+    ];
+    let text = format_record(
+        LogFormat::Text,
+        SAMPLE_TS_MS,
+        LogLevel::Info,
+        "test",
+        "",
+        &fields,
+    );
+    assert_eq!(
+        text,
+        r#"2024-02-29T00:00:00.042Z INFO test value="left\x7fright" display="\"\x7f\\\b\u0000""#
+    );
+
+    let json = format_record(
+        LogFormat::Json,
+        SAMPLE_TS_MS,
+        LogLevel::Info,
+        "test",
+        "",
+        &fields,
+    );
+    assert_eq!(
+        json,
+        concat!(
+            r#"{"timestamp":"2024-02-29T00:00:00.042Z","level":"info","component":"test","message":"","fields":{"value":"left"#,
+            "\x7f",
+            r#"right","display":"\""#,
+            "\x7f",
+            r#"\\\b\u0000"}}"#,
+        )
+    );
+}
+
+#[test]
 fn json_formatting_renders_valid_jsonl_with_and_without_fields() {
     let plain = format_record(
         LogFormat::Json,
