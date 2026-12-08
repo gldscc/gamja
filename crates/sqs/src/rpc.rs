@@ -723,4 +723,181 @@ mod tests {
             SqsRpcResponse::SendMessage(_)
         ));
     }
+
+    #[tokio::test]
+    async fn tenant_move_task_omitted_destination_resolving_to_system_queue_is_blocked() {
+        let (_dir, engine, handler) = open_test_engine();
+        let sys_url = format!("/{SYSTEM_QUEUE_NAMESPACE}/{LAMBDA_ASYNC_QUEUE_NAME}");
+        let dlq_url = "/root/tenant-dlq".to_owned();
+        let dlq_arn = format_queue_arn("us-east-1", "root", "tenant-dlq");
+
+        // Provision a tenant DLQ and a system queue whose RedrivePolicy targets that DLQ (via Controller).
+        call_rpc(
+            &handler,
+            PeerRole::GatewaySqs,
+            &SqsRpcRequest::CreateQueue(CreateQueueReq {
+                namespace: "root".into(),
+                queue_name: "tenant-dlq".into(),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let mut sys_attrs = BTreeMap::new();
+        sys_attrs.insert(
+            "RedrivePolicy".into(),
+            format!(r#"{{"deadLetterTargetArn":"{dlq_arn}","maxReceiveCount":1}}"#),
+        );
+        call_rpc(
+            &handler,
+            PeerRole::Controller,
+            &SqsRpcRequest::CreateQueue(CreateQueueReq {
+                namespace: SYSTEM_QUEUE_NAMESPACE.into(),
+                queue_name: LAMBDA_ASYNC_QUEUE_NAME.into(),
+                attributes: sys_attrs,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        // 1. Queue-metadata fallback: omitted destination_arn resolves to _gamja.lambda.async -> rejected pre-dispatch.
+        assert!(matches!(
+            call_rpc(
+                &handler,
+                PeerRole::GatewaySqs,
+                &SqsRpcRequest::StartMessageMoveTask(StartMessageMoveTaskReq {
+                    source_arn: dlq_arn.clone(),
+                    destination_arn: None,
+                    ..Default::default()
+                }),
+            )
+            .await,
+            Err(Error::Unauthorized)
+        ));
+
+        // 2. Message-metadata DeadLetterSourceArn fallback: redrive one message into tenant-dlq,
+        //    then clear RedrivePolicy on the system queue so pre-dispatch fallback list is empty.
+        call_rpc(
+            &handler,
+            PeerRole::Controller,
+            &SqsRpcRequest::SendMessage(SendMessageReq {
+                queue_url: sys_url.clone(),
+                message_body: "poison".into(),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let first = call_rpc(
+            &handler,
+            PeerRole::Controller,
+            &SqsRpcRequest::ReceiveMessage(ReceiveMessageReq {
+                queue_url: sys_url.clone(),
+                max_number_of_messages: Some(1),
+                visibility_timeout: Some(1),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(first, SqsRpcResponse::ReceiveMessage(r) if r.messages.len() == 1));
+        // Wait for visibility expiry so the engine redrives into tenant-dlq with DeadLetterSourceArn = system queue.
+        let redriven = engine
+            .receive_message(&ReceiveMessageReq {
+                queue_url: dlq_url.clone(),
+                max_number_of_messages: Some(1),
+                visibility_timeout: Some(0),
+                wait_time_seconds: Some(3),
+                attribute_names: vec!["All".into()],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(redriven.messages.len(), 1);
+        assert_eq!(
+            redriven.messages[0]
+                .attributes
+                .get("DeadLetterSourceArn")
+                .map(String::as_str),
+            Some(
+                format_queue_arn("us-east-1", SYSTEM_QUEUE_NAMESPACE, LAMBDA_ASYNC_QUEUE_NAME)
+                    .as_str()
+            )
+        );
+
+        // Clear RedrivePolicy so list_dlq_source_queues(&dlq_arn) is empty.
+        let mut clear = BTreeMap::new();
+        clear.insert("RedrivePolicy".into(), String::new());
+        call_rpc(
+            &handler,
+            PeerRole::Controller,
+            &SqsRpcRequest::SetQueueAttributes(SetQueueAttributesReq {
+                queue_url: sys_url.clone(),
+                attributes: clear,
+            }),
+        )
+        .await
+        .unwrap();
+
+        // StartMessageMoveTask with omitted destination_arn must fail in engine without moving to _gamja.lambda.async.
+        let started = call_rpc(
+            &handler,
+            PeerRole::GatewaySqs,
+            &SqsRpcRequest::StartMessageMoveTask(StartMessageMoveTaskReq {
+                source_arn: dlq_arn.clone(),
+                destination_arn: None,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(started, SqsRpcResponse::StartMessageMoveTask(_)));
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let tasks = engine
+                .list_message_move_tasks(&ListMessageMoveTasksReq {
+                    source_arn: dlq_arn.clone(),
+                    max_results: Some(5),
+                })
+                .await
+                .unwrap();
+            if let Some(task) = tasks.results.first()
+                && task.status != "RUNNING"
+            {
+                assert_eq!(task.status, "FAILED");
+                assert_eq!(task.approximate_number_of_messages_moved, 0);
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for move task to fail"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        // System queue received 0 messages, and the message remains in tenant-dlq.
+        let sys_recv = engine
+            .receive_message(&ReceiveMessageReq {
+                queue_url: sys_url,
+                max_number_of_messages: Some(1),
+                wait_time_seconds: Some(0),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(sys_recv.messages.is_empty());
+
+        let dlq_recv = engine
+            .receive_message(&ReceiveMessageReq {
+                queue_url: dlq_url,
+                max_number_of_messages: Some(1),
+                wait_time_seconds: Some(0),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(dlq_recv.messages.len(), 1);
+    }
 }

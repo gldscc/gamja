@@ -210,6 +210,14 @@ fn authorize_tenant_gateway(engine: &SqsEngine, req: &SqsRpcRequest) -> Result<(
             if let Some(dest_arn) = &r.destination_arn {
                 let (dst_ns, dst_name) = parse_arn_identity(dest_arn)?;
                 require_tenant_queue(&dst_ns, &dst_name)?;
+            } else {
+                let (fallback_urls, _) = engine
+                    .catalog
+                    .list_dlq_source_queues(&r.source_arn, None, Some(10))
+                    .map_err(|_| Error::Unauthorized)?;
+                for url in &fallback_urls {
+                    check_tenant_url(url)?;
+                }
             }
             Ok(())
         }
