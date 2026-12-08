@@ -262,6 +262,7 @@ mod tests {
             uid: None,
             gid: None,
             mode: None,
+            creation_token: None,
         })?;
         let ephemeral = catalog.create(Create {
             kind: Kind::Bucket,
@@ -270,6 +271,7 @@ mod tests {
             uid: None,
             gid: None,
             mode: None,
+            creation_token: None,
         })?;
 
         // Populate 3 keys per bucket so batch_size=2 yields an active pagination cursor.

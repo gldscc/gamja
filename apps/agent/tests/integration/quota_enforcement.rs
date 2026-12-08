@@ -86,6 +86,7 @@ fn object_quota_enforces_hard_limit_soft_warn_overwrite_delete_and_put_once() ->
                 uid: None,
                 gid: None,
                 mode: None,
+                creation_token: None,
             })?
             .dataset,
     );
@@ -217,6 +218,7 @@ fn file_quota_enforces_hard_limit_truncate_replace_write_group_and_unlink() -> R
         uid: None,
         gid: None,
         mode: None,
+        creation_token: None,
     })?;
     let ds = DatasetId(share.dataset);
 
@@ -445,6 +447,7 @@ fn controller_quota_sync_updates_lifts_and_survives_transient_outage() -> Result
             uid: None,
             gid: None,
             mode: None,
+            creation_token: None,
         })?
         .dataset,
     );

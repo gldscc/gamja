@@ -47,6 +47,7 @@ pub(crate) fn encode_container(enc: &mut Encoder, c: &Container) -> Result<()> {
     enc.u64(c.revision);
     enc.u32(c.slot);
     enc.u8(u8::from(c.read_only));
+    encode_opt_string(enc, c.creation_token.as_deref())?;
     Ok(())
 }
 
@@ -62,6 +63,7 @@ pub(crate) fn decode_container(dec: &mut Decoder<'_>) -> Result<Container> {
         1 => true,
         _ => return Err(Error::Corruption("invalid container read_only flag".into())),
     };
+    let creation_token = decode_opt_string(dec)?;
     Ok(Container {
         kind,
         name,
@@ -70,6 +72,7 @@ pub(crate) fn decode_container(dec: &mut Decoder<'_>) -> Result<Container> {
         revision,
         slot,
         read_only,
+        creation_token,
     })
 }
 
@@ -80,6 +83,7 @@ pub(crate) fn encode_create(enc: &mut Encoder, req: &Create) -> Result<()> {
     encode_opt_u32(enc, req.uid);
     encode_opt_u32(enc, req.gid);
     encode_opt_u32(enc, req.mode);
+    encode_opt_string(enc, req.creation_token.as_deref())?;
     Ok(())
 }
 
@@ -98,6 +102,7 @@ pub(crate) fn decode_create(dec: &mut Decoder<'_>) -> Result<Create> {
     let uid = decode_opt_u32(dec)?;
     let gid = decode_opt_u32(dec)?;
     let mode = decode_opt_u32(dec)?;
+    let creation_token = decode_opt_string(dec)?;
     Ok(Create {
         kind,
         name,
@@ -105,6 +110,7 @@ pub(crate) fn decode_create(dec: &mut Decoder<'_>) -> Result<Create> {
         uid,
         gid,
         mode,
+        creation_token,
     })
 }
 
@@ -131,5 +137,26 @@ fn decode_opt_u32(dec: &mut Decoder<'_>) -> Result<Option<u32>> {
         0 => Ok(None),
         1 => Ok(Some(dec.u32()?)),
         _ => Err(Error::InvalidArgument("invalid optional u32 tag".into())),
+    }
+}
+
+fn encode_opt_string(enc: &mut Encoder, val: Option<&str>) -> Result<()> {
+    match val {
+        None => {
+            enc.u8(0);
+            Ok(())
+        }
+        Some(v) => {
+            enc.u8(1);
+            enc.string(v)
+        }
+    }
+}
+
+fn decode_opt_string(dec: &mut Decoder<'_>) -> Result<Option<String>> {
+    match dec.u8()? {
+        0 => Ok(None),
+        1 => Ok(Some(dec.string()?)),
+        _ => Err(Error::Corruption("invalid optional string tag".into())),
     }
 }

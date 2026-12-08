@@ -487,6 +487,7 @@ fn nfs_gateway_enforces_cidr_allowlist_and_serves_nfsv4_over_remote_agent() -> R
         revision: 1,
         slot: 0,
         read_only: false,
+        creation_token: None,
     };
     let mem_tables = Arc::new(MemTable::new());
     let svcs = MultiplexServices::default()
@@ -808,6 +809,7 @@ fn nfs_gateway_enforces_quarantine_on_standard_shares_and_root_export() -> Resul
         revision: 1,
         slot: 1,
         read_only: false,
+        creation_token: None,
     };
     let svcs = MultiplexServices::default()
         .with_files(

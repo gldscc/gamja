@@ -1,8 +1,11 @@
 //! Table lifecycle, directory lookup, and vector compaction endpoint handlers.
 
-use super::rpc::{
-    drop_schema_on_partition_primaries, resolve_group_primary_client, resolve_table_schema,
-    sync_schema_to_partition_primaries,
+use super::{
+    platform::authorize_table_schema_peer,
+    rpc::{
+        drop_schema_on_partition_primaries, resolve_group_primary_client, resolve_table_schema,
+        sync_schema_to_partition_primaries,
+    },
 };
 use crate::{
     api::{error_response, ok_json, propose_error_response},
@@ -21,7 +24,6 @@ use serde::Serialize;
 use transport::{
     ControllerHttpResponse, CreateTableReply, DeleteTableReply, DescribeTableReply,
     DescribeTableRequest, ListTablesRequest, ListTablesScope, TableDirectoryRequest,
-    authorize_platform_table_peer,
 };
 
 #[derive(Serialize)]
@@ -120,7 +122,7 @@ pub(super) fn handle_create_table(
 
 pub(super) fn handle_describe_table(
     consensus: &ConsensusEngine,
-    peer_role: Option<PeerRole>,
+    peer_role: PeerRole,
     req: DescribeTableRequest,
 ) -> ControllerHttpResponse {
     if let Err(err) = consensus.require_readable_quorum() {
@@ -133,10 +135,7 @@ pub(super) fn handle_describe_table(
         Ok(s) => s,
         Err(err) => return error_response(err),
     };
-    if let Some(service) = schema.platform_service()
-        && let Some(role) = peer_role
-        && let Err(err) = authorize_platform_table_peer(role, service, &schema.name, false)
-    {
+    if let Err(err) = authorize_table_schema_peer(peer_role, &schema, false) {
         return error_response(err);
     }
     let directory = match consensus.store().get_partition_directory(schema.id) {
@@ -149,7 +148,7 @@ pub(super) fn handle_describe_table(
 
 pub(super) fn handle_list_tables(
     consensus: &ConsensusEngine,
-    peer_role: Option<PeerRole>,
+    peer_role: PeerRole,
     req: ListTablesRequest,
 ) -> ControllerHttpResponse {
     if let Err(err) = consensus.require_readable_quorum() {
@@ -159,7 +158,7 @@ pub(super) fn handle_list_tables(
         return error_response(err);
     }
     let scope = match peer_role {
-        Some(PeerRole::GatewayTable) => ListTablesScope::UserOnly,
+        PeerRole::GatewayTable => ListTablesScope::UserOnly,
         _ => req.scope,
     };
     let (page, has_more) = match consensus.store().list_tables_page(
@@ -235,7 +234,7 @@ pub(super) fn handle_delete_table(
 
 pub(super) fn handle_table_directory(
     consensus: &ConsensusEngine,
-    peer_role: Option<PeerRole>,
+    peer_role: PeerRole,
     req: TableDirectoryRequest,
 ) -> ControllerHttpResponse {
     if let Err(err) = consensus.require_readable_quorum() {
@@ -248,10 +247,7 @@ pub(super) fn handle_table_directory(
         Ok(s) => s,
         Err(err) => return error_response(err),
     };
-    if let Some(service) = schema.platform_service()
-        && let Some(role) = peer_role
-        && let Err(err) = authorize_platform_table_peer(role, service, &schema.name, false)
-    {
+    if let Err(err) = authorize_table_schema_peer(peer_role, &schema, false) {
         return error_response(err);
     }
     match consensus.store().get_partition_directory(schema.id) {
