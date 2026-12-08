@@ -2184,3 +2184,177 @@ async fn bounded_working_set_cold_open_demand_paging_and_fifo_order() {
     let expected: Vec<String> = (0..40).map(|i| format!("fifo-{i:03}")).collect();
     assert_eq!(received_order, expected);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn send_message_batch_zero_clone_preserves_large_payloads_partial_errors_and_fifo_dedup() {
+    let dir = tempfile::tempdir().unwrap();
+    let slab = TestSlab::new();
+    let (_store, eng) = open_harness(&dir, slab, 60);
+
+    // 1. Standard queue: large payloads + message/system attributes + partial per-entry failure.
+    let std_q = eng
+        .create_queue(&CreateQueueReq {
+            queue_name: "batch-zero-clone-std".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let large_body = "x".repeat(48 * 1024);
+    let mut attrs = BTreeMap::new();
+    attrs.insert(
+        "trace-id".into(),
+        SqsMessageAttributeValue {
+            data_type: "String".into(),
+            string_value: Some("tr-674".into()),
+            ..Default::default()
+        },
+    );
+    let mut sys_attrs = BTreeMap::new();
+    sys_attrs.insert(
+        "AWSTraceHeader".into(),
+        SqsMessageAttributeValue {
+            data_type: "String".into(),
+            string_value: Some("Root=1-674-abc".into()),
+            ..Default::default()
+        },
+    );
+
+    let batch_resp = eng
+        .send_message_batch(&SendMessageBatchReq {
+            queue_url: std_q.queue_url.clone(),
+            entries: vec![
+                SendMessageBatchEntry {
+                    id: "ok-large".into(),
+                    message_body: large_body.clone(),
+                    delay_seconds: Some(0),
+                    message_attributes: attrs.clone(),
+                    message_system_attributes: sys_attrs.clone(),
+                    ..Default::default()
+                },
+                SendMessageBatchEntry {
+                    id: "bad-delay".into(),
+                    message_body: "invalid".into(),
+                    delay_seconds: Some(901),
+                    ..Default::default()
+                },
+                SendMessageBatchEntry {
+                    id: "ok-small".into(),
+                    message_body: "small-payload".into(),
+                    ..Default::default()
+                },
+            ],
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(batch_resp.successful.len(), 2);
+    assert_eq!(batch_resp.failed.len(), 1);
+    assert_eq!(batch_resp.failed[0].id, "bad-delay");
+    assert!(batch_resp.failed[0].sender_fault);
+    let large_ok = batch_resp
+        .successful
+        .iter()
+        .find(|e| e.id == "ok-large")
+        .expect("ok-large entry");
+    assert!(large_ok.md5_of_message_attributes.is_some());
+    assert!(large_ok.md5_of_message_system_attributes.is_some());
+
+    let mut received = Vec::new();
+    for _ in 0..4 {
+        let r = eng
+            .receive_message(&ReceiveMessageReq {
+                queue_url: std_q.queue_url.clone(),
+                max_number_of_messages: Some(10),
+                message_attribute_names: vec!["All".into()],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        if r.messages.is_empty() {
+            break;
+        }
+        received.extend(r.messages);
+    }
+    assert_eq!(received.len(), 2);
+    let large_msg = received
+        .iter()
+        .find(|m| m.message_id == large_ok.message_id)
+        .expect("received large message");
+    assert_eq!(large_msg.body, large_body);
+    assert_eq!(large_msg.message_attributes, attrs);
+
+    // 2. Duplicate batch entry IDs must still fail closed with BatchEntryIdsNotDistinct.
+    let dup_id_err = eng
+        .send_message_batch(&SendMessageBatchReq {
+            queue_url: std_q.queue_url.clone(),
+            entries: vec![
+                SendMessageBatchEntry {
+                    id: "dup".into(),
+                    message_body: "a".into(),
+                    ..Default::default()
+                },
+                SendMessageBatchEntry {
+                    id: "dup".into(),
+                    message_body: "b".into(),
+                    ..Default::default()
+                },
+            ],
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(dup_id_err.code, SqsErrorCode::BatchEntryIdsNotDistinct);
+
+    // 3. FIFO queue: deduplication + missing MessageGroupId partial failure.
+    let mut fifo_attrs = BTreeMap::new();
+    fifo_attrs.insert("FifoQueue".into(), "true".into());
+    let fifo_q = eng
+        .create_queue(&CreateQueueReq {
+            queue_name: "batch-zero-clone.fifo".into(),
+            attributes: fifo_attrs,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let fifo_resp = eng
+        .send_message_batch(&SendMessageBatchReq {
+            queue_url: fifo_q.queue_url.clone(),
+            entries: vec![
+                SendMessageBatchEntry {
+                    id: "f1".into(),
+                    message_body: "first".into(),
+                    message_group_id: Some("grp-1".into()),
+                    message_deduplication_id: Some("dedup-1".into()),
+                    ..Default::default()
+                },
+                SendMessageBatchEntry {
+                    id: "f2-dup".into(),
+                    message_body: "first-duplicate".into(),
+                    message_group_id: Some("grp-1".into()),
+                    message_deduplication_id: Some("dedup-1".into()),
+                    ..Default::default()
+                },
+                SendMessageBatchEntry {
+                    id: "f3-missing-group".into(),
+                    message_body: "no-group".into(),
+                    message_deduplication_id: Some("dedup-3".into()),
+                    ..Default::default()
+                },
+            ],
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(fifo_resp.successful.len(), 2);
+    assert_eq!(fifo_resp.failed.len(), 1);
+    assert_eq!(fifo_resp.failed[0].id, "f3-missing-group");
+    assert_eq!(
+        fifo_resp.successful[0].message_id,
+        fifo_resp.successful[1].message_id
+    );
+    assert_eq!(
+        fifo_resp.successful[0].sequence_number,
+        fifo_resp.successful[1].sequence_number
+    );
+}

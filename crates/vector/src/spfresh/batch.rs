@@ -274,11 +274,7 @@ fn prepare_batch_queries(
         }
         q_states.push(QueryState {
             query_norm_sq: simd::dot_f32(q.query, q.query),
-            candidate_cap: q
-                .params
-                .k
-                .saturating_mul(q.params.oversample)
-                .max(q.params.k),
+            candidate_cap: super::search::bounded_candidate_cap(q.params.k, q.params.oversample),
             probed_lists: 0,
             stats: CascadeStats::default(),
             prepared,
@@ -469,12 +465,21 @@ where
             results.push((Vec::new(), st.probed_lists, st.stats));
             continue;
         }
+        let batch_cap = super::search::prepare_rerank_buffers(
+            &mut rerank_targets,
+            &mut rerank_vecs,
+            st.dedup_map.len(),
+            st.candidate_cap,
+            q.params.k,
+            ctx.dir.config.dim,
+        )?;
         let rerank_ctx = RerankContext {
             dir: ctx.dir,
             query: q.query,
             query_norm_sq: st.query_norm_sq,
             k: q.params.k,
             candidate_cap: st.candidate_cap,
+            max_batch_targets: batch_cap,
             rabitq4: ctx.rabitq4,
             shared_prepared: &st.prepared,
             loaded_lists: ctx.loaded_lists,
