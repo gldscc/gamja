@@ -75,6 +75,28 @@ impl AutopilotService {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn new_with_durability_for_test(
+        config: AutopilotConfig,
+        backend: Arc<dyn AutopilotRuntimeBackend>,
+        store: Arc<PlatformTableAutopilotStore>,
+    ) -> Result<Self> {
+        let llm_enabled = config.is_llm_enabled();
+        let engine = AutopilotEngine::with_durability(
+            config,
+            backend.clone(),
+            store as Arc<dyn AutopilotDurabilityPort>,
+        )
+        .map_err(Error::backend)?;
+        let initial_snapshot = Arc::new(AutopilotReadSnapshot::from_engine(&engine));
+        Ok(Self {
+            backend,
+            engine: Mutex::new(engine),
+            read_snapshot: ArcSwap::new(initial_snapshot),
+            metrics: AutopilotMetrics::new(llm_enabled),
+        })
+    }
+
     pub(crate) async fn reload_state_snapshot(&self) -> Result<()> {
         let mut engine = self.engine.lock().await;
         engine.reload_from_durability().map_err(Error::backend)?;
