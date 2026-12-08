@@ -476,6 +476,15 @@ impl IncrementalBackupEngine {
         }
 
         let mut chunk_buf = Vec::new();
+        // Preflight-verify every object's extents, chunks, byte length, and whole-object BLAKE3
+        // using the single bounded `chunk_buf` before invoking `on_object` for any object so a
+        // later object's corruption can never leave earlier restored outputs published.
+        for obj in &target_manifest.objects {
+            let mut preflight =
+                RestoredObjectStream::new(obj, &bundle_files, &chunk_locations, &mut chunk_buf);
+            preflight.write_to(&mut std::io::sink())?;
+        }
+
         let mut restored_bytes = 0u64;
         for obj in &target_manifest.objects {
             let meta = RestoredObjectMeta {

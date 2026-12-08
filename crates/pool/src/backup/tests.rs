@@ -108,7 +108,8 @@ fn incremental_backup_dedups_delta_verifies_and_fails_closed_on_corruption() -> 
     ] {
         let mut restored_payload = Vec::new();
         let r = engine.restore_pitr(PitrTarget::TimestampMs(ts), |_meta, stream| {
-            restored_payload = stream.read_to_vec()?;
+            restored_payload.clear();
+            stream.write_to(&mut restored_payload)?;
             Ok(())
         })?;
         assert_eq!(
@@ -351,5 +352,59 @@ fn streaming_backup_and_restore_bound_peak_payload_memory_across_many_objects() 
         ),
         Err(Error::InvalidArgument(_))
     ));
+    Ok(())
+}
+
+#[test]
+fn restore_pitr_preflights_all_objects_before_delivering_any_output() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let engine = IncrementalBackupEngine::open(dir.path(), 1024)?;
+    engine.create_backup(
+        "snap-corrupt-later",
+        None,
+        5_000,
+        [
+            Ok(BackupObjectInput::from_bytes(
+                1,
+                "a-first.bin",
+                1,
+                vec![0x11; 2048],
+            )),
+            Ok(BackupObjectInput::from_bytes(
+                1,
+                "b-second.bin",
+                1,
+                vec![0x22; 2048],
+            )),
+        ],
+    )?;
+
+    // Re-seal the manifest with a corrupted content digest on the second object while keeping
+    // the bundle and first object intact.
+    let manifest_path = engine
+        .snapshot_dir("snap-corrupt-later")
+        .join("manifest.json");
+    let mut manifest: BackupManifest = serde_json::from_slice(&fs::read(&manifest_path)?).unwrap();
+    manifest.objects[1].content_blake3_hex = "0".repeat(64);
+    manifest.seal()?;
+    fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )?;
+
+    let mut delivered = 0usize;
+    let res = engine.restore_pitr(
+        PitrTarget::SnapshotId("snap-corrupt-later".into()),
+        |_meta, stream| {
+            delivered += 1;
+            stream.write_to(&mut std::io::sink())?;
+            Ok(())
+        },
+    );
+    assert!(matches!(res, Err(Error::Corruption(_))));
+    assert_eq!(
+        delivered, 0,
+        "callback must not run when any later object in the snapshot fails verification"
+    );
     Ok(())
 }

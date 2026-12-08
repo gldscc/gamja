@@ -555,4 +555,75 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn cli_restore_leaves_existing_files_untouched_when_later_object_fails_verification()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let input_dir = dir.path().join("input");
+        let backup_dir = dir.path().join("backup");
+        let out_dir = dir.path().join("restored");
+        fs::create_dir_all(&input_dir)?;
+        fs::create_dir_all(&out_dir)?;
+
+        fs::write(input_dir.join("01-first.bin"), vec![0xAAu8; 2048])?;
+        fs::write(input_dir.join("02-second.bin"), vec![0xBBu8; 2048])?;
+
+        // Pre-existing destination file for the first object must survive a failed restore.
+        let existing_first = out_dir.join("01-first.bin");
+        fs::write(&existing_first, b"pre-existing-untouched-content")?;
+
+        let os = |s: &str| OsString::from(s);
+        cmd_backup_run(
+            &[
+                os("--backup-dir"),
+                backup_dir.as_os_str().to_owned(),
+                os("--snapshot-id"),
+                os("snap-bad-second"),
+                os("--input"),
+                input_dir.as_os_str().to_owned(),
+                os("--block-size"),
+                os("1024"),
+            ],
+            OutputFormat::Json,
+        )?;
+
+        // Corrupt the second object's whole-object digest and re-seal the manifest checksum so
+        // the manifest and bundle pass initial checks, isolating per-object verification failure.
+        let manifest_path = backup_dir
+            .join("snapshots")
+            .join("snap-bad-second")
+            .join("manifest.json");
+        let mut manifest: pool::BackupManifest =
+            serde_json::from_slice(&fs::read(&manifest_path)?).unwrap();
+        manifest.objects[1].content_blake3_hex = "f".repeat(64);
+        manifest.manifest_checksum_hex.clear();
+        let canonical = serde_json::to_vec(&manifest).unwrap();
+        manifest.manifest_checksum_hex =
+            model::hex::encode(&model::ChunkId::from_bytes(&canonical).0);
+        fs::write(
+            &manifest_path,
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )?;
+
+        let res = cmd_backup_restore(
+            &[
+                os("--backup-dir"),
+                backup_dir.as_os_str().to_owned(),
+                os("--snapshot-id"),
+                os("snap-bad-second"),
+                os("--out"),
+                out_dir.as_os_str().to_owned(),
+            ],
+            OutputFormat::Json,
+        );
+        assert!(matches!(res, Err(Error::Corruption(_))));
+        assert_eq!(
+            fs::read(&existing_first)?,
+            b"pre-existing-untouched-content",
+            "failed restore must not overwrite pre-existing destination files"
+        );
+        assert!(!out_dir.join("02-second.bin").exists());
+        Ok(())
+    }
 }

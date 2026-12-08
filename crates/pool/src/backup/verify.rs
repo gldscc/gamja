@@ -109,16 +109,6 @@ impl<'a> RestoredObjectStream<'a> {
         self.verified = true;
         Ok(expected_offset)
     }
-
-    /// Consume and verify the object into an in-memory buffer.
-    pub fn read_to_vec(&mut self) -> Result<Vec<u8>> {
-        let cap = usize::try_from(self.obj.total_bytes).map_err(|_| {
-            Error::InvalidArgument("restored object size exceeds address space".into())
-        })?;
-        let mut out = Vec::with_capacity(cap);
-        self.write_to(&mut out)?;
-        Ok(out)
-    }
 }
 
 impl IncrementalBackupEngine {

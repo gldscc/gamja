@@ -104,7 +104,9 @@ fn incremental_backup_chain_from_pool_objects_pitr_and_manifest_tamper_fail_clos
     let mut restored_payloads = Vec::new();
     let restored = engine
         .restore_pitr(PitrTarget::TimestampMs(25_000), |_meta, stream| {
-            restored_payloads.push(stream.read_to_vec()?);
+            let mut buf = Vec::new();
+            stream.write_to(&mut buf)?;
+            restored_payloads.push(buf);
             Ok(())
         })
         .unwrap();
