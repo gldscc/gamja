@@ -17,5 +17,8 @@ rustix = { workspace = true, features = ["fs"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { workspace = true, features = ["thread", "time"] }
 
+[dev-dependencies]
+tempfile.workspace = true
+
 [lints]
 workspace = true

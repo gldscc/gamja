@@ -112,6 +112,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "streaming",
+ "tempfile",
  "tokio",
  "transport",
  "url",
@@ -2323,6 +2324,7 @@ dependencies = [
  "parking_lot 0.13.0",
  "rustix 1.1.6",
  "sha2",
+ "tempfile",
 ]
 
 [[package]]
