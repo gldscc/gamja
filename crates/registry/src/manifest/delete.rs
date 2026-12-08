@@ -63,10 +63,10 @@ fn remove_digest(state: &State, repo: &str, digest: &str, expected: Option<&str>
 }
 
 #[derive(Serialize, Deserialize)]
-pub(super) struct Orphan {
-    pub(super) repo: String,
-    pub(super) digest: String,
-    pub(super) key: String,
+pub(crate) struct Orphan {
+    pub(crate) repo: String,
+    pub(crate) digest: String,
+    pub(crate) key: String,
 }
 
 pub(crate) fn cleanup(state: &State, limit: usize) -> Result<()> {

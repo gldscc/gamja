@@ -59,6 +59,9 @@ pub(super) async fn route(
     request: Request<Incoming>,
     peer: IpAddr,
 ) -> Result<Reply> {
+    if let Some(action) = crate::ecr::extract_target_action(&request) {
+        return Ok(crate::ecr::handle(gateway, &action, request, peer).await);
+    }
     let route = parse(request.uri().path())?;
     let fields = query(request.uri().query())?;
     let (parts, body) = request.into_parts();

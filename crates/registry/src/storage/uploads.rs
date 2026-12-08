@@ -1,7 +1,7 @@
 use super::{
     encoded, extract_val, map_table_err,
     quota_stripes::{transact_with_upload_slot_dec, transact_with_upload_slot_inc},
-    repos::repo_marker_item,
+    repos::repo_marker_item_preserving,
     rev_cond,
 };
 use crate::{
@@ -209,7 +209,7 @@ pub(crate) fn create_upload_tx(
         },
         TransactWriteAction::Put {
             table_id: repos_id,
-            item: repo_marker_item(&value.repo),
+            item: repo_marker_item_preserving(state, &value.repo)?,
             condition: None,
         },
         TransactWriteAction::Put {
@@ -239,7 +239,7 @@ pub(crate) fn terminal_upload_tx(
         },
         TransactWriteAction::Put {
             table_id: repos_id,
-            item: repo_marker_item(&value.repo),
+            item: repo_marker_item_preserving(state, &value.repo)?,
             condition: None,
         },
     ];
@@ -401,4 +401,59 @@ pub(crate) fn list_uploads_prefix(
         cursor = resp.last_evaluated_key;
     }
     Ok(keys)
+}
+
+/// Streams every `(full_key, item)` under `record_kind` (and optional `item_key` prefix) across
+/// all `QueryReq` pages using `last_evaluated_key` pagination. Zero `ScanReq`s and bounded
+/// per-page memory (`<= MAX_QUERY_LIMIT` rows per page).
+pub(crate) fn for_each_upload_prefix(
+    state: &State,
+    prefix: &str,
+    mut visit: impl FnMut(String, &Item) -> Result<()>,
+) -> Result<()> {
+    let Some(tid) = state.tables.uploads_opt().map_err(map_table_err)? else {
+        return Ok(());
+    };
+    let (kind, sk_prefix) = split_kind_key(prefix);
+    let mut vals = BTreeMap::from([(":k".to_owned(), AttributeValue::S(kind.to_owned()))]);
+    let expression = if sk_prefix.is_empty() {
+        "record_kind = :k".to_owned()
+    } else {
+        vals.insert(":p".to_owned(), AttributeValue::S(sk_prefix.to_owned()));
+        "record_kind = :k AND begins_with(item_key, :p)".to_owned()
+    };
+    let mut cursor = None;
+    loop {
+        let resp = state
+            .tables
+            .client
+            .tables()
+            .query(&QueryReq {
+                table_id: tid,
+                index_name: None,
+                key_condition: KeyCondition {
+                    expression: expression.clone(),
+                    expr_attr_names: BTreeMap::new(),
+                    expr_attr_values: vals.clone(),
+                },
+                filter: None,
+                projection_expr: None,
+                expr_attr_names: BTreeMap::new(),
+                consistent_read: true,
+                scan_index_forward: true,
+                limit: MAX_QUERY_LIMIT,
+                exclusive_start_key: cursor,
+            })
+            .map_err(map_table_err)?;
+        for item in &resp.items {
+            if let Some(AttributeValue::S(sk)) = item.get("item_key") {
+                visit(format!("{kind}/{sk}"), item)?;
+            }
+        }
+        if resp.last_evaluated_key.is_none() {
+            break;
+        }
+        cursor = resp.last_evaluated_key;
+    }
+    Ok(())
 }

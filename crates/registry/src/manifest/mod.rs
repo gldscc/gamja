@@ -11,7 +11,8 @@ use crate::{
 use model::ChunkId;
 use serde::{Deserialize, Serialize};
 
-pub(crate) use delete::{cleanup, remove};
+pub(crate) use delete::{Orphan, cleanup, remove};
+pub(crate) use put::{CommitError, commit_manifest};
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Record {
@@ -23,6 +24,8 @@ pub(crate) struct Record {
     pub subject: Option<String>,
     pub artifact_type: Option<String>,
     pub annotations: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub pushed_at_secs: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -57,6 +60,30 @@ pub(crate) fn resolve(state: &State, repo: &str, reference: &str) -> Result<Reco
         ));
     }
     Ok(record)
+}
+
+pub(crate) fn read_bytes(state: &State, record: &Record) -> Result<Vec<u8>> {
+    let max_bytes = state.config.max_manifest_bytes as u64;
+    if record.size > max_bytes {
+        return Err(Error::new(413, "SIZE_INVALID", "manifest too large"));
+    }
+    let object = state
+        .objects
+        .head_object(state.config.dataset, &record.key)
+        .map_err(|err| match err {
+            model::Error::NotFound => {
+                Error::new(404, "MANIFEST_UNKNOWN", "manifest content missing")
+            }
+            other => other.into(),
+        })?;
+    if object.size != record.size {
+        return Err(Error::new(500, "UNKNOWN", "manifest size mismatch"));
+    }
+    let mut bytes = Vec::with_capacity(object.size as usize);
+    state
+        .objects
+        .get_range(&object, 0, object.size, &mut bytes)?;
+    Ok(bytes)
 }
 
 pub(crate) async fn handle(

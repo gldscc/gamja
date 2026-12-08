@@ -1,0 +1,327 @@
+//! AWS ECR JSON 1.1 protocol adapter backed directly by `crates/registry` storage.
+pub mod errors;
+mod ops;
+pub mod types;
+
+pub use crate::storage::{ImageTagMutability, RepoRecord};
+pub use errors::{ECR_CONTENT_TYPE, EcrError, EcrErrorCode};
+pub use types::{
+    AuthorizationData, EcrImage, EcrRepository, ImageDetail, ImageFailure, ImageIdentifier, Layer,
+    LayerFailure,
+};
+
+use crate::{Action, server::Gateway, wire::Reply};
+use hyper::{Request, body::Body as _, body::Incoming};
+use serde::{Serialize, de::DeserializeOwned};
+use std::{net::IpAddr, sync::Arc};
+use types::{
+    BatchCheckLayerAvailabilityReq, BatchDeleteImageReq, BatchGetImageReq, CreateRepositoryReq,
+    DeleteRepositoryReq, DescribeImagesReq, DescribeRepositoriesReq, GetAuthorizationTokenReq,
+    GetAuthorizationTokenResp, ListImagesReq, PutImageReq,
+};
+
+pub const ECR_TARGET_PREFIX: &str = "AmazonEC2ContainerRegistry_V20150921.";
+
+/// Request-scoped ECR context injected by the gateway boundary so `crates/registry`
+/// stays free of `auth`/`gateway-kit` dependencies and hardcoded ARN formatting.
+pub trait EcrRequestContext: Send + Sync {
+    fn registry_id(&self) -> &str;
+    fn repository_uri(&self, repo: &str) -> String;
+    fn repository_arn(&self, repo: &str) -> String;
+}
+
+/// Combined hexagonal port injected into [`crate::Config`] / [`crate::Gateway`] to enable
+/// custom ECR context formatting and `GetAuthorizationToken` minting.
+#[async_trait::async_trait]
+pub trait EcrHook: Send + Sync {
+    fn context(&self, headers: &http::HeaderMap) -> Arc<dyn EcrRequestContext>;
+
+    async fn get_authorization_token(
+        &self,
+        _peer: IpAddr,
+        _headers: &http::HeaderMap,
+        _registry_ids: Option<&[String]>,
+    ) -> Result<Vec<AuthorizationData>, EcrError> {
+        Err(EcrError::access_denied(
+            "GetAuthorizationToken is not configured on this registry endpoint",
+        ))
+    }
+}
+
+struct DefaultEcrContext {
+    host: String,
+}
+
+impl DefaultEcrContext {
+    fn from_headers(headers: &http::HeaderMap) -> Self {
+        let host = headers
+            .get("host")
+            .and_then(|v| v.to_str().ok())
+            .filter(|v| !v.is_empty())
+            .unwrap_or("localhost")
+            .to_owned();
+        Self { host }
+    }
+}
+
+impl EcrRequestContext for DefaultEcrContext {
+    fn registry_id(&self) -> &str {
+        "000000000000"
+    }
+
+    fn repository_uri(&self, repo: &str) -> String {
+        format!("{}/{repo}", self.host)
+    }
+
+    fn repository_arn(&self, repo: &str) -> String {
+        format!("gamja:ecr:local:{}:repository/{repo}", self.registry_id())
+    }
+}
+
+pub(crate) fn extract_target_action(request: &Request<Incoming>) -> Option<String> {
+    if request.method() != http::Method::POST || request.uri().path() != "/" {
+        return None;
+    }
+    let header = request.headers().get("x-amz-target")?.to_str().ok()?;
+    let action = header.strip_prefix(ECR_TARGET_PREFIX)?;
+    if action.is_empty() {
+        return None;
+    }
+    Some(action.to_owned())
+}
+
+pub(crate) async fn handle(
+    gateway: &Gateway,
+    action: &str,
+    request: Request<Incoming>,
+    peer: IpAddr,
+) -> Reply {
+    match dispatch(gateway, action, request, peer).await {
+        Ok(reply) => reply,
+        Err(err) => err.response(),
+    }
+}
+
+async fn authorize_ecr(
+    gateway: &Gateway,
+    peer: IpAddr,
+    headers: &http::HeaderMap,
+    repo: Option<&str>,
+    action: Action,
+) -> Result<(), EcrError> {
+    let authorizer = gateway.state.authorizer().map_err(EcrError::from)?;
+    match authorizer.authorize(peer, headers, repo, action).await {
+        Ok(Some(principal)) if !principal.is_empty() && principal.len() <= 256 => Ok(()),
+        Ok(_) => Err(EcrError::unrecognized_client(
+            "registry authentication required",
+        )),
+        Err(_) => Err(EcrError::access_denied("registry access denied")),
+    }
+}
+
+fn decode_body<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, EcrError> {
+    let payload = if bytes.is_empty() { b"{}" } else { bytes };
+    serde_json::from_slice(payload)
+        .map_err(|err| EcrError::invalid_parameter(format!("invalid JSON request body: {err}")))
+}
+
+fn json_reply(value: &impl Serialize) -> Result<Reply, EcrError> {
+    let bytes = serde_json::to_vec(value)
+        .map_err(|_| EcrError::server("failed to serialize ECR response"))?;
+    Ok(errors::ecr_reply(200, bytes))
+}
+
+async fn dispatch(
+    gateway: &Gateway,
+    action: &str,
+    request: Request<Incoming>,
+    peer: IpAddr,
+) -> Result<Reply, EcrError> {
+    let (parts, body) = request.into_parts();
+    let headers = parts.headers;
+
+    // Fail closed before reading request body.
+    authorize_ecr(gateway, peer, &headers, None, Action::Discover).await?;
+
+    let max_bytes = gateway.state.config.max_manifest_bytes;
+    let upper = body.size_hint().upper().unwrap_or(max_bytes as u64);
+    if upper > max_bytes as u64 {
+        return Err(EcrError::limit_exceeded("ECR request body exceeds limit"));
+    }
+    let charge = (upper as usize * 4)
+        .saturating_add(65536)
+        .min(max_bytes * 4);
+    let _memory = gateway.json_memory_size(charge).await?;
+    let bytes = crate::server::manifest_bytes(body, max_bytes).await?;
+
+    let ctx: Arc<dyn EcrRequestContext> = match gateway.state.config.ecr_hook.as_ref() {
+        Some(hook) => hook.context(&headers),
+        None => Arc::new(DefaultEcrContext::from_headers(&headers)),
+    };
+
+    match action {
+        "CreateRepository" => {
+            let req: CreateRepositoryReq = decode_body(&bytes)?;
+            authorize_ecr(
+                gateway,
+                peer,
+                &headers,
+                Some(&req.repository_name),
+                Action::Push,
+            )
+            .await?;
+            let resp = run_ecr_work(gateway, move |state| {
+                ops::create_repository(&state, ctx.as_ref(), req)
+            })
+            .await?;
+            json_reply(&resp)
+        }
+        "DescribeRepositories" => {
+            let req: DescribeRepositoriesReq = decode_body(&bytes)?;
+            if let Some(names) = req.repository_names.as_ref().filter(|v| !v.is_empty()) {
+                for name in names {
+                    authorize_ecr(gateway, peer, &headers, Some(name), Action::Pull).await?;
+                }
+            } else {
+                authorize_ecr(gateway, peer, &headers, None, Action::Catalog).await?;
+            }
+            let resp = run_ecr_work(gateway, move |state| {
+                ops::describe_repositories(&state, ctx.as_ref(), req)
+            })
+            .await?;
+            json_reply(&resp)
+        }
+        "DeleteRepository" => {
+            let req: DeleteRepositoryReq = decode_body(&bytes)?;
+            authorize_ecr(
+                gateway,
+                peer,
+                &headers,
+                Some(&req.repository_name),
+                Action::Delete,
+            )
+            .await?;
+            let resp = run_ecr_work(gateway, move |state| {
+                ops::delete_repository(&state, ctx.as_ref(), req)
+            })
+            .await?;
+            json_reply(&resp)
+        }
+        "ListImages" => {
+            let req: ListImagesReq = decode_body(&bytes)?;
+            authorize_ecr(
+                gateway,
+                peer,
+                &headers,
+                Some(&req.repository_name),
+                Action::Pull,
+            )
+            .await?;
+            let resp = run_ecr_work(gateway, move |state| ops::list_images(&state, req)).await?;
+            json_reply(&resp)
+        }
+        "DescribeImages" => {
+            let req: DescribeImagesReq = decode_body(&bytes)?;
+            authorize_ecr(
+                gateway,
+                peer,
+                &headers,
+                Some(&req.repository_name),
+                Action::Pull,
+            )
+            .await?;
+            let resp = run_ecr_work(gateway, move |state| {
+                ops::describe_images(&state, ctx.as_ref(), req)
+            })
+            .await?;
+            json_reply(&resp)
+        }
+        "BatchGetImage" => {
+            let req: BatchGetImageReq = decode_body(&bytes)?;
+            authorize_ecr(
+                gateway,
+                peer,
+                &headers,
+                Some(&req.repository_name),
+                Action::Pull,
+            )
+            .await?;
+            let resp = run_ecr_work(gateway, move |state| {
+                ops::batch_get_image(&state, ctx.as_ref(), req)
+            })
+            .await?;
+            json_reply(&resp)
+        }
+        "BatchDeleteImage" => {
+            let req: BatchDeleteImageReq = decode_body(&bytes)?;
+            authorize_ecr(
+                gateway,
+                peer,
+                &headers,
+                Some(&req.repository_name),
+                Action::Delete,
+            )
+            .await?;
+            let resp =
+                run_ecr_work(gateway, move |state| ops::batch_delete_image(&state, req)).await?;
+            json_reply(&resp)
+        }
+        "BatchCheckLayerAvailability" => {
+            let req: BatchCheckLayerAvailabilityReq = decode_body(&bytes)?;
+            authorize_ecr(
+                gateway,
+                peer,
+                &headers,
+                Some(&req.repository_name),
+                Action::Pull,
+            )
+            .await?;
+            let resp = run_ecr_work(gateway, move |state| {
+                ops::batch_check_layer_availability(&state, req)
+            })
+            .await?;
+            json_reply(&resp)
+        }
+        "PutImage" => {
+            let req: PutImageReq = decode_body(&bytes)?;
+            authorize_ecr(
+                gateway,
+                peer,
+                &headers,
+                Some(&req.repository_name),
+                Action::Push,
+            )
+            .await?;
+            let resp = run_ecr_work(gateway, move |state| {
+                ops::put_image(&state, ctx.as_ref(), req)
+            })
+            .await?;
+            json_reply(&resp)
+        }
+        "GetAuthorizationToken" => {
+            let req: GetAuthorizationTokenReq = decode_body(&bytes)?;
+            let Some(hook) = gateway.state.config.ecr_hook.as_ref() else {
+                return Err(EcrError::access_denied(
+                    "GetAuthorizationToken is not configured on this registry endpoint",
+                ));
+            };
+            let authorization_data = hook
+                .get_authorization_token(peer, &headers, req.registry_ids.as_deref())
+                .await?;
+            json_reply(&GetAuthorizationTokenResp { authorization_data })
+        }
+        other => Err(EcrError::unsupported_operation(format!(
+            "unsupported ECR operation '{other}'"
+        ))),
+    }
+}
+
+async fn run_ecr_work<T: Send + 'static>(
+    gateway: &Gateway,
+    work: impl FnOnce(Arc<crate::server::State>) -> Result<T, EcrError> + Send + 'static,
+) -> Result<T, EcrError> {
+    gateway
+        .work(move |state| Ok(work(state)))
+        .await
+        .map_err(EcrError::from)?
+}

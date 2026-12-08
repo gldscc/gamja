@@ -71,7 +71,7 @@ async fn native_clone_rejects_bad_digest_recovers_lost_reply_and_blocks_corrupte
     let shared_recs = mem_tables();
     {
         let p = pool(&img);
-        let (srv, objs, recs, ctr) = start_clone(&p, shared_recs.clone(), true).await;
+        let (srv, objs, _recs, ctr) = start_clone(&p, shared_recs.clone(), true).await;
 
         // 1. Wrong digest fails immediately via ingress-recorded SHA-256 (0 bytes downloaded),
         // without quota leak on cancel.
@@ -90,18 +90,19 @@ async fn native_clone_rejects_bad_digest_recovers_lost_reply_and_blocks_corrupte
             (0, 0, 0)
         );
         assert_eq!(srv.del(&path(&loc)).await.status, 204);
-        assert_eq!(ctl(&recs).1 - srv.gateway.leased_spool_bytes(), 0);
+        assert_eq!(srv.gateway.durable_spool_counters().unwrap().1, 0);
 
         // 2. Lost clone reply is not auto-retried and preserves source + quota across reopen.
         let loc = srv.begin("lost").await;
         lost_target = param(&loc, "digest", &digest(&body));
         assert_eq!(srv.put(&lost_target, &body).await.status, 503);
+        let (durable_uploads, durable_bytes) = srv.gateway.durable_spool_counters().unwrap();
         assert_eq!(
             (
                 ctr.clones.load(Ordering::Relaxed),
                 ctr.read_calls.load(Ordering::Relaxed),
-                ctl(&recs).0,
-                ctl(&recs).1 - srv.gateway.leased_spool_bytes(),
+                durable_uploads,
+                durable_bytes,
             ),
             (1, 0, 1, body.len() as u64)
         );
@@ -128,13 +129,7 @@ async fn native_clone_rejects_bad_digest_recovers_lost_reply_and_blocks_corrupte
         ),
         (201, 1, 0, 0)
     );
-    assert_eq!(
-        (
-            ctl(&recs).0,
-            ctl(&recs).1 - srv.gateway.leased_spool_bytes()
-        ),
-        (0, 0)
-    );
+    assert_eq!(srv.gateway.durable_spool_counters().unwrap(), (0, 0));
     assert!(list_upload_keys(&recs, "gc/").is_empty());
     assert!(
         objs.list_objects(DATASET, "upload-data/", None, 128)

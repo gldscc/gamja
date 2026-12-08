@@ -4,6 +4,7 @@ pub mod authentication;
 mod blob;
 pub mod console;
 mod discovery;
+pub mod ecr;
 mod manifest;
 mod server;
 mod storage;

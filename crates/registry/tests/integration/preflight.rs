@@ -219,13 +219,7 @@ async fn preflight_rejects_invalid_headers_without_staging_and_rechecks_concurre
         .await;
     assert_eq!(done.status, 201);
     assert_eq!(ssrv.get(&path(&done.location())).await.body, winner);
-    assert_eq!(
-        (
-            ctl(&srecs).0,
-            ctl(&srecs).1 - ssrv.gateway.leased_spool_bytes()
-        ),
-        (0, 0)
-    );
+    assert_eq!(ssrv.gateway.durable_spool_counters().unwrap(), (0, 0));
     assert!(
         objs.list_objects(DATASET, "upload-data/", None, 128)
             .unwrap()
