@@ -7,8 +7,8 @@ use contracts::table::{
     ConditionExpr, PlatformTableClient, PutItemReq, ReturnValues, TableKey, TransactWriteAction,
     TransactWriteReq,
     platform_specs::{
-        function_aliases_spec, function_event_invoke_configs_spec, function_functions_spec,
-        function_versions_spec,
+        function_aliases_spec, function_event_invoke_configs_spec,
+        function_event_source_mappings_spec, function_functions_spec, function_versions_spec,
     },
 };
 
@@ -34,6 +34,7 @@ pub struct PlatformFunctionMetadataStore {
     pub(super) versions: RowTable,
     pub(super) aliases: RowTable,
     pub(super) event_invoke_configs: RowTable,
+    pub(super) event_source_mappings: RowTable,
 }
 
 pub(super) struct FunctionKey {
@@ -89,6 +90,7 @@ impl PlatformFunctionMetadataStore {
             versions: RowTable::new(&client, function_versions_spec())?,
             aliases: RowTable::new(&client, function_aliases_spec())?,
             event_invoke_configs: RowTable::new(&client, function_event_invoke_configs_spec())?,
+            event_source_mappings: RowTable::new(&client, function_event_source_mappings_spec())?,
             client,
         })
     }

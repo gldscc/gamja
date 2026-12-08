@@ -15,8 +15,9 @@ fn key_attr(name: &str, kind: AttributeType) -> KeyAttribute {
 mod function;
 
 pub use function::{
-    function_aliases_spec, function_event_invoke_configs_spec, function_functions_spec,
-    function_platform_table_specs, function_versions_spec,
+    ESM_BY_POLL_STATE_INDEX, function_aliases_spec, function_event_invoke_configs_spec,
+    function_event_source_mappings_spec, function_functions_spec, function_platform_table_specs,
+    function_versions_spec,
 };
 
 fn spec(

@@ -2,6 +2,7 @@
 
 use super::{
     error::{FunctionError, FunctionResult},
+    esm_router::EsmRoute,
     router::{ClassifiedLambdaRequest, LambdaRoute, RouteAuthorization, classify_request},
     wire::{
         LambdaHttpRequest, LambdaHttpResponse, X_AMZ_EXECUTED_VERSION, X_AMZ_FUNCTION_ERROR,
@@ -195,6 +196,38 @@ where
             OK,
             &service.list_event_invoke_configs(ns, &name, page).await?,
         ),
+        LambdaRoute::EventSourceMapping(esm) => match esm {
+            EsmRoute::Create {
+                source_arn,
+                target,
+                request,
+            } => Response::json(
+                StatusCode::ACCEPTED,
+                &service
+                    .create_event_source_mapping(ns, source_arn, target, request)
+                    .await?,
+            ),
+            EsmRoute::Get(uuid) => {
+                Response::json(OK, &service.get_event_source_mapping(ns, &uuid).await?)
+            }
+            EsmRoute::Update {
+                uuid,
+                target,
+                request,
+            } => Response::json(
+                StatusCode::ACCEPTED,
+                &service
+                    .update_event_source_mapping(ns, &uuid, target, request)
+                    .await?,
+            ),
+            EsmRoute::Delete(uuid) => Response::json(
+                StatusCode::ACCEPTED,
+                &service.delete_event_source_mapping(ns, &uuid).await?,
+            ),
+            EsmRoute::List(filter) => {
+                Response::json(OK, &service.list_event_source_mappings(ns, filter).await?)
+            }
+        },
     }
 }
 

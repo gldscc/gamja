@@ -8,6 +8,7 @@
 
 mod alias;
 mod cleanup;
+mod esm;
 mod event_invoke_config;
 mod invoke;
 mod version;
@@ -415,6 +416,8 @@ where
             .await?;
         if version.is_none() {
             self.runtime.invalidate_credentials(ns, &target.name).await;
+            self.disable_esms_for_deleted_function(ns, &target.name)
+                .await;
         }
         self.try_cleanup(&deleted).await;
         Ok(())

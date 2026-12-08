@@ -4,6 +4,7 @@
 mod children;
 mod cleanup;
 mod code;
+mod esm;
 mod event_invoke_config;
 mod legacy_guard;
 mod metadata;

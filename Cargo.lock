@@ -945,6 +945,7 @@ dependencies = [
  "table",
  "tempfile",
  "tokio",
+ "tokio-util",
  "transport",
  "url",
  "v8",

@@ -6,6 +6,7 @@
 
 use super::{
     error::{FunctionError, FunctionResult},
+    esm_router::{EVENT_SOURCE_MAPPINGS_PREFIX, EsmRoute, parse_esm_route},
     types::{
         CreateAliasRequest, CreateFunctionRequest, InvocationType, LogType, PublishVersionRequest,
         PutFunctionEventInvokeConfigRequest, TagResourceRequest, UpdateAliasRequest,
@@ -137,35 +138,30 @@ pub enum LambdaRoute {
         name: String,
         page: ListPage<String>,
     },
+    EventSourceMapping(EsmRoute),
 }
 
 impl LambdaRoute {
     /// Whether the route commits metadata or bundle changes.
     pub(super) const fn is_mutation(&self) -> bool {
         match self {
-            Self::CreateFunction { .. }
-            | Self::UpdateFunctionCode { .. }
-            | Self::UpdateFunctionConfiguration { .. }
-            | Self::DeleteFunction(_)
-            | Self::PublishVersion { .. }
-            | Self::CreateAlias { .. }
-            | Self::UpdateAlias { .. }
-            | Self::DeleteAlias { .. }
-            | Self::TagResource { .. }
-            | Self::UntagResource { .. }
-            | Self::PutFunctionEventInvokeConfig { .. }
-            | Self::UpdateFunctionEventInvokeConfig { .. }
-            | Self::DeleteFunctionEventInvokeConfig(_) => true,
-            Self::ListFunctions(_)
-            | Self::GetFunction(_)
-            | Self::GetFunctionConfiguration(_)
-            | Self::ListVersionsByFunction { .. }
-            | Self::ListAliases { .. }
-            | Self::GetAlias { .. }
-            | Self::Invoke { .. }
-            | Self::ListTags { .. }
-            | Self::GetFunctionEventInvokeConfig(_)
-            | Self::ListFunctionEventInvokeConfigs { .. } => false,
+            Self::EventSourceMapping(esm) => esm.is_mutation(),
+            other => matches!(
+                other,
+                Self::CreateFunction { .. }
+                    | Self::UpdateFunctionCode { .. }
+                    | Self::UpdateFunctionConfiguration { .. }
+                    | Self::DeleteFunction(_)
+                    | Self::PublishVersion { .. }
+                    | Self::CreateAlias { .. }
+                    | Self::UpdateAlias { .. }
+                    | Self::DeleteAlias { .. }
+                    | Self::TagResource { .. }
+                    | Self::UntagResource { .. }
+                    | Self::PutFunctionEventInvokeConfig { .. }
+                    | Self::UpdateFunctionEventInvokeConfig { .. }
+                    | Self::DeleteFunctionEventInvokeConfig(_)
+            ),
         }
     }
 }
@@ -220,6 +216,8 @@ pub fn classify_request(
         parser.function_route(&segments)?
     } else if let Some(segments) = decode_segments(path, EVENT_INVOKE_FUNCTIONS_PREFIX)? {
         parser.event_invoke_config_route(&segments)?
+    } else if let Some(segments) = decode_segments(path, EVENT_SOURCE_MAPPINGS_PREFIX)? {
+        parse_esm_route(req, &query, region, namespace, &segments)?
     } else if let Some(segments) = decode_segments(path, TAGS_PREFIX)? {
         parser.tag_route(&segments)?
     } else {

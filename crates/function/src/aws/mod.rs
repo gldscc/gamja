@@ -1,6 +1,8 @@
 //! AWS Lambda REST-JSON protocol surface (`2015-03-31` functions, `2017-03-31` tags).
 
 pub mod error;
+pub mod esm_router;
+pub mod esm_types;
 pub mod execute;
 pub mod router;
 pub mod types;

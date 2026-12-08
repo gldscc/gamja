@@ -243,4 +243,9 @@ pub mod lambda {
     pub const UPDATE_FUNCTION_EVENT_INVOKE_CONFIG: &str = "lambda:UpdateFunctionEventInvokeConfig";
     pub const DELETE_FUNCTION_EVENT_INVOKE_CONFIG: &str = "lambda:DeleteFunctionEventInvokeConfig";
     pub const LIST_FUNCTION_EVENT_INVOKE_CONFIGS: &str = "lambda:ListFunctionEventInvokeConfigs";
+    pub const CREATE_EVENT_SOURCE_MAPPING: &str = "lambda:CreateEventSourceMapping";
+    pub const GET_EVENT_SOURCE_MAPPING: &str = "lambda:GetEventSourceMapping";
+    pub const UPDATE_EVENT_SOURCE_MAPPING: &str = "lambda:UpdateEventSourceMapping";
+    pub const DELETE_EVENT_SOURCE_MAPPING: &str = "lambda:DeleteEventSourceMapping";
+    pub const LIST_EVENT_SOURCE_MAPPINGS: &str = "lambda:ListEventSourceMappings";
 }

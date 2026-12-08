@@ -98,7 +98,7 @@ impl PlatformTableEnsurePort for ShardedTables {
                 .position(|entry| entry.name == spec.name)
                 .unwrap();
             tables.extend(
-                self.0[index]
+                self.0[index % SHARD_COUNT]
                     .ensure_platform_tables(&EnsurePlatformTablesRequest {
                         tables: vec![spec.clone()],
                     })?
