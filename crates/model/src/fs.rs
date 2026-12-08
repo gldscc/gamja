@@ -208,10 +208,6 @@ fn is_allowed_os_root_symlink_ancestor(path: &Path) -> bool {
     }
 }
 
-fn is_permission_denied(err: &Error) -> bool {
-    matches!(err, Error::Io(io_err) if io_err.kind() == std::io::ErrorKind::PermissionDenied)
-}
-
 fn create_private_dir_tree<F>(
     dir: &Path,
     not_dir_err: &'static str,
@@ -243,24 +239,21 @@ where
             Component::Normal(_) => {
                 saw_normal = true;
                 let is_leaf = components.peek().is_none();
-                let created = match fs::symlink_metadata(&current) {
+                match fs::symlink_metadata(&current) {
                     Ok(meta) => {
-                        if meta.is_dir()
-                            || (!is_leaf
-                                && meta.file_type().is_symlink()
-                                && is_allowed_os_root_symlink_ancestor(&current))
+                        if !meta.is_dir()
+                            && (is_leaf
+                                || !meta.file_type().is_symlink()
+                                || !is_allowed_os_root_symlink_ancestor(&current))
                         {
-                            false
-                        } else {
                             return Err(Error::InvalidArgument(not_dir_err.into()));
                         }
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                         match create_private_dir_once(&current) {
-                            Ok(()) => true,
+                            Ok(()) => {}
                             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
                                 ensure_existing_dir(&current, not_dir_err)?;
-                                false
                             }
                             Err(err) if err.kind() == std::io::ErrorKind::NotADirectory => {
                                 return Err(Error::InvalidArgument(not_dir_err.into()));
@@ -272,19 +265,9 @@ where
                         return Err(Error::InvalidArgument(not_dir_err.into()));
                     }
                     Err(err) => return Err(err.into()),
-                };
-
-                let parent = parent_dir_for_sync(&current);
-                if created {
-                    sync_dir_fn(parent)?;
-                } else if let Err(err) = sync_dir_fn(parent) {
-                    // Always fail closed on the leaf's parent and any non-permission I/O error;
-                    // only ignore PermissionDenied when syncing an already-existing upper ancestor
-                    // (e.g. a root-owned traverse-only 0711 system directory).
-                    if is_leaf || !is_permission_denied(&err) {
-                        return Err(err);
-                    }
                 }
+
+                sync_dir_fn(parent_dir_for_sync(&current))?;
             }
         }
     }
@@ -874,6 +857,60 @@ mod tests {
         assert_eq!(
             subtree_syncs(&synced),
             vec![dir.path().to_path_buf(), single_leaf_fail]
+        );
+
+        // 4. Ancestor sync PermissionDenied stays actionable across retries until it clears.
+        let perm_parent = dir.path().join("perm-parent");
+        let perm_mid = perm_parent.join("mid");
+        let perm_leaf = perm_mid.join("leaf");
+        synced.clear();
+        let err = create_private_dir_tree(&perm_leaf, "not a dir", |p| {
+            synced.push(p.to_path_buf());
+            if p == perm_parent {
+                return Err(Error::Io(std::io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "injected ancestor permission denied",
+                )));
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        match err {
+            Error::Io(io_err) => assert_eq!(io_err.kind(), ErrorKind::PermissionDenied),
+            other => panic!("expected PermissionDenied, got {other:?}"),
+        }
+        assert!(perm_mid.is_dir());
+        assert!(!perm_leaf.exists());
+
+        // Retry while PermissionDenied persists must still fail (never silently succeed).
+        synced.clear();
+        let retry_err = create_private_dir_tree(&perm_leaf, "not a dir", |p| {
+            synced.push(p.to_path_buf());
+            if p == perm_parent {
+                return Err(Error::Io(std::io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "injected ancestor permission denied",
+                )));
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        match retry_err {
+            Error::Io(io_err) => assert_eq!(io_err.kind(), ErrorKind::PermissionDenied),
+            other => panic!("expected PermissionDenied on retry, got {other:?}"),
+        }
+        assert!(!perm_leaf.exists());
+
+        // Once PermissionDenied clears, retry completes and syncs the full chain durably.
+        synced.clear();
+        create_private_dir_tree(&perm_leaf, "not a dir", |p| {
+            synced.push(p.to_path_buf());
+            Ok(())
+        })?;
+        assert!(perm_leaf.is_dir());
+        assert_eq!(
+            subtree_syncs(&synced),
+            vec![dir.path().to_path_buf(), perm_parent, perm_mid, perm_leaf]
         );
 
         #[cfg(unix)]
