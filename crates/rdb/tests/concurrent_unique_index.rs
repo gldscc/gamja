@@ -15,13 +15,14 @@ use contracts::{
     },
 };
 use model::{Error, Result, cdc::Sketch};
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use rdb::{RdbConfig, RdbEngine, RdbStoreRouter, shard_key_for_database};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::Read,
     path::Path,
     sync::Arc,
+    time::{Duration, Instant},
 };
 use table::engine::TableEngine;
 use tokio::sync::Barrier;
@@ -73,22 +74,80 @@ impl PlatformTableEnsurePort for LocalEnsure {
     }
 }
 
+const SCAN_PAUSE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Bounded one-shot scan-pause gate with RAII release so test failures or panics never hang
+/// a runtime worker thread.
+struct ScanPauseGate {
+    state: Mutex<(bool, bool)>,
+    cvar: Condvar,
+}
+
+impl ScanPauseGate {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new((false, false)),
+            cvar: Condvar::new(),
+        })
+    }
+
+    fn pause_scan(&self) {
+        let mut st = self.state.lock();
+        st.0 = true;
+        self.cvar.notify_all();
+        let deadline = Instant::now() + SCAN_PAUSE_TIMEOUT;
+        while !st.1 {
+            if self.cvar.wait_until(&mut st, deadline).timed_out() {
+                assert!(
+                    st.1,
+                    "timed out waiting for peer to release paused scan after {SCAN_PAUSE_TIMEOUT:?}"
+                );
+            }
+        }
+    }
+
+    fn wait_entered_guarded(self: &Arc<Self>) -> ScanReleaseGuard {
+        let guard = ScanReleaseGuard(Arc::clone(self));
+        let mut st = self.state.lock();
+        let deadline = Instant::now() + SCAN_PAUSE_TIMEOUT;
+        while !st.0 {
+            if self.cvar.wait_until(&mut st, deadline).timed_out() {
+                assert!(
+                    st.0,
+                    "timed out waiting for DML scan to hit TOAST hook after {SCAN_PAUSE_TIMEOUT:?}"
+                );
+            }
+        }
+        guard
+    }
+
+    fn release(&self) {
+        let mut st = self.state.lock();
+        st.1 = true;
+        self.cvar.notify_all();
+    }
+}
+
+struct ScanReleaseGuard(Arc<ScanPauseGate>);
+
+impl Drop for ScanReleaseGuard {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
 #[derive(Default)]
 struct InMemSlab {
     live: Mutex<BTreeMap<u32, (Bytes, usize)>>,
     next_off: Mutex<u32>,
-    /// Optional one-shot barrier pair `(entered_scan, release_scan)` triggered on the next
-    /// `SlabPort::get` call to deterministically force a peer commit between scan and reservation.
-    pause_next_get: Mutex<Option<(Arc<std::sync::Barrier>, Arc<std::sync::Barrier>)>>,
+    /// Optional one-shot bounded pause gate triggered on the next `SlabPort::get` call to
+    /// deterministically force a peer commit between scan and reservation.
+    pause_next_get: Mutex<Option<Arc<ScanPauseGate>>>,
 }
 
 impl InMemSlab {
-    fn arm_pause_next_get(
-        &self,
-        entered: Arc<std::sync::Barrier>,
-        release: Arc<std::sync::Barrier>,
-    ) {
-        *self.pause_next_get.lock() = Some((entered, release));
+    fn arm_pause_next_get(&self, gate: Arc<ScanPauseGate>) {
+        *self.pause_next_get.lock() = Some(gate);
     }
 }
 
@@ -138,10 +197,9 @@ impl SlabPort for InMemSlab {
             .get(&ptr.byte_offset)
             .map(|(b, _)| b.clone())
             .ok_or(Error::NotFound)?;
-        let hook = self.pause_next_get.lock().take();
-        if let Some((entered, release)) = hook {
-            entered.wait();
-            release.wait();
+        let gate = self.pause_next_get.lock().take();
+        if let Some(gate) = gate {
+            gate.pause_scan();
         }
         Ok(bytes)
     }
@@ -615,9 +673,8 @@ async fn stale_update_and_delete_scans_revalidate_after_reserving_row() {
 
     // 1. Stale DELETE scan: peer updates row 1's unique slug and commits between DELETE's scan
     //    and row reservation. DELETE must fail closed (40001) and leave the peer's row & index intact.
-    let del_entered = Arc::new(std::sync::Barrier::new(2));
-    let del_release = Arc::new(std::sync::Barrier::new(2));
-    slab.arm_pause_next_get(Arc::clone(&del_entered), Arc::clone(&del_release));
+    let del_gate = ScanPauseGate::new();
+    slab.arm_pause_next_get(Arc::clone(&del_gate));
 
     let eng_del = Arc::clone(&engine);
     let sess_del = base.clone();
@@ -628,12 +685,14 @@ async fn stale_update_and_delete_scans_revalidate_after_reserving_row() {
     });
 
     // Wait until DELETE has scanned the stale row bytes, then commit a peer unique-key UPDATE.
-    del_entered.wait();
-    engine
-        .execute_statement(&base, "UPDATE docs SET slug = 'new-del' WHERE id = 1", &[])
-        .await
-        .unwrap();
-    del_release.wait();
+    // The RAII guard ensures `del_task` is always released even if the peer UPDATE fails/panics.
+    {
+        let _release_guard = del_gate.wait_entered_guarded();
+        engine
+            .execute_statement(&base, "UPDATE docs SET slug = 'new-del' WHERE id = 1", &[])
+            .await
+            .unwrap();
+    }
 
     let del_err = del_task.await.unwrap().unwrap_err();
     assert_eq!(
@@ -672,9 +731,8 @@ async fn stale_update_and_delete_scans_revalidate_after_reserving_row() {
 
     // 2. Stale UPDATE scan: peer updates row 2's unique slug and commits between UPDATE's scan
     //    and row reservation. UPDATE must fail closed (40001) without overwriting the new slug.
-    let upd_entered = Arc::new(std::sync::Barrier::new(2));
-    let upd_release = Arc::new(std::sync::Barrier::new(2));
-    slab.arm_pause_next_get(Arc::clone(&upd_entered), Arc::clone(&upd_release));
+    let upd_gate = ScanPauseGate::new();
+    slab.arm_pause_next_get(Arc::clone(&upd_gate));
 
     let eng_upd = Arc::clone(&engine);
     let sess_upd = base.clone();
@@ -688,12 +746,13 @@ async fn stale_update_and_delete_scans_revalidate_after_reserving_row() {
             .await
     });
 
-    upd_entered.wait();
-    engine
-        .execute_statement(&base, "UPDATE docs SET slug = 'new-upd' WHERE id = 2", &[])
-        .await
-        .unwrap();
-    upd_release.wait();
+    {
+        let _release_guard = upd_gate.wait_entered_guarded();
+        engine
+            .execute_statement(&base, "UPDATE docs SET slug = 'new-upd' WHERE id = 2", &[])
+            .await
+            .unwrap();
+    }
 
     let upd_err = upd_task.await.unwrap().unwrap_err();
     assert_eq!(
