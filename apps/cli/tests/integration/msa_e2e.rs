@@ -30,7 +30,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
-    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
+    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     sync::{
@@ -133,37 +133,41 @@ impl Drop for ProcessGuard {
 static PORT_MUTEX: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 pub(crate) fn reserve_loopback_addrs(count: usize) -> Vec<SocketAddr> {
+    const RANGE_START: u16 = 20_000;
+    const RANGE_LEN: u16 = 12_000;
     let _g = PORT_MUTEX.lock();
-    let dir = if Path::new("/tmp").is_dir() {
-        PathBuf::from("/tmp")
-    } else {
-        std::env::temp_dir()
-    };
+    // Scope the port-cursor lock to `std::env::temp_dir()` (honoring per-run `TMPDIR`)
+    // instead of a hardcoded `/tmp` lock file.
     let mut f = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(dir.join("gamja-e2e-port-pool.lock"))
+        .open(std::env::temp_dir().join("gamja-cli-e2e-ports.state"))
         .unwrap();
     f.lock().unwrap();
     let mut raw = String::new();
     let _ = (f.seek(SeekFrom::Start(0)), f.read_to_string(&mut raw));
+    let default_start = RANGE_START + ((std::process::id() as u16).wrapping_mul(137) % RANGE_LEN);
     let mut cur = raw
         .trim()
         .parse::<u16>()
         .ok()
-        .filter(|p| (20_000..=31_999).contains(p))
-        .unwrap_or(20_000);
+        .filter(|p| (RANGE_START..RANGE_START + RANGE_LEN).contains(p))
+        .unwrap_or(default_start);
     let (mut held, mut out) = (Vec::with_capacity(count), Vec::with_capacity(count));
-    for _ in 0..=11_999 {
+    for _ in 0..RANGE_LEN {
         if out.len() == count {
             break;
         }
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, cur));
-        cur = if cur >= 31_999 { 20_000 } else { cur + 1 };
-        if let Ok(l) = TcpListener::bind(addr) {
-            held.push(l);
+        cur = if cur + 1 >= RANGE_START + RANGE_LEN {
+            RANGE_START
+        } else {
+            cur + 1
+        };
+        if let (Ok(tcp), Ok(udp)) = (TcpListener::bind(addr), UdpSocket::bind(addr)) {
+            held.push((tcp, udp));
             out.push(addr);
         }
     }

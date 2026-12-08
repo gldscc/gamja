@@ -1,7 +1,7 @@
 //! Real-process `SIGKILL` crash recovery and shared-approval linearizability tests.
 #![allow(clippy::disallowed_methods)]
 
-use super::{ProcessGuard, base_cfg, free_addrs, test_pki};
+use super::{ProcessGuard, base_cfg, bind_ephemeral_listeners, test_pki};
 use contracts::{
     ObjectService,
     block::{Access, Attachment, BlockAdmin, BlockOwner, SECTOR_BYTES, VolumeId},
@@ -69,7 +69,8 @@ fn sigkill_recovery_across_block_files_objects_and_state_on_one_agent() {
             .unwrap();
         blk.grant(VOL_ID, OwnerEpoch(1), att).unwrap();
     }
-    let addr = free_addrs(1)[0];
+    let listener = bind_ephemeral_listeners(1).pop().unwrap();
+    let addr = listener.addr();
     let mut cfg = base_cfg(&img, false);
     cfg.identity.node_id = "sigkill-agent-1".into();
     cfg.network.rpc_bind = addr;
@@ -108,6 +109,7 @@ fn sigkill_recovery_across_block_files_objects_and_state_on_one_agent() {
         b"durable-posix-file-before-sigkill",
     );
 
+    drop(listener);
     let mut p1 = ProcessGuard::spawn(&cfg_p);
     p1.wait_ready(addr, pki.ctrl_tls());
     let blk = pki.block(addr).unwrap();

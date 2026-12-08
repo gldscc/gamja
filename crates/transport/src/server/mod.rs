@@ -23,8 +23,8 @@ pub use config::{
 pub(crate) use config::{PeerConnection, ResponseBody, ServerState};
 pub(crate) use dispatch::{reply_error, response};
 pub use listener::{
-    ServerHandle, start_block, start_block_tls, start_controller_tls, start_multiplex,
-    start_multiplex_tls, start_objects, start_objects_tls,
+    PreboundListener, ServerHandle, start_block, start_block_tls, start_controller_tls,
+    start_multiplex, start_multiplex_tls, start_objects, start_objects_tls,
 };
 #[cfg_attr(not(test), allow(unused_imports))]
 pub(crate) use listener::{start_control, start_replication_server};

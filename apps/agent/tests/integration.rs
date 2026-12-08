@@ -48,7 +48,6 @@ use contracts::{
 };
 use gamja_agent::{AgentConfig, AgentNode};
 use model::{DatasetId, Error, ObjectCondition, Result};
-use parking_lot::Mutex;
 use pki::{
     CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, PeerRole, generate_keypair_and_pop, now_secs,
 };
@@ -56,10 +55,9 @@ use placement::{MediaClass, TierRole, default_primary_affinity, replication::Rep
 use serde::de::DeserializeOwned;
 use std::{
     collections::BTreeMap,
-    fs::OpenOptions,
-    io::{Read, Seek, SeekFrom, Write},
-    net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream},
-    path::{Path, PathBuf},
+    io::{Read, Write},
+    net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream},
+    path::Path,
     process::{Child, Command, Stdio},
     thread,
     time::{Duration, Instant},
@@ -282,52 +280,10 @@ pub(crate) fn http_get(addr: SocketAddr, path: &str) -> Result<(u16, String)> {
     ))
 }
 
-static PORT_LOCK: Mutex<()> = Mutex::new(());
-
-pub(crate) fn free_addrs(n: usize) -> Vec<SocketAddr> {
-    let _g = PORT_LOCK.lock();
-    let dir = if Path::new("/tmp").is_dir() {
-        PathBuf::from("/tmp")
-    } else {
-        std::env::temp_dir()
-    };
-    let mut f = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(dir.join("gamja-agent-port-pool.lock"))
-        .unwrap();
-    f.lock().unwrap();
-    let mut raw = String::new();
-    let _ = (f.seek(SeekFrom::Start(0)), f.read_to_string(&mut raw));
-    let mut cur = raw
-        .trim()
-        .parse::<u16>()
-        .ok()
-        .filter(|p| (33_000..=39_999).contains(p))
-        .unwrap_or(33_000);
-    let (mut held, mut out) = (Vec::with_capacity(n), Vec::with_capacity(n));
-    for _ in 0..=6_999 {
-        if out.len() == n {
-            break;
-        }
-        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, cur));
-        cur = if cur >= 39_999 { 33_000 } else { cur + 1 };
-        if let Ok(l) = TcpListener::bind(addr) {
-            held.push(l);
-            out.push(addr);
-        }
-    }
-    assert_eq!(out.len(), n);
-    let _ = (
-        f.seek(SeekFrom::Start(0)),
-        f.set_len(0),
-        writeln!(f, "{cur}"),
-        f.flush(),
-    );
-    drop(held);
-    out
+pub(crate) fn bind_ephemeral_listeners(n: usize) -> Vec<transport::PreboundListener> {
+    (0..n)
+        .map(|_| transport::PreboundListener::bind_loopback_ephemeral(true).unwrap())
+        .collect()
 }
 
 pub(crate) fn sign_leaf(
