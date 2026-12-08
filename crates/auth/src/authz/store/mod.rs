@@ -5,6 +5,7 @@
 //! enforces root-authored namespace boundaries & non-root delegation, and refuses startup if
 //! legacy `auth/v1/rbac/policy` or `auth/v1/mapping/*` keys exist.
 
+mod bucket_owner;
 mod entities;
 mod listing;
 

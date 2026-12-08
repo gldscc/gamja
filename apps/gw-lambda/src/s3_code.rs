@@ -285,7 +285,7 @@ mod tests {
         let tables = PlatformTableClient::from_unified(Arc::new(MemTable::new()));
         let authz_store = Arc::new(AuthzStore::new(tables, Default::default()).unwrap());
         authz_store
-            .record_bucket_owner("deploy-bucket", "root")
+            .record_bucket_owner("deploy-bucket", "root", "bkt-unit-1")
             .unwrap();
         let budget = Arc::new(Semaphore::new(16));
         let fetcher = GatewayS3CodeFetcher {

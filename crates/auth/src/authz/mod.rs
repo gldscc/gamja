@@ -28,8 +28,8 @@ pub use store::{
     AUTHZ_EPOCH_KEY, AUTHZ_NS_COUNT_KEY, AuthzStore, decode_authz_epoch, verify_no_legacy_rbac_keys,
 };
 pub use types::{
-    ActorAuthority, AuthzConfig, AuthzRequest, BucketOwnerRecord, CapabilityResult,
-    DEFAULT_DENIAL_EVENT_TTL_SECS, DEFAULT_EFFECTIVE_CACHE_BYTES,
+    ActorAuthority, AuthzConfig, AuthzRequest, BucketOwnerRecord, BucketOwnerState,
+    CapabilityResult, DEFAULT_DENIAL_EVENT_TTL_SECS, DEFAULT_EFFECTIVE_CACHE_BYTES,
     DEFAULT_SECURITY_MAX_STALENESS_SECS, DEFAULT_SESSION_SECS, ExplainResult, LazyResourceContext,
     LazyTagLoader, MAX_ATTACHED_POLICIES, MAX_AUTHZ_RECORD_BYTES, MAX_CAPABILITIES_BATCH,
     MAX_SESSION_SECS, MIN_SESSION_SECS, ManagedPolicyRecord, MutateReply, NamespaceCounts,

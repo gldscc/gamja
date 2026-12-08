@@ -268,7 +268,9 @@ impl Fixture {
                 },
             )
             .unwrap();
-        store.record_bucket_owner(bucket, owner_namespace).unwrap();
+        store
+            .record_bucket_owner(bucket, owner_namespace, &format!("bkt-{bucket}"))
+            .unwrap();
     }
 
     /// Attach a mutable wildcard `s3:GetObject` bucket resource policy authored by
