@@ -410,6 +410,7 @@ pub(super) fn run(args: &Args) -> Result<Vec<BenchMetric>> {
                 revision: 1,
                 slot: 0,
                 read_only: false,
+                creation_token: None,
             }])
         }
         fn create(

@@ -1221,6 +1221,7 @@ dependencies = [
 name = "gamja-gw-lambda"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "auth",
  "base64 0.22.1",
  "bytes",

@@ -347,6 +347,7 @@ impl contracts::containers::Directory for StaticBucketDirectory {
             revision: 1,
             slot: 0,
             read_only: false,
+            creation_token: None,
         }])
     }
 

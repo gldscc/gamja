@@ -420,6 +420,7 @@ mod tests {
             revision: 1,
             slot,
             read_only: false,
+            creation_token: None,
         }
     }
 

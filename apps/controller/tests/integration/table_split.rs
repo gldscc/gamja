@@ -34,6 +34,8 @@ struct TblState {
     pks: Vec<Vec<u8>>,
     synced: Vec<TableId>,
     dropped: Vec<TableId>,
+    find_median_calls: usize,
+    export_calls: usize,
     imported: usize,
     sealed: Vec<SealedRange>,
     purged: Vec<SealedRange>,
@@ -82,9 +84,9 @@ impl TableSplitPort for MockTableAgent {
         start: &[u8],
         end: Option<&[u8]>,
     ) -> Result<Option<Vec<u8>>> {
-        let sorted: Vec<_> = self
-            .0
-            .lock()
+        let mut g = self.0.lock();
+        g.find_median_calls += 1;
+        let sorted: Vec<_> = g
             .pks
             .iter()
             .filter(|k| k.as_slice() >= start && end.is_none_or(|e| k.as_slice() < e))
@@ -95,6 +97,7 @@ impl TableSplitPort for MockTableAgent {
         Ok((sorted.len() >= 2).then(|| sorted[sorted.len() / 2].clone()))
     }
     fn export_range_snapshot(&self, _: TableId, _: &[u8], _: Option<&[u8]>) -> Result<Vec<u8>> {
+        self.0.lock().export_calls += 1;
         Ok(b"MOCKSNAP".to_vec())
     }
     fn export_range_snapshot_page(
@@ -105,6 +108,7 @@ impl TableSplitPort for MockTableAgent {
         after: Option<&[u8]>,
         _: usize,
     ) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+        self.0.lock().export_calls += 1;
         if after.is_none() {
             Ok((b"MOCKSNAP-1".to_vec(), Some(b"cursor-1".to_vec())))
         } else {
@@ -337,6 +341,172 @@ fn table_crud_online_partition_split_rollback_compaction_and_delete() -> Result<
                 .iter()
                 .any(|m| m.0.lock().dropped.contains(&TableId(10)))
     );
+    let _ = (srv1.shutdown(), srv2.shutdown());
+    node.shutdown()
+}
+
+fn platform_spec(name: &str, service: PlatformService) -> EnsurePlatformTableSpec {
+    EnsurePlatformTableSpec {
+        name: name.into(),
+        service,
+        key_schema: KeySchema {
+            partition_key: KeyAttribute {
+                name: "pk".into(),
+                kind: AttributeType::String,
+            },
+            sort_key: None,
+        },
+        lsis: Vec::new(),
+        gsis: Vec::new(),
+        ttl: None,
+    }
+}
+
+#[test]
+fn platform_table_split_enforces_service_ownership_before_agent_rpcs() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (cfg, init) = build_single_node_cluster(dir.path(), "split-platform-authz")?;
+    let seeds = vec![cfg.advertise_addr.clone()];
+    let node = ControllerNode::start(cfg)?;
+    let admin = mk_admin(seeds.clone(), &init)?;
+    let ((m1, srv1), (m2, srv2)) = (
+        spawn_table_agent(&admin, &seeds, "plat-split-agent-1", replica_id(1))?,
+        spawn_table_agent(&admin, &seeds, "plat-split-agent-2", replica_id(2))?,
+    );
+
+    let (_, _, id_vault) = enroll_peer(&admin, &seeds, PeerRole::IdVault, "id-vault-1")?;
+    let (_, _, gw_table) = enroll_peer(&admin, &seeds, PeerRole::GatewayTable, "gw-table-1")?;
+    let (_, _, gw_s3) = enroll_peer(&admin, &seeds, PeerRole::GatewayS3, "gw-s3-1")?;
+    let (_, _, console) = enroll_peer(&admin, &seeds, PeerRole::Console, "console-1")?;
+
+    let idp_tid = id_vault
+        .ensure_platform_tables(&EnsurePlatformTablesRequest {
+            tables: vec![platform_spec("_gamja.idp.users", PlatformService::Idp)],
+        })?
+        .tables[0]
+        .table_id;
+    let s3_tid = gw_s3
+        .ensure_platform_tables(&EnsurePlatformTablesRequest {
+            tables: vec![platform_spec("_gamja.s3.objects_meta", PlatformService::S3)],
+        })?
+        .tables[0]
+        .table_id;
+    let user_created = gw_table.create_table(&CreateTableRequest {
+        schema: sample_schema(77, "tenant_items"),
+        initial_partitions: 1,
+    })?;
+
+    let idp_part = id_vault
+        .table_directory(&TableDirectoryRequest::by_id(idp_tid))?
+        .partitions[0]
+        .id;
+    let s3_part = gw_s3
+        .table_directory(&TableDirectoryRequest::by_id(s3_tid))?
+        .partitions[0]
+        .id;
+    let user_part = user_created.directory.partitions[0].id;
+
+    let synced_baseline = (m1.0.lock().synced.len(), m2.0.lock().synced.len());
+
+    // GatewayTable, GatewayS3 (cross-service), and CliAdmin must all be rejected before any agent RPC.
+    for split_key in [None, Some(b"m".to_vec())] {
+        assert!(matches!(
+            gw_table.split_partition(&SplitPartitionRequest {
+                table_id: idp_tid,
+                partition_id: idp_part,
+                split_key,
+                expected_epoch: Some(1),
+            }),
+            Err(Error::Unauthorized)
+        ));
+    }
+    assert!(matches!(
+        gw_table.split_partition(&SplitPartitionRequest {
+            table_id: s3_tid,
+            partition_id: s3_part,
+            split_key: Some(b"m".to_vec()),
+            expected_epoch: Some(1),
+        }),
+        Err(Error::Unauthorized)
+    ));
+    assert!(matches!(
+        gw_s3.split_partition(&SplitPartitionRequest {
+            table_id: idp_tid,
+            partition_id: idp_part,
+            split_key: Some(b"m".to_vec()),
+            expected_epoch: Some(1),
+        }),
+        Err(Error::Unauthorized)
+    ));
+    assert!(matches!(
+        admin.split_partition(&SplitPartitionRequest {
+            table_id: idp_tid,
+            partition_id: idp_part,
+            split_key: Some(b"m".to_vec()),
+            expected_epoch: Some(1),
+        }),
+        Err(Error::Unauthorized)
+    ));
+
+    // Prove zero agent RPCs and zero directory mutations occurred during rejected requests.
+    for (mock, base_synced) in [(&m1, synced_baseline.0), (&m2, synced_baseline.1)] {
+        let g = mock.0.lock();
+        assert_eq!(g.find_median_calls, 0);
+        assert_eq!(g.export_calls, 0);
+        assert_eq!(g.imported, 0);
+        assert!(g.sealed.is_empty());
+        assert!(g.purged.is_empty());
+        assert_eq!(g.synced.len(), base_synced);
+    }
+    assert_eq!(
+        id_vault
+            .table_directory(&TableDirectoryRequest::by_id(idp_tid))?
+            .epoch,
+        1
+    );
+    assert_eq!(
+        gw_s3
+            .table_directory(&TableDirectoryRequest::by_id(s3_tid))?
+            .epoch,
+        1
+    );
+
+    // Authorized user-table split by GatewayTable continues to work.
+    let user_split = gw_table.split_partition(&SplitPartitionRequest {
+        table_id: user_created.schema.id,
+        partition_id: user_part,
+        split_key: Some(b"m".to_vec()),
+        expected_epoch: Some(1),
+    })?;
+    user_split.directory.validate()?;
+    assert_eq!(user_split.epoch, 2);
+    assert_eq!(user_split.directory.partitions.len(), 2);
+
+    // Permitted platform-owner splits continue to work (GatewayS3 -> S3 table, Console -> Idp table).
+    let s3_split = gw_s3.split_partition(&SplitPartitionRequest {
+        table_id: s3_tid,
+        partition_id: s3_part,
+        split_key: Some(b"m".to_vec()),
+        expected_epoch: Some(1),
+    })?;
+    s3_split.directory.validate()?;
+    assert_eq!(s3_split.epoch, 2);
+    assert_eq!(s3_split.directory.partitions.len(), 2);
+    assert_ne!(
+        s3_split.lower_partition.group_id,
+        s3_split.upper_partition.group_id
+    );
+
+    let idp_split = console.split_partition(&SplitPartitionRequest {
+        table_id: idp_tid,
+        partition_id: idp_part,
+        split_key: Some(b"m".to_vec()),
+        expected_epoch: Some(1),
+    })?;
+    idp_split.directory.validate()?;
+    assert_eq!(idp_split.epoch, 2);
+    assert_eq!(idp_split.directory.partitions.len(), 2);
+
     let _ = (srv1.shutdown(), srv2.shutdown());
     node.shutdown()
 }

@@ -272,6 +272,9 @@ pub(super) fn validate_create(r: &Create) -> Result<()> {
         || name.starts_with('-')
         || name.ends_with('-')
         || r.mode.is_some_and(|m| m > 0o777)
+        || r.creation_token
+            .as_deref()
+            .is_some_and(|t| t.is_empty() || t.len() > 128 || t.chars().any(char::is_control))
         || (r.kind == Kind::Bucket
             && (r.read_only || r.uid.is_some() || r.gid.is_some() || r.mode.is_some()))
     {

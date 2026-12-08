@@ -122,6 +122,7 @@ fn sigkill_recovery_across_block_files_objects_and_state_on_one_agent() {
             uid: None,
             gid: None,
             mode: None,
+            creation_token: None,
         })
         .unwrap();
     let oinfo = pki

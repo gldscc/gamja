@@ -15,5 +15,7 @@ mod event_invoke_config;
 mod functions;
 #[path = "aws_contract/invoke.rs"]
 mod invoke;
+#[path = "aws_contract/s3_code.rs"]
+mod s3_code;
 #[path = "aws_contract/support.rs"]
 mod support;

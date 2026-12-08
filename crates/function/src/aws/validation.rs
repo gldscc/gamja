@@ -7,7 +7,10 @@ use super::{
 use crate::{ports::RuntimePolicyConfig, record::VersionRef};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
-use contracts::authz::{canonical_role_key, normalize_account_to_namespace, parse_arn};
+use contracts::{
+    authz::{canonical_role_key, normalize_account_to_namespace, parse_arn},
+    validation::{validate_bucket_name, validate_object_key},
+};
 use std::{collections::BTreeMap, fmt};
 
 /// Maximum decoded ZIP bundle accepted by direct upload.
@@ -317,28 +320,81 @@ pub fn validate_tags(tags: &BTreeMap<String, String>) -> LambdaResult<()> {
     Ok(())
 }
 
-/// Decode a base64 `ZipFile`, rejecting oversized input before it is decoded.
-pub fn decode_zip_file(encoded: &str) -> LambdaResult<Bytes> {
-    let too_large = || {
-        LambdaError::RequestTooLarge(format!(
+/// Validated deployment code source from `CreateFunction` or `UpdateFunctionCode`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CodeSource {
+    ZipFile(String),
+    S3Object { bucket: String, key: String },
+}
+
+/// Validate mutual exclusivity and constraints for `ZipFile` vs. `S3Bucket` + `S3Key`.
+pub fn validate_code_source(
+    zip_file: Option<String>,
+    s3_bucket: Option<String>,
+    s3_key: Option<String>,
+    s3_object_version: Option<String>,
+) -> LambdaResult<CodeSource> {
+    if let Some(version) = s3_object_version.as_deref()
+        && version != "null"
+    {
+        return Err(LambdaError::invalid(
+            "S3ObjectVersion is not supported because S3 object versioning is not enabled",
+        ));
+    }
+    let has_s3_field = s3_bucket.is_some() || s3_key.is_some() || s3_object_version.is_some();
+    match (zip_file, s3_bucket, s3_key) {
+        (Some(zip), None, None) if !has_s3_field => Ok(CodeSource::ZipFile(zip)),
+        (Some(_), _, _) => Err(LambdaError::invalid(
+            "Provide either 'ZipFile' or both 'S3Bucket' and 'S3Key', not both",
+        )),
+        (None, Some(bucket), Some(key)) => {
+            validate_bucket_name(&bucket).map_err(|_| {
+                LambdaError::invalid(
+                    "Value at 's3Bucket' failed to satisfy constraint: Invalid S3 bucket name",
+                )
+            })?;
+            if key.starts_with('/') || validate_object_key(&key).is_err() {
+                return Err(LambdaError::invalid(
+                    "Value at 's3Key' failed to satisfy constraint: Invalid S3 object key",
+                ));
+            }
+            Ok(CodeSource::S3Object { bucket, key })
+        }
+        (None, Some(_), None) | (None, None, Some(_)) => Err(LambdaError::invalid(
+            "Both 'S3Bucket' and 'S3Key' must be provided when loading code from S3",
+        )),
+        (None, None, None) => Err(LambdaError::invalid(
+            "Provide either 'ZipFile' or both 'S3Bucket' and 'S3Key'",
+        )),
+    }
+}
+
+/// Validate raw ZIP bundle bytes against [`MAX_ZIP_BYTES`] and the ZIP local header signature.
+pub fn validate_zip_bytes(bytes: Bytes) -> LambdaResult<Bytes> {
+    if bytes.len() > MAX_ZIP_BYTES {
+        return Err(LambdaError::RequestTooLarge(format!(
             "Zipped size must be smaller than {MAX_ZIP_BYTES} bytes"
-        ))
-    };
-    if encoded.len() > MAX_ZIP_BYTES.div_ceil(3) * 4 {
-        return Err(too_large());
+        )));
     }
-    let decoded = STANDARD
-        .decode(encoded)
-        .map_err(|_| LambdaError::invalid("'ZipFile' must be base64-encoded"))?;
-    if decoded.len() > MAX_ZIP_BYTES {
-        return Err(too_large());
-    }
-    if !decoded.starts_with(ZIP_LOCAL_HEADER) {
+    if !bytes.starts_with(ZIP_LOCAL_HEADER) {
         return Err(LambdaError::invalid(
             "Could not unzip uploaded file. Please check your file, then try to upload again.",
         ));
     }
-    Ok(decoded.into())
+    Ok(bytes)
+}
+
+/// Decode a base64 `ZipFile`, rejecting oversized input before it is decoded.
+pub fn decode_zip_file(encoded: &str) -> LambdaResult<Bytes> {
+    if encoded.len() > MAX_ZIP_BYTES.div_ceil(3) * 4 {
+        return Err(LambdaError::RequestTooLarge(format!(
+            "Zipped size must be smaller than {MAX_ZIP_BYTES} bytes"
+        )));
+    }
+    let decoded = STANDARD
+        .decode(encoded)
+        .map_err(|_| LambdaError::invalid("'ZipFile' must be base64-encoded"))?;
+    validate_zip_bytes(decoded.into())
 }
 
 /// Parse `MaxItems`, clamping valid values to [`MAX_PAGE_ITEMS`].

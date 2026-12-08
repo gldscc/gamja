@@ -26,14 +26,15 @@ use crate::{
             UpdateFunctionConfigurationRequest,
         },
         validation::{
-            DEFAULT_MEMORY_MB, DEFAULT_TIMEOUT_SECS, FunctionTarget, Qualifier, decode_zip_file,
-            function_arn, parse_handler, parse_runtime, validate_description, validate_environment,
-            validate_memory, validate_tags, validate_timeout,
+            CodeSource, DEFAULT_MEMORY_MB, DEFAULT_TIMEOUT_SECS, FunctionTarget, MAX_ZIP_BYTES,
+            Qualifier, decode_zip_file, function_arn, parse_handler, parse_runtime,
+            validate_description, validate_environment, validate_memory, validate_tags,
+            validate_timeout, validate_zip_bytes,
         },
     },
     ports::{
         AsyncInvocationQueue, CleanupIntent, CodeBundleStore, FunctionMetadataStore,
-        FunctionRuntime, RuntimePolicyConfig,
+        FunctionRuntime, RuntimePolicyConfig, S3CodeFetcher,
     },
     record::{
         CodeArtifact, CodeUpdate, ConfigurationUpdate, FunctionRecord, FunctionSettings,
@@ -140,7 +141,9 @@ where
         ns: &str,
         name: String,
         role_arn: String,
+        code_source: CodeSource,
         request: CreateFunctionRequest,
+        s3_fetcher: Option<&dyn S3CodeFetcher>,
     ) -> LambdaResult<FunctionConfiguration> {
         let PackageType::Zip = request.package_type;
         let settings = FunctionSettings {
@@ -169,17 +172,25 @@ where
         self.validate_settings(&settings)?;
         let tags = request.tags.unwrap_or_default();
         validate_tags(&tags)?;
-        let bundle = decode_zip_file(
-            &request
-                .code
-                .and_then(|code| code.zip_file)
-                .ok_or_else(|| missing_member("code.zipFile"))?,
-        )?;
-        if self.metadata.get_function(ns, &name).await?.is_some() {
-            return Err(LambdaError::ResourceConflict(format!(
-                "Function already exist: {name}"
-            )));
-        }
+        let bundle = match code_source {
+            CodeSource::ZipFile(encoded) => {
+                let bundle = decode_zip_file(&encoded)?;
+                if self.metadata.get_function(ns, &name).await?.is_some() {
+                    return Err(LambdaError::ResourceConflict(format!(
+                        "Function already exist: {name}"
+                    )));
+                }
+                bundle
+            }
+            CodeSource::S3Object { bucket, key } => {
+                if self.metadata.get_function(ns, &name).await?.is_some() {
+                    return Err(LambdaError::ResourceConflict(format!(
+                        "Function already exist: {name}"
+                    )));
+                }
+                fetch_s3_bundle(ns, &bucket, &key, s3_fetcher).await?
+            }
+        };
 
         let revision_id = crate::new_uuid_v4()?;
         let mut record = FunctionRecord {
@@ -261,17 +272,24 @@ where
         &self,
         ns: &str,
         name: &str,
+        code_source: CodeSource,
         request: UpdateFunctionCodeRequest,
+        s3_fetcher: Option<&dyn S3CodeFetcher>,
     ) -> LambdaResult<FunctionConfiguration> {
-        let bundle = decode_zip_file(
-            request
-                .zip_file
-                .as_deref()
-                .ok_or_else(|| missing_member("zipFile"))?,
-        )?;
         let expected = request.revision_id.as_deref();
-        // Reject a missing function or stale revision before uploading anything.
-        self.load_at_revision(ns, name, expected).await?;
+        let bundle = match code_source {
+            CodeSource::ZipFile(encoded) => {
+                let bundle = decode_zip_file(&encoded)?;
+                // Reject a missing function or stale revision before uploading anything.
+                self.load_at_revision(ns, name, expected).await?;
+                bundle
+            }
+            CodeSource::S3Object { bucket, key } => {
+                // Reject a missing function or stale revision before fetching from S3.
+                self.load_at_revision(ns, name, expected).await?;
+                fetch_s3_bundle(ns, &bucket, &key, s3_fetcher).await?
+            }
+        };
 
         let revision_id = crate::new_uuid_v4()?;
         let code = self
@@ -573,4 +591,19 @@ fn update_in_progress(name: &str) -> LambdaError {
 fn format_last_modified(unix_ms: u64) -> String {
     let utc = format_rfc3339_utc(unix_ms / 1_000);
     format!("{}.{:03}+0000", utc.trim_end_matches('Z'), unix_ms % 1_000)
+}
+
+async fn fetch_s3_bundle(
+    ns: &str,
+    bucket: &str,
+    key: &str,
+    s3_fetcher: Option<&dyn S3CodeFetcher>,
+) -> LambdaResult<Bytes> {
+    let fetcher = s3_fetcher.ok_or_else(|| {
+        LambdaError::invalid(
+            "S3 code loading is not available: internal S3 gateway endpoint is not configured",
+        )
+    })?;
+    let bytes = fetcher.fetch_zip(ns, bucket, key, MAX_ZIP_BYTES).await?;
+    validate_zip_bytes(bytes)
 }

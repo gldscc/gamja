@@ -91,6 +91,7 @@ fn open_agent(
                     uid: None,
                     gid: None,
                     mode: None,
+                    creation_token: None,
                 },
             )?;
             Some(DatasetId(c.dataset))
@@ -1367,6 +1368,7 @@ fn agent_controller_console_gateway_3way_ssot_mtls_e2e() -> Result<()> {
                 uid: None,
                 gid: None,
                 mode: None,
+                creation_token: None,
             },
         )?
         .dataset,
@@ -1522,6 +1524,7 @@ fn self_contained_multidisk_7000_routing_and_per_disk_fencing_isolation() -> Res
                 uid: None,
                 gid: None,
                 mode: None,
+                creation_token: None,
             },
         )?;
         bucket_ids.push(DatasetId(c.dataset));
@@ -1613,6 +1616,7 @@ fn single_disk_boot_binds_unconditional_microstore_shard_0_without_double_open()
             uid: None,
             gid: None,
             mode: None,
+            creation_token: None,
         },
     )?;
     let ds = DatasetId(created.dataset);
@@ -1720,6 +1724,7 @@ fn multi_shard_node_applies_unified_qos_runtime_profile_across_all_shards() -> R
             uid: None,
             gid: None,
             mode: None,
+            creation_token: None,
         },
     )?;
     let ds = DatasetId(created.dataset);

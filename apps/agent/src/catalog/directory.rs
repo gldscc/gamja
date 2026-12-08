@@ -64,10 +64,15 @@ impl Catalog {
             || pending.uid != r.uid.unwrap_or(0)
             || pending.gid != r.gid.unwrap_or(0)
             || pending.mode != r.mode.unwrap_or(0o755)
+            || (r.kind != Kind::Bucket && pending.container.creation_token != r.creation_token)
         {
             return Err(Error::Conflict(
                 "pending creation has different settings".into(),
             ));
+        }
+        if r.kind == Kind::Bucket && pending.container.creation_token != r.creation_token {
+            pending.container.creation_token = r.creation_token.clone();
+            self.records.save(k, &encode(&pending)?)?;
         }
         let _root_gate = self.close_root_nfs_gate(r.kind)?;
         self.active.load().validate_insert(&pending.container)?;
@@ -229,6 +234,7 @@ impl Directory for Catalog {
             revision,
             slot,
             read_only: r.read_only,
+            creation_token: r.creation_token,
         };
         self.active.load().validate_insert(&c)?;
         let mut record = ContainerRecord {
@@ -352,6 +358,120 @@ impl Directory for Catalog {
         if let Ok(owner) = self.owning_owner(DatasetId(c.dataset)) {
             owner.pool().evict_dataset_caches(DatasetId(c.dataset));
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use contracts::containers::UploadActivity;
+    use std::sync::Arc;
+
+    #[test]
+    fn interrupted_bucket_creating_record_resumes_on_same_token_and_replacement_token() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let image = dir.path().join("disk0.img");
+        drop(pool::Pool::create_image(
+            &image,
+            16 << 20,
+            volume::Limits::default(),
+        )?);
+        let owner = Arc::new(pool::approval::Owner::open_for_serving(
+            &[image],
+            None,
+            volume::Limits::default(),
+        )?);
+        struct NoUploads;
+        impl UploadActivity for NoUploads {
+            fn has_pending(&self, _: DatasetId) -> Result<bool> {
+                Ok(false)
+            }
+        }
+        let uploads: Arc<dyn UploadActivity> = Arc::new(NoUploads);
+        let router = Arc::new(pool::MicroStoreRouter::for_primary_owner(owner.clone())?);
+        let catalog = Catalog::open(
+            owner,
+            router,
+            &toml::from_str("devices = []").unwrap(),
+            None,
+            uploads,
+        )?;
+
+        // Seed two durable `phase = "creating"` bucket records directly in the catalog store,
+        // matching the exact state after `records.apply` wrote `creating` and before `active`.
+        let mut control = catalog.load_or_init_control()?;
+        for (name, token) in [
+            ("retry-same", "retry-same:1:1"),
+            ("retry-takeover", "retry-takeover:1:1"),
+        ] {
+            let dataset = catalog.allocate_dataset_id(&mut control)?;
+            control.epoch += 1;
+            let revision = control.epoch + 1;
+            let k = container_key(Kind::Bucket, name);
+            let record = ContainerRecord {
+                container: Container {
+                    kind: Kind::Bucket,
+                    name: name.into(),
+                    id: name.into(),
+                    dataset,
+                    revision,
+                    slot: 0,
+                    read_only: false,
+                    creation_token: Some(token.into()),
+                },
+                phase: "creating".into(),
+                uid: 0,
+                gid: 0,
+                mode: 0o755,
+            };
+            catalog.records.apply(&[
+                put_kv("control".into(), encode(&control)?),
+                put_kv(k.clone(), encode(&record)?),
+                put_kv(format!("active/{k}"), k.into_bytes()),
+            ])?;
+        }
+        // Align in-memory epoch so `create()` enters `resume_pending_create` directly.
+        catalog.epoch.store(control.epoch, Ordering::Release);
+
+        // 1. Same-owner retry presents the preserved original token -> resumes and activates.
+        let resumed = catalog.create(Create {
+            kind: Kind::Bucket,
+            name: "retry-same".into(),
+            read_only: false,
+            uid: None,
+            gid: None,
+            mode: None,
+            creation_token: Some("retry-same:1:1".into()),
+        })?;
+        assert_eq!(resumed.creation_token.as_deref(), Some("retry-same:1:1"));
+        assert!(catalog.containers(Kind::Bucket)?.iter().any(
+            |c| c.name == "retry-same" && c.creation_token.as_deref() == Some("retry-same:1:1")
+        ));
+
+        // 2. Different-owner takeover after lease expiry presents a replacement token -> adopts
+        //    the replacement token on the uninitialized `creating` record and activates.
+        let taken_over = catalog.create(Create {
+            kind: Kind::Bucket,
+            name: "retry-takeover".into(),
+            read_only: false,
+            uid: None,
+            gid: None,
+            mode: None,
+            creation_token: Some("retry-takeover:2:2".into()),
+        })?;
+        assert_eq!(
+            taken_over.creation_token.as_deref(),
+            Some("retry-takeover:2:2")
+        );
+        assert!(
+            catalog
+                .containers(Kind::Bucket)?
+                .iter()
+                .any(|c| c.name == "retry-takeover"
+                    && c.creation_token.as_deref() == Some("retry-takeover:2:2"))
+        );
         Ok(())
     }
 }
