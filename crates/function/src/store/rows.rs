@@ -1,0 +1,306 @@
+#![forbid(unsafe_code)]
+
+use std::{sync::Arc, thread, time::Duration};
+
+use contracts::table::{
+    AttributeValue, ConditionExpr, EnsurePlatformTableSpec, GetItemReq, Item, KeyCondition,
+    KeyScalar, KeySchema, MAX_QUERY_LIMIT, PlatformTableClient, QueryReq, TableConflict,
+    TableConflictReason, TableId, TableKey, TransactWriteAction,
+};
+use model::Error;
+use serde::{Serialize, de::DeserializeOwned};
+
+use super::service_error;
+use crate::{LambdaError, LambdaResult, ports::Page};
+
+const REVISION: &str = "revision_id";
+const ETAG: &str = "row_etag";
+const PAYLOAD: &str = "record";
+
+fn condition_failed(error: &Error) -> bool {
+    TableConflict::of(error).is_some_and(|c| c.reason() == TableConflictReason::ConditionFailed)
+        // The shared MemTable fake uses one sentinel for all failed conditions.
+        || matches!(error, Error::Conflict(message) if message.as_ref() == "conditional check failed")
+}
+
+// ItemLocked rejects the write before it commits. Other TransactionConflict
+// reasons can come from commit, after a different shard has applied its action.
+#[allow(clippy::disallowed_methods)] // This backoff runs on a dedicated blocking worker.
+pub(super) fn retry_item_lock<T>(
+    mut write: impl FnMut() -> model::Result<T>,
+) -> LambdaResult<bool> {
+    const MAX_LOCK_RETRIES: u32 = 5;
+    for attempt in 0..=MAX_LOCK_RETRIES {
+        match write() {
+            Ok(_) => return Ok(true),
+            Err(error) if condition_failed(&error) => return Ok(false),
+            Err(error) if TableConflict::of(&error) == Some(TableConflict::ItemLocked) => {
+                if attempt == MAX_LOCK_RETRIES {
+                    break;
+                }
+                let mut jitter = [0];
+                let _ = getrandom::fill(&mut jitter);
+                thread::sleep(Duration::from_micros(
+                    (100 << attempt) + u64::from(jitter[0]),
+                ));
+            }
+            Err(error) => return Err(service_error(error)),
+        }
+    }
+    Err(LambdaError::PreconditionFailed(
+        "Lambda metadata is locked by a concurrent transaction; retry the request".into(),
+    ))
+}
+
+pub(super) fn not_found(kind: &str, name: &str) -> LambdaError {
+    LambdaError::ResourceNotFound(format!("{kind} {name} does not exist"))
+}
+
+pub(super) fn conflict(kind: &str, name: &str) -> LambdaError {
+    LambdaError::ResourceConflict(format!("{kind} {name} already exists"))
+}
+
+pub(super) struct Row<T> {
+    pub record: T,
+    etag: String,
+}
+
+impl<T> Row<T> {
+    pub fn cas(&self, revision: &str) -> ConditionExpr {
+        ConditionExpr {
+            expression: "#revision = :revision AND #etag = :etag".into(),
+            expr_attr_names: [
+                ("#revision".into(), REVISION.into()),
+                ("#etag".into(), ETAG.into()),
+            ]
+            .into(),
+            expr_attr_values: [
+                (":revision".into(), AttributeValue::S(revision.into())),
+                (":etag".into(), AttributeValue::S(self.etag.clone())),
+            ]
+            .into(),
+        }
+    }
+}
+
+pub(super) fn decode<T: DeserializeOwned>(item: Item) -> LambdaResult<Row<T>> {
+    let Some(AttributeValue::S(payload)) = item.get(PAYLOAD) else {
+        return Err(service_error("missing Lambda record payload"));
+    };
+    let etag = match item.get(ETAG) {
+        Some(AttributeValue::S(etag)) => etag.clone(),
+        _ => return Err(service_error("missing Lambda row etag")),
+    };
+    Ok(Row {
+        record: serde_json::from_str(payload).map_err(service_error)?,
+        etag,
+    })
+}
+
+#[derive(Clone)]
+pub(super) struct RowTable {
+    pub id: TableId,
+    schema: Arc<KeySchema>,
+}
+
+impl RowTable {
+    pub fn new(client: &PlatformTableClient, spec: EnsurePlatformTableSpec) -> LambdaResult<Self> {
+        let id = client.ensure_table(&spec).map_err(service_error)?;
+        Ok(Self {
+            id,
+            schema: Arc::new(spec.key_schema),
+        })
+    }
+
+    fn pk(&self) -> String {
+        self.schema.partition_key.name.clone()
+    }
+
+    fn sk(&self) -> LambdaResult<String> {
+        self.schema
+            .sort_key
+            .as_ref()
+            .map(|key| key.name.clone())
+            .ok_or_else(|| service_error("Lambda tables require a sort key"))
+    }
+
+    pub fn key(&self, pk: &str, sk: &str) -> TableKey {
+        TableKey {
+            pk: KeyScalar::String(pk.into()),
+            sk: Some(KeyScalar::String(sk.into())),
+        }
+    }
+
+    pub fn item<T: Serialize>(
+        &self,
+        key: TableKey,
+        record: &T,
+        revision: &str,
+    ) -> LambdaResult<Item> {
+        // A fresh storage token also fences writers across delete and recreate.
+        let mut token = [0; 16];
+        getrandom::fill(&mut token).map_err(service_error)?;
+        Ok([
+            (self.pk(), key.pk.to_attribute_value()),
+            (
+                self.sk()?,
+                key.sk
+                    .ok_or_else(|| service_error("missing Lambda sort key"))?
+                    .to_attribute_value(),
+            ),
+            (
+                PAYLOAD.into(),
+                AttributeValue::S(serde_json::to_string(record).map_err(service_error)?),
+            ),
+            (REVISION.into(), AttributeValue::S(revision.into())),
+            (ETAG.into(), AttributeValue::S(model::hex::encode(&token))),
+        ]
+        .into())
+    }
+
+    pub fn existence(&self, exists: bool) -> ConditionExpr {
+        ConditionExpr {
+            expression: if exists {
+                "attribute_exists(#pk)"
+            } else {
+                "attribute_not_exists(#pk)"
+            }
+            .into(),
+            expr_attr_names: [("#pk".into(), self.pk())].into(),
+            expr_attr_values: Default::default(),
+        }
+    }
+
+    pub fn check_exists(&self, key: TableKey) -> TransactWriteAction {
+        TransactWriteAction::ConditionCheck {
+            table_id: self.id,
+            key,
+            condition: self.existence(true),
+        }
+    }
+
+    pub fn delete(&self, key: TableKey, condition: Option<ConditionExpr>) -> TransactWriteAction {
+        TransactWriteAction::Delete {
+            table_id: self.id,
+            key,
+            condition,
+        }
+    }
+
+    pub fn read<T: DeserializeOwned>(
+        &self,
+        client: &PlatformTableClient,
+        key: TableKey,
+    ) -> LambdaResult<Option<Row<T>>> {
+        client
+            .tables()
+            .get_item(&GetItemReq {
+                table_id: self.id,
+                key,
+                consistent_read: true,
+                projection_expr: None,
+                expr_attr_names: Default::default(),
+            })
+            .map_err(service_error)?
+            .item
+            .map(decode)
+            .transpose()
+    }
+
+    // Use a range predicate so a marker still works after its row has been deleted.
+    pub fn page<T: DeserializeOwned>(
+        &self,
+        client: &PlatformTableClient,
+        pk: &str,
+        marker: Option<&str>,
+        max_items: usize,
+        matches: impl Fn(&T) -> bool,
+    ) -> LambdaResult<Page<T>> {
+        let mut key_condition = KeyCondition {
+            expression: "#pk = :pk".into(),
+            expr_attr_names: [("#pk".into(), self.pk())].into(),
+            expr_attr_values: [(":pk".into(), AttributeValue::S(pk.into()))].into(),
+        };
+        if let Some(marker) = marker {
+            key_condition.expression.push_str(" AND #sk > :marker");
+            key_condition
+                .expr_attr_names
+                .insert("#sk".into(), self.sk()?);
+            key_condition
+                .expr_attr_values
+                .insert(":marker".into(), AttributeValue::S(marker.into()));
+        }
+
+        let mut query = QueryReq {
+            table_id: self.id,
+            key_condition,
+            index_name: None,
+            filter: None,
+            projection_expr: None,
+            expr_attr_names: Default::default(),
+            consistent_read: true,
+            scan_index_forward: true,
+            limit: max_items.saturating_add(1).clamp(1, MAX_QUERY_LIMIT),
+            exclusive_start_key: None,
+        };
+        let mut items = Vec::new();
+        loop {
+            let page = client.tables().query(&query).map_err(service_error)?;
+            for item in page.items {
+                let record = decode::<T>(item)?.record;
+                if matches(&record) {
+                    if items.len() == max_items {
+                        return Ok(Page {
+                            items,
+                            has_more: true,
+                        });
+                    }
+                    items.push(record);
+                }
+            }
+            let Some(cursor) = page.last_evaluated_key else {
+                return Ok(Page {
+                    items,
+                    has_more: false,
+                });
+            };
+            query.exclusive_start_key = Some(cursor);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retries_only_locks_and_preserves_ambiguous_commit_errors() {
+        let mut attempts = 0;
+        assert!(
+            retry_item_lock(|| {
+                attempts += 1;
+                if attempts == 1 {
+                    Err(TableConflict::ItemLocked.into())
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap()
+        );
+        assert_eq!(attempts, 2);
+
+        for conflict in [
+            TableConflict::PreparedItemChanged,
+            TableConflict::TransactionAborted,
+            TableConflict::TransactionCommitted,
+        ] {
+            let mut attempts = 0;
+            let result = retry_item_lock::<()>(|| {
+                attempts += 1;
+                Err(conflict.into())
+            });
+            assert!(matches!(result, Err(LambdaError::Service(_))));
+            assert_eq!(attempts, 1);
+        }
+    }
+}

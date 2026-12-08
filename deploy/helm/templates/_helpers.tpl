@@ -227,6 +227,88 @@ security_max_staleness_secs = {{ int64 .Values.auth.authz.securityMaxStalenessSe
 {{- end }}
 {{- end -}}
 
+{{/* Non-public IPv4 ranges gw-lambda must never reach (single list for NetworkPolicy except + allowlist validation). */}}
+{{- define "gamja.lambdaBlockedIpv4" -}}
+- 0.0.0.0/8
+- 10.0.0.0/8
+- 100.64.0.0/10
+- 127.0.0.0/8
+- 169.254.0.0/16
+- 172.16.0.0/12
+- 192.0.0.0/24
+- 192.88.99.0/24
+- 192.168.0.0/16
+- 198.18.0.0/15
+- 224.0.0.0/4
+- 240.0.0.0/4
+{{- end -}}
+
+{{/*
+Non-public IPv6 ranges. `::/64` stands in for `::ffff:0:0/96` (and covers IPv4-compatible addresses): the Kubernetes
+API rejects an IPv4-mapped `except` under `::/0` because Go normalizes it to IPv4 ("must be a strict subset of cidr").
+*/}}
+{{- define "gamja.lambdaBlockedIpv6" -}}
+- "::/64"
+- "::1/128"
+- "64:ff9b::/96"
+- "64:ff9b:1::/48"
+- "100::/64"
+- "2001::/32"
+- "2001:2::/48"
+- "2001:db8::/32"
+- "2002::/16"
+- "fc00::/7"
+- "fe80::/10"
+- "fec0::/10"
+- "ff00::/8"
+{{- end -}}
+
+{{/* Emits "true" when two IPv4 CIDRs overlap: (list "10.0.0.0/8" "10.1.0.0/16"). */}}
+{{- define "gamja.ipv4Overlaps" -}}
+{{- $a := splitList "/" (index . 0) -}}
+{{- $b := splitList "/" (index . 1) -}}
+{{- $ipA := 0 -}}{{- range splitList "." (index $a 0) }}{{- $ipA = add (mul $ipA 256) (int64 .) -}}{{ end -}}
+{{- $ipB := 0 -}}{{- range splitList "." (index $b 0) }}{{- $ipB = add (mul $ipB 256) (int64 .) -}}{{ end -}}
+{{- $size := 1 -}}{{- range until (int (sub 32 (min (int64 (index $a 1)) (int64 (index $b 1))))) }}{{- $size = mul $size 2 -}}{{ end -}}
+{{- if eq (div $ipA $size) (div $ipB $size) }}true{{ end -}}
+{{- end -}}
+
+{{- define "gamja.validateLambda" -}}
+{{- $lambda := .Values.lambda -}}
+{{- if eq (int $lambda.port) (int $lambda.metricsPort) }}{{ fail "lambda.port and lambda.metricsPort must differ" }}{{ end -}}
+{{- if $lambda.enabled -}}
+  {{- if not .Values.networkPolicy.enabled }}{{ fail "lambda.enabled requires networkPolicy.enabled=true (gw-lambda runs tenant code and must be confined by gw-lambda-egress)" }}{{ end -}}
+  {{- if lt (int $lambda.requestTimeoutSeconds) (int $lambda.runtime.maxTimeoutSeconds) }}{{ fail "lambda.requestTimeoutSeconds must be >= lambda.runtime.maxTimeoutSeconds" }}{{ end -}}
+  {{- if gt (add (int $lambda.requestTimeoutSeconds) 2) (int $lambda.drainTimeoutSeconds) }}{{ fail "lambda.drainTimeoutSeconds must exceed lambda.requestTimeoutSeconds by at least 2" }}{{ end -}}
+  {{- if gt (int64 $lambda.maxPayloadBytes) (int64 $lambda.maxBodyBytes) }}{{ fail "lambda.maxPayloadBytes exceeds lambda.maxBodyBytes" }}{{ end -}}
+  {{- if ge (int $lambda.runtime.maxIsolates) (int $lambda.maxBlockingWorkers) }}{{ fail "lambda.runtime.maxIsolates must be less than lambda.maxBlockingWorkers" }}{{ end -}}
+  {{- /* Keep cold ZIP allowance, worker overhead, gateway reserve and cache allowance aligned with validate_container_memory. */ -}}
+  {{- $memory := dig "limits" "memory" "" $lambda.resources | toString -}}
+  {{- if not (regexMatch "^[0-9]+([.][0-9]+)?(Mi|Gi|M|G)$" $memory) -}}
+    {{- fail "lambda.resources.limits.memory must specify a quantity in Mi, Gi, M or G" -}}
+  {{- end -}}
+  {{- $unit := regexFind "(Mi|Gi|M|G)$" $memory -}}
+  {{- $unitBytes := get (dict "Mi" 1048576 "Gi" 1073741824 "M" 1000000 "G" 1000000000) $unit -}}
+  {{- $limitBytes := mulf (float64 (trimSuffix $unit $memory)) $unitBytes -}}
+  {{- $cacheExcess := max 0 (sub (int64 $lambda.runtime.codeCacheBytes) 67108864) -}}
+  {{- $requiredMiB := add (mul (int64 $lambda.runtime.maxIsolates) (add (int64 $lambda.runtime.maxMemoryMb) 128 50)) 512 (div (add $cacheExcess 1048575) 1048576) -}}
+  {{- if lt $limitBytes (float64 (mul $requiredMiB 1048576)) -}}
+    {{- fail (printf "lambda.resources.limits.memory must be at least %d MiB for the configured Lambda runtime (got %s)" $requiredMiB $memory) -}}
+  {{- end -}}
+  {{- if and $lambda.externalEgressCIDRs $lambda.egressBlockedCIDRs }}{{ fail "lambda.externalEgressCIDRs (allowlist) and lambda.egressBlockedCIDRs (public egress exclusions) are mutually exclusive" }}{{ end -}}
+{{- end -}}
+{{- range $cidr := $lambda.externalEgressCIDRs -}}
+  {{- if contains ":" $cidr -}}
+    {{- $prefix := int (last (splitList "/" $cidr)) -}}
+    {{- if or (not (regexMatch "^[23][0-9a-fA-F]{3}:" $cidr)) (lt $prefix 16) (hasPrefix "2002:" $cidr) (and (hasPrefix "2001:" $cidr) (or (lt $prefix 32) (regexMatch "(?i)^2001:(:|0{0,3}[02]:|0?db8:)" $cidr))) }}{{ fail (printf "lambda.externalEgressCIDRs must not include non-public ranges: %s" $cidr) }}{{ end -}}
+  {{- else -}}
+    {{- range $blocked := include "gamja.lambdaBlockedIpv4" $ | fromYamlArray -}}
+      {{- if include "gamja.ipv4Overlaps" (list $cidr $blocked) }}{{ fail (printf "lambda.externalEgressCIDRs must not include non-public ranges: %s overlaps %s" $cidr $blocked) }}{{ end -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "gamja.validate" -}}
 {{- $agentReplicas := int .Values.agent.replicaCount -}}
 {{- if not (or (eq $agentReplicas 1) (eq $agentReplicas 3)) }}{{ fail "agent.replicaCount must be 1 or 3" }}{{ end -}}
@@ -306,6 +388,7 @@ security_max_staleness_secs = {{ int64 .Values.auth.authz.securityMaxStalenessSe
 {{- if eq (int .Values.autopilot.port) (int .Values.autopilot.metricsPort) }}{{ fail "autopilot.port and autopilot.metricsPort must differ" }}{{ end -}}
 {{- if eq (int .Values.idVault.port) (int .Values.idVault.metricsPort) }}{{ fail "idVault.port and idVault.metricsPort must differ" }}{{ end -}}
 {{- if or (eq (int .Values.rdb.port) (int .Values.rdb.dataApiPort)) (eq (int .Values.rdb.port) (int .Values.rdb.metricsPort)) (eq (int .Values.rdb.dataApiPort) (int .Values.rdb.metricsPort)) }}{{ fail "rdb.port, rdb.dataApiPort, and rdb.metricsPort must all differ" }}{{ end -}}
+{{- include "gamja.validateLambda" . -}}
 {{- if ne (empty .Values.idVault.unsealKeySecret.name) (empty .Values.idVault.unsealKeySecret.key) }}{{ fail "idVault.unsealKeySecret requires both name and key when set" }}{{ end -}}
 {{- if ne (empty .Values.autopilot.aiApiKeySecret.name) (empty .Values.autopilot.aiApiKeySecret.key) }}{{ fail "autopilot.aiApiKeySecret requires both name and key when set" }}{{ end -}}
 {{- if and .Values.daemon.enabled .Values.autopilot.enabled (ne .Values.connection.mode "cluster") }}{{ fail "autopilot.enabled requires connection.mode=cluster (controller mTLS PKI + durable platform tables)" }}{{ end -}}
@@ -352,6 +435,7 @@ security_max_staleness_secs = {{ int64 .Values.auth.authz.securityMaxStalenessSe
   (dict "name" "webdav" "pdb" .Values.webdav.podDisruptionBudget)
   (dict "name" "table" "pdb" .Values.table.podDisruptionBudget)
   (dict "name" "sqs" "pdb" .Values.sqs.podDisruptionBudget)
+  (dict "name" "lambda" "pdb" .Values.lambda.podDisruptionBudget)
   (dict "name" "rdb" "pdb" .Values.rdb.podDisruptionBudget)
   (dict "name" "idVault" "pdb" .Values.idVault.podDisruptionBudget)
 -}}
@@ -368,6 +452,7 @@ security_max_staleness_secs = {{ int64 .Values.auth.authz.securityMaxStalenessSe
   (dict "name" "webdav" "hpa" .Values.webdav.autoscaling)
   (dict "name" "table" "hpa" .Values.table.autoscaling)
   (dict "name" "sqs" "hpa" .Values.sqs.autoscaling)
+  (dict "name" "lambda" "hpa" .Values.lambda.autoscaling)
   (dict "name" "rdb" "hpa" .Values.rdb.autoscaling)
 -}}
 {{- range $item := $hpaChecks -}}

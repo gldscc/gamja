@@ -271,6 +271,7 @@ fn resolve_role_for_service_account(fullname: &str, sa_name: &str) -> Result<Pee
         ("gw-webdav", PeerRole::GatewayWebdav),
         ("gw-sqs", PeerRole::GatewaySqs),
         ("gw-rdb", PeerRole::GatewayRdb),
+        ("gw-lambda", PeerRole::GatewayLambda),
         ("id-vault", PeerRole::IdVault),
         ("id", PeerRole::IdVault),
         ("autopilot", PeerRole::Autopilot),

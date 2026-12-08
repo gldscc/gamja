@@ -81,6 +81,7 @@ impl SigV4Verifier {
         ctx: SqsAuthContext,
     ) -> Result<AuthIdentity, SqsError> {
         let authz_input = SigV4AuthzInput {
+            passed_to_service: None,
             action: action.to_owned(),
             resource_arn: ctx.resource_arn,
             resource_policy_json: ctx.resource_policy_json,

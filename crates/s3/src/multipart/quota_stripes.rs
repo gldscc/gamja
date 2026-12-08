@@ -9,9 +9,28 @@ use contracts::table::{
 use s3s::S3Result;
 
 use super::{records::*, *};
+use crate::{object::now, server::random_id};
 
-const MAX_QUOTA_CAS_RETRIES: usize = 12;
+pub(super) const MAX_QUOTA_CAS_RETRIES: usize = 12;
 static STRIPE_CURSOR: AtomicUsize = AtomicUsize::new(0);
+
+struct ActiveChargeGuard<'a> {
+    state: &'a crate::server::State,
+    id: String,
+}
+
+impl<'a> ActiveChargeGuard<'a> {
+    fn new(state: &'a crate::server::State, id: String) -> Self {
+        state.mark_charge_reservation_active(&id);
+        Self { state, id }
+    }
+}
+
+impl Drop for ActiveChargeGuard<'_> {
+    fn drop(&mut self) {
+        self.state.unmark_charge_reservation_active(&self.id);
+    }
+}
 
 #[inline]
 fn active_slot_stripes(max_slots: u64) -> usize {
@@ -38,7 +57,7 @@ fn stripe_cap(max_total: u64, active: usize, stripe: usize) -> u64 {
     base + u64::from((stripe as u64) < rem)
 }
 
-fn build_stripe_add_action(
+pub(super) fn build_stripe_add_action(
     table_id: contracts::table::TableId,
     stripe: usize,
     slots: i128,
@@ -92,7 +111,7 @@ fn build_stripe_add_action(
     }
 }
 
-fn sum_stripes(stripes: &[(u64, u64); QUOTA_STRIPES]) -> (u64, u64) {
+pub(super) fn sum_stripes(stripes: &[(u64, u64); QUOTA_STRIPES]) -> (u64, u64) {
     let mut slots = 0u64;
     let mut bytes = 0u64;
     for &(s, b) in stripes {
@@ -139,33 +158,76 @@ fn plan_charge_stripes(
     Some(alloc.into_iter().map(|(idx, (s, b))| (idx, s, b)).collect())
 }
 
-fn rollback_pre_reserved(state: &crate::server::State, reserved: &[(usize, u64, u64)]) {
-    for chunk in reserved.chunks(MAX_TRANSACT_WRITE_ITEMS) {
-        let actions: Vec<TransactWriteAction> = chunk
-            .iter()
-            .map(|&(idx, s, b)| {
-                build_stripe_add_action(
-                    state.s3_tables.multipart,
-                    idx,
-                    -(s as i128),
-                    -(b as i128),
-                    None,
-                    None,
-                )
-            })
-            .collect();
-        let _ = transact(state, actions);
+fn charge_reservation_ttl(state: &crate::server::State, touched: u64) -> u64 {
+    touched.saturating_add(state.config.multipart.multipart_ttl.as_secs())
+}
+
+fn build_charge_reservation_put(
+    state: &crate::server::State,
+    res: &ChargeReservation,
+    expected_rev: Option<model::ChunkId>,
+) -> S3Result<(TransactWriteAction, model::ChunkId)> {
+    let ttl = charge_reservation_ttl(state, res.touched);
+    let (item, rev) = build_multipart_item(MP_PK_CHARGE, &res.id, &encode(res)?, Some(ttl))?;
+    let condition = Some(match expected_rev {
+        Some(prev) => rev_cond(prev),
+        None => missing_cond("pk"),
+    });
+    Ok((
+        TransactWriteAction::Put {
+            table_id: state.s3_tables.multipart,
+            item,
+            condition,
+        },
+        rev,
+    ))
+}
+
+fn reservation_still_owned(
+    state: &crate::server::State,
+    reservation: &Loaded<ChargeReservation>,
+) -> S3Result<bool> {
+    let Some(current) = load_charge_reservation(state, &reservation.value.id)? else {
+        return Ok(false);
+    };
+    Ok(current.rev == reservation.rev && current.value.refunded.is_zero())
+}
+
+fn rollback_reservation(
+    state: &crate::server::State,
+    reservation: Option<Loaded<ChargeReservation>>,
+    max_tx_items: usize,
+) {
+    if let Some(res) = reservation {
+        let _ = quota::rollback_charge_reservation(state, res, max_tx_items);
     }
 }
 
-fn update_charge(
+pub(super) fn charge(
     state: &crate::server::State,
     slots: u64,
     bytes: u64,
     extra: Vec<TransactWriteAction>,
 ) -> S3Result<()> {
+    charge_with_tx_limit(state, slots, bytes, extra, MAX_TRANSACT_WRITE_ITEMS)
+}
+
+pub(super) fn charge_with_tx_limit(
+    state: &crate::server::State,
+    slots: u64,
+    bytes: u64,
+    extra: Vec<TransactWriteAction>,
+    max_tx_items: usize,
+) -> S3Result<()> {
     let max_slots = state.config.multipart.max_multipart_uploads as u64;
     let max_bytes = state.config.limits.max_spool_bytes;
+    if slots > max_slots || bytes > max_bytes {
+        return Err(s3s::s3_error!(SlowDown, "Native multipart quota exceeded"));
+    }
+    if slots == 0 && bytes == 0 {
+        return transact(state, extra).map_err(error);
+    }
+
     let s_active = active_slot_stripes(max_slots);
     let b_active = active_byte_stripes(max_bytes);
     let active_for_fast = if slots > 0 && bytes > 0 {
@@ -180,7 +242,10 @@ fn update_charge(
     // Fast path: 0-read single-stripe conditional update within static fair-share bounds.
     let fast_s_cap = stripe_cap(max_slots, s_active, start);
     let fast_b_cap = stripe_cap(max_bytes, b_active, start);
-    if (slots == 0 || slots <= fast_s_cap) && (bytes == 0 || bytes <= fast_b_cap) {
+    if extra.len() < max_tx_items
+        && (slots == 0 || slots <= fast_s_cap)
+        && (bytes == 0 || bytes <= fast_b_cap)
+    {
         let mut actions = Vec::with_capacity(extra.len() + 1);
         actions.push(build_stripe_add_action(
             state.s3_tables.multipart,
@@ -199,50 +264,79 @@ fn update_charge(
     }
 
     // Multi-stripe / retry path: read all 64 stripes in one BatchGetReq and allocate strictly
-    // within per-stripe fair-share caps (`sum(cap) == max_total` exact invariant).
-    let max_with_extra = MAX_TRANSACT_WRITE_ITEMS.saturating_sub(extra.len()).max(1);
-    let mut pre_reserved: Vec<(usize, u64, u64)> = Vec::new();
+    // within per-stripe fair-share caps (`sum(cap) == max_total` exact invariant). Every
+    // intermediate chunk is durably journaled in `MP_PK_CHARGE` so crashes never leak quota.
+    let mut reservation: Option<Loaded<ChargeReservation>> = None;
+    let mut _active_guard: Option<ActiveChargeGuard<'_>> = None;
     let mut rem_slots = slots;
     let mut rem_bytes = bytes;
     let mut last_snapshot: Option<Vec<(usize, u64, u64)>> = None;
+    let mut conflicts = 0usize;
+    let max_iterations = MAX_QUOTA_CAS_RETRIES + QUOTA_STRIPES * 2;
 
-    for attempt in 0..MAX_QUOTA_CAS_RETRIES {
-        let stripes = match read_quota_stripes(&state.s3_tables) {
-            Ok(s) => s,
-            Err(failure) => {
-                rollback_pre_reserved(state, &pre_reserved);
-                return Err(error(failure));
+    for attempt in 0..max_iterations {
+        if conflicts >= MAX_QUOTA_CAS_RETRIES {
+            break;
+        }
+        let final_extra_items = extra.len() + usize::from(reservation.is_some());
+        if final_extra_items > max_tx_items {
+            rollback_reservation(state, reservation, max_tx_items);
+            return Err(s3s::s3_error!(InternalError));
+        }
+        let max_stripes_in_final = max_tx_items - final_extra_items;
+
+        let (plan, snap) = if rem_slots == 0 && rem_bytes == 0 {
+            (Vec::new(), Vec::new())
+        } else {
+            let stripes = match read_quota_stripes(&state.s3_tables) {
+                Ok(s) => s,
+                Err(failure) => {
+                    rollback_reservation(state, reservation, max_tx_items);
+                    return Err(error(failure));
+                }
+            };
+            let (total_slots, total_bytes) = sum_stripes(&stripes);
+            if (rem_slots > 0 && total_slots.saturating_add(rem_slots) > max_slots)
+                || (rem_bytes > 0 && total_bytes.saturating_add(rem_bytes) > max_bytes)
+            {
+                rollback_reservation(state, reservation, max_tx_items);
+                return Err(s3s::s3_error!(SlowDown, "Native multipart quota exceeded"));
             }
-        };
-        let (total_slots, total_bytes) = sum_stripes(&stripes);
-        if (rem_slots > 0 && total_slots.saturating_add(rem_slots) > max_slots)
-            || (rem_bytes > 0 && total_bytes.saturating_add(rem_bytes) > max_bytes)
-        {
-            rollback_pre_reserved(state, &pre_reserved);
-            return Err(s3s::s3_error!(SlowDown, "Native multipart quota exceeded"));
-        }
-        if let Some(prev) = &last_snapshot
-            && !extra.is_empty()
-            && prev.iter().all(|&(idx, s, b)| stripes[idx] == (s, b))
-        {
-            rollback_pre_reserved(state, &pre_reserved);
-            return Err(s3s::s3_error!(OperationAborted));
-        }
-
-        let offset = (start + attempt) % QUOTA_STRIPES;
-        let Some(plan) =
-            plan_charge_stripes(&stripes, rem_slots, rem_bytes, max_slots, max_bytes, offset)
-        else {
-            rollback_pre_reserved(state, &pre_reserved);
-            return Err(s3s::s3_error!(SlowDown, "Native multipart quota exceeded"));
+            if let Some(prev) = &last_snapshot
+                && !extra.is_empty()
+                && prev.iter().all(|&(idx, s, b)| stripes[idx] == (s, b))
+            {
+                rollback_reservation(state, reservation, max_tx_items);
+                return Err(s3s::s3_error!(OperationAborted));
+            }
+            let offset = (start + attempt) % QUOTA_STRIPES;
+            let Some(plan) =
+                plan_charge_stripes(&stripes, rem_slots, rem_bytes, max_slots, max_bytes, offset)
+            else {
+                rollback_reservation(state, reservation, max_tx_items);
+                return Err(s3s::s3_error!(SlowDown, "Native multipart quota exceeded"));
+            };
+            let snap: Vec<(usize, u64, u64)> = plan
+                .iter()
+                .map(|&(idx, _, _)| (idx, stripes[idx].0, stripes[idx].1))
+                .collect();
+            (plan, snap)
         };
 
-        if plan.len() > max_with_extra {
-            let chunk_len = MAX_TRANSACT_WRITE_ITEMS.min(plan.len() - 1);
+        if plan.len() > max_stripes_in_final {
+            if max_tx_items < 2 || extra.len() + 1 > max_tx_items {
+                rollback_reservation(state, reservation, max_tx_items);
+                return Err(s3s::s3_error!(InternalError));
+            }
+            let max_chunk_stripes = max_tx_items - 1;
+            let leave_for_final = usize::from(max_tx_items > extra.len() + 1);
+            let chunk_len = max_chunk_stripes
+                .min(plan.len().saturating_sub(leave_for_final))
+                .max(1);
             let chunk = &plan[..chunk_len];
-            let mut actions = Vec::with_capacity(chunk.len());
             let mut got_s = 0u64;
             let mut got_b = 0u64;
+            let mut actions = Vec::with_capacity(chunk.len() + 1);
             for &(idx, ds, db) in chunk {
                 let s_cap = stripe_cap(max_slots, s_active, idx);
                 let b_cap = stripe_cap(max_bytes, b_active, idx);
@@ -257,30 +351,85 @@ fn update_charge(
                 got_s += ds;
                 got_b += db;
             }
+            let lease_expires_ms =
+                model::time::now_ms().saturating_add(CHARGE_RESERVATION_LEASE_MS);
+            let (next_res, expected_rev) = match &reservation {
+                Some(existing) => {
+                    let mut updated = existing.value.clone();
+                    updated.slots = updated.slots.saturating_add(got_s);
+                    updated.bytes = updated.bytes.saturating_add(got_b);
+                    updated.touched = now();
+                    updated.lease_expires_ms = lease_expires_ms;
+                    (updated, Some(existing.rev))
+                }
+                None => {
+                    let id = match random_id() {
+                        Ok(id) => id,
+                        Err(err) => {
+                            rollback_reservation(state, reservation, max_tx_items);
+                            return Err(err);
+                        }
+                    };
+                    _active_guard = Some(ActiveChargeGuard::new(state, id.clone()));
+                    (
+                        ChargeReservation {
+                            id,
+                            slots: got_s,
+                            bytes: got_b,
+                            touched: now(),
+                            owner: state.instance_id().to_owned(),
+                            lease_expires_ms,
+                            refunded: RefundProgress::default(),
+                        },
+                        None,
+                    )
+                }
+            };
+            let (res_put, next_rev) =
+                match build_charge_reservation_put(state, &next_res, expected_rev) {
+                    Ok(built) => built,
+                    Err(err) => {
+                        rollback_reservation(state, reservation, max_tx_items);
+                        return Err(err);
+                    }
+                };
+            actions.push(res_put);
+            debug_assert!(actions.len() <= max_tx_items);
+
             match transact(state, actions) {
                 Ok(()) => {
-                    pre_reserved.extend_from_slice(chunk);
+                    reservation = Some(Loaded {
+                        value: next_res,
+                        rev: next_rev,
+                    });
                     rem_slots -= got_s;
                     rem_bytes -= got_b;
                     last_snapshot = None;
+                    conflicts = 0;
                     continue;
                 }
                 Err(model::Error::Conflict(_)) => {
+                    if let Some(existing) = &reservation {
+                        match reservation_still_owned(state, existing) {
+                            Ok(true) => {}
+                            Ok(false) => return Err(s3s::s3_error!(OperationAborted)),
+                            Err(err) => return Err(err),
+                        }
+                    } else {
+                        _active_guard = None;
+                    }
                     last_snapshot = None;
+                    conflicts += 1;
                     continue;
                 }
                 Err(failure) => {
-                    rollback_pre_reserved(state, &pre_reserved);
+                    rollback_reservation(state, reservation, max_tx_items);
                     return Err(error(failure));
                 }
             }
         }
 
-        let snap: Vec<(usize, u64, u64)> = plan
-            .iter()
-            .map(|&(idx, _, _)| (idx, stripes[idx].0, stripes[idx].1))
-            .collect();
-        let mut actions = Vec::with_capacity(plan.len() + extra.len());
+        let mut actions = Vec::with_capacity(plan.len() + final_extra_items);
         for &(idx, ds, db) in &plan {
             let s_cap = stripe_cap(max_slots, s_active, idx);
             let b_cap = stripe_cap(max_bytes, b_active, idx);
@@ -294,6 +443,15 @@ fn update_charge(
             ));
         }
         actions.extend(extra.iter().cloned());
+        if let Some(existing) = &reservation {
+            actions.push(TransactWriteAction::Delete {
+                table_id: state.s3_tables.multipart,
+                key: multipart_key(MP_PK_CHARGE, &existing.value.id),
+                condition: Some(rev_cond(existing.rev)),
+            });
+        }
+        debug_assert!(actions.len() <= max_tx_items);
+
         match transact(state, actions) {
             Ok(()) => {
                 if plan.len() > 1 {
@@ -302,146 +460,24 @@ fn update_charge(
                 return Ok(());
             }
             Err(model::Error::Conflict(_)) => {
+                if let Some(existing) = &reservation {
+                    match reservation_still_owned(state, existing) {
+                        Ok(true) => {}
+                        Ok(false) => return Err(s3s::s3_error!(OperationAborted)),
+                        Err(err) => return Err(err),
+                    }
+                }
                 last_snapshot = Some(snap);
+                conflicts += 1;
                 continue;
             }
             Err(failure) => {
-                rollback_pre_reserved(state, &pre_reserved);
+                rollback_reservation(state, reservation, max_tx_items);
                 return Err(error(failure));
             }
         }
     }
-    rollback_pre_reserved(state, &pre_reserved);
+
+    rollback_reservation(state, reservation, max_tx_items);
     Err(s3s::s3_error!(OperationAborted))
-}
-
-fn plan_refund_stripes(
-    stripes: &[(u64, u64); QUOTA_STRIPES],
-    mut need_slots: u64,
-    mut need_bytes: u64,
-) -> Vec<(usize, u64, u64)> {
-    let mut order: Vec<usize> = (0..QUOTA_STRIPES).collect();
-    order.sort_unstable_by(|&a, &b| {
-        stripes[b]
-            .1
-            .cmp(&stripes[a].1)
-            .then_with(|| stripes[b].0.cmp(&stripes[a].0))
-    });
-    let mut plan = Vec::new();
-    for idx in order {
-        if need_slots == 0 && need_bytes == 0 {
-            break;
-        }
-        let take_s = stripes[idx].0.min(need_slots);
-        let take_b = stripes[idx].1.min(need_bytes);
-        if take_s > 0 || take_b > 0 {
-            plan.push((idx, take_s, take_b));
-            need_slots -= take_s;
-            need_bytes -= take_b;
-        }
-    }
-    plan
-}
-
-fn update_refund(
-    state: &crate::server::State,
-    mut rem_slots: u64,
-    mut rem_bytes: u64,
-    extra: Vec<TransactWriteAction>,
-) -> S3Result<()> {
-    let max_stripe_ops_with_extra = MAX_TRANSACT_WRITE_ITEMS.saturating_sub(extra.len()).max(1);
-    for _ in 0..MAX_QUOTA_CAS_RETRIES {
-        let stripes = read_quota_stripes(&state.s3_tables).map_err(error)?;
-        let (total_slots, total_bytes) = sum_stripes(&stripes);
-        if total_slots < rem_slots || total_bytes < rem_bytes {
-            return Err(s3s::s3_error!(
-                InternalError,
-                "Native multipart quota underflow"
-            ));
-        }
-        let plan = plan_refund_stripes(&stripes, rem_slots, rem_bytes);
-        if plan.len() > max_stripe_ops_with_extra {
-            let chunk = &plan[..MAX_TRANSACT_WRITE_ITEMS.min(plan.len() - 1)];
-            let mut drain_actions = Vec::with_capacity(chunk.len());
-            let mut drained_s = 0u64;
-            let mut drained_b = 0u64;
-            for &(idx, s, b) in chunk {
-                drain_actions.push(build_stripe_add_action(
-                    state.s3_tables.multipart,
-                    idx,
-                    -(s as i128),
-                    -(b as i128),
-                    None,
-                    None,
-                ));
-                drained_s += s;
-                drained_b += b;
-            }
-            match transact(state, drain_actions) {
-                Ok(()) => {
-                    rem_slots -= drained_s;
-                    rem_bytes -= drained_b;
-                    continue;
-                }
-                Err(model::Error::Conflict(_)) => continue,
-                Err(failure) => return Err(error(failure)),
-            }
-        }
-        let snapshot_targets: Vec<(usize, u64, u64)> = plan
-            .iter()
-            .map(|&(idx, _, _)| (idx, stripes[idx].0, stripes[idx].1))
-            .collect();
-        let mut actions = Vec::with_capacity(plan.len() + extra.len());
-        for &(idx, s, b) in &plan {
-            actions.push(build_stripe_add_action(
-                state.s3_tables.multipart,
-                idx,
-                -(s as i128),
-                -(b as i128),
-                None,
-                None,
-            ));
-        }
-        actions.extend(extra.iter().cloned());
-        match transact(state, actions) {
-            Ok(()) => return Ok(()),
-            Err(model::Error::Conflict(_)) => {
-                if !extra.is_empty() {
-                    let after = read_quota_stripes(&state.s3_tables).map_err(error)?;
-                    if snapshot_targets
-                        .iter()
-                        .all(|&(idx, s, b)| after[idx] == (s, b))
-                    {
-                        return Err(s3s::s3_error!(OperationAborted));
-                    }
-                }
-                continue;
-            }
-            Err(failure) => return Err(error(failure)),
-        }
-    }
-    Err(s3s::s3_error!(OperationAborted))
-}
-
-pub(super) fn update(
-    state: &crate::server::State,
-    slots: i128,
-    bytes: i128,
-    extra: Vec<TransactWriteAction>,
-) -> S3Result<()> {
-    let max_slots = state.config.multipart.max_multipart_uploads as i128;
-    let max_bytes = state.config.limits.max_spool_bytes as i128;
-    if (slots > 0 && slots > max_slots) || (bytes > 0 && bytes > max_bytes) {
-        return Err(s3s::s3_error!(SlowDown, "Native multipart quota exceeded"));
-    }
-    if slots == 0 && bytes == 0 {
-        return transact(state, extra).map_err(error);
-    }
-    if slots >= 0 && bytes >= 0 {
-        return update_charge(state, slots as u64, bytes as u64, extra);
-    }
-    if slots <= 0 && bytes <= 0 {
-        return update_refund(state, (-slots) as u64, (-bytes) as u64, extra);
-    }
-    Err(s3s::s3_error!(InternalError))
 }

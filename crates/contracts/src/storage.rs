@@ -13,6 +13,10 @@ pub const TKV1_MAGIC: &[u8; 4] = &Magic::TableKvMutation.as_4();
 pub const TKV1_OP_PUT: u8 = 1;
 /// Wire operation tag for `TKV1` KV delete.
 pub const TKV1_OP_DELETE: u8 = 2;
+/// Wire operation tag for `TKV1` precondition asserting a key does not exist.
+pub const TKV1_OP_ASSERT_ABSENT: u8 = 3;
+/// Wire operation tag for `TKV1` precondition asserting a key equals expected bytes.
+pub const TKV1_OP_ASSERT_EQ: u8 = 4;
 
 /// Reserved `volume::Store` keyspace prefix for all table engine records.
 pub const TABLE_KEY_PREFIX: &[u8] = b"\x82tbl/";
@@ -61,6 +65,17 @@ pub fn is_authoritative_kv_key(key: &[u8]) -> bool {
         || key.starts_with(WORM_KEY_PREFIX)
 }
 
+/// Outcome of committing a conditional `TKV1` batch through [`KvDurabilityPort`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvCommitStatus {
+    /// Standalone/no-op durability port declined replication; caller commits directly to `Store`.
+    Unbridged,
+    /// Batch was durably ordered/replicated and all preconditions held; mutations were applied.
+    Committed,
+    /// Batch was ordered and projected, but a `TKV1` precondition failed; zero mutations applied.
+    ConditionFailed,
+}
+
 /// Canonical pure-KV durability, fencing, and Tier-1 quorum replication port across
 /// `Table`, `Branch`, `Auto-RAG`, `RDB`, `SQS`, `Projection`, and `Catalog`.
 pub trait KvDurabilityPort: Send + Sync {
@@ -83,6 +98,18 @@ pub trait KvDurabilityPort: Send + Sync {
     fn commit_kv_ops(&self, scope_id: u64, encoded_ops: &[u8]) -> Result<bool> {
         let _ = (scope_id, encoded_ops);
         Ok(false)
+    }
+
+    /// Commit a conditional `TKV1` batch (containing `AssertAbsent` / `AssertEq` preconditions)
+    /// through writer fencing and Tier-1 quorum replication, evaluating preconditions at commit
+    /// order so predicate mismatches are distinct from leadership/fencing errors.
+    fn commit_conditional_kv_ops(
+        &self,
+        scope_id: u64,
+        encoded_ops: &[u8],
+    ) -> Result<KvCommitStatus> {
+        let _ = (scope_id, encoded_ops);
+        Ok(KvCommitStatus::Unbridged)
     }
 
     /// Invoked after a KV batch commits at storage `generation`.
@@ -116,18 +143,22 @@ pub struct NoopKvDurabilityPort;
 
 impl KvDurabilityPort for NoopKvDurabilityPort {}
 
-/// Borrowed `TKV1` mutation operation decoded from or encoded into a `TKV1` batch frame.
+/// Borrowed `TKV1` mutation or precondition operation decoded from or encoded into a `TKV1` frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KvBatchOp<'a> {
     Put(&'a [u8], &'a [u8]),
     Delete(&'a [u8]),
+    AssertAbsent(&'a [u8]),
+    AssertEq(&'a [u8], &'a [u8]),
 }
 
-/// Owned `TKV1` mutation operation for standalone codec round-trip proofs.
+/// Owned `TKV1` mutation or precondition operation for standalone codec round-trip proofs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OwnedKvBatchOp {
     Put(Vec<u8>, Vec<u8>),
     Delete(Vec<u8>),
+    AssertAbsent(Vec<u8>),
+    AssertEq(Vec<u8>, Vec<u8>),
 }
 
 impl OwnedKvBatchOp {
@@ -135,6 +166,8 @@ impl OwnedKvBatchOp {
         match self {
             Self::Put(k, v) => KvBatchOp::Put(k, v),
             Self::Delete(k) => KvBatchOp::Delete(k),
+            Self::AssertAbsent(k) => KvBatchOp::AssertAbsent(k),
+            Self::AssertEq(k, v) => KvBatchOp::AssertEq(k, v),
         }
     }
 }
@@ -190,6 +223,21 @@ where
                 out.extend_from_slice(&klen.to_be_bytes());
                 out.extend_from_slice(key);
             }
+            KvBatchOp::AssertAbsent(key) => {
+                let klen = checked_u32_len(key.len(), "TKV1 key")?;
+                out.push(TKV1_OP_ASSERT_ABSENT);
+                out.extend_from_slice(&klen.to_be_bytes());
+                out.extend_from_slice(key);
+            }
+            KvBatchOp::AssertEq(key, value) => {
+                let klen = checked_u32_len(key.len(), "TKV1 key")?;
+                let vlen = checked_u32_len(value.len(), "TKV1 value")?;
+                out.push(TKV1_OP_ASSERT_EQ);
+                out.extend_from_slice(&klen.to_be_bytes());
+                out.extend_from_slice(key);
+                out.extend_from_slice(&vlen.to_be_bytes());
+                out.extend_from_slice(value);
+            }
         }
     }
     Ok(out)
@@ -205,7 +253,7 @@ pub fn decode_tkv1_with<'a, T>(
     bytes: &'a [u8],
     limits: &Tkv1Limits,
     is_allowed_kv_key: impl Fn(&[u8]) -> bool,
-    mut on_op: impl FnMut(&'a [u8], Option<&'a [u8]>) -> T,
+    mut on_op: impl FnMut(KvBatchOp<'a>) -> T,
 ) -> Result<Vec<T>> {
     if bytes.len() > limits.max_transfer_bytes {
         return Err(Error::InvalidArgument(
@@ -252,11 +300,27 @@ pub fn decode_tkv1_with<'a, T>(
                 let val = reader.read_slice(vlen)?;
                 write_ops = write_ops.saturating_add(1);
                 write_bytes = write_bytes.saturating_add(vlen);
-                on_op(key, Some(val))
+                on_op(KvBatchOp::Put(key, val))
             }
             TKV1_OP_DELETE => {
                 write_ops = write_ops.saturating_add(1);
-                on_op(key, None)
+                on_op(KvBatchOp::Delete(key))
+            }
+            TKV1_OP_ASSERT_ABSENT => {
+                write_ops = write_ops.saturating_add(1);
+                on_op(KvBatchOp::AssertAbsent(key))
+            }
+            TKV1_OP_ASSERT_EQ => {
+                let vlen = reader.read_u32_be()? as usize;
+                if vlen > limits.max_value_bytes {
+                    return Err(Error::InvalidArgument(
+                        "TKV1 value exceeds max value bytes".into(),
+                    ));
+                }
+                let val = reader.read_slice(vlen)?;
+                write_ops = write_ops.saturating_add(1);
+                write_bytes = write_bytes.saturating_add(vlen);
+                on_op(KvBatchOp::AssertEq(key, val))
             }
             _ => {
                 return Err(Error::Corruption("unknown TKV1 operation tag".into()));
@@ -280,10 +344,7 @@ pub fn decode_tkv1_ops<'a>(
     limits: &Tkv1Limits,
     is_allowed_kv_key: impl Fn(&[u8]) -> bool,
 ) -> Result<Vec<KvBatchOp<'a>>> {
-    decode_tkv1_with(bytes, limits, is_allowed_kv_key, |key, val| match val {
-        Some(v) => KvBatchOp::Put(key, v),
-        None => KvBatchOp::Delete(key),
-    })
+    decode_tkv1_with(bytes, limits, is_allowed_kv_key, |op| op)
 }
 
 /// Decode owned operations via [`decode_tkv1_ops`].
@@ -292,9 +353,11 @@ pub fn decode_tkv1_owned(
     limits: &Tkv1Limits,
     is_allowed_kv_key: impl Fn(&[u8]) -> bool,
 ) -> Result<Vec<OwnedKvBatchOp>> {
-    decode_tkv1_with(bytes, limits, is_allowed_kv_key, |key, val| match val {
-        Some(v) => OwnedKvBatchOp::Put(key.to_vec(), v.to_vec()),
-        None => OwnedKvBatchOp::Delete(key.to_vec()),
+    decode_tkv1_with(bytes, limits, is_allowed_kv_key, |op| match op {
+        KvBatchOp::Put(key, val) => OwnedKvBatchOp::Put(key.to_vec(), val.to_vec()),
+        KvBatchOp::Delete(key) => OwnedKvBatchOp::Delete(key.to_vec()),
+        KvBatchOp::AssertAbsent(key) => OwnedKvBatchOp::AssertAbsent(key.to_vec()),
+        KvBatchOp::AssertEq(key, val) => OwnedKvBatchOp::AssertEq(key.to_vec(), val.to_vec()),
     })
 }
 
@@ -313,6 +376,8 @@ mod tests {
             OwnedKvBatchOp::Put(b"\x83rdb/r/2".to_vec(), b"rdb-data".to_vec()),
             OwnedKvBatchOp::Put(b"\x83rdb_ob/1".to_vec(), b"rdb-ob".to_vec()),
             OwnedKvBatchOp::Put(b"\x82sqs/q1".to_vec(), b"sqs-val".to_vec()),
+            OwnedKvBatchOp::AssertAbsent(b"SQS1\0m\0abcdefgh".to_vec()),
+            OwnedKvBatchOp::AssertEq(b"SQS1\0d\0abcdefgh".to_vec(), b"prev-dedup".to_vec()),
             OwnedKvBatchOp::Put(b"SQS1\0m\0abcdefgh".to_vec(), b"sqs-cell".to_vec()),
             OwnedKvBatchOp::Put(b"\x82proj/p1".to_vec(), b"proj-val".to_vec()),
             OwnedKvBatchOp::Put(b"\x82proj_inode/p1\0i1".to_vec(), b"inode".to_vec()),

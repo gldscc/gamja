@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -24,6 +25,7 @@ MSA_COMPONENTS = (
     "gw-webdav",
     "gw-table",
     "gw-sqs",
+    "gw-lambda",
     "gw-rdb",
     "id-vault",
     "csi",
@@ -41,6 +43,7 @@ REQUIRED_BINARIES = (
     "gamja-gw-webdav",
     "gamja-gw-table",
     "gamja-gw-sqs",
+    "gamja-gw-lambda",
     "gamja-gw-rdb",
     "gamja-id",
     "gamja-csi",
@@ -82,7 +85,7 @@ def resolve_bin_dir() -> Path:
     ]
     if missing:
         raise SystemExit(
-            f"Build all 11 MSA binaries first (`mise run build`) or set GAMJA_BIN_DIR; "
+            f"Build all {len(REQUIRED_BINARIES)} MSA binaries first (`mise run build`) or set GAMJA_BIN_DIR; "
             f"missing in {bin_dir}: {', '.join(missing)}"
         )
     return bin_dir
@@ -134,6 +137,7 @@ def check_service_env_config(bin_dir: Path, service_name: str, service_def: dict
         "gamja-gw-webdav": "gamja-gw-webdav",
         "gamja-gw-table": "gamja-gw-table",
         "gamja-gw-sqs": "gamja-gw-sqs",
+        "gamja-gw-lambda": "gamja-gw-lambda",
         "gamja-gw-rdb": "gamja-gw-rdb",
         "gamja-id": "gamja-id",
     }
@@ -152,7 +156,7 @@ def check_docker(bin_dir: Path):
     check_controller_configs(bin_dir)
 
     caddy = (DOCKER_DIR / "proxy" / "Caddyfile").read_text()
-    for upstream in ("gamja-gw-s3:9000", "gamja-gw-registry:5000", "gamja-gw-webdav:8081", "gamja-gw-table:8000", "gamja-gw-sqs:8085", "gamja-gw-rdb:8086", "gamja-id:8084", "gamja-console:8080"):
+    for upstream in ("gamja-gw-s3:9000", "gamja-gw-registry:5000", "gamja-gw-webdav:8081", "gamja-gw-table:8000", "gamja-gw-sqs:8085", "gamja-gw-lambda:8087", "gamja-gw-rdb:8086", "gamja-id:8084", "gamja-console:8080"):
         if upstream not in caddy:
             raise SystemExit(f"Caddyfile missing required MSA upstream: {upstream}")
     for forbidden in ("@table_vec", "/v1/tables/*", "header X-Amz-Target *"):
@@ -174,12 +178,13 @@ def check_docker(bin_dir: Path):
         ("webdav", ["-f", "compose.yaml", "--profile", "webdav"], set(), {"gamja-gw-webdav"}),
         ("table", ["-f", "compose.yaml", "--profile", "table"], set(), {"gamja-gw-table"}),
         ("sqs", ["-f", "compose.yaml", "--profile", "sqs"], set(), {"gamja-gw-sqs"}),
+        ("lambda", ["-f", "compose.yaml", "--profile", "lambda"], set(), {"gamja-gw-lambda"}),
         ("rdb", ["-f", "compose.yaml", "--profile", "rdb"], set(), {"gamja-gw-rdb"}),
         ("id-vault", ["-f", "compose.yaml", "--profile", "id-vault"], set(), {"gamja-id"}),
-        ("direct", ["-f", "compose.yaml", "-f", "compose.direct.yaml", "--profile", "nfs", "--profile", "registry", "--profile", "webdav", "--profile", "table", "--profile", "sqs", "--profile", "rdb", "--profile", "id-vault"],
-         {"gamja-gw-nfs"}, {"gamja-agent", "gamja-console", "gamja-gw-s3", "gamja-gw-nfs", "gamja-gw-registry", "gamja-gw-webdav", "gamja-gw-table", "gamja-gw-sqs", "gamja-gw-rdb", "gamja-id", "gamja-proxy"}),
-        ("ha", ["-f", "compose.yaml", "-f", "compose.ha.yaml", "--profile", "init", "--profile", "nfs", "--profile", "registry", "--profile", "webdav", "--profile", "table", "--profile", "sqs", "--profile", "rdb", "--profile", "id-vault"],
-         {"gamja-gw-nfs"}, {"gamja-controller-1", "gamja-controller-2", "gamja-controller-3", "gamja-agent-1", "gamja-agent-2", "gamja-agent-3", "gamja-gw-table", "gamja-gw-sqs", "gamja-gw-rdb", "gamja-id", "init-ha-controllers"}),
+        ("direct", ["-f", "compose.yaml", "-f", "compose.direct.yaml", "--profile", "nfs", "--profile", "registry", "--profile", "webdav", "--profile", "table", "--profile", "sqs", "--profile", "lambda", "--profile", "rdb", "--profile", "id-vault"],
+         {"gamja-gw-nfs"}, {"gamja-agent", "gamja-console", "gamja-gw-s3", "gamja-gw-nfs", "gamja-gw-registry", "gamja-gw-webdav", "gamja-gw-table", "gamja-gw-sqs", "gamja-gw-lambda", "gamja-gw-rdb", "gamja-id", "gamja-proxy"}),
+        ("ha", ["-f", "compose.yaml", "-f", "compose.ha.yaml", "--profile", "init", "--profile", "nfs", "--profile", "registry", "--profile", "webdav", "--profile", "table", "--profile", "sqs", "--profile", "lambda", "--profile", "rdb", "--profile", "id-vault"],
+         {"gamja-gw-nfs"}, {"gamja-controller-1", "gamja-controller-2", "gamja-controller-3", "gamja-agent-1", "gamja-agent-2", "gamja-agent-3", "gamja-gw-table", "gamja-gw-sqs", "gamja-gw-lambda", "gamja-gw-rdb", "gamja-id", "init-ha-controllers"}),
     ]
 
     for label, extra_args, nfs_enabled, expected_services in profiles:
@@ -375,6 +380,183 @@ def check_helm_id_vault(bin_dir: Path):
     print("Helm idVault opt-in (default=false, enabled=true, check-config, Ingress, NetworkPolicy 443/587/465) verified.")
 
 
+LAMBDA_BLOCKED_IPV4 = {
+    "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12",
+    "192.0.0.0/24", "192.88.99.0/24", "192.168.0.0/16", "198.18.0.0/15", "224.0.0.0/4", "240.0.0.0/4",
+}
+LAMBDA_BLOCKED_IPV6 = {
+    "::/64", "::1/128", "64:ff9b::/96", "64:ff9b:1::/48", "100::/64", "2001::/32", "2001:2::/48",
+    "2001:db8::/32", "2002::/16", "fc00::/7", "fe80::/10", "fec0::/10", "ff00::/8",
+}
+
+
+def lambda_egress_rules(docs: list[dict]) -> list[dict]:
+    """Return gw-lambda egress rules after asserting every rule names its peers AND its ports."""
+    spec = next(
+        d["spec"] for d in docs
+        if d["kind"] == "NetworkPolicy" and d["metadata"]["name"] == "test-gamja-gw-lambda-egress"
+    )
+    if spec["policyTypes"] != ["Egress"] or spec["podSelector"]["matchLabels"].get("app.kubernetes.io/component") != "gw-lambda":
+        raise SystemExit(f"Helm gw-lambda-egress must be an Egress policy selecting gw-lambda: {spec}")
+    for rule in spec["egress"]:
+        if not rule.get("to") or not rule.get("ports") or not all(rule["to"]):
+            raise SystemExit(f"Helm gw-lambda-egress rules must never omit `to` or `ports`: {rule}")
+        ports = {(p["port"], p["protocol"]) for p in rule["ports"]}
+        if any("ipBlock" in peer for peer in rule["to"]) and ports != {(443, "TCP")}:
+            raise SystemExit(f"Helm gw-lambda-egress ipBlock peers must be limited to 443/TCP: {rule}")
+    return spec["egress"]
+
+
+def lambda_pod_targets(rules: list[dict]) -> set[tuple[str, int]]:
+    """Return every (component, port) reachable through a podSelector peer."""
+    return {
+        (peer["podSelector"]["matchLabels"].get("app.kubernetes.io/component"), port["port"])
+        for rule in rules for peer in rule["to"] if "podSelector" in peer for port in rule["ports"]
+    }
+
+
+def check_lambda_public_blocks(rules: list[dict], expected: dict[str, set[str]]):
+    """Assert :443 ipBlocks match `expected` (cidr -> ranges that must be excluded) and are API-valid."""
+    blocks = {peer["ipBlock"]["cidr"]: peer["ipBlock"].get("except", []) for rule in rules for peer in rule["to"] if "ipBlock" in peer}
+    if set(blocks) != set(expected):
+        raise SystemExit(f"Helm gw-lambda-egress ipBlocks must be {sorted(expected)}, got {sorted(blocks)}")
+    for cidr, required in expected.items():
+        parent = ipaddress.ip_network(cidr)
+        excluded = [ipaddress.ip_network(item) for item in blocks[cidr]]
+        for net in excluded:
+            # The Kubernetes API requires strict subsets and rejects IPv4-mapped excepts under ::/0.
+            mapped = net.version == 6 and net.network_address.ipv4_mapped is not None
+            if net.version != parent.version or net == parent or not net.subnet_of(parent) or mapped:
+                raise SystemExit(f"Helm gw-lambda-egress except {net} is not a valid strict subset of {cidr}")
+        for item in required:
+            if not any(ipaddress.ip_network(item).subnet_of(net) for net in excluded):
+                raise SystemExit(f"Helm gw-lambda-egress {cidr} must exclude {item}")
+
+
+def check_helm_lambda(bin_dir: Path):
+    import tempfile
+    # 1. Default opt-in check: lambda.enabled=false must not render or mention gw-lambda anywhere.
+    default_docs = render_helm_docs("--set", "networkPolicy.enabled=true", "--set", "observability.serviceMonitor.enabled=true")
+    if "gw-lambda" in json.dumps(default_docs):
+        raise SystemExit("Helm default render must keep lambda.enabled=false and omit every gw-lambda resource")
+
+    # 2. Enabled check: workload, config, public ingress, and strict egress.
+    base = (
+        "--set", "lambda.enabled=true",
+        "--set", "networkPolicy.enabled=true",
+        "--set", "networkPolicy.httpCIDRs[0]=10.240.10.0/24",
+        "--set", r"networkPolicy.internalPeers[0].namespaceSelector.matchLabels.kubernetes\.io/metadata\.name=gamja-control",
+    )
+    docs = render_helm_docs(
+        *base,
+        "--set", "lambda.podDisruptionBudget.enabled=true",
+        "--set", "lambda.autoscaling.enabled=true",
+        "--set", "ingress.enabled=true",
+        "--set", "ingress.className=nginx",
+        "--set", "ingress.tlsSecretName=gamja-tls",
+        "--set", "ingress.lambdaHost=lambda.gamja.example.invalid",
+        "--set", "auth.trustedProxyCIDRs[0]=10.240.10.0/24",
+    )
+    by_id = {(d["kind"], d["metadata"]["name"]): d for d in docs}
+    for kind in ("Deployment", "Service", "ServiceAccount", "PodDisruptionBudget", "HorizontalPodAutoscaler"):
+        if (kind, "test-gamja-gw-lambda") not in by_id:
+            raise SystemExit(f"Helm --set lambda.enabled=true must render {kind} test-gamja-gw-lambda")
+    pod = by_id[("Deployment", "test-gamja-gw-lambda")]["spec"]["template"]["spec"]
+    container = pod["containers"][0]
+    if (
+        pod["serviceAccountName"] != "test-gamja-gw-lambda"
+        or pod["automountServiceAccountToken"] is not False
+        or pod["securityContext"]["runAsUser"] != 10001
+        or pod["securityContext"]["runAsNonRoot"] is not True
+        or container["command"] != ["/usr/local/bin/gamja-gw-lambda"]
+        or container["securityContext"] != {
+            "allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True, "capabilities": {"drop": ["ALL"]},
+        }
+    ):
+        raise SystemExit("Helm gw-lambda Deployment must run non-root 10001 with read-only rootfs, no capabilities, and no automounted token")
+    if "test-gamja-gw-lambda" not in json.dumps(by_id[("Ingress", "test-gamja")]["spec"]):
+        raise SystemExit("Helm Ingress must route ingress.lambdaHost to test-gamja-gw-lambda")
+    public_np = by_id[("NetworkPolicy", "test-gamja-public-http")]["spec"]
+    if (
+        "gw-lambda" not in public_np["podSelector"]["matchExpressions"][0]["values"]
+        or 8087 not in {p["port"] for p in public_np["ingress"][0]["ports"]}
+    ):
+        raise SystemExit("Helm public-http NetworkPolicy must include gw-lambda on TCP 8087")
+
+    rules = lambda_egress_rules(docs)
+    if lambda_pod_targets(rules) != {("agent", 7000), ("controller", 7443)}:
+        raise SystemExit(f"Helm gw-lambda-egress must reach only agent/controller pods by default, got {lambda_pod_targets(rules)}")
+    namespaces = {
+        (peer["namespaceSelector"]["matchLabels"]["kubernetes.io/metadata.name"], port["port"], port["protocol"])
+        for rule in rules for peer in rule["to"] if "namespaceSelector" in peer for port in rule["ports"]
+    }
+    if namespaces != {("gamja-control", 7443, "TCP"), ("kube-system", 53, "UDP"), ("kube-system", 53, "TCP")}:
+        raise SystemExit(f"Helm gw-lambda-egress must limit namespaces to controller :7443 and DNS :53, got {namespaces}")
+    check_lambda_public_blocks(rules, {"0.0.0.0/0": LAMBDA_BLOCKED_IPV4})
+
+    config = next(d["data"] for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"].endswith("-config"))
+    with tempfile.TemporaryDirectory(prefix="gamja-helm-lambda-") as d:
+        cfg_path = Path(d) / "gw-lambda.toml"
+        cfg_path.write_text(config["gw-lambda.toml"])
+        run([str(bin_dir / "gamja-gw-lambda"), "check-config", str(cfg_path)], environment=clean_gamja_env())
+
+    # 3. Egress variants: operator exclusions per IP family, allowlist replacement, no public egress.
+    dual_stack = render_helm_docs(
+        *base, "--set", "lambda.enableIpv6Egress=true",
+        "--set", "lambda.egressBlockedCIDRs={203.0.113.0/24,2600:1f00::/24}",
+    )
+    check_lambda_public_blocks(lambda_egress_rules(dual_stack), {
+        "0.0.0.0/0": LAMBDA_BLOCKED_IPV4 | {"203.0.113.0/24"},
+        "::/0": LAMBDA_BLOCKED_IPV6 | {"2600:1f00::/24"},
+    })
+    allowlist = render_helm_docs(*base, "--set", "lambda.externalEgressCIDRs={104.16.0.0/13,2606:4700::/32}")
+    check_lambda_public_blocks(lambda_egress_rules(allowlist), {"104.16.0.0/13": set(), "2606:4700::/32": set()})
+    closed = render_helm_docs(*base, "--set", "lambda.allowPublicHttpsEgress=false")
+    check_lambda_public_blocks(lambda_egress_rules(closed), {})
+
+    # 4. Internal gateway access opens only enabled data gateways, on both the egress and ingress side.
+    internal = render_helm_docs(*base, "--set", "lambda.internalGatewayAccess.enabled=true", "--set", "sqs.enabled=true", "--set", "rdb.enabled=true")
+    targets = lambda_pod_targets(lambda_egress_rules(internal))
+    if targets != {("agent", 7000), ("controller", 7443), ("gw-s3", 9000), ("gw-sqs", 8085)}:
+        raise SystemExit(f"Helm internalGatewayAccess must open only enabled gw-s3/gw-sqs/gw-table, got {targets}")
+    admitted = {
+        (d["spec"]["podSelector"]["matchLabels"]["app.kubernetes.io/component"], d["spec"]["ingress"][0]["ports"][0]["port"])
+        for d in internal if d["kind"] == "NetworkPolicy" and d["metadata"]["name"].endswith("-from-lambda")
+    }
+    if admitted != {("gw-s3", 9000), ("gw-sqs", 8085)}:
+        raise SystemExit(f"Helm internalGatewayAccess must admit gw-lambda ingress on the same gateways, got {admitted}")
+
+    # 5. Rejection matrix.
+    rejections = [
+        ("lambda.metricsPort=8087", "must differ"),
+        ("lambda.requestTimeoutSeconds=59", "maxTimeoutSeconds"),
+        ("lambda.drainTimeoutSeconds=66", "drainTimeoutSeconds"),
+        ("lambda.maxBodyBytes=4096", "maxPayloadBytes"),
+        ("lambda.maxBlockingWorkers=4", "lambda.runtime.maxIsolates must be less than lambda.maxBlockingWorkers"),
+        ("lambda.resources.limits.memory=1024Mi", "lambda.resources.limits.memory must be at least 2248 MiB"),
+        ("networkPolicy.enabled=false", "lambda.enabled requires networkPolicy.enabled=true"),
+        ("lambda.externalEgressCIDRs={104.16.0.0/13},lambda.egressBlockedCIDRs={104.16.1.0/24}", "mutually exclusive"),
+        ("lambda.egressBlockedCIDRs={0.0.0.0/0}", "egressBlockedCIDRs"),
+        ("lambda.egressBlockedCIDRs={::ffff:0:0/96}", "egressBlockedCIDRs"),
+        ("lambda.autoscaling.enabled=true,lambda.autoscaling.maxReplicas=1", "maxReplicas"),
+        ("lambda.podDisruptionBudget.minAvailable=1,lambda.podDisruptionBudget.maxUnavailable=1", "podDisruptionBudget"),
+    ] + [
+        (f"lambda.externalEgressCIDRs={{{cidr}}}", "externalEgressCIDRs")
+        for cidr in (
+            "0.0.0.0/0", "0.0.0.0/1", "10.1.2.3/32", "100.0.0.0/8", "169.254.169.254/32", "172.0.0.0/8", "192.0.0.0/16",
+            "::/0", "fd00::/8", "2000::/3", "2001::/32", "2001:db8::/32", "2002:a00::/24",
+        )
+    ]
+    for values, reason in rejections:
+        bad = subprocess.run(
+            ["helm", "template", "test", str(ROOT / "deploy" / "helm"), *base, "--set", values],
+            cwd=ROOT, text=True, capture_output=True,
+        )
+        if bad.returncode == 0 or reason not in bad.stderr:
+            raise SystemExit(f"Helm must reject {values} ({reason}): {bad.stderr}")
+    print(f"Helm lambda opt-in (default=false, check-config, strict gw-lambda-egress, {len(rejections)} rejections) verified.")
+
+
 def check_helm(bin_dir: Path):
     if not shutil.which("helm") or not shutil.which("ruby"):
         raise SystemExit("Helm and Ruby's standard YAML parser are required for chart validation")
@@ -383,6 +565,7 @@ def check_helm(bin_dir: Path):
     print(output.strip())
     check_helm_autopilot(bin_dir)
     check_helm_id_vault(bin_dir)
+    check_helm_lambda(bin_dir)
 
 
 def main():

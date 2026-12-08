@@ -1,0 +1,193 @@
+//! Execution of classified Lambda requests.
+
+use super::{
+    error::{LambdaError, LambdaResult},
+    router::{ClassifiedLambdaRequest, LambdaRoute, RouteAuthorization, classify_request},
+    wire::{
+        LambdaHttpRequest, LambdaHttpResponse, X_AMZ_EXECUTED_VERSION, X_AMZ_FUNCTION_ERROR,
+        X_AMZ_LOG_RESULT,
+    },
+};
+use crate::{
+    ports::{CodeBundleStore, FunctionMetadataStore, FunctionRuntime},
+    service::{InvokeOutput, LambdaService},
+};
+use http::{HeaderValue, StatusCode};
+use std::{future::Future, sync::Arc};
+
+/// Run an already authorized request.
+///
+/// Mutations run on a detached task, so a client disconnect cannot drop one between its bundle and
+/// metadata writes.
+pub async fn execute<M, C, R>(
+    service: &Arc<LambdaService<M, C, R>>,
+    classified: ClassifiedLambdaRequest,
+) -> LambdaHttpResponse
+where
+    M: FunctionMetadataStore,
+    C: CodeBundleStore,
+    R: FunctionRuntime,
+{
+    let ClassifiedLambdaRequest {
+        request_id,
+        namespace,
+        body_len,
+        route,
+        ..
+    } = classified;
+    let max_body = service.policy().max_body_bytes;
+    let result = if body_len > max_body {
+        Err(LambdaError::RequestTooLarge(format!(
+            "Request must be smaller than {max_body} bytes"
+        )))
+    } else if route.is_mutation() {
+        let service = Arc::clone(service);
+        tokio::spawn(async move { run_route(&service, &namespace, route).await })
+            .await
+            .unwrap_or_else(|e| Err(LambdaError::Service(format!("Lambda mutation task: {e}"))))
+    } else {
+        run_route(service, &namespace, route).await
+    };
+    match result {
+        Ok(response) => response.with_request_id(&request_id),
+        Err(error) => LambdaHttpResponse::error(&error, &request_id),
+    }
+}
+
+/// Classify, authorize, and execute a request from a verified caller in `namespace`.
+pub async fn dispatch<M, C, R, A, F>(
+    service: &Arc<LambdaService<M, C, R>>,
+    req: &LambdaHttpRequest,
+    namespace: &str,
+    authorize: A,
+) -> LambdaHttpResponse
+where
+    M: FunctionMetadataStore,
+    C: CodeBundleStore,
+    R: FunctionRuntime,
+    A: FnOnce(RouteAuthorization) -> F,
+    F: Future<Output = LambdaResult<()>>,
+{
+    let classified = match classify_request(req, service.region(), namespace) {
+        Ok(classified) => classified,
+        Err(error) => return LambdaHttpResponse::error(&error, &req.request_id),
+    };
+    match authorize(classified.authorization().clone()).await {
+        Ok(()) => execute(service, classified).await,
+        Err(error) => LambdaHttpResponse::error(&error, &req.request_id),
+    }
+}
+
+async fn run_route<M, C, R>(
+    service: &LambdaService<M, C, R>,
+    ns: &str,
+    route: LambdaRoute,
+) -> LambdaResult<LambdaHttpResponse>
+where
+    M: FunctionMetadataStore,
+    C: CodeBundleStore,
+    R: FunctionRuntime,
+{
+    use LambdaHttpResponse as Response;
+    const OK: StatusCode = StatusCode::OK;
+    const CREATED: StatusCode = StatusCode::CREATED;
+    const NO_CONTENT: StatusCode = StatusCode::NO_CONTENT;
+    match route {
+        LambdaRoute::CreateFunction {
+            name,
+            role,
+            request,
+        } => Response::json(
+            CREATED,
+            &service.create_function(ns, name, role, *request).await?,
+        ),
+        LambdaRoute::ListFunctions(page) => {
+            Response::json(OK, &service.list_functions(ns, page).await?)
+        }
+        LambdaRoute::GetFunction(target) => {
+            Response::json(OK, &service.get_function(ns, &target).await?)
+        }
+        LambdaRoute::GetFunctionConfiguration(target) => {
+            Response::json(OK, &service.get_function_configuration(ns, &target).await?)
+        }
+        LambdaRoute::UpdateFunctionCode { name, request } => {
+            Response::json(OK, &service.update_function_code(ns, &name, request).await?)
+        }
+        LambdaRoute::UpdateFunctionConfiguration { name, request } => Response::json(
+            OK,
+            &service
+                .update_function_configuration(ns, &name, *request)
+                .await?,
+        ),
+        LambdaRoute::DeleteFunction(target) => {
+            service.delete_function(ns, &target).await?;
+            Ok(Response::empty(NO_CONTENT))
+        }
+        LambdaRoute::PublishVersion { name, request } => {
+            Response::json(CREATED, &service.publish_version(ns, &name, request).await?)
+        }
+        LambdaRoute::ListVersionsByFunction { name, page } => {
+            Response::json(OK, &service.list_versions(ns, &name, page).await?)
+        }
+        LambdaRoute::CreateAlias { name, request } => {
+            Response::json(CREATED, &service.create_alias(ns, name, request).await?)
+        }
+        LambdaRoute::ListAliases { name, target, page } => {
+            Response::json(OK, &service.list_aliases(ns, &name, target, page).await?)
+        }
+        LambdaRoute::GetAlias { name, alias } => {
+            Response::json(OK, &service.get_alias(ns, &name, &alias).await?)
+        }
+        LambdaRoute::UpdateAlias {
+            name,
+            alias,
+            request,
+        } => Response::json(OK, &service.update_alias(ns, &name, &alias, request).await?),
+        LambdaRoute::DeleteAlias { name, alias } => {
+            service.delete_alias(ns, &name, &alias).await?;
+            Ok(Response::empty(NO_CONTENT))
+        }
+        LambdaRoute::Invoke { target, input } => {
+            invoke_response(service.invoke(ns, &target, input).await?)
+        }
+        LambdaRoute::TagResource { name, request } => {
+            service.tag_resource(ns, &name, request).await?;
+            Ok(Response::empty(NO_CONTENT))
+        }
+        LambdaRoute::UntagResource { name, tag_keys } => {
+            service.untag_resource(ns, &name, &tag_keys).await?;
+            Ok(Response::empty(NO_CONTENT))
+        }
+        LambdaRoute::ListTags { name } => Response::json(OK, &service.list_tags(ns, &name).await?),
+    }
+}
+
+fn invoke_response(output: InvokeOutput) -> LambdaResult<LambdaHttpResponse> {
+    let InvokeOutput::Completed {
+        payload,
+        executed_version,
+        function_error,
+        log_result,
+    } = output
+    else {
+        return Ok(LambdaHttpResponse::empty(StatusCode::NO_CONTENT));
+    };
+    let text = |value: &str| {
+        HeaderValue::from_str(value)
+            .map_err(|e| LambdaError::Service(format!("encode invoke header: {e}")))
+    };
+    let mut response = LambdaHttpResponse::json_bytes(StatusCode::OK, payload);
+    response
+        .headers
+        .insert(X_AMZ_EXECUTED_VERSION, text(&executed_version)?);
+    if let Some(kind) = function_error {
+        response.headers.insert(
+            X_AMZ_FUNCTION_ERROR,
+            HeaderValue::from_static(kind.as_str()),
+        );
+    }
+    if let Some(log) = log_result {
+        response.headers.insert(X_AMZ_LOG_RESULT, text(&log)?);
+    }
+    Ok(response)
+}

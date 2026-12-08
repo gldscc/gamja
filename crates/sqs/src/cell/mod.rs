@@ -29,6 +29,7 @@ use wheel::{TimerKind, TimingWheel};
 
 pub const NUM_CELLS: usize = 16;
 const FIFO_DEDUP_WINDOW_MS: u64 = 300_000;
+const MAX_DEDUP_CAS_ATTEMPTS: usize = 16;
 
 #[derive(Clone, Debug)]
 pub(crate) struct MsgIndex {
@@ -242,7 +243,6 @@ impl QueueRuntime {
         let md5_body = md5_of_body(&req.message_body);
         let md5_attrs = md5_of_attributes(&req.message_attributes);
         let md5_sys = md5_of_attributes(&req.message_system_attributes);
-        let now = now_ms();
 
         let (group_id, dedup_info) = if queue.fifo {
             let group = req
@@ -281,136 +281,174 @@ impl QueueRuntime {
                 ""
             };
             let dkey = dedup_key(&self.qhash, scope_key, &dedup_id);
-            if let Some(existing) = self.durable.get_dedup(&dkey)?
-                && existing.expires_at_ms > now
-            {
-                return Ok(SendMessageResp {
-                    message_id: existing.message_id,
-                    md5_of_message_body: existing.md5_of_body,
-                    md5_of_message_attributes: existing.md5_of_attributes,
-                    md5_of_message_system_attributes: existing.md5_of_system_attributes,
-                    sequence_number: existing.sequence_number,
-                });
-            }
             (Some(group.to_owned()), Some((dedup_id, dkey)))
         } else {
             (req.message_group_id.clone(), None)
         };
 
-        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
-        let cell_idx = match &group_id {
-            Some(g) if queue.fifo => {
-                let h = blake3::hash(g.as_bytes());
-                usize::from(h.as_bytes()[0]) % NUM_CELLS
-            }
-            _ => self.rr_cell.fetch_add(1, Ordering::Relaxed) % NUM_CELLS,
-        };
-        let cell = cell_idx as u16;
-        let sequence_number = if queue.fifo {
-            let fseq = self.next_fifo_seq.fetch_add(1, Ordering::Relaxed);
-            Some(format!("{fseq:020}"))
+        let max_attempts = if dedup_info.is_some() {
+            MAX_DEDUP_CAS_ATTEMPTS
         } else {
-            None
+            1
         };
-        let message_id = format_message_id(seq, now);
-        let (payload, slab_guard) = self.durable.store_payload_staged(&req.message_body)?;
-        let visible_at_ms = now.saturating_add(u64::from(delay_secs) * 1000);
 
-        let stored = StoredMessageRecord {
-            seq,
-            cell,
-            message_id: message_id.clone(),
-            sent_ts_ms: now,
-            visible_at_ms,
-            receive_count: 0,
-            first_receive_ts_ms: None,
-            group_id: group_id.clone(),
-            dedup_id: dedup_info.as_ref().map(|(id, _)| id.clone()),
-            sequence_number: sequence_number.clone(),
-            md5_of_body: md5_body.clone(),
-            md5_of_attributes: md5_attrs.clone(),
-            md5_of_system_attributes: md5_sys.clone(),
-            message_attributes: req.message_attributes.clone(),
-            message_system_attributes: req.message_system_attributes.clone(),
-            payload: payload.clone(),
-        };
-        let dedup_rec = dedup_info.as_ref().map(|(_, dkey)| {
-            (
-                dkey.as_slice(),
-                StoredDedupRecord {
+        for _ in 0..max_attempts {
+            let now = now_ms();
+            let expected_dedup_raw = if let Some((_, ref dkey)) = dedup_info {
+                match self.durable.get_dedup_raw(dkey)? {
+                    Some((existing, _)) if existing.expires_at_ms > now => {
+                        return Ok(send_resp_from_dedup(existing));
+                    }
+                    Some((_, raw)) => Some(raw),
+                    None => None,
+                }
+            } else {
+                None
+            };
+
+            let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+            let cell_idx = match &group_id {
+                Some(g) if queue.fifo => {
+                    let h = blake3::hash(g.as_bytes());
+                    usize::from(h.as_bytes()[0]) % NUM_CELLS
+                }
+                _ => self.rr_cell.fetch_add(1, Ordering::Relaxed) % NUM_CELLS,
+            };
+            let cell = cell_idx as u16;
+            let sequence_number = if queue.fifo {
+                let fseq = self.next_fifo_seq.fetch_add(1, Ordering::Relaxed);
+                Some(format!("{fseq:020}"))
+            } else {
+                None
+            };
+            let message_id =
+                format_message_id(&self.qhash, cell, seq, now, group_id.as_deref(), &md5_body);
+            let (payload, slab_guard) = self.durable.store_payload_staged(&req.message_body)?;
+            let visible_at_ms = now.saturating_add(u64::from(delay_secs) * 1000);
+
+            let stored = StoredMessageRecord {
+                seq,
+                cell,
+                message_id: message_id.clone(),
+                sent_ts_ms: now,
+                visible_at_ms,
+                receive_count: 0,
+                first_receive_ts_ms: None,
+                group_id: group_id.clone(),
+                dedup_id: dedup_info.as_ref().map(|(id, _)| id.clone()),
+                sequence_number: sequence_number.clone(),
+                md5_of_body: md5_body.clone(),
+                md5_of_attributes: md5_attrs.clone(),
+                md5_of_system_attributes: md5_sys.clone(),
+                message_attributes: req.message_attributes.clone(),
+                message_system_attributes: req.message_system_attributes.clone(),
+                payload,
+            };
+
+            if let Some((_, ref dkey)) = dedup_info {
+                let dedup_rec = StoredDedupRecord {
                     expires_at_ms: now.saturating_add(FIFO_DEDUP_WINDOW_MS),
                     message_id: message_id.clone(),
                     sequence_number: sequence_number.clone(),
                     md5_of_body: md5_body.clone(),
                     md5_of_attributes: md5_attrs.clone(),
                     md5_of_system_attributes: md5_sys.clone(),
-                },
-            )
-        });
-        self.durable.put_message(
-            &self.qhash,
-            &stored,
-            dedup_rec.as_ref().map(|(k, v)| (*k, v)),
-        )?;
-        let _ = slab_guard.disarm_after_kv_commit();
+                };
+                let committed = self.durable.put_message_with_dedup(
+                    &self.qhash,
+                    &stored,
+                    dkey,
+                    &dedup_rec,
+                    expected_dedup_raw.as_deref(),
+                )?;
+                if !committed {
+                    drop(slab_guard);
+                    let recheck_now = now_ms();
+                    if let Some(winner) = self.durable.get_dedup(dkey)?
+                        && winner.expires_at_ms > recheck_now
+                    {
+                        return Ok(send_resp_from_dedup(winner));
+                    }
+                    self.resync_sequences_from_store()?;
+                    continue;
+                }
+            } else {
+                self.durable.put_message(&self.qhash, &stored)?;
+            }
 
-        let retention_ms = u64::from(queue.message_retention_period) * 1000;
-        let mut w = self.wheel.lock();
-        let retention_timer_id = Some(w.schedule(
-            now.saturating_add(retention_ms),
-            self.pk.clone(),
-            cell,
-            seq,
-            1,
-            TimerKind::RetentionExpire,
-        ));
-        let (state, vis_timer) = if delay_secs > 0 {
-            let tid = w.schedule(
-                visible_at_ms,
+            let _ = slab_guard.disarm_after_kv_commit();
+
+            let retention_ms = u64::from(queue.message_retention_period) * 1000;
+            let mut w = self.wheel.lock();
+            let retention_timer_id = Some(w.schedule(
+                now.saturating_add(retention_ms),
                 self.pk.clone(),
                 cell,
                 seq,
                 1,
-                TimerKind::DelayPromote,
-            );
-            (MsgState::Delayed, Some(tid))
-        } else {
-            (MsgState::Ready, None)
-        };
-        drop(w);
-
-        {
-            let mut shard = self.cells[cell_idx].lock();
-            if state == MsgState::Ready {
-                enqueue_ready_in_shard(&mut shard, queue.fifo, seq, group_id.as_deref());
-                self.ready_count.fetch_add(1, Ordering::Relaxed);
+                TimerKind::RetentionExpire,
+            ));
+            let (state, vis_timer) = if delay_secs > 0 {
+                let tid = w.schedule(
+                    visible_at_ms,
+                    self.pk.clone(),
+                    cell,
+                    seq,
+                    1,
+                    TimerKind::DelayPromote,
+                );
+                (MsgState::Delayed, Some(tid))
             } else {
-                self.delayed_count.fetch_add(1, Ordering::Relaxed);
+                (MsgState::Ready, None)
+            };
+            drop(w);
+
+            {
+                let mut shard = self.cells[cell_idx].lock();
+                if state == MsgState::Ready {
+                    enqueue_ready_in_shard(&mut shard, queue.fifo, seq, group_id.as_deref());
+                    self.ready_count.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    self.delayed_count.fetch_add(1, Ordering::Relaxed);
+                }
+                shard.msgs.insert(
+                    seq,
+                    MsgIndex {
+                        group_id,
+                        state,
+                        receipt_gen: 1,
+                        visibility_timer_id: vis_timer,
+                        retention_timer_id,
+                    },
+                );
             }
-            shard.msgs.insert(
-                seq,
-                MsgIndex {
-                    group_id,
-                    state,
-                    receipt_gen: 1,
-                    visibility_timer_id: vis_timer,
-                    retention_timer_id,
-                },
-            );
+
+            if state == MsgState::Ready {
+                self.waiters.notify_waiters();
+            }
+            self.wheel_wake.notify_one();
+
+            return Ok(SendMessageResp {
+                message_id,
+                md5_of_message_body: md5_body,
+                md5_of_message_attributes: md5_attrs,
+                md5_of_message_system_attributes: md5_sys,
+                sequence_number,
+            });
         }
 
-        if state == MsgState::Ready {
-            self.waiters.notify_waiters();
-        }
-        self.wheel_wake.notify_one();
+        Err(SqsError::internal(
+            "FIFO deduplication retry limit exceeded",
+        ))
+    }
 
-        Ok(SendMessageResp {
-            message_id,
-            md5_of_message_body: md5_body,
-            md5_of_message_attributes: md5_attrs,
-            md5_of_message_system_attributes: md5_sys,
-            sequence_number,
-        })
+    fn resync_sequences_from_store(&self) -> SqsResult<()> {
+        let (max_seq, max_fifo_seq) = self.durable.max_queue_sequences(&self.qhash)?;
+        self.next_seq
+            .fetch_max(max_seq.saturating_add(1), Ordering::Relaxed);
+        self.next_fifo_seq
+            .fetch_max(max_fifo_seq.saturating_add(1), Ordering::Relaxed);
+        Ok(())
     }
 
     pub fn purge(&self) -> SqsResult<()> {
@@ -492,10 +530,33 @@ pub(crate) fn enqueue_ready_in_shard(
     }
 }
 
-fn format_message_id(seq: u64, ts_ms: u64) -> String {
+fn send_resp_from_dedup(existing: StoredDedupRecord) -> SendMessageResp {
+    SendMessageResp {
+        message_id: existing.message_id,
+        md5_of_message_body: existing.md5_of_body,
+        md5_of_message_attributes: existing.md5_of_attributes,
+        md5_of_message_system_attributes: existing.md5_of_system_attributes,
+        sequence_number: existing.sequence_number,
+    }
+}
+
+fn format_message_id(
+    qhash: &[u8; 8],
+    cell: u16,
+    seq: u64,
+    ts_ms: u64,
+    group_id: Option<&str>,
+    md5_body: &str,
+) -> String {
     let mut h = Sha256::new();
+    h.update(qhash);
+    h.update(cell.to_be_bytes());
     h.update(seq.to_be_bytes());
     h.update(ts_ms.to_be_bytes());
+    if let Some(g) = group_id {
+        h.update(g.as_bytes());
+    }
+    h.update(md5_body.as_bytes());
     let d = h.finalize();
     format!(
         "{}-{}-{}-{}-{}",

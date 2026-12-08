@@ -471,7 +471,7 @@ impl Authorizer {
                     });
                 }
             }
-            PrincipalKind::Anonymous => {}
+            PrincipalKind::Service | PrincipalKind::Anonymous => {}
         }
 
         if let Some(session_json) = req.session_policy_json {
@@ -544,6 +544,7 @@ fn cache_identity_key(principal: &Principal) -> String {
         ),
         PrincipalKind::Peer => format!("peer:{}", principal.role_name().unwrap_or("")),
         PrincipalKind::StaticKey => format!("static:{}", principal.arn()),
+        PrincipalKind::Service => format!("service:{}", principal.userid()),
         PrincipalKind::Anonymous => "anonymous".to_owned(),
     }
 }
@@ -567,6 +568,7 @@ fn build_request_context<'a>(
     RequestContext::new(principal, req.action, req.resource, now_secs)
         .with_source_ip(req.source_ip)
         .with_secure_transport(req.secure_transport)
+        .with_passed_to_service(req.passed_to_service)
         .with_request_tags(req.request_tags)
         .with_resource_tags(resource_tags)
         .with_existing_object_tags(existing_object_tags)
