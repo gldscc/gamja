@@ -382,24 +382,27 @@ impl Store {
         };
         let _guard = self.begin_overlay_write_wait(timeout)?;
         let state = self.inner.delta_overlay.lock_state(&self.inner)?;
-        let mut state = self.ensure_epoch_lease(state, added_bytes)?;
+        let mut state = self.ensure_epoch_lease(state, ops.len(), added_bytes)?;
         let allowed = match self.snapshot() {
             Ok(snap) => evaluate_guards_snapshot(&snap, guards),
             Err(err) => Err(err),
         };
         match allowed {
             Ok(true) => {
-                self.commit_locked_overlay_epoch(state, EpochBatch::Borrowed(ops), added_bytes)?;
+                self.commit_locked_overlay_epoch(
+                    state,
+                    EpochBatch::Borrowed(ops),
+                    ops.len(),
+                    added_bytes,
+                )?;
                 Ok(true)
             }
             Ok(false) => {
-                let charged = state.charged();
-                let _ = state.resize_lease_bytes(charged);
+                let _ = state.resize_staging_lease(0);
                 Ok(false)
             }
             Err(err) => {
-                let charged = state.charged();
-                let _ = state.resize_lease_bytes(charged);
+                let _ = state.resize_staging_lease(0);
                 Err(err)
             }
         }
@@ -438,13 +441,11 @@ impl Store {
     fn ensure_epoch_lease<'a>(
         &'a self,
         mut state: OrderedMutexGuard<'a, LOCK_LEVEL_DELTA_OVERLAY, DeltaOverlayState>,
+        op_count: usize,
         added_bytes: usize,
     ) -> Result<OrderedMutexGuard<'a, LOCK_LEVEL_DELTA_OVERLAY, DeltaOverlayState>> {
-        let target_peak = state
-            .charged()
-            .checked_add(added_bytes)
-            .ok_or_else(crate::budget::exhausted)?;
-        if state.resize_lease_bytes(target_peak).is_ok() {
+        let staging_needed = state.staging_bytes_for_batch(op_count, added_bytes)?;
+        if state.resize_staging_lease(staging_needed).is_ok() {
             return Ok(state);
         }
         if state.flushing.is_some() {
@@ -458,22 +459,16 @@ impl Store {
             if self.is_fenced() {
                 return Err(fenced());
             }
-            let refreshed_peak = state
-                .charged()
-                .checked_add(added_bytes)
-                .ok_or_else(crate::budget::exhausted)?;
-            if state.resize_lease_bytes(refreshed_peak).is_ok() {
+            let refreshed = state.staging_bytes_for_batch(op_count, added_bytes)?;
+            if state.resize_staging_lease(refreshed).is_ok() {
                 return Ok(state);
             }
         }
         if !state.is_empty() {
             self.flush_overlay_state(&mut state)?;
         }
-        let needed = state
-            .charged()
-            .checked_add(added_bytes)
-            .ok_or_else(crate::budget::exhausted)?;
-        state.resize_lease_bytes(needed)?;
+        let needed = state.staging_bytes_for_batch(op_count, added_bytes)?;
+        state.resize_staging_lease(needed)?;
         Ok(state)
     }
 
@@ -481,15 +476,20 @@ impl Store {
         if self.is_fenced() {
             return Err(fenced());
         }
+        let op_count = match &batch {
+            EpochBatch::Borrowed(ops) => ops.len(),
+            EpochBatch::Arena { batch, .. } => batch.op_count(),
+        };
         let state = self.inner.delta_overlay.lock_state(&self.inner)?;
-        let state = self.ensure_epoch_lease(state, added_bytes)?;
-        self.commit_locked_overlay_epoch(state, batch, added_bytes)
+        let state = self.ensure_epoch_lease(state, op_count, added_bytes)?;
+        self.commit_locked_overlay_epoch(state, batch, op_count, added_bytes)
     }
 
     fn commit_locked_overlay_epoch(
         &self,
         mut state: OrderedMutexGuard<'_, LOCK_LEVEL_DELTA_OVERLAY, DeltaOverlayState>,
         batch: EpochBatch<'_>,
+        op_count: usize,
         added_bytes: usize,
     ) -> Result<()> {
         let batch_wal_bytes = match &batch {
@@ -501,11 +501,8 @@ impl Store {
         };
         if !state.is_empty() && state.wal.needs_ring_flush(batch_wal_bytes) {
             self.flush_overlay_state(&mut state)?;
-            let needed = state
-                .charged()
-                .checked_add(added_bytes)
-                .ok_or_else(crate::budget::exhausted)?;
-            state.resize_lease_bytes(needed)?;
+            let needed = state.staging_bytes_for_batch(op_count, added_bytes)?;
+            state.resize_staging_lease(needed)?;
         }
 
         let wal_res = match &batch {
@@ -517,8 +514,7 @@ impl Store {
             }
         };
         if let Err(error) = wal_res {
-            let charged = state.charged();
-            let _ = state.resize_lease_bytes(charged);
+            let _ = state.resize_staging_lease(0);
             // Definite rejections precede the first WAL byte; any other failure may
             // have left a frame that recovery would replay.
             if must_fence(&error, WritePhase::Staged) {
@@ -553,8 +549,7 @@ impl Store {
             EpochBatch::Borrowed(ops) => state.apply_in_memory(ops),
             EpochBatch::Arena { batch, .. } => state.apply_in_memory_iter(batch.iter_ops()),
         }
-        let charged = state.charged();
-        let lease_res = state.resize_post_mutation_lease(charged);
+        let lease_res = state.resize_post_mutation_lease(0);
         self.publish_overlay_state(&state);
         if let Err(error) = lease_res {
             if must_fence(&error, WritePhase::Published) {

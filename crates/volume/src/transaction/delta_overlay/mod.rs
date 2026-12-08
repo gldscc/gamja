@@ -186,20 +186,23 @@ impl DeltaOverlayManager {
                     let runs = if base_map.is_empty() {
                         Vec::new()
                     } else {
-                        vec![Arc::new(base_map)]
+                        let run_lease = state::OverlayLease::from_leases(lease, control_lease);
+                        vec![Arc::new(state::OverlayRun::new(
+                            base_map, charged, run_lease,
+                        ))]
                     };
-                    let snapshot = OverlaySnapshot::from_parts(runs.clone(), BTreeMap::new());
+                    let staging_lease = state::OverlayLease::empty(budget)?;
+                    let snapshot = OverlaySnapshot::from_runs(runs.clone());
                     return Ok(Self {
                         state: OrderedMutex::new_in(
                             lock_domain,
                             DeltaOverlayState {
                                 runs,
-                                hot: BTreeMap::new(),
+                                hot: None,
                                 active_charged: charged,
                                 active_unique_entries: pending_count,
                                 flushing: None,
-                                lease,
-                                control_lease,
+                                staging_lease,
                                 wal,
                                 #[cfg(test)]
                                 fail_lease_resize_after: 0,
@@ -225,20 +228,18 @@ impl DeltaOverlayManager {
                 }
             }
         }
-        let lease = budget.reserve(0, Class::General)?;
-        let control_lease = budget.reserve(0, Class::Control)?;
+        let staging_lease = state::OverlayLease::empty(budget)?;
         let snapshot = Arc::new(OverlaySnapshot::empty());
         Ok(Self {
             state: OrderedMutex::new_in(
                 lock_domain,
                 DeltaOverlayState {
                     runs: Vec::new(),
-                    hot: BTreeMap::new(),
+                    hot: None,
                     active_charged: charged,
                     active_unique_entries: 0,
                     flushing: None,
-                    lease,
-                    control_lease,
+                    staging_lease,
                     wal,
                     #[cfg(test)]
                     fail_lease_resize_after: 0,

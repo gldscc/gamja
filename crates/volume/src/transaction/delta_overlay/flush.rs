@@ -4,7 +4,8 @@ use std::{
 };
 
 use super::{
-    DEFAULT_FLUSH_WAIT, DeltaOverlayState, OverlayFlushStats, OverlayMap, snapshot::OverlayRawIter,
+    DEFAULT_FLUSH_WAIT, DeltaOverlayState, OverlayFlushStats, snapshot::OverlayRawIter,
+    state::OverlayRun,
 };
 use crate::{
     Error, Limits, Result,
@@ -95,7 +96,7 @@ fn flush_overlay_into_group(
         group,
         limits,
         state.pending_ops(),
-        OverlayRawIter::from_state(&state.runs, &state.hot, state.flushing.as_deref()),
+        OverlayRawIter::from_state(&state.runs, state.hot.as_deref(), state.flushing.as_deref()),
     )
 }
 
@@ -196,7 +197,11 @@ impl Store {
             ));
         }
         let generation = match self.commit_overlay_iter(
-            OverlayRawIter::from_state(&state.runs, &state.hot, state.flushing.as_deref()),
+            OverlayRawIter::from_state(
+                &state.runs,
+                state.hot.as_deref(),
+                state.flushing.as_deref(),
+            ),
             flushed_ops,
             acquire_flush_permit,
         ) {
@@ -229,7 +234,7 @@ impl Store {
 
     pub(super) fn commit_overlay_runs(
         &self,
-        runs: &[Arc<OverlayMap>],
+        runs: &[Arc<OverlayRun>],
         unique_entries: usize,
     ) -> Result<u64> {
         self.commit_overlay_iter(OverlayRawIter::from_runs(runs), unique_entries, true)
