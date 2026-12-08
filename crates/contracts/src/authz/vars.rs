@@ -436,10 +436,38 @@ pub fn match_arn_tokens(
         split.sections[4].as_str(),
     ];
     let cand_header = [c_parts[0], c_parts[1], c_parts[2], c_parts[3], c_parts[4]];
-    if !super::arn::match_arn_header(pat_header, cand_header, allow_wildcards) {
+    let pat_is_legacy_registry_repo =
+        tokens_start_with_literal(&split.resource, super::arn::LEGACY_REGISTRY_RESOURCE_PREFIX);
+    if !super::arn::match_arn_header(
+        pat_header,
+        cand_header,
+        pat_is_legacy_registry_repo,
+        allow_wildcards,
+    ) {
         return false;
     }
     match_tokens(&split.resource, c_parts[5], allow_wildcards, false)
+}
+
+fn tokens_start_with_literal(tokens: &[ResolvedToken<'_>], mut prefix: &str) -> bool {
+    for tok in tokens {
+        if prefix.is_empty() {
+            return true;
+        }
+        match tok {
+            ResolvedToken::Literal(lit) => {
+                if lit.len() >= prefix.len() {
+                    return lit.starts_with(prefix);
+                }
+                if !prefix.starts_with(lit) {
+                    return false;
+                }
+                prefix = &prefix[lit.len()..];
+            }
+            ResolvedToken::Star | ResolvedToken::AnyChar => return false,
+        }
+    }
+    prefix.is_empty()
 }
 
 struct SplitArnTokens<'a> {

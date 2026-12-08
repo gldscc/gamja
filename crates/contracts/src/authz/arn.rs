@@ -386,15 +386,20 @@ fn service_matches(pat: &str, cand: &str, allow_wildcards: bool) -> bool {
     wire_cand != svc_cand && glob_match(svc_pat, wire_cand)
 }
 
+pub(super) const LEGACY_REGISTRY_RESOURCE_PREFIX: &str = "repository/";
+
 /// Match the 5-section ARN header (`arn:partition:service:region:account`) with:
 /// - dual `aws`/`gamja` partition equivalence,
 /// - canonical service-alias normalization (`canonical_service`) and dual canonical/AWS-wire glob matching,
 /// - `000000000000`/`root` namespace normalization,
 /// - legacy empty-region & empty-account native Gamja registry interoperability
-///   (`arn:gamja:registry:::repository/<repo>` matching regional/namespaced runtime ARNs).
+///   (`arn:gamja:registry:::repository/<repo>` matching regional/namespaced runtime ARNs;
+///   strictly requires the `repository/` resource prefix so unscoped catalog or `*` patterns
+///   cannot bypass region/namespace isolation).
 pub(super) fn match_arn_header(
     pat_sections: [&str; 5],
     cand_sections: [&str; 5],
+    pat_is_legacy_registry_repo: bool,
     allow_wildcards: bool,
 ) -> bool {
     if pat_sections[0] != "arn" || cand_sections[0] != "arn" {
@@ -406,7 +411,8 @@ pub(super) fn match_arn_header(
     if !service_matches(pat_sections[2], cand_sections[2], allow_wildcards) {
         return false;
     }
-    let legacy_registry_unscoped = pat_sections[1] == "gamja"
+    let legacy_registry_unscoped = pat_is_legacy_registry_repo
+        && pat_sections[1] == "gamja"
         && pat_sections[2] == "registry"
         && canonical_service(cand_sections[2]) == "registry"
         && pat_sections[3].is_empty()
@@ -430,9 +436,11 @@ pub fn match_arn(pattern: &str, candidate: &str, allow_wildcards: bool) -> bool 
     let (Some(p), Some(c)) = (split_arn_parts(pattern), split_arn_parts(candidate)) else {
         return section_matches(pattern, candidate, allow_wildcards);
     };
+    let pat_is_legacy_registry_repo = p[5].starts_with(LEGACY_REGISTRY_RESOURCE_PREFIX);
     match_arn_header(
         [p[0], p[1], p[2], p[3], p[4]],
         [c[0], c[1], c[2], c[3], c[4]],
+        pat_is_legacy_registry_repo,
         allow_wildcards,
     ) && section_matches(p[5], c[5], allow_wildcards)
 }

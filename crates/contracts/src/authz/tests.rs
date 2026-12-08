@@ -1865,6 +1865,202 @@ fn unified_service_alias_and_registry_scope_matching_across_resource_conditions_
         );
     }
 
+    // Legacy empty-scope registry interoperability only applies to `repository/` resources.
+    // Unscoped catalog (`arn:gamja:registry:::catalog`) and whole-resource wildcard
+    // (`arn:gamja:registry:::*`) must NOT bypass region/namespace isolation.
+    for unscoped_non_repo_pattern in ["arn:gamja:registry:::catalog", "arn:gamja:registry:::*"] {
+        for scoped_runtime_arn in [
+            "arn:gamja:registry:us-east-1:root:catalog",
+            "arn:aws:ecr:us-east-1:000000000000:catalog",
+            "arn:aws:ecr:us-west-2:acme:catalog",
+            "arn:gamja:registry:us-east-1:root:repository/app",
+            "arn:aws:ecr:us-east-1:000000000000:repository/app",
+        ] {
+            assert!(
+                !match_arn(unscoped_non_repo_pattern, scoped_runtime_arn, true),
+                "{unscoped_non_repo_pattern} must not match scoped ARN {scoped_runtime_arn}"
+            );
+            assert!(
+                !match_arn(unscoped_non_repo_pattern, scoped_runtime_arn, false),
+                "{unscoped_non_repo_pattern} must not exact-match scoped ARN {scoped_runtime_arn}"
+            );
+        }
+    }
+    // Legacy `repository/*` wildcard still matches scoped repository runtime ARNs.
+    assert!(match_arn(
+        "arn:gamja:registry:::repository/*",
+        "arn:gamja:registry:us-east-1:root:repository/app",
+        true,
+    ));
+    let unscoped_non_repo_eff = EffectiveSet::build(EffectiveSetInput {
+        identity_docs: vec![doc(
+            "unscoped-non-repo-registry",
+            "root",
+            PolicyKind::Managed,
+            r#"{"Version":"2012-10-17","Statement":[{
+                "Effect":"Allow",
+                "Action":"registry:*",
+                "Resource":["arn:gamja:registry:::catalog","arn:gamja:registry:::*"]
+            }]}"#,
+        )],
+        namespace_boundaries: BTreeMap::new(),
+        permission_boundary: None,
+        session_policy: None,
+        resource_policy: None,
+    })
+    .unwrap();
+    for (action, scoped_runtime_arn) in [
+        (
+            "registry:Catalog",
+            "arn:gamja:registry:us-east-1:root:catalog",
+        ),
+        (
+            "registry:Catalog",
+            "arn:aws:ecr:us-east-1:000000000000:catalog",
+        ),
+        ("registry:Catalog", "arn:aws:ecr:us-west-2:acme:catalog"),
+        (
+            "registry:Pull",
+            "arn:gamja:registry:us-east-1:root:repository/app",
+        ),
+        (
+            "registry:Pull",
+            "arn:aws:ecr:us-east-1:000000000000:repository/app",
+        ),
+    ] {
+        let req = RequestContext::new(&caller, action, scoped_runtime_arn, 1_700_000_000);
+        assert_eq!(
+            evaluate(&unscoped_non_repo_eff, &req, &mut NoTrace),
+            Decision::Deny(DenyReason::ImplicitDeny),
+            "unscoped catalog/wildcard registry policy must reject {scoped_runtime_arn}"
+        );
+    }
+
+    // Explicitly scoped wildcard and catalog patterns still match within their region/namespace.
+    for (pattern, runtime_arn) in [
+        (
+            "arn:gamja:registry:us-east-1:root:*",
+            "arn:gamja:registry:us-east-1:root:repository/app",
+        ),
+        (
+            "arn:gamja:registry:us-east-1:root:*",
+            "arn:gamja:registry:us-east-1:root:catalog",
+        ),
+        (
+            "arn:gamja:registry:us-east-1:root:*",
+            "arn:aws:ecr:us-east-1:000000000000:repository/app",
+        ),
+        (
+            "arn:gamja:registry:us-east-1:root:*",
+            "arn:aws:ecr:us-east-1:000000000000:catalog",
+        ),
+        (
+            "arn:gamja:registry:us-east-1:root:catalog",
+            "arn:gamja:registry:us-east-1:root:catalog",
+        ),
+        (
+            "arn:gamja:registry:us-east-1:root:catalog",
+            "arn:aws:ecr:us-east-1:000000000000:catalog",
+        ),
+    ] {
+        assert!(
+            match_arn(pattern, runtime_arn, true),
+            "scoped pattern {pattern} must match {runtime_arn}"
+        );
+    }
+    let scoped_wildcard_eff = EffectiveSet::build(EffectiveSetInput {
+        identity_docs: vec![doc(
+            "scoped-wildcard-registry",
+            "root",
+            PolicyKind::Managed,
+            r#"{"Version":"2012-10-17","Statement":[{
+                "Effect":"Allow",
+                "Action":"registry:*",
+                "Resource":"arn:gamja:registry:us-east-1:root:*"
+            }]}"#,
+        )],
+        namespace_boundaries: BTreeMap::new(),
+        permission_boundary: None,
+        session_policy: None,
+        resource_policy: None,
+    })
+    .unwrap();
+    for (action, allowed_arn) in [
+        (
+            "registry:Pull",
+            "arn:gamja:registry:us-east-1:root:repository/app",
+        ),
+        (
+            "registry:Catalog",
+            "arn:gamja:registry:us-east-1:root:catalog",
+        ),
+        (
+            "registry:Catalog",
+            "arn:aws:ecr:us-east-1:000000000000:catalog",
+        ),
+    ] {
+        let req = RequestContext::new(&caller, action, allowed_arn, 1_700_000_000);
+        assert_eq!(
+            evaluate(&scoped_wildcard_eff, &req, &mut NoTrace),
+            Decision::Allow,
+            "explicitly scoped wildcard policy must allow {allowed_arn}"
+        );
+    }
+    for denied_arn in [
+        "arn:gamja:registry:us-west-2:root:catalog",
+        "arn:gamja:registry:us-east-1:acme:repository/app",
+    ] {
+        let req = RequestContext::new(&caller, "registry:Catalog", denied_arn, 1_700_000_000);
+        assert_eq!(
+            evaluate(&scoped_wildcard_eff, &req, &mut NoTrace),
+            Decision::Deny(DenyReason::ImplicitDeny),
+            "explicitly scoped wildcard policy must reject cross-scope {denied_arn}"
+        );
+    }
+    let scoped_catalog_eff = EffectiveSet::build(EffectiveSetInput {
+        identity_docs: vec![doc(
+            "scoped-catalog-registry",
+            "root",
+            PolicyKind::Managed,
+            r#"{"Version":"2012-10-17","Statement":[{
+                "Effect":"Allow",
+                "Action":"registry:Catalog",
+                "Resource":"arn:gamja:registry:us-east-1:root:catalog"
+            }]}"#,
+        )],
+        namespace_boundaries: BTreeMap::new(),
+        permission_boundary: None,
+        session_policy: None,
+        resource_policy: None,
+    })
+    .unwrap();
+    assert_eq!(
+        evaluate(
+            &scoped_catalog_eff,
+            &RequestContext::new(
+                &caller,
+                "registry:Catalog",
+                "arn:gamja:registry:us-east-1:root:catalog",
+                1_700_000_000,
+            ),
+            &mut NoTrace,
+        ),
+        Decision::Allow
+    );
+    assert_eq!(
+        evaluate(
+            &scoped_catalog_eff,
+            &RequestContext::new(
+                &caller,
+                "registry:Catalog",
+                "arn:gamja:registry:us-west-2:root:catalog",
+                1_700_000_000,
+            ),
+            &mut NoTrace,
+        ),
+        Decision::Deny(DenyReason::ImplicitDeny)
+    );
+
     // 2b. Service-glob patterns match both canonical and AWS-wire service spellings, including in
     // explicit Deny statements paired with a broader Allow.
     assert!(match_arn(
