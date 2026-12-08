@@ -128,22 +128,30 @@ pub(super) fn dispatch(
         return Ok(None);
     }
     let mut state = shared.state.lock();
-    if let Err(error) = state
+    let pending_expiry = match state
         .ensure_serving()
-        .and_then(|_| state.expire_if_due(shared.fs.as_ref()))
+        .and_then(|_| state.reap_expired_in_memory(shared.fs.as_ref()))
     {
-        let response = Bytes::from(crate::rpc::accepted(
-            a.xid,
-            0,
-            &super::compound::response(error.0, a.tag, 0, &[]),
-        ));
-        execute.remember(peer, [(digests[0], response.clone())])?;
-        return Ok(Some(Attempt::First(response)));
-    }
+        Ok(pending) => pending,
+        Err(error) => {
+            drop(state);
+            let response = Bytes::from(crate::rpc::accepted(
+                a.xid,
+                0,
+                &super::compound::response(error.0, a.tag, 0, &[]),
+            ));
+            execute.remember(peer, [(digests[0], response.clone())])?;
+            return Ok(Some(Attempt::First(response)));
+        }
+    };
     let Ok(handle) = validate(a, shared, &mut state) else {
+        drop(state);
+        shared.enqueue_expiry_persist(pending_expiry);
         return Ok(None);
     };
     if validate(b, shared, &mut state) != Ok(handle) {
+        drop(state);
+        shared.enqueue_expiry_persist(pending_expiry);
         return Ok(None);
     }
     shared.pairs.eligible();
@@ -151,6 +159,8 @@ pub(super) fn dispatch(
         .fs
         .write_pair(handle.0, a.offset, a.data, b.offset, b.data)
     else {
+        drop(state);
+        shared.enqueue_expiry_persist(pending_expiry);
         shared.pairs.unsupported();
         return Ok(None);
     };
@@ -182,6 +192,8 @@ pub(super) fn dispatch(
             &mut state,
         )),
     ];
+    drop(state);
+    shared.enqueue_expiry_persist(pending_expiry);
     execute.remember(peer, digests.into_iter().zip(responses.iter().cloned()))?;
     Ok(Some(Attempt::Pair(responses)))
 }

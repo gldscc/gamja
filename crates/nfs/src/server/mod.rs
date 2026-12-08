@@ -2,6 +2,7 @@
 mod batch;
 mod compound;
 mod config;
+mod expiry_persist;
 mod stable_write;
 mod state_io;
 mod worker;
@@ -167,6 +168,7 @@ struct Shared {
     pairs: pair::Counters,
     batches: batch::Counters,
     reader: Mutex<Option<reads::Lane>>,
+    expiry_persister: expiry_persist::ExpiryPersister,
 }
 struct Request<'a>(&'a Shared);
 impl Shared {
@@ -181,6 +183,13 @@ impl Shared {
         if !state.grace() && !self.grace_cleared.load(Ordering::Relaxed) {
             self.grace_cleared.store(true, Ordering::Release);
         }
+    }
+
+    pub(super) fn enqueue_expiry_persist(
+        &self,
+        pending: Option<crate::state::PendingExpiryPersist>,
+    ) {
+        self.expiry_persister.enqueue(pending, self);
     }
 
     fn extra_record_credits(&self, count: usize) -> Option<Option<contracts::admission::Credit>> {
@@ -304,6 +313,7 @@ impl Server {
                 pairs: pair::Counters::new(),
                 batches: batch::Counters::new(),
                 reader: Mutex::new(None),
+                expiry_persister: expiry_persist::ExpiryPersister::default(),
             }),
         })
     }
@@ -313,6 +323,16 @@ impl Server {
     pub fn start(self) -> io::Result<RunningServer> {
         let address = self.local_addr()?;
         let shared = self.shared.clone();
+        if let Some(rx) = shared.expiry_persister.init_channel() {
+            let shared_worker = shared.clone();
+            if let Ok(handle) = thread::Builder::new()
+                .name("nfs-expiry-persist".into())
+                .stack_size(512 * 1024)
+                .spawn(move || expiry_persist::ExpiryPersister::run_worker(shared_worker, rx))
+            {
+                shared.expiry_persister.set_worker(handle);
+            }
+        }
         let thread = thread::Builder::new()
             .name("nfs-accept".into())
             .stack_size(512 * 1024)
@@ -328,15 +348,19 @@ impl Server {
         let mut maintenance = Instant::now();
         while !self.shared.stop.load(Ordering::Acquire) {
             if maintenance.elapsed() >= Duration::from_secs(1) {
+                let mut pending_expiry = None;
                 if let Some(_request) = self.shared.enter()?
                     && let Some(mut state) = self.shared.state.try_lock()
                 {
                     self.shared.sync_state_flags(&state);
                     if state.ensure_serving().is_ok() {
-                        let _ = state.expire_if_due(self.shared.fs.as_ref());
+                        if let Ok(pending) = state.reap_expired_in_memory(self.shared.fs.as_ref()) {
+                            pending_expiry = pending;
+                        }
                         self.shared.sync_state_flags(&state);
                     }
                 }
+                self.shared.enqueue_expiry_persist(pending_expiry);
                 maintenance = Instant::now();
             }
             match self.listener.accept() {
@@ -403,6 +427,7 @@ impl RunningServer {
             io::Error::new(io::ErrorKind::InvalidInput, "handoff timeout overflow")
         })?;
         self.shared.admission.freeze(deadline)?;
+        self.shared.expiry_persister.flush();
         let mut state = self.shared.state.lock();
         self.shared.replays.snapshot(|replays| {
             state
@@ -441,6 +466,8 @@ impl RunningServer {
         for stream in connections.values() {
             let _ = stream.shutdown(Shutdown::Both);
         }
+        drop(connections);
+        self.shared.expiry_persister.stop();
     }
 }
 impl Drop for RunningServer {

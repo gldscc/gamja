@@ -29,13 +29,20 @@ pub fn queue_hash(queue_pk: &str) -> [u8; 8] {
     out
 }
 
-pub(crate) type ScannedQueueRecords = (Vec<StoredMessageRecord>, Vec<(Vec<u8>, StoredDedupRecord)>);
-
 pub fn msg_prefix(qhash: &[u8; 8]) -> Vec<u8> {
     let mut k = Vec::with_capacity(SQS_KEY_PREFIX.len() + 2 + 8);
     k.extend_from_slice(SQS_KEY_PREFIX);
     k.extend_from_slice(b"m\0");
     k.extend_from_slice(qhash);
+    k
+}
+
+pub fn cell_prefix(qhash: &[u8; 8], cell: u16) -> Vec<u8> {
+    let mut k = Vec::with_capacity(SQS_KEY_PREFIX.len() + 2 + 8 + 2);
+    k.extend_from_slice(SQS_KEY_PREFIX);
+    k.extend_from_slice(b"m\0");
+    k.extend_from_slice(qhash);
+    k.extend_from_slice(&cell.to_be_bytes());
     k
 }
 
@@ -100,7 +107,7 @@ impl SqsStoreRouter for SingleSqsStoreRouter {
 /// Durable KV + `SlabPort` backend shared across all sharded SQS queue cells on an agent.
 #[derive(Clone)]
 pub struct CellDurableStore {
-    store: Arc<Store>,
+    pub(super) store: Arc<Store>,
     slab: Arc<dyn SlabPort>,
     durability: Arc<dyn KvDurabilityPort>,
 }
@@ -370,32 +377,6 @@ impl CellDurableStore {
             self.commit_durable_kv_ops(0, &ops)?;
         }
         Ok(())
-    }
-
-    pub fn scan_queue_records(&self, qhash: &[u8; 8]) -> SqsResult<ScannedQueueRecords> {
-        let snap = self.store.snapshot().map_err(SqsError::from_model_error)?;
-        let mut msgs = Vec::new();
-        let mpref = msg_prefix(qhash);
-        snap.scan_prefix_iter(&mpref, 128)
-            .visit(|_, value| {
-                if let CellKvRecord::Message(m) = decode_cell_record(value)? {
-                    msgs.push(*m);
-                }
-                Ok(())
-            })
-            .map_err(SqsError::from_model_error)?;
-
-        let mut dedups = Vec::new();
-        let dpref = dedup_prefix(qhash);
-        snap.scan_prefix_iter(&dpref, 128)
-            .visit(|key, value| {
-                if let CellKvRecord::Dedup(d) = decode_cell_record(value)? {
-                    dedups.push((key.to_vec(), d));
-                }
-                Ok(())
-            })
-            .map_err(SqsError::from_model_error)?;
-        Ok((msgs, dedups))
     }
 }
 
@@ -751,7 +732,13 @@ mod tests {
         let (win_seq, win_id, _) = winners[0];
         let stored_dedup = cell_store.get_dedup(&dkey).unwrap().unwrap();
         assert_eq!(stored_dedup.message_id, *win_id);
-        let (msgs, _) = cell_store.scan_queue_records(&qhash).unwrap();
+        let mut msgs = Vec::new();
+        cell_store
+            .visit_queue_messages(&qhash, |m| {
+                msgs.push(m);
+                Ok(())
+            })
+            .unwrap();
         assert_eq!(
             msgs.len(),
             2,
