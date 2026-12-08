@@ -6755,3 +6755,153 @@ fn wave17c_block_tiering_branch_online_gc_guards() {
         1
     );
 }
+
+const WAVE17A_RDB_PREFIX: &str = "crates/rdb/src/";
+
+fn scan_wave17a_rdb_source(rel: &str, content: &str) -> Vec<String> {
+    if !rel.starts_with(WAVE17A_RDB_PREFIX) {
+        return Vec::new();
+    }
+    let prod_lines = extract_production_lines(content);
+    let cleaned = strip_rust_comments(&prod_lines);
+    let mut violations = Vec::new();
+
+    for &(line_no, ref code) in &cleaned {
+        let masked = mask_rust_string_literals(code);
+        let idents = rust_identifiers(&masked);
+        if idents.contains(&"store_for_table") || idents.contains(&"shard_key_for_table") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden per-table shard split (`store_for_table` / `shard_key_for_table`); route database families via `shard_key_for_database` / `store_for_database`"
+            ));
+        }
+        if idents.contains(&"collect_unique_column_sets") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden O(N) full-table unique scan `collect_unique_column_sets` (synthesize backing unique B-tree `IndexMeta` on CREATE/ALTER TABLE)"
+            ));
+        }
+        if idents.contains(&"scan_table_rows_in_tx") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden un-streamed full-table `scan_table_rows_in_tx` (use `RdbAccessPlan` / `execute_access_plan` or `visit_table_rows_stream`)"
+            ));
+        }
+    }
+    violations
+}
+
+#[test]
+fn wave17a_rdb_planner_tx_guards() {
+    let root = workspace_root();
+
+    // Positive canonical SSOT presence checks.
+    for (rel, required_tokens) in [
+        (
+            "crates/rdb/src/storage/mod.rs",
+            &["shard_key_for_database"][..],
+        ),
+        (
+            "crates/rdb/src/exec/mod.rs",
+            &[
+                "store_for_database",
+                "max_query_bytes",
+                "max_copy_out_bytes",
+            ][..],
+        ),
+        (
+            "crates/rdb/src/exec/plan/mod.rs",
+            &[
+                "enum RdbAccessPlan",
+                "PkPoint",
+                "PkRange",
+                "BTreeIndexPoint",
+                "BTreeIndexRange",
+                "VectorTopK",
+                "StreamingSeqScan",
+                "plan_table_access",
+                "plan_join_lookup",
+            ][..],
+        ),
+        (
+            "crates/rdb/src/exec/plan/scan.rs",
+            &["check_parent_key_exists", "visit_table_rows_stream"][..],
+        ),
+        (
+            "crates/rdb/src/mvcc/tx_state.rs",
+            &["staged_vector_ops", "StagedVectorOp"][..],
+        ),
+        (
+            "crates/rdb/src/storage/branch_io/ops.rs",
+            &[
+                "scan_prefix_iter",
+                "visit_prefix_stream",
+                "visit_range_stream",
+            ][..],
+        ),
+        (
+            "crates/rdb/src/exec/ddl/index.rs",
+            &["synthesize_unique_indexes_for_table"][..],
+        ),
+        (
+            "crates/rdb/src/exec/ddl/reclaim.rs",
+            &["reclaim_btree_index_storage"][..],
+        ),
+        (
+            "crates/contracts/src/rdb/error.rs",
+            &["OutOfMemory", "\"53200\""][..],
+        ),
+    ] {
+        let content = model::fs::read_text(&root.join(rel), MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        for token in required_tokens {
+            assert!(
+                content.contains(token),
+                "{rel}: expected Wave 17A canonical SSOT symbol `{token}`"
+            );
+        }
+    }
+
+    let files = collect_production_rs_files(&root);
+    let mut violations = Vec::new();
+    let mut checked = 0usize;
+    for (rel, path) in &files {
+        if rel.starts_with(WAVE17A_RDB_PREFIX) {
+            checked += 1;
+            let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+                .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+            violations.extend(scan_wave17a_rdb_source(rel, &content));
+        }
+    }
+
+    assert!(
+        checked >= 20,
+        "expected >=20 audited Wave 17A RDB files, found {checked}"
+    );
+    assert!(
+        violations.is_empty(),
+        "Wave 17A RDB multi-shard TX/planner/streaming SSOT guard violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+
+    // Self-check: regressions fire in production code while comments, strings, and tests are ignored.
+    let bad_rdb = r#"
+        // store_for_table, shard_key_for_table, collect_unique_column_sets in comments are ignored.
+        fn bad_exec() {
+            let _ = "store_for_table collect_unique_column_sets scan_table_rows_in_tx";
+            let _ = self.store_for_table(root_db_id, tbl.table_oid);
+            let _ = shard_key_for_table(root_db_id, 1);
+            let _ = collect_unique_column_sets(tbl);
+            let _ = self.scan_table_rows_in_tx(None, db, root_db_id, tbl, None);
+        }
+        #[cfg(test)]
+        mod tests {
+            fn ok_in_test() {
+                let _ = store_for_table(1, 2);
+                let _ = collect_unique_column_sets(tbl);
+            }
+        }
+    "#;
+    assert_eq!(
+        scan_wave17a_rdb_source("crates/rdb/src/exec/mod.rs", bad_rdb).len(),
+        4
+    );
+}
