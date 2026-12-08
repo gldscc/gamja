@@ -226,10 +226,34 @@ pub fn build_upstream_rustls_client_config(
     Ok(Arc::new(cfg))
 }
 
-/// Build a `rustls::ServerConfig` for external TCP TLS termination (`:5432` / `:6379`).
+/// ALPN protocol identifier required by PostgreSQL 17 `sslnegotiation=direct` clients.
+pub const PG_DIRECT_TLS_ALPN: &[u8] = b"postgresql";
+
+/// Build a `rustls::ServerConfig` for external TCP TLS termination (`:5432` STARTTLS / `:6379`).
 pub fn build_downstream_rustls_server_config(
     cert_path: &Path,
     key_path: &Path,
+) -> Result<Arc<ServerConfig>> {
+    build_downstream_rustls_server_config_with_alpn(cert_path, key_path, Vec::new())
+}
+
+/// Build a `rustls::ServerConfig` for PostgreSQL 17 direct TLS (`:5432`) that negotiates
+/// ALPN `postgresql`.
+pub fn build_downstream_pg_direct_rustls_server_config(
+    cert_path: &Path,
+    key_path: &Path,
+) -> Result<Arc<ServerConfig>> {
+    build_downstream_rustls_server_config_with_alpn(
+        cert_path,
+        key_path,
+        vec![PG_DIRECT_TLS_ALPN.to_vec()],
+    )
+}
+
+fn build_downstream_rustls_server_config_with_alpn(
+    cert_path: &Path,
+    key_path: &Path,
+    alpn_protocols: Vec<Vec<u8>>,
 ) -> Result<Arc<ServerConfig>> {
     let cert_pem = model::fs::read_bounded(cert_path, MAX_PEM_BYTES)?;
     let key_pem = model::fs::read_bounded(key_path, MAX_PEM_BYTES)?;
@@ -237,7 +261,7 @@ pub fn build_downstream_rustls_server_config(
     let key = PrivateKeyDer::from_pem_slice(&key_pem).map_err(|e| {
         Error::InvalidArgument(format!("invalid server private key PEM: {e}").into())
     })?;
-    let cfg = ServerConfig::builder_with_provider(pki::tls::ring_crypto_provider())
+    let mut cfg = ServerConfig::builder_with_provider(pki::tls::ring_crypto_provider())
         .with_safe_default_protocol_versions()
         .map_err(|e| Error::backend_message(format!("rustls server protocol versions: {e}")))?
         .with_no_client_auth()
@@ -245,6 +269,7 @@ pub fn build_downstream_rustls_server_config(
         .map_err(|e| {
             Error::InvalidArgument(format!("invalid downstream TLS certificate/key: {e}").into())
         })?;
+    cfg.alpn_protocols = alpn_protocols;
     Ok(Arc::new(cfg))
 }
 

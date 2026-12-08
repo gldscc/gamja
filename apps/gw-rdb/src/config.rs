@@ -46,7 +46,7 @@ const fn default_clock_skew_secs() -> u64 {
 /// Optional declarative authz bootstrap & staleness settings for `gamja-gw-rdb`.
 pub type AuthzSettings = gateway_kit::AuthzSettings;
 
-/// Optional TLS certificate/key pair for `:5432` PostgreSQL `SSLRequest` upgrade.
+/// Optional cluster mTLS certificate/key/CA bundle for `:5432` PostgreSQL `SSLRequest` upgrade.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PgTlsSettings {
@@ -54,6 +54,8 @@ pub struct PgTlsSettings {
     pub cert_file: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_file: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_file: Option<PathBuf>,
 }
 
 /// Top-level configuration for `gamja-gw-rdb`.
@@ -172,6 +174,9 @@ impl RdbGatewayConfig {
                 if let Some(ref mut key) = cfg.pg_tls.key_file {
                     resolve_relative_path(base, key);
                 }
+                if let Some(ref mut ca) = cfg.pg_tls.ca_file {
+                    resolve_relative_path(base, ca);
+                }
             },
             |cfg| cfg.apply_env_with(|k| std::env::var(k).ok()),
             Self::validate,
@@ -213,6 +218,9 @@ impl RdbGatewayConfig {
         if let Some(key) = env.get("GAMJA_RDB_TLS_KEY") {
             self.pg_tls.key_file = Some(PathBuf::from(key));
         }
+        if let Some(ca) = env.get("GAMJA_RDB_TLS_CA") {
+            self.pg_tls.ca_file = Some(PathBuf::from(ca));
+        }
         self.authz.apply_env(&env)?;
         env.apply_origin_security_env(
             &[gamja_env::PUBLIC_ORIGIN],
@@ -253,9 +261,13 @@ impl RdbGatewayConfig {
         if let Some(ref url) = self.id_vault_url {
             transport::http_client::parse_http_url(url)?;
         }
-        if self.pg_tls.cert_file.is_some() != self.pg_tls.key_file.is_some() {
+        let tls_fields_set = usize::from(self.pg_tls.cert_file.is_some())
+            + usize::from(self.pg_tls.key_file.is_some())
+            + usize::from(self.pg_tls.ca_file.is_some());
+        if tls_fields_set != 0 && tls_fields_set != 3 {
             return Err(Error::InvalidArgument(
-                "pg_tls.cert_file and pg_tls.key_file must both be set or both omitted".into(),
+                "pg_tls.cert_file, pg_tls.key_file, and pg_tls.ca_file must all be set or all omitted"
+                    .into(),
             ));
         }
         self.authz.validate()?;

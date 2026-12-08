@@ -15,7 +15,7 @@ use model::{Error, Result};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
-use crate::config::{DownstreamTlsMode, UpstreamTarget, is_loopback_host, parse_host_port};
+use crate::config::{DownstreamTlsMode, UpstreamTarget, parse_host_port};
 use crate::router::EdgeRole;
 
 pub const DEFAULT_PGWIRE_PORT: u16 = 5432;
@@ -156,29 +156,22 @@ impl TcpFrontdoorConfig {
                 ));
             }
         }
-        if let Some(bind_raw) = get("GAMJA_EDGE_PGWIRE_BIND").filter(|s| !s.trim().is_empty()) {
-            let bind: SocketAddr = bind_raw.trim().parse().map_err(|e| {
-                Error::InvalidArgument(format!("invalid GAMJA_EDGE_PGWIRE_BIND: {e}").into())
-            })?;
-            let upstream = get("GAMJA_EDGE_PGWIRE_UPSTREAM")
-                .filter(|s| !s.trim().is_empty())
-                .map(|v| UpstreamTarget::new(v.trim(), "gamja-gw-rdb"))
-                .unwrap_or_else(|| UpstreamTarget::new("gamja-gw-rdb:5432", "gamja-gw-rdb"));
-            self.pgwire = Some(TcpListenerConfig::new(bind, upstream));
-        }
-        if let Some(bind_raw) = get("GAMJA_EDGE_KVSTORE_TCP_BIND").filter(|s| !s.trim().is_empty())
-        {
-            let bind: SocketAddr = bind_raw.trim().parse().map_err(|e| {
-                Error::InvalidArgument(format!("invalid GAMJA_EDGE_KVSTORE_TCP_BIND: {e}").into())
-            })?;
-            let upstream = get("GAMJA_EDGE_KVSTORE_TCP_UPSTREAM")
-                .filter(|s| !s.trim().is_empty())
-                .map(|v| UpstreamTarget::new(v.trim(), "gamja-gw-kvstore"))
-                .unwrap_or_else(|| {
-                    UpstreamTarget::new("gamja-gw-kvstore:6379", "gamja-gw-kvstore")
-                });
-            self.kvstore = Some(TcpListenerConfig::new(bind, upstream));
-        }
+        apply_listener_env(
+            &mut self.pgwire,
+            get,
+            "GAMJA_EDGE_PGWIRE_BIND",
+            "GAMJA_EDGE_PGWIRE_UPSTREAM",
+            "gamja-gw-rdb:5432",
+            "gamja-gw-rdb",
+        )?;
+        apply_listener_env(
+            &mut self.kvstore,
+            get,
+            "GAMJA_EDGE_KVSTORE_TCP_BIND",
+            "GAMJA_EDGE_KVSTORE_TCP_UPSTREAM",
+            "gamja-gw-kvstore:6379",
+            "gamja-gw-kvstore",
+        )?;
         if let Some(v) = get("GAMJA_EDGE_MAX_TCP_CONNECTIONS").filter(|s| !s.trim().is_empty()) {
             self.max_tcp_connections = v.trim().parse().map_err(|e| {
                 Error::InvalidArgument(
@@ -222,9 +215,15 @@ impl TcpFrontdoorConfig {
                     .into(),
             ));
         }
-        if self.max_tcp_connections == 0 {
+        if self.max_tcp_connections == 0
+            || self.max_tcp_connections > tokio::sync::Semaphore::MAX_PERMITS
+        {
             return Err(Error::InvalidArgument(
-                "tcp.max_tcp_connections must be >= 1".into(),
+                format!(
+                    "tcp.max_tcp_connections must be in 1..={}",
+                    tokio::sync::Semaphore::MAX_PERMITS
+                )
+                .into(),
             ));
         }
         if self.max_conns_per_ip == 0 {
@@ -251,11 +250,17 @@ impl TcpFrontdoorConfig {
                     .into(),
             ));
         }
+        if self.is_enabled() && !upstream_tls {
+            return Err(Error::InvalidArgument(
+                "TCP front-door requires upstream_tls=true (plaintext TCP upstreams are forbidden)"
+                    .into(),
+            ));
+        }
         if let Some(pg) = &self.pgwire {
-            validate_listener("tcp.pgwire", pg, http_bind, metrics_bind, upstream_tls)?;
+            validate_listener("tcp.pgwire", pg, http_bind, metrics_bind)?;
         }
         if let Some(kv) = &self.kvstore {
-            validate_listener("tcp.kvstore", kv, http_bind, metrics_bind, upstream_tls)?;
+            validate_listener("tcp.kvstore", kv, http_bind, metrics_bind)?;
         }
         if let (Some(pg), Some(kv)) = (&self.pgwire, &self.kvstore) {
             check_distinct_port(pg.bind, Some(kv.bind), "tcp.kvstore.bind")?;
@@ -264,12 +269,53 @@ impl TcpFrontdoorConfig {
     }
 }
 
+fn apply_listener_env<F>(
+    slot: &mut Option<TcpListenerConfig>,
+    get: &F,
+    bind_var: &str,
+    upstream_var: &str,
+    default_upstream_addr: &str,
+    default_sni: &str,
+) -> Result<()>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let bind_override = get(bind_var)
+        .filter(|s| !s.trim().is_empty())
+        .map(|raw| {
+            raw.trim()
+                .parse::<SocketAddr>()
+                .map_err(|e| Error::InvalidArgument(format!("invalid {bind_var}: {e}").into()))
+        })
+        .transpose()?;
+    let upstream_override = get(upstream_var)
+        .filter(|s| !s.trim().is_empty())
+        .map(|raw| UpstreamTarget::new(raw.trim(), default_sni));
+
+    match (slot.as_mut(), bind_override, upstream_override) {
+        (Some(existing), bind_opt, upstream_opt) => {
+            if let Some(bind) = bind_opt {
+                existing.bind = bind;
+            }
+            if let Some(upstream) = upstream_opt {
+                existing.default_upstream = upstream;
+            }
+        }
+        (None, Some(bind), upstream_opt) => {
+            let upstream = upstream_opt
+                .unwrap_or_else(|| UpstreamTarget::new(default_upstream_addr, default_sni));
+            *slot = Some(TcpListenerConfig::new(bind, upstream));
+        }
+        (None, None, _) => {}
+    }
+    Ok(())
+}
+
 fn validate_listener(
     label: &'static str,
     cfg: &TcpListenerConfig,
     http_bind: SocketAddr,
     metrics_bind: Option<SocketAddr>,
-    upstream_tls: bool,
 ) -> Result<()> {
     if cfg.bind.port() == FORBIDDEN_NFS_PORT {
         return Err(Error::InvalidArgument(
@@ -280,11 +326,7 @@ fn validate_listener(
     if let Some(metrics) = metrics_bind {
         check_distinct_port(metrics, Some(cfg.bind), label)?;
     }
-    validate_tcp_target(
-        &format!("{label}.default_upstream"),
-        &cfg.default_upstream,
-        upstream_tls,
-    )?;
+    validate_tcp_target(&format!("{label}.default_upstream"), &cfg.default_upstream)?;
     for (sni, target) in &cfg.sni_routes {
         let trimmed = sni.trim();
         if trimmed.is_empty() || trimmed != sni || trimmed.chars().any(char::is_whitespace) {
@@ -292,13 +334,13 @@ fn validate_listener(
                 format!("{label}.sni_routes contains invalid SNI key `{sni}`").into(),
             ));
         }
-        validate_tcp_target(&format!("{label}.sni_routes[{sni}]"), target, upstream_tls)?;
+        validate_tcp_target(&format!("{label}.sni_routes[{sni}]"), target)?;
     }
     Ok(())
 }
 
-fn validate_tcp_target(label: &str, target: &UpstreamTarget, upstream_tls: bool) -> Result<()> {
-    let (host, port) = parse_host_port(&target.addr)?;
+fn validate_tcp_target(label: &str, target: &UpstreamTarget) -> Result<()> {
+    let (_host, port) = parse_host_port(&target.addr)?;
     if port == FORBIDDEN_NFS_PORT {
         return Err(Error::InvalidArgument(
             format!(
@@ -308,18 +350,9 @@ fn validate_tcp_target(label: &str, target: &UpstreamTarget, upstream_tls: bool)
             .into(),
         ));
     }
-    if upstream_tls && target.sni.trim().is_empty() {
+    if target.sni.trim().is_empty() {
         return Err(Error::InvalidArgument(
-            format!("{label} requires a non-empty SNI when upstream_tls=true").into(),
-        ));
-    }
-    if !upstream_tls && !is_loopback_host(host) {
-        return Err(Error::InvalidArgument(
-            format!(
-                "upstream_tls=false is restricted to loopback endpoints, but `{label}` targets `{}`",
-                target.addr
-            )
-            .into(),
+            format!("{label} requires a non-empty SNI for cluster mTLS").into(),
         ));
     }
     Ok(())

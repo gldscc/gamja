@@ -17,7 +17,8 @@ use gamja_edge::tcp_frontdoor::{
     PG_SSL_REQUEST, PerIpTracker, TcpFrontdoorService, TcpFrontdoorShared, serve_tcp_listener,
 };
 use gamja_edge::tls::{
-    UpstreamCertStore, build_downstream_rustls_server_config, install_rustls_ring_provider,
+    PG_DIRECT_TLS_ALPN, UpstreamCertStore, build_downstream_pg_direct_rustls_server_config,
+    build_downstream_rustls_server_config, install_rustls_ring_provider,
 };
 use gamja_edge::{build_proxy_server, run as run_cli, serve_with_shutdown};
 use http::StatusCode;
@@ -86,6 +87,21 @@ impl TestPki {
         TlsConnector::from(cfg)
     }
 
+    fn client_connector_with_alpn(&self, alpn: Vec<Vec<u8>>) -> TlsConnector {
+        let roots = pki::tls::parse_root_cert_store(&self.ca_pem).expect("roots");
+        let mut cfg = rustls::ClientConfig::builder_with_provider(pki::tls::ring_crypto_provider())
+            .with_safe_default_protocol_versions()
+            .expect("versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        cfg.alpn_protocols = alpn;
+        TlsConnector::from(Arc::new(cfg))
+    }
+
+    fn pg_direct_client_connector(&self) -> TlsConnector {
+        self.client_connector_with_alpn(vec![PG_DIRECT_TLS_ALPN.to_vec()])
+    }
+
     fn upstream_mtls_acceptor(&self) -> TlsAcceptor {
         pki::tls::server_with_client_auth(
             &self.upstream_cert_pem,
@@ -102,6 +118,15 @@ impl TestPki {
         model::fs::atomic_write(&cert_path, &self.ext_cert_pem, None).expect("write ext cert");
         model::fs::atomic_write(&key_path, &self.ext_key_pem, None).expect("write ext key");
         build_downstream_rustls_server_config(&cert_path, &key_path).expect("ext server tls")
+    }
+
+    fn ext_pg_direct_server_tls(&self, dir: &tempfile::TempDir) -> Arc<rustls::ServerConfig> {
+        let cert_path = dir.path().join("ext.crt");
+        let key_path = dir.path().join("ext.key");
+        model::fs::atomic_write(&cert_path, &self.ext_cert_pem, None).expect("write ext cert");
+        model::fs::atomic_write(&key_path, &self.ext_key_pem, None).expect("write ext key");
+        build_downstream_pg_direct_rustls_server_config(&cert_path, &key_path)
+            .expect("ext pg direct server tls")
     }
 
     fn cert_store(&self) -> Arc<UpstreamCertStore> {
@@ -201,8 +226,8 @@ async fn pgwire_sslrequest_and_pg17_direct_tls_and_plaintext_rejection() {
             UpstreamTarget::new(upstream_addr.to_string(), "gamja-gw-rdb"),
         ),
         server_tls: pki.ext_server_tls(&dir),
-        upstream_certs: Some(Arc::clone(&cert_store)),
-        upstream_tls: true,
+        pg_direct_server_tls: Some(pki.ext_pg_direct_server_tls(&dir)),
+        upstream_certs: Arc::clone(&cert_store),
         semaphore: Arc::new(Semaphore::new(64)),
         per_ip: PerIpTracker::new(16),
         preauth_timeout: Duration::from_secs(2),
@@ -212,7 +237,7 @@ async fn pgwire_sslrequest_and_pg17_direct_tls_and_plaintext_rejection() {
     });
     let server_task = tokio::spawn(serve_tcp_listener(listener, shared, shutdown_rx));
 
-    // 1. PostgreSQL v3 SSLRequest STARTTLS happy path
+    // 1. PostgreSQL v3 SSLRequest STARTTLS happy path (client without ALPN)
     {
         let mut raw = TcpStream::connect(front_addr).await.expect("connect");
         raw.write_all(&PG_SSL_REQUEST).await.expect("write sslreq");
@@ -227,7 +252,7 @@ async fn pgwire_sslrequest_and_pg17_direct_tls_and_plaintext_rejection() {
         assert_eq!(&resp, b"PG:SELECT 1");
     }
 
-    // 2. Rotate upstream PeerRole::Edge cert via ArcSwap and verify PG17 direct TLS (0x16)
+    // 2. Rotate upstream PeerRole::Edge cert via ArcSwap and verify PG17 direct TLS (0x16 + ALPN)
     let next_gen = cert_store
         .rotate_from_pem(&pki.edge_cert_gen2_pem, &pki.edge_key_gen2_pem)
         .expect("rotate");
@@ -236,14 +261,29 @@ async fn pgwire_sslrequest_and_pg17_direct_tls_and_plaintext_rejection() {
         let raw = TcpStream::connect(front_addr).await.expect("connect");
         let sni = ServerName::try_from("pg-a.gamja.local".to_string()).expect("sni");
         let mut tls = pki
-            .client_connector()
+            .pg_direct_client_connector()
             .connect(sni, raw)
             .await
             .expect("pg17 direct tls");
+        assert_eq!(tls.get_ref().1.alpn_protocol(), Some(PG_DIRECT_TLS_ALPN));
         tls.write_all(b"SELECT 2").await.expect("write");
         let mut resp = [0u8; 11];
         tls.read_exact(&mut resp).await.expect("read");
         assert_eq!(&resp, b"PG:SELECT 2");
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+    // 2b. PG17 direct TLS without ALPN or with non-postgresql ALPN MUST be rejected fail-closed
+    for connector in [
+        pki.client_connector(),
+        pki.client_connector_with_alpn(vec![b"h2".to_vec()]),
+    ] {
+        let raw = TcpStream::connect(front_addr).await.expect("connect");
+        let sni = ServerName::try_from("pg-a.gamja.local".to_string()).expect("sni");
+        assert!(
+            connector.connect(sni, raw).await.is_err(),
+            "pg17 direct TLS without `postgresql` ALPN must be rejected"
+        );
     }
     assert_eq!(hits.load(Ordering::SeqCst), 2);
 
@@ -313,8 +353,8 @@ async fn kvstore_direct_tls_sni_routing_and_unknown_sni_and_plaintext_rejection(
             sni_routes,
         },
         server_tls: pki.ext_server_tls(&dir),
-        upstream_certs: Some(pki.cert_store()),
-        upstream_tls: true,
+        pg_direct_server_tls: None,
+        upstream_certs: pki.cert_store(),
         semaphore: Arc::new(Semaphore::new(64)),
         per_ip: PerIpTracker::new(16),
         preauth_timeout: Duration::from_secs(2),
@@ -395,7 +435,8 @@ async fn preauth_timeout_per_ip_cap_and_global_semaphore_release_slots() {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let front_addr = listener.local_addr().expect("addr");
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let semaphore = Arc::new(Semaphore::new(2));
+    // Case A: per-IP cap (2) < global semaphore (4) -> exercises per-IP rejection while global permits remain.
+    let semaphore = Arc::new(Semaphore::new(4));
     let per_ip = PerIpTracker::new(2);
     let metrics = EdgeMetrics::new(true, 1);
     let shared = Arc::new(TcpFrontdoorShared {
@@ -405,8 +446,8 @@ async fn preauth_timeout_per_ip_cap_and_global_semaphore_release_slots() {
             UpstreamTarget::new(up.to_string(), "gamja-gw-kvstore"),
         ),
         server_tls: pki.ext_server_tls(&dir),
-        upstream_certs: Some(pki.cert_store()),
-        upstream_tls: true,
+        pg_direct_server_tls: None,
+        upstream_certs: pki.cert_store(),
         semaphore: Arc::clone(&semaphore),
         per_ip: Arc::clone(&per_ip),
         preauth_timeout: Duration::from_millis(80),
@@ -427,9 +468,9 @@ async fn preauth_timeout_per_ip_cap_and_global_semaphore_release_slots() {
     }
     tokio::time::sleep(Duration::from_millis(40)).await;
     assert_eq!(per_ip.active_for(IpAddr::V4(Ipv4Addr::LOCALHOST)), 0);
-    assert_eq!(semaphore.available_permits(), 2);
+    assert_eq!(semaphore.available_permits(), 4);
 
-    // 2. Open 2 active TLS connections -> 3rd is dropped immediately by cap/semaphore
+    // 2. Open 2 active TLS connections -> 3rd is rejected by per-IP cap while 2 global permits remain
     let sni = || ServerName::try_from("kv-a.gamja.local".to_string()).expect("sni");
     let mut c1 = pki
         .client_connector()
@@ -450,32 +491,138 @@ async fn preauth_timeout_per_ip_cap_and_global_semaphore_release_slots() {
     c2.read_exact(&mut r2).await.expect("r2");
 
     assert_eq!(per_ip.active_for(IpAddr::V4(Ipv4Addr::LOCALHOST)), 2);
-    assert_eq!(semaphore.available_permits(), 0);
+    assert_eq!(semaphore.available_permits(), 2);
 
-    // 3rd connection must fail immediately before TLS handshake
     let raw3 = TcpStream::connect(front_addr).await.expect("c3");
     assert!(pki.client_connector().connect(sni(), raw3).await.is_err());
+    assert_eq!(semaphore.available_permits(), 2);
 
-    // Close c1 and c2 -> RAII guards release slots cleanly
+    // Release c1 -> per-IP slot frees up and a new connection is admitted
     drop(c1);
-    drop(c2);
-    hold.notify_waiters();
-
+    hold.notify_one();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     while tokio::time::Instant::now() < deadline {
-        if per_ip.active_for(IpAddr::V4(Ipv4Addr::LOCALHOST)) == 0
-            && semaphore.available_permits() == 2
+        if per_ip.active_for(IpAddr::V4(Ipv4Addr::LOCALHOST)) == 1
+            && semaphore.available_permits() == 3
         {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert_eq!(per_ip.active_for(IpAddr::V4(Ipv4Addr::LOCALHOST)), 0);
-    assert_eq!(per_ip.tracked_ips(), 0);
-    assert_eq!(semaphore.available_permits(), 2);
+    assert_eq!(per_ip.active_for(IpAddr::V4(Ipv4Addr::LOCALHOST)), 1);
+    let mut c3 = pki
+        .client_connector()
+        .connect(sni(), TcpStream::connect(front_addr).await.expect("c3-ok"))
+        .await
+        .expect("tls3 admitted after per-IP release");
+    c3.write_all(b"3").await.expect("w3");
+    let mut r3 = [0u8; 4];
+    c3.read_exact(&mut r3).await.expect("r3");
+    assert_eq!(&r3, b"OK:3");
 
+    drop(c2);
+    drop(c3);
+    hold.notify_waiters();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        if per_ip.active_for(IpAddr::V4(Ipv4Addr::LOCALHOST)) == 0
+            && semaphore.available_permits() == 4
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(per_ip.tracked_ips(), 0);
+    assert_eq!(semaphore.available_permits(), 4);
     let _ = shutdown_tx.send(true);
     server_task.await.expect("shutdown");
+
+    // Case B: global semaphore (2) < per-IP cap (4) -> exercises global rejection while per-IP slots remain.
+    let listener_b = TcpListener::bind("127.0.0.1:0").await.expect("bind b");
+    let front_b = listener_b.local_addr().expect("addr b");
+    let (shutdown_tx_b, shutdown_rx_b) = watch::channel(false);
+    let sem_b = Arc::new(Semaphore::new(2));
+    let per_ip_b = PerIpTracker::new(4);
+    let shared_b = Arc::new(TcpFrontdoorShared {
+        protocol: TcpProtocol::Kvstore,
+        listener_cfg: TcpListenerConfig::new(
+            front_b,
+            UpstreamTarget::new(up.to_string(), "gamja-gw-kvstore"),
+        ),
+        server_tls: pki.ext_server_tls(&dir),
+        pg_direct_server_tls: None,
+        upstream_certs: pki.cert_store(),
+        semaphore: Arc::clone(&sem_b),
+        per_ip: Arc::clone(&per_ip_b),
+        preauth_timeout: Duration::from_secs(2),
+        connect_timeout: Duration::from_secs(2),
+        drain_timeout: Duration::from_secs(2),
+        metrics: EdgeMetrics::new(true, 1),
+    });
+    let server_task_b = tokio::spawn(serve_tcp_listener(listener_b, shared_b, shutdown_rx_b));
+
+    let mut g1 = pki
+        .client_connector()
+        .connect(sni(), TcpStream::connect(front_b).await.expect("g1"))
+        .await
+        .expect("g1 tls");
+    g1.write_all(b"4").await.expect("w4");
+    let mut rg1 = [0u8; 4];
+    g1.read_exact(&mut rg1).await.expect("rg1");
+
+    let mut g2 = pki
+        .client_connector()
+        .connect(sni(), TcpStream::connect(front_b).await.expect("g2"))
+        .await
+        .expect("g2 tls");
+    g2.write_all(b"5").await.expect("w5");
+    let mut rg2 = [0u8; 4];
+    g2.read_exact(&mut rg2).await.expect("rg2");
+
+    assert_eq!(sem_b.available_permits(), 0);
+    assert_eq!(per_ip_b.active_for(IpAddr::V4(Ipv4Addr::LOCALHOST)), 2);
+
+    // 3rd connection rejected by global semaphore even though per-IP cap is 4
+    let raw_g3 = TcpStream::connect(front_b).await.expect("g3");
+    assert!(pki.client_connector().connect(sni(), raw_g3).await.is_err());
+
+    // Release g1 -> global permit frees up and a new connection is admitted
+    drop(g1);
+    hold.notify_one();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        if sem_b.available_permits() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(sem_b.available_permits(), 1);
+    let mut g3 = pki
+        .client_connector()
+        .connect(sni(), TcpStream::connect(front_b).await.expect("g3-ok"))
+        .await
+        .expect("g3 admitted after global permit release");
+    g3.write_all(b"6").await.expect("w6");
+    let mut rg3 = [0u8; 4];
+    g3.read_exact(&mut rg3).await.expect("rg3");
+    assert_eq!(&rg3, b"OK:6");
+
+    drop(g2);
+    drop(g3);
+    hold.notify_waiters();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        if per_ip_b.active_for(IpAddr::V4(Ipv4Addr::LOCALHOST)) == 0
+            && sem_b.available_permits() == 2
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(per_ip_b.tracked_ips(), 0);
+    assert_eq!(sem_b.available_permits(), 2);
+    let _ = shutdown_tx_b.send(true);
+    server_task_b.await.expect("shutdown b");
 }
 
 #[test]
@@ -530,8 +677,8 @@ fn control_role_rejects_tcp_frontdoor_in_check_config_and_runtime() {
         protocol: TcpProtocol::Pgwire,
         listener_cfg: cfg.tcp.pgwire.clone().expect("pgwire"),
         server_tls: pki.ext_server_tls(&dir),
-        upstream_certs: Some(pki.cert_store()),
-        upstream_tls: true,
+        pg_direct_server_tls: Some(pki.ext_pg_direct_server_tls(&dir)),
+        upstream_certs: pki.cert_store(),
         semaphore: Arc::new(Semaphore::new(16)),
         per_ip: PerIpTracker::new(8),
         preauth_timeout: Duration::from_secs(1),
@@ -597,10 +744,15 @@ async fn data_role_full_lifecycle_readyz_and_graceful_drain() {
     // `/readyz` flips to 200 only once HTTP + TCP front-door listeners are serving.
     common::wait_for_readyz(probe_addr, StatusCode::OK).await;
 
-    // Open an in-flight PG17 direct TLS session
+    // Open an in-flight PG17 direct TLS session (with required `postgresql` ALPN)
     let raw = TcpStream::connect(pg_addr).await.expect("connect pg");
     let sni = ServerName::try_from("pg-a.gamja.local".to_string()).expect("sni");
-    let mut tls = pki.client_connector().connect(sni, raw).await.expect("tls");
+    let mut tls = pki
+        .pg_direct_client_connector()
+        .connect(sni, raw)
+        .await
+        .expect("tls");
+    assert_eq!(tls.get_ref().1.alpn_protocol(), Some(PG_DIRECT_TLS_ALPN));
     tls.write_all(b"HI").await.expect("write");
     let mut resp = [0u8; 8];
     tls.read_exact(&mut resp).await.expect("read");

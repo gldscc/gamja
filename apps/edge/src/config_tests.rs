@@ -127,4 +127,110 @@ fn reject_tcp_frontdoor_on_control_role_and_forbid_nfs_2049() {
             .apply_env(|k| (k == "GAMJA_EDGE_NFS_BIND").then(|| "0.0.0.0:2049".into()))
             .is_err()
     );
+
+    // Port 2049 (NFS) is rejected on the metrics/probe listener as well.
+    let mut nfs_metrics = valid_tls_config(EdgeRole::Data);
+    nfs_metrics.metrics_bind = Some("127.0.0.1:2049".parse().expect("addr"));
+    assert!(nfs_metrics.validate().is_err());
+}
+
+#[test]
+fn reject_tcp_frontdoor_with_upstream_tls_disabled() {
+    use crate::tcp_config::TcpListenerConfig;
+
+    let mut cfg = EdgeConfig::for_role(EdgeRole::Data);
+    cfg.upstream_tls = false;
+    let lp = UpstreamTarget::new("127.0.0.1:18080", "localhost");
+    cfg.upstreams = UpstreamEndpoints {
+        admin_console: lp.clone(),
+        user_console: lp.clone(),
+        id_vault: lp.clone(),
+        gw_s3: lp.clone(),
+        gw_registry: lp.clone(),
+        gw_webdav: lp.clone(),
+        gw_table: lp.clone(),
+        gw_sqs: lp.clone(),
+        gw_function: lp.clone(),
+        gw_rdb: lp,
+        gw_kvstore: None,
+        gw_rdb_mgmt: None,
+    };
+    cfg.tcp.pgwire = Some(TcpListenerConfig::new(
+        "127.0.0.1:5432".parse().expect("addr"),
+        UpstreamTarget::new("127.0.0.1:15432", "gamja-gw-rdb"),
+    ));
+    assert!(cfg.validate().is_err());
+}
+
+#[test]
+fn validate_max_tcp_connections_semaphore_upper_bound() {
+    let mut cfg = valid_tls_config(EdgeRole::Data);
+    cfg.tcp.max_tcp_connections = 0;
+    assert!(cfg.validate().is_err());
+
+    cfg.tcp.max_tcp_connections = tokio::sync::Semaphore::MAX_PERMITS;
+    assert!(cfg.validate().is_ok());
+
+    cfg.tcp.max_tcp_connections = tokio::sync::Semaphore::MAX_PERMITS + 1;
+    assert!(cfg.validate().is_err());
+}
+
+#[test]
+fn bind_env_override_preserves_strict_sni_routing() {
+    let toml_cfg = r#"
+role = "data"
+upstream_ca_path = "/etc/gamja/ca.crt"
+upstream_cert_path = "/etc/gamja/edge.crt"
+upstream_key_path = "/etc/gamja/edge.key"
+
+[tcp.pgwire]
+bind = "127.0.0.1:5432"
+default_upstream = { addr = "gamja-gw-rdb:5432", sni = "gamja-gw-rdb" }
+
+[tcp.pgwire.sni_routes."tenant-a.pg.gamja.local"]
+addr = "10.0.1.10:5432"
+sni = "gamja-gw-rdb"
+
+[tcp.kvstore]
+bind = "127.0.0.1:6379"
+default_upstream = { addr = "gamja-gw-kvstore:6379", sni = "gamja-gw-kvstore" }
+
+[tcp.kvstore.sni_routes."tenant-a.kv.gamja.local"]
+addr = "10.0.2.10:6379"
+sni = "gamja-gw-kvstore"
+"#;
+    let mut cfg: EdgeConfig = toml::from_str(toml_cfg).expect("parse toml");
+    cfg.apply_env(|k| match k {
+        "GAMJA_EDGE_PGWIRE_BIND" => Some("127.0.0.1:15432".into()),
+        "GAMJA_EDGE_KVSTORE_TCP_BIND" => Some("127.0.0.1:16379".into()),
+        _ => None,
+    })
+    .expect("apply_env");
+    cfg.validate().expect("validate");
+
+    let pg = cfg.tcp.pgwire.as_ref().expect("pgwire");
+    assert_eq!(pg.bind, "127.0.0.1:15432".parse().expect("addr"));
+    assert_eq!(
+        pg.resolve_upstream(Some("tenant-a.pg.gamja.local"))
+            .map(|u| u.addr.as_str()),
+        Some("10.0.1.10:5432")
+    );
+    assert!(
+        pg.resolve_upstream(Some("unknown.pg.gamja.local"))
+            .is_none()
+    );
+    assert!(pg.resolve_upstream(None).is_none());
+
+    let kv = cfg.tcp.kvstore.as_ref().expect("kvstore");
+    assert_eq!(kv.bind, "127.0.0.1:16379".parse().expect("addr"));
+    assert_eq!(
+        kv.resolve_upstream(Some("tenant-a.kv.gamja.local"))
+            .map(|u| u.addr.as_str()),
+        Some("10.0.2.10:6379")
+    );
+    assert!(
+        kv.resolve_upstream(Some("unknown.kv.gamja.local"))
+            .is_none()
+    );
+    assert!(kv.resolve_upstream(None).is_none());
 }

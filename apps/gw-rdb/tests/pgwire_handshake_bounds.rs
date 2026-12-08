@@ -170,7 +170,7 @@ impl RdbPort for MockRdbBackend {
     }
 }
 
-fn build_tls_fixture() -> (TlsAcceptor, Vec<u8>, tempfile::TempDir) {
+fn build_tls_fixture() -> (TlsAcceptor, Vec<u8>, Vec<u8>, Vec<u8>, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let now = now_secs();
     let (_, ca) = CaAuthority::generate("pgwire-bounds-ca", now).unwrap();
@@ -189,6 +189,19 @@ fn build_tls_fixture() -> (TlsAcceptor, Vec<u8>, tempfile::TempDir) {
             now_unix_secs: now,
         })
         .unwrap();
+    let edge_kp = generate_keypair_and_pop(|pk| pk.to_vec()).unwrap();
+    let edge_leaf = ca
+        .sign_leaf(&LeafCertSpec {
+            serial: 2,
+            role: PeerRole::Edge,
+            node_id: "pgwire-bounds-edge",
+            dns_names: &["localhost".into()],
+            ip_addrs: &[ip_addr],
+            pubkey_sec1: &edge_kp.pubkey_sec1,
+            ttl_secs: LEAF_CERT_TTL_SECS,
+            now_unix_secs: now,
+        })
+        .unwrap();
     write_pki_files_atomic(
         dir.path(),
         &ca_pem,
@@ -199,10 +212,17 @@ fn build_tls_fixture() -> (TlsAcceptor, Vec<u8>, tempfile::TempDir) {
     let acceptor = load_pg_tls(&PgTlsSettings {
         cert_file: Some(dir.path().join("tls.crt")),
         key_file: Some(dir.path().join("tls.key")),
+        ca_file: Some(dir.path().join("ca.crt")),
     })
     .unwrap()
     .expect("TLS acceptor");
-    (acceptor, ca_pem, dir)
+    (
+        acceptor,
+        ca_pem,
+        edge_leaf.cert_pem.into_bytes(),
+        edge_kp.key_pem.as_bytes().to_vec(),
+        dir,
+    )
 }
 
 async fn start_test_server(
@@ -610,7 +630,7 @@ async fn partial_startup_timeout_releases_max_connections_permits() {
 
 #[tokio::test]
 async fn stalled_tls_handshake_timeout_releases_max_connections_permits() {
-    let (acceptor, ca_pem, _dir) = build_tls_fixture();
+    let (acceptor, ca_pem, edge_cert_pem, edge_key_pem, _dir) = build_tls_fixture();
     let budget = Arc::new(PreAuthMemoryBudget::new(64 * 1024));
     let (addr, stop_tx, handle) = start_test_server(
         2,
@@ -649,11 +669,14 @@ async fn stalled_tls_handshake_timeout_releases_max_connections_permits() {
     for cert in CertificateDer::pem_slice_iter(&ca_pem) {
         roots.add(cert.unwrap()).unwrap();
     }
+    let client_certs = pki::tls::parse_cert_chain(&edge_cert_pem).unwrap();
+    let client_key = rustls::pki_types::PrivateKeyDer::from_pem_slice(&edge_key_pem).unwrap();
     let cfg = ClientConfig::builder_with_provider(pki::tls::ring_crypto_provider())
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_root_certificates(roots)
-        .with_no_client_auth();
+        .with_client_auth_cert(client_certs, client_key)
+        .unwrap();
     let connector = TlsConnector::from(Arc::new(cfg));
     let mut tls = connector
         .connect(ServerName::try_from("localhost").unwrap(), tcp)

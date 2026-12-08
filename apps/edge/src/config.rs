@@ -473,6 +473,14 @@ impl EdgeConfig {
                 "bind port 2049 (NFS) is permanently forbidden on gamja-edge".into(),
             ));
         }
+        if self
+            .metrics_bind
+            .is_some_and(|m| m.port() == FORBIDDEN_NFS_PORT)
+        {
+            return Err(Error::InvalidArgument(
+                "metrics_bind port 2049 (NFS) is permanently forbidden on gamja-edge".into(),
+            ));
+        }
         check_distinct_port(self.bind, self.metrics_bind, "metrics_bind")?;
         if self.limits.max_h2_streams == 0 {
             return Err(Error::InvalidArgument(

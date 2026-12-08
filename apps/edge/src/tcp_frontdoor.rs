@@ -30,7 +30,7 @@ use crate::probes::EdgeMetrics;
 use crate::router::EdgeRole;
 pub use crate::tcp_config::{PerIpGuard, PerIpTracker};
 use crate::tcp_config::{TCP_COPY_BUFFER_BYTES, TcpListenerConfig, TcpProtocol};
-use crate::tls::UpstreamCertStore;
+use crate::tls::{PG_DIRECT_TLS_ALPN, UpstreamCertStore};
 
 /// PostgreSQL v3 `SSLRequest` startup packet (`len=8`, `code=80877103`).
 pub const PG_SSL_REQUEST: [u8; 8] = [0x00, 0x00, 0x00, 0x08, 0x04, 0xd2, 0x16, 0x2f];
@@ -41,8 +41,9 @@ pub struct TcpFrontdoorShared {
     pub protocol: TcpProtocol,
     pub listener_cfg: TcpListenerConfig,
     pub server_tls: Arc<ServerConfig>,
-    pub upstream_certs: Option<Arc<UpstreamCertStore>>,
-    pub upstream_tls: bool,
+    /// PostgreSQL 17 direct TLS `ServerConfig` advertising `postgresql` ALPN (required for `Pgwire`).
+    pub pg_direct_server_tls: Option<Arc<ServerConfig>>,
+    pub upstream_certs: Arc<UpstreamCertStore>,
     pub semaphore: Arc<Semaphore>,
     pub per_ip: Arc<PerIpTracker>,
     pub preauth_timeout: Duration,
@@ -184,11 +185,6 @@ pub async fn serve_tcp_listener(
     }
 }
 
-enum UpstreamStream {
-    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
-    Plain(TcpStream),
-}
-
 async fn handle_connection(client: TcpStream, shared: Arc<TcpFrontdoorShared>) {
     let _ = client.set_nodelay(true);
     let preauth =
@@ -203,7 +199,7 @@ async fn handle_connection(client: TcpStream, shared: Arc<TcpFrontdoorShared>) {
 
     let upstream =
         tokio::time::timeout(shared.connect_timeout, connect_upstream(&target, &shared)).await;
-    let upstream_io = match upstream {
+    let mut upstream_io = match upstream {
         Ok(Ok(io)) => io,
         Ok(Err(_)) | Err(_) => {
             shared.metrics.inc_upstream_errors();
@@ -211,26 +207,13 @@ async fn handle_connection(client: TcpStream, shared: Arc<TcpFrontdoorShared>) {
         }
     };
 
-    match upstream_io {
-        UpstreamStream::Tls(mut u) => {
-            let _ = copy_bidirectional_with_sizes(
-                &mut client_tls,
-                &mut *u,
-                TCP_COPY_BUFFER_BYTES,
-                TCP_COPY_BUFFER_BYTES,
-            )
-            .await;
-        }
-        UpstreamStream::Plain(mut u) => {
-            let _ = copy_bidirectional_with_sizes(
-                &mut client_tls,
-                &mut u,
-                TCP_COPY_BUFFER_BYTES,
-                TCP_COPY_BUFFER_BYTES,
-            )
-            .await;
-        }
-    }
+    let _ = copy_bidirectional_with_sizes(
+        &mut client_tls,
+        &mut upstream_io,
+        TCP_COPY_BUFFER_BYTES,
+        TCP_COPY_BUFFER_BYTES,
+    )
+    .await;
 }
 
 async fn preauth_handshake(
@@ -248,7 +231,7 @@ async fn preauth_handshake(
         ));
     }
 
-    match shared.protocol {
+    let is_pg_direct_tls = match shared.protocol {
         TcpProtocol::Pgwire => match first[0] {
             0x00 => {
                 let mut hdr = [0u8; 8];
@@ -269,8 +252,9 @@ async fn preauth_handshake(
                     .flush()
                     .await
                     .map_err(|e| Error::backend_message(format!("pgwire SSL flush: {e}")))?;
+                false
             }
-            TLS_HANDSHAKE_RECORD => {}
+            TLS_HANDSHAKE_RECORD => true,
             _ => {
                 return Err(Error::InvalidArgument(
                     "unexpected pgwire initial byte rejected fail-closed".into(),
@@ -283,8 +267,9 @@ async fn preauth_handshake(
                     "plaintext kvstore rejected fail-closed".into(),
                 ));
             }
+            false
         }
-    }
+    };
 
     let start = LazyConfigAcceptor::new(Acceptor::default(), client)
         .await
@@ -295,8 +280,25 @@ async fn preauth_handshake(
         .resolve_upstream(sni.as_deref())
         .cloned()
         .ok_or_else(|| Error::InvalidArgument("unknown or missing TLS SNI".into()))?;
+    let server_tls = if is_pg_direct_tls {
+        let has_pg_alpn = start
+            .client_hello()
+            .alpn()
+            .is_some_and(|mut protos| protos.any(|p| p == PG_DIRECT_TLS_ALPN));
+        if !has_pg_alpn {
+            return Err(Error::InvalidArgument(
+                "pgwire direct TLS requires ALPN `postgresql`".into(),
+            ));
+        }
+        shared
+            .pg_direct_server_tls
+            .as_ref()
+            .ok_or_else(|| Error::backend_message("pgwire direct TLS server config missing"))?
+    } else {
+        &shared.server_tls
+    };
     let tls_stream = start
-        .into_stream(Arc::clone(&shared.server_tls))
+        .into_stream(Arc::clone(server_tls))
         .await
         .map_err(|e| {
             Error::InvalidArgument(format!("external TLS handshake failed: {e}").into())
@@ -307,16 +309,12 @@ async fn preauth_handshake(
 async fn connect_upstream(
     target: &UpstreamTarget,
     shared: &TcpFrontdoorShared,
-) -> Result<UpstreamStream> {
-    let resolved = resolve_upstream_addr(&target.addr, shared.upstream_tls).await?;
+) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
+    let resolved = resolve_upstream_addr(&target.addr).await?;
     let mut stream = TcpStream::connect(resolved)
         .await
         .map_err(|e| Error::backend_message(format!("upstream connect {resolved}: {e}")))?;
     let _ = stream.set_nodelay(true);
-
-    if !shared.upstream_tls {
-        return Ok(UpstreamStream::Plain(stream));
-    }
 
     if shared.protocol == TcpProtocol::Pgwire {
         stream
@@ -339,39 +337,21 @@ async fn connect_upstream(
         }
     }
 
-    let store = shared
-        .upstream_certs
-        .as_ref()
-        .ok_or_else(|| Error::backend_message("upstream mTLS cert store missing"))?;
-    let client_cfg = Arc::clone(&store.current().rustls_client_config);
+    let client_cfg = Arc::clone(&shared.upstream_certs.current().rustls_client_config);
     let server_name = pki::tls::parse_server_name(&target.sni)?;
-    let tls = TlsConnector::from(client_cfg)
+    TlsConnector::from(client_cfg)
         .connect(server_name, stream)
         .await
-        .map_err(|e| Error::backend_message(format!("upstream mTLS handshake: {e}")))?;
-    Ok(UpstreamStream::Tls(Box::new(tls)))
+        .map_err(|e| Error::backend_message(format!("upstream mTLS handshake: {e}")))
 }
 
-async fn resolve_upstream_addr(addr: &str, upstream_tls: bool) -> Result<SocketAddr> {
+async fn resolve_upstream_addr(addr: &str) -> Result<SocketAddr> {
     if let Ok(sock) = addr.parse::<SocketAddr>() {
-        if !upstream_tls && !sock.ip().is_loopback() {
-            return Err(Error::InvalidArgument(
-                "plaintext TCP upstream restricted to loopback".into(),
-            ));
-        }
         return Ok(sock);
     }
-    let resolved = tokio::net::lookup_host(addr)
+    tokio::net::lookup_host(addr)
         .await
         .map_err(|e| Error::backend_message(format!("upstream DNS resolve `{addr}`: {e}")))?
         .next()
-        .ok_or_else(|| {
-            Error::backend_message(format!("upstream DNS `{addr}` returned no addrs"))
-        })?;
-    if !upstream_tls && !resolved.ip().is_loopback() {
-        return Err(Error::InvalidArgument(
-            "plaintext TCP upstream resolved outside loopback".into(),
-        ));
-    }
-    Ok(resolved)
+        .ok_or_else(|| Error::backend_message(format!("upstream DNS `{addr}` returned no addrs")))
 }

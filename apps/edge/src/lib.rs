@@ -35,7 +35,8 @@ use crate::router::EdgeRole;
 use crate::tcp_config::TcpProtocol;
 use crate::tcp_frontdoor::{PerIpTracker, TcpFrontdoorService, TcpFrontdoorShared};
 use crate::tls::{
-    UpstreamCertStore, build_downstream_rustls_server_config, ensure_downstream_tls_files,
+    UpstreamCertStore, build_downstream_pg_direct_rustls_server_config,
+    build_downstream_rustls_server_config, ensure_downstream_tls_files,
     install_rustls_ring_provider,
 };
 
@@ -396,6 +397,16 @@ pub fn build_proxy_server(
             })?,
         };
         let server_tls = build_downstream_rustls_server_config(&tcp_cert, &tcp_key)?;
+        let pg_direct_server_tls = if cfg.tcp.pgwire.is_some() {
+            Some(build_downstream_pg_direct_rustls_server_config(
+                &tcp_cert, &tcp_key,
+            )?)
+        } else {
+            None
+        };
+        let upstream_certs = cert_store.clone().ok_or_else(|| {
+            Error::InvalidArgument("TCP front-door requires upstream mTLS cert store".into())
+        })?;
         let semaphore = Arc::new(Semaphore::new(cfg.tcp.max_tcp_connections));
         let per_ip = PerIpTracker::new(cfg.tcp.max_conns_per_ip);
         for (protocol, listener_opt) in [
@@ -407,8 +418,12 @@ pub fn build_proxy_server(
                     protocol,
                     listener_cfg: listener_cfg.clone(),
                     server_tls: Arc::clone(&server_tls),
-                    upstream_certs: cert_store.clone(),
-                    upstream_tls: cfg.upstream_tls,
+                    pg_direct_server_tls: if protocol == TcpProtocol::Pgwire {
+                        pg_direct_server_tls.clone()
+                    } else {
+                        None
+                    },
+                    upstream_certs: Arc::clone(&upstream_certs),
                     semaphore: Arc::clone(&semaphore),
                     per_ip: Arc::clone(&per_ip),
                     preauth_timeout: cfg.tcp.preauth_timeout(),

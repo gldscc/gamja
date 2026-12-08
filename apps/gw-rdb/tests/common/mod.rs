@@ -46,9 +46,12 @@ pub struct LiveRdbStack {
     pub id_pool: AgentPool,
     pub id_authority: Arc<Authority>,
     pub ca_pem: Vec<u8>,
+    pub edge_cert_pem: Vec<u8>,
+    pub edge_key_pem: Vec<u8>,
     gw_tls_dir: PathBuf,
     pg_cert_path: PathBuf,
     pg_key_path: PathBuf,
+    pg_ca_path: PathBuf,
     id_vault_url: Option<String>,
     pg_iam_ak: String,
     pg_iam_sk: String,
@@ -97,10 +100,13 @@ impl LiveRdbStack {
 
         let (pg_cert, pg_key) =
             sign_leaf(&ca, now, 21, PeerRole::Agent, "gw-rdb-pg-tls", "127.0.0.1");
+        let (edge_cert_pem, edge_key_pem) =
+            sign_leaf(&ca, now, 22, PeerRole::Edge, "gamja-edge-e2e", "127.0.0.1");
         let pg_tls_dir = dir.path().join("gw-rdb-pg-tls");
         write_pki_files_atomic(&pg_tls_dir, &ca_pem, &pg_cert, &pg_key).unwrap();
         let pg_cert_path: PathBuf = pg_tls_dir.join("tls.crt");
         let pg_key_path: PathBuf = pg_tls_dir.join("tls.key");
+        let pg_ca_path: PathBuf = pg_tls_dir.join("ca.crt");
 
         let mut gw_cfg = RdbGatewayConfig {
             bind: "127.0.0.1:0".parse().unwrap(),
@@ -112,6 +118,7 @@ impl LiveRdbStack {
             pg_tls: PgTlsSettings {
                 cert_file: Some(pg_cert_path.clone()),
                 key_file: Some(pg_key_path.clone()),
+                ca_file: Some(pg_ca_path.clone()),
             },
             bootstrap: Some(BootstrapSettings {
                 agent_addr: Some(rpc_addr.to_string()),
@@ -177,9 +184,12 @@ impl LiveRdbStack {
             id_pool,
             id_authority,
             ca_pem,
+            edge_cert_pem,
+            edge_key_pem,
             gw_tls_dir,
             pg_cert_path,
             pg_key_path,
+            pg_ca_path,
             id_vault_url,
             pg_iam_ak,
             pg_iam_sk,
@@ -205,9 +215,17 @@ impl LiveRdbStack {
             now_secs(),
             900,
         );
-        PgTestClient::connect_tls(pg_addr, &self.ca_pem, "postgres", database, Some(&token))
-            .await
-            .expect("authenticated IAM postgres superuser connection")
+        PgTestClient::connect_tls(
+            pg_addr,
+            &self.ca_pem,
+            &self.edge_cert_pem,
+            &self.edge_key_pem,
+            "postgres",
+            database,
+            Some(&token),
+        )
+        .await
+        .expect("authenticated IAM postgres superuser connection")
     }
 
     /// Start a second independent stateless `gamja-gw-rdb` replica sharing the same backend.
@@ -222,6 +240,7 @@ impl LiveRdbStack {
             pg_tls: PgTlsSettings {
                 cert_file: Some(self.pg_cert_path.clone()),
                 key_file: Some(self.pg_key_path.clone()),
+                ca_file: Some(self.pg_ca_path.clone()),
             },
             bootstrap: Some(BootstrapSettings {
                 agent_addr: Some(self.agent.rpc_addr().to_string()),
@@ -513,6 +532,8 @@ impl PgTestClient<tokio_rustls::client::TlsStream<TcpStream>> {
     pub async fn connect_tls(
         addr: SocketAddr,
         ca_pem: &[u8],
+        client_cert_pem: &[u8],
+        client_key_pem: &[u8],
         user: &str,
         database: &str,
         password: Option<&str>,
@@ -531,11 +552,14 @@ impl PgTestClient<tokio_rustls::client::TlsStream<TcpStream>> {
         for cert in CertificateDer::pem_slice_iter(ca_pem) {
             roots.add(cert.unwrap()).unwrap();
         }
+        let client_certs = pki::tls::parse_cert_chain(client_cert_pem).unwrap();
+        let client_key = rustls::pki_types::PrivateKeyDer::from_pem_slice(client_key_pem).unwrap();
         let cfg = ClientConfig::builder_with_provider(pki::tls::ring_crypto_provider())
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_root_certificates(roots)
-            .with_no_client_auth();
+            .with_client_auth_cert(client_certs, client_key)
+            .unwrap();
         let connector = TlsConnector::from(Arc::new(cfg));
         let tls = connector
             .connect(ServerName::try_from("localhost").unwrap(), tcp)

@@ -76,6 +76,8 @@ async fn pgwire_scram_and_rds_iam_auth_conformance() {
     let mut iam_akia = PgTestClient::connect_tls(
         pg_addr,
         &stack.ca_pem,
+        &stack.edge_cert_pem,
+        &stack.edge_key_pem,
         "iam_user",
         "postgres",
         Some(&akia_tok),
@@ -102,6 +104,8 @@ async fn pgwire_scram_and_rds_iam_auth_conformance() {
     let mut iam_asia = PgTestClient::connect_tls(
         pg_addr,
         &stack.ca_pem,
+        &stack.edge_cert_pem,
+        &stack.edge_key_pem,
         "iam_user",
         "postgres",
         Some(&asia_tok),
@@ -127,6 +131,8 @@ async fn pgwire_scram_and_rds_iam_auth_conformance() {
     let err_over = PgTestClient::connect_tls(
         pg_addr,
         &stack.ca_pem,
+        &stack.edge_cert_pem,
+        &stack.edge_key_pem,
         "iam_user",
         "postgres",
         Some(&over_900),
@@ -149,6 +155,8 @@ async fn pgwire_scram_and_rds_iam_auth_conformance() {
     let err_exp = PgTestClient::connect_tls(
         pg_addr,
         &stack.ca_pem,
+        &stack.edge_cert_pem,
+        &stack.edge_key_pem,
         "iam_user",
         "postgres",
         Some(&expired),
@@ -171,6 +179,8 @@ async fn pgwire_scram_and_rds_iam_auth_conformance() {
     let err_user = PgTestClient::connect_tls(
         pg_addr,
         &stack.ca_pem,
+        &stack.edge_cert_pem,
+        &stack.edge_key_pem,
         "iam_user",
         "postgres",
         Some(&wrong_user),
@@ -186,6 +196,8 @@ async fn pgwire_scram_and_rds_iam_auth_conformance() {
     let err_sig = PgTestClient::connect_tls(
         pg_addr,
         &stack.ca_pem,
+        &stack.edge_cert_pem,
+        &stack.edge_key_pem,
         "iam_user",
         "postgres",
         Some(&tampered),
@@ -210,6 +222,8 @@ async fn pgwire_scram_and_rds_iam_auth_conformance() {
     let err_authz = PgTestClient::connect_tls(
         pg_addr,
         &stack.ca_pem,
+        &stack.edge_cert_pem,
+        &stack.edge_key_pem,
         "iam_user",
         "postgres",
         Some(&denied_tok),
