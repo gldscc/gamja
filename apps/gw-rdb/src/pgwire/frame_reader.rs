@@ -3,7 +3,7 @@
 
 use super::codec::{
     DEFAULT_PG_FRAME_READ_TIMEOUT, FrontendMessage, PG_FRAME_IDLE_RETAIN_BYTES,
-    clamp_max_pg_frame_bytes, parse_frontend_message,
+    clamp_max_pg_frame_bytes, parse_frontend_message, parse_frontend_message_with_budget,
 };
 use contracts::rdb::{RdbError, RdbErrorCode, RdbResult};
 use gateway_kit::http::{BodyBudgetGuard, BodyByteBudget};
@@ -182,17 +182,18 @@ impl PgFrameReader {
                 _lease: frame_lease,
             });
         }
-        let Some(mut frame_lease) = self.budget.try_reserve(body_len) else {
-            self.shrink_idle_buffer();
-            return Err(frame_budget_exceeded_error());
-        };
-        let message = match parse_frontend_message(tag, &self.buf[..body_len]) {
-            Ok(msg) => msg,
-            Err(err) => {
-                self.shrink_idle_buffer();
-                return Err(err);
-            }
-        };
+        let (message, mut frame_lease) =
+            match parse_frontend_message_with_budget(tag, &self.buf[..body_len], |heap_bytes| {
+                self.budget
+                    .try_reserve(heap_bytes)
+                    .ok_or_else(frame_budget_exceeded_error)
+            }) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    self.shrink_idle_buffer();
+                    return Err(err);
+                }
+            };
         self.shrink_idle_buffer();
         sync_frame_lease(&mut frame_lease, message_heap_bytes(&message))?;
         Ok(PgFrame {

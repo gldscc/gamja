@@ -223,108 +223,194 @@ pub async fn read_auth_password_message<R: AsyncRead + Unpin>(
 pub use super::frame_reader::{PgFrame, PgFrameReader};
 
 pub(super) fn parse_frontend_message(tag: u8, body: &[u8]) -> RdbResult<FrontendMessage> {
+    parse_frontend_message_with_budget(tag, body, |_| Ok(())).map(|(msg, ())| msg)
+}
+
+/// Validate `body`, compute the exact decoded heap storage required, invoke `reserve`
+/// before allocating any owned message buffers, and then materialize the message.
+pub(super) fn parse_frontend_message_with_budget<G, F>(
+    tag: u8,
+    body: &[u8],
+    reserve: F,
+) -> RdbResult<(FrontendMessage, G)>
+where
+    F: FnOnce(usize) -> RdbResult<G>,
+{
     match tag {
-        b'p' => Ok(FrontendMessage::Password(body.to_vec())),
+        b'p' => {
+            let guard = reserve(body.len())?;
+            Ok((FrontendMessage::Password(body.to_vec()), guard))
+        }
         b'Q' => {
-            let (sql, _) = read_cstr(body, 0)?;
-            Ok(FrontendMessage::Query(sql))
+            let (sql, _) = read_cstr_slice(body, 0)?;
+            let guard = reserve(sql.len())?;
+            Ok((FrontendMessage::Query(sql.to_owned()), guard))
         }
-        b'P' => {
-            let (name, pos) = read_cstr(body, 0)?;
-            let (sql, mut pos) = read_cstr(body, pos)?;
-            let nparams = read_i16(body, &mut pos)?;
-            if nparams < 0 {
-                return Err(RdbError::syntax("negative Parse parameter count"));
-            }
-            let mut param_oids = Vec::with_capacity(nparams as usize);
-            for _ in 0..nparams {
-                param_oids.push(read_u32(body, &mut pos)?);
-            }
-            Ok(FrontendMessage::Parse {
-                name,
-                sql,
-                param_oids,
-            })
-        }
-        b'B' => parse_bind_message(body),
+        b'P' => parse_parse_message_with_budget(body, reserve),
+        b'B' => parse_bind_message_with_budget(body, reserve),
         b'D' => {
             let kind = *body
                 .first()
                 .ok_or_else(|| RdbError::syntax("empty Describe message"))?;
-            let (name, _) = read_cstr(body, 1)?;
-            Ok(FrontendMessage::Describe { kind, name })
+            let (name, _) = read_cstr_slice(body, 1)?;
+            let guard = reserve(name.len())?;
+            Ok((
+                FrontendMessage::Describe {
+                    kind,
+                    name: name.to_owned(),
+                },
+                guard,
+            ))
         }
         b'E' => {
-            let (portal, mut pos) = read_cstr(body, 0)?;
+            let (portal, mut pos) = read_cstr_slice(body, 0)?;
             let max_rows = read_i32(body, &mut pos)?;
-            Ok(FrontendMessage::Execute { portal, max_rows })
+            let guard = reserve(portal.len())?;
+            Ok((
+                FrontendMessage::Execute {
+                    portal: portal.to_owned(),
+                    max_rows,
+                },
+                guard,
+            ))
         }
         b'C' => {
             let kind = *body
                 .first()
                 .ok_or_else(|| RdbError::syntax("empty Close message"))?;
-            let (name, _) = read_cstr(body, 1)?;
-            Ok(FrontendMessage::Close { kind, name })
+            let (name, _) = read_cstr_slice(body, 1)?;
+            let guard = reserve(name.len())?;
+            Ok((
+                FrontendMessage::Close {
+                    kind,
+                    name: name.to_owned(),
+                },
+                guard,
+            ))
         }
-        b'H' => Ok(FrontendMessage::Flush),
-        b'S' => Ok(FrontendMessage::Sync),
-        b'd' => Ok(FrontendMessage::CopyData(body.to_vec())),
-        b'c' => Ok(FrontendMessage::CopyDone),
+        b'H' => Ok((FrontendMessage::Flush, reserve(0)?)),
+        b'S' => Ok((FrontendMessage::Sync, reserve(0)?)),
+        b'd' => {
+            let guard = reserve(body.len())?;
+            Ok((FrontendMessage::CopyData(body.to_vec()), guard))
+        }
+        b'c' => Ok((FrontendMessage::CopyDone, reserve(0)?)),
         b'f' => {
-            let (msg, _) = read_cstr(body, 0)?;
-            Ok(FrontendMessage::CopyFail(msg))
+            let (msg, _) = read_cstr_slice(body, 0)?;
+            let guard = reserve(msg.len())?;
+            Ok((FrontendMessage::CopyFail(msg.to_owned()), guard))
         }
-        b'X' => Ok(FrontendMessage::Terminate),
+        b'X' => Ok((FrontendMessage::Terminate, reserve(0)?)),
         other => Err(RdbError::feature_not_supported(format!(
             "unsupported PostgreSQL frontend message tag 0x{other:02x}"
         ))),
     }
 }
 
-fn parse_bind_message(body: &[u8]) -> RdbResult<FrontendMessage> {
-    let (portal, pos) = read_cstr(body, 0)?;
-    let (statement, mut pos) = read_cstr(body, pos)?;
-    let nfmt = read_i16(body, &mut pos)?;
-    if nfmt < 0 {
-        return Err(RdbError::syntax("negative Bind format count"));
+fn parse_parse_message_with_budget<G, F>(body: &[u8], reserve: F) -> RdbResult<(FrontendMessage, G)>
+where
+    F: FnOnce(usize) -> RdbResult<G>,
+{
+    let (name, pos) = read_cstr_slice(body, 0)?;
+    let (sql, mut pos) = read_cstr_slice(body, pos)?;
+    let nparams = read_nonneg_count(body, &mut pos, 4, "Parse parameter")?;
+    let oids_bytes = take_slice(
+        body,
+        &mut pos,
+        nparams * 4,
+        "truncated Parse parameter OIDs",
+    )?;
+    let heap_bytes = name
+        .len()
+        .saturating_add(sql.len())
+        .saturating_add(nparams.saturating_mul(std::mem::size_of::<u32>()));
+    let guard = reserve(heap_bytes)?;
+    let mut param_oids = Vec::with_capacity(nparams);
+    for &chunk in oids_bytes.as_chunks::<4>().0 {
+        param_oids.push(u32::from_be_bytes(chunk));
     }
-    let mut param_formats = Vec::with_capacity(nfmt as usize);
-    for _ in 0..nfmt {
-        param_formats.push(read_i16(body, &mut pos)?);
-    }
-    let nparams = read_i16(body, &mut pos)?;
-    if nparams < 0 {
-        return Err(RdbError::syntax("negative Bind parameter count"));
-    }
-    let mut params = Vec::with_capacity(nparams as usize);
+    Ok((
+        FrontendMessage::Parse {
+            name: name.to_owned(),
+            sql: sql.to_owned(),
+            param_oids,
+        },
+        guard,
+    ))
+}
+
+fn parse_bind_message_with_budget<G, F>(body: &[u8], reserve: F) -> RdbResult<(FrontendMessage, G)>
+where
+    F: FnOnce(usize) -> RdbResult<G>,
+{
+    let (portal, pos) = read_cstr_slice(body, 0)?;
+    let (statement, mut pos) = read_cstr_slice(body, pos)?;
+    let nfmt = read_nonneg_count(body, &mut pos, 2, "Bind format")?;
+    let fmt_bytes = take_slice(body, &mut pos, nfmt * 2, "truncated Bind format codes")?;
+    let nparams = read_nonneg_count(body, &mut pos, 4, "Bind parameter")?;
+    let params_start = pos;
+    let mut param_payload_bytes = 0usize;
     for _ in 0..nparams {
         let len = read_i32(body, &mut pos)?;
-        if len < 0 {
-            params.push(None);
-        } else {
-            let end = pos.saturating_add(len as usize);
+        if len >= 0 {
+            let len = len as usize;
+            let end = pos
+                .checked_add(len)
+                .ok_or_else(|| RdbError::syntax("truncated Bind parameter value"))?;
             if end > body.len() {
                 return Err(RdbError::syntax("truncated Bind parameter value"));
             }
-            params.push(Some(body[pos..end].to_vec()));
+            param_payload_bytes = param_payload_bytes.saturating_add(len);
             pos = end;
         }
     }
-    let nres = read_i16(body, &mut pos)?;
-    if nres < 0 {
-        return Err(RdbError::syntax("negative Bind result format count"));
+    let nres = read_nonneg_count(body, &mut pos, 2, "Bind result format")?;
+    let res_bytes = take_slice(
+        body,
+        &mut pos,
+        nres * 2,
+        "truncated Bind result format codes",
+    )?;
+
+    let heap_bytes = portal
+        .len()
+        .saturating_add(statement.len())
+        .saturating_add(nfmt.saturating_mul(std::mem::size_of::<i16>()))
+        .saturating_add(nparams.saturating_mul(std::mem::size_of::<Option<Vec<u8>>>()))
+        .saturating_add(param_payload_bytes)
+        .saturating_add(nres.saturating_mul(std::mem::size_of::<i16>()));
+    let guard = reserve(heap_bytes)?;
+
+    let mut param_formats = Vec::with_capacity(nfmt);
+    for &chunk in fmt_bytes.as_chunks::<2>().0 {
+        param_formats.push(i16::from_be_bytes(chunk));
     }
-    let mut result_formats = Vec::with_capacity(nres as usize);
-    for _ in 0..nres {
-        result_formats.push(read_i16(body, &mut pos)?);
+    let mut params = Vec::with_capacity(nparams);
+    let mut param_pos = params_start;
+    for _ in 0..nparams {
+        let len = read_i32(body, &mut param_pos)?;
+        if len < 0 {
+            params.push(None);
+        } else {
+            let end = param_pos + len as usize;
+            params.push(Some(body[param_pos..end].to_vec()));
+            param_pos = end;
+        }
     }
-    Ok(FrontendMessage::Bind {
-        portal,
-        statement,
-        param_formats,
-        params,
-        result_formats,
-    })
+    let mut result_formats = Vec::with_capacity(nres);
+    for &chunk in res_bytes.as_chunks::<2>().0 {
+        result_formats.push(i16::from_be_bytes(chunk));
+    }
+    Ok((
+        FrontendMessage::Bind {
+            portal: portal.to_owned(),
+            statement: statement.to_owned(),
+            param_formats,
+            params,
+            result_formats,
+        },
+        guard,
+    ))
 }
 
 /// Parse a `SASLInitialResponse` body (`'p'` payload): `(mechanism, client_first_bytes)`.
@@ -363,9 +449,37 @@ fn read_cstr_slice(buf: &[u8], start: usize) -> RdbResult<(&str, usize)> {
     Ok((s, start + rel + 1))
 }
 
-fn read_cstr(buf: &[u8], start: usize) -> RdbResult<(String, usize)> {
-    let (s, next) = read_cstr_slice(buf, start)?;
-    Ok((s.to_owned(), next))
+fn read_nonneg_count(
+    buf: &[u8],
+    pos: &mut usize,
+    item_wire_bytes: usize,
+    label: &str,
+) -> RdbResult<usize> {
+    let count = read_i16(buf, pos)?;
+    if count < 0 {
+        return Err(RdbError::syntax(format!("negative {label} count")));
+    }
+    let count = count as usize;
+    let remaining = buf.len().saturating_sub(*pos);
+    if count.saturating_mul(item_wire_bytes) > remaining {
+        return Err(RdbError::syntax(format!("truncated {label} list")));
+    }
+    Ok(count)
+}
+
+fn take_slice<'a>(
+    buf: &'a [u8],
+    pos: &mut usize,
+    len: usize,
+    err_msg: &'static str,
+) -> RdbResult<&'a [u8]> {
+    let end = pos
+        .checked_add(len)
+        .filter(|&e| e <= buf.len())
+        .ok_or_else(|| RdbError::syntax(err_msg))?;
+    let slice = &buf[*pos..end];
+    *pos = end;
+    Ok(slice)
 }
 
 fn read_i16(buf: &[u8], pos: &mut usize) -> RdbResult<i16> {
@@ -386,10 +500,6 @@ fn read_i32(buf: &[u8], pos: &mut usize) -> RdbResult<i32> {
     let val = i32::from_be_bytes([buf[*pos], buf[*pos + 1], buf[*pos + 2], buf[*pos + 3]]);
     *pos = end;
     Ok(val)
-}
-
-fn read_u32(buf: &[u8], pos: &mut usize) -> RdbResult<u32> {
-    read_i32(buf, pos).map(|v| v as u32)
 }
 
 pub use super::backend_buf::{
