@@ -78,6 +78,7 @@ const WORKSPACE_LAYERS: &[(&str, Layer)] = &[
     ("nfs", Layer::L5Protocols),
     ("registry", Layer::L5Protocols),
     ("webdav", Layer::L5Protocols),
+    ("function", Layer::L5Protocols),
     ("id-vault", Layer::L5Protocols),
     // L6: MSA binaries & benchmark CLI
     ("gamja", Layer::L6Binaries),
@@ -90,6 +91,7 @@ const WORKSPACE_LAYERS: &[(&str, Layer)] = &[
     ("gamja-gw-registry", Layer::L6Binaries),
     ("gamja-gw-s3", Layer::L6Binaries),
     ("gamja-gw-sqs", Layer::L6Binaries),
+    ("gamja-gw-lambda", Layer::L6Binaries),
     ("gamja-gw-rdb", Layer::L6Binaries),
     ("gamja-gw-table", Layer::L6Binaries),
     ("gamja-gw-webdav", Layer::L6Binaries),
@@ -136,6 +138,7 @@ const PROTOCOL_AND_CONTROL: &[&str] = &[
     "nfs",
     "registry",
     "webdav",
+    "function",
     "id-vault",
 ];
 
@@ -144,8 +147,10 @@ const PROTOCOL_GATEWAYS: &[&str] = &[
     "nfs",
     "registry",
     "webdav",
+    "function",
     "gamja-gw-s3",
     "gamja-gw-sqs",
+    "gamja-gw-lambda",
     "gamja-gw-rdb",
     "gamja-gw-nfs",
     "gamja-gw-registry",

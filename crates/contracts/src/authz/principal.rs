@@ -19,6 +19,7 @@ pub enum PrincipalKind {
     RoleSession,
     StaticKey,
     Peer,
+    Service,
     Anonymous,
 }
 
@@ -32,6 +33,7 @@ pub enum AuthMethod {
     SamlCookie,
     StaticKey,
     PeerMtls,
+    Service,
     Anonymous,
 }
 
@@ -45,6 +47,7 @@ impl AuthMethod {
             Self::SamlCookie => "saml_cookie",
             Self::StaticKey => "static_key",
             Self::PeerMtls => "peer_mtls",
+            Self::Service => "service",
             Self::Anonymous => "anonymous",
         }
     }

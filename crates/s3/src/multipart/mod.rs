@@ -10,7 +10,11 @@ mod copy_part;
 mod listing;
 mod part;
 mod quota;
+mod quota_refund;
 mod quota_stripes;
+mod quota_targets;
+#[cfg(test)]
+mod quota_tests;
 mod reader;
 mod records;
 mod session;
@@ -32,6 +36,7 @@ use serde::{Deserialize, Serialize};
 const SESSION_CHARGE: u64 = 64 * 1024;
 const PART_CHARGE: u64 = 4096;
 const RETRIES: usize = 16;
+const CHARGE_RESERVATION_LEASE_MS: u64 = 30_000;
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Completion {
@@ -40,7 +45,39 @@ struct Completion {
     generation: u64,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct RefundProgress {
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    slots: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    bytes: u64,
+}
+
+impl RefundProgress {
+    fn is_zero(&self) -> bool {
+        self.slots == 0 && self.bytes == 0
+    }
+}
+
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct ChargeReservation {
+    id: String,
+    slots: u64,
+    bytes: u64,
+    touched: u64,
+    #[serde(default)]
+    owner: String,
+    #[serde(default)]
+    lease_expires_ms: u64,
+    #[serde(default, skip_serializing_if = "RefundProgress::is_zero")]
+    refunded: RefundProgress,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 struct Session {
     version: u8,
     bucket: String,
@@ -68,7 +105,7 @@ struct StoredPart {
     checksums: BTreeMap<String, String>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Upload {
     id: String,
     #[serde(default)]
@@ -78,9 +115,11 @@ struct Upload {
     session: Session,
     phase: Phase,
     inflight: Option<String>,
+    #[serde(default, skip_serializing_if = "RefundProgress::is_zero")]
+    refunded: RefundProgress,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 enum Phase {
     Open,
     Completing {
@@ -109,7 +148,7 @@ impl Frozen {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Intent {
     id: String,
     upload: String,
@@ -120,12 +159,16 @@ struct Intent {
     old_data: Option<String>,
     old_charge: u64,
     published: bool,
+    #[serde(default, skip_serializing_if = "RefundProgress::is_zero")]
+    refunded: RefundProgress,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct PartRecord {
     dataset: u64,
     part: StoredPart,
+    #[serde(default, skip_serializing_if = "RefundProgress::is_zero")]
+    refunded: RefundProgress,
 }
 
 struct Loaded<T> {

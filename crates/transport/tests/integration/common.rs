@@ -150,18 +150,19 @@ impl TestCerts {
         let dir = tempfile::tempdir()?;
         fs::write(dir.path().join("ca.crt"), &self.ca_pem)?;
         fs::write(dir.path().join("ca.key"), &self.ca_key_pem)?;
-        fs::write(dir.path().join("ext"), "extendedKeyUsage=clientAuth\n")?;
+        fs::write(
+            dir.path().join("ext"),
+            "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=clientAuth\n",
+        )?;
+        // Use the same PKCS#8 encoding as normal peer credentials across OpenSSL versions.
+        let key = generate_keypair_and_pop(|_| b"test-pop".to_vec())?;
+        fs::write(dir.path().join("k.key"), key.key_pem.as_bytes())?;
         openssl(
             dir.path(),
             &[
                 "req",
                 "-new",
-                "-newkey",
-                "ec",
-                "-pkeyopt",
-                "ec_paramgen_curve:P-256",
-                "-nodes",
-                "-keyout",
+                "-key",
                 "k.key",
                 "-out",
                 "k.csr",
@@ -181,6 +182,7 @@ impl TestCerts {
                 "-CAkey",
                 "ca.key",
                 "-CAcreateserial",
+                "-sha256",
                 "-out",
                 "k.crt",
                 "-days",

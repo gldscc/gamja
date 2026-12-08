@@ -1,15 +1,15 @@
 //! Read, prefix-scan, and atomic WAL commit operations over canonical `crates/branch` views.
 
 use super::{
-    RDB_COMMIT_SEQ_KEY, has_active_child_branch, read_branch_state_snap, read_main_last_gen_snap,
-    read_persisted_commit_seq_snap,
+    RDB_COMMIT_SEQ_KEY, StoreCommitGuard, has_active_child_branch, read_branch_state_snap,
+    read_main_last_gen_snap, read_persisted_commit_seq_snap,
 };
 use crate::storage::{keys::is_rdb_row_key, tuple::collect_toast_ptrs_raw};
 use branch::{BranchView, View, keys as bkeys, pin_cache_for_store};
 use contracts::{
     branch::{AsOfPoint, BranchId},
     slab::ExtentPtr,
-    storage::{KvDurabilityPort, NoopKvDurabilityPort},
+    storage::KvDurabilityPort,
 };
 use model::{Error, Result, time::now_ms};
 use std::{ops::ControlFlow, sync::Arc};
@@ -219,7 +219,7 @@ pub enum LogicalMutation {
     Delete(Vec<u8>),
 }
 
-/// Post-commit TOAST ownership outcome returned by [`commit_branch_mutations`].
+/// Post-commit TOAST ownership outcome returned by [`commit_branch_mutations_locked`].
 #[derive(Clone, Debug, Default)]
 pub struct CommitOutcome {
     /// Previously committed TOAST `ExtentPtr`s that are now unreferenced (not retained by any
@@ -227,52 +227,51 @@ pub struct CommitOutcome {
     pub retired_toast_to_release: Vec<ExtentPtr>,
 }
 
-/// Atomically commit `mutations`, monotonic `RDB_COMMIT_SEQ_KEY`, and any transactional
-/// `outbox_records` to `store` at `commit_seq` in a single atomic WAL batch.
-pub fn commit_branch_mutations(
-    store: &Arc<Store>,
-    branch_name: Option<&str>,
-    commit_seq: u64,
-    mutations: &[LogicalMutation],
-    outbox_records: &[(Vec<u8>, Vec<u8>)],
-) -> Result<CommitOutcome> {
-    commit_branch_mutations_durable(
-        store,
-        &NoopKvDurabilityPort,
-        0,
-        branch_name,
-        commit_seq,
-        mutations,
-        outbox_records,
-    )
+/// Typed request for an atomic, store-serialized RDB branch/trunk mutation batch.
+pub struct BranchCommitRequest<'a> {
+    pub store: &'a Arc<Store>,
+    pub durability: &'a dyn KvDurabilityPort,
+    pub scope_id: u64,
+    pub branch_name: Option<&'a str>,
+    pub commit_seq: u64,
+    pub mutations: &'a [LogicalMutation],
+    pub outbox_records: &'a [(Vec<u8>, Vec<u8>)],
 }
 
-/// Atomically commit `mutations`, monotonic `RDB_COMMIT_SEQ_KEY`, and any transactional
-/// `outbox_records` through shard-scoped [`KvDurabilityPort`] (`TKV1`) at `commit_seq`.
-pub fn commit_branch_mutations_durable(
-    store: &Arc<Store>,
-    durability: &dyn KvDurabilityPort,
-    scope_id: u64,
-    branch_name: Option<&str>,
-    commit_seq: u64,
-    mutations: &[LogicalMutation],
-    outbox_records: &[(Vec<u8>, Vec<u8>)],
+/// Atomically commit `req.mutations`, strictly monotonic `RDB_COMMIT_SEQ_KEY`, and any
+/// transactional `req.outbox_records` through shard-scoped [`KvDurabilityPort`] (`TKV1`) while
+/// holding the authoritative per-store [`StoreCommitGuard`].
+pub fn commit_branch_mutations_locked(
+    guard: &StoreCommitGuard<'_>,
+    req: BranchCommitRequest<'_>,
 ) -> Result<CommitOutcome> {
-    if mutations.is_empty() && outbox_records.is_empty() {
+    if req.mutations.is_empty() && req.outbox_records.is_empty() {
         return Ok(CommitOutcome::default());
     }
-    let pre_snap = store.snapshot()?;
+    if guard.store_id() != req.store.id() {
+        return Err(Error::conflict(
+            "StoreCommitGuard store_id mismatch during RDB branch commit",
+        ));
+    }
+    let pre_snap = req.store.snapshot()?;
+    let prev_seq = read_persisted_commit_seq_snap(&pre_snap)?;
+    if req.commit_seq <= prev_seq {
+        return Err(Error::conflict(format!(
+            "non-monotonic RDB commit_seq {} <= persisted {}",
+            req.commit_seq, prev_seq
+        )));
+    }
     let ts_ms = now_ms();
     let mut owned_ops: Vec<(Vec<u8>, Option<Vec<u8>>)> =
-        Vec::with_capacity(mutations.len() * 2 + outbox_records.len() + 3);
+        Vec::with_capacity(req.mutations.len() * 2 + req.outbox_records.len() + 3);
     let mut retired_toast_to_release: Vec<ExtentPtr> = Vec::new();
 
-    if let Some(bname) = branch_name {
+    if let Some(bname) = req.branch_name {
         let bid = BranchId::parse(bname)?;
         let has_child = has_active_child_branch(&pre_snap, &bid)?;
         let mut state = read_branch_state_snap(&pre_snap, &bid)?;
-        let overlay_gen = state.last_overlay_gen.saturating_add(1).max(commit_seq);
-        for m in mutations {
+        let overlay_gen = state.last_overlay_gen.saturating_add(1).max(req.commit_seq);
+        for m in req.mutations {
             let key = match m {
                 LogicalMutation::Put(k, _) | LogicalMutation::Delete(k) => k,
             };
@@ -302,16 +301,16 @@ pub fn commit_branch_mutations_durable(
         }
         state.last_overlay_gen = overlay_gen;
         owned_ops.push((bkeys::branch_state_key(&bid), Some(state.encode().to_vec())));
-    } else if !mutations.is_empty() {
-        let pin_cache = pin_cache_for_store(store.id());
+    } else if !req.mutations.is_empty() {
+        let pin_cache = pin_cache_for_store(req.store.id());
         let pins_active = pin_cache.has_any_pins_snap(&pre_snap)?;
-        for m in mutations {
+        for m in req.mutations {
             let key = match m {
                 LogicalMutation::Put(k, _) | LogicalMutation::Delete(k) => k,
             };
             let prev = pre_snap.get_with(key, |v| Ok(v.to_vec()))?;
             if pins_active {
-                let hist_key = bkeys::branch_hist_key(key, commit_seq)?;
+                let hist_key = bkeys::branch_hist_key(key, req.commit_seq)?;
                 let hist_val = match prev {
                     Some(old) => bkeys::encode_live_value(&old)?,
                     None => bkeys::encode_tombstone().to_vec(),
@@ -328,27 +327,24 @@ pub fn commit_branch_mutations_durable(
             }
         }
         if pins_active {
-            let ts_key = bkeys::branch_ts_key(ts_ms, commit_seq);
-            owned_ops.push((ts_key.to_vec(), Some(commit_seq.to_be_bytes().to_vec())));
+            let ts_key = bkeys::branch_ts_key(ts_ms, req.commit_seq);
+            owned_ops.push((ts_key.to_vec(), Some(req.commit_seq.to_be_bytes().to_vec())));
             let prev_main = read_main_last_gen_snap(&pre_snap)?;
-            if commit_seq > prev_main {
+            if req.commit_seq > prev_main {
                 owned_ops.push((
                     bkeys::MAIN_LAST_GEN.to_vec(),
-                    Some(commit_seq.to_be_bytes().to_vec()),
+                    Some(req.commit_seq.to_be_bytes().to_vec()),
                 ));
             }
         }
     }
 
-    let prev_seq = read_persisted_commit_seq_snap(&pre_snap)?;
-    if commit_seq > prev_seq {
-        owned_ops.push((
-            RDB_COMMIT_SEQ_KEY.to_vec(),
-            Some(commit_seq.to_be_bytes().to_vec()),
-        ));
-    }
+    owned_ops.push((
+        RDB_COMMIT_SEQ_KEY.to_vec(),
+        Some(req.commit_seq.to_be_bytes().to_vec()),
+    ));
 
-    for (outbox_key, outbox_val) in outbox_records {
+    for (outbox_key, outbox_val) in req.outbox_records {
         owned_ops.push((outbox_key.clone(), Some(outbox_val.clone())));
     }
 
@@ -359,7 +355,7 @@ pub fn commit_branch_mutations_durable(
             None => KvOp::Delete(k.as_slice()),
         })
         .collect();
-    crate::storage::commit_rdb_kv_ops_durable(store, durability, scope_id, &kv_ops)?;
+    crate::storage::commit_rdb_kv_ops_durable(req.store, req.durability, req.scope_id, &kv_ops)?;
     Ok(CommitOutcome {
         retired_toast_to_release,
     })

@@ -1,0 +1,254 @@
+//! Persisted Lambda records and their pure state transitions.
+//!
+//! Every [`crate::ports::FunctionMetadataStore`] applies these transitions inside its own atomic
+//! commit, so record semantics live here once rather than in each adapter.
+
+use crate::aws::{
+    error::{LambdaError, LambdaResult},
+    types::{Architecture, SupportedRuntime},
+    validation::MAX_TAGS,
+};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, fmt, str::FromStr};
+
+/// Wire name of the mutable, unpublished version.
+pub const LATEST: &str = "$LATEST";
+
+/// `$LATEST` or a published version number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(into = "String", try_from = "String")]
+pub enum VersionRef {
+    Latest,
+    Published(u64),
+}
+
+impl fmt::Display for VersionRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Latest => f.write_str(LATEST),
+            Self::Published(version) => version.fmt(f),
+        }
+    }
+}
+
+impl FromStr for VersionRef {
+    type Err = LambdaError;
+
+    fn from_str(raw: &str) -> LambdaResult<Self> {
+        if raw == LATEST {
+            return Ok(Self::Latest);
+        }
+        raw.parse::<u64>()
+            .ok()
+            .filter(|n| *n > 0 && raw.as_bytes()[0].is_ascii_digit() && !raw.starts_with('0'))
+            .map(Self::Published)
+            .ok_or_else(|| {
+                LambdaError::invalid(
+                    "Value at 'functionVersion' failed to satisfy constraint: Member must satisfy regular expression pattern: (\\$LATEST|[1-9][0-9]*)",
+                )
+            })
+    }
+}
+
+impl From<VersionRef> for String {
+    fn from(version: VersionRef) -> Self {
+        version.to_string()
+    }
+}
+
+impl TryFrom<String> for VersionRef {
+    type Error = LambdaError;
+
+    fn try_from(raw: String) -> LambdaResult<Self> {
+        raw.parse()
+    }
+}
+
+/// User-controlled configuration frozen into each published version.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FunctionSettings {
+    pub runtime: SupportedRuntime,
+    pub role_arn: String,
+    pub handler: String,
+    pub description: String,
+    pub memory_mb: u32,
+    pub timeout_secs: u32,
+    pub environment: BTreeMap<String, String>,
+    pub architecture: Architecture,
+}
+
+/// Environment values commonly hold secrets, so only their keys are printed.
+impl fmt::Debug for FunctionSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FunctionSettings")
+            .field("runtime", &self.runtime)
+            .field("role_arn", &self.role_arn)
+            .field("handler", &self.handler)
+            .field("description", &self.description)
+            .field("memory_mb", &self.memory_mb)
+            .field("timeout_secs", &self.timeout_secs)
+            .field("environment_keys", &self.environment.keys())
+            .field("architecture", &self.architecture)
+            .finish()
+    }
+}
+
+/// Stored code bundle. Each blob key is owned by exactly one function or version record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodeArtifact {
+    pub blob_key: String,
+    pub sha256_base64: String,
+    pub code_size: u64,
+}
+
+/// Blob key owned by the record revision that introduced it.
+pub fn code_blob_key(namespace: &str, function_name: &str, revision_id: &str) -> String {
+    format!("code/{namespace}/{function_name}/{revision_id}")
+}
+
+/// `$LATEST` state plus function-wide metadata, keyed by `(namespace, name)`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FunctionRecord {
+    pub namespace: String,
+    pub name: String,
+    pub settings: FunctionSettings,
+    pub code: CodeArtifact,
+    pub tags: BTreeMap<String, String>,
+    /// Changes on every code, configuration, or publish commit, but not on tag changes.
+    pub revision_id: String,
+    pub last_modified_ms: u64,
+    /// Highest version number ever published; deleted numbers are never reused.
+    pub last_version: u64,
+    /// `revision_id` left by the last publish. While it still equals `revision_id`, `$LATEST` is
+    /// unchanged since `last_version`.
+    pub published_revision_id: Option<String>,
+}
+
+/// Immutable published version, keyed by `(namespace, name, version)`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FunctionVersionRecord {
+    pub namespace: String,
+    pub name: String,
+    pub version: u64,
+    pub settings: FunctionSettings,
+    pub code: CodeArtifact,
+    pub revision_id: String,
+    pub last_modified_ms: u64,
+}
+
+/// Named pointer to a version, keyed by `(namespace, function_name, name)`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AliasRecord {
+    pub namespace: String,
+    pub function_name: String,
+    pub name: String,
+    pub target: VersionRef,
+    pub description: String,
+    pub revision_id: String,
+}
+
+/// Replacement `$LATEST` code.
+#[derive(Clone, Debug)]
+pub struct CodeUpdate {
+    pub code: CodeArtifact,
+    pub revision_id: String,
+    pub last_modified_ms: u64,
+}
+
+/// Complete replacement `$LATEST` settings.
+#[derive(Clone, Debug)]
+pub struct ConfigurationUpdate {
+    pub settings: FunctionSettings,
+    pub revision_id: String,
+    pub last_modified_ms: u64,
+}
+
+/// Publish commit. `code` is the version's own copy of the `$LATEST` bundle.
+#[derive(Clone, Debug)]
+pub struct VersionPublish {
+    /// Overrides the function description on the published version.
+    pub description: Option<String>,
+    pub code: CodeArtifact,
+    pub version_revision_id: String,
+    /// New `$LATEST` revision, which makes concurrent publishes conflict.
+    pub function_revision_id: String,
+    pub last_modified_ms: u64,
+}
+
+impl FunctionRecord {
+    /// Fail with `PreconditionFailedException` unless `expected` is the current revision.
+    pub fn check_revision(&self, expected: &str) -> LambdaResult<()> {
+        check_revision(&self.revision_id, expected)
+    }
+
+    pub fn apply_code(&mut self, update: CodeUpdate) {
+        self.code = update.code;
+        self.revision_id = update.revision_id;
+        self.last_modified_ms = update.last_modified_ms;
+    }
+
+    pub fn apply_configuration(&mut self, update: ConfigurationUpdate) {
+        self.settings = update.settings;
+        self.revision_id = update.revision_id;
+        self.last_modified_ms = update.last_modified_ms;
+    }
+
+    /// Allocate the next version number and freeze `$LATEST` into it.
+    pub fn apply_publish(
+        &mut self,
+        publish: VersionPublish,
+    ) -> LambdaResult<FunctionVersionRecord> {
+        let version = self
+            .last_version
+            .checked_add(1)
+            .ok_or_else(|| LambdaError::Service("function version counter overflow".into()))?;
+        let mut settings = self.settings.clone();
+        if let Some(description) = publish.description {
+            settings.description = description;
+        }
+        self.last_version = version;
+        self.published_revision_id = Some(publish.function_revision_id.clone());
+        self.revision_id = publish.function_revision_id;
+        Ok(FunctionVersionRecord {
+            namespace: self.namespace.clone(),
+            name: self.name.clone(),
+            version,
+            settings,
+            code: publish.code,
+            revision_id: publish.version_revision_id,
+            last_modified_ms: publish.last_modified_ms,
+        })
+    }
+
+    /// Merge `tags` over the existing ones, leaving the record unchanged on failure.
+    pub fn apply_tags(&mut self, tags: BTreeMap<String, String>) -> LambdaResult<()> {
+        let added = tags.keys().filter(|k| !self.tags.contains_key(*k)).count();
+        if self.tags.len() + added > MAX_TAGS {
+            return Err(LambdaError::invalid(format!(
+                "A function can have at most {MAX_TAGS} tags"
+            )));
+        }
+        self.tags.extend(tags);
+        Ok(())
+    }
+
+    pub fn remove_tags(&mut self, keys: &[String]) {
+        self.tags.retain(|key, _| !keys.contains(key));
+    }
+}
+
+impl AliasRecord {
+    /// Fail with `PreconditionFailedException` unless `expected` is the current revision.
+    pub fn check_revision(&self, expected: &str) -> LambdaResult<()> {
+        check_revision(&self.revision_id, expected)
+    }
+}
+
+fn check_revision(current: &str, expected: &str) -> LambdaResult<()> {
+    if current != expected {
+        return Err(LambdaError::PreconditionFailed(
+            "The Revision Id provided does not match the latest Revision Id. Call the GetFunction/GetAlias API to retrieve the latest Revision Id".into(),
+        ));
+    }
+    Ok(())
+}

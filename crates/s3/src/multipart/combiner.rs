@@ -5,7 +5,7 @@
 //!   channel hops.
 //! - Contended callers enqueue into a bounded waiter queue (`MAX_QUEUED_CREATES = 16`), and the
 //!   active leader coalesces up to `MAX_BATCH_CREATES` (`7`, bounded by `MAX_STATE_MUTATIONS = 32`)
-//!   requests into a single `quota::update(state, +K, +K * SESSION_CHARGE, &all_changes)` CAS call.
+//!   requests into a single `quota::charge(state, K, K * SESSION_CHARGE, all_changes)` CAS call.
 //! - Every caller uses an RAII [`QuotaGuard`] so any validation, CAS, cancellation, or quota-limit
 //!   failure restores `state.quota` exactly.
 
@@ -24,7 +24,7 @@ use s3s::{S3ErrorCode, S3Result, dto::ChecksumAlgorithm};
 use tokio::sync::{Semaphore, oneshot};
 
 use super::{
-    Phase, RETRIES, SESSION_CHARGE, Upload,
+    Phase, RETRIES, RefundProgress, SESSION_CHARGE, Upload,
     common::{NewSessionParams, new_session},
     quota,
     records::{MP_PK_TTL, build_multipart_item, build_upload_item, missing_cond, upload_ttl_secs},
@@ -72,7 +72,10 @@ impl QuotaGuard {
     }
 
     fn commit(&mut self) {
-        self.armed = false;
+        if self.armed {
+            self.armed = false;
+            self.quota.commit_durable(self.bytes, self.bytes);
+        }
     }
 }
 
@@ -338,6 +341,7 @@ fn prepare_create(
         session,
         phase: Phase::Open,
         inflight: None,
+        refunded: RefundProgress::default(),
     };
     let ttl = upload_ttl_secs(&upload, state);
     let (upload_item, _) = build_upload_item(&upload, ttl)?;
@@ -364,7 +368,8 @@ fn prepare_create(
 fn execute_single(state: &State, item: PendingItem) -> S3Result<CreateResult> {
     let mut mutations = Vec::with_capacity(MUTATIONS_PER_CREATE);
     let mut prepared = prepare_create(state, item, &mut mutations)?;
-    quota::update(state, 1, SESSION_CHARGE as i128, mutations)?;
+    let _durable_op = state.quota.begin_durable_op();
+    quota::charge(state, 1, SESSION_CHARGE, mutations)?;
     prepared.quota_guard.commit();
     Ok(prepared.result)
 }
@@ -421,10 +426,11 @@ fn commit_prepared(
     if k == 0 {
         return Err(s3s::s3_error!(InternalError));
     }
-    match quota::update(
+    let _durable_op = state.quota.begin_durable_op();
+    match quota::charge(
         state,
-        k as i128,
-        (k as i128) * (SESSION_CHARGE as i128),
+        k as u64,
+        (k as u64) * SESSION_CHARGE,
         mutations.clone(),
     ) {
         Ok(()) => deliver_outcomes(prepared, k, None, own_index),
@@ -448,10 +454,10 @@ fn commit_partial_fit(
         if fit == 0 {
             return Ok(0);
         }
-        match quota::update(
+        match quota::charge(
             state,
-            fit as i128,
-            (fit as i128) * (SESSION_CHARGE as i128),
+            fit as u64,
+            (fit as u64) * SESSION_CHARGE,
             mutations[..fit * MUTATIONS_PER_CREATE].to_vec(),
         ) {
             Ok(()) => return Ok(fit),

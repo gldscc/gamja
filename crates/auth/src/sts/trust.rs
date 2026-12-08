@@ -166,6 +166,45 @@ pub(super) fn build_sigv4_trust_caller(
     })
 }
 
+pub(super) fn build_service_trust_caller(
+    service_principal: &str,
+    source_identity: Option<&str>,
+    request_tags: &BTreeMap<String, String>,
+) -> Result<Principal> {
+    if service_principal.is_empty()
+        || service_principal.len() > 256
+        || service_principal
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '/' || c == ':')
+    {
+        return Err(Error::InvalidArgument(
+            "invalid STS service principal".into(),
+        ));
+    }
+    Principal::authenticated(AuthenticatedPrincipalSpec {
+        kind: PrincipalKind::Service,
+        arn: format!("arn:gamja:service:::{service_principal}"),
+        namespace: "root".to_owned(),
+        userid: service_principal.to_owned(),
+        role_name: None,
+        role_session_name: None,
+        source_identity: source_identity.map(str::to_owned),
+        issuer: None,
+        sub: None,
+        aud: Vec::new(),
+        tags: request_tags.clone(),
+        transitive_tag_keys: Vec::new(),
+        claims: BTreeMap::new(),
+        auth_method: AuthMethod::Service,
+        expires_at: None,
+        revocation_epoch: None,
+        scim_active: true,
+        access_key_id: None,
+        service_account_id: None,
+        peer_node_id: None,
+    })
+}
+
 pub(super) struct MergedTags {
     pub merged: BTreeMap<String, String>,
     pub transitive: Vec<String>,

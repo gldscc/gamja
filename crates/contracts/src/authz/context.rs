@@ -65,6 +65,7 @@ pub struct RequestContext<'a> {
     pub leading_keys: &'a [String],
     pub external_id: Option<&'a str>,
     pub target_role_name: Option<&'a str>,
+    pub passed_to_service: Option<&'a str>,
     pub allow_console_admin: Option<bool>,
     pub email_verified: Option<bool>,
 }
@@ -94,6 +95,7 @@ impl<'a> RequestContext<'a> {
             leading_keys: &[],
             external_id: None,
             target_role_name: None,
+            passed_to_service: None,
             allow_console_admin: None,
             email_verified: None,
         }
@@ -148,6 +150,11 @@ impl<'a> RequestContext<'a> {
 
     pub fn with_target_role_name(mut self, role_name: Option<&'a str>) -> Self {
         self.target_role_name = role_name;
+        self
+    }
+
+    pub fn with_passed_to_service(mut self, service: Option<&'a str>) -> Self {
+        self.passed_to_service = service;
         self
     }
 
@@ -285,6 +292,10 @@ impl<'a> RequestContext<'a> {
             ConditionKey::StsSourceIdentity => self
                 .principal
                 .source_identity()
+                .map(|v| vec![Cow::Borrowed(v)])
+                .unwrap_or_default(),
+            ConditionKey::IamPassedToService => self
+                .passed_to_service
                 .map(|v| vec![Cow::Borrowed(v)])
                 .unwrap_or_default(),
             ConditionKey::OidcIssuerSub(hp) => {

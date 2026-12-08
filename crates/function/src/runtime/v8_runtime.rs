@@ -1,0 +1,219 @@
+use super::{
+    credentials::{ExecutionCredentialCache, RoleAssumer},
+    protocol::{ExecutionError, Invocation},
+    sandbox::{self, SandboxWorkerSpec},
+    services::HostServices,
+};
+use crate::{
+    LambdaError, LambdaResult,
+    aws::types::LogType,
+    ports::{
+        FunctionErrorKind, FunctionRuntime, InternalPlatformBridge, InvocationOutcome,
+        InvocationRequest, RuntimePolicyConfig,
+    },
+};
+use async_trait::async_trait;
+use auth::TemporaryCredentials;
+use bytes::Bytes;
+use serde_json::json;
+use std::{
+    collections::BTreeMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::{
+    runtime::Handle,
+    sync::{OwnedSemaphorePermit, Semaphore},
+};
+use transport::http_client::{EgressPolicy, SafeEgressClient};
+
+const CREDENTIAL_CACHE_CAPACITY: usize = 1024;
+
+pub struct V8FunctionRuntime {
+    region: String,
+    policy: RuntimePolicyConfig,
+    permits: Arc<Semaphore>,
+    credentials: ExecutionCredentialCache,
+    bridge: Arc<dyn InternalPlatformBridge>,
+    egress: Option<SafeEgressClient>,
+    sandbox_worker: Arc<SandboxWorkerSpec>,
+}
+
+pub struct V8ExecutionSlot(OwnedSemaphorePermit);
+
+impl V8FunctionRuntime {
+    pub fn new(
+        region: String,
+        policy: RuntimePolicyConfig,
+        assumer: Arc<dyn RoleAssumer>,
+        bridge: Arc<dyn InternalPlatformBridge>,
+        sandbox_worker: SandboxWorkerSpec,
+    ) -> LambdaResult<Self> {
+        let egress = EgressPolicy {
+            max_response_bytes: policy.max_payload_bytes,
+            ..EgressPolicy::default()
+        };
+        Self::with_egress_policy(region, policy, assumer, bridge, sandbox_worker, egress)
+    }
+
+    pub fn with_egress_policy(
+        region: String,
+        policy: RuntimePolicyConfig,
+        assumer: Arc<dyn RoleAssumer>,
+        bridge: Arc<dyn InternalPlatformBridge>,
+        sandbox_worker: SandboxWorkerSpec,
+        egress: EgressPolicy,
+    ) -> LambdaResult<Self> {
+        policy.validate().map_err(LambdaError::from)?;
+        let egress = policy
+            .egress_enabled
+            .then(|| SafeEgressClient::new(egress))
+            .transpose()
+            .map_err(LambdaError::from)?;
+        Ok(Self {
+            region,
+            permits: Arc::new(Semaphore::new(policy.max_isolates)),
+            credentials: ExecutionCredentialCache::new(assumer, CREDENTIAL_CACHE_CAPACITY),
+            policy,
+            bridge,
+            egress,
+            sandbox_worker: Arc::new(sandbox_worker),
+        })
+    }
+
+    pub async fn invalidate_credentials(&self, namespace: &str, function_name: &str) {
+        self.credentials.invalidate(namespace, function_name).await;
+    }
+}
+
+#[async_trait]
+impl FunctionRuntime for V8FunctionRuntime {
+    type Slot = V8ExecutionSlot;
+
+    fn acquire_slot(&self) -> LambdaResult<Self::Slot> {
+        self.permits
+            .clone()
+            .try_acquire_owned()
+            .map(V8ExecutionSlot)
+            .map_err(|_| LambdaError::TooManyRequests("No function isolate is available".into()))
+    }
+
+    async fn invoke_with_slot(
+        &self,
+        permit: Self::Slot,
+        mut req: InvocationRequest,
+    ) -> LambdaResult<InvocationOutcome> {
+        if !Arc::ptr_eq(permit.0.semaphore(), &self.permits) {
+            return Err(LambdaError::Service(
+                "execution slot belongs to another runtime".into(),
+            ));
+        }
+        if req.memory_mb == 0 || req.memory_mb > self.policy.max_memory_mb {
+            return Err(LambdaError::invalid(
+                "invocation memory exceeds runtime bounds",
+            ));
+        }
+        if req.payload.len() > self.policy.max_payload_bytes {
+            return Err(LambdaError::RequestTooLarge(
+                "invocation payload exceeds runtime bounds".into(),
+            ));
+        }
+        req.deadline = req
+            .deadline
+            .min(Instant::now() + Duration::from_secs(self.policy.max_timeout_seconds));
+        let session_name = format!(
+            "lambda-{}",
+            model::text::truncate_utf8(&req.function_name, 57)
+        );
+        let assumption = self.credentials.get(
+            &req.namespace,
+            &req.function_name,
+            &req.role_arn,
+            &session_name,
+            req.timeout_secs,
+        );
+        let credentials = match tokio::time::timeout_at(req.deadline.into(), assumption).await {
+            Ok(result) => result?,
+            Err(_) => return Ok(finish(req, Err(ExecutionError::timeout()), None)),
+        };
+        let invocation = Invocation {
+            request_id: req.request_id.clone(),
+            function_arn: req.function_arn.clone(),
+            function_name: req.function_name.clone(),
+            executed_version: req.executed_version.clone(),
+            handler: req.handler.clone(),
+            memory_mb: req.memory_mb,
+            env: process_env(&req, &self.region, &credentials),
+            egress_enabled: self.egress.is_some(),
+            max_body_bytes: self.policy.max_body_bytes,
+            max_response_bytes: self.policy.max_payload_bytes,
+        };
+        let services = HostServices {
+            bridge: self.bridge.clone(),
+            credentials,
+            egress: self.egress.clone(),
+            executor: Handle::current(),
+            deadline: req.deadline,
+            max_body_bytes: self.policy.max_body_bytes,
+            max_response_bytes: self.policy.max_payload_bytes,
+        };
+        let worker = self.sandbox_worker.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let capture_logs = req.log_type == LogType::Tail;
+            let (result, logs) =
+                sandbox::run(&worker, &invocation, &req, services, capture_logs)
+                    .map_err(|e| LambdaError::Service(format!("sandbox worker failed: {e}")))?;
+            Ok(finish(req, result, Some(logs)))
+        })
+        .await
+        .map_err(|e| LambdaError::Service(format!("V8 invocation task failed: {e}")))?
+    }
+}
+
+fn process_env(
+    req: &InvocationRequest,
+    region: &str,
+    credentials: &TemporaryCredentials,
+) -> BTreeMap<String, String> {
+    let mut env = req.environment.clone();
+    let secret = credentials.secret_access_key.expose_secret();
+    for (name, value) in [
+        ("AWS_ACCESS_KEY_ID", credentials.access_key_id.as_str()),
+        ("AWS_SECRET_ACCESS_KEY", secret),
+        ("AWS_SESSION_TOKEN", &credentials.session_token),
+        ("AWS_REGION", region),
+        ("AWS_LAMBDA_FUNCTION_NAME", &req.function_name),
+        ("AWS_LAMBDA_FUNCTION_VERSION", &req.executed_version),
+        (
+            "AWS_LAMBDA_FUNCTION_MEMORY_SIZE",
+            &req.memory_mb.to_string(),
+        ),
+        ("_HANDLER", &req.handler),
+    ] {
+        env.insert(name.to_owned(), value.to_owned());
+    }
+    env
+}
+
+fn finish(
+    req: InvocationRequest,
+    result: Result<Bytes, ExecutionError>,
+    logs: Option<String>,
+) -> InvocationOutcome {
+    let (payload, function_error) = match result {
+        Ok(payload) => (payload, None),
+        Err(error) => (
+            Bytes::from(
+                json!({"errorType": error.kind, "errorMessage": error.message}).to_string(),
+            ),
+            Some(FunctionErrorKind::Unhandled),
+        ),
+    };
+    InvocationOutcome {
+        payload,
+        function_error,
+        log_tail: (req.log_type == LogType::Tail).then(|| logs.unwrap_or_default()),
+        executed_version: req.executed_version,
+    }
+}

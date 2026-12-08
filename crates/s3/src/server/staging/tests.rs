@@ -194,7 +194,17 @@ fn quota_reserve_enforces_limit_with_used_and_release_saturates() {
     assert_eq!(q.used(), 200);
     q.reserve(100).unwrap();
     assert_eq!(q.used(), 300);
+    // Releasing in-flight bytes saturates inflight to 0 without touching durable bytes.
     q.release(500);
+    assert_eq!(q.inflight(), 0);
+    assert_eq!(q.durable(), 200);
+    assert_eq!(q.used(), 200);
+    // Releasing durable bytes saturates durable to 0 without touching inflight bytes.
+    q.reserve(150).unwrap();
+    q.release_durable(500);
+    assert_eq!(q.durable(), 0);
+    assert_eq!(q.inflight(), 150);
+    q.release(150);
     assert_eq!(q.used(), 0);
     q.reserve(1_000).unwrap();
     assert!(q.reserve(1).is_err());

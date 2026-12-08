@@ -40,12 +40,6 @@ use transport::{
 
 static QUORUM_RESTORE_PROPOSE_ERRORS: AtomicU64 = AtomicU64::new(0);
 
-/// Total Raft proposal failures observed while clearing `sub_quorum_fail_closed`.
-#[cfg(test)]
-pub fn quorum_restore_propose_errors() -> u64 {
-    QUORUM_RESTORE_PROPOSE_ERRORS.load(Ordering::Relaxed)
-}
-
 /// Background 1-commit epoch failover detector hosted by [`crate::ControllerNode`].
 pub struct FailoverReconciler {
     worker: Option<SupervisedWorker>,
@@ -172,6 +166,7 @@ pub fn reconcile_once(consensus: &ConsensusEngine) -> Result<()> {
         &agents,
         &consensus.config().node_id,
         now_ms,
+        &QUORUM_RESTORE_PROPOSE_ERRORS,
         |cmd| consensus.propose(cmd),
     )?;
     Ok(())
@@ -182,6 +177,7 @@ fn restore_recovered_quorum_groups(
     agents: &[Arc<AgentRecord>],
     node_id: &str,
     now_ms: u64,
+    propose_errors: &AtomicU64,
     mut propose: impl FnMut(ControllerCommand) -> std::result::Result<ApplyOutcome, ProposeError>,
 ) -> Result<usize> {
     let healthy_map: BTreeMap<ReplicaId, &AgentRecord> = agents
@@ -233,7 +229,7 @@ fn restore_recovered_quorum_groups(
                 restored_count += 1;
             }
             Err(ProposeError::NotLeader(redirect)) => {
-                QUORUM_RESTORE_PROPOSE_ERRORS.fetch_add(1, Ordering::Relaxed);
+                propose_errors.fetch_add(1, Ordering::Relaxed);
                 model::log::warn(
                     "gamja-controller",
                     "quorum restore aborted: lost leadership",
@@ -245,7 +241,7 @@ fn restore_recovered_quorum_groups(
                 break;
             }
             Err(ProposeError::NoQuorum(reason)) => {
-                QUORUM_RESTORE_PROPOSE_ERRORS.fetch_add(1, Ordering::Relaxed);
+                propose_errors.fetch_add(1, Ordering::Relaxed);
                 model::log::warn(
                     "gamja-controller",
                     "quorum restore aborted: controller quorum unavailable",
@@ -257,7 +253,7 @@ fn restore_recovered_quorum_groups(
                 break;
             }
             Err(ProposeError::Other(err)) => {
-                QUORUM_RESTORE_PROPOSE_ERRORS.fetch_add(1, Ordering::Relaxed);
+                propose_errors.fetch_add(1, Ordering::Relaxed);
                 model::log::warn(
                     "gamja-controller",
                     "quorum restore proposal failed",
@@ -398,69 +394,98 @@ mod tests {
     #[test]
     fn quorum_restore_breaks_immediately_on_not_leader() {
         let (groups, agents) = three_restorable_groups();
-        let before = quorum_restore_propose_errors();
+        let propose_errors = AtomicU64::new(0);
         let mut calls = 0usize;
-        let restored = restore_recovered_quorum_groups(&groups, &agents, "ctrl-1", 5_000, |_| {
-            calls += 1;
-            Err(ProposeError::NotLeader(LeaderRedirect {
-                term: AuthorityTerm(9),
-                leader_id: Some(rid(99)),
-                leader_addr: Some("127.0.0.1:7444".into()),
-                message: "deposed leader".into(),
-            }))
-        })
+        let restored = restore_recovered_quorum_groups(
+            &groups,
+            &agents,
+            "ctrl-1",
+            5_000,
+            &propose_errors,
+            |_| {
+                calls += 1;
+                Err(ProposeError::NotLeader(LeaderRedirect {
+                    term: AuthorityTerm(9),
+                    leader_id: Some(rid(99)),
+                    leader_addr: Some("127.0.0.1:7444".into()),
+                    message: "deposed leader".into(),
+                }))
+            },
+        )
         .unwrap();
         assert_eq!(restored, 0);
         assert_eq!(
             calls, 1,
             "must break immediately on NotLeader instead of hammering remaining groups"
         );
-        assert!(quorum_restore_propose_errors() > before);
+        assert_eq!(propose_errors.load(Ordering::Relaxed), 1);
     }
 
     #[test]
     fn quorum_restore_breaks_immediately_on_no_quorum() {
         let (groups, agents) = three_restorable_groups();
-        let before = quorum_restore_propose_errors();
+        let propose_errors = AtomicU64::new(0);
         let mut calls = 0usize;
-        let restored = restore_recovered_quorum_groups(&groups, &agents, "ctrl-1", 5_000, |_| {
-            calls += 1;
-            Err(ProposeError::NoQuorum("controller quorum lost".into()))
-        })
+        let restored = restore_recovered_quorum_groups(
+            &groups,
+            &agents,
+            "ctrl-1",
+            5_000,
+            &propose_errors,
+            |_| {
+                calls += 1;
+                Err(ProposeError::NoQuorum("controller quorum lost".into()))
+            },
+        )
         .unwrap();
         assert_eq!(restored, 0);
         assert_eq!(
             calls, 1,
             "must break immediately on NoQuorum instead of hammering remaining groups"
         );
-        assert!(quorum_restore_propose_errors() > before);
+        assert_eq!(propose_errors.load(Ordering::Relaxed), 1);
     }
 
     #[test]
     fn quorum_restore_propagates_other_and_apply_errors() {
         let (groups, agents) = three_restorable_groups();
-        let before = quorum_restore_propose_errors();
+        let propose_errors = AtomicU64::new(0);
         let mut calls = 0usize;
-        let err = restore_recovered_quorum_groups(&groups, &agents, "ctrl-1", 5_000, |_| {
-            calls += 1;
-            Err(ProposeError::Other(Error::conflict("raft log stalled")))
-        })
+        let err = restore_recovered_quorum_groups(
+            &groups,
+            &agents,
+            "ctrl-1",
+            5_000,
+            &propose_errors,
+            |_| {
+                calls += 1;
+                Err(ProposeError::Other(Error::conflict("raft log stalled")))
+            },
+        )
         .unwrap_err();
         assert!(matches!(err, Error::Conflict(_)));
         assert_eq!(calls, 1);
-        assert!(quorum_restore_propose_errors() > before);
+        assert_eq!(propose_errors.load(Ordering::Relaxed), 1);
 
         let mut apply_calls = 0usize;
-        let apply_err = restore_recovered_quorum_groups(&groups, &agents, "ctrl-1", 5_000, |_| {
-            apply_calls += 1;
-            Ok(ApplyOutcome::Rejected {
-                kind: RejectedKind::Conflict,
-                message: "stale failover update".into(),
-            })
-        })
+        let apply_err = restore_recovered_quorum_groups(
+            &groups,
+            &agents,
+            "ctrl-1",
+            5_000,
+            &propose_errors,
+            |_| {
+                apply_calls += 1;
+                Ok(ApplyOutcome::Rejected {
+                    kind: RejectedKind::Conflict,
+                    message: "stale failover update".into(),
+                })
+            },
+        )
         .unwrap_err();
         assert!(matches!(apply_err, Error::Conflict(_)));
         assert_eq!(apply_calls, 1);
+        assert_eq!(propose_errors.load(Ordering::Relaxed), 1);
     }
 
     #[test]
@@ -484,25 +509,34 @@ mod tests {
             mk_agent(11, ReplicaRole::Primary, NodeState::Active),
             mk_agent(12, ReplicaRole::Follower, NodeState::Active),
         ];
+        let propose_errors = AtomicU64::new(0);
         let mut proposed_groups = Vec::new();
-        let restored = restore_recovered_quorum_groups(&groups, &agents, "ctrl-1", 5_000, |cmd| {
-            match cmd {
-                ControllerCommand::CommitFailoverUpdate {
-                    group_update: Some(g),
-                    ..
-                } => {
-                    assert!(!g.sub_quorum_fail_closed);
-                    proposed_groups.push(g.group_id);
+        let restored = restore_recovered_quorum_groups(
+            &groups,
+            &agents,
+            "ctrl-1",
+            5_000,
+            &propose_errors,
+            |cmd| {
+                match cmd {
+                    ControllerCommand::CommitFailoverUpdate {
+                        group_update: Some(g),
+                        ..
+                    } => {
+                        assert!(!g.sub_quorum_fail_closed);
+                        proposed_groups.push(g.group_id);
+                    }
+                    other => panic!("unexpected command: {other:?}"),
                 }
-                other => panic!("unexpected command: {other:?}"),
-            }
-            Ok(ApplyOutcome::Ok {
-                revision: proposed_groups.len() as u64,
-                audit: None,
-            })
-        })
+                Ok(ApplyOutcome::Ok {
+                    revision: proposed_groups.len() as u64,
+                    audit: None,
+                })
+            },
+        )
         .unwrap();
         assert_eq!(restored, 2);
+        assert_eq!(propose_errors.load(Ordering::Relaxed), 0);
         assert_eq!(proposed_groups, vec![gid(1), gid(5)]);
     }
 }

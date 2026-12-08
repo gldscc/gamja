@@ -8,7 +8,7 @@
 //!   and post-failover read parity across all `K = 4` shards.
 
 use super::{
-    free_addrs, test_pki,
+    bind_ephemeral_listeners, test_pki,
     wave16a_multishard::{ReplSpec, attach_repl, k4_agent_cfg},
 };
 use contracts::{
@@ -132,8 +132,10 @@ pub(crate) struct K4ReplicatedAgentPair {
 impl K4ReplicatedAgentPair {
     pub(crate) fn start(tag: &str, group_id: u8) -> Result<Self> {
         let dir = tempfile::tempdir()?;
-        let addrs = free_addrs(2);
-        let (p_addr, f_addr) = (addrs[0], addrs[1]);
+        let mut listeners = bind_ephemeral_listeners(2).into_iter();
+        let p_listener = listeners.next().unwrap();
+        let f_listener = listeners.next().unwrap();
+        let (p_addr, f_addr) = (p_listener.addr(), f_listener.addr());
 
         let p_root = dir.path().join("primary");
         let p_name = format!("{tag}-primary");
@@ -152,7 +154,7 @@ impl K4ReplicatedAgentPair {
                 root: &p_root,
             },
         );
-        let primary = AgentNode::start(p_cfg)?;
+        let primary = AgentNode::start_with_listener(p_cfg, p_listener)?;
 
         let f_root = dir.path().join("follower");
         let mut f_cfg = k4_agent_cfg(&f_name, "rack-b", &f_root.join("data"), f_addr, false, 32);
@@ -169,7 +171,7 @@ impl K4ReplicatedAgentPair {
                 root: &f_root,
             },
         );
-        let follower = AgentNode::start(f_cfg.clone())?;
+        let follower = AgentNode::start_with_listener(f_cfg.clone(), f_listener)?;
 
         assert_eq!(
             primary.microstore_router().shards().len(),
@@ -212,7 +214,9 @@ impl K4ReplicatedAgentPair {
         if let Some(f) = self.follower.take() {
             f.shutdown()?;
         }
-        let restarted = AgentNode::start(self.follower_cfg.clone())?;
+        let mut restart_cfg = self.follower_cfg.clone();
+        restart_cfg.network.rpc_bind = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
+        let restarted = AgentNode::start(restart_cfg)?;
         assert_eq!(
             restarted.microstore_router().shards().len(),
             DEFAULT_TEST_SHARD_COUNT
