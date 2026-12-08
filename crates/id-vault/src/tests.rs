@@ -28,7 +28,7 @@ use contracts::{
         EnsurePlatformTablesReply, EnsurePlatformTablesRequest, EnsuredPlatformTable,
         PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionId, PartitionRange,
         PlatformTableClient, PlatformTableEnsurePort, ScanReq, TableId, TableName, TablePort,
-        TableSchema,
+        TableScanPort, TableSchema,
     },
 };
 use ed25519_dalek::SigningKey;
@@ -207,6 +207,7 @@ impl contracts::slab::SlabPort for TestMemSlab {
 
 struct TestVaultHandle {
     _dir: TempDir,
+    engine: Arc<TableEngine>,
     svc: Arc<IdVaultService>,
     mail: Arc<InMemoryMailSender>,
     platform_tables: PlatformTableClient,
@@ -224,7 +225,7 @@ async fn open_test_vault(unseal: Arc<dyn UnsealProvider>) -> Result<TestVaultHan
     let ids = ensure_vault_tables(ensure.as_ref(), ensure.as_ref())?;
     let ids2 = ensure_vault_tables(ensure.as_ref(), ensure.as_ref())?;
     assert_eq!(ids, ids2);
-    let table_port: Arc<dyn TablePort> = engine;
+    let table_port: Arc<dyn TablePort> = Arc::clone(&engine) as Arc<dyn TablePort>;
     let platform_tables = PlatformTableClient::new(
         Arc::clone(&table_port),
         ensure.clone() as Arc<dyn PlatformTableEnsurePort>,
@@ -248,6 +249,7 @@ async fn open_test_vault(unseal: Arc<dyn UnsealProvider>) -> Result<TestVaultHan
     );
     Ok(TestVaultHandle {
         _dir: dir,
+        engine,
         svc,
         mail,
         platform_tables,
@@ -1205,7 +1207,7 @@ async fn unified_authority_role_asia_sts_and_akia_static_key_authorize_id_vault_
 
     // 5. Prove `_gamja.idp.{directory,tokens}` store ZERO `AUTHZ#` or `STS#` records.
     for tid in [svc.store.ids.idp_directory, svc.store.ids.idp_tokens] {
-        let scan = svc.store.table.scan(&ScanReq {
+        let scan = h.engine.scan(&ScanReq {
             table_id: tid,
             index_name: None,
             filter: None,

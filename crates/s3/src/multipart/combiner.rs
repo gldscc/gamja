@@ -509,9 +509,8 @@ mod tests {
             EnsurePlatformTablesRequest, GetItemReq, GetItemResp, PartitionDirectoryPort,
             PartitionDirectorySnapshot, PartitionRange, PlatformTableClient,
             PlatformTableEnsurePort, PrepareTransactReq, PrepareTransactResp, PutItemReq,
-            PutItemResp, QueryReq, QueryResp, ScanReq, ScanResp, TableId, TableMetricsSnapshot,
-            TableName, TablePort, TableSchema, TransactWriteReq, TransactWriteResp, UpdateItemReq,
-            UpdateItemResp,
+            PutItemResp, QueryReq, QueryResp, TableId, TableMetricsSnapshot, TableName, TablePort,
+            TableSchema, TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
         },
         test_support::MemTable,
     };
@@ -563,9 +562,6 @@ mod tests {
         }
         fn query(&self, req: &QueryReq) -> model::Result<QueryResp> {
             self.inner.query(req)
-        }
-        fn scan(&self, req: &ScanReq) -> model::Result<ScanResp> {
-            self.inner.scan(req)
         }
         fn batch_get(&self, req: &BatchGetReq) -> model::Result<BatchGetResp> {
             self.inner.batch_get(req)

@@ -13,8 +13,8 @@ use contracts::{
         AckCdcReq, AttributeValue, BatchWriteOp, BatchWriteReq, BatchWriteTableOps,
         CompactVectorsReq, ExecutionPath, FusionStrategy, GetItemReq, HybridQueryReq, Item,
         KeyScalar, PartitionId, PayloadPredicate, PollCdcReq, PutItemReq, ReturnValues, ScanReq,
-        StreamConsumerPort, TableId, TableKey, TablePort, TableSchema, TableStreamRecord,
-        VectorQueryReq, VectorSearchPort,
+        StreamConsumerPort, TableId, TableKey, TablePort, TableScanPort, TableSchema,
+        TableStreamRecord, VectorQueryReq, VectorSearchPort,
     },
 };
 use gamja_agent::{
@@ -1112,9 +1112,6 @@ fn multi_partition_gsi_routed_write_projection_and_o1_single_partition_query() -
         fn query(&self, req: &QueryReq) -> Result<contracts::table::QueryResp> {
             self.query_calls.fetch_add(1, Ordering::AcqRel);
             self.inner.query(req)
-        }
-        fn scan(&self, req: &contracts::table::ScanReq) -> Result<contracts::table::ScanResp> {
-            self.inner.scan(req)
         }
         fn batch_get(
             &self,

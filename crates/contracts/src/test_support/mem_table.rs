@@ -8,8 +8,8 @@ use crate::table::{
     PartitionDirectorySnapshot, PartitionId, PartitionRange, PlatformTableEnsurePort,
     PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp, QueryReq, QueryResp,
     ReplicaGroupId, ReturnValues, ScanReq, ScanResp, TableId, TableKey, TableMetricsSnapshot,
-    TableName, TablePort, TableSchema, TransactId, TransactWriteAction, TransactWriteReq,
-    TransactWriteResp, UpdateExpr, UpdateItemReq, UpdateItemResp, cmp_number_str,
+    TableName, TablePort, TableScanPort, TableSchema, TransactId, TransactWriteAction,
+    TransactWriteReq, TransactWriteResp, UpdateExpr, UpdateItemReq, UpdateItemResp, cmp_number_str,
 };
 use model::{Error, Result, time::now_ms};
 use parking_lot::Mutex;
@@ -518,7 +518,7 @@ fn query_rows(
             })
             .ok_or_else(|| Error::InvalidArgument("unknown index name".into()))?,
     };
-    let mut keyed: Vec<(Vec<u8>, TableKey, &Item)> = Vec::new();
+    let mut keyed: Vec<(Vec<u8>, TableKey, TableKey, &Item)> = Vec::new();
     for item in rows.values() {
         let Ok(idx_key) = from_item_with_key_schema(item, key_schema) else {
             continue;
@@ -535,7 +535,7 @@ fn query_rows(
         let base_key = from_item_with_key_schema(item, &schema.key_schema)?;
         let mut sort_key = encoded;
         sort_key.extend_from_slice(&base_key.encode_composite_key()?);
-        keyed.push((sort_key, base_key, item));
+        keyed.push((sort_key, idx_key, base_key, item));
     }
     keyed.sort_by(|a, b| a.0.cmp(&b.0));
     if !req.scan_index_forward {
@@ -549,10 +549,14 @@ fn query_rows(
     let mut items = Vec::new();
     let mut last_evaluated_key = None;
     let limit = req.limit.min(MAX_QUERY_LIMIT);
-    for (_, base_key, item) in keyed {
-        let base_enc = base_key.encode_composite_key()?;
+    let is_secondary = req.index_name.is_some();
+    for (_, idx_key, base_key, item) in keyed {
         if !started {
-            if start_after.as_deref() == Some(base_enc.as_slice()) {
+            let base_enc = base_key.encode_composite_key()?;
+            let matched = start_after.as_deref() == Some(base_enc.as_slice())
+                || (is_secondary
+                    && start_after.as_deref() == Some(idx_key.encode_composite_key()?.as_slice()));
+            if matched {
                 started = true;
             }
             continue;
@@ -567,7 +571,7 @@ fn query_rows(
         {
             continue;
         }
-        last_evaluated_key = Some(base_key);
+        last_evaluated_key = Some(if is_secondary { idx_key } else { base_key });
         items.push(project_item(
             item.clone(),
             req.projection_expr.as_deref(),
@@ -664,57 +668,6 @@ impl TablePort for MemTable {
         let schema = st.schemas.get(&req.table_id).ok_or(Error::NotFound)?;
         let rows = st.rows.get(&req.table_id).ok_or(Error::NotFound)?;
         query_rows(schema, rows, req)
-    }
-
-    fn scan(&self, req: &ScanReq) -> Result<ScanResp> {
-        req.validate()?;
-        let st = self.state.lock();
-        let schema = st.schemas.get(&req.table_id).ok_or(Error::NotFound)?;
-        let rows = st.rows.get(&req.table_id).ok_or(Error::NotFound)?;
-        let start_after = match &req.exclusive_start_key {
-            Some(k) => Some(k.encode_composite_key()?),
-            None => None,
-        };
-        let mut started = start_after.is_none();
-        let mut items = Vec::new();
-        let mut last_evaluated_key = None;
-        let limit = req.limit.min(MAX_QUERY_LIMIT);
-        for (enc, item) in rows {
-            if !started {
-                if start_after.as_deref() == Some(enc.as_slice()) {
-                    started = true;
-                }
-                continue;
-            }
-            if let Some(filter) = &req.filter
-                && !eval_expr_text(
-                    &filter.expression,
-                    Some(item),
-                    &filter.expr_attr_names,
-                    &filter.expr_attr_values,
-                )?
-            {
-                continue;
-            }
-            last_evaluated_key = Some(TableKey::from_item(item, &schema.key_schema)?);
-            items.push(project_item(
-                item.clone(),
-                req.projection_expr.as_deref(),
-                &req.expr_attr_names,
-            ));
-            if items.len() >= limit {
-                break;
-            }
-        }
-        if items.len() < limit {
-            last_evaluated_key = None;
-        }
-        let count = items.len();
-        Ok(ScanResp {
-            items,
-            last_evaluated_key,
-            scanned_count: count,
-        })
     }
 
     fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
@@ -966,6 +919,59 @@ impl TablePort for MemTable {
             table_id,
             item_count: rows.len() as u64,
             ..TableMetricsSnapshot::default()
+        })
+    }
+}
+
+impl TableScanPort for MemTable {
+    fn scan(&self, req: &ScanReq) -> Result<ScanResp> {
+        req.validate()?;
+        let st = self.state.lock();
+        let schema = st.schemas.get(&req.table_id).ok_or(Error::NotFound)?;
+        let rows = st.rows.get(&req.table_id).ok_or(Error::NotFound)?;
+        let start_after = match &req.exclusive_start_key {
+            Some(k) => Some(k.encode_composite_key()?),
+            None => None,
+        };
+        let mut started = start_after.is_none();
+        let mut items = Vec::new();
+        let mut last_evaluated_key = None;
+        let limit = req.limit.min(MAX_QUERY_LIMIT);
+        for (enc, item) in rows {
+            if !started {
+                if start_after.as_deref() == Some(enc.as_slice()) {
+                    started = true;
+                }
+                continue;
+            }
+            if let Some(filter) = &req.filter
+                && !eval_expr_text(
+                    &filter.expression,
+                    Some(item),
+                    &filter.expr_attr_names,
+                    &filter.expr_attr_values,
+                )?
+            {
+                continue;
+            }
+            last_evaluated_key = Some(TableKey::from_item(item, &schema.key_schema)?);
+            items.push(project_item(
+                item.clone(),
+                req.projection_expr.as_deref(),
+                &req.expr_attr_names,
+            ));
+            if items.len() >= limit {
+                break;
+            }
+        }
+        if items.len() < limit {
+            last_evaluated_key = None;
+        }
+        let count = items.len();
+        Ok(ScanResp {
+            items,
+            last_evaluated_key,
+            scanned_count: count,
         })
     }
 }

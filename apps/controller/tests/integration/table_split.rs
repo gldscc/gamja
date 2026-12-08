@@ -51,7 +51,6 @@ impl TablePort for MockTableAgent {
         fn update_item(&UpdateItemReq) -> UpdateItemResp = UpdateItemResp { attributes: None };
         fn delete_item(&DeleteItemReq) -> DeleteItemResp = DeleteItemResp { attributes: None };
         fn query(&QueryReq) -> QueryResp = QueryResp { items: vec![], last_evaluated_key: None, scanned_count: 0 };
-        fn scan(&ScanReq) -> ScanResp = ScanResp { items: vec![], last_evaluated_key: None, scanned_count: 0 };
         fn batch_get(&BatchGetReq) -> BatchGetResp = BatchGetResp { tables: vec![] };
         fn batch_write(&BatchWriteReq) -> BatchWriteResp = BatchWriteResp { unprocessed: vec![] };
         fn transact_write(&TransactWriteReq) -> TransactWriteResp = TransactWriteResp { committed_at_ms: 1 };

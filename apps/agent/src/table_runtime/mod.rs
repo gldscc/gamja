@@ -40,8 +40,8 @@ use contracts::{
         PartitionDirectorySnapshot, PartitionId, PartitionRange, PollCdcReq, PollCdcResp,
         PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp, QueryReq, QueryResp,
         ScanReq, ScanResp, StreamConsumerPort, TableId, TableMetricsSnapshot, TableName, TablePort,
-        TableSchema, TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
-        VectorQueryReq, VectorQueryResp, VectorSearchPort,
+        TableScanPort, TableSchema, TransactWriteReq, TransactWriteResp, UpdateItemReq,
+        UpdateItemResp, VectorQueryReq, VectorQueryResp, VectorSearchPort,
     },
 };
 use model::Result;
@@ -368,10 +368,6 @@ impl TablePort for TableRuntime {
         self.timed_read(|| self.engine.query(req))
     }
 
-    fn scan(&self, req: &ScanReq) -> Result<ScanResp> {
-        self.timed_read(|| self.engine.scan(req))
-    }
-
     fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
         self.timed_read(|| self.engine.batch_get(req))
     }
@@ -398,6 +394,12 @@ impl TablePort for TableRuntime {
 
     fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
         self.timed_read(|| self.engine.table_metrics(table_id))
+    }
+}
+
+impl TableScanPort for TableRuntime {
+    fn scan(&self, req: &ScanReq) -> Result<ScanResp> {
+        self.timed_read(|| self.engine.scan(req))
     }
 }
 

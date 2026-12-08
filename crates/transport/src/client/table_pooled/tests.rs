@@ -10,8 +10,8 @@ use contracts::{
         PartitionRange, PollCdcReq, PollCdcResp, PrepareTransactReq, PrepareTransactResp,
         ProvisionedThroughput, PutItemReq, PutItemResp, QueryReq, QueryResp, ReturnValues, ScanReq,
         ScanResp, StreamConsumerPort, TableKey, TableMetricsSnapshot, TableName, TablePort,
-        TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp, VectorQueryReq,
-        VectorQueryResp, VectorSearchPort,
+        TableScanPort, TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
+        VectorQueryReq, VectorQueryResp, VectorSearchPort,
     },
 };
 use std::{
@@ -91,9 +91,6 @@ impl TablePort for MockPort {
         Err(Error::NotFound)
     }
     fn query(&self, _: &QueryReq) -> Result<QueryResp> {
-        Err(Error::NotFound)
-    }
-    fn scan(&self, _: &ScanReq) -> Result<ScanResp> {
         Err(Error::NotFound)
     }
     fn batch_get(&self, _: &BatchGetReq) -> Result<BatchGetResp> {
@@ -385,31 +382,6 @@ impl TablePort for PartitionAgent {
             scanned_count: take,
         })
     }
-    fn scan(&self, req: &ScanReq) -> Result<ScanResp> {
-        self.scans.fetch_add(1, Ordering::Relaxed);
-        let start_pk = req.exclusive_start_key.as_ref().and_then(|k| match &k.pk {
-            KeyScalar::String(s) => Some(s.as_str()),
-            _ => None,
-        });
-        let guard = self.rows.lock();
-        let matched: Vec<(&String, &Item)> = guard
-            .iter()
-            .filter(|(pk, _)| start_pk.is_none_or(|s| pk.as_str() > s))
-            .collect();
-        let take = matched.len().min(req.limit);
-        let last_evaluated_key = (take < matched.len() && take > 0).then(|| TableKey {
-            pk: KeyScalar::String(matched[take - 1].0.clone()),
-            sk: None,
-        });
-        Ok(ScanResp {
-            items: matched[..take]
-                .iter()
-                .map(|(_, it)| (*it).clone())
-                .collect(),
-            last_evaluated_key,
-            scanned_count: take,
-        })
-    }
     fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
         self.batch_gets.fetch_add(1, Ordering::Relaxed);
         let guard = self.rows.lock();
@@ -488,6 +460,34 @@ impl TablePort for PartitionAgent {
     }
     fn table_metrics(&self, _: TableId) -> Result<TableMetricsSnapshot> {
         Err(Error::NotFound)
+    }
+}
+
+impl TableScanPort for PartitionAgent {
+    fn scan(&self, req: &ScanReq) -> Result<ScanResp> {
+        self.scans.fetch_add(1, Ordering::Relaxed);
+        let start_pk = req.exclusive_start_key.as_ref().and_then(|k| match &k.pk {
+            KeyScalar::String(s) => Some(s.as_str()),
+            _ => None,
+        });
+        let guard = self.rows.lock();
+        let matched: Vec<(&String, &Item)> = guard
+            .iter()
+            .filter(|(pk, _)| start_pk.is_none_or(|s| pk.as_str() > s))
+            .collect();
+        let take = matched.len().min(req.limit);
+        let last_evaluated_key = (take < matched.len() && take > 0).then(|| TableKey {
+            pk: KeyScalar::String(matched[take - 1].0.clone()),
+            sk: None,
+        });
+        Ok(ScanResp {
+            items: matched[..take]
+                .iter()
+                .map(|(_, it)| (*it).clone())
+                .collect(),
+            last_evaluated_key,
+            scanned_count: take,
+        })
     }
 }
 
@@ -637,6 +637,7 @@ fn pooled_table_client_routes_all_ops_across_split_partitions() -> Result<()> {
         ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
         MultiplexServices::default().with_table(
             TableServices::from_ports(agent_a.clone(), agent_a.clone(), agent_a.clone())
+                .with_scan(agent_a.clone())
                 .with_directory(agent_a.clone()),
         ),
         &pair.srv_cert,
@@ -647,6 +648,7 @@ fn pooled_table_client_routes_all_ops_across_split_partitions() -> Result<()> {
         ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
         MultiplexServices::default().with_table(
             TableServices::from_ports(agent_b.clone(), agent_b.clone(), agent_b.clone())
+                .with_scan(agent_b.clone())
                 .with_directory(agent_b.clone()),
         ),
         &pair.srv_cert,
@@ -1080,9 +1082,6 @@ impl TablePort for SchemaRpcMock {
         Err(Error::NotFound)
     }
     fn query(&self, _: &QueryReq) -> Result<QueryResp> {
-        Err(Error::NotFound)
-    }
-    fn scan(&self, _: &ScanReq) -> Result<ScanResp> {
         Err(Error::NotFound)
     }
     fn batch_get(&self, _: &BatchGetReq) -> Result<BatchGetResp> {

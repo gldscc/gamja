@@ -4,9 +4,8 @@ use contracts::{
     containers::{Container, Create, Directory, Kind as ContainerKind},
     security_shield::QuarantinedPrincipal,
     table::{
-        AttributeValue, DeleteItemReq, KeyScalar, PartitionDirectoryPort, PlatformTableClient,
-        PlatformTableEnsurePort, PutItemReq, ReturnValues, TableKey, TablePort,
-        platform_specs::shield_quarantine_spec,
+        DeleteItemReq, PartitionDirectoryPort, PlatformTableClient, PlatformTableEnsurePort,
+        PutItemReq, ReturnValues, TablePort, platform_specs::shield_quarantine_spec,
     },
     test_support::{MemFiles, MemTable},
     unified_view::{
@@ -772,13 +771,7 @@ fn nfs_gateway_serves_proj_exports_with_chunk_range_cow_rbac_and_quarantine() ->
     };
     mem_tables.put_item(&PutItemReq {
         table_id: quarantine_tid,
-        item: BTreeMap::from([
-            ("principal_id".into(), AttributeValue::S("alice".into())),
-            (
-                "record".into(),
-                AttributeValue::B(serde_json::to_vec(&q).unwrap()),
-            ),
-        ]),
+        item: contracts::shield::quarantine_record_item(&q, None)?,
         condition: None,
         return_values: ReturnValues::None,
     })?;
@@ -904,10 +897,7 @@ fn nfs_gateway_enforces_quarantine_on_standard_shares_and_root_export() -> Resul
         for key in ["nfs:share:team-share", gamja_gw_nfs::DEFAULT_NFS_PRINCIPAL] {
             let _ = mem_tables.delete_item(&DeleteItemReq {
                 table_id: quarantine_tid,
-                key: TableKey {
-                    pk: KeyScalar::String(key.into()),
-                    sk: None,
-                },
+                key: contracts::shield::quarantine_record_key(key),
                 condition: None,
                 return_values: ReturnValues::None,
             });
@@ -925,13 +915,7 @@ fn nfs_gateway_enforces_quarantine_on_standard_shares_and_root_export() -> Resul
             };
             mem_tables.put_item(&PutItemReq {
                 table_id: quarantine_tid,
-                item: BTreeMap::from([
-                    ("principal_id".into(), AttributeValue::S((*p).into())),
-                    (
-                        "record".into(),
-                        AttributeValue::B(serde_json::to_vec(&rec).unwrap()),
-                    ),
-                ]),
+                item: contracts::shield::quarantine_record_item(&rec, None)?,
                 condition: None,
                 return_values: ReturnValues::None,
             })?;

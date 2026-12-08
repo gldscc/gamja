@@ -279,9 +279,9 @@ mod tests {
             EnsurePlatformTablesReply, EnsurePlatformTablesRequest, GetItemReq, GetItemResp,
             KeyScalar, PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionRange,
             PlatformTableClient, PlatformTableEnsurePort, PrepareTransactReq, PrepareTransactResp,
-            PutItemReq, PutItemResp, QueryReq, QueryResp, ScanReq, ScanResp, TableId,
-            TableMetricsSnapshot, TableName, TablePort, TableSchema, TransactWriteReq,
-            TransactWriteResp, UpdateItemReq, UpdateItemResp,
+            PutItemReq, PutItemResp, QueryReq, QueryResp, TableId, TableMetricsSnapshot, TableName,
+            TablePort, TableSchema, TransactWriteReq, TransactWriteResp, UpdateItemReq,
+            UpdateItemResp,
         },
         test_support::MemTable,
     };
@@ -342,9 +342,6 @@ mod tests {
                 self.scim_list_calls.fetch_add(1, Ordering::AcqRel);
             }
             self.inner.query(req)
-        }
-        fn scan(&self, req: &ScanReq) -> Result<ScanResp> {
-            self.inner.scan(req)
         }
         fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
             self.inner.batch_get(req)

@@ -10,11 +10,9 @@
 use super::rpc::extract_redirect_target;
 use crate::{
     http_client::HttpClientError,
-    rpc::{
-        http_ctrl::HttpCtrlResponse,
-        http_json::{DomainErrorReply, decode_domain_reply},
-    },
+    rpc::{http_ctrl::HttpCtrlResponse, http_json::decode_domain_error},
 };
+use contracts::controller::LeaderRedirect;
 use model::{Error, ErrorKind, Result};
 
 /// Whether a controller request may be sent again after an attempt whose
@@ -109,17 +107,25 @@ fn classify_reply(resp: HttpCtrlResponse) -> Step {
     match resp.status {
         200 => Step::Done(resp.body),
         421 => {
-            let DomainErrorReply { error, .. } = decode_domain_reply(421, &resp.body);
+            let error = serde_json::from_slice::<LeaderRedirect>(&resp.body)
+                .ok()
+                .map(|r| r.message)
+                .filter(|m| !m.is_empty())
+                .map_or_else(
+                    || decode_domain_error(421, &resp.body),
+                    Error::resource_exhausted,
+                );
             Step::Next {
                 error,
                 redirect: extract_redirect_target(resp.leader_hint, &resp.body),
             }
         }
         503 => {
-            let DomainErrorReply { error, typed } = decode_domain_reply(503, &resp.body);
-            // A typed refusal was issued before the proposal reached the log;
-            // an untyped 503 from an older controller may follow a local append.
-            if typed && error.kind() != ErrorKind::OutcomeUnknown {
+            let error = decode_domain_error(503, &resp.body);
+            // Only an explicit typed `ResourceExhausted` refusal was issued before
+            // the proposal reached the log; `OutcomeUnknown` or a malformed/untyped
+            // 503 reply is ambiguous and must never be replayed at-most-once.
+            if error.kind() == ErrorKind::ResourceExhausted {
                 Step::Next {
                     error,
                     redirect: None,
@@ -128,7 +134,7 @@ fn classify_reply(resp: HttpCtrlResponse) -> Step {
                 Step::Ambiguous(error)
             }
         }
-        status => Step::Stop(decode_domain_reply(status, &resp.body).error),
+        status => Step::Stop(decode_domain_error(status, &resp.body)),
     }
 }
 
@@ -288,7 +294,7 @@ mod tests {
                 503,
                 encode_domain_error(&Error::outcome_unknown("appended, no quorum")).1,
             )),
-            // Older controller: untyped 503 may follow a local append.
+            // Malformed/untyped 503 reply fails closed as ambiguous.
             Ok(reply(
                 503,
                 redirect_body(None, "controller quorum unavailable (1/2)"),
@@ -323,7 +329,10 @@ mod tests {
                 401,
                 encode_status_error_body(401, "peer certificate required"),
             )),
-            Ok(reply(403, br#"{"error":"role not permitted"}"#.to_vec())),
+            Ok(reply(
+                403,
+                encode_status_error_body(403, "role not permitted"),
+            )),
         ] {
             for replay in [Replay::Idempotent, Replay::AtMostOnce] {
                 let (res, sent) = run(replay, &[A, B], vec![attempt.clone_attempt()]);

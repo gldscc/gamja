@@ -237,8 +237,8 @@ mod tests {
         );
     }
 
-    fn decoded(resp: &ControllerHttpResponse) -> http_json::DomainErrorReply {
-        http_json::decode_domain_reply(resp.status, &resp.body)
+    fn decoded(resp: &ControllerHttpResponse) -> Error {
+        http_json::decode_domain_error(resp.status, &resp.body)
     }
 
     fn redirect(addr: Option<&str>, message: &str) -> contracts::controller::LeaderRedirect {
@@ -258,20 +258,16 @@ mod tests {
         assert_eq!(resp.status, 503);
         let payload: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
         assert_eq!(payload["error"], "controller quorum unavailable");
-        let reply = decoded(&resp);
-        assert!(reply.typed);
-        assert!(
-            matches!(reply.error, Error::ResourceExhausted(m) if m == "controller quorum unavailable")
-        );
+        let err = decoded(&resp);
+        assert!(matches!(err, Error::ResourceExhausted(m) if m == "controller quorum unavailable"));
 
         let resp = propose_error_response(ProposeError::NotLeader(redirect(
             None,
             "controller quorum unavailable: no active leader",
         )));
         assert_eq!(resp.status, 503);
-        let reply = decoded(&resp);
-        assert!(reply.typed);
-        assert!(matches!(reply.error, Error::ResourceExhausted(_)));
+        let err = decoded(&resp);
+        assert!(matches!(err, Error::ResourceExhausted(_)));
 
         let resp = propose_error_response(ProposeError::NotLeader(redirect(
             Some("https://10.0.0.2:7443"),
@@ -297,13 +293,8 @@ mod tests {
         ] {
             let resp = propose_error_response(err.after_local_append());
             assert_eq!(resp.status, 503);
-            let reply = decoded(&resp);
-            assert!(reply.typed);
-            assert!(
-                matches!(reply.error, Error::OutcomeUnknown(_)),
-                "{:?}",
-                reply.error
-            );
+            let err = decoded(&resp);
+            assert!(matches!(err, Error::OutcomeUnknown(_)), "{err:?}");
         }
     }
 
@@ -311,13 +302,12 @@ mod tests {
     fn worker_and_reply_failures_never_look_like_clean_refusals() {
         let resp = outcome_unknown_response("doctor worker failed");
         assert_eq!(resp.status, 500);
-        let reply = decoded(&resp);
-        assert!(reply.typed);
-        assert!(matches!(reply.error, Error::OutcomeUnknown(m) if m == "doctor worker failed"));
+        let err = decoded(&resp);
+        assert!(matches!(err, Error::OutcomeUnknown(m) if m == "doctor worker failed"));
 
         let resp = error_json(403, "SPIFFE peer role not permitted for route");
         let payload: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
         assert_eq!(payload["error"], "SPIFFE peer role not permitted for route");
-        assert!(matches!(decoded(&resp).error, Error::Unauthorized));
+        assert!(matches!(decoded(&resp), Error::Unauthorized));
     }
 }

@@ -16,9 +16,9 @@ use contracts::{
         DeleteItemResp, GetItemReq, GetItemResp, Item, KeyAttribute, KeyScalar, KeySchema,
         PartitionDirectorySnapshot, PartitionId, PartitionRange, PrepareTransactReq,
         PrepareTransactResp, ProvisionedThroughput, PutItemReq, PutItemResp, QueryReq, QueryResp,
-        ScanReq, ScanResp, TableId, TableKey, TableMetricsSnapshot, TablePort, TableSchema,
-        TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp, VectorQueryReq,
-        VectorQueryResp, VectorSearchPort,
+        ScanReq, ScanResp, TableId, TableKey, TableMetricsSnapshot, TablePort, TableScanPort,
+        TableSchema, TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
+        VectorQueryReq, VectorQueryResp, VectorSearchPort,
     },
 };
 use model::{Error, Result as ModelResult};
@@ -120,12 +120,6 @@ macro_rules! impl_table_port {
             ) -> model::Result<contracts::table::QueryResp> {
                 crate::test_support::TestTablePort::query(self, r)
             }
-            fn scan(
-                &self,
-                r: &contracts::table::ScanReq,
-            ) -> model::Result<contracts::table::ScanResp> {
-                crate::test_support::TestTablePort::scan(self, r)
-            }
             fn batch_get(
                 &self,
                 r: &contracts::table::BatchGetReq,
@@ -164,6 +158,14 @@ macro_rules! impl_table_port {
                 id: contracts::table::TableId,
             ) -> model::Result<contracts::table::TableMetricsSnapshot> {
                 crate::test_support::TestTablePort::table_metrics(self, id)
+            }
+        }
+        impl contracts::table::TableScanPort for $ty {
+            fn scan(
+                &self,
+                r: &contracts::table::ScanReq,
+            ) -> model::Result<contracts::table::ScanResp> {
+                crate::test_support::TestTablePort::scan(self, r)
             }
         }
     };
@@ -408,7 +410,7 @@ impl<P: Send + Sync + 'static> TableControlPlane for MapCluster<P> {
     }
 }
 
-impl<P: TablePort + Send + Sync + 'static> PartitionExecutor for MapCluster<P> {
+impl<P: TablePort + TableScanPort + Send + Sync + 'static> PartitionExecutor for MapCluster<P> {
     fn resolve_schema(&self, name: &str) -> Result<Arc<TableSchema>, DynamoError> {
         self.schemas
             .lock()
@@ -469,6 +471,25 @@ impl<P: TablePort + Send + Sync + 'static> PartitionExecutor for MapCluster<P> {
         self.default_port
             .clone()
             .map(|p| p as Arc<dyn TablePort>)
+            .ok_or_else(|| DynamoError::not_found("port"))
+    }
+    fn scan_port_for_partition(
+        &self,
+        _: TableId,
+        pid: PartitionId,
+    ) -> Result<Arc<dyn TableScanPort>, DynamoError> {
+        self.ports
+            .lock()
+            .unwrap()
+            .get(&pid)
+            .cloned()
+            .map(|p| p as Arc<dyn TableScanPort>)
+            .ok_or_else(|| DynamoError::not_found("port"))
+    }
+    fn primary_scan_port(&self) -> Result<Arc<dyn TableScanPort>, DynamoError> {
+        self.default_port
+            .clone()
+            .map(|p| p as Arc<dyn TableScanPort>)
             .ok_or_else(|| DynamoError::not_found("port"))
     }
 }

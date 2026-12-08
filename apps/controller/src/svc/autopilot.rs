@@ -694,12 +694,10 @@ mod tests {
                 force: false,
             },
         );
-        let decoded = transport::http_json::decode_domain_reply(resp.status, &resp.body);
-        assert!(decoded.typed);
+        let decoded = transport::http_json::decode_domain_error(resp.status, &resp.body);
         assert!(
-            matches!(decoded.error, Error::ResourceExhausted(ref msg) if msg.contains("u64::MAX")),
-            "expected ResourceExhausted term overflow error, got {:?}",
-            decoded.error
+            matches!(decoded, Error::ResourceExhausted(ref msg) if msg.contains("u64::MAX")),
+            "expected ResourceExhausted term overflow error, got {decoded:?}"
         );
 
         // Verify fail-closed: group leadership/term and agent state remain completely untouched.

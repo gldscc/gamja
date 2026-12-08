@@ -403,7 +403,7 @@ mod tests {
 
         let err_resp = parse_sse_request(b"{not-valid-json").unwrap_err();
         assert_eq!(err_resp.status, 400);
-        let reply = transport::http_json::decode_domain_reply(err_resp.status, &err_resp.body);
-        assert!(matches!(reply.error, model::Error::InvalidArgument(_)));
+        let err = transport::http_json::decode_domain_error(err_resp.status, &err_resp.body);
+        assert!(matches!(err, model::Error::InvalidArgument(_)));
     }
 }

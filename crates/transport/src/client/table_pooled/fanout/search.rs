@@ -303,24 +303,20 @@ impl PooledTableClient {
         F: Fn(&TableClient, &Req) -> Result<Resp> + Copy + Send + Sync + 'static,
         M: Fn(Vec<Resp>) -> Resp,
     {
-        self.execute_with_dir_retry(
-            table_id,
-            |dir| {
-                if dir.partitions.len() <= 1 {
-                    let client = self.single_partition_client(dir)?;
-                    return rpc(&client, req);
-                }
-                let mut jobs = Vec::with_capacity(dir.partitions.len());
-                for part in &dir.partitions {
-                    jobs.push(self.client_for_range(part)?);
-                }
-                let req_arc = Arc::new(req.clone());
-                let results = dispatch_fanout(jobs, move |client| rpc(&client, &req_arc))?;
-                let resps = collect_fanout_results(results)?;
-                Ok(merge(resps))
-            },
-            || self.execute_primary_with_retry(table_id, |c| rpc(c, req)),
-        )
+        self.execute_with_dir_retry(table_id, |dir| {
+            if dir.partitions.len() <= 1 {
+                let client = self.single_partition_client(dir)?;
+                return rpc(&client, req);
+            }
+            let mut jobs = Vec::with_capacity(dir.partitions.len());
+            for part in &dir.partitions {
+                jobs.push(self.client_for_range(part)?);
+            }
+            let req_arc = Arc::new(req.clone());
+            let results = dispatch_fanout(jobs, move |client| rpc(&client, &req_arc))?;
+            let resps = collect_fanout_results(results)?;
+            Ok(merge(resps))
+        })
     }
 
     pub(in crate::client::table_pooled) fn execute_vector_query_fanout(
@@ -347,47 +343,43 @@ impl PooledTableClient {
                 |resps| merge_hybrid_responses(resps, req.fusion, req.top_k),
             );
         }
-        self.execute_with_dir_retry(
-            req.table_id,
-            |dir| {
-                if dir.partitions.len() <= 1 {
-                    let client = self.single_partition_client(dir)?;
-                    return client.hybrid_query(req);
+        self.execute_with_dir_retry(req.table_id, |dir| {
+            if dir.partitions.len() <= 1 {
+                let client = self.single_partition_client(dir)?;
+                return client.hybrid_query(req);
+            }
+            let (dense_req, sparse_req) = Self::split_hybrid_legs(req);
+            let dense_arc = Arc::new(dense_req);
+            let sparse_arc = Arc::new(sparse_req);
+            let mut jobs = Vec::with_capacity(dir.partitions.len() * 2);
+            for part in &dir.partitions {
+                let client = self.client_for_range(part)?;
+                jobs.push((client.clone(), true));
+                jobs.push((client, false));
+            }
+            let results = dispatch_fanout(jobs, move |(client, is_dense)| {
+                if is_dense {
+                    client.hybrid_query(&dense_arc).map(DualLegOut::Dense)
+                } else {
+                    client.hybrid_query(&sparse_arc).map(DualLegOut::Sparse)
                 }
-                let (dense_req, sparse_req) = Self::split_hybrid_legs(req);
-                let dense_arc = Arc::new(dense_req);
-                let sparse_arc = Arc::new(sparse_req);
-                let mut jobs = Vec::with_capacity(dir.partitions.len() * 2);
-                for part in &dir.partitions {
-                    let client = self.client_for_range(part)?;
-                    jobs.push((client.clone(), true));
-                    jobs.push((client, false));
+            })?;
+            let leg_resps = collect_fanout_results(results)?;
+            let mut dense_resps = Vec::with_capacity(dir.partitions.len());
+            let mut sparse_resps = Vec::with_capacity(dir.partitions.len());
+            for out in leg_resps {
+                match out {
+                    DualLegOut::Dense(r) => dense_resps.push(r),
+                    DualLegOut::Sparse(r) => sparse_resps.push(r),
                 }
-                let results = dispatch_fanout(jobs, move |(client, is_dense)| {
-                    if is_dense {
-                        client.hybrid_query(&dense_arc).map(DualLegOut::Dense)
-                    } else {
-                        client.hybrid_query(&sparse_arc).map(DualLegOut::Sparse)
-                    }
-                })?;
-                let leg_resps = collect_fanout_results(results)?;
-                let mut dense_resps = Vec::with_capacity(dir.partitions.len());
-                let mut sparse_resps = Vec::with_capacity(dir.partitions.len());
-                for out in leg_resps {
-                    match out {
-                        DualLegOut::Dense(r) => dense_resps.push(r),
-                        DualLegOut::Sparse(r) => sparse_resps.push(r),
-                    }
-                }
-                Ok(Self::fuse_global_hybrid_legs(
-                    dense_resps,
-                    sparse_resps,
-                    req.fusion,
-                    req.top_k,
-                ))
-            },
-            || self.execute_primary_with_retry(req.table_id, |c| c.hybrid_query(req)),
-        )
+            }
+            Ok(Self::fuse_global_hybrid_legs(
+                dense_resps,
+                sparse_resps,
+                req.fusion,
+                req.top_k,
+            ))
+        })
     }
 
     pub(in crate::client::table_pooled) fn execute_multi_vector_query(

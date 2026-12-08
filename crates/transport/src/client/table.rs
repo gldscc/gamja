@@ -12,10 +12,11 @@ use contracts::table::{
     PartitionDirectorySnapshot, PartitionRange, PlatformTableEnsurePort, PollCdcReq, PollCdcResp,
     PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp, QueryReq, QueryResp, ScanReq,
     ScanResp, StreamConsumerPort, TableDdlPort, TableId, TableMetricsSnapshot, TableName,
-    TablePort, TableRpcRequest, TableRpcResponse, TableSchema, TransactWriteReq, TransactWriteResp,
-    UpdateItemReq, UpdateItemResp, VectorQueryReq, VectorQueryResp, VectorSearchPort,
-    decode_ensure_platform_tables_reply, decode_platform_rpc_response, decode_rpc_response,
-    encode_ensure_platform_tables_request, encode_platform_rpc_request, encode_rpc_request,
+    TablePort, TableRpcRequest, TableRpcResponse, TableScanPort, TableSchema, TransactWriteReq,
+    TransactWriteResp, UpdateItemReq, UpdateItemResp, VectorQueryReq, VectorQueryResp,
+    VectorSearchPort, decode_ensure_platform_tables_reply, decode_platform_rpc_response,
+    decode_rpc_response, encode_ensure_platform_tables_request, encode_platform_rpc_request,
+    encode_rpc_request,
 };
 use model::{Error, Result};
 
@@ -142,13 +143,6 @@ impl TablePort for TableClient {
         }
     }
 
-    fn scan(&self, req: &ScanReq) -> Result<ScanResp> {
-        match self.call_op(&TableRpcRequest::Scan(req.clone()))? {
-            TableRpcResponse::Scan(r) => Ok(r),
-            _ => Err(unexpected_resp()),
-        }
-    }
-
     fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
         match self.call_op(&TableRpcRequest::BatchGet(req.clone()))? {
             TableRpcResponse::BatchGet(r) => Ok(r),
@@ -194,6 +188,15 @@ impl TablePort for TableClient {
     fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
         match self.call_op(&TableRpcRequest::GetMetrics(table_id))? {
             TableRpcResponse::Metrics(m) => Ok(m),
+            _ => Err(unexpected_resp()),
+        }
+    }
+}
+
+impl TableScanPort for TableClient {
+    fn scan(&self, req: &ScanReq) -> Result<ScanResp> {
+        match self.call_op(&TableRpcRequest::Scan(req.clone()))? {
+            TableRpcResponse::Scan(r) => Ok(r),
             _ => Err(unexpected_resp()),
         }
     }

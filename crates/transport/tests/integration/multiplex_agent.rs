@@ -15,9 +15,9 @@ use contracts::{
         BatchWriteResp, CommitTransactReq, DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp,
         Item, KeyAttribute, KeySchema, PartitionDirectoryPort, PartitionDirectorySnapshot,
         PartitionRange, PlatformService, PrepareTransactReq, PrepareTransactResp,
-        ProvisionedThroughput, PutItemReq, PutItemResp, QueryReq, QueryResp, ReturnValues, ScanReq,
-        ScanResp, TableId, TableMetricsSnapshot, TableName, TableOwnership, TablePort, TableSchema,
-        TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
+        ProvisionedThroughput, PutItemReq, PutItemResp, QueryReq, QueryResp, ReturnValues, TableId,
+        TableMetricsSnapshot, TableName, TableOwnership, TablePort, TableSchema, TransactWriteReq,
+        TransactWriteResp, UpdateItemReq, UpdateItemResp,
     },
 };
 use model::{ChunkId, DatasetId, Error, ObjectCondition, Result, io::Class};
@@ -804,9 +804,6 @@ impl TablePort for LoopbackTable {
         Err(Error::InvalidArgument("unused".into()))
     }
     fn query(&self, _: &QueryReq) -> Result<QueryResp> {
-        Err(Error::InvalidArgument("unused".into()))
-    }
-    fn scan(&self, _: &ScanReq) -> Result<ScanResp> {
         Err(Error::InvalidArgument("unused".into()))
     }
     fn batch_get(&self, _: &BatchGetReq) -> Result<BatchGetResp> {

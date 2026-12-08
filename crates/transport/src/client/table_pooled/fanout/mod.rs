@@ -7,7 +7,7 @@ mod search;
 use super::{PooledTableClient, TableClient};
 use contracts::table::{
     Item, PartitionDirectorySnapshot, PartitionId, PartitionRange, QueryReq, QueryResp, ScanReq,
-    ScanResp, TableId, TableKey, TablePort, TableSchema, gsi_partition_index,
+    ScanResp, TableId, TableKey, TablePort, TableScanPort, TableSchema, gsi_partition_index,
     is_partition_moved_error,
 };
 use model::Result;
@@ -105,11 +105,8 @@ impl PooledTableClient {
         &self,
         table_id: TableId,
         op: impl Fn(&PartitionDirectorySnapshot) -> Result<T>,
-        fallback: impl Fn() -> Result<T>,
     ) -> Result<T> {
-        let Ok(dir) = self.directory_for(table_id) else {
-            return fallback();
-        };
+        let dir = self.directory_for(table_id)?;
         let res = Self::with_partition_moved_retry(
             Self::MAX_MOVED_RETRIES,
             dir,
@@ -130,11 +127,7 @@ impl PooledTableClient {
     }
 
     pub(super) fn execute_scan(&self, req: &ScanReq) -> Result<ScanResp> {
-        self.execute_with_dir_retry(
-            req.table_id,
-            |dir| self.scan_with_dir(req, dir),
-            || self.execute_primary_with_retry(req.table_id, |c| c.scan(req)),
-        )
+        self.execute_with_dir_retry(req.table_id, |dir| self.scan_with_dir(req, dir))
     }
 
     fn scan_with_dir(&self, req: &ScanReq, dir: &PartitionDirectorySnapshot) -> Result<ScanResp> {
@@ -184,11 +177,9 @@ impl PooledTableClient {
         {
             return self.execute_for_key(req.table_id, &pk_bytes, |c| c.query(req));
         }
-        self.execute_with_dir_retry(
-            req.table_id,
-            |dir| self.query_fanout_with_dir(req, dir, schema.as_deref()),
-            || self.execute_primary_with_retry(req.table_id, |c| c.query(req)),
-        )
+        self.execute_with_dir_retry(req.table_id, |dir| {
+            self.query_fanout_with_dir(req, dir, schema.as_deref())
+        })
     }
 
     fn query_fanout_with_dir(
