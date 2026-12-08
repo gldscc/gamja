@@ -10,7 +10,7 @@ use std::{
     io::Cursor,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -789,4 +789,279 @@ fn branch_range_reads_stay_bound_to_supplied_object_version() {
         Err(Error::Corruption(_))
     ));
     assert!(empty.is_empty());
+}
+
+#[test]
+fn inherited_main_blob_range_reads_enforce_admission_and_approval_journal() {
+    struct AdmittedJournalObjects {
+        blob: Arc<TestBlob>,
+        admitted: AtomicBool,
+        admission_checks: AtomicUsize,
+        journal_reads: AtomicUsize,
+        next_op: AtomicU64,
+        next_gen: AtomicU64,
+        live: Mutex<BTreeMap<(DatasetId, String), ObjectInfo>>,
+        journal: Mutex<BTreeMap<(u64, u128), Vec<u8>>>,
+    }
+
+    impl AdmittedJournalObjects {
+        fn new(blob: Arc<TestBlob>) -> Self {
+            Self {
+                blob,
+                admitted: AtomicBool::new(true),
+                admission_checks: AtomicUsize::new(0),
+                journal_reads: AtomicUsize::new(0),
+                next_op: AtomicU64::new(10_000),
+                next_gen: AtomicU64::new(1),
+                live: Mutex::default(),
+                journal: Mutex::default(),
+            }
+        }
+
+        fn check_admission(&self) -> Result<()> {
+            self.admission_checks.fetch_add(1, Ordering::SeqCst);
+            if !self.admitted.load(Ordering::SeqCst) {
+                return Err(Error::Conflict("container admission lease denied".into()));
+            }
+            Ok(())
+        }
+    }
+
+    impl ObjectService for AdmittedJournalObjects {
+        fn head_object(&self, dataset: DatasetId, key: &str) -> Result<ObjectInfo> {
+            self.check_admission()?;
+            self.live
+                .lock()
+                .unwrap()
+                .get(&(dataset, key.to_owned()))
+                .cloned()
+                .ok_or(Error::NotFound)
+        }
+
+        fn put_object(
+            &self,
+            dataset: DatasetId,
+            key: &str,
+            input: &mut dyn Read,
+            _condition: ObjectCondition,
+            application_metadata: &[u8],
+        ) -> Result<ObjectInfo> {
+            self.check_admission()?;
+            let mut data = Vec::new();
+            input.read_to_end(&mut data)?;
+            let op = OperationId(u128::from(self.next_op.fetch_add(1, Ordering::SeqCst)));
+            let generation = self.next_gen.fetch_add(1, Ordering::SeqCst);
+            let receipt = PreparedReceipt {
+                dataset_id: dataset,
+                operation_id: op,
+                content_hash: ChunkId::from_bytes(&data),
+                logical_bytes: data.len() as u64,
+            };
+            let info = ObjectInfo::from_blob(
+                CommittedObject {
+                    dataset_id: dataset,
+                    key: key.to_owned(),
+                    generation,
+                    receipt,
+                },
+                application_metadata.to_vec(),
+            )?;
+            // Store ONLY in the approval journal (not in TestBlob) to prove journal read path.
+            self.journal.lock().unwrap().insert((dataset.0, op.0), data);
+            self.live
+                .lock()
+                .unwrap()
+                .insert((dataset, key.to_owned()), info.clone());
+            Ok(info)
+        }
+
+        fn get_range(
+            &self,
+            object: &ObjectInfo,
+            offset: u64,
+            length: u64,
+            output: &mut dyn Write,
+        ) -> Result<()> {
+            self.check_admission()?;
+            let ObjectReference::Blob(receipt) = &object.reference else {
+                return Err(Error::InvalidArgument("expected blob reference".into()));
+            };
+            let end = offset
+                .checked_add(length)
+                .filter(|&e| e <= object.size)
+                .ok_or_else(|| Error::InvalidArgument("read range exceeds object".into()))?;
+            if let Some(bytes) = self
+                .journal
+                .lock()
+                .unwrap()
+                .get(&(receipt.dataset_id.0, receipt.operation_id.0))
+                .cloned()
+            {
+                self.journal_reads.fetch_add(1, Ordering::SeqCst);
+                output.write_all(&bytes[offset as usize..end as usize])?;
+                return Ok(());
+            }
+            self.blob.read_range(receipt, offset, length, output)
+        }
+
+        fn delete_object(
+            &self,
+            dataset: DatasetId,
+            key: &str,
+            _condition: ObjectCondition,
+        ) -> Result<()> {
+            self.check_admission()?;
+            self.live
+                .lock()
+                .unwrap()
+                .remove(&(dataset, key.to_owned()))
+                .ok_or(Error::NotFound)?;
+            Ok(())
+        }
+
+        fn list_objects(
+            &self,
+            _dataset: DatasetId,
+            _prefix: &str,
+            _after: Option<&str>,
+            _limit: usize,
+        ) -> Result<ObjectPage> {
+            self.check_admission()?;
+            Ok(ObjectPage {
+                objects: Vec::new(),
+                next_cursor: None,
+            })
+        }
+
+        fn rename_object(&self, _dataset: DatasetId, _src: &str, _dst: &str) -> Result<()> {
+            self.check_admission()
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("plain_bucket_branch.img");
+    let (store, meta, blob, _fs) = open_fs_ports(&img, true);
+    let bs = Arc::new(BranchStore::new(store));
+    let inner = Arc::new(AdmittedJournalObjects::new(Arc::clone(&blob)));
+    let branched = BranchedObjectService::new(inner.clone(), bs, blob, meta);
+    let feat = sel("feat/plain", None);
+
+    // 1. Put v1 on main (pending in approval journal, absent from TestBlob).
+    let main_v1 = b"journal-AAAA-1111";
+    let main_v2 = b"journal-BBBB-2222";
+    let branch_v2 = b"branch--CCCC-3333";
+    assert_eq!(main_v1.len(), main_v2.len());
+    assert_eq!(main_v1.len(), branch_v2.len());
+    put_br(&branched, "doc.txt", main_v1, b"m1", None);
+
+    let v1_info = branched
+        .head_object_branch(DATASET, "doc.txt", Some(&feat))
+        .unwrap();
+    assert!(matches!(v1_info.reference, ObjectReference::Blob(_)));
+
+    // 2. Denied container admission lease must fail closed with zero bytes written.
+    inner.admitted.store(false, Ordering::SeqCst);
+    let mut denied_out = Vec::new();
+    assert!(matches!(
+        branched.get_range_branch(&v1_info, 0, v1_info.size, &mut denied_out, Some(&feat)),
+        Err(Error::Conflict(_))
+    ));
+    assert!(denied_out.is_empty());
+
+    // 3. Admitted read of inherited main Blob uses the approval journal read path.
+    inner.admitted.store(true, Ordering::SeqCst);
+    let checks_before = inner.admission_checks.load(Ordering::SeqCst);
+    let journal_before = inner.journal_reads.load(Ordering::SeqCst);
+    let mut got_v1 = Vec::new();
+    branched
+        .get_range_branch(&v1_info, 0, v1_info.size, &mut got_v1, Some(&feat))
+        .unwrap();
+    assert_eq!(got_v1, main_v1);
+    assert_eq!(
+        inner.admission_checks.load(Ordering::SeqCst),
+        checks_before + 1
+    );
+    assert_eq!(
+        inner.journal_reads.load(Ordering::SeqCst),
+        journal_before + 1
+    );
+
+    // 4. Equal-sized replacement on branch AND on main: v1_info still reads v1 via admission + journal.
+    put_br(&branched, "doc.txt", branch_v2, b"b2", Some(&feat));
+    put_br(&branched, "doc.txt", main_v2, b"m2", None);
+
+    inner.admitted.store(false, Ordering::SeqCst);
+    let mut denied_after_replace = Vec::new();
+    assert!(matches!(
+        branched.get_range_branch(
+            &v1_info,
+            0,
+            v1_info.size,
+            &mut denied_after_replace,
+            Some(&feat),
+        ),
+        Err(Error::Conflict(_))
+    ));
+    assert!(denied_after_replace.is_empty());
+
+    inner.admitted.store(true, Ordering::SeqCst);
+    let mut got_v1_after_replace = Vec::new();
+    branched
+        .get_range_branch(&v1_info, 8, 4, &mut got_v1_after_replace, Some(&feat))
+        .unwrap();
+    assert_eq!(got_v1_after_replace, b"AAAA");
+
+    // 5. Once v1 is evicted from the journal (and not in blob), read fails NotFound without leaking v2.
+    let ObjectReference::Blob(v1_receipt) = &v1_info.reference else {
+        panic!("expected blob receipt");
+    };
+    inner
+        .journal
+        .lock()
+        .unwrap()
+        .remove(&(v1_receipt.dataset_id.0, v1_receipt.operation_id.0));
+    let mut evicted_out = Vec::new();
+    assert!(matches!(
+        branched.get_range_branch(&v1_info, 0, v1_info.size, &mut evicted_out, Some(&feat)),
+        Err(Error::NotFound)
+    ));
+    assert!(evicted_out.is_empty());
+
+    // 6. Branch overlay Blob on plain bucket also enforces admission and binds to its exact receipt.
+    let branch_info = branched
+        .head_object_branch(DATASET, "doc.txt", Some(&feat))
+        .unwrap();
+    put_br(
+        &branched,
+        "doc.txt",
+        b"branch--DDDD-4444",
+        b"b3",
+        Some(&feat),
+    );
+    inner.admitted.store(false, Ordering::SeqCst);
+    let mut branch_denied = Vec::new();
+    assert!(matches!(
+        branched.get_range_branch(
+            &branch_info,
+            0,
+            branch_info.size,
+            &mut branch_denied,
+            Some(&feat),
+        ),
+        Err(Error::Conflict(_))
+    ));
+    assert!(branch_denied.is_empty());
+
+    inner.admitted.store(true, Ordering::SeqCst);
+    let mut branch_got = Vec::new();
+    branched
+        .get_range_branch(
+            &branch_info,
+            0,
+            branch_info.size,
+            &mut branch_got,
+            Some(&feat),
+        )
+        .unwrap();
+    assert_eq!(branch_got, branch_v2);
 }

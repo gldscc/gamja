@@ -114,11 +114,19 @@ impl BranchedObjectService {
         let _view = self.open_branch_view(sel)?;
         let _okey = validate_branch_key(object.dataset_id, &object.key)?;
         match &object.reference {
+            ObjectReference::File(_) => self.inner.get_range(object, offset, length, output),
             ObjectReference::Blob(_) => {
                 let receipt = checked_blob_receipt(object, offset, length)?;
-                self.blob.read_range(receipt, offset, length, output)
+                match self.inner.get_range(object, offset, length, output) {
+                    Ok(()) => Ok(()),
+                    Err(Error::InvalidArgument(msg))
+                        if msg.as_ref() == crate::read::NOT_FILESYSTEM_REF_MESSAGE =>
+                    {
+                        self.blob.read_range(receipt, offset, length, output)
+                    }
+                    Err(err) => Err(err),
+                }
             }
-            ObjectReference::File(_) => self.inner.get_range(object, offset, length, output),
         }
     }
 }

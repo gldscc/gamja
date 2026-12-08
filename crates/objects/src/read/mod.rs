@@ -7,6 +7,8 @@ use model::{Error, FileReference, ObjectInfo, ObjectReference, Result};
 use crate::{FileObjects, object_error};
 mod session;
 
+pub(crate) const NOT_FILESYSTEM_REF_MESSAGE: &str = "object is not a filesystem reference";
+
 struct OpenInode<'a, M: NamespacePort, B: BlobPort> {
     filesystem: &'a FileSystem<M, B>,
     inode: u64,
@@ -26,9 +28,7 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FileObjects<M, B
     ) -> Result<&'a FileReference> {
         self.check_dataset(object.dataset_id)?;
         let ObjectReference::File(reference) = &object.reference else {
-            return Err(Error::InvalidArgument(
-                "object is not a filesystem reference".into(),
-            ));
+            return Err(Error::InvalidArgument(NOT_FILESYSTEM_REF_MESSAGE.into()));
         };
         if reference.export_id != self.export_id {
             return Err(Error::Conflict("filesystem export changed".into()));
