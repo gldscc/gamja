@@ -170,7 +170,7 @@ fn bg_flush_loop(weak_inner: &Weak<Inner>, flusher: &BgFlusher) {
     }
 }
 
-fn run_one_bg_flush_cycle(store: &Store) -> bool {
+pub(super) fn run_one_bg_flush_cycle(store: &Store) -> bool {
     if store.is_fenced() {
         return false;
     }
@@ -185,10 +185,16 @@ fn run_one_bg_flush_cycle(store: &Store) -> bool {
         epoch
     };
 
-    if let Err(err) = store.commit_overlay_runs(&epoch.runs, epoch.unique_entries) {
-        let is_closing = store.is_draining()
-            || matches!(&err, Error::ResourceExhausted(msg) if msg.as_ref() == "raw store is draining");
-        if !is_closing {
+    if let Err(commit_err) = store.commit_overlay_runs(&epoch.runs, epoch.unique_entries) {
+        let is_closing = !commit_err.committed_any
+            && (store.is_draining()
+                || matches!(
+                    &commit_err.error,
+                    Error::ResourceExhausted(msg) if msg.as_ref() == "raw store is draining"
+                ));
+        let retryable_pre_mutation_refusal =
+            !commit_err.committed_any && matches!(&commit_err.error, Error::ResourceExhausted(_));
+        if !is_closing && !retryable_pre_mutation_refusal {
             store.inner.fenced.store(true, Ordering::Release);
         }
         if let Ok(mut state) = store.inner.delta_overlay.lock_state(&store.inner) {

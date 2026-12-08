@@ -1209,61 +1209,82 @@ fn retained_overlay_snapshots_stay_charged_across_flushes_and_release_on_drop() 
 #[test]
 fn retained_overlay_snapshots_enforce_store_memory_budget_ceiling() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let limits = Limits::for_memory_budget(8 << 20)?;
+    let mut limits = Limits::for_memory_budget(8 << 20)?;
+    // Keep read-view slots strictly above the number of retained epochs needed to
+    // exhaust the 8 MiB byte budget so rejection proves byte-budget enforcement.
+    limits.max_read_views = 128;
+    limits.validate()?;
     let store = create_store(
         dir.path(),
         "retained-budget-cap.img",
         32 << 20,
         limits.clone(),
     );
-    store.set_overlay_flush_threshold_bytes(512 * 1024)?;
+    store.set_overlay_flush_threshold_bytes(1 << 20)?;
 
     let baseline = general_used_bytes(&store);
     let payload = vec![0x5Au8; 16 * 1024];
+    const KEYS_PER_EPOCH: usize = 16;
     let mut retained = Vec::new();
-    let mut hit_budget_limit = false;
+    let mut exhaustion_msg: Option<String> = None;
 
     for epoch in 0..256usize {
-        let mut write_failed = false;
-        for j in 0..4usize {
-            let key = format!("cap/{epoch:03}/{j}");
-            match store.put_kv(key.as_bytes(), &payload) {
-                Ok(()) => {}
-                Err(Error::ResourceExhausted(_)) => {
-                    write_failed = true;
-                    break;
-                }
-                Err(other) => return Err(other),
+        let keys: Vec<String> = (0..KEYS_PER_EPOCH)
+            .map(|j| format!("cap/{epoch:03}/{j:02}"))
+            .collect();
+        let ops: Vec<KvOp<'_>> = keys
+            .iter()
+            .map(|key| KvOp::Put(key.as_bytes(), &payload))
+            .collect();
+        match store.commit_kv_ops(&ops, DEFAULT_KV_COMMIT_TIMEOUT) {
+            Ok(()) => {}
+            Err(Error::ResourceExhausted(msg)) => {
+                exhaustion_msg = Some(msg.to_string());
+                break;
             }
-        }
-        if write_failed {
-            hit_budget_limit = true;
-            break;
+            Err(other) => return Err(other),
         }
         match store.snapshot() {
             Ok(snap) => retained.push(snap),
-            Err(Error::ResourceExhausted(_)) => {
-                hit_budget_limit = true;
+            Err(Error::ResourceExhausted(msg)) => {
+                exhaustion_msg = Some(msg.to_string());
                 break;
             }
             Err(other) => return Err(other),
         }
         if let Err(err) = store.flush_delta_overlay() {
-            if matches!(err, Error::ResourceExhausted(_)) {
-                hit_budget_limit = true;
+            if let Error::ResourceExhausted(msg) = err {
+                exhaustion_msg = Some(msg.to_string());
                 break;
             }
             return Err(err);
         }
     }
 
+    let exhaustion_msg = exhaustion_msg.expect(
+        "repeated write -> snapshot -> flush cycles must hit Store byte-budget limit instead of growing unboundedly",
+    );
     assert!(
-        hit_budget_limit,
-        "repeated write -> snapshot -> flush cycles must hit Store memory budget instead of growing unboundedly"
+        exhaustion_msg.contains("memory budget exhausted"),
+        "expected byte-budget exhaustion, got: {exhaustion_msg}"
     );
     assert!(
         !retained.is_empty(),
         "at least one retained snapshot should fit before hitting budget"
+    );
+    assert!(
+        retained.len() < limits.max_read_views,
+        "must hit byte budget while read-view slots remain available ({} < {})",
+        retained.len(),
+        limits.max_read_views
+    );
+    let retained_used = general_used_bytes(&store) - baseline;
+    let view_only_bytes = retained.len() * crate::budget::VIEW_BYTES;
+    let min_expected_overlay_bytes = retained.len() * KEYS_PER_EPOCH * payload.len();
+    assert!(
+        retained_used >= view_only_bytes + min_expected_overlay_bytes,
+        "retained general budget ({retained_used}) must include charged overlay epoch bytes (>= {}) beyond view-only bytes ({view_only_bytes})",
+        view_only_bytes + min_expected_overlay_bytes
     );
     assert!(store.budget_stats().peak_bytes <= limits.memory_bytes);
 
@@ -1277,7 +1298,7 @@ fn retained_overlay_snapshots_enforce_store_memory_budget_ceiling() -> Result<()
         Some(payload.as_slice())
     );
     assert_eq!(
-        retained[0].get(b"cap/000/0")?.as_deref(),
+        retained[0].get(b"cap/000/00")?.as_deref(),
         Some(payload.as_slice())
     );
 
@@ -1337,6 +1358,162 @@ fn empty_overlay_snapshot_and_flush_failure_retry_preserve_exact_budget() -> Res
     assert_eq!(snap.get(b"retry/00")?.as_deref(), Some(val.as_slice()));
 
     drop(snap);
+    assert_eq!(general_used_bytes(&store), baseline);
+    Ok(())
+}
+
+#[test]
+fn bg_flush_pre_mutation_budget_refusal_does_not_fence_and_recovers() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let limits = Limits::for_memory_budget(8 << 20)?;
+    let store = create_store(
+        dir.path(),
+        "bg-flush-budget-refusal.img",
+        32 << 20,
+        limits.clone(),
+    );
+    store.set_overlay_flush_threshold_bytes(512 * 1024)?;
+
+    let baseline = general_used_bytes(&store);
+    let payload = vec![0x42u8; 16 * 1024];
+
+    // Retain a flushed 64 KiB epoch behind a snapshot so its overlay lease stays charged.
+    for i in 0..4usize {
+        store.put_kv(format!("bg/retained/{i}").as_bytes(), &payload)?;
+    }
+    let retained = store.snapshot()?;
+    store.flush_delta_overlay()?;
+    let retained_bytes = general_used_bytes(&store) - baseline;
+    assert!(retained_bytes >= 64 * 1024 + crate::budget::VIEW_BYTES);
+
+    // Stage a small pending epoch for background flush so that dropping `retained`
+    // (~80 KiB) frees enough headroom for both WORKING_BYTES and the B+Tree commit.
+    let pending_payload = vec![0x43u8; 2048];
+    for i in 0..4usize {
+        store.put_kv(format!("bg/pending/{i}").as_bytes(), &pending_payload)?;
+    }
+    let pending_bytes = store.overlay_pending_bytes();
+    assert!(pending_bytes >= 8 * 1024);
+
+    // Hold a caller memory lease leaving `working_bytes - 8 KiB` free while `retained` is alive
+    // (failing `reserve_working` before any tree mutation), so dropping `retained` (~80 KiB)
+    // alone frees enough budget for the background flush to succeed.
+    let working_bytes = crate::tree::WORKING_BYTES + crate::budget::BACKEND_WORKING_BYTES;
+    let pressure_bytes = limits
+        .memory_bytes
+        .saturating_sub(store.budget_stats().used_bytes)
+        .saturating_sub(working_bytes - 8 * 1024);
+    let pressure_lease = store.reserve_memory(pressure_bytes)?;
+    let free_with_retained = limits
+        .memory_bytes
+        .saturating_sub(store.budget_stats().used_bytes);
+    assert!(free_with_retained < working_bytes);
+    assert!(free_with_retained + retained_bytes >= working_bytes + 64 * 1024);
+
+    let used_before_bg = general_used_bytes(&store);
+    let more_work = bg_flush::run_one_bg_flush_cycle(&store);
+    assert!(!more_work);
+    assert!(
+        !store.is_fenced(),
+        "pre-mutation budget refusal during background flush must not fence the Store"
+    );
+    assert_eq!(store.overlay_pending_bytes(), pending_bytes);
+    assert_eq!(general_used_bytes(&store), used_before_bg);
+    assert_eq!(
+        store.get(b"bg/pending/0")?.as_deref(),
+        Some(pending_payload.as_slice())
+    );
+
+    // Dropping the retained snapshot releases enough budget for background flush to succeed.
+    drop(retained);
+    let _ = bg_flush::run_one_bg_flush_cycle(&store);
+    assert!(!store.is_fenced());
+    assert_eq!(store.overlay_pending_bytes(), 0);
+    assert_eq!(
+        store.get(b"bg/pending/0")?.as_deref(),
+        Some(pending_payload.as_slice())
+    );
+
+    // Releasing the pressure lease restores full write + flush admission and exact baseline.
+    drop(pressure_lease);
+    store.put_kv(b"bg/after-recovery", &payload)?;
+    store.flush_delta_overlay()?;
+    assert!(!store.is_fenced());
+    assert_eq!(
+        store.get(b"bg/after-recovery")?.as_deref(),
+        Some(payload.as_slice())
+    );
+    assert_eq!(store.overlay_pending_bytes(), 0);
+    assert_eq!(general_used_bytes(&store), baseline);
+    Ok(())
+}
+
+#[test]
+fn wal_ring_preflush_refusal_leaves_no_stale_staging_charge() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let limits = Limits::for_memory_budget(16 << 20)?;
+    let store = create_store(
+        dir.path(),
+        "wal-ring-preflush-refusal.img",
+        32 << 20,
+        limits,
+    );
+    store.set_overlay_flush_threshold_bytes(8 << 20)?;
+
+    let baseline = general_used_bytes(&store);
+    let payload = vec![0x3Cu8; 16 * 1024];
+    let trigger_key = b"ring/trigger";
+    let trigger_wal_bytes =
+        crate::transaction::overlay_wal::wal_op_bytes(KvOp::Put(trigger_key, &payload))
+            .unwrap_or(0);
+
+    let fill_payload = vec![0x3Du8; 32 * 1024];
+    for i in 0..512usize {
+        if store
+            .inner
+            .delta_overlay
+            .lock_state(&store.inner)?
+            .wal
+            .needs_ring_flush(trigger_wal_bytes)
+        {
+            break;
+        }
+        store.put_kv(format!("ring/fill/{i:04}").as_bytes(), &fill_payload)?;
+    }
+    assert!(
+        store
+            .inner
+            .delta_overlay
+            .lock_state(&store.inner)?
+            .wal
+            .needs_ring_flush(trigger_wal_bytes),
+        "WAL ring must be full enough to require preflush on the next write"
+    );
+
+    let used_before = general_used_bytes(&store);
+    let pending_before = store.overlay_pending_bytes();
+
+    flush::inject::REFUSE_NEXT_FLUSH.set(true);
+    let err = store.put_kv(trigger_key, &payload).unwrap_err();
+    assert_eq!(err.kind(), model::ErrorKind::ResourceExhausted);
+    assert!(
+        !flush::inject::REFUSE_NEXT_FLUSH.get(),
+        "injected WAL-ring preflush refusal must have been consumed"
+    );
+    assert!(!store.is_fenced());
+    assert_eq!(store.overlay_pending_bytes(), pending_before);
+    assert_eq!(
+        general_used_bytes(&store),
+        used_before,
+        "rejected WAL-ring preflush must leave Store budget unchanged with zero stale staging charge"
+    );
+    assert!(store.get(trigger_key)?.is_none());
+
+    // Subsequent write and flush succeed cleanly and return to exact baseline.
+    store.put_kv(trigger_key, &payload)?;
+    assert_eq!(store.get(trigger_key)?.as_deref(), Some(payload.as_slice()));
+    store.flush_delta_overlay()?;
+    assert_eq!(store.overlay_pending_bytes(), 0);
     assert_eq!(general_used_bytes(&store), baseline);
     Ok(())
 }

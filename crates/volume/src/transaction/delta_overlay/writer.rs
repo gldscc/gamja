@@ -500,6 +500,9 @@ impl Store {
             EpochBatch::Arena { wal_bytes, .. } => *wal_bytes,
         };
         if !state.is_empty() && state.wal.needs_ring_flush(batch_wal_bytes) {
+            // Release incoming staging before preflush so it neither competes
+            // with B+Tree workspace budget nor leaks if the preflush fails.
+            state.resize_staging_lease(0)?;
             self.flush_overlay_state(&mut state)?;
             let needed = state.staging_bytes_for_batch(op_count, added_bytes)?;
             state.resize_staging_lease(needed)?;
