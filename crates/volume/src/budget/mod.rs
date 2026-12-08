@@ -4,6 +4,9 @@
 
 mod escrow;
 mod reclaim;
+mod scoped;
+
+pub use scoped::with_shared_budget;
 
 use parking_lot::Mutex;
 use std::sync::{
@@ -261,9 +264,11 @@ pub(crate) fn io_budget_class() -> Class {
 }
 
 #[derive(Clone)]
-pub(crate) struct Budget {
+pub struct MemoryBudget {
     pub(super) state: Arc<State>,
 }
+
+pub(crate) type Budget = MemoryBudget;
 
 pub(super) struct State {
     pub(super) limits: Limits,
@@ -396,13 +401,20 @@ impl State {
 }
 
 #[forbid(unsafe_code)]
-impl Budget {
-    pub(crate) fn owns(&self, lease: &MemoryLease) -> bool {
+impl MemoryBudget {
+    pub fn owns(&self, lease: &MemoryLease) -> bool {
         Arc::ptr_eq(&self.state, &lease.state)
+    }
+
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.state, &other.state)
     }
 
     pub fn new(limits: Limits) -> Result<Self> {
         limits.validate()?;
+        if let Some(shared) = scoped::try_clone_scoped_budget(&limits)? {
+            return Ok(shared);
+        }
         let escrow_enabled = limits.memory_bytes >= escrow::MIN_ESCROW_MEMORY_BYTES;
         let escrow_chunk_bytes = escrow::escrow_chunk_bytes(limits.memory_bytes);
         let control_headroom_bytes = limits.memory_bytes.max(32 * 1024 * 1024);

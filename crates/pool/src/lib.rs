@@ -38,7 +38,8 @@ pub use backup::{
     WormLockStore, WormObjectInput,
 };
 pub use microstore::{
-    DiskSpec, MicroStoreConfig, MicroStoreRouter, MicroStoreShard, PrimaryMicroStoreSpec,
+    DiskSpec, MicroStoreConfig, MicroStoreRouter, MicroStoreShard, PrimaryDiskMicroStoreSpec,
+    PrimaryMicroStoreSpec,
 };
 pub use objects::journal::approval as object_approval;
 pub use owner::{Files, Objects, OfflinePool, Pool, SharedPool, files_approval};

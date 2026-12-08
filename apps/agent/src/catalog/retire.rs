@@ -127,6 +127,9 @@ impl Catalog {
             RetirePhase::Finalize => {
                 self.remove_file_entry(ds.0);
                 pool.evict_dataset_caches(ds);
+                if let Some(hook) = self.on_dataset_retired.load().as_deref() {
+                    hook(ds);
+                }
                 let residuals = pool.dataset_residual_counts(ds)?;
                 if !residuals.is_zero() {
                     retired.phase = RetirePhase::DrainPayload;

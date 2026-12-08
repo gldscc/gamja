@@ -135,6 +135,13 @@ impl AgentNode {
         (!self.runtime.shut_down).then(|| self.data.microstore.primary_owner().raw_store())
     }
 
+    pub fn retire_pending_datasets(&self, max_steps: usize) -> Result<usize> {
+        let Some(catalog) = &self.data.catalog else {
+            return Ok(0);
+        };
+        catalog.retire_all_until_done(max_steps)
+    }
+
     pub fn online_gc_snapshot(&self) -> pool::gc::OnlineGcSnapshot {
         self.runtime.admin.online_gc_snapshot()
     }

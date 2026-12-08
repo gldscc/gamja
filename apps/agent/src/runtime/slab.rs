@@ -200,6 +200,10 @@ impl SlabPlane {
             .store(Some(Arc::new(Arc::downgrade(router))));
     }
 
+    pub(crate) fn local_replica(&self) -> ReplicaId {
+        self.local_target.replica
+    }
+
     pub(crate) fn register_local_disk(&self, shard: &pool::MicroStoreShard) {
         if self
             .primary_slab_region

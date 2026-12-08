@@ -1,19 +1,21 @@
 #![forbid(unsafe_code)]
 //! Typed `:7000` `ProjectionRpcHandler` routing `pool::projection::ProjectionStore`
-//! operations across healthy [`pool::MicroStoreShard`]s by target dataset.
+//! operations deterministically in `O(1)` by `projection_id` across healthy [`pool::MicroStoreShard`]s
+//! through each shard's replicated `KvDurabilityPort`.
 
 use crate::catalog::Catalog;
 use contracts::{
     containers::Directory,
     projection_rpc::{ProjectionRpcReq, ProjectionRpcResp},
-    unified_view::ProjectionSource,
+    unified_view::{ProjectionId, ProjectionSource},
 };
-use model::{DatasetId, Error, Result};
+use model::{Error, Result};
 use pool::{MicroStoreRouter, MicroStoreShard, projection::ProjectionStore};
 use std::{collections::BTreeMap, sync::Arc};
 use transport::ProjectionRpcHandler;
 
-/// Typed `:7000` handler routing `/v1/projection/{read,write}` across [`MicroStoreRouter`] shards.
+/// Typed `:7000` handler routing `/v1/projection/{read,write}` deterministically in `O(1)`
+/// across [`MicroStoreRouter`] shards by [`ProjectionId`].
 pub struct AgentProjectionRpc {
     router: Arc<MicroStoreRouter>,
     catalog: Arc<Catalog>,
@@ -24,14 +26,19 @@ impl AgentProjectionRpc {
         Self { router, catalog }
     }
 
-    fn shard_for_source(&self, source: &ProjectionSource) -> Result<Arc<MicroStoreShard>> {
-        let dataset = match source {
+    fn validate_source(&self, source: &ProjectionSource) -> Result<()> {
+        match source {
             ProjectionSource::S3Bucket { bucket, .. } => {
-                self.catalog.bucket(bucket).unwrap_or(DatasetId::SYSTEM)
+                let _ = self.catalog.bucket(bucket)?;
+                Ok(())
             }
-            ProjectionSource::OciRepositoryTag { .. } => DatasetId::SYSTEM,
-        };
-        self.router.shard_for_dataset_healthy(dataset)
+            ProjectionSource::OciRepositoryTag { .. } => Ok(()),
+        }
+    }
+
+    /// Deterministically resolve the single owning healthy [`MicroStoreShard`] for `id` in `O(1)`.
+    pub fn shard_for_projection(&self, id: &ProjectionId) -> Result<Arc<MicroStoreShard>> {
+        self.router.shard_for_key_healthy(id.as_str().as_bytes())
     }
 
     fn store_for_shard(shard: &MicroStoreShard) -> ProjectionStore {
@@ -52,30 +59,26 @@ impl ProjectionRpcHandler for AgentProjectionRpc {
                 Ok(ProjectionRpcResp::List(by_id.into_values().collect()))
             }
             ProjectionRpcReq::Get(id) => {
-                for shard in self.router.healthy_shards() {
-                    match Self::store_for_shard(&shard).get_projection(&id) {
-                        Ok(proj) => return Ok(ProjectionRpcResp::Get(Some(proj))),
-                        Err(Error::NotFound) => continue,
-                        Err(err) => return Err(err),
-                    }
+                let shard = self.shard_for_projection(&id)?;
+                match Self::store_for_shard(&shard).get_projection(&id) {
+                    Ok(proj) => Ok(ProjectionRpcResp::Get(Some(proj))),
+                    Err(Error::NotFound) => Ok(ProjectionRpcResp::Get(None)),
+                    Err(err) => Err(err),
                 }
-                Ok(ProjectionRpcResp::Get(None))
             }
             ProjectionRpcReq::Create(req) => {
-                let shard = self.shard_for_source(&req.spec.source)?;
+                req.validate()?;
+                self.validate_source(&req.spec.source)?;
+                let shard = self.shard_for_projection(&req.spec.projection_id)?;
                 Ok(ProjectionRpcResp::Create(
                     Self::store_for_shard(&shard).create_projection(&req)?,
                 ))
             }
             ProjectionRpcReq::Delete(req) => {
-                for shard in self.router.healthy_shards() {
-                    match Self::store_for_shard(&shard).delete_projection(&req) {
-                        Ok(()) => return Ok(ProjectionRpcResp::Unit),
-                        Err(Error::NotFound) => continue,
-                        Err(err) => return Err(err),
-                    }
-                }
-                Err(Error::NotFound)
+                req.validate()?;
+                let shard = self.shard_for_projection(&req.projection_id)?;
+                Self::store_for_shard(&shard).delete_projection(&req)?;
+                Ok(ProjectionRpcResp::Unit)
             }
         }
     }

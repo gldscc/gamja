@@ -86,6 +86,12 @@ pub(super) fn init_data_services(
     )?;
 
     let quota = Arc::new(AgentQuotaRuntime::new(Arc::clone(router), catalog.clone()));
+    let quota_weak = Arc::downgrade(&quota);
+    catalog.set_on_dataset_retired(Arc::new(move |dataset| {
+        if let Some(quota) = quota_weak.upgrade() {
+            quota.evict_dataset(dataset);
+        }
+    }));
 
     let branched_user = build_user_object_router(storage, &catalog, &quota)?;
     let ilm = Arc::new(AgentIlmRuntime::new(
@@ -125,7 +131,7 @@ pub(super) fn init_data_services(
         .or(config.identity.replica_id)
         .unwrap_or_else(|| derive_replica_id(storage.pool_id, &config.identity.node_id));
 
-    let housekeeping = open_housekeeping_engines(config, owner.as_ref(), storage)?;
+    let housekeeping = open_housekeeping_engines(config, storage)?;
 
     let sqs_extension = crate::runtime::sqs::build_sqs_extension(
         Arc::clone(router),
@@ -152,11 +158,17 @@ pub(super) fn init_data_services(
         .with_extension(&rdb_extension)?
         .with_extension(&ProjectionRpcExtension::new(projection_rpc))?;
     let has_tls = storage.tls_tuple().is_some();
-    let (block_handle, block_router, services) =
-        attach_block_services(config, owner.as_ref(), router, has_tls, services)?;
+    let (block_handle, block_router, services) = attach_block_services(
+        config,
+        owner.as_ref(),
+        storage.pool_id,
+        router,
+        has_tls,
+        services,
+    )?;
     let branch_rpc = Arc::new(AgentBranchRpc::new(
-        owner.raw_store(),
-        Arc::clone(owner.runtime()) as Arc<dyn contracts::storage::KvDurabilityPort>,
+        Arc::clone(router),
+        catalog.clone(),
         Arc::clone(&storage.slab_plane.fabric) as Arc<dyn contracts::slab::SlabPort>,
         Arc::clone(&table_router),
         block_router.clone(),
@@ -293,28 +305,16 @@ struct HousekeepingEngines {
 
 fn open_housekeeping_engines(
     config: &AgentConfig,
-    owner: &pool::approval::Owner,
     storage: &StoragePlane,
 ) -> Result<HousekeepingEngines> {
     let gc_config = config.gc.to_online_gc_config();
-    let primary_gc = Arc::new(pool::gc::OnlineGcEngine::for_runtime(
-        owner.runtime().clone(),
-        gc_config.clone(),
-    )?);
     let scrub_iops_limit = Arc::new(AtomicU32::new(0));
     let scrub_cfg = pool::ScrubConfig {
         source: format!("gamja-agent/{}", config.identity.node_id),
         max_extents_per_tick: (storage.zero_knob.scrub_iops_cap as usize).clamp(64, 4096),
         ..pool::ScrubConfig::default()
     };
-    let primary_scrubber = Arc::new(
-        pool::BitRotScrubber::with_config(owner.raw_store(), scrub_cfg.clone())?
-            .with_dynamic_iops_limit(Arc::clone(&scrub_iops_limit)),
-    );
     let housekeeping = Arc::new(NodeHousekeeping::new(NodeHousekeepingParams {
-        primary_store_id: owner.raw_store().id(),
-        primary_gc,
-        primary_scrubber,
         router: Arc::clone(&storage.microstore_router),
         gc_config,
         scrub_config: scrub_cfg,
@@ -322,7 +322,6 @@ fn open_housekeeping_engines(
     }));
     let telemetry_engine = Arc::new(AgentTelemetryEngine::open(
         config,
-        owner.raw_store(),
         Arc::clone(&storage.microstore_router),
     )?);
     let _ = telemetry_engine.sample_once();
@@ -336,6 +335,7 @@ fn open_housekeeping_engines(
 fn attach_block_services(
     config: &AgentConfig,
     owner: &pool::approval::Owner,
+    pool_id: [u8; 16],
     microstore_router: &Arc<pool::MicroStoreRouter>,
     has_tls: bool,
     mut services: MultiplexServices,
@@ -363,7 +363,7 @@ fn attach_block_services(
         Arc::clone(microstore_router),
         MicroStoreBlockRouterConfig {
             shard_id: ShardId(block_cfg.shard),
-            pool_id: owner.raw_store().id(),
+            pool_id,
             cold,
             standalone_attachment_recovery: block_cfg.standalone_attachment_recovery,
         },
@@ -450,8 +450,6 @@ pub(super) fn init_replication_and_shield(
         tier_role: config.storage.tier_role_str().map(str::to_owned),
         labels: config.storage.labels.clone(),
         primary_affinity: config.storage.primary_affinity,
-        pool: storage.primary_owner(),
-        store: storage.primary_owner().raw_store(),
         microstore_router: Arc::clone(&storage.microstore_router),
         housekeeping: data.housekeeping.clone(),
         replication: replication.clone(),

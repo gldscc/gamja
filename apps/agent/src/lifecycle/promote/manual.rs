@@ -17,11 +17,19 @@ impl ReplicationCluster {
         if req.group != self.meta.config.group_id {
             return Err(Error::InvalidArgument("step-down group_id mismatch".into()));
         }
-        let coord = self.require_active_primary()?;
-        let (fenced_term, final_order) = coord.planned_step_down(
-            req.expected_term,
-            Duration::from_millis(req.drain_timeout_ms),
-        )?;
+        let coords = self.require_active_primary()?;
+        let drain_timeout = Duration::from_millis(req.drain_timeout_ms);
+        let mut primary_reply = None;
+        for (shard_id, coord) in &coords {
+            let (fenced_term, final_order) =
+                coord.planned_step_down(req.expected_term, drain_timeout)?;
+            if *shard_id == 0 {
+                primary_reply = Some((fenced_term, final_order));
+            }
+        }
+        let (fenced_term, final_order) = primary_reply.ok_or_else(|| {
+            Error::Conflict("primary shard 0 coordinator missing during step-down".into())
+        })?;
         Ok(StepDownReply {
             fenced_term,
             final_order,
@@ -50,7 +58,8 @@ impl ReplicationCluster {
         let quorum_endpoints = self.resolve_promote_peers(&req, &existing_peers)?;
 
         // 1. Pull missing log entries from surviving peers BEFORE advancing local term.
-        if self.engines.applier.applied_order() < req.min_required_order {
+        let primary_applier = &self.primary_lane().applier;
+        if primary_applier.applied_order() < req.min_required_order {
             let mut catchup_peers = quorum_endpoints.clone();
             for existing in &existing_peers {
                 if existing.config.quorum
@@ -63,13 +72,13 @@ impl ReplicationCluster {
             }
             let mut pruned_conflict: Option<Error> = None;
             for _round in 0..4 {
-                let before = self.engines.applier.applied_order();
+                let before = primary_applier.applied_order();
                 if before >= req.min_required_order {
                     break;
                 }
                 pruned_conflict = None;
                 for peer in &catchup_peers {
-                    match self.engines.applier.catch_up_from(peer.client.as_ref()) {
+                    match primary_applier.catch_up_from(peer.client.as_ref()) {
                         Ok(_) => {}
                         Err(error) if replication::CatchupLog::is_log_gap_pruned(&error) => {
                             if pruned_conflict.is_none() {
@@ -78,15 +87,15 @@ impl ReplicationCluster {
                         }
                         Err(_) => {}
                     }
-                    if self.engines.applier.applied_order() >= req.min_required_order {
+                    if primary_applier.applied_order() >= req.min_required_order {
                         break;
                     }
                 }
-                if self.engines.applier.applied_order() == before {
+                if primary_applier.applied_order() == before {
                     break;
                 }
             }
-            if self.engines.applier.applied_order() < req.min_required_order
+            if primary_applier.applied_order() < req.min_required_order
                 && let Some(conflict) = pruned_conflict
             {
                 return Err(conflict);
@@ -94,20 +103,20 @@ impl ReplicationCluster {
         }
 
         // 2. Claim `new_term` (durable term + own vote) and enforce `durable_order >= min_required_order`.
-        let durable_order = self
-            .engines
-            .applier
-            .promote_to_term(req.new_term, req.min_required_order)?;
+        let durable_order =
+            primary_applier.promote_to_term(req.new_term, req.min_required_order)?;
 
-        // 3. Build the `QuorumCoordinator` at `new_term`, confirm it with a quorum
-        //    `ReadFence(new_term)` and attach it; fail closed without switching role otherwise.
-        let coord = self.engines.applier.assume_leadership(
+        // 3. Build the `QuorumCoordinator` at `new_term` across ALL shard lanes `0..K-1`, confirm
+        //    each with a quorum `ReadFence(new_term)` and attach; fail closed otherwise.
+        let primary_coord = primary_applier.assume_leadership(
             self.quorum_config(req.new_term),
             super::commit::quorum_peers(&quorum_endpoints),
         )?;
+        let all_coords =
+            self.assume_secondary_lanes_leadership(req.new_term, primary_coord, &quorum_endpoints)?;
 
-        // 4. Switch Runtime quorum and flip to Primary.
-        self.install_primary(coord, Some(quorum_endpoints));
+        // 4. Switch Runtime quorum on ALL shards `0..K-1` and flip to Primary.
+        self.install_primary_lanes(all_coords, Some(quorum_endpoints));
 
         Ok(PromoteTermReply {
             term: req.new_term,

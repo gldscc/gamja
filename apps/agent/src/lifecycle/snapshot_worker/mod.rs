@@ -135,14 +135,6 @@ impl AgentSnapshotRuntime {
         Ok(Arc::clone(&shard.store))
     }
 
-    pub(super) fn worm_store_for_dataset(&self, dataset: DatasetId) -> Result<WormLockStore> {
-        let shard = self.router.shard_for_dataset_healthy(dataset)?;
-        Ok(WormLockStore::with_slab(
-            Arc::clone(&shard.store),
-            Arc::clone(shard.pool().blob().slab()),
-        ))
-    }
-
     pub fn stats(&self) -> SnapshotSchedulerStats {
         self.counters.snapshot()
     }
@@ -205,7 +197,7 @@ impl AgentSnapshotRuntime {
         let mut seen = BTreeSet::new();
         let mut locks = Vec::new();
         for shard in self.router.healthy_shards() {
-            let worm = WormLockStore::new(Arc::clone(&shard.store));
+            let worm = shard.worm_lock_store();
             for lock in worm.list_worm_locks()? {
                 if lock.sealed_by == SCHEDULED_SNAPSHOT_SEALED_BY
                     && lock.target.principal_id == principal
@@ -275,11 +267,14 @@ impl AgentSnapshotRuntime {
                 if signal.is_some_and(ShutdownSignal::is_stopped) {
                     break;
                 }
-                let target_store = self.store_for_dataset(target.dataset_id)?;
-                if target_store.is_fenced() || target_store.is_draining() {
+                let target_shard = self.router.shard_for_dataset_healthy(target.dataset_id)?;
+                if target_shard.runtime().is_follower()
+                    || target_shard.store.is_fenced()
+                    || target_shard.store.is_draining()
+                {
                     continue;
                 }
-                let worm = self.worm_store_for_dataset(target.dataset_id)?;
+                let worm = target_shard.worm_lock_store();
                 let existing_locks = worm.list_worm_locks()?;
                 let ctx = ScheduleEvalContext {
                     worm: &worm,

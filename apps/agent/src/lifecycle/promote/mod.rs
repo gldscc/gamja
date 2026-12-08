@@ -65,8 +65,9 @@ impl ReplicationCluster {
         };
         let total_replicas = 1 + ctx.quorum_peers.len();
 
+        let primary_applier = &self.primary_lane().applier;
         let election = replication::run_election(
-            &self.engines.applier,
+            primary_applier,
             self.quorum_config(target_term),
             quorum_peers(&ctx.quorum_peers),
             &ctx.ineligible,
@@ -74,7 +75,7 @@ impl ReplicationCluster {
         let outcome = match election {
             Ok(outcome) => outcome,
             Err(error) => {
-                self.fence_local_at_term(self.engines.applier.current_term()?)?;
+                self.fence_local_at_term(primary_applier.current_term()?)?;
                 return Err(error);
             }
         };
@@ -85,7 +86,18 @@ impl ReplicationCluster {
                 durable_order,
                 votes_granted,
             } => {
-                self.install_primary(coordinator, None);
+                let all_coords = match self.assume_secondary_lanes_leadership(
+                    target_term,
+                    coordinator,
+                    &ctx.quorum_peers,
+                ) {
+                    Ok(coords) => coords,
+                    Err(error) => {
+                        self.fence_local_at_term(target_term)?;
+                        return Err(error);
+                    }
+                };
+                self.install_primary_lanes(all_coords, None);
                 OutcomeParams {
                     epoch: epoch.epoch,
                     new_term: target_term,
@@ -188,7 +200,7 @@ impl ReplicationCluster {
         }
 
         // Idempotent shortcut if this node already committed Primary at `>= target_term`.
-        let durable_term = self.engines.applier.current_term()?;
+        let durable_term = self.primary_lane().applier.current_term()?;
         if current_role == ReplicationRole::Primary && durable_term >= target_term {
             let total_replicas = 1 + quorum_peers.len();
             return Ok(EpochPrep::Outcome(self.build_promotion_outcome(
@@ -197,7 +209,7 @@ impl ReplicationCluster {
                     new_term: durable_term,
                     winner_replica: self.meta.config.replica_id,
                     winner_node_id: self.meta.node_id.clone(),
-                    durable_order: self.engines.applier.applied_order(),
+                    durable_order: self.primary_lane().applier.applied_order(),
                     quorum_confirmed: total_replicas,
                     total_replicas,
                     promoted_locally: true,
