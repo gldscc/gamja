@@ -52,7 +52,7 @@ pub(crate) fn build_cluster_map_epoch_from_planes(
 ) -> Result<ClusterMapEpoch> {
     let store = durable.store();
     let meta = store.raft_meta();
-    let agents = ephemeral.merge_agents(&store.list_agents_arc());
+    let agents = ephemeral.merge_agents(&store.agents_snapshot());
     let unavailable_replicas: Vec<ReplicaId> = agents
         .iter()
         .filter(|a| matches!(a.node_state, NodeState::Fenced | NodeState::Maintenance))
@@ -121,7 +121,7 @@ pub(crate) fn handle_liveness_delta(
     let reporter = peer.node_id();
     let store = consensus.store();
     let now_ms = now_ms();
-    let agents = store.list_agents_arc();
+    let agents = store.agents_snapshot();
     let by_node: BTreeMap<&str, &AgentRecord> = agents
         .iter()
         .map(|rec| (rec.node_id.as_str(), rec.as_ref()))
@@ -174,7 +174,7 @@ pub(crate) fn handle_liveness_delta(
     })
 }
 
-fn compute_sorted_live_nodes_arc(agents: &[Arc<AgentRecord>]) -> Vec<String> {
+fn compute_sorted_live_nodes_arc(agents: &crate::store::AgentsSnapshot) -> Vec<String> {
     let mut nodes: Vec<String> = agents
         .iter()
         .filter(|a| !matches!(a.node_state, NodeState::Fenced))

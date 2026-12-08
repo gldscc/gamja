@@ -1,6 +1,7 @@
 use super::{
+    PersistentMap,
     agent_index::{
-        find_agent_pos, insert_agent_into_sorted_and_index, remove_agent_from_sorted,
+        SortedAgentsMap, insert_agent_into_sorted_and_index, remove_agent_from_sorted,
         sync_node_index_after_removal,
     },
     default_cluster_feature_gate,
@@ -17,26 +18,22 @@ use contracts::{
     ops::ClusterFeatureGate,
     replication::{AuthorityTerm, ReplicaGroupId, ReplicaId},
 };
-use model::BoundedRing;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
+use std::{collections::BTreeMap, sync::Arc};
 
-/// Ephemeral in-memory `TopologyDelta` ring buffer.
+/// Ephemeral in-memory `TopologyDelta` ring buffer backed by a persistent ordered map.
 ///
 /// This ring is intentionally excluded from `PartialEq` because it is not persisted
 /// to KV storage and therefore starts empty when rebuilding a snapshot from disk.
 #[derive(Clone, Debug, Eq)]
 pub(in crate::store) struct EphemeralDeltaRing {
-    pub(in crate::store) entries: Arc<BoundedRing<Arc<TopologyDelta>>>,
+    pub(in crate::store) entries: PersistentMap<u64, Arc<TopologyDelta>>,
     pub(in crate::store) max_entries: usize,
 }
 
 impl Default for EphemeralDeltaRing {
     fn default() -> Self {
         Self {
-            entries: Arc::new(BoundedRing::new(MAX_DELTA_RING)),
+            entries: PersistentMap::new(),
             max_entries: MAX_DELTA_RING,
         }
     }
@@ -55,13 +52,14 @@ pub(in crate::store) struct TopologySnapshot {
     pub(in crate::store) last_cursor: (u64, AuthorityTerm),
     pub(in crate::store) earliest_order: u64,
     pub(in crate::store) ca_root: Option<Arc<CaRootRecord>>,
-    pub(in crate::store) join_tokens: Arc<BTreeMap<[u8; 16], Arc<JoinTokenRecord>>>,
-    pub(in crate::store) join_token_summaries: Arc<Vec<Arc<JoinTokenSummary>>>,
-    pub(in crate::store) agents_by_replica: Arc<BTreeMap<ReplicaId, Arc<AgentRecord>>>,
-    pub(in crate::store) agents_by_node: Arc<BTreeMap<Arc<str>, ReplicaId>>,
-    pub(in crate::store) agents_sorted: Arc<Vec<Arc<AgentRecord>>>,
-    pub(in crate::store) replica_groups: Arc<BTreeMap<ReplicaGroupId, Arc<ReplicaGroupRecord>>>,
-    pub(in crate::store) placement_policies: Arc<BTreeMap<Arc<str>, Arc<PlacementPolicyRecord>>>,
+    pub(in crate::store) join_tokens: PersistentMap<[u8; 16], Arc<JoinTokenRecord>>,
+    pub(in crate::store) join_token_summaries:
+        PersistentMap<(u64, [u8; 16]), Arc<JoinTokenSummary>>,
+    pub(in crate::store) agents_by_replica: PersistentMap<ReplicaId, Arc<AgentRecord>>,
+    pub(in crate::store) agents_by_node: PersistentMap<Arc<str>, ReplicaId>,
+    pub(in crate::store) agents_sorted: SortedAgentsMap,
+    pub(in crate::store) replica_groups: PersistentMap<ReplicaGroupId, Arc<ReplicaGroupRecord>>,
+    pub(in crate::store) placement_policies: PersistentMap<Arc<str>, Arc<PlacementPolicyRecord>>,
     pub(in crate::store) issued_certs_count: usize,
     pub(in crate::store) feature_gate: Arc<ClusterFeatureGate>,
     pub(in crate::store) delta_ring: EphemeralDeltaRing,
@@ -74,13 +72,13 @@ impl Default for TopologySnapshot {
             last_cursor: (0, AuthorityTerm::ZERO),
             earliest_order: 0,
             ca_root: None,
-            join_tokens: Arc::new(BTreeMap::new()),
-            join_token_summaries: Arc::new(Vec::new()),
-            agents_by_replica: Arc::new(BTreeMap::new()),
-            agents_by_node: Arc::new(BTreeMap::new()),
-            agents_sorted: Arc::new(Vec::new()),
-            replica_groups: Arc::new(BTreeMap::new()),
-            placement_policies: Arc::new(BTreeMap::new()),
+            join_tokens: PersistentMap::new(),
+            join_token_summaries: PersistentMap::new(),
+            agents_by_replica: PersistentMap::new(),
+            agents_by_node: PersistentMap::new(),
+            agents_sorted: PersistentMap::new(),
+            replica_groups: PersistentMap::new(),
+            placement_policies: PersistentMap::new(),
             issued_certs_count: 0,
             feature_gate: Arc::new(default_cluster_feature_gate()),
             delta_ring: EphemeralDeltaRing::default(),
@@ -176,11 +174,12 @@ impl TopologySnapshot {
                 requires_full_resync: false,
             };
             let max_ring = self.delta_ring.max_entries.max(1);
-            let ring = Arc::make_mut(&mut self.delta_ring.entries);
-            if ring.capacity() != max_ring {
-                ring.set_capacity(max_ring);
+            self.delta_ring
+                .entries
+                .insert(topo_delta.to_revision, Arc::new(topo_delta));
+            while self.delta_ring.entries.len() > max_ring {
+                self.delta_ring.entries.pop_first();
             }
-            ring.push_back(Arc::new(topo_delta));
         }
     }
 
@@ -188,32 +187,20 @@ impl TopologySnapshot {
         if upsert.is_empty() && evict.is_empty() {
             return;
         }
-        let tokens = Arc::make_mut(&mut self.join_tokens);
-        let mut changed_ids = BTreeSet::new();
-        let mut upserted_ids = BTreeSet::new();
         for tok in upsert {
             let token_id = tok.summary.token_id;
-            changed_ids.insert(token_id);
-            upserted_ids.insert(token_id);
-            tokens.insert(token_id, Arc::new(tok));
+            let summary = Arc::new(tok.summary());
+            if let Some(prev) = self.join_tokens.insert(token_id, Arc::new(tok)) {
+                self.join_token_summaries
+                    .remove(&(prev.summary.created_at_ms, token_id));
+            }
+            self.join_token_summaries
+                .insert((summary.created_at_ms, token_id), summary);
         }
         for tok_id in evict {
-            if tokens.remove(&tok_id).is_some() {
-                changed_ids.insert(tok_id);
-                upserted_ids.remove(&tok_id);
-            }
-        }
-        if !changed_ids.is_empty() {
-            let summaries = Arc::make_mut(&mut self.join_token_summaries);
-            summaries.retain(|s| !changed_ids.contains(&s.token_id));
-            for tok_id in upserted_ids {
-                if let Some(rec) = tokens.get(&tok_id) {
-                    let summary = Arc::new(rec.summary());
-                    let pos = summaries.partition_point(|s| {
-                        (s.created_at_ms, s.token_id) < (summary.created_at_ms, summary.token_id)
-                    });
-                    summaries.insert(pos, summary);
-                }
+            if let Some(prev) = self.join_tokens.remove(&tok_id) {
+                self.join_token_summaries
+                    .remove(&(prev.summary.created_at_ms, tok_id));
             }
         }
     }
@@ -228,14 +215,16 @@ impl TopologySnapshot {
         if removed.is_empty() && agents.is_empty() {
             return dedup_agents;
         }
-        let by_replica = Arc::make_mut(&mut self.agents_by_replica);
-        let sorted = Arc::make_mut(&mut self.agents_sorted);
-        let agents_by_node = &mut self.agents_by_node;
 
         for replica_id in removed {
-            if let Some(old) = by_replica.remove(replica_id) {
-                remove_agent_from_sorted(sorted, &old);
-                sync_node_index_after_removal(agents_by_node, sorted, &old.node_id, old.replica_id);
+            if let Some(old) = self.agents_by_replica.remove(replica_id) {
+                remove_agent_from_sorted(&mut self.agents_sorted, &old);
+                sync_node_index_after_removal(
+                    &mut self.agents_by_node,
+                    &self.agents_sorted,
+                    &old.node_id,
+                    old.replica_id,
+                );
             }
         }
         for agent in agents {
@@ -243,42 +232,58 @@ impl TopologySnapshot {
             if record_ring {
                 dedup_agents.insert(arc_agent.replica_id, Arc::clone(&arc_agent));
             }
-            if let Some(old) = by_replica.insert(arc_agent.replica_id, Arc::clone(&arc_agent)) {
+            if let Some(old) = self
+                .agents_by_replica
+                .insert(arc_agent.replica_id, Arc::clone(&arc_agent))
+            {
                 if old.node_id == arc_agent.node_id {
-                    if let Ok(idx) = find_agent_pos(sorted, &old.node_id, old.replica_id) {
-                        sorted[idx] = arc_agent;
-                    }
+                    self.agents_sorted.insert(
+                        (Arc::from(arc_agent.node_id.as_str()), arc_agent.replica_id),
+                        arc_agent,
+                    );
                     continue;
                 }
-                remove_agent_from_sorted(sorted, &old);
-                sync_node_index_after_removal(agents_by_node, sorted, &old.node_id, old.replica_id);
+                remove_agent_from_sorted(&mut self.agents_sorted, &old);
+                sync_node_index_after_removal(
+                    &mut self.agents_by_node,
+                    &self.agents_sorted,
+                    &old.node_id,
+                    old.replica_id,
+                );
             }
-            insert_agent_into_sorted_and_index(sorted, agents_by_node, arc_agent);
+            insert_agent_into_sorted_and_index(
+                &mut self.agents_sorted,
+                &mut self.agents_by_node,
+                arc_agent,
+            );
         }
         dedup_agents
     }
 
     pub(super) fn rebuild_join_token_summaries(&mut self) {
-        let mut out: Vec<Arc<JoinTokenSummary>> = self
-            .join_tokens
-            .values()
-            .map(|rec| Arc::new(rec.summary()))
-            .collect();
-        out.sort_by_key(|s| (s.created_at_ms, s.token_id));
-        self.join_token_summaries = Arc::new(out);
+        let mut out = PersistentMap::new();
+        for rec in self.join_tokens.values() {
+            let summary = Arc::new(rec.summary());
+            out.insert((summary.created_at_ms, summary.token_id), summary);
+        }
+        self.join_token_summaries = out;
     }
 
     pub(super) fn rebuild_agent_projections(&mut self) {
-        let mut sorted: Vec<Arc<AgentRecord>> =
-            self.agents_by_replica.values().map(Arc::clone).collect();
-        sorted.sort_by(|a, b| a.node_id.cmp(&b.node_id));
-        let mut by_node: BTreeMap<Arc<str>, ReplicaId> = BTreeMap::new();
-        for agent in &sorted {
-            if !by_node.contains_key(agent.node_id.as_str()) {
-                by_node.insert(Arc::from(agent.node_id.as_str()), agent.replica_id);
+        let mut sorted: SortedAgentsMap = PersistentMap::new();
+        for agent in self.agents_by_replica.values() {
+            sorted.insert(
+                (Arc::from(agent.node_id.as_str()), agent.replica_id),
+                Arc::clone(agent),
+            );
+        }
+        let mut by_node: PersistentMap<Arc<str>, ReplicaId> = PersistentMap::new();
+        for ((node_id, replica_id), _) in sorted.iter() {
+            if !by_node.contains_key(node_id.as_ref()) {
+                by_node.insert(Arc::clone(node_id), *replica_id);
             }
         }
-        self.agents_sorted = Arc::new(sorted);
-        self.agents_by_node = Arc::new(by_node);
+        self.agents_sorted = sorted;
+        self.agents_by_node = by_node;
     }
 }

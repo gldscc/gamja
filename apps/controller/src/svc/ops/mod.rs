@@ -19,7 +19,7 @@ pub(crate) fn build_doctor_report(consensus: &ConsensusEngine) -> Result<DoctorR
     let now_ms = now_ms();
     let store = consensus.store();
     let meta = store.raft_meta();
-    let agents = consensus.ephemeral().merge_agents(&store.list_agents_arc());
+    let agents = consensus.ephemeral().merge_agents(&store.agents_snapshot());
     let groups = store.list_replica_groups_arc()?;
     let dlq = store.list_hook_dlq()?;
     let mut checks = Vec::new();

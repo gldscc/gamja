@@ -1,57 +1,96 @@
+use super::PersistentMap;
 use contracts::{controller::AgentRecord, replication::ReplicaId};
-use std::{collections::BTreeMap, sync::Arc};
+use std::sync::Arc;
 
-pub(super) fn find_agent_pos(
-    sorted: &[Arc<AgentRecord>],
-    node_id: &str,
-    replica_id: ReplicaId,
-) -> std::result::Result<usize, usize> {
-    sorted.binary_search_by(|a| (a.node_id.as_str(), a.replica_id).cmp(&(node_id, replica_id)))
+pub(super) type SortedAgentsMap = PersistentMap<(Arc<str>, ReplicaId), Arc<AgentRecord>>;
+
+/// Zero-allocation immutable snapshot view of all registered agents in deterministic
+/// `(node_id, replica_id)` ascending order.
+///
+/// Cloning this handle is `O(1)` (a single root `Arc` refcount bump) and iterating borrows
+/// `&Arc<AgentRecord>` directly from the persistent B+tree leaves without allocating an
+/// intermediate `Vec`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AgentsSnapshot {
+    agents: SortedAgentsMap,
 }
 
-pub(super) fn remove_agent_from_sorted(sorted: &mut Vec<Arc<AgentRecord>>, agent: &AgentRecord) {
-    if let Ok(idx) = find_agent_pos(sorted, &agent.node_id, agent.replica_id) {
-        sorted.remove(idx);
+impl AgentsSnapshot {
+    pub(in crate::store) fn new(agents: SortedAgentsMap) -> Self {
+        Self { agents }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_agents(agents: impl IntoIterator<Item = Arc<AgentRecord>>) -> Self {
+        let mut map = PersistentMap::new();
+        for agent in agents {
+            map.insert((Arc::from(agent.node_id.as_str()), agent.replica_id), agent);
+        }
+        Self { agents: map }
+    }
+
+    pub const fn len(&self) -> usize {
+        self.agents.len()
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.agents.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &Arc<AgentRecord>> {
+        self.agents.values()
+    }
+
+    pub fn to_vec(&self) -> Vec<Arc<AgentRecord>> {
+        let mut out = Vec::with_capacity(self.len());
+        out.extend(self.iter().cloned());
+        out
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shared_node_count(&self, other: &Self) -> (usize, usize) {
+        self.agents.shared_node_count(&other.agents)
     }
 }
 
+pub(super) fn remove_agent_from_sorted(sorted: &mut SortedAgentsMap, agent: &AgentRecord) {
+    let key = (Arc::from(agent.node_id.as_str()), agent.replica_id);
+    sorted.remove(&key);
+}
+
 pub(super) fn sync_node_index_after_removal(
-    agents_by_node: &mut Arc<BTreeMap<Arc<str>, ReplicaId>>,
-    sorted: &[Arc<AgentRecord>],
+    agents_by_node: &mut PersistentMap<Arc<str>, ReplicaId>,
+    sorted: &SortedAgentsMap,
     node_id: &str,
     removed_rid: ReplicaId,
 ) {
     if agents_by_node.get(node_id) != Some(&removed_rid) {
         return;
     }
-    let by_node = Arc::make_mut(agents_by_node);
-    by_node.remove(node_id);
-    let idx = sorted.partition_point(|a| a.node_id.as_str() < node_id);
-    if let Some(next) = sorted.get(idx)
-        && next.node_id == node_id
+    agents_by_node.remove(node_id);
+    if let Some(((next_node, next_rid), _)) =
+        sorted.range_from_by(|k| k.0.as_ref().cmp(node_id)).next()
+        && next_node.as_ref() == node_id
     {
-        by_node.insert(Arc::from(node_id), next.replica_id);
+        agents_by_node.insert(Arc::clone(next_node), *next_rid);
     }
 }
 
 pub(super) fn insert_agent_into_sorted_and_index(
-    sorted: &mut Vec<Arc<AgentRecord>>,
-    agents_by_node: &mut Arc<BTreeMap<Arc<str>, ReplicaId>>,
+    sorted: &mut SortedAgentsMap,
+    agents_by_node: &mut PersistentMap<Arc<str>, ReplicaId>,
     agent: Arc<AgentRecord>,
 ) {
     let rid = agent.replica_id;
-    let node_id = agent.node_id.as_str();
-    match find_agent_pos(sorted, node_id, rid) {
-        Ok(idx) => sorted[idx] = agent,
-        Err(idx) => {
-            let update_index = match agents_by_node.get(node_id) {
-                None => true,
-                Some(&existing) => rid < existing,
-            };
-            if update_index {
-                Arc::make_mut(agents_by_node).insert(Arc::from(node_id), rid);
-            }
-            sorted.insert(idx, agent);
+    let node_key: Arc<str> = Arc::from(agent.node_id.as_str());
+    let existed = sorted.insert((Arc::clone(&node_key), rid), agent).is_some();
+    if !existed {
+        let update_index = match agents_by_node.get(node_key.as_ref()) {
+            None => true,
+            Some(&existing) => rid < existing,
+        };
+        if update_index {
+            agents_by_node.insert(node_key, rid);
         }
     }
 }

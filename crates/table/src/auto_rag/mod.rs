@@ -19,7 +19,7 @@ pub use diff::{
 };
 pub use indexer::{
     AutoRagIndexer, AutoRagTableTarget, ChunkEmbedder, DEFAULT_EMBED_BATCH_SIZE,
-    IndexObjectRequest, IndexedObjectOutcome, NoopEmbedder, chunk_sort_key,
-    default_rag_table_schema, ensure_rag_table, object_partition_key,
+    IndexObjectRequest, IndexedObjectOutcome, NoopEmbedder, PolicyRevisionSuperseded,
+    chunk_sort_key, default_rag_table_schema, ensure_rag_table, object_partition_key,
 };
 pub use worker::{AutoRagProcessOutcome, AutoRagWorker, ReplayDlqReport};

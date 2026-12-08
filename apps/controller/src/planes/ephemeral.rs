@@ -4,8 +4,12 @@
 
 use super::DurableControlPlane;
 use crate::{
-    config::ControllerPeerConfig, liveness::LivenessLeaseTable, ops_telemetry,
-    store::ControllerStore, svc::hooks::ControllerHooks, tree,
+    config::ControllerPeerConfig,
+    liveness::LivenessLeaseTable,
+    ops_telemetry,
+    store::{AgentsSnapshot, ControllerStore},
+    svc::hooks::ControllerHooks,
+    tree,
 };
 use contracts::{
     agent::{AgentStatus, MaintenanceKind},
@@ -195,7 +199,7 @@ pub trait EphemeralControlPlane: Send + Sync {
 
     /// Overlay volatile heartbeat timestamps and live agent status onto durable `AgentRecord`s,
     /// sharing unchanged `Arc<AgentRecord>` handles without cloning.
-    fn merge_agents(&self, agents: &[Arc<AgentRecord>]) -> Vec<Arc<AgentRecord>>;
+    fn merge_agents(&self, agents: &AgentsSnapshot) -> Vec<Arc<AgentRecord>>;
 
     /// Overlay volatile heartbeat timestamp and live status onto one durable `AgentRecord`.
     fn merge_agent(&self, agent: AgentRecord) -> AgentRecord;
@@ -340,7 +344,7 @@ impl EphemeralControlPlane for EphemeralRuntime {
             .effective_heartbeat_ms(replica_id, durable_last_heartbeat_ms)
     }
 
-    fn merge_agents(&self, agents: &[Arc<AgentRecord>]) -> Vec<Arc<AgentRecord>> {
+    fn merge_agents(&self, agents: &AgentsSnapshot) -> Vec<Arc<AgentRecord>> {
         self.liveness.merge_agents(agents)
     }
 
@@ -375,7 +379,7 @@ impl EphemeralControlPlane for EphemeralRuntime {
         max_delta_entries: Option<usize>,
     ) -> Result<(u64, u64, Option<TopologyDelta>, Option<ClusterMapEpoch>)> {
         let store = durable.store();
-        let agents = self.merge_agents(&store.list_agents_arc());
+        let agents = self.merge_agents(&store.agents_snapshot());
         Ok(store.watch_topology_delta(since_revision, max_delta_entries, &agents))
     }
 

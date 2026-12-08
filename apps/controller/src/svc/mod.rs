@@ -19,7 +19,7 @@ pub(crate) fn online_storage_agents(
 ) -> Result<Vec<Arc<AgentRecord>>> {
     let mut agents: Vec<Arc<AgentRecord>> = consensus
         .ephemeral()
-        .merge_agents(&consensus.store().list_agents_arc())
+        .merge_agents(&consensus.store().agents_snapshot())
         .into_iter()
         .filter(|a| matches!(a.node_state, NodeState::Active | NodeState::Cordoned))
         .collect();
