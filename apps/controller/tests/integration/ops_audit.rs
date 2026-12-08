@@ -364,9 +364,20 @@ fn external_auth_runtime_endpoint_enforces_console_only_rbac_and_persists_secret
     assert!(console_cli.get_external_auth_runtime()?.is_uninitialized());
 
     // Persist external auth with OIDC client_secret + SAML + SCIM + workload OIDC, then rotate SCIM token.
-    let upsert: contracts::ops::ExternalAuthUpsertReq = de(
+    let upsert: contracts::ops::ControllerExternalAuthUpsertReq = de(
         r#"{"oidc":{"enabled":true,"preset":"okta","issuer_url":"https://idp.example.test","client_id":"gamja-console","client_secret":"oidc-runtime-secret-4242","admin_claim":"groups","admin_value":"admins"},"saml":{"enabled":true,"idp_metadata_xml":"<EntityDescriptor entityID=\"urn:idp\"/>","sp_entity_id":"urn:gamja:sp"},"scim":{"enabled":true},"workload_oidc_issuers":[{"name":"k8s","issuer_url":"https://k8s.example.test","audiences":["gamja-sts"],"allowed_algorithms":["RS256"],"enabled":true}]}"#,
     );
+    let mut non_console_bootstrap = upsert.clone();
+    non_console_bootstrap.bootstrap_secrets = Some(contracts::ops::ExternalAuthBootstrapSecrets {
+        oidc_client_secret: None,
+        scim_static_bearer_token: Some(contracts::SecretString::new(
+            "scim_cli_admin_forbidden_1234",
+        )),
+    });
+    assert!(matches!(
+        admin.upsert_external_auth(&non_console_bootstrap),
+        Err(Error::Unauthorized)
+    ));
     let masked_upsert = console_cli.upsert_external_auth(&upsert)?;
     assert_eq!(
         masked_upsert.oidc.client_secret_masked.as_deref(),

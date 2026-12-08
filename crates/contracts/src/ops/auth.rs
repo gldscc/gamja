@@ -219,15 +219,67 @@ pub struct SamlExternalAuthUpsertReq {
     pub sp_entity_id: Option<String>,
 }
 
-/// Upsert payload for SCIM 2.0 configuration.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Upsert payload for SCIM 2.0 configuration on the public Console admin PUT boundary.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScimExternalAuthUpsertReq {
     #[serde(default)]
     pub enabled: bool,
 }
 
-/// Combined upsert payload for `PUT /console/api/admin/auth/config` and `/v1/ctrl/ops/auth/upsert`.
+/// Optional active static credentials supplied internally by Console on Controller upsert so the
+/// authoritative Controller state machine can seed them ONLY when no value is currently stored.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalAuthBootstrapSecrets {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "crate::secret::serialize_option_exposed"
+    )]
+    pub oidc_client_secret: Option<SecretString>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "crate::secret::serialize_option_exposed"
+    )]
+    pub scim_static_bearer_token: Option<SecretString>,
+}
+
+impl ExternalAuthBootstrapSecrets {
+    pub fn is_empty(&self) -> bool {
+        self.oidc_client_secret
+            .as_ref()
+            .is_none_or(|s| s.expose_secret().is_empty())
+            && self
+                .scim_static_bearer_token
+                .as_ref()
+                .is_none_or(|s| s.expose_secret().is_empty())
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if let Some(secret) = &self.oidc_client_secret
+            && secret.len() > 1024
+        {
+            return Err(Error::InvalidArgument(
+                "bootstrap OIDC client_secret exceeds 1024 bytes".into(),
+            ));
+        }
+        if let Some(tok) = &self.scim_static_bearer_token {
+            let raw = tok.expose_secret();
+            if !raw.is_empty()
+                && (raw.len() < 16 || raw.len() > 256 || raw.chars().any(char::is_control))
+            {
+                return Err(Error::InvalidArgument(
+                    "bootstrap SCIM static_bearer_token must be 16..=256 non-control bytes".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Public upsert payload for `PUT /console/api/admin/auth/config`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExternalAuthUpsertReq {
@@ -241,65 +293,114 @@ pub struct ExternalAuthUpsertReq {
     pub workload_oidc_issuers: Vec<WorkloadOidcIssuerConfig>,
 }
 
-impl ExternalAuthUpsertReq {
+/// Internal Controller upsert payload for `POST /v1/ctrl/ops/auth/upsert`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControllerExternalAuthUpsertReq {
+    #[serde(default)]
+    pub oidc: OidcExternalAuthUpsertReq,
+    #[serde(default)]
+    pub saml: SamlExternalAuthUpsertReq,
+    #[serde(default)]
+    pub scim: ScimExternalAuthUpsertReq,
+    #[serde(default)]
+    pub workload_oidc_issuers: Vec<WorkloadOidcIssuerConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bootstrap_secrets: Option<ExternalAuthBootstrapSecrets>,
+}
+
+impl ControllerExternalAuthUpsertReq {
+    pub fn from_public(
+        req: ExternalAuthUpsertReq,
+        bootstrap_secrets: Option<ExternalAuthBootstrapSecrets>,
+    ) -> Self {
+        Self {
+            oidc: req.oidc,
+            saml: req.saml,
+            scim: req.scim,
+            workload_oidc_issuers: req.workload_oidc_issuers,
+            bootstrap_secrets: bootstrap_secrets.filter(|b| !b.is_empty()),
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
-        validate_http_url_opt(&self.oidc.issuer_url, self.oidc.enabled, "OIDC issuer_url")?;
-        if self.oidc.client_id.len() > 256
-            || (self.oidc.enabled && self.oidc.client_id.trim().is_empty())
-        {
-            return Err(Error::InvalidArgument("invalid OIDC client_id".into()));
+        validate_external_auth_fields(&self.oidc, &self.saml, &self.workload_oidc_issuers)?;
+        if let Some(bootstrap) = &self.bootstrap_secrets {
+            bootstrap.validate()?;
         }
-        if let Some(secret) = &self.oidc.client_secret
-            && secret.len() > 1024
-        {
-            return Err(Error::InvalidArgument(
-                "OIDC client_secret exceeds 1024 bytes".into(),
-            ));
-        }
-        if self.oidc.admin_claim.len() > 128
-            || self.oidc.admin_claim.chars().any(char::is_control)
-            || self.oidc.admin_value.len() > 256
-            || self.oidc.admin_value.chars().any(char::is_control)
-        {
-            return Err(Error::InvalidArgument(
-                "invalid OIDC admin claim mapping".into(),
-            ));
-        }
-        if let Some(url) = &self.saml.idp_metadata_url {
-            validate_http_url_opt(url, false, "SAML idp_metadata_url")?;
-        }
-        if let Some(xml) = &self.saml.idp_metadata_xml
-            && xml.len() > 64 * 1024
-        {
-            return Err(Error::InvalidArgument(
-                "SAML idp_metadata_xml exceeds 64 KiB".into(),
-            ));
-        }
-        if let Some(sp) = &self.saml.sp_entity_id
-            && (sp.len() > 2048 || sp.chars().any(char::is_control))
-        {
-            return Err(Error::InvalidArgument("invalid SAML sp_entity_id".into()));
-        }
-        if self.saml.enabled {
-            let has_url = self
-                .saml
-                .idp_metadata_url
-                .as_deref()
-                .is_some_and(|u| !u.trim().is_empty());
-            let has_xml = self
-                .saml
-                .idp_metadata_xml
-                .as_deref()
-                .is_some_and(|x| !x.trim().is_empty());
-            if !has_url && !has_xml {
-                return Err(Error::InvalidArgument(
-                    "enabled SAML requires idp_metadata_url or idp_metadata_xml".into(),
-                ));
-            }
-        }
-        validate_workload_oidc_issuers(&self.workload_oidc_issuers)?;
         Ok(())
     }
+}
+
+impl From<ExternalAuthUpsertReq> for ControllerExternalAuthUpsertReq {
+    fn from(req: ExternalAuthUpsertReq) -> Self {
+        Self::from_public(req, None)
+    }
+}
+
+impl ExternalAuthUpsertReq {
+    pub fn validate(&self) -> Result<()> {
+        validate_external_auth_fields(&self.oidc, &self.saml, &self.workload_oidc_issuers)
+    }
+}
+
+fn validate_external_auth_fields(
+    oidc: &OidcExternalAuthUpsertReq,
+    saml: &SamlExternalAuthUpsertReq,
+    workload_oidc_issuers: &[WorkloadOidcIssuerConfig],
+) -> Result<()> {
+    validate_http_url_opt(&oidc.issuer_url, oidc.enabled, "OIDC issuer_url")?;
+    if oidc.client_id.len() > 256 || (oidc.enabled && oidc.client_id.trim().is_empty()) {
+        return Err(Error::InvalidArgument("invalid OIDC client_id".into()));
+    }
+    if let Some(secret) = &oidc.client_secret
+        && secret.len() > 1024
+    {
+        return Err(Error::InvalidArgument(
+            "OIDC client_secret exceeds 1024 bytes".into(),
+        ));
+    }
+    if oidc.admin_claim.len() > 128
+        || oidc.admin_claim.chars().any(char::is_control)
+        || oidc.admin_value.len() > 256
+        || oidc.admin_value.chars().any(char::is_control)
+    {
+        return Err(Error::InvalidArgument(
+            "invalid OIDC admin claim mapping".into(),
+        ));
+    }
+    if let Some(url) = &saml.idp_metadata_url {
+        validate_http_url_opt(url, false, "SAML idp_metadata_url")?;
+    }
+    if let Some(xml) = &saml.idp_metadata_xml
+        && xml.len() > 64 * 1024
+    {
+        return Err(Error::InvalidArgument(
+            "SAML idp_metadata_xml exceeds 64 KiB".into(),
+        ));
+    }
+    if let Some(sp) = &saml.sp_entity_id
+        && (sp.len() > 2048 || sp.chars().any(char::is_control))
+    {
+        return Err(Error::InvalidArgument("invalid SAML sp_entity_id".into()));
+    }
+    if saml.enabled {
+        let has_url = saml
+            .idp_metadata_url
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty());
+        let has_xml = saml
+            .idp_metadata_xml
+            .as_deref()
+            .is_some_and(|x| !x.trim().is_empty());
+        if !has_url && !has_xml {
+            return Err(Error::InvalidArgument(
+                "enabled SAML requires idp_metadata_url or idp_metadata_xml".into(),
+            ));
+        }
+    }
+    validate_workload_oidc_issuers(workload_oidc_issuers)?;
+    Ok(())
 }
 
 fn validate_workload_oidc_issuers(issuers: &[WorkloadOidcIssuerConfig]) -> Result<()> {
@@ -470,152 +571,5 @@ impl fmt::Debug for ScimRotateTokenResp {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn issuer(i: usize) -> WorkloadOidcIssuerConfig {
-        WorkloadOidcIssuerConfig {
-            name: format!("issuer-{i}"),
-            issuer_url: format!("https://issuer-{i}.example.com"),
-            audiences: vec!["sts.gamja.internal".into()],
-            allowed_algorithms: vec!["RS256".into(), "EdDSA".into()],
-            jwks_uri_override: None,
-            enabled: true,
-        }
-    }
-
-    fn req_with(items: Vec<WorkloadOidcIssuerConfig>) -> ExternalAuthUpsertReq {
-        ExternalAuthUpsertReq {
-            workload_oidc_issuers: items,
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn external_auth_validation_redaction_and_legacy_compat() {
-        let mut req = ExternalAuthUpsertReq::default();
-        assert!(req.validate().is_ok());
-        req.oidc.enabled = true;
-        assert!(req.validate().is_err());
-        req.oidc.issuer_url = "https://idp.example.com".into();
-        req.oidc.client_id = "gamja-console".into();
-        req.oidc.client_secret = Some("super-secret-value-1234".into());
-        assert!(req.validate().is_ok() && !format!("{req:?}").contains("super-secret-value-1234"));
-        req.saml.enabled = true;
-        assert!(req.validate().is_err());
-        req.saml.idp_metadata_url = Some("https://idp.example.com/saml/metadata".into());
-        assert!(req.validate().is_ok());
-
-        let cfg: ExternalAuthConfig = serde_json::from_str(
-            r#"{"oidc":{"enabled":false},"saml":{"enabled":false},"scim":{"enabled":false},"updated_at_ms":42}"#,
-        )
-        .unwrap();
-        assert!(cfg.workload_oidc_issuers.is_empty() && cfg.updated_at_ms == 42);
-        let lreq: ExternalAuthUpsertReq = serde_json::from_str(
-            r#"{"oidc":{"enabled":false},"saml":{"enabled":false},"scim":{"enabled":false}}"#,
-        )
-        .unwrap();
-        assert!(lreq.workload_oidc_issuers.is_empty() && lreq.validate().is_ok());
-
-        let empty_runtime = ExternalAuthRuntimeConfig::default();
-        assert!(empty_runtime.is_uninitialized());
-
-        let runtime = ExternalAuthRuntimeConfig {
-            config: cfg,
-            oidc_client_secret: Some(SecretString::new("oidc-runtime-secret-9876")),
-            scim_static_bearer_token: Some(SecretString::new("scim_runtime_token_5432")),
-        };
-        assert!(!runtime.is_uninitialized());
-        let dbg = format!("{runtime:?}");
-        assert!(
-            !dbg.contains("oidc-runtime-secret-9876") && !dbg.contains("scim_runtime_token_5432")
-        );
-        let wire = serde_json::to_string(&runtime).unwrap();
-        assert!(
-            wire.contains("oidc-runtime-secret-9876") && wire.contains("scim_runtime_token_5432")
-        );
-        let decoded: ExternalAuthRuntimeConfig = serde_json::from_str(&wire).unwrap();
-        assert_eq!(decoded, runtime);
-        let masked_json = serde_json::to_string(&runtime.masked()).unwrap();
-        assert!(
-            !masked_json.contains("oidc-runtime-secret-9876")
-                && !masked_json.contains("scim_runtime_token_5432")
-        );
-    }
-
-    #[test]
-    fn workload_oidc_issuer_validation_enforces_limits_uniqueness_and_formats() {
-        let mut max_req = req_with((0..MAX_WORKLOAD_OIDC_ISSUERS).map(issuer).collect());
-        assert!(max_req.validate().is_ok());
-        max_req
-            .workload_oidc_issuers
-            .push(issuer(MAX_WORKLOAD_OIDC_ISSUERS));
-        assert!(max_req.validate().is_err());
-
-        for mutate_second in [
-            (|s: &mut WorkloadOidcIssuerConfig| s.name = "  ISSUER-0 ".into())
-                as fn(&mut WorkloadOidcIssuerConfig),
-            |s| s.issuer_url = " https://issuer-0.example.com ".into(),
-        ] {
-            let mut second = issuer(1);
-            mutate_second(&mut second);
-            assert!(req_with(vec![issuer(0), second]).validate().is_err());
-        }
-
-        for bad_url in [
-            "",
-            "   ",
-            "ftp://issuer.example.com",
-            "https://",
-            "https://bad host.example.com",
-            "https://issuer.example.com/\npath",
-        ] {
-            let mut it = issuer(0);
-            it.issuer_url = bad_url.into();
-            assert!(req_with(vec![it]).validate().is_err());
-        }
-
-        let mut all_algs = issuer(0);
-        all_algs.allowed_algorithms = ["RS256", "RS384", "RS512", "ES256", "ES384", "EdDSA"]
-            .map(Into::into)
-            .to_vec();
-        assert!(req_with(vec![all_algs]).validate().is_ok());
-        for bad_alg in ["HS256", "none", "rs256", "PS256"] {
-            let mut it = issuer(0);
-            it.allowed_algorithms = vec![bad_alg.into()];
-            assert!(req_with(vec![it]).validate().is_err());
-        }
-
-        for bad_mutate in [
-            (|it: &mut WorkloadOidcIssuerConfig| it.name = "k8s\0sa".into())
-                as fn(&mut WorkloadOidcIssuerConfig),
-            |it| it.name = "a".repeat(65),
-            |it| {
-                it.audiences.clear();
-                it.enabled = true;
-            },
-            |it| {
-                it.enabled = false;
-                it.audiences = vec!["aud\tbad".into()];
-            },
-            |it| it.jwks_uri_override = Some("not-a-url".into()),
-        ] {
-            let mut it = issuer(0);
-            bad_mutate(&mut it);
-            assert!(req_with(vec![it]).validate().is_err());
-        }
-
-        let mut disabled_empty = issuer(0);
-        disabled_empty.audiences.clear();
-        disabled_empty.enabled = false;
-        assert!(req_with(vec![disabled_empty]).validate().is_ok());
-
-        let mut blank_jwks = issuer(0);
-        blank_jwks.jwks_uri_override = Some("   ".into());
-        assert_eq!(blank_jwks.normalized().jwks_uri_override, None);
-        assert!(req_with(vec![blank_jwks.clone()]).validate().is_ok());
-        blank_jwks.jwks_uri_override =
-            Some("https://keys.example.com/.well-known/jwks.json".into());
-        assert!(req_with(vec![blank_jwks]).validate().is_ok());
-    }
-}
+#[path = "auth_tests.rs"]
+mod tests;

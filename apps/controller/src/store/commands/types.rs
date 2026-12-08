@@ -5,7 +5,7 @@ use contracts::{
     controller::{AuditEntry, ControlDomainRevisions},
     events::mask_secret,
     ops::{
-        ExternalAuthConfig, ExternalAuthRuntimeConfig, ExternalAuthUpsertReq,
+        ControllerExternalAuthUpsertReq, ExternalAuthConfig, ExternalAuthRuntimeConfig,
         OidcExternalAuthConfig, OidcExternalAuthUpsertReq, SamlExternalAuthConfig,
         ScimExternalAuthConfig, WorkloadOidcIssuerConfig,
     },
@@ -120,11 +120,49 @@ pub struct StoredExternalAuthConfig {
 }
 
 impl StoredExternalAuthConfig {
-    pub fn from_upsert(req: &ExternalAuthUpsertReq, prev: &Self, now_ms: u64) -> Self {
+    pub fn from_upsert(req: &ControllerExternalAuthUpsertReq, prev: &Self, now_ms: u64) -> Self {
+        let bootstrap = req.bootstrap_secrets.as_ref();
         let secret = match &req.oidc.client_secret {
             Some(s) if !s.expose_secret().is_empty() => Some(s.clone()),
-            _ => prev.oidc.client_secret.clone(),
+            _ => prev
+                .oidc
+                .client_secret
+                .as_ref()
+                .filter(|s| !s.expose_secret().is_empty())
+                .cloned()
+                .or_else(|| {
+                    bootstrap
+                        .and_then(|b| b.oidc_client_secret.as_ref())
+                        .filter(|s| !s.expose_secret().is_empty())
+                        .cloned()
+                }),
         };
+        let has_stored_scim_token = prev.scim.token_hash.is_some()
+            || prev
+                .scim
+                .static_bearer_token
+                .as_ref()
+                .is_some_and(|s| !s.expose_secret().is_empty());
+        let (scim_token_hash, scim_token_masked, scim_static_bearer_token) =
+            if has_stored_scim_token {
+                (
+                    prev.scim.token_hash.clone(),
+                    prev.scim.token_masked.clone(),
+                    prev.scim.static_bearer_token.clone(),
+                )
+            } else if let Some(tok) = bootstrap
+                .and_then(|b| b.scim_static_bearer_token.as_ref())
+                .filter(|s| !s.expose_secret().is_empty())
+            {
+                let raw = tok.expose_secret();
+                (
+                    Some(blake3::hash(raw.as_bytes()).to_hex().to_string()),
+                    Some(mask_secret(raw)),
+                    Some(tok.clone()),
+                )
+            } else {
+                (None, None, None)
+            };
         Self {
             oidc: OidcExternalAuthUpsertReq {
                 enabled: req.oidc.enabled,
@@ -162,9 +200,9 @@ impl StoredExternalAuthConfig {
             },
             scim: StoredScimAuthConfig {
                 enabled: req.scim.enabled,
-                token_hash: prev.scim.token_hash.clone(),
-                token_masked: prev.scim.token_masked.clone(),
-                static_bearer_token: prev.scim.static_bearer_token.clone(),
+                token_hash: scim_token_hash,
+                token_masked: scim_token_masked,
+                static_bearer_token: scim_static_bearer_token,
             },
             workload_oidc_issuers: req
                 .workload_oidc_issuers

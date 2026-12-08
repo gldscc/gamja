@@ -44,11 +44,32 @@ impl AuthConfigBackend for InMemoryAuthConfigBackend {
 
     fn upsert_config(
         &self,
-        req: ExternalAuthUpsertReq,
-        effective_secret: Option<Zeroizing<String>>,
+        req: ControllerExternalAuthUpsertReq,
     ) -> AuthConfigFuture<'_, ExternalAuthConfig> {
         let mut guard = self.state.lock();
-        let masked_secret = effective_secret.as_deref().map(|s| mask_secret(s));
+        let bootstrap = req.bootstrap_secrets.as_ref();
+        let next_oidc_secret = req
+            .oidc
+            .client_secret
+            .filter(|s| !s.expose_secret().is_empty())
+            .or_else(|| guard.oidc_client_secret.clone())
+            .or_else(|| {
+                bootstrap
+                    .and_then(|b| b.oidc_client_secret.clone())
+                    .filter(|s| !s.expose_secret().is_empty())
+            });
+        let next_scim_token = guard.scim_static_bearer_token.clone().or_else(|| {
+            bootstrap
+                .and_then(|b| b.scim_static_bearer_token.clone())
+                .filter(|s| !s.expose_secret().is_empty())
+        });
+        let masked_secret = next_oidc_secret
+            .as_ref()
+            .map(|s| mask_secret(s.expose_secret()));
+        let masked_scim = next_scim_token
+            .as_ref()
+            .map(|s| mask_secret(s.expose_secret()))
+            .or_else(|| guard.config.scim.token_masked.clone());
         let cfg = ExternalAuthConfig {
             oidc: OidcExternalAuthConfig {
                 enabled: req.oidc.enabled,
@@ -67,7 +88,7 @@ impl AuthConfigBackend for InMemoryAuthConfigBackend {
             },
             scim: ScimExternalAuthConfig {
                 enabled: req.scim.enabled,
-                token_masked: guard.config.scim.token_masked.clone(),
+                token_masked: masked_scim,
                 scim_endpoint: None,
             },
             workload_oidc_issuers: req
@@ -78,9 +99,8 @@ impl AuthConfigBackend for InMemoryAuthConfigBackend {
             updated_at_ms: crate::shared::now_ms(),
         };
         guard.config = cfg.clone();
-        guard.oidc_client_secret = effective_secret
-            .as_deref()
-            .map(|s| SecretString::new(s.as_str()));
+        guard.oidc_client_secret = next_oidc_secret;
+        guard.scim_static_bearer_token = next_scim_token;
         Box::pin(async move { Ok(cfg) })
     }
 
@@ -357,10 +377,9 @@ impl AuthConfigBackend for FlakySyncBackend {
 
     fn upsert_config(
         &self,
-        req: ExternalAuthUpsertReq,
-        effective_secret: Option<Zeroizing<String>>,
+        req: ControllerExternalAuthUpsertReq,
     ) -> AuthConfigFuture<'_, ExternalAuthConfig> {
-        self.inner.upsert_config(req, effective_secret)
+        self.inner.upsert_config(req)
     }
 
     fn rotate_scim_token(&self) -> AuthConfigFuture<'_, ScimRotateTokenResp> {
@@ -518,5 +537,587 @@ async fn saml_metadata_url_fetch_fails_closed_without_mutating_state() -> Result
         Err(Error::InvalidArgument(_))
     ));
     assert!(!backend.get_config().await?.saml.enabled);
+    Ok(())
+}
+
+fn spawn_auth_controller_server(
+    state: Arc<parking_lot::Mutex<ExternalAuthRuntimeConfig>>,
+) -> Result<(transport::ServerHandle, ControllerClient)> {
+    use pki::{CaAuthority, LeafCertSpec, PeerRole, generate_keypair_and_pop, now_secs};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use transport::{
+        ControllerHandler, ControllerHttpResponse as Chr, MultiplexServices, ServerConfig,
+        start_controller_tls,
+    };
+
+    let (ca_mat, ca) = CaAuthority::generate("auth-ops-test-ca", now_secs())?;
+    let ca_pem = ca_mat.cert_pem.into_bytes();
+    let sign = |serial: u64, role: PeerRole, node_id: &str| -> Result<(Vec<u8>, Vec<u8>)> {
+        let kp = generate_keypair_and_pop(|_| b"pop".to_vec())?;
+        let spec = LeafCertSpec {
+            serial,
+            role,
+            node_id,
+            dns_names: &["localhost".into()],
+            ip_addrs: &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            pubkey_sec1: &kp.pubkey_sec1,
+            now_unix_secs: now_secs(),
+            ttl_secs: 3600,
+        };
+        Ok((
+            ca.sign_leaf(&spec)?.cert_pem.into_bytes(),
+            kp.key_pem.as_bytes().to_vec(),
+        ))
+    };
+    let (ctrl_cert, ctrl_key) = sign(101, PeerRole::Controller, "ctrl-auth-test")?;
+    let (console_cert, console_key) = sign(102, PeerRole::Console, "console-auth-test")?;
+
+    let handler: Arc<ControllerHandler> = Arc::new(move |req| {
+        let state = state.clone();
+        Box::pin(async move {
+            fn ok<T: serde::Serialize>(v: &T) -> Chr {
+                Chr::json(200, serde_json::to_vec(v).unwrap())
+            }
+            match req.path.as_str() {
+                "/v1/ctrl/ops/auth/get" => ok(&state.lock().masked()),
+                "/v1/ctrl/ops/auth/runtime" => ok(&*state.lock()),
+                "/v1/ctrl/ops/auth/upsert" => {
+                    let up: ControllerExternalAuthUpsertReq =
+                        serde_json::from_slice(&req.body).unwrap();
+                    if let Err(err) = up.validate() {
+                        return Chr::json(
+                            400,
+                            transport::http_json::encode_status_error_body(400, &err.to_string()),
+                        );
+                    }
+                    let mut g = state.lock();
+                    // Mirror StoredExternalAuthConfig::from_upsert: preserve stored credentials
+                    // and apply bootstrap_secrets only when Controller has no stored value yet.
+                    let bootstrap = up.bootstrap_secrets.as_ref();
+                    let next_oidc = up
+                        .oidc
+                        .client_secret
+                        .filter(|s| !s.expose_secret().is_empty())
+                        .or_else(|| g.oidc_client_secret.clone())
+                        .or_else(|| {
+                            bootstrap
+                                .and_then(|b| b.oidc_client_secret.clone())
+                                .filter(|s| !s.expose_secret().is_empty())
+                        });
+                    let next_scim = g.scim_static_bearer_token.clone().or_else(|| {
+                        bootstrap
+                            .and_then(|b| b.scim_static_bearer_token.clone())
+                            .filter(|s| !s.expose_secret().is_empty())
+                    });
+                    let cfg = ExternalAuthConfig {
+                        oidc: OidcExternalAuthConfig {
+                            enabled: up.oidc.enabled,
+                            preset: up.oidc.preset,
+                            issuer_url: up.oidc.issuer_url.trim().to_owned(),
+                            client_id: up.oidc.client_id.trim().to_owned(),
+                            client_secret_masked: next_oidc
+                                .as_ref()
+                                .map(|s| mask_secret(s.expose_secret())),
+                            admin_claim: up.oidc.admin_claim.trim().to_owned(),
+                            admin_value: up.oidc.admin_value.trim().to_owned(),
+                        },
+                        saml: SamlExternalAuthConfig {
+                            enabled: up.saml.enabled,
+                            idp_metadata_url: trim_opt(up.saml.idp_metadata_url.as_deref()),
+                            idp_metadata_xml: trim_opt(up.saml.idp_metadata_xml.as_deref()),
+                            sp_entity_id: trim_opt(up.saml.sp_entity_id.as_deref()),
+                            acs_url: None,
+                        },
+                        scim: ScimExternalAuthConfig {
+                            enabled: up.scim.enabled,
+                            token_masked: next_scim
+                                .as_ref()
+                                .map(|s| mask_secret(s.expose_secret()))
+                                .or_else(|| g.config.scim.token_masked.clone()),
+                            scim_endpoint: None,
+                        },
+                        workload_oidc_issuers: up
+                            .workload_oidc_issuers
+                            .iter()
+                            .map(contracts::ops::WorkloadOidcIssuerConfig::normalized)
+                            .collect(),
+                        updated_at_ms: g.config.updated_at_ms.saturating_add(1).max(1),
+                    };
+                    g.config = cfg.clone();
+                    g.oidc_client_secret = next_oidc;
+                    g.scim_static_bearer_token = next_scim;
+                    ok(&cfg)
+                }
+                "/v1/ctrl/ops/auth/scim/rotate" => {
+                    let tok = "scim_rotated_controller_token_0123456789abcdef0123456789abcdef9876";
+                    let masked = mask_secret(tok);
+                    let mut g = state.lock();
+                    g.config.scim.token_masked = Some(masked.clone());
+                    g.scim_static_bearer_token = Some(SecretString::new(tok));
+                    g.config.updated_at_ms = g.config.updated_at_ms.saturating_add(1).max(1);
+                    ok(&ScimRotateTokenResp {
+                        token: tok.to_owned(),
+                        token_masked: masked,
+                    })
+                }
+                _ => Chr::json(
+                    404,
+                    transport::http_json::encode_status_error_body(404, "not found"),
+                ),
+            }
+        })
+    });
+
+    let srv = start_controller_tls(
+        ServerConfig::mtls(SocketAddr::from((IpAddr::V4(Ipv4Addr::LOCALHOST), 0))),
+        MultiplexServices::default().with_controller_api(handler),
+        &ctrl_cert,
+        &ctrl_key,
+        &ca_pem,
+    )?;
+    let cli = ControllerClient::connect_mtls(
+        vec![format!("https://{}", srv.address())],
+        &ca_pem,
+        &console_cert,
+        &console_key,
+    )?;
+    Ok((srv, cli))
+}
+
+#[tokio::test]
+async fn first_controller_save_preserves_static_oidc_and_scim_secrets_across_sync_and_restart()
+-> Result<()> {
+    let origin = "https://console.example.test".to_owned();
+    let static_oidc_secret = "static-oidc-client-secret-4321";
+    let static_scim_token = "scim_static_bearer_token_00001234";
+
+    let mut cfg = auth::Config::new(&origin)?;
+    let mut oidc = auth::OidcConfig::new("https://idp.example.test", "console-static");
+    oidc.client_secret = Some(Zeroizing::new(static_oidc_secret.into()));
+    cfg.providers.oidc = Some(oidc);
+    cfg.providers.scim.enabled = true;
+    cfg.providers.scim.static_bearer_token = Some(Zeroizing::new(static_scim_token.into()));
+
+    let tables = test_tables();
+    let auth1 = Authority::new(tables.clone(), cfg).await?;
+
+    // Controller starts with no persisted external-auth revision.
+    let controller_state = Arc::new(parking_lot::Mutex::new(ExternalAuthRuntimeConfig::default()));
+    let (_srv, ctrl_client) = spawn_auth_controller_server(controller_state.clone())?;
+    let svc1 = ConsoleAuthService::new(
+        auth1.clone(),
+        Some(ctrl_client.clone()),
+        origin.clone(),
+        false,
+    );
+
+    // Initial startup sync sees uninitialized Controller state and leaves static credentials active.
+    assert!(!svc1.sync_from_backend().await?);
+
+    // First admin save with blank secret fields must persist both active static credentials.
+    let first_req = ExternalAuthUpsertReq {
+        oidc: contracts::ops::OidcExternalAuthUpsertReq {
+            enabled: true,
+            preset: OidcPreset::Okta,
+            issuer_url: "https://idp.example.test".into(),
+            client_id: "console-static".into(),
+            client_secret: None,
+            admin_claim: "groups".into(),
+            admin_value: "admins".into(),
+        },
+        saml: Default::default(),
+        scim: contracts::ops::ScimExternalAuthUpsertReq { enabled: true },
+        workload_oidc_issuers: vec![],
+    };
+    let saved = svc1.upsert_config(first_req.clone()).await?;
+    let saved_json = serde_json::to_string(&saved).unwrap();
+    assert_eq!(saved.oidc.client_secret_masked.as_deref(), Some("****4321"));
+    assert_eq!(saved.scim.token_masked.as_deref(), Some("****1234"));
+    assert!(!saved_json.contains(static_oidc_secret));
+    assert!(!saved_json.contains(static_scim_token));
+
+    // Controller runtime snapshot must retain both credentials immediately after the first save.
+    {
+        let snap = controller_state.lock();
+        assert_eq!(
+            snap.oidc_client_secret.as_ref().map(|s| s.expose_secret()),
+            Some(static_oidc_secret)
+        );
+        assert_eq!(
+            snap.scim_static_bearer_token
+                .as_ref()
+                .map(|s| s.expose_secret()),
+            Some(static_scim_token)
+        );
+    }
+
+    // Subsequent sync tick (including forced reload with cleared last_synced) must keep both secrets.
+    assert!(!svc1.sync_from_backend().await?);
+    *svc1.last_synced.lock() = None;
+    assert!(svc1.sync_from_backend().await?);
+    let after_sync = auth1.active_external_auth();
+    assert_eq!(
+        after_sync
+            .oidc
+            .as_ref()
+            .and_then(|o| o.client_secret.as_deref())
+            .map(String::as_str),
+        Some(static_oidc_secret)
+    );
+    assert_eq!(
+        after_sync
+            .scim
+            .static_bearer_token
+            .as_deref()
+            .map(String::as_str),
+        Some(static_scim_token)
+    );
+
+    // Simulated Console restart with NO static secrets reloads both credentials from Controller.
+    let auth2 = Authority::new(tables, auth::Config::new(&origin)?).await?;
+    assert!(auth2.active_external_auth().oidc.is_none());
+    assert!(
+        auth2
+            .active_external_auth()
+            .scim
+            .static_bearer_token
+            .is_none()
+    );
+    let svc2 = ConsoleAuthService::new(
+        auth2.clone(),
+        Some(ctrl_client.clone()),
+        origin.clone(),
+        false,
+    );
+    assert!(svc2.sync_from_backend().await?);
+    let restored = auth2.active_external_auth();
+    assert_eq!(
+        restored
+            .oidc
+            .as_ref()
+            .and_then(|o| o.client_secret.as_deref())
+            .map(String::as_str),
+        Some(static_oidc_secret)
+    );
+    assert_eq!(
+        restored
+            .scim
+            .static_bearer_token
+            .as_deref()
+            .map(String::as_str),
+        Some(static_scim_token)
+    );
+
+    // Explicit OIDC replacement and SCIM rotation still update secrets cleanly.
+    let mut replace_req = first_req.clone();
+    replace_req.oidc.client_secret = Some(SecretString::new("rotated-oidc-secret-8888"));
+    let replaced = svc2.upsert_config(replace_req).await?;
+    assert_eq!(
+        replaced.oidc.client_secret_masked.as_deref(),
+        Some("****8888")
+    );
+    let rotated = svc2.rotate_scim_token().await?;
+    assert_eq!(rotated.token_masked, "****9876");
+
+    // Follow-up blank save preserves rotated secrets, and disabling turns providers off cleanly.
+    let mut disable_req = first_req;
+    disable_req.oidc.enabled = false;
+    disable_req.scim.enabled = false;
+    svc2.upsert_config(disable_req).await?;
+    assert!(auth2.active_external_auth().oidc.is_none());
+    assert!(!auth2.active_external_auth().scim.enabled);
+    {
+        let snap = controller_state.lock();
+        assert_eq!(
+            snap.oidc_client_secret.as_ref().map(|s| s.expose_secret()),
+            Some("rotated-oidc-secret-8888")
+        );
+        assert_eq!(
+            snap.scim_static_bearer_token
+                .as_ref()
+                .map(|s| s.expose_secret()),
+            Some(rotated.token.as_str())
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_second_console_blank_save_preserves_controller_rotated_oidc_and_scim_secrets()
+-> Result<()> {
+    let origin = "https://console.example.test".to_owned();
+    let static_oidc_secret = "static-oidc-client-secret-4321";
+    let static_scim_token = "scim_static_bearer_token_00001234";
+
+    let build_static_cfg = || -> Result<auth::Config> {
+        let mut cfg = auth::Config::new(&origin)?;
+        let mut oidc = auth::OidcConfig::new("https://idp.example.test", "console-static");
+        oidc.client_secret = Some(Zeroizing::new(static_oidc_secret.into()));
+        cfg.providers.oidc = Some(oidc);
+        cfg.providers.scim.enabled = true;
+        cfg.providers.scim.static_bearer_token = Some(Zeroizing::new(static_scim_token.into()));
+        Ok(cfg)
+    };
+
+    let controller_state = Arc::new(parking_lot::Mutex::new(ExternalAuthRuntimeConfig::default()));
+    let (_srv, ctrl_client) = spawn_auth_controller_server(controller_state.clone())?;
+
+    // Both Console replicas start with the same static OIDC secret and SCIM bearer token.
+    let auth_a = Authority::new(test_tables(), build_static_cfg()?).await?;
+    let auth_b = Authority::new(test_tables(), build_static_cfg()?).await?;
+    let console_a = ConsoleAuthService::new(
+        auth_a.clone(),
+        Some(ctrl_client.clone()),
+        origin.clone(),
+        false,
+    );
+    let console_b = ConsoleAuthService::new(
+        auth_b.clone(),
+        Some(ctrl_client.clone()),
+        origin.clone(),
+        false,
+    );
+
+    let blank_req = ExternalAuthUpsertReq {
+        oidc: contracts::ops::OidcExternalAuthUpsertReq {
+            enabled: true,
+            preset: OidcPreset::Okta,
+            issuer_url: "https://idp.example.test".into(),
+            client_id: "console-static".into(),
+            client_secret: None,
+            admin_claim: "groups".into(),
+            admin_value: "admins".into(),
+        },
+        saml: Default::default(),
+        scim: contracts::ops::ScimExternalAuthUpsertReq { enabled: true },
+        workload_oidc_issuers: vec![],
+    };
+
+    // Console A performs the initial bootstrap save, then replaces OIDC secret and rotates SCIM token.
+    console_a.upsert_config(blank_req.clone()).await?;
+    let mut replace_oidc = blank_req.clone();
+    replace_oidc.oidc.client_secret = Some(SecretString::new("rotated-oidc-secret-8888"));
+    console_a.upsert_config(replace_oidc).await?;
+    let rotated = console_a.rotate_scim_token().await?;
+
+    // Console B has NOT synced yet and still holds stale static credentials in its local cache.
+    assert_eq!(
+        console_b
+            .secrets
+            .oidc_secret()
+            .as_deref()
+            .map(String::as_str),
+        Some(static_oidc_secret)
+    );
+    assert_eq!(
+        console_b
+            .secrets
+            .scim_token()
+            .as_deref()
+            .map(String::as_str),
+        Some(static_scim_token)
+    );
+
+    // Console B submits a blank save (updating only admin_value). Controller must preserve its
+    // rotated OIDC secret & SCIM token, and Console B must immediately converge to them.
+    let mut stale_blank_req = blank_req;
+    stale_blank_req.oidc.admin_value = "platform-admins".into();
+    let saved = console_b.upsert_config(stale_blank_req).await?;
+    assert_eq!(saved.oidc.client_secret_masked.as_deref(), Some("****8888"));
+    assert_eq!(
+        saved.scim.token_masked.as_deref(),
+        Some(rotated.token_masked.as_str())
+    );
+
+    {
+        let snap = controller_state.lock();
+        assert_eq!(
+            snap.oidc_client_secret.as_ref().map(|s| s.expose_secret()),
+            Some("rotated-oidc-secret-8888")
+        );
+        assert_eq!(
+            snap.scim_static_bearer_token
+                .as_ref()
+                .map(|s| s.expose_secret()),
+            Some(rotated.token.as_str())
+        );
+    }
+
+    let b_active = auth_b.active_external_auth();
+    assert_eq!(
+        b_active
+            .oidc
+            .as_ref()
+            .and_then(|o| o.client_secret.as_deref())
+            .map(String::as_str),
+        Some("rotated-oidc-secret-8888")
+    );
+    assert_eq!(
+        b_active
+            .scim
+            .static_bearer_token
+            .as_deref()
+            .map(String::as_str),
+        Some(rotated.token.as_str())
+    );
+    assert_eq!(
+        console_b
+            .secrets
+            .oidc_secret()
+            .as_deref()
+            .map(String::as_str),
+        Some("rotated-oidc-secret-8888")
+    );
+    assert_eq!(
+        console_b
+            .secrets
+            .scim_token()
+            .as_deref()
+            .map(String::as_str),
+        Some(rotated.token.as_str())
+    );
+    Ok(())
+}
+
+struct ConcurrentWriteAfterUpsertBackend {
+    inner: InMemoryAuthConfigBackend,
+    inject_after_upsert: parking_lot::Mutex<Option<ExternalAuthRuntimeConfig>>,
+}
+
+impl AuthConfigBackend for ConcurrentWriteAfterUpsertBackend {
+    fn get_config(&self) -> AuthConfigFuture<'_, ExternalAuthConfig> {
+        self.inner.get_config()
+    }
+
+    fn get_runtime_config(&self) -> AuthConfigFuture<'_, ExternalAuthRuntimeConfig> {
+        self.inner.get_runtime_config()
+    }
+
+    fn upsert_config(
+        &self,
+        req: ControllerExternalAuthUpsertReq,
+    ) -> AuthConfigFuture<'_, ExternalAuthConfig> {
+        Box::pin(async move {
+            let saved = self.inner.upsert_config(req).await?;
+            if let Some(concurrent_snapshot) = self.inject_after_upsert.lock().take() {
+                self.inner.set_runtime(concurrent_snapshot);
+            }
+            Ok(saved)
+        })
+    }
+
+    fn rotate_scim_token(&self) -> AuthConfigFuture<'_, ScimRotateTokenResp> {
+        self.inner.rotate_scim_token()
+    }
+}
+
+#[tokio::test]
+async fn post_save_concurrent_write_applies_authoritative_settings_and_credentials_together()
+-> Result<()> {
+    let origin = "https://console.example.test".to_owned();
+    let mut cfg = auth::Config::new(&origin)?;
+    let mut oidc = auth::OidcConfig::new("https://idp-a.example.test", "client-a");
+    oidc.client_secret = Some(Zeroizing::new("initial-oidc-secret".into()));
+    cfg.providers.oidc = Some(oidc);
+    cfg.providers.scim.enabled = true;
+    cfg.providers.scim.static_bearer_token = Some(Zeroizing::new("initial-scim-token".into()));
+    let auth = Authority::new(test_tables(), cfg).await?;
+
+    let concurrent_snapshot = ExternalAuthRuntimeConfig {
+        config: ExternalAuthConfig {
+            oidc: contracts::ops::OidcExternalAuthConfig {
+                enabled: true,
+                preset: OidcPreset::Okta,
+                issuer_url: "https://idp-b.example.test".into(),
+                client_id: "client-b".into(),
+                client_secret_masked: Some("****9999".into()),
+                admin_claim: "groups".into(),
+                admin_value: "admins".into(),
+            },
+            saml: Default::default(),
+            scim: contracts::ops::ScimExternalAuthConfig {
+                enabled: false,
+                token_masked: Some("****9999".into()),
+                scim_endpoint: Some(format!("{origin}/scim/v2")),
+            },
+            workload_oidc_issuers: Vec::new(),
+            updated_at_ms: 999_999,
+        },
+        oidc_client_secret: Some(SecretString::new("concurrent-oidc-secret-9999")),
+        scim_static_bearer_token: Some(SecretString::new("concurrent-scim-token-9999")),
+    };
+
+    let backend = Arc::new(ConcurrentWriteAfterUpsertBackend {
+        inner: InMemoryAuthConfigBackend::new(ExternalAuthConfig::default()),
+        inject_after_upsert: parking_lot::Mutex::new(Some(concurrent_snapshot.clone())),
+    });
+    let svc = ConsoleAuthService::with_backend(auth.clone(), backend.clone(), origin, false);
+
+    // Console A saves a config that keeps SCIM enabled and uses idp-a/client-a, while
+    // another Console commits `concurrent_snapshot` (disabling SCIM and updating OIDC +
+    // credentials) between `upsert_config` and the post-save `get_runtime_config` read.
+    let saved = svc
+        .upsert_config(ExternalAuthUpsertReq {
+            oidc: contracts::ops::OidcExternalAuthUpsertReq {
+                enabled: true,
+                preset: OidcPreset::Okta,
+                issuer_url: "https://idp-a.example.test".into(),
+                client_id: "client-a".into(),
+                client_secret: None,
+                admin_claim: "groups".into(),
+                admin_value: "admins".into(),
+            },
+            scim: contracts::ops::ScimExternalAuthUpsertReq { enabled: true },
+            ..Default::default()
+        })
+        .await?;
+
+    // Returned config and active Authority state must both come from `concurrent_snapshot`.
+    assert!(!saved.scim.enabled);
+    assert_eq!(saved.oidc.issuer_url, "https://idp-b.example.test");
+    assert_eq!(saved.oidc.client_id, "client-b");
+    assert_eq!(saved.updated_at_ms, 999_999);
+
+    let active = auth.active_external_auth();
+    assert!(
+        !active.scim.enabled,
+        "Console must not keep serving stale enabled SCIM from the earlier request"
+    );
+    assert_eq!(
+        active
+            .scim
+            .static_bearer_token
+            .as_deref()
+            .map(String::as_str),
+        Some("concurrent-scim-token-9999")
+    );
+    let active_oidc = active.oidc.as_ref().expect("OIDC should be active");
+    assert_eq!(active_oidc.issuer, "https://idp-b.example.test");
+    assert_eq!(active_oidc.client_id, "client-b");
+    assert_eq!(
+        active_oidc.client_secret.as_deref().map(String::as_str),
+        Some("concurrent-oidc-secret-9999")
+    );
+    assert_eq!(
+        svc.secrets.oidc_secret().as_deref().map(String::as_str),
+        Some("concurrent-oidc-secret-9999")
+    );
+    assert_eq!(
+        svc.secrets.scim_token().as_deref().map(String::as_str),
+        Some("concurrent-scim-token-9999")
+    );
+
+    // `last_synced` matches `concurrent_snapshot`, so a follow-up sync is a clean no-op
+    // while Authority is already converged to the disabled-SCIM authoritative snapshot.
+    assert!(!svc.sync_from_backend().await?);
+    assert!(!auth.active_external_auth().scim.enabled);
+
+    // A subsequent Controller update (re-enabling SCIM) is still picked up on the next sync.
+    let mut later_snapshot = concurrent_snapshot;
+    later_snapshot.config.scim.enabled = true;
+    later_snapshot.config.updated_at_ms = 1_000_001;
+    backend.inner.set_runtime(later_snapshot);
+    assert!(svc.sync_from_backend().await?);
+    assert!(auth.active_external_auth().scim.enabled);
     Ok(())
 }

@@ -2196,14 +2196,20 @@ impl TlsClusterHarness {
                         }
                     }
                     "/v1/ctrl/ops/auth/upsert" => {
-                        let up: contracts::ops::ExternalAuthUpsertReq = js(&req.body);
+                        let up: contracts::ops::ControllerExternalAuthUpsertReq = js(&req.body);
                         let mut g = auth_cfg.lock().unwrap();
+                        let bootstrap = up.bootstrap_secrets.as_ref();
                         let next_secret = up
                             .oidc
                             .client_secret
                             .clone()
                             .filter(|s| !s.expose_secret().is_empty())
-                            .or_else(|| g.oidc_client_secret.clone());
+                            .or_else(|| g.oidc_client_secret.clone())
+                            .or_else(|| {
+                                bootstrap
+                                    .and_then(|b| b.oidc_client_secret.clone())
+                                    .filter(|s| !s.expose_secret().is_empty())
+                            });
                         let secret_masked = next_secret
                             .as_ref()
                             .map(|s| contracts::events::mask_secret(s.expose_secret()));
@@ -2222,9 +2228,18 @@ impl TlsClusterHarness {
                             sp_entity_id: up.saml.sp_entity_id.clone(),
                             acs_url: None,
                         };
+                        let next_scim_token = g.scim_static_bearer_token.clone().or_else(|| {
+                            bootstrap
+                                .and_then(|b| b.scim_static_bearer_token.clone())
+                                .filter(|s| !s.expose_secret().is_empty())
+                        });
+                        let scim_masked = next_scim_token
+                            .as_ref()
+                            .map(|s| contracts::events::mask_secret(s.expose_secret()))
+                            .or_else(|| g.config.scim.token_masked.clone());
                         let scim = contracts::ops::ScimExternalAuthConfig {
                             enabled: up.scim.enabled,
-                            token_masked: g.config.scim.token_masked.clone(),
+                            token_masked: scim_masked,
                             scim_endpoint: None,
                         };
                         let cfg = contracts::ops::ExternalAuthConfig {
@@ -2240,6 +2255,7 @@ impl TlsClusterHarness {
                         };
                         g.config = cfg.clone();
                         g.oidc_client_secret = next_secret;
+                        g.scim_static_bearer_token = next_scim_token;
                         ok(&cfg)
                     }
                     "/v1/ctrl/ops/auth/scim/rotate" => {

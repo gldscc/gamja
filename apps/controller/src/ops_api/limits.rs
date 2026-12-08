@@ -17,7 +17,7 @@ use crate::{
     ops_telemetry,
     svc::ops as ops_svc,
 };
-use contracts::ops::{ExternalAuthUpsertReq, IlmPolicy, SnapshotSchedule, TenantQuota};
+use contracts::ops::{ControllerExternalAuthUpsertReq, IlmPolicy, SnapshotSchedule, TenantQuota};
 use std::sync::Arc;
 use transport::{
     ControllerHttpRequest, ControllerHttpResponse,
@@ -227,7 +227,7 @@ pub(super) async fn handle_ops_auth_routes(
                 req,
                 OPS_ADMIN_ROLES,
                 "external auth upsert worker failed",
-                move |peer, body: ExternalAuthUpsertReq| {
+                move |peer, body: ControllerExternalAuthUpsertReq| {
                     handle_upsert_external_auth(&consensus, peer, body)
                 },
             )

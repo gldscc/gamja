@@ -3,7 +3,8 @@
 
 use crate::shared::{controller_unavailable, proxy_transport::ProxyTransport};
 use contracts::ops::{
-    ExternalAuthConfig, ExternalAuthRuntimeConfig, ExternalAuthUpsertReq, ScimRotateTokenResp,
+    ControllerExternalAuthUpsertReq, ExternalAuthConfig, ExternalAuthRuntimeConfig,
+    ScimRotateTokenResp,
 };
 use model::{Result, cache::ShardedCache};
 use std::{future::Future, pin::Pin};
@@ -18,8 +19,7 @@ pub trait AuthConfigBackend: Send + Sync {
     fn get_runtime_config(&self) -> AuthConfigFuture<'_, ExternalAuthRuntimeConfig>;
     fn upsert_config(
         &self,
-        req: ExternalAuthUpsertReq,
-        effective_secret: Option<Zeroizing<String>>,
+        req: ControllerExternalAuthUpsertReq,
     ) -> AuthConfigFuture<'_, ExternalAuthConfig>;
     fn rotate_scim_token(&self) -> AuthConfigFuture<'_, ScimRotateTokenResp>;
 }
@@ -58,8 +58,7 @@ impl AuthConfigBackend for ControllerAuthConfigBackend {
 
     fn upsert_config(
         &self,
-        req: ExternalAuthUpsertReq,
-        _effective_secret: Option<Zeroizing<String>>,
+        req: ControllerExternalAuthUpsertReq,
     ) -> AuthConfigFuture<'_, ExternalAuthConfig> {
         let ctrl = self.controller.clone();
         Box::pin(async move {
@@ -96,8 +95,7 @@ impl AuthConfigBackend for UnavailableAuthConfigBackend {
 
     fn upsert_config(
         &self,
-        _req: ExternalAuthUpsertReq,
-        _effective_secret: Option<Zeroizing<String>>,
+        _req: ControllerExternalAuthUpsertReq,
     ) -> AuthConfigFuture<'_, ExternalAuthConfig> {
         Box::pin(async { Err(controller_unavailable()) })
     }

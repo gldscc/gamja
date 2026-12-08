@@ -9,8 +9,8 @@ use contracts::{
         OutboxEventRecord, OutboxReplayRequest,
     },
     ops::{
-        ClusterTelemetrySummary, DoctorReport, ExternalAuthConfig, ExternalAuthRuntimeConfig,
-        ExternalAuthUpsertReq, IlmPolicy, PreflightReport, RollupWindow, ScimRotateTokenResp,
+        ClusterTelemetrySummary, ControllerExternalAuthUpsertReq, DoctorReport, ExternalAuthConfig,
+        ExternalAuthRuntimeConfig, IlmPolicy, PreflightReport, RollupWindow, ScimRotateTokenResp,
         SnapshotSchedule, TenantQuota, TopologyPlanReport, UpgradePlanReport, UpgradeVerifyReport,
     },
 };
@@ -283,7 +283,7 @@ impl ControllerClient {
 
     pub fn upsert_external_auth(
         &self,
-        request: &ExternalAuthUpsertReq,
+        request: &ControllerExternalAuthUpsertReq,
     ) -> Result<ExternalAuthConfig> {
         request.validate()?;
         self.post_json("/v1/ctrl/ops/auth/upsert", request, None)
