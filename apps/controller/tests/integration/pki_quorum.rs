@@ -1,7 +1,7 @@
 #![allow(clippy::disallowed_methods)]
 use super::common::{
     MockAgentAdmin, audit_verified, build_single_node_cluster, build_three_node_cluster, de,
-    enroll_peer, free_port, group_id, http_get_plain, mk_admin, mk_agent_record, mk_group, rep_u16,
+    enroll_peer, group_id, http_get_plain, mk_admin, mk_agent_record, mk_group, rep_u16,
     replica_id, sample_agent_status, sample_heartbeat, start_three_nodes, wait_for_leader,
     watch_req,
 };
@@ -93,8 +93,8 @@ fn pki_enroll_mitm_replay_renewal_bootstrap_and_direct_bypass() -> Result<()> {
             && matches!(enroll(&rev, "gw-rev"), Err(Error::Unauthorized))
     );
 
-    let bind = SocketAddr::from((Ipv4Addr::LOCALHOST, free_port()));
-    let mock = MockAgentAdmin::new(replica_id(9), "agent-pki-1", &bind.to_string());
+    let bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+    let mock = MockAgentAdmin::new(replica_id(9), "agent-pki-1", "127.0.0.1:0");
     let srv = start_multiplex_tls(
         ServerConfig::mtls(bind),
         MultiplexServices::default().with_agent_admin(mock.clone()),
@@ -260,10 +260,9 @@ fn pki_enroll_mitm_replay_renewal_bootstrap_and_direct_bypass() -> Result<()> {
     let (dc_cert, dc_key) = issue_direct(101, pki::PeerRole::CliAdmin, "direct-cli-1")?;
     let direct_tls_dir = dir.path().join("direct-client-tls");
     write_pki_files_atomic(&direct_tls_dir, &ca_pem, &dc_cert, &dc_key)?;
-    let dp = free_port();
-    let md = MockAgentAdmin::new(replica_id(44), "direct-agent-1", &format!("127.0.0.1:{dp}"));
+    let md = MockAgentAdmin::new(replica_id(44), "direct-agent-1", "127.0.0.1:0");
     let ds = start_multiplex_tls(
-        ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, dp))),
+        ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
         MultiplexServices::default().with_agent_admin(md.clone()),
         &ds_cert,
         &ds_key,
@@ -291,8 +290,8 @@ fn pki_enroll_mitm_replay_renewal_bootstrap_and_direct_bypass() -> Result<()> {
 fn three_node_group_commit_follower_reads_failover_under_3s_and_two_down_fails_closed() -> Result<()>
 {
     let dir = tempfile::tempdir()?;
-    let (configs, init) = build_three_node_cluster(dir.path(), "ha-quorum-cluster")?;
-    let (mut nodes, ldr, seeds, fseeds) = start_three_nodes(&configs)?;
+    let (configs, listeners, init) = build_three_node_cluster(dir.path(), "ha-quorum-cluster")?;
+    let (mut nodes, ldr, seeds, fseeds) = start_three_nodes(&configs, listeners)?;
     let (fol, admin) = ((ldr + 1) % 3, mk_admin(fseeds.clone(), &init)?);
 
     // 1. Concurrent group commit (12 writers -> <=3 WAL fsyncs) + Table creation + 3-node follower reads.

@@ -42,8 +42,8 @@ use model::{Error, Result};
 use std::{ffi::OsString, net::SocketAddr, path::Path, sync::Arc, time::Duration};
 use store::ControllerStore;
 use transport::{
-    ControllerClient, MetricsServerHandle, MetricsSnapshot, MultiplexServices, ServerConfig,
-    ServerHandle, control, control::Client, control::Request, start_controller_tls,
+    ControllerClient, MetricsServerHandle, MetricsSnapshot, MultiplexServices, PreboundListener,
+    ServerConfig, ServerHandle, control, control::Client, control::Request, start_controller_tls,
     start_metrics_server,
 };
 
@@ -63,6 +63,13 @@ impl ControllerNode {
     /// Start a live `gamja-controller` node (`r=1` or `r=3/5/7`) with `:7443` mTLS listener,
     /// `/v1/repl/quorum/*` replication, `/v1/ctrl/*` API, and optional `:9090` probes/metrics.
     pub fn start(config: ControllerConfig) -> Result<Self> {
+        Self::start_with_listener(config, None)
+    }
+
+    pub fn start_with_listener(
+        config: ControllerConfig,
+        prebound_listener: Option<PreboundListener>,
+    ) -> Result<Self> {
         config.validate()?;
         let _ = ensure_single_node_pki(&config)?;
         let pki_dir = config.pki_dir();
@@ -94,6 +101,7 @@ impl ControllerNode {
         )?;
 
         let mut server_cfg = ServerConfig::mtls(config.bind);
+        server_cfg.prebound_listener = prebound_listener;
         server_cfg.max_connections = 128;
         server_cfg.max_workers = 8;
         server_cfg.request_timeout = Duration::from_secs(20);
@@ -154,27 +162,21 @@ impl ControllerNode {
     pub fn advertise_addr(&self) -> &str {
         &self.config.advertise_addr
     }
-
     pub fn metrics_address(&self) -> Option<SocketAddr> {
         self.metrics.as_ref().map(MetricsServerHandle::address)
     }
-
     pub fn role(&self) -> ConsensusRole {
         self.consensus.role()
     }
-
     pub fn is_leader(&self) -> bool {
         self.consensus.is_leader()
     }
-
     pub fn has_active_quorum(&self) -> bool {
         self.consensus.has_active_quorum()
     }
-
     pub fn store(&self) -> &Arc<ControllerStore> {
         &self.store
     }
-
     pub fn consensus(&self) -> &Arc<ConsensusEngine> {
         &self.consensus
     }

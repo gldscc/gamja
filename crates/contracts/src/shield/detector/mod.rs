@@ -154,6 +154,14 @@ impl ShieldDetector {
         self.suspected_alerts_total.load(Ordering::Relaxed)
     }
 
+    /// Number of active `(principal, bucket)` sliding-window slots currently claimed.
+    pub fn active_slot_count(&self) -> usize {
+        self.slots
+            .iter()
+            .filter(|slot| slot.tag.load(Ordering::Relaxed) != 0)
+            .count()
+    }
+
     /// Record an object deletion in the `(principal, bucket)` sliding window.
     ///
     /// Performs zero heap allocations and zero mutex acquisitions on normal paths.
@@ -184,18 +192,19 @@ impl ShieldDetector {
         }
 
         let is_ransom_note = is_ransom_note_key(obs.key);
-        let is_ext_mutated = is_ransomware_extension(obs.key);
-        if !is_ransom_note && is_precompressed_format(obs.key, obs.magic) {
-            return None;
-        }
-
         let floor_ppm = u128::from(self.ratio_floor_ppm.load(Ordering::Relaxed));
         let clamped_compressed = obs.compressed_bytes.min(obs.raw_bytes);
         let is_high_entropy = u128::from(clamped_compressed).saturating_mul(PPM_SCALE)
             >= u128::from(obs.raw_bytes).saturating_mul(floor_ppm);
-        if (!is_ransom_note && !is_high_entropy)
-            || (!obs.is_overwrite_or_delete && !is_ransom_note && !is_ext_mutated)
-        {
+        if !is_ransom_note && !is_high_entropy {
+            return None;
+        }
+
+        let is_ext_mutated = is_ransomware_extension(obs.key);
+        if !is_ransom_note && is_precompressed_format(obs.key, obs.magic) {
+            return None;
+        }
+        if !obs.is_overwrite_or_delete && !is_ransom_note && !is_ext_mutated {
             return None;
         }
 
