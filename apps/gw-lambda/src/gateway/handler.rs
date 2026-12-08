@@ -1,5 +1,5 @@
 use super::service::GatewayService;
-use crate::{LambdaGatewayConfig, auth_sigv4};
+use crate::{LambdaGatewayConfig, auth_sigv4, s3_code::S3CodeClient};
 use auth::sigv4::SigV4Request;
 use bytes::Bytes;
 use function::{
@@ -29,6 +29,7 @@ const MIN_BODY_BUDGET_BYTES: usize = 128 * 1024 * 1024;
 pub struct LambdaGatewayApp {
     service: Arc<GatewayService>,
     verifier: GatewaySigV4Authorizer,
+    s3_client: S3CodeClient,
     active: Arc<Semaphore>,
     max_active_requests: u32,
     request_timeout: Duration,
@@ -40,20 +41,27 @@ impl LambdaGatewayApp {
         service: Arc<GatewayService>,
         verifier: GatewaySigV4Authorizer,
         config: &LambdaGatewayConfig,
-    ) -> Arc<Self> {
-        Arc::new(Self {
+    ) -> Result<Arc<Self>> {
+        let request_timeout = Duration::from_secs(config.request_timeout_seconds);
+        let s3_client = S3CodeClient::new(
+            config.region.clone(),
+            config.internal_gateways.s3_endpoint.as_deref(),
+            request_timeout,
+        )?;
+        Ok(Arc::new(Self {
             service,
             verifier,
+            s3_client,
             active: Arc::new(Semaphore::new(config.max_active_requests)),
             max_active_requests: config.max_active_requests as u32,
-            request_timeout: Duration::from_secs(config.request_timeout_seconds),
+            request_timeout,
             body_budget: Arc::new(Semaphore::new(
                 config
                     .max_body_bytes
                     .max(MIN_BODY_BUDGET_BYTES)
                     .div_ceil(BODY_PERMIT_BYTES),
             )),
-        })
+        }))
     }
 
     pub(super) async fn drain(&self, remaining: Duration) -> Result<()> {
@@ -199,9 +207,14 @@ impl LambdaGatewayApp {
                 return LambdaHttpResponse::error(&auth_sigv4::map_error(error), &req.request_id);
             }
         };
-        dispatch(&self.service, &req, session.namespace(), |route| {
-            auth_sigv4::authorize(&self.verifier, &session, route, transport)
-        })
+        let s3_fetcher = self.s3_client.for_session(&session);
+        dispatch(
+            &self.service,
+            &req,
+            session.namespace(),
+            s3_fetcher,
+            |route| auth_sigv4::authorize(&self.verifier, &session, route, transport),
+        )
         .await
     }
 }

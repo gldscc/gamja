@@ -9,7 +9,7 @@ use super::{
     },
 };
 use crate::{
-    ports::{CodeBundleStore, FunctionMetadataStore, FunctionRuntime},
+    ports::{CodeBundleStore, FunctionMetadataStore, FunctionRuntime, S3CodeFetcher},
     service::{InvokeOutput, LambdaService},
 };
 use http::{HeaderValue, StatusCode};
@@ -22,6 +22,7 @@ use std::{future::Future, sync::Arc};
 pub async fn execute<M, C, R>(
     service: &Arc<LambdaService<M, C, R>>,
     classified: ClassifiedLambdaRequest,
+    s3_fetcher: Option<Arc<dyn S3CodeFetcher>>,
 ) -> LambdaHttpResponse
 where
     M: FunctionMetadataStore,
@@ -42,11 +43,11 @@ where
         )))
     } else if route.is_mutation() {
         let service = Arc::clone(service);
-        tokio::spawn(async move { run_route(&service, &namespace, route).await })
+        tokio::spawn(async move { run_route(&service, &namespace, route, s3_fetcher).await })
             .await
             .unwrap_or_else(|e| Err(LambdaError::Service(format!("Lambda mutation task: {e}"))))
     } else {
-        run_route(service, &namespace, route).await
+        run_route(service, &namespace, route, s3_fetcher).await
     };
     match result {
         Ok(response) => response.with_request_id(&request_id),
@@ -59,6 +60,7 @@ pub async fn dispatch<M, C, R, A, F>(
     service: &Arc<LambdaService<M, C, R>>,
     req: &LambdaHttpRequest,
     namespace: &str,
+    s3_fetcher: Option<Arc<dyn S3CodeFetcher>>,
     authorize: A,
 ) -> LambdaHttpResponse
 where
@@ -73,7 +75,7 @@ where
         Err(error) => return LambdaHttpResponse::error(&error, &req.request_id),
     };
     match authorize(classified.authorization().clone()).await {
-        Ok(()) => execute(service, classified).await,
+        Ok(()) => execute(service, classified, s3_fetcher).await,
         Err(error) => LambdaHttpResponse::error(&error, &req.request_id),
     }
 }
@@ -82,6 +84,7 @@ async fn run_route<M, C, R>(
     service: &LambdaService<M, C, R>,
     ns: &str,
     route: LambdaRoute,
+    s3_fetcher: Option<Arc<dyn S3CodeFetcher>>,
 ) -> LambdaResult<LambdaHttpResponse>
 where
     M: FunctionMetadataStore,
@@ -96,10 +99,13 @@ where
         LambdaRoute::CreateFunction {
             name,
             role,
+            code_source,
             request,
         } => Response::json(
             CREATED,
-            &service.create_function(ns, name, role, *request).await?,
+            &service
+                .create_function(ns, name, role, code_source, *request, s3_fetcher.as_deref())
+                .await?,
         ),
         LambdaRoute::ListFunctions(page) => {
             Response::json(OK, &service.list_functions(ns, page).await?)
@@ -110,9 +116,16 @@ where
         LambdaRoute::GetFunctionConfiguration(target) => {
             Response::json(OK, &service.get_function_configuration(ns, &target).await?)
         }
-        LambdaRoute::UpdateFunctionCode { name, request } => {
-            Response::json(OK, &service.update_function_code(ns, &name, request).await?)
-        }
+        LambdaRoute::UpdateFunctionCode {
+            name,
+            code_source,
+            request,
+        } => Response::json(
+            OK,
+            &service
+                .update_function_code(ns, &name, code_source, request, s3_fetcher.as_deref())
+                .await?,
+        ),
         LambdaRoute::UpdateFunctionConfiguration { name, request } => Response::json(
             OK,
             &service

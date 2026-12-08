@@ -1,0 +1,193 @@
+//! Streaming HTTP `S3CodeFetcher` adapter targeting `gw-s3` (`internal_gateways.s3_endpoint`).
+
+use async_trait::async_trait;
+use auth::sigv4::{SigV4Credentials, sha256_hex, sign_v4};
+use bytes::Bytes;
+use contracts::{SecretString, headers::amz};
+use function::{LambdaError, LambdaResult, ports::S3CodeFetcher, runtime::parse_internal_endpoint};
+use gateway_kit::sigv4::VerifiedSigV4Session;
+use http::{
+    HeaderMap, HeaderName, HeaderValue, Method, StatusCode,
+    header::{AUTHORIZATION, HOST},
+};
+use model::{Error, Result, encoding::uri_encode};
+use std::{sync::Arc, time::Duration};
+use transport::http_client::{
+    HttpClient, HttpClientConfig, HttpClientError, HttpRequest, ParsedUrl,
+};
+
+/// Shared `gw-s3` HTTP client factory bound to `internal_gateways.s3_endpoint`.
+#[derive(Clone)]
+pub(crate) struct S3CodeClient {
+    region: String,
+    endpoint: Option<ParsedUrl>,
+    client: HttpClient,
+    timeout: Duration,
+}
+
+impl S3CodeClient {
+    pub(crate) fn new(
+        region: String,
+        s3_endpoint: Option<&str>,
+        timeout: Duration,
+    ) -> Result<Self> {
+        let endpoint = s3_endpoint
+            .map(|url| {
+                parse_internal_endpoint(url)
+                    .map_err(|e| Error::InvalidArgument(e.detail().to_owned().into()))
+            })
+            .transpose()?;
+        let client = HttpClient::new(HttpClientConfig::default())?;
+        Ok(Self {
+            region,
+            endpoint,
+            client,
+            timeout,
+        })
+    }
+
+    /// Bind a per-request fetcher signed with the verified caller's SigV4 credentials.
+    pub(crate) fn for_session(
+        &self,
+        session: &VerifiedSigV4Session,
+    ) -> Option<Arc<dyn S3CodeFetcher>> {
+        let endpoint = self.endpoint.clone()?;
+        Some(Arc::new(GatewayS3CodeFetcher {
+            region: self.region.clone(),
+            endpoint,
+            client: self.client.clone(),
+            timeout: self.timeout,
+            access_key: session.access_key.clone(),
+            secret_key: session.session.credential.secret_key.clone(),
+            session_token: session.session.credential.session_token.clone(),
+        }))
+    }
+}
+
+struct GatewayS3CodeFetcher {
+    region: String,
+    endpoint: ParsedUrl,
+    client: HttpClient,
+    timeout: Duration,
+    access_key: String,
+    secret_key: SecretString,
+    session_token: Option<String>,
+}
+
+#[async_trait]
+impl S3CodeFetcher for GatewayS3CodeFetcher {
+    async fn fetch_zip(
+        &self,
+        _namespace: &str,
+        bucket: &str,
+        key: &str,
+        max_bytes: usize,
+    ) -> LambdaResult<Bytes> {
+        let path = encode_s3_path(bucket, key);
+        let url = format!("{}{}", self.endpoint.origin, path);
+        let headers = self.signed_get_headers(&path)?;
+        let response = self
+            .client
+            .send(HttpRequest {
+                method: Method::GET,
+                url,
+                headers,
+                body: Bytes::new(),
+                timeout: Some(self.timeout),
+                max_response_bytes: Some(max_bytes),
+            })
+            .await
+            .map_err(|err| map_http_error(err, max_bytes))?;
+
+        match response.status {
+            StatusCode::OK => Ok(response.body),
+            StatusCode::NOT_FOUND => Err(LambdaError::invalid(format!(
+                "Error occurred while GetObject. S3 Error Code: NoSuchKey. Object s3://{bucket}/{key} was not found"
+            ))),
+            StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED => Err(LambdaError::AccessDenied(
+                format!("Access denied reading function code from s3://{bucket}/{key}"),
+            )),
+            status => Err(LambdaError::Service(format!(
+                "S3 gateway returned status {} while fetching s3://{bucket}/{key}",
+                status.as_u16()
+            ))),
+        }
+    }
+}
+
+impl GatewayS3CodeFetcher {
+    fn signed_get_headers(&self, path: &str) -> LambdaResult<HeaderMap> {
+        let date = model::time::format_amz_date(model::time::now_secs());
+        let payload_hash = sha256_hex(&[]);
+        let mut signed = vec![
+            (HOST.as_str(), self.endpoint.authority.as_str()),
+            (amz::DATE, date.as_str()),
+            (amz::CONTENT_SHA256, payload_hash.as_str()),
+        ];
+        if let Some(token) = self.session_token.as_deref() {
+            signed.push((amz::SECURITY_TOKEN, token));
+        }
+        let signature = sign_v4(
+            SigV4Credentials {
+                access_key: &self.access_key,
+                secret_key: self.secret_key.expose_secret(),
+                region: &self.region,
+                service: "s3",
+            },
+            Method::GET.as_str(),
+            path,
+            "",
+            &signed,
+            &date,
+            &payload_hash,
+        );
+        let mut headers = HeaderMap::new();
+        for (name, value) in signed
+            .into_iter()
+            .chain([(AUTHORIZATION.as_str(), signature.as_str())])
+        {
+            headers.insert(
+                HeaderName::from_static(name),
+                HeaderValue::from_str(value)
+                    .map_err(|_| LambdaError::Service("invalid S3 signing header".into()))?,
+            );
+        }
+        Ok(headers)
+    }
+}
+
+fn encode_s3_path(bucket: &str, key: &str) -> String {
+    let mut path = String::with_capacity(bucket.len() + key.len() + 2);
+    path.push('/');
+    path.push_str(bucket);
+    path.push('/');
+    for (idx, segment) in key.split('/').enumerate() {
+        if idx > 0 {
+            path.push('/');
+        }
+        path.push_str(&uri_encode(segment.as_bytes()));
+    }
+    path
+}
+
+fn map_http_error(err: HttpClientError, max_bytes: usize) -> LambdaError {
+    match err {
+        HttpClientError::BodyTooLarge(_) => LambdaError::RequestTooLarge(format!(
+            "Zipped size must be smaller than {max_bytes} bytes"
+        )),
+        other => LambdaError::Service(format!("failed to fetch function code from S3: {other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::encode_s3_path;
+
+    #[test]
+    fn encodes_s3_key_segments_preserving_slashes() {
+        assert_eq!(
+            encode_s3_path("my-bucket", "releases/v1/my fn+1.zip"),
+            "/my-bucket/releases/v1/my%20fn%2B1.zip"
+        );
+    }
+}

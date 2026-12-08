@@ -13,8 +13,9 @@ use super::{
         UpdateFunctionEventInvokeConfigRequest,
     },
     validation::{
-        FunctionTarget, Qualifier, function_arn, parse_function_target, parse_max_items,
-        validate_alias_name, validate_function_name, validate_role_arn,
+        CodeSource, FunctionTarget, Qualifier, function_arn, parse_function_target,
+        parse_max_items, validate_alias_name, validate_code_source, validate_function_name,
+        validate_role_arn,
     },
     wire::{
         LambdaHttpRequest, Query, X_AMZ_CLIENT_CONTEXT, X_AMZ_INVOCATION_TYPE, X_AMZ_LOG_TYPE,
@@ -28,6 +29,8 @@ use model::encoding::percent_decode_utf8;
 
 /// IAM action checked against the role handed to a function.
 pub const PASS_ROLE_ACTION: &str = "iam:PassRole";
+/// IAM action checked against the caller when loading function code from S3.
+pub const S3_GET_OBJECT_ACTION: &str = "s3:GetObject";
 /// `iam:PassedToService` value, and the service principal that assumes execution roles.
 pub const LAMBDA_SERVICE_PRINCIPAL: &str = "lambda.amazonaws.com";
 
@@ -43,6 +46,9 @@ pub struct RouteAuthorization {
     /// Role also requiring [`PASS_ROLE_ACTION`] with `iam:PassedToService` set to
     /// [`LAMBDA_SERVICE_PRINCIPAL`].
     pub pass_role_arn: Option<String>,
+    /// S3 object ARN (`arn:aws:s3:::{bucket}/{key}`) requiring [`S3_GET_OBJECT_ACTION`] on the
+    /// caller session when loading function code from S3.
+    pub s3_code_arn: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -56,6 +62,7 @@ pub enum LambdaRoute {
     CreateFunction {
         name: String,
         role: String,
+        code_source: CodeSource,
         request: Box<CreateFunctionRequest>,
     },
     ListFunctions(ListPage<String>),
@@ -63,6 +70,7 @@ pub enum LambdaRoute {
     GetFunctionConfiguration(FunctionTarget),
     UpdateFunctionCode {
         name: String,
+        code_source: CodeSource,
         request: UpdateFunctionCodeRequest,
     },
     UpdateFunctionConfiguration {
@@ -208,31 +216,32 @@ pub fn classify_request(
         region,
         namespace,
     };
-    let (action, resource_arn, pass_role_arn, route) =
-        if let Some(segments) = decode_segments(path, FUNCTIONS_PREFIX)? {
-            parser.function_route(&segments)?
-        } else if let Some(segments) = decode_segments(path, EVENT_INVOKE_FUNCTIONS_PREFIX)? {
-            parser.event_invoke_config_route(&segments)?
-        } else if let Some(segments) = decode_segments(path, TAGS_PREFIX)? {
-            parser.tag_route(&segments)?
-        } else {
-            return Err(unknown_operation());
-        };
+    let (authorization, route) = if let Some(segments) = decode_segments(path, FUNCTIONS_PREFIX)? {
+        parser.function_route(&segments)?
+    } else if let Some(segments) = decode_segments(path, EVENT_INVOKE_FUNCTIONS_PREFIX)? {
+        parser.event_invoke_config_route(&segments)?
+    } else if let Some(segments) = decode_segments(path, TAGS_PREFIX)? {
+        parser.tag_route(&segments)?
+    } else {
+        return Err(unknown_operation());
+    };
     Ok(ClassifiedLambdaRequest {
         request_id: req.request_id.clone(),
         namespace: namespace.to_owned(),
         body_len: req.body.len(),
-        authorization: RouteAuthorization {
-            action,
-            resource_arn,
-            pass_role_arn,
-        },
+        authorization,
         route,
     })
 }
 
-/// Action, resource ARN, passed role ARN, and route.
-type ParsedRoute = (&'static str, String, Option<String>, LambdaRoute);
+type ParsedRoute = (RouteAuthorization, LambdaRoute);
+
+fn s3_code_arn(source: &CodeSource) -> Option<String> {
+    match source {
+        CodeSource::ZipFile(_) => None,
+        CodeSource::S3Object { bucket, key } => Some(format!("arn:aws:s3:::{bucket}/{key}")),
+    }
+}
 
 fn unknown_operation() -> LambdaError {
     LambdaError::ResourceNotFound("Unknown Lambda API operation".into())
@@ -276,9 +285,12 @@ impl RouteParser<'_> {
                 }
                 let page = self.page(|m| validate_function_name(m).map(|()| m.to_owned()))?;
                 Ok((
-                    action::LIST_FUNCTIONS,
-                    self.arn("*", None),
-                    None,
+                    RouteAuthorization {
+                        action: action::LIST_FUNCTIONS,
+                        resource_arn: self.arn("*", None),
+                        pass_role_arn: None,
+                        s3_code_arn: None,
+                    },
                     LambdaRoute::ListFunctions(page),
                 ))
             }
@@ -297,21 +309,17 @@ impl RouteParser<'_> {
                     validate_role_arn(role, self.namespace)?;
                 }
                 let role = request.role.clone();
-                let (action, arn, _, route) =
+                let (mut authz, route) =
                     self.unqualified(action::UPDATE_FUNCTION_CONFIGURATION, name, |name| {
                         LambdaRoute::UpdateFunctionConfiguration {
                             name,
                             request: Box::new(request),
                         }
                     })?;
-                Ok((action, arn, role, route))
+                authz.pass_role_arn = role;
+                Ok((authz, route))
             }
-            ("PUT", [name, "code"]) => {
-                let request = parse_body(&self.req.body)?;
-                self.unqualified(action::UPDATE_FUNCTION_CODE, name, |name| {
-                    LambdaRoute::UpdateFunctionCode { name, request }
-                })
-            }
+            ("PUT", [name, "code"]) => self.update_function_code(name),
             ("POST", [name, "versions"]) => {
                 let request = parse_body(&self.req.body)?;
                 self.unqualified(action::PUBLISH_VERSION, name, |name| {
@@ -449,24 +457,55 @@ impl RouteParser<'_> {
     }
 
     fn create_function(&self) -> LambdaResult<ParsedRoute> {
-        let request: CreateFunctionRequest = parse_body(&self.req.body)?;
+        let mut request: CreateFunctionRequest = parse_body(&self.req.body)?;
         let raw_name = request
             .function_name
             .as_deref()
             .ok_or_else(|| missing_member("functionName"))?;
         let role = request.role.clone().ok_or_else(|| missing_member("role"))?;
         validate_role_arn(&role, self.namespace)?;
+        let code = request.code.take().ok_or_else(|| missing_member("code"))?;
+        let code_source = validate_code_source(
+            code.zip_file,
+            code.s3_bucket,
+            code.s3_key,
+            code.s3_object_version,
+        )?;
+        let s3_arn = s3_code_arn(&code_source);
         let pass_role = role.clone();
         let raw_name = raw_name.to_owned();
-        let (action, arn, _, route) =
-            self.unqualified(action::CREATE_FUNCTION, &raw_name, |name| {
-                LambdaRoute::CreateFunction {
+        let (mut authz, route) = self.unqualified(action::CREATE_FUNCTION, &raw_name, |name| {
+            LambdaRoute::CreateFunction {
+                name,
+                role,
+                code_source,
+                request: Box::new(request),
+            }
+        })?;
+        authz.pass_role_arn = Some(pass_role);
+        authz.s3_code_arn = s3_arn;
+        Ok((authz, route))
+    }
+
+    fn update_function_code(&self, raw_name: &str) -> LambdaResult<ParsedRoute> {
+        let mut request: UpdateFunctionCodeRequest = parse_body(&self.req.body)?;
+        let code_source = validate_code_source(
+            request.zip_file.take(),
+            request.s3_bucket.take(),
+            request.s3_key.take(),
+            request.s3_object_version.take(),
+        )?;
+        let s3_arn = s3_code_arn(&code_source);
+        let (mut authz, route) =
+            self.unqualified(action::UPDATE_FUNCTION_CODE, raw_name, |name| {
+                LambdaRoute::UpdateFunctionCode {
                     name,
-                    role,
-                    request: Box::new(request),
+                    code_source,
+                    request,
                 }
             })?;
-        Ok((action, arn, Some(pass_role), route))
+        authz.s3_code_arn = s3_arn;
+        Ok((authz, route))
     }
 
     fn invoke_input(&self) -> LambdaResult<InvokeInput> {
@@ -527,7 +566,15 @@ impl RouteParser<'_> {
             target.qualifier = Some(qualifier);
         }
         let arn = self.arn(&target.name, target.qualifier.as_ref());
-        Ok((action, arn, None, build(target)))
+        Ok((
+            RouteAuthorization {
+                action,
+                resource_arn: arn,
+                pass_role_arn: None,
+                s3_code_arn: None,
+            },
+            build(target),
+        ))
     }
 
     /// Route on the function as a whole; qualified references are rejected.
@@ -544,7 +591,15 @@ impl RouteParser<'_> {
             ));
         }
         let arn = self.arn(&target.name, None);
-        Ok((action, arn, None, build(target.name)))
+        Ok((
+            RouteAuthorization {
+                action,
+                resource_arn: arn,
+                pass_role_arn: None,
+                s3_code_arn: None,
+            },
+            build(target.name),
+        ))
     }
 
     fn page<M>(&self, parse: impl FnOnce(&str) -> LambdaResult<M>) -> LambdaResult<ListPage<M>> {

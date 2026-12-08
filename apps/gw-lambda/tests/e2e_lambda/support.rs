@@ -34,8 +34,22 @@ use http::{HeaderValue, Method, Response, StatusCode};
 use http_body_util::Full;
 use rawzip::ZipArchiveWriter;
 use serde_json::{Value, json};
-use std::{io::Write, net::SocketAddr, sync::Arc, time::Duration};
-use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
+use std::{
+    collections::HashMap,
+    io::Write,
+    net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+    sync::{RwLock, watch},
+    task::JoinHandle,
+};
 use transport::http_client::{HttpClient, HttpRequest, HttpResponse};
 
 pub const FUNCTIONS: &str = "/2015-03-31/functions";
@@ -69,6 +83,18 @@ impl Drop for Server {
 
 pub type S3DrainGate = (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
 
+#[derive(Clone)]
+pub enum MockS3Object {
+    Plaintext(Bytes),
+    SseKms { ciphertext: Bytes, key_byte: u8 },
+}
+
+#[derive(Default)]
+pub struct MockS3State {
+    objects: RwLock<HashMap<(String, String), MockS3Object>>,
+    get_requests: AtomicUsize,
+}
+
 pub struct Fixture {
     gateway: Server,
     _s3: Server,
@@ -78,6 +104,7 @@ pub struct Fixture {
     pub sqs_deliveries: Arc<parking_lot::Mutex<Vec<(String, Value)>>>,
     pub sqs_denied: Arc<parking_lot::Mutex<Vec<String>>>,
     pub async_queue: Arc<dyn AsyncInvocationQueue>,
+    s3_state: Arc<MockS3State>,
     client: HttpClient,
     key: StaticKeyCreated,
     table: Arc<MemTable>,
@@ -94,16 +121,57 @@ impl Drop for Fixture {
 
 impl Fixture {
     pub async fn start(pass_role: PassRole) -> Self {
+        Self::start_with_caller(pass_role, "root", None, &[], None).await
+    }
+
+    pub async fn start_with_s3_access(pass_role: PassRole, s3_resources: &[&str]) -> Self {
+        Self::start_with_caller(pass_role, "root", None, s3_resources, None).await
+    }
+
+    pub async fn start_with_custom_s3_endpoint(s3_resources: &[&str], s3_endpoint: String) -> Self {
+        Self::start_with_caller(
+            PassRole::Lambda,
+            "root",
+            None,
+            s3_resources,
+            Some(s3_endpoint),
+        )
+        .await
+    }
+
+    pub async fn start_in_namespace(
+        namespace: &str,
+        boundary_policy: Value,
+        s3_resources: &[&str],
+    ) -> Self {
+        Self::start_with_caller(
+            PassRole::Lambda,
+            namespace,
+            Some(boundary_policy),
+            s3_resources,
+            None,
+        )
+        .await
+    }
+
+    async fn start_with_caller(
+        pass_role: PassRole,
+        namespace: &str,
+        boundary_policy: Option<Value>,
+        s3_resources: &[&str],
+        s3_endpoint_override: Option<String>,
+    ) -> Self {
         let table = Arc::new(MemTable::new());
         let tables = PlatformTableClient::from_unified(table.clone());
         let mut auth_cfg = Config::new("http://127.0.0.1:8087").unwrap();
         auth_cfg.network.allow_insecure_loopback = true;
         auth_cfg.providers.bootstrap_admin_password = Some(PASSWORD.to_owned().into());
         let authority = Authority::new(tables.clone(), auth_cfg).await.unwrap();
-        setup_roles(&authority);
-        let key = caller_key(&authority, pass_role).await;
+        setup_roles(&authority, namespace, boundary_policy);
+        let key = caller_key(&authority, pass_role, namespace, s3_resources).await;
         let s3_gate = Arc::new(parking_lot::Mutex::new(None));
-        let s3 = mock_s3(authority.clone(), s3_gate.clone()).await;
+        let s3_state = Arc::new(MockS3State::default());
+        let s3 = mock_s3(authority.clone(), s3_gate.clone(), s3_state.clone()).await;
         let sqs_deliveries = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let sqs_denied = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let sqs_srv = mock_sqs(
@@ -117,7 +185,8 @@ impl Fixture {
         let mut config = LambdaGatewayConfig::default();
         config.runtime.max_isolates = 1;
         config.runtime.max_async_workers = 1;
-        config.internal_gateways.s3_endpoint = Some(format!("http://{}", s3.addr));
+        config.internal_gateways.s3_endpoint =
+            Some(s3_endpoint_override.unwrap_or_else(|| format!("http://{}", s3.addr)));
         config.internal_gateways.sqs_endpoint = Some(format!("http://{}", sqs_srv.addr));
         let objects = Arc::new(MemObjects::new());
         let metadata = PlatformFunctionMetadataStore::new(tables).unwrap();
@@ -149,7 +218,7 @@ impl Fixture {
             },
         );
         let verifier = GatewaySigV4Authorizer::new(REGION, &["lambda"], 300, Some(authority));
-        let app = LambdaGatewayApp::new(service, verifier, &config);
+        let app = LambdaGatewayApp::new(service, verifier, &config).unwrap();
         let (stop, stopping) = watch::channel(false);
         let task = tokio::spawn(serve_http(
             listener,
@@ -168,6 +237,7 @@ impl Fixture {
             sqs_deliveries,
             sqs_denied,
             async_queue,
+            s3_state,
             client: HttpClient::new(Default::default()).unwrap(),
             key,
             table,
@@ -177,6 +247,45 @@ impl Fixture {
 
     pub fn take_workers(&mut self) -> Option<AsyncWorkerPool> {
         self.workers.take()
+    }
+
+    pub async fn put_s3_object(&self, bucket: &str, key: &str, object: MockS3Object) {
+        self.s3_state
+            .objects
+            .write()
+            .await
+            .insert((bucket.to_owned(), key.to_owned()), object);
+    }
+
+    pub async fn put_s3_plaintext(&self, bucket: &str, key: &str, bytes: Bytes) {
+        self.put_s3_object(bucket, key, MockS3Object::Plaintext(bytes))
+            .await;
+    }
+
+    pub async fn put_s3_sse_kms(&self, bucket: &str, key: &str, plaintext: Bytes) {
+        let key_byte = 0xA5u8;
+        let ciphertext: Vec<u8> = plaintext.iter().map(|b| b ^ key_byte).collect();
+        self.put_s3_object(
+            bucket,
+            key,
+            MockS3Object::SseKms {
+                ciphertext: Bytes::from(ciphertext),
+                key_byte,
+            },
+        )
+        .await;
+    }
+
+    pub async fn delete_s3_object(&self, bucket: &str, key: &str) {
+        self.s3_state
+            .objects
+            .write()
+            .await
+            .remove(&(bucket.to_owned(), key.to_owned()));
+    }
+
+    pub fn s3_get_count(&self) -> usize {
+        self.s3_state.get_requests.load(Ordering::Relaxed)
     }
 
     pub async fn request(
@@ -281,17 +390,17 @@ impl Fixture {
     }
 }
 
-fn setup_roles(authority: &Authority) {
+fn setup_roles(authority: &Authority, namespace: &str, boundary_policy: Option<Value>) {
     let root = ActorAuthority::root();
     let store = authority.authz_store();
     store
         .upsert_namespace(
             &root,
             UpsertNamespaceInput {
-                namespace: "root".into(),
+                namespace: namespace.into(),
                 display_name: None,
                 description: None,
-                boundary_policy_json: None,
+                boundary_policy_json: boundary_policy.map(|v| v.to_string()),
             },
         )
         .unwrap();
@@ -300,7 +409,7 @@ fn setup_roles(authority: &Authority) {
         ("ec2-exec", "ec2.amazonaws.com"),
     ] {
         store.upsert_role(&root, UpsertRoleInput {
-            namespace: "root".into(), name: name.into(), description: None,
+            namespace: namespace.into(), name: name.into(), description: None,
             trust_policy_json: json!({"Version":"2012-10-17","Statement":[{
                 "Effect":"Allow", "Principal":{"Service":service}, "Action":"sts:AssumeRole",
             }]}).to_string(),
@@ -314,7 +423,12 @@ fn setup_roles(authority: &Authority) {
     }
 }
 
-async fn caller_key(authority: &Authority, pass_role: PassRole) -> StaticKeyCreated {
+async fn caller_key(
+    authority: &Authority,
+    pass_role: PassRole,
+    namespace: &str,
+    s3_resources: &[&str],
+) -> StaticKeyCreated {
     let session = authority
         .local_login(
             std::net::Ipv4Addr::LOCALHOST.into(),
@@ -330,20 +444,60 @@ async fn caller_key(authority: &Authority, pass_role: PassRole) -> StaticKeyCrea
         PassRole::Lambda => Some(LAMBDA_SERVICE_PRINCIPAL),
     };
     if let Some(service) = service {
+        let role = format!("arn:gamja:iam::{namespace}:role/lambda-exec");
+        let untrusted = format!("arn:gamja:iam::{namespace}:role/ec2-exec");
         statements.push(json!({
-            "Effect":"Allow", "Action":"iam:PassRole", "Resource": [ROLE, UNTRUSTED_ROLE],
+            "Effect":"Allow", "Action":"iam:PassRole", "Resource": [role, untrusted],
             "Condition": {"StringEquals":{"iam:PassedToService": service}},
         }));
     }
+    if !s3_resources.is_empty() {
+        statements.push(json!({
+            "Effect":"Allow", "Action":"s3:GetObject", "Resource": s3_resources,
+        }));
+    }
+    let policy_json = json!({"Version":"2012-10-17","Statement":statements}).to_string();
+    let role_arn = if namespace != "root" {
+        let root = ActorAuthority::root();
+        authority
+            .authz_store()
+            .upsert_role(
+                &root,
+                UpsertRoleInput {
+                    namespace: namespace.into(),
+                    name: "caller".into(),
+                    description: None,
+                    trust_policy_json: json!({
+                        "Version":"2012-10-17",
+                        "Statement":[{
+                            "Effect":"Allow",
+                            "Principal":{"Service":LAMBDA_SERVICE_PRINCIPAL},
+                            "Action":"sts:AssumeRole",
+                        }]
+                    })
+                    .to_string(),
+                    attached_policies: vec![],
+                    inline_policy_json: Some(policy_json.clone()),
+                    permission_boundary: None,
+                    max_session_secs: 3600,
+                    allow_console_admin: false,
+                    enabled: true,
+                },
+            )
+            .unwrap();
+        Some(format!("arn:gamja:iam::{namespace}:role/caller"))
+    } else {
+        None
+    };
     authority
         .create_static_key(
             &session.cookie,
             &session.csrf_token,
             CreateStaticKeyRequest {
                 name: "lambda-e2e".into(),
-                policy_json: Some(
-                    json!({"Version":"2012-10-17","Statement":statements}).to_string(),
-                ),
+                namespace: None,
+                role_arn,
+                policy_json: Some(policy_json),
                 ..Default::default()
             },
         )
@@ -351,7 +505,7 @@ async fn caller_key(authority: &Authority, pass_role: PassRole) -> StaticKeyCrea
         .unwrap()
 }
 
-pub fn zip(files: &[(&str, &str)]) -> String {
+pub fn zip_bytes(files: &[(&str, &str)]) -> Bytes {
     let mut archive = ZipArchiveWriter::new(Vec::new());
     for (name, source) in files {
         let (mut entry, config) = archive.new_file(*name).start().unwrap();
@@ -360,7 +514,11 @@ pub fn zip(files: &[(&str, &str)]) -> String {
         let (_, descriptor) = writer.finish().unwrap();
         entry.finish(descriptor).unwrap();
     }
-    STANDARD.encode(archive.finish().unwrap())
+    Bytes::from(archive.finish().unwrap())
+}
+
+pub fn zip(files: &[(&str, &str)]) -> String {
+    STANDARD.encode(zip_bytes(files))
 }
 
 async fn listen() -> TcpListener {
@@ -370,6 +528,7 @@ async fn listen() -> TcpListener {
 async fn mock_s3(
     authority: Arc<Authority>,
     s3_gate: Arc<parking_lot::Mutex<Option<S3DrainGate>>>,
+    state: Arc<MockS3State>,
 ) -> Server {
     let listener = listen().await;
     let addr = listener.local_addr().unwrap();
@@ -377,7 +536,7 @@ async fn mock_s3(
     let task = tokio::spawn(serve_http1(
         listener,
         Http1ServerConfig {
-            max_connections: 4,
+            max_connections: 8,
             header_timeout: Duration::from_secs(5),
             drain_timeout: Duration::from_secs(5),
         },
@@ -385,7 +544,9 @@ async fn mock_s3(
         move |request, _| {
             let authority = Arc::clone(&authority);
             let s3_gate = Arc::clone(&s3_gate);
+            let state = Arc::clone(&state);
             async move {
+                state.get_requests.fetch_add(1, Ordering::Relaxed);
                 let (parts, body) = request.into_parts();
                 let body = collect_limited_body(body, 4096).await.unwrap();
                 let signature = authority
@@ -401,45 +562,148 @@ async fn mock_s3(
                         &["s3"],
                     )
                     .await;
-                let (status, response) = match signature {
-                    Ok((key, _)) if key.starts_with("ASIA") => {
-                        let token = parts
-                            .headers
-                            .get(amz::SECURITY_TOKEN)
-                            .unwrap()
-                            .to_str()
-                            .unwrap();
-                        let resource =
-                            format!("arn:aws:s3:::{}", parts.uri.path().trim_start_matches('/'));
-                        if authority
-                            .authorize(&key, Some(token), "s3:GetObject", &resource)
-                            .await
-                            .unwrap()
-                        {
-                            let gate = if parts.uri.path() == "/allowed-bucket/drain-gate" {
-                                s3_gate.lock().take()
-                            } else {
-                                None
-                            };
-                            if let Some((started, release)) = gate {
-                                started.notify_one();
-                                release.notified().await;
-                            }
-                            (StatusCode::OK, "secret-allowed-data")
-                        } else {
-                            (StatusCode::FORBIDDEN, "AccessDenied")
-                        }
-                    }
-                    _ => (StatusCode::UNAUTHORIZED, "InvalidSignature"),
+                let Ok((key, _)) = signature else {
+                    return full_response(
+                        StatusCode::UNAUTHORIZED,
+                        Bytes::from_static(b"InvalidSignature"),
+                    );
                 };
-                let mut response =
-                    Response::new(Full::new(Bytes::from_static(response.as_bytes())));
-                *response.status_mut() = status;
-                response
+                let token = parts
+                    .headers
+                    .get(amz::SECURITY_TOKEN)
+                    .and_then(|v| v.to_str().ok());
+                let raw_path = parts.uri.path().trim_start_matches('/');
+                let Some((bucket, raw_key)) = raw_path.split_once('/') else {
+                    return full_response(
+                        StatusCode::NOT_FOUND,
+                        Bytes::from_static(b"NoSuchBucket"),
+                    );
+                };
+                let decoded_key = raw_key
+                    .split('/')
+                    .map(|seg| model::encoding::percent_decode_utf8(seg).unwrap())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                let resource = format!("arn:aws:s3:::{bucket}/{decoded_key}");
+                let allowed = authority
+                    .authorize(&key, token, "s3:GetObject", &resource)
+                    .await
+                    .unwrap();
+                if !allowed {
+                    return full_response(
+                        StatusCode::FORBIDDEN,
+                        Bytes::from_static(b"AccessDenied"),
+                    );
+                }
+                if bucket == "allowed-bucket" && decoded_key == "drain-gate" {
+                    let gate = s3_gate.lock().take();
+                    if let Some((started, release)) = gate {
+                        started.notify_one();
+                        release.notified().await;
+                    }
+                    return full_response(StatusCode::OK, Bytes::from_static(b"secret-allowed-data"));
+                }
+                let entry = state
+                    .objects
+                    .read()
+                    .await
+                    .get(&(bucket.to_owned(), decoded_key.clone()))
+                    .cloned();
+                match entry {
+                    Some(MockS3Object::Plaintext(bytes)) => full_response(StatusCode::OK, bytes),
+                    Some(MockS3Object::SseKms {
+                        ciphertext,
+                        key_byte,
+                    }) => {
+                        let plaintext: Vec<u8> = ciphertext.iter().map(|b| b ^ key_byte).collect();
+                        let mut resp = full_response(StatusCode::OK, Bytes::from(plaintext));
+                        resp.headers_mut().insert(
+                            "x-amz-server-side-encryption",
+                            HeaderValue::from_static("aws:kms"),
+                        );
+                        resp
+                    }
+                    None if bucket == "allowed-bucket" && decoded_key == "item.txt" => {
+                        full_response(StatusCode::OK, Bytes::from_static(b"secret-allowed-data"))
+                    }
+                    None => full_response(StatusCode::NOT_FOUND, Bytes::from_static(b"NoSuchKey")),
+                }
             }
         },
     ));
     Server { addr, stop, task }
+}
+
+fn full_response(status: StatusCode, body: Bytes) -> Response<Full<Bytes>> {
+    let mut response = Response::new(Full::new(body));
+    *response.status_mut() = status;
+    response
+}
+
+/// Spawn a minimal HTTP/1.1 server that advertises `Content-Length: declared_len` without
+/// sending the body, so the client must reject based on the response header alone.
+pub async fn spawn_oversized_content_length_s3(declared_len: u64) -> (String, JoinHandle<()>) {
+    let listener = listen().await;
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let (mut sock, _) = streaming::net::accept_resilient(&listener).await;
+        let mut req_buf = [0u8; 4096];
+        let _ = sock.read(&mut req_buf).await;
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {declared_len}\r\nConnection: close\r\n\r\n"
+        );
+        let _ = sock.write_all(head.as_bytes()).await;
+        let _ = sock.shutdown().await;
+    });
+    (format!("http://{addr}"), task)
+}
+
+/// Spawn a minimal HTTP/1.1 server that streams `total_bytes` in chunked transfer encoding
+/// without `Content-Length`, returning its origin URL and an atomic counter of bytes written
+/// before the client aborts the connection.
+pub async fn spawn_chunked_oversized_s3(
+    total_bytes: usize,
+    chunk_bytes: usize,
+) -> (String, Arc<AtomicUsize>, JoinHandle<()>) {
+    let listener = listen().await;
+    let addr = listener.local_addr().unwrap();
+    let streamed = Arc::new(AtomicUsize::new(0));
+    let streamed_task = Arc::clone(&streamed);
+    let task = tokio::spawn(async move {
+        let (mut sock, _) = streaming::net::accept_resilient(&listener).await;
+        let mut req_buf = [0u8; 4096];
+        let _ = sock.read(&mut req_buf).await;
+        if sock
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let mut chunk = vec![0u8; chunk_bytes];
+        let mut remaining = total_bytes;
+        let mut first = true;
+        while remaining > 0 {
+            let n = remaining.min(chunk_bytes);
+            if first && n >= 4 {
+                chunk[..4].copy_from_slice(b"PK\x03\x04");
+                first = false;
+            }
+            let header = format!("{n:x}\r\n");
+            if sock.write_all(header.as_bytes()).await.is_err()
+                || sock.write_all(&chunk[..n]).await.is_err()
+                || sock.write_all(b"\r\n").await.is_err()
+            {
+                return;
+            }
+            streamed_task.fetch_add(n, Ordering::Relaxed);
+            remaining -= n;
+        }
+        let _ = sock.write_all(b"0\r\n\r\n").await;
+    });
+    (format!("http://{addr}"), streamed, task)
 }
 
 pub fn assert_status(response: &HttpResponse, expected: StatusCode) {

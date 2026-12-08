@@ -121,7 +121,7 @@ impl LambdaGatewayNode {
             Some(Arc::clone(&authority)),
         )
         .with_sync_tracker(Arc::clone(&sync_tracker));
-        let app = LambdaGatewayApp::new(Arc::clone(&service), verifier, &config);
+        let app = LambdaGatewayApp::new(Arc::clone(&service), verifier, &config)?;
 
         let listener = TcpListener::bind(config.bind).await?;
         let http_addr = listener.local_addr()?;
