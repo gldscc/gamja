@@ -11,6 +11,7 @@ use crate::wire::*;
 use contracts::table::PlatformTableClient;
 use control::{Control, random, validate_limits};
 pub use handoff::HandoffToken;
+pub(crate) use lease::PendingExpiryPersist;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     time::{Duration, Instant},
@@ -48,10 +49,14 @@ pub struct State {
     pub max_states: usize,
     pub lease: Duration,
     recovery: BTreeSet<[u8; 32]>,
+    recovery_incarnations: HashMap<[u8; 32], Option<u64>>,
     confirmed: BTreeSet<[u8; 32]>,
     grace_until: Instant,
     // Advisory only: timestamps remain authoritative and this hint is never persisted.
     next_expiry: Option<Instant>,
+    // Indexed `(expiry_deadline, client_id)` queue for O(K log N) lease expiration.
+    lease_index: BTreeSet<(Instant, u64)>,
+    client_deadlines: HashMap<u64, Instant>,
     // Refcounted confirmed client pins across all WRITE operations in flight.
     io_clients: HashMap<u64, u32>,
     #[cfg(test)]
@@ -90,10 +95,11 @@ impl State {
         lease: Duration,
     ) -> Result<Self> {
         validate_limits(max_clients, max_states, lease)?;
-        let record = persistence
-            .load_control()?
-            .map(|bytes| Control::decode(&bytes, export))
-            .transpose()?;
+        let loaded = persistence.load_control_with_incarnations()?;
+        let (record, recovery_incarnations) = match loaded {
+            Some((bytes, incs)) => (Some(Control::decode(&bytes, export)?), incs),
+            None => (None, HashMap::new()),
+        };
         let stale_handoff = record.as_ref().and_then(|record| record.frozen);
         let (secret, epoch, recovery) = if let Some(record) = record {
             (
@@ -125,9 +131,12 @@ impl State {
             max_states,
             lease,
             recovery,
+            recovery_incarnations,
             confirmed: BTreeSet::new(),
             grace_until,
             next_expiry: None,
+            lease_index: BTreeSet::new(),
+            client_deadlines: HashMap::new(),
             io_clients: HashMap::new(),
             #[cfg(test)]
             expiry_scans: 0,
@@ -164,6 +173,13 @@ impl State {
             self.lifecycle = ServingLifecycle::Fenced;
         }
         result
+    }
+
+    pub(crate) fn mark_fenced(&mut self) {
+        if matches!(self.lifecycle, ServingLifecycle::Active) {
+            self.lifecycle = ServingLifecycle::Fenced;
+        }
+        self.next_expiry = None;
     }
 
     pub(crate) fn ensure_serving(&self) -> Result<()> {

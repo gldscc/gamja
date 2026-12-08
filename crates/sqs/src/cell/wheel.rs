@@ -9,7 +9,7 @@ pub const TICK_MS: u64 = 50;
 pub enum TimerKind {
     DelayPromote,
     VisibilityExpire,
-    RetentionExpire,
+    CellRefill,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -82,6 +82,10 @@ impl TimingWheel {
     }
 
     /// Earliest pending deadline (`ms`), or `None` if empty.
+    pub fn active_count(&self) -> usize {
+        self.active_tokens.len()
+    }
+
     pub fn next_deadline_ms(&self) -> Option<u64> {
         self.active_tokens.values().copied().min()
     }

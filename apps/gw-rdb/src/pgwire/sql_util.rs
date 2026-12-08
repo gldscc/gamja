@@ -58,8 +58,15 @@ pub fn split_sql_statements(sql: &str) -> Vec<&str> {
     out
 }
 
-/// Count the highest `$N` positional parameter placeholder referenced in `sql`.
-pub fn count_positional_params(sql: &str) -> usize {
+/// Maximum positional `$N` placeholder ordinal allowed by the PostgreSQL wire protocol (`i16::MAX`).
+pub const MAX_POSITIONAL_PARAMS: usize = i16::MAX as usize;
+
+/// Count and validate the highest `$N` positional parameter placeholder referenced in `sql`.
+///
+/// Fails closed if any `$N` placeholder is `$0`, overflows `usize`, or exceeds
+/// [`MAX_POSITIONAL_PARAMS`], preventing attacker-controlled ordinals such as `$999999999`
+/// from triggering large allocations.
+pub fn count_positional_params(sql: &str) -> contracts::rdb::RdbResult<usize> {
     let bytes = sql.as_bytes();
     let mut max_idx = 0usize;
     let mut i = 0;
@@ -79,9 +86,18 @@ pub fn count_positional_params(sql: &str) -> usize {
                     while end < bytes.len() && bytes[end].is_ascii_digit() {
                         end += 1;
                     }
-                    if end > start
-                        && let Ok(n) = sql[start..end].parse::<usize>()
-                    {
+                    if end > start {
+                        let raw = &sql[start..end];
+                        let n = raw.parse::<usize>().map_err(|_| {
+                            contracts::rdb::RdbError::syntax(format!(
+                                "positional parameter ${raw} exceeds maximum allowed ordinal ({MAX_POSITIONAL_PARAMS})"
+                            ))
+                        })?;
+                        if n == 0 || n > MAX_POSITIONAL_PARAMS {
+                            return Err(contracts::rdb::RdbError::syntax(format!(
+                                "positional parameter ${n} out of range (1..={MAX_POSITIONAL_PARAMS})"
+                            )));
+                        }
                         max_idx = max_idx.max(n);
                     }
                     i = end.max(i + 1);
@@ -90,7 +106,7 @@ pub fn count_positional_params(sql: &str) -> usize {
             _ => i += 1,
         }
     }
-    max_idx
+    Ok(max_idx)
 }
 
 /// Detect whether `sql` is a `COPY ... FROM STDIN` or `COPY ... TO STDOUT` command.

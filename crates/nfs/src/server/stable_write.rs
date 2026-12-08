@@ -76,25 +76,34 @@ pub(super) fn try_execute(
     let Ok(attrs) = operations::attrs(Some(handle), shared.fs.as_ref()) else {
         return Ok(None);
     };
-    let mut pin = {
+    let (mut pin, pending_expiry) = {
         let mut state = state(shared, stage_trace)?;
         let _held = stage_trace.map(|trace| trace.span(Stage::NfsStateHeld));
-        if state
+        let pending = match state
             .ensure_serving()
-            .and_then(|_| state.expire_if_due(shared.fs.as_ref()))
-            .and_then(|_| operations::writable(&shared.config))
+            .and_then(|_| state.reap_expired_in_memory(shared.fs.as_ref()))
+        {
+            Ok(pending) => pending,
+            Err(_) => return Ok(None),
+        };
+        if operations::writable(&shared.config)
             .and_then(|_| {
                 operations::authorize_write(&mut state, &attrs, write.stateid, &write.principal)
             })
             .is_err()
         {
+            drop(state);
+            shared.enqueue_expiry_persist(pending);
             return Ok(None);
         }
         let Some(pin) = Pin::begin(shared, &mut state, std::iter::once(write.stateid)) else {
+            drop(state);
+            shared.enqueue_expiry_persist(pending);
             return Ok(None);
         };
-        pin
+        (pin, pending)
     };
+    shared.enqueue_expiry_persist(pending_expiry);
     if let Some(trace) = trace {
         trace.mark_nfs_replay_claim();
         trace.mark_nfs_write_authorized();

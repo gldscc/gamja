@@ -20,13 +20,16 @@ impl State {
         owner_hash.update(&uid.to_be_bytes());
         owner_hash.update(name);
         let owner_identity = *owner_hash.finalize().as_bytes();
-        if let Some((id, client)) = self
+        if let Some((&id, client)) = self
             .clients
             .iter_mut()
             .find(|(_, c)| c.identity == identity)
         {
-            client.touched = Instant::now();
-            return Ok((*id, client.confirm));
+            let now = Instant::now();
+            client.touched = now;
+            let confirm = client.confirm;
+            self.index_client_deadline(id, now);
+            return Ok((id, confirm));
         }
         if self.clients.len() >= self.max_clients {
             return Err(NfsError(RESOURCE));
@@ -37,6 +40,7 @@ impl State {
         let mut confirm = [0; 8];
         confirm
             .copy_from_slice(&blake3::keyed_hash(&self.secret, &id.to_be_bytes()).as_bytes()[..8]);
+        let now = Instant::now();
         self.clients.insert(
             id,
             Client {
@@ -45,9 +49,10 @@ impl State {
                 confirm,
                 uid,
                 confirmed: false,
-                touched: Instant::now(),
+                touched: now,
             },
         );
+        self.index_client_deadline(id, now);
         Ok((id, confirm))
     }
 
@@ -66,7 +71,8 @@ impl State {
         let identity = client.identity;
         let owner_identity = client.owner_identity;
         let was_confirmed = client.confirmed;
-        client.touched = Instant::now();
+        let now = Instant::now();
+        client.touched = now;
         let before = self.confirmed.clone();
         let replaced: Vec<_> = self
             .clients
@@ -78,28 +84,34 @@ impl State {
             self.confirmed.remove(identity);
         }
         self.confirmed.insert(identity);
-        if let Err(error) = self.persist() {
+        if let Err(error) = self
+            .persist()
+            .and_then(|()| self.persistence.put_client_record(identity, id))
+        {
             self.confirmed = before;
             if let Some(client) = self.clients.get_mut(&id) {
                 client.confirmed = was_confirmed;
             }
+            self.mark_fenced();
             return Err(error);
         }
+        self.index_client_deadline(id, now);
         // A different client verifier with the same owner denotes a client reboot.
         // Revoke its old state only after the replacement identity is persistent.
         for (old, old_identity) in replaced {
             self.clients.remove(&old);
+            self.remove_client_deadline(old);
             self.locks.retain(|_, lock| lock.owner.client != old);
             self.owners.retain(|owner, _| owner.client != old);
             self.close_client_opens(old, fs)?;
-            let _ = self.persistence.remove_client_lease(old_identity);
+            let _ = self.persistence.remove_client_lease(old_identity, old);
         }
         self.clients
             .get_mut(&id)
             .ok_or(NfsError(STALE_CLIENTID))?
             .confirmed = true;
         let ttl = model::time::now_secs().saturating_add(self.lease.as_secs().max(1));
-        let _ = self.persistence.put_client_lease(identity, ttl);
+        let _ = self.persistence.put_client_lease(identity, id, ttl);
         Ok(())
     }
 
@@ -109,7 +121,9 @@ impl State {
         if !client.confirmed {
             return Err(NfsError(STALE_CLIENTID));
         }
-        client.touched = Instant::now();
+        let now = Instant::now();
+        client.touched = now;
+        self.index_client_deadline(id, now);
         Ok(())
     }
 

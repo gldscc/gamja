@@ -1,26 +1,35 @@
-//! HTTP request parsing, size-limit enforcement, and route/header validation for `gamja-gw-table`.
+//! HTTP request parsing, budgeted body collection, and route/header validation for `gamja-gw-table`.
 
 use crate::error::DynamoError;
-use bytes::Bytes;
+use bytes::Buf;
+use gateway_kit::http::{
+    BodyByteBudget, BodyCollectError, BudgetedBody,
+    collect_budgeted_body as kit_collect_budgeted_body, parse_content_length,
+};
 use http::{HeaderMap, Method};
-use hyper::body::Incoming;
-use std::sync::Arc;
+use hyper::body::Body;
+use std::{sync::Arc, time::Duration};
 
 /// Parsed HTTP endpoint route supported by `gamja-gw-table` (`POST /` AWS Target JSON only).
 pub(super) enum RouteKind {
     DynamoPost,
 }
 
-/// Collect a request body bounded by `max_body_bytes` into a zero-copy `Bytes` buffer.
-pub(super) async fn collect_limited_body(
-    body: Incoming,
+/// Collect a request body bounded by per-request `max_body_bytes`, the shared aggregate
+/// [`BodyByteBudget`], and `timeout`, returning an RAII [`BudgetedBody`].
+pub(super) async fn collect_budgeted_body<B>(
+    body: B,
+    headers: &HeaderMap,
     max_body_bytes: usize,
-) -> Result<Bytes, DynamoError> {
-    gateway_kit::http::collect_limited_body(body, max_body_bytes)
-        .await
-        .map_err(|_| {
-            DynamoError::validation("request body exceeds max_body_bytes or stream failed")
-        })
+    budget: &Arc<BodyByteBudget>,
+    timeout: Duration,
+) -> Result<BudgetedBody, BodyCollectError>
+where
+    B: Body + Unpin,
+    B::Data: Buf,
+{
+    let declared_len = parse_content_length(headers);
+    kit_collect_budgeted_body(body, declared_len, max_body_bytes, budget, timeout).await
 }
 
 /// Validate the HTTP method and match the endpoint path (`POST /` only).

@@ -103,9 +103,9 @@ async fn copy_with_sse_kms(
     let state = gateway.state.clone();
     let max_bytes = gateway.state.config.limits.max_object_bytes;
     let src_key_owned = source_key.to_owned();
-    let raw_bytes = gateway
+    let source_read = gateway
         .blocking(move || {
-            let read = contracts::shard::read(
+            contracts::shard::read(
                 &state.storage,
                 contracts::shard::ReadRequest {
                     dataset: source_dataset,
@@ -113,31 +113,38 @@ async fn copy_with_sse_kms(
                     expected_version: None,
                 },
             )
-            .map_err(storage_error)?;
-            if read.object.size > max_bytes {
-                return Err(s3s::s3_error!(EntityTooLarge));
-            }
-            let mut buf = Vec::with_capacity(read.object.size as usize);
-            read.body
-                .copy(0, read.object.size, &mut buf)
-                .map_err(storage_error)?;
-            Ok(buf)
+            .map_err(storage_error)
         })
         .await?;
     let source_sse = meta.sse_kms.take();
-    let plaintext = match &source_sse {
+    let (src_cipher, plaintext_len) = match &source_sse {
         Some(sse) => {
-            let plain = crate::kms::decrypt_sse_kms_payload(
+            crate::kms::validate_stored_sse_kms(sse)?;
+            let expected_cipher = crate::kms::expected_ciphertext_len(sse.plaintext_len)?;
+            if source_read.object.size != expected_cipher {
+                return Err(s3s::s3_error!(
+                    InternalError,
+                    "SSE-KMS ciphertext length mismatch"
+                ));
+            }
+            if sse.plaintext_len > max_bytes {
+                return Err(s3s::s3_error!(EntityTooLarge));
+            }
+            let cipher = crate::kms::SseKmsChunkCipher::open_decrypt(
                 kms.as_ref(),
                 source_bucket,
                 source_key,
                 sse,
-                &raw_bytes,
             )
             .await?;
-            plain.to_vec()
+            (Some(cipher), sse.plaintext_len)
         }
-        None => raw_bytes,
+        None => {
+            if source_read.object.size > max_bytes {
+                return Err(s3s::s3_error!(EntityTooLarge));
+            }
+            (None, source_read.object.size)
+        }
     };
     let target_spec = match dest_spec {
         Some(spec) => spec,
@@ -150,31 +157,65 @@ async fn copy_with_sse_kms(
             }
         }
     };
-    let (ciphertext, new_sse) = crate::kms::encrypt_sse_kms_payload(
+    let (dest_cipher, new_sse) = crate::kms::SseKmsChunkCipher::open_encrypt(
         kms.as_ref(),
         dest_bucket,
         &target_key,
         &target_spec,
-        plaintext,
+        plaintext_len,
     )
     .await?;
     let kid = new_sse.key_id.clone();
+    let dest_cipher_len = crate::kms::expected_ciphertext_len(plaintext_len)?;
     meta.sse_kms = Some(new_sse);
+    let (mut writer, receiver) = streaming::channel(
+        streaming::Config {
+            buffer_bytes: gateway.state.config.limits.stream_buffer_bytes,
+            buffer_count: gateway.state.config.limits.stream_buffer_count,
+        },
+        dest_cipher_len,
+        gateway.state.config.admission.memory_reserve.as_ref(),
+    )
+    .map_err(storage_error)?;
+    let read_permit = gateway.acquire_worker(true).await?;
+    let write_permit = gateway.acquire_worker(false).await?;
+    let src_size = source_read.object.size;
+    let src_body = source_read.body;
+
+    let producer = crate::server::storage_task(move || {
+        let _permit = read_permit;
+        let result =
+            stream_reencrypt_to_writer(src_body, src_size, src_cipher, dest_cipher, &mut writer);
+        let ok = result.is_ok();
+        writer.finish(result.map_err(|e| std::io::Error::other(e.to_string())));
+        if !ok {
+            return Err(s3s::s3_error!(
+                InternalError,
+                "SSE-KMS streaming copy re-encryption failed"
+            ));
+        }
+        Ok(())
+    });
+
     let state = gateway.state.clone();
-    let modified = gateway
-        .blocking(move || {
-            let mut cursor = std::io::Cursor::new(ciphertext);
-            publish_object(
-                &state,
-                destination,
-                &target_key,
-                &mut cursor,
-                &mut meta,
-                expected,
-            )?;
-            Ok(meta.modified)
-        })
-        .await?;
+    let consumer = crate::server::storage_task(move || {
+        let _permit = write_permit;
+        let mut reader = receiver.into_reader();
+        publish_object(
+            &state,
+            destination,
+            &target_key,
+            &mut reader,
+            &mut meta,
+            expected,
+        )?;
+        Ok::<u64, s3s::S3Error>(meta.modified)
+    });
+
+    let (prod_res, cons_res) = tokio::join!(producer, consumer);
+    prod_res.map_err(|_| s3s::s3_error!(InternalError, "SSE-KMS copy producer failed"))??;
+    let modified =
+        cons_res.map_err(|_| s3s::s3_error!(InternalError, "SSE-KMS copy consumer failed"))??;
     Ok((
         modified,
         Some(ServerSideEncryption::from_static(
@@ -182,6 +223,105 @@ async fn copy_with_sse_kms(
         )),
         Some(kid),
     ))
+}
+
+fn stream_reencrypt_to_writer<W: std::io::Write>(
+    source: Box<dyn contracts::shard::ReadBody>,
+    src_size: u64,
+    src_cipher: Option<crate::kms::SseKmsChunkCipher>,
+    dest_cipher: crate::kms::SseKmsChunkCipher,
+    out: &mut W,
+) -> std::io::Result<()> {
+    if dest_cipher.plaintext_len() == 0 && src_cipher.is_none() {
+        let mut empty = Vec::with_capacity(crate::kms::SSE_KMS_TAG_BYTES);
+        dest_cipher
+            .seal_chunk_in_place(0, true, &mut empty)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        return out.write_all(&empty);
+    }
+    let mut rw = ChunkReencryptingWriter {
+        src_cipher,
+        dest_cipher,
+        out,
+        chunk_idx: 0,
+        scratch: zeroize::Zeroizing::new(Vec::with_capacity(
+            crate::kms::SSE_KMS_CIPHER_CHUNK_BYTES,
+        )),
+    };
+    source
+        .copy(0, src_size, &mut rw)
+        .map_err(|e| std::io::Error::other(format!("SSE-KMS source read failed: {e}")))?;
+    rw.finish()
+}
+
+struct ChunkReencryptingWriter<'a, W: std::io::Write> {
+    src_cipher: Option<crate::kms::SseKmsChunkCipher>,
+    dest_cipher: crate::kms::SseKmsChunkCipher,
+    out: &'a mut W,
+    chunk_idx: u64,
+    scratch: zeroize::Zeroizing<Vec<u8>>,
+}
+
+impl<W: std::io::Write> ChunkReencryptingWriter<'_, W> {
+    fn expected_in_len(&self, idx: u64) -> usize {
+        match &self.src_cipher {
+            Some(src) => src.expected_cipher_chunk_len(idx),
+            None => self.dest_cipher.expected_plaintext_chunk_len(idx),
+        }
+    }
+
+    fn flush_chunk(&mut self) -> std::io::Result<()> {
+        let idx = self.chunk_idx;
+        let is_final = idx + 1 == self.dest_cipher.total_chunks();
+        if let Some(ref src) = self.src_cipher {
+            src.open_chunk_in_place(idx, is_final, &mut self.scratch)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+        }
+        self.dest_cipher
+            .seal_chunk_in_place(idx, is_final, &mut self.scratch)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        self.out.write_all(&self.scratch)?;
+        self.scratch.clear();
+        self.chunk_idx += 1;
+        Ok(())
+    }
+
+    fn finish(self) -> std::io::Result<()> {
+        if !self.scratch.is_empty() || self.chunk_idx != self.dest_cipher.total_chunks() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "truncated SSE-KMS source object",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl<W: std::io::Write> std::io::Write for ChunkReencryptingWriter<'_, W> {
+    fn write(&mut self, mut bytes: &[u8]) -> std::io::Result<usize> {
+        let total = bytes.len();
+        while !bytes.is_empty() {
+            if self.chunk_idx >= self.dest_cipher.total_chunks() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "unexpected trailing bytes during SSE-KMS copy",
+                ));
+            }
+            let expected = self.expected_in_len(self.chunk_idx);
+            let need = expected - self.scratch.len();
+            let take = bytes.len().min(need);
+            self.scratch.extend_from_slice(&bytes[..take]);
+            bytes = &bytes[take..];
+            if self.scratch.len() == expected {
+                self.flush_chunk()?;
+            }
+        }
+        Ok(total)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 pub(crate) async fn copy(

@@ -635,8 +635,7 @@ async fn a48_post_dispatch_write_timeout_and_worker_failure_return_500_never_thr
         backend,
         Arc::new(test_adm()),
         verifier,
-        4 << 20,
-        Duration::from_millis(25),
+        crate::gateway::GatewayLimits::new(4 << 20, Duration::from_millis(25)),
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

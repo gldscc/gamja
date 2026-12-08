@@ -4,7 +4,7 @@ use crate::{
     auth_sigv4::{SigV4Credentials, SigV4Verifier, sign_v4},
     coordinator_2pc::PartitionExecutor,
     error::{DynamoError, DynamoErrorCode, DynamoErrorMapper},
-    gateway::{GatewayApp, serve_http},
+    gateway::{GatewayApp, GatewayLimits, serve_http},
     mapper::TableControlPlane,
     vector::VectorGatewayBackend,
 };
@@ -591,8 +591,7 @@ pub async fn start_gateway<
         backend,
         adm,
         verifier,
-        4 << 20,
-        Duration::from_secs(10),
+        GatewayLimits::new(4 << 20, Duration::from_secs(10)),
     );
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();

@@ -360,3 +360,232 @@ fn write_pins_sequenced_close_and_refcounted_pins_beyond_four_clients() {
             && s.pin_write_clients(std::iter::once(zero)).is_none()
     );
 }
+
+#[test]
+fn reap_expired_in_memory_does_not_hold_state_lock_across_persistence() {
+    let store = Arc::new(MemoryTableStore::default());
+    let fs = Backend::default();
+    let state = Arc::new(parking_lot::Mutex::new(
+        State::load_tables(store.client(), [0x5a; 16], 16, 64, Duration::from_secs(10)).unwrap(),
+    ));
+
+    let (expired_id, live_id) = {
+        let mut s = state.lock();
+        let (c1, k1) = s.set_client(b"expired-client", [1; 8], 0).unwrap();
+        s.confirm(c1, k1, 0, &fs).unwrap();
+        let (c2, k2) = s.set_client(b"live-client", [2; 8], 0).unwrap();
+        s.confirm(c2, k2, 0, &fs).unwrap();
+        let past = Instant::now() - s.lease - Duration::from_secs(1);
+        s.clients.get_mut(&c1).unwrap().touched = past;
+        s.index_client_deadline(c1, past);
+        s.next_expiry = None;
+        (c1, c2)
+    };
+
+    // Phase 1: reap in memory under short lock — returns PendingExpiryPersist without persisting.
+    let pending = {
+        let mut s = state.lock();
+        let p = s.reap_expired_in_memory(&fs).unwrap();
+        assert!(!s.clients.contains_key(&expired_id));
+        assert!(s.clients.contains_key(&live_id));
+        p
+    };
+    let pending = pending.expect("expired confirmed client must produce deferred persistence");
+    assert_eq!(pending.removed_count(), 1);
+
+    // Phase 2: while persistence runs off-lock, concurrent RPCs can acquire State and renew.
+    let state_for_rpc = Arc::clone(&state);
+    let rpc_thread = std::thread::spawn(move || {
+        for _ in 0..10 {
+            let mut s = state_for_rpc.lock();
+            s.renew(live_id, 0).unwrap();
+        }
+    });
+    pending.persist().unwrap();
+    rpc_thread.join().unwrap();
+
+    // Reloading state from table confirms expired client was durably removed while live client remains.
+    let reloaded =
+        State::load_tables(store.client(), [0x5a; 16], 16, 64, Duration::from_secs(10)).unwrap();
+    assert_eq!(reloaded.recovery.len(), 1);
+}
+
+#[test]
+fn deferred_expiry_does_not_delete_reconfirmed_client_incarnation() {
+    let store = Arc::new(MemoryTableStore::default());
+    let fs = Backend::default();
+    let export = [0x6b; 16];
+    let mut state =
+        State::load_tables(store.client(), export, 16, 64, Duration::from_secs(10)).unwrap();
+
+    // 1. Register and confirm incarnation 1.
+    let (c1, k1) = state.set_client(b"reconnecting-client", [7; 8], 0).unwrap();
+    state.confirm(c1, k1, 0, &fs).unwrap();
+    let identity = state.clients.get(&c1).unwrap().identity;
+    assert!(state.persistence.has_client_lease(identity).unwrap());
+
+    // 2. Expire incarnation 1 in memory; hold PendingExpiryPersist to simulate a paused worker.
+    let past = Instant::now() - state.lease - Duration::from_secs(1);
+    state.clients.get_mut(&c1).unwrap().touched = past;
+    state.index_client_deadline(c1, past);
+    state.next_expiry = None;
+    let paused_worker_batch = state
+        .reap_expired_in_memory(&fs)
+        .unwrap()
+        .expect("expired client must produce deferred persistence");
+    assert_eq!(paused_worker_batch.removed_count(), 1);
+
+    // 3. Before the worker runs, the same client re-registers with the same reusable identity
+    //    and confirms under a new incarnation (c2).
+    let (c2, k2) = state.set_client(b"reconnecting-client", [7; 8], 0).unwrap();
+    assert_ne!(c1, c2);
+    assert_eq!(state.clients.get(&c2).unwrap().identity, identity);
+    state.confirm(c2, k2, 0, &fs).unwrap();
+    assert!(state.persistence.has_client_lease(identity).unwrap());
+
+    // 4. Paused worker finally runs stale expiry for c1: must NOT delete c2's record or lease.
+    paused_worker_batch.persist().unwrap();
+    assert!(
+        state.persistence.has_client_lease(identity).unwrap(),
+        "stale expiry must not delete newly confirmed client's lease"
+    );
+    let reloaded_after_stale =
+        State::load_tables(store.client(), export, 16, 64, Duration::from_secs(10)).unwrap();
+    assert!(
+        reloaded_after_stale.recovery.contains(&identity),
+        "stale expiry must not delete newly confirmed client's recovery record"
+    );
+
+    // 5. Expiring incarnation c2 itself removes both recovery record and lease cleanly.
+    let past2 = Instant::now() - state.lease - Duration::from_secs(1);
+    state.clients.get_mut(&c2).unwrap().touched = past2;
+    state.index_client_deadline(c2, past2);
+    state.next_expiry = None;
+    let current_expiry = state
+        .reap_expired_in_memory(&fs)
+        .unwrap()
+        .expect("expiring c2 must produce deferred persistence");
+    current_expiry.persist().unwrap();
+    assert!(!state.persistence.has_client_lease(identity).unwrap());
+    let reloaded_after_current =
+        State::load_tables(store.client(), export, 16, 64, Duration::from_secs(10)).unwrap();
+    assert!(reloaded_after_current.recovery.is_empty());
+}
+
+#[test]
+fn legacy_recovery_expiry_fences_reconfirmation_and_rejects_malformed_incarnation() {
+    use contracts::table::{
+        AttributeValue, GetItemReq, KeyScalar, PutItemReq, ReturnValues, TableKey,
+        platform_specs::nfs_leases_spec,
+    };
+
+    let store = Arc::new(MemoryTableStore::default());
+    let fs = Backend::default();
+    let export = [0x6c; 16];
+    let export_hex = model::hex::encode(&export);
+    let mut initial =
+        State::load_tables(store.client(), export, 16, 64, Duration::from_secs(10)).unwrap();
+
+    // 1. Confirm two clients so valid framed recovery & lease rows exist.
+    let (c_exp, k_exp) = initial.set_client(b"legacy-expire", [1; 8], 0).unwrap();
+    initial.confirm(c_exp, k_exp, 0, &fs).unwrap();
+    let id_expire = initial.clients.get(&c_exp).unwrap().identity;
+
+    let (c_rec, k_rec) = initial.set_client(b"legacy-reconfirm", [2; 8], 0).unwrap();
+    initial.confirm(c_rec, k_rec, 0, &fs).unwrap();
+    let id_reconfirm = initial.clients.get(&c_rec).unwrap().identity;
+
+    // Strip the `incarnation` attribute from both client recovery & lease rows to simulate
+    // legacy rows persisted before incarnation metadata existed.
+    let client = store.client();
+    let tid = client.ensure_table(&nfs_leases_spec()).unwrap();
+    let mutate_row = |pk: &str, sk: &str, f: &dyn Fn(&mut BTreeMap<String, AttributeValue>)| {
+        let mut item = client
+            .tables()
+            .get_item(&GetItemReq {
+                table_id: tid,
+                key: TableKey {
+                    pk: KeyScalar::String(pk.to_owned()),
+                    sk: Some(KeyScalar::String(sk.to_owned())),
+                },
+                consistent_read: true,
+                projection_expr: None,
+                expr_attr_names: BTreeMap::new(),
+            })
+            .unwrap()
+            .item
+            .expect("row must exist");
+        f(&mut item);
+        client
+            .tables()
+            .put_item(&PutItemReq {
+                table_id: tid,
+                item,
+                condition: None,
+                return_values: ReturnValues::None,
+            })
+            .unwrap();
+    };
+    for id in [id_expire, id_reconfirm] {
+        let id_hex = model::hex::encode(&id);
+        mutate_row(&export_hex, &format!("client/{id_hex}"), &|item| {
+            assert!(item.remove("incarnation").is_some());
+        });
+        mutate_row(&format!("{export_hex}:{id_hex}"), "lease", &|item| {
+            assert!(item.remove("incarnation").is_some());
+        });
+    }
+
+    // 2. Restart: both legacy rows load with missing (`None`) incarnation metadata.
+    let mut restarted =
+        State::load_tables(store.client(), export, 16, 64, Duration::from_secs(10)).unwrap();
+    assert!(restarted.recovery.contains(&id_expire));
+    assert!(restarted.recovery.contains(&id_reconfirm));
+    assert_eq!(restarted.recovery_incarnations.get(&id_expire), Some(&None));
+    assert_eq!(
+        restarted.recovery_incarnations.get(&id_reconfirm),
+        Some(&None)
+    );
+
+    // 3. Expire the grace window in memory; hold PendingExpiryPersist to simulate a paused worker.
+    restarted.grace_until = Instant::now() - Duration::from_secs(1);
+    restarted.next_expiry = None;
+    let paused_legacy_expiry = restarted
+        .reap_expired_in_memory(&fs)
+        .unwrap()
+        .expect("expired legacy recovery clients must produce deferred persistence");
+    assert_eq!(paused_legacy_expiry.removed_count(), 2);
+
+    // 4. Before persistence runs, `legacy-reconfirm` concurrently re-registers and confirms,
+    //    writing an explicit non-zero `incarnation` attribute.
+    let (c_new, k_new) = restarted
+        .set_client(b"legacy-reconfirm", [2; 8], 0)
+        .unwrap();
+    restarted.confirm(c_new, k_new, 0, &fs).unwrap();
+
+    // 5. Paused worker flushes legacy expiry: `legacy-expire` (attribute still absent) must be
+    //    deleted, while `legacy-reconfirm` (explicit incarnation present) must survive.
+    paused_legacy_expiry.persist().unwrap();
+    assert!(!restarted.persistence.has_client_lease(id_expire).unwrap());
+    assert!(
+        restarted
+            .persistence
+            .has_client_lease(id_reconfirm)
+            .unwrap()
+    );
+
+    let reloaded =
+        State::load_tables(store.client(), export, 16, 64, Duration::from_secs(10)).unwrap();
+    assert!(!reloaded.recovery.contains(&id_expire));
+    assert!(reloaded.recovery.contains(&id_reconfirm));
+
+    // 6. Malformed (non-8-byte) `incarnation` metadata must fail closed on recovery load.
+    let sk = format!("client/{}", model::hex::encode(&id_reconfirm));
+    mutate_row(&export_hex, &sk, &|item| {
+        item.insert("incarnation".to_owned(), AttributeValue::B(vec![1, 2, 3]));
+    });
+    match State::load_tables(store.client(), export, 16, 64, Duration::from_secs(10)) {
+        Err(err) => assert_eq!(err, NfsError(SERVERFAULT)),
+        Ok(_) => panic!("malformed incarnation attribute must fail closed"),
+    }
+}
