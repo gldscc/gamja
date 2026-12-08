@@ -31,6 +31,37 @@ check_forbidden() {
   printf '  OK  %-20s (%-6s, %3s unique crates, 0/%d forbidden)\n' "${pkg}" "${mode}" "${count}" "${#forbidden[@]}"
 }
 
+check_allowed_direct() {
+  local pkg="$1"
+  shift
+  local allowed=("$@")
+  local tree
+  tree="$(cargo tree --locked --offline -p "${pkg}" --edges normal --depth 1 --prefix none)"
+  local failed=0
+  local count=0
+  while IFS= read -r line; do
+    [[ -z "${line}" ]] && continue
+    local crate="${line%% *}"
+    [[ "${crate}" == "${pkg}" ]] && continue
+    count=$((count + 1))
+    local ok=0
+    for a in "${allowed[@]}"; do
+      if [[ "${crate}" == "${a}" ]]; then
+        ok=1
+        break
+      fi
+    done
+    if [[ "${ok}" -eq 0 ]]; then
+      echo "ERROR: DAG allowlist violation in ${pkg}: direct normal dependency '${crate}' is not allowlisted!" >&2
+      failed=1
+    fi
+  done <<< "${tree}"
+  if [[ "${failed}" -ne 0 ]]; then
+    exit 1
+  fi
+  printf '  OK  %-20s (allow , %3d direct crates, all allowlisted)\n' "${pkg}" "${count}"
+}
+
 echo "Verifying strict MSA Cargo DAG isolation across all 15 binaries..."
 check_forbidden gamja-controller  all    pool filesystem objects erasure table rdb vector s3 nfs registry webdav auth dashboard tonic autopilot id-vault
 check_forbidden gamja-agent       all    s3 nfs registry webdav auth dashboard tonic hooks autopilot id-vault
@@ -49,6 +80,8 @@ check_forbidden gamja-csi         normal pool replication table rdb vector s3 nf
 check_forbidden gamja             all    table rdb vector s3 nfs registry webdav dashboard tonic gamja-controller hooks autopilot gateway-kit id-vault
 check_forbidden gamja             direct table rdb vector s3 nfs registry webdav dashboard filesystem objects metadata kv erasure hooks autopilot gateway-kit replication id-vault
 check_forbidden function          normal pool replication volume kv metadata placement branch filesystem objects erasure table rdb vector s3 nfs registry webdav sqs dashboard tonic hooks autopilot gateway-kit id-vault
+check_forbidden kvstore           normal pool replication volume kv metadata placement branch filesystem objects erasure table rdb vector s3 nfs registry webdav sqs function dashboard tonic hooks autopilot gateway-kit auth id-vault
+check_allowed_direct kvstore      model contracts bytes tokio thiserror serde serde_json
 check_forbidden pki               all    transport gateway-kit hyper quinn id-vault
 check_forbidden transport         all    gateway-kit id-vault rdb
 check_forbidden replication       all    pool branch rdb s3 nfs registry webdav auth dashboard tonic hooks autopilot id-vault

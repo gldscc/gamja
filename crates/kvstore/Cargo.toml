@@ -1,0 +1,19 @@
+[package]
+name = "kvstore"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Stateless RESP2/RESP3 streaming codec and TablePort DDB command engine for Gamja KVStore"
+
+[dependencies]
+bytes = { workspace = true }
+contracts = { path = "../contracts", features = ["table"] }
+model = { path = "../model" }
+serde = { workspace = true, features = ["derive"] }
+
+[dev-dependencies]
+parking_lot = { workspace = true }
+
+[lints]
+workspace = true
