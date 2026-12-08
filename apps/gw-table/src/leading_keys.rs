@@ -14,16 +14,29 @@ pub(crate) fn extract_for_table(
     table_name: &str,
     body: &Value,
     executor: &dyn PartitionExecutor,
-) -> Vec<String> {
-    let Ok(schema) = executor.resolve_schema(table_name) else {
-        return Vec::new();
+) -> model::Result<Vec<String>> {
+    let schema = match executor.resolve_schema(table_name) {
+        Ok(s) => s,
+        Err(err) if op == TargetOp::Query => {
+            return Err(model::Error::invalid_input(
+                "query leading key schema resolution",
+                format!("table '{table_name}': {}", err.message),
+            ));
+        }
+        Err(_) => return Ok(Vec::new()),
     };
     let Some(obj) = body.as_object() else {
-        return Vec::new();
+        if op == TargetOp::Query {
+            return Err(model::Error::invalid_input(
+                "query leading key extraction",
+                "Query request body must be a JSON object",
+            ));
+        }
+        return Ok(Vec::new());
     };
     let mut keys = BTreeSet::new();
-    TableOpSpec::for_op(op).extract_leading_keys(obj, table_name, &schema, &mut keys);
-    keys.into_iter().collect()
+    TableOpSpec::for_op(op).extract_leading_keys(obj, table_name, &schema, &mut keys)?;
+    Ok(keys.into_iter().collect())
 }
 
 pub(crate) fn no_leading_keys(
@@ -31,7 +44,8 @@ pub(crate) fn no_leading_keys(
     _: &str,
     _: &TableSchema,
     _: &mut BTreeSet<String>,
-) {
+) -> model::Result<()> {
+    Ok(())
 }
 
 pub(crate) fn extract_put_keys(
@@ -39,10 +53,11 @@ pub(crate) fn extract_put_keys(
     _: &str,
     schema: &TableSchema,
     out: &mut BTreeSet<String>,
-) {
+) -> model::Result<()> {
     if let Some(item) = obj.get("Item").and_then(Value::as_object) {
         collect_pk(item, &schema.key_schema.partition_key.name, out);
     }
+    Ok(())
 }
 
 pub(crate) fn extract_key_attr_pk(
@@ -50,10 +65,11 @@ pub(crate) fn extract_key_attr_pk(
     _: &str,
     schema: &TableSchema,
     out: &mut BTreeSet<String>,
-) {
+) -> model::Result<()> {
     if let Some(key) = obj.get("Key").and_then(Value::as_object) {
         collect_pk(key, &schema.key_schema.partition_key.name, out);
     }
+    Ok(())
 }
 
 pub(crate) fn extract_query_op_keys(
@@ -61,27 +77,28 @@ pub(crate) fn extract_query_op_keys(
     _: &str,
     schema: &TableSchema,
     out: &mut BTreeSet<String>,
-) {
-    extract_query_keys(obj, schema, out);
+) -> model::Result<()> {
+    let pk_val = resolve_query_partition_key(obj, schema)?;
+    out.insert(pk_val);
+    Ok(())
 }
 
 fn collect_pk(map: &Map<String, Value>, pk_name: &str, out: &mut BTreeSet<String>) {
     if let Some(val) = map.get(pk_name)
-        && let Some(scalar) = attr_json_to_key_string(val)
+        && let Some((_, scalar)) = attr_json_to_typed_key(val)
     {
-        out.insert(scalar);
+        out.insert(scalar.to_owned());
     }
 }
 
-fn attr_json_to_key_string(val: &Value) -> Option<String> {
+fn attr_json_to_typed_key(val: &Value) -> Option<(&str, &str)> {
     let obj = val.as_object()?;
     if obj.len() != 1 {
         return None;
     }
-    for (tag, inner) in obj {
-        if matches!(tag.as_str(), "S" | "N" | "B") {
-            return inner.as_str().map(str::to_owned);
-        }
+    let (tag, inner) = obj.iter().next()?;
+    if matches!(tag.as_str(), "S" | "N" | "B") {
+        return inner.as_str().map(|s| (tag.as_str(), s));
     }
     None
 }
@@ -90,6 +107,9 @@ const MAX_KEY_COND_PAREN_DEPTH: usize = 16;
 
 fn effective_pk_name<'a>(schema: &'a TableSchema, index_name: Option<&str>) -> Option<&'a str> {
     match index_name {
+        Some(idx) if schema.lsis.iter().any(|l| l.name == idx) => {
+            Some(schema.key_schema.partition_key.name.as_str())
+        }
         Some(idx) => schema
             .gsis
             .iter()
@@ -99,22 +119,73 @@ fn effective_pk_name<'a>(schema: &'a TableSchema, index_name: Option<&str>) -> O
     }
 }
 
-fn extract_query_keys(obj: &Map<String, Value>, schema: &TableSchema, out: &mut BTreeSet<String>) {
-    let index_name = obj.get("IndexName").and_then(Value::as_str);
-    let Some(pk_name) = effective_pk_name(schema, index_name) else {
-        return;
+/// Resolve the effective Query partition key from `KeyConditionExpression` alone,
+/// and separately validate that any supplied `ExclusiveStartKey` agrees with it.
+pub(crate) fn resolve_query_partition_key(
+    obj: &Map<String, Value>,
+    schema: &TableSchema,
+) -> model::Result<String> {
+    let index_name = match obj.get("IndexName") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(_) => {
+            return Err(model::Error::invalid_input(
+                "query leading key extraction",
+                "Query IndexName must be a string",
+            ));
+        }
     };
-
-    if let Some(start_key) = obj.get("ExclusiveStartKey").and_then(Value::as_object) {
-        collect_pk(start_key, pk_name, out);
-    }
-
-    if let Some(pk_val) = extract_query_expr_pk(obj, pk_name) {
-        out.insert(pk_val);
-    }
+    let Some(pk_name) = effective_pk_name(schema, index_name) else {
+        return Err(model::Error::invalid_input(
+            "query leading key extraction",
+            "unknown Query IndexName",
+        ));
+    };
+    let Some((pk_tag, pk_val)) = extract_query_expr_pk(obj, pk_name) else {
+        return Err(model::Error::invalid_input(
+            "query leading key extraction",
+            "unable to resolve Query partition key equality predicate",
+        ));
+    };
+    validate_query_cursor_partition(obj, pk_name, pk_tag, pk_val)?;
+    Ok(pk_val.to_owned())
 }
 
-fn extract_query_expr_pk(obj: &Map<String, Value>, pk_name: &str) -> Option<String> {
+fn validate_query_cursor_partition(
+    obj: &Map<String, Value>,
+    pk_name: &str,
+    expected_tag: &str,
+    expected_val: &str,
+) -> model::Result<()> {
+    let Some(start_key_val) = obj.get("ExclusiveStartKey") else {
+        return Ok(());
+    };
+    let Some(start_key) = start_key_val.as_object() else {
+        return Err(model::Error::invalid_input(
+            "query cursor validation",
+            "ExclusiveStartKey must be a JSON object",
+        ));
+    };
+    let Some((cursor_tag, cursor_val)) = start_key.get(pk_name).and_then(attr_json_to_typed_key)
+    else {
+        return Err(model::Error::invalid_input(
+            "query cursor validation",
+            format!("ExclusiveStartKey is missing partition key '{pk_name}'"),
+        ));
+    };
+    if cursor_tag != expected_tag || cursor_val != expected_val {
+        return Err(model::Error::invalid_input(
+            "query cursor validation",
+            "ExclusiveStartKey partition key does not match KeyConditionExpression",
+        ));
+    }
+    Ok(())
+}
+
+fn extract_query_expr_pk<'a>(
+    obj: &'a Map<String, Value>,
+    pk_name: &str,
+) -> Option<(&'a str, &'a str)> {
     let expr = obj.get("KeyConditionExpression").and_then(Value::as_str)?;
     let values = obj
         .get("ExpressionAttributeValues")
@@ -154,7 +225,7 @@ fn extract_query_expr_pk(obj: &Map<String, Value>, pk_name: &str) -> Option<Stri
 
     let val_token = pk_value_token?;
     let val = values.get(val_token)?;
-    attr_json_to_key_string(val)
+    attr_json_to_typed_key(val)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -413,14 +484,14 @@ pub(crate) fn extract_batch_get_keys(
     table_name: &str,
     schema: &TableSchema,
     out: &mut BTreeSet<String>,
-) {
+) -> model::Result<()> {
     let Some(keys) = obj
         .get("RequestItems")
         .and_then(|ri| ri.get(table_name))
         .and_then(|entry| entry.get("Keys"))
         .and_then(Value::as_array)
     else {
-        return;
+        return Ok(());
     };
     let pk_name = &schema.key_schema.partition_key.name;
     for key in keys {
@@ -428,6 +499,7 @@ pub(crate) fn extract_batch_get_keys(
             collect_pk(map, pk_name, out);
         }
     }
+    Ok(())
 }
 
 pub(crate) fn extract_batch_write_keys(
@@ -435,13 +507,13 @@ pub(crate) fn extract_batch_write_keys(
     table_name: &str,
     schema: &TableSchema,
     out: &mut BTreeSet<String>,
-) {
+) -> model::Result<()> {
     let Some(ops) = obj
         .get("RequestItems")
         .and_then(|ri| ri.get(table_name))
         .and_then(Value::as_array)
     else {
-        return;
+        return Ok(());
     };
     let pk_name = &schema.key_schema.partition_key.name;
     for entry in ops {
@@ -460,6 +532,7 @@ pub(crate) fn extract_batch_write_keys(
             collect_pk(key, pk_name, out);
         }
     }
+    Ok(())
 }
 
 pub(crate) fn extract_transact_get_keys(
@@ -467,9 +540,9 @@ pub(crate) fn extract_transact_get_keys(
     table_name: &str,
     schema: &TableSchema,
     out: &mut BTreeSet<String>,
-) {
+) -> model::Result<()> {
     let Some(items) = obj.get("TransactItems").and_then(Value::as_array) else {
-        return;
+        return Ok(());
     };
     let pk_name = &schema.key_schema.partition_key.name;
     for item in items {
@@ -482,6 +555,7 @@ pub(crate) fn extract_transact_get_keys(
             collect_pk(key, pk_name, out);
         }
     }
+    Ok(())
 }
 
 pub(crate) fn extract_transact_write_keys(
@@ -489,9 +563,9 @@ pub(crate) fn extract_transact_write_keys(
     table_name: &str,
     schema: &TableSchema,
     out: &mut BTreeSet<String>,
-) {
+) -> model::Result<()> {
     let Some(items) = obj.get("TransactItems").and_then(Value::as_array) else {
-        return;
+        return Ok(());
     };
     let pk_name = &schema.key_schema.partition_key.name;
     for entry in items {
@@ -511,4 +585,5 @@ pub(crate) fn extract_transact_write_keys(
             }
         }
     }
+    Ok(())
 }

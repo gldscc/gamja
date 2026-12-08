@@ -249,7 +249,11 @@ pub(super) fn handle_query(
 
     let last_key_schema = effective_query_key_schema(&schema, index_name.as_deref())?;
     let exclusive_start_key = match obj.get("ExclusiveStartKey") {
-        Some(v) => Some(decode_key(v, last_key_schema.as_ref())?),
+        Some(v) => {
+            crate::leading_keys::resolve_query_partition_key(obj, &schema)
+                .map_err(|e| DynamoError::validation(e.to_string()))?;
+            Some(decode_key(v, last_key_schema.as_ref())?)
+        }
         None => None,
     };
 

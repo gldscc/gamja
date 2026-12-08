@@ -1,5 +1,7 @@
 use crate::{
-    auth_sigv4::{SigV4Credentials, SigV4Request, TableAuthContext, sha256_hex, sign_v4},
+    auth_sigv4::{
+        SigV4Credentials, SigV4Request, SigV4Verifier, TableAuthContext, sha256_hex, sign_v4,
+    },
     coordinator_2pc::PartitionExecutor,
     error::{DynamoError, DynamoErrorCode},
     leading_keys::extract_for_table,
@@ -46,40 +48,29 @@ impl PartitionExecutor for StaticSchemaExecutor {
         })
     }
 
-    fn resolve_schema_by_id(
-        &self,
-        _: TableId,
-    ) -> std::result::Result<Arc<TableSchema>, DynamoError> {
+    fn resolve_schema_by_id(&self, _: TableId) -> Result<Arc<TableSchema>, DynamoError> {
         unused()
     }
-
-    fn directory(
-        &self,
-        _: TableId,
-    ) -> std::result::Result<Arc<PartitionDirectorySnapshot>, DynamoError> {
+    fn directory(&self, _: TableId) -> Result<Arc<PartitionDirectorySnapshot>, DynamoError> {
         unused()
     }
-
     fn refresh_directory(
         &self,
         _: TableId,
-    ) -> std::result::Result<Arc<PartitionDirectorySnapshot>, DynamoError> {
+    ) -> Result<Arc<PartitionDirectorySnapshot>, DynamoError> {
         unused()
     }
-
-    fn route_key(&self, _: TableId, _: &[u8]) -> std::result::Result<PartitionRange, DynamoError> {
+    fn route_key(&self, _: TableId, _: &[u8]) -> Result<PartitionRange, DynamoError> {
         unused()
     }
-
     fn port_for_partition(
         &self,
         _: TableId,
         _: PartitionId,
-    ) -> std::result::Result<Arc<dyn TablePort>, DynamoError> {
+    ) -> Result<Arc<dyn TablePort>, DynamoError> {
         unused()
     }
-
-    fn primary_port(&self) -> std::result::Result<Arc<dyn TablePort>, DynamoError> {
+    fn primary_port(&self) -> Result<Arc<dyn TablePort>, DynamoError> {
         unused()
     }
 }
@@ -170,7 +161,7 @@ fn query_aliased_sort_key_named_like_pk_does_not_leak_into_leading_keys() {
                 ":allowed": { "S": "tenant-good" }
             }
         });
-        let keys = extract_for_table(TargetOp::Query, "tenants", &body, executor.as_ref());
+        let keys = extract_for_table(TargetOp::Query, "tenants", &body, executor.as_ref()).unwrap();
         assert_eq!(keys, vec!["tenant-evil"], "expression: {expr}");
     }
 }
@@ -193,7 +184,7 @@ fn query_gsi_aliased_sort_key_named_like_gsi_pk_does_not_leak() {
         }
     });
     assert_eq!(
-        extract_for_table(TargetOp::Query, "tenants", &gsi_body, executor.as_ref()),
+        extract_for_table(TargetOp::Query, "tenants", &gsi_body, executor.as_ref()).unwrap(),
         vec!["org-evil"]
     );
 
@@ -210,7 +201,7 @@ fn query_gsi_aliased_sort_key_named_like_gsi_pk_does_not_leak() {
             &unknown_gsi_body,
             executor.as_ref()
         )
-        .is_empty(),
+        .is_err(),
         "unknown IndexName must fail closed"
     );
 }
@@ -233,7 +224,7 @@ fn query_valid_sort_key_predicates_and_exclusive_start_key() {
         }
     });
     assert_eq!(
-        extract_for_table(TargetOp::Query, "tenants", &between_body, executor.as_ref()),
+        extract_for_table(TargetOp::Query, "tenants", &between_body, executor.as_ref()).unwrap(),
         vec!["tenant-1"]
     );
 
@@ -255,23 +246,22 @@ fn query_valid_sort_key_predicates_and_exclusive_start_key() {
             "tenants",
             &begins_with_body,
             executor.as_ref()
-        ),
+        )
+        .unwrap(),
         vec!["tenant-2"]
     );
 
-    let paginated_body = json!({
+    // Matching ExclusiveStartKey is accepted and yields only the effective partition key.
+    let consistent_cursor_body = json!({
         "TableName": "tenants",
-        "KeyConditionExpression": "#pk = :blocked AND #tenant = :allowed",
-        "ExpressionAttributeNames": {
-            "#pk": "tenant",
-            "#tenant": "id"
-        },
+        "KeyConditionExpression": "#pk = :pk AND #tenant = :sk",
+        "ExpressionAttributeNames": { "#pk": "tenant", "#tenant": "id" },
         "ExpressionAttributeValues": {
-            ":blocked": { "S": "tenant-evil" },
-            ":allowed": { "S": "tenant-good" }
+            ":pk": { "S": "tenant-1" },
+            ":sk": { "S": "item-1" }
         },
         "ExclusiveStartKey": {
-            "tenant": { "S": "tenant-page" },
+            "tenant": { "S": "tenant-1" },
             "id": { "S": "id-1" }
         }
     });
@@ -279,12 +269,39 @@ fn query_valid_sort_key_predicates_and_exclusive_start_key() {
         extract_for_table(
             TargetOp::Query,
             "tenants",
-            &paginated_body,
+            &consistent_cursor_body,
             executor.as_ref()
-        ),
-        vec!["tenant-evil", "tenant-page"]
+        )
+        .unwrap(),
+        vec!["tenant-1"]
     );
 
+    // Mismatched ExclusiveStartKey must be rejected rather than merged into LeadingKeys.
+    let mismatched_cursor_body = json!({
+        "TableName": "tenants",
+        "KeyConditionExpression": "#pk = :blocked AND #tenant = :allowed",
+        "ExpressionAttributeNames": { "#pk": "tenant", "#tenant": "id" },
+        "ExpressionAttributeValues": {
+            ":blocked": { "S": "tenant-evil" },
+            ":allowed": { "S": "tenant-good" }
+        },
+        "ExclusiveStartKey": {
+            "tenant": { "S": "tenant-good" },
+            "id": { "S": "id-1" }
+        }
+    });
+    assert!(
+        extract_for_table(
+            TargetOp::Query,
+            "tenants",
+            &mismatched_cursor_body,
+            executor.as_ref()
+        )
+        .is_err(),
+        "mismatched ExclusiveStartKey partition must be rejected"
+    );
+
+    // ExclusiveStartKey without KeyConditionExpression must fail closed.
     let start_key_only = json!({
         "TableName": "tenants",
         "IndexName": "by_org",
@@ -293,14 +310,33 @@ fn query_valid_sort_key_predicates_and_exclusive_start_key() {
             "org": { "S": "org-page" }
         }
     });
-    assert_eq!(
+    assert!(
         extract_for_table(
             TargetOp::Query,
             "tenants",
             &start_key_only,
             executor.as_ref()
-        ),
-        vec!["org-page"]
+        )
+        .is_err(),
+        "ExclusiveStartKey alone without partition predicate must fail closed"
+    );
+
+    // Type-tag mismatch (N vs S) in ExclusiveStartKey must also be rejected.
+    let type_mismatch_cursor = json!({
+        "TableName": "tenants",
+        "KeyConditionExpression": "tenant = :pk",
+        "ExpressionAttributeValues": { ":pk": { "S": "123" } },
+        "ExclusiveStartKey": { "tenant": { "N": "123" } }
+    });
+    assert!(
+        extract_for_table(
+            TargetOp::Query,
+            "tenants",
+            &type_mismatch_cursor,
+            executor.as_ref()
+        )
+        .is_err(),
+        "ExclusiveStartKey attribute type mismatch must be rejected"
     );
 }
 
@@ -336,225 +372,249 @@ fn query_ambiguous_or_malformed_expressions_fail_closed() {
                 ":s": { "S": "tenant-other" }
             }
         });
-        let keys = extract_for_table(TargetOp::Query, "tenants", &body, executor.as_ref());
+        let res = extract_for_table(TargetOp::Query, "tenants", &body, executor.as_ref());
         assert!(
-            keys.is_empty(),
-            "ambiguous/malformed case '{label}' ({expr}) must fail closed, got {keys:?}"
+            res.is_err(),
+            "ambiguous/malformed case '{label}' ({expr}) must fail closed, got {res:?}"
         );
     }
 }
 
-#[tokio::test]
-async fn for_any_value_leading_keys_denies_disallowed_table_partition_with_aliased_sort_key() {
-    let policy = r#"{
-        "Version": "2012-10-17",
-        "Statement": [
-            {
+fn leading_keys_policy(qualifier: &str, allowed_key: &str) -> String {
+    format!(
+        r#"{{
+            "Version": "2012-10-17",
+            "Statement": [{{
                 "Effect": "Allow",
                 "Action": "dynamodb:Query",
                 "Resource": "arn:aws:dynamodb:*:*:table/tenants",
-                "Condition": {
-                    "ForAnyValue:StringEquals": {
-                        "dynamodb:LeadingKeys": ["tenant-good"]
-                    }
-                }
-            }
-        ]
-    }"#;
-    let (verifier, access_key, secret_key) = make_auth_verifier(Some(policy)).await;
-    let executor = StaticSchemaExecutor::with_schema(tenant_table_schema());
+                "Condition": {{
+                    "{qualifier}:StringEquals": {{
+                        "dynamodb:LeadingKeys": ["{allowed_key}"]
+                    }}
+                }}
+            }}]
+        }}"#
+    )
+}
+
+async fn authorize_query(
+    verifier: &SigV4Verifier,
+    access_key: &str,
+    secret_key: &str,
+    executor: &Arc<dyn PartitionExecutor>,
+    body: Value,
+) -> std::result::Result<(), DynamoError> {
     let amz_date = "20260410T120000Z";
     let now_secs = auth::sigv4::parse_amz_date(amz_date, &amz_date[..8]).unwrap();
-
-    // Attack: #pk -> tenant (tenant-evil), #tenant -> id (tenant-good).
-    // Must NOT include tenant-good in LeadingKeys, so ForAnyValue:StringEquals denies.
-    let attack_body = Arc::new(json!({
-        "TableName": "tenants",
-        "KeyConditionExpression": "#pk = :blocked AND #tenant = :allowed",
-        "ExpressionAttributeNames": {
-            "#pk": "tenant",
-            "#tenant": "id"
-        },
-        "ExpressionAttributeValues": {
-            ":blocked": { "S": "tenant-evil" },
-            ":allowed": { "S": "tenant-good" }
-        }
-    }));
-    let (attack_raw, attack_headers) =
-        signed_query(&access_key, &secret_key, amz_date, attack_body.as_ref());
-    let attack_req = SigV4Request {
+    let body = Arc::new(body);
+    let (raw, headers) = signed_query(access_key, secret_key, amz_date, body.as_ref());
+    let req = SigV4Request {
         method: "POST",
         path: "/",
         query: "",
-        headers: &attack_headers,
-        body: &attack_raw,
+        headers: &headers,
+        body: &raw,
     };
-    let attack_ctx = TableAuthContext {
+    let ctx = TableAuthContext {
         op: Some(TargetOp::Query),
-        body: Some(&attack_body),
-        executor: Some(&executor),
-        source_ip: None,
-        secure_transport: None,
-    };
-    let err = verifier
-        .verify_and_authorize_ctx_at(
-            attack_req,
-            "dynamodb:Query",
-            Some("tenants"),
-            false,
-            &attack_ctx,
-            now_secs,
-        )
-        .await
-        .expect_err("disallowed partition must be denied even when aliased sort key matches");
-    assert_eq!(err.code, DynamoErrorCode::AccessDeniedException);
-
-    // Legitimate query targeting tenant-good must still be allowed.
-    let allowed_body = Arc::new(json!({
-        "TableName": "tenants",
-        "KeyConditionExpression": "#pk = :allowed AND #tenant = :sk",
-        "ExpressionAttributeNames": {
-            "#pk": "tenant",
-            "#tenant": "id"
-        },
-        "ExpressionAttributeValues": {
-            ":allowed": { "S": "tenant-good" },
-            ":sk": { "S": "item-1" }
-        }
-    }));
-    let (allowed_raw, allowed_headers) =
-        signed_query(&access_key, &secret_key, amz_date, allowed_body.as_ref());
-    let allowed_req = SigV4Request {
-        method: "POST",
-        path: "/",
-        query: "",
-        headers: &allowed_headers,
-        body: &allowed_raw,
-    };
-    let allowed_ctx = TableAuthContext {
-        op: Some(TargetOp::Query),
-        body: Some(&allowed_body),
-        executor: Some(&executor),
+        body: Some(&body),
+        executor: Some(executor),
         source_ip: None,
         secure_transport: None,
     };
     verifier
         .verify_and_authorize_ctx_at(
-            allowed_req,
+            req,
             "dynamodb:Query",
             Some("tenants"),
             false,
-            &allowed_ctx,
+            &ctx,
             now_secs,
         )
         .await
-        .expect("authorized partition with aliased sort key must allow");
+        .map(|_| ())
+}
+
+#[tokio::test]
+async fn for_any_value_leading_keys_denies_disallowed_table_partition_with_aliased_sort_key() {
+    let policy = leading_keys_policy("ForAnyValue", "tenant-good");
+    let (verifier, access_key, secret_key) = make_auth_verifier(Some(&policy)).await;
+    let executor = StaticSchemaExecutor::with_schema(tenant_table_schema());
+
+    let err = authorize_query(
+        &verifier,
+        &access_key,
+        &secret_key,
+        &executor,
+        json!({
+            "TableName": "tenants",
+            "KeyConditionExpression": "#pk = :blocked AND #tenant = :allowed",
+            "ExpressionAttributeNames": { "#pk": "tenant", "#tenant": "id" },
+            "ExpressionAttributeValues": { ":blocked": { "S": "tenant-evil" }, ":allowed": { "S": "tenant-good" } }
+        }),
+    )
+    .await
+    .expect_err("disallowed partition must be denied even when aliased sort key matches");
+    assert_eq!(err.code, DynamoErrorCode::AccessDeniedException);
+
+    authorize_query(
+        &verifier,
+        &access_key,
+        &secret_key,
+        &executor,
+        json!({
+            "TableName": "tenants",
+            "KeyConditionExpression": "#pk = :allowed AND #tenant = :sk",
+            "ExpressionAttributeNames": { "#pk": "tenant", "#tenant": "id" },
+            "ExpressionAttributeValues": { ":allowed": { "S": "tenant-good" }, ":sk": { "S": "item-1" } }
+        }),
+    )
+    .await
+    .expect("authorized partition with aliased sort key must allow");
 }
 
 #[tokio::test]
 async fn for_any_value_leading_keys_denies_disallowed_gsi_partition_with_aliased_sort_key() {
-    let policy = r#"{
-        "Version": "2012-10-17",
-        "Statement": [
-            {
-                "Effect": "Allow",
-                "Action": "dynamodb:Query",
-                "Resource": "arn:aws:dynamodb:*:*:table/tenants",
-                "Condition": {
-                    "ForAnyValue:StringEquals": {
-                        "dynamodb:LeadingKeys": ["org-good"]
-                    }
-                }
-            }
-        ]
-    }"#;
-    let (verifier, access_key, secret_key) = make_auth_verifier(Some(policy)).await;
+    let policy = leading_keys_policy("ForAnyValue", "org-good");
+    let (verifier, access_key, secret_key) = make_auth_verifier(Some(&policy)).await;
     let executor = StaticSchemaExecutor::with_schema(tenant_table_schema());
-    let amz_date = "20260410T120000Z";
-    let now_secs = auth::sigv4::parse_amz_date(amz_date, &amz_date[..8]).unwrap();
 
-    // Attack on GSI by_org: #gpk -> org (org-evil), #org -> created_at (org-good).
-    let attack_body = Arc::new(json!({
-        "TableName": "tenants",
-        "IndexName": "by_org",
-        "KeyConditionExpression": "#gpk = :blocked AND #org = :allowed",
-        "ExpressionAttributeNames": {
-            "#gpk": "org",
-            "#org": "created_at"
-        },
-        "ExpressionAttributeValues": {
-            ":blocked": { "S": "org-evil" },
-            ":allowed": { "S": "org-good" }
-        }
-    }));
-    let (attack_raw, attack_headers) =
-        signed_query(&access_key, &secret_key, amz_date, attack_body.as_ref());
-    let attack_req = SigV4Request {
-        method: "POST",
-        path: "/",
-        query: "",
-        headers: &attack_headers,
-        body: &attack_raw,
-    };
-    let attack_ctx = TableAuthContext {
-        op: Some(TargetOp::Query),
-        body: Some(&attack_body),
-        executor: Some(&executor),
-        source_ip: None,
-        secure_transport: None,
-    };
-    let err = verifier
-        .verify_and_authorize_ctx_at(
-            attack_req,
-            "dynamodb:Query",
-            Some("tenants"),
-            false,
-            &attack_ctx,
-            now_secs,
-        )
-        .await
-        .expect_err("disallowed GSI partition must be denied even when aliased sort key matches");
+    let err = authorize_query(
+        &verifier,
+        &access_key,
+        &secret_key,
+        &executor,
+        json!({
+            "TableName": "tenants",
+            "IndexName": "by_org",
+            "KeyConditionExpression": "#gpk = :blocked AND #org = :allowed",
+            "ExpressionAttributeNames": { "#gpk": "org", "#org": "created_at" },
+            "ExpressionAttributeValues": { ":blocked": { "S": "org-evil" }, ":allowed": { "S": "org-good" } }
+        }),
+    )
+    .await
+    .expect_err("disallowed GSI partition must be denied even when aliased sort key matches");
     assert_eq!(err.code, DynamoErrorCode::AccessDeniedException);
 
-    // Legitimate GSI query targeting org-good must allow.
-    let allowed_body = Arc::new(json!({
-        "TableName": "tenants",
-        "IndexName": "by_org",
-        "KeyConditionExpression": "#gpk = :allowed AND begins_with(#org, :prefix)",
-        "ExpressionAttributeNames": {
-            "#gpk": "org",
-            "#org": "created_at"
-        },
-        "ExpressionAttributeValues": {
-            ":allowed": { "S": "org-good" },
-            ":prefix": { "S": "2026-" }
+    authorize_query(
+        &verifier,
+        &access_key,
+        &secret_key,
+        &executor,
+        json!({
+            "TableName": "tenants",
+            "IndexName": "by_org",
+            "KeyConditionExpression": "#gpk = :allowed AND begins_with(#org, :prefix)",
+            "ExpressionAttributeNames": { "#gpk": "org", "#org": "created_at" },
+            "ExpressionAttributeValues": { ":allowed": { "S": "org-good" }, ":prefix": { "S": "2026-" } }
+        }),
+    )
+    .await
+    .expect("authorized GSI partition with aliased sort key must allow");
+}
+
+#[tokio::test]
+async fn query_cursor_predicate_disagreement_and_unresolved_expr_are_denied() {
+    let executor = StaticSchemaExecutor::with_schema(tenant_table_schema());
+    for qualifier in ["ForAnyValue", "ForAllValues"] {
+        let policy = leading_keys_policy(qualifier, "tenant-good");
+        let (verifier, access_key, secret_key) = make_auth_verifier(Some(&policy)).await;
+
+        let denied_cases = [
+            (
+                "allowed cursor with disallowed predicate",
+                json!({
+                    "TableName": "tenants",
+                    "KeyConditionExpression": "tenant = :blocked",
+                    "ExpressionAttributeValues": { ":blocked": { "S": "tenant-evil" } },
+                    "ExclusiveStartKey": { "tenant": { "S": "tenant-good" }, "id": { "S": "1" } }
+                }),
+            ),
+            (
+                "disallowed cursor with allowed predicate",
+                json!({
+                    "TableName": "tenants",
+                    "KeyConditionExpression": "tenant = :allowed",
+                    "ExpressionAttributeValues": { ":allowed": { "S": "tenant-good" } },
+                    "ExclusiveStartKey": { "tenant": { "S": "tenant-evil" }, "id": { "S": "1" } }
+                }),
+            ),
+            (
+                "allowed cursor with unresolved expression",
+                json!({
+                    "TableName": "tenants",
+                    "KeyConditionExpression": "#missing = :v",
+                    "ExpressionAttributeValues": { ":v": { "S": "tenant-evil" } },
+                    "ExclusiveStartKey": { "tenant": { "S": "tenant-good" }, "id": { "S": "1" } }
+                }),
+            ),
+            (
+                "allowed cursor with malformed expression",
+                json!({
+                    "TableName": "tenants",
+                    "KeyConditionExpression": "tenant = :a OR tenant = :b",
+                    "ExpressionAttributeValues": {
+                        ":a": { "S": "tenant-evil" },
+                        ":b": { "S": "tenant-good" }
+                    },
+                    "ExclusiveStartKey": { "tenant": { "S": "tenant-good" }, "id": { "S": "1" } }
+                }),
+            ),
+            (
+                "allowed cursor without KeyConditionExpression",
+                json!({
+                    "TableName": "tenants",
+                    "ExclusiveStartKey": { "tenant": { "S": "tenant-good" }, "id": { "S": "1" } }
+                }),
+            ),
+        ];
+
+        for (label, body) in denied_cases {
+            let err = authorize_query(&verifier, &access_key, &secret_key, &executor, body)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.code,
+                DynamoErrorCode::AccessDeniedException,
+                "{qualifier}: {label}"
+            );
         }
-    }));
-    let (allowed_raw, allowed_headers) =
-        signed_query(&access_key, &secret_key, amz_date, allowed_body.as_ref());
-    let allowed_req = SigV4Request {
-        method: "POST",
-        path: "/",
-        query: "",
-        headers: &allowed_headers,
-        body: &allowed_raw,
-    };
-    let allowed_ctx = TableAuthContext {
-        op: Some(TargetOp::Query),
-        body: Some(&allowed_body),
-        executor: Some(&executor),
-        source_ip: None,
-        secure_transport: None,
-    };
-    verifier
-        .verify_and_authorize_ctx_at(
-            allowed_req,
-            "dynamodb:Query",
-            Some("tenants"),
-            false,
-            &allowed_ctx,
-            now_secs,
+
+        // Consistent allowed cursor and predicate must still allow.
+        authorize_query(
+            &verifier,
+            &access_key,
+            &secret_key,
+            &executor,
+            json!({
+                "TableName": "tenants",
+                "KeyConditionExpression": "tenant = :allowed",
+                "ExpressionAttributeValues": { ":allowed": { "S": "tenant-good" } },
+                "ExclusiveStartKey": { "tenant": { "S": "tenant-good" }, "id": { "S": "1" } }
+            }),
         )
         .await
-        .expect("authorized GSI partition with aliased sort key must allow");
+        .unwrap_or_else(|e| panic!("{qualifier}: consistent allowed cursor must allow: {e:?}"));
+    }
+
+    // GSI cursor-and-predicate disagreement under ForAnyValue:StringEquals must also deny.
+    let gsi_policy = leading_keys_policy("ForAnyValue", "org-good");
+    let (verifier, access_key, secret_key) = make_auth_verifier(Some(&gsi_policy)).await;
+    let err = authorize_query(
+        &verifier,
+        &access_key,
+        &secret_key,
+        &executor,
+        json!({
+            "TableName": "tenants",
+            "IndexName": "by_org",
+            "KeyConditionExpression": "org = :blocked",
+            "ExpressionAttributeValues": { ":blocked": { "S": "org-evil" } },
+            "ExclusiveStartKey": { "org": { "S": "org-good" }, "created_at": { "S": "2026" } }
+        }),
+    )
+    .await
+    .expect_err("GSI cursor disagreement must be denied under ForAnyValue:StringEquals");
+    assert_eq!(err.code, DynamoErrorCode::AccessDeniedException);
 }
