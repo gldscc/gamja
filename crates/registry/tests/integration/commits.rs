@@ -222,10 +222,7 @@ async fn durable_terminal_cleanup_gc_and_lost_replies_survive_reopen_without_ret
         assert_eq!(pending.await.unwrap().status, 201);
         assert_eq!(srv.put(&first_target, &[]).await.status, 201);
         assert_eq!(
-            (
-                ctl(&recs).0,
-                ctl(&recs).1 - srv.gateway.leased_spool_bytes()
-            ),
+            srv.gateway.durable_spool_counters().unwrap(),
             (0, body.len() as u64)
         );
         assert!(load_upload_val(&recs, &format!("gc/{id}")).is_some());
@@ -240,13 +237,7 @@ async fn durable_terminal_cleanup_gc_and_lost_replies_survive_reopen_without_ret
         let gen0 = p.raw_store().generation().unwrap();
         assert_eq!(fsrv.put(&tgt, &[]).await.status, 201);
         assert_eq!(p.raw_store().generation().unwrap(), gen0);
-        assert_eq!(
-            (
-                ctl(&fclient).0,
-                ctl(&fclient).1 - fsrv.gateway.leased_spool_bytes()
-            ),
-            (0, 0)
-        );
+        assert_eq!(fsrv.gateway.durable_spool_counters().unwrap(), (0, 0));
         for pfx in ["gc/", "part/", "intent/"] {
             assert!(list_upload_keys(&fclient, pfx).is_empty());
         }

@@ -11,7 +11,7 @@ use http_body_util::BodyExt;
 use hyper::{Request, body::Incoming, service::service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use model::{CachePadded, DatasetId, Result as DomainResult};
-use parking_lot::{Mutex, MutexGuard};
+use parking_lot::{Mutex, MutexGuard, RwLock};
 use std::{
     sync::{
         Arc,
@@ -35,7 +35,7 @@ pub(crate) struct State {
     inflight_bytes: AtomicU64,
     /// Bounded local spool-quota lease pre-reserved from `"control"` to avoid per-PATCH CAS contention.
     leased_spool_bytes: AtomicU64,
-    spool_lease_lock: Mutex<()>,
+    spool_lease_lock: RwLock<()>,
     closed: AtomicBool,
     uploads: [CachePadded<Mutex<()>>; 64],
     repositories: [CachePadded<Mutex<()>>; 64],
@@ -59,8 +59,13 @@ impl State {
         self.leased_spool_bytes.load(Ordering::Acquire)
     }
 
-    pub(crate) fn durable_spool_bytes(&self, control_bytes: u64) -> u64 {
-        control_bytes.saturating_sub(self.leased_spool_bytes())
+    pub(crate) fn durable_spool_counters(&self) -> Result<(u64, u64)> {
+        let _lease = self.spool_lease_lock.read();
+        let counters = storage::counters(self)?;
+        Ok((
+            counters.uploads,
+            counters.bytes.saturating_sub(self.leased_spool_bytes()),
+        ))
     }
 
     fn spool_lease_batch_bytes(&self) -> u64 {
@@ -83,7 +88,7 @@ impl State {
         if bytes == 0 || self.try_take_leased_spool(bytes) {
             return Ok(());
         }
-        let _refill = self.spool_lease_lock.lock();
+        let _refill = self.spool_lease_lock.write();
         if self.try_take_leased_spool(bytes) {
             return Ok(());
         }
@@ -141,7 +146,7 @@ impl State {
     }
 
     fn flush_spool_lease_to(&self, target_keep: u64) -> Result<()> {
-        let _refill = self.spool_lease_lock.lock();
+        let _refill = self.spool_lease_lock.write();
         let mut returned = 0u64;
         let _ = self
             .leased_spool_bytes
@@ -250,7 +255,7 @@ pub(crate) fn init_state(
         auth,
         inflight_bytes: AtomicU64::new(0),
         leased_spool_bytes: AtomicU64::new(0),
-        spool_lease_lock: Mutex::new(()),
+        spool_lease_lock: RwLock::new(()),
         closed: AtomicBool::new(false),
         uploads: std::array::from_fn(|_| CachePadded::new(Mutex::new(()))),
         repositories: std::array::from_fn(|_| CachePadded::new(Mutex::new(()))),
@@ -341,8 +346,32 @@ impl Gateway {
     }
 
     #[doc(hidden)]
-    pub fn leased_spool_bytes(&self) -> u64 {
-        self.state.leased_spool_bytes()
+    pub fn durable_spool_counters(&self) -> DomainResult<(u64, u64)> {
+        Self::durable_spool_counters_across(&[self])
+    }
+
+    #[doc(hidden)]
+    pub fn durable_spool_counters_across(gateways: &[&Self]) -> DomainResult<(u64, u64)> {
+        let mut sorted: Vec<&Self> = gateways.to_vec();
+        sorted.sort_by_key(|g| Arc::as_ptr(&g.state) as usize);
+        sorted.dedup_by_key(|g| Arc::as_ptr(&g.state) as usize);
+        let _guards: Vec<_> = sorted
+            .iter()
+            .map(|g| g.state.spool_lease_lock.read())
+            .collect();
+        let Some(first) = sorted.first() else {
+            return Err(model::Error::invalid_input(
+                "durable_spool_counters_across",
+                "requires at least one gateway",
+            ));
+        };
+        let counters =
+            storage::counters(&first.state).map_err(|err| model::Error::corruption(err.message))?;
+        let leased: u64 = sorted.iter().map(|g| g.state.leased_spool_bytes()).sum();
+        let durable_bytes = counters.bytes.checked_sub(leased).ok_or_else(|| {
+            model::Error::corruption("spool lease exceeded durable control counter")
+        })?;
+        Ok((counters.uploads, durable_bytes))
     }
 }
 
@@ -409,7 +438,7 @@ mod tests {
             auth: None,
             inflight_bytes: AtomicU64::new(0),
             leased_spool_bytes: AtomicU64::new(0),
-            spool_lease_lock: Mutex::new(()),
+            spool_lease_lock: RwLock::new(()),
             closed: AtomicBool::new(false),
             uploads: std::array::from_fn(|_| CachePadded::new(Mutex::new(()))),
             repositories: std::array::from_fn(|_| CachePadded::new(Mutex::new(()))),
@@ -449,5 +478,33 @@ mod tests {
         let _u = state.lock_upload("upload-1");
         let _r = state.lock_repository("org/app");
         let _c = state.lock_counter();
+    }
+
+    #[test]
+    fn durable_spool_counters_never_observes_mid_flush_split_update() {
+        let state = Arc::new(test_state());
+        let done = Arc::new(AtomicBool::new(false));
+        let reader_state = state.clone();
+        let reader_done = done.clone();
+        let reader = std::thread::spawn(move || {
+            while !reader_done.load(Ordering::Acquire) {
+                let (uploads, durable_bytes) = reader_state.durable_spool_counters().unwrap();
+                assert_eq!(uploads, 0);
+                assert!(
+                    durable_bytes == 0 || durable_bytes == 128 * 1024,
+                    "unexpected durable_bytes during concurrent flush: {durable_bytes}"
+                );
+            }
+        });
+        for _ in 0..64 {
+            state.reserve_spool_quota(128 * 1024).unwrap();
+            assert_eq!(state.durable_spool_counters().unwrap(), (0, 128 * 1024));
+            state.release_spool_quota(128 * 1024).unwrap();
+            assert_eq!(state.durable_spool_counters().unwrap(), (0, 0));
+            state.flush_spool_lease().unwrap();
+            assert_eq!(state.durable_spool_counters().unwrap(), (0, 0));
+        }
+        done.store(true, Ordering::Release);
+        reader.join().unwrap();
     }
 }
