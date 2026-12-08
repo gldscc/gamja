@@ -719,11 +719,35 @@ fn k8s_sa_jwt_zero_touch_bootstrap_e2e_over_live_controller_tls() -> Result<()> 
             init.ca_sha256_pin,
             &evil_sa_jwt,
             "fallback",
-            vec!["localhost".into()],
+            vec!["gamja-gw-s3.storage.svc.cluster.local".into()],
             vec!["127.0.0.1".into()],
         ),
         Err(Error::Unauthorized)
     ));
+    // Unrelated service DNS SAN, localhost, and non-loopback IP SAN are rejected fail-closed.
+    for (bad_dns, bad_ips) in [
+        (
+            vec!["gamja-controller.storage.svc.cluster.local".into()],
+            vec![],
+        ),
+        (vec!["localhost".into()], vec![]),
+        (
+            vec!["gamja-gw-s3.storage.svc.cluster.local".into()],
+            vec!["10.96.0.1".into()],
+        ),
+    ] {
+        assert!(matches!(
+            ControllerClient::enroll_with_k8s_sa(
+                &seeds,
+                init.ca_sha256_pin,
+                &valid_jwt,
+                "fallback",
+                bad_dns,
+                bad_ips,
+            ),
+            Err(Error::Unauthorized)
+        ));
+    }
 
     // 2. Full zero-touch K8s SA bootstrap without any prior client cert or join token.
     let token_file = dir.path().join("sa-token");
@@ -740,7 +764,7 @@ fn k8s_sa_jwt_zero_touch_bootstrap_e2e_over_live_controller_tls() -> Result<()> 
                 ca_sha256_pin: init.ca_sha256_pin,
                 pki_dir: pki_dir.clone(),
                 node_id: "fallback-node".into(),
-                dns_names: vec!["localhost".into()],
+                dns_names: vec!["gamja-gw-s3.storage.svc.cluster.local".into()],
                 ip_addrs: vec!["127.0.0.1".into()],
                 renew_before_secs: 60,
                 discover_wait_ms: 400,
@@ -795,7 +819,7 @@ fn k8s_sa_jwt_zero_touch_bootstrap_e2e_over_live_controller_tls() -> Result<()> 
                 ca_sha256_pin: init.ca_sha256_pin,
                 pki_dir,
                 node_id: "fallback-node".into(),
-                dns_names: vec!["localhost".into()],
+                dns_names: vec!["gamja-gw-s3.storage.svc.cluster.local".into()],
                 ip_addrs: vec!["127.0.0.1".into()],
                 renew_before_secs: 60,
                 discover_wait_ms: 400,
