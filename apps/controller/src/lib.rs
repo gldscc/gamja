@@ -67,10 +67,25 @@ impl ControllerNode {
     }
 
     pub fn start_with_listener(
-        config: ControllerConfig,
+        mut config: ControllerConfig,
         prebound_listener: Option<PreboundListener>,
     ) -> Result<Self> {
         config.validate()?;
+        if let Some(listener) = prebound_listener.as_ref() {
+            let bound = listener.addr();
+            let ip_matches = bound.ip() == config.bind.ip();
+            let port_matches = config.bind.port() == 0 || bound.port() == config.bind.port();
+            if !ip_matches || !port_matches {
+                return Err(Error::InvalidArgument(
+                    format!(
+                        "prebound listener address {bound} does not match controller config.bind {}",
+                        config.bind
+                    )
+                    .into(),
+                ));
+            }
+            config.bind = bound;
+        }
         let _ = ensure_single_node_pki(&config)?;
         let pki_dir = config.pki_dir();
         let ca_pem = control::read_file(&pki_dir.join("ca.crt"), MAX_PEM_BYTES)?.to_vec();
@@ -612,6 +627,82 @@ mod tests {
         assert!(!bad_s1.join("pki").exists());
         assert!(!bad_s2.join("pki").exists());
         assert!(!bad_s3.join("pki").exists());
+
+        Ok(())
+    }
+
+    #[test]
+    fn start_with_listener_rejects_mismatched_address_before_init_and_resolves_port_zero()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let make_cfg = |bind: &str, advertise_port: u16, state_dir: &Path| -> ControllerConfig {
+            serde_json::from_value(serde_json::json!({
+                "cluster_id": "prebound-check",
+                "group_id": "00000000000000000000000000000001",
+                "replica_id": "00000000000000000000000000000001",
+                "node_id": "ctrl-1",
+                "bind": bind,
+                "advertise_addr": format!("https://127.0.0.1:{advertise_port}"),
+                "state_dir": state_dir,
+                "peers": [],
+                "cert_dns_names": ["localhost"],
+                "cert_ip_addrs": ["127.0.0.1"],
+            }))
+            .expect("valid controller config json")
+        };
+
+        // 1. Mismatched non-zero port is rejected before PKI or state initialization.
+        let listener = PreboundListener::bind_loopback_ephemeral(false)?;
+        let bound = listener.addr();
+        let wrong_port = if bound.port() == u16::MAX {
+            bound.port() - 1
+        } else {
+            bound.port() + 1
+        };
+        let bad_port_dir = dir.path().join("bad-port");
+        let cfg = make_cfg(
+            &format!("127.0.0.1:{wrong_port}"),
+            wrong_port,
+            &bad_port_dir,
+        );
+        let err = match ControllerNode::start_with_listener(cfg, Some(listener)) {
+            Ok(_) => panic!("mismatched port must be rejected"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, Error::InvalidArgument(_)),
+            "unexpected error: {err:?}"
+        );
+        assert!(
+            !bad_port_dir.exists(),
+            "mismatched listener must not create state_dir or PKI"
+        );
+
+        // 2. Mismatched IP (even with port 0) is rejected before PKI or state initialization.
+        let listener = PreboundListener::bind_loopback_ephemeral(false)?;
+        let bad_ip_dir = dir.path().join("bad-ip");
+        let cfg = make_cfg("0.0.0.0:0", listener.addr().port(), &bad_ip_dir);
+        let err = match ControllerNode::start_with_listener(cfg, Some(listener)) {
+            Ok(_) => panic!("mismatched IP must be rejected"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, Error::InvalidArgument(_)),
+            "unexpected error: {err:?}"
+        );
+        assert!(
+            !bad_ip_dir.exists(),
+            "mismatched listener IP must not create state_dir or PKI"
+        );
+
+        // 3. Matching IP with port 0 succeeds and resolves config.bind to the bound address.
+        let listener = PreboundListener::bind_loopback_ephemeral(false)?;
+        let bound = listener.addr();
+        let ok_dir = dir.path().join("port-zero-ok");
+        let cfg = make_cfg("127.0.0.1:0", bound.port(), &ok_dir);
+        let node = ControllerNode::start_with_listener(cfg, Some(listener))?;
+        assert_eq!(node.address(), bound);
+        assert_eq!(node.config.bind, bound);
 
         Ok(())
     }
