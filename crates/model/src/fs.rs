@@ -208,6 +208,29 @@ fn is_allowed_os_root_symlink_ancestor(path: &Path) -> bool {
     }
 }
 
+fn is_permission_denied(err: &Error) -> bool {
+    matches!(err, Error::Io(io_err) if io_err.kind() == std::io::ErrorKind::PermissionDenied)
+}
+
+fn is_non_writable_ancestor(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Access, AtFlags, CWD, accessat};
+        // Query effective credentials (AT_EACCESS) — the same credentials `mkdir(2)` uses.
+        // Only treat an existing upper ancestor as non-writable when the kernel explicitly
+        // denies W_OK (EACCES / EROFS); all other outcomes fail closed.
+        matches!(
+            accessat(CWD, path, Access::WRITE_OK, AtFlags::EACCESS),
+            Err(rustix::io::Errno::ACCESS | rustix::io::Errno::ROFS)
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 fn create_private_dir_tree<F>(
     dir: &Path,
     not_dir_err: &'static str,
@@ -239,7 +262,7 @@ where
             Component::Normal(_) => {
                 saw_normal = true;
                 let is_leaf = components.peek().is_none();
-                match fs::symlink_metadata(&current) {
+                let created = match fs::symlink_metadata(&current) {
                     Ok(meta) => {
                         if !meta.is_dir()
                             && (is_leaf
@@ -248,12 +271,14 @@ where
                         {
                             return Err(Error::InvalidArgument(not_dir_err.into()));
                         }
+                        false
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                         match create_private_dir_once(&current) {
-                            Ok(()) => {}
+                            Ok(()) => true,
                             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
                                 ensure_existing_dir(&current, not_dir_err)?;
+                                false
                             }
                             Err(err) if err.kind() == std::io::ErrorKind::NotADirectory => {
                                 return Err(Error::InvalidArgument(not_dir_err.into()));
@@ -265,9 +290,23 @@ where
                         return Err(Error::InvalidArgument(not_dir_err.into()));
                     }
                     Err(err) => return Err(err.into()),
-                }
+                };
 
-                sync_dir_fn(parent_dir_for_sync(&current))?;
+                let parent = parent_dir_for_sync(&current);
+                if let Err(err) = sync_dir_fn(parent) {
+                    // Always fail closed when we created this child, when syncing the leaf's
+                    // parent, on any non-PermissionDenied error, or when the ancestor is writable
+                    // (meaning a prior attempt could have created a child entry that still needs
+                    // syncing). Only skip PermissionDenied on genuinely non-writable traverse-only
+                    // upper ancestors (e.g. root-owned 0711 or 0111 directories above data root).
+                    if created
+                        || is_leaf
+                        || !is_permission_denied(&err)
+                        || !is_non_writable_ancestor(parent)
+                    {
+                        return Err(err);
+                    }
+                }
             }
         }
     }
@@ -931,6 +970,71 @@ mod tests {
                     Error::Io(io_err) => assert_eq!(io_err.kind(), ErrorKind::PermissionDenied),
                     other => panic!("expected PermissionDenied, got {other:?}"),
                 }
+            }
+
+            // Traverse-only (0o111) non-writable ancestor above a readable/writable (0o700) data
+            // directory must still permit nested creation and sync all managed parents + leaf.
+            let traverse = dir.path().join("traverse-only");
+            let data = traverse.join("data");
+            fs::create_dir(&traverse)?;
+            fs::create_dir(&data)?;
+            fs::set_permissions(&data, fs::Permissions::from_mode(0o700))?;
+            fs::set_permissions(&traverse, fs::Permissions::from_mode(0o111))?;
+
+            let target = data.join("a").join("b").join("c");
+            let mut managed_synced = Vec::new();
+            let traverse_res = create_private_dir_tree(&target, "not a dir", |p| {
+                let res = sync_dir(p);
+                if res.is_ok() && p.starts_with(&data) {
+                    managed_synced.push(p.to_path_buf());
+                }
+                res
+            });
+            let _ = fs::set_permissions(&traverse, fs::Permissions::from_mode(0o700));
+            traverse_res?;
+            for created_path in [data.join("a"), data.join("a/b"), target.clone()] {
+                assert!(created_path.is_dir());
+                assert_eq!(
+                    fs::symlink_metadata(&created_path)?.permissions().mode() & 0o777,
+                    0o700
+                );
+            }
+            assert_eq!(
+                managed_synced,
+                vec![data.clone(), data.join("a"), data.join("a/b"), target]
+            );
+
+            // Write+search without read (0o300) ancestor allows mkdir but denies sync_dir; both
+            // initial call and retry must fail with PermissionDenied until read permission is
+            // restored (skipped only if running as root where DAC bits do not deny open).
+            let write_only = dir.path().join("write-only");
+            fs::create_dir(&write_only)?;
+            fs::set_permissions(&write_only, fs::Permissions::from_mode(0o300))?;
+            let open_denied = matches!(
+                fs::File::open(&write_only),
+                Err(err) if err.kind() == ErrorKind::PermissionDenied
+            );
+            let wo_target = write_only.join("mid").join("leaf");
+            let first = ensure_dir(&wo_target, "not a dir");
+            let second = ensure_dir(&wo_target, "not a dir");
+            let _ = fs::set_permissions(&write_only, fs::Permissions::from_mode(0o700));
+            if open_denied {
+                match first {
+                    Err(Error::Io(io_err)) => {
+                        assert_eq!(io_err.kind(), ErrorKind::PermissionDenied)
+                    }
+                    other => panic!("expected PermissionDenied on first call, got {other:?}"),
+                }
+                match second {
+                    Err(Error::Io(io_err)) => {
+                        assert_eq!(io_err.kind(), ErrorKind::PermissionDenied)
+                    }
+                    other => panic!("expected PermissionDenied on retry, got {other:?}"),
+                }
+                assert!(write_only.join("mid").is_dir());
+                assert!(!wo_target.exists());
+                ensure_dir(&wo_target, "not a dir")?;
+                assert!(wo_target.is_dir());
             }
         }
 
