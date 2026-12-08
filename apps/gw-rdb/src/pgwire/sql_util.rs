@@ -121,52 +121,98 @@ pub fn is_describable_query(sql: &str) -> bool {
 
 /// Apply PostgreSQL startup parameters (including `database`, `user`, `application_name`,
 /// `options` like `-c branch=pr_123 -c as_of=42`, or direct `branch` / `as_of` params).
-pub fn apply_startup_params(params: &BTreeMap<String, String>, session: &mut RdbSessionContext) {
-    if let Some(user) = params.get("user")
-        && !user.is_empty()
+///
+/// Moves the remaining parameter map directly into `session.params` when empty so no
+/// overlapping `BTreeMap` allocation occurs during session conversion.
+pub fn apply_startup_params(mut params: BTreeMap<String, String>, session: &mut RdbSessionContext) {
+    if let Some(v) = params.remove("user")
+        && !v.is_empty()
     {
-        session.user = user.clone();
+        session.user = v;
     }
-    if let Some(db) = params.get("database")
-        && !db.is_empty()
+    if let Some(v) = params.remove("database")
+        && !v.is_empty()
     {
-        session.database = db.clone();
-    } else if !session.user.is_empty() {
-        session.database = "postgres".to_owned();
+        session.database = v;
     }
-    for (k, v) in params {
-        if k == "branch" && !v.is_empty() {
-            session.branch = Some(v.clone());
-        } else if k == "as_of"
-            && let Ok(seq) = v.parse::<u64>()
-        {
-            session.as_of = Some(AsOfPoint::Generation(seq));
-        } else if k == "options" {
-            parse_pg_options(v, session);
-        } else if k != "user" && k != "database" {
-            session.params.insert(k.clone(), v.clone());
+    if let Some(v) = params.remove("branch")
+        && !v.is_empty()
+    {
+        session.branch = Some(v);
+    }
+    if let Some(v) = params.remove("as_of")
+        && let Ok(seq) = v.parse::<u64>()
+    {
+        session.as_of = Some(AsOfPoint::Generation(seq));
+    }
+    if session.params.is_empty() {
+        let options = params.remove("options");
+        session.params = params;
+        if let Some(v) = options {
+            parse_pg_options_with_direct_precedence(&v, session);
         }
+    } else {
+        for (k, v) in params {
+            if k == "options" {
+                parse_pg_options(&v, session);
+            } else {
+                session.params.insert(k, v);
+            }
+        }
+    }
+    if session.database.is_empty() && !session.user.is_empty() {
+        session.database = "postgres".to_owned();
     }
 }
 
-fn parse_pg_options(options: &str, session: &mut RdbSessionContext) {
-    let mut tokens = options.split_whitespace().peekable();
-    while let Some(tok) = tokens.next() {
-        let kv = if let Some(rest) = tok.strip_prefix("-c") {
-            if rest.is_empty() {
-                tokens.next().unwrap_or("")
-            } else {
+fn iter_pg_options(options: &str) -> impl Iterator<Item = (&str, &str)> {
+    let mut tokens = options.split_whitespace();
+    std::iter::from_fn(move || {
+        while let Some(tok) = tokens.next() {
+            let kv = if let Some(rest) = tok.strip_prefix("-c") {
+                if rest.is_empty() {
+                    tokens.next().unwrap_or("")
+                } else {
+                    rest
+                }
+            } else if let Some(rest) = tok.strip_prefix("--") {
                 rest
+            } else {
+                continue;
+            };
+            if let Some(pair) = kv.split_once('=') {
+                return Some(pair);
             }
-        } else if let Some(rest) = tok.strip_prefix("--") {
-            rest
-        } else {
-            continue;
-        };
-        let Some((k, v)) = kv.split_once('=') else {
-            continue;
-        };
+        }
+        None
+    })
+}
+
+fn parse_pg_options(options: &str, session: &mut RdbSessionContext) {
+    for (k, v) in iter_pg_options(options) {
         apply_session_kv(k, v, session);
+    }
+}
+
+/// Apply `options` onto a `session` whose `session.params` already holds the direct startup
+/// parameters moved in-place. Preserves the sorted `BTreeMap` traversal precedence where direct
+/// parameters lexicographically greater than `"options"` (e.g. `work_mem`, `statement_timeout`)
+/// take precedence over `options`, while `options` overrides direct parameters less than or equal
+/// to `"options"` (e.g. `application_name`, `branch`, `as_of`).
+fn parse_pg_options_with_direct_precedence(options: &str, session: &mut RdbSessionContext) {
+    let mut deferred_after_options: Vec<(String, &str)> = Vec::new();
+    for (k, v) in iter_pg_options(options) {
+        let lower = k.to_ascii_lowercase();
+        if matches!(lower.as_str(), "search_path" | "branch" | "as_of")
+            || lower.as_str() <= "options"
+        {
+            apply_session_kv(k, v, session);
+        } else if !session.params.contains_key(&lower) {
+            deferred_after_options.push((lower, v));
+        }
+    }
+    for (k, v) in deferred_after_options {
+        session.params.insert(k, v.to_owned());
     }
 }
 
@@ -279,4 +325,97 @@ fn try_skip_dollar_quote(bytes: &[u8], start: usize) -> Option<usize> {
         pos += 1;
     }
     Some(bytes.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_startup_params_preserves_direct_vs_options_precedence_in_place() {
+        let mut params = BTreeMap::new();
+        params.insert("a_direct".to_owned(), "keep_in_place".to_owned());
+        params.insert("user".to_owned(), "alice".to_owned());
+        params.insert("database".to_owned(), "mydb".to_owned());
+        params.insert("application_name".to_owned(), "direct_app".to_owned());
+        params.insert("branch".to_owned(), "main".to_owned());
+        params.insert("as_of".to_owned(), "10".to_owned());
+        params.insert("work_mem".to_owned(), "8MB".to_owned());
+        params.insert("statement_timeout".to_owned(), "5000".to_owned());
+        params.insert(
+            "options".to_owned(),
+            "-c application_name=opt_app -c branch=pr_1 -c as_of=20 \
+             -c work_mem=4MB -c STATEMENT_TIMEOUT=1000 \
+             -c timezone=America/New_York -c timezone=UTC"
+                .to_owned(),
+        );
+
+        let pre_slot: *const String = params.get("a_direct").unwrap();
+        let pre_buf: *const u8 = params.get("a_direct").unwrap().as_ptr();
+        let pre_work_mem_buf: *const u8 = params.get("work_mem").unwrap().as_ptr();
+
+        let mut session = RdbSessionContext::default();
+        apply_startup_params(params, &mut session);
+
+        // In-place move preserved without allocating a second BTreeMap or cloning retained values.
+        assert_eq!(
+            session.params.get("a_direct").unwrap() as *const String,
+            pre_slot
+        );
+        assert_eq!(session.params.get("a_direct").unwrap().as_ptr(), pre_buf);
+        assert_eq!(
+            session.params.get("work_mem").unwrap().as_ptr(),
+            pre_work_mem_buf
+        );
+
+        // Keys > "options": direct startup params beat `options` (including mixed-case options).
+        assert_eq!(
+            session.params.get("work_mem").map(String::as_str),
+            Some("8MB")
+        );
+        assert_eq!(
+            session.params.get("statement_timeout").map(String::as_str),
+            Some("5000")
+        );
+
+        // Keys > "options" absent from direct params: later `options` entry still wins.
+        assert_eq!(
+            session.params.get("timezone").map(String::as_str),
+            Some("UTC")
+        );
+
+        // Keys < "options": `options` overrides direct startup params.
+        assert_eq!(
+            session.params.get("application_name").map(String::as_str),
+            Some("opt_app")
+        );
+        assert_eq!(session.branch.as_deref(), Some("pr_1"));
+        assert_eq!(session.as_of, Some(AsOfPoint::Generation(20)));
+    }
+
+    #[test]
+    fn apply_startup_params_preserves_precedence_with_non_empty_session() {
+        let mut session = RdbSessionContext::default();
+        session
+            .params
+            .insert("timezone".to_owned(), "PST".to_owned());
+
+        let mut params = BTreeMap::new();
+        params.insert("work_mem".to_owned(), "8MB".to_owned());
+        params.insert(
+            "options".to_owned(),
+            "-c work_mem=4MB -c timezone=UTC".to_owned(),
+        );
+
+        apply_startup_params(params, &mut session);
+
+        assert_eq!(
+            session.params.get("work_mem").map(String::as_str),
+            Some("8MB")
+        );
+        assert_eq!(
+            session.params.get("timezone").map(String::as_str),
+            Some("UTC")
+        );
+    }
 }
