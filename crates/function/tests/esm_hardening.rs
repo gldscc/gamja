@@ -15,7 +15,7 @@ use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -1239,6 +1239,10 @@ struct Round2EsmStore {
     fail_result_writes: Arc<AtomicBool>,
     failed_result_writes: Arc<AtomicUsize>,
     succeeded_result_writes: Arc<Mutex<Vec<String>>>,
+    stall_result_writes: Arc<AtomicBool>,
+    stalled_result_write_started: Arc<Notify>,
+    stalled_result_write_active: Arc<AtomicUsize>,
+    last_lease_expires_at_ms: Arc<AtomicU64>,
 }
 
 impl Round2EsmStore {
@@ -1251,6 +1255,10 @@ impl Round2EsmStore {
             fail_result_writes: Arc::new(AtomicBool::new(false)),
             failed_result_writes: Arc::new(AtomicUsize::new(0)),
             succeeded_result_writes: Arc::new(Mutex::new(Vec::new())),
+            stall_result_writes: Arc::new(AtomicBool::new(false)),
+            stalled_result_write_started: Arc::new(Notify::new()),
+            stalled_result_write_active: Arc::new(AtomicUsize::new(0)),
+            last_lease_expires_at_ms: Arc::new(AtomicU64::new(0)),
         }
     }
 }
@@ -1312,7 +1320,13 @@ impl EventSourceMappingStore for Round2EsmStore {
         &self,
         req: EsmLeaseRequest<'_>,
     ) -> FunctionResult<Option<EventSourceMappingRecord>> {
-        self.inner.acquire_or_renew_esm_lease(req).await
+        let expires_at_ms = req.now_ms.saturating_add(req.ttl_ms);
+        let res = self.inner.acquire_or_renew_esm_lease(req).await?;
+        if res.is_some() {
+            self.last_lease_expires_at_ms
+                .store(expires_at_ms, Ordering::SeqCst);
+        }
+        Ok(res)
     }
     async fn release_esm_lease(
         &self,
@@ -1333,6 +1347,13 @@ impl EventSourceMappingStore for Round2EsmStore {
         result: &str,
         now_ms: u64,
     ) -> FunctionResult<()> {
+        if self.stall_result_writes.load(Ordering::SeqCst) {
+            self.stalled_result_write_active
+                .fetch_add(1, Ordering::SeqCst);
+            let _guard = ChildGuard(Arc::clone(&self.stalled_result_write_active));
+            self.stalled_result_write_started.notify_waiters();
+            std::future::pending::<()>().await;
+        }
         if self.fail_result_writes.load(Ordering::SeqCst) {
             self.failed_result_writes.fetch_add(1, Ordering::SeqCst);
             return Err(FunctionError::Service("injected result write error".into()));
@@ -1696,6 +1717,165 @@ async fn round2_finding3_recovery_discards_superseded_pending_error_status() {
         .unwrap()
         .unwrap();
     assert_eq!(persisted.last_processing_result, "OK");
+
+    sup.shutdown(Duration::from_secs(1)).await;
+}
+
+struct TimestampDropGuard {
+    counter: Arc<AtomicUsize>,
+    dropped_at_ms: Arc<AtomicU64>,
+}
+
+impl Drop for TimestampDropGuard {
+    fn drop(&mut self) {
+        self.dropped_at_ms
+            .store(model::time::now_ms(), Ordering::SeqCst);
+        self.counter.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+struct TwoBatchStalledDrainPoller {
+    seq: AtomicUsize,
+    started_count: AtomicUsize,
+    both_started: Arc<Notify>,
+    release_first: Arc<Notify>,
+    running_second: Arc<AtomicUsize>,
+    second_dropped_at_ms: Arc<AtomicU64>,
+}
+
+#[async_trait]
+impl EventSourcePoller for TwoBatchStalledDrainPoller {
+    fn supports(&self, _: &str) -> bool {
+        true
+    }
+    async fn poll_once(
+        &self,
+        _mapping: &EventSourceMappingRecord,
+        _cancel: &CancellationToken,
+    ) -> PollOutcome {
+        let idx = self.seq.fetch_add(1, Ordering::SeqCst);
+        if idx == 0 {
+            if self.started_count.fetch_add(1, Ordering::SeqCst) + 1 == 2 {
+                self.both_started.notify_waiters();
+            }
+            self.release_first.notified().await;
+            PollOutcome::Processed {
+                processing_result: "OK".into(),
+            }
+        } else {
+            self.running_second.fetch_add(1, Ordering::SeqCst);
+            let _guard = TimestampDropGuard {
+                counter: Arc::clone(&self.running_second),
+                dropped_at_ms: Arc::clone(&self.second_dropped_at_ms),
+            };
+            if self.started_count.fetch_add(1, Ordering::SeqCst) + 1 == 2 {
+                self.both_started.notify_waiters();
+            }
+            std::future::pending::<()>().await;
+            PollOutcome::Idle
+        }
+    }
+}
+
+#[tokio::test]
+async fn round3_finding1_stalled_status_write_during_drain_still_fences_second_batch() {
+    let mem = Arc::new(MemTable::new());
+    let base = PlatformFunctionMetadataStore::new(PlatformTableClient::from_unified(mem)).unwrap();
+    base.create_function(sample_fn_record("f-drain-stall", ROLE_V1, 3))
+        .await
+        .unwrap();
+    let mut record = sample_esm("94444444-4444-4444-8444-444444444444", "f-drain-stall");
+    record.maximum_concurrency = Some(2);
+    let esm = base.create_event_source_mapping(record).await.unwrap();
+
+    let store = Arc::new(Round2EsmStore::new(base.clone()));
+    store.stall_result_writes.store(true, Ordering::SeqCst);
+
+    let both_started = Arc::new(Notify::new());
+    let release_first = Arc::new(Notify::new());
+    let running_second = Arc::new(AtomicUsize::new(0));
+    let second_dropped_at_ms = Arc::new(AtomicU64::new(0));
+    let poller: Arc<dyn EventSourcePoller> = Arc::new(TwoBatchStalledDrainPoller {
+        seq: AtomicUsize::new(0),
+        started_count: AtomicUsize::new(0),
+        both_started: Arc::clone(&both_started),
+        release_first: Arc::clone(&release_first),
+        running_second: Arc::clone(&running_second),
+        second_dropped_at_ms: Arc::clone(&second_dropped_at_ms),
+    });
+
+    let sup = EsmSupervisor::spawn(
+        Arc::clone(&store),
+        vec![poller],
+        EsmSupervisorConfig {
+            owner_id: "drain-stall-owner".into(),
+            reconcile_interval: Duration::from_millis(25),
+            lease_ttl: Duration::from_millis(300),
+            node_max_concurrency: 2,
+            initial_backoff: Duration::from_millis(20),
+            max_backoff: Duration::from_millis(100),
+        },
+    );
+
+    tokio::time::timeout(Duration::from_secs(2), both_started.notified())
+        .await
+        .expect("both concurrent batches must start");
+    assert_eq!(running_second.load(Ordering::SeqCst), 1);
+
+    // Disable mapping so the worker enters the drain loop and cannot renew its lease.
+    let mut disabled = esm.clone();
+    disabled.state = EventSourceMappingState::Disabled;
+    disabled.revision_id = "rev-dis-stall".into();
+    base.update_event_source_mapping(disabled, &esm.revision_id)
+        .await
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(2), store.empty_list_seen.notified())
+        .await
+        .expect("supervisor must observe disabled mapping");
+    let lease_expires_at_ms = store.last_lease_expires_at_ms.load(Ordering::SeqCst);
+    assert!(lease_expires_at_ms > 0, "lease must have been acquired");
+
+    // Complete batch 1 during drain so the worker starts a stalled status write
+    // while batch 2 remains in flight.
+    release_first.notify_waiters();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        store.stalled_result_write_started.notified(),
+    )
+    .await
+    .expect("stalled status write must start during drain");
+    assert_eq!(
+        store.stalled_result_write_active.load(Ordering::SeqCst),
+        1,
+        "status write must be stalled in flight"
+    );
+    assert_eq!(
+        running_second.load(Ordering::SeqCst),
+        1,
+        "second batch must still be in flight when status write stalls"
+    );
+
+    // The lease fence must drop the stalled status write and abort batch 2 before lease expiry.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while running_second.load(Ordering::SeqCst) != 0
+            || store.stalled_result_write_active.load(Ordering::SeqCst) != 0
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("lease fence must drop stalled status write and cancel second batch");
+
+    let aborted_at_ms = second_dropped_at_ms.load(Ordering::SeqCst);
+    assert!(
+        aborted_at_ms > 0,
+        "second batch drop timestamp must be recorded"
+    );
+    assert!(
+        aborted_at_ms < lease_expires_at_ms,
+        "second batch must be cancelled strictly before lease expiry: aborted_at_ms={aborted_at_ms} lease_expires_at_ms={lease_expires_at_ms}"
+    );
 
     sup.shutdown(Duration::from_secs(1)).await;
 }

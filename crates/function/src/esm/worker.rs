@@ -6,14 +6,22 @@ use super::{
     record::EventSourceMappingRecord,
     supervisor::EsmSupervisorConfig,
 };
-use crate::ports::EventSourceMappingStore;
+use crate::{FunctionResult, ports::EventSourceMappingStore};
 use model::time::now_ms;
-use std::{sync::Arc, time::Duration};
+use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 use tokio::{sync::watch, task::JoinSet, time::Instant};
 use tokio_util::sync::CancellationToken;
 
 const COMPONENT: &str = "gamja-function-esm";
 const DEFAULT_ESM_CONCURRENCY: usize = 2;
+
+type StatusWriteFuture<'a> = Pin<Box<dyn Future<Output = FunctionResult<()>> + Send + 'a>>;
+
+struct InFlightStatusWrite<'a> {
+    uuid: String,
+    result: String,
+    fut: StatusWriteFuture<'a>,
+}
 
 #[derive(Clone)]
 pub(super) struct WorkerState {
@@ -26,6 +34,7 @@ struct WorkerOutcomeState {
     backoff_until: Option<Instant>,
     last_recorded_result: String,
     pending_result: Option<String>,
+    result_retry_at: Option<Instant>,
 }
 
 pub(super) async fn run_esm_worker<S: EventSourceMappingStore>(
@@ -37,6 +46,7 @@ pub(super) async fn run_esm_worker<S: EventSourceMappingStore>(
     force_abort: CancellationToken,
 ) {
     let mut in_flight: JoinSet<PollOutcome> = JoinSet::new();
+    let mut in_flight_write: Option<InFlightStatusWrite<'_>> = None;
     let poll_cancel = cancel.child_token();
     let initial_result = config_rx.borrow().record.last_processing_result.clone();
     let mut state = WorkerOutcomeState {
@@ -44,6 +54,7 @@ pub(super) async fn run_esm_worker<S: EventSourceMappingStore>(
         backoff_until: None,
         last_recorded_result: initial_result,
         pending_result: None,
+        result_retry_at: None,
     };
     let result_retry_delay = supervisor_cfg
         .initial_backoff
@@ -56,6 +67,7 @@ pub(super) async fn run_esm_worker<S: EventSourceMappingStore>(
         let fence_at_ms = lease_fence_deadline_ms(current.lease_expires_at_ms, lease_ttl_ms);
         let now = now_ms();
         if now >= fence_at_ms {
+            in_flight_write = None;
             poll_cancel.cancel();
             break;
         }
@@ -76,11 +88,17 @@ pub(super) async fn run_esm_worker<S: EventSourceMappingStore>(
         }
 
         let backoff_deadline = state.backoff_until;
-        let has_pending_result = state.pending_result.is_some();
+        let retry_deadline = if in_flight_write.is_none() && state.pending_result.is_some() {
+            state.result_retry_at
+        } else {
+            None
+        };
 
         tokio::select! {
             biased;
             () = force_abort.cancelled() => {
+                drop(in_flight_write.take());
+                poll_cancel.cancel();
                 in_flight.shutdown().await;
                 return;
             }
@@ -90,9 +108,29 @@ pub(super) async fn run_esm_worker<S: EventSourceMappingStore>(
                     config_open = false;
                 }
             }
+            () = tokio::time::sleep(lease_remaining) => {
+                let latest_expires = config_rx.borrow_and_update().lease_expires_at_ms;
+                if now_ms() >= lease_fence_deadline_ms(latest_expires, lease_ttl_ms) {
+                    in_flight_write = None;
+                    poll_cancel.cancel();
+                    break;
+                }
+            }
+            res = poll_status_write(&mut in_flight_write), if in_flight_write.is_some() => {
+                if let Some(write) = in_flight_write.take() {
+                    finish_status_write(write, res, result_retry_delay, &mut state);
+                }
+            }
             Some(res) = in_flight.join_next(), if !in_flight.is_empty() => {
-                if let Ok(outcome) = res {
-                    handle_outcome(&store, &current.record, outcome, &supervisor_cfg, &mut state).await;
+                if let Ok(outcome) = res
+                    && record_outcome(outcome, &supervisor_cfg, &mut state)
+                {
+                    maybe_start_status_write(
+                        &store,
+                        &current.record,
+                        &mut state,
+                        &mut in_flight_write,
+                    );
                 }
             }
             () = async {
@@ -101,17 +139,15 @@ pub(super) async fn run_esm_worker<S: EventSourceMappingStore>(
                 }
             }, if backoff_deadline.is_some() => {
                 state.backoff_until = None;
-                flush_pending_result(&store, &current.record, &mut state).await;
+                maybe_start_status_write(&store, &current.record, &mut state, &mut in_flight_write);
             }
-            () = tokio::time::sleep(result_retry_delay), if has_pending_result => {
-                flush_pending_result(&store, &current.record, &mut state).await;
-            }
-            () = tokio::time::sleep(lease_remaining) => {
-                let latest_expires = config_rx.borrow_and_update().lease_expires_at_ms;
-                if now_ms() >= lease_fence_deadline_ms(latest_expires, lease_ttl_ms) {
-                    poll_cancel.cancel();
-                    break;
+            () = async {
+                if let Some(deadline) = retry_deadline {
+                    tokio::time::sleep_until(deadline).await;
                 }
+            }, if retry_deadline.is_some() => {
+                state.result_retry_at = None;
+                maybe_start_status_write(&store, &current.record, &mut state, &mut in_flight_write);
             }
         }
     }
@@ -123,14 +159,21 @@ pub(super) async fn run_esm_worker<S: EventSourceMappingStore>(
         let fence_at_ms = lease_fence_deadline_ms(lease_expires_at_ms, lease_ttl_ms);
         let now = now_ms();
         if now >= fence_at_ms {
+            drop(in_flight_write.take());
             poll_cancel.cancel();
             in_flight.shutdown().await;
             return;
         }
         let fence_remaining = Duration::from_millis(fence_at_ms - now);
+        let retry_deadline = if in_flight_write.is_none() && state.pending_result.is_some() {
+            state.result_retry_at
+        } else {
+            None
+        };
         tokio::select! {
             biased;
             () = force_abort.cancelled() => {
+                drop(in_flight_write.take());
                 poll_cancel.cancel();
                 in_flight.shutdown().await;
                 return;
@@ -143,22 +186,82 @@ pub(super) async fn run_esm_worker<S: EventSourceMappingStore>(
             () = tokio::time::sleep(fence_remaining) => {
                 let latest_expires = config_rx.borrow_and_update().lease_expires_at_ms;
                 if now_ms() >= lease_fence_deadline_ms(latest_expires, lease_ttl_ms) {
+                    drop(in_flight_write.take());
                     poll_cancel.cancel();
                     in_flight.shutdown().await;
                     return;
                 }
             }
-            Some(res) = in_flight.join_next() => {
-                if let Ok(outcome) = res {
-                    let record = config_rx.borrow().record.clone();
-                    handle_outcome(&store, &record, outcome, &supervisor_cfg, &mut state).await;
+            res = poll_status_write(&mut in_flight_write), if in_flight_write.is_some() => {
+                if let Some(write) = in_flight_write.take() {
+                    finish_status_write(write, res, result_retry_delay, &mut state);
                 }
+            }
+            Some(res) = in_flight.join_next() => {
+                if let Ok(outcome) = res
+                    && record_outcome(outcome, &supervisor_cfg, &mut state)
+                {
+                    let record = config_rx.borrow().record.clone();
+                    maybe_start_status_write(&store, &record, &mut state, &mut in_flight_write);
+                }
+            }
+            () = async {
+                if let Some(deadline) = retry_deadline {
+                    tokio::time::sleep_until(deadline).await;
+                }
+            }, if retry_deadline.is_some() => {
+                state.result_retry_at = None;
+                let record = config_rx.borrow().record.clone();
+                maybe_start_status_write(&store, &record, &mut state, &mut in_flight_write);
             }
         }
     }
-    if state.pending_result.is_some() && !force_abort.is_cancelled() {
-        let record = config_rx.borrow().record.clone();
-        flush_pending_result(&store, &record, &mut state).await;
+
+    if !force_abort.is_cancelled() && (in_flight_write.is_some() || state.pending_result.is_some())
+    {
+        let mut flush_started = in_flight_write.is_some();
+        loop {
+            let lease_expires_at_ms = config_rx.borrow_and_update().lease_expires_at_ms;
+            let fence_at_ms = lease_fence_deadline_ms(lease_expires_at_ms, lease_ttl_ms);
+            let now = now_ms();
+            if now >= fence_at_ms {
+                drop(in_flight_write.take());
+                return;
+            }
+            if !flush_started {
+                let record = config_rx.borrow().record.clone();
+                maybe_start_status_write(&store, &record, &mut state, &mut in_flight_write);
+                flush_started = true;
+            }
+            if in_flight_write.is_none() {
+                break;
+            }
+            let fence_remaining = Duration::from_millis(fence_at_ms - now);
+            tokio::select! {
+                biased;
+                () = force_abort.cancelled() => {
+                    drop(in_flight_write.take());
+                    return;
+                }
+                res = config_rx.changed(), if config_open => {
+                    if res.is_err() {
+                        config_open = false;
+                    }
+                }
+                () = tokio::time::sleep(fence_remaining) => {
+                    let latest_expires = config_rx.borrow_and_update().lease_expires_at_ms;
+                    if now_ms() >= lease_fence_deadline_ms(latest_expires, lease_ttl_ms) {
+                        drop(in_flight_write.take());
+                        return;
+                    }
+                }
+                res = poll_status_write(&mut in_flight_write), if in_flight_write.is_some() => {
+                    if let Some(write) = in_flight_write.take() {
+                        finish_status_write(write, res, result_retry_delay, &mut state);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -175,23 +278,23 @@ fn effective_concurrency(mapping: &EventSourceMappingRecord, node_cap: usize) ->
     requested.clamp(1, node_cap.max(1))
 }
 
-async fn handle_outcome<S: EventSourceMappingStore>(
-    store: &Arc<S>,
-    mapping: &EventSourceMappingRecord,
+fn record_outcome(
     outcome: PollOutcome,
     cfg: &EsmSupervisorConfig,
     state: &mut WorkerOutcomeState,
-) {
+) -> bool {
     match outcome {
         PollOutcome::Idle => {
             if state.backoff_until.is_none() {
                 state.consecutive_failures = 0;
             }
+            false
         }
         PollOutcome::Processed { processing_result } => {
             state.consecutive_failures = 0;
             state.backoff_until = None;
             set_pending_result(state, processing_result);
+            true
         }
         PollOutcome::Error { processing_result } => {
             state.consecutive_failures = state.consecutive_failures.saturating_add(1);
@@ -202,48 +305,100 @@ async fn handle_outcome<S: EventSourceMappingStore>(
                 .min(cfg.max_backoff);
             state.backoff_until = Some(Instant::now() + delay);
             set_pending_result(state, processing_result);
+            true
         }
     }
-    flush_pending_result(store, mapping, state).await;
 }
 
 fn set_pending_result(state: &mut WorkerOutcomeState, processing_result: String) {
     if state.last_recorded_result == processing_result {
         state.pending_result = None;
+        state.result_retry_at = None;
     } else {
         state.pending_result = Some(processing_result);
     }
 }
 
-async fn flush_pending_result<S: EventSourceMappingStore>(
-    store: &Arc<S>,
+fn maybe_start_status_write<'a, S: EventSourceMappingStore>(
+    store: &'a Arc<S>,
     mapping: &EventSourceMappingRecord,
     state: &mut WorkerOutcomeState,
+    in_flight_write: &mut Option<InFlightStatusWrite<'a>>,
 ) {
     let Some(result) = state.pending_result.as_deref() else {
+        *in_flight_write = None;
+        state.result_retry_at = None;
         return;
     };
     if state.last_recorded_result == result {
         state.pending_result = None;
+        state.result_retry_at = None;
+        *in_flight_write = None;
         return;
     }
-    match store
-        .update_esm_processing_result(&mapping.namespace, &mapping.uuid, result, now_ms())
-        .await
+    if in_flight_write
+        .as_ref()
+        .is_some_and(|write| write.result == result)
     {
+        return;
+    }
+    state.result_retry_at = None;
+    *in_flight_write = Some(start_status_write(store, mapping, result.to_owned()));
+}
+
+fn start_status_write<'a, S: EventSourceMappingStore>(
+    store: &'a Arc<S>,
+    mapping: &EventSourceMappingRecord,
+    result: String,
+) -> InFlightStatusWrite<'a> {
+    let namespace = mapping.namespace.clone();
+    let uuid = mapping.uuid.clone();
+    let result_for_call = result.clone();
+    let fut = Box::pin(async move {
+        store
+            .update_esm_processing_result(&namespace, &uuid, &result_for_call, now_ms())
+            .await
+    });
+    InFlightStatusWrite {
+        uuid: mapping.uuid.clone(),
+        result,
+        fut,
+    }
+}
+
+async fn poll_status_write(slot: &mut Option<InFlightStatusWrite<'_>>) -> FunctionResult<()> {
+    match slot.as_mut() {
+        Some(write) => write.fut.as_mut().await,
+        None => std::future::pending().await,
+    }
+}
+
+fn finish_status_write(
+    write: InFlightStatusWrite<'_>,
+    outcome: FunctionResult<()>,
+    retry_delay: Duration,
+    state: &mut WorkerOutcomeState,
+) {
+    match outcome {
         Ok(()) => {
-            state.last_recorded_result = result.to_owned();
-            state.pending_result = None;
+            state.last_recorded_result = write.result;
+            if state.pending_result.as_deref() == Some(state.last_recorded_result.as_str()) {
+                state.pending_result = None;
+                state.result_retry_at = None;
+            }
         }
         Err(err) => {
             model::log::warn(
                 COMPONENT,
                 "failed to persist ESM processing result; will retry",
                 &[
-                    model::log::Field::str("uuid", &mapping.uuid),
+                    model::log::Field::str("uuid", &write.uuid),
                     model::log::Field::str("error", err.detail()),
                 ],
             );
+            if state.pending_result.is_some() {
+                state.result_retry_at = Some(Instant::now() + retry_delay);
+            }
         }
     }
 }
