@@ -20,6 +20,7 @@ struct BranchStore {
     store: Arc<volume::Store>,
     ts: Mutex<BTreeMap<u64, u64>>,
     hist: Mutex<HistMap>,
+    parents: Mutex<BTreeMap<BranchId, BranchId>>,
     scans: Arc<AtomicUsize>,
     rows: Arc<AtomicUsize>,
     cap: AtomicUsize,
@@ -31,6 +32,7 @@ impl BranchStore {
             store,
             ts: Mutex::default(),
             hist: Mutex::default(),
+            parents: Mutex::default(),
             scans: Arc::default(),
             rows: Arc::default(),
             cap: AtomicUsize::new(0),
@@ -41,6 +43,7 @@ impl BranchStore {
 struct BranchView {
     store: Arc<volume::Store>,
     id: BranchId,
+    parent: Option<BranchId>,
     as_of: u64,
     hist: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     scans: Arc<AtomicUsize>,
@@ -49,8 +52,11 @@ struct BranchView {
 }
 
 impl BranchView {
+    fn pfx_for(id: &BranchId) -> Vec<u8> {
+        [b"\x82br/".as_slice(), id.as_bytes(), &[0]].concat()
+    }
     fn pfx(&self) -> Vec<u8> {
-        [b"\x82br/".as_slice(), self.id.as_bytes(), &[0]].concat()
+        Self::pfx_for(&self.id)
     }
     fn okey(&self, k: &[u8]) -> Vec<u8> {
         [self.pfx().as_slice(), k].concat()
@@ -68,6 +74,16 @@ impl ObjectBranchView for BranchView {
         let snap = self.store.snapshot()?;
         if !self.id.is_main()
             && let Some(raw) = snap.get(&self.okey(key))?
+        {
+            return match raw.as_slice().split_first() {
+                Some((&0, _)) => Ok(None),
+                Some((&1, rest)) => Ok(Some(rest.to_vec())),
+                _ => Err(Error::Corruption("overlay".into())),
+            };
+        }
+        if let Some(parent) = &self.parent
+            && !parent.is_main()
+            && let Some(raw) = snap.get(&[Self::pfx_for(parent).as_slice(), key].concat())?
         {
             return match raw.as_slice().split_first() {
                 Some((&0, _)) => Ok(None),
@@ -159,9 +175,11 @@ impl ObjectBranchStore for BranchStore {
                 hist.entry(k.clone()).or_insert_with(|| v.clone());
             }
         }
+        let parent = self.parents.lock().unwrap().get(id).cloned();
         Ok(Arc::new(BranchView {
             store: self.store.clone(),
             id: id.clone(),
+            parent,
             as_of: g,
             hist,
             scans: self.scans.clone(),
@@ -560,4 +578,215 @@ fn rename_object_branch_is_metadata_only_zero_copy() {
         .get_range_branch(&info, 0, info.size, &mut got, Some(&selector))
         .unwrap();
     assert_eq!(got, payload);
+}
+
+#[test]
+fn branch_range_reads_stay_bound_to_supplied_object_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("branch_range_version.img");
+    let (bs, blob, fo, branched) = open_fo(&img, true);
+    let parent_sel = sel("feat/parent", None);
+    let child_sel = sel("feat/child", None);
+    bs.parents.lock().unwrap().insert(
+        child_sel.branch_id().unwrap().unwrap(),
+        parent_sel.branch_id().unwrap().unwrap(),
+    );
+
+    // 1. Equal-sized replacement on the same branch between metadata lookup and range read.
+    let v1_bytes = b"version-AAAA-1111";
+    let v2_bytes = b"version-BBBB-2222";
+    assert_eq!(v1_bytes.len(), v2_bytes.len());
+    put_br(&branched, "same.txt", v1_bytes, b"v1", Some(&parent_sel));
+    let v1_info = branched
+        .head_object_branch(DATASET, "same.txt", Some(&parent_sel))
+        .unwrap();
+    let opened_v1 = branched
+        .open_read_branch(DATASET, "same.txt", Some(&parent_sel))
+        .unwrap()
+        .unwrap();
+    put_br(&branched, "same.txt", v2_bytes, b"v2", Some(&parent_sel));
+
+    let mut full_v1 = Vec::new();
+    branched
+        .get_range_branch(&v1_info, 0, v1_info.size, &mut full_v1, Some(&parent_sel))
+        .unwrap();
+    assert_eq!(full_v1, v1_bytes);
+
+    let mut slice_v1 = Vec::new();
+    branched
+        .get_range_branch(&v1_info, 8, 4, &mut slice_v1, Some(&parent_sel))
+        .unwrap();
+    assert_eq!(slice_v1, b"AAAA");
+
+    let mut opened_out = Vec::new();
+    opened_v1
+        .body
+        .copy(0, opened_v1.object.size, &mut opened_out)
+        .unwrap();
+    assert_eq!(opened_out, v1_bytes);
+
+    // Current version reads return v2 bytes.
+    let (v2_info, v2_read) = read_br(&branched, "same.txt", Some(&parent_sel));
+    assert_ne!(v1_info.version, v2_info.version);
+    assert_eq!(v2_read, v2_bytes);
+
+    // 2. Delete between head and range read (still readable from immutable receipt until reclaimed).
+    branched
+        .delete_object_branch(DATASET, "same.txt", ObjectCondition::Any, Some(&parent_sel))
+        .unwrap();
+    let mut after_delete = Vec::new();
+    branched
+        .get_range_branch(
+            &v2_info,
+            0,
+            v2_info.size,
+            &mut after_delete,
+            Some(&parent_sel),
+        )
+        .unwrap();
+    assert_eq!(after_delete, v2_bytes);
+    let ObjectReference::Blob(v2_receipt) = &v2_info.reference else {
+        panic!("expected blob receipt reference");
+    };
+    blob.apply_decision(&OperationDecision::Aborted(UploadRequest {
+        dataset_id: v2_receipt.dataset_id,
+        operation_id: v2_receipt.operation_id,
+        key: "same.txt".into(),
+        expected_generation: 0,
+    }))
+    .unwrap();
+    let mut after_reclaim = Vec::new();
+    assert!(matches!(
+        branched.get_range_branch(
+            &v2_info,
+            0,
+            v2_info.size,
+            &mut after_reclaim,
+            Some(&parent_sel),
+        ),
+        Err(Error::NotFound)
+    ));
+    assert!(after_reclaim.is_empty());
+
+    // 3. Inherited parent-branch overlay object replaced with equal-sized object on child branch.
+    let parent_bytes = b"parent-XXXX-0000";
+    let child_bytes = b"child--YYYY-9999";
+    assert_eq!(parent_bytes.len(), child_bytes.len());
+    put_br(
+        &branched,
+        "inherited-branch.txt",
+        parent_bytes,
+        b"p",
+        Some(&parent_sel),
+    );
+    let inherited_info = branched
+        .head_object_branch(DATASET, "inherited-branch.txt", Some(&child_sel))
+        .unwrap();
+    put_br(
+        &branched,
+        "inherited-branch.txt",
+        child_bytes,
+        b"c",
+        Some(&child_sel),
+    );
+    let mut inherited_out = Vec::new();
+    branched
+        .get_range_branch(
+            &inherited_info,
+            0,
+            inherited_info.size,
+            &mut inherited_out,
+            Some(&child_sel),
+        )
+        .unwrap();
+    assert_eq!(inherited_out, parent_bytes);
+    assert_eq!(
+        read_br(&branched, "inherited-branch.txt", Some(&child_sel)).1,
+        child_bytes
+    );
+
+    // 4. Inherited main filesystem object replaced (and later deleted/replaced on main) on child branch.
+    let main_bytes = b"main---MMMM-1111";
+    let main_child_bytes = b"branch-CCCC-2222";
+    assert_eq!(main_bytes.len(), main_child_bytes.len());
+    put_br(&branched, "from-main.txt", main_bytes, b"m", None);
+    let main_info = branched
+        .head_object_branch(DATASET, "from-main.txt", Some(&child_sel))
+        .unwrap();
+    put_br(
+        &branched,
+        "from-main.txt",
+        main_child_bytes,
+        b"c",
+        Some(&child_sel),
+    );
+    let mut main_out = Vec::new();
+    branched
+        .get_range_branch(
+            &main_info,
+            0,
+            main_info.size,
+            &mut main_out,
+            Some(&child_sel),
+        )
+        .unwrap();
+    assert_eq!(main_out, main_bytes);
+    // Replace on main too -> old FileReference becomes stale/not-found, never leaks branch or new main bytes.
+    put_any(fo.as_ref(), "from-main.txt", b"main---NNNN-3333", b"m2");
+    let mut stale_main_out = Vec::new();
+    assert!(matches!(
+        branched.get_range_branch(
+            &main_info,
+            0,
+            main_info.size,
+            &mut stale_main_out,
+            Some(&child_sel),
+        ),
+        Err(Error::NotFound | Error::Conflict(_))
+    ));
+    assert!(stale_main_out.is_empty());
+
+    // 5. Zero-length, boundary, overflow, and tampered ObjectInfo validation write zero bytes on error.
+    let mut empty = Vec::new();
+    branched
+        .get_range_branch(&v1_info, 0, 0, &mut empty, Some(&parent_sel))
+        .unwrap();
+    assert!(empty.is_empty());
+    branched
+        .get_range_branch(&v1_info, v1_info.size, 0, &mut empty, Some(&parent_sel))
+        .unwrap();
+    assert!(empty.is_empty());
+    assert!(matches!(
+        branched.get_range_branch(&v1_info, v1_info.size + 1, 0, &mut empty, Some(&parent_sel)),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        branched.get_range_branch(&v1_info, u64::MAX, 1, &mut empty, Some(&parent_sel)),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(empty.is_empty());
+
+    let mut bad_version = v1_info.clone();
+    bad_version.version.0[0] ^= 0xFF;
+    assert!(matches!(
+        branched.get_range_branch(&bad_version, 0, 4, &mut empty, Some(&parent_sel)),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(empty.is_empty());
+
+    let mut bad_size = v1_info.clone();
+    bad_size.size += 1;
+    assert!(matches!(
+        branched.get_range_branch(&bad_size, 0, 4, &mut empty, Some(&parent_sel)),
+        Err(Error::Corruption(_))
+    ));
+    assert!(empty.is_empty());
+
+    let mut bad_hash = v1_info.clone();
+    bad_hash.content_hash = Some(ChunkId::from_bytes(b"wrong"));
+    assert!(matches!(
+        branched.get_range_branch(&bad_hash, 0, 4, &mut empty, Some(&parent_sel)),
+        Err(Error::Corruption(_))
+    ));
+    assert!(empty.is_empty());
 }
