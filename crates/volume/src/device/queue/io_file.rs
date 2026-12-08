@@ -191,10 +191,34 @@ impl IoFile {
 
     #[cfg(test)]
     pub(crate) fn isolate_queue_for_test(&mut self, transfer: usize) -> Result<()> {
+        self.isolate_queue_with_depth_for_test(1, transfer)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn isolate_queue_with_depth_for_test(
+        &mut self,
+        depth: usize,
+        transfer: usize,
+    ) -> Result<()> {
         let queue = Arc::new(DeviceQueue::new_for_test(self.queue.domain()));
-        queue.enable(IoLimits::new(1, transfer)?)?;
+        queue.enable(IoLimits::new(depth, transfer)?)?;
         self.queue = queue;
         Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn reserve_staging(&self, bytes: usize) -> super::scheduler::StagingReservation<'_> {
+        self.queue.reserve_staging(bytes)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn staging_bytes(&self) -> usize {
+        self.queue.staging_bytes()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn peak_staging_bytes(&self) -> usize {
+        self.queue.peak_staging_bytes()
     }
 
     pub fn max_transfer(&self) -> usize {

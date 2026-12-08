@@ -26,9 +26,9 @@ use fallback as platform;
 #[cfg(target_os = "linux")]
 use linux as platform;
 
-#[cfg(target_os = "linux")]
-pub(crate) use aligned::is_aligned_range;
 pub(crate) use aligned::{AlignedBuf, AlignedPage, AlignedPair, AlignedPool};
+#[cfg(any(target_os = "linux", test))]
+pub(crate) use aligned::{StagingWriter, is_aligned_range};
 pub(crate) use ops::{BatchResults, DirectOp, tear_write};
 
 #[forbid(unsafe_code)]

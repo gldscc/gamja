@@ -6,6 +6,8 @@ use super::DIRECT_ALIGN;
 use crate::{Error, PAGE_BYTES, Result, Store, budget::MemoryLease};
 use model::CachePadded;
 use parking_lot::Mutex;
+#[cfg(any(target_os = "linux", test))]
+use std::mem::MaybeUninit;
 use std::{
     alloc::{self, Layout},
     ops::{Deref, DerefMut},
@@ -115,20 +117,71 @@ unsafe impl Send for AlignedBuf {}
 // SAFETY: Shared references `&AlignedBuf` only permit immutable slice reads (`&[u8]`).
 unsafe impl Sync for AlignedBuf {}
 
+/// Write-only cursor over 4 KiB-aligned staging memory.
+///
+/// Every byte in `0..self.written` is guaranteed initialized by [`Self::write_slice`];
+/// any unwritten tail `self.written..self.buf.len()` is zero-filled before the buffer
+/// is exposed as `&[u8]`.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) struct StagingWriter<'a> {
+    buf: &'a mut [MaybeUninit<u8>],
+    written: usize,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl StagingWriter<'_> {
+    pub(crate) fn written(&self) -> usize {
+        self.written
+    }
+
+    pub(crate) fn write_slice(&mut self, src: &[u8]) {
+        let end = self.written + src.len();
+        assert!(end <= self.buf.len(), "aligned staging write overflow");
+        // SAFETY: `src` is valid initialized bytes and `self.buf[self.written..end]`
+        // is a uniquely borrowed, non-overlapping destination slice of the same length.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                src.as_ptr(),
+                self.buf.as_mut_ptr().add(self.written).cast::<u8>(),
+                src.len(),
+            );
+        }
+        self.written = end;
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+struct RawAlignedAlloc {
+    ptr: NonNull<u8>,
+    layout: Layout,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl Drop for RawAlignedAlloc {
+    fn drop(&mut self) {
+        // SAFETY: `self.ptr` was allocated with `alloc::alloc(self.layout)` and has not been freed.
+        unsafe { alloc::dealloc(self.ptr.as_ptr(), self.layout) };
+    }
+}
+
 impl AlignedBuf {
-    pub(crate) fn new_zeroed(len: usize, lease: Option<MemoryLease>) -> Result<Self> {
+    fn checked_layout(len: usize, lease: Option<&MemoryLease>) -> Result<Layout> {
         if len == 0 || !len.is_multiple_of(DIRECT_ALIGN) {
             return Err(Error::InvalidArgument(
                 "direct I/O buffer length must be a non-zero 4 KiB multiple".into(),
             ));
         }
-        if lease.as_ref().is_some_and(|l| l.bytes() < len) {
+        if lease.is_some_and(|l| l.bytes() < len) {
             return Err(Error::InvalidArgument(
                 "memory lease is smaller than direct I/O buffer".into(),
             ));
         }
-        let layout = Layout::from_size_align(len, DIRECT_ALIGN)
-            .map_err(|_| Error::InvalidArgument("direct I/O buffer layout overflow".into()))?;
+        Layout::from_size_align(len, DIRECT_ALIGN)
+            .map_err(|_| Error::InvalidArgument("direct I/O buffer layout overflow".into()))
+    }
+
+    pub(crate) fn new_zeroed(len: usize, lease: Option<MemoryLease>) -> Result<Self> {
+        let layout = Self::checked_layout(len, lease.as_ref())?;
         // SAFETY: `layout.size() == len > 0` and `DIRECT_ALIGN == 4096` is a power of two.
         let raw = unsafe { alloc::alloc_zeroed(layout) };
         let ptr = NonNull::new(raw).ok_or_else(|| {
@@ -141,6 +194,72 @@ impl AlignedBuf {
             layout,
             _lease: lease,
         })
+    }
+
+    /// Allocates a 4 KiB-aligned buffer of `len` bytes without zero-filling bytes
+    /// overwritten by `fill`, then zero-fills any unwritten tail `[written..len]` so
+    /// the returned buffer is always initialized and never exposes stale bytes.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn new_staged(
+        len: usize,
+        lease: Option<MemoryLease>,
+        fill: impl FnOnce(&mut StagingWriter<'_>),
+    ) -> Result<Self> {
+        let layout = Self::checked_layout(len, lease.as_ref())?;
+        // SAFETY: `layout.size() == len > 0` and `DIRECT_ALIGN == 4096` is a power of two.
+        let raw = unsafe { alloc::alloc(layout) };
+        let ptr = NonNull::new(raw).ok_or_else(|| {
+            Error::ResourceExhausted("4 KiB aligned buffer allocation failed".into())
+        })?;
+        let guard = RawAlignedAlloc { ptr, layout };
+        // SAFETY: `guard.ptr` points to `len` uniquely owned writable bytes.
+        let uninit = unsafe {
+            std::slice::from_raw_parts_mut(guard.ptr.as_ptr().cast::<MaybeUninit<u8>>(), len)
+        };
+        let mut writer = StagingWriter {
+            buf: uninit,
+            written: 0,
+        };
+        fill(&mut writer);
+        let written = writer.written;
+        if written < len {
+            // SAFETY: `written < len` and `guard.ptr` owns `len` bytes; zero-fill only the tail.
+            unsafe {
+                std::ptr::write_bytes(guard.ptr.as_ptr().add(written), 0, len - written);
+            }
+        }
+        std::mem::forget(guard);
+        Ok(Self {
+            ptr,
+            len,
+            capacity: len,
+            layout,
+            _lease: lease,
+        })
+    }
+
+    /// Overwrites `[0..written]` via `fill` and zero-fills `[written..self.len]` so reused
+    /// buffers never expose stale bytes from previous writes.
+    #[cfg(test)]
+    pub(crate) fn overwrite_and_zero_tail(&mut self, fill: impl FnOnce(&mut StagingWriter<'_>)) {
+        let len = self.len;
+        // SAFETY: `self.ptr` points to `self.capacity >= len` uniquely borrowed bytes;
+        // `MaybeUninit<u8>` has identical layout to `u8`.
+        let uninit = unsafe {
+            std::slice::from_raw_parts_mut(self.ptr.as_ptr().cast::<MaybeUninit<u8>>(), len)
+        };
+        let mut writer = StagingWriter {
+            buf: uninit,
+            written: 0,
+        };
+        fill(&mut writer);
+        let written = writer.written;
+        if written < len {
+            // SAFETY: `written < len <= self.capacity`.
+            unsafe {
+                std::ptr::write_bytes(self.ptr.as_ptr().add(written), 0, len - written);
+            }
+        }
     }
 
     pub(crate) fn new_leased(store: &Store, len: usize) -> Result<Self> {
@@ -198,8 +317,8 @@ impl DerefMut for AlignedBuf {
 
 impl Drop for AlignedBuf {
     fn drop(&mut self) {
-        // SAFETY: `self.ptr` was allocated with `alloc::alloc_zeroed(self.layout)` using the exact
-        // same `self.layout` and has not yet been deallocated.
+        // SAFETY: `self.ptr` was allocated with `alloc::alloc` or `alloc::alloc_zeroed`
+        // using the exact same `self.layout` and has not yet been deallocated.
         unsafe { alloc::dealloc(self.ptr.as_ptr(), self.layout) };
     }
 }
@@ -408,6 +527,52 @@ mod tests {
         assert_eq!(pool.cached_bytes(), 0);
         assert_eq!(pool.cached_buffers.load(Ordering::Acquire), 0);
         assert_eq!(store.budget_stats().used_bytes, baseline);
+        Ok(())
+    }
+
+    #[test]
+    fn aligned_buf_new_staged_full_overwrite_and_zero_tail_padding() -> Result<()> {
+        // 1. Full overwrite across multiple slices preserves alignment and exact bytes.
+        let head = vec![0x5Au8; 1024];
+        let tail = vec![0xC3u8; PAGE_BYTES - 1024];
+        let full = AlignedBuf::new_staged(PAGE_BYTES, None, |writer| {
+            writer.write_slice(&head);
+            writer.write_slice(&tail);
+            assert_eq!(writer.written(), PAGE_BYTES);
+        })?;
+        assert!(is_aligned_ptr(full.as_slice().as_ptr()));
+        assert_eq!(full.len(), PAGE_BYTES);
+        assert_eq!(&full[..1024], head.as_slice());
+        assert_eq!(&full[1024..], tail.as_slice());
+
+        // 2. Partial write zero-fills only the unwritten tail [written..len].
+        let prefix = vec![0x7Eu8; 1234];
+        let mut partial = AlignedBuf::new_staged(2 * PAGE_BYTES, None, |writer| {
+            writer.write_slice(&prefix);
+            assert_eq!(writer.written(), prefix.len());
+        })?;
+        assert!(is_aligned_ptr(partial.as_slice().as_ptr()));
+        assert_eq!(&partial[..prefix.len()], prefix.as_slice());
+        assert!(
+            partial[prefix.len()..].iter().all(|&b| b == 0),
+            "unwritten tail bytes must be zeroed"
+        );
+
+        // 3. Reused buffer overwrite clears any prior stale bytes in the unwritten tail.
+        partial.as_mut_slice().fill(0xAA);
+        let shorter = vec![0x33u8; 512];
+        partial.overwrite_and_zero_tail(|writer| {
+            writer.write_slice(&shorter);
+        });
+        assert_eq!(&partial[..shorter.len()], shorter.as_slice());
+        assert!(
+            partial[shorter.len()..].iter().all(|&b| b == 0),
+            "reused buffer tail must not retain stale bytes"
+        );
+
+        // 4. Rejects zero and unaligned lengths.
+        assert!(AlignedBuf::new_staged(0, None, |_| {}).is_err());
+        assert!(AlignedBuf::new_staged(PAGE_BYTES + 1, None, |_| {}).is_err());
         Ok(())
     }
 }
