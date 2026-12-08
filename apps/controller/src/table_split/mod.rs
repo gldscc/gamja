@@ -1,26 +1,41 @@
 //! Online Partition Split orchestration and placement allocation via `crates/placement`.
 //!
-//! Workflow:
-//! 1. Determine `split_key` (explicit or via source primary `find_median_split_key`).
-//! 2. Allocate a new `ReplicaGroupRecord` for `[split_key, end_key)` via `plan_quorum_group`.
-//! 3. Stream initial upper-half snapshot (`export_range_snapshot`) + install on target replicas.
-//! 4. Fence source primary to `[start_key, split_key)` (`seal_split_range`), catch up any delta
-//!    written before the fence, and seal target replicas (`seal_split_range`).
-//! 5. Commit atomic `ControllerCommand::FlipPartitionDirectory` incrementing epoch.
-//!    On any post-fence error, automatically roll back the source primary range fence.
+//! Hard-cut durable split state machine (B4, B5, B6, P2):
+//! 1. Reconcile any prior in-flight `TableSplitOp` for the table.
+//! 2. Allocate a mandatory independent target replica group (B6: fails closed if no independent
+//!    target exists outside the source group).
+//! 3. Persist `ControllerCommand::BeginTableSplit` in Raft BEFORE any fencing or target RPCs (B5).
+//! 4. Warm-copy `[split_key, end_key)` in `<= 4 MiB` pages to all target replicas.
+//! 5. Conditionally fence source primary to `[start_key, split_key)` stamped with `op.owner_token`.
+//! 6. Stream authoritative post-fence catch-up pages (B4: reconciles deletions on target) and
+//!    verify every target replica is sealed to `[split_key, end_key)` (B6).
+//! 7. Commit atomic `ControllerCommand::FlipPartitionDirectory` transitioning `TableSplitOp` to
+//!    `Purging`. On `OutcomeUnknown`, NEVER unfence source — defer to deterministic reconciliation.
+//! 8. Drain `purge_fenced_out_split_range` across write-budget continuation cursors until
+//!    `complete == true` (P2), clear source `owner_token`, and commit `CompleteTableSplit`.
+
+mod reconcile;
+
+pub(crate) use reconcile::{
+    InFlightSplitGuard, abort_and_unfence_split, finalize_committed_split,
+    resolve_independent_target_clients,
+};
+pub use reconcile::{reconcile_all_table_splits, reconcile_table_split};
 
 use crate::{
     admin_proxy::parse_agent_addr,
     audit::AuditInput,
     consensus::{ConsensusEngine, ProposeError},
-    store::{ControllerCommand, ControllerStore},
+    store::{ControllerCommand, ControllerStore, TableSplitOp, TableSplitPhase},
     table_api::authorize_table_schema_peer,
 };
 use contracts::{
     agent::NodeState,
     controller::{AgentRecord, ReplicaGroupRecord},
     replication::{AuthorityTerm, MAX_REPLICAS_PER_GROUP, ReplicaId, ReplicaRole},
-    table::{PartitionDirectorySnapshot, PartitionRange, directory_epoch_mismatch_message},
+    table::{
+        PartitionDirectorySnapshot, PartitionRange, SplitSealReq, directory_epoch_mismatch_message,
+    },
 };
 use model::{Error, Result};
 use pki::{PeerPrincipal, now_ms};
@@ -62,6 +77,26 @@ pub(crate) fn allocate_replica_group(
     now_ms: u64,
     prefer_exclude: &[ReplicaId],
 ) -> Result<ReplicaGroupRecord> {
+    allocate_replica_group_inner(store, now_ms, prefer_exclude, false)
+}
+
+/// Allocate a mandatory independent target replica group for a partition split (B6).
+///
+/// Fails closed with `Error::Conflict` if no healthy replica exists outside `source_members`.
+pub(crate) fn allocate_split_target_group(
+    store: &ControllerStore,
+    now_ms: u64,
+    source_members: &[ReplicaId],
+) -> Result<ReplicaGroupRecord> {
+    allocate_replica_group_inner(store, now_ms, source_members, true)
+}
+
+fn allocate_replica_group_inner(
+    store: &ControllerStore,
+    now_ms: u64,
+    exclude: &[ReplicaId],
+    require_independent: bool,
+) -> Result<ReplicaGroupRecord> {
     let agents: Vec<Arc<AgentRecord>> = store
         .agents_snapshot()
         .iter()
@@ -80,7 +115,7 @@ pub(crate) fn allocate_replica_group(
         ));
     }
 
-    let exclude_set: BTreeSet<ReplicaId> = prefer_exclude.iter().copied().collect();
+    let exclude_set: BTreeSet<ReplicaId> = exclude.iter().copied().collect();
     let non_excluded: Vec<ReplicaTarget> = all_targets
         .iter()
         .filter(|t| !exclude_set.contains(&t.replica))
@@ -91,6 +126,12 @@ pub(crate) fn allocate_replica_group(
         .filter(|t| !t.draining && !t.unhealthy)
         .map(|t| t.node.as_str())
         .collect();
+
+    if require_independent && non_excluded_nodes.is_empty() {
+        return Err(Error::Conflict(
+            "partition split requires at least one independent healthy target replica outside the source group".into(),
+        ));
+    }
 
     let targets_are_standalone = |targets: &[ReplicaTarget]| -> bool {
         let mut saw_healthy = false;
@@ -139,7 +180,8 @@ pub(crate) fn allocate_replica_group(
     })
 }
 
-/// Execute an online partition split against live source & target agents, with fence rollback.
+/// Execute an online partition split against live source & independent target agents using a
+/// durable Raft split state machine and conditional owner-token fencing.
 pub(crate) fn execute_split_partition(
     consensus: &ConsensusEngine,
     caller: &PeerPrincipal,
@@ -153,6 +195,13 @@ pub(crate) fn execute_split_partition(
         .get_table_by_id(req.table_id)?
         .ok_or(Error::NotFound)?;
     authorize_table_schema_peer(caller.role, &schema, true)?;
+    let _in_flight = InFlightSplitGuard::try_acquire(req.table_id)?;
+
+    // Reconcile any prior interrupted/OutcomeUnknown split op for this table before starting.
+    if store.get_table_split_op(req.table_id).is_some() {
+        reconcile_table_split(consensus, req.table_id)?;
+    }
+
     let current_dir = store
         .get_partition_directory(req.table_id)?
         .ok_or(Error::NotFound)?;
@@ -195,116 +244,177 @@ pub(crate) fn execute_split_partition(
     };
     validate_split_key(&source_range, &split_key)?;
 
+    // B6: Require an independent target replica group distinct from source.
     let now_ms = now_ms();
-    let target_group = allocate_replica_group(store, now_ms, &source_group.members)?;
-    let target_clients =
-        resolve_group_clients(consensus, store, &target_group, source_group.leader_replica)?;
-
-    // 1. Sync schema and stream upper-half snapshot [split_key, end_key) in <= 4 MiB pages.
-    for client in &target_clients {
-        client.sync_table_schema(&schema)?;
-    }
-    stream_range_snapshot(
-        &source_client,
-        &target_clients,
-        req.table_id,
-        &split_key,
-        source_range.end_key.as_deref(),
+    let target_group = allocate_split_target_group(store, now_ms, &source_group.members)?;
+    let target_clients = resolve_independent_target_clients(
+        consensus,
+        store,
+        &target_group,
+        source_group.leader_replica,
     )?;
 
-    // 2. Fence source primary to lower half [start_key, split_key).
-    // From this point onward, any failure MUST roll back the source primary range fence!
-    source_client.seal_split_range(req.table_id, &source_range.start_key, Some(&split_key))?;
+    let op_id = store.allocate_split_op_id();
+    let new_partition_id = store.allocate_partition_id();
+    let split_op = TableSplitOp {
+        op_id,
+        owner_token: op_id,
+        table_id: req.table_id,
+        expected_epoch: current_dir.epoch,
+        source_partition: source_range.clone(),
+        source_group_id: source_group.group_id,
+        source_leader_replica: source_group.leader_replica,
+        split_key: split_key.clone(),
+        new_partition_id,
+        target_group: target_group.clone(),
+        phase: TableSplitPhase::Preparing,
+        started_at_ms: now_ms,
+    };
 
-    let commit_result = finish_fenced_split(FencedSplitContext {
-        consensus,
-        caller,
-        now_ms,
-        current_dir: &current_dir,
-        part_idx,
-        source_range: &source_range,
-        split_key: &split_key,
-        source_client: &source_client,
-        target_clients: &target_clients,
-        target_group,
+    // B5: Persist split op in Raft BEFORE any target import or source fencing RPCs.
+    let begin_outcome = consensus.propose(ControllerCommand::BeginTableSplit {
+        op: Box::new(split_op.clone()),
+    })?;
+    begin_outcome.into_result()?;
+
+    // 1. Warm copy: sync schema and stream upper-half snapshot [split_key, end_key).
+    let prepare_res = (|| -> std::result::Result<(), ProposeError> {
+        for client in &target_clients {
+            client.sync_table_schema(&schema)?;
+        }
+        stream_range_snapshot(
+            &source_client,
+            &target_clients,
+            req.table_id,
+            &split_key,
+            source_range.end_key.as_deref(),
+        )?;
+        // 2. Conditionally fence source primary to lower half [start_key, split_key).
+        source_client.seal_split_range(&SplitSealReq::conditional(
+            req.table_id,
+            source_range.start_key.clone(),
+            Some(split_key.clone()),
+            0,
+            split_op.owner_token,
+        ))?;
+        // 3. Authoritative post-fence catch-up (B4: reconciles deletions on target) + seal targets (B6).
+        stream_range_snapshot(
+            &source_client,
+            &target_clients,
+            req.table_id,
+            &split_key,
+            source_range.end_key.as_deref(),
+        )?;
+        for client in &target_clients {
+            client.seal_split_range(&SplitSealReq::unconditional(
+                req.table_id,
+                split_key.clone(),
+                source_range.end_key.clone(),
+            ))?;
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = prepare_res {
+        // FlipPartitionDirectory was never proposed: abort in Raft and conditionally unfence source.
+        let _ = abort_and_unfence_split(consensus, &split_op, &source_client);
+        return Err(err);
+    }
+
+    // 4. Construct new PartitionDirectorySnapshot at expected_epoch + 1 and propose atomic flip.
+    let (new_directory, lower_partition, upper_partition) =
+        build_split_directory(&current_dir, part_idx, &split_op)?;
+
+    let audit = AuditInput {
+        timestamp_ms: now_ms,
+        actor: caller.node_id.clone(),
+        actor_role: caller.role,
+        action: "partition_split".into(),
+        target: format!(
+            "table={}/partition={}",
+            source_range.table_id, source_range.id
+        ),
+        confirmation_digest: None,
+        outcome: "ok".into(),
+        detail: format!(
+            "op_id={} epoch={}->{} upper_partition={} upper_group={}",
+            split_op.op_id,
+            current_dir.epoch,
+            new_directory.epoch,
+            upper_partition.id,
+            target_group.group_id
+        ),
+    };
+
+    let flip_res = consensus.propose(ControllerCommand::FlipPartitionDirectory {
+        table_id: source_range.table_id,
+        expected_epoch: current_dir.epoch,
+        op_id: std::num::NonZeroU64::new(split_op.op_id),
+        directory: Box::new(new_directory.clone()),
+        replica_groups: vec![target_group].into_boxed_slice(),
+        audit: Some(Box::new(audit)),
     });
 
-    match commit_result {
-        Ok(reply) => Ok(reply),
+    match flip_res {
+        Ok(outcome) => match outcome.into_result() {
+            Ok(_) => {
+                // Flip committed atomically in Raft (TableSplitOp -> Purging).
+                // Drain paginated purge, clear source owner_token, and complete split op.
+                let _ = finalize_committed_split(
+                    consensus,
+                    &split_op,
+                    &source_client,
+                    &target_clients,
+                    false,
+                );
+                Ok(SplitPartitionReply {
+                    table_id: source_range.table_id,
+                    epoch: new_directory.epoch,
+                    split_key,
+                    lower_partition,
+                    upper_partition,
+                    directory: new_directory,
+                })
+            }
+            Err(err) => {
+                // Definite Raft rejection: flip did NOT commit -> abort and conditionally unfence.
+                let _ = abort_and_unfence_split(consensus, &split_op, &source_client);
+                Err(err.into())
+            }
+        },
+        Err(ProposeError::Other(Error::OutcomeUnknown(msg))) => {
+            // B5 CRITICAL: Flip may have committed on quorum! NEVER unfence source here.
+            // Deterministic reconciliation (`reconcile_table_split`) will inspect Raft state.
+            Err(ProposeError::Other(Error::OutcomeUnknown(msg)))
+        }
         Err(err) => {
-            // Rollback: restore source primary's original [start_key, end_key) range fence.
-            let _ = source_client.seal_split_range(
-                req.table_id,
-                &source_range.start_key,
-                source_range.end_key.as_deref(),
-            );
+            // Definite non-commit error (e.g. NotLeader before local append).
+            let _ = abort_and_unfence_split(consensus, &split_op, &source_client);
             Err(err)
         }
     }
 }
 
-struct FencedSplitContext<'a> {
-    consensus: &'a ConsensusEngine,
-    caller: &'a PeerPrincipal,
-    now_ms: u64,
-    current_dir: &'a PartitionDirectorySnapshot,
+fn build_split_directory(
+    current_dir: &PartitionDirectorySnapshot,
     part_idx: usize,
-    source_range: &'a PartitionRange,
-    split_key: &'a [u8],
-    source_client: &'a TableClient,
-    target_clients: &'a [TableClient],
-    target_group: ReplicaGroupRecord,
-}
-
-fn finish_fenced_split(
-    ctx: FencedSplitContext<'_>,
-) -> std::result::Result<SplitPartitionReply, ProposeError> {
-    let FencedSplitContext {
-        consensus,
-        caller,
-        now_ms,
-        current_dir,
-        part_idx,
-        source_range,
-        split_key,
-        source_client,
-        target_clients,
-        target_group,
-    } = ctx;
-    // 3. Catch up any upper-half delta written before source fence took effect, then seal targets.
-    stream_range_snapshot(
-        source_client,
-        target_clients,
-        source_range.table_id,
-        split_key,
-        source_range.end_key.as_deref(),
-    )?;
-    for client in target_clients {
-        client.seal_split_range(
-            source_range.table_id,
-            split_key,
-            source_range.end_key.as_deref(),
-        )?;
-    }
-
-    // 4. Construct new PartitionDirectorySnapshot at expected_epoch + 1.
+    op: &TableSplitOp,
+) -> Result<(PartitionDirectorySnapshot, PartitionRange, PartitionRange)> {
     let new_epoch = current_dir.epoch.saturating_add(1);
-    let new_partition_id = consensus.store().allocate_partition_id();
-
     let lower_partition = PartitionRange {
-        id: source_range.id,
-        table_id: source_range.table_id,
-        start_key: source_range.start_key.clone(),
-        end_key: Some(split_key.to_vec()),
-        group_id: source_range.group_id,
+        id: op.source_partition.id,
+        table_id: op.table_id,
+        start_key: op.source_partition.start_key.clone(),
+        end_key: Some(op.split_key.clone()),
+        group_id: op.source_group_id,
         epoch: new_epoch,
     };
     let upper_partition = PartitionRange {
-        id: new_partition_id,
-        table_id: source_range.table_id,
-        start_key: split_key.to_vec(),
-        end_key: source_range.end_key.clone(),
-        group_id: target_group.group_id,
+        id: op.new_partition_id,
+        table_id: op.table_id,
+        start_key: op.split_key.clone(),
+        end_key: op.source_partition.end_key.clone(),
+        group_id: op.target_group.group_id,
         epoch: new_epoch,
     };
 
@@ -319,53 +429,12 @@ fn finish_fenced_split(
     }
 
     let new_directory = PartitionDirectorySnapshot {
-        table_id: source_range.table_id,
+        table_id: op.table_id,
         epoch: new_epoch,
         partitions: next_partitions,
     };
     new_directory.validate()?;
-
-    let audit = AuditInput {
-        timestamp_ms: now_ms,
-        actor: caller.node_id.clone(),
-        actor_role: caller.role,
-        action: "partition_split".into(),
-        target: format!(
-            "table={}/partition={}",
-            source_range.table_id, source_range.id
-        ),
-        confirmation_digest: None,
-        outcome: "ok".into(),
-        detail: format!(
-            "epoch={}->{} upper_partition={} upper_group={}",
-            current_dir.epoch, new_epoch, upper_partition.id, target_group.group_id
-        ),
-    };
-
-    let outcome = consensus.propose(ControllerCommand::FlipPartitionDirectory {
-        table_id: source_range.table_id,
-        expected_epoch: current_dir.epoch,
-        directory: Box::new(new_directory.clone()),
-        replica_groups: vec![target_group],
-        audit: Some(Box::new(audit)),
-    })?;
-    outcome.into_result()?;
-
-    // 5. Reclaim fenced-out [split_key, end_key) rows + index entries + SlabFabric refcounts.
-    let _ = source_client.purge_fenced_out_split_range(
-        source_range.table_id,
-        &source_range.start_key,
-        Some(split_key),
-    );
-
-    Ok(SplitPartitionReply {
-        table_id: source_range.table_id,
-        epoch: new_epoch,
-        split_key: split_key.to_vec(),
-        lower_partition,
-        upper_partition,
-        directory: new_directory,
-    })
+    Ok((new_directory, lower_partition, upper_partition))
 }
 
 fn stream_range_snapshot(
@@ -375,6 +444,12 @@ fn stream_range_snapshot(
     start_pk: &[u8],
     end_pk: Option<&[u8]>,
 ) -> std::result::Result<(), ProposeError> {
+    if target_clients.is_empty() {
+        return Err(Error::Conflict(
+            "cannot stream partition split snapshot without independent target replicas".into(),
+        )
+        .into());
+    }
     let mut after_key: Option<Vec<u8>> = None;
     loop {
         let (page, next) = source_client.export_range_snapshot_page(
@@ -392,26 +467,6 @@ fn stream_range_snapshot(
             None => return Ok(()),
         }
     }
-}
-
-fn resolve_group_clients(
-    consensus: &ConsensusEngine,
-    store: &ControllerStore,
-    group: &ReplicaGroupRecord,
-    source_leader: ReplicaId,
-) -> Result<Vec<TableClient>> {
-    let mut clients = Vec::with_capacity(group.members.len());
-    for replica_id in &group.members {
-        if *replica_id == source_leader {
-            continue;
-        }
-        let agent = store
-            .find_agent_by_replica_id(*replica_id)?
-            .ok_or(Error::NotFound)?;
-        let addr = parse_agent_addr(&agent.rpc_addr)?;
-        clients.push(build_table_client(consensus, addr)?);
-    }
-    Ok(clients)
 }
 
 pub(crate) fn build_table_client(

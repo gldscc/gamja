@@ -40,6 +40,8 @@ pub(super) struct DecodedSplitSnapshot {
     pub(super) epoch: u64,
     pub(super) start_pk: Vec<u8>,
     pub(super) end_pk: Option<Vec<u8>>,
+    pub(super) after_row_key: Option<Vec<u8>>,
+    pub(super) is_final_page: bool,
     pub(super) rows: Vec<SplitSnapshotRow>,
 }
 
@@ -48,7 +50,8 @@ pub(super) fn begin_split_snapshot(
     epoch: u64,
     start_pk: &[u8],
     end_pk: Option<&[u8]>,
-) -> Result<(Vec<u8>, usize)> {
+    after_row_key: Option<&[u8]>,
+) -> Result<(Vec<u8>, usize, usize)> {
     let schema_bytes = encode_table_schema(schema)?;
     let schema_len = u32::try_from(schema_bytes.len())
         .map_err(|_| Error::InvalidArgument("schema exceeds u32".into()))?;
@@ -72,6 +75,18 @@ pub(super) fn begin_split_snapshot(
             out.extend_from_slice(end);
         }
     }
+    match after_row_key {
+        None => out.push(0),
+        Some(after) => {
+            out.push(1);
+            let after_len = u16::try_from(after.len())
+                .map_err(|_| Error::InvalidArgument("after_row_key exceeds u16".into()))?;
+            out.extend_from_slice(&after_len.to_be_bytes());
+            out.extend_from_slice(after);
+        }
+    }
+    let is_final_pos = out.len();
+    out.push(0);
     let row_count_pos = out.len();
     out.extend_from_slice(&0u32.to_be_bytes());
     if out.len() > MAX_SPLIT_SNAPSHOT_BYTES {
@@ -79,7 +94,7 @@ pub(super) fn begin_split_snapshot(
             "split range snapshot header exceeds 8 MiB bound".into(),
         ));
     }
-    Ok((out, row_count_pos))
+    Ok((out, is_final_pos, row_count_pos))
 }
 
 fn append_split_snapshot_key(out: &mut Vec<u8>, key: &TableKey, mode_flag: u8) -> Result<()> {
@@ -152,6 +167,23 @@ pub(super) fn decode_split_snapshot(bytes: &[u8]) -> Result<DecodedSplitSnapshot
         }
         _ => return Err(Error::corruption("invalid split snapshot end flag")),
     };
+    let after_row_key = match cur.read_u8()? {
+        0 => None,
+        1 => {
+            let after_len = cur.read_u16_be()? as usize;
+            Some(cur.read_slice(after_len)?.to_vec())
+        }
+        _ => {
+            return Err(Error::corruption(
+                "invalid split snapshot after_row_key flag",
+            ));
+        }
+    };
+    let is_final_page = match cur.read_u8()? {
+        0 => false,
+        1 => true,
+        _ => return Err(Error::corruption("invalid split snapshot is_final flag")),
+    };
     let row_count = cur.read_u32_be()? as usize;
     let mut rows = Vec::with_capacity(row_count.min(4096));
     for _ in 0..row_count {
@@ -193,6 +225,8 @@ pub(super) fn decode_split_snapshot(bytes: &[u8]) -> Result<DecodedSplitSnapshot
         epoch,
         start_pk,
         end_pk,
+        after_row_key,
+        is_final_page,
         rows,
     })
 }

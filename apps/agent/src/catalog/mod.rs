@@ -153,6 +153,13 @@ impl Catalog {
         this.register_root_nfs_files(root_nfs_files)?;
         this.seed_configured_containers(config)?;
         this.reload_active_containers(is_follower)?;
+        if !is_follower {
+            for shard in this.microstore_router.shards().iter() {
+                if !shard.runtime().is_follower() {
+                    let _ = shard.branch_store().resume_pending_deletions();
+                }
+            }
+        }
         Ok(this)
     }
 

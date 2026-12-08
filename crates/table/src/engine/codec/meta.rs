@@ -188,10 +188,12 @@ pub fn decode_spfresh_table_key(bytes: &[u8]) -> Result<TableKey> {
     keys::decode_composite_table_key(bytes)
 }
 
-/// Partition split epoch & active key-range fence persisted per table.
+/// Partition split epoch, conditional owner token, and active key-range fence persisted per table.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SplitFenceState {
     pub epoch: u64,
+    /// Active split operation owner token (`0` = steady-state unowned, `> 0` = active split op).
+    pub owner_token: u64,
     pub start_pk: Vec<u8>,
     pub end_pk: Option<Vec<u8>>,
 }
@@ -200,6 +202,7 @@ impl Default for SplitFenceState {
     fn default() -> Self {
         Self {
             epoch: 1,
+            owner_token: 0,
             start_pk: Vec::new(),
             end_pk: None,
         }
@@ -218,9 +221,10 @@ impl SplitFenceState {
     pub fn encode(&self) -> Result<Vec<u8>> {
         let start_len = u16::try_from(self.start_pk.len())
             .map_err(|_| Error::InvalidArgument("split start_pk exceeds u16".into()))?;
-        let mut out = Vec::with_capacity(6 + 8 + 2 + self.start_pk.len() + 3);
+        let mut out = Vec::with_capacity(6 + 8 + 8 + 2 + self.start_pk.len() + 3);
         out.extend_from_slice(SPLIT_MAGIC);
         out.extend_from_slice(&self.epoch.to_be_bytes());
+        out.extend_from_slice(&self.owner_token.to_be_bytes());
         out.extend_from_slice(&start_len.to_be_bytes());
         out.extend_from_slice(&self.start_pk);
         match &self.end_pk {
@@ -237,11 +241,12 @@ impl SplitFenceState {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() < 17 || &bytes[..6] != SPLIT_MAGIC {
+        if bytes.len() < 25 || &bytes[..6] != SPLIT_MAGIC {
             return Err(Error::corruption("invalid SplitFenceState header"));
         }
         let mut cur = ByteCursor::new(&bytes[6..]);
         let epoch = cur.read_u64_be()?;
+        let owner_token = cur.read_u64_be()?;
         let start_len = cur.read_u16_be()? as usize;
         let start_pk = cur.read_slice(start_len)?.to_vec();
         let end_pk = match cur.read_u8()? {
@@ -255,6 +260,7 @@ impl SplitFenceState {
         cur.finish()?;
         Ok(Self {
             epoch,
+            owner_token,
             start_pk,
             end_pk,
         })

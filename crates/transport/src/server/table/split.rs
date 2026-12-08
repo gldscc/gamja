@@ -91,25 +91,17 @@ fn dispatch_split(services: &TableServices, bytes: &[u8], metrics: &RpcMetrics) 
                 .import_range_snapshot(&bytes)
                 .map(|rows| table_wire::TableSplitResponse::ImportedRows(rows as u64)),
         ),
-        table_wire::TableSplitRequest::SealSplitRange {
-            table_id,
-            start_pk,
-            end_pk,
-        } => (
+        table_wire::TableSplitRequest::SealSplitRange(req) => (
             true,
             split
-                .seal_split_range(table_id, &start_pk, end_pk.as_deref())
+                .seal_split_range(&req)
                 .map(table_wire::TableSplitResponse::SealedEpoch),
         ),
-        table_wire::TableSplitRequest::PurgeFencedOutSplitRange {
-            table_id,
-            keep_start_pk,
-            keep_end_pk,
-        } => (
+        table_wire::TableSplitRequest::PurgeFencedOutSplitRange(req) => (
             false,
             split
-                .purge_fenced_out_split_range(table_id, &keep_start_pk, keep_end_pk.as_deref())
-                .map(table_wire::TableSplitResponse::PurgedRows),
+                .purge_fenced_out_split_range(&req)
+                .map(table_wire::TableSplitResponse::PurgedPage),
         ),
         table_wire::TableSplitRequest::SyncTableSchema { schema } => (
             false,

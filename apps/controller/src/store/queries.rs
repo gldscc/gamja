@@ -254,6 +254,42 @@ impl ControllerStore {
             .map(|d| (**d).clone()))
     }
 
+    pub fn get_table_split_op(&self, table_id: TableId) -> Option<crate::store::TableSplitOp> {
+        self.snapshot
+            .load()
+            .catalog
+            .split_ops
+            .get(&table_id)
+            .map(|op| (**op).clone())
+    }
+
+    pub fn list_table_split_ops(&self) -> Vec<crate::store::TableSplitOp> {
+        self.snapshot
+            .load()
+            .catalog
+            .split_ops
+            .values()
+            .map(|op| (**op).clone())
+            .collect()
+    }
+
+    pub fn allocate_split_op_id(&self) -> u64 {
+        let snap = self.snapshot.load();
+        let max_active = snap
+            .catalog
+            .split_ops
+            .values()
+            .map(|op| op.op_id)
+            .max()
+            .unwrap_or(0);
+        snap.topology
+            .meta
+            .revision
+            .max(max_active)
+            .saturating_add(1)
+            .max(1)
+    }
+
     pub fn allocate_table_id(&self) -> TableId {
         let snap = self.snapshot.load();
         let max_existing = snap

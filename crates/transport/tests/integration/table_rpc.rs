@@ -387,11 +387,15 @@ impl TableSplitPort for MockTable {
         assert_eq!(b, b"GJSPL1-snap");
         Ok(7)
     }
-    fn seal_split_range(&self, _: TableId, _: &[u8], _: Option<&[u8]>) -> Result<u64> {
+    fn seal_split_range(&self, _: &SplitSealReq) -> Result<u64> {
         Ok(2)
     }
-    fn purge_fenced_out_split_range(&self, _: TableId, _: &[u8], _: Option<&[u8]>) -> Result<u64> {
-        Ok(3)
+    fn purge_fenced_out_split_range(&self, _: &SplitPurgeReq) -> Result<SplitPurgePage> {
+        Ok(SplitPurgePage {
+            purged: 3,
+            next_cursor: None,
+            complete: true,
+        })
     }
     fn sync_table_schema(&self, s: &TableSchema) -> Result<()> {
         assert_eq!(s.id, self.schema.id);
@@ -683,7 +687,7 @@ fn table_binary_rpc_rbac_memory_reserve_and_metrics() -> Result<()> {
         Err(Error::Unauthorized)
     ));
     assert!(matches!(
-        console.seal_split_range(tid, &[], None),
+        console.seal_split_range(&SplitSealReq::unconditional(tid, vec![], None)),
         Err(Error::Unauthorized)
     ));
     assert!(matches!(
@@ -706,8 +710,14 @@ fn table_binary_rpc_rbac_memory_reserve_and_metrics() -> Result<()> {
     assert_eq!(
         (
             ctrl.import_range_snapshot(&snap)?,
-            ctrl.seal_split_range(tid, &[], Some(&med))?,
-            ctrl.purge_fenced_out_split_range(tid, &[], Some(&med))?
+            ctrl.seal_split_range(&SplitSealReq::unconditional(tid, vec![], Some(med.clone())))?,
+            ctrl.purge_fenced_out_split_range(&SplitPurgeReq {
+                table_id: tid,
+                keep_start_pk: vec![],
+                keep_end_pk: Some(med),
+                after_row_key: None,
+            })?
+            .purged
         ),
         (7, 2, 3)
     );

@@ -1,0 +1,277 @@
+//! Deterministic regression tests for table split durability invariants (Issue #612):
+//! - B4: Tombstone-safe cutover (deletes during warm copy never resurrect on target).
+//! - B5: Conditional owner-token fencing (stale unfence / wrong token rejected fail-closed).
+//! - P2: Multi-batch purge write-budget continuation (zero skipped suffix keys).
+
+use super::{del, full_schema, get, make_item, open_store, put, scan_req, tkey};
+use crate::{engine::TableEngine, keys};
+use contracts::table::{
+    AttributeValue, KeyScalar, QuantizationKind, SplitPurgeReq, SplitSealReq, TableId, TablePort,
+    TableScanPort,
+};
+use model::{Error, Result};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+use volume::{Limits, Store, device::Group};
+
+fn put_tagged(engine: &TableEngine, tid: TableId, pk: &str, sk: i64, tag: &str) -> Result<()> {
+    let mut item = make_item(
+        pk,
+        sk,
+        sk,
+        tag,
+        "title",
+        None,
+        Some(vec![1.0, 0.0, 0.0, 0.0]),
+    );
+    item.insert("tag".into(), AttributeValue::S(tag.into()));
+    put(engine, tid, item)
+}
+
+#[test]
+fn split_delete_during_warm_copy_never_resurrects() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let src = TableEngine::new_for_test(open_store(&dir.path().join("src.img")));
+    let dst = TableEngine::new_for_test(open_store(&dir.path().join("dst.img")));
+    let tid = TableId(6121);
+    let schema = full_schema(tid, "b4-no-resurrect", QuantizationKind::Float32, 4, 4);
+    src.create_table(&schema)?;
+
+    for i in 0..10 {
+        put_tagged(&src, tid, &format!("pk-{i:02}"), i, &format!("v1-{i:02}"))?;
+    }
+    let split_med = src.find_median_split_key(tid, &[], None)?.unwrap();
+
+    // 1. Warm copy upper half [split_med, None) while source is live.
+    let (warm_page, warm_next) =
+        src.export_range_snapshot_page(tid, &split_med, None, None, 4 * 1024 * 1024)?;
+    assert!(warm_next.is_none());
+    dst.import_range_snapshot(&warm_page)?;
+    assert_eq!(dst.scan(&scan_req(tid, 32))?.items.len(), 5);
+
+    // 2. Concurrent mutations on source BEFORE fencing:
+    //    - delete pk-06 and pk-09 (including the tail key!)
+    //    - update pk-07
+    //    - insert pk-10
+    del(&src, tid, tkey("pk-06", Some(6)))?;
+    del(&src, tid, tkey("pk-09", Some(9)))?;
+    put_tagged(&src, tid, "pk-07", 7, "v2-updated")?;
+    put_tagged(&src, tid, "pk-10", 10, "v1-new")?;
+
+    // 3. Fence source to lower half [ "", split_med ) with conditional owner token.
+    src.seal_split_range(&SplitSealReq::conditional(
+        tid,
+        vec![],
+        Some(split_med.clone()),
+        0,
+        101,
+    ))?;
+
+    // 4. Post-fence authoritative catch-up stream to target.
+    let mut cursor = None;
+    loop {
+        let (page, next) = src.export_range_snapshot_page(
+            tid,
+            &split_med,
+            None,
+            cursor.as_deref(),
+            4 * 1024 * 1024,
+        )?;
+        dst.import_range_snapshot(&page)?;
+        match next {
+            Some(c) => cursor = Some(c),
+            None => break,
+        }
+    }
+
+    // Deleted rows MUST NOT resurrect on target.
+    assert!(get(&dst, tid, tkey("pk-06", Some(6)), false)?.is_none());
+    assert!(get(&dst, tid, tkey("pk-09", Some(9)), false)?.is_none());
+    // Updated and newly inserted rows MUST be present.
+    assert_eq!(
+        get(&dst, tid, tkey("pk-07", Some(7)), false)?
+            .unwrap()
+            .get("tag"),
+        Some(&AttributeValue::S("v2-updated".into()))
+    );
+    assert!(get(&dst, tid, tkey("pk-10", Some(10)), false)?.is_some());
+    let dst_pks: BTreeSet<String> = dst
+        .scan(&scan_req(tid, 32))?
+        .items
+        .into_iter()
+        .filter_map(|it| match it.get("pk") {
+            Some(AttributeValue::S(s)) => Some(s.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        dst_pks,
+        ["pk-05", "pk-07", "pk-08", "pk-10"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    );
+
+    // Edge case: deleting ALL upper-half rows before cutover must wipe target completely.
+    let src2 = TableEngine::new_for_test(open_store(&dir.path().join("src2.img")));
+    let dst2 = TableEngine::new_for_test(open_store(&dir.path().join("dst2.img")));
+    src2.create_table(&schema)?;
+    for i in 0..6 {
+        put_tagged(&src2, tid, &format!("pk-{i:02}"), i, "v1")?;
+    }
+    let med2 = src2.find_median_split_key(tid, &[], None)?.unwrap();
+    let (p, _) = src2.export_range_snapshot_page(tid, &med2, None, None, 4 * 1024 * 1024)?;
+    dst2.import_range_snapshot(&p)?;
+    assert_eq!(dst2.scan(&scan_req(tid, 16))?.items.len(), 3);
+    for i in 3..6 {
+        del(&src2, tid, tkey(&format!("pk-{i:02}"), Some(i)))?;
+    }
+    let (empty_final, next) =
+        src2.export_range_snapshot_page(tid, &med2, None, None, 4 * 1024 * 1024)?;
+    assert!(next.is_none());
+    dst2.import_range_snapshot(&empty_final)?;
+    assert_eq!(dst2.scan(&scan_req(tid, 16))?.items.len(), 0);
+    assert_eq!(dst2.table_metrics(tid)?.item_count, 0);
+    Ok(())
+}
+
+#[test]
+fn split_conditional_owner_token_fence_prevents_stale_unfence() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let eng = TableEngine::new_for_test(open_store(&dir.path().join("fence.img")));
+    let tid = TableId(6122);
+    eng.create_table(&full_schema(
+        tid,
+        "b5-fence",
+        QuantizationKind::Float32,
+        4,
+        4,
+    ))?;
+    let split = KeyScalar::String("m".into()).encode_order_key()?;
+
+    // Conditional fence from unowned (0) -> op token 42.
+    let ep = eng.seal_split_range(&SplitSealReq::conditional(
+        tid,
+        vec![],
+        Some(split.clone()),
+        0,
+        42,
+    ))?;
+    assert_eq!(ep, 2);
+    assert_eq!(eng.split_state(tid)?.owner_token, 42);
+
+    // Idempotent retry with same token & range succeeds without advancing epoch.
+    assert_eq!(
+        eng.seal_split_range(&SplitSealReq::conditional(
+            tid,
+            vec![],
+            Some(split.clone()),
+            0,
+            42,
+        ))?,
+        2
+    );
+
+    // Wrong owner token (99) cannot unfence or overwrite.
+    assert!(matches!(
+        eng.seal_split_range(&SplitSealReq::conditional(tid, vec![], None, 99, 0)),
+        Err(Error::Conflict(_))
+    ));
+
+    // Post-flip finalization clears owner_token -> 0 while keeping [ "", split ).
+    eng.seal_split_range(&SplitSealReq::conditional(
+        tid,
+        vec![],
+        Some(split.clone()),
+        42,
+        0,
+    ))?;
+    assert_eq!(eng.split_state(tid)?.owner_token, 0);
+
+    // Stale delayed unfence for token 42 MUST FAIL CLOSED (never reopen [split, None)!).
+    assert!(matches!(
+        eng.seal_split_range(&SplitSealReq::conditional(tid, vec![], None, 42, 0)),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(eng.split_state(tid)?.end_pk, Some(split));
+    Ok(())
+}
+
+#[test]
+fn split_purge_write_budget_continuation_drains_full_suffix() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    // Small operation limit forces `max_ops = 16` and `max_batch_rows = 3` so a single purge
+    // transaction hits the write budget mid-batch and MUST return a continuation cursor.
+    let limits = Limits {
+        max_write_operations: 36,
+        ..Default::default()
+    };
+    let store = Arc::new(Store::new(
+        Group::create_image(dir.path().join("budget.img"), 16 << 20)?,
+        limits,
+    )?);
+    let eng = TableEngine::new_for_test(Arc::clone(&store));
+    let tid = TableId(6123);
+    eng.create_table(&full_schema(
+        tid,
+        "p2-purge-budget",
+        QuantizationKind::Float32,
+        4,
+        4,
+    ))?;
+
+    for i in 0..24 {
+        put_tagged(&eng, tid, &format!("pk-{i:02}"), i, "payload")?;
+    }
+    let split_med = KeyScalar::String("pk-12".into()).encode_order_key()?;
+    eng.seal_split_range(&SplitSealReq::unconditional(
+        tid,
+        vec![],
+        Some(split_med.clone()),
+    ))?;
+
+    let mut pages = 0usize;
+    let mut total_purged = 0u64;
+    let mut cursor: Option<Vec<u8>> = None;
+    loop {
+        let page = eng.purge_fenced_out_split_range(&SplitPurgeReq {
+            table_id: tid,
+            keep_start_pk: vec![],
+            keep_end_pk: Some(split_med.clone()),
+            after_row_key: cursor,
+        })?;
+        pages += 1;
+        total_purged += page.purged;
+        if page.complete {
+            assert!(page.next_cursor.is_none());
+            break;
+        }
+        assert!(
+            page.next_cursor.is_some(),
+            "incomplete purge page must return continuation cursor"
+        );
+        cursor = page.next_cursor;
+    }
+
+    assert!(
+        pages >= 4,
+        "expected multi-batch purge pagination under tight write budget, got {pages}"
+    );
+    assert_eq!(total_purged, 12);
+    assert_eq!(eng.scan(&scan_req(tid, 64))?.items.len(), 12);
+    assert_eq!(eng.table_metrics(tid)?.item_count, 12);
+
+    // Exact zero-residual proof: zero out-of-range row keys remain in raw volume::Store.
+    let snap = store.snapshot()?;
+    let row_pfx = keys::row_prefix(tid)?;
+    let raw_rows = snap.scan_prefix(&row_pfx, None, 100)?;
+    assert_eq!(raw_rows.entries.len(), 12);
+    for (k, _) in &raw_rows.entries {
+        let pk_ord = crate::engine::codec::parse_pk_ord_from_row_key(tid, k)?;
+        assert!(pk_ord < split_med.as_slice());
+    }
+    let _ = BTreeMap::<String, AttributeValue>::new();
+    Ok(())
+}

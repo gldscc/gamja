@@ -25,6 +25,79 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use transport::control::{RebalanceThrottleRecord, ScrubIopsLimitRecord};
 
+/// Durable phase of an in-flight online table partition split persisted in Raft.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TableSplitPhase {
+    /// Split allocated and persisted before source fencing / target cutover.
+    Preparing,
+    /// `FlipPartitionDirectory` committed atomically in Raft; source range purge must drain.
+    Purging,
+    /// Split aborted in Raft (flip guaranteed not committed); conditional source unfence pending.
+    Aborting,
+}
+
+/// Durable controller Raft record for an in-flight online table partition split (B5).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableSplitOp {
+    pub op_id: u64,
+    pub owner_token: u64,
+    pub table_id: TableId,
+    pub expected_epoch: u64,
+    pub source_partition: contracts::table::PartitionRange,
+    pub source_group_id: contracts::table::ReplicaGroupId,
+    pub source_leader_replica: contracts::replication::ReplicaId,
+    pub split_key: Vec<u8>,
+    pub new_partition_id: contracts::table::PartitionId,
+    pub target_group: ReplicaGroupRecord,
+    pub phase: TableSplitPhase,
+    pub started_at_ms: u64,
+}
+
+impl TableSplitOp {
+    pub fn validate(&self) -> model::Result<()> {
+        if self.op_id == 0 || self.owner_token == 0 {
+            return Err(model::Error::InvalidArgument(
+                "table split op_id and owner_token must be nonzero".into(),
+            ));
+        }
+        self.table_id.validate()?;
+        self.source_partition.validate()?;
+        self.source_group_id.validate()?;
+        self.new_partition_id.validate()?;
+        self.target_group.validate()?;
+        if self.source_partition.table_id != self.table_id {
+            return Err(model::Error::InvalidArgument(
+                "table split source_partition table_id mismatch".into(),
+            ));
+        }
+        if self.split_key.is_empty()
+            || self.split_key.len() > contracts::table::MAX_BOUNDARY_BYTES
+            || self.split_key.as_slice() <= self.source_partition.start_key.as_slice()
+            || self
+                .source_partition
+                .end_key
+                .as_deref()
+                .is_some_and(|end| self.split_key.as_slice() >= end)
+        {
+            return Err(model::Error::InvalidArgument(
+                "table split_key must lie strictly inside source partition".into(),
+            ));
+        }
+        if self.target_group.members.is_empty()
+            || self
+                .target_group
+                .members
+                .contains(&self.source_leader_replica)
+        {
+            return Err(model::Error::InvalidArgument(
+                "table split target group must have independent replicas distinct from source leader"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Logical ownership domain of a [`ControllerCommand`].
 ///
 /// Groups the state-machine variants by subsystem so dispatch, pre-execution
@@ -152,13 +225,21 @@ pub enum ControllerCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         audit: Option<Box<AuditInput>>,
     },
+    /// Persist a durable online partition split operation in Raft before issuing fencing RPCs.
+    BeginTableSplit { op: Box<TableSplitOp> },
+    /// Atomically abort a non-committed split operation in Raft before conditionally unfencing source.
+    AbortTableSplit { table_id: TableId, op_id: u64 },
+    /// Remove a completed or aborted split operation record after cleanup finishes.
+    CompleteTableSplit { table_id: TableId, op_id: u64 },
     /// Atomically flip a table's partition directory epoch (e.g., after online partition split).
     FlipPartitionDirectory {
         table_id: TableId,
         expected_epoch: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        op_id: Option<std::num::NonZeroU64>,
         directory: Box<PartitionDirectorySnapshot>,
         #[serde(default)]
-        replica_groups: Vec<ReplicaGroupRecord>,
+        replica_groups: Box<[ReplicaGroupRecord]>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         audit: Option<Box<AuditInput>>,
     },

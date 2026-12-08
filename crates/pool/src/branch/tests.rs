@@ -1173,7 +1173,8 @@ fn pool_branch_catalog_overlay_and_merge_route_through_bridge_and_tier1_quorum()
     branches.delete_branch(&DeleteBranchReq {
         branch_id: b1.clone(),
     })?;
-    assert_eq!(bridge.kv_commits.lock().len(), 3);
+    // 1 merge commit + 1 durable deletion fence + 1 overlay cleanup batch + 1 final marker delete.
+    assert_eq!(bridge.kv_commits.lock().len(), 4);
 
     // Fencing rejects every branch catalog, overlay, pre-image, and merge operation fail-closed.
     bridge.fenced.store(true, Ordering::Release);
@@ -1441,5 +1442,133 @@ fn nested_child_branch_isolates_newer_parent_writes_merges_and_reopen() -> model
     let mut expected_rev = expected;
     expected_rev.reverse();
     assert_eq!(rev, expected_rev);
+    Ok(())
+}
+
+#[test]
+fn interrupted_branch_delete_fences_before_overlay_cleanup_and_resumes_cleanly() -> model::Result<()>
+{
+    use contracts::storage::KvDurabilityPort;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct FailAfterFenceBridge {
+        commits: AtomicUsize,
+        fail_on_commit_num: AtomicUsize,
+    }
+
+    impl KvDurabilityPort for FailAfterFenceBridge {
+        fn before_write(&self, _scope_id: u64) -> model::Result<()> {
+            let n = self.commits.fetch_add(1, Ordering::AcqRel) + 1;
+            let fail_at = self.fail_on_commit_num.load(Ordering::Acquire);
+            if fail_at > 0 && n == fail_at {
+                return Err(model::Error::OutcomeUnknown(
+                    "simulated crash after branch deletion fence".into(),
+                ));
+            }
+            Ok(())
+        }
+
+        fn commit_kv_ops(&self, _scope_id: u64, _encoded_ops: &[u8]) -> model::Result<bool> {
+            Ok(false)
+        }
+
+        fn after_commit(&self, _scope_id: u64, _generation: u64) -> model::Result<()> {
+            Ok(())
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("b7-delete-fence.img");
+    let store = open_test_store(&img, 64 << 20);
+    let bridge = Arc::new(FailAfterFenceBridge {
+        commits: AtomicUsize::new(0),
+        fail_on_commit_num: AtomicUsize::new(0),
+    });
+    let branches = BranchStore::with_bridge(Arc::clone(&store), bridge.clone());
+
+    // Seed base values on main.
+    branches.put_main(b"b7/secret", b"main-secret-should-not-leak")?;
+    branches.put_main(b"b7/override", b"main-old-value")?;
+
+    let b1 = BranchId::parse("feature/b7-fenced-delete")?;
+    create_branch(&branches, &b1, None, BranchScope::Namespace("ns".into()))?;
+    let view = branches.open_view(&b1, None)?;
+    view.delete(b"b7/secret")?;
+    view.put(b"b7/override", b"branch-new-value")?;
+    assert_eq!(view.get(b"b7/secret")?, None);
+    assert_eq!(
+        view.get(b"b7/override")?.as_deref(),
+        Some(b"branch-new-value".as_slice())
+    );
+    drop(view);
+
+    // Inject crash on the 2nd commit inside delete_branch:
+    // Commit #1 = durable BranchStatus::Deleted fence (succeeds!).
+    // Commit #2 = first overlay cleanup batch (fails with simulated crash!).
+    let base_commits = bridge.commits.load(Ordering::Acquire);
+    bridge
+        .fail_on_commit_num
+        .store(base_commits + 2, Ordering::Release);
+
+    let err = branches
+        .delete_branch(&DeleteBranchReq {
+            branch_id: b1.clone(),
+        })
+        .unwrap_err();
+    assert!(matches!(err, model::Error::OutcomeUnknown(_)));
+
+    // B7 CRITICAL INVARIANT: Even though overlay cleanup was interrupted, readers MUST NOT
+    // resolve the branch or see underlying main values (`b7/secret` / `b7/override`).
+    let snap = store.snapshot()?;
+    assert!(matches!(
+        branch::View::open_branch(&snap, &b1, None),
+        Err(model::Error::NotFound)
+    ));
+    assert!(
+        branches
+            .list_branches(None)?
+            .iter()
+            .all(|b| b.branch_id != b1),
+        "fenced deleting branch must not appear in list_branches"
+    );
+    // Re-creating the same branch ID before cleanup completes must fail closed.
+    assert!(matches!(
+        create_branch(&branches, &b1, None, BranchScope::Namespace("ns".into())),
+        Err(model::Error::Conflict(_))
+    ));
+    drop(snap);
+
+    // Clear fault injection and simulate restart recovery via `resume_pending_deletions`.
+    bridge.fail_on_commit_num.store(0, Ordering::Release);
+    drop(branches);
+    drop(store);
+
+    let reopened = Arc::new(Store::new(Group::open(&[img])?, Limits::default())?);
+    let recovered = BranchStore::new(Arc::clone(&reopened));
+    assert_eq!(recovered.resume_pending_deletions()?, 1);
+    assert_eq!(recovered.resume_pending_deletions()?, 0);
+
+    // Exact Zero Residual proof: 0 overlay, ohist, meta, state, or pin keys remain for `b1`.
+    let snap2 = reopened.snapshot()?;
+    assert!(
+        snap2
+            .scan_prefix(&branch::keys::branch_overlay_prefix(&b1), None, 16)?
+            .entries
+            .is_empty()
+    );
+    assert!(
+        snap2
+            .scan_prefix(&branch::keys::branch_ohist_branch_prefix(&b1), None, 16)?
+            .entries
+            .is_empty()
+    );
+    assert!(snap2.get(&branch::keys::branch_meta_key(&b1))?.is_none());
+    assert!(snap2.get(&branch::keys::branch_state_key(&b1))?.is_none());
+    assert!(
+        snap2
+            .scan_prefix(branch::keys::PIN, None, 16)?
+            .entries
+            .is_empty()
+    );
     Ok(())
 }

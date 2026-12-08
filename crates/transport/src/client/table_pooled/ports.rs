@@ -270,25 +270,16 @@ impl TableSplitPort for PooledTableClient {
         self.primary_client()?.import_range_snapshot(bytes)
     }
 
-    fn seal_split_range(
-        &self,
-        table_id: TableId,
-        start_pk: &[u8],
-        end_pk: Option<&[u8]>,
-    ) -> Result<u64> {
-        self.execute_for_key(table_id, start_pk, |c| {
-            c.seal_split_range(table_id, start_pk, end_pk)
-        })
+    fn seal_split_range(&self, req: &contracts::table::SplitSealReq) -> Result<u64> {
+        self.execute_for_key(req.table_id, &req.start_pk, |c| c.seal_split_range(req))
     }
 
     fn purge_fenced_out_split_range(
         &self,
-        table_id: TableId,
-        keep_start_pk: &[u8],
-        keep_end_pk: Option<&[u8]>,
-    ) -> Result<u64> {
-        self.execute_for_key(table_id, keep_start_pk, |c| {
-            c.purge_fenced_out_split_range(table_id, keep_start_pk, keep_end_pk)
+        req: &contracts::table::SplitPurgeReq,
+    ) -> Result<contracts::table::SplitPurgePage> {
+        self.execute_for_key(req.table_id, &req.keep_start_pk, |c| {
+            c.purge_fenced_out_split_range(req)
         })
     }
 
