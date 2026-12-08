@@ -2,7 +2,7 @@
 
 use super::{
     auth_flow::authenticate_connection,
-    codec::{BackendBuf, FrontendMessage, read_frontend_message, resolve_format},
+    codec::{BackendBuf, FrontendMessage, PgFrameReader, resolve_format},
     extended::ExtendedState,
     preauth::{PreAuthLease, PreAuthMemoryBudget, handshake_deadline_expired, run_before_deadline},
     sql_util::{
@@ -16,6 +16,7 @@ use contracts::rdb::{
     RdbCommandTag, RdbError, RdbErrorCode, RdbPort, RdbQueryResult, RdbResult, RdbSessionContext,
     RdbValue,
 };
+use gateway_kit::http::BodyByteBudget;
 use std::{collections::BTreeMap, net::IpAddr, sync::Arc};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -39,6 +40,8 @@ pub struct PgConnContext {
     pub backend: Arc<dyn RdbPort>,
     pub iam_verifier: Arc<RdsIamVerifier>,
     pub preauth_memory_budget: Arc<PreAuthMemoryBudget>,
+    pub max_frame_bytes: usize,
+    pub frame_memory_budget: Arc<BodyByteBudget>,
     pub cluster: String,
     pub peer_ip: Option<IpAddr>,
     pub is_tls: bool,
@@ -52,6 +55,7 @@ struct PgSession {
     in_failed_tx: bool,
     is_superuser: bool,
     extended: ExtendedState,
+    frame_reader: PgFrameReader,
     out: BackendBuf,
 }
 
@@ -78,12 +82,15 @@ pub async fn run_session<S: AsyncRead + AsyncWrite + Unpin>(
         sess_ctx.user = user;
     }
 
+    let frame_reader =
+        PgFrameReader::new(ctx.max_frame_bytes, Arc::clone(&ctx.frame_memory_budget));
     let mut session = PgSession {
         ctx,
         session: sess_ctx,
         in_failed_tx: false,
         is_superuser: false,
         extended: ExtendedState::default(),
+        frame_reader,
         out: BackendBuf::new(),
     };
 
@@ -135,9 +142,16 @@ pub async fn run_session<S: AsyncRead + AsyncWrite + Unpin>(
     drop(startup_lease);
 
     loop {
-        let msg = match read_frontend_message(&mut stream).await {
+        let msg = match session.frame_reader.read_message(&mut stream).await {
             Ok(Some(m)) => m,
-            Ok(None) | Err(_) => break,
+            Ok(None) => break,
+            Err(err) => {
+                if err.code == RdbErrorCode::OutOfMemory {
+                    session.out.error_response(&err);
+                    let _ = session.out.flush_to(&mut stream).await;
+                }
+                break;
+            }
         };
         if matches!(msg, FrontendMessage::Terminate) {
             break;
@@ -362,7 +376,9 @@ impl PgSession {
 
         let mut payload = Vec::new();
         loop {
-            let msg = read_frontend_message(stream)
+            let msg = self
+                .frame_reader
+                .read_message(stream)
                 .await?
                 .ok_or_else(|| RdbError::internal("EOF during COPY IN"))?;
             match msg {

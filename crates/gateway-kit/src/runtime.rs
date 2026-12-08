@@ -38,6 +38,7 @@ pub enum GatewayRuntime {
     MultiThread {
         worker_threads: usize,
         max_blocking_workers: Option<usize>,
+        thread_keep_alive: Option<Duration>,
         shutdown_timeout: Duration,
     },
 }
@@ -48,6 +49,7 @@ impl GatewayRuntime {
         Self::MultiThread {
             worker_threads,
             max_blocking_workers: None,
+            thread_keep_alive: None,
             shutdown_timeout: Duration::from_secs(10),
         }
     }
@@ -60,7 +62,24 @@ impl GatewayRuntime {
         Self::MultiThread {
             worker_threads,
             max_blocking_workers,
+            thread_keep_alive: None,
             shutdown_timeout: Duration::from_secs(10),
+        }
+    }
+
+    /// Configure the idle keep-alive duration for blocking pool threads.
+    pub const fn with_thread_keep_alive(self, keep_alive: Duration) -> Self {
+        let Self::MultiThread {
+            worker_threads,
+            max_blocking_workers,
+            shutdown_timeout,
+            ..
+        } = self;
+        Self::MultiThread {
+            worker_threads,
+            max_blocking_workers,
+            thread_keep_alive: Some(keep_alive),
+            shutdown_timeout,
         }
     }
 
@@ -92,6 +111,14 @@ impl GatewayRuntime {
         max_blocking_workers
     }
 
+    /// Optional idle keep-alive duration for Tokio blocking pool threads.
+    pub const fn thread_keep_alive(&self) -> Option<Duration> {
+        let Self::MultiThread {
+            thread_keep_alive, ..
+        } = *self;
+        thread_keep_alive
+    }
+
     pub(crate) fn shutdown_timeout(self) -> Duration {
         let Self::MultiThread {
             shutdown_timeout, ..
@@ -103,12 +130,16 @@ impl GatewayRuntime {
         let Self::MultiThread {
             worker_threads,
             max_blocking_workers,
+            thread_keep_alive,
             ..
         } = self;
         let mut builder = tokio::runtime::Builder::new_multi_thread();
         builder.worker_threads(worker_threads.max(1));
         if let Some(workers) = max_blocking_workers {
             builder.max_blocking_threads(workers.max(1));
+        }
+        if let Some(keep_alive) = thread_keep_alive {
+            builder.thread_keep_alive(keep_alive);
         }
         builder.enable_all();
         builder.build().map_err(Error::Io)

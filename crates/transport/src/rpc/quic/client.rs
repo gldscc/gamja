@@ -12,7 +12,8 @@ use super::{
             next_upload_first_frame, open_response_stream,
         },
     },
-    QuicConnectFailure, quic_priority, read_quic_frame, transport_config, write_quic_frame_parts,
+    QuicConnectFailure, QuicProfile, quic_priority, read_quic_frame, transport_config,
+    write_quic_frame_parts,
 };
 use bytes::{Bytes, BytesMut};
 use model::{Error, Result};
@@ -32,7 +33,10 @@ pub(crate) fn build_client_config(
     let quic_tls = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
         .map_err(|_| Error::InvalidArgument("invalid QUIC client TLS config".into()))?;
     let mut client = quinn::ClientConfig::new(Arc::new(quic_tls));
-    client.transport_config(Arc::new(transport_config(idle_timeout)));
+    client.transport_config(Arc::new(transport_config(
+        idle_timeout,
+        QuicProfile::BulkData,
+    )));
     Ok(client)
 }
 

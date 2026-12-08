@@ -174,7 +174,7 @@ where
         validate_tags(&tags)?;
         let bundle = match code_source {
             CodeSource::ZipFile(encoded) => {
-                let bundle = decode_zip_file(&encoded)?;
+                let bundle = decode_zip_file(encoded)?;
                 if self.metadata.get_function(ns, &name).await?.is_some() {
                     return Err(FunctionError::ResourceConflict(format!(
                         "Function already exist: {name}"
@@ -279,7 +279,7 @@ where
         let expected = request.revision_id.as_deref();
         let bundle = match code_source {
             CodeSource::ZipFile(encoded) => {
-                let bundle = decode_zip_file(&encoded)?;
+                let bundle = decode_zip_file(encoded)?;
                 // Reject a missing function or stale revision before uploading anything.
                 self.load_at_revision(ns, name, expected).await?;
                 bundle

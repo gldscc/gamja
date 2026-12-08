@@ -1,6 +1,10 @@
 //! Bounded memory and deadline controls for unauthenticated PostgreSQL v3 handshakes.
 
+use super::codec::{
+    DEFAULT_MAX_PG_FRAME_BYTES, DEFAULT_PG_FRAME_MEMORY_BUDGET_BYTES, clamp_max_pg_frame_bytes,
+};
 use contracts::rdb::{RdbError, RdbResult};
+use gateway_kit::http::BodyByteBudget;
 use std::{
     future::Future,
     ops::Deref,
@@ -65,11 +69,13 @@ where
     total
 }
 
-/// Handshake resource limits applied to every accepted unauthenticated pgwire connection.
+/// Resource limits applied to every accepted pgwire connection.
 #[derive(Clone, Debug)]
 pub struct PgWireLimits {
     pub handshake_timeout: Duration,
     pub preauth_memory_budget: Arc<PreAuthMemoryBudget>,
+    pub max_frame_bytes: usize,
+    pub frame_memory_budget: Arc<BodyByteBudget>,
 }
 
 impl PgWireLimits {
@@ -79,11 +85,25 @@ impl PgWireLimits {
             preauth_memory_budget: Arc::new(PreAuthMemoryBudget::new(
                 DEFAULT_PREAUTH_MEMORY_BUDGET_BYTES,
             )),
+            max_frame_bytes: DEFAULT_MAX_PG_FRAME_BYTES,
+            frame_memory_budget: Arc::new(BodyByteBudget::new(
+                DEFAULT_PG_FRAME_MEMORY_BUDGET_BYTES,
+            )),
         }
     }
 
     pub fn with_preauth_memory_budget(mut self, budget: Arc<PreAuthMemoryBudget>) -> Self {
         self.preauth_memory_budget = budget;
+        self
+    }
+
+    pub fn with_max_frame_bytes(mut self, max_frame_bytes: usize) -> Self {
+        self.max_frame_bytes = clamp_max_pg_frame_bytes(max_frame_bytes);
+        self
+    }
+
+    pub fn with_frame_memory_budget(mut self, budget: Arc<BodyByteBudget>) -> Self {
+        self.frame_memory_budget = budget;
         self
     }
 }

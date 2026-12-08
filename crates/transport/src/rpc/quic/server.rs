@@ -6,7 +6,7 @@ use super::{
         protocol::decode_inbound_request,
         qos::{CreditGate, tier_for_request},
     },
-    quic_priority, read_quic_frame, transport_config,
+    QuicProfile, quic_priority, read_quic_frame, transport_config,
 };
 use crate::{
     rpc::protocol::stream_response_frames,
@@ -27,7 +27,10 @@ pub(crate) fn build_server_config(
     let quic_tls = quinn::crypto::rustls::QuicServerConfig::try_from(tls)
         .map_err(|_| Error::InvalidArgument("invalid QUIC server TLS config".into()))?;
     let mut server = quinn::ServerConfig::with_crypto(Arc::new(quic_tls));
-    server.transport_config(Arc::new(transport_config(idle_timeout)));
+    server.transport_config(Arc::new(transport_config(
+        idle_timeout,
+        QuicProfile::BulkData,
+    )));
     Ok(server)
 }
 

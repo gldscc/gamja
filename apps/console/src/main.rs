@@ -2,7 +2,11 @@
 use gamja_console::{ConsoleConfig, ConsoleNode};
 use gateway_kit::{CliSpec, GatewayRuntime};
 use model::Result;
-use std::{env, ffi::OsString, process::ExitCode};
+use std::{env, ffi::OsString, process::ExitCode, time::Duration};
+
+const CONSOLE_WORKER_THREADS: usize = 2;
+const CONSOLE_MAX_BLOCKING_THREADS: usize = 16;
+const CONSOLE_BLOCKING_THREAD_KEEP_ALIVE: Duration = Duration::from_secs(10);
 
 const USAGE: &str = "Usage:
   gamja-console serve [config.toml]
@@ -30,9 +34,17 @@ fn run() -> Result<()> {
     gateway_kit::run_cli(&CLI_SPEC, &args, serve)
 }
 
+fn console_runtime() -> GatewayRuntime {
+    GatewayRuntime::multi_thread_with_blocking(
+        CONSOLE_WORKER_THREADS,
+        Some(CONSOLE_MAX_BLOCKING_THREADS),
+    )
+    .with_thread_keep_alive(CONSOLE_BLOCKING_THREAD_KEEP_ALIVE)
+}
+
 fn serve(config: ConsoleConfig) -> Result<()> {
     gateway_kit::run_async_gateway(
-        GatewayRuntime::multi_thread(2),
+        console_runtime(),
         || async move {
             let node = ConsoleNode::start(config).await?;
             model::log::info(
@@ -51,4 +63,23 @@ fn serve(config: ConsoleConfig) -> Result<()> {
         },
         ConsoleNode::shutdown,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn console_runtime_caps_blocking_pool_and_keep_alive() {
+        let runtime = console_runtime();
+        assert_eq!(runtime.worker_threads(), CONSOLE_WORKER_THREADS);
+        assert_eq!(
+            runtime.max_blocking_workers(),
+            Some(CONSOLE_MAX_BLOCKING_THREADS)
+        );
+        assert_eq!(
+            runtime.thread_keep_alive(),
+            Some(CONSOLE_BLOCKING_THREAD_KEEP_ALIVE)
+        );
+    }
 }

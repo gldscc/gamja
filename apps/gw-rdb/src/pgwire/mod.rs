@@ -72,6 +72,8 @@ impl PgWireServer {
             backend: Arc::clone(&self.backend),
             iam_verifier: Arc::clone(&self.iam_verifier),
             preauth_memory_budget: Arc::clone(&self.limits.preauth_memory_budget),
+            max_frame_bytes: self.limits.max_frame_bytes,
+            frame_memory_budget: Arc::clone(&self.limits.frame_memory_budget),
             cluster: self.cluster.clone(),
             peer_ip,
             is_tls,
