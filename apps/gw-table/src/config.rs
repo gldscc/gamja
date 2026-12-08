@@ -25,8 +25,25 @@ const fn default_active_requests() -> usize {
 const fn default_blocking_workers() -> usize {
     16
 }
+/// Minimum allowed per-request body size limit (4 KiB).
+pub const MIN_BODY_BYTES: usize = 4096;
+/// Hard ceiling for a single request body size limit (64 MiB).
+pub const MAX_BODY_BYTES_CEILING: usize = 64 * 1024 * 1024;
+/// Default process-wide aggregate buffered request body ceiling (64 MiB).
+pub const DEFAULT_MAX_INFLIGHT_BODY_BYTES: usize = 64 * 1024 * 1024;
+/// Hard ceiling for process-wide aggregate buffered request body memory (256 MiB).
+pub const MAX_INFLIGHT_BODY_BYTES_CEILING: usize = 256 * 1024 * 1024;
+/// Default request body read deadline in seconds.
+pub const DEFAULT_BODY_READ_TIMEOUT_SECS: u64 = 10;
+
 const fn default_max_body_bytes() -> usize {
     16 * 1024 * 1024
+}
+const fn default_max_inflight_body_bytes() -> usize {
+    DEFAULT_MAX_INFLIGHT_BODY_BYTES
+}
+const fn default_body_read_timeout_secs() -> u64 {
+    DEFAULT_BODY_READ_TIMEOUT_SECS
 }
 const fn default_clock_skew_secs() -> u64 {
     300
@@ -75,6 +92,8 @@ pub struct TableThroughputLimits {
     pub max_connections: usize,
     pub max_active_requests: usize,
     pub max_body_bytes: usize,
+    pub max_inflight_body_bytes: usize,
+    pub body_read_timeout_seconds: u64,
     pub request_timeout_seconds: u64,
     pub default_rcu: u64,
     pub default_wcu: u64,
@@ -88,6 +107,8 @@ impl Default for TableThroughputLimits {
             max_connections: default_connections(),
             max_active_requests: default_active_requests(),
             max_body_bytes: default_max_body_bytes(),
+            max_inflight_body_bytes: default_max_inflight_body_bytes(),
+            body_read_timeout_seconds: default_body_read_timeout_secs(),
             request_timeout_seconds: default_timeout_secs(),
             default_rcu: 0,
             default_wcu: 0,
@@ -103,8 +124,12 @@ impl TableThroughputLimits {
             || self.max_connections > 512
             || self.max_active_requests == 0
             || self.max_active_requests > 256
-            || !(4096..=64 * 1024 * 1024).contains(&self.max_body_bytes)
+            || !(MIN_BODY_BYTES..=MAX_BODY_BYTES_CEILING).contains(&self.max_body_bytes)
+            || self.max_inflight_body_bytes < self.max_body_bytes
+            || self.max_inflight_body_bytes > MAX_INFLIGHT_BODY_BYTES_CEILING
             || self.request_timeout_seconds == 0
+            || self.body_read_timeout_seconds == 0
+            || self.body_read_timeout_seconds > self.request_timeout_seconds
             || self.burst_seconds == 0
             || self.burst_seconds > 300
             || self.directory_cache_capacity == 0
@@ -150,6 +175,10 @@ pub struct TableGatewayConfig {
     pub io_worker_threads: Option<usize>,
     #[serde(default = "default_max_body_bytes")]
     pub max_body_bytes: usize,
+    #[serde(default = "default_max_inflight_body_bytes")]
+    pub max_inflight_body_bytes: usize,
+    #[serde(default = "default_body_read_timeout_secs")]
+    pub body_read_timeout_seconds: u64,
     #[serde(default = "default_timeout_secs")]
     pub request_timeout_seconds: u64,
     #[serde(default = "default_drain_secs")]
@@ -186,6 +215,8 @@ impl Default for TableGatewayConfig {
             max_blocking_workers: runtime.max_blocking_workers,
             io_worker_threads: runtime.io_worker_threads,
             max_body_bytes: throughput.max_body_bytes,
+            max_inflight_body_bytes: throughput.max_inflight_body_bytes,
+            body_read_timeout_seconds: throughput.body_read_timeout_seconds,
             request_timeout_seconds: throughput.request_timeout_seconds,
             drain_timeout_seconds: base.drain_timeout_seconds,
             agent_wait_seconds: base.agent_wait_seconds,
@@ -221,6 +252,8 @@ impl TableGatewayConfig {
             max_connections: self.max_connections,
             max_active_requests: self.max_active_requests,
             max_body_bytes: self.max_body_bytes,
+            max_inflight_body_bytes: self.max_inflight_body_bytes,
+            body_read_timeout_seconds: self.body_read_timeout_seconds,
             request_timeout_seconds: self.request_timeout_seconds,
             default_rcu: self.default_rcu,
             default_wcu: self.default_wcu,
@@ -284,6 +317,21 @@ impl TableGatewayConfig {
             "GAMJA_TABLE_MAX_BLOCKING_WORKERS",
             &mut self.max_blocking_workers,
             "invalid GAMJA_TABLE_MAX_BLOCKING_WORKERS",
+        )?;
+        env.set_parsed(
+            "GAMJA_TABLE_MAX_BODY_BYTES",
+            &mut self.max_body_bytes,
+            "invalid GAMJA_TABLE_MAX_BODY_BYTES",
+        )?;
+        env.set_parsed(
+            "GAMJA_TABLE_MAX_INFLIGHT_BODY_BYTES",
+            &mut self.max_inflight_body_bytes,
+            "invalid GAMJA_TABLE_MAX_INFLIGHT_BODY_BYTES",
+        )?;
+        env.set_parsed(
+            "GAMJA_TABLE_BODY_READ_TIMEOUT_SECONDS",
+            &mut self.body_read_timeout_seconds,
+            "invalid GAMJA_TABLE_BODY_READ_TIMEOUT_SECONDS",
         )?;
         env.set_parsed(
             "GAMJA_TABLE_LRU_CAP",
@@ -367,5 +415,19 @@ mod tests {
             ..TableAuthConfig::default()
         };
         assert!(bad_auth.validate().is_err());
+
+        let mut too_small_budget = TableThroughputLimits::default();
+        too_small_budget.max_inflight_body_bytes = too_small_budget.max_body_bytes - 1;
+        assert!(too_small_budget.validate("bad").is_err());
+
+        let too_large_budget = TableThroughputLimits {
+            max_inflight_body_bytes: MAX_INFLIGHT_BODY_BYTES_CEILING + 1,
+            ..TableThroughputLimits::default()
+        };
+        assert!(too_large_budget.validate("bad").is_err());
+
+        let mut bad_body_timeout = TableThroughputLimits::default();
+        bad_body_timeout.body_read_timeout_seconds = bad_body_timeout.request_timeout_seconds + 1;
+        assert!(bad_body_timeout.validate("bad").is_err());
     }
 }
