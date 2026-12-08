@@ -11,6 +11,8 @@ fn linux_command(program: &Path) -> Command {
     let mut command = Command::new("/usr/bin/bwrap");
     // Keep Bubblewrap's caller UID/GID mapping so private worker binaries stay executable.
     // Bubblewrap needs namespace capabilities during setup; the worker receives none.
+    // Keep its PID 1 reaper. Unlike the worker, it doesn't exec through an AppArmor
+    // transition that clears the parent-death signal.
     command.args([
         "--unshare-user",
         "--disable-userns",
@@ -18,7 +20,6 @@ fn linux_command(program: &Path) -> Command {
         "--unshare-ipc",
         "--unshare-uts",
         "--unshare-pid",
-        "--as-pid-1",
         "--die-with-parent",
         "--new-session",
         "--cap-drop",
@@ -133,6 +134,7 @@ mod tests {
         for forbidden in [
             "--share-net",
             "--unshare-user-try",
+            "--as-pid-1",
             "--uid",
             "--gid",
             "/private-build",

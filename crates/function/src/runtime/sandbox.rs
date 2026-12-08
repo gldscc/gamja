@@ -19,13 +19,19 @@ use std::{
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
-use tokio::{io::AsyncReadExt, process::ChildStderr};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    process::{ChildStderr, ChildStdin, ChildStdout},
+    runtime::Handle,
+    task::JoinHandle,
+};
 
 /// Room for the worker's own code, the unpacked bundle, and V8 bookkeeping above `memory_mb`.
 pub const SANDBOX_RSS_OVERHEAD_MIB: usize = 128;
 const RSS_POLL: Duration = Duration::from_millis(20);
 const MAX_PROC_STATUS_BYTES: usize = 64 << 10;
 const MAX_STARTUP_STDERR_BYTES: usize = 4096;
+const STARTUP_DIAGNOSTIC_GRACE: Duration = Duration::from_millis(50);
 
 /// Command that starts a sandbox worker, i.e. a process that calls
 /// [`super::run_sandbox_worker_stdio`]. It receives `extra_env` and nothing else from the
@@ -80,10 +86,20 @@ pub(super) fn run(
     let diagnostics = services
         .executor
         .spawn(capture_stderr(ChildStderr::from_std(stderr)?));
-    let (mut stdin, mut stdout) = (BufWriter::new(stdin), BufReader::new(stdout));
+    let deadline = req.deadline;
+    let executor = &services.executor;
+    let mut stdin = BufWriter::new(DeadlinePipe(
+        executor,
+        deadline,
+        ChildStdin::from_std(stdin)?,
+    ));
+    let mut stdout = BufReader::new(DeadlinePipe(
+        executor,
+        deadline,
+        ChildStdout::from_std(stdout)?,
+    ));
 
     let killed = Arc::new(OnceLock::new());
-    let deadline = req.deadline;
     let max_rss = req.memory_mb as usize * MIB + SANDBOX_RSS_OVERHEAD_MIB * MIB;
     let _watchdog = Watchdog(services.executor.spawn({
         let (child, killed) = (sandbox.0.clone(), killed.clone());
@@ -100,9 +116,14 @@ pub(super) fn run(
 
     let mut logs = String::new();
     let ready = read_ready(&mut stdout);
-    if let (Err(err), None) = (&ready, killed.get()) {
+    if let (Err(err), None) = (&ready, killed.get())
+        && err.kind() != io::ErrorKind::TimedOut
+        && Instant::now() < deadline
+    {
+        drop(stdin.into_parts());
+        drop(stdout);
         drop(sandbox);
-        let diagnostics = services.executor.block_on(diagnostics).unwrap_or_default();
+        let diagnostics = startup_detail(executor, diagnostics);
         let detail = if diagnostics.is_empty() {
             err.to_string()
         } else {
@@ -126,6 +147,9 @@ pub(super) fn run(
         .and_then(|()| converse(&mut stdin, &mut stdout, &services, &mut logs));
     let result = match (killed.get(), finished) {
         (Some(Killed::Timeout), _) => Err(ExecutionError::timeout()),
+        (_, Err(ref error)) if error.kind() == io::ErrorKind::TimedOut => {
+            Err(ExecutionError::timeout())
+        }
         _ if Instant::now() >= deadline => Err(ExecutionError::timeout()),
         (None, Ok(result)) => result,
         (Some(Killed::Memory), _) | (None, Err(_)) => Err(ExecutionError::new(
@@ -133,9 +157,46 @@ pub(super) fn run(
             "Function exceeded memory limit and sandbox exited",
         )),
     };
+    drop(stdin.into_parts());
+    drop(stdout);
     drop(sandbox);
-    let _ = services.executor.block_on(diagnostics);
+    diagnostics.abort();
     Ok((result, logs))
+}
+
+// Keep the existing framed protocol synchronous on the blocking worker while
+// bounding each pipe operation by the invocation's absolute deadline.
+struct DeadlinePipe<'a, T>(&'a Handle, Instant, T);
+
+impl<T: AsyncRead + Unpin> Read for DeadlinePipe<'_, T> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0
+            .block_on(async { tokio::time::timeout_at(self.1.into(), self.2.read(buf)).await? })
+    }
+}
+
+impl<T: AsyncWrite + Unpin> Write for DeadlinePipe<'_, T> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0
+            .block_on(async { tokio::time::timeout_at(self.1.into(), self.2.write(buf)).await? })
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0
+            .block_on(async { tokio::time::timeout_at(self.1.into(), self.2.flush()).await? })
+    }
+}
+
+fn startup_detail(executor: &Handle, mut diagnostics: JoinHandle<String>) -> String {
+    match executor
+        .block_on(async { tokio::time::timeout(STARTUP_DIAGNOSTIC_GRACE, &mut diagnostics).await })
+    {
+        Ok(result) => result.unwrap_or_default(),
+        Err(_) => {
+            diagnostics.abort();
+            String::new()
+        }
+    }
 }
 
 async fn capture_stderr(mut stderr: ChildStderr) -> String {

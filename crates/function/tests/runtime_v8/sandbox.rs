@@ -294,10 +294,17 @@ fn sandbox_test_worker_entry() {
     };
     match mode.as_str() {
         "before-ready" => return,
-        "before-ready-stderr" => {
-            let mut stderr = std::io::stderr().lock();
-            stderr.write_all(b"sandbox startup diagnostic\n").unwrap();
-            stderr.write_all(&[b'x'; 16 * 1024]).unwrap();
+        "before-ready-stderr" | "before-ready-stderr-hang" => {
+            {
+                let mut stderr = std::io::stderr().lock();
+                stderr.write_all(b"sandbox startup diagnostic\n").unwrap();
+                stderr.write_all(&[b'x'; 128 * 1024]).unwrap();
+            }
+            if mode.ends_with("-hang") {
+                loop {
+                    std::thread::park();
+                }
+            }
             return;
         }
         "before-ready-hang" => loop {
@@ -341,6 +348,25 @@ async fn startup_failure_reports_bounded_stderr() {
         detail.len() < 4200,
         "startup stderr exceeded the diagnostic limit"
     );
+}
+
+#[tokio::test]
+async fn noisy_worker_with_open_pipes_is_stopped_at_deadline() {
+    let runtime = runtime_with_worker(
+        RuntimePolicyConfig {
+            max_isolates: 1,
+            ..RuntimePolicyConfig::default()
+        },
+        Arc::new(MockBridge::default()),
+        test_worker("before-ready-stderr-hang"),
+    );
+    let mut req = request("");
+    req.deadline = Instant::now() + Duration::from_millis(250);
+    let result = tokio::time::timeout(Duration::from_secs(3), runtime.invoke(req))
+        .await
+        .expect("parked worker should terminate promptly")
+        .unwrap();
+    failed(result, "Sandbox.Timedout");
 }
 
 #[tokio::test]
