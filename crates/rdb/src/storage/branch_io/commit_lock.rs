@@ -13,14 +13,31 @@ use model::CachePadded;
 use parking_lot::{Mutex, MutexGuard, RwLock};
 use std::{
     collections::BTreeMap,
-    sync::{Arc, OnceLock, Weak},
+    sync::{
+        Arc, OnceLock, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 use volume::Store;
 
 const REGISTRY_SHARDS: usize = 16;
 const REGISTRY_SHARD_MASK: usize = REGISTRY_SHARDS - 1;
 
-type LockShard = CachePadded<RwLock<BTreeMap<[u8; 16], Weak<Mutex<()>>>>>;
+struct StoreLockEntry {
+    mutex: Mutex<()>,
+    contended_waiters: AtomicU64,
+}
+
+impl StoreLockEntry {
+    fn new() -> Self {
+        Self {
+            mutex: Mutex::new(()),
+            contended_waiters: AtomicU64::new(0),
+        }
+    }
+}
+
+type LockShard = CachePadded<RwLock<BTreeMap<[u8; 16], Weak<StoreLockEntry>>>>;
 
 struct StoreCommitLockRegistry {
     shards: [LockShard; REGISTRY_SHARDS],
@@ -50,16 +67,29 @@ fn shard_index(store_id: [u8; 16]) -> usize {
 #[derive(Clone)]
 pub struct StoreCommitLock {
     store_id: [u8; 16],
-    mutex: Arc<Mutex<()>>,
+    entry: Arc<StoreLockEntry>,
 }
 
 impl StoreCommitLock {
     /// Acquire the exclusive per-store commit serialization guard.
     pub fn lock(&self) -> StoreCommitGuard<'_> {
+        let guard = match self.entry.mutex.try_lock() {
+            Some(g) => g,
+            None => {
+                self.entry.contended_waiters.fetch_add(1, Ordering::Release);
+                self.entry.mutex.lock()
+            }
+        };
         StoreCommitGuard {
             store_id: self.store_id,
-            _guard: self.mutex.lock(),
+            _guard: guard,
         }
+    }
+
+    /// Monotonic count of writers that observed contention and blocked at this store's
+    /// commit serialization boundary.
+    pub fn contended_waiters(&self) -> u64 {
+        self.entry.contended_waiters.load(Ordering::Acquire)
     }
 }
 
@@ -85,20 +115,20 @@ pub fn store_commit_lock(store: &Store) -> StoreCommitLock {
     if let Some(existing) = shard.read().get(&store_id).and_then(Weak::upgrade) {
         return StoreCommitLock {
             store_id,
-            mutex: existing,
+            entry: existing,
         };
     }
     let mut guard = shard.write();
     if let Some(existing) = guard.get(&store_id).and_then(Weak::upgrade) {
         return StoreCommitLock {
             store_id,
-            mutex: existing,
+            entry: existing,
         };
     }
     guard.retain(|_, weak| weak.strong_count() > 0);
-    let mutex = Arc::new(Mutex::new(()));
-    guard.insert(store_id, Arc::downgrade(&mutex));
-    StoreCommitLock { store_id, mutex }
+    let entry = Arc::new(StoreLockEntry::new());
+    guard.insert(store_id, Arc::downgrade(&entry));
+    StoreCommitLock { store_id, entry }
 }
 
 #[cfg(test)]
@@ -115,7 +145,7 @@ mod tests {
 
         let a = store_commit_lock(&store);
         let b = store_commit_lock(&store);
-        assert!(Arc::ptr_eq(&a.mutex, &b.mutex));
+        assert!(Arc::ptr_eq(&a.entry, &b.entry));
         assert_eq!(a.lock().store_id(), store_id);
 
         drop((a, b));

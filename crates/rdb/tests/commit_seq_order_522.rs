@@ -18,7 +18,7 @@ use parking_lot::{Condvar, Mutex};
 use rdb::{
     RdbConfig, RdbEngine, RdbStoreRouter, shard_key_for_database,
     storage::branch_io::{
-        BranchCommitRequest, LogicalMutation, commit_branch_mutations_locked,
+        BranchCommitRequest, LogicalMutation, StoreCommitLock, commit_branch_mutations_locked,
         read_persisted_commit_seq, store_commit_lock,
     },
 };
@@ -157,15 +157,19 @@ impl SlabPort for InMemSlab {
 /// Deterministic bounded handshake coordinating two concurrent commits on the same store.
 ///
 /// 1. Worker 1 pauses in `before_write(first_scope)` and signals `first_paused`.
-/// 2. Worker 2 waits for `first_paused`, signals `second_dispatching`, and invokes `commit_tx`.
-/// 3. Worker 1 waits on `cv` for `second_dispatching`, then waits up to `settle_window` for
-///    `competing_published`. If per-store serialization were missing, Worker 2 would immediately
-///    overtake Worker 1, publish first, and wake Worker 1 in `after_commit(second_scope)` to
-///    force reverse publication deterministically.
+/// 2. Worker 2 waits for `first_paused` and invokes `commit_tx`.
+/// 3. Worker 1 waits until EITHER:
+///    - `store_lock.contended_waiters() > baseline_waiters` (positive proof that Worker 2
+///      actually attempted entry at the per-store serialization boundary while Worker 1 held it),
+///    - OR `competing_overtook` is set by `after_commit(second_scope)` (meaning serialization was
+///      bypassed and Worker 2 published first, waking Worker 1 immediately for reverse publication).
+/// 4. If neither is observed before the bounded deadline, `pause_first_in_before_write` fails with
+///    `Error::Conflict` so a descheduled worker or bypassed boundary can never silently pass.
 struct CompetingCommitHandshake {
     first_scope: u64,
     second_scope: u64,
-    settle_window: Duration,
+    store_lock: StoreCommitLock,
+    baseline_waiters: u64,
     state: Mutex<HandshakeState>,
     cv: Condvar,
 }
@@ -174,22 +178,24 @@ struct CompetingCommitHandshake {
 struct HandshakeState {
     first_paused: bool,
     first_resumed: bool,
-    second_dispatching: bool,
+    contention_observed: bool,
     competing_overtook: bool,
 }
 
 impl CompetingCommitHandshake {
-    fn new(first_scope: u64, second_scope: u64, settle_window: Duration) -> Self {
+    fn new(first_scope: u64, second_scope: u64, store_lock: StoreCommitLock) -> Self {
+        let baseline_waiters = store_lock.contended_waiters();
         Self {
             first_scope,
             second_scope,
-            settle_window,
+            store_lock,
+            baseline_waiters,
             state: Mutex::new(HandshakeState::default()),
             cv: Condvar::new(),
         }
     }
 
-    fn wait_for_first_paused_then_signal_second(&self) {
+    fn wait_for_first_paused(&self) {
         let mut st = self.state.lock();
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while !st.first_paused {
@@ -199,8 +205,6 @@ impl CompetingCommitHandshake {
                 self.first_scope,
             );
         }
-        st.second_dispatching = true;
-        self.cv.notify_all();
     }
 
     fn pause_first_in_before_write(&self) -> Result<()> {
@@ -208,27 +212,27 @@ impl CompetingCommitHandshake {
         st.first_paused = true;
         self.cv.notify_all();
 
-        let dispatch_deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !st.second_dispatching {
-            if self.cv.wait_until(&mut st, dispatch_deadline).timed_out() {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if st.competing_overtook {
+                st.first_resumed = true;
+                return Ok(());
+            }
+            if self.store_lock.contended_waiters() > self.baseline_waiters {
+                st.contention_observed = true;
+                st.first_resumed = true;
+                return Ok(());
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
                 st.first_resumed = true;
                 return Err(Error::conflict(
-                    "timed out waiting for competing commit worker to dispatch",
+                    "timed out without observing competing commit contention at StoreCommitLock",
                 ));
             }
+            let step = (now + Duration::from_millis(1)).min(deadline);
+            let _ = self.cv.wait_until(&mut st, step);
         }
-
-        // Wait up to `settle_window` for a competing commit to overtake us. If per-store
-        // serialization is missing, `note_second_published` wakes us immediately once the
-        // competing commit has published, forcing reverse publication order.
-        let settle_deadline = std::time::Instant::now() + self.settle_window;
-        while !st.competing_overtook {
-            if self.cv.wait_until(&mut st, settle_deadline).timed_out() {
-                break;
-            }
-        }
-        st.first_resumed = true;
-        Ok(())
     }
 
     fn note_second_published(&self) {
@@ -237,6 +241,10 @@ impl CompetingCommitHandshake {
             st.competing_overtook = true;
             self.cv.notify_all();
         }
+    }
+
+    fn contention_observed(&self) -> bool {
+        self.state.lock().contention_observed
     }
 
     fn competing_overtook(&self) -> bool {
@@ -616,11 +624,12 @@ async fn concurrent_commits_preserve_monotonic_seq_history_and_as_of_after_reope
         .await
         .unwrap();
 
-    // Pause tx1 inside `before_write` while tx2 attempts to commit concurrently and overtake it.
+    // Pause tx1 inside `before_write` while tx2 attempts to commit concurrently and contends at
+    // the per-store commit serialization boundary.
     let handshake = Arc::new(CompetingCommitHandshake::new(
         tx1.0,
         tx2.0,
-        Duration::from_millis(150),
+        store_commit_lock(&shard_store),
     ));
     durability.arm_handshake(Arc::clone(&handshake));
 
@@ -634,14 +643,15 @@ async fn concurrent_commits_preserve_monotonic_seq_history_and_as_of_after_reope
         tokio::runtime::Handle::current().block_on(eng1.commit_tx(&s1_commit, tx1))
     });
     let h2 = tokio::task::spawn_blocking(move || {
-        hs_t2.wait_for_first_paused_then_signal_second();
+        hs_t2.wait_for_first_paused();
         tokio::runtime::Handle::current().block_on(eng2.commit_tx(&s2_commit, tx2))
     });
 
     h1.await.unwrap().unwrap();
     h2.await.unwrap().unwrap();
 
-    // Verify strict mutual exclusion and publication order (tx2 never overtook tx1).
+    // Verify observed contention at the serialization boundary, strict mutual exclusion, and order.
+    assert!(handshake.contention_observed());
     assert!(!handshake.competing_overtook());
     assert_eq!(durability.max_in_flight(), 1);
     assert_eq!(durability.published_scopes(), vec![tx1.0, tx2.0]);
@@ -765,11 +775,11 @@ async fn concurrent_commits_reverse_arrival_chains_history_monotonically_after_r
         .await
         .unwrap();
 
-    // Force tx2 to enter the commit boundary first and pause while tx1 attempts to commit.
+    // Force tx2 to enter the commit boundary first and pause until tx1 contends at the lock.
     let handshake = Arc::new(CompetingCommitHandshake::new(
         tx2.0,
         tx1.0,
-        Duration::from_millis(150),
+        store_commit_lock(&shard_store),
     ));
     durability.arm_handshake(Arc::clone(&handshake));
 
@@ -783,13 +793,14 @@ async fn concurrent_commits_reverse_arrival_chains_history_monotonically_after_r
         tokio::runtime::Handle::current().block_on(eng2.commit_tx(&s2_commit, tx2))
     });
     let h1 = tokio::task::spawn_blocking(move || {
-        hs_t1.wait_for_first_paused_then_signal_second();
+        hs_t1.wait_for_first_paused();
         tokio::runtime::Handle::current().block_on(eng1.commit_tx(&s1_commit, tx1))
     });
 
     h2.await.unwrap().unwrap();
     h1.await.unwrap().unwrap();
 
+    assert!(handshake.contention_observed());
     assert!(!handshake.competing_overtook());
     assert_eq!(durability.max_in_flight(), 1);
     assert_eq!(durability.published_scopes(), vec![tx2.0, tx1.0]);
@@ -913,7 +924,7 @@ async fn concurrent_cow_branch_commits_preserve_overlay_history_and_reopen_parit
     let handshake = Arc::new(CompetingCommitHandshake::new(
         tx1.0,
         tx2.0,
-        Duration::from_millis(150),
+        store_commit_lock(&shard_store),
     ));
     durability.arm_handshake(Arc::clone(&handshake));
 
@@ -925,13 +936,14 @@ async fn concurrent_cow_branch_commits_preserve_overlay_history_and_reopen_parit
         tokio::runtime::Handle::current().block_on(eng1.commit_tx(&sc1, tx1))
     });
     let h2 = tokio::task::spawn_blocking(move || {
-        hs_t2.wait_for_first_paused_then_signal_second();
+        hs_t2.wait_for_first_paused();
         tokio::runtime::Handle::current().block_on(eng2.commit_tx(&sc2, tx2))
     });
 
     h1.await.unwrap().unwrap();
     h2.await.unwrap().unwrap();
 
+    assert!(handshake.contention_observed());
     assert!(!handshake.competing_overtook());
     assert_eq!(durability.max_in_flight(), 1);
     assert_eq!(durability.published_scopes(), vec![tx1.0, tx2.0]);
