@@ -74,6 +74,7 @@ pub(super) fn start_rpc_and_metrics(
     }));
 
     if let Some(repl) = &repl_shield.replication {
+        repl.attach_peer_pool(Arc::clone(&storage.peer_pool))?;
         repl.startup_follower_catchup()?;
     }
 
@@ -260,7 +261,7 @@ pub(super) fn spawn_background_workers(
                 contracts::table::PartitionId(1),
                 local_group_id,
                 ctrl.clone(),
-                storage.slab_plane.peer_pool(),
+                Arc::clone(&storage.peer_pool),
             ));
         data.table_router.attach_gsi_router(gsi_router);
         spawn_controller_loops(ControllerLoopContext {

@@ -1487,7 +1487,6 @@ fn self_contained_multidisk_7000_routing_and_per_disk_fencing_isolation() -> Res
     let node = AgentNode::start(cfg)?;
     let router = node.microstore_router();
     assert_eq!(router.shards().len(), 2);
-    assert!(node.local_backend().file_transport().is_none());
 
     // Zero sidecars (.slab / .overlay.wal / .store-approval) anywhere in dir.
     for entry in fs::read_dir(dir.path())? {

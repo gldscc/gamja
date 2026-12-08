@@ -18,6 +18,15 @@ pub struct ReplicationClient {
 }
 
 impl ReplicationClient {
+    /// Construct a [`ReplicationClient`] wrapping a pooled [`Connection`].
+    pub(crate) fn from_connection(replica: ReplicaId, connection: Connection) -> Result<Self> {
+        replica.validate()?;
+        Ok(Self {
+            replica,
+            connection,
+        })
+    }
+
     /// Connect to a loopback-only plaintext replication peer (rejects non-loopback).
     pub fn with_config(replica: ReplicaId, config: ClientConfig) -> Result<Self> {
         replica.validate()?;

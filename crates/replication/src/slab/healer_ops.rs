@@ -71,10 +71,11 @@ impl SlabFabric {
         };
         self.delta_index.invalidate_slab(slab_id);
         self.slab_plans.lock().remove(&slab_id);
+        self.retired_slabs.write().insert(slab_id);
         self.cas.mark_slab_retired(slab_id);
         if let Some(wal) = &self.wal {
             wal.record_retire_slab(slab_id)?;
-            wal.checkpoint_if_needed(&self.directory, &self.cas)?;
+            self.checkpoint_wal_if_needed()?;
         }
         Ok(Some(loc))
     }
@@ -96,7 +97,7 @@ impl SlabFabric {
         self.slab_plans.lock().remove(&slab_id);
         if let Some(wal) = &self.wal {
             wal.record_healed_slab(&new_stripes)?;
-            wal.checkpoint_if_needed(&self.directory, &self.cas)?;
+            self.checkpoint_wal_if_needed()?;
         }
         Ok(true)
     }

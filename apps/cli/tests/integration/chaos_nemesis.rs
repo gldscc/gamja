@@ -22,15 +22,13 @@ use pool::{
     approval::{Owner, Runtime},
 };
 use replication::{
-    CatchupLog, DEFAULT_MAX_CATCHUP_BYTES, LocalTransport, QuorumConfig, QuorumCoordinator,
+    BlockTransport, CatchupLog, DEFAULT_MAX_CATCHUP_BYTES, QuorumConfig, QuorumCoordinator,
     QuorumPeer, ReplState, ReplicaApplier, ShardTransport, SlabConfig, SlabFabric,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
-    fs::OpenOptions,
-    io::{Read, Seek, SeekFrom, Write},
     path::Path,
     sync::{
         Arc, Mutex,
@@ -87,7 +85,13 @@ fn get_obj(o: &dyn ObjectService, ds: DatasetId, k: &str) -> Result<Vec<u8>> {
 }
 
 fn make_cluster_slab(root: &Path) -> Result<Arc<replication::slab::SlabFabric>> {
-    let transport = Arc::new(replication::slab::LocalTransport::open(root)?);
+    let transport = Arc::new(BlockTransport::new());
+    let ring = transport.open_or_format_disk(
+        rid(1),
+        root.join("cluster-slab.img"),
+        volume::block_container::MIN_CONTAINER_CAPACITY,
+        "disk-01",
+    )?;
     let target = ReplicaTarget {
         replica: rid(1),
         pool: format!("{:032x}", 1u8),
@@ -107,7 +111,7 @@ fn make_cluster_slab(root: &Path) -> Result<Arc<replication::slab::SlabFabric>> 
     };
     let mut cfg = replication::slab::SlabConfig::new(vec![target]);
     cfg.fault_tolerance = 0;
-    cfg.meta_root = Some(root.to_path_buf());
+    cfg.meta_ring = Some(ring);
     Ok(Arc::new(replication::slab::SlabFabric::new(
         cfg, transport,
     )?))
@@ -483,9 +487,15 @@ fn chaos_bit_rot_corrupt_shard_scrubber_heal() -> Result<()> {
     );
     let dir = tempfile::tempdir()?;
     let store = Pool::create_image(dir.path().join("scrub.img"), 128 << 20, lim)?.raw_store();
-    let local = Arc::new(LocalTransport::open(dir.path().join("slabs"))?);
+    let local = Arc::new(BlockTransport::new());
     let mut tgts = Vec::with_capacity(6);
     for i in 1..=6u8 {
+        local.open_or_format_disk(
+            rid(i),
+            dir.path().join(format!("scrub-disk-{i}.img")),
+            volume::block_container::MIN_CONTAINER_CAPACITY,
+            format!("disk-{i}"),
+        )?;
         tgts.push(ReplicaTarget {
             replica: rid(i),
             pool: format!("{i:032x}"),
@@ -525,18 +535,13 @@ fn chaos_bit_rot_corrupt_shard_scrubber_heal() -> Result<()> {
     assert_eq!(stripes.len(), 1);
     let rec = &stripes[0];
     let victim_replica = ReplicaId(rec.location.shards[0].replica);
-    let vp = local.shard_path(victim_replica, slab_id, rec.location.shards[0].index);
+    let victim_idx = rec.location.shards[0].index;
     let shard_base = rec.shard_disk_offsets[0].unwrap();
     let pos =
         shard_base + off.min(u64::from(rec.header.shard_bytes).saturating_sub(clen as u64 + 1));
-    let mut f = OpenOptions::new().read(true).write(true).open(&vp)?;
-    let mut buf = vec![0u8; clen];
-    f.seek(SeekFrom::Start(pos))?;
-    f.read_exact(&mut buf)?;
+    let mut buf = local.read_range(victim_replica, slab_id, victim_idx, pos, clen)?;
     buf.iter_mut().for_each(|b| *b ^= 0xA5);
-    f.seek(SeekFrom::Start(pos))?;
-    f.write_all(&buf)?;
-    f.sync_data()?;
+    local.repair_range(victim_replica, slab_id, victim_idx, pos, &buf)?;
 
     let bad = Arc::new(AtomicUsize::new(0));
     thread::scope(|s| {

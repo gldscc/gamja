@@ -2,8 +2,8 @@
 //! TaskSupervisor workers, Tier 1 TKV1 durability bridge, and online partition split.
 
 use super::{
-    asymmetric_replication::{QuorumTcpCluster, flip_shard_byte},
-    base_cfg, gid, http_get, j, make_target, rid, test_pki,
+    asymmetric_replication::QuorumTcpCluster, base_cfg, gid, http_get, j, make_target, rid,
+    test_pki,
 };
 use contracts::{
     agent::AgentAdmin,
@@ -28,7 +28,7 @@ use pool::approval::{Owner, Runtime};
 use replication::{
     CatchupLog, QuorumConfig, QuorumCoordinator, QuorumPeer, ReplState, ReplicaApplier,
     slab::{
-        ErasureProfile, LocalTransport, ShardTransport, SlabConfig, SlabFabric, select_profile,
+        BlockTransport, ErasureProfile, ShardTransport, SlabConfig, SlabFabric, select_profile,
     },
 };
 use std::{
@@ -517,9 +517,10 @@ fn tier1_durability_bridge_tkv1_fencing_crash_replay_and_failover() -> Result<()
         64 << 20,
         true,
     )?;
-    let cluster_slab: Arc<dyn SlabPort> = Arc::new(SlabFabric::new(
-        SlabConfig::new(vec![make_target(1, 0)]),
-        Arc::new(LocalTransport::open(dir.path().join("cluster-slabs"))?),
+    let cluster_slab: Arc<dyn SlabPort> = Arc::new(SlabFabric::open_embedded_image(
+        dir.path().join("cluster-slabs.img"),
+        volume::block_container::MIN_CONTAINER_CAPACITY,
+        None,
     )?);
     let open_tr = |rt: &Arc<Runtime>| {
         let cfg = TableRuntimeConfig::default();
@@ -782,7 +783,15 @@ fn pool_cold_tier_lrc_12_2_2_dense_and_sparse_range_reads_and_local_xor_recovery
         select_profile(targets.len(), targets.len()),
         Some(ErasureProfile::LRC_12_2_2)
     );
-    let local_slab = Arc::new(LocalTransport::open(dir.path().join("slabs"))?);
+    let local_slab = Arc::new(BlockTransport::new());
+    for i in 1..=16u8 {
+        local_slab.open_or_format_disk(
+            rid(i),
+            dir.path().join(format!("lrc-disk-{i:02}.img")),
+            volume::block_container::MIN_CONTAINER_CAPACITY,
+            format!("lrc-disk-{i:02}"),
+        )?;
+    }
     let mut fabric_cfg = SlabConfig::new(targets);
     fabric_cfg.cache_budget_bytes = 0;
     let fabric = Arc::new(SlabFabric::new(
@@ -838,14 +847,21 @@ fn pool_cold_tier_lrc_12_2_2_dense_and_sparse_range_reads_and_local_xor_recovery
         let dense_shard = (dense_rel / dense_rec.header.shard_bytes) as usize;
         let dense_off = dense_rec.shard_disk_offsets[dense_shard].unwrap()
             + u64::from(dense_rel % dense_rec.header.shard_bytes);
-        flip_shard_byte(
-            &local_slab.shard_path(
-                ReplicaId(dense_loc.shards[dense_shard].replica),
-                fl.posting_ptr.slab_id,
-                dense_shard as u8,
-            ),
+        let mut b = local_slab.read_range(
+            ReplicaId(dense_loc.shards[dense_shard].replica),
+            fl.posting_ptr.slab_id,
+            dense_shard as u8,
             dense_off,
-        );
+            1,
+        )?;
+        b[0] ^= 0xFF;
+        local_slab.repair_range(
+            ReplicaId(dense_loc.shards[dense_shard].replica),
+            fl.posting_ptr.slab_id,
+            dense_shard as u8,
+            dense_off,
+            &b,
+        )?;
     }
     let repairs_before_dense = fabric.stats().reads.hedged_ec_repairs;
     assert_eq!(
@@ -901,14 +917,21 @@ fn pool_cold_tier_lrc_12_2_2_dense_and_sparse_range_reads_and_local_xor_recovery
         let sparse_shard = (sparse_rel / sparse_rec.header.shard_bytes) as usize;
         let sparse_off = sparse_rec.shard_disk_offsets[sparse_shard].unwrap()
             + u64::from(sparse_rel % sparse_rec.header.shard_bytes);
-        flip_shard_byte(
-            &local_slab.shard_path(
-                ReplicaId(sparse_loc.shards[sparse_shard].replica),
-                fb.slab_id,
-                sparse_shard as u8,
-            ),
+        let mut b = local_slab.read_range(
+            ReplicaId(sparse_loc.shards[sparse_shard].replica),
+            fb.slab_id,
+            sparse_shard as u8,
             sparse_off,
-        );
+            1,
+        )?;
+        b[0] ^= 0xFF;
+        local_slab.repair_range(
+            ReplicaId(sparse_loc.shards[sparse_shard].replica),
+            fb.slab_id,
+            sparse_shard as u8,
+            sparse_off,
+            &b,
+        )?;
     }
     let repairs_before_sparse = fabric.stats().reads.hedged_ec_repairs;
     let q = TableEngine::new(store, Arc::clone(&fabric) as Arc<dyn SlabPort>).hybrid_query(

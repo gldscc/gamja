@@ -1,15 +1,15 @@
-//! Crash-safe unified `slab_meta.wal` (`Magic::SlabMetaWal`) for [`StripeDir`] and [`CasIndex`]
-//! recovery, single-`sync_data()` atomic batch commits, bounded streaming replay, and `16 MiB`
-//! atomic compaction.
+//! Crash-safe embedded `RingLane::MetaWal` (`Magic::SlabMetaWal`) for [`StripeDir`] and
+//! [`CasIndex`] recovery, single-`sync_data()` atomic batch commits, and automatic `> 50%`
+//! high-watermark checkpointing into `volume::Store` with bounded `logged_slabs` compaction.
 #![forbid(unsafe_code)]
 
 use super::{
     cas::CasIndex,
     wal_codec::{
-        MAX_WAL_FRAME_BYTES, OP_CHECKPOINT_STRIPE, OP_REGISTER_SLAB_TOTAL, OP_RELEASE,
-        OP_RELOCATED, OP_RESTORE_LIVE, OP_RETIRE_SLAB, OP_STRIPE, WAL_HEADER_BYTES, WalOp,
-        checked_op_count, decode_wal_ops, encode_commit_live, encode_frame_with, encode_len_ptr,
-        encode_pin, encode_ptr_op, encode_stripe_record,
+        OP_CHECKPOINT_STRIPE, OP_REGISTER_SLAB_TOTAL, OP_RELEASE, OP_RELOCATED, OP_RESTORE_LIVE,
+        OP_RETIRE_SLAB, OP_STRIPE, WAL_HEADER_BYTES, WalOp, checked_op_count, decode_wal_ops,
+        encode_commit_live, encode_frame_with, encode_len_ptr, encode_pin, encode_ptr_op,
+        encode_stripe_record,
     },
     writer::{StripeDir, StripeRecord},
 };
@@ -22,38 +22,91 @@ use super::{
 use contracts::slab::ShardLoc;
 use contracts::slab::{Codec, ContentId, ExtentPtr, SlabId, SlabLoc};
 use model::{
-    ChunkId, Error, Result,
-    binary::{BLAKE3_TRAILER_LEN, BinaryWriter, Magic},
-    crypto::ct_eq,
+    ChunkId, Error, ErrorKind, Result,
+    binary::{
+        BLAKE3_TRAILER_LEN, BinaryWriter, Endian, Magic, open_sealed_frame, seal_versioned_frame,
+    },
+    crypto::ct_eq_32,
 };
 use parking_lot::Mutex;
 use std::{
     collections::{HashMap, HashSet},
-    fs::{File, OpenOptions},
-    io::{BufReader, Read, Write},
-    path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
-use volume::block_container::RingWal;
+use volume::{KvOp, Store, block_container::RingWal};
 
-const WAL_CHECKPOINT_THRESHOLD_BYTES: u64 = 16 * 1024 * 1024;
+const CKPT_HEAD_KEY: &[u8] = b"\x80slab/meta-ckpt/v1/head";
+const CKPT_CHUNK_PREFIX: &[u8] = b"\x80slab/meta-ckpt/v1/chunk/";
+const CKPT_CHUNK_MAX_BYTES: usize = 48 * 1024;
+const CKPT_HEAD_VERSION: u16 = 1;
+const CKPT_HEAD_BODY_BYTES: usize = 8 + 4 + 8 + 32;
+const CKPT_STORE_WAIT: Duration = Duration::ZERO;
 
-enum WalBackend {
-    File {
-        root: PathBuf,
-        wal_path: PathBuf,
-        file: File,
-        wal_bytes: u64,
-    },
-    Ring {
-        ring: Arc<RingWal>,
-        last_seq: u64,
-    },
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MetaCheckpointHead {
+    checkpoint_seq: u64,
+    chunk_count: u32,
+    total_bytes: u64,
+    payload_digest: [u8; 32],
+}
+
+impl MetaCheckpointHead {
+    fn encode(&self) -> Result<Vec<u8>> {
+        seal_versioned_frame(
+            Magic::SlabMetaWal.as_bytes(),
+            CKPT_HEAD_VERSION,
+            Endian::Big,
+            CKPT_HEAD_BODY_BYTES,
+            |w| {
+                w.write_u64_be(self.checkpoint_seq);
+                w.write_u32_be(self.chunk_count);
+                w.write_u64_be(self.total_bytes);
+                w.write_bytes(&self.payload_digest);
+                Ok(())
+            },
+        )
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        let mut r = open_sealed_frame(
+            bytes,
+            Magic::SlabMetaWal.as_bytes(),
+            CKPT_HEAD_VERSION,
+            Endian::Big,
+            "MetaCheckpointHead",
+        )?;
+        let checkpoint_seq = r.read_u64_be()?;
+        let chunk_count = r.read_u32_be()?;
+        let total_bytes = r.read_u64_be()?;
+        let payload_digest = r.read_bytes::<32>()?;
+        r.finish()?;
+        if (chunk_count == 0) != (total_bytes == 0) {
+            return Err(Error::Corruption(
+                "inconsistent MetaCheckpointHead chunk_count and total_bytes".into(),
+            ));
+        }
+        Ok(Self {
+            checkpoint_seq,
+            chunk_count,
+            total_bytes,
+            payload_digest,
+        })
+    }
+}
+
+fn ckpt_chunk_key(index: u32) -> [u8; CKPT_CHUNK_PREFIX.len() + 4] {
+    let mut key = [0u8; CKPT_CHUNK_PREFIX.len() + 4];
+    key[..CKPT_CHUNK_PREFIX.len()].copy_from_slice(CKPT_CHUNK_PREFIX);
+    key[CKPT_CHUNK_PREFIX.len()..].copy_from_slice(&index.to_be_bytes());
+    key
 }
 
 struct MetaWalState {
-    backend: WalBackend,
+    ring: Arc<RingWal>,
+    last_seq: u64,
     logged_slabs: HashSet<SlabId>,
+    ckpt_chunks: u32,
 }
 
 pub(super) struct MetaWal {
@@ -61,65 +114,74 @@ pub(super) struct MetaWal {
 }
 
 impl MetaWal {
-    pub(super) fn open_and_replay(
-        root: &Path,
+    pub(super) fn open_and_replay_ring(
+        ring: Arc<RingWal>,
+        volume_store: Option<&Store>,
         directory: &StripeDir,
         cas: &CasIndex,
     ) -> Result<(Self, u64)> {
-        model::fs::private_dir(root)?;
-        let wal_path = root.join("slab_meta.wal");
         let mut max_slab_id = 0u64;
         let mut logged_slabs = HashSet::new();
         let mut replayed_locations: HashMap<SlabId, Arc<SlabLoc>> = HashMap::new();
+        let mut ckpt_seq = 0u64;
+        let mut ckpt_chunks = 0u32;
 
-        stream_wal_frames(&wal_path, &mut replayed_locations, |ops| {
+        if let Some(store) = volume_store
+            && let Some((head, payload)) = load_store_checkpoint(store)?
+        {
+            ckpt_seq = head.checkpoint_seq;
+            ckpt_chunks = head.chunk_count;
+            if let Some(bytes) = payload {
+                let ops = decode_wal_ops(&bytes, &mut replayed_locations)?;
+                for op in ops {
+                    apply_wal_op(op, directory, cas, &mut logged_slabs, &mut max_slab_id);
+                }
+            }
+        }
+
+        for (seq, payload) in ring.replay()? {
+            if seq <= ckpt_seq {
+                continue;
+            }
+            let ops = decode_wal_ops(&payload, &mut replayed_locations)?;
             for op in ops {
                 apply_wal_op(op, directory, cas, &mut logged_slabs, &mut max_slab_id);
             }
-            Ok(())
-        })?;
+        }
 
-        let (file, wal_bytes) = open_wal_append(&wal_path)?;
+        // Complete any tail advance interrupted after persisting a volume_store checkpoint.
+        if ckpt_seq > ring.checkpoint_seq() && ckpt_seq <= ring.last_seq() {
+            ring.checkpoint(ckpt_seq, None)?;
+        }
+
+        let last_seq = ring.last_seq();
         Ok((
             Self {
                 state: Mutex::new(MetaWalState {
-                    backend: WalBackend::File {
-                        root: root.to_path_buf(),
-                        wal_path,
-                        file,
-                        wal_bytes,
-                    },
+                    ring,
+                    last_seq,
                     logged_slabs,
+                    ckpt_chunks,
                 }),
             },
             max_slab_id,
         ))
     }
 
-    pub(super) fn open_and_replay_ring(
-        ring: Arc<RingWal>,
-        directory: &StripeDir,
-        cas: &CasIndex,
-    ) -> Result<(Self, u64)> {
-        let mut max_slab_id = 0u64;
-        let mut logged_slabs = HashSet::new();
-        let mut replayed_locations: HashMap<SlabId, Arc<SlabLoc>> = HashMap::new();
-        for (_seq, payload) in ring.replay()? {
-            let ops = decode_wal_ops(&payload, &mut replayed_locations)?;
-            for op in ops {
-                apply_wal_op(op, directory, cas, &mut logged_slabs, &mut max_slab_id);
-            }
-        }
-        let last_seq = ring.last_seq();
-        Ok((
-            Self {
-                state: Mutex::new(MetaWalState {
-                    backend: WalBackend::Ring { ring, last_seq },
-                    logged_slabs,
-                }),
-            },
-            max_slab_id,
-        ))
+    pub(super) fn used_bytes(&self) -> u64 {
+        self.state.lock().ring.used_bytes()
+    }
+
+    pub(super) fn capacity_bytes(&self) -> u64 {
+        self.state.lock().ring.data_capacity()
+    }
+
+    pub(super) fn checkpoint_seq(&self) -> u64 {
+        self.state.lock().ring.checkpoint_seq()
+    }
+
+    pub(super) fn logged_slab_count(&self) -> usize {
+        self.state.lock().logged_slabs.len()
     }
 
     /// Atomically commit stripes, committed CAS extents, and dedup pins with 1 `sync_data()`.
@@ -221,6 +283,7 @@ impl MetaWal {
             w.write_u64_be(retired_slab.0);
             Ok(())
         });
+        seen.remove(&retired_slab);
         st.logged_slabs = seen;
         enc_res?;
         write_and_sync(&mut st, w.as_bytes())
@@ -260,104 +323,120 @@ impl MetaWal {
             Ok(())
         })?;
         let mut st = self.state.lock();
+        st.logged_slabs.remove(&retired_slab);
         write_and_sync(&mut st, w.as_bytes())
     }
 
-    pub(super) fn checkpoint_if_needed(&self, directory: &StripeDir, cas: &CasIndex) -> Result<()> {
+    /// Proactively checkpoint `StripeDir` + `CasIndex` whenever `RingLane::MetaWal` occupancy
+    /// exceeds `50%`, advancing the ring tail and compacting `logged_slabs` to live slabs only.
+    pub(super) fn checkpoint_if_needed(
+        &self,
+        directory: &StripeDir,
+        cas: &CasIndex,
+        volume_store: Option<&Store>,
+    ) -> Result<()> {
         let mut st = self.state.lock();
-        let meta_state = &mut *st;
-        match &mut meta_state.backend {
-            WalBackend::Ring { ring, last_seq } => {
-                if ring.used_bytes().saturating_mul(3) < ring.data_capacity() {
+        if st.ring.used_bytes().saturating_mul(2) <= st.ring.data_capacity() {
+            return Ok(());
+        }
+        let (new_logged_slabs, snap) = build_ring_snapshot(directory, cas)?;
+        if let Some(store) = volume_store {
+            match persist_store_checkpoint(store, st.last_seq, snap.as_deref(), st.ckpt_chunks) {
+                Ok(new_chunks) => {
+                    st.ring.checkpoint(st.last_seq, None)?;
+                    st.last_seq = st.ring.last_seq();
+                    st.logged_slabs = new_logged_slabs;
+                    st.ckpt_chunks = new_chunks;
                     return Ok(());
                 }
-                let (new_logged_slabs, snap) = build_ring_snapshot(directory, cas)?;
-                ring.checkpoint(*last_seq, snap.as_deref())?;
-                *last_seq = ring.last_seq();
-                meta_state.logged_slabs = new_logged_slabs;
-                Ok(())
-            }
-            WalBackend::File {
-                root,
-                wal_path,
-                file,
-                wal_bytes,
-            } => {
-                if *wal_bytes <= WAL_CHECKPOINT_THRESHOLD_BYTES {
-                    return Ok(());
+                Err(err) if err.kind() == ErrorKind::ResourceExhausted => {
+                    // Caller may hold a re-entrant CoW transaction on `volume_store`; fall back
+                    // cleanly to embedded ring snapshot compaction without blocking or deadlocking.
                 }
-                let stripes = directory.snapshot_all_stripes();
-                let (slab_totals, live_entries) = cas.snapshot_for_checkpoint();
-
-                let wal_tmp = root.join("slab_meta.wal.tmp");
-                let mut new_logged_slabs = HashSet::new();
-                let mut new_len = 0u64;
-                {
-                    let mut f = OpenOptions::new()
-                        .create(true)
-                        .truncate(true)
-                        .write(true)
-                        .open(&wal_tmp)?;
-                    let mut w = BinaryWriter::with_capacity(64 * 1024);
-
-                    // Emit checkpoint frames in bounded batches (~64 KiB each) so replay stays bounded.
-                    if !stripes.is_empty() {
-                        for chunk in stripes.chunks(128) {
-                            w.as_mut_vec().clear();
-                            encode_frame_with(&mut w, &mut new_logged_slabs, |w, seen| {
-                                w.write_u32_be(checked_op_count(chunk.len())?);
-                                for rec in chunk {
-                                    let include_loc = seen.insert(rec.header.slab_id);
-                                    w.write_u8(OP_CHECKPOINT_STRIPE);
-                                    encode_stripe_record(w, rec, include_loc)?;
-                                }
-                                Ok(())
-                            })?;
-                            f.write_all(w.as_bytes())?;
-                            new_len = new_len.saturating_add(w.len() as u64);
-                        }
-                    }
-                    if !slab_totals.is_empty() {
-                        w.as_mut_vec().clear();
-                        encode_frame_with(&mut w, &mut new_logged_slabs, |w, _| {
-                            w.write_u32_be(checked_op_count(slab_totals.len())?);
-                            for &(slab_id, total_bytes) in &slab_totals {
-                                w.write_u8(OP_REGISTER_SLAB_TOTAL);
-                                w.write_u64_be(slab_id.0);
-                                w.write_u64_be(total_bytes);
-                            }
-                            Ok(())
-                        })?;
-                        f.write_all(w.as_bytes())?;
-                        new_len = new_len.saturating_add(w.len() as u64);
-                    }
-                    for chunk in live_entries.chunks(512) {
-                        w.as_mut_vec().clear();
-                        encode_frame_with(&mut w, &mut new_logged_slabs, |w, _| {
-                            w.write_u32_be(checked_op_count(chunk.len())?);
-                            for &(ptr, rc) in chunk {
-                                encode_ptr_op(w, OP_RESTORE_LIVE, &ptr)?;
-                                w.write_u64_be(rc);
-                            }
-                            Ok(())
-                        })?;
-                        f.write_all(w.as_bytes())?;
-                        new_len = new_len.saturating_add(w.len() as u64);
-                    }
-                    f.sync_data()?;
-                }
-
-                model::fs::atomic_rename(&wal_tmp, wal_path)?;
-                model::fs::sync_dir(root)?;
-
-                let (new_file, actual_len) = open_wal_append(wal_path)?;
-                *file = new_file;
-                *wal_bytes = actual_len.max(new_len);
-                meta_state.logged_slabs = new_logged_slabs;
-                Ok(())
+                Err(err) => return Err(err),
             }
         }
+        st.ring.checkpoint(st.last_seq, snap.as_deref())?;
+        st.last_seq = st.ring.last_seq();
+        st.logged_slabs = new_logged_slabs;
+        Ok(())
     }
+}
+
+fn persist_store_checkpoint(
+    store: &Store,
+    checkpoint_seq: u64,
+    snapshot: Option<&[u8]>,
+    prev_chunks: u32,
+) -> Result<u32> {
+    let bytes = snapshot.unwrap_or(&[]);
+    let chunks: Vec<&[u8]> = if bytes.is_empty() {
+        Vec::new()
+    } else {
+        bytes.chunks(CKPT_CHUNK_MAX_BYTES).collect()
+    };
+    let chunk_count = u32::try_from(chunks.len())
+        .map_err(|_| Error::InvalidArgument("MetaWal checkpoint chunk count exceeds u32".into()))?;
+    let payload_digest = if bytes.is_empty() {
+        [0u8; 32]
+    } else {
+        ChunkId::from_bytes(bytes).0
+    };
+    let head = MetaCheckpointHead {
+        checkpoint_seq,
+        chunk_count,
+        total_bytes: bytes.len() as u64,
+        payload_digest,
+    };
+    let head_bytes = head.encode()?;
+    let chunk_keys: Vec<[u8; CKPT_CHUNK_PREFIX.len() + 4]> =
+        (0..chunk_count).map(ckpt_chunk_key).collect();
+    let delete_keys: Vec<[u8; CKPT_CHUNK_PREFIX.len() + 4]> =
+        (chunk_count..prev_chunks).map(ckpt_chunk_key).collect();
+
+    let mut ops: Vec<KvOp<'_>> = Vec::with_capacity(1 + chunk_keys.len() + delete_keys.len());
+    ops.push(KvOp::Put(CKPT_HEAD_KEY, &head_bytes));
+    for (key, chunk) in chunk_keys.iter().zip(chunks.iter()) {
+        ops.push(KvOp::Put(key, chunk));
+    }
+    for key in &delete_keys {
+        ops.push(KvOp::Delete(key));
+    }
+    store.commit_kv_ops(&ops, CKPT_STORE_WAIT)?;
+    Ok(chunk_count)
+}
+
+fn load_store_checkpoint(store: &Store) -> Result<Option<(MetaCheckpointHead, Option<Vec<u8>>)>> {
+    let snap = store.snapshot()?;
+    let Some(head_raw) = snap.get(CKPT_HEAD_KEY)? else {
+        return Ok(None);
+    };
+    let head = MetaCheckpointHead::decode(head_raw.as_ref())?;
+    if head.chunk_count == 0 {
+        return Ok(Some((head, None)));
+    }
+    let total = usize::try_from(head.total_bytes)
+        .map_err(|_| Error::Corruption("MetaWal checkpoint total_bytes exceeds usize".into()))?;
+    let mut payload = Vec::with_capacity(total);
+    for idx in 0..head.chunk_count {
+        let key = ckpt_chunk_key(idx);
+        let chunk = snap.get(&key)?.ok_or_else(|| {
+            Error::Corruption("missing MetaWal checkpoint chunk in volume_store".into())
+        })?;
+        payload.extend_from_slice(chunk.as_ref());
+    }
+    if payload.len() as u64 != head.total_bytes {
+        return Err(Error::Corruption(
+            "MetaWal checkpoint payload length disagrees with header".into(),
+        ));
+    }
+    let actual = ChunkId::from_bytes(&payload).0;
+    if !ct_eq_32(&actual, &head.payload_digest) {
+        return Err(Error::Corruption(
+            "MetaWal checkpoint payload failed BLAKE3 integrity check".into(),
+        ));
+    }
+    Ok(Some((head, Some(payload))))
 }
 
 fn build_ring_snapshot(
@@ -423,6 +502,7 @@ fn apply_wal_op(
             let _ = cas.release(&ptr);
         }
         WalOp::RetireSlab(slab_id) => {
+            logged_slabs.remove(&slab_id);
             let _ = directory.remove_slab(slab_id);
             cas.mark_slab_retired(slab_id);
         }
@@ -443,111 +523,9 @@ fn apply_wal_op(
     }
 }
 
-fn open_wal_append(path: &Path) -> Result<(File, u64)> {
-    let file = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .append(true)
-        .open(path)?;
-    let len = file.metadata()?.len();
-    Ok((file, len))
-}
-
 fn write_and_sync(st: &mut MetaWalState, buf: &[u8]) -> Result<()> {
-    match &mut st.backend {
-        WalBackend::File {
-            file, wal_bytes, ..
-        } => {
-            file.write_all(buf)?;
-            file.sync_data()?;
-            *wal_bytes = wal_bytes.saturating_add(buf.len() as u64);
-            Ok(())
-        }
-        WalBackend::Ring { ring, last_seq } => {
-            let payload = &buf[WAL_HEADER_BYTES..buf.len() - BLAKE3_TRAILER_LEN];
-            *last_seq = ring.append_frame(payload)?;
-            Ok(())
-        }
-    }
-}
-
-fn stream_wal_frames(
-    path: &Path,
-    locations: &mut HashMap<SlabId, Arc<SlabLoc>>,
-    mut on_ops: impl FnMut(Vec<WalOp>) -> Result<()>,
-) -> Result<()> {
-    let file = match OpenOptions::new().read(true).write(true).open(path) {
-        Ok(f) => f,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(Error::Io(err)),
-    };
-    let file_len = file.metadata()?.len();
-    let mut reader = BufReader::with_capacity(64 * 1024, file);
-    let mut offset = 0u64;
-    let mut frame_buf = Vec::new();
-    let magic = Magic::SlabMetaWal.as_8();
-    let mut truncate_to: Option<u64> = None;
-
-    loop {
-        let mut hdr = [0u8; WAL_HEADER_BYTES];
-        let mut hdr_read = 0usize;
-        while hdr_read < WAL_HEADER_BYTES {
-            match reader.read(&mut hdr[hdr_read..]) {
-                Ok(0) => break,
-                Ok(n) => hdr_read += n,
-                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(err) => return Err(Error::Io(err)),
-            }
-        }
-        if hdr_read == 0 {
-            break;
-        }
-        if hdr_read < WAL_HEADER_BYTES {
-            let magic_cmp = hdr_read.min(8);
-            if hdr[..magic_cmp] != magic[..magic_cmp] {
-                return Err(Error::Corruption("invalid MetaWal magic header".into()));
-            }
-            truncate_to = Some(offset);
-            break;
-        }
-        if hdr[..8] != magic {
-            return Err(Error::Corruption("invalid MetaWal magic header".into()));
-        }
-        let payload_len = u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
-        if payload_len == 0 || payload_len > MAX_WAL_FRAME_BYTES {
-            return Err(Error::Corruption("corrupt MetaWal frame length".into()));
-        }
-        let frame_len = WAL_HEADER_BYTES + payload_len + BLAKE3_TRAILER_LEN;
-        frame_buf.resize(frame_len, 0);
-        frame_buf[..WAL_HEADER_BYTES].copy_from_slice(&hdr);
-        if reader
-            .read_exact(&mut frame_buf[WAL_HEADER_BYTES..])
-            .is_err()
-        {
-            truncate_to = Some(offset);
-            break;
-        }
-        let split = WAL_HEADER_BYTES + payload_len;
-        let expected = ChunkId::from_bytes(&frame_buf[..split]);
-        if !ct_eq(&frame_buf[split..], &expected.0) {
-            if offset + (frame_len as u64) == file_len {
-                truncate_to = Some(offset);
-                break;
-            }
-            return Err(Error::Corruption(
-                "MetaWal mid-file frame failed BLAKE3 check".into(),
-            ));
-        }
-        let ops = decode_wal_ops(&frame_buf[WAL_HEADER_BYTES..split], locations)?;
-        on_ops(ops)?;
-        offset += frame_len as u64;
-    }
-
-    if let Some(valid_len) = truncate_to {
-        let f = reader.into_inner();
-        f.set_len(valid_len)?;
-        f.sync_all()?;
-    }
+    let payload = &buf[WAL_HEADER_BYTES..buf.len() - BLAKE3_TRAILER_LEN];
+    st.last_seq = st.ring.append_frame(payload)?;
     Ok(())
 }
 
@@ -556,6 +534,22 @@ mod tests {
     use super::*;
     use contracts::slab::BaseCodec;
     use model::binary::{assert_codec_contract, assert_rejects_legacy_json};
+
+    #[test]
+    fn meta_checkpoint_head_satisfies_codec_contract() {
+        let sample = MetaCheckpointHead {
+            checkpoint_seq: 42,
+            chunk_count: 3,
+            total_bytes: 120_000,
+            payload_digest: ChunkId::from_bytes(b"ckpt-payload").0,
+        };
+        assert_codec_contract(
+            &sample,
+            MetaCheckpointHead::encode,
+            MetaCheckpointHead::decode,
+        );
+        assert_rejects_legacy_json(MetaCheckpointHead::decode);
+    }
 
     #[test]
     fn meta_wal_frame_satisfies_codec_contract() {
