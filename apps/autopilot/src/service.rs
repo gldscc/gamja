@@ -146,11 +146,11 @@ impl AutopilotService {
         let cluster = cluster.to_owned();
         tokio::task::spawn_blocking(move || {
             let mut g = autopilot::MaintenanceConflictGuard::new();
-            backend.sync_maintenance_markers(&mut g, &cluster, ts_ms);
-            g
+            backend.sync_maintenance_markers(&mut g, &cluster, ts_ms)?;
+            Ok(g)
         })
         .await
-        .map_err(|_| Error::ResourceExhausted("maintenance sync worker failed".into()))
+        .map_err(|_| Error::ResourceExhausted("maintenance sync worker failed".into()))?
     }
 
     pub async fn ingest_alert(&self, alert: AlertEvent) -> Result<serde_json::Value> {

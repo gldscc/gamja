@@ -1,0 +1,299 @@
+use super::super::*;
+use super::{FaultInjectingPlatformTable, fetch_from_vec, mk_ransomware_record};
+use crate::backend::ControllerBackend;
+use pki::{
+    CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, PeerRole, generate_keypair_and_pop, now_secs,
+};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::AtomicBool;
+use transport::{
+    ControllerHttpRequest, ControllerHttpResponse, MultiplexServices, ServerConfig,
+    start_controller_tls,
+};
+
+fn mk_invalid_subject_anomaly(seq: u64, subject: &str) -> OutboxEventRecord {
+    OutboxEventRecord {
+        seq,
+        created_at_ms: seq * 1000,
+        event: CloudEvent::new(
+            format!("evt-invalid-{seq}"),
+            "gamja-controller/ctrl-1",
+            "io.gamja.disk.io_slow",
+            seq * 1000,
+            subject,
+            EventSeverity::Critical,
+            serde_json::json!({
+                "cluster": "prod",
+                "zone": "az-a",
+                "summary": "critical event with empty or whitespace subject",
+            }),
+        ),
+    }
+}
+
+#[tokio::test]
+async fn permanently_invalid_record_is_skipped_without_stalling_later_anomalies() {
+    let table = FaultInjectingPlatformTable::new();
+    let store = Arc::new(
+        PlatformTableAutopilotStore::open(table.client(), "replica-invalid", 15_000).unwrap(),
+    );
+    assert!(matches!(
+        store.try_become_leader(now_ms()).unwrap(),
+        LeaseAcquireOutcome::Leader { .. }
+    ));
+    store.save_outbox_cursor(10, now_ms()).unwrap();
+
+    // Controller accepts empty and whitespace-only subjects, but AutopilotService::ingest_alert
+    // permanently rejects them with InvalidArgument. They must not block seq=13.
+    let empty_subj = mk_invalid_subject_anomaly(11, "");
+    let ws_subj = mk_invalid_subject_anomaly(12, "   \t ");
+    assert!(empty_subj.event.validate().is_ok());
+    assert!(ws_subj.event.validate().is_ok());
+
+    let outbox = Arc::new(vec![empty_subj, ws_subj, mk_ransomware_record(13)]);
+    let service = AutopilotService::new_with_durability_for_test(
+        autopilot::AutopilotConfig::default(),
+        Arc::new(crate::backend::MockDisconnectedBackend),
+        Arc::clone(&store),
+    )
+    .unwrap();
+
+    let mut state = initialize_subscriber_state(&store, fetch_from_vec(Arc::clone(&outbox))).await;
+    assert_eq!(state.last_seq, 10);
+
+    poll_subscriber_once(
+        &mut state,
+        &service,
+        &store,
+        fetch_from_vec(Arc::clone(&outbox)),
+    )
+    .await;
+
+    assert!(state.was_leader);
+    assert_eq!(state.last_seq, 13);
+    assert_eq!(store.load_outbox_cursor().unwrap(), Some(13));
+    assert_eq!(
+        service
+            .metrics()
+            .subscriber_events_total
+            .load(Ordering::Relaxed),
+        1
+    );
+    assert_eq!(service.metrics().tickets_total.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn failed_initial_cursor_save_retains_cutoff_and_ingests_intervening_events() {
+    let table = FaultInjectingPlatformTable::new();
+    let store = Arc::new(
+        PlatformTableAutopilotStore::open(table.client(), "replica-init-retry", 15_000).unwrap(),
+    );
+    let initial_outbox = Arc::new(vec![mk_ransomware_record(10)]);
+    let service = AutopilotService::new_with_durability_for_test(
+        autopilot::AutopilotConfig::default(),
+        Arc::new(crate::backend::MockDisconnectedBackend),
+        Arc::clone(&store),
+    )
+    .unwrap();
+
+    // First-start scan finds tail=10, but persisting the initial cursor fails.
+    table.fail_cursor_write.store(true, Ordering::Release);
+    let mut state =
+        initialize_subscriber_state(&store, fetch_from_vec(Arc::clone(&initial_outbox))).await;
+    assert!(!state.was_leader);
+    assert!(!state.initialized_cursor);
+    assert_eq!(state.pending_initial_cursor, Some(10));
+    assert_eq!(store.load_outbox_cursor().unwrap(), None);
+
+    // Critical event seq=11 arrives before cursor persistence recovers.
+    let updated_outbox = Arc::new(vec![mk_ransomware_record(10), mk_ransomware_record(11)]);
+    table.fail_cursor_write.store(false, Ordering::Release);
+    poll_subscriber_once(
+        &mut state,
+        &service,
+        &store,
+        fetch_from_vec(Arc::clone(&updated_outbox)),
+    )
+    .await;
+
+    // Recovery must persist the retained cutoff (10), then ingest seq=11 and advance cursor to 11.
+    assert!(state.was_leader);
+    assert!(state.initialized_cursor);
+    assert_eq!(state.pending_initial_cursor, None);
+    assert_eq!(state.last_seq, 11);
+    assert_eq!(store.load_outbox_cursor().unwrap(), Some(11));
+    assert_eq!(
+        service
+            .metrics()
+            .subscriber_events_total
+            .load(Ordering::Relaxed),
+        1
+    );
+    assert_eq!(service.metrics().tickets_total.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn failed_initial_cursor_save_respects_durable_cursor_from_another_leader() {
+    let table = FaultInjectingPlatformTable::new();
+    let store_a =
+        Arc::new(PlatformTableAutopilotStore::open(table.client(), "replica-a", 15_000).unwrap());
+    let initial_outbox = Arc::new(vec![mk_ransomware_record(10)]);
+    let service = AutopilotService::new_with_durability_for_test(
+        autopilot::AutopilotConfig::default(),
+        Arc::new(crate::backend::MockDisconnectedBackend),
+        Arc::clone(&store_a),
+    )
+    .unwrap();
+
+    // Replica A scans tail=10, but its initial cursor save fails.
+    table.fail_cursor_write.store(true, Ordering::Release);
+    let mut state =
+        initialize_subscriber_state(&store_a, fetch_from_vec(Arc::clone(&initial_outbox))).await;
+    assert_eq!(state.pending_initial_cursor, Some(10));
+    assert_eq!(store_a.load_outbox_cursor().unwrap(), None);
+
+    // Before Replica A retries, cursor storage recovers and another leader establishes cursor=9.
+    table.fail_cursor_write.store(false, Ordering::Release);
+    store_a.save_outbox_cursor(9, now_ms()).unwrap();
+
+    let updated_outbox = Arc::new(vec![
+        mk_ransomware_record(9),
+        mk_ransomware_record(10),
+        mk_ransomware_record(11),
+    ]);
+    poll_subscriber_once(
+        &mut state,
+        &service,
+        &store_a,
+        fetch_from_vec(Arc::clone(&updated_outbox)),
+    )
+    .await;
+
+    // Durable cursor=9 takes precedence over pending_initial_cursor=10; seq=10 and seq=11 ingest.
+    assert!(state.was_leader);
+    assert_eq!(state.pending_initial_cursor, None);
+    assert_eq!(state.last_seq, 11);
+    assert_eq!(store_a.load_outbox_cursor().unwrap(), Some(11));
+    assert_eq!(service.metrics().tickets_total.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn controller_backend_snapshot_failure_preserves_cursor_until_retry_succeeds() {
+    let now = now_secs();
+    let (_, ca) = CaAuthority::generate("test-autopilot-snapshot", now).unwrap();
+    let sign = |serial: u64, role: PeerRole, node_id: &str| {
+        let kp = generate_keypair_and_pop(|pk| pk.to_vec()).unwrap();
+        let spec = LeafCertSpec {
+            serial,
+            role,
+            node_id,
+            dns_names: &["localhost".into()],
+            ip_addrs: &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            pubkey_sec1: &kp.pubkey_sec1,
+            ttl_secs: LEAF_CERT_TTL_SECS,
+            now_unix_secs: now,
+        };
+        (ca.sign_leaf(&spec).unwrap().cert_pem, kp.key_pem)
+    };
+    let (ctrl_cert, ctrl_key) = sign(2, PeerRole::Controller, "ctrl-1");
+    let (ap_cert, ap_key) = sign(3, PeerRole::Autopilot, "autopilot-1");
+    let fail_snapshot = Arc::new(AtomicBool::new(true));
+    let fail_flag = Arc::clone(&fail_snapshot);
+
+    let handler: Arc<transport::ControllerHandler> = Arc::new(move |req: ControllerHttpRequest| {
+        let fail_flag = Arc::clone(&fail_flag);
+        Box::pin(async move {
+            if req.path == "/v1/ctrl/cluster/snapshot" {
+                if fail_flag.load(Ordering::Acquire) {
+                    return ControllerHttpResponse::json(
+                        503,
+                        transport::http_json::encode_status_error_body(
+                            503,
+                            "controller unavailable",
+                        ),
+                    );
+                }
+                let body = format!(
+                    r#"{{"cluster_id":"prod","revision":1,"term":1,"committed_order":1,"applied_order":1,"leader_id":"{}","leader_addr":"https://127.0.0.1:7443","quorum_size":1,"controllers":[],"agents":[],"replica_groups":[],"ca_sha256_pin":"{}","active_join_tokens":0,"issued_certs_count":2,"audit_head_seq":0,"audit_head_hash":"{}","captured_at_ms":{}}}"#,
+                    model::hex::encode(&[1u8; 16]),
+                    model::hex::encode(&[0xaa; 32]),
+                    model::hex::encode(&[0u8; 32]),
+                    now_ms(),
+                );
+                return ControllerHttpResponse::json(200, body.into_bytes());
+            }
+            ControllerHttpResponse::json(
+                404,
+                transport::http_json::encode_status_error_body(404, "not found"),
+            )
+        })
+    });
+
+    let chain = format!("{ctrl_cert}\n{}", ca.cert_pem());
+    let srv = start_controller_tls(
+        ServerConfig::mtls(SocketAddr::from(([127, 0, 0, 1], 0))),
+        MultiplexServices::default().with_controller_api(handler),
+        chain.as_bytes(),
+        ctrl_key.as_bytes(),
+        ca.cert_pem().as_bytes(),
+    )
+    .unwrap();
+    let ctrl_client = ControllerClient::connect_mtls(
+        vec![format!("https://{}", srv.address())],
+        ca.cert_pem().as_bytes(),
+        ap_cert.as_bytes(),
+        ap_key.as_bytes(),
+    )
+    .unwrap();
+    let backend = Arc::new(ControllerBackend::new(ctrl_client));
+
+    let table = FaultInjectingPlatformTable::new();
+    let store = Arc::new(
+        PlatformTableAutopilotStore::open(table.client(), "replica-ctrl-snap", 15_000).unwrap(),
+    );
+    assert!(matches!(
+        store.try_become_leader(now_ms()).unwrap(),
+        LeaseAcquireOutcome::Leader { .. }
+    ));
+    store.save_outbox_cursor(50, now_ms()).unwrap();
+
+    let outbox = Arc::new(vec![mk_ransomware_record(51)]);
+    let service = AutopilotService::new_with_durability_for_test(
+        autopilot::AutopilotConfig::default(),
+        backend,
+        Arc::clone(&store),
+    )
+    .unwrap();
+
+    let mut state = initialize_subscriber_state(&store, fetch_from_vec(Arc::clone(&outbox))).await;
+    assert_eq!(state.last_seq, 50);
+
+    // Controller cluster_snapshot() returns 503: cursor must NOT advance past 50.
+    poll_subscriber_once(
+        &mut state,
+        &service,
+        &store,
+        fetch_from_vec(Arc::clone(&outbox)),
+    )
+    .await;
+    assert!(!state.was_leader);
+    assert_eq!(state.last_seq, 50);
+    assert_eq!(store.load_outbox_cursor().unwrap(), Some(50));
+    assert_eq!(service.metrics().tickets_total.load(Ordering::Relaxed), 0);
+
+    // Controller recovers: retry ingests seq=51 and advances durable cursor to 51.
+    fail_snapshot.store(false, Ordering::Release);
+    poll_subscriber_once(
+        &mut state,
+        &service,
+        &store,
+        fetch_from_vec(Arc::clone(&outbox)),
+    )
+    .await;
+    assert!(state.was_leader);
+    assert_eq!(state.last_seq, 51);
+    assert_eq!(store.load_outbox_cursor().unwrap(), Some(51));
+    assert_eq!(service.metrics().tickets_total.load(Ordering::Relaxed), 1);
+
+    srv.shutdown().unwrap();
+}

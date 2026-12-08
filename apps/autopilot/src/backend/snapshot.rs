@@ -97,10 +97,8 @@ pub(super) fn sync_maintenance_markers(
     guard: &mut MaintenanceConflictGuard,
     cluster: &str,
     now_ms: u64,
-) {
-    let Ok(snap) = ctrl.cluster_snapshot() else {
-        return;
-    };
+) -> model::Result<()> {
+    let snap = ctrl.cluster_snapshot()?;
 
     let existing_ids: Vec<String> = guard
         .in_flight_markers()
@@ -149,6 +147,7 @@ pub(super) fn sync_maintenance_markers(
             });
         }
     }
+    Ok(())
 }
 
 pub(super) fn collect_in_flight_maintenance(snap: &ClusterSnapshot) -> Vec<serde_json::Value> {
