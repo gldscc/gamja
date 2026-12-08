@@ -1,0 +1,729 @@
+//! Deterministic tests for bounded unauthenticated PostgreSQL v3 (`pgwire`) handshake
+//! memory and end-to-end deadlines (issue #591).
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use base64::{Engine, engine::general_purpose::STANDARD as B64};
+use bytes::{BufMut, BytesMut};
+use contracts::{
+    controller::PeerRole,
+    rdb::{
+        RdbBatchExecuteResp, RdbBeginTxResp, RdbCommandTag, RdbCopyOutResp, RdbError, RdbErrorCode,
+        RdbFuture, RdbIsolationLevel, RdbPort, RdbQueryResult, RdbRoleAuthInfo, RdbSessionContext,
+        RdbTxId, RdbValue, ScramVerifier,
+    },
+};
+use gamja_gw_rdb::{
+    PgTlsSettings,
+    auth::RdsIamVerifier,
+    pgwire::{
+        MAX_AUTH_FRAME_BYTES, MAX_STARTUP_PACKET_BYTES, PgWireLimits, PgWireServer,
+        PreAuthMemoryBudget,
+        codec::{
+            PG_CANCEL_REQUEST, PG_PROTOCOL_V3, PG_SSL_REQUEST, StartupPacket,
+            read_auth_password_message, read_startup_packet,
+        },
+        serve_pgwire,
+    },
+    tls::load_pg_tls,
+};
+use model::crypto::{hmac_sha256, pbkdf2_hmac_sha256, sha256};
+use pki::{CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, generate_keypair_and_pop, now_secs};
+use rustls::{
+    ClientConfig, RootCertStore,
+    pki_types::{CertificateDer, ServerName, pem::PemObject},
+};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, duplex},
+    net::{TcpListener, TcpStream},
+    sync::watch,
+    time::timeout,
+};
+use tokio_rustls::{TlsAcceptor, TlsConnector};
+use transport::bootstrap::write_pki_files_atomic;
+
+struct MockRdbBackend {
+    scram_verifier: String,
+}
+
+impl MockRdbBackend {
+    fn new(password: &str) -> Self {
+        let verifier = ScramVerifier::from_password_with_salt(password, b"0123456789abcdef", 64);
+        Self {
+            scram_verifier: verifier.format(),
+        }
+    }
+}
+
+impl RdbPort for MockRdbBackend {
+    fn execute_statement<'a>(
+        &'a self,
+        _session: &'a RdbSessionContext,
+        _sql: &'a str,
+        _params: &'a [RdbValue],
+    ) -> RdbFuture<'a, RdbQueryResult> {
+        Box::pin(async {
+            Ok(RdbQueryResult {
+                columns: Vec::new(),
+                rows: Vec::new(),
+                rows_affected: 0,
+                command_tag: RdbCommandTag::Select(1),
+                tx_id: None,
+            })
+        })
+    }
+
+    fn batch_execute<'a>(
+        &'a self,
+        _session: &'a RdbSessionContext,
+        _sql: &'a str,
+        _param_sets: &'a [Vec<RdbValue>],
+    ) -> RdbFuture<'a, RdbBatchExecuteResp> {
+        Box::pin(async { Err(RdbError::internal("unused in handshake test")) })
+    }
+
+    fn begin_tx<'a>(
+        &'a self,
+        _session: &'a RdbSessionContext,
+        _isolation: RdbIsolationLevel,
+        _read_only: bool,
+    ) -> RdbFuture<'a, RdbBeginTxResp> {
+        Box::pin(async { Err(RdbError::internal("unused in handshake test")) })
+    }
+
+    fn commit_tx<'a>(
+        &'a self,
+        _session: &'a RdbSessionContext,
+        _tx_id: RdbTxId,
+    ) -> RdbFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn rollback_tx<'a>(
+        &'a self,
+        _session: &'a RdbSessionContext,
+        _tx_id: RdbTxId,
+    ) -> RdbFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn copy_in<'a>(
+        &'a self,
+        _session: &'a RdbSessionContext,
+        _sql: &'a str,
+        _payload: &'a [u8],
+    ) -> RdbFuture<'a, RdbQueryResult> {
+        Box::pin(async { Err(RdbError::internal("unused in handshake test")) })
+    }
+
+    fn copy_out<'a>(
+        &'a self,
+        _session: &'a RdbSessionContext,
+        _sql: &'a str,
+    ) -> RdbFuture<'a, RdbCopyOutResp> {
+        Box::pin(async { Err(RdbError::internal("unused in handshake test")) })
+    }
+
+    fn get_role_auth_info<'a>(
+        &'a self,
+        _cluster: &'a str,
+        role_name: &'a str,
+    ) -> RdbFuture<'a, RdbRoleAuthInfo> {
+        let scram = self.scram_verifier.clone();
+        let role = role_name.to_owned();
+        Box::pin(async move {
+            match role.as_str() {
+                "scram_user" => Ok(RdbRoleAuthInfo {
+                    role_name: role,
+                    can_login: true,
+                    is_superuser: false,
+                    has_rds_iam: false,
+                    scram_verifier: Some(scram),
+                }),
+                "iam_user" => Ok(RdbRoleAuthInfo {
+                    role_name: role,
+                    can_login: true,
+                    is_superuser: false,
+                    has_rds_iam: true,
+                    scram_verifier: Some(scram),
+                }),
+                _ => Err(RdbError::new(
+                    RdbErrorCode::InvalidAuthorization,
+                    "unknown role",
+                )),
+            }
+        })
+    }
+}
+
+fn build_tls_fixture() -> (TlsAcceptor, Vec<u8>, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let now = now_secs();
+    let (_, ca) = CaAuthority::generate("pgwire-bounds-ca", now).unwrap();
+    let ca_pem = ca.cert_pem().as_bytes().to_vec();
+    let kp = generate_keypair_and_pop(|pk| pk.to_vec()).unwrap();
+    let ip_addr: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+    let leaf = ca
+        .sign_leaf(&LeafCertSpec {
+            serial: 1,
+            role: PeerRole::Agent,
+            node_id: "pgwire-bounds-tls",
+            dns_names: &["localhost".into()],
+            ip_addrs: &[ip_addr],
+            pubkey_sec1: &kp.pubkey_sec1,
+            ttl_secs: LEAF_CERT_TTL_SECS,
+            now_unix_secs: now,
+        })
+        .unwrap();
+    write_pki_files_atomic(
+        dir.path(),
+        &ca_pem,
+        leaf.cert_pem.as_bytes(),
+        kp.key_pem.as_bytes(),
+    )
+    .unwrap();
+    let acceptor = load_pg_tls(&PgTlsSettings {
+        cert_file: Some(dir.path().join("tls.crt")),
+        key_file: Some(dir.path().join("tls.key")),
+    })
+    .unwrap()
+    .expect("TLS acceptor");
+    (acceptor, ca_pem, dir)
+}
+
+async fn start_test_server(
+    max_connections: usize,
+    handshake_timeout: Duration,
+    tls_acceptor: Option<TlsAcceptor>,
+    budget: Arc<PreAuthMemoryBudget>,
+) -> (
+    SocketAddr,
+    watch::Sender<bool>,
+    tokio::task::JoinHandle<model::Result<()>>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let backend: Arc<dyn RdbPort> = Arc::new(MockRdbBackend::new("test-secret"));
+    let iam_verifier = Arc::new(RdsIamVerifier::new("us-east-1", "default", 300, true, None));
+    let limits = PgWireLimits::new(handshake_timeout).with_preauth_memory_budget(budget);
+    let server = PgWireServer::new(backend, iam_verifier, "default", tls_acceptor, limits);
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let handle = tokio::spawn(async move {
+        serve_pgwire(
+            listener,
+            server,
+            max_connections,
+            Duration::from_secs(1),
+            stop_rx,
+        )
+        .await
+    });
+    (addr, stop_tx, handle)
+}
+
+fn encode_startup_packet(params: &[(&str, &str)]) -> Vec<u8> {
+    let mut buf = BytesMut::new();
+    buf.put_i32(0);
+    buf.put_i32(PG_PROTOCOL_V3);
+    for &(k, v) in params {
+        buf.put_slice(k.as_bytes());
+        buf.put_u8(0);
+        buf.put_slice(v.as_bytes());
+        buf.put_u8(0);
+    }
+    buf.put_u8(0);
+    let len = buf.len() as i32;
+    buf[0..4].copy_from_slice(&len.to_be_bytes());
+    buf.to_vec()
+}
+
+async fn read_backend_frame<S: AsyncRead + Unpin>(stream: &mut S) -> (u8, Vec<u8>) {
+    let mut tag = [0u8; 1];
+    stream.read_exact(&mut tag).await.unwrap();
+    let len = stream.read_i32().await.unwrap();
+    assert!(len >= 4);
+    let mut body = vec![0u8; (len as usize) - 4];
+    if !body.is_empty() {
+        stream.read_exact(&mut body).await.unwrap();
+    }
+    (tag[0], body)
+}
+
+async fn write_frontend_frame<S: AsyncWrite + Unpin>(stream: &mut S, tag: u8, body: &[u8]) {
+    let mut frame = BytesMut::with_capacity(5 + body.len());
+    frame.put_u8(tag);
+    frame.put_i32((4 + body.len()) as i32);
+    frame.put_slice(body);
+    stream.write_all(&frame).await.unwrap();
+    stream.flush().await.unwrap();
+}
+
+async fn complete_scram_handshake<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    user: &str,
+    password: &str,
+) {
+    let startup = encode_startup_packet(&[("user", user), ("database", "postgres")]);
+    stream.write_all(&startup).await.unwrap();
+    stream.flush().await.unwrap();
+
+    let (tag, body) = read_backend_frame(stream).await;
+    assert_eq!(tag, b'R');
+    assert_eq!(i32::from_be_bytes(body[0..4].try_into().unwrap()), 10);
+
+    let client_first_bare = format!("n={user},r=boundsNonce123456");
+    let client_first = format!("n,,{client_first_bare}");
+    let mut init = BytesMut::new();
+    init.put_slice(b"SCRAM-SHA-256\0");
+    init.put_i32(client_first.len() as i32);
+    init.put_slice(client_first.as_bytes());
+    write_frontend_frame(stream, b'p', &init).await;
+
+    let (tag, body) = read_backend_frame(stream).await;
+    assert_eq!(tag, b'R');
+    assert_eq!(i32::from_be_bytes(body[0..4].try_into().unwrap()), 11);
+    let server_first = std::str::from_utf8(&body[4..]).unwrap();
+
+    let mut combined_nonce = "";
+    let mut salt_b64 = "";
+    let mut iters = 64u32;
+    for part in server_first.split(',') {
+        if let Some(v) = part.strip_prefix("r=") {
+            combined_nonce = v;
+        } else if let Some(v) = part.strip_prefix("s=") {
+            salt_b64 = v;
+        } else if let Some(v) = part.strip_prefix("i=") {
+            iters = v.parse().unwrap();
+        }
+    }
+    let salt = B64.decode(salt_b64).unwrap();
+    let salted = pbkdf2_hmac_sha256(password.as_bytes(), &salt, iters);
+    let client_key = hmac_sha256(&salted, b"Client Key");
+    let stored_key = sha256(&client_key);
+    let without_proof = format!("c={},r={combined_nonce}", B64.encode(b"n,,"));
+    let auth_msg = format!("{client_first_bare},{server_first},{without_proof}");
+    let client_sig = hmac_sha256(&stored_key, auth_msg.as_bytes());
+    let mut proof = [0u8; 32];
+    for i in 0..32 {
+        proof[i] = client_key[i] ^ client_sig[i];
+    }
+    let client_final = format!("{without_proof},p={}", B64.encode(proof));
+    write_frontend_frame(stream, b'p', client_final.as_bytes()).await;
+
+    loop {
+        let (tag, _) = read_backend_frame(stream).await;
+        if tag == b'Z' {
+            return;
+        }
+        assert_ne!(tag, b'E', "unexpected auth error");
+    }
+}
+
+async fn assert_peer_closed(stream: &mut TcpStream, wait: Duration) {
+    let mut buf = [0u8; 16];
+    let res = timeout(wait, stream.read(&mut buf))
+        .await
+        .expect("timed out waiting for server to close stalled peer");
+    match res {
+        Ok(0) | Err(_) => {}
+        Ok(n) => panic!("expected EOF/reset from server, got {n} bytes"),
+    }
+}
+
+#[tokio::test]
+async fn rejects_invalid_ssl_cancel_unknown_and_oversized_startup_before_allocating() {
+    let budget = PreAuthMemoryBudget::new(1024 * 1024);
+
+    // 1. SSLRequest with invalid lengths (including 32 MiB) fails immediately from the 8-byte header alone.
+    for bad_len in [9i32, 16, 32 * 1024 * 1024] {
+        let (mut client, mut server) = duplex(64);
+        client.write_i32(bad_len).await.unwrap();
+        client.write_i32(PG_SSL_REQUEST).await.unwrap();
+        let err = timeout(
+            Duration::from_millis(200),
+            read_startup_packet(&mut server, &budget),
+        )
+        .await
+        .expect("must not wait for payload")
+        .unwrap_err();
+        assert_eq!(err.code, RdbErrorCode::SyntaxError);
+        assert_eq!(budget.used(), 0);
+    }
+
+    // 2. CancelRequest with invalid lengths fails immediately from the 8-byte header alone.
+    for bad_len in [8i32, 12, 24, 32 * 1024 * 1024] {
+        let (mut client, mut server) = duplex(64);
+        client.write_i32(bad_len).await.unwrap();
+        client.write_i32(PG_CANCEL_REQUEST).await.unwrap();
+        let err = timeout(
+            Duration::from_millis(200),
+            read_startup_packet(&mut server, &budget),
+        )
+        .await
+        .expect("must not wait for payload")
+        .unwrap_err();
+        assert_eq!(err.code, RdbErrorCode::SyntaxError);
+        assert_eq!(budget.used(), 0);
+    }
+
+    // 3. Unknown protocol code with huge length fails immediately without reading payload.
+    {
+        let (mut client, mut server) = duplex(64);
+        client.write_i32(32 * 1024 * 1024).await.unwrap();
+        client.write_i32(999_999).await.unwrap();
+        let err = timeout(
+            Duration::from_millis(200),
+            read_startup_packet(&mut server, &budget),
+        )
+        .await
+        .expect("must not wait for payload")
+        .unwrap_err();
+        assert_eq!(err.code, RdbErrorCode::FeatureNotSupported);
+        assert_eq!(budget.used(), 0);
+    }
+
+    // 4. Oversized StartupMessage fails immediately from the 8-byte header alone.
+    for bad_len in [(MAX_STARTUP_PACKET_BYTES + 1) as i32, 32 * 1024 * 1024] {
+        let (mut client, mut server) = duplex(64);
+        client.write_i32(bad_len).await.unwrap();
+        client.write_i32(PG_PROTOCOL_V3).await.unwrap();
+        let err = timeout(
+            Duration::from_millis(200),
+            read_startup_packet(&mut server, &budget),
+        )
+        .await
+        .expect("must not wait for payload")
+        .unwrap_err();
+        assert_eq!(err.code, RdbErrorCode::SyntaxError);
+        assert_eq!(budget.used(), 0);
+    }
+
+    // 5. Undersized / negative startup length fails immediately.
+    for bad_len in [-1i32, 0, 7] {
+        let (mut client, mut server) = duplex(64);
+        client.write_i32(bad_len).await.unwrap();
+        let err = timeout(
+            Duration::from_millis(200),
+            read_startup_packet(&mut server, &budget),
+        )
+        .await
+        .expect("must reject immediately")
+        .unwrap_err();
+        assert_eq!(err.code, RdbErrorCode::SyntaxError);
+        assert_eq!(budget.used(), 0);
+    }
+
+    // 6. Auth frame with wrong tag or oversized length fails immediately without allocating.
+    {
+        let (mut client, mut server) = duplex(64);
+        client.write_u8(b'Q').await.unwrap();
+        let err = timeout(
+            Duration::from_millis(200),
+            read_auth_password_message(&mut server, &budget, "PasswordMessage"),
+        )
+        .await
+        .expect("must reject unexpected tag immediately")
+        .unwrap_err();
+        assert_eq!(err.code, RdbErrorCode::InvalidPassword);
+        assert_eq!(budget.used(), 0);
+    }
+    for bad_len in [3i32, (MAX_AUTH_FRAME_BYTES + 1) as i32, 32 * 1024 * 1024] {
+        let (mut client, mut server) = duplex(64);
+        client.write_u8(b'p').await.unwrap();
+        client.write_i32(bad_len).await.unwrap();
+        let err = timeout(
+            Duration::from_millis(200),
+            read_auth_password_message(&mut server, &budget, "PasswordMessage"),
+        )
+        .await
+        .expect("must reject invalid auth frame length immediately")
+        .unwrap_err();
+        assert_eq!(err.code, RdbErrorCode::SyntaxError);
+        assert_eq!(budget.used(), 0);
+    }
+
+    // 7. Valid SSLRequest, CancelRequest, and StartupMessage decode cleanly with zero leaked budget.
+    {
+        let (mut client, mut server) = duplex(64);
+        client.write_i32(8).await.unwrap();
+        client.write_i32(PG_SSL_REQUEST).await.unwrap();
+        assert_eq!(
+            read_startup_packet(&mut server, &budget).await.unwrap(),
+            StartupPacket::SslRequest
+        );
+        assert_eq!(budget.used(), 0);
+    }
+    {
+        let (mut client, mut server) = duplex(64);
+        client.write_i32(16).await.unwrap();
+        client.write_i32(PG_CANCEL_REQUEST).await.unwrap();
+        client.write_i32(42).await.unwrap();
+        client.write_i32(99).await.unwrap();
+        assert_eq!(
+            read_startup_packet(&mut server, &budget).await.unwrap(),
+            StartupPacket::CancelRequest {
+                pid: 42,
+                secret: 99
+            }
+        );
+        assert_eq!(budget.used(), 0);
+    }
+    {
+        let (mut client, mut server) = duplex(256);
+        let raw = encode_startup_packet(&[("user", "alice"), ("database", "mydb")]);
+        client.write_all(&raw).await.unwrap();
+        let pkt = read_startup_packet(&mut server, &budget).await.unwrap();
+        match pkt {
+            StartupPacket::Startup { params } => {
+                assert_eq!(params.get("user").map(String::as_str), Some("alice"));
+                assert_eq!(params.get("database").map(String::as_str), Some("mydb"));
+            }
+            other => panic!("expected Startup, got {other:?}"),
+        }
+        assert_eq!(budget.used(), 0);
+    }
+}
+
+#[tokio::test]
+async fn aggregate_preauth_memory_budget_bounds_concurrent_connections_without_leaks() {
+    let budget = Arc::new(PreAuthMemoryBudget::new(12 * 1024));
+
+    let (mut c1, mut s1) = duplex(32 * 1024);
+    let (mut c2, mut s2) = duplex(32 * 1024);
+
+    let b1 = Arc::clone(&budget);
+    let t1 = tokio::spawn(async move { read_startup_packet(&mut s1, &b1).await });
+    let b2 = Arc::clone(&budget);
+    let t2 = tokio::spawn(async move { read_startup_packet(&mut s2, &b2).await });
+
+    // Each stalled peer declares a 16 KiB startup packet and sends 6 KiB (12 KiB aggregate).
+    for c in [&mut c1, &mut c2] {
+        c.write_i32(16 * 1024).await.unwrap();
+        c.write_i32(PG_PROTOCOL_V3).await.unwrap();
+        c.write_all(&vec![b'a'; 6 * 1024]).await.unwrap();
+        c.flush().await.unwrap();
+    }
+
+    timeout(Duration::from_secs(1), async {
+        while budget.used() < 12 * 1024 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("concurrent readers must account 12 KiB against budget");
+    assert_eq!(budget.used(), 12 * 1024);
+
+    // A 3rd concurrent startup packet exceeding the 12 KiB aggregate budget fails closed immediately.
+    let (mut c3, mut s3) = duplex(16 * 1024);
+    c3.write_i32(16 * 1024).await.unwrap();
+    c3.write_i32(PG_PROTOCOL_V3).await.unwrap();
+    c3.write_all(&vec![b'b'; 1024]).await.unwrap();
+    c3.flush().await.unwrap();
+    let err = timeout(
+        Duration::from_millis(200),
+        read_startup_packet(&mut s3, &budget),
+    )
+    .await
+    .expect("budget exhaustion must fail immediately")
+    .unwrap_err();
+    assert!(err.message.contains("budget"), "unexpected error: {err:?}");
+    assert_eq!(budget.used(), 12 * 1024);
+
+    // Dropping/cancelling the stalled tasks immediately returns the budget to 0.
+    t1.abort();
+    t2.abort();
+    let _ = t1.await;
+    let _ = t2.await;
+    assert_eq!(budget.used(), 0);
+
+    // Subsequent valid startup succeeds cleanly and leaves budget at 0.
+    let (mut c4, mut s4) = duplex(256);
+    c4.write_all(&encode_startup_packet(&[("user", "scram_user")]))
+        .await
+        .unwrap();
+    assert!(matches!(
+        read_startup_packet(&mut s4, &budget).await.unwrap(),
+        StartupPacket::Startup { .. }
+    ));
+    assert_eq!(budget.used(), 0);
+}
+
+#[tokio::test]
+async fn partial_startup_timeout_releases_max_connections_permits() {
+    let budget = Arc::new(PreAuthMemoryBudget::new(64 * 1024));
+    let (addr, stop_tx, handle) =
+        start_test_server(2, Duration::from_millis(150), None, Arc::clone(&budget)).await;
+
+    // Occupy all max_connections=2 permits with stalled partial startup packets.
+    let mut slow1 = TcpStream::connect(addr).await.unwrap();
+    slow1.write_all(&[0, 0, 0, 32]).await.unwrap(); // partial 8-byte header
+
+    let mut slow2 = TcpStream::connect(addr).await.unwrap();
+    slow2.write_i32(16 * 1024).await.unwrap();
+    slow2.write_i32(PG_PROTOCOL_V3).await.unwrap();
+    slow2.write_all(&vec![b'x'; 4096]).await.unwrap(); // partial payload
+
+    assert_peer_closed(&mut slow1, Duration::from_secs(2)).await;
+    assert_peer_closed(&mut slow2, Duration::from_secs(2)).await;
+    assert_eq!(budget.used(), 0);
+
+    // Both permits are released: a subsequent valid connection succeeds promptly.
+    let mut valid = TcpStream::connect(addr).await.unwrap();
+    timeout(
+        Duration::from_secs(2),
+        complete_scram_handshake(&mut valid, "scram_user", "test-secret"),
+    )
+    .await
+    .expect("valid connection must succeed after stalled peers time out");
+    assert_eq!(budget.used(), 0);
+
+    let _ = stop_tx.send(true);
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn stalled_tls_handshake_timeout_releases_max_connections_permits() {
+    let (acceptor, ca_pem, _dir) = build_tls_fixture();
+    let budget = Arc::new(PreAuthMemoryBudget::new(64 * 1024));
+    let (addr, stop_tx, handle) = start_test_server(
+        2,
+        Duration::from_millis(150),
+        Some(acceptor),
+        Arc::clone(&budget),
+    )
+    .await;
+
+    // Occupy both permits with connections that request SSL and then stall before ClientHello.
+    let mut stalled = Vec::new();
+    for _ in 0..2 {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_i32(8).await.unwrap();
+        s.write_i32(PG_SSL_REQUEST).await.unwrap();
+        let mut reply = [0u8; 1];
+        s.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply[0], b'S');
+        stalled.push(s);
+    }
+
+    for s in &mut stalled {
+        assert_peer_closed(s, Duration::from_secs(2)).await;
+    }
+    assert_eq!(budget.used(), 0);
+
+    // Subsequent valid TLS + SCRAM connection succeeds cleanly.
+    let mut tcp = TcpStream::connect(addr).await.unwrap();
+    tcp.write_i32(8).await.unwrap();
+    tcp.write_i32(PG_SSL_REQUEST).await.unwrap();
+    let mut reply = [0u8; 1];
+    tcp.read_exact(&mut reply).await.unwrap();
+    assert_eq!(reply[0], b'S');
+
+    let mut roots = RootCertStore::empty();
+    for cert in CertificateDer::pem_slice_iter(&ca_pem) {
+        roots.add(cert.unwrap()).unwrap();
+    }
+    let cfg = ClientConfig::builder_with_provider(pki::tls::ring_crypto_provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let connector = TlsConnector::from(Arc::new(cfg));
+    let mut tls = connector
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        .await
+        .unwrap();
+    timeout(
+        Duration::from_secs(2),
+        complete_scram_handshake(&mut tls, "scram_user", "test-secret"),
+    )
+    .await
+    .expect("valid TLS+SCRAM connection must succeed after stalled TLS peers time out");
+    assert_eq!(budget.used(), 0);
+
+    let _ = stop_tx.send(true);
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn stalled_auth_exchange_timeout_releases_max_connections_permits() {
+    let budget = Arc::new(PreAuthMemoryBudget::new(64 * 1024));
+    let (addr, stop_tx, handle) =
+        start_test_server(2, Duration::from_millis(150), None, Arc::clone(&budget)).await;
+
+    // Permit 1: stalls during SCRAM-SHA-256 auth (after receiving AuthSASL).
+    let mut slow_scram = TcpStream::connect(addr).await.unwrap();
+    slow_scram
+        .write_all(&encode_startup_packet(&[
+            ("user", "scram_user"),
+            ("database", "postgres"),
+        ]))
+        .await
+        .unwrap();
+    let (tag, body) = read_backend_frame(&mut slow_scram).await;
+    assert_eq!(tag, b'R');
+    assert_eq!(i32::from_be_bytes(body[0..4].try_into().unwrap()), 10);
+
+    // Permit 2: stalls during IAM/cleartext auth (after receiving AuthCleartext).
+    let mut slow_iam = TcpStream::connect(addr).await.unwrap();
+    slow_iam
+        .write_all(&encode_startup_packet(&[
+            ("user", "iam_user"),
+            ("database", "postgres"),
+        ]))
+        .await
+        .unwrap();
+    let (tag, body) = read_backend_frame(&mut slow_iam).await;
+    assert_eq!(tag, b'R');
+    assert_eq!(i32::from_be_bytes(body[0..4].try_into().unwrap()), 3);
+
+    assert_peer_closed(&mut slow_scram, Duration::from_secs(2)).await;
+    assert_peer_closed(&mut slow_iam, Duration::from_secs(2)).await;
+    assert_eq!(budget.used(), 0);
+
+    // Subsequent valid SCRAM connection succeeds promptly.
+    let mut valid = TcpStream::connect(addr).await.unwrap();
+    timeout(
+        Duration::from_secs(2),
+        complete_scram_handshake(&mut valid, "scram_user", "test-secret"),
+    )
+    .await
+    .expect("valid connection must succeed after stalled auth peers time out");
+    assert_eq!(budget.used(), 0);
+
+    let _ = stop_tx.send(true);
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn valid_cancel_request_and_plaintext_ssl_refusal_work_cleanly() {
+    let budget = Arc::new(PreAuthMemoryBudget::new(64 * 1024));
+    let (addr, stop_tx, handle) =
+        start_test_server(2, Duration::from_secs(1), None, Arc::clone(&budget)).await;
+
+    // 1. Valid CancelRequest closes cleanly.
+    let mut cancel = TcpStream::connect(addr).await.unwrap();
+    cancel.write_i32(16).await.unwrap();
+    cancel.write_i32(PG_CANCEL_REQUEST).await.unwrap();
+    cancel.write_i32(1001).await.unwrap();
+    cancel.write_i32(2002).await.unwrap();
+    assert_peer_closed(&mut cancel, Duration::from_secs(2)).await;
+    assert_eq!(budget.used(), 0);
+
+    // 2. Valid SSLRequest when TLS is disabled replies 'N' and proceeds to StartupMessage + SCRAM.
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    s.write_i32(8).await.unwrap();
+    s.write_i32(PG_SSL_REQUEST).await.unwrap();
+    let mut reply = [0u8; 1];
+    s.read_exact(&mut reply).await.unwrap();
+    assert_eq!(reply[0], b'N');
+    timeout(
+        Duration::from_secs(2),
+        complete_scram_handshake(&mut s, "scram_user", "test-secret"),
+    )
+    .await
+    .expect("post-N plaintext SCRAM handshake must succeed");
+    assert_eq!(budget.used(), 0);
+
+    let _ = stop_tx.send(true);
+    handle.await.unwrap().unwrap();
+}

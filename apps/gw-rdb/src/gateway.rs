@@ -8,7 +8,7 @@ use crate::{
         secret::{HttpSecretsManagerResolver, SecretResolver},
         serve_data_api,
     },
-    pgwire::{PgWireServer, serve_pgwire},
+    pgwire::{PgWireLimits, PgWireServer, serve_pgwire},
     tls::load_pg_tls,
 };
 use contracts::rdb::RdbPort;
@@ -90,11 +90,13 @@ impl RdbGatewayNode {
             .with_sync_tracker(Arc::clone(&sync_tracker)),
         );
 
+        let req_timeout = Duration::from_secs(config.request_timeout_seconds);
         let pg_server = PgWireServer::new(
             Arc::clone(&backend),
             iam_verifier,
             config.cluster.clone(),
             pg_tls,
+            PgWireLimits::new(req_timeout),
         );
         let secret_resolver: Option<Arc<dyn SecretResolver>> = config
             .id_vault_url
@@ -120,7 +122,7 @@ impl RdbGatewayNode {
                 tx_token_key,
                 max_active_requests: config.max_active_requests,
                 max_body_bytes: config.max_body_bytes,
-                request_timeout: Duration::from_secs(config.request_timeout_seconds),
+                request_timeout: req_timeout,
             },
         );
 
@@ -158,7 +160,6 @@ impl RdbGatewayNode {
         };
 
         let max_conns = config.max_connections;
-        let req_timeout = Duration::from_secs(config.request_timeout_seconds);
         let drain = Duration::from_secs(config.drain_timeout_seconds);
         let stop_pg = stopping.clone();
         let stop_data = stopping;

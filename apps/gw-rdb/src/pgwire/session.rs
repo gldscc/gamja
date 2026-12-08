@@ -4,6 +4,7 @@ use super::{
     auth_flow::authenticate_connection,
     codec::{BackendBuf, FrontendMessage, read_frontend_message, resolve_format},
     extended::ExtendedState,
+    preauth::PreAuthMemoryBudget,
     sql_util::{
         CopyDirection, apply_set_statement, apply_startup_params, classify_copy,
         is_describable_query, split_sql_statements,
@@ -16,7 +17,10 @@ use contracts::rdb::{
     RdbValue,
 };
 use std::{collections::BTreeMap, net::IpAddr, sync::Arc};
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    time::{Instant, timeout_at},
+};
 
 const MAX_COPY_IN_BYTES: usize = 20 * 1024 * 1024;
 const SERVER_PARAMS: &[(&str, &str)] = &[
@@ -34,6 +38,7 @@ const SERVER_PARAMS: &[(&str, &str)] = &[
 pub struct PgConnContext {
     pub backend: Arc<dyn RdbPort>,
     pub iam_verifier: Arc<RdsIamVerifier>,
+    pub preauth_memory_budget: Arc<PreAuthMemoryBudget>,
     pub cluster: String,
     pub peer_ip: Option<IpAddr>,
     pub is_tls: bool,
@@ -50,11 +55,13 @@ struct PgSession {
     out: BackendBuf,
 }
 
-/// Run an already-accepted PostgreSQL v3 session after `StartupMessage` has been read.
+/// Run an already-accepted PostgreSQL v3 session after `StartupMessage` has been read,
+/// completing authentication before `handshake_deadline`.
 pub async fn run_session<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     ctx: PgConnContext,
     startup_params: BTreeMap<String, String>,
+    handshake_deadline: Instant,
 ) {
     let mut sess_ctx = RdbSessionContext {
         cluster: ctx.cluster.clone(),
@@ -71,24 +78,31 @@ pub async fn run_session<S: AsyncRead + AsyncWrite + Unpin>(
         out: BackendBuf::new(),
     };
 
-    match authenticate_connection(
-        &mut stream,
-        &session.ctx,
-        &session.session,
-        &mut session.out,
+    match timeout_at(
+        handshake_deadline,
+        authenticate_connection(
+            &mut stream,
+            &session.ctx,
+            &session.session,
+            &mut session.out,
+        ),
     )
     .await
     {
-        Ok(is_su) => session.is_superuser = is_su,
-        Err(err) => {
+        Ok(Ok(is_su)) => session.is_superuser = is_su,
+        Ok(Err(err)) => {
             session.out.error_response(&err);
-            let _ = session.out.flush_to(&mut stream).await;
+            let _ = timeout_at(handshake_deadline, session.out.flush_to(&mut stream)).await;
             return;
         }
+        Err(_) => return,
     }
 
     session.send_startup_ready();
-    if session.out.flush_to(&mut stream).await.is_err() {
+    if !matches!(
+        timeout_at(handshake_deadline, session.out.flush_to(&mut stream)).await,
+        Ok(Ok(()))
+    ) {
         return;
     }
 

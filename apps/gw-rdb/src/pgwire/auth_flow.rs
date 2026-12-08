@@ -2,9 +2,10 @@
 
 use super::{
     codec::{
-        BackendBuf, FrontendMessage, parse_cleartext_password, parse_sasl_initial_response,
-        read_frontend_message,
+        BackendBuf, parse_cleartext_password, parse_sasl_initial_response,
+        read_auth_password_message,
     },
+    preauth::PreAuthMemoryBudget,
     session::PgConnContext,
 };
 use crate::auth::{ScramVerifier, rds_iam::looks_like_rds_auth_token};
@@ -34,7 +35,7 @@ pub async fn authenticate_connection<S: AsyncRead + AsyncWrite + Unpin>(
         return Ok(role.is_superuser);
     }
     if let Some(ref verifier_str) = role.scram_verifier {
-        authenticate_scram(stream, out, verifier_str).await?;
+        authenticate_scram(stream, out, &ctx.preauth_memory_budget, verifier_str).await?;
         return Ok(role.is_superuser);
     }
 
@@ -57,15 +58,8 @@ async fn authenticate_rds_iam<S: AsyncRead + AsyncWrite + Unpin>(
     out.auth_cleartext();
     out.flush_to(stream).await?;
 
-    let msg = read_frontend_message(stream)
-        .await?
-        .ok_or_else(|| RdbError::new(RdbErrorCode::InvalidPassword, "missing password message"))?;
-    let FrontendMessage::Password(body) = msg else {
-        return Err(RdbError::new(
-            RdbErrorCode::InvalidPassword,
-            "expected PasswordMessage",
-        ));
-    };
+    let body =
+        read_auth_password_message(stream, &ctx.preauth_memory_budget, "PasswordMessage").await?;
     let password = parse_cleartext_password(&body)?;
 
     if looks_like_rds_auth_token(&password) || scram_verifier.is_none() {
@@ -96,21 +90,14 @@ async fn authenticate_rds_iam<S: AsyncRead + AsyncWrite + Unpin>(
 async fn authenticate_scram<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     out: &mut BackendBuf,
+    budget: &PreAuthMemoryBudget,
     verifier_str: &str,
 ) -> RdbResult<()> {
     let verifier = ScramVerifier::parse(verifier_str)?;
     out.auth_sasl_scram();
     out.flush_to(stream).await?;
 
-    let first_msg = read_frontend_message(stream).await?.ok_or_else(|| {
-        RdbError::new(RdbErrorCode::InvalidPassword, "missing SASLInitialResponse")
-    })?;
-    let FrontendMessage::Password(body) = first_msg else {
-        return Err(RdbError::new(
-            RdbErrorCode::InvalidPassword,
-            "expected SASLInitialResponse",
-        ));
-    };
+    let body = read_auth_password_message(stream, budget, "SASLInitialResponse").await?;
     let (mech, client_first_bytes) = parse_sasl_initial_response(&body)?;
     if mech != "SCRAM-SHA-256" {
         return Err(RdbError::new(
@@ -124,15 +111,7 @@ async fn authenticate_scram<S: AsyncRead + AsyncWrite + Unpin>(
     out.auth_sasl_continue(&server_first.server_first_message);
     out.flush_to(stream).await?;
 
-    let final_msg = read_frontend_message(stream)
-        .await?
-        .ok_or_else(|| RdbError::new(RdbErrorCode::InvalidPassword, "missing SASLResponse"))?;
-    let FrontendMessage::Password(final_body) = final_msg else {
-        return Err(RdbError::new(
-            RdbErrorCode::InvalidPassword,
-            "expected SASLResponse",
-        ));
-    };
+    let final_body = read_auth_password_message(stream, budget, "SASLResponse").await?;
     let client_final = std::str::from_utf8(&final_body)
         .map_err(|_| RdbError::new(RdbErrorCode::InvalidPassword, "invalid UTF-8 in SCRAM"))?;
     let server_final = server_first.finish_handshake(client_final)?;

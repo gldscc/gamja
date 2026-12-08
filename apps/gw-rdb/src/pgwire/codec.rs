@@ -1,5 +1,8 @@
 //! PostgreSQL v3 wire protocol (`:5432`) frame reader and writer.
 
+use super::preauth::{
+    MAX_AUTH_FRAME_BYTES, MAX_STARTUP_PACKET_BYTES, PreAuthMemoryBudget, read_bounded_preauth_body,
+};
 use bytes::{BufMut, BytesMut};
 use contracts::rdb::{RdbColumnMeta, RdbError, RdbErrorCode, RdbResult};
 use std::collections::BTreeMap;
@@ -56,37 +59,57 @@ pub enum FrontendMessage {
 }
 
 /// Read the untagged startup packet (`SSLRequest`, `CancelRequest`, or `StartupMessage`).
-pub async fn read_startup_packet<R: AsyncRead + Unpin>(reader: &mut R) -> RdbResult<StartupPacket> {
+///
+/// Validates the packet code and exact/bounded length before allocating any payload buffer,
+/// and accounts all buffered startup bytes against `budget`.
+pub async fn read_startup_packet<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    budget: &PreAuthMemoryBudget,
+) -> RdbResult<StartupPacket> {
     let len = reader
         .read_i32()
         .await
         .map_err(|e| RdbError::internal(format!("failed reading PG startup length: {e}")))?;
-    if len < 8 || (len as usize) > MAX_PG_FRAME_BYTES {
+    if len < 8 {
         return Err(RdbError::syntax("invalid PostgreSQL startup packet length"));
     }
     let code = reader
         .read_i32()
         .await
         .map_err(|e| RdbError::internal(format!("failed reading PG startup code: {e}")))?;
-    let rest_len = (len as usize) - 8;
-    let mut body = vec![0u8; rest_len];
-    if rest_len > 0 {
-        reader
-            .read_exact(&mut body)
-            .await
-            .map_err(|e| RdbError::internal(format!("failed reading PG startup payload: {e}")))?;
-    }
     match code {
-        PG_SSL_REQUEST => Ok(StartupPacket::SslRequest),
-        PG_CANCEL_REQUEST => {
-            if body.len() != 8 {
-                return Err(RdbError::syntax("malformed CancelRequest payload"));
+        PG_SSL_REQUEST => {
+            if len != 8 {
+                return Err(RdbError::syntax("malformed SSLRequest packet length"));
             }
+            Ok(StartupPacket::SslRequest)
+        }
+        PG_CANCEL_REQUEST => {
+            if len != 16 {
+                return Err(RdbError::syntax("malformed CancelRequest packet length"));
+            }
+            let mut body = [0u8; 8];
+            reader.read_exact(&mut body).await.map_err(|e| {
+                RdbError::internal(format!("failed reading PG CancelRequest payload: {e}"))
+            })?;
             let pid = i32::from_be_bytes([body[0], body[1], body[2], body[3]]);
             let secret = i32::from_be_bytes([body[4], body[5], body[6], body[7]]);
             Ok(StartupPacket::CancelRequest { pid, secret })
         }
         PG_PROTOCOL_V3 => {
+            let total_len = len as usize;
+            if total_len > MAX_STARTUP_PACKET_BYTES {
+                return Err(RdbError::syntax(
+                    "PostgreSQL startup packet exceeds maximum length",
+                ));
+            }
+            let (body, _guard) = read_bounded_preauth_body(
+                reader,
+                total_len - 8,
+                budget,
+                "failed reading PG startup payload",
+            )
+            .await?;
             let mut params = BTreeMap::new();
             let mut pos = 0;
             while pos < body.len() && body[pos] != 0 {
@@ -101,6 +124,48 @@ pub async fn read_startup_packet<R: AsyncRead + Unpin>(reader: &mut R) -> RdbRes
             "unsupported PostgreSQL protocol version {other}"
         ))),
     }
+}
+
+/// Read an unauthenticated password/SASL (`'p'`) message with strict frame and budget bounds.
+pub async fn read_auth_password_message<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    budget: &PreAuthMemoryBudget,
+    expected_label: &str,
+) -> RdbResult<Vec<u8>> {
+    let mut tag_buf = [0u8; 1];
+    match reader.read(&mut tag_buf).await {
+        Ok(0) => {
+            return Err(RdbError::new(
+                RdbErrorCode::InvalidPassword,
+                format!("missing {expected_label}"),
+            ));
+        }
+        Ok(_) => {}
+        Err(e) => return Err(RdbError::internal(format!("PG auth read error: {e}"))),
+    }
+    if tag_buf[0] != b'p' {
+        return Err(RdbError::new(
+            RdbErrorCode::InvalidPassword,
+            format!("expected {expected_label}"),
+        ));
+    }
+    let len = reader
+        .read_i32()
+        .await
+        .map_err(|e| RdbError::internal(format!("PG auth length read error: {e}")))?;
+    if len < 4 || (len as usize) > MAX_AUTH_FRAME_BYTES {
+        return Err(RdbError::syntax(
+            "invalid PostgreSQL authentication message length",
+        ));
+    }
+    let (body, _guard) = read_bounded_preauth_body(
+        reader,
+        (len as usize) - 4,
+        budget,
+        "PG auth payload read error",
+    )
+    .await?;
+    Ok(body)
 }
 
 /// Read the next tagged frontend message, returning `Ok(None)` on clean EOF.

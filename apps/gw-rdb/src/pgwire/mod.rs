@@ -3,9 +3,15 @@
 pub mod auth_flow;
 pub mod codec;
 pub mod extended;
+pub mod preauth;
 pub mod session;
 pub mod sql_util;
 pub mod types;
+
+pub use preauth::{
+    DEFAULT_PREAUTH_MEMORY_BUDGET_BYTES, MAX_AUTH_FRAME_BYTES, MAX_STARTUP_PACKET_BYTES,
+    PgWireLimits, PreAuthMemoryBudget,
+};
 
 use crate::auth::RdsIamVerifier;
 use codec::{StartupPacket, read_startup_packet};
@@ -13,6 +19,7 @@ use contracts::rdb::RdbPort;
 use model::Result;
 use session::{PgConnContext, run_session};
 use std::{
+    net::IpAddr,
     sync::{
         Arc,
         atomic::{AtomicI32, Ordering},
@@ -23,6 +30,7 @@ use tokio::{
     io::AsyncWriteExt,
     net::{TcpListener, TcpStream},
     sync::{Semaphore, watch},
+    time::{Instant, timeout_at},
 };
 use tokio_rustls::TlsAcceptor;
 
@@ -32,6 +40,7 @@ pub struct PgWireServer {
     pub iam_verifier: Arc<RdsIamVerifier>,
     pub cluster: String,
     pub tls_acceptor: Option<TlsAcceptor>,
+    pub limits: PgWireLimits,
     next_pid: AtomicI32,
 }
 
@@ -41,14 +50,30 @@ impl PgWireServer {
         iam_verifier: Arc<RdsIamVerifier>,
         cluster: impl Into<String>,
         tls_acceptor: Option<TlsAcceptor>,
+        limits: PgWireLimits,
     ) -> Arc<Self> {
         Arc::new(Self {
             backend,
             iam_verifier,
             cluster: cluster.into(),
             tls_acceptor,
+            limits,
             next_pid: AtomicI32::new(1000),
         })
+    }
+
+    fn conn_context(&self, peer_ip: Option<IpAddr>, is_tls: bool) -> PgConnContext {
+        let (pid, secret) = self.next_backend_key();
+        PgConnContext {
+            backend: Arc::clone(&self.backend),
+            iam_verifier: Arc::clone(&self.iam_verifier),
+            preauth_memory_budget: Arc::clone(&self.limits.preauth_memory_budget),
+            cluster: self.cluster.clone(),
+            peer_ip,
+            is_tls,
+            pid,
+            secret,
+        }
     }
 
     fn next_backend_key(&self) -> (i32, i32) {
@@ -115,70 +140,57 @@ pub async fn serve_pgwire(
 
 async fn handle_connection(mut stream: TcpStream, server: Arc<PgWireServer>) {
     let peer_ip = stream.peer_addr().ok().map(|a| a.ip());
-    let first = match read_startup_packet(&mut stream).await {
-        Ok(p) => p,
-        Err(_) => return,
+    let deadline = Instant::now() + server.limits.handshake_timeout;
+    let budget = &server.limits.preauth_memory_budget;
+
+    let Ok(Ok(first)) = timeout_at(deadline, read_startup_packet(&mut stream, budget)).await else {
+        return;
     };
 
     match first {
         StartupPacket::CancelRequest { .. } => {}
         StartupPacket::SslRequest => {
             if let Some(ref acceptor) = server.tls_acceptor {
-                if stream.write_all(b"S").await.is_err() || stream.flush().await.is_err() {
+                let write_res = timeout_at(deadline, async {
+                    stream.write_all(b"S").await?;
+                    stream.flush().await
+                })
+                .await;
+                if !matches!(write_res, Ok(Ok(()))) {
                     return;
                 }
-                let Ok(mut tls_stream) = acceptor.accept(stream).await else {
-                    return;
-                };
-                let Ok(StartupPacket::Startup { params }) =
-                    read_startup_packet(&mut tls_stream).await
+                let Ok(Ok(mut tls_stream)) = timeout_at(deadline, acceptor.accept(stream)).await
                 else {
                     return;
                 };
-                let (pid, secret) = server.next_backend_key();
-                let ctx = PgConnContext {
-                    backend: Arc::clone(&server.backend),
-                    iam_verifier: Arc::clone(&server.iam_verifier),
-                    cluster: server.cluster.clone(),
-                    peer_ip,
-                    is_tls: true,
-                    pid,
-                    secret,
+                let Ok(Ok(StartupPacket::Startup { params })) =
+                    timeout_at(deadline, read_startup_packet(&mut tls_stream, budget)).await
+                else {
+                    return;
                 };
-                run_session(tls_stream, ctx, params).await;
+                let ctx = server.conn_context(peer_ip, true);
+                run_session(tls_stream, ctx, params, deadline).await;
             } else {
-                if stream.write_all(b"N").await.is_err() || stream.flush().await.is_err() {
+                let write_res = timeout_at(deadline, async {
+                    stream.write_all(b"N").await?;
+                    stream.flush().await
+                })
+                .await;
+                if !matches!(write_res, Ok(Ok(()))) {
                     return;
                 }
-                let Ok(StartupPacket::Startup { params }) = read_startup_packet(&mut stream).await
+                let Ok(Ok(StartupPacket::Startup { params })) =
+                    timeout_at(deadline, read_startup_packet(&mut stream, budget)).await
                 else {
                     return;
                 };
-                let (pid, secret) = server.next_backend_key();
-                let ctx = PgConnContext {
-                    backend: Arc::clone(&server.backend),
-                    iam_verifier: Arc::clone(&server.iam_verifier),
-                    cluster: server.cluster.clone(),
-                    peer_ip,
-                    is_tls: false,
-                    pid,
-                    secret,
-                };
-                run_session(stream, ctx, params).await;
+                let ctx = server.conn_context(peer_ip, false);
+                run_session(stream, ctx, params, deadline).await;
             }
         }
         StartupPacket::Startup { params } => {
-            let (pid, secret) = server.next_backend_key();
-            let ctx = PgConnContext {
-                backend: Arc::clone(&server.backend),
-                iam_verifier: Arc::clone(&server.iam_verifier),
-                cluster: server.cluster.clone(),
-                peer_ip,
-                is_tls: false,
-                pid,
-                secret,
-            };
-            run_session(stream, ctx, params).await;
+            let ctx = server.conn_context(peer_ip, false);
+            run_session(stream, ctx, params, deadline).await;
         }
     }
 }
