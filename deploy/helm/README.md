@@ -29,6 +29,8 @@ Install the control plane (`gamja-controller`, `:7443` mTLS) in a separate names
 - `lambda.externalEgressCIDRs` replaces broad public HTTPS egress with a public-only allowlist. `lambda.egressBlockedCIDRs` instead subtracts more ranges from it; add any publicly addressed node, Pod, or Service CIDRs.
 - `lambda.internalGatewayAccess.enabled=true` opens only the enabled `gw-s3`, `gw-sqs`, and `gw-table` ports to functions.
 
+The Lambda container's Linux runtime policy must allow Bubblewrap to create unprivileged nested namespaces and mount a fresh procfs in the worker namespace. Verify a real invocation on the target runtime before routing tenant workloads. The gateway returns a service error if the worker cannot establish isolation.
+
 ## 2. Storage Retention and Elastic Memory Sizing
 
 - **Raw Block default**: When `storage.volumeMode: Block`, the chart provisions a single self-contained raw-block PVC (`ReadWriteOncePod`, `helm.sh/resource-policy: keep`) with embedded approval journal, overlay WAL, and slab shard regions. For regular filesystem PVCs, use [`profiles/filesystem.yaml`](profiles/filesystem.yaml).

@@ -277,6 +277,7 @@ fn shell(script: &str) -> SandboxWorkerSpec {
     SandboxWorkerSpec {
         program: PathBuf::from("/bin/sh"),
         args: vec!["-c".into(), script.into()],
+        denied_read_paths: Vec::new(),
         extra_env: vec![("ONLY".into(), "this".into())],
     }
 }
@@ -290,7 +291,7 @@ async fn worker_process_inherits_no_environment() {
     let runtime = runtime_with_worker(
         RuntimePolicyConfig::default(),
         Arc::new(MockBridge::default()),
-        shell(&format!("{script}; exec sleep 5")),
+        shell(&format!("{script}; while :; do :; done")),
     );
     let outcome = runtime.invoke(request("")).await.unwrap();
     assert_eq!(outcome.function_error, None, "{}", value(&outcome));
@@ -307,6 +308,7 @@ async fn broken_workers_are_contained() {
     let missing = SandboxWorkerSpec {
         program: PathBuf::from("/nonexistent/worker"),
         args: vec![],
+        denied_read_paths: Vec::new(),
         extra_env: vec![],
     };
     // A worker that never starts is a platform fault, and must not consume the only permit.
@@ -332,8 +334,51 @@ async fn broken_workers_are_contained() {
             failed(outcome, "Sandbox.OutOfMemory");
         }
     }
-    let runtime = start(shell("exec sleep 30"));
+    let runtime = start(shell("while :; do :; done"));
     let mut req = request("");
     req.deadline = Instant::now() + Duration::from_millis(200);
     failed(runtime.invoke(req).await.unwrap(), "Sandbox.Timedout");
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)] // Exercise the native filesystem boundary directly.
+fn os_boundary_probe_entry() {
+    let Ok(address) = std::env::var("GAMJA_PROBE_ADDR") else {
+        return;
+    };
+    let address = address.parse().unwrap();
+    let secret = std::env::var_os("GAMJA_PROBE_SECRET").unwrap();
+    assert!(std::net::TcpStream::connect_timeout(&address, Duration::from_secs(1)).is_err());
+    assert!(std::fs::read(secret).is_err());
+}
+
+#[tokio::test]
+async fn os_boundary_blocks_native_network_and_secret_reads() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    std::net::TcpStream::connect(address).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let secret = directory.path().join("gateway-secret");
+    model::fs::atomic_write(&secret, b"gateway private key", None).unwrap();
+    let mut worker = super::support::sandbox_worker();
+    worker.denied_read_paths.push(directory.path().into());
+    let mut probe = worker.clone();
+    probe.args = vec!["--exact".into(), "sandbox::os_boundary_probe_entry".into()];
+    probe.extra_env = vec![
+        ("GAMJA_PROBE_ADDR".into(), address.to_string()),
+        ("GAMJA_PROBE_SECRET".into(), secret.to_str().unwrap().into()),
+    ];
+    let output = probe.command().unwrap().output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout} {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let runtime = runtime_with_worker(
+        RuntimePolicyConfig::default(),
+        Arc::new(MockBridge::default()),
+        worker,
+    );
+    assert_healthy(&runtime).await;
 }

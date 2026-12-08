@@ -50,3 +50,25 @@ pub fn build_service(
 pub(super) fn startup_error(error: LambdaError) -> Error {
     Error::backend(error)
 }
+
+pub(super) fn spawn_cleanup(
+    service: std::sync::Arc<GatewayService>,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        while !*stop.borrow() {
+            if let Err(error) = service.reconcile_pending_cleanups().await {
+                model::log::warn(
+                    "gamja-gw-lambda",
+                    "background code cleanup failed",
+                    &[model::log::Field::str("error", error.detail())],
+                );
+            }
+            tokio::select! {
+                biased;
+                _ = stop.changed() => break,
+                () = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+            }
+        }
+    })
+}

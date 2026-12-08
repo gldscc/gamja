@@ -15,7 +15,7 @@ use parking_lot::Mutex;
 use std::{
     io::{self, BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Stdio},
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
@@ -33,6 +33,7 @@ pub struct SandboxWorkerSpec {
     pub program: PathBuf,
     pub args: Vec<String>,
     pub extra_env: Vec<(String, String)>,
+    pub denied_read_paths: Vec<PathBuf>,
 }
 
 #[derive(Clone, Copy)]
@@ -61,10 +62,8 @@ pub(super) fn run(
     services: HostServices,
     capture_logs: bool,
 ) -> io::Result<(Result<Bytes, ExecutionError>, String)> {
-    let mut child = Command::new(&spec.program)
-        .args(&spec.args)
-        .env_clear()
-        .envs(spec.extra_env.iter().map(|(name, value)| (name, value)))
+    let mut child = spec
+        .command()?
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -154,18 +153,36 @@ fn converse(
 /// Resolve once the process holds more than `limit` bytes. Backstop for native memory that neither
 /// the V8 heap limit nor the array buffer budget covers. Never resolves without Linux procfs.
 async fn rss_exceeds(pid: u32, limit: usize) {
-    let path = format!("/proc/{pid}/status");
-    while let Some(rss) = model::fs::read_text(Path::new(&path), MAX_PROC_STATUS_BYTES)
-        .ok()
-        .as_deref()
-        .and_then(anonymous_rss)
-    {
-        if rss > limit {
+    loop {
+        if process_tree_rss(pid, 4).is_some_and(|rss| rss > limit) {
             return;
         }
         tokio::time::sleep(RSS_POLL).await;
     }
-    std::future::pending().await
+}
+
+fn process_tree_rss(pid: u32, depth: usize) -> Option<usize> {
+    let status = model::fs::read_text(
+        Path::new(&format!("/proc/{pid}/status")),
+        MAX_PROC_STATUS_BYTES,
+    )
+    .ok()?;
+    let mut rss = anonymous_rss(&status)?;
+    if depth > 0
+        && let Ok(children) = model::fs::read_text(
+            Path::new(&format!("/proc/{pid}/task/{pid}/children")),
+            MAX_PROC_STATUS_BYTES,
+        )
+    {
+        for child in children
+            .split_whitespace()
+            .filter_map(|pid| pid.parse().ok())
+            .take(16)
+        {
+            rss = rss.saturating_add(process_tree_rss(child, depth - 1).unwrap_or(0));
+        }
+    }
+    Some(rss)
 }
 
 /// Anonymous resident bytes; file-backed pages are the worker binary shared by every sandbox.

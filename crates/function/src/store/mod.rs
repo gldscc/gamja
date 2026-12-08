@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod children;
+mod cleanup;
 mod code;
 mod metadata;
 mod rows;

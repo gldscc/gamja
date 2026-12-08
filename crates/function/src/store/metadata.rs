@@ -15,7 +15,7 @@ use super::{
 };
 use crate::{
     LambdaError, LambdaResult,
-    ports::{DeleteFunctionResult, FunctionMetadataStore, Page},
+    ports::{CleanupIntent, FunctionMetadataStore, Page},
     record::{
         AliasRecord, CodeUpdate, ConfigurationUpdate, FunctionRecord, FunctionVersionRecord,
         VersionPublish, VersionRef,
@@ -39,7 +39,7 @@ pub(super) struct FunctionKey {
 }
 
 impl FunctionKey {
-    fn new(namespace: &str, name: &str) -> Self {
+    pub(super) fn new(namespace: &str, name: &str) -> Self {
         Self {
             namespace: namespace.into(),
             name: name.into(),
@@ -77,7 +77,7 @@ impl PlatformFunctionMetadataStore {
         })
     }
 
-    async fn blocking<T: Send + 'static>(
+    pub(super) async fn blocking<T: Send + 'static>(
         &self,
         operation: impl FnOnce(Self) -> LambdaResult<T> + Send + 'static,
     ) -> LambdaResult<T> {
@@ -243,11 +243,25 @@ impl FunctionMetadataStore for PlatformFunctionMetadataStore {
         let key = FunctionKey::new(namespace, name);
         let expected = expected_revision_id.to_owned();
         self.blocking(move |store| {
-            let (record, ()) = store.mutate_latest(&key, Some(&expected), |record| {
+            store.retry(|| {
+                let previous = store.require_function(&key)?;
+                previous.record.check_revision(&expected)?;
+                let mut record = previous.record.clone();
                 record.apply_code(update.clone());
-                Ok(())
-            })?;
-            Ok(record)
+                let intent = CleanupIntent {
+                    id: record.revision_id.clone(),
+                    namespace: key.namespace.clone(),
+                    function_name: key.name.clone(),
+                    deleted_blob_keys: vec![previous.record.code.blob_key.clone()],
+                    versions: Vec::new(),
+                };
+                Ok(store
+                    .transact(
+                        vec![store.enqueue_cleanup(&intent)?],
+                        store.replace_parent(&key, &previous, &record)?,
+                    )?
+                    .then_some(record))
+            })
         })
         .await
     }
@@ -471,7 +485,7 @@ impl FunctionMetadataStore for PlatformFunctionMetadataStore {
         namespace: &str,
         name: &str,
         version: Option<u64>,
-    ) -> LambdaResult<DeleteFunctionResult> {
+    ) -> LambdaResult<CleanupIntent> {
         let key = FunctionKey::new(namespace, name);
         self.blocking(move |store| {
             store.retry(|| {
@@ -483,5 +497,20 @@ impl FunctionMetadataStore for PlatformFunctionMetadataStore {
             })
         })
         .await
+    }
+    async fn list_pending_cleanups(
+        &self,
+        marker: Option<&str>,
+        max_items: usize,
+    ) -> LambdaResult<Page<CleanupIntent>> {
+        self.cleanup_page(marker, max_items).await
+    }
+
+    async fn cleanup_ready(&self, intent: &CleanupIntent) -> LambdaResult<bool> {
+        self.cleanup_unreferenced(intent.clone()).await
+    }
+
+    async fn ack_cleanup(&self, id: &str) -> LambdaResult<()> {
+        self.remove_cleanup(id).await
     }
 }

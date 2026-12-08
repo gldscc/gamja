@@ -8,6 +8,7 @@ mod host;
 mod internal_bridge;
 mod protocol;
 mod sandbox;
+mod sandbox_command;
 mod services;
 mod v8_runtime;
 mod worker;

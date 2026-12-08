@@ -607,14 +607,17 @@ def main():
         render(bad, ok=False)
     assert "lambda.enabled requires networkPolicy.enabled=true" in render({"lambda": {"enabled": True}}, ok=False)
     lambda_values = {"networkPolicy": {"enabled": True}, "lambda": {"enabled": True}}
-    for memory in ("2Gi", "2048Mi", "2148M", "2.148G"):
+    lambda_values["lambda"]["maxBlockingWorkers"] = 4
+    assert "lambda.runtime.maxIsolates must be less than lambda.maxBlockingWorkers" in render(lambda_values, ok=False)
+    del lambda_values["lambda"]["maxBlockingWorkers"]
+    for memory in ("2.2Gi", "2248Mi", "2358M", "2.358G"):
         lambda_values["lambda"]["resources"] = {"limits": {"memory": memory}}
         render(lambda_values)
     lambda_values["lambda"]["resources"] = {"limits": {"memory": "1024Mi"}}
-    assert "lambda.resources.limits.memory must be at least 2048 MiB" in render(lambda_values, ok=False)
-    lambda_values["lambda"]["resources"] = {"limits": {"memory": "2Gi"}}
+    assert "lambda.resources.limits.memory must be at least 2248 MiB" in render(lambda_values, ok=False)
+    lambda_values["lambda"]["resources"] = {"limits": {"memory": "2248Mi"}}
     lambda_values["lambda"]["runtime"] = {"codeCacheBytes": 67108865}
-    assert "lambda.resources.limits.memory must be at least 2049 MiB" in render(lambda_values, ok=False)
+    assert "lambda.resources.limits.memory must be at least 2249 MiB" in render(lambda_values, ok=False)
     render({"agent": {"replicaCount": 2}}, ok=False, extra=("--skip-schema-validation",))
     render({}, ok=False, extra=("--kube-version", "1.28.0"))
     render({"formatJob": {"enabled": True}}, ok=False, extra=("--show-only", "templates/format-job.yaml"))

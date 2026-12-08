@@ -83,7 +83,7 @@ impl<T> Row<T> {
     }
 }
 
-fn decode<T: DeserializeOwned>(item: Item) -> LambdaResult<Row<T>> {
+pub(super) fn decode<T: DeserializeOwned>(item: Item) -> LambdaResult<Row<T>> {
     let Some(AttributeValue::S(payload)) = item.get(PAYLOAD) else {
         return Err(service_error("missing Lambda record payload"));
     };

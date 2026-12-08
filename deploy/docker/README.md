@@ -132,7 +132,7 @@ docker compose --env-file .env --profile id-vault up -d gamja-id
 docker compose --env-file .env --profile lambda up -d gamja-gw-lambda
 ```
 
-`gamja-proxy` forwards requests signed for the `lambda` SigV4 service to `gamja-gw-lambda:8087`. Compose has no `NetworkPolicy`, so function egress is confined only by the gateway's in-process HTTPS/SSRF guard; run untrusted functions on Kubernetes with `networkPolicy.enabled=true`.
+`gamja-proxy` forwards requests signed for the `lambda` SigV4 service to `gamja-gw-lambda:8087`. Bubblewrap isolates each worker from direct network access and gateway secrets. The gateway mediates HTTPS egress. The Linux container runtime and host policy must allow unprivileged nested namespaces and a fresh procfs mount. Docker's default seccomp and masked procfs settings can block those operations. Use a Lambda-specific runtime policy that permits them. Invocation fails closed when the sandbox cannot start.
 
 ### 4.7 Start All Profiles Together
 

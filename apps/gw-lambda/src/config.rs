@@ -1,6 +1,7 @@
 //! Lambda daemon configuration shared by serve and check-config.
 
 use function::{
+    aws::validation::MAX_ZIP_BYTES,
     ports::RuntimePolicyConfig,
     runtime::{SANDBOX_RSS_OVERHEAD_MIB, parse_internal_endpoint},
 };
@@ -10,7 +11,11 @@ use gateway_kit::{
 };
 use model::{Error, Result, env};
 use serde::Deserialize;
-use std::{net::SocketAddr, path::Path, time::Duration};
+use std::{
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use transport::{BootstrapConfig, BootstrapSettings, http_client::EgressPolicy};
 
 #[derive(Clone, Debug, Deserialize)]
@@ -34,6 +39,8 @@ pub struct LambdaGatewayConfig {
     pub bootstrap: Option<BootstrapSettings>,
     #[serde(skip)]
     agent_wait_seconds: u64,
+    #[serde(skip)]
+    pub(crate) config_dir: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -118,6 +125,7 @@ impl Default for LambdaGatewayConfig {
             authz: Default::default(),
             bootstrap: None,
             agent_wait_seconds: default_agent_wait_secs(),
+            config_dir: None,
         }
     }
 }
@@ -162,7 +170,10 @@ impl LambdaGatewayConfig {
                 toml::from_str(text)
                     .map_err(|_| Error::InvalidArgument(BaseSpec::LAMBDA.invalid_toml_err.into()))
             },
-            |base, cfg| cfg.authz.resolve_paths(base),
+            |base, cfg| {
+                cfg.authz.resolve_paths(base);
+                cfg.config_dir = Some(base.to_owned());
+            },
             |cfg| cfg.apply_env_with(|key| std::env::var(key).ok()),
             Self::validate,
         )
@@ -227,7 +238,9 @@ impl LambdaGatewayConfig {
             .code_cache_bytes
             .saturating_sub(RuntimePolicyConfig::default().code_cache_bytes)
             .div_ceil(MIB);
-        let worker_mib = u64::from(self.runtime.max_memory_mb) + SANDBOX_RSS_OVERHEAD_MIB as u64;
+        let worker_mib = u64::from(self.runtime.max_memory_mb)
+            + SANDBOX_RSS_OVERHEAD_MIB as u64
+            + (MAX_ZIP_BYTES as u64).div_ceil(MIB);
         let required_mib =
             self.runtime.max_isolates as u64 * worker_mib + GATEWAY_RESERVE_MIB + cache_excess_mib;
         if limit_bytes / MIB < required_mib {
@@ -290,15 +303,15 @@ mod tests {
         const MIB: u64 = 1 << 20;
         let mut config = LambdaGatewayConfig::default();
         assert!(config.validate_container_memory(None).is_ok());
-        assert!(config.validate_container_memory(Some(2048 * MIB)).is_ok());
-        let Err(error) = config.validate_container_memory(Some(2048 * MIB - 1)) else {
+        assert!(config.validate_container_memory(Some(2248 * MIB)).is_ok());
+        let Err(error) = config.validate_container_memory(Some(2248 * MIB - 1)) else {
             panic!("undersized cgroup limit was accepted");
         };
-        assert!(error.to_string().contains("requires at least 2048 MiB"));
+        assert!(error.to_string().contains("requires at least 2248 MiB"));
 
         config.runtime.code_cache_bytes += MIB + 1;
-        assert!(config.validate_container_memory(Some(2049 * MIB)).is_err());
-        assert!(config.validate_container_memory(Some(2050 * MIB)).is_ok());
+        assert!(config.validate_container_memory(Some(2249 * MIB)).is_err());
+        assert!(config.validate_container_memory(Some(2250 * MIB)).is_ok());
     }
 
     #[test]

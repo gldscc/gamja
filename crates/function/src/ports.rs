@@ -31,10 +31,14 @@ pub struct Page<T> {
     pub has_more: bool,
 }
 
-/// Blob keys orphaned by a committed delete, for the caller to remove from [`CodeBundleStore`].
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct DeleteFunctionResult {
+/// Durable intent to reclaim bundles after the metadata transition becomes visible.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CleanupIntent {
+    pub id: String,
+    pub namespace: String,
+    pub function_name: String,
     pub deleted_blob_keys: Vec<String>,
+    pub versions: Vec<u64>,
 }
 
 /// Durable function, version, alias, and tag metadata.
@@ -173,7 +177,19 @@ pub trait FunctionMetadataStore: Send + Sync + 'static {
         namespace: &str,
         name: &str,
         version: Option<u64>,
-    ) -> LambdaResult<DeleteFunctionResult>;
+    ) -> LambdaResult<CleanupIntent>;
+
+    async fn list_pending_cleanups(
+        &self,
+        marker: Option<&str>,
+        max_items: usize,
+    ) -> LambdaResult<Page<CleanupIntent>>;
+
+    /// Check whether any of the targeted rows still references an intent's code.
+    async fn cleanup_ready(&self, intent: &CleanupIntent) -> LambdaResult<bool>;
+
+    /// Acknowledge an intent only after successful idempotent object deletion.
+    async fn ack_cleanup(&self, id: &str) -> LambdaResult<()>;
 }
 
 /// Digest and size of a stored bundle.
@@ -254,10 +270,21 @@ pub struct InvocationOutcome {
 /// Executes function bundles.
 #[async_trait]
 pub trait FunctionRuntime: Send + Sync + 'static {
+    type Slot: Send;
+
+    fn acquire_slot(&self) -> LambdaResult<Self::Slot>;
+
+    async fn invoke_with_slot(
+        &self,
+        slot: Self::Slot,
+        req: InvocationRequest,
+    ) -> LambdaResult<InvocationOutcome>;
     /// Run one invocation. Faults caused by the function (throw, timeout, out of memory, bad
     /// bundle) are an `Ok` outcome with `function_error`; `Err` is for platform faults, with
     /// `TooManyRequests` when no isolate is available.
-    async fn invoke(&self, req: InvocationRequest) -> LambdaResult<InvocationOutcome>;
+    async fn invoke(&self, req: InvocationRequest) -> LambdaResult<InvocationOutcome> {
+        self.invoke_with_slot(self.acquire_slot()?, req).await
+    }
 }
 
 /// Gamja gateways reachable from functions. A closed set: callers never supply a host or URL.

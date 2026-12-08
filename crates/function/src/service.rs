@@ -7,6 +7,7 @@
 //! but never a record whose code is missing.
 
 mod alias;
+mod cleanup;
 mod invoke;
 mod version;
 
@@ -19,8 +20,8 @@ use crate::{
         types::{
             CreateFunctionRequest, Environment, FunctionCodeLocation, FunctionConfiguration,
             FunctionState, GetFunctionResponse, LastUpdateStatus, ListFunctionsResponse,
-            ListTagsResponse, PackageType, PublishVersionRequest, TagResourceRequest,
-            UpdateFunctionCodeRequest, UpdateFunctionConfigurationRequest,
+            ListTagsResponse, PackageType, TagResourceRequest, UpdateFunctionCodeRequest,
+            UpdateFunctionConfigurationRequest,
         },
         validation::{
             DEFAULT_MEMORY_MB, DEFAULT_TIMEOUT_SECS, FunctionTarget, Qualifier, decode_zip_file,
@@ -28,7 +29,9 @@ use crate::{
             validate_memory, validate_tags, validate_timeout,
         },
     },
-    ports::{CodeBundleStore, FunctionMetadataStore, FunctionRuntime, RuntimePolicyConfig},
+    ports::{
+        CleanupIntent, CodeBundleStore, FunctionMetadataStore, FunctionRuntime, RuntimePolicyConfig,
+    },
     record::{
         CodeArtifact, CodeUpdate, ConfigurationUpdate, FunctionRecord, FunctionSettings,
         FunctionVersionRecord, VersionRef, code_blob_key,
@@ -50,6 +53,7 @@ pub struct LambdaService<M, C, R> {
     runtime: R,
     policy: RuntimePolicyConfig,
     region: String,
+    cleanup_cursor: tokio::sync::Mutex<Option<String>>,
 }
 
 /// Code and settings of `$LATEST` or one published version.
@@ -105,6 +109,7 @@ where
             runtime,
             policy,
             region: region.into(),
+            cleanup_cursor: Default::default(),
         })
     }
 
@@ -184,9 +189,7 @@ where
         let created = self.metadata.create_function(record.clone()).await;
         self.discard_if_rejected(created, blob_key).await?;
         if request.publish {
-            return self
-                .publish_version(ns, &name, PublishVersionRequest::default())
-                .await;
+            return self.publish_committed(&record).await;
         }
         Ok(self.configuration(ns, &name, None, record.into()))
     }
@@ -268,11 +271,16 @@ where
         };
         let committed = self.commit_code(ns, name, expected, update).await;
         let (record, replaced) = self.discard_if_rejected(committed, blob_key).await?;
-        self.reclaim(&[replaced]).await;
+        self.try_cleanup(&CleanupIntent {
+            id: record.revision_id.clone(),
+            namespace: ns.to_owned(),
+            function_name: name.to_owned(),
+            deleted_blob_keys: vec![replaced],
+            versions: Vec::new(),
+        })
+        .await;
         if request.publish {
-            return self
-                .publish_version(ns, name, PublishVersionRequest::default())
-                .await;
+            return self.publish_committed(&record).await;
         }
         Ok(self.configuration(ns, name, None, record.into()))
     }
@@ -366,7 +374,7 @@ where
             .metadata
             .delete_function(ns, &target.name, version)
             .await?;
-        self.reclaim(&deleted.deleted_blob_keys).await;
+        self.try_cleanup(&deleted).await;
         Ok(())
     }
 

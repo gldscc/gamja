@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     LambdaError, LambdaResult,
-    ports::DeleteFunctionResult,
+    ports::CleanupIntent,
     record::{AliasRecord, FunctionRecord, FunctionVersionRecord, VersionRef},
 };
 
@@ -60,7 +60,7 @@ impl PlatformFunctionMetadataStore {
         key: &FunctionKey,
         parent: &Row<FunctionRecord>,
         version: u64,
-    ) -> LambdaResult<Option<DeleteFunctionResult>> {
+    ) -> LambdaResult<Option<CleanupIntent>> {
         let version_key = key.version(self, version);
         let row = self
             .versions
@@ -80,24 +80,24 @@ impl PlatformFunctionMetadataStore {
             )));
         }
         // A concurrent alias write changes the parent etag and invalidates the scan.
+        let intent = key.cleanup_intent(vec![row.record.code.blob_key.clone()], vec![version])?;
         let committed = self.transact(
             vec![
                 self.versions
                     .delete(version_key, Some(row.cas(&row.record.revision_id))),
+                self.enqueue_cleanup(&intent)?,
             ],
             self.replace_parent(key, parent, &parent.record)?,
         )?;
-        Ok(committed.then_some(DeleteFunctionResult {
-            deleted_blob_keys: vec![row.record.code.blob_key],
-        }))
+        Ok(committed.then_some(intent))
     }
 
     pub(super) fn delete_all(
         &self,
         key: &FunctionKey,
         parent: &Row<FunctionRecord>,
-    ) -> LambdaResult<Option<DeleteFunctionResult>> {
-        let capacity = MAX_TRANSACT_WRITE_ITEMS - 1;
+    ) -> LambdaResult<Option<CleanupIntent>> {
+        let capacity = MAX_TRANSACT_WRITE_ITEMS - 2;
         let versions = self.versions.page::<FunctionVersionRecord>(
             &self.client,
             &key.child_partition,
@@ -121,7 +121,9 @@ impl PlatformFunctionMetadataStore {
 
         let mut actions = Vec::with_capacity(versions.items.len() + aliases.items.len() + 1);
         let mut deleted_blob_keys = vec![parent.record.code.blob_key.clone()];
+        let mut deleted_versions = Vec::with_capacity(versions.items.len());
         for version in versions.items {
+            deleted_versions.push(version.version);
             actions.push(
                 self.versions
                     .delete(key.version(self, version.version), None),
@@ -131,12 +133,12 @@ impl PlatformFunctionMetadataStore {
         for alias in aliases.items {
             actions.push(self.aliases.delete(key.alias(self, &alias.name), None));
         }
+        let intent = key.cleanup_intent(deleted_blob_keys, deleted_versions)?;
+        actions.push(self.enqueue_cleanup(&intent)?);
         let delete_parent = self.functions.delete(
             key.parent(self),
             Some(parent.cas(&parent.record.revision_id)),
         );
-        Ok(self
-            .transact(actions, delete_parent)?
-            .then_some(DeleteFunctionResult { deleted_blob_keys }))
+        Ok(self.transact(actions, delete_parent)?.then_some(intent))
     }
 }

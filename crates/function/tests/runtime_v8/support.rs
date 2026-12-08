@@ -111,6 +111,7 @@ pub fn sandbox_worker() -> SandboxWorkerSpec {
         args: ["--exact", "__sandbox_worker_entry", "--nocapture"]
             .map(String::from)
             .into(),
+        denied_read_paths: Vec::new(),
         extra_env: vec![(SANDBOX_WORKER_ENV.into(), "1".into())],
     }
 }

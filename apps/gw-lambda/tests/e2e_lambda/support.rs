@@ -92,6 +92,7 @@ impl Fixture {
             SandboxWorkerSpec {
                 program: std::path::PathBuf::from(env!("CARGO_BIN_EXE_gamja-gw-lambda")),
                 args: vec!["_sandbox-worker".into()],
+                denied_read_paths: Vec::new(),
                 extra_env: Vec::new(),
             },
         )

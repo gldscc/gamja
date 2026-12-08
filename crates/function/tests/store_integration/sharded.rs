@@ -122,8 +122,8 @@ impl TablePort for ShardedTables {
         unreachable!()
     }
 
-    fn delete_item(&self, _: &DeleteItemReq) -> Result<DeleteItemResp> {
-        unreachable!()
+    fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
+        self.engine(req.table_id).delete_item(req)
     }
 
     fn query(&self, req: &QueryReq) -> Result<QueryResp> {
@@ -134,8 +134,18 @@ impl TablePort for ShardedTables {
         unreachable!()
     }
 
-    fn batch_get(&self, _: &BatchGetReq) -> Result<BatchGetResp> {
-        unreachable!()
+    fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
+        let mut tables = Vec::new();
+        for entry in &req.tables {
+            tables.extend(
+                self.engine(entry.table_id)
+                    .batch_get(&BatchGetReq {
+                        tables: vec![entry.clone()],
+                    })?
+                    .tables,
+            );
+        }
+        Ok(BatchGetResp { tables })
     }
 
     fn batch_write(&self, _: &BatchWriteReq) -> Result<BatchWriteResp> {
@@ -357,5 +367,91 @@ async fn assert_no_versions(store: &PlatformFunctionMetadataStore) {
                 .unwrap()
                 .is_none()
         );
+    }
+}
+
+struct DeleteOutage(ObjectCodeBundleStore);
+
+#[async_trait]
+impl CodeBundleStore for DeleteOutage {
+    async fn put_bundle(
+        &self,
+        key: &str,
+        bytes: Bytes,
+    ) -> LambdaResult<function::ports::StoredBundleMeta> {
+        self.0.put_bundle(key, bytes).await
+    }
+
+    async fn get_bundle(&self, key: &str) -> LambdaResult<Bytes> {
+        self.0.get_bundle(key).await
+    }
+
+    async fn delete_bundles(&self, _: &[String]) -> LambdaResult<()> {
+        Err(LambdaError::Service("object storage unavailable".into()))
+    }
+}
+
+#[tokio::test]
+async fn cleanup_survives_outage_and_gateway_restart_on_four_shards() {
+    let dir = tempfile::tempdir().unwrap();
+    let objects = Arc::new(MemObjects::new());
+    let tables = ShardedTables::open(dir.path());
+    let store =
+        PlatformFunctionMetadataStore::new(PlatformTableClient::new(tables.clone(), tables))
+            .unwrap();
+    let api = Arc::new(
+        LambdaService::new(
+            "us-east-1",
+            RuntimePolicyConfig::default(),
+            store.clone(),
+            DeleteOutage(ObjectCodeBundleStore::new(objects.clone(), DATASET, 1024)),
+            StubRuntime,
+        )
+        .unwrap(),
+    );
+    let function = format!("{FUNCTIONS}/recover");
+    request(&api, Method::POST, FUNCTIONS, json!({
+        "FunctionName": "recover", "Runtime": "nodejs22.x", "Role": ROLE, "Handler": "index.handler",
+        "Code": {"ZipFile": STANDARD.encode(b"PK\x03\x04initial")}, "Publish": true,
+    }), 201).await;
+    request(
+        &api,
+        Method::PUT,
+        &format!("{function}/code"),
+        json!({
+            "ZipFile": STANDARD.encode(b"PK\x03\x04replacement"),
+        }),
+        200,
+    )
+    .await;
+    request(&api, Method::DELETE, &function, Value::Null, 204).await;
+    assert!(store.get_function(NS, "recover").await.unwrap().is_none());
+    assert!(store.get_version(NS, "recover", 1).await.unwrap().is_none());
+    assert_eq!(
+        store
+            .list_pending_cleanups(None, 16)
+            .await
+            .unwrap()
+            .items
+            .len(),
+        2
+    );
+    assert_eq!(objects.len(), 3);
+    drop((api, store));
+
+    let tables = ShardedTables::open(dir.path());
+    let (api, store) = service(tables.clone(), objects.clone());
+    api.reconcile_pending_cleanups().await.unwrap();
+    assert!(objects.is_empty());
+    assert!(
+        store
+            .list_pending_cleanups(None, 16)
+            .await
+            .unwrap()
+            .items
+            .is_empty()
+    );
+    for table in [FUNCTIONS_TABLE, VERSIONS_TABLE, ALIASES_TABLE] {
+        assert_eq!(tables.table_metrics(table).unwrap().item_count, 0);
     }
 }

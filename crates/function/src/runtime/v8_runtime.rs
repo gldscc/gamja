@@ -21,7 +21,10 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::{runtime::Handle, sync::Semaphore};
+use tokio::{
+    runtime::Handle,
+    sync::{OwnedSemaphorePermit, Semaphore},
+};
 use transport::http_client::{EgressPolicy, SafeEgressClient};
 
 const CREDENTIAL_CACHE_CAPACITY: usize = 1024;
@@ -35,6 +38,8 @@ pub struct V8FunctionRuntime {
     egress: Option<SafeEgressClient>,
     sandbox_worker: Arc<SandboxWorkerSpec>,
 }
+
+pub struct V8ExecutionSlot(OwnedSemaphorePermit);
 
 impl V8FunctionRuntime {
     pub fn new(
@@ -83,11 +88,26 @@ impl V8FunctionRuntime {
 
 #[async_trait]
 impl FunctionRuntime for V8FunctionRuntime {
-    async fn invoke(&self, mut req: InvocationRequest) -> LambdaResult<InvocationOutcome> {
-        let permit =
-            self.permits.clone().try_acquire_owned().map_err(|_| {
-                LambdaError::TooManyRequests("No function isolate is available".into())
-            })?;
+    type Slot = V8ExecutionSlot;
+
+    fn acquire_slot(&self) -> LambdaResult<Self::Slot> {
+        self.permits
+            .clone()
+            .try_acquire_owned()
+            .map(V8ExecutionSlot)
+            .map_err(|_| LambdaError::TooManyRequests("No function isolate is available".into()))
+    }
+
+    async fn invoke_with_slot(
+        &self,
+        permit: Self::Slot,
+        mut req: InvocationRequest,
+    ) -> LambdaResult<InvocationOutcome> {
+        if !Arc::ptr_eq(permit.0.semaphore(), &self.permits) {
+            return Err(LambdaError::Service(
+                "execution slot belongs to another runtime".into(),
+            ));
+        }
         if req.memory_mb == 0 || req.memory_mb > self.policy.max_memory_mb {
             return Err(LambdaError::invalid(
                 "invocation memory exceeds runtime bounds",

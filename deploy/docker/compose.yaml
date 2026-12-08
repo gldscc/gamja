@@ -437,7 +437,7 @@ services:
     stop_grace_period: 45s
     restart: unless-stopped
 
-  # Compose has no NetworkPolicy: function egress here is confined only by the in-process HTTPS/SSRF guard.
+  # Workers have a private network namespace; outbound HTTPS is mediated by the gateway.
   gamja-gw-lambda:
     <<: *security
     image: ${GAMJA_GW_LAMBDA_IMAGE:-gamja-gw-lambda:local}
@@ -445,6 +445,7 @@ services:
       context: ../..
       dockerfile: deploy/docker/gw-lambda/Dockerfile
     profiles: [lambda]
+    # Includes a 50 MiB cold ZIP allowance per isolate (2248 MiB default minimum).
     mem_limit: ${GAMJA_LAMBDA_MEMORY:-2560m}
     pids_limit: ${GAMJA_LAMBDA_PIDS_LIMIT:-128}
     environment:

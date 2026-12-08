@@ -35,7 +35,7 @@ async fn delete_function_over_child_limit_is_rejected_without_removing_rows() {
             .detail()
             .contains("Delete published versions or aliases")
     );
-    assert!(error.detail().contains("99 children"));
+    assert!(error.detail().contains("98 children"));
     assert!(store.get_function(NS, "limit").await.unwrap().is_some());
     assert!(
         store
@@ -55,8 +55,9 @@ async fn delete_function_over_child_limit_is_rejected_without_removing_rows() {
     );
 
     store.delete_alias(NS, "limit", "blue").await.unwrap();
+    store.delete_function(NS, "limit", Some(1)).await.unwrap();
     let result = store.delete_function(NS, "limit", None).await.unwrap();
-    assert_eq!(result.deleted_blob_keys.len(), MAX_TRANSACT_WRITE_ITEMS);
+    assert_eq!(result.deleted_blob_keys.len(), MAX_TRANSACT_WRITE_ITEMS - 1);
     assert!(store.get_function(NS, "limit").await.unwrap().is_none());
     assert!(store.get_version(NS, "limit", 1).await.unwrap().is_none());
 }

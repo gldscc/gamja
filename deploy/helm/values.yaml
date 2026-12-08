@@ -520,6 +520,7 @@ lambda:
       ephemeral-storage: 256Mi
     limits:
       cpu: "2"
+      # Default minimum is 2248Mi, including 50Mi of cold ZIP data per execution slot.
       memory: 2560Mi
       ephemeral-storage: 2Gi
   affinity: {}

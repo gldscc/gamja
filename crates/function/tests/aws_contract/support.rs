@@ -7,8 +7,8 @@ use function::{
     LambdaError, LambdaResult, LambdaService,
     aws::{LambdaHttpRequest, LambdaHttpResponse, dispatch},
     ports::{
-        CodeBundleStore, DeleteFunctionResult, FunctionMetadataStore, FunctionRuntime,
-        InvocationOutcome, InvocationRequest, Page, RuntimePolicyConfig, StoredBundleMeta,
+        CleanupIntent, CodeBundleStore, FunctionMetadataStore, FunctionRuntime, InvocationOutcome,
+        InvocationRequest, Page, RuntimePolicyConfig, StoredBundleMeta,
     },
     record::{
         AliasRecord, CodeUpdate, ConfigurationUpdate, FunctionRecord, FunctionVersionRecord,
@@ -36,6 +36,8 @@ pub struct Tables {
     pub lose_races: usize,
     /// Commit the next code update, then report an ambiguous failure.
     pub ambiguous_code_commit: bool,
+    pub cleanups: BTreeMap<String, CleanupIntent>,
+    pub pause_after_commit: Option<Arc<TestPause>>,
 }
 
 #[derive(Clone, Default)]
@@ -101,12 +103,18 @@ fn alias_key(alias: &AliasRecord) -> (FunctionKey, String) {
 #[async_trait]
 impl FunctionMetadataStore for MemMetadata {
     async fn create_function(&self, record: FunctionRecord) -> LambdaResult<()> {
-        let mut t = self.0.lock();
-        let key = key(&record.namespace, &record.name);
-        if t.functions.contains_key(&key) {
-            return Err(LambdaError::ResourceConflict("exists".into()));
+        let pause = {
+            let mut t = self.0.lock();
+            let key = key(&record.namespace, &record.name);
+            if t.functions.contains_key(&key) {
+                return Err(LambdaError::ResourceConflict("exists".into()));
+            }
+            t.functions.insert(key, record);
+            t.pause_after_commit.take()
+        };
+        if let Some(pause) = pause {
+            pause.wait().await;
         }
-        t.functions.insert(key, record);
         Ok(())
     }
 
@@ -135,12 +143,30 @@ impl FunctionMetadataStore for MemMetadata {
         update: CodeUpdate,
         expected: &str,
     ) -> LambdaResult<FunctionRecord> {
-        let mut t = self.0.lock();
-        let record = t.function_at(ns, name, expected)?;
-        record.apply_code(update);
-        let record = record.clone();
-        if std::mem::take(&mut t.ambiguous_code_commit) {
-            return Err(LambdaError::Service("connection reset after commit".into()));
+        let (record, pause) = {
+            let mut t = self.0.lock();
+            let record = t.function_at(ns, name, expected)?;
+            let replaced = record.code.blob_key.clone();
+            record.apply_code(update);
+            let record = record.clone();
+            let id = record.revision_id.clone();
+            t.cleanups.insert(
+                id.clone(),
+                CleanupIntent {
+                    id,
+                    namespace: ns.into(),
+                    function_name: name.into(),
+                    deleted_blob_keys: vec![replaced],
+                    versions: Vec::new(),
+                },
+            );
+            if std::mem::take(&mut t.ambiguous_code_commit) {
+                return Err(LambdaError::Service("connection reset after commit".into()));
+            }
+            (record, t.pause_after_commit.take())
+        };
+        if let Some(pause) = pause {
+            pause.wait().await;
         }
         Ok(record)
     }
@@ -281,7 +307,7 @@ impl FunctionMetadataStore for MemMetadata {
         ns: &str,
         name: &str,
         version: Option<u64>,
-    ) -> LambdaResult<DeleteFunctionResult> {
+    ) -> LambdaResult<CleanupIntent> {
         let mut t = self.0.lock();
         let function = key(ns, name);
         let mut deleted_blob_keys = Vec::new();
@@ -308,12 +334,67 @@ impl FunctionMetadataStore for MemMetadata {
                 *f != function
             });
         }
-        Ok(DeleteFunctionResult { deleted_blob_keys })
+        let id = deleted_blob_keys[0].clone();
+        let intent = CleanupIntent {
+            id: id.clone(),
+            namespace: ns.into(),
+            function_name: name.into(),
+            deleted_blob_keys,
+            versions: version.into_iter().collect(),
+        };
+        t.cleanups.insert(id, intent.clone());
+        Ok(intent)
+    }
+
+    async fn list_pending_cleanups(
+        &self,
+        marker: Option<&str>,
+        max_items: usize,
+    ) -> LambdaResult<Page<CleanupIntent>> {
+        let t = self.0.lock();
+        Ok(page(
+            t.cleanups
+                .values()
+                .filter(|intent| marker.is_none_or(|m| intent.id.as_str() > m))
+                .cloned(),
+            max_items,
+        ))
+    }
+
+    async fn cleanup_ready(&self, _: &CleanupIntent) -> LambdaResult<bool> {
+        Ok(true)
+    }
+
+    async fn ack_cleanup(&self, id: &str) -> LambdaResult<()> {
+        self.0.lock().cleanups.remove(id);
+        Ok(())
     }
 }
 
 #[derive(Clone, Default)]
-pub struct MemBundles(pub Arc<Mutex<BTreeMap<String, Bytes>>>);
+pub struct MemBundles(
+    pub Arc<Mutex<BTreeMap<String, Bytes>>>,
+    pub Arc<BundleObservation>,
+);
+
+#[derive(Default)]
+pub struct BundleObservation {
+    pub reads: std::sync::atomic::AtomicUsize,
+    pub pause: Mutex<Option<Arc<TestPause>>>,
+}
+
+#[derive(Default)]
+pub struct TestPause {
+    pub entered: tokio::sync::Notify,
+    pub release: tokio::sync::Notify,
+}
+
+impl TestPause {
+    async fn wait(&self) {
+        self.entered.notify_one();
+        self.release.notified().await;
+    }
+}
 
 #[async_trait]
 impl CodeBundleStore for MemBundles {
@@ -328,6 +409,13 @@ impl CodeBundleStore for MemBundles {
     }
 
     async fn get_bundle(&self, blob_key: &str) -> LambdaResult<Bytes> {
+        self.1
+            .reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let pause = self.1.pause.lock().take();
+        if let Some(pause) = pause {
+            pause.wait().await;
+        }
         let blobs = self.0.lock();
         blobs.get(blob_key).cloned().ok_or_else(|| missing("blob"))
     }
@@ -344,13 +432,31 @@ impl CodeBundleStore for MemBundles {
 /// Records invocations and echoes the payload unless an outcome is scripted.
 #[derive(Clone, Default)]
 pub struct FakeRuntime {
+    pub slots: Option<Arc<tokio::sync::Semaphore>>,
     pub calls: Arc<Mutex<Vec<InvocationRequest>>>,
     pub next: Arc<Mutex<Option<LambdaResult<InvocationOutcome>>>>,
 }
 
 #[async_trait]
 impl FunctionRuntime for FakeRuntime {
-    async fn invoke(&self, req: InvocationRequest) -> LambdaResult<InvocationOutcome> {
+    type Slot = Option<tokio::sync::OwnedSemaphorePermit>;
+
+    fn acquire_slot(&self) -> LambdaResult<Self::Slot> {
+        self.slots
+            .clone()
+            .map(|slots| {
+                slots.try_acquire_owned().map_err(|_| {
+                    LambdaError::TooManyRequests("No function isolate is available".into())
+                })
+            })
+            .transpose()
+    }
+
+    async fn invoke_with_slot(
+        &self,
+        _: Self::Slot,
+        req: InvocationRequest,
+    ) -> LambdaResult<InvocationOutcome> {
         self.calls.lock().push(req.clone());
         self.next.lock().take().unwrap_or(Ok(InvocationOutcome {
             payload: req.payload,
@@ -376,7 +482,10 @@ impl Harness {
     pub fn with_policy(policy: RuntimePolicyConfig) -> Self {
         let metadata = MemMetadata::default();
         let bundles = MemBundles::default();
-        let runtime = FakeRuntime::default();
+        let runtime = FakeRuntime {
+            slots: Some(Arc::new(tokio::sync::Semaphore::new(policy.max_isolates))),
+            ..FakeRuntime::default()
+        };
         let service = LambdaService::new(
             REGION,
             policy,

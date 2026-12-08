@@ -19,6 +19,28 @@ where
     C: CodeBundleStore,
     R: FunctionRuntime,
 {
+    pub(super) async fn publish_committed(
+        &self,
+        committed: &crate::record::FunctionRecord,
+    ) -> LambdaResult<FunctionConfiguration> {
+        self.publish_version(
+            &committed.namespace,
+            &committed.name,
+            PublishVersionRequest {
+                revision_id: Some(committed.revision_id.clone()),
+                code_sha256: Some(committed.code.sha256_base64.clone()),
+                description: None,
+            },
+        )
+        .await
+        .map_err(|error| match error {
+            LambdaError::ResourceNotFound(_) => LambdaError::PreconditionFailed(
+                "The function was deleted before its committed revision could be published".into(),
+            ),
+            error => error,
+        })
+    }
+
     /// Publish `$LATEST`, or return the last version if nothing changed since it was published.
     pub(crate) async fn publish_version(
         &self,

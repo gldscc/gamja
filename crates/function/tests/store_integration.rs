@@ -438,7 +438,17 @@ struct StubRuntime;
 
 #[async_trait]
 impl FunctionRuntime for StubRuntime {
-    async fn invoke(&self, request: InvocationRequest) -> LambdaResult<InvocationOutcome> {
+    type Slot = ();
+
+    fn acquire_slot(&self) -> LambdaResult<Self::Slot> {
+        Ok(())
+    }
+
+    async fn invoke_with_slot(
+        &self,
+        _: Self::Slot,
+        request: InvocationRequest,
+    ) -> LambdaResult<InvocationOutcome> {
         Ok(InvocationOutcome {
             payload: request.payload,
             function_error: None,
@@ -450,8 +460,8 @@ impl FunctionRuntime for StubRuntime {
 
 type TestService = LambdaService<PlatformFunctionMetadataStore, ObjectCodeBundleStore, StubRuntime>;
 
-async fn request(
-    service: &Arc<TestService>,
+async fn request<C: CodeBundleStore>(
+    service: &Arc<LambdaService<PlatformFunctionMetadataStore, C, StubRuntime>>,
     method: Method,
     uri: &str,
     body: Value,
@@ -472,8 +482,8 @@ async fn request(
     }
 }
 
-async fn dispatch_request(
-    service: &Arc<TestService>,
+async fn dispatch_request<C: CodeBundleStore>(
+    service: &Arc<LambdaService<PlatformFunctionMetadataStore, C, StubRuntime>>,
     method: Method,
     uri: &str,
     body: Value,

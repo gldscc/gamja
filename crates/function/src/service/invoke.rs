@@ -76,29 +76,33 @@ where
             return Ok(InvokeOutput::Validated);
         }
 
+        let slot = self.runtime.acquire_slot()?;
         let (snapshot, code_bytes) = self.load_code(ns, target).await?;
         let settings = snapshot.settings;
         let qualifier = target.qualifier.as_ref().map(|q| q as &dyn fmt::Display);
         let outcome = self
             .runtime
-            .invoke(InvocationRequest {
-                request_id: input.request_id,
-                namespace: ns.to_owned(),
-                function_arn: function_arn(&self.region, ns, &target.name, qualifier),
-                function_name: target.name.clone(),
-                executed_version: snapshot.version.to_string(),
-                role_arn: settings.role_arn,
-                handler: settings.handler,
-                runtime: settings.runtime,
-                memory_mb: settings.memory_mb,
-                timeout_secs: settings.timeout_secs,
-                environment: settings.environment,
-                code_bytes,
-                code_sha256: snapshot.code.sha256_base64,
-                payload,
-                log_type: input.log_type,
-                deadline: Instant::now() + Duration::from_secs(settings.timeout_secs.into()),
-            })
+            .invoke_with_slot(
+                slot,
+                InvocationRequest {
+                    request_id: input.request_id,
+                    namespace: ns.to_owned(),
+                    function_arn: function_arn(&self.region, ns, &target.name, qualifier),
+                    function_name: target.name.clone(),
+                    executed_version: snapshot.version.to_string(),
+                    role_arn: settings.role_arn,
+                    handler: settings.handler,
+                    runtime: settings.runtime,
+                    memory_mb: settings.memory_mb,
+                    timeout_secs: settings.timeout_secs,
+                    environment: settings.environment,
+                    code_bytes,
+                    code_sha256: snapshot.code.sha256_base64,
+                    payload,
+                    log_type: input.log_type,
+                    deadline: Instant::now() + Duration::from_secs(settings.timeout_secs.into()),
+                },
+            )
             .await?;
 
         let (payload, function_error) = if outcome.payload.len() > max_payload {

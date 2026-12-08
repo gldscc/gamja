@@ -24,7 +24,7 @@ use tokio::{
     sync::{oneshot, watch},
     task::JoinHandle,
 };
-use transport::{BootstrapHandle, MetricsServerHandle};
+use transport::{BootstrapHandle, BootstrapMode, MetricsServerHandle};
 
 const COMPONENT: &str = "gamja-gw-lambda";
 
@@ -39,6 +39,7 @@ pub struct LambdaGatewayNode {
     exited: Option<oneshot::Receiver<()>>,
     task: Option<JoinHandle<Result<()>>>,
     sync_task: Option<JoinHandle<()>>,
+    cleanup_task: JoinHandle<()>,
     authority: Option<Arc<auth::Authority>>,
     metrics: Option<MetricsServerHandle>,
     bootstrap: Option<BootstrapHandle>,
@@ -51,6 +52,19 @@ impl LambdaGatewayNode {
         config.validate_container_memory(model::sys_mem::detect().cgroup_limit_bytes)?;
 
         let boot_cfg = config.build_bootstrap_config()?;
+        let mut denied_read_paths = match &boot_cfg.mode {
+            BootstrapMode::Cluster { pki_dir, .. } => vec![pki_dir.clone()],
+            BootstrapMode::ClusterK8s {
+                pki_dir,
+                k8s_sa_token_file,
+                ..
+            } => {
+                vec![pki_dir.clone(), k8s_sa_token_file.clone()]
+            }
+            BootstrapMode::DirectAgent { tls_dir, .. } => vec![tls_dir.clone()],
+        };
+        denied_read_paths.extend(config.config_dir.clone());
+        denied_read_paths.extend(config.authz.bootstrap_file.clone());
         let wait_timeout = Duration::from_secs(config.agent_wait_seconds());
         let bootstrap_handle = bootstrap_gateway_async(boot_cfg, wait_timeout).await?;
 
@@ -82,6 +96,7 @@ impl LambdaGatewayNode {
                 program: std::env::current_exe()?,
                 args: vec!["_sandbox-worker".into()],
                 extra_env: Vec::new(),
+                denied_read_paths,
             },
         )?;
         let verifier = GatewaySigV4Authorizer::new(
@@ -91,7 +106,7 @@ impl LambdaGatewayNode {
             Some(Arc::clone(&authority)),
         )
         .with_sync_tracker(Arc::clone(&sync_tracker));
-        let app = LambdaGatewayApp::new(service, verifier, &config);
+        let app = LambdaGatewayApp::new(Arc::clone(&service), verifier, &config);
 
         let listener = TcpListener::bind(config.bind).await?;
         let http_addr = listener.local_addr()?;
@@ -130,6 +145,7 @@ impl LambdaGatewayNode {
         let ready = Arc::new(AtomicBool::new(true));
         let (metrics, metrics_addr) =
             start_gateway_metrics(config.metrics_bind, Arc::clone(&ready), pool)?;
+        let cleanup_task = service::spawn_cleanup(service, stop.subscribe());
         let listener_app = Arc::clone(&app);
         let task = tokio::spawn(async move {
             let res = serve_http(
@@ -155,6 +171,7 @@ impl LambdaGatewayNode {
             exited: Some(exited),
             task: Some(task),
             sync_task,
+            cleanup_task,
             authority: Some(authority),
             metrics,
             bootstrap: Some(bootstrap_handle),
@@ -182,6 +199,7 @@ impl LambdaGatewayNode {
     pub async fn shutdown(mut self) -> Result<()> {
         let auth = self.authority.take();
         let app = self.app;
+        let mut cleanup = self.cleanup_task;
         drain_async_gateway(
             GatewayDrainSpec {
                 drain_timeout: self.drain_timeout,
@@ -194,6 +212,13 @@ impl LambdaGatewayNode {
                 bootstrap: self.bootstrap.take(),
             },
             |deadline| async move {
+                if tokio::time::timeout(remaining_drain(deadline), &mut cleanup)
+                    .await
+                    .is_err()
+                {
+                    cleanup.abort();
+                    let _ = cleanup.await;
+                }
                 app.drain(remaining_drain(deadline)).await?;
                 if let Some(auth) = auth {
                     auth.quiesce(remaining_drain(deadline)).await?;
