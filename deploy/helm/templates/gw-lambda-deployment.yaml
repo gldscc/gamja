@@ -1,0 +1,127 @@
+{{- if and .Values.daemon.enabled .Values.lambda.enabled }}
+{{- $fullname := include "gamja.fullname" . }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullname }}-gw-lambda
+  labels:
+    {{- include "gamja.componentLabels" (list . "gw-lambda") | nindent 4 }}
+spec:
+  {{- if not .Values.lambda.autoscaling.enabled }}
+  replicas: {{ int .Values.lambda.replicaCount }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "gamja.componentSelector" (list . "gw-lambda") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "gamja.componentLabels" (list . "gw-lambda") | nindent 8 }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+    spec:
+      {{- if eq .Values.connection.mode "cluster" }}
+      serviceAccountName: {{ $fullname }}-gw-lambda
+      {{- end }}
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: {{ add (int .Values.lambda.drainTimeoutSeconds) 15 }}
+      securityContext:
+        {{- include "gamja.nonRootPodSecurity" . | nindent 8 }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with (default .Values.affinity .Values.lambda.affinity) }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with (default .Values.topologySpreadConstraints .Values.lambda.topologySpreadConstraints) }}
+      topologySpreadConstraints:
+        {{- include "gamja.topologySpreadConstraints" (list $ "gw-lambda" .) | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: gw-lambda
+          image: {{ include "gamja.imageRef" .Values.images.gwLambda | quote }}
+          imagePullPolicy: {{ .Values.images.gwLambda.pullPolicy }}
+          command: [/usr/local/bin/gamja-gw-lambda]
+          args: [serve, /etc/gamja/gw-lambda.toml]
+          securityContext:
+            {{- include "gamja.containerSecurity" . | nindent 12 }}
+          ports:
+            - name: lambda
+              containerPort: {{ int .Values.lambda.port }}
+              protocol: TCP
+            - name: metrics
+              containerPort: {{ int .Values.lambda.metricsPort }}
+              protocol: TCP
+          env:
+            - name: GAMJA_NODE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            {{- include "gamja.k8sEnrollEnv" . | nindent 12 }}
+            {{- range .Values.extraEnv }}
+            - name: {{ .name }}
+              value: {{ .value | quote }}
+            {{- end }}
+            {{- include "gamja.authzEnv" . | nindent 12 }}
+          startupProbe:
+            httpGet: {path: /readyz, port: metrics}
+            periodSeconds: {{ .Values.probes.startup.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.startup.timeoutSeconds }}
+            failureThreshold: {{ .Values.probes.startup.failureThreshold }}
+          readinessProbe:
+            httpGet: {path: /readyz, port: metrics}
+            periodSeconds: {{ .Values.probes.readiness.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.readiness.timeoutSeconds }}
+            failureThreshold: {{ .Values.probes.readiness.failureThreshold }}
+          livenessProbe:
+            httpGet: {path: /livez, port: metrics}
+            periodSeconds: {{ .Values.probes.liveness.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.liveness.timeoutSeconds }}
+            failureThreshold: {{ .Values.probes.liveness.failureThreshold }}
+          resources:
+            {{- toYaml .Values.lambda.resources | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/gamja
+              readOnly: true
+            - name: pki
+              mountPath: /run/gamja/pki
+            - name: tmp
+              mountPath: /tmp
+            {{- include "gamja.k8sEnrollVolumeMount" . | nindent 12 }}
+            {{- include "gamja.authzVolumeMount" . | nindent 12 }}
+            {{- if eq .Values.connection.mode "direct" }}
+            - name: direct-tls
+              mountPath: /etc/gamja/tls
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ $fullname }}-config
+            items:
+              - key: gw-lambda.toml
+                path: gw-lambda.toml
+        - name: pki
+          emptyDir: {sizeLimit: 16Mi}
+        - name: tmp
+          emptyDir: {sizeLimit: 16Mi}
+        {{- include "gamja.k8sEnrollVolume" . | nindent 8 }}
+        {{- include "gamja.authzVolume" . | nindent 8 }}
+        {{- if eq .Values.connection.mode "direct" }}
+        - name: direct-tls
+          secret:
+            secretName: {{ .Values.connection.directTlsSecret | quote }}
+            defaultMode: 288
+        {{- end }}
+{{- end }}

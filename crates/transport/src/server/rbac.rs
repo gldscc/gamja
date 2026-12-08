@@ -404,7 +404,7 @@ mod tests {
     use contracts::containers::Kind as ContainerKind;
     use hyper::header::HeaderValue;
 
-    const ALL_ROLES: [PeerRole; 15] = [
+    const ALL_ROLES: [PeerRole; 16] = [
         PeerRole::Agent,
         PeerRole::Controller,
         PeerRole::Console,
@@ -417,6 +417,7 @@ mod tests {
         PeerRole::GatewayWebdav,
         PeerRole::GatewaySqs,
         PeerRole::GatewayRdb,
+        PeerRole::GatewayLambda,
         PeerRole::CsiNode,
         PeerRole::CsiController,
         PeerRole::CliAdmin,
@@ -457,6 +458,7 @@ mod tests {
             "user",
             "tenant:s3-parts",
             "protocol:registry",
+            "protocol:lambda",
             "tenant:web-multipart-parts",
             "unknown-scope",
         ];
@@ -466,6 +468,7 @@ mod tests {
                 let expected = match role {
                     PeerRole::GatewayS3 => matches!(scope, "user" | "tenant:s3-parts"),
                     PeerRole::GatewayRegistry => scope == "protocol:registry",
+                    PeerRole::GatewayLambda => scope == "protocol:lambda",
                     PeerRole::Console => matches!(
                         scope,
                         "user" | "protocol:registry" | "tenant:web-multipart-parts"

@@ -146,6 +146,122 @@ impl Authority {
             .await
     }
 
+    /// Assume a target IAM role on behalf of an internal Gamja platform service
+    /// (e.g. `"lambda.amazonaws.com"`), enforcing the role's trust policy for
+    /// `sts:AssumeRole` and persisting `ASIA...` credentials in `_gamja.auth.sessions`.
+    pub async fn assume_role_as_service(
+        &self,
+        service_principal: &str,
+        params: AssumeRoleRequest<'_>,
+    ) -> Result<AssumedRoleCredentials> {
+        let _permit = self.enter()?;
+        let now_secs = crate::now()?;
+        self.assume_role_as_service_at(service_principal, params, now_secs)
+            .await
+    }
+
+    pub(crate) async fn assume_role_as_service_at(
+        &self,
+        service_principal: &str,
+        params: AssumeRoleRequest<'_>,
+        now_secs: u64,
+    ) -> Result<AssumedRoleCredentials> {
+        if canonical_role_key(params.role_arn).is_err() {
+            return Err(Error::InvalidArgument("invalid STS RoleArn".into()));
+        }
+        validate_session_name(params.role_session_name)?;
+        if let Some(policy_json) = params.policy_json {
+            compile_policy(policy_json, PolicyKind::Session)?;
+        }
+        if let Some(ext) = params.external_id
+            && (ext.is_empty() || ext.len() > 1224 || ext.chars().any(char::is_control))
+        {
+            return Err(Error::InvalidArgument("invalid STS ExternalId".into()));
+        }
+
+        let role = self
+            .authz_store
+            .resolve_role_by_arn(params.role_arn)?
+            .ok_or(Error::Unauthorized)?;
+        if !role.enabled {
+            return Err(Error::Unauthorized);
+        }
+        let requested = params
+            .duration_seconds
+            .unwrap_or_else(|| DEFAULT_SESSION_SECS.min(role.max_session_secs));
+        if !(MIN_SESSION_SECS..=MAX_SESSION_SECS).contains(&requested) {
+            return Err(Error::InvalidArgument(
+                "invalid STS duration or role session name".into(),
+            ));
+        }
+        let effective_duration = requested.min(role.max_session_secs);
+        let merged = trust::validate_and_merge_tags(
+            &BTreeMap::new(),
+            &[],
+            params.tags,
+            params.transitive_tag_keys,
+        )?;
+        let trust_caller = trust::build_service_trust_caller(
+            service_principal,
+            params.source_identity,
+            &merged.request,
+        )?;
+        let require_tag_session =
+            !merged.request.is_empty() || !params.transitive_tag_keys.is_empty();
+        trust::evaluate_role_trust(
+            &self.authorizer,
+            &role,
+            &trust_caller,
+            &trust::TrustEvalParams {
+                action: contracts::iam_actions::sts::ASSUME_ROLE,
+                role_arn: params.role_arn,
+                now_secs,
+                request_tags: &merged.request,
+                external_id: params.external_id,
+                email_verified: None,
+                require_tag_session,
+            },
+        )?;
+
+        let mut next_identity = Identity {
+            provider: IdentityProvider::Local,
+            issuer: service_principal.to_owned(),
+            subject: params.role_session_name.to_owned(),
+            ..Identity::default()
+        };
+        next_identity.tags = merged.merged;
+        next_identity.transitive_tag_keys = merged.transitive;
+        next_identity.source_identity = params.source_identity.map(str::to_owned);
+        next_identity.validate()?;
+
+        let expires = now_secs
+            .checked_add(effective_duration)
+            .ok_or(Error::InvalidArgument("STS expiration overflow".into()))?;
+        let credentials = self
+            .persist_issued_credentials(Issued {
+                identity: next_identity,
+                role_arn: params.role_arn.to_owned(),
+                session_name: params.role_session_name.to_owned(),
+                expires,
+                revoked: false,
+                inline_policy_json: None,
+                session_policy_json: params.policy_json.map(str::to_owned),
+                chain_depth: 0,
+                revocation_epoch: None,
+                email_verified: None,
+            })
+            .await?;
+
+        let assumed_role_id = format!("{}:{}", credentials.access_key_id, params.role_session_name);
+        let assumed_role_arn =
+            format_assumed_role_user_arn(params.role_arn, params.role_session_name)?;
+        Ok(AssumedRoleCredentials {
+            credentials,
+            assumed_role_id,
+            assumed_role_arn,
+        })
+    }
+
     async fn assume_role_with_session_at(
         &self,
         caller_access_key: &str,
@@ -1051,6 +1167,193 @@ mod tests {
                 sak,
                 format!("arn:aws:iam::{DEFAULT_ACCOUNT_ID}:user/{sak}").as_str()
             )
+        );
+    }
+
+    #[tokio::test]
+    async fn assume_role_as_service_enforces_trust_issues_asia_and_authorizes() {
+        let auth = Authority::new(mem_tables(), loopback_cfg()).await.unwrap();
+
+        let lambda_trust = r#"{
+            "Version": "2012-10-17",
+            "Statement": [{
+                "Effect": "Allow",
+                "Principal": { "Service": "lambda.amazonaws.com" },
+                "Action": "sts:AssumeRole"
+            }]
+        }"#;
+        let aws_only_trust = r#"{
+            "Version": "2012-10-17",
+            "Statement": [{
+                "Effect": "Allow",
+                "Principal": { "AWS": "*" },
+                "Action": "sts:AssumeRole"
+            }]
+        }"#;
+        let ec2_trust = r#"{
+            "Version": "2012-10-17",
+            "Statement": [{
+                "Effect": "Allow",
+                "Principal": { "Service": "ec2.amazonaws.com" },
+                "Action": "sts:AssumeRole"
+            }]
+        }"#;
+        let role_policy = r#"{
+            "Version": "2012-10-17",
+            "Statement": [{
+                "Effect": "Allow",
+                "Action": ["s3:GetObject", "s3:PutObject"],
+                "Resource": "arn:gamja:s3:::allowed-bucket/*"
+            }]
+        }"#;
+
+        seed_role(&auth, "lambda-exec", lambda_trust, role_policy);
+        seed_role(&auth, "aws-only-role", aws_only_trust, role_policy);
+        seed_role(&auth, "ec2-only-role", ec2_trust, role_policy);
+
+        // 1. Role trusting lambda.amazonaws.com succeeds and issues ASIA... credentials
+        let assumed = auth
+            .assume_role_as_service(
+                "lambda.amazonaws.com",
+                AssumeRoleRequest {
+                    role_arn: "arn:gamja:iam::root:role/lambda-exec",
+                    role_session_name: "my-fn-inv-1",
+                    duration_seconds: Some(900),
+                    ..AssumeRoleRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(assumed.credentials.access_key_id.starts_with("ASIA"));
+        assert_eq!(
+            assumed.assumed_role_arn,
+            "arn:gamja:sts::root:assumed-role/lambda-exec/my-fn-inv-1"
+        );
+
+        // 2. Roles NOT trusting lambda.amazonaws.com are strictly denied
+        for denied_role in [
+            "arn:gamja:iam::root:role/aws-only-role",
+            "arn:gamja:iam::root:role/ec2-only-role",
+        ] {
+            let err = auth
+                .assume_role_as_service(
+                    "lambda.amazonaws.com",
+                    AssumeRoleRequest {
+                        role_arn: denied_role,
+                        role_session_name: "my-fn-inv-1",
+                        duration_seconds: Some(900),
+                        ..AssumeRoleRequest::default()
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::Unauthorized),
+                "expected Unauthorized for {denied_role}, got {err:?}"
+            );
+        }
+
+        // 3. Issued ASIA... credentials resolve via signing_session and enforce Authorizer::authorize
+        let session = auth
+            .signing_session(&assumed.credentials.access_key_id)
+            .await
+            .unwrap()
+            .expect("issued service STS session must be stored and resolvable");
+        assert_eq!(session.chain_depth, 0);
+        let principal = session
+            .authz_principal
+            .as_ref()
+            .expect("STS session must carry authz_principal");
+
+        let allow_decision = auth
+            .authorizer()
+            .authorize(
+                principal,
+                &crate::authz::AuthzRequest::new(
+                    "s3:GetObject",
+                    "arn:gamja:s3:::allowed-bucket/item.json",
+                ),
+            )
+            .unwrap();
+        assert!(allow_decision.is_allow());
+
+        let deny_bucket = auth
+            .authorizer()
+            .authorize(
+                principal,
+                &crate::authz::AuthzRequest::new(
+                    "s3:GetObject",
+                    "arn:gamja:s3:::forbidden-bucket/secret.json",
+                ),
+            )
+            .unwrap();
+        assert!(!deny_bucket.is_allow());
+
+        let deny_action = auth
+            .authorizer()
+            .authorize(
+                principal,
+                &crate::authz::AuthzRequest::new(
+                    "s3:DeleteObject",
+                    "arn:gamja:s3:::allowed-bucket/item.json",
+                ),
+            )
+            .unwrap();
+        assert!(!deny_action.is_allow());
+
+        // 4. Session policy narrowing is respected
+        let narrow_policy = r#"{
+            "Version": "2012-10-17",
+            "Statement": [{
+                "Effect": "Allow",
+                "Action": "s3:GetObject",
+                "Resource": "arn:gamja:s3:::allowed-bucket/readonly/*"
+            }]
+        }"#;
+        let narrowed = auth
+            .assume_role_as_service(
+                "lambda.amazonaws.com",
+                AssumeRoleRequest {
+                    role_arn: "arn:gamja:iam::root:role/lambda-exec",
+                    role_session_name: "my-fn-narrow",
+                    duration_seconds: Some(900),
+                    policy_json: Some(narrow_policy),
+                    ..AssumeRoleRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        let narrow_session = auth
+            .signing_session(&narrowed.credentials.access_key_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let narrow_principal = narrow_session.authz_principal.as_ref().unwrap();
+        let session_policy = narrow_session.session_policy_json.as_deref();
+
+        let mut allow_narrow_req = crate::authz::AuthzRequest::new(
+            "s3:GetObject",
+            "arn:gamja:s3:::allowed-bucket/readonly/a.txt",
+        );
+        allow_narrow_req.session_policy_json = session_policy;
+        assert!(
+            auth.authorizer()
+                .authorize(narrow_principal, &allow_narrow_req)
+                .unwrap()
+                .is_allow()
+        );
+
+        let mut deny_narrow_req = crate::authz::AuthzRequest::new(
+            "s3:PutObject",
+            "arn:gamja:s3:::allowed-bucket/readonly/a.txt",
+        );
+        deny_narrow_req.session_policy_json = session_policy;
+        assert!(
+            !auth
+                .authorizer()
+                .authorize(narrow_principal, &deny_narrow_req)
+                .unwrap()
+                .is_allow()
         );
     }
 }

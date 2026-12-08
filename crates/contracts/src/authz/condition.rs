@@ -159,6 +159,7 @@ pub enum ConditionKey {
     StsExternalId,
     StsRoleSessionName,
     StsSourceIdentity,
+    IamPassedToService,
     OidcIssuerSub(String),
     OidcIssuerAud(String),
 }
@@ -245,6 +246,7 @@ fn parse_static_condition_key(raw: &str) -> Option<ConditionKey> {
         ("sts:externalid", ConditionKey::StsExternalId),
         ("sts:rolesessionname", ConditionKey::StsRoleSessionName),
         ("sts:sourceidentity", ConditionKey::StsSourceIdentity),
+        ("iam:passedtoservice", ConditionKey::IamPassedToService),
     ];
     TABLE
         .iter()
@@ -267,6 +269,7 @@ fn is_valid_issuer_host_path(hp: &str) -> bool {
         "dynamodb",
         "sts",
         "iam",
+        "lambda",
         "vector",
         "gamjavector",
         "registry",

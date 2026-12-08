@@ -262,6 +262,30 @@ fn validate_resource_by_service(service: &str, namespace: &str, resource: &str) 
                 return Err(Error::InvalidArgument("invalid RDS cluster ARN".into()));
             }
         }
+        "lambda" => {
+            let Some(tail) = resource.strip_prefix("function:") else {
+                return Err(Error::InvalidArgument(
+                    "Lambda ARN requires function:<name>[:<qualifier>]".into(),
+                ));
+            };
+            let (name, qualifier) = match tail.split_once(':') {
+                Some((n, q)) => (n, Some(q)),
+                None => (tail, None),
+            };
+            if name.is_empty() || name.contains('/') || has_unsafe_path_segments(name) {
+                return Err(Error::InvalidArgument("invalid Lambda function ARN".into()));
+            }
+            if let Some(q) = qualifier
+                && (q.is_empty()
+                    || q.contains(':')
+                    || q.contains('/')
+                    || has_unsafe_path_segments(q))
+            {
+                return Err(Error::InvalidArgument(
+                    "invalid Lambda function qualifier ARN".into(),
+                ));
+            }
+        }
         _ => {
             if resource.split('/').any(|seg| seg == "..") {
                 return Err(Error::InvalidArgument(

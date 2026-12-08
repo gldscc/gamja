@@ -56,6 +56,9 @@ spec:
           {{- if .Values.sqs.enabled }}
           - gw-sqs
           {{- end }}
+          {{- if .Values.lambda.enabled }}
+          - gw-lambda
+          {{- end }}
           {{- if .Values.rdb.enabled }}
           - gw-rdb
           {{- end }}

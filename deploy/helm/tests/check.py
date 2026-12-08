@@ -76,6 +76,7 @@ def validate_all_msa_configs(bin_dir: Path, docs):
         "gw-webdav.toml": "gamja-gw-webdav",
         "gw-table.toml": "gamja-gw-table",
         "gw-sqs.toml": "gamja-gw-sqs",
+        "gw-lambda.toml": "gamja-gw-lambda",
         "gw-rdb.toml": "gamja-gw-rdb",
         "id-vault.toml": "gamja-id",
     }
@@ -424,6 +425,7 @@ def main():
         "webdav": {"enabled": True},
         "table": {"enabled": True},
         "sqs": {"enabled": True},
+        "lambda": {"enabled": True, "enableIpv6Egress": True, "internalGatewayAccess": {"enabled": True}},
         "rdb": {"enabled": True},
         "idVault": {
             "enabled": True,
@@ -439,6 +441,7 @@ def main():
             "registryHost": "registry.example.com",
             "tableHost": "table.gamja.example.com",
             "sqsHost": "sqs.gamja.example.com",
+            "lambdaHost": "lambda.gamja.example.com",
             "rdbDataHost": "rds-data.gamja.example.com",
             "idVaultHost": "id.gamja.example.com",
             "tlsSecretName": "gamja-tls",
@@ -451,11 +454,19 @@ def main():
             "metricsCIDRs": ["10.240.99.0/24"],
         },
     })
+    lambda_egress = one(production, "NetworkPolicy", suffix="-gw-lambda-egress")["spec"]["egress"]
+    ipv6_blocks = [
+        peer["ipBlock"]
+        for rule in lambda_egress
+        for peer in rule.get("to", [])
+        if peer.get("ipBlock", {}).get("cidr") == "::/0"
+    ]
+    assert len(ipv6_blocks) == 1 and "2002::/16" in ipv6_blocks[0]["except"], ipv6_blocks
     check_agent_pod_security(production)
     assert set(config_map(production)) == {
-        "agent.toml", "console.toml", "gw-s3.toml", "gw-nfs.toml", "gw-registry.toml", "gw-webdav.toml", "gw-table.toml", "gw-sqs.toml", "gw-rdb.toml", "id-vault.toml",
+        "agent.toml", "console.toml", "gw-s3.toml", "gw-nfs.toml", "gw-registry.toml", "gw-webdav.toml", "gw-table.toml", "gw-sqs.toml", "gw-lambda.toml", "gw-rdb.toml", "id-vault.toml",
     }
-    for comp in ("console", "gw-s3", "gw-nfs", "gw-registry", "gw-webdav", "gw-table", "gw-sqs", "gw-rdb", "id-vault"):
+    for comp in ("console", "gw-s3", "gw-nfs", "gw-registry", "gw-webdav", "gw-table", "gw-sqs", "gw-lambda", "gw-rdb", "id-vault"):
         dep = one(production, "Deployment", suffix=f"-{comp}")["spec"]["template"]["spec"]
         assert_projected_k8s_sa_token(dep, f"test-gamja-{comp}")
         one(production, "Service", suffix=f"-{comp}")
@@ -467,7 +478,7 @@ def main():
         for path in rule["http"]["paths"]
     }
     assert backend_services == {
-        "test-gamja-console", "test-gamja-gw-s3", "test-gamja-gw-registry", "test-gamja-gw-webdav", "test-gamja-gw-table", "test-gamja-gw-sqs", "test-gamja-gw-rdb", "test-gamja-id-vault",
+        "test-gamja-console", "test-gamja-gw-s3", "test-gamja-gw-registry", "test-gamja-gw-webdav", "test-gamja-gw-table", "test-gamja-gw-sqs", "test-gamja-gw-lambda", "test-gamja-gw-rdb", "test-gamja-id-vault",
     }
     # Verify 2-Zone NetworkPolicy: agent-internal NEVER allows ingress-system!
     agent_np = one(production, "NetworkPolicy", suffix="-agent-internal")["spec"]
@@ -478,14 +489,14 @@ def main():
     assert agent_np["ingress"][0]["ports"] == [{"port": 7000, "protocol": "TCP"}]
     public_np = one(production, "NetworkPolicy", suffix="-public-http")["spec"]
     assert "id-vault" in public_np["podSelector"]["matchExpressions"][0]["values"]
-    assert {p["port"] for p in public_np["ingress"][0]["ports"]} == {8080, 9000, 5000, 8081, 8000, 8085, 8086, 8084}
+    assert {p["port"] for p in public_np["ingress"][0]["ports"]} == {8080, 9000, 5000, 8081, 8000, 8085, 8087, 8086, 8084}
     id_np = one(production, "NetworkPolicy", suffix="-id-vault")["spec"]
     id_egress_ports = {p["port"] for rule in id_np["egress"] for p in rule.get("ports", [])}
     assert {53, 443, 587, 465}.issubset(id_egress_ports)
     nfs_np = one(production, "NetworkPolicy", suffix="-gw-nfs")["spec"]
     assert nfs_np["ingress"][0]["ports"] == [{"port": 2049, "protocol": "TCP"}]
     validate_all_msa_configs(bin_dir, production)
-    for gw_toml in ("gw-s3.toml", "gw-nfs.toml", "gw-registry.toml", "gw-webdav.toml", "gw-table.toml", "gw-sqs.toml", "gw-rdb.toml"):
+    for gw_toml in ("gw-s3.toml", "gw-nfs.toml", "gw-registry.toml", "gw-webdav.toml", "gw-table.toml", "gw-sqs.toml", "gw-lambda.toml", "gw-rdb.toml"):
         gw_cfg = tomllib.loads(config_map(production)[gw_toml])
         assert gw_cfg["authz"] == {
             "bootstrap_file": "/etc/gamja/authz/bootstrap.json",
@@ -594,12 +605,25 @@ def main():
             invalid.append({proto: {field: val}})
     for bad in invalid:
         render(bad, ok=False)
+    assert "lambda.enabled requires networkPolicy.enabled=true" in render({"lambda": {"enabled": True}}, ok=False)
+    lambda_values = {"networkPolicy": {"enabled": True}, "lambda": {"enabled": True}}
+    lambda_values["lambda"]["maxBlockingWorkers"] = 4
+    assert "lambda.runtime.maxIsolates must be less than lambda.maxBlockingWorkers" in render(lambda_values, ok=False)
+    del lambda_values["lambda"]["maxBlockingWorkers"]
+    for memory in ("2.2Gi", "2248Mi", "2358M", "2.358G"):
+        lambda_values["lambda"]["resources"] = {"limits": {"memory": memory}}
+        render(lambda_values)
+    lambda_values["lambda"]["resources"] = {"limits": {"memory": "1024Mi"}}
+    assert "lambda.resources.limits.memory must be at least 2248 MiB" in render(lambda_values, ok=False)
+    lambda_values["lambda"]["resources"] = {"limits": {"memory": "2248Mi"}}
+    lambda_values["lambda"]["runtime"] = {"codeCacheBytes": 67108865}
+    assert "lambda.resources.limits.memory must be at least 2249 MiB" in render(lambda_values, ok=False)
     render({"agent": {"replicaCount": 2}}, ok=False, extra=("--skip-schema-validation",))
     render({}, ok=False, extra=("--kube-version", "1.28.0"))
     render({"formatJob": {"enabled": True}}, ok=False, extra=("--show-only", "templates/format-job.yaml"))
 
     csi_rejections = check_csi_chart(bin_dir)
-    total_rejections = ctrl_rejections + len(invalid) + 3 + csi_rejections
+    total_rejections = ctrl_rejections + len(invalid) + 6 + csi_rejections
     print(
         f"Helm deploy/controller, deploy/helm (MSA) & charts/csi passed lint, render, real binary "
         f"check-config, and {total_rejections} rejection cases; no cluster mutation."
