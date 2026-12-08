@@ -302,3 +302,126 @@ fn control_sync_retries_failed_dirty_domain_without_touching_clean_domains() {
     assert_eq!(counts.policy.load(Ordering::Acquire), 0);
     assert_eq!(counts.quota.load(Ordering::Acquire), 0);
 }
+
+#[test]
+fn heartbeat_and_control_sync_deterministic_jitter_schedules_run_and_stop_cleanly() {
+    use model::{DEFAULT_JITTER_BPS, JitterSchedule};
+
+    let all_synced = ControlSyncInit {
+        topology: true,
+        limits: true,
+        policy: true,
+        quota: true,
+        shield: true,
+    };
+    let mailbox = Arc::new(ControlSyncMailbox::new(
+        ControlDomainRevisions::default(),
+        all_synced,
+    ));
+    let counts = Arc::new(SyncCounts::default());
+    let fail_shield = Arc::new(AtomicBool::new(true));
+    let done_gate = Arc::new(Gate::default());
+    let hb_ticks = Arc::new(AtomicUsize::new(0));
+    let hb_reached = Arc::new(Gate::default());
+    let revs = Arc::new(Mutex::new(ControlDomainRevisions {
+        shield: 3,
+        ..Default::default()
+    }));
+
+    let supervisor = TaskSupervisor::new();
+    let sync_signal = ShutdownSignal::new();
+    let sync_ctx = ControlSyncLoopContext {
+        backend: MockSyncBackend {
+            counts: Arc::clone(&counts),
+            block_policy_started: None,
+            block_policy_release: None,
+            fail_shield: Arc::clone(&fail_shield),
+            done_gate: Arc::clone(&done_gate),
+            expected_policy_calls: usize::MAX,
+        },
+        mailbox: Arc::clone(&mailbox),
+        initial_applied: ControlDomainRevisions::default(),
+        retry_interval: Duration::from_millis(10),
+        fallback_interval: Duration::from_secs(30),
+    };
+    let retry_sched = JitterSchedule::from_seed(Duration::from_millis(10), DEFAULT_JITTER_BPS, 23);
+    let fallback_sched = JitterSchedule::from_seed(Duration::from_secs(30), DEFAULT_JITTER_BPS, 29);
+    supervisor
+        .spawn_with_signal("test-jitter-sync", sync_signal.clone(), move |sig| {
+            control_sync_loop_with_schedules(sync_ctx, retry_sched, fallback_sched, sig);
+            Ok(())
+        })
+        .unwrap();
+
+    let hb_ctx = HeartbeatLoopContext {
+        client: MockHeartbeatClient {
+            revs: Arc::clone(&revs),
+            ticks: Arc::clone(&hb_ticks),
+            reached_ticks: Arc::clone(&hb_reached),
+            target_ticks: 3,
+        },
+        mailbox: Arc::clone(&mailbox),
+        sync_signal: sync_signal.clone(),
+        interval: Duration::from_millis(10),
+    };
+    let hb_sched = JitterSchedule::from_seed(Duration::from_millis(10), DEFAULT_JITTER_BPS, 19);
+    supervisor
+        .spawn_with_signal("test-jitter-hb", ShutdownSignal::new(), move |sig| {
+            super::super::heartbeat_loop_with_schedule(hb_ctx, hb_sched, sig);
+            Ok(())
+        })
+        .unwrap();
+
+    assert!(hb_reached.wait(Duration::from_secs(2)));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while counts.shield.load(Ordering::Acquire) == 0 && Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+    assert!(counts.shield.load(Ordering::Acquire) >= 1);
+    fail_shield.store(false, Ordering::Release);
+    assert!(done_gate.wait(Duration::from_secs(2)));
+
+    let t0 = Instant::now();
+    supervisor.shutdown().unwrap();
+    assert!(t0.elapsed() < Duration::from_secs(1));
+    assert!(hb_ticks.load(Ordering::Acquire) >= 3);
+}
+
+#[test]
+fn heartbeat_wait_stays_within_deadline_for_tight_controller_failover_grace() {
+    use model::{DEFAULT_JITTER_BPS, JitterSchedule};
+
+    let heartbeat_interval = Duration::from_millis(5_000);
+    // Between the bounded max wait (5,000 ms) and the old +20% max wait (6,000 ms).
+    let controller_failover_grace = Duration::from_millis(5_500);
+
+    let mut unbounded = JitterSchedule::from_seed(heartbeat_interval, DEFAULT_JITTER_BPS, 77);
+    assert!(
+        (0..256).any(|_| unbounded.next_interval() > controller_failover_grace),
+        "unbounded ±20% jitter exceeds the 5,500 ms controller failover grace"
+    );
+
+    let mut distinct = std::collections::BTreeSet::new();
+    for seed in 1..=8 {
+        let mut schedule = JitterSchedule::from_seed(heartbeat_interval, DEFAULT_JITTER_BPS, seed);
+        let mut first_wait = true;
+        let phase = super::super::next_heartbeat_wait(&mut schedule, &mut first_wait);
+        assert!(!first_wait);
+        assert!(phase < heartbeat_interval);
+        assert!(phase < controller_failover_grace);
+
+        for _ in 0..64 {
+            let wait = super::super::next_heartbeat_wait(&mut schedule, &mut first_wait);
+            assert!(
+                (Duration::from_millis(4_000)..=heartbeat_interval).contains(&wait),
+                "steady-state heartbeat wait {wait:?} escaped [4s, 5s]"
+            );
+            assert!(
+                wait <= controller_failover_grace,
+                "steady-state heartbeat wait {wait:?} exceeded controller grace {controller_failover_grace:?}"
+            );
+            distinct.insert(wait);
+        }
+    }
+    assert!(distinct.len() > 32);
+}

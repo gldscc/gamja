@@ -4,7 +4,7 @@
 //! interruptible `Condvar` (and async `Notify`) waits, deterministic LIFO teardown,
 //! idempotent `shutdown()` / `Drop`, and panic/error observability.
 
-use model::{Error, Result};
+use model::{Error, JitterSchedule, Result};
 use parking_lot::{Condvar, Mutex};
 use std::{
     sync::{
@@ -276,9 +276,16 @@ impl SupervisedWorker {
 
     /// Spawn a periodic tick worker that sleeps up to `interval` on [`ShutdownSignal`]
     /// and logs transient tick errors without aborting the loop until shutdown.
-    pub fn spawn_periodic<F>(
+    pub fn spawn_periodic<F>(name: impl Into<String>, interval: Duration, tick: F) -> Result<Self>
+    where
+        F: FnMut() -> Result<()> + Send + 'static,
+    {
+        Self::spawn_periodic_with_schedule(name, JitterSchedule::new_default(interval), tick)
+    }
+
+    fn spawn_periodic_with_schedule<F>(
         name: impl Into<String>,
-        interval: Duration,
+        mut schedule: JitterSchedule,
         mut tick: F,
     ) -> Result<Self>
     where
@@ -287,7 +294,9 @@ impl SupervisedWorker {
         let name = name.into();
         let log_name = name.clone();
         Self::spawn(name, move |signal| {
-            while signal.wait_interval(interval) {
+            let mut next_wait = schedule.initial_phase();
+            while signal.wait_interval(next_wait) {
+                next_wait = schedule.next_interval();
                 if let Err(err) = tick() {
                     model::log::warn(
                         "gamja",
@@ -573,5 +582,42 @@ mod tests {
         let fail =
             SupervisedWorker::spawn("err", |_| Err(Error::InvalidArgument("bad".into()))).unwrap();
         assert!(matches!(fail.shutdown(), Err(Error::InvalidArgument(_))) && fail.has_failed());
+    }
+
+    #[test]
+    fn spawn_periodic_uses_deterministic_jitter_schedule_and_stops_cleanly() {
+        let ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ticks_ref = Arc::clone(&ticks);
+        let schedule =
+            JitterSchedule::from_seed(Duration::from_millis(15), model::DEFAULT_JITTER_BPS, 11);
+        let worker = SupervisedWorker::spawn_periodic_with_schedule(
+            "jitter-periodic",
+            schedule,
+            move || {
+                let n = ticks_ref.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 2 {
+                    return Err(Error::InvalidArgument("transient".into()));
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while ticks.load(Ordering::SeqCst) < 3 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            ticks.load(Ordering::SeqCst) >= 3,
+            "expected at least 3 jittered periodic ticks"
+        );
+        worker.shutdown().unwrap();
+
+        let t0 = Instant::now();
+        let long =
+            SupervisedWorker::spawn_periodic("long-jitter", Duration::from_secs(60), || Ok(()))
+                .unwrap();
+        long.shutdown().unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(1));
     }
 }

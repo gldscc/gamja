@@ -16,6 +16,7 @@ pub mod fs;
 pub mod hash;
 pub mod hex;
 pub mod io;
+pub mod jitter;
 pub mod lock_order;
 pub mod log;
 pub mod object;
@@ -38,6 +39,7 @@ pub use hash::{
     FxIntHasher, IntHashMap, IntHashSet, int_hash_map_with_capacity, int_hash_set_with_capacity,
     splitmix64,
 };
+pub use jitter::{DEFAULT_JITTER_BPS, JitterSchedule};
 pub use lock_order::{
     LockDomain, OrderedMutex, OrderedMutexGuard, OrderedRwLock, OrderedRwLockReadGuard,
     OrderedRwLockWriteGuard,

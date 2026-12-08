@@ -14,7 +14,7 @@ use crate::catalog::Catalog;
 use arc_swap::ArcSwap;
 use contracts::{ObjectService, ops::IlmPolicy};
 use gateway_kit::ShutdownSignal;
-use model::{DatasetId, ObjectVersion, Result, cache::ShardedCache, time::now_ms};
+use model::{DatasetId, JitterSchedule, ObjectVersion, Result, cache::ShardedCache, time::now_ms};
 use pool::MicroStoreRouter;
 use std::{
     collections::BTreeSet,
@@ -242,7 +242,10 @@ pub(crate) fn ilm_worker_loop(
     interval: Duration,
     signal: ShutdownSignal,
 ) {
-    while signal.wait_interval(interval) {
+    let mut schedule = JitterSchedule::new_default(interval);
+    let mut next_wait = schedule.initial_phase();
+    while signal.wait_interval(next_wait) {
+        next_wait = schedule.next_interval();
         if signal.is_stopped() {
             break;
         }

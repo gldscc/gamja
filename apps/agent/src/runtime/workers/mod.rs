@@ -22,7 +22,7 @@ use contracts::{
     controller::{HeartbeatReply, WatchTopologyDeltaRequest},
 };
 use gateway_kit::{ShutdownSignal, TaskSupervisor};
-use model::{DatasetId, Result};
+use model::{DatasetId, JitterSchedule, Result};
 use pki::now_ms;
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use transport::{ControllerClient, control::GroupPromotionResult, control::PromotionAuditRequest};
@@ -37,6 +37,7 @@ pub(super) fn epoch_watch_loop(
 ) {
     let mut last_revision = 0u64;
     let mut last_handled_epoch = 0u64;
+    let mut retry_schedule = JitterSchedule::new_default(Duration::from_millis(250));
     while !signal.is_stopped() {
         let req = WatchTopologyDeltaRequest {
             since_revision: last_revision,
@@ -45,7 +46,7 @@ pub(super) fn epoch_watch_loop(
             snapshot_cursor: None,
         };
         let Ok(reply) = controller.watch_topology_delta(&req) else {
-            if !signal.wait_interval(Duration::from_millis(250)) {
+            if !signal.wait_interval(retry_schedule.next_interval()) {
                 break;
             }
             continue;
@@ -192,7 +193,19 @@ struct HeartbeatLoopContext<C: HeartbeatClient> {
 /// Pure-liveness heartbeat loop: sends heartbeats, applies in-memory `desired_state`,
 /// and publishes domain revisions to `ControlSyncMailbox` without ever blocking on sync RPCs.
 fn heartbeat_loop<C: HeartbeatClient>(ctx: HeartbeatLoopContext<C>, signal: ShutdownSignal) {
-    while signal.wait_interval(ctx.interval) {
+    let schedule = JitterSchedule::new_default(ctx.interval);
+    heartbeat_loop_with_schedule(ctx, schedule, signal);
+}
+
+fn heartbeat_loop_with_schedule<C: HeartbeatClient>(
+    ctx: HeartbeatLoopContext<C>,
+    mut schedule: JitterSchedule,
+    signal: ShutdownSignal,
+) {
+    let mut first_wait = true;
+    let mut next_wait = next_heartbeat_wait(&mut schedule, &mut first_wait);
+    while signal.wait_interval(next_wait) {
+        next_wait = next_heartbeat_wait(&mut schedule, &mut first_wait);
         if signal.is_stopped() {
             break;
         }
@@ -205,6 +218,18 @@ fn heartbeat_loop<C: HeartbeatClient>(ctx: HeartbeatLoopContext<C>, signal: Shut
         if ctx.mailbox.publish(reply.domain_revisions) {
             ctx.sync_signal.wake();
         }
+    }
+}
+
+pub(super) fn next_heartbeat_wait(
+    schedule: &mut JitterSchedule,
+    first_wait: &mut bool,
+) -> Duration {
+    if *first_wait {
+        *first_wait = false;
+        schedule.initial_phase()
+    } else {
+        schedule.next_bounded_interval()
     }
 }
 
@@ -224,7 +249,10 @@ pub(super) fn maintenance_loop(
     let mut share_cursors: BTreeMap<u32, Option<u64>> = BTreeMap::new();
     let mut root_cursor: Option<u64> = None;
     let mut idx = 0usize;
-    while signal.wait_interval(Duration::from_secs(1)) {
+    let mut schedule = JitterSchedule::new_default(Duration::from_secs(1));
+    let mut next_wait = schedule.initial_phase();
+    while signal.wait_interval(next_wait) {
+        next_wait = schedule.next_interval();
         let _ = catalog.retire_step();
         if let Ok(shares) = catalog.containers(ContainerKind::Share) {
             share_cursors.retain(|slot, _| shares.iter().any(|c| c.slot == *slot));
