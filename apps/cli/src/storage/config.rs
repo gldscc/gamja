@@ -4,7 +4,10 @@ use crate::decode_hex;
 use contracts::validation::MAX_CONFIG_BYTES;
 use model::{Error, Result};
 use serde::Deserialize;
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+};
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -52,16 +55,17 @@ impl DeviceConfig {
         Ok(cfg)
     }
 
-    pub(super) fn all_join_candidates(&self) -> Vec<PathBuf> {
-        let mut out = self.join_candidates.clone();
-        if let Some(console) = &self.console {
-            for c in &console.join_candidates {
-                if !out.contains(c) {
-                    out.push(c.clone());
-                }
-            }
-        }
-        out
+    pub(super) fn inspection_paths(&self) -> Vec<PathBuf> {
+        // Preserve configured device entries, including repetitions, for inspection.
+        let mut paths = self.devices.clone();
+        let mut seen: HashSet<_> = self.devices.iter().collect();
+        let candidates = self.join_candidates.iter().chain(
+            self.console
+                .iter()
+                .flat_map(|section| &section.join_candidates),
+        );
+        paths.extend(candidates.filter(|&path| seen.insert(path)).cloned());
+        paths
     }
 
     pub(super) fn expected_group(&self) -> Result<Option<[u8; 16]>> {
@@ -95,5 +99,47 @@ join_candidates = ["disk1.img"]
         .unwrap();
         assert_eq!(valid.devices, vec![PathBuf::from("disk0.img")]);
         assert!(toml::from_str::<DeviceConfig>("devices = [\"disk0.img\"]\nextra = 1\n").is_err());
+    }
+
+    #[test]
+    fn inspection_paths_keep_first_seen_join_candidates() {
+        let config: DeviceConfig = toml::from_str(
+            r#"
+devices = ["member-b.img", "member-a.img", "member-b.img"]
+join_candidates = ["top-b.img", "member-a.img", "top-b.img", "top-a.img"]
+
+[console]
+join_candidates = ["console-b.img", "top-b.img", "member-b.img", "console-a.img", "console-b.img"]
+"#,
+        )
+        .unwrap();
+        let expected = [
+            "member-b.img",
+            "member-a.img",
+            "member-b.img",
+            "top-b.img",
+            "top-a.img",
+            "console-b.img",
+            "console-a.img",
+        ]
+        .map(PathBuf::from);
+        assert_eq!(config.inspection_paths(), expected);
+    }
+
+    #[test]
+    fn inspection_paths_keep_order_with_many_candidates() {
+        let expected: Vec<_> = (0..4096)
+            .rev()
+            .map(|i| PathBuf::from(format!("disk-{i:04}.img")))
+            .collect();
+        let config = DeviceConfig {
+            devices: expected[..1].to_vec(),
+            join_candidates: expected[1..2048].to_vec(),
+            console: Some(DeviceConsoleSection {
+                join_candidates: expected.clone(),
+            }),
+            ..DeviceConfig::default()
+        };
+        assert_eq!(config.inspection_paths(), expected);
     }
 }
