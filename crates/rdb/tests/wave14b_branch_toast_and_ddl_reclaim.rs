@@ -85,6 +85,8 @@ impl PlatformTableEnsurePort for LocalEnsure {
 struct CompactingCountingSlab {
     live: Mutex<BTreeMap<u32, (Bytes, usize)>>,
     dead: Mutex<BTreeMap<u32, Bytes>>,
+    applied_tokens: Mutex<std::collections::HashSet<[u8; 32]>>,
+    fail_idempotent: std::sync::atomic::AtomicBool,
     next_off: Mutex<u32>,
 }
 
@@ -162,6 +164,29 @@ impl SlabPort for CompactingCountingSlab {
             {
                 self.dead.lock().insert(ptr.byte_offset, bytes);
             }
+        }
+        Ok(())
+    }
+
+    fn release_idempotent_batch(&self, items: &[([u8; 32], ExtentPtr)]) -> Result<()> {
+        if self
+            .fail_idempotent
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(Error::OutcomeUnknown(
+                "injected crash before draining RDB release intents".into(),
+            ));
+        }
+        let mut tokens = self.applied_tokens.lock();
+        let mut to_release = Vec::new();
+        for &(tok, ptr) in items {
+            if tokens.insert(tok) {
+                to_release.push(ptr);
+            }
+        }
+        drop(tokens);
+        for ptr in to_release {
+            self.release(&ptr)?;
         }
         Ok(())
     }
@@ -834,4 +859,95 @@ async fn rdb_extent_root_visitor_traces_all_live_extents_and_tx_rollback_leaks_z
         live_before_abort,
         "ROLLBACK must release 100% of staged TOAST extents via StagedExtents RAII guard"
     );
+}
+
+#[tokio::test]
+async fn interrupted_rdb_branch_cleanup_recovers_durable_release_intents() {
+    let f = MultiShardFixture::new();
+    let main_sess = MultiShardFixture::session("postgres");
+
+    f.engine
+        .execute_statement(
+            &main_sess,
+            "CREATE TABLE docs (id INT PRIMARY KEY, body TEXT NOT NULL)",
+            &[],
+        )
+        .await
+        .unwrap();
+    let payload = toast_payload("durable-intent-rdb", 8192);
+    f.engine
+        .execute_statement(
+            &main_sess,
+            &format!("INSERT INTO docs (id, body) VALUES (1, '{payload}')"),
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(f.slab.live_refs(), 1);
+
+    f.engine
+        .execute_statement(&main_sess, "CREATE DATABASE feat TEMPLATE postgres", &[])
+        .await
+        .unwrap();
+    let feat_sess = MultiShardFixture::session("feat");
+    let branch_payload = toast_payload("branch-only-toast", 8192);
+    f.engine
+        .execute_statement(
+            &feat_sess,
+            &format!("INSERT INTO docs (id, body) VALUES (2, '{branch_payload}')"),
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(f.slab.live_refs(), 2);
+
+    // Inject crash after KV deletion commits during `DROP DATABASE feat` (before slab release drains).
+    f.slab
+        .fail_idempotent
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let drop_res = f
+        .engine
+        .execute_statement(&main_sess, "DROP DATABASE feat", &[])
+        .await;
+    assert!(
+        drop_res.is_err(),
+        "DROP DATABASE must surface injected slab release fault"
+    );
+    // Branch-only TOAST ref is still held until recovery drains durable release intents.
+    assert_eq!(f.slab.live_refs(), 2);
+
+    // Recover after restart: clear fault and drain intents across all 4 shards.
+    f.slab
+        .fail_idempotent
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let mut drained = 0usize;
+    for store in f.router.all_stores() {
+        drained +=
+            rdb::storage::branch_io::drain_rdb_release_intents(&store, f.slab.as_ref()).unwrap();
+        assert_eq!(
+            rdb::storage::branch_io::drain_rdb_release_intents(&store, f.slab.as_ref()).unwrap(),
+            0
+        );
+    }
+    assert_eq!(drained, 1);
+    assert_eq!(
+        f.slab.live_refs(),
+        1,
+        "recovered branch cleanup must release exact 1 branch-only TOAST ref"
+    );
+    for store in f.router.all_stores() {
+        assert!(
+            store
+                .snapshot()
+                .unwrap()
+                .scan_prefix(
+                    contracts::slab::release_intent::RELEASE_INTENT_PREFIX,
+                    None,
+                    16,
+                )
+                .unwrap()
+                .entries
+                .is_empty()
+        );
+    }
 }

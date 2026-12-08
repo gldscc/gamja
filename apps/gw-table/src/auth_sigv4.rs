@@ -149,7 +149,7 @@ impl SigV4Verifier {
                     &lctx.table,
                     lctx.body.as_ref(),
                     lctx.executor.as_ref(),
-                );
+                )?;
             }
             Ok(LazyResourceContext {
                 leading_keys,

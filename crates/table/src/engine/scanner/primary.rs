@@ -26,7 +26,7 @@ pub(crate) fn primary_query_start_after(
         return Ok(None);
     };
     validate_key_against_schema(k, key_schema)?;
-    if &k.pk != pk {
+    if !k.pk.eq_canonical(pk)? {
         return Err(Error::InvalidArgument(
             "exclusive_start_key partition key mismatches KeyCondition".into(),
         ));

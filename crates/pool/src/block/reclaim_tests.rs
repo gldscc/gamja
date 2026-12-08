@@ -32,6 +32,8 @@ const ATTACHMENT: Attachment = Attachment {
 struct RefCountingSlab {
     inner: Arc<dyn SlabPort>,
     live: AtomicI64,
+    applied_tokens: parking_lot::Mutex<std::collections::HashSet<[u8; 32]>>,
+    fail_idempotent: std::sync::atomic::AtomicBool,
 }
 
 impl RefCountingSlab {
@@ -84,6 +86,23 @@ impl SlabPort for RefCountingSlab {
     fn release_batch(&self, ptrs: &[ExtentPtr]) -> Result<()> {
         self.inner.release_batch(ptrs)?;
         self.live.fetch_sub(ptrs.len() as i64, Ordering::SeqCst);
+        Ok(())
+    }
+    fn release_idempotent_batch(&self, items: &[([u8; 32], ExtentPtr)]) -> Result<()> {
+        if self.fail_idempotent.load(Ordering::SeqCst) {
+            return Err(model::Error::OutcomeUnknown(
+                "injected crash before draining block delete release intents".into(),
+            ));
+        }
+        self.inner.release_idempotent_batch(items)?;
+        let mut seen = self.applied_tokens.lock();
+        let mut applied_here = 0i64;
+        for &(tok, _) in items {
+            if seen.insert(tok) {
+                applied_here += 1;
+            }
+        }
+        self.live.fetch_sub(applied_here, Ordering::SeqCst);
         Ok(())
     }
     fn compact(&self) -> Result<CompactReport> {
@@ -156,6 +175,8 @@ fn open_pool(dir: &tempfile::TempDir) -> Result<(Pool, Arc<RefCountingSlab>)> {
     let slab = Arc::new(RefCountingSlab {
         inner: super::tier::test_slab_port_for_store(&pool.raw_store()),
         live: AtomicI64::new(0),
+        applied_tokens: parking_lot::Mutex::new(std::collections::HashSet::new()),
+        fail_idempotent: std::sync::atomic::AtomicBool::new(false),
     });
     Ok((pool, slab))
 }
@@ -204,5 +225,61 @@ fn volume_scoped_branch_retains_only_its_own_cold_extents() -> Result<()> {
         assert_eq!(scope_keys(&pool, stripe as u32)?, 0);
     }
     assert_eq!(slab.live(), FRAMES_PER_VOLUME as i64);
+    Ok(())
+}
+
+#[test]
+fn interrupted_block_delete_recovers_durable_release_intents() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (pool, slab) = open_pool(&dir)?;
+    let owners = tiered_stripes(&pool, &slab)?;
+    assert_eq!(slab.live(), i64::from(STRIPES) * FRAMES_PER_VOLUME as i64);
+
+    // Inject a crash right after KV sector deletion commits and before slab release drains.
+    slab.fail_idempotent.store(true, Ordering::SeqCst);
+    let err = BlockAdmin::delete(&owners[0], volume(0), EPOCH)
+        .expect_err("injected release fault must surface");
+    assert!(matches!(err, model::Error::OutcomeUnknown(_)));
+
+    // Durable release intent key must remain persisted in volume::Store.
+    let intent_count = pool
+        .raw_store()
+        .snapshot()?
+        .scan_prefix(
+            contracts::slab::release_intent::RELEASE_INTENT_PREFIX,
+            None,
+            64,
+        )?
+        .entries
+        .len();
+    assert!(
+        intent_count > 0,
+        "durable release intents must persist after interrupted delete"
+    );
+
+    // Recover after restart: clear fault and drain pending release intents (twice for idempotency).
+    slab.fail_idempotent.store(false, Ordering::SeqCst);
+    let released = owners[0].drain_pending_release_intents()?;
+    assert!(released > 0);
+    assert_eq!(owners[0].drain_pending_release_intents()?, 0);
+
+    // Complete remaining deletes and verify exact 0 leaked refcounts and 0 leftover intents.
+    for (stripe, owner) in owners.iter().enumerate() {
+        BlockAdmin::delete(owner, volume(stripe as u32), EPOCH)?;
+        assert_eq!(scope_keys(&pool, stripe as u32)?, 0);
+    }
+    assert_eq!(slab.live(), 0, "0 leaked cold SlabPort refcounts");
+    assert!(
+        pool.raw_store()
+            .snapshot()?
+            .scan_prefix(
+                contracts::slab::release_intent::RELEASE_INTENT_PREFIX,
+                None,
+                16,
+            )?
+            .entries
+            .is_empty(),
+        "0 leftover durable release intent keys"
+    );
     Ok(())
 }

@@ -15,6 +15,7 @@ mod batch;
 pub mod block_transport;
 pub mod cache;
 pub mod cas;
+mod cas_restore;
 pub mod codec;
 mod compaction;
 mod degrade;
@@ -32,8 +33,13 @@ pub mod topology;
 pub mod transport;
 mod wal;
 mod wal_codec;
+mod wal_replay;
 pub mod writer;
 
+#[cfg(test)]
+mod durability_tests;
+#[cfg(test)]
+mod publication_tests;
 #[cfg(test)]
 mod tests;
 

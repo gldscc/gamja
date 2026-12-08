@@ -21,6 +21,10 @@ use std::{
 
 impl SlabFabric {
     pub(super) fn compact_slabs_inner(&self) -> Result<CompactReport> {
+        // Replay any physical shard deletes queued before a previous crash even when no new
+        // slabs qualify for compaction.
+        self.drain_pending_shard_deletes()?;
+
         let active_slab = {
             let mut packer = self.packer.lock();
             let active = packer.active_slab_id();
@@ -210,29 +214,80 @@ impl SlabFabric {
             &mut relocated_bytes,
         )?;
 
-        for (old_ptr, new_ptr) in &relocations {
-            self.cas.commit_relocated(old_ptr, *new_ptr)?;
-        }
-        report.relocated_extents += relocations.len();
-
-        if let Some(loc) = self.directory.remove_slab(old_slab_id) {
-            for shard in &loc.shards {
-                self.transport
-                    .delete_shard(ReplicaId(shard.replica), old_slab_id, shard.index)?;
+        if let Some(wal) = &self.wal {
+            self.checkpoint_wal_if_needed()?;
+            wal.apply_compaction_commit(
+                &self.directory,
+                &self.cas,
+                &self.pending_deletes,
+                &new_stripes,
+                &relocations,
+                old_slab_id,
+            )?;
+            self.checkpoint_wal_if_needed()?;
+        } else {
+            for rec in &new_stripes {
+                self.directory.insert_arc(Arc::clone(rec));
+                self.cas
+                    .register_slab_bytes(rec.header.slab_id, u64::from(rec.header.payload_bytes));
             }
+            for (old_ptr, new_ptr) in &relocations {
+                self.cas.commit_relocated(old_ptr, *new_ptr)?;
+            }
+            if let Some(loc) = self.directory.remove_slab(old_slab_id) {
+                self.pending_deletes.lock().insert(old_slab_id, loc);
+            }
+            self.cas.mark_slab_retired(old_slab_id);
         }
         self.slab_plans.lock().remove(&old_slab_id);
         self.prune_retired_slab(old_slab_id);
-        self.cas.mark_slab_retired(old_slab_id);
-        if let Some(wal) = &self.wal {
-            wal.record_compaction_commit(&new_stripes, &relocations, old_slab_id)?;
-            self.checkpoint_wal_if_needed()?;
-        }
+        report.relocated_extents += relocations.len();
+
+        // Physical shard unlinks execute strictly AFTER durable MetaWal commit and are replayed
+        // idempotently on restart if interrupted.
+        self.drain_pending_shard_deletes()?;
+
         report.compacted_slabs += 1;
         report.reclaimed_bytes = report
             .reclaimed_bytes
             .saturating_add(old_total.saturating_sub(relocated_bytes));
         Ok(())
+    }
+
+    /// Idempotently unlink all physical slab shards recorded in the durable pending-delete queue,
+    /// persisting `CompleteDeleteSlab` to `MetaWal` after every shard of a slab is deleted.
+    pub fn drain_pending_shard_deletes(&self) -> Result<usize> {
+        let pending: Vec<(SlabId, Arc<contracts::slab::SlabLoc>)> = self
+            .pending_deletes
+            .lock()
+            .iter()
+            .map(|(&id, loc)| (id, Arc::clone(loc)))
+            .collect();
+        let mut completed = 0usize;
+        for (slab_id, loc) in pending {
+            for shard in &loc.shards {
+                match self
+                    .transport
+                    .delete_shard(ReplicaId(shard.replica), slab_id, shard.index)
+                {
+                    Ok(()) | Err(Error::NotFound) => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            if let Some(wal) = &self.wal {
+                wal.apply_complete_delete_slab(&self.pending_deletes, slab_id)?;
+                self.checkpoint_wal_if_needed()?;
+            } else {
+                self.pending_deletes.lock().remove(&slab_id);
+            }
+            completed += 1;
+        }
+        Ok(completed)
+    }
+
+    /// Count of slabs currently queued for physical shard deletion after compaction commit.
+    pub fn pending_shard_delete_count(&self) -> usize {
+        self.pending_deletes.lock().len()
     }
 
     fn flush_compaction_stripes(
@@ -251,7 +306,7 @@ impl SlabFabric {
             let plan = self.ensure_plan_for_slab(packed.header.slab_id)?;
             batch.push((packed, plan));
         }
-        let outcome = write_packed_stripes_batch(batch, epoch, &self.transport, &self.directory);
+        let outcome = write_packed_stripes_batch(batch, epoch, &self.transport);
         let mut new_stripes = Vec::with_capacity(outcome.committed.len() + outcome.failures.len());
         for (record, extents, _) in outcome.committed {
             self.collect_compaction_record(
@@ -286,10 +341,6 @@ impl SlabFabric {
         relocated_bytes: &mut u64,
         new_stripes: &mut Vec<Arc<StripeRecord>>,
     ) -> Result<()> {
-        self.cas.register_slab_bytes(
-            record.header.slab_id,
-            u64::from(record.header.payload_bytes),
-        );
         for new_ptr in extents {
             let old_ptr = old_by_cid
                 .get(&new_ptr.content_id)

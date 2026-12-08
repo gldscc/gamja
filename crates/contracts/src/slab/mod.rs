@@ -13,6 +13,7 @@ use std::{fmt, io::Write};
 
 pub mod guard;
 mod port;
+pub mod release_intent;
 pub mod roots;
 
 pub use guard::{ScopedSlabWrite, StagedExtents};

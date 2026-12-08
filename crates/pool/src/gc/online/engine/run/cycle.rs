@@ -57,6 +57,12 @@ impl OnlineGcEngine {
         let mut tier = AdaptiveThresholdTier::for_disk_usage_pct(initial_usage);
         self.update_pressure_state(initial_usage, tier);
 
+        if !request.dry_run
+            && let Some(blob) = &self.blob
+        {
+            let _ = crate::gc::drain_slab_release_intents(&self.store, blob.slab().as_ref())?;
+        }
+
         let (mut reclaimed_segments_total, mut reclaimed_bytes_total, mut expired_this_run) =
             self.pre_mark_reclaim(request.dry_run, initial_usage)?;
 
