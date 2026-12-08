@@ -113,7 +113,7 @@ impl HttpChunkEmbedder {
         scrub_secret_with(&self.api_key, msg)
     }
 
-    fn post_json(&self, body: Vec<u8>) -> Result<Vec<u8>> {
+    fn post_json(&self, body: Vec<u8>) -> Result<Bytes> {
         let mut req = HttpRequest::post(&self.endpoint_url)
             .header("Content-Type", "application/json")
             .map_err(|e| Error::Backend(e.to_string().into()))?
@@ -156,7 +156,7 @@ impl HttpChunkEmbedder {
                 .into(),
             ));
         }
-        Ok(resp.body.to_vec())
+        Ok(resp.body)
     }
 }
 

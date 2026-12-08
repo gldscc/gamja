@@ -55,6 +55,52 @@ fn reply_json(s: &mut std::net::TcpStream, json: &str, close: bool) {
 }
 
 #[test]
+fn openai_embedder_checks_response_size_and_json() -> Result<()> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let srv = std::thread::spawn(move || {
+        let json = r#"{"data":[{"index":0,"embedding":[0.25,0.75]}]}"#;
+        let mut padded = String::with_capacity(MAX_EMBED_RESPONSE_BYTES);
+        padded.push_str(json);
+        padded.extend(std::iter::repeat_n(
+            ' ',
+            MAX_EMBED_RESPONSE_BYTES - json.len(),
+        ));
+        for body in [padded.as_str(), r#"{"data":["#] {
+            let (mut stream, _) = listener.accept().unwrap();
+            read_req(&mut stream).unwrap();
+            reply_json(&mut stream, body, true);
+        }
+        let (mut stream, _) = listener.accept().unwrap();
+        read_req(&mut stream).unwrap();
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            MAX_EMBED_RESPONSE_BYTES + 1
+        )
+        .unwrap();
+    });
+    let embedder = HttpChunkEmbedder::new(
+        &ecfg(format!("http://{addr}/v1/embeddings"), None, 2),
+        rt.handle().clone(),
+    )?;
+
+    assert_eq!(embedder.embed_batch(&["valid"])?, vec![vec![0.25, 0.75]]);
+    let err = embedder.embed_batch(&["malformed"]).unwrap_err();
+    assert!(matches!(err, Error::Backend(_)) && err.to_string().contains("invalid embed JSON"));
+    assert!(matches!(
+        embedder.embed_batch(&["oversized"]),
+        Err(Error::ResourceExhausted(_))
+    ));
+    srv.join().unwrap();
+    Ok(())
+}
+
+#[test]
 fn ssrf_guard_dns_pinning_and_secret_redaction() -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
