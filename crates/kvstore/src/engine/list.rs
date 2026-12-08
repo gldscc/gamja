@@ -63,6 +63,7 @@ pub fn cmd_push(engine: &KvEngine, ks: &Keyspace, args: &[Bytes], left: bool) ->
                         kind: KeyType::List,
                         version,
                         rev: KeyMeta::next_rev(raw_meta.as_ref()),
+                        incarnation: engine.next_incarnation(),
                         exp_ms: None,
                         val: None,
                         head: 0,

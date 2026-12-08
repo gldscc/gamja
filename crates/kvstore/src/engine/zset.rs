@@ -124,6 +124,7 @@ fn zadd_chunk(
                         kind: KeyType::ZSet,
                         version,
                         rev: KeyMeta::next_rev(raw_meta.as_ref()),
+                        incarnation: engine.next_incarnation(),
                         exp_ms: None,
                         val: None,
                         head: 0,

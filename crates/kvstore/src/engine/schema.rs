@@ -44,6 +44,7 @@ pub const META_SK: &str = "M";
 pub const ATTR_TYPE: &str = "t";
 pub const ATTR_VERSION: &str = "v";
 pub const ATTR_REV: &str = "r";
+pub const ATTR_INCARNATION: &str = "inc";
 pub const ATTR_EXP_MS: &str = "exp_ms";
 pub const ATTR_TTL_SECS: &str = "ttl_secs";
 pub const ATTR_VAL: &str = "val";
@@ -147,6 +148,7 @@ pub struct KeyMeta {
     pub kind: KeyType,
     pub version: u64,
     pub rev: u64,
+    pub incarnation: u128,
     pub exp_ms: Option<u64>,
     pub val: Option<Vec<u8>>,
     pub head: i64,
@@ -168,12 +170,13 @@ impl KeyMeta {
         }
     }
 
-    /// Build a durable tombstone preserving `version` and bumping `rev`.
+    /// Build a durable tombstone preserving `version` and `incarnation`, and bumping `rev`.
     pub const fn tombstone(&self) -> Self {
         Self {
             kind: KeyType::Deleted,
             version: self.version,
             rev: self.rev.saturating_add(1),
+            incarnation: self.incarnation,
             exp_ms: None,
             val: None,
             head: 0,
@@ -342,45 +345,44 @@ pub fn table_key(pk: impl Into<String>, sk: impl Into<String>) -> TableKey {
     }
 }
 
+fn s_attr(v: impl Into<String>) -> AttributeValue {
+    AttributeValue::S(v.into())
+}
+
+fn n_attr(v: impl ToString) -> AttributeValue {
+    AttributeValue::N(v.to_string())
+}
+
 /// Build an optimistic CAS `ConditionExpr` guarding metadata root `sk = "M"`.
 ///
-/// When `prev` is `Some`, fences `(r, v, t, exp_ms)` so a concurrent delete + recreate
-/// that reuses the same generation/revision (ABA) cannot satisfy a stale fence.
+/// When `prev` is `Some`, fences `(inc, r, v, t, exp_ms)` with a non-reused lifetime
+/// identifier so tombstone removal + same-type recreation cannot satisfy a stale fence (ABA).
 pub fn meta_cas_condition(prev: Option<&KeyMeta>) -> ConditionExpr {
-    match prev {
-        None => attr_not_exists_condition(),
-        Some(m) => {
-            let mut values = BTreeMap::new();
-            values.insert(
-                ":expected_rev".to_owned(),
-                AttributeValue::N(m.rev.to_string()),
-            );
-            values.insert(
-                ":expected_ver".to_owned(),
-                AttributeValue::N(m.version.to_string()),
-            );
-            values.insert(
-                ":expected_type".to_owned(),
-                AttributeValue::S(m.kind.as_tag().to_owned()),
-            );
-            let exp_clause = match m.exp_ms {
-                Some(exp_ms) => {
-                    values.insert(
-                        ":expected_exp".to_owned(),
-                        AttributeValue::N(exp_ms.to_string()),
-                    );
-                    format!("{ATTR_EXP_MS} = :expected_exp")
-                }
-                None => format!("attribute_not_exists({ATTR_EXP_MS})"),
-            };
-            ConditionExpr {
-                expression: format!(
-                    "{ATTR_REV} = :expected_rev AND {ATTR_VERSION} = :expected_ver AND {ATTR_TYPE} = :expected_type AND {exp_clause}"
-                ),
-                expr_attr_names: BTreeMap::new(),
-                expr_attr_values: values,
-            }
+    let Some(m) = prev else {
+        return attr_not_exists_condition();
+    };
+    let mut values = BTreeMap::from([
+        (
+            ":expected_inc".to_owned(),
+            s_attr(format!("{:032x}", m.incarnation)),
+        ),
+        (":expected_rev".to_owned(), n_attr(m.rev)),
+        (":expected_ver".to_owned(), n_attr(m.version)),
+        (":expected_type".to_owned(), s_attr(m.kind.as_tag())),
+    ]);
+    let exp_clause = match m.exp_ms {
+        Some(exp_ms) => {
+            values.insert(":expected_exp".to_owned(), n_attr(exp_ms));
+            format!("{ATTR_EXP_MS} = :expected_exp")
         }
+        None => format!("attribute_not_exists({ATTR_EXP_MS})"),
+    };
+    ConditionExpr {
+        expression: format!(
+            "{ATTR_INCARNATION} = :expected_inc AND {ATTR_REV} = :expected_rev AND {ATTR_VERSION} = :expected_ver AND {ATTR_TYPE} = :expected_type AND {exp_clause}"
+        ),
+        expr_attr_names: BTreeMap::new(),
+        expr_attr_values: values,
     }
 }
 
@@ -395,11 +397,10 @@ pub fn attr_not_exists_condition() -> ConditionExpr {
 
 /// Build a condition guarding a ZSet member row's exact score bytes.
 pub fn zset_member_score_condition(expected_score: f64) -> ConditionExpr {
-    let mut values = BTreeMap::new();
-    values.insert(
+    let values = BTreeMap::from([(
         ":expected_sc".to_owned(),
         AttributeValue::B(expected_score.to_be_bytes().to_vec()),
-    );
+    )]);
     ConditionExpr {
         expression: format!("{ATTR_SCORE} = :expected_sc"),
         expr_attr_names: BTreeMap::new(),
@@ -408,49 +409,33 @@ pub fn zset_member_score_condition(expected_score: f64) -> ConditionExpr {
 }
 
 /// Serialize `KeyMeta` into a DDB `Item` for `sk = "M"`.
-///
-/// Intentionally omits `ttl_secs` so `TtlReaper` cannot physically reap the root
-/// metadata and reset the monotonic generation counter while retired child rows remain.
 pub fn meta_item(pk: String, meta: &KeyMeta) -> Item {
-    let mut item = BTreeMap::new();
-    item.insert(ATTR_PK.to_owned(), AttributeValue::S(pk));
-    item.insert(ATTR_SK.to_owned(), AttributeValue::S(META_SK.to_owned()));
-    item.insert(
-        ATTR_TYPE.to_owned(),
-        AttributeValue::S(meta.kind.as_tag().to_owned()),
-    );
-    item.insert(
-        ATTR_VERSION.to_owned(),
-        AttributeValue::N(meta.version.to_string()),
-    );
-    item.insert(ATTR_REV.to_owned(), AttributeValue::N(meta.rev.to_string()));
+    let mut item = BTreeMap::from([
+        (ATTR_PK.to_owned(), s_attr(pk)),
+        (ATTR_SK.to_owned(), s_attr(META_SK)),
+        (ATTR_TYPE.to_owned(), s_attr(meta.kind.as_tag())),
+        (ATTR_VERSION.to_owned(), n_attr(meta.version)),
+        (ATTR_REV.to_owned(), n_attr(meta.rev)),
+        (
+            ATTR_INCARNATION.to_owned(),
+            s_attr(format!("{:032x}", meta.incarnation)),
+        ),
+    ]);
     if let Some(exp_ms) = meta.exp_ms {
-        item.insert(
-            ATTR_EXP_MS.to_owned(),
-            AttributeValue::N(exp_ms.to_string()),
-        );
-        item.insert(
-            ATTR_TTL_SECS.to_owned(),
-            AttributeValue::N(ttl_secs_for(exp_ms).to_string()),
-        );
+        item.insert(ATTR_EXP_MS.to_owned(), n_attr(exp_ms));
+        item.insert(ATTR_TTL_SECS.to_owned(), n_attr(ttl_secs_for(exp_ms)));
     }
     if let Some(val) = &meta.val {
         item.insert(ATTR_VAL.to_owned(), AttributeValue::B(val.clone()));
     }
     match meta.kind {
         KeyType::List => {
-            item.insert(
-                ATTR_HEAD.to_owned(),
-                AttributeValue::N(meta.head.to_string()),
-            );
-            item.insert(
-                ATTR_TAIL.to_owned(),
-                AttributeValue::N(meta.tail.to_string()),
-            );
-            item.insert(ATTR_LEN.to_owned(), AttributeValue::N(meta.len.to_string()));
+            item.insert(ATTR_HEAD.to_owned(), n_attr(meta.head));
+            item.insert(ATTR_TAIL.to_owned(), n_attr(meta.tail));
+            item.insert(ATTR_LEN.to_owned(), n_attr(meta.len));
         }
         KeyType::Hash | KeyType::Set | KeyType::ZSet => {
-            item.insert(ATTR_LEN.to_owned(), AttributeValue::N(meta.len.to_string()));
+            item.insert(ATTR_LEN.to_owned(), n_attr(meta.len));
         }
         KeyType::String | KeyType::Deleted => {}
     }
@@ -468,6 +453,15 @@ pub fn parse_meta(item: &Item) -> Result<KeyMeta, RespValue> {
     let version = get_u64_attr(item, ATTR_VERSION)?
         .ok_or_else(|| RespValue::error("ERR corrupt key metadata: missing version"))?;
     let rev = get_u64_attr(item, ATTR_REV)?.unwrap_or(1);
+    let incarnation = match item.get(ATTR_INCARNATION) {
+        Some(AttributeValue::S(s)) if s.len() == 32 => u128::from_str_radix(s, 16)
+            .map_err(|_| RespValue::error("ERR corrupt key metadata: invalid incarnation"))?,
+        _ => {
+            return Err(RespValue::error(
+                "ERR corrupt key metadata: missing incarnation",
+            ));
+        }
+    };
     let exp_ms = get_u64_attr(item, ATTR_EXP_MS)?;
     let val = match item.get(ATTR_VAL) {
         Some(AttributeValue::B(b)) => Some(b.clone()),
@@ -481,6 +475,7 @@ pub fn parse_meta(item: &Item) -> Result<KeyMeta, RespValue> {
         kind,
         version,
         rev,
+        incarnation,
         exp_ms,
         val,
         head,

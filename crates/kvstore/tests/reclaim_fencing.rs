@@ -254,3 +254,148 @@ fn multi_chunk_fenced_reclaim_leaves_zero_orphans() {
         "all 120 retired sub-rows and tombstone M must be reclaimed with zero orphans"
     );
 }
+
+/// Two-session ABA regression spanning tombstone removal and same-type recreation without TTL:
+/// Session 1 reads a live hash (`v=1, r=1, t=H, exp_ms=None`) and pauses before its conditional
+/// write. Session 2 deletes the hash (tombstone + cleanup removes `M`, leaving 0 rows) and
+/// recreates a hash without TTL (restarting `v=1, r=1, t=H, exp_ms=None`, but with a fresh
+/// lifetime identifier `inc`). Session 1's stale mutation must fail the CAS fence, retry against
+/// the recreated hash, and never publish metadata computed from the old hash's fields.
+#[test]
+fn same_type_recreation_after_tombstone_removal_fences_stale_mutation() {
+    let (engine, table, _clock) = make_engine(10_000);
+    let mut sess1 = SessionState::new(1, "ns", "cl", false);
+    let ks = sess1.keyspace();
+
+    // Case 1: Stale `HSET` updating an existing field in lifetime 1 (`existing_count = 1`,
+    // `len = 1`) must not pass the fence on lifetime 2 (`fresh_f`, `len = 1`) and corrupt `HLEN`.
+    let pk1 = schema::data_pk(&ks, b"h_aba").unwrap();
+    assert_eq!(
+        exec(&engine, &mut sess1, &["HSET", "h_aba", "old_f", "old_v"]),
+        RespValue::integer(1)
+    );
+    let old_meta = schema::parse_meta(
+        table
+            .rows_for_pk(&pk1)
+            .iter()
+            .find(|(sk, _)| sk == schema::META_SK)
+            .map(|(_, item)| item)
+            .expect("old meta"),
+    )
+    .unwrap();
+
+    let interleaved = Arc::new(AtomicBool::new(false));
+    let interleaved_cb = interleaved.clone();
+    let engine_cb = engine.clone();
+    let table_cb = table.clone();
+    let pk1_cb = pk1.clone();
+    table.set_before_write_hook(Box::new(move || {
+        let mut sess2 = SessionState::new(2, "ns", "cl", false);
+        assert_eq!(
+            exec(&engine_cb, &mut sess2, &["DEL", "h_aba"]),
+            RespValue::integer(1)
+        );
+        assert!(
+            table_cb.rows_for_pk(&pk1_cb).is_empty(),
+            "DEL cleanup must remove tombstone M so recreation restarts v=1, r=1"
+        );
+        assert_eq!(
+            exec(
+                &engine_cb,
+                &mut sess2,
+                &["HSET", "h_aba", "fresh_f", "fresh_v"]
+            ),
+            RespValue::integer(1)
+        );
+        interleaved_cb.store(true, Ordering::SeqCst);
+    }));
+
+    // In lifetime 1, `old_f` already existed (would have returned 0 and published len=1).
+    // After fencing and retrying against lifetime 2, `old_f` is new -> returns 1 and len=2.
+    assert_eq!(
+        exec(&engine, &mut sess1, &["HSET", "h_aba", "old_f", "stale_v"]),
+        RespValue::integer(1)
+    );
+    assert!(interleaved.load(Ordering::SeqCst));
+    assert_eq!(
+        exec(&engine, &mut sess1, &["HGETALL", "h_aba"]),
+        RespValue::Map(vec![
+            (RespValue::bulk("fresh_f"), RespValue::bulk("fresh_v")),
+            (RespValue::bulk("old_f"), RespValue::bulk("stale_v")),
+        ])
+    );
+    let new_meta = schema::parse_meta(
+        table
+            .rows_for_pk(&pk1)
+            .iter()
+            .find(|(sk, _)| sk == schema::META_SK)
+            .map(|(_, item)| item)
+            .expect("new meta"),
+    )
+    .unwrap();
+    assert_eq!(old_meta.version, 1);
+    assert_eq!(new_meta.version, 1);
+    assert_eq!(
+        new_meta.len, 2,
+        "recreated hash metadata len must reflect both fields rather than stale len=1"
+    );
+    assert_ne!(
+        old_meta.incarnation, new_meta.incarnation,
+        "recreated key lifetime must allocate a distinct incarnation identifier"
+    );
+
+    // Case 2: Stale `HDEL` of the sole field in lifetime 1 (planning to tombstone `M`) must not
+    // pass the fence and tombstone Session 2's recreated hash.
+    let pk2 = schema::data_pk(&ks, b"h_aba_del").unwrap();
+    assert_eq!(
+        exec(
+            &engine,
+            &mut sess1,
+            &["HSET", "h_aba_del", "old_f", "old_v"]
+        ),
+        RespValue::integer(1)
+    );
+    let interleaved2 = Arc::new(AtomicBool::new(false));
+    let interleaved2_cb = interleaved2.clone();
+    let engine_cb2 = engine.clone();
+    let table_cb2 = table.clone();
+    let pk2_cb = pk2.clone();
+    table.set_before_write_hook(Box::new(move || {
+        let mut sess2 = SessionState::new(2, "ns", "cl", false);
+        assert_eq!(
+            exec(&engine_cb2, &mut sess2, &["DEL", "h_aba_del"]),
+            RespValue::integer(1)
+        );
+        assert!(table_cb2.rows_for_pk(&pk2_cb).is_empty());
+        assert_eq!(
+            exec(
+                &engine_cb2,
+                &mut sess2,
+                &["HSET", "h_aba_del", "fresh_f", "fresh_v"]
+            ),
+            RespValue::integer(1)
+        );
+        interleaved2_cb.store(true, Ordering::SeqCst);
+    }));
+
+    assert_eq!(
+        exec(&engine, &mut sess1, &["HDEL", "h_aba_del", "old_f"]),
+        RespValue::integer(0)
+    );
+    assert!(interleaved2.load(Ordering::SeqCst));
+    let new_meta2 = schema::parse_meta(
+        table
+            .rows_for_pk(&pk2)
+            .iter()
+            .find(|(sk, _)| sk == schema::META_SK)
+            .map(|(_, item)| item)
+            .expect("recreated h_aba_del meta"),
+    )
+    .unwrap();
+    assert_eq!(new_meta2.kind, schema::KeyType::Hash);
+    assert_eq!(new_meta2.len, 1);
+    assert_eq!(
+        exec(&engine, &mut sess1, &["HGET", "h_aba_del", "fresh_f"]),
+        RespValue::bulk("fresh_v")
+    );
+}

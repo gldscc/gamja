@@ -129,6 +129,7 @@ pub fn cmd_set(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
             kind: KeyType::String,
             version,
             rev: KeyMeta::next_rev(raw_meta.as_ref()),
+            incarnation: engine.next_incarnation(),
             exp_ms,
             val: Some(val.to_vec()),
             head: 0,
@@ -289,6 +290,7 @@ pub fn cmd_mset(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
                 kind: KeyType::String,
                 version,
                 rev: KeyMeta::next_rev(prev),
+                incarnation: engine.next_incarnation(),
                 exp_ms: None,
                 val: Some(raw_val.to_vec()),
                 head: 0,
@@ -358,7 +360,7 @@ pub fn cmd_incr_by(
         let now = engine.now_ms();
         let live_meta = raw_meta.as_ref().filter(|m| m.is_live(now));
 
-        let (current, version, exp_ms, need_index) = match live_meta {
+        let (current, version, incarnation, exp_ms, need_index) = match live_meta {
             Some(meta) => {
                 if meta.kind != KeyType::String {
                     return RespValue::error(ERR_WRONGTYPE);
@@ -367,14 +369,14 @@ pub fn cmd_incr_by(
                     Ok(v) => v,
                     Err(e) => return e,
                 };
-                (cur, meta.version, meta.exp_ms, false)
+                (cur, meta.version, meta.incarnation, meta.exp_ms, false)
             }
             None => {
                 let ver = match engine.next_version_for_pk(&pk, raw_meta.as_ref()) {
                     Ok(v) => v,
                     Err(e) => return e,
                 };
-                (0, ver, None, true)
+                (0, ver, engine.next_incarnation(), None, true)
             }
         };
 
@@ -385,6 +387,7 @@ pub fn cmd_incr_by(
             kind: KeyType::String,
             version,
             rev: KeyMeta::next_rev(raw_meta.as_ref()),
+            incarnation,
             exp_ms,
             val: Some(next_val.to_string().into_bytes()),
             head: 0,
