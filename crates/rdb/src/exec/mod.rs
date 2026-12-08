@@ -351,8 +351,7 @@ impl RdbEngine {
                 let tx_id = session.tx_id.ok_or_else(|| {
                     RdbError::syntax("ROLLBACK TO SAVEPOINT can only be used in transaction blocks")
                 })?;
-                self.tx_manager
-                    .with_tx_mut(tx_id, |tx| tx.rollback_to_savepoint(&name))?;
+                self.tx_manager.rollback_to_savepoint(tx_id, &name)?;
                 Ok(empty_result(RdbCommandTag::Rollback, Some(tx_id)))
             }
             Statement::Insert(ins) => self.exec_insert(session, ins, params).await,
