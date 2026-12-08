@@ -22,6 +22,37 @@ pub(crate) fn write_durable<'a>(
 #[cfg(any(target_os = "linux", test))]
 const MAX_STAGING_CHUNK_BYTES: usize = 1024 * 1024;
 
+/// SSOT guard binding a staged [`AlignedBuf`] to its queue [`StagingReservation`].
+///
+/// Field declaration order ensures `buf` is dropped and deallocated before `_reservation`
+/// releases the queue staging byte counter.
+#[cfg(any(target_os = "linux", test))]
+struct StagedFrameBuf<'a> {
+    buf: crate::device::direct_io::AlignedBuf,
+    _reservation: crate::device::queue::StagingReservation<'a>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl<'a> StagedFrameBuf<'a> {
+    fn new(
+        file: &'a IoFile,
+        len: usize,
+        fill: impl FnOnce(&mut crate::device::direct_io::StagingWriter<'_>),
+    ) -> io::Result<Self> {
+        let reservation = file.reserve_staging(len);
+        let buf = crate::device::direct_io::AlignedBuf::new_staged(len, None, fill)
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        Ok(Self {
+            buf,
+            _reservation: reservation,
+        })
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        self.buf.as_slice()
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn write_parts<'a>(
     file: &IoFile,
@@ -39,7 +70,7 @@ fn write_parts_staged<'a>(
     parts: impl Iterator<Item = &'a [u8]>,
     durable: bool,
 ) -> io::Result<()> {
-    use crate::device::direct_io::{self, AlignedBuf, DIRECT_ALIGN, DirectOp};
+    use crate::device::direct_io::{self, DIRECT_ALIGN, DirectOp};
 
     let slices: Vec<&'a [u8]> = parts.filter(|bytes| !bytes.is_empty()).collect();
     let total: usize = slices.iter().map(|s| s.len()).sum();
@@ -65,14 +96,12 @@ fn write_parts_staged<'a>(
         };
         return file
             .queued(op, total, || {
-                let _reservation = file.reserve_staging(total);
-                let buf = AlignedBuf::new_staged(total, None, |writer| {
+                let buf = StagedFrameBuf::new(file, total, |writer| {
                     for slice in &slices {
                         writer.write_slice(slice);
                     }
                     debug_assert_eq!(writer.written(), total);
-                })
-                .map_err(|error| io::Error::other(error.to_string()))?;
+                })?;
                 if durable {
                     let mut ops = [
                         DirectOp::Write {
@@ -114,12 +143,10 @@ fn write_parts_staged<'a>(
         let start_idx = slice_idx;
         let start_offset = slice_offset;
         file.queued(IoOp::Write, chunk_len, || {
-            let _reservation = file.reserve_staging(chunk_len);
-            let buf = AlignedBuf::new_staged(chunk_len, None, |writer| {
+            let buf = StagedFrameBuf::new(file, chunk_len, |writer| {
                 copy_chunk_from_slices(&slices, start_idx, start_offset, chunk_len, writer);
                 debug_assert_eq!(writer.written(), chunk_len);
-            })
-            .map_err(|error| io::Error::other(error.to_string()))?;
+            })?;
             let mut ops = [DirectOp::Write {
                 file,
                 offset: at,
@@ -231,7 +258,7 @@ fn write_parts<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::direct_io::DIRECT_ALIGN;
+    use crate::device::direct_io::{AlignedBuf, DIRECT_ALIGN, StagedAllocObserver};
     use std::{
         fs::OpenOptions,
         sync::{Arc, mpsc},
@@ -258,11 +285,14 @@ mod tests {
 
     #[test]
     fn staged_frame_write_rejects_unaligned_and_handles_empty_without_staging() {
+        let observer = StagedAllocObserver::start();
         let (_dir, file) = isolated_file(2, 16 * 1024);
 
         // Empty input allocates zero staging bytes for both durable and non-durable paths.
         write_parts_staged(&file, 0, std::iter::empty(), false).unwrap();
         write_parts_staged(&file, 0, [b"".as_slice()].into_iter(), true).unwrap();
+        assert_eq!(observer.live_bytes(), 0);
+        assert_eq!(observer.peak_bytes(), 0);
         assert_eq!(file.staging_bytes(), 0);
         assert_eq!(file.peak_staging_bytes(), 0);
 
@@ -276,12 +306,15 @@ mod tests {
         let err = write_parts_staged(&file, 512, [aligned_page.as_slice()].into_iter(), true)
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(observer.live_bytes(), 0);
+        assert_eq!(observer.peak_bytes(), 0);
         assert_eq!(file.staging_bytes(), 0);
         assert_eq!(file.peak_staging_bytes(), 0);
     }
 
     #[test]
     fn staged_frame_write_single_and_multi_chunk_preserve_data_and_bound_chunk_staging() {
+        let observer = StagedAllocObserver::start();
         let transfer = 8 * 1024;
         let (_dir, file) = isolated_file(2, transfer);
 
@@ -296,6 +329,8 @@ mod tests {
             true,
         )
         .unwrap();
+        assert_eq!(observer.live_bytes(), 0);
+        assert_eq!(observer.peak_bytes(), transfer);
         assert_eq!(file.staging_bytes(), 0);
         assert_eq!(file.peak_staging_bytes(), transfer);
 
@@ -320,6 +355,8 @@ mod tests {
             true,
         )
         .unwrap();
+        assert_eq!(observer.live_bytes(), 0);
+        assert_eq!(observer.peak_bytes(), transfer);
         assert_eq!(file.staging_bytes(), 0);
         assert_eq!(file.peak_staging_bytes(), transfer);
 
@@ -336,6 +373,7 @@ mod tests {
 
     #[test]
     fn saturated_queue_bounds_staging_bytes_independently_of_waiter_count() {
+        let observer = StagedAllocObserver::start();
         let depth = 2;
         let transfer = 64 * 1024;
         let byte_cap = depth * transfer;
@@ -398,11 +436,22 @@ mod tests {
             thread::yield_now();
         }
 
-        // While all 16 writers are blocked behind the saturated queue, staging must be 0 bytes.
+        // While all 16 writers are blocked behind the saturated queue, actual live
+        // AlignedBuf::new_staged allocations and queue staging reservations must both be 0 bytes.
+        assert_eq!(
+            observer.live_bytes(),
+            0,
+            "blocked writers must not allocate AlignedBuf staging buffers before queue admission"
+        );
+        assert_eq!(
+            observer.peak_bytes(),
+            0,
+            "blocked writers must not touch AlignedBuf::new_staged before queue admission"
+        );
         assert_eq!(
             file.staging_bytes(),
             0,
-            "blocked writers must not allocate staging buffers before queue admission"
+            "blocked writers must not reserve staging bytes before queue admission"
         );
         assert_eq!(file.peak_staging_bytes(), 0);
 
@@ -417,8 +466,22 @@ mod tests {
             handle.join().unwrap();
         }
 
-        // Peak staging bytes must stay strictly within the queue byte budget (depth * transfer),
-        // independent of the 16 concurrent writers, and drain back to 0.
+        // Actual live AlignedBuf allocations and queue reservations must both drain to 0
+        // (catching any buffer retained after permit release) and keep peak <= depth * transfer.
+        assert_eq!(
+            observer.live_bytes(),
+            0,
+            "staging AlignedBuf must be dropped before or when the queue permit is released"
+        );
+        let live_peak = observer.peak_bytes();
+        assert!(
+            live_peak > 0,
+            "expected staged writes to allocate live AlignedBuf staging bytes"
+        );
+        assert!(
+            live_peak <= byte_cap,
+            "peak live AlignedBuf staging bytes ({live_peak}) exceeded queue budget ({byte_cap})"
+        );
         assert_eq!(file.staging_bytes(), 0);
         let peak = file.peak_staging_bytes();
         assert!(peak > 0, "expected staged writes to record non-zero peak");
@@ -440,5 +503,46 @@ mod tests {
                 "corrupted persisted bytes for writer {idx}"
             );
         }
+    }
+
+    #[test]
+    fn staged_alloc_observer_detects_pre_admission_and_post_release_retention() {
+        let observer = StagedAllocObserver::start();
+        let transfer = 8 * 1024;
+        let (_dir, file) = isolated_file(1, transfer);
+
+        // 1. Pre-admission allocation: allocating AlignedBuf::new_staged before `file.queued`
+        // leaves `file.staging_bytes()` at 0, while `StagedAllocObserver` immediately reports it.
+        let pre_admitted = AlignedBuf::new_staged(transfer, None, |_| {}).unwrap();
+        assert_eq!(file.staging_bytes(), 0);
+        assert_eq!(file.peak_staging_bytes(), 0);
+        assert_eq!(observer.live_bytes(), transfer);
+        assert_eq!(observer.peak_bytes(), transfer);
+        drop(pre_admitted);
+        assert_eq!(observer.live_bytes(), 0);
+
+        // 2. Post-permit-release retention: escaping an AlignedBuf out of `file.queued` drops
+        // `StagingReservation` at permit release (`file.staging_bytes() == 0`), while
+        // `StagedAllocObserver` still sees the retained live buffer until it is actually dropped.
+        let mut retained = None;
+        file.queued(IoOp::Write, transfer, || {
+            let _reservation = file.reserve_staging(transfer);
+            let buf = AlignedBuf::new_staged(transfer, None, |_| {})
+                .map_err(|error| io::Error::other(error.to_string()))?;
+            retained = Some(buf);
+            Ok(transfer)
+        })
+        .unwrap();
+        assert_eq!(file.staging_bytes(), 0);
+        assert_eq!(observer.live_bytes(), transfer);
+
+        // A second allocation while `retained` is still live pushes actual peak above `byte_cap`.
+        let second = AlignedBuf::new_staged(transfer, None, |_| {}).unwrap();
+        assert_eq!(observer.live_bytes(), 2 * transfer);
+        assert_eq!(observer.peak_bytes(), 2 * transfer);
+
+        drop(second);
+        drop(retained);
+        assert_eq!(observer.live_bytes(), 0);
     }
 }

@@ -109,6 +109,53 @@ pub(crate) struct AlignedBuf {
     capacity: usize,
     layout: Layout,
     _lease: Option<MemoryLease>,
+    #[cfg(test)]
+    staged: bool,
+}
+
+#[cfg(test)]
+static LIVE_STAGED_BYTES: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+static PEAK_STAGED_BYTES: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+static STAGED_ALLOC_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+#[inline]
+fn record_staged_alloc(bytes: usize) {
+    let live = LIVE_STAGED_BYTES.fetch_add(bytes, Ordering::AcqRel) + bytes;
+    PEAK_STAGED_BYTES.fetch_max(live, Ordering::AcqRel);
+}
+
+#[cfg(test)]
+#[inline]
+fn record_staged_dealloc(bytes: usize) {
+    let prev = LIVE_STAGED_BYTES.fetch_sub(bytes, Ordering::AcqRel);
+    debug_assert!(prev >= bytes, "staged byte counter underflow");
+}
+
+/// Test-only observer of live and peak heap bytes allocated via [`AlignedBuf::new_staged`],
+/// tracked directly at the `alloc`/`Drop` lifetime boundary.
+#[cfg(test)]
+pub(crate) struct StagedAllocObserver {
+    _guard: parking_lot::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl StagedAllocObserver {
+    pub(crate) fn start() -> Self {
+        let guard = STAGED_ALLOC_TEST_LOCK.lock();
+        PEAK_STAGED_BYTES.store(LIVE_STAGED_BYTES.load(Ordering::Acquire), Ordering::Release);
+        Self { _guard: guard }
+    }
+
+    pub(crate) fn live_bytes(&self) -> usize {
+        LIVE_STAGED_BYTES.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn peak_bytes(&self) -> usize {
+        PEAK_STAGED_BYTES.load(Ordering::Acquire)
+    }
 }
 
 // SAFETY: `AlignedBuf` uniquely owns its heap allocation (and optional `MemoryLease`),
@@ -159,6 +206,8 @@ struct RawAlignedAlloc {
 #[cfg(any(target_os = "linux", test))]
 impl Drop for RawAlignedAlloc {
     fn drop(&mut self) {
+        #[cfg(test)]
+        record_staged_dealloc(self.layout.size());
         // SAFETY: `self.ptr` was allocated with `alloc::alloc(self.layout)` and has not been freed.
         unsafe { alloc::dealloc(self.ptr.as_ptr(), self.layout) };
     }
@@ -193,6 +242,8 @@ impl AlignedBuf {
             capacity: len,
             layout,
             _lease: lease,
+            #[cfg(test)]
+            staged: false,
         })
     }
 
@@ -211,6 +262,8 @@ impl AlignedBuf {
         let ptr = NonNull::new(raw).ok_or_else(|| {
             Error::ResourceExhausted("4 KiB aligned buffer allocation failed".into())
         })?;
+        #[cfg(test)]
+        record_staged_alloc(len);
         let guard = RawAlignedAlloc { ptr, layout };
         // SAFETY: `guard.ptr` points to `len` uniquely owned writable bytes.
         let uninit = unsafe {
@@ -235,6 +288,8 @@ impl AlignedBuf {
             capacity: len,
             layout,
             _lease: lease,
+            #[cfg(test)]
+            staged: true,
         })
     }
 
@@ -317,6 +372,10 @@ impl DerefMut for AlignedBuf {
 
 impl Drop for AlignedBuf {
     fn drop(&mut self) {
+        #[cfg(test)]
+        if self.staged {
+            record_staged_dealloc(self.layout.size());
+        }
         // SAFETY: `self.ptr` was allocated with `alloc::alloc` or `alloc::alloc_zeroed`
         // using the exact same `self.layout` and has not yet been deallocated.
         unsafe { alloc::dealloc(self.ptr.as_ptr(), self.layout) };
@@ -532,6 +591,9 @@ mod tests {
 
     #[test]
     fn aligned_buf_new_staged_full_overwrite_and_zero_tail_padding() -> Result<()> {
+        let observer = StagedAllocObserver::start();
+        assert_eq!(observer.live_bytes(), 0);
+
         // 1. Full overwrite across multiple slices preserves alignment and exact bytes.
         let head = vec![0x5Au8; 1024];
         let tail = vec![0xC3u8; PAGE_BYTES - 1024];
@@ -540,6 +602,7 @@ mod tests {
             writer.write_slice(&tail);
             assert_eq!(writer.written(), PAGE_BYTES);
         })?;
+        assert_eq!(observer.live_bytes(), PAGE_BYTES);
         assert!(is_aligned_ptr(full.as_slice().as_ptr()));
         assert_eq!(full.len(), PAGE_BYTES);
         assert_eq!(&full[..1024], head.as_slice());
@@ -551,6 +614,8 @@ mod tests {
             writer.write_slice(&prefix);
             assert_eq!(writer.written(), prefix.len());
         })?;
+        assert_eq!(observer.live_bytes(), 3 * PAGE_BYTES);
+        assert_eq!(observer.peak_bytes(), 3 * PAGE_BYTES);
         assert!(is_aligned_ptr(partial.as_slice().as_ptr()));
         assert_eq!(&partial[..prefix.len()], prefix.as_slice());
         assert!(
@@ -570,9 +635,15 @@ mod tests {
             "reused buffer tail must not retain stale bytes"
         );
 
-        // 4. Rejects zero and unaligned lengths.
+        // 4. Rejects zero and unaligned lengths without leaking tracked bytes.
         assert!(AlignedBuf::new_staged(0, None, |_| {}).is_err());
         assert!(AlignedBuf::new_staged(PAGE_BYTES + 1, None, |_| {}).is_err());
+
+        drop(full);
+        assert_eq!(observer.live_bytes(), 2 * PAGE_BYTES);
+        drop(partial);
+        assert_eq!(observer.live_bytes(), 0);
+        assert_eq!(observer.peak_bytes(), 3 * PAGE_BYTES);
         Ok(())
     }
 }

@@ -8,6 +8,8 @@ mod trace;
 
 pub(crate) use io_file::IoFile;
 pub(crate) use scheduler::IoLimits;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) use scheduler::StagingReservation;
 pub use scheduler::{DeviceIoCounters, DeviceIoStats, DeviceQueueRegistry, IoDomain, IoOp};
 pub(super) use trace::observe_commit_stage;
 pub(crate) use trace::{JournalPhase, journal_phase_probe_enabled};
