@@ -88,6 +88,10 @@ fn cleanup(state: &crate::server::State, limit: usize) -> S3Result<usize> {
     let mut remaining = limit.clamp(1, 128);
     let mut removed = 0;
     let cursors = state.cleanup_cursors();
+    recover_pending_charges(state, cursors.pending_charges.as_deref(), &mut remaining)?;
+    if remaining == 0 {
+        return Ok(removed);
+    }
     recover_pending_intents(state, cursors.pending_intents.as_deref(), &mut remaining)?;
     if remaining == 0 {
         return Ok(removed);
@@ -114,6 +118,27 @@ fn mark_aborting(state: &crate::server::State, upload: &mut Loaded<Upload>) -> S
         condition: None,
     };
     save_upload(state, upload, &old_ttl, vec![work])
+}
+
+fn recover_pending_charges(
+    state: &crate::server::State,
+    after: Option<&str>,
+    remaining: &mut usize,
+) -> S3Result<()> {
+    let (keys, next_cursor) =
+        query_multipart_keys(state, MP_PK_CHARGE, None, after, (*remaining).min(64))?;
+    for key in &keys {
+        if *remaining == 0 {
+            break;
+        }
+        *remaining -= 1;
+        if state.is_charge_reservation_active(key) {
+            continue;
+        }
+        quota::recover_charge_reservation(state, key)?;
+    }
+    state.set_pending_charge_cursor(next_cursor);
+    Ok(())
 }
 
 fn recover_pending_intents(

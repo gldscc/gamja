@@ -1,13 +1,22 @@
 use std::collections::BTreeMap;
 
 use contracts::table::{
-    AttributeValue, KeyCondition, MAX_QUERY_LIMIT, QueryReq, TransactWriteAction,
+    AttributeValue, KeyCondition, MAX_QUERY_LIMIT, MAX_TRANSACT_WRITE_ITEMS, QueryReq,
 };
 use s3s::S3Result;
 
-use super::{records::*, *};
+use super::{
+    quota_refund::{RefundOutcome, refund_with_tx_limit},
+    quota_targets::{
+        ChargeReservationRefundTarget, IntentRefundTarget, PartRefundTarget, UploadRefundTarget,
+        prepare_intent_state, validate_aborting_upload_refund, validate_charge_reservation,
+        validate_reap_part,
+    },
+    records::*,
+    *,
+};
 
-pub(super) use super::quota_stripes::update;
+pub(super) use super::quota_stripes::charge;
 
 pub(super) fn available_creates(state: &crate::server::State) -> S3Result<usize> {
     let (slots, bytes) = read_quota(&state.s3_tables).map_err(error)?;
@@ -21,7 +30,7 @@ pub(super) fn available_creates(state: &crate::server::State) -> S3Result<usize>
     Ok(avail_slots.min(avail_by_bytes))
 }
 
-fn delete_data(
+pub(super) fn delete_data(
     state: &crate::server::State,
     dataset: u64,
     upload: &str,
@@ -39,89 +48,68 @@ fn delete_data(
     }
 }
 
+pub(super) fn rollback_charge_reservation(
+    state: &crate::server::State,
+    res: Loaded<ChargeReservation>,
+    max_tx_items: usize,
+) -> S3Result<bool> {
+    validate_charge_reservation(&res.value)?;
+    let mut target = ChargeReservationRefundTarget {
+        state,
+        res,
+        release_mem: false,
+    };
+    Ok(refund_with_tx_limit(state, &mut target, max_tx_items)? == RefundOutcome::Completed)
+}
+
+pub(super) fn recover_charge_reservation(state: &crate::server::State, id: &str) -> S3Result<bool> {
+    recover_charge_reservation_with_tx_limit(state, id, MAX_TRANSACT_WRITE_ITEMS)
+}
+
+pub(super) fn recover_charge_reservation_with_tx_limit(
+    state: &crate::server::State,
+    id: &str,
+    max_tx_items: usize,
+) -> S3Result<bool> {
+    let Some(res) = load_charge_reservation(state, id)? else {
+        return Ok(false);
+    };
+    if res.value.id != id {
+        return Err(s3s::s3_error!(
+            InternalError,
+            "Invalid native multipart charge reservation identity"
+        ));
+    }
+    validate_charge_reservation(&res.value)?;
+    let mut target = ChargeReservationRefundTarget {
+        state,
+        res,
+        release_mem: true,
+    };
+    Ok(refund_with_tx_limit(state, &mut target, max_tx_items)? == RefundOutcome::Completed)
+}
+
 pub(super) fn recover_intent(state: &crate::server::State, record_key: &str) -> S3Result<bool> {
+    recover_intent_with_tx_limit(state, record_key, MAX_TRANSACT_WRITE_ITEMS)
+}
+
+pub(super) fn recover_intent_with_tx_limit(
+    state: &crate::server::State,
+    record_key: &str,
+    max_tx_items: usize,
+) -> S3Result<bool> {
     let Some(intent) = load_intent(state, record_key)? else {
         return Ok(false);
     };
-    if record_key != intent_sk(&intent.value.upload, &intent.value.id)
-        || !(1..=10000).contains(&intent.value.part)
-    {
-        return Err(s3s::s3_error!(InternalError));
-    }
-    let mut upload = load_upload_raw(state, &intent.value.upload)?
-        .ok_or_else(|| s3s::s3_error!(InternalError, "Orphaned multipart intent"))?;
-    if intent.value.dataset != upload.value.dataset
-        || intent.value.new_charge < PART_CHARGE
-        || intent
-            .value
-            .old_data
-            .as_ref()
-            .is_some_and(|old| old == &intent.value.new_data)
-        || intent.value.old_data.is_none() && intent.value.old_charge != 0
-        || intent.value.old_data.is_some() && intent.value.old_charge < PART_CHARGE
-    {
-        return Err(s3s::s3_error!(
-            InternalError,
-            "Invalid native multipart intent identity/charge"
-        ));
-    }
-    let mut changes = vec![TransactWriteAction::Delete {
-        table_id: state.s3_tables.multipart,
-        key: multipart_key(MP_PK_INTENT, record_key),
-        condition: Some(rev_cond(intent.rev)),
-    }];
-    let refund = if intent.value.published {
-        if let Some(old) = &intent.value.old_data {
-            if load_part(state, &upload.value, intent.value.part)?
-                .is_some_and(|current| current.value.part.data == *old)
-            {
-                return Err(s3s::s3_error!(
-                    InternalError,
-                    "Cleanup attempted to delete current part"
-                ));
-            }
-            delete_data(state, intent.value.dataset, &intent.value.upload, old)?;
-        }
-        intent.value.old_charge
-    } else {
-        if load_part(state, &upload.value, intent.value.part)?
-            .is_some_and(|part| part.value.part.data == intent.value.new_data)
-        {
-            return Err(s3s::s3_error!(
-                InternalError,
-                "Prepared intent is already visible"
-            ));
-        }
-        delete_data(
-            state,
-            intent.value.dataset,
-            &intent.value.upload,
-            &intent.value.new_data,
-        )?;
-        if upload.value.inflight.as_deref() != Some(&intent.value.id) {
-            return Err(s3s::s3_error!(
-                InternalError,
-                "Multipart intent ownership mismatch"
-            ));
-        }
-        upload.value.inflight = None;
-        upload.value.sequence = upload
-            .value
-            .sequence
-            .checked_add(1)
-            .ok_or_else(|| s3s::s3_error!(InternalError))?;
-        let ttl = upload_ttl_secs(&upload.value, state);
-        let (upload_item, _) = build_upload_item(&upload.value, ttl)?;
-        changes.push(TransactWriteAction::Put {
-            table_id: state.s3_tables.uploads,
-            item: upload_item,
-            condition: Some(rev_cond(upload.rev)),
-        });
-        intent.value.new_charge
+    let (upload, total_refund) = prepare_intent_state(state, record_key, &intent)?;
+    let mut target = IntentRefundTarget {
+        state,
+        record_key,
+        intent,
+        upload,
+        total_refund,
     };
-    update(state, 0, -(refund as i128), changes)?;
-    state.quota.release(refund);
-    Ok(true)
+    Ok(refund_with_tx_limit(state, &mut target, max_tx_items)? == RefundOutcome::Completed)
 }
 
 pub(super) fn recover_inflight(
@@ -140,6 +128,15 @@ pub(super) fn reap_upload(
     id: &str,
     remaining: &mut usize,
 ) -> S3Result<bool> {
+    reap_upload_with_tx_limit(state, id, remaining, MAX_TRANSACT_WRITE_ITEMS)
+}
+
+pub(super) fn reap_upload_with_tx_limit(
+    state: &crate::server::State,
+    id: &str,
+    remaining: &mut usize,
+    max_tx_items: usize,
+) -> S3Result<bool> {
     let Some(upload) = load_upload_raw(state, id)? else {
         return Ok(true);
     };
@@ -153,7 +150,7 @@ pub(super) fn reap_upload(
             return Ok(false);
         }
         *remaining -= 1;
-        recover_intent(state, rk)?;
+        recover_intent_with_tx_limit(state, rk, max_tx_items)?;
         return Ok(false);
     }
     let limit = (*remaining).clamp(1, MAX_QUERY_LIMIT.min(128));
@@ -187,27 +184,15 @@ pub(super) fn reap_upload(
         }
         *remaining -= 1;
         let part = decode_item::<PartRecord>(&item)?;
-        if part.value.dataset != upload.value.dataset
-            || part.value.part.version != 1
-            || !(1..=10000).contains(&part.value.part.number)
-            || part.value.part.bytes > state.config.limits.max_object_bytes
-        {
-            return Err(s3s::s3_error!(InternalError));
-        }
+        let total_refund = validate_reap_part(state, &upload.value, &part.value)?;
         delete_data(state, part.value.dataset, id, &part.value.part.data)?;
-        let refund = part
-            .value
-            .part
-            .bytes
-            .checked_add(PART_CHARGE)
-            .ok_or_else(|| s3s::s3_error!(InternalError))?;
-        let part_del = TransactWriteAction::Delete {
-            table_id: state.s3_tables.parts,
-            key: part_table_key(id, part.value.part.number),
-            condition: Some(rev_cond(part.rev)),
+        let mut target = PartRefundTarget {
+            state,
+            upload: &upload.value,
+            part,
+            total_refund,
         };
-        update(state, 0, -(refund as i128), vec![part_del])?;
-        state.quota.release(refund);
+        refund_with_tx_limit(state, &mut target, max_tx_items)?;
     }
     let still_has_parts = !state
         .s3_tables
@@ -243,28 +228,8 @@ pub(super) fn reap_upload(
         delete_multipart_item(state, MP_PK_GC, id)?;
         return Ok(false);
     }
-    update(
-        state,
-        -1,
-        -(SESSION_CHARGE as i128),
-        vec![
-            TransactWriteAction::Delete {
-                table_id: state.s3_tables.uploads,
-                key: upload_table_key(id),
-                condition: Some(rev_cond(upload.rev)),
-            },
-            TransactWriteAction::Delete {
-                table_id: state.s3_tables.multipart,
-                key: multipart_key(MP_PK_TTL, &ttl_sk(&upload.value)),
-                condition: None,
-            },
-            TransactWriteAction::Delete {
-                table_id: state.s3_tables.multipart,
-                key: multipart_key(MP_PK_GC, id),
-                condition: None,
-            },
-        ],
-    )?;
-    state.quota.release(SESSION_CHARGE);
+    validate_aborting_upload_refund(&upload.value)?;
+    let mut target = UploadRefundTarget { state, upload };
+    refund_with_tx_limit(state, &mut target, max_tx_items)?;
     Ok(true)
 }

@@ -252,6 +252,7 @@ pub(super) fn reserve_part_intent(
             .map(|old| old.value.part.bytes + PART_CHARGE)
             .unwrap_or(0),
         published: false,
+        refunded: RefundProgress::default(),
     };
     upload.value.inflight = Some(intent_id.clone());
     upload.value.sequence = upload
@@ -280,7 +281,7 @@ pub(super) fn reserve_part_intent(
             condition: Some(missing_cond("pk")),
         },
     ];
-    if let Err(failure) = quota::update(state, 0, charge as i128, reserved) {
+    if let Err(failure) = quota::charge(state, 0, charge, reserved) {
         state.quota.release(PART_CHARGE);
         return Err(failure);
     }
@@ -394,6 +395,9 @@ pub(super) fn finalize_part_commit(
     let intent_key = intent_sk(&meta.id, intent_id);
     let persisted_intent =
         load_intent(state, &intent_key)?.ok_or_else(|| s3s::s3_error!(InternalError))?;
+    if !persisted_intent.value.refunded.is_zero() {
+        return Err(s3s::s3_error!(OperationAborted));
+    }
     let mut intent = persisted_intent.value;
     intent.published = true;
     let record = PartRecord {
@@ -407,6 +411,7 @@ pub(super) fn finalize_part_commit(
             modified: now(),
             checksums: meta.checksums,
         },
+        refunded: RefundProgress::default(),
     };
     let old_ttl = ttl_sk(&reserved_upload.value);
     reserved_upload.value.inflight = None;

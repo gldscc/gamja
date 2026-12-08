@@ -18,9 +18,12 @@ pub use middleware::{
     current_request_scope, with_request_scope_async, with_request_scope_sync,
 };
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    collections::HashSet,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use contracts::ObjectService;
@@ -73,6 +76,7 @@ pub(crate) fn storage_task<T: Send + 'static>(
 
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
 pub(crate) struct CleanupCursors {
+    pub(crate) pending_charges: Option<String>,
     pub(crate) pending_intents: Option<String>,
     pub(crate) gc_jobs: Option<String>,
     pub(crate) ttl_uploads: Option<String>,
@@ -93,6 +97,7 @@ pub(crate) struct State {
     upload_locks: Vec<Arc<Mutex<CachePadded<()>>>>,
     pub(crate) create_combiner: crate::multipart::MultipartCreateCombiner,
     cleanup_cursors: parking_lot::Mutex<CleanupCursors>,
+    active_charge_reservations: parking_lot::Mutex<HashSet<String>>,
 }
 
 impl State {
@@ -130,8 +135,24 @@ impl State {
         self.cleanup_cursors.lock().clone()
     }
 
+    pub(crate) fn set_pending_charge_cursor(&self, cursor: Option<String>) {
+        self.cleanup_cursors.lock().pending_charges = cursor;
+    }
+
     pub(crate) fn set_pending_intent_cursor(&self, cursor: Option<String>) {
         self.cleanup_cursors.lock().pending_intents = cursor;
+    }
+
+    pub(crate) fn mark_charge_reservation_active(&self, id: &str) {
+        self.active_charge_reservations.lock().insert(id.to_owned());
+    }
+
+    pub(crate) fn unmark_charge_reservation_active(&self, id: &str) {
+        self.active_charge_reservations.lock().remove(id);
+    }
+
+    pub(crate) fn is_charge_reservation_active(&self, id: &str) -> bool {
+        self.active_charge_reservations.lock().contains(id)
     }
 
     pub(crate) fn set_gc_job_cursor(&self, cursor: Option<String>) {
@@ -195,6 +216,7 @@ impl Gateway {
                     .collect(),
                 create_combiner: crate::multipart::MultipartCreateCombiner::new(),
                 cleanup_cursors: parking_lot::Mutex::new(CleanupCursors::default()),
+                active_charge_reservations: parking_lot::Mutex::new(HashSet::new()),
             }),
         })
     }
@@ -251,12 +273,14 @@ mod tests {
         drop(guard);
         assert!(gw.state.try_lock_upload("upload-1").is_some());
 
+        gw.state.set_pending_charge_cursor(Some("c/0".into()));
         gw.state.set_pending_intent_cursor(Some("q/1".into()));
         gw.state.set_gc_job_cursor(Some("g/2".into()));
         gw.state.set_ttl_upload_cursor(Some("t/3".into()));
         assert_eq!(
             gw.state.cleanup_cursors(),
             CleanupCursors {
+                pending_charges: Some("c/0".into()),
                 pending_intents: Some("q/1".into()),
                 gc_jobs: Some("g/2".into()),
                 ttl_uploads: Some("t/3".into()),
