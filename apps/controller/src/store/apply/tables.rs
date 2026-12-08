@@ -2,7 +2,8 @@ use super::{ApplyError, ApplyRejection, ApplyResult};
 use crate::audit::{AuditInput, append_audit_entry};
 use crate::store::{
     AUDIT_LOG, MAX_RECORDS, PARTITION_DIRECTORIES_TABLE, REPLICA_GROUPS_TABLE, TABLE_CATALOG_TABLE,
-    commands::{ApplyOutcome, ControllerCommand, RaftMeta},
+    TABLE_SPLIT_OPS_TABLE,
+    commands::{ApplyOutcome, ControllerCommand, RaftMeta, TableSplitOp, TableSplitPhase},
     snapshot::{CatalogSnapshotDelta, SnapshotDelta, TopologySnapshotDelta},
 };
 use contracts::{
@@ -115,6 +116,10 @@ pub(super) fn apply_delete_table(
     dir_tbl.remove(dir_key.as_slice())?;
     drop(dir_tbl);
 
+    let mut split_tbl = tx.open_table(TABLE_SPLIT_OPS_TABLE.def())?;
+    split_tbl.remove(dir_key.as_slice())?;
+    drop(split_tbl);
+
     let entry = if let Some(audit_input) = audit {
         let mut audit_tbl = tx.open_table(AUDIT_LOG)?;
         Some(Box::new(append_audit_entry(
@@ -133,6 +138,7 @@ pub(super) fn apply_delete_table(
         catalog: CatalogSnapshotDelta {
             delete_tables: vec![(schema.id, schema.name)],
             delete_directories: vec![schema.id],
+            delete_split_ops: vec![schema.id],
             ..CatalogSnapshotDelta::default()
         },
         ..SnapshotDelta::default()
@@ -146,15 +152,195 @@ pub(super) fn apply_delete_table(
     ))
 }
 
-pub(super) fn apply_flip_partition_directory(
-    tx: &kv::WriteTransaction<'_>,
-    meta: &mut RaftMeta,
+struct FlipDirectoryInput {
     table_id: TableId,
     expected_epoch: u64,
+    op_id: Option<u64>,
     directory: PartitionDirectorySnapshot,
     replica_groups: Vec<ReplicaGroupRecord>,
     audit: Option<AuditInput>,
+}
+
+fn apply_begin_table_split(
+    tx: &kv::WriteTransaction<'_>,
+    meta: &mut RaftMeta,
+    op: TableSplitOp,
 ) -> ApplyResult {
+    op.validate().map_err(ApplyRejection::invalid)?;
+    if op.phase != TableSplitPhase::Preparing {
+        return Err(
+            ApplyRejection::invalid_arg("begin_table_split requires Preparing phase").into(),
+        );
+    }
+
+    let dir_tbl = tx.open_table(PARTITION_DIRECTORIES_TABLE.def())?;
+    let key = op.table_id.get().to_be_bytes();
+    let current = PARTITION_DIRECTORIES_TABLE
+        .get_from(&dir_tbl, key.as_slice())?
+        .ok_or_else(|| {
+            ApplyRejection::not_found(format!(
+                "partition directory for table {} not found",
+                op.table_id
+            ))
+        })?;
+    drop(dir_tbl);
+
+    if current.epoch != op.expected_epoch {
+        return Err(ApplyRejection::conflict(directory_epoch_mismatch_message(
+            op.expected_epoch,
+            current.epoch,
+        ))
+        .into());
+    }
+
+    let mut split_tbl = tx.open_table(TABLE_SPLIT_OPS_TABLE.def())?;
+    if let Some(existing) = TABLE_SPLIT_OPS_TABLE.get_from(&split_tbl, key.as_slice())? {
+        return Err(ApplyRejection::conflict(format!(
+            "table {} already has active split op {} in phase {:?}",
+            op.table_id, existing.op_id, existing.phase
+        ))
+        .into());
+    }
+    TABLE_SPLIT_OPS_TABLE.put_into(&mut split_tbl, key.as_slice(), &op)?;
+    drop(split_tbl);
+
+    meta.next_partition_id = meta
+        .next_partition_id
+        .max(op.new_partition_id.get().saturating_add(1));
+    meta.revision = meta.revision.saturating_add(1);
+    meta.domain_revisions.topology = meta.domain_revisions.topology.saturating_add(1);
+
+    let delta = SnapshotDelta {
+        catalog: CatalogSnapshotDelta {
+            upsert_split_ops: vec![op],
+            ..CatalogSnapshotDelta::default()
+        },
+        ..SnapshotDelta::default()
+    };
+    Ok((
+        ApplyOutcome::Ok {
+            revision: meta.revision,
+            audit: None,
+        },
+        delta,
+    ))
+}
+
+fn apply_abort_table_split(
+    tx: &kv::WriteTransaction<'_>,
+    meta: &mut RaftMeta,
+    table_id: TableId,
+    op_id: u64,
+) -> ApplyResult {
+    table_id.validate().map_err(ApplyRejection::invalid)?;
+    let key = table_id.get().to_be_bytes();
+    let mut split_tbl = tx.open_table(TABLE_SPLIT_OPS_TABLE.def())?;
+    let mut op = TABLE_SPLIT_OPS_TABLE
+        .get_from(&split_tbl, key.as_slice())?
+        .ok_or_else(|| {
+            ApplyRejection::not_found(format!("no active split op for table {table_id}"))
+        })?;
+    if op.op_id != op_id {
+        return Err(ApplyRejection::conflict(format!(
+            "table split op_id mismatch: expected {}, active {}",
+            op_id, op.op_id
+        ))
+        .into());
+    }
+    if op.phase == TableSplitPhase::Purging {
+        return Err(ApplyRejection::conflict(format!(
+            "cannot abort committed split op {op_id} in Purging phase"
+        ))
+        .into());
+    }
+    op.phase = TableSplitPhase::Aborting;
+    TABLE_SPLIT_OPS_TABLE.put_into(&mut split_tbl, key.as_slice(), &op)?;
+    drop(split_tbl);
+
+    meta.revision = meta.revision.saturating_add(1);
+    meta.domain_revisions.topology = meta.domain_revisions.topology.saturating_add(1);
+    let delta = SnapshotDelta {
+        catalog: CatalogSnapshotDelta {
+            upsert_split_ops: vec![op],
+            ..CatalogSnapshotDelta::default()
+        },
+        ..SnapshotDelta::default()
+    };
+    Ok((
+        ApplyOutcome::Ok {
+            revision: meta.revision,
+            audit: None,
+        },
+        delta,
+    ))
+}
+
+fn apply_complete_table_split(
+    tx: &kv::WriteTransaction<'_>,
+    meta: &mut RaftMeta,
+    table_id: TableId,
+    op_id: u64,
+) -> ApplyResult {
+    table_id.validate().map_err(ApplyRejection::invalid)?;
+    let key = table_id.get().to_be_bytes();
+    let mut split_tbl = tx.open_table(TABLE_SPLIT_OPS_TABLE.def())?;
+    let Some(op) = TABLE_SPLIT_OPS_TABLE.get_from(&split_tbl, key.as_slice())? else {
+        meta.revision = meta.revision.saturating_add(1);
+        return Ok((
+            ApplyOutcome::Ok {
+                revision: meta.revision,
+                audit: None,
+            },
+            SnapshotDelta::default(),
+        ));
+    };
+    if op.op_id != op_id {
+        return Err(ApplyRejection::conflict(format!(
+            "table split op_id mismatch: expected {}, active {}",
+            op_id, op.op_id
+        ))
+        .into());
+    }
+    if op.phase == TableSplitPhase::Preparing {
+        return Err(ApplyRejection::conflict(format!(
+            "cannot complete split op {op_id} while still in Preparing phase"
+        ))
+        .into());
+    }
+    split_tbl.remove(key.as_slice())?;
+    drop(split_tbl);
+
+    meta.revision = meta.revision.saturating_add(1);
+    meta.domain_revisions.topology = meta.domain_revisions.topology.saturating_add(1);
+    let delta = SnapshotDelta {
+        catalog: CatalogSnapshotDelta {
+            delete_split_ops: vec![table_id],
+            ..CatalogSnapshotDelta::default()
+        },
+        ..SnapshotDelta::default()
+    };
+    Ok((
+        ApplyOutcome::Ok {
+            revision: meta.revision,
+            audit: None,
+        },
+        delta,
+    ))
+}
+
+fn apply_flip_partition_directory(
+    tx: &kv::WriteTransaction<'_>,
+    meta: &mut RaftMeta,
+    input: FlipDirectoryInput,
+) -> ApplyResult {
+    let FlipDirectoryInput {
+        table_id,
+        expected_epoch,
+        op_id,
+        directory,
+        replica_groups,
+        audit,
+    } = input;
     table_id.validate().map_err(ApplyRejection::invalid)?;
     directory.validate().map_err(ApplyRejection::invalid)?;
     if directory.table_id != table_id {
@@ -193,6 +379,36 @@ pub(super) fn apply_flip_partition_directory(
         .into());
     }
 
+    let mut split_tbl = tx.open_table(TABLE_SPLIT_OPS_TABLE.def())?;
+    let updated_split_op =
+        if let Some(mut op) = TABLE_SPLIT_OPS_TABLE.get_from(&split_tbl, dir_key.as_slice())? {
+            if op_id != Some(op.op_id) {
+                return Err(ApplyRejection::conflict(format!(
+                    "table {table_id} has active split op {} (caller supplied {:?})",
+                    op.op_id, op_id
+                ))
+                .into());
+            }
+            if op.phase != TableSplitPhase::Preparing {
+                return Err(ApplyRejection::conflict(format!(
+                    "table split op {} cannot flip from phase {:?}",
+                    op.op_id, op.phase
+                ))
+                .into());
+            }
+            op.phase = TableSplitPhase::Purging;
+            TABLE_SPLIT_OPS_TABLE.put_into(&mut split_tbl, dir_key.as_slice(), &op)?;
+            Some(op)
+        } else if let Some(req_op_id) = op_id {
+            return Err(ApplyRejection::conflict(format!(
+                "table split op {req_op_id} not found for table {table_id}"
+            ))
+            .into());
+        } else {
+            None
+        };
+    drop(split_tbl);
+
     let mut grp_tbl = tx.open_table(REPLICA_GROUPS_TABLE.def())?;
     validate_partition_groups(&grp_tbl, &directory, &replica_groups)?;
     for group in &replica_groups {
@@ -226,6 +442,7 @@ pub(super) fn apply_flip_partition_directory(
         },
         catalog: CatalogSnapshotDelta {
             upsert_directories: vec![directory],
+            upsert_split_ops: updated_split_op.into_iter().collect(),
             ..CatalogSnapshotDelta::default()
         },
         ..SnapshotDelta::default()
@@ -292,20 +509,31 @@ pub(super) fn apply_tables_command(
         ControllerCommand::DeleteTable { table_name, audit } => {
             apply_delete_table(tx, meta, table_name, audit.map(|a| *a))
         }
+        ControllerCommand::BeginTableSplit { op } => apply_begin_table_split(tx, meta, *op),
+        ControllerCommand::AbortTableSplit { table_id, op_id } => {
+            apply_abort_table_split(tx, meta, table_id, op_id)
+        }
+        ControllerCommand::CompleteTableSplit { table_id, op_id } => {
+            apply_complete_table_split(tx, meta, table_id, op_id)
+        }
         ControllerCommand::FlipPartitionDirectory {
             table_id,
             expected_epoch,
+            op_id,
             directory,
             replica_groups,
             audit,
         } => apply_flip_partition_directory(
             tx,
             meta,
-            table_id,
-            expected_epoch,
-            *directory,
-            replica_groups,
-            audit.map(|a| *a),
+            FlipDirectoryInput {
+                table_id,
+                expected_epoch,
+                op_id: op_id.map(std::num::NonZeroU64::get),
+                directory: *directory,
+                replica_groups: replica_groups.into_vec(),
+                audit: audit.map(|a| *a),
+            },
         ),
         _ => Err(ApplyRejection::invalid_arg("unexpected non-tables command").into()),
     }

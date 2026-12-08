@@ -103,6 +103,15 @@ impl ControllerCommand {
                 }
                 Ok(())
             }
+            Self::BeginTableSplit { op } => op.validate().map_err(map_invalid_arg),
+            Self::AbortTableSplit { table_id, op_id }
+            | Self::CompleteTableSplit { table_id, op_id } => {
+                table_id.validate().map_err(map_invalid_arg)?;
+                if *op_id == 0 {
+                    return Err(invalid_domain_arg("table split op_id must be nonzero"));
+                }
+                Ok(())
+            }
             Self::FlipPartitionDirectory {
                 table_id,
                 directory,

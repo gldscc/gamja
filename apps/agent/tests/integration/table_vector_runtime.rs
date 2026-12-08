@@ -730,11 +730,17 @@ fn partition_split_range_transfer_and_epoch_fencing_over_rpc() -> Result<()> {
     }
     let sk = sc.find_median_split_key(tid, b"", None)?.unwrap();
     assert_eq!(
-        dc.import_range_snapshot(&sc.export_range_snapshot(tid, &sk, None)?)?,
+        dc.import_range_snapshot(&sc.export_range_snapshot(tid, &sk, None)?, 1)?,
         5
     );
     assert!(
-        sc.seal_split_range(tid, b"", Some(&sk))? >= 2 && dc.seal_split_range(tid, &sk, None)? >= 2
+        sc.seal_split_range(
+            &contracts::table::SplitSealReq::conditional(tid, vec![], Some(sk.clone()), 0, 1)
+                .with_op_id(1)
+        )? >= 2
+            && dc.seal_split_range(&contracts::table::SplitSealReq::target_seal(
+                tid, sk, None, 1
+            ))? >= 2
     );
     let dst_pks: BTreeSet<_> = dc
         .scan(&scan_req(tid, 20))?

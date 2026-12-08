@@ -85,31 +85,29 @@ fn dispatch_split(services: &TableServices, bytes: &[u8], metrics: &RpcMetrics) 
                     },
                 ),
         ),
-        table_wire::TableSplitRequest::ImportRangeSnapshot { bytes } => (
+        table_wire::TableSplitRequest::ImportRangeSnapshot { bytes, op_id } => (
             false,
-            split
-                .import_range_snapshot(&bytes)
-                .map(|rows| table_wire::TableSplitResponse::ImportedRows(rows as u64)),
+            require_nonzero_op_id(op_id, "import").and_then(|()| {
+                split
+                    .import_range_snapshot(&bytes, op_id)
+                    .map(|rows| table_wire::TableSplitResponse::ImportedRows(rows as u64))
+            }),
         ),
-        table_wire::TableSplitRequest::SealSplitRange {
-            table_id,
-            start_pk,
-            end_pk,
-        } => (
+        table_wire::TableSplitRequest::SealSplitRange(req) => (
             true,
-            split
-                .seal_split_range(table_id, &start_pk, end_pk.as_deref())
-                .map(table_wire::TableSplitResponse::SealedEpoch),
+            require_nonzero_op_id(req.op_id, "seal").and_then(|()| {
+                split
+                    .seal_split_range(&req)
+                    .map(table_wire::TableSplitResponse::SealedEpoch)
+            }),
         ),
-        table_wire::TableSplitRequest::PurgeFencedOutSplitRange {
-            table_id,
-            keep_start_pk,
-            keep_end_pk,
-        } => (
+        table_wire::TableSplitRequest::PurgeFencedOutSplitRange(req) => (
             false,
-            split
-                .purge_fenced_out_split_range(table_id, &keep_start_pk, keep_end_pk.as_deref())
-                .map(table_wire::TableSplitResponse::PurgedRows),
+            require_nonzero_op_id(req.op_id, "purge").and_then(|()| {
+                split
+                    .purge_fenced_out_split_range(&req)
+                    .map(table_wire::TableSplitResponse::PurgedPage)
+            }),
         ),
         table_wire::TableSplitRequest::SyncTableSchema { schema } => (
             false,
@@ -127,4 +125,13 @@ fn dispatch_split(services: &TableServices, bytes: &[u8], metrics: &RpcMetrics) 
         .table()
         .record_split(res.is_ok(), is_seal, elapsed_ns);
     table_wire::encode_split_response(&res?)
+}
+
+fn require_nonzero_op_id(op_id: u64, op: &'static str) -> Result<()> {
+    if op_id == 0 {
+        return Err(Error::InvalidArgument(
+            format!("split {op} RPC requires a nonzero op_id").into(),
+        ));
+    }
+    Ok(())
 }

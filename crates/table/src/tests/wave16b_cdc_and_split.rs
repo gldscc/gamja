@@ -686,9 +686,13 @@ fn wave16b_split_secondary_indexes_zero_double_pin_and_commit_failure_rollback()
     }
 
     // Seal + purge on `src`: source releases all 3 upper-half row pins immediately!
-    src.seal_split_range(tid, &[], Some(&split_med))?;
+    src.seal_split_range(&contracts::table::SplitSealReq::unconditional(
+        tid,
+        vec![],
+        Some(split_med.clone()),
+    ))?;
     assert_eq!(
-        src.purge_fenced_out_split_range(tid, &[], Some(&split_med))?,
+        src.purge_fenced_out_split_range_all(tid, &[], Some(&split_med))?,
         3
     );
     for ptr in &upper_ptrs {

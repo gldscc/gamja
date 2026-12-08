@@ -1,4 +1,5 @@
 use super::PersistentMap;
+use crate::store::TableSplitOp;
 use contracts::table::{PartitionDirectorySnapshot, TableId, TableSchema};
 use std::sync::Arc;
 
@@ -15,20 +16,23 @@ pub struct PartitionDirectory {
     pub partitions: PersistentMap<TableId, Arc<PartitionDirectorySnapshot>>,
 }
 
-/// Table schemas, ID mappings, and partition directories.
+/// Table schemas, ID mappings, partition directories, and in-flight split operations.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(in crate::store) struct CatalogSnapshot {
     pub(in crate::store) table_catalog: Arc<TableCatalog>,
     pub(in crate::store) partition_directory: Arc<PartitionDirectory>,
+    pub(in crate::store) split_ops: PersistentMap<TableId, Arc<TableSplitOp>>,
 }
 
-/// Incremental table catalog and partition directory mutations from a transaction.
+/// Incremental table catalog, partition directory, and split-op mutations from a transaction.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(in crate::store) struct CatalogSnapshotDelta {
     pub(in crate::store) upsert_tables: Vec<TableSchema>,
     pub(in crate::store) delete_tables: Vec<(TableId, String)>,
     pub(in crate::store) upsert_directories: Vec<PartitionDirectorySnapshot>,
     pub(in crate::store) delete_directories: Vec<TableId>,
+    pub(in crate::store) upsert_split_ops: Vec<TableSplitOp>,
+    pub(in crate::store) delete_split_ops: Vec<TableId>,
 }
 
 impl CatalogSnapshotDelta {
@@ -37,6 +41,8 @@ impl CatalogSnapshotDelta {
         self.delete_tables.extend(other.delete_tables);
         self.upsert_directories.extend(other.upsert_directories);
         self.delete_directories.extend(other.delete_directories);
+        self.upsert_split_ops.extend(other.upsert_split_ops);
+        self.delete_split_ops.extend(other.delete_split_ops);
     }
 }
 
@@ -62,6 +68,12 @@ impl CatalogSnapshot {
             for dir in delta.upsert_directories {
                 dirs.partitions.insert(dir.table_id, Arc::new(dir));
             }
+        }
+        for table_id in delta.delete_split_ops {
+            self.split_ops.remove(&table_id);
+        }
+        for op in delta.upsert_split_ops {
+            self.split_ops.insert(op.table_id, Arc::new(op));
         }
     }
 }

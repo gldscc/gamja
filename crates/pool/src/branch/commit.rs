@@ -35,7 +35,7 @@ impl OwnedKvOp {
     }
 }
 
-pub(super) fn lock_catalog() -> MutexGuard<'static, ()> {
+pub(crate) fn lock_catalog() -> MutexGuard<'static, ()> {
     BRANCH_CATALOG_LOCK.lock()
 }
 
@@ -48,7 +48,7 @@ pub(super) fn branch_lock_shard(branch_id: &BranchId) -> usize {
     (hash as usize) & (OVERLAY_LOCK_SHARDS - 1)
 }
 
-pub(super) fn lock_overlay(branch_id: &BranchId) -> MutexGuard<'static, ()> {
+pub(crate) fn lock_overlay(branch_id: &BranchId) -> MutexGuard<'static, ()> {
     BRANCH_OVERLAY_LOCKS[branch_lock_shard(branch_id)].lock()
 }
 

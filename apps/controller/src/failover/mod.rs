@@ -91,6 +91,9 @@ pub fn reconcile_once(consensus: &ConsensusEngine) -> Result<()> {
     if !consensus.is_leader() || !consensus.has_active_quorum() {
         return Ok(());
     }
+    if !consensus.store().list_table_split_ops().is_empty() {
+        let _ = crate::table_split::reconcile_all_table_splits(consensus);
+    }
     let grace_ms = consensus.config().failover_grace_ms;
     if grace_ms == 0 {
         return Ok(());
