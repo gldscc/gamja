@@ -11,7 +11,6 @@ const EXPECTED_SCENARIOS: &[&str] = &["codec", "volume", "table", "s3", "sqs", "
 fn run_ci_metrics(args: &[&str]) -> (serde_json::Value, Duration) {
     let start = Instant::now();
     let output = Command::new(env!("CARGO_BIN_EXE_gamja-ci-metrics"))
-        .env("GAMJA_TEST_FAST_SYNC", "1")
         .args(args)
         .output()
         .unwrap();
@@ -30,12 +29,14 @@ fn consecutive_runs_are_deterministic_and_complete_under_three_seconds() {
     let (run1, elapsed1) = run_ci_metrics(&[]);
     let (run2, elapsed2) = run_ci_metrics(&[]);
 
-    // Both consecutive debug runs must complete well under the 3s CI budget.
-    // Allow generous slack only if the host is heavily loaded during parallel nextest;
-    // the warm second run is the steady-state signal.
+    // Both consecutive plain debug invocations must complete under the 3s CI budget.
+    assert!(
+        elapsed1 < Duration::from_secs(3),
+        "gamja-ci-metrics first plain debug run took {elapsed1:?}, expected < 3s"
+    );
     assert!(
         elapsed2 < Duration::from_secs(3),
-        "gamja-ci-metrics warm run took {elapsed2:?} (first run {elapsed1:?}), expected < 3s"
+        "gamja-ci-metrics second plain debug run took {elapsed2:?}, expected < 3s"
     );
 
     for report in [&run1, &run2] {
@@ -93,19 +94,10 @@ fn consecutive_runs_are_deterministic_and_complete_under_three_seconds() {
             count_a, count_b,
             "{expected_name}: alloc_count drifted across runs"
         );
-        if *expected_name == "sqs" {
-            // `SqsCatalog` stores `now_secs()` in `AttributeValue::N`, whose decimal
-            // normalization strips trailing zeros when `now_secs() % 10 == 0` (~6 bytes).
-            assert!(
-                bytes_a.abs_diff(bytes_b) <= 32,
-                "sqs: alloc_bytes drifted by more than trailing-zero normalization ({bytes_a} vs {bytes_b})"
-            );
-        } else {
-            assert_eq!(
-                bytes_a, bytes_b,
-                "{expected_name}: alloc_bytes drifted across runs"
-            );
-        }
+        assert_eq!(
+            bytes_a, bytes_b,
+            "{expected_name}: alloc_bytes drifted across runs"
+        );
     }
 }
 

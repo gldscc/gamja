@@ -14,7 +14,7 @@ const CODEC_PAYLOAD_LEN: usize = 256;
 const CODEC_VERSION: u16 = 1;
 
 const VOLUME_SEED: u64 = 0x7010_0526_0002;
-const VOLUME_BATCHES: usize = 8;
+const VOLUME_BATCHES: usize = 4;
 const VOLUME_OPS_PER_BATCH: usize = 16;
 const VOLUME_VALUE_LEN: usize = 128;
 

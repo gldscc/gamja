@@ -26,8 +26,13 @@ struct CountingAlloc {
     alloc_count: AtomicU64,
     dealloc_count: AtomicU64,
     alloc_bytes: AtomicU64,
+    /// Exact process-wide live bytes (never zeroed across windows so pre-window frees
+    /// cannot underflow or distort live accounting).
     live_bytes: AtomicU64,
-    peak_live_bytes: AtomicU64,
+    /// Process-wide `live_bytes` captured at the start of the active window.
+    window_base_live: AtomicU64,
+    /// Peak process-wide `live_bytes` observed during the active window.
+    window_peak_live: AtomicU64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,7 +51,8 @@ impl CountingAlloc {
             dealloc_count: AtomicU64::new(0),
             alloc_bytes: AtomicU64::new(0),
             live_bytes: AtomicU64::new(0),
-            peak_live_bytes: AtomicU64::new(0),
+            window_base_live: AtomicU64::new(0),
+            window_peak_live: AtomicU64::new(0),
         }
     }
 
@@ -57,7 +63,7 @@ impl CountingAlloc {
             .live_bytes
             .fetch_add(size, Ordering::Relaxed)
             .saturating_add(size);
-        self.peak_live_bytes.fetch_max(live, Ordering::Relaxed);
+        self.window_peak_live.fetch_max(live, Ordering::Relaxed);
     }
 
     fn record_dealloc(&self, size: u64) {
@@ -75,7 +81,7 @@ impl CountingAlloc {
                 .live_bytes
                 .fetch_add(delta, Ordering::Relaxed)
                 .saturating_add(delta);
-            self.peak_live_bytes.fetch_max(live, Ordering::Relaxed);
+            self.window_peak_live.fetch_max(live, Ordering::Relaxed);
         } else {
             self.sub_live(old_size - new_size);
         }
@@ -90,20 +96,23 @@ impl CountingAlloc {
     }
 
     fn reset_window(&self) {
+        let base = self.live_bytes.load(Ordering::SeqCst);
         self.alloc_count.store(0, Ordering::SeqCst);
         self.dealloc_count.store(0, Ordering::SeqCst);
         self.alloc_bytes.store(0, Ordering::SeqCst);
-        self.live_bytes.store(0, Ordering::SeqCst);
-        self.peak_live_bytes.store(0, Ordering::SeqCst);
+        self.window_base_live.store(base, Ordering::SeqCst);
+        self.window_peak_live.store(base, Ordering::SeqCst);
     }
 
     fn snapshot(&self) -> AllocSnapshot {
+        let base = self.window_base_live.load(Ordering::SeqCst);
+        let window_peak = self.window_peak_live.load(Ordering::SeqCst);
         AllocSnapshot {
             alloc_count: self.alloc_count.load(Ordering::SeqCst),
             dealloc_count: self.dealloc_count.load(Ordering::SeqCst),
             alloc_bytes: self.alloc_bytes.load(Ordering::SeqCst),
             live_bytes: self.live_bytes.load(Ordering::SeqCst),
-            peak_live_bytes: self.peak_live_bytes.load(Ordering::SeqCst),
+            peak_live_bytes: window_peak.saturating_sub(base),
         }
     }
 }
@@ -332,8 +341,8 @@ mod tests {
         assert_eq!(s3.live_bytes, 192);
         assert_eq!(s3.peak_live_bytes, 896);
 
-        // Dealloc more than live_bytes -> saturates at 0 without underflow
-        counter.record_dealloc(1024);
+        // Dealloc remaining 192 bytes -> live returns cleanly to 0
+        counter.record_dealloc(192);
         let s4 = counter.snapshot();
         assert_eq!(s4.live_bytes, 0);
         assert_eq!(s4.peak_live_bytes, 896);
@@ -345,6 +354,36 @@ mod tests {
         assert_eq!(s5.alloc_bytes, 0);
         assert_eq!(s5.live_bytes, 0);
         assert_eq!(s5.peak_live_bytes, 0);
+    }
+
+    #[test]
+    fn counting_alloc_preserves_live_bytes_when_pre_window_alloc_is_freed_in_window() {
+        let counter = CountingAlloc::new();
+        // Pre-window allocation of 1000 bytes.
+        counter.record_alloc(1000);
+        counter.reset_window();
+        let base = counter.snapshot();
+        assert_eq!(base.live_bytes, 1000);
+        assert_eq!(base.peak_live_bytes, 0);
+
+        // Allocate 256 bytes inside the window -> live 1256, net window peak 256.
+        counter.record_alloc(256);
+        let mid = counter.snapshot();
+        assert_eq!(mid.live_bytes, 1256);
+        assert_eq!(mid.peak_live_bytes, 256);
+
+        // Free the 1000-byte pre-window allocation -> live must remain 256 (not 0).
+        counter.record_dealloc(1000);
+        let after_pre_free = counter.snapshot();
+        assert_eq!(after_pre_free.live_bytes, 256);
+        assert_eq!(after_pre_free.peak_live_bytes, 256);
+
+        // Subsequent in-window allocation of 1024 bytes builds on exact live=256 -> live 1280,
+        // net window peak = 1280 - 1000 = 280.
+        counter.record_alloc(1024);
+        let after_second = counter.snapshot();
+        assert_eq!(after_second.live_bytes, 1280);
+        assert_eq!(after_second.peak_live_bytes, 280);
     }
 
     #[test]

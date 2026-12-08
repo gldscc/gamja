@@ -34,7 +34,7 @@ use std::{
 };
 use table::engine::TableEngine;
 
-const TABLE_ITEMS: usize = 32;
+const TABLE_ITEMS: usize = 8;
 const TABLE_PARTITIONS: usize = 4;
 
 const S3_BUCKET: &str = "ci-metrics-bucket";

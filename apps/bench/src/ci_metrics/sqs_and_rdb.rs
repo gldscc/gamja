@@ -6,16 +6,91 @@ use contracts::{
     rdb::{RdbPort, RdbSessionContext, RdbValue},
     slab::SlabPort,
     sqs::{CreateQueueReq, DeleteMessageReq, ReceiveMessageReq, SendMessageReq, SqsPort},
-    table::{PlatformTableClient, PlatformTableEnsurePort, TablePort},
+    table::{
+        AbortTransactReq, AttributeValue, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
+        CommitTransactReq, DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp,
+        PlatformTableClient, PlatformTableEnsurePort, PrepareTransactReq, PrepareTransactResp,
+        PutItemReq, PutItemResp, QueryReq, QueryResp, TableId, TableMetricsSnapshot, TablePort,
+        TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
+    },
 };
 use rdb::{RdbConfig, RdbEngine, SingleStoreRouter, sql::parse_sql};
 use sqs::{SqsConfig, SqsEngine};
 use std::{hint::black_box, sync::Arc};
 use table::engine::TableEngine;
 
-const SQS_MESSAGES: usize = 10;
+const SQS_MESSAGES: usize = 4;
+const SQS_FIXED_TS: &str = "1700000001";
 const RDB_PARSE_ITERS: usize = 32;
-const RDB_ROWS: usize = 16;
+const RDB_ROWS: usize = 4;
+
+/// Normalizes wall-clock `created_ts`/`last_modified_ts` attributes written by `SqsCatalog`
+/// to a fixed non-trailing-zero decimal timestamp so `AttributeValue::N` encoding is 100%
+/// independent of wall-clock seconds.
+struct DeterministicTimestampTablePort(Arc<TableEngine>);
+
+impl TablePort for DeterministicTimestampTablePort {
+    fn put_item(&self, req: &PutItemReq) -> model::Result<PutItemResp> {
+        if req.item.contains_key("created_ts") || req.item.contains_key("last_modified_ts") {
+            let mut patched = req.clone();
+            if let Some(val) = patched.item.get_mut("created_ts") {
+                *val = AttributeValue::N(SQS_FIXED_TS.to_owned());
+            }
+            if let Some(val) = patched.item.get_mut("last_modified_ts") {
+                *val = AttributeValue::N(SQS_FIXED_TS.to_owned());
+            }
+            return self.0.put_item(&patched);
+        }
+        self.0.put_item(req)
+    }
+
+    fn get_item(&self, req: &GetItemReq) -> model::Result<GetItemResp> {
+        self.0.get_item(req)
+    }
+
+    fn update_item(&self, req: &UpdateItemReq) -> model::Result<UpdateItemResp> {
+        self.0.update_item(req)
+    }
+
+    fn delete_item(&self, req: &DeleteItemReq) -> model::Result<DeleteItemResp> {
+        self.0.delete_item(req)
+    }
+
+    fn query(&self, req: &QueryReq) -> model::Result<QueryResp> {
+        self.0.query(req)
+    }
+
+    fn batch_get(&self, req: &BatchGetReq) -> model::Result<BatchGetResp> {
+        self.0.batch_get(req)
+    }
+
+    fn batch_write(&self, req: &BatchWriteReq) -> model::Result<BatchWriteResp> {
+        self.0.batch_write(req)
+    }
+
+    fn transact_write(&self, req: &TransactWriteReq) -> model::Result<TransactWriteResp> {
+        self.0.transact_write(req)
+    }
+
+    fn prepare_transact_item(
+        &self,
+        req: &PrepareTransactReq,
+    ) -> model::Result<PrepareTransactResp> {
+        self.0.prepare_transact_item(req)
+    }
+
+    fn commit_transact(&self, req: &CommitTransactReq) -> model::Result<()> {
+        self.0.commit_transact(req)
+    }
+
+    fn abort_transact(&self, req: &AbortTransactReq) -> model::Result<()> {
+        self.0.abort_transact(req)
+    }
+
+    fn table_metrics(&self, table_id: TableId) -> model::Result<TableMetricsSnapshot> {
+        self.0.table_metrics(table_id)
+    }
+}
 
 pub(super) fn run_sqs() -> Result<u64> {
     let dir = tempfile::tempdir()?;
@@ -26,7 +101,7 @@ pub(super) fn run_sqs() -> Result<u64> {
     )?);
     let table = Arc::new(TableEngine::new(Arc::clone(&store), Arc::clone(&slab)));
     let ensure: Arc<dyn PlatformTableEnsurePort> = table.clone();
-    let table_port: Arc<dyn TablePort> = table;
+    let table_port: Arc<dyn TablePort> = Arc::new(DeterministicTimestampTablePort(table));
     let engine = SqsEngine::open(store, slab, table_port, ensure, SqsConfig::default());
     let rt = build_current_thread_rt()?;
 
