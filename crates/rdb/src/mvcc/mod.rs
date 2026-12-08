@@ -4,14 +4,23 @@
 //! bounded active transactions + idle-in-transaction TTL reaping, monotonic persisted
 //! `commit_seq`, and atomic KV-persisted `aws_sqs` outbox delivery.
 
+mod conflicts;
 pub mod outbox;
 mod tx_state;
+
+use conflicts::{
+    CommittedTxRecord, LockEntry, release_locks_inner, release_unique_reservations_keys,
+    validate_mvcc_conflicts,
+};
 
 pub use outbox::{
     RDB_OUTBOX_PREFIX, delete_outbox_key, delete_outbox_key_durable, dispatch_outbox_message,
     drain_outbox_for_store, drain_outbox_for_store_durable, list_persisted_outbox,
 };
-pub use tx_state::{BeginTxParams, RowLockMode, StagedVectorOp, StatementCheckpoint, TxState};
+pub use tx_state::{
+    BeginTxParams, RowLockMode, StagedVectorOp, StatementCheckpoint, TxState, UniqueConflictPolicy,
+    UniqueReservationKey,
+};
 
 use crate::{
     storage::branch_io::{
@@ -49,25 +58,31 @@ pub const MAX_ACTIVE_TXS: usize = 4096;
 /// Default idle-in-transaction session timeout (5 minutes).
 pub const DEFAULT_IDLE_IN_TX_TIMEOUT_MS: u64 = 5 * 60 * 1000;
 
-#[derive(Clone, Debug)]
-struct CommittedTxRecord {
-    commit_seq: u64,
-    start_seq: u64,
-    write_keys: BTreeSet<Vec<u8>>,
-    read_keys: BTreeSet<Vec<u8>>,
-    read_prefixes: BTreeSet<Vec<u8>>,
-}
-
-#[derive(Default)]
-struct LockEntry {
-    exclusive: Option<RdbTxId>,
-    shared: BTreeSet<RdbTxId>,
-}
-
 struct TxManagerInner {
     active: BTreeMap<RdbTxId, TxState>,
     history: VecDeque<CommittedTxRecord>,
     locks: BTreeMap<Vec<u8>, LockEntry>,
+    /// Exclusive transaction-scoped unique-key reservations held from DML check through
+    /// durable KV commit completion (or rollback / statement restore / savepoint rollback / reap).
+    unique_reservations: BTreeMap<UniqueReservationKey, RdbTxId>,
+}
+
+/// RAII guard releasing a committing transaction's unique-key reservations after durable KV
+/// persistence completes (or immediately on KV commit error / unwind).
+struct UniqueReservationGuard<'a> {
+    inner: &'a Mutex<TxManagerInner>,
+    tx_id: RdbTxId,
+    keys: BTreeSet<UniqueReservationKey>,
+}
+
+impl Drop for UniqueReservationGuard<'_> {
+    fn drop(&mut self) {
+        if self.keys.is_empty() {
+            return;
+        }
+        let mut guard = self.inner.lock();
+        release_unique_reservations_keys(&mut guard.unique_reservations, self.tx_id, &self.keys);
+    }
 }
 
 /// Coordinates active MVCC transactions, row locks, SI/SSI conflict checks, idle reaping,
@@ -109,6 +124,7 @@ impl TxManager {
                 active: BTreeMap::new(),
                 history: VecDeque::with_capacity(MAX_COMMIT_HISTORY),
                 locks: BTreeMap::new(),
+                unique_reservations: BTreeMap::new(),
             }),
         }
     }
@@ -155,6 +171,10 @@ impl TxManager {
 
     pub fn active_lock_count(&self) -> usize {
         self.inner.lock().locks.len()
+    }
+
+    pub fn active_unique_reservation_count(&self) -> usize {
+        self.inner.lock().unique_reservations.len()
     }
 
     /// Monotonically recover `commit_seq` from the persisted system metadata key across `stores`.
@@ -286,12 +306,108 @@ impl TxManager {
         Ok(())
     }
 
+    /// Atomically acquire exclusive transaction-scoped reservations for `keys` in canonical
+    /// lexicographical order. Re-entrant for keys already reserved by `tx_id`; all-or-nothing
+    /// fail-closed (no partial reservations, zero blocking/deadlock) if any key is held by
+    /// another active or committing transaction.
+    pub fn reserve_unique_keys(
+        &self,
+        tx_id: RdbTxId,
+        keys: &[(Vec<u8>, String)],
+        policy: UniqueConflictPolicy,
+    ) -> RdbResult<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let mut canonical: Vec<(&[u8], &str)> = keys
+            .iter()
+            .map(|(k, name)| (k.as_slice(), name.as_str()))
+            .collect();
+        canonical.sort_by(|a, b| a.0.cmp(b.0));
+        canonical.dedup_by(|a, b| a.0 == b.0);
+
+        let now = self.clock.now_ms();
+        let mut guard = self.inner.lock();
+        let branch = {
+            let tx = guard.active.get_mut(&tx_id).ok_or_else(|| {
+                RdbError::undefined_object(format!("transaction {} is not active", tx_id.0))
+            })?;
+            tx.last_activity_ms = now;
+            tx.branch.clone()
+        };
+
+        let mut rkeys = Vec::with_capacity(canonical.len());
+        for (raw_key, index_name) in canonical {
+            let rkey = UniqueReservationKey {
+                branch: branch.clone(),
+                key: raw_key.to_vec(),
+            };
+            if let Some(&holder) = guard.unique_reservations.get(&rkey)
+                && holder != tx_id
+            {
+                return Err(match policy {
+                    UniqueConflictPolicy::UniqueViolation => RdbError::unique_violation(format!(
+                        "duplicate key value violates unique index \"{index_name}\""
+                    )),
+                    UniqueConflictPolicy::SerializationFailure => RdbError::serialization_failure(
+                        "could not serialize access due to concurrent unique key modification",
+                    ),
+                });
+            }
+            rkeys.push(rkey);
+        }
+
+        for rkey in &rkeys {
+            guard.unique_reservations.insert(rkey.clone(), tx_id);
+        }
+        if let Some(tx) = guard.active.get_mut(&tx_id) {
+            for rkey in rkeys {
+                tx.unique_reservations.insert(rkey);
+            }
+        }
+        Ok(())
+    }
+
+    /// Restore a statement-level checkpoint on mid-statement error, releasing any TOAST extents
+    /// and unique-key reservations acquired during the failed statement.
+    pub fn restore_statement(&self, tx_id: RdbTxId, cp: StatementCheckpoint) -> RdbResult<()> {
+        let now = self.clock.now_ms();
+        let mut guard = self.inner.lock();
+        let released = {
+            let tx = guard.active.get_mut(&tx_id).ok_or_else(|| {
+                RdbError::undefined_object(format!("transaction {} is not active", tx_id.0))
+            })?;
+            tx.last_activity_ms = now;
+            tx.restore_statement(cp)
+        };
+        release_unique_reservations_keys(&mut guard.unique_reservations, tx_id, &released);
+        Ok(())
+    }
+
+    /// Roll back `tx_id` to `SAVEPOINT <name>`, releasing any TOAST extents and unique-key
+    /// reservations acquired after that savepoint.
+    pub fn rollback_to_savepoint(&self, tx_id: RdbTxId, name: &str) -> RdbResult<()> {
+        let now = self.clock.now_ms();
+        let mut guard = self.inner.lock();
+        let released = {
+            let tx = guard.active.get_mut(&tx_id).ok_or_else(|| {
+                RdbError::undefined_object(format!("transaction {} is not active", tx_id.0))
+            })?;
+            tx.last_activity_ms = now;
+            tx.rollback_to_savepoint(name)?
+        };
+        release_unique_reservations_keys(&mut guard.unique_reservations, tx_id, &released);
+        Ok(())
+    }
+
     /// Commit `tx_id` with full SI write-write and SSI rw-antidependency validation, atomic
     /// `Store::commit_kv_ops` (persisting user writes + monotonic `commit_seq` + SQS outbox
     /// records), branch-safe TOAST reference release, and delete-on-confirmed-delivery SQS dispatch.
     ///
-    /// Any error before KV commit succeeds drops `tx` and automatically releases all staged
-    /// TOAST extents via [`StagedExtents`].
+    /// Exclusive unique-key reservations remain held across `commit_branch_mutations_durable` via
+    /// [`UniqueReservationGuard`] so no concurrent transaction can observe an absent key before
+    /// durable KV persistence finishes. Any error before KV commit succeeds drops `tx` and
+    /// automatically releases all staged TOAST extents and unique-key reservations.
     pub async fn commit(
         &self,
         tx_id: RdbTxId,
@@ -311,12 +427,14 @@ impl TxManager {
         };
 
         // Synchronous store-serialized commit phase. `store_guard` is explicitly released before
-        // any error propagation (`StagedExtents::drop`) and before async SQS outbox dispatch.
+        // `reservation_guard` (and before any error propagation / async SQS outbox dispatch),
+        // while `reservation_guard` remains held across `publish_tx_locked` so no concurrent
+        // transaction can observe an absent unique key before durable KV persistence completes.
         let (mut tx, new_seq, outbox_kv, outcome) = {
             let store_lock = store_commit_lock(&store);
             let store_guard = store_lock.lock();
 
-            let (tx, new_seq) = {
+            let (tx, new_seq, reservation_guard) = {
                 let mut guard = self.inner.lock();
                 let tx = guard.active.remove(&tx_id).ok_or_else(|| {
                     RdbError::undefined_object(format!("transaction {} is not active", tx_id.0))
@@ -324,6 +442,11 @@ impl TxManager {
                 release_locks_inner(&mut guard.locks, tx_id);
 
                 if !tx.outbox.is_empty() && sqs.is_none() {
+                    release_unique_reservations_keys(
+                        &mut guard.unique_reservations,
+                        tx_id,
+                        &tx.unique_reservations,
+                    );
                     drop(guard);
                     drop(store_guard);
                     drop(tx);
@@ -333,6 +456,11 @@ impl TxManager {
                 }
 
                 if let Err(conflict) = validate_mvcc_conflicts(&tx, &guard.history) {
+                    release_unique_reservations_keys(
+                        &mut guard.unique_reservations,
+                        tx_id,
+                        &tx.unique_reservations,
+                    );
                     drop(guard);
                     drop(store_guard);
                     drop(tx);
@@ -358,11 +486,18 @@ impl TxManager {
                     }
                     guard.history.push_back(rec);
                 }
-                (tx, new_seq)
+                let reservation_guard = UniqueReservationGuard {
+                    inner: &self.inner,
+                    tx_id,
+                    keys: tx.unique_reservations.clone(),
+                };
+                (tx, new_seq, reservation_guard)
             };
 
             let publish_res = publish_tx_locked(&store_guard, &tx, new_seq);
             drop(store_guard);
+            // Durable KV commit completed (or failed): release unique-key reservations now.
+            drop(reservation_guard);
             let (outbox_kv, outcome) = publish_res?;
             (tx, new_seq, outbox_kv, outcome)
         };
@@ -408,13 +543,21 @@ impl TxManager {
         Ok(new_seq)
     }
 
-    /// Roll back `tx_id`, discarding buffered writes & outbox messages and automatically
-    /// releasing allocated TOAST extents on `Drop`.
+    /// Roll back `tx_id`, discarding buffered writes & outbox messages, releasing row locks and
+    /// unique-key reservations, and automatically releasing allocated TOAST extents on `Drop`.
     pub fn rollback(&self, tx_id: RdbTxId) -> RdbResult<()> {
         let tx = {
             let mut guard = self.inner.lock();
             release_locks_inner(&mut guard.locks, tx_id);
-            guard.active.remove(&tx_id)
+            let tx = guard.active.remove(&tx_id);
+            if let Some(ref state) = tx {
+                release_unique_reservations_keys(
+                    &mut guard.unique_reservations,
+                    tx_id,
+                    &state.unique_reservations,
+                );
+            }
+            tx
         };
         drop(tx);
         Ok(())
@@ -477,70 +620,13 @@ fn reap_idle_locked(guard: &mut TxManagerInner, now_ms: u64, idle_timeout_ms: u6
     for id in &expired_ids {
         release_locks_inner(&mut guard.locks, *id);
         if let Some(tx) = guard.active.remove(id) {
+            release_unique_reservations_keys(
+                &mut guard.unique_reservations,
+                *id,
+                &tx.unique_reservations,
+            );
             expired.push(tx);
         }
     }
     expired
-}
-
-fn release_locks_inner(locks: &mut BTreeMap<Vec<u8>, LockEntry>, tx_id: RdbTxId) {
-    locks.retain(|_, entry| {
-        if entry.exclusive == Some(tx_id) {
-            entry.exclusive = None;
-        }
-        entry.shared.remove(&tx_id);
-        entry.exclusive.is_some() || !entry.shared.is_empty()
-    });
-}
-
-fn key_matches_reads(
-    key: &[u8],
-    read_keys: &BTreeSet<Vec<u8>>,
-    read_prefixes: &BTreeSet<Vec<u8>>,
-) -> bool {
-    if read_keys.contains(key) {
-        return true;
-    }
-    read_prefixes.iter().any(|pfx| key.starts_with(pfx))
-}
-
-fn validate_mvcc_conflicts(tx: &TxState, history: &VecDeque<CommittedTxRecord>) -> RdbResult<()> {
-    if tx.writes.is_empty() {
-        return Ok(());
-    }
-    for committed in history {
-        if committed.commit_seq <= tx.start_seq {
-            continue;
-        }
-        if matches!(
-            tx.isolation,
-            RdbIsolationLevel::RepeatableRead | RdbIsolationLevel::Serializable
-        ) && tx.writes.keys().any(|k| committed.write_keys.contains(k))
-        {
-            return Err(RdbError::serialization_failure(
-                "could not serialize access due to concurrent update (write-write conflict)",
-            ));
-        }
-
-        if tx.isolation == RdbIsolationLevel::Serializable {
-            let concurrent_overlap = committed.commit_seq > tx.start_seq;
-            if concurrent_overlap {
-                let tx_read_conflict = committed
-                    .write_keys
-                    .iter()
-                    .any(|wk| key_matches_reads(wk, &tx.read_keys, &tx.read_prefixes));
-                let committed_read_conflict = tx.writes.keys().any(|wk| {
-                    key_matches_reads(wk, &committed.read_keys, &committed.read_prefixes)
-                });
-                if tx_read_conflict
-                    && (committed_read_conflict || committed.start_seq <= tx.start_seq)
-                {
-                    return Err(RdbError::serialization_failure(
-                        "could not serialize access due to read/write dependencies among transactions (SSI)",
-                    ));
-                }
-            }
-        }
-    }
-    Ok(())
 }

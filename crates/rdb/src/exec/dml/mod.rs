@@ -427,11 +427,7 @@ impl RdbEngine {
             for (row_key, raw_bytes, old_vals) in rows {
                 let pk_bytes = row_key[prefix.len()..].to_vec();
                 let _ = raw_bytes;
-                self.tx_manager.with_tx_mut(tx_id, |tx| {
-                    tx.stage_delete(row_key.clone());
-                    Ok(())
-                })?;
-                self.delete_index_entries_in_tx(&dctx, &pk_bytes, &old_vals)?;
+                self.delete_row_in_tx(&dctx, &row_key, &pk_bytes, &old_vals)?;
                 affected += 1;
                 if !stmt.returning.is_empty() {
                     let (cols, row) = eval_projection_row(
@@ -538,10 +534,7 @@ impl RdbEngine {
                 if autocommit {
                     let _ = self.tx_manager.rollback(tx_id);
                 } else if let Some(checkpoint) = cp {
-                    let _ = self.tx_manager.with_tx_mut(tx_id, |tx| {
-                        tx.restore_statement(checkpoint);
-                        Ok(())
-                    });
+                    let _ = self.tx_manager.restore_statement(tx_id, checkpoint);
                 }
                 Err(err)
             }
