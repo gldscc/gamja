@@ -9,7 +9,8 @@ pub mod outbox;
 mod tx_state;
 
 use conflicts::{
-    CommittedTxRecord, LockEntry, publish_tx_locked, release_locks_inner,
+    CommittedTxRecord, LockEntry, apply_reservation_entry, downgrade_unique_reservations_to_shared,
+    has_reservation_conflict, publish_tx_locked, release_locks_inner,
     release_unique_reservations_keys, validate_mvcc_conflicts,
 };
 
@@ -18,8 +19,8 @@ pub use outbox::{
     drain_outbox_for_store, drain_outbox_for_store_durable, list_persisted_outbox,
 };
 pub use tx_state::{
-    BeginTxParams, RowLockMode, StagedVectorOp, StatementCheckpoint, TxState, UniqueConflictPolicy,
-    UniqueReservationKey,
+    BeginTxParams, ReservationMode, RowLockMode, StagedVectorOp, StatementCheckpoint, TxState,
+    UniqueConflictPolicy, UniqueReservationKey,
 };
 
 use crate::{
@@ -60,9 +61,9 @@ struct TxManagerInner {
     active: BTreeMap<RdbTxId, TxState>,
     history: VecDeque<CommittedTxRecord>,
     locks: BTreeMap<Vec<u8>, LockEntry>,
-    /// Exclusive transaction-scoped unique-key reservations held from DML check through
-    /// durable KV commit completion (or rollback / statement restore / savepoint rollback / reap).
-    unique_reservations: BTreeMap<UniqueReservationKey, RdbTxId>,
+    /// Transaction-scoped unique-key and row-identity reservations (`Shared` or `Exclusive`) held
+    /// from DML check through durable KV commit completion (or rollback / restore / reap).
+    unique_reservations: BTreeMap<UniqueReservationKey, LockEntry>,
 }
 
 /// RAII guard releasing a committing transaction's unique-key reservations after durable KV
@@ -304,14 +305,15 @@ impl TxManager {
         Ok(())
     }
 
-    /// Atomically acquire exclusive transaction-scoped reservations for `keys` in canonical
-    /// lexicographical order. Re-entrant for keys already reserved by `tx_id`; all-or-nothing
-    /// fail-closed (no partial reservations, zero blocking/deadlock) if any key is held by
-    /// another active or committing transaction.
+    /// Atomically acquire transaction-scoped reservations for `keys` in canonical lexicographical
+    /// order (`Exclusive` or `Shared`). Re-entrant for `tx_id`; all-or-nothing fail-closed (no
+    /// partial reservations, zero blocking/deadlock) if any key is held incompatibly by another
+    /// active or committing transaction.
     pub fn reserve_unique_keys(
         &self,
         tx_id: RdbTxId,
         keys: &[(Vec<u8>, String)],
+        mode: ReservationMode,
         policy: UniqueConflictPolicy,
     ) -> RdbResult<()> {
         if keys.is_empty() {
@@ -340,8 +342,8 @@ impl TxManager {
                 branch: branch.clone(),
                 key: raw_key.to_vec(),
             };
-            if let Some(&holder) = guard.unique_reservations.get(&rkey)
-                && holder != tx_id
+            if let Some(entry) = guard.unique_reservations.get(&rkey)
+                && has_reservation_conflict(entry, tx_id, mode)
             {
                 return Err(match policy {
                     UniqueConflictPolicy::UniqueViolation => RdbError::unique_violation(format!(
@@ -356,11 +358,15 @@ impl TxManager {
         }
 
         for rkey in &rkeys {
-            guard.unique_reservations.insert(rkey.clone(), tx_id);
+            let entry = guard.unique_reservations.entry(rkey.clone()).or_default();
+            apply_reservation_entry(entry, tx_id, mode);
         }
         if let Some(tx) = guard.active.get_mut(&tx_id) {
             for rkey in rkeys {
-                tx.unique_reservations.insert(rkey);
+                let slot = tx.unique_reservations.entry(rkey).or_insert(mode);
+                if mode == ReservationMode::Exclusive {
+                    *slot = ReservationMode::Exclusive;
+                }
             }
         }
         Ok(())
@@ -371,7 +377,7 @@ impl TxManager {
     pub fn restore_statement(&self, tx_id: RdbTxId, cp: StatementCheckpoint) -> RdbResult<()> {
         let now = self.clock.now_ms();
         let mut guard = self.inner.lock();
-        let released = {
+        let (released, downgraded) = {
             let tx = guard.active.get_mut(&tx_id).ok_or_else(|| {
                 RdbError::undefined_object(format!("transaction {} is not active", tx_id.0))
             })?;
@@ -379,6 +385,7 @@ impl TxManager {
             tx.restore_statement(cp)
         };
         release_unique_reservations_keys(&mut guard.unique_reservations, tx_id, &released);
+        downgrade_unique_reservations_to_shared(&mut guard.unique_reservations, tx_id, &downgraded);
         Ok(())
     }
 
@@ -387,7 +394,7 @@ impl TxManager {
     pub fn rollback_to_savepoint(&self, tx_id: RdbTxId, name: &str) -> RdbResult<()> {
         let now = self.clock.now_ms();
         let mut guard = self.inner.lock();
-        let released = {
+        let (released, downgraded) = {
             let tx = guard.active.get_mut(&tx_id).ok_or_else(|| {
                 RdbError::undefined_object(format!("transaction {} is not active", tx_id.0))
             })?;
@@ -395,6 +402,7 @@ impl TxManager {
             tx.rollback_to_savepoint(name)?
         };
         release_unique_reservations_keys(&mut guard.unique_reservations, tx_id, &released);
+        downgrade_unique_reservations_to_shared(&mut guard.unique_reservations, tx_id, &downgraded);
         Ok(())
     }
 
@@ -443,7 +451,7 @@ impl TxManager {
                     release_unique_reservations_keys(
                         &mut guard.unique_reservations,
                         tx_id,
-                        &tx.unique_reservations,
+                        tx.unique_reservations.keys(),
                     );
                     drop(guard);
                     drop(store_guard);
@@ -457,7 +465,7 @@ impl TxManager {
                     release_unique_reservations_keys(
                         &mut guard.unique_reservations,
                         tx_id,
-                        &tx.unique_reservations,
+                        tx.unique_reservations.keys(),
                     );
                     drop(guard);
                     drop(store_guard);
@@ -487,7 +495,7 @@ impl TxManager {
                 let reservation_guard = UniqueReservationGuard {
                     inner: &self.inner,
                     tx_id,
-                    keys: tx.unique_reservations.clone(),
+                    keys: tx.unique_reservations.keys().cloned().collect(),
                 };
                 (tx, new_seq, reservation_guard)
             };
@@ -552,7 +560,7 @@ impl TxManager {
                 release_unique_reservations_keys(
                     &mut guard.unique_reservations,
                     tx_id,
-                    &state.unique_reservations,
+                    state.unique_reservations.keys(),
                 );
             }
             tx
@@ -579,7 +587,7 @@ fn reap_idle_locked(guard: &mut TxManagerInner, now_ms: u64, idle_timeout_ms: u6
             release_unique_reservations_keys(
                 &mut guard.unique_reservations,
                 *id,
-                &tx.unique_reservations,
+                tx.unique_reservations.keys(),
             );
             expired.push(tx);
         }

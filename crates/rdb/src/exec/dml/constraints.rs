@@ -5,7 +5,7 @@ use crate::{
     catalog::{IndexMeta, IndexMethod, TableConstraint},
     exec::{RdbEngine, plan::ParentKeyLookup, table_eval_columns},
     expr::{EvalContext, EvalRow, eval_expr, is_truthy},
-    mvcc::UniqueConflictPolicy,
+    mvcc::{ReservationMode, UniqueConflictPolicy},
     sql::parse_expr_str,
     storage::{
         keys::{encode_order_key, index_entry_key, sequence_key, table_row_key, table_row_prefix},
@@ -207,6 +207,7 @@ impl RdbEngine {
         self.tx_manager.reserve_unique_keys(
             dctx.tx_id,
             &unique_keys,
+            ReservationMode::Exclusive,
             UniqueConflictPolicy::UniqueViolation,
         )?;
 
@@ -256,6 +257,7 @@ impl RdbEngine {
         self.tx_manager.reserve_unique_keys(
             dctx.tx_id,
             &[(old_row_key.to_vec(), pkey_name)],
+            ReservationMode::Exclusive,
             UniqueConflictPolicy::SerializationFailure,
         )?;
         let current = self.read_kv_in_tx(
@@ -266,6 +268,37 @@ impl RdbEngine {
             None,
         )?;
         if current.as_deref() != Some(expected_bytes) {
+            return Err(RdbError::serialization_failure(
+                "could not serialize access due to concurrent update or delete",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Reserve `old_row_key` in `Shared` mode for an in-place PK-unchanged `UPDATE` on a PK-only
+    /// table and verify the row still exists at `old_row_key`. Compatible with concurrent in-place
+    /// `READ COMMITTED` updates, but mutually exclusive with any PK-changing `UPDATE` or `DELETE`
+    /// so a moved/deleted row can never be recreated at its old key.
+    fn reserve_shared_row_identity(
+        &self,
+        dctx: &DmlTableCtx<'_>,
+        old_row_key: &[u8],
+    ) -> RdbResult<()> {
+        let pkey_name = format!("{}_pkey", dctx.tbl.name);
+        self.tx_manager.reserve_unique_keys(
+            dctx.tx_id,
+            &[(old_row_key.to_vec(), pkey_name)],
+            ReservationMode::Shared,
+            UniqueConflictPolicy::SerializationFailure,
+        )?;
+        let current = self.read_kv_in_tx(
+            Some(dctx.tx_id),
+            dctx.db,
+            dctx.root_db_id,
+            old_row_key,
+            None,
+        )?;
+        if current.is_none() {
             return Err(RdbError::serialization_failure(
                 "could not serialize access due to concurrent update or delete",
             ));
@@ -296,12 +329,16 @@ impl RdbEngine {
             .iter()
             .any(|ix| ix.method == IndexMethod::BTree);
 
-        // When the table has any secondary B-tree index (unique or non-unique) or the PK changes,
-        // reserve and revalidate `old_row_key` FIRST so full-row updates cannot race with
-        // concurrent unique-key changes or stage mutations from a stale scan. PK-only tables with
-        // unchanged PK preserve `READ COMMITTED` last-writer-wins serialization at commit.
+        // Every full-row UPDATE participates in the shared row-mutation boundary:
+        // - Tables with secondary B-tree indexes or PK changes take an Exclusive reservation and
+        //   revalidate exact row bytes.
+        // - In-place PK-unchanged UPDATEs on PK-only tables take a Shared reservation and verify
+        //   row existence so they serialize with PK-changing UPDATEs / DELETEs while allowing
+        //   concurrent in-place READ COMMITTED updates to serialize at StoreCommitGuard.
         if pk_changed || has_btree_index {
             self.reserve_and_revalidate_row(dctx, inp.old_row_key, inp.old_bytes)?;
+        } else {
+            self.reserve_shared_row_identity(dctx, inp.old_row_key)?;
         }
 
         let mut freed_unique_keys: Vec<(Vec<u8>, String)> = Vec::new();
@@ -331,11 +368,13 @@ impl RdbEngine {
         self.tx_manager.reserve_unique_keys(
             dctx.tx_id,
             &freed_unique_keys,
+            ReservationMode::Exclusive,
             UniqueConflictPolicy::SerializationFailure,
         )?;
         self.tx_manager.reserve_unique_keys(
             dctx.tx_id,
             &claimed_unique_keys,
+            ReservationMode::Exclusive,
             UniqueConflictPolicy::UniqueViolation,
         )?;
         if pk_changed
@@ -382,21 +421,17 @@ impl RdbEngine {
         old_bytes: &[u8],
         old_vals: &[RdbValue],
     ) -> RdbResult<()> {
-        let has_btree_index = dctx
-            .indexes
-            .iter()
-            .any(|ix| ix.method == IndexMethod::BTree);
-        if has_btree_index {
-            // Reserve and revalidate the row BEFORE reserving/deleting unique index entries so a
-            // stale scan cannot delete an outdated index key and leave a peer's new entry orphaned.
-            self.reserve_and_revalidate_row(dctx, row_key, old_bytes)?;
-            let unique_keys = collect_unique_btree_keys(dctx, old_vals, &BTreeSet::new());
-            self.tx_manager.reserve_unique_keys(
-                dctx.tx_id,
-                &unique_keys,
-                UniqueConflictPolicy::SerializationFailure,
-            )?;
-        }
+        // Always reserve `row_key` exclusively and revalidate the scanned row bytes so DELETE
+        // serializes with concurrent PK-unchanged / PK-changing UPDATEs and never leaves stale
+        // secondary unique index entries behind.
+        self.reserve_and_revalidate_row(dctx, row_key, old_bytes)?;
+        let unique_keys = collect_unique_btree_keys(dctx, old_vals, &BTreeSet::new());
+        self.tx_manager.reserve_unique_keys(
+            dctx.tx_id,
+            &unique_keys,
+            ReservationMode::Exclusive,
+            UniqueConflictPolicy::SerializationFailure,
+        )?;
         self.tx_manager.with_tx_mut(dctx.tx_id, |tx| {
             tx.stage_delete(row_key.to_vec());
             Ok(())
@@ -424,6 +459,7 @@ impl RdbEngine {
         self.tx_manager.reserve_unique_keys(
             dctx.tx_id,
             &unique_keys,
+            ReservationMode::Exclusive,
             UniqueConflictPolicy::UniqueViolation,
         )?;
         for ix in dctx.indexes {

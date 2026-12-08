@@ -1,7 +1,7 @@
 //! SI write-write and SSI rw-antidependency conflict validation for committed MVCC history.
 
 use super::{
-    TxState, UniqueReservationKey,
+    ReservationMode, TxState, UniqueReservationKey,
     outbox::{encode_outbox_key, encode_outbox_record},
 };
 use crate::storage::branch_io::{
@@ -59,14 +59,72 @@ pub(super) struct LockEntry {
     pub(super) shared: BTreeSet<RdbTxId>,
 }
 
+pub(super) fn has_reservation_conflict(
+    entry: &LockEntry,
+    tx_id: RdbTxId,
+    mode: ReservationMode,
+) -> bool {
+    if let Some(holder) = entry.exclusive
+        && holder != tx_id
+    {
+        return true;
+    }
+    match mode {
+        ReservationMode::Shared => false,
+        ReservationMode::Exclusive => entry.shared.iter().any(|&h| h != tx_id),
+    }
+}
+
+pub(super) fn apply_reservation_entry(
+    entry: &mut LockEntry,
+    tx_id: RdbTxId,
+    mode: ReservationMode,
+) {
+    match mode {
+        ReservationMode::Shared => {
+            if entry.exclusive != Some(tx_id) {
+                entry.shared.insert(tx_id);
+            }
+        }
+        ReservationMode::Exclusive => {
+            entry.shared.remove(&tx_id);
+            entry.exclusive = Some(tx_id);
+        }
+    }
+}
+
 pub(super) fn release_unique_reservations_keys<'a>(
-    reservations: &mut BTreeMap<UniqueReservationKey, RdbTxId>,
+    reservations: &mut BTreeMap<UniqueReservationKey, LockEntry>,
     tx_id: RdbTxId,
     keys: impl IntoIterator<Item = &'a UniqueReservationKey>,
 ) {
     for key in keys {
-        if reservations.get(key) == Some(&tx_id) {
+        let should_remove = if let Some(entry) = reservations.get_mut(key) {
+            if entry.exclusive == Some(tx_id) {
+                entry.exclusive = None;
+            }
+            entry.shared.remove(&tx_id);
+            entry.exclusive.is_none() && entry.shared.is_empty()
+        } else {
+            false
+        };
+        if should_remove {
             reservations.remove(key);
+        }
+    }
+}
+
+pub(super) fn downgrade_unique_reservations_to_shared<'a>(
+    reservations: &mut BTreeMap<UniqueReservationKey, LockEntry>,
+    tx_id: RdbTxId,
+    keys: impl IntoIterator<Item = &'a UniqueReservationKey>,
+) {
+    for key in keys {
+        if let Some(entry) = reservations.get_mut(key)
+            && entry.exclusive == Some(tx_id)
+        {
+            entry.exclusive = None;
+            entry.shared.insert(tx_id);
         }
     }
 }

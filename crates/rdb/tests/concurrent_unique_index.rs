@@ -1092,3 +1092,160 @@ async fn delete_insert_reuse_multi_index_no_deadlock_and_cow_branch_isolation() 
     assert_eq!(br_row.rows[0].values[0], RdbValue::Int4(501));
     assert_eq!(engine.tx_manager().active_unique_reservation_count(), 0);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pk_only_table_serializes_in_place_update_with_pk_changing_update() {
+    let dir = tempfile::tempdir().unwrap();
+    let slab = Arc::new(InMemSlab::default());
+    let cat_slab = Arc::new(InMemSlab::default());
+    let engine = open_k4_engine(dir.path(), true, Arc::clone(&slab), Arc::clone(&cat_slab));
+    let base = default_session();
+
+    // Primary-key-only table (zero secondary unique/non-unique B-tree indexes).
+    engine
+        .execute_statement(
+            &base,
+            "CREATE TABLE pk_only (id INT PRIMARY KEY, val TEXT, payload TEXT)",
+            &[],
+        )
+        .await
+        .unwrap();
+    let toast_payload = "p".repeat(6144);
+    engine
+        .execute_statement(
+            &base,
+            "INSERT INTO pk_only VALUES (1, 'v1', 'small'), (10, 'v10', $1)",
+            &[RdbValue::Text(toast_payload)],
+        )
+        .await
+        .unwrap();
+
+    // 1. Concurrent READ COMMITTED race on row 1: in-place PK-unchanged UPDATE vs PK-changing
+    //    UPDATE moving row 1 -> 2. Exactly one must commit; the old key must never be recreated.
+    let start_barrier = Arc::new(Barrier::new(2));
+    let commit_barrier = Arc::new(Barrier::new(2));
+    let mut handles = Vec::new();
+    for (tag, sql) in [
+        ("in_place", "UPDATE pk_only SET val = 'edited' WHERE id = 1"),
+        ("move_pk", "UPDATE pk_only SET id = 2 WHERE id = 1"),
+    ] {
+        let eng = Arc::clone(&engine);
+        let b_start = Arc::clone(&start_barrier);
+        let b_commit = Arc::clone(&commit_barrier);
+        let sess_base = base.clone();
+        handles.push(tokio::spawn(async move {
+            let tx = eng
+                .begin_tx(&sess_base, RdbIsolationLevel::ReadCommitted, false)
+                .await
+                .unwrap();
+            let mut s = sess_base;
+            s.tx_id = Some(tx.tx_id);
+
+            b_start.wait().await;
+            let res = eng.execute_statement(&s, sql, &[]).await;
+            b_commit.wait().await;
+
+            match res {
+                Ok(_) => eng.commit_tx(&s, tx.tx_id).await.map(|()| tag),
+                Err(err) => {
+                    eng.rollback_tx(&s, tx.tx_id).await.unwrap();
+                    Err(err)
+                }
+            }
+        }));
+    }
+
+    let mut winners = Vec::new();
+    let mut conflicts = 0usize;
+    for h in handles {
+        match h.await.unwrap() {
+            Ok(tag) => winners.push(tag),
+            Err(err) => {
+                assert_eq!(
+                    err.code,
+                    RdbErrorCode::SerializationFailure,
+                    "expected SQLSTATE 40001 on PK-only same-row PK-move race, got: {err:?}"
+                );
+                conflicts += 1;
+            }
+        }
+    }
+    assert_eq!(winners.len(), 1);
+    assert_eq!(conflicts, 1);
+
+    let rows_1_2 = engine
+        .execute_statement(
+            &base,
+            "SELECT id, val FROM pk_only WHERE id <= 2 ORDER BY id",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        rows_1_2.rows.len(),
+        1,
+        "moving row 1 -> 2 must never leave both row 1 and row 2: {:?}",
+        rows_1_2.rows
+    );
+    if winners[0] == "move_pk" {
+        assert_eq!(
+            rows_1_2.rows[0].values,
+            vec![RdbValue::Int4(2), RdbValue::Text("v1".into())]
+        );
+    } else {
+        assert_eq!(
+            rows_1_2.rows[0].values,
+            vec![RdbValue::Int4(1), RdbValue::Text("edited".into())]
+        );
+    }
+
+    // 2. Stale in-place UPDATE scan on PK-only table: peer moves row 10 -> 20 and commits
+    //    between scan and shared reservation. The stale UPDATE must fail closed (40001) and
+    //    never recreate row 10.
+    let gate = ScanPauseGate::new();
+    slab.arm_pause_next_get(Arc::clone(&gate));
+
+    let eng_stale = Arc::clone(&engine);
+    let sess_stale = base.clone();
+    let stale_task = tokio::spawn(async move {
+        eng_stale
+            .execute_statement(
+                &sess_stale,
+                "UPDATE pk_only SET val = 'resurrected' WHERE id = 10",
+                &[],
+            )
+            .await
+    });
+
+    {
+        let _release_guard = gate.wait_entered_guarded();
+        engine
+            .execute_statement(&base, "UPDATE pk_only SET id = 20 WHERE id = 10", &[])
+            .await
+            .unwrap();
+    }
+
+    let stale_err = stale_task.await.unwrap().unwrap_err();
+    assert_eq!(
+        stale_err.code,
+        RdbErrorCode::SerializationFailure,
+        "stale PK-only in-place UPDATE must fail closed with 40001, got: {stale_err:?}"
+    );
+
+    let rows_10_20 = engine
+        .execute_statement(
+            &base,
+            "SELECT id, val FROM pk_only WHERE id >= 10 ORDER BY id",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows_10_20.rows.len(), 1);
+    assert_eq!(
+        rows_10_20.rows[0].values,
+        vec![RdbValue::Int4(20), RdbValue::Text("v10".into())]
+    );
+
+    assert_eq!(engine.tx_manager().active_unique_reservation_count(), 0);
+    assert_eq!(engine.tx_manager().active_tx_count(), 0);
+}
