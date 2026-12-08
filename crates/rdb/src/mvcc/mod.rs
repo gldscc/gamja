@@ -5,21 +5,25 @@
 //! `commit_seq`, and atomic KV-persisted `aws_sqs` outbox delivery.
 
 pub mod outbox;
+mod tx_state;
 
 pub use outbox::{
     RDB_OUTBOX_PREFIX, delete_outbox_key, delete_outbox_key_durable, dispatch_outbox_message,
     drain_outbox_for_store, drain_outbox_for_store_durable, list_persisted_outbox,
 };
+pub use tx_state::{BeginTxParams, RowLockMode, StagedVectorOp, StatementCheckpoint, TxState};
 
-use crate::storage::branch_io::{
-    LogicalMutation, commit_branch_mutations_durable, read_persisted_commit_seq,
-    superseded_intra_tx_toast,
+use crate::{
+    storage::branch_io::{
+        LogicalMutation, commit_branch_mutations_durable, read_persisted_commit_seq,
+        superseded_intra_tx_toast,
+    },
+    vector_idx::VectorIndexRegistry,
 };
 use contracts::{
-    rdb::{RdbError, RdbIsolationLevel, RdbOutboxMessage, RdbResult, RdbTxId},
-    slab::{SlabPort, StagedExtents},
+    rdb::{RdbError, RdbIsolationLevel, RdbResult, RdbTxId},
+    slab::SlabPort,
     sqs::SqsPort,
-    storage::KvDurabilityPort,
 };
 use model::{
     cache::ShardedCache,
@@ -42,125 +46,6 @@ const OBSERVED_STORES_CAP: usize = 1024;
 pub const MAX_ACTIVE_TXS: usize = 4096;
 /// Default idle-in-transaction session timeout (5 minutes).
 pub const DEFAULT_IDLE_IN_TX_TIMEOUT_MS: u64 = 5 * 60 * 1000;
-
-/// Row lock mode requested by `SELECT ... FOR UPDATE` / `FOR SHARE`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RowLockMode {
-    Share,
-    Update,
-}
-
-/// Parameters for opening a new MVCC transaction via [`TxManager::begin`].
-pub struct BeginTxParams {
-    pub database: String,
-    pub branch: Option<String>,
-    pub isolation: RdbIsolationLevel,
-    pub read_only: bool,
-    pub store: Arc<Store>,
-    pub slab: Arc<dyn SlabPort>,
-    pub durability: Arc<dyn KvDurabilityPort>,
-}
-
-/// Snapshot of a transaction's staged state for `SAVEPOINT <name>` / `ROLLBACK TO SAVEPOINT`.
-#[derive(Clone, Debug)]
-struct SavepointFrame {
-    name: String,
-    writes: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
-    allocated_toast_len: usize,
-    outbox: Vec<RdbOutboxMessage>,
-}
-
-/// Active interactive MVCC transaction state.
-///
-/// Newly allocated TOAST extents are owned by [`StagedExtents`], guaranteeing automatic
-/// `SlabPort::release_batch` rollback on abort, conflict, idle reap, or KV commit failure.
-pub struct TxState {
-    pub tx_id: RdbTxId,
-    pub database: String,
-    pub branch: Option<String>,
-    pub isolation: RdbIsolationLevel,
-    pub read_only: bool,
-    pub start_seq: u64,
-    pub last_activity_ms: u64,
-    pub store: Arc<Store>,
-    pub durability: Arc<dyn KvDurabilityPort>,
-    /// Buffered KV writes (`Some(v)` = Put, `None` = Delete).
-    pub writes: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
-    /// Point keys read by this transaction (for SSI rw-antidependency detection).
-    pub read_keys: BTreeSet<Vec<u8>>,
-    /// Table prefixes scanned by this transaction (predicate read set for SSI).
-    pub read_prefixes: BTreeSet<Vec<u8>>,
-    /// RAII guard owning newly allocated TOAST pointers (released automatically on drop).
-    pub allocated_toast: StagedExtents,
-    /// Staged `aws_sqs.send_message(...)` outbox entries (persisted atomically on commit, dropped on rollback).
-    pub outbox: Vec<RdbOutboxMessage>,
-    /// Named savepoint stack.
-    savepoints: Vec<SavepointFrame>,
-}
-
-impl TxState {
-    pub fn record_read_key(&mut self, key: &[u8]) {
-        self.read_keys.insert(key.to_vec());
-    }
-
-    pub fn record_read_prefix(&mut self, prefix: &[u8]) {
-        self.read_prefixes.insert(prefix.to_vec());
-    }
-
-    pub fn stage_put(&mut self, key: Vec<u8>, value: Vec<u8>) {
-        self.writes.insert(key, Some(value));
-    }
-
-    pub fn stage_delete(&mut self, key: Vec<u8>) {
-        self.writes.insert(key, None);
-    }
-
-    pub fn stage_outbox(&mut self, msg: RdbOutboxMessage) {
-        self.outbox.push(msg);
-    }
-
-    pub fn create_savepoint(&mut self, name: &str) {
-        self.savepoints.push(SavepointFrame {
-            name: name.to_ascii_lowercase(),
-            writes: self.writes.clone(),
-            allocated_toast_len: self.allocated_toast.len(),
-            outbox: self.outbox.clone(),
-        });
-    }
-
-    pub fn release_savepoint(&mut self, name: &str) -> RdbResult<()> {
-        let target = name.to_ascii_lowercase();
-        let pos = self
-            .savepoints
-            .iter()
-            .rposition(|sp| sp.name == target)
-            .ok_or_else(|| {
-                RdbError::undefined_object(format!("savepoint \"{name}\" does not exist"))
-            })?;
-        self.savepoints.truncate(pos);
-        Ok(())
-    }
-
-    /// Roll back to `name`, truncating and immediately releasing any TOAST extents allocated
-    /// after that savepoint via [`StagedExtents::truncate_and_release`].
-    pub fn rollback_to_savepoint(&mut self, name: &str) -> RdbResult<()> {
-        let target = name.to_ascii_lowercase();
-        let pos = self
-            .savepoints
-            .iter()
-            .rposition(|sp| sp.name == target)
-            .ok_or_else(|| {
-                RdbError::undefined_object(format!("savepoint \"{name}\" does not exist"))
-            })?;
-        let frame = self.savepoints[pos].clone();
-        self.allocated_toast
-            .truncate_and_release(frame.allocated_toast_len);
-        self.writes = frame.writes;
-        self.outbox = frame.outbox;
-        self.savepoints.truncate(pos + 1);
-        Ok(())
-    }
-}
 
 #[derive(Clone, Debug)]
 struct CommittedTxRecord {
@@ -307,23 +192,7 @@ impl TxManager {
             } else {
                 let tx_id = RdbTxId(self.next_tx_id.fetch_add(1, Ordering::AcqRel));
                 let start_seq = self.commit_seq.load(Ordering::Acquire);
-                let state = TxState {
-                    tx_id,
-                    database: params.database,
-                    branch: params.branch,
-                    isolation: params.isolation,
-                    read_only: params.read_only,
-                    start_seq,
-                    last_activity_ms: now,
-                    store: params.store,
-                    durability: params.durability,
-                    writes: BTreeMap::new(),
-                    read_keys: BTreeSet::new(),
-                    read_prefixes: BTreeSet::new(),
-                    allocated_toast: StagedExtents::new(params.slab),
-                    outbox: Vec::new(),
-                    savepoints: Vec::new(),
-                };
+                let state = TxState::new(tx_id, start_seq, now, params);
                 guard.active.insert(tx_id, state);
                 (Ok(tx_id), expired)
             }
@@ -399,6 +268,7 @@ impl TxManager {
         tx_id: RdbTxId,
         slab: &dyn SlabPort,
         sqs: Option<&Arc<dyn SqsPort>>,
+        vector_indexes: &VectorIndexRegistry,
     ) -> RdbResult<u64> {
         let (mut tx, new_seq) = {
             let mut guard = self.inner.lock();
@@ -482,6 +352,18 @@ impl TxManager {
         }
         if !to_release.is_empty() {
             let _ = slab.release_batch(&to_release);
+        }
+
+        // Apply staged `pgvector` index mutations atomically only after durable KV commit.
+        for op in &tx.staged_vector_ops {
+            match op {
+                StagedVectorOp::Upsert { key, pk, vec } => {
+                    vector_indexes.upsert(*key, pk.clone(), vec.clone(), &tx.store, slab)?;
+                }
+                StagedVectorOp::Delete { key, pk } => {
+                    vector_indexes.delete(*key, pk, &tx.store, slab)?;
+                }
+            }
         }
 
         // Deliver atomically persisted outbox records and delete each key only on confirmation.
