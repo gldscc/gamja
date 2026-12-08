@@ -92,8 +92,9 @@ pub use runtime::{
 };
 pub use security::{
     DEFAULT_SECURITY_SYNC_INTERVAL, MAX_QUARANTINE_BYTES, MAX_QUARANTINE_RECORDS,
-    QuarantineSyncBudget, SecuritySyncStatus, SecuritySyncTracker, open_gateway_authority,
-    sync_security_state, sync_security_state_tracked,
+    MAX_QUARANTINE_SCAN_PAGES, MAX_QUARANTINE_SCANNED_ROWS, QuarantineSyncBudget,
+    SecuritySyncStatus, SecuritySyncTracker, open_gateway_authority, sync_security_state,
+    sync_security_state_tracked,
 };
 #[cfg(feature = "sigv4")]
 pub use security::{FrontDoorTransport, TrustedProxy};

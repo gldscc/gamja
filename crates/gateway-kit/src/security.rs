@@ -44,11 +44,19 @@ pub const MAX_QUARANTINE_RECORDS: usize = 16_384;
 /// Maximum total encoded bytes accumulated across active quarantine records in a single sync pass (`16 MiB`).
 pub const MAX_QUARANTINE_BYTES: usize = 16 * 1024 * 1024;
 
+/// Maximum total rows scanned (including expired/discarded rows) during a single quarantine sync pass.
+pub const MAX_QUARANTINE_SCANNED_ROWS: usize = 65_536;
+
+/// Maximum number of query pages fetched during a single quarantine sync pass.
+pub const MAX_QUARANTINE_SCAN_PAGES: usize = 64;
+
 /// Explicit memory and scan budgets enforced during quarantine snapshot synchronization.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QuarantineSyncBudget {
     pub max_records: usize,
     pub max_bytes: usize,
+    pub max_scanned_rows: usize,
+    pub max_scan_pages: usize,
 }
 
 impl Default for QuarantineSyncBudget {
@@ -56,6 +64,8 @@ impl Default for QuarantineSyncBudget {
         Self {
             max_records: MAX_QUARANTINE_RECORDS,
             max_bytes: MAX_QUARANTINE_BYTES,
+            max_scanned_rows: MAX_QUARANTINE_SCANNED_ROWS,
+            max_scan_pages: MAX_QUARANTINE_SCAN_PAGES,
         }
     }
 }
@@ -172,7 +182,7 @@ fn load_quarantine_revision(
     let resp = tables.tables().get_item(&GetItemReq {
         table_id,
         key: quarantine_revision_key(),
-        consistent_read: false,
+        consistent_read: true,
         projection_expr: None,
         expr_attr_names: BTreeMap::new(),
     })?;
@@ -195,8 +205,8 @@ fn sync_quarantine_records_with(
         return Ok(());
     };
     let cached = cache.and_then(|slot| *slot.lock());
-    let remote_revision = load_quarantine_revision(&tables, table_id)?;
-    if let (Some(prev), Some(rev)) = (cached, remote_revision)
+    let rev_before = load_quarantine_revision(&tables, table_id)?;
+    if let (Some(prev), Some(rev)) = (cached, rev_before)
         && prev.table_id == table_id
         && prev.revision == Some(rev)
         && prev.next_expiry_secs.is_none_or(|exp| now < exp)
@@ -206,10 +216,24 @@ fn sync_quarantine_records_with(
 
     let mut raw_records: Vec<Vec<u8>> = Vec::new();
     let mut total_bytes: usize = 0;
+    let mut scanned_rows: usize = 0;
+    let mut scanned_pages: usize = 0;
     let mut next_expiry_secs: Option<u64> = None;
     let mut hasher = blake3::Hasher::new();
     let mut cursor = None;
     loop {
+        scanned_pages = scanned_pages.checked_add(1).ok_or_else(|| {
+            Error::ResourceExhausted("quarantine snapshot scan page budget exceeded".into())
+        })?;
+        if scanned_pages > budget.max_scan_pages {
+            return Err(Error::ResourceExhausted(
+                format!(
+                    "quarantine snapshot exceeded scan page budget ({})",
+                    budget.max_scan_pages
+                )
+                .into(),
+            ));
+        }
         let page = tables.tables().query(&QueryReq {
             table_id,
             index_name: None,
@@ -224,30 +248,61 @@ fn sync_quarantine_records_with(
             filter: None,
             projection_expr: None,
             expr_attr_names: BTreeMap::new(),
-            consistent_read: false,
+            consistent_read: true,
             scan_index_forward: true,
             limit: MAX_QUERY_LIMIT,
             exclusive_start_key: cursor,
         })?;
         for mut item in page.items {
+            scanned_rows = scanned_rows.checked_add(1).ok_or_else(|| {
+                Error::ResourceExhausted("quarantine snapshot scanned row budget exceeded".into())
+            })?;
+            if scanned_rows > budget.max_scanned_rows {
+                return Err(Error::ResourceExhausted(
+                    format!(
+                        "quarantine snapshot exceeded scanned row budget ({})",
+                        budget.max_scanned_rows
+                    )
+                    .into(),
+                ));
+            }
             let ttl_secs = match item.get("ttl_secs") {
-                Some(AttributeValue::N(ttl)) => match ttl.parse::<u64>() {
-                    Ok(exp) => {
-                        if exp <= now {
-                            continue;
-                        }
-                        Some(exp)
+                None | Some(AttributeValue::Null) => None,
+                Some(AttributeValue::N(ttl)) => {
+                    let exp = ttl.parse::<u64>().map_err(|_| {
+                        Error::Corruption("invalid ttl_secs in shield quarantine row".into())
+                    })?;
+                    if exp <= now {
+                        continue;
                     }
-                    Err(_) => {
-                        return Err(Error::Corruption(
-                            "invalid ttl_secs in shield quarantine row".into(),
-                        ));
-                    }
-                },
-                _ => None,
+                    Some(exp)
+                }
+                Some(_) => {
+                    return Err(Error::Corruption(
+                        "malformed ttl_secs attribute type in shield quarantine row".into(),
+                    ));
+                }
             };
-            let Some(AttributeValue::B(raw)) = item.remove("record") else {
-                continue;
+            let raw = match item.remove("record") {
+                Some(AttributeValue::B(raw)) => raw,
+                Some(_) => {
+                    return Err(Error::Corruption(
+                        "malformed record attribute type in shield quarantine row".into(),
+                    ));
+                }
+                None => {
+                    return Err(Error::Corruption(
+                        "missing record attribute in shield quarantine row".into(),
+                    ));
+                }
+            };
+            let principal_id = match item.get("principal_id") {
+                Some(AttributeValue::S(pid)) => pid.as_str(),
+                _ => {
+                    return Err(Error::Corruption(
+                        "missing or malformed principal_id in shield quarantine row".into(),
+                    ));
+                }
             };
             let next_count = raw_records.len().checked_add(1).ok_or_else(|| {
                 Error::ResourceExhausted("quarantine snapshot record budget exceeded".into())
@@ -277,10 +332,8 @@ fn sync_quarantine_records_with(
             if let Some(exp) = ttl_secs {
                 next_expiry_secs = Some(next_expiry_secs.map_or(exp, |cur| cur.min(exp)));
             }
-            if let Some(AttributeValue::S(pid)) = item.get("principal_id") {
-                hasher.update(&(pid.len() as u64).to_le_bytes());
-                hasher.update(pid.as_bytes());
-            }
+            hasher.update(&(principal_id.len() as u64).to_le_bytes());
+            hasher.update(principal_id.as_bytes());
             hasher.update(&(raw.len() as u64).to_le_bytes());
             hasher.update(&raw);
             raw_records.push(raw);
@@ -291,10 +344,19 @@ fn sync_quarantine_records_with(
         cursor = page.last_evaluated_key;
     }
 
+    // Re-read the authoritative revision after pagination to ensure no concurrent write
+    // occurred mid-scan before applying or caching the snapshot under `rev_before`.
+    let rev_after = load_quarantine_revision(&tables, table_id)?;
+    if rev_after != rev_before {
+        return Err(Error::Conflict(
+            "quarantine snapshot revision changed during sync".into(),
+        ));
+    }
+
     let digest = *hasher.finalize().as_bytes();
     let next_state = QuarantineSyncState {
         table_id,
-        revision: remote_revision,
+        revision: rev_after,
         digest,
         next_expiry_secs,
     };
@@ -454,6 +516,8 @@ mod tests {
         })
     }
 
+    type QueryHook = Box<dyn FnMut(&MemTable, usize) + Send>;
+
     #[derive(Default)]
     struct ToggleShieldTable {
         inner: MemTable,
@@ -461,6 +525,8 @@ mod tests {
         max_page_size: AtomicUsize,
         query_calls: AtomicUsize,
         get_item_calls: AtomicUsize,
+        saw_non_consistent_read: AtomicBool,
+        on_query_hook: Mutex<Option<QueryHook>>,
     }
 
     impl ToggleShieldTable {
@@ -510,6 +576,9 @@ mod tests {
         }
         fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
             self.get_item_calls.fetch_add(1, Ordering::AcqRel);
+            if !req.consistent_read {
+                self.saw_non_consistent_read.store(true, Ordering::Release);
+            }
             self.inner.get_item(req)
         }
         fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
@@ -519,17 +588,25 @@ mod tests {
             self.inner.delete_item(req)
         }
         fn query(&self, req: &QueryReq) -> Result<QueryResp> {
-            self.query_calls.fetch_add(1, Ordering::AcqRel);
+            let call_no = self.query_calls.fetch_add(1, Ordering::AcqRel) + 1;
+            if !req.consistent_read {
+                self.saw_non_consistent_read.store(true, Ordering::Release);
+            }
             if self.fail_queries.load(Ordering::Acquire) {
                 return Err(Error::backend_message("transient shield table failure"));
             }
             let cap = self.max_page_size.load(Ordering::Acquire);
-            if cap > 0 && req.limit > cap {
+            let resp = if cap > 0 && req.limit > cap {
                 let mut capped = req.clone();
                 capped.limit = cap;
-                return self.inner.query(&capped);
+                self.inner.query(&capped)?
+            } else {
+                self.inner.query(req)?
+            };
+            if let Some(hook) = self.on_query_hook.lock().as_mut() {
+                hook(&self.inner, call_no);
             }
-            self.inner.query(req)
+            Ok(resp)
         }
         fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
             self.inner.batch_get(req)
@@ -920,6 +997,7 @@ mod tests {
             .with_quarantine_budget(QuarantineSyncBudget {
                 max_records: 3,
                 max_bytes: MAX_QUARANTINE_BYTES,
+                ..QuarantineSyncBudget::default()
             });
         let (status, res) = sync_security_state_tracked_at(
             &rec_tracker,
@@ -979,6 +1057,7 @@ mod tests {
             .with_quarantine_budget(QuarantineSyncBudget {
                 max_records: 100,
                 max_bytes: page1_bytes + 1,
+                ..QuarantineSyncBudget::default()
             });
         shield_table.query_calls.store(0, Ordering::Release);
         let (status, err) = sync_security_state_tracked_at(
@@ -1199,6 +1278,423 @@ mod tests {
         assert!(status.all_ok());
         assert_eq!(apply_calls.load(Ordering::Acquire), 2);
         assert!(!quarantine.is_quarantined("direct-user"));
+
+        agent.shutdown()?;
+        Ok(())
+    }
+
+    #[test]
+    fn sync_quarantine_uses_authoritative_reads_and_rejects_mid_scan_revision_change() -> Result<()>
+    {
+        let shield_table = Arc::new(ToggleShieldTable::default());
+        let mtls = test_mtls()?;
+        let agent = start_multiplex_tls(
+            ServerConfig::mtls(std::net::SocketAddr::from((
+                std::net::Ipv4Addr::LOCALHOST,
+                0,
+            ))),
+            MultiplexServices::default().with_table(mount_shield_table(Arc::clone(&shield_table))),
+            &mtls.srv_cert,
+            &mtls.srv_key,
+            &mtls.ca,
+        )?;
+        let pool = AgentPool::direct(
+            AgentEndpoint::direct(agent.address()),
+            AgentPoolConfig::mtls(&mtls.ca, &mtls.cli_cert, &mtls.cli_key)?,
+        )?;
+        let tid = shield_table
+            .inner
+            .ensure_platform_tables(&EnsurePlatformTablesRequest {
+                tables: vec![shield_quarantine_spec()],
+            })?
+            .tables[0]
+            .table_id;
+
+        // 1. Seed initial valid state ("keep-alice") and establish cached revision 1.
+        shield_table
+            .inner
+            .transact_write(&put_quarantine_record_transact(
+                tid,
+                &sample_quarantine("keep-alice", "inc-keep"),
+                None,
+            )?)?;
+        let quarantine = QuarantineSet::new();
+        let tracker = SecuritySyncTracker::with_default_staleness(5_000);
+        let (status, res) = sync_security_state_tracked_at(
+            &tracker,
+            &pool,
+            10_000,
+            |records| quarantine.replace_list(records),
+            || Ok(()),
+            || Ok(()),
+        );
+        res?;
+        assert!(status.all_ok());
+        assert!(quarantine.is_quarantined("keep-alice"));
+        assert!(!shield_table.saw_non_consistent_read.load(Ordering::Acquire));
+
+        // 2. Commit p-01 and p-02 (rev 3) and force 1-row pages; inject a concurrent write (p-03, rev 4)
+        //    after page 1 so the paginated scan is torn across revisions.
+        for (p, inc) in [("p-01", "inc-01"), ("p-02", "inc-02")] {
+            shield_table
+                .inner
+                .transact_write(&put_quarantine_record_transact(
+                    tid,
+                    &sample_quarantine(p, inc),
+                    None,
+                )?)?;
+        }
+        shield_table.max_page_size.store(1, Ordering::Release);
+        shield_table.query_calls.store(0, Ordering::Release);
+        *shield_table.on_query_hook.lock() = Some(Box::new(move |inner, call_no| {
+            if call_no == 1 {
+                let _ = inner.transact_write(
+                    &put_quarantine_record_transact(
+                        tid,
+                        &sample_quarantine("p-03", "inc-03"),
+                        None,
+                    )
+                    .unwrap(),
+                );
+            }
+        }));
+
+        let apply_calls = AtomicUsize::new(0);
+        let (status, err) = sync_security_state_tracked_at(
+            &tracker,
+            &pool,
+            20_000,
+            |records| {
+                apply_calls.fetch_add(1, Ordering::AcqRel);
+                quarantine.replace_list(records)
+            },
+            || Ok(()),
+            || Ok(()),
+        );
+        assert!(
+            matches!(err, Err(Error::Conflict(_))),
+            "expected Conflict when revision changes mid-scan, got {err:?}"
+        );
+        assert!(!status.quarantine_ok && !status.all_ok());
+        assert_eq!(apply_calls.load(Ordering::Acquire), 0);
+        assert!(quarantine.is_quarantined("keep-alice"));
+        assert!(!quarantine.is_quarantined("p-01"));
+        assert!(!quarantine.is_quarantined("p-03"));
+        assert_eq!(tracker.last_sync_at_ms(), 10_000);
+
+        // 3. Subsequent sync with stable revision 4 applies the complete authoritative snapshot.
+        *shield_table.on_query_hook.lock() = None;
+        let (status, res) = sync_security_state_tracked_at(
+            &tracker,
+            &pool,
+            30_000,
+            |records| {
+                apply_calls.fetch_add(1, Ordering::AcqRel);
+                quarantine.replace_list(records)
+            },
+            || Ok(()),
+            || Ok(()),
+        );
+        res?;
+        assert!(status.all_ok());
+        assert_eq!(apply_calls.load(Ordering::Acquire), 1);
+        for p in ["keep-alice", "p-01", "p-02", "p-03"] {
+            assert!(quarantine.is_quarantined(p), "missing {p}");
+        }
+        assert_eq!(tracker.last_sync_at_ms(), 30_000);
+        assert!(
+            !shield_table.saw_non_consistent_read.load(Ordering::Acquire),
+            "every revision get_item and data query must use consistent_read=true"
+        );
+
+        agent.shutdown()?;
+        Ok(())
+    }
+
+    #[test]
+    fn sync_quarantine_fails_closed_on_malformed_record_and_ttl_attributes() -> Result<()> {
+        let shield_table = Arc::new(ToggleShieldTable::default());
+        let mtls = test_mtls()?;
+        let agent = start_multiplex_tls(
+            ServerConfig::mtls(std::net::SocketAddr::from((
+                std::net::Ipv4Addr::LOCALHOST,
+                0,
+            ))),
+            MultiplexServices::default().with_table(mount_shield_table(Arc::clone(&shield_table))),
+            &mtls.srv_cert,
+            &mtls.srv_key,
+            &mtls.ca,
+        )?;
+        let pool = AgentPool::direct(
+            AgentEndpoint::direct(agent.address()),
+            AgentPoolConfig::mtls(&mtls.ca, &mtls.cli_cert, &mtls.cli_key)?,
+        )?;
+        let tid = shield_table
+            .inner
+            .ensure_platform_tables(&EnsurePlatformTablesRequest {
+                tables: vec![shield_quarantine_spec()],
+            })?
+            .tables[0]
+            .table_id;
+
+        let keep = sample_quarantine("keep-alice", "inc-keep");
+        shield_table
+            .inner
+            .transact_write(&put_quarantine_record_transact(tid, &keep, None)?)?;
+        let quarantine = QuarantineSet::new();
+        let tracker = SecuritySyncTracker::with_default_staleness(5_000);
+        let (status, res) = sync_security_state_tracked_at(
+            &tracker,
+            &pool,
+            10_000,
+            |records| quarantine.replace_list(records),
+            || Ok(()),
+            || Ok(()),
+        );
+        res?;
+        assert!(status.all_ok());
+        assert!(quarantine.is_quarantined("keep-alice"));
+
+        let valid_raw = encode_quarantined_principal(&sample_quarantine("bad-row", "inc-bad"))?;
+        let malformed_cases: Vec<(&str, BTreeMap<String, AttributeValue>)> = vec![
+            (
+                "missing record attribute",
+                BTreeMap::from([
+                    (
+                        "scope".to_owned(),
+                        AttributeValue::S(SHIELD_QUARANTINE_SCOPE.to_owned()),
+                    ),
+                    (
+                        "principal_id".to_owned(),
+                        AttributeValue::S("bad-row".to_owned()),
+                    ),
+                ]),
+            ),
+            (
+                "wrong-type record attribute",
+                BTreeMap::from([
+                    (
+                        "scope".to_owned(),
+                        AttributeValue::S(SHIELD_QUARANTINE_SCOPE.to_owned()),
+                    ),
+                    (
+                        "principal_id".to_owned(),
+                        AttributeValue::S("bad-row".to_owned()),
+                    ),
+                    (
+                        "record".to_owned(),
+                        AttributeValue::S("not-binary".to_owned()),
+                    ),
+                ]),
+            ),
+            (
+                "wrong-type ttl_secs attribute",
+                BTreeMap::from([
+                    (
+                        "scope".to_owned(),
+                        AttributeValue::S(SHIELD_QUARANTINE_SCOPE.to_owned()),
+                    ),
+                    (
+                        "principal_id".to_owned(),
+                        AttributeValue::S("bad-row".to_owned()),
+                    ),
+                    ("record".to_owned(), AttributeValue::B(valid_raw.clone())),
+                    (
+                        "ttl_secs".to_owned(),
+                        AttributeValue::S("9999999999".to_owned()),
+                    ),
+                ]),
+            ),
+            (
+                "unparseable numeric ttl_secs attribute",
+                BTreeMap::from([
+                    (
+                        "scope".to_owned(),
+                        AttributeValue::S(SHIELD_QUARANTINE_SCOPE.to_owned()),
+                    ),
+                    (
+                        "principal_id".to_owned(),
+                        AttributeValue::S("bad-row".to_owned()),
+                    ),
+                    ("record".to_owned(), AttributeValue::B(valid_raw)),
+                    ("ttl_secs".to_owned(), AttributeValue::N("-5".to_owned())),
+                ]),
+            ),
+        ];
+
+        for (label, bad_item) in malformed_cases {
+            shield_table.inner.transact_write(&TransactWriteReq {
+                items: vec![
+                    contracts::table::TransactWriteAction::Put {
+                        table_id: tid,
+                        item: bad_item,
+                        condition: None,
+                    },
+                    contracts::shield::quarantine_revision_bump_action(tid),
+                ],
+                client_request_token: None,
+            })?;
+            let apply_calls = AtomicUsize::new(0);
+            let (status, err) = sync_security_state_tracked_at(
+                &tracker,
+                &pool,
+                20_000,
+                |records| {
+                    apply_calls.fetch_add(1, Ordering::AcqRel);
+                    quarantine.replace_list(records)
+                },
+                || Ok(()),
+                || Ok(()),
+            );
+            assert!(
+                matches!(err, Err(Error::Corruption(_))),
+                "{label}: expected Corruption, got {err:?}"
+            );
+            assert!(!status.quarantine_ok && !status.all_ok(), "{label}");
+            assert_eq!(apply_calls.load(Ordering::Acquire), 0, "{label}");
+            assert!(quarantine.is_quarantined("keep-alice"), "{label}");
+            assert!(!quarantine.is_quarantined("bad-row"), "{label}");
+            assert_eq!(tracker.last_sync_at_ms(), 10_000, "{label}");
+        }
+
+        // Removing the malformed row allows sync to succeed cleanly again.
+        shield_table
+            .inner
+            .transact_write(&delete_quarantine_record_transact(tid, "bad-row"))?;
+        let (status, res) = sync_security_state_tracked_at(
+            &tracker,
+            &pool,
+            30_000,
+            |records| quarantine.replace_list(records),
+            || Ok(()),
+            || Ok(()),
+        );
+        res?;
+        assert!(status.all_ok());
+        assert!(quarantine.is_quarantined("keep-alice"));
+        assert_eq!(tracker.last_sync_at_ms(), 30_000);
+
+        agent.shutdown()?;
+        Ok(())
+    }
+
+    #[test]
+    fn sync_quarantine_enforces_scanned_row_and_page_budgets_on_expired_rows() -> Result<()> {
+        let shield_table = Arc::new(ToggleShieldTable::default());
+        let mtls = test_mtls()?;
+        let agent = start_multiplex_tls(
+            ServerConfig::mtls(std::net::SocketAddr::from((
+                std::net::Ipv4Addr::LOCALHOST,
+                0,
+            ))),
+            MultiplexServices::default().with_table(mount_shield_table(Arc::clone(&shield_table))),
+            &mtls.srv_cert,
+            &mtls.srv_key,
+            &mtls.ca,
+        )?;
+        let pool = AgentPool::direct(
+            AgentEndpoint::direct(agent.address()),
+            AgentPoolConfig::mtls(&mtls.ca, &mtls.cli_cert, &mtls.cli_key)?,
+        )?;
+        let tid = shield_table
+            .inner
+            .ensure_platform_tables(&EnsurePlatformTablesRequest {
+                tables: vec![shield_quarantine_spec()],
+            })?
+            .tables[0]
+            .table_id;
+
+        // Seed 1 active record ("keep-alice").
+        shield_table
+            .inner
+            .transact_write(&put_quarantine_record_transact(
+                tid,
+                &sample_quarantine("keep-alice", "inc-keep"),
+                None,
+            )?)?;
+        let quarantine = QuarantineSet::new();
+        let row_tracker = SecuritySyncTracker::with_default_staleness(5_000)
+            .with_quarantine_budget(QuarantineSyncBudget {
+                max_records: 100,
+                max_bytes: MAX_QUARANTINE_BYTES,
+                max_scanned_rows: 5,
+                max_scan_pages: 100,
+            });
+        let (status, res) = sync_security_state_tracked_at(
+            &row_tracker,
+            &pool,
+            10_000,
+            |records| quarantine.replace_list(records),
+            || Ok(()),
+            || Ok(()),
+        );
+        res?;
+        assert!(status.all_ok());
+        assert!(quarantine.is_quarantined("keep-alice"));
+
+        // Populate 8 expired rows (ttl_secs = 1) at 2 rows/page so retained count stays 1,
+        // while total scanned rows = 9 across 5 pages.
+        shield_table.max_page_size.store(2, Ordering::Release);
+        for idx in 1..=8 {
+            let rec = sample_quarantine(&format!("exp-{idx:02}"), &format!("inc-exp-{idx:02}"));
+            shield_table
+                .inner
+                .transact_write(&put_quarantine_record_transact(tid, &rec, Some(1))?)?;
+        }
+
+        // 1. Scanned-row budget (5) stops immediately on page 3 even though rows are expired.
+        shield_table.query_calls.store(0, Ordering::Release);
+        let apply_calls = AtomicUsize::new(0);
+        let (status, err) = sync_security_state_tracked_at(
+            &row_tracker,
+            &pool,
+            20_000,
+            |records| {
+                apply_calls.fetch_add(1, Ordering::AcqRel);
+                quarantine.replace_list(records)
+            },
+            || Ok(()),
+            || Ok(()),
+        );
+        assert!(
+            matches!(err, Err(Error::ResourceExhausted(_))),
+            "expected ResourceExhausted on expired-row scan budget, got {err:?}"
+        );
+        assert!(!status.quarantine_ok && !status.all_ok());
+        assert_eq!(apply_calls.load(Ordering::Acquire), 0);
+        assert_eq!(shield_table.query_calls.load(Ordering::Acquire), 3);
+        assert!(quarantine.is_quarantined("keep-alice"));
+        assert_eq!(row_tracker.last_sync_at_ms(), 10_000);
+
+        // 2. Scan-page budget (2) stops before fetching page 3 and preserves state & freshness.
+        let page_tracker = SecuritySyncTracker::with_default_staleness(15_000)
+            .with_quarantine_budget(QuarantineSyncBudget {
+                max_records: 100,
+                max_bytes: MAX_QUARANTINE_BYTES,
+                max_scanned_rows: 100,
+                max_scan_pages: 2,
+            });
+        shield_table.query_calls.store(0, Ordering::Release);
+        let (status, err) = sync_security_state_tracked_at(
+            &page_tracker,
+            &pool,
+            30_000,
+            |records| {
+                apply_calls.fetch_add(1, Ordering::AcqRel);
+                quarantine.replace_list(records)
+            },
+            || Ok(()),
+            || Ok(()),
+        );
+        assert!(
+            matches!(err, Err(Error::ResourceExhausted(_))),
+            "expected ResourceExhausted on scan-page budget, got {err:?}"
+        );
+        assert!(!status.quarantine_ok && !status.all_ok());
+        assert_eq!(apply_calls.load(Ordering::Acquire), 0);
+        assert_eq!(shield_table.query_calls.load(Ordering::Acquire), 2);
+        assert!(quarantine.is_quarantined("keep-alice"));
+        assert_eq!(page_tracker.last_sync_at_ms(), 15_000);
 
         agent.shutdown()?;
         Ok(())
