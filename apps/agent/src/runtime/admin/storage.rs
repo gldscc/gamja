@@ -6,6 +6,7 @@ use contracts::agent::{
     NodeState, OnlineGcReport, OnlineGcRequest, StoreActivity,
 };
 use model::{Error, Result};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
@@ -272,9 +273,11 @@ impl AgentAdminService {
         }
         primary.owner.validate_device_replacement(device)?;
         let devices = primary.stats()?.devices;
-        if !devices.iter().any(|d| d.id == device) {
-            return Err(Error::NotFound);
-        }
+        let old_path = devices
+            .iter()
+            .find(|d| d.id == device)
+            .map(|d| d.path.clone())
+            .ok_or(Error::NotFound)?;
         if capacity_bytes.is_some() && path.exists() {
             return Err(Error::Conflict(
                 "replacement image creation requires a new path".into(),
@@ -330,7 +333,12 @@ impl AgentAdminService {
             if primary.is_fenced() {
                 self.set_state_local(NodeState::Fenced);
             }
-            return Err(annotate_drained_replace_error(err, primary.is_fenced()));
+            return Err(annotate_drained_replace_error(
+                err,
+                primary.is_fenced(),
+                &old_path,
+                path,
+            ));
         }
 
         let stats =
@@ -349,15 +357,22 @@ impl AgentAdminService {
                     if primary.is_fenced() {
                         self.set_state_local(NodeState::Fenced);
                     }
-                    return Err(annotate_drained_replace_error(err, primary.is_fenced()));
+                    return Err(annotate_drained_replace_error(
+                        err,
+                        primary.is_fenced(),
+                        &old_path,
+                        path,
+                    ));
                 }
             };
         Ok(DeviceOpOutcome {
             detail: format!(
-                "Device {device} replaced with {} at generation {} ({} bytes copied); node remains Draining until restarted to resume serving",
+                "Device {device} replaced with {} at generation {} ({} bytes copied); node remains Draining — update backing-path config (devices / GAMJA_DEVICES) to replace fenced {} with {} before restarting to resume serving",
                 stats.target.display(),
                 stats.generation,
-                stats.copied_bytes
+                stats.copied_bytes,
+                old_path.display(),
+                stats.target.display(),
             ),
             analysis: None,
             submitted: true,
@@ -454,11 +469,22 @@ impl AgentAdminService {
     }
 }
 
-fn annotate_drained_replace_error(err: Error, fenced: bool) -> Error {
+fn annotate_drained_replace_error(
+    err: Error,
+    fenced: bool,
+    old_path: &Path,
+    new_path: &Path,
+) -> Error {
     let recovery = if fenced || matches!(err, Error::OutcomeUnknown(_)) {
-        "backing store is fenced or replacement outcome is ambiguous; restart agent and run cluster recovery"
+        format!(
+            "backing store is fenced or replacement outcome is ambiguous; inspect member state for old {} and replacement {} — if replacement committed/fenced the old member, update backing-path config (devices / GAMJA_DEVICES) to replace {} with {} before restarting agent and running cluster recovery",
+            old_path.display(),
+            new_path.display(),
+            old_path.display(),
+            new_path.display(),
+        )
     } else {
-        "node remains in Draining state with a drained backing store; retry replacement or restart agent to reopen storage"
+        "node remains in Draining state with a drained backing store; retry replacement or restart agent to reopen storage".to_string()
     };
     let msg = format!("{err} ({recovery})");
     match err {
@@ -585,3 +611,7 @@ fn process_rss_bytes() -> Option<u64> {
 fn process_rss_bytes() -> Option<u64> {
     None
 }
+
+#[cfg(test)]
+#[path = "storage_tests.rs"]
+mod tests;

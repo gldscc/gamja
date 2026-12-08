@@ -297,6 +297,12 @@ fn device_replace_rejects_control_member_0_and_replaces_data_member_online() -> 
     assert!(replaced.submitted, "expected executed device replacement");
     assert!(
         replaced.detail.contains("Device 1 replaced")
+            && replaced.detail.contains("devices / GAMJA_DEVICES")
+            && replaced.detail.contains(&format!(
+                "replace fenced {} with {} before restarting",
+                b.display(),
+                c.display()
+            ))
             && !replaced.detail.to_ascii_lowercase().contains("offline"),
         "unexpected replace outcome detail: {}",
         replaced.detail
@@ -452,7 +458,17 @@ fn device_replace_post_drain_failure_surfaces_recovery_state_and_allows_retry() 
         capacity_bytes: Some(64 << 20),
     })?;
     assert!(retried.submitted);
-    assert!(retried.detail.contains("Device 1 replaced"));
+    assert!(
+        retried.detail.contains("Device 1 replaced")
+            && retried.detail.contains("devices / GAMJA_DEVICES")
+            && retried.detail.contains(&format!(
+                "replace fenced {} with {} before restarting",
+                b.display(),
+                c_ok.display()
+            )),
+        "unexpected retried replace outcome detail: {}",
+        retried.detail
+    );
 
     node.shutdown()?;
     assert!(volume::device::Group::open(&[b]).is_err());
