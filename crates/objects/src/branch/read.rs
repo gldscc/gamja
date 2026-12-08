@@ -6,7 +6,7 @@ use contracts::{
     branch::BranchSelector,
     shard::{ReadBody, ReadReply, ReadRequest},
 };
-use model::{DatasetId, Error, ObjectInfo, Result};
+use model::{DatasetId, Error, ObjectInfo, ObjectReference, Result};
 use std::{io::Write, sync::Arc};
 
 impl BranchedObjectService {
@@ -76,19 +76,10 @@ impl BranchedObjectService {
         let Some(sel) = resolve_non_main_selector(selector) else {
             return self.inner.get_range(object, offset, length, output);
         };
-        offset
-            .checked_add(length)
-            .filter(|&e| e <= object.size)
-            .ok_or(Error::InvalidArgument("read exceeds object size".into()))?;
-        let view = self.open_branch_view(sel)?;
-        let okey = validate_branch_key(object.dataset_id, &object.key)?;
-        if let Some(raw) = view.get(&okey)? {
-            match decode_branch_entry(&raw)? {
-                BranchObjectEntry::Deleted => return Err(Error::NotFound),
-                BranchObjectEntry::LiveReceipt { receipt, .. } => {
-                    return self.blob.read_range(&receipt, offset, length, output);
-                }
-            }
+        let _view = self.open_branch_view(sel)?;
+        let _okey = validate_branch_key(object.dataset_id, &object.key)?;
+        if matches!(object.reference, ObjectReference::Blob(_)) {
+            crate::read::checked_blob_receipt(object, offset, length)?;
         }
         self.inner.get_range(object, offset, length, output)
     }

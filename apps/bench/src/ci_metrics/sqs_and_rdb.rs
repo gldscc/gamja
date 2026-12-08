@@ -6,89 +6,27 @@ use contracts::{
     rdb::{RdbPort, RdbSessionContext, RdbValue},
     slab::SlabPort,
     sqs::{CreateQueueReq, DeleteMessageReq, ReceiveMessageReq, SendMessageReq, SqsPort},
-    table::{
-        AbortTransactReq, AttributeValue, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
-        CommitTransactReq, DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp,
-        PlatformTableClient, PlatformTableEnsurePort, PrepareTransactReq, PrepareTransactResp,
-        PutItemReq, PutItemResp, QueryReq, QueryResp, TableId, TableMetricsSnapshot, TablePort,
-        TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
-    },
+    table::{PlatformTableClient, PlatformTableEnsurePort, TablePort},
 };
+use model::time::Clock;
 use rdb::{RdbConfig, RdbEngine, SingleStoreRouter, sql::parse_sql};
 use sqs::{SqsConfig, SqsEngine};
 use std::{hint::black_box, sync::Arc};
 use table::engine::TableEngine;
 
 const SQS_MESSAGES: usize = 4;
-const SQS_FIXED_TS: &str = "1700000001";
+/// Fixed non-trailing-zero timestamp (`1_700_000_001` secs) so `SqsCatalog`, `TimingWheel`,
+/// `QueueRuntime`, and `TableEngine` produce 100% deterministic allocations independent of
+/// wall-clock millisecond boundaries.
+const FIXED_CLOCK_MS: u64 = 1_700_000_001_000;
 const RDB_PARSE_ITERS: usize = 32;
 const RDB_ROWS: usize = 4;
 
-/// Normalizes wall-clock `created_ts`/`last_modified_ts` attributes written by `SqsCatalog`
-/// to a fixed non-trailing-zero decimal timestamp so `AttributeValue::N` encoding is 100%
-/// independent of wall-clock seconds.
-struct DeterministicTimestampTablePort(Arc<TableEngine>);
+struct FixedClock(u64);
 
-impl TablePort for DeterministicTimestampTablePort {
-    fn put_item(&self, req: &PutItemReq) -> model::Result<PutItemResp> {
-        if req.item.contains_key("created_ts") || req.item.contains_key("last_modified_ts") {
-            let mut patched = req.clone();
-            if let Some(val) = patched.item.get_mut("created_ts") {
-                *val = AttributeValue::N(SQS_FIXED_TS.to_owned());
-            }
-            if let Some(val) = patched.item.get_mut("last_modified_ts") {
-                *val = AttributeValue::N(SQS_FIXED_TS.to_owned());
-            }
-            return self.0.put_item(&patched);
-        }
-        self.0.put_item(req)
-    }
-
-    fn get_item(&self, req: &GetItemReq) -> model::Result<GetItemResp> {
-        self.0.get_item(req)
-    }
-
-    fn update_item(&self, req: &UpdateItemReq) -> model::Result<UpdateItemResp> {
-        self.0.update_item(req)
-    }
-
-    fn delete_item(&self, req: &DeleteItemReq) -> model::Result<DeleteItemResp> {
-        self.0.delete_item(req)
-    }
-
-    fn query(&self, req: &QueryReq) -> model::Result<QueryResp> {
-        self.0.query(req)
-    }
-
-    fn batch_get(&self, req: &BatchGetReq) -> model::Result<BatchGetResp> {
-        self.0.batch_get(req)
-    }
-
-    fn batch_write(&self, req: &BatchWriteReq) -> model::Result<BatchWriteResp> {
-        self.0.batch_write(req)
-    }
-
-    fn transact_write(&self, req: &TransactWriteReq) -> model::Result<TransactWriteResp> {
-        self.0.transact_write(req)
-    }
-
-    fn prepare_transact_item(
-        &self,
-        req: &PrepareTransactReq,
-    ) -> model::Result<PrepareTransactResp> {
-        self.0.prepare_transact_item(req)
-    }
-
-    fn commit_transact(&self, req: &CommitTransactReq) -> model::Result<()> {
-        self.0.commit_transact(req)
-    }
-
-    fn abort_transact(&self, req: &AbortTransactReq) -> model::Result<()> {
-        self.0.abort_transact(req)
-    }
-
-    fn table_metrics(&self, table_id: TableId) -> model::Result<TableMetricsSnapshot> {
-        self.0.table_metrics(table_id)
+impl Clock for FixedClock {
+    fn now_ms(&self) -> u64 {
+        self.0
     }
 }
 
@@ -99,10 +37,15 @@ pub(super) fn run_sqs() -> Result<u64> {
         store.block_container(),
         Some(Arc::clone(&store)),
     )?);
-    let table = Arc::new(TableEngine::new(Arc::clone(&store), Arc::clone(&slab)));
+    let table = Arc::new(
+        TableEngine::new(Arc::clone(&store), Arc::clone(&slab))
+            .with_clock(Arc::new(|| FIXED_CLOCK_MS)),
+    );
     let ensure: Arc<dyn PlatformTableEnsurePort> = table.clone();
-    let table_port: Arc<dyn TablePort> = Arc::new(DeterministicTimestampTablePort(table));
-    let engine = SqsEngine::open(store, slab, table_port, ensure, SqsConfig::default());
+    let table_port: Arc<dyn TablePort> = table;
+    let clock: Arc<dyn Clock> = Arc::new(FixedClock(FIXED_CLOCK_MS));
+    let engine =
+        SqsEngine::open_with_clock(store, slab, table_port, ensure, SqsConfig::default(), clock);
     let rt = build_current_thread_rt()?;
 
     rt.block_on(async {

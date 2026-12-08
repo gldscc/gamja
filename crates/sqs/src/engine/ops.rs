@@ -16,7 +16,6 @@ use contracts::sqs::{
     StartMessageMoveTaskReq, StartMessageMoveTaskResp, TagQueueReq, UntagQueueReq,
     parse_queue_url_parts, validation::validate_batch_entry_id,
 };
-use model::time::now_ms;
 use std::collections::HashSet;
 
 fn validate_batch_structure<'a>(ids: impl Iterator<Item = &'a str>, count: usize) -> SqsResult<()> {
@@ -138,7 +137,7 @@ impl SqsPort for SqsEngine {
     fn purge_queue<'a>(&'a self, req: &'a PurgeQueueReq) -> SqsFuture<'a, ()> {
         Box::pin(async move {
             let (queue, rt) = self.resolve_queue(&req.queue_url)?;
-            let now = now_ms();
+            let now = self.clock.now_ms();
             if self.config.purge_cooldown_secs > 0
                 && queue.last_purge_ms > 0
                 && now.saturating_sub(queue.last_purge_ms)
