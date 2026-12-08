@@ -17,9 +17,30 @@ use contracts::{
 };
 use model::{Error, Result};
 use std::{
+    cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
+
+fn list_catalog_tables_page(
+    catalog: &TableCatalog,
+    exclusive_start: Option<&str>,
+    limit: usize,
+    mut in_scope: impl FnMut(&TableSchema) -> bool,
+) -> (Vec<TableSchema>, bool) {
+    let candidates = match exclusive_start {
+        // The seek skips every key that compares Less, including the cursor itself.
+        Some(start) => catalog
+            .tables
+            .range_from_by(|name| name.as_ref().cmp(start).then(Ordering::Less)),
+        None => catalog.tables.iter(),
+    };
+    let mut matching = candidates
+        .map(|(_, table)| table.as_ref())
+        .filter(|table| in_scope(table));
+    let page = matching.by_ref().take(limit).cloned().collect();
+    (page, matching.next().is_some())
+}
 
 impl ControllerStore {
     pub fn get_ca_root(&self) -> Result<Option<Arc<CaRootRecord>>> {
@@ -223,21 +244,16 @@ impl ControllerStore {
         scope: transport::ListTablesScope,
     ) -> Result<(Vec<TableSchema>, bool)> {
         let snap = self.snapshot.load();
-        let base_iter = match exclusive_start {
-            Some(start) => snap.catalog.table_catalog.tables.range_from(start),
-            None => snap.catalog.table_catalog.tables.iter(),
-        };
-        let mut iter = base_iter.map(|(_, t)| t).filter(|t| {
-            let in_scope = match scope {
-                transport::ListTablesScope::UserOnly => !t.is_platform_managed(),
-                transport::ListTablesScope::PlatformOnly => t.is_platform_managed(),
+        Ok(list_catalog_tables_page(
+            &snap.catalog.table_catalog,
+            exclusive_start,
+            limit,
+            |table| match scope {
+                transport::ListTablesScope::UserOnly => !table.is_platform_managed(),
+                transport::ListTablesScope::PlatformOnly => table.is_platform_managed(),
                 transport::ListTablesScope::All => true,
-            };
-            in_scope && exclusive_start.is_none_or(|start| t.name.as_str() > start)
-        });
-        let page: Vec<TableSchema> = iter.by_ref().take(limit).map(|t| (**t).clone()).collect();
-        let has_more = iter.next().is_some();
-        Ok((page, has_more))
+            },
+        ))
     }
 
     pub fn get_partition_directory(
@@ -487,5 +503,142 @@ impl ControllerStore {
             ..TopologyDelta::default()
         };
         (current_rev, epoch, Some(overflow_delta), Some(full))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::snapshot::{CatalogSnapshotDelta, ControllerReadSnapshot};
+    use super::list_catalog_tables_page;
+    use super::{
+        Arc, ControllerStore, ReplicaGroupId, ReplicaId, TableCatalog, TableId, TableSchema,
+    };
+    use contracts::table::{
+        AttributeType, KeyAttribute, KeySchema, PlatformService, ProvisionedThroughput,
+        TableOwnership,
+    };
+    use transport::ListTablesScope::{All, PlatformOnly, UserOnly};
+
+    fn schema(id: u64, name: String, ownership: TableOwnership) -> TableSchema {
+        TableSchema {
+            id: TableId(id),
+            name,
+            ownership,
+            key_schema: KeySchema {
+                partition_key: KeyAttribute {
+                    name: "pk".into(),
+                    kind: AttributeType::String,
+                },
+                sort_key: None,
+            },
+            lsis: Vec::new(),
+            gsis: Vec::new(),
+            vector_indexes: Vec::new(),
+            sparse_indexes: Vec::new(),
+            payload_indexes: Vec::new(),
+            multi_vector_indexes: Vec::new(),
+            ttl: None,
+            throughput: ProvisionedThroughput::default(),
+            created_at_ms: 0,
+        }
+    }
+
+    #[test]
+    fn list_tables_page_preserves_order_and_scoped_lookahead() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            ControllerStore::open(dir.path(), ReplicaGroupId([1; 16]), ReplicaId([1; 16])).unwrap();
+        let platform = TableOwnership::PlatformManaged {
+            service: PlatformService::System,
+        };
+        let mut snapshot = ControllerReadSnapshot::default();
+        snapshot.catalog.apply_delta(CatalogSnapshotDelta {
+            upsert_tables: vec![
+                schema(4, "zulu".into(), TableOwnership::User),
+                schema(3, "_gamja.system.gamma".into(), platform),
+                schema(2, "Alpha".into(), TableOwnership::User),
+                schema(1, "_gamja.system.alpha".into(), platform),
+            ],
+            ..Default::default()
+        });
+        store.snapshot.store(Arc::new(snapshot));
+
+        let assert_page = |scope, cursor, limit, expected_names: &[&str], expected_has_more| {
+            let (tables, has_more) = store.list_tables_page(cursor, limit, scope).unwrap();
+            let names: Vec<_> = tables.iter().map(|table| table.name.as_str()).collect();
+            assert_eq!(names, expected_names, "{scope:?} after {cursor:?}");
+            assert_eq!(has_more, expected_has_more, "{scope:?} after {cursor:?}");
+        };
+        assert_page(All, None, 2, &["Alpha", "_gamja.system.alpha"], true);
+        assert_page(
+            All,
+            Some("_gamja.system.alpha"),
+            2,
+            &["_gamja.system.gamma", "zulu"],
+            false,
+        );
+        assert_page(
+            All,
+            Some("_gamja.system.beta"),
+            1,
+            &["_gamja.system.gamma"],
+            true,
+        );
+        assert_page(All, Some("zulu"), 1, &[], false);
+        assert_page(All, Some("zzzz"), 1, &[], false);
+        assert_page(UserOnly, None, 1, &["Alpha"], true);
+        assert_page(UserOnly, Some("_gamja.system.alpha"), 1, &["zulu"], false);
+        assert_page(PlatformOnly, None, 1, &["_gamja.system.alpha"], true);
+        assert_page(
+            PlatformOnly,
+            Some("_gamja.system.alpha"),
+            1,
+            &["_gamja.system.gamma"],
+            false,
+        );
+    }
+
+    #[test]
+    fn list_tables_page_at_catalog_capacity_visits_only_rows_after_cursor() {
+        let count = super::super::MAX_RECORDS;
+        let catalog = TableCatalog {
+            tables: (0..count)
+                .map(|id| {
+                    let name = format!("table-{id:05}");
+                    (
+                        Arc::from(name.as_str()),
+                        Arc::new(schema(id, name, TableOwnership::User)),
+                    )
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let mut visited = 0;
+        let mut cursor = None;
+        for id in 0..count {
+            let (mut page, has_more) =
+                list_catalog_tables_page(&catalog, cursor.as_deref(), 1, |table| {
+                    assert!(
+                        cursor
+                            .as_deref()
+                            .is_none_or(|start| table.name.as_str() > start)
+                    );
+                    visited += 1;
+                    true
+                });
+            assert_eq!(page.len(), 1);
+            let table = page.pop().unwrap();
+            assert_eq!(table.id, TableId(id));
+            assert_eq!(has_more, id + 1 < count);
+            cursor = Some(table.name);
+        }
+        assert_eq!(visited, 2 * count - 1);
+
+        let (page, has_more) =
+            list_catalog_tables_page(&catalog, Some("table-00000"), 256, |_| true);
+        assert_eq!(page.len(), 256);
+        assert_eq!(page.first().unwrap().id, TableId(1));
+        assert_eq!(page.last().unwrap().id, TableId(256));
+        assert!(has_more);
     }
 }
