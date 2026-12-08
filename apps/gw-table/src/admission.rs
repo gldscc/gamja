@@ -1,13 +1,13 @@
-//! Per-table RCU/WCU token-bucket admission and `contracts::admission` concurrency credits.
+//! Per-table RCU/WCU token-bucket admission, active-request concurrency slots,
+//! and aggregate in-flight HTTP request body-byte budgeting.
 
 use crate::error::DynamoError;
-use contracts::{
-    admission::{Credit, Credits},
-    table::{ProvisionedThroughput, TableId},
-};
-use model::{ShardedCache, io::Class};
+use contracts::table::{ProvisionedThroughput, TableId};
+use gateway_kit::http::BodyByteBudget;
+use model::{Error, ShardedCache};
 use parking_lot::Mutex;
 use std::{sync::Arc, time::Instant};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 const MAX_ADMISSION_BUCKETS: usize = 4096;
 
@@ -70,10 +70,11 @@ impl TableBucket {
     }
 }
 
-/// Admission guard combining `contracts::admission::Credits` and a sharded bounded CLOCK cache
-/// of per-table RCU/WCU buckets.
+/// Admission guard combining active-request concurrency permits, the single authoritative
+/// process-wide [`BodyByteBudget`], and a sharded bounded CLOCK cache of per-table RCU/WCU buckets.
 pub struct TableAdmissionController {
-    credits: Arc<Credits>,
+    active_requests: Arc<Semaphore>,
+    body_budget: Arc<BodyByteBudget>,
     buckets: ShardedCache<TableId, Arc<Mutex<TableBucket>>>,
     default_rcu: u64,
     default_wcu: u64,
@@ -88,14 +89,14 @@ impl TableAdmissionController {
         default_wcu: u64,
         burst_seconds: u64,
     ) -> model::Result<Self> {
-        let credits = Credits::new(
-            max_active_requests.max(1),
-            max_total_bytes.max(64 * 1024),
-            64 * 1024,
-            [false, true, false],
-        )?;
+        if max_active_requests == 0 || max_total_bytes == 0 {
+            return Err(Error::InvalidArgument(
+                "table admission request and body-byte limits must be positive".into(),
+            ));
+        }
         Ok(Self {
-            credits,
+            active_requests: Arc::new(Semaphore::new(max_active_requests)),
+            body_budget: Arc::new(BodyByteBudget::new(max_total_bytes)),
             buckets: ShardedCache::new(MAX_ADMISSION_BUCKETS),
             default_rcu,
             default_wcu,
@@ -103,10 +104,26 @@ impl TableAdmissionController {
         })
     }
 
-    pub fn acquire_request_credit(&self, body_bytes: usize) -> Result<Credit, DynamoError> {
-        self.credits
-            .acquire(Class::S3, 1, body_bytes)
-            .map_err(|e| DynamoError::throughput_exceeded(e.to_string()))
+    /// Acquire an active-request concurrency slot before collecting the HTTP request body.
+    pub fn try_acquire_request_slot(&self) -> Result<OwnedSemaphorePermit, DynamoError> {
+        Arc::clone(&self.active_requests)
+            .try_acquire_owned()
+            .map_err(|_| DynamoError::throughput_exceeded("gateway active request limit reached"))
+    }
+
+    /// Single authoritative aggregate buffered-body byte budget shared across concurrent requests.
+    pub fn body_budget(&self) -> &Arc<BodyByteBudget> {
+        &self.body_budget
+    }
+
+    #[cfg(test)]
+    pub(crate) fn available_request_slots(&self) -> usize {
+        self.active_requests.available_permits()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inflight_body_bytes(&self) -> usize {
+        self.body_budget.in_use()
     }
 
     pub fn admit_read(

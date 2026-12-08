@@ -8,9 +8,11 @@ use super::RemoteExport;
 use crate::{
     filesystem::{
         FileSystem,
-        routing::{Access, EXPORT_ROOT, InodeAddress, MountRouter, RoutedFileSystem},
+        routing::{
+            Access, DIRECTORY_PAGE_MAX, EXPORT_ROOT, InodeAddress, MountRouter, RoutedFileSystem,
+        },
     },
-    wire::{DELAY, NOENT, NfsError, ROFS, Result, STALE},
+    wire::{DELAY, INVAL, NOENT, NfsError, ROFS, Result, SERVERFAULT, STALE},
 };
 use arc_swap::ArcSwap;
 use contracts::files::{DirEntry, DirPage, FileAttributes, FileKind, FileTime};
@@ -41,6 +43,23 @@ pub struct RemoteMountRouter {
 
 /// Routed multi-share NFSv4 `FileSystem` over remote `Directory` + `FilesPort` RPCs.
 pub type RemoteExports = RoutedFileSystem<RemoteMountRouter>;
+
+impl RemoteExports {
+    /// List the backing root for an overlay that owns `name`.
+    pub fn readdir_root_excluding(
+        &self,
+        after: u64,
+        limit: usize,
+        plus: bool,
+        name: &str,
+    ) -> Result<DirPage> {
+        if limit == 0 || limit > DIRECTORY_PAGE_MAX {
+            return Err(NfsError(INVAL));
+        }
+        self.router()
+            .root_readdir_inner(after, limit, plus, Some(name))
+    }
+}
 
 impl RemoteMountRouter {
     /// Construct a [`RemoteExports`] routing NFS shares discovered from `directory`.
@@ -115,17 +134,38 @@ impl RemoteMountRouter {
         Ok(export)
     }
 
-    fn root_readdir_inner(&self, after: u64, limit: usize, plus: bool) -> Result<DirPage> {
+    fn root_readdir_inner(
+        &self,
+        after: u64,
+        limit: usize,
+        plus: bool,
+        excluded: Option<&str>,
+    ) -> Result<DirPage> {
         let mut page = DirPage {
             entries: Vec::new(),
             eof: true,
         };
         if after < VIRTUAL_COOKIE && self.root_export.is_some() {
+            let mut root_after = after;
             page = self.with_owner(ShardId(0), Access::Observe, |owner, _lease| {
-                if plus {
-                    owner.readdir_plus(EXPORT_ROOT, after, limit)
-                } else {
-                    owner.readdir(EXPORT_ROOT, after, limit)
+                loop {
+                    let mut page = if plus {
+                        owner.readdir_plus(EXPORT_ROOT, root_after, limit)?
+                    } else {
+                        owner.readdir(EXPORT_ROOT, root_after, limit)?
+                    };
+                    if let Some(name) = excluded {
+                        let last_cookie = page.entries.last().map(|entry| entry.cookie);
+                        page.entries.retain(|entry| entry.name != name);
+                        if !page.eof && page.entries.is_empty() {
+                            // Only visible entries give the client a cookie to resume from.
+                            root_after = last_cookie
+                                .filter(|&cookie| cookie > root_after && cookie < VIRTUAL_COOKIE)
+                                .ok_or(NfsError(SERVERFAULT))?;
+                            continue;
+                        }
+                    }
+                    return Ok(page);
                 }
             })?;
             if !page.eof || page.entries.len() == limit {
@@ -138,10 +178,11 @@ impl RemoteMountRouter {
             .containers(ContainerKind::Share)
             .map_err(NfsError::for_handle)?;
         shares.sort_unstable_by_key(|c| c.slot);
-        for share in shares
-            .into_iter()
-            .filter(|c| c.slot != 0 && VIRTUAL_COOKIE + u64::from(c.slot) > after)
-        {
+        for share in shares.into_iter().filter(|c| {
+            c.slot != 0
+                && VIRTUAL_COOKIE + u64::from(c.slot) > after
+                && excluded != Some(c.name.as_str())
+        }) {
             if page.entries.len() == limit {
                 page.eof = false;
                 break;
@@ -209,11 +250,11 @@ impl MountRouter for RemoteMountRouter {
     }
 
     fn root_readdir(&self, after: u64, limit: usize) -> Result<DirPage> {
-        self.root_readdir_inner(after, limit, false)
+        self.root_readdir_inner(after, limit, false, None)
     }
 
     fn root_readdir_plus(&self, after: u64, limit: usize) -> Result<DirPage> {
-        self.root_readdir_inner(after, limit, true)
+        self.root_readdir_inner(after, limit, true, None)
     }
 
     fn with_owner<T>(

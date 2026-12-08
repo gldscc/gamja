@@ -1,6 +1,6 @@
 //! HTTP routing, SigV4/IAM authorization, and blocking task dispatch for `gamja-gw-table`.
 
-use super::validate::{RouteKind, collect_limited_body, extract_amz_target, parse_route};
+use super::validate::{RouteKind, collect_budgeted_body, extract_amz_target, parse_route};
 use crate::{
     admission::TableAdmissionController,
     auth_sigv4::{SigV4Request, SigV4Verifier, TableAuthContext},
@@ -9,14 +9,14 @@ use crate::{
     mapper::{TableControlPlane, TargetOp, dispatch_target, inspect_target_auth},
     vector::VectorGatewayBackend,
 };
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use gateway_kit::{
     http::{Http1ServerConfig, serve_http1},
     security::FrontDoorTransport,
 };
 use http::{Request, Response, StatusCode, header};
 use http_body_util::Full;
-use hyper::body::Incoming;
+use hyper::body::{Body, Incoming};
 use model::{Error, Result};
 use serde_json::Value;
 use std::{
@@ -28,6 +28,26 @@ use std::{
 };
 use tokio::{net::TcpListener, sync::watch};
 
+/// Per-request body size and timeout limits for [`GatewayApp`].
+#[derive(Clone, Copy, Debug)]
+pub struct GatewayLimits {
+    pub max_body_bytes: usize,
+    pub body_read_timeout: Duration,
+    pub request_timeout: Duration,
+}
+
+impl GatewayLimits {
+    /// Construct limits using `request_timeout` for both body collection and dispatch.
+    #[cfg(test)]
+    pub const fn new(max_body_bytes: usize, request_timeout: Duration) -> Self {
+        Self {
+            max_body_bytes,
+            body_read_timeout: request_timeout,
+            request_timeout,
+        }
+    }
+}
+
 /// Shared gateway request context used by the HTTP/1.1 listener and tests.
 pub struct GatewayApp {
     control: Arc<dyn TableControlPlane>,
@@ -37,6 +57,7 @@ pub struct GatewayApp {
     admission: Arc<TableAdmissionController>,
     verifier: Arc<SigV4Verifier>,
     max_body_bytes: usize,
+    body_read_timeout: Duration,
     request_timeout: Duration,
     req_seq: AtomicU64,
 }
@@ -48,8 +69,7 @@ impl GatewayApp {
         vector_backend: Arc<dyn VectorGatewayBackend>,
         admission: Arc<TableAdmissionController>,
         verifier: Arc<SigV4Verifier>,
-        max_body_bytes: usize,
-        request_timeout: Duration,
+        limits: GatewayLimits,
     ) -> Arc<Self> {
         let coordinator = Arc::new(TransactCoordinator::new(Arc::clone(&executor)));
         Arc::new(Self {
@@ -59,24 +79,44 @@ impl GatewayApp {
             coordinator,
             admission,
             verifier,
-            max_body_bytes,
-            request_timeout,
+            max_body_bytes: limits.max_body_bytes,
+            body_read_timeout: limits.body_read_timeout,
+            request_timeout: limits.request_timeout,
             req_seq: AtomicU64::new(1),
         })
     }
 
     pub async fn handle_http(self: Arc<Self>, req: Request<Incoming>) -> Response<Full<Bytes>> {
+        self.handle_http_body(req).await
+    }
+
+    pub(crate) async fn handle_http_body<B>(
+        self: Arc<Self>,
+        req: Request<B>,
+    ) -> Response<Full<Bytes>>
+    where
+        B: Body + Unpin,
+        B::Data: Buf,
+    {
         let req_id = format!("gjtbl-{}", self.req_seq.fetch_add(1, Ordering::Relaxed));
         let (parts, body) = req.into_parts();
 
-        let body_bytes = match collect_limited_body(body, self.max_body_bytes).await {
-            Ok(bytes) => bytes,
+        let _slot = match self.admission.try_acquire_request_slot() {
+            Ok(slot) => slot,
             Err(err) => return DynamoErrorMapper::to_http_response(&err, &req_id),
         };
 
-        let _credit = match self.admission.acquire_request_credit(body_bytes.len()) {
-            Ok(c) => c,
-            Err(err) => return DynamoErrorMapper::to_http_response(&err, &req_id),
+        let body_bytes = match collect_budgeted_body(
+            body,
+            &parts.headers,
+            self.max_body_bytes,
+            self.admission.body_budget(),
+            self.body_read_timeout,
+        )
+        .await
+        {
+            Ok(bytes) => bytes,
+            Err(err) => return DynamoErrorMapper::body_collect_error_response(err, &req_id),
         };
 
         let path = parts.uri.path();
@@ -95,18 +135,20 @@ impl GatewayApp {
             Err(err) => return DynamoErrorMapper::to_http_response(&err, &req_id),
         };
 
-        match route {
+        let response = match route {
             RouteKind::DynamoPost => {
                 let request = SigV4Request {
                     method,
                     path,
                     query,
                     headers: &parts.headers,
-                    body: &body_bytes,
+                    body: body_bytes.as_bytes(),
                 };
                 self.handle_dynamo_post(request, transport, &req_id).await
             }
-        }
+        };
+        drop(body_bytes);
+        response
     }
 
     async fn handle_dynamo_post(
@@ -340,8 +382,7 @@ mod tests {
             backend,
             adm,
             make_verifier(false, None),
-            4096,
-            Duration::from_secs(30),
+            GatewayLimits::new(4096, Duration::from_secs(30)),
         );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -386,8 +427,7 @@ mod tests {
             backend,
             adm,
             make_verifier(false, None),
-            4096,
-            Duration::from_secs(30),
+            GatewayLimits::new(4096, Duration::from_secs(30)),
         );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
