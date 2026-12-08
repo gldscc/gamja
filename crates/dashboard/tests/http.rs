@@ -1,3 +1,4 @@
+#![cfg(feature = "admin-ui")]
 #![allow(clippy::unwrap_used)]
 use auth::PlatformTableClient;
 use auth::http::console::ConsoleUi;
@@ -384,7 +385,7 @@ async fn console_reuses_real_auth_and_serves_only_cached_bounded_snapshots() -> 
 
 #[tokio::test]
 async fn console_serves_dynamic_split_js_chunks_and_rejects_unknown_assets() -> Result<()> {
-    let assets_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui/dist/assets");
+    let assets_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui/dist-admin/assets");
     let mut split_chunks: Vec<(String, Vec<u8>)> = Vec::new();
     for entry in std::fs::read_dir(&assets_dir)? {
         let entry = entry?;

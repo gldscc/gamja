@@ -1,0 +1,689 @@
+//! Comprehensive integration tests for the `TablePort` DDB command engine.
+
+mod common;
+
+use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
+
+use common::{InMemoryTablePort, MockClock, exec};
+use contracts::table::{AttributeValue, TableId};
+use kvstore::engine::schema::{ATTR_TTL_SECS, ERR_NOAUTH, ERR_WRONGTYPE, MAX_KEY_BYTES, data_pk};
+use kvstore::{Keyspace, KvEngine, RespValue, RespVersion, SessionState, StaticPasswordAuth};
+
+fn make_engine(
+    initial_ms: u64,
+    auth: Option<Arc<dyn kvstore::AuthVerifier>>,
+) -> (KvEngine, Arc<InMemoryTablePort>, Arc<MockClock>) {
+    let table = Arc::new(InMemoryTablePort::new());
+    let clock = Arc::new(MockClock::new(initial_ms));
+    let engine = KvEngine::new(TableId(7), table.clone(), clock.clone(), auth);
+    (engine, table, clock)
+}
+
+#[test]
+fn connection_auth_hello_select_client_and_quit() {
+    let auth = Arc::new(StaticPasswordAuth::new("default", "s3cr3t"));
+    let (engine, _table, _clock) = make_engine(1_000, Some(auth));
+    let mut sess = SessionState::new(42, "tenant-a", "cluster-1", true);
+
+    // Unauthenticated commands return NOAUTH.
+    assert_eq!(
+        exec(&engine, &mut sess, &["PING"]),
+        RespValue::error(ERR_NOAUTH)
+    );
+    assert_eq!(
+        exec(&engine, &mut sess, &["GET", "k"]),
+        RespValue::error(ERR_NOAUTH)
+    );
+    assert_eq!(
+        exec(&engine, &mut sess, &["HELLO", "3"]),
+        RespValue::error(ERR_NOAUTH)
+    );
+
+    // Wrong password rejected.
+    let bad = exec(&engine, &mut sess, &["AUTH", "wrong"]);
+    assert!(matches!(bad, RespValue::SimpleError(ref e) if e.starts_with(b"WRONGPASS")));
+    assert!(!sess.authenticated);
+
+    // HELLO 3 with AUTH + SETNAME authenticates and switches protocol version.
+    let hello = exec(
+        &engine,
+        &mut sess,
+        &[
+            "HELLO", "3", "AUTH", "default", "s3cr3t", "SETNAME", "web-1",
+        ],
+    );
+    assert!(matches!(hello, RespValue::Map(_)));
+    assert!(sess.authenticated);
+    assert_eq!(sess.resp_version, RespVersion::Resp3);
+    assert_eq!(sess.client_name.as_deref(), Some("web-1"));
+
+    // PING, CLIENT, SELECT, HELLO 2, QUIT.
+    assert_eq!(exec(&engine, &mut sess, &["PING"]), RespValue::pong());
+    assert_eq!(
+        exec(&engine, &mut sess, &["PING", "hi"]),
+        RespValue::bulk("hi")
+    );
+    assert_eq!(
+        exec(&engine, &mut sess, &["CLIENT", "ID"]),
+        RespValue::integer(42)
+    );
+    assert_eq!(
+        exec(&engine, &mut sess, &["CLIENT", "GETNAME"]),
+        RespValue::bulk("web-1")
+    );
+    assert_eq!(
+        exec(&engine, &mut sess, &["CLIENT", "SETNAME", "worker"]),
+        RespValue::ok()
+    );
+    assert_eq!(
+        exec(&engine, &mut sess, &["CLIENT", "GETNAME"]),
+        RespValue::bulk("worker")
+    );
+    assert!(matches!(
+        exec(&engine, &mut sess, &["CLIENT", "INFO"]),
+        RespValue::BulkString(_)
+    ));
+
+    assert_eq!(exec(&engine, &mut sess, &["SELECT", "15"]), RespValue::ok());
+    assert_eq!(sess.db, 15);
+    assert!(matches!(
+        exec(&engine, &mut sess, &["SELECT", "16"]),
+        RespValue::SimpleError(_)
+    ));
+    assert!(matches!(
+        exec(&engine, &mut sess, &["SELECT", "-1"]),
+        RespValue::SimpleError(_)
+    ));
+
+    assert!(matches!(
+        exec(&engine, &mut sess, &["HELLO", "99"]),
+        RespValue::SimpleError(ref e) if e.starts_with(b"NOPROTO")
+    ));
+    let hello2 = exec(&engine, &mut sess, &["HELLO", "2"]);
+    assert!(matches!(hello2, RespValue::Map(_)));
+    assert_eq!(sess.resp_version, RespVersion::Resp2);
+
+    assert_eq!(exec(&engine, &mut sess, &["QUIT"]), RespValue::ok());
+    assert!(sess.quit_requested);
+}
+
+#[test]
+fn tenant_cluster_db_isolation_and_oversized_key_rejection() {
+    let (engine, _table, _clock) = make_engine(1_000, None);
+    let mut s_a0 = SessionState::new(1, "ns-a", "cl-1", false);
+    let mut s_a1 = SessionState::new(2, "ns-a", "cl-1", false);
+    let mut s_b0 = SessionState::new(3, "ns-b", "cl-1", false);
+    let mut s_c0 = SessionState::new(4, "ns-a", "cl-2", false);
+
+    assert_eq!(exec(&engine, &mut s_a1, &["SELECT", "1"]), RespValue::ok());
+    assert_eq!(
+        exec(&engine, &mut s_a0, &["SET", "k", "va0"]),
+        RespValue::ok()
+    );
+    assert_eq!(
+        exec(&engine, &mut s_a1, &["SET", "k", "va1"]),
+        RespValue::ok()
+    );
+    assert_eq!(
+        exec(&engine, &mut s_b0, &["SET", "k", "vb0"]),
+        RespValue::ok()
+    );
+    assert_eq!(
+        exec(&engine, &mut s_c0, &["SET", "k", "vc0"]),
+        RespValue::ok()
+    );
+
+    assert_eq!(
+        exec(&engine, &mut s_a0, &["GET", "k"]),
+        RespValue::bulk("va0")
+    );
+    assert_eq!(
+        exec(&engine, &mut s_a1, &["GET", "k"]),
+        RespValue::bulk("va1")
+    );
+    assert_eq!(
+        exec(&engine, &mut s_b0, &["GET", "k"]),
+        RespValue::bulk("vb0")
+    );
+    assert_eq!(
+        exec(&engine, &mut s_c0, &["GET", "k"]),
+        RespValue::bulk("vc0")
+    );
+
+    // Oversized key rejected fail-closed.
+    let big_key = "x".repeat(MAX_KEY_BYTES + 1);
+    assert!(matches!(
+        exec(&engine, &mut s_a0, &["SET", &big_key, "v"]),
+        RespValue::SimpleError(_)
+    ));
+}
+
+#[test]
+fn deterministic_expiry_ttl_secs_and_versioned_recreation() {
+    let (engine, table, clock) = make_engine(10_000, None);
+    let mut sess = SessionState::new(1, "ns", "cl", false);
+
+    // SET with PX 1500 => exp_ms = 11_500, ttl_secs = 12 (div_ceil(1000)).
+    assert_eq!(
+        exec(&engine, &mut sess, &["SET", "k", "v1", "PX", "1500"]),
+        RespValue::ok()
+    );
+    assert_eq!(
+        exec(&engine, &mut sess, &["PTTL", "k"]),
+        RespValue::integer(1500)
+    );
+    assert_eq!(
+        exec(&engine, &mut sess, &["TTL", "k"]),
+        RespValue::integer(2)
+    );
+
+    // Verify ttl_secs stored on metadata row for TtlReaper.
+    let ks = Keyspace {
+        namespace: "ns".to_owned(),
+        cluster: "cl".to_owned(),
+        db: 0,
+    };
+    let pk = match data_pk(&ks, b"k") {
+        Ok(pk) => pk,
+        Err(e) => panic!("unexpected pk error: {e:?}"),
+    };
+    let meta_row = table.get_raw_row(&pk, "M");
+    let Some(row) = meta_row else {
+        panic!("expected metadata row");
+    };
+    assert_eq!(
+        row.get(ATTR_TTL_SECS),
+        Some(&AttributeValue::N("12".to_owned()))
+    );
+
+    // 1 ms before expiry: still live.
+    clock.set_ms(11_499);
+    assert_eq!(
+        exec(&engine, &mut sess, &["GET", "k"]),
+        RespValue::bulk("v1")
+    );
+    assert_eq!(
+        exec(&engine, &mut sess, &["PTTL", "k"]),
+        RespValue::integer(1)
+    );
+
+    // Exact boundary now_ms == exp_ms: EXPIRED deterministically.
+    clock.set_ms(11_500);
+    assert_eq!(exec(&engine, &mut sess, &["GET", "k"]), RespValue::Null);
+    assert_eq!(
+        exec(&engine, &mut sess, &["EXISTS", "k"]),
+        RespValue::integer(0)
+    );
+    assert_eq!(
+        exec(&engine, &mut sess, &["TTL", "k"]),
+        RespValue::integer(-2)
+    );
+    assert_eq!(
+        exec(&engine, &mut sess, &["TYPE", "k"]),
+        RespValue::simple_string("none")
+    );
+
+    // Versioned O(1) recreation for composite types (Hash): old expired fields invisible!
+    assert_eq!(
+        exec(&engine, &mut sess, &["HSET", "h", "old_f", "old_v"]),
+        RespValue::integer(1)
+    );
+    assert_eq!(
+        exec(&engine, &mut sess, &["PEXPIRE", "h", "100"]),
+        RespValue::integer(1)
+    );
+    clock.advance_ms(100);
+    assert_eq!(
+        exec(&engine, &mut sess, &["HGET", "h", "old_f"]),
+        RespValue::Null
+    );
+
+    // Recreate hash key `h` with a new field: version bumps so old_f is invisible in O(1).
+    assert_eq!(
+        exec(&engine, &mut sess, &["HSET", "h", "new_f", "new_v"]),
+        RespValue::integer(1)
+    );
+    assert_eq!(
+        exec(&engine, &mut sess, &["HGET", "h", "old_f"]),
+        RespValue::Null
+    );
+    assert_eq!(
+        exec(&engine, &mut sess, &["HGET", "h", "new_f"]),
+        RespValue::bulk("new_v")
+    );
+    assert_eq!(
+        exec(&engine, &mut sess, &["HGETALL", "h"]),
+        RespValue::Map(vec![(RespValue::bulk("new_f"), RespValue::bulk("new_v"))])
+    );
+
+    // EXPIRE <= 0 deletes immediately.
+    assert_eq!(
+        exec(&engine, &mut sess, &["EXPIRE", "h", "0"]),
+        RespValue::integer(1)
+    );
+    assert_eq!(
+        exec(&engine, &mut sess, &["EXISTS", "h"]),
+        RespValue::integer(0)
+    );
+}
+
+#[test]
+fn string_commands_and_batch_chunking() {
+    let (engine, table, _clock) = make_engine(5_000, None);
+    let mut sess = SessionState::new(1, "ns", "cl", false);
+
+    // SET NX / XX
+    assert_eq!(
+        exec(&engine, &mut sess, &["SET", "a", "1", "XX"]),
+        RespValue::Null
+    );
+    assert_eq!(
+        exec(&engine, &mut sess, &["SET", "a", "1", "NX"]),
+        RespValue::ok()
+    );
+    assert_eq!(
+        exec(&engine, &mut sess, &["SET", "a", "2", "NX"]),
+        RespValue::Null
+    );
+    assert_eq!(
+        exec(&engine, &mut sess, &["SET", "a", "2", "XX"]),
+        RespValue::ok()
+    );
+    assert_eq!(
+        exec(&engine, &mut sess, &["GET", "a"]),
+        RespValue::bulk("2")
+    );
+
+    // INCR / DECR / INCRBY
+    assert_eq!(
+        exec(&engine, &mut sess, &["INCR", "a"]),
+        RespValue::integer(3)
+    );
+    assert_eq!(
+        exec(&engine, &mut sess, &["DECR", "a"]),
+        RespValue::integer(2)
+    );
+    assert_eq!(
+        exec(&engine, &mut sess, &["INCRBY", "a", "10"]),
+        RespValue::integer(12)
+    );
+    assert_eq!(
+        exec(&engine, &mut sess, &["INCR", "new_cnt"]),
+        RespValue::integer(1)
+    );
+
+    // Overflow & non-integer errors.
+    assert_eq!(
+        exec(&engine, &mut sess, &["SET", "max", &i64::MAX.to_string()]),
+        RespValue::ok()
+    );
+    assert!(matches!(
+        exec(&engine, &mut sess, &["INCR", "max"]),
+        RespValue::SimpleError(_)
+    ));
+    assert_eq!(
+        exec(&engine, &mut sess, &["SET", "txt", "abc"]),
+        RespValue::ok()
+    );
+    assert!(matches!(
+        exec(&engine, &mut sess, &["INCR", "txt"]),
+        RespValue::SimpleError(_)
+    ));
+
+    // Atomic MSET in batches of 40 keys (= 120 keys total; >50 keys fails closed)
+    // + MGET 120 keys (exceeds MAX_BATCH_GET_ITEMS=100) + DEL 120 keys.
+    let mut mget_args: Vec<String> = vec!["MGET".to_owned()];
+    let mut del_args: Vec<String> = vec!["DEL".to_owned()];
+    for chunk_start in (0..120).step_by(40) {
+        let mut mset_args: Vec<String> = vec!["MSET".to_owned()];
+        for i in chunk_start..(chunk_start + 40) {
+            let k = format!("bk:{i:03}");
+            let v = format!("bv:{i:03}");
+            mset_args.push(k.clone());
+            mset_args.push(v);
+            mget_args.push(k.clone());
+            del_args.push(k);
+        }
+        let mset_refs: Vec<&str> = mset_args.iter().map(String::as_str).collect();
+        assert_eq!(exec(&engine, &mut sess, &mset_refs), RespValue::ok());
+    }
+    let mget_refs: Vec<&str> = mget_args.iter().map(String::as_str).collect();
+    let del_refs: Vec<&str> = del_args.iter().map(String::as_str).collect();
+    assert!(
+        table
+            .transact_write_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+            >= 3
+    );
+
+    let mget_resp = exec(&engine, &mut sess, &mget_refs);
+    assert!(
+        table
+            .batch_get_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+            >= 2
+    );
+    let RespValue::Array(vals) = mget_resp else {
+        panic!("expected Array from MGET");
+    };
+    assert_eq!(vals.len(), 120);
+    assert_eq!(vals[0], RespValue::bulk("bv:000"));
+    assert_eq!(vals[119], RespValue::bulk("bv:119"));
+
+    assert_eq!(exec(&engine, &mut sess, &del_refs), RespValue::integer(120));
+    assert_eq!(
+        exec(&engine, &mut sess, &["EXISTS", "bk:000", "bk:119"]),
+        RespValue::integer(0)
+    );
+}
+
+#[test]
+fn hash_list_set_and_zset_end_to_end_with_zero_residual() {
+    let (engine, table, _clock) = make_engine(1_000, None);
+    let mut sess = SessionState::new(1, "ns", "cl", false);
+
+    // --- HASH ---
+    assert_eq!(
+        exec(&engine, &mut sess, &["HSET", "h1", "f1", "v1", "f2", "10"]),
+        RespValue::integer(2)
+    );
+    assert_eq!(
+        exec(&engine, &mut sess, &["HSET", "h1", "f1", "v1b"]),
+        RespValue::integer(0)
+    );
+    assert_eq!(
+        exec(&engine, &mut sess, &["HMGET", "h1", "f1", "missing", "f2"]),
+        RespValue::Array(vec![
+            RespValue::bulk("v1b"),
+            RespValue::Null,
+            RespValue::bulk("10"),
+        ])
+    );
+    assert_eq!(
+        exec(&engine, &mut sess, &["HINCRBY", "h1", "f2", "-3"]),
+        RespValue::integer(7)
+    );
+    assert_eq!(
+        exec(&engine, &mut sess, &["HDEL", "h1", "f1", "f2"]),
+        RespValue::integer(2)
+    );
+    assert_eq!(table.row_count(), 0);
+
+    // --- LIST (head/tail crossing 0 with ordered_i64 + negative indices) ---
+    assert_eq!(
+        exec(&engine, &mut sess, &["RPUSH", "l1", "b", "c"]),
+        RespValue::integer(2)
+    );
+    assert_eq!(
+        exec(&engine, &mut sess, &["LPUSH", "l1", "a", "z"]),
+        RespValue::integer(4)
+    );
+    assert_eq!(
+        exec(&engine, &mut sess, &["LLEN", "l1"]),
+        RespValue::integer(4)
+    );
+    assert_eq!(
+        exec(&engine, &mut sess, &["LRANGE", "l1", "0", "-1"]),
+        RespValue::Array(vec![
+            RespValue::bulk("z"),
+            RespValue::bulk("a"),
+            RespValue::bulk("b"),
+            RespValue::bulk("c"),
+        ])
+    );
+    assert_eq!(
+        exec(&engine, &mut sess, &["LRANGE", "l1", "-2", "-1"]),
+        RespValue::Array(vec![RespValue::bulk("b"), RespValue::bulk("c")])
+    );
+    assert_eq!(
+        exec(&engine, &mut sess, &["LPOP", "l1"]),
+        RespValue::bulk("z")
+    );
+    assert_eq!(
+        exec(&engine, &mut sess, &["RPOP", "l1"]),
+        RespValue::bulk("c")
+    );
+    assert_eq!(
+        exec(&engine, &mut sess, &["LPOP", "l1", "5"]),
+        RespValue::Array(vec![RespValue::bulk("a"), RespValue::bulk("b")])
+    );
+    assert_eq!(table.row_count(), 0);
+
+    // --- SET ---
+    assert_eq!(
+        exec(&engine, &mut sess, &["SADD", "s1", "m1", "m2", "m1"]),
+        RespValue::integer(2)
+    );
+    assert_eq!(
+        exec(&engine, &mut sess, &["SCARD", "s1"]),
+        RespValue::integer(2)
+    );
+    assert_eq!(
+        exec(&engine, &mut sess, &["SISMEMBER", "s1", "m1"]),
+        RespValue::integer(1)
+    );
+    assert_eq!(
+        exec(&engine, &mut sess, &["SISMEMBER", "s1", "m3"]),
+        RespValue::integer(0)
+    );
+    let RespValue::Set(members) = exec(&engine, &mut sess, &["SMEMBERS", "s1"]) else {
+        panic!("expected Set from SMEMBERS");
+    };
+    assert_eq!(members.len(), 2);
+    assert_eq!(
+        exec(&engine, &mut sess, &["SREM", "s1", "m1", "m2"]),
+        RespValue::integer(2)
+    );
+    assert_eq!(table.row_count(), 0);
+
+    // --- ZSET (negative floats, NaN rejection, tie-breaking, score update via TransactWrite) ---
+    assert!(matches!(
+        exec(&engine, &mut sess, &["ZADD", "z1", "nan", "bad"]),
+        RespValue::SimpleError(_)
+    ));
+    assert_eq!(
+        exec(
+            &engine,
+            &mut sess,
+            &[
+                "ZADD", "z1", "-2.5", "neg", "1.5", "b", "1.5", "a", "-0.0", "zero"
+            ]
+        ),
+        RespValue::integer(4)
+    );
+    assert_eq!(
+        exec(&engine, &mut sess, &["ZCARD", "z1"]),
+        RespValue::integer(4)
+    );
+    assert_eq!(
+        exec(&engine, &mut sess, &["ZSCORE", "z1", "zero"]),
+        RespValue::Double(0.0)
+    );
+    assert_eq!(
+        exec(
+            &engine,
+            &mut sess,
+            &["ZRANGE", "z1", "0", "-1", "WITHSCORES"]
+        ),
+        RespValue::Array(vec![
+            RespValue::bulk("neg"),
+            RespValue::Double(-2.5),
+            RespValue::bulk("zero"),
+            RespValue::Double(0.0),
+            RespValue::bulk("a"),
+            RespValue::Double(1.5),
+            RespValue::bulk("b"),
+            RespValue::Double(1.5),
+        ])
+    );
+    // Update score of "b" to -10.0: old ZS row must be deleted atomically.
+    assert_eq!(
+        exec(&engine, &mut sess, &["ZADD", "z1", "-10", "b"]),
+        RespValue::integer(0)
+    );
+    assert_eq!(
+        exec(&engine, &mut sess, &["ZRANGE", "z1", "0", "1"]),
+        RespValue::Array(vec![RespValue::bulk("b"), RespValue::bulk("neg")])
+    );
+    assert_eq!(
+        exec(&engine, &mut sess, &["ZREM", "z1", "b", "neg", "zero", "a"]),
+        RespValue::integer(4)
+    );
+    assert_eq!(table.row_count(), 0);
+}
+
+#[test]
+fn striped_scan_pagination_match_and_expiry_filtering() {
+    let (engine, _table, clock) = make_engine(1_000, None);
+    let mut sess = SessionState::new(1, "ns", "cl", false);
+
+    // Populate 64 keys across all 16 stripes.
+    let mut stripes_hit = HashSet::new();
+    for i in 0..64 {
+        let k = if i % 2 == 0 {
+            format!("user:{i:02}")
+        } else {
+            format!("item:{i:02}")
+        };
+        stripes_hit.insert(kvstore::engine::schema::key_stripe(k.as_bytes()));
+        assert_eq!(exec(&engine, &mut sess, &["SET", &k, "v"]), RespValue::ok());
+    }
+    assert!(
+        stripes_hit.len() >= 12,
+        "expected broad stripe distribution"
+    );
+
+    // Also insert an expiring key and expire it.
+    assert_eq!(
+        exec(
+            &engine,
+            &mut sess,
+            &["SET", "user:ephemeral", "v", "PX", "50"]
+        ),
+        RespValue::ok()
+    );
+    clock.advance_ms(50);
+
+    // Full paginated SCAN with COUNT 5 -> exact 64 live keys, zero duplicates, no expired key.
+    let mut cursor = "0".to_owned();
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    loop {
+        let RespValue::Array(parts) = exec(&engine, &mut sess, &["SCAN", &cursor, "COUNT", "5"])
+        else {
+            panic!("expected Array from SCAN");
+        };
+        assert_eq!(parts.len(), 2);
+        let RespValue::BulkString(next) = &parts[0] else {
+            panic!("expected bulk cursor");
+        };
+        let RespValue::Array(keys) = &parts[1] else {
+            panic!("expected keys array");
+        };
+        for k in keys {
+            let RespValue::BulkString(b) = k else {
+                panic!("expected bulk key");
+            };
+            let s = String::from_utf8_lossy(b).into_owned();
+            *seen.entry(s).or_insert(0) += 1;
+        }
+        cursor = String::from_utf8_lossy(next).into_owned();
+        if cursor == "0" {
+            break;
+        }
+    }
+    assert_eq!(seen.len(), 64);
+    assert!(seen.values().all(|&c| c == 1));
+    assert!(!seen.contains_key("user:ephemeral"));
+
+    // SCAN with MATCH user:* -> exact 32 matching live keys.
+    let mut cursor = "0".to_owned();
+    let mut matched = HashSet::new();
+    loop {
+        let RespValue::Array(parts) = exec(
+            &engine,
+            &mut sess,
+            &["SCAN", &cursor, "MATCH", "user:*", "COUNT", "7"],
+        ) else {
+            panic!("expected Array from SCAN MATCH");
+        };
+        let RespValue::BulkString(next) = &parts[0] else {
+            panic!("expected bulk cursor");
+        };
+        let RespValue::Array(keys) = &parts[1] else {
+            panic!("expected keys array");
+        };
+        for k in keys {
+            if let RespValue::BulkString(b) = k {
+                matched.insert(String::from_utf8_lossy(b).into_owned());
+            }
+        }
+        cursor = String::from_utf8_lossy(next).into_owned();
+        if cursor == "0" {
+            break;
+        }
+    }
+    assert_eq!(matched.len(), 32);
+    assert!(matched.iter().all(|k| k.starts_with("user:")));
+}
+
+#[test]
+fn wrongtype_and_explicit_unsupported_boundaries() {
+    let (engine, _table, _clock) = make_engine(1_000, None);
+    let mut sess = SessionState::new(1, "ns", "cl", false);
+
+    assert_eq!(
+        exec(&engine, &mut sess, &["SET", "str", "v"]),
+        RespValue::ok()
+    );
+    assert_eq!(
+        exec(&engine, &mut sess, &["HGET", "str", "f"]),
+        RespValue::error(ERR_WRONGTYPE)
+    );
+    assert_eq!(
+        exec(&engine, &mut sess, &["LPUSH", "str", "x"]),
+        RespValue::error(ERR_WRONGTYPE)
+    );
+    assert_eq!(
+        exec(&engine, &mut sess, &["SADD", "str", "x"]),
+        RespValue::error(ERR_WRONGTYPE)
+    );
+    assert_eq!(
+        exec(&engine, &mut sess, &["ZADD", "str", "1", "x"]),
+        RespValue::error(ERR_WRONGTYPE)
+    );
+
+    assert_eq!(
+        exec(&engine, &mut sess, &["HSET", "h", "f", "v"]),
+        RespValue::integer(1)
+    );
+    assert_eq!(
+        exec(&engine, &mut sess, &["GET", "h"]),
+        RespValue::error(ERR_WRONGTYPE)
+    );
+    assert_eq!(
+        exec(&engine, &mut sess, &["INCR", "h"]),
+        RespValue::error(ERR_WRONGTYPE)
+    );
+
+    // Explicit ERR unsupported for out-of-scope commands.
+    for cmd in [
+        &["EVAL", "return 1", "0"][..],
+        &["EVALSHA", "abc", "0"][..],
+        &["GEOADD", "g", "1", "2", "m"][..],
+        &["BITFIELD", "k", "GET", "u8", "0"][..],
+        &["PFADD", "hll", "a"][..],
+        &["XADD", "s", "*", "f", "v"][..],
+        &["CLUSTER", "INFO"][..],
+        &["MULTI"][..],
+        &["EXEC"][..],
+        &["BLPOP", "l", "1"][..],
+        &["BRPOP", "l", "1"][..],
+    ] {
+        let resp = exec(&engine, &mut sess, cmd);
+        assert!(
+            matches!(resp, RespValue::SimpleError(ref e) if e.starts_with(b"ERR unsupported command")),
+            "expected ERR unsupported for {cmd:?}, got {resp:?}"
+        );
+    }
+}

@@ -7,7 +7,7 @@
 
 use super::{base_cfg, sign_leaf};
 use contracts::{
-    controller::{ControlDomainRevisions, DiscoverReply, HeartbeatReply},
+    controller::{ControlDomainRevisions, DiscoverReply},
     replication::ReplicaId,
     security_shield::{QuarantineTarget, QuarantinedPrincipal, ShieldPolicy, ShieldStatusReply},
 };
@@ -181,17 +181,21 @@ fn agent_controller_shield_sync_propagates_quarantine_policy_and_survives_outage
                     })
                     .unwrap(),
                 ),
-                "/v1/ctrl/heartbeat" => ControllerHttpResponse::json(
+                "/v1/ctrl/heartbeat" => ControllerHttpResponse::binary(
                     200,
-                    serde_json::to_vec(&HeartbeatReply {
-                        revision: rev,
-                        server_time_ms: 1_700_000_000_000,
-                        desired_state: None,
-                        domain_revisions: ControlDomainRevisions {
-                            shield: rev,
-                            ..Default::default()
+                    contracts::controller::binary_codec::encode_heartbeat_batch_reply(
+                        &contracts::controller::HeartbeatBatchReply {
+                            revision: rev,
+                            epoch: 1,
+                            server_time_ms: 1_700_000_000_000,
+                            domain_revisions: ControlDomainRevisions {
+                                shield: rev,
+                                ..Default::default()
+                            },
+                            desired_states: vec![],
+                            missing_descriptors: vec![],
                         },
-                    })
+                    )
                     .unwrap(),
                 ),
                 "/v1/ctrl/ops/runtime-limits" => ControllerHttpResponse::json(
@@ -355,17 +359,21 @@ fn agent_single_shield_detector_propagates_mtls_principal_and_forwards_alert_to_
                     })
                     .unwrap(),
                 ),
-                "/v1/ctrl/heartbeat" => ControllerHttpResponse::json(
+                "/v1/ctrl/heartbeat" => ControllerHttpResponse::binary(
                     200,
-                    serde_json::to_vec(&HeartbeatReply {
-                        revision: 1,
-                        server_time_ms: 1_700_000_000_000,
-                        desired_state: None,
-                        domain_revisions: ControlDomainRevisions {
-                            shield: 1,
-                            ..Default::default()
+                    contracts::controller::binary_codec::encode_heartbeat_batch_reply(
+                        &contracts::controller::HeartbeatBatchReply {
+                            revision: 1,
+                            epoch: 1,
+                            server_time_ms: 1_700_000_000_000,
+                            domain_revisions: ControlDomainRevisions {
+                                shield: 1,
+                                ..Default::default()
+                            },
+                            desired_states: vec![],
+                            missing_descriptors: vec![],
                         },
-                    })
+                    )
                     .unwrap(),
                 ),
                 "/v1/ctrl/ops/shield/status" => ControllerHttpResponse::json(

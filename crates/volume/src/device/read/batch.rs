@@ -2,6 +2,59 @@
 
 use super::*;
 
+/// Conservative per-allocation heap metadata overhead for batch workspace vectors
+/// and per-span aligned payload buffers.
+const BATCH_HEAP_ALLOC_OVERHEAD: usize = 32;
+
+/// Fixed per-flush workspace overhead covering up to four batch vectors
+/// (`validated`, `spans`, `ops`, backend submit entries) plus one page of slack.
+const BATCH_FIXED_WORKSPACE_BYTES: usize = PAGE_BYTES + 4 * BATCH_HEAP_ALLOC_OVERHEAD;
+
+pub(crate) const BATCH_VALIDATED_REQ_BYTES: usize = std::mem::size_of::<ValidatedReq>();
+
+/// Per-span simultaneously live workspace overhead during [`read_batch`]:
+/// `CoalescedSpan`, `DirectOp`, backend per-span submit entry, and aligned buffer alloc metadata.
+const BATCH_SPAN_WORKSPACE_BYTES: usize = std::mem::size_of::<CoalescedSpan>()
+    + std::mem::size_of::<DirectOp<'_>>()
+    + direct_io::BATCH_SUBMIT_ENTRY_BYTES
+    + BATCH_HEAP_ALLOC_OVERHEAD;
+
+/// Conservative upper bound on all simultaneously live heap allocations inside
+/// [`read_batch`] for a flushed chunk with `non_empty_requests` non-empty entries
+/// and `aligned_payload_bytes` total aligned payload bytes.
+pub(crate) fn batch_workspace_bytes(
+    non_empty_requests: usize,
+    aligned_payload_bytes: usize,
+) -> Option<usize> {
+    let validated_bytes = non_empty_requests.checked_mul(BATCH_VALIDATED_REQ_BYTES)?;
+    let max_live_spans = non_empty_requests.min(direct_io::MAX_BATCH_OPS);
+    let span_workspace_bytes = max_live_spans.checked_mul(BATCH_SPAN_WORKSPACE_BYTES)?;
+    aligned_payload_bytes
+        .checked_add(validated_bytes)?
+        .checked_add(span_workspace_bytes)?
+        .checked_add(BATCH_FIXED_WORKSPACE_BYTES)
+}
+
+#[cfg(test)]
+thread_local! {
+    static BATCH_OBSERVED_FLUSHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static BATCH_OBSERVED_MAX_REQUESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_batch_read_stats() {
+    BATCH_OBSERVED_FLUSHES.with(|c| c.set(0));
+    BATCH_OBSERVED_MAX_REQUESTS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn batch_read_stats() -> (usize, usize) {
+    (
+        BATCH_OBSERVED_FLUSHES.with(std::cell::Cell::get),
+        BATCH_OBSERVED_MAX_REQUESTS.with(std::cell::Cell::get),
+    )
+}
+
 struct ValidatedReq {
     orig_idx: usize,
     device_idx: usize,
@@ -27,7 +80,16 @@ pub(super) fn read_batch(
     if requests.is_empty() {
         return Ok(());
     }
-    let mut validated = Vec::with_capacity(requests.len());
+    #[cfg(test)]
+    {
+        BATCH_OBSERVED_FLUSHES.with(|c| c.set(c.get().saturating_add(1)));
+        BATCH_OBSERVED_MAX_REQUESTS.with(|c| c.set(c.get().max(requests.len())));
+    }
+    let non_empty_count = requests
+        .iter()
+        .filter(|(_, output)| !output.is_empty())
+        .count();
+    let mut validated = Vec::with_capacity(non_empty_count.min(direct_io::MAX_BATCH_OPS * 4));
     for (orig_idx, (address, output)) in requests.iter_mut().enumerate() {
         if crate::journal::is_segment_address(*address) {
             return Err(Error::InvalidArgument(

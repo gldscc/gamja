@@ -12,22 +12,20 @@ import {
 import { t } from '@/lib/i18n';
 import type { Locale, Session } from '@/lib/types';
 import { cn } from '@/lib/utils';
-import {
-  ADMIN_NAV_ITEMS,
-  USER_NAV_ITEMS,
-  type NavPage,
-  type WorkspaceKind,
-} from './consoleNav';
+import type { NavItemDef, NavPage, WorkspaceKind } from './consoleNav';
 
 export interface ConsoleSidebarProps {
   session: Session;
   workspace: WorkspaceKind;
+  navItems: readonly NavItemDef[];
+  homePage: NavPage;
   activePage: NavPage;
   locale: Locale;
   brandSrc: string;
   onBrandError: () => void;
   onNavigate: (page: NavPage) => void;
-  onWorkspaceChange: (workspace: WorkspaceKind) => void;
+  onWorkspaceChange?: (workspace: WorkspaceKind) => void;
+  onOpenCredentials?: () => void;
   onLocaleChange: (locale: Locale) => void;
   onSignOut: () => void;
 }
@@ -40,16 +38,18 @@ const LOCALES: Array<{ value: Locale; label: string }> = [
 export function ConsoleSidebar({
   session,
   workspace,
+  navItems,
+  homePage,
   activePage,
   locale,
   brandSrc,
   onBrandError,
   onNavigate,
   onWorkspaceChange,
+  onOpenCredentials,
   onLocaleChange,
   onSignOut,
 }: ConsoleSidebarProps) {
-  const navItems = workspace === 'admin' && session.is_admin ? ADMIN_NAV_ITEMS : USER_NAV_ITEMS;
   const displayName = session.viewer_range?.display_name || session.principal || t('login.account', undefined, locale);
   const avatarChar = (displayName.trim()[0] || 'A').toUpperCase();
   const isAdminWorkspace = workspace === 'admin' && session.is_admin;
@@ -63,7 +63,7 @@ export function ConsoleSidebar({
       <div className="flex h-14 shrink-0 items-center px-4">
         <button
           type="button"
-          onClick={() => onNavigate(isAdminWorkspace ? 'overview' : 'buckets')}
+          onClick={() => onNavigate(homePage)}
           aria-label={t('nav.home', undefined, locale)}
           className="inline-flex items-center rounded-md focus-visible:outline-rail-ink"
         >
@@ -121,7 +121,7 @@ export function ConsoleSidebar({
             align="start"
             className="w-[var(--radix-dropdown-menu-trigger-width)]"
           >
-            {session.is_admin && (
+            {session.is_admin && onWorkspaceChange && (
               <>
                 <DropdownMenuLabel className="flex items-center gap-1.5">
                   <LayoutGrid className="h-3 w-3" />
@@ -140,16 +140,15 @@ export function ConsoleSidebar({
                 <DropdownMenuSeparator />
               </>
             )}
-            <DropdownMenuItem
-              onSelect={() => {
-                if (workspace === 'admin') onWorkspaceChange('user');
-                onNavigate('credentials');
-              }}
-            >
-              <KeyRound className="h-3.5 w-3.5 opacity-70" />
-              {t('nav.credentials', undefined, locale)}
-            </DropdownMenuItem>
-            <DropdownMenuSeparator />
+            {onOpenCredentials && (
+              <>
+                <DropdownMenuItem onSelect={onOpenCredentials}>
+                  <KeyRound className="h-3.5 w-3.5 opacity-70" />
+                  {t('nav.credentials', undefined, locale)}
+                </DropdownMenuItem>
+                <DropdownMenuSeparator />
+              </>
+            )}
             <DropdownMenuLabel className="flex items-center gap-1.5">
               <Languages className="h-3 w-3" />
               {t('nav.language', undefined, locale)}

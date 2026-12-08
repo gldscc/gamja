@@ -1,0 +1,199 @@
+#![forbid(unsafe_code)]
+//! `:9090` health probe and Prometheus metrics server (`/livez`, `/readyz`, `/metrics`).
+
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use bytes::Bytes;
+use http::{Method, Request, Response, StatusCode, header};
+use http_body_util::Full;
+use hyper::body::Incoming;
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
+use hyper_util::server::conn::auto::Builder as HttpBuilder;
+use model::{Error, Result};
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+
+/// Shared lock-free counters exposed on `/metrics` and readiness state for `/readyz`.
+#[derive(Debug, Default)]
+pub struct EdgeMetrics {
+    pub ready: AtomicBool,
+    pub requests_total: AtomicU64,
+    pub denied_total: AtomicU64,
+    pub rate_limited_total: AtomicU64,
+    pub upstream_errors_total: AtomicU64,
+    pub cert_generation: AtomicU64,
+}
+
+impl EdgeMetrics {
+    pub fn new(initial_ready: bool, cert_generation: u64) -> Arc<Self> {
+        Arc::new(Self {
+            ready: AtomicBool::new(initial_ready),
+            requests_total: AtomicU64::new(0),
+            denied_total: AtomicU64::new(0),
+            rate_limited_total: AtomicU64::new(0),
+            upstream_errors_total: AtomicU64::new(0),
+            cert_generation: AtomicU64::new(cert_generation),
+        })
+    }
+
+    pub fn set_ready(&self, ready: bool) {
+        self.ready.store(ready, Ordering::Release);
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
+    }
+
+    pub fn inc_requests(&self) {
+        self.requests_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_denied(&self) {
+        self.denied_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_rate_limited(&self) {
+        self.rate_limited_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_upstream_errors(&self) {
+        self.upstream_errors_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn set_cert_generation(&self, gen_id: u64) {
+        self.cert_generation.store(gen_id, Ordering::Release);
+    }
+
+    pub fn render_prometheus(&self) -> String {
+        let ready = u64::from(self.is_ready());
+        let reqs = self.requests_total.load(Ordering::Relaxed);
+        let denied = self.denied_total.load(Ordering::Relaxed);
+        let rl = self.rate_limited_total.load(Ordering::Relaxed);
+        let errs = self.upstream_errors_total.load(Ordering::Relaxed);
+        let cert_gen = self.cert_generation.load(Ordering::Acquire);
+        format!(
+            "# HELP gamja_edge_ready Whether gamja-edge is ready to serve traffic.\n\
+             # TYPE gamja_edge_ready gauge\n\
+             gamja_edge_ready {ready}\n\
+             # HELP gamja_edge_requests_total Total HTTP requests handled by gamja-edge.\n\
+             # TYPE gamja_edge_requests_total counter\n\
+             gamja_edge_requests_total {reqs}\n\
+             # HELP gamja_edge_denied_total Requests denied by role partitioning or CIDR allowlist.\n\
+             # TYPE gamja_edge_denied_total counter\n\
+             gamja_edge_denied_total {denied}\n\
+             # HELP gamja_edge_rate_limited_total Requests rejected by control-plane rate limiter.\n\
+             # TYPE gamja_edge_rate_limited_total counter\n\
+             gamja_edge_rate_limited_total {rl}\n\
+             # HELP gamja_edge_upstream_errors_total Upstream proxy connection or protocol errors.\n\
+             # TYPE gamja_edge_upstream_errors_total counter\n\
+             gamja_edge_upstream_errors_total {errs}\n\
+             # HELP gamja_edge_upstream_cert_generation Active upstream mTLS certificate rotation generation.\n\
+             # TYPE gamja_edge_upstream_cert_generation gauge\n\
+             gamja_edge_upstream_cert_generation {cert_gen}\n"
+        )
+    }
+}
+
+/// Running `:9090` probe/metrics server handle.
+pub struct ProbeServerHandle {
+    addr: SocketAddr,
+    shutdown: watch::Sender<bool>,
+    join: JoinHandle<()>,
+}
+
+impl ProbeServerHandle {
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub async fn shutdown(self) {
+        let _ = self.shutdown.send(true);
+        let _ = self.join.await;
+    }
+}
+
+/// Start the `:9090` `/livez`, `/readyz`, `/metrics` HTTP server on the current Tokio runtime.
+pub async fn start_probe_server(
+    bind: SocketAddr,
+    metrics: Arc<EdgeMetrics>,
+) -> Result<ProbeServerHandle> {
+    let listener = TcpListener::bind(bind)
+        .await
+        .map_err(|e| Error::backend_message(format!("bind probe server {bind}: {e}")))?;
+    let addr = listener
+        .local_addr()
+        .map_err(|e| Error::backend_message(format!("probe local_addr: {e}")))?;
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+    let join = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                (stream, _peer) = streaming::net::accept_resilient(&listener) => {
+                    let m = Arc::clone(&metrics);
+                    tokio::spawn(async move {
+                        let io = TokioIo::new(stream);
+                        let svc = service_fn(move |req: Request<Incoming>| {
+                            let m = Arc::clone(&m);
+                            async move { Ok::<_, Infallible>(handle_probe_request(&req, &m)) }
+                        });
+                        let _ = HttpBuilder::new(hyper_util::rt::TokioExecutor::new())
+                            .serve_connection(io, svc)
+                            .await;
+                    });
+                }
+            }
+        }
+    });
+
+    Ok(ProbeServerHandle {
+        addr,
+        shutdown: shutdown_tx,
+        join,
+    })
+}
+
+fn handle_probe_request(req: &Request<Incoming>, metrics: &EdgeMetrics) -> Response<Full<Bytes>> {
+    if req.method() != Method::GET && req.method() != Method::HEAD {
+        return text_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed\n");
+    }
+    match req.uri().path() {
+        "/livez" => text_response(StatusCode::OK, "ok\n"),
+        "/readyz" => {
+            if metrics.is_ready() {
+                text_response(StatusCode::OK, "ready\n")
+            } else {
+                text_response(StatusCode::SERVICE_UNAVAILABLE, "draining\n")
+            }
+        }
+        "/metrics" => {
+            let body = metrics.render_prometheus();
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(
+                    header::CONTENT_TYPE,
+                    "text/plain; version=0.0.4; charset=utf-8",
+                )
+                .body(Full::new(Bytes::from(body)))
+                .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())))
+        }
+        _ => text_response(StatusCode::NOT_FOUND, "not found\n"),
+    }
+}
+
+fn text_response(status: StatusCode, body: &'static str) -> Response<Full<Bytes>> {
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .body(Full::new(Bytes::from_static(body.as_bytes())))
+        .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())))
+}

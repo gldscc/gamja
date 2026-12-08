@@ -16,6 +16,7 @@ members = [
     "apps/csi",
     "apps/bench",
     "apps/id-vault",
+    "apps/edge",
     "crates/model",
     "crates/contracts",
     "crates/branch",
@@ -46,6 +47,7 @@ members = [
     "crates/hooks",
     "crates/autopilot",
     "crates/id-vault",
+    "crates/kvstore",
 ]
 default-members = ["apps/cli"]
 resolver = "3"
@@ -86,6 +88,9 @@ nfs-v4 = "1.3.1"
 onc-xdr = "1.3.1"
 parking_lot = "0.13.0"
 pem-rfc7468 = { version = "1.0.0", default-features = false }
+pingora-core = { version = "0.9.1", default-features = false, features = ["rustls"] }
+pingora-http = "0.9.1"
+pingora-proxy = { version = "0.9.1", default-features = false, features = ["rustls"] }
 prost = "0.14"
 prost-build = "0.14"
 prost-types = "0.14"

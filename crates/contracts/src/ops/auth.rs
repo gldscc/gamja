@@ -9,8 +9,9 @@ use std::{collections::HashSet, fmt};
 /// Maximum number of configured Workload OIDC / JWT federated issuers.
 pub const MAX_WORKLOAD_OIDC_ISSUERS: usize = 16;
 
-const MAX_WORKLOAD_OIDC_AUDIENCES: usize = 16;
-const MAX_WORKLOAD_OIDC_ALGORITHMS: usize = 8;
+/// Maximum number of configured audiences per Workload OIDC issuer.
+pub const MAX_WORKLOAD_OIDC_AUDIENCES: usize = 16;
+pub use super::auth_alg::{MAX_WORKLOAD_OIDC_ALGORITHMS, WorkloadOidcAlgorithm};
 
 /// Federated Workload OIDC / JWT issuer configuration for STS `AssumeRoleWithWebIdentity`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -399,11 +400,18 @@ fn validate_external_auth_fields(
             ));
         }
     }
-    validate_workload_oidc_issuers(workload_oidc_issuers)?;
+    let _ = validate_workload_oidc_issuers(workload_oidc_issuers)?;
     Ok(())
 }
 
-fn validate_workload_oidc_issuers(issuers: &[WorkloadOidcIssuerConfig]) -> Result<()> {
+/// Validate and normalize a list of [`WorkloadOidcIssuerConfig`] entries.
+///
+/// This is the single source of truth for Workload OIDC issuer normalization,
+/// field bounds, duplicate detection, algorithm allowlist enforcement, and
+/// syntactic HTTP(S) URL checks.
+pub fn validate_workload_oidc_issuers(
+    issuers: &[WorkloadOidcIssuerConfig],
+) -> Result<Vec<WorkloadOidcIssuerConfig>> {
     if issuers.len() > MAX_WORKLOAD_OIDC_ISSUERS {
         return Err(Error::InvalidArgument(
             "workload_oidc_issuers exceeds maximum count".into(),
@@ -411,71 +419,86 @@ fn validate_workload_oidc_issuers(issuers: &[WorkloadOidcIssuerConfig]) -> Resul
     }
     let mut seen_names = HashSet::with_capacity(issuers.len());
     let mut seen_urls = HashSet::with_capacity(issuers.len());
-    for issuer in issuers {
-        let trimmed_name = issuer.name.trim();
-        if trimmed_name.is_empty()
-            || trimmed_name.len() > 64
-            || issuer.name.len() > 128
-            || issuer.name.chars().any(char::is_control)
-        {
+    let mut normalized = Vec::with_capacity(issuers.len());
+    for raw in issuers {
+        if raw.name.len() > 128 || raw.name.chars().any(char::is_control) {
             return Err(Error::InvalidArgument(
                 "invalid workload OIDC issuer name".into(),
             ));
         }
-        if !seen_names.insert(trimmed_name.to_lowercase()) {
+        if raw.issuer_url.chars().any(char::is_control) {
+            return Err(Error::InvalidArgument(
+                "invalid workload OIDC issuer_url".into(),
+            ));
+        }
+        if raw
+            .audiences
+            .iter()
+            .any(|aud| aud.len() > 512 || aud.chars().any(char::is_control))
+        {
+            return Err(Error::InvalidArgument(
+                "invalid workload OIDC audience".into(),
+            ));
+        }
+        if raw
+            .jwks_uri_override
+            .as_deref()
+            .is_some_and(|uri| uri.chars().any(char::is_control))
+        {
+            return Err(Error::InvalidArgument(
+                "invalid workload OIDC jwks_uri_override".into(),
+            ));
+        }
+
+        let norm = raw.normalized();
+        if norm.name.is_empty() || norm.name.len() > 64 {
+            return Err(Error::InvalidArgument(
+                "invalid workload OIDC issuer name".into(),
+            ));
+        }
+        if !seen_names.insert(norm.name.to_lowercase()) {
             return Err(Error::InvalidArgument(
                 "duplicate workload OIDC issuer name".into(),
             ));
         }
 
-        validate_workload_http_url(&issuer.issuer_url, true, "invalid workload OIDC issuer_url")?;
-        if !seen_urls.insert(issuer.issuer_url.trim()) {
+        validate_workload_http_url(&norm.issuer_url, true, "invalid workload OIDC issuer_url")?;
+        if !seen_urls.insert(norm.issuer_url.clone()) {
             return Err(Error::InvalidArgument(
                 "duplicate workload OIDC issuer_url".into(),
             ));
         }
 
-        if issuer.audiences.len() > MAX_WORKLOAD_OIDC_AUDIENCES
-            || (issuer.enabled && issuer.audiences.is_empty())
+        if norm.audiences.len() > MAX_WORKLOAD_OIDC_AUDIENCES
+            || (norm.enabled && norm.audiences.is_empty())
         {
             return Err(Error::InvalidArgument(
                 "invalid workload OIDC issuer audiences".into(),
             ));
         }
-        for aud in &issuer.audiences {
-            let trimmed_aud = aud.trim();
-            if trimmed_aud.is_empty()
-                || trimmed_aud.len() > 256
-                || aud.len() > 512
-                || aud.chars().any(char::is_control)
-            {
+        for aud in &norm.audiences {
+            if aud.is_empty() || aud.len() > 256 {
                 return Err(Error::InvalidArgument(
                     "invalid workload OIDC audience".into(),
                 ));
             }
         }
 
-        if issuer.allowed_algorithms.len() > MAX_WORKLOAD_OIDC_ALGORITHMS {
+        if norm.allowed_algorithms.len() > MAX_WORKLOAD_OIDC_ALGORITHMS {
             return Err(Error::InvalidArgument(
                 "workload OIDC allowed_algorithms exceeds maximum count".into(),
             ));
         }
-        for alg in &issuer.allowed_algorithms {
-            if !matches!(
-                alg.as_str(),
-                "RS256" | "RS384" | "RS512" | "ES256" | "ES384" | "EdDSA"
-            ) {
-                return Err(Error::InvalidArgument(
-                    "unsupported workload OIDC allowed algorithm".into(),
-                ));
-            }
+        for alg in &norm.allowed_algorithms {
+            WorkloadOidcAlgorithm::parse(alg)?;
         }
 
-        if let Some(jwks) = &issuer.jwks_uri_override {
+        if let Some(jwks) = &norm.jwks_uri_override {
             validate_workload_http_url(jwks, false, "invalid workload OIDC jwks_uri_override")?;
         }
+        normalized.push(norm);
     }
-    Ok(())
+    Ok(normalized)
 }
 
 fn validate_workload_http_url(raw: &str, required: bool, label: &'static str) -> Result<()> {

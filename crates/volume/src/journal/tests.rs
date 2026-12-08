@@ -1302,3 +1302,478 @@ fn reclaim_stops_at_kept_trailing_or_intermediate_lap_boundary() -> Result<()> {
 
     Ok(())
 }
+
+fn spawn_bounded<T, F>(f: F) -> mpsc::Receiver<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx
+}
+
+#[test]
+fn embedded_create_serializes_concurrent_duplicate_initialization() -> Result<()> {
+    use crate::block_container::RingLane;
+    use std::sync::atomic::AtomicUsize;
+
+    let dir = tempfile::tempdir()?;
+    let store = create_pool(dir.path());
+    let container = Arc::clone(store.block_container());
+
+    let prepare_calls = Arc::new(AtomicUsize::new(0));
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let (contended_tx, contended_rx) = mpsc::channel();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    let calls_hook = Arc::clone(&prepare_calls);
+    store
+        .inner
+        .journal
+        .set_init_after_prepare(Some(Arc::new(move |shard| {
+            assert_eq!(shard, 0);
+            if calls_hook.fetch_add(1, Ordering::SeqCst) == 0 {
+                entered_tx.send(()).expect("signal after prepare");
+                release_rx
+                    .lock()
+                    .expect("lock release receiver")
+                    .recv()
+                    .expect("wait for release");
+            }
+        })));
+    store
+        .inner
+        .journal
+        .set_init_lock_contended(Some(Arc::new(move |shard| {
+            let _ = contended_tx.send(shard);
+        })));
+
+    let c_a = Arc::clone(&container);
+    let s_a = Arc::clone(&store);
+    let rx_a = spawn_bounded(move || Shard::create_embedded(&c_a, s_a, 0));
+
+    // Wait until winner A has written lane 0 header + zeroed proof slots, before bind_prepared.
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("winner A reaches after_prepare");
+    let lane0_winner = read_lane_log_bytes(&container, RingLane::ApprovalLane0)?;
+
+    // Launch loser B while winner A is paused between prepare and bind_prepared,
+    // and wait deterministically until loser B contends on init_locks[0].
+    let b_finished = Arc::new(AtomicBool::new(false));
+    let b_finished_flag = Arc::clone(&b_finished);
+    let c_b = Arc::clone(&container);
+    let s_b = Arc::clone(&store);
+    let rx_b = spawn_bounded(move || {
+        let res = Shard::create_embedded(&c_b, s_b, 0);
+        b_finished_flag.store(true, Ordering::Release);
+        res
+    });
+
+    let contended_shard = contended_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("loser B contends on shard 0 init lock");
+    assert_eq!(contended_shard, 0);
+
+    // Loser B must remain blocked on the per-shard init lock without preparing or mutating lane 0.
+    assert!(
+        !b_finished.load(Ordering::Acquire),
+        "loser constructor must stay serialized until winner finishes binding"
+    );
+    assert_eq!(prepare_calls.load(Ordering::Acquire), 1);
+    assert_eq!(
+        read_lane_log_bytes(&container, RingLane::ApprovalLane0)?,
+        lane0_winner
+    );
+
+    // Release winner A and verify outcomes with bounded completion.
+    release_tx.send(()).expect("release winner A");
+    let shard_a = rx_a
+        .recv_timeout(Duration::from_secs(10))
+        .expect("winner A completes")?;
+    let res_b = rx_b
+        .recv_timeout(Duration::from_secs(10))
+        .expect("loser B completes");
+    assert!(matches!(res_b, Err(Error::Conflict(_))));
+    assert_eq!(prepare_calls.load(Ordering::Acquire), 1);
+    assert_eq!(
+        read_lane_log_bytes(&container, RingLane::ApprovalLane0)?,
+        lane0_winner
+    );
+
+    // Publish a record on the winning shard and verify clean reopen after restart.
+    let published = shard_a.append(b"winner-payload")?.publish(b"winner-mut")?;
+    let extent = published.extent();
+    drop((published, shard_a, container, store));
+
+    let reopened = reopen_pool(dir.path());
+    let reopened_shard =
+        Shard::open_embedded(reopened.block_container(), reopened.clone(), 0, true)?;
+    assert!(reopened_shard.has_pending()?);
+    let mut payload = [0u8; 14];
+    reopened_shard.read_payload(extent, &mut payload)?;
+    assert_eq!(&payload, b"winner-payload");
+    Ok(())
+}
+
+#[test]
+fn embedded_pair_and_single_constructors_serialize_both_lanes() -> Result<()> {
+    use crate::block_container::RingLane;
+    use std::sync::atomic::AtomicUsize;
+
+    // Direction 1: single constructor wins for shard 0 or shard 1 while paired constructor races.
+    for single_shard in [0u16, 1u16] {
+        let dir = tempfile::tempdir()?;
+        let store = create_pool(dir.path());
+        let container = Arc::clone(store.block_container());
+
+        let prepare_calls = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (contended_tx, contended_rx) = mpsc::channel();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let calls_hook = Arc::clone(&prepare_calls);
+        store
+            .inner
+            .journal
+            .set_init_after_prepare(Some(Arc::new(move |_| {
+                if calls_hook.fetch_add(1, Ordering::SeqCst) == 0 {
+                    entered_tx.send(()).expect("signal single after prepare");
+                    release_rx
+                        .lock()
+                        .expect("lock release receiver")
+                        .recv()
+                        .expect("wait for release");
+                }
+            })));
+        store
+            .inner
+            .journal
+            .set_init_lock_contended(Some(Arc::new(move |shard| {
+                let _ = contended_tx.send(shard);
+            })));
+
+        let c_single = Arc::clone(&container);
+        let s_single = Arc::clone(&store);
+        let rx_single =
+            spawn_bounded(move || Shard::create_embedded(&c_single, s_single, single_shard));
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("single reaches after_prepare");
+        let lane0_snapshot = read_lane_log_bytes(&container, RingLane::ApprovalLane0)?;
+        let lane1_snapshot = read_lane_log_bytes(&container, RingLane::ApprovalLane1)?;
+
+        let pair_finished = Arc::new(AtomicBool::new(false));
+        let pair_finished_flag = Arc::clone(&pair_finished);
+        let c_pair = Arc::clone(&container);
+        let s_pair = Arc::clone(&store);
+        let rx_pair = spawn_bounded(move || {
+            let res =
+                Shard::create_embedded_pair_with_binding(&c_pair, s_pair, [0, 1], |tx, inst| {
+                    tx.put(b"pair-bind", &inst.to_be_bytes())
+                });
+            pair_finished_flag.store(true, Ordering::Release);
+            res
+        });
+
+        let contended_shard = contended_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("paired constructor contends on single shard init lock");
+        assert_eq!(contended_shard, single_shard);
+
+        assert!(
+            !pair_finished.load(Ordering::Acquire),
+            "paired constructor must stay serialized while single shard {single_shard} initializes"
+        );
+        assert_eq!(prepare_calls.load(Ordering::Acquire), 1);
+        assert_eq!(
+            read_lane_log_bytes(&container, RingLane::ApprovalLane0)?,
+            lane0_snapshot
+        );
+        assert_eq!(
+            read_lane_log_bytes(&container, RingLane::ApprovalLane1)?,
+            lane1_snapshot
+        );
+
+        release_tx.send(()).expect("release single winner");
+        let winner = rx_single
+            .recv_timeout(Duration::from_secs(10))
+            .expect("single winner completes")?;
+        let pair_res = rx_pair
+            .recv_timeout(Duration::from_secs(10))
+            .expect("pair loser completes");
+        assert!(matches!(pair_res, Err(Error::Conflict(_))));
+        assert_eq!(prepare_calls.load(Ordering::Acquire), 1);
+        assert_eq!(
+            read_lane_log_bytes(&container, RingLane::ApprovalLane0)?,
+            lane0_snapshot
+        );
+        assert_eq!(
+            read_lane_log_bytes(&container, RingLane::ApprovalLane1)?,
+            lane1_snapshot
+        );
+        assert!(store.get(b"pair-bind")?.is_none());
+        drop((winner, container, store));
+
+        let reopened = reopen_pool(dir.path());
+        let reopened_shard = Shard::open_embedded(
+            reopened.block_container(),
+            reopened.clone(),
+            single_shard,
+            true,
+        )?;
+        assert!(!reopened_shard.has_pending()?);
+    }
+
+    // Direction 2: paired constructor wins while single constructor races for shard 0 or shard 1.
+    for single_shard in [0u16, 1u16] {
+        let dir = tempfile::tempdir()?;
+        let store = create_pool(dir.path());
+        let container = Arc::clone(store.block_container());
+
+        let prepare_calls = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (contended_tx, contended_rx) = mpsc::channel();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let calls_hook = Arc::clone(&prepare_calls);
+        store
+            .inner
+            .journal
+            .set_init_after_prepare(Some(Arc::new(move |shard| {
+                calls_hook.fetch_add(1, Ordering::SeqCst);
+                if shard == single_shard {
+                    entered_tx.send(()).expect("signal pair after prepare");
+                    release_rx
+                        .lock()
+                        .expect("lock release receiver")
+                        .recv()
+                        .expect("wait for release");
+                }
+            })));
+        store
+            .inner
+            .journal
+            .set_init_lock_contended(Some(Arc::new(move |shard| {
+                let _ = contended_tx.send(shard);
+            })));
+
+        let c_pair = Arc::clone(&container);
+        let s_pair = Arc::clone(&store);
+        let rx_pair = spawn_bounded(move || {
+            Shard::create_embedded_pair_with_binding(&c_pair, s_pair, [0, 1], |tx, inst| {
+                tx.put(b"pair-bind", &inst.to_be_bytes())
+            })
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("pair reaches after_prepare for target shard");
+        let target_lane = if single_shard == 0 {
+            RingLane::ApprovalLane0
+        } else {
+            RingLane::ApprovalLane1
+        };
+        let target_lane_snapshot = read_lane_log_bytes(&container, target_lane)?;
+
+        let single_finished = Arc::new(AtomicBool::new(false));
+        let single_finished_flag = Arc::clone(&single_finished);
+        let c_single = Arc::clone(&container);
+        let s_single = Arc::clone(&store);
+        let rx_single = spawn_bounded(move || {
+            let res = Shard::create_embedded(&c_single, s_single, single_shard);
+            single_finished_flag.store(true, Ordering::Release);
+            res
+        });
+
+        let contended_shard = contended_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("single constructor contends on paired init lock");
+        assert_eq!(contended_shard, single_shard);
+
+        assert!(
+            !single_finished.load(Ordering::Acquire),
+            "single constructor for shard {single_shard} must stay serialized behind paired init"
+        );
+        assert_eq!(
+            read_lane_log_bytes(&container, target_lane)?,
+            target_lane_snapshot
+        );
+
+        release_tx.send(()).expect("release pair winner");
+        let [s0, s1] = rx_pair
+            .recv_timeout(Duration::from_secs(10))
+            .expect("pair winner completes")?;
+        let single_res = rx_single
+            .recv_timeout(Duration::from_secs(10))
+            .expect("single loser completes");
+        assert!(matches!(single_res, Err(Error::Conflict(_))));
+        assert_eq!(prepare_calls.load(Ordering::Acquire), 2);
+        assert_eq!(
+            read_lane_log_bytes(&container, target_lane)?,
+            target_lane_snapshot
+        );
+        assert!(store.get(b"pair-bind")?.is_some());
+        drop((s0, s1, container, store));
+
+        let reopened = reopen_pool(dir.path());
+        for shard in [0u16, 1u16] {
+            let reopened_shard =
+                Shard::open_embedded(reopened.block_container(), reopened.clone(), shard, true)?;
+            assert!(!reopened_shard.has_pending()?);
+        }
+    }
+
+    Ok(())
+}
+
+#[test]
+fn embedded_pair_constructors_in_opposite_orders_are_deadlock_free() -> Result<()> {
+    use std::sync::{Barrier, atomic::AtomicUsize};
+
+    for round in 0..6 {
+        let dir = tempfile::tempdir()?;
+        let store = create_pool(dir.path());
+        let container = Arc::clone(store.block_container());
+        let prepare_calls = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (contended_tx, contended_rx) = mpsc::channel();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let calls_hook = Arc::clone(&prepare_calls);
+        store
+            .inner
+            .journal
+            .set_init_after_prepare(Some(Arc::new(move |_| {
+                let count = calls_hook.fetch_add(1, Ordering::SeqCst);
+                if round == 0 && count == 0 {
+                    entered_tx.send(()).expect("signal winner after prepare");
+                    release_rx
+                        .lock()
+                        .expect("lock release receiver")
+                        .recv()
+                        .expect("wait for release");
+                }
+            })));
+        if round == 0 {
+            store
+                .inner
+                .journal
+                .set_init_lock_contended(Some(Arc::new(move |shard| {
+                    let _ = contended_tx.send(shard);
+                })));
+        }
+
+        let barrier = Arc::new(Barrier::new(2));
+        let c_a = Arc::clone(&container);
+        let s_a = Arc::clone(&store);
+        let b_a = Arc::clone(&barrier);
+        let rx_a = spawn_bounded(move || {
+            b_a.wait();
+            Shard::create_embedded_pair_with_binding(&c_a, s_a, [0, 1], |tx, inst| {
+                tx.put(b"pair-order", &inst.to_be_bytes())
+            })
+        });
+
+        let c_b = Arc::clone(&container);
+        let s_b = Arc::clone(&store);
+        let b_b = Arc::clone(&barrier);
+        let rx_b = spawn_bounded(move || {
+            b_b.wait();
+            Shard::create_embedded_pair_with_binding(&c_b, s_b, [1, 0], |tx, inst| {
+                tx.put(b"pair-order", &inst.to_be_bytes())
+            })
+        });
+
+        if round == 0 {
+            entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("round 0 winner reaches after_prepare");
+            // Both [0, 1] and [1, 0] must acquire shard 0 first, so contention happens on shard 0.
+            let contended_shard = contended_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("opposite-order caller contends on canonical shard 0 lock");
+            assert_eq!(contended_shard, 0);
+            release_tx.send(()).expect("release round 0 winner");
+        }
+
+        let res_a = rx_a
+            .recv_timeout(Duration::from_secs(10))
+            .expect("pair [0, 1] completes within timeout (no deadlock)");
+        let res_b = rx_b
+            .recv_timeout(Duration::from_secs(10))
+            .expect("pair [1, 0] completes within timeout (no deadlock)");
+
+        match (res_a, res_b) {
+            (Ok([s0, s1]), Err(Error::Conflict(_))) | (Err(Error::Conflict(_)), Ok([s0, s1])) => {
+                drop((s0, s1));
+            }
+            (a, b) => panic!(
+                "expected exactly one winner and one Conflict, got ({:?}, {:?})",
+                a.err(),
+                b.err()
+            ),
+        }
+        assert_eq!(prepare_calls.load(Ordering::Acquire), 2);
+        assert!(store.get(b"pair-order")?.is_some());
+        drop((container, store));
+
+        let reopened = reopen_pool(dir.path());
+        for shard in [0u16, 1u16] {
+            let reopened_shard =
+                Shard::open_embedded(reopened.block_container(), reopened.clone(), shard, true)?;
+            assert!(!reopened_shard.has_pending()?);
+        }
+    }
+
+    Ok(())
+}
+
+#[test]
+fn embedded_pair_binding_callback_reentrant_open_returns_conflict_without_deadlock() -> Result<()> {
+    for target_shard in [0u16, 1u16] {
+        let dir = tempfile::tempdir()?;
+        let store = create_pool(dir.path());
+        let container = Arc::clone(store.block_container());
+
+        let c_run = Arc::clone(&container);
+        let s_run = Arc::clone(&store);
+        let rx = spawn_bounded(move || {
+            let c_cb = Arc::clone(&c_run);
+            let s_cb = Arc::clone(&s_run);
+            Shard::create_embedded_pair_with_binding(&c_run, s_run, [0, 1], move |tx, inst| {
+                let reopen_res =
+                    Shard::open_embedded(&c_cb, Arc::clone(&s_cb), target_shard, false);
+                assert!(
+                    matches!(reopen_res, Err(Error::Conflict(_))),
+                    "reentrant open_embedded on shard {target_shard} must return Conflict instead of deadlocking"
+                );
+                let recreate_res = Shard::create_embedded(&c_cb, s_cb, target_shard);
+                assert!(
+                    matches!(recreate_res, Err(Error::Conflict(_))),
+                    "reentrant create_embedded on shard {target_shard} must return Conflict instead of deadlocking"
+                );
+                tx.put(b"pair-bind", &inst.to_be_bytes())
+            })
+        });
+
+        let [s0, s1] = rx.recv_timeout(Duration::from_secs(5)).expect(
+            "create_embedded_pair_with_binding must not self-deadlock on callback reentry",
+        )?;
+        assert!(store.get(b"pair-bind")?.is_some());
+        drop((s0, s1, container, store));
+
+        let reopened = reopen_pool(dir.path());
+        for shard in [0u16, 1u16] {
+            let reopened_shard =
+                Shard::open_embedded(reopened.block_container(), reopened.clone(), shard, true)?;
+            assert!(!reopened_shard.has_pending()?);
+        }
+    }
+
+    Ok(())
+}

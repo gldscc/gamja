@@ -428,9 +428,21 @@ impl Snapshot {
     }
 
     pub fn scan_prefix(&self, prefix: &[u8], after: Option<&[u8]>, limit: usize) -> Result<Scan> {
+        self.scan_prefix_until(prefix, after, None, limit)
+    }
+
+    /// Scans keys matching `prefix` strictly after `after` and strictly below `end_exclusive`
+    /// (when provided), stopping before materializing values at or beyond `end_exclusive`.
+    pub fn scan_prefix_until(
+        &self,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        end_exclusive: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<Scan> {
         self.check_pin()?;
         let _working = reserve_cursor(&self.inner)?;
-        collect_scan_prefix(self, prefix, after, limit)
+        collect_scan_prefix(self, prefix, after, end_exclusive, limit)
     }
 
     /// Construct a bounded cursor-paginated prefix-scan iterator over this snapshot,

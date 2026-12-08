@@ -22,6 +22,7 @@ use std::{
 
 const RING_ENTRIES: u32 = MAX_BATCH_OPS as u32;
 const BOUNCE_CHUNK_BYTES: usize = 256 * 1024;
+pub(super) const BATCH_SUBMIT_ENTRY_BYTES: usize = 0;
 
 thread_local! {
     static RING: RefCell<Option<IoUring>> = const { RefCell::new(None) };

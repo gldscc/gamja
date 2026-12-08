@@ -4,6 +4,15 @@ import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import { type Connect, defineConfig, type Plugin } from 'vite';
 
+type ConsoleAppTarget = 'user' | 'admin';
+
+function resolveAppTarget(): ConsoleAppTarget {
+  const raw = process.env.GAMJA_CONSOLE_APP?.trim().toLowerCase();
+  if (raw === 'user') return 'user';
+  if (raw === 'admin' || !raw) return 'admin';
+  throw new Error(`Invalid GAMJA_CONSOLE_APP="${raw}". Expected "user" or "admin".`);
+}
+
 /**
  * Static console assets the Rust server embeds from `../ui` (crates/dashboard/src/assets).
  * The dev server mirrors the same routes so `vite` shows the brand marks; builds are untouched.
@@ -16,7 +25,7 @@ const UI_STATIC_ASSETS: Record<string, string> = {
   '/console/assets/brand/mark-inverse.svg': 'brand/mark-inverse.svg',
 };
 
-function serveUiStaticAssets(): Plugin {
+function serveUiStaticAssets(entryHtml: string): Plugin {
   return {
     name: 'gamja-ui-static-assets',
     apply: 'serve',
@@ -26,7 +35,12 @@ function serveUiStaticAssets(): Plugin {
       type DevRequest = { url?: string };
       type DevResponse = { setHeader(name: string, value: string): void; end(body: string): void };
       const handler = (req: DevRequest, res: DevResponse, next: () => void) => {
-        const file = UI_STATIC_ASSETS[(req.url ?? '').split('?')[0]];
+        const cleanUrl = (req.url ?? '').split('?')[0];
+        if (cleanUrl === '/console/' || cleanUrl === '/console/index.html') {
+          req.url = `/console/${entryHtml}`;
+          return next();
+        }
+        const file = UI_STATIC_ASSETS[cleanUrl];
         if (!file) return next();
         res.setHeader('content-type', 'image/svg+xml');
         res.end(readFileSync(resolve(__dirname, '../ui', file), 'utf8'));
@@ -36,9 +50,40 @@ function serveUiStaticAssets(): Plugin {
   };
 }
 
+/**
+ * Emits `user.html` / `admin.html` as `index.html` inside `../ui/dist-user/` or `../ui/dist-admin/`
+ * so the Rust server always serves `index.html` at `/console/`.
+ */
+function renameHtmlToIndex(sourceHtml: string): Plugin {
+  return {
+    name: 'gamja-rename-html-to-index',
+    apply: 'build',
+    enforce: 'post',
+    generateBundle(_options, bundle) {
+      const htmlAsset = bundle[sourceHtml];
+      if (htmlAsset) {
+        htmlAsset.fileName = 'index.html';
+        delete bundle[sourceHtml];
+        bundle['index.html'] = htmlAsset;
+      }
+    },
+  };
+}
+
+const target = resolveAppTarget();
+const entryHtml = target === 'user' ? 'user.html' : 'admin.html';
+const outDir = target === 'user' ? '../ui/dist-user' : '../ui/dist-admin';
+
 export default defineConfig({
-  base: '/console/',
-  plugins: [react(), tailwindcss(), serveUiStaticAssets()],
+  // User bundle uses relative asset paths so the same artifact serves cleanly
+  // both at `/console/user/` (Phase 1 combined console) and `/console/` (Phase 2 standalone).
+  base: target === 'user' ? './' : '/console/',
+  plugins: [
+    react(),
+    tailwindcss(),
+    serveUiStaticAssets(entryHtml),
+    renameHtmlToIndex(entryHtml),
+  ],
   resolve: {
     alias: {
       '@': new URL('./src', import.meta.url).pathname,
@@ -46,10 +91,11 @@ export default defineConfig({
     },
   },
   build: {
-    outDir: '../ui/dist',
+    outDir,
     emptyOutDir: true,
     cssCodeSplit: false,
     rollupOptions: {
+      input: resolve(__dirname, entryHtml),
       output: {
         entryFileNames: 'assets/console.js',
         chunkFileNames: 'assets/console-[name].js',

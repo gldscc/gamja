@@ -1,0 +1,40 @@
+[package]
+name = "gamja-edge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "gamja-edge"
+path = "src/main.rs"
+
+[dependencies]
+arc-swap = { workspace = true }
+async-trait = { workspace = true }
+bytes = { workspace = true }
+contracts = { path = "../../crates/contracts" }
+gateway-kit = { path = "../../crates/gateway-kit" }
+http = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true, features = ["http1", "http2", "server", "client"] }
+hyper-util = { workspace = true, features = ["tokio", "http1", "http2", "server-auto"] }
+ipnet = { workspace = true, features = ["serde"] }
+model = { path = "../../crates/model" }
+parking_lot = { workspace = true }
+pingora-core = { workspace = true }
+pingora-http = { workspace = true }
+pingora-proxy = { workspace = true }
+pki = { path = "../../crates/pki" }
+rustls = { workspace = true, features = ["ring", "std", "tls12"] }
+serde = { workspace = true, features = ["derive"] }
+streaming = { path = "../../crates/streaming" }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time", "io-util"] }
+toml = { workspace = true }
+
+[dev-dependencies]
+futures-util = { workspace = true }
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

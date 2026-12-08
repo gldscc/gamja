@@ -1,13 +1,17 @@
 import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
+import { ADMIN_NAV_ITEMS } from '@/components/layout/adminNav';
 import { ConsoleSidebar, type ConsoleSidebarProps } from '@/components/layout/ConsoleSidebar';
+import { USER_NAV_ITEMS } from '@/components/layout/userNav';
 import { ADMIN_SESSION } from './fixtures';
 
 function renderSidebar(overrides: Partial<ConsoleSidebarProps> = {}) {
   const props: ConsoleSidebarProps = {
     session: ADMIN_SESSION,
     workspace: 'admin',
+    navItems: ADMIN_NAV_ITEMS,
+    homePage: 'overview',
     activePage: 'overview',
     locale: 'en',
     brandSrc: '/brand.svg',
@@ -41,7 +45,13 @@ describe('ConsoleSidebar', () => {
 
   it('offers no workspace choice to non-admins', async () => {
     const user = userEvent.setup();
-    renderSidebar({ session: { ...ADMIN_SESSION, is_admin: false }, workspace: 'user', activePage: 'buckets' });
+    renderSidebar({
+      session: { ...ADMIN_SESSION, is_admin: false },
+      workspace: 'user',
+      navItems: USER_NAV_ITEMS,
+      homePage: 'buckets',
+      activePage: 'buckets',
+    });
     await user.click(screen.getByRole('button', { name: 'Account menu' }));
     expect(await screen.findByRole('menuitem', { name: 'Sign out' })).toBeInTheDocument();
     expect(screen.queryByRole('menuitemradio', { name: 'Admin console' })).not.toBeInTheDocument();

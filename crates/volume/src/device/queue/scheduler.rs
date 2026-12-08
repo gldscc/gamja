@@ -9,6 +9,8 @@ use super::trace::{
 use crate::{Error, Result};
 use model::io::{self as owner, Class};
 use parking_lot::{Condvar, Mutex};
+#[cfg(any(target_os = "linux", test))]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{
     cell::RefCell,
     collections::HashMap,
@@ -219,6 +221,27 @@ pub(crate) struct DeviceQueue {
     limits: OnceLock<IoLimits>,
     state: Mutex<State>,
     changed: Condvar,
+    #[cfg(any(target_os = "linux", test))]
+    staging_bytes: AtomicUsize,
+    #[cfg(any(target_os = "linux", test))]
+    peak_staging_bytes: AtomicUsize,
+    #[cfg(test)]
+    staged_allocs: crate::device::direct_io::StagedAllocObserver,
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) struct StagingReservation<'a> {
+    queue: &'a DeviceQueue,
+    bytes: usize,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl Drop for StagingReservation<'_> {
+    fn drop(&mut self) {
+        self.queue
+            .staging_bytes
+            .fetch_sub(self.bytes, Ordering::AcqRel);
+    }
 }
 
 /// Registry mapping backing-device [`IoDomain`]s to shared [`DeviceQueue`] instances.
@@ -259,12 +282,7 @@ impl DeviceQueueRegistry {
             return queue;
         }
         domains.retain(|_, queue| queue.strong_count() != 0);
-        let queue = Arc::new(DeviceQueue {
-            domain,
-            limits: OnceLock::new(),
-            state: Mutex::default(),
-            changed: Condvar::new(),
-        });
+        let queue = Arc::new(DeviceQueue::new(domain));
         domains.insert(domain, Arc::downgrade(&queue));
         queue
     }
@@ -277,14 +295,53 @@ thread_local! {
 }
 
 impl DeviceQueue {
-    #[cfg(test)]
-    pub(super) fn new_for_test(domain: IoDomain) -> Self {
+    fn new(domain: IoDomain) -> Self {
         Self {
             domain,
             limits: OnceLock::new(),
             state: Mutex::default(),
             changed: Condvar::new(),
+            #[cfg(any(target_os = "linux", test))]
+            staging_bytes: AtomicUsize::new(0),
+            #[cfg(any(target_os = "linux", test))]
+            peak_staging_bytes: AtomicUsize::new(0),
+            #[cfg(test)]
+            staged_allocs: crate::device::direct_io::StagedAllocObserver::new(),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn new_for_test(domain: IoDomain) -> Self {
+        Self::new(domain)
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn reserve_staging(&self, bytes: usize) -> StagingReservation<'_> {
+        let active = self.staging_bytes.fetch_add(bytes, Ordering::AcqRel) + bytes;
+        self.peak_staging_bytes.fetch_max(active, Ordering::AcqRel);
+        if let Some(limits) = self.limits.get() {
+            debug_assert!(
+                active <= limits.bytes,
+                "staging {active} > {}",
+                limits.bytes
+            );
+        }
+        StagingReservation { queue: self, bytes }
+    }
+
+    #[cfg(test)]
+    pub(super) fn staging_bytes(&self) -> usize {
+        self.staging_bytes.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(super) fn peak_staging_bytes(&self) -> usize {
+        self.peak_staging_bytes.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(super) fn staged_alloc_observer(&self) -> crate::device::direct_io::StagedAllocObserver {
+        self.staged_allocs.clone()
     }
 
     #[cfg(any(target_os = "linux", test))]

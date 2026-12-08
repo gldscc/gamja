@@ -289,6 +289,7 @@ fn read_bounded_http_response<R: Read>(
 
     Ok(HttpCtrlResponse {
         status,
+        content_type: None,
         leader_hint,
         body,
     })

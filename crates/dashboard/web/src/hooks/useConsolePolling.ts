@@ -4,25 +4,17 @@ import type { ConsolePhase } from '@/hooks/useConsoleSession';
 import {
   ApiError,
   getAutopilotStatus,
-  getCatalog,
   getClusterSnapshot,
   getOpsTelemetry,
-  getRegistry,
-  getShares,
-  getUserTables,
-  getUserVolumes,
   settle,
   toError,
 } from '@/lib/api';
-import { createPollingController, isAbortError, type PollingController } from '@/lib/polling';
+import { createPollingController, type PollingController } from '@/lib/polling';
 import type {
   AutopilotStatus,
   ClusterSnapshot,
   ClusterTelemetrySummary,
   Session,
-  ShareInfo,
-  TableOverviewView,
-  UserVolume,
 } from '@/lib/types';
 
 /** Freshness of a polled admin source: last success and the latest failure, if any. */
@@ -49,17 +41,6 @@ export interface UseConsolePollingOptions {
   onSessionExpired: () => void;
 }
 
-export function reportPreloadError(
-  resource: string,
-  err: unknown,
-  signal: AbortSignal,
-): void {
-  if (signal.aborted || isAbortError(err)) {
-    return;
-  }
-  console.warn(`[console] Quick Open preload failed for ${resource}:`, err);
-}
-
 export function useConsolePolling({
   phase,
   session,
@@ -72,12 +53,6 @@ export function useConsolePolling({
   const [adminSync, setAdminSync] = React.useState<SyncState>(INITIAL_SYNC);
   const [telemetrySync, setTelemetrySync] = React.useState<SyncState>(INITIAL_SYNC);
   const [autopilotSync, setAutopilotSync] = React.useState<SyncState>(INITIAL_SYNC);
-
-  const [userBuckets, setUserBuckets] = React.useState<string[]>([]);
-  const [userTables, setUserTables] = React.useState<TableOverviewView[]>([]);
-  const [userShares, setUserShares] = React.useState<ShareInfo[]>([]);
-  const [userRepos, setUserRepos] = React.useState<string[]>([]);
-  const [userVolumes, setUserVolumes] = React.useState<UserVolume[]>([]);
 
   const adminPollControllerRef = React.useRef<PollingController | null>(null);
   const onSessionExpiredRef = React.useRef(onSessionExpired);
@@ -161,52 +136,6 @@ export function useConsolePolling({
     };
   }, [phase, session?.is_admin, workspace]);
 
-  // Preload lightweight user resource lists for Quick Open
-  React.useEffect(() => {
-    if (phase !== 'ready' || !session) return;
-    const controller = new AbortController();
-    const { signal } = controller;
-    let active = true;
-    const isCurrent = () => active && !signal.aborted;
-
-    const preload = <T,>(
-      resource: string,
-      request: Promise<T>,
-      onSuccess: (value: T) => void,
-    ): Promise<void> =>
-      request
-        .then((value) => {
-          if (isCurrent()) onSuccess(value);
-        })
-        .catch((err: unknown) => {
-          if (!active) return;
-          reportPreloadError(resource, err, signal);
-        });
-
-    void Promise.all([
-      preload('buckets', getCatalog({}, { signal }), (r) => {
-        setUserBuckets(r.buckets ?? []);
-      }),
-      preload('tables', getUserTables({ signal }), (r) => {
-        setUserTables(r.tables ?? []);
-      }),
-      preload('shares', getShares({ signal }), (r) => {
-        setUserShares(r.shares ?? []);
-      }),
-      preload('registry', getRegistry({}, { csrf: session.csrf_token, signal }), (r) => {
-        setUserRepos((r.items ?? []).filter((x): x is string => typeof x === 'string'));
-      }),
-      preload('volumes', getUserVolumes({ signal }), (r) => {
-        setUserVolumes(r.volumes ?? []);
-      }),
-    ]);
-
-    return () => {
-      active = false;
-      controller.abort();
-    };
-  }, [phase, session]);
-
   const disposeAdminPolling = React.useCallback(() => {
     adminPollControllerRef.current?.dispose();
     adminPollControllerRef.current = null;
@@ -221,28 +150,6 @@ export function useConsolePolling({
     setAutopilotSync(INITIAL_SYNC);
   }, []);
 
-  const inventory = React.useMemo(
-    () => ({
-      buckets: userBuckets,
-      tables: userTables,
-      shares: userShares,
-      repos: userRepos,
-      volumes: userVolumes,
-    }),
-    [userBuckets, userTables, userShares, userRepos, userVolumes],
-  );
-
-  const inventorySetters = React.useMemo(
-    () => ({
-      onBucketsLoaded: setUserBuckets,
-      onTablesLoaded: setUserTables,
-      onSharesLoaded: setUserShares,
-      onReposLoaded: setUserRepos,
-      onVolumesLoaded: setUserVolumes,
-    }),
-    [],
-  );
-
   return {
     clusterSnapshot,
     telemetry,
@@ -250,8 +157,6 @@ export function useConsolePolling({
     adminSync,
     telemetrySync,
     autopilotSync,
-    inventory,
-    inventorySetters,
     refreshAdminState,
     disposeAdminPolling,
     clearAdminData,

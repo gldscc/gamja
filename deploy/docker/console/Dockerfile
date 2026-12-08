@@ -16,7 +16,8 @@ WORKDIR /source
 COPY Cargo.toml Cargo.lock ./
 COPY apps ./apps
 COPY crates ./crates
-COPY --from=web-build /source/crates/dashboard/ui/dist ./crates/dashboard/ui/dist
+COPY --from=web-build /source/crates/dashboard/ui/dist-user ./crates/dashboard/ui/dist-user
+COPY --from=web-build /source/crates/dashboard/ui/dist-admin ./crates/dashboard/ui/dist-admin
 RUN cargo build --locked --release --package gamja-console \
     && install -D -m 0755 target/release/gamja-console /out/gamja-console \
     && strip /out/gamja-console

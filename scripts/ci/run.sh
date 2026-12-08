@@ -104,7 +104,7 @@ validate_target() {
 }
 
 ensure_console_web_dist() {
-  if [[ -f crates/dashboard/ui/dist/index.html && -f crates/dashboard/ui/dist/assets/console.js && -f crates/dashboard/ui/dist/assets/console.css ]]; then
+  if [[ -f crates/dashboard/ui/dist-user/index.html && -f crates/dashboard/ui/dist-user/assets/console.js && -f crates/dashboard/ui/dist-user/assets/console.css && -f crates/dashboard/ui/dist-admin/index.html && -f crates/dashboard/ui/dist-admin/assets/console.js && -f crates/dashboard/ui/dist-admin/assets/console.css ]]; then
     return 0
   fi
   if [[ ! -d crates/dashboard/web/node_modules ]]; then

@@ -19,15 +19,18 @@ use std::{fs::File, io, path::Path};
 
 pub(crate) const DIRECT_ALIGN: usize = PAGE_BYTES;
 pub(crate) const MAX_BATCH_OPS: usize = 64;
+pub(crate) const BATCH_SUBMIT_ENTRY_BYTES: usize = platform::BATCH_SUBMIT_ENTRY_BYTES;
 
 #[cfg(not(target_os = "linux"))]
 use fallback as platform;
 #[cfg(target_os = "linux")]
 use linux as platform;
 
-#[cfg(target_os = "linux")]
-pub(crate) use aligned::is_aligned_range;
+#[cfg(test)]
+pub(crate) use aligned::StagedAllocObserver;
 pub(crate) use aligned::{AlignedBuf, AlignedPage, AlignedPair, AlignedPool};
+#[cfg(any(target_os = "linux", test))]
+pub(crate) use aligned::{StagingWriter, is_aligned_range};
 pub(crate) use ops::{BatchResults, DirectOp, tear_write};
 
 #[forbid(unsafe_code)]

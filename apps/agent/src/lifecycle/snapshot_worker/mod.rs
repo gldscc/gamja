@@ -20,7 +20,7 @@ use crate::catalog::Catalog;
 use arc_swap::ArcSwap;
 use contracts::{ObjectService, ops::SnapshotSchedule, security_shield::WormLockRecord};
 use gateway_kit::ShutdownSignal;
-use model::{Result, time::now_ms};
+use model::{JitterSchedule, Result, time::now_ms};
 use pool::{MicroStoreRouter, WormLockStore};
 use std::{
     collections::BTreeSet,
@@ -295,7 +295,10 @@ pub(crate) fn snapshot_worker_loop(
     interval: Duration,
     signal: ShutdownSignal,
 ) {
-    while signal.wait_interval(interval) {
+    let mut schedule = JitterSchedule::new_default(interval);
+    let mut next_wait = schedule.initial_phase();
+    while signal.wait_interval(next_wait) {
+        next_wait = schedule.next_interval();
         if signal.is_stopped() {
             break;
         }

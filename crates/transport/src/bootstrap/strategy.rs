@@ -11,7 +11,7 @@ use crate::{
     control::{ControllerClient, read_file},
 };
 use contracts::controller::{DiscoverRequest, MAX_DISCOVER_WAIT_MS};
-use model::{Error, Result, crypto::ct_eq_32, env, fs::read_text};
+use model::{Error, JitterSchedule, Result, crypto::ct_eq_32, env, fs::read_text};
 use parking_lot::RwLock;
 use pki::{JoinToken, cert_pem_sha256_pin, now_secs};
 use std::{
@@ -352,16 +352,37 @@ fn spawn_discovery_worker(
     discover_wait_ms: u64,
 ) -> Result<thread::JoinHandle<()>> {
     let step_wait = discover_wait_ms.min(MAX_DISCOVER_WAIT_MS).min(500);
+    let mut wait_schedule = JitterSchedule::new_default(Duration::from_millis(step_wait));
+    let mut retry_schedule = JitterSchedule::new_default(Duration::from_millis(250));
     let handle = thread::Builder::new()
         .name("gamja-discover".into())
         .spawn(move || {
             let mut rev = initial_rev;
+            sleep_interruptible(&stop, wait_schedule.initial_phase());
             // Acquire pairs with `BootstrapHandle::stop_workers`'s Release store.
             while !stop.load(Ordering::Acquire) {
-                poll_discovery_once(&stop, &controller, &pool, &mut rev, step_wait);
+                let wait_ms = next_discover_wait_ms(&mut wait_schedule);
+                poll_discovery_once(
+                    &stop,
+                    &controller,
+                    &pool,
+                    &mut rev,
+                    wait_ms,
+                    &mut retry_schedule,
+                );
             }
         })?;
     Ok(handle)
+}
+
+pub(super) fn next_discover_wait_ms(schedule: &mut JitterSchedule) -> u64 {
+    if schedule.base().is_zero() {
+        return 0;
+    }
+    let ms = schedule.next_interval().as_millis();
+    u64::try_from(ms)
+        .unwrap_or(MAX_DISCOVER_WAIT_MS)
+        .clamp(1, MAX_DISCOVER_WAIT_MS)
 }
 
 fn poll_discovery_once(
@@ -370,12 +391,13 @@ fn poll_discovery_once(
     pool: &AgentPool,
     rev: &mut u64,
     step_wait: u64,
+    retry_schedule: &mut JitterSchedule,
 ) {
     let Ok(reply) = controller.discover(&DiscoverRequest {
         since_revision: *rev,
         wait_timeout_ms: step_wait,
     }) else {
-        sleep_interruptible(stop, Duration::from_millis(250));
+        sleep_interruptible(stop, retry_schedule.next_interval());
         return;
     };
     if reply.revision <= *rev {
@@ -400,9 +422,11 @@ struct RenewalWorkerConfig {
 
 fn spawn_renewal_worker(cfg: RenewalWorkerConfig) -> Result<thread::JoinHandle<()>> {
     let poll = cfg.poll_interval.max(Duration::from_millis(100));
+    let mut schedule = JitterSchedule::new_default(poll);
     let handle = thread::Builder::new()
         .name("gamja-pki-renew".into())
         .spawn(move || {
+            let mut first_wait = true;
             // Acquire pairs with `BootstrapHandle::stop_workers`'s Release store.
             while !cfg.stop.load(Ordering::Acquire) {
                 if cert_needs_renewal(&cfg.pki, cfg.renew_before_secs) {
@@ -415,10 +439,40 @@ fn spawn_renewal_worker(cfg: RenewalWorkerConfig) -> Result<thread::JoinHandle<(
                         cfg.on_tls_reload.as_ref(),
                     );
                 }
-                sleep_interruptible(&cfg.stop, poll);
+                let expires_at_secs = cfg.pki.read().expires_at_secs;
+                let wait_dur = next_renewal_wait(
+                    &mut schedule,
+                    &mut first_wait,
+                    expires_at_secs,
+                    cfg.renew_before_secs,
+                    now_secs(),
+                );
+                sleep_interruptible(&cfg.stop, wait_dur);
             }
         })?;
     Ok(handle)
+}
+
+pub(super) fn next_renewal_wait(
+    schedule: &mut JitterSchedule,
+    first_wait: &mut bool,
+    expires_at_secs: u64,
+    renew_before_secs: u64,
+    now_secs: u64,
+) -> Duration {
+    let raw_wait = if *first_wait {
+        *first_wait = false;
+        schedule.initial_phase()
+    } else {
+        schedule.next_bounded_interval()
+    };
+    let renew_at_secs = expires_at_secs.saturating_sub(renew_before_secs);
+    let until_renewal_secs = renew_at_secs.saturating_sub(now_secs);
+    if until_renewal_secs > 0 {
+        raw_wait.min(Duration::from_secs(until_renewal_secs))
+    } else {
+        raw_wait
+    }
 }
 
 fn cert_needs_renewal(pki: &RwLock<PkiMaterial>, renew_before_secs: u64) -> bool {

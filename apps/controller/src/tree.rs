@@ -131,8 +131,7 @@ pub(crate) fn handle_liveness_delta(
         .iter()
         .map(|rec| (rec.node_id.as_str(), rec.as_ref()))
         .collect();
-    let live_nodes = compute_sorted_live_nodes_arc(&agents);
-    let Some(subtree) = authorized_subtree(&live_nodes, reporter) else {
+    let Some(subtree) = authorized_subtree_for_agents(&agents, reporter) else {
         return crate::api::error_json(
             403,
             "reporting peer is not an active member of the cluster tree",
@@ -171,12 +170,25 @@ pub(crate) fn handle_liveness_delta(
     }
 
     let meta = store.raft_meta();
-    ok_json(&LivenessDeltaReply {
-        revision: meta.revision,
-        epoch: meta.cluster_epoch.max(1),
-        accepted_alive,
-        transitions_committed,
-    })
+    crate::api::ok_binary(
+        &LivenessDeltaReply {
+            revision: meta.revision,
+            epoch: meta.cluster_epoch.max(1),
+            accepted_alive,
+            transitions_committed,
+        },
+        contracts::controller::binary_codec::encode_liveness_delta_reply,
+    )
+}
+
+/// Return the set of node IDs strictly inside `reporter`'s deterministic `k = 32` overlay tree
+/// subtree (its authorized relay scope for liveness and batched heartbeat forwarding).
+pub(crate) fn authorized_subtree_for_agents(
+    agents: &crate::store::AgentsSnapshot,
+    reporter: &str,
+) -> Option<BTreeSet<String>> {
+    let live_nodes = compute_sorted_live_nodes_arc(agents);
+    authorized_subtree(&live_nodes, reporter)
 }
 
 fn compute_sorted_live_nodes_arc(agents: &crate::store::AgentsSnapshot) -> Vec<String> {

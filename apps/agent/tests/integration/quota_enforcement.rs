@@ -8,7 +8,7 @@ use super::{base_cfg, sign_leaf, test_pki};
 use contracts::{
     ObjectPublication, ObjectService,
     containers::{Create, Directory, Kind as ContainerKind},
-    controller::{ControlDomainRevisions, DiscoverReply, HeartbeatReply},
+    controller::{ControlDomainRevisions, DiscoverReply},
     files::{
         EntryCondition, FileKind, FileSetAttributes, FilesError, FilesIoPort, FilesMetaPort,
         WriteGroupError, WriteOp,
@@ -373,17 +373,21 @@ fn controller_quota_sync_updates_lifts_and_survives_transient_outage() -> Result
                     })
                     .unwrap(),
                 ),
-                "/v1/ctrl/heartbeat" => ControllerHttpResponse::json(
+                "/v1/ctrl/heartbeat" => ControllerHttpResponse::binary(
                     200,
-                    serde_json::to_vec(&HeartbeatReply {
-                        revision: rev,
-                        server_time_ms: 1_700_000_000_000,
-                        desired_state: None,
-                        domain_revisions: ControlDomainRevisions {
-                            quota: rev,
-                            ..Default::default()
+                    contracts::controller::binary_codec::encode_heartbeat_batch_reply(
+                        &contracts::controller::HeartbeatBatchReply {
+                            revision: rev,
+                            epoch: 1,
+                            server_time_ms: 1_700_000_000_000,
+                            domain_revisions: ControlDomainRevisions {
+                                quota: rev,
+                                ..Default::default()
+                            },
+                            desired_states: vec![],
+                            missing_descriptors: vec![],
                         },
-                    })
+                    )
                     .unwrap(),
                 ),
                 "/v1/ctrl/ops/runtime-limits" => ControllerHttpResponse::json(

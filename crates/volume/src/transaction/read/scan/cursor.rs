@@ -14,6 +14,7 @@ use crate::{
 pub(super) struct PrefixScanState<'a> {
     pub(super) prefix: &'a [u8],
     pub(super) after: Option<&'a [u8]>,
+    pub(super) end_exclusive: Option<&'a [u8]>,
     pub(super) limit: usize,
     pub(super) max_result_bytes: usize,
     pub(super) lease: &'a mut Lease,

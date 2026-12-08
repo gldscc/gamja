@@ -1,7 +1,8 @@
 import * as React from 'react';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { App, createPollingController } from '@/App';
+import { AdminApp } from '@/apps/AdminApp';
+import { createPollingController } from '@/lib/polling';
 import * as api from '@/lib/api';
 import {
   ADMIN_SESSION,
@@ -172,7 +173,7 @@ describe('App polling & preload AbortController integration', () => {
       return slowSnapshot.promise;
     });
 
-    const { unmount } = render(React.createElement(App));
+    const { unmount } = render(React.createElement(AdminApp));
 
     await waitFor(() => {
       expect(api.getClusterSnapshot).toHaveBeenCalledTimes(1);
@@ -205,7 +206,7 @@ describe('App polling & preload AbortController integration', () => {
         return fastSecond.promise;
       });
 
-    render(React.createElement(App));
+    render(React.createElement(AdminApp));
 
     await waitFor(() => {
       expect(api.getClusterSnapshot).toHaveBeenCalledTimes(1);
@@ -265,7 +266,7 @@ describe('App polling & preload AbortController integration', () => {
       .mockRejectedValueOnce(new api.ApiError(503))
       .mockResolvedValue(FULL_CLUSTER_SNAPSHOT);
 
-    render(React.createElement(App));
+    render(React.createElement(AdminApp));
 
     const alert = await screen.findByRole('alert');
     expect(alert).toHaveTextContent('Could not load the cluster snapshot');
@@ -285,7 +286,7 @@ describe('App polling & preload AbortController integration', () => {
       .mockRejectedValue(new TypeError('Failed to fetch'));
     vi.mocked(api.getOpsTelemetry).mockRejectedValue(new api.ApiError(500));
 
-    render(React.createElement(App));
+    render(React.createElement(AdminApp));
 
     await waitFor(() => expect(screen.getByText(/^Live · updated/)).toBeInTheDocument());
     expect(await screen.findByText('Cluster telemetry is unavailable.')).toBeInTheDocument();

@@ -4,11 +4,16 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
-    "dev": "vite",
-    "build": "vite build",
+    "dev": "GAMJA_CONSOLE_APP=admin vite",
+    "dev:user": "GAMJA_CONSOLE_APP=user vite",
+    "dev:admin": "GAMJA_CONSOLE_APP=admin vite",
+    "build": "npm run build:user && npm run build:admin",
+    "build:user": "GAMJA_CONSOLE_APP=user vite build",
+    "build:admin": "GAMJA_CONSOLE_APP=admin vite build",
+    "build:verify": "npm run build && node scripts/verify-bundle-isolation.mjs",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run"
+    "test": "vitest run && node scripts/verify-bundle-isolation.mjs"
   },
   "dependencies": {
     "@noble/hashes": "^1.8.0",

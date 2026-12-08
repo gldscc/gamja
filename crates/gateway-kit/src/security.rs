@@ -36,7 +36,8 @@ pub use auth::http::front_door::{FrontDoorTransport, TrustedProxy};
 pub const DEFAULT_SECURITY_SYNC_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Default maximum allowable gap between security state syncs (`120s`).
-pub const DEFAULT_SECURITY_MAX_STALENESS_MS: u64 = 120_000;
+pub const DEFAULT_SECURITY_MAX_STALENESS_MS: u64 =
+    model::DEFAULT_SECURITY_MAX_STALENESS_SECS * 1_000;
 
 /// Maximum number of active quarantine records accumulated during a single gateway sync pass.
 pub const MAX_QUARANTINE_RECORDS: usize = 16_384;

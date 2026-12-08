@@ -386,6 +386,7 @@ fn eval_function(
             let queue = vals.first().and_then(RdbValue::to_pg_text).ok_or_else(|| {
                 RdbError::invalid_text_rep("aws_sqs.send_message requires queue_url_or_arn")
             })?;
+            crate::mvcc::outbox::validate_outbox_destination(&queue)?;
             let body = vals.get(1).and_then(RdbValue::to_pg_text).ok_or_else(|| {
                 RdbError::invalid_text_rep("aws_sqs.send_message requires message_body")
             })?;

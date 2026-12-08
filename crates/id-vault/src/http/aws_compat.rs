@@ -336,6 +336,13 @@ fn extract_secret_opts(headers: &HeaderMap) -> SecretRequestOpts {
     SecretRequestOpts { branch, as_of_ms }
 }
 
+fn aws_status_for_error(err: &Error) -> StatusCode {
+    match err {
+        Error::Unauthorized => StatusCode::FORBIDDEN,
+        _ => status_for_error(err),
+    }
+}
+
 fn amz_error_resp(err: &Error) -> Response<Full<Bytes>> {
     let code = match err {
         Error::Unauthorized => "AccessDeniedException",
@@ -345,7 +352,7 @@ fn amz_error_resp(err: &Error) -> Response<Full<Bytes>> {
         _ => "InternalServiceError",
     };
     amz_json_resp(
-        status_for_error(err),
+        aws_status_for_error(err),
         &json!({ "__type": code, "message": err.to_string(), "Message": err.to_string() }),
     )
 }
@@ -365,7 +372,7 @@ fn xml_error_resp(err: &Error) -> Response<Full<Bytes>> {
         _ => "InternalFailure",
     };
     xml_resp(
-        status_for_error(err),
+        aws_status_for_error(err),
         format_sts_error_xml(code, &err.to_string()),
     )
 }

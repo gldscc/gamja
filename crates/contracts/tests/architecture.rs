@@ -80,6 +80,7 @@ const WORKSPACE_LAYERS: &[(&str, Layer)] = &[
     ("webdav", Layer::L5Protocols),
     ("function", Layer::L5Protocols),
     ("id-vault", Layer::L5Protocols),
+    ("kvstore", Layer::L5Protocols),
     // L6: MSA binaries & benchmark CLI
     ("gamja", Layer::L6Binaries),
     ("gamja-agent", Layer::L6Binaries),
@@ -96,6 +97,7 @@ const WORKSPACE_LAYERS: &[(&str, Layer)] = &[
     ("gamja-gw-table", Layer::L6Binaries),
     ("gamja-gw-webdav", Layer::L6Binaries),
     ("gamja-id", Layer::L6Binaries),
+    ("gamja-edge", Layer::L6Binaries),
     ("bench", Layer::L6Binaries),
 ];
 
@@ -140,6 +142,7 @@ const PROTOCOL_AND_CONTROL: &[&str] = &[
     "webdav",
     "function",
     "id-vault",
+    "kvstore",
 ];
 
 const PROTOCOL_GATEWAYS: &[&str] = &[
@@ -148,6 +151,7 @@ const PROTOCOL_GATEWAYS: &[&str] = &[
     "registry",
     "webdav",
     "function",
+    "kvstore",
     "gamja-gw-s3",
     "gamja-gw-sqs",
     "gamja-gw-function",
@@ -156,6 +160,7 @@ const PROTOCOL_GATEWAYS: &[&str] = &[
     "gamja-gw-registry",
     "gamja-gw-webdav",
     "gamja-gw-table",
+    "gamja-edge",
 ];
 
 const BANNED_CRATES: &[&str] = &["reqwest", "percent-encoding", "hex"];
@@ -486,6 +491,27 @@ fn layer_constitution_and_domain_isolation() {
     );
     let agent_deps = transitive_workspace_deps("gamja-agent", &members);
     assert_forbidden_deps("gamja-agent", &agent_deps, &["id-vault"], &mut violations);
+
+    if let Some(kvstore) = members.get("kvstore") {
+        let allowed: BTreeSet<&str> = [
+            "model",
+            "contracts",
+            "bytes",
+            "tokio",
+            "thiserror",
+            "serde",
+            "serde_json",
+        ]
+        .into_iter()
+        .collect();
+        for dep in &kvstore.normal_deps {
+            if !allowed.contains(dep.as_str()) {
+                violations.push(format!(
+                    "kvstore direct normal dependency `{dep}` is outside the #697 allowlist"
+                ));
+            }
+        }
+    }
 
     assert!(
         violations.is_empty(),

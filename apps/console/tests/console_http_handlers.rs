@@ -1387,3 +1387,127 @@ async fn user_usage_enforces_rbac_wildcards_and_degraded_without_rollup_provider
             && deg["summary"]["total_logical_bytes"].is_null()
     );
 }
+
+struct RealAssetConsole;
+impl ConsoleUi for RealAssetConsole {
+    fn asset(&self, path: &str) -> Option<ConsoleAsset> {
+        dashboard::assets::get_asset(path)
+    }
+    fn snapshot(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<u8>>> + Send + '_>> {
+        Box::pin(async { Ok(b"{}".to_vec()) })
+    }
+    fn command(
+        &self,
+        _: Vec<u8>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<u8>>> + Send + '_>> {
+        Box::pin(async { Ok(b"{}".into()) })
+    }
+}
+
+#[tokio::test]
+async fn console_entry_preserves_user_portal_for_non_admin_session_and_user_assets() {
+    let pw = "StrongPass!123456";
+    let idp = MockIdp::start_with("alice-portal", &["portal-member"], "console").await;
+    let auth = Authority::new(mem_tables(), idp.config("console", Some(pw)))
+        .await
+        .unwrap();
+    seed_role(
+        &auth,
+        "123456789012",
+        "portal-member",
+        &oidc_trust(&idp.issuer, "portal-member"),
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:ListBucket","Resource":"arn:aws:s3:::*"}]}"#,
+        false,
+    );
+
+    let mut handler = base_handler(auth.clone(), Arc::new(AtomicUsize::new(0)));
+    handler.console_ui = Arc::new(RealAssetConsole);
+    let (_srv, h) = serve_console(Arc::new(handler)).await;
+
+    // 1. Non-admin session hitting the real console entry `/console/` redirects to `/console/user/`
+    //    (303 preserves client-side hash deep links such as `/console/#/account`).
+    let user_sess = idp.login(&auth).await;
+    assert!(!user_sess.is_admin);
+    let entry = h.send(h.get("/console/", Some(&user_sess.cookie))).await;
+    assert_eq!(entry.status.as_u16(), 303);
+    assert_eq!(
+        entry.headers.get("location").and_then(|v| v.to_str().ok()),
+        Some("/console/user/"),
+        "non-admin session at /console/ must redirect to /console/user/"
+    );
+    assert_eq!(
+        entry
+            .headers
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+
+    // 2. `/console/user` normalizes to `/console/user/` and serves the embedded User Portal bundle.
+    let norm = h
+        .send(h.get("/console/user", Some(&user_sess.cookie)))
+        .await;
+    assert_eq!(norm.status.as_u16(), 303);
+    assert_eq!(
+        norm.headers.get("location").and_then(|v| v.to_str().ok()),
+        Some("/console/user/")
+    );
+
+    let portal = h
+        .send(h.get("/console/user/", Some(&user_sess.cookie)))
+        .await;
+    assert_eq!(portal.status.as_u16(), 200);
+    let expected_user_html = dashboard::assets::get_user_asset("/console/")
+        .unwrap()
+        .bytes;
+    assert_eq!(portal.body.as_ref(), expected_user_html);
+    let portal_html = std::str::from_utf8(&portal.body).unwrap();
+    assert!(portal_html.contains("./assets/console.js"));
+    assert!(portal_html.contains("./assets/console.css"));
+
+    // 3. Relative user bundle assets resolve under `/console/user/assets/*` and serve user JS/CSS.
+    let user_js = h
+        .send(h.get("/console/user/assets/console.js", Some(&user_sess.cookie)))
+        .await;
+    assert_eq!(user_js.status.as_u16(), 200);
+    let expected_user_js = dashboard::assets::get_user_asset("/console/assets/console.js")
+        .unwrap()
+        .bytes;
+    let admin_js = dashboard::assets::get_admin_asset("/console/assets/console.js")
+        .unwrap()
+        .bytes;
+    assert_eq!(user_js.body.as_ref(), expected_user_js);
+    assert_ne!(user_js.body.as_ref(), admin_js);
+
+    let user_css = h
+        .send(h.get("/console/user/assets/console.css", Some(&user_sess.cookie)))
+        .await;
+    assert_eq!(user_css.status.as_u16(), 200);
+    assert_eq!(
+        user_css.body.as_ref(),
+        dashboard::assets::get_user_asset("/console/assets/console.css")
+            .unwrap()
+            .bytes
+    );
+
+    // 4. Admin session at `/console/` still receives Admin Console, and can also reach `/console/user/`.
+    let admin_sess = auth
+        .local_login("127.0.0.1".parse().unwrap(), "admin", secret(pw))
+        .await
+        .unwrap();
+    let admin_entry = h.send(h.get("/console/", Some(&admin_sess.cookie))).await;
+    assert_eq!(admin_entry.status.as_u16(), 200);
+    assert_eq!(
+        admin_entry.body.as_ref(),
+        dashboard::assets::get_admin_asset("/console/")
+            .unwrap()
+            .bytes
+    );
+    let admin_user_portal = h
+        .send(h.get("/console/user/", Some(&admin_sess.cookie)))
+        .await;
+    assert_eq!(admin_user_portal.status.as_u16(), 200);
+    assert_eq!(admin_user_portal.body.as_ref(), expected_user_html);
+}
