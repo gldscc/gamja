@@ -416,7 +416,7 @@ impl AutoRagWorker {
                 failed_at_ms: now_ms(),
             },
             event.clone(),
-        );
+        )?;
         let encoded = encode_dlq_record(&dlq_rec)?;
         let d_key = dlq_key(&policy.policy_id, &entry_id);
         self.commit_dlq_failure(

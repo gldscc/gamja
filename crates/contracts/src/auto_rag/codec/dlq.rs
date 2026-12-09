@@ -7,7 +7,7 @@ use super::{
 use crate::{
     auto_rag::{
         AutoRagDlqEntry, AutoRagEventKind, AutoRagObjectEvent, MAX_AUTO_RAG_ID_BYTES,
-        MAX_AUTO_RAG_OBJECT_BYTES,
+        MAX_AUTO_RAG_OBJECT_BYTES, MAX_AUTO_RAG_SOURCE_CHUNKS,
     },
     validation::MAX_OBJECT_KEY_BYTES,
 };
@@ -21,8 +21,6 @@ pub const AUTO_RAG_DLQ_ENTRY_MAGIC: &[u8; 8] = &Magic::AutoRagDlqEntry.as_8();
 /// Sealed frame magic for [`AutoRagDlqRecord`] entries persisted under `\x82rag_dlq/`.
 pub const AUTO_RAG_DLQ_RECORD_MAGIC: &[u8; 8] = &Magic::AutoRagDlqRecord.as_8();
 
-const MAX_SOURCE_CHUNKS: usize = 1_000_000;
-
 /// Combined dead-letter queue record persisted under `\x82rag_dlq/`, pairing the
 /// operator-visible [`AutoRagDlqEntry`] with the replayable [`AutoRagObjectEvent`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,34 +31,23 @@ pub struct AutoRagDlqRecord {
 
 impl AutoRagDlqRecord {
     /// Construct a codec-bounded durable DLQ record that preserves event identity
-    /// (`entry_id`, `policy_id`, `event_id`, `bucket`, `object_key`) while bounding
-    /// oversized non-key metadata and diagnostic fields to the sealed DLQ codec limits.
-    pub fn bounded(mut entry: AutoRagDlqEntry, mut event: AutoRagObjectEvent) -> Self {
+    /// (`entry_id`, `policy_id`, `event_id`, `bucket`, `object_key`) and replayable
+    /// event data (`payload`, `source_chunks`) while bounding oversized non-essential
+    /// metadata (`content_type`, `etag`) and diagnostic `error` fields to the sealed
+    /// DLQ codec limits.
+    ///
+    /// Fails closed if `event` violates [`AutoRagObjectEvent::validate`], ensuring
+    /// accepted replay data is never silently discarded.
+    pub fn bounded(mut entry: AutoRagDlqEntry, mut event: AutoRagObjectEvent) -> Result<Self> {
+        event.validate()?;
         if let Some(ct) = event.content_type.as_mut() {
             model::text::truncate_utf8_in_place(ct, MAX_MODEL_OR_TYPE_BYTES);
         }
         if let Some(etag) = event.etag.as_mut() {
             model::text::truncate_utf8_in_place(etag, MAX_ETAG_BYTES);
         }
-        let max_payload = MAX_AUTO_RAG_OBJECT_BYTES as usize;
-        if event
-            .payload
-            .as_ref()
-            .is_some_and(|p| p.len() > max_payload)
-        {
-            event.payload = None;
-            entry.error.push_str(" [dlq: oversized payload omitted]");
-        }
-        if event.source_chunks.as_ref().is_some_and(|chunks| {
-            chunks.len() > MAX_SOURCE_CHUNKS || chunks.iter().any(|c| c.len() > max_payload)
-        }) {
-            event.source_chunks = None;
-            entry
-                .error
-                .push_str(" [dlq: oversized source_chunks omitted]");
-        }
         entry.error = super::bound_dlq_error(&entry.error);
-        Self { entry, event }
+        Ok(Self { entry, event })
     }
 }
 
@@ -153,8 +140,21 @@ fn write_object_event_body(writer: &mut BinaryWriter, event: &AutoRagObjectEvent
         None => writer.write_u8(0),
         Some(chunks) => {
             writer.write_u8(1);
-            writer.write_len_u32(chunks.len(), MAX_SOURCE_CHUNKS, "source_chunks", ENDIAN)?;
+            writer.write_len_u32(
+                chunks.len(),
+                MAX_AUTO_RAG_SOURCE_CHUNKS,
+                "source_chunks",
+                ENDIAN,
+            )?;
+            let mut total_bytes = 0u64;
             for chunk in chunks {
+                total_bytes = total_bytes.saturating_add(chunk.len() as u64);
+                if total_bytes > MAX_AUTO_RAG_OBJECT_BYTES {
+                    return Err(Error::InvalidArgument(
+                        "Auto-RAG event source_chunks total size exceeds MAX_AUTO_RAG_OBJECT_BYTES"
+                            .into(),
+                    ));
+                }
                 writer.write_bytes_u32(chunk, max_payload, "source_chunk", ENDIAN)?;
             }
         }
@@ -206,14 +206,18 @@ fn read_object_event_body(reader: &mut BinaryReader<'_>) -> Result<AutoRagObject
     let source_chunks = match reader.read_u8()? {
         0 => None,
         1 => {
-            let count = reader.read_len_u32(MAX_SOURCE_CHUNKS, "source_chunks", ENDIAN)?;
+            let count = reader.read_len_u32(MAX_AUTO_RAG_SOURCE_CHUNKS, "source_chunks", ENDIAN)?;
             let mut chunks = Vec::with_capacity(count.min(MAX_PREALLOC));
+            let mut total_bytes = 0u64;
             for _ in 0..count {
-                chunks.push(
-                    reader
-                        .read_bytes_u32(max_payload, "source_chunk", ENDIAN)?
-                        .to_vec(),
-                );
+                let chunk = reader.read_bytes_u32(max_payload, "source_chunk", ENDIAN)?;
+                total_bytes = total_bytes.saturating_add(chunk.len() as u64);
+                if total_bytes > MAX_AUTO_RAG_OBJECT_BYTES {
+                    return Err(Error::Corruption(
+                        "corrupt auto_rag source_chunks exceeds MAX_AUTO_RAG_OBJECT_BYTES".into(),
+                    ));
+                }
+                chunks.push(chunk.to_vec());
             }
             Some(chunks)
         }
