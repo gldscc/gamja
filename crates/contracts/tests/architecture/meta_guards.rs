@@ -792,66 +792,6 @@ struct RustToken {
     line_idx: usize,
 }
 
-fn detect_raw_string_prefix(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
-    if i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_') {
-        return None;
-    }
-    let start =
-        if (bytes[i] == b'b' || bytes[i] == b'c') && i + 1 < bytes.len() && bytes[i + 1] == b'r' {
-            i + 2
-        } else if bytes[i] == b'r' {
-            i + 1
-        } else {
-            return None;
-        };
-    let mut k = start;
-    while k < bytes.len() && bytes[k] == b'#' {
-        k += 1;
-    }
-    if k < bytes.len() && bytes[k] == b'"' {
-        Some((k + 1 - i, k - start))
-    } else {
-        None
-    }
-}
-
-fn detect_char_lit_len(code: &str, i: usize) -> Option<usize> {
-    let bytes = code.as_bytes();
-    let quote_idx = if bytes.get(i) == Some(&b'b') && bytes.get(i + 1) == Some(&b'\'') {
-        i + 1
-    } else if bytes.get(i) == Some(&b'\'') {
-        i
-    } else {
-        return None;
-    };
-    let rest = &code[quote_idx + 1..];
-    let mut chars = rest.char_indices();
-    let (_, first) = chars.next()?;
-    if first == '\\' {
-        let (_, _) = chars.next()?;
-        let mut count = 0usize;
-        for (offset, ch) in chars {
-            count += 1;
-            if ch == '\'' {
-                return Some((quote_idx + 1 - i) + offset + 1);
-            }
-            if count > 12 {
-                return None;
-            }
-        }
-        None
-    } else if first != '\'' && first != '\n' && first != '\r' {
-        let (offset, next) = chars.next()?;
-        if next == '\'' {
-            Some((quote_idx + 1 - i) + offset + 1)
-        } else {
-            None
-        }
-    } else {
-        None
-    }
-}
-
 /// Tokenize comment-stripped Rust lines into identifiers, string literals, and punctuation
 /// while preserving multiline and raw string literal state across line boundaries and always
 /// advancing on UTF-8 character boundaries.
@@ -951,7 +891,7 @@ fn tokenize_rust_lines(cleaned_lines: &[(usize, String)]) -> Vec<RustToken> {
                 continue;
             }
 
-            if let Some((prefix_len, hashes)) = detect_raw_string_prefix(bytes, i) {
+            if let Some((prefix_len, hashes)) = super::detect_raw_string_start(bytes, i) {
                 i += prefix_len;
                 state = LitState::RawString {
                     start_line_idx: line_idx,
@@ -983,7 +923,7 @@ fn tokenize_rust_lines(cleaned_lines: &[(usize, String)]) -> Vec<RustToken> {
                 continue;
             }
 
-            if let Some(char_len) = detect_char_lit_len(code, i) {
+            if let Some(char_len) = super::detect_char_literal_len(code, i) {
                 i += char_len;
                 continue;
             }
@@ -1416,9 +1356,16 @@ fn wave18_meta_guard_detectors_catch_synthetic_violations() {
         const MULTILINE_RAW_NOT_AN_ATTR: &str = r###"
             #[serde(alias = "ignored_multiline_raw")]
         "###;
+        const MULTILINE_RAW_COMMENT_CLOSE: &str = r###"
+            /* block comment marker inside raw string
+            // line comment marker before closing delimiter"###;
+        #[serde(alias = "after_multiline_raw_comment_close")]
+        struct AfterMultilineRawCommentClose;
         const MULTILINE_STR_NOT_AN_ATTR: &str = "line 1
             #[serde(alias = \"ignored_multiline_str\")]
-        ";
+            // line comment marker before closing quote";
+        #[serde(alias = "after_multiline_str_comment_close")]
+        struct AfterMultilineStrCommentClose;
         const CHAR_QUOTE: char = '"';
         #[serde(alias = "after_char_quote")]
         struct AfterCharQuote;
@@ -1432,8 +1379,8 @@ fn wave18_meta_guard_detectors_catch_synthetic_violations() {
     assert!(!matched_allow);
     assert_eq!(
         legacy_hits.len(),
-        11,
-        "expected 11 legacy residue hits (legacy transport, meta-WAL, overlay-WAL, 2 __* sentinels, 6 serde aliases): {legacy_hits:?}"
+        13,
+        "expected 13 legacy residue hits (legacy transport, meta-WAL, overlay-WAL, 2 __* sentinels, 8 serde aliases): {legacy_hits:?}"
     );
 
     // 1b. Verify allowlisted enum shorthand aliases match their exact values across line breaks
