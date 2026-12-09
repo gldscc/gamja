@@ -497,33 +497,27 @@ fn drain_keeps_semaphore_sealed_against_delayed_acquire_after_guard() {
     let attempt_done_req = Arc::clone(&attempt_done);
     let after_drain_req = Arc::clone(&after_drain);
     let delayed_request = std::thread::spawn(move || {
-        assert!(
-            !iso_req.is_draining(),
-            "request must observe draining == false before pausing"
-        );
+        let saw_not_draining = !iso_req.is_draining();
         passed_guard_req.wait();
 
         // Unblocked after `drain` acquires full capacity and right before `close()`.
+        // Capture results without asserting before barrier completion so a regression
+        // cannot panic early and leave `drain_thread` stuck at `attempt_done`.
         before_close_req.wait();
-        let err_before_close = iso_req
+        let before_close_result = iso_req
             .data
             .try_acquire(iso_req.limits.concurrency_retry_after_secs)
-            .expect_err("delayed request must be rejected while drain holds full capacity");
-        assert_eq!(err_before_close.plane, AdmissionPlane::Data);
-        assert_eq!(err_before_close.reason, RejectionReason::ConcurrencyLimit);
-        assert_eq!(err_before_close.retry_after_secs, 5);
+            .map(drop);
         attempt_done_req.wait();
 
         // After `drain` closes the semaphore and drops its full-capacity permit,
         // the semaphore must remain permanently sealed.
         after_drain_req.wait();
-        let err_after_drain = iso_req
+        let after_drain_result = iso_req
             .data
             .try_acquire(iso_req.limits.concurrency_retry_after_secs)
-            .expect_err("delayed request must stay rejected after drain completes");
-        assert_eq!(err_after_drain.plane, AdmissionPlane::Data);
-        assert_eq!(err_after_drain.reason, RejectionReason::ConcurrencyLimit);
-        assert_eq!(err_after_drain.retry_after_secs, 5);
+            .map(drop);
+        (saw_not_draining, before_close_result, after_drain_result)
     });
 
     // Wait until the delayed request has passed `is_draining()`.
@@ -550,16 +544,37 @@ fn drain_keeps_semaphore_sealed_against_delayed_acquire_after_guard() {
     drop(in_flight);
     drain_thread.join().expect("drain thread finished cleanly");
 
-    // Upon drain return, the semaphore is closed and no permit remains active.
-    assert!(iso.data.semaphore.is_closed());
-    let snap = iso.snapshot();
-    assert_eq!(snap.data.inflight, 0);
+    // Capture post-drain state, then release and join `delayed_request` before asserting
+    // so every participant completes its barriers even on a regression.
+    let closed_after_drain = iso.data.semaphore.is_closed();
+    let snap_after_drain = iso.snapshot();
 
     // Let the delayed request verify the semaphore stays sealed after drain returns.
     after_drain.wait();
-    delayed_request
+    let (saw_not_draining, before_close_result, after_drain_result) = delayed_request
         .join()
         .expect("delayed request thread finished cleanly");
+
+    assert!(
+        saw_not_draining,
+        "request must observe draining == false before pausing"
+    );
+
+    let err_before_close = before_close_result
+        .expect_err("delayed request must be rejected while drain holds full capacity");
+    assert_eq!(err_before_close.plane, AdmissionPlane::Data);
+    assert_eq!(err_before_close.reason, RejectionReason::ConcurrencyLimit);
+    assert_eq!(err_before_close.retry_after_secs, 5);
+
+    // Upon drain return, the semaphore is closed and no permit remains active.
+    assert!(closed_after_drain);
+    assert_eq!(snap_after_drain.data.inflight, 0);
+
+    let err_after_drain =
+        after_drain_result.expect_err("delayed request must stay rejected after drain completes");
+    assert_eq!(err_after_drain.plane, AdmissionPlane::Data);
+    assert_eq!(err_after_drain.reason, RejectionReason::ConcurrencyLimit);
+    assert_eq!(err_after_drain.retry_after_secs, 5);
 
     let final_snap = iso.snapshot();
     assert_eq!(final_snap.data.inflight, 0);
