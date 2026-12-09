@@ -1,8 +1,9 @@
 use contracts::{
     agent::*,
     controller::{
-        AgentRecord, AuditListReply, AuditListRequest, EnrollReply, HeartbeatRequest,
-        JoinTokenSpec, PeerRole, ReplicaGroupRecord, WatchTopologyDeltaRequest, verify_audit_chain,
+        AgentRecord, AuditListReply, AuditListRequest, ClusterMapEpoch, EnrollReply,
+        HeartbeatRequest, JoinTokenSpec, PeerRole, ReplicaGroupRecord, WatchTopologyDeltaRequest,
+        verify_audit_chain,
     },
     replication::{
         AuthorityTerm, ReconcileReport, ReplicaGroupId, ReplicaId, ReplicaRole, ReplicationStatus,
@@ -40,6 +41,15 @@ pub fn watch_req(since_revision: u64) -> WatchTopologyDeltaRequest {
         max_delta_entries: None,
         snapshot_cursor: None,
     }
+}
+/// Full topology through the production incremental [`transport::SharedClusterMap`]
+/// `/v1/ctrl/watch-delta` sync path.
+pub fn topology(client: &ControllerClient) -> Result<ClusterMapEpoch> {
+    let map = transport::SharedClusterMap::default();
+    map.sync(client, 0)?;
+    map.snapshot().ok_or_else(|| {
+        model::Error::Corruption("watch-delta full resync did not load cluster map".into())
+    })
 }
 pub fn audit_verified(admin: &ControllerClient) -> Result<AuditListReply> {
     let a = admin.list_audit(&AuditListRequest {

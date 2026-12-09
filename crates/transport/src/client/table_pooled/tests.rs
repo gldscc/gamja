@@ -1480,7 +1480,7 @@ fn pooled_table_client_refreshes_topology_on_demand_for_unknown_group_id() -> Re
         sub_quorum_fail_closed: false,
     };
 
-    // Mock controller returns both groups on /v1/ctrl/discover (revision 2).
+    // Mock controller returns both groups on /v1/ctrl/watch-delta (revision 2).
     let discover_calls = Arc::new(AtomicUsize::new(0));
     let discover_calls_h = Arc::clone(&discover_calls);
     let addr_a_str = srv_a.address().to_string();

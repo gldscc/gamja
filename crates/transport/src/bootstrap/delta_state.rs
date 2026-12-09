@@ -217,7 +217,7 @@ impl ClusterMapState {
         }
     }
 
-    /// Deterministic [`AgentEndpoint`]s derived locally (no `/v1/ctrl/discover` round trip).
+    /// Deterministic [`AgentEndpoint`]s derived locally from the cluster map.
     pub fn endpoints(&self) -> Vec<AgentEndpoint> {
         agents_to_endpoints_with_groups(self.agents.values(), self.replica_groups.values())
     }

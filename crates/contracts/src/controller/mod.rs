@@ -37,9 +37,9 @@ pub use pki::{
 };
 pub use topology::{
     AgentRecord, AggregatedLivenessReport, ClusterMapEpoch, ClusterSnapshot,
-    ControlDomainRevisions, ControllerPeerStatus, DiscoverReply, DiscoverRequest, DrainNodeReply,
-    DrainNodeRequest, HeartbeatReply, HeartbeatRequest, MAX_LIVENESS_NODES, PlacementPolicyRecord,
-    ReplicaGroupRecord, TopologyDelta, WatchTopologyDeltaReply, WatchTopologyDeltaRequest,
+    ControlDomainRevisions, ControllerPeerStatus, DrainNodeReply, DrainNodeRequest, HeartbeatReply,
+    HeartbeatRequest, MAX_LIVENESS_NODES, PlacementPolicyRecord, ReplicaGroupRecord, TopologyDelta,
+    WatchTopologyDeltaReply, WatchTopologyDeltaRequest,
 };
 pub use tree::{TREE_FANOUT, TreePosition, compute_tree_position};
 
@@ -63,7 +63,7 @@ pub const MAX_CERT_DNS_SANS: usize = 16;
 /// Maximum IP SAN entries accepted on an enrollment or renewal request.
 pub const MAX_CERT_IP_SANS: usize = 16;
 
-/// Maximum `wait_timeout_ms` accepted for `/v1/ctrl/discover` long-polling (15 seconds).
+/// Maximum `wait_timeout_ms` accepted for `/v1/ctrl/watch-delta` long-polling (15 seconds).
 pub const MAX_DISCOVER_WAIT_MS: u64 = 15_000;
 
 /// Maximum join-token TTL (7 days).

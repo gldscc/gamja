@@ -1,13 +1,12 @@
 use super::common::{
     ApiCaller, build_single_node_cluster, enroll_peer, mk_admin, peer, replica_id,
-    sample_agent_status, sample_heartbeat,
+    sample_agent_status, sample_heartbeat, watch_req,
 };
 use contracts::{
     agent::NodeState,
     controller::{
-        AggregatedLivenessReport, CTRL_BINARY_CONTENT_TYPE, DiscoverRequest, HeartbeatBatchRequest,
-        HeartbeatItem, NodeDescriptor, PeerRole, ReplicaGroupRecord, WatchTopologyDeltaRequest,
-        binary_codec,
+        AggregatedLivenessReport, CTRL_BINARY_CONTENT_TYPE, HeartbeatBatchRequest, HeartbeatItem,
+        NodeDescriptor, PeerRole, ReplicaGroupRecord, WatchTopologyDeltaRequest, binary_codec,
     },
     replication::{AuthorityTerm, ReconcileReport, ReplicaGroupId, ReplicaRole},
 };
@@ -408,8 +407,8 @@ fn hot_path_routes_reject_json_fail_closed_while_json_routes_work() -> Result<()
     }
 
     // External/admin JSON endpoints remain 100% functional.
-    let disc = admin.discover(&DiscoverRequest::default())?;
-    assert!(!disc.leader_addr.is_empty());
+    let disc = admin.watch_topology_delta(&watch_req(0))?;
+    assert!(!disc.leader_addr.is_empty() && disc.full_snapshot.is_some());
     let snap = admin.cluster_snapshot()?;
     assert_eq!(snap.cluster_id, "bin-reject-json");
 

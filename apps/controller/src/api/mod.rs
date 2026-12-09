@@ -3,7 +3,7 @@
 //! Routes:
 //! - `/v1/ctrl/enroll` (public TLS + join token + PoP -> quorum commit)
 //! - `/v1/ctrl/renew` (mTLS -> PoP -> quorum commit)
-//! - `/v1/ctrl/discover` (mTLS -> bounded long-poll up to 15s)
+//! - `/v1/ctrl/watch-delta` (mTLS binary incremental topology long-poll up to 15s)
 //! - `/v1/ctrl/heartbeat` (mTLS `Agent|Controller` -> quorum commit)
 //! - `/v1/ctrl/cluster/snapshot` (mTLS -> `ClusterSnapshot`)
 //! - `/v1/ctrl/tokens/{issue,list,revoke}` (mTLS `Controller|Console|CliAdmin`)
@@ -39,16 +39,15 @@ use crate::{
 };
 use contracts::{
     controller::{
-        AdminOpRequest, AuditListRequest, ConsensusHeartbeat, DiscoverRequest, DrainNodeRequest,
-        EnrollK8sRequest, EnrollRequest, ForceRecoverRequest, JoinTokenSpec,
-        MAX_FULL_RESYNC_RECORDS, NodeDescriptor, PeerRole, PlacementPolicyRecord, RenewRequest,
-        RevokeJoinTokenRequest, VoteRequest, binary_codec,
+        AdminOpRequest, AuditListRequest, ConsensusHeartbeat, DrainNodeRequest, EnrollK8sRequest,
+        EnrollRequest, ForceRecoverRequest, JoinTokenSpec, MAX_FULL_RESYNC_RECORDS, NodeDescriptor,
+        PeerRole, PlacementPolicyRecord, RenewRequest, RevokeJoinTokenRequest, VoteRequest,
+        binary_codec,
     },
     replication::{QuorumReplica, ReplicaId, ReplicatedBatch},
 };
 use model::cache::ShardedCache;
 use parking_lot::Mutex;
-use serde::de::DeserializeOwned;
 use std::sync::Arc;
 use transport::{
     ControllerHandler, ControllerHttpRequest, ControllerHttpResponse,
@@ -118,7 +117,7 @@ async fn handle_request(
         | "/v1/ctrl/tokens/revoke"
         | "/v1/ctrl/audit" => handle_pki_and_audit_route(state, req).await,
 
-        "/v1/ctrl/discover" | "/v1/ctrl/watch-delta" | "/v1/ctrl/cluster/snapshot" => {
+        "/v1/ctrl/watch-delta" | "/v1/ctrl/cluster/snapshot" => {
             handle_discovery_route(state, req).await
         }
 
@@ -167,15 +166,6 @@ where
         return resp;
     }
     run_blocking(worker_label, handler).await
-}
-
-fn parse_authenticated_json<Req: DeserializeOwned>(
-    req: &ControllerHttpRequest,
-) -> std::result::Result<Req, ControllerHttpResponse> {
-    if req.peer.is_none() {
-        return Err(error_json(401, "mTLS SPIFFE peer certificate required"));
-    }
-    transport::http_json::parse_json_body(&req.body).map_err(error_response)
 }
 
 async fn handle_consensus_route(
@@ -303,10 +293,6 @@ async fn handle_discovery_route(
     req: ControllerHttpRequest,
 ) -> ControllerHttpResponse {
     match req.path.as_str() {
-        "/v1/ctrl/discover" => match parse_authenticated_json::<DiscoverRequest>(&req) {
-            Ok(body) => discovery::handle_discover(state, body).await,
-            Err(resp) => resp,
-        },
         "/v1/ctrl/watch-delta" => {
             if req.peer.is_none() {
                 return error_json(401, "mTLS SPIFFE peer certificate required");

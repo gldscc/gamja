@@ -149,41 +149,6 @@ impl ReplicaGroupRecord {
     }
 }
 
-/// Dynamic topology discovery request supporting bounded long-polling (`POST /v1/ctrl/discover`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DiscoverRequest {
-    pub since_revision: u64,
-    #[serde(default)]
-    pub wait_timeout_ms: u64,
-}
-
-impl DiscoverRequest {
-    pub fn validate(&self) -> Result<()> {
-        if self.wait_timeout_ms > MAX_DISCOVER_WAIT_MS {
-            return Err(Error::InvalidArgument(
-                "discover wait_timeout_ms exceeds 15s bound".into(),
-            ));
-        }
-        Ok(())
-    }
-}
-
-/// Current agent & controller topology returned by `POST /v1/ctrl/discover`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DiscoverReply {
-    pub revision: u64,
-    pub leader_id: ReplicaId,
-    pub leader_addr: String,
-    #[serde(default)]
-    pub controller_seeds: Vec<String>,
-    #[serde(default)]
-    pub agents: Vec<AgentRecord>,
-    #[serde(default)]
-    pub replica_groups: Vec<ReplicaGroupRecord>,
-}
-
 /// Periodic agent liveness & status report (`POST /v1/ctrl/heartbeat`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -3,6 +3,8 @@
 mod binary;
 mod delivery;
 mod enroll;
+#[cfg(test)]
+mod heartbeat_tests;
 mod rpc;
 
 pub use rpc::ConsensusPeerClient;
@@ -15,11 +17,11 @@ use crate::rpc::http_ctrl::HttpCtrlClient;
 use contracts::{
     controller::{
         AdminOpReply, AdminOpRequest, AggregatedLivenessReport, AuditListReply, AuditListRequest,
-        ClusterSnapshot, DiscoverReply, DiscoverRequest, DrainNodeReply, DrainNodeRequest,
-        ForceRecoverReply, ForceRecoverRequest, HeartbeatBatchReply, HeartbeatBatchRequest,
-        HeartbeatReply, HeartbeatRequest, IssuedJoinToken, JoinTokenSpec, JoinTokenSummary,
-        PlacementPolicyRecord, RevokeJoinTokenRequest, WatchTopologyDeltaReply,
-        WatchTopologyDeltaRequest, binary_codec, validate_node_id,
+        ClusterSnapshot, DrainNodeReply, DrainNodeRequest, ForceRecoverReply, ForceRecoverRequest,
+        HeartbeatBatchReply, HeartbeatBatchRequest, HeartbeatReply, HeartbeatRequest,
+        IssuedJoinToken, JoinTokenSpec, JoinTokenSummary, PlacementPolicyRecord,
+        RevokeJoinTokenRequest, WatchTopologyDeltaReply, WatchTopologyDeltaRequest, binary_codec,
+        validate_node_id,
     },
     events::CloudEvent,
     replication::ReplicaId,
@@ -54,12 +56,6 @@ pub struct ControllerClient {
 }
 
 impl ControllerClient {
-    pub fn discover(&self, request: &DiscoverRequest) -> Result<DiscoverReply> {
-        request.validate()?;
-        let extra = Duration::from_millis(request.wait_timeout_ms.saturating_add(5_000));
-        self.query_json("/v1/ctrl/discover", request, Some(extra))
-    }
-
     /// Send a single-node binary heartbeat, attaching the static `NodeDescriptor` only on first
     /// registration, on descriptor change, or when the controller lists this replica in
     /// `missing_descriptors` (e.g. after controller restart / leader failover).

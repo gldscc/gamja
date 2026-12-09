@@ -153,7 +153,7 @@ impl ClusterGsiPartitionRouter {
     }
 
     fn refresh_group_addrs(&self) -> Result<Arc<HashMap<ReplicaGroupId, SocketAddr>>> {
-        // Incremental shared-map sync (no `/v1/ctrl/discover` full snapshot); lock never held
+        // Non-blocking incremental `/v1/ctrl/watch-delta` sync; the map lock is never held
         // across the RPC.
         self.cluster_map.sync(&self.controller, 0)?;
         let map = self.cluster_map.read(|state| {

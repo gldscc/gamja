@@ -1,11 +1,11 @@
 use super::common::{
     ApiCaller, audit_verified, build_single_node_cluster, free_port, group_id, mk_admin,
-    mk_agent_record, mk_group, peer, replica_id, sample_agent_status, sample_heartbeat,
+    mk_agent_record, mk_group, peer, replica_id, sample_agent_status, sample_heartbeat, topology,
     wait_for_leader,
 };
 use contracts::{
     agent::{MaintenanceKind, NodeState},
-    controller::{ConsensusHeartbeat, DiscoverRequest, JoinTokenSpec, PeerRole, VoteRequest},
+    controller::{ConsensusHeartbeat, JoinTokenSpec, PeerRole, VoteRequest},
     replication::{
         AuthorityTerm, QuorumReplica, ReadFenceReply, ReadFenceRequest, ReplicaId, ReplicaRole,
         ReplicateReply,
@@ -864,7 +864,7 @@ fn clock_skew_and_expired_lease_writer_fencing_prevents_split_brain() -> Result<
         .into_result()?;
 
     // Verify ZERO split-brain: r_new is the sole Primary at term 2, r_stale is Fenced Follower.
-    let disc = admin.discover(&DiscoverRequest::default())?;
+    let disc = topology(&admin)?;
     let g2 = disc
         .replica_groups
         .iter()
@@ -901,8 +901,7 @@ fn clock_skew_and_expired_lease_writer_fencing_prevents_split_brain() -> Result<
     clean_follower.last_term = AuthorityTerm(2);
     let resp4 = api.post_heartbeat(&stale_peer, &sample_heartbeat(clean_follower));
     assert_eq!(resp4.status, 200);
-    let recovered = admin
-        .discover(&DiscoverRequest::default())?
+    let recovered = topology(&admin)?
         .agents
         .into_iter()
         .find(|a| a.replica_id == r_stale)

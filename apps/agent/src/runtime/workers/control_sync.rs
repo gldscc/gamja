@@ -158,7 +158,7 @@ impl ControlSyncBackend for LiveControlSyncBackend {
 }
 
 /// One non-blocking incremental `/v1/ctrl/watch-delta` sync of the shared [`SharedClusterMap`],
-/// then apply the locally materialized topology (never `/v1/ctrl/discover`).
+/// then apply the locally materialized topology.
 pub(super) fn sync_topology_from_cluster_map(
     controller: &ControllerClient,
     cluster_map: &SharedClusterMap,
