@@ -8,7 +8,11 @@ use std::{mem::size_of, ops::Deref};
 use volume::{Export, Snapshot, budget::MemoryLease};
 
 mod chunks;
-use chunks::ChunkWindow;
+mod scratch;
+use chunks::ChunkRuns;
+
+#[cfg(feature = "test-raw-store")]
+mod fixture;
 
 #[cfg(test)]
 mod tests;
@@ -62,6 +66,7 @@ impl NativeBlob {
         self.stats_with_check(|| Ok(()))
     }
     /// Manual bounded-memory analysis; the caller controls cancellation and I/O pacing.
+    /// Large scans use anonymous temporary files for the exact merge.
     pub fn stats_with_check(
         &self,
         mut check: impl FnMut() -> Result<()>,
@@ -69,13 +74,14 @@ impl NativeBlob {
         let _active = self.enter()?;
         // Block decoding retains at most one Manifest block at a time.
         let _memory = self.inner.store.reserve_memory(4096)?;
-        let snapshot = self.inner.store.snapshot()?;
-        let mut chunks = ChunkWindow::new(&snapshot)?;
-        let mut stats = scan_records(&snapshot, &mut chunks, &mut check)?;
-        while chunks.add_totals(&mut stats)? {
-            scan_manifest_chunks(&snapshot, &mut chunks, &mut check)?;
-        }
-        stats.space = snapshot.space_stats()?;
+        let (mut stats, chunks) = {
+            let snapshot = self.inner.store.snapshot()?;
+            let mut chunks = ChunkRuns::new(&snapshot)?;
+            let mut stats = scan_records(&snapshot, &mut chunks, &mut check)?;
+            stats.space = snapshot.space_stats()?;
+            (stats, chunks)
+        };
+        chunks.finish(&mut stats, &mut check)?;
         Ok(stats)
     }
     pub fn scan_stages(&self, after: Option<OperationCursor>, limit: usize) -> Result<StagePage> {
@@ -143,7 +149,7 @@ impl NativeBlob {
 
 fn scan_records(
     snapshot: &Snapshot,
-    chunks: &mut ChunkWindow,
+    chunks: &mut ChunkRuns,
     check: &mut impl FnMut() -> Result<()>,
 ) -> Result<NativeBlobStats> {
     let mut export = Export::from_snapshot(snapshot, Some(keys::PREFIX))?;
@@ -181,7 +187,7 @@ fn scan_records(
                 stats.manifest_blocks += 1;
                 let block = Block::decode(row.value())?;
                 stats.manifest_references += block.ptrs.len() as u64;
-                chunks.extend(&block.ptrs);
+                chunks.extend(&block.ptrs)?;
                 for ptr in &block.ptrs {
                     stats.referenced_logical_bytes = stats
                         .referenced_logical_bytes
@@ -207,28 +213,4 @@ fn scan_records(
         }
     }
     Ok(stats)
-}
-
-fn scan_manifest_chunks(
-    snapshot: &Snapshot,
-    chunks: &mut ChunkWindow,
-    check: &mut impl FnMut() -> Result<()>,
-) -> Result<()> {
-    check()?;
-    let prefix = keys::kind_prefix(keys::MANIFEST);
-    // Manifest is the first kind in Blob key order. Reuse the same exclusive
-    // lower bound as the first pass, including any key equal to the kind prefix.
-    let mut export = Export::from_snapshot(snapshot, Some(keys::PREFIX))?;
-    let mut rows = 0u64;
-    while let Some(row) = export
-        .next_row()?
-        .filter(|row| row.key().starts_with(&prefix))
-    {
-        chunks.extend(&Block::decode(row.value())?.ptrs);
-        rows += 1;
-        if rows.is_multiple_of(CHECK_ROWS) {
-            check()?;
-        }
-    }
-    Ok(())
 }
