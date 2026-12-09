@@ -13,8 +13,8 @@ pub use roots::{
 use self::{
     codec::{
         append_manifest_and_pin_writes, build_and_validate_lock_record, decode_worm_lock,
-        decode_worm_object_entry, encode_worm_lock, encode_worm_objects,
-        matches_existing_worm_lock, sort_and_validate_objects,
+        decode_worm_object_entry, encode_worm_lock, encode_worm_objects, resolve_worm_lock_replay,
+        sort_and_validate_objects,
     },
     roots::{
         encode_receipt, list_worm_locks_from_snapshot, worm_lock_key, worm_obj_prefix,
@@ -313,16 +313,14 @@ impl WormLockStore {
         let lock_key = worm_lock_key(&record.lock_id);
         if let Some(raw) = self.store.get(&lock_key)? {
             let existing = decode_worm_lock(raw.as_slice())?;
-            if matches_existing_worm_lock(&existing, &record) {
-                return Ok(existing);
+            if let Some((updated, entries)) = resolve_worm_lock_replay(&existing, &record)? {
+                self.commit_kv_ops_replicated(&[
+                    KvOp::Put(&entries[0].0, &entries[0].1),
+                    KvOp::Put(&entries[1].0, &entries[1].1),
+                ])?;
+                return Ok(updated);
             }
-            return Err(Error::Conflict(
-                format!(
-                    "WORM lock '{}' already exists and is immutable",
-                    record.lock_id
-                )
-                .into(),
-            ));
+            return Ok(existing);
         }
 
         let sorted_objects = sort_and_validate_objects(&req.objects)?;
@@ -822,29 +820,65 @@ mod tests {
         let exact_replay = worm.seal_worm_snapshot(&req)?;
         assert_eq!(exact_replay, first);
 
-        // Retry with controller-regenerated timestamp but identical target/retention duration
-        // also succeeds idempotently and preserves the original lock record.
+        // Delayed retry with controller-regenerated later timestamp preserving the same retention
+        // duration monotonically extends and persists the stored lock + pin deadline so all agents
+        // and the controller share the exact same effective `retain_until_ms`.
         let mut shifted_retry = req.clone();
         shifted_retry.sealed_at_ms = 12_500;
         let shifted_replay = worm.seal_worm_snapshot(&shifted_retry)?;
-        assert_eq!(shifted_replay, first);
+        assert_eq!(shifted_replay.sealed_at_ms, 12_500);
+        assert_eq!(shifted_replay.retain_until_ms, 3_612_500);
+        assert_eq!(worm.get_worm_lock("worm-idem-1")?, shifted_replay);
+        let pin_raw = pool
+            .raw_store()
+            .get(&worm_pin_key(base_gen, "worm-idem-1"))?
+            .expect("updated worm pin must remain persisted");
+        assert_eq!(&pin_raw[..8], &12_500u64.to_be_bytes());
+        assert_eq!(&pin_raw[8..], &3_612_500u64.to_be_bytes());
+        // Cannot expire early at the original `t0 + duration` deadline.
+        assert!(matches!(
+            worm.delete_or_expire_worm_lock("worm-idem-1", first.retain_until_ms),
+            Err(Error::Unauthorized)
+        ));
+
+        // A further delayed same-duration retry continues extending monotonically.
+        let mut second_shifted = req.clone();
+        second_shifted.sealed_at_ms = 15_000;
+        let second_replay = worm.seal_worm_snapshot(&second_shifted)?;
+        assert_eq!(second_replay.retain_until_ms, 3_615_000);
+        assert_eq!(worm.get_worm_lock("worm-idem-1")?, second_replay);
+
+        // Replaying an earlier/shorter deadline (even with the same duration) MUST fail closed
+        // with Conflict and never shorten the existing lock.
+        assert!(matches!(
+            worm.seal_worm_snapshot(&req),
+            Err(Error::Conflict(_))
+        ));
+        assert_eq!(worm.get_worm_lock("worm-idem-1")?, second_replay);
 
         // Conflicting retention, target, or sealed_by reusing the same lock_id must fail closed.
-        let mut diff_retain = req.clone();
+        let mut diff_retain = second_shifted.clone();
         diff_retain.retain_secs = 7200;
         assert!(matches!(
             worm.seal_worm_snapshot(&diff_retain),
             Err(Error::Conflict(_))
         ));
 
-        let mut diff_target = req.clone();
+        let mut shorter_retain = second_shifted.clone();
+        shorter_retain.retain_secs = 1800;
+        assert!(matches!(
+            worm.seal_worm_snapshot(&shorter_retain),
+            Err(Error::Conflict(_))
+        ));
+
+        let mut diff_target = second_shifted.clone();
         diff_target.target.reason = "different incident".into();
         assert!(matches!(
             worm.seal_worm_snapshot(&diff_target),
             Err(Error::Conflict(_))
         ));
 
-        let mut diff_actor = req;
+        let mut diff_actor = second_shifted;
         diff_actor.sealed_by = "other-actor".into();
         assert!(matches!(
             worm.seal_worm_snapshot(&diff_actor),

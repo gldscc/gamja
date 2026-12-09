@@ -556,25 +556,33 @@ fn two_agent_worm_seal_retry_succeeds_after_second_agent_catalog_recovery_and_re
     let lock1_before = worm1.get_worm_lock("worm-two-agent-1")?;
     assert!(worm2.list_worm_locks()?.is_empty());
 
-    // Recover agent 2's catalog and retry the exact same controller seal request.
+    // Recover agent 2's catalog and simulate a delayed controller retry (t1 = 12_500 > t0 = 10_000)
+    // with the same lock_id and retention duration (3600s -> retain_until_ms = 3_612_500).
     owner2
         .raw_store()
         .transaction_wait(Duration::from_secs(2), |tx| tx.put(control_key, &original2))?;
-    seal_all(&seal_req)?;
+    let mut delayed_retry = seal_req.clone();
+    delayed_retry.sealed_at_ms = Some(12_500);
+    delayed_retry.retain_until_ms = Some(3_612_500);
+    seal_all(&delayed_retry)?;
 
-    // Replaying with controller-regenerated timestamps preserving the same retention duration
-    // also succeeds idempotently on both agents without mutating the original lock record.
-    let mut shifted_retry = seal_req.clone();
-    shifted_retry.sealed_at_ms = Some(12_500);
-    shifted_retry.retain_until_ms = Some(3_612_500);
-    seal_all(&shifted_retry)?;
-
-    // Both agents now hold the lock and restore ledger.csv, and agent 1's lock is unchanged.
-    assert_eq!(worm1.get_worm_lock("worm-two-agent-1")?, lock1_before);
-    assert_eq!(
-        worm2.get_worm_lock("worm-two-agent-1")?.lock_id,
-        "worm-two-agent-1"
-    );
+    // Both agents now share the EXACT SAME effective deadline (`3_612_500`), matching the
+    // controller's committed retry deadline, and agent 1 was monotonically extended from `t0`.
+    let lock1_after = worm1.get_worm_lock("worm-two-agent-1")?;
+    let lock2_after = worm2.get_worm_lock("worm-two-agent-1")?;
+    assert_eq!(lock1_before.retain_until_ms, 3_610_000);
+    assert_eq!(lock1_after, lock2_after);
+    assert_eq!(lock1_after.sealed_at_ms, 12_500);
+    assert_eq!(lock1_after.retain_until_ms, 3_612_500);
+    // Agent 1 must NOT be able to expire early at `t0 + duration` (3_610_000) or before 3_612_500.
+    assert!(matches!(
+        worm1.delete_or_expire_worm_lock("worm-two-agent-1", lock1_before.retain_until_ms),
+        Err(Error::Unauthorized)
+    ));
+    assert!(matches!(
+        worm1.delete_or_expire_worm_lock("worm-two-agent-1", 3_612_499),
+        Err(Error::Unauthorized)
+    ));
     assert_eq!(
         worm1.restore_from_worm_lock("worm-two-agent-1")?.objects[0].key,
         "ledger.csv"
@@ -584,10 +592,20 @@ fn two_agent_worm_seal_retry_succeeds_after_second_agent_catalog_recovery_and_re
         "ledger.csv"
     );
 
+    // Replaying an earlier/shorter deadline (t0 = 10_000 -> 3_610_000) MUST fail closed on both agents.
+    assert!(matches!(
+        rpc1.handle_worm_seal(&seal_req),
+        Err(Error::Conflict(_))
+    ));
+    assert!(matches!(
+        rpc2.handle_worm_seal(&seal_req),
+        Err(Error::Conflict(_))
+    ));
+
     // Reusing the same lock_id with conflicting parameters must still fail closed with Conflict.
-    let mut conflicting = seal_req;
+    let mut conflicting = delayed_retry;
     conflicting.retain_secs = 7200;
-    conflicting.retain_until_ms = Some(7_210_000);
+    conflicting.retain_until_ms = Some(7_212_500);
     assert!(matches!(
         rpc1.handle_worm_seal(&conflicting),
         Err(Error::Conflict(_))

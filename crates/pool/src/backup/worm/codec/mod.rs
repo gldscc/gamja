@@ -11,7 +11,7 @@ pub(super) use decode::{
 };
 pub(super) use encode::{
     append_manifest_and_pin_writes, build_and_validate_lock_record, encode_worm_lock,
-    encode_worm_objects, matches_existing_worm_lock, sort_and_validate_objects,
+    encode_worm_objects, resolve_worm_lock_replay, sort_and_validate_objects,
 };
 #[cfg(test)]
 use encode::{encode_worm_object_entry, encode_worm_snapshot_header};
