@@ -1,6 +1,5 @@
 //! Store-only two-page metadata coalescing. Public direct Groups remain unbuffered.
 use super::*;
-pub(super) const BYTES: usize = 2 * PAGE_BYTES;
 pub(super) struct MetadataPair {
     pub bytes: Box<AlignedPair>,
     pub device: usize,
@@ -8,7 +7,7 @@ pub(super) struct MetadataPair {
     pub used: usize,
 }
 impl Group {
-    /// Caller holds a Store-lifetime General lease for exactly BYTES payload storage.
+    /// Caller holds a Store-lifetime General lease for [`AlignedPair::BYTES`] payload bytes.
     pub(crate) fn enable_metadata_pair(&mut self) {
         self.staging.metadata_pair = Some(MetadataPair {
             bytes: Box::new(AlignedPair::zeroed()),
@@ -50,6 +49,38 @@ impl Group {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metadata_pair_reserves_payload_bytes_at_exact_budget_threshold() {
+        use crate::{Limits, Store};
+
+        let dir = tempfile::tempdir().unwrap();
+        let payload_bytes = std::mem::size_of::<AlignedPair>();
+        let threshold = Limits::min_memory_bytes() + payload_bytes;
+        for (memory_bytes, expected_charge) in [(threshold - 1, 0), (threshold, payload_bytes)] {
+            let group =
+                Group::create_image(dir.path().join(memory_bytes.to_string()), 16 << 20).unwrap();
+            let store = Store::new(
+                group,
+                Limits {
+                    memory_bytes,
+                    cache_bytes: 0,
+                    max_result_bytes: Limits::min_memory_bytes(),
+                    ..Limits::default()
+                },
+            )
+            .unwrap();
+
+            let group = store.inner.group.lock().unwrap();
+            let staged_bytes = group
+                .staging
+                .metadata_pair
+                .as_ref()
+                .map_or(0, |pair| pair.bytes.len());
+            assert_eq!(staged_bytes, expected_charge, "budget {memory_bytes}");
+            assert_eq!(store.budget_stats().used_bytes, expected_charge);
+        }
+    }
 
     #[test]
     fn metadata_pair_coalesces_rolls_over_respects_min_limits_and_fences_on_faults() {
@@ -154,7 +185,7 @@ mod tests {
                 },
             )
             .unwrap();
-            assert_eq!(store.budget_stats().used_bytes, BYTES);
+            assert_eq!(store.budget_stats().used_bytes, AlignedPair::BYTES);
             store.drain(std::time::Duration::from_secs(1)).unwrap();
             store
                 .maintenance(|session| {
