@@ -197,7 +197,7 @@ mod mtls_tests {
         let (edge_cert, edge_key) = pki.issue(11, PeerRole::Edge, "edge-1");
         let (agent_cert, agent_key) = pki.issue(12, PeerRole::Agent, "agent-1");
 
-        let acceptor = pki::tls::server_http_mtls(
+        let acceptor = pki::tls::cluster_http_mtls(
             srv_cert.as_bytes(),
             srv_key.as_bytes(),
             pki.ca_pem.as_bytes(),
@@ -359,7 +359,7 @@ mod mtls_tests {
         let (srv_cert2, srv_key2) = pki.issue(21, PeerRole::GatewayTable, "gw-table-1");
         let (edge_cert, edge_key) = pki.issue(22, PeerRole::Edge, "edge-1");
 
-        let acceptor1 = pki::tls::server_http_mtls(
+        let acceptor1 = pki::tls::cluster_http_mtls(
             srv_cert1.as_bytes(),
             srv_key1.as_bytes(),
             pki.ca_pem.as_bytes(),
@@ -397,7 +397,7 @@ mod mtls_tests {
         drop(tls1);
 
         // Hot-reload TlsAcceptor with rotated server certificate.
-        let acceptor2 = pki::tls::server_http_mtls(
+        let acceptor2 = pki::tls::cluster_http_mtls(
             srv_cert2.as_bytes(),
             srv_key2.as_bytes(),
             pki.ca_pem.as_bytes(),
@@ -485,7 +485,7 @@ mod mtls_tests {
         let (srv_cert, srv_key) = pki.issue(30, PeerRole::GatewayS3, "gw-s3-sigv4");
         let (edge_cert, edge_key) = pki.issue(31, PeerRole::Edge, "edge-sigv4");
 
-        let acceptor = pki::tls::server_http_mtls(
+        let acceptor = pki::tls::cluster_http_mtls(
             srv_cert.as_bytes(),
             srv_key.as_bytes(),
             pki.ca_pem.as_bytes(),

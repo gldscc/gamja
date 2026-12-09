@@ -7,19 +7,20 @@ use bytes::Bytes;
 use http::{Request, Response};
 use hyper::body::{Body, Incoming};
 use model::Result;
+use pki::tls::ClusterHttpTls;
 use std::{future::Future, net::SocketAddr, sync::Arc};
 use tokio::{net::TcpListener, sync::watch};
-use tokio_rustls::TlsAcceptor;
 use transport::{BootstrapHandle, TlsReloadCallback};
 
-/// Hot-reloadable cluster mTLS acceptor advertising `h2` preferred with `http/1.1` fallback.
-pub type ClusterTlsSlot = Arc<ArcSwap<TlsAcceptor>>;
+/// Hot-reloadable cluster mTLS material: the `h2` + `http/1.1` listener acceptor and the
+/// matching outbound peer connector, swapped together on every leaf rotation.
+pub type ClusterTlsSlot = Arc<ArcSwap<ClusterHttpTls>>;
 
 /// Rotation target that rebuilds the [`ClusterTlsSlot`] whenever `transport` bootstrap renews
 /// the gateway's cluster leaf certificate.
 #[derive(Clone, Default)]
 pub struct ClusterTlsReloader {
-    target: Arc<ArcSwapOption<ArcSwap<TlsAcceptor>>>,
+    target: Arc<ArcSwapOption<ArcSwap<ClusterHttpTls>>>,
 }
 
 impl ClusterTlsReloader {
@@ -28,11 +29,11 @@ impl ClusterTlsReloader {
         Self::default()
     }
 
-    /// Bootstrap rotation callback swapping a freshly built `h2` + `http/1.1` mTLS acceptor.
+    /// Bootstrap rotation callback swapping a freshly built acceptor + connector pair.
     pub fn callback(&self) -> TlsReloadCallback {
         let target = Arc::clone(&self.target);
         Arc::new(move |cert_pem, key_pem, ca_pem| {
-            let next = pki::tls::server_http_mtls(cert_pem, key_pem, ca_pem)?;
+            let next = pki::tls::cluster_http_mtls(cert_pem, key_pem, ca_pem)?;
             if let Some(slot) = target.load().as_ref() {
                 slot.store(Arc::new(next));
             }
@@ -46,8 +47,8 @@ impl ClusterTlsReloader {
         let Some(mat) = handle.pki() else {
             return Ok(None);
         };
-        let acceptor = pki::tls::server_http_mtls(&mat.cert_pem, &mat.key_pem, &mat.ca_pem)?;
-        let slot = Arc::new(ArcSwap::from_pointee(acceptor));
+        let tls = pki::tls::cluster_http_mtls(&mat.cert_pem, &mat.key_pem, &mat.ca_pem)?;
+        let slot = Arc::new(ArcSwap::from_pointee(tls));
         self.target.store(Some(Arc::clone(&slot)));
         Ok(Some(slot))
     }

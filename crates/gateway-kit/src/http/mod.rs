@@ -4,6 +4,8 @@
 
 mod budget;
 #[cfg(feature = "http-mtls")]
+mod client;
+#[cfg(feature = "http-mtls")]
 mod cluster_tls;
 mod h2;
 mod server;
@@ -12,6 +14,8 @@ pub use budget::{
     BodyBudgetGuard, BodyByteBudget, BodyCollectError, BodyReadError, BudgetedBody,
     collect_budgeted_body, parse_content_length,
 };
+#[cfg(feature = "http-mtls")]
+pub use client::{ClusterHttpClient, ClusterHttpClientConfig};
 #[cfg(feature = "http-mtls")]
 pub use cluster_tls::{ClusterTlsReloader, ClusterTlsSlot, serve_api_http};
 pub use h2::{Http2Tuning, build_http1_builder, build_http2_builder, normalize_h2_authority_host};

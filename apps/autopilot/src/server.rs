@@ -4,7 +4,6 @@ use crate::service::{
     ApproveRequest, AskRequest, AutopilotMetrics, AutopilotService, DecideRequest, RejectRequest,
     SetModeRequest, TicketIngestPayload,
 };
-use arc_swap::ArcSwap;
 use bytes::Bytes;
 use contracts::{controller::PeerRole, validation::validate_segment_id};
 use gateway_kit::http::{HttpServerConfig, serve_http_mtls};
@@ -14,7 +13,6 @@ use model::{Error, Result};
 use pki::PeerPrincipal;
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
-use tokio_rustls::TlsAcceptor;
 use transport::{
     BoxHttpBody, MetricsServerHandle,
     http_json::{gateway_error_response, text_response},
@@ -54,7 +52,7 @@ impl AutopilotHttpServer {
 pub async fn start_api_server(
     bind: SocketAddr,
     service: Arc<AutopilotService>,
-    tls_slot: Arc<ArcSwap<TlsAcceptor>>,
+    tls_slot: gateway_kit::http::ClusterTlsSlot,
     drain_timeout: Duration,
 ) -> Result<AutopilotHttpServer> {
     let listener = TcpListener::bind(bind).await.map_err(Error::backend)?;

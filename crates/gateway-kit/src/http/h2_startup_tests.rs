@@ -305,12 +305,8 @@ mod tls_h2_startup_tests {
         }
     }
 
-    fn dual_alpn_tls(
-        pki: &TestPki,
-        srv_cert: &str,
-        srv_key: &str,
-    ) -> Arc<ArcSwap<tokio_rustls::TlsAcceptor>> {
-        let acceptor = pki::tls::server_http_mtls(
+    fn dual_alpn_tls(pki: &TestPki, srv_cert: &str, srv_key: &str) -> crate::http::ClusterTlsSlot {
+        let acceptor = pki::tls::cluster_http_mtls(
             srv_cert.as_bytes(),
             srv_key.as_bytes(),
             pki.ca_pem.as_bytes(),

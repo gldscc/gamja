@@ -405,7 +405,7 @@ fn select_tls_protocol(alpn: Option<&[u8]>) -> Option<ConnectionProtocol> {
 #[cfg(feature = "http-mtls")]
 async fn serve_http_mtls_inner<H, Fut, B>(
     listener: TcpListener,
-    tls: Arc<arc_swap::ArcSwap<tokio_rustls::TlsAcceptor>>,
+    tls: super::ClusterTlsSlot,
     config: HttpServerConfig,
     stopping: watch::Receiver<bool>,
     handler: H,
@@ -430,7 +430,7 @@ where
             let tls = Arc::clone(&tls);
             let cfg = Arc::clone(&config);
             async move {
-                let acceptor = tls.load_full();
+                let acceptor = tls.load().acceptor.clone();
                 let tls_stream = tokio::select! {
                     biased;
                     _ = transport::wait_for_shutdown_signal(&mut conn_stop) => return,
@@ -487,14 +487,14 @@ where
 }
 
 /// Serve hardened HTTP/2 (`h2`) + HTTP/1.1 (`http/1.1`) over hot-reloadable cluster mTLS
-/// (`Arc<ArcSwap<TlsAcceptor>>`), pinning the HTTP parser to the negotiated TLS ALPN,
+/// ([`super::ClusterTlsSlot`]), pinning the HTTP parser to the negotiated TLS ALPN,
 /// extracting verified SPIFFE [`pki::PeerPrincipal`] into request extensions, enforcing
 /// `config.allowed_roles` fail-closed (`403 Forbidden`), normalizing HTTP/2 `:authority` ->
 /// `Host` (`400 Bad Request` on mismatch/duplicate), and draining gracefully on shutdown.
 #[cfg(feature = "http-mtls")]
 pub async fn serve_http_mtls<H, Fut, B>(
     listener: TcpListener,
-    tls: Arc<arc_swap::ArcSwap<tokio_rustls::TlsAcceptor>>,
+    tls: super::ClusterTlsSlot,
     config: HttpServerConfig,
     stopping: watch::Receiver<bool>,
     handler: H,
