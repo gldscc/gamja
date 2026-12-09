@@ -938,3 +938,211 @@ fn ordinary_conflict_error_still_records_dlq_and_retry_count() -> Result<()> {
     assert_eq!(dlq_final[0].retry_count, 1);
     Ok(())
 }
+
+#[test]
+fn auto_rag_dlq_failure_reopen_and_successful_replay_indexes_vectors_and_rejects_oversized_events()
+-> Result<()> {
+    use contracts::auto_rag::{
+        AutoRagEventKind, AutoRagObjectEvent, MAX_AUTO_RAG_OBJECT_BYTES, MAX_AUTO_RAG_SOURCE_CHUNKS,
+    };
+
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("rag-dlq-reopen-replay.img");
+    let pid = "pol-dlq-replay-e2e";
+    let pol = mk_pol(
+        pid,
+        "kb",
+        "guides/",
+        "rag_dlq_replay_tbl",
+        64,
+        8,
+        Some(EmbedEndpointConfig {
+            endpoint_url: "https://embed.example.com/v1/embeddings".into(),
+            model: "bge-m3".into(),
+            api_key: None,
+            dimensions: 4,
+            allow_local_loopback: false,
+        }),
+    );
+    let table_id = TableId(871);
+
+    // 1. Failing embedder: reject oversized unreplayable events fail-closed at admission,
+    //    and durably persist accepted Put events (payload + source_chunks) with oversized metadata.
+    {
+        let store = crate::test_support::open_store(&img);
+        let engine = crate::engine::TableEngine::new_for_test(Arc::clone(&store));
+        ensure_rag_table(&engine, table_id, &pol)?;
+        let failing = AutoRagWorker::new(engine.clone(), Arc::new(MockEmbedder::new(4, true)));
+        failing.upsert_policy(&pol)?;
+
+        // Oversized payload and oversized source_chunks must fail closed before DLQ admission.
+        let oversized_payload_evt = AutoRagObjectEvent {
+            event_id: "evt-oversized-payload".into(),
+            kind: AutoRagEventKind::Put,
+            bucket: "kb".into(),
+            object_key: "guides/too-big.md".into(),
+            etag: None,
+            content_type: Some("text/markdown".into()),
+            timestamp_ms: 1_700_000_090_000,
+            payload: Some(vec![0u8; MAX_AUTO_RAG_OBJECT_BYTES as usize + 1]),
+            source_chunks: None,
+        };
+        assert!(matches!(
+            failing.process_event_for_policy(&pol, &oversized_payload_evt),
+            Err(Error::InvalidArgument(_))
+        ));
+
+        let oversized_chunks_evt = AutoRagObjectEvent {
+            event_id: "evt-oversized-chunks".into(),
+            kind: AutoRagEventKind::Put,
+            bucket: "kb".into(),
+            object_key: "guides/too-many-chunks.md".into(),
+            etag: None,
+            content_type: Some("text/markdown".into()),
+            timestamp_ms: 1_700_000_090_001,
+            payload: None,
+            source_chunks: Some(vec![Vec::new(); MAX_AUTO_RAG_SOURCE_CHUNKS + 1]),
+        };
+        assert!(matches!(
+            failing.process_event_for_policy(&pol, &oversized_chunks_evt),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(failing.list_dlq(Some(pid))?.is_empty());
+
+        // Accepted Put event 1: slab-spilled (>4 KiB) payload + oversized non-essential metadata.
+        let oversized_ct = format!("text/markdown; note={}", "x".repeat(900));
+        let oversized_etag = "e".repeat(1200);
+        let slab_payload = format!(
+            "# Durable DLQ Replay Guide\n\n{}\n",
+            "Gamja storage-native Auto-RAG preserves replayable payloads across restarts. "
+                .repeat(80)
+        )
+        .into_bytes();
+        assert!(slab_payload.len() > 4096);
+        let payload_evt = AutoRagObjectEvent {
+            event_id: "evt-dlq-payload".into(),
+            kind: AutoRagEventKind::Put,
+            bucket: "kb".into(),
+            object_key: "guides/payload-replay.md".into(),
+            etag: Some(oversized_etag),
+            content_type: Some(oversized_ct.clone()),
+            timestamp_ms: 1_700_000_090_100,
+            payload: Some(slab_payload),
+            source_chunks: None,
+        };
+        let out1 = failing
+            .process_event_for_policy(&pol, &payload_evt)?
+            .expect("payload event matched policy");
+        assert!(!out1.succeeded && out1.dlq_entry_id.is_some());
+
+        // Accepted Put event 2: pre-chunked source_chunks + oversized content_type.
+        let chunks_evt = AutoRagObjectEvent {
+            event_id: "evt-dlq-chunks".into(),
+            kind: AutoRagEventKind::Put,
+            bucket: "kb".into(),
+            object_key: "guides/chunks-replay.md".into(),
+            etag: Some("etag-chunks-1".into()),
+            content_type: Some(oversized_ct),
+            timestamp_ms: 1_700_000_090_200,
+            payload: None,
+            source_chunks: Some(vec![
+                b"# Prechunked Alpha\nVector replay check alpha.".to_vec(),
+                b"## Prechunked Beta\nVector replay check beta.".to_vec(),
+            ]),
+        };
+        let out2 = failing
+            .process_event_for_policy(&pol, &chunks_evt)?
+            .expect("chunks event matched policy");
+        assert!(!out2.succeeded && out2.dlq_entry_id.is_some());
+
+        assert_eq!(failing.list_dlq(Some(pid))?.len(), 2);
+        assert_eq!(failing.stats(pid)?.dlq_count, 2);
+
+        let mut before_q = hybrid_req(table_id, 10);
+        before_q.sparse_index = Some("rag_bm25".into());
+        before_q.text_query = Some("replay".into());
+        before_q.consistent_read = true;
+        assert!(engine.hybrid_query(&before_q)?.items.is_empty());
+    }
+
+    // 2. Reopen from disk: both DLQ entries survive and replay cleanly with a healthy embedder,
+    //    producing indexed rows and dense vectors in the target table.
+    {
+        let store = crate::test_support::open_store(&img);
+        let engine = crate::engine::TableEngine::new_for_test(Arc::clone(&store));
+        let healthy = AutoRagWorker::new(engine.clone(), Arc::new(MockEmbedder::new(4, false)));
+
+        let dlq_before = healthy.list_dlq(Some(pid))?;
+        assert_eq!(dlq_before.len(), 2);
+        assert_eq!(healthy.stats(pid)?.dlq_count, 2);
+
+        let report = healthy.replay_dlq(Some(pid), 16)?;
+        assert_eq!(
+            (report.attempted, report.recovered, report.still_failing),
+            (2, 2, 0)
+        );
+        assert!(healthy.list_dlq(Some(pid))?.is_empty());
+        let st = healthy.stats(pid)?;
+        assert_eq!(st.dlq_count, 0);
+        assert_eq!(st.indexed_objects, 2);
+        assert!(st.indexed_chunks >= 2);
+        assert!(st.last_error.is_none());
+
+        // Verify BM25 indexed rows for both replayed documents.
+        let mut bm25_payload = hybrid_req(table_id, 10);
+        bm25_payload.sparse_index = Some("rag_bm25".into());
+        bm25_payload.text_query = Some("preserves replayable payloads".into());
+        bm25_payload.consistent_read = true;
+        let payload_hits = engine.hybrid_query(&bm25_payload)?;
+        assert!(
+            payload_hits
+                .items
+                .iter()
+                .any(|h| h.key.pk == KeyScalar::String("rag#kb#guides/payload-replay.md".into()))
+        );
+
+        let mut bm25_chunks = hybrid_req(table_id, 10);
+        bm25_chunks.sparse_index = Some("rag_bm25".into());
+        bm25_chunks.text_query = Some("Prechunked Beta".into());
+        bm25_chunks.consistent_read = true;
+        let chunk_hits = engine.hybrid_query(&bm25_chunks)?;
+        assert!(
+            chunk_hits
+                .items
+                .iter()
+                .any(|h| h.key.pk == KeyScalar::String("rag#kb#guides/chunks-replay.md".into()))
+        );
+
+        // Verify dense vectors were indexed into the vector index for both documents.
+        let mut vec_q = hybrid_req(table_id, 20);
+        vec_q.dense_index = Some("rag_vec".into());
+        vec_q.dense_vector = Some(vec![0.5, 0.5, 0.5, 0.5]);
+        vec_q.consistent_read = true;
+        let vec_hits = engine.hybrid_query(&vec_q)?;
+        assert!(
+            vec_hits
+                .items
+                .iter()
+                .any(|h| h.key.pk == KeyScalar::String("rag#kb#guides/payload-replay.md".into()))
+        );
+        assert!(
+            vec_hits
+                .items
+                .iter()
+                .any(|h| h.key.pk == KeyScalar::String("rag#kb#guides/chunks-replay.md".into()))
+        );
+    }
+
+    // 3. Reopen again after replay: cleared DLQ and indexed vectors remain durable on disk.
+    let store = crate::test_support::open_store(&img);
+    let engine = crate::engine::TableEngine::new_for_test(store);
+    let worker = AutoRagWorker::zero_egress(engine.clone());
+    assert!(worker.list_dlq(Some(pid))?.is_empty());
+    assert_eq!(worker.stats(pid)?.indexed_objects, 2);
+    let mut vec_q = hybrid_req(table_id, 20);
+    vec_q.dense_index = Some("rag_vec".into());
+    vec_q.dense_vector = Some(vec![0.5, 0.5, 0.5, 0.5]);
+    vec_q.consistent_read = true;
+    assert!(engine.hybrid_query(&vec_q)?.items.len() >= 2);
+    Ok(())
+}

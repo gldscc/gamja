@@ -1,7 +1,9 @@
 #![forbid(unsafe_code)]
 //! Auto-RAG runtime statistics, document chunk tracking, DLQ entries, and object event contracts.
 
-use super::{AutoRagPolicy, validate_rag_id};
+use super::{
+    AutoRagPolicy, MAX_AUTO_RAG_OBJECT_BYTES, MAX_AUTO_RAG_SOURCE_CHUNKS, validate_rag_id,
+};
 #[cfg(feature = "control")]
 use crate::events::CloudEvent;
 use crate::validation::{validate_bucket_name, validate_object_key};
@@ -180,11 +182,35 @@ impl AutoRagObjectEvent {
         Ok(out)
     }
 
-    /// Validate event fields.
+    /// Validate event fields against the canonical Auto-RAG admission and DLQ codec limits.
     pub fn validate(&self) -> Result<()> {
         validate_rag_id(&self.event_id, "invalid Auto-RAG event_id")?;
         validate_bucket_name(&self.bucket)?;
         validate_object_key(&self.object_key)?;
+        if let Some(payload) = &self.payload
+            && (payload.len() as u64) > MAX_AUTO_RAG_OBJECT_BYTES
+        {
+            return Err(Error::InvalidArgument(
+                "Auto-RAG event payload exceeds MAX_AUTO_RAG_OBJECT_BYTES".into(),
+            ));
+        }
+        if let Some(chunks) = &self.source_chunks {
+            if chunks.len() > MAX_AUTO_RAG_SOURCE_CHUNKS {
+                return Err(Error::InvalidArgument(
+                    "Auto-RAG event source_chunks exceeds MAX_AUTO_RAG_SOURCE_CHUNKS".into(),
+                ));
+            }
+            let mut total_bytes = 0u64;
+            for chunk in chunks {
+                total_bytes = total_bytes.saturating_add(chunk.len() as u64);
+                if total_bytes > MAX_AUTO_RAG_OBJECT_BYTES {
+                    return Err(Error::InvalidArgument(
+                        "Auto-RAG event source_chunks total size exceeds MAX_AUTO_RAG_OBJECT_BYTES"
+                            .into(),
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 }

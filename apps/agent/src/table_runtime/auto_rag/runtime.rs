@@ -64,18 +64,23 @@ pub struct AutoRagQueueStats {
     pub queue_len: usize,
 }
 
-#[derive(Clone)]
 struct QueuedAutoRagItem {
-    event: CloudEvent,
-    payload: Option<Vec<u8>>,
+    event: AutoRagObjectEvent,
     dataset_hint: Option<DatasetId>,
+    pending: Option<PendingPolicies>,
+}
+
+#[derive(Default)]
+struct PendingPolicies {
+    ids: VecDeque<String>,
+    max_object_bytes: u64,
 }
 
 /// Agent-hosted P2 Auto-RAG coordinator wrapping `table::auto_rag::AutoRagWorker`.
 pub struct AutoRagRuntime {
     engine: TableEngine,
     queue_capacity: usize,
-    queue: Mutex<VecDeque<QueuedAutoRagItem>>,
+    queue: Mutex<VecDeque<Arc<Mutex<QueuedAutoRagItem>>>>,
     wake_signal: ShutdownSignal,
     reader: ArcSwapOption<Arc<dyn AutoRagObjectReader>>,
     table_target: ArcSwapOption<Arc<dyn AutoRagTableTarget>>,
@@ -333,18 +338,20 @@ impl AutoRagRuntime {
 
     /// Non-blocking enqueue onto the bounded P2 Auto-RAG queue (`Ok(false)` when full).
     pub fn enqueue_cloud_event(&self, event: CloudEvent, payload: Option<Vec<u8>>) -> Result<bool> {
-        event.validate()?;
-        let _ = AutoRagEventKind::from_event_type(&event.event_type)?;
         let dataset_hint = event
             .data
             .get("dataset_id")
             .and_then(|v| v.as_u64())
             .filter(|&id| id != 0)
             .map(DatasetId);
+        let mut event = AutoRagObjectEvent::from_cloud_event(&event, payload)?;
+        if event.kind == AutoRagEventKind::Delete {
+            event.payload = None;
+        }
         let item = QueuedAutoRagItem {
             event,
-            payload,
             dataset_hint,
+            pending: None,
         };
         let enqueued = self.try_push_queue(item);
         if enqueued {
@@ -361,47 +368,28 @@ impl AutoRagRuntime {
         if guard.len() >= self.queue_capacity {
             return false;
         }
-        guard.push_back(item);
+        guard.push_back(Arc::new(Mutex::new(item)));
         true
-    }
-
-    fn pop_batch(&self, max_items: usize) -> Vec<QueuedAutoRagItem> {
-        let mut batch = Vec::new();
-        let mut guard = self.queue.lock();
-        for _ in 0..max_items {
-            let Some(item) = guard.pop_front() else {
-                break;
-            };
-            batch.push(item);
-        }
-        batch
     }
 
     /// Drain up to `limit` queued events under `io::Class::Background` (P2).
     pub fn step_once(&self, limit: usize) -> Result<usize> {
-        let batch = self.pop_batch(limit.max(1));
-        if batch.is_empty() {
-            return Ok(0);
-        }
-
         let _guard = self.process_lock.lock();
-        let mut processed = 0usize;
-        for item in batch {
-            match self.process_item_locked(&item.event, item.payload, item.dataset_hint) {
-                Ok(outcomes) => {
-                    processed = processed.saturating_add(1);
-                    self.processed_events_total.fetch_add(1, Ordering::Relaxed);
-                    let failed = outcomes.iter().filter(|o| !o.succeeded).count() as u64;
-                    if failed > 0 {
-                        self.failed_events_total
-                            .fetch_add(failed, Ordering::Relaxed);
-                    }
-                }
-                Err(err) => {
-                    self.failed_events_total.fetch_add(1, Ordering::Relaxed);
-                    return Err(err);
-                }
+        let count = self.queue.lock().len().min(limit.max(1));
+        let mut processed = 0;
+        while processed < count {
+            // Keep the head in the queue until it completes, including in the capacity
+            // check. Producers can append while the worker performs I/O.
+            let Some(item) = self.queue.lock().front().cloned() else {
+                break;
+            };
+            if let Err(err) = self.process_item_locked(&mut item.lock()) {
+                self.failed_events_total.fetch_add(1, Ordering::Relaxed);
+                return Err(err);
             }
+            self.queue.lock().pop_front();
+            self.processed_events_total.fetch_add(1, Ordering::Relaxed);
+            processed += 1;
         }
         Ok(processed)
     }
@@ -429,66 +417,48 @@ impl AutoRagRuntime {
         }
     }
 
-    fn resolve_event_payload(
-        &self,
-        meta_evt: &AutoRagObjectEvent,
-        inline_payload: Option<Vec<u8>>,
-        dataset_hint: Option<DatasetId>,
-        matching: &[AutoRagPolicy],
-    ) -> Option<Vec<u8>> {
-        match (meta_evt.kind, inline_payload) {
-            (AutoRagEventKind::Put, Some(bytes)) => Some(bytes),
-            (AutoRagEventKind::Put, None) => {
-                let max_bytes = matching
-                    .iter()
-                    .map(|p| p.max_object_bytes)
-                    .max()
-                    .unwrap_or(contracts::auto_rag::MAX_AUTO_RAG_OBJECT_BYTES);
-                let reader = self.reader.load();
-                reader.as_deref().and_then(|r| {
-                    r.read_object(
-                        &meta_evt.bucket,
-                        &meta_evt.object_key,
-                        dataset_hint,
-                        max_bytes,
-                    )
-                    .ok()
-                })
-            }
-            (AutoRagEventKind::Delete, _) => None,
-        }
-    }
-
-    fn process_item_locked(
-        &self,
-        event: &CloudEvent,
-        inline_payload: Option<Vec<u8>>,
-        dataset_hint: Option<DatasetId>,
-    ) -> Result<Vec<AutoRagProcessOutcome>> {
+    fn process_item_locked(&self, item: &mut QueuedAutoRagItem) -> Result<()> {
         io::with_class(io::Class::Background, || {
-            let meta_evt = AutoRagObjectEvent::from_cloud_event(event, None)?;
-            let policies = self.zero_egress_worker().list_policies()?;
-            let matching: Vec<AutoRagPolicy> = policies
-                .into_iter()
-                .filter(|p| p.matches_object(&meta_evt.bucket, &meta_evt.object_key))
-                .collect();
-            if matching.is_empty() {
-                return Ok(Vec::new());
-            }
-
-            let resolved_payload =
-                self.resolve_event_payload(&meta_evt, inline_payload, dataset_hint, &matching);
-            let full_evt = AutoRagObjectEvent::from_cloud_event(event, resolved_payload)?;
-
-            let mut outcomes = Vec::with_capacity(matching.len());
-            for policy in &matching {
-                if let Some(outcome) =
-                    self.process_policy_event_locked(&policy.policy_id, &full_evt)?
-                {
-                    outcomes.push(outcome);
+            let event = &mut item.event;
+            let pending = match &mut item.pending {
+                Some(pending) => pending,
+                slot @ None => {
+                    let mut pending = PendingPolicies::default();
+                    for policy in self.zero_egress_worker().list_policies()? {
+                        if policy.matches_object(&event.bucket, &event.object_key) {
+                            pending.max_object_bytes =
+                                pending.max_object_bytes.max(policy.max_object_bytes);
+                            pending.ids.push_back(policy.policy_id);
+                        }
+                    }
+                    slot.insert(pending)
                 }
+            };
+            if event.kind == AutoRagEventKind::Put
+                && event.payload.is_none()
+                && !pending.ids.is_empty()
+                && let Some(reader) = self.reader.load().as_deref()
+            {
+                event.payload = reader
+                    .read_object(
+                        &event.bucket,
+                        &event.object_key,
+                        item.dataset_hint,
+                        pending.max_object_bytes,
+                    )
+                    .ok();
             }
-            Ok(outcomes)
+
+            while let Some(policy_id) = pending.ids.front() {
+                if let Some(outcome) = self.process_policy_event_locked(policy_id, event)?
+                    && !outcome.succeeded
+                {
+                    self.failed_events_total.fetch_add(1, Ordering::Relaxed);
+                }
+                // A retry only visits unfinished policies. Failed outcomes are durably in DLQ.
+                pending.ids.pop_front();
+            }
+            Ok(())
         })
     }
 

@@ -33,8 +33,11 @@ pub const DEFAULT_CHUNK_TOKENS: usize = 512;
 /// Default overlap between adjacent text chunks in approximate tokens.
 pub const DEFAULT_OVERLAP: usize = 64;
 
-/// Maximum object payload byte size accepted by an Auto-RAG policy (`256 MiB`).
+/// Maximum object payload byte size accepted by an Auto-RAG policy, event, and DLQ record (`256 MiB`).
 pub const MAX_AUTO_RAG_OBJECT_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Maximum pre-chunked `source_chunks` count accepted by an Auto-RAG event and DLQ record.
+pub const MAX_AUTO_RAG_SOURCE_CHUNKS: usize = 1_000_000;
 
 /// Default object payload cap (`16 MiB`).
 pub const DEFAULT_MAX_BYTES: u64 = 16 * 1024 * 1024;

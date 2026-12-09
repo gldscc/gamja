@@ -33,6 +33,20 @@ const MAX_ETAG_BYTES: usize = 1024;
 const MAX_ERROR_BYTES: usize = 64 * 1024;
 const MAX_PREALLOC: usize = 4096;
 
+/// Safe upper bound for persisted Auto-RAG error summaries so both DLQ records
+/// and inline `AutoRagStats` records always fit well inside `MAX_VALUE_BYTES` (64 KiB).
+pub const MAX_BOUNDED_ERROR_BYTES: usize = 4096;
+
+/// Bound an Auto-RAG failure message to [`MAX_BOUNDED_ERROR_BYTES`] at a UTF-8 char boundary.
+pub fn bound_dlq_error(message: &str) -> String {
+    const SUFFIX: &str = "...[truncated]";
+    if message.len() <= MAX_BOUNDED_ERROR_BYTES {
+        return message.to_owned();
+    }
+    model::text::truncate_utf8_with_suffix(message, MAX_BOUNDED_ERROR_BYTES - SUFFIX.len(), SUFFIX)
+        .0
+}
+
 fn read_usize_u32(reader: &mut BinaryReader<'_>, field: &'static str) -> Result<usize> {
     let raw = reader.read_u32(ENDIAN)?;
     usize::try_from(raw).map_err(|_| {
@@ -250,5 +264,129 @@ mod tests {
             delete_rec
         );
         Ok(())
+    }
+
+    #[test]
+    fn bounded_dlq_record_truncates_oversized_metadata_and_roundtrips() -> Result<()> {
+        let ct_prefix = "text/markdown; note=";
+        let oversized_ct = format!("{ct_prefix}{}", "é".repeat(400));
+        assert!(oversized_ct.len() > MAX_MODEL_OR_TYPE_BYTES);
+
+        let oversized_etag = "é".repeat(700);
+        assert!(oversized_etag.len() > MAX_ETAG_BYTES);
+
+        let oversized_err = "é".repeat(3000);
+        assert!(oversized_err.len() > MAX_BOUNDED_ERROR_BYTES);
+
+        let rec = AutoRagDlqRecord::bounded(
+            AutoRagDlqEntry {
+                entry_id: "dlq-1700000009000-000001".into(),
+                policy_id: "docs-hybrid".into(),
+                event_type: "put".into(),
+                bucket: "knowledge-base".into(),
+                object_key: "guides/oversized.md".into(),
+                error: oversized_err,
+                retry_count: 0,
+                failed_at_ms: 1_700_000_009_000,
+            },
+            AutoRagObjectEvent {
+                event_id: "evt-oversized".into(),
+                kind: AutoRagEventKind::Put,
+                bucket: "knowledge-base".into(),
+                object_key: "guides/oversized.md".into(),
+                etag: Some(oversized_etag),
+                content_type: Some(oversized_ct),
+                timestamp_ms: 1_700_000_009_000,
+                payload: Some(b"# Replayable body".to_vec()),
+                source_chunks: Some(vec![b"chunk-a".to_vec(), b"chunk-b".to_vec()]),
+            },
+        )?;
+
+        let ct = rec.event.content_type.as_deref().unwrap();
+        assert!(ct.len() <= MAX_MODEL_OR_TYPE_BYTES);
+        assert!(ct.starts_with(ct_prefix));
+        assert!(rec.event.etag.as_deref().unwrap().len() <= MAX_ETAG_BYTES);
+        assert!(rec.entry.error.len() <= MAX_BOUNDED_ERROR_BYTES);
+        assert!(rec.entry.error.ends_with("...[truncated]"));
+        assert_eq!(rec.entry.bucket, "knowledge-base");
+        assert_eq!(rec.entry.object_key, "guides/oversized.md");
+        assert_eq!(
+            rec.event.payload.as_deref(),
+            Some(b"# Replayable body".as_slice())
+        );
+        assert_eq!(
+            rec.event.source_chunks.as_deref(),
+            Some(&[b"chunk-a".to_vec(), b"chunk-b".to_vec()][..])
+        );
+
+        let decoded = decode_dlq_record(&encode_dlq_record(&rec)?)?;
+        assert_eq!(decoded, rec);
+        Ok(())
+    }
+
+    #[test]
+    fn event_validation_and_bounded_dlq_share_ssot_limits_and_fail_closed() {
+        use crate::auto_rag::{MAX_AUTO_RAG_OBJECT_BYTES, MAX_AUTO_RAG_SOURCE_CHUNKS};
+
+        let mk_entry = || AutoRagDlqEntry {
+            entry_id: "dlq-1700000010000-000001".into(),
+            policy_id: "docs-hybrid".into(),
+            event_type: "put".into(),
+            bucket: "knowledge-base".into(),
+            object_key: "guides/huge.md".into(),
+            error: "upstream 503".into(),
+            retry_count: 0,
+            failed_at_ms: 1_700_000_010_000,
+        };
+        let mk_event =
+            |payload: Option<Vec<u8>>, source_chunks: Option<Vec<Vec<u8>>>| AutoRagObjectEvent {
+                event_id: "evt-huge".into(),
+                kind: AutoRagEventKind::Put,
+                bucket: "knowledge-base".into(),
+                object_key: "guides/huge.md".into(),
+                etag: None,
+                content_type: Some("text/plain".into()),
+                timestamp_ms: 1_700_000_010_000,
+                payload,
+                source_chunks,
+            };
+
+        let oversized_payload = mk_event(
+            Some(vec![0u8; MAX_AUTO_RAG_OBJECT_BYTES as usize + 1]),
+            None,
+        );
+        assert!(matches!(
+            oversized_payload.validate(),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            AutoRagDlqRecord::bounded(mk_entry(), oversized_payload),
+            Err(Error::InvalidArgument(_))
+        ));
+
+        let oversized_chunk_count =
+            mk_event(None, Some(vec![Vec::new(); MAX_AUTO_RAG_SOURCE_CHUNKS + 1]));
+        assert!(matches!(
+            oversized_chunk_count.validate(),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            AutoRagDlqRecord::bounded(mk_entry(), oversized_chunk_count),
+            Err(Error::InvalidArgument(_))
+        ));
+
+        let half_plus_one = (MAX_AUTO_RAG_OBJECT_BYTES as usize / 2) + 1;
+        let oversized_chunks_total = mk_event(
+            None,
+            Some(vec![vec![0u8; half_plus_one], vec![0u8; half_plus_one]]),
+        );
+        assert!(matches!(
+            oversized_chunks_total.validate(),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            AutoRagDlqRecord::bounded(mk_entry(), oversized_chunks_total),
+            Err(Error::InvalidArgument(_))
+        ));
     }
 }
