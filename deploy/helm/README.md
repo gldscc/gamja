@@ -31,6 +31,8 @@ Install the control plane (`gamja-controller`, `:7443` mTLS) in a separate names
 
 The Function container uses `bwrap --unshare-user`. The node and container runtime must permit unprivileged user namespaces, setup of a private network namespace, and a fresh procfs mount. On AppArmor-enabled nodes, load the distribution's Bubblewrap user-namespace profile where required. Verify a real invocation on the target runtime before routing tenant workloads. If namespace setup fails, the gateway fails closed and records a bounded launcher diagnostic in its logs.
 
+Chunked Function create and code update requests reserve their configured `max_body_bytes` from the gateway's shared body budget while being read. For an authorized S3-backed request, the gateway releases the raw JSON and retains a reservation based on the received body size for the parsed request. The S3 code download reserves up to 50 MiB from the same budget. Concurrent requests and downloads can receive HTTP 429 when the budget is exhausted.
+
 ## 2. Storage Retention and Elastic Memory Sizing
 
 - **Raw Block default**: When `storage.volumeMode: Block`, the chart provisions a single self-contained raw-block PVC (`ReadWriteOncePod`, `helm.sh/resource-policy: keep`) with embedded approval journal, overlay WAL, and slab shard regions. For regular filesystem PVCs, use [`profiles/filesystem.yaml`](profiles/filesystem.yaml).
