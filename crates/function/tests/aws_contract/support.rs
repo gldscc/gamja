@@ -12,12 +12,13 @@ use function::{
     ports::{
         AsyncInvocationDelivery, AsyncInvocationQueue, CleanupIntent, CodeBundleStore,
         EsmLeaseRequest, EsmListQuery, EventSourceMappingStore, FunctionMetadataStore,
-        FunctionRuntime, InvocationOutcome, InvocationRequest, Page, RuntimePolicyConfig,
-        StoredBundleMeta,
+        FunctionPolicyStore, FunctionRuntime, InvocationOutcome, InvocationRequest, Page,
+        RuntimePolicyConfig, StoredBundleMeta,
     },
     record::{
         AliasRecord, AsyncInvocationEnvelope, CodeUpdate, ConfigurationUpdate,
-        EventInvokeConfigRecord, FunctionRecord, FunctionVersionRecord, VersionPublish, VersionRef,
+        EventInvokeConfigRecord, FunctionPolicyRecord, FunctionRecord, FunctionVersionRecord,
+        VersionPublish, VersionRef,
     },
 };
 use http::{HeaderMap, HeaderName, HeaderValue, Method};
@@ -39,6 +40,7 @@ pub struct Tables {
     pub aliases: BTreeMap<(FunctionKey, String), AliasRecord>,
     pub event_invoke_configs: BTreeMap<(FunctionKey, String), EventInvokeConfigRecord>,
     pub event_source_mappings: BTreeMap<(String, String), (EventSourceMappingRecord, EsmLease)>,
+    pub policies: BTreeMap<(FunctionKey, String), FunctionPolicyRecord>,
     /// Number of upcoming function commits that lose a race to a concurrent configuration change.
     pub lose_races: usize,
     /// Commit the next code update, then report an ambiguous failure.
@@ -303,6 +305,69 @@ impl EventSourceMappingStore for MemMetadata {
 }
 
 #[async_trait]
+impl FunctionPolicyStore for MemMetadata {
+    async fn get_function_policy(
+        &self,
+        namespace: &str,
+        function_name: &str,
+        qualifier: &str,
+    ) -> FunctionResult<Option<FunctionPolicyRecord>> {
+        Ok(self
+            .0
+            .lock()
+            .policies
+            .get(&(key(namespace, function_name), qualifier.to_owned()))
+            .cloned())
+    }
+
+    async fn put_function_policy(
+        &self,
+        record: FunctionPolicyRecord,
+        expected_revision_id: Option<&str>,
+    ) -> FunctionResult<FunctionPolicyRecord> {
+        let mut tables = self.0.lock();
+        let fk = key(&record.namespace, &record.function_name);
+        if !tables.functions.contains_key(&fk) {
+            return Err(missing("Function"));
+        }
+        let pk = (fk, record.qualifier.clone());
+        match (expected_revision_id, tables.policies.get(&pk)) {
+            (Some(expected), Some(existing)) => existing.check_revision(expected)?,
+            (Some(expected), None) => {
+                return Err(FunctionError::PreconditionFailed(format!(
+                    "The RevisionId provided ({expected}) does not match the latest RevisionId."
+                )));
+            }
+            (None, Some(existing)) => {
+                return Err(FunctionError::PreconditionFailed(format!(
+                    "A policy already exists with RevisionId ({}); expected no existing policy.",
+                    existing.revision_id
+                )));
+            }
+            (None, None) => {}
+        }
+        tables.policies.insert(pk, record.clone());
+        Ok(record)
+    }
+
+    async fn delete_function_policy(
+        &self,
+        namespace: &str,
+        function_name: &str,
+        qualifier: &str,
+        expected_revision_id: &str,
+    ) -> FunctionResult<()> {
+        let mut tables = self.0.lock();
+        let fk = key(namespace, function_name);
+        let pk = (fk, qualifier.to_owned());
+        let existing = tables.policies.get(&pk).ok_or_else(|| missing("Policy"))?;
+        existing.check_revision(expected_revision_id)?;
+        tables.policies.remove(&pk);
+        Ok(())
+    }
+}
+
+#[async_trait]
 impl FunctionMetadataStore for MemMetadata {
     async fn create_function(&self, record: FunctionRecord) -> FunctionResult<()> {
         let pause = {
@@ -538,6 +603,7 @@ impl FunctionMetadataStore for MemMetadata {
             let record = t.functions.remove(&function);
             deleted_blob_keys.push(record.ok_or_else(|| missing("function"))?.code.blob_key);
             t.aliases.retain(|(f, _), _| *f != function);
+            t.policies.retain(|(f, _), _| *f != function);
             t.versions.retain(|(f, _), v| {
                 if *f == function {
                     deleted_blob_keys.push(v.code.blob_key.clone());

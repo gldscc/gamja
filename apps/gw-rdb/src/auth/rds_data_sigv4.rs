@@ -75,6 +75,8 @@ impl RdsDataVerifier {
                 &verified,
                 SigV4AuthzInput {
                     passed_to_service: None,
+                    source_arn: None,
+                    source_account: None,
                     action: action.to_owned(),
                     resource_arn: resource_arn.to_owned(),
                     resource_policy_json: None,
@@ -92,6 +94,8 @@ impl RdsDataVerifier {
                     &verified,
                     SigV4AuthzInput {
                         passed_to_service: None,
+                        source_arn: None,
+                        source_account: None,
                         action: sm_iam::GET_SECRET_VALUE.to_owned(),
                         resource_arn: sec_arn.to_owned(),
                         resource_policy_json: None,

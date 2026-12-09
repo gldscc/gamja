@@ -162,6 +162,8 @@ impl SigV4Verifier {
                 &verified,
                 SigV4AuthzInput {
                     passed_to_service: None,
+                    source_arn: None,
+                    source_account: None,
                     action: action.to_owned(),
                     resource_arn: self.resource_arn(table_name),
                     resource_policy_json: None,

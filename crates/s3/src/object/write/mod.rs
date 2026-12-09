@@ -3,7 +3,7 @@ mod batch;
 use super::{now, reject_unsupported_headers, storage_error, validate_body, validate_metadata};
 use crate::{Gateway, authentication::authorize};
 use base64::Engine;
-pub(crate) use batch::delete_objects;
+pub(crate) use batch::delete_objects_with_outcomes;
 use contracts::object_meta::ObjectMeta;
 use s3s::{S3Request, S3Response, S3Result, dto::*};
 use std::collections::BTreeMap;

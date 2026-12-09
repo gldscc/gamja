@@ -6,6 +6,7 @@ pub mod cache;
 pub mod denial;
 pub mod http;
 pub mod pure_eval;
+pub mod service_invoke;
 pub mod store;
 pub mod types;
 
@@ -24,6 +25,10 @@ pub use contracts::authz::parse_json_or_yaml;
 pub use denial::{DenialEmitter, DenialEventSink};
 pub use http::ops::resolve_explain_principal;
 pub(crate) use http::ops::{build_session_principal, principal_claims};
+pub use service_invoke::{
+    ServiceInvocationClaims, VerifiedServiceInvocation, has_service_invocation_headers,
+    mint_service_principal, sign_service_invocation_headers, verify_service_invocation_headers,
+};
 pub use store::{
     AUTHZ_EPOCH_KEY, AUTHZ_NS_COUNT_KEY, AuthzStore, decode_authz_epoch, verify_no_legacy_rbac_keys,
 };

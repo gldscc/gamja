@@ -55,6 +55,8 @@ pub struct RequestContext<'a> {
     pub resource: &'a str,
     pub now_secs: u64,
     pub source_ip: Option<IpAddr>,
+    pub source_arn: Option<&'a str>,
+    pub source_account: Option<&'a str>,
     pub secure_transport: Option<bool>,
     pub request_tags: &'a BTreeMap<String, String>,
     pub resource_tags: &'a BTreeMap<String, String>,
@@ -85,6 +87,8 @@ impl<'a> RequestContext<'a> {
             resource,
             now_secs,
             source_ip: None,
+            source_arn: None,
+            source_account: None,
             secure_transport: None,
             request_tags: &EMPTY_MAP,
             resource_tags: &EMPTY_MAP,
@@ -103,6 +107,16 @@ impl<'a> RequestContext<'a> {
 
     pub fn with_source_ip(mut self, ip: Option<IpAddr>) -> Self {
         self.source_ip = ip;
+        self
+    }
+
+    pub fn with_source_arn(mut self, source_arn: Option<&'a str>) -> Self {
+        self.source_arn = source_arn;
+        self
+    }
+
+    pub fn with_source_account(mut self, source_account: Option<&'a str>) -> Self {
+        self.source_account = source_account;
         self
     }
 
@@ -173,6 +187,14 @@ impl<'a> RequestContext<'a> {
             ConditionKey::AwsSourceIp => self
                 .source_ip
                 .map(|ip| vec![Cow::Owned(ip.to_string())])
+                .unwrap_or_default(),
+            ConditionKey::AwsSourceArn => self
+                .source_arn
+                .map(|v| vec![Cow::Borrowed(v)])
+                .unwrap_or_default(),
+            ConditionKey::AwsSourceAccount => self
+                .source_account
+                .map(|v| vec![Cow::Borrowed(v)])
                 .unwrap_or_default(),
             ConditionKey::AwsSecureTransport => self
                 .secure_transport

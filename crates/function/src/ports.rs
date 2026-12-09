@@ -10,7 +10,8 @@ use crate::{
     esm::record::{EventSourceMappingRecord, LeasedEventSourceMapping},
     record::{
         AliasRecord, AsyncInvocationEnvelope, CodeUpdate, ConfigurationUpdate,
-        EventInvokeConfigRecord, FunctionRecord, FunctionVersionRecord, VersionPublish, VersionRef,
+        EventInvokeConfigRecord, FunctionPolicyRecord, FunctionRecord, FunctionVersionRecord,
+        VersionPublish, VersionRef,
     },
 };
 use async_trait::async_trait;
@@ -54,7 +55,9 @@ pub struct CleanupIntent {
 ///   written, and the service then deletes the bundle it uploaded for that commit.
 /// - Markers are exclusive lower bounds. `max_items` is at least 1.
 #[async_trait]
-pub trait FunctionMetadataStore: EventSourceMappingStore + Send + Sync + 'static {
+pub trait FunctionMetadataStore:
+    EventSourceMappingStore + FunctionPolicyStore + Send + Sync + 'static
+{
     /// Insert a new function; `ResourceConflict` if `(namespace, name)` exists.
     async fn create_function(&self, record: FunctionRecord) -> FunctionResult<()>;
 
@@ -229,6 +232,36 @@ pub trait FunctionMetadataStore: EventSourceMappingStore + Send + Sync + 'static
         marker: Option<&str>,
         max_items: usize,
     ) -> FunctionResult<Page<EventInvokeConfigRecord>>;
+}
+
+/// Durable Function resource-based IAM policy persistence (`_gamja.function.policies`).
+#[async_trait]
+pub trait FunctionPolicyStore: Send + Sync + 'static {
+    async fn get_function_policy(
+        &self,
+        namespace: &str,
+        function_name: &str,
+        qualifier: &str,
+    ) -> FunctionResult<Option<FunctionPolicyRecord>>;
+
+    /// Atomically create or update a function resource policy with optional `RevisionId` CAS.
+    /// Returns `PreconditionFailed` on revision mismatch and `ResourceNotFound` if the function
+    /// or qualifier does not exist.
+    async fn put_function_policy(
+        &self,
+        record: FunctionPolicyRecord,
+        expected_revision_id: Option<&str>,
+    ) -> FunctionResult<FunctionPolicyRecord>;
+
+    /// Atomically delete a function resource policy when its last statement is removed,
+    /// guarded by `expected_revision_id` CAS.
+    async fn delete_function_policy(
+        &self,
+        namespace: &str,
+        function_name: &str,
+        qualifier: &str,
+        expected_revision_id: &str,
+    ) -> FunctionResult<()>;
 }
 
 /// Durable Event Source Mapping (ESM) metadata and multi-replica lease persistence.

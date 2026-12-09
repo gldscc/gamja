@@ -248,6 +248,10 @@ impl Fixture {
         }
     }
 
+    pub fn authority(&self) -> &Arc<Authority> {
+        &self.authority
+    }
+
     pub fn take_workers(&mut self) -> Option<AsyncWorkerPool> {
         self.workers.take()
     }

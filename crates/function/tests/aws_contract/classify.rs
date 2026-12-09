@@ -223,7 +223,7 @@ fn unknown_operations_are_not_found() {
         (Method::GET, "/"),
         (Method::GET, "/2015-03-31/functionsX"),
         (Method::PATCH, "/2015-03-31/functions/fn"),
-        (Method::GET, "/2015-03-31/functions/fn/policy"),
+        (Method::GET, "/2015-03-31/functions/fn/concurrency"),
         (Method::POST, "/2015-03-31/functions/fn/aliases/prod"),
         (Method::GET, "/2017-03-31/tags"),
     ] {

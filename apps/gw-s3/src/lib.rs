@@ -6,6 +6,7 @@
 
 mod branch;
 pub mod config;
+pub mod function_trigger;
 mod gateway;
 pub mod kms;
 mod notification;

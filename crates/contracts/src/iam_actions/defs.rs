@@ -248,6 +248,9 @@ pub mod lambda {
     pub const UPDATE_EVENT_SOURCE_MAPPING: &str = "lambda:UpdateEventSourceMapping";
     pub const DELETE_EVENT_SOURCE_MAPPING: &str = "lambda:DeleteEventSourceMapping";
     pub const LIST_EVENT_SOURCE_MAPPINGS: &str = "lambda:ListEventSourceMappings";
+    pub const ADD_PERMISSION: &str = "lambda:AddPermission";
+    pub const REMOVE_PERMISSION: &str = "lambda:RemovePermission";
+    pub const GET_POLICY: &str = "lambda:GetPolicy";
 }
 
 /// Canonical IAM directory and identity management action identifiers.

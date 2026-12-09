@@ -7,6 +7,11 @@ pub const OWNER_EPOCH: &str = "x-gamja-owner-epoch";
 pub const OBJECT_SCOPE: &str = "x-gamja-object-scope";
 pub const DATASET: &str = "x-gamja-dataset";
 pub const PRINCIPAL: &str = "x-gamja-principal";
+pub const SERVICE_PRINCIPAL: &str = "x-gamja-service-principal";
+pub const SOURCE_ARN: &str = "x-gamja-source-arn";
+pub const SOURCE_ACCOUNT: &str = "x-gamja-source-account";
+pub const SERVICE_TIMESTAMP: &str = "x-gamja-service-timestamp";
+pub const SERVICE_SIGNATURE: &str = "x-gamja-service-signature";
 
 /// Shared AWS SigV4 / S3 `x-amz-*` HTTP header names (canonical lowercase).
 pub mod amz {

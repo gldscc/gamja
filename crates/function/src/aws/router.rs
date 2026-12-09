@@ -1,12 +1,9 @@
 //! Side-effect-free Lambda REST route and IAM classification.
-//!
-//! [`classify_request`] parses a request exactly once into a typed [`LambdaRoute`] plus the IAM
-//! checks it needs. The gateway authorizes [`ClassifiedLambdaRequest::authorization`] before
-//! handing the same value to [`super::execute::execute`].
 
 use super::{
     error::{FunctionError, FunctionResult},
     esm_router::{EVENT_SOURCE_MAPPINGS_PREFIX, EsmRoute, parse_esm_route},
+    policy_router::{PolicyRoute, parse_policy_route},
     types::{
         CreateAliasRequest, CreateFunctionRequest, InvocationType, LogType, PublishVersionRequest,
         PutFunctionEventInvokeConfigRequest, TagResourceRequest, UpdateAliasRequest,
@@ -28,11 +25,8 @@ use contracts::iam_actions::lambda as action;
 use http::Method;
 use model::encoding::percent_decode_utf8;
 
-/// IAM action checked against the role handed to a function.
 pub const PASS_ROLE_ACTION: &str = "iam:PassRole";
-/// IAM action checked against the caller when loading function code from S3.
 pub const S3_GET_OBJECT_ACTION: &str = "s3:GetObject";
-/// `iam:PassedToService` value, and the service principal that assumes execution roles.
 pub const LAMBDA_SERVICE_PRINCIPAL: &str = "lambda.amazonaws.com";
 
 const FUNCTIONS_PREFIX: &str = "/2015-03-31/functions";
@@ -44,13 +38,8 @@ const TAGS_PREFIX: &str = "/2017-03-31/tags";
 pub struct RouteAuthorization {
     pub action: &'static str,
     pub resource_arn: String,
-    /// Role also requiring [`PASS_ROLE_ACTION`] with `iam:PassedToService` set to
-    /// [`LAMBDA_SERVICE_PRINCIPAL`].
     pub pass_role_arn: Option<String>,
-    /// S3 object ARN (`arn:aws:s3:::{bucket}/{key}`) requiring [`S3_GET_OBJECT_ACTION`] on the
-    /// caller session when loading function code from S3.
     pub s3_code_arn: Option<String>,
-    /// Secondary target function ARN requiring `self.action` (e.g. retargeting an ESM).
     pub target_function_arn: Option<String>,
 }
 
@@ -153,6 +142,7 @@ pub enum LambdaRoute {
         page: ListPage<String>,
     },
     EventSourceMapping(EsmRoute),
+    Policy(PolicyRoute),
 }
 
 impl LambdaRoute {
@@ -160,6 +150,7 @@ impl LambdaRoute {
     pub(super) const fn is_mutation(&self) -> bool {
         match self {
             Self::EventSourceMapping(esm) => esm.is_mutation(),
+            Self::Policy(policy) => policy.is_mutation(),
             other => matches!(
                 other,
                 Self::CreateFunction { .. }
@@ -346,6 +337,14 @@ impl RouteParser<'_> {
                 })
             }
             (_, [name, "aliases", rest @ ..]) => self.alias_route(name, rest),
+            (_, [name, "policy", rest @ ..]) => parse_policy_route(
+                self.req,
+                self.query,
+                self.region,
+                self.namespace,
+                name,
+                rest,
+            ),
             _ => Err(unknown_operation()),
         }
     }
@@ -601,14 +600,12 @@ impl RouteParser<'_> {
         &self,
         parse: impl FnOnce(&str) -> FunctionResult<M>,
     ) -> FunctionResult<ListPage<M>> {
-        Ok(ListPage {
-            marker: self.query.get("Marker")?.map(parse).transpose()?,
-            max_items: parse_max_items(self.query.get("MaxItems")?)?,
-        })
+        let marker = self.query.get("Marker")?.map(parse).transpose()?;
+        let max_items = parse_max_items(self.query.get("MaxItems")?)?;
+        Ok(ListPage { marker, max_items })
     }
 }
 
-/// AWS-style error for an absent required member.
 pub(crate) fn missing_member(member: &str) -> FunctionError {
     FunctionError::invalid(format!(
         "1 validation error detected: Value null at '{member}' failed to satisfy constraint: Member must not be null"

@@ -201,6 +201,13 @@ impl S3GatewayNode {
         let (notif_store, notif_sink) = crate::notification::build_notification_adapters(&pool)?;
         s3_cfg.security.notification_store = Some(notif_store);
         s3_cfg.security.notification_sink = Some(notif_sink);
+        if let Some(ref endpoint) = config.function_endpoint {
+            let dispatcher = crate::function_trigger::HttpFunctionEventDispatcher::new(
+                endpoint,
+                authority.clone(),
+            )?;
+            s3_cfg.security.function_dispatcher = Some(Arc::new(dispatcher));
+        }
 
         let gateway = s3::Gateway::new(pipeline.objects, s3_cfg)?;
         let listener = TcpListener::bind(config.base.bind).await?;

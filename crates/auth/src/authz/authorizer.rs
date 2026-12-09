@@ -573,6 +573,8 @@ fn build_request_context<'a>(
 
     RequestContext::new(principal, req.action, req.resource, now_secs)
         .with_source_ip(req.source_ip)
+        .with_source_arn(req.source_arn)
+        .with_source_account(req.source_account)
         .with_secure_transport(req.secure_transport)
         .with_passed_to_service(req.passed_to_service)
         .with_request_tags(req.request_tags)

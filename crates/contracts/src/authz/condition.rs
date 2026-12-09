@@ -133,6 +133,8 @@ impl ConditionOp {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConditionKey {
     AwsSourceIp,
+    AwsSourceArn,
+    AwsSourceAccount,
     AwsSecureTransport,
     AwsCurrentTime,
     AwsEpochTime,
@@ -213,7 +215,9 @@ impl ConditionKey {
 
     pub fn template_context(&self) -> TemplateContext {
         match self {
-            Self::S3Prefix | Self::DynamoDbLeadingKeys => TemplateContext::PathOrArn,
+            Self::S3Prefix | Self::DynamoDbLeadingKeys | Self::AwsSourceArn => {
+                TemplateContext::PathOrArn
+            }
             _ => TemplateContext::PlainValue,
         }
     }
@@ -222,6 +226,8 @@ impl ConditionKey {
 fn parse_static_condition_key(raw: &str) -> Option<ConditionKey> {
     const TABLE: &[(&str, ConditionKey)] = &[
         ("aws:sourceip", ConditionKey::AwsSourceIp),
+        ("aws:sourcearn", ConditionKey::AwsSourceArn),
+        ("aws:sourceaccount", ConditionKey::AwsSourceAccount),
         ("aws:securetransport", ConditionKey::AwsSecureTransport),
         ("aws:currenttime", ConditionKey::AwsCurrentTime),
         ("aws:epochtime", ConditionKey::AwsEpochTime),

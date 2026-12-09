@@ -4,7 +4,12 @@ use auth::sigv4::SigV4Request;
 use bytes::Bytes;
 use function::{
     FunctionError,
-    aws::{LambdaHttpRequest, LambdaHttpResponse, dispatch, router::request_body_limit},
+    aws::{
+        LambdaHttpRequest, LambdaHttpResponse, classify_request, execute,
+        router::{LambdaRoute, request_body_limit},
+        types::InvocationType,
+        wire::X_AMZ_INVOCATION_TYPE,
+    },
     new_uuid_v4,
 };
 use gateway_kit::{
@@ -96,21 +101,25 @@ impl FunctionGatewayApp {
             );
         };
         let (parts, body) = request.into_parts();
-        match timeout_at(
-            deadline,
-            self.verifier.has_active_credential(&parts.headers),
-        )
-        .await
-        {
-            Ok(Ok(true)) => {}
-            Ok(Ok(false)) => {
-                return LambdaHttpResponse::error(
-                    &FunctionError::AccessDenied("Missing or invalid AWS credentials".into()),
-                    &id,
-                );
+        if !self.verifier.has_service_invocation_headers(&parts.headers) {
+            match timeout_at(
+                deadline,
+                self.verifier.has_active_credential(&parts.headers),
+            )
+            .await
+            {
+                Ok(Ok(true)) => {}
+                Ok(Ok(false)) => {
+                    return LambdaHttpResponse::error(
+                        &FunctionError::AccessDenied("Missing or invalid AWS credentials".into()),
+                        &id,
+                    );
+                }
+                Ok(Err(error)) => {
+                    return LambdaHttpResponse::error(&FunctionError::from(error), &id);
+                }
+                Err(_) => return LambdaHttpResponse::error(&deadline_error(), &id),
             }
-            Ok(Err(error)) => return LambdaHttpResponse::error(&FunctionError::from(error), &id),
-            Err(_) => return LambdaHttpResponse::error(&deadline_error(), &id),
         }
         let policy = self.service.policy();
         let limit = request_body_limit(
@@ -186,6 +195,9 @@ impl FunctionGatewayApp {
         let transport =
             self.verifier
                 .resolve_transport(peer.map(|addr| addr.ip()), &req.headers, false);
+        if self.verifier.has_service_invocation_headers(&req.headers) {
+            return self.dispatch_service_invocation(req, transport).await;
+        }
         let sig_request = SigV4Request {
             method: req.method.as_str(),
             path: &req.path,
@@ -209,15 +221,119 @@ impl FunctionGatewayApp {
                 return LambdaHttpResponse::error(&auth_sigv4::map_error(error), &req.request_id);
             }
         };
-        let s3_fetcher = self.s3_client.for_session(&session);
-        dispatch(
-            &self.service,
-            &req,
-            session.namespace(),
-            s3_fetcher,
-            |route| auth_sigv4::authorize(&self.verifier, &session, route, transport),
+        let classified = match classify_request(&req, self.service.region(), session.namespace()) {
+            Ok(classified) => classified,
+            Err(error) => return LambdaHttpResponse::error(&error, &req.request_id),
+        };
+        let resource_policy = match classified.route() {
+            LambdaRoute::Invoke { target, .. } => match self
+                .service
+                .get_effective_policy_json(session.namespace(), target)
+                .await
+            {
+                Ok(policy) => policy,
+                Err(error) => return LambdaHttpResponse::error(&error, &req.request_id),
+            },
+            _ => None,
+        };
+        if let Err(error) = auth_sigv4::authorize(
+            &self.verifier,
+            &session,
+            classified.authorization().clone(),
+            resource_policy,
+            transport,
         )
         .await
+        {
+            return LambdaHttpResponse::error(&error, &req.request_id);
+        }
+        let s3_fetcher = self.s3_client.for_session(&session);
+        execute(&self.service, classified, s3_fetcher).await
+    }
+
+    async fn dispatch_service_invocation(
+        &self,
+        req: LambdaHttpRequest,
+        transport: gateway_kit::security::FrontDoorTransport,
+    ) -> LambdaHttpResponse {
+        if !req.query.is_empty() {
+            return LambdaHttpResponse::error(
+                &FunctionError::AccessDenied(
+                    "service invocations do not permit query parameters".into(),
+                ),
+                &req.request_id,
+            );
+        }
+        let invocation_type = req
+            .headers
+            .get(X_AMZ_INVOCATION_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if !matches!(invocation_type, "Event" | "DryRun") {
+            return LambdaHttpResponse::error(
+                &FunctionError::AccessDenied(
+                    "service invocations require X-Amz-Invocation-Type Event or DryRun".into(),
+                ),
+                &req.request_id,
+            );
+        }
+        let verified = match self.verifier.verify_service_invocation_at(
+            req.method.as_str(),
+            &req.path,
+            invocation_type,
+            &req.headers,
+            &req.body,
+            model::time::now_secs(),
+        ) {
+            Ok(v) => v,
+            Err(error) => {
+                return LambdaHttpResponse::error(&auth_sigv4::map_error(error), &req.request_id);
+            }
+        };
+        let source_ns = verified.claims.source_account.clone();
+        let classified = match classify_request(&req, self.service.region(), &source_ns) {
+            Ok(c) => c,
+            Err(error) => return LambdaHttpResponse::error(&error, &req.request_id),
+        };
+        let target = match classified.route() {
+            LambdaRoute::Invoke { target, input }
+                if matches!(
+                    input.invocation_type,
+                    InvocationType::Event | InvocationType::DryRun
+                ) =>
+            {
+                target
+            }
+            _ => {
+                return LambdaHttpResponse::error(
+                    &FunctionError::AccessDenied(
+                        "service principals may only invoke functions asynchronously or via DryRun"
+                            .into(),
+                    ),
+                    &req.request_id,
+                );
+            }
+        };
+        let resource_policy = match self
+            .service
+            .get_effective_policy_json(&source_ns, target)
+            .await
+        {
+            Ok(policy) => policy,
+            Err(error) => return LambdaHttpResponse::error(&error, &req.request_id),
+        };
+        if let Err(error) = auth_sigv4::authorize_service(
+            &self.verifier,
+            &verified,
+            classified.authorization().clone(),
+            resource_policy,
+            transport,
+        )
+        .await
+        {
+            return LambdaHttpResponse::error(&error, &req.request_id);
+        }
+        execute(&self.service, classified, None).await
     }
 }
 

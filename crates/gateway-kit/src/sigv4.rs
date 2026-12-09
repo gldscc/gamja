@@ -84,6 +84,8 @@ pub struct SigV4AuthzInput {
     pub resource_arn: String,
     /// Service principal supplied by the gateway when authorizing role delegation.
     pub passed_to_service: Option<String>,
+    pub source_arn: Option<String>,
+    pub source_account: Option<String>,
     pub resource_policy_json: Option<String>,
     pub resource_policy_namespace: Option<String>,
     pub transport: FrontDoorTransport,
@@ -179,6 +181,59 @@ impl GatewaySigV4Authorizer {
             return Ok(false);
         };
         Ok(authority.signing_session(access).await?.is_some())
+    }
+
+    /// Returns `true` when the request carries internal service-invocation headers and an
+    /// authority is configured to verify them.
+    pub fn has_service_invocation_headers(&self, headers: &http::HeaderMap) -> bool {
+        self.authority.is_some() && auth::authz::has_service_invocation_headers(headers)
+    }
+
+    /// Verify signed internal service-invocation headers (e.g., `gw-s3` -> `gw-function`).
+    pub fn verify_service_invocation_at(
+        &self,
+        method: &str,
+        path: &str,
+        invocation_type: &str,
+        headers: &http::HeaderMap,
+        body: &[u8],
+        now_secs: u64,
+    ) -> Result<auth::authz::VerifiedServiceInvocation, GatewaySigV4Error> {
+        self.check_sync_freshness()?;
+        let Some(authority) = &self.authority else {
+            return Err(GatewaySigV4Error::NoAuthority);
+        };
+        auth::authz::verify_service_invocation_headers(
+            authority,
+            method,
+            path,
+            invocation_type,
+            headers,
+            body,
+            now_secs,
+        )
+        .map_err(|e| GatewaySigV4Error::AccessDenied(e.to_string()))
+    }
+
+    /// Authorize a pre-verified [`Principal`] (such as an authenticated service principal)
+    /// against `input` (including `resource_policy_json`, `source_arn`, and `source_account`).
+    pub async fn authorize_principal(
+        &self,
+        principal: Principal,
+        input: SigV4AuthzInput,
+    ) -> Result<(), GatewaySigV4Error> {
+        self.check_sync_freshness()?;
+        let Some(authority) = &self.authority else {
+            return Err(GatewaySigV4Error::NoAuthority);
+        };
+        run_authorizer_blocking(
+            Arc::clone(authority.authorizer()),
+            principal,
+            input,
+            (None, None),
+            None::<fn(&ContextNeeds) -> model::Result<LazyResourceContext>>,
+        )
+        .await
     }
 
     /// Verify SigV4 request signature, session token, expiry, staleness, and quarantine at `now_secs`.
@@ -353,6 +408,8 @@ where
     let decision = tokio::task::spawn_blocking(move || {
         let mut req = AuthzRequest::new(&input.action, &input.resource_arn);
         req.source_ip = input.transport.source_ip;
+        req.source_arn = input.source_arn.as_deref();
+        req.source_account = input.source_account.as_deref();
         req.secure_transport = input.transport.secure_transport;
         req.passed_to_service = input.passed_to_service.as_deref();
         req.inline_policy_json = policies.0.as_deref();
