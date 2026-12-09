@@ -7,11 +7,15 @@ use crate::branch::{
     commit::{commit_kv_ops, lock_overlay},
     keys as pool_keys,
 };
-use branch::{codec::encode_ref, keys, view::get_branch_from_snapshot};
+use branch::{
+    codec::{State, encode_ref},
+    keys,
+    view::get_branch_from_snapshot,
+};
 use contracts::branch::BranchStatus;
 use model::{Error, PreparedReceipt, Result};
-use std::collections::HashSet;
-use volume::KvOp;
+use std::{collections::HashSet, hash::Hash};
+use volume::{KvOp, Snapshot, budget::WriteCost};
 
 impl BranchOverlayView {
     /// Stage/commit a live key write isolated strictly inside this branch's `\x82br/<id>\0` overlay.
@@ -37,20 +41,35 @@ impl BranchOverlayView {
 
     /// Atomically apply a batch of puts (`Some(bytes)`) and deletes (`None`) into this branch's overlay.
     pub fn write_batch(&self, ops: &[(&[u8], Option<&[u8]>)]) -> Result<()> {
+        self.write_batch_inner(ops.iter().copied(), false)
+    }
+
+    /// Preflight a replayable batch of distinct user keys before materializing any entries.
+    /// Each key appears once per pass. Both passes use the same snapshot.
+    pub(crate) fn write_distinct_batch<'a, const N: usize>(
+        &self,
+        ops: impl ExactSizeIterator<Item = ([u8; N], Option<&'a [u8]>)> + Clone,
+    ) -> Result<()> {
+        self.write_batch_inner(ops, true)
+    }
+
+    fn write_batch_inner<'a, K: AsRef<[u8]> + Copy + Eq + Hash>(
+        &self,
+        ops: impl ExactSizeIterator<Item = (K, Option<&'a [u8]>)> + Clone,
+        check_distinct_budget: bool,
+    ) -> Result<()> {
         let branch_id = self.inner.branch_id();
         if branch_id.is_main() {
             return Err(Error::InvalidArgument(
                 "cannot write branch overlay on reserved 'main' branch".into(),
             ));
         }
-        if ops.is_empty() {
+        if ops.len() == 0 {
             return Ok(());
         }
-        for &(key, _) in ops {
-            if keys::is_internal_branch_key(key) {
-                return Err(Error::InvalidArgument(
-                    "cannot store internal branch key inside overlay".into(),
-                ));
+        if !check_distinct_budget {
+            for (key, _) in ops.clone() {
+                validate_user_key(key.as_ref())?;
             }
         }
         let branch_id = branch_id.clone();
@@ -71,14 +90,29 @@ impl BranchOverlayView {
             .max(snap.generation().saturating_add(1));
 
         let has_children = has_active_child_branch_snap(&snap, &branch_id)?;
+        let meta_key = keys::branch_meta_key(&branch_id);
         let tombstone = keys::encode_tombstone();
+        if check_distinct_budget {
+            // The overlay count is a fixed-width field in the encoded catalog entry.
+            let catalog_bytes =
+                meta_key.len() + encode_ref(&meta)?.len() + state_key.len() + State::ENCODED_BYTES;
+            check_batch_budget(
+                &snap,
+                &branch_id,
+                ops.clone(),
+                has_children,
+                catalog_bytes,
+                store.limits().write_limit(),
+            )?;
+        }
         let mut added_keys = 0u64;
         let mut seen_new_keys = HashSet::new();
         let mut recorded_hist = HashSet::new();
         let mut encoded_entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(ops.len());
-        for &(user_key, value_opt) in ops {
+        for (key, value_opt) in ops {
+            let user_key = key.as_ref();
             let okey = keys::branch_overlay_key(&branch_id, user_key)?;
-            let existing = if has_children && recorded_hist.insert(user_key) {
+            let existing = if has_children && recorded_hist.insert(key) {
                 let prev = snap.get_with(&okey, |raw| {
                     let _ = keys::decode_overlay_value(raw)?;
                     Ok(raw.to_vec())
@@ -111,7 +145,6 @@ impl BranchOverlayView {
         drop(snap);
 
         meta.overlay_key_count = meta.overlay_key_count.saturating_add(added_keys);
-        let meta_key = keys::branch_meta_key(&branch_id);
         let encoded_meta = encode_ref(&meta)?;
         state.last_overlay_gen = write_gen;
         let encoded_state = state.encode();
@@ -125,4 +158,70 @@ impl BranchOverlayView {
 
         commit_kv_ops(store, self.bridge.as_ref(), &kv_ops)
     }
+}
+
+fn validate_user_key(key: &[u8]) -> Result<()> {
+    if keys::is_internal_branch_key(key) {
+        return Err(Error::InvalidArgument(
+            "cannot store internal branch key inside overlay".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn check_batch_budget<'a, K: AsRef<[u8]>>(
+    snap: &Snapshot,
+    branch_id: &contracts::branch::BranchId,
+    ops: impl ExactSizeIterator<Item = (K, Option<&'a [u8]>)>,
+    has_children: bool,
+    catalog_bytes: usize,
+    limit: WriteCost,
+) -> Result<()> {
+    // Two fixed puts update branch metadata and state. Each distinct key adds an overlay put
+    // and, when a child exists, one pre-image put even when the previous overlay value is absent.
+    let mut cost = WriteCost {
+        operations: ops
+            .len()
+            .saturating_mul(1 + usize::from(has_children))
+            .saturating_add(2),
+        bytes: catalog_bytes,
+    };
+    let exhausted = || Error::ResourceExhausted("branch overlay exceeds store write budget".into());
+    if !cost.fits(limit) {
+        return Err(exhausted());
+    }
+
+    let mut overlay_key = keys::branch_overlay_prefix(branch_id);
+    let overlay_prefix_len = overlay_key.len();
+    // Both live values and tombstones use a one-byte overlay tag.
+    let value_tag_bytes = keys::encode_tombstone().len();
+    let history_key_overhead = if has_children {
+        keys::branch_ohist_key(branch_id, &[], 0)?.len()
+    } else {
+        0
+    };
+    for (user_key, value) in ops {
+        let user_key = user_key.as_ref();
+        validate_user_key(user_key)?;
+        cost.bytes = cost.bytes.saturating_add(
+            overlay_prefix_len + user_key.len() + value_tag_bytes + value.map_or(0, <[u8]>::len),
+        );
+        if has_children {
+            overlay_key.truncate(overlay_prefix_len);
+            overlay_key.extend_from_slice(user_key);
+            let previous_bytes = snap
+                .get_with(&overlay_key, |raw| {
+                    keys::decode_overlay_value(raw)?;
+                    Ok(raw.len())
+                })?
+                .unwrap_or(keys::encode_absent().len());
+            cost.bytes = cost
+                .bytes
+                .saturating_add(history_key_overhead + user_key.len() + previous_bytes);
+        }
+        if !cost.fits(limit) {
+            return Err(exhausted());
+        }
+    }
+    Ok(())
 }
