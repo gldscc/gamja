@@ -38,7 +38,7 @@ impl SlotEntry for Installed {
 
 pub struct View {
     pub(super) store: Arc<Store>,
-    slots: SlotWindow<Arc<Installed>>,
+    slots: SlotWindow<Installed>,
 }
 
 impl View {
