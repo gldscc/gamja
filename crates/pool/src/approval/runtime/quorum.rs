@@ -180,6 +180,13 @@ impl Runtime {
 }
 
 impl contracts::storage::KvDurabilityPort for Runtime {
+    fn tkv1_transfer_limit(&self) -> Option<usize> {
+        Some(
+            crate::approval::table_kv::tkv1_limits_for_store(&self.bound.pool.store)
+                .max_transfer_bytes,
+        )
+    }
+
     fn read_fence(&self, _scope_id: u64, _key_hint: Option<&[u8]>) -> Result<()> {
         if self.is_follower() {
             return Err(Error::Conflict(

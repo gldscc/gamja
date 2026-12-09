@@ -5,7 +5,7 @@ use crate::{
     block::{
         NativeBlockShard,
         format::{Scope, Status, load},
-        tier,
+        max_io_bytes_for, tier,
     },
     branch::{BranchOverlayView, BranchStore},
 };
@@ -203,40 +203,36 @@ impl BlockBranchVolume {
 
     /// Write sectors exclusively into this branch's COW overlay without modifying `main`.
     pub fn write(&self, offset: u64, input: &[u8]) -> Result<()> {
-        checked_end(self.bytes, offset, input.len())?;
+        self.check_mutation_range(offset, input.len())?;
         let scope = Scope::new(self.shard, self.volume)?;
         let first = offset / SECTOR_BYTES as u64;
-        let mut keys_buf = Vec::with_capacity(input.len() / SECTOR_BYTES);
-        let mut ops_meta: Vec<(usize, Option<&[u8]>)> =
-            Vec::with_capacity(input.len() / SECTOR_BYTES);
-        for (index, sector) in input.as_chunks::<SECTOR_BYTES>().0.iter().enumerate() {
-            let key = scope.sector(first + index as u64);
-            let idx = keys_buf.len();
-            keys_buf.push(key);
-            let val = if sector.iter().all(|&b| b == 0) {
-                None
-            } else {
-                Some(sector.as_slice())
-            };
-            ops_meta.push((idx, val));
-        }
-        let batch: Vec<(&[u8], Option<&[u8]>)> = ops_meta
-            .iter()
-            .map(|&(idx, val)| (keys_buf[idx].as_slice(), val))
-            .collect();
-        self.overlay.write_batch(&batch)
+        let sectors = input.as_chunks::<SECTOR_BYTES>().0;
+        let ops = sectors.iter().enumerate().map(|(index, sector)| {
+            let value = (!sector.iter().all(|&byte| byte == 0)).then_some(sector.as_slice());
+            (scope.sector(first + index as u64), value)
+        });
+        self.overlay.write_distinct_batch(ops)
     }
 
     /// Discard (zero-tombstone) sectors inside this branch's COW overlay.
     pub fn discard(&self, offset: u64, bytes: usize) -> Result<()> {
-        checked_end(self.bytes, offset, bytes)?;
+        self.check_mutation_range(offset, bytes)?;
         let scope = Scope::new(self.shard, self.volume)?;
         let first = offset / SECTOR_BYTES as u64;
         let count = bytes / SECTOR_BYTES;
-        let keys_buf: Vec<_> = (0..count).map(|i| scope.sector(first + i as u64)).collect();
-        let batch: Vec<(&[u8], Option<&[u8]>)> =
-            keys_buf.iter().map(|k| (k.as_slice(), None)).collect();
-        self.overlay.write_batch(&batch)
+        self.overlay.write_distinct_batch(
+            (0..count).map(|index| (scope.sector(first + index as u64), None)),
+        )
+    }
+
+    fn check_mutation_range(&self, offset: u64, bytes: usize) -> Result<()> {
+        checked_end(self.bytes, offset, bytes)?;
+        if bytes > max_io_bytes_for(self.branch_store.store().limits()) {
+            return Err(Error::InvalidArgument(
+                "block transfer exceeds owner limit".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Compute `O(|modified_sectors|)` sector diff against `target_branch` (defaults to `main`).

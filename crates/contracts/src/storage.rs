@@ -17,6 +17,8 @@ pub const TKV1_OP_DELETE: u8 = 2;
 pub const TKV1_OP_ASSERT_ABSENT: u8 = 3;
 /// Wire operation tag for `TKV1` precondition asserting a key equals expected bytes.
 pub const TKV1_OP_ASSERT_EQ: u8 = 4;
+const TKV1_HEADER_BYTES: usize = TKV1_MAGIC.len() + size_of::<u32>();
+const TKV1_PUT_PREFIX_BYTES: usize = size_of::<u8>() + 2 * size_of::<u32>();
 
 /// Reserved `volume::Store` keyspace prefix for all table engine records.
 pub const TABLE_KEY_PREFIX: &[u8] = b"\x82tbl/";
@@ -85,6 +87,11 @@ pub enum KvCommitStatus {
 /// Canonical pure-KV durability, fencing, and Tier-1 quorum replication port across
 /// `Table`, `Branch`, `Auto-RAG`, `RDB`, `SQS`, `Projection`, and `Catalog`.
 pub trait KvDurabilityPort: Send + Sync {
+    /// Maximum encoded batch size when the port enforces a TKV1 transfer cap.
+    fn tkv1_transfer_limit(&self) -> Option<usize> {
+        None
+    }
+
     /// Enforce linearizability (e.g., quorum `ReadFence`) before serving a consistent read.
     fn read_fence(&self, scope_id: u64, key_hint: Option<&[u8]>) -> Result<()> {
         let _ = (scope_id, key_hint);
@@ -200,6 +207,23 @@ impl Default for Tkv1Limits {
     }
 }
 
+/// Encoded size of an all-put batch given its operation count and total key and value bytes.
+pub fn tkv1_put_batch_bytes(operations: usize, logical_bytes: usize) -> usize {
+    TKV1_HEADER_BYTES
+        .saturating_add(operations.saturating_mul(TKV1_PUT_PREFIX_BYTES))
+        .saturating_add(logical_bytes)
+}
+
+/// Apply the TKV1 frame transfer limit to actual or preflighted encoded bytes.
+pub fn check_tkv1_transfer(bytes: usize, limit: usize) -> Result<()> {
+    if bytes > limit {
+        return Err(Error::InvalidArgument(
+            "TKV1 batch exceeds store transfer limit".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Encode `ops` into the canonical `TKV1` binary batch format.
 pub fn encode_tkv1_ops<'a, I>(ops: I, capacity_hint: usize) -> Result<Vec<u8>>
 where
@@ -209,7 +233,7 @@ where
     let iter = ops.into_iter();
     let count = u32::try_from(iter.len())
         .map_err(|_| Error::InvalidArgument("TKV1 batch operation count exceeds u32".into()))?;
-    let mut out = Vec::with_capacity(capacity_hint.max(8));
+    let mut out = Vec::with_capacity(capacity_hint.max(TKV1_HEADER_BYTES));
     out.extend_from_slice(TKV1_MAGIC);
     out.extend_from_slice(&count.to_be_bytes());
     for op in iter {
@@ -261,11 +285,7 @@ pub fn decode_tkv1_with<'a, T>(
     is_allowed_kv_key: impl Fn(&[u8]) -> bool,
     mut on_op: impl FnMut(KvBatchOp<'a>) -> T,
 ) -> Result<Vec<T>> {
-    if bytes.len() > limits.max_transfer_bytes {
-        return Err(Error::InvalidArgument(
-            "TKV1 batch exceeds store transfer limit".into(),
-        ));
-    }
+    check_tkv1_transfer(bytes.len(), limits.max_transfer_bytes)?;
     let mut reader = BinaryReader::new(bytes, "TKV1 batch");
     reader.expect_magic(TKV1_MAGIC)?;
     let count = reader.read_u32_be()? as usize;
@@ -371,6 +391,29 @@ pub fn decode_tkv1_owned(
 mod tests {
     use super::*;
     use model::binary::{assert_rejects_legacy_json, assert_unchecksummed_codec_contract};
+
+    #[test]
+    fn tkv1_put_batch_size_matches_encoder() -> Result<()> {
+        let puts = [
+            KvBatchOp::Put(b"\x82br/test\0a", b"live"),
+            KvBatchOp::Put(b"\x82br/test\0bc", b"\0"),
+        ];
+        for ops in [&puts[..0], &puts[..1], &puts[..]] {
+            let logical_bytes = ops
+                .iter()
+                .map(|op| match op {
+                    KvBatchOp::Put(key, value) => key.len() + value.len(),
+                    _ => unreachable!(),
+                })
+                .sum();
+            let encoded = encode_tkv1_ops(ops.iter().copied(), 0)?;
+            assert_eq!(
+                tkv1_put_batch_bytes(ops.len(), logical_bytes),
+                encoded.len()
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn tkv1_codec_satisfies_binary_contract_and_covers_all_seven_engines() {
