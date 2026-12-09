@@ -48,6 +48,9 @@ pub struct LiveRdbStack {
     pub ca_pem: Vec<u8>,
     pub edge_cert_pem: Vec<u8>,
     pub edge_key_pem: Vec<u8>,
+    /// `PeerRole::IdVault` leaf (SAN `localhost`) for a test id-vault the gateway dials.
+    pub id_vault_cert_pem: Vec<u8>,
+    pub id_vault_key_pem: Vec<u8>,
     gw_tls_dir: PathBuf,
     pg_cert_path: PathBuf,
     pg_key_path: PathBuf,
@@ -187,6 +190,8 @@ impl LiveRdbStack {
             ca_pem,
             edge_cert_pem,
             edge_key_pem,
+            id_vault_cert_pem: ic,
+            id_vault_key_pem: ik,
             gw_tls_dir,
             pg_cert_path,
             pg_key_path,
@@ -1008,7 +1013,11 @@ fn parse_error_fields(body: &[u8]) -> (String, String) {
 }
 
 /// Signed HTTP/1.1 client for `:8086` AWS RDS Data API (`rds-data`).
+/// Send one SigV4-signed Data API request to a gw-rdb `:8086` listener over cluster
+/// mTLS as the stack's `PeerRole::Edge` leaf (the listener admits only edge peers). `addr` is
+/// the stack's own gateway or a replica gateway sharing its cluster CA.
 pub async fn send_rds_data_request(
+    stack: &LiveRdbStack,
     addr: SocketAddr,
     path: &str,
     body_json: &JsonValue,
@@ -1058,7 +1067,19 @@ pub async fn send_rds_data_request(
     }
     req.push_str("Connection: close\r\n\r\n");
 
-    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let material = pki::tls::ClusterPeerMaterial::from_pem(
+        &stack.edge_cert_pem,
+        &stack.edge_key_pem,
+        &stack.ca_pem,
+    )
+    .unwrap();
+    let mut cfg = (*material.client_config().unwrap()).clone();
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let mut stream = TlsConnector::from(Arc::new(cfg))
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        .await
+        .unwrap();
     stream.write_all(req.as_bytes()).await.unwrap();
     stream.write_all(&body).await.unwrap();
     stream.flush().await.unwrap();

@@ -35,6 +35,7 @@ zeroize.workspace = true
 [dev-dependencies]
 contracts = { path = "../../crates/contracts", features = ["object", "rdb", "sqs", "table", "control"] }
 gamja-agent = { path = "../agent" }
+gateway-kit = { path = "../../crates/gateway-kit", features = ["test-support"] }
 pool = { path = "../../crates/pool" }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

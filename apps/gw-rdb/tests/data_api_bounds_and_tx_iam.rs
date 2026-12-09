@@ -3,6 +3,8 @@
 //! on stateless transaction tokens (`403 AccessDeniedException`).
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "data_api_bounds_and_tx_iam/cluster.rs"]
+mod cluster;
 mod common;
 
 use auth::{
@@ -309,7 +311,6 @@ async fn data_api_releases_budget_immediately_on_request_cancellation() {
 #[tokio::test]
 async fn data_api_rejects_cross_caller_tx_token_with_403_access_denied() {
     let stack = LiveRdbStack::start().await;
-    let data_addr = stack.gw.data_api_addr();
     let resource_arn = "arn:aws:rds:us-east-1:000000000000:cluster:default";
     let secret_arn = "arn:aws:secretsmanager:us-east-1:000000000000:secret:rdb/postgres";
 
@@ -319,7 +320,8 @@ async fn data_api_rejects_cross_caller_tx_token_with_403_access_denied() {
 
     // Caller A (alice) opens a transaction.
     let (st, _, begin_json) = send_rds_data_request(
-        data_addr,
+        &stack,
+        stack.gw.data_api_addr(),
         "/BeginTransaction",
         &json!({
             "resourceArn": resource_arn,
@@ -337,7 +339,8 @@ async fn data_api_rejects_cross_caller_tx_token_with_403_access_denied() {
 
     // Caller B (bob) must be rejected with 403 AccessDeniedException on all tx operations.
     let (st, err_type, _) = send_rds_data_request(
-        data_addr,
+        &stack,
+        stack.gw.data_api_addr(),
         "/Execute",
         &json!({
             "resourceArn": resource_arn,
@@ -355,7 +358,8 @@ async fn data_api_rejects_cross_caller_tx_token_with_403_access_denied() {
     assert_eq!(err_type.as_deref(), Some("AccessDeniedException"));
 
     let (st, err_type, _) = send_rds_data_request(
-        data_addr,
+        &stack,
+        stack.gw.data_api_addr(),
         "/BatchExecute",
         &json!({
             "resourceArn": resource_arn,
@@ -374,7 +378,8 @@ async fn data_api_rejects_cross_caller_tx_token_with_403_access_denied() {
     assert_eq!(err_type.as_deref(), Some("AccessDeniedException"));
 
     let (st, err_type, _) = send_rds_data_request(
-        data_addr,
+        &stack,
+        stack.gw.data_api_addr(),
         "/CommitTransaction",
         &json!({
             "resourceArn": resource_arn,
@@ -390,7 +395,8 @@ async fn data_api_rejects_cross_caller_tx_token_with_403_access_denied() {
     assert_eq!(err_type.as_deref(), Some("AccessDeniedException"));
 
     let (st, err_type, _) = send_rds_data_request(
-        data_addr,
+        &stack,
+        stack.gw.data_api_addr(),
         "/RollbackTransaction",
         &json!({
             "resourceArn": resource_arn,
@@ -407,7 +413,8 @@ async fn data_api_rejects_cross_caller_tx_token_with_403_access_denied() {
 
     // Caller A (alice) can still execute and commit her own transaction cleanly.
     let (st, _, exec_json) = send_rds_data_request(
-        data_addr,
+        &stack,
+        stack.gw.data_api_addr(),
         "/Execute",
         &json!({
             "resourceArn": resource_arn,
@@ -424,7 +431,8 @@ async fn data_api_rejects_cross_caller_tx_token_with_403_access_denied() {
     assert_eq!(st, 200, "alice Execute failed: {exec_json}");
 
     let (st, _, commit_json) = send_rds_data_request(
-        data_addr,
+        &stack,
+        stack.gw.data_api_addr(),
         "/CommitTransaction",
         &json!({
             "resourceArn": resource_arn,
@@ -445,7 +453,6 @@ async fn data_api_rejects_cross_caller_tx_token_with_403_access_denied() {
 async fn data_api_rejects_cross_sts_session_tx_token_sharing_credential_principal() {
     let stack = LiveRdbStack::start().await;
     let authority = stack.authority();
-    let data_addr = stack.gw.data_api_addr();
     let resource_arn = "arn:aws:rds:us-east-1:000000000000:cluster:default";
     let secret_arn = "arn:aws:secretsmanager:us-east-1:000000000000:secret:rdb/postgres";
 
@@ -564,7 +571,8 @@ async fn data_api_rejects_cross_sts_session_tx_token_sharing_credential_principa
 
     // Session A opens a transaction.
     let (st, _, begin_json) = send_rds_data_request(
-        data_addr,
+        &stack,
+        stack.gw.data_api_addr(),
         "/BeginTransaction",
         &json!({
             "resourceArn": resource_arn,
@@ -619,15 +627,24 @@ async fn data_api_rejects_cross_sts_session_tx_token_sharing_credential_principa
             }),
         ),
     ] {
-        let (st, err_type, resp) =
-            send_rds_data_request(data_addr, path, &body, &b_ak, &b_sk, Some(&b_tok)).await;
+        let (st, err_type, resp) = send_rds_data_request(
+            &stack,
+            stack.gw.data_api_addr(),
+            path,
+            &body,
+            &b_ak,
+            &b_sk,
+            Some(&b_tok),
+        )
+        .await;
         assert_eq!(st, 403, "{path} should reject cross-STS session: {resp}");
         assert_eq!(err_type.as_deref(), Some("AccessDeniedException"));
     }
 
     // Session A can still execute and commit its own transaction.
     let (st, _, exec_json) = send_rds_data_request(
-        data_addr,
+        &stack,
+        stack.gw.data_api_addr(),
         "/Execute",
         &json!({
             "resourceArn": resource_arn,
@@ -644,7 +661,8 @@ async fn data_api_rejects_cross_sts_session_tx_token_sharing_credential_principa
     assert_eq!(st, 200, "sts_a Execute failed: {exec_json}");
 
     let (st, _, commit_json) = send_rds_data_request(
-        data_addr,
+        &stack,
+        stack.gw.data_api_addr(),
         "/CommitTransaction",
         &json!({
             "resourceArn": resource_arn,

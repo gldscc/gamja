@@ -233,6 +233,8 @@ impl IdVaultService {
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_cluster;
+#[cfg(test)]
 mod tests_http_budget;
 #[cfg(test)]
 mod tests_security;
