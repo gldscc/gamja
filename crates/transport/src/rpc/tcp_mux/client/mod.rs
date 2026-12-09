@@ -544,7 +544,8 @@ mod tests {
         let (mut sr, _sw) = tokio::io::split(srv_io);
         let cli = TcpMuxClient::spawn_parts(cli_io, Duration::from_secs(5));
         cli.inner.credit_gate.grant_send_credit(0);
-        for i in 0..MAX_QOS_DATA_QUEUE_LEN {
+        // Leave one slot for the opening frame so the next upload frame triggers the reset.
+        for i in 0..(MAX_QOS_DATA_QUEUE_LEN - 1) {
             let h = FrameHeader::new(
                 QosTier::P1,
                 FLAG_FIN,
@@ -559,8 +560,6 @@ mod tests {
                 .push(QosTier::P1, FrameParts::single(h, Bytes::from_static(b"x")))
                 .unwrap();
         }
-        // Let writer pop 1 frame and block on send_window_bytes == 0, leaving 4095 queued.
-        tokio::time::sleep(Duration::from_millis(20)).await;
         let (up_tx, up_rx) = mpsc::channel::<Result<Bytes>>(2);
         up_tx.send(Ok(Bytes::from_static(b"first"))).await.unwrap();
         up_tx.send(Ok(Bytes::from(vec![0xAA; 1024]))).await.unwrap();

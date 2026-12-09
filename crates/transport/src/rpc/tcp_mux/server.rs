@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     rpc::{
-        frame::{DEFAULT_WINDOW_BYTES, FrameHeader, QosTier},
+        frame::{DEFAULT_WINDOW_BYTES, FrameHeader, MAX_FRAME_BODY, QosTier},
         protocol::{FrameEmit, FrameParts, decode_inbound_request, stream_response_frames},
         qos::{CreditGate, QosScheduler},
     },
@@ -27,6 +27,13 @@ use tokio::{
 /// while still bounding per-stream memory and isolating genuinely stalled consumers.
 const SERVER_STREAM_CHANNEL_CAPACITY: usize = 128;
 
+/// Normal queued response payload per P1/P2 tier, sized for two maximum-size frames.
+const RESPONSE_QUEUE_BYTES_PER_TIER: usize = 2 * MAX_FRAME_BODY;
+
+fn response_scheduler() -> QosScheduler<FrameParts> {
+    QosScheduler::with_payload_budget(RESPONSE_QUEUE_BYTES_PER_TIER, FrameParts::total_payload_len)
+}
+
 /// Server-side `GJRPC01` multiplexed TCP connection loop with graceful shutdown drain.
 pub(crate) async fn serve_connection<S>(
     stream: S,
@@ -41,7 +48,7 @@ pub(crate) async fn serve_connection<S>(
     }
     let timeout = state.config.request_timeout;
     let (reader, writer) = tokio::io::split(stream);
-    let sched = Arc::new(QosScheduler::<FrameParts>::new());
+    let sched = Arc::new(response_scheduler());
     let credit_gate = Arc::new(CreditGate::new(
         DEFAULT_WINDOW_BYTES,
         state.config.memory_reserve.clone(),
@@ -684,43 +691,46 @@ mod tests {
             qos::MAX_QOS_DATA_QUEUE_LEN,
         };
 
-        let sched = QosScheduler::<FrameParts>::new();
         let gate = CreditGate::new(DEFAULT_WINDOW_BYTES, None);
-        for i in 0..MAX_QOS_DATA_QUEUE_LEN {
-            sched
-                .push(
+        for (count, payload) in [
+            (MAX_QOS_DATA_QUEUE_LEN, Bytes::new()),
+            (
+                RESPONSE_QUEUE_BYTES_PER_TIER / MAX_FRAME_BODY,
+                Bytes::from(vec![0; MAX_FRAME_BODY]),
+            ),
+        ] {
+            let sched = response_scheduler();
+            for i in 0..count {
+                let header = FrameHeader::new(
                     QosTier::P1,
-                    FrameParts::empty(
-                        FrameHeader::new(
-                            QosTier::P1,
-                            FLAG_FIN,
-                            opcode::TABLE_OP,
-                            10_000 + i as u32,
-                            0,
-                            64,
-                        )
-                        .unwrap(),
-                    ),
+                    FLAG_FIN,
+                    opcode::TABLE_OP,
+                    10_000 + i as u32,
+                    payload.len() as u32,
+                    64,
                 )
                 .unwrap();
-        }
-        let req_hdr = FrameHeader::new(QosTier::P1, FLAG_FIN, opcode::TABLE_OP, 42, 0, 64).unwrap();
-        let resp = crate::server::reply_error(Error::InvalidArgument("x".into()));
-        push_response_frames(&sched, &gate, &req_hdr, resp).await;
-
-        let mut saw_reset = false;
-        while let Some(frame) = sched.try_pop() {
-            if frame.header.stream_id == 42 {
-                assert!(
-                    frame.header.is_response() && frame.header.is_fin() && frame.header.is_error()
-                );
-                saw_reset = true;
+                sched
+                    .push(QosTier::P1, FrameParts::single(header, payload.clone()))
+                    .unwrap();
             }
+            let req_hdr =
+                FrameHeader::new(QosTier::P1, FLAG_FIN, opcode::TABLE_OP, 42, 0, 64).unwrap();
+            let resp = crate::server::reply_error(Error::InvalidArgument("x".into()));
+            push_response_frames(&sched, &gate, &req_hdr, resp).await;
+
+            let reset = std::iter::from_fn(|| sched.try_pop())
+                .find(|frame| frame.header.stream_id == 42)
+                .expect("server must emit a reset when the outbound queue is full");
+            assert!(reset.header.is_response() && reset.header.is_fin() && reset.header.is_error());
+            assert_eq!(
+                crate::rpc::frame::ResponseHead::decode(&reset.head)
+                    .unwrap()
+                    .0
+                    .status,
+                503
+            );
         }
-        assert!(
-            saw_reset,
-            "server must emit FLAG_RESPONSE|FLAG_FIN|FLAG_ERROR when outbound queue is full"
-        );
 
         // Mid-stream abort frame (FLAG_FIN | FLAG_ERROR without FLAG_RESPONSE) fails response stream cleanly.
         let (tx, mut rx) = mpsc::channel(4);
