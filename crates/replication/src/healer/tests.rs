@@ -293,7 +293,7 @@ fn probe_returns_fanout_executor_error() -> Result<()> {
 fn sweep_fixture(
     policy: ReconcilePolicy,
     panic_on_slab: Option<SlabId>,
-    missing_shard_on_slab: Option<SlabId>,
+    missing_shard_on_slabs: &[SlabId],
 ) -> Result<(tempfile::TempDir, SelfHealer, Arc<ProbeTransport>)> {
     let dir = tempfile::tempdir()?;
     let store = create_store(dir.path(), "sweep.img", 64 << 20, Limits::default())?;
@@ -321,7 +321,7 @@ fn sweep_fixture(
         assert_ne!(fabric.active_slab_id(), slab_id);
         let (_, mut stripes) = probe_fixture(slab_id, profile, 1);
         let mut stripe = Arc::unwrap_or_clone(stripes.pop().unwrap());
-        if missing_shard_on_slab == Some(slab_id) {
+        if missing_shard_on_slabs.contains(&slab_id) {
             stripe.shard_disk_offsets[0] = None;
         }
         fabric.directory().insert(stripe);
@@ -343,7 +343,7 @@ fn sweep_services_later_slabs_and_preserves_grace_after_probe_failure() -> Resul
                 ..ReconcilePolicy::default()
             },
             Some(SlabId(1)),
-            None,
+            &[],
         )?;
         healer.seed_stale_grace_entries_for_test(2, 1_000);
         for pass in 1..=2 {
@@ -379,32 +379,87 @@ fn sweep_services_later_slabs_and_preserves_grace_after_probe_failure() -> Resul
 }
 
 #[test]
-fn sweep_preserves_grace_for_slabs_skipped_at_bandwidth_brake() -> Result<()> {
-    for limit in [2, 4] {
+fn sweep_resumes_pending_slabs_and_preserves_grace_after_bandwidth_brake() -> Result<()> {
+    for limit in [2, 3, 4] {
         let policy = ReconcilePolicy {
             max_stripes_per_sweep: limit,
-            grace_window_secs: 0,
+            grace_window_secs: 5,
             ..ReconcilePolicy::default()
         };
         let max_repair_bytes_per_sec = policy.max_repair_bytes_per_sec;
-        let (_dir, healer, transport) = sweep_fixture(policy, None, Some(SlabId(1)))?;
-        healer.seed_stale_grace_entries_for_test(2, 1_000);
-        healer.state.lock().bucket.spend(max_repair_bytes_per_sec);
+        let braked_slab = SlabId(2);
+        let pending_slab = SlabId(3);
+        let stale_slab = SlabId(4);
+        let (_dir, healer, transport) = sweep_fixture(policy, None, &[braked_slab, pending_slab])?;
+        healer.seed_stale_grace_entries_for_test(4, 1_000);
+        {
+            let mut state = healer.state.lock();
+            let pending = state
+                .first_unhealthy_seen
+                .get_mut(&(pending_slab, 0))
+                .unwrap();
+            pending.first_seen_ms = 8_000;
+            pending.last_seen_ms = 8_000;
+            state.bucket.spend(max_repair_bytes_per_sec);
+        }
 
         let report = healer.sweep()?;
-        assert_eq!(report.stripes_scanned, 1);
+        assert_eq!(report.stripes_scanned, 2);
         assert_eq!(
             report.brake_triggered,
             Some(BrakeReason::BandwidthBudgetExhausted)
         );
-        assert!(!transport.shard_reads.lock().contains_key(&SlabId(2)));
-        if limit == 2 {
-            assert_eq!(healer.sweep()?.stripes_healthy, 1);
+        assert!(!transport.shard_reads.lock().contains_key(&pending_slab));
+        {
+            let state = healer.state.lock();
+            assert_eq!(
+                state.first_unhealthy_seen[&(pending_slab, 0)].last_seen_ms,
+                8_000
+            );
+            assert!(state.first_unhealthy_seen.contains_key(&(stale_slab, 0)));
         }
+
+        // Simulate the shard becoming reachable between ticks.
+        let dir = healer.fabric.directory();
+        let stripe = dir.slab_stripes(braked_slab).pop().unwrap();
+        let mut recovered = Arc::unwrap_or_clone(stripe);
+        recovered.shard_disk_offsets[0] = recovered.shard_disk_offsets[1];
+        dir.insert(recovered);
+
+        let report = healer.sweep()?;
+        assert_eq!(report.stripes_scanned, 2);
+        assert_eq!(report.stripes_healthy, 1);
         assert_eq!(
-            healer.state.lock().first_unhealthy_seen[&(SlabId(2), 0)].last_seen_ms,
-            1_000
+            report.brake_triggered,
+            Some(BrakeReason::GraceWindowPending)
         );
+        let reads = transport.shard_reads.lock();
+        assert_eq!(reads[&SlabId(1)], 4);
+        assert_eq!(reads[&braked_slab], 7);
+        assert_eq!(reads[&pending_slab], 3);
+        let state = healer.state.lock();
+        let pending = &state.first_unhealthy_seen[&(pending_slab, 0)];
+        assert_eq!(pending.first_seen_ms, 8_000);
+        assert_eq!(pending.last_seen_ms, 10_000);
+        assert!(!state.first_unhealthy_seen.contains_key(&(stale_slab, 0)));
+    }
+    Ok(())
+}
+
+#[test]
+fn sweep_completes_a_pass_when_the_final_page_is_exactly_full() -> Result<()> {
+    let (_dir, healer, _) = sweep_fixture(
+        ReconcilePolicy {
+            max_stripes_per_sweep: 3,
+            ..ReconcilePolicy::default()
+        },
+        None,
+        &[],
+    )?;
+    healer.seed_stale_grace_entries_for_test(4, 1_000);
+    for _ in 0..2 {
+        assert_eq!(healer.sweep()?.stripes_healthy, 3);
+        assert_eq!(healer.tracked_grace_count(), 0);
     }
     Ok(())
 }
