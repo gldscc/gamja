@@ -5,6 +5,7 @@ use crate::{
     coordinator_2pc::PartitionExecutor,
     error::{DynamoError, DynamoErrorMapper},
     mapper::TableControlPlane,
+    schema_refresh::{SCHEMA_MISMATCH_REFRESH_COOLDOWN, SchemaRefreshCoalescer},
     vector::VectorGatewayBackend,
 };
 use contracts::table::{
@@ -12,8 +13,8 @@ use contracts::table::{
     PartitionId, PartitionRange, TableDdlPort, TableId, TableName, TablePort, TableScanPort,
     TableSchema, VectorSearchPort,
 };
-use model::{Error, cache::ShardedTtlClockCache};
-use std::{sync::Arc, time::Duration};
+use model::Error;
+use std::sync::Arc;
 #[cfg(test)]
 use transport::DirectoryFetcher;
 use transport::{
@@ -25,15 +26,13 @@ use transport::{
 /// Default bounded cache capacity for on-demand table directories and schemas.
 pub const DEFAULT_LRU_CAP: usize = 4096;
 
-const SCHEMA_MISMATCH_REFRESH_COOLDOWN: Duration = Duration::from_secs(1);
-
 /// Live cluster backend wiring `ControllerClient` + `AgentPool` + `PooledTableClient`
 /// with bounded on-demand CLOCK directory and schema caching.
 pub struct LiveTableBackend {
     pub(crate) pool: AgentPool,
     controller: Option<ControllerClient>,
     pooled: PooledTableClient,
-    schema_refresh_cooldown: ShardedTtlClockCache<String, ()>,
+    schema_refresh: SchemaRefreshCoalescer,
 }
 
 impl LiveTableBackend {
@@ -52,7 +51,7 @@ impl LiveTableBackend {
             pool,
             controller,
             pooled,
-            schema_refresh_cooldown: ShardedTtlClockCache::new(
+            schema_refresh: SchemaRefreshCoalescer::new(
                 cap.min(DEFAULT_LRU_CAP),
                 SCHEMA_MISMATCH_REFRESH_COOLDOWN,
             ),
@@ -135,6 +134,7 @@ impl TableControlPlane for LiveTableBackend {
                 directory,
             }
         };
+        self.schema_refresh.invalidate(&req.schema.name);
         self.pooled.invalidate_schema_by_name(&req.schema.name);
         self.pooled.invalidate_table(req.schema.id);
         let _ = self.pooled.put_cached_schema(reply.schema.clone());
@@ -260,6 +260,7 @@ impl TableControlPlane for LiveTableBackend {
                 deleted: true,
             }
         };
+        self.schema_refresh.invalidate(table_name);
         self.pooled.invalidate_schema_by_name(table_name);
         self.pooled.invalidate_table(reply.table_id);
         Ok(reply)
@@ -377,15 +378,11 @@ impl PartitionExecutor for LiveTableBackend {
         let Ok(name_key) = TableName::parse(table_name) else {
             return Ok(None);
         };
-        if self.schema_refresh_cooldown.get(table_name).is_some() {
-            return Ok(None);
-        }
-        self.schema_refresh_cooldown
-            .insert(table_name.to_owned(), ());
-        self.pooled
-            .refresh_schema_by_name(&name_key)
-            .map(Some)
-            .map_err(DynamoErrorMapper::from_model_error)
+        self.schema_refresh.refresh(table_name, || {
+            self.pooled
+                .refresh_schema_by_name(&name_key)
+                .map_err(DynamoErrorMapper::from_model_error)
+        })
     }
 }
 

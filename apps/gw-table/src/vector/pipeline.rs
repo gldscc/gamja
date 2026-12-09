@@ -45,6 +45,7 @@ pub(crate) trait QueryPlan {
     fn include_item(req: &Self::Req) -> bool;
     fn strip_attr<'a>(req: &Self::Req, schema: &'a TableSchema) -> Option<&'a str>;
     fn set_include_item(req: &mut Self::Req, include_item: bool);
+    fn set_table_id(req: &mut Self::Req, table_id: TableId);
 
     fn execute_branch(
         port: &dyn TableBranchPort,
@@ -207,13 +208,16 @@ fn exec_first_partition<Q: QueryPlan>(
     match Q::execute_partition(port.as_ref(), req) {
         Ok(r) => Ok(r),
         Err(err) if PooledTableClient::is_schema_stale_error(&err) => {
-            executor.try_refresh_schema_on_mismatch(&schema.name)?;
-            let refreshed = executor.directory(schema.id)?;
+            let refreshed_schema = executor.try_refresh_schema_on_mismatch(&schema.name)?;
+            let active = refreshed_schema.as_deref().unwrap_or(schema);
+            let refreshed = executor.directory(active.id)?;
             let retry_port = match refreshed.partitions.first() {
-                Some(p) => vector_backend.vector_port_for_partition(schema.id, p.id)?,
+                Some(p) => vector_backend.vector_port_for_partition(active.id, p.id)?,
                 None => vector_backend.primary_vector_port()?,
             };
-            Q::execute_partition(retry_port.as_ref(), req)
+            let mut retry_req = req.clone();
+            Q::set_table_id(&mut retry_req, active.id);
+            Q::execute_partition(retry_port.as_ref(), &retry_req)
                 .map_err(DynamoErrorMapper::from_model_error)
         }
         Err(err) => Err(DynamoErrorMapper::from_model_error(err)),
@@ -240,14 +244,28 @@ fn exec_partition_routed<Q: QueryPlan>(
         Err(err)
             if is_partition_moved_error(&err) || PooledTableClient::is_schema_stale_error(&err) =>
         {
-            if PooledTableClient::is_schema_stale_error(&err) {
-                executor.try_refresh_schema_on_mismatch(&schema.name)?;
+            let refreshed_schema = if PooledTableClient::is_schema_stale_error(&err) {
+                executor.try_refresh_schema_on_mismatch(&schema.name)?
             } else {
                 let _ = executor.refresh_directory(schema.id)?;
-            }
-            let fresh = executor.route_key(schema.id, &pk_bytes)?;
-            let fresh_port = vector_backend.vector_port_for_partition(schema.id, fresh.id)?;
-            Q::execute_partition(fresh_port.as_ref(), req)
+                None
+            };
+            let active = refreshed_schema.as_deref().unwrap_or(schema);
+            let retry_pk_bytes =
+                if active.key_schema.partition_key.kind != schema.key_schema.partition_key.kind {
+                    pk_attr
+                        .as_key_scalar(active.key_schema.partition_key.kind)
+                        .map_err(|e| DynamoError::validation(e.to_string()))?
+                        .encode_order_key()
+                        .map_err(|e| DynamoError::validation(e.to_string()))?
+                } else {
+                    pk_bytes
+                };
+            let fresh = executor.route_key(active.id, &retry_pk_bytes)?;
+            let fresh_port = vector_backend.vector_port_for_partition(active.id, fresh.id)?;
+            let mut retry_req = req.clone();
+            Q::set_table_id(&mut retry_req, active.id);
+            Q::execute_partition(fresh_port.as_ref(), &retry_req)
                 .map_err(DynamoErrorMapper::from_model_error)
         }
         Err(err) => Err(DynamoErrorMapper::from_model_error(err)),
@@ -273,4 +291,195 @@ pub(super) fn apply_hydrated_hits<T>(
         }
     }
     Ok(populated)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{error::DynamoErrorCode, test_support::make_schema, vector::http::DensePlan};
+    use contracts::table::{
+        CompactVectorsReq, CompactVectorsResp, HybridQueryReq, HybridQueryResp,
+        MultiVectorQueryReq, MultiVectorQueryResp, PartitionDirectorySnapshot, PartitionId,
+        TablePort, VectorQueryReq, VectorQueryResp,
+    };
+    use parking_lot::Mutex;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct StaleVectorPort {
+        expected_table_id: TableId,
+        seen_table_ids: Mutex<Vec<TableId>>,
+    }
+
+    impl VectorSearchPort for StaleVectorPort {
+        fn vector_query(&self, req: &VectorQueryReq) -> model::Result<VectorQueryResp> {
+            self.seen_table_ids.lock().push(req.table_id);
+            if req.table_id != self.expected_table_id {
+                return Err(model::Error::invalid_input(
+                    "vector_query",
+                    "schema mismatch: stale table_id",
+                ));
+            }
+            Ok(VectorQueryResp {
+                hits: Vec::new(),
+                probed_lists: 0,
+            })
+        }
+
+        fn hybrid_query(&self, _req: &HybridQueryReq) -> model::Result<HybridQueryResp> {
+            unreachable!()
+        }
+
+        fn multi_vector_query(
+            &self,
+            _req: &MultiVectorQueryReq,
+        ) -> model::Result<MultiVectorQueryResp> {
+            unreachable!()
+        }
+
+        fn compact_vectors(&self, _req: &CompactVectorsReq) -> model::Result<CompactVectorsResp> {
+            unreachable!()
+        }
+    }
+
+    struct RetryVectorHarness {
+        v2: Arc<TableSchema>,
+        port: Arc<StaleVectorPort>,
+        refresh_calls: AtomicUsize,
+        routed_table_ids: Mutex<Vec<TableId>>,
+    }
+
+    impl PartitionExecutor for RetryVectorHarness {
+        fn resolve_schema(&self, _: &str) -> Result<Arc<TableSchema>, DynamoError> {
+            Ok(Arc::clone(&self.v2))
+        }
+        fn resolve_schema_by_id(&self, _: TableId) -> Result<Arc<TableSchema>, DynamoError> {
+            Ok(Arc::clone(&self.v2))
+        }
+        fn directory(
+            &self,
+            table_id: TableId,
+        ) -> Result<Arc<PartitionDirectorySnapshot>, DynamoError> {
+            self.routed_table_ids.lock().push(table_id);
+            Ok(Arc::new(PartitionDirectorySnapshot {
+                table_id,
+                epoch: 1,
+                partitions: vec![PartitionRange {
+                    id: PartitionId(1),
+                    table_id,
+                    group_id: contracts::table::ReplicaGroupId([1; 16]),
+                    start_key: Vec::new(),
+                    end_key: None,
+                    epoch: 1,
+                }],
+            }))
+        }
+        fn refresh_directory(
+            &self,
+            table_id: TableId,
+        ) -> Result<Arc<PartitionDirectorySnapshot>, DynamoError> {
+            self.directory(table_id)
+        }
+        fn route_key(&self, table_id: TableId, _: &[u8]) -> Result<PartitionRange, DynamoError> {
+            self.routed_table_ids.lock().push(table_id);
+            Ok(PartitionRange {
+                id: PartitionId(1),
+                table_id,
+                group_id: contracts::table::ReplicaGroupId([1; 16]),
+                start_key: Vec::new(),
+                end_key: None,
+                epoch: 1,
+            })
+        }
+        fn port_for_partition(
+            &self,
+            _: TableId,
+            _: PartitionId,
+        ) -> Result<Arc<dyn TablePort>, DynamoError> {
+            Err(DynamoError::new(
+                DynamoErrorCode::InternalServerError,
+                "unused",
+            ))
+        }
+        fn primary_port(&self) -> Result<Arc<dyn TablePort>, DynamoError> {
+            Err(DynamoError::new(
+                DynamoErrorCode::InternalServerError,
+                "unused",
+            ))
+        }
+        fn try_refresh_schema_on_mismatch(
+            &self,
+            _: &str,
+        ) -> Result<Option<Arc<TableSchema>>, DynamoError> {
+            self.refresh_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(Arc::clone(&self.v2)))
+        }
+    }
+
+    impl VectorGatewayBackend for RetryVectorHarness {
+        fn vector_port_for_partition(
+            &self,
+            _: TableId,
+            _: PartitionId,
+        ) -> Result<Arc<dyn VectorSearchPort>, DynamoError> {
+            Ok(Arc::clone(&self.port) as Arc<dyn VectorSearchPort>)
+        }
+        fn primary_vector_port(&self) -> Result<Arc<dyn VectorSearchPort>, DynamoError> {
+            Ok(Arc::clone(&self.port) as Arc<dyn VectorSearchPort>)
+        }
+        fn compact_vectors_cluster(
+            &self,
+            _req: &CompactVectorsReq,
+        ) -> Result<CompactVectorsResp, DynamoError> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn vector_retry_consumes_refreshed_schema_table_id_for_first_and_routed_paths() {
+        let v1 = make_schema(1, "vecs", false, 100, 100);
+        let v2 = Arc::new(make_schema(2, "vecs", false, 100, 100));
+        let port = Arc::new(StaleVectorPort {
+            expected_table_id: v2.id,
+            seen_table_ids: Mutex::new(Vec::new()),
+        });
+        let harness = RetryVectorHarness {
+            v2: Arc::clone(&v2),
+            port: Arc::clone(&port),
+            refresh_calls: AtomicUsize::new(0),
+            routed_table_ids: Mutex::new(Vec::new()),
+        };
+        let req = VectorQueryReq {
+            table_id: v1.id,
+            index_name: "emb".to_owned(),
+            vector: vec![1.0, 0.0],
+            top_k: 5,
+            nprobe: None,
+            oversample: None,
+            filter: None,
+            partition_key: None,
+            consistent_read: false,
+            include_item: false,
+            include_vector: false,
+        };
+
+        // First-partition retry consumes refreshed V2 table_id.
+        exec_first_partition::<DensePlan>(&req, &v1, Some(PartitionId(1)), &harness, &harness)
+            .expect("first-partition retry must succeed with refreshed V2 table_id");
+        assert_eq!(harness.refresh_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(*port.seen_table_ids.lock(), vec![v1.id, v2.id]);
+        assert_eq!(*harness.routed_table_ids.lock(), vec![v2.id]);
+
+        // Partition-routed retry also consumes refreshed V2 table_id.
+        port.seen_table_ids.lock().clear();
+        harness.routed_table_ids.lock().clear();
+        let pk_attr = AttributeValue::S("tenant-1".to_owned());
+        exec_partition_routed::<DensePlan>(&pk_attr, &req, &v1, &harness, &harness)
+            .expect("partition-routed retry must succeed with refreshed V2 table_id");
+        assert_eq!(harness.refresh_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(*port.seen_table_ids.lock(), vec![v1.id, v2.id]);
+        assert_eq!(*harness.routed_table_ids.lock(), vec![v1.id, v2.id]);
+    }
 }

@@ -91,6 +91,10 @@ impl QueryPlan for HybridPlan {
         req.include_item = include_item;
     }
 
+    fn set_table_id(req: &mut Self::Req, table_id: TableId) {
+        req.table_id = table_id;
+    }
+
     fn execute_branch(
         port: &dyn TableBranchPort,
         req: &Self::Req,
@@ -219,6 +223,10 @@ impl QueryPlan for MultiVecPlan {
 
     fn set_include_item(req: &mut Self::Req, include_item: bool) {
         req.include_item = include_item;
+    }
+
+    fn set_table_id(req: &mut Self::Req, table_id: TableId) {
+        req.table_id = table_id;
     }
 
     fn execute_branch(

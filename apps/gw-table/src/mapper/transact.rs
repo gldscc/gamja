@@ -46,7 +46,7 @@ pub(super) fn handle_transact_write(
         client_request_token,
         items: actions,
     };
-    let _ = coordinator.execute(&req)?;
+    let _ = coordinator.execute_with_executor(executor, &req)?;
     Ok(serde_json::json!({}))
 }
 

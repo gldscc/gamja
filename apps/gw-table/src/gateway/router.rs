@@ -1,6 +1,9 @@
 //! HTTP routing, SigV4/IAM authorization, and blocking task dispatch for `gamja-gw-table`.
 
-use super::validate::{RouteKind, collect_budgeted_body, extract_amz_target, parse_route};
+use super::{
+    schema_pin::PinnedSchemaExecutor,
+    validate::{RouteKind, collect_budgeted_body, extract_amz_target, parse_route},
+};
 use crate::{
     admission::TableAdmissionController,
     auth_sigv4::{SigV4Request, SigV4Verifier, TableAuthContext},
@@ -174,10 +177,14 @@ impl GatewayApp {
             Ok(m) => m,
             Err(err) => return DynamoErrorMapper::to_http_response(&err, req_id),
         };
+        let request_executor: Arc<dyn PartitionExecutor> = Arc::new(PinnedSchemaExecutor::new(
+            Arc::clone(&self.executor),
+            auth_meta.table_names.len(),
+        ));
         let auth_ctx = TableAuthContext {
             op: Some(auth_meta.op),
             body: Some(&json_body),
-            executor: Some(&self.executor),
+            executor: Some(&request_executor),
             source_ip: transport.source_ip,
             secure_transport: transport.secure_transport,
         };
@@ -207,7 +214,7 @@ impl GatewayApp {
                     &target,
                     json_body.as_ref(),
                     app.control.as_ref(),
-                    app.executor.as_ref(),
+                    request_executor.as_ref(),
                     app.vector_backend.as_ref(),
                     app.coordinator.as_ref(),
                     app.admission.as_ref(),

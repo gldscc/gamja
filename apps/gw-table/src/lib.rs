@@ -11,6 +11,7 @@ mod error;
 mod gateway;
 mod leading_keys;
 mod mapper;
+mod schema_refresh;
 mod vector;
 
 #[cfg(test)]
