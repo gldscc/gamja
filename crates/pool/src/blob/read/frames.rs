@@ -1,4 +1,7 @@
-use super::{ExtentWindow, ManifestCursor, NativeBlob, READ_BYTES, WholeDigest, owned, range_end};
+use super::{
+    ExtentWindow, ManifestCursor, NativeBlob, READ_BYTES, WholeDigest, extent_read_bytes, owned,
+    range_end,
+};
 use contracts::slab::ExtentPtr;
 use model::{AtomicPeak, CachePadded, Error, PreparedReceipt, Result};
 use std::{
@@ -139,7 +142,9 @@ impl NativeBlob {
             let window =
                 prefetch.collect(&mut cursor, offset..end, position, scope.prefetch_bytes())?;
             let ptrs: Vec<ExtentPtr> = window.iter().map(|&(_, ptr)| ptr).collect();
+            let extra = scope.reserve_prefetch_overflow(extent_read_bytes(&ptrs[0]))?;
             let fetched = self.inner.slab.get_batch(&ptrs)?;
+            drop(extra);
             for ((entry, ptr), slab_bytes) in window.into_iter().zip(fetched) {
                 // A producer credit is part of the same two queued/in-flight slots.
                 let mut credit = Some(sink.reserve_credit()?);

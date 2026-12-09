@@ -107,7 +107,7 @@ fn chunk(index: usize) -> Vec<u8> {
     vec![index as u8 + 1; CHUNK_BYTES]
 }
 
-fn manifest(store: &Store) -> PreparedReceipt {
+fn max_chunk_manifest(store: &Store) -> PreparedReceipt {
     let mut digest = blake3::Hasher::new();
     let ptrs: Vec<_> = (0..CHUNKS)
         .map(|index| {
@@ -124,20 +124,24 @@ fn manifest(store: &Store) -> PreparedReceipt {
             }
         })
         .collect();
+    install_manifest(store, &ptrs, ChunkId(*digest.finalize().as_bytes()))
+}
+
+fn install_manifest(store: &Store, ptrs: &[ExtentPtr], hash: ChunkId) -> PreparedReceipt {
     let dataset = DatasetId(7);
     let operation = OperationId(831);
     let stage = Stage {
         kind: crate::blob::StageKind::Prepared,
         epoch: 2,
-        logical: (CHUNKS * CHUNK_BYTES) as u64,
-        chunks: CHUNKS as u64,
-        hash: ChunkId(*digest.finalize().as_bytes()),
+        logical: ptrs.iter().map(|ptr| u64::from(ptr.raw_len)).sum(),
+        chunks: ptrs.len() as u64,
+        hash,
         shared: None,
         merkle_digest: false,
     };
     store
         .transaction(|tx| {
-            crate::blob::batch::write_manifest(tx, dataset, operation, 0, &ptrs)?;
+            crate::blob::batch::write_manifest(tx, dataset, operation, 0, ptrs)?;
             tx.put(&keys::stage(dataset, operation), &stage.encode())
         })
         .unwrap();
@@ -170,7 +174,7 @@ fn concurrent_reads(read: impl Fn(Arc<NativeBlob>, &PreparedReceipt, &Decoded) +
         NativeBlob::initialize_with_slab(store.clone(), slabs[0].clone(), None).unwrap(),
         NativeBlob::open_with_slab(store.clone(), slabs[1].clone(), None).unwrap(),
     ];
-    let receipt = manifest(&store);
+    let receipt = max_chunk_manifest(&store);
     let baseline = store.budget_stats().used_bytes;
     // Leave room for both read leases and metadata, with less than a third read lease free.
     let pressure = store
@@ -249,4 +253,65 @@ fn frame_prefetch_accounts_for_concurrent_uncached_batches_and_outstanding_loans
         drop(sink);
         assert_eq!(blob.frame_read_stats().live_chunk_loans, 0);
     });
+}
+
+#[test]
+fn cold_delta_base_is_admitted_before_range_or_frame_decode() {
+    let dir = tempfile::tempdir().unwrap();
+    let group = Group::create_image(dir.path().join("cold-delta.img"), 128 << 20).unwrap();
+    let limits = Limits {
+        cache_bytes: 0,
+        ..Limits::default()
+    };
+    let store = Arc::new(Store::new(group, limits).unwrap());
+    let writer = NativeBlob::initialize(store.clone()).unwrap();
+    let base_len = contracts::slab::MAX_CHUNK_BYTES as usize;
+    let mut base = crate::test_support::pattern_bytes(base_len, 0xdead_beef);
+    base[..base_len / 4].fill(0);
+    let mut target = base[base_len - 32 * 1024..].to_vec();
+    target[128..256].fill(0x3c);
+    let sketch = cdc::Sketch([1, 2, 3]);
+    let base_ptr = writer.slab().put_batch(&[(&base, sketch)]).unwrap()[0];
+    let target_ptr = writer.slab().put_batch(&[(&target, sketch)]).unwrap()[0];
+    assert_eq!(base_ptr.codec, Codec::Zstd);
+    assert_eq!(target_ptr.codec, Codec::Delta);
+    assert_eq!(target_ptr.delta_base, base_ptr.as_base());
+    let receipt = install_manifest(&store, &[target_ptr], ChunkId::from_bytes(&target));
+    drop(writer);
+
+    // A fresh fabric has no prepared dictionary. The Store also disables its Slab read cache.
+    let blob = NativeBlob::open(store.clone()).unwrap();
+    let fabric = blob.fabric().unwrap();
+    let baseline = store.budget_stats().used_bytes;
+    let pressure = store
+        .reserve_memory(store.limits().memory_bytes - baseline - READ_BYTES - 2 * CHUNK_BYTES)
+        .unwrap();
+    let mut sink = RetainingSink::default();
+    assert!(matches!(
+        blob.range_frames(&receipt, 0, 1, &mut sink),
+        Err(Error::ResourceExhausted(_))
+    ));
+    assert!(sink.loans.is_empty());
+    drop(pressure);
+
+    let pressure = store
+        .reserve_memory(store.limits().memory_bytes - baseline - 4 * CHUNK_BYTES)
+        .unwrap();
+    let mut output = Vec::new();
+    assert!(matches!(
+        blob.range(&receipt, 0, 1, &mut output),
+        Err(Error::ResourceExhausted(_))
+    ));
+    assert!(output.is_empty());
+    assert_eq!(fabric.reader().stats().direct_1hop_reads, 0);
+    drop(pressure);
+
+    blob.range(&receipt, 0, 1, &mut output).unwrap();
+    assert_eq!(output, target[..1]);
+    assert_eq!(fabric.reader().stats().direct_1hop_reads, 2);
+    blob.range_frames(&receipt, 0, 1, &mut sink).unwrap();
+    assert_eq!(sink.loans[0].as_ref(), &target[..1]);
+    assert_eq!(fabric.reader().stats().direct_1hop_reads, 4);
+    drop(sink);
+    assert_eq!(store.budget_stats().used_bytes, baseline);
 }

@@ -39,6 +39,18 @@ impl Scope {
         // Prior batches may still have two retained chunk owners when the next batch is fetched.
         self.memory.bytes() - LOAN_BYTES
     }
+    pub fn reserve_prefetch_overflow(
+        &self,
+        first_extent_bytes: usize,
+    ) -> Result<Option<MemoryLease>> {
+        // Only a cold delta base can make a single extent exceed the frame prefetch budget.
+        // Hold the supplemental lease through decoding. The result fits in the regular scope.
+        first_extent_bytes
+            .checked_sub(self.prefetch_bytes())
+            .filter(|&bytes| bytes > 0)
+            .map(|bytes| self.snapshot.reserve_memory(bytes))
+            .transpose()
+    }
     pub fn acquire(self: &Arc<Self>) -> Loan {
         loop {
             let current = self.available_credits.load(Ordering::Acquire);

@@ -41,6 +41,12 @@ fn range_read_bytes(length: u64) -> usize {
     (length.min(READ_BYTES as u64) as usize).max(4096)
 }
 
+fn extent_read_bytes(ptr: &ExtentPtr) -> usize {
+    // A cold delta read can hold its decoded base and a copy for the decoder dictionary.
+    // Relocation preserves the base content or makes the extent standalone.
+    ptr.raw_len as usize + ptr.delta_base.map_or(0, |base| 2 * base.raw_len as usize)
+}
+
 impl NativeBlob {
     pub fn manifest(&self, receipt: &PreparedReceipt) -> Result<ManifestCursor> {
         self.manifest_from(receipt, 0)
@@ -130,8 +136,8 @@ impl NativeBlob {
         let mut prefetch = ExtentWindow::default();
         while position < end {
             let window = prefetch.collect(&mut cursor, offset..end, position, memory.bytes())?;
-            // A short range can touch a chunk larger than its original reservation.
-            let first_bytes = window[0].1.raw_len as usize;
+            // A full extent and its cold base can exceed the initial range reservation.
+            let first_bytes = extent_read_bytes(&window[0].1);
             if first_bytes > memory.bytes() {
                 memory.resize(first_bytes)?;
             }
@@ -206,13 +212,13 @@ impl ExtentWindow {
             if ptr.raw_len != entry.logical_bytes {
                 return Err(Error::corruption("Manifest and slab extent lengths differ"));
             }
-            let bytes = ptr.raw_len as usize;
             // Native manifests are written with FastCDC chunks or smaller fixed filesystem blocks.
-            if bytes > model::cdc::MAX_BYTES {
+            if ptr.raw_len as usize > model::cdc::MAX_BYTES {
                 return Err(Error::corruption(
                     "native chunk exceeds maximum chunk length",
                 ));
             }
+            let bytes = extent_read_bytes(&ptr);
             if bytes > remaining && !window.is_empty() {
                 self.pending = Some((entry, ptr));
                 break;
