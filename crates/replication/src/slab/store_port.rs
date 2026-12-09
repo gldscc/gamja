@@ -149,6 +149,7 @@ impl SlabPort for SlabFabric {
         })();
         if let Err(err) = res {
             if !rollback.is_empty() {
+                let _release_guard = self.cas.begin_release(&rollback);
                 let _ = self.cas.release_batch(&rollback);
             }
             return Err(err);

@@ -289,3 +289,108 @@ fn concurrent_idempotent_release_after_validation_before_append_succeeds_without
 -> Result<()> {
     run_release_after_validation_before_append_test(true)
 }
+
+#[test]
+fn concurrent_no_wal_pin_batch_error_rollback_waits_for_base_pin_and_cleans_up() -> Result<()> {
+    let dir = TempDir::new()?;
+    let img = dir.path().join("delta-base-pin-no-wal-rollback.img");
+    let target = make_target(12, "node-12", "zone-a", "rack-1");
+    let replica = target.replica;
+
+    let base = make_semi_compressible_base(0xD1B5_4A32_D192_ED04, 64 * 1024);
+    let delta_like = make_delta_variant(&base);
+
+    let block = Arc::new(BlockTransport::new());
+    let _ring = block.open_or_format_disk(replica, &img, 32 << 20, "disk-12")?;
+    let transport = Arc::new(CountingTransport {
+        inner: Arc::clone(&block),
+        appended_stripes: AtomicUsize::new(0),
+    });
+    let mut cfg = SlabConfig::new(vec![target]);
+    cfg.meta_ring = None;
+    cfg.cache_budget_bytes = 0;
+    let fabric = Arc::new(SlabFabric::new(
+        cfg,
+        Arc::clone(&transport) as Arc<dyn ShardTransport>,
+    )?);
+
+    let base_ptr = fabric.put(&base)?;
+    assert_eq!(base_ptr.codec, Codec::Zstd);
+    assert_eq!(fabric.cas.refcount_of(base_ptr.content_id), Some(1));
+    let stripes_after_base = transport.appended_stripes.load(Ordering::Acquire);
+    assert_eq!(stripes_after_base, 1);
+
+    // Mismatched raw_len forces no-WAL pin_batch to pin base_ptr and then roll it back.
+    let mut bad_raw_len_ptr = base_ptr;
+    bad_raw_len_ptr.raw_len = base_ptr.raw_len - 1;
+
+    let barrier = Arc::new(Barrier::new(2));
+    let barrier_pin = Arc::clone(&barrier);
+    let fabric_pin = Arc::clone(&fabric);
+    let pin_rollback = std::thread::spawn(move || -> Result<Vec<ExtentPtr>> {
+        barrier_pin.wait();
+        fabric_pin.pin_batch(&[bad_raw_len_ptr])
+    });
+
+    let batch_items = vec![(
+        delta_like.as_slice(),
+        GearTable::DEFAULT.sketch(&delta_like),
+    )];
+    let fabric_hook = Arc::clone(&fabric);
+    let transport_hook = Arc::clone(&transport);
+    let batch_ptrs = with_before_commit_hook(
+        move |delta_bases| {
+            assert!(
+                delta_bases.contains(&base_ptr.content_id),
+                "staged delta must reference base_ptr before commit"
+            );
+            assert_eq!(fabric_hook.cas.refcount_of(base_ptr.content_id), Some(1));
+            barrier.wait();
+            fabric_hook.cas.base_pins.wait_for_release_waiters(1);
+            assert_eq!(
+                transport_hook.appended_stripes.load(Ordering::Acquire),
+                stripes_after_base,
+                "no batch shards may be appended before rollback is observed blocked"
+            );
+            assert_eq!(
+                fabric_hook.cas.refcount_of(base_ptr.content_id),
+                Some(2),
+                "blocked no-WAL pin_batch rollback must not release pinned base before publication"
+            );
+        },
+        || fabric.put_batch(&batch_items),
+    )?;
+
+    let pin_res = pin_rollback
+        .join()
+        .expect("pin_batch rollback thread must not panic");
+    assert!(
+        matches!(pin_res, Err(model::Error::Corruption(_))),
+        "expected raw_len mismatch Corruption error, got {pin_res:?}"
+    );
+
+    assert_eq!(batch_ptrs.len(), 1);
+    assert_eq!(batch_ptrs[0].codec, Codec::Delta);
+    assert_eq!(
+        batch_ptrs[0].delta_base.map(|b| b.content_id),
+        Some(base_ptr.content_id)
+    );
+    // Once the delta-base pin dropped, rollback cleaned up its temporary pin (3 -> 2),
+    // leaving 1 ref from the initial put and 1 ref owned by the published delta.
+    assert_eq!(fabric.cas.refcount_of(base_ptr.content_id), Some(2));
+    assert_eq!(fabric.cas.refcount_of(batch_ptrs[0].content_id), Some(1));
+    assert_eq!(fabric.get(&batch_ptrs[0])?.as_ref(), delta_like.as_slice());
+
+    // Releasing the original base ref and then the delta must leave zero live bytes/orphans.
+    fabric.release(&base_ptr)?;
+    assert_eq!(fabric.cas.refcount_of(base_ptr.content_id), Some(1));
+    assert_eq!(fabric.get(&batch_ptrs[0])?.as_ref(), delta_like.as_slice());
+
+    fabric.release_batch(&batch_ptrs)?;
+    assert_eq!(fabric.cas.live_bytes(), 0);
+    assert_eq!(fabric.cas.refcount_of(base_ptr.content_id), None);
+    assert_eq!(fabric.cas.refcount_of(batch_ptrs[0].content_id), None);
+    assert_eq!(fabric.cas.slab_live_extents(base_ptr.slab_id), Some(0));
+    assert_eq!(fabric.cas.slab_live_extents(batch_ptrs[0].slab_id), Some(0));
+    Ok(())
+}
