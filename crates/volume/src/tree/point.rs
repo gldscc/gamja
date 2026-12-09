@@ -58,27 +58,18 @@ impl<'a> BranchPage<'a> {
             header,
             offsets: &dir.offsets,
         };
-        if dir.inline_verified {
-            // Structure, entry offsets, and strict inline key ordering were already verified
-            // once in `VerifiedPage::new` / `MemoizedPage::verified_arc`; only O(1) parent bounds remain.
-            if bounds.minimum.is_some() || bounds.upper.is_some() {
-                let first = page.key(0)?;
-                let last = page.key(header.count - 1)?;
-                bounds.validate_keys(reader, &first, &last)?;
-            }
-        } else {
+        if !dir.inline_verified {
             #[cfg(test)]
             BRANCH_LINEAR_DECODES.with(|c| c.set(c.get() + 1));
-            let first = page.key(0)?;
-            let mut previous = first;
-            for index in 1..header.count {
-                let key = page.key(index)?;
-                if key.compare_key(reader, &previous)? != Ordering::Greater {
-                    return Err(Error::corruption("node keys are not strictly ordered"));
-                }
-                previous = key;
-            }
-            bounds.validate_keys(reader, &first, &previous)?;
+            node::verify_key_order(
+                reader,
+                (0..header.count).map(|index| page.key(index)),
+                "node keys are not strictly ordered",
+            )?;
+        }
+        // Inline ordering is already verified by the page proof. Parent bounds are separate.
+        if bounds.minimum.is_some() || bounds.upper.is_some() {
+            bounds.validate_keys(reader, &page.key(0)?, &page.key(header.count - 1)?)?;
         }
         Ok(page)
     }
@@ -140,26 +131,15 @@ impl<'a> LeafView<'a> {
             offsets_bytes: &body[tags_len..kv_start],
             kv_data: &body[kv_start..],
         };
-        if bytes.inline_leaf_verified() {
-            // Structure, tags, offsets, and strict inline key ordering were already verified
-            // once in `VerifiedPage::new` / `MemoizedPage::verified`; only O(1) parent bounds remain.
-            if bounds.minimum.is_some() || bounds.upper.is_some() {
-                let first = view.key(0)?;
-                let last = view.key(count - 1)?;
-                bounds.validate_keys(reader, &first, &last)?;
-            }
-        } else {
-            // Leaf contains at least one `Key::External`: validate full key ordering with `reader`.
-            let first = view.key(0)?;
-            let mut previous = first;
-            for index in 1..count {
-                let key = view.key(index)?;
-                if key.compare_key(reader, &previous)? != Ordering::Greater {
-                    return Err(Error::corruption("node keys are not strictly ordered"));
-                }
-                previous = key;
-            }
-            bounds.validate_keys(reader, &first, &previous)?;
+        if !bytes.inline_leaf_verified() {
+            node::verify_key_order(
+                reader,
+                (0..count).map(|index| view.key(index)),
+                "node keys are not strictly ordered",
+            )?;
+        }
+        if bounds.minimum.is_some() || bounds.upper.is_some() {
+            bounds.validate_keys(reader, &view.key(0)?, &view.key(count - 1)?)?;
         }
         Ok(view)
     }
@@ -398,7 +378,168 @@ pub(super) fn visit_sorted<R: PageRead + ?Sized>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Limits, PAGE_BYTES, Store, device::Group, tree::Tree};
+    use crate::{
+        Limits, PAGE_BYTES, Store,
+        device::Group,
+        tree::{
+            MAX_KEY_BYTES, Tree,
+            node::{Entry, Key, Node, Value},
+            overflow,
+        },
+    };
+    use std::cell::Cell;
+
+    struct CountingPages<'a> {
+        group: &'a Group,
+        reads: Cell<usize>,
+        wrong_kind_at_read: Option<usize>,
+    }
+
+    impl PageRead for CountingPages<'_> {
+        fn read_page(&self, address: Address) -> Result<[u8; PAGE_BYTES]> {
+            let reads = self.reads.get() + 1;
+            self.reads.set(reads);
+            let page = self.group.read_page(address)?;
+            if self.wrong_kind_at_read == Some(reads) {
+                let mut header = codec::decode(&page)?;
+                header.kind = codec::VALUE_BLOB;
+                return codec::encode(
+                    header,
+                    &page[codec::HEADER_BYTES..codec::HEADER_BYTES + header.used],
+                );
+            }
+            Ok(page)
+        }
+    }
+
+    fn write_order_test_page(group: &mut Group, kind: u8, keys: &[Key]) -> Result<VerifiedPage> {
+        let entry = |key: &Key| Entry {
+            key: key.clone(),
+            value: Value::Inline(node::InlineBytes::from_slice(b"")),
+        };
+        let node = if kind == codec::LEAF {
+            Node::Leaf(keys.iter().map(entry).collect())
+        } else {
+            let children = keys
+                .iter()
+                .map(|key| Node::Leaf(vec![entry(key)]).write(group))
+                .collect::<Result<Vec<_>>>()?;
+            Node::Branch { level: 1, children }
+        };
+        let page = node.write(group)?;
+        group.read_verified_page(page.address)
+    }
+
+    fn check_point_page(reader: &impl PageRead, page: &VerifiedPage) -> Result<()> {
+        let bounds = Bounds::default();
+        if page.header().kind == codec::LEAF {
+            LeafView::checked(reader, page, &bounds)?;
+        } else {
+            BranchPage::checked(reader, page, &bounds)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dense_external_key_order_reads_each_chain_once_without_owned_key_reads() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut group = Group::create_image(dir.path().join("dense-external"), 32 << 20)?;
+        let mut bytes = [b'k'; MAX_KEY_BYTES];
+        let keys = (0..70)
+            .map(|i| {
+                bytes[MAX_KEY_BYTES - 1] = i;
+                Key::create(&mut group, &bytes)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let key_size = keys[0].size();
+        let entry_size = key_size + ValueRef::Inline(b"".as_slice()).size();
+        let leaf_count = (1..=keys.len())
+            .take_while(|&n| codec::leaf_encoded_bytes(n, n * entry_size) <= codec::BODY_BYTES)
+            .count();
+        let branch_count = codec::BODY_BYTES / (key_size + Address::ENCODED_BYTES);
+        let pages_per_key = MAX_KEY_BYTES.div_ceil(overflow::DATA);
+
+        for (kind, count) in [(codec::LEAF, leaf_count), (codec::BRANCH, branch_count)] {
+            let page = write_order_test_page(&mut group, kind, &keys[..count])?;
+            let reader = CountingPages {
+                group: &group,
+                reads: Cell::new(0),
+                wrong_kind_at_read: None,
+            };
+            let owned_reads = Key::external_read_copies();
+
+            Node::decode(&reader, &page)?;
+            assert_eq!(reader.reads.replace(0), count * pages_per_key);
+            assert_eq!(Key::external_read_copies(), owned_reads);
+
+            check_point_page(&reader, &page)?;
+            assert_eq!(reader.reads.get(), count * pages_per_key);
+            assert_eq!(Key::external_read_copies(), owned_reads);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn external_key_order_rejects_invalid_order_digests_and_late_chain_errors() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut group = Group::create_image(dir.path().join("corrupt-external"), 32 << 20)?;
+        let low = Key::create(&mut group, &[b'm'; MAX_KEY_BYTES])?;
+        let duplicate = Key::create(&mut group, &[b'm'; MAX_KEY_BYTES])?;
+        assert_ne!(low, duplicate);
+        let high = Key::create(&mut group, &[b'n'; MAX_KEY_BYTES])?;
+        let mut bad_digest = high.clone();
+        if let Key::External { digest, .. } = &mut bad_digest {
+            digest[0] ^= 1;
+        }
+        let before = Key::create(&mut group, b"m")?;
+        let after = Key::create(&mut group, b"z")?;
+        let last_chain_read = 2 * MAX_KEY_BYTES.div_ceil(overflow::DATA);
+        for kind in [codec::LEAF, codec::BRANCH] {
+            let mixed = write_order_test_page(
+                &mut group,
+                kind,
+                &[before.clone(), low.clone(), high.clone(), after.clone()],
+            )?;
+            Node::decode(&group, &mixed)?;
+            check_point_page(&group, &mixed)?;
+
+            for (keys, bad_read, expected) in [
+                (
+                    [low.clone(), duplicate.clone()],
+                    None,
+                    "not strictly ordered",
+                ),
+                ([high.clone(), low.clone()], None, "not strictly ordered"),
+                (
+                    [low.clone(), bad_digest.clone()],
+                    None,
+                    "external key digest mismatch",
+                ),
+                (
+                    [low.clone(), high.clone()],
+                    Some(last_chain_read),
+                    "unexpected overflow page type",
+                ),
+            ] {
+                let page = write_order_test_page(&mut group, kind, &keys)?;
+                let reader = CountingPages {
+                    group: &group,
+                    reads: Cell::new(0),
+                    wrong_kind_at_read: bad_read,
+                };
+                let decoded = Node::decode(&reader, &page);
+                assert!(
+                    matches!(decoded, Err(Error::Corruption(message)) if message.ends_with(expected))
+                );
+                reader.reads.set(0);
+                let point = check_point_page(&reader, &page);
+                assert!(
+                    matches!(point, Err(Error::Corruption(message)) if message.ends_with(expected))
+                );
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn branch_page_memoized_directory_skips_linear_redecode_and_validates_external() -> Result<()> {

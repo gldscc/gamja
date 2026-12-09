@@ -18,6 +18,7 @@ use crate::{
 
 pub(super) use codec::{BRANCH_MAX_CHILDREN, LEAF_MAX_ENTRIES, leaf_encoded_bytes, leaf_tags_len};
 pub(crate) use inline_bytes::InlineBytes;
+pub(super) use key::verify_key_order;
 pub(super) use key::{Key, KeyData, KeyRef};
 pub(super) use value::{Value, ValueRef, read_packed};
 #[cfg(test)]
@@ -158,35 +159,24 @@ impl Node {
         page: &crate::page::VerifiedPage,
     ) -> Result<()> {
         match self {
-            Self::Leaf(entries) => {
-                if !page.inline_leaf_verified() {
-                    for pair in entries.windows(2) {
-                        if pair[0].key.compare_key(reader, &pair[1].key)?
-                            != std::cmp::Ordering::Less
-                        {
-                            return Err(Error::corruption("leaf keys are not strictly ordered"));
-                        }
-                    }
-                }
-            }
-            Self::Branch { children, .. } => {
+            Self::Leaf(entries) if !page.inline_leaf_verified() => verify_key_order(
+                reader,
+                entries.iter().map(|entry| Ok(entry.key.borrowed())),
+                "leaf keys are not strictly ordered",
+            ),
+            Self::Branch { children, .. }
                 if !page
                     .branch_directory()
-                    .is_some_and(|dir| dir.inline_verified)
-                {
-                    for pair in children.windows(2) {
-                        if pair[0].min.compare_key(reader, &pair[1].min)?
-                            != std::cmp::Ordering::Less
-                        {
-                            return Err(Error::corruption(
-                                "branch minimum keys are not strictly ordered",
-                            ));
-                        }
-                    }
-                }
+                    .is_some_and(|dir| dir.inline_verified) =>
+            {
+                verify_key_order(
+                    reader,
+                    children.iter().map(|child| Ok(child.min.borrowed())),
+                    "branch minimum keys are not strictly ordered",
+                )
             }
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     pub fn select<R: PageRead + ?Sized>(&self, reader: &R, key: &[u8]) -> Result<usize> {
