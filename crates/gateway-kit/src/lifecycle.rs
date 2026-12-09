@@ -12,7 +12,7 @@ use std::{
 };
 use transport::{
     ActiveBootstrapMode, AgentPool, BootstrapConfig, BootstrapHandle, MetricsServerHandle,
-    MetricsSnapshot, bootstrap, start_metrics_server,
+    MetricsSnapshot, MetricsSource, bootstrap, start_metrics_server,
 };
 
 /// Synchronously bootstrap `transport` in Cluster or Direct mode and wait for initial cluster readiness.
@@ -37,30 +37,62 @@ pub async fn bootstrap_gateway_async(
         .map_err(|_| Error::ResourceExhausted("bootstrap worker failed".into()))?
 }
 
+/// Optional callback supplying additional Prometheus/OpenMetrics lines appended to `/metrics`.
+pub type ExtraMetricsProvider = Arc<dyn Fn() -> String + Send + Sync>;
+
+struct GatewayMetricsSource {
+    ready: Arc<AtomicBool>,
+    pool: AgentPool,
+    extra_metrics: Option<ExtraMetricsProvider>,
+}
+
+impl MetricsSource for GatewayMetricsSource {
+    fn snapshot(&self) -> MetricsSnapshot {
+        let flag = self.ready.load(Ordering::Acquire);
+        let is_ready = flag && !self.pool.endpoints().is_empty();
+        MetricsSnapshot {
+            ready: is_ready,
+            fenced: false,
+            node_state: if flag {
+                NodeState::Active
+            } else {
+                NodeState::Draining
+            },
+            telemetry: None,
+            rpc: None,
+            table: None,
+        }
+    }
+
+    fn extra_openmetrics(&self) -> Option<String> {
+        self.extra_metrics.as_ref().map(|provider| provider())
+    }
+}
+
 /// Start the optional `:9090` probes/metrics server backed by `ready` and `pool.endpoints()`.
 pub fn start_gateway_metrics(
     metrics_bind: Option<SocketAddr>,
     ready: Arc<AtomicBool>,
     pool: AgentPool,
 ) -> Result<(Option<MetricsServerHandle>, Option<SocketAddr>)> {
+    start_gateway_metrics_with_extra(metrics_bind, ready, pool, None)
+}
+
+/// Start the optional `:9090` probes/metrics server backed by `ready`, `pool.endpoints()`,
+/// and an optional `extra_metrics` OpenMetrics callback appended to `/metrics`.
+pub fn start_gateway_metrics_with_extra(
+    metrics_bind: Option<SocketAddr>,
+    ready: Arc<AtomicBool>,
+    pool: AgentPool,
+    extra_metrics: Option<ExtraMetricsProvider>,
+) -> Result<(Option<MetricsServerHandle>, Option<SocketAddr>)> {
     let metrics = if let Some(bind) = metrics_bind {
         Some(start_metrics_server(
             bind,
-            Arc::new(move || {
-                let flag = ready.load(Ordering::Acquire);
-                let is_ready = flag && !pool.endpoints().is_empty();
-                MetricsSnapshot {
-                    ready: is_ready,
-                    fenced: false,
-                    node_state: if flag {
-                        NodeState::Active
-                    } else {
-                        NodeState::Draining
-                    },
-                    telemetry: None,
-                    rpc: None,
-                    table: None,
-                }
+            Arc::new(GatewayMetricsSource {
+                ready,
+                pool,
+                extra_metrics,
             }),
         )?)
     } else {

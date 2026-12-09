@@ -9,6 +9,7 @@ pub mod defaults;
 #[cfg(feature = "http-server")]
 pub mod http;
 pub mod lifecycle;
+pub mod plane;
 pub mod runtime;
 pub mod security;
 #[cfg(feature = "sigv4")]
@@ -65,12 +66,15 @@ pub fn bounded_memory_reserve(limit_bytes: usize) -> Arc<MemoryReserve> {
 
 pub use cli::{CliSpec, run_cli, run_daemon};
 pub use config::{
-    AuthzSettings, BaseConfig, BaseConfigWire, BaseSpec, BaseView, BaseViewMut, GatewayConfig,
-    MAX_DRAIN_TIMEOUT_SECS, MAX_IO_WORKER_THREADS, MAX_STREAM_BUFFER_BYTES,
-    MAX_STREAM_BUFFER_COUNT, MIN_DRAIN_TIMEOUT_SECS, MIN_STREAM_BUFFER_BYTES,
-    MIN_STREAM_BUFFER_COUNT, OriginSecurity, OriginSecurityView, OriginSecurityViewMut,
-    RoleClaimAuthzSettings, RuntimeLimits, TransferBounds, TransferLimits, TransferLimitsWire,
-    load_env, read_config,
+    AuthzSettings, BaseConfig, BaseConfigWire, BaseSpec, BaseView, BaseViewMut,
+    DEFAULT_PLANE_CONCURRENCY_RETRY_AFTER_SECS, GatewayConfig, MAX_CONTROL_PLANE_CONCURRENT,
+    MAX_DATA_PLANE_CONCURRENT, MAX_DRAIN_TIMEOUT_SECS, MAX_IO_WORKER_THREADS, MAX_PLANE_BURST,
+    MAX_PLANE_CONCURRENCY_RETRY_AFTER_SECS, MAX_PLANE_RATE_LIMIT_RPS, MAX_PREAUTH_CONCURRENT,
+    MAX_STREAM_BUFFER_BYTES, MAX_STREAM_BUFFER_COUNT, MIN_DRAIN_TIMEOUT_SECS,
+    MIN_PLANE_CONCURRENCY_RETRY_AFTER_SECS, MIN_STREAM_BUFFER_BYTES, MIN_STREAM_BUFFER_COUNT,
+    OriginSecurity, OriginSecurityView, OriginSecurityViewMut, PlaneBudgetLimits,
+    PlaneBudgetLimitsWire, PlaneIsolationLimits, PlaneIsolationLimitsWire, RoleClaimAuthzSettings,
+    RuntimeLimits, TransferBounds, TransferLimits, TransferLimitsWire, load_env, read_config,
 };
 pub use defaults::{
     DEFAULT_METRICS_PORT, DEFAULT_SECURITY_MAX_STALENESS_SECS, EnvReader, check_distinct_port,
@@ -81,9 +85,13 @@ pub use defaults::{
     split_csv_entries,
 };
 pub use lifecycle::{
-    GatewayDrainSpec, bootstrap_gateway_async, bootstrap_gateway_sync, capture_error,
-    drain_async_gateway, remaining_drain, shutdown_all, shutdown_runtime_async,
-    start_gateway_metrics,
+    ExtraMetricsProvider, GatewayDrainSpec, bootstrap_gateway_async, bootstrap_gateway_sync,
+    capture_error, drain_async_gateway, remaining_drain, shutdown_all, shutdown_runtime_async,
+    start_gateway_metrics, start_gateway_metrics_with_extra,
+};
+pub use plane::{
+    AdmissionPlane, PlaneClass, PlaneCounterSnapshot, PlaneIsolation, PlaneMetricsSnapshot,
+    PlanePermit, PlaneRejection, PreAuthPermit, RejectionReason,
 };
 pub use runtime::{
     AsyncGateway, GatewayRuntime, SyncGateway, default_io_worker_threads, listener_exit_future,
