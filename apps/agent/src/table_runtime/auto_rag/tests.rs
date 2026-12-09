@@ -334,6 +334,82 @@ fn query_chunks(
 }
 
 #[test]
+fn batch_retries_accepted_events_after_policy_read_backpressure() -> Result<()> {
+    let (_dir, owner, tr) = open_test_runtime()?;
+    let rag = Arc::new(AutoRagRuntime::new(tr.engine().clone(), 3));
+    let policy = mk_policy("pol-retry", "docs/", "rag_retry", None);
+    let table_id = TableId(9113);
+    rag.ensure_table(table_id, &policy)?;
+    rag.upsert_policy(&policy)?;
+
+    let keys = ["docs/one.md", "docs/two.md", "docs/three.md"];
+    let payload = b"# Retry\nEvery accepted event is indexed.";
+    let enqueue = |key: &str| {
+        rag.enqueue_cloud_event(
+            mk_event(
+                key.trim_start_matches("docs/"),
+                "io.gamja.storage.object.put",
+                1_700_000_010_000,
+                key,
+            ),
+            (key != keys[0]).then(|| payload.to_vec()),
+        )
+    };
+    for key in keys {
+        assert!(enqueue(key)?);
+    }
+    assert!(!enqueue("docs/full.md")?);
+
+    let store = owner.raw_store();
+    let pins = (0..store.limits().max_read_views)
+        .map(|_| store.snapshot())
+        .collect::<Result<Vec<_>>>()?;
+    assert!(matches!(
+        rag.step_once(keys.len()),
+        Err(model::Error::ResourceExhausted(_))
+    ));
+    let failed = rag.queue_stats();
+    assert_eq!(failed.queue_len, keys.len());
+    assert_eq!(failed.processed_events_total, 0);
+    assert_eq!(failed.failed_events_total, 1);
+    assert!(!enqueue("docs/still-full.md")?);
+    drop(pins);
+
+    let weak_rag = Arc::downgrade(&rag);
+    rag.attach_object_reader(Arc::new(HookedObjectReader {
+        payload: payload.to_vec(),
+        on_read: Box::new(move || {
+            let rag = weak_rag.upgrade().expect("live runtime");
+            assert_eq!(rag.queue_stats().queue_len, keys.len());
+            let overflow = mk_event(
+                "while-processing",
+                "io.gamja.storage.object.put",
+                1_700_000_010_000,
+                "docs/in-flight.md",
+            );
+            assert!(
+                !rag.enqueue_cloud_event(overflow, None)
+                    .expect("valid event")
+            );
+        }),
+    }));
+
+    assert_eq!(rag.step_once(keys.len())?, keys.len());
+    assert_eq!(rag.step_once(keys.len())?, 0);
+    for key in keys {
+        assert!(!query_chunks(&tr, table_id, "kb", key)?.is_empty());
+    }
+    assert!(rag.list_dlq(None)?.is_empty());
+    let finished = rag.queue_stats();
+    assert_eq!(finished.queue_len, 0);
+    assert_eq!(finished.enqueued_total, 3);
+    assert_eq!(finished.dropped_full_total, 3);
+    assert_eq!(finished.processed_events_total, 3);
+    assert_eq!(finished.failed_events_total, 1);
+    Ok(())
+}
+
+#[test]
 fn multi_policy_event_honors_per_policy_embedder_and_zero_egress_isolation() -> Result<()> {
     let (_dir, _owner, tr) = open_test_runtime()?;
     let rt = tokio::runtime::Builder::new_multi_thread()
