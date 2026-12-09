@@ -240,12 +240,4 @@ impl AgentPool {
     pub fn platform_tables(&self) -> contracts::table::PlatformTableClient {
         contracts::table::PlatformTableClient::from_unified(Arc::new(self.pooled_platform_table()))
     }
-
-    /// Build a partition-routed `QosTier::P0` platform [`PooledTableClient`] with [`ControllerClient`] refreshes.
-    pub fn pooled_platform_table_with_controller(
-        &self,
-        controller: ControllerClient,
-    ) -> PooledTableClient {
-        PooledTableClient::for_platform(self.clone(), Some(controller))
-    }
 }

@@ -2,9 +2,8 @@
 
 use crate::control::ControllerClient;
 use contracts::table::{
-    CompactVectorsReq, CompactVectorsResp, EnsurePlatformTablesReply, EnsurePlatformTablesRequest,
-    MAX_PARTITIONS_PER_TABLE, PartitionDirectorySnapshot, PartitionId, PartitionRange, TableId,
-    TableName, TableSchema, validate_table_selector,
+    CompactVectorsReq, CompactVectorsResp, MAX_PARTITIONS_PER_TABLE, PartitionDirectorySnapshot,
+    PartitionId, PartitionRange, TableId, TableName, TableSchema, validate_table_selector,
 };
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -286,18 +285,6 @@ impl ControllerClient {
         request.validate()?;
         self.post_json(
             "/v1/ctrl/tables/compact",
-            request,
-            Some(Duration::from_secs(30)),
-        )
-    }
-
-    pub fn ensure_platform_tables(
-        &self,
-        request: &EnsurePlatformTablesRequest,
-    ) -> Result<EnsurePlatformTablesReply> {
-        request.validate()?;
-        self.post_json(
-            "/v1/ctrl/table/ensure-platform",
             request,
             Some(Duration::from_secs(30)),
         )

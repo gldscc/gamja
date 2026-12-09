@@ -41,8 +41,7 @@ use tokio::{
     task::JoinHandle,
 };
 use transport::{
-    BootstrapConfig, BootstrapHandle, MetricsServerHandle, MetricsSnapshot, PooledTableClient,
-    start_metrics_server,
+    BootstrapConfig, BootstrapHandle, MetricsServerHandle, MetricsSnapshot, start_metrics_server,
 };
 use zeroize::Zeroizing;
 
@@ -257,14 +256,15 @@ fn build_unseal_provider(cfg: &IdVaultAppConfig) -> Result<Arc<dyn UnsealProvide
 async fn activate_cluster_vault(
     slot: &RuntimeSlot,
     pool: &transport::AgentPool,
-    controller: Option<transport::ControllerClient>,
     unseal: Arc<dyn UnsealProvider>,
     svc_cfg: IdVaultConfig,
 ) -> Result<(
     Arc<auth::Authority>,
     Arc<gateway_kit::security::SecuritySyncTracker>,
 )> {
-    let client = Arc::new(PooledTableClient::for_platform(pool.clone(), controller));
+    // `_gamja.{idp,vault}.*` are ensured through the agent like every other platform table: the
+    // agent is the single `TableId` allocator for platform-managed tables.
+    let client = Arc::new(pool.pooled_platform_table());
     let ensure_client = Arc::clone(&client);
     let ids = tokio::task::spawn_blocking(move || {
         ensure_vault_tables(ensure_client.as_ref(), ensure_client.as_ref())
@@ -339,7 +339,6 @@ async fn converge_cluster_loop(
     };
 
     let pool = handle.agent_pool().clone();
-    let controller = handle.controller().cloned();
     *slot.bootstrap.lock() = Some(handle);
     let _ = tls_tx.send(tls);
 
@@ -356,18 +355,14 @@ async fn converge_cluster_loop(
                 .map_err(|_| model::Error::ResourceExhausted("agent wait worker failed".into()))
                 .and_then(|r| r);
         match waited {
-            Ok(_) => match activate_cluster_vault(
-                &slot,
-                &pool,
-                controller.clone(),
-                Arc::clone(&unseal),
-                svc_cfg.clone(),
-            )
-            .await
-            {
-                Ok(activated) => break activated,
-                Err(err) => log_converge_retry("vault activation", &err, backoff),
-            },
+            Ok(_) => {
+                match activate_cluster_vault(&slot, &pool, Arc::clone(&unseal), svc_cfg.clone())
+                    .await
+                {
+                    Ok(activated) => break activated,
+                    Err(err) => log_converge_retry("vault activation", &err, backoff),
+                }
+            }
             Err(err) => log_converge_retry("agent pool wait", &err, backoff),
         }
         tokio::select! {

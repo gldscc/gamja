@@ -57,22 +57,6 @@ const TABLE_ADMIN_ROLES: &[PeerRole] = &[
     PeerRole::GatewayTable,
 ];
 
-const PLATFORM_ENSURE_ROLES: &[PeerRole] = &[
-    PeerRole::Agent,
-    PeerRole::Controller,
-    PeerRole::Console,
-    PeerRole::IdVault,
-    PeerRole::Autopilot,
-    PeerRole::GatewayS3,
-    PeerRole::GatewayNfs,
-    PeerRole::GatewayTable,
-    PeerRole::GatewayRegistry,
-    PeerRole::GatewayWebdav,
-    PeerRole::GatewaySqs,
-    PeerRole::GatewayRdb,
-    PeerRole::GatewayFunction,
-];
-
 pub(crate) async fn handle_request(
     consensus: &Arc<ConsensusEngine>,
     req: ControllerHttpRequest,
@@ -154,16 +138,6 @@ pub(crate) async fn handle_request(
                 TABLE_ADMIN_ROLES,
                 "table compact worker failed",
                 crud::handle_compact_vectors,
-            )
-            .await
-        }
-        "/v1/ctrl/table/ensure-platform" => {
-            dispatch_write(
-                consensus,
-                req,
-                PLATFORM_ENSURE_ROLES,
-                "platform table ensure worker failed",
-                platform::handle_ensure_platform_tables,
             )
             .await
         }
