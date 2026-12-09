@@ -33,10 +33,10 @@ use volume::SCAN_PAGE;
 pub(crate) const WRITE_WAIT: Duration = Duration::from_secs(2);
 
 pub use backup::{
-    BackupManifest, BackupObjectInput, BackupVerifyReport, IncrementalBackupEngine, PitrTarget,
-    RestoredObject, RestoredSnapshot, RestoredWormSnapshot, ScheduleEvaluation,
-    SealWormSnapshotReq, SnapshotRecord, SnapshotScheduleEvaluator, SnapshotSchedulePolicy,
-    WormLockStore, WormObjectInput,
+    BackupManifest, BackupObjectInput, BackupVerifyReport, DEFAULT_WORM_FALLBACK_CAPTURE_BYTES,
+    IncrementalBackupEngine, PitrTarget, RestoredObject, RestoredSnapshot, RestoredWormSnapshot,
+    ScheduleEvaluation, SealWormSnapshotReq, SnapshotRecord, SnapshotScheduleEvaluator,
+    SnapshotSchedulePolicy, WormCaptureBudget, WormLockStore, WormObjectInput,
 };
 pub use microstore::{
     DiskSpec, MicroStoreConfig, MicroStoreRouter, MicroStoreShard, PrimaryDiskMicroStoreSpec,

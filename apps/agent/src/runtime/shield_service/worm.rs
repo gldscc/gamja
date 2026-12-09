@@ -9,7 +9,7 @@ use contracts::{
 };
 use model::{DatasetId, Error, Result, time::now_ms};
 use pool::{
-    MicroStoreShard, SealWormSnapshotReq, WormLockStore, WormObjectInput,
+    MicroStoreShard, SealWormSnapshotReq, WormCaptureBudget, WormLockStore, WormObjectInput,
     quota_ilm::is_internal_system_key,
 };
 use transport::{RestoreWormRequest, SealWormRequest};
@@ -66,7 +66,9 @@ impl AgentShieldRpc {
         } else {
             self.primary_worm_store()?
         };
-        let (objects, pinned_receipts) = self.collect_scope_objects(&dataset_ids, prefix)?;
+        let mut capture_budget = worm.default_capture_budget();
+        let (objects, pinned_receipts) =
+            self.collect_scope_objects(&dataset_ids, prefix, &mut capture_budget)?;
         let seal_req = SealWormSnapshotReq {
             lock_id,
             target: req.target.clone(),
@@ -76,7 +78,10 @@ impl AgentShieldRpc {
             objects,
             pinned_receipts,
         };
-        let _ = worm.seal_worm_snapshot(&seal_req)?;
+        let seal_result = worm.seal_worm_snapshot(&seal_req);
+        drop(seal_req);
+        drop(capture_budget);
+        let _ = seal_result?;
         Ok(())
     }
 
@@ -125,6 +130,7 @@ impl AgentShieldRpc {
         &self,
         dataset_ids: &[DatasetId],
         prefix: &str,
+        budget: &mut WormCaptureBudget,
     ) -> Result<(Vec<WormObjectInput>, Vec<model::PreparedReceipt>)> {
         let Some(objects_svc) = self.runtime.objects() else {
             return Ok((Vec::new(), Vec::new()));
@@ -157,7 +163,8 @@ impl AgentShieldRpc {
                     if is_internal_system_key(obj.key.as_bytes()) {
                         continue;
                     }
-                    let captured = worm.capture_object_input(&snap, objects_svc.as_ref(), obj)?;
+                    let captured =
+                        worm.capture_object_input(&snap, objects_svc.as_ref(), obj, budget)?;
                     if let Some(ref receipt) = captured.receipt {
                         pinned_receipts.push(receipt.clone());
                     }
