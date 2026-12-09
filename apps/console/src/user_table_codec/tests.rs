@@ -260,14 +260,14 @@ fn client_for_key_routes_first_interior_and_final_partitions() -> Result<()> {
         ("z", "g3"),
     ] {
         let key = str_key(pk);
-        let client = client_for_key(&pool, Some(&dir), tid, &key)?;
+        let client = client_for_key(&pool, None, Some(&dir), tid, &key)?;
         assert_eq!(routed_group(&client, tid, &key), expected, "key={pk}");
     }
     Ok(())
 }
 
 #[test]
-fn client_for_key_falls_back_when_group_client_unavailable() -> Result<()> {
+fn client_for_key_fails_closed_when_group_client_unavailable() -> Result<()> {
     let tid = TableId(661);
     let g1_hint = ReplicaGroupId([2; 16]);
     let routed_range = PartitionRange {
@@ -289,8 +289,7 @@ fn client_for_key_falls_back_when_group_client_unavailable() -> Result<()> {
     // Fixture 1: Multi-partition directory where the target partition's group is unmapped,
     // while partition 0 is on a distinct available group (g1 != pool primary g0).
     // Path exercised: AgentPool::group_endpoint fails closed for unmapped missing_group
-    // (never silently misrouting to pool primary g0), so client_for_key falls through to
-    // primary_table_client(pool, Some(&dir_unmapped_target)) which resolves partition 0 (g1).
+    // and client_for_key MUST propagate the routing error instead of routing to g1 or g0.
     assert!(matches!(
         pool.group_endpoint(missing_group),
         Err(model::Error::ResourceExhausted(_))
@@ -328,16 +327,16 @@ fn client_for_key_falls_back_when_group_client_unavailable() -> Result<()> {
     dir_unmapped_target.validate()?;
 
     let key_part0 = str_key("a");
-    let part0_client = client_for_key(&pool, Some(&dir_unmapped_target), tid, &key_part0)?;
+    let part0_client = client_for_key(&pool, None, Some(&dir_unmapped_target), tid, &key_part0)?;
     assert_eq!(routed_group(&part0_client, tid, &key_part0), "g1");
 
     let key_missing = str_key("m");
-    let fallback_client = client_for_key(&pool, Some(&dir_unmapped_target), tid, &key_missing)?;
-    assert_eq!(routed_group(&fallback_client, tid, &key_missing), "g1");
+    assert!(matches!(
+        client_for_key(&pool, None, Some(&dir_unmapped_target), tid, &key_missing),
+        Err(model::Error::ResourceExhausted(_))
+    ));
 
     // Fixture 2: Single-partition directory placed on g1 (non-primary).
-    // Path exercised: d.partitions.len() <= 1 skips d.locate and enters
-    // primary_table_client(pool, Some(&dir_single)), which resolves partition 0's group (g1).
     let dir_single = PartitionDirectorySnapshot {
         table_id: tid,
         epoch: 1,
@@ -351,24 +350,21 @@ fn client_for_key_falls_back_when_group_client_unavailable() -> Result<()> {
         }],
     };
     dir_single.validate()?;
-    let single_client = client_for_key(&pool, Some(&dir_single), tid, &key_missing)?;
+    let single_client = client_for_key(&pool, None, Some(&dir_single), tid, &key_missing)?;
     assert_eq!(routed_group(&single_client, tid, &key_missing), "g1");
 
-    // Fixture 3: Empty directory snapshot.
-    // Path exercised: primary_table_client sees partitions.first() == None and falls back
-    // directly to pool.table_client() (pool primary g0).
+    // Fixture 3: Empty directory snapshot (no authoritative partition).
     let dir_empty = PartitionDirectorySnapshot {
         table_id: tid,
         epoch: 1,
         partitions: vec![],
     };
-    let default_client = client_for_key(&pool, Some(&dir_empty), tid, &key_missing)?;
+    let default_client = client_for_key(&pool, None, Some(&dir_empty), tid, &key_missing)?;
     assert_eq!(routed_group(&default_client, tid, &key_missing), "g0");
 
     // Fixture 4: No directory snapshot (dir == None).
-    // Path exercised: primary_table_client(pool, None) returns pool primary (g0), then
-    // client_for_key calls route_key RPC on g0 and resolves the returned g1 hint to g1.
-    let remote_routed = client_for_key(&pool, None, tid, &key_missing)?;
+    // Path exercised: queries route_key RPC on pool primary (g0) and resolves the returned g1 hint.
+    let remote_routed = client_for_key(&pool, None, None, tid, &key_missing)?;
     assert_eq!(routed_group(&remote_routed, tid, &key_missing), "g1");
     Ok(())
 }
@@ -431,7 +427,7 @@ fn client_for_key_routes_4096_partitions_via_binary_search() -> Result<()> {
     // Verify end-to-end client_for_key routing across first, interior, and final partitions.
     for idx in [0, 1, 2, 511, 1024, 2047, 2048, 3072, 4094, 4095] {
         let key = str_key(&format!("k{idx:04}"));
-        let client = client_for_key(&pool, Some(&dir_large), tid, &key)?;
+        let client = client_for_key(&pool, None, Some(&dir_large), tid, &key)?;
         let expected = format!("g{}", idx % groups.len());
         assert_eq!(routed_group(&client, tid, &key), expected, "idx={idx}");
     }
@@ -444,7 +440,7 @@ fn client_for_key_routes_4096_partitions_via_binary_search() -> Result<()> {
     let large_tail = str_key(&format!("k{:04}", MAX_PARTITIONS_PER_TABLE - 1));
     assert_eq!(
         routed_group(
-            &client_for_key(&pool, Some(&dir_small), tid, &small_tail)?,
+            &client_for_key(&pool, None, Some(&dir_small), tid, &small_tail)?,
             tid,
             &small_tail,
         ),
@@ -452,7 +448,7 @@ fn client_for_key_routes_4096_partitions_via_binary_search() -> Result<()> {
     );
     assert_eq!(
         routed_group(
-            &client_for_key(&pool, Some(&dir_large), tid, &large_tail)?,
+            &client_for_key(&pool, None, Some(&dir_large), tid, &large_tail)?,
             tid,
             &large_tail,
         ),
@@ -466,14 +462,16 @@ fn client_for_key_routes_4096_partitions_via_binary_search() -> Result<()> {
     for _ in 0..TRIALS {
         let t0 = Instant::now();
         for _ in 0..ITERS_PER_TRIAL {
-            let client = client_for_key(&pool, Some(&dir_small), tid, black_box(&small_tail))?;
+            let client =
+                client_for_key(&pool, None, Some(&dir_small), tid, black_box(&small_tail))?;
             black_box(client);
         }
         small_samples.push(t0.elapsed());
 
         let t1 = Instant::now();
         for _ in 0..ITERS_PER_TRIAL {
-            let client = client_for_key(&pool, Some(&dir_large), tid, black_box(&large_tail))?;
+            let client =
+                client_for_key(&pool, None, Some(&dir_large), tid, black_box(&large_tail))?;
             black_box(client);
         }
         large_samples.push(t1.elapsed());

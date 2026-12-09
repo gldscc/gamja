@@ -9,6 +9,8 @@ mod fanout_tests;
 mod ports;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod topology_fail_closed_tests;
 
 pub use self::cache::{DEFAULT_LRU_CAP, DirectoryFetcher};
 
@@ -223,8 +225,8 @@ impl PooledTableClient {
             return Ok(ep);
         }
         if self.controller.is_some() {
-            let _ = self.refresh_topology();
-            return self.pool.group_endpoint(group_id);
+            self.refresh_topology()?;
+            return self.pool.require_group_endpoint(group_id);
         }
         if self.directory_fetcher.is_none() {
             // Direct controller-less mode (`get_directory` came from `primary_client()`, which may

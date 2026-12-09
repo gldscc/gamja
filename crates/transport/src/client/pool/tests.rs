@@ -288,14 +288,32 @@ fn agent_pool_group_endpoint_fails_closed_for_unmapped_group_in_multi_agent_pool
     // 4. Sub-quorum fail-closed group MUST fail closed even when endpoints are ready.
     let mut g2_closed = g2_rec.clone();
     g2_closed.sub_quorum_fail_closed = true;
-    pool.replace_group_leaders(2, &[g1_rec.clone(), g2_closed])?;
+    pool.replace_group_leaders(2, &[g1_rec.clone(), g2_closed.clone()])?;
     assert!(matches!(
         pool.group_endpoint(g2),
         Err(Error::ResourceExhausted(_))
     ));
 
-    // 5. Once topology refreshes with healthy g2 -> agent-b, group_endpoint resolves to agent-b.
-    pool.replace_group_leaders(3, &[g1_rec, g2_rec])?;
+    // 5. All groups sub-quorum fail-closed => group_leaders becomes empty, MUST still fail closed
+    //    (never falling back to pool primary once replica-group topology has been published).
+    let mut g1_closed = g1_rec.clone();
+    g1_closed.sub_quorum_fail_closed = true;
+    pool.replace_group_leaders(3, &[g1_closed, g2_closed])?;
+    assert!(matches!(
+        pool.group_endpoint(g1),
+        Err(Error::ResourceExhausted(_))
+    ));
+    assert!(matches!(
+        pool.group_endpoint(g2),
+        Err(Error::ResourceExhausted(_))
+    ));
+    assert!(matches!(
+        pool.require_group_endpoint(g2),
+        Err(Error::ResourceExhausted(_))
+    ));
+
+    // 6. Once topology refreshes with healthy g2 -> agent-b, group_endpoint resolves to agent-b.
+    pool.replace_group_leaders(4, &[g1_rec, g2_rec])?;
     assert_eq!(pool.group_endpoint(g2)?.node_id, "agent-b");
     Ok(())
 }

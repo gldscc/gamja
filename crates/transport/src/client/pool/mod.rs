@@ -110,6 +110,7 @@ struct PoolState {
     generation: u64,
     endpoints: Vec<AgentEndpoint>,
     group_leaders: BTreeMap<ReplicaGroupId, ReplicaId>,
+    group_topology_active: bool,
     config: AgentPoolConfig,
 }
 
@@ -147,6 +148,7 @@ impl AgentPool {
                     generation: 1,
                     endpoints,
                     group_leaders: BTreeMap::new(),
+                    group_topology_active: false,
                     config,
                 }),
                 write_lock: parking_lot::Mutex::new(()),
@@ -217,6 +219,7 @@ impl AgentPool {
                 changed = true;
             }
             if let Some(groups) = replica_groups {
+                next.group_topology_active = true;
                 let next_leaders: BTreeMap<ReplicaGroupId, ReplicaId> = groups
                     .iter()
                     .filter(|g| !g.sub_quorum_fail_closed)
@@ -250,7 +253,9 @@ impl AgentPool {
                 self.inner.state.store(Arc::new(next));
                 (Some(generation), lost, dead_addrs)
             } else {
-                if next.revision != current.revision {
+                if next.revision != current.revision
+                    || next.group_topology_active != current.group_topology_active
+                {
                     self.inner.state.store(Arc::new(next));
                 }
                 (None, false, Vec::new())
@@ -406,7 +411,7 @@ impl AgentPool {
         {
             return Ok(ep.clone());
         }
-        if state.group_leaders.is_empty() {
+        if !state.group_topology_active && state.group_leaders.is_empty() {
             return select_primary(&state.endpoints).cloned();
         }
         Err(Error::ResourceExhausted(

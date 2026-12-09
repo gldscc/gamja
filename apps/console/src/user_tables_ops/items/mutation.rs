@@ -42,7 +42,7 @@ pub fn put_table_item(
             }
         }
     } else {
-        let client = client_for_key(pool, dir.as_ref(), schema.id, &key)?;
+        let client = client_for_key(pool, controller, dir.as_ref(), schema.id, &key)?;
         client.put_item(&put_req)?;
     }
     Ok(serde_json::json!({ "ok": true }))
@@ -106,7 +106,7 @@ pub fn update_table_item(
             }
         }
     } else {
-        let client = client_for_key(pool, dir.as_ref(), schema.id, &key)?;
+        let client = client_for_key(pool, controller, dir.as_ref(), schema.id, &key)?;
         client.update_item(&update_req)?
     };
     Ok(serde_json::json!({
@@ -146,7 +146,7 @@ pub fn delete_table_item(
             }
         }
     } else {
-        let client = client_for_key(pool, dir.as_ref(), schema.id, &key)?;
+        let client = client_for_key(pool, controller, dir.as_ref(), schema.id, &key)?;
         client.delete_item(&delete_req)?;
     }
     Ok(serde_json::json!({ "ok": true }))
