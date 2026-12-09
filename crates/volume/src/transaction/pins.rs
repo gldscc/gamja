@@ -67,7 +67,7 @@ impl SnapshotPinPolicy {
 /// Ownership protocol:
 /// - `generation == SLOT_INACTIVE`: slot is idle (`seq` is even).
 /// - `generation == SLOT_PENDING`: caller exclusively owns the slot via `SLOT_INACTIVE -> SLOT_PENDING`
-///   CAS while initializing metadata (`created_ms`, `revoked = false`, odd `seq`) and linearizing
+///   CAS while initializing metadata (`created_ns`, `revoked = false`, odd `seq`) and linearizing
 ///   `published` before publishing `generation < SLOT_PENDING`.
 /// - `generation < SLOT_PENDING` and odd `seq`: slot is live; teardown (`release` or `try_expire`)
 ///   claims the slot exclusively via `seq -> seq.wrapping_add(1)` CAS before resetting `generation`
@@ -75,7 +75,7 @@ impl SnapshotPinPolicy {
 pub(crate) struct EpochSlot {
     pub(crate) generation: AtomicU64,
     pub(crate) seq: AtomicU64,
-    pub(crate) created_ms: AtomicU64,
+    pub(crate) created_ns: AtomicU64,
     pub(crate) revoked: AtomicBool,
 }
 
@@ -84,12 +84,12 @@ impl EpochSlot {
         Self {
             generation: AtomicU64::new(SLOT_INACTIVE),
             seq: AtomicU64::new(0),
-            created_ms: AtomicU64::new(0),
+            created_ns: AtomicU64::new(0),
             revoked: AtomicBool::new(false),
         }
     }
 
-    pub(crate) fn try_acquire(&self, created_ms: u64) -> Option<u64> {
+    pub(crate) fn try_acquire(&self, created_ns: u64) -> Option<u64> {
         if self
             .generation
             .compare_exchange(
@@ -104,7 +104,7 @@ impl EpochSlot {
         }
         let next_seq = self.seq.load(Ordering::Relaxed).wrapping_add(1);
         debug_assert!((next_seq & 1) == 1);
-        self.created_ms.store(created_ms, Ordering::Relaxed);
+        self.created_ns.store(created_ns, Ordering::Relaxed);
         self.revoked.store(false, Ordering::Release);
         self.seq.store(next_seq, Ordering::Release);
         Some(next_seq)
@@ -145,7 +145,7 @@ impl EpochSlot {
         }
     }
 
-    pub(crate) fn snapshot_created_ms(&self, expected_seq: u64) -> Option<u64> {
+    pub(crate) fn snapshot_created_ns(&self, expected_seq: u64) -> Option<u64> {
         let seq1 = self.seq.load(Ordering::Acquire);
         if seq1 != expected_seq || (seq1 & 1) == 0 {
             return None;
@@ -154,16 +154,16 @@ impl EpochSlot {
         if generation >= SLOT_PENDING || self.revoked.load(Ordering::Acquire) {
             return None;
         }
-        let created_ms = self.created_ms.load(Ordering::Acquire);
+        let created_ns = self.created_ns.load(Ordering::Acquire);
         let seq2 = self.seq.load(Ordering::Acquire);
         if seq1 == seq2 && !self.revoked.load(Ordering::Acquire) {
-            Some(created_ms)
+            Some(created_ns)
         } else {
             None
         }
     }
 
-    pub(crate) fn active_created_ms(&self) -> Option<u64> {
+    pub(crate) fn active_created_ns(&self) -> Option<u64> {
         let seq1 = self.seq.load(Ordering::Acquire);
         if (seq1 & 1) == 0 {
             return None;
@@ -172,9 +172,9 @@ impl EpochSlot {
         if generation >= SLOT_PENDING || self.revoked.load(Ordering::Acquire) {
             return None;
         }
-        let created_ms = self.created_ms.load(Ordering::Acquire);
+        let created_ns = self.created_ns.load(Ordering::Acquire);
         let seq2 = self.seq.load(Ordering::Acquire);
-        if seq1 == seq2 { Some(created_ms) } else { None }
+        if seq1 == seq2 { Some(created_ns) } else { None }
     }
 
     pub(crate) fn try_revoke_if_stale(&self, is_expired: impl FnOnce(u64) -> bool) -> bool {
@@ -186,8 +186,8 @@ impl EpochSlot {
         if generation >= SLOT_PENDING || self.revoked.load(Ordering::Acquire) {
             return false;
         }
-        let created_ms = self.created_ms.load(Ordering::Acquire);
-        if self.seq.load(Ordering::Acquire) != seq || !is_expired(created_ms) {
+        let created_ns = self.created_ns.load(Ordering::Acquire);
+        if self.seq.load(Ordering::Acquire) != seq || !is_expired(created_ns) {
             return false;
         }
         if self
@@ -305,7 +305,7 @@ impl Store {
             .oldest_pinned_age_secs(Instant::now())
     }
 
-    /// Count active un-revoked read snapshots whose age at `now` exceeds the effective pin TTL
+    /// Count active un-revoked read snapshots whose age at `now` is at least the effective pin TTL
     /// for `disk_usage_pct` (tightened at/above `high_pressure_disk_usage_pct`, default `90%`).
     pub fn snapshot_pin_pressure_expired(&self, now: Instant, disk_usage_pct: u8) -> usize {
         if self.is_fenced() || self.inner.admission.is_poisoned() {
@@ -315,7 +315,7 @@ impl Store {
         self.inner.reads.views.count_expired_pins(now, ttl)
     }
 
-    /// Revoke zombie read `Snapshot` pins exceeding their effective TTL for `disk_usage_pct`.
+    /// Revoke read `Snapshot` pins that have reached their effective TTL for `disk_usage_pct`.
     ///
     /// Acquires all 64 `read_epoch` write barriers after marking pins revoked so every in-flight
     /// physical read on a revoked snapshot finishes before this method returns. Subsequent reads
