@@ -7,7 +7,7 @@ use super::{
 };
 use contracts::slab::ExtentPtr;
 use model::{ChunkId, Error, PreparedReceipt, Result};
-use std::{borrow::Borrow, io::Write, sync::atomic::Ordering};
+use std::{borrow::Borrow, io::Write, ops::Range, sync::atomic::Ordering};
 use volume::{Snapshot, budget::MemoryLease};
 
 const READ_PREFETCH_WINDOW: usize = 16;
@@ -20,6 +20,8 @@ mod session;
 
 #[cfg(test)]
 mod frame_tests;
+#[cfg(test)]
+mod prefetch_tests;
 
 pub(super) use frames::FrameCounters;
 pub use frames::NativeFrameStats;
@@ -33,6 +35,10 @@ fn range_end(receipt: &PreparedReceipt, offset: u64, length: u64) -> Result<u64>
         .checked_add(length)
         .filter(|end| *end <= receipt.logical_bytes)
         .ok_or(Error::InvalidArgument("invalid native Blob range".into()))
+}
+
+fn range_read_bytes(length: u64) -> usize {
+    (length.min(READ_BYTES as u64) as usize).max(4096)
 }
 
 impl NativeBlob {
@@ -95,10 +101,7 @@ impl NativeBlob {
         manifest: impl FnOnce() -> Result<ManifestCursor<S>>,
     ) -> Result<()> {
         let end = range_end(receipt, offset, length)?;
-        let budget_bytes = usize::try_from(length.min(READ_BYTES as u64))
-            .unwrap_or(READ_BYTES)
-            .max(4096);
-        let memory = reserve(budget_bytes)?;
+        let memory = reserve(range_read_bytes(length))?;
         let cursor = manifest()?;
         self.copy_cursor(cursor, offset, end, memory, output)
     }
@@ -108,7 +111,7 @@ impl NativeBlob {
         mut cursor: ManifestCursor<impl Borrow<Snapshot>>,
         offset: u64,
         end: u64,
-        _memory: MemoryLease,
+        mut memory: MemoryLease,
         output: &mut dyn Write,
     ) -> Result<()> {
         let receipt = cursor.receipt.clone();
@@ -118,16 +121,20 @@ impl NativeBlob {
         let whole = offset == 0 && end == receipt.logical_bytes;
         let mut digest =
             whole.then(|| WholeDigest::new_mode(cursor.expected_chunks, cursor.merkle_digest));
+        // A pinned body can start with only the minimum reservation, before it knows the range.
+        let requested = range_read_bytes(end - offset);
+        if memory.bytes() < requested {
+            memory.resize(requested)?;
+        }
         let mut position = offset;
+        let mut prefetch = ExtentWindow::default();
         while position < end {
-            let window = collect_extent_window(
-                &mut cursor,
-                offset,
-                end,
-                position,
-                receipt.logical_bytes,
-                READ_PREFETCH_WINDOW,
-            )?;
+            let window = prefetch.collect(&mut cursor, offset..end, position, memory.bytes())?;
+            // A short range can touch a chunk larger than its original reservation.
+            let first_bytes = window[0].1.raw_len as usize;
+            if first_bytes > memory.bytes() {
+                memory.resize(first_bytes)?;
+            }
             let ptrs: Vec<ExtentPtr> = window.iter().map(|&(_, ptr)| ptr).collect();
             let fetched = self.inner.slab.get_batch(&ptrs)?;
             for ((entry, ptr), raw) in window.into_iter().zip(fetched) {
@@ -166,35 +173,57 @@ impl NativeBlob {
     }
 }
 
-pub(super) fn collect_extent_window(
-    cursor: &mut ManifestCursor<impl Borrow<Snapshot>>,
-    offset: u64,
-    end: u64,
-    mut position: u64,
-    receipt_logical_bytes: u64,
-    max_extents: usize,
-) -> Result<Vec<(ManifestChunk, ExtentPtr)>> {
-    let mut window = Vec::with_capacity(max_extents);
-    while position < end && window.len() < max_extents {
-        let (entry, ptr) = cursor
-            .next_extent()?
-            .ok_or_else(|| Error::corruption("native Manifest ended before requested range"))?;
-        let chunk_end = entry.logical_offset + u64::from(entry.logical_bytes);
-        if chunk_end <= offset {
-            continue;
+#[derive(Default)]
+struct ExtentWindow {
+    pending: Option<(ManifestChunk, ExtentPtr)>,
+}
+
+impl ExtentWindow {
+    // An oversized first extent is returned alone so the caller can cover it before fetching.
+    fn collect(
+        &mut self,
+        cursor: &mut ManifestCursor<impl Borrow<Snapshot>>,
+        range: Range<u64>,
+        mut position: u64,
+        mut remaining: usize,
+    ) -> Result<Vec<(ManifestChunk, ExtentPtr)>> {
+        let mut window = Vec::with_capacity(READ_PREFETCH_WINDOW);
+        while position < range.end && window.len() < READ_PREFETCH_WINDOW {
+            let (entry, ptr) = match self.pending.take() {
+                Some((entry, ptr)) => (entry, Some(ptr)),
+                None => cursor.next_extent()?.ok_or_else(|| {
+                    Error::corruption("native Manifest ended before requested range")
+                })?,
+            };
+            let chunk_end = entry.logical_offset + u64::from(entry.logical_bytes);
+            if chunk_end <= range.start {
+                continue;
+            }
+            if entry.logical_offset > position {
+                return Err(Error::corruption("native Manifest has a range gap"));
+            }
+            let ptr = ptr.ok_or_else(|| Error::corruption("Manifest block lacks ExtentPtr"))?;
+            if ptr.raw_len != entry.logical_bytes {
+                return Err(Error::corruption("Manifest and slab extent lengths differ"));
+            }
+            let bytes = ptr.raw_len as usize;
+            // Native manifests are written with FastCDC chunks or smaller fixed filesystem blocks.
+            if bytes > model::cdc::MAX_BYTES {
+                return Err(Error::corruption(
+                    "native chunk exceeds maximum chunk length",
+                ));
+            }
+            if bytes > remaining && !window.is_empty() {
+                self.pending = Some((entry, ptr));
+                break;
+            }
+            window.push((entry, ptr));
+            position = chunk_end.min(range.end);
+            let Some(next_remaining) = remaining.checked_sub(bytes) else {
+                break;
+            };
+            remaining = next_remaining;
         }
-        if entry.logical_offset > position {
-            return Err(Error::corruption("native Manifest has a range gap"));
-        }
-        let ptr = ptr.ok_or_else(|| Error::corruption("Manifest block lacks ExtentPtr"))?;
-        if ptr.raw_len != entry.logical_bytes {
-            return Err(Error::corruption("Manifest and slab extent lengths differ"));
-        }
-        if u64::from(ptr.raw_len) > receipt_logical_bytes {
-            return Err(Error::corruption("native chunk exceeds object length"));
-        }
-        window.push((entry, ptr));
-        position = chunk_end.min(end);
+        Ok(window)
     }
-    Ok(window)
 }

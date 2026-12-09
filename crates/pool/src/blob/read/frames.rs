@@ -1,7 +1,4 @@
-use super::{
-    ManifestCursor, NativeBlob, READ_BYTES, READ_PREFETCH_WINDOW, WholeDigest,
-    collect_extent_window, owned, range_end,
-};
+use super::{ExtentWindow, ManifestCursor, NativeBlob, READ_BYTES, WholeDigest, owned, range_end};
 use contracts::slab::ExtentPtr;
 use model::{AtomicPeak, CachePadded, Error, PreparedReceipt, Result};
 use std::{
@@ -137,15 +134,10 @@ impl NativeBlob {
         let mut digest =
             whole.then(|| WholeDigest::new_mode(cursor.expected_chunks, cursor.merkle_digest));
         let mut position = offset;
+        let mut prefetch = ExtentWindow::default();
         while position < end {
-            let window = collect_extent_window(
-                &mut cursor,
-                offset,
-                end,
-                position,
-                receipt.logical_bytes,
-                READ_PREFETCH_WINDOW,
-            )?;
+            let window =
+                prefetch.collect(&mut cursor, offset..end, position, scope.prefetch_bytes())?;
             let ptrs: Vec<ExtentPtr> = window.iter().map(|&(_, ptr)| ptr).collect();
             let fetched = self.inner.slab.get_batch(&ptrs)?;
             for ((entry, ptr), slab_bytes) in window.into_iter().zip(fetched) {
