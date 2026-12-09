@@ -2,8 +2,8 @@
 # Compose deploy smoke for #646: the five cluster-mTLS API routes reach their gateways only via
 # gamja-proxy (:443, public TLS) -> gamja-edge-data (h2c in, HTTP/2 mTLS out as PeerRole::Edge).
 #
-#   1. Compile all images' binaries ONCE inside the pinned bookworm Rust image (the runner's
-#      glibc is newer than the bookworm runtime), then wrap each binary in its component's real
+#   1. Compile all images' binaries ONCE inside the edge Dockerfile's `toolchain` stage (pinned
+#      bookworm Rust image + cmake; the runner's glibc is newer than the bookworm runtime), then wrap each binary in its component's real
 #      Dockerfile `runtime` stage (the build stage is swapped for a `COPY` of the prebuilt binary).
 #   2. init-storage / init-controller, issue one join token per service, `up --wait`.
 #   3. Assert: one request per route through Caddy :443 is non-5xx (DynamoDB ListTables, SQS
@@ -40,43 +40,53 @@ log() { printf '[smoke-edge] %s\n' "$*" >&2; }
 fail() { log "FAIL: $*"; exit 1; }
 
 compose() {
+  [[ -f "${WORK}/.env" ]] || fail "internal: ${WORK}/.env missing; write_env must run before compose"
   docker compose -p "${PROJECT}" --env-file "${WORK}/.env" -f "${DOCKER_DIR}/compose.yaml" \
     --profile table --profile sqs --profile function --profile rdb --profile id-vault "$@"
 }
 
 cleanup() {
   local code=$?
-  if [[ ${code} -ne 0 ]]; then
-    compose ps -a >&2 || true
-    compose logs --no-color --tail 80 >&2 || true
+  trap - EXIT
+  # Compose was never touched if the failure happened before write_env (e.g. the image build).
+  if [[ -f "${WORK}/.env" ]]; then
+    if [[ ${code} -ne 0 ]]; then
+      compose ps -a >&2 || true
+      compose logs --no-color --tail 80 >&2 || true
+    fi
+    if [[ "${GAMJA_SMOKE_KEEP:-0}" != 1 ]]; then
+      compose --profile init down -v --remove-orphans >/dev/null 2>&1 || true
+    fi
   fi
-  if [[ "${GAMJA_SMOKE_KEEP:-0}" != 1 ]]; then
-    compose --profile init down -v --remove-orphans >/dev/null 2>&1 || true
-    rm -rf "${WORK}"
-  fi
+  [[ "${GAMJA_SMOKE_KEEP:-0}" == 1 ]] || rm -rf "${WORK}"
   exit "${code}"
 }
 trap cleanup EXIT
 
 set_env() { sed -i.bak "/^$1=/d" "${WORK}/.env" && echo "$1=$2" >>"${WORK}/.env"; }
 
-dockerfile_arg() { sed -n "s/^ARG $2=//p" "${DOCKER_DIR}/$1/Dockerfile" | head -n1; }
 
 build_images() {
-  local rust_image pkgs=() entry comp bin ctx
-  rust_image="$(dockerfile_arg controller RUST_IMAGE)"
+  local toolchain="gamja-smoke-toolchain:local" pkgs=() entry comp bin ctx
   for entry in "${COMPONENTS[@]}"; do pkgs+=(--package "${entry#*:}"); done
-  log "building ${#COMPONENTS[@]} binaries once in ${rust_image%@*}"
+  # The edge Dockerfile's `toolchain` stage is the pinned Rust image plus the native build deps
+  # (cmake for pingora's libz-ng-sys); it is a superset of every other component's build stage.
+  log "building toolchain image from edge/Dockerfile (target toolchain)"
+  mkdir -p "${WORK}/toolchain-ctx"
+  docker build --quiet --target toolchain -t "${toolchain}" \
+    -f "${DOCKER_DIR}/edge/Dockerfile" "${WORK}/toolchain-ctx" >/dev/null
+  log "building ${#COMPONENTS[@]} binaries once in ${toolchain}"
   mkdir -p "${TARGET_DIR}" "${HOME}/.cargo/registry"
   docker run --rm -v "${ROOT}:/source:ro" -v "${TARGET_DIR}:/target" \
     -v "${HOME}/.cargo/registry:/usr/local/cargo/registry" -e CARGO_TARGET_DIR=/target \
-    -w /source "${rust_image}" cargo build --locked --release "${pkgs[@]}"
+    -w /source "${toolchain}" cargo build --locked --release "${pkgs[@]}"
   for entry in "${COMPONENTS[@]}"; do
     comp="${entry%%:*}" bin="${entry#*:}" ctx="${WORK}/img-${comp}"
     mkdir -p "${ctx}"
     cp "${TARGET_DIR}/release/${bin}" "${ctx}/${bin}"
     # Keep the ARG header and the real runtime stage; replace only the build stage.
     awk -v bin="${bin}" '
+      /^FROM .* AS toolchain$/ { skip=1; next }
       /^FROM .* AS build$/ { print "FROM scratch AS build"; print "COPY " bin " /out/" bin; skip=1; next }
       /^FROM .* AS runtime$/ { skip=0 }
       /^FROM .* AS web-build$/ { skip=1; next }
@@ -163,8 +173,8 @@ assert_plaintext_rejected() {
 
 main() {
   command -v docker >/dev/null || fail "docker is required"
-  [[ "${GAMJA_SMOKE_SKIP_BUILD:-0}" == 1 ]] || build_images
   write_env
+  [[ "${GAMJA_SMOKE_SKIP_BUILD:-0}" == 1 ]] || build_images
   start_stack
   assert_routes
   assert_edge_metric
