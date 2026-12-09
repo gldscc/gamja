@@ -62,7 +62,7 @@ pub const MAX_QOS_DATA_QUEUE_LEN: usize = 4096;
 
 const EXTRA_RESET_SLOTS: usize = 1024;
 // The initial overload response carries a small, header-only 503 response.
-const RESET_PAYLOAD_HEADROOM: usize = 8 * 1024;
+pub(super) const RESET_PAYLOAD_HEADROOM: usize = 8 * 1024;
 
 struct QosQueue<T> {
     items: VecDeque<T>,

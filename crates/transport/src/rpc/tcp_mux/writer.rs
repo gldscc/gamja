@@ -84,7 +84,11 @@ pub(crate) async fn run_writer<W: AsyncWrite + Unpin>(
     timeout: Duration,
 ) {
     let mut batch: Vec<FrameParts> = Vec::with_capacity(MAX_COALESCED_FRAMES + 1);
-    while let Some(first) = next_ready_frame(&sched, &credit_gate, timeout).await {
+    while let Some(first) = next_ready_frame(&sched, &credit_gate, timeout, || {
+        sched.try_pop_if(|frame| try_consume_frame_credit_nonblocking(frame, &credit_gate))
+    })
+    .await
+    {
         batch.push(first);
         coalesce_ready_frames(&mut batch, &sched, &credit_gate);
 
@@ -100,6 +104,7 @@ async fn next_ready_frame(
     sched: &QosScheduler<FrameParts>,
     credit_gate: &CreditGate,
     timeout: Duration,
+    mut try_pop: impl FnMut() -> QueuePop<FrameParts>,
 ) -> Option<FrameParts> {
     let mut deadline = None;
     loop {
@@ -111,9 +116,16 @@ async fn next_ready_frame(
         tokio::pin!(queue_notified);
         queue_notified.as_mut().enable();
 
-        match sched.try_pop_if(|frame| try_consume_frame_credit_nonblocking(frame, credit_gate)) {
+        match try_pop() {
             QueuePop::Ready(frame) => return Some(frame),
-            _ if sched.is_closed() => return None,
+            _ if sched.is_closed() => {
+                // A producer can enqueue its final response after the first scan
+                // and finish before the server closes the queue.
+                return match try_pop() {
+                    QueuePop::Ready(frame) => Some(frame),
+                    QueuePop::Empty | QueuePop::Blocked => None,
+                };
+            }
             QueuePop::Empty => {
                 deadline = None;
                 queue_notified.await;
@@ -160,11 +172,42 @@ fn try_consume_frame_credit_nonblocking(frame: &FrameParts, credit_gate: &Credit
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rpc::frame::{FLAG_FIN, opcode};
+    use crate::rpc::frame::{FLAG_FIN, FLAG_RESPONSE, opcode};
 
     fn mk_frame(qos: QosTier, op: u8, sid: u32, len: usize, b: u8) -> FrameParts {
         let h = FrameHeader::new(qos, FLAG_FIN, op, sid, len as u32, 64).unwrap();
         FrameParts::single(h, Bytes::from(vec![b; len]))
+    }
+
+    #[tokio::test]
+    async fn writer_rescans_when_final_response_arrives_before_close() {
+        let sched = QosScheduler::new();
+        let gate = CreditGate::new(4096, None);
+        let mut final_response = Some(FrameParts::single(
+            FrameHeader::new(
+                QosTier::P1,
+                FLAG_RESPONSE | FLAG_FIN,
+                opcode::TABLE_OP,
+                1,
+                1,
+                0,
+            )
+            .unwrap(),
+            Bytes::from_static(b"x"),
+        ));
+        let frame = next_ready_frame(&sched, &gate, Duration::ZERO, || {
+            let popped = sched.try_pop_if(|f| try_consume_frame_credit_nonblocking(f, &gate));
+            if let Some(response) = final_response.take() {
+                assert!(matches!(popped, QueuePop::Empty));
+                sched.push(QosTier::P1, response).unwrap();
+                sched.close();
+            }
+            popped
+        })
+        .await
+        .expect("the final response must survive graceful closure");
+        assert!(frame.header.is_response() && frame.header.is_fin());
+        assert_eq!(frame.head, Bytes::from_static(b"x"));
     }
 
     #[tokio::test]
@@ -193,7 +236,13 @@ mod tests {
         for tier in [QosTier::P1, QosTier::P2] {
             sched.push(tier, data_frame(tier, 1)).unwrap();
         }
-        let mut ready = std::pin::pin!(next_ready_frame(&sched, &gate, Duration::from_secs(30)));
+        let try_pop = || sched.try_pop_if(|f| try_consume_frame_credit_nonblocking(f, &gate));
+        let mut ready = std::pin::pin!(next_ready_frame(
+            &sched,
+            &gate,
+            Duration::from_secs(30),
+            try_pop
+        ));
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         assert!(ready.as_mut().poll(&mut cx).is_pending());
         for tier in [QosTier::P1, QosTier::P2] {
@@ -209,7 +258,7 @@ mod tests {
         assert!(ready.await.unwrap().header.is_credit());
 
         gate.grant_send_credit(u16::MAX);
-        let first = next_ready_frame(&sched, &gate, Duration::ZERO)
+        let first = next_ready_frame(&sched, &gate, Duration::ZERO, try_pop)
             .await
             .unwrap();
         assert_eq!(first.header.qos, QosTier::P1);
