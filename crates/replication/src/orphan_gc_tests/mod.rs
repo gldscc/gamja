@@ -479,3 +479,137 @@ fn orphan_delete_four_shard_restart_failover_and_zero_residual_cleanup() -> Resu
     }
     Ok(())
 }
+
+#[test]
+fn orphan_delete_concurrent_replicated_enqueues_merge_atomically() -> Result<()> {
+    use std::sync::{
+        Barrier,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let dir = tempfile::tempdir()?;
+    let group = grp_id(20);
+    let r1 = ReplicatedNode::create(dir.path(), group, 1)?;
+    let r2 = ReplicatedNode::create(dir.path(), group, 2)?;
+    let r3 = ReplicatedNode::create(dir.path(), group, 3)?;
+
+    let ElectionOutcome::Leader {
+        coordinator: coord_r3,
+        ..
+    } = run_election(
+        &r3.applier,
+        QuorumConfig::new(group, r3.id, AuthorityTerm(1)),
+        vec![r1.peer(), r2.peer()],
+        &BTreeSet::new(),
+    )?
+    else {
+        panic!("expected r3 to win Term 1 election");
+    };
+    let coord_r3 = Arc::new(coord_r3);
+    r3.attach_primary(1, Arc::clone(&coord_r3));
+
+    let run_race = |entry_a: PendingShardDelete,
+                    bytes_a: u64,
+                    entry_b: PendingShardDelete,
+                    bytes_b: u64|
+     -> Result<usize> {
+        let state_a = r3.state.clone();
+        let state_b = r3.state.clone();
+        let both_snapshotted = Arc::new(Barrier::new(2));
+        let first_committed = Arc::new(Barrier::new(2));
+        let b_attempts = Arc::new(AtomicUsize::new(0));
+
+        let (res_a, res_b) = std::thread::scope(|scope| {
+            let snap_a = Arc::clone(&both_snapshotted);
+            let done_a = Arc::clone(&first_committed);
+            let handle_a = scope.spawn(move || {
+                let res =
+                    state_a.enqueue_shard_deletes_with_hook(&[(entry_a, bytes_a)], |attempt| {
+                        if attempt == 0 {
+                            snap_a.wait();
+                        }
+                    });
+                done_a.wait();
+                res
+            });
+
+            let snap_b = Arc::clone(&both_snapshotted);
+            let done_b = Arc::clone(&first_committed);
+            let attempts_b = Arc::clone(&b_attempts);
+            let handle_b = scope.spawn(move || {
+                state_b.enqueue_shard_deletes_with_hook(&[(entry_b, bytes_b)], |attempt| {
+                    attempts_b.fetch_add(1, Ordering::SeqCst);
+                    if attempt == 0 {
+                        snap_b.wait();
+                        done_b.wait();
+                    }
+                })
+            });
+
+            (handle_a.join().unwrap(), handle_b.join().unwrap())
+        });
+        assert_eq!(res_a?, 1);
+        assert_eq!(res_b?, 1);
+        Ok(b_attempts.load(Ordering::SeqCst))
+    };
+
+    // Phase 1: Concurrent replicated insert race (AssertAbsent CAS conflict).
+    let insert_a = PendingShardDelete {
+        slab_id: SlabId(88),
+        shard_index: 2,
+        target_replica: rep_id(4),
+        enqueued_at_ms: 1_000,
+        grace_until_ms: 90_000,
+        reason: OrphanReason::HealerRelocated,
+    };
+    let insert_b = PendingShardDelete {
+        slab_id: SlabId(88),
+        shard_index: 2,
+        target_replica: rep_id(4),
+        enqueued_at_ms: 2_000,
+        grace_until_ms: 30_000,
+        reason: OrphanReason::StripeRetired,
+    };
+    assert!(
+        run_race(insert_a, 4_096, insert_b, 65_536)? >= 2,
+        "stale replicated insert must fail conditional commit and retry"
+    );
+    r1.sync_from(&r3, &coord_r3)?;
+    r2.sync_from(&r3, &coord_r3)?;
+    for node in [&r1, &r2, &r3] {
+        let page = node.state.list_shard_deletes_page(None, None, 8, false)?;
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(page.entries[0].0.grace_until_ms, 90_000);
+        assert_eq!(page.entries[0].0.enqueued_at_ms, 1_000);
+        assert_eq!(page.entries[0].1, 65_536);
+    }
+
+    // Phase 2: Concurrent replicated update race on existing entry (AssertEq CAS conflict).
+    let update_a = PendingShardDelete {
+        enqueued_at_ms: 1_500,
+        grace_until_ms: 200_000,
+        ..insert_a
+    };
+    let update_b = PendingShardDelete {
+        enqueued_at_ms: 500,
+        grace_until_ms: 120_000,
+        ..insert_b
+    };
+    assert!(
+        run_race(update_a, 16_384, update_b, 131_072)? >= 2,
+        "stale replicated update must fail conditional commit and retry"
+    );
+    r1.sync_from(&r3, &coord_r3)?;
+    r2.sync_from(&r3, &coord_r3)?;
+    for node in [&r1, &r2, &r3] {
+        let page = node.state.list_shard_deletes_page(None, None, 8, false)?;
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(page.entries[0].0.grace_until_ms, 200_000);
+        assert_eq!(page.entries[0].0.enqueued_at_ms, 500);
+        assert_eq!(page.entries[0].1, 131_072);
+    }
+
+    r3.detach_primary();
+    coord_r3.shutdown();
+    Ok(())
+}

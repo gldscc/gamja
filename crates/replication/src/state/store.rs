@@ -13,11 +13,13 @@ use crate::WRITE_WAIT;
 use contracts::{
     replication::{AuthorityTerm, ReplicaGroupId, ReplicaId},
     slab::SlabId,
-    storage::{KvBatchOp, KvDurabilityPort, NoopKvDurabilityPort, encode_tkv1_ops},
+    storage::{KvBatchOp, KvCommitStatus, KvDurabilityPort, NoopKvDurabilityPort, encode_tkv1_ops},
 };
 use model::{DatasetId, Error, Result};
 use std::{cmp::Ordering, collections::BTreeMap, sync::Arc};
-use volume::{KvOp, Store};
+use volume::{KvGuard, KvOp, Store};
+
+const PENDING_DELETE_CAS_RETRIES: usize = 32;
 
 /// Canonical lexicographic key for `\x80repl/pending-shard-delete/v1/` entries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -249,64 +251,119 @@ impl ReplState {
 
     /// Atomically enqueue a batch of obsolete shards together with their payload byte sizes.
     pub fn enqueue_shard_deletes(&self, entries: &[(PendingShardDelete, u64)]) -> Result<usize> {
+        self.enqueue_shard_deletes_inner(entries, |_| {})
+    }
+
+    #[cfg(test)]
+    pub(crate) fn enqueue_shard_deletes_with_hook<F>(
+        &self,
+        entries: &[(PendingShardDelete, u64)],
+        on_before_commit: F,
+    ) -> Result<usize>
+    where
+        F: FnMut(usize),
+    {
+        self.enqueue_shard_deletes_inner(entries, on_before_commit)
+    }
+
+    fn enqueue_shard_deletes_inner<F>(
+        &self,
+        entries: &[(PendingShardDelete, u64)],
+        mut on_before_commit: F,
+    ) -> Result<usize>
+    where
+        F: FnMut(usize),
+    {
         if entries.is_empty() {
             return Ok(0);
         }
         for (entry, _) in entries {
             entry.validate()?;
         }
-        self.durability.before_write(DatasetId::SYSTEM.0)?;
-        let snap = self.store.snapshot()?;
-        let mut merged_by_key: BTreeMap<[u8; PENDING_DELETE_KEY_BYTES], StoredPendingShardDelete> =
-            BTreeMap::new();
-        for &(entry, shard_bytes) in entries {
-            let key = pending_delete_key(entry.slab_id, entry.shard_index, entry.target_replica);
-            let existing = if let Some(prev) = merged_by_key.get(&key) {
-                Some(*prev)
-            } else if let Some(raw) = snap.get(&key)? {
-                Some(decode_pending_delete(&raw)?)
-            } else {
-                None
-            };
-            let merged = match existing {
-                Some(prev) => StoredPendingShardDelete {
-                    entry: PendingShardDelete {
-                        grace_until_ms: prev.entry.grace_until_ms.max(entry.grace_until_ms),
-                        enqueued_at_ms: prev.entry.enqueued_at_ms.min(entry.enqueued_at_ms),
-                        ..entry
+        for attempt in 0..PENDING_DELETE_CAS_RETRIES {
+            self.durability.before_write(DatasetId::SYSTEM.0)?;
+            let snap = self.store.snapshot()?;
+            let mut expected_by_key: BTreeMap<[u8; PENDING_DELETE_KEY_BYTES], Option<Vec<u8>>> =
+                BTreeMap::new();
+            let mut merged_by_key: BTreeMap<
+                [u8; PENDING_DELETE_KEY_BYTES],
+                StoredPendingShardDelete,
+            > = BTreeMap::new();
+            for &(entry, shard_bytes) in entries {
+                let key =
+                    pending_delete_key(entry.slab_id, entry.shard_index, entry.target_replica);
+                let existing = if let Some(prev) = merged_by_key.get(&key) {
+                    Some(*prev)
+                } else {
+                    let raw = snap.get(&key)?;
+                    let decoded = raw.as_deref().map(decode_pending_delete).transpose()?;
+                    expected_by_key.insert(key, raw.as_deref().map(<[u8]>::to_vec));
+                    decoded
+                };
+                let merged = match existing {
+                    Some(prev) => StoredPendingShardDelete {
+                        entry: PendingShardDelete {
+                            grace_until_ms: prev.entry.grace_until_ms.max(entry.grace_until_ms),
+                            enqueued_at_ms: prev.entry.enqueued_at_ms.min(entry.enqueued_at_ms),
+                            ..entry
+                        },
+                        shard_bytes: prev.shard_bytes.max(shard_bytes),
                     },
-                    shard_bytes: prev.shard_bytes.max(shard_bytes),
-                },
-                None => StoredPendingShardDelete { entry, shard_bytes },
-            };
-            merged_by_key.insert(key, merged);
-        }
-        drop(snap);
+                    None => StoredPendingShardDelete { entry, shard_bytes },
+                };
+                merged_by_key.insert(key, merged);
+            }
+            drop(snap);
 
-        let mut encoded_entries: Vec<(
-            [u8; PENDING_DELETE_KEY_BYTES],
-            [u8; super::PENDING_DELETE_BINARY_BYTES],
-        )> = Vec::with_capacity(merged_by_key.len());
-        for (key, merged) in merged_by_key {
-            encoded_entries.push((key, encode_pending_delete(&merged)?));
+            on_before_commit(attempt);
+
+            let mut encoded_entries = Vec::with_capacity(merged_by_key.len());
+            for (key, merged) in merged_by_key {
+                let expected = expected_by_key.remove(&key).flatten();
+                encoded_entries.push((key, expected, encode_pending_delete(&merged)?));
+            }
+            let capacity_hint = encoded_entries.len()
+                * (PENDING_DELETE_KEY_BYTES * 2 + super::PENDING_DELETE_BINARY_BYTES * 2 + 16);
+            let mut tkv1_ops = Vec::with_capacity(encoded_entries.len() * 2);
+            for (k, expected, _) in &encoded_entries {
+                match expected.as_deref() {
+                    Some(prev_raw) => tkv1_ops.push(KvBatchOp::AssertEq(k.as_slice(), prev_raw)),
+                    None => tkv1_ops.push(KvBatchOp::AssertAbsent(k.as_slice())),
+                }
+            }
+            for (k, _, v) in &encoded_entries {
+                tkv1_ops.push(KvBatchOp::Put(k.as_slice(), v.as_slice()));
+            }
+            let encoded = encode_tkv1_ops(tkv1_ops, capacity_hint)?;
+            let committed = match self
+                .durability
+                .commit_conditional_kv_ops(DatasetId::SYSTEM.0, &encoded)?
+            {
+                KvCommitStatus::Committed => true,
+                KvCommitStatus::ConditionFailed => false,
+                KvCommitStatus::Unbridged => {
+                    let guards: Vec<KvGuard<'_>> = encoded_entries
+                        .iter()
+                        .map(|(k, expected, _)| match expected.as_deref() {
+                            Some(prev_raw) => KvGuard::Equal(k.as_slice(), prev_raw),
+                            None => KvGuard::Absent(k.as_slice()),
+                        })
+                        .collect();
+                    let kv_ops: Vec<KvOp<'_>> = encoded_entries
+                        .iter()
+                        .map(|(k, _, v)| KvOp::Put(k.as_slice(), v.as_slice()))
+                        .collect();
+                    self.store
+                        .commit_kv_ops_checked(&guards, &kv_ops, WRITE_WAIT)?
+                }
+            };
+            if committed {
+                return Ok(entries.len());
+            }
         }
-        let encoded = encode_tkv1_ops(
-            encoded_entries
-                .iter()
-                .map(|(k, v)| KvBatchOp::Put(k.as_slice(), v.as_slice())),
-            encoded_entries.len() * (PENDING_DELETE_KEY_BYTES + super::PENDING_DELETE_BINARY_BYTES),
-        )?;
-        if !self
-            .durability
-            .commit_kv_ops(DatasetId::SYSTEM.0, &encoded)?
-        {
-            let kv_ops: Vec<KvOp<'_>> = encoded_entries
-                .iter()
-                .map(|(k, v)| KvOp::Put(k.as_slice(), v.as_slice()))
-                .collect();
-            self.store.commit_kv_ops(&kv_ops, WRITE_WAIT)?;
-        }
-        Ok(entries.len())
+        Err(Error::Conflict(
+            "concurrent pending shard delete enqueue exceeded retry limit".into(),
+        ))
     }
 
     /// List up to `limit` pending shard deletions in lexicographic order.

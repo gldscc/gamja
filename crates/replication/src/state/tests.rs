@@ -2,6 +2,7 @@ use super::{codec::*, *};
 use crate::test_support::rep_id;
 use contracts::slab::SlabId;
 use model::binary::{BLAKE3_TRAILER_LEN, seal_blake3_frame};
+use std::sync::Arc;
 
 fn reseal_with_patch(frame: &[u8], magic: &[u8], off: usize, patch: &[u8]) -> Vec<u8> {
     let mut body = frame[magic.len()..frame.len() - BLAKE3_TRAILER_LEN].to_vec();
@@ -162,6 +163,129 @@ fn pending_delete_tail_capture_visits_bounded_rows_on_large_backlog() -> Result<
     assert_eq!(second_page.pass_tail, Some(expected_tail));
     assert!(second_page.reached_pass_end);
     assert_eq!(second_page.rows_visited, 1001);
+
+    Ok(())
+}
+
+fn run_barrier_concurrent_enqueue_race(
+    state_a: &ReplState,
+    state_b: &ReplState,
+    entry_a: PendingShardDelete,
+    bytes_a: u64,
+    entry_b: PendingShardDelete,
+    bytes_b: u64,
+) -> Result<usize> {
+    use std::sync::{
+        Barrier,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let both_snapshotted = Arc::new(Barrier::new(2));
+    let first_committed = Arc::new(Barrier::new(2));
+    let b_attempts = Arc::new(AtomicUsize::new(0));
+
+    let (res_a, res_b) = std::thread::scope(|scope| {
+        let snap_a = Arc::clone(&both_snapshotted);
+        let done_a = Arc::clone(&first_committed);
+        let handle_a = scope.spawn(move || {
+            let res = state_a.enqueue_shard_deletes_with_hook(&[(entry_a, bytes_a)], |attempt| {
+                if attempt == 0 {
+                    snap_a.wait();
+                }
+            });
+            done_a.wait();
+            res
+        });
+
+        let snap_b = Arc::clone(&both_snapshotted);
+        let done_b = Arc::clone(&first_committed);
+        let attempts_b = Arc::clone(&b_attempts);
+        let handle_b = scope.spawn(move || {
+            state_b.enqueue_shard_deletes_with_hook(&[(entry_b, bytes_b)], |attempt| {
+                attempts_b.fetch_add(1, Ordering::SeqCst);
+                if attempt == 0 {
+                    snap_b.wait();
+                    done_b.wait();
+                }
+            })
+        });
+
+        (handle_a.join().unwrap(), handle_b.join().unwrap())
+    });
+
+    assert_eq!(res_a?, 1);
+    assert_eq!(res_b?, 1);
+    Ok(b_attempts.load(Ordering::SeqCst))
+}
+
+#[test]
+fn concurrent_local_pending_delete_enqueues_merge_atomically() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = crate::test_support::create_store(
+        dir.path(),
+        "concurrent-local-enqueue.img",
+        32 << 20,
+        volume::Limits::default(),
+    )?;
+    // Two independent ReplState handles backed by the same Store.
+    let state_a = ReplState::new(Arc::clone(&store));
+    let state_b = ReplState::new(Arc::clone(&store));
+    let target = rep_id(3);
+
+    // Phase 1: Concurrent insert race (AssertAbsent CAS conflict).
+    // Thread A has longer grace_until_ms + earlier enqueued_at_ms; Thread B has larger shard_bytes.
+    let insert_a = PendingShardDelete {
+        slab_id: SlabId(77),
+        shard_index: 1,
+        target_replica: target,
+        enqueued_at_ms: 1_000,
+        grace_until_ms: 90_000,
+        reason: OrphanReason::HealerRelocated,
+    };
+    let insert_b = PendingShardDelete {
+        slab_id: SlabId(77),
+        shard_index: 1,
+        target_replica: target,
+        enqueued_at_ms: 2_000,
+        grace_until_ms: 30_000,
+        reason: OrphanReason::StripeRetired,
+    };
+    let attempts_phase1 =
+        run_barrier_concurrent_enqueue_race(&state_a, &state_b, insert_a, 4_096, insert_b, 65_536)?;
+    assert!(
+        attempts_phase1 >= 2,
+        "stale concurrent insert must observe CAS failure and retry"
+    );
+    let page1 = state_a.list_shard_deletes_page(None, None, 8, false)?;
+    assert_eq!(page1.entries.len(), 1);
+    assert_eq!(page1.entries[0].0.grace_until_ms, 90_000);
+    assert_eq!(page1.entries[0].0.enqueued_at_ms, 1_000);
+    assert_eq!(page1.entries[0].1, 65_536);
+
+    // Phase 2: Concurrent update race on the existing entry (AssertEq CAS conflict).
+    // Thread A extends grace_until_ms; Thread B lowers enqueued_at_ms and raises shard_bytes.
+    let update_a = PendingShardDelete {
+        enqueued_at_ms: 1_500,
+        grace_until_ms: 200_000,
+        ..insert_a
+    };
+    let update_b = PendingShardDelete {
+        enqueued_at_ms: 500,
+        grace_until_ms: 120_000,
+        ..insert_b
+    };
+    let attempts_phase2 = run_barrier_concurrent_enqueue_race(
+        &state_a, &state_b, update_a, 16_384, update_b, 131_072,
+    )?;
+    assert!(
+        attempts_phase2 >= 2,
+        "stale concurrent update must observe CAS failure and retry"
+    );
+    let page2 = state_b.list_shard_deletes_page(None, None, 8, false)?;
+    assert_eq!(page2.entries.len(), 1);
+    assert_eq!(page2.entries[0].0.grace_until_ms, 200_000);
+    assert_eq!(page2.entries[0].0.enqueued_at_ms, 500);
+    assert_eq!(page2.entries[0].1, 131_072);
 
     Ok(())
 }

@@ -15,19 +15,19 @@ use contracts::{
     },
     slab::SlabId,
     storage::{
-        KvBatchOp, KvDurabilityPort, TKV1_MAGIC, Tkv1Limits, decode_tkv1_with,
+        KvBatchOp, KvCommitStatus, KvDurabilityPort, TKV1_MAGIC, Tkv1Limits, decode_tkv1_with,
         is_authoritative_kv_key,
     },
 };
 use model::{ChunkId, Error, Result};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use placement::replication::ReplicaTarget;
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
 use volume::{
-    KvOp, Limits, Store,
+    KvGuard, KvOp, Limits, Store,
     block_container::{MIN_CONTAINER_CAPACITY, RingWal},
     device::Group,
     journal::{
@@ -93,9 +93,9 @@ fn apply_tkv1_record(
     payload: Payload<'_>,
     record: &Record,
     decision: Decision<'_>,
-) -> Result<()> {
+) -> Result<bool> {
     if !decision.mutation.starts_with(TKV1_MAGIC) {
-        return Ok(());
+        return Ok(true);
     }
     let mut raw = vec![0u8; record.payload_bytes() as usize];
     payload.read(&mut raw)?;
@@ -106,22 +106,24 @@ fn apply_tkv1_record(
         |op| op,
     )?;
     if ops.is_empty() {
-        return Ok(());
+        return Ok(true);
     }
+    let mut guards = Vec::new();
     let mut kv_ops = Vec::with_capacity(ops.len());
     for op in ops {
         match op {
             KvBatchOp::Put(k, v) => kv_ops.push(KvOp::Put(k, v)),
             KvBatchOp::Delete(k) => kv_ops.push(KvOp::Delete(k)),
-            KvBatchOp::AssertAbsent(_) | KvBatchOp::AssertEq(_, _) => {
-                return Err(Error::InvalidArgument(
-                    "unexpected conditional guard in TKV1 replication harness".into(),
-                ));
-            }
+            KvBatchOp::AssertAbsent(k) => guards.push(KvGuard::Absent(k)),
+            KvBatchOp::AssertEq(k, v) => guards.push(KvGuard::Equal(k, v)),
         }
     }
-    store.commit_kv_ops(&kv_ops, WRITE_WAIT)?;
-    Ok(())
+    if guards.is_empty() {
+        store.commit_kv_ops(&kv_ops, WRITE_WAIT)?;
+        Ok(true)
+    } else {
+        store.commit_kv_ops_checked(&guards, &kv_ops, WRITE_WAIT)
+    }
 }
 
 struct Tkv1JournalPort {
@@ -145,12 +147,22 @@ impl Tkv1JournalPort {
         };
         let store_for_recover = Arc::clone(&store);
         let journal = ApprovalJournal::recover(shards, move |payload, record, decision| {
-            apply_tkv1_record(&store_for_recover, payload, record, decision)
+            apply_tkv1_record(&store_for_recover, payload, record, decision).map(|_| ())
         })?;
         Ok(Arc::new(Self {
             exec: Executor::new(journal)?,
             store,
         }))
+    }
+
+    fn project_order_checked(&self, order: u64) -> Result<bool> {
+        let mut applied = true;
+        self.exec
+            .project_through(order, |payload, record, decision| {
+                applied = apply_tkv1_record(&self.store, payload, record, decision)?;
+                Ok(())
+            })?;
+        Ok(applied)
     }
 }
 
@@ -173,7 +185,7 @@ impl ApprovalApplyPort for Tkv1JournalPort {
     fn project_through(&self, order: u64) -> Result<u64> {
         self.exec
             .project_through(order, |payload, record, decision| {
-                apply_tkv1_record(&self.store, payload, record, decision)
+                apply_tkv1_record(&self.store, payload, record, decision).map(|_| ())
             })
     }
     fn truncate_after(&self, order: u64) -> Result<()> {
@@ -214,6 +226,7 @@ struct ReplicatedKvDurability {
     replica: ReplicaId,
     journal: Arc<Tkv1JournalPort>,
     primary: RwLock<Option<(u64, Arc<QuorumCoordinator>)>>,
+    submit_lock: Mutex<()>,
 }
 
 impl ReplicatedKvDurability {
@@ -222,6 +235,7 @@ impl ReplicatedKvDurability {
             replica,
             journal,
             primary: RwLock::new(None),
+            submit_lock: Mutex::new(()),
         })
     }
 
@@ -240,15 +254,9 @@ impl ReplicatedKvDurability {
             .map(|(term, coord)| (*term, Arc::clone(coord)))
             .ok_or_else(|| Error::Conflict("replica is not active Primary".into()))
     }
-}
 
-impl KvDurabilityPort for ReplicatedKvDurability {
-    fn before_write(&self, _scope_id: u64) -> Result<()> {
-        let _ = self.active_primary()?;
-        Ok(())
-    }
-
-    fn commit_kv_ops(&self, _scope_id: u64, encoded_ops: &[u8]) -> Result<bool> {
+    fn replicate_tkv1(&self, encoded_ops: &[u8]) -> Result<bool> {
+        let _submit_guard = self.submit_lock.lock();
         let (term, coord) = self.active_primary()?;
         let _ = decode_tkv1_with(
             encoded_ops,
@@ -278,8 +286,31 @@ impl KvDurabilityPort for ReplicatedKvDurability {
             payload: &entry.payload,
         }])?;
         coord.replicate_entries(vec![entry])?;
-        self.journal.project_through(order)?;
+        self.journal.project_order_checked(order)
+    }
+}
+
+impl KvDurabilityPort for ReplicatedKvDurability {
+    fn before_write(&self, _scope_id: u64) -> Result<()> {
+        let _ = self.active_primary()?;
+        Ok(())
+    }
+
+    fn commit_kv_ops(&self, _scope_id: u64, encoded_ops: &[u8]) -> Result<bool> {
+        let _ = self.replicate_tkv1(encoded_ops)?;
         Ok(true)
+    }
+
+    fn commit_conditional_kv_ops(
+        &self,
+        _scope_id: u64,
+        encoded_ops: &[u8],
+    ) -> Result<KvCommitStatus> {
+        Ok(if self.replicate_tkv1(encoded_ops)? {
+            KvCommitStatus::Committed
+        } else {
+            KvCommitStatus::ConditionFailed
+        })
     }
 }
 
