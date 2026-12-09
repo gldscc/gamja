@@ -1,3 +1,4 @@
+use super::snapshot::PersistentMap;
 use super::{ControllerStore, commands::StoredExternalAuthConfig};
 use contracts::{
     events::{HookConfig, HookDlqEntry, HookUpsertRequest, OutboxEventRecord},
@@ -72,6 +73,14 @@ impl ControllerStore {
             .take(limit)
             .cloned()
             .collect())
+    }
+
+    pub fn list_newest_outbox_events(
+        &self,
+        since_seq: u64,
+        limit: usize,
+    ) -> Vec<Arc<OutboxEventRecord>> {
+        newest_outbox_window(&self.snapshot.load().ops.outbox, since_seq, limit)
     }
 
     pub fn list_hooks(&self) -> Result<Vec<HookConfig>> {
@@ -230,5 +239,62 @@ impl ControllerStore {
                 .map(|r| (**r).clone())
                 .collect(),
         }
+    }
+}
+
+fn newest_outbox_window(
+    outbox: &PersistentMap<u64, Arc<OutboxEventRecord>>,
+    since_seq: u64,
+    limit: usize,
+) -> Vec<Arc<OutboxEventRecord>> {
+    let mut events: Vec<_> = outbox
+        .rev_values()
+        .take_while(|rec| rec.seq > since_seq)
+        .take(limit)
+        .cloned()
+        .collect();
+    events.reverse();
+    events
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use contracts::events::{CloudEvent, EventSeverity};
+
+    #[test]
+    fn newest_outbox_window_is_bounded_and_ascending_across_sequence_gaps() {
+        let mut outbox = PersistentMap::default();
+        assert!(newest_outbox_window(&outbox, 0, 16).is_empty());
+
+        for seq in (2..=80).step_by(2) {
+            let event = CloudEvent::new(
+                seq.to_string(),
+                "controller",
+                "io.gamja.test",
+                seq,
+                "node",
+                EventSeverity::Info,
+                serde_json::Value::Null,
+            );
+            outbox.insert(
+                seq,
+                Arc::new(OutboxEventRecord {
+                    seq,
+                    created_at_ms: seq,
+                    event,
+                }),
+            );
+        }
+
+        let sequences = |since_seq| {
+            newest_outbox_window(&outbox, since_seq, 16)
+                .iter()
+                .map(|rec| rec.seq)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(sequences(0), (50..=80).step_by(2).collect::<Vec<_>>());
+        assert_eq!(sequences(77), [78, 80]);
+        assert!(sequences(80).is_empty());
     }
 }

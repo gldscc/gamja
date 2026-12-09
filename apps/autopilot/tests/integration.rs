@@ -4,8 +4,8 @@
     clippy::disallowed_types
 )]
 use autopilot::{
-    AutopilotConfig, ClusterBackend, LlmProvider, SecretString, Tier1Action, Tier2Action,
-    Tier2ApprovalMode,
+    AutopilotConfig, ClusterBackend, LlmProvider, SecretString, Tier0Tool, Tier1Action,
+    Tier2Action, Tier2ApprovalMode,
 };
 use bytes::Bytes;
 use contracts::{
@@ -45,7 +45,7 @@ use std::{
 use transport::{
     BootstrapSettings, ControllerClient, ControllerHttpRequest, ControllerHttpResponse as Chr,
     MultiplexServices, ServerConfig, ServerHandle, TableServices,
-    control::{RebalanceThrottleRecord, ScrubIopsLimitRecord},
+    control::{OutboxListRequest, RebalanceThrottleRecord, ScrubIopsLimitRecord},
     http_client::{HttpClient, HttpClientConfig, HttpRequest, TlsMode},
     probe_loopback, start_controller_tls, start_multiplex_tls,
 };
@@ -694,7 +694,18 @@ fn start_mock_controller(
                     if st.maint_active.load(Ordering::Acquire) { for a in agents.iter_mut().filter(|a| a.node_id == "node-maint") { if let Some(ls) = a.last_status.as_mut() { ls.in_flight_maintenance = vec![MaintenanceKind::Scrub]; } } }
                     raw_ok(format!(r#"{{"cluster_id":"prod-kr","revision":12,"term":2,"committed_order":200,"applied_order":200,"leader_id":"{}","leader_addr":"https://127.0.0.1:7443","quorum_size":1,"controllers":[],"agents":{},"replica_groups":{},"ca_sha256_pin":"{}","active_join_tokens":1,"issued_certs_count":3,"audit_head_seq":{},"audit_head_hash":"{}","captured_at_ms":{now_ms}}}"#, rep(1).to_hex(), to_j(&agents), to_j(&g.groups), hex32([0xaa; 32]), g.audit.last().map_or(0, |e| e.seq), hex32(g.audit.last().map_or([0; 32], |e| e.entry_hash))))
                 }
-                "/v1/ctrl/events/outbox" => { let v: Value = serde_json::from_slice(&req.body).unwrap_or_default(); ok(&g.outbox.iter().filter(|r| r.seq > v["since_seq"].as_u64().unwrap_or(0)).take(v["limit"].as_u64().unwrap_or(128) as usize).cloned().collect::<Vec<_>>()) }
+                "/v1/ctrl/events/outbox" => {
+                    let req: OutboxListRequest = serde_json::from_slice(&req.body).unwrap();
+                    let eligible = g.outbox.iter().filter(|r| r.seq > req.since_seq);
+                    let events: Vec<_> = if req.newest {
+                        let mut tail: Vec<_> = eligible.rev().take(req.limit).collect();
+                        tail.reverse();
+                        tail
+                    } else {
+                        eligible.take(req.limit).collect()
+                    };
+                    ok(&events)
+                }
                 "/v1/ctrl/ops/preflight" => Chr::json(200, br#"{"generated_at_ms":1,"ready":true,"checks":[{"id":"preflight.quorum","category":"consensus","status":"pass","summary":"active","remediation":null}],"limits":null}"#.to_vec()),
                 "/v1/ctrl/ops/runtime-limits" => raw_ok(format!(r#"{{"scrub_iops_limits":{},"rebalance_throttles":{}}}"#, to_j(&g.scrub_limits), to_j(&g.throttle_limits))),
                 "/v1/ctrl/erasure-status" => raw_ok(format!(r#"{{"healthy_nodes":2,"policy":"auto","resolution":{},"active_policy_id":"default"}}"#, to_j(&resolve_scheme(ErasurePolicy::Auto, 2, 1, false, None)))),
@@ -746,6 +757,62 @@ fn start_mock_controller(
     )
     .unwrap();
     (origin, join_token.to_string(), cli, srv, st)
+}
+
+#[tokio::test]
+async fn decision_snapshot_and_log_metadata_use_newest_outbox_events() {
+    let (_, _, client, _server, state) = start_mock_controller(false);
+    for seq in 2..=40 {
+        let subject = if seq == 40 { "node-latest" } else { "node-01" };
+        state.push_evt(
+            seq,
+            "io.gamja.node.heartbeat",
+            subject,
+            EventSeverity::Info,
+            json!({}),
+        );
+    }
+    let backend = ControllerBackend::new(client);
+    let snapshot_backend = backend.clone();
+    let (oldest, (_, snapshot)) = tokio::task::spawn_blocking(move || {
+        let oldest = snapshot_backend
+            .controller()
+            .list_outbox_events(2, 2)
+            .unwrap();
+        (oldest, snapshot_backend.live_decision_snapshot())
+    })
+    .await
+    .unwrap();
+    assert_eq!(oldest.iter().map(|rec| rec.seq).collect::<Vec<_>>(), [3, 4]);
+    let sequences = |events: &Value| {
+        events
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|event| event["seq"].as_u64().unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        sequences(&snapshot["recent_outbox_events"]),
+        (25..=40).collect::<Vec<_>>()
+    );
+
+    let logs = backend
+        .execute_tier0(&Tier0Tool::ListLogMetadata {
+            node_id: None,
+            limit: Some(20),
+        })
+        .await
+        .unwrap();
+    assert_eq!(sequences(&logs["events"]), (21..=40).collect::<Vec<_>>());
+    let filtered = backend
+        .execute_tier0(&Tier0Tool::ListLogMetadata {
+            node_id: Some("node-latest".into()),
+            limit: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(sequences(&filtered["events"]), [40]);
 }
 
 async fn start_ctrl_node(

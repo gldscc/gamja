@@ -187,7 +187,7 @@ fn list_log_metadata(
     limit: Option<usize>,
 ) -> Result<serde_json::Value, String> {
     let cap = limit.unwrap_or(16).clamp(16, 64);
-    let all_events = ctrl.list_outbox_events(0, cap).unwrap_or_default();
+    let all_events = ctrl.list_newest_outbox_events(cap).unwrap_or_default();
     let filtered: Vec<_> = all_events
         .iter()
         .filter(|ev| node_id.is_none_or(|id| ev.event.subject.contains(id)))

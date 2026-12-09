@@ -55,7 +55,7 @@ impl ControllerBackend {
     }
 
     /// Capture a live `ClusterFeatureVector` & `Tier2EvidenceDossier`-compatible snapshot
-    /// from `ControllerClient` (`cluster_snapshot`, `list_outbox_events(0, 16)`, `preflight_report`).
+    /// Includes the newest 16 retained outbox events in ascending sequence order.
     pub fn live_decision_snapshot(&self) -> (String, serde_json::Value) {
         snapshot::live_decision_snapshot(&self.controller)
     }

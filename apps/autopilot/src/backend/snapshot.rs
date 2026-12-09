@@ -60,7 +60,7 @@ pub(super) fn live_decision_snapshot(ctrl: &ControllerClient) -> (String, serde_
         .collect();
     let maint = collect_in_flight_maintenance(&snap);
     let outbox_events: Vec<serde_json::Value> = ctrl
-        .list_outbox_events(0, 16)
+        .list_newest_outbox_events(16)
         .unwrap_or_default()
         .into_iter()
         .map(|ev| {
