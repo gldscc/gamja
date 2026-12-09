@@ -18,6 +18,14 @@ use crate::{Error, Result, Store};
 use scheduler::{DeviceQueue, IoLimits};
 use std::sync::OnceLock;
 
+fn record_io_stats(out: &mut Vec<DeviceIoStats>, sample: Option<DeviceIoStats>) {
+    if let Some(sample) = sample
+        && !out.iter().any(|seen| seen.domain == sample.domain)
+    {
+        out.push(sample);
+    }
+}
+
 impl Group {
     fn io_limits(&self) -> Option<IoLimits> {
         self.devices.first()?.physical.file.queue.limits()
@@ -33,13 +41,7 @@ impl Group {
     pub fn device_io_stats(&self) -> Vec<DeviceIoStats> {
         let mut out = Vec::new();
         for device in &self.devices {
-            if let Some(stats) = device.physical.file.queue_stats()
-                && !out
-                    .iter()
-                    .any(|seen: &DeviceIoStats| seen.domain == stats.domain)
-            {
-                out.push(stats);
-            }
+            record_io_stats(&mut out, device.physical.file.queue_stats());
         }
         out
     }
@@ -91,6 +93,8 @@ impl Store {
         DeviceQueue::enable_all(&queues, limits)
     }
 
+    /// Return one sample per enabled queue domain across group members and open journal segments.
+    /// Unresolved backings with different OS device numbers have separate samples.
     pub fn device_io_stats(&self) -> Result<Vec<DeviceIoStats>> {
         let mut stats = self
             .inner
@@ -99,11 +103,7 @@ impl Store {
             .map_err(|_| Error::Corruption("device group lock poisoned".into()))?
             .device_io_stats();
         for segments in self.inner.journal.segments.iter().filter_map(OnceLock::get) {
-            if let Some(other) = segments.device_io_stats()
-                && !stats.iter().any(|seen| seen.domain == other.domain)
-            {
-                stats.push(other);
-            }
+            record_io_stats(&mut stats, segments.device_io_stats());
         }
         Ok(stats)
     }

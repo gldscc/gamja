@@ -1,6 +1,7 @@
 use super::{
     DeviceQueueRegistry,
     io_file::IoFile,
+    record_io_stats,
     scheduler::{DeviceQueue, FILES_FLUSH, IoDomain, IoLimits, IoOp, State},
 };
 use crate::{DeviceQueueLimits, Error, Limits, PAGE_BYTES, Store, device::Group};
@@ -11,6 +12,45 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+
+#[test]
+fn unresolved_backing_ids_scope_queue_limits_and_stats() {
+    // These synthetic device numbers are outside the range of Linux sysfs block devices.
+    let first_id = u64::MAX;
+    let second_id = u64::MAX - 1;
+    DeviceQueueRegistry::new().scope(|| {
+        let file = |id| IoFile::with_backing_id(tempfile::tempfile().unwrap(), id);
+        let first = file(Some(first_id));
+        let peer = file(Some(first_id));
+        let second = file(Some(second_id));
+        let unknown = file(None);
+        assert!(Arc::ptr_eq(&first.queue, &peer.queue));
+        assert!(Arc::ptr_eq(&unknown.queue, &file(None).queue));
+
+        let first_limits = IoLimits::new(1, PAGE_BYTES).unwrap();
+        let second_limits = IoLimits::new(2, PAGE_BYTES * 2).unwrap();
+        first.enable_queue(first_limits).unwrap();
+        second.enable_queue(second_limits).unwrap();
+        assert_eq!(peer.queue.limits(), Some(first_limits));
+        assert!(matches!(
+            peer.enable_queue(second_limits),
+            Err(Error::Conflict(_))
+        ));
+        assert_eq!(unknown.queue.limits(), None);
+
+        let mut stats = Vec::new();
+        for file in [&first, &peer, &second, &unknown] {
+            record_io_stats(&mut stats, file.queue_stats());
+        }
+        assert_eq!(stats.len(), 2);
+        assert_eq!(stats[0].domain, IoDomain::DeviceId(first_id));
+        assert_eq!(stats[0].max_inflight, 1);
+        assert_eq!(stats[0].max_transfer_bytes, PAGE_BYTES);
+        assert_eq!(stats[1].domain, IoDomain::DeviceId(second_id));
+        assert_eq!(stats[1].max_inflight, 2);
+        assert_eq!(stats[1].max_transfer_bytes, PAGE_BYTES * 2);
+    });
+}
 
 #[test]
 fn store_queue_conflict_leaves_earlier_backing_unconfigured() {
@@ -203,6 +243,14 @@ fn device_queue_fairness_foreground_headroom_draining_and_directory_sharing() {
     // 4. Sibling files reuse their parent directory's DeviceQueue.
     let dir = tempfile::tempdir().unwrap();
     let directory = IoFile::new(File::open(dir.path()).unwrap());
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(
+            directory.queue.domain(),
+            IoDomain::DeviceId(directory.metadata().unwrap().dev())
+        );
+    }
     let file = IoFile::from_directory(
         File::create(dir.path().join("segment")).unwrap(),
         &directory,

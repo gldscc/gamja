@@ -24,11 +24,13 @@ use std::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum IoDomain {
-    LinuxBlock {
-        major: u32,
-        minor: u32,
-    },
-    /// The process cannot distinguish the physical backing of these handles.
+    /// Linux physical block identity after resolving aliases such as partitions.
+    LinuxBlock { major: u32, minor: u32 },
+    /// OS device number when a physical block identity cannot be resolved.
+    /// Files and directories use their filesystem device number, and block devices use
+    /// their own device number. This identity is local to the running system.
+    DeviceId(u64),
+    /// Handles without a usable device number share this domain.
     Unknown,
 }
 
@@ -496,7 +498,7 @@ impl DeviceQueue {
                 IoDomain::LinuxBlock { major, minor } => {
                     (u64::from(major) << 32) | u64::from(minor)
                 }
-                IoDomain::Unknown => u64::MAX,
+                IoDomain::DeviceId(_) | IoDomain::Unknown => u64::MAX,
             };
             let completed_bytes = result.as_ref().copied().unwrap_or(0);
             let commit_stage = trace.commit_stage;

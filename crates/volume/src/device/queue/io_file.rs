@@ -7,7 +7,7 @@ use super::{
 use crate::Result;
 use std::{fs::File, io, ops::Deref, sync::Arc};
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn backing_id(file: &File) -> Option<u64> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
     let metadata = file.metadata().ok()?;
@@ -18,11 +18,17 @@ fn backing_id(file: &File) -> Option<u64> {
     })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(not(unix))]
+fn backing_id(_file: &File) -> Option<u64> {
+    None
+}
+
 fn domain(dev: Option<u64>) -> IoDomain {
-    crate::device::backing::linux_device(dev)
-        .map(|device| device.domain)
-        .unwrap_or(IoDomain::Unknown)
+    #[cfg(target_os = "linux")]
+    if let Some(device) = crate::device::backing::linux_device(dev) {
+        return device.domain;
+    }
+    dev.map_or(IoDomain::Unknown, IoDomain::DeviceId)
 }
 
 struct UnlockOnDrop(Arc<File>);
@@ -39,7 +45,7 @@ pub(crate) struct IoFile {
     pub(super) queue: Arc<DeviceQueue>,
     lock_guard: Option<Arc<UnlockOnDrop>>,
     window: Option<(u64, u64)>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", test))]
     backing_id: Option<u64>,
 }
 
@@ -61,27 +67,24 @@ impl IoFile {
     }
 
     pub fn new(file: File) -> Self {
-        #[cfg(target_os = "linux")]
         let backing_id = backing_id(&file);
-        #[cfg(target_os = "linux")]
-        let queue = DeviceQueue::for_domain(domain(backing_id));
-        #[cfg(not(target_os = "linux"))]
-        let queue = DeviceQueue::for_domain(IoDomain::Unknown);
+        Self::with_backing_id(file, backing_id)
+    }
+
+    pub(super) fn with_backing_id(file: File, backing_id: Option<u64>) -> Self {
         Self {
             file: Arc::new(file),
-            queue,
+            queue: DeviceQueue::for_domain(domain(backing_id)),
             lock_guard: None,
             window: None,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", test))]
             backing_id,
         }
     }
 
     #[cfg(test)]
     pub fn from_directory(file: File, directory: &Self) -> Result<Self> {
-        #[cfg(target_os = "linux")]
         let backing_id = backing_id(&file);
-        #[cfg(target_os = "linux")]
         let queue = if backing_id.is_some() && backing_id == directory.backing_id {
             directory.queue.clone()
         } else {
@@ -91,14 +94,11 @@ impl IoFile {
             }
             queue
         };
-        #[cfg(not(target_os = "linux"))]
-        let queue = directory.queue.clone();
         Ok(Self {
             file: Arc::new(file),
             queue,
             lock_guard: None,
             window: None,
-            #[cfg(target_os = "linux")]
             backing_id,
         })
     }
@@ -114,7 +114,7 @@ impl IoFile {
             queue: Arc::clone(&self.queue),
             lock_guard: self.lock_guard.clone(),
             window: Some((base_offset, window_len)),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", test))]
             backing_id: self.backing_id,
         })
     }
