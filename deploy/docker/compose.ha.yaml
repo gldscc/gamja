@@ -13,6 +13,11 @@ x-ha-security: &ha-security
   security_opt: ["no-new-privileges:true"]
   pids_limit: ${GAMJA_PIDS_LIMIT:-64}
 
+# io_uring data-plane services only (see x-io-uring-security in compose.yaml).
+x-ha-io-uring-security: &ha-io-uring-security
+  <<: *ha-security
+  security_opt: ["no-new-privileges:true", "seccomp=../seccomp/gamja-io_uring.json"]
+
 x-ha-seeds: &ha-seeds
   GAMJA_CONTROLLER: https://gamja-controller-1:7443,https://gamja-controller-2:7443,https://gamja-controller-3:7443
 
@@ -31,7 +36,7 @@ services:
   # 3-Node HA Initializers (`--profile init`)
   # ---------------------------------------------------------------------------
   init-ha-controllers:
-    <<: *ha-security
+    <<: *ha-io-uring-security
     image: ${GAMJA_CONTROLLER_IMAGE:-gamja-controller:local}
     profiles: [init]
     mem_limit: ${GAMJA_CONTROLLER_MEMORY:-128m}
@@ -47,7 +52,7 @@ services:
     network_mode: none
 
   init-ha-storage-1:
-    <<: *ha-security
+    <<: *ha-io-uring-security
     image: ${GAMJA_CLI_IMAGE:-gamja-cli:local}
     profiles: [init]
     mem_limit: ${GAMJA_AGENT_MEMORY:-256m}
@@ -57,7 +62,7 @@ services:
     network_mode: none
 
   init-ha-storage-2:
-    <<: *ha-security
+    <<: *ha-io-uring-security
     image: ${GAMJA_CLI_IMAGE:-gamja-cli:local}
     profiles: [init]
     mem_limit: ${GAMJA_AGENT_MEMORY:-256m}
@@ -67,7 +72,7 @@ services:
     network_mode: none
 
   init-ha-storage-3:
-    <<: *ha-security
+    <<: *ha-io-uring-security
     image: ${GAMJA_CLI_IMAGE:-gamja-cli:local}
     profiles: [init]
     mem_limit: ${GAMJA_AGENT_MEMORY:-256m}
@@ -80,7 +85,7 @@ services:
   # 3-Node Quorum Controller Ensemble (r=3 / q=2, gamja-internal ONLY)
   # ---------------------------------------------------------------------------
   gamja-controller-1:
-    <<: *ha-security
+    <<: *ha-io-uring-security
     image: ${GAMJA_CONTROLLER_IMAGE:-gamja-controller:local}
     mem_limit: ${GAMJA_CONTROLLER_MEMORY:-128m}
     command: [serve, /etc/gamja-controller/controller.json]
@@ -102,7 +107,7 @@ services:
     restart: unless-stopped
 
   gamja-controller-2:
-    <<: *ha-security
+    <<: *ha-io-uring-security
     image: ${GAMJA_CONTROLLER_IMAGE:-gamja-controller:local}
     mem_limit: ${GAMJA_CONTROLLER_MEMORY:-128m}
     command: [serve, /etc/gamja-controller/controller.json]
@@ -124,7 +129,7 @@ services:
     restart: unless-stopped
 
   gamja-controller-3:
-    <<: *ha-security
+    <<: *ha-io-uring-security
     image: ${GAMJA_CONTROLLER_IMAGE:-gamja-controller:local}
     mem_limit: ${GAMJA_CONTROLLER_MEMORY:-128m}
     command: [serve, /etc/gamja-controller/controller.json]
@@ -149,7 +154,7 @@ services:
   # 3-Node Storage Agents (gamja-internal ONLY)
   # ---------------------------------------------------------------------------
   gamja-agent-1:
-    <<: *ha-security
+    <<: *ha-io-uring-security
     image: ${GAMJA_AGENT_IMAGE:-gamja-agent:local}
     mem_limit: ${GAMJA_AGENT_MEMORY:-256m}
     environment:
@@ -185,7 +190,7 @@ services:
     restart: unless-stopped
 
   gamja-agent-2:
-    <<: *ha-security
+    <<: *ha-io-uring-security
     image: ${GAMJA_AGENT_IMAGE:-gamja-agent:local}
     mem_limit: ${GAMJA_AGENT_MEMORY:-256m}
     environment:
@@ -221,7 +226,7 @@ services:
     restart: unless-stopped
 
   gamja-agent-3:
-    <<: *ha-security
+    <<: *ha-io-uring-security
     image: ${GAMJA_AGENT_IMAGE:-gamja-agent:local}
     mem_limit: ${GAMJA_AGENT_MEMORY:-256m}
     environment:

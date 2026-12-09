@@ -400,6 +400,8 @@ jobs:
           bash scripts/ci/run.sh --help >/dev/null
           python3 scripts/ci/affected.py list --json >/dev/null
           python3 -m unittest scripts/ci/test_metrics.py
+          # Regenerate deploy/seccomp/gamja-io_uring.json from the pinned Moby profile and diff it.
+          python3 scripts/ci/seccomp_profile.py --check
           GAMJA_BIN_DIR="$PWD/target/debug" python3 scripts/ci/deploy.py
 
       - name: Show sccache statistics
@@ -413,8 +415,10 @@ jobs:
   # Runs in parallel and is NOT a required check yet (no continue-on-error: a failure is visible).
   # TODO(#884): fold into the Test & Deploy aggregate gate once that lands.
   # Binaries: test-and-deploy's debug bins are built against the runner's glibc (newer than the
-  # bookworm runtime images), so smoke_edge.sh compiles all ten once inside the edge Dockerfile's
-  # `toolchain` stage (pinned bookworm Rust + cmake) and reuses that build for every image.
+  # bookworm runtime images), so smoke_edge.sh compiles all eleven (incl. the gamja CLI) once
+  # inside the edge Dockerfile's `toolchain` stage (pinned bookworm Rust + cmake) and reuses that
+  # build for every image. The stack uses the production compose files unchanged, so the
+  # data-plane services run under deploy/seccomp/gamja-io_uring.json (io_uring on Docker >= 25).
   deploy-smoke:
     name: Deploy smoke (Compose edge-data mTLS)
     needs: [web]
@@ -435,7 +439,7 @@ jobs:
           if [[ "${GITHUB_EVENT_NAME}" != pull_request ]]; then
             echo "run=true" >>"$GITHUB_OUTPUT"; exit 0
           fi
-          pattern='^(deploy/|apps/edge/|crates/gateway-kit/|crates/pki/|apps/gw-table/|apps/gw-sqs/|apps/gw-function/|apps/gw-rdb/|apps/id-vault/|crates/id-vault/|scripts/ci/smoke_edge\.sh$|deploy/docker/compose[^/]*\.ya?ml$)'
+          pattern='^(deploy/|apps/edge/|crates/gateway-kit/|crates/pki/|apps/gw-table/|apps/gw-sqs/|apps/gw-function/|apps/gw-rdb/|apps/id-vault/|crates/id-vault/|scripts/ci/smoke_edge\.sh$|apps/cli/|deploy/docker/compose[^/]*\.ya?ml$)'
           if grep -Eq "${pattern}" < <(git diff --name-only "${BASE_SHA}...HEAD"); then
             echo "run=true" >>"$GITHUB_OUTPUT"
           else

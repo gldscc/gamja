@@ -18,6 +18,7 @@ from deploy_edge import (  # noqa: E402
     check_edge_data_service,
     check_helm_edge_data,
 )
+from seccomp_profile import check_compose_seccomp  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 DOCKER_DIR = ROOT / "deploy" / "docker"
@@ -242,6 +243,7 @@ def check_docker(bin_dir: Path):
             check_service_env_config(bin_dir, svc_name, svc, label)
 
         check_edge_data_service(label, services)
+        check_compose_seccomp(label, services)
 
         if label == "autopilot":
             console_env = (services["gamja-console"].get("environment") or {})

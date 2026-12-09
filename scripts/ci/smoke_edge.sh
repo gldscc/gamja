@@ -2,9 +2,12 @@
 # Compose deploy smoke for #646: the five cluster-mTLS API routes reach their gateways only via
 # gamja-proxy (:443, public TLS) -> gamja-edge-data (h2c in, HTTP/2 mTLS out as PeerRole::Edge).
 #
-#   1. Compile all images' binaries ONCE inside the edge Dockerfile's `toolchain` stage (pinned
-#      bookworm Rust image + cmake; the runner's glibc is newer than the bookworm runtime), then wrap each binary in its component's real
+#   1. Compile all images' binaries (incl. the `gamja` CLI behind init-storage) ONCE inside the
+#      edge Dockerfile's `toolchain` stage (pinned bookworm Rust image + cmake; the runner's glibc
+#      is newer than the bookworm runtime), then wrap each binary in its component's real
 #      Dockerfile `runtime` stage (the build stage is swapped for a `COPY` of the prebuilt binary).
+#      The production compose files are used unchanged: the io_uring data-plane services run
+#      under deploy/seccomp/gamja-io_uring.json exactly as in a real Docker >= 25 deployment.
 #   2. init-storage / init-controller, issue one join token per service, `up --wait`.
 #   3. Assert: one request per route through Caddy :443 is non-5xx (DynamoDB ListTables, SQS
 #      ListQueues, Lambda ListFunctions, rds-data ExecuteStatement, OIDC discovery); the
@@ -21,10 +24,13 @@ TARGET_DIR="${GAMJA_SMOKE_TARGET_DIR:-${ROOT}/target/smoke-bookworm}"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/gamja-smoke.XXXXXX")"
 PROJECT="gamja-smoke"
 HTTPS_PORT="${GAMJA_SMOKE_HTTPS_PORT:-443}"
-# component dir -> binary (image tag = <binary>:local, matching compose.yaml defaults).
-COMPONENTS=(controller:gamja-controller agent:gamja-agent console:gamja-console gw-s3:gamja-gw-s3
-  edge:gamja-edge gw-table:gamja-gw-table gw-sqs:gamja-gw-sqs gw-function:gamja-gw-function
-  gw-rdb:gamja-gw-rdb id-vault:gamja-id)
+# component dir : cargo package/binary : image (matching compose.yaml's `*_IMAGE` defaults).
+COMPONENTS=(cli:gamja:gamja-cli:local controller:gamja-controller:gamja-controller:local
+  agent:gamja-agent:gamja-agent:local console:gamja-console:gamja-console:local
+  gw-s3:gamja-gw-s3:gamja-gw-s3:local edge:gamja-edge:gamja-edge:local
+  gw-table:gamja-gw-table:gamja-gw-table:local gw-sqs:gamja-gw-sqs:gamja-gw-sqs:local
+  gw-function:gamja-gw-function:gamja-gw-function:local gw-rdb:gamja-gw-rdb:gamja-gw-rdb:local
+  id-vault:gamja-id:gamja-id:local)
 # service -> PeerRole join-token role : node id : .env token key.
 ENROLL=(gamja-agent:agent:gamja-agent-1:GAMJA_AGENT_JOIN_TOKEN
   gamja-console:console:gamja-console-1:GAMJA_CONSOLE_JOIN_TOKEN
@@ -50,10 +56,7 @@ cleanup() {
   trap - EXIT
   # Compose was never touched if the failure happened before write_env (e.g. the image build).
   if [[ -f "${WORK}/.env" ]]; then
-    if [[ ${code} -ne 0 ]]; then
-      compose ps -a >&2 || true
-      compose logs --no-color --tail 80 >&2 || true
-    fi
+    [[ ${code} -eq 0 ]] || dump_diagnostics
     if [[ "${GAMJA_SMOKE_KEEP:-0}" != 1 ]]; then
       compose --profile init down -v --remove-orphans >/dev/null 2>&1 || true
     fi
@@ -63,12 +66,28 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# On failure: every container (incl. exited one-off initializers) and each service's last 50 lines.
+dump_diagnostics() {
+  local svc f
+  log "diagnostics: docker compose ps -a"
+  compose --profile init ps -a >&2 || true
+  for f in "${WORK}"/init-*.log; do
+    [[ -f "${f}" ]] || continue
+    log "diagnostics: $(basename "${f}" .log) output (last 50 lines)"
+    tail -n 50 "${f}" >&2 || true
+  done
+  while read -r svc; do
+    log "diagnostics: logs ${svc} (last 50 lines)"
+    compose --profile init logs --no-color --tail 50 "${svc}" >&2 || true
+  done < <(compose --profile init config --services 2>/dev/null)
+}
+
 set_env() { sed -i.bak "/^$1=/d" "${WORK}/.env" && echo "$1=$2" >>"${WORK}/.env"; }
 
 
 build_images() {
-  local toolchain="gamja-smoke-toolchain:local" pkgs=() entry comp bin ctx
-  for entry in "${COMPONENTS[@]}"; do pkgs+=(--package "${entry#*:}"); done
+  local toolchain="gamja-smoke-toolchain:local" pkgs=() entry comp bin image ctx
+  for entry in "${COMPONENTS[@]}"; do IFS=: read -r _ bin _ <<<"${entry}"; pkgs+=(--package "${bin}"); done
   # The edge Dockerfile's `toolchain` stage is the pinned Rust image plus the native build deps
   # (cmake for pingora's libz-ng-sys); it is a superset of every other component's build stage.
   log "building toolchain image from edge/Dockerfile (target toolchain)"
@@ -81,7 +100,8 @@ build_images() {
     -v "${HOME}/.cargo/registry:/usr/local/cargo/registry" -e CARGO_TARGET_DIR=/target \
     -w /source "${toolchain}" cargo build --locked --release "${pkgs[@]}"
   for entry in "${COMPONENTS[@]}"; do
-    comp="${entry%%:*}" bin="${entry#*:}" ctx="${WORK}/img-${comp}"
+    IFS=: read -r comp bin image <<<"${entry}"
+    ctx="${WORK}/img-${comp}"
     mkdir -p "${ctx}"
     cp "${TARGET_DIR}/release/${bin}" "${ctx}/${bin}"
     # Keep the ARG header and the real runtime stage; replace only the build stage.
@@ -92,8 +112,8 @@ build_images() {
       /^FROM .* AS web-build$/ { skip=1; next }
       !skip { print }
     ' "${DOCKER_DIR}/${comp}/Dockerfile" >"${ctx}/Dockerfile"
-    docker build --quiet -t "${bin}:local" "${ctx}" >/dev/null
-    log "image ${bin}:local"
+    docker build --quiet -t "${image}" "${ctx}" >/dev/null
+    log "image ${image}"
   done
 }
 
@@ -107,9 +127,26 @@ write_env() {
   set_env GAMJA_ID_VAULT_UNSEAL_KEY "$(openssl rand -base64 32)"
 }
 
+# Compose silently falls back to a pull, then a full in-Dockerfile build, for a missing
+# `gamja-*:local` image; require every locally-built image the selected profiles reference.
+check_images() {
+  local image missing=()
+  while read -r image; do
+    [[ "${image}" == *:local ]] || continue # pinned upstream images (Caddy) are pulled by digest
+    docker image inspect "${image}" >/dev/null 2>&1 || missing+=("${image}")
+  done < <(compose --profile init config --images | sort -u)
+  [[ ${#missing[@]} -eq 0 ]] || fail "images referenced by compose are not built locally: ${missing[*]} (add them to COMPONENTS)"
+  log "all locally-built images referenced by compose are present"
+}
+
+init_run() {
+  local svc="$1"
+  compose --profile init run --rm "${svc}" >"${WORK}/${svc}.log" 2>&1 || fail "${svc} failed (see diagnostics below)"
+}
+
 start_stack() {
-  compose --profile init run --rm init-storage >/dev/null
-  compose --profile init run --rm init-controller >/dev/null
+  init_run init-storage
+  init_run init-controller
   compose up -d --wait --wait-timeout 120 gamja-controller
   local entry svc role node key token
   for entry in "${ENROLL[@]}"; do
@@ -175,6 +212,7 @@ main() {
   command -v docker >/dev/null || fail "docker is required"
   write_env
   [[ "${GAMJA_SMOKE_SKIP_BUILD:-0}" == 1 ]] || build_images
+  check_images
   start_stack
   assert_routes
   assert_edge_metric
