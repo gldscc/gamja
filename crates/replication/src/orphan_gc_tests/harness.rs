@@ -402,9 +402,10 @@ impl ReplicatedNode {
     ) -> Result<Self> {
         let journal = Tkv1JournalPort::open(Arc::clone(&store), create)?;
         let durability = ReplicatedKvDurability::new(id, Arc::clone(&journal));
+        let durability_port: Arc<dyn KvDurabilityPort> = Arc::clone(&durability) as _;
         let state = Arc::new(ReplState::with_durability(
             Arc::clone(&store),
-            Arc::clone(&durability) as Arc<dyn KvDurabilityPort>,
+            Arc::downgrade(&durability_port),
         ));
         let catchup = Arc::new(CatchupLog::open(
             clog.clone(),

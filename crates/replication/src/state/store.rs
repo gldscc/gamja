@@ -16,7 +16,9 @@ use contracts::{
     storage::{KvBatchOp, KvCommitStatus, KvDurabilityPort, NoopKvDurabilityPort, encode_tkv1_ops},
 };
 use model::{DatasetId, Error, Result};
-use std::{cmp::Ordering, collections::BTreeMap, sync::Arc};
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Weak};
 use volume::{KvGuard, KvOp, Store};
 
 const PENDING_DELETE_CAS_RETRIES: usize = 32;
@@ -71,16 +73,33 @@ pub(crate) struct PendingDeletePage {
 #[derive(Clone)]
 pub struct ReplState {
     store: Arc<Store>,
-    durability: Arc<dyn KvDurabilityPort>,
+    durability: Option<Weak<dyn KvDurabilityPort>>,
 }
 
 impl ReplState {
     pub fn new(store: Arc<Store>) -> Self {
-        Self::with_durability(store, Arc::new(NoopKvDurabilityPort))
+        Self {
+            store,
+            durability: None,
+        }
     }
 
-    pub fn with_durability(store: Arc<Store>, durability: Arc<dyn KvDurabilityPort>) -> Self {
-        Self { store, durability }
+    pub fn with_durability(store: Arc<Store>, durability: Weak<dyn KvDurabilityPort>) -> Self {
+        Self {
+            store,
+            durability: Some(durability),
+        }
+    }
+
+    fn durability(&self) -> Result<Arc<dyn KvDurabilityPort>> {
+        let Some(weak) = &self.durability else {
+            return Ok(Arc::new(NoopKvDurabilityPort));
+        };
+        weak.upgrade().ok_or_else(|| {
+            Error::OutcomeUnknown(
+                "KvDurabilityPort dropped; cannot commit pending shard delete".into(),
+            )
+        })
     }
 
     pub fn store(&self) -> &Arc<Store> {
@@ -281,14 +300,11 @@ impl ReplState {
             entry.validate()?;
         }
         for attempt in 0..PENDING_DELETE_CAS_RETRIES {
-            self.durability.before_write(DatasetId::SYSTEM.0)?;
+            let durability = self.durability()?;
+            durability.before_write(DatasetId::SYSTEM.0)?;
             let snap = self.store.snapshot()?;
-            let mut expected_by_key: BTreeMap<[u8; PENDING_DELETE_KEY_BYTES], Option<Vec<u8>>> =
-                BTreeMap::new();
-            let mut merged_by_key: BTreeMap<
-                [u8; PENDING_DELETE_KEY_BYTES],
-                StoredPendingShardDelete,
-            > = BTreeMap::new();
+            let mut expected_by_key: BTreeMap<_, Option<Vec<u8>>> = BTreeMap::new();
+            let mut merged_by_key: BTreeMap<_, StoredPendingShardDelete> = BTreeMap::new();
             for &(entry, shard_bytes) in entries {
                 let key =
                     pending_delete_key(entry.slab_id, entry.shard_index, entry.target_replica);
@@ -335,28 +351,26 @@ impl ReplState {
                 tkv1_ops.push(KvBatchOp::Put(k.as_slice(), v.as_slice()));
             }
             let encoded = encode_tkv1_ops(tkv1_ops, capacity_hint)?;
-            let committed = match self
-                .durability
-                .commit_conditional_kv_ops(DatasetId::SYSTEM.0, &encoded)?
-            {
-                KvCommitStatus::Committed => true,
-                KvCommitStatus::ConditionFailed => false,
-                KvCommitStatus::Unbridged => {
-                    let guards: Vec<KvGuard<'_>> = encoded_entries
-                        .iter()
-                        .map(|(k, expected, _)| match expected.as_deref() {
-                            Some(prev_raw) => KvGuard::Equal(k.as_slice(), prev_raw),
-                            None => KvGuard::Absent(k.as_slice()),
-                        })
-                        .collect();
-                    let kv_ops: Vec<KvOp<'_>> = encoded_entries
-                        .iter()
-                        .map(|(k, _, v)| KvOp::Put(k.as_slice(), v.as_slice()))
-                        .collect();
-                    self.store
-                        .commit_kv_ops_checked(&guards, &kv_ops, WRITE_WAIT)?
-                }
-            };
+            let committed =
+                match durability.commit_conditional_kv_ops(DatasetId::SYSTEM.0, &encoded)? {
+                    KvCommitStatus::Committed => true,
+                    KvCommitStatus::ConditionFailed => false,
+                    KvCommitStatus::Unbridged => {
+                        let guards: Vec<KvGuard<'_>> = encoded_entries
+                            .iter()
+                            .map(|(k, expected, _)| match expected.as_deref() {
+                                Some(prev_raw) => KvGuard::Equal(k.as_slice(), prev_raw),
+                                None => KvGuard::Absent(k.as_slice()),
+                            })
+                            .collect();
+                        let kv_ops: Vec<KvOp<'_>> = encoded_entries
+                            .iter()
+                            .map(|(k, _, v)| KvOp::Put(k.as_slice(), v.as_slice()))
+                            .collect();
+                        self.store
+                            .commit_kv_ops_checked(&guards, &kv_ops, WRITE_WAIT)?
+                    }
+                };
             if committed {
                 return Ok(entries.len());
             }
@@ -565,16 +579,14 @@ impl ReplState {
             ));
         }
         target_replica.validate()?;
-        self.durability.before_write(DatasetId::SYSTEM.0)?;
+        let durability = self.durability()?;
+        durability.before_write(DatasetId::SYSTEM.0)?;
         let db_key = pending_delete_key(slab_id, shard_index, target_replica);
         if self.store.get(&db_key)?.is_none() {
             return Ok(false);
         }
         let encoded = encode_tkv1_ops([KvBatchOp::Delete(&db_key)], PENDING_DELETE_KEY_BYTES + 16)?;
-        if !self
-            .durability
-            .commit_kv_ops(DatasetId::SYSTEM.0, &encoded)?
-        {
+        if !durability.commit_kv_ops(DatasetId::SYSTEM.0, &encoded)? {
             self.store
                 .commit_kv_ops(&[KvOp::Delete(&db_key)], WRITE_WAIT)?;
         }
