@@ -1,0 +1,227 @@
+//! WAL-safe in-memory delta-base pin and release-blocker coordination for [`CasIndex`].
+//!
+//! Protects staged delta bases from concurrent `release` / `release_batch` /
+//! `release_idempotent_batch` and slab compaction (`begin_drain_slab`) across the
+//! check-to-publication window (`batch.rs` validation -> physical shard append ->
+//! `MetaWal::apply_committed_stripes`) **without** mutating durable CAS/WAL refcounts.
+//!
+//! Lock-ordering invariants:
+//! - `base_pins.state` may be held while taking `cas.entries[shard]` and `cas.slabs[slab_shard]`
+//!   reads (`base_pins -> entries -> slabs`).
+//! - `wal.state` is **NEVER** acquired while holding `base_pins.state`, and no thread ever waits
+//!   on `base_pins.cv` while holding `wal.state`, `cas.release_tokens`, `cas.entries`, or
+//!   `cas.slabs`.
+#![forbid(unsafe_code)]
+
+use crate::slab::cas::{CasIndex, CasState, SlabUsage, entry_shard, slab_shard};
+use contracts::slab::{Codec, ContentId, ExtentPtr, SlabId};
+use parking_lot::{Condvar, Mutex};
+use std::collections::{HashMap, HashSet};
+
+#[derive(Default)]
+struct BasePinState {
+    pinned_bases: HashMap<ContentId, usize>,
+    pinned_slabs: HashMap<SlabId, usize>,
+    active_releases: HashMap<ContentId, usize>,
+    #[cfg(test)]
+    waiting_releasers: usize,
+}
+
+/// Lightweight in-memory pin table holding only `(ContentId, SlabId)` dependency pins.
+#[derive(Default)]
+pub(super) struct BasePinTable {
+    state: Mutex<BasePinState>,
+    cv: Condvar,
+}
+
+impl BasePinTable {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Wait until no in-flight delta publication pins a base in `slab_id`, then execute `f`
+    /// while holding `base_pins.state` so marking the slab `draining` is atomic with respect to
+    /// [`CasIndex::try_pin_live_bases`].
+    pub(super) fn wait_slab_unpinned_and<R>(&self, slab_id: SlabId, f: impl FnOnce() -> R) -> R {
+        let mut state = self.state.lock();
+        while state.pinned_slabs.contains_key(&slab_id) {
+            self.cv.wait(&mut state);
+        }
+        f()
+    }
+
+    #[cfg(test)]
+    pub(super) fn wait_for_release_waiters(&self, min_waiters: usize) {
+        let mut state = self.state.lock();
+        while state.waiting_releasers < min_waiters {
+            self.cv.wait(&mut state);
+        }
+    }
+}
+
+/// RAII guard holding in-memory base pins across physical shard append and `MetaWal` publication.
+pub(super) struct DeltaBasePinGuard<'a> {
+    cas: &'a CasIndex,
+    pinned: Vec<(ContentId, SlabId)>,
+}
+
+impl Drop for DeltaBasePinGuard<'_> {
+    fn drop(&mut self) {
+        if self.pinned.is_empty() {
+            return;
+        }
+        let mut state = self.cas.base_pins.state.lock();
+        for &(cid, slab_id) in &self.pinned {
+            decrement_count(&mut state.pinned_bases, cid);
+            if !slab_id.is_zero() {
+                decrement_count(&mut state.pinned_slabs, slab_id);
+            }
+        }
+        self.cas.base_pins.cv.notify_all();
+    }
+}
+
+/// RAII guard acquired **before** `wal.state` on release paths so no concurrent delta writer can
+/// pin a base that is about to be released.
+pub(super) struct ReleaseGuard<'a> {
+    cas: &'a CasIndex,
+    cids: Vec<ContentId>,
+}
+
+impl Drop for ReleaseGuard<'_> {
+    fn drop(&mut self) {
+        if self.cids.is_empty() {
+            return;
+        }
+        let mut state = self.cas.base_pins.state.lock();
+        for &cid in &self.cids {
+            decrement_count(&mut state.active_releases, cid);
+        }
+    }
+}
+
+fn decrement_count<K: Eq + std::hash::Hash>(map: &mut HashMap<K, usize>, key: K) {
+    if let Some(count) = map.get_mut(&key) {
+        if *count <= 1 {
+            map.remove(&key);
+        } else {
+            *count -= 1;
+        }
+    }
+}
+
+impl CasIndex {
+    /// Atomically verify that every base in `bases` is `Live` in an open slab and not undergoing
+    /// a concurrent release, then pin them in memory until the returned guard is dropped.
+    pub(super) fn try_pin_live_bases(
+        &self,
+        bases: &HashSet<ContentId>,
+    ) -> Option<DeltaBasePinGuard<'_>> {
+        if bases.is_empty() {
+            return Some(DeltaBasePinGuard {
+                cas: self,
+                pinned: Vec::new(),
+            });
+        }
+        let mut state = self.base_pins.state.lock();
+        let mut pinned = Vec::with_capacity(bases.len());
+        for &cid in bases {
+            if state.active_releases.contains_key(&cid) {
+                return None;
+            }
+            let shard = self.entries[entry_shard(cid)].read();
+            let entry = shard.get(&cid)?;
+            if entry.state != CasState::Live || entry.ptr.codec == Codec::Delta {
+                return None;
+            }
+            let slab_id = entry.ptr.slab_id;
+            if !slab_id.is_zero()
+                && self.slabs[slab_shard(slab_id)]
+                    .read()
+                    .get(&slab_id)
+                    .is_none_or(SlabUsage::is_closed)
+            {
+                return None;
+            }
+            pinned.push((cid, slab_id));
+        }
+        for &(cid, slab_id) in &pinned {
+            *state.pinned_bases.entry(cid).or_default() += 1;
+            if !slab_id.is_zero() {
+                *state.pinned_slabs.entry(slab_id).or_default() += 1;
+            }
+        }
+        Some(DeltaBasePinGuard { cas: self, pinned })
+    }
+
+    /// Block until no in-flight delta publication pins any extent (or cascaded delta base) in
+    /// `ptrs`, then mark them as actively releasing until the returned guard is dropped.
+    ///
+    /// Must be called **before** acquiring `wal.state`.
+    pub(super) fn begin_release(&self, ptrs: &[ExtentPtr]) -> ReleaseGuard<'_> {
+        self.begin_release_iter(ptrs.iter())
+    }
+
+    /// Same as [`Self::begin_release`] for idempotent release batches.
+    pub(super) fn begin_release_idempotent(
+        &self,
+        items: &[([u8; 32], ExtentPtr)],
+    ) -> ReleaseGuard<'_> {
+        self.begin_release_iter(items.iter().map(|(_, ptr)| ptr))
+    }
+
+    fn begin_release_iter<'a, 'b>(
+        &'a self,
+        ptrs: impl Iterator<Item = &'b ExtentPtr>,
+    ) -> ReleaseGuard<'a> {
+        let mut seen = HashSet::new();
+        let mut cids = Vec::new();
+        for ptr in ptrs {
+            if ptr.codec == Codec::Zero || ptr.raw_len == 0 || ptr.content_id == ContentId::ZERO {
+                continue;
+            }
+            if seen.insert(ptr.content_id) {
+                cids.push(ptr.content_id);
+            }
+            let base_cid = ptr
+                .delta_base
+                .filter(|b| b.raw_len != 0 && b.content_id != ContentId::ZERO)
+                .map(|b| b.content_id)
+                .or_else(|| {
+                    self.entries[entry_shard(ptr.content_id)]
+                        .read()
+                        .get(&ptr.content_id)
+                        .and_then(|e| e.ptr.delta_base)
+                        .filter(|b| b.raw_len != 0 && b.content_id != ContentId::ZERO)
+                        .map(|b| b.content_id)
+                });
+            if let Some(cid) = base_cid
+                && seen.insert(cid)
+            {
+                cids.push(cid);
+            }
+        }
+        if cids.is_empty() {
+            return ReleaseGuard { cas: self, cids };
+        }
+        let mut state = self.base_pins.state.lock();
+        if cids.iter().any(|cid| state.pinned_bases.contains_key(cid)) {
+            #[cfg(test)]
+            {
+                state.waiting_releasers += 1;
+                self.base_pins.cv.notify_all();
+            }
+            while cids.iter().any(|cid| state.pinned_bases.contains_key(cid)) {
+                self.base_pins.cv.wait(&mut state);
+            }
+            #[cfg(test)]
+            {
+                state.waiting_releasers -= 1;
+            }
+        }
+        for &cid in &cids {
+            *state.active_releases.entry(cid).or_default() += 1;
+        }
+        ReleaseGuard { cas: self, cids }
+    }
+}

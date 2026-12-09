@@ -15,6 +15,7 @@ mod batch;
 pub mod block_transport;
 pub mod cache;
 pub mod cas;
+mod cas_pins;
 mod cas_restore;
 pub mod codec;
 mod compaction;
@@ -36,6 +37,8 @@ mod wal_codec;
 mod wal_replay;
 pub mod writer;
 
+#[cfg(test)]
+mod base_pin_tests;
 #[cfg(test)]
 mod durability_tests;
 #[cfg(test)]
