@@ -512,7 +512,13 @@ pub(super) fn exec_rpc_request(
                 fenced.vector = Some(fenced_vector);
                 enforced_by_port = true;
             }
-            if !enforced_by_port && let Some(dir) = services.directory.as_deref() {
+            if !enforced_by_port && !fences.is_empty() {
+                let Some(dir) = services.directory.as_deref() else {
+                    return Err(Error::Conflict(
+                        "table RPC service does not support required schema incarnation fencing"
+                            .into(),
+                    ));
+                };
                 for (tid, expected) in &fences {
                     let schema = dir.get_table_schema(*tid)?;
                     let actual = schema.incarnation_fingerprint();

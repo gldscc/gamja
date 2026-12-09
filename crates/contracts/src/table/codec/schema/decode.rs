@@ -280,6 +280,7 @@ impl<'a> Reader<'a> {
                 write_capacity_units: self.u64()?,
             },
             created_at_ms: self.u64()?,
+            incarnation: self.u64()?,
         })
     }
 

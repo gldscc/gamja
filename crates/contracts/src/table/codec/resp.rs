@@ -559,6 +559,7 @@ mod tests {
                 write_capacity_units: 5,
             },
             created_at_ms: 100,
+            incarnation: 0,
         }
     }
 

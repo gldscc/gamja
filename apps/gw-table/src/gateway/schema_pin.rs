@@ -5,7 +5,11 @@
 //! `GatewayTx2pcResolver` all observe the exact same pinned `Arc<TableSchema>` by both
 //! `table_name` and `TableId`.
 
-use crate::{branch::TableBranchPort, coordinator_2pc::PartitionExecutor, error::DynamoError};
+use crate::{
+    branch::TableBranchPort,
+    coordinator_2pc::PartitionExecutor,
+    error::{DynamoError, DynamoErrorCode},
+};
 use contracts::table::{
     PartitionDirectorySnapshot, PartitionId, PartitionRange, TableId, TablePort, TableScanPort,
     TableSchema,
@@ -42,20 +46,36 @@ impl PinnedSchemaExecutor {
             .collect()
     }
 
-    fn apply_table_fences(&self, port: Arc<dyn TablePort>) -> Arc<dyn TablePort> {
+    fn apply_table_fences(
+        &self,
+        port: Arc<dyn TablePort>,
+    ) -> Result<Arc<dyn TablePort>, DynamoError> {
         let fences = self.collect_fences();
         if fences.is_empty() {
-            return port;
+            return Ok(port);
         }
-        port.with_schema_fences(&fences).unwrap_or(port)
+        port.with_schema_fences(&fences).ok_or_else(|| {
+            DynamoError::new(
+                DynamoErrorCode::InternalServerError,
+                "table port does not support required schema incarnation fencing",
+            )
+        })
     }
 
-    fn apply_scan_fences(&self, port: Arc<dyn TableScanPort>) -> Arc<dyn TableScanPort> {
+    fn apply_scan_fences(
+        &self,
+        port: Arc<dyn TableScanPort>,
+    ) -> Result<Arc<dyn TableScanPort>, DynamoError> {
         let fences = self.collect_fences();
         if fences.is_empty() {
-            return port;
+            return Ok(port);
         }
-        port.with_schema_fences(&fences).unwrap_or(port)
+        port.with_schema_fences(&fences).ok_or_else(|| {
+            DynamoError::new(
+                DynamoErrorCode::InternalServerError,
+                "table scan port does not support required schema incarnation fencing",
+            )
+        })
     }
 }
 
@@ -125,12 +145,12 @@ impl PartitionExecutor for PinnedSchemaExecutor {
         partition_id: PartitionId,
     ) -> std::result::Result<Arc<dyn TablePort>, DynamoError> {
         let port = self.inner.port_for_partition(table_id, partition_id)?;
-        Ok(self.apply_table_fences(port))
+        self.apply_table_fences(port)
     }
 
     fn primary_port(&self) -> std::result::Result<Arc<dyn TablePort>, DynamoError> {
         let port = self.inner.primary_port()?;
-        Ok(self.apply_table_fences(port))
+        self.apply_table_fences(port)
     }
 
     fn scan_port_for_partition(
@@ -139,12 +159,12 @@ impl PartitionExecutor for PinnedSchemaExecutor {
         partition_id: PartitionId,
     ) -> std::result::Result<Arc<dyn TableScanPort>, DynamoError> {
         let port = self.inner.scan_port_for_partition(table_id, partition_id)?;
-        Ok(self.apply_scan_fences(port))
+        self.apply_scan_fences(port)
     }
 
     fn primary_scan_port(&self) -> std::result::Result<Arc<dyn TableScanPort>, DynamoError> {
         let port = self.inner.primary_scan_port()?;
-        Ok(self.apply_scan_fences(port))
+        self.apply_scan_fences(port)
     }
 
     fn branch_port(&self) -> Option<&dyn TableBranchPort> {
@@ -219,13 +239,12 @@ mod tests {
         test_support::make_schema,
     };
     use contracts::table::{
-        AttributeType, AttributeValue, Item, KeyAttribute, KeySchema, TransactWriteAction,
-        TransactWriteReq,
+        AttributeType, AttributeValue, Item, KeyAttribute, TransactWriteAction, TransactWriteReq,
     };
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    fn schema_with_keys(
+    pub(super) fn schema_with_keys(
         id: u64,
         name: &str,
         pk: &str,
@@ -233,30 +252,28 @@ mod tests {
         sk: Option<&str>,
     ) -> Arc<TableSchema> {
         let mut s = make_schema(id, name, sk.is_some(), 100, 100);
-        s.key_schema = KeySchema {
-            partition_key: KeyAttribute {
-                name: pk.to_owned(),
-                kind: pk_kind,
-            },
-            sort_key: sk.map(|sk_name| KeyAttribute {
-                name: sk_name.to_owned(),
-                kind: AttributeType::String,
-            }),
+        s.key_schema.partition_key = KeyAttribute {
+            name: pk.to_owned(),
+            kind: pk_kind,
         };
+        s.key_schema.sort_key = sk.map(|n| KeyAttribute {
+            name: n.to_owned(),
+            kind: AttributeType::String,
+        });
         Arc::new(s)
     }
 
-    struct SwappableSchemaExecutor {
+    pub(super) struct SwappableSchemaExecutor {
         cached: Mutex<BTreeMap<String, Arc<TableSchema>>>,
         by_id: Mutex<BTreeMap<TableId, Arc<TableSchema>>>,
         fresh_on_refresh: Mutex<BTreeMap<String, Arc<TableSchema>>>,
         resolve_calls: AtomicUsize,
         resolve_by_id_calls: AtomicUsize,
-        refresh_calls: AtomicUsize,
+        pub(super) refresh_calls: AtomicUsize,
     }
 
     impl SwappableSchemaExecutor {
-        fn new(initial: Arc<TableSchema>, fresh: Option<Arc<TableSchema>>) -> Arc<Self> {
+        pub(super) fn new(initial: Arc<TableSchema>, fresh: Option<Arc<TableSchema>>) -> Arc<Self> {
             let mut cached = BTreeMap::new();
             let mut by_id = BTreeMap::new();
             by_id.insert(initial.id, Arc::clone(&initial));
@@ -275,7 +292,7 @@ mod tests {
             })
         }
 
-        fn swap_cached(&self, schema: Arc<TableSchema>) {
+        pub(super) fn swap_cached(&self, schema: Arc<TableSchema>) {
             self.by_id.lock().insert(schema.id, Arc::clone(&schema));
             self.cached.lock().insert(schema.name.clone(), schema);
         }
@@ -565,46 +582,5 @@ mod tests {
             .unwrap();
         assert!(Arc::ptr_eq(&refreshed, &v2));
         assert!(Arc::ptr_eq(&pinned.resolve_schema("docs").unwrap(), &v2));
-    }
-
-    #[test]
-    fn query_and_batch_ops_refresh_on_mismatch_and_pin_against_concurrent_invalidation() {
-        let v1 = schema_with_keys(1, "qtable", "pk", AttributeType::String, None);
-        let v2 = schema_with_keys(2, "qtable", "user_id", AttributeType::String, None);
-
-        // Query refreshes from V1 -> V2 during extract_for_table and pins V2.
-        let backend_q = SwappableSchemaExecutor::new(Arc::clone(&v1), Some(Arc::clone(&v2)));
-        let pinned_q =
-            PinnedSchemaExecutor::new(Arc::clone(&backend_q) as Arc<dyn PartitionExecutor>, 1);
-        let query_body = json!({
-            "TableName": "qtable",
-            "KeyConditionExpression": "user_id = :u",
-            "ExpressionAttributeValues": { ":u": { "S": "tenant-good" } }
-        });
-        let q_keys = extract_for_table(TargetOp::Query, "qtable", &query_body, &pinned_q).unwrap();
-        assert_eq!(q_keys, vec!["tenant-good".to_owned()]);
-        assert_eq!(backend_q.refresh_calls.load(Ordering::SeqCst), 1);
-        assert!(Arc::ptr_eq(
-            &pinned_q.resolve_schema("qtable").unwrap(),
-            &v2
-        ));
-
-        // BatchGetItem pins V1 and resists concurrent swap to V2 before dispatch.
-        let backend_b = SwappableSchemaExecutor::new(Arc::clone(&v1), None);
-        let pinned_b =
-            PinnedSchemaExecutor::new(Arc::clone(&backend_b) as Arc<dyn PartitionExecutor>, 1);
-        let batch_body = json!({
-            "RequestItems": {
-                "qtable": { "Keys": [{ "pk": { "S": "tenant-good" } }] }
-            }
-        });
-        let b_keys =
-            extract_for_table(TargetOp::BatchGetItem, "qtable", &batch_body, &pinned_b).unwrap();
-        assert_eq!(b_keys, vec!["tenant-good".to_owned()]);
-        backend_b.swap_cached(Arc::clone(&v2));
-        assert!(Arc::ptr_eq(
-            &pinned_b.resolve_schema("qtable").unwrap(),
-            &v1
-        ));
     }
 }

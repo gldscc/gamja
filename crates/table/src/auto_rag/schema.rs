@@ -90,6 +90,7 @@ pub fn default_rag_table_schema(table_id: TableId, policy: &AutoRagPolicy) -> Re
         ttl: None,
         throughput: ProvisionedThroughput::default(),
         created_at_ms: policy.created_at_ms,
+        incarnation: 0,
     })
 }
 

@@ -85,6 +85,15 @@ pub trait TestTablePort: Send + Sync {
             ..Default::default()
         })
     }
+    fn with_schema_fences(&self, _fences: &[(TableId, u64)]) -> Option<Arc<dyn TablePort>> {
+        None
+    }
+    fn with_scan_schema_fences(
+        &self,
+        _fences: &[(TableId, u64)],
+    ) -> Option<Arc<dyn TableScanPort>> {
+        None
+    }
 }
 
 macro_rules! impl_table_port {
@@ -159,6 +168,12 @@ macro_rules! impl_table_port {
             ) -> model::Result<contracts::table::TableMetricsSnapshot> {
                 crate::test_support::TestTablePort::table_metrics(self, id)
             }
+            fn with_schema_fences(
+                &self,
+                fences: &[(contracts::table::TableId, u64)],
+            ) -> Option<std::sync::Arc<dyn contracts::table::TablePort>> {
+                crate::test_support::TestTablePort::with_schema_fences(self, fences)
+            }
         }
         impl contracts::table::TableScanPort for $ty {
             fn scan(
@@ -166,6 +181,12 @@ macro_rules! impl_table_port {
                 r: &contracts::table::ScanReq,
             ) -> model::Result<contracts::table::ScanResp> {
                 crate::test_support::TestTablePort::scan(self, r)
+            }
+            fn with_schema_fences(
+                &self,
+                fences: &[(contracts::table::TableId, u64)],
+            ) -> Option<std::sync::Arc<dyn contracts::table::TableScanPort>> {
+                crate::test_support::TestTablePort::with_scan_schema_fences(self, fences)
             }
         }
     };
@@ -211,6 +232,7 @@ pub fn make_schema(id: u64, name: &str, with_sk: bool, rcu: u64, wcu: u64) -> Ta
             write_capacity_units: wcu,
         },
         created_at_ms: 1_700_000_000_000,
+        incarnation: 0,
     }
 }
 

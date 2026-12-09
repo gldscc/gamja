@@ -254,6 +254,7 @@ fn run_scan_items_traverses_and_paginates_across_split_partitions() -> Result<()
             write_capacity_units: 10,
         },
         created_at_ms: 1_700_000_000_000,
+        incarnation: 0,
     };
     let split_key = KeyScalar::String("m".into()).encode_order_key()?;
     let dir = PartitionDirectorySnapshot {

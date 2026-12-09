@@ -108,8 +108,9 @@ pub use schema::{
     MultiVectorIndexSpec, PLATFORM_TABLE_PREFIX, PayloadFieldType, PayloadIndexSpec,
     PlatformService, Projection, ProvisionedThroughput, QuantizationKind, SparseIndexSpec,
     SparseMetric, SparseTokenizerMode, TableId, TableName, TableOwnership, TableSchema, TtlSpec,
-    VectorCompression, VectorIndexSpec, is_platform_table_name, platform_table_arn,
-    validate_platform_table_name, validate_table_selector, validate_table_selector_str,
+    VectorCompression, VectorIndexSpec, allocate_table_incarnation, is_platform_table_name,
+    platform_table_arn, validate_platform_table_name, validate_table_selector,
+    validate_table_selector_str,
 };
 pub use telemetry::TableTelemetrySummary;
 pub use tkv1::{

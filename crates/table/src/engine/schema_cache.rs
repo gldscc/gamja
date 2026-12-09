@@ -317,17 +317,28 @@ impl TableEngine {
     }
 
     pub(crate) fn verify_schema_fence(&self, schema: &TableSchema) -> Result<()> {
-        if let Some((_, expected)) = self.schema_fences.iter().find(|(tid, _)| *tid == schema.id) {
-            let actual = schema.incarnation_fingerprint();
-            if actual != *expected {
-                return Err(Error::Conflict(
-                    format!(
-                        "table '{}' ({}) schema mismatch: expected incarnation {expected:#018x}, got {actual:#018x}",
-                        schema.name, schema.id.0
-                    )
-                    .into(),
-                ));
-            }
+        if self.schema_fences.is_empty() {
+            return Ok(());
+        }
+        let Some((_, expected)) = self.schema_fences.iter().find(|(tid, _)| *tid == schema.id)
+        else {
+            return Err(Error::Conflict(
+                format!(
+                    "table '{}' ({}) is not in the authorized schema fence set",
+                    schema.name, schema.id.0
+                )
+                .into(),
+            ));
+        };
+        let actual = schema.incarnation_fingerprint();
+        if actual != *expected {
+            return Err(Error::Conflict(
+                format!(
+                    "table '{}' ({}) schema mismatch: expected incarnation {expected:#018x}, got {actual:#018x}",
+                    schema.name, schema.id.0
+                )
+                .into(),
+            ));
         }
         Ok(())
     }

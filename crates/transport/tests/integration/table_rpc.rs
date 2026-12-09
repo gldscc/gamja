@@ -71,6 +71,7 @@ fn schema(id: TableId, name: &str) -> TableSchema {
         ttl: None,
         throughput: ProvisionedThroughput::default(),
         created_at_ms: 1_700_000_000_000,
+        incarnation: 0,
     }
 }
 fn item(pk: &str, sk: &str, val: &str) -> Item {

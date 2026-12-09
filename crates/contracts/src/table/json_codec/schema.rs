@@ -147,6 +147,7 @@ pub fn decode_create_table(val: &Value, now_ms: u64) -> Result<(TableSchema, usi
         ttl,
         throughput,
         created_at_ms: now_ms,
+        incarnation: super::super::allocate_table_incarnation(),
     };
     schema.validate()?;
     Ok((schema, initial_partitions))

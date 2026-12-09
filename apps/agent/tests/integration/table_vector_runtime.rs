@@ -1344,6 +1344,7 @@ fn multi_partition_gsi_routed_write_projection_and_o1_single_partition_query() -
         ttl: None,
         throughput: ProvisionedThroughput::default(),
         created_at_ms: 1_700_000_000_000,
+        incarnation: 0,
     };
 
     let now = model::time::now_secs();

@@ -479,6 +479,7 @@ mod tests {
                     write_capacity_units: 10,
                 },
                 created_at_ms: 0,
+                incarnation: 0,
             }),
             dir: Arc::new(PartitionDirectorySnapshot {
                 table_id: tid,

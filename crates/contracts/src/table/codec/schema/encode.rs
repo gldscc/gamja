@@ -245,6 +245,7 @@ impl Writer<'_> {
         self.u64(s.throughput.read_capacity_units);
         self.u64(s.throughput.write_capacity_units);
         self.u64(s.created_at_ms);
+        self.u64(s.incarnation);
         Ok(())
     }
 

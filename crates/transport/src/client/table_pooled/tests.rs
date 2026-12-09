@@ -59,6 +59,7 @@ fn sample_schema(tid: u64) -> TableSchema {
             write_capacity_units: 10,
         },
         created_at_ms: 1_700_000_000_000,
+        incarnation: 0,
     }
 }
 

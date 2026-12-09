@@ -469,6 +469,7 @@ fn console_hybrid_and_multivec_search_fan_out_across_partitions_via_pooled_table
                 ttl: None,
                 throughput: ProvisionedThroughput::default(),
                 created_at_ms: 1_700_000_000_000,
+                incarnation: 0,
             })
         }
         fn get_table_schema_by_name(&self, name: &TableName) -> model::Result<TableSchema> {

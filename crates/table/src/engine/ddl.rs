@@ -31,6 +31,14 @@ impl TableEngine {
     }
 
     fn create_table_inner(&self, schema: &TableSchema) -> Result<()> {
+        let mut persisted_owned;
+        let schema = if schema.incarnation == 0 {
+            persisted_owned = schema.clone();
+            persisted_owned.incarnation = contracts::table::allocate_table_incarnation();
+            &persisted_owned
+        } else {
+            schema
+        };
         let ctx = WriteContext {
             table_id: schema.id,
             kind: WriteOpKind::CreateTable,

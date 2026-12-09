@@ -127,7 +127,16 @@ impl FencedMemStorage {
             .get(&table_id)
             .cloned()
             .ok_or(model::Error::NotFound)?;
-        if let Some((_, expected)) = self.fences.iter().find(|(tid, _)| *tid == table_id) {
+        if !self.fences.is_empty() {
+            let Some((_, expected)) = self.fences.iter().find(|(tid, _)| *tid == table_id) else {
+                return Err(model::Error::Conflict(
+                    format!(
+                        "table '{}' ({}) is not in the authorized schema fence set",
+                        schema.name, table_id.0
+                    )
+                    .into(),
+                ));
+            };
             let actual = schema.incarnation_fingerprint();
             if actual != *expected {
                 return Err(model::Error::Conflict(
@@ -492,3 +501,6 @@ fn leading_keys_schema_resolution_failure_aborts_non_query_key_bearing_ops() {
     .unwrap();
     assert!(create_keys.is_empty());
 }
+
+#[path = "schema_pin_r2_tests.rs"]
+mod r2_tests;

@@ -673,6 +673,7 @@ fn wave18c_k4_agent_table_restart_drop_and_zero_residual() -> Result<()> {
                 }),
                 throughput: ProvisionedThroughput::default(),
                 created_at_ms: 1_700_000_000_000,
+                incarnation: 0,
             };
             tbl_router.create_table(&schema)?;
             let rt = tbl_router.engine_for_table(tid)?;

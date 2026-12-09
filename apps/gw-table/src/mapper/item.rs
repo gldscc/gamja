@@ -24,6 +24,10 @@ use std::{borrow::Cow, sync::Arc};
 /// retired `TableId` fails with a definitive `ResourceNotFoundException` (e.g. table recreated
 /// with an identical key schema under a new `TableId`, where item key extraction succeeded on
 /// the stale pin).
+///
+/// Fails closed if the refreshed schema changes `key_schema` (partition key or sort key),
+/// preserving authorization invariants and ensuring the refreshed target is fenced via the
+/// request-scoped `PinnedSchemaExecutor`.
 fn exec_with_stale_table_retry<T>(
     executor: &dyn PartitionExecutor,
     table_name: &str,
@@ -36,6 +40,7 @@ fn exec_with_stale_table_retry<T>(
             executor.invalidate_table(initial_schema.id);
             if let Some(fresh) = executor.try_refresh_schema_on_mismatch(table_name)?
                 && fresh.id != initial_schema.id
+                && fresh.key_schema == initial_schema.key_schema
             {
                 let val = run(&fresh)?;
                 return Ok((fresh, val));

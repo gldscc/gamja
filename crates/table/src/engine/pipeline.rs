@@ -440,6 +440,7 @@ mod incarnation_fence_tests {
             ttl: None,
             throughput: ProvisionedThroughput::default(),
             created_at_ms,
+            incarnation: 0,
         }
     }
 
@@ -485,5 +486,71 @@ mod incarnation_fence_tests {
             })
             .unwrap();
         assert!(got.item.is_none());
+    }
+
+    #[test]
+    fn same_id_same_schema_same_timestamp_delete_recreate_persists_distinct_incarnations() {
+        let (_dir, store) = crate::test_support::temp_store("incarnation.img", 16 << 20).unwrap();
+        let engine = TableEngine::new_for_test(Arc::clone(&store));
+
+        // Both incarnations share the exact same TableId, name, KeySchema, and created_at_ms.
+        let template = schema(77, "tenant_id", 1_700_000_000_000);
+        engine.create_table(&template).unwrap();
+        let persisted_v1 = engine.get_table_schema(template.id).unwrap();
+        assert_ne!(persisted_v1.incarnation, 0);
+
+        let fenced_v1 =
+            engine.with_schema_fences(&[(persisted_v1.id, persisted_v1.incarnation_fingerprint())]);
+
+        // Authorized write against v1 succeeds through the fenced port.
+        let mut item = Item::new();
+        item.insert("tenant_id".into(), AttributeValue::S("alice".into()));
+        fenced_v1
+            .put_item(&PutItemReq {
+                table_id: persisted_v1.id,
+                item: item.clone(),
+                condition: None,
+                return_values: ReturnValues::None,
+            })
+            .unwrap();
+
+        // Delete and recreate with identical ID, name, key schema, and timestamp.
+        engine.delete_table(template.id).unwrap();
+        engine.create_table(&template).unwrap();
+        let persisted_v2 = engine.get_table_schema(template.id).unwrap();
+        assert_ne!(persisted_v2.incarnation, 0);
+        assert_ne!(persisted_v1.incarnation, persisted_v2.incarnation);
+        assert_ne!(
+            persisted_v1.incarnation_fingerprint(),
+            persisted_v2.incarnation_fingerprint()
+        );
+
+        // Stale v1 fence MUST reject writes against the same-ID, same-timestamp replacement.
+        let err = fenced_v1
+            .put_item(&PutItemReq {
+                table_id: persisted_v2.id,
+                item: item.clone(),
+                condition: None,
+                return_values: ReturnValues::None,
+            })
+            .expect_err("same-ID same-timestamp replacement must reject stale incarnation fence");
+        assert!(matches!(err, Error::Conflict(_)), "unexpected err: {err:?}");
+
+        // Fenced port must also fail closed when targeting a TableId not present in its fence set.
+        let mut other = schema(88, "tenant_id", 1_700_000_000_000);
+        other.name = "other_orders".to_owned();
+        engine.create_table(&other).unwrap();
+        let unfenced_err = fenced_v1
+            .put_item(&PutItemReq {
+                table_id: other.id,
+                item,
+                condition: None,
+                return_values: ReturnValues::None,
+            })
+            .expect_err("fenced engine must reject operations on unfenced TableId");
+        assert!(
+            matches!(unfenced_err, Error::Conflict(_)),
+            "unexpected err: {unfenced_err:?}"
+        );
     }
 }

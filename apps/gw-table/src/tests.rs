@@ -28,8 +28,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[derive(Default)]
-struct MockPart(Mutex<BTreeMap<(TableId, Vec<u8>), Item>>);
+type MockRows = BTreeMap<(TableId, Vec<u8>), Item>;
+
+#[derive(Clone, Default)]
+struct MockPart(Arc<Mutex<MockRows>>);
 
 impl TestTablePort for MockPart {
     fn put_item(&self, r: &PutItemReq) -> Result<PutItemResp> {
@@ -47,6 +49,18 @@ impl TestTablePort for MockPart {
         Ok(GetItemResp {
             item: self.0.lock().unwrap().get(&(r.table_id, k)).cloned(),
         })
+    }
+    fn with_schema_fences(
+        &self,
+        _fences: &[(TableId, u64)],
+    ) -> Option<Arc<dyn contracts::table::TablePort>> {
+        Some(Arc::new(self.clone()))
+    }
+    fn with_scan_schema_fences(
+        &self,
+        _fences: &[(TableId, u64)],
+    ) -> Option<Arc<dyn contracts::table::TableScanPort>> {
+        Some(Arc::new(self.clone()))
     }
 }
 impl_table_port!(MockPart);
@@ -470,6 +484,7 @@ async fn a48_post_dispatch_write_timeout_and_worker_failure_return_500_never_thr
         delay: Duration,
     }
 
+    #[derive(Clone)]
     struct SlowPort {
         delay: Duration,
     }
@@ -506,6 +521,18 @@ async fn a48_post_dispatch_write_timeout_and_worker_failure_return_500_never_thr
                 table_id,
                 ..Default::default()
             })
+        }
+        fn with_schema_fences(
+            &self,
+            _fences: &[(TableId, u64)],
+        ) -> Option<Arc<dyn contracts::table::TablePort>> {
+            Some(Arc::new(self.clone()))
+        }
+        fn with_scan_schema_fences(
+            &self,
+            _fences: &[(TableId, u64)],
+        ) -> Option<Arc<dyn contracts::table::TableScanPort>> {
+            Some(Arc::new(self.clone()))
         }
     }
     impl_table_port!(SlowPort);

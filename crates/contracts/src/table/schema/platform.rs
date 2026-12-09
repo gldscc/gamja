@@ -280,6 +280,7 @@ impl EnsurePlatformTableSpec {
             ttl: self.ttl.clone(),
             throughput: ProvisionedThroughput::default(),
             created_at_ms,
+            incarnation: 0,
         };
         schema.validate()?;
         Ok(schema)
