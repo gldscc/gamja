@@ -2,6 +2,7 @@
 //! with 16-shard slab usage tracking, `O(1)` atomic accounting, and `O(K_slab)` retirement.
 #![forbid(unsafe_code)]
 
+use crate::slab::cas_pins::BasePinTable;
 use contracts::slab::{Codec, ContentId, ExtentPtr, SlabId};
 use model::{CachePadded, Error, Result};
 use parking_lot::{Mutex, RwLock};
@@ -90,6 +91,7 @@ pub struct CasIndex {
     pub(super) entries: [CachePadded<RwLock<HashMap<ContentId, CasEntry>>>; CAS_SHARDS],
     pub(super) slabs: [CachePadded<RwLock<HashMap<SlabId, SlabUsage>>>; SLAB_SHARDS],
     pub(super) release_tokens: Mutex<HashSet<[u8; 32]>>,
+    pub(super) base_pins: BasePinTable,
 }
 
 impl Default for CasIndex {
@@ -108,6 +110,7 @@ impl CasIndex {
             entries: std::array::from_fn(|_| CachePadded::new(RwLock::new(HashMap::new()))),
             slabs: std::array::from_fn(|_| CachePadded::new(RwLock::new(HashMap::new()))),
             release_tokens: Mutex::new(HashSet::new()),
+            base_pins: BasePinTable::new(),
         }
     }
 
@@ -419,18 +422,22 @@ impl CasIndex {
     /// advancing the global CAS epoch so concurrent dedup probes NEVER reuse a draining slab.
     pub fn begin_drain_slab(&self, slab_id: SlabId) -> Vec<(ContentId, ExtentPtr, u64)> {
         let new_epoch = self.epoch.fetch_add(1, Ordering::AcqRel).saturating_add(1);
-        let slab_extents: Vec<(ContentId, ExtentPtr)> = {
-            let slabs = self.slabs[slab_shard(slab_id)].read();
-            let Some(usage) = slabs.get(&slab_id) else {
-                return Vec::new();
-            };
-            usage.draining.store(true, Ordering::Release);
-            usage
-                .extents
-                .iter()
-                .map(|(&cid, &ptr)| (cid, ptr))
-                .collect()
-        };
+        let slab_extents: Vec<(ContentId, ExtentPtr)> =
+            self.base_pins.wait_slab_unpinned_and(slab_id, || {
+                let slabs = self.slabs[slab_shard(slab_id)].read();
+                let Some(usage) = slabs.get(&slab_id) else {
+                    return Vec::new();
+                };
+                usage.draining.store(true, Ordering::Release);
+                usage
+                    .extents
+                    .iter()
+                    .map(|(&cid, &ptr)| (cid, ptr))
+                    .collect()
+            });
+        if slab_extents.is_empty() {
+            return Vec::new();
+        }
         let mut to_relocate = Vec::with_capacity(slab_extents.len());
         for (cid, ptr) in slab_extents {
             let mut shard = self.entries[entry_shard(cid)].write();

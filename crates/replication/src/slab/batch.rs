@@ -157,37 +157,37 @@ impl SlabFabric {
             }
         };
 
-        // Re-validate every staged delta base before appending any shards to peers.
-        // If another writer released a base between encoding windows, drop the stale
-        // stripes and re-stage standalone chunks in bounded windows so no orphaned
-        // stripes are ever written outside MetaWal.
-        let staged = if staged
-            .delta_bases
-            .iter()
-            .any(|&base_cid| !self.cas.is_live_base(base_cid))
-        {
-            drop(staged);
-            for &idx in &miss_indices {
-                resolved[idx] = None;
-            }
-            match self.stage_batch_misses(
-                &unique_items,
-                &miss_indices,
-                max_slab_bytes,
-                &mut resolved,
-                false,
-            ) {
-                Ok(restaged) => restaged,
-                Err(err) => {
-                    if !committed_hit_rollback.is_empty() {
-                        let _ = self.release_batch(&committed_hit_rollback);
+        // Atomically re-validate and pin every staged delta base in memory before appending
+        // any shards to peers. The pin blocks concurrent releases/compaction without mutating
+        // durable WAL refcounts until `MetaWal` publication completes; if a base was already
+        // lost between encoding windows, drop the stale stripes and re-stage standalone chunks.
+        let (staged, base_pin_guard) = match self.cas.try_pin_live_bases(&staged.delta_bases) {
+            Some(guard) => (staged, Some(guard)),
+            None => {
+                drop(staged);
+                for &idx in &miss_indices {
+                    resolved[idx] = None;
+                }
+                match self.stage_batch_misses(
+                    &unique_items,
+                    &miss_indices,
+                    max_slab_bytes,
+                    &mut resolved,
+                    false,
+                ) {
+                    Ok(restaged) => (restaged, None),
+                    Err(err) => {
+                        if !committed_hit_rollback.is_empty() {
+                            let _ = self.release_batch(&committed_hit_rollback);
+                        }
+                        return Err(err);
                     }
-                    return Err(err);
                 }
             }
-        } else {
-            staged
         };
+
+        #[cfg(test)]
+        fire_before_commit_hook(&staged.delta_bases);
 
         // Stage D2: Parallel EC + per-peer `append_batch` + single `MetaWal` commit.
         let mut committed_ptrs: Vec<(ExtentPtr, u64)> = Vec::new();
@@ -199,6 +199,9 @@ impl SlabFabric {
             &mut resolved,
             &mut committed_ptrs,
         );
+        // Release in-memory base pins BEFORE error-path rollback releases so a same-batch
+        // CAS hit rollback can never wait on its own staged delta base pin.
+        drop(base_pin_guard);
         if let Err(err) = commit_res {
             if !committed_hit_rollback.is_empty() {
                 let _ = contracts::slab::SlabPort::release_batch(self, &committed_hit_rollback);
@@ -466,9 +469,43 @@ fn encode_for_batch(
 type BetweenWindowsHook = Box<dyn FnMut(bool, usize, &HashSet<ContentId>)>;
 
 #[cfg(test)]
+type BeforeCommitHook = Box<dyn FnMut(&HashSet<ContentId>)>;
+
+#[cfg(test)]
 std::thread_local! {
     static BETWEEN_WINDOWS_HOOK: std::cell::RefCell<Option<BetweenWindowsHook>> =
         const { std::cell::RefCell::new(None) };
+    static BEFORE_COMMIT_HOOK: std::cell::RefCell<Option<BeforeCommitHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn fire_before_commit_hook(delta_bases: &HashSet<ContentId>) {
+    BEFORE_COMMIT_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook(delta_bases);
+        }
+    });
+}
+
+#[cfg(test)]
+pub(super) fn with_before_commit_hook<R>(
+    hook: impl FnMut(&HashSet<ContentId>) + 'static,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct ResetGuard;
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            BEFORE_COMMIT_HOOK.with(|slot| {
+                *slot.borrow_mut() = None;
+            });
+        }
+    }
+    BEFORE_COMMIT_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
+    let _guard = ResetGuard;
+    f()
 }
 
 #[cfg(test)]
