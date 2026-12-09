@@ -18,7 +18,9 @@ use super::dataset::{
 };
 use crate::catalog::Catalog;
 use arc_swap::ArcSwap;
-use contracts::{ObjectService, ops::SnapshotSchedule, security_shield::WormLockRecord};
+use contracts::{
+    ObjectService, containers::Directory, ops::SnapshotSchedule, security_shield::WormLockRecord,
+};
 use gateway_kit::ShutdownSignal;
 use model::{JitterSchedule, Result, time::now_ms};
 use pool::{MicroStoreRouter, WormLockStore};
@@ -107,7 +109,7 @@ impl SnapshotCounters {
 pub struct AgentSnapshotRuntime {
     pub(super) router: Arc<MicroStoreRouter>,
     pub(super) pool_runtime: Arc<pool::approval::Runtime>,
-    pub(super) catalog: Arc<Catalog>,
+    pub(super) catalog: Arc<dyn Directory>,
     pub(super) objects: Arc<dyn ObjectService>,
     schedules: ArcSwap<Vec<SnapshotSchedule>>,
     counters: SnapshotCounters,
@@ -120,6 +122,15 @@ impl AgentSnapshotRuntime {
         catalog: Arc<Catalog>,
         objects: Arc<dyn ObjectService>,
     ) -> Self {
+        Self::from_directory(router, pool_runtime, catalog, objects)
+    }
+
+    fn from_directory(
+        router: Arc<MicroStoreRouter>,
+        pool_runtime: Arc<pool::approval::Runtime>,
+        catalog: Arc<dyn Directory>,
+        objects: Arc<dyn ObjectService>,
+    ) -> Self {
         Self {
             router,
             pool_runtime,
@@ -128,6 +139,16 @@ impl AgentSnapshotRuntime {
             schedules: ArcSwap::from_pointee(Vec::new()),
             counters: SnapshotCounters::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn new_with_directory(
+        router: Arc<MicroStoreRouter>,
+        pool_runtime: Arc<pool::approval::Runtime>,
+        catalog: Arc<dyn Directory>,
+        objects: Arc<dyn ObjectService>,
+    ) -> Self {
+        Self::from_directory(router, pool_runtime, catalog, objects)
     }
 
     pub fn stats(&self) -> SnapshotSchedulerStats {
@@ -241,6 +262,9 @@ impl AgentSnapshotRuntime {
             return Ok(report);
         }
 
+        // Pre-resolve targets for every eligible schedule before sealing or pruning so a
+        // catalog error on a later schedule aborts the tick with zero mutations.
+        let mut resolved = Vec::with_capacity(schedules.len());
         for schedule in schedules.iter() {
             if signal.is_some_and(ShutdownSignal::is_stopped) {
                 break;
@@ -257,8 +281,15 @@ impl AgentSnapshotRuntime {
                 report.skipped_missing_dataset += 1;
                 continue;
             }
+            resolved.push((schedule, targets));
+        }
+
+        for (schedule, targets) in &resolved {
+            if signal.is_some_and(ShutdownSignal::is_stopped) {
+                break;
+            }
             let is_wildcard = schedule.dataset.trim() == "*";
-            for target in &targets {
+            for target in targets {
                 if signal.is_some_and(ShutdownSignal::is_stopped) {
                     break;
                 }

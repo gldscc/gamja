@@ -236,6 +236,24 @@ pub(in crate::backup::worm) fn build_and_validate_lock_record(
     Ok(record)
 }
 
+/// Returns `true` when `candidate` replays the same immutable WORM seal parameters as `existing`
+/// (same `lock_id`, `target`, `sealed_by`, and retention deadline or duration).
+pub(in crate::backup::worm) fn matches_existing_worm_lock(
+    existing: &WormLockRecord,
+    candidate: &WormLockRecord,
+) -> bool {
+    existing.lock_id == candidate.lock_id
+        && existing.target == candidate.target
+        && existing.sealed_by == candidate.sealed_by
+        && (existing.retain_until_ms == candidate.retain_until_ms
+            || existing
+                .retain_until_ms
+                .saturating_sub(existing.sealed_at_ms)
+                == candidate
+                    .retain_until_ms
+                    .saturating_sub(candidate.sealed_at_ms))
+}
+
 pub(in crate::backup::worm) fn sort_and_validate_objects(
     objects: &[WormObjectInput],
 ) -> Result<Vec<&WormObjectInput>> {

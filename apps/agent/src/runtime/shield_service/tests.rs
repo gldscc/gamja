@@ -147,9 +147,13 @@ fn shield_state_worm_e2e_pins_gc_and_branch_blocks_early_delete_and_restores_byt
     };
     client.call(&ShieldRpcReq::WormSeal(seal_req.clone()))?;
 
-    // Duplicate seal must fail closed with Conflict.
+    // Replaying the identical seal request must be idempotent (safe on multi-agent retry),
+    // while reusing the same lock_id with conflicting parameters must fail closed with Conflict.
+    client.call(&ShieldRpcReq::WormSeal(seal_req.clone()))?;
+    let mut conflicting_req = seal_req;
+    conflicting_req.target.reason = "conflicting overwrite".into();
     assert!(matches!(
-        client.call(&ShieldRpcReq::WormSeal(seal_req)),
+        client.call(&ShieldRpcReq::WormSeal(conflicting_req)),
         Err(Error::Conflict(_))
     ));
 
@@ -423,5 +427,174 @@ fn worm_seal_fails_closed_on_catalog_error_allows_retry_and_preserves_valid_empt
     let empty_restored = primary_worm.restore_from_worm_lock("worm-empty-1")?;
     assert!(empty_restored.objects.is_empty());
 
+    Ok(())
+}
+
+#[test]
+fn two_agent_worm_seal_retry_succeeds_after_second_agent_catalog_recovery_and_rejects_conflict()
+-> Result<()> {
+    struct NoUploads;
+    impl UploadActivity for NoUploads {
+        fn has_pending(&self, _: DatasetId) -> Result<bool> {
+            Ok(false)
+        }
+    }
+
+    struct TestAgent {
+        _dir: tempfile::TempDir,
+        owner: Arc<pool::approval::Owner>,
+        _approval: crate::lifecycle::ApprovalWorkers,
+        router: Arc<pool::MicroStoreRouter>,
+        rpc: AgentShieldRpc,
+    }
+
+    let make_agent = |label: &str| -> Result<TestAgent> {
+        let dir = tempfile::tempdir()?;
+        let img = dir.path().join(format!("{label}.img"));
+        drop(pool::Pool::create_image(
+            &img,
+            32 << 20,
+            volume::Limits::default(),
+        )?);
+        let owner = Arc::new(pool::approval::Owner::open_for_serving(
+            &[img],
+            volume::Limits::default(),
+        )?);
+        let approval = crate::lifecycle::ApprovalWorkers::start(&[(owner.as_ref(), 2)])?;
+        let router = Arc::new(pool::MicroStoreRouter::for_primary_owner(Arc::clone(
+            &owner,
+        ))?);
+        let mut cfg: crate::AgentConfig = toml::from_str("devices = []").unwrap();
+        cfg.datasets.buckets_enabled = true;
+        let catalog = Catalog::open(
+            Arc::clone(&owner),
+            Arc::clone(&router),
+            &cfg,
+            None,
+            Arc::new(NoUploads),
+        )?;
+        let bucket = catalog.create(contracts::containers::Create {
+            kind: ContainerKind::Bucket,
+            name: "finance".into(),
+            read_only: false,
+            uid: None,
+            gid: None,
+            mode: None,
+            creation_token: None,
+        })?;
+        let ds = DatasetId(bucket.dataset);
+        let shield = Arc::new(AgentShieldRuntime::new(label, Arc::clone(&router), catalog));
+        let wrapped = shield.wrap_objects(owner.user_objects());
+        wrapped.put_object(
+            ds,
+            "ledger.csv",
+            &mut Cursor::new(b"acct,balance\nA001,100000\n"),
+            ObjectCondition::Missing,
+            b"text/csv",
+        )?;
+        Ok(TestAgent {
+            _dir: dir,
+            owner,
+            _approval: approval,
+            router,
+            rpc: AgentShieldRpc::new(shield),
+        })
+    };
+
+    let agent1 = make_agent("agent-worm-1")?;
+    let agent2 = make_agent("agent-worm-2")?;
+    let (router1, rpc1) = (&agent1.router, &agent1.rpc);
+    let (owner2, router2, rpc2) = (&agent2.owner, &agent2.router, &agent2.rpc);
+
+    // Corrupt agent 2's CatalogKv control row so sequential seal succeeds on agent 1 and fails on agent 2.
+    let control_key = b"\x81pool/protocol/v1/\x0acontainers\0control";
+    let original2 = owner2
+        .raw_store()
+        .snapshot()?
+        .get(control_key)?
+        .expect("agent 2 catalog control row must exist")
+        .to_vec();
+    let mut corrupted2 = original2.clone();
+    corrupted2[0] ^= 0xFF;
+    owner2
+        .raw_store()
+        .transaction_wait(Duration::from_secs(2), |tx| {
+            tx.put(control_key, &corrupted2)
+        })?;
+
+    let seal_all = |req: &SealWormRequest| -> Result<()> {
+        for rpc in [rpc1, rpc2] {
+            rpc.handle_worm_seal(req)?;
+        }
+        Ok(())
+    };
+
+    let seal_req = SealWormRequest {
+        lock_id: Some("worm-two-agent-1".into()),
+        target: WormLockTarget {
+            scope: "bucket:finance".into(),
+            snapshot_id: "snap-two-agent-1".into(),
+            branch_id: None,
+            base_generation: 1,
+            principal_id: "user:alice".into(),
+            reason: "multi-agent catalog retry test".into(),
+        },
+        retain_secs: 3600,
+        sealed_at_ms: Some(10_000),
+        retain_until_ms: Some(3_610_000),
+        sealed_by: Some("controller".into()),
+    };
+
+    // Attempt 1: agent 1 seals while agent 2 fails with catalog Corruption.
+    let err = seal_all(&seal_req).unwrap_err();
+    assert!(
+        matches!(err, Error::Corruption(_)),
+        "expected agent 2 catalog Corruption error, got {err:?}"
+    );
+    let worm1 = router1.healthy_shards()[0].worm_lock_store();
+    let worm2 = router2.healthy_shards()[0].worm_lock_store();
+    let lock1_before = worm1.get_worm_lock("worm-two-agent-1")?;
+    assert!(worm2.list_worm_locks()?.is_empty());
+
+    // Recover agent 2's catalog and retry the exact same controller seal request.
+    owner2
+        .raw_store()
+        .transaction_wait(Duration::from_secs(2), |tx| tx.put(control_key, &original2))?;
+    seal_all(&seal_req)?;
+
+    // Replaying with controller-regenerated timestamps preserving the same retention duration
+    // also succeeds idempotently on both agents without mutating the original lock record.
+    let mut shifted_retry = seal_req.clone();
+    shifted_retry.sealed_at_ms = Some(12_500);
+    shifted_retry.retain_until_ms = Some(3_612_500);
+    seal_all(&shifted_retry)?;
+
+    // Both agents now hold the lock and restore ledger.csv, and agent 1's lock is unchanged.
+    assert_eq!(worm1.get_worm_lock("worm-two-agent-1")?, lock1_before);
+    assert_eq!(
+        worm2.get_worm_lock("worm-two-agent-1")?.lock_id,
+        "worm-two-agent-1"
+    );
+    assert_eq!(
+        worm1.restore_from_worm_lock("worm-two-agent-1")?.objects[0].key,
+        "ledger.csv"
+    );
+    assert_eq!(
+        worm2.restore_from_worm_lock("worm-two-agent-1")?.objects[0].key,
+        "ledger.csv"
+    );
+
+    // Reusing the same lock_id with conflicting parameters must still fail closed with Conflict.
+    let mut conflicting = seal_req;
+    conflicting.retain_secs = 7200;
+    conflicting.retain_until_ms = Some(7_210_000);
+    assert!(matches!(
+        rpc1.handle_worm_seal(&conflicting),
+        Err(Error::Conflict(_))
+    ));
+    assert!(matches!(
+        rpc2.handle_worm_seal(&conflicting),
+        Err(Error::Conflict(_))
+    ));
     Ok(())
 }

@@ -13,7 +13,8 @@ pub use roots::{
 use self::{
     codec::{
         append_manifest_and_pin_writes, build_and_validate_lock_record, decode_worm_lock,
-        decode_worm_object_entry, encode_worm_lock, encode_worm_objects, sort_and_validate_objects,
+        decode_worm_object_entry, encode_worm_lock, encode_worm_objects,
+        matches_existing_worm_lock, sort_and_validate_objects,
     },
     roots::{
         encode_receipt, list_worm_locks_from_snapshot, worm_lock_key, worm_obj_prefix,
@@ -310,7 +311,11 @@ impl WormLockStore {
             None
         };
         let lock_key = worm_lock_key(&record.lock_id);
-        if self.store.get(&lock_key)?.is_some() {
+        if let Some(raw) = self.store.get(&lock_key)? {
+            let existing = decode_worm_lock(raw.as_slice())?;
+            if matches_existing_worm_lock(&existing, &record) {
+                return Ok(existing);
+            }
             return Err(Error::Conflict(
                 format!(
                     "WORM lock '{}' already exists and is immutable",
@@ -785,6 +790,66 @@ mod tests {
         let mut read_back = Vec::with_capacity(large_len);
         objects.get_range(&head, 0, head.size, &mut read_back)?;
         assert_eq!(read_back, large_payload);
+        Ok(())
+    }
+
+    #[test]
+    fn seal_worm_snapshot_replays_idempotently_and_rejects_conflicting_lock_id() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let img = dir.path().join("worm-idem.img");
+        let pool = crate::Pool::create_image(&img, 16 << 20, volume::Limits::default())?;
+        let worm = WormLockStore::new(pool.raw_store());
+        let base_gen = 1;
+        let req = SealWormSnapshotReq {
+            lock_id: "worm-idem-1".into(),
+            target: WormLockTarget {
+                scope: "bucket:finance".into(),
+                snapshot_id: "snap-idem-1".into(),
+                branch_id: None,
+                base_generation: base_gen,
+                principal_id: "user:alice".into(),
+                reason: "ransomware freeze".into(),
+            },
+            sealed_at_ms: 10_000,
+            retain_secs: 3600,
+            sealed_by: "controller".into(),
+            objects: Vec::new(),
+            pinned_receipts: Vec::new(),
+        };
+        let first = worm.seal_worm_snapshot(&req)?;
+
+        // Exact replay returns the existing immutable lock record.
+        let exact_replay = worm.seal_worm_snapshot(&req)?;
+        assert_eq!(exact_replay, first);
+
+        // Retry with controller-regenerated timestamp but identical target/retention duration
+        // also succeeds idempotently and preserves the original lock record.
+        let mut shifted_retry = req.clone();
+        shifted_retry.sealed_at_ms = 12_500;
+        let shifted_replay = worm.seal_worm_snapshot(&shifted_retry)?;
+        assert_eq!(shifted_replay, first);
+
+        // Conflicting retention, target, or sealed_by reusing the same lock_id must fail closed.
+        let mut diff_retain = req.clone();
+        diff_retain.retain_secs = 7200;
+        assert!(matches!(
+            worm.seal_worm_snapshot(&diff_retain),
+            Err(Error::Conflict(_))
+        ));
+
+        let mut diff_target = req.clone();
+        diff_target.target.reason = "different incident".into();
+        assert!(matches!(
+            worm.seal_worm_snapshot(&diff_target),
+            Err(Error::Conflict(_))
+        ));
+
+        let mut diff_actor = req;
+        diff_actor.sealed_by = "other-actor".into();
+        assert!(matches!(
+            worm.seal_worm_snapshot(&diff_actor),
+            Err(Error::Conflict(_))
+        ));
         Ok(())
     }
 }
