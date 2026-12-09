@@ -19,8 +19,8 @@ bytes = { workspace = true, optional = true }
 contracts = { path = "../contracts", features = ["control", "table"] }
 http = { workspace = true, optional = true }
 http-body-util = { workspace = true, optional = true }
-hyper = { workspace = true, features = ["http1", "server"], optional = true }
-hyper-util = { workspace = true, features = ["tokio"], optional = true }
+hyper = { workspace = true, features = ["http1", "http2", "server"], optional = true }
+hyper-util = { workspace = true, features = ["tokio", "http1", "http2", "server", "server-auto"], optional = true }
 model = { path = "../model" }
 pki = { path = "../pki", optional = true }
 streaming = { path = "../streaming", optional = true }
@@ -34,7 +34,9 @@ parking_lot.workspace = true
 
 [dev-dependencies]
 contracts = { path = "../contracts", features = ["test-support"] }
+hyper = { workspace = true, features = ["client", "http1", "http2"] }
 pki = { path = "../pki" }
+rustls = { workspace = true }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 

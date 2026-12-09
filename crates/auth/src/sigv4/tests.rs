@@ -918,3 +918,46 @@ fn verification_failures_split_into_malformed_input_and_denial() {
         }
     }
 }
+
+#[test]
+fn sigv4_verifies_h2_authority_normalized_host_with_h1_parity() {
+    let verifier = SigV4Verifier::new("us-east-1", &["s3"], 300);
+    let body = b"h2-payload";
+    let h1_headers = signed_headers("s3", "PUT", "/bucket/object.bin", "", body);
+
+    // Simulate an HTTP/2 request where the client sent `:authority` and omitted `Host`:
+    // before normalization SigV4 rejects missing signed `host` header; after inserting
+    // `Host` from `:authority`, verification succeeds identically to HTTP/1.1.
+    let mut h2_headers = h1_headers.clone();
+    let authority = h2_headers
+        .remove(http::header::HOST)
+        .expect("signed_headers includes host");
+    let err = verifier
+        .verify_at(
+            SK,
+            req("PUT", "/bucket/object.bin", "", &h2_headers, body),
+            NOW,
+        )
+        .unwrap_err();
+    assert_eq!(err.kind, SigV4ErrorKind::MissingSignedHeader);
+
+    h2_headers.insert(http::header::HOST, authority);
+    let verified_h2 = verifier
+        .verify_at(
+            SK,
+            req("PUT", "/bucket/object.bin", "", &h2_headers, body),
+            NOW,
+        )
+        .expect("normalized H2 request should verify identically to H1.1");
+    let verified_h1 = verifier
+        .verify_at(
+            SK,
+            req("PUT", "/bucket/object.bin", "", &h1_headers, body),
+            NOW,
+        )
+        .unwrap();
+    assert_eq!(verified_h2.access_key, verified_h1.access_key);
+    assert_eq!(verified_h2.service, verified_h1.service);
+    assert_eq!(verified_h2.region, verified_h1.region);
+    assert_eq!(verified_h2.epoch_secs, verified_h1.epoch_secs);
+}
