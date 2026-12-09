@@ -205,3 +205,181 @@ impl TransferLimits {
         Ok(())
     }
 }
+
+/// Maximum concurrent requests permitted in the pre-auth admission gate.
+pub const MAX_PREAUTH_CONCURRENT: usize = 4_096;
+/// Maximum concurrent requests permitted in the control plane.
+pub const MAX_CONTROL_PLANE_CONCURRENT: usize = 4_096;
+/// Maximum concurrent requests permitted in the data plane.
+pub const MAX_DATA_PLANE_CONCURRENT: usize = 16_384;
+/// Upper bound on per-plane token-bucket refill rate (requests per second).
+pub const MAX_PLANE_RATE_LIMIT_RPS: u64 = 1_000_000;
+/// Upper bound on per-plane token-bucket burst size.
+pub const MAX_PLANE_BURST: u64 = 1_000_000;
+/// Minimum `Retry-After` seconds reported on concurrency exhaustion.
+pub const MIN_PLANE_CONCURRENCY_RETRY_AFTER_SECS: u64 = 1;
+/// Maximum `Retry-After` seconds reported on concurrency exhaustion.
+pub const MAX_PLANE_CONCURRENCY_RETRY_AFTER_SECS: u64 = 60;
+/// Default `Retry-After` seconds reported on concurrency exhaustion.
+pub const DEFAULT_PLANE_CONCURRENCY_RETRY_AFTER_SECS: u64 = 1;
+
+const fn default_plane_concurrency_retry_after_secs() -> u64 {
+    DEFAULT_PLANE_CONCURRENCY_RETRY_AFTER_SECS
+}
+
+/// Bounded concurrency and token-bucket budget for a single gateway isolation plane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlaneBudgetLimits {
+    pub max_concurrent: usize,
+    #[serde(default)]
+    pub rate_limit_rps: u64,
+    #[serde(default)]
+    pub burst: u64,
+}
+
+impl PlaneBudgetLimits {
+    /// Fail-closed validation of concurrency and rate-limit bounds for a single plane.
+    pub fn validate(&self, max_concurrent_cap: usize, err_msg: &'static str) -> Result<()> {
+        let rate_invalid = self.rate_limit_rps > MAX_PLANE_RATE_LIMIT_RPS
+            || self.burst > MAX_PLANE_BURST
+            || (self.rate_limit_rps > 0 && self.burst == 0);
+        if !(1..=max_concurrent_cap).contains(&self.max_concurrent) || rate_invalid {
+            return Err(Error::InvalidArgument(std::borrow::Cow::Borrowed(err_msg)));
+        }
+        Ok(())
+    }
+}
+
+/// Partial wire-config override for a single [`PlaneBudgetLimits`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlaneBudgetLimitsWire {
+    #[serde(default)]
+    pub max_concurrent: Option<usize>,
+    #[serde(default)]
+    pub rate_limit_rps: Option<u64>,
+    #[serde(default)]
+    pub burst: Option<u64>,
+}
+
+impl PlaneBudgetLimitsWire {
+    /// Materialize [`PlaneBudgetLimits`] using `defaults` for omitted fields.
+    #[must_use]
+    pub const fn into_budget(self, defaults: PlaneBudgetLimits) -> PlaneBudgetLimits {
+        PlaneBudgetLimits {
+            max_concurrent: match self.max_concurrent {
+                Some(v) => v,
+                None => defaults.max_concurrent,
+            },
+            rate_limit_rps: match self.rate_limit_rps {
+                Some(v) => v,
+                None => defaults.rate_limit_rps,
+            },
+            burst: match self.burst {
+                Some(v) => v,
+                None => defaults.burst,
+            },
+        }
+    }
+}
+
+/// Wire-config helper for partial TOML/JSON overrides of [`PlaneIsolationLimits`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlaneIsolationLimitsWire {
+    #[serde(default)]
+    pub preauth: Option<PlaneBudgetLimitsWire>,
+    #[serde(default)]
+    pub control: Option<PlaneBudgetLimitsWire>,
+    #[serde(default)]
+    pub data: Option<PlaneBudgetLimitsWire>,
+    #[serde(default)]
+    pub concurrency_retry_after_secs: Option<u64>,
+}
+
+impl PlaneIsolationLimitsWire {
+    /// Materialize [`PlaneIsolationLimits`] relative to a gateway's `max_active_requests`.
+    #[must_use]
+    pub fn into_limits(self, max_active_requests: usize) -> PlaneIsolationLimits {
+        let defaults = PlaneIsolationLimits::default_for_max_active(max_active_requests);
+        PlaneIsolationLimits {
+            preauth: self
+                .preauth
+                .map_or(defaults.preauth, |w| w.into_budget(defaults.preauth)),
+            control: self
+                .control
+                .map_or(defaults.control, |w| w.into_budget(defaults.control)),
+            data: self
+                .data
+                .map_or(defaults.data, |w| w.into_budget(defaults.data)),
+            concurrency_retry_after_secs: self
+                .concurrency_retry_after_secs
+                .unwrap_or(defaults.concurrency_retry_after_secs),
+        }
+    }
+}
+
+/// Bounded two-phase Pre-Auth, Control-Plane, and Data-Plane isolation configuration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlaneIsolationLimits {
+    pub preauth: PlaneBudgetLimits,
+    pub control: PlaneBudgetLimits,
+    pub data: PlaneBudgetLimits,
+    #[serde(default = "default_plane_concurrency_retry_after_secs")]
+    pub concurrency_retry_after_secs: u64,
+}
+
+impl PlaneIsolationLimits {
+    /// Derive well-proportioned production defaults from a gateway's `max_active_requests`.
+    #[must_use]
+    pub fn default_for_max_active(max_active_requests: usize) -> Self {
+        let base = max_active_requests.max(1);
+        let preauth_conc = (base / 4)
+            .max(base.min(16))
+            .clamp(1, MAX_PREAUTH_CONCURRENT);
+        let control_conc = (base / 4)
+            .max(base.min(8))
+            .clamp(1, MAX_CONTROL_PLANE_CONCURRENT);
+        let data_conc = base.clamp(1, MAX_DATA_PLANE_CONCURRENT);
+        Self {
+            preauth: PlaneBudgetLimits {
+                max_concurrent: preauth_conc,
+                rate_limit_rps: 0,
+                burst: 0,
+            },
+            control: PlaneBudgetLimits {
+                max_concurrent: control_conc,
+                rate_limit_rps: 0,
+                burst: 0,
+            },
+            data: PlaneBudgetLimits {
+                max_concurrent: data_conc,
+                rate_limit_rps: 0,
+                burst: 0,
+            },
+            concurrency_retry_after_secs: DEFAULT_PLANE_CONCURRENCY_RETRY_AFTER_SECS,
+        }
+    }
+
+    /// Validate all plane budgets and retry-after bounds fail-closed.
+    pub fn validate(&self, err_msg: &'static str) -> Result<()> {
+        self.preauth.validate(MAX_PREAUTH_CONCURRENT, err_msg)?;
+        self.control
+            .validate(MAX_CONTROL_PLANE_CONCURRENT, err_msg)?;
+        self.data.validate(MAX_DATA_PLANE_CONCURRENT, err_msg)?;
+        if !(MIN_PLANE_CONCURRENCY_RETRY_AFTER_SECS..=MAX_PLANE_CONCURRENCY_RETRY_AFTER_SECS)
+            .contains(&self.concurrency_retry_after_secs)
+        {
+            return Err(Error::InvalidArgument(std::borrow::Cow::Borrowed(err_msg)));
+        }
+        Ok(())
+    }
+}
+
+impl Default for PlaneIsolationLimits {
+    fn default() -> Self {
+        Self::default_for_max_active(default_active_requests())
+    }
+}
