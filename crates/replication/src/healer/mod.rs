@@ -190,7 +190,7 @@ impl SelfHealer {
             &stripes,
             &target_by_replica,
             self.policy.verify_checksums_on_scrub,
-        );
+        )?;
         if probe.corrupt_online.is_empty() && probe.missing_or_unreachable.is_empty() {
             return Ok(StripeHealth::Healthy);
         }
@@ -356,7 +356,7 @@ impl SelfHealer {
             stripes,
             ctx.target_by_replica,
             self.policy.verify_checksums_on_scrub,
-        );
+        )?;
         self.clear_healthy_grace_windows(slab_id, location.shards.len(), &probe);
 
         if probe.corrupt_online.is_empty() && probe.missing_or_unreachable.is_empty() {
