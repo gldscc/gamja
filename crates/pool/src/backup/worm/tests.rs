@@ -1,0 +1,570 @@
+#![forbid(unsafe_code)]
+
+use super::roots::worm_obj_key;
+use super::*;
+use crate::{Pool, WRITE_WAIT};
+use contracts::{
+    security_shield::WormLockTarget,
+    storage::{KvCommitStatus, KvDurabilityPort},
+};
+use model::{DatasetId, ObjectCondition, OperationId};
+use std::sync::{
+    Barrier,
+    atomic::{AtomicBool, Ordering},
+};
+use volume::Limits;
+
+/// One-shot `KvDurabilityPort` hook that runs a competing store mutation right before the
+/// target handle's conditional CAS executes, deterministically exercising `AssertEq`/`AssertAbsent`
+/// precondition failure and retry semantics.
+struct OneShotCasRaceDurability<F> {
+    fired: AtomicBool,
+    inject: Mutex<Option<F>>,
+}
+
+impl<F: FnOnce() -> Result<()> + Send> OneShotCasRaceDurability<F> {
+    fn new(inject: F) -> Self {
+        Self {
+            fired: AtomicBool::new(false),
+            inject: Mutex::new(Some(inject)),
+        }
+    }
+}
+
+impl<F: FnOnce() -> Result<()> + Send> KvDurabilityPort for OneShotCasRaceDurability<F> {
+    fn before_write(&self, _scope_id: u64) -> Result<()> {
+        Ok(())
+    }
+
+    fn commit_kv_ops(&self, _scope_id: u64, _encoded_ops: &[u8]) -> Result<bool> {
+        Ok(false)
+    }
+
+    fn commit_conditional_kv_ops(
+        &self,
+        _scope_id: u64,
+        _encoded_ops: &[u8],
+    ) -> Result<KvCommitStatus> {
+        if !self.fired.swap(true, Ordering::SeqCst)
+            && let Some(inject) = self.inject.lock().take()
+        {
+            inject()?;
+        }
+        Ok(KvCommitStatus::Unbridged)
+    }
+
+    fn after_commit(&self, _scope_id: u64, _generation: u64) -> Result<()> {
+        Ok(())
+    }
+}
+
+fn sample_seal_req(lock_id: &str, base_generation: u64, sealed_at_ms: u64) -> SealWormSnapshotReq {
+    SealWormSnapshotReq {
+        lock_id: lock_id.into(),
+        target: WormLockTarget {
+            scope: "bucket:finance".into(),
+            snapshot_id: format!("snap-{lock_id}"),
+            branch_id: None,
+            base_generation,
+            principal_id: "user:alice".into(),
+            reason: "ransomware freeze".into(),
+        },
+        sealed_at_ms,
+        retain_secs: 3600,
+        sealed_by: "controller".into(),
+        objects: Vec::new(),
+        pinned_receipts: Vec::new(),
+    }
+}
+
+#[test]
+fn seal_worm_snapshot_is_atomic_and_ignores_unsealed_crash_staging() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("worm-atomic.img");
+    let pool = Arc::new(Pool::create_image(&img, 64 << 20, Limits::default())?);
+    let store = pool.raw_store();
+    let worm = pool.worm_lock_store();
+
+    // Simulate crash leftovers from an interrupted multi-batch staging before seal commit:
+    // orphaned `worm_rcpt/`, `worm_obj/` without `worm_lock/` or `worm_pin/`.
+    let stale_rcpt = PreparedReceipt {
+        dataset_id: DatasetId(9),
+        operation_id: OperationId(909),
+        content_hash: model::ChunkId([0x77; 32]),
+        logical_bytes: 4096,
+    };
+    store.transaction_wait(WRITE_WAIT, |tx| {
+        tx.put(
+            &worm_rcpt_key("worm-crash-1", &stale_rcpt),
+            &encode_receipt(&stale_rcpt),
+        )?;
+        tx.put(&worm_obj_key("worm-crash-1", 0), b"stale-obj")?;
+        Ok(())
+    })?;
+
+    // Unsealed staging receipts must NEVER leak GC pins or appear in lock listings.
+    let snap = store.snapshot()?;
+    let mut pinned = Vec::new();
+    visit_worm_live_receipts(&snap, &mut |r| {
+        pinned.push(r.receipt);
+        Ok(())
+    })?;
+    assert!(pinned.is_empty());
+    assert!(worm.list_worm_locks()?.is_empty());
+    assert_eq!(max_worm_pin_generation(&snap)?, None);
+
+    // Subsequent seal with the same `lock_id` atomically commits metadata, pin, and lock.
+    let live_rcpt = PreparedReceipt {
+        dataset_id: DatasetId(1),
+        operation_id: OperationId(101),
+        content_hash: model::ChunkId([0x44; 32]),
+        logical_bytes: 1024,
+    };
+    let objects: Vec<_> = (0..12)
+        .map(|i| {
+            WormObjectInput::inline(
+                1,
+                format!("obj/{i:03}"),
+                1,
+                vec![(i as u8) + 1; 64 * 1024],
+                format!("meta-{i}").into_bytes(),
+            )
+        })
+        .collect();
+    let base_gen = worm.capture_baseline_snapshot()?;
+    let record = worm.seal_worm_snapshot(&SealWormSnapshotReq {
+        lock_id: "worm-crash-1".into(),
+        target: WormLockTarget {
+            scope: "bucket:b1".into(),
+            snapshot_id: "snap-1".into(),
+            branch_id: None,
+            base_generation: base_gen,
+            reason: "atomic seal test".into(),
+            principal_id: "user:alice".into(),
+        },
+        sealed_at_ms: 1_000,
+        retain_secs: 600,
+        sealed_by: "shield".into(),
+        objects,
+        pinned_receipts: vec![live_rcpt.clone()],
+    })?;
+
+    assert_eq!(worm.list_worm_locks()?, vec![record]);
+    let snap_after = store.snapshot()?;
+    assert_eq!(max_worm_pin_generation(&snap_after)?, Some(base_gen));
+    assert!(
+        snap_after
+            .scan_prefix(b"\x82worm_blk/", None, 4)?
+            .entries
+            .is_empty(),
+        "zero-copy WORM snapshots must never write 3-copy worm_blk/ rows"
+    );
+    let mut pinned_after = Vec::new();
+    visit_worm_live_receipts(&snap_after, &mut |r| {
+        pinned_after.push(r.receipt);
+        Ok(())
+    })?;
+    assert_eq!(pinned_after, vec![live_rcpt]);
+    let restored = worm.restore_from_worm_lock("worm-crash-1")?;
+    assert_eq!(restored.verified_objects, 12);
+    assert_eq!(restored.objects[0].application_metadata, b"meta-0");
+    Ok(())
+}
+
+#[test]
+fn zero_copy_worm_preserves_application_metadata_and_handles_large_objects_above_32mib()
+-> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("worm-large.img");
+    let pool = Arc::new(Pool::create_image(&img, 128 << 20, Limits::default())?);
+    let objects = pool.user_objects();
+    let worm = pool.worm_lock_store();
+
+    // Write a > 32 MiB object (34 MiB) with rich application_metadata via ObjectService.
+    let large_len = 34 * 1024 * 1024;
+    let large_meta = b"Content-Type: application/octet-stream\nX-Custom: keep-me".to_vec();
+    let mut large_payload = Vec::with_capacity(large_len);
+    for chunk_idx in 0..(large_len / 4096) {
+        let mut block = [(chunk_idx % 251) as u8; 4096];
+        block[..8].copy_from_slice(&(chunk_idx as u64).to_le_bytes());
+        large_payload.extend_from_slice(&block);
+    }
+    let info = objects.put_object_bytes(
+        DatasetId(1),
+        "datasets/big.parquet",
+        &large_payload,
+        ObjectCondition::Missing,
+        &large_meta,
+    )?;
+    let base_gen = worm.capture_baseline_snapshot()?;
+
+    worm.seal_worm_snapshot(&SealWormSnapshotReq {
+        lock_id: "worm-large-1".into(),
+        target: WormLockTarget {
+            scope: "bucket:b1".into(),
+            snapshot_id: "snap-large-1".into(),
+            branch_id: None,
+            base_generation: base_gen,
+            principal_id: "user:alice".into(),
+            reason: "large object round-trip".into(),
+        },
+        sealed_at_ms: 10_000,
+        retain_secs: 3600,
+        sealed_by: "shield".into(),
+        objects: vec![WormObjectInput::from_object_info(&info)],
+        pinned_receipts: Vec::new(),
+    })?;
+
+    // Zero worm_blk/ rows must exist in volume::Store.
+    assert!(
+        pool.raw_store()
+            .snapshot()?
+            .scan_prefix(b"\x82worm_blk/", None, 4)?
+            .entries
+            .is_empty()
+    );
+
+    // Overwrite with ransomware garbage and wiped metadata.
+    objects.put_object_bytes(
+        DatasetId(1),
+        "datasets/big.parquet",
+        b"ransomware-encrypted",
+        ObjectCondition::Any,
+        b"wiped",
+    )?;
+
+    // Restore via O(1) ObjectCloning and verify both bytes and full application_metadata!
+    let restored = worm.restore_into_object_service("worm-large-1", objects.as_ref())?;
+    assert_eq!(restored.verified_objects, 1);
+    assert_eq!(restored.verified_bytes, large_len as u64);
+    let head = objects.head_object(DatasetId(1), "datasets/big.parquet")?;
+    assert_eq!(head.size, large_len as u64);
+    assert_eq!(head.application_metadata, large_meta);
+    let mut read_back = Vec::with_capacity(large_len);
+    objects.get_range(&head, 0, head.size, &mut read_back)?;
+    assert_eq!(read_back, large_payload);
+    Ok(())
+}
+
+#[test]
+fn seal_worm_snapshot_replays_idempotently_and_rejects_conflicting_lock_id() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("worm-idem.img");
+    let pool = Pool::create_image(&img, 16 << 20, Limits::default())?;
+    let worm = WormLockStore::new(pool.raw_store());
+    let base_gen = 1;
+    let req = sample_seal_req("worm-idem-1", base_gen, 10_000);
+    let first = worm.seal_worm_snapshot(&req)?;
+
+    // Exact replay returns the existing immutable lock record.
+    let exact_replay = worm.seal_worm_snapshot(&req)?;
+    assert_eq!(exact_replay, first);
+
+    // Delayed retry with controller-regenerated later timestamp preserving the same retention
+    // duration monotonically extends and persists the stored lock + pin deadline so all agents
+    // and the controller share the exact same effective `retain_until_ms`.
+    let mut shifted_retry = req.clone();
+    shifted_retry.sealed_at_ms = 12_500;
+    let shifted_replay = worm.seal_worm_snapshot(&shifted_retry)?;
+    assert_eq!(shifted_replay.sealed_at_ms, 12_500);
+    assert_eq!(shifted_replay.retain_until_ms, 3_612_500);
+    assert_eq!(worm.get_worm_lock("worm-idem-1")?, shifted_replay);
+    let pin_raw = pool
+        .raw_store()
+        .get(&worm_pin_key(base_gen, "worm-idem-1"))?
+        .expect("updated worm pin must remain persisted");
+    assert_eq!(&pin_raw[..8], &12_500u64.to_be_bytes());
+    assert_eq!(&pin_raw[8..], &3_612_500u64.to_be_bytes());
+    // Cannot expire early at the original `t0 + duration` deadline.
+    assert!(matches!(
+        worm.delete_or_expire_worm_lock("worm-idem-1", first.retain_until_ms),
+        Err(Error::Unauthorized)
+    ));
+
+    // A further delayed same-duration retry continues extending monotonically.
+    let mut second_shifted = req.clone();
+    second_shifted.sealed_at_ms = 15_000;
+    let second_replay = worm.seal_worm_snapshot(&second_shifted)?;
+    assert_eq!(second_replay.retain_until_ms, 3_615_000);
+    assert_eq!(worm.get_worm_lock("worm-idem-1")?, second_replay);
+
+    // Replaying an earlier/shorter deadline (even with the same duration) MUST fail closed
+    // with Conflict and never shorten the existing lock.
+    assert!(matches!(
+        worm.seal_worm_snapshot(&req),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(worm.get_worm_lock("worm-idem-1")?, second_replay);
+
+    // Conflicting retention, target, or sealed_by reusing the same lock_id must fail closed.
+    let mut diff_retain = second_shifted.clone();
+    diff_retain.retain_secs = 7200;
+    assert!(matches!(
+        worm.seal_worm_snapshot(&diff_retain),
+        Err(Error::Conflict(_))
+    ));
+
+    let mut shorter_retain = second_shifted.clone();
+    shorter_retain.retain_secs = 1800;
+    assert!(matches!(
+        worm.seal_worm_snapshot(&shorter_retain),
+        Err(Error::Conflict(_))
+    ));
+
+    let mut diff_target = second_shifted.clone();
+    diff_target.target.reason = "different incident".into();
+    assert!(matches!(
+        worm.seal_worm_snapshot(&diff_target),
+        Err(Error::Conflict(_))
+    ));
+
+    let mut diff_actor = second_shifted;
+    diff_actor.sealed_by = "other-actor".into();
+    assert!(matches!(
+        worm.seal_worm_snapshot(&diff_actor),
+        Err(Error::Conflict(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn concurrent_retries_across_handles_preserve_monotonic_deadline() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("worm-race-deadline.img");
+    let pool = Arc::new(Pool::create_image(&img, 32 << 20, Limits::default())?);
+    let store = pool.raw_store();
+
+    // 1. Deterministic CAS interleaving: earlier retry (12_500) reads 10_000, then a competing
+    //    handle commits the later retry (15_000) before the earlier retry's CAS executes.
+    //    The earlier retry MUST fail closed with Conflict and never overwrite 15_000.
+    let lock_id_a = "worm-cas-earlier-loses";
+    let base_req_a = sample_seal_req(lock_id_a, 1, 10_000);
+    let initial_a = pool.worm_lock_store().seal_worm_snapshot(&base_req_a)?;
+    let later_candidate_a = build_and_validate_lock_record(&sample_seal_req(lock_id_a, 1, 15_000))?;
+    let (_, later_entries_a) =
+        resolve_worm_lock_replay(&initial_a, &later_candidate_a)?.expect("extension expected");
+    let store_for_inject_a = Arc::clone(&store);
+    let racing_earlier_handle = WormLockStore::new(Arc::clone(&store)).with_durability(Arc::new(
+        OneShotCasRaceDurability::new(move || {
+            store_for_inject_a.commit_kv_ops(
+                &[
+                    KvOp::Put(&later_entries_a[0].0, &later_entries_a[0].1),
+                    KvOp::Put(&later_entries_a[1].0, &later_entries_a[1].1),
+                ],
+                WRITE_WAIT,
+            )
+        }),
+    ));
+    let err = racing_earlier_handle
+        .seal_worm_snapshot(&sample_seal_req(lock_id_a, 1, 12_500))
+        .expect_err("stale earlier retry must fail closed after losing CAS to later deadline");
+    assert!(matches!(err, Error::Conflict(_)));
+    let persisted_a = pool.worm_lock_store().get_worm_lock(lock_id_a)?;
+    assert_eq!(persisted_a.sealed_at_ms, 15_000);
+    assert_eq!(persisted_a.retain_until_ms, 3_615_000);
+    let pin_a = store
+        .get(&worm_pin_key(1, lock_id_a))?
+        .expect("pin must exist");
+    assert_eq!(&pin_a[8..], &3_615_000u64.to_be_bytes());
+
+    // 2. Deterministic reverse CAS interleaving: later retry (15_000) reads 10_000, competing
+    //    handle commits 12_500 first; later retry retries CAS automatically and extends to 15_000.
+    let lock_id_b = "worm-cas-later-retries";
+    let initial_b = pool
+        .worm_lock_store()
+        .seal_worm_snapshot(&sample_seal_req(lock_id_b, 1, 10_000))?;
+    let mid_candidate_b = build_and_validate_lock_record(&sample_seal_req(lock_id_b, 1, 12_500))?;
+    let (_, mid_entries_b) =
+        resolve_worm_lock_replay(&initial_b, &mid_candidate_b)?.expect("extension expected");
+    let store_for_inject_b = Arc::clone(&store);
+    let racing_later_handle = WormLockStore::new(Arc::clone(&store)).with_durability(Arc::new(
+        OneShotCasRaceDurability::new(move || {
+            store_for_inject_b.commit_kv_ops(
+                &[
+                    KvOp::Put(&mid_entries_b[0].0, &mid_entries_b[0].1),
+                    KvOp::Put(&mid_entries_b[1].0, &mid_entries_b[1].1),
+                ],
+                WRITE_WAIT,
+            )
+        }),
+    ));
+    let extended_b =
+        racing_later_handle.seal_worm_snapshot(&sample_seal_req(lock_id_b, 1, 15_000))?;
+    assert_eq!(extended_b.retain_until_ms, 3_615_000);
+    assert_eq!(pool.worm_lock_store().get_worm_lock(lock_id_b)?, extended_b);
+
+    // 3. Multi-threaded race across distinct `WormLockStore` handles (one per request):
+    //    monotonicity holds regardless of thread scheduling order.
+    for i in 0..16 {
+        let lock_id = format!("worm-mt-deadline-{i}");
+        pool.worm_lock_store()
+            .seal_worm_snapshot(&sample_seal_req(&lock_id, 1, 10_000))?;
+        let barrier = Arc::new(Barrier::new(2));
+        let h1 = pool.worm_lock_store();
+        let h2 = pool.worm_lock_store();
+        let r1 = sample_seal_req(&lock_id, 1, 12_500);
+        let r2 = sample_seal_req(&lock_id, 1, 15_000);
+        let b1 = Arc::clone(&barrier);
+        let b2 = Arc::clone(&barrier);
+        let t1 = std::thread::spawn(move || {
+            b1.wait();
+            h1.seal_worm_snapshot(&r1)
+        });
+        let t2 = std::thread::spawn(move || {
+            b2.wait();
+            h2.seal_worm_snapshot(&r2)
+        });
+        let res1 = t1.join().expect("thread 1 panicked");
+        let res2 = t2.join().expect("thread 2 panicked");
+        assert!(res2.is_ok(), "later retry must succeed: {res2:?}");
+        assert!(
+            matches!(res1, Ok(_) | Err(Error::Conflict(_))),
+            "earlier retry must either commit before later or fail with Conflict: {res1:?}"
+        );
+        let final_rec = pool.worm_lock_store().get_worm_lock(&lock_id)?;
+        assert_eq!(final_rec.sealed_at_ms, 15_000);
+        assert_eq!(final_rec.retain_until_ms, 3_615_000);
+        let pin = store
+            .get(&worm_pin_key(1, &lock_id))?
+            .expect("pin must remain persisted");
+        assert_eq!(&pin[8..], &3_615_000u64.to_be_bytes());
+    }
+    Ok(())
+}
+
+#[test]
+fn concurrent_expiration_and_extension_across_handles_preserve_atomic_state() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("worm-race-expire.img");
+    let pool = Arc::new(Pool::create_image(&img, 32 << 20, Limits::default())?);
+    let store = pool.raw_store();
+
+    // 1. Deterministic CAS interleaving A: expiration reads expired lock (retain_until=3_610_000),
+    //    then a competing handle extends the lock to 3_615_000 before expiration's CAS executes.
+    //    Expiration MUST fail closed with Unauthorized and leave lock + objects restorable.
+    let lock_id_a = "worm-cas-expire-loses";
+    let mut req_a = sample_seal_req(lock_id_a, 1, 10_000);
+    req_a.objects = vec![WormObjectInput::inline(
+        1,
+        "finance/ledger.bin",
+        1,
+        b"immutable-ledger-bytes".to_vec(),
+        b"meta".to_vec(),
+    )];
+    let initial_a = pool.worm_lock_store().seal_worm_snapshot(&req_a)?;
+    let ext_candidate_a = build_and_validate_lock_record(&sample_seal_req(lock_id_a, 1, 15_000))?;
+    let (_, ext_entries_a) =
+        resolve_worm_lock_replay(&initial_a, &ext_candidate_a)?.expect("extension expected");
+    let store_for_ext = Arc::clone(&store);
+    let expiring_handle =
+        WormLockStore::with_slab(Arc::clone(&store), Arc::clone(pool.blob().slab()))
+            .with_durability(Arc::new(OneShotCasRaceDurability::new(move || {
+                store_for_ext.commit_kv_ops(
+                    &[
+                        KvOp::Put(&ext_entries_a[0].0, &ext_entries_a[0].1),
+                        KvOp::Put(&ext_entries_a[1].0, &ext_entries_a[1].1),
+                    ],
+                    WRITE_WAIT,
+                )
+            })));
+    let expire_err = expiring_handle
+        .delete_or_expire_worm_lock(lock_id_a, initial_a.retain_until_ms)
+        .expect_err("expiration must fail closed after concurrent deadline extension");
+    assert!(matches!(expire_err, Error::Unauthorized));
+    let intact = pool.worm_lock_store().get_worm_lock(lock_id_a)?;
+    assert_eq!(intact.retain_until_ms, 3_615_000);
+    let restored = pool.worm_lock_store().restore_from_worm_lock(lock_id_a)?;
+    assert_eq!(restored.verified_objects, 1);
+
+    // 2. Deterministic CAS interleaving B: extension reads lock (retain_until=3_610_000),
+    //    then a competing handle expires/deletes the lock before extension's CAS executes.
+    //    Extension MUST fail closed with Conflict and NEVER resurrect the deleted lock.
+    let lock_id_b = "worm-cas-extend-loses-to-expire";
+    let req_b = sample_seal_req(lock_id_b, 1, 10_000);
+    let _initial_b = pool.worm_lock_store().seal_worm_snapshot(&req_b)?;
+    let store_for_del = Arc::clone(&store);
+    let lock_key_b = worm_lock_key(lock_id_b);
+    let pin_key_b = worm_pin_key(1, lock_id_b);
+    let snap_key_b = worm_snap_key(lock_id_b);
+    let extending_handle = WormLockStore::new(Arc::clone(&store)).with_durability(Arc::new(
+        OneShotCasRaceDurability::new(move || {
+            store_for_del.commit_kv_ops(
+                &[
+                    KvOp::Delete(&lock_key_b),
+                    KvOp::Delete(&pin_key_b),
+                    KvOp::Delete(&snap_key_b),
+                ],
+                WRITE_WAIT,
+            )
+        }),
+    ));
+    let extend_err = extending_handle
+        .seal_worm_snapshot(&sample_seal_req(lock_id_b, 1, 15_000))
+        .expect_err("extension must fail closed and not resurrect concurrently expired lock");
+    assert!(matches!(extend_err, Error::Conflict(_)));
+    assert!(matches!(
+        pool.worm_lock_store().get_worm_lock(lock_id_b),
+        Err(Error::NotFound)
+    ));
+    assert!(store.get(&worm_pin_key(1, lock_id_b))?.is_none());
+    assert!(store.get(&worm_snap_key(lock_id_b))?.is_none());
+
+    // 3. Multi-threaded race across distinct `WormLockStore` handles: expiration vs extension
+    //    must always end in either a fully intact extended lock or a cleanly deleted lock.
+    for i in 0..16 {
+        let lock_id = format!("worm-mt-expire-{i}");
+        let mut req = sample_seal_req(&lock_id, 1, 10_000);
+        req.objects = vec![WormObjectInput::inline(
+            1,
+            format!("obj/{i}"),
+            1,
+            b"payload".to_vec(),
+            Vec::new(),
+        )];
+        let init = pool.worm_lock_store().seal_worm_snapshot(&req)?;
+        let barrier = Arc::new(Barrier::new(2));
+        let h_ext = pool.worm_lock_store();
+        let h_exp = pool.worm_lock_store();
+        let mut ext_req = req.clone();
+        ext_req.sealed_at_ms = 15_000;
+        let lock_id_exp = lock_id.clone();
+        let b1 = Arc::clone(&barrier);
+        let b2 = Arc::clone(&barrier);
+        let t_ext = std::thread::spawn(move || {
+            b1.wait();
+            h_ext.seal_worm_snapshot(&ext_req)
+        });
+        let t_exp = std::thread::spawn(move || {
+            b2.wait();
+            h_exp.delete_or_expire_worm_lock(&lock_id_exp, init.retain_until_ms)
+        });
+        let ext_res = t_ext.join().expect("extend thread panicked");
+        let exp_res = t_exp.join().expect("expire thread panicked");
+        match pool.worm_lock_store().get_worm_lock(&lock_id) {
+            Ok(rec) => {
+                assert!(ext_res.is_ok(), "intact lock requires extension success");
+                assert_eq!(rec.retain_until_ms, 3_615_000);
+                let restored = pool.worm_lock_store().restore_from_worm_lock(&lock_id)?;
+                assert_eq!(restored.verified_objects, 1);
+            }
+            Err(Error::NotFound) => {
+                assert!(exp_res.is_ok(), "deleted lock requires expiration success");
+                assert!(store.get(&worm_pin_key(1, &lock_id))?.is_none());
+                assert!(store.get(&worm_snap_key(&lock_id))?.is_none());
+                let snap = store.snapshot()?;
+                assert!(
+                    snap.scan_prefix(&worm_obj_prefix(&lock_id), None, 4)?
+                        .entries
+                        .is_empty()
+                );
+                assert!(
+                    snap.scan_prefix(&worm_rcpt_prefix(&lock_id), None, 4)?
+                        .entries
+                        .is_empty()
+                );
+            }
+            Err(other) => return Err(other),
+        }
+    }
+    Ok(())
+}
