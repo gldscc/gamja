@@ -1,4 +1,5 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
+pub(crate) mod allocation;
 mod store_image;
 
 use crate::{Limits, Store, device::Group};

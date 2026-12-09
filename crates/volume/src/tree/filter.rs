@@ -449,10 +449,10 @@ impl PrefixFilter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::Group;
+    use crate::{device::Group, test_support::allocation::count_requests};
 
     #[test]
-    fn repeated_rebuilds_preserve_inline_and_external_membership() -> Result<()> {
+    fn repeated_rebuilds_preserve_membership_without_allocating_prefix_buffers() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut pages = Group::create_image(dir.path().join("filter"), 64 << 20)?;
         let inline = [b'a'; MAX_INDEXED_PREFIX_LEN + 8];
@@ -471,7 +471,12 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let mut tree = Tree::empty().apply_batch(&mut pages, &puts)?;
-        let mut filter = PrefixFilter::build_from_tree(&pages, &tree, 16 << 10)?;
+        // Tree traversal and Bloom tables allocate, but the fixture needs no
+        // allocations of the indexed prefix size outside external-prefix scratch.
+        let (initial, initial_allocations) = count_requests(MAX_INDEXED_PREFIX_LEN, || {
+            PrefixFilter::build_from_tree(&pages, &tree, 16 << 10)
+        });
+        let mut filter = initial?;
 
         let assert_membership = |filter: &PrefixFilter| {
             assert!(!filter.points.saturated);
@@ -487,15 +492,24 @@ mod tests {
             }
         };
         assert_membership(&filter);
-        for key in remove {
+        let mut rebuild_allocations = remove.map(|_| 0);
+        for (key, allocations) in remove.into_iter().zip(&mut rebuild_allocations) {
             let delete = [Mutation { key, value: None }];
             tree = tree.apply_batch(&mut pages, &delete)?;
             let before = filter.approx_keys;
-            filter.apply_mutations(&pages, &tree, &delete)?;
+            let (rebuilt, prefix_allocations) = count_requests(MAX_INDEXED_PREFIX_LEN, || {
+                filter.apply_mutations(&pages, &tree, &delete)
+            });
+            rebuilt?;
+            *allocations = prefix_allocations;
             assert_eq!(filter.approx_keys, before - 1);
             assert_eq!(filter.deletes_since_rebuild(), 0);
             assert_membership(&filter);
         }
+        assert!(
+            initial_allocations == 0 && rebuild_allocations.iter().all(|&count| count == 0),
+            "prefix allocations on initial build: {initial_allocations}; rebuilds: {rebuild_allocations:?}"
+        );
         Ok(())
     }
 }
