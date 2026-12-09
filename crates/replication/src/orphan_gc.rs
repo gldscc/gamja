@@ -26,6 +26,7 @@ use contracts::{
     slab::{SlabId, SlabLoc},
 };
 use model::{Error, Result, io};
+use parking_lot::Mutex;
 use std::{
     collections::{BTreeMap, HashSet},
     sync::{
@@ -108,6 +109,8 @@ pub struct ReverseScrubReport {
 pub struct OrphanShardGc {
     state: Arc<ReplState>,
     config: OrphanShardGcConfig,
+    // Serializes pending-delete sweeps and retains their position between ticks.
+    pending_delete_cursor: Mutex<Option<PendingShardDelete>>,
     deleted_remote_shards_total: AtomicU64,
     deleted_local_orphans_total: AtomicU64,
     reclaimed_shard_bytes_total: AtomicU64,
@@ -120,6 +123,7 @@ impl OrphanShardGc {
         Ok(Self {
             state,
             config,
+            pending_delete_cursor: Mutex::new(None),
             deleted_remote_shards_total: AtomicU64::new(0),
             deleted_local_orphans_total: AtomicU64::new(0),
             reclaimed_shard_bytes_total: AtomicU64::new(0),
@@ -242,29 +246,38 @@ impl OrphanShardGc {
         })
     }
 
-    /// Execute `ShardTransport::delete_shard` for every durable pending delete entry whose grace
-    /// window has elapsed (`now_ms >= grace_until_ms`).
+    /// Sweep a bounded page of pending shard deletes, resuming after the last examined entry.
+    /// Only entries whose grace window has elapsed are eligible for deletion.
     pub fn sweep_pending_deletes(
         &self,
         fabric: &SlabFabric,
         now_ms: u64,
     ) -> Result<SweepPendingDeletesReport> {
         io::with_class(io::Class::Background, || {
+            let mut cursor = self.pending_delete_cursor.lock();
             let mut report = SweepPendingDeletesReport::default();
-            let pending = self
+            let mut pending = self
                 .state
-                .list_shard_deletes(MAX_PENDING_DELETE_SCAN_LIMIT)?;
+                .list_shard_deletes(*cursor, MAX_PENDING_DELETE_SCAN_LIMIT)?;
+            if pending.is_empty() && cursor.is_some() {
+                pending = self
+                    .state
+                    .list_shard_deletes(None, MAX_PENDING_DELETE_SCAN_LIMIT)?;
+            }
+            let page_len = pending.len();
+            let mut last_examined = None;
             let mut processed_rpcs = 0usize;
             let mut touched_slabs: HashSet<SlabId> = HashSet::new();
 
             for (entry, shard_bytes) in pending {
+                if processed_rpcs >= self.config.max_deletes_per_sweep {
+                    break;
+                }
+                last_examined = Some(entry);
                 report.inspected += 1;
                 if now_ms < entry.grace_until_ms {
                     report.deferred_grace += 1;
                     continue;
-                }
-                if processed_rpcs >= self.config.max_deletes_per_sweep {
-                    break;
                 }
 
                 // Defense-in-depth: if the shard is actively assigned to `target_replica` in the
@@ -320,6 +333,13 @@ impl OrphanShardGc {
                     fabric.prune_retired_slab(slab_id);
                 }
             }
+            *cursor = if page_len < MAX_PENDING_DELETE_SCAN_LIMIT
+                && report.inspected == page_len as u64
+            {
+                None
+            } else {
+                last_examined
+            };
             Ok(report)
         })
     }

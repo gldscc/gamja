@@ -1,9 +1,10 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 use crate::{
-    ApprovalApplyPort, BlockTransport, Clock, DEFAULT_ORPHAN_DELETE_GRACE_MS, OrphanShardGc,
-    OrphanShardGcConfig, QuorumConfig, QuorumCoordinator, QuorumPeer, ReplState, SelfHealer,
-    SlabConfig, SlabFabric,
+    ApprovalApplyPort, BlockTransport, Clock, DEFAULT_ORPHAN_DELETE_GRACE_MS, OrphanReason,
+    OrphanShardGc, OrphanShardGcConfig, PendingShardDelete, QuorumConfig, QuorumCoordinator,
+    QuorumPeer, ReplState, SelfHealer, SlabConfig, SlabFabric,
     slab::ShardTransport,
+    state::MAX_PENDING_DELETE_SCAN_LIMIT,
     test_support::{
         ManualClock, create_store, dummy_batch, grp_id, make_target, memory_log, pattern_bytes,
         rep_id,
@@ -513,5 +514,94 @@ fn wave17b_orphan_gc_prunes_retired_slabs_to_zero_after_physical_deletion() -> R
     assert_eq!(fabric.retired_slab_count(), 0);
     assert_eq!(orphan_gc.stats()?.pending_deletes, 0);
     assert_eq!(fabric.meta_wal_logged_slab_count(), 0);
+    Ok(())
+}
+
+#[test]
+fn orphan_delete_sweeps_advance_past_failed_attempts_and_full_deferred_pages() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = create_store(
+        dir.path(),
+        "pending-delete.img",
+        32 << 20,
+        Limits::default(),
+    )?;
+    let state = Arc::new(ReplState::new(store));
+    let (local, _) = open_embedded_cluster_transport(dir.path(), 4)?;
+    let targets = (1..=4)
+        .map(|i| make_target(i, &format!("rack-{i}")))
+        .collect();
+    let config = SlabConfig::new(targets);
+    let fabric = SlabFabric::new(
+        config.clone(),
+        Arc::clone(&local) as Arc<dyn ShardTransport>,
+    )?;
+    let gc = OrphanShardGc::new(
+        Arc::clone(&state),
+        OrphanShardGcConfig {
+            max_deletes_per_sweep: 1,
+            ..Default::default()
+        },
+    )?;
+
+    let now_ms = 5;
+    let mut entries = Vec::new();
+    let page_size = MAX_PENDING_DELETE_SCAN_LIMIT as u64;
+    for slab in 1..=page_size + 4 {
+        let (replica, grace_until_ms) = match slab {
+            1 | 2 => (1, now_ms),
+            slab if slab <= page_size + 2 => (2, now_ms + 1),
+            slab if slab == page_size + 3 => (3, now_ms),
+            _ => (4, now_ms),
+        };
+        entries.push(PendingShardDelete {
+            slab_id: SlabId(slab),
+            shard_index: 0,
+            target_replica: rep_id(replica),
+            enqueued_at_ms: 0,
+            grace_until_ms,
+            reason: OrphanReason::StripeRetired,
+        });
+    }
+    for batch in entries.chunks(256) {
+        state.enqueue_pending_shard_deletes(batch)?;
+    }
+    assert!(local.fence_disk(rep_id(1), "test delete failure"));
+
+    for _ in 0..2 {
+        let sweep = gc.sweep_pending_deletes(&fabric, now_ms)?;
+        assert_eq!((sweep.retryable_failures, sweep.deleted), (1, 0));
+    }
+    let deferred = gc.sweep_pending_deletes(&fabric, now_ms)?;
+    assert_eq!(
+        (
+            deferred.inspected,
+            deferred.deferred_grace,
+            deferred.deleted
+        ),
+        (page_size, page_size, 0)
+    );
+
+    for _ in 0..2 {
+        let sweep = gc.sweep_pending_deletes(&fabric, now_ms)?;
+        assert_eq!((sweep.inspected, sweep.deleted), (1, 1));
+    }
+    let wrapped = gc.sweep_pending_deletes(&fabric, now_ms)?;
+    assert_eq!((wrapped.inspected, wrapped.retryable_failures), (1, 1));
+    assert_eq!(state.count_pending_shard_deletes()?, page_size + 2);
+    assert_eq!(state.list_pending_shard_deletes(2)?, entries[..2]);
+
+    drop(fabric);
+    drop(local);
+    let (local, _) = open_embedded_cluster_transport(dir.path(), 4)?;
+    let fabric = SlabFabric::new(config, local)?;
+    let gc = OrphanShardGc::new(Arc::clone(&state), OrphanShardGcConfig::default())?;
+    let recovered = gc.sweep_pending_deletes(&fabric, now_ms)?;
+    assert_eq!((recovered.deleted, recovered.retryable_failures), (2, 0));
+    assert_eq!(state.count_pending_shard_deletes()?, page_size);
+    assert_eq!(
+        state.list_pending_shard_deletes(MAX_PENDING_DELETE_SCAN_LIMIT)?,
+        entries[2..entries.len() - 2]
+    );
     Ok(())
 }

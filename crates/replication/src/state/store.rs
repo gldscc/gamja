@@ -239,15 +239,17 @@ impl ReplState {
     /// List up to `limit` pending shard deletions in lexicographic order.
     pub fn list_pending_shard_deletes(&self, limit: usize) -> Result<Vec<PendingShardDelete>> {
         Ok(self
-            .list_shard_deletes(limit)?
+            .list_shard_deletes(None, limit)?
             .into_iter()
             .map(|(entry, _)| entry)
             .collect())
     }
 
-    /// List up to `limit` pending shard deletions along with their recorded payload byte sizes.
+    /// List up to `limit` pending shard deletions strictly after the given entry's key,
+    /// or from the start of the queue when no entry is given.
     pub(crate) fn list_shard_deletes(
         &self,
+        after: Option<PendingShardDelete>,
         limit: usize,
     ) -> Result<Vec<(PendingShardDelete, u64)>> {
         if limit == 0 {
@@ -255,7 +257,13 @@ impl ReplState {
         }
         let capped = limit.min(MAX_PENDING_DELETE_SCAN_LIMIT);
         let snap = self.store.snapshot()?;
-        let mut export = snap.export(Some(PENDING_SHARD_DELETE_PREFIX))?;
+        let after_key = after.map(|entry| {
+            pending_delete_key(entry.slab_id, entry.shard_index, entry.target_replica)
+        });
+        let start = after_key
+            .as_ref()
+            .map_or(PENDING_SHARD_DELETE_PREFIX, |key| key.as_slice());
+        let mut export = snap.export(Some(start))?;
         let mut out = Vec::new();
         while out.len() < capped {
             let Some(row) = export.next_row()? else {
