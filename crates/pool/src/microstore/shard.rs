@@ -247,7 +247,10 @@ impl MicroStoreShard {
 
     /// Construct the shard-scoped replication metadata state handle.
     pub fn repl_state(&self) -> replication::ReplState {
-        replication::ReplState::new(Arc::clone(&self.store))
+        replication::ReplState::with_durability(
+            Arc::clone(&self.store),
+            Arc::downgrade(&self.kv_durability()),
+        )
     }
 
     /// Open the shard-scoped replication catchup log.

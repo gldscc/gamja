@@ -184,6 +184,13 @@ impl ReplicationCluster {
         for coord in active {
             coord.shutdown();
         }
+        for (_, coord) in self
+            .engines
+            .microstore_router
+            .demote_all_shards_to_follower()
+        {
+            coord.shutdown();
+        }
         let retired = {
             let mut guard = self.role.retired_coordinators.lock();
             std::mem::take(&mut *guard)

@@ -19,13 +19,14 @@
 use super::{
     OrphanReason, PendingShardDelete, ReplState,
     slab::{LocalSlabShard, ShardTransport, SlabFabric},
-    state::MAX_PENDING_DELETE_SCAN_LIMIT,
+    state::{MAX_PENDING_DELETE_SCAN_LIMIT, PendingShardDeleteKey},
 };
 use contracts::{
     replication::{OrphanShardGcStats, ReplicaId},
     slab::{SlabId, SlabLoc},
 };
 use model::{Error, Result, io};
+use parking_lot::Mutex;
 use std::{
     collections::{BTreeMap, HashSet},
     sync::{
@@ -104,10 +105,18 @@ pub struct ReverseScrubReport {
     pub reclaimed_bytes: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct PendingDeleteSweepPass {
+    cursor: Option<PendingShardDeleteKey>,
+    pass_tail: Option<PendingShardDeleteKey>,
+}
+
 /// Grace-windowed Tier 2 orphan shard garbage collector and fail-closed reverse-scrubber.
 pub struct OrphanShardGc {
     state: Arc<ReplState>,
     config: OrphanShardGcConfig,
+    // Serializes pending-delete sweeps and bounds each pass to the tail key captured at pass start.
+    pending_delete_pass: Mutex<PendingDeleteSweepPass>,
     deleted_remote_shards_total: AtomicU64,
     deleted_local_orphans_total: AtomicU64,
     reclaimed_shard_bytes_total: AtomicU64,
@@ -120,6 +129,7 @@ impl OrphanShardGc {
         Ok(Self {
             state,
             config,
+            pending_delete_pass: Mutex::new(PendingDeleteSweepPass::default()),
             deleted_remote_shards_total: AtomicU64::new(0),
             deleted_local_orphans_total: AtomicU64::new(0),
             reclaimed_shard_bytes_total: AtomicU64::new(0),
@@ -242,29 +252,45 @@ impl OrphanShardGc {
         })
     }
 
-    /// Execute `ShardTransport::delete_shard` for every durable pending delete entry whose grace
-    /// window has elapsed (`now_ms >= grace_until_ms`).
+    /// Sweep a bounded page of pending shard deletes, resuming after the last examined entry.
+    /// Only entries whose grace window has elapsed are eligible for deletion.
     pub fn sweep_pending_deletes(
         &self,
         fabric: &SlabFabric,
         now_ms: u64,
     ) -> Result<SweepPendingDeletesReport> {
         io::with_class(io::Class::Background, || {
+            let mut pass = self.pending_delete_pass.lock();
             let mut report = SweepPendingDeletesReport::default();
-            let pending = self
-                .state
-                .list_shard_deletes(MAX_PENDING_DELETE_SCAN_LIMIT)?;
+            let mut page = self.state.list_shard_deletes_page(
+                pass.cursor,
+                pass.pass_tail,
+                MAX_PENDING_DELETE_SCAN_LIMIT,
+                pass.cursor.is_none(),
+            )?;
+            if page.entries.is_empty() && pass.cursor.is_some() {
+                *pass = PendingDeleteSweepPass::default();
+                page = self.state.list_shard_deletes_page(
+                    None,
+                    None,
+                    MAX_PENDING_DELETE_SCAN_LIMIT,
+                    true,
+                )?;
+            }
+            let page_len = page.entries.len();
+            let mut last_examined = None;
             let mut processed_rpcs = 0usize;
             let mut touched_slabs: HashSet<SlabId> = HashSet::new();
 
-            for (entry, shard_bytes) in pending {
+            for (entry, shard_bytes) in page.entries {
+                if processed_rpcs >= self.config.max_deletes_per_sweep {
+                    break;
+                }
+                last_examined = Some(PendingShardDeleteKey::from(entry));
                 report.inspected += 1;
                 if now_ms < entry.grace_until_ms {
                     report.deferred_grace += 1;
                     continue;
-                }
-                if processed_rpcs >= self.config.max_deletes_per_sweep {
-                    break;
                 }
 
                 // Defense-in-depth: if the shard is actively assigned to `target_replica` in the
@@ -320,6 +346,15 @@ impl OrphanShardGc {
                     fabric.prune_retired_slab(slab_id);
                 }
             }
+            let finished_pass = page.reached_pass_end && report.inspected == page_len as u64;
+            *pass = if finished_pass {
+                PendingDeleteSweepPass::default()
+            } else {
+                PendingDeleteSweepPass {
+                    cursor: last_examined,
+                    pass_tail: page.pass_tail,
+                }
+            };
             Ok(report)
         })
     }

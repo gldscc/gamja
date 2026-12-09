@@ -10,6 +10,7 @@ mod store;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use store::PendingShardDeleteKey;
 pub use store::ReplState;
 
 use contracts::{
@@ -20,7 +21,20 @@ use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 
 pub const META_KEY: &[u8] = b"\x80repl/meta/v1";
-pub const PENDING_SHARD_DELETE_PREFIX: &[u8] = b"\x80repl/pending-shard-delete/v1/";
+pub const PENDING_SHARD_DELETE_PREFIX: &[u8] = contracts::storage::PENDING_SHARD_DELETE_KEY_PREFIX;
+/// Exclusive upper bound for [`PENDING_SHARD_DELETE_PREFIX`] (`b'/' + 1 == b'0'`).
+pub(super) const PENDING_SHARD_DELETE_PREFIX_END: &[u8] = b"\x80repl/pending-shard-delete/v10";
+
+const _: () = {
+    assert!(PENDING_SHARD_DELETE_PREFIX.len() == PENDING_SHARD_DELETE_PREFIX_END.len());
+    let last = PENDING_SHARD_DELETE_PREFIX.len() - 1;
+    let mut i = 0;
+    while i < last {
+        assert!(PENDING_SHARD_DELETE_PREFIX[i] == PENDING_SHARD_DELETE_PREFIX_END[i]);
+        i += 1;
+    }
+    assert!(PENDING_SHARD_DELETE_PREFIX[last] + 1 == PENDING_SHARD_DELETE_PREFIX_END[last]);
+};
 pub const META_CODEC_MAGIC: &[u8; 4] = &model::binary::Magic::ReplicationMeta.as_4();
 pub const META_BINARY_BYTES: usize =
     4 + 2 + 16 + 16 + 8 + 8 + 8 + 16 + model::binary::BLAKE3_TRAILER_LEN;
@@ -32,7 +46,8 @@ pub const MAX_PENDING_DELETE_BYTES: usize = 4 * 1024;
 pub const MAX_PENDING_DELETE_SCAN_LIMIT: usize = 4096;
 
 pub(super) const PENDING_DELETE_CODEC_VERSION: u16 = 2;
-pub(super) const PENDING_DELETE_KEY_BYTES: usize = PENDING_SHARD_DELETE_PREFIX.len() + 8 + 1 + 16;
+pub(super) const PENDING_DELETE_KEY_BYTES: usize =
+    contracts::storage::PENDING_SHARD_DELETE_KEY_BYTES;
 
 /// Reason an obsolete Tier 2 slab shard was queued for grace-windowed deletion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
