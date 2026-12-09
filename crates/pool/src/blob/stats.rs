@@ -3,10 +3,17 @@ use super::{
     format::{self, Block, SharedManifest, Stage, StageKind},
     keys,
 };
-use contracts::slab::ContentId;
 use model::{DatasetId, Error, OperationCursor, OperationId, PreparedReceipt, Result};
-use std::{collections::HashSet, mem::size_of, ops::Deref};
-use volume::budget::MemoryLease;
+use std::{mem::size_of, ops::Deref};
+use volume::{Export, Snapshot, budget::MemoryLease};
+
+mod chunks;
+use chunks::ChunkWindow;
+
+#[cfg(test)]
+mod tests;
+
+const CHECK_ROWS: u64 = 256;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NativeBlobStats {
@@ -60,83 +67,15 @@ impl NativeBlob {
         mut check: impl FnMut() -> Result<()>,
     ) -> Result<NativeBlobStats> {
         let _active = self.enter()?;
+        // Block decoding retains at most one Manifest block at a time.
         let _memory = self.inner.store.reserve_memory(4096)?;
-        let mut export = self.inner.store.export(Some(keys::PREFIX))?;
-        let mut stats = NativeBlobStats {
-            generation: export.generation(),
-            ..NativeBlobStats::default()
-        };
-        let mut rows = 0u64;
-        let mut seen_chunks: HashSet<ContentId> = HashSet::new();
-        while let Some(row) = export.next_row()? {
-            let Some(rest) = row.key().strip_prefix(keys::PREFIX) else {
-                break;
-            };
-            let Some(kind) = rest.first() else {
-                return Err(Error::corruption("empty native Blob key"));
-            };
-            if rows.is_multiple_of(256) {
-                check()?;
-            }
-            rows += 1;
-            stats.metadata_record_bytes = stats
-                .metadata_record_bytes
-                .checked_add((row.key().len() + row.value().len()) as u64)
-                .ok_or_else(|| Error::corruption("metadata size overflow"))?;
-            match *kind {
-                keys::STAGE => {
-                    keys::decode_stage(row.key())?;
-                    match Stage::decode(row.value())?.kind {
-                        StageKind::Pending => stats.pending_operations += 1,
-                        StageKind::Prepared => stats.prepared_operations += 1,
-                        StageKind::Committed => stats.committed_operations += 1,
-                        StageKind::Aborted => stats.aborted_operations += 1,
-                    }
-                }
-                keys::MANIFEST => {
-                    stats.manifest_blocks += 1;
-                    let block = Block::decode(row.value())?;
-                    stats.manifest_references += block.ptrs.len() as u64;
-                    for ptr in &block.ptrs {
-                        if seen_chunks.insert(ptr.content_id) {
-                            stats.unique_chunks += 1;
-                            stats.logical_chunk_bytes = stats
-                                .logical_chunk_bytes
-                                .checked_add(u64::from(ptr.raw_len))
-                                .ok_or_else(|| {
-                                    Error::corruption("native logical byte count overflow")
-                                })?;
-                            stats.stored_chunk_bytes = stats
-                                .stored_chunk_bytes
-                                .checked_add(u64::from(ptr.stored_len))
-                                .ok_or_else(|| {
-                                    Error::corruption("native stored byte count overflow")
-                                })?;
-                        }
-                        stats.referenced_logical_bytes = stats
-                            .referenced_logical_bytes
-                            .checked_add(u64::from(ptr.raw_len))
-                            .ok_or_else(|| Error::corruption("reference size overflow"))?;
-                    }
-                }
-                keys::SHARED_MANIFEST => {
-                    keys::decode_shared_manifest_key(row.key())?;
-                    SharedManifest::decode(row.value())?;
-                }
-                b'o' => {
-                    if row.value().len() != 16 {
-                        return Err(Error::corruption("invalid native operation counter"));
-                    }
-                }
-                b'v' => {
-                    if row.key() != keys::schema() || row.value() != format::SCHEMA {
-                        return Err(Error::corruption("native Blob schema changed"));
-                    }
-                }
-                _ => return Err(Error::corruption("unknown native Blob record kind")),
-            }
+        let snapshot = self.inner.store.snapshot()?;
+        let mut chunks = ChunkWindow::new(&snapshot)?;
+        let mut stats = scan_records(&snapshot, &mut chunks, &mut check)?;
+        while chunks.add_totals(&mut stats)? {
+            scan_manifest_chunks(&snapshot, &mut chunks, &mut check)?;
         }
-        stats.space = export.snapshot().space_stats()?;
+        stats.space = snapshot.space_stats()?;
         Ok(stats)
     }
     pub fn scan_stages(&self, after: Option<OperationCursor>, limit: usize) -> Result<StagePage> {
@@ -200,4 +139,96 @@ impl NativeBlob {
             _memory: memory,
         })
     }
+}
+
+fn scan_records(
+    snapshot: &Snapshot,
+    chunks: &mut ChunkWindow,
+    check: &mut impl FnMut() -> Result<()>,
+) -> Result<NativeBlobStats> {
+    let mut export = Export::from_snapshot(snapshot, Some(keys::PREFIX))?;
+    let mut stats = NativeBlobStats {
+        generation: export.generation(),
+        ..NativeBlobStats::default()
+    };
+    let mut rows = 0u64;
+    while let Some(row) = export.next_row()? {
+        let Some(rest) = row.key().strip_prefix(keys::PREFIX) else {
+            break;
+        };
+        let Some(kind) = rest.first() else {
+            return Err(Error::corruption("empty native Blob key"));
+        };
+        if rows.is_multiple_of(CHECK_ROWS) {
+            check()?;
+        }
+        rows += 1;
+        stats.metadata_record_bytes = stats
+            .metadata_record_bytes
+            .checked_add((row.key().len() + row.value().len()) as u64)
+            .ok_or_else(|| Error::corruption("metadata size overflow"))?;
+        match *kind {
+            keys::STAGE => {
+                keys::decode_stage(row.key())?;
+                match Stage::decode(row.value())?.kind {
+                    StageKind::Pending => stats.pending_operations += 1,
+                    StageKind::Prepared => stats.prepared_operations += 1,
+                    StageKind::Committed => stats.committed_operations += 1,
+                    StageKind::Aborted => stats.aborted_operations += 1,
+                }
+            }
+            keys::MANIFEST => {
+                stats.manifest_blocks += 1;
+                let block = Block::decode(row.value())?;
+                stats.manifest_references += block.ptrs.len() as u64;
+                chunks.extend(&block.ptrs);
+                for ptr in &block.ptrs {
+                    stats.referenced_logical_bytes = stats
+                        .referenced_logical_bytes
+                        .checked_add(u64::from(ptr.raw_len))
+                        .ok_or_else(|| Error::corruption("reference size overflow"))?;
+                }
+            }
+            keys::SHARED_MANIFEST => {
+                keys::decode_shared_manifest_key(row.key())?;
+                SharedManifest::decode(row.value())?;
+            }
+            b'o' => {
+                if row.value().len() != 16 {
+                    return Err(Error::corruption("invalid native operation counter"));
+                }
+            }
+            b'v' => {
+                if row.key() != keys::schema() || row.value() != format::SCHEMA {
+                    return Err(Error::corruption("native Blob schema changed"));
+                }
+            }
+            _ => return Err(Error::corruption("unknown native Blob record kind")),
+        }
+    }
+    Ok(stats)
+}
+
+fn scan_manifest_chunks(
+    snapshot: &Snapshot,
+    chunks: &mut ChunkWindow,
+    check: &mut impl FnMut() -> Result<()>,
+) -> Result<()> {
+    check()?;
+    let prefix = keys::kind_prefix(keys::MANIFEST);
+    // Manifest is the first kind in Blob key order. Reuse the same exclusive
+    // lower bound as the first pass, including any key equal to the kind prefix.
+    let mut export = Export::from_snapshot(snapshot, Some(keys::PREFIX))?;
+    let mut rows = 0u64;
+    while let Some(row) = export
+        .next_row()?
+        .filter(|row| row.key().starts_with(&prefix))
+    {
+        chunks.extend(&Block::decode(row.value())?.ptrs);
+        rows += 1;
+        if rows.is_multiple_of(CHECK_ROWS) {
+            check()?;
+        }
+    }
+    Ok(())
 }
