@@ -4,15 +4,19 @@
 //! discovery.
 
 mod config;
+mod delta_state;
 mod pinned_tls;
 mod pki_files;
 mod settings;
 mod strategy;
 
 #[cfg(test)]
+mod delta_state_tests;
+#[cfg(test)]
 mod tests;
 
 pub use config::{BootstrapConfig, BootstrapMode};
+pub use delta_state::ClusterMapState;
 pub use pinned_tls::{PinnedCaVerifier, parse_direct_agent_endpoint, pinned_tls_client_config};
 pub(crate) use pinned_tls::{parse_https_origin, pinned_https_post_json, resolve_first_addr};
 pub use pki_files::{PkiMaterial, write_pki_files_atomic};

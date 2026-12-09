@@ -148,6 +148,7 @@ impl ControllerClient {
                 http,
                 spiffe_uri,
                 timeout,
+                acked_descriptor: None,
             })),
         })
     }

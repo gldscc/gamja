@@ -22,6 +22,7 @@ use contracts::{
         WatchTopologyDeltaRequest, binary_codec, validate_node_id,
     },
     events::CloudEvent,
+    replication::ReplicaId,
 };
 use model::Result;
 use parking_lot::RwLock;
@@ -36,6 +37,9 @@ pub(super) struct ControllerClientInner {
     pub(super) http: HttpCtrlClient,
     pub(super) spiffe_uri: Option<String>,
     pub(super) timeout: Duration,
+    /// `(replica_id, descriptor_hash)` the controller last accepted; steady-state heartbeats
+    /// omit the static `NodeDescriptor` while it matches (cleared on error / `missing_descriptors`).
+    pub(super) acked_descriptor: Option<(ReplicaId, u64)>,
 }
 
 /// Thread-safe, multi-seed mTLS client for `gamja-controller:7443`.
@@ -56,20 +60,56 @@ impl ControllerClient {
         self.query_json("/v1/ctrl/discover", request, Some(extra))
     }
 
+    /// Send a single-node binary heartbeat, attaching the static `NodeDescriptor` only on first
+    /// registration, on descriptor change, or when the controller lists this replica in
+    /// `missing_descriptors` (e.g. after controller restart / leader failover).
     pub fn heartbeat(&self, request: &HeartbeatRequest) -> Result<HeartbeatReply> {
         request.validate()?;
-        let batch = binary::heartbeat_request_to_batch(request)?;
-        let reply = self.heartbeat_batch(&batch)?;
+        let replica_id = request.status.replica_id;
+        let mut batch = binary::heartbeat_request_to_batch(request)?;
+        let descriptor_hash = batch.entries[0].descriptor_hash;
+        let descriptor = batch.entries[0].descriptor.take();
+        if self.inner.read().acked_descriptor != Some((replica_id, descriptor_hash)) {
+            batch.entries[0].descriptor = descriptor.clone();
+        }
+        let mut reply = self.heartbeat_descriptor_batch(&batch)?;
+        if reply.missing_descriptors.contains(&replica_id) {
+            if batch.entries[0].descriptor.is_some() {
+                return Err(model::Error::Conflict(
+                    "controller rejected attached heartbeat NodeDescriptor".into(),
+                ));
+            }
+            batch.entries[0].descriptor = descriptor;
+            reply = self.heartbeat_descriptor_batch(&batch)?;
+            if reply.missing_descriptors.contains(&replica_id) {
+                self.inner.write().acked_descriptor = None;
+                return Err(model::Error::Conflict(
+                    "controller rejected attached heartbeat NodeDescriptor".into(),
+                ));
+            }
+        }
+        self.inner.write().acked_descriptor = Some((replica_id, descriptor_hash));
         let desired_state = reply
             .desired_states
             .iter()
-            .find(|d| d.replica_id == request.status.replica_id)
+            .find(|d| d.replica_id == replica_id)
             .map(|d| d.desired_state);
         Ok(HeartbeatReply {
             revision: reply.revision,
             server_time_ms: reply.server_time_ms,
             desired_state,
             domain_revisions: reply.domain_revisions,
+        })
+    }
+
+    /// Fail-closed wrapper: any transport error forgets the acked descriptor so the next
+    /// heartbeat re-attaches it.
+    fn heartbeat_descriptor_batch(
+        &self,
+        batch: &HeartbeatBatchRequest,
+    ) -> Result<HeartbeatBatchReply> {
+        self.heartbeat_batch(batch).inspect_err(|_| {
+            self.inner.write().acked_descriptor = None;
         })
     }
 

@@ -19,15 +19,16 @@ use crate::{
 use contracts::{
     agent::NodeState,
     containers::{Directory, Kind as ContainerKind},
-    controller::{
-        ClusterMapEpoch, HeartbeatReply, WatchTopologyDeltaReply, WatchTopologyDeltaRequest,
-    },
+    controller::{ClusterMapEpoch, HeartbeatReply, WatchTopologyDeltaReply},
 };
 use gateway_kit::{ShutdownSignal, TaskSupervisor};
 use model::{DatasetId, JitterSchedule, Result};
 use pki::now_ms;
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
-use transport::{ControllerClient, control::GroupPromotionResult, control::PromotionAuditRequest};
+use transport::{
+    ClusterMapState, ControllerClient, control::GroupPromotionResult,
+    control::PromotionAuditRequest,
+};
 
 pub(super) fn epoch_watch_loop(
     controller: ControllerClient,
@@ -37,16 +38,11 @@ pub(super) fn epoch_watch_loop(
     replication: Option<Arc<ReplicationCluster>>,
     signal: ShutdownSignal,
 ) {
-    let mut last_revision = 0u64;
+    let mut cluster_map = ClusterMapState::default();
     let mut last_handled_epoch = 0u64;
     let mut retry_schedule = JitterSchedule::new_default(Duration::from_millis(250));
     while !signal.is_stopped() {
-        let req = WatchTopologyDeltaRequest {
-            since_revision: last_revision,
-            wait_timeout_ms: 1_000,
-            max_delta_entries: None,
-            snapshot_cursor: None,
-        };
+        let req = cluster_map.watch_request(1_000);
         let Ok(reply) = controller.watch_topology_delta(&req) else {
             if !signal.wait_interval(retry_schedule.next_interval()) {
                 break;
@@ -56,18 +52,7 @@ pub(super) fn epoch_watch_loop(
         if signal.is_stopped() {
             break;
         }
-        let Some(epoch_map) = resolve_watch_reply(
-            reply,
-            &mut last_revision,
-            last_handled_epoch,
-            !slab_plane.fabric.unhealthy_replicas_snapshot().is_empty(),
-            || {
-                controller
-                    .tree_position(Some(admin.node_id()))
-                    .ok()
-                    .map(|tp| tp.cluster_map_epoch)
-            },
-        ) else {
+        let Some(epoch_map) = local_epoch_view(&mut cluster_map, reply, last_handled_epoch) else {
             continue;
         };
         tree_state.sync_from_epoch(&epoch_map);
@@ -299,34 +284,30 @@ pub(super) fn spawn_controller_loops(ctx: ControllerLoopContext<'_>) -> Result<(
     spawn_control_sync_and_heartbeat_workers(ctx, initial, interval)
 }
 
-/// Process one `WatchTopologyDeltaReply` for `epoch_watch_loop`.
-///
-/// - Rejects incomplete paged replies (`next_snapshot_cursor.is_some()`) without advancing
-///   `last_revision` or exposing a partial snapshot.
-/// - On a NOOP reply (`full_snapshot: None, delta: None`), still checks `reply.epoch > last_handled_epoch`
-///   so a transiently failed `tree_position` fetch is retried on subsequent NOOPs without waiting
-///   for a new Raft revision.
-fn resolve_watch_reply(
+/// Apply one watch reply to the local [`ClusterMapState`] and return a locally materialized
+/// `ClusterMapEpoch` when topology changed or an epoch is still unhandled (e.g. a promotion
+/// audit must be retried). `TreePosition` is then derived locally from this view, so failover
+/// never fetches `/v1/ctrl/tree-position` full snapshots. Gaps reset the state fail-closed and
+/// the next watch request performs a `since_revision = 0` full resync.
+fn local_epoch_view(
+    cluster_map: &mut ClusterMapState,
     reply: WatchTopologyDeltaReply,
-    last_revision: &mut u64,
     last_handled_epoch: u64,
-    has_unhealthy_replicas: bool,
-    fetch_epoch: impl FnOnce() -> Option<ClusterMapEpoch>,
 ) -> Option<ClusterMapEpoch> {
-    if reply.next_snapshot_cursor.is_some() {
-        return None;
+    match cluster_map.apply_watch_reply(reply) {
+        Ok(changed) if changed || cluster_map.cluster_epoch() > last_handled_epoch => {
+            Some(cluster_map.to_cluster_map_epoch())
+        }
+        Ok(_) => None,
+        Err(err) => {
+            model::log::warn(
+                "gamja-agent",
+                "cluster map watch gap; forcing full resync",
+                &[model::log::Field::display("error", &err)],
+            );
+            None
+        }
     }
-    *last_revision = reply.revision;
-    if let Some(full) = reply.full_snapshot {
-        return Some(full);
-    }
-    let needs_epoch = reply.epoch > last_handled_epoch
-        || reply.delta.as_ref().is_some_and(|delta| {
-            delta.requires_full_resync
-                || !delta.unavailable_replicas.is_empty()
-                || (!delta.upserted_agents.is_empty() && has_unhealthy_replicas)
-        });
-    if needs_epoch { fetch_epoch() } else { None }
 }
 
 #[cfg(test)]
@@ -337,115 +318,69 @@ mod tests {
         replication::ReplicaId,
     };
 
-    fn sample_epoch(revision: u64, epoch: u64) -> ClusterMapEpoch {
-        ClusterMapEpoch {
-            epoch,
+    fn reply(revision: u64, epoch: u64) -> WatchTopologyDeltaReply {
+        WatchTopologyDeltaReply {
             revision,
-            min_term: epoch,
-            agents: Vec::new(),
-            replica_groups: Vec::new(),
-            unavailable_replicas: Vec::new(),
+            epoch,
+            leader_id: ReplicaId([1; 16]),
+            leader_addr: "https://127.0.0.1:7443".into(),
+            delta: None,
+            full_snapshot: None,
+            next_snapshot_cursor: None,
+        }
+    }
+
+    fn snapshot(revision: u64, epoch: u64) -> WatchTopologyDeltaReply {
+        WatchTopologyDeltaReply {
+            full_snapshot: Some(ClusterMapEpoch {
+                epoch,
+                revision,
+                min_term: epoch,
+                agents: Vec::new(),
+                replica_groups: Vec::new(),
+                unavailable_replicas: Vec::new(),
+            }),
+            ..reply(revision, epoch)
         }
     }
 
     #[test]
-    fn noop_retries_unhandled_epoch_after_transient_fetch_failure_without_new_revision() {
-        let mut last_revision = 5;
-        let mut last_handled_epoch = 1;
-
-        // First: incremental delta advances revision to 10 and epoch to 2, but tree_position fails.
-        let delta_reply = WatchTopologyDeltaReply {
-            revision: 10,
-            epoch: 2,
-            leader_id: ReplicaId([1; 16]),
-            leader_addr: "https://127.0.0.1:7443".into(),
+    fn epoch_advance_is_materialized_locally_and_noop_retries_unhandled_epoch() {
+        let mut map = ClusterMapState::default();
+        let first = local_epoch_view(&mut map, snapshot(5, 1), 0).expect("initial snapshot");
+        assert_eq!((first.revision, first.epoch, first.min_term), (5, 1, 1));
+        let advance = WatchTopologyDeltaReply {
             delta: Some(TopologyDelta {
                 from_revision: 5,
                 to_revision: 10,
                 epoch: 2,
                 ..TopologyDelta::default()
             }),
-            full_snapshot: None,
-            next_snapshot_cursor: None,
+            ..reply(10, 2)
         };
-        let mut fetch_calls = 0usize;
-        let first = resolve_watch_reply(
-            delta_reply,
-            &mut last_revision,
-            last_handled_epoch,
-            false,
-            || {
-                fetch_calls += 1;
-                None
-            },
-        );
-        assert!(first.is_none());
-        assert_eq!(fetch_calls, 1);
-        assert_eq!(last_revision, 10);
-        assert_eq!(last_handled_epoch, 1);
-
-        // Next poll at same revision=10 returns a compact NOOP (delta=None, full_snapshot=None)
-        // still carrying epoch=2. Worker must retry tree_position without waiting for revision 11.
-        let noop_reply = WatchTopologyDeltaReply {
-            revision: 10,
-            epoch: 2,
-            leader_id: ReplicaId([1; 16]),
-            leader_addr: String::new(),
-            delta: None,
-            full_snapshot: None,
-            next_snapshot_cursor: None,
-        };
-        let retry = resolve_watch_reply(
-            noop_reply.clone(),
-            &mut last_revision,
-            last_handled_epoch,
-            false,
-            || {
-                fetch_calls += 1;
-                Some(sample_epoch(10, 2))
-            },
-        );
-        let map = retry.expect("NOOP with unhandled epoch must retry and succeed");
-        assert_eq!(map.epoch, 2);
-        assert_eq!(fetch_calls, 2);
-        last_handled_epoch = map.epoch;
-
-        // Once epoch 2 is handled, subsequent NOOPs at revision 10 / epoch 2 do not refetch.
-        let steady = resolve_watch_reply(
-            noop_reply,
-            &mut last_revision,
-            last_handled_epoch,
-            false,
-            || {
-                fetch_calls += 1;
-                Some(sample_epoch(10, 2))
-            },
-        );
-        assert!(steady.is_none());
-        assert_eq!(fetch_calls, 2);
+        let view = local_epoch_view(&mut map, advance, 1).expect("epoch advance");
+        assert_eq!((view.revision, view.epoch, view.min_term), (10, 2, 2));
+        // Unhandled epoch (e.g. failed promotion audit) is retried on NOOP without any RPC.
+        assert!(local_epoch_view(&mut map, reply(10, 2), 1).is_some());
+        assert!(local_epoch_view(&mut map, reply(10, 2), 2).is_none());
     }
 
     #[test]
-    fn partial_paged_resync_reply_is_not_exposed_and_does_not_advance_revision() {
-        let mut last_revision = 3;
+    fn gap_and_partial_pages_reset_to_full_resync_without_exposing_state() {
+        let mut map = ClusterMapState::default();
+        local_epoch_view(&mut map, snapshot(3, 1), 0).expect("initial snapshot");
         let partial = WatchTopologyDeltaReply {
-            revision: 12,
-            epoch: 2,
-            leader_id: ReplicaId([1; 16]),
-            leader_addr: "https://127.0.0.1:7443".into(),
-            delta: None,
-            full_snapshot: Some(sample_epoch(12, 2)),
             next_snapshot_cursor: Some(SnapshotResyncCursor {
                 snapshot_revision: 12,
                 agent_offset: 1,
                 group_offset: 0,
                 unavailable_offset: 0,
             }),
+            ..snapshot(12, 2)
         };
-        let out = resolve_watch_reply(partial, &mut last_revision, 1, false, || {
-            panic!("partial page must not trigger tree_position")
-        });
-        assert!(out.is_none());
-        assert_eq!(last_revision, 3);
+        assert!(local_epoch_view(&mut map, partial, 1).is_none());
+        assert_eq!(map.watch_request(1_000).since_revision, 3);
+        assert!(local_epoch_view(&mut map, reply(9, 1), 1).is_none());
+        assert_eq!(map.watch_request(1_000).since_revision, 0);
     }
 }
