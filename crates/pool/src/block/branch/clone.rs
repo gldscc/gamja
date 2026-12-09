@@ -169,7 +169,8 @@ impl BlockBranchVolume {
     pub fn read(&self, offset: u64, output: &mut [u8]) -> Result<()> {
         checked_end(self.bytes, offset, output.len())?;
         let scope = Scope::new(self.shard, self.volume)?;
-        let view = self.branch_store.store().snapshot()?;
+        let overlay = self.overlay.snapshot()?;
+        let view = overlay.store_snapshot();
         let mut cold = tier::ReadFrames::default();
         let first = offset / SECTOR_BYTES as u64;
         let limit = self.bytes / SECTOR_BYTES as u64;
@@ -181,10 +182,9 @@ impl BlockBranchVolume {
         {
             let sector_idx = first + index as u64;
             let key = scope.sector(sector_idx);
-            match self.overlay.get(&key)? {
-                Some(data) if data.len() == SECTOR_BYTES => sector.copy_from_slice(&data),
+            match overlay.get_bytes(&key)? {
                 Some(data) => cold.sector_with(
-                    &view,
+                    view,
                     tier::SectorRead {
                         slab: self.slab.as_ref(),
                         scope: &scope,
@@ -193,7 +193,7 @@ impl BlockBranchVolume {
                     },
                     &data,
                     sector,
-                    |frame_key| self.overlay.get(frame_key),
+                    |frame_key| Ok(overlay.get_bytes(frame_key)?.map(|bytes| bytes.to_vec())),
                 )?,
                 None => sector.fill(0),
             }

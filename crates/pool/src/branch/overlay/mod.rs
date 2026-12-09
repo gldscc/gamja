@@ -67,6 +67,10 @@ impl BranchOverlayView {
         self.inner.get(key)
     }
 
+    pub(crate) fn snapshot(&self) -> Result<branch::view::OverlaySnapshot<'_>> {
+        self.inner.snapshot()
+    }
+
     /// Merged prefix scan combining parent overlay chain + historical/base snapshot.
     pub fn scan_merged(
         &self,
