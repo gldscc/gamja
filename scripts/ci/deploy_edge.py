@@ -133,6 +133,28 @@ def check_helm_edge_data(render_helm_docs, bin_dir: Path):
         if "trusted_proxy" in gateway_cm.get(name, ""):
             raise SystemExit(f"Helm {name} must not trust proxy CIDRs (forwarded headers come only from PeerRole::Edge)")
     check_helm_edge_argv(bin_dir, docs)
+    mtls_np = by_id.get(("NetworkPolicy", "test-gamja-cluster-mtls-gateways"))
+    if mtls_np is None or mtls_np["spec"]["ingress"] != []:
+        raise SystemExit(f"Helm cluster-mtls-gateways without metrics must default-deny ingress, got {mtls_np}")
+    no_ingress_docs = render_helm_docs(
+        "--set", "networkPolicy.enabled=true",
+        "--set", "networkPolicy.metricsCIDRs[0]=10.240.99.0/24",
+        "--set", "table.enabled=true",
+        "--set", "sqs.enabled=true",
+        "--set", "function.enabled=true",
+        "--set", "function.internalGatewayAccess.enabled=false",
+        "--set", "rdb.enabled=true",
+    )
+    no_ing_by_id = {(d["kind"], d["metadata"]["name"]): d for d in no_ingress_docs}
+    no_ing_mtls = no_ing_by_id.get(("NetworkPolicy", "test-gamja-cluster-mtls-gateways"))
+    if no_ing_mtls is None:
+        raise SystemExit("Helm must render cluster-mtls-gateways even without ingress or internalGatewayAccess")
+    selected = set(no_ing_mtls["spec"]["podSelector"]["matchExpressions"][0]["values"])
+    if selected != {"gw-table", "gw-sqs", "gw-function", "gw-rdb"}:
+        raise SystemExit(f"Helm cluster-mtls-gateways must select all 4 enabled gateways, got {selected}")
+    expected_metrics = [{"from": [{"ipBlock": {"cidr": "10.240.99.0/24"}}], "ports": [{"port": 9090, "protocol": "TCP"}]}]
+    if no_ing_mtls["spec"]["ingress"] != expected_metrics:
+        raise SystemExit(f"Helm cluster-mtls-gateways with metricsCIDRs must allow only 9090, got {no_ing_mtls['spec']['ingress']}")
     print("Helm edge-data ingress routing (5 hosts -> edge-data, mTLS upstreams, no gateway CIDR trust, real-binary argv) verified.")
 
 

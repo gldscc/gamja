@@ -118,6 +118,57 @@ spec:
     {{- if not (or $hasHttp $hasMetrics) }}
     []
     {{- end }}
+{{- $clusterMtlsGateways := list }}
+{{- if .Values.table.enabled }}{{- $clusterMtlsGateways = append $clusterMtlsGateways "gw-table" }}{{- end }}
+{{- if .Values.sqs.enabled }}{{- $clusterMtlsGateways = append $clusterMtlsGateways "gw-sqs" }}{{- end }}
+{{- if .Values.function.enabled }}{{- $clusterMtlsGateways = append $clusterMtlsGateways "gw-function" }}{{- end }}
+{{- if .Values.rdb.enabled }}{{- $clusterMtlsGateways = append $clusterMtlsGateways "gw-rdb" }}{{- end }}
+{{- if gt (len $clusterMtlsGateways) 0 }}
+---
+# Base ingress isolation for cluster-mTLS gateways (gw-table / gw-sqs / gw-function / gw-rdb):
+# always selects every enabled gateway so default-deny holds even without Ingress/edge-data or
+# function.internalGatewayAccess, and allows Prometheus scrape (:9090) only from configured metrics sources.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fullname }}-cluster-mtls-gateways
+  labels:
+    {{- include "gamja.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "gamja.name" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+    matchExpressions:
+      - key: app.kubernetes.io/component
+        operator: In
+        values:
+          {{- range $clusterMtlsGateways }}
+          - {{ . }}
+          {{- end }}
+  policyTypes: [Ingress]
+  ingress:
+    {{- if $hasMetrics }}
+    - from:
+        {{- range .Values.networkPolicy.metricsCIDRs }}
+        - ipBlock: {cidr: {{ . | quote }}}
+        {{- end }}
+        {{- if or (ne .Values.networkPolicy.metricsNamespaceSelector nil) (ne .Values.networkPolicy.metricsPodSelector nil) }}
+        - {{- if ne .Values.networkPolicy.metricsNamespaceSelector nil }}
+          namespaceSelector:
+            {{- toYaml .Values.networkPolicy.metricsNamespaceSelector | nindent 12 }}
+          {{- end }}
+          {{- if ne .Values.networkPolicy.metricsPodSelector nil }}
+          podSelector:
+            {{- toYaml .Values.networkPolicy.metricsPodSelector | nindent 12 }}
+          {{- end }}
+        {{- end }}
+      ports:
+        - {port: 9090, protocol: TCP}
+    {{- else }}
+    []
+    {{- end }}
+{{- end }}
 {{- if .Values.console.enabled }}
 ---
 # Console strictly internal egress: 0 external internet/LLM egress (DNS + internal Gamja pods only).

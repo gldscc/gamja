@@ -559,6 +559,26 @@ def main():
     public_components = set(public_np["podSelector"]["matchExpressions"][0]["values"])
     assert public_components == {"console", "gw-s3", "gw-registry", "gw-webdav", "edge-data"}, public_components
     assert {p["port"] for p in public_np["ingress"][0]["ports"]} == {8080, 9000, 5000, 8081, 8443}
+    mtls_np = one(production, "NetworkPolicy", suffix="-cluster-mtls-gateways")["spec"]
+    mtls_components = set(mtls_np["podSelector"]["matchExpressions"][0]["values"])
+    assert mtls_components == {"gw-table", "gw-sqs", "gw-function", "gw-rdb"}, mtls_components
+    assert mtls_np["policyTypes"] == ["Ingress"]
+    assert mtls_np["ingress"] == [{
+        "from": [{"ipBlock": {"cidr": "10.240.99.0/24"}}],
+        "ports": [{"port": 9090, "protocol": "TCP"}],
+    }], mtls_np["ingress"]
+    no_ingress_mtls = render({
+        "networkPolicy": {"enabled": True},
+        "table": {"enabled": True},
+        "sqs": {"enabled": True},
+        "function": {"enabled": True, "internalGatewayAccess": {"enabled": False}},
+        "rdb": {"enabled": True},
+    })
+    no_ing_np = one(no_ingress_mtls, "NetworkPolicy", suffix="-cluster-mtls-gateways")["spec"]
+    assert set(no_ing_np["podSelector"]["matchExpressions"][0]["values"]) == {
+        "gw-table", "gw-sqs", "gw-function", "gw-rdb",
+    }, no_ing_np
+    assert no_ing_np["policyTypes"] == ["Ingress"] and no_ing_np["ingress"] == [], no_ing_np
     id_np = one(production, "NetworkPolicy", suffix="-id-vault")["spec"]
     id_egress_ports = {p["port"] for rule in id_np["egress"] for p in rule.get("ports", [])}
     assert {53, 443, 587, 465}.issubset(id_egress_ports)
