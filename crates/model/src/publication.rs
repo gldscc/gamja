@@ -61,6 +61,13 @@ pub fn encode_publication_result(object: &ObjectInfo) -> Result<Vec<u8>> {
             "invalid publication result key".into(),
         ));
     }
+    if matches!(&object.reference, ObjectReference::Blob(_))
+        && object.modified_unix_seconds.is_some()
+    {
+        return Err(Error::InvalidArgument(
+            "blob publication result cannot carry a modification timestamp".into(),
+        ));
+    }
     let mut bytes = Vec::with_capacity(256 + object.key.len() + object.application_metadata.len());
     bytes.push(1);
     bytes.extend(object.dataset_id.0.to_be_bytes());
@@ -154,7 +161,7 @@ pub fn decode_publication_result(bytes: &[u8]) -> Result<ObjectInfo> {
     };
     let modified = match cursor.read_u8()? {
         0 => None,
-        1 => Some(cursor.read_u64_be()?),
+        1 if matches!(&reference, ObjectReference::File(_)) => Some(cursor.read_u64_be()?),
         _ => return Err(corrupt()),
     };
     let length = cursor.read_u32_be()? as usize;
@@ -163,7 +170,7 @@ pub fn decode_publication_result(bytes: &[u8]) -> Result<ObjectInfo> {
     }
     let metadata = cursor.read_slice(length)?.to_vec();
     cursor.finish()?;
-    let mut object = match reference {
+    let object = match reference {
         ObjectReference::Blob(receipt) => ObjectInfo::from_blob(
             CommittedObject {
                 dataset_id,
@@ -183,7 +190,6 @@ pub fn decode_publication_result(bytes: &[u8]) -> Result<ObjectInfo> {
             modified,
         )?,
     };
-    object.modified_unix_seconds = modified;
     if object.version != version
         || object.size != size
         || object.content_hash != content_hash
@@ -197,6 +203,52 @@ pub fn decode_publication_result(bytes: &[u8]) -> Result<ObjectInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn blob_result() -> ObjectInfo {
+        ObjectInfo::from_blob(
+            CommittedObject {
+                dataset_id: DatasetId(7),
+                key: "dir/key".into(),
+                generation: 1,
+                receipt: PreparedReceipt {
+                    dataset_id: DatasetId(7),
+                    operation_id: OperationId(2),
+                    content_hash: ChunkId::from_bytes(b"body"),
+                    logical_bytes: 4,
+                },
+            },
+            b"attrs".to_vec(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn encode_rejects_blob_modification_timestamp() {
+        let mut object = blob_result();
+        object.modified_unix_seconds = Some(0);
+        assert!(matches!(
+            encode_publication_result(&object),
+            Err(Error::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn decode_rejects_blob_modification_timestamp() {
+        let object = blob_result();
+        let mut encoded = encode_publication_result(&object).unwrap();
+        assert_eq!(decode_publication_result(&encoded).unwrap(), object);
+
+        // Insert a timestamp before the metadata length, preserving the rest of the record.
+        let marker = encoded.len() - object.application_metadata.len() - size_of::<u32>() - 1;
+        assert_eq!(encoded[marker], 0);
+        encoded[marker] = 1;
+        encoded.splice(marker + 1..marker + 1, 123_u64.to_be_bytes());
+        assert!(matches!(
+            decode_publication_result(&encoded),
+            Err(Error::Corruption(_))
+        ));
+    }
+
     #[test]
     fn bounded_result_codec_and_request_identity() {
         let object = ObjectInfo::from_file(
