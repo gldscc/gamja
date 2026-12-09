@@ -351,7 +351,8 @@ where
         )
     }
 
-    /// Apply `GAMJA_CONTROLLER` / `GAMJA_AGENT` bootstrap override into `bootstrap` when present.
+    /// Apply `GAMJA_CONTROLLER` / `GAMJA_AGENT` bootstrap override into `bootstrap` when present,
+    /// then `GAMJA_CERT_DNS` / `GAMJA_CERT_IPS` leaf SAN overrides onto file-based settings.
     pub fn apply_bootstrap_settings(
         &self,
         bootstrap: &mut Option<BootstrapSettings>,
@@ -359,6 +360,14 @@ where
         if self.has_any(&[env::CONTROLLER, env::AGENT]) {
             let boot = BootstrapConfig::from_env_with(&self.get)?;
             *bootstrap = Some(BootstrapSettings::from(boot));
+        }
+        if let Some(boot) = bootstrap.as_mut() {
+            if let Some(raw) = (self.get)(env::CERT_DNS) {
+                boot.cert_dns = model::text::split_csv(&raw);
+            }
+            if let Some(raw) = (self.get)(env::CERT_IPS) {
+                boot.cert_ips = model::text::split_csv(&raw);
+            }
         }
         Ok(())
     }

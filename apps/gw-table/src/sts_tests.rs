@@ -277,6 +277,8 @@ async fn table_gateway_syncs_quarantine_for_sts_role_session_and_rejects_request
             node_id: None,
             agent_addr: Some(agent.address().to_string()),
             tls_dir: Some(client_tls_dir),
+            cert_dns: Vec::new(),
+            cert_ips: Vec::new(),
         }),
         ..TableGatewayConfig::default()
     };
