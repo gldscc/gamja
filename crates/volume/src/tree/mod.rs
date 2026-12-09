@@ -31,10 +31,29 @@ mod read;
 mod relocate;
 mod simd;
 
-use crate::{Address, Error, Result};
+use crate::{Address, Error, Result, page::PageRead};
 pub use batch::Mutation;
 pub(crate) use read::CURSOR_WORKING_BYTES;
 pub use read::Cursor;
+
+/// A resolved key with its value still in the tree's leaf representation.
+pub(crate) struct RowCandidate {
+    pub(crate) key: Vec<u8>,
+    value: node::Value,
+}
+
+impl RowCandidate {
+    pub(crate) fn value_len(&self) -> usize {
+        self.value.len()
+    }
+
+    pub(crate) fn materialize(
+        self,
+        reader: &(impl PageRead + ?Sized),
+    ) -> Result<(Vec<u8>, Vec<u8>)> {
+        Ok((self.key, self.value.into_vec(reader)?))
+    }
+}
 
 pub const MAX_DEPTH: usize = 64;
 pub const MAX_KEY_BYTES: usize = 8192;

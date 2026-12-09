@@ -1,5 +1,5 @@
 use super::{
-    MAX_SCAN, ScanPage, Tree,
+    MAX_SCAN, RowCandidate, ScanPage, Tree,
     node::{self, Child, Entry, Key, Node, Value},
     path::{self, Bounds, Frame, Seek},
     validate_key,
@@ -58,33 +58,39 @@ impl Cursor {
     pub fn next<R: PageRead + ?Sized>(&mut self, reader: &R) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
         self.next_where(reader, |_| true)
     }
-    pub(crate) fn next_where<R: PageRead + ?Sized>(
+    pub(crate) fn next_where(
         &mut self,
-        reader: &R,
-        mut include: impl FnMut(&[u8]) -> bool,
+        reader: &(impl PageRead + ?Sized),
+        include: impl FnMut(&[u8]) -> bool,
     ) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+        self.next_candidate_where(reader, include)?
+            .map(|row| row.materialize(reader))
+            .transpose()
+            .inspect_err(|_| self.finished = true)
+    }
+    pub(crate) fn next_candidate_where(
+        &mut self,
+        reader: &(impl PageRead + ?Sized),
+        mut include: impl FnMut(&[u8]) -> bool,
+    ) -> Result<Option<RowCandidate>> {
         let result = (|| {
-            while let Some(entry) = self.next_entry(reader)? {
-                match entry.key {
-                    Key::Inline(bytes) => {
-                        if include(bytes.as_slice()) {
-                            return Ok(Some((bytes.into_vec(), entry.value.into_vec(reader)?)));
-                        }
-                    }
+            while let Some(Entry { key, value }) = self.next_entry(reader)? {
+                let key = match key {
+                    Key::Inline(bytes) if include(bytes.as_slice()) => bytes.into_vec(),
+                    Key::Inline(_) => continue,
                     external => {
                         let key = external.read(reader)?;
-                        if include(&key) {
-                            return Ok(Some((key, entry.value.into_vec(reader)?)));
+                        if !include(&key) {
+                            continue;
                         }
+                        key
                     }
-                }
+                };
+                return Ok(Some(RowCandidate { key, value }));
             }
             Ok(None)
         })();
-        if result.is_err() {
-            self.finished = true;
-        }
-        result
+        result.inspect_err(|_| self.finished = true)
     }
     pub(crate) fn next_prefix_where<R: PageRead + ?Sized>(
         &mut self,
@@ -151,12 +157,11 @@ impl Cursor {
             if !key.starts_with(prefix) {
                 return Ok(true);
             }
-            let more = match &entry.value {
-                Value::Inline(bytes) => visit(key, bytes.len(), Some(bytes.as_slice()))?,
-                Value::External { length, .. } => visit(key, *length, None)?,
-                Value::Packed { .. } => visit(key, crate::PAGE_BYTES, None)?,
+            let inline = match &entry.value {
+                Value::Inline(bytes) => Some(bytes.as_slice()),
+                _ => None,
             };
-            if !more {
+            if !visit(key, entry.value.len(), inline)? {
                 return Ok(false);
             }
         }
