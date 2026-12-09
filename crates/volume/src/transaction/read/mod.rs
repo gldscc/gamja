@@ -14,6 +14,7 @@ use crate::{
     tree::{self, Tree, filter::PrefixFilter},
 };
 
+pub use batch::PhysicalRangeBatch;
 #[cfg(test)]
 pub(super) use batch::{BATCH_QUEUE_ENTRY_BYTES, MAX_BATCH_CHUNK_REQUESTS};
 pub(super) use scan::{

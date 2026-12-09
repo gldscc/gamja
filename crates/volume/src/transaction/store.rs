@@ -16,8 +16,8 @@ use crate::{
 
 use super::{
     Admission, CacheTelemetry, Export, Inner, JournalBackings, Kind, PaddedEpochShard, Permit,
-    PublishedView, ReadState, ReadViewRegistry, ReclaimState, Scan, SnapshotPinPolicy, Value,
-    cache, delta_overlay, fenced, read, reserve_working,
+    PhysicalRangeBatch, PublishedView, ReadState, ReadViewRegistry, ReclaimState, Scan,
+    SnapshotPinPolicy, Value, cache, delta_overlay, fenced, read, reserve_working,
 };
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -384,7 +384,10 @@ impl Store {
         self.snapshot()?.read_bytes_batch(requests)
     }
 
-    pub fn read_physical_ranges_batch(&self, ranges: &[(Address, u32)]) -> Result<Vec<Vec<u8>>> {
+    pub fn read_physical_ranges_batch(
+        &self,
+        ranges: &[(Address, u32)],
+    ) -> Result<PhysicalRangeBatch> {
         self.snapshot()?.read_physical_ranges_batch(ranges)
     }
 

@@ -1,5 +1,10 @@
+use std::{fmt, ops::Deref};
+
 use super::{ALLOCATION_OVERHEAD, Snapshot};
-use crate::{Address, Error, PAGE_BYTES, Result, budget::Class};
+use crate::{
+    Address, Error, PAGE_BYTES, Result,
+    budget::{Class, Lease},
+};
 
 /// Conservative per-buffer heap allocator metadata and alignment overhead
 /// for non-empty `Vec<u8>` buffers constructed by `read_physical_ranges_batch`.
@@ -23,15 +28,43 @@ const BATCH_CHUNK_REQUEST_OVERHEAD: usize =
 pub(in crate::transaction) const MAX_BATCH_CHUNK_REQUESTS: usize =
     crate::device::direct_io::MAX_BATCH_OPS * 4;
 
+/// Owned physical range buffers in request order, charged to the Store until dropped.
+pub struct PhysicalRangeBatch {
+    outputs: Vec<Vec<u8>>,
+    _lease: Lease,
+}
+
+impl Deref for PhysicalRangeBatch {
+    type Target = [Vec<u8>];
+
+    fn deref(&self) -> &Self::Target {
+        &self.outputs
+    }
+}
+
+impl fmt::Debug for PhysicalRangeBatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PhysicalRangeBatch")
+            .field("ranges", &self.outputs.len())
+            .finish()
+    }
+}
+
 impl Snapshot {
     pub fn read_batch_into(&self, requests: &mut [(Address, &mut [u8])]) -> Result<()> {
         self.read_bytes_batch(requests)
     }
 
-    pub fn read_physical_ranges_batch(&self, ranges: &[(Address, u32)]) -> Result<Vec<Vec<u8>>> {
+    pub fn read_physical_ranges_batch(
+        &self,
+        ranges: &[(Address, u32)],
+    ) -> Result<PhysicalRangeBatch> {
         self.check_pin()?;
         if ranges.is_empty() {
-            return Ok(Vec::new());
+            return Ok(PhysicalRangeBatch {
+                outputs: Vec::new(),
+                _lease: self.inner.reserve(0, Class::General)?,
+            });
         }
         let limits = self.inner.budget.limits();
         let mut total_bytes = 0usize;
@@ -60,19 +93,24 @@ impl Snapshot {
         let working_charge = total_bytes
             .checked_add(ALLOCATION_OVERHEAD)
             .ok_or_else(crate::budget::exhausted)?;
-        let _lease = self.inner.reserve(working_charge, Class::General)?;
+        let mut lease = self.inner.reserve(working_charge, Class::General)?;
         let mut outputs: Vec<Vec<u8>> = Vec::with_capacity(ranges.len());
         for &(_, len) in ranges {
             outputs.push(vec![0u8; len as usize]);
         }
-        {
+        let request_bytes = {
             let mut reqs: Vec<(Address, &mut [u8])> = Vec::with_capacity(ranges.len());
             for (&(addr, _), buf) in ranges.iter().zip(outputs.iter_mut()) {
                 reqs.push((addr, buf.as_mut_slice()));
             }
             self.read_bytes_batch(&mut reqs)?;
-        }
-        Ok(outputs)
+            std::mem::size_of_val(reqs.as_slice())
+        };
+        lease.resize(working_charge - request_bytes)?;
+        Ok(PhysicalRangeBatch {
+            outputs,
+            _lease: lease,
+        })
     }
 
     pub fn read_bytes_batch(&self, requests: &mut [(Address, &mut [u8])]) -> Result<()> {

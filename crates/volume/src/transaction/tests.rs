@@ -428,6 +428,53 @@ fn snapshot_read_bytes_batch_handles_aligned_unaligned_multichunk_and_bounds() -
 }
 
 #[test]
+fn physical_range_batches_hold_budget_until_dropped() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut limits = Limits::for_memory_budget(Limits::min_memory_bytes())?;
+    limits.cache_bytes = 0;
+    let store = create_store(dir.path(), "retained-batches.img", 32 << 20, limits);
+    let payload = vec![0xA5; 128 * 1024];
+    let address = store.transaction(|tx| tx.append_bytes(&payload))?;
+    let ranges = [(address, payload.len() as u32); 4];
+    let batch_bytes = payload.len() * ranges.len();
+    let snap = store.snapshot()?;
+    let baseline = store.budget_stats().used_bytes;
+
+    let first = store.read_physical_ranges_batch(&ranges)?;
+    assert_eq!(first.len(), ranges.len());
+    assert!(first.iter().all(|output| output == &payload));
+    let retained_bytes = store.budget_stats().used_bytes - baseline;
+    assert!(retained_bytes >= batch_bytes);
+
+    let mut batches = vec![first];
+    // More than this many live payloads cannot fit, even before metadata and scratch.
+    let max_batches = store.limits().memory_bytes / batch_bytes;
+    loop {
+        match snap.read_physical_ranges_batch(&ranges) {
+            Ok(batch) => {
+                batches.push(batch);
+                assert!(batches.len() <= max_batches, "live batches exceeded budget");
+            }
+            Err(Error::ResourceExhausted(_)) => break,
+            Err(err) => return Err(err),
+        }
+    }
+    assert!(batches.len() >= 2);
+    assert_eq!(
+        store.budget_stats().used_bytes,
+        baseline + batches.len() * retained_bytes
+    );
+
+    drop(batches.pop());
+    let retried = snap.read_physical_ranges_batch(&ranges)?;
+    assert_eq!(retried[0], payload);
+    drop(retried);
+    drop(batches);
+    assert_eq!(store.budget_stats().used_bytes, baseline);
+    Ok(())
+}
+
+#[test]
 fn snapshot_batch_reads_bound_request_count_metadata_and_preserve_order() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut tight_limits = Limits::for_memory_budget(Limits::min_memory_bytes())?;
