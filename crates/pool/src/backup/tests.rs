@@ -453,94 +453,104 @@ fn restore_pitr_preflights_all_objects_before_delivering_any_output() -> Result<
     Ok(())
 }
 
+fn one_object(version: u64, payload: &[u8]) -> [Result<BackupObjectInput<io::Cursor<Vec<u8>>>>; 1] {
+    [Ok(BackupObjectInput::from_bytes(
+        1,
+        "k",
+        version,
+        payload.to_vec(),
+    ))]
+}
+
+fn restore_payload(
+    engine: &IncrementalBackupEngine,
+    target: PitrTarget,
+) -> Result<(String, Vec<u8>)> {
+    let mut payload = Vec::new();
+    let restored = engine.restore_pitr(target, |_meta, stream| {
+        payload.clear();
+        stream.write_to(&mut payload)?;
+        Ok(())
+    })?;
+    Ok((restored.snapshot_id, payload))
+}
+
 #[test]
-fn reserved_staging_prefix_is_rejected_and_valid_snapshots_resolve_by_timestamp() -> Result<()> {
+fn published_staging_like_ids_survive_staging_cleanup_and_stay_recoverable() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let engine = IncrementalBackupEngine::open(dir.path(), 1024)?;
 
-    for reserved in [".tmp-", ".tmp-user-snapshot", ".tmp-a"] {
-        let create_res = engine.create_backup(
-            reserved,
+    // Completed backups in the previous layout: published under `snapshots/<id>` with IDs that
+    // the old in-namespace staging path (`snapshots/.tmp-<id>`) aliased, including a mixed-case
+    // alias that collides on case-insensitive filesystems.
+    let legacy_ids = [(".tmp-existing", "existing"), (".TMP-mixed", "mixed")];
+    for (n, (legacy, _)) in (1u64..).zip(legacy_ids) {
+        engine.create_backup(legacy, None, n * 1_000, one_object(n, legacy.as_bytes()))?;
+    }
+    // Abandoned legacy staging leftovers: one with no manifest, one with a manifest naming its
+    // unprefixed target ID (crash after manifest write, before publish rename).
+    fs::create_dir_all(engine.snapshot_dir(".tmp-orphan"))?;
+    let stale = engine.snapshot_dir(".tmp-stale");
+    fs::create_dir_all(&stale)?;
+    fs::copy(
+        engine.snapshot_dir(".tmp-existing").join("manifest.json"),
+        stale.join("manifest.json"),
+    )?;
+
+    // Backups named after the aliased IDs (staging + retry after a failed attempt) must never
+    // delete the published legacy directories.
+    for (n, (legacy, plain)) in (10u64..).zip(legacy_ids) {
+        let failed = engine.create_backup(
+            plain,
             None,
-            1_000,
-            [Ok(BackupObjectInput::from_bytes(
-                1,
-                "k",
-                1,
-                b"payload".to_vec(),
-            ))],
+            n * 1_000,
+            [Err::<BackupObjectInput<io::Cursor<Vec<u8>>>, _>(
+                Error::conflict("injected"),
+            )],
         );
-        assert!(
-            matches!(create_res, Err(Error::InvalidArgument(_))),
-            "create_backup must reject reserved staging prefix '{reserved}'"
-        );
-        assert!(
-            !engine.snapshot_dir(reserved).exists(),
-            "rejected snapshot '{reserved}' must not create a directory"
-        );
-        assert!(
-            matches!(
-                engine.verify_backup(reserved),
-                Err(Error::InvalidArgument(_))
-            ),
-            "verify_backup must reject reserved staging prefix '{reserved}'"
-        );
-        assert!(
-            matches!(
-                engine.restore_pitr(PitrTarget::SnapshotId(reserved.into()), |_, _| Ok(())),
-                Err(Error::InvalidArgument(_))
-            ),
-            "restore_pitr must reject reserved staging prefix '{reserved}'"
-        );
+        assert!(failed.is_err());
+        assert!(!engine.snapshot_dir(plain).exists());
+        engine.create_backup(
+            plain,
+            Some(legacy),
+            n * 1_000,
+            one_object(n, plain.as_bytes()),
+        )?;
+        assert!(engine.snapshot_dir(legacy).join("manifest.json").is_file());
+        assert!(!dir.path().join("staging").join(plain).exists());
     }
 
-    // Valid published snapshots—including non-reserved dot/tmp-like IDs—must succeed and
-    // remain eligible for PITR timestamp resolution even when an unfinished staging dir exists.
-    engine.create_backup(
-        "snap-1",
-        None,
-        1_000,
-        [Ok(BackupObjectInput::from_bytes(1, "k", 1, b"v1".to_vec()))],
+    for (legacy, plain) in legacy_ids {
+        assert_eq!(engine.verify_backup(legacy)?.verified_snapshots, 1);
+        assert_eq!(engine.verify_backup(plain)?.verified_snapshots, 2);
+        assert_eq!(
+            restore_payload(&engine, PitrTarget::SnapshotId(legacy.into()))?,
+            (legacy.to_owned(), legacy.as_bytes().to_vec())
+        );
+        assert_eq!(
+            restore_payload(&engine, PitrTarget::SnapshotId(plain.into()))?,
+            (plain.to_owned(), plain.as_bytes().to_vec())
+        );
+    }
+    // Incremental base access for a published `.tmp-*` backup.
+    let delta = engine.create_backup(
+        "after-legacy",
+        Some(".tmp-existing"),
+        20_000,
+        one_object(1, b".tmp-existing"),
     )?;
-    assert!(
-        matches!(
-            engine.create_backup(
-                "snap-bad-base",
-                Some(".tmp-base"),
-                1_500,
-                [Ok(BackupObjectInput::from_bytes(1, "k", 2, b"v2".to_vec()))],
-            ),
-            Err(Error::InvalidArgument(_))
-        ),
-        "create_backup must reject reserved staging prefix in base_snapshot_id"
+    assert_eq!(delta.copied_chunk_count, 0);
+    assert_eq!(engine.verify_backup("after-legacy")?.verified_snapshots, 2);
+
+    // Timestamp resolution sees published `.tmp-*` backups and skips legacy leftovers.
+    assert_eq!(
+        restore_payload(&engine, PitrTarget::TimestampMs(1_500))?,
+        (".tmp-existing".to_owned(), b".tmp-existing".to_vec())
     );
-    engine.create_backup(
-        ".tmp_valid",
-        Some("snap-1"),
-        2_000,
-        [Ok(BackupObjectInput::from_bytes(1, "k", 2, b"v2".to_vec()))],
-    )?;
-
-    // Simulate an unfinished staging directory left behind on disk.
-    fs::create_dir_all(engine.snapshot_dir(".tmp-unfinished"))?;
-
-    let mut payload_t1 = Vec::new();
-    let r1 = engine.restore_pitr(PitrTarget::TimestampMs(1_500), |_meta, stream| {
-        payload_t1.clear();
-        stream.write_to(&mut payload_t1)?;
-        Ok(())
-    })?;
-    assert_eq!(r1.snapshot_id, "snap-1");
-    assert_eq!(payload_t1, b"v1");
-
-    let mut payload_t2 = Vec::new();
-    let r2 = engine.restore_pitr(PitrTarget::TimestampMs(2_500), |_meta, stream| {
-        payload_t2.clear();
-        stream.write_to(&mut payload_t2)?;
-        Ok(())
-    })?;
-    assert_eq!(r2.snapshot_id, ".tmp_valid");
-    assert_eq!(payload_t2, b"v2");
-
+    assert_eq!(
+        restore_payload(&engine, PitrTarget::TimestampMs(2_500))?.0,
+        ".TMP-mixed"
+    );
+    assert!(engine.snapshot_dir(".tmp-orphan").exists() && stale.exists());
     Ok(())
 }
