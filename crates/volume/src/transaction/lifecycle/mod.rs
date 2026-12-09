@@ -63,7 +63,7 @@ impl Store {
         }
     }
     /// A bounded typed mark on an idle Store. A concurrent terminal drain is never reopened.
-    /// A generation is swept at most once until an ordinary commit changes it again.
+    /// A completed sweep is memoized at its published generation. A timed-out mark can be retried.
     pub fn try_collect_segments(
         &self,
         mark_time: Duration,
@@ -93,10 +93,8 @@ impl Store {
         let deadline = Instant::now()
             .checked_add(mark_time)
             .ok_or(Error::InvalidArgument("mark deadline overflow".into()))?;
-        let expired = std::cell::Cell::new(false);
         let check = || {
             if Instant::now() >= deadline {
-                expired.set(true);
                 Err(Error::ResourceExhausted(
                     "capacity collection mark timed out".into(),
                 ))
@@ -116,7 +114,7 @@ impl Store {
                 &check,
             )
         }));
-        let (result, remember) = match attempt {
+        match attempt {
             Ok(Ok(stats)) => {
                 self.inner.clear_pending_free()?;
                 self.inner
@@ -125,30 +123,27 @@ impl Store {
                     .store(stats.free_segments, Ordering::Relaxed);
                 let _ = self.inner.rebuild_filter_if_dirty_deletes(&group);
                 self.inner.finish_online_commit(&group, Ok(()), None)?;
-                (Ok(Some(stats)), Some(stats.generation))
+                drop(group);
+                self.inner.lock_admission()?.last_capacity_sweep = Some(stats.generation);
+                Ok(Some(stats))
             }
             Ok(Err(error @ Error::ResourceExhausted(_)))
                 if !group.is_fenced() && group.generation() == generation =>
             {
                 // Scratch writes never selected a new free bank. The original view is valid.
                 self.inner.finish_online_commit(&group, Ok(()), None)?;
-                (Err(error), expired.get().then_some(generation))
+                Err(error)
             }
             Ok(Err(error)) => {
                 self.inner.fenced.store(true, Ordering::Release);
-                (Err(error), None)
+                Err(error)
             }
             Err(payload) => {
                 self.inner.fenced.store(true, Ordering::Release);
                 drop(group);
                 resume_unwind(payload)
             }
-        };
-        if let Some(generation) = remember {
-            drop(group);
-            self.inner.lock_admission()?.last_capacity_sweep = Some(generation);
         }
-        result
     }
 
     /// Trusted geometry maintenance only, after a successful drain. Never reclaims/reuses pages.
@@ -384,6 +379,19 @@ mod tests {
         ));
         assert_eq!(store.generation()?, generation);
         assert_eq!(store.get(b"key")?.unwrap().as_ref(), b"acknowledged");
+
+        let sweep = store
+            .try_collect_segments(Duration::from_secs(5), |source, _, _| {
+                assert_eq!(source.generation(), generation);
+                Ok(())
+            })?
+            .expect("a fresh deadline retries the same generation");
+        assert_eq!(store.generation()?, sweep.generation);
+        assert!(
+            store
+                .try_collect_segments(Duration::from_secs(5), |_, _, _| unreachable!())?
+                .is_none()
+        );
 
         store.transaction(|tx| tx.put(b"new", b"value"))?;
         let mut writer = store.begin_write()?;
