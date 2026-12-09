@@ -58,7 +58,9 @@ pub struct AutoRagProcessOutcome {
     pub indexed_chunks: u64,
     pub skipped_unchanged_chunks: u64,
     pub deleted_chunks: u64,
+    /// Present when the failed event was durably recorded for replay.
     pub dlq_entry_id: Option<String>,
+    /// Processing error, or the encoding error if a failed event cannot be recorded.
     pub error: Option<String>,
 }
 
@@ -414,17 +416,24 @@ impl AutoRagWorker {
             },
             event: event.clone(),
         };
-        let d_key = dlq_key(&policy.policy_id, &entry_id);
-        let encoded = encode_dlq_record(&dlq_rec)?;
-        self.commit_dlq_failure(&policy.policy_id, &d_key, encoded, &err_str, true)?;
+        let (dlq_entry_id, error) = match encode_dlq_record(&dlq_rec) {
+            Ok(encoded) => {
+                let d_key = dlq_key(&policy.policy_id, &entry_id);
+                self.commit_dlq_failure(&policy.policy_id, &d_key, encoded, &err_str, true)?;
+                (Some(entry_id), err_str)
+            }
+            // Codec bounds cannot change on retry. Commit errors still propagate to the caller.
+            Err(Error::InvalidArgument(message)) => (None, message.into_owned()),
+            Err(err) => return Err(err),
+        };
         Ok(AutoRagProcessOutcome {
             policy_id: policy.policy_id.clone(),
             succeeded: false,
             indexed_chunks: 0,
             skipped_unchanged_chunks: 0,
             deleted_chunks: 0,
-            dlq_entry_id: Some(entry_id),
-            error: Some(err_str),
+            dlq_entry_id,
+            error: Some(error),
         })
     }
 

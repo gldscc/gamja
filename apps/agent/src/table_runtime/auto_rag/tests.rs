@@ -5,6 +5,7 @@ use contracts::{
     auto_rag::{AutoRagPolicy, CreateAutoRagPolicyReq, EmbedEndpointConfig},
     events::{CloudEvent, EventSeverity},
     replication::ReplicaGroupId,
+    storage::KvDurabilityPort,
     table::{AttributeValue, KeyCondition, PartitionId, QueryReq, TableId, TablePort},
 };
 use model::{DatasetId, Result};
@@ -21,7 +22,7 @@ use std::{
     thread::JoinHandle,
     time::Duration,
 };
-use table::auto_rag::object_partition_key;
+use table::{auto_rag::object_partition_key, engine::TableEngine};
 use volume::Limits;
 
 #[derive(Clone, Debug)]
@@ -406,6 +407,96 @@ fn batch_retries_accepted_events_after_policy_read_backpressure() -> Result<()> 
     assert_eq!(finished.dropped_full_total, 3);
     assert_eq!(finished.processed_events_total, 3);
     assert_eq!(finished.failed_events_total, 1);
+    Ok(())
+}
+
+#[test]
+fn batch_advances_past_unencodable_dlq_failure() -> Result<()> {
+    let (_dir, _owner, tr) = open_test_runtime()?;
+    let rag = tr.auto_rag();
+    let policy = mk_policy("pol-dlq-encoding", "docs/", "rag_dlq_encoding", None);
+    let table_id = TableId(9114);
+    rag.ensure_table(table_id, &policy)?;
+    rag.upsert_policy(&policy)?;
+
+    // S3 accepts 1,024-byte Content-Type values, including MIME parameters.
+    let mime = "text/markdown; note=";
+    let content_type = format!("{mime}{}", "a".repeat(1024 - mime.len()));
+    for (id, key, payload) in [
+        ("bad", "docs/bad.md", None),
+        (
+            "good",
+            "docs/good.md",
+            Some(b"# Valid with a long MIME parameter".to_vec()),
+        ),
+    ] {
+        let mut event = mk_event(id, "io.gamja.storage.object.put", 1_700_000_010_000, key);
+        event.data["content_type"] = json!(content_type);
+        assert!(rag.enqueue_cloud_event(event, payload)?);
+    }
+
+    assert_eq!(rag.step_once(2)?, 2);
+    assert_eq!(rag.queue_stats().queue_len, 0);
+    assert_eq!(rag.queue_stats().failed_events_total, 1);
+    assert!(rag.list_dlq(None)?.is_empty());
+    assert!(!query_chunks(&tr, table_id, "kb", "docs/good.md")?.is_empty());
+    Ok(())
+}
+
+#[derive(Default)]
+struct FailNextDlqCommit(AtomicBool);
+
+impl KvDurabilityPort for FailNextDlqCommit {
+    fn commit_kv_ops(&self, _scope_id: u64, _encoded_ops: &[u8]) -> Result<bool> {
+        if self.0.swap(false, Ordering::AcqRel) {
+            return Err(std::io::Error::other("injected DLQ storage failure").into());
+        }
+        Ok(false)
+    }
+}
+
+#[test]
+fn batch_retains_head_until_dlq_commit_succeeds() -> Result<()> {
+    let (_dir, owner, tr) = open_test_runtime()?;
+    let bridge = Arc::new(FailNextDlqCommit::default());
+    let engine = TableEngine::with_bridge(
+        owner.raw_store(),
+        bridge.clone(),
+        Arc::clone(tr.engine().slab_port()),
+    );
+    let rag = AutoRagRuntime::new(engine, 2);
+    let policy = mk_policy("pol-dlq-retry", "docs/", "rag_dlq_retry", None);
+    let table_id = TableId(9115);
+    rag.ensure_table(table_id, &policy)?;
+    rag.upsert_policy(&policy)?;
+
+    for (id, key, payload) in [
+        ("missing", "docs/missing.md", None),
+        (
+            "tail",
+            "docs/tail.md",
+            Some(b"# Only after the DLQ commit".to_vec()),
+        ),
+    ] {
+        let event = mk_event(id, "io.gamja.storage.object.put", 1_700_000_010_000, key);
+        assert!(rag.enqueue_cloud_event(event, payload)?);
+    }
+
+    bridge.0.store(true, Ordering::Release);
+    assert!(matches!(rag.step_once(2), Err(model::Error::Io(_))));
+    assert_eq!(rag.queue_stats().queue_len, 2);
+    assert_eq!(rag.queue_stats().processed_events_total, 0);
+    assert!(rag.list_dlq(None)?.is_empty());
+
+    assert_eq!(rag.step_once(1)?, 1);
+    let entries = rag.list_dlq(None)?;
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].object_key, "docs/missing.md");
+    assert_eq!(rag.queue_stats().queue_len, 1);
+    assert_eq!(rag.stats(&policy.policy_id)?.indexed_objects, 0);
+    assert_eq!(rag.step_once(2)?, 1);
+    assert_eq!(rag.queue_stats().queue_len, 0);
+    assert_eq!(rag.stats(&policy.policy_id)?.indexed_objects, 1);
     Ok(())
 }
 
