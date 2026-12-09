@@ -11,6 +11,23 @@ use contracts::table::{
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
 
+/// Returns `true` when `op` operates on item partition keys and therefore requires
+/// `dynamodb:LeadingKeys` extraction whenever an authorization policy references it.
+pub(crate) const fn requires_leading_keys(op: TargetOp) -> bool {
+    matches!(
+        op,
+        TargetOp::PutItem
+            | TargetOp::GetItem
+            | TargetOp::UpdateItem
+            | TargetOp::DeleteItem
+            | TargetOp::Query
+            | TargetOp::BatchGetItem
+            | TargetOp::BatchWriteItem
+            | TargetOp::TransactGetItems
+            | TargetOp::TransactWriteItems
+    )
+}
+
 /// Extract deduplicated partition key string values for `table_name` under `op`.
 pub(crate) fn extract_for_table(
     op: TargetOp,
@@ -18,28 +35,77 @@ pub(crate) fn extract_for_table(
     body: &Value,
     executor: &dyn PartitionExecutor,
 ) -> model::Result<Vec<String>> {
-    let schema = match executor.resolve_schema(table_name) {
-        Ok(s) => s,
-        Err(err) if op == TargetOp::Query => {
-            return Err(model::Error::invalid_input(
-                "query leading key schema resolution",
-                format!("table '{table_name}': {}", err.message),
-            ));
-        }
-        Err(_) => return Ok(Vec::new()),
-    };
-    let Some(obj) = body.as_object() else {
-        if op == TargetOp::Query {
-            return Err(model::Error::invalid_input(
-                "query leading key extraction",
-                "Query request body must be a JSON object",
-            ));
-        }
+    if !requires_leading_keys(op) {
         return Ok(Vec::new());
+    }
+    let mut schema = executor.resolve_schema(table_name).map_err(|err| {
+        model::Error::invalid_input(
+            "leading key schema resolution",
+            format!("table '{table_name}': {}", err.message),
+        )
+    })?;
+    let Some(obj) = body.as_object() else {
+        executor.lock_authz_schema(table_name, schema);
+        return Err(model::Error::invalid_input(
+            "leading key extraction",
+            "request body must be a JSON object",
+        ));
     };
+    let spec = TableOpSpec::for_op(op);
     let mut keys = BTreeSet::new();
-    TableOpSpec::for_op(op).extract_leading_keys(obj, table_name, &schema, &mut keys)?;
-    Ok(keys.into_iter().collect())
+    match spec.extract_leading_keys(obj, table_name, &schema, &mut keys) {
+        Ok(false) => {
+            executor.lock_authz_schema(table_name, schema);
+            Ok(keys.into_iter().collect())
+        }
+        Ok(true) => match executor.try_refresh_schema_on_mismatch(table_name) {
+            Ok(Some(fresh)) if fresh.as_ref() != schema.as_ref() => {
+                keys.clear();
+                let still_mismatch =
+                    spec.extract_leading_keys(obj, table_name, &fresh, &mut keys)?;
+                schema = fresh;
+                executor.lock_authz_schema(table_name, schema);
+                if still_mismatch {
+                    return Err(model::Error::invalid_input(
+                        "leading key extraction",
+                        format!(
+                            "table '{table_name}': unable to extract partition key under refreshed schema"
+                        ),
+                    ));
+                }
+                Ok(keys.into_iter().collect())
+            }
+            Ok(_) => {
+                executor.lock_authz_schema(table_name, schema);
+                Err(model::Error::invalid_input(
+                    "leading key extraction",
+                    format!(
+                        "table '{table_name}': partition key missing or mismatched for LeadingKeys authorization"
+                    ),
+                ))
+            }
+            Err(err) => {
+                executor.lock_authz_schema(table_name, schema);
+                Err(model::Error::invalid_input(
+                    "leading key schema refresh",
+                    format!("table '{table_name}': {}", err.message),
+                ))
+            }
+        },
+        Err(err) => {
+            if let Ok(Some(fresh)) = executor.try_refresh_schema_on_mismatch(table_name)
+                && fresh.as_ref() != schema.as_ref()
+            {
+                keys.clear();
+                let retry = spec.extract_leading_keys(obj, table_name, &fresh, &mut keys);
+                executor.lock_authz_schema(table_name, fresh);
+                retry?;
+                return Ok(keys.into_iter().collect());
+            }
+            executor.lock_authz_schema(table_name, schema);
+            Err(err)
+        }
+    }
 }
 
 pub(crate) fn no_leading_keys(
@@ -47,8 +113,8 @@ pub(crate) fn no_leading_keys(
     _: &str,
     _: &TableSchema,
     _: &mut BTreeSet<String>,
-) -> model::Result<()> {
-    Ok(())
+) -> model::Result<bool> {
+    Ok(false)
 }
 
 pub(crate) fn extract_put_keys(
@@ -56,11 +122,14 @@ pub(crate) fn extract_put_keys(
     _: &str,
     schema: &TableSchema,
     out: &mut BTreeSet<String>,
-) -> model::Result<()> {
-    if let Some(item) = obj.get("Item").and_then(Value::as_object) {
-        collect_pk(item, &schema.key_schema.partition_key.name, out);
+) -> model::Result<bool> {
+    let mut mismatch = false;
+    if let Some(item) = obj.get("Item").and_then(Value::as_object)
+        && !collect_pk(item, &schema.key_schema.partition_key, out)
+    {
+        mismatch = true;
     }
-    Ok(())
+    Ok(mismatch)
 }
 
 pub(crate) fn extract_key_attr_pk(
@@ -68,11 +137,14 @@ pub(crate) fn extract_key_attr_pk(
     _: &str,
     schema: &TableSchema,
     out: &mut BTreeSet<String>,
-) -> model::Result<()> {
-    if let Some(key) = obj.get("Key").and_then(Value::as_object) {
-        collect_pk(key, &schema.key_schema.partition_key.name, out);
+) -> model::Result<bool> {
+    let mut mismatch = false;
+    if let Some(key) = obj.get("Key").and_then(Value::as_object)
+        && !collect_pk(key, &schema.key_schema.partition_key, out)
+    {
+        mismatch = true;
     }
-    Ok(())
+    Ok(mismatch)
 }
 
 pub(crate) fn extract_query_op_keys(
@@ -80,18 +152,36 @@ pub(crate) fn extract_query_op_keys(
     _: &str,
     schema: &TableSchema,
     out: &mut BTreeSet<String>,
-) -> model::Result<()> {
+) -> model::Result<bool> {
     let pk_val = resolve_query_partition_key(obj, schema)?;
     out.insert(pk_val);
-    Ok(())
+    Ok(false)
 }
 
-fn collect_pk(map: &Map<String, Value>, pk_name: &str, out: &mut BTreeSet<String>) {
-    if let Some(val) = map.get(pk_name)
-        && let Some((_, scalar)) = attr_json_to_typed_key(val)
-    {
-        out.insert(scalar.to_owned());
+fn expected_attr_tag(kind: AttributeType) -> &'static str {
+    match kind {
+        AttributeType::String => "S",
+        AttributeType::Number => "N",
+        AttributeType::Binary => "B",
     }
+}
+
+fn collect_pk(
+    map: &Map<String, Value>,
+    pk_attr: &KeyAttribute,
+    out: &mut BTreeSet<String>,
+) -> bool {
+    let Some(val) = map.get(&pk_attr.name) else {
+        return false;
+    };
+    let Some((tag, scalar)) = attr_json_to_typed_key(val) else {
+        return false;
+    };
+    if tag != expected_attr_tag(pk_attr.kind) {
+        return false;
+    }
+    out.insert(scalar.to_owned());
+    true
 }
 
 fn attr_json_to_typed_key(val: &Value) -> Option<(&str, &str)> {
@@ -228,22 +318,25 @@ pub(crate) fn extract_batch_get_keys(
     table_name: &str,
     schema: &TableSchema,
     out: &mut BTreeSet<String>,
-) -> model::Result<()> {
+) -> model::Result<bool> {
     let Some(keys) = obj
         .get("RequestItems")
         .and_then(|ri| ri.get(table_name))
         .and_then(|entry| entry.get("Keys"))
         .and_then(Value::as_array)
     else {
-        return Ok(());
+        return Ok(false);
     };
-    let pk_name = &schema.key_schema.partition_key.name;
+    let pk_attr = &schema.key_schema.partition_key;
+    let mut mismatch = false;
     for key in keys {
-        if let Some(map) = key.as_object() {
-            collect_pk(map, pk_name, out);
+        if let Some(map) = key.as_object()
+            && !collect_pk(map, pk_attr, out)
+        {
+            mismatch = true;
         }
     }
-    Ok(())
+    Ok(mismatch)
 }
 
 pub(crate) fn extract_batch_write_keys(
@@ -251,32 +344,35 @@ pub(crate) fn extract_batch_write_keys(
     table_name: &str,
     schema: &TableSchema,
     out: &mut BTreeSet<String>,
-) -> model::Result<()> {
+) -> model::Result<bool> {
     let Some(ops) = obj
         .get("RequestItems")
         .and_then(|ri| ri.get(table_name))
         .and_then(Value::as_array)
     else {
-        return Ok(());
+        return Ok(false);
     };
-    let pk_name = &schema.key_schema.partition_key.name;
+    let pk_attr = &schema.key_schema.partition_key;
+    let mut mismatch = false;
     for entry in ops {
         if let Some(item) = entry
             .get("PutRequest")
             .and_then(|r| r.get("Item"))
             .and_then(Value::as_object)
+            && !collect_pk(item, pk_attr, out)
         {
-            collect_pk(item, pk_name, out);
+            mismatch = true;
         }
         if let Some(key) = entry
             .get("DeleteRequest")
             .and_then(|r| r.get("Key"))
             .and_then(Value::as_object)
+            && !collect_pk(key, pk_attr, out)
         {
-            collect_pk(key, pk_name, out);
+            mismatch = true;
         }
     }
-    Ok(())
+    Ok(mismatch)
 }
 
 pub(crate) fn extract_transact_get_keys(
@@ -284,22 +380,24 @@ pub(crate) fn extract_transact_get_keys(
     table_name: &str,
     schema: &TableSchema,
     out: &mut BTreeSet<String>,
-) -> model::Result<()> {
+) -> model::Result<bool> {
     let Some(items) = obj.get("TransactItems").and_then(Value::as_array) else {
-        return Ok(());
+        return Ok(false);
     };
-    let pk_name = &schema.key_schema.partition_key.name;
+    let pk_attr = &schema.key_schema.partition_key;
+    let mut mismatch = false;
     for item in items {
         let Some(get) = item.get("Get").and_then(Value::as_object) else {
             continue;
         };
         if get.get("TableName").and_then(Value::as_str) == Some(table_name)
             && let Some(key) = get.get("Key").and_then(Value::as_object)
+            && !collect_pk(key, pk_attr, out)
         {
-            collect_pk(key, pk_name, out);
+            mismatch = true;
         }
     }
-    Ok(())
+    Ok(mismatch)
 }
 
 pub(crate) fn extract_transact_write_keys(
@@ -307,11 +405,12 @@ pub(crate) fn extract_transact_write_keys(
     table_name: &str,
     schema: &TableSchema,
     out: &mut BTreeSet<String>,
-) -> model::Result<()> {
+) -> model::Result<bool> {
     let Some(items) = obj.get("TransactItems").and_then(Value::as_array) else {
-        return Ok(());
+        return Ok(false);
     };
-    let pk_name = &schema.key_schema.partition_key.name;
+    let pk_attr = &schema.key_schema.partition_key;
+    let mut mismatch = false;
     for entry in items {
         let Some(map) = entry.as_object() else {
             continue;
@@ -324,10 +423,12 @@ pub(crate) fn extract_transact_write_keys(
                 continue;
             }
             let attr_field = if kind == "Put" { "Item" } else { "Key" };
-            if let Some(attrs) = inner_obj.get(attr_field).and_then(Value::as_object) {
-                collect_pk(attrs, pk_name, out);
+            if let Some(attrs) = inner_obj.get(attr_field).and_then(Value::as_object)
+                && !collect_pk(attrs, pk_attr, out)
+            {
+                mismatch = true;
             }
         }
     }
-    Ok(())
+    Ok(mismatch)
 }

@@ -191,6 +191,7 @@ pub fn build_hybrid_schema(id: TableId) -> TableSchema {
         ttl: None,
         throughput: ProvisionedThroughput::default(),
         created_at_ms: 1_700_000_000_000,
+        incarnation: 0,
     }
 }
 
@@ -233,6 +234,7 @@ pub fn build_multivec_schema(id: TableId) -> TableSchema {
         ttl: None,
         throughput: ProvisionedThroughput::default(),
         created_at_ms: 1_700_000_000_000,
+        incarnation: 0,
     }
 }
 

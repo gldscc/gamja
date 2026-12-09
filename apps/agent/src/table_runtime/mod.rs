@@ -395,11 +395,19 @@ impl TablePort for TableRuntime {
     fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
         self.timed_read(|| self.engine.table_metrics(table_id))
     }
+
+    fn with_schema_fences(&self, fences: &[(TableId, u64)]) -> Option<Arc<dyn TablePort>> {
+        Some(Arc::new(self.engine.with_schema_fences(fences)))
+    }
 }
 
 impl TableScanPort for TableRuntime {
     fn scan(&self, req: &ScanReq) -> Result<ScanResp> {
         self.timed_read(|| self.engine.scan(req))
+    }
+
+    fn with_schema_fences(&self, fences: &[(TableId, u64)]) -> Option<Arc<dyn TableScanPort>> {
+        Some(Arc::new(self.engine.with_schema_fences(fences)))
     }
 }
 
@@ -457,6 +465,10 @@ impl VectorSearchPort for TableRuntime {
         );
         self.metrics.sync_vector_perf(&self.engine);
         res
+    }
+
+    fn with_schema_fences(&self, fences: &[(TableId, u64)]) -> Option<Arc<dyn VectorSearchPort>> {
+        Some(Arc::new(self.engine.with_schema_fences(fences)))
     }
 }
 

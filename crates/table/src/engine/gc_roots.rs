@@ -325,6 +325,7 @@ mod tests {
             ttl: None,
             throughput: ProvisionedThroughput::default(),
             created_at_ms: 1,
+            incarnation: 0,
         };
         engine.create_table(&schema).unwrap();
 

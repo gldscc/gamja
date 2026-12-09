@@ -86,6 +86,7 @@ pub struct TableEngine {
     /// `engine/` (`workers::spfresh_maintainer` and crate-level tests).
     pub(crate) vector_maint_lock: Arc<Mutex<()>>,
     pub(crate) vector_perf: Arc<AtomicVectorPerfMetrics>,
+    pub(crate) schema_fences: Arc<[(TableId, u64)]>,
     #[cfg(test)]
     pub(crate) spfresh_indexes: SpfreshIndexCache,
 }
@@ -147,9 +148,18 @@ impl TableEngine {
             cold_runtime,
             vector_maint_lock,
             vector_perf,
+            schema_fences: Arc::from([]),
             #[cfg(test)]
             spfresh_indexes,
         }
+    }
+
+    /// Returns a cloned handle that enforces the given `(TableId, incarnation_fingerprint)`
+    /// fences before reading or mutating any fenced table.
+    pub fn with_schema_fences(&self, fences: &[(TableId, u64)]) -> Self {
+        let mut cloned = self.clone();
+        cloned.schema_fences = Arc::from(fences);
+        cloned
     }
 
     /// Attaches the canonical [`SlabPort`] backend for table large extents (`>= 4 KiB`) and cold vector segments.
@@ -296,11 +306,19 @@ impl TablePort for TableEngine {
     fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
         self.table_metrics_impl(table_id)
     }
+
+    fn with_schema_fences(&self, fences: &[(TableId, u64)]) -> Option<Arc<dyn TablePort>> {
+        Some(Arc::new(TableEngine::with_schema_fences(self, fences)))
+    }
 }
 
 impl TableScanPort for TableEngine {
     fn scan(&self, req: &ScanReq) -> Result<ScanResp> {
         self.scan_impl(req)
+    }
+
+    fn with_schema_fences(&self, fences: &[(TableId, u64)]) -> Option<Arc<dyn TableScanPort>> {
+        Some(Arc::new(TableEngine::with_schema_fences(self, fences)))
     }
 }
 
@@ -320,6 +338,10 @@ impl VectorSearchPort for TableEngine {
 
     fn multi_vector_query(&self, req: &MultiVectorQueryReq) -> Result<MultiVectorQueryResp> {
         self.multi_vector_query_impl(req)
+    }
+
+    fn with_schema_fences(&self, fences: &[(TableId, u64)]) -> Option<Arc<dyn VectorSearchPort>> {
+        Some(Arc::new(TableEngine::with_schema_fences(self, fences)))
     }
 }
 

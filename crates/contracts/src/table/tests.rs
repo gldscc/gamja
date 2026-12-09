@@ -1419,3 +1419,217 @@ fn wave15b_transact_decision_and_gsi_batch_codec_contracts() {
     assert!(gsi_partition_index(&gsi_name, &gsi_pk_bytes, 0).is_err());
     assert_eq!(gsi_partition_index(&gsi_name, &gsi_pk_bytes, 1).unwrap(), 0);
 }
+
+#[test]
+fn pre_upgrade_v1_schema_and_mixed_version_rpc_codecs_decode_cleanly() {
+    // Exact pre-PR v1 standalone TableSchema wire bytes (FrameKind = 2, no trailing incarnation u64).
+    let mut v1_body = Vec::new();
+    v1_body.extend_from_slice(&42u64.to_be_bytes()); // TableId(42)
+    v1_body.extend_from_slice(&6u32.to_be_bytes()); // name len = 6
+    v1_body.extend_from_slice(b"orders");
+    v1_body.push(0); // TableOwnership::User
+    v1_body.extend_from_slice(&2u32.to_be_bytes()); // pk name len = 2
+    v1_body.extend_from_slice(b"pk");
+    v1_body.push(0); // AttributeType::String
+    v1_body.push(0); // sort_key = None
+    for _ in 0..6 {
+        v1_body.extend_from_slice(&0u32.to_be_bytes()); // lsis, gsis, vector, sparse, payload, multi_vector
+    }
+    v1_body.push(0); // ttl = None
+    v1_body.extend_from_slice(&5u64.to_be_bytes()); // read_capacity_units
+    v1_body.extend_from_slice(&5u64.to_be_bytes()); // write_capacity_units
+    v1_body.extend_from_slice(&1_700_000_000_000u64.to_be_bytes()); // created_at_ms
+
+    let mut v1_frame = Vec::with_capacity(7 + v1_body.len());
+    v1_frame.extend_from_slice(super::TABLE_WIRE_MAGIC);
+    v1_frame.push(2); // legacy FrameKind::TableSchema (v1)
+    v1_frame.extend_from_slice(&v1_body);
+
+    let decoded_v1 = decode_table_schema(&v1_frame).expect("pre-upgrade v1 schema must decode");
+    assert_eq!(decoded_v1.id, TableId(42));
+    assert_eq!(decoded_v1.name, "orders");
+    assert_eq!(decoded_v1.created_at_ms, 1_700_000_000_000);
+    assert_eq!(decoded_v1.incarnation, 0);
+    assert_ne!(decoded_v1.incarnation_fingerprint(), 0);
+
+    // Every truncation and any trailing byte on a legacy v1 frame must still fail closed.
+    for cut in 0..v1_frame.len() {
+        assert!(decode_table_schema(&v1_frame[..cut]).is_err());
+    }
+    let mut v1_trailing = v1_frame.clone();
+    v1_trailing.push(0);
+    assert!(decode_table_schema(&v1_trailing).is_err());
+
+    // Upgraded encoder emits FrameKind::TableSchemaV2 (10) with trailing incarnation u64.
+    let mut upgraded = decoded_v1.clone();
+    upgraded.incarnation = 0x1122_3344_5566_7788;
+    let v2_frame = encode_table_schema(&upgraded).unwrap();
+    assert_eq!(v2_frame[6], 10);
+    assert_eq!(v2_frame.len(), v1_frame.len() + 8);
+    assert_eq!(&v2_frame[7..7 + v1_body.len()], v1_body.as_slice());
+    let decoded_v2 = decode_table_schema(&v2_frame).unwrap();
+    assert_eq!(decoded_v2, upgraded);
+    assert_ne!(
+        decoded_v1.incarnation_fingerprint(),
+        decoded_v2.incarnation_fingerprint()
+    );
+    // Truncating the v2 frame by 8 bytes must NOT silently decode as v1.
+    assert!(decode_table_schema(&v2_frame[..v2_frame.len() - 8]).is_err());
+
+    // Mixed-version RPC 1: legacy v1 CreateTable request (tag 23, no incarnation).
+    let mut legacy_create_req = Vec::new();
+    legacy_create_req.extend_from_slice(super::TABLE_WIRE_MAGIC);
+    legacy_create_req.push(5); // FrameKind::RpcRequest
+    legacy_create_req.push(23); // legacy CreateTable v1 tag
+    legacy_create_req.extend_from_slice(&v1_body);
+    assert_eq!(
+        decode_rpc_request(&legacy_create_req).unwrap(),
+        TableRpcRequest::CreateTable(Box::new(decoded_v1.clone()))
+    );
+
+    // Upgraded CreateTable request emits tag 28 (v2) and preserves incarnation.
+    let v2_create_req =
+        encode_rpc_request(&TableRpcRequest::CreateTable(Box::new(upgraded.clone()))).unwrap();
+    assert_eq!(v2_create_req[7], 28);
+    assert_eq!(
+        decode_rpc_request(&v2_create_req).unwrap(),
+        TableRpcRequest::CreateTable(Box::new(upgraded.clone()))
+    );
+
+    // Mixed-version RPC 2: legacy v1 TableSchema response (tag 13) and multi-entry TableList (tag 20).
+    let mut legacy_schema_resp = Vec::new();
+    legacy_schema_resp.extend_from_slice(super::TABLE_WIRE_MAGIC);
+    legacy_schema_resp.push(6); // FrameKind::RpcResponse
+    legacy_schema_resp.push(13); // legacy RespTag::TableSchema (v1)
+    legacy_schema_resp.extend_from_slice(&v1_body);
+    assert_eq!(
+        decode_rpc_response(&legacy_schema_resp).unwrap(),
+        TableRpcResponse::TableSchema(Box::new(decoded_v1.clone()))
+    );
+
+    let mut v1_body_second = v1_body.clone();
+    v1_body_second[..8].copy_from_slice(&43u64.to_be_bytes());
+    let mut expected_second = decoded_v1.clone();
+    expected_second.id = TableId(43);
+    let mut legacy_list_resp = Vec::new();
+    legacy_list_resp.extend_from_slice(super::TABLE_WIRE_MAGIC);
+    legacy_list_resp.push(6); // FrameKind::RpcResponse
+    legacy_list_resp.push(20); // legacy RespTag::TableList (v1)
+    legacy_list_resp.extend_from_slice(&2u32.to_be_bytes());
+    legacy_list_resp.extend_from_slice(&v1_body);
+    legacy_list_resp.extend_from_slice(&v1_body_second);
+    assert_eq!(
+        decode_rpc_response(&legacy_list_resp).unwrap(),
+        TableRpcResponse::TableList(vec![decoded_v1.clone(), expected_second])
+    );
+
+    // Upgraded TableSchema (tag 21) and multi-entry TableList (tag 22) preserve distinct incarnations.
+    let mut upgraded_second = upgraded.clone();
+    upgraded_second.id = TableId(43);
+    upgraded_second.incarnation = 0x99aa_bbcc_ddee_ff01;
+    let v2_schema_resp =
+        encode_rpc_response(&TableRpcResponse::TableSchema(Box::new(upgraded.clone()))).unwrap();
+    assert_eq!(v2_schema_resp[7], 21);
+    assert_eq!(
+        decode_rpc_response(&v2_schema_resp).unwrap(),
+        TableRpcResponse::TableSchema(Box::new(upgraded.clone()))
+    );
+    let v2_list_resp = encode_rpc_response(&TableRpcResponse::TableList(vec![
+        upgraded.clone(),
+        upgraded_second.clone(),
+    ]))
+    .unwrap();
+    assert_eq!(v2_list_resp[7], 22);
+    assert_eq!(
+        decode_rpc_response(&v2_list_resp).unwrap(),
+        TableRpcResponse::TableList(vec![upgraded, upgraded_second])
+    );
+
+    // Fenced RPC roundtrip + fail-closed rejection of empty fences and nested Fenced.
+    let fenced_req = TableRpcRequest::Fenced {
+        fences: vec![(TableId(42), decoded_v1.incarnation_fingerprint())],
+        inner: Box::new(TableRpcRequest::GetTableSchema(TableId(42))),
+    };
+    let fenced_bytes = encode_rpc_request(&fenced_req).unwrap();
+    assert_eq!(decode_rpc_request(&fenced_bytes).unwrap(), fenced_req);
+    assert!(
+        encode_rpc_request(&TableRpcRequest::Fenced {
+            fences: Vec::new(),
+            inner: Box::new(TableRpcRequest::ListTables),
+        })
+        .is_err()
+    );
+    assert!(
+        encode_rpc_request(&TableRpcRequest::Fenced {
+            fences: vec![(TableId(42), 1)],
+            inner: Box::new(fenced_req.clone()),
+        })
+        .is_err()
+    );
+
+    // Explicit wire-version negotiation & V1 encoding for rolling upgrades.
+    assert_eq!(
+        TableWireVersion::from_header_value(None).unwrap(),
+        TableWireVersion::V1
+    );
+    assert_eq!(
+        TableWireVersion::from_header_value(Some("1")).unwrap(),
+        TableWireVersion::V1
+    );
+    assert_eq!(
+        TableWireVersion::from_header_value(Some("2")).unwrap(),
+        TableWireVersion::V2
+    );
+    assert_eq!(
+        TableWireVersion::from_header_value(Some("3")).unwrap(),
+        TableWireVersion::V2
+    );
+    assert!(TableWireVersion::from_header_value(Some("0")).is_err());
+    assert!(TableWireVersion::from_header_value(Some("v2")).is_err());
+
+    let v1_create_req = encode_rpc_request_versioned(
+        &TableRpcRequest::CreateTable(Box::new(decoded_v2.clone())),
+        TableWireVersion::V1,
+    )
+    .unwrap();
+    assert_eq!(v1_create_req, legacy_create_req);
+    assert_eq!(v1_create_req[7], 23);
+
+    // Fenced requests must fail closed when encoding as V1 (cannot silently drop fences).
+    let fence_err = encode_rpc_request_versioned(&fenced_req, TableWireVersion::V1).unwrap_err();
+    assert!(matches!(fence_err, model::Error::Conflict(_)));
+
+    let v1_schema_resp = encode_rpc_response_versioned(
+        &TableRpcResponse::TableSchema(Box::new(decoded_v2.clone())),
+        TableWireVersion::V1,
+    )
+    .unwrap();
+    assert_eq!(v1_schema_resp, legacy_schema_resp);
+    assert_eq!(v1_schema_resp[7], 13);
+
+    let v1_list_resp = encode_rpc_response_versioned(
+        &TableRpcResponse::TableList(vec![decoded_v2.clone()]),
+        TableWireVersion::V1,
+    )
+    .unwrap();
+    assert_eq!(v1_list_resp[7], 20);
+    assert_eq!(
+        decode_rpc_response(&v1_list_resp).unwrap(),
+        TableRpcResponse::TableList(vec![decoded_v1.clone()])
+    );
+
+    // Platform variants respect TableWireVersion identically.
+    let plat_v1_create = encode_platform_rpc_request_versioned(
+        &TableRpcRequest::CreateTable(Box::new(decoded_v2.clone())),
+        TableWireVersion::V1,
+    )
+    .unwrap();
+    assert_eq!(plat_v1_create[7], 23);
+    assert!(encode_platform_rpc_request_versioned(&fenced_req, TableWireVersion::V1).is_err());
+    let plat_v1_schema = encode_platform_rpc_response_versioned(
+        &TableRpcResponse::TableSchema(Box::new(decoded_v2)),
+        TableWireVersion::V1,
+    )
+    .unwrap();
+    assert_eq!(plat_v1_schema[7], 13);
+}

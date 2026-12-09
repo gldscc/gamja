@@ -5,6 +5,7 @@ mod budget_tests;
 #[path = "../gateway_backend.rs"]
 pub(crate) mod gateway_backend;
 pub mod router;
+pub(crate) mod schema_pin;
 pub mod validate;
 
 pub use gateway_backend::LiveTableBackend;

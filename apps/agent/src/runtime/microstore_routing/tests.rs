@@ -166,6 +166,7 @@ fn user_schema(id: TableId, name: &str) -> TableSchema {
             write_capacity_units: 10,
         },
         created_at_ms: 1_700_000_000_000,
+        incarnation: 0,
     }
 }
 

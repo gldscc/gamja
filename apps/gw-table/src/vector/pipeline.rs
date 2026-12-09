@@ -20,7 +20,6 @@ use contracts::table::{
 };
 use serde_json::Value;
 use std::{collections::HashMap, marker::PhantomData};
-use transport::PooledTableClient;
 
 /// Protocol-level strategy hook plugged into [`VectorSearchPipeline`].
 pub(crate) trait QueryPlan {
@@ -45,6 +44,8 @@ pub(crate) trait QueryPlan {
     fn include_item(req: &Self::Req) -> bool;
     fn strip_attr<'a>(req: &Self::Req, schema: &'a TableSchema) -> Option<&'a str>;
     fn set_include_item(req: &mut Self::Req, include_item: bool);
+    #[cfg(test)]
+    fn set_table_id(req: &mut Self::Req, table_id: TableId);
 
     fn execute_branch(
         port: &dyn TableBranchPort,
@@ -113,11 +114,13 @@ impl<Q: QueryPlan> VectorSearchPipeline<Q> {
             Some(t) => t,
             None => require_table_name(body)?,
         };
-        let schema = executor.resolve_schema(table_name)?;
-        let (req, decoded_hint) = Q::decode(body, &schema)?;
+        let (schema, (req, decoded_hint)) =
+            crate::mapper::resolve_schema_and_extract(executor, table_name, |s| {
+                Q::decode(body, s)
+            })?;
         let rcu = read_cost_rcu(Q::consistent_read(&req), 4096 * Q::top_k(&req).max(1));
         admission.admit_read(schema.id, schema.throughput, rcu)?;
-        let (resp, pushdown) = match &branch_ctx {
+        let (resp, pushdown, active_schema) = match &branch_ctx {
             Some(ctx) => {
                 let r = Q::execute_branch(
                     ensure_branch_port(vector_backend.branch_vector_port())?,
@@ -125,17 +128,68 @@ impl<Q: QueryPlan> VectorSearchPipeline<Q> {
                     ctx,
                 )?;
                 let stats = single_partition_stats::<Q>(&r);
-                (r, stats)
+                (r, stats, schema)
             }
             None => {
                 let hint = Q::pk_hint(&req, decoded_hint.as_ref());
-                Self::execute_with_stats(&req, hint, &schema, executor, vector_backend)?
+                match Self::execute_once(&req, hint, &schema, executor, vector_backend) {
+                    Ok((resp, stats)) => (resp, stats, schema),
+                    Err(err) if is_stale_schema_dynamo_err(&err) => {
+                        if let Some(fresh) = executor.try_refresh_schema_on_mismatch(table_name)?
+                            && fresh.as_ref() != schema.as_ref()
+                        {
+                            let (retry_req, retry_decoded_hint) = Q::decode(body, &fresh)?;
+                            let retry_rcu = read_cost_rcu(
+                                Q::consistent_read(&retry_req),
+                                4096 * Q::top_k(&retry_req).max(1),
+                            );
+                            admission.admit_read(fresh.id, fresh.throughput, retry_rcu)?;
+                            let retry_hint = Q::pk_hint(&retry_req, retry_decoded_hint.as_ref());
+                            let (resp, stats) = Self::execute_once(
+                                &retry_req,
+                                retry_hint,
+                                &fresh,
+                                executor,
+                                vector_backend,
+                            )?;
+                            (resp, stats, fresh)
+                        } else {
+                            return Err(err);
+                        }
+                    }
+                    Err(err) => return Err(err),
+                }
             }
         };
-        Ok(Q::encode(&resp, &schema, pascal_case, &pushdown))
+        Ok(Q::encode(&resp, &active_schema, pascal_case, &pushdown))
     }
 
+    #[cfg(test)]
     pub(crate) fn execute_with_stats(
+        req: &Q::Req,
+        pk_hint: Option<&AttributeValue>,
+        schema: &TableSchema,
+        executor: &dyn PartitionExecutor,
+        vector_backend: &dyn VectorGatewayBackend,
+    ) -> Result<(Q::Resp, PushdownStats), DynamoError> {
+        match Self::execute_once(req, pk_hint, schema, executor, vector_backend) {
+            Ok(out) => Ok(out),
+            Err(err) if is_stale_schema_dynamo_err(&err) => {
+                let Some(fresh) = executor.try_refresh_schema_on_mismatch(&schema.name)? else {
+                    return Err(err);
+                };
+                if fresh.as_ref() == schema {
+                    return Err(err);
+                }
+                let mut retry_req = req.clone();
+                Q::set_table_id(&mut retry_req, fresh.id);
+                Self::execute_once(&retry_req, pk_hint, &fresh, executor, vector_backend)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn execute_once(
         req: &Q::Req,
         pk_hint: Option<&AttributeValue>,
         schema: &TableSchema,
@@ -151,7 +205,7 @@ impl<Q: QueryPlan> VectorSearchPipeline<Q> {
         let dir = executor.directory(schema.id)?;
         if dir.partitions.len() <= 1 {
             let first_id = dir.partitions.first().map(|p| p.id);
-            let resp = exec_first_partition::<Q>(req, schema, first_id, executor, vector_backend)?;
+            let resp = exec_first_partition::<Q>(req, schema, first_id, vector_backend)?;
             let stats = single_partition_stats::<Q>(&resp);
             return Ok((resp, stats));
         }
@@ -185,6 +239,18 @@ impl<Q: QueryPlan> VectorSearchPipeline<Q> {
     }
 }
 
+fn is_stale_schema_dynamo_err(err: &DynamoError) -> bool {
+    use crate::error::DynamoErrorCode;
+    match err.code {
+        DynamoErrorCode::ResourceNotFoundException => true,
+        DynamoErrorCode::ValidationException => {
+            let m = err.message.to_ascii_lowercase();
+            m.contains("schema") || m.contains("mismatch") || m.contains("index")
+        }
+        _ => false,
+    }
+}
+
 fn single_partition_stats<Q: QueryPlan>(resp: &Q::Resp) -> PushdownStats {
     PushdownStats {
         pushdown_partitions: 1,
@@ -197,27 +263,13 @@ fn exec_first_partition<Q: QueryPlan>(
     req: &Q::Req,
     schema: &TableSchema,
     first_id: Option<contracts::table::PartitionId>,
-    executor: &dyn PartitionExecutor,
     vector_backend: &dyn VectorGatewayBackend,
 ) -> Result<Q::Resp, DynamoError> {
     let port = match first_id {
         Some(id) => vector_backend.vector_port_for_partition(schema.id, id)?,
         None => vector_backend.primary_vector_port()?,
     };
-    match Q::execute_partition(port.as_ref(), req) {
-        Ok(r) => Ok(r),
-        Err(err) if PooledTableClient::is_schema_stale_error(&err) => {
-            executor.try_refresh_schema_on_mismatch(&schema.name)?;
-            let refreshed = executor.directory(schema.id)?;
-            let retry_port = match refreshed.partitions.first() {
-                Some(p) => vector_backend.vector_port_for_partition(schema.id, p.id)?,
-                None => vector_backend.primary_vector_port()?,
-            };
-            Q::execute_partition(retry_port.as_ref(), req)
-                .map_err(DynamoErrorMapper::from_model_error)
-        }
-        Err(err) => Err(DynamoErrorMapper::from_model_error(err)),
-    }
+    Q::execute_partition(port.as_ref(), req).map_err(DynamoErrorMapper::from_model_error)
 }
 
 fn exec_partition_routed<Q: QueryPlan>(
@@ -237,14 +289,8 @@ fn exec_partition_routed<Q: QueryPlan>(
     let port = vector_backend.vector_port_for_partition(schema.id, range.id)?;
     match Q::execute_partition(port.as_ref(), req) {
         Ok(resp) => Ok(resp),
-        Err(err)
-            if is_partition_moved_error(&err) || PooledTableClient::is_schema_stale_error(&err) =>
-        {
-            if PooledTableClient::is_schema_stale_error(&err) {
-                executor.try_refresh_schema_on_mismatch(&schema.name)?;
-            } else {
-                let _ = executor.refresh_directory(schema.id)?;
-            }
+        Err(err) if is_partition_moved_error(&err) => {
+            let _ = executor.refresh_directory(schema.id)?;
             let fresh = executor.route_key(schema.id, &pk_bytes)?;
             let fresh_port = vector_backend.vector_port_for_partition(schema.id, fresh.id)?;
             Q::execute_partition(fresh_port.as_ref(), req)
@@ -274,3 +320,7 @@ pub(super) fn apply_hydrated_hits<T>(
     }
     Ok(populated)
 }
+
+#[cfg(test)]
+#[path = "pipeline_tests.rs"]
+mod tests;

@@ -14,7 +14,37 @@ use super::{
 };
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::{
+    collections::HashSet,
+    sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+/// Allocates a process-wide unique non-zero 64-bit table incarnation identifier.
+///
+/// Seeded once from OS CSPRNG (`getrandom`) and incremented monotonically via
+/// lock-free atomic addition so rapid delete+recreate within the same millisecond
+/// (and across process restarts) cannot collide.
+pub fn allocate_table_incarnation() -> u64 {
+    static COUNTER: OnceLock<AtomicU64> = OnceLock::new();
+    let counter = COUNTER.get_or_init(|| {
+        let mut buf = [0u8; 8];
+        let seed = if getrandom::fill(&mut buf).is_ok() {
+            u64::from_ne_bytes(buf)
+        } else {
+            model::time::now_ms().wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 1
+        };
+        AtomicU64::new(if seed == 0 { 1 } else { seed })
+    });
+    loop {
+        let next = counter.fetch_add(1, Ordering::Relaxed);
+        if next != 0 {
+            return next;
+        }
+    }
+}
 
 /// Per-item time-to-live expiration attribute specification.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -59,11 +89,53 @@ pub struct TableSchema {
     pub ttl: Option<TtlSpec>,
     pub throughput: ProvisionedThroughput,
     pub created_at_ms: u64,
+    #[serde(default)]
+    pub incarnation: u64,
 }
 
 impl TableSchema {
     pub fn table_name(&self) -> Result<TableName> {
         TableName::parse(&self.name)
+    }
+
+    /// Returns a deterministic non-zero 64-bit fingerprint identifying this table
+    /// incarnation (`id`, `name`, persisted `incarnation`, `created_at_ms`, and canonical `key_schema`).
+    ///
+    /// Used to fence data-plane reads, writes, and 2PC operations against
+    /// same-`TableId` delete+recreate races between authorization and execution.
+    pub fn incarnation_fingerprint(&self) -> u64 {
+        fn attr_tag(kind: super::keys::AttributeType) -> u8 {
+            match kind {
+                super::keys::AttributeType::String => 1,
+                super::keys::AttributeType::Number => 2,
+                super::keys::AttributeType::Binary => 3,
+            }
+        }
+        let mut buf = Vec::with_capacity(104 + self.name.len());
+        buf.extend_from_slice(b"gamja-table-incarnation-v2");
+        buf.extend_from_slice(&self.id.0.to_be_bytes());
+        buf.extend_from_slice(&(self.name.len() as u64).to_be_bytes());
+        buf.extend_from_slice(self.name.as_bytes());
+        buf.extend_from_slice(&self.incarnation.to_be_bytes());
+        buf.extend_from_slice(&self.created_at_ms.to_be_bytes());
+        let pk = &self.key_schema.partition_key;
+        buf.extend_from_slice(&(pk.name.len() as u64).to_be_bytes());
+        buf.extend_from_slice(pk.name.as_bytes());
+        buf.push(attr_tag(pk.kind));
+        match &self.key_schema.sort_key {
+            Some(sk) => {
+                buf.push(1u8);
+                buf.extend_from_slice(&(sk.name.len() as u64).to_be_bytes());
+                buf.extend_from_slice(sk.name.as_bytes());
+                buf.push(attr_tag(sk.kind));
+            }
+            None => buf.push(0u8),
+        }
+        let digest = model::crypto::sha256(&buf);
+        let fp = u64::from_be_bytes([
+            digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+        ]);
+        if fp == 0 { 1 } else { fp }
     }
 
     /// Returns `true` when this table is owned by a Gamja platform service (`_gamja.*`).
@@ -217,4 +289,38 @@ fn register_unique_index<'a>(index_names: &mut HashSet<&'a str>, name: &'a str) 
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::{
+        codec::{decode_table_schema, encode_table_schema},
+        json_codec::decode_create_table,
+    };
+    use serde_json::json;
+
+    #[test]
+    fn decode_create_table_allocates_distinct_persisted_incarnations_for_identical_timestamp() {
+        let req = json!({
+            "TableName": "orders",
+            "TableId": 42,
+            "AttributeDefinitions": [{ "AttributeName": "pk", "AttributeType": "S" }],
+            "KeySchema": [{ "AttributeName": "pk", "KeyType": "HASH" }]
+        });
+        let (v1, _) = decode_create_table(&req, 1_700_000_000_000).unwrap();
+        let (v2, _) = decode_create_table(&req, 1_700_000_000_000).unwrap();
+        assert_eq!(v1.id, v2.id);
+        assert_eq!(v1.created_at_ms, v2.created_at_ms);
+        assert_eq!(v1.key_schema, v2.key_schema);
+        assert_ne!(v1.incarnation, 0);
+        assert_ne!(v2.incarnation, 0);
+        assert_ne!(v1.incarnation, v2.incarnation);
+        assert_ne!(v1.incarnation_fingerprint(), v2.incarnation_fingerprint());
+
+        let rt1 = decode_table_schema(&encode_table_schema(&v1).unwrap()).unwrap();
+        let rt2 = decode_table_schema(&encode_table_schema(&v2).unwrap()).unwrap();
+        assert_eq!(rt1.incarnation, v1.incarnation);
+        assert_eq!(rt2.incarnation, v2.incarnation);
+        assert_ne!(rt1.incarnation_fingerprint(), rt2.incarnation_fingerprint());
+    }
 }

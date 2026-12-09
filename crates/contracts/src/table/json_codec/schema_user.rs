@@ -114,6 +114,7 @@ pub fn build_user_table_schema(req: CreateUserTableRequest, now_ms: u64) -> Resu
             write_capacity_units: wcu,
         },
         created_at_ms: now_ms,
+        incarnation: super::super::allocate_table_incarnation(),
     };
     schema.validate()?;
     Ok(schema)

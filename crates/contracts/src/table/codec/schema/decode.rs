@@ -193,7 +193,17 @@ impl<'a> Reader<'a> {
         })
     }
 
-    pub(crate) fn read_schema(&mut self) -> Result<TableSchema> {
+    /// Decodes a legacy v1 `TableSchema` payload (pre-`incarnation`, defaulting `incarnation` to `0`).
+    pub(crate) fn read_schema_v1(&mut self) -> Result<TableSchema> {
+        self.read_schema_versioned(false)
+    }
+
+    /// Decodes a version 2 `TableSchema` payload including the trailing `incarnation: u64`.
+    pub(crate) fn read_schema_v2(&mut self) -> Result<TableSchema> {
+        self.read_schema_versioned(true)
+    }
+
+    fn read_schema_versioned(&mut self, with_incarnation: bool) -> Result<TableSchema> {
         let id = TableId(self.u64()?);
         let name = self.str(255)?;
         let ownership = match self.u8()? {
@@ -280,6 +290,7 @@ impl<'a> Reader<'a> {
                 write_capacity_units: self.u64()?,
             },
             created_at_ms: self.u64()?,
+            incarnation: if with_incarnation { self.u64()? } else { 0 },
         })
     }
 

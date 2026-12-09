@@ -604,6 +604,7 @@ mod tests {
             ttl: None,
             throughput: ProvisionedThroughput::default(),
             created_at_ms: 0,
+            incarnation: 0,
         }
     }
 

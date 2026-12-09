@@ -27,4 +27,4 @@ pub use platform::{
     EnsuredPlatformTable, MAX_ENSURE_PLATFORM_TABLES, PLATFORM_TABLE_PREFIX, PlatformService,
     TableOwnership, is_platform_table_name, platform_table_arn, validate_platform_table_name,
 };
-pub use table_def::{ProvisionedThroughput, TableSchema, TtlSpec};
+pub use table_def::{ProvisionedThroughput, TableSchema, TtlSpec, allocate_table_incarnation};

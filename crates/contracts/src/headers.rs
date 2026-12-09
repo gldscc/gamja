@@ -12,6 +12,7 @@ pub const SOURCE_ARN: &str = "x-gamja-source-arn";
 pub const SOURCE_ACCOUNT: &str = "x-gamja-source-account";
 pub const SERVICE_TIMESTAMP: &str = "x-gamja-service-timestamp";
 pub const SERVICE_SIGNATURE: &str = "x-gamja-service-signature";
+pub const TABLE_WIRE_VERSION: &str = "x-gamja-table-wire-version";
 
 /// Shared AWS SigV4 / S3 `x-amz-*` HTTP header names (canonical lowercase).
 pub mod amz {

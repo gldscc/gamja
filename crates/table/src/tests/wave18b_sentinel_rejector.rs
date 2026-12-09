@@ -36,6 +36,7 @@ fn schema_with_ownership(id: TableId, name: &str, ownership: TableOwnership) -> 
         ttl: None,
         throughput: ProvisionedThroughput::default(),
         created_at_ms: 1,
+        incarnation: 0,
     }
 }
 

@@ -41,14 +41,16 @@ pub use branch_rpc::{
 };
 pub use codec::{
     MAX_PLATFORM_WIRE_FRAME_BYTES, MAX_WIRE_FRAME_BYTES, TABLE_WIRE_MAGIC, TableRpcRequest,
-    TableRpcResponse, decode_attribute_value, decode_attribute_value_with_limit,
+    TableRpcResponse, TableWireVersion, decode_attribute_value, decode_attribute_value_with_limit,
     decode_ensure_platform_tables_reply, decode_ensure_platform_tables_request,
     decode_partition_directory, decode_partition_range, decode_platform_rpc_request,
     decode_platform_rpc_response, decode_rpc_request, decode_rpc_response, decode_table_schema,
     decode_transact_action, encode_attribute_value, encode_ensure_platform_tables_reply,
     encode_ensure_platform_tables_request, encode_item_into, encode_item_into_with_limit,
     encode_partition_directory, encode_partition_range, encode_platform_rpc_request,
-    encode_platform_rpc_response, encode_rpc_request, encode_rpc_response, encode_table_schema,
+    encode_platform_rpc_request_versioned, encode_platform_rpc_response,
+    encode_platform_rpc_response_versioned, encode_rpc_request, encode_rpc_request_versioned,
+    encode_rpc_response, encode_rpc_response_versioned, encode_table_schema,
     encode_transact_action_into, hash_transact_write_req,
 };
 pub use conflict::{
@@ -108,8 +110,9 @@ pub use schema::{
     MultiVectorIndexSpec, PLATFORM_TABLE_PREFIX, PayloadFieldType, PayloadIndexSpec,
     PlatformService, Projection, ProvisionedThroughput, QuantizationKind, SparseIndexSpec,
     SparseMetric, SparseTokenizerMode, TableId, TableName, TableOwnership, TableSchema, TtlSpec,
-    VectorCompression, VectorIndexSpec, is_platform_table_name, platform_table_arn,
-    validate_platform_table_name, validate_table_selector, validate_table_selector_str,
+    VectorCompression, VectorIndexSpec, allocate_table_incarnation, is_platform_table_name,
+    platform_table_arn, validate_platform_table_name, validate_table_selector,
+    validate_table_selector_str,
 };
 pub use telemetry::TableTelemetrySummary;
 pub use tkv1::{

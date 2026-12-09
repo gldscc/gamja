@@ -12,13 +12,14 @@ use contracts::table::{
     PartitionDirectorySnapshot, PartitionRange, PlatformTableEnsurePort, PollCdcReq, PollCdcResp,
     PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp, QueryReq, QueryResp, ScanReq,
     ScanResp, StreamConsumerPort, TableDdlPort, TableId, TableMetricsSnapshot, TableName,
-    TablePort, TableRpcRequest, TableRpcResponse, TableScanPort, TableSchema, TransactWriteReq,
-    TransactWriteResp, UpdateItemReq, UpdateItemResp, VectorQueryReq, VectorQueryResp,
-    VectorSearchPort, decode_ensure_platform_tables_reply, decode_platform_rpc_response,
-    decode_rpc_response, encode_ensure_platform_tables_request, encode_platform_rpc_request,
-    encode_rpc_request,
+    TablePort, TableRpcRequest, TableRpcResponse, TableScanPort, TableSchema, TableWireVersion,
+    TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp, VectorQueryReq,
+    VectorQueryResp, VectorSearchPort, decode_ensure_platform_tables_reply,
+    decode_platform_rpc_response, decode_rpc_response, encode_ensure_platform_tables_request,
+    encode_platform_rpc_request_versioned, encode_rpc_request, encode_rpc_request_versioned,
 };
 use model::{Error, Result};
+use std::sync::Arc;
 
 /// Synchronous binary client for `:7000` `/v1/table/{op,admin,split}` and
 /// `/v1/platform-table/{rpc,ensure}` endpoints.
@@ -26,6 +27,7 @@ use model::{Error, Result};
 pub struct TableClient {
     connection: Connection,
     is_platform: bool,
+    schema_fences: Arc<[(TableId, u64)]>,
 }
 
 impl TableClient {
@@ -46,9 +48,16 @@ impl TableClient {
 
     pub(crate) fn from_connection(connection: Connection) -> Self {
         Self {
-            connection,
+            connection: connection.with_table_wire_version(TableWireVersion::V2),
             is_platform: false,
+            schema_fences: Arc::from([]),
         }
+    }
+
+    fn with_fences(&self, fences: &[(TableId, u64)]) -> Self {
+        let mut cloned = self.clone();
+        cloned.schema_fences = Arc::from(fences);
+        cloned
     }
 
     /// Route `TablePort` / `PartitionDirectoryPort` calls exclusively through `QosTier::P0`
@@ -64,16 +73,53 @@ impl TableClient {
     }
 
     fn call_op(&self, req: &TableRpcRequest) -> Result<TableRpcResponse> {
+        let fenced;
+        let wire_req = if self.schema_fences.is_empty() {
+            req
+        } else {
+            fenced = TableRpcRequest::Fenced {
+                fences: self.schema_fences.to_vec(),
+                inner: Box::new(req.clone()),
+            };
+            &fenced
+        };
+        match self.send_op_versioned(wire_req, TableWireVersion::V2) {
+            Ok(resp) => Ok(resp),
+            Err(err)
+                if matches!(wire_req, TableRpcRequest::CreateTable(_))
+                    && is_unknown_request_tag_error(&err) =>
+            {
+                // Rolling upgrade compatibility: retry unfenced CreateTable once using v1 tag 23
+                // when an older server rejects v2 CreateTable tag 28 at decode time.
+                // Fenced requests (`TableRpcRequest::Fenced`) are never downgraded and fail closed.
+                self.send_op_versioned(wire_req, TableWireVersion::V1)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn send_op_versioned(
+        &self,
+        wire_req: &TableRpcRequest,
+        version: TableWireVersion,
+    ) -> Result<TableRpcResponse> {
+        let conn = if version == TableWireVersion::V2 {
+            self.connection.clone()
+        } else {
+            self.connection.with_table_wire_version(version)
+        };
         if self.is_platform {
-            let payload = encode_platform_rpc_request(req)?;
-            let raw = self.connection.raw_binary(
+            let payload = encode_platform_rpc_request_versioned(wire_req, version)?;
+            let raw = conn.raw_binary(
                 table_wire::PATH_PLATFORM_RPC,
                 payload,
                 MAX_PLATFORM_WIRE_FRAME_BYTES,
             )?;
             decode_platform_rpc_response(&raw)
         } else {
-            self.call_table_rpc(table_wire::PATH_OP, req)
+            let payload = encode_rpc_request_versioned(wire_req, version)?;
+            let raw = conn.raw_binary(table_wire::PATH_OP, payload, MAX_WIRE_FRAME_BYTES)?;
+            decode_rpc_response(&raw)
         }
     }
 
@@ -101,6 +147,10 @@ impl TableClient {
             .raw_binary(table_wire::PATH_SPLIT, payload, limit)?;
         table_wire::decode_split_response(&raw)
     }
+}
+
+fn is_unknown_request_tag_error(err: &Error) -> bool {
+    matches!(err, Error::Corruption(msg) if msg.as_ref() == "unknown table RPC request tag")
 }
 
 fn unexpected_resp() -> Error {
@@ -191,6 +241,10 @@ impl TablePort for TableClient {
             _ => Err(unexpected_resp()),
         }
     }
+
+    fn with_schema_fences(&self, fences: &[(TableId, u64)]) -> Option<Arc<dyn TablePort>> {
+        Some(Arc::new(self.with_fences(fences)))
+    }
 }
 
 impl TableScanPort for TableClient {
@@ -199,6 +253,10 @@ impl TableScanPort for TableClient {
             TableRpcResponse::Scan(r) => Ok(r),
             _ => Err(unexpected_resp()),
         }
+    }
+
+    fn with_schema_fences(&self, fences: &[(TableId, u64)]) -> Option<Arc<dyn TableScanPort>> {
+        Some(Arc::new(self.with_fences(fences)))
     }
 }
 
@@ -229,6 +287,10 @@ impl VectorSearchPort for TableClient {
             TableRpcResponse::MultiVectorQuery(r) => Ok(r),
             _ => Err(unexpected_resp()),
         }
+    }
+
+    fn with_schema_fences(&self, fences: &[(TableId, u64)]) -> Option<Arc<dyn VectorSearchPort>> {
+        Some(Arc::new(self.with_fences(fences)))
     }
 }
 

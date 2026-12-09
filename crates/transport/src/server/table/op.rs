@@ -10,20 +10,39 @@ use contracts::table::{
     AbortTransactReq, AckCdcReq, ApplyGsiBatchReq, BatchGetReq, BatchWriteReq, CommitTransactReq,
     CompactVectorsReq, DeleteItemReq, GetItemReq, HybridQueryReq, MAX_WIRE_FRAME_BYTES,
     MultiVectorQueryReq, PollCdcReq, PrepareTransactReq, PutItemReq, QueryReq, ScanReq, TableId,
-    TableName, TableRpcRequest, TableRpcResponse, TableSchema, TransactWriteAction,
-    TransactWriteReq, UpdateItemReq, VectorQueryReq, decode_rpc_request, encode_rpc_response,
-    is_platform_table_name,
+    TableName, TableRpcRequest, TableRpcResponse, TableSchema, TableWireVersion,
+    TransactWriteAction, TransactWriteReq, UpdateItemReq, VectorQueryReq, decode_rpc_request,
+    encode_rpc_response_versioned, is_platform_table_name,
 };
 use hyper::Response;
 use model::{Error, Result, io::Class};
 use pki::PeerRole;
 use std::{sync::Arc, time::Instant};
 
+pub(super) fn negotiate_table_wire_version(headers: &hyper::HeaderMap) -> Result<TableWireVersion> {
+    let mut values = headers
+        .get_all(contracts::headers::TABLE_WIRE_VERSION)
+        .iter();
+    let Some(first) = values.next() else {
+        return Ok(TableWireVersion::V1);
+    };
+    if values.next().is_some() {
+        return Err(Error::InvalidArgument(
+            "duplicate x-gamja-table-wire-version header".into(),
+        ));
+    }
+    let raw = first
+        .to_str()
+        .map_err(|_| Error::InvalidArgument("invalid x-gamja-table-wire-version header".into()))?;
+    TableWireVersion::from_header_value(Some(raw))
+}
+
 pub(in crate::server) async fn op(
     request: RpcRequest,
     role: Option<PeerRole>,
     state: &Arc<ServerState>,
 ) -> Response<ResponseBody> {
+    let wire_version = negotiate_table_wire_version(request.headers());
     let (prepared, bytes) = match work::prepare_message_bounded(
         request.into_body(),
         state,
@@ -35,12 +54,16 @@ pub(in crate::server) async fn op(
         Ok(prepared) => prepared,
         Err(error) => return reply_error(error),
     };
+    let wire_version = match wire_version {
+        Ok(version) => version,
+        Err(error) => return reply_error(error),
+    };
     let state_c = Arc::clone(state);
     work::run_message(prepared, move || {
         let Some(services) = &state_c.services.data.table else {
             return Err(Error::InvalidArgument("unknown RPC service path".into()));
         };
-        dispatch_op(services, role, &bytes, &state_c.rpc_metrics)
+        dispatch_op(services, role, &bytes, &state_c.rpc_metrics, wire_version)
     })
     .await
 }
@@ -400,6 +423,7 @@ pub(super) fn collect_request_targets(req: &TableRpcRequest) -> Vec<(TableId, bo
         TableRpcRequest::CreateTable(s) => vec![(s.id, true)],
         TableRpcRequest::ListTables => Vec::new(),
         TableRpcRequest::DeleteTable(id) => vec![(*id, true)],
+        TableRpcRequest::Fenced { inner, .. } => collect_request_targets(inner),
     }
 }
 
@@ -407,6 +431,7 @@ fn reject_platform_managed_on_user_path(
     services: &TableServices,
     req: &TableRpcRequest,
 ) -> Result<()> {
+    let req = req.unwrap_fenced();
     if let TableRpcRequest::GetTableSchemaByName(name) = req
         && is_platform_table_name(name.as_str())
     {
@@ -428,15 +453,28 @@ fn reject_platform_managed_on_user_path(
     Ok(())
 }
 
+fn encode_rpc_response_v1(resp: &TableRpcResponse) -> Result<Vec<u8>> {
+    encode_rpc_response_versioned(resp, TableWireVersion::V1)
+}
+
+fn encode_rpc_response_v2(resp: &TableRpcResponse) -> Result<Vec<u8>> {
+    encode_rpc_response_versioned(resp, TableWireVersion::V2)
+}
+
 fn dispatch_op(
     services: &TableServices,
     role: Option<PeerRole>,
     bytes: &[u8],
     metrics: &RpcMetrics,
+    wire_version: TableWireVersion,
 ) -> Result<Vec<u8>> {
     let req = decode_rpc_request(bytes)?;
     reject_platform_managed_on_user_path(services, &req)?;
-    exec_rpc_request(services, role, req, metrics, false, encode_rpc_response)
+    let encode_resp = match wire_version {
+        TableWireVersion::V1 => encode_rpc_response_v1,
+        TableWireVersion::V2 => encode_rpc_response_v2,
+    };
+    exec_rpc_request(services, role, req, metrics, false, encode_resp)
 }
 
 pub(super) fn exec_rpc_request(
@@ -486,5 +524,52 @@ pub(super) fn exec_rpc_request(
         TableRpcRequest::CreateTable(s) => ctx.crud(CrudOp::CreateTable(s)),
         TableRpcRequest::ListTables => ctx.crud(CrudOp::ListTables),
         TableRpcRequest::DeleteTable(id) => ctx.crud(CrudOp::DeleteTable(id)),
+        TableRpcRequest::Fenced { fences, inner } => {
+            if matches!(&*inner, TableRpcRequest::Fenced { .. }) {
+                return Err(Error::InvalidArgument(
+                    "nested schema incarnation fences are not allowed".into(),
+                ));
+            }
+            let mut fenced = services.clone();
+            let mut enforced_by_port = false;
+            if let Some(table) = services.table.with_schema_fences(&fences) {
+                fenced.table = table;
+                enforced_by_port = true;
+            }
+            if let Some(scan) = &services.scan
+                && let Some(fenced_scan) = scan.with_schema_fences(&fences)
+            {
+                fenced.scan = Some(fenced_scan);
+                enforced_by_port = true;
+            }
+            if let Some(vector) = &services.vector
+                && let Some(fenced_vector) = vector.with_schema_fences(&fences)
+            {
+                fenced.vector = Some(fenced_vector);
+                enforced_by_port = true;
+            }
+            if !enforced_by_port && !fences.is_empty() {
+                let Some(dir) = services.directory.as_deref() else {
+                    return Err(Error::Conflict(
+                        "table RPC service does not support required schema incarnation fencing"
+                            .into(),
+                    ));
+                };
+                for (tid, expected) in &fences {
+                    let schema = dir.get_table_schema(*tid)?;
+                    let actual = schema.incarnation_fingerprint();
+                    if actual != *expected {
+                        return Err(Error::Conflict(
+                            format!(
+                                "table '{}' ({}) schema mismatch: expected incarnation {expected:#018x}, got {actual:#018x}",
+                                schema.name, tid.0
+                            )
+                            .into(),
+                        ));
+                    }
+                }
+            }
+            exec_rpc_request(&fenced, role, *inner, metrics, allow_platform, encode_resp)
+        }
     }
 }

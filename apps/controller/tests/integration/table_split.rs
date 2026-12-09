@@ -385,8 +385,13 @@ fn table_crud_online_partition_split_rollback_compaction_and_delete() -> Result<
         limit: 10,
         scope: Default::default(),
     })?;
+    let expected_schema = TableSchema {
+        incarnation: created.schema.incarnation,
+        ..s1.clone()
+    };
     assert!(
-        created.schema == s1
+        created.schema.incarnation != 0
+            && created.schema == expected_schema
             && c2.directory.partitions.len() == 2
             && matches!(
                 admin.create_table(&CreateTableRequest {

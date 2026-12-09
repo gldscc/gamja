@@ -5,6 +5,7 @@ use crate::{
     coordinator_2pc::PartitionExecutor,
     error::{DynamoError, DynamoErrorMapper},
     mapper::TableControlPlane,
+    schema_refresh::{RefreshResult, SCHEMA_MISMATCH_REFRESH_COOLDOWN, SchemaRefreshCoalescer},
     vector::VectorGatewayBackend,
 };
 use contracts::table::{
@@ -12,8 +13,8 @@ use contracts::table::{
     PartitionId, PartitionRange, TableDdlPort, TableId, TableName, TablePort, TableScanPort,
     TableSchema, VectorSearchPort,
 };
-use model::{Error, cache::ShardedTtlClockCache};
-use std::{sync::Arc, time::Duration};
+use model::Error;
+use std::sync::Arc;
 #[cfg(test)]
 use transport::DirectoryFetcher;
 use transport::{
@@ -25,15 +26,13 @@ use transport::{
 /// Default bounded cache capacity for on-demand table directories and schemas.
 pub const DEFAULT_LRU_CAP: usize = 4096;
 
-const SCHEMA_MISMATCH_REFRESH_COOLDOWN: Duration = Duration::from_secs(1);
-
 /// Live cluster backend wiring `ControllerClient` + `AgentPool` + `PooledTableClient`
 /// with bounded on-demand CLOCK directory and schema caching.
 pub struct LiveTableBackend {
     pub(crate) pool: AgentPool,
     controller: Option<ControllerClient>,
     pooled: PooledTableClient,
-    schema_refresh_cooldown: ShardedTtlClockCache<String, ()>,
+    schema_refresh: SchemaRefreshCoalescer,
 }
 
 impl LiveTableBackend {
@@ -52,7 +51,7 @@ impl LiveTableBackend {
             pool,
             controller,
             pooled,
-            schema_refresh_cooldown: ShardedTtlClockCache::new(
+            schema_refresh: SchemaRefreshCoalescer::new(
                 cap.min(DEFAULT_LRU_CAP),
                 SCHEMA_MISMATCH_REFRESH_COOLDOWN,
             ),
@@ -135,6 +134,7 @@ impl TableControlPlane for LiveTableBackend {
                 directory,
             }
         };
+        self.schema_refresh.invalidate(&req.schema.name);
         self.pooled.invalidate_schema_by_name(&req.schema.name);
         self.pooled.invalidate_table(req.schema.id);
         let _ = self.pooled.put_cached_schema(reply.schema.clone());
@@ -260,6 +260,7 @@ impl TableControlPlane for LiveTableBackend {
                 deleted: true,
             }
         };
+        self.schema_refresh.invalidate(table_name);
         self.pooled.invalidate_schema_by_name(table_name);
         self.pooled.invalidate_table(reply.table_id);
         Ok(reply)
@@ -278,10 +279,27 @@ impl PartitionExecutor for LiveTableBackend {
         }
         let parsed =
             TableName::parse(table_name).map_err(|e| DynamoError::validation(e.to_string()))?;
-        let schema = self
-            .pooled
-            .schema_by_name(&parsed)
-            .map_err(DynamoErrorMapper::from_model_error)?;
+        let schema = if let Some(cached) = self.pooled.cached_schema_by_name(parsed.as_str()) {
+            cached
+        } else {
+            match self.schema_refresh.coalesce_miss(parsed.as_str(), || {
+                self.pooled
+                    .schema_by_name(&parsed)
+                    .map_err(DynamoErrorMapper::from_model_error)
+            })? {
+                RefreshResult::Refreshed(schema) => schema,
+                RefreshResult::Fenced => {
+                    self.pooled.invalidate_schema_by_name(parsed.as_str());
+                    self.pooled
+                        .schema_by_name(&parsed)
+                        .map_err(DynamoErrorMapper::from_model_error)?
+                }
+                RefreshResult::NotFoundCooldown | RefreshResult::Bypassed => self
+                    .pooled
+                    .schema_by_name(&parsed)
+                    .map_err(DynamoErrorMapper::from_model_error)?,
+            }
+        };
         if schema.is_platform_managed() {
             return Err(DynamoError::access_denied(format!(
                 "access to platform-managed table '{table_name}' is forbidden"
@@ -364,6 +382,9 @@ impl PartitionExecutor for LiveTableBackend {
     }
 
     fn invalidate_table(&self, table_id: TableId) {
+        if let Some(cached) = self.pooled.cached_schema(table_id) {
+            self.schema_refresh.invalidate(&cached.name);
+        }
         self.pooled.invalidate_table(table_id);
     }
 
@@ -377,15 +398,18 @@ impl PartitionExecutor for LiveTableBackend {
         let Ok(name_key) = TableName::parse(table_name) else {
             return Ok(None);
         };
-        if self.schema_refresh_cooldown.get(table_name).is_some() {
-            return Ok(None);
+        match self.schema_refresh.refresh_outcome(table_name, || {
+            self.pooled
+                .refresh_schema_by_name(&name_key)
+                .map_err(DynamoErrorMapper::from_model_error)
+        })? {
+            RefreshResult::Refreshed(schema) => Ok(Some(schema)),
+            RefreshResult::Fenced => {
+                self.pooled.invalidate_schema_by_name(table_name);
+                Ok(None)
+            }
+            RefreshResult::NotFoundCooldown | RefreshResult::Bypassed => Ok(None),
         }
-        self.schema_refresh_cooldown
-            .insert(table_name.to_owned(), ());
-        self.pooled
-            .refresh_schema_by_name(&name_key)
-            .map(Some)
-            .map_err(DynamoErrorMapper::from_model_error)
     }
 }
 
@@ -1423,5 +1447,109 @@ mod tests {
         ctrl_srv.shutdown().unwrap();
         srv_a.shutdown().unwrap();
         srv_b.shutdown().unwrap();
+    }
+
+    /// Finding 4: While a leader `try_refresh_schema_on_mismatch` is in flight (having evicted
+    /// `PooledTableClient`'s cached name entry before `DescribeTable`), a concurrent
+    /// `resolve_schema` cache miss joins the same singleflight coalescer so controller RPC count == 1.
+    #[test]
+    fn live_backend_coalesces_resolve_schema_miss_with_inflight_refresh() {
+        use std::sync::Barrier;
+        use transport::{
+            ControllerHandler, ControllerHttpResponse, DescribeTableReply, start_controller_tls,
+        };
+
+        let next_id = Arc::new(AtomicU64::new(11));
+        let describe_calls = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+
+        let next_id_c = Arc::clone(&next_id);
+        let calls_c = Arc::clone(&describe_calls);
+        let entered_c = Arc::clone(&entered);
+        let release_c = Arc::clone(&release);
+        let handler: Arc<ControllerHandler> = Arc::new(move |req| {
+            let next_id = Arc::clone(&next_id_c);
+            let calls = Arc::clone(&calls_c);
+            let entered = Arc::clone(&entered_c);
+            let release = Arc::clone(&release_c);
+            Box::pin(async move {
+                if !req.path.contains("describe") {
+                    return ControllerHttpResponse::json(404, b"{}".to_vec());
+                }
+                let call = calls.fetch_add(1, Ordering::AcqRel) + 1;
+                if call == 2 {
+                    tokio::task::spawn_blocking(move || {
+                        entered.wait();
+                        release.wait();
+                    })
+                    .await
+                    .unwrap();
+                }
+                let id = next_id.load(Ordering::Acquire);
+                let schema = make_schema(id, "orders", false, 10, 10);
+                let directory = split_dir(schema.id, 1, &[]);
+                let reply = DescribeTableReply { schema, directory };
+                ControllerHttpResponse::json(200, serde_json::to_vec(&reply).unwrap())
+            })
+        });
+
+        let (ca, sc, sk, cc, ck) = test_mtls_pems();
+        let bind_zero = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
+        let ctrl_srv = start_controller_tls(
+            ServerConfig::mtls(bind_zero),
+            MultiplexServices::default().with_controller_api(handler),
+            &sc,
+            &sk,
+            &ca,
+        )
+        .unwrap();
+        let ctrl = ControllerClient::connect_mtls(
+            vec![format!("https://{}", ctrl_srv.address())],
+            &ca,
+            &cc,
+            &ck,
+        )
+        .unwrap();
+        let pool = AgentPool::direct(
+            AgentEndpoint::direct(ctrl_srv.address()),
+            AgentPoolConfig::mtls(&ca, &cc, &ck).unwrap(),
+        )
+        .unwrap();
+        let backend = Arc::new(LiveTableBackend::with_cache_capacity(pool, Some(ctrl), 8));
+
+        // Warm cache with TableId(11) (call #1).
+        assert_eq!(backend.resolve_schema("orders").unwrap().id, TableId(11));
+        assert_eq!(describe_calls.load(Ordering::Acquire), 1);
+
+        // Simulate table recreate to TableId(22); call #2 pauses inside DescribeTable.
+        next_id.store(22, Ordering::Release);
+        let leader = {
+            let b = Arc::clone(&backend);
+            std::thread::spawn(move || b.try_refresh_schema_on_mismatch("orders"))
+        };
+        entered.wait();
+
+        // Pooled name cache was evicted by refresh_schema_by_name; concurrent resolve_schema
+        // misses pooled cache and MUST join the in-flight leader instead of firing a 2nd RPC.
+        assert!(backend.pooled.cached_schema_by_name("orders").is_none());
+        let follower = {
+            let b = Arc::clone(&backend);
+            std::thread::spawn(move || b.resolve_schema("orders"))
+        };
+        backend.schema_refresh.wait_for_waiters("orders", 1);
+
+        release.wait();
+        let leader_schema = leader.join().unwrap().unwrap().unwrap();
+        let follower_schema = follower.join().unwrap().unwrap();
+        assert_eq!(leader_schema.id, TableId(22));
+        assert_eq!(follower_schema.id, TableId(22));
+        assert_eq!(
+            describe_calls.load(Ordering::Acquire),
+            2,
+            "refresh + concurrent resolve_schema miss must issue exactly 1 refresh RPC"
+        );
+
+        ctrl_srv.shutdown().unwrap();
     }
 }

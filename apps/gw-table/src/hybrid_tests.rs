@@ -39,7 +39,7 @@ struct MockHybrid {
     vec_no_it: AtomicUsize,
     hyb_calls: AtomicUsize,
     hyb_no_it: AtomicUsize,
-    bg_keys: AtomicUsize,
+    bg_keys: Arc<AtomicUsize>,
 }
 impl MockHybrid {
     fn new(hyb_r: HybridQueryResp, mv_r: MultiVectorQueryResp) -> Self {
@@ -62,7 +62,7 @@ impl MockHybrid {
             vec_no_it: AtomicUsize::new(0),
             hyb_calls: AtomicUsize::new(0),
             hyb_no_it: AtomicUsize::new(0),
-            bg_keys: AtomicUsize::new(0),
+            bg_keys: Arc::new(AtomicUsize::new(0)),
         }
     }
 }
@@ -89,6 +89,24 @@ impl TestTablePort for MockHybrid {
             })
             .collect();
         Ok(BatchGetResp { tables })
+    }
+    fn with_schema_fences(
+        &self,
+        _fences: &[(contracts::table::TableId, u64)],
+    ) -> Option<Arc<dyn contracts::table::TablePort>> {
+        Some(Arc::new(Self {
+            vec_r: Mutex::new(VectorQueryResp {
+                hits: vec![],
+                probed_lists: 0,
+            }),
+            hyb_r: self.hyb_r.clone(),
+            mv_r: self.mv_r.clone(),
+            items: self.items.clone(),
+            vec_no_it: AtomicUsize::new(0),
+            hyb_calls: AtomicUsize::new(0),
+            hyb_no_it: AtomicUsize::new(0),
+            bg_keys: Arc::clone(&self.bg_keys),
+        }))
     }
 }
 impl_table_port!(MockHybrid);

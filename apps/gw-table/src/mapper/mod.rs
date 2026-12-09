@@ -103,8 +103,12 @@ impl TargetOp {
 }
 
 /// Function pointer type for operation-specific `dynamodb:LeadingKeys` extractors.
+///
+/// Returns `Ok(true)` when key extraction observed a schema mismatch (missing PK or scalar kind
+/// mismatch) against the supplied schema, signaling `extract_for_table` to attempt a coalesced
+/// schema refresh before finalizing authorization.
 pub type LeadingKeysExtractor =
-    fn(&Map<String, Value>, &str, &TableSchema, &mut BTreeSet<String>) -> model::Result<()>;
+    fn(&Map<String, Value>, &str, &TableSchema, &mut BTreeSet<String>) -> model::Result<bool>;
 
 /// Canonical operation metadata, validation, key extraction, and dispatch descriptor (`TableOpSpec`).
 #[derive(Clone, Copy)]
@@ -168,7 +172,7 @@ impl TargetSpec {
         table_name: &str,
         schema: &TableSchema,
         out: &mut BTreeSet<String>,
-    ) -> model::Result<()> {
+    ) -> model::Result<bool> {
         (self.leading_keys)(obj, table_name, schema, out)
     }
 

@@ -1,6 +1,6 @@
 //! Binary wire encoder for `TableRpcRequest`.
 
-use super::{TableRpcRequest, Writer};
+use super::{FrameKind, MAX_SCHEMA_FENCES, TableRpcRequest, Writer, encode_framed};
 use crate::table::{
     dto::{
         AckCdcReq, BatchGetReq, BatchWriteOp, BatchWriteReq, BatchWriteTableOps, CompactVectorsReq,
@@ -18,6 +18,56 @@ use crate::table::{
 };
 use model::{Error, Result};
 use std::collections::BTreeMap;
+
+/// Negotiated wire protocol version for `:7000` Table RPC frames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum TableWireVersion {
+    /// Legacy pre-incarnation wire format (`CreateTable` tag 23, `TableSchema` resp tag 13,
+    /// `TableList` resp tag 20). Cannot carry `Fenced` (tag 27) requests.
+    V1,
+    /// Incarnation-aware wire format (`CreateTable` tag 28, `Fenced` tag 27,
+    /// `TableSchemaV2` resp tag 21, `TableListV2` resp tag 22).
+    #[default]
+    V2,
+}
+
+impl TableWireVersion {
+    pub const fn as_header_value(self) -> &'static str {
+        match self {
+            Self::V1 => "1",
+            Self::V2 => "2",
+        }
+    }
+
+    /// Negotiates the wire version from an optional `x-gamja-table-wire-version` header.
+    /// Absent header indicates a pre-upgrade V1 peer; numeric versions `>= 2` negotiate V2;
+    /// `0` or malformed values fail closed with `InvalidArgument`.
+    pub fn from_header_value(raw: Option<&str>) -> Result<Self> {
+        let Some(raw) = raw else {
+            return Ok(Self::V1);
+        };
+        let parsed = raw.trim().parse::<u8>().map_err(|_| {
+            Error::InvalidArgument("invalid x-gamja-table-wire-version header".into())
+        })?;
+        match parsed {
+            1 => Ok(Self::V1),
+            2.. => Ok(Self::V2),
+            0 => Err(Error::InvalidArgument(
+                "invalid x-gamja-table-wire-version header".into(),
+            )),
+        }
+    }
+}
+
+/// Encodes a `TableRpcRequest` using an explicit negotiated [`TableWireVersion`].
+pub fn encode_rpc_request_versioned(
+    req: &TableRpcRequest,
+    version: TableWireVersion,
+) -> Result<Vec<u8>> {
+    encode_framed(FrameKind::RpcRequest, |w| {
+        w.write_rpc_req_versioned(req, version)
+    })
+}
 
 impl Writer<'_> {
     fn write_names_map(&mut self, map: &BTreeMap<String, String>) -> Result<()> {
@@ -140,6 +190,14 @@ impl Writer<'_> {
     }
 
     pub(crate) fn write_rpc_req(&mut self, req: &TableRpcRequest) -> Result<()> {
+        self.write_rpc_req_versioned(req, TableWireVersion::V2)
+    }
+
+    pub(crate) fn write_rpc_req_versioned(
+        &mut self,
+        req: &TableRpcRequest,
+        version: TableWireVersion,
+    ) -> Result<()> {
         match req {
             TableRpcRequest::PutItem(r) => self.write_put_item(r),
             TableRpcRequest::GetItem(r) => self.write_get_item(r),
@@ -181,8 +239,16 @@ impl Writer<'_> {
             }
             TableRpcRequest::CreateTable(schema) => {
                 schema.validate()?;
-                self.u8(23);
-                self.write_schema(schema)
+                match version {
+                    TableWireVersion::V1 => {
+                        self.u8(23);
+                        self.write_schema_v1(schema)
+                    }
+                    TableWireVersion::V2 => {
+                        self.u8(28);
+                        self.write_schema_v2(schema)
+                    }
+                }
             }
             TableRpcRequest::ListTables => {
                 self.u8(24);
@@ -190,7 +256,40 @@ impl Writer<'_> {
             }
             TableRpcRequest::DeleteTable(id) => self.write_table_id_req(25, *id),
             TableRpcRequest::ApplyGsiBatch(r) => self.write_apply_gsi_batch(r),
+            TableRpcRequest::Fenced { fences, inner } => {
+                if version == TableWireVersion::V1 {
+                    return Err(Error::Conflict(
+                        "schema incarnation fencing requires table wire version 2".into(),
+                    ));
+                }
+                self.write_fenced(fences, inner)
+            }
         }
+    }
+
+    fn write_fenced(&mut self, fences: &[(TableId, u64)], inner: &TableRpcRequest) -> Result<()> {
+        if fences.is_empty() || fences.len() > MAX_SCHEMA_FENCES {
+            return Err(Error::InvalidArgument(
+                format!(
+                    "schema fence count {} out of bounds (1..={MAX_SCHEMA_FENCES})",
+                    fences.len()
+                )
+                .into(),
+            ));
+        }
+        if matches!(inner, TableRpcRequest::Fenced { .. }) {
+            return Err(Error::InvalidArgument(
+                "nested schema incarnation fences are not allowed".into(),
+            ));
+        }
+        self.u8(27);
+        self.len_u32(fences.len(), "schema fences")?;
+        for (table_id, incarnation) in fences {
+            table_id.validate()?;
+            self.u64(table_id.0);
+            self.u64(*incarnation);
+        }
+        self.write_rpc_req(inner)
     }
 
     fn write_put_item(&mut self, r: &PutItemReq) -> Result<()> {

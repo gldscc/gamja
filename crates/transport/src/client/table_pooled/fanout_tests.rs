@@ -283,6 +283,7 @@ impl PartitionDirectoryPort for FanoutAgent {
                 write_capacity_units: 10,
             },
             created_at_ms: 1_700_000_000_000,
+            incarnation: 0,
         })
     }
     fn get_table_schema_by_name(&self, name: &TableName) -> Result<TableSchema> {

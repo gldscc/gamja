@@ -1,6 +1,6 @@
 //! Binary wire encoder and decoder for `TableRpcResponse`.
 
-use super::{Reader, TableRpcResponse, Writer};
+use super::{FrameKind, Reader, TableRpcResponse, TableWireVersion, Writer, encode_framed};
 use crate::table::{
     dto::{
         BatchGetResp, BatchGetTableItems, BatchWriteResp, CdcEventKind, CompactVectorsResp,
@@ -44,10 +44,12 @@ enum RespTag {
     HybridQuery = 18,
     MultiVectorQuery = 19,
     TableList = 20,
+    TableSchemaV2 = 21,
+    TableListV2 = 22,
 }
 
 impl RespTag {
-    const fn of(resp: &TableRpcResponse) -> Self {
+    const fn of(resp: &TableRpcResponse, version: TableWireVersion) -> Self {
         match resp {
             TableRpcResponse::PutItem(_) => Self::PutItem,
             TableRpcResponse::GetItem(_) => Self::GetItem,
@@ -62,14 +64,20 @@ impl RespTag {
             TableRpcResponse::Ack => Self::Ack,
             TableRpcResponse::VectorQuery(_) => Self::VectorQuery,
             TableRpcResponse::CompactVectors(_) => Self::CompactVectors,
-            TableRpcResponse::TableSchema(_) => Self::TableSchema,
+            TableRpcResponse::TableSchema(_) => match version {
+                TableWireVersion::V1 => Self::TableSchema,
+                TableWireVersion::V2 => Self::TableSchemaV2,
+            },
             TableRpcResponse::DirectorySnapshot(_) => Self::DirectorySnapshot,
             TableRpcResponse::PartitionRange(_) => Self::PartitionRange,
             TableRpcResponse::PollCdc(_) => Self::PollCdc,
             TableRpcResponse::Metrics(_) => Self::Metrics,
             TableRpcResponse::HybridQuery(_) => Self::HybridQuery,
             TableRpcResponse::MultiVectorQuery(_) => Self::MultiVectorQuery,
-            TableRpcResponse::TableList(_) => Self::TableList,
+            TableRpcResponse::TableList(_) => match version {
+                TableWireVersion::V1 => Self::TableList,
+                TableWireVersion::V2 => Self::TableListV2,
+            },
         }
     }
 
@@ -96,6 +104,8 @@ impl RespTag {
             18 => Ok(Self::HybridQuery),
             19 => Ok(Self::MultiVectorQuery),
             20 => Ok(Self::TableList),
+            21 => Ok(Self::TableSchemaV2),
+            22 => Ok(Self::TableListV2),
             _ => Err(Error::corruption("unknown table RPC response tag")),
         }
     }
@@ -124,9 +134,27 @@ struct DecodedPage {
     scanned_count: usize,
 }
 
+/// Encodes a `TableRpcResponse` using an explicit negotiated [`TableWireVersion`].
+pub fn encode_rpc_response_versioned(
+    resp: &TableRpcResponse,
+    version: TableWireVersion,
+) -> Result<Vec<u8>> {
+    encode_framed(FrameKind::RpcResponse, |w| {
+        w.write_rpc_resp_versioned(resp, version)
+    })
+}
+
 impl Writer<'_> {
     pub(crate) fn write_rpc_resp(&mut self, resp: &TableRpcResponse) -> Result<()> {
-        let tag = RespTag::of(resp);
+        self.write_rpc_resp_versioned(resp, TableWireVersion::V2)
+    }
+
+    pub(crate) fn write_rpc_resp_versioned(
+        &mut self,
+        resp: &TableRpcResponse,
+        version: TableWireVersion,
+    ) -> Result<()> {
+        let tag = RespTag::of(resp, version);
         match resp {
             TableRpcResponse::PutItem(r) => self.write_opt_item_resp(tag, r.attributes.as_ref()),
             TableRpcResponse::GetItem(r) => self.write_opt_item_resp(tag, r.item.as_ref()),
@@ -154,7 +182,7 @@ impl Writer<'_> {
             }
             TableRpcResponse::VectorQuery(r) => self.write_vector_query_resp(r),
             TableRpcResponse::CompactVectors(r) => self.write_compact_vectors_resp(r),
-            TableRpcResponse::TableSchema(s) => self.write_validated_schema_resp(s),
+            TableRpcResponse::TableSchema(s) => self.write_validated_schema_resp(s, version),
             TableRpcResponse::DirectorySnapshot(d) => self.write_validated_directory_resp(d),
             TableRpcResponse::PartitionRange(p) => self.write_validated_partition_resp(p),
             TableRpcResponse::PollCdc(r) => self.write_poll_cdc_resp(r),
@@ -171,7 +199,10 @@ impl Writer<'_> {
                 self.u8(tag as u8);
                 self.vec(tables, |w, s| {
                     s.validate()?;
-                    w.write_schema(s)
+                    match version {
+                        TableWireVersion::V1 => w.write_schema_v1(s),
+                        TableWireVersion::V2 => w.write_schema_v2(s),
+                    }
                 })
             }
         }
@@ -248,10 +279,22 @@ impl Writer<'_> {
 
     // -- Schema & Topology responses -----------------------------------------
 
-    fn write_validated_schema_resp(&mut self, s: &TableSchema) -> Result<()> {
+    fn write_validated_schema_resp(
+        &mut self,
+        s: &TableSchema,
+        version: TableWireVersion,
+    ) -> Result<()> {
         s.validate()?;
-        self.u8(RespTag::TableSchema as u8);
-        self.write_schema(s)
+        match version {
+            TableWireVersion::V1 => {
+                self.u8(RespTag::TableSchema as u8);
+                self.write_schema_v1(s)
+            }
+            TableWireVersion::V2 => {
+                self.u8(RespTag::TableSchemaV2 as u8);
+                self.write_schema_v2(s)
+            }
+        }
     }
 
     fn write_validated_directory_resp(&mut self, d: &PartitionDirectorySnapshot) -> Result<()> {
@@ -347,7 +390,10 @@ impl<'a> Reader<'a> {
                 self.read_compact_vectors_resp()?,
             )),
             RespTag::TableSchema => Ok(TableRpcResponse::TableSchema(Box::new(
-                self.read_validated_schema_resp()?,
+                self.read_validated_schema_resp(false)?,
+            ))),
+            RespTag::TableSchemaV2 => Ok(TableRpcResponse::TableSchema(Box::new(
+                self.read_validated_schema_resp(true)?,
             ))),
             RespTag::DirectorySnapshot => Ok(TableRpcResponse::DirectorySnapshot(
                 self.read_validated_directory_resp()?,
@@ -364,7 +410,12 @@ impl<'a> Reader<'a> {
                 self.read_multi_vector_query_resp()?,
             )),
             RespTag::TableList => Ok(TableRpcResponse::TableList(self.vec(4096, |r| {
-                let s = r.read_schema()?;
+                let s = r.read_schema_v1()?;
+                s.validate()?;
+                Ok(s)
+            })?)),
+            RespTag::TableListV2 => Ok(TableRpcResponse::TableList(self.vec(4096, |r| {
+                let s = r.read_schema_v2()?;
                 s.validate()?;
                 Ok(s)
             })?)),
@@ -441,8 +492,12 @@ impl<'a> Reader<'a> {
 
     // -- Schema & Topology responses -----------------------------------------
 
-    fn read_validated_schema_resp(&mut self) -> Result<TableSchema> {
-        let s = self.read_schema()?;
+    fn read_validated_schema_resp(&mut self, with_incarnation: bool) -> Result<TableSchema> {
+        let s = if with_incarnation {
+            self.read_schema_v2()?
+        } else {
+            self.read_schema_v1()?
+        };
         s.validate()?;
         Ok(s)
     }
@@ -559,6 +614,7 @@ mod tests {
                 write_capacity_units: 5,
             },
             created_at_ms: 100,
+            incarnation: 0,
         }
     }
 
@@ -824,7 +880,7 @@ mod tests {
                     segment_bytes: 2048,
                 }),
             ),
-            (13, TableRpcResponse::TableSchema(Box::new(schema.clone()))),
+            (21, TableRpcResponse::TableSchema(Box::new(schema.clone()))),
             (14, TableRpcResponse::DirectorySnapshot(dir)),
             (15, TableRpcResponse::PartitionRange(part)),
             (
@@ -879,7 +935,7 @@ mod tests {
                     }),
                 }),
             ),
-            (20, TableRpcResponse::TableList(vec![schema])),
+            (22, TableRpcResponse::TableList(vec![schema])),
         ];
 
         assert_eq!(cases.len(), 21);
@@ -897,7 +953,7 @@ mod tests {
 
     #[test]
     fn corrupt_response_tags_and_cdc_kinds_are_rejected() {
-        assert!(decode_rpc_response(&frame(21, &[])).is_err());
+        assert!(decode_rpc_response(&frame(23, &[])).is_err());
         assert!(decode_rpc_response(&frame(255, &[])).is_err());
         assert!(decode_rpc_response(&frame(9, &[2])).is_err());
         assert!(decode_rpc_response(&frame(10, &[0])).is_err());

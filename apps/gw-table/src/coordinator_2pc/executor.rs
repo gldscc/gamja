@@ -66,6 +66,8 @@ pub trait PartitionExecutor: Send + Sync {
     ) -> std::result::Result<Option<Arc<TableSchema>>, DynamoError> {
         Ok(None)
     }
+    /// Pin `schema` for `table_name` as authorization-locked for the remainder of the request.
+    fn lock_authz_schema(&self, _table_name: &str, _schema: Arc<TableSchema>) {}
 }
 
 pub(super) struct GatewayTx2pcResolver<'a> {

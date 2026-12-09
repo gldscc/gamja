@@ -91,6 +91,11 @@ impl QueryPlan for HybridPlan {
         req.include_item = include_item;
     }
 
+    #[cfg(test)]
+    fn set_table_id(req: &mut Self::Req, table_id: TableId) {
+        req.table_id = table_id;
+    }
+
     fn execute_branch(
         port: &dyn TableBranchPort,
         req: &Self::Req,
@@ -219,6 +224,11 @@ impl QueryPlan for MultiVecPlan {
 
     fn set_include_item(req: &mut Self::Req, include_item: bool) {
         req.include_item = include_item;
+    }
+
+    #[cfg(test)]
+    fn set_table_id(req: &mut Self::Req, table_id: TableId) {
+        req.table_id = table_id;
     }
 
     fn execute_branch(
@@ -469,6 +479,7 @@ mod tests {
                     write_capacity_units: 10,
                 },
                 created_at_ms: 0,
+                incarnation: 0,
             }),
             dir: Arc::new(PartitionDirectorySnapshot {
                 table_id: tid,

@@ -36,9 +36,12 @@ struct ListTablesReplyRef<'a> {
 pub(super) fn create_and_sync_table(
     consensus: &ConsensusEngine,
     peer: &PeerPrincipal,
-    schema: TableSchema,
+    mut schema: TableSchema,
     initial_partitions: usize,
 ) -> std::result::Result<(TableSchema, PartitionDirectorySnapshot), ControllerHttpResponse> {
+    if schema.incarnation == 0 {
+        schema.incarnation = contracts::table::allocate_table_incarnation();
+    }
     let store = consensus.store();
     let now_ms = now_ms();
     let bounds = initial_partition_bounds(initial_partitions);

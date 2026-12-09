@@ -53,7 +53,7 @@ impl Tx2pcResolver for MicroStoreTx2pcResolver<'_> {
                     "Transaction request cannot include multiple operations on one item".into(),
                 ));
             }
-            let port: Arc<dyn TablePort> = eng;
+            let port: Arc<dyn TablePort> = self.0.table_port_for_runtime(eng);
             out.push(ResolvedTxAction {
                 index,
                 table_id,
@@ -82,7 +82,7 @@ impl MicroStoreTableRouter {
         if by_shard.len() == 1
             && let Some((eng, _)) = by_shard.values().next()
         {
-            return eng.batch_get(req);
+            return self.table_port_for_runtime(Arc::clone(eng)).batch_get(req);
         }
         let mut ordered: Vec<Option<BatchGetTableItems>> = vec![None; req.tables.len()];
         for (_, (eng, entries)) in by_shard {
@@ -90,7 +90,7 @@ impl MicroStoreTableRouter {
             let sub_req = BatchGetReq {
                 tables: entries.into_iter().map(|(_, t)| t).collect(),
             };
-            let sub_resp = eng.batch_get(&sub_req)?;
+            let sub_resp = self.table_port_for_runtime(eng).batch_get(&sub_req)?;
             if sub_resp.tables.len() != indices.len() {
                 return Err(Error::backend_message(
                     "shard batch_get response length mismatch",
@@ -120,11 +120,15 @@ impl MicroStoreTableRouter {
         if by_shard.len() == 1
             && let Some((eng, _)) = by_shard.values().next()
         {
-            return eng.batch_write(req);
+            return self
+                .table_port_for_runtime(Arc::clone(eng))
+                .batch_write(req);
         }
         let mut unprocessed = Vec::new();
         for (_, (eng, tables)) in by_shard {
-            let sub_resp = eng.batch_write(&BatchWriteReq { tables })?;
+            let sub_resp = self
+                .table_port_for_runtime(eng)
+                .batch_write(&BatchWriteReq { tables })?;
             unprocessed.extend(sub_resp.unprocessed);
         }
         Ok(BatchWriteResp { unprocessed })
@@ -143,20 +147,18 @@ impl MicroStoreTableRouter {
         &self,
         req: &PrepareTransactReq,
     ) -> Result<PrepareTransactResp> {
-        let shard = self.shard_for_table(req.action.table_id())?;
-        self.resolve_shard_engine(&shard)?
+        self.table_port_for_table(req.action.table_id())?
             .prepare_transact_item(req)
     }
 
     pub(super) fn commit_transact_sharded(&self, req: &CommitTransactReq) -> Result<()> {
         req.validate()?;
-        let shard = self.shard_for_table(req.table_id)?;
-        self.resolve_shard_engine(&shard)?.commit_transact(req)
+        self.table_port_for_table(req.table_id)?
+            .commit_transact(req)
     }
 
     pub(super) fn abort_transact_sharded(&self, req: &AbortTransactReq) -> Result<()> {
         req.validate()?;
-        let shard = self.shard_for_table(req.table_id)?;
-        self.resolve_shard_engine(&shard)?.abort_transact(req)
+        self.table_port_for_table(req.table_id)?.abort_transact(req)
     }
 }

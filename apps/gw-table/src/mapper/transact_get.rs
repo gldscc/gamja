@@ -338,20 +338,20 @@ mod tests {
     use serde_json::json;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    #[derive(Default)]
+    #[derive(Clone, Default)]
     struct MockGetPort {
-        rows: Mutex<BTreeMap<(TableId, String), Item>>,
-        locked_keys: Mutex<BTreeSet<(TableId, String)>>,
-        fail_moved: AtomicBool,
-        get_calls: AtomicUsize,
-        all_consistent: AtomicBool,
+        rows: Arc<Mutex<BTreeMap<(TableId, String), Item>>>,
+        locked_keys: Arc<Mutex<BTreeSet<(TableId, String)>>>,
+        fail_moved: Arc<AtomicBool>,
+        get_calls: Arc<AtomicUsize>,
+        all_consistent: Arc<AtomicBool>,
         probe: Option<Arc<ConcurrencyProbe>>,
     }
 
     impl MockGetPort {
         fn new(probe: Option<Arc<ConcurrencyProbe>>) -> Self {
             Self {
-                all_consistent: AtomicBool::new(true),
+                all_consistent: Arc::new(AtomicBool::new(true)),
                 probe,
                 ..Default::default()
             }
@@ -401,6 +401,9 @@ mod tests {
                 .cloned()
                 .map(|full| apply_mock_projection(full, req));
             Ok(GetItemResp { item })
+        }
+        fn with_schema_fences(&self, _fences: &[(TableId, u64)]) -> Option<Arc<dyn TablePort>> {
+            Some(Arc::new(self.clone()))
         }
     }
     impl_table_port!(MockGetPort);

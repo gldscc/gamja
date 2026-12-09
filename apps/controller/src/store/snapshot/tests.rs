@@ -34,6 +34,7 @@ fn sample_schema(id: u64, name: &str, created_at_ms: u64) -> TableSchema {
         ttl: None,
         throughput: ProvisionedThroughput::default(),
         created_at_ms,
+        incarnation: 0,
         ownership: TableOwnership::User,
     }
 }
