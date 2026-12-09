@@ -1,4 +1,7 @@
-use super::{Inner, Snapshot, read};
+#[cfg(test)]
+mod tests;
+
+use super::{Inner, Snapshot, delta_overlay::OverlayExportCursor, read};
 use crate::{
     Error, Result,
     budget::{Class, Lease},
@@ -10,7 +13,7 @@ use std::borrow::Borrow;
 /// Values may contain Addresses: copying these bytes is not a self-contained volume rebuild.
 pub struct Export<S = Snapshot> {
     cursor: tree::Cursor,
-    last_overlay_key: Option<Vec<u8>>,
+    overlay: OverlayExportCursor,
     stored: Option<tree::RowCandidate>,
     failed: bool,
     snapshot: S,
@@ -50,14 +53,18 @@ impl<S: Borrow<Snapshot>> Export<S> {
         let view = snapshot.borrow();
         view.check_pin()?;
         let mut working = read::reserve_cursor(&view.inner)?;
-        // The pending base key and overlay resume key can both outlive a cursor step.
-        let has_overlay = !view.overlay.is_empty();
-        let overlay_key_bytes = if has_overlay { tree::MAX_KEY_BYTES } else { 0 };
-        working.resize(working.bytes() + tree::MAX_KEY_BYTES + overlay_key_bytes)?;
+        // Reserve room for the pending base key and the batch of shared overlay row handles.
+        let overlay_bytes = if view.overlay.is_empty() {
+            0
+        } else {
+            OverlayExportCursor::WORKING_BYTES
+        };
+        working.resize(working.bytes() + tree::MAX_KEY_BYTES + overlay_bytes)?;
         let cursor = view.tree.cursor(after)?;
+        let overlay = OverlayExportCursor::new(&view.overlay, after);
         Ok(Self {
             cursor,
-            last_overlay_key: after.filter(|_| has_overlay).map(<[u8]>::to_vec),
+            overlay,
             stored: None,
             failed: false,
             snapshot,
@@ -77,10 +84,7 @@ impl<S: Borrow<Snapshot>> Export<S> {
         }
         let view = self.snapshot.borrow();
         view.check_pin()?;
-        let overlay_next = view
-            .overlay
-            .range_scan(self.last_overlay_key.as_deref(), false)
-            .next();
+        let overlay_next = self.overlay.peek(&view.overlay);
         if self.stored.is_none() {
             self.stored = self
                 .cursor
@@ -93,7 +97,7 @@ impl<S: Borrow<Snapshot>> Export<S> {
             {
                 self.stored = stored;
                 let row = read::retain_row(&view.inner, key, value)?;
-                self.last_overlay_key = Some(row.key.clone());
+                self.overlay.advance();
                 Ok(Some(row))
             }
             (_, Some(stored)) => {
