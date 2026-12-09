@@ -6,6 +6,7 @@ pub mod idp;
 mod idp_oauth;
 
 use crate::IdVaultService;
+use auth::http::front_door::{FrontDoorTransport, TrustedProxy};
 use auth::sigv4::SigV4Request;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::{Buf, Bytes};
@@ -23,24 +24,29 @@ use std::{
     sync::{Arc, atomic::Ordering},
 };
 
+/// Serve one HTTP request from the direct socket peer `remote_ip` whose verified cluster mTLS
+/// identity is `principal` (forwarded headers are trusted only from `PeerRole::Edge`).
 pub async fn handle_hyper_request(
     svc: Arc<IdVaultService>,
     req: Request<Incoming>,
     remote_ip: Option<IpAddr>,
+    principal: Option<&pki::PeerPrincipal>,
 ) -> Response<Full<Bytes>> {
-    handle_http_body(svc, req, remote_ip).await
+    handle_http_body(svc, req, remote_ip, principal).await
 }
 
 pub async fn handle_http_body<B>(
     svc: Arc<IdVaultService>,
     req: Request<B>,
     remote_ip: Option<IpAddr>,
+    principal: Option<&pki::PeerPrincipal>,
 ) -> Response<Full<Bytes>>
 where
     B: Body + Unpin,
     B::Data: Buf,
 {
     let (parts, body) = req.into_parts();
+    let remote = TrustedProxy::resolve_edge_transport(remote_ip, principal, &parts.headers);
     let collected = match collect_budgeted_body(
         body,
         parse_content_length(&parts.headers),
@@ -59,12 +65,12 @@ where
         .map(|pq| pq.as_str())
         .unwrap_or(parts.uri.path());
     let resp = svc
-        .handle_raw(
+        .handle_resolved(
             &parts.method,
             pq,
             &parts.headers,
             collected.clone_bytes(),
-            remote_ip,
+            remote,
         )
         .await;
     drop(collected);
@@ -77,7 +83,7 @@ pub async fn dispatch_raw(
     path_and_query: &str,
     headers: &HeaderMap,
     body: Bytes,
-    remote_ip: Option<IpAddr>,
+    remote: FrontDoorTransport,
 ) -> Response<Full<Bytes>> {
     let (path, query) = match path_and_query.split_once('?') {
         Some((p, q)) => (p, q),
@@ -100,8 +106,7 @@ pub async fn dispatch_raw(
         );
     }
 
-    if let Some(resp) = handle_sys_route(svc, method, path, query, headers, &body, remote_ip).await
-    {
+    if let Some(resp) = handle_sys_route(svc, method, path, query, headers, &body, remote).await {
         return resp;
     }
 
@@ -113,13 +118,12 @@ pub async fn dispatch_raw(
     }
 
     if let Some(resp) =
-        idp::handle_idp_route(svc, method, path, query, headers, &body, remote_ip).await
+        idp::handle_idp_route(svc, method, path, query, headers, &body, remote).await
     {
         return resp;
     }
 
-    aws_compat::handle_aws_and_vault_route(svc, method, path, query, headers, &body, remote_ip)
-        .await
+    aws_compat::handle_aws_and_vault_route(svc, method, path, query, headers, &body, remote).await
 }
 
 async fn handle_sys_route(
@@ -129,7 +133,7 @@ async fn handle_sys_route(
     query: &str,
     headers: &HeaderMap,
     body: &Bytes,
-    remote_ip: Option<IpAddr>,
+    remote: FrontDoorTransport,
 ) -> Option<Response<Full<Bytes>>> {
     match (method.clone(), path) {
         (Method::GET, "/v1/sys/seal-status") => match svc.keys.status() {
@@ -138,7 +142,7 @@ async fn handle_sys_route(
         },
         (Method::POST, "/v1/sys/init") => {
             if let Err(e) =
-                require_admin_or_sigv4(svc, method, path, query, headers, body, remote_ip).await
+                require_admin_or_sigv4(svc, method, path, query, headers, body, remote).await
             {
                 return Some(json_error_response(&e));
             }
@@ -165,7 +169,7 @@ async fn handle_sys_route(
         }
         (Method::POST, "/v1/sys/unseal") => {
             if let Err(e) =
-                require_admin_or_sigv4(svc, method, path, query, headers, body, remote_ip).await
+                require_admin_or_sigv4(svc, method, path, query, headers, body, remote).await
             {
                 return Some(json_error_response(&e));
             }
@@ -182,7 +186,7 @@ async fn handle_sys_route(
         }
         (Method::POST, "/v1/sys/seal") => {
             if let Err(e) =
-                require_admin_or_sigv4(svc, method, path, query, headers, body, remote_ip).await
+                require_admin_or_sigv4(svc, method, path, query, headers, body, remote).await
             {
                 return Some(json_error_response(&e));
             }
@@ -193,7 +197,7 @@ async fn handle_sys_route(
         }
         (Method::GET, "/v1/sys/audit/verify") => {
             if let Err(e) =
-                require_admin_or_sigv4(svc, method, path, query, headers, body, remote_ip).await
+                require_admin_or_sigv4(svc, method, path, query, headers, body, remote).await
             {
                 return Some(json_error_response(&e));
             }
@@ -204,7 +208,7 @@ async fn handle_sys_route(
         }
         (Method::POST, "/v1/sys/authz/manifest") => {
             if let Err(e) =
-                require_admin_or_sigv4(svc, method, path, query, headers, body, remote_ip).await
+                require_admin_or_sigv4(svc, method, path, query, headers, body, remote).await
             {
                 return Some(json_error_response(&e));
             }
@@ -222,7 +226,7 @@ async fn handle_sys_route(
         }
         (Method::POST, "/v1/sys/authz/static-key") => {
             if let Err(e) =
-                require_admin_or_sigv4(svc, method, path, query, headers, body, remote_ip).await
+                require_admin_or_sigv4(svc, method, path, query, headers, body, remote).await
             {
                 return Some(json_error_response(&e));
             }
@@ -256,7 +260,7 @@ pub(crate) async fn require_admin_or_sigv4(
     query: &str,
     headers: &HeaderMap,
     body: &Bytes,
-    remote_ip: Option<IpAddr>,
+    remote: FrontDoorTransport,
 ) -> Result<()> {
     if let Some(expected) = &svc.admin_token
         && let Some(supplied) = bearer_or_vault_token(headers)
@@ -273,7 +277,7 @@ pub(crate) async fn require_admin_or_sigv4(
     };
     let caller = svc
         .iam
-        .verify_sigv4_with_peer(sig_req, &["iam", "sts", "kms", "secretsmanager"], remote_ip)
+        .verify_sigv4_with_peer(sig_req, &["iam", "sts", "kms", "secretsmanager"], remote)
         .await?;
     if caller.principal.namespace() == "root" {
         Ok(())
@@ -288,7 +292,7 @@ pub(crate) struct IdpAuthzReq<'a> {
     pub(crate) query: &'a str,
     pub(crate) headers: &'a HeaderMap,
     pub(crate) body: &'a Bytes,
-    pub(crate) remote_ip: Option<IpAddr>,
+    pub(crate) remote: FrontDoorTransport,
     pub(crate) tenant: Option<&'a str>,
     pub(crate) action: &'a str,
 }
@@ -315,7 +319,7 @@ pub(crate) async fn require_operator_or_tenant_iam(
         .verify_sigv4_with_peer(
             sig_req,
             &["iam", "sts", "kms", "secretsmanager"],
-            req.remote_ip,
+            req.remote,
         )
         .await?;
     if caller.principal.namespace() == "root" {
@@ -354,16 +358,6 @@ fn parse_share_input(v: &Value) -> Result<crate::crypto::ShamirShare> {
     }
     serde_json::from_str(raw)
         .map_err(|_| Error::InvalidArgument("expected '<idx>:<b64>' key".into()))
-}
-
-pub(crate) fn verified_client_ip(
-    svc: &IdVaultService,
-    headers: &HeaderMap,
-    remote_ip: Option<IpAddr>,
-) -> Option<IpAddr> {
-    svc.iam
-        .resolve_transport(remote_ip, headers, false)
-        .source_ip
 }
 
 pub(crate) fn bearer_or_vault_token(headers: &HeaderMap) -> Option<&str> {

@@ -9,6 +9,12 @@ use rustls::{
 };
 use std::{net::IpAddr, sync::Arc};
 
+mod cluster_http;
+pub use cluster_http::{
+    CLUSTER_HTTP_PEER_POLICY, ClusterHttpTls, ClusterPeerMaterial, ClusterPeerPolicy,
+    client_http_mtls_config, cluster_http_mtls,
+};
+
 /// TLS ALPN protocol identifier for HTTP/2 (`h2`) internal mTLS upstreams.
 pub const ALPN_H2: &[u8] = b"h2";
 

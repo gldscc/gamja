@@ -3038,17 +3038,18 @@ fn wave7f_track2_k8s_enroll_and_deploy_guards() {
         violations.join("\n  - ")
     );
 
-    // 3. Caddyfile routes `gamja-id:8084` before `@table_target`, narrows `@table_target`, and drops `@table_vec`.
+    // 3. Caddyfile routes gamja-id (cluster mTLS only, #646: via `gamja-edge-data:8443`) before
+    // `@table_target`, narrows `@table_target`, and drops `@table_vec`.
     let caddy_rel = "deploy/docker/proxy/Caddyfile";
     let caddy = model::fs::read_text(&root.join(caddy_rel), MAX_SOURCE_BYTES)
         .unwrap_or_else(|e| panic!("failed to read {caddy_rel}: {e}"));
     assert!(
-        caddy.contains("gamja-id:8084"),
-        "{caddy_rel} must route to gamja-id:8084"
+        caddy.contains("gamja-edge-data:8443") && !caddy.contains("gamja-id:8084"),
+        "{caddy_rel} must route gamja-id through gamja-edge-data:8443, never gamja-id:8084 directly"
     );
     assert!(
         caddy.contains("/verify-email") && caddy.contains("/v1/idp/email/*"),
-        "{caddy_rel} must route /verify-email and /v1/idp/email/* to gamja-id:8084"
+        "{caddy_rel} must route /verify-email and /v1/idp/email/* to gamja-id via gamja-edge-data"
     );
     assert!(
         !caddy.contains("header X-Amz-Target *")

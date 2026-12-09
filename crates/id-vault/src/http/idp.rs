@@ -3,7 +3,7 @@
 use super::{
     IdpAuthzReq, bearer_or_vault_token, idp_oauth, json_error_response, json_resp,
     parse_form_urlencoded, parse_json, req_str, require_admin_or_sigv4,
-    require_operator_or_tenant_iam, verified_client_ip,
+    require_operator_or_tenant_iam,
 };
 use crate::{
     IdVaultService,
@@ -15,13 +15,14 @@ use crate::{
         verify_email::{SendVerificationReq, VerifyEmailReq},
     },
 };
+use auth::http::front_door::FrontDoorTransport;
 use bytes::Bytes;
 use contracts::iam_actions::iam as iam_act;
 use http::{HeaderMap, Method, Response, StatusCode};
 use http_body_util::Full;
 use model::{Error, Result};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, net::IpAddr};
+use std::collections::BTreeMap;
 
 const VERIFY_EMAIL_HTML: &[u8] = br#"<!doctype html><html><head><meta charset="utf-8"><title>Verify Email</title></head><body><h1>Verify your Gamja email</h1><form id="f"><label>Session token <input id="t" type="password" required></label><button type="submit">Confirm</button></form><pre id="out"></pre><script>const p=new URLSearchParams(location.search);document.getElementById('f').onsubmit=async(e)=>{e.preventDefault();const r=await fetch('/v1/idp/email/verify',{method:'POST',headers:{'content-type':'application/json','authorization':'Bearer '+document.getElementById('t').value},body:JSON.stringify({tenant:p.get('tenant'),user_id:p.get('user_id'),magic_token:p.get('magic_token')})});document.getElementById('out').textContent=await r.text();};</script></body></html>"#;
 
@@ -32,7 +33,7 @@ pub async fn handle_idp_route(
     query: &str,
     headers: &HeaderMap,
     body: &Bytes,
-    remote_ip: Option<IpAddr>,
+    remote: FrontDoorTransport,
 ) -> Option<Response<Full<Bytes>>> {
     match (method.clone(), path) {
         (Method::GET, "/.well-known/openid-configuration") => {
@@ -44,7 +45,7 @@ pub async fn handle_idp_route(
         }),
         (Method::POST, "/v1/idp/jwks/rotate") => {
             if let Err(e) =
-                require_admin_or_sigv4(svc, method, path, query, headers, body, remote_ip).await
+                require_admin_or_sigv4(svc, method, path, query, headers, body, remote).await
             {
                 return Some(json_error_response(&e));
             }
@@ -55,7 +56,7 @@ pub async fn handle_idp_route(
         }
         (Method::POST, "/v1/idp/tenants") => {
             if let Err(e) =
-                require_admin_or_sigv4(svc, method, path, query, headers, body, remote_ip).await
+                require_admin_or_sigv4(svc, method, path, query, headers, body, remote).await
             {
                 return Some(json_error_response(&e));
             }
@@ -78,7 +79,7 @@ pub async fn handle_idp_route(
                             query,
                             headers,
                             body,
-                            remote_ip,
+                            remote,
                             tenant: Some(&req.tenant),
                             action: iam_act::CREATE_USER,
                         },
@@ -87,7 +88,7 @@ pub async fn handle_idp_route(
                     {
                         return Some(json_error_response(&e));
                     }
-                    let client_ip = verified_client_ip(svc, headers, remote_ip);
+                    let client_ip = remote.source_ip;
                     let hash = match req.password.as_deref() {
                         Some(pw) => {
                             let key = format!("create-user:{}:{}", req.tenant, req.user_id);
@@ -123,7 +124,7 @@ pub async fn handle_idp_route(
                         query,
                         headers,
                         body,
-                        remote_ip,
+                        remote,
                         tenant,
                         action: iam_act::CREATE_GROUP,
                     },
@@ -150,7 +151,7 @@ pub async fn handle_idp_route(
                         query,
                         headers,
                         body,
-                        remote_ip,
+                        remote,
                         tenant,
                         action: iam_act::ADD_USER_TO_GROUP,
                     },
@@ -178,7 +179,7 @@ pub async fn handle_idp_route(
                         query,
                         headers,
                         body,
-                        remote_ip,
+                        remote,
                         tenant,
                         action: iam_act::CREATE_OAUTH_CLIENT,
                     },
@@ -187,8 +188,7 @@ pub async fn handle_idp_route(
                 {
                     return Some(json_error_response(&e));
                 }
-                let client_ip = verified_client_ip(svc, headers, remote_ip);
-                match handle_upsert_client(svc, &v, client_ip).await {
+                match handle_upsert_client(svc, &v, remote).await {
                     Ok(c) => json_resp(StatusCode::OK, &c),
                     Err(e) => json_error_response(&e),
                 }
@@ -205,7 +205,7 @@ pub async fn handle_idp_route(
                     query,
                     headers,
                     body,
-                    remote_ip,
+                    remote,
                     tenant: Some(&tenant),
                     action: iam_act::MANAGE_EMAIL_SETTINGS,
                 },
@@ -229,7 +229,7 @@ pub async fn handle_idp_route(
                     query,
                     headers,
                     body,
-                    remote_ip,
+                    remote,
                     tenant: Some(&tenant),
                     action: iam_act::MANAGE_EMAIL_SETTINGS,
                 },
@@ -258,7 +258,7 @@ pub async fn handle_idp_route(
                     query,
                     headers,
                     body,
-                    remote_ip,
+                    remote,
                     tenant: Some(&tenant),
                     action: iam_act::MANAGE_EMAIL_SETTINGS,
                 },
@@ -286,8 +286,7 @@ pub async fn handle_idp_route(
                         return Some(json_error_response(&Error::Unauthorized));
                     }
                     if req.client_ip.is_none() {
-                        req.client_ip =
-                            verified_client_ip(svc, headers, remote_ip).map(|ip| ip.to_string());
+                        req.client_ip = remote.source_ip.map(|ip| ip.to_string());
                     }
                     match svc.email_verifier.send_verification(&svc.keys, &req).await {
                         Ok(r) => json_resp(StatusCode::OK, &r),
@@ -358,14 +357,14 @@ pub async fn handle_idp_route(
             Some(idp_oauth::handle_webauthn_challenge(svc, body))
         }
         (Method::POST, "/oauth2/authorize") => Some(match parse_json(body) {
-            Ok(v) => match idp_oauth::handle_oauth_authorize(svc, headers, &v, remote_ip).await {
+            Ok(v) => match idp_oauth::handle_oauth_authorize(svc, &v, remote).await {
                 Ok(code) => json_resp(StatusCode::OK, &json!({ "code": code })),
                 Err(e) => json_error_response(&e),
             },
             Err(e) => json_error_response(&e),
         }),
         (Method::POST, "/oauth2/token") => Some(
-            match idp_oauth::handle_oauth_token(svc, headers, body, remote_ip).await {
+            match idp_oauth::handle_oauth_token(svc, headers, body, remote).await {
                 Ok(tok) => json_resp(StatusCode::OK, &tok),
                 Err(e) => json_error_response(&e),
             },
@@ -394,7 +393,7 @@ pub async fn handle_idp_route(
                             query,
                             headers,
                             body,
-                            remote_ip,
+                            remote,
                             tenant: Some(&req.tenant),
                             action: iam_act::SIMULATE_PRINCIPAL_POLICY,
                         },
@@ -486,7 +485,7 @@ fn default_true() -> bool {
 async fn handle_upsert_client(
     svc: &IdVaultService,
     v: &Value,
-    remote_ip: Option<IpAddr>,
+    remote: FrontDoorTransport,
 ) -> Result<Value> {
     let mut client_val = v.get("client").cloned().unwrap_or_else(|| v.clone());
     if let Some(obj) = client_val.as_object_mut() {
@@ -512,7 +511,7 @@ async fn handle_upsert_client(
             let key = format!("client-secret:{}:{}", client.tenant, client.client_id);
             Some(
                 svc.password_guard
-                    .hash_password(&key, remote_ip, raw.to_owned())
+                    .hash_password(&key, remote.source_ip, raw.to_owned())
                     .await?,
             )
         }

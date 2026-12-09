@@ -340,6 +340,7 @@ async fn chunked_http1_tcp_requests_respect_aggregate_budget() {
     let (stop_tx, stop_rx) = watch::channel(false);
     let server = tokio::spawn(serve_http(
         listener,
+        None,
         app,
         8,
         Duration::from_secs(5),

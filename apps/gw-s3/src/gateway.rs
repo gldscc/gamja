@@ -12,7 +12,7 @@ use crate::{
 };
 use contracts::{ObjectService, security_shield::QuarantinedPrincipal, table::PlatformTableClient};
 use gateway_kit::{
-    GatewayDrainSpec, bootstrap_gateway_async, bounded_memory_reserve, capture_error,
+    GatewayDrainSpec, bootstrap_gateway_mtls_async, bounded_memory_reserve, capture_error,
     drain_async_gateway, open_gateway_authority, remaining_drain, start_gateway_metrics,
 };
 use model::Result;
@@ -106,6 +106,7 @@ async fn build_s3_config(
     pipeline: &S3ObjectPipeline,
     authority: Arc<auth::Authority>,
     sync_tracker: Arc<gateway_kit::security::SecuritySyncTracker>,
+    cluster_tls: Option<gateway_kit::http::ClusterTlsSlot>,
 ) -> Result<s3::Config> {
     let mut s3_cfg = s3::Config::new(
         s3::PersistentState {
@@ -115,7 +116,7 @@ async fn build_s3_config(
         Arc::clone(&pipeline.catalog),
     );
     s3_cfg.security.authorizer = Some(Arc::clone(authority.authorizer()));
-    if let Some(kms) = crate::kms::HttpSseKmsAdapter::from_settings(&config.kms)? {
+    if let Some(kms) = crate::kms::HttpSseKmsAdapter::from_settings(&config.kms, cluster_tls)? {
         s3_cfg.security.sse_kms = Some(Arc::new(kms) as Arc<dyn s3::SseKmsPort>);
     }
     s3_cfg.security.trusted_proxy_ips = config.access.auth.trusted_proxy_ips.clone();
@@ -178,7 +179,10 @@ impl S3GatewayNode {
 
         let boot_cfg = config.build_bootstrap_config()?;
         let wait_timeout = Duration::from_secs(config.base.agent_wait_seconds);
-        let bootstrap_handle = bootstrap_gateway_async(boot_cfg, wait_timeout).await?;
+        // The `:9000` listener stays plaintext until #647; the cluster slot drives the mTLS
+        // clients to `gamja-id` (KMS) and `gw-function` (S3 triggers).
+        let (bootstrap_handle, cluster_tls) =
+            bootstrap_gateway_mtls_async(boot_cfg, wait_timeout).await?;
 
         let pool = bootstrap_handle.agent_pool().clone();
         let pipeline = build_object_pipeline(&pool, bootstrap_handle.controller().cloned())?;
@@ -196,6 +200,7 @@ impl S3GatewayNode {
             &pipeline,
             authority.clone(),
             Arc::clone(&sync_tracker),
+            cluster_tls.clone(),
         )
         .await?;
         let (notif_store, notif_sink) = crate::notification::build_notification_adapters(&pool)?;
@@ -205,6 +210,7 @@ impl S3GatewayNode {
             let dispatcher = crate::function_trigger::HttpFunctionEventDispatcher::new(
                 endpoint,
                 authority.clone(),
+                cluster_tls.clone(),
             )?;
             s3_cfg.security.function_dispatcher = Some(Arc::new(dispatcher));
         }

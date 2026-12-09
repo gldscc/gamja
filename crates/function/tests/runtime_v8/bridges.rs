@@ -10,7 +10,10 @@ use function::{
         FunctionRuntime, InternalCallRequest, InternalPlatformBridge, InternalService,
         RuntimePolicyConfig,
     },
-    runtime::{AuthorityRoleAssumer, HttpInternalPlatformBridge, V8FunctionRuntime},
+    runtime::{
+        AuthorityRoleAssumer, HttpInternalPlatformBridge, InternalGatewayEndpoint,
+        V8FunctionRuntime,
+    },
 };
 use http::{HeaderMap, HeaderName, HeaderValue, Method};
 use serde_json::json;
@@ -208,10 +211,12 @@ async fn concrete_bridge_signs_wire_request_and_strips_caller_headers() {
     let receiver = tokio::spawn(mock_http(listener, "201 Created"));
     let bridge = HttpInternalPlatformBridge::new(
         "us-east-1".into(),
-        Some(format!("http://{address}")),
+        Some(InternalGatewayEndpoint::new(
+            format!("http://{address}"),
+            Arc::new(HttpClient::new(HttpClientConfig::default()).unwrap()),
+        )),
         None,
         None,
-        HttpClient::new(HttpClientConfig::default()).unwrap(),
         4096,
     )
     .unwrap();
@@ -275,10 +280,12 @@ async fn concrete_bridge_requires_configured_origin_and_caps_body() {
     assert!(
         HttpInternalPlatformBridge::new(
             "us-east-1".into(),
-            Some("http://127.0.0.1/base".into()),
+            Some(InternalGatewayEndpoint::new(
+                "http://127.0.0.1/base",
+                Arc::new(client.clone()),
+            )),
             None,
             None,
-            client.clone(),
             1
         )
         .is_err()
@@ -288,10 +295,12 @@ async fn concrete_bridge_requires_configured_origin_and_caps_body() {
     let receiver = tokio::spawn(mock_http(listener, "200 OK"));
     let bridge = HttpInternalPlatformBridge::new(
         "us-east-1".into(),
-        Some(format!("http://{address}")),
+        Some(InternalGatewayEndpoint::new(
+            format!("http://{address}"),
+            Arc::new(client),
+        )),
         None,
         None,
-        client,
         1,
     )
     .unwrap();
@@ -317,10 +326,9 @@ async fn function_cannot_spoof_forwarding_headers_at_an_internal_gateway() {
     let client = HttpClient::new(HttpClientConfig::default()).unwrap();
     let bridge = HttpInternalPlatformBridge::new(
         "us-east-1".into(),
-        Some(endpoint),
+        Some(InternalGatewayEndpoint::new(endpoint, Arc::new(client))),
         None,
         None,
-        client,
         4096,
     )
     .unwrap();

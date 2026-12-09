@@ -11,6 +11,16 @@ import shutil
 import subprocess
 import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from deploy_edge import (  # noqa: E402
+    check_caddy_edge_data_routes,
+    check_edge_compose_argv,
+    check_edge_data_only_ingress,
+    check_edge_data_service,
+    check_helm_edge_data,
+)
+from seccomp_profile import check_compose_seccomp  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[2]
 DOCKER_DIR = ROOT / "deploy" / "docker"
 
@@ -48,6 +58,7 @@ REQUIRED_BINARIES = (
     "gamja-id",
     "gamja-csi",
     "gamja",
+    "gamja-edge",
 )
 
 
@@ -151,14 +162,13 @@ def check_service_env_config(bin_dir: Path, service_name: str, service_def: dict
     run([str(bin_dir / binary_name), "check-config"], environment=env)
 
 
+
 def check_docker(bin_dir: Path):
     check_dockerfiles()
     check_controller_configs(bin_dir)
 
     caddy = (DOCKER_DIR / "proxy" / "Caddyfile").read_text()
-    for upstream in ("gamja-gw-s3:9000", "gamja-gw-registry:5000", "gamja-gw-webdav:8081", "gamja-gw-table:8000", "gamja-gw-sqs:8085", "gamja-gw-function:8087", "gamja-gw-rdb:8086", "gamja-id:8084", "gamja-console:8080"):
-        if upstream not in caddy:
-            raise SystemExit(f"Caddyfile missing required MSA upstream: {upstream}")
+    check_caddy_edge_data_routes(caddy)
     for forbidden in ("@table_vec", "/v1/tables/*", "header X-Amz-Target *"):
         if forbidden in caddy:
             raise SystemExit(f"Caddyfile must NOT contain purged legacy route rule: {forbidden}")
@@ -215,6 +225,8 @@ def check_docker(bin_dir: Path):
                 svc_nets = set((svc.get("networks") or {}).keys())
                 if "gamja-internal" in svc_nets:
                     raise SystemExit(f"Compose {label}: gamja-proxy must NEVER attach to gamja-internal")
+            elif svc_name == "gamja-edge-data":
+                pass  # checked by check_edge_data_service
             elif svc_name == "gamja-gw-nfs" and svc_name in nfs_enabled:
                 published = [(str(p.get("published")), int(p["target"])) for p in ports]
                 if published != [("2049", 2049)]:
@@ -231,6 +243,10 @@ def check_docker(bin_dir: Path):
 
             # 3. Validate service config with the ACTUAL standalone MSA binary.
             check_service_env_config(bin_dir, svc_name, svc, label)
+
+        check_edge_data_service(label, services)
+        check_edge_compose_argv(bin_dir, label, services)
+        check_compose_seccomp(label, services)
 
         if label == "autopilot":
             console_env = (services["gamja-console"].get("environment") or {})
@@ -357,22 +373,18 @@ def check_helm_id_vault(bin_dir: Path):
     enabled_by_id = {(d["kind"], d["metadata"]["name"]): d for d in enabled_docs}
     if ("Deployment", "test-gamja-id-vault") not in enabled_by_id or ("Service", "test-gamja-id-vault") not in enabled_by_id:
         raise SystemExit("Helm --set idVault.enabled=true must render Deployment & Service for gamja-id")
-    public_np = enabled_by_id[("NetworkPolicy", "test-gamja-public-http")]["spec"]
-    if "id-vault" not in public_np["podSelector"]["matchExpressions"][0]["values"]:
-        raise SystemExit("Helm public-http NetworkPolicy must include id-vault")
-    public_ports = {p["port"] for p in public_np["ingress"][0]["ports"]}
-    if 8084 not in public_ports:
-        raise SystemExit(f"Helm public-http NetworkPolicy must allow TCP 8084 when idVault.enabled=true, got {public_ports}")
+    check_edge_data_only_ingress(enabled_by_id, "id-vault", 8084)
     id_np = enabled_by_id[("NetworkPolicy", "test-gamja-id-vault")]["spec"]
     id_egress_ports = {p["port"] for rule in id_np["egress"] for p in rule.get("ports", [])}
     if not {443, 587, 465}.issubset(id_egress_ports):
         raise SystemExit(f"Helm id-vault NetworkPolicy must allow 443/587/465 when externalEgressCIDRs set, got {id_egress_ports}")
     ing = enabled_by_id[("Ingress", "test-gamja")]["spec"]
-    if "test-gamja-id-vault" not in json.dumps(ing):
-        raise SystemExit("Helm Ingress must route ingress.idVaultHost to test-gamja-id-vault")
     id_rule = next((r for r in ing["rules"] if r.get("host") == "id.gamja.example.invalid"), None)
     if id_rule is None:
         raise SystemExit("Helm Ingress missing rule for ingress.idVaultHost")
+    id_backends = {p["backend"]["service"]["name"] for p in id_rule["http"]["paths"]}
+    if id_backends != {"test-gamja-edge-data"}:
+        raise SystemExit(f"Helm Ingress idVaultHost must route only to test-gamja-edge-data, got {id_backends}")
     id_paths = {(p["path"], p["pathType"]) for p in id_rule["http"]["paths"]}
     if ("/verify-email", "Exact") not in id_paths or ("/v1/idp/email/", "Prefix") not in id_paths:
         raise SystemExit(f"Helm Ingress idVaultHost must expose /verify-email (Exact) and /v1/idp/email/ (Prefix), got {id_paths}")
@@ -480,14 +492,10 @@ def check_helm_function(bin_dir: Path):
         }
     ):
         raise SystemExit("Helm gw-function Deployment must run non-root 10001 with read-only rootfs, no capabilities, and no automounted token")
-    if "test-gamja-gw-function" not in json.dumps(by_id[("Ingress", "test-gamja")]["spec"]):
-        raise SystemExit("Helm Ingress must route ingress.functionHost to test-gamja-gw-function")
-    public_np = by_id[("NetworkPolicy", "test-gamja-public-http")]["spec"]
-    if (
-        "gw-function" not in public_np["podSelector"]["matchExpressions"][0]["values"]
-        or 8087 not in {p["port"] for p in public_np["ingress"][0]["ports"]}
-    ):
-        raise SystemExit("Helm public-http NetworkPolicy must include gw-function on TCP 8087")
+    ingress_json = json.dumps(by_id[("Ingress", "test-gamja")]["spec"])
+    if "test-gamja-gw-function" in ingress_json or "test-gamja-edge-data" not in ingress_json:
+        raise SystemExit("Helm Ingress must route ingress.functionHost to test-gamja-edge-data, never test-gamja-gw-function")
+    check_edge_data_only_ingress(by_id, "gw-function", 8087)
 
     rules = function_egress_rules(docs)
     if function_pod_targets(rules) != {("agent", 7000), ("controller", 7443)}:
@@ -572,6 +580,7 @@ def check_helm(bin_dir: Path):
     check_helm_autopilot(bin_dir)
     check_helm_id_vault(bin_dir)
     check_helm_function(bin_dir)
+    check_helm_edge_data(render_helm_docs, bin_dir)
 
 
 def main():

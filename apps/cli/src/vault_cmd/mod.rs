@@ -17,7 +17,9 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-const DEFAULT_VAULT_ADDR: &str = "http://127.0.0.1:8084";
+/// `gamja-id` `:8084` serves cluster mTLS peers only (#646); operators reach it through the public
+/// ingress origin (Compose default `https://localhost`).
+const DEFAULT_VAULT_ADDR: &str = "https://localhost";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub fn run(args: &[OsString], format: OutputFormat) -> Result<()> {

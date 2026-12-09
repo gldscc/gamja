@@ -87,7 +87,6 @@ fn check_config_env_with_compose_shape() {
         ("GAMJA_METRICS_BIND", "0.0.0.0:9090"),
         ("GAMJA_FUNCTION_REGION", "us-east-1"),
         ("GAMJA_PUBLIC_ORIGIN", "https://localhost"),
-        ("GAMJA_TRUSTED_PROXY_IPS", "172.30.94.2"),
         ("GAMJA_FUNCTION_MAX_CONNECTIONS", "64"),
         ("GAMJA_FUNCTION_S3_ENDPOINT", "http://gamja-gw-s3:9000"),
         ("GAMJA_FUNCTION_SQS_ENDPOINT", "http://gamja-gw-sqs:8085"),

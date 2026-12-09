@@ -1,0 +1,36 @@
+{{- if include "gamja.edgeDataEnabled" . }}
+{{- $fullname := include "gamja.fullname" . }}
+{{- $routes := include "gamja.edgeDataRoutes" . | fromJsonArray }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $fullname }}-edge-data
+  labels:
+    {{- include "gamja.componentLabels" (list . "edge-data") | nindent 4 }}
+data:
+  edge-data.toml: |
+    # gamja-edge --role data (#646): plaintext h2c/HTTP/1.1 from the Ingress controller, HTTP/2
+    # cluster mTLS as PeerRole::Edge (ServiceAccount `{{ $fullname }}-edge`) to the API gateways.
+    role = "data"
+    bind = {{ printf "0.0.0.0:%d" (int .Values.edgeData.port) | quote }}
+    metrics_bind = {{ printf "0.0.0.0:%d" (int .Values.edgeData.metricsPort) | quote }}
+    upstream_tls = true
+    # Only the Ingress hop is CIDR-trusted; X-Forwarded-For is collapsed to one client IP.
+    trusted_outer_cidrs = {{ .Values.auth.trustedProxyCIDRs | toJson }}
+    drain_timeout_seconds = {{ int .Values.edgeData.drainTimeoutSeconds }}
+
+    [downstream_tls]
+    mode = "plaintext"
+
+    [router]
+    unified_root_redirect = false
+    {{- range $routes }}
+    {{ .routerKey }} = {{ .host | quote }}
+    {{- end }}
+
+    [upstreams]
+    {{- range $routes }}
+    {{- $svc := printf "%s-%s" $fullname .component }}
+    {{ .upstreamKey }} = { addr = {{ printf "%s:%d" $svc (int .port) | quote }}, sni = {{ $svc | quote }} }
+    {{- end }}
+{{- end }}

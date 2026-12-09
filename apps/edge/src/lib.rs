@@ -10,6 +10,7 @@ pub mod security;
 pub mod tcp_config;
 pub mod tcp_frontdoor;
 pub mod tls;
+pub mod upstream_tls;
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -20,10 +21,8 @@ use async_trait::async_trait;
 use model::{Error, Result};
 use pingora_core::apps::HttpServerOptions;
 use pingora_core::listeners::tls::TlsSettings;
-use pingora_core::prelude::background_service;
 use pingora_core::server::configuration::ServerConf;
-use pingora_core::server::{RunArgs, Server, ShutdownSignal, ShutdownSignalWatch, ShutdownWatch};
-use pingora_core::services::background::BackgroundService;
+use pingora_core::server::{RunArgs, Server, ShutdownSignal, ShutdownSignalWatch};
 use pingora_proxy::HttpProxy;
 use tokio::sync::{Notify, Semaphore};
 
@@ -35,10 +34,10 @@ use crate::router::EdgeRole;
 use crate::tcp_config::TcpProtocol;
 use crate::tcp_frontdoor::{PerIpTracker, TcpFrontdoorService, TcpFrontdoorShared};
 use crate::tls::{
-    UpstreamCertStore, build_downstream_pg_direct_rustls_server_config,
-    build_downstream_rustls_server_config, ensure_downstream_tls_files,
-    install_rustls_ring_provider,
+    build_downstream_pg_direct_rustls_server_config, build_downstream_rustls_server_config,
+    ensure_downstream_tls_files, install_rustls_ring_provider,
 };
+use gateway_kit::http::{ClusterTlsReloader, ClusterTlsSlot};
 
 const USAGE: &str = "\
 Usage:
@@ -47,6 +46,7 @@ Usage:
   gamja-edge probe <http://host:port/livez|readyz>
   gamja-edge --help";
 
+#[derive(Debug)]
 enum CliCommand {
     Serve {
         role: EdgeRole,
@@ -94,8 +94,9 @@ fn load_config(role: EdgeRole, config_path: Option<&std::path::Path>) -> Result<
     }
 }
 
+/// `args` excludes argv[0]: `gateway_kit::run_daemon` already strips the program name.
 fn parse_cli(args: &[OsString]) -> Result<CliCommand> {
-    let mut it = args.iter().skip(1);
+    let mut it = args.iter();
     let Some(cmd) = it.next().and_then(|s| s.to_str()) else {
         return Ok(CliCommand::Help);
     };
@@ -214,45 +215,6 @@ fn run_probe(url: &str) -> Result<()> {
     })
 }
 
-struct CertReloadService {
-    store: Arc<UpstreamCertStore>,
-    cert_path: PathBuf,
-    key_path: PathBuf,
-    interval: Duration,
-    metrics: Arc<EdgeMetrics>,
-}
-
-#[async_trait]
-impl BackgroundService for CertReloadService {
-    async fn start(&self, mut shutdown: ShutdownWatch) {
-        loop {
-            tokio::select! {
-                _ = shutdown.changed() => break,
-                () = tokio::time::sleep(self.interval) => {
-                    match self.store.reload_if_changed(&self.cert_path, &self.key_path) {
-                        Ok(Some(gen_id)) => {
-                            self.metrics.set_cert_generation(gen_id);
-                            model::log::info(
-                                "gamja-edge",
-                                "rotated upstream mTLS certificate",
-                                &[model::log::Field::u64("cert_generation", gen_id)],
-                            );
-                        }
-                        Ok(None) => {}
-                        Err(err) => {
-                            model::log::warn(
-                                "gamja-edge",
-                                "upstream mTLS cert reload failed; keeping last valid pair",
-                                &[model::log::Field::display("error", &err)],
-                            );
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
 /// Custom signal watch that maps BOTH `SIGTERM` and `SIGINT` (plus an optional test trigger)
 /// to `ShutdownSignal::GracefulTerminate` and immediately clears `/readyz` before drain begins.
 struct GracefulShutdownWatch {
@@ -317,7 +279,7 @@ impl ShutdownSignalWatch for GracefulShutdownWatch {
 /// so bind conflicts fail startup cleanly and readiness reflects only this daemon's own listener.
 pub fn build_proxy_server(
     cfg: &EdgeConfig,
-    cert_store: Option<Arc<UpstreamCertStore>>,
+    upstream_tls: Option<ClusterTlsSlot>,
     metrics: Arc<EdgeMetrics>,
 ) -> Result<Server> {
     install_rustls_ring_provider();
@@ -336,7 +298,7 @@ pub fn build_proxy_server(
     let mut server = Server::new_with_opt_and_conf(None, server_conf);
     server.bootstrap();
 
-    let proxy = EdgeProxy::new(cfg, cert_store.clone(), Arc::clone(&metrics));
+    let proxy = EdgeProxy::new(cfg, upstream_tls.clone(), Arc::clone(&metrics));
     let mut http_proxy = HttpProxy::new(proxy, Arc::clone(&server.configuration));
     http_proxy.handle_init_modules();
 
@@ -404,8 +366,8 @@ pub fn build_proxy_server(
         } else {
             None
         };
-        let upstream_certs = cert_store.clone().ok_or_else(|| {
-            Error::InvalidArgument("TCP front-door requires upstream mTLS cert store".into())
+        let upstream_tls = upstream_tls.clone().ok_or_else(|| {
+            Error::InvalidArgument("TCP front-door requires the upstream cluster mTLS slot".into())
         })?;
         let semaphore = Arc::new(Semaphore::new(cfg.tcp.max_tcp_connections));
         let per_ip = PerIpTracker::new(cfg.tcp.max_conns_per_ip);
@@ -423,7 +385,7 @@ pub fn build_proxy_server(
                     } else {
                         None
                     },
-                    upstream_certs: Arc::clone(&upstream_certs),
+                    upstream_tls: Arc::clone(&upstream_tls),
                     semaphore: Arc::clone(&semaphore),
                     per_ip: Arc::clone(&per_ip),
                     preauth_timeout: cfg.tcp.preauth_timeout(),
@@ -438,62 +400,62 @@ pub fn build_proxy_server(
         }
     }
 
-    if let (Some(store), Some(cert_path), Some(key_path)) = (
-        cert_store,
-        cfg.upstream_cert_path.clone(),
-        cfg.upstream_key_path.clone(),
-    ) {
-        server.add_service(background_service(
-            "upstream-cert-reload",
-            CertReloadService {
-                store,
-                cert_path,
-                key_path,
-                interval: Duration::from_millis(cfg.upstream_cert_reload_ms),
-                metrics,
-            },
-        ));
-    }
-
     Ok(server)
 }
 
 /// Start the `gamja-edge` Pingora server (and optional `:9090` probe server) and block until
 /// graceful shutdown on SIGTERM/SIGINT.
+///
+/// With `upstream_tls=true` the `PeerRole::Edge` upstream identity is enrolled with
+/// `gamja-controller` via `transport` bootstrap (`GAMJA_CONTROLLER` + `GAMJA_JOIN_TOKEN` in
+/// Compose, the `<fullname>-edge` ServiceAccount JWT in Kubernetes); renewals rotate the live
+/// [`ClusterTlsSlot`] in memory for as long as the returned bootstrap handle lives.
 pub fn serve(cfg: EdgeConfig) -> Result<()> {
-    serve_with_shutdown(cfg, None)
-}
-
-/// Same as [`serve`], with an optional programmatic shutdown trigger for lifecycle testing.
-pub fn serve_with_shutdown(cfg: EdgeConfig, shutdown_trigger: Option<Arc<Notify>>) -> Result<()> {
     cfg.validate()?;
     install_rustls_ring_provider();
-
-    let cert_store = if cfg.upstream_tls {
-        match (
-            &cfg.upstream_cert_path,
-            &cfg.upstream_key_path,
-            &cfg.upstream_ca_path,
-        ) {
-            (Some(c), Some(k), Some(ca)) => {
-                Some(Arc::new(UpstreamCertStore::from_pem_files(c, k, ca)?))
-            }
-            _ => {
-                return Err(Error::InvalidArgument(
-                    "upstream_tls=true requires upstream_cert_path, upstream_key_path, and upstream_ca_path"
-                        .into(),
-                ));
-            }
-        }
+    let enrolled = if cfg.upstream_tls {
+        Some(enroll_upstream_identity()?)
     } else {
         None
     };
+    let upstream_tls = enrolled.as_ref().map(|(_, slot)| Arc::clone(slot));
+    let result = serve_with_shutdown(cfg, upstream_tls, None);
+    drop(enrolled);
+    result
+}
 
-    let cert_gen = cert_store.as_ref().map_or(0, |s| s.generation());
+fn enroll_upstream_identity() -> Result<(transport::BootstrapHandle, ClusterTlsSlot)> {
+    let boot_cfg = transport::BootstrapConfig::from_env()?;
+    let reloader = ClusterTlsReloader::new();
+    let handle = transport::bootstrap(boot_cfg, Some(reloader.callback()))?;
+    let slot = reloader.install(&handle)?.ok_or_else(|| {
+        Error::InvalidArgument(
+            "gamja-edge upstream mTLS requires controller enrollment (GAMJA_CONTROLLER)".into(),
+        )
+    })?;
+    Ok((handle, slot))
+}
+
+/// Same as [`serve`] with an already-installed upstream identity and an optional programmatic
+/// shutdown trigger for lifecycle testing.
+pub fn serve_with_shutdown(
+    cfg: EdgeConfig,
+    upstream_tls: Option<ClusterTlsSlot>,
+    shutdown_trigger: Option<Arc<Notify>>,
+) -> Result<()> {
+    cfg.validate()?;
+    install_rustls_ring_provider();
+    if cfg.upstream_tls && upstream_tls.is_none() {
+        return Err(Error::InvalidArgument(
+            "upstream_tls=true requires an enrolled upstream mTLS identity".into(),
+        ));
+    }
+
+    let cert_gen = upstream_tls.as_ref().map_or(0, |s| s.load().generation);
     // Start not-ready; `BoundProxyService` publishes ready only once its own bound
     // serving socket is registered and accepting connections.
     let metrics = EdgeMetrics::new(false, cert_gen);
-    let server = build_proxy_server(&cfg, cert_store, Arc::clone(&metrics))?;
+    let server = build_proxy_server(&cfg, upstream_tls, Arc::clone(&metrics))?;
 
     let probe_rt = if let Some(metrics_bind) = cfg.metrics_bind {
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -545,30 +507,51 @@ pub fn serve_with_shutdown(cfg: EdgeConfig, shutdown_trigger: Option<Arc<Notify>
 mod tests {
     use super::*;
 
+    fn argv(args: &[&str]) -> Vec<OsString> {
+        args.iter().map(OsString::from).collect()
+    }
+
     #[test]
     fn cli_requires_explicit_role_and_rejects_combined() {
-        let missing = parse_cli(&[OsString::from("gamja-edge"), OsString::from("serve")]);
-        assert!(missing.is_err());
-
-        let combined = parse_cli(&[
-            OsString::from("gamja-edge"),
-            OsString::from("serve"),
-            OsString::from("--role"),
-            OsString::from("both"),
-        ]);
-        assert!(combined.is_err());
-
-        let ok = parse_cli(&[
-            OsString::from("gamja-edge"),
-            OsString::from("check-config"),
-            OsString::from("--role=control"),
-        ]);
+        assert!(parse_cli(&argv(&["serve"])).is_err());
+        assert!(parse_cli(&argv(&["serve", "--role", "both"])).is_err());
         assert!(matches!(
-            ok,
+            parse_cli(&argv(&["check-config", "--role=control"])),
             Ok(CliCommand::CheckConfig {
                 role: EdgeRole::Control,
                 config_path: None
             })
         ));
+    }
+
+    /// Regression (#646 deploy smoke): `run_daemon` hands `run` the args without argv[0], so the
+    /// Dockerfile CMD / Compose `command` / Helm `args` must parse as-is, never with `serve` dropped.
+    #[test]
+    fn cli_parses_deployed_argv_without_program_name() {
+        assert!(matches!(
+            parse_cli(&argv(&["serve", "--role", "data"])),
+            Ok(CliCommand::Serve {
+                role: EdgeRole::Data,
+                config_path: None
+            })
+        ));
+        match parse_cli(&argv(&[
+            "serve",
+            "--role",
+            "data",
+            "/etc/gamja/edge-data.toml",
+        ])) {
+            Ok(CliCommand::Serve {
+                role: EdgeRole::Data,
+                config_path: Some(path),
+            }) => assert_eq!(path, PathBuf::from("/etc/gamja/edge-data.toml")),
+            other => panic!("unexpected parse: {other:?}"),
+        }
+        assert!(matches!(parse_cli(&argv(&[])), Ok(CliCommand::Help)));
+        assert!(matches!(
+            parse_cli(&argv(&["probe", "http://127.0.0.1:9090/readyz"])),
+            Ok(CliCommand::Probe { .. })
+        ));
+        assert!(parse_cli(&argv(&["--role", "data"])).is_err());
     }
 }

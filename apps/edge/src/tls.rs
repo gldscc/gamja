@@ -1,29 +1,25 @@
 #![forbid(unsafe_code)]
 //! TLS material management for `gamja-edge`:
 //! - One-time `rustls` `ring` crypto provider installation before `Server::new()`.
-//! - `ArcSwap<UpstreamCertEntry>` holding `(Arc<CertKey>, u64 generation)` for lock-free
-//!   mTLS cert rotation with Pingora `peer.group_key = generation` connection-pool isolation.
+//! - Upstream cluster mTLS lives in [`crate::upstream_tls`] on the shared
+//!   `gateway_kit::http::ClusterTlsSlot` (no edge-local client config).
 //! - Auto-generated self-signed downstream leaf cert persisted under `/run/gamja/edge-tls`
 //!   using workspace `pki` crates and crash-safe `model::fs::atomic_write`.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Once};
 
-use arc_swap::ArcSwap;
 use model::{Error, Result};
-use parking_lot::Mutex;
-use pingora_core::protocols::tls::CaType;
-use pingora_core::utils::tls::{CertKey, WrappedX509, parse_x509};
+use pingora_core::utils::tls::CertKey;
 use pki::{
     CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, PeerRole, cert_not_after_unix_secs,
     generate_keypair_and_pop,
 };
+use rustls::ServerConfig;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::sign::CertifiedKey;
-use rustls::{ClientConfig, RootCertStore, ServerConfig};
 
 const MAX_PEM_BYTES: usize = 256 * 1024;
 
@@ -34,113 +30,6 @@ pub fn install_rustls_ring_provider() {
     RING_PROVIDER_INIT.call_once(|| {
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
-}
-
-/// Active upstream mTLS identity paired with its monotonic rotation generation.
-///
-/// Pingora hashes `HttpPeer::group_key` into the upstream connection pool key, so
-/// setting `peer.group_key = entry.generation` forces immediate fresh H2+mTLS
-/// connections upon certificate rotation without draining unrelated pools.
-#[derive(Clone, Debug)]
-pub struct UpstreamCertEntry {
-    pub cert_key: Arc<CertKey>,
-    pub rustls_client_config: Arc<ClientConfig>,
-    pub generation: u64,
-}
-
-/// Lock-free hot-swappable upstream mTLS cert store + pinned cluster Root CA.
-pub struct UpstreamCertStore {
-    active: ArcSwap<UpstreamCertEntry>,
-    generation: AtomicU64,
-    cluster_ca: Arc<CaType>,
-    root_store: Arc<RootCertStore>,
-    last_pems: Mutex<(Vec<u8>, Vec<u8>)>,
-}
-
-impl UpstreamCertStore {
-    /// Load initial upstream mTLS cert chain, private key, and cluster Root CA from PEM bytes.
-    pub fn from_pem_slices(cert_pem: &[u8], key_pem: &[u8], ca_pem: &[u8]) -> Result<Self> {
-        let cert_key = parse_cert_key_pem(cert_pem, key_pem)?;
-        let cluster_ca = parse_ca_pem(ca_pem)?;
-        let root_store = Arc::new(pki::tls::parse_root_cert_store(ca_pem)?);
-        let rustls_client_config =
-            build_upstream_rustls_client_config(Arc::clone(&root_store), cert_pem, key_pem)?;
-        Ok(Self {
-            active: ArcSwap::from_pointee(UpstreamCertEntry {
-                cert_key: Arc::new(cert_key),
-                rustls_client_config,
-                generation: 1,
-            }),
-            generation: AtomicU64::new(1),
-            cluster_ca,
-            root_store,
-            last_pems: Mutex::new((cert_pem.to_vec(), key_pem.to_vec())),
-        })
-    }
-
-    /// Load initial upstream mTLS cert chain, private key, and cluster Root CA from files.
-    pub fn from_pem_files(cert_path: &Path, key_path: &Path, ca_path: &Path) -> Result<Self> {
-        let cert_pem = model::fs::read_bounded(cert_path, MAX_PEM_BYTES)?;
-        let key_pem = model::fs::read_bounded(key_path, MAX_PEM_BYTES)?;
-        let ca_pem = model::fs::read_bounded(ca_path, MAX_PEM_BYTES)?;
-        Self::from_pem_slices(&cert_pem, &key_pem, &ca_pem)
-    }
-
-    /// Lock-free snapshot of the current `(Arc<CertKey>, generation)` pair.
-    pub fn current(&self) -> Arc<UpstreamCertEntry> {
-        self.active.load_full()
-    }
-
-    /// Pinned cluster Root CA list for Pingora `PeerOptions::ca`.
-    pub fn cluster_ca(&self) -> Arc<CaType> {
-        Arc::clone(&self.cluster_ca)
-    }
-
-    /// Current monotonic certificate generation.
-    pub fn generation(&self) -> u64 {
-        self.generation.load(Ordering::Acquire)
-    }
-
-    /// Atomically swap in a rotated client certificate/key and bump `generation`.
-    pub fn rotate_from_pem(&self, cert_pem: &[u8], key_pem: &[u8]) -> Result<u64> {
-        let cert_key = parse_cert_key_pem(cert_pem, key_pem)?;
-        let rustls_client_config =
-            build_upstream_rustls_client_config(Arc::clone(&self.root_store), cert_pem, key_pem)?;
-        let mut last = self.last_pems.lock();
-        let next_gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
-        self.active.store(Arc::new(UpstreamCertEntry {
-            cert_key: Arc::new(cert_key),
-            rustls_client_config,
-            generation: next_gen,
-        }));
-        *last = (cert_pem.to_vec(), key_pem.to_vec());
-        Ok(next_gen)
-    }
-
-    /// Reload rotated client certificate/key from disk and bump `generation`.
-    pub fn rotate_from_files(&self, cert_path: &Path, key_path: &Path) -> Result<u64> {
-        let cert_pem = model::fs::read_bounded(cert_path, MAX_PEM_BYTES)?;
-        let key_pem = model::fs::read_bounded(key_path, MAX_PEM_BYTES)?;
-        self.rotate_from_pem(&cert_pem, &key_pem)
-    }
-
-    /// Reload client certificate/key from disk only when the PEM bytes have changed.
-    ///
-    /// On read, parse, expiry, or key-mismatch error, keeps the last valid pair active
-    /// and returns the error for logging.
-    pub fn reload_if_changed(&self, cert_path: &Path, key_path: &Path) -> Result<Option<u64>> {
-        let cert_pem = model::fs::read_bounded(cert_path, MAX_PEM_BYTES)?;
-        let key_pem = model::fs::read_bounded(key_path, MAX_PEM_BYTES)?;
-        {
-            let last = self.last_pems.lock();
-            if last.0 == cert_pem && last.1 == key_pem {
-                return Ok(None);
-            }
-        }
-        validate_leaf_not_expired(&cert_pem, model::time::now_secs())?;
-        let next_gen = self.rotate_from_pem(&cert_pem, &key_pem)?;
-        Ok(Some(next_gen))
-    }
 }
 
 /// Parse PEM certificate chain + PEM private key into Pingora's `CertKey`,
@@ -186,44 +75,6 @@ pub fn validate_leaf_not_expired(cert_pem: &[u8], now_unix_secs: u64) -> Result<
         ));
     }
     Ok(())
-}
-
-/// Parse PEM Root CA bundle into Pingora's `Arc<CaType>` (`Arc<[WrappedX509]>`).
-pub fn parse_ca_pem(ca_pem: &[u8]) -> Result<Arc<CaType>> {
-    let certs: Vec<WrappedX509> = CertificateDer::pem_slice_iter(ca_pem)
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|e| Error::InvalidArgument(format!("invalid CA certificate PEM: {e}").into()))?
-        .into_iter()
-        .map(|c| WrappedX509::new(c.as_ref().to_vec(), parse_x509))
-        .collect();
-    if certs.is_empty() {
-        return Err(Error::InvalidArgument(
-            "CA certificate PEM contains no certificates".into(),
-        ));
-    }
-    Ok(Arc::from(certs))
-}
-
-/// Build a `rustls::ClientConfig` for raw TCP upstream mTLS (`:5432` pgwire / `:6379` kvstore)
-/// using the pinned cluster Root CA and the active `PeerRole::Edge` client identity.
-pub fn build_upstream_rustls_client_config(
-    roots: Arc<RootCertStore>,
-    cert_pem: &[u8],
-    key_pem: &[u8],
-) -> Result<Arc<ClientConfig>> {
-    let certs = pki::tls::parse_cert_chain(cert_pem)?;
-    let key = PrivateKeyDer::from_pem_slice(key_pem).map_err(|e| {
-        Error::InvalidArgument(format!("invalid client private key PEM: {e}").into())
-    })?;
-    let cfg = ClientConfig::builder_with_provider(pki::tls::ring_crypto_provider())
-        .with_safe_default_protocol_versions()
-        .map_err(|e| Error::backend_message(format!("rustls client protocol versions: {e}")))?
-        .with_root_certificates(roots)
-        .with_client_auth_cert(certs, key)
-        .map_err(|e| {
-            Error::InvalidArgument(format!("invalid upstream mTLS identity: {e}").into())
-        })?;
-    Ok(Arc::new(cfg))
 }
 
 /// ALPN protocol identifier required by PostgreSQL 17 `sslnegotiation=direct` clients.
@@ -391,29 +242,6 @@ mod tests {
     }
 
     #[test]
-    fn upstream_cert_store_rotates_and_increments_generation() {
-        let (ca, cert1, key1) = make_edge_cert_material(10, "edge-0");
-        let store = UpstreamCertStore::from_pem_slices(
-            cert1.as_bytes(),
-            key1.as_bytes(),
-            ca.cert_pem().as_bytes(),
-        )
-        .expect("store");
-        assert_eq!(store.generation(), 1);
-        let first = store.current();
-        assert_eq!(first.generation, 1);
-
-        let (cert2, key2) = issue_edge_cert(&ca, 11, "edge-0");
-        let gen2 = store
-            .rotate_from_pem(cert2.as_bytes(), key2.as_bytes())
-            .expect("rotate");
-        assert_eq!(gen2, 2);
-        let second = store.current();
-        assert_eq!(second.generation, 2);
-        assert_ne!(first.cert_key.serial(), second.cert_key.serial());
-    }
-
-    #[test]
     fn downstream_auto_tls_persists_and_reuses_cert() {
         let dir = tempfile::tempdir().expect("tempdir");
         let (c1, k1) =
@@ -476,41 +304,5 @@ mod tests {
         let new_key = model::fs::read_bounded(&k, MAX_PEM_BYTES).expect("read");
         assert_ne!(new_cert, cert_a.as_bytes());
         assert!(parse_cert_key_pem(&new_cert, &new_key).is_ok());
-    }
-
-    #[test]
-    fn upstream_cert_store_reload_if_changed_keeps_last_valid_on_failure() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let ca_path = dir.path().join("ca.crt");
-        let cert_path = dir.path().join("edge.crt");
-        let key_path = dir.path().join("edge.key");
-
-        let (ca, cert1, key1) = make_edge_cert_material(30, "edge-0");
-        model::fs::atomic_write(&ca_path, ca.cert_pem().as_bytes(), Some(0o644)).expect("ca");
-        model::fs::atomic_write(&cert_path, cert1.as_bytes(), Some(0o644)).expect("c1");
-        model::fs::atomic_write(&key_path, key1.as_bytes(), Some(0o600)).expect("k1");
-
-        let store = UpstreamCertStore::from_pem_files(&cert_path, &key_path, &ca_path).expect("s");
-        assert_eq!(
-            store
-                .reload_if_changed(&cert_path, &key_path)
-                .expect("noop"),
-            None
-        );
-        assert_eq!(store.generation(), 1);
-
-        // Torn update: new cert with old key must fail and keep gen=1.
-        let (cert2, key2) = issue_edge_cert(&ca, 31, "edge-0");
-        model::fs::atomic_write(&cert_path, cert2.as_bytes(), Some(0o644)).expect("c2");
-        assert!(store.reload_if_changed(&cert_path, &key_path).is_err());
-        assert_eq!(store.generation(), 1);
-
-        // Completing the rotation succeeds and bumps gen=2.
-        model::fs::atomic_write(&key_path, key2.as_bytes(), Some(0o600)).expect("k2");
-        assert_eq!(
-            store.reload_if_changed(&cert_path, &key_path).expect("rot"),
-            Some(2)
-        );
-        assert_eq!(store.generation(), 2);
     }
 }

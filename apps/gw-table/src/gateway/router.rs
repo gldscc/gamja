@@ -13,8 +13,9 @@ use crate::{
     vector::VectorGatewayBackend,
 };
 use bytes::{Buf, Bytes};
+use contracts::controller::PeerRole;
 use gateway_kit::{
-    http::{Http1ServerConfig, serve_http1},
+    http::{ClusterTlsSlot, HttpServerConfig, serve_api_http},
     security::FrontDoorTransport,
 };
 use http::{Request, Response, StatusCode, header};
@@ -129,9 +130,11 @@ impl GatewayApp {
             .extensions
             .get::<std::net::SocketAddr>()
             .map(std::net::SocketAddr::ip);
-        let transport = self
-            .verifier
-            .resolve_transport(peer_ip, &parts.headers, false);
+        let transport = self.verifier.resolve_edge_transport(
+            peer_ip,
+            gateway_kit::http::verified_peer(&parts.extensions),
+            &parts.headers,
+        );
 
         let route = match parse_route(&parts.method, path) {
             Ok(r) => r,
@@ -322,9 +325,10 @@ fn json_ok_response(
 
 const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Serve HTTP/1.1 connections until `stopping` fires, draining active connections cleanly.
+/// Serve HTTP/2 + HTTP/1.1 (cluster mTLS when `tls` is set) until `stopping` fires.
 pub async fn serve_http(
     listener: TcpListener,
+    tls: Option<ClusterTlsSlot>,
     app: Arc<GatewayApp>,
     max_connections: usize,
     header_timeout: Duration,
@@ -332,6 +336,7 @@ pub async fn serve_http(
 ) -> Result<()> {
     serve_http_with_drain_timeout(
         listener,
+        tls,
         app,
         max_connections,
         header_timeout,
@@ -341,22 +346,21 @@ pub async fn serve_http(
     .await
 }
 
-/// Serve HTTP/1.1 connections until `stopping` fires, bounding shutdown drain by `drain_timeout`.
+/// Serve HTTP/2 + HTTP/1.1 (mTLS allowlist: `Edge`, `GatewayFunction`) until `stopping` fires.
 pub async fn serve_http_with_drain_timeout(
     listener: TcpListener,
+    tls: Option<ClusterTlsSlot>,
     app: Arc<GatewayApp>,
     max_connections: usize,
     header_timeout: Duration,
     drain_timeout: Duration,
     stopping: watch::Receiver<bool>,
 ) -> Result<()> {
-    serve_http1(
+    serve_api_http(
         listener,
-        Http1ServerConfig {
-            max_connections,
-            header_timeout,
-            drain_timeout,
-        },
+        tls,
+        HttpServerConfig::api(max_connections, header_timeout, drain_timeout)
+            .with_allowed_roles([PeerRole::Edge, PeerRole::GatewayFunction]),
         stopping,
         move |req, _peer| {
             let app = Arc::clone(&app);
@@ -397,6 +401,7 @@ mod tests {
         let (stop_tx, stop_rx) = watch::channel(false);
         let server = tokio::spawn(serve_http_with_drain_timeout(
             listener,
+            None,
             app,
             4,
             Duration::from_secs(30),
@@ -441,6 +446,7 @@ mod tests {
         let (stop_tx, stop_rx) = watch::channel(false);
         let server = tokio::spawn(serve_http_with_drain_timeout(
             listener,
+            None,
             app,
             4,
             Duration::from_secs(5),
@@ -466,149 +472,5 @@ mod tests {
             .expect("server did not shut down cleanly")
             .unwrap();
         assert!(res.is_ok());
-    }
-
-    #[tokio::test]
-    async fn trusted_proxy_headers_populate_aws_secure_transport_and_source_ip() {
-        use crate::auth_sigv4::{SigV4Credentials, sign_v4};
-        use contracts::{table::PlatformTableClient, test_support::MemTable};
-        use gateway_kit::security::TrustedProxy;
-        use std::net::{IpAddr, Ipv4Addr};
-
-        let tables = PlatformTableClient::from_unified(Arc::new(MemTable::new()));
-        let mut auth_cfg = auth::Config::new("http://127.0.0.1:8080").unwrap();
-        auth_cfg.network.allow_insecure_loopback = true;
-        auth_cfg.network.trusted_proxy_ips = vec![IpAddr::V4(Ipv4Addr::LOCALHOST)];
-        auth_cfg.providers.bootstrap_admin_password =
-            Some(zeroize::Zeroizing::new("GwTable-Proxy-Test-1234!".into()));
-        let authority = auth::Authority::new(tables, auth_cfg).await.unwrap();
-        let sess = authority
-            .local_login(
-                IpAddr::V4(Ipv4Addr::LOCALHOST),
-                "admin",
-                zeroize::Zeroizing::new("GwTable-Proxy-Test-1234!".into()),
-            )
-            .await
-            .unwrap();
-        let created = authority
-            .create_static_key(
-                &sess.cookie,
-                &sess.csrf_token,
-                auth::static_key::CreateStaticKeyRequest {
-                    name: "https-ip-key".into(),
-                    description: "requires SecureTransport + SourceIp".into(),
-                    namespace: None,
-                    role_arn: None,
-                    policy_json: Some(
-                        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"dynamodb:ListTables","Resource":"*","Condition":{"Bool":{"aws:SecureTransport":"true"},"IpAddress":{"aws:SourceIp":"203.0.113.0/24"}}}]}"#
-                            .into(),
-                    ),
-                    expires_at: None,
-                },
-            )
-            .await
-            .unwrap();
-
-        let verifier = Arc::new(
-            SigV4Verifier::new("us-east-1", 300, Some(authority))
-                .unwrap()
-                .with_trusted_proxy(TrustedProxy::new(
-                    vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
-                    Vec::new(),
-                )),
-        );
-        let body = b"{}";
-        let amz_date = "20260410T120000Z";
-        let now_secs = auth::sigv4::parse_amz_date(amz_date, &amz_date[..8]).unwrap();
-        let authz_hdr = sign_v4(
-            SigV4Credentials {
-                access_key: &created.access_key,
-                secret_key: created.secret_access_key.expose_secret(),
-                region: "us-east-1",
-                service: "dynamodb",
-            },
-            "POST",
-            "/",
-            "localhost",
-            amz_date,
-            Some("DynamoDB_20120810.ListTables"),
-            body,
-        );
-        let payload_hash = crate::auth_sigv4::sha256_hex(body);
-        let mut headers = http::HeaderMap::new();
-        headers.insert("host", "localhost".parse().unwrap());
-        headers.insert(
-            contracts::headers::amz::CONTENT_SHA256,
-            payload_hash.parse().unwrap(),
-        );
-        headers.insert(contracts::headers::amz::DATE, amz_date.parse().unwrap());
-        headers.insert(
-            contracts::headers::amz::TARGET,
-            "DynamoDB_20120810.ListTables".parse().unwrap(),
-        );
-        headers.insert(http::header::AUTHORIZATION, authz_hdr.parse().unwrap());
-        headers.insert("x-forwarded-proto", "https".parse().unwrap());
-        headers.insert("x-forwarded-for", "203.0.113.44".parse().unwrap());
-
-        let sig_req = SigV4Request {
-            method: "POST",
-            path: "/",
-            query: "",
-            headers: &headers,
-            body,
-        };
-
-        // 1. Trusted proxy peer: resolves aws:SecureTransport=true and aws:SourceIp=203.0.113.44 -> ALLOW.
-        let ok_transport =
-            verifier.resolve_transport(Some(IpAddr::V4(Ipv4Addr::LOCALHOST)), &headers, false);
-        assert_eq!(ok_transport.secure_transport, Some(true));
-        assert_eq!(
-            ok_transport.source_ip,
-            Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 44)))
-        );
-        verifier
-            .verify_and_authorize_ctx_at(
-                sig_req,
-                "dynamodb:ListTables",
-                None,
-                false,
-                &TableAuthContext {
-                    source_ip: ok_transport.source_ip,
-                    secure_transport: ok_transport.secure_transport,
-                    ..Default::default()
-                },
-                now_secs,
-            )
-            .await
-            .expect("trusted HTTPS proxy + matching source IP must allow");
-
-        // 2. Untrusted peer spoofing X-Forwarded-Proto & X-Forwarded-For -> DENY.
-        let untrusted = verifier.resolve_transport(
-            Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9))),
-            &headers,
-            false,
-        );
-        assert_eq!(untrusted.secure_transport, Some(false));
-        assert_eq!(
-            untrusted.source_ip,
-            Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9)))
-        );
-        assert!(
-            verifier
-                .verify_and_authorize_ctx_at(
-                    sig_req,
-                    "dynamodb:ListTables",
-                    None,
-                    false,
-                    &TableAuthContext {
-                        source_ip: untrusted.source_ip,
-                        secure_transport: untrusted.secure_transport,
-                        ..Default::default()
-                    },
-                    now_secs,
-                )
-                .await
-                .is_err()
-        );
     }
 }

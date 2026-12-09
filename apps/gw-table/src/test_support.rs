@@ -622,7 +622,7 @@ pub async fn start_gateway<
     }
     let (tx, rx) = watch::channel(false);
     let srv = tokio::spawn(async move {
-        serve_http(l, app, 16, Duration::from_secs(5), rx)
+        serve_http(l, None, app, 16, Duration::from_secs(5), rx)
             .await
             .unwrap();
     });

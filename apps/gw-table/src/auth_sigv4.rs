@@ -89,21 +89,15 @@ impl SigV4Verifier {
         self
     }
 
-    #[cfg(test)]
-    pub fn with_trusted_proxy(mut self, proxy: gateway_kit::security::TrustedProxy) -> Self {
-        self.inner = self.inner.with_trusted_proxy(proxy);
-        self
-    }
-
-    /// Resolve effective client `source_ip` (`X-Forwarded-For`) and `aws:SecureTransport`
-    /// (`X-Forwarded-Proto` / TLS) via the configured [`TrustedProxy`].
-    pub fn resolve_transport(
+    /// Resolve effective client `source_ip` and `aws:SecureTransport`: forwarded headers are
+    /// trusted only from a verified `PeerRole::Edge` mTLS principal (no IP/CIDR trust).
+    pub fn resolve_edge_transport(
         &self,
         peer: Option<IpAddr>,
+        principal: Option<&gateway_kit::http::PeerPrincipal>,
         headers: &HeaderMap,
-        direct_tls: bool,
     ) -> FrontDoorTransport {
-        self.inner.resolve_transport(peer, headers, direct_tls)
+        self.inner.resolve_edge_transport(peer, principal, headers)
     }
 
     pub async fn verify_and_authorize_ctx(

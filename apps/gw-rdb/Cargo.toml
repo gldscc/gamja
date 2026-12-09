@@ -8,7 +8,7 @@ publish.workspace = true
 [dependencies]
 auth = { path = "../../crates/auth" }
 contracts = { path = "../../crates/contracts", features = ["object", "rdb", "table", "control"] }
-gateway-kit = { path = "../../crates/gateway-kit", features = ["sigv4", "http-server"] }
+gateway-kit = { path = "../../crates/gateway-kit", features = ["sigv4", "http-mtls"] }
 model = { path = "../../crates/model" }
 pki = { path = "../../crates/pki" }
 streaming = { path = "../../crates/streaming", features = ["http"] }
@@ -35,6 +35,7 @@ zeroize.workspace = true
 [dev-dependencies]
 contracts = { path = "../../crates/contracts", features = ["object", "rdb", "sqs", "table", "control"] }
 gamja-agent = { path = "../agent" }
+gateway-kit = { path = "../../crates/gateway-kit", features = ["test-support"] }
 pool = { path = "../../crates/pool" }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

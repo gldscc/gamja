@@ -13,7 +13,7 @@ use crate::{
 };
 use contracts::rdb::RdbPort;
 use gateway_kit::{
-    GatewayDrainSpec, bootstrap_gateway_async, drain_async_gateway, open_gateway_authority,
+    GatewayDrainSpec, bootstrap_gateway_mtls_async, drain_async_gateway, open_gateway_authority,
     remaining_drain, start_gateway_metrics,
 };
 use model::Result;
@@ -56,7 +56,8 @@ impl RdbGatewayNode {
 
         let boot_cfg = config.build_bootstrap_config()?;
         let wait_timeout = Duration::from_secs(config.agent_wait_seconds);
-        let bootstrap_handle = bootstrap_gateway_async(boot_cfg, wait_timeout).await?;
+        let (bootstrap_handle, data_tls) =
+            bootstrap_gateway_mtls_async(boot_cfg, wait_timeout).await?;
 
         let pool = bootstrap_handle.agent_pool().clone();
 
@@ -105,12 +106,8 @@ impl RdbGatewayNode {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|url| {
-                HttpSecretsManagerResolver::new(
-                    url,
-                    &config.region,
-                    config.auth.allow_insecure_loopback,
-                )
-                .map(|r| Arc::new(r) as Arc<dyn SecretResolver>)
+                HttpSecretsManagerResolver::new(url, &config.region, data_tls.clone())
+                    .map(|r| Arc::new(r) as Arc<dyn SecretResolver>)
             })
             .transpose()?;
         let tx_token_key = authority.derive_domain_key(TX_TOKEN_DOMAIN);
@@ -172,6 +169,7 @@ impl RdbGatewayNode {
             let pg_fut = serve_pgwire(pg_listener, pg_server, max_conns, drain, stop_pg);
             let data_fut = serve_data_api(
                 data_listener,
+                data_tls,
                 data_app,
                 max_conns,
                 req_timeout,

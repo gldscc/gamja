@@ -48,6 +48,10 @@ images:
     repository: ghcr.io/gldscc/gamja-id
     tag: "0.2.0"
     pullPolicy: IfNotPresent
+  edge:
+    repository: ghcr.io/gldscc/gamja-edge
+    tag: "0.2.0"
+    pullPolicy: IfNotPresent
   cli:
     repository: ghcr.io/gldscc/gamja-cli
     tag: "0.2.0"
@@ -142,7 +146,10 @@ storage:
 auth:
   publicOrigin: https://gamja.example.invalid
   trustedProxyIPs: ["127.0.0.1", "::1"]
-  trustedProxyCIDRs: [] # Actual TLS proxy/Ingress Pod CIDRs only; never trust all cluster Pods.
+  # Actual TLS proxy/Ingress Pod CIDRs only; never trust all cluster Pods. gamja-edge-data applies
+  # them to its own inbound hop only; table/sqs/function/rdb/id-vault trust X-Forwarded-* solely
+  # from verified PeerRole::Edge mTLS peers and ignore these CIDRs.
+  trustedProxyCIDRs: []
   bootstrapAdminPasswordEnv: "" # Optional singleton recovery admin; source value from secrets.environment.
   sessionTTLSeconds: 3600
   credentialMaxTTLSeconds: 3600
@@ -672,6 +679,28 @@ ingress:
   rdbDataHost: "" # Optional separate host for RDS Data API HTTP gateway (`gamja-gw-rdb:8086`).
   idVaultHost: "" # Optional separate host for IdP + Vault KMS/Secrets/STS (`gamja-id:8084`).
   tlsSecretName: ""
+
+# Data-plane edge (#646): rendered automatically whenever the Ingress publishes gw-table, gw-sqs,
+# gw-function, the gw-rdb Data API, or gamja-id (dedicated hosts). The Ingress controller
+# terminates TLS and forwards plaintext h2c/HTTP/1.1 to `<fullname>-edge-data`, which enrolls a
+# `PeerRole::Edge` identity via ServiceAccount `<fullname>-edge` and dials the gateways over HTTP/2
+# cluster mTLS. Requires `connection.mode=cluster`.
+edgeData:
+  replicaCount: 2
+  port: 8443
+  metricsPort: 9090
+  drainTimeoutSeconds: 30
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+      ephemeral-storage: 64Mi
+    limits:
+      cpu: "2"
+      memory: 256Mi
+      ephemeral-storage: 256Mi
+  affinity: {}
+  topologySpreadConstraints: []
 
 # One-off explicit storage initialization Job (keep enabled=false in normal releases; no Helm hooks).
 formatJob:

@@ -34,7 +34,7 @@ use std::{
 };
 use transport::{
     bootstrap::write_pki_files_atomic,
-    http_client::{HttpClient, HttpClientConfig, HttpRequest, Method},
+    http_client::{HttpClient, HttpClientConfig, HttpRequest, Method, TlsMode},
 };
 
 fn free_port() -> u16 {
@@ -71,6 +71,35 @@ fn sign_and_write_leaf(
         leaf.cert_pem.as_bytes(),
         kp.key_pem.as_bytes(),
     )
+}
+
+/// HTTP/1.1 client presenting a `PeerRole::Edge` leaf (the `gamja-edge-data` identity) to the
+/// `:8084` cluster mTLS listener; plain `http://` still reaches the `:9090` probe server.
+fn edge_client(ca: &CaAuthority, serial: u64) -> Result<HttpClient> {
+    let kp = generate_keypair_and_pop(|pk| pk.to_vec())?;
+    let leaf = ca.sign_leaf(&LeafCertSpec {
+        serial,
+        role: PeerRole::Edge,
+        node_id: "edge-data-itest",
+        dns_names: &[],
+        ip_addrs: &[],
+        pubkey_sec1: &kp.pubkey_sec1,
+        ttl_secs: LEAF_CERT_TTL_SECS,
+        now_unix_secs: now_secs(),
+    })?;
+    let cfg = pki::tls::client_http_mtls_config(
+        leaf.cert_pem.as_bytes(),
+        kp.key_pem.as_bytes(),
+        ca.cert_pem().as_bytes(),
+    )?;
+    let mut cfg = (*cfg).clone();
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    HttpClient::new(HttpClientConfig {
+        https_only: false,
+        tls: TlsMode::Custom(std::sync::Arc::new(cfg)),
+        ..HttpClientConfig::default()
+    })
+    .map_err(|e| model::Error::backend_message(e.to_string()))
 }
 
 async fn http_call(
@@ -145,10 +174,7 @@ async fn reverse_order_cold_boot_blackout_converges_and_serves_full_stack() -> R
     sign_and_write_leaf(&ca, &agent_pki, 100, PeerRole::Agent, "agent-1")?;
     sign_and_write_leaf(&ca, &id_pki, 101, PeerRole::IdVault, "id-vault-1")?;
 
-    let client = HttpClient::new(HttpClientConfig {
-        https_only: false,
-        ..HttpClientConfig::default()
-    })?;
+    let client = edge_client(&ca, 102)?;
 
     // -----------------------------------------------------------------------
     // Step 1: Start `gamja-id` FIRST (total control/agent blackout!)
@@ -158,7 +184,7 @@ async fn reverse_order_cold_boot_blackout_converges_and_serves_full_stack() -> R
     let id_cfg = IdVaultAppConfig {
         bind: id_bind,
         metrics_bind: Some(id_metrics_bind),
-        issuer: format!("http://{id_bind}"),
+        issuer: format!("https://localhost:{}", id_bind.port()),
         region: "us-east-1".to_owned(),
         auto_unseal_key: Some("11".repeat(32)),
         auto_unseal_key_file: None,
@@ -176,27 +202,12 @@ async fn reverse_order_cold_boot_blackout_converges_and_serves_full_stack() -> R
     };
 
     let id_node = IdVaultNode::start(id_cfg).await?;
-    let id_base = format!("http://{}", id_node.http_addr());
+    let id_base = format!("https://localhost:{}", id_node.http_addr().port());
     let metrics_base = format!("http://{}", id_node.metrics_addr().expect("maddr"));
 
-    // Verify Bootstrapping probes: /livez == 200, /readyz == 503 on BOTH :8084 and :9090
+    // Bootstrapping: `:8084` accepts nothing until the cluster mTLS slot exists, while the
+    // `:9090` probe server reports /livez == 200 and /readyz == 503.
     assert_eq!(id_node.phase(), NodePhase::Bootstrapping);
-    let (live_st, _) = http_call(
-        &client,
-        Method::GET,
-        &format!("{id_base}/livez"),
-        &[],
-        vec![],
-    )
-    .await?;
-    let (ready_st, _) = http_call(
-        &client,
-        Method::GET,
-        &format!("{id_base}/readyz"),
-        &[],
-        vec![],
-    )
-    .await?;
     let (m_live_st, _) = http_call(
         &client,
         Method::GET,
@@ -213,8 +224,6 @@ async fn reverse_order_cold_boot_blackout_converges_and_serves_full_stack() -> R
         vec![],
     )
     .await?;
-    assert_eq!(live_st, 200);
-    assert_eq!(ready_st, 503);
     assert_eq!(m_live_st, 200);
     assert_eq!(m_ready_st, 503);
 
@@ -646,7 +655,7 @@ async fn cluster_shamir_init_and_unseal_flow() -> Result<()> {
     let cfg = IdVaultAppConfig {
         bind,
         metrics_bind: Some(metrics_bind),
-        issuer: format!("http://{bind}"),
+        issuer: format!("https://localhost:{}", bind.port()),
         region: "us-east-1".to_owned(),
         auto_unseal_key: None,
         auto_unseal_key_file: None,
@@ -669,11 +678,8 @@ async fn cluster_shamir_init_and_unseal_flow() -> Result<()> {
     }
     assert_eq!(node.phase(), NodePhase::Sealed);
 
-    let client = HttpClient::new(HttpClientConfig {
-        https_only: false,
-        ..HttpClientConfig::default()
-    })?;
-    let base = format!("http://{}", node.http_addr());
+    let client = edge_client(&ca, 202)?;
+    let base = format!("https://localhost:{}", node.http_addr().port());
     let metrics_base = format!(
         "http://{}",
         node.metrics_addr()

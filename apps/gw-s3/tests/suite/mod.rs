@@ -520,6 +520,8 @@ fn base_cfg(
         node_id: None,
         agent_addr: Some(agent_addr.to_string()),
         tls_dir: Some(tls_dir.to_path_buf()),
+        cert_dns: Vec::new(),
+        cert_ips: Vec::new(),
     });
     cfg.access.auth.public_origin = "http://127.0.0.1:9000".into();
     cfg.access.auth.allow_insecure_loopback = true;

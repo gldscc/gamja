@@ -257,8 +257,6 @@ data:
     [auth]
     public_origin = {{ .Values.auth.publicOrigin | quote }}
     allow_insecure_loopback = {{ .Values.console.loopbackOnly }}
-    trusted_proxy_ips = {{ .Values.auth.trustedProxyIPs | toJson }}
-    trusted_proxy_cidrs = {{ .Values.auth.trustedProxyCIDRs | toJson }}
 
     {{- include "gamja.authzToml" . | nindent 4 }}
 
@@ -280,8 +278,6 @@ data:
     [auth]
     public_origin = {{ .Values.auth.publicOrigin | quote }}
     allow_insecure_loopback = {{ .Values.console.loopbackOnly }}
-    trusted_proxy_ips = {{ .Values.auth.trustedProxyIPs | toJson }}
-    trusted_proxy_cidrs = {{ .Values.auth.trustedProxyCIDRs | toJson }}
 
     {{- include "gamja.authzToml" . | nindent 4 }}
 
@@ -319,18 +315,16 @@ data:
     s3_endpoint = {{ printf "http://%s-gw-s3:%d" $fullname (int .Values.s3.port) | quote }}
     {{- end }}
     {{- if .Values.sqs.enabled }}
-    sqs_endpoint = {{ printf "http://%s-gw-sqs:%d" $fullname (int .Values.sqs.port) | quote }}
+    sqs_endpoint = {{ printf "https://%s-gw-sqs:%d" $fullname (int .Values.sqs.port) | quote }}
     {{- end }}
     {{- if .Values.table.enabled }}
-    table_endpoint = {{ printf "http://%s-gw-table:%d" $fullname (int .Values.table.port) | quote }}
+    table_endpoint = {{ printf "https://%s-gw-table:%d" $fullname (int .Values.table.port) | quote }}
     {{- end }}
     {{- end }}
 
     [auth]
     public_origin = {{ .Values.auth.publicOrigin | quote }}
     allow_insecure_loopback = {{ .Values.console.loopbackOnly }}
-    trusted_proxy_ips = {{ .Values.auth.trustedProxyIPs | toJson }}
-    trusted_proxy_cidrs = {{ .Values.auth.trustedProxyCIDRs | toJson }}
     {{- if .Values.auth.workloadOidcIssuers }}
     {{- include "gamja.workloadOidcIssuersToml" . | nindent 4 }}
     {{- end }}
@@ -357,8 +351,6 @@ data:
     [auth]
     public_origin = {{ .Values.auth.publicOrigin | quote }}
     allow_insecure_loopback = {{ .Values.console.loopbackOnly }}
-    trusted_proxy_ips = {{ .Values.auth.trustedProxyIPs | toJson }}
-    trusted_proxy_cidrs = {{ .Values.auth.trustedProxyCIDRs | toJson }}
 
     {{- include "gamja.authzToml" . | nindent 4 }}
 

@@ -1,20 +1,18 @@
-//! Hyper HTTP/1.1-over-mTLS API (`:8082`) and `:9090` OpenMetrics/probes server.
+//! Hyper HTTP/2 + HTTP/1.1-over-mTLS API (`:8082`) and `:9090` OpenMetrics/probes server.
 
 use crate::service::{
     ApproveRequest, AskRequest, AutopilotMetrics, AutopilotService, DecideRequest, RejectRequest,
     SetModeRequest, TicketIngestPayload,
 };
-use arc_swap::ArcSwap;
 use bytes::Bytes;
 use contracts::{controller::PeerRole, validation::validate_segment_id};
-use gateway_kit::http::{Http1ServerConfig, serve_http1_mtls};
+use gateway_kit::http::{HttpServerConfig, serve_http_mtls};
 use http::{Method, Request, Response, StatusCode};
 use hyper::body::Incoming;
 use model::{Error, Result};
 use pki::PeerPrincipal;
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
-use tokio_rustls::TlsAcceptor;
 use transport::{
     BoxHttpBody, MetricsServerHandle,
     http_json::{gateway_error_response, text_response},
@@ -49,26 +47,22 @@ impl AutopilotHttpServer {
     }
 }
 
-/// Start the `:8082` Autopilot HTTP/1.1-over-mTLS JSON API server using shared
-/// `gateway_kit::http::serve_http1_mtls`.
+/// Start the `:8082` Autopilot HTTP/2 + HTTP/1.1-over-mTLS JSON API server using shared
+/// `gateway_kit::http::serve_http_mtls` with the bounded `Http2Tuning::api()` preset.
 pub async fn start_api_server(
     bind: SocketAddr,
     service: Arc<AutopilotService>,
-    tls_slot: Arc<ArcSwap<TlsAcceptor>>,
+    tls_slot: gateway_kit::http::ClusterTlsSlot,
     drain_timeout: Duration,
 ) -> Result<AutopilotHttpServer> {
     let listener = TcpListener::bind(bind).await.map_err(Error::backend)?;
     let address = listener.local_addr().map_err(Error::backend)?;
     let (stop, stopping) = watch::channel(false);
     let state = Arc::new(ApiState { service });
-    let cfg = Http1ServerConfig {
-        max_connections: MAX_CONNS,
-        header_timeout: HEADER_TIMEOUT,
-        drain_timeout,
-    };
+    let cfg = HttpServerConfig::api(MAX_CONNS, HEADER_TIMEOUT, drain_timeout);
 
     let task = tokio::spawn(async move {
-        serve_http1_mtls(listener, tls_slot, cfg, stopping, move |req, peer, _| {
+        serve_http_mtls(listener, tls_slot, cfg, stopping, move |req, peer, _| {
             let state = Arc::clone(&state);
             async move { state.handle(req, peer).await }
         })

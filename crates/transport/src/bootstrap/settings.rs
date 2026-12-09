@@ -26,6 +26,12 @@ pub struct BootstrapSettings {
     pub agent_addr: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_dir: Option<PathBuf>,
+    /// Leaf DNS SANs requested at enrollment/renewal (`GAMJA_CERT_DNS` overrides).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cert_dns: Vec<String>,
+    /// Leaf IP SANs requested at enrollment/renewal (`GAMJA_CERT_IPS` overrides).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cert_ips: Vec<String>,
 }
 
 impl fmt::Debug for BootstrapSettings {
@@ -37,6 +43,8 @@ impl fmt::Debug for BootstrapSettings {
             .field("node_id", &self.node_id)
             .field("agent_addr", &self.agent_addr)
             .field("tls_dir", &self.tls_dir)
+            .field("cert_dns", &self.cert_dns)
+            .field("cert_ips", &self.cert_ips)
             .finish()
     }
 }
@@ -63,28 +71,34 @@ impl BootstrapSettings {
             (false, None) => Err(Error::InvalidArgument(
                 "must configure either GAMJA_CONTROLLER or GAMJA_AGENT".into(),
             )),
-            (true, None) => Ok(BootstrapConfig {
-                mode: BootstrapMode::Cluster {
-                    controller_seeds: self.controller_seeds.clone(),
-                    join_token: self
-                        .join_token
-                        .as_ref()
-                        .map(|t| Zeroizing::new(t.expose_secret().to_owned())),
-                    pki_dir: self
-                        .pki_dir
-                        .clone()
-                        .unwrap_or_else(|| PathBuf::from(DEFAULT_PKI_DIR)),
-                    node_id: self
-                        .node_id
-                        .clone()
-                        .unwrap_or_else(|| default_node_id.to_owned()),
-                    dns_names: Vec::new(),
-                    ip_addrs: Vec::new(),
-                    renew_before_secs: DEFAULT_RENEW_BEFORE_SECS,
-                    discover_wait_ms: 10_000,
-                    background_poll_interval: Duration::from_secs(5),
-                },
-            }),
+            (true, None) => {
+                for ip in &self.cert_ips {
+                    ip.parse::<std::net::IpAddr>()
+                        .map_err(|e| Error::invalid_input("invalid bootstrap cert IP SAN", e))?;
+                }
+                Ok(BootstrapConfig {
+                    mode: BootstrapMode::Cluster {
+                        controller_seeds: self.controller_seeds.clone(),
+                        join_token: self
+                            .join_token
+                            .as_ref()
+                            .map(|t| Zeroizing::new(t.expose_secret().to_owned())),
+                        pki_dir: self
+                            .pki_dir
+                            .clone()
+                            .unwrap_or_else(|| PathBuf::from(DEFAULT_PKI_DIR)),
+                        node_id: self
+                            .node_id
+                            .clone()
+                            .unwrap_or_else(|| default_node_id.to_owned()),
+                        dns_names: self.cert_dns.clone(),
+                        ip_addrs: self.cert_ips.clone(),
+                        renew_before_secs: DEFAULT_RENEW_BEFORE_SECS,
+                        discover_wait_ms: 10_000,
+                        background_poll_interval: Duration::from_secs(5),
+                    },
+                })
+            }
             (false, Some(agent_addr)) => {
                 let _ = parse_direct_agent_endpoint(agent_addr)?;
                 let tls_dir = self.tls_dir.clone().ok_or(Error::InvalidArgument(
@@ -113,6 +127,8 @@ impl BootstrapSettings {
                 join_token,
                 pki_dir,
                 node_id,
+                dns_names,
+                ip_addrs,
                 ..
             } => Self {
                 controller_seeds,
@@ -121,11 +137,15 @@ impl BootstrapSettings {
                 node_id: Some(node_id),
                 agent_addr: None,
                 tls_dir: None,
+                cert_dns: dns_names,
+                cert_ips: ip_addrs,
             },
             BootstrapMode::ClusterK8s {
                 controller_seeds,
                 pki_dir,
                 node_id,
+                dns_names,
+                ip_addrs,
                 ..
             } => Self {
                 controller_seeds,
@@ -134,6 +154,8 @@ impl BootstrapSettings {
                 node_id: Some(node_id),
                 agent_addr: None,
                 tls_dir: None,
+                cert_dns: dns_names,
+                cert_ips: ip_addrs,
             },
             BootstrapMode::DirectAgent {
                 agent_addr,
@@ -145,6 +167,8 @@ impl BootstrapSettings {
                 node_id: None,
                 agent_addr: Some(agent_addr),
                 tls_dir: Some(tls_dir),
+                cert_dns: Vec::new(),
+                cert_ips: Vec::new(),
             },
         }
     }
@@ -159,6 +183,37 @@ impl From<BootstrapConfig> for BootstrapSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cert_sans_round_trip_through_file_settings() -> Result<()> {
+        let settings = BootstrapSettings {
+            controller_seeds: vec!["https://ctrl:7443".to_owned()],
+            cert_dns: vec!["gamja-gw-sqs".to_owned()],
+            cert_ips: vec!["10.0.0.7".to_owned()],
+            ..BootstrapSettings::default()
+        };
+        let boot = settings.to_bootstrap_config("gw-sqs")?;
+        let BootstrapMode::Cluster {
+            ref dns_names,
+            ref ip_addrs,
+            ..
+        } = boot.mode
+        else {
+            panic!("expected cluster mode");
+        };
+        assert_eq!(dns_names, &["gamja-gw-sqs".to_owned()]);
+        assert_eq!(ip_addrs, &["10.0.0.7".to_owned()]);
+        let round_trip = BootstrapSettings::from(boot);
+        assert_eq!(round_trip.cert_dns, settings.cert_dns);
+        assert_eq!(round_trip.cert_ips, settings.cert_ips);
+
+        let bad_ip = BootstrapSettings {
+            cert_ips: vec!["not-an-ip".to_owned()],
+            ..settings
+        };
+        assert!(bad_ip.to_bootstrap_config("gw-sqs").is_err());
+        Ok(())
+    }
 
     #[test]
     fn serde_rejects_unknown_fields_and_skips_empty_defaults() {

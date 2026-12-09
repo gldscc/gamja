@@ -313,6 +313,52 @@ def assert_projected_k8s_sa_token(pod_spec, expected_sa: str, *, expected_pin: s
         assert env.get("GAMJA_CA_SHA256_PIN") == expected_pin
 
 
+EDGE_ROUTES = {
+    # component: (port, router key, upstream key)
+    "gw-table": (8000, "table_host", "gw_table"),
+    "gw-sqs": (8085, "sqs_host", "gw_sqs"),
+    "gw-function": (8087, "function_host", "gw_function"),
+    "gw-rdb": (8086, "rdb_data_host", "gw_rdb"),
+    "id-vault": (8084, "id_vault_host", "id_vault"),
+}
+
+
+def check_edge_data(docs, edge_hosts):
+    """#646: ingress -> edge-data (plaintext h2c) -> cluster-mTLS API gateways as PeerRole::Edge."""
+    dep = one(docs, "Deployment", suffix="-edge-data")["spec"]["template"]["spec"]
+    assert_projected_k8s_sa_token(dep, "test-gamja-edge")
+    one(docs, "ServiceAccount", suffix="-edge")
+    container = dep["containers"][0]
+    assert container["args"] == ["serve", "--role", "data", "/etc/gamja/edge-data.toml"]
+    env = {e["name"]: e.get("value") for e in container["env"]}
+    assert env["GAMJA_PKI_DIR"] == "/run/gamja/pki" and env["GAMJA_CONTROLLER"]
+    assert not any("CERT" in name or "KEY" in name for name in env if name.startswith("GAMJA_EDGE")), env
+    assert not [v for v in dep["volumes"] if "secret" in v], "edge-data must not mount static cert secrets"
+    svc = one(docs, "Service", suffix="-edge-data")["spec"]
+    http_port = next(p for p in svc["ports"] if p["name"] == "http")
+    assert http_port["port"] == 8443 and http_port["appProtocol"] == "kubernetes.io/h2c"
+    cfg = tomllib.loads(one(docs, "ConfigMap", suffix="-edge-data")["data"]["edge-data.toml"])
+    assert cfg["role"] == "data" and cfg["upstream_tls"] is True
+    assert cfg["downstream_tls"] == {"mode": "plaintext"}
+    assert set(cfg["router"]) - {"unified_root_redirect"} == {key for _, key, _ in EDGE_ROUTES.values()}
+    assert {cfg["router"][key] for _, key, _ in EDGE_ROUTES.values()} == edge_hosts
+    for comp, (port, _, upstream_key) in EDGE_ROUTES.items():
+        assert cfg["upstreams"][upstream_key] == {
+            "addr": f"test-gamja-{comp}:{port}", "sni": f"test-gamja-{comp}",
+        }, (comp, cfg["upstreams"].get(upstream_key))
+        gw = one(docs, "Deployment", suffix=f"-{comp}")["spec"]["template"]["spec"]["containers"][0]
+        gw_env = {e["name"]: e.get("value") for e in gw["env"]}
+        assert gw_env["GAMJA_CERT_DNS"] == f"test-gamja-{comp},test-gamja-{comp}.storage.svc", (comp, gw_env)
+        from_edge = one(docs, "NetworkPolicy", suffix=f"-{comp}-from-edge-data")["spec"]
+        assert from_edge["ingress"][0]["ports"] == [{"port": port, "protocol": "TCP"}]
+    egress = one(docs, "NetworkPolicy", suffix="-edge-data-egress")["spec"]["egress"]
+    egress_ports = {p["port"] for rule in egress for p in rule["ports"]}
+    assert egress_ports == {7443, 53} | {port for port, _, _ in EDGE_ROUTES.values()}, egress_ports
+    function_cfg = tomllib.loads(config_map(docs)["gw-function.toml"])["internal_gateways"]
+    assert function_cfg["sqs_endpoint"] == "https://test-gamja-gw-sqs:8085"
+    assert function_cfg["table_endpoint"] == "https://test-gamja-gw-table:8000"
+
+
 def main():
     bin_dir_raw = os.environ.get("GAMJA_BIN_DIR")
     if not bin_dir_raw:
@@ -470,16 +516,30 @@ def main():
         dep = one(production, "Deployment", suffix=f"-{comp}")["spec"]["template"]["spec"]
         assert_projected_k8s_sa_token(dep, f"test-gamja-{comp}")
         one(production, "Service", suffix=f"-{comp}")
-    # Verify Ingress exposes ONLY HTTP gateways/console/id-vault — NEVER agent:7000, controller:7443, or nfs:2049
+    # Verify Ingress exposes ONLY streaming gateways/console directly and routes the cluster-mTLS API
+    # gateways (#646) through edge-data — NEVER agent:7000, controller:7443, or nfs:2049.
     ing = one(production, "Ingress")["spec"]
+    assert ing["ingressClassName"] == "nginx"
+    assert "annotations" not in one(production, "Ingress")["metadata"]
     backend_services = {
         path["backend"]["service"]["name"]
         for rule in ing["rules"]
         for path in rule["http"]["paths"]
     }
     assert backend_services == {
-        "test-gamja-console", "test-gamja-gw-s3", "test-gamja-gw-registry", "test-gamja-gw-webdav", "test-gamja-gw-table", "test-gamja-gw-sqs", "test-gamja-gw-function", "test-gamja-gw-rdb", "test-gamja-id-vault",
+        "test-gamja-console", "test-gamja-gw-s3", "test-gamja-gw-registry", "test-gamja-gw-webdav", "test-gamja-edge-data",
     }
+    edge_hosts = {
+        "table.gamja.example.com", "sqs.gamja.example.com", "function.gamja.example.com",
+        "rds-data.gamja.example.com", "id.gamja.example.com",
+    }
+    for rule in ing["rules"]:
+        backends = {(p["backend"]["service"]["name"], p["backend"]["service"]["port"]["name"]) for p in rule["http"]["paths"]}
+        if rule["host"] in edge_hosts:
+            assert backends == {("test-gamja-edge-data", "http")}, (rule["host"], backends)
+        else:
+            assert ("test-gamja-edge-data", "http") not in backends, (rule["host"], backends)
+    check_edge_data(production, edge_hosts)
     id_vault_rule = next(r for r in ing["rules"] if r["host"] == "id.gamja.example.com")
     id_vault_paths = {(p["path"], p["pathType"]) for p in id_vault_rule["http"]["paths"]}
     assert ("/verify-email", "Exact") in id_vault_paths, id_vault_paths
@@ -496,8 +556,29 @@ def main():
     ), "Zone 2 agent NetworkPolicy must NEVER allow external HTTP ingress"
     assert agent_np["ingress"][0]["ports"] == [{"port": 7000, "protocol": "TCP"}]
     public_np = one(production, "NetworkPolicy", suffix="-public-http")["spec"]
-    assert "id-vault" in public_np["podSelector"]["matchExpressions"][0]["values"]
-    assert {p["port"] for p in public_np["ingress"][0]["ports"]} == {8080, 9000, 5000, 8081, 8000, 8085, 8087, 8086, 8084}
+    public_components = set(public_np["podSelector"]["matchExpressions"][0]["values"])
+    assert public_components == {"console", "gw-s3", "gw-registry", "gw-webdav", "edge-data"}, public_components
+    assert {p["port"] for p in public_np["ingress"][0]["ports"]} == {8080, 9000, 5000, 8081, 8443}
+    mtls_np = one(production, "NetworkPolicy", suffix="-cluster-mtls-gateways")["spec"]
+    mtls_components = set(mtls_np["podSelector"]["matchExpressions"][0]["values"])
+    assert mtls_components == {"gw-table", "gw-sqs", "gw-function", "gw-rdb"}, mtls_components
+    assert mtls_np["policyTypes"] == ["Ingress"]
+    assert mtls_np["ingress"] == [{
+        "from": [{"ipBlock": {"cidr": "10.240.99.0/24"}}],
+        "ports": [{"port": 9090, "protocol": "TCP"}],
+    }], mtls_np["ingress"]
+    no_ingress_mtls = render({
+        "networkPolicy": {"enabled": True},
+        "table": {"enabled": True},
+        "sqs": {"enabled": True},
+        "function": {"enabled": True, "internalGatewayAccess": {"enabled": False}},
+        "rdb": {"enabled": True},
+    })
+    no_ing_np = one(no_ingress_mtls, "NetworkPolicy", suffix="-cluster-mtls-gateways")["spec"]
+    assert set(no_ing_np["podSelector"]["matchExpressions"][0]["values"]) == {
+        "gw-table", "gw-sqs", "gw-function", "gw-rdb",
+    }, no_ing_np
+    assert no_ing_np["policyTypes"] == ["Ingress"] and no_ing_np["ingress"] == [], no_ing_np
     id_np = one(production, "NetworkPolicy", suffix="-id-vault")["spec"]
     id_egress_ports = {p["port"] for rule in id_np["egress"] for p in rule.get("ports", [])}
     assert {53, 443, 587, 465}.issubset(id_egress_ports)

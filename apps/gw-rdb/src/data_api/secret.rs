@@ -3,7 +3,11 @@
 use super::error::DataApiError;
 use crate::auth::ScramVerifier;
 use auth::sigv4::{SigV4Credentials, sha256_hex, sign_v4};
+use bytes::Bytes;
 use contracts::{authz::parse_arn, rdb::RdbPort};
+use gateway_kit::http::{ClusterHttpClient, ClusterHttpClientConfig, ClusterTlsSlot};
+use http::{Method, Request, Uri};
+use http_body_util::Full;
 use model::{
     Result,
     time::{format_amz_date_utc, now_secs},
@@ -11,9 +15,6 @@ use model::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{future::Future, pin::Pin, time::Duration};
-use transport::http_client::{
-    Bytes, HttpClient, HttpClientConfig, HttpRequest, Method, TlsMode, parse_http_url,
-};
 use zeroize::Zeroizing;
 
 const SECRETS_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -113,27 +114,34 @@ struct DbSecretPayload {
     password: String,
 }
 
-/// HTTP Secrets Manager resolver calling `gamja-id` (`secretsmanager.GetSecretValue`) via `HttpClient`.
+/// Secrets Manager resolver calling `gamja-id` (`secretsmanager.GetSecretValue`) over the shared
+/// cluster mTLS HTTP/2 peer client (`https://` only; loopback `http://` only without mTLS).
 #[derive(Clone)]
 pub struct HttpSecretsManagerResolver {
-    client: HttpClient,
-    endpoint: String,
+    client: ClusterHttpClient,
+    endpoint: Uri,
     host_header: String,
     region: String,
 }
 
 impl HttpSecretsManagerResolver {
-    pub fn new(endpoint_url: &str, region: &str, allow_insecure_http: bool) -> Result<Self> {
-        let parsed = parse_http_url(endpoint_url)?;
-        let client = HttpClient::new(HttpClientConfig {
-            tls: TlsMode::WebPki,
-            https_only: !allow_insecure_http,
-            max_response_bytes: 1024 * 1024,
-            ..HttpClientConfig::default()
-        })?;
+    pub fn new(endpoint_url: &str, region: &str, tls: Option<ClusterTlsSlot>) -> Result<Self> {
+        let parsed = transport::http_client::parse_http_url(endpoint_url)?;
+        let endpoint: Uri = format!("{}/", parsed.origin)
+            .parse()
+            .map_err(|_| model::Error::InvalidArgument("invalid id-vault URL".into()))?;
+        let client = ClusterHttpClient::new(
+            tls,
+            ClusterHttpClientConfig {
+                request_timeout: SECRETS_REQUEST_TIMEOUT,
+                max_response_bytes: 1024 * 1024,
+                ..ClusterHttpClientConfig::default()
+            },
+        );
+        client.check_endpoint(&endpoint)?;
         Ok(Self {
             client,
-            endpoint: parsed.origin,
+            endpoint,
             host_header: parsed.authority,
             region: region.to_owned(),
         })
@@ -174,32 +182,28 @@ impl HttpSecretsManagerResolver {
             &body_hash,
         );
 
-        let mut req = HttpRequest::new(Method::POST, format!("{}/", self.endpoint))
-            .body(Bytes::from(body_bytes))
-            .timeout(SECRETS_REQUEST_TIMEOUT)
-            .header("host", &self.host_header)
-            .map_err(|e| DataApiError::bad_request(e.to_string()))?
+        // The signed `host` equals the URI authority, sent as HTTP/2 `:authority`.
+        let mut builder = Request::builder()
+            .method(Method::POST)
+            .uri(self.endpoint.clone())
             .header("x-amz-date", &amz_date)
-            .map_err(|e| DataApiError::bad_request(e.to_string()))?
             .header("x-amz-target", target)
-            .map_err(|e| DataApiError::bad_request(e.to_string()))?
             .header("x-amz-content-sha256", &body_hash)
-            .map_err(|e| DataApiError::bad_request(e.to_string()))?
             .header("content-type", "application/x-amz-json-1.1")
-            .map_err(|e| DataApiError::bad_request(e.to_string()))?
-            .header("authorization", &auth_hdr)
-            .map_err(|e| DataApiError::bad_request(e.to_string()))?;
+            .header("authorization", &auth_hdr);
         if let Some(tok) = &creds.session_token {
-            req = req
-                .header("x-amz-security-token", tok.as_str())
-                .map_err(|e| DataApiError::bad_request(e.to_string()))?;
+            builder = builder.header("x-amz-security-token", tok.as_str());
         }
+        let req = builder
+            .body(Full::new(Bytes::from(body_bytes)))
+            .map_err(|e| DataApiError::bad_request(e.to_string()))?;
 
         let resp = self.client.send(req).await.map_err(|e| {
             DataApiError::access_denied(format!("secretsmanager lookup failed: {e}"))
         })?;
-        let status = resp.status.as_u16();
-        let val: Value = serde_json::from_slice(&resp.body).map_err(|_| {
+        let (parts, body) = resp.into_parts();
+        let status = parts.status.as_u16();
+        let val: Value = serde_json::from_slice(&body).map_err(|_| {
             DataApiError::bad_request("invalid JSON response from Secrets Manager endpoint")
         })?;
         if status == 401 || status == 403 {

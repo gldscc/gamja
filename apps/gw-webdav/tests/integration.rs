@@ -173,6 +173,8 @@ async fn webdav_remote_storage_and_gateway_serve_over_remote_agent() -> Result<(
             node_id: None,
             agent_addr: Some(agent.address().to_string()),
             tls_dir: Some(mtls.client_tls_dir.clone()),
+            cert_dns: Vec::new(),
+            cert_ips: Vec::new(),
         }),
         ..WebdavGatewayConfig::default()
     })
@@ -320,6 +322,8 @@ async fn webdav_gateway_role_first_jwt_isolates_tenant_shares_via_principal_tag(
             node_id: None,
             agent_addr: Some(agent.address().to_string()),
             tls_dir: Some(mtls.client_tls_dir.clone()),
+            cert_dns: Vec::new(),
+            cert_ips: Vec::new(),
         }),
         ..Default::default()
     };
@@ -489,6 +493,8 @@ async fn webdav_gateway_syncs_quarantine_from_agent_and_rejects_writes_with_403(
             node_id: None,
             agent_addr: Some(agent.address().to_string()),
             tls_dir: Some(mtls.client_tls_dir.clone()),
+            cert_dns: Vec::new(),
+            cert_ips: Vec::new(),
         }),
         ..WebdavGatewayConfig::default()
     })

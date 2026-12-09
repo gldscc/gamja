@@ -228,72 +228,30 @@ impl TrustedProxy {
         principal.is_some_and(|p| p.role == pki::PeerRole::Edge)
     }
 
-    /// Return `true` iff `peer` matches an explicit trusted proxy IP/CIDR or `principal` is a
-    /// cryptographically verified mTLS `PeerRole::Edge` peer.
-    pub fn trusts_peer_or_edge(
-        &self,
-        peer: IpAddr,
-        principal: Option<&pki::PeerPrincipal>,
-    ) -> bool {
-        Self::is_trusted_edge_principal(principal) || self.trusts_peer(peer)
-    }
-
-    /// Accept direct loopback peers, IP/CIDR trusted proxies, or verified `PeerRole::Edge` mTLS
-    /// peers asserting `x-forwarded-proto: https`.
-    pub fn accepts_transport_with_principal(
-        &self,
-        peer: IpAddr,
-        principal: Option<&pki::PeerPrincipal>,
-        headers: &HeaderMap,
-    ) -> bool {
-        if self.trusts_peer_or_edge(peer, principal) {
-            forwarded_proto_is_https(headers)
-        } else {
-            peer.is_loopback()
-        }
-    }
-
-    /// Resolve effective client `source_ip` and `aws:SecureTransport` trusting either configured
-    /// proxy IPs/CIDRs or a cryptographically verified mTLS `PeerRole::Edge` principal.
-    pub fn resolve_transport_with_principal(
-        &self,
+    /// Resolve `aws:SourceIp` / `aws:SecureTransport` for an edge-fronted cluster mTLS listener.
+    ///
+    /// Forwarded headers are trusted ONLY from a verified `PeerRole::Edge` principal (no IP/CIDR
+    /// trust): the edge sanitizes `X-Forwarded-For` to exactly one end-client IP and sets
+    /// `X-Forwarded-Proto`. Any other peer (another mTLS role, or a loopback test listener) is
+    /// resolved from its socket address, with `secure_transport` reflecting the direct mTLS hop.
+    pub fn resolve_edge_transport(
         peer: Option<IpAddr>,
         principal: Option<&pki::PeerPrincipal>,
         headers: &HeaderMap,
-        direct_tls: bool,
     ) -> FrontDoorTransport {
-        let Some(peer_ip) = peer else {
+        if !Self::is_trusted_edge_principal(principal) {
             return FrontDoorTransport {
-                source_ip: None,
-                secure_transport: Some(direct_tls),
-            };
-        };
-        if !self.trusts_peer_or_edge(peer_ip, principal) {
-            return FrontDoorTransport {
-                source_ip: Some(peer_ip),
-                secure_transport: Some(direct_tls),
+                source_ip: peer,
+                secure_transport: Some(principal.is_some()),
             };
         }
-        let source_ip = Some(self.client_ip_from_trusted_hop(peer_ip, headers));
-        let secure_transport = Some(direct_tls || forwarded_proto_is_https(headers));
+        let forwarded = single_header(headers, "x-forwarded-for")
+            .filter(|v| !v.contains(','))
+            .and_then(|v| v.trim().parse::<IpAddr>().ok());
         FrontDoorTransport {
-            source_ip,
-            secure_transport,
+            source_ip: forwarded.or(peer),
+            secure_transport: Some(forwarded_proto_is_https(headers)),
         }
-    }
-
-    /// Resolve the immediate client IP from `X-Forwarded-For` when `peer` is either a configured
-    /// trusted proxy or a cryptographically verified mTLS `PeerRole::Edge` principal.
-    pub fn client_ip_with_principal(
-        &self,
-        peer: IpAddr,
-        principal: Option<&pki::PeerPrincipal>,
-        headers: &HeaderMap,
-    ) -> IpAddr {
-        if !self.trusts_peer_or_edge(peer, principal) {
-            return peer;
-        }
-        self.client_ip_from_trusted_hop(peer, headers)
     }
 
     /// Resolve the immediate client IP from `X-Forwarded-For` ONLY when `peer` is a trusted proxy.
@@ -727,7 +685,6 @@ mod tests {
     #[test]
     fn edge_mtls_principal_trusts_forwarded_headers_without_ip_allowlist() {
         let peer = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 99));
-        let empty_proxy = TrustedProxy::default();
         let edge = pki::PeerPrincipal {
             fingerprint: [0x11; 16],
             role: pki::PeerRole::Edge,
@@ -747,24 +704,42 @@ mod tests {
         assert!(!TrustedProxy::is_trusted_edge_principal(Some(&agent)));
         assert!(!TrustedProxy::is_trusted_edge_principal(None));
 
-        // Verified PeerRole::Edge is trusted cryptographically even with empty IP/CIDR allowlist.
-        assert!(empty_proxy.accepts_transport_with_principal(peer, Some(&edge), &headers));
+        // Verified PeerRole::Edge is the only forwarded-header authority (no IP/CIDR trust).
         assert_eq!(
-            empty_proxy.resolve_transport_with_principal(Some(peer), Some(&edge), &headers, false),
+            TrustedProxy::resolve_edge_transport(Some(peer), Some(&edge), &headers),
             FrontDoorTransport {
                 source_ip: Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 77))),
                 secure_transport: Some(true),
             }
         );
 
-        // Non-Edge mTLS roles cannot spoof XFF or X-Forwarded-Proto.
-        assert!(!empty_proxy.accepts_transport_with_principal(peer, Some(&agent), &headers));
+        // Non-Edge mTLS roles cannot spoof XFF or X-Forwarded-Proto; their hop is direct mTLS.
         assert_eq!(
-            empty_proxy.resolve_transport_with_principal(Some(peer), Some(&agent), &headers, false),
+            TrustedProxy::resolve_edge_transport(Some(peer), Some(&agent), &headers),
             FrontDoorTransport {
                 source_ip: Some(peer),
+                secure_transport: Some(true),
+            }
+        );
+
+        // A trusted-proxy IP/CIDR peer without an Edge principal is not trusted either.
+        let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        assert_eq!(
+            TrustedProxy::resolve_edge_transport(Some(loopback), None, &headers),
+            FrontDoorTransport {
+                source_ip: Some(loopback),
                 secure_transport: Some(false),
             }
+        );
+
+        // An edge forwarding a multi-hop chain is not trusted for the client IP (edge sanitizes).
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("1.2.3.4, 203.0.113.77"),
+        );
+        assert_eq!(
+            TrustedProxy::resolve_edge_transport(Some(peer), Some(&edge), &headers).source_ip,
+            Some(peer)
         );
     }
 }

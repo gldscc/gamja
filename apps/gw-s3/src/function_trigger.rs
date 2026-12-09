@@ -12,6 +12,7 @@ use auth::{
     authz::{ServiceInvocationClaims, sign_service_invocation_headers},
 };
 use bytes::Bytes;
+use gateway_kit::http::{ClusterHttpClient, ClusterHttpClientConfig, ClusterTlsSlot};
 use http::{
     HeaderMap, HeaderName, HeaderValue, Method,
     header::{CONTENT_TYPE, HOST},
@@ -30,9 +31,7 @@ use tokio::sync::{
     Semaphore,
     mpsc::{self, error::TrySendError},
 };
-use transport::http_client::{
-    HttpClient, HttpClientConfig, HttpRequest, ParsedUrl, parse_http_url,
-};
+use transport::http_client::{HttpRequest, ParsedUrl, parse_http_url};
 
 const S3_SERVICE_PRINCIPAL: &str = "s3.amazonaws.com";
 const X_AMZ_INVOCATION_TYPE: &str = "x-amz-invocation-type";
@@ -59,7 +58,7 @@ pub struct FunctionTriggerMetrics {
 
 struct DispatchClient {
     endpoint: ParsedUrl,
-    client: HttpClient,
+    client: ClusterHttpClient,
     authority: Arc<Authority>,
     dispatch_timeout: Duration,
     validate_timeout: Duration,
@@ -81,10 +80,15 @@ pub struct HttpFunctionEventDispatcher {
 }
 
 impl HttpFunctionEventDispatcher {
-    pub fn new(endpoint_url: &str, authority: Arc<Authority>) -> Result<Self> {
+    pub fn new(
+        endpoint_url: &str,
+        authority: Arc<Authority>,
+        tls: Option<ClusterTlsSlot>,
+    ) -> Result<Self> {
         Self::with_limits(
             endpoint_url,
             authority,
+            tls,
             DEFAULT_MAX_INFLIGHT,
             DEFAULT_QUEUE_CAPACITY,
         )
@@ -93,6 +97,7 @@ impl HttpFunctionEventDispatcher {
     pub fn with_limits(
         endpoint_url: &str,
         authority: Arc<Authority>,
+        tls: Option<ClusterTlsSlot>,
         max_inflight: usize,
         queue_capacity: usize,
     ) -> Result<Self> {
@@ -100,7 +105,11 @@ impl HttpFunctionEventDispatcher {
         let endpoint = parse_http_url(trimmed).map_err(|e| {
             Error::InvalidArgument(format!("invalid function_endpoint: {e}").into())
         })?;
-        let client = HttpClient::new(HttpClientConfig::default())?;
+        let client = ClusterHttpClient::new(tls, ClusterHttpClientConfig::default());
+        let probe: http::Uri = format!("{}/", endpoint.origin)
+            .parse()
+            .map_err(|_| Error::InvalidArgument("invalid function_endpoint".into()))?;
+        client.check_endpoint(&probe)?;
         let (queue_tx, queue_rx) = mpsc::channel(queue_capacity.max(1));
         Ok(Self {
             inner: Arc::new(DispatchClient {
@@ -181,7 +190,7 @@ impl DispatchClient {
                 return;
             }
         };
-        match self.client.send(req).await {
+        match self.client.send_signed(req).await {
             Ok(resp) if resp.status.is_success() => {
                 self.metrics.dispatched.fetch_add(1, Ordering::Relaxed);
             }
@@ -327,7 +336,7 @@ impl FunctionEventDispatcher for HttpFunctionEventDispatcher {
         let resp = self
             .inner
             .client
-            .send(req)
+            .send_signed(req)
             .await
             .map_err(|e| format!("failed to contact gw-function for validation: {e}"))?;
         if resp.status.is_success() {
@@ -364,7 +373,8 @@ mod tests {
         drop(listener);
 
         let auth = test_authority().await;
-        let dispatcher = HttpFunctionEventDispatcher::new(&format!("http://{addr}"), auth).unwrap();
+        let dispatcher =
+            HttpFunctionEventDispatcher::new(&format!("http://{addr}"), auth, None).unwrap();
 
         // Validation fails closed when gw-function is unreachable.
         assert!(
@@ -440,6 +450,7 @@ mod tests {
         let dispatcher = HttpFunctionEventDispatcher::with_limits(
             &format!("http://{addr}"),
             auth,
+            None,
             max_inflight,
             128,
         )
@@ -488,7 +499,8 @@ mod tests {
         drop(listener);
 
         let auth = test_authority().await;
-        let dispatcher = HttpFunctionEventDispatcher::new(&format!("http://{addr}"), auth).unwrap();
+        let dispatcher =
+            HttpFunctionEventDispatcher::new(&format!("http://{addr}"), auth, None).unwrap();
         let clone = dispatcher.clone();
         let weak_tx = dispatcher.queue_tx.downgrade();
 

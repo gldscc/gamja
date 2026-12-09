@@ -14,7 +14,7 @@ arc-swap = { workspace = true }
 async-trait = { workspace = true }
 bytes = { workspace = true }
 contracts = { path = "../../crates/contracts" }
-gateway-kit = { path = "../../crates/gateway-kit" }
+gateway-kit = { path = "../../crates/gateway-kit", features = ["http-mtls"] }
 http = { workspace = true }
 http-body-util = { workspace = true }
 hyper = { workspace = true, features = ["http1", "http2", "server", "client"] }
@@ -32,6 +32,7 @@ streaming = { path = "../../crates/streaming" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time", "io-util"] }
 tokio-rustls = { workspace = true, features = ["ring"] }
 toml = { workspace = true }
+transport = { path = "../../crates/transport" }
 
 [dev-dependencies]
 futures-util = { workspace = true }

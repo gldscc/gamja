@@ -278,6 +278,8 @@ async fn registry_gateway_readyz_v2_single_pass_object_storage_and_range_lazy_pu
             node_id: None,
             agent_addr: Some(agent.address().to_string()),
             tls_dir: Some(mtls.client_tls_dir.clone()),
+            cert_dns: Vec::new(),
+            cert_ips: Vec::new(),
         });
         cfg
     };
@@ -676,6 +678,8 @@ async fn registry_gateway_syncs_quarantine_from_agent_and_rejects_pushes_with_40
         node_id: None,
         agent_addr: Some(agent.address().to_string()),
         tls_dir: Some(mtls.client_tls_dir.clone()),
+        cert_dns: Vec::new(),
+        cert_ips: Vec::new(),
     });
 
     let gw = RegistryGatewayNode::start(cfg).await?;

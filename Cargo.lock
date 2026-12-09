@@ -1523,7 +1523,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
- "tokio-rustls",
  "toml",
  "transport",
  "zeroize",
@@ -1659,6 +1658,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "toml",
+ "transport",
 ]
 
 [[package]]
@@ -1939,6 +1939,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-rustls",
+ "tower",
  "transport",
  "url",
 ]

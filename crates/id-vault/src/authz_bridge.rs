@@ -11,7 +11,6 @@ use auth::{
     sts::{SigningSession, TrustEvalParams},
 };
 use contracts::authz::Principal;
-use http::HeaderMap;
 use model::{Error, Result, time::now_secs};
 use std::{collections::BTreeMap, net::IpAddr, sync::Arc};
 
@@ -73,25 +72,17 @@ impl IamBridge {
         Ok(())
     }
 
-    /// Resolve effective `aws:SourceIp` and `aws:SecureTransport` via `Authority::trusted_proxy`.
-    pub fn resolve_transport(
-        &self,
-        peer_ip: Option<IpAddr>,
-        headers: &HeaderMap,
-        direct_tls: bool,
-    ) -> FrontDoorTransport {
-        self.authority
-            .trusted_proxy()
-            .resolve_transport(peer_ip, headers, direct_tls)
-    }
-
     /// Verify a SigV4 request (`ASIA...` STS session or `AKIA...` static IAM key) via `Authority`.
     pub async fn verify_sigv4(
         &self,
         req: SigV4Request<'_>,
         allowed_services: &[&str],
     ) -> Result<VerifiedCaller> {
-        self.verify_sigv4_with_peer(req, allowed_services, None)
+        let direct = FrontDoorTransport {
+            source_ip: None,
+            secure_transport: Some(false),
+        };
+        self.verify_sigv4_with_peer(req, allowed_services, direct)
             .await
     }
 
@@ -100,9 +91,8 @@ impl IamBridge {
         &self,
         req: SigV4Request<'_>,
         allowed_services: &[&str],
-        peer_ip: Option<IpAddr>,
+        transport: FrontDoorTransport,
     ) -> Result<VerifiedCaller> {
-        let transport = self.resolve_transport(peer_ip, req.headers, false);
         let (access_key, session) = self
             .authority
             .verify_sigv4_session(req, &self.region, allowed_services)

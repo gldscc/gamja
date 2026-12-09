@@ -30,6 +30,7 @@ pub struct EdgeMetrics {
     pub tcp_connections_total: AtomicU64,
     pub tcp_rejected_total: AtomicU64,
     pub cert_generation: AtomicU64,
+    pub upstream_mtls_handshakes_total: AtomicU64,
 }
 
 impl EdgeMetrics {
@@ -44,6 +45,7 @@ impl EdgeMetrics {
             tcp_connections_total: AtomicU64::new(0),
             tcp_rejected_total: AtomicU64::new(0),
             cert_generation: AtomicU64::new(cert_generation),
+            upstream_mtls_handshakes_total: AtomicU64::new(0),
         })
     }
 
@@ -92,6 +94,11 @@ impl EdgeMetrics {
         self.upstream_errors_total.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub fn inc_upstream_mtls_handshakes(&self) {
+        self.upstream_mtls_handshakes_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn set_cert_generation(&self, gen_id: u64) {
         self.cert_generation.store(gen_id, Ordering::Release);
     }
@@ -105,6 +112,7 @@ impl EdgeMetrics {
         let tcp_conns = self.tcp_connections_total.load(Ordering::Relaxed);
         let tcp_rej = self.tcp_rejected_total.load(Ordering::Relaxed);
         let cert_gen = self.cert_generation.load(Ordering::Acquire);
+        let mtls = self.upstream_mtls_handshakes_total.load(Ordering::Relaxed);
         format!(
             "# HELP gamja_edge_ready Whether gamja-edge is ready to serve traffic.\n\
              # TYPE gamja_edge_ready gauge\n\
@@ -129,7 +137,10 @@ impl EdgeMetrics {
              gamja_edge_tcp_rejected_total {tcp_rej}\n\
              # HELP gamja_edge_upstream_cert_generation Active upstream mTLS certificate rotation generation.\n\
              # TYPE gamja_edge_upstream_cert_generation gauge\n\
-             gamja_edge_upstream_cert_generation {cert_gen}\n"
+             gamja_edge_upstream_cert_generation {cert_gen}\n\
+             # HELP gamja_edge_upstream_mtls_handshakes_total New cluster mTLS upstream connections established.\n\
+             # TYPE gamja_edge_upstream_mtls_handshakes_total counter\n\
+             gamja_edge_upstream_mtls_handshakes_total {mtls}\n"
         )
     }
 }

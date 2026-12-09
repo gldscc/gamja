@@ -13,7 +13,7 @@ use function::{
     new_uuid_v4,
 };
 use gateway_kit::{
-    http::{Http1ServerConfig, serve_http1},
+    http::{ClusterTlsSlot, HttpServerConfig, serve_api_http},
     sigv4::{GatewaySigV4Authorizer, QuarantineMode},
 };
 use http::{Method, Request, Response};
@@ -164,6 +164,11 @@ impl FunctionGatewayApp {
             }
             Err(_) => return LambdaHttpResponse::error(&deadline_error(), &id),
         };
+        let transport = self.verifier.resolve_edge_transport(
+            peer.map(|addr| addr.ip()),
+            gateway_kit::http::verified_peer(&parts.extensions),
+            &parts.headers,
+        );
         let req = LambdaHttpRequest {
             request_id: id.clone(),
             method: parts.method,
@@ -176,7 +181,7 @@ impl FunctionGatewayApp {
         let task = tokio::spawn(async move {
             let _permit = permit;
             let mut body_permit = body_permit;
-            self.dispatch(req, peer, &mut body_permit).await
+            self.dispatch(req, transport, &mut body_permit).await
         });
         match timeout_at(deadline, task).await {
             Ok(Ok(response)) => response,
@@ -190,12 +195,9 @@ impl FunctionGatewayApp {
     async fn dispatch(
         &self,
         req: LambdaHttpRequest,
-        peer: Option<SocketAddr>,
+        transport: gateway_kit::security::FrontDoorTransport,
         body_permit: &mut OwnedSemaphorePermit,
     ) -> LambdaHttpResponse {
-        let transport =
-            self.verifier
-                .resolve_transport(peer.map(|addr| addr.ip()), &req.headers, false);
         if self.verifier.has_service_invocation_headers(&req.headers) {
             return self.dispatch_service_invocation(req, transport).await;
         }
@@ -356,21 +358,23 @@ fn deadline_error() -> FunctionError {
     FunctionError::Service("Lambda gateway request timed out".into())
 }
 
+/// Serve `:8087` HTTP/2 + HTTP/1.1 (mTLS allowlist: `Edge`, `GatewayS3` event push).
 pub async fn serve_http(
     listener: TcpListener,
+    tls: Option<ClusterTlsSlot>,
     app: Arc<FunctionGatewayApp>,
     max_connections: usize,
     header_timeout: Duration,
     drain_timeout: Duration,
     stopping: watch::Receiver<bool>,
 ) -> Result<()> {
-    serve_http1(
+    serve_api_http(
         listener,
-        Http1ServerConfig {
-            max_connections,
-            header_timeout,
-            drain_timeout,
-        },
+        tls,
+        HttpServerConfig::api(max_connections, header_timeout, drain_timeout).with_allowed_roles([
+            contracts::controller::PeerRole::Edge,
+            contracts::controller::PeerRole::GatewayS3,
+        ]),
         stopping,
         move |request, peer| {
             let app = Arc::clone(&app);

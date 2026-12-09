@@ -94,11 +94,8 @@ impl PooledTableClient {
         req: &EnsurePlatformTablesRequest,
     ) -> Result<EnsurePlatformTablesReply> {
         req.validate()?;
-        if let Some(ctrl) = &self.controller {
-            ctrl.ensure_platform_tables(req)
-        } else {
-            self.primary_client()?.ensure_platform_tables(req)
-        }
+        // The agent is the single `TableId` allocator for platform-managed tables.
+        self.primary_client()?.ensure_platform_tables(req)
     }
 
     pub fn with_cache_capacity(mut self, lru_capacity: usize) -> Self {

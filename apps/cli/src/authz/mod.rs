@@ -1,6 +1,7 @@
 //! `gamja authz` CLI subcommands (`apply` and `explain` — role-only IAM model)
 //! over cluster mTLS `PlatformTableClient` (`AuthzStore` / `Authorizer`) or
-//! `gamja-id` `:8084` IAM SigV4 / Vault-token API (`POST /v1/sys/authz/manifest`).
+//! `gamja-id` IAM SigV4 / Vault-token API (`POST /v1/sys/authz/manifest`) via the public ingress
+//! origin (`gamja-id:8084` itself accepts cluster mTLS peers only).
 
 use crate::{
     ArgCursor,
@@ -34,13 +35,13 @@ use transport::http_client::parse_http_url;
 const AUTHZ_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 
 const AUTHZ_USAGE: &str = "Usage:
-  gamja authz apply -f <manifest> [--validate] [--dry-run] [--addr <http://host:8084>] [--token <tok>]
+  gamja authz apply -f <manifest> [--validate] [--dry-run] [--addr <https://public-host>] [--token <tok>]
   gamja authz explain [--role <arn> | --principal <arn>] [--session-name <name>] --action <act> --resource <arn> [--source-ip <ip>] [--secure-transport <true|false>] [--tag k=v]... [--claim k=v]...
 
 Target Flags:
   --controller <https://host:7443> --pki-dir <dir>   Cluster mTLS via controller discovery (GAMJA_CONTROLLER)
   --agent <host:port> --tls-dir <dir>                Direct agent :7000 mTLS (GAMJA_AGENT)
-  --addr <http://host:8084>                          gamja-id IAM API for `apply` via AWS SigV4 or --token (GAMJA_ID_VAULT_URL)";
+  --addr <https://public-host>                       gamja-id IAM API for `apply` via AWS SigV4 or --token (GAMJA_ID_VAULT_URL)";
 
 /// Dispatch `gamja authz <apply|explain>`.
 pub fn run(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
@@ -191,7 +192,7 @@ fn run_apply(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) ->
         .or_else(|| env_non_empty(model::env::VAULT_ADDR))
         .ok_or_else(|| {
             Error::InvalidArgument(
-                "gamja authz apply requires --controller <https://host:7443> --pki-dir <dir> (GAMJA_CONTROLLER), --agent <host:port> --tls-dir <dir> (GAMJA_AGENT), or --addr <http://host:8084> (GAMJA_ID_VAULT_URL)"
+                "gamja authz apply requires --controller <https://host:7443> --pki-dir <dir> (GAMJA_CONTROLLER), --agent <host:port> --tls-dir <dir> (GAMJA_AGENT), or --addr <https://public-host> (GAMJA_ID_VAULT_URL)"
                     .into(),
             )
         })?;

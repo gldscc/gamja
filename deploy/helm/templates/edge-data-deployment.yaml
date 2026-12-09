@@ -1,0 +1,112 @@
+{{- if include "gamja.edgeDataEnabled" . }}
+{{- if ne .Values.connection.mode "cluster" }}
+{{- fail "gamja-edge-data enrolls its PeerRole::Edge identity through the controller: ingress routes to gw-table/gw-sqs/gw-function/gw-rdb/gamja-id require connection.mode=cluster" }}
+{{- end }}
+{{- $fullname := include "gamja.fullname" . }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullname }}-edge-data
+  labels:
+    {{- include "gamja.componentLabels" (list . "edge-data") | nindent 4 }}
+spec:
+  replicas: {{ int .Values.edgeData.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "gamja.componentSelector" (list . "edge-data") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "gamja.componentLabels" (list . "edge-data") | nindent 8 }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/edge-data-configmap.yaml") . | sha256sum }}
+    spec:
+      serviceAccountName: {{ $fullname }}-edge
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: {{ add (int .Values.edgeData.drainTimeoutSeconds) 15 }}
+      securityContext:
+        {{- include "gamja.nonRootPodSecurity" . | nindent 8 }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with (default .Values.affinity .Values.edgeData.affinity) }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with (default .Values.topologySpreadConstraints .Values.edgeData.topologySpreadConstraints) }}
+      topologySpreadConstraints:
+        {{- include "gamja.topologySpreadConstraints" (list $ "edge-data" .) | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: edge-data
+          image: {{ include "gamja.imageRef" .Values.images.edge | quote }}
+          imagePullPolicy: {{ .Values.images.edge.pullPolicy }}
+          command: [/usr/local/bin/gamja-edge]
+          args: [serve, --role, data, /etc/gamja/edge-data.toml]
+          securityContext:
+            {{- include "gamja.containerSecurity" . | nindent 12 }}
+          ports:
+            - name: http
+              containerPort: {{ int .Values.edgeData.port }}
+              protocol: TCP
+            - name: metrics
+              containerPort: {{ int .Values.edgeData.metricsPort }}
+              protocol: TCP
+          env:
+            - name: GAMJA_NODE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: GAMJA_CONTROLLER
+              value: {{ join "," .Values.connection.controllerSeeds | quote }}
+            - name: GAMJA_PKI_DIR
+              value: /run/gamja/pki
+            {{- include "gamja.k8sEnrollEnv" . | nindent 12 }}
+          startupProbe:
+            httpGet: {path: /readyz, port: metrics}
+            periodSeconds: {{ .Values.probes.startup.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.startup.timeoutSeconds }}
+            failureThreshold: {{ .Values.probes.startup.failureThreshold }}
+          readinessProbe:
+            httpGet: {path: /readyz, port: metrics}
+            periodSeconds: {{ .Values.probes.readiness.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.readiness.timeoutSeconds }}
+            failureThreshold: {{ .Values.probes.readiness.failureThreshold }}
+          livenessProbe:
+            httpGet: {path: /livez, port: metrics}
+            periodSeconds: {{ .Values.probes.liveness.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.liveness.timeoutSeconds }}
+            failureThreshold: {{ .Values.probes.liveness.failureThreshold }}
+          resources:
+            {{- toYaml .Values.edgeData.resources | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/gamja
+              readOnly: true
+            - name: pki
+              mountPath: /run/gamja/pki
+            - name: tmp
+              mountPath: /tmp
+            {{- include "gamja.k8sEnrollVolumeMount" . | nindent 12 }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ $fullname }}-edge-data
+            items:
+              - key: edge-data.toml
+                path: edge-data.toml
+        - name: pki
+          emptyDir: {sizeLimit: 16Mi}
+        - name: tmp
+          emptyDir: {sizeLimit: 16Mi}
+        {{- include "gamja.k8sEnrollVolume" . | nindent 8 }}
+{{- end }}

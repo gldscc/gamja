@@ -486,7 +486,6 @@ async fn pgwire_extended_mvcc_pgvector_outbox_branch_and_copy() {
 #[tokio::test]
 async fn rds_data_api_sigv4_transactions_batch_and_authz() {
     let stack = LiveRdbStack::start().await;
-    let data_addr = stack.gw.data_api_addr();
     let authority = stack.authority();
 
     let resource_arn = "arn:aws:rds:us-east-1:root:cluster:default";
@@ -501,7 +500,8 @@ async fn rds_data_api_sigv4_transactions_batch_and_authz() {
 
     // 1. Create table via ExecuteStatement.
     let (st, _, _) = send_rds_data_request(
-        data_addr,
+        &stack,
+        stack.gw.data_api_addr(),
         "/Execute",
         &json!({
             "resourceArn": resource_arn,
@@ -518,7 +518,8 @@ async fn rds_data_api_sigv4_transactions_batch_and_authz() {
 
     // 2. BeginTransaction -> ExecuteStatement (named params + includeResultMetadata) -> BatchExecuteStatement -> CommitTransaction.
     let (st, _, begin_json) = send_rds_data_request(
-        data_addr,
+        &stack,
+        stack.gw.data_api_addr(),
         "/BeginTransaction",
         &json!({
             "resourceArn": resource_arn,
@@ -535,7 +536,8 @@ async fn rds_data_api_sigv4_transactions_batch_and_authz() {
     assert!(tx_id.starts_with("tx-"));
 
     let (st, _, ins_json) = send_rds_data_request(
-        data_addr,
+        &stack,
+        stack.gw.data_api_addr(),
         "/Execute",
         &json!({
             "resourceArn": resource_arn,
@@ -558,7 +560,8 @@ async fn rds_data_api_sigv4_transactions_batch_and_authz() {
     assert_eq!(ins_json["numberOfRecordsUpdated"], 1);
 
     let (st, _, batch_json) = send_rds_data_request(
-        data_addr,
+        &stack,
+        stack.gw.data_api_addr(),
         "/BatchExecute",
         &json!({
             "resourceArn": resource_arn,
@@ -588,7 +591,8 @@ async fn rds_data_api_sigv4_transactions_batch_and_authz() {
     assert_eq!(batch_json["updateResults"].as_array().unwrap().len(), 2);
 
     let (st, _, commit_json) = send_rds_data_request(
-        data_addr,
+        &stack,
+        stack.gw.data_api_addr(),
         "/CommitTransaction",
         &json!({
             "resourceArn": resource_arn,
@@ -605,7 +609,8 @@ async fn rds_data_api_sigv4_transactions_batch_and_authz() {
 
     // 3. Query with includeResultMetadata + AWS Field records AND formatRecordsAs: "JSON".
     let (st, _, sel_records) = send_rds_data_request(
-        data_addr,
+        &stack,
+        stack.gw.data_api_addr(),
         "/Execute",
         &json!({
             "resourceArn": resource_arn,
@@ -628,7 +633,8 @@ async fn rds_data_api_sigv4_transactions_batch_and_authz() {
     assert_eq!(recs[1][1]["stringValue"], "carol");
 
     let (st, _, sel_json_fmt) = send_rds_data_request(
-        data_addr,
+        &stack,
+        stack.gw.data_api_addr(),
         "/Execute",
         &json!({
             "resourceArn": resource_arn,
@@ -651,7 +657,8 @@ async fn rds_data_api_sigv4_transactions_batch_and_authz() {
 
     // 4. BeginTransaction -> INSERT -> RollbackTransaction verifies rollback.
     let (st, _, rb_begin) = send_rds_data_request(
-        data_addr,
+        &stack,
+        stack.gw.data_api_addr(),
         "/BeginTransaction",
         &json!({"resourceArn": resource_arn, "secretArn": secret_arn, "database": "postgres"}),
         &akia,
@@ -662,7 +669,8 @@ async fn rds_data_api_sigv4_transactions_batch_and_authz() {
     assert_eq!(st, 200);
     let rb_tx = rb_begin["transactionId"].as_str().unwrap();
     let (st, _, _) = send_rds_data_request(
-        data_addr,
+        &stack,
+        stack.gw.data_api_addr(),
         "/Execute",
         &json!({
             "resourceArn": resource_arn,
@@ -678,7 +686,8 @@ async fn rds_data_api_sigv4_transactions_batch_and_authz() {
     .await;
     assert_eq!(st, 200);
     let (st, _, rb_done) = send_rds_data_request(
-        data_addr,
+        &stack,
+        stack.gw.data_api_addr(),
         "/RollbackTransaction",
         &json!({"resourceArn": resource_arn, "secretArn": secret_arn, "transactionId": rb_tx}),
         &akia,
@@ -690,7 +699,8 @@ async fn rds_data_api_sigv4_transactions_batch_and_authz() {
     assert_eq!(rb_done["transactionStatus"], "Rollback Complete");
 
     let (st, _, after_rb) = send_rds_data_request(
-        data_addr,
+        &stack,
+        stack.gw.data_api_addr(),
         "/Execute",
         &json!({
             "resourceArn": resource_arn,
@@ -711,7 +721,8 @@ async fn rds_data_api_sigv4_transactions_batch_and_authz() {
     let deny_policy = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"*"}]}"#;
     let (denied_ak, denied_sk) = mint_akia_key(&authority, "rds-data-denied", deny_policy).await;
     let (st, err_type, _) = send_rds_data_request(
-        data_addr,
+        &stack,
+        stack.gw.data_api_addr(),
         "/Execute",
         &json!({
             "resourceArn": resource_arn,
@@ -746,8 +757,16 @@ async fn rds_data_api_sigv4_transactions_batch_and_authz() {
             json!({"resourceArn": resource_arn, "database": "postgres"}),
         ),
     ] {
-        let (st, err_type, _) =
-            send_rds_data_request(data_addr, path, &payload, &akia, &akia_sk, None).await;
+        let (st, err_type, _) = send_rds_data_request(
+            &stack,
+            stack.gw.data_api_addr(),
+            path,
+            &payload,
+            &akia,
+            &akia_sk,
+            None,
+        )
+        .await;
         assert_eq!(st, 400, "expected 400 for {path} with {payload}");
         assert_eq!(err_type.as_deref(), Some("BadRequestException"));
     }
@@ -759,7 +778,8 @@ async fn rds_data_api_sigv4_transactions_batch_and_authz() {
     let (no_sec_ak, no_sec_sk) =
         mint_akia_key(&authority, "rds-data-no-secret", &no_secret_policy).await;
     let (st, err_type, _) = send_rds_data_request(
-        data_addr,
+        &stack,
+        stack.gw.data_api_addr(),
         "/Execute",
         &json!({
             "resourceArn": resource_arn,
@@ -780,61 +800,74 @@ async fn rds_data_api_sigv4_transactions_batch_and_authz() {
 
 #[tokio::test]
 async fn rds_data_api_resolves_secret_arn_and_binds_db_user() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
     let good_secret_arn = "arn:gamja:secretsmanager:us-east-1:root:secret:app-db-creds";
     let bad_pw_secret_arn = "arn:gamja:secretsmanager:us-east-1:root:secret:app-db-bad-pw";
 
-    // Minimal mock Secrets Manager HTTP/1.1 responder (`X-Amz-Target: secretsmanager.GetSecretValue`).
+    // Mock id-vault Secrets Manager (`X-Amz-Target: secretsmanager.GetSecretValue`) on the
+    // cluster mTLS listener gw-rdb dials as `PeerRole::GatewayRdb`.
     let sm_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let sm_addr = sm_listener.local_addr().unwrap();
+    let sm_port = sm_listener.local_addr().unwrap().port();
+    let stack =
+        LiveRdbStack::start_with_id_vault(Some(format!("https://localhost:{sm_port}"))).await;
+    let sm_slot = gateway_kit::http::ClusterTlsReloader::new()
+        .install_material(
+            &stack.id_vault_cert_pem,
+            &stack.id_vault_key_pem,
+            &stack.ca_pem,
+        )
+        .unwrap();
     let sm_good_arn = good_secret_arn.to_owned();
     let sm_bad_arn = bad_pw_secret_arn.to_owned();
-    let sm_task = tokio::spawn(async move {
-        loop {
-            let (mut stream, _) = streaming::net::accept_resilient(&sm_listener).await;
-            let g_arn = sm_good_arn.clone();
-            let b_arn = sm_bad_arn.clone();
-            tokio::spawn(async move {
-                let mut buf = vec![0u8; 8192];
-                let n = stream.read(&mut buf).await.unwrap_or(0);
-                let req_txt = String::from_utf8_lossy(&buf[..n]);
-                let body = req_txt.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
-                let parsed: serde_json::Value =
-                    serde_json::from_str(body).unwrap_or(serde_json::Value::Null);
-                let sid = parsed["SecretId"].as_str().unwrap_or("");
-                let (status, resp_body) = if sid == g_arn {
-                    let inner = json!({"username": "app_secret_user", "password": "Secret-Role-Password-123!"})
+    let handler = move |req: http::Request<hyper::body::Incoming>, _| {
+        let g_arn = sm_good_arn.clone();
+        let b_arn = sm_bad_arn.clone();
+        async move {
+            use http_body_util::BodyExt;
+            let body = req.into_body().collect().await.unwrap().to_bytes();
+            let parsed: serde_json::Value =
+                serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+            let sid = parsed["SecretId"].as_str().unwrap_or("");
+            let (status, resp_body) = if sid == g_arn {
+                let inner =
+                    json!({"username": "app_secret_user", "password": "Secret-Role-Password-123!"})
                         .to_string();
-                    (
-                        "200 OK",
-                        json!({"ARN": g_arn, "SecretString": inner}).to_string(),
-                    )
-                } else if sid == b_arn {
-                    let inner =
-                        json!({"username": "app_secret_user", "password": "wrong-password"})
-                            .to_string();
-                    (
-                        "200 OK",
-                        json!({"ARN": b_arn, "SecretString": inner}).to_string(),
-                    )
-                } else {
-                    (
-                        "404 Not Found",
-                        json!({"message": "secret not found"}).to_string(),
-                    )
-                };
-                let resp = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: application/x-amz-json-1.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
-                    resp_body.len()
-                );
-                let _ = stream.write_all(resp.as_bytes()).await;
-            });
+                (
+                    http::StatusCode::OK,
+                    json!({"ARN": g_arn, "SecretString": inner}).to_string(),
+                )
+            } else if sid == b_arn {
+                let inner = json!({"username": "app_secret_user", "password": "wrong-password"})
+                    .to_string();
+                (
+                    http::StatusCode::OK,
+                    json!({"ARN": b_arn, "SecretString": inner}).to_string(),
+                )
+            } else {
+                (
+                    http::StatusCode::NOT_FOUND,
+                    json!({"message": "secret not found"}).to_string(),
+                )
+            };
+            let mut resp =
+                http::Response::new(http_body_util::Full::new(bytes::Bytes::from(resp_body)));
+            *resp.status_mut() = status;
+            resp
         }
-    });
+    };
+    let (sm_stop, sm_stopping) = tokio::sync::watch::channel(false);
+    let sm_task = tokio::spawn(gateway_kit::http::serve_api_http(
+        sm_listener,
+        Some(sm_slot),
+        gateway_kit::http::HttpServerConfig::api(
+            8,
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_millis(200),
+        )
+        .with_allowed_roles([gateway_kit::http::PeerRole::GatewayRdb]),
+        sm_stopping,
+        handler,
+    ));
 
-    let stack = LiveRdbStack::start_with_id_vault(Some(format!("http://{sm_addr}"))).await;
-    let data_addr = stack.gw.data_api_addr();
     let authority = stack.authority();
 
     // Create DB role `app_secret_user` with SCRAM-SHA-256 password via IAM-authenticated postgres superuser.
@@ -853,7 +886,8 @@ async fn rds_data_api_resolves_secret_arn_and_binds_db_user() {
 
     // 1. Valid secret resolves DB credentials and binds RdbSessionContext.user = "app_secret_user".
     let (st, _, resp) = send_rds_data_request(
-        data_addr,
+        &stack,
+        stack.gw.data_api_addr(),
         "/Execute",
         &json!({
             "resourceArn": resource_arn,
@@ -871,7 +905,8 @@ async fn rds_data_api_resolves_secret_arn_and_binds_db_user() {
 
     // 2. Wrong password in secret fails closed with 403 AccessDeniedException.
     let (st, err_type, _) = send_rds_data_request(
-        data_addr,
+        &stack,
+        stack.gw.data_api_addr(),
         "/Execute",
         &json!({
             "resourceArn": resource_arn,
@@ -887,7 +922,8 @@ async fn rds_data_api_resolves_secret_arn_and_binds_db_user() {
     assert_eq!(st, 403);
     assert_eq!(err_type.as_deref(), Some("AccessDeniedException"));
 
-    sm_task.abort();
+    let _ = sm_stop.send(true);
+    let _ = sm_task.await;
     stack.shutdown().await;
 }
 
@@ -900,7 +936,6 @@ fn config_env_overrides_and_validation_rules() {
         "GAMJA_RDB_REGION" => Some("ap-northeast-2".into()),
         "GAMJA_RDB_CLUSTER" => Some("prod-aurora".into()),
         "GAMJA_PUBLIC_ORIGIN" => Some("https://rdb.example.invalid".into()),
-        "GAMJA_TRUSTED_PROXY_IPS" => Some("172.30.94.2".into()),
         _ => None,
     })
     .unwrap();
@@ -908,6 +943,13 @@ fn config_env_overrides_and_validation_rules() {
     assert_eq!(cfg.data_api_bind.port(), 8086);
     assert_eq!(cfg.region, "ap-northeast-2");
     assert_eq!(cfg.cluster, "prod-aurora");
+
+    // Edge-fronted gateways trust forwarded headers only from PeerRole::Edge mTLS peers.
+    let proxy_ips = RdbGatewayConfig::from_env_with(|k| match k {
+        "GAMJA_TRUSTED_PROXY_IPS" => Some("172.30.94.2".into()),
+        _ => None,
+    });
+    assert!(proxy_ips.is_err());
 
     // Reject port collision between pgwire and data API.
     let bad_ports = RdbGatewayConfig::from_env_with(|k| match k {
@@ -1012,6 +1054,7 @@ async fn data_api_stateless_cross_pod_transaction_conformance() {
 
     // 1. BeginTransaction on Pod A targeting `database = "crosspod"`.
     let (st, _, begin_json) = send_rds_data_request(
+        &stack,
         pod_a_addr,
         "/BeginTransaction",
         &json!({
@@ -1030,6 +1073,7 @@ async fn data_api_stateless_cross_pod_transaction_conformance() {
 
     // 2. ExecuteStatement on Pod B WITHOUT passing `database`: Pod B recovers `crosspod` from HMAC token!
     let (st, _, exec_json) = send_rds_data_request(
+        &stack,
         pod_b_addr,
         "/Execute",
         &json!({
@@ -1051,6 +1095,7 @@ async fn data_api_stateless_cross_pod_transaction_conformance() {
 
     // 3. BatchExecuteStatement on Pod B within the same cross-pod transaction.
     let (st, _, batch_json) = send_rds_data_request(
+        &stack,
         pod_b_addr,
         "/BatchExecute",
         &json!({
@@ -1072,6 +1117,7 @@ async fn data_api_stateless_cross_pod_transaction_conformance() {
 
     // 4. CommitTransaction on Pod B!
     let (st, _, commit_json) = send_rds_data_request(
+        &stack,
         pod_b_addr,
         "/CommitTransaction",
         &json!({
@@ -1088,6 +1134,7 @@ async fn data_api_stateless_cross_pod_transaction_conformance() {
 
     // Verify all 3 rows are durably visible on Pod A!
     let (st, _, sel_json) = send_rds_data_request(
+        &stack,
         pod_a_addr,
         "/Execute",
         &json!({
@@ -1106,6 +1153,7 @@ async fn data_api_stateless_cross_pod_transaction_conformance() {
 
     // 5. Cross-pod rollback (Begin on Pod B -> Insert on Pod A -> Rollback on Pod A).
     let (st, _, rb_begin) = send_rds_data_request(
+        &stack,
         pod_b_addr,
         "/BeginTransaction",
         &json!({"resourceArn": resource_arn, "secretArn": secret_arn, "database": "crosspod"}),
@@ -1117,6 +1165,7 @@ async fn data_api_stateless_cross_pod_transaction_conformance() {
     assert_eq!(st, 200);
     let rb_tok = rb_begin["transactionId"].as_str().unwrap();
     let (st, _, _) = send_rds_data_request(
+        &stack,
         pod_a_addr,
         "/Execute",
         &json!({
@@ -1132,6 +1181,7 @@ async fn data_api_stateless_cross_pod_transaction_conformance() {
     .await;
     assert_eq!(st, 200);
     let (st, _, _) = send_rds_data_request(
+        &stack,
         pod_a_addr,
         "/RollbackTransaction",
         &json!({"resourceArn": resource_arn, "secretArn": secret_arn, "transactionId": rb_tok}),
@@ -1147,6 +1197,7 @@ async fn data_api_stateless_cross_pod_transaction_conformance() {
     let last = tampered.pop().unwrap();
     tampered.push(if last == 'a' { 'b' } else { 'a' });
     let (st, err_type, _) = send_rds_data_request(
+        &stack,
         pod_b_addr,
         "/Execute",
         &json!({

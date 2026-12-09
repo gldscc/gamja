@@ -10,7 +10,7 @@ use crate::{
 };
 use contracts::sqs::SqsPort;
 use gateway_kit::{
-    GatewayDrainSpec, bootstrap_gateway_async, drain_async_gateway, open_gateway_authority,
+    GatewayDrainSpec, bootstrap_gateway_mtls_async, drain_async_gateway, open_gateway_authority,
     remaining_drain, start_gateway_metrics,
 };
 use model::Result;
@@ -51,7 +51,7 @@ impl SqsGatewayNode {
 
         let boot_cfg = config.build_bootstrap_config()?;
         let wait_timeout = Duration::from_secs(config.agent_wait_seconds);
-        let bootstrap_handle = bootstrap_gateway_async(boot_cfg, wait_timeout).await?;
+        let (bootstrap_handle, tls) = bootstrap_gateway_mtls_async(boot_cfg, wait_timeout).await?;
 
         let pool = bootstrap_handle.agent_pool().clone();
 
@@ -124,7 +124,8 @@ impl SqsGatewayNode {
         let drain = Duration::from_secs(config.drain_timeout_seconds);
         let task = tokio::spawn(async move {
             let res =
-                router::serve_http(listener, app, max_conns, req_timeout, drain, stopping).await;
+                router::serve_http(listener, tls, app, max_conns, req_timeout, drain, stopping)
+                    .await;
             let _ = exited_tx.send(());
             res
         });

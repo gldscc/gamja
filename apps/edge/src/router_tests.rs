@@ -244,6 +244,7 @@ fn data_role_routes_all_data_services_and_denies_control() {
         ("lambda", UpstreamService::GwFunction),
         ("rds-data", UpstreamService::GwRdb),
         ("dynamodb", UpstreamService::GwTable),
+        ("gamjavector", UpstreamService::GwTable),
         ("kms", UpstreamService::IdVault),
         ("secretsmanager", UpstreamService::IdVault),
         ("sts", UpstreamService::IdVault),

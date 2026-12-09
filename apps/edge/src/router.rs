@@ -325,7 +325,7 @@ fn route_data(cfg: &RouterConfig, req: &RequestMeta<'_>) -> RouteTarget {
             "sqs" => Some(UpstreamService::GwSqs),
             "lambda" => Some(UpstreamService::GwFunction),
             "rds-data" => Some(UpstreamService::GwRdb),
-            "dynamodb" => Some(UpstreamService::GwTable),
+            "dynamodb" | "gamjavector" => Some(UpstreamService::GwTable),
             "kms" | "secretsmanager" | "sts" => Some(UpstreamService::IdVault),
             _ => {
                 return RouteTarget::Deny {

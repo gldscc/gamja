@@ -69,6 +69,7 @@ spec:
                 fieldRef:
                   fieldPath: metadata.name
             {{- include "gamja.k8sEnrollEnv" . | nindent 12 }}
+            {{- include "gamja.certDnsEnv" (list . "id-vault") | nindent 12 }}
             {{- if and .Values.idVault.unsealKeySecret.name .Values.idVault.unsealKeySecret.key }}
             - name: GAMJA_ID_VAULT_UNSEAL_KEY
               valueFrom:

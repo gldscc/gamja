@@ -477,6 +477,8 @@ fn gw_cfg(
             node_id: None,
             agent_addr: Some(addr.to_string()),
             tls_dir: Some(tls_dir.to_path_buf()),
+            cert_dns: Vec::new(),
+            cert_ips: Vec::new(),
         }),
         ..NfsGatewayConfig::default()
     }

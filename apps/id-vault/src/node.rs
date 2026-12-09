@@ -1,12 +1,16 @@
-//! `gamja-id` live daemon: HTTP `:8084` listener, `:9090` probes, and
+//! `gamja-id` live daemon: cluster mTLS HTTP/2 `:8084` listener, `:9090` probes, and
 //! arbitrary-order `Bootstrapping -> Sealed -> Ready` cold-boot reconciler.
+//!
+//! The `:8084` socket is bound at start but accepts connections only once bootstrap has
+//! enrolled the cluster leaf (the mTLS slot exists); `/livez` and `/readyz` stay reachable on the
+//! `:9090` probe server during the whole `Bootstrapping` phase.
 
 use crate::config::IdVaultAppConfig;
 use bytes::Bytes;
 use contracts::{agent::NodeState, table::TablePort};
 use gateway_kit::{
     DEFAULT_SECURITY_SYNC_INTERVAL, GatewayDrainSpec, drain_async_gateway,
-    http::{Http1ServerConfig, serve_http1},
+    http::{ClusterTlsReloader, ClusterTlsSlot, HttpServerConfig, serve_api_http},
     listener_exit_future,
     security::{open_gateway_authority, sync_security_state_tracked},
 };
@@ -21,6 +25,7 @@ use id_vault::{
 };
 use model::Result;
 use parking_lot::{Mutex, RwLock};
+use pki::PeerRole;
 use std::{
     net::SocketAddr,
     pin::Pin,
@@ -36,8 +41,7 @@ use tokio::{
     task::JoinHandle,
 };
 use transport::{
-    BootstrapConfig, BootstrapHandle, MetricsServerHandle, MetricsSnapshot, PooledTableClient,
-    start_metrics_server,
+    BootstrapConfig, BootstrapHandle, MetricsServerHandle, MetricsSnapshot, start_metrics_server,
 };
 use zeroize::Zeroizing;
 
@@ -162,8 +166,18 @@ impl IdVaultNode {
         let l_stop = stop_rx.clone();
         let max_conns = config.max_connections.max(1);
         let drain_timeout = Duration::from_secs(config.drain_timeout_seconds);
+        let (tls_tx, tls_rx) = oneshot::channel();
         let listener_task = tokio::spawn(async move {
-            let res = serve_http(listener, l_slot, l_ready, max_conns, drain_timeout, l_stop).await;
+            let res = serve_http(
+                listener,
+                tls_rx,
+                l_slot,
+                l_ready,
+                max_conns,
+                drain_timeout,
+                l_stop,
+            )
+            .await;
             let _ = exited_tx.send(());
             res
         });
@@ -172,7 +186,7 @@ impl IdVaultNode {
         let c_slot = Arc::clone(&slot);
         let mut c_stop = stop_rx;
         let converge_task = Some(tokio::spawn(async move {
-            converge_cluster_loop(c_slot, boot_cfg, unseal, svc_cfg, &mut c_stop).await;
+            converge_cluster_loop(c_slot, boot_cfg, tls_tx, unseal, svc_cfg, &mut c_stop).await;
         }));
 
         Ok(Self {
@@ -242,14 +256,15 @@ fn build_unseal_provider(cfg: &IdVaultAppConfig) -> Result<Arc<dyn UnsealProvide
 async fn activate_cluster_vault(
     slot: &RuntimeSlot,
     pool: &transport::AgentPool,
-    controller: Option<transport::ControllerClient>,
     unseal: Arc<dyn UnsealProvider>,
     svc_cfg: IdVaultConfig,
 ) -> Result<(
     Arc<auth::Authority>,
     Arc<gateway_kit::security::SecuritySyncTracker>,
 )> {
-    let client = Arc::new(PooledTableClient::for_platform(pool.clone(), controller));
+    // `_gamja.{idp,vault}.*` are ensured through the agent like every other platform table: the
+    // agent is the single `TableId` allocator for platform-managed tables.
+    let client = Arc::new(pool.pooled_platform_table());
     let ensure_client = Arc::clone(&client);
     let ids = tokio::task::spawn_blocking(move || {
         ensure_vault_tables(ensure_client.as_ref(), ensure_client.as_ref())
@@ -290,6 +305,7 @@ async fn activate_cluster_vault(
 async fn converge_cluster_loop(
     slot: Arc<RuntimeSlot>,
     boot_cfg: BootstrapConfig,
+    tls_tx: oneshot::Sender<Option<ClusterTlsSlot>>,
     unseal: Arc<dyn UnsealProvider>,
     svc_cfg: IdVaultConfig,
     stop: &mut watch::Receiver<bool>,
@@ -297,16 +313,23 @@ async fn converge_cluster_loop(
     let mut backoff = Duration::from_millis(50);
     let max_backoff = Duration::from_secs(2);
 
-    // Phase 1: Converge bootstrap (Controller + AgentPool)
-    let handle = loop {
+    // Phase 1: Converge bootstrap (Controller + AgentPool) and publish the `:8084` mTLS slot.
+    let reloader = ClusterTlsReloader::new();
+    let (handle, tls) = loop {
         if *stop.borrow() {
             return;
         }
         let cfg_clone = boot_cfg.clone();
+        let on_reload = reloader.callback();
         let attempt =
-            tokio::task::spawn_blocking(move || transport::bootstrap(cfg_clone, None)).await;
-        if let Ok(Ok(h)) = attempt {
-            break h;
+            tokio::task::spawn_blocking(move || transport::bootstrap(cfg_clone, Some(on_reload)))
+                .await
+                .map_err(|_| model::Error::ResourceExhausted("bootstrap worker failed".into()))
+                .and_then(|r| r)
+                .and_then(|h| reloader.install(&h).map(|tls| (h, tls)));
+        match attempt {
+            Ok(ready) => break ready,
+            Err(err) => log_converge_retry("cluster bootstrap", &err, backoff),
         }
         tokio::select! {
             _ = tokio::time::sleep(backoff) => {}
@@ -316,8 +339,8 @@ async fn converge_cluster_loop(
     };
 
     let pool = handle.agent_pool().clone();
-    let controller = handle.controller().cloned();
     *slot.bootstrap.lock() = Some(handle);
+    let _ = tls_tx.send(tls);
 
     // Phase 2: Wait for AgentPool + EnsurePlatformTables (`_gamja.{idp,vault,auth}.*`) with backoff
     backoff = Duration::from_millis(50);
@@ -326,22 +349,21 @@ async fn converge_cluster_loop(
             return;
         }
         let p_clone = pool.clone();
-        let wait_ok =
+        let waited =
             tokio::task::spawn_blocking(move || p_clone.wait_ready(Duration::from_millis(250)))
                 .await
-                .is_ok_and(|r| r.is_ok());
-
-        if wait_ok
-            && let Ok((auth, trk)) = activate_cluster_vault(
-                &slot,
-                &pool,
-                controller.clone(),
-                Arc::clone(&unseal),
-                svc_cfg.clone(),
-            )
-            .await
-        {
-            break (auth, trk);
+                .map_err(|_| model::Error::ResourceExhausted("agent wait worker failed".into()))
+                .and_then(|r| r);
+        match waited {
+            Ok(_) => {
+                match activate_cluster_vault(&slot, &pool, Arc::clone(&unseal), svc_cfg.clone())
+                    .await
+                {
+                    Ok(activated) => break activated,
+                    Err(err) => log_converge_retry("vault activation", &err, backoff),
+                }
+            }
+            Err(err) => log_converge_retry("agent pool wait", &err, backoff),
         }
         tokio::select! {
             _ = tokio::time::sleep(backoff) => {}
@@ -386,21 +408,47 @@ async fn converge_cluster_loop(
     }
 }
 
+/// Structured warning for one failed cold-boot converge attempt (retried after `backoff`), so a
+/// `gamja-id` stuck in `Bootstrapping` names its cause instead of failing `/readyz` silently.
+fn log_converge_retry(stage: &str, err: &model::Error, backoff: Duration) {
+    model::log::warn(
+        "gamja-id",
+        "cold-boot converge attempt failed; retrying",
+        &[
+            model::log::Field::display("stage", &stage),
+            model::log::Field::display("error", err),
+            model::log::Field::debug("backoff", &backoff),
+        ],
+    );
+}
+
+/// Cluster peers allowed on `:8084`: `gamja-edge-data` (public ingress), `gw-rdb` (Data API
+/// `secretArn` lookups), and `gw-s3` (SSE-KMS).
+const ALLOWED_PEER_ROLES: [PeerRole; 3] =
+    [PeerRole::Edge, PeerRole::GatewayRdb, PeerRole::GatewayS3];
+
 async fn serve_http(
     listener: TcpListener,
+    tls_rx: oneshot::Receiver<Option<ClusterTlsSlot>>,
     slot: Arc<RuntimeSlot>,
     ready_gate: Arc<AtomicBool>,
     max_conns: usize,
     drain_timeout: Duration,
-    stop: watch::Receiver<bool>,
+    mut stop: watch::Receiver<bool>,
 ) -> Result<()> {
-    serve_http1(
-        listener,
-        Http1ServerConfig {
-            max_connections: max_conns,
-            header_timeout: Duration::from_secs(15),
-            drain_timeout,
+    let tls = tokio::select! {
+        tls = tls_rx => match tls {
+            Ok(tls) => tls,
+            // Converge loop stopped before bootstrap completed: nothing to serve.
+            Err(_) => return Ok(()),
         },
+        _ = stop.wait_for(|s| *s) => return Ok(()),
+    };
+    serve_api_http(
+        listener,
+        tls,
+        HttpServerConfig::api(max_conns, Duration::from_secs(15), drain_timeout)
+            .with_allowed_roles(ALLOWED_PEER_ROLES),
         stop,
         move |req, peer| {
             let slot = Arc::clone(&slot);
@@ -442,7 +490,10 @@ async fn route_node_request(
     }
     let svc = slot.service.read().clone();
     match svc {
-        Some(s) => handle_hyper_request(s, req, Some(remote_ip)).await,
+        Some(s) => {
+            let principal = gateway_kit::http::verified_peer(req.extensions()).cloned();
+            handle_hyper_request(s, req, Some(remote_ip), principal.as_ref()).await
+        }
         None => json_status(
             StatusCode::SERVICE_UNAVAILABLE,
             serde_json::json!({ "error": "id-vault is bootstrapping", "phase": phase.as_str() }),

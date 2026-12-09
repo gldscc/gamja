@@ -184,7 +184,7 @@ fn idp_spec(name: &str, sort_key_name: Option<&str>) -> EnsurePlatformTableSpec 
 }
 
 #[test]
-fn cluster_ensure_platform_tables_idempotency_acl_and_list_scope() -> Result<()> {
+fn controller_catalog_never_holds_platform_tables() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (cfg, init) = build_single_node_cluster(dir.path(), "plat-ensure-cluster")?;
     let seeds = vec![cfg.advertise_addr.clone()];
@@ -223,50 +223,31 @@ fn cluster_ensure_platform_tables_idempotency_acl_and_list_scope() -> Result<()>
         initial_partitions: 1,
     })?;
 
-    // GatewayTable is denied from ensuring or creating/deleting `_gamja.*`.
-    let req = EnsurePlatformTablesRequest {
-        tables: vec![idp_spec("_gamja.idp.users", None)],
-    };
-    assert!(matches!(
-        gw_table.ensure_platform_tables(&req),
-        Err(Error::Unauthorized)
-    ));
-    assert!(matches!(
-        gw_table.create_table(&CreateTableRequest {
-            schema: req.tables[0].to_table_schema(TableId(99), 1_700_000_000_000)?,
-            initial_partitions: 1,
-        }),
-        Err(Error::Unauthorized)
-    ));
-
-    // IdVault first ensure creates the platform table & syncs primary agent; second call is idempotent.
-    let first = id_vault.ensure_platform_tables(&req)?;
-    assert_eq!(first.tables.len(), 1);
-    assert!(first.tables[0].created);
-    let plat_tid = first.tables[0].table_id;
-    assert!(tracker.0.lock().contains(&plat_tid));
-
-    let second = id_vault.ensure_platform_tables(&req)?;
-    assert_eq!(second.tables.len(), 1);
-    assert!(!second.tables[0].created);
-    assert_eq!(second.tables[0].table_id, plat_tid);
-
-    // Schema drift returns Error::Conflict.
-    let mismatch = EnsurePlatformTablesRequest {
-        tables: vec![idp_spec("_gamja.idp.users", Some("sk"))],
-    };
-    assert!(matches!(
-        id_vault.ensure_platform_tables(&mismatch),
-        Err(Error::Conflict(_))
-    ));
-
-    // Cannot delete `_gamja.*` via user/admin DeleteTable endpoint either.
+    // Platform-managed `_gamja.*` tables are allocated only by the agent
+    // (`/v1/platform-table/ensure`); the controller catalog never creates or serves one, so its
+    // `TableId` space cannot collide with agent-local platform tables.
+    let spec = idp_spec("_gamja.idp.users", None);
+    for peer in [&gw_table, &id_vault, &admin] {
+        assert!(matches!(
+            peer.create_table(&CreateTableRequest {
+                schema: spec.to_table_schema(TableId(99), 1_700_000_000_000)?,
+                initial_partitions: 1,
+            }),
+            Err(Error::Unauthorized)
+        ));
+    }
     assert!(matches!(
         admin.delete_table(&DeleteTableRequest::by_name("_gamja.idp.users")),
-        Err(Error::Unauthorized)
+        Err(Error::NotFound | Error::Unauthorized)
     ));
+    assert!(tracker.0.lock().iter().all(|tid| *tid != TableId(99)));
 
-    // UserOnly list excludes `_gamja.*`; PlatformOnly returns `_gamja.idp.users`.
+    let plat_list = admin.list_tables(&ListTablesRequest {
+        exclusive_start_table_name: None,
+        limit: 100,
+        scope: ListTablesScope::PlatformOnly,
+    })?;
+    assert!(plat_list.tables.is_empty());
     let user_list = admin.list_tables(&ListTablesRequest::default())?;
     assert_eq!(
         user_list
@@ -276,40 +257,11 @@ fn cluster_ensure_platform_tables_idempotency_acl_and_list_scope() -> Result<()>
             .collect::<Vec<_>>(),
         vec!["tenant_orders"]
     );
-    let plat_list = admin.list_tables(&ListTablesRequest {
-        exclusive_start_table_name: None,
-        limit: 100,
-        scope: ListTablesScope::PlatformOnly,
-    })?;
-    assert_eq!(
-        plat_list
-            .tables
-            .iter()
-            .map(|t| t.name.as_str())
-            .collect::<Vec<_>>(),
-        vec!["_gamja.idp.users"]
+    assert!(
+        id_vault
+            .describe_table(&DescribeTableRequest::by_name("_gamja.idp.users"))
+            .is_err()
     );
-
-    // GatewayTable list_tables is forced to UserOnly even if PlatformOnly/All is requested, and describe is denied.
-    let gw_list = gw_table.list_tables(&ListTablesRequest {
-        exclusive_start_table_name: None,
-        limit: 100,
-        scope: ListTablesScope::All,
-    })?;
-    assert_eq!(
-        gw_list
-            .tables
-            .iter()
-            .map(|t| t.name.as_str())
-            .collect::<Vec<_>>(),
-        vec!["tenant_orders"]
-    );
-    assert!(matches!(
-        gw_table.describe_table(&DescribeTableRequest::by_name("_gamja.idp.users")),
-        Err(Error::Unauthorized)
-    ));
-    let desc_idp = id_vault.describe_table(&DescribeTableRequest::by_name("_gamja.idp.users"))?;
-    assert_eq!(desc_idp.schema.id, plat_tid);
 
     let _ = BTreeMap::<String, ()>::new();
     srv.shutdown()?;

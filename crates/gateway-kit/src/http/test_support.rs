@@ -1,0 +1,224 @@
+//! Test-only harness (feature `test-support`) proving the cluster API listener contract that
+//! every `serve_api_http` gateway must uphold over HTTP/2 mTLS:
+//! 1. a SigV4 request signed for `host = :authority` and sent WITHOUT a `Host` header verifies;
+//! 2. a request whose `Host` disagrees with `:authority` is rejected with `400`;
+//! 3. a peer whose `PeerRole` is outside the listener allowlist is rejected with `403`.
+
+#![allow(clippy::expect_used, clippy::unwrap_used, clippy::missing_panics_doc)]
+
+use super::ClusterTlsSlot;
+use bytes::Bytes;
+use http::{HeaderValue, Method, Request, Response, StatusCode, header};
+use http_body_util::{BodyExt, Full};
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use pki::{CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, PeerRole, generate_keypair_and_pop};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use tokio::net::TcpStream;
+
+/// Throwaway cluster CA issuing role-specific leaves (`localhost` / `127.0.0.1` SANs).
+pub struct ClusterTestPki {
+    ca: CaAuthority,
+    ca_pem: String,
+    serial: AtomicU64,
+}
+
+impl Default for ClusterTestPki {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ClusterTestPki {
+    pub fn new() -> Self {
+        let (mat, ca) = CaAuthority::generate("gateway-kit-test", model::time::now_secs()).unwrap();
+        Self {
+            ca,
+            ca_pem: mat.cert_pem,
+            serial: AtomicU64::new(100),
+        }
+    }
+
+    /// A [`ClusterTlsSlot`] (listener acceptor + client connector) presenting a `role` leaf.
+    pub fn slot(&self, role: PeerRole, node_id: &str) -> ClusterTlsSlot {
+        let kp = generate_keypair_and_pop(|_| b"gateway-kit-test-pop".to_vec()).unwrap();
+        let leaf = self
+            .ca
+            .sign_leaf(&LeafCertSpec {
+                serial: self.serial.fetch_add(1, Ordering::Relaxed),
+                role,
+                node_id,
+                dns_names: &["localhost".to_owned()],
+                ip_addrs: &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
+                pubkey_sec1: &kp.pubkey_sec1,
+                ttl_secs: LEAF_CERT_TTL_SECS,
+                now_unix_secs: model::time::now_secs(),
+            })
+            .unwrap();
+        super::ClusterTlsReloader::new()
+            .install_material(
+                leaf.cert_pem.as_bytes(),
+                kp.key_pem.as_bytes(),
+                self.ca_pem.as_bytes(),
+            )
+            .unwrap()
+    }
+}
+
+/// Send `req` over a fresh HTTP/2 mTLS connection dialed with `client` (SNI `localhost`).
+/// The request URI must be absolute (`https://localhost:<port>/...`): it becomes `:authority`.
+pub async fn h2_send(
+    client: &ClusterTlsSlot,
+    addr: SocketAddr,
+    req: Request<Full<Bytes>>,
+) -> Response<Bytes> {
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let name = pki::tls::parse_server_name("localhost").unwrap();
+    let tls = client.load().connector.connect(name, tcp).await.unwrap();
+    assert_eq!(tls.get_ref().1.alpn_protocol(), Some(pki::tls::ALPN_H2));
+    let (mut sender, conn) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls))
+            .await
+            .unwrap();
+    tokio::spawn(conn);
+    let resp = sender.send_request(req).await.unwrap();
+    let (parts, body) = resp.into_parts();
+    let body = body
+        .collect()
+        .await
+        .map(|b| b.to_bytes())
+        .unwrap_or_default();
+    Response::from_parts(parts, body)
+}
+
+/// Start an `auth::Authority` on an in-memory table holding one static key with `policy_json`.
+/// Returns `(authority, access_key, secret_key)`.
+pub async fn static_key_authority(policy_json: &str) -> (Arc<auth::Authority>, String, String) {
+    let tables = contracts::table::PlatformTableClient::from_unified(Arc::new(
+        contracts::test_support::MemTable::new(),
+    ));
+    let mut cfg = auth::Config::new("http://127.0.0.1:8080").unwrap();
+    cfg.network.allow_insecure_loopback = true;
+    let password = "GatewayKit-Test-Admin-1234!";
+    cfg.providers.bootstrap_admin_password = Some(password.to_owned().into());
+    let authority = auth::Authority::new(tables, cfg).await.unwrap();
+    let sess = authority
+        .local_login(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            "admin",
+            password.to_owned().into(),
+        )
+        .await
+        .unwrap();
+    let created = authority
+        .create_static_key(
+            &sess.cookie,
+            &sess.csrf_token,
+            auth::static_key::CreateStaticKeyRequest {
+                name: "h2-contract-key".into(),
+                description: "cluster API listener contract".into(),
+                namespace: None,
+                role_arn: None,
+                policy_json: Some(policy_json.to_owned()),
+                expires_at: None,
+            },
+        )
+        .await
+        .unwrap();
+    let sk = created.secret_access_key.expose_secret().to_owned();
+    (authority, created.access_key, sk)
+}
+
+/// One SigV4-signed request the contract sends to a gateway.
+pub struct SignedCall<'a> {
+    pub method: Method,
+    pub path: &'a str,
+    pub service: &'a str,
+    pub region: &'a str,
+    pub headers: &'a [(&'a str, &'a str)],
+    pub body: &'a [u8],
+}
+
+/// Build an HTTP/2 request signed for `host = localhost:<port>` with NO `Host` header, so the
+/// gateway can only verify it if `:authority` is normalized into `Host`.
+pub fn signed_h2_request(
+    port: u16,
+    access_key: &str,
+    secret_key: &str,
+    call: &SignedCall<'_>,
+) -> Request<Full<Bytes>> {
+    let host = format!("localhost:{port}");
+    let amz_date = model::time::format_amz_date(model::time::now_secs());
+    let payload_hash = auth::sigv4::sha256_hex(call.body);
+    let mut signed: Vec<(&str, &str)> = vec![
+        ("host", &host),
+        ("x-amz-date", &amz_date),
+        ("x-amz-content-sha256", &payload_hash),
+    ];
+    signed.extend_from_slice(call.headers);
+    let (path, query) = call.path.split_once('?').unwrap_or((call.path, ""));
+    let authorization = auth::sigv4::sign_v4(
+        auth::sigv4::SigV4Credentials {
+            access_key,
+            secret_key,
+            region: call.region,
+            service: call.service,
+        },
+        call.method.as_str(),
+        path,
+        query,
+        &signed,
+        &amz_date,
+        &payload_hash,
+    );
+    let mut builder = Request::builder()
+        .method(call.method.clone())
+        .version(http::Version::HTTP_2)
+        .uri(format!("https://{host}{}", call.path))
+        .header("x-amz-date", &amz_date)
+        .header("x-amz-content-sha256", &payload_hash)
+        .header(header::AUTHORIZATION, authorization);
+    for (k, v) in call.headers {
+        builder = builder.header(*k, *v);
+    }
+    builder
+        .body(Full::new(Bytes::copy_from_slice(call.body)))
+        .unwrap()
+}
+
+/// Assert the three-part cluster API listener contract (see module docs) against `addr`.
+/// `signed` builds a fresh signed request; `verified` decides whether its response proves the
+/// signature and authorization succeeded.
+pub async fn assert_cluster_api_contract(
+    pki: &ClusterTestPki,
+    addr: SocketAddr,
+    allowed: PeerRole,
+    denied: PeerRole,
+    signed: impl Fn() -> Request<Full<Bytes>>,
+    verified: impl Fn(&Response<Bytes>) -> bool,
+) {
+    let allowed_client = pki.slot(allowed, "contract-allowed");
+    let ok = h2_send(&allowed_client, addr, signed()).await;
+    assert!(
+        verified(&ok),
+        "h2 SigV4 with :authority and no Host must verify; got {} {:?}",
+        ok.status(),
+        String::from_utf8_lossy(ok.body())
+    );
+
+    let mut mismatched = signed();
+    mismatched
+        .headers_mut()
+        .insert(header::HOST, HeaderValue::from_static("attacker.invalid"));
+    let bad = h2_send(&allowed_client, addr, mismatched).await;
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST, "Host != :authority");
+
+    let denied_client = pki.slot(denied, "contract-denied");
+    let forbidden = h2_send(&denied_client, addr, signed()).await;
+    assert_eq!(
+        forbidden.status(),
+        StatusCode::FORBIDDEN,
+        "unauthorized PeerRole"
+    );
+}

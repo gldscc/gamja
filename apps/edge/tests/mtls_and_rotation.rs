@@ -13,6 +13,9 @@ use bytes::Bytes;
 use gamja_edge::config::{DownstreamTlsMode, EdgeConfig, UpstreamTarget};
 use gamja_edge::router::{EdgeRole, RouterConfig};
 use gamja_edge::tls::install_rustls_ring_provider;
+use gateway_kit::http::{
+    ClusterHttpClient, ClusterHttpClientConfig, ClusterTlsReloader, ClusterTlsSlot,
+};
 use http::{HeaderValue, Method, Request, Response, StatusCode, Version, header};
 use http_body_util::{BodyExt, Empty, Full};
 use hyper::body::Incoming;
@@ -26,7 +29,7 @@ use tokio::sync::Notify;
 use common::{RunningDaemon, free_loopback_addr, issue_cert, send_h1_request};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn daemon_mtls_h2_pooling_file_rotation_and_dns_error_handling() {
+async fn daemon_mtls_h2_pooling_enrolled_rotation_and_dns_error_handling() {
     install_rustls_ring_provider();
 
     let now = model::time::now_secs();
@@ -45,13 +48,18 @@ async fn daemon_mtls_h2_pooling_file_rotation_and_dns_error_handling() {
         issue_cert(&ca, PeerRole::Edge, 101, "edge-0", &[], &[]);
     assert_ne!(edge_fp_1, edge_fp_2);
 
-    let cert_dir = tempfile::tempdir().expect("tempdir");
-    let ca_path = cert_dir.path().join("ca.crt");
-    let cert_path = cert_dir.path().join("edge.crt");
-    let key_path = cert_dir.path().join("edge.key");
-    model::fs::atomic_write(&ca_path, ca.cert_pem().as_bytes(), Some(0o644)).expect("ca");
-    model::fs::atomic_write(&cert_path, edge_cert_1.as_bytes(), Some(0o644)).expect("c1");
-    model::fs::atomic_write(&key_path, edge_key_1.as_bytes(), Some(0o600)).expect("k1");
+    // The same reloader `serve` wires into `transport` bootstrap: install the enrolled leaf, then
+    // drive renewals through the bootstrap rotation callback.
+    let ca_pem = ca.cert_pem();
+    let reloader = ClusterTlsReloader::new();
+    let renew = reloader.callback();
+    let upstream_tls = reloader
+        .install_material(
+            edge_cert_1.as_bytes(),
+            edge_key_1.as_bytes(),
+            ca_pem.as_bytes(),
+        )
+        .expect("install enrolled identity");
 
     let acceptor = pki::tls::server_http_mtls(
         srv_cert.as_bytes(),
@@ -156,10 +164,6 @@ async fn daemon_mtls_h2_pooling_file_rotation_and_dns_error_handling() {
     cfg.metrics_bind = Some(probe_addr);
     cfg.downstream_tls = DownstreamTlsMode::Plaintext;
     cfg.upstream_tls = true;
-    cfg.upstream_ca_path = Some(ca_path);
-    cfg.upstream_cert_path = Some(cert_path.clone());
-    cfg.upstream_key_path = Some(key_path.clone());
-    cfg.upstream_cert_reload_ms = 50;
     cfg.drain_timeout_seconds = 0;
     cfg.router = RouterConfig {
         s3_host: Some("s3.gamja.local".into()),
@@ -170,7 +174,7 @@ async fn daemon_mtls_h2_pooling_file_rotation_and_dns_error_handling() {
     cfg.upstreams.gw_registry =
         UpstreamTarget::new("nonexistent.invalid:5000", "gamja-gw-registry");
 
-    let daemon = RunningDaemon::start(cfg).await;
+    let daemon = RunningDaemon::start(cfg, Some(Arc::clone(&upstream_tls))).await;
 
     let make_req = || {
         Request::builder()
@@ -225,9 +229,19 @@ async fn daemon_mtls_h2_pooling_file_rotation_and_dns_error_handling() {
     assert_eq!(r2.headers()["x-conn-id"].to_str().unwrap(), conn_1);
     let _ = r2.into_body().collect().await;
 
-    // 3. Torn/invalid file rotation (new cert with old key) keeps the last valid pair active.
-    model::fs::atomic_write(&cert_path, edge_cert_2.as_bytes(), Some(0o644)).expect("torn c2");
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    // 2b. ClusterHttpClient on the same slot presents the same enrolled leaf.
+    let (peer_fp_1, peer_conn_1) = cluster_client_identity(&upstream_tls, upstream_addr).await;
+    assert_eq!(peer_fp_1, model::hex::encode(&edge_fp_1));
+
+    // 3. Torn renewal (new cert with old key) is rejected and keeps the last valid pair active.
+    assert!(
+        renew(
+            edge_cert_2.as_bytes(),
+            edge_key_1.as_bytes(),
+            ca_pem.as_bytes()
+        )
+        .is_err()
+    );
     let r_torn = send_h1_request(daemon.addr, make_req()).await;
     assert_eq!(r_torn.status(), StatusCode::OK);
     assert_eq!(
@@ -237,8 +251,13 @@ async fn daemon_mtls_h2_pooling_file_rotation_and_dns_error_handling() {
     );
     let _ = r_torn.into_body().collect().await;
 
-    // 4. Complete the file rotation: running daemon reloads and opens a fresh H2 connection!
-    model::fs::atomic_write(&key_path, edge_key_2.as_bytes(), Some(0o600)).expect("k2");
+    // 4. Complete renewal: the running daemon opens a fresh H2 connection with the new leaf.
+    renew(
+        edge_cert_2.as_bytes(),
+        edge_key_2.as_bytes(),
+        ca_pem.as_bytes(),
+    )
+    .expect("renew");
     let expected_fp_2 = model::hex::encode(&edge_fp_2);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     let mut rotated_ok = false;
@@ -258,7 +277,14 @@ async fn daemon_mtls_h2_pooling_file_rotation_and_dns_error_handling() {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(rotated_ok, "daemon did not rotate to new mounted cert pair");
+    assert!(
+        rotated_ok,
+        "daemon did not rotate to the renewed enrolled leaf"
+    );
+    // The rotated slot generation also drives ClusterHttpClient's new connections.
+    let (peer_fp_2, peer_conn_2) = cluster_client_identity(&upstream_tls, upstream_addr).await;
+    assert_eq!(peer_fp_2, expected_fp_2);
+    assert_ne!(peer_conn_2, peer_conn_1);
 
     // 5. Unavailable upstream DNS name returns 502 (no panic) and proxy stays healthy.
     let bad_dns_req = Request::builder()
@@ -279,4 +305,23 @@ async fn daemon_mtls_h2_pooling_file_rotation_and_dns_error_handling() {
     daemon.stop().expect("daemon stop");
     upstream_shutdown.notify_one();
     let _ = upstream_task.await;
+}
+
+/// Send one request through a fresh [`ClusterHttpClient`] dialing with `slot` and return the
+/// `(client leaf fingerprint, upstream connection id)` the upstream observed.
+async fn cluster_client_identity(
+    slot: &ClusterTlsSlot,
+    upstream: std::net::SocketAddr,
+) -> (String, String) {
+    let client = ClusterHttpClient::new(Some(Arc::clone(slot)), ClusterHttpClientConfig::default());
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri(format!("https://localhost:{}/key.txt", upstream.port()))
+        .body(Full::new(Bytes::new()))
+        .expect("req");
+    let resp = client.send(req).await.expect("cluster client send");
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()["x-http-version"], "HTTP/2.0");
+    let header = |name: &str| resp.headers()[name].to_str().unwrap().to_string();
+    (header("x-client-fp"), header("x-conn-id"))
 }

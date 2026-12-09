@@ -21,8 +21,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional_with_sizes};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
+use tokio_rustls::LazyConfigAcceptor;
 use tokio_rustls::server::TlsStream as ServerTlsStream;
-use tokio_rustls::{LazyConfigAcceptor, TlsConnector};
 
 use crate::config::UpstreamTarget;
 use crate::listener::bind_serving_listener;
@@ -30,7 +30,9 @@ use crate::probes::EdgeMetrics;
 use crate::router::EdgeRole;
 pub use crate::tcp_config::{PerIpGuard, PerIpTracker};
 use crate::tcp_config::{TCP_COPY_BUFFER_BYTES, TcpListenerConfig, TcpProtocol};
-use crate::tls::{PG_DIRECT_TLS_ALPN, UpstreamCertStore};
+use crate::tls::PG_DIRECT_TLS_ALPN;
+use crate::upstream_tls::tcp_upstream_connector;
+use gateway_kit::http::ClusterTlsSlot;
 
 /// PostgreSQL v3 `SSLRequest` startup packet (`len=8`, `code=80877103`).
 pub const PG_SSL_REQUEST: [u8; 8] = [0x00, 0x00, 0x00, 0x08, 0x04, 0xd2, 0x16, 0x2f];
@@ -43,7 +45,7 @@ pub struct TcpFrontdoorShared {
     pub server_tls: Arc<ServerConfig>,
     /// PostgreSQL 17 direct TLS `ServerConfig` advertising `postgresql` ALPN (required for `Pgwire`).
     pub pg_direct_server_tls: Option<Arc<ServerConfig>>,
-    pub upstream_certs: Arc<UpstreamCertStore>,
+    pub upstream_tls: ClusterTlsSlot,
     pub semaphore: Arc<Semaphore>,
     pub per_ip: Arc<PerIpTracker>,
     pub preauth_timeout: Duration,
@@ -337,9 +339,8 @@ async fn connect_upstream(
         }
     }
 
-    let client_cfg = Arc::clone(&shared.upstream_certs.current().rustls_client_config);
     let server_name = pki::tls::parse_server_name(&target.sni)?;
-    TlsConnector::from(client_cfg)
+    tcp_upstream_connector(&shared.upstream_tls)
         .connect(server_name, stream)
         .await
         .map_err(|e| Error::backend_message(format!("upstream mTLS handshake: {e}")))
