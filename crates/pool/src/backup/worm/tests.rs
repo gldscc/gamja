@@ -568,3 +568,416 @@ fn concurrent_expiration_and_extension_across_handles_preserve_atomic_state() ->
     }
     Ok(())
 }
+
+#[test]
+fn fallback_capture_bounds_aggregate_bytes_accounts_memory_budget_and_cleans_up_on_error()
+-> Result<()> {
+    use model::{FileReference, ObjectPage, ObjectVersion};
+    use std::{
+        collections::BTreeMap,
+        io::{Read, Write},
+        sync::atomic::AtomicUsize,
+    };
+
+    struct BenignFallbackObjects {
+        payloads: BTreeMap<String, Vec<u8>>,
+        fail_key: Mutex<Option<String>>,
+        short_read_key: Mutex<Option<String>>,
+        get_range_calls: AtomicUsize,
+    }
+
+    impl BenignFallbackObjects {
+        fn file_info(&self, dataset_id: DatasetId, key: &str, inode: u64) -> ObjectInfo {
+            let payload = self.payloads.get(key).expect("fixture payload");
+            ObjectInfo {
+                dataset_id,
+                key: key.into(),
+                generation: inode,
+                size: payload.len() as u64,
+                version: ObjectVersion([inode as u8; 32]),
+                content_hash: None,
+                reference: ObjectReference::File(FileReference {
+                    export_id: [0x11; 16],
+                    inode,
+                    generation: 1,
+                    change: 1,
+                }),
+                application_metadata: format!("meta:{key}").into_bytes(),
+                modified_unix_seconds: None,
+            }
+        }
+    }
+
+    impl ObjectService for BenignFallbackObjects {
+        fn head_object(&self, _: DatasetId, _: &str) -> Result<ObjectInfo> {
+            Err(Error::NotFound)
+        }
+        fn put_object(
+            &self,
+            _: DatasetId,
+            _: &str,
+            _: &mut dyn Read,
+            _: ObjectCondition,
+            _: &[u8],
+        ) -> Result<ObjectInfo> {
+            Err(Error::InvalidArgument("read-only fixture".into()))
+        }
+        fn get_range(
+            &self,
+            object: &ObjectInfo,
+            offset: u64,
+            length: u64,
+            output: &mut dyn Write,
+        ) -> Result<()> {
+            self.get_range_calls.fetch_add(1, Ordering::AcqRel);
+            if self.fail_key.lock().as_deref() == Some(object.key.as_str()) {
+                return Err(Error::NotFound);
+            }
+            let data = self.payloads.get(&object.key).ok_or(Error::NotFound)?;
+            let start = offset as usize;
+            let mut end = start.saturating_add(length as usize).min(data.len());
+            if self.short_read_key.lock().as_deref() == Some(object.key.as_str()) && end > start {
+                end -= 1;
+            }
+            output
+                .write_all(&data[start..end])
+                .map_err(|e| Error::backend_message(format!("write failed: {e}")))
+        }
+        fn delete_object(&self, _: DatasetId, _: &str, _: ObjectCondition) -> Result<()> {
+            Err(Error::InvalidArgument("read-only fixture".into()))
+        }
+        fn list_objects(
+            &self,
+            _: DatasetId,
+            _: &str,
+            _: Option<&str>,
+            _: usize,
+        ) -> Result<ObjectPage> {
+            Ok(ObjectPage {
+                objects: Vec::new(),
+                next_cursor: None,
+            })
+        }
+        fn rename_object(&self, _: DatasetId, _: &str, _: &str) -> Result<()> {
+            Err(Error::InvalidArgument("read-only fixture".into()))
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("worm-fallback-budget.img");
+    let pool = Arc::new(Pool::create_image(&img, 64 << 20, Limits::default())?);
+    let store = pool.raw_store();
+    let native_objects = pool.user_objects();
+    let worm = pool.worm_lock_store();
+
+    // Seed one native-blob object larger than our fallback cap (128 KiB > 64 KiB cap)
+    // to verify zero-copy objects consume zero fallback budget and never invoke get_range.
+    let native_payload = vec![0x5Au8; 128 * 1024];
+    let native_info = native_objects.put_object_bytes(
+        DatasetId(1),
+        "native/large.bin",
+        &native_payload,
+        ObjectCondition::Missing,
+        b"native-meta",
+    )?;
+
+    let mut payloads = BTreeMap::new();
+    payloads.insert("fallback/a.bin".into(), vec![0xA1u8; 32 * 1024]);
+    payloads.insert("fallback/b.bin".into(), vec![0xB2u8; 32 * 1024]);
+    payloads.insert("fallback/empty.bin".into(), Vec::new());
+    payloads.insert("fallback/over.bin".into(), vec![0xC3u8; 1024]);
+    payloads.insert("fallback/err.bin".into(), vec![0xD4u8; 8 * 1024]);
+    let svc = BenignFallbackObjects {
+        payloads,
+        fail_key: Mutex::new(None),
+        short_read_key: Mutex::new(None),
+        get_range_calls: AtomicUsize::new(0),
+    };
+
+    let info_a = svc.file_info(DatasetId(1), "fallback/a.bin", 1);
+    let info_b = svc.file_info(DatasetId(1), "fallback/b.bin", 2);
+    let info_empty = svc.file_info(DatasetId(1), "fallback/empty.bin", 3);
+    let info_over = svc.file_info(DatasetId(1), "fallback/over.bin", 4);
+    let info_err = svc.file_info(DatasetId(1), "fallback/err.bin", 5);
+
+    let general_used = |s: &Store| {
+        let st = s.budget_stats();
+        st.used_bytes.saturating_sub(st.cache_bytes)
+    };
+    let snap = worm.snapshot()?;
+    let baseline_used = general_used(&store);
+
+    // 1. Exact boundary admission across multiple fallback objects + zero-byte + large native blob.
+    {
+        let mut budget = worm.capture_budget(64 * 1024);
+        let cap_native = worm.capture_object_input(&snap, &svc, &native_info, &mut budget)?;
+        assert!(cap_native.inline_payload.is_none());
+        assert!(cap_native.receipt.is_some());
+        assert_eq!(budget.used_fallback_bytes(), 0);
+        assert_eq!(budget.leased_bytes(), 0);
+        assert_eq!(svc.get_range_calls.load(Ordering::Acquire), 0);
+
+        let cap_a = worm.capture_object_input(&snap, &svc, &info_a, &mut budget)?;
+        assert_eq!(budget.used_fallback_bytes(), 32 * 1024);
+        assert_eq!(budget.leased_bytes(), 32 * 1024);
+        assert_eq!(general_used(&store), baseline_used + 32 * 1024);
+
+        let cap_b = worm.capture_object_input(&snap, &svc, &info_b, &mut budget)?;
+        assert_eq!(budget.used_fallback_bytes(), 64 * 1024);
+        assert_eq!(budget.remaining_fallback_bytes(), 0);
+        assert_eq!(budget.leased_bytes(), 64 * 1024);
+        assert_eq!(general_used(&store), baseline_used + 64 * 1024);
+        assert_eq!(svc.get_range_calls.load(Ordering::Acquire), 2);
+
+        // Zero-byte fallback object and native-blob object still succeed at 0 remaining bytes.
+        let cap_empty = worm.capture_object_input(&snap, &svc, &info_empty, &mut budget)?;
+        assert_eq!(cap_empty.size, 0);
+        let cap_native_again = worm.capture_object_input(&snap, &svc, &native_info, &mut budget)?;
+        assert!(cap_native_again.inline_payload.is_none());
+        assert_eq!(svc.get_range_calls.load(Ordering::Acquire), 2);
+
+        // Next non-empty fallback object fails closed BEFORE invoking get_range or mutating budget.
+        let over_err = worm
+            .capture_object_input(&snap, &svc, &info_over, &mut budget)
+            .expect_err("aggregate fallback capture above budget must fail closed");
+        assert!(matches!(over_err, Error::ResourceExhausted(_)));
+        assert_eq!(svc.get_range_calls.load(Ordering::Acquire), 2);
+        assert_eq!(budget.used_fallback_bytes(), 64 * 1024);
+        assert_eq!(general_used(&store), baseline_used + 64 * 1024);
+
+        // Dropping payloads and budget before sealing returns non-cache usage to exact baseline.
+        drop((cap_native, cap_a, cap_b, cap_empty));
+        drop(budget);
+    }
+    assert_eq!(
+        general_used(&store),
+        baseline_used,
+        "dropping WormCaptureBudget must return non-cache MemoryBudget usage to exact baseline"
+    );
+
+    // 1b. Seal + replay + restore work seamlessly with mixed native-blob + fallback objects.
+    {
+        let mut budget = worm.capture_budget(64 * 1024);
+        let cap_native = worm.capture_object_input(&snap, &svc, &native_info, &mut budget)?;
+        let cap_a = worm.capture_object_input(&snap, &svc, &info_a, &mut budget)?;
+        let cap_b = worm.capture_object_input(&snap, &svc, &info_b, &mut budget)?;
+        let cap_empty = worm.capture_object_input(&snap, &svc, &info_empty, &mut budget)?;
+        assert_eq!(budget.used_fallback_bytes(), 64 * 1024);
+        assert_eq!(budget.leased_bytes(), 64 * 1024);
+
+        let base_gen = worm.capture_baseline_snapshot()?;
+        let mut req = sample_seal_req("worm-mixed-fallback-1", base_gen, 10_000);
+        req.objects = vec![cap_native, cap_a, cap_b, cap_empty];
+        let sealed = worm.seal_worm_snapshot(&req)?;
+        assert_eq!(worm.seal_worm_snapshot(&req)?, sealed);
+        drop(req);
+        drop(budget);
+
+        let restored = worm.restore_from_worm_lock("worm-mixed-fallback-1")?;
+        assert_eq!(restored.verified_objects, 4);
+        assert_eq!(
+            restored.verified_bytes,
+            (128 * 1024 + 32 * 1024 + 32 * 1024) as u64
+        );
+    }
+
+    // 2. Rollback cleanup on get_range I/O error and short-read length mismatch.
+    let post_seal_baseline = general_used(&store);
+    {
+        let mut budget = worm.capture_budget(64 * 1024);
+        let _first = worm.capture_object_input(&snap, &svc, &info_a, &mut budget)?;
+        assert_eq!(budget.used_fallback_bytes(), 32 * 1024);
+
+        *svc.fail_key.lock() = Some("fallback/err.bin".into());
+        let io_err = worm
+            .capture_object_input(&snap, &svc, &info_err, &mut budget)
+            .expect_err("get_range failure must propagate");
+        assert!(matches!(io_err, Error::NotFound));
+        assert_eq!(budget.used_fallback_bytes(), 32 * 1024);
+        assert_eq!(budget.leased_bytes(), 32 * 1024);
+        assert_eq!(general_used(&store), post_seal_baseline + 32 * 1024);
+        *svc.fail_key.lock() = None;
+
+        *svc.short_read_key.lock() = Some("fallback/err.bin".into());
+        let mismatch_err = worm
+            .capture_object_input(&snap, &svc, &info_err, &mut budget)
+            .expect_err("short read must fail closed with Corruption");
+        assert!(matches!(mismatch_err, Error::Corruption(_)));
+        assert_eq!(budget.used_fallback_bytes(), 32 * 1024);
+        assert_eq!(budget.leased_bytes(), 32 * 1024);
+        assert_eq!(general_used(&store), post_seal_baseline + 32 * 1024);
+        *svc.short_read_key.lock() = None;
+    }
+    assert_eq!(general_used(&store), post_seal_baseline);
+
+    // 3. Store MemoryBudget pressure denies admission BEFORE get_range even under large cap.
+    let calls_before_pressure = svc.get_range_calls.load(Ordering::Acquire);
+    let mut pressure = Vec::new();
+    for chunk in [1 << 20, 64 << 10, 4 << 10] {
+        while let Ok(lease) = store.reserve_memory(chunk) {
+            pressure.push(lease);
+        }
+    }
+    {
+        let mut budget = worm.default_capture_budget();
+        let err = worm
+            .capture_object_input(&snap, &svc, &info_a, &mut budget)
+            .expect_err("store MemoryBudget exhaustion must fail closed before get_range");
+        assert!(matches!(err, Error::ResourceExhausted(_)));
+        assert_eq!(
+            svc.get_range_calls.load(Ordering::Acquire),
+            calls_before_pressure
+        );
+        assert_eq!(budget.used_fallback_bytes(), 0);
+        assert_eq!(budget.leased_bytes(), 0);
+    }
+    drop(pressure);
+    assert_eq!(general_used(&store), post_seal_baseline);
+    drop(snap);
+    Ok(())
+}
+
+#[test]
+fn fallback_capture_concurrent_workers_share_store_memory_budget_and_release_cleanly() -> Result<()>
+{
+    use model::{FileReference, ObjectPage, ObjectVersion};
+    use std::io::{Read, Write};
+
+    struct FixedFileObjectService {
+        payload: Vec<u8>,
+    }
+
+    impl ObjectService for FixedFileObjectService {
+        fn head_object(&self, _: DatasetId, _: &str) -> Result<ObjectInfo> {
+            Err(Error::NotFound)
+        }
+        fn put_object(
+            &self,
+            _: DatasetId,
+            _: &str,
+            _: &mut dyn Read,
+            _: ObjectCondition,
+            _: &[u8],
+        ) -> Result<ObjectInfo> {
+            Err(Error::InvalidArgument("read-only".into()))
+        }
+        fn get_range(
+            &self,
+            _: &ObjectInfo,
+            offset: u64,
+            length: u64,
+            output: &mut dyn Write,
+        ) -> Result<()> {
+            let start = offset as usize;
+            let end = start
+                .saturating_add(length as usize)
+                .min(self.payload.len());
+            output
+                .write_all(&self.payload[start..end])
+                .map_err(|e| Error::backend_message(format!("write failed: {e}")))
+        }
+        fn delete_object(&self, _: DatasetId, _: &str, _: ObjectCondition) -> Result<()> {
+            Err(Error::InvalidArgument("read-only".into()))
+        }
+        fn list_objects(
+            &self,
+            _: DatasetId,
+            _: &str,
+            _: Option<&str>,
+            _: usize,
+        ) -> Result<ObjectPage> {
+            Ok(ObjectPage {
+                objects: Vec::new(),
+                next_cursor: None,
+            })
+        }
+        fn rename_object(&self, _: DatasetId, _: &str, _: &str) -> Result<()> {
+            Err(Error::InvalidArgument("read-only".into()))
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("worm-fallback-conc.img");
+    let pool = Arc::new(Pool::create_image(&img, 32 << 20, Limits::default())?);
+    let store = pool.raw_store();
+    let general_used = |s: &Store| {
+        let st = s.budget_stats();
+        st.used_bytes.saturating_sub(st.cache_bytes)
+    };
+    let baseline = general_used(&store);
+
+    // Leave headroom for only one 256 KiB fallback capture at a time across 2 concurrent threads.
+    let available = store
+        .limits()
+        .memory_bytes
+        .saturating_sub(store.budget_stats().used_bytes);
+    let pressure = store.reserve_memory(available.saturating_sub(384 * 1024))?;
+    let svc = Arc::new(FixedFileObjectService {
+        payload: vec![0x3Cu8; 256 * 1024],
+    });
+    let barrier = Arc::new(Barrier::new(2));
+    let mut handles = Vec::new();
+    for idx in 0..2u64 {
+        let pool_ref = Arc::clone(&pool);
+        let svc_ref = Arc::clone(&svc);
+        let b = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || -> Result<bool> {
+            let worm = pool_ref.worm_lock_store();
+            let snap = worm.snapshot()?;
+            let info = ObjectInfo {
+                dataset_id: DatasetId(1),
+                key: format!("conc/obj-{idx}.bin"),
+                generation: idx + 1,
+                size: 256 * 1024,
+                version: ObjectVersion([idx as u8; 32]),
+                content_hash: None,
+                reference: ObjectReference::File(FileReference {
+                    export_id: [0x22; 16],
+                    inode: idx + 1,
+                    generation: 1,
+                    change: 1,
+                }),
+                application_metadata: Vec::new(),
+                modified_unix_seconds: None,
+            };
+            let mut budget = worm.default_capture_budget();
+            b.wait();
+            let res = worm.capture_object_input(&snap, svc_ref.as_ref(), &info, &mut budget);
+            // Hold budget across a second barrier so both threads overlap peak occupancy.
+            b.wait();
+            match res {
+                Ok(captured) => {
+                    assert_eq!(
+                        captured.inline_payload.as_ref().map(Vec::len),
+                        Some(256 * 1024)
+                    );
+                    Ok(true)
+                }
+                Err(Error::ResourceExhausted(_)) => Ok(false),
+                Err(other) => Err(other),
+            }
+        }));
+    }
+
+    let mut admitted = 0usize;
+    let mut denied = 0usize;
+    for h in handles {
+        if h.join().expect("worker panicked")? {
+            admitted += 1;
+        } else {
+            denied += 1;
+        }
+    }
+    assert_eq!(
+        admitted, 1,
+        "exactly one concurrent capture must fit in headroom"
+    );
+    assert_eq!(denied, 1, "second concurrent capture must fail closed");
+    drop(pressure);
+    assert_eq!(
+        general_used(&store),
+        baseline,
+        "all concurrent capture leases must release cleanly"
+    );
+    Ok(())
+}

@@ -128,6 +128,7 @@ fn snapshot_within_and_at_exact_limits_seals_completely_and_succeeds() -> Result
     // Force multi-page pagination (page_limit=2) right across the exact 3-object boundary.
     let limits = SnapshotCaptureLimits {
         max_objects: 3,
+        max_fallback_bytes: pool::DEFAULT_WORM_FALLBACK_CAPTURE_BYTES,
         page_limit: 2,
     };
 
@@ -135,8 +136,14 @@ fn snapshot_within_and_at_exact_limits_seals_completely_and_succeeds() -> Result
     let collected = h
         .runtime
         .collect_dataset_objects_with_limits(&worm, ds.dataset_id, limits)?;
-    assert_eq!(collected.len(), 3);
-    assert!(collected.iter().all(|o| !o.key.starts_with("_gamja_ops/")));
+    assert_eq!(collected.objects.len(), 3);
+    assert!(
+        collected
+            .objects
+            .iter()
+            .all(|o| !o.key.starts_with("_gamja_ops/"))
+    );
+    drop(collected);
 
     let sched = test_schedule("hourly-analytics", "analytics");
     h.runtime.sync_schedules(&[sched])?;
@@ -185,6 +192,7 @@ fn snapshot_exceeding_max_objects_fails_closed_with_zero_worm_seals() -> Result<
     // Case 1: Page boundary aligns exactly with max_objects=3, so 4th object is on page 2.
     let multi_page_limits = SnapshotCaptureLimits {
         max_objects: 3,
+        max_fallback_bytes: pool::DEFAULT_WORM_FALLBACK_CAPTURE_BYTES,
         page_limit: 3,
     };
     let err = h
@@ -204,6 +212,7 @@ fn snapshot_exceeding_max_objects_fails_closed_with_zero_worm_seals() -> Result<
     // records `snapshots_failed == 1` and leaves zero WORM snapshot seals.
     let single_page_limits = SnapshotCaptureLimits {
         max_objects: 3,
+        max_fallback_bytes: pool::DEFAULT_WORM_FALLBACK_CAPTURE_BYTES,
         page_limit: 128,
     };
     h.runtime.sync_schedules(&[sched])?;
@@ -389,5 +398,250 @@ fn tick_later_schedule_catalog_error_aborts_before_earlier_seal_or_retention_pru
     assert!(!locks_after_recovery.contains(&seeded_lock_id));
     assert!(locks_after_recovery.contains(&scheduled_snapshot_id("sched-logs", 2)));
     assert!(locks_after_recovery.contains(&scheduled_snapshot_id("sched-archive", 2)));
+    Ok(())
+}
+
+#[test]
+fn snapshot_fallback_capture_enforces_aggregate_byte_budget_boundary_and_failure_cleanup()
+-> Result<()> {
+    use model::{FileReference, ObjectInfo, ObjectPage, ObjectReference};
+    use std::io::{Read, Write};
+
+    /// Benign wrapper presenting objects under `fallback_prefix` as file-backed (`ObjectReference::File`)
+    /// so scheduled snapshots exercise the fallback capture path while preserving real native-blob
+    /// zero-copy entries for all other keys.
+    struct MixedFallbackObjectService {
+        inner: Arc<dyn ObjectService>,
+        fallback_prefix: &'static str,
+        get_range_calls: AtomicUsize,
+    }
+
+    impl ObjectService for MixedFallbackObjectService {
+        fn head_object(&self, dataset: DatasetId, key: &str) -> Result<ObjectInfo> {
+            self.inner.head_object(dataset, key)
+        }
+        fn put_object(
+            &self,
+            dataset: DatasetId,
+            key: &str,
+            input: &mut dyn Read,
+            condition: ObjectCondition,
+            application_metadata: &[u8],
+        ) -> Result<ObjectInfo> {
+            self.inner
+                .put_object(dataset, key, input, condition, application_metadata)
+        }
+        fn get_range(
+            &self,
+            object: &ObjectInfo,
+            offset: u64,
+            length: u64,
+            output: &mut dyn Write,
+        ) -> Result<()> {
+            self.get_range_calls.fetch_add(1, Ordering::AcqRel);
+            let real = self.inner.head_object(object.dataset_id, &object.key)?;
+            self.inner.get_range(&real, offset, length, output)
+        }
+        fn delete_object(
+            &self,
+            dataset: DatasetId,
+            key: &str,
+            condition: ObjectCondition,
+        ) -> Result<()> {
+            self.inner.delete_object(dataset, key, condition)
+        }
+        fn list_objects(
+            &self,
+            dataset: DatasetId,
+            prefix: &str,
+            after: Option<&str>,
+            limit: usize,
+        ) -> Result<ObjectPage> {
+            let mut page = self.inner.list_objects(dataset, prefix, after, limit)?;
+            for (idx, obj) in page.objects.iter_mut().enumerate() {
+                if obj.key.starts_with(self.fallback_prefix) {
+                    obj.reference = ObjectReference::File(FileReference {
+                        export_id: [0x33; 16],
+                        inode: (idx as u64) + 1,
+                        generation: obj.generation,
+                        change: 1,
+                    });
+                }
+            }
+            Ok(page)
+        }
+        fn rename_object(&self, dataset: DatasetId, source: &str, destination: &str) -> Result<()> {
+            self.inner.rename_object(dataset, source, destination)
+        }
+    }
+
+    let h = TestHarness::open("fallback-byte-budget")?;
+    let ds = h.create_bucket("mixed")?;
+
+    // 3 benign file-backed fallback objects (3 x 2 KiB = 6 KiB) + 1 large native-blob object (16 KiB)
+    // that exceeds the 4 KiB fallback byte limit on its own to prove zero-copy admission is preserved.
+    h.put_obj(ds.dataset_id, "file/part-1.bin", &[0x11; 2048])?;
+    h.put_obj(ds.dataset_id, "file/part-2.bin", &[0x22; 2048])?;
+    h.put_obj(ds.dataset_id, "file/part-3.bin", &[0x33; 2048])?;
+    h.put_obj(ds.dataset_id, "native/blob-16k.bin", &[0x44; 16 * 1024])?;
+
+    let wrapped = Arc::new(MixedFallbackObjectService {
+        inner: Arc::clone(&h.objects),
+        fallback_prefix: "file/",
+        get_range_calls: AtomicUsize::new(0),
+    });
+    let runtime = AgentSnapshotRuntime::new(
+        Arc::clone(&h.router),
+        Arc::clone(&h.pool_runtime),
+        Arc::clone(&h.catalog),
+        Arc::clone(&wrapped) as Arc<dyn ObjectService>,
+    );
+    let sched = test_schedule("snap-mixed", "mixed");
+    runtime.sync_schedules(&[sched])?;
+
+    let shard = h.router.shard_for_dataset_healthy(ds.dataset_id)?;
+    let worm = shard.worm_lock_store();
+    let general_used = |s: &volume::Store| {
+        let st = s.budget_stats();
+        st.used_bytes.saturating_sub(st.cache_bytes)
+    };
+    // Warm up slab read cache for all fixture objects so baseline excludes lazy slab-cache leases.
+    for key in ["file/part-1.bin", "file/part-2.bin", "file/part-3.bin"] {
+        let mut warmup_buf = Vec::new();
+        let head = h.objects.head_object(ds.dataset_id, key)?;
+        h.objects.get_range(&head, 0, head.size, &mut warmup_buf)?;
+    }
+    let baseline_used = general_used(&h.storage);
+
+    // 1. Over aggregate fallback limit (4 KiB cap vs 6 KiB total across 2 pages):
+    //    object 3 is rejected BEFORE get_range, zero WORM locks/staging are written,
+    //    MemoryBudget returns to baseline, and run state is not advanced.
+    let tight_limits = SnapshotCaptureLimits {
+        max_objects: 64,
+        max_fallback_bytes: 4096,
+        page_limit: 2,
+    };
+    let failed_report = runtime.tick_at_with_limits(60_000, None, tight_limits)?;
+    assert_eq!(failed_report.schedules_evaluated, 1);
+    assert_eq!(failed_report.snapshots_created, 0);
+    assert_eq!(failed_report.snapshots_failed, 1);
+    assert_eq!(
+        wrapped.get_range_calls.load(Ordering::Acquire),
+        2,
+        "3rd fallback object must be rejected before calling get_range"
+    );
+    assert!(worm.list_worm_locks()?.is_empty());
+    let snap_after_fail = h.storage.snapshot()?;
+    assert!(
+        snap_after_fail
+            .scan_prefix(b"\x82worm_obj/", None, 4)?
+            .entries
+            .is_empty()
+    );
+    assert!(
+        snap_after_fail
+            .scan_prefix(b"\x82worm_rcpt/", None, 4)?
+            .entries
+            .is_empty()
+    );
+    assert!(
+        snap_after_fail
+            .scan_prefix(b"\x82worm_snap/", None, 4)?
+            .entries
+            .is_empty()
+    );
+    assert!(
+        snap_after_fail
+            .scan_prefix(b"\x82worm_pin/", None, 4)?
+            .entries
+            .is_empty()
+    );
+    drop(snap_after_fail);
+    assert_eq!(
+        general_used(&h.storage),
+        baseline_used,
+        "failed fallback capture must leak zero non-cache MemoryBudget bytes"
+    );
+
+    // 2. Store MemoryBudget pressure fails closed with generous per-snapshot cap and cleans up.
+    let calls_before_pressure = wrapped.get_range_calls.load(Ordering::Acquire);
+    let mut pressure = Vec::new();
+    for chunk in [1 << 20, 64 << 10, 4 << 10] {
+        while let Ok(lease) = h.storage.reserve_memory(chunk) {
+            pressure.push(lease);
+        }
+    }
+    // Release 20 KiB so `worm.snapshot()` (16 KiB view lease) + 1 fallback object (2 KiB) fit,
+    // while the 2nd fallback object (2 KiB) exhausts the live store MemoryBudget before get_range.
+    let mut freed = 0usize;
+    while freed < 20 * 1024 {
+        let Some(lease) = pressure.pop() else { break };
+        freed += lease.bytes();
+    }
+    let generous_limits = SnapshotCaptureLimits {
+        max_objects: 64,
+        max_fallback_bytes: 64 * 1024,
+        page_limit: 2,
+    };
+    let pressure_err = runtime
+        .collect_dataset_objects_with_limits(&worm, ds.dataset_id, generous_limits)
+        .expect_err("MemoryBudget pressure must reject aggregate fallback capture");
+    assert!(matches!(pressure_err, Error::ResourceExhausted(_)));
+    assert!(
+        wrapped.get_range_calls.load(Ordering::Acquire) < calls_before_pressure + 3,
+        "MemoryBudget exhaustion must reject excess fallback object before get_range"
+    );
+    assert!(worm.list_worm_locks()?.is_empty());
+    drop(pressure);
+    assert_eq!(
+        general_used(&h.storage),
+        baseline_used,
+        "MemoryBudget pressure failure must release partial fallback leases"
+    );
+
+    // 3. Exact aggregate fallback boundary (6 KiB == 3 x 2 KiB) PLUS 16 KiB native-blob zero-copy:
+    //    verify exact live accounting during capture, exact release on drop, and complete seal/restore.
+    let exact_limits = SnapshotCaptureLimits {
+        max_objects: 64,
+        max_fallback_bytes: 6 * 1024,
+        page_limit: 2,
+    };
+    {
+        let calls_before_collect = wrapped.get_range_calls.load(Ordering::Acquire);
+        let collected =
+            runtime.collect_dataset_objects_with_limits(&worm, ds.dataset_id, exact_limits)?;
+        assert_eq!(collected.objects.len(), 4);
+        assert_eq!(collected.budget.used_fallback_bytes(), 6 * 1024);
+        assert_eq!(collected.budget.leased_bytes(), 6 * 1024);
+        assert_eq!(collected.budget.remaining_fallback_bytes(), 0);
+        assert_eq!(
+            wrapped.get_range_calls.load(Ordering::Acquire) - calls_before_collect,
+            3,
+            "only the 3 fallback objects should invoke get_range; 16 KiB native blob stays zero-copy"
+        );
+        assert_eq!(general_used(&h.storage), baseline_used + 6 * 1024);
+        drop(collected);
+        assert_eq!(
+            general_used(&h.storage),
+            baseline_used,
+            "dropping captured objects must release all fallback MemoryBudget leases"
+        );
+    }
+
+    let calls_before_exact = wrapped.get_range_calls.load(Ordering::Acquire);
+    let exact_report = runtime.tick_at_with_limits(60_000, None, exact_limits)?;
+    assert_eq!(exact_report.snapshots_created, 1);
+    assert_eq!(exact_report.snapshots_failed, 0);
+    assert_eq!(
+        wrapped.get_range_calls.load(Ordering::Acquire) - calls_before_exact,
+        3,
+        "scheduled seal must keep native blob zero-copy and read only fallback objects"
+    );
+
+    let locks = runtime.list_schedule_snapshots("snap-mixed")?;
+    assert_eq!(locks.len(), 1);
+    let restored = worm.restore_from_worm_lock(&locks[0].lock_id)?;
+    assert_eq!(restored.verified_objects, 4);
+    assert_eq!(restored.verified_bytes, (6 * 1024 + 16 * 1024) as u64);
     Ok(())
 }

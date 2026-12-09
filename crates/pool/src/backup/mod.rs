@@ -13,9 +13,9 @@ pub use schedule::{
 };
 pub use verify::RestoredObjectStream;
 pub use worm::{
-    RestoredWormSnapshot, SealWormSnapshotReq, WORM_PIN_PREFIX, WORM_RCPT_PREFIX, WormLockStore,
-    WormObjectInput, is_branch_worm_locked, max_worm_pin_generation, visit_worm_live_receipts,
-    worm_pin_count,
+    DEFAULT_WORM_FALLBACK_CAPTURE_BYTES, RestoredWormSnapshot, SealWormSnapshotReq,
+    WORM_PIN_PREFIX, WORM_RCPT_PREFIX, WormCaptureBudget, WormLockStore, WormObjectInput,
+    is_branch_worm_locked, max_worm_pin_generation, visit_worm_live_receipts, worm_pin_count,
 };
 
 use model::{

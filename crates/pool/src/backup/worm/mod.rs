@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! Fail-closed immutable WORM COW Snapshots and checksum-verified restoration.
 
+mod capture;
 mod codec;
 mod commit;
 mod restore;
@@ -8,6 +9,7 @@ pub mod roots;
 #[cfg(test)]
 mod tests;
 
+pub use capture::{DEFAULT_WORM_FALLBACK_CAPTURE_BYTES, WormCaptureBudget};
 pub use roots::{
     WORM_PIN_PREFIX, WORM_RCPT_PREFIX, is_branch_worm_locked, max_worm_pin_generation,
     visit_worm_live_receipts, worm_pin_count,
@@ -205,45 +207,29 @@ impl WormLockStore {
         self.store.snapshot()
     }
 
+    /// Build a [`WormCaptureBudget`] capped to the smaller of
+    /// [`DEFAULT_WORM_FALLBACK_CAPTURE_BYTES`] and the underlying store's `max_result_bytes`.
+    pub fn default_capture_budget(&self) -> WormCaptureBudget {
+        self.capture_budget(DEFAULT_WORM_FALLBACK_CAPTURE_BYTES)
+    }
+
+    /// Build a [`WormCaptureBudget`] capped to the smaller of `max_fallback_bytes` and the
+    /// underlying store's `max_result_bytes`.
+    pub fn capture_budget(&self, max_fallback_bytes: usize) -> WormCaptureBudget {
+        WormCaptureBudget::new(max_fallback_bytes.min(self.store.limits().max_result_bytes))
+    }
+
     /// Capture a [`WormObjectInput`] zero-copy when the native blob stage exists in `snap`,
-    /// falling back to a bounded `ObjectService::get_range` read into `SlabFabric` only for
-    /// uncheckpointed hot-journal small objects or file-backed entries.
+    /// falling back to a bounded, [`WormCaptureBudget`]-leased `ObjectService::get_range` read
+    /// only for uncheckpointed hot-journal small objects or file-backed entries.
     pub fn capture_object_input(
         &self,
         snap: &Snapshot,
         objects: &dyn ObjectService,
         info: &ObjectInfo,
+        budget: &mut WormCaptureBudget,
     ) -> Result<WormObjectInput> {
-        if let ObjectReference::Blob(ref receipt) = info.reference
-            && snap
-                .get(&crate::blob::keys::stage(
-                    receipt.dataset_id,
-                    receipt.operation_id,
-                ))?
-                .is_some()
-        {
-            return Ok(WormObjectInput::from_object_info(info));
-        }
-        let mut payload = Vec::new();
-        if info.size > 0 {
-            let cap = usize::try_from(info.size).map_err(|_| {
-                Error::InvalidArgument(
-                    "uncheckpointed WORM object size exceeds memory bounds".into(),
-                )
-            })?;
-            payload.reserve(cap);
-            objects.get_range(info, 0, info.size, &mut payload)?;
-        }
-        Ok(WormObjectInput {
-            dataset_id: info.dataset_id.0,
-            key: info.key.clone(),
-            generation: info.generation,
-            size: info.size,
-            content_hash: info.content_hash,
-            receipt: None,
-            application_metadata: info.application_metadata.clone(),
-            inline_payload: Some(payload),
-        })
+        capture::capture_object_input_with_budget(&self.store, snap, objects, info, budget)
     }
 
     /// Capture and pin a clean baseline `Snapshot` at its current generation in memory.
