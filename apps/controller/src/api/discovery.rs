@@ -5,8 +5,8 @@ use super::{
 use crate::consensus::ConsensusEngine;
 use contracts::{
     controller::{
-        AgentRecord, ControllerPeerStatus, DiscoverRequest, ReplicaGroupRecord,
-        WatchTopologyDeltaReply, WatchTopologyDeltaRequest,
+        AgentRecord, ControllerPeerStatus, ReplicaGroupRecord, WatchTopologyDeltaReply,
+        WatchTopologyDeltaRequest,
     },
     replication::{AuthorityTerm, ReplicaId},
 };
@@ -25,18 +25,6 @@ fn serialize_arc_slice<T: Serialize, S: serde::Serializer>(
         seq.serialize_element(item.as_ref())?;
     }
     seq.end()
-}
-
-#[derive(Serialize)]
-struct DiscoverReplyView<'a> {
-    revision: u64,
-    leader_id: ReplicaId,
-    leader_addr: &'a str,
-    controller_seeds: &'a [String],
-    #[serde(serialize_with = "serialize_arc_slice")]
-    agents: &'a [Arc<AgentRecord>],
-    #[serde(serialize_with = "serialize_arc_slice")]
-    replica_groups: &'a [Arc<ReplicaGroupRecord>],
 }
 
 #[derive(Serialize)]
@@ -89,44 +77,6 @@ async fn wait_for_revision(consensus: &ConsensusEngine, since_revision: u64, wai
             }
         }
     }
-}
-
-pub(super) async fn handle_discover(
-    state: Arc<ApiState>,
-    req: DiscoverRequest,
-) -> ControllerHttpResponse {
-    if let Err(err) = req.validate() {
-        return error_response(err);
-    }
-    if let Err(err) = state.consensus.require_readable_quorum() {
-        return propose_error_response(err);
-    }
-    wait_for_revision(&state.consensus, req.since_revision, req.wait_timeout_ms).await;
-    let (_, leader_id, leader_addr) = match state.consensus.require_readable_quorum() {
-        Ok(v) => v,
-        Err(err) => return propose_error_response(err),
-    };
-    let consensus = state.consensus.clone();
-    let ephemeral = state.ephemeral.clone();
-    run_blocking("discover worker failed", move || {
-        let store = consensus.store();
-        let meta = store.raft_meta();
-        let agents = ephemeral.merge_agents(&store.agents_snapshot());
-        let replica_groups = match store.list_replica_groups_arc() {
-            Ok(g) => g,
-            Err(err) => return error_response(err),
-        };
-        let controller_seeds = consensus.config().all_seeds();
-        ok_json(&DiscoverReplyView {
-            revision: meta.revision,
-            leader_id,
-            leader_addr: &leader_addr,
-            controller_seeds: &controller_seeds,
-            agents: &agents,
-            replica_groups: &replica_groups,
-        })
-    })
-    .await
 }
 
 pub(super) async fn handle_watch_delta(
@@ -266,7 +216,7 @@ mod tests {
     use super::*;
     use contracts::{
         agent::NodeState,
-        controller::{ClusterSnapshot, DiscoverReply},
+        controller::ClusterSnapshot,
         replication::{ReplicaGroupId, ReplicaRole},
     };
     use std::collections::BTreeMap;
@@ -301,33 +251,8 @@ mod tests {
             last_promotion_ms: 41_000,
             sub_quorum_fail_closed: false,
         };
-        let seeds = vec!["https://127.0.0.1:7443".to_owned()];
         let agent_arcs = vec![Arc::new(agent.clone())];
         let group_arcs = vec![Arc::new(group.clone())];
-
-        let expected_discover = DiscoverReply {
-            revision: 11,
-            leader_id: rid,
-            leader_addr: "https://127.0.0.1:7443".into(),
-            controller_seeds: seeds.clone(),
-            agents: vec![agent.clone()],
-            replica_groups: vec![group.clone()],
-        };
-        let view_discover = DiscoverReplyView {
-            revision: 11,
-            leader_id: rid,
-            leader_addr: "https://127.0.0.1:7443",
-            controller_seeds: &seeds,
-            agents: &agent_arcs,
-            replica_groups: &group_arcs,
-        };
-        let discover_bytes = serde_json::to_vec(&view_discover).unwrap();
-        assert_eq!(
-            discover_bytes,
-            serde_json::to_vec(&expected_discover).unwrap()
-        );
-        let decoded_discover: DiscoverReply = serde_json::from_slice(&discover_bytes).unwrap();
-        assert_eq!(decoded_discover, expected_discover);
 
         let controllers = vec![ControllerPeerStatus {
             replica_id: rid,

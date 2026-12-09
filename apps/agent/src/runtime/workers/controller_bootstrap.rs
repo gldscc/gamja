@@ -5,20 +5,17 @@ use super::{
     control_sync::{
         ControlSyncInit, ControlSyncLoopContext, ControlSyncMailbox, LiveControlSyncBackend,
         control_sync_loop, sync_placement_policy, sync_runtime_limits,
+        sync_topology_from_cluster_map,
     },
     epoch_watch_loop, heartbeat_loop,
 };
 use crate::lifecycle::{ilm_worker_loop, snapshot_worker_loop};
-use contracts::{
-    agent::AgentAdmin,
-    controller::{ControlDomainRevisions, DiscoverRequest},
-};
+use contracts::{agent::AgentAdmin, controller::ControlDomainRevisions};
 use gateway_kit::ShutdownSignal;
 use model::Result;
 use std::{sync::Arc, time::Duration};
 
 pub(super) struct InitialControllerSync {
-    pub(super) discover_revision: u64,
     pub(super) revs: ControlDomainRevisions,
     pub(super) init: ControlSyncInit,
     pub(super) applied: ControlDomainRevisions,
@@ -27,18 +24,12 @@ pub(super) struct InitialControllerSync {
 pub(super) fn perform_initial_controller_sync(
     ctx: &ControllerLoopContext<'_>,
 ) -> InitialControllerSync {
-    let (topology, discover_revision) = match ctx.controller.discover(&DiscoverRequest {
-        since_revision: 0,
-        wait_timeout_ms: 0,
-    }) {
-        Ok(reply) => {
-            ctx.tree_state.sync_from_agents(&reply.agents);
-            ctx.slab_plane
-                .sync_from_agents(&reply.agents, None, reply.revision);
-            (true, reply.revision)
-        }
-        Err(_) => (false, 0),
-    };
+    let topology = sync_topology_from_cluster_map(
+        &ctx.controller,
+        ctx.cluster_map,
+        ctx.tree_state,
+        ctx.slab_plane,
+    );
     let revs = if let Ok(status) = ctx.admin.status() {
         let req = ctx.admin.build_heartbeat_request(status);
         match ctx.controller.heartbeat(&req) {
@@ -76,7 +67,6 @@ pub(super) fn perform_initial_controller_sync(
         hooks: 0,
     };
     InitialControllerSync {
-        discover_revision,
         revs,
         init,
         applied,
@@ -108,6 +98,7 @@ pub(super) fn spawn_epoch_and_lifecycle_workers(ctx: &ControllerLoopContext<'_>)
         Ok(())
     })?;
     let epoch_ctrl = ctx.controller.clone();
+    let epoch_map = ctx.cluster_map.clone();
     let epoch_admin = ctx.admin.clone();
     let epoch_tree = ctx.tree_state.clone();
     let epoch_slab = ctx.slab_plane.clone();
@@ -115,6 +106,7 @@ pub(super) fn spawn_epoch_and_lifecycle_workers(ctx: &ControllerLoopContext<'_>)
     ctx.workers.spawn("gamja-agent-epoch", move |signal| {
         epoch_watch_loop(
             epoch_ctrl,
+            epoch_map,
             epoch_admin,
             epoch_tree,
             epoch_slab,
@@ -160,7 +152,7 @@ pub(super) fn spawn_control_sync_and_heartbeat_workers(
             slab_plane: ctx.slab_plane.clone(),
             quota: ctx.quota.clone(),
             shield: ctx.shield.clone(),
-            last_discover_revision: initial.discover_revision,
+            cluster_map: ctx.cluster_map.clone(),
         },
         mailbox: Arc::clone(&mailbox),
         initial_applied: initial.applied,

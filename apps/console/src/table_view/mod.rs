@@ -328,7 +328,7 @@ mod fanout_tests {
     use super::*;
     use contracts::{
         agent::NodeState,
-        controller::{AgentRecord, DiscoverReply, ReplicaGroupRecord},
+        controller::{AgentRecord, ReplicaGroupRecord},
         replication::{AuthorityTerm, ReplicaGroupId, ReplicaId, ReplicaRole},
         table::{
             AbortTransactReq, AckCdcReq, AttributeType, BatchGetReq, BatchGetResp, BatchWriteReq,
@@ -570,17 +570,23 @@ mod fanout_tests {
     }
 
     fn start_table_controller(
-        topology: DiscoverReply,
+        topology: (Vec<AgentRecord>, Vec<ReplicaGroupRecord>),
         tables: [DescribeTableReply; 2],
     ) -> Result<(ServerHandle, ControllerClient, Arc<AtomicUsize>)> {
-        let topology_body = serde_json::to_vec(&topology).unwrap();
         let discovery_calls = Arc::new(AtomicUsize::new(0));
         let calls = Arc::clone(&discovery_calls);
         let handler: Arc<ControllerHandler> = Arc::new(move |req| {
             let body = match req.path.as_str() {
-                "/v1/ctrl/discover" => {
+                "/v1/ctrl/watch-delta" => {
                     calls.fetch_add(1, Ordering::AcqRel);
-                    Some(topology_body.clone())
+                    let body = contracts::test_support::watch_delta_snapshot_body(
+                        &req.body,
+                        1,
+                        &topology.0,
+                        &topology.1,
+                    )
+                    .unwrap();
+                    return Box::pin(async move { ControllerHttpResponse::binary(200, body) });
                 }
                 "/v1/ctrl/tables/list" => {
                     let request: ListTablesRequest = serde_json::from_slice(&req.body).unwrap();
@@ -754,14 +760,7 @@ mod fanout_tests {
         };
         let platform_name = platform_schema.name.clone();
         let platform_id = platform_schema.id;
-        let topology = DiscoverReply {
-            revision: 1,
-            leader_id: ReplicaId([8; 16]),
-            leader_addr: String::new(),
-            controller_seeds: vec![],
-            agents: endpoints.iter().map(agent_record).collect(),
-            replica_groups: groups,
-        };
+        let topology = (endpoints.iter().map(agent_record).collect(), groups);
         let (_server, controller, discovery_calls) = start_table_controller(
             topology,
             [

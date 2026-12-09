@@ -247,11 +247,11 @@ pub(super) fn spawn_background_workers(
     })?;
 
     // Background 5s heartbeat thread + k=32 tree topology & quota sync when enrolled with gamja-controller.
-    if let Some(ctrl) = storage
-        .bootstrap_handle
-        .as_ref()
-        .and_then(|h| h.controller().cloned())
-    {
+    if let Some((ctrl, cluster_map)) = storage.bootstrap_handle.as_ref().and_then(|h| {
+        h.controller()
+            .cloned()
+            .map(|ctrl| (ctrl, h.cluster_map().clone()))
+    }) {
         let local_group_id = config
             .replication
             .as_ref()
@@ -263,11 +263,13 @@ pub(super) fn spawn_background_workers(
                 contracts::table::PartitionId(1),
                 local_group_id,
                 ctrl.clone(),
+                cluster_map.clone(),
                 Arc::clone(&storage.peer_pool),
             ));
         data.table_router.attach_gsi_router(gsi_router);
         spawn_controller_loops(ControllerLoopContext {
             controller: ctrl,
+            cluster_map: &cluster_map,
             admin: &repl_shield.admin,
             tree_state: &storage.tree_state,
             slab_plane: &storage.slab_plane,

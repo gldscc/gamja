@@ -2,7 +2,7 @@ use super::super::{
     admin::AgentAdminService, quota::AgentQuotaRuntime, shield::AgentShieldRuntime,
     slab::SlabPlane, tree::TreeSyncState,
 };
-use contracts::controller::{ControlDomainRevisions, DiscoverRequest};
+use contracts::controller::ControlDomainRevisions;
 use gateway_kit::{ShutdownSignal, WaitOutcome};
 use model::JitterSchedule;
 use std::{
@@ -12,7 +12,7 @@ use std::{
     },
     time::Duration,
 };
-use transport::ControllerClient;
+use transport::{ControllerClient, SharedClusterMap};
 
 /// Initial per-domain sync completion flags seeded from agent startup bootstrap.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -127,22 +127,17 @@ pub(super) struct LiveControlSyncBackend {
     pub(super) slab_plane: Arc<SlabPlane>,
     pub(super) quota: Arc<AgentQuotaRuntime>,
     pub(super) shield: Arc<AgentShieldRuntime>,
-    pub(super) last_discover_revision: u64,
+    pub(super) cluster_map: SharedClusterMap,
 }
 
 impl ControlSyncBackend for LiveControlSyncBackend {
     fn sync_topology(&mut self) -> bool {
-        let Ok(reply) = self.controller.discover(&DiscoverRequest {
-            since_revision: self.last_discover_revision,
-            wait_timeout_ms: 0,
-        }) else {
-            return false;
-        };
-        self.last_discover_revision = reply.revision;
-        self.tree_state.sync_from_agents(&reply.agents);
-        self.slab_plane
-            .sync_from_agents(&reply.agents, None, reply.revision);
-        true
+        sync_topology_from_cluster_map(
+            &self.controller,
+            &self.cluster_map,
+            &self.tree_state,
+            &self.slab_plane,
+        )
     }
 
     fn sync_limits(&mut self) -> bool {
@@ -160,6 +155,29 @@ impl ControlSyncBackend for LiveControlSyncBackend {
     fn sync_shield(&mut self) -> bool {
         self.shield.sync_from_controller(&self.controller)
     }
+}
+
+/// One non-blocking incremental `/v1/ctrl/watch-delta` sync of the shared [`SharedClusterMap`],
+/// then apply the locally materialized topology.
+pub(super) fn sync_topology_from_cluster_map(
+    controller: &ControllerClient,
+    cluster_map: &SharedClusterMap,
+    tree_state: &TreeSyncState,
+    slab_plane: &SlabPlane,
+) -> bool {
+    if cluster_map.sync(controller, 0).is_err() {
+        return false;
+    }
+    let Some(view) = cluster_map.snapshot() else {
+        return false;
+    };
+    tree_state.sync_from_agents(&view.agents);
+    slab_plane.sync_from_agents(
+        &view.agents,
+        Some(&view.unavailable_replicas),
+        view.revision,
+    );
+    true
 }
 
 pub(super) struct ControlSyncLoopContext<B: ControlSyncBackend> {

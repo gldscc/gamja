@@ -4,15 +4,19 @@
 //! discovery.
 
 mod config;
+mod delta_state;
 mod pinned_tls;
 mod pki_files;
 mod settings;
 mod strategy;
 
 #[cfg(test)]
+mod delta_state_tests;
+#[cfg(test)]
 mod tests;
 
 pub use config::{BootstrapConfig, BootstrapMode};
+pub use delta_state::{ClusterMapState, SharedClusterMap};
 pub use pinned_tls::{PinnedCaVerifier, parse_direct_agent_endpoint, pinned_tls_client_config};
 pub(crate) use pinned_tls::{parse_https_origin, pinned_https_post_json, resolve_first_addr};
 pub use pki_files::{PkiMaterial, write_pki_files_atomic};
@@ -21,7 +25,7 @@ pub use settings::BootstrapSettings;
 use crate::{AgentEndpoint, AgentPool, control::ControllerClient};
 use contracts::{
     agent::NodeState,
-    controller::{AgentRecord, DiscoverRequest, ReplicaGroupRecord},
+    controller::{AgentRecord, ReplicaGroupRecord},
     replication::ReplicaRole,
 };
 use model::{Error, Result};
@@ -72,6 +76,7 @@ pub struct BootstrapHandle {
     mode: ActiveBootstrapMode,
     agent_pool: AgentPool,
     controller: Option<ControllerClient>,
+    cluster_map: SharedClusterMap,
     pki: Option<Arc<RwLock<PkiMaterial>>>,
     dns_names: Vec<String>,
     ip_addrs: Vec<String>,
@@ -95,19 +100,21 @@ impl BootstrapHandle {
         self.pki.as_ref().map(|lock| lock.read().clone())
     }
 
-    /// Force an immediate discovery poll against `gamja-controller` and update `AgentPool`.
+    /// Process-wide incremental [`SharedClusterMap`] kept fresh by the discovery worker.
+    pub fn cluster_map(&self) -> &SharedClusterMap {
+        &self.cluster_map
+    }
+
+    /// Force an immediate non-blocking `/v1/ctrl/watch-delta` sync and update `AgentPool`.
     pub fn sync_discovery_now(&self) -> Result<u64> {
         let Some(ctrl) = &self.controller else {
             return Ok(self.agent_pool.revision());
         };
-        let reply = ctrl.discover(&DiscoverRequest {
-            since_revision: 0,
-            wait_timeout_ms: 0,
-        })?;
-        let endpoints = agents_to_endpoints_with_groups(&reply.agents, &reply.replica_groups);
-        self.agent_pool
-            .replace_endpoints(reply.revision, endpoints)?;
-        Ok(reply.revision)
+        self.cluster_map.sync(ctrl, 0)?;
+        self.cluster_map.read(|state| {
+            state.publish_to_pool(&self.agent_pool)?;
+            Ok(state.revision())
+        })
     }
 
     /// Force an immediate live mTLS certificate renewal, atomic disk write, and hot TLS reload.
@@ -222,16 +229,17 @@ fn sleep_interruptible(stop: &AtomicBool, total: Duration) {
 
 /// Convert controller `AgentRecord`s into deterministic [`AgentEndpoint`] entries for [`AgentPool`].
 pub fn agents_to_endpoints(agents: &[AgentRecord]) -> Vec<AgentEndpoint> {
-    agents_to_endpoints_with_groups(agents, &[])
+    agents_to_endpoints_with_groups(agents, std::iter::empty())
 }
 
 /// Convert controller `AgentRecord`s + authoritative `ReplicaGroupRecord`s into deterministic
 /// [`AgentEndpoint`] entries for [`AgentPool`], prioritizing the current group leader Primary
 /// and deprioritizing stale/fenced or sub-quorum fail-closed endpoints.
-pub fn agents_to_endpoints_with_groups(
-    agents: &[AgentRecord],
-    replica_groups: &[ReplicaGroupRecord],
+pub fn agents_to_endpoints_with_groups<'a>(
+    agents: impl IntoIterator<Item = &'a AgentRecord>,
+    replica_groups: impl IntoIterator<Item = &'a ReplicaGroupRecord>,
 ) -> Vec<AgentEndpoint> {
+    let agents = agents.into_iter();
     let mut group_by_replica = HashMap::new();
     for group in replica_groups {
         for &member in &group.members {
@@ -240,7 +248,7 @@ pub fn agents_to_endpoints_with_groups(
         }
     }
 
-    let mut endpoints = Vec::with_capacity(agents.len());
+    let mut endpoints = Vec::with_capacity(agents.size_hint().0);
     for rec in agents {
         let addr = rec.rpc_addr.parse::<SocketAddr>().ok().or_else(|| {
             rec.rpc_addr

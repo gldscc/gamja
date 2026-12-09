@@ -25,6 +25,7 @@ transport = { path = "../../crates/transport" }
 zeroize.workspace = true
 
 [dev-dependencies]
+contracts = { path = "../../crates/contracts", features = ["test-support"] }
 http-body-util.workspace = true
 hyper-util = { workspace = true, features = ["tokio"] }
 tempfile.workspace = true

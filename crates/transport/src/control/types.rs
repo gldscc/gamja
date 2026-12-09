@@ -154,7 +154,8 @@ pub struct TreePositionRequest {
     pub node_id: Option<String>,
 }
 
-/// Reply containing deterministic `k = 32` tree routing and current `ClusterMapEpoch`.
+/// Diagnostic reply with deterministic `k = 32` tree routing. Agents compute `TreePosition`
+/// locally from their incremental `ClusterMapState`, so no full `ClusterMapEpoch` is embedded.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TreePositionReply {
@@ -163,7 +164,6 @@ pub struct TreePositionReply {
     pub cluster_size: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position: Option<contracts::controller::TreePosition>,
-    pub cluster_map_epoch: contracts::controller::ClusterMapEpoch,
 }
 
 /// Selector for `POST /v1/ctrl/placement-policy/get`.

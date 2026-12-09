@@ -8,13 +8,12 @@ use super::{base_cfg, sign_leaf, test_pki};
 use contracts::{
     ObjectPublication, ObjectService,
     containers::{Create, Directory, Kind as ContainerKind},
-    controller::{ControlDomainRevisions, DiscoverReply},
+    controller::ControlDomainRevisions,
     files::{
         EntryCondition, FileKind, FileSetAttributes, FilesError, FilesIoPort, FilesMetaPort,
         WriteGroupError, WriteOp,
     },
     ops::{QuotaRule, TenantQuota},
-    replication::ReplicaId,
 };
 use gamja_agent::AgentNode;
 use model::{ChunkId, DatasetId, Error, ObjectCondition, PublicationRequest, Result};
@@ -361,17 +360,10 @@ fn controller_quota_sync_updates_lifts_and_survives_transient_outage() -> Result
         Box::pin(async move {
             let rev = rev_h.load(Ordering::Acquire);
             match req.path.as_str() {
-                "/v1/ctrl/discover" => ControllerHttpResponse::json(
+                "/v1/ctrl/watch-delta" => ControllerHttpResponse::binary(
                     200,
-                    serde_json::to_vec(&DiscoverReply {
-                        revision: rev,
-                        leader_id: ReplicaId([1u8; 16]),
-                        leader_addr: "https://127.0.0.1:7443".into(),
-                        controller_seeds: vec![],
-                        agents: vec![],
-                        replica_groups: vec![],
-                    })
-                    .unwrap(),
+                    contracts::test_support::watch_delta_snapshot_body(&req.body, rev, &[], &[])
+                        .unwrap(),
                 ),
                 "/v1/ctrl/heartbeat" => ControllerHttpResponse::binary(
                     200,

@@ -75,14 +75,6 @@ fn controller_and_scale_dtos_validate_and_roundtrip() -> Result<()> {
         .validate()
         .is_err()
     );
-    assert!(
-        DiscoverRequest {
-            since_revision: 0,
-            wait_timeout_ms: MAX_DISCOVER_WAIT_MS + 1
-        }
-        .validate()
-        .is_err()
-    );
 
     let mut pubkey = vec![0x04; P256_UNCOMPRESSED_PUBKEY_LEN];
     let mut enroll = EnrollRequest {

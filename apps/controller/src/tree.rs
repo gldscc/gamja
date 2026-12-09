@@ -97,7 +97,6 @@ pub(crate) fn handle_tree_position(
         revision: cluster_map_epoch.revision,
         cluster_size: live_nodes.len(),
         position,
-        cluster_map_epoch,
     })
 }
 

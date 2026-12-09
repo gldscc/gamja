@@ -1408,7 +1408,7 @@ fn pooled_table_client_refreshes_topology_on_demand_for_unknown_group_id() -> Re
     use crate::{ControllerHandler, ControllerHttpResponse, start_controller_tls};
     use contracts::{
         agent::NodeState,
-        controller::{AgentRecord, DiscoverReply, ReplicaGroupRecord},
+        controller::{AgentRecord, ReplicaGroupRecord},
         replication::{AuthorityTerm, ReplicaId, ReplicaRole},
     };
 
@@ -1480,7 +1480,7 @@ fn pooled_table_client_refreshes_topology_on_demand_for_unknown_group_id() -> Re
         sub_quorum_fail_closed: false,
     };
 
-    // Mock controller returns both groups on /v1/ctrl/discover (revision 2).
+    // Mock controller returns both groups on /v1/ctrl/watch-delta (revision 2).
     let discover_calls = Arc::new(AtomicUsize::new(0));
     let discover_calls_h = Arc::clone(&discover_calls);
     let addr_a_str = srv_a.address().to_string();
@@ -1494,14 +1494,12 @@ fn pooled_table_client_refreshes_topology_on_demand_for_unknown_group_id() -> Re
         let g1 = g1_h.clone();
         let g2 = g2_h.clone();
         Box::pin(async move {
-            if req.path == "/v1/ctrl/discover" {
+            if req.path == "/v1/ctrl/watch-delta" {
                 calls.fetch_add(1, Ordering::AcqRel);
-                let reply = DiscoverReply {
-                    revision: 2,
-                    leader_id: rep_a,
-                    leader_addr: "https://127.0.0.1:7443".into(),
-                    controller_seeds: vec![],
-                    agents: vec![
+                let reply = contracts::test_support::watch_delta_snapshot_body(
+                    &req.body,
+                    2,
+                    &[
                         AgentRecord {
                             replica_id: rep_a,
                             node_id: "agent-a".into(),
@@ -1537,9 +1535,10 @@ fn pooled_table_client_refreshes_topology_on_demand_for_unknown_group_id() -> Re
                             primary_affinity: None,
                         },
                     ],
-                    replica_groups: vec![g1, g2],
-                };
-                return ControllerHttpResponse::json(200, serde_json::to_vec(&reply).unwrap());
+                    &[g1, g2],
+                )
+                .unwrap();
+                return ControllerHttpResponse::binary(200, reply);
             }
             ControllerHttpResponse::json(
                 404,

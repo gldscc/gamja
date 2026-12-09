@@ -1,11 +1,11 @@
 use super::common::{
     build_single_node_cluster, build_three_node_cluster, de, enroll_peer, group_id, mk_admin,
     mk_agent_record, mk_group, rep_u16, replica_id, sample_agent_status, sample_heartbeat,
-    start_three_nodes, wait_for_leader, watch_req,
+    start_three_nodes, topology, wait_for_leader, watch_req,
 };
 use contracts::{
     agent::{MaintenanceKind, NodeState},
-    controller::{AggregatedLivenessReport, DiscoverRequest, PeerRole, compute_tree_position},
+    controller::{AggregatedLivenessReport, PeerRole, compute_tree_position},
     replication::{AuthorityTerm, ErasurePolicy, ErasureScheme, ReplicaRole},
 };
 use gamja_controller::{
@@ -522,7 +522,7 @@ fn watch_delta_tree_liveness_gray_failure_brake_and_220_agent_heartbeat_storm() 
                 && lr.revision == rev0
         );
     }
-    let disc = admin.discover(&DiscoverRequest::default())?;
+    let disc = topology(&admin)?;
     let le = disc
         .agents
         .iter()

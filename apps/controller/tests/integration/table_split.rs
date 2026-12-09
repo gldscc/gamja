@@ -4,7 +4,7 @@ use super::common::{
 };
 use contracts::{
     agent::NodeState,
-    controller::{DiscoverRequest, PeerRole},
+    controller::{PeerRole, WatchTopologyDeltaRequest},
     replication::{ReplicaId, ReplicaRole},
     table::*,
 };
@@ -452,9 +452,11 @@ fn table_crud_online_partition_split_rollback_compaction_and_delete() -> Result<
     dst_m.0.lock().fail_on_seal = false;
     let (rev0, wcli) = (node.store().raft_meta().revision, mk_admin(seeds, &init)?);
     let watcher = thread::spawn(move || {
-        wcli.discover(&DiscoverRequest {
+        wcli.watch_topology_delta(&WatchTopologyDeltaRequest {
             since_revision: rev0,
             wait_timeout_ms: 5_000,
+            max_delta_entries: None,
+            snapshot_cursor: None,
         })
     });
     let split = admin.split_partition(&sreq(None))?;

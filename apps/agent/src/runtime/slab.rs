@@ -684,7 +684,7 @@ mod tests {
             assert!(dead.capacity_bytes >= 64 << 20);
         }
 
-        // 2. Stale lower-revision DiscoverReply (`unavailable = None`, rev=9 < 10) MUST be ignored
+        // 2. Stale lower-revision topology sync (`unavailable = None`, rev=9 < 10) MUST be ignored
         //    and preserve `dead_id.unhealthy = true`.
         plane.sync_from_agents(&agents, None, 9);
         assert_eq!(
@@ -708,7 +708,7 @@ mod tests {
             replication::slab::ErasureProfile::RS_1_1
         );
 
-        // 4. Newer-revision DiscoverReply (`unavailable = None`, rev=11 > 10) reporting
+        // 4. Newer-revision topology sync (`unavailable = None`, rev=11 > 10) reporting
         //    `NodeState::Active` clears `last_unavailable` and restores RS(2,1).
         plane.sync_from_agents(&agents, None, 11);
         assert_eq!(

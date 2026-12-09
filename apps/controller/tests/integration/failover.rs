@@ -1,10 +1,10 @@
 use super::common::{
     EnrolledMockAgent, MockAgentAdmin, audit_verified, build_single_node_cluster, group_id,
-    mk_admin, replica_id, watch_req,
+    mk_admin, replica_id, topology, watch_req,
 };
 use contracts::{
     agent::{AgentAdmin, NodeState, PromoteTermRequest},
-    controller::{DiscoverRequest, ForceRecoverRequest},
+    controller::ForceRecoverRequest,
     replication::{AuthorityTerm, ReplicaGroupId, ReplicaRole},
 };
 use gamja_controller::ControllerNode;
@@ -133,7 +133,7 @@ fn auto_failover_promotes_highest_log_survivor_and_env_overrides_validate() -> R
     })?;
     let (snap2, disc, audit) = (
         admin.cluster_snapshot()?,
-        admin.discover(&DiscoverRequest::default())?,
+        topology(&admin)?,
         audit_verified(&admin)?,
     );
     let eps = agents_to_endpoints_with_groups(&disc.agents, &disc.replica_groups);
@@ -198,10 +198,7 @@ fn controller_subquorum_fail_closed_blocks_promotion_and_force_recover_breaks_gl
         let _ = ag[2].heartbeat();
         thread::sleep(Duration::from_millis(150));
     }
-    let (snap, disc) = (
-        admin.cluster_snapshot()?,
-        admin.discover(&DiscoverRequest::default())?,
-    );
+    let (snap, disc) = (admin.cluster_snapshot()?, topology(&admin)?);
     assert!(
         adv0 >= 1
             && count_adv()? == adv0

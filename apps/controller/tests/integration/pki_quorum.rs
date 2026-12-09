@@ -2,12 +2,12 @@
 use super::common::{
     MockAgentAdmin, audit_verified, build_single_node_cluster, build_three_node_cluster, de,
     enroll_peer, group_id, http_get_plain, mk_admin, mk_agent_record, mk_group, rep_u16,
-    replica_id, sample_agent_status, sample_heartbeat, start_three_nodes, wait_for_leader,
-    watch_req,
+    replica_id, sample_agent_status, sample_heartbeat, start_three_nodes, topology,
+    wait_for_leader, watch_req,
 };
 use contracts::{
     agent::{AgentAdmin, NodeState},
-    controller::{AdminOpKind, AdminOpRequest, DiscoverRequest, JoinTokenSpec, PeerRole},
+    controller::{AdminOpKind, AdminOpRequest, JoinTokenSpec, PeerRole},
     replication::{ErasureScheme, ReplicaRole},
     table::{PartitionDirectorySnapshot, TableId, TableSchema},
 };
@@ -358,7 +358,7 @@ fn three_node_group_commit_follower_reads_failover_under_3s_and_two_down_fails_c
     let ec = fcli.get_erasure_status()?;
     assert!(
         !nodes[fol].as_ref().unwrap().is_leader()
-            && fcli.discover(&DiscoverRequest::default())?.agents.len() == n
+            && topology(&fcli)?.agents.len() == n
             && fcli
                 .watch_topology_delta(&watch_req(0))?
                 .full_snapshot
@@ -446,8 +446,7 @@ fn three_node_group_commit_follower_reads_failover_under_3s_and_two_down_fails_c
     assert!(
         e2.serial > e1.serial
             && e2.ca_cert_pem == e1.ca_cert_pem
-            && admin
-                .discover(&DiscoverRequest::default())?
+            && topology(&admin)?
                 .agents
                 .iter()
                 .any(|a| a.node_id == "agent-ha-1")

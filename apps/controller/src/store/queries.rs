@@ -518,6 +518,19 @@ impl ControllerStore {
             }
 
             if !exceeded_single_entry {
+                // A coalesced window may fence then recover (or remove) a replica; keep only
+                // replicas whose final coalesced record is still unavailable so the delta never
+                // contradicts its own `upserted_agents` / `removed_agents`.
+                unavailable_replicas.retain(|rid| {
+                    !removed_agents.contains(rid)
+                        && upserted_agents
+                            .get(rid)
+                            .map(|a| a.node_state)
+                            .or_else(|| merged_map.get(rid).map(|a| a.node_state))
+                            .is_some_and(|state| {
+                                matches!(state, NodeState::Fenced | NodeState::Maintenance)
+                            })
+                });
                 let mut delta = TopologyDelta {
                     from_revision: since_revision,
                     to_revision,
@@ -705,5 +718,93 @@ mod tests {
         assert_eq!(page.first().unwrap().id, TableId(1));
         assert_eq!(page.last().unwrap().id, TableId(256));
         assert!(has_more);
+    }
+
+    fn agent_rec(
+        n: u8,
+        node_state: contracts::agent::NodeState,
+    ) -> contracts::controller::AgentRecord {
+        contracts::controller::AgentRecord {
+            replica_id: ReplicaId([n; 16]),
+            node_id: format!("agent-{n}"),
+            pool_id: "01".repeat(16),
+            rack: "rack-1".into(),
+            rpc_addr: format!("127.0.0.1:{}", 7000 + u16::from(n)),
+            metrics_addr: None,
+            role: contracts::replication::ReplicaRole::Follower,
+            node_state,
+            last_heartbeat_ms: 1_000,
+            last_status: None,
+            zone: None,
+            media_class: None,
+            tier_role: None,
+            labels: Default::default(),
+            primary_affinity: None,
+        }
+    }
+
+    #[test]
+    fn coalesced_delta_omits_recovered_and_removed_unavailable_replicas() {
+        use contracts::{agent::NodeState, controller::TopologyDelta};
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            ControllerStore::open(dir.path(), ReplicaGroupId([1; 16]), ReplicaId([1; 16])).unwrap();
+        let mut snapshot = ControllerReadSnapshot::default();
+        snapshot.topology.meta.revision = 4;
+        snapshot.topology.meta.cluster_epoch = 1;
+        let ring = |from, to, upserted, removed, unavailable| {
+            Arc::new(TopologyDelta {
+                from_revision: from,
+                to_revision: to,
+                epoch: 1,
+                upserted_agents: upserted,
+                removed_agents: removed,
+                unavailable_replicas: unavailable,
+                ..TopologyDelta::default()
+            })
+        };
+        // rev 1->2: fence agents 2, 3 and 4; rev 2->3: agent 2 recovers; rev 3->4: agent 3 removed.
+        let entries = &mut snapshot.topology.delta_ring.entries;
+        entries.insert(
+            2,
+            ring(
+                1,
+                2,
+                vec![
+                    agent_rec(2, NodeState::Fenced),
+                    agent_rec(3, NodeState::Fenced),
+                    agent_rec(4, NodeState::Maintenance),
+                ],
+                vec![],
+                vec![ReplicaId([2; 16]), ReplicaId([3; 16]), ReplicaId([4; 16])],
+            ),
+        );
+        entries.insert(
+            3,
+            ring(2, 3, vec![agent_rec(2, NodeState::Active)], vec![], vec![]),
+        );
+        entries.insert(4, ring(3, 4, vec![], vec![ReplicaId([3; 16])], vec![]));
+        store.snapshot.store(Arc::new(snapshot));
+
+        let merged = || {
+            vec![
+                Arc::new(agent_rec(0, NodeState::Active)),
+                Arc::new(agent_rec(2, NodeState::Active)),
+                Arc::new(agent_rec(4, NodeState::Maintenance)),
+            ]
+        };
+        let (rev, _, delta, full) = store.watch_topology_delta(1, None, |_| merged());
+        assert_eq!(rev, 4);
+        assert!(full.is_none());
+        let delta = delta.unwrap();
+        assert_eq!(delta.removed_agents, vec![ReplicaId([3; 16])]);
+        assert_eq!(delta.unavailable_replicas, vec![ReplicaId([4; 16])]);
+        delta.validate().unwrap();
+
+        let (_, _, _, full) = store.watch_topology_delta(0, None, |_| merged());
+        assert_eq!(
+            full.unwrap().unavailable_replicas,
+            delta.unavailable_replicas
+        );
     }
 }

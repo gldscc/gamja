@@ -1183,7 +1183,7 @@ mod tests {
     fn create_table_refreshes_agent_pool_group_leaders_before_immediate_put_item() {
         use contracts::{
             agent::NodeState,
-            controller::{AgentRecord, DiscoverReply, ReplicaGroupRecord},
+            controller::{AgentRecord, ReplicaGroupRecord},
             replication::{AuthorityTerm, ReplicaGroupId, ReplicaId, ReplicaRole},
             table::{PutItemReq, PutItemResp, ReturnValues, TablePort},
         };
@@ -1322,53 +1322,54 @@ mod tests {
                         };
                         ControllerHttpResponse::json(200, serde_json::to_vec(&reply).unwrap())
                     }
-                    "/v1/ctrl/discover" => {
+                    "/v1/ctrl/watch-delta" => {
                         discover.fetch_add(1, Ordering::AcqRel);
                         let has_g2 = created.load(Ordering::Acquire);
-                        let reply = DiscoverReply {
-                            revision: if has_g2 { 2 } else { 1 },
-                            leader_id: rep_a,
-                            leader_addr: "https://127.0.0.1:7443".into(),
-                            controller_seeds: vec![],
-                            agents: vec![
-                                AgentRecord {
-                                    replica_id: rep_a,
-                                    node_id: "agent-a".into(),
-                                    pool_id: "01".repeat(16),
-                                    rack: "rack-1".into(),
-                                    rpc_addr: addr_a,
-                                    metrics_addr: None,
-                                    role: ReplicaRole::Primary,
-                                    node_state: NodeState::Active,
-                                    last_heartbeat_ms: 1000,
-                                    last_status: None,
-                                    zone: None,
-                                    media_class: None,
-                                    tier_role: None,
-                                    labels: Default::default(),
-                                    primary_affinity: None,
-                                },
-                                AgentRecord {
-                                    replica_id: rep_b,
-                                    node_id: "agent-b".into(),
-                                    pool_id: "01".repeat(16),
-                                    rack: "rack-2".into(),
-                                    rpc_addr: addr_b,
-                                    metrics_addr: None,
-                                    role: ReplicaRole::Follower,
-                                    node_state: NodeState::Active,
-                                    last_heartbeat_ms: 1000,
-                                    last_status: None,
-                                    zone: None,
-                                    media_class: None,
-                                    tier_role: None,
-                                    labels: Default::default(),
-                                    primary_affinity: None,
-                                },
-                            ],
-                            replica_groups: if has_g2 { vec![g1, g2] } else { vec![g1] },
-                        };
-                        ControllerHttpResponse::json(200, serde_json::to_vec(&reply).unwrap())
+                        let groups = if has_g2 { vec![g1, g2] } else { vec![g1] };
+                        let agents = [
+                            AgentRecord {
+                                replica_id: rep_a,
+                                node_id: "agent-a".into(),
+                                pool_id: "01".repeat(16),
+                                rack: "rack-1".into(),
+                                rpc_addr: addr_a,
+                                metrics_addr: None,
+                                role: ReplicaRole::Primary,
+                                node_state: NodeState::Active,
+                                last_heartbeat_ms: 1000,
+                                last_status: None,
+                                zone: None,
+                                media_class: None,
+                                tier_role: None,
+                                labels: Default::default(),
+                                primary_affinity: None,
+                            },
+                            AgentRecord {
+                                replica_id: rep_b,
+                                node_id: "agent-b".into(),
+                                pool_id: "01".repeat(16),
+                                rack: "rack-2".into(),
+                                rpc_addr: addr_b,
+                                metrics_addr: None,
+                                role: ReplicaRole::Follower,
+                                node_state: NodeState::Active,
+                                last_heartbeat_ms: 1000,
+                                last_status: None,
+                                zone: None,
+                                media_class: None,
+                                tier_role: None,
+                                labels: Default::default(),
+                                primary_affinity: None,
+                            },
+                        ];
+                        let body = contracts::test_support::watch_delta_snapshot_body(
+                            &req.body,
+                            if has_g2 { 2 } else { 1 },
+                            &agents,
+                            &groups,
+                        )
+                        .unwrap();
+                        ControllerHttpResponse::binary(200, body)
                     }
                     _ => ControllerHttpResponse::json(404, b"{}".to_vec()),
                 }
