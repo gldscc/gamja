@@ -10,6 +10,7 @@ mod store;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use store::PendingShardDeleteKey;
 pub use store::ReplState;
 
 use contracts::{

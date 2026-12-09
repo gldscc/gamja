@@ -39,6 +39,8 @@ mod behavior_tests;
 mod election_tests;
 #[cfg(test)]
 mod log_archive_tests;
+#[cfg(all(test, feature = "tier2-slab"))]
+mod orphan_gc_tests;
 #[cfg(test)]
 pub(crate) mod test_support;
 
