@@ -288,10 +288,13 @@ fn client_for_key_falls_back_when_group_client_unavailable() -> Result<()> {
 
     // Fixture 1: Multi-partition directory where the target partition's group is unmapped,
     // while partition 0 is on a distinct available group (g1 != pool primary g0).
-    // Path exercised: client_for_key -> d.locate("m") -> Partition 2 (missing_group) ->
-    // pool.table_client_for_group(missing_group) -> AgentPool::group_endpoint falls back to
-    // the pool primary (g0). Because partition 0 is on g1, observing g0 proves the fallback
-    // came from AgentPool::group_endpoint rather than primary_table_client via partition 0.
+    // Path exercised: AgentPool::group_endpoint fails closed for unmapped missing_group
+    // (never silently misrouting to pool primary g0), so client_for_key falls through to
+    // primary_table_client(pool, Some(&dir_unmapped_target)) which resolves partition 0 (g1).
+    assert!(matches!(
+        pool.group_endpoint(missing_group),
+        Err(model::Error::ResourceExhausted(_))
+    ));
     let dir_unmapped_target = PartitionDirectorySnapshot {
         table_id: tid,
         epoch: 1,
@@ -330,7 +333,7 @@ fn client_for_key_falls_back_when_group_client_unavailable() -> Result<()> {
 
     let key_missing = str_key("m");
     let fallback_client = client_for_key(&pool, Some(&dir_unmapped_target), tid, &key_missing)?;
-    assert_eq!(routed_group(&fallback_client, tid, &key_missing), "g0");
+    assert_eq!(routed_group(&fallback_client, tid, &key_missing), "g1");
 
     // Fixture 2: Single-partition directory placed on g1 (non-primary).
     // Path exercised: d.partitions.len() <= 1 skips d.locate and enters

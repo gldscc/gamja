@@ -377,7 +377,25 @@ impl AgentPool {
         select_primary(&state.endpoints).cloned()
     }
 
-    /// Resolve the leader endpoint for `group_id` (falling back to primary endpoint if unmapped).
+    /// Resolve the ready leader endpoint for `group_id` if explicitly mapped in `group_leaders`.
+    /// Returns `None` when `group_id` is unmapped or its leader endpoint is not ready.
+    pub fn try_group_endpoint(&self, group_id: ReplicaGroupId) -> Option<AgentEndpoint> {
+        let state = self.inner.state.load();
+        let &leader = state.group_leaders.get(&group_id)?;
+        state
+            .endpoints
+            .iter()
+            .find(|ep| ep.replica_id == Some(leader) && ep.ready)
+            .cloned()
+    }
+
+    /// Resolve the leader endpoint for `group_id`.
+    ///
+    /// When no `ReplicaGroup` leader mappings have been published yet (`group_leaders` empty,
+    /// e.g. single-node direct mode or pre-group bootstrap), routes to the primary endpoint.
+    /// Once `group_leaders` is populated, fails closed with [`Error::ResourceExhausted`] when
+    /// `group_id` is unmapped or its leader is not ready — never silently misrouting to an
+    /// arbitrary primary agent.
     pub fn group_endpoint(&self, group_id: ReplicaGroupId) -> Result<AgentEndpoint> {
         let state = self.inner.state.load();
         if let Some(&leader) = state.group_leaders.get(&group_id)
@@ -388,7 +406,12 @@ impl AgentPool {
         {
             return Ok(ep.clone());
         }
-        select_primary(&state.endpoints).cloned()
+        if state.group_leaders.is_empty() {
+            return select_primary(&state.endpoints).cloned();
+        }
+        Err(Error::ResourceExhausted(
+            format!("replica group leader unavailable for group {group_id}").into(),
+        ))
     }
 
     /// Returns `true` when 2 or more healthy `ReplicaGroup` leaders are active.
