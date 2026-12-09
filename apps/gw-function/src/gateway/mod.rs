@@ -17,7 +17,7 @@ use function::{
 };
 use gateway_kit::sigv4::GatewaySigV4Authorizer;
 use gateway_kit::{
-    GatewayDrainSpec, bootstrap_gateway_async, drain_async_gateway, open_gateway_authority,
+    GatewayDrainSpec, bootstrap_gateway_mtls_async, drain_async_gateway, open_gateway_authority,
     remaining_drain, start_gateway_metrics,
 };
 use model::Result;
@@ -76,7 +76,7 @@ impl FunctionGatewayNode {
         denied_read_paths.extend(config.config_dir.clone());
         denied_read_paths.extend(config.authz.bootstrap_file.clone());
         let wait_timeout = Duration::from_secs(config.agent_wait_seconds());
-        let bootstrap_handle = bootstrap_gateway_async(boot_cfg, wait_timeout).await?;
+        let (bootstrap_handle, tls) = bootstrap_gateway_mtls_async(boot_cfg, wait_timeout).await?;
 
         let pool = bootstrap_handle.agent_pool().clone();
 
@@ -188,6 +188,7 @@ impl FunctionGatewayNode {
         let task = tokio::spawn(async move {
             let res = serve_http(
                 listener,
+                tls,
                 listener_app,
                 max_conns,
                 req_timeout,

@@ -1,11 +1,12 @@
-//! HTTP/1.1 listener and bounded body collection for `:8086` AWS RDS Data API
+//! HTTP/2 + HTTP/1.1 cluster mTLS listener and bounded body collection for `:8086` AWS RDS Data API
 //! delegated to canonical [`gateway_kit::http`].
 
 use super::RdsDataApiApp;
 use bytes::{Buf, Bytes};
+use contracts::controller::PeerRole;
 use gateway_kit::http::{
-    BodyByteBudget, BodyCollectError, BudgetedBody, Http1ServerConfig,
-    collect_budgeted_body as kit_collect_budgeted_body, parse_content_length, serve_http1,
+    BodyByteBudget, BodyCollectError, BudgetedBody, ClusterTlsSlot, HttpServerConfig,
+    collect_budgeted_body as kit_collect_budgeted_body, parse_content_length, serve_api_http,
 };
 use http::{HeaderMap, HeaderValue, Response, StatusCode, header};
 use http_body_util::Full;
@@ -42,22 +43,22 @@ where
     kit_collect_budgeted_body(body, declared_len, max_bytes, budget, timeout).await
 }
 
-/// Serve `:8086` HTTP/1.1 RDS Data API connections until `stopping` fires.
+/// Serve `:8086` HTTP/2 + HTTP/1.1 RDS Data API connections (mTLS allowlist: `Edge`) until
+/// `stopping` fires; `:5432` pgwire is served separately.
 pub async fn serve_data_api(
     listener: TcpListener,
+    tls: Option<ClusterTlsSlot>,
     app: Arc<RdsDataApiApp>,
     max_connections: usize,
     header_timeout: Duration,
     drain_timeout: Duration,
     stopping: watch::Receiver<bool>,
 ) -> Result<()> {
-    serve_http1(
+    serve_api_http(
         listener,
-        Http1ServerConfig {
-            max_connections,
-            header_timeout,
-            drain_timeout,
-        },
+        tls,
+        HttpServerConfig::api(max_connections, header_timeout, drain_timeout)
+            .with_allowed_roles([PeerRole::Edge]),
         stopping,
         move |req, _peer| {
             let app = Arc::clone(&app);

@@ -223,6 +223,7 @@ impl Fixture {
         let (stop, stopping) = watch::channel(false);
         let task = tokio::spawn(serve_http(
             listener,
+            None,
             app,
             8,
             Duration::from_secs(5),

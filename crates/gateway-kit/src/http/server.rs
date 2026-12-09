@@ -29,7 +29,7 @@ enum ConnectionProtocol {
     /// Plaintext listener supporting HTTP/1.1 and prior-knowledge HTTP/2 (`h2c`),
     /// bounded by a pre-detection deadline.
     Auto,
-    /// Strictly HTTP/1.1 (used by `serve_http1`, `serve_http1_mtls`, TLS ALPN `http/1.1`,
+    /// Strictly HTTP/1.1 (used by `serve_http1`, TLS ALPN `http/1.1`,
     /// and TLS connections without ALPN).
     Http1Only,
     /// Strictly HTTP/2 (used by TLS ALPN `h2`), bounded by a preface startup deadline.
@@ -37,7 +37,7 @@ enum ConnectionProtocol {
     Http2Only,
 }
 
-/// Tuning parameters for legacy [`serve_http1`] and [`serve_http1_mtls`] entrypoints.
+/// Tuning parameters for the legacy plaintext [`serve_http1`] entrypoint.
 #[derive(Clone, Copy, Debug)]
 pub struct Http1ServerConfig {
     pub max_connections: usize,
@@ -394,9 +394,9 @@ where
 /// Pin the HTTP parser strictly to the negotiated TLS ALPN protocol, with an explicit
 /// RFC 9113 §3.3 HTTP/1.1 fallback when the client offers no ALPN.
 #[cfg(feature = "http-mtls")]
-fn select_tls_protocol(alpn: Option<&[u8]>, allow_http2: bool) -> Option<ConnectionProtocol> {
+fn select_tls_protocol(alpn: Option<&[u8]>) -> Option<ConnectionProtocol> {
     match alpn {
-        Some(b"h2") if allow_http2 => Some(ConnectionProtocol::Http2Only),
+        Some(b"h2") => Some(ConnectionProtocol::Http2Only),
         Some(b"http/1.1") | None => Some(ConnectionProtocol::Http1Only),
         Some(_) => None,
     }
@@ -407,7 +407,6 @@ async fn serve_http_mtls_inner<H, Fut, B>(
     listener: TcpListener,
     tls: Arc<arc_swap::ArcSwap<tokio_rustls::TlsAcceptor>>,
     config: HttpServerConfig,
-    allow_http2: bool,
     stopping: watch::Receiver<bool>,
     handler: H,
 ) -> Result<()>
@@ -442,8 +441,7 @@ where
                         }
                     }
                 };
-                let Some(protocol) =
-                    select_tls_protocol(tls_stream.get_ref().1.alpn_protocol(), allow_http2)
+                let Some(protocol) = select_tls_protocol(tls_stream.get_ref().1.alpn_protocol())
                 else {
                     return;
                 };
@@ -507,31 +505,5 @@ where
     B: Body<Data = Bytes> + Send + 'static,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
-    serve_http_mtls_inner(listener, tls, config, true, stopping, handler).await
-}
-
-/// Serve hardened HTTP/1.1-only connections over mTLS using [`Http1ServerConfig`].
-#[cfg(feature = "http-mtls")]
-pub async fn serve_http1_mtls<H, Fut, B>(
-    listener: TcpListener,
-    tls: Arc<arc_swap::ArcSwap<tokio_rustls::TlsAcceptor>>,
-    config: Http1ServerConfig,
-    stopping: watch::Receiver<bool>,
-    handler: H,
-) -> Result<()>
-where
-    H: Fn(Request<Incoming>, pki::PeerPrincipal, SocketAddr) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Response<B>> + Send + 'static,
-    B: Body<Data = Bytes> + Send + 'static,
-    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
-{
-    serve_http_mtls_inner(
-        listener,
-        tls,
-        HttpServerConfig::from_http1(config),
-        false,
-        stopping,
-        handler,
-    )
-    .await
+    serve_http_mtls_inner(listener, tls, config, stopping, handler).await
 }

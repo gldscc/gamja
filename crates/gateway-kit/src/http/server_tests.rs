@@ -516,7 +516,6 @@ mod mtls_alpn_and_deadline_tests {
 
     async fn start_counting_mtls(
         tls: Arc<ArcSwap<tokio_rustls::TlsAcceptor>>,
-        http1_only: bool,
     ) -> (
         SocketAddr,
         Arc<AtomicUsize>,
@@ -528,11 +527,6 @@ mod mtls_alpn_and_deadline_tests {
         let (stop_tx, stop_rx) = watch::channel(false);
         let hits = Arc::new(AtomicUsize::new(0));
         let hits_srv = Arc::clone(&hits);
-        let h1_cfg = Http1ServerConfig {
-            max_connections: 16,
-            header_timeout: Duration::from_secs(2),
-            drain_timeout: Duration::from_secs(1),
-        };
         let handle = tokio::spawn(async move {
             let handler = move |_req, _principal, _peer| {
                 let hits = Arc::clone(&hits_srv);
@@ -541,16 +535,10 @@ mod mtls_alpn_and_deadline_tests {
                     Response::new(Full::new(Bytes::from_static(b"ok")))
                 }
             };
-            if http1_only {
-                serve_http1_mtls(listener, tls, h1_cfg, stop_rx, handler)
-                    .await
-                    .unwrap();
-            } else {
-                let cfg = HttpServerConfig::api(16, Duration::from_secs(2), Duration::from_secs(1));
-                serve_http_mtls(listener, tls, cfg, stop_rx, handler)
-                    .await
-                    .unwrap();
-            }
+            let cfg = HttpServerConfig::api(16, Duration::from_secs(2), Duration::from_secs(1));
+            serve_http_mtls(listener, tls, cfg, stop_rx, handler)
+                .await
+                .unwrap();
         });
         (addr, hits, stop_tx, handle)
     }
@@ -563,7 +551,7 @@ mod mtls_alpn_and_deadline_tests {
         let (srv_cert, srv_key) = pki.issue(10, PeerRole::GatewayS3, "gw-s3-1");
         let (cli_cert, cli_key) = pki.issue(11, PeerRole::Edge, "edge-1");
         let tls = dual_alpn_tls(&pki, &srv_cert, &srv_key);
-        let (addr, hits, stop_tx, server) = start_counting_mtls(tls, false).await;
+        let (addr, hits, stop_tx, server) = start_counting_mtls(tls).await;
         let h1_get = b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
 
         let _ = pki
@@ -579,33 +567,6 @@ mod mtls_alpn_and_deadline_tests {
         assert_eq!(hits.load(Ordering::SeqCst), 0);
 
         let ok = pki.send(&cli_cert, &cli_key, addr, &[], h1_get).await;
-        assert!(String::from_utf8_lossy(&ok).starts_with("HTTP/1.1 200 OK"));
-        assert_eq!(hits.load(Ordering::SeqCst), 1);
-
-        let _ = stop_tx.send(true);
-        server.await.unwrap();
-    }
-
-    /// Finding 2 (`serve_http1_mtls`): Rejects ALPN `h2` fail-closed even with a dual-ALPN
-    /// acceptor and serves HTTP/1.1 (with `http/1.1` or absent ALPN).
-    #[tokio::test]
-    async fn serve_http1_mtls_rejects_h2_alpn_and_serves_http1() {
-        let pki = TestPki::new();
-        let (srv_cert, srv_key) = pki.issue(20, PeerRole::Autopilot, "autopilot-1");
-        let (cli_cert, cli_key) = pki.issue(21, PeerRole::Console, "console-1");
-        let tls = dual_alpn_tls(&pki, &srv_cert, &srv_key);
-        let (addr, hits, stop_tx, server) = start_counting_mtls(tls, true).await;
-        let h1_get = b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
-
-        let rejected = pki
-            .send(&cli_cert, &cli_key, addr, &[b"h2"], H2_PREFACE)
-            .await;
-        assert!(rejected.is_empty());
-        assert_eq!(hits.load(Ordering::SeqCst), 0);
-
-        let ok = pki
-            .send(&cli_cert, &cli_key, addr, &[b"http/1.1"], h1_get)
-            .await;
         assert!(String::from_utf8_lossy(&ok).starts_with("HTTP/1.1 200 OK"));
         assert_eq!(hits.load(Ordering::SeqCst), 1);
 

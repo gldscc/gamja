@@ -14,9 +14,8 @@ pub use backend::ControllerBackend;
 pub use config::AutopilotAppConfig;
 pub use service::{AskRequest, AutopilotService, SetModeRequest};
 
-use arc_swap::{ArcSwap, ArcSwapOption};
 use autopilot::PlatformTableAutopilotStore;
-use gateway_kit::{CliSpec, GatewayRuntime};
+use gateway_kit::{CliSpec, GatewayRuntime, http::ClusterTlsReloader};
 use model::{Error, Result};
 use server::{AutopilotHttpServer, start_api_server, start_ops_server};
 use std::{
@@ -29,8 +28,7 @@ use std::{
     time::Duration,
 };
 use subscriber::EventSubscriberHandle;
-use tokio_rustls::TlsAcceptor;
-use transport::{BootstrapHandle, MetricsServerHandle, bootstrap, bootstrap::TlsReloadCallback};
+use transport::{BootstrapHandle, MetricsServerHandle, bootstrap};
 
 static REPLICA_INSTANCE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -101,16 +99,8 @@ impl AutopilotNode {
         let boot_cfg = config.build_bootstrap_config()?;
         let wait_timeout = Duration::from_secs(config.base.agent_wait_seconds);
 
-        let tls_reload_target: Arc<ArcSwapOption<ArcSwap<TlsAcceptor>>> =
-            Arc::new(ArcSwapOption::empty());
-        let reload_ref = Arc::clone(&tls_reload_target);
-        let on_tls_reload: TlsReloadCallback = Arc::new(move |cert_pem, key_pem, ca_pem| {
-            let next = pki::tls::server_http11_mtls(cert_pem, key_pem, ca_pem)?;
-            if let Some(slot) = reload_ref.load().as_ref() {
-                slot.store(Arc::new(next));
-            }
-            Ok(())
-        });
+        let tls_reloader = ClusterTlsReloader::new();
+        let on_tls_reload = tls_reloader.callback();
 
         let handle = tokio::task::spawn_blocking(move || -> Result<BootstrapHandle> {
             let handle = bootstrap(boot_cfg, Some(on_tls_reload))?;
@@ -123,13 +113,9 @@ impl AutopilotNode {
         let controller = handle.controller().cloned().ok_or_else(|| {
             Error::backend_message("cluster bootstrap missing live controller client")
         })?;
-        let pki_mat = handle.pki().ok_or_else(|| {
+        let tls_slot = tls_reloader.install(&handle)?.ok_or_else(|| {
             Error::backend_message("cluster bootstrap missing mTLS PKI material for :8082 listener")
         })?;
-        let tls_acceptor =
-            pki::tls::server_http11_mtls(&pki_mat.cert_pem, &pki_mat.key_pem, &pki_mat.ca_pem)?;
-        let tls_slot = Arc::new(ArcSwap::from_pointee(tls_acceptor));
-        tls_reload_target.store(Some(Arc::clone(&tls_slot)));
 
         let platform_tables = handle.agent_pool().platform_tables();
         let drain_timeout = Duration::from_secs(config.base.drain_timeout_seconds);

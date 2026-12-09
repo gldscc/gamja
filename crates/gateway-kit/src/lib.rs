@@ -84,6 +84,8 @@ pub use defaults::{
     default_true, default_workers, loopback_addr, parse_bool_env, resolve_relative_path,
     split_csv_entries,
 };
+#[cfg(feature = "http-mtls")]
+pub use lifecycle::bootstrap_gateway_mtls_async;
 pub use lifecycle::{
     ExtraMetricsProvider, GatewayDrainSpec, bootstrap_gateway_async, bootstrap_gateway_sync,
     capture_error, drain_async_gateway, remaining_drain, shutdown_all, shutdown_runtime_async,

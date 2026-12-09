@@ -669,7 +669,7 @@ async fn a48_post_dispatch_write_timeout_and_worker_failure_return_500_never_thr
     register_test_creds(addr, ak, sk);
     let (tx, rx) = tokio::sync::watch::channel(false);
     let srv = tokio::spawn(async move {
-        serve_http(listener, app, 16, Duration::from_secs(5), rx)
+        serve_http(listener, None, app, 16, Duration::from_secs(5), rx)
             .await
             .unwrap();
     });

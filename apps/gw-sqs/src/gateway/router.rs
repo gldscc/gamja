@@ -11,6 +11,7 @@ use crate::{
 };
 use bytes::Bytes;
 use contracts::{
+    controller::PeerRole,
     iam_actions::sqs as iam,
     sqs::{
         SqsError, SqsPort, SqsResult, SqsRpcRequest, SqsRpcResponse, format_queue_arn,
@@ -18,7 +19,8 @@ use contracts::{
     },
 };
 use gateway_kit::http::{
-    BodyByteBudget, Http1ServerConfig, collect_budgeted_body, parse_content_length, serve_http1,
+    BodyByteBudget, ClusterTlsSlot, HttpServerConfig, collect_budgeted_body, parse_content_length,
+    serve_api_http,
 };
 use http::{Request, Response, StatusCode, header};
 use http_body_util::Full;
@@ -446,22 +448,21 @@ async fn execute_sqs(backend: &dyn SqsPort, req: SqsRpcRequest) -> SqsResult<Sqs
     })
 }
 
-/// Serve HTTP/1.1 connections until `stopping` fires, bounding shutdown drain by `drain_timeout`.
+/// Serve HTTP/2 + HTTP/1.1 (mTLS allowlist: `Edge`, `GatewayFunction`) until `stopping` fires.
 pub async fn serve_http(
     listener: TcpListener,
+    tls: Option<ClusterTlsSlot>,
     app: Arc<SqsGatewayApp>,
     max_connections: usize,
     header_timeout: Duration,
     drain_timeout: Duration,
     stopping: watch::Receiver<bool>,
 ) -> Result<()> {
-    serve_http1(
+    serve_api_http(
         listener,
-        Http1ServerConfig {
-            max_connections,
-            header_timeout,
-            drain_timeout,
-        },
+        tls,
+        HttpServerConfig::api(max_connections, header_timeout, drain_timeout)
+            .with_allowed_roles([PeerRole::Edge, PeerRole::GatewayFunction]),
         stopping,
         move |req, _peer| {
             let app = Arc::clone(&app);

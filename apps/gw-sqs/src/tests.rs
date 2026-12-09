@@ -740,6 +740,7 @@ async fn dual_wire_json_and_query_xml_conformance_over_http() {
     let (stop_tx, stop_rx) = watch::channel(false);
     let srv = tokio::spawn(serve_http(
         listener,
+        None,
         app,
         16,
         Duration::from_secs(5),
@@ -1096,6 +1097,7 @@ async fn pre_auth_slow_and_chunked_incomplete_bodies_timeout_and_release_resourc
     let (stop_tx, stop_rx) = watch::channel(false);
     let srv = tokio::spawn(serve_http(
         listener,
+        None,
         Arc::clone(&app),
         16,
         Duration::from_secs(5),
@@ -1168,6 +1170,7 @@ async fn pre_auth_max_size_body_succeeds_and_oversized_rejected_without_leaking_
     let (stop_tx, stop_rx) = watch::channel(false);
     let srv = tokio::spawn(serve_http(
         listener,
+        None,
         Arc::clone(&app),
         16,
         Duration::from_secs(5),
@@ -1253,6 +1256,7 @@ async fn concurrent_aggregate_body_budget_enforces_ceiling_across_cancel_and_tim
     let (stop_tx, stop_rx) = watch::channel(false);
     let srv = tokio::spawn(serve_http(
         listener,
+        None,
         Arc::clone(&app),
         16,
         Duration::from_secs(5),
@@ -1383,6 +1387,7 @@ async fn delete_message_batch_authorized_with_sqs_delete_message_only() {
     let (stop_tx, stop_rx) = watch::channel(false);
     let srv = tokio::spawn(serve_http(
         listener,
+        None,
         Arc::clone(&app),
         16,
         Duration::from_secs(5),

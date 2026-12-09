@@ -13,8 +13,9 @@ use crate::{
     vector::VectorGatewayBackend,
 };
 use bytes::{Buf, Bytes};
+use contracts::controller::PeerRole;
 use gateway_kit::{
-    http::{Http1ServerConfig, serve_http1},
+    http::{ClusterTlsSlot, HttpServerConfig, serve_api_http},
     security::FrontDoorTransport,
 };
 use http::{Request, Response, StatusCode, header};
@@ -322,9 +323,10 @@ fn json_ok_response(
 
 const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Serve HTTP/1.1 connections until `stopping` fires, draining active connections cleanly.
+/// Serve HTTP/2 + HTTP/1.1 (cluster mTLS when `tls` is set) until `stopping` fires.
 pub async fn serve_http(
     listener: TcpListener,
+    tls: Option<ClusterTlsSlot>,
     app: Arc<GatewayApp>,
     max_connections: usize,
     header_timeout: Duration,
@@ -332,6 +334,7 @@ pub async fn serve_http(
 ) -> Result<()> {
     serve_http_with_drain_timeout(
         listener,
+        tls,
         app,
         max_connections,
         header_timeout,
@@ -341,22 +344,21 @@ pub async fn serve_http(
     .await
 }
 
-/// Serve HTTP/1.1 connections until `stopping` fires, bounding shutdown drain by `drain_timeout`.
+/// Serve HTTP/2 + HTTP/1.1 (mTLS allowlist: `Edge`, `GatewayFunction`) until `stopping` fires.
 pub async fn serve_http_with_drain_timeout(
     listener: TcpListener,
+    tls: Option<ClusterTlsSlot>,
     app: Arc<GatewayApp>,
     max_connections: usize,
     header_timeout: Duration,
     drain_timeout: Duration,
     stopping: watch::Receiver<bool>,
 ) -> Result<()> {
-    serve_http1(
+    serve_api_http(
         listener,
-        Http1ServerConfig {
-            max_connections,
-            header_timeout,
-            drain_timeout,
-        },
+        tls,
+        HttpServerConfig::api(max_connections, header_timeout, drain_timeout)
+            .with_allowed_roles([PeerRole::Edge, PeerRole::GatewayFunction]),
         stopping,
         move |req, _peer| {
             let app = Arc::clone(&app);
@@ -397,6 +399,7 @@ mod tests {
         let (stop_tx, stop_rx) = watch::channel(false);
         let server = tokio::spawn(serve_http_with_drain_timeout(
             listener,
+            None,
             app,
             4,
             Duration::from_secs(30),
@@ -441,6 +444,7 @@ mod tests {
         let (stop_tx, stop_rx) = watch::channel(false);
         let server = tokio::spawn(serve_http_with_drain_timeout(
             listener,
+            None,
             app,
             4,
             Duration::from_secs(5),

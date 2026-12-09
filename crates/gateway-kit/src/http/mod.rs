@@ -3,6 +3,8 @@
 //! for stateless MSA gateways.
 
 mod budget;
+#[cfg(feature = "http-mtls")]
+mod cluster_tls;
 mod h2;
 mod server;
 
@@ -10,10 +12,12 @@ pub use budget::{
     BodyBudgetGuard, BodyByteBudget, BodyCollectError, BodyReadError, BudgetedBody,
     collect_budgeted_body, parse_content_length,
 };
-pub use h2::{Http2Tuning, build_http1_builder, build_http2_builder, normalize_h2_authority_host};
-pub use server::{Http1ServerConfig, HttpServerConfig, serve_http, serve_http1};
 #[cfg(feature = "http-mtls")]
-pub use server::{serve_http_mtls, serve_http1_mtls};
+pub use cluster_tls::{ClusterTlsReloader, ClusterTlsSlot, serve_api_http};
+pub use h2::{Http2Tuning, build_http1_builder, build_http2_builder, normalize_h2_authority_host};
+#[cfg(feature = "http-mtls")]
+pub use server::serve_http_mtls;
+pub use server::{Http1ServerConfig, HttpServerConfig, serve_http, serve_http1};
 
 #[cfg(test)]
 #[path = "../http_tests.rs"]

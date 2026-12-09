@@ -20,7 +20,15 @@ pub fn bootstrap_gateway_sync(
     boot_cfg: BootstrapConfig,
     wait_timeout: Duration,
 ) -> Result<BootstrapHandle> {
-    let handle = bootstrap(boot_cfg, None)?;
+    bootstrap_ready(boot_cfg, wait_timeout, None)
+}
+
+fn bootstrap_ready(
+    boot_cfg: BootstrapConfig,
+    wait_timeout: Duration,
+    on_tls_reload: Option<transport::TlsReloadCallback>,
+) -> Result<BootstrapHandle> {
+    let handle = bootstrap(boot_cfg, on_tls_reload)?;
     if handle.mode() == ActiveBootstrapMode::Cluster {
         handle.agent_pool().wait_ready(wait_timeout)?;
     }
@@ -35,6 +43,24 @@ pub async fn bootstrap_gateway_async(
     tokio::task::spawn_blocking(move || bootstrap_gateway_sync(boot_cfg, wait_timeout))
         .await
         .map_err(|_| Error::ResourceExhausted("bootstrap worker failed".into()))?
+}
+
+/// Bootstrap like [`bootstrap_gateway_async`] and build the hot-reloadable `h2` + `http/1.1`
+/// cluster mTLS listener slot (`None` when the active mode carries no cluster PKI).
+#[cfg(feature = "http-mtls")]
+pub async fn bootstrap_gateway_mtls_async(
+    boot_cfg: BootstrapConfig,
+    wait_timeout: Duration,
+) -> Result<(BootstrapHandle, Option<crate::http::ClusterTlsSlot>)> {
+    let reloader = crate::http::ClusterTlsReloader::new();
+    let on_tls_reload = reloader.callback();
+    let handle = tokio::task::spawn_blocking(move || {
+        bootstrap_ready(boot_cfg, wait_timeout, Some(on_tls_reload))
+    })
+    .await
+    .map_err(|_| Error::ResourceExhausted("bootstrap worker failed".into()))??;
+    let tls = reloader.install(&handle)?;
+    Ok((handle, tls))
 }
 
 /// Optional callback supplying additional Prometheus/OpenMetrics lines appended to `/metrics`.
