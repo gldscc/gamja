@@ -205,6 +205,7 @@ impl Fixture {
                 extra_env: Vec::new(),
             },
             async_queue.clone(),
+            None,
         )
         .unwrap();
         let workers = AsyncWorkerPool::spawn(

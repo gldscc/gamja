@@ -115,6 +115,7 @@ impl FunctionGatewayNode {
                 denied_read_paths,
             },
             async_queue,
+            tls.clone(),
         )?;
         let verifier = GatewaySigV4Authorizer::new(
             config.region.clone(),

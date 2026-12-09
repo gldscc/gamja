@@ -9,24 +9,65 @@ use http::{
     HeaderMap, HeaderName, HeaderValue,
     header::{AUTHORIZATION, HOST},
 };
+use std::sync::Arc;
 use transport::http_client::{HttpClient, HttpRequest, ParsedUrl, parse_http_url};
+
+/// Outbound transport for one internal gateway origin: sends the already SigV4-signed request
+/// and returns the bounded response. The gateway binary composes the concrete transport
+/// (cluster mTLS for mTLS listeners, [`HttpClient`] for plaintext in-cluster listeners).
+#[async_trait]
+pub trait InternalGatewayTransport: Send + Sync {
+    async fn send(&self, req: HttpRequest) -> FunctionResult<InternalCallResponse>;
+}
+
+#[async_trait]
+impl InternalGatewayTransport for HttpClient {
+    async fn send(&self, req: HttpRequest) -> FunctionResult<InternalCallResponse> {
+        let response = HttpClient::send(self, req)
+            .await
+            .map_err(|e| FunctionError::Service(format!("internal gateway request failed: {e}")))?;
+        Ok(InternalCallResponse {
+            status: response.status,
+            headers: response.headers,
+            body: response.body,
+        })
+    }
+}
+
+/// One configured internal gateway: its HTTP(S) origin and the transport that reaches it.
+pub struct InternalGatewayEndpoint {
+    pub origin: String,
+    pub transport: Arc<dyn InternalGatewayTransport>,
+}
+
+impl InternalGatewayEndpoint {
+    pub fn new(origin: impl Into<String>, transport: Arc<dyn InternalGatewayTransport>) -> Self {
+        Self {
+            origin: origin.into(),
+            transport,
+        }
+    }
+}
+
+struct Route {
+    target: ParsedUrl,
+    transport: Arc<dyn InternalGatewayTransport>,
+}
 
 pub struct HttpInternalPlatformBridge {
     region: String,
-    s3: Option<ParsedUrl>,
-    sqs: Option<ParsedUrl>,
-    table: Option<ParsedUrl>,
-    client: HttpClient,
+    s3: Option<Route>,
+    sqs: Option<Route>,
+    table: Option<Route>,
     max_response_bytes: usize,
 }
 
 impl HttpInternalPlatformBridge {
     pub fn new(
         region: String,
-        s3_endpoint: Option<String>,
-        sqs_endpoint: Option<String>,
-        table_endpoint: Option<String>,
-        client: HttpClient,
+        s3: Option<InternalGatewayEndpoint>,
+        sqs: Option<InternalGatewayEndpoint>,
+        table: Option<InternalGatewayEndpoint>,
         max_response_bytes: usize,
     ) -> FunctionResult<Self> {
         if max_response_bytes == 0 {
@@ -36,15 +77,14 @@ impl HttpInternalPlatformBridge {
         }
         Ok(Self {
             region,
-            s3: endpoint(s3_endpoint)?,
-            sqs: endpoint(sqs_endpoint)?,
-            table: endpoint(table_endpoint)?,
-            client,
+            s3: route(s3)?,
+            sqs: route(sqs)?,
+            table: route(table)?,
             max_response_bytes,
         })
     }
 
-    fn endpoint(&self, service: InternalService) -> FunctionResult<&ParsedUrl> {
+    fn endpoint(&self, service: InternalService) -> FunctionResult<&Route> {
         match service {
             InternalService::S3 => &self.s3,
             InternalService::Sqs => &self.sqs,
@@ -60,8 +100,15 @@ impl HttpInternalPlatformBridge {
     }
 }
 
-fn endpoint(raw: Option<String>) -> FunctionResult<Option<ParsedUrl>> {
-    raw.as_deref().map(parse_internal_endpoint).transpose()
+fn route(endpoint: Option<InternalGatewayEndpoint>) -> FunctionResult<Option<Route>> {
+    endpoint
+        .map(|e| {
+            Ok(Route {
+                target: parse_internal_endpoint(&e.origin)?,
+                transport: e.transport,
+            })
+        })
+        .transpose()
 }
 
 pub fn parse_internal_endpoint(url: &str) -> FunctionResult<ParsedUrl> {
@@ -143,7 +190,8 @@ fn sanitize(headers: &mut HeaderMap) {
 impl InternalPlatformBridge for HttpInternalPlatformBridge {
     async fn call(&self, req: InternalCallRequest) -> FunctionResult<InternalCallResponse> {
         validate_target(&req.path, &req.query)?;
-        let target = self.endpoint(req.service)?;
+        let route = self.endpoint(req.service)?;
+        let target = &route.target;
         if req.timeout.is_zero() {
             return Err(FunctionError::invalid("internal gateway deadline elapsed"));
         }
@@ -187,8 +235,8 @@ impl InternalPlatformBridge for HttpInternalPlatformBridge {
                 })?,
             );
         }
-        let response = self
-            .client
+        route
+            .transport
             .send(HttpRequest {
                 method: req.method,
                 url,
@@ -198,11 +246,5 @@ impl InternalPlatformBridge for HttpInternalPlatformBridge {
                 max_response_bytes: Some(self.max_response_bytes),
             })
             .await
-            .map_err(|e| FunctionError::Service(format!("internal gateway request failed: {e}")))?;
-        Ok(InternalCallResponse {
-            status: response.status,
-            headers: response.headers,
-            body: response.body,
-        })
     }
 }

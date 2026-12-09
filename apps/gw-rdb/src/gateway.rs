@@ -106,12 +106,8 @@ impl RdbGatewayNode {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|url| {
-                HttpSecretsManagerResolver::new(
-                    url,
-                    &config.region,
-                    config.auth.allow_insecure_loopback,
-                )
-                .map(|r| Arc::new(r) as Arc<dyn SecretResolver>)
+                HttpSecretsManagerResolver::new(url, &config.region, data_tls.clone())
+                    .map(|r| Arc::new(r) as Arc<dyn SecretResolver>)
             })
             .transpose()?;
         let tx_token_key = authority.derive_domain_key(TX_TOKEN_DOMAIN);
