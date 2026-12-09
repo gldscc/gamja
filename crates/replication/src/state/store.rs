@@ -2,8 +2,8 @@
 //! deletions.
 
 use super::{
-    MAX_PENDING_DELETE_SCAN_LIMIT, META_KEY, PENDING_SHARD_DELETE_PREFIX, PendingShardDelete,
-    ReplMeta, StoredPendingShardDelete,
+    MAX_PENDING_DELETE_SCAN_LIMIT, META_KEY, PENDING_SHARD_DELETE_PREFIX,
+    PENDING_SHARD_DELETE_PREFIX_END, PendingShardDelete, ReplMeta, StoredPendingShardDelete,
     codec::{
         decode_meta, decode_pending_delete, decode_pending_delete_key, encode_meta,
         encode_pending_delete, pending_delete_key,
@@ -59,6 +59,9 @@ pub(crate) struct PendingDeletePage {
     pub(crate) entries: Vec<(PendingShardDelete, u64)>,
     pub(crate) pass_tail: Option<PendingShardDeleteKey>,
     pub(crate) reached_pass_end: bool,
+    /// Actual store rows visited to build this page and (when requested) capture `pass_tail`.
+    #[cfg(test)]
+    pub(crate) rows_visited: usize,
 }
 
 /// Durable Tier 1 metadata and pending slab shard deletion queue backed by `volume::Store`.
@@ -304,6 +307,8 @@ impl ReplState {
                 entries: Vec::new(),
                 pass_tail: until,
                 reached_pass_end: false,
+                #[cfg(test)]
+                rows_visited: 0,
             });
         }
         if let (Some(a), Some(u)) = (after, until)
@@ -313,10 +318,45 @@ impl ReplState {
                 entries: Vec::new(),
                 pass_tail: Some(u),
                 reached_pass_end: true,
+                #[cfg(test)]
+                rows_visited: 0,
             });
         }
         let capped = limit.min(MAX_PENDING_DELETE_SCAN_LIMIT);
         let snap = self.store.snapshot()?;
+        #[cfg(test)]
+        let mut rows_visited = 0usize;
+        // When starting a new finite pass, capture the queue's current tail on this exact
+        // snapshot via one O(log N) reverse seek before consuming `snap` into `export`.
+        let captured_tail = if until.is_none() && capture_tail {
+            let tail_scan = snap.scan_reverse(Some(PENDING_SHARD_DELETE_PREFIX_END), 1)?;
+            #[cfg(test)]
+            if !tail_scan.entries.is_empty() {
+                rows_visited += 1;
+            }
+            match tail_scan.entries.first() {
+                Some((raw_key, _)) if raw_key.starts_with(PENDING_SHARD_DELETE_PREFIX) => {
+                    let (slab_id, shard_index, target_replica) =
+                        decode_pending_delete_key(raw_key)?;
+                    Some(PendingShardDeleteKey {
+                        slab_id,
+                        shard_index,
+                        target_replica,
+                    })
+                }
+                _ => {
+                    return Ok(PendingDeletePage {
+                        entries: Vec::new(),
+                        pass_tail: None,
+                        reached_pass_end: true,
+                        #[cfg(test)]
+                        rows_visited,
+                    });
+                }
+            }
+        } else {
+            None
+        };
         let after_key =
             after.map(|key| pending_delete_key(key.slab_id, key.shard_index, key.target_replica));
         let start = after_key
@@ -330,6 +370,10 @@ impl ReplState {
                 reached_pass_end = true;
                 break;
             };
+            #[cfg(test)]
+            {
+                rows_visited += 1;
+            }
             if !row.key().starts_with(PENDING_SHARD_DELETE_PREFIX) {
                 reached_pass_end = true;
                 break;
@@ -367,19 +411,24 @@ impl ReplState {
                 } else {
                     match export.next_row()? {
                         None => reached_pass_end = true,
-                        Some(row) if !row.key().starts_with(PENDING_SHARD_DELETE_PREFIX) => {
-                            reached_pass_end = true;
-                        }
                         Some(row) => {
-                            let (slab_id, shard_index, target_replica) =
-                                decode_pending_delete_key(row.key())?;
-                            let next_key = PendingShardDeleteKey {
-                                slab_id,
-                                shard_index,
-                                target_replica,
-                            };
-                            if next_key > bound {
+                            #[cfg(test)]
+                            {
+                                rows_visited += 1;
+                            }
+                            if !row.key().starts_with(PENDING_SHARD_DELETE_PREFIX) {
                                 reached_pass_end = true;
+                            } else {
+                                let (slab_id, shard_index, target_replica) =
+                                    decode_pending_delete_key(row.key())?;
+                                let next_key = PendingShardDeleteKey {
+                                    slab_id,
+                                    shard_index,
+                                    target_replica,
+                                };
+                                if next_key > bound {
+                                    reached_pass_end = true;
+                                }
                             }
                         }
                     }
@@ -392,25 +441,18 @@ impl ReplState {
                     .last()
                     .map(|(entry, _)| PendingShardDeleteKey::from(*entry))
             } else {
-                let mut last_raw_key: Option<Vec<u8>> = None;
-                while let Some(row) = export.next_row()? {
-                    if !row.key().starts_with(PENDING_SHARD_DELETE_PREFIX) {
-                        break;
+                match (captured_tail, entries.last()) {
+                    (Some(tail), Some((last_entry, _)))
+                        if PendingShardDeleteKey::from(*last_entry) >= tail =>
+                    {
+                        reached_pass_end = true;
+                        Some(PendingShardDeleteKey::from(*last_entry))
                     }
-                    last_raw_key = Some(row.key().to_vec());
-                }
-                if let Some(raw) = last_raw_key {
-                    let (slab_id, shard_index, target_replica) = decode_pending_delete_key(&raw)?;
-                    Some(PendingShardDeleteKey {
-                        slab_id,
-                        shard_index,
-                        target_replica,
-                    })
-                } else {
-                    reached_pass_end = true;
-                    entries
-                        .last()
-                        .map(|(entry, _)| PendingShardDeleteKey::from(*entry))
+                    (Some(tail), _) => Some(tail),
+                    (None, last) => {
+                        reached_pass_end = true;
+                        last.map(|(entry, _)| PendingShardDeleteKey::from(*entry))
+                    }
                 }
             }
         } else {
@@ -421,6 +463,8 @@ impl ReplState {
             entries,
             pass_tail,
             reached_pass_end,
+            #[cfg(test)]
+            rows_visited,
         })
     }
 

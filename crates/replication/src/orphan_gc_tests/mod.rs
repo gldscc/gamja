@@ -1,86 +1,26 @@
+// Test-only fixtures loaded exclusively under `#[cfg(test)] mod orphan_gc_tests`.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
+mod harness;
+
+use self::harness::{
+    PendingDeleteReplOp, ReplicatedNode, cluster_targets, count_raw_pending_delete_kv_keys,
+    has_shard, open_cluster_transport,
+};
 use crate::{
-    BlockTransport, DEFAULT_ORPHAN_DELETE_GRACE_MS, ErasureProfile, OrphanReason, OrphanShardGc,
-    OrphanShardGcConfig, PENDING_SHARD_DELETE_PREFIX, PendingShardDelete, ReplState, SlabConfig,
-    SlabFabric,
+    DEFAULT_ORPHAN_DELETE_GRACE_MS, ElectionOutcome, ErasureProfile, OrphanReason, OrphanShardGc,
+    OrphanShardGcConfig, PendingShardDelete, QuorumConfig, ReplState, SlabConfig, SlabFabric,
+    run_election,
     slab::ShardTransport,
     state::MAX_PENDING_DELETE_SCAN_LIMIT,
-    test_support::{create_store, grp_id, make_target, pattern_bytes, rep_id},
+    test_support::{create_store, grp_id, pattern_bytes, rep_id},
 };
 use contracts::{
     replication::{AuthorityTerm, ReplicaId},
     slab::{SlabId, SlabPort},
 };
 use model::Result;
-use placement::replication::ReplicaTarget;
-use std::{path::Path, sync::Arc};
-use volume::{
-    Limits, Store,
-    block_container::{MIN_CONTAINER_CAPACITY, RingWal},
-};
-
-fn open_cluster_transport(
-    dir: &Path,
-    nodes: u8,
-) -> Result<(Arc<BlockTransport>, Vec<Arc<RingWal>>)> {
-    let local = Arc::new(BlockTransport::new());
-    let mut rings = Vec::with_capacity(usize::from(nodes));
-    for i in 1..=nodes {
-        let ring = local.open_or_format_disk(
-            rep_id(i),
-            dir.join(format!("disk-{i}.img")),
-            MIN_CONTAINER_CAPACITY,
-            format!("disk-{i}"),
-        )?;
-        rings.push(ring);
-    }
-    Ok((local, rings))
-}
-
-fn cluster_targets(nodes: u8) -> Vec<ReplicaTarget> {
-    (1..=nodes)
-        .map(|i| make_target(i, &format!("rack-{i}")))
-        .collect()
-}
-
-fn has_shard(tx: &BlockTransport, replica: ReplicaId, slab_id: SlabId, shard_index: u8) -> bool {
-    tx.list_local_shards().is_ok_and(|shards| {
-        shards
-            .iter()
-            .any(|s| s.replica == replica && s.slab_id == slab_id && s.shard_index == shard_index)
-    })
-}
-
-fn count_raw_pending_delete_kv_keys(store: &Store) -> Result<usize> {
-    let snap = store.snapshot()?;
-    let mut export = snap.export(Some(PENDING_SHARD_DELETE_PREFIX))?;
-    let mut count = 0usize;
-    while let Some(row) = export.next_row()? {
-        if !row.key().starts_with(PENDING_SHARD_DELETE_PREFIX) {
-            break;
-        }
-        count += 1;
-    }
-    Ok(count)
-}
-
-fn replicate_pending_delete_kv(src: &Store, dst: &Store) -> Result<()> {
-    let mut rows = Vec::new();
-    let snap = src.snapshot()?;
-    let mut export = snap.export(Some(PENDING_SHARD_DELETE_PREFIX))?;
-    while let Some(row) = export.next_row()? {
-        if !row.key().starts_with(PENDING_SHARD_DELETE_PREFIX) {
-            break;
-        }
-        rows.push((row.key().to_vec(), row.value().to_vec()));
-    }
-    dst.transaction_wait(std::time::Duration::from_secs(2), |tx| {
-        for (k, v) in &rows {
-            tx.put(k, v)?;
-        }
-        Ok(())
-    })
-}
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use volume::Limits;
 
 fn pending_entry(slab: u64, replica: u8, grace_until_ms: u64) -> PendingShardDelete {
     PendingShardDelete {
@@ -195,8 +135,6 @@ fn orphan_delete_sweep_revisits_older_rows_under_continuous_new_arrivals() -> Re
 #[test]
 fn orphan_delete_four_shard_restart_failover_and_zero_residual_cleanup() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let primary_img = dir.path().join("primary-state.img");
-    let follower_img = dir.path().join("follower-state.img");
     let group = grp_id(19);
     let t0 = 50_000u64;
     let past_grace = t0 + DEFAULT_ORPHAN_DELETE_GRACE_MS + 1;
@@ -210,28 +148,37 @@ fn orphan_delete_four_shard_restart_failover_and_zero_residual_cleanup() -> Resu
     const SHARDS_PER_SLAB: u64 = 6; // RS_4_2: 4 data shards + 2 parity shards across 6 disks.
     let (slab1, slab2, slab3, ptr1, ptr2, ptr3);
 
-    // Phase 1: Primary (replica 1, Term 1) writes 3 real RS_4_2 (4 data + 2 parity = 6 shards)
-    // slabs across 6 disks, releases & retires slab1 and slab2, and leaves a real partially-drained
-    // backlog after a transient replica-1 failure.
-    {
-        let primary_store =
-            create_store(dir.path(), "primary-state.img", 32 << 20, Limits::default())?;
-        let follower_store = create_store(
-            dir.path(),
-            "follower-state.img",
-            32 << 20,
-            Limits::default(),
-        )?;
-        let primary_state = Arc::new(ReplState::new(Arc::clone(&primary_store)));
-        let follower_state = Arc::new(ReplState::new(Arc::clone(&follower_store)));
-        primary_state.ensure_meta(group, rep_id(1), AuthorityTerm(1))?;
-        follower_state.ensure_meta(group, rep_id(2), AuthorityTerm(1))?;
+    // Phase 1: Real 3-replica Raft cluster (r3 Primary, r2/r1 Followers) in Term 1.
+    // Primary writes 3 real RS_4_2 slabs across 6 disks, retires slab1 & slab2, replicates
+    // pending-delete enqueue & partial drain through QuorumCoordinator + ReplicaApplier,
+    // then steps down cleanly before process restart.
+    let (r1, r2, r3) = {
+        let r1 = ReplicatedNode::create(dir.path(), group, 1)?;
+        let r2 = ReplicatedNode::create(dir.path(), group, 2)?;
+        let r3 = ReplicatedNode::create(dir.path(), group, 3)?;
+
+        let ElectionOutcome::Leader {
+            coordinator: coord_r3,
+            ..
+        } = run_election(
+            &r3.applier,
+            QuorumConfig::new(group, r3.id, AuthorityTerm(1)),
+            vec![r1.peer(), r2.peer()],
+            &BTreeSet::new(),
+        )?
+        else {
+            panic!("expected r3 to win Term 1 election");
+        };
+        assert_eq!(
+            r3.state.load_meta()?.unwrap().current_term,
+            AuthorityTerm(1)
+        );
 
         let (local, rings) = open_cluster_transport(dir.path(), NODES)?;
         let mut cfg = SlabConfig::new(cluster_targets(NODES));
         cfg.fault_tolerance = 2;
-        cfg.primary_hint = Some(rep_id(1));
-        cfg.meta_ring = Some(Arc::clone(&rings[0]));
+        cfg.primary_hint = Some(rep_id(3));
+        cfg.meta_ring = Some(Arc::clone(&rings[2]));
         let fabric = SlabFabric::new(cfg, Arc::clone(&local) as Arc<dyn ShardTransport>)?;
         assert_eq!(fabric.current_profile()?, ErasureProfile::RS_4_2);
 
@@ -264,7 +211,7 @@ fn orphan_delete_four_shard_restart_failover_and_zero_residual_cleanup() -> Resu
         assert!(fabric.cas_index().live_bytes() > 0);
 
         let gc = OrphanShardGc::new(
-            Arc::clone(&primary_state),
+            Arc::clone(&r3.state),
             OrphanShardGcConfig {
                 grace_window_ms: DEFAULT_ORPHAN_DELETE_GRACE_MS,
                 max_deletes_per_sweep: 1,
@@ -279,15 +226,22 @@ fn orphan_delete_four_shard_restart_failover_and_zero_residual_cleanup() -> Resu
             SHARDS_PER_SLAB
         );
         assert_eq!(fabric.retired_slab_count(), 2);
-        assert_eq!(
-            primary_state.count_pending_shard_deletes()?,
-            SHARDS_PER_SLAB * 2
-        );
+
+        // Replicate the full retired-slab pending-delete backlog through Raft quorum.
+        let queued_page =
+            r3.state
+                .list_shard_deletes_page(None, None, MAX_PENDING_DELETE_SCAN_LIMIT, false)?;
+        assert_eq!(queued_page.entries.len(), (SHARDS_PER_SLAB * 2) as usize);
+        r3.replicate_op(
+            &coord_r3,
+            1,
+            &PendingDeleteReplOp::Enqueue(queued_page.entries.clone()),
+        )?;
 
         // Fence the target replica of the first queued entry so tick 1 records a retryable
-        // failure, then tick 2 advances past it and physically deletes the next shard, leaving
-        // `SHARDS_PER_SLAB * 2 - 1` pending deletes on disk.
-        let first_pending = primary_state.list_pending_shard_deletes(1)?[0];
+        // failure, then tick 2 advances past it and physically deletes the second shard.
+        let first_pending = queued_page.entries[0].0;
+        let second_pending = queued_page.entries[1].0;
         assert!(local.fence_disk(
             first_pending.target_replica,
             "transient disk fault before restart"
@@ -296,43 +250,55 @@ fn orphan_delete_four_shard_restart_failover_and_zero_residual_cleanup() -> Resu
         assert_eq!((s1.retryable_failures, s1.deleted), (1, 0));
         let s2 = gc.sweep_pending_deletes(&fabric, past_grace)?;
         assert_eq!((s2.retryable_failures, s2.deleted), (0, 1));
-        assert_eq!(
-            primary_state.count_pending_shard_deletes()?,
-            SHARDS_PER_SLAB * 2 - 1
-        );
 
-        // Replicate durable Tier 1 pending-delete KV state to follower before process restart.
-        replicate_pending_delete_kv(&primary_store, &follower_store)?;
-        assert_eq!(
-            follower_state.count_pending_shard_deletes()?,
-            SHARDS_PER_SLAB * 2 - 1
-        );
-    }
+        // Replicate removal of the deleted shard and advance followers' committed projection.
+        r3.replicate_op(
+            &coord_r3,
+            1,
+            &PendingDeleteReplOp::Remove {
+                slab_id: second_pending.slab_id,
+                shard_index: second_pending.shard_index,
+                target_replica: second_pending.target_replica,
+            },
+        )?;
+        r1.sync_from(&r3, &coord_r3)?;
+        r2.sync_from(&r3, &coord_r3)?;
+
+        for node in [&r1, &r2, &r3] {
+            assert_eq!(
+                node.state.count_pending_shard_deletes()?,
+                SHARDS_PER_SLAB * 2 - 1
+            );
+        }
+        coord_r3.planned_step_down(AuthorityTerm(1), Duration::from_secs(2))?;
+        coord_r3.shutdown();
+        (r1, r2, r3)
+    };
 
     let expected_remaining = SHARDS_PER_SLAB * 2 - 1;
 
-    // Phase 2: Real process restart — reopen both volume::Stores and all 6 BlockTransport disks
-    // from scratch, verify pending backlog and live survivor survived restart intact.
-    {
-        let primary_store = Arc::new(Store::open(
-            std::slice::from_ref(&primary_img),
-            Limits::default(),
-        )?);
-        let primary_state = Arc::new(ReplState::new(Arc::clone(&primary_store)));
-        assert_eq!(
-            primary_state.count_pending_shard_deletes()?,
-            expected_remaining
-        );
-        assert_eq!(
-            count_raw_pending_delete_kv_keys(&primary_store)?,
-            expected_remaining as usize
-        );
+    // Phase 2: Real process restart — drop and reopen all 3 replicas' Stores, embedded
+    // ApprovalJournals, CatchupLogs, and all 6 BlockTransport disks from scratch.
+    let (r1, r2, r3) = {
+        let r1 = r1.restart()?;
+        let r2 = r2.restart()?;
+        let r3 = r3.restart()?;
+        for node in [&r1, &r2, &r3] {
+            assert_eq!(
+                node.state.count_pending_shard_deletes()?,
+                expected_remaining
+            );
+            assert_eq!(
+                count_raw_pending_delete_kv_keys(&node.store)?,
+                expected_remaining as usize
+            );
+        }
 
         let (local, rings) = open_cluster_transport(dir.path(), NODES)?;
         let mut cfg = SlabConfig::new(cluster_targets(NODES));
         cfg.fault_tolerance = 2;
-        cfg.primary_hint = Some(rep_id(1));
-        cfg.meta_ring = Some(Arc::clone(&rings[0]));
+        cfg.primary_hint = Some(rep_id(3));
+        cfg.meta_ring = Some(Arc::clone(&rings[2]));
         let primary_fabric = SlabFabric::new(cfg, Arc::clone(&local) as Arc<dyn ShardTransport>)?;
         assert_eq!(primary_fabric.get(&ptr3)?.as_ref(), payload3.as_slice());
         assert!(primary_fabric.directory().locate_arc(slab1).is_none());
@@ -351,26 +317,32 @@ fn orphan_delete_four_shard_restart_failover_and_zero_residual_cleanup() -> Resu
                 .unwrap_or(0),
             0
         );
-    }
+        (r1, r2, r3)
+    };
 
-    // Phase 3: Primary-to-Follower role failover (replica 1 -> replica 2, Term 2).
-    // New Primary opens its own reopened ReplState and MetaWal ring, drains the inherited
-    // backlog across all 6 disks, serves survivor slab3, writes & retires a post-failover
-    // RS_4_2 slab4, and verifies exact zero residual across KV, slabs, physical disks, and CAS.
+    // Phase 3: Real Primary-to-Follower role promotion (r3 partitioned -> r2 elected Primary
+    // in Term 2 with r1). New Primary drains the replicated backlog, writes & retires a
+    // post-failover RS_4_2 slab4, replicates all state changes, and catches up deposed r3.
     let slab4;
     let ptr4;
-    {
-        let follower_store = Arc::new(Store::open(
-            std::slice::from_ref(&follower_img),
-            Limits::default(),
-        )?);
-        let follower_state = Arc::new(ReplState::new(Arc::clone(&follower_store)));
-        let meta = follower_state.ensure_meta(group, rep_id(2), AuthorityTerm(2))?;
-        assert_eq!(meta.current_term, AuthorityTerm(2));
+    let (r1, r2) = {
+        let ElectionOutcome::Leader {
+            coordinator: coord_r2,
+            ..
+        } = run_election(
+            &r2.applier,
+            QuorumConfig::new(group, r2.id, AuthorityTerm(2)),
+            vec![r1.peer(), r3.partitioned_peer()],
+            &BTreeSet::new(),
+        )?
+        else {
+            panic!("expected r2 to win Term 2 election with r1");
+        };
         assert_eq!(
-            follower_state.count_pending_shard_deletes()?,
-            expected_remaining
+            r2.state.load_meta()?.unwrap().current_term,
+            AuthorityTerm(2)
         );
+        assert_eq!(r2.state.count_pending_shard_deletes()?, expected_remaining);
 
         let (local, rings) = open_cluster_transport(dir.path(), NODES)?;
         let mut cfg = SlabConfig::new(cluster_targets(NODES));
@@ -381,16 +353,19 @@ fn orphan_delete_four_shard_restart_failover_and_zero_residual_cleanup() -> Resu
         assert_eq!(follower_fabric.get(&ptr3)?.as_ref(), payload3.as_slice());
 
         let follower_gc = OrphanShardGc::new(
-            Arc::clone(&follower_state),
+            Arc::clone(&r2.state),
             OrphanShardGcConfig {
                 grace_window_ms: DEFAULT_ORPHAN_DELETE_GRACE_MS,
                 max_deletes_per_sweep: 2,
             },
         )?;
 
+        let inherited = r2
+            .state
+            .list_pending_shard_deletes(MAX_PENDING_DELETE_SCAN_LIMIT)?;
         let mut total_deleted = 0u64;
         for _ in 0..10 {
-            if follower_state.count_pending_shard_deletes()? == 0 {
+            if r2.state.count_pending_shard_deletes()? == 0 {
                 break;
             }
             let report = follower_gc.sweep_pending_deletes(&follower_fabric, past_grace)?;
@@ -400,9 +375,24 @@ fn orphan_delete_four_shard_restart_failover_and_zero_residual_cleanup() -> Resu
             total_deleted += report.deleted;
         }
         assert_eq!(total_deleted, expected_remaining);
-        assert_eq!(follower_state.count_pending_shard_deletes()?, 0);
+        for entry in inherited {
+            r2.replicate_op(
+                &coord_r2,
+                2,
+                &PendingDeleteReplOp::Remove {
+                    slab_id: entry.slab_id,
+                    shard_index: entry.shard_index,
+                    target_replica: entry.target_replica,
+                },
+            )?;
+        }
+        r1.sync_from(&r2, &coord_r2)?;
+
+        for node in [&r1, &r2] {
+            assert_eq!(node.state.count_pending_shard_deletes()?, 0);
+            assert_eq!(count_raw_pending_delete_kv_keys(&node.store)?, 0);
+        }
         assert_eq!(follower_gc.stats()?.pending_deletes, 0);
-        assert_eq!(count_raw_pending_delete_kv_keys(&follower_store)?, 0);
 
         for slab in [slab1, slab2] {
             for i in 1..=NODES {
@@ -413,11 +403,10 @@ fn orphan_delete_four_shard_restart_failover_and_zero_residual_cleanup() -> Resu
                 }
             }
         }
-        // Survivor slab3 remains readable after draining slab1 & slab2.
         assert_eq!(follower_fabric.get(&ptr3)?.as_ref(), payload3.as_slice());
 
-        // Write a post-failover RS_4_2 slab on the new Primary, release & retire it, and drain
-        // all 6 of its physical shards to prove end-to-end post-failover cleanup.
+        // Write a post-failover RS_4_2 slab on the promoted Primary, release & retire it,
+        // replicate enqueue + drain, and verify exact zero residual.
         ptr4 = follower_fabric.put(&payload4)?;
         slab4 = follower_fabric.seal_active_slab()?;
         assert!(follower_fabric.cas_index().live_bytes() > 0);
@@ -433,18 +422,43 @@ fn orphan_delete_four_shard_restart_failover_and_zero_residual_cleanup() -> Resu
                 .enqueued_shards,
             SHARDS_PER_SLAB
         );
-        assert_eq!(follower_fabric.retired_slab_count(), 1);
+        let slab4_entries = r2
+            .state
+            .list_shard_deletes_page(None, None, MAX_PENDING_DELETE_SCAN_LIMIT, false)?
+            .entries;
+        r2.replicate_op(
+            &coord_r2,
+            2,
+            &PendingDeleteReplOp::Enqueue(slab4_entries.clone()),
+        )?;
 
         let after_slab4_grace = past_grace + DEFAULT_ORPHAN_DELETE_GRACE_MS + 1;
         for _ in 0..3 {
             let report = follower_gc.sweep_pending_deletes(&follower_fabric, after_slab4_grace)?;
             assert_eq!((report.deleted, report.retryable_failures), (2, 0));
         }
+        for (entry, _) in slab4_entries {
+            r2.replicate_op(
+                &coord_r2,
+                2,
+                &PendingDeleteReplOp::Remove {
+                    slab_id: entry.slab_id,
+                    shard_index: entry.shard_index,
+                    target_replica: entry.target_replica,
+                },
+            )?;
+        }
+        r1.sync_from(&r2, &coord_r2)?;
+
+        // Reconnect deposed Term-1 Primary r3 and verify catch-up drains its backlog to zero.
+        r3.applier.catch_up_from(r2.applier.as_ref())?;
+        for node in [&r1, &r2, &r3] {
+            assert_eq!(node.state.count_pending_shard_deletes()?, 0);
+            assert_eq!(count_raw_pending_delete_kv_keys(&node.store)?, 0);
+        }
         assert_eq!(follower_fabric.retired_slab_count(), 0);
         assert_eq!(follower_fabric.meta_wal_logged_slab_count(), 0);
         assert_eq!(follower_fabric.cas_index().live_bytes(), 0);
-        assert_eq!(follower_state.count_pending_shard_deletes()?, 0);
-        assert_eq!(count_raw_pending_delete_kv_keys(&follower_store)?, 0);
 
         for i in 1..=NODES {
             let rep = rep_id(i);
@@ -453,22 +467,25 @@ fn orphan_delete_four_shard_restart_failover_and_zero_residual_cleanup() -> Resu
                 assert!(!has_shard(&local, rep, slab4, idx));
             }
         }
-
-        // Only survivor slab3's shards remain on the physical disks.
         let remaining_shards = local.list_local_shards()?;
         assert!(
             remaining_shards.iter().all(|s| s.slab_id == slab3),
             "only survivor slab3 shards may remain on disk, found: {remaining_shards:?}"
         );
-    }
+
+        coord_r2.shutdown();
+        (r1, r2)
+    };
 
     // Phase 4: Final restart check confirming zero orphaned queue/slab keys and zero leaked CAS
-    // state persist cleanly across reopen.
+    // state persist cleanly across reopen on both promoted Primary and Follower.
     {
-        let follower_store = Arc::new(Store::open(&[follower_img], Limits::default())?);
-        let follower_state = ReplState::new(Arc::clone(&follower_store));
-        assert_eq!(follower_state.count_pending_shard_deletes()?, 0);
-        assert_eq!(count_raw_pending_delete_kv_keys(&follower_store)?, 0);
+        let r1 = r1.restart()?;
+        let r2 = r2.restart()?;
+        for node in [&r1, &r2] {
+            assert_eq!(node.state.count_pending_shard_deletes()?, 0);
+            assert_eq!(count_raw_pending_delete_kv_keys(&node.store)?, 0);
+        }
 
         let (local, rings) = open_cluster_transport(dir.path(), NODES)?;
         let mut cfg = SlabConfig::new(cluster_targets(NODES));
