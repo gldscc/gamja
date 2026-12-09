@@ -43,6 +43,8 @@ pub(crate) const CLONE_OBJECT: u8 = 25;
 pub(crate) const MAX_OBJECT_WRITE_HEADER: usize = MAX_STRING + MAX_METADATA + 256;
 pub(crate) const MAX_WIRE_OBJECT_BATCH: usize =
     (MAX_MESSAGE - MAX_STRING - 64) / (model::MAX_RESULT_BYTES + 4);
+pub(crate) const MAX_SLAB_HEADER_BYTES: usize = 4096;
+pub(crate) const MAX_SLAB_INLINE_STRIPE_BYTES: usize = 960 * 1024;
 
 #[cfg(test)]
 mod tests {

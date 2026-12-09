@@ -8,16 +8,18 @@ use model::{
 };
 use pki::ClientTlsConfig;
 
+use crate::wire::{
+    MAX_MESSAGE as MAX_BATCH_RPC_BYTES, MAX_SLAB_HEADER_BYTES as MAX_HEADER_BYTES,
+    MAX_SLAB_INLINE_STRIPE_BYTES as MAX_INLINE_STRIPE_BYTES,
+};
+
 pub(crate) const PATH_SLAB_APPEND_STRIPE: &str = "/v1/slab/append_stripe";
 pub(crate) const PATH_SLAB_APPEND_BATCH: &str = "/v1/slab/append_batch";
 pub(crate) const PATH_SLAB_READ_RANGE: &str = "/v1/slab/read_range";
 pub(crate) const PATH_SLAB_REPAIR_RANGE: &str = "/v1/slab/repair_range";
 pub(crate) const PATH_SLAB_DELETE_SHARD: &str = "/v1/slab/delete_shard";
 pub(crate) const PATH_SLAB_DESCRIBE_SLAB: &str = "/v1/slab/describe_slab";
-const MAX_HEADER_BYTES: usize = 4096;
-const MAX_INLINE_STRIPE_BYTES: usize = 960 * 1024;
 const MAX_DESCRIBE_REPLY_BYTES: usize = 2 * 1024 * 1024;
-const MAX_BATCH_RPC_BYTES: usize = crate::wire::MAX_MESSAGE;
 
 /// One shard stripe append operation inside [`SlabClient::append_batch`].
 #[derive(Clone, Copy, Debug)]

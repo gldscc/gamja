@@ -261,10 +261,7 @@ impl PooledTableClient {
         Ok(arc)
     }
 
-    pub(super) fn directory_for(
-        &self,
-        table_id: TableId,
-    ) -> Result<Arc<PartitionDirectorySnapshot>> {
+    pub fn directory_for(&self, table_id: TableId) -> Result<Arc<PartitionDirectorySnapshot>> {
         if let Some(cached) = self.cached_directory(table_id) {
             return Ok(cached);
         }
@@ -362,18 +359,48 @@ impl PooledTableClient {
         self.client_for_range_with_addr(range)
     }
 
-    fn resolve_partition_client_with_addr(
+    fn resolve_partition_client_in_dir(
         &self,
-        table_id: TableId,
+        dir: &PartitionDirectorySnapshot,
         partition_id: PartitionId,
     ) -> Result<(SocketAddr, Arc<TableClient>)> {
-        let dir = self.directory_for(table_id)?;
         let range = dir
             .partitions
             .iter()
             .find(|p| p.id == partition_id)
             .ok_or(Error::NotFound)?;
         self.client_for_range_with_addr(range)
+    }
+
+    fn resolve_partition_client_with_addr(
+        &self,
+        table_id: TableId,
+        partition_id: PartitionId,
+    ) -> Result<(SocketAddr, Arc<TableClient>)> {
+        let (dir, was_cached) = match self.cached_directory(table_id) {
+            Some(cached) => (cached, true),
+            None => (self.refresh_directory(table_id)?, false),
+        };
+        if let Some(range) = dir.partitions.iter().find(|p| p.id == partition_id) {
+            return self.client_for_range_with_addr(range);
+        }
+        if !was_cached {
+            return Err(Error::NotFound);
+        }
+        let fresh = self.refresh_directory(table_id)?;
+        self.resolve_partition_client_in_dir(&fresh, partition_id)
+    }
+
+    /// Resolve the owning [`TableClient`] for `partition_id`, refreshing the table's cached
+    /// directory once on demand if the partition is absent from a cached snapshot.
+    pub fn table_client_for_partition(
+        &self,
+        table_id: TableId,
+        partition_id: PartitionId,
+    ) -> Result<Arc<TableClient>> {
+        Ok(self
+            .resolve_partition_client_with_addr(table_id, partition_id)?
+            .1)
     }
 
     /// Returns `true` when `err` indicates the caller's cached table schema or directory
@@ -463,15 +490,17 @@ impl PooledTableClient {
         &self,
         table_id: TableId,
         initial: (SocketAddr, Arc<TableClient>),
-        mut retry_resolve: impl FnMut() -> Result<(SocketAddr, Arc<TableClient>)>,
+        mut retry_resolve: impl FnMut(
+            &PartitionDirectorySnapshot,
+        ) -> Result<(SocketAddr, Arc<TableClient>)>,
         op: impl Fn(&TableClient) -> Result<T>,
     ) -> Result<T> {
         Self::with_partition_moved_retry(
             Self::MAX_MOVED_RETRIES,
             initial,
             || {
-                let _ = self.refresh_directory(table_id)?;
-                retry_resolve()
+                let fresh = self.refresh_directory(table_id)?;
+                retry_resolve(&fresh)
             },
             |&(addr, ref client), _| self.call_with_evict(Some(table_id), addr, client, &op),
         )
@@ -487,7 +516,7 @@ impl PooledTableClient {
         self.execute_client_with_moved_retry(
             table_id,
             initial,
-            || self.resolve_key_client_with_addr(table_id, pk_bytes),
+            |fresh| self.client_for_range_with_addr(fresh.locate(pk_bytes)?),
             op,
         )
     }
@@ -502,7 +531,7 @@ impl PooledTableClient {
         self.execute_client_with_moved_retry(
             table_id,
             initial,
-            || self.resolve_partition_client_with_addr(table_id, partition_id),
+            |fresh| self.resolve_partition_client_in_dir(fresh, partition_id),
             op,
         )
     }
@@ -516,7 +545,7 @@ impl PooledTableClient {
         self.execute_client_with_moved_retry(
             table_id,
             initial,
-            || self.primary_client_with_addr(),
+            |_| self.primary_client_with_addr(),
             op,
         )
     }

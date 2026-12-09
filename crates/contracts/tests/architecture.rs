@@ -775,68 +775,79 @@ fn extract_production_lines(content: &str) -> Vec<(usize, &str)> {
 }
 
 /// Strip Rust `//` and nested `/* ... */` comments across production lines while preserving
-/// exact line numbers and string literals.
+/// exact line numbers and multiline string/raw-string literal state.
 fn strip_rust_comments(prod_lines: &[(usize, &str)]) -> Vec<(usize, String)> {
+    enum StripState {
+        Code,
+        BlockComment(usize),
+        NormalString,
+        RawString(usize),
+    }
+
     let mut out = Vec::with_capacity(prod_lines.len());
-    let mut block_depth: usize = 0;
+    let mut state = StripState::Code;
 
     for &(line_no, line) in prod_lines {
         let bytes = line.as_bytes();
         let mut cleaned = String::with_capacity(line.len());
         let mut i = 0;
-        let mut in_string = false;
-        let mut raw_hashes: Option<usize> = None;
 
         while i < bytes.len() {
-            if block_depth > 0 {
-                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                    block_depth += 1;
-                    i += 2;
-                } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                    block_depth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-                continue;
-            }
-
-            if let Some(hashes) = raw_hashes {
-                let ch = line[i..].chars().next().unwrap_or('\0');
-                cleaned.push(ch);
-                i += ch.len_utf8();
-                if ch == '"'
-                    && i + hashes <= bytes.len()
-                    && bytes[i..i + hashes].iter().all(|&b| b == b'#')
-                {
-                    for _ in 0..hashes {
-                        cleaned.push('#');
+            match &mut state {
+                StripState::BlockComment(depth) => {
+                    if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                        *depth += 1;
+                        i += 2;
+                    } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                        if *depth == 1 {
+                            state = StripState::Code;
+                        } else {
+                            *depth -= 1;
+                        }
+                        i += 2;
+                    } else {
+                        i += 1;
                     }
-                    i += hashes;
-                    raw_hashes = None;
+                    continue;
                 }
-                continue;
+                StripState::RawString(hashes) => {
+                    let hashes = *hashes;
+                    let ch = line[i..].chars().next().unwrap_or('\0');
+                    cleaned.push(ch);
+                    i += ch.len_utf8();
+                    if ch == '"'
+                        && i + hashes <= bytes.len()
+                        && bytes[i..i + hashes].iter().all(|&b| b == b'#')
+                    {
+                        for _ in 0..hashes {
+                            cleaned.push('#');
+                        }
+                        i += hashes;
+                        state = StripState::Code;
+                    }
+                    continue;
+                }
+                StripState::NormalString => {
+                    let ch = line[i..].chars().next().unwrap_or('\0');
+                    cleaned.push(ch);
+                    i += ch.len_utf8();
+                    if ch == '\\' && i < bytes.len() {
+                        let next = line[i..].chars().next().unwrap_or('\0');
+                        cleaned.push(next);
+                        i += next.len_utf8();
+                    } else if ch == '"' {
+                        state = StripState::Code;
+                    }
+                    continue;
+                }
+                StripState::Code => {}
             }
 
-            if in_string {
-                let ch = line[i..].chars().next().unwrap_or('\0');
-                cleaned.push(ch);
-                i += ch.len_utf8();
-                if ch == '\\' && i < bytes.len() {
-                    let next = line[i..].chars().next().unwrap_or('\0');
-                    cleaned.push(next);
-                    i += next.len_utf8();
-                } else if ch == '"' {
-                    in_string = false;
-                }
-                continue;
-            }
-
-            // Detect raw string literals: r"...", r#"..."#, br"...", br#"..."#
+            // Detect raw string literals: r"...", r#"..."#, br"...", br#"..."#, cr"...", cr#"..."#
             if let Some((prefix_len, hashes)) = detect_raw_string_start(bytes, i) {
                 cleaned.push_str(&line[i..i + prefix_len]);
                 i += prefix_len;
-                raw_hashes = Some(hashes);
+                state = StripState::RawString(hashes);
                 continue;
             }
 
@@ -844,15 +855,13 @@ fn strip_rust_comments(prod_lines: &[(usize, &str)]) -> Vec<(usize, String)> {
                 break;
             }
             if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                block_depth = 1;
+                state = StripState::BlockComment(1);
                 i += 2;
                 continue;
             }
 
-            // Skip single-character literals like '\'' or '"' so they do not toggle `in_string`.
-            if bytes[i] == b'\''
-                && let Some(char_len) = detect_char_literal_len(bytes, i)
-            {
+            // Skip single-character/byte literals like '\'' or '"' or b'"' so they do not toggle string state.
+            if let Some(char_len) = detect_char_literal_len(line, i) {
                 cleaned.push_str(&line[i..i + char_len]);
                 i += char_len;
                 continue;
@@ -860,7 +869,7 @@ fn strip_rust_comments(prod_lines: &[(usize, &str)]) -> Vec<(usize, String)> {
 
             let ch = line[i..].chars().next().unwrap_or('\0');
             if ch == '"' {
-                in_string = true;
+                state = StripState::NormalString;
             }
             cleaned.push(ch);
             i += ch.len_utf8();
@@ -876,13 +885,14 @@ fn detect_raw_string_start(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
     if i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_') {
         return None;
     }
-    let start = if bytes[i] == b'b' && i + 1 < bytes.len() && bytes[i + 1] == b'r' {
-        i + 2
-    } else if bytes[i] == b'r' {
-        i + 1
-    } else {
-        return None;
-    };
+    let start =
+        if (bytes[i] == b'b' || bytes[i] == b'c') && i + 1 < bytes.len() && bytes[i + 1] == b'r' {
+            i + 2
+        } else if bytes[i] == b'r' {
+            i + 1
+        } else {
+            return None;
+        };
     let mut k = start;
     while k < bytes.len() && bytes[k] == b'#' {
         k += 1;
@@ -894,22 +904,41 @@ fn detect_raw_string_start(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
     }
 }
 
-fn detect_char_literal_len(bytes: &[u8], i: usize) -> Option<usize> {
-    if i + 2 >= bytes.len() || bytes[i] != b'\'' {
+fn detect_char_literal_len(code: &str, i: usize) -> Option<usize> {
+    let bytes = code.as_bytes();
+    let quote_idx = if bytes.get(i) == Some(&b'b')
+        && bytes.get(i + 1) == Some(&b'\'')
+        && (i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_'))
+    {
+        i + 1
+    } else if bytes.get(i) == Some(&b'\'') {
+        i
+    } else {
         return None;
-    }
-    if bytes[i + 1] == b'\\' {
-        // Escaped char like '\'' or '\n' or '\x7f'
-        let mut k = i + 2;
-        while k < bytes.len() && k <= i + 10 {
-            if bytes[k] == b'\'' {
-                return Some(k + 1 - i);
+    };
+    let rest = &code[quote_idx + 1..];
+    let mut chars = rest.char_indices();
+    let (_, first) = chars.next()?;
+    if first == '\\' {
+        let (_, _) = chars.next()?;
+        let mut count = 0usize;
+        for (offset, ch) in chars {
+            count += 1;
+            if ch == '\'' {
+                return Some((quote_idx + 1 - i) + offset + 1);
             }
-            k += 1;
+            if count > 12 {
+                return None;
+            }
         }
         None
-    } else if bytes[i + 2] == b'\'' {
-        Some(3)
+    } else if first != '\'' && first != '\n' && first != '\r' {
+        let (offset, next) = chars.next()?;
+        if next == '\'' {
+            Some((quote_idx + 1 - i) + offset + 1)
+        } else {
+            None
+        }
     } else {
         None
     }
@@ -964,9 +993,7 @@ fn mask_rust_string_literals(code: &str) -> String {
             continue;
         }
 
-        if bytes[i] == b'\''
-            && let Some(char_len) = detect_char_literal_len(bytes, i)
-        {
+        if let Some(char_len) = detect_char_literal_len(code, i) {
             out.push_str("' '");
             i += char_len;
             continue;

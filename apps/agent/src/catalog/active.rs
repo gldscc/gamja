@@ -13,8 +13,6 @@ use std::{
 };
 
 pub(super) const MAX_ACTIVE: usize = 128;
-/// Matches `nfs::filesystem::routing::LOCAL_INODE_MAX` (`(1 << 40) - 1`) without depending on `nfs`.
-pub const LOCAL_INODE_MAX: u64 = (1u64 << 40) - 1;
 
 const CLOSED_GATE: usize = usize::MAX;
 
