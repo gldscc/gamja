@@ -1,6 +1,7 @@
 //! Fixed cumulative commit diagnostics, not per-request traces or independent latency samples.
 use crate::Result;
 use model::AtomicPeak;
+use model::histogram::latency_bucket_index;
 use std::{
     sync::atomic::{AtomicU64, Ordering::Relaxed},
     time::{Duration, Instant},
@@ -92,7 +93,7 @@ impl Default for Timing {
 impl Timing {
     fn observe(&self, elapsed: Duration, failed: bool) {
         let ns = elapsed.as_nanos().min(u64::MAX as u128) as u64;
-        let bucket = (64 - ns.saturating_sub(1).leading_zeros() as usize).min(63);
+        let bucket = latency_bucket_index(ns);
         self.count.fetch_add(1, Relaxed);
         if failed {
             self.errors.fetch_add(1, Relaxed);

@@ -15,6 +15,7 @@ pub mod exec;
 pub mod fs;
 pub mod hash;
 pub mod hex;
+pub mod histogram;
 pub mod io;
 pub mod jitter;
 pub mod lock_order;
