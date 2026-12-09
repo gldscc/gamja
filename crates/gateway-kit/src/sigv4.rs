@@ -161,6 +161,20 @@ impl GatewaySigV4Authorizer {
             .resolve_transport(peer, headers, direct_tls)
     }
 
+    /// Resolve effective `aws:SourceIp` and `aws:SecureTransport` trusting either configured
+    /// proxy IPs/CIDRs or a cryptographically verified mTLS `PeerRole::Edge` principal.
+    #[cfg(feature = "http-mtls")]
+    pub fn resolve_transport_with_principal(
+        &self,
+        peer: Option<IpAddr>,
+        principal: Option<&pki::PeerPrincipal>,
+        headers: &HeaderMap,
+        direct_tls: bool,
+    ) -> FrontDoorTransport {
+        self.trusted_proxy
+            .resolve_transport_with_principal(peer, principal, headers, direct_tls)
+    }
+
     /// Check fail-closed security sync staleness gate.
     pub fn check_sync_freshness(&self) -> Result<(), GatewaySigV4Error> {
         if let Some(tracker) = &self.sync_tracker

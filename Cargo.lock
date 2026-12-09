@@ -1931,6 +1931,7 @@ dependencies = [
  "model",
  "parking_lot 0.13.0",
  "pki",
+ "rustls",
  "serde",
  "serde_json",
  "streaming",

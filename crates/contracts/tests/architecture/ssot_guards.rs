@@ -3938,7 +3938,7 @@ fn wave11b_auth_gateway_crypto_guards() {
         "crates/contracts/src/rdb/scram.rs",
         WAVE11B_PKI_JWKS_REL,
         "crates/gateway-kit/src/sigv4.rs",
-        "crates/gateway-kit/src/http.rs",
+        "crates/gateway-kit/src/http/mod.rs",
         "apps/console/src/console_http/mod.rs",
     ] {
         assert!(
