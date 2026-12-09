@@ -248,6 +248,11 @@ impl Writer<'_> {
         Ok(())
     }
 
+    /// Encodes a version 1 (pre-incarnation) `TableSchema` payload without the trailing `incarnation`.
+    pub(crate) fn write_schema_v1(&mut self, s: &TableSchema) -> Result<()> {
+        self.write_schema_body(s)
+    }
+
     /// Encodes a version 2 `TableSchema` payload including the trailing `incarnation: u64`.
     pub(crate) fn write_schema_v2(&mut self, s: &TableSchema) -> Result<()> {
         self.write_schema_body(s)?;

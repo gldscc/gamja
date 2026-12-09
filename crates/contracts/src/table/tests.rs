@@ -1562,8 +1562,74 @@ fn pre_upgrade_v1_schema_and_mixed_version_rpc_codecs_decode_cleanly() {
     assert!(
         encode_rpc_request(&TableRpcRequest::Fenced {
             fences: vec![(TableId(42), 1)],
-            inner: Box::new(fenced_req),
+            inner: Box::new(fenced_req.clone()),
         })
         .is_err()
     );
+
+    // Explicit wire-version negotiation & V1 encoding for rolling upgrades.
+    assert_eq!(
+        TableWireVersion::from_header_value(None).unwrap(),
+        TableWireVersion::V1
+    );
+    assert_eq!(
+        TableWireVersion::from_header_value(Some("1")).unwrap(),
+        TableWireVersion::V1
+    );
+    assert_eq!(
+        TableWireVersion::from_header_value(Some("2")).unwrap(),
+        TableWireVersion::V2
+    );
+    assert_eq!(
+        TableWireVersion::from_header_value(Some("3")).unwrap(),
+        TableWireVersion::V2
+    );
+    assert!(TableWireVersion::from_header_value(Some("0")).is_err());
+    assert!(TableWireVersion::from_header_value(Some("v2")).is_err());
+
+    let v1_create_req = encode_rpc_request_versioned(
+        &TableRpcRequest::CreateTable(Box::new(decoded_v2.clone())),
+        TableWireVersion::V1,
+    )
+    .unwrap();
+    assert_eq!(v1_create_req, legacy_create_req);
+    assert_eq!(v1_create_req[7], 23);
+
+    // Fenced requests must fail closed when encoding as V1 (cannot silently drop fences).
+    let fence_err = encode_rpc_request_versioned(&fenced_req, TableWireVersion::V1).unwrap_err();
+    assert!(matches!(fence_err, model::Error::Conflict(_)));
+
+    let v1_schema_resp = encode_rpc_response_versioned(
+        &TableRpcResponse::TableSchema(Box::new(decoded_v2.clone())),
+        TableWireVersion::V1,
+    )
+    .unwrap();
+    assert_eq!(v1_schema_resp, legacy_schema_resp);
+    assert_eq!(v1_schema_resp[7], 13);
+
+    let v1_list_resp = encode_rpc_response_versioned(
+        &TableRpcResponse::TableList(vec![decoded_v2.clone()]),
+        TableWireVersion::V1,
+    )
+    .unwrap();
+    assert_eq!(v1_list_resp[7], 20);
+    assert_eq!(
+        decode_rpc_response(&v1_list_resp).unwrap(),
+        TableRpcResponse::TableList(vec![decoded_v1.clone()])
+    );
+
+    // Platform variants respect TableWireVersion identically.
+    let plat_v1_create = encode_platform_rpc_request_versioned(
+        &TableRpcRequest::CreateTable(Box::new(decoded_v2.clone())),
+        TableWireVersion::V1,
+    )
+    .unwrap();
+    assert_eq!(plat_v1_create[7], 23);
+    assert!(encode_platform_rpc_request_versioned(&fenced_req, TableWireVersion::V1).is_err());
+    let plat_v1_schema = encode_platform_rpc_response_versioned(
+        &TableRpcResponse::TableSchema(Box::new(decoded_v2)),
+        TableWireVersion::V1,
+    )
+    .unwrap();
+    assert_eq!(plat_v1_schema[7], 13);
 }

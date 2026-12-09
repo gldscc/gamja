@@ -10,20 +10,39 @@ use contracts::table::{
     AbortTransactReq, AckCdcReq, ApplyGsiBatchReq, BatchGetReq, BatchWriteReq, CommitTransactReq,
     CompactVectorsReq, DeleteItemReq, GetItemReq, HybridQueryReq, MAX_WIRE_FRAME_BYTES,
     MultiVectorQueryReq, PollCdcReq, PrepareTransactReq, PutItemReq, QueryReq, ScanReq, TableId,
-    TableName, TableRpcRequest, TableRpcResponse, TableSchema, TransactWriteAction,
-    TransactWriteReq, UpdateItemReq, VectorQueryReq, decode_rpc_request, encode_rpc_response,
-    is_platform_table_name,
+    TableName, TableRpcRequest, TableRpcResponse, TableSchema, TableWireVersion,
+    TransactWriteAction, TransactWriteReq, UpdateItemReq, VectorQueryReq, decode_rpc_request,
+    encode_rpc_response_versioned, is_platform_table_name,
 };
 use hyper::Response;
 use model::{Error, Result, io::Class};
 use pki::PeerRole;
 use std::{sync::Arc, time::Instant};
 
+pub(super) fn negotiate_table_wire_version(headers: &hyper::HeaderMap) -> Result<TableWireVersion> {
+    let mut values = headers
+        .get_all(contracts::headers::TABLE_WIRE_VERSION)
+        .iter();
+    let Some(first) = values.next() else {
+        return Ok(TableWireVersion::V1);
+    };
+    if values.next().is_some() {
+        return Err(Error::InvalidArgument(
+            "duplicate x-gamja-table-wire-version header".into(),
+        ));
+    }
+    let raw = first
+        .to_str()
+        .map_err(|_| Error::InvalidArgument("invalid x-gamja-table-wire-version header".into()))?;
+    TableWireVersion::from_header_value(Some(raw))
+}
+
 pub(in crate::server) async fn op(
     request: RpcRequest,
     role: Option<PeerRole>,
     state: &Arc<ServerState>,
 ) -> Response<ResponseBody> {
+    let wire_version = negotiate_table_wire_version(request.headers());
     let (prepared, bytes) = match work::prepare_message_bounded(
         request.into_body(),
         state,
@@ -35,12 +54,16 @@ pub(in crate::server) async fn op(
         Ok(prepared) => prepared,
         Err(error) => return reply_error(error),
     };
+    let wire_version = match wire_version {
+        Ok(version) => version,
+        Err(error) => return reply_error(error),
+    };
     let state_c = Arc::clone(state);
     work::run_message(prepared, move || {
         let Some(services) = &state_c.services.data.table else {
             return Err(Error::InvalidArgument("unknown RPC service path".into()));
         };
-        dispatch_op(services, role, &bytes, &state_c.rpc_metrics)
+        dispatch_op(services, role, &bytes, &state_c.rpc_metrics, wire_version)
     })
     .await
 }
@@ -430,15 +453,28 @@ fn reject_platform_managed_on_user_path(
     Ok(())
 }
 
+fn encode_rpc_response_v1(resp: &TableRpcResponse) -> Result<Vec<u8>> {
+    encode_rpc_response_versioned(resp, TableWireVersion::V1)
+}
+
+fn encode_rpc_response_v2(resp: &TableRpcResponse) -> Result<Vec<u8>> {
+    encode_rpc_response_versioned(resp, TableWireVersion::V2)
+}
+
 fn dispatch_op(
     services: &TableServices,
     role: Option<PeerRole>,
     bytes: &[u8],
     metrics: &RpcMetrics,
+    wire_version: TableWireVersion,
 ) -> Result<Vec<u8>> {
     let req = decode_rpc_request(bytes)?;
     reject_platform_managed_on_user_path(services, &req)?;
-    exec_rpc_request(services, role, req, metrics, false, encode_rpc_response)
+    let encode_resp = match wire_version {
+        TableWireVersion::V1 => encode_rpc_response_v1,
+        TableWireVersion::V2 => encode_rpc_response_v2,
+    };
+    exec_rpc_request(services, role, req, metrics, false, encode_resp)
 }
 
 pub(super) fn exec_rpc_request(

@@ -11,8 +11,11 @@ pub use platform::{
     decode_ensure_platform_tables_reply, decode_ensure_platform_tables_request,
     decode_platform_rpc_request, decode_platform_rpc_response, encode_ensure_platform_tables_reply,
     encode_ensure_platform_tables_request, encode_platform_rpc_request,
-    encode_platform_rpc_response,
+    encode_platform_rpc_request_versioned, encode_platform_rpc_response,
+    encode_platform_rpc_response_versioned,
 };
+pub use req_enc::{TableWireVersion, encode_rpc_request_versioned};
+pub use resp::encode_rpc_response_versioned;
 
 use super::{
     dto::{
