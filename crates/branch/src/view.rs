@@ -458,11 +458,17 @@ impl OverlayView {
         &self.resolved.chain
     }
 
+    /// Pin one Store snapshot for a series of lookups using this overlay's branch resolution.
+    pub fn snapshot(&self) -> Result<OverlaySnapshot<'_>> {
+        Ok(OverlaySnapshot {
+            overlay: self,
+            snapshot: self.store.snapshot()?,
+        })
+    }
+
     /// Read `key` through the bounded parent overlay chain as zero-copy [`Bytes`].
     pub fn get_bytes(&self, key: &[u8]) -> Result<Option<Bytes>> {
-        let snap = self.store.snapshot()?;
-        self.resolved
-            .get_key_with_base(&snap, self.base_snapshot.as_deref(), key)
+        self.snapshot()?.get_bytes(key)
     }
 
     /// Zero-copy point lookup passing the resolved value slice directly to `visit`.
@@ -517,6 +523,28 @@ impl OverlayView {
             },
         )?;
         Ok(out)
+    }
+}
+
+/// Point lookups through one branch resolution and one pinned Store snapshot.
+pub struct OverlaySnapshot<'a> {
+    overlay: &'a OverlayView,
+    snapshot: Snapshot,
+}
+
+impl OverlaySnapshot<'_> {
+    /// Borrow the same Store snapshot for reads of referenced data.
+    pub const fn store_snapshot(&self) -> &Snapshot {
+        &self.snapshot
+    }
+
+    /// Resolve a key, including parent cutoffs and the view's historical base.
+    pub fn get_bytes(&self, key: &[u8]) -> Result<Option<Bytes>> {
+        self.overlay.resolved.get_key_with_base(
+            &self.snapshot,
+            self.overlay.base_snapshot.as_deref(),
+            key,
+        )
     }
 }
 

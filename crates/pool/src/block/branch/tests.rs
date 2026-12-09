@@ -5,9 +5,10 @@ use super::{
 use crate::{
     Pool,
     approval::Runtime,
-    block::{NativeBlockShard, max_io_bytes_for},
+    block::{NativeBlockShard, max_io_bytes_for, tier::FRAME_FLAG},
     branch::BranchStore,
 };
+use bytes::Bytes;
 use contracts::{
     block::{
         Access, Attachment, BlockImport, BlockOwner, RelocationChange, RelocationImport,
@@ -15,9 +16,10 @@ use contracts::{
     },
     branch::{BranchId, BranchScope, CreateBranchReq},
     routing::{OwnerEpoch, ShardId},
+    slab::{CompactReport, ExtentPtr, SlabPort, ZERO_BYTES},
 };
-use model::{Error, Result};
-use std::{cell::Cell, sync::Arc};
+use model::{Error, Result, cdc::Sketch};
+use std::{cell::Cell, io::Read, sync::Arc};
 use volume::{Limits, Store, device::Group};
 
 const VOLUME: VolumeId = VolumeId([42; 16]);
@@ -60,6 +62,90 @@ fn assert_contents(branch: &BlockBranchVolume, expected: &[u8]) -> Result<()> {
     branch.read(0, &mut output)?;
     assert_eq!(output, expected);
     Ok(())
+}
+
+const COLD_AND_HOT: [[u8; SECTOR_BYTES]; 2] = [[0; SECTOR_BYTES], [7; SECTOR_BYTES]];
+const REPLACEMENT: [[u8; SECTOR_BYTES]; 2] = [[8; SECTOR_BYTES], [9; SECTOR_BYTES]];
+
+fn seed_cold_and_hot(store: Arc<Store>, branch: &BlockBranchVolume) -> Result<()> {
+    let scope = Scope::new(SHARD, VOLUME)?;
+    let overlay = BranchStore::new(store).open_view(branch.branch_id(), None)?;
+    overlay.write_batch(&[
+        (&scope.sector(0), Some(&0u64.to_be_bytes())),
+        (
+            &scope.sector(FRAME_FLAG),
+            Some(&ExtentPtr::zero(SECTOR_BYTES as u32).encode()?),
+        ),
+        (&scope.sector(1), Some(&COLD_AND_HOT[1])),
+    ])
+}
+
+#[test]
+fn branch_read_uses_one_view_for_sectors_and_frame_metadata() -> Result<()> {
+    let (_dir, store, branch) = create(Limits {
+        max_read_views: 1,
+        ..Limits::default()
+    })?;
+    seed_cold_and_hot(store, &branch)?;
+    assert_contents(&branch, COLD_AND_HOT.as_flattened())
+}
+
+/// Commit a replacement batch while the first sector's cold read is in progress.
+struct WriteDuringSlabRead(BlockBranchVolume);
+
+impl SlabPort for WriteDuringSlabRead {
+    fn get(&self, ptr: &ExtentPtr) -> Result<Bytes> {
+        assert_eq!(*ptr, ExtentPtr::zero(SECTOR_BYTES as u32));
+        self.0.write(0, REPLACEMENT.as_flattened())?;
+        Ok(Bytes::from_static(&ZERO_BYTES[..SECTOR_BYTES]))
+    }
+
+    fn put(&self, _: &[u8]) -> Result<ExtentPtr> {
+        unreachable!()
+    }
+
+    fn put_batch(&self, _: &[(&[u8], Sketch)]) -> Result<Vec<ExtentPtr>> {
+        unreachable!()
+    }
+
+    fn put_stream(&self, _: &mut dyn Read) -> Result<Vec<ExtentPtr>> {
+        unreachable!()
+    }
+
+    fn put_aligned(&self, _: &[u8], _: usize) -> Result<Vec<ExtentPtr>> {
+        unreachable!()
+    }
+
+    fn pin(&self, _: &ExtentPtr) -> Result<ExtentPtr> {
+        unreachable!()
+    }
+
+    fn get_batch(&self, _: &[ExtentPtr]) -> Result<Vec<Bytes>> {
+        unreachable!()
+    }
+
+    fn release(&self, _: &ExtentPtr) -> Result<()> {
+        unreachable!()
+    }
+
+    fn release_batch(&self, _: &[ExtentPtr]) -> Result<()> {
+        unreachable!()
+    }
+
+    fn compact(&self) -> Result<CompactReport> {
+        unreachable!()
+    }
+}
+
+#[test]
+fn branch_read_keeps_one_generation_across_a_batch_commit() -> Result<()> {
+    let (_dir, store, branch) = create(Limits::default())?;
+    seed_cold_and_hot(store, &branch)?;
+    let reader = branch
+        .clone()
+        .with_slab_port(Arc::new(WriteDuringSlabRead(branch)));
+    assert_contents(&reader, COLD_AND_HOT.as_flattened())?;
+    assert_contents(&reader, REPLACEMENT.as_flattened())
 }
 
 #[test]
