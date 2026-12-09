@@ -412,7 +412,7 @@ impl Drop for AdmissionLease {
             if matches!(self.kind, Kind::Collection)
                 && let Some(node) = self.inner.journal.node_admission.get()
             {
-                node.notify_waiters();
+                node.notify_owner_waiters(&self.inner);
             }
             return;
         };
@@ -448,7 +448,7 @@ impl Drop for AdmissionLease {
         if matches!(self.kind, Kind::Collection)
             && let Some(node) = self.inner.journal.node_admission.get()
         {
-            node.notify_waiters();
+            node.notify_owner_waiters(&self.inner);
         }
         if let Some((writer, released)) = self.writer.as_ref().zip(released) {
             writer.released(self.inner.id, released);
