@@ -60,13 +60,29 @@ pub fn tier_for_opcode(op: u8) -> QosTier {
 /// is never dropped under data-plane saturation.
 pub const MAX_QOS_DATA_QUEUE_LEN: usize = 4096;
 
+const EXTRA_RESET_SLOTS: usize = 1024;
+// The initial overload response carries a small, header-only 503 response.
+pub(super) const RESET_PAYLOAD_HEADROOM: usize = 8 * 1024;
+
+struct QosQueue<T> {
+    items: VecDeque<T>,
+    payload_bytes: usize,
+}
+
+pub(crate) enum QueuePop<T> {
+    Empty,
+    Blocked,
+    Ready(T),
+}
+
 /// Strict 3-tier priority queue (`P0 > P1 > P2`) feeding a multiplexed connection writer.
 pub struct QosScheduler<T> {
-    queues: [CachePadded<Mutex<VecDeque<T>>>; 3],
+    queues: [CachePadded<Mutex<QosQueue<T>>>; 3],
+    payload_len: fn(&T) -> usize,
+    data_byte_limit: usize,
     non_empty_mask: CachePadded<AtomicU8>,
     closed: AtomicBool,
     notify: Notify,
-    p0_notify: Notify,
     close_notify: Notify,
 }
 
@@ -78,16 +94,25 @@ impl<T> Default for QosScheduler<T> {
 
 impl<T> QosScheduler<T> {
     pub fn new() -> Self {
+        Self::with_payload_budget(usize::MAX, |_| 0)
+    }
+
+    pub(crate) fn with_payload_budget(
+        data_byte_limit: usize,
+        payload_len: fn(&T) -> usize,
+    ) -> Self {
         Self {
-            queues: [
-                CachePadded::new(Mutex::new(VecDeque::new())),
-                CachePadded::new(Mutex::new(VecDeque::new())),
-                CachePadded::new(Mutex::new(VecDeque::new())),
-            ],
+            queues: std::array::from_fn(|_| {
+                CachePadded::new(Mutex::new(QosQueue {
+                    items: VecDeque::new(),
+                    payload_bytes: 0,
+                }))
+            }),
+            payload_len,
+            data_byte_limit,
             non_empty_mask: CachePadded::new(AtomicU8::new(0)),
             closed: AtomicBool::new(false),
             notify: Notify::new(),
-            p0_notify: Notify::new(),
             close_notify: Notify::new(),
         }
     }
@@ -103,24 +128,26 @@ impl<T> QosScheduler<T> {
             if self.closed.load(Ordering::Acquire) {
                 return Err(Error::OutcomeUnknown("RPC mux connection closed".into()));
             }
-            if matches!(tier, QosTier::P1 | QosTier::P2) && queue.len() >= MAX_QOS_DATA_QUEUE_LEN {
+            let bytes = self.payload_charge(tier, &item);
+            if tier != QosTier::P0
+                && (queue.items.len() >= MAX_QOS_DATA_QUEUE_LEN
+                    || bytes > self.data_byte_limit.saturating_sub(queue.payload_bytes))
+            {
                 return Err(Error::ResourceExhausted(
                     format!("GJRPC01 {tier:?} send queue exhausted").into(),
                 ));
             }
-            queue.push_back(item);
+            queue.payload_bytes += bytes;
+            queue.items.push_back(item);
             // Set the tier bit while holding its shard mutex so consumers cannot observe an empty mask.
             self.non_empty_mask.fetch_or(bit, Ordering::SeqCst);
-        }
-        if tier == QosTier::P0 {
-            self.p0_notify.notify_one();
         }
         self.notify.notify_one();
         Ok(())
     }
 
     /// Drop queued items matching `should_drop` on `tier` and enqueue a terminal reset frame,
-    /// bypassing [`MAX_QOS_DATA_QUEUE_LEN`] (bounded by `+ 1024`) so `FIN|ERROR` resets are never lost.
+    /// with bounded frame and byte headroom for `FIN|ERROR` resets.
     pub fn push_reset_replacing(
         &self,
         tier: QosTier,
@@ -137,90 +164,102 @@ impl<T> QosScheduler<T> {
             if self.closed.load(Ordering::Acquire) {
                 return Err(Error::OutcomeUnknown("RPC mux connection closed".into()));
             }
-            queue.retain(|existing| !should_drop(existing));
-            if queue.len() >= MAX_QOS_DATA_QUEUE_LEN + 1024 {
+            let mut removed_bytes = 0;
+            queue.items.retain(|existing| {
+                let drop = should_drop(existing);
+                if drop {
+                    removed_bytes += self.payload_charge(tier, existing);
+                }
+                !drop
+            });
+            queue.payload_bytes -= removed_bytes;
+            let bytes = self.payload_charge(tier, &item);
+            let reset_limit = self.data_byte_limit.saturating_add(RESET_PAYLOAD_HEADROOM);
+            if queue.items.len() >= MAX_QOS_DATA_QUEUE_LEN + EXTRA_RESET_SLOTS
+                || bytes > reset_limit - queue.payload_bytes
+            {
+                if queue.items.is_empty() {
+                    self.non_empty_mask.fetch_and(!bit, Ordering::SeqCst);
+                }
                 return Err(Error::ResourceExhausted(
                     format!("GJRPC01 {tier:?} reset queue exhausted").into(),
                 ));
             }
-            queue.push_back(item);
+            queue.payload_bytes += bytes;
+            queue.items.push_back(item);
             self.non_empty_mask.fetch_or(bit, Ordering::SeqCst);
-        }
-        if tier == QosTier::P0 {
-            self.p0_notify.notify_one();
         }
         self.notify.notify_one();
         Ok(())
     }
 
-    /// Re-insert an un-coalesced or preempted frame at the front of its tier queue.
-    pub fn push_front(&self, tier: QosTier, item: T) {
-        let idx = tier as usize;
-        let bit = 1u8 << idx;
-        {
-            let mut queue = self.queues[idx].lock();
-            queue.push_front(item);
-            self.non_empty_mask.fetch_or(bit, Ordering::SeqCst);
-        }
+    fn payload_charge(&self, tier: QosTier, item: &T) -> usize {
         if tier == QosTier::P0 {
-            self.p0_notify.notify_one();
+            return 0;
         }
-        self.notify.notify_one();
+        (self.payload_len)(item)
     }
 
+    #[cfg(test)]
     pub fn try_pop(&self) -> Option<T> {
+        match self.try_pop_if(|_| true) {
+            QueuePop::Ready(item) => Some(item),
+            QueuePop::Empty | QueuePop::Blocked => None,
+        }
+    }
+
+    /// Leave a blocked head queued so it retains its byte charge and can still be reset.
+    pub(crate) fn try_pop_if(&self, ready: impl FnOnce(&T) -> bool) -> QueuePop<T> {
         loop {
             let mask = self.non_empty_mask.load(Ordering::SeqCst);
             if mask == 0 {
-                return None;
+                return QueuePop::Empty;
             }
-            for idx in 0..3 {
+            for tier in [QosTier::P0, QosTier::P1, QosTier::P2] {
+                let idx = tier as usize;
                 let bit = 1u8 << idx;
                 if (mask & bit) == 0 {
                     continue;
                 }
                 let mut queue = self.queues[idx].lock();
-                let item = queue.pop_front();
-                if queue.is_empty() {
+                let Some(head) = queue.items.front() else {
                     self.non_empty_mask.fetch_and(!bit, Ordering::SeqCst);
+                    continue;
+                };
+                if !ready(head) {
+                    return QueuePop::Blocked;
                 }
-                if item.is_some() {
-                    return item;
-                }
+                return self
+                    .pop_front(tier, &mut queue)
+                    .map_or(QueuePop::Empty, QueuePop::Ready);
             }
         }
     }
 
+    fn pop_front(&self, tier: QosTier, queue: &mut QosQueue<T>) -> Option<T> {
+        let item = queue.items.pop_front();
+        if let Some(item) = &item {
+            queue.payload_bytes -= self.payload_charge(tier, item);
+        }
+        if queue.items.is_empty() {
+            self.non_empty_mask
+                .fetch_and(!(1u8 << tier as usize), Ordering::SeqCst);
+        }
+        item
+    }
+
+    #[cfg(test)]
     pub fn try_pop_p0(&self) -> Option<T> {
         let bit = 1u8 << (QosTier::P0 as usize);
         if (self.non_empty_mask.load(Ordering::SeqCst) & bit) == 0 {
             return None;
         }
         let mut queue = self.queues[QosTier::P0 as usize].lock();
-        let item = queue.pop_front();
-        if queue.is_empty() {
-            self.non_empty_mask.fetch_and(!bit, Ordering::SeqCst);
-        }
-        item
+        self.pop_front(QosTier::P0, &mut queue)
     }
 
-    pub fn p0_notified(&self) -> tokio::sync::futures::Notified<'_> {
-        self.p0_notify.notified()
-    }
-
-    pub async fn pop_async(&self) -> Option<T> {
-        loop {
-            let notified = self.notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if let Some(item) = self.try_pop() {
-                return Some(item);
-            }
-            if self.closed.load(Ordering::Acquire) {
-                return self.try_pop();
-            }
-            notified.await;
-        }
+    pub(crate) fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.notify.notified()
     }
 
     pub async fn closed(&self) {
@@ -238,8 +277,19 @@ impl<T> QosScheduler<T> {
     pub fn close(&self) {
         if !self.closed.swap(true, Ordering::AcqRel) {
             self.notify.notify_waiters();
-            self.p0_notify.notify_waiters();
             self.close_notify.notify_waiters();
+        }
+    }
+
+    /// The writer owns final teardown after a graceful drain or a write failure.
+    pub(crate) fn close_and_discard(&self) {
+        self.close();
+        for (idx, queue) in self.queues.iter().enumerate() {
+            let mut queue = queue.lock();
+            queue.items.clear();
+            queue.payload_bytes = 0;
+            self.non_empty_mask
+                .fetch_and(!(1u8 << idx), Ordering::SeqCst);
         }
     }
 
@@ -551,11 +601,56 @@ mod tests {
         for i in 0..16 {
             sb.push(QosTier::P0, i).unwrap();
         }
-        sb.push_front(QosTier::P0, 42);
-        assert_eq!(sb.try_pop_p0(), Some(42));
-        sb.push_front(QosTier::P1, 777_777);
+        assert_eq!(sb.try_pop_p0(), Some(0));
         while sb.try_pop_p0().is_some() {}
-        assert_eq!(sb.try_pop(), Some(777_777));
+        assert_eq!(sb.try_pop(), Some(0));
+        sb.push(QosTier::P1, 9999).unwrap();
+    }
+
+    #[test]
+    fn reset_replacement_charges_only_retained_payload() {
+        let sched = QosScheduler::with_payload_budget(16, |item: &(u32, usize)| item.1);
+        let tier = QosTier::P1;
+        sched.push(tier, (1, 8)).unwrap();
+        sched.push(tier, (2, 8)).unwrap();
+        sched
+            .push_reset_replacing(tier, (1, 2), |item| item.0 == 1)
+            .unwrap();
+        sched.push(tier, (3, 6)).unwrap();
+        assert!(matches!(
+            sched.push(tier, (4, 1)),
+            Err(Error::ResourceExhausted(_))
+        ));
+        sched.push(QosTier::P0, (5, usize::MAX)).unwrap();
+        assert_eq!(sched.try_pop(), Some((5, usize::MAX)));
+
+        // A reset can use the reserved headroom, but cannot exceed it.
+        sched
+            .push_reset_replacing(tier, (4, RESET_PAYLOAD_HEADROOM), |_| false)
+            .unwrap();
+        assert!(matches!(
+            sched.push_reset_replacing(tier, (5, 1), |_| false),
+            Err(Error::ResourceExhausted(_))
+        ));
+        assert_eq!(sched.try_pop(), Some((2, 8)));
+        assert_eq!(sched.try_pop(), Some((1, 2)));
+        assert_eq!(sched.try_pop(), Some((3, 6)));
+        assert_eq!(sched.try_pop(), Some((4, RESET_PAYLOAD_HEADROOM)));
+        sched.push(tier, (6, 16)).unwrap();
+        assert!(matches!(
+            sched.push_reset_replacing(tier, (6, 17 + RESET_PAYLOAD_HEADROOM), |_| true),
+            Err(Error::ResourceExhausted(_))
+        ));
+        assert_eq!(sched.non_empty_mask.load(Ordering::SeqCst), 0);
+        sched.push(tier, (7, 16)).unwrap();
+
+        sched.close_and_discard();
+        assert!(sched.try_pop().is_none());
+        assert_eq!(sched.queues[tier as usize].lock().payload_bytes, 0);
+        assert!(matches!(
+            sched.push(tier, (8, 1)),
+            Err(Error::OutcomeUnknown(_))
+        ));
     }
 
     #[tokio::test]
@@ -634,11 +729,7 @@ mod tests {
                     scope.spawn(move || {
                         b.wait();
                         for i in 0..1000 {
-                            if i % 7 == 0 {
-                                s.push_front(tier, base + i);
-                            } else {
-                                s.push(tier, base + i).unwrap();
-                            }
+                            s.push(tier, base + i).unwrap();
                         }
                         d.fetch_add(1, Ordering::Release);
                     });

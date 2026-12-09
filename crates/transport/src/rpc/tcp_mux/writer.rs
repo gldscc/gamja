@@ -3,7 +3,7 @@
 use crate::rpc::{
     frame::{FrameHeader, HEADER_BYTES, QosTier},
     protocol::{FrameParts, FrameReadErrorMessages, read_frame_with_buf},
-    qos::{CreditGate, QosScheduler},
+    qos::{CreditGate, QosScheduler, QueuePop},
 };
 use bytes::{Bytes, BytesMut};
 use model::Result;
@@ -84,58 +84,63 @@ pub(crate) async fn run_writer<W: AsyncWrite + Unpin>(
     timeout: Duration,
 ) {
     let mut batch: Vec<FrameParts> = Vec::with_capacity(MAX_COALESCED_FRAMES + 1);
-    'outer: while let Some(mut first) = sched.pop_async().await {
-        batch.clear();
-        if !try_consume_frame_credit_nonblocking(&first, &credit_gate) {
-            let Some(ready) =
-                wait_for_send_credit_or_p0(first, &sched, &credit_gate, timeout).await
-            else {
-                break 'outer;
-            };
-            first = ready;
-        }
+    while let Some(first) = next_ready_frame(&sched, &credit_gate, timeout, || {
+        sched.try_pop_if(|frame| try_consume_frame_credit_nonblocking(frame, &credit_gate))
+    })
+    .await
+    {
         batch.push(first);
         coalesce_ready_frames(&mut batch, &sched, &credit_gate);
 
         if write_frame_batch(&mut writer, &batch).await.is_err() || writer.flush().await.is_err() {
             break;
         }
+        batch.clear();
     }
-    sched.close();
+    sched.close_and_discard();
 }
 
-async fn wait_for_send_credit_or_p0(
-    first: FrameParts,
+async fn next_ready_frame(
     sched: &QosScheduler<FrameParts>,
     credit_gate: &CreditGate,
     timeout: Duration,
+    mut try_pop: impl FnMut() -> QueuePop<FrameParts>,
 ) -> Option<FrameParts> {
-    let deadline = tokio::time::Instant::now() + timeout;
+    let mut deadline = None;
     loop {
         let credit_notified = credit_gate.send_credit_notified();
         tokio::pin!(credit_notified);
         credit_notified.as_mut().enable();
 
-        let p0_notified = sched.p0_notified();
-        tokio::pin!(p0_notified);
-        p0_notified.as_mut().enable();
+        let queue_notified = sched.notified();
+        tokio::pin!(queue_notified);
+        queue_notified.as_mut().enable();
 
-        if let Some(p0) = sched.try_pop_p0() {
-            let first_tier = first.header.qos;
-            sched.push_front(first_tier, first);
-            return Some(p0);
-        }
-        if try_consume_frame_credit_nonblocking(&first, credit_gate) {
-            return Some(first);
-        }
-        if sched.is_closed() {
-            return None;
-        }
-        tokio::select! {
-            _ = &mut credit_notified => {}
-            _ = &mut p0_notified => {}
-            _ = tokio::time::sleep_until(deadline) => {
-                return None;
+        match try_pop() {
+            QueuePop::Ready(frame) => return Some(frame),
+            _ if sched.is_closed() => {
+                // A producer can enqueue its final response after the first scan
+                // and finish before the server closes the queue.
+                return match try_pop() {
+                    QueuePop::Ready(frame) => Some(frame),
+                    QueuePop::Empty | QueuePop::Blocked => None,
+                };
+            }
+            QueuePop::Empty => {
+                deadline = None;
+                queue_notified.await;
+            }
+            QueuePop::Blocked => {
+                let deadline =
+                    *deadline.get_or_insert_with(|| tokio::time::Instant::now() + timeout);
+                if tokio::time::Instant::now() >= deadline {
+                    return None;
+                }
+                tokio::select! {
+                    _ = &mut credit_notified => {}
+                    _ = &mut queue_notified => {}
+                    _ = tokio::time::sleep_until(deadline) => return None,
+                }
             }
         }
     }
@@ -147,14 +152,11 @@ fn coalesce_ready_frames(
     credit_gate: &CreditGate,
 ) {
     while batch.len() <= MAX_COALESCED_FRAMES {
-        let Some(next) = sched.try_pop() else {
+        let QueuePop::Ready(next) =
+            sched.try_pop_if(|frame| try_consume_frame_credit_nonblocking(frame, credit_gate))
+        else {
             break;
         };
-        if !try_consume_frame_credit_nonblocking(&next, credit_gate) {
-            let next_tier = next.header.qos;
-            sched.push_front(next_tier, next);
-            break;
-        }
         batch.push(next);
     }
 }
@@ -170,11 +172,106 @@ fn try_consume_frame_credit_nonblocking(frame: &FrameParts, credit_gate: &Credit
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rpc::frame::{FLAG_FIN, opcode};
+    use crate::rpc::frame::{FLAG_FIN, FLAG_RESPONSE, opcode};
 
     fn mk_frame(qos: QosTier, op: u8, sid: u32, len: usize, b: u8) -> FrameParts {
         let h = FrameHeader::new(qos, FLAG_FIN, op, sid, len as u32, 64).unwrap();
         FrameParts::single(h, Bytes::from(vec![b; len]))
+    }
+
+    #[tokio::test]
+    async fn writer_rescans_when_final_response_arrives_before_close() {
+        let sched = QosScheduler::new();
+        let gate = CreditGate::new(4096, None);
+        let mut final_response = Some(FrameParts::single(
+            FrameHeader::new(
+                QosTier::P1,
+                FLAG_RESPONSE | FLAG_FIN,
+                opcode::TABLE_OP,
+                1,
+                1,
+                0,
+            )
+            .unwrap(),
+            Bytes::from_static(b"x"),
+        ));
+        let frame = next_ready_frame(&sched, &gate, Duration::ZERO, || {
+            let popped = sched.try_pop_if(|f| try_consume_frame_credit_nonblocking(f, &gate));
+            if let Some(response) = final_response.take() {
+                assert!(matches!(popped, QueuePop::Empty));
+                sched.push(QosTier::P1, response).unwrap();
+                sched.close();
+            }
+            popped
+        })
+        .await
+        .expect("the final response must survive graceful closure");
+        assert!(frame.header.is_response() && frame.header.is_fin());
+        assert_eq!(frame.head, Bytes::from_static(b"x"));
+    }
+
+    #[tokio::test]
+    async fn writer_retains_byte_charge_until_a_frame_can_send() {
+        let budget = crate::rpc::frame::MAX_FRAME_BODY;
+        let sched = QosScheduler::with_payload_budget(budget, FrameParts::total_payload_len);
+        let gate = CreditGate::new(budget, None);
+        gate.grant_send_credit(0);
+
+        let data = Bytes::from(vec![0; budget]);
+        let data_frame = |tier, stream_id| {
+            FrameParts::new(
+                FrameHeader::new(
+                    tier,
+                    FLAG_FIN,
+                    opcode::TABLE_OP,
+                    stream_id,
+                    budget as u32,
+                    0,
+                )
+                .unwrap(),
+                data.slice(..1),
+                data.slice(1..),
+            )
+        };
+        for tier in [QosTier::P1, QosTier::P2] {
+            sched.push(tier, data_frame(tier, 1)).unwrap();
+        }
+        let try_pop = || sched.try_pop_if(|f| try_consume_frame_credit_nonblocking(f, &gate));
+        let mut ready = std::pin::pin!(next_ready_frame(
+            &sched,
+            &gate,
+            Duration::from_secs(30),
+            try_pop
+        ));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(ready.as_mut().poll(&mut cx).is_pending());
+        for tier in [QosTier::P1, QosTier::P2] {
+            let extra = mk_frame(tier, opcode::TABLE_OP, 2, 1, 0);
+            assert!(matches!(
+                sched.push(tier, extra),
+                Err(model::Error::ResourceExhausted(_))
+            ));
+        }
+        sched
+            .push(QosTier::P0, FrameParts::empty(FrameHeader::credit(32)))
+            .unwrap();
+        assert!(ready.await.unwrap().header.is_credit());
+
+        gate.grant_send_credit(u16::MAX);
+        let first = next_ready_frame(&sched, &gate, Duration::ZERO, try_pop)
+            .await
+            .unwrap();
+        assert_eq!(first.header.qos, QosTier::P1);
+        sched.push(QosTier::P1, data_frame(QosTier::P1, 3)).unwrap();
+        // Coalescing must also leave credit-blocked data charged.
+        let mut batch = vec![first];
+        coalesce_ready_frames(&mut batch, &sched, &gate);
+        assert_eq!(batch.len(), 1);
+        let extra = mk_frame(QosTier::P1, opcode::TABLE_OP, 4, 1, 0);
+        assert!(matches!(
+            sched.push(QosTier::P1, extra),
+            Err(model::Error::ResourceExhausted(_))
+        ));
     }
 
     #[tokio::test]

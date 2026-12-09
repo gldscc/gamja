@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     rpc::{
-        frame::{DEFAULT_WINDOW_BYTES, FrameHeader, QosTier},
+        frame::{DEFAULT_WINDOW_BYTES, FLAG_RESPONSE, FrameHeader, MAX_FRAME_BODY, QosTier},
         protocol::{FrameEmit, FrameParts, decode_inbound_request, stream_response_frames},
         qos::{CreditGate, QosScheduler},
     },
@@ -27,6 +27,13 @@ use tokio::{
 /// while still bounding per-stream memory and isolating genuinely stalled consumers.
 const SERVER_STREAM_CHANNEL_CAPACITY: usize = 128;
 
+/// Normal queued response payload per P1/P2 tier, sized for two maximum-size frames.
+const RESPONSE_QUEUE_BYTES_PER_TIER: usize = 2 * MAX_FRAME_BODY;
+
+fn response_scheduler() -> QosScheduler<FrameParts> {
+    QosScheduler::with_payload_budget(RESPONSE_QUEUE_BYTES_PER_TIER, FrameParts::total_payload_len)
+}
+
 /// Server-side `GJRPC01` multiplexed TCP connection loop with graceful shutdown drain.
 pub(crate) async fn serve_connection<S>(
     stream: S,
@@ -41,7 +48,7 @@ pub(crate) async fn serve_connection<S>(
     }
     let timeout = state.config.request_timeout;
     let (reader, writer) = tokio::io::split(stream);
-    let sched = Arc::new(QosScheduler::<FrameParts>::new());
+    let sched = Arc::new(response_scheduler());
     let credit_gate = Arc::new(CreditGate::new(
         DEFAULT_WINDOW_BYTES,
         state.config.memory_reserve.clone(),
@@ -549,9 +556,26 @@ impl FrameEmit for &QosScheduler<FrameParts> {
     }
 
     async fn emit_stream_reset(&mut self, parts: FrameParts) -> Result<()> {
-        let qos = parts.header.qos;
-        let stream_id = parts.header.stream_id;
-        self.push_reset_replacing(qos, parts, |f| f.header.stream_id == stream_id)
+        let header = parts.header;
+        let replace = |f: &FrameParts| f.header.stream_id == header.stream_id;
+        let result = self.push_reset_replacing(header.qos, parts, replace);
+        let result = match result {
+            Err(Error::ResourceExhausted(_)) if header.payload_len != 0 => {
+                // The existing FIN|ERROR abort needs a slot but no payload budget.
+                let abort = FrameParts::empty(FrameHeader {
+                    flags: header.flags & !FLAG_RESPONSE,
+                    payload_len: 0,
+                    ..header
+                });
+                self.push_reset_replacing(header.qos, abort, replace)
+            }
+            result => result,
+        };
+        if matches!(&result, Err(Error::ResourceExhausted(_))) {
+            // With no reset slot left, closing the connection terminates the caller's wait.
+            self.close();
+        }
+        result
     }
 }
 
@@ -684,43 +708,46 @@ mod tests {
             qos::MAX_QOS_DATA_QUEUE_LEN,
         };
 
-        let sched = QosScheduler::<FrameParts>::new();
         let gate = CreditGate::new(DEFAULT_WINDOW_BYTES, None);
-        for i in 0..MAX_QOS_DATA_QUEUE_LEN {
-            sched
-                .push(
+        for (count, payload) in [
+            (MAX_QOS_DATA_QUEUE_LEN, Bytes::new()),
+            (
+                RESPONSE_QUEUE_BYTES_PER_TIER / MAX_FRAME_BODY,
+                Bytes::from(vec![0; MAX_FRAME_BODY]),
+            ),
+        ] {
+            let sched = response_scheduler();
+            for i in 0..count {
+                let header = FrameHeader::new(
                     QosTier::P1,
-                    FrameParts::empty(
-                        FrameHeader::new(
-                            QosTier::P1,
-                            FLAG_FIN,
-                            opcode::TABLE_OP,
-                            10_000 + i as u32,
-                            0,
-                            64,
-                        )
-                        .unwrap(),
-                    ),
+                    FLAG_FIN,
+                    opcode::TABLE_OP,
+                    10_000 + i as u32,
+                    payload.len() as u32,
+                    64,
                 )
                 .unwrap();
-        }
-        let req_hdr = FrameHeader::new(QosTier::P1, FLAG_FIN, opcode::TABLE_OP, 42, 0, 64).unwrap();
-        let resp = crate::server::reply_error(Error::InvalidArgument("x".into()));
-        push_response_frames(&sched, &gate, &req_hdr, resp).await;
-
-        let mut saw_reset = false;
-        while let Some(frame) = sched.try_pop() {
-            if frame.header.stream_id == 42 {
-                assert!(
-                    frame.header.is_response() && frame.header.is_fin() && frame.header.is_error()
-                );
-                saw_reset = true;
+                sched
+                    .push(QosTier::P1, FrameParts::single(header, payload.clone()))
+                    .unwrap();
             }
+            let req_hdr =
+                FrameHeader::new(QosTier::P1, FLAG_FIN, opcode::TABLE_OP, 42, 0, 64).unwrap();
+            let resp = crate::server::reply_error(Error::InvalidArgument("x".into()));
+            push_response_frames(&sched, &gate, &req_hdr, resp).await;
+
+            let reset = std::iter::from_fn(|| sched.try_pop())
+                .find(|frame| frame.header.stream_id == 42)
+                .expect("server must emit a reset when the outbound queue is full");
+            assert!(reset.header.is_response() && reset.header.is_fin() && reset.header.is_error());
+            assert_eq!(
+                crate::rpc::frame::ResponseHead::decode(&reset.head)
+                    .unwrap()
+                    .0
+                    .status,
+                503
+            );
         }
-        assert!(
-            saw_reset,
-            "server must emit FLAG_RESPONSE|FLAG_FIN|FLAG_ERROR when outbound queue is full"
-        );
 
         // Mid-stream abort frame (FLAG_FIN | FLAG_ERROR without FLAG_RESPONSE) fails response stream cleanly.
         let (tx, mut rx) = mpsc::channel(4);
@@ -738,5 +765,66 @@ mod tests {
             rx.recv().await,
             Some(Err(Error::ResourceExhausted(_)))
         ));
+    }
+
+    #[tokio::test]
+    async fn server_response_aborts_when_reset_byte_headroom_is_exhausted() {
+        use crate::rpc::{
+            frame::{FLAG_ERROR, FLAG_FIN, ResponseHead, opcode},
+            protocol::open_response_stream,
+            qos::RESET_PAYLOAD_HEADROOM,
+        };
+
+        let data = Bytes::from_static(b"queued response");
+        let sched = QosScheduler::with_payload_budget(data.len(), FrameParts::total_payload_len);
+        let gate = CreditGate::new(DEFAULT_WINDOW_BYTES, None);
+        let tier = QosTier::P1;
+        let data_hdr = FrameHeader::new(
+            tier,
+            FLAG_RESPONSE | FLAG_FIN,
+            opcode::TABLE_OP,
+            1,
+            data.len() as u32,
+            64,
+        )
+        .unwrap();
+        sched
+            .push(tier, FrameParts::single(data_hdr, data.clone()))
+            .unwrap();
+
+        // Fill the reset headroom with real header-only 503s through the response path.
+        let reset_size = ResponseHead::encode_parts(503, &hyper::HeaderMap::new())
+            .unwrap()
+            .len();
+        let reset_count = (RESET_PAYLOAD_HEADROOM / reset_size) as u32;
+        let overflow_id = reset_count + 2;
+        for id in 2..=overflow_id {
+            let req = FrameHeader::new(tier, FLAG_FIN, opcode::TABLE_OP, id, 0, 64).unwrap();
+            let response = crate::server::reply_error(Error::InvalidArgument("x".into()));
+            push_response_frames(&sched, &gate, &req, response).await;
+        }
+        assert!(!sched.is_closed());
+        sched
+            .push(QosTier::P0, FrameParts::empty(FrameHeader::credit(64)))
+            .unwrap();
+        assert!(sched.try_pop().unwrap().header.is_credit());
+        assert_eq!(sched.try_pop().unwrap().head, data);
+        for id in 2..overflow_id {
+            let reset = sched.try_pop().unwrap();
+            assert_eq!(reset.header.stream_id, id);
+            assert_eq!(ResponseHead::decode(&reset.head).unwrap().0.status, 503);
+        }
+        let abort = sched
+            .try_pop()
+            .expect("overloaded response must have a terminal reset");
+        assert_eq!(abort.header.qos, tier);
+        assert_eq!(abort.header.flags, FLAG_FIN | FLAG_ERROR);
+        assert_eq!(abort.header.payload_len, 0);
+        assert_eq!(abort.total_payload_len(), 0);
+        assert!(matches!(
+            open_response_stream(abort.header, abort.head, overflow_id),
+            Err(Error::ResourceExhausted(_))
+        ));
+        assert!(sched.try_pop().is_none());
     }
 }
