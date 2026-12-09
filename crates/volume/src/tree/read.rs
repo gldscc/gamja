@@ -30,6 +30,9 @@ pub struct Cursor {
     reverse: bool,
     frames: Vec<Frame>,
     leaf: std::vec::IntoIter<Entry>,
+    leaf_prefix_proven: usize,
+    leaf_past_prefix: Option<usize>,
+    last_entry_prefix: Option<bool>,
     initialized: bool,
     finished: bool,
 }
@@ -45,6 +48,9 @@ impl Cursor {
             reverse,
             frames: Vec::new(),
             leaf: Vec::new().into_iter(),
+            leaf_prefix_proven: 0,
+            leaf_past_prefix: None,
+            last_entry_prefix: None,
             initialized: false,
             finished: false,
         })
@@ -169,7 +175,15 @@ impl Cursor {
         };
         let (mut frames, leaf, entries) = path::seek(reader, root, target)?;
         let position = match self.after.as_deref() {
-            Some(key) => path::position(reader, &entries, key, !self.reverse && !self.inclusive)?,
+            Some(key) if !self.reverse => {
+                let pos = path::position_with_prefix(reader, &entries, key, !self.inclusive)?;
+                self.leaf_prefix_proven = pos.proven_in_prefix_end.saturating_sub(pos.index);
+                self.leaf_past_prefix = pos
+                    .known_past_prefix
+                    .map(|cut| cut.saturating_sub(pos.index));
+                pos.index
+            }
+            Some(key) => path::position(reader, &entries, key, false)?,
             None if self.reverse => entries.len(),
             None => 0,
         };
@@ -199,14 +213,71 @@ impl Cursor {
                 self.leaf.next()
             };
             if entry.is_some() {
+                if !self.reverse {
+                    if self.leaf_prefix_proven > 0 {
+                        self.leaf_prefix_proven -= 1;
+                        self.last_entry_prefix = Some(true);
+                    } else if self.leaf_past_prefix == Some(0) {
+                        self.last_entry_prefix = Some(false);
+                    } else {
+                        self.last_entry_prefix = None;
+                    }
+                    if let Some(remaining) = self.leaf_past_prefix.as_mut() {
+                        *remaining = remaining.saturating_sub(1);
+                    }
+                }
                 return Ok(entry);
             }
-            self.leaf = Vec::new().into_iter();
+            self.clear_leaf();
             if !self.advance(reader)? {
                 self.finished = true;
                 return Ok(None);
             }
         }
+    }
+    pub(super) fn leaf_is_empty(&self) -> bool {
+        self.leaf.as_slice().is_empty()
+    }
+    pub(super) fn at_end(&self) -> bool {
+        self.finished
+            || (self.initialized
+                && self.leaf.as_slice().is_empty()
+                && self.frames.last().is_none_or(|f| f.bounds.upper.is_none()))
+    }
+    /// Zero-I/O prefix membership proof for the entry most recently returned by `next_entry`.
+    pub(super) fn last_entry_prefix_state(&self, prefix: &[u8]) -> Option<bool> {
+        if prefix.is_empty() {
+            return Some(true);
+        }
+        if self.reverse || self.after.as_deref() != Some(prefix) {
+            return None;
+        }
+        if prefix.iter().all(|&b| b == u8::MAX) {
+            return Some(true);
+        }
+        if let Some(known) = self.last_entry_prefix {
+            return Some(known);
+        }
+        if self.leaf.as_slice().iter().any(|entry| {
+            matches!(&entry.key, Key::Inline(bytes) if le_prefix_end(bytes.as_slice(), prefix))
+        }) {
+            return Some(true);
+        }
+        if self.frames.iter().any(|frame| {
+            matches!(
+                &frame.bounds.upper,
+                Some(Key::Inline(bytes)) if le_prefix_end(bytes.as_slice(), prefix)
+            )
+        }) {
+            return Some(true);
+        }
+        None
+    }
+    fn clear_leaf(&mut self) {
+        self.leaf = Vec::new().into_iter();
+        self.leaf_prefix_proven = 0;
+        self.leaf_past_prefix = None;
+        self.last_entry_prefix = None;
     }
     /// Both forward cursors just yielded the same key in pinned views of one Store.
     pub(super) fn skip_shared<R: PageRead + ?Sized, S: PageRead + ?Sized>(
@@ -228,8 +299,8 @@ impl Cursor {
             // Dropping the shared frame positions advance() at its next sibling.
             self.frames.truncate(self.frames.len() - shared);
             other.frames.truncate(other.frames.len() - shared);
-            self.leaf = Vec::new().into_iter();
-            other.leaf = Vec::new().into_iter();
+            self.clear_leaf();
+            other.clear_leaf();
         }
         if !self.leaf.as_slice().is_empty() || !other.leaf.as_slice().is_empty() {
             return Ok(());
@@ -314,6 +385,9 @@ impl Cursor {
             match node {
                 Node::Leaf(entries) => {
                     self.leaf = entries.into_iter();
+                    self.leaf_prefix_proven = 0;
+                    self.leaf_past_prefix = None;
+                    self.last_entry_prefix = None;
                     self.frames.push(frame);
                     return Ok(());
                 }
@@ -327,6 +401,30 @@ impl Cursor {
                     level = current - 1;
                     frame.index = index;
                     self.frames.push(frame);
+                }
+            }
+        }
+    }
+}
+
+/// Returns `true` iff `bytes <= prefix_end(prefix)` without allocating.
+/// When `prefix` is all `0xFF` bytes (no finite exclusive end), returns `true`.
+fn le_prefix_end(bytes: &[u8], prefix: &[u8]) -> bool {
+    let Some(last) = prefix.iter().rposition(|&b| b != u8::MAX) else {
+        return true;
+    };
+    let head = last.min(bytes.len());
+    match bytes[..head].cmp(&prefix[..head]) {
+        std::cmp::Ordering::Less => true,
+        std::cmp::Ordering::Greater => false,
+        std::cmp::Ordering::Equal => {
+            if bytes.len() <= last {
+                true
+            } else {
+                match bytes[last].cmp(&(prefix[last] + 1)) {
+                    std::cmp::Ordering::Less => true,
+                    std::cmp::Ordering::Greater => false,
+                    std::cmp::Ordering::Equal => bytes.len() == last + 1,
                 }
             }
         }

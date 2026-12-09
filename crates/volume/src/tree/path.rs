@@ -150,6 +150,12 @@ pub(super) fn seek<R: PageRead + ?Sized>(
         }
     }
 }
+pub(super) struct PrefixPosition {
+    pub index: usize,
+    pub proven_in_prefix_end: usize,
+    pub known_past_prefix: Option<usize>,
+}
+
 pub(super) fn position<R: PageRead + ?Sized>(
     reader: &R,
     entries: &[Entry],
@@ -167,4 +173,36 @@ pub(super) fn position<R: PageRead + ?Sized>(
         }
     }
     Ok(low)
+}
+
+pub(super) fn position_with_prefix<R: PageRead + ?Sized>(
+    reader: &R,
+    entries: &[Entry],
+    key: &[u8],
+    upper: bool,
+) -> Result<PrefixPosition> {
+    let (mut low, mut high) = (0, entries.len());
+    let mut proven_in_prefix_end = 0;
+    let mut known_past_prefix: Option<usize> = None;
+    while low < high {
+        let middle = low + (high - low) / 2;
+        let (order, in_prefix) = entries[middle].key.compare_prefix(reader, key)?;
+        if order == Ordering::Greater {
+            if in_prefix {
+                proven_in_prefix_end = proven_in_prefix_end.max(middle + 1);
+            } else {
+                known_past_prefix = Some(known_past_prefix.map_or(middle, |cur| cur.min(middle)));
+            }
+        }
+        if order == Ordering::Less || (upper && order == Ordering::Equal) {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    Ok(PrefixPosition {
+        index: low,
+        proven_in_prefix_end,
+        known_past_prefix,
+    })
 }
