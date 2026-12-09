@@ -1,5 +1,9 @@
-use super::{Snapshot, read::reserve_cursor};
-use crate::{Result, budget::Lease, tree};
+use super::{Inner, Snapshot, read};
+use crate::{
+    Error, Result,
+    budget::{Class, Lease},
+    tree,
+};
 use std::borrow::Borrow;
 
 /// A sorted bounded-memory export. Keeps its source root protected until dropped.
@@ -7,7 +11,8 @@ use std::borrow::Borrow;
 pub struct Export<S = Snapshot> {
     cursor: tree::Cursor,
     last_overlay_key: Option<Vec<u8>>,
-    stored: Option<Row>,
+    stored: Option<tree::RowCandidate>,
+    failed: bool,
     snapshot: S,
     _working: Lease,
 }
@@ -17,6 +22,14 @@ pub struct Row {
     pub(super) lease: Lease,
 }
 impl Row {
+    pub(super) fn charge(inner: &Inner, key_bytes: usize, value_bytes: usize) -> Result<usize> {
+        key_bytes
+            .checked_add(value_bytes)
+            .and_then(|bytes| bytes.checked_add(read::ALLOCATION_OVERHEAD))
+            .filter(|&bytes| bytes <= inner.budget.limits().max_result_bytes)
+            .ok_or_else(crate::budget::exhausted)
+    }
+
     pub fn key(&self) -> &[u8] {
         &self.key
     }
@@ -36,12 +49,17 @@ impl<S: Borrow<Snapshot>> Export<S> {
     pub fn from_snapshot(snapshot: S, after: Option<&[u8]>) -> Result<Self> {
         let view = snapshot.borrow();
         view.check_pin()?;
-        let working = reserve_cursor(&view.inner)?;
+        let mut working = read::reserve_cursor(&view.inner)?;
+        // The pending base key and overlay resume key can both outlive a cursor step.
+        let has_overlay = !view.overlay.is_empty();
+        let overlay_key_bytes = if has_overlay { tree::MAX_KEY_BYTES } else { 0 };
+        working.resize(working.bytes() + tree::MAX_KEY_BYTES + overlay_key_bytes)?;
         let cursor = view.tree.cursor(after)?;
         Ok(Self {
             cursor,
-            last_overlay_key: after.map(<[u8]>::to_vec),
+            last_overlay_key: after.filter(|_| has_overlay).map(<[u8]>::to_vec),
             stored: None,
+            failed: false,
             snapshot,
             _working: working,
         })
@@ -49,40 +67,54 @@ impl<S: Borrow<Snapshot>> Export<S> {
     pub fn generation(&self) -> u64 {
         self.snapshot().generation()
     }
+    /// Read the next row in key order. A failed result reservation leaves that row pending.
+    /// Failure while stepping the tree or materializing a reserved row invalidates the export.
     pub fn next_row(&mut self) -> Result<Option<Row>> {
+        if self.failed {
+            return Err(Error::conflict(
+                "export cursor invalidated by an earlier error",
+            ));
+        }
         let view = self.snapshot.borrow();
         view.check_pin()?;
-        if view.overlay.is_empty() {
-            return super::read::next_row(view, &view.inner, &mut self.cursor);
-        }
         let overlay_next = view
             .overlay
             .range_scan(self.last_overlay_key.as_deref(), false)
             .next();
         if self.stored.is_none() {
-            self.stored =
-                super::read::next_row_where(view, &view.inner, &mut self.cursor, |key| {
-                    !view.overlay.contains_key(key)
-                })?;
+            self.stored = self
+                .cursor
+                .next_candidate_where(view, |key| !view.overlay.contains_key(key))
+                .inspect_err(|_| self.failed = true)?;
         }
         match (overlay_next, self.stored.take()) {
-            (Some((key, value)), Some(stored_row)) => {
-                if key < stored_row.key.as_slice() {
-                    self.stored = Some(stored_row);
-                    let row = super::read::retain_row(&view.inner, key, value)?;
-                    self.last_overlay_key = Some(row.key.clone());
-                    Ok(Some(row))
-                } else {
-                    Ok(Some(stored_row))
-                }
-            }
-            (Some((key, value)), None) => {
-                let row = super::read::retain_row(&view.inner, key, value)?;
+            (Some((key, value)), stored)
+                if stored.as_ref().is_none_or(|row| key < row.key.as_slice()) =>
+            {
+                self.stored = stored;
+                let row = read::retain_row(&view.inner, key, value)?;
                 self.last_overlay_key = Some(row.key.clone());
                 Ok(Some(row))
             }
-            (None, Some(stored_row)) => Ok(Some(stored_row)),
-            (None, None) => Ok(None),
+            (_, Some(stored)) => {
+                let reservation =
+                    Row::charge(&view.inner, stored.key.capacity(), stored.value_len())
+                        .and_then(|bytes| view.inner.reserve(bytes, Class::General));
+                let mut lease = match reservation {
+                    Ok(lease) => lease,
+                    Err(error) => {
+                        self.stored = Some(stored);
+                        return Err(error);
+                    }
+                };
+                let result = (|| {
+                    let (key, value) = stored.materialize(view)?;
+                    lease.resize(Row::charge(&view.inner, key.capacity(), value.capacity())?)?;
+                    Ok(Some(Row { key, value, lease }))
+                })();
+                result.inspect_err(|_| self.failed = true)
+            }
+            (_, None) => Ok(None),
         }
     }
     pub fn snapshot(&self) -> &Snapshot {

@@ -35,7 +35,6 @@ pub(in crate::transaction) fn next_row_where(
     cursor: &mut tree::Cursor,
     include: impl FnMut(&[u8]) -> bool,
 ) -> Result<Option<Row>> {
-    let budget = &inner.budget;
     let mut lease = inner.reserve(
         tree::MAX_KEY_BYTES + tree::MAX_VALUE_BYTES + ALLOCATION_OVERHEAD,
         Class::General,
@@ -43,29 +42,14 @@ pub(in crate::transaction) fn next_row_where(
     match cursor.next_where(reader, include)? {
         None => Ok(None),
         Some((key, value)) => {
-            let charged = key
-                .capacity()
-                .checked_add(value.capacity())
-                .and_then(|bytes| bytes.checked_add(ALLOCATION_OVERHEAD))
-                .ok_or_else(crate::budget::exhausted)?;
-            if charged > budget.limits().max_result_bytes {
-                return Err(crate::budget::exhausted());
-            }
-            lease.resize(charged)?;
+            lease.resize(Row::charge(inner, key.capacity(), value.capacity())?)?;
             Ok(Some(Row { key, value, lease }))
         }
     }
 }
 
 pub(in crate::transaction) fn retain_row(inner: &Inner, key: &[u8], value: &[u8]) -> Result<Row> {
-    let charged = key
-        .len()
-        .checked_add(value.len())
-        .and_then(|n| n.checked_add(ALLOCATION_OVERHEAD))
-        .ok_or_else(crate::budget::exhausted)?;
-    if charged > inner.budget.limits().max_result_bytes {
-        return Err(crate::budget::exhausted());
-    }
+    let charged = Row::charge(inner, key.len(), value.len())?;
     let lease = inner.reserve(charged, Class::General)?;
     Ok(Row {
         key: key.to_vec(),

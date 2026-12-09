@@ -20,6 +20,83 @@ fn bytes(store: &Store, key: &[u8]) -> Option<Vec<u8>> {
 }
 
 #[test]
+fn base_export_preserves_position_on_row_budget_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = create(
+        &dir.path().join("base-export"),
+        Limits {
+            max_result_bytes: 1024,
+            ..Limits::default()
+        },
+    );
+    store
+        .transaction(|tx| {
+            tx.put(b"a", b"first")?;
+            tx.put(b"b", &[0; PAGE_BYTES])?;
+            tx.put(b"c", b"last")
+        })
+        .unwrap();
+    let mut export = store.export(None).unwrap();
+    assert_eq!(export.next_row().unwrap().unwrap().key(), b"a");
+    for _ in 0..2 {
+        assert!(matches!(
+            export.next_row(),
+            Err(Error::ResourceExhausted(_))
+        ));
+    }
+    let mut resumed = store.export(Some(b"b")).unwrap();
+    assert_eq!(resumed.next_row().unwrap().unwrap().key(), b"c");
+    assert!(resumed.next_row().unwrap().is_none());
+}
+
+#[test]
+fn mixed_export_orders_keys_before_charging_stored_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = create(
+        &dir.path().join("mixed-export"),
+        Limits {
+            max_result_bytes: 1024,
+            ..Limits::default()
+        },
+    );
+    store
+        .transaction(|tx| {
+            tx.put(b"a", &[0; PAGE_BYTES])?;
+            tx.put(b"c", &[0; PAGE_BYTES + 1])?;
+            tx.put(b"e", b"last")
+        })
+        .unwrap();
+    store
+        .commit_kv_ops(
+            &[
+                KvOp::Delete(b"a"),
+                KvOp::Put(b"b", b"first visible row"),
+                KvOp::Put(b"d", b"after oversized row"),
+            ],
+            DEFAULT_KV_COMMIT_TIMEOUT,
+        )
+        .unwrap();
+    assert_eq!(store.overlay_pending_ops(), 3);
+
+    let mut export = store.export(None).unwrap();
+    let first = export.next_row().unwrap().unwrap();
+    assert_eq!(
+        (first.key(), first.value()),
+        (&b"b"[..], &b"first visible row"[..])
+    );
+    for _ in 0..2 {
+        assert!(matches!(
+            export.next_row(),
+            Err(Error::ResourceExhausted(_))
+        ));
+    }
+    let mut resumed = store.export(Some(b"c")).unwrap();
+    assert_eq!(resumed.next_row().unwrap().unwrap().key(), b"d");
+    assert_eq!(resumed.next_row().unwrap().unwrap().key(), b"e");
+    assert!(resumed.next_row().unwrap().is_none());
+}
+
+#[test]
 fn commits_isolation_aborts_payload_scans_and_prefix_delta() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("image");
