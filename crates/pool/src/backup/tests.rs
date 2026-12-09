@@ -452,3 +452,95 @@ fn restore_pitr_preflights_all_objects_before_delivering_any_output() -> Result<
     );
     Ok(())
 }
+
+#[test]
+fn reserved_staging_prefix_is_rejected_and_valid_snapshots_resolve_by_timestamp() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let engine = IncrementalBackupEngine::open(dir.path(), 1024)?;
+
+    for reserved in [".tmp-", ".tmp-user-snapshot", ".tmp-a"] {
+        let create_res = engine.create_backup(
+            reserved,
+            None,
+            1_000,
+            [Ok(BackupObjectInput::from_bytes(
+                1,
+                "k",
+                1,
+                b"payload".to_vec(),
+            ))],
+        );
+        assert!(
+            matches!(create_res, Err(Error::InvalidArgument(_))),
+            "create_backup must reject reserved staging prefix '{reserved}'"
+        );
+        assert!(
+            !engine.snapshot_dir(reserved).exists(),
+            "rejected snapshot '{reserved}' must not create a directory"
+        );
+        assert!(
+            matches!(
+                engine.verify_backup(reserved),
+                Err(Error::InvalidArgument(_))
+            ),
+            "verify_backup must reject reserved staging prefix '{reserved}'"
+        );
+        assert!(
+            matches!(
+                engine.restore_pitr(PitrTarget::SnapshotId(reserved.into()), |_, _| Ok(())),
+                Err(Error::InvalidArgument(_))
+            ),
+            "restore_pitr must reject reserved staging prefix '{reserved}'"
+        );
+    }
+
+    // Valid published snapshots—including non-reserved dot/tmp-like IDs—must succeed and
+    // remain eligible for PITR timestamp resolution even when an unfinished staging dir exists.
+    engine.create_backup(
+        "snap-1",
+        None,
+        1_000,
+        [Ok(BackupObjectInput::from_bytes(1, "k", 1, b"v1".to_vec()))],
+    )?;
+    assert!(
+        matches!(
+            engine.create_backup(
+                "snap-bad-base",
+                Some(".tmp-base"),
+                1_500,
+                [Ok(BackupObjectInput::from_bytes(1, "k", 2, b"v2".to_vec()))],
+            ),
+            Err(Error::InvalidArgument(_))
+        ),
+        "create_backup must reject reserved staging prefix in base_snapshot_id"
+    );
+    engine.create_backup(
+        ".tmp_valid",
+        Some("snap-1"),
+        2_000,
+        [Ok(BackupObjectInput::from_bytes(1, "k", 2, b"v2".to_vec()))],
+    )?;
+
+    // Simulate an unfinished staging directory left behind on disk.
+    fs::create_dir_all(engine.snapshot_dir(".tmp-unfinished"))?;
+
+    let mut payload_t1 = Vec::new();
+    let r1 = engine.restore_pitr(PitrTarget::TimestampMs(1_500), |_meta, stream| {
+        payload_t1.clear();
+        stream.write_to(&mut payload_t1)?;
+        Ok(())
+    })?;
+    assert_eq!(r1.snapshot_id, "snap-1");
+    assert_eq!(payload_t1, b"v1");
+
+    let mut payload_t2 = Vec::new();
+    let r2 = engine.restore_pitr(PitrTarget::TimestampMs(2_500), |_meta, stream| {
+        payload_t2.clear();
+        stream.write_to(&mut payload_t2)?;
+        Ok(())
+    })?;
+    assert_eq!(r2.snapshot_id, ".tmp_valid");
+    assert_eq!(payload_t2, b"v2");
+
+    Ok(())
+}

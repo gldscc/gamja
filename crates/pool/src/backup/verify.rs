@@ -185,7 +185,7 @@ impl IncrementalBackupEngine {
             let Some(id) = name.to_str() else {
                 continue;
             };
-            if id.starts_with(".tmp-") || !entry.file_type()?.is_dir() {
+            if id.starts_with(super::STAGING_DIR_PREFIX) || !entry.file_type()?.is_dir() {
                 continue;
             }
             let manifest = read_and_verify_manifest(&entry.path().join("manifest.json"))?;

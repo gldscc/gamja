@@ -38,6 +38,7 @@ const MAX_BACKUP_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
 const BUNDLE_MAGIC: &[u8; 8] = &model::binary::Magic::PoolBackupBundle.as_8();
 const CHUNK_RECORD_HEADER_BYTES: usize = 32 + 4; // blake3[32] + len[u32 le]
 const MAX_ID_BYTES: usize = 128;
+pub(super) const STAGING_DIR_PREFIX: &str = ".tmp-";
 
 /// Streaming input object/blob passed to [`IncrementalBackupEngine::create_backup`].
 #[derive(Debug)]
@@ -344,7 +345,7 @@ impl IncrementalBackupEngine {
         let tmp_dir = self
             .root_dir
             .join("snapshots")
-            .join(format!(".tmp-{snapshot_id}"));
+            .join(format!("{STAGING_DIR_PREFIX}{snapshot_id}"));
         if tmp_dir.exists() {
             fs::remove_dir_all(&tmp_dir)?;
         }
@@ -597,6 +598,7 @@ pub(super) fn validate_snapshot_id(id: &str) -> Result<()> {
         || id.len() > MAX_ID_BYTES
         || id == "."
         || id == ".."
+        || id.starts_with(STAGING_DIR_PREFIX)
         || !id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
