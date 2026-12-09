@@ -198,6 +198,19 @@ impl SqsEngine {
         )
     }
 
+    pub(crate) fn with_active_queue_lifecycle<T>(
+        &self,
+        pk: &str,
+        f: impl FnOnce() -> SqsResult<T>,
+    ) -> SqsResult<T> {
+        let lifecycle = self.queue_lifecycle_lock(pk);
+        let lc_guard = lifecycle.read();
+        if *lc_guard == QueueLifecycle::Deleting {
+            return Err(SqsError::non_existent_queue());
+        }
+        f()
+    }
+
     pub(crate) fn get_or_open_runtime(&self, queue: &QueueRecord) -> SqsResult<Arc<QueueRuntime>> {
         {
             let guard = self.runtimes.lock();
@@ -301,7 +314,8 @@ impl SqsEngine {
             .map_err(SqsError::from_model_error)?;
 
         // 4. Remove the durable catalog tombstone last so retries remain possible on error.
-        self.catalog.delete_queue(&queue.pk)?;
+        self.catalog
+            .delete_queue_tombstone(&queue.pk, queue.generation)?;
 
         // Detach the lifecycle lock entry while leaving `*lc_guard == Deleting` on this Arc so
         // any concurrent opener waiting on the old Arc wakes up to `Deleting` and fails closed.

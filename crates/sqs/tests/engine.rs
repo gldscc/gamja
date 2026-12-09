@@ -2041,6 +2041,7 @@ async fn bounded_working_set_cold_open_demand_paging_and_fifo_order() {
         last_modified_ts: clock.now_ms() / 1000,
         last_purge_ms: 0,
         deleting: false,
+        generation: 1,
     };
 
     // 1. Standard queue with 120 messages and resident cap = 2 per cell (max 32 resident).

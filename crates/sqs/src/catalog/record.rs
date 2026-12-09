@@ -7,7 +7,7 @@ use contracts::{
         MAX_WAIT_TIME_SECS, MIN_MESSAGE_SIZE, MIN_RETENTION_SECS, MessageMoveTaskInfo, SqsError,
         SqsResult, parse_queue_arn,
     },
-    table::{AttributeValue, Item},
+    table::{AttributeValue, ConditionExpr, Item},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -55,6 +55,7 @@ pub struct QueueRecord {
     pub last_modified_ts: u64,
     pub last_purge_ms: u64,
     pub deleting: bool,
+    pub generation: u64,
 }
 
 impl QueueRecord {
@@ -164,6 +165,10 @@ impl QueueRecord {
             AttributeValue::N(self.last_purge_ms.to_string()),
         );
         item.insert("deleting".into(), AttributeValue::Bool(self.deleting));
+        item.insert(
+            "generation".into(),
+            AttributeValue::N(self.generation.to_string()),
+        );
         item
     }
 
@@ -205,7 +210,64 @@ impl QueueRecord {
             last_modified_ts: attr_u64(item, "last_modified_ts", 0),
             last_purge_ms: attr_u64(item, "last_purge_ms", 0),
             deleting: attr_bool(item, "deleting", false),
+            generation: attr_u64(item, "generation", 0),
         })
+    }
+}
+
+pub(crate) fn queue_not_exists_condition() -> ConditionExpr {
+    ConditionExpr {
+        expression: "attribute_not_exists(pk)".to_owned(),
+        expr_attr_names: BTreeMap::new(),
+        expr_attr_values: BTreeMap::new(),
+    }
+}
+
+pub(crate) fn queue_exists_generation_condition(generation: u64) -> ConditionExpr {
+    let expression = if generation == 0 {
+        "attribute_exists(pk) AND (attribute_not_exists(generation) OR generation = :gen)"
+    } else {
+        "attribute_exists(pk) AND generation = :gen"
+    };
+    ConditionExpr {
+        expression: expression.to_owned(),
+        expr_attr_names: BTreeMap::new(),
+        expr_attr_values: BTreeMap::from([(
+            ":gen".to_owned(),
+            AttributeValue::N(generation.to_string()),
+        )]),
+    }
+}
+
+pub(crate) fn active_queue_condition(generation: u64) -> ConditionExpr {
+    let expression = if generation == 0 {
+        "attribute_exists(pk) AND (attribute_not_exists(deleting) OR deleting = :false) AND (attribute_not_exists(generation) OR generation = :gen)"
+    } else {
+        "attribute_exists(pk) AND (attribute_not_exists(deleting) OR deleting = :false) AND generation = :gen"
+    };
+    ConditionExpr {
+        expression: expression.to_owned(),
+        expr_attr_names: BTreeMap::new(),
+        expr_attr_values: BTreeMap::from([
+            (":false".to_owned(), AttributeValue::Bool(false)),
+            (":gen".to_owned(), AttributeValue::N(generation.to_string())),
+        ]),
+    }
+}
+
+pub(crate) fn deleting_queue_condition(generation: u64) -> ConditionExpr {
+    let expression = if generation == 0 {
+        "deleting = :true AND (attribute_not_exists(generation) OR generation = :gen)"
+    } else {
+        "deleting = :true AND generation = :gen"
+    };
+    ConditionExpr {
+        expression: expression.to_owned(),
+        expr_attr_names: BTreeMap::new(),
+        expr_attr_values: BTreeMap::from([
+            (":true".to_owned(), AttributeValue::Bool(true)),
+            (":gen".to_owned(), AttributeValue::N(generation.to_string())),
+        ]),
     }
 }
 
