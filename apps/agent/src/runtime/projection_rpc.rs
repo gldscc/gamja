@@ -69,7 +69,9 @@ impl ProjectionRpcHandler for AgentProjectionRpc {
             ProjectionRpcReq::Create(req) => {
                 req.validate()?;
                 self.validate_source(&req.spec.source)?;
-                let shard = self.shard_for_projection(&req.spec.projection_id)?;
+                let shard = self
+                    .router
+                    .pin_key_healthy(req.spec.projection_id.as_str().as_bytes())?;
                 Ok(ProjectionRpcResp::Create(
                     Self::store_for_shard(&shard).create_projection(&req)?,
                 ))
@@ -78,6 +80,8 @@ impl ProjectionRpcHandler for AgentProjectionRpc {
                 req.validate()?;
                 let shard = self.shard_for_projection(&req.projection_id)?;
                 Self::store_for_shard(&shard).delete_projection(&req)?;
+                self.router
+                    .unpin_key(req.projection_id.as_str().as_bytes())?;
                 Ok(ProjectionRpcResp::Unit)
             }
         }

@@ -1379,3 +1379,389 @@ fn microstore_router_migrates_legacy_sqs_platform_tables_across_four_shards() ->
     assert!(!reply.tables[1].created);
     Ok(())
 }
+
+fn pure_rendezvous_winner(domain: &[u8], key: &[u8], shard_ids: &[u32]) -> u32 {
+    let mut best: Option<(u64, u32)> = None;
+    for &sid in shard_ids {
+        let mut h = blake3::Hasher::new();
+        h.update(domain);
+        h.update(&sid.to_be_bytes());
+        h.update(key);
+        let digest = h.finalize();
+        let score = u64::from_be_bytes(digest.as_bytes()[..8].try_into().unwrap());
+        let rank = (score, sid);
+        if best.is_none_or(|b| rank > b) {
+            best = Some(rank);
+        }
+    }
+    best.unwrap().1
+}
+
+fn read_routed_object(
+    svc: &MicroStoreObjectRouter,
+    dataset: DatasetId,
+    key: &str,
+) -> Result<Vec<u8>> {
+    let reply = svc.open_read(dataset, key).ok_or(Error::NotFound)??;
+    let mut buf = Vec::new();
+    svc.get_range(&reply.object, 0, reply.object.size, &mut buf)?;
+    Ok(buf)
+}
+
+#[test]
+fn object_router_preserves_existing_objects_across_add_disk_and_reopen_while_new_datasets_use_new_shards()
+-> Result<()> {
+    let dir = TempDir::new()?;
+    let limits = volume::Limits::default();
+    let fabric_path = dir.path().join("slabs.img");
+    let make_disk = |idx: usize| DiskSpec {
+        disk_id: format!("disk-{idx}"),
+        control_path: dir.path().join(format!("disk-{idx}")),
+        devices: Vec::new(),
+        media_class: MediaClass::Nvme,
+        shards_override: Some(1),
+    };
+
+    // Deterministically select datasets whose pure rendezvous winner flips from shard 0..4 to 4..6.
+    let mut flipping = Vec::new();
+    for raw in 10..2000u64 {
+        let k = raw.to_be_bytes();
+        let before = pure_rendezvous_winner(b"gamja/microstore/dataset/v1", &k, &[0, 1, 2, 3]);
+        let after = pure_rendezvous_winner(b"gamja/microstore/dataset/v1", &k, &[0, 1, 2, 3, 4, 5]);
+        if before < 4 && after >= 4 {
+            flipping.push((DatasetId(raw), before, after));
+            if flipping.len() == 2 {
+                break;
+            }
+        }
+    }
+    assert_eq!(flipping.len(), 2);
+    let (existing_ds, old_sid, flipped_new_sid) = flipping[0];
+    let (new_ds, _, new_ds_sid) = flipping[1];
+
+    let small_v1 = b"small-inline-object-v1".to_vec();
+    let small_v2 = b"small-inline-object-v2-updated".to_vec();
+    let large_v1 = vec![0x5Au8; 128 * 1024];
+
+    // Phase 1: Start with 4 shards, store small + large objects via normal MicroStoreObjectRouter.
+    {
+        let fabric = Arc::new(replication::slab::SlabFabric::open_embedded_image(
+            fabric_path.clone(),
+            volume::block_container::MIN_CONTAINER_CAPACITY,
+            None,
+        )?);
+        let router = Arc::new(MicroStoreRouter::open_with_fabric(
+            MicroStoreConfig {
+                limits: limits.clone(),
+                ..MicroStoreConfig::default()
+            },
+            (0..4).map(make_disk).collect(),
+            16 << 20,
+            Some(fabric),
+        )?);
+        let shards_guard = router.shards();
+        let specs: Vec<_> = shards_guard
+            .iter()
+            .map(|s| (s.owner.as_ref(), 1usize))
+            .collect();
+        let mut workers = crate::lifecycle::ApprovalWorkers::start(&specs)?;
+        drop(shards_guard);
+
+        let obj_router = MicroStoreObjectRouter::new(Arc::clone(&router));
+        obj_router.put_object_bytes(
+            existing_ds,
+            "alpha.txt",
+            &small_v1,
+            ObjectCondition::Any,
+            b"",
+        )?;
+        obj_router.put_object_bytes(
+            existing_ds,
+            "blob.bin",
+            &large_v1,
+            ObjectCondition::Any,
+            b"",
+        )?;
+        assert_eq!(
+            router.shard_for_dataset_healthy(existing_ds)?.shard_id,
+            old_sid
+        );
+
+        // Phase 2: Add 2 new disks (shards 4 & 5) live.
+        let added4 = router.add_disk(make_disk(4))?;
+        let added5 = router.add_disk(make_disk(5))?;
+        assert_eq!(added4, vec![4]);
+        assert_eq!(added5, vec![5]);
+        let s4 = router.shard_by_id(4).unwrap();
+        let s5 = router.shard_by_id(5).unwrap();
+        let mut extra_workers = crate::lifecycle::ApprovalWorkers::start(&[
+            (s4.owner.as_ref(), 1),
+            (s5.owner.as_ref(), 1),
+        ])?;
+
+        // Existing dataset must STILL route to `old_sid`, remain readable, and update in-place
+        // with zero divergent copy on `flipped_new_sid`.
+        assert_eq!(
+            router.shard_for_dataset_healthy(existing_ds)?.shard_id,
+            old_sid
+        );
+        assert_eq!(
+            read_routed_object(&obj_router, existing_ds, "alpha.txt")?,
+            small_v1
+        );
+        assert_eq!(
+            read_routed_object(&obj_router, existing_ds, "blob.bin")?,
+            large_v1
+        );
+        obj_router.put_object_bytes(
+            existing_ds,
+            "alpha.txt",
+            &small_v2,
+            ObjectCondition::Any,
+            b"",
+        )?;
+        assert_eq!(
+            read_routed_object(&obj_router, existing_ds, "alpha.txt")?,
+            small_v2
+        );
+
+        let flipped_shard = router.shard_by_id(flipped_new_sid).unwrap();
+        assert!(
+            matches!(
+                flipped_shard
+                    .user_objects()
+                    .head_object(existing_ds, "alpha.txt"),
+                Err(Error::NotFound)
+            ),
+            "post-add update must not create a divergent split copy on the new shard"
+        );
+
+        // New dataset whose pure rendezvous winner is in 4..6 must use the newly added shard.
+        obj_router.put_object_bytes(
+            new_ds,
+            "fresh.txt",
+            b"uses-new-shard",
+            ObjectCondition::Any,
+            b"",
+        )?;
+        assert_eq!(
+            router.shard_for_dataset_healthy(new_ds)?.shard_id,
+            new_ds_sid
+        );
+        assert_eq!(
+            read_routed_object(&obj_router, new_ds, "fresh.txt")?,
+            b"uses-new-shard"
+        );
+
+        extra_workers.shutdown()?;
+        workers.shutdown()?;
+    }
+
+    // Phase 3: Reopen all 6 shards after restart; both existing and new datasets stay reachable.
+    {
+        let fabric = Arc::new(replication::slab::SlabFabric::open_embedded_image(
+            fabric_path,
+            volume::block_container::MIN_CONTAINER_CAPACITY,
+            None,
+        )?);
+        let reopened = Arc::new(MicroStoreRouter::open_with_fabric(
+            MicroStoreConfig {
+                limits,
+                ..MicroStoreConfig::default()
+            },
+            (0..6).map(make_disk).collect(),
+            16 << 20,
+            Some(fabric),
+        )?);
+        let shards_guard = reopened.shards();
+        let specs: Vec<_> = shards_guard
+            .iter()
+            .map(|s| (s.owner.as_ref(), 1usize))
+            .collect();
+        let mut workers = crate::lifecycle::ApprovalWorkers::start(&specs)?;
+        drop(shards_guard);
+
+        let obj_router = MicroStoreObjectRouter::new(Arc::clone(&reopened));
+        assert_eq!(
+            reopened.shard_for_dataset_healthy(existing_ds)?.shard_id,
+            old_sid
+        );
+        assert_eq!(
+            read_routed_object(&obj_router, existing_ds, "alpha.txt")?,
+            small_v2
+        );
+        assert_eq!(
+            read_routed_object(&obj_router, existing_ds, "blob.bin")?,
+            large_v1
+        );
+        assert_eq!(
+            reopened.shard_for_dataset_healthy(new_ds)?.shard_id,
+            new_ds_sid
+        );
+        assert_eq!(
+            read_routed_object(&obj_router, new_ds, "fresh.txt")?,
+            b"uses-new-shard"
+        );
+
+        workers.shutdown()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn table_router_preserves_existing_tables_across_add_disk_and_reopen() -> Result<()> {
+    let dir = TempDir::new()?;
+    let limits = volume::Limits::default();
+    let fabric_path = dir.path().join("slabs.img");
+    let make_disk = |idx: usize| DiskSpec {
+        disk_id: format!("disk-{idx}"),
+        control_path: dir.path().join(format!("disk-{idx}")),
+        devices: Vec::new(),
+        media_class: MediaClass::Nvme,
+        shards_override: Some(1),
+    };
+
+    let mut flipping = Vec::new();
+    for raw in 10..2000u64 {
+        let k = raw.to_be_bytes();
+        let before = pure_rendezvous_winner(b"gamja/microstore/key/v1", &k, &[0, 1, 2, 3]);
+        let after = pure_rendezvous_winner(b"gamja/microstore/key/v1", &k, &[0, 1, 2, 3, 4]);
+        if before < 4 && after == 4 {
+            flipping.push((TableId(raw), before));
+            if flipping.len() == 2 {
+                break;
+            }
+        }
+    }
+    assert_eq!(flipping.len(), 2);
+    let (existing_tid, old_sid) = flipping[0];
+    let (new_tid, _) = flipping[1];
+
+    {
+        let fabric = Arc::new(replication::slab::SlabFabric::open_embedded_image(
+            fabric_path.clone(),
+            volume::block_container::MIN_CONTAINER_CAPACITY,
+            None,
+        )?);
+        let slab: Arc<dyn SlabPort> = Arc::clone(&fabric) as Arc<dyn SlabPort>;
+        let router = Arc::new(MicroStoreRouter::open_with_fabric(
+            MicroStoreConfig {
+                limits: limits.clone(),
+                ..MicroStoreConfig::default()
+            },
+            (0..4).map(make_disk).collect(),
+            16 << 20,
+            Some(fabric),
+        )?);
+        let shards_guard = router.shards();
+        let specs: Vec<_> = shards_guard
+            .iter()
+            .map(|s| (s.owner.as_ref(), 1usize))
+            .collect();
+        let mut workers = crate::lifecycle::ApprovalWorkers::start(&specs)?;
+        drop(shards_guard);
+
+        let table_router = MicroStoreTableRouter::new(
+            Arc::clone(&router),
+            TableRuntimeConfig::default(),
+            slab,
+            None,
+        );
+        table_router.create_table(&user_schema(existing_tid, "orders"))?;
+        table_router.put_item(&PutItemReq {
+            table_id: existing_tid,
+            item: item("ord-1", "42"),
+            condition: None,
+            return_values: ReturnValues::None,
+        })?;
+
+        let added = router.add_disk(make_disk(4))?;
+        assert_eq!(added, vec![4]);
+        let s4 = router.shard_by_id(4).unwrap();
+        let mut extra = crate::lifecycle::ApprovalWorkers::start(&[(s4.owner.as_ref(), 1)])?;
+
+        // Existing table stays on `old_sid` and serves reads & updates.
+        assert_eq!(
+            router
+                .shard_for_key_healthy(&existing_tid.0.to_be_bytes())?
+                .shard_id,
+            old_sid
+        );
+        let got = table_router.get_item(&GetItemReq {
+            table_id: existing_tid,
+            key: key("ord-1"),
+            consistent_read: true,
+            projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
+        })?;
+        assert_eq!(
+            got.item.unwrap().get("val"),
+            Some(&AttributeValue::S("42".into()))
+        );
+
+        // New table whose pure rendezvous winner is shard 4 lands on shard 4.
+        table_router.create_table(&user_schema(new_tid, "invoices"))?;
+        assert_eq!(
+            router
+                .shard_for_key_healthy(&new_tid.0.to_be_bytes())?
+                .shard_id,
+            4
+        );
+
+        extra.shutdown()?;
+        workers.shutdown()?;
+    }
+
+    // Reopen with all 5 shards: both tables remain reachable on their pinned shards.
+    {
+        let fabric = Arc::new(replication::slab::SlabFabric::open_embedded_image(
+            fabric_path,
+            volume::block_container::MIN_CONTAINER_CAPACITY,
+            None,
+        )?);
+        let slab: Arc<dyn SlabPort> = Arc::clone(&fabric) as Arc<dyn SlabPort>;
+        let reopened = Arc::new(MicroStoreRouter::open_with_fabric(
+            MicroStoreConfig {
+                limits,
+                ..MicroStoreConfig::default()
+            },
+            (0..5).map(make_disk).collect(),
+            16 << 20,
+            Some(fabric),
+        )?);
+        let shards_guard = reopened.shards();
+        let specs: Vec<_> = shards_guard
+            .iter()
+            .map(|s| (s.owner.as_ref(), 1usize))
+            .collect();
+        let mut workers = crate::lifecycle::ApprovalWorkers::start(&specs)?;
+        drop(shards_guard);
+
+        let table_router = MicroStoreTableRouter::new(
+            Arc::clone(&reopened),
+            TableRuntimeConfig::default(),
+            slab,
+            None,
+        );
+        let got = table_router.get_item(&GetItemReq {
+            table_id: existing_tid,
+            key: key("ord-1"),
+            consistent_read: true,
+            projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
+        })?;
+        assert_eq!(
+            got.item.unwrap().get("val"),
+            Some(&AttributeValue::S("42".into()))
+        );
+        assert_eq!(
+            reopened
+                .shard_for_key_healthy(&new_tid.0.to_be_bytes())?
+                .shard_id,
+            4
+        );
+        table_router.delete_table(new_tid)?;
+        workers.shutdown()?;
+    }
+    Ok(())
+}

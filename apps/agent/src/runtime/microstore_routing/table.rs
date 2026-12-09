@@ -125,7 +125,8 @@ impl MicroStoreTableRouter {
             Err(Error::NotFound) => {}
             Err(err) => return Err(err),
         }
-        let eng = self.engine_for_table(schema.id)?;
+        let shard = self.router.pin_key_healthy(&schema.id.0.to_be_bytes())?;
+        let eng = self.resolve_shard_engine(&shard)?;
         eng.create_table(schema)?;
         self.name_index.insert(schema.name.clone(), schema.id);
         Ok(())
@@ -141,6 +142,7 @@ impl MicroStoreTableRouter {
         if let Some(name) = existing_name {
             self.name_index.remove(&name);
         }
+        self.router.unpin_key(&table_id.0.to_be_bytes())?;
         Ok(())
     }
 

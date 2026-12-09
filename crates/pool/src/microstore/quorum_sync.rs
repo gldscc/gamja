@@ -32,7 +32,7 @@ impl MicroStoreRouter {
     /// Project any committed unprojected local tail on secondary shards (`shard_id > 0`) after
     /// restart (secondary shards only ever persist entries already committed by Raft).
     pub fn project_secondary_tails(&self) -> Result<()> {
-        for shard in self.shards.load().iter() {
+        for shard in &self.topology.load().shards {
             if shard.shard_id > 0 {
                 let rt = shard.owner.runtime();
                 let last = rt.last_order();
@@ -46,14 +46,14 @@ impl MicroStoreRouter {
 
     /// Fence all shards (`0..K-1`) into Tier-1 Follower mode.
     pub fn set_all_follower_mode(&self) {
-        for shard in self.shards.load().iter() {
+        for shard in &self.topology.load().shards {
             shard.owner.runtime().set_follower_mode();
         }
     }
 
     /// Attach a Tier-1 Primary [`replication::QuorumCoordinator`] to every shard (`0..K-1`).
     pub fn attach_quorum_all(&self, coord: &Arc<replication::QuorumCoordinator>) -> Result<()> {
-        for shard in self.shards.load().iter() {
+        for shard in &self.topology.load().shards {
             shard.owner.runtime().attach_quorum(Arc::clone(coord))?;
         }
         Ok(())
@@ -66,7 +66,7 @@ impl MicroStoreRouter {
         coord: &Arc<replication::QuorumCoordinator>,
     ) -> Option<Arc<replication::QuorumCoordinator>> {
         let mut prev_primary = None;
-        for shard in self.shards.load().iter() {
+        for shard in &self.topology.load().shards {
             let old = shard.owner.runtime().replace_quorum(Arc::clone(coord));
             if shard.shard_id == 0 {
                 prev_primary = old;
@@ -79,7 +79,7 @@ impl MicroStoreRouter {
     /// shard coordinator (`shard_id`, `QuorumCoordinator`) for retirement.
     pub fn demote_all_shards_to_follower(&self) -> Vec<(u32, Arc<replication::QuorumCoordinator>)> {
         let mut retired = Vec::new();
-        for shard in self.shards.load().iter() {
+        for shard in &self.topology.load().shards {
             if let Some(old) = shard.owner.runtime().demote_to_follower() {
                 retired.push((shard.shard_id, old));
             }

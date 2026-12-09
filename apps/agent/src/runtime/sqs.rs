@@ -32,7 +32,7 @@ impl SqsStoreRouter for MicroStoreSqsRouter {
     }
 
     fn durability_for_queue(&self, shard_key: &[u8]) -> Result<Arc<dyn KvDurabilityPort>> {
-        let shard = self.router.shard_for_key_healthy(shard_key)?;
+        let shard = self.router.pin_key_healthy(shard_key)?;
         Ok(shard.kv_durability())
     }
 }
