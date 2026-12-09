@@ -134,6 +134,40 @@ fn reader_pin_and_store_drain_gate_reuse_and_preserve_tree_overflow_and_maintena
 }
 
 #[test]
+fn drained_maintenance_discards_uncommitted_payload_on_new_member() {
+    let dir = tempfile::tempdir().unwrap();
+    let control = dir.path().join("control.img");
+    let member = dir.path().join("member.img");
+    let control_capacity = volume::block_container::MIN_CONTAINER_CAPACITY;
+    let group = Group::create_image(&control, control_capacity).unwrap();
+    let store = Store::new(group, Limits::default()).unwrap();
+    store.drain(Duration::from_secs(1)).unwrap();
+
+    let result = store.drained_maintenance(|group| {
+        let id = group
+            .join_image(&member, format::DATA_START + 4 * SEGMENT_BYTES)
+            .unwrap();
+        // A payload as large as the control image can only fit on the new member.
+        let payload = vec![7; control_capacity as usize];
+        let address = group.append_bytes(&payload).unwrap();
+        assert_eq!(address.device, id);
+        Ok(())
+    });
+    assert!(matches!(result, Err(Error::Conflict(_))));
+    assert!(!store.is_fenced());
+    assert!(store.is_draining());
+    let stats = store.stats().unwrap();
+    assert_eq!(stats.devices.len(), 2);
+    assert_eq!(stats.devices[1].append_tail, format::DATA_START);
+    drop(store);
+
+    let reopened = Group::open(&[control, member]).unwrap();
+    let stats = reopened.stats();
+    assert_eq!(stats.devices.len(), 2);
+    assert_eq!(stats.devices[1].committed_tail, format::DATA_START);
+}
+
+#[test]
 fn collection_and_reuse_commit_faults_preserve_live_payload_and_reject_bank_corruption() {
     let (_d, _p, mut dry) = image();
     let address = dry.append_bytes(b"acknowledged").unwrap();

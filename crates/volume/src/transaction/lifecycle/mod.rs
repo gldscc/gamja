@@ -223,7 +223,7 @@ impl Store {
                     .into(),
             ));
         }
-        let discarded = group.stats().devices.iter().any(|device| {
+        let discarded = after.devices.iter().any(|device| {
             group.allocation_signature(device.id, false)
                 != group.allocation_signature(device.id, true)
         });
