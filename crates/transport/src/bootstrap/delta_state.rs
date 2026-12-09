@@ -110,11 +110,12 @@ impl ClusterMapState {
         check_bound(full.agents.len(), "agents")?;
         check_bound(full.replica_groups.len(), "replica_groups")?;
         check_bound(full.unavailable_replicas.len(), "unavailable_replicas")?;
-        let agents = full
+        let agents: BTreeMap<ReplicaId, AgentRecord> = full
             .agents
             .into_iter()
             .map(|agent| (agent.replica_id, agent))
             .collect();
+        let unavailable_replicas = derive_unavailable(&agents);
         let replica_groups = full
             .replica_groups
             .into_iter()
@@ -126,7 +127,7 @@ impl ClusterMapState {
             cluster_epoch: full.epoch,
             agents,
             replica_groups,
-            unavailable_replicas: full.unavailable_replicas.into_iter().collect(),
+            unavailable_replicas,
         };
         Ok(())
     }
@@ -165,17 +166,13 @@ impl ClusterMapState {
                 .saturating_add(delta.upserted_groups.len()),
             "replica_groups",
         )?;
-        check_bound(
-            self.unavailable_replicas
-                .len()
-                .saturating_add(delta.upserted_agents.len())
-                .saturating_add(delta.unavailable_replicas.len()),
-            "unavailable_replicas",
-        )?;
         for replica in &delta.removed_agents {
             self.agents.remove(replica);
             self.unavailable_replicas.remove(replica);
         }
+        // Unavailability is derived solely from each agent's `node_state` (exactly as the
+        // controller derives `ClusterMapEpoch::unavailable_replicas`), so a coalesced delta's
+        // `unavailable_replicas` list can never resurrect a recovered or removed replica.
         for agent in delta.upserted_agents {
             if is_unavailable_state(agent.node_state) {
                 self.unavailable_replicas.insert(agent.replica_id);
@@ -190,14 +187,6 @@ impl ClusterMapState {
         for group in delta.upserted_groups {
             self.replica_groups.insert(group.group_id, group);
         }
-        let known = &self.agents;
-        self.unavailable_replicas.extend(
-            delta
-                .unavailable_replicas
-                .iter()
-                .copied()
-                .filter(|replica| known.contains_key(replica)),
-        );
         self.revision = delta.to_revision;
         self.cluster_epoch = delta.epoch;
         Ok(true)
@@ -301,6 +290,16 @@ fn loaded_revision(state: &ClusterMapState) -> u64 {
     } else {
         0
     }
+}
+
+/// Single authority for local unavailability: the replicas whose agent `node_state` is
+/// unavailable. Mirrors the controller's `ClusterMapEpoch::unavailable_replicas` derivation.
+fn derive_unavailable(agents: &BTreeMap<ReplicaId, AgentRecord>) -> BTreeSet<ReplicaId> {
+    agents
+        .values()
+        .filter(|agent| is_unavailable_state(agent.node_state))
+        .map(|agent| agent.replica_id)
+        .collect()
 }
 
 fn is_unavailable_state(state: NodeState) -> bool {

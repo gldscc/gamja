@@ -234,3 +234,54 @@ fn gaps_resync_flags_and_partial_pages_fail_closed() {
     assert!(gap.apply_watch_reply(full(snap.clone())).unwrap());
     assert_eq!(gap, loaded(snap));
 }
+
+#[test]
+fn coalesced_fail_then_recover_delta_matches_full_snapshot() {
+    let base_agents: Vec<_> = (0..4).map(|n| agent(n, NodeState::Active)).collect();
+    let groups = vec![group(0, &[0, 1, 2], 1), group(1, &[1, 2, 3], 1)];
+    let mut state = loaded(snapshot(20, 1, base_agents.clone(), groups.clone()));
+
+    // A stale coalesced window: node 1 failed then recovered, node 3 failed then was removed,
+    // yet both still appear in `unavailable_replicas`. Node 2 stays in maintenance.
+    assert!(
+        state
+            .apply_watch_reply(delta(TopologyDelta {
+                from_revision: 20,
+                to_revision: 23,
+                epoch: 1,
+                upserted_agents: vec![
+                    agent(1, NodeState::Active),
+                    agent(2, NodeState::Maintenance),
+                ],
+                removed_agents: vec![rid(3)],
+                unavailable_replicas: vec![rid(1), rid(2), rid(3)],
+                ..TopologyDelta::default()
+            }))
+            .unwrap()
+    );
+
+    let expected = loaded(snapshot(
+        23,
+        1,
+        vec![
+            agent(0, NodeState::Active),
+            agent(1, NodeState::Active),
+            agent(2, NodeState::Maintenance),
+        ],
+        groups,
+    ));
+    assert_eq!(state, expected);
+    assert_eq!(
+        state.to_cluster_map_epoch(),
+        expected.to_cluster_map_epoch()
+    );
+    assert_eq!(
+        state.unavailable_replicas().copied().collect::<Vec<_>>(),
+        vec![rid(2)]
+    );
+
+    // A full snapshot carrying a stale unavailable list is normalized from node_state too.
+    let mut stale = snapshot(23, 1, base_agents, vec![]);
+    stale.unavailable_replicas = vec![rid(0)];
+    assert_eq!(loaded(stale).unavailable_replicas().len(), 0);
+}
