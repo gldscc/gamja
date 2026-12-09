@@ -229,7 +229,7 @@ impl SelfHealer {
         }
 
         let now_ms = self.clock.now_ms();
-        let (slab_ids, pass_completed_epoch) = self.fetch_next_slab_batch();
+        let (slab_ids, mut pass_completed_epoch) = self.fetch_next_slab_batch();
         if slab_ids.is_empty() {
             if let Some(completed_epoch) = pass_completed_epoch {
                 self.prune_unseen_grace_windows(completed_epoch);
@@ -238,28 +238,54 @@ impl SelfHealer {
             return Ok(report);
         }
 
-        let cluster_map = self.fabric.cluster_map_snapshot()?;
+        let cluster_map = self
+            .fabric
+            .cluster_map_snapshot()
+            .inspect_err(|_| self.mark_pass_incomplete())?;
         let placement_policy = self.fabric.placement_policy();
         let target_by_replica: BTreeMap<ReplicaId, &ReplicaTarget> =
             targets.iter().map(|t| (t.replica, t)).collect();
 
+        let ctx = ReconcileSlabCtx {
+            targets: &targets,
+            target_by_replica: &target_by_replica,
+            cluster_map: &cluster_map,
+            placement_policy: &placement_policy,
+            now_ms,
+        };
+        let mut first_probe_error = None;
         for slab_id in slab_ids {
             let stripes = self.fabric.directory().slab_stripes(slab_id);
             if stripes.is_empty() {
                 self.clear_slab_grace_windows(slab_id);
                 continue;
             }
-            let ctx = ReconcileSlabCtx {
-                targets: &targets,
-                target_by_replica: &target_by_replica,
-                cluster_map: &cluster_map,
-                placement_policy: &placement_policy,
-                now_ms,
+            report.stripes_scanned += 1;
+            let probe = match probe_slab(
+                &self.fabric,
+                slab_id,
+                &stripes,
+                &target_by_replica,
+                self.policy.verify_checksums_on_scrub,
+            ) {
+                Ok(probe) => probe,
+                Err(err) => {
+                    self.mark_pass_incomplete();
+                    first_probe_error.get_or_insert(err);
+                    continue;
+                }
             };
-            let break_early = self.reconcile_slab(slab_id, &stripes, &ctx, &mut report)?;
+            let break_early = self
+                .reconcile_slab(slab_id, &stripes, &probe, &ctx, &mut report)
+                .inspect_err(|_| self.mark_pass_incomplete())?;
             if break_early {
+                self.mark_pass_incomplete();
+                pass_completed_epoch = None;
                 break;
             }
+        }
+        if let Some(err) = first_probe_error {
+            return Err(err);
         }
         if let Some(completed_epoch) = pass_completed_epoch {
             self.prune_unseen_grace_windows(completed_epoch);
@@ -330,7 +356,9 @@ impl SelfHealer {
             batch.last().copied()
         };
         // Skip the currently-active accumulating slab so active writes aren't raced.
+        let batch_len = batch.len();
         batch.retain(|&id| id != active);
+        pass_clean_from_start &= batch.len() == batch_len;
         let mut state = self.state.lock();
         state.scan_cursor = next_cursor;
         state.pass_clean_from_start = pass_clean_from_start && next_cursor.is_some();
@@ -339,25 +367,23 @@ impl SelfHealer {
         (batch, completed_epoch)
     }
 
+    fn mark_pass_incomplete(&self) {
+        // The cursor already covers the fetched batch, including slabs we could not process.
+        self.state.lock().pass_clean_from_start = false;
+    }
+
     fn reconcile_slab(
         &self,
         slab_id: SlabId,
         stripes: &[Arc<StripeRecord>],
+        probe: &SlabProbe,
         ctx: &ReconcileSlabCtx<'_>,
         report: &mut ReconcileReport,
     ) -> Result<bool> {
-        report.stripes_scanned += 1;
         let first = &stripes[0];
         let location = Arc::clone(&first.location);
         let profile = first.header.profile;
-        let probe = probe_slab(
-            &self.fabric,
-            slab_id,
-            stripes,
-            ctx.target_by_replica,
-            self.policy.verify_checksums_on_scrub,
-        )?;
-        self.clear_healthy_grace_windows(slab_id, location.shards.len(), &probe);
+        self.clear_healthy_grace_windows(slab_id, location.shards.len(), probe);
 
         if probe.corrupt_online.is_empty() && probe.missing_or_unreachable.is_empty() {
             report.stripes_healthy += 1;
@@ -400,7 +426,7 @@ impl SelfHealer {
             location: &location,
             shard_bytes: shard_bytes_sum,
             epoch,
-            probe: &probe,
+            probe,
             eligible_missing: &eligible_missing,
         })? {
             Ok(plan) => plan,
@@ -419,7 +445,7 @@ impl SelfHealer {
             &self.fabric,
             slab_id,
             stripes,
-            &probe,
+            probe,
             &assignments,
             |bytes| self.charge_write_attempt(bytes),
         )?
@@ -478,11 +504,7 @@ impl SelfHealer {
                 obs.epoch = epoch;
                 obs.first_seen_ms
             } else {
-                if state.first_unhealthy_seen.len() >= MAX_TRACKED_UNHEALTHY {
-                    state
-                        .first_unhealthy_seen
-                        .retain(|_, obs| obs.epoch >= epoch);
-                }
+                // Capacity eviction removes one entry. Only a completed pass can prune by epoch.
                 if state.first_unhealthy_seen.len() >= MAX_TRACKED_UNHEALTHY
                     && let Some(evict_key) = state
                         .first_unhealthy_seen

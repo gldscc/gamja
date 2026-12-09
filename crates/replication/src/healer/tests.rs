@@ -17,6 +17,8 @@ struct ProbeTransport {
     descriptions: BTreeMap<ReplicaId, SlabDescribePayload>,
     shard_bytes: Option<BTreeMap<ReplicaId, Vec<u8>>>,
     failing_replica: Option<ReplicaId>,
+    panic_on_slab: Option<SlabId>,
+    shard_reads: Mutex<BTreeMap<SlabId, usize>>,
     degraded: AtomicBool,
 }
 
@@ -46,11 +48,13 @@ impl ShardTransport for ProbeTransport {
     fn read_range(
         &self,
         replica: ReplicaId,
-        _: SlabId,
+        slab_id: SlabId,
         _: u8,
         _: u64,
         _: usize,
     ) -> Result<Vec<u8>> {
+        assert_ne!(self.panic_on_slab, Some(slab_id), "injected probe panic");
+        *self.shard_reads.lock().entry(slab_id).or_default() += 1;
         self.check_reachable(replica)?;
         self.shard_bytes
             .as_ref()
@@ -79,13 +83,13 @@ impl ShardTransport for ProbeTransport {
 }
 
 fn probe_fixture(
+    slab_id: SlabId,
     profile: ErasureProfile,
     stripe_count: u32,
 ) -> (Vec<ReplicaTarget>, Vec<Arc<StripeRecord>>) {
     let targets: Vec<_> = (1..=profile.total_shards() as u8)
         .map(|id| make_target(id, &format!("rack-{id}")))
         .collect();
-    let slab_id = SlabId(1);
     let location = Arc::new(SlabLoc {
         slab_id,
         primary_node: targets[0].node.clone(),
@@ -141,7 +145,7 @@ fn stripe_descriptor(stripe: &StripeRecord, shard_index: u8) -> SlabShardStripeL
 
 #[test]
 fn metadata_only_probe_requires_an_exact_descriptor_for_every_stripe() -> Result<()> {
-    let (targets, stripes) = probe_fixture(ErasureProfile::RS_4_2, 1024);
+    let (targets, stripes) = probe_fixture(SlabId(1), ErasureProfile::RS_4_2, 1024);
     let location = &stripes[0].location;
     let slab_id = location.slab_id;
 
@@ -212,7 +216,7 @@ fn assert_probe_keeps_submitted_shard_indices(verify_checksums: bool) -> Result<
         data_shards: 2,
         parity_shards: 2,
     };
-    let (targets, stripes) = probe_fixture(profile, 1);
+    let (targets, stripes) = probe_fixture(SlabId(1), profile, 1);
     let stripe = &stripes[0];
     let slab_id = stripe.location.slab_id;
     let valid_bytes = vec![0; stripe.header.shard_bytes as usize];
@@ -266,7 +270,7 @@ fn assert_probe_keeps_submitted_shard_indices(verify_checksums: bool) -> Result<
 
 #[test]
 fn probe_returns_fanout_executor_error() -> Result<()> {
-    let (targets, stripes) = probe_fixture(ErasureProfile::RS_4_2, 1);
+    let (targets, stripes) = probe_fixture(SlabId(1), ErasureProfile::RS_4_2, 1);
     let slab_id = stripes[0].location.slab_id;
     let target_by_replica = targets
         .iter()
@@ -280,6 +284,125 @@ fn probe_returns_fanout_executor_error() -> Result<()> {
         probe_slab(&fabric, slab_id, &stripes, &target_by_replica, true),
         Err(Error::OutcomeUnknown(_))
     ));
+    Ok(())
+}
+
+fn sweep_fixture(
+    policy: ReconcilePolicy,
+    panic_on_slab: Option<SlabId>,
+    missing_shard_on_slab: Option<SlabId>,
+) -> Result<(tempfile::TempDir, SelfHealer, Arc<ProbeTransport>)> {
+    let dir = tempfile::tempdir()?;
+    let store = create_store(dir.path(), "sweep.img", 64 << 20, Limits::default())?;
+    let profile = ErasureProfile::Rs {
+        data_shards: 2,
+        parity_shards: 2,
+    };
+    let (targets, first) = probe_fixture(SlabId(1), profile, 1);
+    let shard_bytes = first[0].header.shard_bytes as usize;
+    let transport = Arc::new(ProbeTransport {
+        panic_on_slab,
+        shard_bytes: Some(
+            targets
+                .iter()
+                .map(|target| (target.replica, vec![0; shard_bytes]))
+                .collect(),
+        ),
+        ..ProbeTransport::default()
+    });
+    let fabric = Arc::new(SlabFabric::new(
+        SlabConfig::new(targets),
+        transport.clone(),
+    )?);
+    for slab_id in [SlabId(1), SlabId(2), SlabId(3)] {
+        assert_ne!(fabric.active_slab_id(), slab_id);
+        let (_, mut stripes) = probe_fixture(slab_id, profile, 1);
+        let mut stripe = Arc::unwrap_or_clone(stripes.pop().unwrap());
+        if missing_shard_on_slab == Some(slab_id) {
+            stripe.shard_disk_offsets[0] = None;
+        }
+        fabric.directory().insert(stripe);
+    }
+    let orphan_gc = Arc::new(OrphanShardGc::new(
+        Arc::new(ReplState::new(store)),
+        OrphanShardGcConfig::default(),
+    )?);
+    let healer = SelfHealer::new(fabric, orphan_gc, policy, ManualClock::new(10_000))?;
+    Ok((dir, healer, transport))
+}
+
+#[test]
+fn sweep_services_later_slabs_and_preserves_grace_after_probe_failure() -> Result<()> {
+    for limit in [2, 4] {
+        let (_dir, healer, transport) = sweep_fixture(
+            ReconcilePolicy {
+                max_stripes_per_sweep: limit,
+                ..ReconcilePolicy::default()
+            },
+            Some(SlabId(1)),
+            None,
+        )?;
+        healer.seed_stale_grace_entries_for_test(2, 1_000);
+        for pass in 1..=2 {
+            assert!(matches!(healer.sweep(), Err(Error::OutcomeUnknown(_))));
+            assert_eq!(
+                transport.shard_reads.lock().get(&SlabId(2)).copied(),
+                Some(pass * 4)
+            );
+            if limit == 2 {
+                assert_eq!(
+                    transport
+                        .shard_reads
+                        .lock()
+                        .get(&SlabId(3))
+                        .copied()
+                        .unwrap_or_default(),
+                    (pass - 1) * 4
+                );
+                let report = healer.sweep()?;
+                assert_eq!(report.stripes_scanned, 1);
+                assert_eq!(report.stripes_healthy, 1);
+            }
+            assert_eq!(transport.shard_reads.lock()[&SlabId(3)], pass * 4);
+            let state = healer.state.lock();
+            let failed_observation = &state.first_unhealthy_seen[&(SlabId(1), 0)];
+            assert_eq!(failed_observation.first_seen_ms, 1_000);
+            assert_eq!(failed_observation.last_seen_ms, 1_000);
+            assert_eq!(failed_observation.epoch, 0);
+            assert_eq!(state.first_unhealthy_seen.len(), 1);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn sweep_preserves_grace_for_slabs_skipped_at_bandwidth_brake() -> Result<()> {
+    for limit in [2, 4] {
+        let policy = ReconcilePolicy {
+            max_stripes_per_sweep: limit,
+            grace_window_secs: 0,
+            ..ReconcilePolicy::default()
+        };
+        let max_repair_bytes_per_sec = policy.max_repair_bytes_per_sec;
+        let (_dir, healer, transport) = sweep_fixture(policy, None, Some(SlabId(1)))?;
+        healer.seed_stale_grace_entries_for_test(2, 1_000);
+        healer.state.lock().bucket.spend(max_repair_bytes_per_sec);
+
+        let report = healer.sweep()?;
+        assert_eq!(report.stripes_scanned, 1);
+        assert_eq!(
+            report.brake_triggered,
+            Some(BrakeReason::BandwidthBudgetExhausted)
+        );
+        assert!(!transport.shard_reads.lock().contains_key(&SlabId(2)));
+        if limit == 2 {
+            assert_eq!(healer.sweep()?.stripes_healthy, 1);
+        }
+        assert_eq!(
+            healer.state.lock().first_unhealthy_seen[&(SlabId(2), 0)].last_seen_ms,
+            1_000
+        );
+    }
     Ok(())
 }
 
