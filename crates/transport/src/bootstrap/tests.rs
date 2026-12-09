@@ -547,16 +547,19 @@ fn k8s_sa_enroll_env_parsing_and_live_controller_tls_e2e() -> Result<()> {
     )?;
     let origin = format!("https://{}", srv.address());
 
-    // 1. Non-enrollment route MUST still be rejected with 401 when no client cert is presented.
-    let unauth_discover = pinned_https_post_json(
+    // 1. Non-enrollment JSON route MUST still be rejected with 401 when no client cert is
+    //    presented. `/v1/ctrl/discover` is hard-cut; `/v1/ctrl/renew` is the remaining JSON
+    //    route that requires an mTLS SPIFFE peer, so the RBAC gate (not the binary-route media
+    //    gate on `/v1/ctrl/watch-delta`) is what answers.
+    let unauth_renew = pinned_https_post_json(
         &origin,
-        "/v1/ctrl/watch-delta",
+        "/v1/ctrl/renew",
         ca_pin,
-        br#"{"since_revision":0,"wait_timeout_ms":0}"#,
+        b"{}",
         Duration::from_secs(5),
     )
     .expect("TLS handshake succeeds on controller listener");
-    assert_eq!(unauth_discover.status, 401);
+    assert_eq!(unauth_renew.status, 401);
 
     // 2. Wrong CA pin fails closed with Unauthorized before sending the JWT.
     let mut wrong_pin = ca_pin;
