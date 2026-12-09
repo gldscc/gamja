@@ -159,7 +159,7 @@ impl MicroStoreTableRouter {
         let mut combined = first.telemetry_snapshot(rpc_table);
         for rt in iter {
             let part = rt.telemetry_snapshot(TableTelemetrySummary::default());
-            merge_table_telemetry(&mut combined, part);
+            combined.merge_shard(part);
         }
         combined
     }
@@ -213,53 +213,4 @@ where
         }
     }
     Ok(())
-}
-
-fn merge_table_telemetry(dst: &mut TableTelemetrySummary, src: TableTelemetrySummary) {
-    dst.read_ops_total = dst.read_ops_total.saturating_add(src.read_ops_total);
-    dst.write_ops_total = dst.write_ops_total.saturating_add(src.write_ops_total);
-    dst.vector_queries_total = dst
-        .vector_queries_total
-        .saturating_add(src.vector_queries_total);
-    dst.items_total = dst.items_total.saturating_add(src.items_total);
-    dst.total_bytes = dst.total_bytes.saturating_add(src.total_bytes);
-    dst.cdc_events_pending = dst
-        .cdc_events_pending
-        .saturating_add(src.cdc_events_pending);
-    dst.vector_segments = dst.vector_segments.saturating_add(src.vector_segments);
-    dst.vector_segment_bytes = dst
-        .vector_segment_bytes
-        .saturating_add(src.vector_segment_bytes);
-    dst.vector_compacted_delta_total = dst
-        .vector_compacted_delta_total
-        .saturating_add(src.vector_compacted_delta_total);
-    dst.partition_splits_total = dst
-        .partition_splits_total
-        .saturating_add(src.partition_splits_total);
-    dst.vector_hot_extent_bytes = dst
-        .vector_hot_extent_bytes
-        .saturating_add(src.vector_hot_extent_bytes);
-    dst.vector_cold_lrc_range_bytes_total = dst
-        .vector_cold_lrc_range_bytes_total
-        .saturating_add(src.vector_cold_lrc_range_bytes_total);
-    dst.vector_cold_lrc_segment_bytes = dst
-        .vector_cold_lrc_segment_bytes
-        .saturating_add(src.vector_cold_lrc_segment_bytes);
-    dst.vector_cold_cache_hits_total = dst
-        .vector_cold_cache_hits_total
-        .saturating_add(src.vector_cold_cache_hits_total);
-    dst.vector_cold_cache_misses_total = dst
-        .vector_cold_cache_misses_total
-        .saturating_add(src.vector_cold_cache_misses_total);
-    dst.vector_spfresh_splits_total = dst
-        .vector_spfresh_splits_total
-        .saturating_add(src.vector_spfresh_splits_total);
-    dst.vector_spfresh_merges_total = dst
-        .vector_spfresh_merges_total
-        .saturating_add(src.vector_spfresh_merges_total);
-    dst.vector_rabitq4_fastscan_queries_total = dst
-        .vector_rabitq4_fastscan_queries_total
-        .saturating_add(src.vector_rabitq4_fastscan_queries_total);
-    dst.tables.extend(src.tables);
-    dst.tables.sort_unstable_by_key(|t| t.table_id);
 }

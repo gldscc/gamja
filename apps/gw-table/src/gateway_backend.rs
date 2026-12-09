@@ -96,30 +96,6 @@ impl LiveTableBackend {
     pub fn invalidate_table(&self, table_id: TableId) {
         self.pooled.invalidate_table(table_id);
     }
-
-    fn table_client_for_partition(
-        &self,
-        table_id: TableId,
-        partition_id: PartitionId,
-    ) -> model::Result<transport::TableClient> {
-        let dir = match self.pooled.cached_directory(table_id) {
-            Some(cached) => cached,
-            None => self.pooled.refresh_directory(table_id)?,
-        };
-        let range = match dir.partitions.iter().find(|p| p.id == partition_id) {
-            Some(found) => found.clone(),
-            None => {
-                let fresh = self.pooled.refresh_directory(table_id)?;
-                fresh
-                    .partitions
-                    .iter()
-                    .find(|p| p.id == partition_id)
-                    .cloned()
-                    .ok_or(Error::NotFound)?
-            }
-        };
-        self.pooled.table_client_for_group(range.group_id)
-    }
 }
 
 impl TableControlPlane for LiveTableBackend {
@@ -327,10 +303,9 @@ impl PartitionExecutor for LiveTableBackend {
         &self,
         table_id: TableId,
     ) -> std::result::Result<Arc<PartitionDirectorySnapshot>, DynamoError> {
-        if let Some(cached) = self.pooled.cached_directory(table_id) {
-            return Ok(cached);
-        }
-        self.refresh_directory(table_id)
+        self.pooled
+            .directory_for(table_id)
+            .map_err(DynamoErrorMapper::from_model_error)
     }
 
     fn refresh_directory(
@@ -358,9 +333,10 @@ impl PartitionExecutor for LiveTableBackend {
         partition_id: PartitionId,
     ) -> std::result::Result<Arc<dyn TablePort>, DynamoError> {
         let client = self
+            .pooled
             .table_client_for_partition(table_id, partition_id)
             .map_err(DynamoErrorMapper::from_model_error)?;
-        Ok(Arc::new(client))
+        Ok(client)
     }
 
     fn primary_port(&self) -> std::result::Result<Arc<dyn TablePort>, DynamoError> {
@@ -373,9 +349,10 @@ impl PartitionExecutor for LiveTableBackend {
         partition_id: PartitionId,
     ) -> std::result::Result<Arc<dyn TableScanPort>, DynamoError> {
         let client = self
+            .pooled
             .table_client_for_partition(table_id, partition_id)
             .map_err(DynamoErrorMapper::from_model_error)?;
-        Ok(Arc::new(client))
+        Ok(client)
     }
 
     fn primary_scan_port(&self) -> std::result::Result<Arc<dyn TableScanPort>, DynamoError> {
@@ -419,9 +396,10 @@ impl VectorGatewayBackend for LiveTableBackend {
         partition_id: PartitionId,
     ) -> std::result::Result<Arc<dyn VectorSearchPort>, DynamoError> {
         let client = self
+            .pooled
             .table_client_for_partition(table_id, partition_id)
             .map_err(DynamoErrorMapper::from_model_error)?;
-        Ok(Arc::new(client))
+        Ok(client)
     }
 
     fn primary_vector_port(&self) -> std::result::Result<Arc<dyn VectorSearchPort>, DynamoError> {
@@ -432,20 +410,8 @@ impl VectorGatewayBackend for LiveTableBackend {
         &self,
         req: &CompactVectorsReq,
     ) -> std::result::Result<CompactVectorsResp, DynamoError> {
-        if let Some(pid) = req.partition_id {
-            let initial = self
-                .table_client_for_partition(req.table_id, pid)
-                .map_err(DynamoErrorMapper::from_model_error)?;
-            let res = PooledTableClient::with_partition_moved_retry(
-                PooledTableClient::MAX_MOVED_RETRIES,
-                initial,
-                || {
-                    let _ = self.pooled.refresh_directory(req.table_id)?;
-                    self.table_client_for_partition(req.table_id, pid)
-                },
-                |client, _| client.compact_vectors(req),
-            );
-            match res {
+        if req.partition_id.is_some() {
+            match self.pooled.compact_vectors(req) {
                 Ok(resp) => return Ok(resp),
                 Err(Error::Unauthorized) if self.controller.is_some() => {}
                 Err(err) => return Err(DynamoErrorMapper::from_model_error(err)),

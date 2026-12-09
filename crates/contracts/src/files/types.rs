@@ -6,6 +6,12 @@ use serde::{Deserialize, Serialize};
 /// Canonical POSIX root directory inode number for exported filesystems and projections.
 pub const ROOT_INODE: u64 = 1;
 
+/// Number of lower bits reserved for shard-local inode numbers in 64-bit routed NFS inodes.
+pub const INODE_BITS: u32 = 40;
+
+/// Maximum shard-local inode number representable in a 40-bit routed NFS inode (`(1 << 40) - 1`).
+pub const LOCAL_INODE_MAX: u64 = (1u64 << INODE_BITS) - 1;
+
 /// Maximum entries requested or returned in one bounded directory listing page.
 pub const MAX_DIR_PAGE_LIMIT: usize = 128;
 

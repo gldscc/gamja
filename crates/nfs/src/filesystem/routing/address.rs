@@ -6,8 +6,7 @@ use contracts::{
     routing::ShardId,
 };
 
-pub const INODE_BITS: u32 = 40;
-pub const LOCAL_INODE_MAX: u64 = (1 << INODE_BITS) - 1;
+pub use contracts::files::{INODE_BITS, LOCAL_INODE_MAX};
 const SHARD_MAX: u32 = (1 << (u64::BITS - INODE_BITS)) - 1;
 pub const EXPORT_ROOT: u64 = 1;
 pub const DIRECTORY_PAGE_MAX: usize = 128;

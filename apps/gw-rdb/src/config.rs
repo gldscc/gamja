@@ -119,10 +119,10 @@ impl PgTlsSettings {
 #[serde(deny_unknown_fields)]
 pub struct RdbGatewayConfig {
     /// `:5432` PostgreSQL v3 `pgwire` TCP listener address.
-    #[serde(default = "default_pg_bind", alias = "pg_addr")]
+    #[serde(default = "default_pg_bind")]
     pub bind: SocketAddr,
     /// `:8086` AWS RDS Data API (`RDSDataService`) HTTP/1.1 listener address.
-    #[serde(default = "default_data_api_bind", alias = "data_api_addr")]
+    #[serde(default = "default_data_api_bind")]
     pub data_api_bind: SocketAddr,
     #[serde(default = "default_metrics_bind")]
     pub metrics_bind: Option<SocketAddr>,

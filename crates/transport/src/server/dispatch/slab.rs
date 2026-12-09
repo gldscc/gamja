@@ -13,6 +13,10 @@ use crate::{
         CustomRouteFuture, CustomRouteHandler, ExtensionContext, ExtensionRbacPolicy,
         ExtensionRoute, MultiplexRouter, RpcServiceExtension,
     },
+    wire::{
+        MAX_SLAB_HEADER_BYTES as MAX_HEADER_BYTES,
+        MAX_SLAB_INLINE_STRIPE_BYTES as MAX_STRIPE_BODY_BYTES,
+    },
 };
 use bytes::Bytes;
 use contracts::{replication::ReplicaId, slab::SlabId};
@@ -24,8 +28,6 @@ use model::{
 use pki::PeerRole;
 use std::sync::Arc;
 
-const MAX_HEADER_BYTES: usize = 4096;
-const MAX_STRIPE_BODY_BYTES: usize = 960 * 1024;
 const MAX_BATCH_ITEMS: usize = 4096;
 
 /// Storage-agnostic server handler implemented by `gamja-agent` over `BlockTransport`.

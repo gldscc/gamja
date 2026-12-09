@@ -7,14 +7,9 @@ use crate::playbooks::{BoxFuture, ClusterBackend, ExecutionContext};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-/// Minimum allowed scrub IOPS limit for autonomous adjustment.
-pub const MIN_SCRUB_IOPS: u32 = 100;
-/// Maximum allowed scrub IOPS limit for autonomous adjustment.
-pub const MAX_SCRUB_IOPS: u32 = 50_000;
-/// Minimum allowed rebalance throttle (MB/s).
-pub const MIN_REBALANCE_MBPS: u32 = 10;
-/// Maximum allowed rebalance throttle (MB/s).
-pub const MAX_REBALANCE_MBPS: u32 = 1_000;
+pub use contracts::controller::{
+    MAX_REBALANCE_MBPS, MAX_SCRUB_IOPS, MIN_REBALANCE_MBPS, MIN_SCRUB_IOPS,
+};
 /// Default WORM retention seconds for autonomous ransomware freeze (24h).
 pub const DEFAULT_WORM_RETAIN_SECS: u64 = 86_400;
 

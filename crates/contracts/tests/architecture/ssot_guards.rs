@@ -993,9 +993,20 @@ fn scan_gw_table_duplicate_schema_cache(rel: &str, content: &str) -> Vec<String>
     let mut violations = Vec::new();
     for (line_no, code) in cleaned {
         let masked = mask_rust_string_literals(&code);
-        if rust_identifiers(&masked).contains(&"schemas_by_name") {
+        let idents = rust_identifiers(&masked);
+        if idents.contains(&"schemas_by_name") {
             violations.push(format!(
                 "{rel}:{line_no}: forbidden duplicate `schemas_by_name` cache (use `transport::PooledTableClient` single schema/directory cache SSOT)"
+            ));
+        }
+        if line_declares_fn(&masked, "table_client_for_partition") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden duplicate `fn table_client_for_partition` in gw-table (delegate partition routing to `transport::PooledTableClient::table_client_for_partition`)"
+            ));
+        }
+        if idents.contains(&"with_partition_moved_retry") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden duplicate `with_partition_moved_retry` loop in gw-table backend (delegate partition retry to `transport::PooledTableClient`)"
             ));
         }
     }

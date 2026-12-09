@@ -780,11 +780,114 @@ fn extract_quoted_string_literals(line: &str) -> Vec<String> {
     out
 }
 
-/// Extract the quoted literal inside a `#[serde(alias = "...")]` attribute if present on `code`.
-fn extract_serde_alias_literal(code: &str) -> Option<String> {
-    let idx = code.find("#[serde(alias")?;
-    let tail = &code[idx + "#[serde(alias".len()..];
-    extract_quoted_string_literals(tail).into_iter().next()
+/// Find all `alias = ...` entries inside any `#[serde(...)]` attribute (single-line or multiline,
+/// regardless of option order or whitespace). Returns `(line_no, trimmed_line, extracted_literal)`.
+fn extract_serde_aliases(
+    cleaned_lines: &[(usize, String)],
+) -> Vec<(usize, String, Option<String>)> {
+    let mut hits = Vec::new();
+    let mut serde_paren_depth = 0usize;
+
+    for (line_no, code) in cleaned_lines {
+        let bytes = code.as_bytes();
+        let len = bytes.len();
+        let mut i = 0usize;
+
+        while i < len {
+            if serde_paren_depth == 0 {
+                // Match `#[` optional-ws `serde` optional-ws `(`
+                if bytes[i] == b'#' && i + 1 < len && bytes[i + 1] == b'[' {
+                    let mut j = i + 2;
+                    while j < len && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if code[j..].starts_with("serde")
+                        && !bytes
+                            .get(j + 5)
+                            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                    {
+                        j += 5;
+                        while j < len && bytes[j].is_ascii_whitespace() {
+                            j += 1;
+                        }
+                        if j < len && bytes[j] == b'(' {
+                            serde_paren_depth = 1;
+                            i = j + 1;
+                            continue;
+                        }
+                    }
+                }
+                // Skip string literals outside attributes so `"#[serde(alias = ...)]"` is ignored.
+                if bytes[i] == b'"' {
+                    i += 1;
+                    while i < len {
+                        if bytes[i] == b'\\' && i + 1 < len {
+                            i += 2;
+                            continue;
+                        }
+                        if bytes[i] == b'"' {
+                            i += 1;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+
+            // Inside `#[serde(...)]`: skip string literals so parens inside strings don't confuse depth.
+            if bytes[i] == b'"' {
+                i += 1;
+                while i < len {
+                    if bytes[i] == b'\\' && i + 1 < len {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            if bytes[i] == b'(' {
+                serde_paren_depth += 1;
+                i += 1;
+                continue;
+            }
+            if bytes[i] == b')' {
+                serde_paren_depth -= 1;
+                i += 1;
+                continue;
+            }
+            if serde_paren_depth == 1
+                && code[i..].starts_with("alias")
+                && (i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_'))
+                && !bytes
+                    .get(i + 5)
+                    .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            {
+                let mut j = i + 5;
+                while j < len && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < len && bytes[j] == b'=' {
+                    let literal = extract_quoted_string_literals(&code[j + 1..])
+                        .into_iter()
+                        .next();
+                    hits.push((*line_no, code.trim().to_owned(), literal));
+                    i = j + 1;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+
+    hits
 }
 
 /// Return true if a string literal contains a forbidden `"__*"` reserved-sentinel key
@@ -845,19 +948,6 @@ fn scan_wave18_legacy_residue(rel: &str, cleaned_lines: &[(usize, String)]) -> (
                 ));
             }
         }
-        if code.contains("#[serde(alias") {
-            let alias_val = extract_serde_alias_literal(code);
-            let permitted = allowed_aliases
-                .is_some_and(|allowed| alias_val.as_deref().is_some_and(|v| allowed.contains(&v)));
-            if permitted {
-                matched_serde_allowlist = true;
-            } else {
-                violations.push(format!(
-                    "{rel}:{line_no}: forbidden `#[serde(alias` compat shim `{}` (Law 1 — delete legacy aliases in the same PR)",
-                    code.trim()
-                ));
-            }
-        }
         for lit in extract_quoted_string_literals(code) {
             if lit.contains(BANNED_SLAB_META_WAL) {
                 violations.push(format!(
@@ -874,6 +964,17 @@ fn scan_wave18_legacy_residue(rel: &str, cleaned_lines: &[(usize, String)]) -> (
                     "{rel}:{line_no}: forbidden `\"__*\"` reserved-sentinel constant `\"{lit}\"` (Law 3 — use dedicated typed schema/field)"
                 ));
             }
+        }
+    }
+    for (line_no, snippet, alias_val) in extract_serde_aliases(cleaned_lines) {
+        let permitted = allowed_aliases
+            .is_some_and(|allowed| alias_val.as_deref().is_some_and(|v| allowed.contains(&v)));
+        if permitted {
+            matched_serde_allowlist = true;
+        } else {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden `#[serde(... alias = ...)]` compat shim `{snippet}` (Law 1 — delete legacy aliases in the same PR)"
+            ));
         }
     }
     (violations, matched_serde_allowlist)
@@ -1065,7 +1166,17 @@ fn wave18_meta_guard_detectors_catch_synthetic_violations() {
         struct CompatShim {{
             #[serde(alias = "old_field")]
             new_field: String,
+            #[serde(default = "default_bind", alias = "pg_addr")]
+            bind: String,
+            #[serde(
+                default = "default_api",
+                alias = "data_api_addr"
+            )]
+            data_api_bind: String,
+            #[serde(default)]
+            alias: String,
         }}
+        const NOT_AN_ATTR: &str = "#[serde(default, alias = \"ignored_string\")]";
         #[cfg(test)]
         const TEST_ONLY_SENTINEL: &str = "__gc__";
     "##
@@ -1076,8 +1187,8 @@ fn wave18_meta_guard_detectors_catch_synthetic_violations() {
     assert!(!matched_allow);
     assert_eq!(
         legacy_hits.len(),
-        6,
-        "expected 6 legacy residue hits (legacy transport, meta-WAL, overlay-WAL, 2 __* sentinels, serde alias): {legacy_hits:?}"
+        8,
+        "expected 8 legacy residue hits (legacy transport, meta-WAL, overlay-WAL, 2 __* sentinels, 3 serde aliases): {legacy_hits:?}"
     );
 
     // 2. Phase 2 helper: TablePort scan-ban detector.

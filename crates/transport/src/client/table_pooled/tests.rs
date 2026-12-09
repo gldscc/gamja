@@ -1615,3 +1615,80 @@ fn pooled_table_client_refreshes_topology_on_demand_for_unknown_group_id() -> Re
     srv_b.shutdown()?;
     Ok(())
 }
+
+#[test]
+fn table_client_for_partition_refreshes_stale_cache_once_and_does_not_double_fetch_cold_miss()
+-> Result<()> {
+    let pair = crate::tests::mtls_pair("agent", pki::PeerRole::Agent, pki::PeerRole::Agent)?;
+    let tid = TableId(77);
+    let rep_a = contracts::replication::ReplicaId([1u8; 16]);
+    let group1 = ReplicaGroupId([1u8; 16]);
+    let ep = AgentEndpoint {
+        node_id: "agent-a".into(),
+        replica_id: Some(rep_a),
+        address: "127.0.0.1:7001".parse().expect("addr"),
+        is_primary: true,
+        ready: true,
+    };
+    let pool = AgentPool::new(
+        vec![ep],
+        AgentPoolConfig::mtls(&pair.ca_pem, &pair.cli_cert, &pair.cli_key)?,
+    )?;
+    let fetch_calls = Arc::new(AtomicUsize::new(0));
+    let fetch_calls_c = Arc::clone(&fetch_calls);
+    let cli = pool
+        .pooled_table()
+        .with_directory_fetcher(Arc::new(move |id| {
+            fetch_calls_c.fetch_add(1, Ordering::AcqRel);
+            Ok(PartitionDirectorySnapshot {
+                table_id: id,
+                epoch: 2,
+                partitions: vec![
+                    PartitionRange {
+                        id: PartitionId(1),
+                        table_id: id,
+                        start_key: vec![],
+                        end_key: Some(vec![0x80]),
+                        group_id: group1,
+                        epoch: 2,
+                    },
+                    PartitionRange {
+                        id: PartitionId(2),
+                        table_id: id,
+                        start_key: vec![0x80],
+                        end_key: None,
+                        group_id: group1,
+                        epoch: 2,
+                    },
+                ],
+            })
+        }));
+
+    // Seed stale cached directory with only PartitionId(1).
+    cli.put_cached_directory(PartitionDirectorySnapshot {
+        table_id: tid,
+        epoch: 1,
+        partitions: vec![PartitionRange {
+            id: PartitionId(1),
+            table_id: tid,
+            start_key: vec![],
+            end_key: None,
+            group_id: group1,
+            epoch: 1,
+        }],
+    })?;
+
+    // Looking up newly split PartitionId(2) refreshes once and succeeds.
+    let _client = cli.table_client_for_partition(tid, PartitionId(2))?;
+    assert_eq!(fetch_calls.load(Ordering::Acquire), 1);
+
+    // Cold-cache lookup for a non-existent PartitionId(99) fetches exactly once and returns NotFound.
+    cli.invalidate_directory(tid);
+    match cli.table_client_for_partition(tid, PartitionId(99)) {
+        Err(Error::NotFound) => {}
+        Err(other) => panic!("expected NotFound, got {other:?}"),
+        Ok(_) => panic!("expected NotFound for missing partition"),
+    }
+    assert_eq!(fetch_calls.load(Ordering::Acquire), 2);
+    Ok(())
+}

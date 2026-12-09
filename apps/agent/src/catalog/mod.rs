@@ -9,10 +9,11 @@ mod kv_store;
 mod retire;
 mod routing;
 
-pub use active::{AdmissionLease, LOCAL_INODE_MAX};
+pub use active::AdmissionLease;
 pub use branch::BranchObjectRouter;
 pub use branch_router::MicroStoreBranchRouter;
 pub use branch_rpc::AgentBranchRpc;
+pub use contracts::files::LOCAL_INODE_MAX;
 pub use kv_store::TableUploadActivity;
 pub use routing::{AdmittedObjects, UserObjectRouter};
 
