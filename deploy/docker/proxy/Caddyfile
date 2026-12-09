@@ -17,12 +17,22 @@
 	}
 }
 
-(id_vault) {
-	reverse_proxy gamja-id:8084 {
+# #646: gw-table/sqs/function/rdb Data API and gamja-id accept cluster mTLS peers only. Caddy
+# terminates public TLS and forwards plaintext h2c to gamja-edge-data, which re-routes by the same
+# SigV4 service / X-Amz-Target / path rules and dials the gateway as `PeerRole::Edge`.
+(edge_data) {
+	reverse_proxy gamja-edge-data:8443 {
+		transport http {
+			versions h2c
+		}
 		header_up Host {http.request.hostport}
 		header_up X-Forwarded-Proto https
 		header_up X-Forwarded-Host {http.request.hostport}
 	}
+}
+
+(id_vault) {
+	import edge_data
 }
 
 https://{$GAMJA_PUBLIC_HOST:localhost}:8443 {
@@ -58,41 +68,26 @@ https://{$GAMJA_PUBLIC_HOST:localhost}:8443 {
 		}
 		@sqs_target header X-Amz-Target AmazonSQS.*
 		handle @sqs_target {
-			reverse_proxy gamja-gw-sqs:8085 {
-				header_up Host {http.request.hostport}
-				header_up X-Forwarded-Proto https
-			}
+			import edge_data
 		}
 		@sqs_signed header_regexp sqs_auth Authorization "Credential=[^ ,]+/sqs/aws4_request[, ]"
 		handle @sqs_signed {
-			reverse_proxy gamja-gw-sqs:8085 {
-				header_up Host {http.request.hostport}
-				header_up X-Forwarded-Proto https
-			}
+			import edge_data
 		}
 		@lambda_signed header_regexp lambda_auth Authorization "Credential=[^ ,]+/lambda/aws4_request[, ]"
 		handle @lambda_signed {
-			reverse_proxy gamja-gw-function:8087 {
-				header_up Host {http.request.hostport}
-				header_up X-Forwarded-Proto https
-			}
+			import edge_data
 		}
 		@rdb_data_signed header_regexp rdb_auth Authorization "Credential=[^ ,]+/rds-data/aws4_request[, ]"
 		handle @rdb_data_signed {
-			reverse_proxy gamja-gw-rdb:8086 {
-				header_up Host {http.request.hostport}
-				header_up X-Forwarded-Proto https
-			}
+			import edge_data
 		}
 		@rdb_data_paths {
 			method POST
 			path /Execute /BatchExecute /BeginTransaction /CommitTransaction /RollbackTransaction
 		}
 		handle @rdb_data_paths {
-			reverse_proxy gamja-gw-rdb:8086 {
-				header_up Host {http.request.hostport}
-				header_up X-Forwarded-Proto https
-			}
+			import edge_data
 		}
 		@id_vault_target header_regexp id_target X-Amz-Target ^(TrentService\.|secretsmanager\.)
 		handle @id_vault_target {
@@ -115,10 +110,7 @@ https://{$GAMJA_PUBLIC_HOST:localhost}:8443 {
 		}
 		@table_target header_regexp table_target X-Amz-Target ^(DynamoDB_|GamjaVector_)
 		handle @table_target {
-			reverse_proxy gamja-gw-table:8000 {
-				header_up Host {http.request.hostport}
-				header_up X-Forwarded-Proto https
-			}
+			import edge_data
 		}
 		@console path /console /console/* /auth/*
 		handle @console {

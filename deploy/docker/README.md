@@ -58,6 +58,9 @@ docker compose --env-file .env exec gamja-controller \
 
 docker compose --env-file .env exec gamja-controller \
   /usr/local/bin/gamja-controller join-token issue https://gamja-controller:7443 /var/lib/gamja/controller/pki gateway-s3 gamja-gw-s3-1 900 1
+
+docker compose --env-file .env exec gamja-controller \
+  /usr/local/bin/gamja-controller join-token issue https://gamja-controller:7443 /var/lib/gamja/controller/pki edge gamja-edge-data-1 900 1
 ```
 
 List or revoke unused tokens at any time:
@@ -70,7 +73,7 @@ docker compose --env-file .env exec gamja-controller \
   /usr/local/bin/gamja-controller join-token revoke https://gamja-controller:7443 /var/lib/gamja/controller/pki <TOKEN_ID_32HEX>
 ```
 
-Set `GAMJA_AGENT_JOIN_TOKEN`, `GAMJA_CONSOLE_JOIN_TOKEN`, and `GAMJA_GW_S3_JOIN_TOKEN` in `.env`, then start the stack:
+Set `GAMJA_AGENT_JOIN_TOKEN`, `GAMJA_CONSOLE_JOIN_TOKEN`, `GAMJA_GW_S3_JOIN_TOKEN`, and `GAMJA_EDGE_DATA_JOIN_TOKEN` in `.env`, then start the stack:
 
 ```sh
 docker compose --env-file .env up -d
@@ -124,7 +127,11 @@ docker compose --env-file .env --profile table up -d gamja-gw-table
 docker compose --env-file .env --profile id-vault up -d gamja-id
 ```
 
-`gamja-proxy` forwards `X-Amz-Target: TrentService.*` (KMS), `X-Amz-Target: secretsmanager.*` (Secrets Manager), SigV4 `kms`/`secretsmanager`/`sts`, `POST /sts`, `/.well-known/*`, `/oauth/*`, and `/v1/{secret,auth,pki,ssh}/*` to `gamja-id:8084` before `@table_target`.
+`gamja-proxy` forwards `X-Amz-Target: TrentService.*` (KMS), `X-Amz-Target: secretsmanager.*` (Secrets Manager), SigV4 `kms`/`secretsmanager`/`sts`, `POST /sts`, `/.well-known/*`, `/oauth/*`, and `/v1/{secret,auth,pki,ssh}/*` to `gamja-edge-data` before `@table_target`.
+
+### Data-plane edge (`gamja-edge-data`)
+
+`gw-table :8000`, `gw-sqs :8085`, `gw-function :8087`, the `gw-rdb` Data API `:8086`, and `gamja-id :8084` accept cluster mTLS peers only (HTTP/2 + HTTP/1.1, fail-closed `PeerRole` allowlists). `gamja-proxy` terminates public TLS and forwards those routes as plaintext h2c to `gamja-edge-data:8443` (`gamja-edge serve --role data`), which enrolls a `PeerRole::Edge` client certificate with `gamja-controller` through `GAMJA_EDGE_DATA_JOIN_TOKEN` and dials the gateways over HTTP/2 mTLS. Each of those gateways requests its Compose service name as a DNS SAN (`GAMJA_CERT_DNS`) so peers can verify it; deployments enrolled before this change pick the SAN up on the next renewal, or immediately after re-enrolling with a fresh join token. Streaming routes (S3, registry, WebDAV, console) still go directly from `gamja-proxy` to their gateways.
 
 ### 4.6 Lambda-Compatible Functions (`--profile function`)
 
