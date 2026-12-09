@@ -76,9 +76,9 @@ impl Catalog {
         }
         let _root_gate = self.close_root_nfs_gate(r.kind)?;
         self.active.load().validate_insert(&pending.container)?;
-        self.initialize(&pending)?;
         self.microstore_router
             .pin_dataset_healthy(DatasetId(pending.container.dataset))?;
+        self.initialize(&pending)?;
         pending.phase = "active".into();
         self.records.save(k, &encode(&pending)?)?;
         let mut control: ControlRecord =
@@ -251,9 +251,9 @@ impl Directory for Catalog {
             put_kv(k.clone(), encode(&record)?),
             put_kv(format!("active/{k}"), k.clone().into_bytes()),
         ])?;
-        self.initialize(&record)?;
         self.microstore_router
             .pin_dataset_healthy(DatasetId(record.container.dataset))?;
+        self.initialize(&record)?;
         record.phase = "active".into();
         self.records.save(&k, &encode(&record)?)?;
         let route = self.cached_route(&c)?;

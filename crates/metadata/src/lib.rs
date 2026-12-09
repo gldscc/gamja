@@ -12,6 +12,6 @@ mod tests;
 pub use database::MetadataStore;
 pub use format::SCHEMA_VERSION;
 
-pub use namespace::{discover_snapshot_datasets, visit_snapshot_receipts};
+pub use namespace::{visit_snapshot_datasets, visit_snapshot_receipts};
 
 pub use outbox::visit_snapshot_outbox_receipts;

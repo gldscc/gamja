@@ -523,13 +523,17 @@ fn add_disk_preserves_existing_datasets_and_keys_across_expansion_and_reopen() -
     reopened.unpin_dataset(concurrent_ds)?;
     reopened.unpin_dataset(new_ds)?;
     reopened.unpin_key(&flip_key)?;
-    let snap = reopened.primary_shard().snapshot()?;
-    let residual: Vec<_> = crate::scan::scan_prefix_paged(&snap, b"\x80pool/microstore/route/v1/")
-        .collect::<Result<Vec<_>>>()?;
-    assert!(
-        residual.is_empty(),
-        "expected zero residual route pins after unpin, found {}",
-        residual.len()
-    );
+    for shard in reopened.shards().iter() {
+        let snap = shard.snapshot()?;
+        let residual: Vec<_> =
+            crate::scan::scan_prefix_paged(&snap, b"\x80pool/microstore/route/v1/")
+                .collect::<Result<Vec<_>>>()?;
+        assert!(
+            residual.is_empty(),
+            "expected zero residual route pins on shard {} after unpin, found {}",
+            shard.shard_id,
+            residual.len()
+        );
+    }
     Ok(())
 }

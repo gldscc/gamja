@@ -1743,12 +1743,11 @@ async fn fifo_concurrent_dedup_via_replicated_durability_port_enforces_commit_or
     }
 
     impl SqsStoreRouter for ReplicatedTestRouter {
-        fn store_for_queue(&self, _shard_key: &[u8]) -> Result<Arc<Store>> {
-            Ok(Arc::clone(&self.store))
-        }
-
-        fn durability_for_queue(&self, _shard_key: &[u8]) -> Result<Arc<dyn KvDurabilityPort>> {
-            Ok(Arc::clone(&self.durability))
+        fn open_queue_handles(
+            &self,
+            _shard_key: &[u8],
+        ) -> Result<(Arc<Store>, Arc<dyn KvDurabilityPort>)> {
+            Ok((Arc::clone(&self.store), Arc::clone(&self.durability)))
         }
     }
 

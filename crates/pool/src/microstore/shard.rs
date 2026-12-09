@@ -182,6 +182,11 @@ impl MicroStoreShard {
         crate::block::restore_volume_cow_branch(&self.branch_store(), shard, volume, branch_id)
     }
 
+    /// Return `true` if this shard still has any non-retired block stripe for `volume`.
+    pub fn has_live_block_volume(&self, volume: VolumeId) -> Result<bool> {
+        crate::block::has_live_block_volume(&self.store, volume)
+    }
+
     /// Read-only point lookup against this shard's backing store.
     pub fn get(&self, key: &[u8]) -> Result<Option<Value>> {
         self.store.get(key)

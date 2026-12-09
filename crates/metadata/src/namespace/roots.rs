@@ -81,20 +81,19 @@ pub fn visit_snapshot_receipts(
     Ok(())
 }
 
-/// Discover up to `limit` distinct [`DatasetId`]s that have live object rows in `OBJECTS`
-/// using O(datasets) B-tree seek jumps.
-pub fn discover_snapshot_datasets(
+/// Visit all distinct [`DatasetId`]s that have live object rows in `OBJECTS`
+/// using O(datasets) B-tree seek jumps without truncation.
+pub fn visit_snapshot_datasets(
     transaction: &kv::ReadTransaction,
-    limit: usize,
-) -> Result<Vec<DatasetId>> {
+    mut visit: impl FnMut(DatasetId) -> Result<()>,
+) -> Result<()> {
     let table = match transaction.open_table(OBJECTS) {
         Ok(table) => table,
-        Err(Error::NotFound) => return Ok(Vec::new()),
+        Err(Error::NotFound) => return Ok(()),
         Err(err) => return Err(err),
     };
-    let mut datasets = Vec::new();
     let mut next_start: Option<[u8; 8]> = None;
-    while datasets.len() < limit {
+    loop {
         let lower = match next_start.as_ref() {
             Some(buf) => Bound::Included(buf.as_slice()),
             None => Bound::Unbounded,
@@ -109,11 +108,11 @@ pub fn discover_snapshot_datasets(
             return Err(Error::corruption("invalid namespace dataset key"));
         }
         let id = binary::read_u64_be(&key[..8])?;
-        datasets.push(DatasetId(id));
+        visit(DatasetId(id))?;
         match id.checked_add(1) {
             Some(next) => next_start = Some(next.to_be_bytes()),
             None => break,
         }
     }
-    Ok(datasets)
+    Ok(())
 }

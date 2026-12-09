@@ -26,14 +26,18 @@ impl MicroStoreSqsRouter {
 }
 
 impl SqsStoreRouter for MicroStoreSqsRouter {
-    fn store_for_queue(&self, shard_key: &[u8]) -> Result<Arc<Store>> {
-        let shard = self.router.shard_for_key_healthy(shard_key)?;
-        Ok(shard.engine_composition_store().0)
+    fn open_queue_handles(
+        &self,
+        shard_key: &[u8],
+    ) -> Result<(Arc<Store>, Arc<dyn KvDurabilityPort>)> {
+        let route_key = pool::microstore::sqs_queue_route_key(shard_key);
+        let shard = self.router.pin_key_healthy(&route_key)?;
+        Ok((shard.engine_composition_store().0, shard.kv_durability()))
     }
 
-    fn durability_for_queue(&self, shard_key: &[u8]) -> Result<Arc<dyn KvDurabilityPort>> {
-        let shard = self.router.pin_key_healthy(shard_key)?;
-        Ok(shard.kv_durability())
+    fn unpin_queue(&self, shard_key: &[u8]) -> Result<()> {
+        let route_key = pool::microstore::sqs_queue_route_key(shard_key);
+        self.router.unpin_key(&route_key)
     }
 }
 

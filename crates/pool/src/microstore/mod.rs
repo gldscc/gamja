@@ -11,11 +11,14 @@ mod health;
 mod provision;
 mod quorum_sync;
 mod routing;
+#[cfg(test)]
+mod routing_tests;
 mod shard;
 #[cfg(test)]
 mod tests;
 
 pub use provision::open_primary_shard_store;
+pub use routing::sqs_queue_route_key;
 
 use crate::{
     Pool,
@@ -320,9 +323,7 @@ impl MicroStoreRouter {
             )?);
         }
 
-        let persisted = routing::load_persisted_routes(&initial_shards[0].store)?;
-        let topology =
-            routing::RouterTopology::new(initial_shards, persisted.datasets, persisted.keys);
+        let (topology, next_id) = routing::bootstrap_topology_and_routes(initial_shards, false)?;
 
         Ok(Self {
             topology: CachePadded::new(ArcSwap::from_pointee(topology)),
@@ -388,7 +389,7 @@ impl MicroStoreRouter {
 
         let mut seen_disks = BTreeSet::new();
         seen_disks.insert(primary_disk.disk_id.clone());
-        let mut initial_shards = vec![Arc::new(MicroStoreShard {
+        let mut initial_shards = vec![MicroStoreShard {
             shard_id: 0,
             disk_id: primary_disk.disk_id.clone(),
             media_class: primary_disk.media_class,
@@ -397,7 +398,7 @@ impl MicroStoreRouter {
             store,
             owner: primary_owner,
             health: health::ShardHealthState::new(),
-        })];
+        }];
         let mut next_id = 1u32;
 
         if config.shard_count_for(&primary_disk)? > 1 {
@@ -430,9 +431,7 @@ impl MicroStoreRouter {
             )?);
         }
 
-        let persisted = routing::load_persisted_routes(&initial_shards[0].store)?;
-        let topology =
-            routing::RouterTopology::new(initial_shards, persisted.datasets, persisted.keys);
+        let (topology, next_id) = routing::bootstrap_topology_and_routes(initial_shards, true)?;
 
         Ok(Self {
             topology: CachePadded::new(ArcSwap::from_pointee(topology)),
@@ -536,7 +535,7 @@ impl MicroStoreRouter {
 
         let mut candidate_next_id = self.next_shard_id.load(Ordering::Acquire);
         let disk_id = disk.disk_id.clone();
-        let new_shards = open_disk_shards(
+        let new_shards: Vec<Arc<MicroStoreShard>> = open_disk_shards(
             &self.config,
             disk,
             self.image_capacity,
@@ -544,7 +543,10 @@ impl MicroStoreRouter {
             &self.memory_budget,
             &mut candidate_next_id,
             false,
-        )?;
+        )?
+        .into_iter()
+        .map(Arc::new)
+        .collect();
         let added_ids: Vec<u32> = new_shards.iter().map(|s| s.shard_id).collect();
         let primary_rt = self.primary_shard().owner.runtime().clone();
         if let Some(coord) = primary_rt.quorum() {
@@ -558,11 +560,13 @@ impl MicroStoreRouter {
         }
 
         // Serialize topology expansion with concurrent route pinning (`add_lock -> route_lock`),
-        // backfill-pinning any pre-existing shard data durably on Shard 0 before exposing new shards.
+        // backfill-pinning any pre-existing shard data durably on each owning shard before exposing
+        // new shards.
         let _route_guard = self.lock_routes()?;
         let current = self.topology.load();
         let discovered = routing::discover_unpinned_routes(&current)?;
-        routing::persist_discovered_routes(&current.shards[0], &discovered)?;
+        routing::persist_discovered_routes(&current, &discovered)?;
+        routing::persist_shard_identities(&new_shards)?;
 
         let mut updated = (**current).clone();
         updated.dataset_routes.extend(discovered.datasets);

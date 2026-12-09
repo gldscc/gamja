@@ -56,7 +56,7 @@ pub(super) fn open_disk_shards(
     memory_budget: &Arc<MemoryBudget>,
     next_shard_id: &mut u32,
     skip_first: bool,
-) -> Result<Vec<Arc<MicroStoreShard>>> {
+) -> Result<Vec<MicroStoreShard>> {
     let count = config.shard_count_for(&disk)?;
     let start_idx = usize::from(skip_first);
     let mut created = Vec::with_capacity(count.saturating_sub(start_idx));
@@ -90,7 +90,7 @@ pub(super) fn open_disk_shards(
         } else {
             disk_id.clone()
         };
-        created.push(Arc::new(MicroStoreShard {
+        created.push(MicroStoreShard {
             shard_id,
             disk_id: shard_disk_id,
             media_class,
@@ -99,7 +99,7 @@ pub(super) fn open_disk_shards(
             store,
             owner,
             health: health::ShardHealthState::new(),
-        }));
+        });
     }
 
     *next_shard_id = id_cursor;

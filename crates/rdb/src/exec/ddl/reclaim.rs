@@ -135,6 +135,9 @@ impl RdbEngine {
                 db_sequence_prefix(root_db_id),
             ];
             self.reclaim_main_prefixes(&store, &db_prefixes)?;
+            self.store_router
+                .unpin_shard(&crate::storage::shard_key_for_database(root_db_id))
+                .map_err(RdbError::from_model_error)?;
         }
 
         // Clean up catalog rows belonging to this database.

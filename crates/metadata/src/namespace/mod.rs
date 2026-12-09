@@ -1,7 +1,7 @@
 use std::ops::Bound;
 pub(crate) mod publication;
 mod roots;
-pub use roots::{discover_snapshot_datasets, visit_snapshot_receipts};
+pub use roots::{visit_snapshot_datasets, visit_snapshot_receipts};
 
 use contracts::{MAX_OBJECT_BATCH, NamespacePort};
 use model::*;

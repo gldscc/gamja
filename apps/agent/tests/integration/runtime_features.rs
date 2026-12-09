@@ -1588,6 +1588,52 @@ fn self_contained_multidisk_7000_routing_and_per_disk_fencing_isolation() -> Res
     obj_client.get_range(&info, 0, info.size, &mut after)?;
     assert_eq!(after, b"healthy-disks-serving");
 
+    // First write to a brand-new UNPINNED bucket created after fencing disk-0 must succeed
+    // on a healthy sibling shard (per-disk failure isolation without Shard-0 SPOF).
+    let unpinned_bucket = contracts::containers::Directory::create(
+        &cat,
+        contracts::containers::Create {
+            kind: contracts::containers::Kind::Bucket,
+            name: "bkt-unpinned-after-fence".into(),
+            read_only: false,
+            uid: None,
+            gid: None,
+            mode: None,
+            creation_token: None,
+        },
+    )?;
+    let unpinned_ds = DatasetId(unpinned_bucket.dataset);
+    obj_client.put_object_bytes(
+        unpinned_ds,
+        "fresh-key",
+        b"unpinned-route-healthy",
+        ObjectCondition::Missing,
+        &[],
+    )?;
+    let unpinned_info = obj_client.head_object(unpinned_ds, "fresh-key")?;
+    let mut unpinned_out = Vec::new();
+    obj_client.get_range(&unpinned_info, 0, unpinned_info.size, &mut unpinned_out)?;
+    assert_eq!(unpinned_out, b"unpinned-route-healthy");
+
+    // Existing buckets pinned to fenced disk-0 must fail closed instead of redirecting.
+    if let Some(&fenced_ds) = bucket_ids
+        .iter()
+        .find(|&&ds| router.shard_for_dataset(ds).shard_id == 0)
+    {
+        assert!(
+            obj_client
+                .put_object_bytes(
+                    fenced_ds,
+                    "must-not-redirect",
+                    b"blocked",
+                    ObjectCondition::Missing,
+                    &[],
+                )
+                .is_err(),
+            "existing dataset pinned to fenced shard 0 must not redirect"
+        );
+    }
+
     node.shutdown()
 }
 

@@ -962,7 +962,8 @@ fn multidisk_sqs_store_router_shards_queue_cells_across_disks() -> Result<()> {
     for i in 0..256 {
         let name = format!("orders-q-{i}");
         let pk = sqs::catalog::SqsCatalog::queue_pk("root", &name);
-        if fx.router.shard_for_key_healthy(pk.as_bytes())?.shard_id == 1 {
+        let route_key = pool::microstore::sqs_queue_route_key(pk.as_bytes());
+        if fx.router.shard_for_key_healthy(&route_key)?.shard_id == 1 {
             target_name = Some((name, pk));
             break;
         }

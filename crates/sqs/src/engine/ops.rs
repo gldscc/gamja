@@ -67,6 +67,9 @@ impl SqsPort for SqsEngine {
             let (queue, rt) = self.resolve_queue(&req.queue_url)?;
             self.runtimes.lock().remove(&queue.pk);
             rt.purge()?;
+            self.store_router
+                .unpin_queue(queue.pk.as_bytes())
+                .map_err(SqsError::from_model_error)?;
             self.catalog.delete_queue(&queue.pk)
         })
     }

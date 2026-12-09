@@ -8,6 +8,8 @@ mod table_batch;
 mod table_ops;
 
 #[cfg(test)]
+mod pinning_tests;
+#[cfg(test)]
 mod tests;
 
 pub use block::{MicroStoreBlockRouter, MicroStoreBlockRouterConfig, MicroStoreBlockStripeAdmin};
