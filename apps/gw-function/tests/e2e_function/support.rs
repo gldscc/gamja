@@ -27,7 +27,9 @@ use gamja_gw_function::{
     gateway::{AsyncWorkerConfig, AsyncWorkerPool, FunctionGatewayApp, build_service, serve_http},
 };
 use gateway_kit::{
-    http::{Http1ServerConfig, collect_limited_body, serve_http1},
+    http::{
+        BodyByteBudget, Http1ServerConfig, collect_budgeted_body, parse_content_length, serve_http1,
+    },
     sigv4::GatewaySigV4Authorizer,
 };
 use http::{HeaderValue, Method, Response, StatusCode};
@@ -680,7 +682,16 @@ async fn mock_s3(
             async move {
                 state.get_requests.fetch_add(1, Ordering::Relaxed);
                 let (parts, body) = request.into_parts();
-                let body = collect_limited_body(body, 4096).await.unwrap();
+                let budget = Arc::new(BodyByteBudget::new(4096));
+                let body = collect_budgeted_body(
+                    body,
+                    parse_content_length(&parts.headers),
+                    4096,
+                    &budget,
+                    Duration::from_secs(5),
+                )
+                .await
+                .unwrap();
                 let signature = authority
                     .verify_sigv4_session(
                         SigV4Request {
@@ -1102,7 +1113,16 @@ async fn mock_sqs(
             let denied = Arc::clone(&denied);
             async move {
                 let (parts, body) = request.into_parts();
-                let body = collect_limited_body(body, 512 * 1024).await.unwrap();
+                let budget = Arc::new(BodyByteBudget::new(512 * 1024));
+                let body = collect_budgeted_body(
+                    body,
+                    parse_content_length(&parts.headers),
+                    512 * 1024,
+                    &budget,
+                    Duration::from_secs(5),
+                )
+                .await
+                .unwrap();
                 let signature = authority
                     .verify_sigv4_session(
                         SigV4Request {

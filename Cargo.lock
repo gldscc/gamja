@@ -2425,6 +2425,7 @@ dependencies = [
  "bytes",
  "contracts",
  "ed25519-dalek",
+ "gateway-kit",
  "getrandom 0.4.3",
  "hmac",
  "http",

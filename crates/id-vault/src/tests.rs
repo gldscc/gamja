@@ -253,6 +253,7 @@ pub(crate) async fn open_test_vault_with_proxy(
             region: "us-east-1".to_owned(),
             admin_token: Some("adm-tok".to_owned().into()),
             allow_loopback_webhooks: true,
+            ..IdVaultConfig::default()
         },
         Some(mail.clone()),
     );
