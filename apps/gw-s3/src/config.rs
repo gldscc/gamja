@@ -43,8 +43,6 @@ pub struct KmsSettings {
     pub secret_access_key: Option<contracts::SecretString>,
     #[serde(default)]
     pub session_token: Option<contracts::SecretString>,
-    #[serde(default)]
-    pub allow_insecure_http: bool,
 }
 
 impl KmsSettings {
@@ -55,7 +53,6 @@ impl KmsSettings {
             && self.access_key_id.is_none()
             && self.secret_access_key.is_none()
             && self.session_token.is_none()
-            && !self.allow_insecure_http
     }
 
     pub fn apply_env<F: Fn(&str) -> Option<String>>(&mut self, env: &EnvReader<F>) -> Result<()> {
@@ -75,13 +72,6 @@ impl KmsSettings {
         env.set_opt_str("GAMJA_KMS_SESSION_TOKEN", &mut st);
         if let Some(v) = st {
             self.session_token = Some(contracts::SecretString::new(v));
-        }
-        let mut raw_bool: Option<String> = None;
-        env.set_opt_str(gamja_env::ALLOW_INSECURE_LOOPBACK, &mut raw_bool);
-        if let Some(v) = raw_bool
-            && let Some(b) = gamja_env::parse_bool(&v)
-        {
-            self.allow_insecure_http = b;
         }
         Ok(())
     }

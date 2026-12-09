@@ -11,7 +11,6 @@ use function::{
     store::{ObjectCodeBundleStore, PlatformFunctionMetadataStore},
 };
 use gateway_kit::http::{ClusterHttpClient, ClusterHttpClientConfig, ClusterTlsSlot};
-use http_body_util::Full;
 use model::{DatasetId, Error, Result};
 use std::{sync::Arc, time::Duration};
 use transport::http_client::{HttpClient, HttpClientConfig, HttpRequest};
@@ -98,31 +97,14 @@ struct ClusterGatewayTransport(ClusterHttpClient);
 #[async_trait]
 impl InternalGatewayTransport for ClusterGatewayTransport {
     async fn send(&self, req: HttpRequest) -> FunctionResult<InternalCallResponse> {
-        let mut builder = http::Request::builder()
-            .method(req.method)
-            .uri(req.url.as_str());
-        // The signed `host` equals the URI authority; HTTP/2 carries it as `:authority`.
-        let mut headers = req.headers;
-        headers.remove(http::header::HOST);
-        if let Some(h) = builder.headers_mut() {
-            *h = headers;
-        }
-        let request = builder
-            .body(Full::new(req.body))
-            .map_err(|_| FunctionError::Service("invalid internal gateway request".into()))?;
-        let send = self.0.send(request);
-        let response = match req.timeout {
-            Some(timeout) => tokio::time::timeout(timeout, send)
-                .await
-                .map_err(|_| FunctionError::Service("internal gateway request timed out".into()))?,
-            None => send.await,
-        }
-        .map_err(|e| FunctionError::Service(format!("internal gateway request failed: {e}")))?;
-        let (parts, body) = response.into_parts();
+        let response =
+            self.0.send_signed(req).await.map_err(|e| {
+                FunctionError::Service(format!("internal gateway request failed: {e}"))
+            })?;
         Ok(InternalCallResponse {
-            status: parts.status,
-            headers: parts.headers,
-            body,
+            status: response.status,
+            headers: response.headers,
+            body: response.body,
         })
     }
 }

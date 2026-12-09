@@ -1,10 +1,11 @@
 //! HTTP KMS client adapter for S3 `SSE-KMS` (`aws:kms`), delegating
 //! `TrentService.GenerateDataKey` and `TrentService.Decrypt` to `gamja-id` via
-//! `transport::http_client::HttpClient` with AWS SigV4 (`service = "kms"`).
+//! the shared cluster mTLS `ClusterHttpClient` with AWS SigV4 (`service = "kms"`).
 
 use crate::config::KmsSettings;
 use auth::sigv4::{SigV4Credentials, sha256_hex, sign_v4};
 use base64::{Engine, engine::general_purpose::STANDARD};
+use gateway_kit::http::{ClusterHttpClient, ClusterHttpClientConfig, ClusterTlsSlot};
 use model::{
     Error, Result,
     time::{format_amz_date_utc, now_secs},
@@ -12,9 +13,7 @@ use model::{
 use s3::{GeneratedDataKey, SseKmsPort};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, time::Duration};
-use transport::http_client::{
-    Bytes, HttpClient, HttpClientConfig, HttpRequest, Method, TlsMode, parse_http_url,
-};
+use transport::http_client::{Bytes, HttpRequest, Method, parse_http_url};
 use zeroize::Zeroizing;
 
 const DEFAULT_KMS_REGION: &str = "us-east-1";
@@ -23,7 +22,7 @@ const KMS_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
 pub struct HttpSseKmsAdapter {
-    client: HttpClient,
+    client: ClusterHttpClient,
     endpoint: String,
     host_header: String,
     region: String,
@@ -34,7 +33,7 @@ pub struct HttpSseKmsAdapter {
 }
 
 impl HttpSseKmsAdapter {
-    pub fn from_settings(cfg: &KmsSettings) -> Result<Option<Self>> {
+    pub fn from_settings(cfg: &KmsSettings, tls: Option<ClusterTlsSlot>) -> Result<Option<Self>> {
         let Some(raw_ep) = cfg
             .endpoint
             .as_deref()
@@ -64,12 +63,18 @@ impl HttpSseKmsAdapter {
                     "GAMJA_KMS_SECRET_ACCESS_KEY (or [kms].secret_access_key) is required when KMS endpoint is set".into(),
                 )
             })?;
-        let client = HttpClient::new(HttpClientConfig {
-            tls: TlsMode::WebPki,
-            https_only: !cfg.allow_insecure_http,
-            max_response_bytes: 2 * 1024 * 1024,
-            ..HttpClientConfig::default()
-        })?;
+        let client = ClusterHttpClient::new(
+            tls,
+            ClusterHttpClientConfig {
+                request_timeout: KMS_REQUEST_TIMEOUT,
+                max_response_bytes: 2 * 1024 * 1024,
+                ..ClusterHttpClientConfig::default()
+            },
+        );
+        let probe: http::Uri = format!("{}/", parsed.origin)
+            .parse()
+            .map_err(|_| Error::InvalidArgument("invalid KMS endpoint".into()))?;
+        client.check_endpoint(&probe)?;
         let region = cfg
             .region
             .as_deref()
@@ -142,7 +147,7 @@ impl HttpSseKmsAdapter {
             req = req.header("x-amz-security-token", tok.as_str())?;
         }
 
-        let resp = self.client.send(req).await?;
+        let resp = self.client.send_signed(req).await?;
         let status = resp.status.as_u16();
         let val: Value = serde_json::from_slice(&resp.body)
             .map_err(|_| Error::backend_message("invalid JSON response from gamja-id KMS"))?;
@@ -288,9 +293,8 @@ mod tests {
             access_key_id: Some("AKIA_KMS_TEST".into()),
             secret_access_key: Some(SecretString::new("secret-kms-key")),
             session_token: None,
-            allow_insecure_http: true,
         };
-        let adapter = HttpSseKmsAdapter::from_settings(&settings)
+        let adapter = HttpSseKmsAdapter::from_settings(&settings, None)
             .expect("from_settings")
             .expect("some adapter");
         let ctx = BTreeMap::from([("bucket".into(), "b1".into())]);

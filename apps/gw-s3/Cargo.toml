@@ -9,7 +9,7 @@ publish.workspace = true
 arc-swap.workspace = true
 auth = { path = "../../crates/auth" }
 contracts = { path = "../../crates/contracts", features = ["object", "control", "table", "sqs"] }
-gateway-kit = { path = "../../crates/gateway-kit", features = ["sigv4"] }
+gateway-kit = { path = "../../crates/gateway-kit", features = ["sigv4", "http-mtls"] }
 model = { path = "../../crates/model" }
 s3 = { path = "../../crates/s3" }
 transport = { path = "../../crates/transport" }

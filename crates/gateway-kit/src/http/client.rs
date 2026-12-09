@@ -29,6 +29,7 @@ use tokio::{
     net::TcpStream,
 };
 use tokio_rustls::client::TlsStream;
+use transport::http_client::{HttpRequest, HttpResponse};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -111,8 +112,44 @@ impl ClusterHttpClient {
 
     /// Send one request and buffer the bounded response body.
     pub async fn send(&self, req: Request<Full<Bytes>>) -> Result<Response<Bytes>> {
+        self.send_bounded(req, self.request_timeout, self.max_response_bytes)
+            .await
+    }
+
+    /// Send an already SigV4-signed [`HttpRequest`]: the signed `host` must equal the URL
+    /// authority (sent as HTTP/2 `:authority`); per-request timeout and response cap can only
+    /// tighten the client bounds.
+    pub async fn send_signed(&self, req: HttpRequest) -> Result<HttpResponse> {
+        let timeout = req
+            .timeout
+            .map_or(self.request_timeout, |t| t.min(self.request_timeout));
+        let max = req
+            .max_response_bytes
+            .map_or(self.max_response_bytes, |m| m.min(self.max_response_bytes));
+        let mut headers = req.headers;
+        headers.remove(http::header::HOST);
+        let mut builder = Request::builder().method(req.method).uri(req.url.as_str());
+        if let Some(h) = builder.headers_mut() {
+            *h = headers;
+        }
+        let request = builder
+            .body(Full::new(req.body))
+            .map_err(|_| Error::InvalidArgument("invalid cluster peer request".into()))?;
+        let (parts, body) = self.send_bounded(request, timeout, max).await?.into_parts();
+        Ok(HttpResponse {
+            status: parts.status,
+            headers: parts.headers,
+            body,
+        })
+    }
+
+    async fn send_bounded(
+        &self,
+        req: Request<Full<Bytes>>,
+        timeout: Duration,
+        max: usize,
+    ) -> Result<Response<Bytes>> {
         self.check_endpoint(req.uri())?;
-        let max = self.max_response_bytes;
         let fut = async {
             let resp = self.inner.request(req).await.map_err(Error::backend)?;
             let (parts, body) = resp.into_parts();
@@ -125,14 +162,12 @@ impl ClusterHttpClient {
                 .to_bytes();
             Ok(Response::from_parts(parts, body))
         };
-        tokio::time::timeout(self.request_timeout, fut)
-            .await
-            .map_err(|_| {
-                Error::Io(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "cluster peer request timed out",
-                ))
-            })?
+        tokio::time::timeout(timeout, fut).await.map_err(|_| {
+            Error::Io(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "cluster peer request timed out",
+            ))
+        })?
     }
 }
 
