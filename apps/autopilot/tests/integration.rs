@@ -511,6 +511,7 @@ struct MockCtrl {
     agent_http: HttpClient,
     _agent_srv: Option<ServerHandle>,
     maint_active: AtomicBool,
+    reject_newest_outbox: AtomicBool,
     s: Mutex<CtrlState>,
 }
 impl MockCtrl {
@@ -630,6 +631,7 @@ fn start_mock_controller(
         agent_http,
         _agent_srv: Some(agent_srv),
         maint_active: AtomicBool::new(false),
+        reject_newest_outbox: AtomicBool::new(false),
         s: Mutex::new(CtrlState {
             agents: vec![
                 mk_agent_at(
@@ -696,6 +698,9 @@ fn start_mock_controller(
                 }
                 "/v1/ctrl/events/outbox" => {
                     let req: OutboxListRequest = serde_json::from_slice(&req.body).unwrap();
+                    if req.newest && st.reject_newest_outbox.load(Ordering::Acquire) {
+                        return Chr::json(400, transport::http_json::encode_status_error_body(400, "unknown field newest"));
+                    }
                     let eligible = g.outbox.iter().filter(|r| r.seq > req.since_seq);
                     let events: Vec<_> = if req.newest {
                         let mut tail: Vec<_> = eligible.rev().take(req.limit).collect();
@@ -779,7 +784,7 @@ async fn decision_snapshot_and_log_metadata_use_newest_outbox_events() {
             .controller()
             .list_outbox_events(2, 2)
             .unwrap();
-        (oldest, snapshot_backend.live_decision_snapshot())
+        (oldest, snapshot_backend.live_decision_snapshot().unwrap())
     })
     .await
     .unwrap();
@@ -813,6 +818,54 @@ async fn decision_snapshot_and_log_metadata_use_newest_outbox_events() {
         .await
         .unwrap();
     assert_eq!(sequences(&filtered["events"]), [40]);
+}
+
+#[tokio::test]
+async fn empty_outbox_is_successful_in_decision_snapshot_and_log_metadata() {
+    let (_, _, client, _server, state) = start_mock_controller(false);
+    state.s.lock().unwrap().outbox.clear();
+    let backend = ControllerBackend::new(client);
+    let snapshot_backend = backend.clone();
+    let (_, snapshot) =
+        tokio::task::spawn_blocking(move || snapshot_backend.live_decision_snapshot())
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(snapshot["recent_outbox_events"], json!([]));
+
+    let logs = backend
+        .execute_tier0(&Tier0Tool::ListLogMetadata {
+            node_id: None,
+            limit: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(logs["events"], json!([]));
+}
+
+#[tokio::test]
+async fn rejected_outbox_read_fails_on_demand_decision_and_log_metadata() -> Result<()> {
+    let (origin, _, client, _server, state) = start_mock_controller(false);
+    state.reject_newest_outbox.store(true, Ordering::Release);
+
+    let backend = ControllerBackend::new(client);
+    let err = backend
+        .execute_tier0(&Tier0Tool::ListLogMetadata {
+            node_id: None,
+            limit: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(err.contains("read recent outbox events"), "{err}");
+
+    let node = start_ctrl_node(&origin, &state, AutopilotConfig::default()).await?;
+    let err = node.service().decide(Default::default()).await.unwrap_err();
+    assert_eq!(err.kind(), model::ErrorKind::Backend);
+    assert!(
+        err.to_string().contains("read recent outbox events"),
+        "{err}"
+    );
+    node.shutdown().await
 }
 
 async fn start_ctrl_node(

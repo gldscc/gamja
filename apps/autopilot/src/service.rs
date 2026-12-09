@@ -297,7 +297,7 @@ impl AutopilotService {
         let (live_cluster, live_details) =
             tokio::task::spawn_blocking(move || backend.live_decision_snapshot())
                 .await
-                .map_err(|_| Error::ResourceExhausted("snapshot worker failed".into()))?;
+                .map_err(|_| Error::ResourceExhausted("snapshot worker failed".into()))??;
 
         let ts = req.timestamp_ms.unwrap_or_else(now_ms);
         let has_custom_signal = req.kind.is_some()
