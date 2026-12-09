@@ -7,10 +7,7 @@ use model::{CachePadded, Error, Result};
 use parking_lot::{Mutex, RwLock};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-    },
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 const CAS_SHARDS: usize = 64;
@@ -38,21 +35,6 @@ fn sub_sat(atom: &AtomicU64, delta: u64) {
     let _ = atom.try_update(Ordering::AcqRel, Ordering::Acquire, |c| {
         Some(c.saturating_sub(delta))
     });
-}
-
-/// Owned RAII base-chunk pin keeping a `BasePtr` `Live` until stripe commit completes (`SF-36`).
-pub(super) struct BasePin {
-    cas: Arc<CasIndex>,
-    content_id: ContentId,
-}
-
-impl Drop for BasePin {
-    fn drop(&mut self) {
-        let mut shard = self.cas.entries[entry_shard(self.content_id)].write();
-        if let Some(entry) = shard.get_mut(&self.content_id) {
-            entry.refcount = entry.refcount.saturating_sub(1);
-        }
-    }
 }
 
 #[derive(Default)]
@@ -194,27 +176,20 @@ impl CasIndex {
         Some(entry.ptr)
     }
 
-    /// Check whether `content_id` is currently `Live` and pin it with an owned guard (`SF-36`).
-    pub(super) fn pin_base(cas: &Arc<CasIndex>, content_id: ContentId) -> Option<BasePin> {
-        let mut shard = cas.entries[entry_shard(content_id)].write();
-        let entry = shard.get_mut(&content_id)?;
+    /// Check whether `content_id` is currently a `Live` non-delta base in an open slab.
+    pub(super) fn is_live_base(&self, content_id: ContentId) -> bool {
+        let shard = self.entries[entry_shard(content_id)].read();
+        let Some(entry) = shard.get(&content_id) else {
+            return false;
+        };
         if entry.state != CasState::Live || entry.ptr.codec == Codec::Delta {
-            return None;
+            return false;
         }
-        if !entry.ptr.slab_id.is_zero()
-            && cas.slabs[slab_shard(entry.ptr.slab_id)]
+        entry.ptr.slab_id.is_zero()
+            || !self.slabs[slab_shard(entry.ptr.slab_id)]
                 .read()
                 .get(&entry.ptr.slab_id)
                 .is_none_or(SlabUsage::is_closed)
-        {
-            return None;
-        }
-        entry.refcount = entry.refcount.saturating_add(1);
-        drop(shard);
-        Some(BasePin {
-            cas: Arc::clone(cas),
-            content_id,
-        })
     }
 
     /// Record total stored bytes added to `slab_id` when a stripe flushes.

@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    cas::{BasePin, CasIndex},
+    cas::CasIndex,
     codec::{DeltaIndex, EncodedChunk, encode_chunk, is_all_zero},
     format::SLAB_STRIPE_ALIGN_BYTES,
     packer::{PackedStripe, StagedChunk},
@@ -12,7 +12,10 @@ use super::{
 use bytes::Bytes;
 use contracts::slab::{Codec, ContentId, ExtentPtr, MAX_CHUNK_BYTES, SlabPort};
 use model::{Error, Result, cdc::Sketch, exec::global_fanout_pool};
-use std::{cell::RefCell, collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 struct UniqueBatchChunk<'a> {
     raw: &'a [u8],
@@ -29,7 +32,6 @@ enum OrderSlot {
 struct PreEncodedChunk {
     unique_idx: usize,
     encoded: EncodedChunk,
-    _base_guard: Option<BasePin>,
 }
 
 struct MissArenaJob {
@@ -43,6 +45,7 @@ struct MissArenaJob {
 struct StagedBatch {
     stripes: Vec<PackedStripe>,
     base_candidates: Vec<usize>,
+    delta_bases: HashSet<ContentId>,
 }
 
 impl SlabFabric {
@@ -143,6 +146,7 @@ impl SlabFabric {
             &miss_indices,
             max_slab_bytes,
             &mut resolved,
+            true,
         ) {
             Ok(staged) => staged,
             Err(err) => {
@@ -151,6 +155,38 @@ impl SlabFabric {
                 }
                 return Err(err);
             }
+        };
+
+        // Re-validate every staged delta base before appending any shards to peers.
+        // If another writer released a base between encoding windows, drop the stale
+        // stripes and re-stage standalone chunks in bounded windows so no orphaned
+        // stripes are ever written outside MetaWal.
+        let staged = if staged
+            .delta_bases
+            .iter()
+            .any(|&base_cid| !self.cas.is_live_base(base_cid))
+        {
+            drop(staged);
+            for &idx in &miss_indices {
+                resolved[idx] = None;
+            }
+            match self.stage_batch_misses(
+                &unique_items,
+                &miss_indices,
+                max_slab_bytes,
+                &mut resolved,
+                false,
+            ) {
+                Ok(restaged) => restaged,
+                Err(err) => {
+                    if !committed_hit_rollback.is_empty() {
+                        let _ = self.release_batch(&committed_hit_rollback);
+                    }
+                    return Err(err);
+                }
+            }
+        } else {
+            staged
         };
 
         // Stage D2: Parallel EC + per-peer `append_batch` + single `MetaWal` commit.
@@ -191,10 +227,12 @@ impl SlabFabric {
         mut misses: &[usize],
         max_slab_bytes: Option<u64>,
         resolved: &mut [Option<ExtentPtr>],
+        allow_delta: bool,
     ) -> Result<StagedBatch> {
         let mut staged = StagedBatch {
             stripes: Vec::new(),
             base_candidates: Vec::new(),
+            delta_bases: HashSet::new(),
         };
         let mut total_payload = 0u64;
         // Carry at most one short stripe across encoding windows. This keeps
@@ -202,11 +240,13 @@ impl SlabFabric {
         // to another writer through the shared packer.
         let mut pending = Vec::new();
         let mut pending_bytes = 0;
+        #[cfg(test)]
+        let mut window_idx = 0usize;
         while !misses.is_empty() {
             let (count, raw_bytes) = miss_window_size(unique_items, misses);
             let (window, rest) = misses.split_at(count);
             misses = rest;
-            let encoded = self.pre_encode_window(unique_items, window, raw_bytes)?;
+            let encoded = self.pre_encode_window(unique_items, window, raw_bytes, allow_delta)?;
             let mut ready = 0;
             for item in encoded {
                 if let EncodedChunk::Payload { stored_bytes, .. } = &item.encoded {
@@ -222,6 +262,13 @@ impl SlabFabric {
             self.enforce_slab_capacity(max_slab_bytes, total_payload)?;
             if ready != 0 {
                 self.pack_misses(unique_items, pending.drain(..ready), resolved, &mut staged)?;
+            }
+            #[cfg(test)]
+            {
+                if !misses.is_empty() {
+                    fire_between_windows_hook(allow_delta, window_idx, &staged.delta_bases);
+                }
+                window_idx += 1;
             }
         }
         if !pending.is_empty() {
@@ -251,6 +298,9 @@ impl SlabFabric {
                         raw_len,
                         delta_base,
                     } => {
+                        if let Some(base) = delta_base {
+                            staged.delta_bases.insert(base.content_id);
+                        }
                         if codec == Codec::Zstd
                             && delta_base.is_none()
                             && raw_len >= 4096
@@ -293,15 +343,17 @@ impl SlabFabric {
         unique_items: &[UniqueBatchChunk<'_>],
         miss_indices: &[usize],
         raw_bytes: usize,
+        allow_delta: bool,
     ) -> Result<Vec<PreEncodedChunk>> {
         if let [unique_idx] = *miss_indices {
             let item = &unique_items[unique_idx];
-            return Ok(vec![encode_with_base_pin(
+            return Ok(vec![encode_for_batch(
                 item.raw,
                 unique_idx,
                 item.sketch,
                 &self.delta_index,
                 &self.cas,
+                allow_delta,
             )?]);
         }
 
@@ -332,7 +384,14 @@ impl SlabFabric {
         let cas = Arc::clone(&self.cas);
         let results = global_fanout_pool().map(jobs, move |job: MissArenaJob| {
             let raw = &job.arena[job.offset..job.offset + job.len];
-            encode_with_base_pin(raw, job.unique_idx, job.sketch, &delta_index, &cas)
+            encode_for_batch(
+                raw,
+                job.unique_idx,
+                job.sketch,
+                &delta_index,
+                &cas,
+                allow_delta,
+            )
         })?;
         results.into_iter().collect()
     }
@@ -386,34 +445,63 @@ fn collect_order_results(
     Ok(out)
 }
 
-fn encode_with_base_pin(
+fn encode_for_batch(
     raw: &[u8],
     unique_idx: usize,
     sketch: Sketch,
     delta_index: &DeltaIndex,
-    cas: &Arc<CasIndex>,
+    cas: &CasIndex,
+    allow_delta: bool,
 ) -> Result<PreEncodedChunk> {
-    let guard_slot: RefCell<Option<BasePin>> = RefCell::new(None);
     let encoded = encode_chunk(raw, sketch, delta_index, |base_ptr| {
-        if let Some(guard) = CasIndex::pin_base(cas, base_ptr.content_id) {
-            *guard_slot.borrow_mut() = Some(guard);
-            true
-        } else {
-            false
-        }
+        allow_delta && cas.is_live_base(base_ptr.content_id)
     })?;
-    let base_guard = match &encoded {
-        EncodedChunk::Payload {
-            delta_base: Some(_),
-            ..
-        } => guard_slot.into_inner(),
-        _ => None,
-    };
     Ok(PreEncodedChunk {
         unique_idx,
         encoded,
-        _base_guard: base_guard,
     })
+}
+
+#[cfg(test)]
+type BetweenWindowsHook = Box<dyn FnMut(bool, usize, &HashSet<ContentId>)>;
+
+#[cfg(test)]
+std::thread_local! {
+    static BETWEEN_WINDOWS_HOOK: std::cell::RefCell<Option<BetweenWindowsHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn fire_between_windows_hook(
+    allow_delta: bool,
+    window_idx: usize,
+    delta_bases: &HashSet<ContentId>,
+) {
+    BETWEEN_WINDOWS_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook(allow_delta, window_idx, delta_bases);
+        }
+    });
+}
+
+#[cfg(test)]
+pub(super) fn with_between_windows_hook<R>(
+    hook: impl FnMut(bool, usize, &HashSet<ContentId>) + 'static,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct ResetGuard;
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            BETWEEN_WINDOWS_HOOK.with(|slot| {
+                *slot.borrow_mut() = None;
+            });
+        }
+    }
+    BETWEEN_WINDOWS_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
+    let _guard = ResetGuard;
+    f()
 }
 
 #[cfg(test)]
