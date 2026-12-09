@@ -10,8 +10,9 @@ use contracts::{
     sqs::{
         AddPermissionReq, CreateQueueReq, CreateQueueResp, DEFAULT_MAX_MESSAGE_SIZE,
         DEFAULT_MESSAGE_RETENTION_SECS, DEFAULT_VISIBILITY_TIMEOUT_SECS, RemovePermissionReq,
-        SQS_MOVE_TASKS_TABLE, SQS_QUEUES_TABLE, SqsError, SqsResult, format_queue_arn,
-        parse_queue_arn, parse_queue_url_parts, platform_table_specs, validate_queue_name,
+        SQS_MOVE_TASKS_TABLE, SQS_QUEUES_TABLE, SqsError, SqsErrorCode, SqsResult,
+        format_queue_arn, parse_queue_arn, parse_queue_url_parts, platform_table_specs,
+        validate_queue_name,
     },
     table::{
         AttributeValue, DeleteItemReq, GetItemReq, KeyCondition, KeyScalar,
@@ -147,7 +148,13 @@ impl SqsCatalog {
         validate_queue_name(&req.queue_name, fifo)?;
 
         let pk = Self::queue_pk(ns, &req.queue_name);
-        if let Some(existing) = self.get_queue_by_pk_uncached(&pk)? {
+        if let Some(existing) = self.get_queue_by_pk_uncached_raw(&pk)? {
+            if existing.deleting {
+                return Err(SqsError::new(
+                    SqsErrorCode::QueueDeletedRecently,
+                    "A queue with this name is currently being deleted",
+                ));
+            }
             if !attributes_match_existing(&existing, &req.attributes, fifo) {
                 return Err(SqsError::queue_exists(
                     "A queue already exists with the same name and a different value for an attribute",
@@ -194,6 +201,7 @@ impl SqsCatalog {
             created_ts: now,
             last_modified_ts: now,
             last_purge_ms: 0,
+            deleting: false,
         };
         apply_attributes(&mut rec, &req.attributes, true)?;
         self.save_queue(&rec)?;
@@ -213,14 +221,29 @@ impl SqsCatalog {
     }
 
     pub fn get_queue_by_pk(&self, pk: &str) -> SqsResult<QueueRecord> {
-        if let Some(hit) = self.cache.get(&pk.to_owned()) {
+        if let Some(hit) = self.cache.get(&pk.to_owned())
+            && !hit.deleting
+        {
             return Ok(hit);
         }
-        self.get_queue_by_pk_uncached(pk)?
+        self.get_queue_by_pk_uncached_active(pk)?
             .ok_or_else(SqsError::non_existent_queue)
     }
 
-    fn get_queue_by_pk_uncached(&self, pk: &str) -> SqsResult<Option<QueueRecord>> {
+    pub fn get_queue_by_pk_uncached_active(&self, pk: &str) -> SqsResult<Option<QueueRecord>> {
+        match self.get_queue_by_pk_uncached_raw(pk)? {
+            Some(rec) if !rec.deleting => {
+                self.cache.insert(pk.to_owned(), rec.clone());
+                Ok(Some(rec))
+            }
+            _ => {
+                self.cache.remove(&pk.to_owned());
+                Ok(None)
+            }
+        }
+    }
+
+    fn get_queue_by_pk_uncached_raw(&self, pk: &str) -> SqsResult<Option<QueueRecord>> {
         let (namespace, queue_name) = Self::split_queue_pk(pk)?;
         let tables = self.ensure_tables()?;
         let resp = self
@@ -237,13 +260,32 @@ impl SqsCatalog {
             })
             .map_err(SqsError::from_model_error)?;
         match resp.item {
-            Some(item) => {
-                let rec = QueueRecord::from_item(&item)?;
-                self.cache.insert(pk.to_owned(), rec.clone());
-                Ok(Some(rec))
-            }
+            Some(item) => Ok(Some(QueueRecord::from_item(&item)?)),
             None => Ok(None),
         }
+    }
+
+    /// Persist `deleting = true` in `_gamja.sqs.queues` and evict the cache entry so concurrent
+    /// opens and restarts fail closed while purge and route unpinning complete (retryable if
+    /// already marked `deleting = true`).
+    pub fn mark_queue_deleting_by_url(
+        &self,
+        queue_url: &str,
+        default_ns: &str,
+    ) -> SqsResult<QueueRecord> {
+        let (ns, name) = parse_queue_url_parts(queue_url, default_ns)?;
+        let pk = Self::queue_pk(&ns, &name);
+        let mut rec = self
+            .get_queue_by_pk_uncached_raw(&pk)?
+            .ok_or_else(SqsError::non_existent_queue)?;
+        if !rec.deleting {
+            rec.deleting = true;
+            rec.last_modified_ts = self.clock.now_secs();
+            self.save_queue(&rec)?;
+        } else {
+            self.cache.remove(&pk);
+        }
+        Ok(rec)
     }
 
     pub fn get_queue_by_arn(&self, arn: &str) -> SqsResult<QueueRecord> {
@@ -282,7 +324,11 @@ impl SqsCatalog {
             .into_iter()
             .next()
             .ok_or_else(SqsError::non_existent_queue)?;
-        QueueRecord::from_item(&item)
+        let rec = QueueRecord::from_item(&item)?;
+        if rec.deleting {
+            return Err(SqsError::non_existent_queue());
+        }
+        Ok(rec)
     }
 
     pub fn delete_queue(&self, pk: &str) -> SqsResult<()> {
@@ -309,7 +355,7 @@ impl SqsCatalog {
         attrs: &BTreeMap<String, String>,
     ) -> SqsResult<QueueRecord> {
         let mut rec = self
-            .get_queue_by_pk_uncached(pk)?
+            .get_queue_by_pk_uncached_active(pk)?
             .ok_or_else(SqsError::non_existent_queue)?;
         apply_attributes(&mut rec, attrs, false)?;
         rec.last_modified_ts = self.clock.now_secs();
@@ -319,7 +365,7 @@ impl SqsCatalog {
 
     pub fn record_purge(&self, pk: &str, ts_ms: u64) -> SqsResult<()> {
         let mut rec = self
-            .get_queue_by_pk_uncached(pk)?
+            .get_queue_by_pk_uncached_active(pk)?
             .ok_or_else(SqsError::non_existent_queue)?;
         rec.last_purge_ms = ts_ms;
         rec.last_modified_ts = self.clock.now_secs();
@@ -479,7 +525,9 @@ impl SqsCatalog {
             .map_err(SqsError::from_model_error)?;
         let mut urls = Vec::with_capacity(resp.items.len());
         for item in &resp.items {
-            if let Ok(rec) = QueueRecord::from_item(item) {
+            if let Ok(rec) = QueueRecord::from_item(item)
+                && !rec.deleting
+            {
                 urls.push(rec.queue_url);
             }
         }
@@ -526,7 +574,9 @@ impl SqsCatalog {
             .map_err(SqsError::from_model_error)?;
         let mut urls = Vec::with_capacity(resp.items.len());
         for item in &resp.items {
-            if let Ok(rec) = QueueRecord::from_item(item) {
+            if let Ok(rec) = QueueRecord::from_item(item)
+                && !rec.deleting
+            {
                 urls.push(rec.queue_url);
             }
         }
@@ -547,7 +597,11 @@ impl SqsCatalog {
                 return_values: ReturnValues::None,
             })
             .map_err(SqsError::from_model_error)?;
-        self.cache.insert(rec.pk.clone(), rec.clone());
+        if rec.deleting {
+            self.cache.remove(&rec.pk);
+        } else {
+            self.cache.insert(rec.pk.clone(), rec.clone());
+        }
         Ok(())
     }
 }

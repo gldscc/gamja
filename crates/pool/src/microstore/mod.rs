@@ -565,8 +565,8 @@ impl MicroStoreRouter {
         let _route_guard = self.lock_routes()?;
         let current = self.topology.load();
         let discovered = routing::discover_unpinned_routes(&current)?;
-        routing::persist_discovered_routes(&current, &discovered)?;
         routing::persist_shard_identities(&new_shards)?;
+        routing::persist_discovered_routes(&current, &discovered)?;
 
         let mut updated = (**current).clone();
         updated.dataset_routes.extend(discovered.datasets);

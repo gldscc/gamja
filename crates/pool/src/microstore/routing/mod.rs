@@ -220,10 +220,40 @@ pub(crate) fn load_persisted_routes(shards: &[Arc<MicroStoreShard>]) -> Result<P
     let mut dataset_routes: HashMap<DatasetId, u32> = HashMap::new();
     let mut key_routes: HashMap<Vec<u8>, u32> = HashMap::new();
     for shard in shards {
+        let persisted_self_id = read_persisted_shard_id(&shard.store)?;
+        if let Some(self_id) = persisted_self_id
+            && self_id != shard.shard_id
+        {
+            return Err(Error::Corruption(
+                format!(
+                    "microstore shard {} has mismatched persisted identity {self_id}",
+                    shard.shard_id
+                )
+                .into(),
+            ));
+        }
         let snap = shard.store.snapshot()?;
         for entry in crate::scan::scan_prefix_paged(&snap, ROUTE_PREFIX) {
             let (raw_key, raw_value) = entry?;
+            if persisted_self_id.is_none() {
+                return Err(Error::Corruption(
+                    format!(
+                        "persisted microstore route found on shard {} without persisted shard identity",
+                        shard.shard_id
+                    )
+                    .into(),
+                ));
+            }
             let shard_id = decode_route_entry(raw_value.as_slice())?;
+            if shard_id != shard.shard_id {
+                return Err(Error::Corruption(
+                    format!(
+                        "persisted microstore route on shard {} targets mismatched shard {shard_id}",
+                        shard.shard_id
+                    )
+                    .into(),
+                ));
+            }
             if let Some(rest) = raw_key.strip_prefix(DATASET_SUBPREFIX) {
                 if rest.len() != 8 {
                     return Err(Error::Corruption(

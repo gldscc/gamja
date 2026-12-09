@@ -56,6 +56,12 @@ impl Default for SqsConfig {
 /// Maximum resident queue runtimes retained concurrently before evicting idle runtimes.
 pub const MAX_RESIDENT_QUEUES: usize = 256;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QueueLifecycle {
+    Active,
+    Deleting,
+}
+
 /// Complete Gamja SQS storage-side engine.
 pub struct SqsEngine {
     pub(crate) config: SqsConfig,
@@ -65,6 +71,7 @@ pub struct SqsEngine {
     pub(crate) wheel: Arc<Mutex<TimingWheel>>,
     pub(crate) wheel_wake: Arc<Notify>,
     pub(crate) clock: Arc<dyn Clock>,
+    pub(crate) queue_locks: Mutex<HashMap<String, Arc<parking_lot::RwLock<QueueLifecycle>>>>,
     pub(crate) runtimes: Mutex<HashMap<String, Arc<QueueRuntime>>>,
     pub(crate) active_move_cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
     pub(crate) self_weak: Mutex<std::sync::Weak<Self>>,
@@ -150,6 +157,7 @@ impl SqsEngine {
             wheel,
             wheel_wake,
             clock,
+            queue_locks: Mutex::new(HashMap::new()),
             runtimes: Mutex::new(HashMap::new()),
             active_move_cancels: Mutex::new(HashMap::new()),
             self_weak: Mutex::new(std::sync::Weak::new()),
@@ -178,20 +186,53 @@ impl SqsEngine {
         }
     }
 
+    pub(crate) fn queue_lifecycle_lock(
+        &self,
+        pk: &str,
+    ) -> Arc<parking_lot::RwLock<QueueLifecycle>> {
+        let mut locks = self.queue_locks.lock();
+        Arc::clone(
+            locks
+                .entry(pk.to_owned())
+                .or_insert_with(|| Arc::new(parking_lot::RwLock::new(QueueLifecycle::Active))),
+        )
+    }
+
     pub(crate) fn get_or_open_runtime(&self, queue: &QueueRecord) -> SqsResult<Arc<QueueRuntime>> {
         {
             let guard = self.runtimes.lock();
-            if let Some(rt) = guard.get(&queue.pk) {
+            if let Some(rt) = guard.get(&queue.pk)
+                && !rt.is_fenced()
+            {
                 return Ok(Arc::clone(rt));
             }
         }
+        let lifecycle = self.queue_lifecycle_lock(&queue.pk);
+        let lc_guard = lifecycle.read();
+        if *lc_guard == QueueLifecycle::Deleting {
+            return Err(SqsError::non_existent_queue());
+        }
+        {
+            let guard = self.runtimes.lock();
+            if let Some(rt) = guard.get(&queue.pk)
+                && !rt.is_fenced()
+            {
+                return Ok(Arc::clone(rt));
+            }
+        }
+        // Re-verify the durable catalog state while holding `lifecycle.read()` so an in-flight
+        // open cannot allocate a fresh route pin after `delete_queue` has fenced/unpinned.
+        let active = self
+            .catalog
+            .get_queue_by_pk_uncached_active(&queue.pk)?
+            .ok_or_else(SqsError::non_existent_queue)?;
         let (store, durability) = self
             .store_router
-            .open_queue_handles(queue.pk.as_bytes())
+            .open_queue_handles(active.pk.as_bytes())
             .map_err(SqsError::from_model_error)?;
         let durable = CellDurableStore::with_durability(store, Arc::clone(&self.slab), durability);
         let rt = Arc::new(QueueRuntime::open(
-            queue,
+            &active,
             durable,
             Arc::clone(&self.wheel),
             Arc::clone(&self.wheel_wake),
@@ -200,7 +241,7 @@ impl SqsEngine {
         let mut evicted: Vec<Arc<QueueRuntime>> = Vec::new();
         let out = {
             let mut guard = self.runtimes.lock();
-            if guard.len() >= MAX_RESIDENT_QUEUES && !guard.contains_key(&queue.pk) {
+            if guard.len() >= MAX_RESIDENT_QUEUES && !guard.contains_key(&active.pk) {
                 let idle_keys: Vec<String> = guard
                     .iter()
                     .filter(|(_, r)| r.approximate_counts().1 == 0 && Arc::strong_count(r) == 1)
@@ -214,14 +255,59 @@ impl SqsEngine {
                 }
             }
             let entry = guard
-                .entry(queue.pk.clone())
+                .entry(active.pk.clone())
                 .or_insert_with(|| Arc::clone(&rt));
             Arc::clone(entry)
         };
+        drop(lc_guard);
         for old in evicted {
             old.cancel_all_timers();
         }
         Ok(out)
+    }
+
+    /// Delete a queue with a durable `deleting` tombstone + runtime write fence before releasing
+    /// the route pin and removing the catalog entry. Safe to retry if purge or unpin fails.
+    pub(crate) fn delete_queue_fenced(&self, queue_url: &str) -> SqsResult<()> {
+        let (ns, name) = contracts::sqs::parse_queue_url_parts(queue_url, "root")?;
+        let pk = SqsCatalog::queue_pk(&ns, &name);
+        let lifecycle = self.queue_lifecycle_lock(&pk);
+        let mut lc_guard = lifecycle.write();
+
+        // 1. Persist durable `deleting = true` tombstone first so restarts and concurrent opens
+        //    fail closed immediately; if a prior delete failed mid-way, this returns the tombstone
+        //    so cleanup is retryable.
+        let queue = self.catalog.mark_queue_deleting_by_url(queue_url, "root")?;
+        *lc_guard = QueueLifecycle::Deleting;
+
+        // 2. Detach any resident runtime, fence all further durable writes, drain in-flight
+        //    writers, and purge all persisted messages + dedup entries + slab payloads.
+        let resident = self.runtimes.lock().remove(&queue.pk);
+        if let Some(rt) = resident {
+            rt.fence_and_purge()?;
+        } else {
+            let (store, durability) = self
+                .store_router
+                .open_queue_handles(queue.pk.as_bytes())
+                .map_err(SqsError::from_model_error)?;
+            let durable =
+                CellDurableStore::with_durability(store, Arc::clone(&self.slab), durability);
+            durable.purge_queue_records(&crate::cell::store::queue_hash(&queue.pk))?;
+        }
+
+        // 3. Release the durable route pin ONLY after every writer is fenced/drained and purged.
+        self.store_router
+            .unpin_queue(queue.pk.as_bytes())
+            .map_err(SqsError::from_model_error)?;
+
+        // 4. Remove the durable catalog tombstone last so retries remain possible on error.
+        self.catalog.delete_queue(&queue.pk)?;
+
+        // Detach the lifecycle lock entry while leaving `*lc_guard == Deleting` on this Arc so
+        // any concurrent opener waiting on the old Arc wakes up to `Deleting` and fails closed.
+        self.queue_locks.lock().remove(&queue.pk);
+        drop(lc_guard);
+        Ok(())
     }
 
     pub(crate) fn resolve_queue(

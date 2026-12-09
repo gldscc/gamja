@@ -21,6 +21,7 @@ impl QueueRuntime {
         queue: &QueueRecord,
         req: &ReceiveMessageReq,
     ) -> SqsResult<Vec<SqsMessage>> {
+        let _write_guard = self.acquire_write_guard()?;
         let max = req.max_number_of_messages.unwrap_or(1).clamp(1, 10) as usize;
         let vis_timeout = req.visibility_timeout.unwrap_or(queue.visibility_timeout);
         if vis_timeout > contracts::sqs::MAX_VISIBILITY_TIMEOUT_SECS {
@@ -266,6 +267,7 @@ impl QueueRuntime {
     }
 
     pub fn delete_message(&self, queue: &QueueRecord, receipt_handle: &str) -> SqsResult<()> {
+        let _write_guard = self.acquire_write_guard()?;
         let (pk, cell, seq, receipt_gen) = decode_receipt_handle(receipt_handle)?;
         if pk != self.pk {
             return Err(SqsError::receipt_invalid(
@@ -329,6 +331,7 @@ impl QueueRuntime {
         receipt_handle: &str,
         visibility_timeout: u32,
     ) -> SqsResult<()> {
+        let _write_guard = self.acquire_write_guard()?;
         if visibility_timeout > contracts::sqs::MAX_VISIBILITY_TIMEOUT_SECS {
             return Err(SqsError::invalid_param(
                 "VisibilityTimeout must be 0..=43200",

@@ -484,3 +484,203 @@ fn fencing_shard_zero_still_allows_unpinned_writes_on_healthy_siblings() -> Resu
     );
     Ok(())
 }
+
+#[test]
+fn interrupted_migration_persists_identities_before_pins_and_survives_reordered_mounts()
+-> Result<()> {
+    let tmp = TempDir::new()?;
+    let d0 = tmp.path().join("disk-0");
+    let d1 = tmp.path().join("disk-1");
+    let d2 = tmp.path().join("disk-2");
+    let cap = 32 << 20;
+    let ds1 = DatasetId(81_001);
+    let ds2 = DatasetId(81_002);
+
+    let make_spec = |id: &str, path: &std::path::Path| DiskSpec {
+        disk_id: id.into(),
+        control_path: path.to_path_buf(),
+        devices: vec![],
+        media_class: MediaClass::Hdd,
+        shards_override: Some(1),
+    };
+
+    // Provision 3 legacy disks (no SHARD_SELF_KEY, no ROUTE_PREFIX pins) and write unpinned data.
+    {
+        let cfg = MicroStoreConfig::default();
+        let budget = Arc::new(super::MemoryBudget::new(cfg.limits.clone())?);
+        let mut next = 0u32;
+        let mut shards = Vec::new();
+        for (id, path) in [("disk-0", &d0), ("disk-1", &d1), ("disk-2", &d2)] {
+            shards.extend(super::provision::open_disk_shards(
+                &cfg,
+                make_spec(id, path),
+                cap,
+                None,
+                &budget,
+                &mut next,
+                false,
+            )?);
+        }
+        write_inline_object(&shards[1], ds1, "k1", b"legacy-on-disk-1")?;
+        write_inline_object(&shards[2], ds2, "k2", b"legacy-on-disk-2")?;
+
+        // Simulate startup interrupted during route backfill by fencing disk-2 before bootstrap.
+        shards[2].fence("simulated crash during route backfill");
+        assert!(matches!(
+            routing::bootstrap_topology_and_routes(shards, false),
+            Err(Error::Conflict(_))
+        ));
+    }
+
+    // Reopen with reordered mounts [disk-0, disk-2, disk-1]: disk-1 already persisted shard_id=1
+    // before route backfill failed, so disk-2 receives shard_id=2 and both datasets recover cleanly.
+    let reopened = MicroStoreRouter::open_with_fabric(
+        MicroStoreConfig::default(),
+        vec![
+            make_spec("disk-0", &d0),
+            make_spec("disk-2", &d2),
+            make_spec("disk-1", &d1),
+        ],
+        cap,
+        None,
+    )?;
+    let s1 = reopened.shard_for_dataset_healthy(ds1)?;
+    let s2 = reopened.shard_for_dataset_healthy(ds2)?;
+    assert_eq!(s1.shard_id, 1);
+    assert_eq!(s1.disk_id, "disk-1");
+    assert_eq!(read_inline_object(&s1, ds1, "k1")?, b"legacy-on-disk-1");
+    assert_eq!(s2.shard_id, 2);
+    assert_eq!(s2.disk_id, "disk-2");
+    assert_eq!(read_inline_object(&s2, ds2, "k2")?, b"legacy-on-disk-2");
+    Ok(())
+}
+
+#[test]
+fn load_persisted_routes_rejects_mismatched_pin_ownership_and_unmarked_pinned_shard() -> Result<()>
+{
+    let tmp = TempDir::new()?;
+    let d0 = tmp.path().join("disk-0");
+    let d1 = tmp.path().join("disk-1");
+    let d2 = tmp.path().join("disk-2");
+    let cap = 32 << 20;
+
+    let make_spec = |id: &str, path: &std::path::Path| DiskSpec {
+        disk_id: id.into(),
+        control_path: path.to_path_buf(),
+        devices: vec![],
+        media_class: MediaClass::Hdd,
+        shards_override: Some(1),
+    };
+
+    // Open 3 disks, pin one dataset on shard 1, then remove SHARD_SELF_KEY from disk-1 and disk-2
+    // to simulate an interrupted pre-fix migration that committed pins before shard identities.
+    let pinned_on_one = {
+        let router = MicroStoreRouter::open_with_fabric(
+            MicroStoreConfig::default(),
+            vec![
+                make_spec("disk-0", &d0),
+                make_spec("disk-1", &d1),
+                make_spec("disk-2", &d2),
+            ],
+            cap,
+            None,
+        )?;
+        let ds1 = (1u64..10_000)
+            .map(DatasetId)
+            .find(|&ds| router.shard_for_dataset_healthy(ds).unwrap().shard_id == 1)
+            .expect("dataset hashing to shard 1");
+        let s1 = router.pin_dataset_healthy(ds1)?;
+        assert_eq!(s1.shard_id, 1);
+        write_inline_object(&s1, ds1, "k", b"pinned-on-1")?;
+        for sid in [1u32, 2u32] {
+            let shard = router.topology.load().shard_by_id(sid).unwrap();
+            shard.store.commit_kv_ops(
+                &[volume::KvOp::Delete(routing::SHARD_SELF_KEY)],
+                routing::ROUTE_COMMIT_WAIT,
+            )?;
+        }
+        ds1
+    };
+
+    // Reopening with reordered mounts [disk-0, disk-2, disk-1] must fail closed.
+    let reordered = MicroStoreRouter::open_with_fabric(
+        MicroStoreConfig::default(),
+        vec![
+            make_spec("disk-0", &d0),
+            make_spec("disk-2", &d2),
+            make_spec("disk-1", &d1),
+        ],
+        cap,
+        None,
+    );
+    assert!(matches!(reordered, Err(Error::Corruption(_))));
+
+    // Reopening in the original order while SHARD_SELF_KEY is absent on a pinned shard must also fail closed.
+    let same_order = MicroStoreRouter::open_with_fabric(
+        MicroStoreConfig::default(),
+        vec![
+            make_spec("disk-0", &d0),
+            make_spec("disk-1", &d1),
+            make_spec("disk-2", &d2),
+        ],
+        cap,
+        None,
+    );
+    assert!(matches!(same_order, Err(Error::Corruption(_))));
+
+    // Restore SHARD_SELF_KEY on disk-1 (as 1) and disk-2 (as 2), then forge a pin on disk-1 targeting shard 2.
+    {
+        let cfg = MicroStoreConfig::default();
+        let budget = Arc::new(super::MemoryBudget::new(cfg.limits.clone())?);
+        let mut next = 1u32;
+        let s1 = super::provision::open_disk_shards(
+            &cfg,
+            make_spec("disk-1", &d1),
+            cap,
+            None,
+            &budget,
+            &mut next,
+            false,
+        )?
+        .pop()
+        .unwrap();
+        let s2 = super::provision::open_disk_shards(
+            &cfg,
+            make_spec("disk-2", &d2),
+            cap,
+            None,
+            &budget,
+            &mut next,
+            false,
+        )?
+        .pop()
+        .unwrap();
+        let id1 = routing::encode_route_entry(1)?;
+        let id2 = routing::encode_route_entry(2)?;
+        let forged_key = routing::dataset_route_kv_key(DatasetId(pinned_on_one.0 + 1));
+        s1.store.commit_kv_ops(
+            &[
+                volume::KvOp::Put(routing::SHARD_SELF_KEY, &id1),
+                volume::KvOp::Put(&forged_key, &id2),
+            ],
+            routing::ROUTE_COMMIT_WAIT,
+        )?;
+        s2.store.commit_kv_ops(
+            &[volume::KvOp::Put(routing::SHARD_SELF_KEY, &id2)],
+            routing::ROUTE_COMMIT_WAIT,
+        )?;
+    }
+
+    let forged = MicroStoreRouter::open_with_fabric(
+        MicroStoreConfig::default(),
+        vec![
+            make_spec("disk-0", &d0),
+            make_spec("disk-1", &d1),
+            make_spec("disk-2", &d2),
+        ],
+        cap,
+        None,
+    );
+    assert!(matches!(forged, Err(Error::Corruption(_))));
+    Ok(())
+}

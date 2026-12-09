@@ -57,21 +57,27 @@ impl SqsPort for SqsEngine {
     fn create_queue<'a>(&'a self, req: &'a CreateQueueReq) -> SqsFuture<'a, CreateQueueResp> {
         Box::pin(async move {
             self.validate_redrive_target(&req.attributes)?;
+            let ns = if req.namespace.is_empty() {
+                "root"
+            } else {
+                req.namespace.as_str()
+            };
+            let pk = crate::catalog::SqsCatalog::queue_pk(ns, &req.queue_name);
+            let lifecycle = self.queue_lifecycle_lock(&pk);
+            let lc_guard = lifecycle.read();
+            if *lc_guard == crate::engine::QueueLifecycle::Deleting {
+                return Err(SqsError::new(
+                    contracts::sqs::SqsErrorCode::QueueDeletedRecently,
+                    "A queue with this name is currently being deleted",
+                ));
+            }
             let (resp, _) = self.catalog.create_queue(req)?;
             Ok(resp)
         })
     }
 
     fn delete_queue<'a>(&'a self, req: &'a DeleteQueueReq) -> SqsFuture<'a, ()> {
-        Box::pin(async move {
-            let (queue, rt) = self.resolve_queue(&req.queue_url)?;
-            self.runtimes.lock().remove(&queue.pk);
-            rt.purge()?;
-            self.store_router
-                .unpin_queue(queue.pk.as_bytes())
-                .map_err(SqsError::from_model_error)?;
-            self.catalog.delete_queue(&queue.pk)
-        })
+        Box::pin(async move { self.delete_queue_fenced(&req.queue_url) })
     }
 
     fn get_queue_url<'a>(&'a self, req: &'a GetQueueUrlReq) -> SqsFuture<'a, GetQueueUrlResp> {

@@ -54,6 +54,7 @@ pub struct QueueRecord {
     pub created_ts: u64,
     pub last_modified_ts: u64,
     pub last_purge_ms: u64,
+    pub deleting: bool,
 }
 
 impl QueueRecord {
@@ -162,6 +163,7 @@ impl QueueRecord {
             "last_purge_ms".into(),
             AttributeValue::N(self.last_purge_ms.to_string()),
         );
+        item.insert("deleting".into(), AttributeValue::Bool(self.deleting));
         item
     }
 
@@ -202,6 +204,7 @@ impl QueueRecord {
             created_ts: attr_u64(item, "created_ts", 0),
             last_modified_ts: attr_u64(item, "last_modified_ts", 0),
             last_purge_ms: attr_u64(item, "last_purge_ms", 0),
+            deleting: attr_bool(item, "deleting", false),
         })
     }
 }

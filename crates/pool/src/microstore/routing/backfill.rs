@@ -93,12 +93,14 @@ pub(crate) fn bootstrap_topology_and_routes(
 
     let arc_shards: Vec<Arc<MicroStoreShard>> = shards.into_iter().map(Arc::new).collect();
     let persisted = load_persisted_routes(&arc_shards)?;
+    // Persist every shard's stable numeric identity BEFORE any recovered/backfilled routes
+    // can reference those IDs.
+    persist_shard_identities(&arc_shards)?;
     let mut topology = RouterTopology::new(arc_shards, persisted.datasets, persisted.keys);
 
     // Recover any unpinned legacy data across all mounted shards BEFORE serving traffic.
     let discovered = discover_unpinned_routes(&topology)?;
     persist_discovered_routes_startup(&topology, &discovered)?;
-    persist_shard_identities(&topology.shards)?;
 
     topology.dataset_routes.extend(discovered.datasets);
     topology.key_routes.extend(discovered.keys);
@@ -406,6 +408,15 @@ fn persist_discovered_routes_inner(
             continue;
         }
         ensure_route_store_writable(&shard)?;
+        if read_persisted_shard_id(&shard.store)? != Some(shard.shard_id) {
+            return Err(Error::Conflict(
+                format!(
+                    "micro-store shard {} must persist its shard identity before committing routes",
+                    shard.shard_id
+                )
+                .into(),
+            ));
+        }
         let ops: Vec<KvOp<'_>> = kv_pairs
             .iter()
             .map(|(k, v)| KvOp::Put(k.as_slice(), v.as_slice()))

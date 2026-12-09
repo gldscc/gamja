@@ -9,11 +9,33 @@ use contracts::sqs::{SqsError, SqsResult};
 use std::sync::atomic::Ordering;
 
 impl QueueRuntime {
+    pub(crate) fn acquire_write_guard(&self) -> SqsResult<parking_lot::RwLockReadGuard<'_, bool>> {
+        let guard = self.write_fence.read();
+        if *guard {
+            return Err(SqsError::non_existent_queue());
+        }
+        Ok(guard)
+    }
+
+    pub(crate) fn is_fenced(&self) -> bool {
+        *self.write_fence.read()
+    }
+
+    /// Exclusively fence the runtime against all further durable writes, wait for every
+    /// in-flight writer to finish, and purge all in-memory + durable records.
+    pub(crate) fn fence_and_purge(&self) -> SqsResult<()> {
+        let mut fenced = self.write_fence.write();
+        *fenced = true;
+        self.waiters.notify_waiters();
+        self.purge_inner()
+    }
+
     pub fn handle_timer_event(
         &self,
         queue: &QueueRecord,
         entry: &TimerEntry,
     ) -> SqsResult<Option<ExpiredDlqCandidate>> {
+        let _write_guard = self.acquire_write_guard()?;
         let cell_idx = (entry.cell as usize) % NUM_CELLS;
         match entry.kind {
             TimerKind::CellRefill => self.handle_cell_refill(queue, cell_idx),

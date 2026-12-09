@@ -222,6 +222,7 @@ fn make_queue(name: &str, fifo: bool, retention_secs: u32, now_ms: u64) -> Queue
         created_ts: now_ms / 1000,
         last_modified_ts: now_ms / 1000,
         last_purge_ms: 0,
+        deleting: false,
     }
 }
 
