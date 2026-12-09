@@ -1,5 +1,6 @@
 //! Constant-space Store-operation counters. Histogram buckets are nanosecond upper bounds.
 use model::ShardedCounter;
+use model::histogram::latency_bucket_index;
 use std::{
     sync::Arc,
     sync::atomic::{AtomicU64, Ordering},
@@ -67,7 +68,7 @@ impl Metrics {
         }
         if let Some(elapsed) = elapsed {
             let nanos = elapsed.as_nanos().min(u64::MAX as u128) as u64;
-            let bucket = (64 - nanos.saturating_sub(1).leading_zeros() as usize).min(63);
+            let bucket = latency_bucket_index(nanos);
             self.latency[bucket].fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -87,6 +88,22 @@ impl Metrics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn store_latency_counters_keep_exact_bucket_layout() {
+        let metrics = Metrics::default();
+        for nanos in [0, 1, 2, 3, 4, 5, 1 << 62, (1 << 62) + 1, u64::MAX] {
+            metrics.observe(false, 0, Duration::from_nanos(nanos), false);
+        }
+        metrics.observe(false, 0, Duration::from_secs(u64::MAX), false);
+        metrics.observe_optional(false, 0, None, false);
+
+        let mut expected = [0; 64];
+        expected[..4].copy_from_slice(&[2, 1, 2, 1]);
+        expected[62] = 1;
+        expected[63] = 3;
+        assert_eq!(metrics.counters().latency, expected);
+    }
 
     #[test]
     fn sharded_metrics_aggregate_across_threads() {

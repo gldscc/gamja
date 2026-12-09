@@ -2,6 +2,7 @@
 //! [`contracts::table::TableTelemetrySummary`].
 
 pub use contracts::table::TableTelemetrySummary;
+use model::histogram::latency_bucket_index;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Backwards-compatible alias for [`contracts::table::TableTelemetrySummary`].
@@ -104,11 +105,7 @@ impl TableRpcMetrics {
     }
 
     fn record_latency(&self, elapsed_ns: u64) {
-        let bucket = if elapsed_ns <= 1 {
-            0
-        } else {
-            (64 - (elapsed_ns - 1).leading_zeros() as usize).min(63)
-        };
+        let bucket = latency_bucket_index(elapsed_ns);
         self.op_latency_buckets[bucket].fetch_add(1, Ordering::Relaxed);
     }
 
@@ -135,5 +132,25 @@ impl TableRpcMetrics {
             vector_compacted_delta_total: self.vector_compacted_delta_total.load(Ordering::Relaxed),
             ..Default::default()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TableRpcMetrics;
+
+    #[test]
+    fn table_latency_summary_keeps_exact_bucket_layout() {
+        let metrics = TableRpcMetrics::default();
+        for nanos in [0, 1, 2, 3, 4, 5, 1 << 62, (1 << 62) + 1, u64::MAX] {
+            metrics.record_read(true, nanos);
+            metrics.record_write(true, nanos);
+        }
+
+        let mut expected = [0; 64];
+        expected[..4].copy_from_slice(&[4, 2, 4, 2]);
+        expected[62] = 2;
+        expected[63] = 4;
+        assert_eq!(metrics.snapshot().op_latency_buckets, expected);
     }
 }
