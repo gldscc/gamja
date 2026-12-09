@@ -49,7 +49,7 @@ pub(crate) fn matches(decision: &Decision<'_>) -> bool {
     decision.mutation.starts_with(TKV1_MAGIC)
 }
 
-fn tkv1_limits_for_store(store: &Store) -> Tkv1Limits {
+pub(super) fn tkv1_limits_for_store(store: &Store) -> Tkv1Limits {
     let store_limits = store.limits();
     let write_limit = store_limits.write_limit();
     Tkv1Limits {

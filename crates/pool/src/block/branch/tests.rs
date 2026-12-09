@@ -1,5 +1,10 @@
-use super::{BlockBranchVolume, SCOPE_BYTES, SECTOR_KEY_BYTES, Scope};
+use super::{
+    BlockBranchVolume, SCOPE_BYTES, SECTOR_KEY_BYTES, Scope, clone_volume_cow_branch,
+    open_volume_cow_branch,
+};
 use crate::{
+    Pool,
+    approval::Runtime,
     block::{NativeBlockShard, max_io_bytes_for},
     branch::BranchStore,
 };
@@ -28,8 +33,7 @@ fn create(limits: Limits) -> Result<(tempfile::TempDir, Arc<Store>, BlockBranchV
     Ok((dir, store, branch))
 }
 
-fn create_child(store: &Arc<Store>, parent: &BlockBranchVolume) -> Result<BlockBranchVolume> {
-    let branches = BranchStore::new(Arc::clone(store));
+fn create_child(branches: BranchStore, parent: &BlockBranchVolume) -> Result<BlockBranchVolume> {
     let child = BranchId::parse("child")?;
     branches.create_branch(&CreateBranchReq {
         branch_id: child.clone(),
@@ -37,8 +41,15 @@ fn create_child(store: &Arc<Store>, parent: &BlockBranchVolume) -> Result<BlockB
         scope: BranchScope::Volume(VOLUME.to_hex()),
         as_of: None,
     })?;
-    NativeBlockShard::new_for_test(Arc::clone(store), SHARD)
-        .open_volume_cow_branch(VOLUME, child, None)
+    let owner = NativeBlockShard::new_for_test(Arc::clone(branches.store()), SHARD);
+    open_volume_cow_branch(
+        branches,
+        SHARD,
+        VOLUME,
+        child,
+        None,
+        Arc::clone(owner.slab_port()),
+    )
 }
 
 fn assert_contents(branch: &BlockBranchVolume, expected: &[u8]) -> Result<()> {
@@ -84,7 +95,7 @@ fn branch_mutations_count_catalog_and_child_history_operations() -> Result<()> {
     let initial = [7; 3 * SECTOR_BYTES];
     assert!(max_io_bytes_for(store.limits()) >= initial.len());
     branch.write(0, &initial)?;
-    let child = create_child(&store, &branch)?;
+    let child = create_child(BranchStore::new(store), &branch)?;
 
     // Three sectors fit the native transfer cap but require eight branch operations.
     assert!(matches!(
@@ -143,7 +154,7 @@ fn branch_mutations_charge_encoded_values_and_previous_sector_bytes() -> Result<
     branch.write(0, &mixed)?;
     assert_contents(&branch, &mixed)?;
     branch.write(last_sector_offset as u64, &live)?;
-    let child = create_child(&store, &branch)?;
+    let child = create_child(BranchStore::new(store), &branch)?;
 
     // Tombstones are small, but discarding the range would save full live pre-images.
     assert!(matches!(
@@ -154,4 +165,59 @@ fn branch_mutations_charge_encoded_values_and_previous_sector_bytes() -> Result<
     branch.discard(last_sector_offset as u64, SECTOR_BYTES)?;
     assert_contents(&branch, &mixed)?;
     assert_contents(&child, &all_live)
+}
+
+#[test]
+fn runtime_backed_branch_preflights_encoded_transfer_before_materialization() -> Result<()> {
+    let limits = Limits {
+        max_transfer_bytes: 2 * SECTOR_BYTES,
+        ..Limits::default()
+    };
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("runtime.img");
+    drop(Pool::create_image(&path, 128 << 20, limits.clone())?);
+    let runtime = Runtime::open(&[path], limits)?;
+    let store = runtime.pool().raw_store();
+    let owner = NativeBlockShard::new_for_test(Arc::clone(&store), SHARD);
+    owner.create_volume(VOLUME, OwnerEpoch(1), CAPACITY as u64)?;
+    let branches = BranchStore::with_runtime(store, runtime);
+    let branch = clone_volume_cow_branch(
+        branches.clone(),
+        SHARD,
+        VOLUME,
+        BranchId::parse("runtime-branch")?,
+        None,
+        Arc::clone(owner.slab_port()),
+    )?;
+    let overlay = branches.open_view(branch.branch_id(), None)?;
+    let visits = Cell::new(0);
+    let scope = Scope::new(SHARD, VOLUME)?;
+    let live = [7; SECTOR_BYTES];
+    let ops = (0..2usize).map(|index| {
+        visits.set(visits.get() + 1);
+        (scope.sector(index as u64), Some(live.as_slice()))
+    });
+    let all_live = [live, live];
+    for error in [
+        overlay.write_distinct_batch(ops).unwrap_err(),
+        branch.write(0, all_live.as_flattened()).unwrap_err(),
+    ] {
+        assert!(
+            matches!(error, Error::InvalidArgument(msg) if msg == "TKV1 batch exceeds store transfer limit")
+        );
+    }
+    assert_eq!(visits.get(), 2);
+    assert!(branch.diff(None)?.is_empty());
+
+    branch.write(0, &live)?;
+    branch.write(SECTOR_BYTES as u64, &live)?;
+    let child = create_child(branches, &branch)?;
+    assert!(matches!(
+        branch.discard(0, 2 * SECTOR_BYTES),
+        Err(Error::InvalidArgument(msg)) if msg == "TKV1 batch exceeds store transfer limit"
+    ));
+    assert_contents(&branch, all_live.as_flattened())?;
+    branch.discard(0, SECTOR_BYTES)?;
+    assert_contents(&branch, [[0; SECTOR_BYTES], live].as_flattened())?;
+    assert_contents(&child, all_live.as_flattened())
 }

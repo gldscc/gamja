@@ -12,7 +12,10 @@ use branch::{
     keys,
     view::get_branch_from_snapshot,
 };
-use contracts::branch::BranchStatus;
+use contracts::{
+    branch::BranchStatus,
+    storage::{check_tkv1_transfer, tkv1_put_batch_bytes},
+};
 use model::{Error, PreparedReceipt, Result};
 use std::{collections::HashSet, hash::Hash};
 use volume::{KvOp, Snapshot, budget::WriteCost};
@@ -103,6 +106,7 @@ impl BranchOverlayView {
                 has_children,
                 catalog_bytes,
                 store.limits().write_limit(),
+                self.bridge.tkv1_transfer_limit(),
             )?;
         }
         let mut added_keys = 0u64;
@@ -176,6 +180,7 @@ fn check_batch_budget<'a, K: AsRef<[u8]>>(
     has_children: bool,
     catalog_bytes: usize,
     limit: WriteCost,
+    tkv1_limit: Option<usize>,
 ) -> Result<()> {
     // Two fixed puts update branch metadata and state. Each distinct key adds an overlay put
     // and, when a child exists, one pre-image put even when the previous overlay value is absent.
@@ -186,10 +191,7 @@ fn check_batch_budget<'a, K: AsRef<[u8]>>(
             .saturating_add(2),
         bytes: catalog_bytes,
     };
-    let exhausted = || Error::ResourceExhausted("branch overlay exceeds store write budget".into());
-    if !cost.fits(limit) {
-        return Err(exhausted());
-    }
+    check_cost(cost, limit, tkv1_limit)?;
 
     let mut overlay_key = keys::branch_overlay_prefix(branch_id);
     let overlay_prefix_len = overlay_key.len();
@@ -219,9 +221,19 @@ fn check_batch_budget<'a, K: AsRef<[u8]>>(
                 .bytes
                 .saturating_add(history_key_overhead + user_key.len() + previous_bytes);
         }
-        if !cost.fits(limit) {
-            return Err(exhausted());
-        }
+        check_cost(cost, limit, tkv1_limit)?;
+    }
+    Ok(())
+}
+
+fn check_cost(cost: WriteCost, limit: WriteCost, tkv1_limit: Option<usize>) -> Result<()> {
+    if !cost.fits(limit) {
+        return Err(Error::ResourceExhausted(
+            "branch overlay exceeds store write budget".into(),
+        ));
+    }
+    if let Some(limit) = tkv1_limit {
+        check_tkv1_transfer(tkv1_put_batch_bytes(cost.operations, cost.bytes), limit)?;
     }
     Ok(())
 }
