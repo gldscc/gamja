@@ -12,12 +12,13 @@ use crate::{
         webauthn::extract_client_data_challenge,
     },
 };
+use auth::http::front_door::FrontDoorTransport;
 use bytes::Bytes;
 use http::{HeaderMap, Response, StatusCode, header};
 use http_body_util::Full;
 use model::{Error, Result};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, net::IpAddr};
+use std::collections::BTreeMap;
 
 pub(crate) fn handle_webauthn_challenge(
     svc: &IdVaultService,
@@ -101,11 +102,10 @@ pub(crate) fn handle_device_approve(
 
 pub(crate) async fn handle_oauth_authorize(
     svc: &IdVaultService,
-    headers: &HeaderMap,
     v: &Value,
-    remote_ip: Option<IpAddr>,
+    remote: FrontDoorTransport,
 ) -> Result<String> {
-    let client_ip = super::verified_client_ip(svc, headers, remote_ip);
+    let client_ip = remote.source_ip;
     let tenant = v.get("tenant").and_then(Value::as_str).unwrap_or("default");
     let user_id = req_str(v, "user_id")?;
     let user = svc
@@ -185,7 +185,7 @@ pub(crate) async fn handle_oauth_token(
     svc: &IdVaultService,
     headers: &HeaderMap,
     body: &Bytes,
-    remote_ip: Option<IpAddr>,
+    remote: FrontDoorTransport,
 ) -> Result<crate::idp::TokenResponse> {
     let p = parse_form_or_json(headers, body)?;
     let grant = p
@@ -200,7 +200,7 @@ pub(crate) async fn handle_oauth_token(
             req_map(&p, "code_verifier")?,
         ),
         "client_credentials" => {
-            let client_ip = super::verified_client_ip(svc, headers, remote_ip);
+            let client_ip = remote.source_ip;
             svc.idp
                 .client_credentials_async(
                     &svc.password_guard,

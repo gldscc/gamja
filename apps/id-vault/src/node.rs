@@ -473,7 +473,10 @@ async fn route_node_request(
     }
     let svc = slot.service.read().clone();
     match svc {
-        Some(s) => handle_hyper_request(s, req, Some(remote_ip)).await,
+        Some(s) => {
+            let principal = gateway_kit::http::verified_peer(req.extensions()).cloned();
+            handle_hyper_request(s, req, Some(remote_ip), principal.as_ref()).await
+        }
         None => json_status(
             StatusCode::SERVICE_UNAVAILABLE,
             serde_json::json!({ "error": "id-vault is bootstrapping", "phase": phase.as_str() }),

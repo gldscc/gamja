@@ -226,9 +226,10 @@ pub struct SanitizedForwardHeaders {
 /// - If `peer_ip` is NOT in `trusted_outer_cidrs`, all client-supplied `X-Forwarded-For`,
 ///   `X-Forwarded-Proto`, `X-Forwarded-Host`, and `Forwarded` headers are stripped/overwritten
 ///   with the actual connecting `peer_ip`, downstream scheme (`https`/`http`), and verbatim `Host`.
-/// - If `peer_ip` IS in `trusted_outer_cidrs` (e.g. Cilium Ingress in Kubernetes), the outer
-///   proxy's `X-Forwarded-For` chain is preserved with `peer_ip` appended, and existing
-///   `X-Forwarded-Proto`/`X-Forwarded-Host` are preserved (defaulting to local values if absent).
+/// - If `peer_ip` IS in `trusted_outer_cidrs` (Caddy / Ingress), `X-Forwarded-For` is replaced
+///   by the single end-client IP from [`resolve_effective_client_ip`], `Forwarded` is stripped,
+///   and existing `X-Forwarded-Proto`/`X-Forwarded-Host` are preserved (defaulting to local
+///   values if absent). Gateways trust these headers only from `PeerRole::Edge` mTLS peers.
 pub fn compute_forwarded_headers(
     peer_ip: Option<IpAddr>,
     trusted_outer_cidrs: &CidrSet,
@@ -243,15 +244,12 @@ pub fn compute_forwarded_headers(
     let trusted = peer_ip.is_some_and(|ip| trusted_outer_cidrs.contains(ip));
 
     if trusted {
-        let xff = match (
-            incoming_xff.map(str::trim).filter(|s| !s.is_empty()),
-            peer_str,
-        ) {
-            (Some(existing), Some(peer)) => format!("{existing}, {peer}"),
-            (Some(existing), None) => existing.to_string(),
-            (None, Some(peer)) => peer,
-            (None, None) => String::new(),
-        };
+        // Collapse the trusted outer hop's chain to the single resolved end-client IP so
+        // upstream gateways never walk client-controlled `X-Forwarded-For` entries.
+        let xff = resolve_effective_client_ip(peer_ip, trusted_outer_cidrs, incoming_xff)
+            .map(|ip| ip.to_string())
+            .or(peer_str)
+            .unwrap_or_default();
         let xfp = incoming_xfp
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -266,7 +264,7 @@ pub fn compute_forwarded_headers(
             x_forwarded_for: xff,
             x_forwarded_proto: xfp,
             x_forwarded_host: xfh,
-            strip_forwarded: false,
+            strip_forwarded: true,
         }
     } else {
         SanitizedForwardHeaders {
@@ -382,21 +380,21 @@ mod tests {
     }
 
     #[test]
-    fn trusted_outer_proxy_forwarded_headers_are_preserved() {
+    fn trusted_outer_proxy_forwarded_headers_collapse_to_client_ip() {
         let trusted = CidrSet::new(vec!["10.42.0.0/16".parse().expect("cidr")]);
         let res = compute_forwarded_headers(
             Some(IpAddr::V4(Ipv4Addr::new(10, 42, 0, 5))),
             &trusted,
             false,
             Some("console.gamja.local"),
-            Some("203.0.113.99"),
+            Some("198.51.100.1, 203.0.113.99, 10.42.0.9"),
             Some("https"),
             Some("console.example.com"),
         );
-        assert_eq!(res.x_forwarded_for, "203.0.113.99, 10.42.0.5");
+        assert_eq!(res.x_forwarded_for, "203.0.113.99");
         assert_eq!(res.x_forwarded_proto, "https");
         assert_eq!(res.x_forwarded_host.as_deref(), Some("console.example.com"));
-        assert!(!res.strip_forwarded);
+        assert!(res.strip_forwarded);
     }
 
     #[test]

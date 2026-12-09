@@ -17,8 +17,12 @@ pub use budget::{
 #[cfg(feature = "http-mtls")]
 pub use client::{ClusterHttpClient, ClusterHttpClientConfig};
 #[cfg(feature = "http-mtls")]
-pub use cluster_tls::{ClusterTlsReloader, ClusterTlsSlot, serve_api_http};
+pub use cluster_tls::{
+    ClusterTlsReloader, ClusterTlsSlot, VerifiedPeer, serve_api_http, verified_peer,
+};
 pub use h2::{Http2Tuning, build_http1_builder, build_http2_builder, normalize_h2_authority_host};
+#[cfg(feature = "http-mtls")]
+pub use pki::{PeerPrincipal, PeerRole};
 #[cfg(feature = "http-mtls")]
 pub use server::serve_http_mtls;
 pub use server::{Http1ServerConfig, HttpServerConfig, serve_http, serve_http1};

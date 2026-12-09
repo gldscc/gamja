@@ -12,6 +12,7 @@ use crate::{
     secrets::SecretRequestOpts,
     sts::format_sts_error_xml,
 };
+use auth::http::front_door::FrontDoorTransport;
 use auth::{authz::pure_eval::mint_principal, sigv4::SigV4Request};
 use bytes::Bytes;
 use contracts::authz::{AuthMethod, AuthenticatedPrincipalSpec, PrincipalKind};
@@ -19,7 +20,7 @@ use http::{HeaderMap, Method, Response, StatusCode, header};
 use http_body_util::Full;
 use model::{Error, Result, time::now_secs};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, net::IpAddr};
+use std::collections::BTreeMap;
 
 pub async fn handle_aws_and_vault_route(
     svc: &IdVaultService,
@@ -28,7 +29,7 @@ pub async fn handle_aws_and_vault_route(
     query: &str,
     headers: &HeaderMap,
     body: &Bytes,
-    remote_ip: Option<IpAddr>,
+    remote: FrontDoorTransport,
 ) -> Response<Full<Bytes>> {
     // 1. AWS JSON 1.1 Targets (`X-Amz-Target: secretsmanager.*` | `TrentService.*`)
     if method == Method::POST
@@ -41,7 +42,7 @@ pub async fn handle_aws_and_vault_route(
                 query,
                 headers,
                 body,
-                remote_ip,
+                remote,
             };
             let caller = match verify_sigv4(svc, ctx, &["secretsmanager"]).await {
                 Ok(c) => c,
@@ -64,7 +65,7 @@ pub async fn handle_aws_and_vault_route(
                 query,
                 headers,
                 body,
-                remote_ip,
+                remote,
             };
             let caller = match verify_sigv4(svc, ctx, &["kms"]).await {
                 Ok(c) => c,
@@ -95,7 +96,7 @@ pub async fn handle_aws_and_vault_route(
                 query,
                 headers,
                 body,
-                remote_ip,
+                remote,
             };
             match verify_sigv4(svc, ctx, &["sts"]).await {
                 Ok(c) => Some(c),
@@ -116,7 +117,7 @@ pub async fn handle_aws_and_vault_route(
             query,
             headers,
             body,
-            remote_ip,
+            remote,
         };
         let caller = match authenticate_sigv4_or_bearer(svc, ctx, &["secretsmanager"]).await {
             Ok(c) => c,
@@ -160,7 +161,7 @@ pub async fn handle_aws_and_vault_route(
             query,
             headers,
             body,
-            remote_ip,
+            remote,
         };
         let caller = match authenticate_sigv4_or_bearer(svc, ctx, &["pki"]).await {
             Ok(c) => c,
@@ -187,7 +188,7 @@ pub async fn handle_aws_and_vault_route(
             query,
             headers,
             body,
-            remote_ip,
+            remote,
         };
         let caller = match authenticate_sigv4_or_bearer(svc, ctx, &["ssh"]).await {
             Ok(c) => c,
@@ -240,7 +241,7 @@ struct HttpReqCtx<'a> {
     query: &'a str,
     headers: &'a HeaderMap,
     body: &'a Bytes,
-    remote_ip: Option<IpAddr>,
+    remote: FrontDoorTransport,
 }
 
 async fn verify_sigv4(
@@ -258,7 +259,7 @@ async fn verify_sigv4(
                 body: ctx.body.as_ref(),
             },
             services,
-            ctx.remote_ip,
+            ctx.remote,
         )
         .await
 }
@@ -321,7 +322,7 @@ async fn authenticate_sigv4_or_bearer(
         service_account_id: None,
         peer_node_id: None,
     })?;
-    let transport = svc.iam.resolve_transport(ctx.remote_ip, ctx.headers, false);
+    let transport = ctx.remote;
     Ok(VerifiedCaller {
         account_id: account_for_ns(&claims.tenant),
         principal,

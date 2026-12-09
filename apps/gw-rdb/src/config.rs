@@ -318,12 +318,12 @@ impl RdbGatewayConfig {
             self.pg_tls.ca_file = Some(PathBuf::from(ca));
         }
         self.authz.apply_env(&env)?;
-        env.apply_origin_security_env(
+        env.apply_edge_origin_env(
             &[gamja_env::PUBLIC_ORIGIN],
             &mut self.auth.public_origin,
             &mut self.auth.allow_insecure_loopback,
-            &mut self.auth.trusted_proxy_ips,
-            &mut self.auth.trusted_proxy_cidrs,
+            &self.auth.trusted_proxy_ips,
+            &self.auth.trusted_proxy_cidrs,
         )?;
         env.set_parsed(
             "GAMJA_RDB_MAX_CONNECTIONS",

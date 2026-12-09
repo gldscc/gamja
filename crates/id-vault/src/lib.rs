@@ -196,7 +196,37 @@ impl IdVaultService {
         body: Bytes,
         remote_ip: Option<IpAddr>,
     ) -> Response<Full<Bytes>> {
-        http::dispatch_raw(self, method, path_and_query, headers, body, remote_ip).await
+        self.handle_raw_from_peer(method, path_and_query, headers, body, remote_ip, None)
+            .await
+    }
+
+    /// [`Self::handle_raw`] for a request whose direct peer presented the verified cluster mTLS
+    /// identity `principal`; forwarded headers are trusted only from `PeerRole::Edge`.
+    pub async fn handle_raw_from_peer(
+        &self,
+        method: &Method,
+        path_and_query: &str,
+        headers: &HeaderMap,
+        body: Bytes,
+        remote_ip: Option<IpAddr>,
+        principal: Option<&pki::PeerPrincipal>,
+    ) -> Response<Full<Bytes>> {
+        let remote = auth::http::front_door::TrustedProxy::resolve_edge_transport(
+            remote_ip, principal, headers,
+        );
+        self.handle_resolved(method, path_and_query, headers, body, remote)
+            .await
+    }
+
+    pub(crate) async fn handle_resolved(
+        &self,
+        method: &Method,
+        path_and_query: &str,
+        headers: &HeaderMap,
+        body: Bytes,
+        remote: auth::http::front_door::FrontDoorTransport,
+    ) -> Response<Full<Bytes>> {
+        http::dispatch_raw(self, method, path_and_query, headers, body, remote).await
     }
 }
 

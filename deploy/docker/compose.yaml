@@ -414,7 +414,6 @@ services:
       GAMJA_TABLE_REGION: ${GAMJA_TABLE_REGION:-us-east-1}
       GAMJA_PUBLIC_ORIGIN: ${GAMJA_PUBLIC_ORIGIN:-https://localhost}
       # Edge-fronted (#646): only gamja-edge-data reaches this listener (cluster mTLS).
-      GAMJA_TRUSTED_PROXY_IPS: ${GAMJA_EDGE_DATA_PUBLIC_IP:-172.30.94.20},${GAMJA_EDGE_DATA_INTERNAL_IP:-172.30.95.50}
       GAMJA_TABLE_MAX_CONNECTIONS: ${GAMJA_TABLE_MAX_CONNECTIONS:-64}
       GAMJA_CONTROLLER: ${GAMJA_CONTROLLER:-https://gamja-controller:7443}
       GAMJA_JOIN_TOKEN: ${GAMJA_GW_TABLE_JOIN_TOKEN:-}
@@ -456,7 +455,6 @@ services:
       GAMJA_SQS_REGION: ${GAMJA_SQS_REGION:-us-east-1}
       GAMJA_PUBLIC_ORIGIN: ${GAMJA_PUBLIC_ORIGIN:-https://localhost}
       # Edge-fronted (#646): only gamja-edge-data reaches this listener (cluster mTLS).
-      GAMJA_TRUSTED_PROXY_IPS: ${GAMJA_EDGE_DATA_PUBLIC_IP:-172.30.94.20},${GAMJA_EDGE_DATA_INTERNAL_IP:-172.30.95.50}
       GAMJA_SQS_MAX_CONNECTIONS: ${GAMJA_SQS_MAX_CONNECTIONS:-64}
       GAMJA_CONTROLLER: ${GAMJA_CONTROLLER:-https://gamja-controller:7443}
       GAMJA_JOIN_TOKEN: ${GAMJA_GW_SQS_JOIN_TOKEN:-}
@@ -501,7 +499,6 @@ services:
       GAMJA_FUNCTION_REGION: ${GAMJA_FUNCTION_REGION:-us-east-1}
       GAMJA_PUBLIC_ORIGIN: ${GAMJA_PUBLIC_ORIGIN:-https://localhost}
       # Edge-fronted (#646): only gamja-edge-data reaches this listener (cluster mTLS).
-      GAMJA_TRUSTED_PROXY_IPS: ${GAMJA_EDGE_DATA_PUBLIC_IP:-172.30.94.20},${GAMJA_EDGE_DATA_INTERNAL_IP:-172.30.95.50}
       GAMJA_FUNCTION_MAX_CONNECTIONS: ${GAMJA_FUNCTION_MAX_CONNECTIONS:-64}
       GAMJA_FUNCTION_S3_ENDPOINT: ${GAMJA_FUNCTION_S3_ENDPOINT:-http://gamja-gw-s3:9000}
       GAMJA_FUNCTION_SQS_ENDPOINT: ${GAMJA_FUNCTION_SQS_ENDPOINT:-https://gamja-gw-sqs:8085}
@@ -587,7 +584,6 @@ services:
       GAMJA_RDB_CLUSTER: ${GAMJA_RDB_CLUSTER:-default}
       GAMJA_PUBLIC_ORIGIN: ${GAMJA_PUBLIC_ORIGIN:-https://localhost}
       # Edge-fronted (#646): only gamja-edge-data reaches this listener (cluster mTLS).
-      GAMJA_TRUSTED_PROXY_IPS: ${GAMJA_EDGE_DATA_PUBLIC_IP:-172.30.94.20},${GAMJA_EDGE_DATA_INTERNAL_IP:-172.30.95.50}
       GAMJA_RDB_MAX_CONNECTIONS: ${GAMJA_RDB_MAX_CONNECTIONS:-64}
       GAMJA_CONTROLLER: ${GAMJA_CONTROLLER:-https://gamja-controller:7443}
       GAMJA_JOIN_TOKEN: ${GAMJA_GW_RDB_JOIN_TOKEN:-}

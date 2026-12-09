@@ -164,6 +164,11 @@ impl FunctionGatewayApp {
             }
             Err(_) => return LambdaHttpResponse::error(&deadline_error(), &id),
         };
+        let transport = self.verifier.resolve_edge_transport(
+            peer.map(|addr| addr.ip()),
+            gateway_kit::http::verified_peer(&parts.extensions),
+            &parts.headers,
+        );
         let req = LambdaHttpRequest {
             request_id: id.clone(),
             method: parts.method,
@@ -176,7 +181,7 @@ impl FunctionGatewayApp {
         let task = tokio::spawn(async move {
             let _permit = permit;
             let mut body_permit = body_permit;
-            self.dispatch(req, peer, &mut body_permit).await
+            self.dispatch(req, transport, &mut body_permit).await
         });
         match timeout_at(deadline, task).await {
             Ok(Ok(response)) => response,
@@ -190,12 +195,9 @@ impl FunctionGatewayApp {
     async fn dispatch(
         &self,
         req: LambdaHttpRequest,
-        peer: Option<SocketAddr>,
+        transport: gateway_kit::security::FrontDoorTransport,
         body_permit: &mut OwnedSemaphorePermit,
     ) -> LambdaHttpResponse {
-        let transport =
-            self.verifier
-                .resolve_transport(peer.map(|addr| addr.ip()), &req.headers, false);
         if self.verifier.has_service_invocation_headers(&req.headers) {
             return self.dispatch_service_invocation(req, transport).await;
         }

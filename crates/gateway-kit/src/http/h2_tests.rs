@@ -518,11 +518,10 @@ mod mtls_tests {
                         guard.verify_host(req.headers()).unwrap();
 
                         // 2. TrustedProxy trusts PeerRole::Edge cryptographically without IP allowlist.
-                        let transport = authz.resolve_transport_with_principal(
+                        let transport = authz.resolve_edge_transport(
                             Some(peer.ip()),
                             Some(&principal),
                             req.headers(),
-                            false,
                         );
                         assert_eq!(
                             transport,

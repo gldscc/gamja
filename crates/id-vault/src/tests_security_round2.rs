@@ -452,10 +452,17 @@ mod round2_tests {
     }
 
     #[tokio::test]
-    async fn r7_trusted_proxy_ip_throttling_and_r8_client_secret_hash_bounds() -> Result<()> {
+    async fn r7_edge_principal_ip_throttling_and_r8_client_secret_hash_bounds() -> Result<()> {
         let proxy_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5));
+        let principal = |role| pki::PeerPrincipal {
+            fingerprint: [9; 16],
+            role,
+            node_id: "peer-0".into(),
+        };
+        let edge = principal(pki::PeerRole::Edge);
+        let rdb = principal(pki::PeerRole::GatewayRdb);
         let h = open_vault(
-            vec![proxy_ip],
+            Vec::new(),
             Some(PasswordGuardConfig {
                 max_concurrency: 4,
                 per_account_per_min: 100,
@@ -496,57 +503,61 @@ mod round2_tests {
             )
         };
 
-        // Distinct clients behind a trusted proxy get distinct IP buckets (both succeed with limit=1).
+        // Distinct clients forwarded by a verified PeerRole::Edge peer get distinct IP buckets (both succeed with limit=1).
         let mut h_c1 = HeaderMap::new();
         h_c1.insert("x-forwarded-for", "203.0.113.10".parse().expect("h"));
         let mut h_c2 = HeaderMap::new();
         h_c2.insert("x-forwarded-for", "203.0.113.11".parse().expect("h"));
         assert_eq!(
-            svc.handle_raw(
+            svc.handle_raw_from_peer(
                 &Method::POST,
                 "/oauth2/authorize",
                 &h_c1,
                 auth_body("u1", "app1"),
-                Some(proxy_ip)
+                Some(proxy_ip),
+                Some(&edge)
             )
             .await
             .status(),
             StatusCode::OK
         );
         assert_eq!(
-            svc.handle_raw(
+            svc.handle_raw_from_peer(
                 &Method::POST,
                 "/oauth2/authorize",
                 &h_c2,
                 auth_body("u2", "app2"),
-                Some(proxy_ip)
+                Some(proxy_ip),
+                Some(&edge)
             )
             .await
             .status(),
             StatusCode::OK
         );
 
-        // Direct untrusted peer spoofing X-Forwarded-For MUST still be keyed to its direct peer IP.
+        // A non-edge mTLS peer spoofing X-Forwarded-For MUST still be keyed to its direct peer IP.
         let untrusted = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
         assert_eq!(
-            svc.handle_raw(
+            svc.handle_raw_from_peer(
                 &Method::POST,
                 "/oauth2/authorize",
                 &h_c1,
                 auth_body("u1", "app1"),
-                Some(untrusted)
+                Some(untrusted),
+                Some(&rdb)
             )
             .await
             .status(),
             StatusCode::OK
         );
         assert_eq!(
-            svc.handle_raw(
+            svc.handle_raw_from_peer(
                 &Method::POST,
                 "/oauth2/authorize",
                 &h_c2,
                 auth_body("u2", "app2"),
-                Some(untrusted)
+                Some(untrusted),
+                Some(&rdb)
             )
             .await
             .status(),

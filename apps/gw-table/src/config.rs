@@ -316,12 +316,12 @@ impl TableGatewayConfig {
         self.base_mut().apply_env(&env, &BaseSpec::TABLE)?;
         env.set_str("GAMJA_TABLE_REGION", &mut self.region);
         self.authz.apply_env(&env)?;
-        env.apply_origin_security_env(
+        env.apply_edge_origin_env(
             &[gamja_env::PUBLIC_ORIGIN],
             &mut self.auth.public_origin,
             &mut self.auth.allow_insecure_loopback,
-            &mut self.auth.trusted_proxy_ips,
-            &mut self.auth.trusted_proxy_cidrs,
+            &self.auth.trusted_proxy_ips,
+            &self.auth.trusted_proxy_cidrs,
         )?;
         env.set_parsed(
             "GAMJA_TABLE_MAX_CONNECTIONS",

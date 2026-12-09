@@ -87,7 +87,7 @@ async fn id_vault_rejects_oversize_content_length_with_413_and_zero_budget_use()
         .body(ChannelBody::new(rx, Some(1024)))
         .unwrap();
 
-    let resp = handle_http_body(Arc::clone(&svc), req, None).await;
+    let resp = handle_http_body(Arc::clone(&svc), req, None, None).await;
     assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(svc.http_body_budget.in_use(), 0);
 }
@@ -107,7 +107,7 @@ async fn id_vault_enforces_shared_byte_budget_429_and_releases_on_drop() {
         .header(header::CONTENT_LENGTH, "64")
         .body(Full::new(Bytes::from(vec![b'a'; 64])))
         .unwrap();
-    let resp = handle_http_body(Arc::clone(&svc), req, None).await;
+    let resp = handle_http_body(Arc::clone(&svc), req, None, None).await;
     assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(svc.http_body_budget.in_use(), 100);
 
@@ -129,7 +129,7 @@ async fn id_vault_times_out_stalled_body_with_408_and_zero_budget_leak() {
         .body(ChannelBody::new(rx, Some(128)))
         .unwrap();
 
-    let resp = handle_http_body(Arc::clone(&svc), req, None).await;
+    let resp = handle_http_body(Arc::clone(&svc), req, None, None).await;
     assert_eq!(resp.status(), StatusCode::REQUEST_TIMEOUT);
     assert_eq!(svc.http_body_budget.in_use(), 0);
     drop(tx);
@@ -150,7 +150,7 @@ async fn id_vault_releases_budget_immediately_on_request_cancellation() {
         .unwrap();
 
     let svc_task = Arc::clone(&svc);
-    let task = tokio::spawn(async move { handle_http_body(svc_task, req, None).await });
+    let task = tokio::spawn(async move { handle_http_body(svc_task, req, None, None).await });
     tokio::time::timeout(Duration::from_secs(1), async {
         while svc.http_body_budget.in_use() == 0 {
             tokio::task::yield_now().await;

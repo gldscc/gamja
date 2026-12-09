@@ -130,9 +130,11 @@ impl GatewayApp {
             .extensions
             .get::<std::net::SocketAddr>()
             .map(std::net::SocketAddr::ip);
-        let transport = self
-            .verifier
-            .resolve_transport(peer_ip, &parts.headers, false);
+        let transport = self.verifier.resolve_edge_transport(
+            peer_ip,
+            gateway_kit::http::verified_peer(&parts.extensions),
+            &parts.headers,
+        );
 
         let route = match parse_route(&parts.method, path) {
             Ok(r) => r,
@@ -473,16 +475,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn trusted_proxy_headers_populate_aws_secure_transport_and_source_ip() {
+    async fn edge_principal_forwarded_headers_populate_aws_secure_transport_and_source_ip() {
         use crate::auth_sigv4::{SigV4Credentials, sign_v4};
         use contracts::{table::PlatformTableClient, test_support::MemTable};
-        use gateway_kit::security::TrustedProxy;
         use std::net::{IpAddr, Ipv4Addr};
 
         let tables = PlatformTableClient::from_unified(Arc::new(MemTable::new()));
         let mut auth_cfg = auth::Config::new("http://127.0.0.1:8080").unwrap();
         auth_cfg.network.allow_insecure_loopback = true;
-        auth_cfg.network.trusted_proxy_ips = vec![IpAddr::V4(Ipv4Addr::LOCALHOST)];
         auth_cfg.providers.bootstrap_admin_password =
             Some(zeroize::Zeroizing::new("GwTable-Proxy-Test-1234!".into()));
         let authority = auth::Authority::new(tables, auth_cfg).await.unwrap();
@@ -513,14 +513,14 @@ mod tests {
             .await
             .unwrap();
 
-        let verifier = Arc::new(
-            SigV4Verifier::new("us-east-1", 300, Some(authority))
-                .unwrap()
-                .with_trusted_proxy(TrustedProxy::new(
-                    vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
-                    Vec::new(),
-                )),
-        );
+        let verifier = Arc::new(SigV4Verifier::new("us-east-1", 300, Some(authority)).unwrap());
+        let principal = |role| pki::PeerPrincipal {
+            fingerprint: [7; 16],
+            role,
+            node_id: "peer-0".into(),
+        };
+        let edge = principal(pki::PeerRole::Edge);
+        let function = principal(pki::PeerRole::GatewayFunction);
         let body = b"{}";
         let amz_date = "20260410T120000Z";
         let now_secs = auth::sigv4::parse_amz_date(amz_date, &amz_date[..8]).unwrap();
@@ -562,9 +562,12 @@ mod tests {
             body,
         };
 
-        // 1. Trusted proxy peer: resolves aws:SecureTransport=true and aws:SourceIp=203.0.113.44 -> ALLOW.
-        let ok_transport =
-            verifier.resolve_transport(Some(IpAddr::V4(Ipv4Addr::LOCALHOST)), &headers, false);
+        // 1. Edge-forwarded client IP is honored: aws:SecureTransport=true, SourceIp=203.0.113.44.
+        let ok_transport = verifier.resolve_edge_transport(
+            Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5))),
+            Some(&edge),
+            &headers,
+        );
         assert_eq!(ok_transport.secure_transport, Some(true));
         assert_eq!(
             ok_transport.source_ip,
@@ -584,15 +587,15 @@ mod tests {
                 now_secs,
             )
             .await
-            .expect("trusted HTTPS proxy + matching source IP must allow");
+            .expect("edge-forwarded HTTPS + matching source IP must allow");
 
-        // 2. Untrusted peer spoofing X-Forwarded-Proto & X-Forwarded-For -> DENY.
-        let untrusted = verifier.resolve_transport(
+        // 2. A non-edge mTLS peer spoofing X-Forwarded-For/-Proto is ignored -> DENY on SourceIp.
+        let untrusted = verifier.resolve_edge_transport(
             Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9))),
+            Some(&function),
             &headers,
-            false,
         );
-        assert_eq!(untrusted.secure_transport, Some(false));
+        assert_eq!(untrusted.secure_transport, Some(true));
         assert_eq!(
             untrusted.source_ip,
             Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9)))

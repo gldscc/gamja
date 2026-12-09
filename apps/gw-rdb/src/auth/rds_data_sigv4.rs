@@ -5,7 +5,7 @@ use crate::data_api::{error::DataApiError, secret::SecretLookupCreds};
 use auth::sigv4::{SigV4Error, SigV4ErrorKind, SigV4Request};
 use contracts::iam_actions::secretsmanager as sm_iam;
 use gateway_kit::{
-    security::SecuritySyncTracker,
+    security::{FrontDoorTransport, SecuritySyncTracker},
     sigv4::{GatewaySigV4Authorizer, GatewaySigV4Error, QuarantineMode, SigV4AuthzInput},
 };
 use std::{net::IpAddr, sync::Arc};
@@ -54,17 +54,25 @@ impl RdsDataVerifier {
         self.inner.region()
     }
 
+    /// Resolve `aws:SourceIp` / `aws:SecureTransport`, trusting forwarded headers only from a
+    /// verified `PeerRole::Edge` mTLS principal (no IP/CIDR trust).
+    pub fn resolve_edge_transport(
+        &self,
+        peer: Option<IpAddr>,
+        principal: Option<&gateway_kit::http::PeerPrincipal>,
+        headers: &http::HeaderMap,
+    ) -> FrontDoorTransport {
+        self.inner.resolve_edge_transport(peer, principal, headers)
+    }
+
     pub async fn verify_and_authorize(
         &self,
         request: SigV4Request<'_>,
         action: &str,
         resource_arn: &str,
         secret_arn: Option<&str>,
-        peer_ip: Option<IpAddr>,
+        transport: FrontDoorTransport,
     ) -> Result<RdsDataIdentity, DataApiError> {
-        let transport = self
-            .inner
-            .resolve_transport(peer_ip, request.headers, false);
         let now_secs = model::time::now_secs();
         let verified = self
             .inner

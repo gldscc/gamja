@@ -900,7 +900,6 @@ fn config_env_overrides_and_validation_rules() {
         "GAMJA_RDB_REGION" => Some("ap-northeast-2".into()),
         "GAMJA_RDB_CLUSTER" => Some("prod-aurora".into()),
         "GAMJA_PUBLIC_ORIGIN" => Some("https://rdb.example.invalid".into()),
-        "GAMJA_TRUSTED_PROXY_IPS" => Some("172.30.94.2".into()),
         _ => None,
     })
     .unwrap();
@@ -908,6 +907,13 @@ fn config_env_overrides_and_validation_rules() {
     assert_eq!(cfg.data_api_bind.port(), 8086);
     assert_eq!(cfg.region, "ap-northeast-2");
     assert_eq!(cfg.cluster, "prod-aurora");
+
+    // Edge-fronted gateways trust forwarded headers only from PeerRole::Edge mTLS peers.
+    let proxy_ips = RdbGatewayConfig::from_env_with(|k| match k {
+        "GAMJA_TRUSTED_PROXY_IPS" => Some("172.30.94.2".into()),
+        _ => None,
+    });
+    assert!(proxy_ips.is_err());
 
     // Reject port collision between pgwire and data API.
     let bad_ports = RdbGatewayConfig::from_env_with(|k| match k {

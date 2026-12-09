@@ -65,6 +65,16 @@ impl ClusterTlsReloader {
     }
 }
 
+/// Verified mTLS client identity attached to every request served by [`serve_api_http`] over
+/// cluster mTLS (absent on loopback plaintext test listeners). Only the listener inserts it.
+#[derive(Clone, Debug)]
+pub struct VerifiedPeer(pub pki::PeerPrincipal);
+
+/// The verified mTLS peer principal of a request served by [`serve_api_http`], if any.
+pub fn verified_peer(extensions: &http::Extensions) -> Option<&pki::PeerPrincipal> {
+    extensions.get::<VerifiedPeer>().map(|p| &p.0)
+}
+
 /// Serve an API gateway listener: cluster mTLS ([`serve_http_mtls`]) with the fail-closed
 /// `config.allowed_roles` allowlist when `tls` is present, otherwise plaintext [`serve_http`]
 /// that always rejects non-loopback binds (in-process tests only).
@@ -88,7 +98,10 @@ where
                 tls,
                 config,
                 stopping,
-                move |req, _principal, peer| handler(req, Some(peer)),
+                move |mut req: Request<Incoming>, principal, peer| {
+                    req.extensions_mut().insert(VerifiedPeer(principal));
+                    handler(req, Some(peer))
+                },
             )
             .await
         }

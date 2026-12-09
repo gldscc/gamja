@@ -166,9 +166,11 @@ impl SqsGatewayApp {
 
         let (action, is_write, queue_url_opt, fallback_arn) =
             classify_op(&op_name, &parsed, self.verifier.region());
-        let transport = self
-            .verifier
-            .resolve_transport(peer_ip, &parts.headers, false);
+        let transport = self.verifier.resolve_edge_transport(
+            peer_ip,
+            gateway_kit::http::verified_peer(&parts.extensions),
+            &parts.headers,
+        );
         let mut auth_ctx = SqsAuthContext {
             resource_arn: fallback_arn,
             source_ip: transport.source_ip,

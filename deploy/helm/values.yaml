@@ -146,7 +146,10 @@ storage:
 auth:
   publicOrigin: https://gamja.example.invalid
   trustedProxyIPs: ["127.0.0.1", "::1"]
-  trustedProxyCIDRs: [] # Actual TLS proxy/Ingress Pod CIDRs only; never trust all cluster Pods.
+  # Actual TLS proxy/Ingress Pod CIDRs only; never trust all cluster Pods. gamja-edge-data applies
+  # them to its own inbound hop only; table/sqs/function/rdb/id-vault trust X-Forwarded-* solely
+  # from verified PeerRole::Edge mTLS peers and ignore these CIDRs.
+  trustedProxyCIDRs: []
   bootstrapAdminPasswordEnv: "" # Optional singleton recovery admin; source value from secrets.environment.
   sessionTTLSeconds: 3600
   credentialMaxTTLSeconds: 3600
@@ -687,8 +690,6 @@ edgeData:
   port: 8443
   metricsPort: 9090
   drainTimeoutSeconds: 30
-  # Ingress controller (e.g. Cilium Envoy) source CIDRs trusted to supply X-Forwarded-*.
-  trustedOuterCIDRs: []
   resources:
     requests:
       cpu: 50m

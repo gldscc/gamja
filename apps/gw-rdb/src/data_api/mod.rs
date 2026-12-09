@@ -115,7 +115,11 @@ impl RdsDataApiApp {
     {
         let req_id = format!("gjrdb-{}", self.req_seq.fetch_add(1, Ordering::Relaxed));
         let (parts, body) = req.into_parts();
-        let peer_ip = parts.extensions.get::<SocketAddr>().map(SocketAddr::ip);
+        let transport = self.verifier.resolve_edge_transport(
+            parts.extensions.get::<SocketAddr>().map(SocketAddr::ip),
+            gateway_kit::http::verified_peer(&parts.extensions),
+            &parts.headers,
+        );
 
         if parts.method != Method::POST {
             return to_http_error(
@@ -156,23 +160,23 @@ impl RdsDataApiApp {
 
         let result = match path {
             "/Execute" => {
-                self.handle_execute(sig_req, body_bytes.as_bytes(), peer_ip)
+                self.handle_execute(sig_req, body_bytes.as_bytes(), transport)
                     .await
             }
             "/BatchExecute" => {
-                self.handle_batch_execute(sig_req, body_bytes.as_bytes(), peer_ip)
+                self.handle_batch_execute(sig_req, body_bytes.as_bytes(), transport)
                     .await
             }
             "/BeginTransaction" => {
-                self.handle_begin_tx(sig_req, body_bytes.as_bytes(), peer_ip)
+                self.handle_begin_tx(sig_req, body_bytes.as_bytes(), transport)
                     .await
             }
             "/CommitTransaction" => {
-                self.handle_commit_tx(sig_req, body_bytes.as_bytes(), peer_ip)
+                self.handle_commit_tx(sig_req, body_bytes.as_bytes(), transport)
                     .await
             }
             "/RollbackTransaction" => {
-                self.handle_rollback_tx(sig_req, body_bytes.as_bytes(), peer_ip)
+                self.handle_rollback_tx(sig_req, body_bytes.as_bytes(), transport)
                     .await
             }
             _ => Err(DataApiError::not_found(format!(
@@ -191,7 +195,7 @@ impl RdsDataApiApp {
         &self,
         sig_req: SigV4Request<'_>,
         body: &[u8],
-        peer_ip: Option<std::net::IpAddr>,
+        transport: gateway_kit::security::FrontDoorTransport,
     ) -> std::result::Result<Vec<u8>, DataApiError> {
         let req: ExecuteStatementRequest = parse_json(body)?;
         let cluster = parse_cluster_from_arn(&req.resource_arn, &self.default_cluster)?;
@@ -203,7 +207,7 @@ impl RdsDataApiApp {
                 iam::EXECUTE_STATEMENT,
                 &req.resource_arn,
                 Some(secret_arn),
-                peer_ip,
+                transport,
             )
             .await?;
         let caller = TxCallerIdentity {
@@ -308,7 +312,7 @@ impl RdsDataApiApp {
         &self,
         sig_req: SigV4Request<'_>,
         body: &[u8],
-        peer_ip: Option<std::net::IpAddr>,
+        transport: gateway_kit::security::FrontDoorTransport,
     ) -> std::result::Result<Vec<u8>, DataApiError> {
         let req: BatchExecuteStatementRequest = parse_json(body)?;
         let cluster = parse_cluster_from_arn(&req.resource_arn, &self.default_cluster)?;
@@ -320,7 +324,7 @@ impl RdsDataApiApp {
                 iam::BATCH_EXECUTE_STATEMENT,
                 &req.resource_arn,
                 Some(secret_arn),
-                peer_ip,
+                transport,
             )
             .await?;
         let caller = TxCallerIdentity {
@@ -382,7 +386,7 @@ impl RdsDataApiApp {
         &self,
         sig_req: SigV4Request<'_>,
         body: &[u8],
-        peer_ip: Option<std::net::IpAddr>,
+        transport: gateway_kit::security::FrontDoorTransport,
     ) -> std::result::Result<Vec<u8>, DataApiError> {
         let req: BeginTransactionRequest = parse_json(body)?;
         let cluster = parse_cluster_from_arn(&req.resource_arn, &self.default_cluster)?;
@@ -394,7 +398,7 @@ impl RdsDataApiApp {
                 iam::BEGIN_TRANSACTION,
                 &req.resource_arn,
                 Some(secret_arn),
-                peer_ip,
+                transport,
             )
             .await?;
         let db_user = resolve_and_verify_db_user(
@@ -436,7 +440,7 @@ impl RdsDataApiApp {
         &self,
         sig_req: SigV4Request<'_>,
         body: &[u8],
-        peer_ip: Option<std::net::IpAddr>,
+        transport: gateway_kit::security::FrontDoorTransport,
     ) -> std::result::Result<Vec<u8>, DataApiError> {
         let req: CommitTransactionRequest = parse_json(body)?;
         let cluster = parse_cluster_from_arn(&req.resource_arn, &self.default_cluster)?;
@@ -453,7 +457,7 @@ impl RdsDataApiApp {
                 iam::COMMIT_TRANSACTION,
                 &req.resource_arn,
                 secret_arn,
-                peer_ip,
+                transport,
             )
             .await?;
 
@@ -480,7 +484,7 @@ impl RdsDataApiApp {
         &self,
         sig_req: SigV4Request<'_>,
         body: &[u8],
-        peer_ip: Option<std::net::IpAddr>,
+        transport: gateway_kit::security::FrontDoorTransport,
     ) -> std::result::Result<Vec<u8>, DataApiError> {
         let req: RollbackTransactionRequest = parse_json(body)?;
         let cluster = parse_cluster_from_arn(&req.resource_arn, &self.default_cluster)?;
@@ -497,7 +501,7 @@ impl RdsDataApiApp {
                 iam::ROLLBACK_TRANSACTION,
                 &req.resource_arn,
                 secret_arn,
-                peer_ip,
+                transport,
             )
             .await?;
 
