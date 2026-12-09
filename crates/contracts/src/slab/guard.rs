@@ -155,9 +155,14 @@ pub struct StagedExtents {
 impl StagedExtents {
     /// Create an empty armed guard backed by `slab`.
     pub fn new(slab: Arc<dyn SlabPort>) -> Self {
+        Self::with_capacity(slab, 0)
+    }
+
+    /// Create an armed guard pre-sized for `capacity` extents.
+    pub fn with_capacity(slab: Arc<dyn SlabPort>, capacity: usize) -> Self {
         Self {
             slab,
-            extents: Vec::new(),
+            extents: Vec::with_capacity(capacity),
             disarmed: false,
         }
     }
@@ -190,6 +195,22 @@ impl StagedExtents {
         self.disarmed = false;
         self.extents.extend_from_slice(&ptrs);
         Ok(ptrs)
+    }
+
+    /// Pin an existing live CAS extent and track the acquired reference for rollback.
+    pub fn pin(&mut self, ptr: &ExtentPtr) -> Result<ExtentPtr> {
+        let pinned = self.slab.pin(ptr)?;
+        self.disarmed = false;
+        self.extents.push(pinned);
+        Ok(pinned)
+    }
+
+    /// Pin a batch of existing live CAS extents and track all acquired references.
+    pub fn pin_batch(&mut self, ptrs: &[ExtentPtr]) -> Result<Vec<ExtentPtr>> {
+        let pinned = self.slab.pin_batch(ptrs)?;
+        self.disarmed = false;
+        self.extents.extend_from_slice(&pinned);
+        Ok(pinned)
     }
 
     /// Track an already-acquired [`ExtentPtr`].

@@ -181,7 +181,9 @@ fn apply_arena_batch_packs_contiguous_ops_and_preserves_exact_charge() -> Result
             b"payload-beta-zero-copy",
         ))
         .unwrap();
-    store.commit_arena_overlay_epoch(batch1, added, wal_bytes)?;
+    store
+        .commit_arena_overlay_epoch(batch1, added, wal_bytes)
+        .map_err(KvCommitFailure::into_error)?;
     {
         let s = store.inner.delta_overlay.lock_state(&store.inner)?;
         assert_eq!(
@@ -205,12 +207,14 @@ fn apply_arena_batch_packs_contiguous_ops_and_preserves_exact_charge() -> Result
         crate::transaction::overlay_wal::wal_op_bytes(KvOp::Put(b"zc/alpha", b"updated-alpha"))
             .unwrap()
             + crate::transaction::overlay_wal::wal_op_bytes(KvOp::Delete(b"zc/beta")).unwrap();
-    store.commit_arena_overlay_epoch(
-        batch2,
-        entry_charge(b"zc/alpha".len(), Some(b"updated-alpha"))
-            + entry_charge(b"zc/beta".len(), None),
-        wal_bytes2,
-    )?;
+    store
+        .commit_arena_overlay_epoch(
+            batch2,
+            entry_charge(b"zc/alpha".len(), Some(b"updated-alpha"))
+                + entry_charge(b"zc/beta".len(), None),
+            wal_bytes2,
+        )
+        .map_err(KvCommitFailure::into_error)?;
     {
         let s = store.inner.delta_overlay.lock_state(&store.inner)?;
         assert_eq!(
@@ -612,10 +616,12 @@ fn b9_post_wal_durability_never_returns_resource_exhausted_and_fences_lease_faul
             0,
             "injected post-WAL lease fault must be consumed"
         );
+        assert!(err.may_be_durable());
         assert_eq!(
-            err.kind(),
+            err.error().kind(),
             model::ErrorKind::OutcomeUnknown,
-            "post-WAL failure must surface OutcomeUnknown, never ResourceExhausted: {err}"
+            "post-WAL failure must surface OutcomeUnknown, never ResourceExhausted: {}",
+            err.error()
         );
         assert!(store.is_fenced());
 
@@ -967,8 +973,8 @@ fn kv_reserve_exhaustion_fails_closed_at_floor_and_recovers_after_reclaim() -> R
         )
         .unwrap_err();
     assert!(
-        guard_err.is_reserve_exhausted(),
-        "expected segment_reserve_exhausted from OverlayWriteGuard::commit_kv_ops, got {guard_err:?}"
+        !guard_err.may_be_durable() && guard_err.error().is_reserve_exhausted(),
+        "expected RejectedBeforeDurability(segment_reserve_exhausted) from OverlayWriteGuard::commit_kv_ops, got {guard_err:?}"
     );
     assert!(store.get(b"blocked/k")?.is_none());
     assert_eq!(
@@ -1515,5 +1521,49 @@ fn wal_ring_preflush_refusal_leaves_no_stale_staging_charge() -> Result<()> {
     store.flush_delta_overlay()?;
     assert_eq!(store.overlay_pending_bytes(), 0);
     assert_eq!(general_used_bytes(&store), baseline);
+    Ok(())
+}
+
+#[test]
+fn commit_kv_ops_with_outcome_distinguishes_pre_append_fence_from_post_write_sync_failure()
+-> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let name = "commit-outcome-classification.img";
+    let limits = Limits::default();
+    {
+        let store = create_store(dir.path(), name, 32 << 20, limits.clone());
+        let guard_a = store.begin_overlay_write_wait(DEFAULT_KV_COMMIT_TIMEOUT)?;
+        let guard_b = store.begin_overlay_write_wait(DEFAULT_KV_COMMIT_TIMEOUT)?;
+
+        // Sync failure after frame write: frame is written to RingWal, so outcome is MayBeDurable.
+        store.inject_overlay_wal_sync_failure_after_write()?;
+        let sync_fail = guard_a
+            .commit_kv_ops(
+                &[KvOp::Put(b"outcome/replayed", b"yes")],
+                DEFAULT_KV_COMMIT_TIMEOUT,
+            )
+            .unwrap_err();
+        assert!(sync_fail.may_be_durable());
+        assert_eq!(sync_fail.error().kind(), model::ErrorKind::OutcomeUnknown);
+        assert!(store.is_fenced());
+
+        // Second guard sees the pre-existing fence before WAL append: RejectedBeforeDurability.
+        let fenced_fail = guard_b
+            .commit_kv_ops(
+                &[KvOp::Put(b"outcome/rejected", b"no")],
+                DEFAULT_KV_COMMIT_TIMEOUT,
+            )
+            .unwrap_err();
+        assert!(!fenced_fail.may_be_durable());
+        assert_eq!(fenced_fail.error().kind(), model::ErrorKind::OutcomeUnknown);
+    }
+
+    // Reopen replays `outcome/replayed` while `outcome/rejected` was never written.
+    let reopened = open_store(dir.path(), name, limits);
+    assert_eq!(
+        reopened.get(b"outcome/replayed")?.as_deref(),
+        Some(&b"yes"[..])
+    );
+    assert!(reopened.get(b"outcome/rejected")?.is_none());
     Ok(())
 }

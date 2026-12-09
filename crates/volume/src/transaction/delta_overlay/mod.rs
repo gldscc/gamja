@@ -4,6 +4,7 @@
 mod bg_flush;
 mod flush;
 mod group_commit;
+mod guard;
 mod snapshot;
 mod state;
 #[cfg(test)]
@@ -56,6 +57,42 @@ pub struct OverlayFlushStats {
     pub flushed_ops: usize,
     pub flushed_bytes: usize,
     pub generation: u64,
+}
+
+/// Durability classification of a failed overlay KV commit for external resource guards.
+#[derive(Debug)]
+pub enum KvCommitFailure {
+    /// Definitely rejected before any byte of this batch reached the WAL or CoW commit.
+    /// External staged resources (such as `SlabPort` extents) can be safely rolled back.
+    RejectedBeforeDurability(Error),
+    /// Failed at or after the durability boundary; recovery may replay this batch.
+    /// External staged resources must be retained so replayed metadata remains readable.
+    MayBeDurable(Error),
+}
+
+impl KvCommitFailure {
+    pub fn error(&self) -> &Error {
+        match self {
+            Self::RejectedBeforeDurability(err) | Self::MayBeDurable(err) => err,
+        }
+    }
+
+    pub fn into_error(self) -> Error {
+        match self {
+            Self::RejectedBeforeDurability(err) | Self::MayBeDurable(err) => err,
+        }
+    }
+
+    pub fn may_be_durable(&self) -> bool {
+        matches!(self, Self::MayBeDurable(_))
+    }
+
+    pub(super) fn duplicate(&self) -> Self {
+        match self {
+            Self::RejectedBeforeDurability(err) => Self::RejectedBeforeDurability(err.duplicate()),
+            Self::MayBeDurable(err) => Self::MayBeDurable(err.duplicate()),
+        }
+    }
 }
 
 /// Single KV mutation operation admitted via `Store::commit_kv_ops` into the

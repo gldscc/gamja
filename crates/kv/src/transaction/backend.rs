@@ -17,6 +17,7 @@ pub trait RawKv {
     fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()>;
     fn delete(&mut self, key: &[u8]) -> Result<()>;
     fn scan_raw(&mut self, after: Option<&[u8]>, limit: usize) -> Result<Vec<(Vec<u8>, Vec<u8>)>>;
+    fn attach_commit_guard(&mut self, guard: Box<dyn volume::CommitGuard>);
 }
 
 impl RawKv for OverlayWriter<'_> {
@@ -43,6 +44,10 @@ impl RawKv for OverlayWriter<'_> {
     fn scan_raw(&mut self, after: Option<&[u8]>, limit: usize) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let batch = OverlayWriter::scan(self, after.unwrap_or(&[]), false, limit)?;
         Ok(batch.entries().to_vec())
+    }
+
+    fn attach_commit_guard(&mut self, guard: Box<dyn volume::CommitGuard>) {
+        OverlayWriter::attach_commit_guard(self, guard);
     }
 }
 
@@ -71,6 +76,10 @@ impl RawKv for volume::Transaction<'_> {
         Ok(volume::Transaction::scan(self, after, limit)?
             .entries
             .clone())
+    }
+
+    fn attach_commit_guard(&mut self, guard: Box<dyn volume::CommitGuard>) {
+        volume::Transaction::attach_commit_guard(self, guard);
     }
 }
 

@@ -169,6 +169,7 @@ impl Transaction<'_> {
         }
         if !self.dirty {
             self.closed = true;
+            self.commit_guards.disarm_all();
             return Ok(self.group.generation());
         }
         self.closed = true;
@@ -181,8 +182,13 @@ impl Transaction<'_> {
                 &own_mutations
             }
         };
-        self.inner
-            .finish_online_commit(&self.group, result, Some((self.tree, mutations)))
+        let committed =
+            self.inner
+                .finish_online_commit(&self.group, result, Some((self.tree, mutations)));
+        if committed.is_ok() || matches!(committed, Err(Error::OutcomeUnknown(_))) {
+            self.commit_guards.disarm_all();
+        }
+        committed
     }
 
     pub fn abort(mut self) -> Result<()> {

@@ -25,7 +25,9 @@ mod write;
 
 pub use admission::NodeJournalAdmission;
 pub use cache::CacheTelemetry;
-pub use delta_overlay::{DEFAULT_KV_COMMIT_TIMEOUT, KvGuard, KvOp, OverlayFlushStats};
+pub use delta_overlay::{
+    DEFAULT_KV_COMMIT_TIMEOUT, KvCommitFailure, KvGuard, KvOp, OverlayFlushStats,
+};
 pub use export::{Export, Row};
 pub use inner::OverlayWriteGuard;
 pub use maintenance::Maintenance;
@@ -38,7 +40,7 @@ pub use queue::{CommitClassStats, CommitQueueStats};
 pub use read::{Scan, Snapshot, Value};
 pub use reclaim::MAX_RECLAIM_BATCH_SEGMENTS;
 pub use store::{Activity, MemoryTelemetry, Store};
-pub use write::Transaction;
+pub use write::{CommitGuard, CommitGuards, Transaction};
 
 pub(crate) use epoch::{PaddedEpochShard, ReadViewRegistry, ViewSlotGuard};
 use epoch::{READ_VIEW_SHARDS, current_epoch_shard, current_view_shard};

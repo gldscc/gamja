@@ -363,6 +363,7 @@ impl Store {
             closed: false,
             _working: working,
             _permit: permit,
+            commit_guards: super::CommitGuards::new(),
         })
     }
 

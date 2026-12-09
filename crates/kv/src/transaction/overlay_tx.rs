@@ -3,7 +3,7 @@
 use crate::{Error, Result};
 use std::{collections::BTreeMap, ops::Bound, sync::Arc, time::Duration};
 use volume::{
-    KvOp, Snapshot, Store, Value,
+    CommitGuard, CommitGuards, KvCommitFailure, KvOp, Snapshot, Store, Value,
     budget::{MemoryLease, WriteCost},
     transaction::OverlayWriteGuard,
     tree,
@@ -54,6 +54,8 @@ pub(crate) struct OverlayWriter<'db> {
     write_limit: WriteCost,
     max_result_bytes: usize,
     failed: bool,
+    /// Must remain the last field so rollback guards drop after `snapshot` and `overlay_guard`.
+    commit_guards: CommitGuards,
 }
 
 impl<'db> OverlayWriter<'db> {
@@ -74,7 +76,12 @@ impl<'db> OverlayWriter<'db> {
             write_limit,
             max_result_bytes,
             failed: false,
+            commit_guards: CommitGuards::new(),
         }
+    }
+
+    pub fn attach_commit_guard(&mut self, guard: Box<dyn CommitGuard>) {
+        self.commit_guards.push(guard);
     }
 
     pub fn id(&self) -> [u8; 16] {
@@ -207,14 +214,17 @@ impl<'db> OverlayWriter<'db> {
             overlay_guard,
             staged,
             failed,
+            mut commit_guards,
             ..
         } = self;
         // Release the read view pin and memory lease before acquiring WAL commit resources.
         drop(snapshot);
         if failed {
+            drop(overlay_guard);
             return Err(Error::Conflict("native facade transaction failed".into()));
         }
         if staged.is_empty() {
+            commit_guards.disarm_all();
             return Ok(false);
         }
         let ops: Vec<KvOp<'_>> = staged
@@ -224,8 +234,17 @@ impl<'db> OverlayWriter<'db> {
                 None => KvOp::Delete(key.as_slice()),
             })
             .collect();
-        overlay_guard.commit_kv_ops(&ops, COMMIT_TIMEOUT)?;
-        Ok(true)
+        match overlay_guard.commit_kv_ops(&ops, COMMIT_TIMEOUT) {
+            Ok(()) => {
+                commit_guards.disarm_all();
+                Ok(true)
+            }
+            Err(KvCommitFailure::MayBeDurable(error)) => {
+                commit_guards.disarm_all();
+                Err(error)
+            }
+            Err(KvCommitFailure::RejectedBeforeDurability(error)) => Err(error),
+        }
     }
 
     fn run<T>(
