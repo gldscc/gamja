@@ -1,13 +1,150 @@
 use super::*;
 use crate::{
     BlockTransport, OrphanShardGcConfig, ReplState, SlabConfig,
-    slab::ShardTransport,
+    slab::{
+        ErasureProfile, SLAB_SHARD_ALIGN_BYTES, ShardTransport, SlabDescribePayload,
+        SlabShardStripeFrame, SlabShardStripeLocation, StripeHeader,
+    },
     test_support::{ManualClock, create_store, make_target, pattern_bytes},
 };
-use contracts::slab::SlabPort;
-use model::{Error, STRIPE_CHUNK_BYTES};
+use contracts::slab::{ShardLoc, SlabPort};
+use model::{ChunkId, Error, STRIPE_CHUNK_BYTES};
 use std::sync::atomic::{AtomicU64, Ordering};
 use volume::{Limits, block_container::MIN_CONTAINER_CAPACITY};
+
+struct DescribeOnlyTransport(BTreeMap<ReplicaId, SlabDescribePayload>);
+
+impl ShardTransport for DescribeOnlyTransport {
+    fn append_stripe(
+        &self,
+        _: ReplicaId,
+        _: SlabId,
+        _: u8,
+        _: &[u8],
+        _: &[u8],
+        _: &[u8],
+    ) -> Result<u64> {
+        unreachable!("metadata-only probe must not append shard data")
+    }
+
+    fn read_range(&self, _: ReplicaId, _: SlabId, _: u8, _: u64, _: usize) -> Result<Vec<u8>> {
+        unreachable!("metadata-only probe must not read shard data")
+    }
+
+    fn repair_range(&self, _: ReplicaId, _: SlabId, _: u8, _: u64, _: &[u8]) -> Result<()> {
+        unreachable!("metadata-only probe must not repair shard data")
+    }
+
+    fn delete_shard(&self, _: ReplicaId, _: SlabId, _: u8) -> Result<()> {
+        unreachable!("metadata-only probe must not delete shard data")
+    }
+
+    fn describe_slab(&self, replica: ReplicaId, _: SlabId) -> Result<Option<SlabDescribePayload>> {
+        Ok(self.0.get(&replica).cloned())
+    }
+}
+
+#[test]
+fn metadata_only_probe_requires_an_exact_descriptor_for_every_stripe() -> Result<()> {
+    let profile = ErasureProfile::RS_4_2;
+    let targets: Vec<_> = (1..=profile.total_shards() as u8)
+        .map(|id| make_target(id, &format!("rack-{id}")))
+        .collect();
+    let slab_id = SlabId(1);
+    let location = Arc::new(SlabLoc {
+        slab_id,
+        primary_node: targets[0].node.clone(),
+        primary_replica: targets[0].replica.0,
+        shards: targets
+            .iter()
+            .enumerate()
+            .map(|(index, target)| ShardLoc {
+                index: index as u8,
+                replica: target.replica.0,
+                node: target.node.clone(),
+            })
+            .collect(),
+    });
+    let shard_bytes = SLAB_SHARD_ALIGN_BYTES as u32;
+    let stripe_bytes = shard_bytes * profile.data_shards() as u32;
+    let stripes: Vec<_> = (0..1024)
+        .map(|stripe_index| {
+            Arc::new(StripeRecord {
+                header: StripeHeader {
+                    version: StripeHeader::VERSION,
+                    slab_id,
+                    stripe_index,
+                    logical_offset: stripe_index * stripe_bytes,
+                    payload_bytes: stripe_bytes,
+                    padded_stripe_bytes: stripe_bytes,
+                    shard_bytes,
+                    profile,
+                },
+                location: Arc::clone(&location),
+                shard_disk_offsets: vec![
+                    Some(u64::from((stripe_index + 1) * shard_bytes));
+                    profile.total_shards()
+                ],
+                shard_digests: vec![ChunkId([0; 32]); profile.total_shards()],
+            })
+        })
+        .collect();
+
+    let mut responses = BTreeMap::new();
+    for shard in &location.shards {
+        let mut descriptors: Vec<_> = stripes
+            .iter()
+            .rev()
+            .map(|stripe| SlabShardStripeLocation {
+                shard_index: shard.index,
+                disk_offset: stripe.shard_disk_offsets[usize::from(shard.index)].unwrap(),
+                frame: SlabShardStripeFrame {
+                    header: stripe.header,
+                    shard_digests: stripe.shard_digests.iter().map(|digest| digest.0).collect(),
+                },
+            })
+            .collect();
+        match shard.index {
+            0 => {
+                // An exact duplicate and a conflicting offset must both leave the valid match intact.
+                let exact = descriptors[0].clone();
+                let mut conflict = exact.clone();
+                conflict.disk_offset += 1;
+                descriptors.insert(0, conflict.clone());
+                descriptors.push(exact);
+                descriptors.push(conflict);
+            }
+            1 => {
+                descriptors.remove(0);
+            }
+            2 => descriptors[0].disk_offset += 1,
+            3 => descriptors[0].frame.header.logical_offset += 1,
+            4 => descriptors[0].shard_index = 5,
+            _ => {}
+        }
+        responses.insert(
+            ReplicaId(shard.replica),
+            SlabDescribePayload {
+                location: (*location).clone(),
+                stripes: descriptors,
+            },
+        );
+    }
+    let transport = Arc::new(DescribeOnlyTransport(responses));
+    let fabric = SlabFabric::new(SlabConfig::new(targets.clone()), transport)?;
+    let target_by_replica = targets
+        .iter()
+        .map(|target| (target.replica, target))
+        .collect();
+
+    let probe = probe_slab(&fabric, slab_id, &stripes, &target_by_replica, false);
+
+    assert_eq!(probe.present, [true, false, false, false, false, true]);
+    assert!(probe.corrupt_online.is_empty());
+    assert_eq!(probe.missing_or_unreachable, [1, 2, 3, 4]);
+    assert_eq!(probe.not_found_online, [1, 2, 3, 4].into_iter().collect());
+    Ok(())
+}
 
 #[derive(Default)]
 struct FailRepairReadback {
