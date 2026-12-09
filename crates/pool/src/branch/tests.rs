@@ -1999,3 +1999,280 @@ fn worm_seal_and_branch_delete_fence_are_mutually_exclusive() -> model::Result<(
     }
     Ok(())
 }
+
+#[test]
+fn fast_forward_rejects_historical_generation_branch_and_preserves_state() -> model::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = open_test_store(&dir.path().join("hist-gen-ff.img"), 128 << 20);
+    let branches = BranchStore::new(Arc::clone(&store));
+
+    let g1 = branches.put_main(b"app/k", b"v1")?;
+    let g2 = branches.put_main(b"app/k", b"v2")?;
+    assert!(g2 > g1);
+
+    let b_hist = BranchId::parse("hist-gen")?;
+    let created = branches.create_branch(&CreateBranchReq {
+        branch_id: b_hist.clone(),
+        parent_branch: None,
+        scope: BranchScope::Namespace("ns1".into()),
+        as_of: Some(AsOfPoint::Generation(g1)),
+    })?;
+    assert_eq!(created.base_generation, g1);
+
+    let state = {
+        let snap = store.snapshot()?;
+        snap.get_with(
+            &branch::keys::branch_state_key(&b_hist),
+            branch::codec::State::decode,
+        )?
+        .expect("branch state persisted")
+    };
+    assert_eq!(state.base_main_write_gen, g1);
+
+    let view = branches.open_view(&b_hist, None)?;
+    assert_eq!(view.get(b"app/k")?.as_deref(), Some(b"v1".as_slice()));
+    view.put(b"app/k", b"branch-v")?;
+    view.put(b"app/new", b"branch-new")?;
+
+    let catalog_before = branches.list_branches(None)?;
+    let err = branches
+        .merge_branch(&MergeBranchReq {
+            source_branch: b_hist.clone(),
+            target_branch: BranchId::main(),
+            strategy: MergeStrategy::FastForward,
+        })
+        .expect_err("historical generation FastForward must be rejected");
+    assert!(matches!(err, model::Error::Conflict(_)));
+
+    // Main and branch catalog remain completely unchanged.
+    assert_eq!(store.get(b"app/k")?.as_deref(), Some(b"v2".as_slice()));
+    assert!(store.get(b"app/new")?.is_none());
+    assert_eq!(branches.list_branches(None)?, catalog_before);
+    assert_eq!(branches.get_branch(&b_hist)?.status, BranchStatus::Active);
+    assert_eq!(
+        branches.open_view(&b_hist, None)?.get(b"app/k")?.as_deref(),
+        Some(b"branch-v".as_slice())
+    );
+
+    // Pre-existing legacy persisted state with stale base_main_write_gen == g2 > base_generation (g1)
+    // must still fail closed on FastForward.
+    let stale_state = branch::codec::State {
+        base_main_write_gen: g2,
+        base_target_overlay_gen: state.base_target_overlay_gen,
+        last_overlay_gen: state.last_overlay_gen,
+    }
+    .encode();
+    let state_key = branch::keys::branch_state_key(&b_hist);
+    let pin_key = branch::keys::branch_pin_key(g1, &b_hist);
+    store.commit_kv_ops(
+        &[
+            volume::KvOp::Put(&state_key, &stale_state),
+            volume::KvOp::Put(&pin_key, &stale_state),
+        ],
+        std::time::Duration::from_secs(5),
+    )?;
+    let legacy_err = branches
+        .merge_branch(&MergeBranchReq {
+            source_branch: b_hist.clone(),
+            target_branch: BranchId::main(),
+            strategy: MergeStrategy::FastForward,
+        })
+        .expect_err("legacy stale base_main_write_gen must still be rejected");
+    assert!(matches!(legacy_err, model::Error::Conflict(_)));
+    assert_eq!(store.get(b"app/k")?.as_deref(), Some(b"v2".as_slice()));
+    assert!(store.get(b"app/new")?.is_none());
+    assert_eq!(branches.get_branch(&b_hist)?.status, BranchStatus::Active);
+    Ok(())
+}
+
+#[test]
+fn fast_forward_rejects_historical_timestamp_branch_and_preserves_state() -> model::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = open_test_store(&dir.path().join("hist-ts-ff.img"), 128 << 20);
+    let clock = Arc::new(AtomicU64::new(1_000));
+    let clock_c = Arc::clone(&clock);
+    let branches = BranchStore::with_clock(
+        Arc::clone(&store),
+        Arc::new(move || clock_c.load(Ordering::Relaxed)),
+    );
+
+    let g1 = branches.put_main(b"app/k", b"v1")?;
+    clock.store(2_000, Ordering::Relaxed);
+    let g2 = branches.put_main(b"app/k", b"v2")?;
+    assert!(g2 > g1);
+
+    clock.store(3_000, Ordering::Relaxed);
+    let b_hist = BranchId::parse("hist-ts")?;
+    let created = branches.create_branch(&CreateBranchReq {
+        branch_id: b_hist.clone(),
+        parent_branch: None,
+        scope: BranchScope::Namespace("ns1".into()),
+        as_of: Some(AsOfPoint::TimestampMs(1_000)),
+    })?;
+    assert_eq!(created.base_generation, g1);
+
+    let view = branches.open_view(&b_hist, None)?;
+    assert_eq!(view.get(b"app/k")?.as_deref(), Some(b"v1".as_slice()));
+    view.put(b"app/k", b"branch-ts")?;
+    view.put(b"app/only-branch", b"extra")?;
+
+    let catalog_before = branches.list_branches(None)?;
+    let err = branches
+        .merge_branch(&MergeBranchReq {
+            source_branch: b_hist.clone(),
+            target_branch: BranchId::main(),
+            strategy: MergeStrategy::FastForward,
+        })
+        .expect_err("historical timestamp FastForward must be rejected");
+    assert!(matches!(err, model::Error::Conflict(_)));
+
+    assert_eq!(store.get(b"app/k")?.as_deref(), Some(b"v2".as_slice()));
+    assert!(store.get(b"app/only-branch")?.is_none());
+    assert_eq!(branches.list_branches(None)?, catalog_before);
+    assert_eq!(branches.get_branch(&b_hist)?.status, BranchStatus::Active);
+    assert_eq!(
+        branches.open_view(&b_hist, None)?.get(b"app/k")?.as_deref(),
+        Some(b"branch-ts".as_slice())
+    );
+    Ok(())
+}
+
+#[test]
+fn fast_forward_succeeds_for_latest_and_matching_main_generation_branches() -> model::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = open_test_store(&dir.path().join("latest-ff.img"), 128 << 20);
+    let branches = BranchStore::new(Arc::clone(&store));
+
+    let g1 = branches.put_main(b"app/k1", b"v1")?;
+
+    // Explicit Generation(g1) when main has not advanced past g1 still fast-forwards cleanly.
+    let b_exact = BranchId::parse("exact-gen")?;
+    branches.create_branch(&CreateBranchReq {
+        branch_id: b_exact.clone(),
+        parent_branch: None,
+        scope: BranchScope::Namespace("ns1".into()),
+        as_of: Some(AsOfPoint::Generation(g1)),
+    })?;
+    let view_exact = branches.open_view(&b_exact, None)?;
+    view_exact.put(b"app/k1", b"v1-updated")?;
+    view_exact.put(b"app/k2", b"added")?;
+
+    let report_exact = branches.merge_branch(&MergeBranchReq {
+        source_branch: b_exact.clone(),
+        target_branch: BranchId::main(),
+        strategy: MergeStrategy::FastForward,
+    })?;
+    assert_eq!(report_exact.merged_keys, 2);
+    assert!(report_exact.committed_generation.is_some());
+    assert_eq!(
+        store.get(b"app/k1")?.as_deref(),
+        Some(b"v1-updated".as_slice())
+    );
+    assert_eq!(store.get(b"app/k2")?.as_deref(), Some(b"added".as_slice()));
+    assert_eq!(branches.get_branch(&b_exact)?.status, BranchStatus::Merged);
+
+    // Latest branch created after the merge fast-forwards cleanly too.
+    let b_latest = BranchId::parse("latest-ff")?;
+    branches.create_branch(&CreateBranchReq {
+        branch_id: b_latest.clone(),
+        parent_branch: None,
+        scope: BranchScope::Namespace("ns1".into()),
+        as_of: Some(AsOfPoint::Latest),
+    })?;
+    branches
+        .open_view(&b_latest, None)?
+        .put(b"app/k3", b"from-latest")?;
+    let report_latest = branches.merge_branch(&MergeBranchReq {
+        source_branch: b_latest.clone(),
+        target_branch: BranchId::main(),
+        strategy: MergeStrategy::FastForward,
+    })?;
+    assert_eq!(report_latest.merged_keys, 1);
+    assert!(report_latest.committed_generation.is_some());
+    assert_eq!(
+        store.get(b"app/k3")?.as_deref(),
+        Some(b"from-latest".as_slice())
+    );
+    assert_eq!(branches.get_branch(&b_latest)?.status, BranchStatus::Merged);
+    Ok(())
+}
+
+#[test]
+fn fast_forward_ignores_nul_prefix_colliding_history_keys_and_keeps_exact_conflicts()
+-> model::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = open_test_store(&dir.path().join("nul-hist-ff.img"), 128 << 20);
+    let branches = BranchStore::new(Arc::clone(&store));
+
+    let k = b"app/k";
+    let k_nul = b"app/k\0suffix";
+
+    branches.put_main(k, b"v0")?;
+    branches.put_main(k_nul, b"s0")?;
+
+    // Pin an earlier branch so subsequent main writes record history preimages.
+    let b_pin = BranchId::parse("pin-earlier")?;
+    branches.create_branch(&CreateBranchReq {
+        branch_id: b_pin.clone(),
+        parent_branch: None,
+        scope: BranchScope::Namespace("ns1".into()),
+        as_of: Some(AsOfPoint::Latest),
+    })?;
+
+    let g1 = branches.put_main(k, b"v1")?;
+    let g2 = branches.put_main(k_nul, b"s1")?;
+    assert!(g2 > g1);
+
+    // Confirm the colliding preimage exists in HIST and sorts after `branch_hist_key(k, g2)`.
+    let colliding_hist_key = branch::keys::branch_hist_key(k_nul, g2)?;
+    assert!(
+        store.get(&colliding_hist_key)?.is_some(),
+        "expected HIST preimage for embedded-NUL key"
+    );
+    assert!(colliding_hist_key > branch::keys::branch_hist_key(k, g2)?);
+
+    // A latest branch created after both writes updates only `b"app/k"` and must FastForward cleanly.
+    let b_latest = BranchId::parse("latest-after-nul")?;
+    branches.create_branch(&CreateBranchReq {
+        branch_id: b_latest.clone(),
+        parent_branch: None,
+        scope: BranchScope::Namespace("ns1".into()),
+        as_of: Some(AsOfPoint::Latest),
+    })?;
+    branches.open_view(&b_latest, None)?.put(k, b"v2-branch")?;
+
+    let report = branches.merge_branch(&MergeBranchReq {
+        source_branch: b_latest.clone(),
+        target_branch: BranchId::main(),
+        strategy: MergeStrategy::FastForward,
+    })?;
+    assert_eq!(report.merged_keys, 1);
+    assert!(report.committed_generation.is_some());
+    assert_eq!(store.get(k)?.as_deref(), Some(b"v2-branch".as_slice()));
+    assert_eq!(store.get(k_nul)?.as_deref(), Some(b"s1".as_slice()));
+    assert_eq!(branches.get_branch(&b_latest)?.status, BranchStatus::Merged);
+
+    // The earlier branch whose base predates the exact-key main write must still be rejected.
+    branches.open_view(&b_pin, None)?.put(k, b"v-from-pin")?;
+    let err = branches
+        .merge_branch(&MergeBranchReq {
+            source_branch: b_pin.clone(),
+            target_branch: BranchId::main(),
+            strategy: MergeStrategy::FastForward,
+        })
+        .expect_err("exact-key main history change must still reject FastForward");
+    assert!(matches!(err, model::Error::Conflict(_)));
+    assert_eq!(store.get(k)?.as_deref(), Some(b"v2-branch".as_slice()));
+    assert_eq!(branches.get_branch(&b_pin)?.status, BranchStatus::Active);
+
+    // FailOnConflict also detects the exact-key conflict without being fooled by prefix-colliding keys.
+    let conflict_rep = branches.merge_branch(&MergeBranchReq {
+        source_branch: b_pin.clone(),
+        target_branch: BranchId::main(),
+        strategy: MergeStrategy::FailOnConflict,
+    })?;
+    assert_eq!(conflict_rep.conflicts.len(), 1);
+    assert_eq!(conflict_rep.conflicts[0].key_hex, model::hex::encode(k));
+    assert_eq!(branches.get_branch(&b_pin)?.status, BranchStatus::Active);
+    Ok(())
+}

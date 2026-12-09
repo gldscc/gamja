@@ -262,6 +262,15 @@ pub(super) fn merge_branch(
         &source_entries,
     )?;
 
+    if req.strategy == MergeStrategy::FastForward
+        && req.target_branch.is_main()
+        && !conflicts.is_empty()
+    {
+        return Err(Error::Conflict(
+            "fast-forward merge rejected: main keys changed since branch base generation".into(),
+        ));
+    }
+
     if req.strategy == MergeStrategy::FailOnConflict && !conflicts.is_empty() {
         return Ok(conflict_report(req, conflicts, now_ms));
     }
@@ -453,7 +462,10 @@ fn check_fast_forward_precondition_snap(
 ) -> Result<()> {
     if target_branch.is_main() {
         let current_main_gen = read_main_last_write_gen_snap(snap)?;
-        if current_main_gen > source_state.base_main_write_gen {
+        let effective_base_main_gen = source_state
+            .base_main_write_gen
+            .min(source_ref.base_generation);
+        if current_main_gen > effective_base_main_gen {
             return Err(Error::Conflict(
                 "fast-forward merge rejected: main changed since branch point".into(),
             ));
@@ -493,12 +505,7 @@ fn detect_conflicts_in_snap(
         let source_size = src_val.as_ref().map(|v| v.len() as u64);
 
         if target_branch.is_main() {
-            let hist_prefix = keys::branch_hist_prefix(uk)?;
-            let after = keys::branch_hist_key(uk, source_base_gen)?;
-            let scan = snap.scan(Some(&after), 1)?;
-            if let Some((hk, _)) = scan.entries.first()
-                && hk.starts_with(&hist_prefix)
-            {
+            if main_key_changed_since_snap(snap, uk, source_base_gen)? {
                 let cur_target = snap.get(uk)?;
                 if cur_target.as_deref() != src_val.as_deref() {
                     conflicts.push(MergeConflict {
@@ -533,6 +540,34 @@ fn detect_conflicts_in_snap(
         }
     }
     Ok(conflicts)
+}
+
+fn main_key_changed_since_snap(
+    snap: &Snapshot,
+    user_key: &[u8],
+    source_base_gen: u64,
+) -> Result<bool> {
+    let hist_prefix = keys::branch_hist_prefix(user_key)?;
+    if !snap.may_contain_prefix(&hist_prefix) {
+        return Ok(false);
+    }
+    let initial_after = keys::branch_hist_key(user_key, source_base_gen)?;
+    let changed = volume::PageCursorIter::from_fetcher(
+        &hist_prefix,
+        8,
+        |after: Option<&[u8]>, limit: usize| {
+            snap.scan_prefix(&hist_prefix, after.or(Some(&initial_after)), limit)
+        },
+    )
+    .visit_until(|hk, _| {
+        let (hk_user, write_gen) = keys::decode_branch_hist_key(hk)?;
+        if hk_user == user_key && write_gen > source_base_gen {
+            return Ok(std::ops::ControlFlow::Break(true));
+        }
+        Ok(std::ops::ControlFlow::Continue(()))
+    })?
+    .unwrap_or(false);
+    Ok(changed)
 }
 
 fn collect_branch_overlay(store: &Arc<Store>, branch_id: &BranchId) -> Result<Vec<OverlayRow>> {
