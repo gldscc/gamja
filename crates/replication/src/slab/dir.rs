@@ -5,7 +5,14 @@ use super::format::StripeHeader;
 use contracts::slab::{SlabId, SlabLoc};
 use model::{CachePadded, ChunkId, Error, Result};
 use parking_lot::RwLock;
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BinaryHeap},
+    ops::Bound::{Excluded, Unbounded},
+    sync::Arc,
+};
+
+#[cfg(test)]
+mod tests;
 
 const DIR_SHARDS: usize = 16;
 const DIR_SHARD_MASK: usize = DIR_SHARDS - 1;
@@ -34,7 +41,7 @@ fn dir_shard(slab_id: SlabId) -> usize {
 /// 16-shard thread-safe stripe directory mapping `(SlabId, logical_offset)` -> `Arc<StripeRecord>`.
 #[derive(Default)]
 pub struct StripeDir {
-    shards: [CachePadded<RwLock<HashMap<SlabId, SlabDirEntry>>>; DIR_SHARDS],
+    shards: [CachePadded<RwLock<BTreeMap<SlabId, SlabDirEntry>>>; DIR_SHARDS],
 }
 
 impl StripeDir {
@@ -142,18 +149,26 @@ impl StripeDir {
         if limit == 0 {
             return Vec::new();
         }
-        let mut ids = Vec::new();
+        let start = after.map_or(Unbounded, Excluded);
+        let mut ids = BinaryHeap::new();
         for shard in &self.shards {
             let guard = shard.read();
-            for &id in guard.keys() {
-                if after.is_none_or(|cursor| id > cursor) {
+            for (&id, _) in guard.range((start, Unbounded)).take(limit) {
+                #[cfg(test)]
+                tests::record_candidate();
+
+                if ids.len() < limit {
                     ids.push(id);
+                } else if let Some(mut largest) = ids.peek_mut() {
+                    // The rest of this shard is ordered after this candidate.
+                    if id >= *largest {
+                        break;
+                    }
+                    *largest = id;
                 }
             }
         }
-        ids.sort_unstable();
-        ids.truncate(limit);
-        ids
+        ids.into_sorted_vec()
     }
 
     /// Snapshot committed stripe records belonging to `slab_id` in offset order.
