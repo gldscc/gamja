@@ -19,6 +19,7 @@ use contracts::{
 use gateway_kit::ShutdownSignal;
 use model::Result;
 use parking_lot::Mutex;
+use placement::PlacementPolicy;
 use std::{
     collections::BTreeMap,
     path::PathBuf,
@@ -53,7 +54,7 @@ pub struct AgentAdminService {
     pub(in crate::runtime) heartbeat_wake: ShutdownSignal,
     pub(in crate::runtime) scrub_iops_limit: Arc<AtomicU32>,
     pub(in crate::runtime) rebalance_throttle_mbps: Arc<AtomicU32>,
-    pub(in crate::runtime) placement_policy: Arc<ArcSwap<placement::PlacementPolicy>>,
+    pub(in crate::runtime) placement_policy: Arc<ArcSwap<PlacementPolicy>>,
     pub(in crate::runtime) slab_fabric: Arc<replication::SlabFabric>,
 }
 
@@ -117,22 +118,14 @@ impl AgentAdminService {
             .store(mbps.unwrap_or(0), Ordering::Release);
     }
 
-    pub fn placement_policy(&self) -> Arc<ArcSwap<placement::PlacementPolicy>> {
+    pub fn placement_policy(&self) -> Arc<ArcSwap<PlacementPolicy>> {
         Arc::clone(&self.placement_policy)
     }
 
-    pub(in crate::runtime) fn set_placement_policy(&self, policy: placement::PlacementPolicy) {
-        if **self.placement_policy.load() == policy {
-            return;
-        }
-        if let Err(err) = self.slab_fabric.update_placement_policy(policy.clone()) {
-            self.placement_policy.store(Arc::new(policy));
-            model::log::warn(
-                "gamja-agent",
-                "failed to rotate slab fabric after placement policy update",
-                &[model::log::Field::display("error", &err)],
-            );
-        }
+    pub(in crate::runtime) fn set_placement_policy(&self, policy: PlacementPolicy) -> Result<()> {
+        apply_placement_policy(&self.placement_policy, policy, |policy| {
+            self.slab_fabric.update_placement_policy(policy)
+        })
     }
 
     pub fn online_gc_snapshot(&self) -> pool::gc::OnlineGcSnapshot {
@@ -153,6 +146,18 @@ impl AgentAdminService {
             primary_affinity: self.primary_affinity,
         }
     }
+}
+
+fn apply_placement_policy(
+    applied: &ArcSwap<PlacementPolicy>,
+    desired: PlacementPolicy,
+    update_fabric: impl FnOnce(PlacementPolicy) -> Result<()>,
+) -> Result<()> {
+    if **applied.load() == desired {
+        return Ok(());
+    }
+    // SlabFabric owns publication to the shared policy handle after a successful rotation.
+    update_fabric(desired)
 }
 
 impl AgentAdmin for AgentAdminService {
@@ -198,5 +203,63 @@ impl AgentAdmin for AgentAdminService {
 
     fn device_op(&self, request: DeviceOpRequest) -> Result<DeviceOpOutcome> {
         self.device_op_inner(request)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use placement::replication::ReplicaTarget;
+    use replication::slab::{BlockTransport, SlabConfig, SlabFabric};
+
+    #[test]
+    fn failed_placement_policy_update_leaves_policy_retryable() -> Result<()> {
+        let replica = ReplicaId([1; 16]);
+        let mut config = SlabConfig::new(vec![ReplicaTarget {
+            replica,
+            pool: replica.to_hex(),
+            node: "local".into(),
+            zone: None,
+            rack: None,
+            backing_devices: Vec::new(),
+            capacity_bytes: 64 << 20,
+            unavailable_bytes: 0,
+            weight: 1,
+            media_class: Default::default(),
+            tier_role: Default::default(),
+            labels: BTreeMap::new(),
+            primary_affinity: placement::default_primary_affinity(),
+            draining: false,
+            unhealthy: false,
+        }]);
+        config.cache_budget_bytes = 0;
+        let applied = Arc::clone(&config.placement_policy);
+        let fabric = SlabFabric::new(config, Arc::new(BlockTransport::new()))?;
+        let old = fabric.placement_policy();
+        let slab_before = fabric.active_slab_id();
+        let desired = PlacementPolicy {
+            primary_affinity_min: 10,
+            ..(*old).clone()
+        };
+
+        let err = apply_placement_policy(&applied, desired.clone(), |_| {
+            Err(model::Error::resource_exhausted("slab rotation failed"))
+        })
+        .expect_err("the rotation error should reach the caller");
+        assert_eq!(err.kind(), model::ErrorKind::ResourceExhausted);
+        assert_eq!(err.message(), Some("slab rotation failed"));
+        assert_eq!(fabric.placement_policy(), old);
+        assert_eq!(fabric.active_slab_id(), slab_before);
+
+        apply_placement_policy(&applied, desired.clone(), |policy| {
+            fabric.update_placement_policy(policy)
+        })?;
+        assert_eq!(**applied.load(), desired);
+        assert_eq!(*fabric.placement_policy(), desired);
+        assert_ne!(fabric.active_slab_id(), slab_before);
+
+        apply_placement_policy(&applied, desired, |_| {
+            panic!("an already applied policy should not rotate the slab again")
+        })
     }
 }
