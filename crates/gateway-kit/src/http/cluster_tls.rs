@@ -47,10 +47,21 @@ impl ClusterTlsReloader {
         let Some(mat) = handle.pki() else {
             return Ok(None);
         };
-        let tls = pki::tls::cluster_http_mtls(&mat.cert_pem, &mat.key_pem, &mat.ca_pem)?;
+        self.install_material(&mat.cert_pem, &mat.key_pem, &mat.ca_pem)
+            .map(Some)
+    }
+
+    /// Build and publish the live slot from one enrolled leaf generation (PEM bytes).
+    pub fn install_material(
+        &self,
+        cert_pem: &[u8],
+        key_pem: &[u8],
+        ca_pem: &[u8],
+    ) -> Result<ClusterTlsSlot> {
+        let tls = pki::tls::cluster_http_mtls(cert_pem, key_pem, ca_pem)?;
         let slot = Arc::new(ArcSwap::from_pointee(tls));
         self.target.store(Some(Arc::clone(&slot)));
-        Ok(Some(slot))
+        Ok(slot)
     }
 }
 

@@ -10,6 +10,7 @@ pub mod security;
 pub mod tcp_config;
 pub mod tcp_frontdoor;
 pub mod tls;
+pub mod upstream_tls;
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -33,10 +34,10 @@ use crate::router::EdgeRole;
 use crate::tcp_config::TcpProtocol;
 use crate::tcp_frontdoor::{PerIpTracker, TcpFrontdoorService, TcpFrontdoorShared};
 use crate::tls::{
-    UpstreamCertReloader, UpstreamCertStore, build_downstream_pg_direct_rustls_server_config,
-    build_downstream_rustls_server_config, ensure_downstream_tls_files,
-    install_rustls_ring_provider,
+    build_downstream_pg_direct_rustls_server_config, build_downstream_rustls_server_config,
+    ensure_downstream_tls_files, install_rustls_ring_provider,
 };
+use gateway_kit::http::{ClusterTlsReloader, ClusterTlsSlot};
 
 const USAGE: &str = "\
 Usage:
@@ -276,7 +277,7 @@ impl ShutdownSignalWatch for GracefulShutdownWatch {
 /// so bind conflicts fail startup cleanly and readiness reflects only this daemon's own listener.
 pub fn build_proxy_server(
     cfg: &EdgeConfig,
-    cert_store: Option<Arc<UpstreamCertStore>>,
+    upstream_tls: Option<ClusterTlsSlot>,
     metrics: Arc<EdgeMetrics>,
 ) -> Result<Server> {
     install_rustls_ring_provider();
@@ -295,7 +296,7 @@ pub fn build_proxy_server(
     let mut server = Server::new_with_opt_and_conf(None, server_conf);
     server.bootstrap();
 
-    let proxy = EdgeProxy::new(cfg, cert_store.clone(), Arc::clone(&metrics));
+    let proxy = EdgeProxy::new(cfg, upstream_tls.clone(), Arc::clone(&metrics));
     let mut http_proxy = HttpProxy::new(proxy, Arc::clone(&server.configuration));
     http_proxy.handle_init_modules();
 
@@ -363,8 +364,8 @@ pub fn build_proxy_server(
         } else {
             None
         };
-        let upstream_certs = cert_store.clone().ok_or_else(|| {
-            Error::InvalidArgument("TCP front-door requires upstream mTLS cert store".into())
+        let upstream_tls = upstream_tls.clone().ok_or_else(|| {
+            Error::InvalidArgument("TCP front-door requires the upstream cluster mTLS slot".into())
         })?;
         let semaphore = Arc::new(Semaphore::new(cfg.tcp.max_tcp_connections));
         let per_ip = PerIpTracker::new(cfg.tcp.max_conns_per_ip);
@@ -382,7 +383,7 @@ pub fn build_proxy_server(
                     } else {
                         None
                     },
-                    upstream_certs: Arc::clone(&upstream_certs),
+                    upstream_tls: Arc::clone(&upstream_tls),
                     semaphore: Arc::clone(&semaphore),
                     per_ip: Arc::clone(&per_ip),
                     preauth_timeout: cfg.tcp.preauth_timeout(),
@@ -406,7 +407,7 @@ pub fn build_proxy_server(
 /// With `upstream_tls=true` the `PeerRole::Edge` upstream identity is enrolled with
 /// `gamja-controller` via `transport` bootstrap (`GAMJA_CONTROLLER` + `GAMJA_JOIN_TOKEN` in
 /// Compose, the `<fullname>-edge` ServiceAccount JWT in Kubernetes); renewals rotate the live
-/// [`UpstreamCertStore`] in memory for as long as the returned bootstrap handle lives.
+/// [`ClusterTlsSlot`] in memory for as long as the returned bootstrap handle lives.
 pub fn serve(cfg: EdgeConfig) -> Result<()> {
     cfg.validate()?;
     install_rustls_ring_provider();
@@ -415,40 +416,44 @@ pub fn serve(cfg: EdgeConfig) -> Result<()> {
     } else {
         None
     };
-    let cert_store = enrolled.as_ref().map(|(_, store)| Arc::clone(store));
-    let result = serve_with_shutdown(cfg, cert_store, None);
+    let upstream_tls = enrolled.as_ref().map(|(_, slot)| Arc::clone(slot));
+    let result = serve_with_shutdown(cfg, upstream_tls, None);
     drop(enrolled);
     result
 }
 
-fn enroll_upstream_identity() -> Result<(transport::BootstrapHandle, Arc<UpstreamCertStore>)> {
+fn enroll_upstream_identity() -> Result<(transport::BootstrapHandle, ClusterTlsSlot)> {
     let boot_cfg = transport::BootstrapConfig::from_env()?;
-    let reloader = UpstreamCertReloader::new();
+    let reloader = ClusterTlsReloader::new();
     let handle = transport::bootstrap(boot_cfg, Some(reloader.callback()))?;
-    let store = reloader.install(&handle)?;
-    Ok((handle, store))
+    let slot = reloader.install(&handle)?.ok_or_else(|| {
+        Error::InvalidArgument(
+            "gamja-edge upstream mTLS requires controller enrollment (GAMJA_CONTROLLER)".into(),
+        )
+    })?;
+    Ok((handle, slot))
 }
 
 /// Same as [`serve`] with an already-installed upstream identity and an optional programmatic
 /// shutdown trigger for lifecycle testing.
 pub fn serve_with_shutdown(
     cfg: EdgeConfig,
-    cert_store: Option<Arc<UpstreamCertStore>>,
+    upstream_tls: Option<ClusterTlsSlot>,
     shutdown_trigger: Option<Arc<Notify>>,
 ) -> Result<()> {
     cfg.validate()?;
     install_rustls_ring_provider();
-    if cfg.upstream_tls && cert_store.is_none() {
+    if cfg.upstream_tls && upstream_tls.is_none() {
         return Err(Error::InvalidArgument(
             "upstream_tls=true requires an enrolled upstream mTLS identity".into(),
         ));
     }
 
-    let cert_gen = cert_store.as_ref().map_or(0, |s| s.generation());
+    let cert_gen = upstream_tls.as_ref().map_or(0, |s| s.load().generation);
     // Start not-ready; `BoundProxyService` publishes ready only once its own bound
     // serving socket is registered and accepting connections.
     let metrics = EdgeMetrics::new(false, cert_gen);
-    let server = build_proxy_server(&cfg, cert_store, Arc::clone(&metrics))?;
+    let server = build_proxy_server(&cfg, upstream_tls, Arc::clone(&metrics))?;
 
     let probe_rt = if let Some(metrics_bind) = cfg.metrics_bind {
         let rt = tokio::runtime::Builder::new_multi_thread()

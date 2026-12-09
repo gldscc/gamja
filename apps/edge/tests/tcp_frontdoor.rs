@@ -17,10 +17,11 @@ use gamja_edge::tcp_frontdoor::{
     PG_SSL_REQUEST, PerIpTracker, TcpFrontdoorService, TcpFrontdoorShared, serve_tcp_listener,
 };
 use gamja_edge::tls::{
-    PG_DIRECT_TLS_ALPN, UpstreamCertStore, build_downstream_pg_direct_rustls_server_config,
+    PG_DIRECT_TLS_ALPN, build_downstream_pg_direct_rustls_server_config,
     build_downstream_rustls_server_config, install_rustls_ring_provider,
 };
 use gamja_edge::{build_proxy_server, run as run_cli, serve_with_shutdown};
+use gateway_kit::http::{ClusterTlsReloader, ClusterTlsSlot};
 use http::StatusCode;
 use pki::{CaAuthority, PeerRole};
 use rustls::pki_types::ServerName;
@@ -129,15 +130,10 @@ impl TestPki {
             .expect("ext pg direct server tls")
     }
 
-    fn cert_store(&self) -> Arc<UpstreamCertStore> {
-        Arc::new(
-            UpstreamCertStore::from_pem_slices(
-                &self.edge_cert_pem,
-                &self.edge_key_pem,
-                &self.ca_pem,
-            )
-            .expect("cert store"),
-        )
+    fn upstream_tls(&self) -> ClusterTlsSlot {
+        ClusterTlsReloader::new()
+            .install_material(&self.edge_cert_pem, &self.edge_key_pem, &self.ca_pem)
+            .expect("upstream tls slot")
     }
 }
 
@@ -214,11 +210,11 @@ async fn pgwire_sslrequest_and_pg17_direct_tls_and_plaintext_rejection() {
     )
     .await;
 
-    let cert_store = pki.cert_store();
+    let upstream_tls = pki.upstream_tls();
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let front_addr = listener.local_addr().expect("addr");
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let metrics = EdgeMetrics::new(true, cert_store.generation());
+    let metrics = EdgeMetrics::new(true, upstream_tls.load().generation);
     let shared = Arc::new(TcpFrontdoorShared {
         protocol: TcpProtocol::Pgwire,
         listener_cfg: TcpListenerConfig::new(
@@ -227,7 +223,7 @@ async fn pgwire_sslrequest_and_pg17_direct_tls_and_plaintext_rejection() {
         ),
         server_tls: pki.ext_server_tls(&dir),
         pg_direct_server_tls: Some(pki.ext_pg_direct_server_tls(&dir)),
-        upstream_certs: Arc::clone(&cert_store),
+        upstream_tls: Arc::clone(&upstream_tls),
         semaphore: Arc::new(Semaphore::new(64)),
         per_ip: PerIpTracker::new(16),
         preauth_timeout: Duration::from_secs(2),
@@ -252,11 +248,13 @@ async fn pgwire_sslrequest_and_pg17_direct_tls_and_plaintext_rejection() {
         assert_eq!(&resp, b"PG:SELECT 1");
     }
 
-    // 2. Rotate upstream PeerRole::Edge cert via ArcSwap and verify PG17 direct TLS (0x16 + ALPN)
-    let next_gen = cert_store
-        .rotate_from_pem(&pki.edge_cert_gen2_pem, &pki.edge_key_gen2_pem)
-        .expect("rotate");
-    assert_eq!(next_gen, 2);
+    // 2. Rotate upstream PeerRole::Edge cert via the shared slot and verify PG17 direct TLS
+    let gen1 = upstream_tls.load().generation;
+    upstream_tls.store(Arc::new(
+        pki::tls::cluster_http_mtls(&pki.edge_cert_gen2_pem, &pki.edge_key_gen2_pem, &pki.ca_pem)
+            .expect("rotate"),
+    ));
+    assert!(upstream_tls.load().generation > gen1);
     {
         let raw = TcpStream::connect(front_addr).await.expect("connect");
         let sni = ServerName::try_from("pg-a.gamja.local".to_string()).expect("sni");
@@ -354,7 +352,7 @@ async fn kvstore_direct_tls_sni_routing_and_unknown_sni_and_plaintext_rejection(
         },
         server_tls: pki.ext_server_tls(&dir),
         pg_direct_server_tls: None,
-        upstream_certs: pki.cert_store(),
+        upstream_tls: pki.upstream_tls(),
         semaphore: Arc::new(Semaphore::new(64)),
         per_ip: PerIpTracker::new(16),
         preauth_timeout: Duration::from_secs(2),
@@ -447,7 +445,7 @@ async fn preauth_timeout_per_ip_cap_and_global_semaphore_release_slots() {
         ),
         server_tls: pki.ext_server_tls(&dir),
         pg_direct_server_tls: None,
-        upstream_certs: pki.cert_store(),
+        upstream_tls: pki.upstream_tls(),
         semaphore: Arc::clone(&semaphore),
         per_ip: Arc::clone(&per_ip),
         preauth_timeout: Duration::from_millis(80),
@@ -551,7 +549,7 @@ async fn preauth_timeout_per_ip_cap_and_global_semaphore_release_slots() {
         ),
         server_tls: pki.ext_server_tls(&dir),
         pg_direct_server_tls: None,
-        upstream_certs: pki.cert_store(),
+        upstream_tls: pki.upstream_tls(),
         semaphore: Arc::clone(&sem_b),
         per_ip: Arc::clone(&per_ip_b),
         preauth_timeout: Duration::from_secs(2),
@@ -656,14 +654,14 @@ fn control_role_rejects_tcp_frontdoor_in_check_config_and_runtime() {
         UpstreamTarget::new("gamja-gw-rdb:5432", "gamja-gw-rdb"),
     ));
     let metrics = EdgeMetrics::new(false, 1);
-    assert!(build_proxy_server(&cfg, Some(pki.cert_store()), Arc::clone(&metrics)).is_err());
+    assert!(build_proxy_server(&cfg, Some(pki.upstream_tls()), Arc::clone(&metrics)).is_err());
 
     let shared = Arc::new(TcpFrontdoorShared {
         protocol: TcpProtocol::Pgwire,
         listener_cfg: cfg.tcp.pgwire.clone().expect("pgwire"),
         server_tls: pki.ext_server_tls(&dir),
         pg_direct_server_tls: Some(pki.ext_pg_direct_server_tls(&dir)),
-        upstream_certs: pki.cert_store(),
+        upstream_tls: pki.upstream_tls(),
         semaphore: Arc::new(Semaphore::new(16)),
         per_ip: PerIpTracker::new(8),
         preauth_timeout: Duration::from_secs(1),
@@ -715,9 +713,9 @@ async fn data_role_full_lifecycle_readyz_and_graceful_drain() {
 
     let shutdown = Arc::new(Notify::new());
     let shutdown_bg = Arc::clone(&shutdown);
-    let cert_store = pki.cert_store();
+    let upstream_tls = pki.upstream_tls();
     let server_thread =
-        std::thread::spawn(move || serve_with_shutdown(cfg, Some(cert_store), Some(shutdown_bg)));
+        std::thread::spawn(move || serve_with_shutdown(cfg, Some(upstream_tls), Some(shutdown_bg)));
 
     // `/readyz` flips to 200 only once HTTP + TCP front-door listeners are serving.
     common::wait_for_readyz(probe_addr, StatusCode::OK).await;

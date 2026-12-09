@@ -14,7 +14,7 @@ arc-swap = { workspace = true }
 async-trait = { workspace = true }
 bytes = { workspace = true }
 contracts = { path = "../../crates/contracts" }
-gateway-kit = { path = "../../crates/gateway-kit" }
+gateway-kit = { path = "../../crates/gateway-kit", features = ["http-mtls"] }
 http = { workspace = true }
 http-body-util = { workspace = true }
 hyper = { workspace = true, features = ["http1", "http2", "server", "client"] }

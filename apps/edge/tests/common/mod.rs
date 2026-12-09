@@ -9,8 +9,8 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use gamja_edge::config::{EdgeConfig, UpstreamEndpoints, UpstreamTarget};
 use gamja_edge::probes::EdgeMetrics;
-use gamja_edge::tls::UpstreamCertStore;
 use gamja_edge::{build_proxy_server, serve_with_shutdown};
+use gateway_kit::http::ClusterTlsSlot;
 use http::{Request, Response, StatusCode};
 use http_body_util::Empty;
 use hyper::body::Incoming;
@@ -148,14 +148,14 @@ pub struct RunningEdge {
 impl RunningEdge {
     pub async fn start(
         cfg: EdgeConfig,
-        cert_store: Option<Arc<UpstreamCertStore>>,
+        upstream_tls: Option<ClusterTlsSlot>,
         metrics: Arc<EdgeMetrics>,
     ) -> Self {
         let addr = cfg.bind;
         let shutdown = Arc::new(Notify::new());
         let shutdown_clone = Arc::clone(&shutdown);
         let thread = std::thread::spawn(move || {
-            let server = build_proxy_server(&cfg, cert_store, metrics).expect("build server");
+            let server = build_proxy_server(&cfg, upstream_tls, metrics).expect("build server");
             server.run(RunArgs {
                 shutdown_signal: Box::new(NotifyShutdown(shutdown_clone)),
             });
@@ -184,13 +184,14 @@ pub struct RunningDaemon {
 }
 
 impl RunningDaemon {
-    pub async fn start(cfg: EdgeConfig, cert_store: Option<Arc<UpstreamCertStore>>) -> Self {
+    pub async fn start(cfg: EdgeConfig, upstream_tls: Option<ClusterTlsSlot>) -> Self {
         let addr = cfg.bind;
         let probe_addr = cfg.metrics_bind;
         let shutdown = Arc::new(Notify::new());
         let shutdown_clone = Arc::clone(&shutdown);
-        let thread =
-            std::thread::spawn(move || serve_with_shutdown(cfg, cert_store, Some(shutdown_clone)));
+        let thread = std::thread::spawn(move || {
+            serve_with_shutdown(cfg, upstream_tls, Some(shutdown_clone))
+        });
         if let Some(probe) = probe_addr {
             wait_for_readyz(probe, StatusCode::OK).await;
         } else {

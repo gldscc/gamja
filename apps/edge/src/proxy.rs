@@ -3,7 +3,7 @@
 //!
 //! Enforces role-partitioned routing, control-plane CIDR allowlist & bounded rate limiting,
 //! `X-Forwarded-*` spoofing sanitization, verbatim `Host`/`:authority` preservation,
-//! HTTP/2 + mTLS `HttpPeer` pooling with `ArcSwap<UpstreamCertEntry>` + `group_key` rotation,
+//! HTTP/2 cluster mTLS upstreams from the shared `ClusterTlsSlot` (`group_key` rotation),
 //! per-route body limits/timeouts, and Console SSE zero-buffering.
 
 use std::net::{IpAddr, SocketAddr};
@@ -29,7 +29,8 @@ use crate::router::{
 use crate::security::{
     CidrSet, IpRateLimiter, compute_forwarded_headers, resolve_effective_client_ip,
 };
-use crate::tls::UpstreamCertStore;
+use crate::upstream_tls::UpstreamTls;
+use gateway_kit::http::ClusterTlsSlot;
 
 /// Per-request context carried across Pingora proxy filter phases.
 #[derive(Debug, Default)]
@@ -53,14 +54,14 @@ pub struct EdgeProxy {
     control_allowed_cidrs: CidrSet,
     trusted_outer_cidrs: CidrSet,
     control_rate_limiter: IpRateLimiter,
-    cert_store: Option<Arc<UpstreamCertStore>>,
+    upstream_identity: Option<UpstreamTls>,
     metrics: Arc<EdgeMetrics>,
 }
 
 impl EdgeProxy {
     pub fn new(
         cfg: &EdgeConfig,
-        cert_store: Option<Arc<UpstreamCertStore>>,
+        upstream_tls_slot: Option<ClusterTlsSlot>,
         metrics: Arc<EdgeMetrics>,
     ) -> Self {
         Self {
@@ -73,7 +74,7 @@ impl EdgeProxy {
             control_allowed_cidrs: CidrSet::new(cfg.control_allowed_cidrs.clone()),
             trusted_outer_cidrs: CidrSet::new(cfg.trusted_outer_cidrs.clone()),
             control_rate_limiter: IpRateLimiter::new(cfg.rate_limit_config()),
-            cert_store,
+            upstream_identity: upstream_tls_slot.map(UpstreamTls::new),
             metrics,
         }
     }
@@ -149,26 +150,19 @@ impl EdgeProxy {
         let resolved_addr = self.resolve_upstream_addr(&target.addr).await?;
 
         let mut peer = if self.upstream_tls {
-            let store = self.cert_store.as_ref().ok_or_else(|| {
+            let identity = self.upstream_identity.as_ref().ok_or_else(|| {
                 PingoraError::explain(
                     ErrorType::InternalError,
-                    "upstream_tls=true requires an initialized UpstreamCertStore",
+                    "upstream_tls=true requires an installed ClusterTlsSlot",
                 )
             })?;
-            let entry = store.current();
-            self.metrics.set_cert_generation(entry.generation);
-
-            let mut mtls_peer = HttpPeer::new_mtls(
-                resolved_addr,
-                target.sni.clone(),
-                Arc::clone(&entry.cert_key),
-            );
-            // Force fresh pooled H2 connections immediately after cert rotation.
-            mtls_peer.group_key = entry.generation;
-            mtls_peer.options.alpn = ALPN::H2;
-            mtls_peer.options.ca = Some(store.cluster_ca());
-            mtls_peer.options.verify_cert = true;
-            mtls_peer.options.verify_hostname = true;
+            let mut mtls_peer = identity.peer(resolved_addr, &target.sni).map_err(|e| {
+                PingoraError::explain(
+                    ErrorType::InternalError,
+                    format!("upstream cluster mTLS identity: {e}"),
+                )
+            })?;
+            self.metrics.set_cert_generation(mtls_peer.group_key);
             mtls_peer.options.h2_ping_interval =
                 Some(Duration::from_secs(self.limits.h2_ping_interval_secs));
             mtls_peer.options.max_h2_streams = self.limits.max_h2_streams;
@@ -369,6 +363,22 @@ impl ProxyHttp for EdgeProxy {
             if upstream_response.headers.get("cache-control").is_none() {
                 upstream_response.insert_header("cache-control", "no-cache")?;
             }
+        }
+        Ok(())
+    }
+
+    async fn connected_to_upstream(
+        &self,
+        _session: &mut Session,
+        reused: bool,
+        peer: &HttpPeer,
+        #[cfg(unix)] _fd: std::os::unix::io::RawFd,
+        #[cfg(windows)] _sock: std::os::windows::io::RawSocket,
+        _digest: Option<&pingora_core::protocols::Digest>,
+        _ctx: &mut Self::CTX,
+    ) -> PingoraResult<()> {
+        if !reused && peer.client_cert_key.is_some() {
+            self.metrics.inc_upstream_mtls_handshakes();
         }
         Ok(())
     }

@@ -12,7 +12,10 @@ use std::time::Duration;
 use bytes::Bytes;
 use gamja_edge::config::{DownstreamTlsMode, EdgeConfig, UpstreamTarget};
 use gamja_edge::router::{EdgeRole, RouterConfig};
-use gamja_edge::tls::{UpstreamCertReloader, install_rustls_ring_provider};
+use gamja_edge::tls::install_rustls_ring_provider;
+use gateway_kit::http::{
+    ClusterHttpClient, ClusterHttpClientConfig, ClusterTlsReloader, ClusterTlsSlot,
+};
 use http::{HeaderValue, Method, Request, Response, StatusCode, Version, header};
 use http_body_util::{BodyExt, Empty, Full};
 use hyper::body::Incoming;
@@ -48,9 +51,9 @@ async fn daemon_mtls_h2_pooling_enrolled_rotation_and_dns_error_handling() {
     // The same reloader `serve` wires into `transport` bootstrap: install the enrolled leaf, then
     // drive renewals through the bootstrap rotation callback.
     let ca_pem = ca.cert_pem();
-    let reloader = UpstreamCertReloader::new();
+    let reloader = ClusterTlsReloader::new();
     let renew = reloader.callback();
-    let cert_store = reloader
+    let upstream_tls = reloader
         .install_material(
             edge_cert_1.as_bytes(),
             edge_key_1.as_bytes(),
@@ -171,7 +174,7 @@ async fn daemon_mtls_h2_pooling_enrolled_rotation_and_dns_error_handling() {
     cfg.upstreams.gw_registry =
         UpstreamTarget::new("nonexistent.invalid:5000", "gamja-gw-registry");
 
-    let daemon = RunningDaemon::start(cfg, Some(cert_store)).await;
+    let daemon = RunningDaemon::start(cfg, Some(Arc::clone(&upstream_tls))).await;
 
     let make_req = || {
         Request::builder()
@@ -226,6 +229,10 @@ async fn daemon_mtls_h2_pooling_enrolled_rotation_and_dns_error_handling() {
     assert_eq!(r2.headers()["x-conn-id"].to_str().unwrap(), conn_1);
     let _ = r2.into_body().collect().await;
 
+    // 2b. ClusterHttpClient on the same slot presents the same enrolled leaf.
+    let (peer_fp_1, peer_conn_1) = cluster_client_identity(&upstream_tls, upstream_addr).await;
+    assert_eq!(peer_fp_1, model::hex::encode(&edge_fp_1));
+
     // 3. Torn renewal (new cert with old key) is rejected and keeps the last valid pair active.
     assert!(
         renew(
@@ -274,6 +281,10 @@ async fn daemon_mtls_h2_pooling_enrolled_rotation_and_dns_error_handling() {
         rotated_ok,
         "daemon did not rotate to the renewed enrolled leaf"
     );
+    // The rotated slot generation also drives ClusterHttpClient's new connections.
+    let (peer_fp_2, peer_conn_2) = cluster_client_identity(&upstream_tls, upstream_addr).await;
+    assert_eq!(peer_fp_2, expected_fp_2);
+    assert_ne!(peer_conn_2, peer_conn_1);
 
     // 5. Unavailable upstream DNS name returns 502 (no panic) and proxy stays healthy.
     let bad_dns_req = Request::builder()
@@ -294,4 +305,23 @@ async fn daemon_mtls_h2_pooling_enrolled_rotation_and_dns_error_handling() {
     daemon.stop().expect("daemon stop");
     upstream_shutdown.notify_one();
     let _ = upstream_task.await;
+}
+
+/// Send one request through a fresh [`ClusterHttpClient`] dialing with `slot` and return the
+/// `(client leaf fingerprint, upstream connection id)` the upstream observed.
+async fn cluster_client_identity(
+    slot: &ClusterTlsSlot,
+    upstream: std::net::SocketAddr,
+) -> (String, String) {
+    let client = ClusterHttpClient::new(Some(Arc::clone(slot)), ClusterHttpClientConfig::default());
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri(format!("https://localhost:{}/key.txt", upstream.port()))
+        .body(Full::new(Bytes::new()))
+        .expect("req");
+    let resp = client.send(req).await.expect("cluster client send");
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()["x-http-version"], "HTTP/2.0");
+    let header = |name: &str| resp.headers()[name].to_str().unwrap().to_string();
+    (header("x-client-fp"), header("x-conn-id"))
 }
