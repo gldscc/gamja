@@ -57,21 +57,27 @@ pub struct FunctionTriggerMetrics {
     pub dropped_saturated: AtomicU64,
 }
 
+struct DispatchClient {
+    endpoint: ParsedUrl,
+    client: HttpClient,
+    authority: Arc<Authority>,
+    dispatch_timeout: Duration,
+    validate_timeout: Duration,
+    metrics: Arc<FunctionTriggerMetrics>,
+}
+
 /// Bounded, non-blocking HTTP dispatcher invoking `gw-function` on matching S3 object events.
 ///
 /// Enqueues matching events onto a bounded channel so S3 writes return immediately while a
 /// background coordinator bounds concurrent in-flight HTTP calls to `max_inflight`.
 #[derive(Clone)]
 pub struct HttpFunctionEventDispatcher {
-    endpoint: ParsedUrl,
-    client: HttpClient,
-    authority: Arc<Authority>,
+    inner: Arc<DispatchClient>,
     max_inflight: usize,
-    dispatch_timeout: Duration,
-    validate_timeout: Duration,
     queue_tx: mpsc::Sender<QueuedEvent>,
     queue_rx: Arc<Mutex<Option<mpsc::Receiver<QueuedEvent>>>>,
-    metrics: Arc<FunctionTriggerMetrics>,
+    #[cfg(test)]
+    worker_handle: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
 }
 
 impl HttpFunctionEventDispatcher {
@@ -97,15 +103,19 @@ impl HttpFunctionEventDispatcher {
         let client = HttpClient::new(HttpClientConfig::default())?;
         let (queue_tx, queue_rx) = mpsc::channel(queue_capacity.max(1));
         Ok(Self {
-            endpoint,
-            client,
-            authority,
+            inner: Arc::new(DispatchClient {
+                endpoint,
+                client,
+                authority,
+                dispatch_timeout: DEFAULT_DISPATCH_TIMEOUT,
+                validate_timeout: DEFAULT_VALIDATE_TIMEOUT,
+                metrics: Arc::new(FunctionTriggerMetrics::default()),
+            }),
             max_inflight: max_inflight.max(1),
-            dispatch_timeout: DEFAULT_DISPATCH_TIMEOUT,
-            validate_timeout: DEFAULT_VALIDATE_TIMEOUT,
             queue_tx,
             queue_rx: Arc::new(Mutex::new(Some(queue_rx))),
-            metrics: Arc::new(FunctionTriggerMetrics::default()),
+            #[cfg(test)]
+            worker_handle: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -113,22 +123,39 @@ impl HttpFunctionEventDispatcher {
         let Some(mut rx) = self.queue_rx.lock().take() else {
             return;
         };
-        let dispatcher = self.clone();
+        let client = Arc::clone(&self.inner);
         let sem = Arc::new(Semaphore::new(self.max_inflight));
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             while let Some(event) = rx.recv().await {
                 let Ok(permit) = Arc::clone(&sem).acquire_owned().await else {
                     break;
                 };
-                let dispatcher = dispatcher.clone();
+                let client = Arc::clone(&client);
                 tokio::spawn(async move {
                     let _permit = permit;
-                    dispatcher.send_queued_event(event).await;
+                    client.send_queued_event(event).await;
                 });
             }
         });
+        #[cfg(test)]
+        {
+            *self.worker_handle.lock() = Some(handle);
+        }
+        #[cfg(not(test))]
+        drop(handle);
     }
 
+    pub fn metrics(&self) -> &Arc<FunctionTriggerMetrics> {
+        &self.inner.metrics
+    }
+
+    #[cfg(test)]
+    fn take_worker_handle(&self) -> Option<tokio::task::JoinHandle<()>> {
+        self.worker_handle.lock().take()
+    }
+}
+
+impl DispatchClient {
     async fn send_queued_event(&self, event: QueuedEvent) {
         let req = match self.build_request(
             &event.function_arn,
@@ -185,10 +212,6 @@ impl HttpFunctionEventDispatcher {
                 );
             }
         }
-    }
-
-    pub fn metrics(&self) -> &Arc<FunctionTriggerMetrics> {
-        &self.metrics
     }
 
     fn build_request(
@@ -265,7 +288,8 @@ impl FunctionEventDispatcher for HttpFunctionEventDispatcher {
         match self.queue_tx.try_send(event) {
             Ok(()) => Ok(()),
             Err(TrySendError::Full(_)) => {
-                self.metrics
+                self.inner
+                    .metrics
                     .dropped_saturated
                     .fetch_add(1, Ordering::Relaxed);
                 model::log::warn(
@@ -280,7 +304,7 @@ impl FunctionEventDispatcher for HttpFunctionEventDispatcher {
                 Err("function event dispatch queue is full".to_owned())
             }
             Err(TrySendError::Closed(_)) => {
-                self.metrics.failed.fetch_add(1, Ordering::Relaxed);
+                self.inner.metrics.failed.fetch_add(1, Ordering::Relaxed);
                 Err("function event dispatcher closed".to_owned())
             }
         }
@@ -292,15 +316,16 @@ impl FunctionEventDispatcher for HttpFunctionEventDispatcher {
         source_bucket_arn: &str,
         source_namespace: &str,
     ) -> std::result::Result<(), String> {
-        let req = self.build_request(
+        let req = self.inner.build_request(
             function_arn,
             "DryRun",
             source_bucket_arn,
             source_namespace,
             Bytes::from_static(b"{}"),
-            self.validate_timeout,
+            self.inner.validate_timeout,
         )?;
         let resp = self
+            .inner
             .client
             .send(req)
             .await
@@ -454,5 +479,45 @@ mod tests {
             0
         );
         assert_eq!(dispatcher.metrics().failed.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn dropping_last_dispatcher_closes_queue_and_stops_worker() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let auth = test_authority().await;
+        let dispatcher = HttpFunctionEventDispatcher::new(&format!("http://{addr}"), auth).unwrap();
+        let clone = dispatcher.clone();
+        let weak_tx = dispatcher.queue_tx.downgrade();
+
+        dispatcher
+            .dispatch_s3_event(
+                "arn:aws:lambda:us-east-1:root:function:fn1",
+                "arn:aws:s3:::bucket1",
+                "root",
+                r#"{"Records":[]}"#.to_owned(),
+            )
+            .await
+            .unwrap();
+
+        let worker_handle = dispatcher
+            .take_worker_handle()
+            .expect("dispatch_s3_event should start the background worker");
+
+        // Dropping one handle while a clone remains must keep the queue and worker alive.
+        drop(dispatcher);
+        tokio::task::yield_now().await;
+        assert!(weak_tx.upgrade().is_some());
+        assert!(!worker_handle.is_finished());
+
+        // Dropping the last dispatcher handle closes the channel and terminates the worker cleanly.
+        drop(clone);
+        assert!(weak_tx.upgrade().is_none());
+        tokio::time::timeout(Duration::from_secs(2), worker_handle)
+            .await
+            .expect("background worker should exit once all dispatchers are dropped")
+            .expect("background worker task should exit without panicking");
     }
 }
