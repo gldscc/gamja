@@ -151,6 +151,16 @@ fn atomic_data_and_metadata_flush_failure_reopens_only_the_old_root() -> Result<
         action: FaultAction::FailBefore,
     }))?;
     assert!(tx.commit().is_err() && f.store.is_fenced());
+    let new_cid = contracts::slab::ContentId(encoded.content_hash().0);
+    assert!(
+        f.blob
+            .fabric()
+            .expect("native blob has SlabFabric")
+            .cas_index()
+            .lookup_live_ptr(new_cid)
+            .is_none(),
+        "failed KV commit must release staged slab extents"
+    );
     drop(encoded);
     let Fixture {
         _directory,

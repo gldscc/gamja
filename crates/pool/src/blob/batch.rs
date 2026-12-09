@@ -4,11 +4,12 @@ use super::{
     format::{Block, MAX_BLOCK_CHUNKS},
     keys,
 };
-use contracts::slab::{ContentId, ExtentPtr, ScopedSlabWrite, SlabPort};
+use contracts::slab::{ContentId, ExtentPtr, SlabPort, StagedExtents};
 use model::{
     DatasetId, Error, OperationId, Result,
     cdc::{GearTable, Sketch},
 };
+use std::sync::Arc;
 
 pub(crate) fn write_manifest(
     tx: &mut dyn kv::RawKv,
@@ -43,11 +44,10 @@ struct PendingPut<'a> {
 pub(crate) fn materialize_and_store_extents(
     blob: &NativeBlob,
     sources: &[&[Chunk]],
-) -> Result<Vec<Vec<ExtentPtr>>> {
-    let slab = blob.inner.slab.as_ref();
+) -> Result<(Vec<Vec<ExtentPtr>>, StagedExtents)> {
     let total_chunks: usize = sources.iter().map(|s| s.len()).sum();
     let mut slots: Vec<Option<ExtentPtr>> = vec![None; total_chunks];
-    let mut guard = ScopedSlabWrite::with_capacity(slab, total_chunks);
+    let mut guard = StagedExtents::with_capacity(Arc::clone(&blob.inner.slab), total_chunks);
     let mut pending_puts: Vec<PendingPut<'_>> = Vec::new();
 
     let mut flat_idx = 0usize;
@@ -114,8 +114,7 @@ pub(crate) fn materialize_and_store_extents(
         }
         stored_all.push(group);
     }
-    let _ = guard.disarm_after_kv_commit();
-    Ok(stored_all)
+    Ok((stored_all, guard))
 }
 
 pub(crate) fn release_extents(slab: &dyn SlabPort, ptrs: &[ExtentPtr]) {

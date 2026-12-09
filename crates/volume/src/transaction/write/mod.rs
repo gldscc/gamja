@@ -15,6 +15,50 @@ mod payload;
 mod read;
 mod writer;
 
+/// RAII resource guard bound to an uncommitted KV transaction's commit boundary.
+///
+/// The guard stays armed until [`CommitGuard::disarm`] is invoked after the authoritative
+/// KV commit succeeds (or returns `Error::OutcomeUnknown`). If the transaction is aborted,
+/// fails to commit, or is dropped before committing, the guard is dropped while still armed
+/// so it releases staged external resources (such as `SlabPort` extents).
+pub trait CommitGuard: Send {
+    fn disarm(&mut self);
+}
+
+/// Ordered collection of [`CommitGuard`]s owned by a KV write transaction.
+///
+/// Must be declared as the **last** field of the owning transaction struct so that on
+/// rollback/drop, transaction locks and writer permits are released before any guard's
+/// `Drop` performs external rollback I/O.
+#[derive(Default)]
+pub struct CommitGuards(Vec<Box<dyn CommitGuard>>);
+
+impl CommitGuards {
+    pub const fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    pub fn push(&mut self, guard: Box<dyn CommitGuard>) {
+        self.0.push(guard);
+    }
+
+    /// Disarm every attached guard and release the list without triggering rollback.
+    pub fn disarm_all(&mut self) {
+        for guard in &mut self.0 {
+            guard.disarm();
+        }
+        self.0.clear();
+    }
+}
+
+impl Drop for CommitGuards {
+    fn drop(&mut self) {
+        while let Some(guard) = self.0.pop() {
+            drop(guard);
+        }
+    }
+}
+
 /// Trusted bounded metadata operations. Never wait for client input while holding this writer.
 pub struct Transaction<'a> {
     group: OrderedMutexGuard<'a, LOCK_LEVEL_GROUP, Group>,
@@ -29,6 +73,8 @@ pub struct Transaction<'a> {
     closed: bool,
     _working: Lease,
     _permit: Permit,
+    /// Must remain the last field so rollback guards drop after `group` and `_permit`.
+    commit_guards: CommitGuards,
 }
 
 impl Transaction<'_> {
@@ -112,6 +158,11 @@ impl Transaction<'_> {
     }
     pub fn appended_bytes(&self) -> usize {
         self.appended_bytes
+    }
+
+    /// Attach an armed external-resource rollback guard to this transaction's commit boundary.
+    pub fn attach_commit_guard(&mut self, guard: Box<dyn CommitGuard>) {
+        self.commit_guards.push(guard);
     }
 
     /// Deterministic recovery-test hook, matching the underlying Group's fault interface.

@@ -6,7 +6,7 @@ use super::{
     keys,
 };
 use bytes::Bytes;
-use contracts::slab::{ContentId, ExtentPtr, SlabPort};
+use contracts::slab::{ContentId, ExtentPtr, SlabPort, StagedExtents};
 use model::{
     ChunkId, DatasetId, Error, PreparedReceipt, Result,
     cdc::{FastCdcParams, Sketch, slice_with_super_features},
@@ -70,6 +70,15 @@ impl EncodedBlob {
             return Some((bytes, self._memory));
         }
         None
+    }
+}
+
+/// Transaction-bound adapter that keeps `StagedExtents` armed until KV commit succeeds.
+struct StagedExtentsCommitGuard(StagedExtents);
+
+impl volume::CommitGuard for StagedExtentsCommitGuard {
+    fn disarm(&mut self) {
+        let _ = self.0.disarm_after_kv_commit();
     }
 }
 
@@ -346,7 +355,7 @@ impl NativeBlob {
         tx: &mut dyn kv::RawKv,
         encoded: &EncodedBlob,
     ) -> Result<PreparedReceipt> {
-        let mut receipts = self.prepare_encoded_batch(BatchTx::Kv(tx), &[encoded], None)?;
+        let mut receipts = self.prepare_encoded_batch(tx, &[encoded], None)?;
         Ok(receipts.remove(0))
     }
 
@@ -385,7 +394,7 @@ impl NativeBlob {
         encoded: &[&EncodedBlob],
         names: Option<&[model::OperationId]>,
     ) -> Result<Vec<PreparedReceipt>> {
-        self.prepare_encoded_batch(BatchTx::Native(tx), encoded, names)
+        self.prepare_encoded_batch(tx, encoded, names)
     }
 
     pub(crate) fn prepare_files_encoded_in(
@@ -394,18 +403,18 @@ impl NativeBlob {
         encoded: &[&EncodedBlob],
         names: &[model::OperationId],
     ) -> Result<Vec<PreparedReceipt>> {
-        self.prepare_encoded_batch(BatchTx::Native(tx), encoded, Some(names))
+        self.prepare_encoded_batch(tx, encoded, Some(names))
     }
 
     fn prepare_encoded_batch(
         &self,
-        mut batch_tx: BatchTx<'_, '_>,
+        tx: &mut dyn kv::RawKv,
         encoded: &[&EncodedBlob],
         names: Option<&[model::OperationId]>,
     ) -> Result<Vec<PreparedReceipt>> {
         let _active = self.enter()?;
         let _memory = self.inner.store.reserve_memory(256 * 1024)?;
-        let store_id = batch_tx.as_kv().store_id();
+        let store_id = tx.store_id();
         if store_id != self.inner.store.id() || encoded.iter().any(|blob| blob.store_id != store_id)
         {
             return Err(Error::InvalidArgument(
@@ -430,7 +439,7 @@ impl NativeBlob {
             ));
         }
         let mut next = if names.is_none() {
-            super::identity::counter(batch_tx.as_kv())?
+            super::identity::counter(tx)?
         } else {
             0
         };
@@ -445,62 +454,38 @@ impl NativeBlob {
                         "journal Blob operation identity is occupied".into(),
                     ));
                 }
-                Self::check_named_operation(batch_tx.as_kv(), blob.dataset, operation)?;
+                Self::check_named_operation(tx, blob.dataset, operation)?;
                 operations.push(operation);
             }
         } else {
             for blob in encoded {
-                operations.push(super::identity::choose(
-                    batch_tx.as_kv(),
-                    blob.dataset,
-                    &mut next,
-                )?);
+                operations.push(super::identity::choose(tx, blob.dataset, &mut next)?);
             }
         }
         let sources: Vec<_> = encoded.iter().map(|blob| blob.chunks.as_slice()).collect();
-        let stored_ptrs = materialize_and_store_extents(self, &sources)?;
-        let tx = batch_tx.as_kv();
-        let write_result = (|| -> Result<Vec<PreparedReceipt>> {
-            let mut receipts = Vec::with_capacity(encoded.len());
-            for ((blob, operation), ptrs) in encoded.iter().zip(operations).zip(&stored_ptrs) {
-                write_manifest(tx, blob.dataset, operation, 0, ptrs)?;
-                let stage = Stage {
-                    kind: StageKind::Committed,
-                    merkle_digest: false,
-                    epoch: 1,
-                    logical: blob.logical,
-                    chunks: blob.chunks.len() as u64,
-                    hash: blob.hash,
-                    shared: None,
-                };
-                tx.put(&keys::stage(blob.dataset, operation), &stage.encode())?;
-                receipts.push(stage.receipt(blob.dataset, operation)?);
-            }
-            if names.is_none() {
-                tx.put(&keys::operation_counter(), &next.to_be_bytes())?;
-            }
-            Ok(receipts)
-        })();
-        if write_result.is_err() {
-            for ptrs in &stored_ptrs {
-                release_extents(self.inner.slab.as_ref(), ptrs);
-            }
+        let (stored_ptrs, guard) = materialize_and_store_extents(self, &sources)?;
+        let mut receipts = Vec::with_capacity(encoded.len());
+        for ((blob, operation), ptrs) in encoded.iter().zip(operations).zip(&stored_ptrs) {
+            write_manifest(tx, blob.dataset, operation, 0, ptrs)?;
+            let stage = Stage {
+                kind: StageKind::Committed,
+                merkle_digest: false,
+                epoch: 1,
+                logical: blob.logical,
+                chunks: blob.chunks.len() as u64,
+                hash: blob.hash,
+                shared: None,
+            };
+            tx.put(&keys::stage(blob.dataset, operation), &stage.encode())?;
+            receipts.push(stage.receipt(blob.dataset, operation)?);
         }
-        write_result
-    }
-}
-
-enum BatchTx<'a, 't> {
-    Kv(&'a mut dyn kv::RawKv),
-    Native(&'a mut Transaction<'t>),
-}
-
-impl<'a, 't> BatchTx<'a, 't> {
-    fn as_kv(&mut self) -> &mut dyn kv::RawKv {
-        match self {
-            Self::Kv(kv) => *kv,
-            Self::Native(tx) => *tx,
+        if names.is_none() {
+            tx.put(&keys::operation_counter(), &next.to_be_bytes())?;
         }
+        if !guard.is_empty() {
+            tx.attach_commit_guard(Box::new(StagedExtentsCommitGuard(guard)));
+        }
+        Ok(receipts)
     }
 }
 

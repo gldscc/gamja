@@ -299,3 +299,310 @@ fn pin_extent_dedup_hit_performs_zero_slab_reads_and_survives_first_delete() -> 
     assert_eq!(actual, payload);
     Ok(())
 }
+
+struct TrackingSlab {
+    inner: Arc<dyn SlabPort>,
+    puts: Arc<AtomicUsize>,
+    pins: Arc<AtomicUsize>,
+    releases: Arc<AtomicUsize>,
+}
+
+impl TrackingSlab {
+    fn new(
+        inner: Arc<dyn SlabPort>,
+    ) -> (Self, Arc<AtomicUsize>, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let puts = Arc::new(AtomicUsize::new(0));
+        let pins = Arc::new(AtomicUsize::new(0));
+        let releases = Arc::new(AtomicUsize::new(0));
+        (
+            Self {
+                inner,
+                puts: Arc::clone(&puts),
+                pins: Arc::clone(&pins),
+                releases: Arc::clone(&releases),
+            },
+            puts,
+            pins,
+            releases,
+        )
+    }
+}
+
+impl SlabPort for TrackingSlab {
+    fn put(&self, raw: &[u8]) -> Result<ExtentPtr> {
+        let ptr = self.inner.put(raw)?;
+        self.puts.fetch_add(1, Ordering::Relaxed);
+        Ok(ptr)
+    }
+    fn put_batch(&self, chunks: &[(&[u8], model::cdc::Sketch)]) -> Result<Vec<ExtentPtr>> {
+        let ptrs = self.inner.put_batch(chunks)?;
+        self.puts.fetch_add(ptrs.len(), Ordering::Relaxed);
+        Ok(ptrs)
+    }
+    fn put_stream(&self, input: &mut dyn std::io::Read) -> Result<Vec<ExtentPtr>> {
+        let ptrs = self.inner.put_stream(input)?;
+        self.puts.fetch_add(ptrs.len(), Ordering::Relaxed);
+        Ok(ptrs)
+    }
+    fn put_aligned(&self, raw: &[u8], frame_bytes: usize) -> Result<Vec<ExtentPtr>> {
+        let ptrs = self.inner.put_aligned(raw, frame_bytes)?;
+        self.puts.fetch_add(ptrs.len(), Ordering::Relaxed);
+        Ok(ptrs)
+    }
+    fn pin(&self, ptr: &ExtentPtr) -> Result<ExtentPtr> {
+        let pinned = self.inner.pin(ptr)?;
+        self.pins.fetch_add(1, Ordering::Relaxed);
+        Ok(pinned)
+    }
+    fn pin_batch(&self, ptrs: &[ExtentPtr]) -> Result<Vec<ExtentPtr>> {
+        let pinned = self.inner.pin_batch(ptrs)?;
+        self.pins.fetch_add(pinned.len(), Ordering::Relaxed);
+        Ok(pinned)
+    }
+    fn get(&self, ptr: &ExtentPtr) -> Result<Bytes> {
+        self.inner.get(ptr)
+    }
+    fn get_batch(&self, ptrs: &[ExtentPtr]) -> Result<Vec<Bytes>> {
+        self.inner.get_batch(ptrs)
+    }
+    fn release(&self, ptr: &ExtentPtr) -> Result<()> {
+        self.inner.release(ptr)?;
+        self.releases.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+    fn release_batch(&self, ptrs: &[ExtentPtr]) -> Result<()> {
+        self.inner.release_batch(ptrs)?;
+        self.releases.fetch_add(ptrs.len(), Ordering::Relaxed);
+        Ok(())
+    }
+    fn compact(&self) -> Result<contracts::slab::CompactReport> {
+        self.inner.compact()
+    }
+}
+
+fn release_receipt_extents(blob: &NativeBlob, receipt: &PreparedReceipt) -> Result<()> {
+    let mut cursor = blob.manifest(receipt)?;
+    while let Some((_, ptr)) = cursor.next_extent()? {
+        blob.slab().release(&ptr.unwrap())?;
+    }
+    Ok(())
+}
+
+#[test]
+fn prepare_encoded_abort_drop_and_overlay_release_puts_and_dedup_pins() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("guard_abort_drop.img");
+    let store = Arc::new(volume::Store::new(
+        volume::device::Group::create_image(&path, 64 << 20)?,
+        volume::Limits::default(),
+    )?);
+    let base = NativeBlob::initialize(store.clone())?;
+    let fabric = base.fabric().cloned().expect("native blob has SlabFabric");
+    let (tracking, puts, pins, releases) = TrackingSlab::new(base.slab().clone());
+    let blob = NativeBlob::open_with_slab(store.clone(), Arc::new(tracking), Some(fabric.clone()))?;
+
+    let dataset = DatasetId(19);
+    let mut p1 = vec![0u8; 40 * 1024];
+    blake3::Hasher::new()
+        .update(b"issue-830-base-payload")
+        .finalize_xof()
+        .fill(&mut p1);
+    let mut p2 = vec![0u8; 40 * 1024];
+    blake3::Hasher::new()
+        .update(b"issue-830-staged-payload")
+        .finalize_xof()
+        .fill(&mut p2);
+
+    // Commit p1 so its chunks exist in CAS for subsequent dedup-pin paths.
+    let enc_base = blob.encode_small(dataset, &p1)?;
+    let mut tx0 = store.begin_write()?;
+    let receipt_base = blob.prepare_encoded_in(&mut tx0, &enc_base)?;
+    tx0.commit()?;
+    let base_live_bytes = fabric.cas_index().live_bytes();
+    assert!(base_live_bytes > 0);
+
+    let enc_dup = blob.encode_small(dataset, &p1)?;
+    assert!(
+        enc_dup.chunks.iter().all(|c| c.verified.is_some()),
+        "p1 chunks should hit CAS dedup pin path"
+    );
+    let enc_new = blob.encode_small(dataset, &p2)?;
+    assert!(
+        enc_new.chunks.iter().all(|c| c.payload.is_some()),
+        "p2 chunks should hit slab put_batch path"
+    );
+    let new_chunks = enc_new.chunks.len();
+    let dup_chunks = enc_dup.chunks.len();
+    let new_content_ids: Vec<ContentId> =
+        enc_new.chunks.iter().map(|c| ContentId(c.hash.0)).collect();
+
+    // 1. Explicit tx.abort() releases both payload puts and dedup pins.
+    let (puts_before, pins_before, rel_before) = (
+        puts.load(Ordering::Relaxed),
+        pins.load(Ordering::Relaxed),
+        releases.load(Ordering::Relaxed),
+    );
+    let mut tx_abort = store.begin_write()?;
+    let _ = blob.prepare_many_encoded_in(&mut tx_abort, &[&enc_new, &enc_dup])?;
+    assert_eq!(puts.load(Ordering::Relaxed) - puts_before, new_chunks);
+    assert_eq!(pins.load(Ordering::Relaxed) - pins_before, dup_chunks);
+    assert_eq!(releases.load(Ordering::Relaxed), rel_before);
+    assert!(
+        new_content_ids
+            .iter()
+            .all(|cid| fabric.cas_index().lookup_live_ptr(*cid).is_some())
+    );
+    tx_abort.abort()?;
+    assert_eq!(
+        releases.load(Ordering::Relaxed) - rel_before,
+        new_chunks + dup_chunks
+    );
+    assert!(
+        new_content_ids
+            .iter()
+            .all(|cid| fabric.cas_index().lookup_live_ptr(*cid).is_none())
+    );
+    assert_eq!(fabric.cas_index().live_bytes(), base_live_bytes);
+
+    // 2. Implicit drop(tx) without commit releases both payload puts and dedup pins.
+    let rel_before = releases.load(Ordering::Relaxed);
+    {
+        let mut tx_drop = store.begin_write()?;
+        let _ = blob.prepare_encoded_in(&mut tx_drop, &enc_new)?;
+        let _ = blob.prepare_encoded_in(&mut tx_drop, &enc_dup)?;
+    }
+    assert_eq!(
+        releases.load(Ordering::Relaxed) - rel_before,
+        new_chunks + dup_chunks
+    );
+    assert!(
+        new_content_ids
+            .iter()
+            .all(|cid| fabric.cas_index().lookup_live_ptr(*cid).is_none())
+    );
+    assert_eq!(fabric.cas_index().live_bytes(), base_live_bytes);
+
+    // 3. Overlay kv::WriteTransaction (prepare_encoded_kv) dropped without commit releases extents.
+    let db = kv::Database::raw(store.clone(), b"issue830_overlay")?;
+    let rel_before = releases.load(Ordering::Relaxed);
+    {
+        let overlay_tx = db.begin_write()?;
+        overlay_tx.with_raw_kv(|raw| blob.prepare_encoded_kv(raw, &enc_new))?;
+        overlay_tx.with_raw_kv(|raw| blob.prepare_encoded_kv(raw, &enc_dup))?;
+    }
+    assert_eq!(
+        releases.load(Ordering::Relaxed) - rel_before,
+        new_chunks + dup_chunks
+    );
+    assert!(
+        new_content_ids
+            .iter()
+            .all(|cid| fabric.cas_index().lookup_live_ptr(*cid).is_none())
+    );
+    assert_eq!(fabric.cas_index().live_bytes(), base_live_bytes);
+
+    // 4. Successful commit retains both payload puts and dedup pins and remains readable.
+    let rel_before = releases.load(Ordering::Relaxed);
+    let mut tx_ok = store.begin_write()?;
+    let receipts = blob.prepare_many_encoded_in(&mut tx_ok, &[&enc_new, &enc_dup])?;
+    tx_ok.commit()?;
+    assert_eq!(releases.load(Ordering::Relaxed), rel_before);
+
+    let mut read_new = Vec::new();
+    blob.read_range(&receipts[0], 0, p2.len() as u64, &mut read_new)?;
+    assert_eq!(read_new, p2);
+    let mut read_dup = Vec::new();
+    blob.read_range(&receipts[1], 0, p1.len() as u64, &mut read_dup)?;
+    assert_eq!(read_dup, p1);
+
+    // Releasing the original base receipt must leave committed dedup receipt readable.
+    release_receipt_extents(&blob, &receipt_base)?;
+    let mut read_dup_after = Vec::new();
+    blob.read_range(&receipts[1], 0, p1.len() as u64, &mut read_dup_after)?;
+    assert_eq!(read_dup_after, p1);
+
+    // Releasing all committed receipts must drop CAS live_bytes to exact 0 (zero leaked refcounts).
+    release_receipt_extents(&blob, &receipts[0])?;
+    release_receipt_extents(&blob, &receipts[1])?;
+    assert_eq!(fabric.cas_index().live_bytes(), 0);
+    Ok(())
+}
+
+#[test]
+fn prepare_encoded_commit_failure_releases_puts_and_dedup_pins() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("guard_commit_fail.img");
+    let store = Arc::new(volume::Store::new(
+        volume::device::Group::create_image(&path, 64 << 20)?,
+        volume::Limits::default(),
+    )?);
+    let base = NativeBlob::initialize(store.clone())?;
+    let fabric = base.fabric().cloned().expect("native blob has SlabFabric");
+    let (tracking, puts, pins, releases) = TrackingSlab::new(base.slab().clone());
+    let blob = NativeBlob::open_with_slab(store.clone(), Arc::new(tracking), Some(fabric.clone()))?;
+
+    let dataset = DatasetId(23);
+    let mut p1 = vec![0u8; 40 * 1024];
+    blake3::Hasher::new()
+        .update(b"issue-830-fail-base")
+        .finalize_xof()
+        .fill(&mut p1);
+    let mut p2 = vec![0u8; 40 * 1024];
+    blake3::Hasher::new()
+        .update(b"issue-830-fail-new")
+        .finalize_xof()
+        .fill(&mut p2);
+
+    let enc_base = blob.encode_small(dataset, &p1)?;
+    let mut tx0 = store.begin_write()?;
+    let receipt_base = blob.prepare_encoded_in(&mut tx0, &enc_base)?;
+    tx0.commit()?;
+    let mut base_ptrs = Vec::new();
+    let mut cursor = blob.manifest(&receipt_base)?;
+    while let Some((_, ptr)) = cursor.next_extent()? {
+        base_ptrs.push(ptr.unwrap());
+    }
+    drop(cursor);
+    let base_live_bytes = fabric.cas_index().live_bytes();
+    assert!(base_live_bytes > 0);
+
+    let enc_dup = blob.encode_small(dataset, &p1)?;
+    let enc_new = blob.encode_small(dataset, &p2)?;
+    let new_chunks = enc_new.chunks.len();
+    let dup_chunks = enc_dup.chunks.len();
+    let new_content_ids: Vec<ContentId> =
+        enc_new.chunks.iter().map(|c| ContentId(c.hash.0)).collect();
+
+    let (puts_before, pins_before, rel_before) = (
+        puts.load(Ordering::Relaxed),
+        pins.load(Ordering::Relaxed),
+        releases.load(Ordering::Relaxed),
+    );
+    let mut tx_fail = store.begin_write()?;
+    let _ = blob.prepare_many_encoded_in(&mut tx_fail, &[&enc_new, &enc_dup])?;
+    tx_fail.inject_fault(Some(volume::device::FaultInjection {
+        event: 1,
+        action: volume::device::FaultAction::FailBefore,
+    }))?;
+    assert!(
+        tx_fail.commit().is_err(),
+        "injected FailBefore must fail commit"
+    );
+    assert_eq!(puts.load(Ordering::Relaxed) - puts_before, new_chunks);
+    assert_eq!(pins.load(Ordering::Relaxed) - pins_before, dup_chunks);
+    assert_eq!(
+        releases.load(Ordering::Relaxed) - rel_before,
+        new_chunks + dup_chunks
+    );
+    assert!(
+        new_content_ids
+            .iter()
+            .all(|cid| fabric.cas_index().lookup_live_ptr(*cid).is_none())
+    );
+    assert_eq!(fabric.cas_index().live_bytes(), base_live_bytes);
+
+    // Releasing the committed base extents must leave exact 0 live bytes in CAS.
+    blob.slab().release_batch(&base_ptrs)?;
+    assert_eq!(fabric.cas_index().live_bytes(), 0);
+    Ok(())
+}
