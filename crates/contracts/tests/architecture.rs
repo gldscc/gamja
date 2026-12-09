@@ -800,8 +800,9 @@ fn find_cfg_test_only_module_files(
         let is_crate_root_or_mod_rs = matches!(file_stem, "lib" | "main" | "mod" | "build")
             || base_dir.file_name().and_then(|n| n.to_str()) == Some("bin");
 
-        // Stack of active inline `mod <name> { ... }` frames: (mod_name, is_cfg_test, entered_depth)
-        let mut inline_mods: Vec<(String, bool, usize)> = Vec::new();
+        // Stack of active inline `mod <name> { ... }` frames:
+        // (resolved_dir, is_cfg_test, entered_depth)
+        let mut inline_mods: Vec<(PathBuf, bool, usize)> = Vec::new();
         let mut brace_depth = 0usize;
         let mut pending_cfg_test = false;
         let mut pending_path: Option<String> = None;
@@ -863,22 +864,21 @@ fn find_cfg_test_only_module_files(
                     Some(CfgTokKind::Semi) => {
                         let mut candidates: Vec<String> = Vec::new();
                         if let Some(exp) = explicit_path {
-                            let mut dir = base_dir.to_path_buf();
-                            for (name, _, _) in &inline_mods {
-                                dir.push(name);
-                            }
+                            let dir = inline_mods
+                                .last()
+                                .map(|(dir, _, _)| dir.as_path())
+                                .unwrap_or(base_dir);
                             candidates.push(normalize_rel_path(&dir.join(&exp)));
-                            if !inline_mods.is_empty() {
-                                candidates.push(normalize_rel_path(&base_dir.join(&exp)));
-                            }
                         } else {
-                            let mut dir = base_dir.to_path_buf();
-                            if !is_crate_root_or_mod_rs {
-                                dir.push(file_stem);
-                            }
-                            for (name, _, _) in &inline_mods {
-                                dir.push(name);
-                            }
+                            let dir = if let Some((parent_dir, _, _)) = inline_mods.last() {
+                                parent_dir.clone()
+                            } else {
+                                let mut d = base_dir.to_path_buf();
+                                if !is_crate_root_or_mod_rs {
+                                    d.push(file_stem);
+                                }
+                                d
+                            };
                             candidates
                                 .push(normalize_rel_path(&dir.join(format!("{mod_name}.rs"))));
                             candidates.push(normalize_rel_path(&dir.join(mod_name).join("mod.rs")));
@@ -897,7 +897,23 @@ fn find_cfg_test_only_module_files(
                         continue;
                     }
                     Some(CfgTokKind::LBrace) => {
-                        inline_mods.push((mod_name.to_owned(), mod_is_test, brace_depth));
+                        let inline_dir = if let Some(exp) = explicit_path {
+                            let parent_dir = inline_mods
+                                .last()
+                                .map(|(dir, _, _)| dir.as_path())
+                                .unwrap_or(base_dir);
+                            parent_dir.join(exp)
+                        } else if let Some((parent_dir, _, _)) = inline_mods.last() {
+                            parent_dir.join(mod_name)
+                        } else {
+                            let mut d = base_dir.to_path_buf();
+                            if !is_crate_root_or_mod_rs {
+                                d.push(file_stem);
+                            }
+                            d.push(mod_name);
+                            d
+                        };
+                        inline_mods.push((inline_dir, mod_is_test, brace_depth));
                         brace_depth += 1;
                         i += 3;
                         continue;
@@ -2021,8 +2037,50 @@ fn prod_next_line() {}
             #[path = "custom_tests.rs"]
             mod custom;
             pub mod prod_mod;
+            pub mod foo;
+            #[cfg(test)]
+            #[path = "foo/inner/helper.rs"]
+            mod test_alias_helper;
+            #[cfg(test)]
+            #[path = "custom_inline_dir/sub/prod.rs"]
+            mod test_alias_nested;
         "#
         .to_owned(),
+    );
+    mod_graph.insert(
+        "crates/demo/src/foo.rs".to_owned(),
+        r#"
+            mod inner {
+                #[path = "helper.rs"]
+                pub mod live;
+            }
+            #[path = "custom_inline_dir"]
+            mod custom_inline {
+                #[path = "sub"]
+                mod nested {
+                    #[path = "prod.rs"]
+                    pub mod live;
+                }
+            }
+            #[cfg(test)]
+            mod test_inline {
+                #[path = "only_test.rs"]
+                mod t;
+            }
+        "#
+        .to_owned(),
+    );
+    mod_graph.insert(
+        "crates/demo/src/foo/inner/helper.rs".to_owned(),
+        "pub fn shared_prod_helper() {}".to_owned(),
+    );
+    mod_graph.insert(
+        "crates/demo/src/custom_inline_dir/sub/prod.rs".to_owned(),
+        "pub fn nested_inline_prod() {}".to_owned(),
+    );
+    mod_graph.insert(
+        "crates/demo/src/foo/test_inline/only_test.rs".to_owned(),
+        "fn inline_only_test() {}".to_owned(),
     );
     mod_graph.insert(
         "crates/demo/src/test_support.rs".to_owned(),
@@ -2057,11 +2115,20 @@ fn prod_next_line() {}
         !excluded_mods.contains("crates/demo/src/prod_mod.rs"),
         "D2 regression: production module must NOT be excluded: {excluded_mods:?}"
     );
+    assert!(
+        !excluded_mods.contains("crates/demo/src/foo/inner/helper.rs"),
+        "D2 regression: non-root inline module explicit #[path] production edge must prevent test-only classification: {excluded_mods:?}"
+    );
+    assert!(
+        !excluded_mods.contains("crates/demo/src/custom_inline_dir/sub/prod.rs"),
+        "D2 regression: nested inline #[path] production edge must prevent test-only classification: {excluded_mods:?}"
+    );
     for expected_test_only in [
         "crates/demo/src/gated_support/mod.rs",
         "crates/demo/src/gated_support/child_helper.rs",
         "crates/demo/src/custom_tests.rs",
         "crates/demo/src/prod_mod/tests.rs",
+        "crates/demo/src/foo/test_inline/only_test.rs",
     ] {
         assert!(
             excluded_mods.contains(expected_test_only),
