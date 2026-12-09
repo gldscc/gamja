@@ -2196,3 +2196,83 @@ fn fast_forward_succeeds_for_latest_and_matching_main_generation_branches() -> m
     assert_eq!(branches.get_branch(&b_latest)?.status, BranchStatus::Merged);
     Ok(())
 }
+
+#[test]
+fn fast_forward_ignores_nul_prefix_colliding_history_keys_and_keeps_exact_conflicts()
+-> model::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = open_test_store(&dir.path().join("nul-hist-ff.img"), 128 << 20);
+    let branches = BranchStore::new(Arc::clone(&store));
+
+    let k = b"app/k";
+    let k_nul = b"app/k\0suffix";
+
+    branches.put_main(k, b"v0")?;
+    branches.put_main(k_nul, b"s0")?;
+
+    // Pin an earlier branch so subsequent main writes record history preimages.
+    let b_pin = BranchId::parse("pin-earlier")?;
+    branches.create_branch(&CreateBranchReq {
+        branch_id: b_pin.clone(),
+        parent_branch: None,
+        scope: BranchScope::Namespace("ns1".into()),
+        as_of: Some(AsOfPoint::Latest),
+    })?;
+
+    let g1 = branches.put_main(k, b"v1")?;
+    let g2 = branches.put_main(k_nul, b"s1")?;
+    assert!(g2 > g1);
+
+    // Confirm the colliding preimage exists in HIST and sorts after `branch_hist_key(k, g2)`.
+    let colliding_hist_key = branch::keys::branch_hist_key(k_nul, g2)?;
+    assert!(
+        store.get(&colliding_hist_key)?.is_some(),
+        "expected HIST preimage for embedded-NUL key"
+    );
+    assert!(colliding_hist_key > branch::keys::branch_hist_key(k, g2)?);
+
+    // A latest branch created after both writes updates only `b"app/k"` and must FastForward cleanly.
+    let b_latest = BranchId::parse("latest-after-nul")?;
+    branches.create_branch(&CreateBranchReq {
+        branch_id: b_latest.clone(),
+        parent_branch: None,
+        scope: BranchScope::Namespace("ns1".into()),
+        as_of: Some(AsOfPoint::Latest),
+    })?;
+    branches.open_view(&b_latest, None)?.put(k, b"v2-branch")?;
+
+    let report = branches.merge_branch(&MergeBranchReq {
+        source_branch: b_latest.clone(),
+        target_branch: BranchId::main(),
+        strategy: MergeStrategy::FastForward,
+    })?;
+    assert_eq!(report.merged_keys, 1);
+    assert!(report.committed_generation.is_some());
+    assert_eq!(store.get(k)?.as_deref(), Some(b"v2-branch".as_slice()));
+    assert_eq!(store.get(k_nul)?.as_deref(), Some(b"s1".as_slice()));
+    assert_eq!(branches.get_branch(&b_latest)?.status, BranchStatus::Merged);
+
+    // The earlier branch whose base predates the exact-key main write must still be rejected.
+    branches.open_view(&b_pin, None)?.put(k, b"v-from-pin")?;
+    let err = branches
+        .merge_branch(&MergeBranchReq {
+            source_branch: b_pin.clone(),
+            target_branch: BranchId::main(),
+            strategy: MergeStrategy::FastForward,
+        })
+        .expect_err("exact-key main history change must still reject FastForward");
+    assert!(matches!(err, model::Error::Conflict(_)));
+    assert_eq!(store.get(k)?.as_deref(), Some(b"v2-branch".as_slice()));
+    assert_eq!(branches.get_branch(&b_pin)?.status, BranchStatus::Active);
+
+    // FailOnConflict also detects the exact-key conflict without being fooled by prefix-colliding keys.
+    let conflict_rep = branches.merge_branch(&MergeBranchReq {
+        source_branch: b_pin.clone(),
+        target_branch: BranchId::main(),
+        strategy: MergeStrategy::FailOnConflict,
+    })?;
+    assert_eq!(conflict_rep.conflicts.len(), 1);
+    assert_eq!(conflict_rep.conflicts[0].key_hex, model::hex::encode(k));
+    assert_eq!(branches.get_branch(&b_pin)?.status, BranchStatus::Active);
+    Ok(())
+}
