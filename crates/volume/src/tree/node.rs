@@ -62,7 +62,17 @@ pub(super) enum Node {
     Branch { level: u8, children: Vec<Child> },
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static DECODE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Node {
+    #[cfg(test)]
+    pub(super) fn decode_count() -> usize {
+        DECODE_COUNT.with(std::cell::Cell::get)
+    }
+
     pub fn level(&self) -> u8 {
         match self {
             Self::Leaf(_) => 0,
@@ -126,6 +136,8 @@ impl Node {
         reader: &R,
         page: &crate::page::VerifiedPage,
     ) -> Result<Self> {
+        #[cfg(test)]
+        DECODE_COUNT.with(|count| count.set(count.get() + 1));
         let header = header(page)?;
         let body = &page.bytes()[codec::HEADER_BYTES..codec::HEADER_BYTES + header.used];
         let node = match header.kind {
